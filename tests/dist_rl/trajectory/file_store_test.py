@@ -2,6 +2,8 @@
 
 from collections.abc import Callable, Iterator, Sequence
 import contextlib
+import importlib
+import pathlib
 import tempfile
 import threading
 import time
@@ -13,6 +15,7 @@ from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
 from etils import epath
+from etils.epath import backend as epath_backend
 import pydantic
 from tunix.dist_rl.trajectory import async_writer
 from tunix.dist_rl.trajectory import file_store
@@ -30,6 +33,108 @@ _CONCURRENT_READ_TIMEOUT_SECONDS: Final[float] = 10.0
 _ReadMethod: TypeAlias = Callable[
     [file_store.FileTrajectoryStore[Any], Sequence[str]], dict[str, Any]
 ]
+
+
+_FILE_TYPE_NOT_FOUND: Final[int] = 0
+_FILE_TYPE_FILE: Final[int] = 2
+
+
+class _LocalStreamingFs:
+  """Minimal pyarrow.fs stub backed by a local temporary directory."""
+
+  def __init__(self, root: pathlib.Path) -> None:
+    self._root = root
+    self.raise_on_open_input: OSError | None = None
+    self.vanish_on_open_suffix: str | None = None
+    self.open_output_stream_calls: list[tuple[str, str | None]] = []
+    self.open_input_stream_calls: list[tuple[str, str | None, int | None]] = []
+
+  def _resolve(self, path: str) -> pathlib.Path:
+    return self._root / path.lstrip("/")
+
+  def open_output_stream(
+      self, path: str, compression: str | None = None
+  ) -> Any:
+    self.open_output_stream_calls.append((path, compression))
+    target = self._resolve(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target.open("wb")
+
+  def open_input_stream(
+      self,
+      path: str,
+      compression: str | None = None,
+      buffer_size: int | None = None,
+  ) -> Any:
+    self.open_input_stream_calls.append((path, compression, buffer_size))
+    if self.vanish_on_open_suffix is not None and path.endswith(
+        self.vanish_on_open_suffix
+    ):
+      self._resolve(path).unlink(missing_ok=True)
+      raise OSError("Arrow IOError: object not found")
+    if self.raise_on_open_input is not None:
+      raise self.raise_on_open_input
+    return self._resolve(path).open("rb")
+
+  def get_file_info(self, path: str) -> Any:
+    exists = self._resolve(path).is_file()
+    file_type = _FILE_TYPE_FILE if exists else _FILE_TYPE_NOT_FOUND
+    return types.SimpleNamespace(type=file_type)
+
+
+class _ListingOnlyFsspecBackend(epath_backend._FileSystemSpecBackend):
+  """Minimal fsspec backend delegating to a local root with optional open."""
+
+  def __init__(self, root: pathlib.Path, *, allow_open: bool = False) -> None:
+    super().__init__()
+    self._root = root
+    self.allow_open = allow_open
+    self.open_calls: list[tuple[str, str]] = []
+
+  def _to_local_path(self, path: Any) -> pathlib.Path:
+    raw = path.as_uri() if hasattr(path, "as_uri") else str(path)
+    _, sep, rest = raw.partition("://")
+    if sep:
+      rel = rest
+    else:
+      # `epath` normalizes cloud URIs to `/<mount>/<bucket>/...` when invoking
+      # backend methods; drop the leading mount segment.
+      _, _, rel = raw.lstrip("/").partition("/")
+    return self._root / rel.strip("/")
+
+  def exists(self, path: Any) -> bool:
+    return self._to_local_path(path).exists()
+
+  def listdir(self, path: Any) -> list[str]:
+    return sorted(p.name for p in self._to_local_path(path).iterdir())
+
+  def open(self, path: Any, mode: str = "r", **kwargs: Any) -> Any:
+    if not self.allow_open:
+      raise AssertionError(
+          f"Unexpected fsspec open({path!r}, {mode!r}) while streaming fs"
+          " active."
+      )
+    local_path = self._to_local_path(path)
+    self.open_calls.append((str(local_path), mode))
+    if "w" in mode:
+      local_path.parent.mkdir(parents=True, exist_ok=True)
+    return local_path.open(mode, **kwargs)
+
+
+def _make_fsspec_path_cls(
+    backend: epath_backend._FileSystemSpecBackend,
+    uri_example: str = "gs://test-bucket/root",
+) -> type[epath.Path]:
+  """Constructs an epath.Path class whose instances route to `backend`."""
+  base_path_cls: Any = type(epath.Path(uri_example))
+
+  class _FsspecPath(base_path_cls):
+
+    @property
+    def _backend(self) -> epath_backend._FileSystemSpecBackend:
+      return backend
+
+  return _FsspecPath
 
 
 def _make_gfile_error(code: int) -> OSError:
@@ -1418,6 +1523,13 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     path_cls = type(gcs_path)
 
     with (
+        mock.patch.object(
+            file_store,
+            "_load_streaming_fs",
+            autospec=True,
+            spec_set=True,
+            return_value=None,
+        ),
         mock.patch.object(path_cls, "write_text", autospec=True) as mock_write,
         mock.patch.object(path_cls, "replace", autospec=True) as mock_replace,
     ):
@@ -1466,6 +1578,13 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     path_cls = type(gcs_root)
 
     with (
+        mock.patch.object(
+            file_store,
+            "_load_streaming_fs",
+            autospec=True,
+            spec_set=True,
+            return_value=None,
+        ),
         mock.patch.object(path_cls, "mkdir", autospec=True) as mock_mkdir,
         mock.patch.object(path_cls, "write_text", autospec=True) as mock_write,
     ):
@@ -2727,6 +2846,318 @@ class FileTrajectoryStoreConfigTest(
         AssertionError, "step should not be deep copied"
     ):
       copy_store.add_step(step, trajectory_testing.METADATA_1)
+
+
+class StreamingFsLoaderTest(parameterized.TestCase):
+  """Unit tests for `_load_streaming_fs` and `_resolve_streaming_target`."""
+
+  def setUp(self) -> None:
+    super().setUp()
+    file_store._load_streaming_fs.cache_clear()
+    self.addCleanup(file_store._load_streaming_fs.cache_clear)
+
+  def test_load_streaming_fs_for_gcs_uses_bounded_retry_limit_and_caches(
+      self,
+  ) -> None:
+    fake_fs = object()
+    retry_limits: list[Any] = []
+
+    def _make_gcs_fs(*, retry_time_limit: Any) -> object:
+      retry_limits.append(retry_time_limit)
+      return fake_fs
+
+    fake_pafs = types.SimpleNamespace(
+        FileType=types.SimpleNamespace(NotFound=_FILE_TYPE_NOT_FOUND),
+        GcsFileSystem=_make_gcs_fs,
+    )
+
+    with mock.patch.object(
+        importlib, "import_module", autospec=True, return_value=fake_pafs
+    ):
+      first = file_store._load_streaming_fs("gs", "")
+      second = file_store._load_streaming_fs("gs", "")
+
+    self.assertEqual(retry_limits, [file_store._STREAMING_FS_RETRY_TIME_LIMIT])
+    self.assertEqual(first, (fake_fs, "", _FILE_TYPE_NOT_FOUND))
+    self.assertEqual(second, first)
+
+  def test_load_streaming_fs_for_non_gcs_scheme_uses_from_uri(self) -> None:
+    fake_fs = object()
+    uris: list[str] = []
+
+    def _from_uri(uri: str) -> tuple[object, str]:
+      uris.append(uri)
+      return (fake_fs, "test-bucket")
+
+    fake_pafs = types.SimpleNamespace(
+        FileType=types.SimpleNamespace(NotFound=_FILE_TYPE_NOT_FOUND),
+        FileSystem=types.SimpleNamespace(from_uri=_from_uri),
+    )
+
+    with mock.patch.object(
+        importlib, "import_module", autospec=True, return_value=fake_pafs
+    ):
+      loaded = file_store._load_streaming_fs("s3", "test-bucket")
+
+    self.assertEqual(uris, ["s3://test-bucket"])
+    self.assertEqual(loaded, (fake_fs, "test-bucket", _FILE_TYPE_NOT_FOUND))
+
+  def test_load_streaming_fs_when_import_fails_returns_none(self) -> None:
+    with mock.patch.object(
+        importlib,
+        "import_module",
+        autospec=True,
+        side_effect=ImportError("No pyarrow"),
+    ):
+      loaded = file_store._load_streaming_fs("gs", "")
+
+    self.assertIsNone(loaded)
+
+  def test_load_streaming_fs_when_init_fails_logs_warning_and_returns_none(
+      self,
+  ) -> None:
+    def _failing_gcs_fs(*, retry_time_limit: Any) -> object:
+      del retry_time_limit
+      raise OSError("credential lookup failed")
+
+    fake_pafs = types.SimpleNamespace(
+        FileType=types.SimpleNamespace(NotFound=_FILE_TYPE_NOT_FOUND),
+        GcsFileSystem=_failing_gcs_fs,
+    )
+
+    with (
+        mock.patch.object(
+            importlib, "import_module", autospec=True, return_value=fake_pafs
+        ),
+        self.assertLogs(level=logging.WARNING) as logs,
+    ):
+      loaded = file_store._load_streaming_fs("gs", "")
+
+    self.assertIsNone(loaded)
+    self.assertIn("credential lookup failed", "\n".join(logs.output))
+
+  def test_resolve_streaming_target_uses_from_uri_base_path_for_authority_schemes(
+      self,
+  ) -> None:
+    fake_fs = object()
+    fake_pafs = types.SimpleNamespace(
+        FileType=types.SimpleNamespace(NotFound=_FILE_TYPE_NOT_FOUND),
+        FileSystem=types.SimpleNamespace(
+            from_uri=lambda uri: (fake_fs, "container")
+        ),
+    )
+    base_cls = _make_fsspec_path_cls(
+        _ListingOnlyFsspecBackend(pathlib.Path("/unused"))
+    )
+
+    class _AbfssPath(base_cls):
+
+      def as_uri(self) -> str:
+        return "abfss://container@account/dir/step.json"
+
+    with mock.patch.object(
+        importlib, "import_module", autospec=True, return_value=fake_pafs
+    ):
+      target = file_store._resolve_streaming_target(_AbfssPath("gs://b/x"))
+
+    self.assertEqual(
+        target, (fake_fs, "container/dir/step.json", _FILE_TYPE_NOT_FOUND)
+    )
+
+  def test_resolve_streaming_target_on_non_fsspec_path_returns_none(
+      self,
+  ) -> None:
+    local_path = epath.Path(self.enter_context(tempfile.TemporaryDirectory()))
+
+    self.assertIsNone(file_store._resolve_streaming_target(local_path))
+
+  @parameterized.named_parameters(
+      ("file_uri", "file:///tmp/target.json"),
+      ("empty_scheme", "://test-bucket/target.json"),
+      ("empty_bucket", "gs://"),
+      ("missing_scheme", "/tmp/target.json"),
+  )
+  def test_resolve_streaming_target_on_unsupported_uri_returns_none(
+      self, uri: str
+  ) -> None:
+    base_cls = _make_fsspec_path_cls(
+        _ListingOnlyFsspecBackend(pathlib.Path("/unused"))
+    )
+
+    class _CustomUriPath(base_cls):
+
+      def as_uri(self) -> str:
+        return uri
+
+    with mock.patch.object(
+        file_store,
+        "_load_streaming_fs",
+        autospec=True,
+        spec_set=True,
+        return_value=(object(), "", _FILE_TYPE_NOT_FOUND),
+    ) as mock_load:
+      self.assertIsNone(
+          file_store._resolve_streaming_target(_CustomUriPath("gs://b/x"))
+      )
+    mock_load.assert_not_called()
+
+
+class FileTrajectoryStoreStreamingFsTest(parameterized.TestCase):
+  """Tests verifying GIL-free streaming I/O routing on fsspec cloud paths."""
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.tmp_root = pathlib.Path(
+        self.enter_context(tempfile.TemporaryDirectory())
+    )
+    self.streaming_fs = _LocalStreamingFs(self.tmp_root)
+    self.load_fs_mock = self.enter_context(
+        mock.patch.object(
+            file_store,
+            "_load_streaming_fs",
+            autospec=True,
+            spec_set=True,
+            side_effect=lambda scheme, authority: (
+                self.streaming_fs,
+                "" if scheme in file_store._GCS_SCHEMES else authority,
+                _FILE_TYPE_NOT_FOUND,
+            ),
+        )
+    )
+    self.listing_backend = _ListingOnlyFsspecBackend(self.tmp_root)
+    self.gcs_path_cls = _make_fsspec_path_cls(
+        self.listing_backend, uri_example="gs://test-bucket/root"
+    )
+    self.gcs_store = file_store.FileTrajectoryStore(
+        root_dir=self.gcs_path_cls("gs://test-bucket/trajectories"),
+        run_id="run_stream",
+    )
+    self.addCleanup(self.gcs_store.close)
+
+  @parameterized.named_parameters(
+      ("gcs", "gs://test-bucket/trajectories", "gs", ""),
+      ("s3", "s3://test-bucket/trajectories", "s3", "test-bucket"),
+  )
+  def test_add_step_and_get_trajectories_round_trip_via_streaming_fs(
+      self,
+      root_uri: str,
+      expected_scheme: str,
+      expected_cache_bucket: str,
+  ) -> None:
+    path_cls = _make_fsspec_path_cls(self.listing_backend, uri_example=root_uri)
+    cloud_store = file_store.FileTrajectoryStore(
+        root_dir=path_cls(root_uri),
+        run_id=f"run_{expected_scheme}",
+    )
+    self.addCleanup(cloud_store.close)
+    meta = trajectory_testing.METADATA_1
+    traj_id = meta.trajectory_id
+
+    cloud_store.add_step(trajectory_testing.STEP_1_1, meta)
+    cloud_store.flush()
+    trajectories = cloud_store.get_trajectories([traj_id])
+
+    self.load_fs_mock.assert_any_call(expected_scheme, expected_cache_bucket)
+    self.assertEqual(
+        cloud_store.get_trajectories_metadata([traj_id]), {traj_id: meta}
+    )
+    self.assertSequenceEqual(
+        trajectories[traj_id].steps, [trajectory_testing.STEP_1_1]
+    )
+    self.assertNotEmpty(self.streaming_fs.open_output_stream_calls)
+    for _, compression in self.streaming_fs.open_output_stream_calls:
+      self.assertIsNone(compression)
+    self.assertNotEmpty(self.streaming_fs.open_input_stream_calls)
+    for (
+        _,
+        compression,
+        buffer_size,
+    ) in self.streaming_fs.open_input_stream_calls:
+      self.assertIsNone(compression)
+      self.assertEqual(buffer_size, file_store._STREAMING_FS_READ_BUFFER_BYTES)
+
+  def test_get_trajectories_metadata_on_empty_run_returns_empty_dict(
+      self,
+  ) -> None:
+    self.assertEqual(self.gcs_store.get_trajectories_metadata(), {})
+
+  def test_get_trajectories_metadata_on_os_error_for_missing_object_raises_not_found(
+      self,
+  ) -> None:
+    self.streaming_fs.raise_on_open_input = OSError("Arrow IOError")
+
+    with self.assertRaises(store.TrajectoryMetadataNotFoundError):
+      self.gcs_store.get_trajectories_metadata(["missing"])
+
+  def test_get_trajectories_metadata_on_os_error_for_existing_object_reraises(
+      self,
+  ) -> None:
+    meta_file = (
+        self.tmp_root
+        / "test-bucket/trajectories/run_stream/traj_t1/metadata.json"
+    )
+    meta_file.parent.mkdir(parents=True, exist_ok=True)
+    meta_file.write_bytes(b"{}")
+    self.streaming_fs.raise_on_open_input = PermissionError("Permission denied")
+
+    with self.assertRaisesRegex(PermissionError, "Permission denied"):
+      self.gcs_store.get_trajectories_metadata(["t1"])
+
+  def test_add_step_and_get_trajectories_when_pyarrow_unavailable_fall_back_to_epath(
+      self,
+  ) -> None:
+    self.load_fs_mock.side_effect = None
+    self.load_fs_mock.return_value = None
+    self.listing_backend.allow_open = True
+    meta = trajectory_testing.METADATA_1
+    traj_id = meta.trajectory_id
+
+    self.gcs_store.add_step(trajectory_testing.STEP_1_1, meta)
+    self.gcs_store.flush()
+    trajectories = self.gcs_store.get_trajectories([traj_id])
+
+    self.assertNotEmpty(self.listing_backend.open_calls)
+    self.assertEmpty(self.streaming_fs.open_input_stream_calls)
+    self.assertSequenceEqual(
+        trajectories[traj_id].steps, [trajectory_testing.STEP_1_1]
+    )
+
+  def test_get_trajectories_non_strict_marks_incomplete_on_missing_step_os_error(
+      self,
+  ) -> None:
+    meta = trajectory_testing.METADATA_1.model_copy(
+        update={"status": "completed", "total_reward": 1.0}
+    )
+    traj_id = meta.trajectory_id
+    step_2 = trajectory_testing.STEP_1_1.model_copy(update={"step_id": 2})
+    self.gcs_store.add_step(trajectory_testing.STEP_1_1, meta)
+    self.gcs_store.add_step(step_2, meta)
+    self.gcs_store.flush()
+    self.streaming_fs.vanish_on_open_suffix = "step_000002.json"
+
+    trajectories = self.gcs_store.get_trajectories([traj_id], strict=False)
+
+    self.assertSequenceEqual(
+        trajectories[traj_id].steps, [trajectory_testing.STEP_1_1]
+    )
+    self.assertIsNone(trajectories[traj_id].status)
+    self.assertIsNone(trajectories[traj_id].total_reward)
+
+  @parameterized.named_parameters(
+      (
+          "unavailable",
+          OSError("google::cloud::Status(UNAVAILABLE: retry)"),
+          True,
+      ),
+      ("resource_exhausted", OSError("RESOURCE_EXHAUSTED: rate limit"), True),
+      ("permission_denied", OSError("Permission denied"), False),
+  )
+  def test_should_batch_on_error_recognizes_streaming_os_error_tokens(
+      self, exc: OSError, expected: bool
+  ) -> None:
+    self.assertEqual(
+        self.gcs_store._writer._should_batch_on_error(exc), expected
+    )
 
 
 if __name__ == "__main__":

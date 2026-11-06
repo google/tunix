@@ -97,6 +97,9 @@ test = [
 cli = [
   "tensorflow",
 ]
+gcs = [
+  "pyarrow>=14.0.0",  # Optional GIL-free GCS streaming I/O for FileTrajectoryStore
+]
 otel = [
   # OpenTelemetry metrics and event-log export for dist_rl.
   "opentelemetry-api>=1.39.0",
