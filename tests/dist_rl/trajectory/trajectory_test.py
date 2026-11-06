@@ -2062,6 +2062,7 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
                 "prefill_routed_experts": trajectory._serialize_int_3d_array(
                     [[[1, 2]], [[3, 4]], [[5, 6]]]
                 ),
+                "prefill_routed_experts_ref": None,
                 "prefill_start": 0,
                 "prefill_num_context": 1,
             },
@@ -2180,6 +2181,7 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
                 "logprobs": None,
                 "policy_version": 3,
                 "prefill_routed_experts": None,
+                "prefill_routed_experts_ref": None,
                 "prefill_start": None,
                 "prefill_num_context": None,
             }
@@ -4220,6 +4222,247 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     strict_traj = base_meta.create_trajectory(steps=[step1, step2], strict=True)
     self.assertEqual(strict_traj.status, "SUCCEEDED")
     self.assertEqual(strict_traj.total_reward, 7.5)
+
+
+class RoutedExpertsSidecarRefTest(parameterized.TestCase):
+  """Tests `RoutedExpertsSidecarRef` and `TunixAgentStep` sidecar refs."""
+
+  def test_init_with_valid_uri_defaults_format_to_npy(self) -> None:
+    ref = trajectory.RoutedExpertsSidecarRef(
+        uri="gs://bucket/run_1/traj_1/step_000001_routed_experts.bin"
+    )
+
+    self.assertEqual(
+        ref.uri, "gs://bucket/run_1/traj_1/step_000001_routed_experts.bin"
+    )
+    self.assertEqual(ref.format, "npy")
+
+  @parameterized.named_parameters(
+      ("empty", ""),
+      ("whitespace_only", "   \t\n"),
+  )
+  def test_init_with_blank_uri_raises_value_error(self, bad_uri: str) -> None:
+    with self.assertRaisesRegex(ValueError, "non-empty, non-whitespace"):
+      trajectory.RoutedExpertsSidecarRef(uri=bad_uri)
+
+  def test_init_with_unsupported_format_raises_validation_error(self) -> None:
+    with self.assertRaises(pydantic.ValidationError):
+      trajectory.RoutedExpertsSidecarRef(
+          uri="/tmp/sidecar.bin",
+          format="parquet",  # type: ignore[arg-type]
+      )
+
+  def test_init_with_extra_field_raises_validation_error(self) -> None:
+    with self.assertRaises(pydantic.ValidationError):
+      trajectory.RoutedExpertsSidecarRef(
+          uri="/tmp/sidecar.bin",
+          unknown_key="bad",  # type: ignore[call-arg]
+      )
+
+  def test_setattr_on_frozen_instance_raises_validation_error(self) -> None:
+    ref = trajectory.RoutedExpertsSidecarRef(uri="/tmp/sidecar.bin")
+
+    with self.assertRaises(pydantic.ValidationError):
+      ref.uri = "/tmp/other.bin"  # type: ignore[misc]
+
+  def test_agent_step_with_sidecar_ref_and_companions_succeeds(self) -> None:
+    ref = trajectory.RoutedExpertsSidecarRef(
+        uri="/tmp/run_1/traj_1/step_000001_routed_experts.bin"
+    )
+
+    step = trajectory.TunixAgentStep(
+        step_id=0,
+        source=trajectory.Source.AGENT,
+        message="moe sidecar",
+        prefill_routed_experts_ref=ref,
+        prefill_start=4,
+        prefill_num_context=2,
+    )
+
+    self.assertIsNone(step.prefill_routed_experts)
+    self.assertEqual(step.prefill_routed_experts_ref, ref)
+    self.assertEqual(step.prefill_start, 4)
+    self.assertEqual(step.prefill_num_context, 2)
+
+  def test_validate_agent_source_when_inline_and_ref_both_set_raises_value_error(
+      self,
+  ) -> None:
+    ref = trajectory.RoutedExpertsSidecarRef(uri="/tmp/sidecar.bin")
+
+    with self.assertRaisesRegex(ValueError, "cannot both be set"):
+      trajectory.TunixAgentStep(
+          step_id=0,
+          source=trajectory.Source.AGENT,
+          message="both",
+          prefill_routed_experts=np.zeros((2, 2, 1), dtype=np.int16),
+          prefill_routed_experts_ref=ref,
+          prefill_start=0,
+          prefill_num_context=1,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="missing_start",
+          kwargs=dict(prefill_num_context=1),
+          expected_error="either all None or all set",
+      ),
+      dict(
+          testcase_name="missing_num_context",
+          kwargs=dict(prefill_start=0),
+          expected_error="either all None or all set",
+      ),
+      dict(
+          testcase_name="negative_start",
+          kwargs=dict(prefill_start=-1, prefill_num_context=1),
+          expected_error="prefill_start must be >= 0",
+      ),
+      dict(
+          testcase_name="negative_num_context",
+          kwargs=dict(prefill_start=0, prefill_num_context=-1),
+          expected_error="prefill_num_context must be >= 0",
+      ),
+  )
+  def test_validate_agent_source_when_ref_companions_invalid_raises_value_error(
+      self, kwargs: dict[str, Any], expected_error: str
+  ) -> None:
+    ref = trajectory.RoutedExpertsSidecarRef(uri="/tmp/sidecar.bin")
+
+    with self.assertRaisesRegex(ValueError, expected_error):
+      trajectory.TunixAgentStep(
+          step_id=0,
+          source=trajectory.Source.AGENT,
+          message="bad companions",
+          prefill_routed_experts_ref=ref,
+          **kwargs,
+      )
+
+  def test_to_atif_step_and_json_round_trip_with_sidecar_ref_succeeds(
+      self,
+  ) -> None:
+    ref = trajectory.RoutedExpertsSidecarRef(
+        uri="gs://bucket/run_1/traj_1/step_000001_routed_experts.bin"
+    )
+    step = trajectory.TunixAgentStep(
+        step_id=0,
+        source=trajectory.Source.AGENT,
+        message="moe turn",
+        assistant_tokens=np.array([10, 20], dtype=np.int32),
+        assistant_masks=np.array([1, 1], dtype=np.int32),
+        logprobs=np.array([-0.5, -0.25], dtype=np.float32),
+        prefill_routed_experts_ref=ref,
+        prefill_start=2,
+        prefill_num_context=1,
+    )
+
+    atif_step = step.to_atif_step()
+    dumped_dict = atif_step.model_dump(mode="json", exclude_none=True)
+    raw_json = atif_step.model_dump_json(exclude_none=True)
+    parsed_atif_step = trajectory.Step.model_validate_json(raw_json)
+    restored = trajectory.TunixAgentStep.from_atif_step(parsed_atif_step)
+
+    expected_ref = {
+        "uri": "gs://bucket/run_1/traj_1/step_000001_routed_experts.bin",
+        "format": "npy",
+    }
+    self.assertEqual(atif_step.step_id, 1)
+    self.assertEqual(
+        dumped_dict["extra"][trajectory.TUNIX_EXTENSIONS_KEY][
+            "prefill_routed_experts_ref"
+        ],
+        expected_ref,
+    )
+    self.assertIsNone(
+        dumped_dict["extra"][trajectory.TUNIX_EXTENSIONS_KEY][
+            "prefill_routed_experts"
+        ]
+    )
+    self.assertEqual(restored.step_id, 0)
+    self.assertIsNone(restored.prefill_routed_experts)
+    self.assertEqual(restored.prefill_routed_experts_ref, ref)
+    self.assertEqual(restored.prefill_start, 2)
+    self.assertEqual(restored.prefill_num_context, 1)
+
+  def test_without_excluded_fields_when_prefill_excluded_drops_ref_and_companions(
+      self,
+  ) -> None:
+    ref = trajectory.RoutedExpertsSidecarRef(uri="/tmp/sidecar.bin")
+    step = trajectory.TunixAgentStep(
+        step_id=0,
+        source=trajectory.Source.AGENT,
+        message="exclude test",
+        prefill_routed_experts_ref=ref,
+        prefill_start=0,
+        prefill_num_context=2,
+    )
+
+    filtered_by_experts = step.without_excluded_fields(
+        frozenset({"prefill_routed_experts"})
+    )
+    filtered_by_ref = step.without_excluded_fields(
+        frozenset({"prefill_routed_experts_ref"})
+    )
+
+    for filtered in (filtered_by_experts, filtered_by_ref):
+      self.assertIsNone(filtered.prefill_routed_experts_ref)
+      self.assertIsNone(filtered.prefill_start)
+      self.assertIsNone(filtered.prefill_num_context)
+      rehydrated = trajectory.TunixAgentStep.from_atif_step(
+          filtered.to_atif_step()
+      )
+      self.assertIsNone(rehydrated.prefill_routed_experts_ref)
+    self.assertEqual(step.prefill_routed_experts_ref, ref)
+
+  def test_deep_copy_and_std_deepcopy_preserve_sidecar_ref_step(self) -> None:
+    ref = trajectory.RoutedExpertsSidecarRef(uri="/tmp/sidecar.bin")
+    step = trajectory.TunixAgentStep(
+        step_id=0,
+        source=trajectory.Source.AGENT,
+        message="copy test",
+        prefill_routed_experts_ref=ref,
+        prefill_start=0,
+        prefill_num_context=1,
+    )
+
+    fast_copied = trajectory.deep_copy(step)
+    std_copied = copy.deepcopy(step)
+
+    self.assertIsNot(fast_copied, step)
+    self.assertEqual(fast_copied, step)
+    self.assertEqual(fast_copied.prefill_routed_experts_ref, ref)
+    self.assertIsNot(std_copied, step)
+    self.assertEqual(std_copied, step)
+    self.assertEqual(std_copied.prefill_routed_experts_ref, ref)
+
+  def test_add_step_with_sidecar_ref_accepts_agent_and_rejects_user(
+      self,
+  ) -> None:
+    ref = trajectory.RoutedExpertsSidecarRef(uri="/tmp/sidecar.bin")
+    traj = trajectory.TunixTrajectory(
+        session_id="s1",
+        agent=trajectory.Agent(name="agent", version="1.0"),
+    )
+
+    added = traj.add_step(
+        trajectory.Source.AGENT,
+        "agent turn",
+        prefill_routed_experts_ref=ref,
+        prefill_start=1,
+        prefill_num_context=1,
+    )
+
+    self.assertIsInstance(added, trajectory.TunixAgentStep)
+    assert isinstance(added, trajectory.TunixAgentStep)
+    self.assertEqual(added.prefill_routed_experts_ref, ref)
+    with self.assertRaisesRegex(
+        ValueError, "only valid when source is 'agent'"
+    ):
+      traj.add_step(
+          trajectory.Source.USER,
+          "env turn",
+          prefill_routed_experts_ref=ref,
+          prefill_start=1,
+          prefill_num_context=1,
+      )
 
 
 if __name__ == "__main__":
