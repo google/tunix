@@ -1728,6 +1728,10 @@ class RLProgramTest(absltest.TestCase):
     dispatched: list[str] = []
     ready: list[list[datatypes.TrajectoryItem]] = []
     item_mutator = kwargs.pop("item_mutator", None)
+    num_generations = kwargs.pop(
+        "num_generations", self.algo_config.num_generations
+    )
+    reward_mode = kwargs.pop("reward_mode", self.algo_config.reward_mode)
 
     async def mock_dispatch(prompts, **dispatch_kwargs):
       for prompt in prompts:
@@ -1735,6 +1739,7 @@ class RLProgramTest(absltest.TestCase):
         dispatched.append(prompt_id)
         group = _make_trajectory_group(
             prompt_id=prompt_id,
+            num_generations=num_generations,
             policy_version=dispatch_kwargs["policy_version"],
         )
         if item_mutator is not None:
@@ -1753,9 +1758,15 @@ class RLProgramTest(absltest.TestCase):
     rewards_iter = iter(group_rewards)
     batch_config = kwargs.pop("batch_config", self.batch_config)
     assembler = kwargs.pop("assembler", self.assembler)
+    reward_fns = kwargs.pop(
+        "reward_fns",
+        [lambda prompts, completions, **_: next(rewards_iter)],
+    )
     program = rl_program.StandardRLProgram(
         algo_config=dataclasses.replace(
             self.algo_config,
+            num_generations=num_generations,
+            reward_mode=reward_mode,
             drop_zero_variance_groups=True,
             max_consecutive_filtered_groups=kwargs.pop(
                 "max_consecutive_filtered_groups", None
@@ -1766,7 +1777,7 @@ class RLProgramTest(absltest.TestCase):
             "rollout_returns_routed_experts", False
         ),
         batch_config=batch_config,
-        reward_fns=[lambda prompts, completions, **_: next(rewards_iter)],
+        reward_fns=reward_fns,
         assembler=assembler,
         **kwargs,
     )
@@ -1791,9 +1802,9 @@ class RLProgramTest(absltest.TestCase):
       dropped_groups = []
       drop_tied_group = program._drop_tied_group
 
-      def _record_drop(group):
+      def _record_drop(group, dropped):
         dropped_groups.append(group)
-        drop_tied_group(group)
+        drop_tied_group(group, dropped)
 
       program._drop_tied_group = _record_drop
 
@@ -1807,8 +1818,9 @@ class RLProgramTest(absltest.TestCase):
           ["prompt_0", "prompt_0"],
       )
       self.mock_create_trainer_payloads.assert_called_once()
-      self.assertEqual(program._tied_dropped_groups_count, 0)
-      self.assertEqual(program._tied_dropped_trajectories_count, 0)
+      self.assertEqual(
+          program._tied_drop_stats, rl_program._TiedDropStepStats()
+      )
       # It freed its dispatch slot for `prompt_1`, which is the only group
       # trained.
       self.assertEqual(dispatched, ["prompt_0", "prompt_1"])
@@ -1819,6 +1831,14 @@ class RLProgramTest(absltest.TestCase):
       self.assertEqual(
           logged[("rollout/tied_rewards_dropped_groups_count", 0)], 1.0
       )
+      self.assertEqual(
+          logged[("rollout/filtered_all_correct_groups", 0)], 1.0
+      )
+      self.assertEqual(
+          logged[("rollout/filtered_all_wrong_groups", 0)], 0.0
+      )
+      self.assertAlmostEqual(logged[("rewards/kept_mean", 0)], 0.5)
+      self.assertAlmostEqual(logged[("rewards/mean", 0)], 0.75)
       self.assertEqual(logged[("rollout/filtered_groups_count", 0)], 1.0)
       self.assertEqual(logged[("rollout/filtered_trajectories_count", 0)], 2.0)
       # A resumed run skips the dropped prompt as well as the trained one.
@@ -2112,6 +2132,192 @@ class RLProgramTest(absltest.TestCase):
       )
 
     asyncio.run(_run())
+
+  def test_unfiltered_vs_kept_reward_metrics_with_tied_drops(self):
+    async def _run():
+      program, _ = self._zero_variance_program(
+          [[1.0, 1.0], [0.0, 0.0], [0.0, 0.2], [0.4, 0.8]],
+          dataset=["prompt_0", "prompt_1", "prompt_2", "prompt_3"],
+          max_steps=2,
+      )
+      logged = {}
+      log_metric = program._log_metric
+      summaries = []
+      collect_metrics = program._collect_and_log_step_metrics
+
+      def _record_metric(name, value, step, **kwargs):
+        logged[(name, step)] = value
+        log_metric(name, value, step, **kwargs)
+
+      def _record_summary(**kwargs):
+        summary = collect_metrics(**kwargs)
+        summaries.append((kwargs["log_step"], summary))
+        return summary
+
+      program._log_metric = _record_metric
+      program._collect_and_log_step_metrics = _record_summary
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+
+      # Step 0: kept [0.0, 0.2] -> kept_mean = 0.1; dropped [1.0, 1.0] (all
+      # correct) and [0.0, 0.0] (all wrong) -> unfiltered mean = 2.2 / 6.
+      self.assertLen(summaries, 2)
+      self.assertEqual(summaries[0][0], 0)
+      self.assertAlmostEqual(summaries[0][1]["reward_mean"], 0.1)
+      self.assertAlmostEqual(summaries[0][1]["reward_mean_all"], 2.2 / 6.0)
+      self.assertAlmostEqual(logged[("rewards/kept_mean", 0)], 0.1)
+      self.assertAlmostEqual(logged[("rewards/mean", 0)], 2.2 / 6.0)
+      self.assertEqual(
+          logged[("rollout/filtered_all_correct_groups", 0)], 1.0
+      )
+      self.assertEqual(
+          logged[("rollout/filtered_all_wrong_groups", 0)], 1.0
+      )
+
+      # Step 1: no drops (`[0.4, 0.8]`), verifying step 0's tied-drop stats
+      # were reset between steps and did not leak into step 1.
+      self.assertEqual(summaries[1][0], 1)
+      self.assertAlmostEqual(program.last_step_result.reward_mean, 0.6)
+      self.assertAlmostEqual(summaries[1][1]["reward_mean_all"], 0.6)
+      self.assertAlmostEqual(logged[("rewards/kept_mean", 1)], 0.6)
+      self.assertAlmostEqual(logged[("rewards/mean", 1)], 0.6)
+      self.assertEqual(
+          logged[("rollout/tied_rewards_dropped_groups_count", 1)], 0.0
+      )
+      self.assertEqual(
+          logged[("rollout/filtered_all_correct_groups", 1)], 0.0
+      )
+      self.assertEqual(
+          logged[("rollout/filtered_all_wrong_groups", 1)], 0.0
+      )
+      self.assertEqual(
+          program._tied_drop_stats, rl_program._TiedDropStepStats()
+      )
+
+    asyncio.run(_run())
+
+  def test_tied_drop_accounting_excludes_invalid_and_nonfinite_rewards(self):
+    async def _run():
+      mock_payload = self.mock_create_trainer_payloads.return_value[0]
+      self.mock_create_trainer_payloads.side_effect = (
+          lambda group, **_: [mock_payload] * len(group)
+      )
+
+      env_rewards_by_prompt = {
+          "prompt_0": [1.0, 1.0, 0.0],
+          "prompt_1": [0.0, 0.0, float("nan")],
+          "prompt_2": [0.0, 0.3, 0.6],
+      }
+
+      def _set_group_state(prompt_id, group):
+        for item, reward in zip(
+            group, env_rewards_by_prompt[prompt_id], strict=True
+        ):
+          item.traj["trajectory_reward"] = reward
+        if prompt_id == "prompt_0":
+          group[2].is_valid = False
+
+      program, _ = self._zero_variance_program(
+          [],
+          dataset=["prompt_0", "prompt_1", "prompt_2"],
+          num_generations=3,
+          reward_mode="env",
+          reward_fns=None,
+          assembler=None,
+          max_steps=1,
+          item_mutator=_set_group_state,
+      )
+      logged = {}
+      log_metric = program._log_metric
+      summaries = []
+      collect_metrics = program._collect_and_log_step_metrics
+
+      def _record_metric(name, value, step, **kwargs):
+        logged[(name, step)] = value
+        log_metric(name, value, step, **kwargs)
+
+      def _record_summary(**kwargs):
+        summary = collect_metrics(**kwargs)
+        summaries.append(summary)
+        return summary
+
+      program._log_metric = _record_metric
+      program._collect_and_log_step_metrics = _record_summary
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+
+      # Dropped prompt_0 contributes 2 valid finite rewards ([1.0, 1.0]);
+      # dropped prompt_1 contributes 2 valid finite rewards ([0.0, 0.0], NaN
+      # excluded); kept prompt_2 contributes 3 ([0.0, 0.3, 0.6]).
+      expected_unfiltered_mean = (1.0 + 1.0 + 0.0 + 0.0 + 0.0 + 0.3 + 0.6) / 7.0
+      self.assertLen(summaries, 1)
+      self.assertAlmostEqual(
+          summaries[0]["reward_mean_all"], expected_unfiltered_mean
+      )
+      self.assertAlmostEqual(logged[("rewards/kept_mean", 0)], 0.3)
+      self.assertAlmostEqual(
+          logged[("rewards/mean", 0)], expected_unfiltered_mean
+      )
+      self.assertEqual(
+          logged[("rollout/filtered_all_correct_groups", 0)], 1.0
+      )
+      self.assertEqual(
+          logged[("rollout/filtered_all_wrong_groups", 0)], 1.0
+      )
+
+    asyncio.run(_run())
+
+  def test_rewards_kept_mean_omitted_when_drop_zero_variance_disabled(self):
+    program = self._create_program()
+    items = self._masked_metrics_items()
+    _, reward_log_metrics = program._score_group(items)
+    summary = program._collect_and_log_step_metrics(
+        all_step_items=items,
+        reward_log_metrics=[reward_log_metrics],
+        step_advantages=[0.5, 0.0],
+        step_result=None,
+        trainer_metrics=None,
+        num_rollouts=2,
+        num_microbatches=1,
+        padding_stats=[],
+        packing_time_sec=0.0,
+        step_time_sec=0.0,
+        consumed_policy_version=0,
+        log_step=0,
+    )
+    self.assertFalse(
+        program.metrics_logger.metric_exists("rewards", "kept_mean", "train")
+    )
+    self.assertAlmostEqual(summary["reward_mean"], 1.0)
+    self.assertAlmostEqual(summary["reward_mean_all"], 1.0)
+    program.close()
+
+  def test_all_nonfinite_kept_rewards_preserve_nan_mean(self):
+    self.algo_config.reward_mode = "env"
+    program = self._create_program(reward_fns=None)
+    items = _make_trajectory_group(reward=float("nan"))
+    _, reward_log_metrics = program._score_group(items)
+    summary = program._collect_and_log_step_metrics(
+        all_step_items=items,
+        reward_log_metrics=[reward_log_metrics],
+        step_advantages=[0.0, 0.0],
+        step_result=None,
+        trainer_metrics=None,
+        num_rollouts=2,
+        num_microbatches=1,
+        padding_stats=[],
+        packing_time_sec=0.0,
+        step_time_sec=0.0,
+        consumed_policy_version=0,
+        log_step=0,
+    )
+    self.assertTrue(np.isnan(summary["reward_mean"]))
+    self.assertTrue(np.isnan(summary["reward_mean_all"]))
+    self.assertTrue(
+        np.isnan(program.metrics_logger.get_metric("rewards", "mean", "train"))
+    )
+    self.assertFalse(
+        program.metrics_logger.metric_exists("rewards", "kept_mean", "train")
+    )
+    program.close()
 
   def test_drop_zero_variance_groups_requires_train_and_completion_order(self):
     for kwargs in (
