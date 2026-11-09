@@ -594,6 +594,7 @@ class StandardRLProgram(RLProgram):
       batch_size: int | None = None,
       max_staleness: int = 0,
       max_version_span: int | None = None,
+      max_dispatch_ahead_batches: int | None = None,
       sync_weights: bool = True,
       precompile_trainer: bool = True,
       loss_fn: str | algorithm_config.PolicyLossFn | None = None,
@@ -849,6 +850,7 @@ class StandardRLProgram(RLProgram):
               ordered_q.next_batch_idx - int(self._inflight_sync is not None)
           ),
           full_batch_size=self.full_batch_size,
+          max_dispatch_ahead_batches=max_dispatch_ahead_batches,
       )
     else:
       self.scored_q = FifoGroupQueue.create(
@@ -864,6 +866,7 @@ class StandardRLProgram(RLProgram):
           ),
           full_batch_size=self.full_batch_size,
           out_of_order_resume=True,
+          max_dispatch_ahead_batches=max_dispatch_ahead_batches,
       )
       self.raw_q = TrajectoryQueueManager.create(
           num_generations=self.num_generations,
@@ -1981,13 +1984,18 @@ class StandardRLProgram(RLProgram):
     """Starts a weight sync round; returns once the trainer may train again.
 
     That is when the round reports the trainer's weights staged: the rest of
-    it reads only the staged copy. An on-policy program (`max_staleness == 0`)
+    it reads only the staged copy. When no batches can be dispatched ahead
+    (`max_dispatch_ahead_batches == 0`, including on-policy runs), the trainer
     has nothing to train on until the rollouts serve the new version, so it
     waits for the commit.
     """
     assert self.engine is not None
-    # On-policy the trainer waits for the commit, so no early signal is needed.
-    source_prepared = asyncio.Event() if self.max_staleness > 0 else None
+    # Wait for commit whenever no batches can be dispatched ahead.
+    source_prepared = (
+        asyncio.Event()
+        if self.dispatch_window.max_dispatch_ahead_batches > 0
+        else None
+    )
     min_retained: int | None = None
     if self._relay is not None:
       min_retained = relay_coordinator.min_retained_policy_version(
@@ -2528,7 +2536,10 @@ class StandardRLProgram(RLProgram):
           encode_mode=self.algo_config.routed_experts_encode_mode,
           num_experts=self.algo_config.routed_experts_num_experts,
           batch_config=self.batch_config,
-          max_staleness=self.max_staleness,
+          # Size rollout staging slots against the tighter dispatch-ahead cap;
+          # `min_retained_policy_version` still uses `self.max_staleness` for
+          # in-flight stragglers.
+          max_staleness=self.dispatch_window.max_dispatch_ahead_batches,
           full_batch_size=self.full_batch_size,
           num_generations=self.num_generations,
       )
