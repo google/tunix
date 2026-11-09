@@ -463,6 +463,41 @@ class RolloutConfigPlumbingTest(absltest.TestCase):
     self.assertEqual(config.top_k, -1)
     self.assertTrue(config.return_logprobs)
 
+  def test_per_replica_seed_derives_32bit_seed_and_reaches_all_samplers(self):
+    replica_env = node_utils.ROLLOUT_REPLICA_ENV
+    env_without_replica = {
+        k: v for k, v in os.environ.items() if k != replica_env
+    }
+    with mock.patch.dict(os.environ, env_without_replica, clear=True):
+      self.assertEqual(_rollout_config().seed, 42)
+      self.assertEqual(_vllm_engine_kwargs()["seed"], 42)
+      self.assertIsNone(_rollout_config("rollout_config.seed=null").seed)
+      self.assertNotIn(
+          "seed", _vllm_engine_kwargs("rollout_config.seed=null")
+      )
+
+    multi_argv = (
+        "cluster_config.target=k8s",
+        "cluster_config.rollout_replicas=8",
+        "agentic_grpo_config.beta=0.0",
+    )
+    with mock.patch.dict(os.environ, {replica_env: "5"}):
+      self.assertEqual(_rollout_config(*multi_argv).seed, 47)
+      self.assertEqual(_vllm_engine_kwargs(*multi_argv)["seed"], 47)
+      self.assertEqual(
+          rollout._rollout_config(
+              _hp(*multi_argv), mock.Mock(), sampler_type="vanilla"
+          ).seed,
+          47,
+      )
+      # Modulo 2**32 keeps the seed within numpy's valid 32-bit range.
+      self.assertEqual(
+          _vllm_engine_kwargs(
+              *multi_argv, f"rollout_config.seed={2**32 - 2}"
+          )["seed"],
+          3,
+      )
+
   def test_vllm_model_version_only_for_vllm_samplers(self):
     hp = _hp()
     self.assertEqual(

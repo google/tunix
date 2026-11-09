@@ -428,6 +428,24 @@ class WorkerIdAndPortTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, f"{replica_env} must be set"):
         node_utils.worker_id(hp, "rollout", "rollout-0")
 
+  def test_rollout_replica_index_reads_and_validates_env(self):
+    single_hp = resolve_config.initialize([
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.rollout_id=exp-v2-9",
+        "agentic_grpo_config.beta=0.0",
+    ])
+    replica_env = node_utils.ROLLOUT_REPLICA_ENV
+    env = {k: v for k, v in os.environ.items() if k != replica_env}
+    with mock.patch.dict(os.environ, env, clear=True):
+      # Numeric suffix in a single-replica k8s rollout_id does not shift index.
+      self.assertEqual(node_utils.rollout_replica_index(single_hp), 0)
+
+    multi_hp = resolve_config.initialize(
+        [*_EXTERNAL, "cluster_config.rollout_replicas=4"]
+    )
+    with mock.patch.dict(os.environ, {replica_env: "3"}):
+      self.assertEqual(node_utils.rollout_replica_index(multi_hp), 3)
+
   def test_service_port_reads_role_port(self):
     port_env = node_utils.WORKER_PORT_ENV
     env = {k: v for k, v in os.environ.items() if k != port_env}

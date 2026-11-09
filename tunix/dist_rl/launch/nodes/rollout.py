@@ -33,6 +33,7 @@ import sys
 import types
 from typing import Any, cast
 
+from tunix.common import configs as common_configs
 from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import gcs_cache
@@ -93,6 +94,7 @@ _FORBIDDEN_ROLLOUT_KWARGS = frozenset({
     "logprobs_mode",
     "trust_remote_code",
     "server_mode",
+    "seed",
 })
 
 # Keep in sync with config-owned keys and rollout invariants in
@@ -478,6 +480,9 @@ def _rollout_config(
   max_prompt_length = int(rollout["max_prompt_length"])
   max_tokens_to_generate = int(rollout["total_generation_steps"])
   episode_timeout_secs = _episode_timeout_secs(hp)
+  seed = common_configs.replica_seed(
+      rollout["seed"], node_utils.rollout_replica_index(hp)
+  )
   config = rollout_worker.RolloutConfig(
       weight_sync_mode=weight_sync_lib.WeightSyncMode(str(ws["mode"])),
       max_prompt_length=max_prompt_length,
@@ -493,6 +498,7 @@ def _rollout_config(
       # Only compute rollout logprobs when the trainer consumes them.
       return_logprobs=bool(grpo["use_rollout_logps"]),
       eos_tokens=_eos_token_ids(hp, tokenizer),
+      seed=seed,
       partial_rollout=bool(ws["in_flight_weight_updates"]),
       drain_timeout_s=timeouts.drain_timeout_for(episode_timeout_secs),
       trajectory_store_config=node_utils.trajectory_store_config(hp),

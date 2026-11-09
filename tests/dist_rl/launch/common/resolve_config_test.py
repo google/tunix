@@ -1592,6 +1592,45 @@ weight_sync_config:
         resolve_config.rollout_cache_params(hp).enable_prefix_caching
     )
 
+  def test_rollout_seed_defaults_to_42_and_validates_type(self):
+    default_hp = resolve_config.initialize(["agentic_grpo_config.beta=0.0"])
+    self.assertEqual(default_hp.config["rollout_config"]["seed"], 42)
+
+    null_hp = resolve_config.initialize(
+        ["agentic_grpo_config.beta=0.0", "rollout_config.seed=null"]
+    )
+    self.assertIsNone(null_hp.config["rollout_config"]["seed"])
+
+    zero_hp = resolve_config.initialize(
+        ["agentic_grpo_config.beta=0.0", "rollout_config.seed=0"]
+    )
+    self.assertEqual(zero_hp.config["rollout_config"]["seed"], 0)
+    # Changing the rollout seed does not split the JAX compilation cache key.
+    self.assertEqual(
+        resolve_config.rollout_cache_params(default_hp),
+        resolve_config.rollout_cache_params(zero_hp),
+    )
+
+    for bad_seed in ("true", "false", "1.5", "'abc'"):
+      with self.subTest(bad_seed=bad_seed):
+        with self.assertRaisesRegex(
+            TypeError, r"rollout_config\.seed must be an int or null"
+        ):
+          resolve_config.initialize([
+              "agentic_grpo_config.beta=0.0",
+              f"rollout_config.seed={bad_seed}",
+          ])
+
+    for neg_seed in ("-1", "-42"):
+      with self.subTest(neg_seed=neg_seed):
+        with self.assertRaisesRegex(
+            ValueError, r"rollout_config\.seed must be non-negative"
+        ):
+          resolve_config.initialize([
+              "agentic_grpo_config.beta=0.0",
+              f"rollout_config.seed={neg_seed}",
+          ])
+
   def test_rollout_cache_settings_fail_loud(self):
     # `k8s.sh` and the URI derivation must read `disable` the same way.
     with self.assertRaisesRegex(TypeError, "jax_cache.disable must be a bool"):

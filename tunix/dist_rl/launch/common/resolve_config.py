@@ -222,8 +222,8 @@ _UNIMPLEMENTED_KEYS: Final[Mapping[str, tuple[int | None, str]]] = (
             f"{section}.rng_seed": (
                 None,
                 (
-                    "LoRA always initializes with seed 0, and rollout sampling"
-                    " is not seeded"
+                    "LoRA always initializes with seed 0; use"
+                    " rollout_config.seed for rollout sampling"
                 ),
             )
             for section in _MODEL_SECTIONS
@@ -1475,6 +1475,7 @@ def _validate_dist_invariants(hp: cli_config.HyperParameters) -> None:
             f" ({actor_axes['fsdp']}) when model_source='maxtext'."
         )
 
+  _validate_rollout_seed(hp)
   _validate_typed_vllm_settings(hp)
 
   for role_key in (
@@ -1678,6 +1679,22 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
         " sample from random weights for the whole run. Set"
         " vllm_config.init_with_random_weights to false or null to load the"
         " checkpoint, or use weight_sync_config.mode=raiden."
+    )
+
+
+def _validate_rollout_seed(hp: cli_config.HyperParameters) -> None:
+  """Validates `rollout_config.seed` (non-negative `int` or `null`)."""
+  seed = hp.config_mapping("rollout_config")["seed"]
+  if seed is None:
+    return
+  if isinstance(seed, bool) or not isinstance(seed, int):
+    raise TypeError(
+        f"rollout_config.seed must be an int or null, got {seed!r}."
+    )
+  if seed < 0:
+    raise ValueError(
+        "rollout_config.seed must be non-negative (or null to leave unset),"
+        f" got {seed}."
     )
 
 

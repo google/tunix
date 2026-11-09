@@ -65,6 +65,7 @@
           "return_routed_experts": false,
           "routed_experts_encode_mode": "auto",
           "routed_experts_num_experts": null,
+          "seed": 42,
           "temperature": 1.0,
           "top_k": -1,
           "top_p": 1.0,
