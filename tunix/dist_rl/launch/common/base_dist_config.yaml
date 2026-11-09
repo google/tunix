@@ -263,6 +263,11 @@ agentic_grpo_config:
   seq_logprob_error_threshold: null
   max_concurrency: 256
   off_policy_steps: 0
+  # Prompt batches beyond the one being trained on that may be in flight at
+  # once, a non-negative int <= `off_policy_steps`. Lowering it bounds the
+  # rollouts held in flight across rollout workers and staging buffers. Null
+  # defaults to `off_policy_steps`.
+  max_dispatch_ahead_batches: null
   max_version_span: null
   trajectory_group_order: "trajectory_completion"
   # Drop prompt groups whose rewards tie (zero variance) and sample replacement
