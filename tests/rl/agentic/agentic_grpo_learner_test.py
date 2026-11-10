@@ -46,6 +46,7 @@ from tunix.rl.agentic.agents.agent_types import Action, Step
 from tunix.rl.agentic.agents.base_agent import ConversationAgentBase
 from tunix.rl.agentic.environments.base_environment import BaseTaskEnv, EnvStepResult
 from tunix.rl.algo import algo_core
+from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
 from tunix.rl.common import train_common as rl_common
 from tunix.rl.infra.queue import data_queue as queue_lib
@@ -361,6 +362,10 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
         ValueError, "loss_algo should be either grpo or gspo-token"
     ):
       agentic_grpo_learner.GRPOConfig(loss_algo="invalid")
+    with self.assertRaisesRegex(
+        ValueError, "advantage_estimator must be one of .* Received: invalid"
+    ):
+      agentic_grpo_learner.GRPOConfig(advantage_estimator="invalid")
     with self.assertRaisesRegex(ValueError, "positive int or None"):
       agentic_grpo_learner.GRPOConfig(max_consecutive_filtered_groups=0)
     with self.assertRaisesRegex(
@@ -380,6 +385,60 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
           ),
           reward_fns=[lambda prompts, completions, **_: [0.0] * len(prompts)],
       )
+
+  def test_grpo_config_mimo_validation(self):
+    self.assertIsNone(agentic_grpo_learner.GRPOConfig().mimo)
+
+    explicit_mimo = algorithm_config.MimoAdvantageConfig(
+        lp_max_penalty=0.3, span_kappa=2.0
+    )
+    with self.assertRaisesRegex(NotImplementedError, "pending implementation"):
+      agentic_grpo_learner.GRPOConfig(mimo=explicit_mimo)
+
+    for bad_mimo in ({"lp_max_penalty": 0.3}, 123):
+      with self.subTest(bad_mimo=bad_mimo):
+        with self.assertRaisesRegex(
+            TypeError, "mimo must be a MimoAdvantageConfig or None"
+        ):
+          agentic_grpo_learner.GRPOConfig(
+              mimo=bad_mimo  # pyrefly: ignore[bad-argument-type]
+          )
+
+    with mock.patch.object(
+        function_registry,
+        "list_advantage_estimators",
+        return_value=[],
+        autospec=True,
+    ):
+      with self.assertRaisesRegex(
+          ValueError, "advantage_estimator must be one of .* Received: mimo"
+      ):
+        agentic_grpo_learner.GRPOConfig(advantage_estimator="mimo")
+
+      with self.assertRaisesRegex(
+          ValueError, "advantage_estimator must be one of .* Received: mimo"
+      ):
+        agentic_grpo_learner.GRPOConfig(
+            advantage_estimator="mimo", mimo=explicit_mimo
+        )
+
+    with mock.patch.object(
+        function_registry,
+        "list_advantage_estimators",
+        return_value=["mimo"],
+        autospec=True,
+    ):
+      with self.assertRaisesRegex(
+          NotImplementedError, "pending implementation"
+      ):
+        agentic_grpo_learner.GRPOConfig(advantage_estimator="mimo")
+
+      with self.assertRaisesRegex(
+          NotImplementedError, "pending implementation"
+      ):
+        agentic_grpo_learner.GRPOConfig(
+            advantage_estimator="mimo", mimo=explicit_mimo
+        )
 
   def test_num_iterations_greater_than_1(self):
     vocab = test_common.MockVocab()
