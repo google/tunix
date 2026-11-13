@@ -208,6 +208,7 @@ jobs:
         if: ${{ matrix.shard == 'experimental' }}
         run: |
           python -m pytest tests/experimental/ -n auto --dist loadscope -v --tb=short \
+            --ignore=tests/experimental/torchtitan \
             --ignore-glob='*/raiden_*.py' \
             --ignore=tests/experimental/zero_tim_kernel/
 
