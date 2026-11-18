@@ -21,19 +21,19 @@ import jax
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class CacheConfig:
-  """Raw configuration parameters for KV Cache allocation and sharding.
+  """Configuration parameters for a single KV cache.
 
   Attributes:
-    max_device_size_gib: The maximum number of GiB to allocate on each device.
-    max_host_size_gib: The maximum number of GiB to allocate on the host.
+    num_device_pages: The number of pages to allocate on device.
+    num_host_pages: The number of pages to allocate on the host.
     page_size: The number of tokens per page.
     enable_prefix_caching: Whether pages may be shared between requests with a
       common prefix.
     dtype: The data type of KV cache entries.
   """
 
-  max_device_size_gib: float
-  max_host_size_gib: float = 0.0
+  num_device_pages: int
+  num_host_pages: int = 0
   page_size: int = 16
   enable_prefix_caching: bool = True
   dtype: jax.typing.DTypeLike
@@ -41,15 +41,15 @@ class CacheConfig:
   def __post_init__(self):
     positive_checks = {
         "page_size": self.page_size,
-        "max_device_size_gib": self.max_device_size_gib,
+        "num_device_pages": self.num_device_pages,
     }
     for field_name, value in positive_checks.items():
       if value <= 0:
         raise ValueError(f"{field_name} must be positive, got {value}.")
 
-    if self.max_host_size_gib < 0:
+    if self.num_host_pages < 0:
       raise ValueError(
-          f"max_host_size_gib cannot be negative, got {self.max_host_size_gib}."
+          f"num_host_pages cannot be negative, got {self.num_host_pages}."
       )
 
 

@@ -94,6 +94,42 @@ class LLMEngineTest(absltest.TestCase):
 
     self.assertEqual(engine._scheduler_config.max_chunked_prefill_length, 8)
 
+  def test_use_full_kvcache_for_sliding_window_controls_page_allocation(self):
+    geometries = {
+        'local_0': datatypes.CacheGeometry(
+            num_kv_heads=1, head_dim=1, window_size=8
+        ),
+        'global_0': datatypes.CacheGeometry(num_kv_heads=1, head_dim=1),
+    }
+    transformer = testing_utils.PagedSumTransformer(geometries=geometries)
+    uniform_engine = testing_utils.make_engine(
+        transformer,
+        max_device_size_gib=64 * testing_utils.GIB_PER_PAGE,
+        max_num_seqs=2,
+        max_num_batched_tokens=8,
+        chunked_prefill_length=8,
+    )
+    self.assertEqual(
+        uniform_engine._dp_coordinators[0].group_device_page_counts,
+        ((8, 1, 32), (None, 1, 32)),
+    )
+
+    compact_engine = testing_utils.make_engine(
+        transformer,
+        max_device_size_gib=64 * testing_utils.GIB_PER_PAGE,
+        max_num_seqs=2,
+        max_num_batched_tokens=8,
+        chunked_prefill_length=8,
+        use_full_kvcache_for_sliding_window=False,
+    )
+    # decode_pages = 4 per seq; max_num_batched_tokens = 8 admits at most 1
+    # extra prefill page (first_extra_tokens = 6) -> 2 * 4 + 1 = 9 local pages,
+    # leaving 64 - 9 = 55 global pages.
+    self.assertEqual(
+        compact_engine._dp_coordinators[0].group_device_page_counts,
+        ((8, 1, 9), (None, 1, 55)),
+    )
+
 
 class AddRequestTest(parameterized.TestCase):
 

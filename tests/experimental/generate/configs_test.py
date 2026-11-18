@@ -40,11 +40,13 @@ class CacheConfigTest(parameterized.TestCase):
 
   def test_valid_config(self):
     cfg = configs.CacheConfig(
-        max_device_size_gib=1.0,
-        max_host_size_gib=0.5,
+        num_device_pages=16,
+        num_host_pages=8,
         page_size=16,
         dtype=jnp.float32,
     )
+    self.assertEqual(cfg.num_device_pages, 16)
+    self.assertEqual(cfg.num_host_pages, 8)
     self.assertEqual(cfg.page_size, 16)
     self.assertEqual(cfg.dtype, jnp.float32)
 
@@ -52,36 +54,36 @@ class CacheConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, r"page_size must be positive"):
       configs.CacheConfig(
           page_size=0,
-          max_device_size_gib=1.0,
+          num_device_pages=16,
           dtype=jnp.float32,
       )
 
-  def test_invalid_negative_size_raises(self):
+  def test_invalid_negative_pages_raises(self):
     with self.assertRaisesRegex(
-        ValueError, r"max_device_size_gib must be positive"
+        ValueError, r"num_device_pages must be positive"
     ):
       configs.CacheConfig(
           page_size=16,
-          max_device_size_gib=-1.0,
+          num_device_pages=-1,
           dtype=jnp.float32,
       )
     with self.assertRaisesRegex(
-        ValueError, r"max_host_size_gib cannot be negative"
+        ValueError, r"num_host_pages cannot be negative"
     ):
       configs.CacheConfig(
           page_size=16,
-          max_device_size_gib=1.0,
-          max_host_size_gib=-1.0,
+          num_device_pages=16,
+          num_host_pages=-1,
           dtype=jnp.float32,
       )
 
-  def test_zero_device_size_raises(self):
+  def test_zero_device_pages_raises(self):
     with self.assertRaisesRegex(
-        ValueError, r"max_device_size_gib must be positive"
+        ValueError, r"num_device_pages must be positive"
     ):
       configs.CacheConfig(
           page_size=16,
-          max_device_size_gib=0.0,
+          num_device_pages=0,
           dtype=jnp.float32,
       )
 

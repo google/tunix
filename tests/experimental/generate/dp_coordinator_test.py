@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+
 from absl.testing import absltest
 import jax.numpy as jnp
 import numpy as np
@@ -24,7 +26,7 @@ from tunix.experimental.generate import testing_utils
 def make_coordinator(
     *,
     max_model_len: int = 24,
-    max_device_size_gib: float = 64 * testing_utils.GIB_PER_PAGE,
+    num_device_pages: int = 64,
     max_num_batched_tokens: int = 32,
     chunked_prefill_length: int = 32,
     num_scheduler_steps: int = 1,
@@ -33,8 +35,8 @@ def make_coordinator(
 ) -> dp_coordinator_lib.DPCoordinator:
   """Returns a `DPCoordinator` configured for unit tests."""
   cache_config = configs.CacheConfig(
-      max_device_size_gib=max_device_size_gib,
-      max_host_size_gib=0.0,
+      num_device_pages=num_device_pages,
+      num_host_pages=0,
       page_size=testing_utils.PAGE_SIZE,
       enable_prefix_caching=True,
       dtype=jnp.float32,
@@ -46,7 +48,7 @@ def make_coordinator(
       num_scheduler_steps=num_scheduler_steps,
   )
   return dp_coordinator_lib.DPCoordinator(
-      cache_config=cache_config,
+      cache_configs={name: cache_config for name in testing_utils.GEOMETRIES},
       scheduler_config=scheduler_config,
       cache_geometries=testing_utils.GEOMETRIES,
       mesh=testing_utils.mesh(),
@@ -64,9 +66,76 @@ class DPCoordinatorTest(absltest.TestCase):
   def test_max_pages_per_seq_over_num_device_pages_raises(self):
     # max_model_len=24 + num_scheduler_steps=1 spans 7 pages of 4 slots.
     with self.assertRaisesRegex(ValueError, 'needs up to 7 pages'):
-      make_coordinator(
-          max_model_len=24, max_device_size_gib=6 * testing_utils.GIB_PER_PAGE
+      make_coordinator(max_model_len=24, num_device_pages=6)
+
+  def test_sliding_window_group_with_insufficient_pages_raises(self):
+    local_geom = dataclasses.replace(
+        testing_utils.GEOMETRIES['layer_0'], window_size=8
+    )
+    global_geom = testing_utils.GEOMETRIES['layer_0']
+    scheduler_config = configs.SchedulerConfig(
+        max_num_batched_tokens=8,
+        max_num_seqs=1,
+        max_chunked_prefill_length=8,
+        num_scheduler_steps=1,
+    )
+    # max_model_len=24 needs 7 global pages (<= 20), while the sliding-window
+    # active bound is min(7, cdiv(8 + 8, 4) + 1) = 5 pages (> 3).
+    with self.assertRaisesRegex(ValueError, 'sliding-window group'):
+      dp_coordinator_lib.DPCoordinator(
+          cache_configs={
+              'local_0': configs.CacheConfig(
+                  num_device_pages=3,
+                  page_size=testing_utils.PAGE_SIZE,
+                  dtype=jnp.float32,
+              ),
+              'global_0': configs.CacheConfig(
+                  num_device_pages=20,
+                  page_size=testing_utils.PAGE_SIZE,
+                  dtype=jnp.float32,
+              ),
+          },
+          scheduler_config=scheduler_config,
+          cache_geometries={'local_0': local_geom, 'global_0': global_geom},
+          mesh=testing_utils.mesh(),
+          max_model_len=24,
+          eos_token_ids=frozenset(),
       )
+
+  def test_group_device_page_counts_reports_asymmetric_groups(self):
+    local_geom = dataclasses.replace(
+        testing_utils.GEOMETRIES['layer_0'], window_size=8
+    )
+    global_geom = testing_utils.GEOMETRIES['layer_0']
+    scheduler_config = configs.SchedulerConfig(
+        max_num_batched_tokens=8,
+        max_num_seqs=2,
+        max_chunked_prefill_length=8,
+        num_scheduler_steps=1,
+    )
+    coordinator = dp_coordinator_lib.DPCoordinator(
+        cache_configs={
+            'local_0': configs.CacheConfig(
+                num_device_pages=9,
+                page_size=testing_utils.PAGE_SIZE,
+                dtype=jnp.float32,
+            ),
+            'global_0': configs.CacheConfig(
+                num_device_pages=55,
+                page_size=testing_utils.PAGE_SIZE,
+                dtype=jnp.float32,
+            ),
+        },
+        scheduler_config=scheduler_config,
+        cache_geometries={'local_0': local_geom, 'global_0': global_geom},
+        mesh=testing_utils.mesh(),
+        max_model_len=24,
+        eos_token_ids=frozenset(),
+    )
+    self.assertEqual(
+        coordinator.group_device_page_counts,
+        ((8, 1, 9), (None, 1, 55)),
+    )
 
 
 class AddRequestTest(absltest.TestCase):

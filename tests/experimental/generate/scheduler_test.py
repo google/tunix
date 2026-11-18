@@ -34,18 +34,10 @@ def _create_cache_config(
     page_size: int = 4,
     num_device_pages: int = 20,
     num_host_pages: int = 20,
-    num_layers: int = 1,
-    num_kv_heads: int = 2,
-    head_dim: int = 16,
 ) -> configs.CacheConfig:
-  bytes_per_layer_page = page_size * (2 * num_kv_heads) * head_dim * 4
-  total_device_bytes_per_page = bytes_per_layer_page * num_layers
-  total_host_bytes_per_page = bytes_per_layer_page * num_layers
-  gib = 1 << 30
   return configs.CacheConfig(
-      max_device_size_gib=(total_device_bytes_per_page * num_device_pages)
-      / gib,
-      max_host_size_gib=(total_host_bytes_per_page * num_host_pages) / gib,
+      num_device_pages=num_device_pages,
+      num_host_pages=num_host_pages,
       page_size=page_size,
       dtype=jnp.float32,
   )
@@ -59,15 +51,15 @@ def _create_kv_cache_manager(
   mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("tp",))
   with jax.set_mesh(mesh):
     return kv_cache_manager.KVCacheManager(
-        config=_create_cache_config(
-            page_size=page_size,
-            num_device_pages=num_device_pages,
-            num_host_pages=num_host_pages,
-        ),
-        cache_geometries={
-            "cache_0": datatypes.CacheGeometry(
-                num_kv_heads=2, head_dim=16
+        cache_configs={
+            "cache_0": _create_cache_config(
+                page_size=page_size,
+                num_device_pages=num_device_pages,
+                num_host_pages=num_host_pages,
             )
+        },
+        cache_geometries={
+            "cache_0": datatypes.CacheGeometry(num_kv_heads=2, head_dim=16)
         },
     )
 

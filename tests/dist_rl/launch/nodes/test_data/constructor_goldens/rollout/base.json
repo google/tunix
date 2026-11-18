@@ -107,6 +107,7 @@
           "rollout_vanilla_v2_server_mode": false,
           "rollout_vanilla_v2_server_mode_submission_threshold": 0,
           "rollout_vanilla_v2_server_mode_submission_timeout_s": 0.0,
+          "rollout_vanilla_v2_use_full_kvcache_for_sliding_window": true,
           "rollout_vllm_additional_config": null,
           "rollout_vllm_async_scheduling": false,
           "rollout_vllm_delete_dst_buffers": true,

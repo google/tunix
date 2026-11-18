@@ -34,8 +34,6 @@ from tunix.experimental.generate import single_type_kv_cache_manager
 # Sharding tests need up to 4 devices.
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
 
-_GIB = 1 << 30
-
 
 def _create_mesh(
     shape: tuple[int, ...] = (2, 2),
@@ -49,19 +47,15 @@ def _create_cache_config(
     page_size: int = 4,
     num_device_pages: int = 10,
     num_host_pages: int = 10,
-    num_caches: int = 1,
-    num_kv_heads: int = 2,
-    head_dim: int = 16,
     enable_prefix_caching: bool = True,
+    dtype: jax.typing.DTypeLike = jnp.float32,
 ) -> configs.CacheConfig:
-  bytes_per_cache_page = page_size * (2 * num_kv_heads) * head_dim * 4
-  total_bytes_per_page = bytes_per_cache_page * num_caches
   return configs.CacheConfig(
-      max_device_size_gib=(total_bytes_per_page * num_device_pages) / _GIB,
-      max_host_size_gib=(total_bytes_per_page * num_host_pages) / _GIB,
+      num_device_pages=num_device_pages,
+      num_host_pages=num_host_pages,
       page_size=page_size,
       enable_prefix_caching=enable_prefix_caching,
-      dtype=jnp.float32,
+      dtype=dtype,
   )
 
 
@@ -92,17 +86,16 @@ def _create_manager(
   cache_geometries = _create_cache_geometries(
       num_caches=num_caches, cache_to_window_size=cache_to_window_size
   )
-  config = _create_cache_config(
-      num_caches=len(cache_geometries), **config_kwargs
-  )
+  config = _create_cache_config(**config_kwargs)
+  cache_configs = {name: config for name in cache_geometries}
   if jax.sharding.get_mesh().empty:
     with jax.set_mesh(_create_mesh((1,), ("tp",))):
       return kv_cache_manager.KVCacheManager(
-          config=config,
+          cache_configs=cache_configs,
           cache_geometries=cache_geometries,
       )
   return kv_cache_manager.KVCacheManager(
-      config=config,
+      cache_configs=cache_configs,
       cache_geometries=cache_geometries,
   )
 
@@ -237,21 +230,20 @@ class KVCacheManagerInitTest(parameterized.TestCase):
     # Gemma 4's global layers project fewer, wider KV heads than its local
     # ones, so each group's pool must carry its own element shape.
     cfg = configs.CacheConfig(
-        max_device_size_gib=(4 * (4 * 4 * 8 * 4 + 4 * 1 * 16 * 4)) / _GIB,
+        num_device_pages=4,
         page_size=4,
         dtype=jnp.float32,
     )
+    geometries = {
+        "cache_0": datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=8, window_size=8
+        ),
+        "cache_1": datatypes.CacheGeometry(num_kv_heads=1, head_dim=16),
+    }
     with jax.set_mesh(_create_mesh((1,), ("tp",))):
       mgr = kv_cache_manager.KVCacheManager(
-          config=cfg,
-          cache_geometries={
-              "cache_0": datatypes.CacheGeometry(
-                  num_kv_heads=2, head_dim=8, window_size=8
-              ),
-              "cache_1": datatypes.CacheGeometry(
-                  num_kv_heads=1, head_dim=16
-              ),
-          },
+          cache_configs={name: cfg for name in geometries},
+          cache_geometries=geometries,
       )
 
     pages = mgr.get_physical_pages()
@@ -263,9 +255,54 @@ class KVCacheManagerInitTest(parameterized.TestCase):
 
   def test_init_no_caches_raises(self):
     with self.assertRaisesRegex(ValueError, r"(?i)at least one cache"):
-      kv_cache_manager.KVCacheManager(
-          config=_create_cache_config(), cache_geometries={}
+      kv_cache_manager.KVCacheManager(cache_configs={}, cache_geometries={})
+
+  def test_init_mismatched_cache_names_raises(self):
+    with jax.set_mesh(_create_mesh((1,), ("tp",))):
+      with self.assertRaisesRegex(ValueError, "same cache names"):
+        kv_cache_manager.KVCacheManager(
+            cache_configs={"cache_0": _create_cache_config()},
+            cache_geometries={
+                "cache_1": datatypes.CacheGeometry(num_kv_heads=2, head_dim=16)
+            },
+        )
+
+  def test_init_mismatched_page_size_raises(self):
+    geometries = _create_cache_geometries(num_caches=2)
+    with jax.set_mesh(_create_mesh((1,), ("tp",))):
+      with self.assertRaisesRegex(ValueError, "same page_size"):
+        kv_cache_manager.KVCacheManager(
+            cache_configs={
+                "cache_0": _create_cache_config(page_size=4),
+                "cache_1": _create_cache_config(page_size=8),
+            },
+            cache_geometries=geometries,
+        )
+
+  def test_init_mismatched_enable_prefix_caching_raises(self):
+    geometries = _create_cache_geometries(num_caches=2)
+    with jax.set_mesh(_create_mesh((1,), ("tp",))):
+      with self.assertRaisesRegex(ValueError, "same enable_prefix_caching"):
+        kv_cache_manager.KVCacheManager(
+            cache_configs={
+                "cache_0": _create_cache_config(enable_prefix_caching=True),
+                "cache_1": _create_cache_config(enable_prefix_caching=False),
+            },
+            cache_geometries=geometries,
+        )
+
+  def test_init_splits_same_geometry_with_different_page_counts(self):
+    geometries = _create_cache_geometries(num_caches=2)
+    with jax.set_mesh(_create_mesh((1,), ("tp",))):
+      mgr = kv_cache_manager.KVCacheManager(
+          cache_configs={
+              "cache_0": _create_cache_config(num_device_pages=4),
+              "cache_1": _create_cache_config(num_device_pages=8),
+          },
+          cache_geometries=geometries,
       )
+    self.assertEqual(mgr.group_device_page_counts, ((None, 1, 4), (None, 1, 8)))
+    self.assertEqual(mgr.num_device_pages, 4)
 
   def test_init_sharding(self):
     mesh = _create_mesh()
@@ -284,21 +321,20 @@ class KVCacheManagerInitTest(parameterized.TestCase):
   def test_init_sharding_pads_mixed_kv_heads_to_tp_size(self):
     mesh = _create_mesh()
     cfg = configs.CacheConfig(
-        max_device_size_gib=1e-3,
+        num_device_pages=4,
         page_size=4,
         dtype=jnp.bfloat16,
     )
+    geometries = {
+        "local": datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=8, window_size=8
+        ),
+        "global": datatypes.CacheGeometry(num_kv_heads=1, head_dim=16),
+    }
     with jax.set_mesh(mesh):
       mgr = kv_cache_manager.KVCacheManager(
-          config=cfg,
-          cache_geometries={
-              "local": datatypes.CacheGeometry(
-                  num_kv_heads=2, head_dim=8, window_size=8
-              ),
-              "global": datatypes.CacheGeometry(
-                  num_kv_heads=1, head_dim=16
-              ),
-          },
+          cache_configs={name: cfg for name in geometries},
+          cache_geometries=geometries,
       )
 
     pages = mgr.get_physical_pages()
@@ -309,19 +345,6 @@ class KVCacheManagerInitTest(parameterized.TestCase):
     self.assertEqual(pages["global"].sharding, expected_sharding)
     self.assertEqual(pages["local"].shape[2:], (2, 2, 8))
     self.assertEqual(pages["global"].shape[2:], (2, 2, 16))
-
-  def test_init_insufficient_device_bytes_raises(self):
-    cfg = configs.CacheConfig(
-        page_size=4,
-        dtype=jnp.float32,
-        max_device_size_gib=10 / _GIB,
-    )
-    with jax.set_mesh(_create_mesh((1,), ("tp",))):
-      with self.assertRaisesRegex(ValueError, r"Cannot allocate 0 device pages"):
-        kv_cache_manager.KVCacheManager(
-            config=cfg,
-            cache_geometries=_create_cache_geometries(num_caches=1),
-        )
 
 
 class SyncRequestStateTest(parameterized.TestCase):
@@ -830,6 +853,60 @@ class InspectionTest(parameterized.TestCase):
     np.testing.assert_array_equal(
         mgr.get_physical_pages()["cache_0"], old_pages["cache_0"]
     )
+
+  def test_asymmetric_local_and_global_pools_and_prefix_caching(self):
+    geometries = {
+        "local_0": datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=16, window_size=8
+        ),
+        "local_1": datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=16, window_size=8
+        ),
+        "local_2": datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=16, window_size=8
+        ),
+        "local_3": datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=16, window_size=8
+        ),
+        "global_0": datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=16, window_size=None
+        ),
+    }
+    local_cfg = _create_cache_config(
+        page_size=4, num_device_pages=10, num_host_pages=0
+    )
+    global_cfg = _create_cache_config(
+        page_size=4, num_device_pages=460, num_host_pages=0
+    )
+    cache_configs = {
+        name: global_cfg if geom.window_size is None else local_cfg
+        for name, geom in geometries.items()
+    }
+    with jax.set_mesh(_create_mesh((1,), ("tp",))):
+      mgr = kv_cache_manager.KVCacheManager(
+          cache_configs=cache_configs,
+          cache_geometries=geometries,
+      )
+
+    self.assertEqual(mgr.group_device_page_counts, ((8, 4, 10), (None, 1, 460)))
+    self.assertEqual(mgr.num_device_pages, 460)
+
+    # A 26-page (104-token) sequence exceeds the 10-page local pool while
+    # evicting out-of-window pages and retaining all 26 global pages.
+    tokens = list(range(1, 106))
+    req1 = _create_request(req_id="r1", prompt_token_ids=tokens)
+    for step in range(26):
+      mgr.sync_request_state(req1)
+      self.assertTrue(mgr.allocate_slots(req1, num_new_tokens=4))
+      req1.num_computed_tokens = (step + 1) * 4
+    mgr.release_request(req1)
+
+    req2 = _create_request(req_id="r2", prompt_token_ids=tokens)
+    mgr.sync_request_state(req2)
+    n_hit, computed = mgr.get_computed_pages(req2)
+    self.assertEqual(n_hit, 26)
+    self.assertLen(computed[1], 26)
+    self.assertEqual(sum(p is not None for p in computed[0]), 2)
 
 
 if __name__ == "__main__":
