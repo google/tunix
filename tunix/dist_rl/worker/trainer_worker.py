@@ -268,8 +268,20 @@ def _compute_per_token_logps(
           if payload.routed_experts is None
           else jnp.asarray(payload.routed_experts)
       ),
+      token_mask=(
+          None
+          if payload.token_mask is None
+          else jnp.asarray(payload.token_mask)
+      ),
   )
   return cast(jax.Array, logps)
+
+
+def _token_mask_rows(
+    token_mask: np.ndarray | None, rows: slice
+) -> np.ndarray | None:
+  """Returns `token_mask[rows]` as booleans, or None without a mask."""
+  return None if token_mask is None else np.asarray(token_mask[rows], bool)
 
 
 class TrainerWorker(abstract_worker.Worker):
@@ -812,6 +824,7 @@ class TrainerWorker(abstract_worker.Worker):
               segment_ids=None if seg_ids is None else seg_ids[sl],
               segment_positions=None if seg_pos is None else seg_pos[sl],
               routed_experts=None if routed is None else routed[sl],
+              token_mask=_token_mask_rows(items.token_mask, sl),
           )
           outs.append(trainer.fwd_only(payload))
         result = np.asarray(jnp.concatenate(outs, axis=0), dtype=np.float32)

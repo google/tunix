@@ -683,6 +683,7 @@ class BatchAssembler(Generic[T], Protocol):
       with_routed_experts: bool = False,
       routed_experts_encode_mode: packing.RoutedExpertsEncodeMode = "auto",
       score_centering_top_k: int | None = None,
+      with_completion_attention_mask: bool = False,
   ) -> datatypes.RLTrainerPayload:
     """Builds a synthetic microbatch with the exact static layout `feed()` emits.
 
@@ -711,6 +712,10 @@ class BatchAssembler(Generic[T], Protocol):
         `metadata["routed_experts_encode_fn"]` when `with_routed_experts=True`.
       score_centering_top_k: Width `k` of the `old_topk_*` fields real
         payloads carry for Score Centering, or None when they carry none.
+      with_completion_attention_mask: Whether padded real payloads carry an
+        explicit boolean `completion_attention_mask` (e.g. for on-policy
+        distillation). Sequence-packed assemblers ignore this flag because they
+        isolate sequences with `segment_ids`.
 
     Returns:
       A batched payload whose `jax.tree.structure`, shapes and dtypes match
@@ -1440,10 +1445,14 @@ class SequencePackedBatchAssembler:
       with_routed_experts: bool = False,
       routed_experts_encode_mode: packing.RoutedExpertsEncodeMode = "auto",
       score_centering_top_k: int | None = None,
+      with_completion_attention_mask: bool = False,
   ) -> datatypes.RLTrainerPayload:
     """Builds a zero-filled `[batch_size, max_packed_len]` dummy payload."""
     if score_centering_top_k is not None:
       raise ValueError("Score Centering does not support sequence packing.")
+    # Packed batches isolate sequences with `segment_ids` and never carry
+    # `completion_attention_mask` (`with_opd_attention_mask` leaves them None).
+    del with_completion_attention_mask
     shape = (self.batch_size, self.max_packed_len)
     max_segments = packing.effective_max_segments(
         self.max_packed_len, self.max_segments_per_packed_row
@@ -1682,6 +1691,7 @@ class PaddedBatchAssembler:
       with_routed_experts: bool = False,
       routed_experts_encode_mode: packing.RoutedExpertsEncodeMode = "auto",
       score_centering_top_k: int | None = None,
+      with_completion_attention_mask: bool = False,
   ) -> datatypes.RLTrainerPayload:
     """Builds a zero-filled `[batch_size, P]` / `[batch_size, C]` dummy payload."""
     prompt_shape = (self.batch_size, self.max_prompt_length)
@@ -1703,6 +1713,11 @@ class PaddedBatchAssembler:
         completion_ids=np.zeros(completion_shape, dtype=np.int32),
         completion_mask=np.zeros(completion_shape, dtype=np.float32),
         advantages=np.zeros(completion_shape, dtype=np.float32),
+        completion_attention_mask=(
+            np.zeros(completion_shape, dtype=np.bool_)
+            if with_completion_attention_mask
+            else None
+        ),
         old_per_token_logps=_zeros_or_none(
             with_old_per_token_logps, completion_shape
         ),

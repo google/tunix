@@ -3578,6 +3578,49 @@ class BuildDummyPayloadTest(parameterized.TestCase):
     self.assertEqual(dummy.routed_experts.dtype, np.int16)
     self.assertIn("routed_experts_encode_fn", dummy.metadata)
 
+  def test_dummy_payload_with_completion_attention_mask_matches_real_structure(
+      self,
+  ):
+    padded = batch_assembly.PaddedBatchAssembler(
+        batch_size=3,
+        max_prompt_length=8,
+        max_response_length=6,
+        pad_id=7,
+        num_generations=3,
+        mini_batch_size=1,
+    )
+    dummy = padded.build_dummy_payload(
+        with_old_per_token_logps=True,
+        with_ref_per_token_logps=False,
+        with_completion_attention_mask=True,
+    )
+    real = dataclasses.replace(
+        self._real_microbatch(
+            padded,
+            prompt_len=5,
+            completion_len=4,
+            with_old_per_token_logps=True,
+            with_ref_per_token_logps=False,
+        ),
+        completion_attention_mask=np.ones((3, 6), dtype=np.bool_),
+    )
+    self._assert_same_jit_signature(dummy, real)
+    self.assertEqual(dummy.completion_attention_mask.dtype, np.bool_)
+
+    packed = batch_assembly.SequencePackedBatchAssembler(
+        batch_size=2,
+        num_generations=4,
+        mini_batch_size=1,
+        max_packed_len=16,
+        pad_id=7,
+    )
+    packed_dummy = packed.build_dummy_payload(
+        with_old_per_token_logps=True,
+        with_ref_per_token_logps=False,
+        with_completion_attention_mask=True,
+    )
+    self.assertIsNone(packed_dummy.completion_attention_mask)
+
   @parameterized.named_parameters(
       ("padded_auto_u8", "padded", "auto", 8, 2, (3, 14, 3, 2), np.uint8),
       (

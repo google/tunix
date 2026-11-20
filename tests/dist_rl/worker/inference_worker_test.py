@@ -225,6 +225,25 @@ class InferenceWorkerTest(absltest.TestCase):
     self.assertEqual(result.error.error_type, "ValueError")
     self.assertIn("segment_ids and segment_positions", result.error.message)
 
+  def test_compute_logps_forwards_token_mask_per_chunk(self):
+    mask_chunks = []
+
+    class _MaskedCore(_StubCore):
+
+      def get_ref_per_token_logps(self, *args, token_mask=None, **kwargs):
+        mask_chunks.append(np.asarray(token_mask))
+        return super().get_ref_per_token_logps(*args, **kwargs)
+
+    # Real tokens equal to pad_id=0 stay valid; only padding columns are not.
+    token_mask = np.array([[0, 1, 1, 1, 0], [1, 1, 1, 0, 0]], dtype=np.bool_)
+    req = _logprobs_request(batch=2, token_mask=token_mask)
+
+    result = _worker(_MaskedCore(), chunk_size=1).compute_logps(req)
+
+    self.assertIsNone(result.error)
+    self.assertLen(mask_chunks, 2)
+    np.testing.assert_array_equal(np.concatenate(mask_chunks), token_mask)
+
   def test_per_token_logps_rejects_unpadded_trajectory_items(self):
     item = datatypes.TrajectoryItem(
         group_index=0,
