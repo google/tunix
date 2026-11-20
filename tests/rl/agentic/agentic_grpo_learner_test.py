@@ -357,10 +357,12 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
         ValueError, "num_generations must be greater than 1"
     ):
       agentic_grpo_learner.GRPOConfig(num_generations=1)
-    with self.assertRaisesRegex(
-        ValueError, "loss_algo should be either grpo or gspo-token"
-    ):
+    with self.assertRaisesRegex(ValueError, "loss_algo must be one of"):
       agentic_grpo_learner.GRPOConfig(loss_algo="invalid")
+    with self.assertRaisesRegex(
+        ValueError, "epsilon_c is not supported with loss_algo='cispo'"
+    ):
+      agentic_grpo_learner.GRPOConfig(loss_algo="cispo", epsilon_c=3.0)
     with self.assertRaisesRegex(ValueError, "positive int or None"):
       agentic_grpo_learner.GRPOConfig(max_consecutive_filtered_groups=0)
     with self.assertRaisesRegex(
@@ -658,7 +660,7 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
       ]
       self.assertIn(4, chunk_sizes)
 
-  @parameterized.parameters("grpo", "gspo-token")
+  @parameterized.parameters("grpo", "gspo-token", "cispo")
   def test_grpo_loss_fn(self, loss_algo):
     batch_size, seq_len = 2, 8
     prompt_ids = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
