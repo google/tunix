@@ -132,6 +132,7 @@ class GRPOConfig(agentic_rl_learner.AgenticRLConfig):
       )
     self._validate_drop_zero_variance_groups()
     self._validate_sampler_is_and_rs_options()
+    self._validate_mimo_config()
 
 
 TGrpoConfig = TypeVar("TGrpoConfig", bound=GRPOConfig)
