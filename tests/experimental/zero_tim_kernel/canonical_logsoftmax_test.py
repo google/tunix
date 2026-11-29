@@ -426,6 +426,53 @@ class VocabParallelLogSoftmaxTest(parameterized.TestCase):
             interpret=True,
         )
 
+  def test_neginf_topk_topp_and_all_masked_rows(self):
+    # Test both V=4096 (4 tiles -> padded summary cols) and V=8192 (8 tiles ->
+    # no padded summary cols) so all-masked rows exercise both summary paths.
+    rng = np.random.default_rng(7801)
+    for vocab in (4096, 8192):
+      full = rng.standard_normal((4, vocab)).astype(np.float32) * 3.0
+      masked = np.full((4, vocab), -np.inf, dtype=np.float32)
+      # Row 0: top-20 concentrated in tile 0 (tiles 1..end are all -inf).
+      masked[0, :20] = np.linspace(1.0, 5.0, 20, dtype=np.float32)
+      # Row 1: unmasked finite row (must stay 0-ULP bit-identical vs alone).
+      masked[1, :] = full[1, :]
+      # Row 2: top-p style sparse mask across non-contiguous tiles.
+      top_p_idx = np.array([10, 2500, vocab - 1], dtype=np.int32)
+      top_p_vals = np.array([2.0, 4.5, -1.0], dtype=np.float32)
+      masked[2, top_p_idx] = top_p_vals
+      # Row 3: all-masked row (every vocab column is -inf).
+
+      lg = jnp.asarray(masked, dtype=jnp.float32)
+      tokens = jnp.asarray([19, 100, 2500, 0], dtype=jnp.int32)
+      lsm = np.asarray(
+          canonical_logsoftmax.log_softmax(lg, interpret=True), dtype=np.float32
+      )
+      lp = np.asarray(
+          canonical_logsoftmax.token_logprobs(lg, tokens, interpret=True),
+          dtype=np.float32,
+      )
+      self.assertFalse(np.any(np.isnan(lsm)), f"NaN in log_softmax V={vocab}")
+      self.assertFalse(np.any(np.isnan(lp)), f"NaN in token_logprobs V={vocab}")
+
+      want_r0 = -float(
+          np.log(np.exp(masked[0, :20].astype(np.float64) - 5.0).sum())
+      )
+      want_r2 = -float(
+          np.log(np.exp(top_p_vals.astype(np.float64) - 4.5).sum())
+      )
+      np.testing.assert_allclose(lp[0], want_r0, rtol=0, atol=3e-6)
+      np.testing.assert_allclose(lp[2], want_r2, rtol=0, atol=3e-6)
+      self.assertTrue(np.isneginf(lp[3]))
+      self.assertTrue(np.all(np.isneginf(lsm[3])))
+      self.assertTrue(np.all(np.isneginf(lsm[0, 20:])))
+
+      # Unmasked finite row is 0-ULP bit-identical vs running alone.
+      solo = canonical_logsoftmax.log_softmax(
+          jnp.asarray(full[1:2], dtype=jnp.float32), interpret=True
+      )
+      test_utils.assert_bitwise_equal(jnp.asarray(lsm[1:2]), solo)
+
 
 if __name__ == "__main__":
   absltest.main()
