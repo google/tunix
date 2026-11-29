@@ -30,7 +30,6 @@ from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.nodes import ici_slice_worker
 from tunix.dist_rl.launch.nodes import node_utils
-from tunix.utils import subworld_checkpoint
 
 _BASE_ICI_ARGV = [
     "cluster_config.target=k8s",
@@ -114,11 +113,6 @@ class IciSliceWorkerTest(parameterized.TestCase):
         mock.patch.object(jax.distributed, "initialize", jax_init),
         mock.patch.object(jax.distributed, "shutdown", jax_shutdown),
         mock.patch.object(ocp_multihost, "sync_global_processes", exit_barrier),
-        mock.patch.object(
-            subworld_checkpoint,
-            "enable_distributed_process_ids",
-            side_effect=lambda: call_order.append("enable_distributed_ids"),
-        ),
         mock.patch.object(jax, "process_index", return_value=rank),
         mock.patch.object(jax, "process_count", return_value=4),
         mock.patch.object(
@@ -139,7 +133,6 @@ class IciSliceWorkerTest(parameterized.TestCase):
         [
             "prepare_env",
             "jax_initialize",
-            "enable_distributed_ids",
             "initialize_runtime",
             f"{expected_role}_main",
             "exit_barrier",
@@ -214,9 +207,6 @@ class IciSliceWorkerTest(parameterized.TestCase):
     ctx = _fake_context()
     with (
         mock.patch.object(jax.distributed, "initialize"),
-        mock.patch.object(
-            subworld_checkpoint, "enable_distributed_process_ids"
-        ),
         mock.patch.object(jax, "process_index", return_value=0),
         mock.patch.object(jax, "process_count", return_value=3),
     ):
@@ -264,9 +254,6 @@ class IciSliceWorkerTest(parameterized.TestCase):
         mock.patch.object(
             ocp_multihost, "sync_global_processes"
         ) as exit_barrier,
-        mock.patch.object(
-            subworld_checkpoint, "enable_distributed_process_ids"
-        ),
         mock.patch.object(jax, "process_index", return_value=0),
         mock.patch.object(jax, "process_count", return_value=4),
         mock.patch.object(

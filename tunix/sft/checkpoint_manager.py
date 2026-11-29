@@ -163,8 +163,6 @@ class CheckpointManager:
     self._checkpointer: ocp.training.Checkpointer | None = None
     self._options = checkpoint_options.resolve_checkpointing_defaults(options)
     if root_directory:
-      if subworld_checkpoint.is_subworld(self._options.active_processes):
-        subworld_checkpoint.allow_subworld_root_directory_creation()
       self._checkpointer = ocp.training.Checkpointer(
           root_directory,
           context=self._context,

@@ -38,6 +38,7 @@ from absl import app
 import numpy as np
 from tunix.dist_rl.testing import ici_testing
 
+
 def _run_worker(cfg: dict[str, Any]) -> None:
   """Initializes CPU Gloo JAX and serves worker commands over IPC."""
   if cfg["role"] == "trainer":
@@ -61,10 +62,8 @@ def _run_worker(cfg: dict[str, Any]) -> None:
   from tunix.dist_rl.weight_sync import ici_weight_sync_delegate
   from tunix.sft import checkpoint_options
   from tunix.utils import subworld_checkpoint
-  # pylint: enable=g-import-not-at-top
 
-  # Every process, rollouts included, joins as `ici_slice_worker` does.
-  subworld_checkpoint.enable_distributed_process_ids()
+  # pylint: enable=g-import-not-at-top
 
   class _TinyLinear(nnx.Module):
     """Tiny 2-parameter NNX module sharded across the trainer's FSDP mesh."""
@@ -401,9 +400,7 @@ def _run_worker(cfg: dict[str, Any]) -> None:
       return True
 
   worker: Any = (
-      _TrainerWorkerProc()
-      if cfg["role"] == "trainer"
-      else _RolloutWorkerProc()
+      _TrainerWorkerProc() if cfg["role"] == "trainer" else _RolloutWorkerProc()
   )
   ici_testing.serve_worker_ipc(
       int(cfg["control_port"]), int(cfg["rank"]), worker

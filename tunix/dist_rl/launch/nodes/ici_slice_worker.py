@@ -39,14 +39,12 @@ import sys
 import threading
 from typing import NoReturn
 
-from absl import flags
 import jax
 from orbax.checkpoint import multihost as ocp_multihost
 from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
-from tunix.utils import subworld_checkpoint
 
 # Slack on top of the trainer's async checkpoint deadline for the skew between
 # the orchestrator's stop RPCs; equals JAX's default shutdown barrier timeout.
@@ -151,9 +149,6 @@ def dispatch_slice_worker(
   # initialize here first; `initialize_runtime` then skips JAX initialization.
   barrier_timeout_s = _shutdown_barrier_timeout_s(hp)
   jax.distributed.initialize(shutdown_timeout_seconds=barrier_timeout_s)
-  # Collective over the whole world: trainers checkpoint on a subset of
-  # processes, which needs Orbax to agree on distributed task ids.
-  subworld_checkpoint.enable_distributed_process_ids()
   process_context.initialize_runtime(hp.cluster_targets.trainer)
   rank = int(jax.process_index())
   world_size = int(jax.process_count())
@@ -258,14 +253,6 @@ def main(
       format="%(asctime)s - [IciSliceWorker] %(message)s",
       force=True,
   )
-  if not flags.FLAGS.is_parsed():
-    flags.FLAGS(
-        [
-            sys.argv[0] if sys.argv else "ici_slice_worker",
-            f"--{subworld_checkpoint.ORBAX_DISTRIBUTED_ID_FLAG}=true",
-        ],
-        known_only=True,
-    )
   try:
     dispatch_slice_worker(argv, context=context)
   except SystemExit as exc:

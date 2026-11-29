@@ -107,17 +107,42 @@ def _assert_shards_equal(
       np.testing.assert_array_equal(orig_opt, got_opt)
 
 
+def _orbax_supports_subworld_create(probe_dir: str) -> bool:
+  """Returns whether installed Orbax supports `create=True` with sub-worlds."""
+  import orbax.checkpoint as ocp  # pylint: disable=g-import-not-at-top
+
+  try:
+    mgr = ocp.CheckpointManager(
+        probe_dir,
+        options=ocp.CheckpointManagerOptions(
+            create=True,
+            multiprocessing_options=ocp.options.MultiprocessingOptions(
+                active_processes={0}
+            ),
+        ),
+    )
+  except NotImplementedError:
+    return False
+  mgr.close()
+  return True
+
+
 @absltest.skipUnless(
     ici_testing.gloo_available(), "needs JAX CPU collectives (gloo)"
 )
 class MultiHostSubworldCheckpointE2ETest(absltest.TestCase):
 
   def test_multihost_actor_ici_and_subworld_checkpoint_save_restore(self):
+    tmpdir = self.create_tempdir().full_path
+    if not _orbax_supports_subworld_create(os.path.join(tmpdir, "probe")):
+      self.skipTest(
+          "Requires Orbax with google/orbax#3828"
+          " (create=True with active_processes)"
+      )
     # Deliberately assign trainer replicas to non-zero-primary ranks {1, 2} and
     # rollouts to {0, 3} (mirroring GKE TPU torus coordinate rank assignment).
     trainer_ranks = [2, 1]  # replica 0 -> rank 2, replica 1 -> rank 1
     rollout_ranks = [0, 3]  # replica 0 -> rank 0, replica 1 -> rank 3
-    tmpdir = self.create_tempdir().full_path
     ckpt_dir = os.path.join(tmpdir, "v1_ckpt")
     v0_dir = os.path.join(tmpdir, "v0_params")
 
