@@ -52,10 +52,11 @@ def place_array_on_target(
           f'(current sharding={arr.sharding}, target={target}).'
       )
   if isinstance(target, shd.Sharding) and not target.is_fully_addressable:
-    host_arr = np.asarray(jax.device_get(arr))
-    return jax.make_array_from_callback(
-        host_arr.shape, target, lambda idx: host_arr[idx]
-    )
+    with jax.transfer_guard('allow'):
+      host_arr = np.asarray(jax.device_get(arr))
+      return jax.make_array_from_callback(
+          host_arr.shape, target, lambda idx: host_arr[idx]
+      )
   with jax.transfer_guard('allow'):
     return jax.device_put(arr, target)
 

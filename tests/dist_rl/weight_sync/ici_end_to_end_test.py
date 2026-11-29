@@ -23,7 +23,10 @@ with the real `IciHandler`, against the real `IciSourceSynchronizer` and
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import math
+from multiprocessing import connection
 import os
 import threading
 import time
@@ -31,10 +34,13 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
-from tunix.dist_rl.weight_sync import ici_handler
 from tunix.dist_rl.testing import ici_testing
+from tunix.dist_rl.weight_sync import ici_handler
+from tunix.dist_rl.weight_sync import ici_synchronizer
+from tunix.dist_rl.weight_sync import ici_weight_sync_delegate
 from tunix.dist_rl.weight_sync import weight_sync
 
 _STARTUP_TIMEOUT_S = 90.0
@@ -382,6 +388,127 @@ class IciHandlerTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(ValueError, "needs 'ici'"):
       handler.register_work_unit(tcp)
+
+
+class IciHandlerValidationAndEndpointTest(absltest.TestCase):
+
+  def test_handler_validates_chunk_bytes_timeout_and_devices_per_process(self):
+    with self.assertRaisesRegex(ValueError, "chunk_bytes"):
+      ici_handler.IciHandler(lambda: [], chunk_bytes=0)
+    with self.assertRaisesRegex(ValueError, "chunk_bytes"):
+      ici_handler.IciHandler(lambda: [], chunk_bytes=True)
+    for bad_timeout in (0, -1.0, math.nan, math.inf, True):
+      with self.assertRaisesRegex(ValueError, "check_timeout_s"):
+        ici_handler.IciHandler(lambda: [], check_timeout_s=bad_timeout)
+
+    handler = ici_handler.IciHandler(lambda: [])
+    bad_meta = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId(job_name="trainer"),
+        variables=(
+            weight_sync.TensorMetadata(
+                name="w",
+                shape=(4,),
+                mesh_shape=(1,),
+                layout=(0,),
+                item_size=4,
+                layer_idx=0,
+                dtype="float32",
+            ),
+        ),
+        transport_mode=ici_handler.TRANSPORT_MODE,
+        process_indices=(0,),
+        devices_per_process=-1,
+    )
+    with self.assertRaisesRegex(ValueError, "positive devices_per_process"):
+      handler.register_work_unit(bad_meta)
+
+  def test_source_synchronizer_is_thread_safe(self):
+    sync = ici_synchronizer.IciSourceSynchronizer(job_name="trainer")
+    state = {"w": jnp.ones((4,), dtype=jnp.float32)}
+    errors: list[BaseException] = []
+
+    def _writer():
+      try:
+        for _ in range(25):
+          sync.bind(state)
+          sync.release()
+      except BaseException as exc:  # pylint: disable=broad-exception-caught
+        errors.append(exc)
+
+    def _reader():
+      try:
+        for _ in range(25):
+          _ = sync.bound
+          _ = sync.metrics()
+          sync.check({"plan": None})
+      except BaseException as exc:  # pylint: disable=broad-exception-caught
+        errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_writer),
+        threading.Thread(target=_reader),
+    ]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join()
+    self.assertEmpty(errors)
+
+  def test_delegate_warns_on_unexpected_kwargs_and_evaluates_noop_under_lock(
+      self,
+  ):
+    with self.assertLogs(level="WARNING") as logs:
+      delegate = ici_weight_sync_delegate.IciWeightSyncDelegate(
+          server_id="rollout-0",
+          free_kv_cache_during_sync=False,
+      )
+    self.assertTrue(
+        any("ignoring unexpected arguments" in msg for msg in logs.output)
+    )
+
+    # Simulate a duplicate weight_sync RPC where the first call updates
+    # _version while holding _lock; the second call's noop_return must observe
+    # the updated version evaluated under _lock, not a stale pre-lock capture.
+    entered = threading.Event()
+    proceed = threading.Event()
+    req = ici_testing.FakeSyncRequest(
+        {"policy_version": 7, "req_id": "r1", "uuid": 1}
+    )
+    delegate._tracker.admit(req, "prepared")
+    delegate._tracker.complete(req, "prepared")
+
+    def _slow_validate(sync_request):
+      del sync_request
+      entered.set()
+      proceed.wait(timeout=5.0)
+      delegate._version = 7
+      return 7
+
+    with mock.patch.object(
+        delegate, "_validate_and_verify_transfer", side_effect=_slow_validate
+    ):
+
+      async def _run_concurrent():
+        first = asyncio.create_task(delegate.weight_sync(req))
+        await asyncio.to_thread(entered.wait, 5.0)
+        second = asyncio.create_task(delegate.weight_sync(req))
+        await asyncio.sleep(0.05)
+        proceed.set()
+        return await asyncio.gather(first, second)
+
+      v1, v2 = asyncio.run(_run_concurrent())
+    self.assertEqual(v1, 7)
+    self.assertEqual(v2, 7)
+
+  def test_accept_with_timeout_raises_timeout_error_without_private_socket(
+      self,
+  ):
+    listener = connection.Listener(("127.0.0.1", 0))
+    try:
+      with self.assertRaises(TimeoutError):
+        ici_testing.accept_with_timeout(listener, timeout_s=0.05)
+    finally:
+      listener.close()
 
 
 if __name__ == "__main__":

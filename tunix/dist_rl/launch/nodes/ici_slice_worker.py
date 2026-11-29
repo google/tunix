@@ -23,9 +23,10 @@ shared ICI JobSet initializes the JAX distributed runtime first, then assigns:
     (contiguous high-rank sub-torus)
 
 Once the node's `main` returns, every process waits at an exit barrier, calls
-`jax.distributed.shutdown()`, and exits without interpreter teardown. The coordination service runs in
-distributed task 0, which can be a rollout process and exits as soon as the
-shutdown barrier passes, so no process may call it after the barrier.
+`jax.distributed.shutdown()`, and exits without interpreter teardown. The
+coordination service runs in distributed task 0, which can be a rollout process
+and exits as soon as the shutdown barrier passes, so no process may call it
+after the barrier.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ import sys
 import threading
 from typing import NoReturn
 
+from absl import flags
 import jax
 from orbax.checkpoint import multihost as ocp_multihost
 from tunix.common import datatypes as common_datatypes
@@ -45,7 +47,6 @@ from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.utils import subworld_checkpoint
-
 
 # Slack on top of the trainer's async checkpoint deadline for the skew between
 # the orchestrator's stop RPCs; equals JAX's default shutdown barrier timeout.
@@ -68,12 +69,19 @@ def _shutdown_barrier_timeout_s(hp: resolve_config.DistHyperParameters) -> int:
   Args:
     hp: Validated distributed RL configuration.
 
+  Returns:
+    The barrier timeout in seconds (`timeout_secs + _SHUTDOWN_BARRIER_SLACK_S`).
+
   Raises:
     ValueError: If `checkpointing_options.timeout_secs` is not a positive int.
   """
   options = hp.config_mapping("rl_training_config")["checkpointing_options"]
   timeout_s = options["timeout_secs"]
-  if not isinstance(timeout_s, int) or timeout_s <= 0:
+  if (
+      isinstance(timeout_s, bool)
+      or not isinstance(timeout_s, int)
+      or timeout_s <= 0
+  ):
     raise ValueError(
         "ici_slice_worker requires a positive int"
         " rl_training_config.checkpointing_options.timeout_secs to size the"
@@ -85,11 +93,19 @@ def _shutdown_barrier_timeout_s(hp: resolve_config.DistHyperParameters) -> int:
 def _validate_slice_config(
     hp: resolve_config.DistHyperParameters,
 ) -> tuple[int, int]:
-  """Validates shared-slice ICI invariants and returns replica counts."""
-  if (
-      hp.cluster_targets.weight_sync_mode
-      != common_datatypes.WeightSyncMode.ICI
-  ):
+  """Validates shared-slice ICI invariants and returns replica counts.
+
+  Args:
+    hp: Validated distributed RL configuration.
+
+  Returns:
+    A `(trainer_replicas, rollout_replicas)` tuple.
+
+  Raises:
+    ValueError: If `weight_sync_config.mode` is not `'ici'` or trainer and
+      rollout execution targets do not match.
+  """
+  if hp.cluster_targets.weight_sync_mode != common_datatypes.WeightSyncMode.ICI:
     raise ValueError(
         "ici_slice_worker requires weight_sync_config.mode='ici', got"
         f" {hp.cluster_targets.weight_sync_mode!r}."
@@ -128,6 +144,9 @@ def dispatch_slice_worker(
       hp.cluster_targets.trainer,
       weight_sync_mode=hp.cluster_targets.weight_sync_mode,
   )
+  # Apply shared library env vars (`VERIFY_WEIGHTS`, `TPU_RAIDEN_DATA_NICS`,
+  # etc.) before `jax.distributed.initialize()` loads libtpu/JAX.
+  node_utils.apply_library_env(hp, "trainer")
   # The context initializes JAX with the default 300 s shutdown barrier, so
   # initialize here first; `initialize_runtime` then skips JAX initialization.
   barrier_timeout_s = _shutdown_barrier_timeout_s(hp)
@@ -185,19 +204,34 @@ def dispatch_slice_worker(
   jax.distributed.shutdown()
 
 
-def _exit_after_shutdown() -> NoReturn:
-  """Exits with code 0, skipping the interpreter teardown.
+def _exit_after_shutdown(*, exit_code: int = 0) -> NoReturn:
+  """Exits with `exit_code`, skipping the interpreter teardown.
 
   The teardown destroys the JAX backend client, which may still call the
   coordination service after `jax.distributed.shutdown()`. That service has
   exited with distributed task 0 by then, and on GKE a call to an exited pod
   hangs until its deadline (minutes) instead of failing fast.
+
+  Args:
+    exit_code: Process exit status (0 on clean shutdown, non-zero on failure).
   """
-  logging.info("JAX is shut down; exiting.")
+  logging.info("Exiting slice worker with code %d.", exit_code)
   logging.shutdown()
   sys.stdout.flush()
   sys.stderr.flush()
-  os._exit(0)
+  # TODO(tunix-dev): Remove os._exit once GKE libtpu teardown no longer hangs
+  # after `jax.distributed.shutdown()` or coordination-service exit.
+  os._exit(exit_code)
+
+
+def _exit_code_for_system_exit(exc: SystemExit) -> int:
+  """Returns the integer process exit status for a `SystemExit`."""
+  if exc.code is None:
+    return 0
+  if isinstance(exc.code, int):
+    return exc.code
+  logging.error("%s", exc.code)
+  return 1
 
 
 def main(
@@ -224,8 +258,29 @@ def main(
       format="%(asctime)s - [IciSliceWorker] %(message)s",
       force=True,
   )
-  dispatch_slice_worker(argv, context=context)
-  _exit_after_shutdown()
+  if not flags.FLAGS.is_parsed():
+    flags.FLAGS(
+        [
+            sys.argv[0] if sys.argv else "ici_slice_worker",
+            f"--{subworld_checkpoint.ORBAX_DISTRIBUTED_ID_FLAG}=true",
+        ],
+        known_only=True,
+    )
+  try:
+    dispatch_slice_worker(argv, context=context)
+  except SystemExit as exc:
+    if jax.distributed.is_initialized():
+      _exit_after_shutdown(exit_code=_exit_code_for_system_exit(exc))
+    raise
+  except BaseException:
+    if jax.distributed.is_initialized():
+      logging.exception(
+          "Slice worker failed after JAX initialization; exiting non-zero"
+          " without interpreter teardown."
+      )
+      _exit_after_shutdown(exit_code=1)
+    raise
+  _exit_after_shutdown(exit_code=0)
 
 
 if __name__ == "__main__":

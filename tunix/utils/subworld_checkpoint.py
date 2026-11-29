@@ -26,6 +26,7 @@ and `configure_v1_context(...)` to the Orbax v1 `Context`, after calling
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
+import itertools
 import tempfile
 import threading
 from typing import Any
@@ -35,10 +36,10 @@ from absl import logging
 from etils import epath
 import jax
 import numpy as np
-import orbax.checkpoint as ocp_v0
 from orbax.checkpoint import checkpoint_manager as ocp_cm
 from orbax.checkpoint import multihost as ocp_multihost
 from orbax.checkpoint import v1 as ocp_v1
+import orbax.checkpoint as ocp_v0
 
 
 def mesh_process_indices(mesh: jax.sharding.Mesh | None) -> frozenset[int]:
@@ -90,13 +91,13 @@ def is_subworld(active_processes: Collection[int] | None) -> bool:
   return len(frozenset(int(p) for p in active_processes)) < world_size
 
 
-_ORBAX_DISTRIBUTED_ID_FLAG = "experimental_orbax_use_distributed_process_id"
+ORBAX_DISTRIBUTED_ID_FLAG = "experimental_orbax_use_distributed_process_id"
 
 
 def _orbax_uses_distributed_ids() -> bool:
   """Returns whether Orbax v0 uses distributed task ids as process indices."""
   return flags.FLAGS.is_parsed() and bool(
-      flags.FLAGS[_ORBAX_DISTRIBUTED_ID_FLAG].value
+      flags.FLAGS[ORBAX_DISTRIBUTED_ID_FLAG].value
   )
 
 
@@ -110,18 +111,26 @@ def enable_distributed_process_ids() -> None:
   for device ownership. Every process of the JAX world must call it once right
   after `jax.distributed.initialize`, including those that never checkpoint.
 
+  Callers must ensure `absl.flags.FLAGS` is already parsed before calling this
+  function (e.g., via `absl.app` or by parsing `--{ORBAX_DISTRIBUTED_ID_FLAG}`
+  at the binary entrypoint).
+
   Raises:
-    RuntimeError: If the Orbax flag does not take effect.
+    RuntimeError: If `absl.flags.FLAGS` is unparsed or the Orbax flag does not
+      take effect.
   """
-  if flags.FLAGS.is_parsed():
-    flags.FLAGS[_ORBAX_DISTRIBUTED_ID_FLAG].value = True
-  else:
-    # Orbax ignores flags until absl parses them; parse only this one.
-    flags.FLAGS(
-        ["tunix", f"--{_ORBAX_DISTRIBUTED_ID_FLAG}=true"], known_only=True
+  if not flags.FLAGS.is_parsed():
+    raise RuntimeError(
+        "absl.flags.FLAGS must be parsed before calling"
+        " enable_distributed_process_ids(); pass"
+        f" --{ORBAX_DISTRIBUTED_ID_FLAG}=true at the entrypoint."
     )
+  flags.FLAGS[ORBAX_DISTRIBUTED_ID_FLAG].value = True
   if not _orbax_uses_distributed_ids():
-    raise RuntimeError(f"Could not enable --{_ORBAX_DISTRIBUTED_ID_FLAG}.")
+    raise RuntimeError(f"Could not enable --{ORBAX_DISTRIBUTED_ID_FLAG}.")
+  # TODO(tunix-dev): Remove once Orbax enables distributed process IDs by
+  # default and exposes a stable public API without
+  # `initialize_runtime_to_distributed_ids()`.
   if not ocp_multihost.is_runtime_to_distributed_ids_initialized():
     ocp_multihost.initialize_runtime_to_distributed_ids()
   logging.info(
@@ -133,6 +142,7 @@ def enable_distributed_process_ids() -> None:
 
 _DISTRIBUTED_IDS_LOCK = threading.Lock()
 _DISTRIBUTED_IDS: dict[frozenset[int], dict[int, int]] = {}
+_DISTRIBUTED_IDS_GATHER_LOCKS: dict[frozenset[int], threading.Lock] = {}
 
 
 def _gather_distributed_ids(procs: frozenset[int]) -> dict[int, int]:
@@ -146,6 +156,10 @@ def _gather_distributed_ids(procs: frozenset[int]) -> dict[int, int]:
       (d for d in jax.devices() if d.process_index in procs),
       key=lambda d: (d.process_index, d.id),
   )
+  if not devices:
+    raise ValueError(
+        f"No JAX devices found for active_processes={sorted(procs)}."
+    )
   mesh = jax.sharding.Mesh(np.asarray(devices), ("p",))
   own_id = ocp_v1.multihost.process_index()
   local = jax.make_array_from_callback(
@@ -197,9 +211,18 @@ def _orbax_processes(active_processes: Collection[int]) -> set[int]:
     )
   with _DISTRIBUTED_IDS_LOCK:
     mapping = _DISTRIBUTED_IDS.get(procs)
-    if mapping is None:
-      mapping = _gather_distributed_ids(procs)
-      _DISTRIBUTED_IDS[procs] = mapping
+    gather_lock = _DISTRIBUTED_IDS_GATHER_LOCKS.setdefault(
+        procs, threading.Lock()
+    )
+  if mapping is None:
+    with gather_lock:
+      with _DISTRIBUTED_IDS_LOCK:
+        mapping = _DISTRIBUTED_IDS.get(procs)
+      if mapping is None:
+        gathered = _gather_distributed_ids(procs)
+        with _DISTRIBUTED_IDS_LOCK:
+          _DISTRIBUTED_IDS[procs] = gathered
+        mapping = gathered
   if not _orbax_uses_distributed_ids() and any(
       runtime_id != dist_id for runtime_id, dist_id in mapping.items()
   ):
@@ -266,6 +289,7 @@ def configure_v1_context(
 _ROOT_DIRECTORY_LOCK = threading.Lock()
 _ROOT_DIRECTORY_CHECKED = False
 _ORIG_CREATE_ROOT_DIRECTORY: Callable[..., None] | None = None
+_ROOT_DIR_BARRIER_COUNTER = itertools.count()
 
 
 def _create_root_directory(
@@ -286,7 +310,7 @@ def _create_root_directory(
         mode=file_options.path_permission_mode if file_options else None,
     )
     logging.info("Created checkpoint root directory=%s", path)
-  key = "CheckpointManager:create_directory"
+  key = f"CheckpointManager:create_directory:{next(_ROOT_DIR_BARRIER_COUNTER)}"
   if mp_options.barrier_sync_key_prefix:
     key = f"{mp_options.barrier_sync_key_prefix}_{key}"
   ocp_multihost.sync_global_processes(
@@ -334,8 +358,8 @@ def allow_subworld_root_directory_creation() -> None:
   with _ROOT_DIRECTORY_LOCK:
     if _ROOT_DIRECTORY_CHECKED:
       return
-    _ROOT_DIRECTORY_CHECKED = True
     if _orbax_creates_subworld_root_directory():
+      _ROOT_DIRECTORY_CHECKED = True
       return
     # pylint: disable=protected-access
     _ORIG_CREATE_ROOT_DIRECTORY = ocp_cm._create_root_directory
@@ -343,3 +367,4 @@ def allow_subworld_root_directory_creation() -> None:
     # pylint: enable=protected-access
     if not _orbax_creates_subworld_root_directory():
       raise RuntimeError("Could not patch Orbax root directory creation.")
+    _ROOT_DIRECTORY_CHECKED = True

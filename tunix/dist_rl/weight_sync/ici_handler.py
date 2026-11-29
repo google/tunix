@@ -36,15 +36,19 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent import futures
+import math
 import threading
 import time
 from typing import Any, override
 
 from absl import logging
-from tunix.dist_rl.weight_sync import ici_transport
+from tunix.dist_rl.weight_sync import ici_plan
 from tunix.dist_rl.weight_sync import weight_sync
 
 TRANSPORT_MODE = "ici"
+
+_DEFAULT_CHECK_TIMEOUT_S = 120.0
+_BYTES_PER_GIB = 1 << 30
 
 # `handle.submit(method, *args)`, the blocking call of a worker `ActorHandle`.
 WorkerCall = Callable[[Any, str, Any], Any]
@@ -56,7 +60,7 @@ def _submit(handle: Any, method: str, argument: Any) -> Any:
 
 def leaf_specs(
     metadata: Sequence[weight_sync.WorkUnitMetadata],
-) -> tuple[ici_transport.LeafSpec, ...]:
+) -> tuple[ici_plan.LeafSpec, ...]:
   """Returns the tensors published by `metadata`, sorted by leaf name.
 
   Sorting guarantees source and destination (and every subsequent round) agree
@@ -72,7 +76,7 @@ def leaf_specs(
     ValueError: If any variable omits `dtype` or is published twice with
       conflicting shapes or dtypes.
   """
-  leaves: dict[str, ici_transport.LeafSpec] = {}
+  leaves: dict[str, ici_plan.LeafSpec] = {}
   for unit in metadata:
     for variable in unit.variables:
       if not variable.dtype:
@@ -80,7 +84,7 @@ def leaf_specs(
             f"ICI work unit {unit.unit}: variable {variable.name!r} does not"
             " report a dtype"
         )
-      leaf = ici_transport.LeafSpec(
+      leaf = ici_plan.LeafSpec(
           variable.name, tuple(variable.shape), variable.dtype
       )
       if leaves.setdefault(variable.name, leaf) != leaf:
@@ -92,7 +96,7 @@ def leaf_specs(
 
 
 def _validate_destination_leaves(
-    leaves: tuple[ici_transport.LeafSpec, ...],
+    leaves: tuple[ici_plan.LeafSpec, ...],
     destination: weight_sync.WorkUnitMetadata,
 ) -> None:
   """Raises `ValueError` unless `destination` matches `leaves` exactly."""
@@ -123,8 +127,8 @@ class IciHandler(weight_sync.WeightSyncHandler):
       self,
       participants: Callable[[], Sequence[Any]],
       *,
-      chunk_bytes: int = ici_transport.DEFAULT_CHUNK_BYTES,
-      check_timeout_s: float = 120.0,
+      chunk_bytes: int = ici_plan.DEFAULT_CHUNK_BYTES,
+      check_timeout_s: float = _DEFAULT_CHECK_TIMEOUT_S,
       call: WorkerCall = _submit,
   ):
     """Initializes the handler.
@@ -140,10 +144,20 @@ class IciHandler(weight_sync.WeightSyncHandler):
       call: Blocking worker invocation; overridable for tests.
 
     Raises:
-      ValueError: If `chunk_bytes` is not positive.
+      ValueError: If `chunk_bytes` is not a positive integer or
+        `check_timeout_s` is not a positive finite number.
     """
-    if chunk_bytes <= 0:
+    if isinstance(chunk_bytes, bool) or chunk_bytes <= 0:
       raise ValueError(f"chunk_bytes must be positive, got {chunk_bytes}")
+    if (
+        isinstance(check_timeout_s, bool)
+        or not math.isfinite(check_timeout_s)
+        or check_timeout_s <= 0
+    ):
+      raise ValueError(
+          "check_timeout_s must be a positive finite number, got"
+          f" {check_timeout_s}"
+      )
     self._participants = participants
     self._chunk_bytes = int(chunk_bytes)
     self._check_timeout_s = float(check_timeout_s)
@@ -171,10 +185,14 @@ class IciHandler(weight_sync.WeightSyncHandler):
           f" {metadata.transport_mode!r}; IciHandler needs {TRANSPORT_MODE!r}."
           " Trainer and rollout must both run weight_sync_config.mode: ici"
       )
-    if not metadata.process_indices or not metadata.devices_per_process:
+    if (
+        not metadata.process_indices
+        or metadata.devices_per_process is None
+        or metadata.devices_per_process <= 0
+    ):
       raise ValueError(
           f"ICI work unit {metadata.unit} must report its JAX process_indices"
-          " and devices_per_process"
+          " and positive devices_per_process"
       )
     if not metadata.variables:
       raise ValueError(f"ICI work unit {metadata.unit} publishes no variables")
@@ -195,7 +213,7 @@ class IciHandler(weight_sync.WeightSyncHandler):
       src_units: Sequence[weight_sync.WorkUnitId],
       dst_units: Sequence[weight_sync.WorkUnitId],
   ) -> tuple[
-      tuple[ici_transport.LeafSpec, ...],
+      tuple[ici_plan.LeafSpec, ...],
       list[int],
       list[int],
       int,
@@ -221,7 +239,10 @@ class IciHandler(weight_sync.WeightSyncHandler):
           f" the same number of devices; got {widths_by_unit}"
       )
     width = widths.pop()
-    assert width is not None  # register_work_unit rejects a missing width.
+    if width is None or width <= 0:
+      raise RuntimeError(
+          f"registered ICI work units have invalid devices_per_process: {width}"
+      )
     source_proc_set: set[int] = set()
     for meta in sources:
       for proc in meta.process_indices:
@@ -322,7 +343,7 @@ class IciHandler(weight_sync.WeightSyncHandler):
       raise RuntimeError("IciHandler has no workers to run the transfer on")
     started = time.monotonic()
     processes = self._discover_world(handles)
-    plan = ici_transport.build_plan(
+    plan = ici_plan.build_plan(
         leaves,
         source_processes=source_processes,
         destination_processes=dst_processes,
@@ -340,7 +361,7 @@ class IciHandler(weight_sync.WeightSyncHandler):
     moved = sum(int(t["bytes"]) for t in timings)
     message = (
         f"{len(plan.leaves)} leaves, {len(plan.chunks)} chunk(s) x"
-        f" {len(plan.rounds)} round(s), {moved / 2**30:.2f} GiB to"
+        f" {len(plan.rounds)} round(s), {moved / _BYTES_PER_GIB:.2f} GiB to"
         f" {len(plan.destination_processes)} replica(s) in {elapsed:.2f}s"
     )
     logging.info("ICI transfer %s: %s", req_id, message)

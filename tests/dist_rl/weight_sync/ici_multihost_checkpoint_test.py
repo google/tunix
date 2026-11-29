@@ -35,8 +35,8 @@ from typing import Any
 
 from absl.testing import absltest
 import numpy as np
-from tunix.dist_rl.weight_sync import ici_handler
 from tunix.dist_rl.testing import ici_testing
+from tunix.dist_rl.weight_sync import ici_handler
 
 _TIMEOUT_S = 120
 

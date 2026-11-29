@@ -26,8 +26,7 @@ from absl import logging
 import jax
 import jax.numpy as jnp
 import numpy as np
-from tunix.dist_rl.common import env_utils
-from tunix.dist_rl.weight_sync import ici_weight_sync_delegate
+from tunix.dist_rl.weight_sync import ici_synchronizer
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.utils import maxtext_utils
 from tunix.utils import sharding_utils
@@ -36,6 +35,8 @@ from tunix.utils import subworld_checkpoint
 
 def _extract_maxtext_params(engine: Any) -> Any:
   """Extracts pure parameter arrays from a `MaxTextTrainingEngine`."""
+  # TODO(tunix-dev): Upstream a public `get_trainable_params_state()` API in
+  # MaxText so ICI weight sync does not reach into private engine methods.
   # pylint: disable-next=protected-access
   return engine._get_trainable_params_state()
 
@@ -57,8 +58,15 @@ def _unscan_maxtext_layers(
   )
 
 
-def _convert_maxtext_params_for_rollout(engine: Any, params_state: Any) -> Any:
+def _convert_maxtext_params_for_rollout(
+    engine: Any,
+    params_state: Any,
+    *,
+    maxtext_config: Any = None,
+) -> Any:
   """Converts MaxText trainer params into the rollout layout and dtype."""
+  # TODO(tunix-dev): Upstream a public `convert_params_for_rollout()` hook on
+  # MaxTextTrainingEngine to remove private attribute access below.
   # pylint: disable=protected-access
   if engine._use_weight_converter:
     converter = engine._weight_converter
@@ -69,7 +77,7 @@ def _convert_maxtext_params_for_rollout(engine: Any, params_state: Any) -> Any:
       )
     return converter.convert(params_state, target_state=engine._target_state)
 
-  cfg = engine._config
+  cfg = maxtext_config if maxtext_config is not None else engine._config
   # pylint: enable=protected-access
   # TODO(tunix-dev): [legacy-maxtext-a2cf3bc8b] Read `cfg.rollout_weight_dtype`
   # directly once MaxText images predating the field are retired.
@@ -81,7 +89,9 @@ def _convert_maxtext_params_for_rollout(engine: Any, params_state: Any) -> Any:
   converted = jax.tree_util.tree_map(
       lambda x: (
           x.astype(rollout_dtype)
-          if hasattr(x, "dtype") and jnp.issubdtype(x.dtype, jnp.floating)
+          if hasattr(x, "dtype")
+          and jnp.issubdtype(x.dtype, jnp.floating)
+          and x.dtype != rollout_dtype
           else x
       ),
       params_state,
@@ -100,7 +110,7 @@ class IciMaxTextTrainerAdapter:
   """Wraps a `MaxTextTrainingEngine` to serve weights over ICI.
 
   Delegates training, evaluation, checkpointing, and metric calls to the
-  underlying engine, while replacing `prepare_weight_sync`,
+  underlying engine via `__getattr__`, while replacing `prepare_weight_sync`,
   `release_weight_sync`, `ici_check`, and `ici_transfer` so converted rollout
   weights stay on device and transfer via `IciSourceSynchronizer`.
   """
@@ -110,16 +120,24 @@ class IciMaxTextTrainerAdapter:
       engine: Any,
       *,
       job_name: str,
+      mesh: Any = None,
+      maxtext_config: Any = None,
   ):
     """Initializes the adapter around `engine`.
 
     Args:
       engine: Underlying `MaxTextTrainingEngine` instance.
       job_name: Logical work-unit job name published to `IciHandler`.
+      mesh: Optional explicit JAX mesh for the trainer engine; falls back to
+        `engine._mesh` when omitted.
+      maxtext_config: Optional explicit MaxText config for rollout conversion;
+        falls back to `engine._config` when omitted.
 
     Raises:
       TypeError: If `engine` has neither `with_fwd_only_fn` nor a callable
         `fwd_only`.
+      RuntimeError: If the trainer mesh yields no process indices in a
+        multi-process JAX world.
     """
     # TODO(tunix-dev): [legacy-maxtext-a2cf3bc8b] Remove once the TPU image's
     # MaxText provides with_fwd_only_fn.
@@ -132,15 +150,18 @@ class IciMaxTextTrainerAdapter:
       )
     self._engine = engine
     self._job_name = job_name
-    self._ici_sync: ici_weight_sync_delegate.IciSourceSynchronizer | None = None
+    self._maxtext_config = maxtext_config
+    self._ici_sync: ici_synchronizer.IciSourceSynchronizer | None = None
     self._last_staged_step: int | None = None
     self._staged_metadata: list[weight_sync.WorkUnitMetadata] | None = None
+    # pylint: disable-next=protected-access
+    resolved_mesh = mesh if mesh is not None else engine._mesh
     self._active_processes = subworld_checkpoint.mesh_process_indices(
-        engine._mesh  # pylint: disable=protected-access
+        resolved_mesh
     )
     if jax.process_count() > 1 and not self._active_processes:
       raise RuntimeError(
-          f"{type(engine).__name__}._mesh yielded no JAX process indices in a"
+          f"{type(engine).__name__} mesh yielded no JAX process indices in a"
           f" {jax.process_count()}-process world; cannot scope multi-host"
           " batch sharding."
       )
@@ -157,6 +178,9 @@ class IciMaxTextTrainerAdapter:
     """
     if len(self._active_processes) <= 1:
       return
+    # TODO(tunix-dev): Upstream multi-host global batch placement into
+    # MaxTextTrainingEngine._place_batch_inputs so this monkey-patch can be
+    # deleted.
     # pylint: disable=protected-access
     orig_prepare = self._engine._prepare_batch
     leaf_sharding = self._engine._leaf_data_sharding
@@ -181,54 +205,46 @@ class IciMaxTextTrainerAdapter:
   def __getattr__(self, name: str) -> Any:
     return getattr(self._engine, name)
 
-  @property
-  def model(self) -> Any:
-    """Returns the wrapped engine's model."""
-    return self._engine.model
-
   def with_loss_fn(
       self, loss_fn: Any, /, has_aux: bool = False
   ) -> IciMaxTextTrainerAdapter:
-    """Forwards `with_loss_fn` while keeping the adapter wrapper intact."""
+    """Forwards `with_loss_fn` while keeping the adapter wrapper intact.
+
+    Args:
+      loss_fn: Loss callable registered on the wrapped engine.
+      has_aux: Whether `loss_fn` returns auxiliary outputs.
+
+    Returns:
+      This adapter instance for fluent chaining.
+    """
     self._engine.with_loss_fn(loss_fn, has_aux=has_aux)
     return self
 
   def with_gen_model_input_fn(
       self, gen_model_input_fn: Any, /
   ) -> IciMaxTextTrainerAdapter:
-    """Forwards `with_gen_model_input_fn` while keeping the adapter wrapper."""
+    """Forwards `with_gen_model_input_fn` while keeping the adapter intact.
+
+    Args:
+      gen_model_input_fn: Batch-preparation callable for the wrapped engine.
+
+    Returns:
+      This adapter instance for fluent chaining.
+    """
     self._engine.with_gen_model_input_fn(gen_model_input_fn)
     return self
-
-  def compile(self, dummy_data: Any = None) -> None:
-    """Forwards ahead-of-time compilation to the wrapped engine."""
-    self._engine.compile(dummy_data)
-
-  def fwd_bwd(self, payload: Any) -> None:
-    """Forwards a forward/backward micro-step to the wrapped engine."""
-    self._engine.fwd_bwd(payload)
-
-  def update(self) -> int:
-    """Applies accumulated gradients on the wrapped engine."""
-    return self._engine.update()
-
-  def eval_step(self, payload: Any) -> None:
-    """Forwards an evaluation step to the wrapped engine."""
-    self._engine.eval_step(payload)
-
-  def set_target_state(self, target_state: Any) -> None:
-    """Forwards target state registration to the wrapped engine."""
-    self._engine.set_target_state(target_state)
-
-  def get_metrics(self) -> Any:
-    """Returns and clears metrics collected by the wrapped engine."""
-    return self._engine.get_metrics()
 
   def with_fwd_only_fn(self, fn: Any, /) -> IciMaxTextTrainerAdapter:
     """Forwards `with_fwd_only_fn` while keeping the adapter wrapper intact.
 
     Legacy MaxText engines without `with_fwd_only_fn` skip the registration;
     `fwd_only` then raises `NotImplementedError`.
+
+    Args:
+      fn: Forward-only callable registered on the wrapped engine.
+
+    Returns:
+      This adapter instance for fluent chaining.
     """
     if self._legacy_fwd_only:
       logging.warning(
@@ -243,6 +259,12 @@ class IciMaxTextTrainerAdapter:
   def fwd_only(self, payload: Any) -> Any:
     """Runs forward-only evaluation on the wrapped MaxText engine.
 
+    Args:
+      payload: Batch payload passed to the engine's `fwd_only`.
+
+    Returns:
+      Forward-only outputs from the wrapped engine.
+
     Raises:
       NotImplementedError: If the engine predates `with_fwd_only_fn`.
     """
@@ -254,11 +276,14 @@ class IciMaxTextTrainerAdapter:
           " not need them."
       )
     if len(self._active_processes) > 1:
-      if (
-          dataclasses.is_dataclass(payload)
-          and "metadata" in payload.__dataclass_fields__
-      ):
+      # Clear host-only metadata dict before tree-mapping shardings: non-array
+      # metadata entries cannot be sharded across multi-host TPU devices.
+      if dataclasses.is_dataclass(payload) and "metadata" in {
+          f.name for f in dataclasses.fields(payload)
+      }:
         payload = dataclasses.replace(payload, metadata={})
+      # TODO(tunix-dev): Upstream multi-host fwd_only batch sharding into
+      # MaxTextTrainingEngine so `_fwd_only_data_shardings` is not needed here.
       # pylint: disable-next=protected-access
       shardings = self._engine._fwd_only_data_shardings(payload)
       payload = jax.tree.map(
@@ -266,12 +291,16 @@ class IciMaxTextTrainerAdapter:
       )
     return self._engine.fwd_only(payload)
 
-  def save_checkpoint(self, *args: Any, **kwargs: Any) -> Any:
-    """Saves a MaxText checkpoint on the wrapped engine."""
-    return self._engine.save_checkpoint(*args, **kwargs)
-
   def restore_checkpoint(self, *args: Any, **kwargs: Any) -> Any:
-    """Restores a MaxText checkpoint and invalidates any staged ICI cache."""
+    """Restores a MaxText checkpoint and invalidates any staged ICI cache.
+
+    Args:
+      *args: Positional arguments forwarded to `engine.restore_checkpoint`.
+      **kwargs: Keyword arguments forwarded to `engine.restore_checkpoint`.
+
+    Returns:
+      Return value from `engine.restore_checkpoint`.
+    """
     self._invalidate_staged()
     return self._engine.restore_checkpoint(*args, **kwargs)
 
@@ -282,16 +311,14 @@ class IciMaxTextTrainerAdapter:
     self._staged_metadata = None
     if self._ici_sync is not None and self._ici_sync.bound:
       if sync_request is not None:
-        logging.vlog(
-            1, "ICI weight sync metrics: %s", self._ici_sync.metrics()
-        )
+        logging.vlog(1, "ICI weight sync metrics: %s", self._ici_sync.metrics())
       self._ici_sync.release(sync_request)
       if collect_gc:
         gc.collect()
 
-  def _ensure_sync(self) -> ici_weight_sync_delegate.IciSourceSynchronizer:
+  def _ensure_sync(self) -> ici_synchronizer.IciSourceSynchronizer:
     if self._ici_sync is None:
-      self._ici_sync = ici_weight_sync_delegate.IciSourceSynchronizer(
+      self._ici_sync = ici_synchronizer.IciSourceSynchronizer(
           job_name=self._job_name
       )
     return self._ici_sync
@@ -306,13 +333,15 @@ class IciMaxTextTrainerAdapter:
 
   def _stage_params(
       self,
-      sync: ici_weight_sync_delegate.IciSourceSynchronizer,
+      sync: ici_synchronizer.IciSourceSynchronizer,
       *,
       train_step: int,
       started: float,
   ) -> list[weight_sync.WorkUnitMetadata]:
     """Waits for compute, converts params on device, binds `sync`, and logs."""
     t0 = time.monotonic()
+    # TODO(tunix-dev): Upstream a public `wait_for_pending_steps()` method on
+    # MaxTextTrainingEngine instead of accessing `_throttler` directly.
     self._engine._throttler.wait_for_all()  # pylint: disable=protected-access
     throttler_wait_s = time.monotonic() - t0
 
@@ -325,7 +354,9 @@ class IciMaxTextTrainerAdapter:
     t2 = time.monotonic()
     params_state = _extract_maxtext_params(self._engine)
     converted_state = _convert_maxtext_params_for_rollout(
-        self._engine, params_state
+        self._engine,
+        params_state,
+        maxtext_config=self._maxtext_config,
     )
     del params_state
     convert_s = time.monotonic() - t2
@@ -335,27 +366,32 @@ class IciMaxTextTrainerAdapter:
     del converted_state
     bind_s = time.monotonic() - t3
 
-    checksum_s = 0.0
-    if env_utils.parse_env_bool("VERIFY_WEIGHTS"):
-      t_ck = time.monotonic()
-      logging.info("Source weights checksums: %s", sync.checksums())
-      checksum_s = time.monotonic() - t_ck
-
     t4 = time.monotonic()
-    metadata = [sync.work_unit_metadata()]
+    try:
+      metadata = [sync.work_unit_metadata()]
+    except Exception:
+      sync.release()
+      raise
     metadata_s = time.monotonic() - t4
+    if metadata[0].checksums is not None:
+      summary = {
+          k: metadata[0].checksums[k]
+          for k in ("__tensor_count__", "__grand_total__")
+          if k in metadata[0].checksums
+      }
+      logging.info("Source weights checksums: %s", summary)
+
     total_vars = sum(len(m.variables) for m in metadata)
     logging.info(
         "TRAINER_WEIGHT_SYNC_TIMING step=prepare_weight_sync train_step=%s"
         " transport=ici throttler_wait_s=%.3f purge_buffers_s=%.3f"
-        " convert_s=%.3f bind_s=%.3f checksum_s=%.3f metadata_s=%.3f"
+        " convert_s=%.3f bind_s=%.3f metadata_s=%.3f"
         " total_s=%.3f work_units=%d variables=%d",
         train_step,
         throttler_wait_s,
         purge_s,
         convert_s,
         bind_s,
-        checksum_s,
         metadata_s,
         time.monotonic() - started,
         len(metadata),
@@ -366,22 +402,29 @@ class IciMaxTextTrainerAdapter:
   def prepare_weight_sync(
       self, *, sync_request: Any = None
   ) -> Sequence[weight_sync.WorkUnitMetadata]:
-    """Converts trainable params on device and binds them for ICI transfer."""
+    """Converts trainable params on device and binds them for ICI transfer.
+
+    Args:
+      sync_request: Unused coordinator sync request.
+
+    Returns:
+      Sequence of `WorkUnitMetadata` describing the staged weights.
+    """
     del sync_request
     started = time.monotonic()
     train_step = self._engine.train_step
-    if self._can_reuse_staged(train_step):
-      assert self._staged_metadata is not None
-      total_vars = sum(len(m.variables) for m in self._staged_metadata)
+    staged = self._staged_metadata
+    if self._can_reuse_staged(train_step) and staged is not None:
+      total_vars = sum(len(m.variables) for m in staged)
       logging.info(
           "TRAINER_WEIGHT_SYNC_TIMING step=prepare_weight_sync train_step=%s"
           " transport=ici reused=True total_s=%.3f work_units=%d variables=%d",
           train_step,
           time.monotonic() - started,
-          len(self._staged_metadata),
+          len(staged),
           total_vars,
       )
-      return list(self._staged_metadata)
+      return list(staged)
 
     with jax.profiler.TraceAnnotation("prepare_weight_sync_ici"):
       metadata = self._stage_params(
@@ -392,28 +435,39 @@ class IciMaxTextTrainerAdapter:
     self._staged_metadata = metadata
     return list(metadata)
 
-  def _require_ici_sync(
-      self,
-  ) -> ici_weight_sync_delegate.IciSourceSynchronizer:
-    if self._ici_sync is None:
-      raise RuntimeError(
-          "ICI weight sync needs prepare_weight_sync to have run first on"
-          f" {self._job_name}."
-      )
-    return self._ici_sync
-
   def ici_check(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Validates this trainer's part of an ICI transfer plan."""
+    """Validates this trainer's part of an ICI transfer plan.
+
+    Args:
+      request: Coordinator check payload containing `"plan"`.
+
+    Returns:
+      Process/world report dictionary from `IciSourceSynchronizer.check`.
+    """
     # Phase 1 world discovery (`plan=None`) can arrive before
     # `prepare_weight_sync`, so create the synchronizer lazily here.
     return self._ensure_sync().check(request)
 
   def ici_transfer(self, request: Mapping[str, Any]) -> Mapping[str, float]:
-    """Enters the ICI transfer collectives as the source."""
-    return self._require_ici_sync().transfer(request)
+    """Enters the ICI transfer collectives as a source or bystander.
+
+    Args:
+      request: Coordinator transfer payload containing `"plan"`.
+
+    Returns:
+      Timing and byte-count metrics from `IciSourceSynchronizer.transfer`.
+    """
+    return self._ensure_sync().transfer(request)
 
   def release_weight_sync(self, *, sync_request: Any = None) -> bool:
-    """Drops converted weight references after the ICI transfer completes."""
+    """Drops converted weight references after the ICI transfer completes.
+
+    Args:
+      sync_request: Optional coordinator sync request.
+
+    Returns:
+      True once staged references have been released.
+    """
     started = time.monotonic()
     self._invalidate_staged(sync_request=sync_request, collect_gc=True)
     logging.info(

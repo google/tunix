@@ -49,7 +49,6 @@ Constraints:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-import dataclasses
 import functools
 import time
 from typing import Any, Protocol
@@ -58,83 +57,20 @@ from absl import logging
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.dist_rl.weight_sync import ici_plan
 
-DEFAULT_CHUNK_BYTES = 2 << 30
+# Re-export pure planning symbols for callers and tests importing ici_transport.
+DEFAULT_CHUNK_BYTES = ici_plan.DEFAULT_CHUNK_BYTES
+LeafSpec = ici_plan.LeafSpec
+TransferPlan = ici_plan.TransferPlan
+build_plan = ici_plan.build_plan
+plan_chunks = ici_plan.plan_chunks
+plan_rounds = ici_plan.plan_rounds
 
 _AXIS = "ici"
+_BYTES_PER_GIB = 1 << 30
 _CHUNK_CACHE_MAXSIZE = 1024
 _MOVER_CACHE_MAXSIZE = 64
-
-
-@dataclasses.dataclass(frozen=True)
-class LeafSpec:
-  """One logical tensor, as both sides agree to call and shape it.
-
-  Attributes:
-    name: Canonical weight name agreed upon by source and destination.
-    shape: Global tensor shape (all dimensions non-negative).
-    dtype: Canonical NumPy/JAX dtype string (for example, `"bfloat16"`).
-  """
-
-  name: str
-  shape: tuple[int, ...]
-  dtype: str
-
-  def __post_init__(self) -> None:
-    if not self.name:
-      raise ValueError("LeafSpec.name must not be empty")
-    if any(
-        isinstance(dim, bool) or not isinstance(dim, int) or dim < 0
-        for dim in self.shape
-    ):
-      raise ValueError(
-          f"LeafSpec {self.name!r} has invalid shape {self.shape}; dimensions"
-          " must be non-negative ints"
-      )
-    try:
-      jnp.dtype(self.dtype)
-    except (TypeError, ValueError) as exc:
-      raise ValueError(
-          f"LeafSpec {self.name!r} has invalid dtype {self.dtype!r}"
-      ) from exc
-
-  @property
-  def nbytes(self) -> int:
-    """Global size of this leaf in bytes."""
-    return (
-        int(np.prod(self.shape, dtype=np.int64))
-        * jnp.dtype(self.dtype).itemsize
-    )
-
-
-@dataclasses.dataclass(frozen=True)
-class TransferPlan:
-  """Everything a participant needs to run its part of a transfer.
-
-  Plain data: it crosses process boundaries inside an RPC.
-
-  Attributes:
-    leaves: The tensors to move, in canonical order.
-    chunks: Leaf indices grouped per collective.
-    rounds: Relay schedule. `rounds[r]` is the `(sender, receiver)` process
-      pairs of round r; a receiver holds the chunk from the next round on.
-    source_processes: Every process of the source role.
-    participants: Every process that enters the collectives, sorted: the whole
-      JAX world, bystanders included.
-    width: Local device count each participant must own.
-  """
-
-  leaves: tuple[LeafSpec, ...]
-  chunks: tuple[tuple[int, ...], ...]
-  rounds: tuple[tuple[tuple[int, int], ...], ...]
-  source_processes: tuple[int, ...]
-  participants: tuple[int, ...]
-  width: int
-
-  @property
-  def destination_processes(self) -> tuple[int, ...]:
-    """Destination process indices in delivery order across all rounds."""
-    return tuple(dst for pairs in self.rounds for _, dst in pairs)
 
 
 class Sink(Protocol):
@@ -148,150 +84,6 @@ class Sink(Protocol):
 
   def install(self, arrays: Mapping[str, jax.Array]) -> None:
     """Receives a chunk's leaves, already placed on `target_sharding`."""
-
-
-def plan_chunks(
-    leaves: Sequence[LeafSpec], chunk_bytes: int = DEFAULT_CHUNK_BYTES
-) -> tuple[tuple[int, ...], ...]:
-  """Groups leaf indices so each group's global bytes stay under a limit.
-
-  Greedy and order-preserving, hence deterministic: equal inputs give equal
-  chunks, which lets compiled collectives be reused across syncs. A leaf
-  larger than the limit gets a chunk of its own.
-
-  Args:
-    leaves: Ordered leaves to partition into chunks.
-    chunk_bytes: Upper bound on global bytes per chunk.
-
-  Returns:
-    Tuple of chunks, where each chunk is a tuple of indices into `leaves`.
-
-  Raises:
-    ValueError: If `chunk_bytes` is not positive.
-  """
-  if chunk_bytes <= 0:
-    raise ValueError(f"chunk_bytes must be positive, got {chunk_bytes}")
-  chunks: list[list[int]] = [[]]
-  size = 0
-  for index, leaf in enumerate(leaves):
-    if chunks[-1] and size + leaf.nbytes > chunk_bytes:
-      chunks.append([])
-      size = 0
-    chunks[-1].append(index)
-    size += leaf.nbytes
-  return tuple(tuple(chunk) for chunk in chunks if chunk)
-
-
-def plan_rounds(
-    source_processes: Sequence[int], destination_processes: Sequence[int]
-) -> tuple[tuple[tuple[int, int], ...], ...]:
-  """Builds a log2 relay schedule from sources to destinations.
-
-  Every holder feeds one waiting destination per round. A process sends at
-  most once and receives at most once per round, so each round is a valid
-  partial permutation and holders double every round.
-
-  Args:
-    source_processes: Process indices that initially hold the weights.
-    destination_processes: Process indices that need to receive the weights.
-
-  Returns:
-    Tuple of rounds, each containing `(sender, receiver)` process index pairs.
-  """
-  holders = list(source_processes)
-  waiting = list(destination_processes)
-  rounds: list[tuple[tuple[int, int], ...]] = []
-  while waiting:
-    # Deliberately truncates to min(len(holders), len(waiting)).
-    pairs = tuple(zip(holders, waiting))
-    waiting = waiting[len(pairs) :]
-    holders.extend(dst for _, dst in pairs)
-    rounds.append(pairs)
-  return tuple(rounds)
-
-
-def _validate_plan_inputs(
-    leaves: Sequence[LeafSpec],
-    sources: tuple[int, ...],
-    destinations: tuple[int, ...],
-    world: tuple[int, ...],
-    width: int,
-) -> None:
-  """Validates `build_plan` arguments before constructing a `TransferPlan`."""
-  if len(set(world)) != len(world):
-    raise ValueError(f"duplicate process in world_processes {world}")
-  outside = sorted({*sources, *destinations} - set(world))
-  if outside:
-    raise ValueError(
-        f"processes {outside} are not part of the JAX world {list(world)}"
-    )
-  if not sources or not destinations:
-    raise ValueError("an ICI transfer needs a source and a destination")
-  if len(set(sources)) != len(sources) or len(set(destinations)) != len(
-      destinations
-  ):
-    raise ValueError(
-        f"duplicate process in sources {sources} or destinations {destinations}"
-    )
-  overlap = sorted(set(sources) & set(destinations))
-  if overlap:
-    raise ValueError(
-        f"processes {overlap} are both source and destination; trainer and"
-        " rollout must be separate JAX processes"
-    )
-  if width <= 0:
-    raise ValueError(f"width must be positive, got {width}")
-  names = [leaf.name for leaf in leaves]
-  if len(set(names)) != len(names):
-    raise ValueError("duplicate leaf names in an ICI transfer plan")
-  if not leaves:
-    raise ValueError("an ICI transfer plan needs at least one leaf")
-
-
-def build_plan(
-    leaves: Sequence[LeafSpec],
-    *,
-    source_processes: Sequence[int],
-    destination_processes: Sequence[int],
-    width: int,
-    world_processes: Sequence[int] | None = None,
-    chunk_bytes: int = DEFAULT_CHUNK_BYTES,
-) -> TransferPlan:
-  """Builds the transfer plan executed concurrently by every participant.
-
-  Args:
-    leaves: The tensors to move, in the order both sides agreed on.
-    source_processes: JAX process indices of the source role.
-    destination_processes: One JAX process index per destination.
-    width: Local device count of every participant.
-    world_processes: Every process index of the JAX world. When None, defaults
-      to the sorted union of `source_processes` and `destination_processes`.
-    chunk_bytes: Upper bound on the global bytes moved per collective.
-
-  Returns:
-    A deterministic `TransferPlan` shared across all participants.
-
-  Raises:
-    ValueError: If roles overlap, contain duplicates, reference processes
-      outside `world_processes`, have non-positive `width`, or contain empty or
-      duplicate leaf names.
-  """
-  sources = tuple(int(p) for p in source_processes)
-  destinations = tuple(int(p) for p in destination_processes)
-  world = (
-      tuple(sorted({*sources, *destinations}))
-      if world_processes is None
-      else tuple(sorted(int(p) for p in world_processes))
-  )
-  _validate_plan_inputs(leaves, sources, destinations, world, width)
-  return TransferPlan(
-      leaves=tuple(leaves),
-      chunks=plan_chunks(leaves, chunk_bytes),
-      rounds=plan_rounds(sources, destinations),
-      source_processes=sources,
-      participants=world,
-      width=int(width),
-  )
 
 
 def local_devices(process: int | None = None) -> Sequence[jax.Device]:
@@ -330,14 +122,6 @@ def _split_axis(shape: Sequence[int], width: int) -> int | None:
   return None
 
 
-def _shard_shape(shape: Sequence[int], width: int) -> tuple[int, ...]:
-  """Returns the per-device shard shape under `canonical_spec(shape, width)`."""
-  axis = _split_axis(shape, width)
-  if axis is None:
-    return tuple(shape)
-  return (*shape[:axis], shape[axis] // width, *shape[axis + 1 :])
-
-
 def canonical_spec(shape: Sequence[int], width: int) -> tuple[str | None, ...]:
   """Splits the first axis `width` divides; replicates when none does.
 
@@ -356,9 +140,79 @@ def canonical_spec(shape: Sequence[int], width: int) -> tuple[str | None, ...]:
   return tuple(spec)
 
 
+def _validate_source_leaf(
+    leaf: LeafSpec,
+    array: jax.Array | None,
+    *,
+    source_processes: tuple[int, ...],
+    source_proc_set: set[int],
+    expected_multihost_devices: set[jax.Device] | None,
+    me: int,
+) -> None:
+  """Validates one source leaf's shape, dtype, sharding, and process span."""
+  if array is None:
+    raise ValueError(f"source is missing leaf {leaf.name!r}")
+  if getattr(array, "is_deleted", lambda: False)():
+    raise ValueError(f"source leaf {leaf.name!r} has been deleted")
+  if tuple(array.shape) != leaf.shape or str(array.dtype) != leaf.dtype:
+    raise ValueError(
+        f"source leaf {leaf.name!r} is {tuple(array.shape)}"
+        f" {array.dtype}; the plan wants {leaf.shape} {leaf.dtype}"
+    )
+  sharding = getattr(array, "sharding", None)
+  if not isinstance(sharding, jax.sharding.Sharding):
+    raise ValueError(
+        f"source leaf {leaf.name!r} has no valid JAX sharding: {sharding!r}"
+    )
+  array_procs = {int(d.process_index) for d in sharding.device_set}
+  if not array_procs <= source_proc_set:
+    raise ValueError(
+        f"source leaf {leaf.name!r} spans processes {sorted(array_procs)},"
+        f" outside plan source_processes {list(source_processes)}"
+    )
+  if expected_multihost_devices is None:
+    if not array.is_fully_addressable:
+      raise ValueError(
+          f"single-host source leaf {leaf.name!r} must be fully addressable"
+          f" on process {me}"
+      )
+    return
+  if (
+      array.is_fully_addressable
+      or array_procs != source_proc_set
+      or sharding.device_set != expected_multihost_devices
+  ):
+    raise ValueError(
+        f"multi-host source leaf {leaf.name!r} must span all devices of"
+        f" source_processes {list(source_processes)}; got processes"
+        f" {sorted(array_procs)} with {len(sharding.device_set)} device(s)"
+        f" (is_fully_addressable={array.is_fully_addressable})"
+    )
+
+
+def _check_multiprocess_staging_layout(plan: TransferPlan, me: int) -> None:
+  """Verifies multi-host staging slices match the canonical local layout.
+
+  Runs inside `check_plan` before any process enters a collective so a layout
+  mismatch fails fast instead of stranding peers inside `ppermute`.
+  """
+  staging = _staging_shardings(plan.leaves, plan.source_processes, plan.width)
+  canonicals = _canonical_shardings(plan.leaves, local_devices(me))
+  for leaf, staged_shd, canonical in zip(
+      plan.leaves, staging, canonicals, strict=True
+  ):
+    if staged_shd.addressable_devices_indices_map(
+        leaf.shape
+    ) != canonical.addressable_devices_indices_map(leaf.shape):
+      raise ValueError(
+          f"staging {leaf.name!r} {leaf.shape} would give process {me}'s"
+          " devices different slices than the canonical layout"
+      )
+
+
 def _check_source_arrays(
     plan: TransferPlan,
-    source: Mapping[str, Any] | None,
+    source: Mapping[str, jax.Array] | None,
     me: int,
 ) -> None:
   """Validates source leaf shapes, dtypes, and process placement."""
@@ -371,42 +225,16 @@ def _check_source_arrays(
       else None
   )
   for leaf in plan.leaves:
-    array = source.get(leaf.name)
-    if array is None:
-      raise ValueError(f"source is missing leaf {leaf.name!r}")
-    if tuple(array.shape) != leaf.shape or str(array.dtype) != leaf.dtype:
-      raise ValueError(
-          f"source leaf {leaf.name!r} is {tuple(array.shape)}"
-          f" {array.dtype}; the plan wants {leaf.shape} {leaf.dtype}"
-      )
-    sharding = getattr(array, "sharding", None)
-    if sharding is None or not hasattr(sharding, "device_set"):
-      raise ValueError(
-          f"source leaf {leaf.name!r} has no valid JAX sharding: {sharding!r}"
-      )
-    array_procs = {int(d.process_index) for d in sharding.device_set}
-    if not array_procs <= source_proc_set:
-      raise ValueError(
-          f"source leaf {leaf.name!r} spans processes {sorted(array_procs)},"
-          f" outside plan source_processes {list(plan.source_processes)}"
-      )
-    if expected_multihost_devices is not None:
-      if (
-          array.is_fully_addressable
-          or array_procs != source_proc_set
-          or sharding.device_set != expected_multihost_devices
-      ):
-        raise ValueError(
-            f"multi-host source leaf {leaf.name!r} must span all devices of"
-            f" source_processes {list(plan.source_processes)}; got processes"
-            f" {sorted(array_procs)} with {len(sharding.device_set)} device(s)"
-            f" (is_fully_addressable={array.is_fully_addressable})"
-        )
-    elif not array.is_fully_addressable:
-      raise ValueError(
-          f"single-host source leaf {leaf.name!r} must be fully addressable"
-          f" on process {me}"
-      )
+    _validate_source_leaf(
+        leaf,
+        source.get(leaf.name),
+        source_processes=plan.source_processes,
+        source_proc_set=source_proc_set,
+        expected_multihost_devices=expected_multihost_devices,
+        me=me,
+    )
+  if expected_multihost_devices is not None:
+    _check_multiprocess_staging_layout(plan, me)
 
 
 def _check_destination_sink(
@@ -419,7 +247,7 @@ def _check_destination_sink(
     raise ValueError(f"destination process {me} has no sink")
   for leaf in plan.leaves:
     target_shd = sink.target_sharding(leaf.name)
-    if not hasattr(target_shd, "device_set"):
+    if not isinstance(target_shd, jax.sharding.Sharding):
       raise ValueError(
           f"destination leaf {leaf.name!r} has invalid target sharding"
           f" {target_shd!r}"
@@ -431,12 +259,19 @@ def _check_destination_sink(
           f" {sorted(target_procs)}; an ICI destination must stay local to"
           f" process {me}"
       )
+    try:
+      target_shd.shard_shape(leaf.shape)
+    except ValueError as exc:
+      raise ValueError(
+          f"destination leaf {leaf.name!r} shape {leaf.shape} is incompatible"
+          f" with target sharding {target_shd!r}: {exc}"
+      ) from exc
 
 
 def check_plan(
     plan: TransferPlan,
     *,
-    source: Mapping[str, Any] | None = None,
+    source: Mapping[str, jax.Array] | None = None,
     sink: Sink | None = None,
 ) -> None:
   """Raises unless this process can run its part of `plan` (no collectives).
@@ -577,16 +412,6 @@ def _pack_canonical_leaf(
   return jnp.moveaxis(array.reshape(split_shape), axis, 0)
 
 
-def _unpack_payload_leaf(
-    payload: jax.Array, shape: tuple[int, ...], width: int
-) -> jax.Array:
-  """Inverse of `_pack_canonical_leaf`: `(width, *shard_shape)` -> `shape`."""
-  axis = _split_axis(shape, width)
-  if axis is None:
-    return payload[0]
-  return jnp.moveaxis(payload, 0, axis).reshape(shape)
-
-
 @functools.lru_cache(maxsize=_CHUNK_CACHE_MAXSIZE)
 def _zero_payloads_fn(
     specs: tuple[tuple[tuple[int, ...], str], ...],
@@ -594,9 +419,15 @@ def _zero_payloads_fn(
 ) -> Callable[[], tuple[jax.Array, ...]]:
   """Allocates a chunk's zero payloads on each local device in one jit."""
   width = len(device_ids)
-  shard_shapes = tuple(
-      (width, *_shard_shape(shape, width)) for shape, _ in specs
-  )
+  shard_shapes = []
+  for shape, _ in specs:
+    axis = _split_axis(shape, width)
+    if axis is None:
+      shard_shapes.append((width, *shape))
+    else:
+      shard_shapes.append(
+          (width, *shape[:axis], shape[axis] // width, *shape[axis + 1 :])
+      )
   dtypes = tuple(jnp.dtype(dtype_str) for _, dtype_str in specs)
   out_shardings = _local_payload_shardings(
       [len(shape) for shape, _ in specs], device_ids
@@ -609,13 +440,6 @@ def _zero_payloads_fn(
     )
 
   return jax.jit(make_zeros, out_shardings=out_shardings)
-
-
-def _zero_payloads(
-    leaves: Sequence[LeafSpec], devices: Sequence[jax.Device]
-) -> tuple[jax.Array, ...]:
-  specs = tuple((leaf.shape, leaf.dtype) for leaf in leaves)
-  return _zero_payloads_fn(specs, _device_ids(devices))()
 
 
 @functools.lru_cache(maxsize=_CHUNK_CACHE_MAXSIZE)
@@ -645,21 +469,23 @@ def _chunk_installer(
     width: int,
 ) -> Callable[[tuple[jax.Array, ...]], tuple[jax.Array, ...]]:
   """Unpacks a chunk's pmap payloads and reshards onto `target_shardings`."""
+  split_axes = tuple(_split_axis(s, width) for s in shapes)
 
   def install(payloads: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
     return tuple(
-        _unpack_payload_leaf(p, s, width)
-        for p, s in zip(payloads, shapes, strict=True)
+        p[0] if axis is None else jnp.moveaxis(p, 0, axis).reshape(s)
+        for p, s, axis in zip(payloads, shapes, split_axes, strict=True)
     )
 
   return jax.jit(install, out_shardings=target_shardings)
 
 
-def _sharding_device_order(sharding: Any) -> tuple[int, ...] | None:
+def _sharding_device_order(
+    sharding: jax.sharding.Sharding,
+) -> tuple[int, ...] | None:
   """Returns the ordered device IDs of `sharding`, or None if unavailable."""
-  mesh = getattr(sharding, "mesh", None)
-  if mesh is not None and hasattr(mesh, "devices"):
-    return tuple(int(d.id) for d in np.asarray(mesh.devices).ravel())
+  if isinstance(sharding, jax.sharding.NamedSharding):
+    return tuple(int(d.id) for d in np.asarray(sharding.mesh.devices).ravel())
   return None
 
 
@@ -719,16 +545,6 @@ def _stage_multiprocess(
   canonicals = _canonical_shardings(leaves, devices)
   local_canonicals = []
   for leaf, array, canonical in zip(leaves, staged, canonicals, strict=True):
-    # Refuse rather than assume: if staging handed this process's devices
-    # other slices than the canonical view, shards would arrive at the wrong
-    # offsets -- silent corruption, not a crash.
-    if array.sharding.addressable_devices_indices_map(
-        leaf.shape
-    ) != canonical.addressable_devices_indices_map(leaf.shape):
-      raise RuntimeError(
-          f"staging {leaf.name!r} {leaf.shape} gave this process's devices"
-          " different slices than the canonical layout"
-      )
     by_device = {s.device: s.data for s in array.addressable_shards}
     local_canonicals.append(
         jax.make_array_from_single_device_arrays(
@@ -738,14 +554,16 @@ def _stage_multiprocess(
             dtype=jnp.dtype(leaf.dtype),
         )
     )
+  del staged
   payloads = _chunk_packer(shapes, device_ids)(tuple(local_canonicals))
+  del local_canonicals
   jax.block_until_ready(payloads)
   return payloads
 
 
 def _stage(
     leaves: Sequence[LeafSpec],
-    source: Mapping[str, Any],
+    source: Mapping[str, jax.Array],
     devices: Sequence[jax.Device],
     source_processes: Sequence[int],
 ) -> tuple[jax.Array, ...]:
@@ -789,6 +607,7 @@ def _install_chunk(
         tuple(payloads)
     )
     unpacked = jax.device_put(canonical_arrays, target_shardings)
+    del canonical_arrays
   jax.block_until_ready(unpacked)
   sink.install(
       {leaf.name: arr for leaf, arr in zip(leaves, unpacked, strict=True)}
@@ -809,7 +628,7 @@ def _execute_chunk(
     plan: TransferPlan,
     devices: Sequence[jax.Device],
     movers: Sequence[Callable[[Any], Any]],
-    source: Mapping[str, Any] | None,
+    source: Mapping[str, jax.Array] | None,
     sink: Sink | None,
     receive_round: int | None,
 ) -> tuple[float, float, float, int]:
@@ -820,7 +639,8 @@ def _execute_chunk(
   else:
     if sink is not None:
       sink.release([leaf.name for leaf in leaves])
-    payloads = _zero_payloads(leaves, devices)
+    specs = tuple((leaf.shape, leaf.dtype) for leaf in leaves)
+    payloads = _zero_payloads_fn(specs, _device_ids(devices))()
   t1 = time.perf_counter()
   for index, mover in enumerate(movers):
     moved = mover(payloads)
@@ -859,7 +679,7 @@ def _warn_if_cache_exceeded(plan: TransferPlan) -> None:
 def execute(
     plan: TransferPlan,
     *,
-    source: Mapping[str, Any] | None = None,
+    source: Mapping[str, jax.Array] | None = None,
     sink: Sink | None = None,
 ) -> Mapping[str, float]:
   """Runs this process's part of `plan`. Blocks until the plan is done.
@@ -884,7 +704,7 @@ def execute(
   check_plan(plan, source=source, sink=sink)
   me = jax.process_index()
   receive_round = _receive_round(plan, me)
-  active_source: Mapping[str, Any] | None = (
+  active_source: Mapping[str, jax.Array] | None = (
       source if me in plan.source_processes else None
   )
   active_sink: Sink | None = sink if receive_round is not None else None
@@ -924,7 +744,7 @@ def execute(
       len(plan.leaves),
       len(plan.chunks),
       len(plan.rounds),
-      received / 2**30,
+      received / _BYTES_PER_GIB,
       timings["stage"],
       timings["move"],
       timings["install"],

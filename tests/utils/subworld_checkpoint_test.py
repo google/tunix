@@ -24,10 +24,10 @@ from absl import flags
 from absl.testing import absltest
 from absl.testing import flagsaver
 import jax
-import orbax.checkpoint as ocp_v0
 from orbax.checkpoint import checkpoint_manager as ocp_cm
 from orbax.checkpoint import multihost as ocp_multihost
 from orbax.checkpoint import v1 as ocp_v1
+import orbax.checkpoint as ocp_v0
 from tunix.utils import subworld_checkpoint
 
 
@@ -179,6 +179,102 @@ class SubworldCheckpointTest(absltest.TestCase):
     probe.assert_called_once()
     # pylint: disable-next=protected-access
     self.assertIs(ocp_cm._create_root_directory, orig)
+
+  def test_gather_distributed_ids_rejects_empty_devices(self):
+    with (
+        mock.patch.object(jax, "devices", return_value=[]),
+        self.assertRaisesRegex(ValueError, "No JAX devices found"),
+    ):
+      # pylint: disable-next=protected-access
+      subworld_checkpoint._gather_distributed_ids(frozenset({0}))
+
+  def test_root_directory_checked_not_set_on_probe_failure(self):
+    with (
+        mock.patch.object(
+            subworld_checkpoint, "_ROOT_DIRECTORY_CHECKED", False
+        ),
+        mock.patch.object(
+            subworld_checkpoint,
+            "_orbax_creates_subworld_root_directory",
+            side_effect=RuntimeError("transient probe failure"),
+        ),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "transient probe failure"):
+        subworld_checkpoint.allow_subworld_root_directory_creation()
+      # pylint: disable-next=protected-access
+      self.assertFalse(subworld_checkpoint._ROOT_DIRECTORY_CHECKED)
+
+  def test_enable_distributed_process_ids_requires_parsed_flags(self):
+    with (
+        mock.patch.object(flags.FlagValues, "is_parsed", return_value=False),
+        self.assertRaisesRegex(RuntimeError, "must be parsed"),
+    ):
+      subworld_checkpoint.enable_distributed_process_ids()
+
+  def test_create_root_directory_uses_unique_barrier_keys(self):
+    seen_keys: list[str] = []
+    mp_opts = ocp_v0.options.MultiprocessingOptions(
+        primary_host=0, active_processes={0}
+    )
+    root = self.create_tempdir().full_path
+    with mock.patch.object(
+        ocp_multihost,
+        "sync_global_processes",
+        side_effect=lambda key, **kw: seen_keys.append(key),
+    ):
+      # pylint: disable-next=protected-access
+      subworld_checkpoint._create_root_directory(
+          os.path.join(root, "d1"), mp_opts
+      )
+      # pylint: disable-next=protected-access
+      subworld_checkpoint._create_root_directory(
+          os.path.join(root, "d2"), mp_opts
+      )
+    self.assertLen(seen_keys, 2)
+    self.assertNotEqual(seen_keys[0], seen_keys[1])
+
+  def test_orbax_processes_serializes_concurrent_cold_cache_gather(self):
+    import threading  # pylint: disable=g-import-not-at-top
+
+    gather_calls = 0
+    started = threading.Event()
+    release = threading.Event()
+
+    def _slow_gather(procs):
+      nonlocal gather_calls
+      gather_calls += 1
+      started.set()
+      release.wait(timeout=5.0)
+      return {p: p for p in procs}
+
+    results: list[set[int]] = []
+    with (
+        mock.patch.object(jax, "process_count", return_value=4),
+        mock.patch.object(jax, "process_index", return_value=1),
+        mock.patch.object(
+            subworld_checkpoint,
+            "_gather_distributed_ids",
+            side_effect=_slow_gather,
+        ),
+    ):
+      t1 = threading.Thread(
+          target=lambda: results.append(
+              subworld_checkpoint._orbax_processes({1, 2})  # pylint: disable=protected-access
+          )
+      )
+      t2 = threading.Thread(
+          target=lambda: results.append(
+              subworld_checkpoint._orbax_processes({1, 2})  # pylint: disable=protected-access
+          )
+      )
+      t1.start()
+      self.assertTrue(started.wait(timeout=5.0))
+      t2.start()
+      release.set()
+      t1.join(timeout=5.0)
+      t2.join(timeout=5.0)
+    self.assertEqual(gather_calls, 1)
+    self.assertEqual(results, [{1, 2}, {1, 2}])
 
 
 if __name__ == "__main__":

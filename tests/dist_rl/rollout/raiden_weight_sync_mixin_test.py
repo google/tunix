@@ -183,6 +183,16 @@ class RaidenDestinationWeightSyncMixinTest(unittest.IsolatedAsyncioTestCase):
       await adapter.abort_weight_sync(base_sampler_lib.WeightSyncRequest())
     adapter.resume.assert_not_awaited()
 
+  async def test_ici_post_and_abort_require_initialized_delegate(self):
+    adapter = _MockAdapter(enable_raiden=False)
+    adapter.enable_ici = True
+    adapter.ici_sync_delegate = None
+    with self.assertRaisesRegex(RuntimeError, "ICI weight sync is not enabled"):
+      await adapter.post_weight_sync(base_sampler_lib.WeightSyncRequest())
+    with self.assertRaisesRegex(RuntimeError, "ICI weight sync is not enabled"):
+      await adapter.abort_weight_sync(base_sampler_lib.WeightSyncRequest())
+    adapter.resume.assert_not_awaited()
+
   async def test_get_weight_sync_status_reports_delegate_round(self):
     adapter = _MockAdapter(enable_raiden=True)
     adapter.raiden_sync_delegate.get_weight_sync_status = mock.MagicMock(

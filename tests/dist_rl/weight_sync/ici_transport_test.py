@@ -51,6 +51,11 @@ class PlanTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "invalid dtype"):
       ici_transport.LeafSpec("w", (4,), "not_a_dtype")
 
+  def test_leaf_spec_normalizes_dtype_aliases(self):
+    self.assertEqual(ici_transport.LeafSpec("w", (4,), "f4").dtype, "float32")
+    self.assertEqual(ici_transport.LeafSpec("w", (4,), "f2").dtype, "float16")
+    self.assertEqual(ici_transport.LeafSpec("w", (4,), "<i4").dtype, "int32")
+
   def test_chunks_are_order_preserving_and_bounded(self):
     leaves = [_leaf(f"l{i}", (4,)) for i in range(5)]  # 16 bytes each
     self.assertEqual(
@@ -148,8 +153,58 @@ class PlanTest(parameterized.TestCase):
     arr = jnp.arange(int(np.prod(shape)), dtype=jnp.float32).reshape(shape)
     packed = ici_transport._pack_canonical_leaf(arr, shape, width)
     self.assertEqual(packed.shape[0], width)
-    unpacked = ici_transport._unpack_payload_leaf(packed, shape, width)
+    target = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    (unpacked,) = ici_transport._chunk_installer((shape,), (target,), width)((
+        packed,
+    ))
     np.testing.assert_array_equal(np.asarray(unpacked), np.asarray(arr))
+
+  def test_check_plan_rejects_mismatched_multiprocess_staging_layout(self):
+    dev_p0 = absltest.mock.MagicMock(id=0, process_index=0)
+    dev_p1 = absltest.mock.MagicMock(id=1, process_index=1)
+    dev_p2 = absltest.mock.MagicMock(id=2, process_index=2)
+    mh_plan = ici_transport.build_plan(
+        [_leaf("w", (4,))],
+        source_processes=[0, 1],
+        destination_processes=[2],
+        width=1,
+        world_processes=[0, 1, 2],
+    )
+    arr = absltest.mock.MagicMock(
+        shape=(4,),
+        dtype=np.dtype("float32"),
+        is_fully_addressable=False,
+        is_deleted=lambda: False,
+        sharding=absltest.mock.MagicMock(
+            spec=jax.sharding.Sharding, device_set={dev_p0, dev_p1}
+        ),
+    )
+    bad_staged = absltest.mock.MagicMock()
+    bad_staged.addressable_devices_indices_map.return_value = {
+        dev_p0: (slice(2, 4),)
+    }
+    good_canonical = absltest.mock.MagicMock()
+    good_canonical.addressable_devices_indices_map.return_value = {
+        dev_p0: (slice(0, 4),)
+    }
+    with (
+        absltest.mock.patch.object(jax, "process_index", return_value=0),
+        absltest.mock.patch.object(
+            jax, "devices", return_value=[dev_p0, dev_p1, dev_p2]
+        ),
+        absltest.mock.patch.object(
+            ici_transport, "_staging_shardings", return_value=(bad_staged,)
+        ),
+        absltest.mock.patch.object(
+            ici_transport,
+            "_canonical_shardings",
+            return_value=(good_canonical,),
+        ),
+    ):
+      with self.assertRaisesRegex(
+          ValueError, "different slices than the canonical layout"
+      ):
+        ici_transport.check_plan(mh_plan, source={"w": arr})
 
   def test_check_plan_rejects_wrong_source_and_destination_sharding(self):
     dev_p0 = absltest.mock.MagicMock(id=0, process_index=0)
@@ -163,7 +218,9 @@ class PlanTest(parameterized.TestCase):
         self.shape = (4,)
         self.dtype = np.dtype("float32")
         self.is_fully_addressable = is_fully_addressable
-        self.sharding = absltest.mock.MagicMock(device_set=device_set)
+        self.sharding = absltest.mock.MagicMock(
+            spec=jax.sharding.Sharding, device_set=device_set
+        )
 
     bad_plan = ici_transport.build_plan(
         [_leaf("w", (4,))],
@@ -184,7 +241,9 @@ class PlanTest(parameterized.TestCase):
 
       def target_sharding(self, name: str) -> Any:
         del name
-        return absltest.mock.MagicMock(device_set={dev_p0})
+        return absltest.mock.MagicMock(
+            spec=jax.sharding.Sharding, device_set={dev_p0}
+        )
 
       def release(self, names):
         del names
@@ -214,11 +273,60 @@ class PlanTest(parameterized.TestCase):
     with absltest.mock.patch.object(
         jax, "process_index", return_value=0
     ), absltest.mock.patch.object(jax, "devices", return_value=all_devs):
-      partial_arr = _FakeArray(
-          {dev_p0, dev_p1}, is_fully_addressable=False
-      )
+      partial_arr = _FakeArray({dev_p0, dev_p1}, is_fully_addressable=False)
       with self.assertRaisesRegex(ValueError, "must span all devices"):
         ici_transport.check_plan(mh_plan, source={"w": partial_arr})
+
+  def test_check_plan_rejects_deleted_source_and_incompatible_target_sharding(
+      self,
+  ):
+    dev_p0 = jax.devices()[0]
+    dev_p1 = absltest.mock.MagicMock(id=99, process_index=1)
+    plan = ici_transport.build_plan(
+        [_leaf("w", (4,))],
+        source_processes=[0],
+        destination_processes=[1],
+        width=1,
+        world_processes=[0, 1],
+    )
+    deleted_arr = jnp.ones((4,), dtype=jnp.float32)
+    deleted_arr.delete()
+    with (
+        absltest.mock.patch.object(jax, "process_index", return_value=0),
+        absltest.mock.patch.object(
+            jax, "devices", return_value=[dev_p0, dev_p1]
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "has been deleted"):
+        ici_transport.check_plan(plan, source={"w": deleted_arr})
+
+    bad_shd = absltest.mock.MagicMock(
+        spec=jax.sharding.Sharding, device_set={dev_p1}
+    )
+    bad_shd.shard_shape.side_effect = ValueError("shape not divisible")
+
+    class _IncompatibleSink:
+
+      def target_sharding(self, name: str) -> Any:
+        del name
+        return bad_shd
+
+      def release(self, names):
+        del names
+
+      def install(self, arrays):
+        del arrays
+
+    with (
+        absltest.mock.patch.object(jax, "process_index", return_value=1),
+        absltest.mock.patch.object(
+            jax, "devices", return_value=[dev_p0, dev_p1]
+        ),
+    ):
+      with self.assertRaisesRegex(
+          ValueError, "incompatible with target sharding"
+      ):
+        ici_transport.check_plan(plan, sink=_IncompatibleSink())
 
 
 def _run_world(

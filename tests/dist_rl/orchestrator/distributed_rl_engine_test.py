@@ -166,9 +166,7 @@ def _make_engine(
       registry if registry is not None else worker_registry.WorkerRegistry()
   )
   for idx, handle in enumerate(rollout_workers):
-    registry.register_handle(
-        f"rollout-{idx}", [datatypes.Role.ROLLOUT], handle
-    )
+    registry.register_handle(f"rollout-{idx}", [datatypes.Role.ROLLOUT], handle)
   for role, handle in (trainer_workers or {}).items():
     registry.register_handle(f"trainer-{role}", [role], handle)
   for role, handle in (inference_workers or {}).items():
@@ -253,9 +251,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           for req in mock.generate.call_args.kwargs["requests"]
       ]
       self.assertCountEqual([req.prompt for req in dispatched], ["p1", "p2"])
-      self.assertCountEqual(
-          [req.prompt_id for req in dispatched], ["p1", "p2"]
-      )
+      self.assertCountEqual([req.prompt_id for req in dispatched], ["p1", "p2"])
 
     asyncio.run(_run())
 
@@ -838,9 +834,7 @@ class DistributedRLEngineTest(absltest.TestCase):
       self.mock_rollout_1.get_target_state.side_effect = RuntimeError(
           "Worker connection timed out"
       )
-      with self.assertRaisesRegex(
-          RuntimeError, "Worker connection timed out"
-      ):
+      with self.assertRaisesRegex(RuntimeError, "Worker connection timed out"):
         await self.engine._maybe_configure_trainer_target_state(
             datatypes.Role.ACTOR
         )
@@ -880,9 +874,7 @@ class DistributedRLEngineTest(absltest.TestCase):
 
       # No trajectory is dropped or duplicated.
       self.assertEqual(
-          sorted(
-              r.group_index for r in (*dispatched_1, *dispatched_2)
-          ),
+          sorted(r.group_index for r in (*dispatched_1, *dispatched_2)),
           [0, 1, 2, 3],
       )
 
@@ -919,9 +911,7 @@ class DistributedRLEngineTest(absltest.TestCase):
 
       # Both requests in the batch resolve to the same least-loaded worker.
       landed = dispatched_1 or dispatched_2
-      self.assertEqual(
-          [r.request_id for r in landed], ["first", "retry"]
-      )
+      self.assertEqual([r.request_id for r in landed], ["first", "retry"])
       self.assertEmpty(dispatched_2 if dispatched_1 else dispatched_1)
 
     asyncio.run(_run())
@@ -3448,9 +3438,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           sorted(item.group_index for item in completed), list(range(32))
       )
       self.assertNotIn("rollout-0", registry)
-      retried_per_survivor = [
-          w.generate.call_count - 8 for w in (w1, w2, w3)
-      ]
+      retried_per_survivor = [w.generate.call_count - 8 for w in (w1, w2, w3)]
       self.assertEqual(sum(retried_per_survivor), 8)
       # Retries hash distinct traj_id strings across all 3 survivors instead of
       # collapsing all 8 orphaned tasks onto a single k % (N - 1) survivor.
@@ -4488,6 +4476,78 @@ class MultiActorFanOutUnitTest(absltest.TestCase):
 
     asyncio.run(_run())
     self.assertEqual(started, ["a", "b"])
+
+  def test_spmd_locks_key_by_worker_id_for_unhashable_handles(self):
+    engine = distributed_rl_engine.DistributedRLEngine(
+        registry=worker_registry.WorkerRegistry()
+    )
+
+    class _UnhashableSlottedHandle:
+      __slots__ = ("worker_id",)
+      __hash__ = None
+
+      def __init__(self, worker_id: str):
+        self.worker_id = worker_id
+
+      async def asubmit(self, method: str, **kwargs: Any) -> Any:
+        del method, kwargs
+        return "ok"
+
+    async def _run():
+      h0 = _UnhashableSlottedHandle("trainer-0")
+      h1 = _UnhashableSlottedHandle("trainer-1")
+      await engine._invoke_role_workers([h0, h1], "ping")
+      self.assertEqual(
+          set(engine._spmd_locks_by_worker_id), {"trainer-0", "trainer-1"}
+      )
+
+    asyncio.run(_run())
+
+  def test_restore_checkpoint_rejects_mixed_none_and_malformed_result(self):
+    reg = worker_registry.WorkerRegistry()
+    h0 = _BarrierFakeActorHandle("trainer-0", None, step_val=1)
+    h1 = _BarrierFakeActorHandle("trainer-1", None, step_val=1)
+    self._register_active(reg, "trainer-0", h0)
+    self._register_active(reg, "trainer-1", h1)
+    engine = distributed_rl_engine.DistributedRLEngine(registry=reg)
+    with (
+        mock.patch.object(h0, "asubmit", new=mock.AsyncMock(return_value=None)),
+        mock.patch.object(
+            h1, "asubmit", new=mock.AsyncMock(return_value="bad")
+        ),
+        self.assertRaisesRegex(TypeError, "Mapping or None"),
+    ):
+      asyncio.run(engine.resume_from_checkpoint(datatypes.Role.ACTOR))
+
+  def test_fan_out_awaits_cancelled_peer_cleanup_before_raising(self):
+    engine = distributed_rl_engine.DistributedRLEngine(
+        registry=worker_registry.WorkerRegistry()
+    )
+    cleaned_up = False
+
+    class _CleanupHandle:
+
+      def __init__(self, fail: bool):
+        self._fail = fail
+
+      async def asubmit(self, method: str, **kwargs: Any) -> Any:
+        nonlocal cleaned_up
+        del method, kwargs
+        if self._fail:
+          raise RuntimeError("peer failed")
+        try:
+          await asyncio.Event().wait()
+        finally:
+          cleaned_up = True
+
+    async def _run():
+      with self.assertRaisesRegex(RuntimeError, "peer failed"):
+        await engine._invoke_role_workers(
+            [_CleanupHandle(fail=False), _CleanupHandle(fail=True)], "update"
+        )
+
+    asyncio.run(_run())
+    self.assertTrue(cleaned_up)
 
 
 if __name__ == "__main__":

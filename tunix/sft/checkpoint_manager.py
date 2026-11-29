@@ -291,11 +291,24 @@ class CheckpointManager:
 
     if optimizer is not None:
       optimizer_state = nnx.state(optimizer, nnx.optimizer.OptState)
-      # Convert host-local arrays in state PyTree to global arrays on the
-      # model's devices.
+      # Convert host-local arrays in state PyTree to global arrays. Only pass
+      # explicit `mesh_devices` when checkpointing on a sub-world so full-world
+      # SFT/RL/Pathways runs keep the fast Orbax `ocp_utils` conversion path.
+      mesh_devices = None
+      if subworld_checkpoint.is_subworld(self._options.active_processes):
+        mesh_devices = _mesh_devices(params)
+        if mesh_devices is None:
+          active = self._options.active_processes
+          assert active is not None
+          mesh_devices = tuple(
+              sorted(
+                  (d for d in jax.devices() if d.process_index in active),
+                  key=lambda d: (d.process_index, d.id),
+              )
+          )
       optimizer_state = jax.tree.map(
           functools.partial(
-              _convert_host_local_array, mesh_devices=_mesh_devices(params)
+              _convert_host_local_array, mesh_devices=mesh_devices
           ),
           optimizer_state,
       )

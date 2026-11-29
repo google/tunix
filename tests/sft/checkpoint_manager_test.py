@@ -17,6 +17,7 @@
 import os
 import tempfile
 from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 from etils import epath
@@ -128,8 +129,12 @@ class CheckpointManagerTest(parameterized.TestCase):
   def test_empty_root_directory(self):
     cp_manager = checkpoint_manager.CheckpointManager(root_directory=None)
     self.assertIsNone(cp_manager.latest_step())
-    self.assertFalse(cp_manager.save(1, None))  # pyrefly: ignore[bad-argument-type]
-    self.assertEqual(cp_manager.maybe_restore(None), (0, {}))  # pyrefly: ignore[bad-argument-type]
+    self.assertFalse(
+        cp_manager.save(1, None)
+    )  # pyrefly: ignore[bad-argument-type]
+    self.assertEqual(
+        cp_manager.maybe_restore(None), (0, {})
+    )  # pyrefly: ignore[bad-argument-type]
     cp_manager.close()
 
   def test_checkpoint_manager_options_none_sets_default(self):
@@ -347,7 +352,9 @@ class CheckpointManagerTest(parameterized.TestCase):
     )
 
     # Save the model params.
-    self.assertTrue(cp_manager.save(1, model, save_only_lora_params=True))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(
+        cp_manager.save(1, model, save_only_lora_params=True)
+    )  # pyrefly: ignore[bad-argument-type]
     assert cp_manager._checkpointer is not None
     cp_manager._checkpointer.wait()
 
@@ -357,7 +364,9 @@ class CheckpointManagerTest(parameterized.TestCase):
 
     # Restore the model lora params.
     self.assertEqual(
-        cp_manager.maybe_restore(model, restore_only_lora_params=True),  # pyrefly: ignore[bad-argument-type]
+        cp_manager.maybe_restore(
+            model, restore_only_lora_params=True
+        ),  # pyrefly: ignore[bad-argument-type]
         (1, {}),
     )
     # Check the model lora params are restored correctly.
@@ -392,7 +401,9 @@ class CheckpointManagerTest(parameterized.TestCase):
     )
 
     # Save the model params (entire model).
-    self.assertTrue(cp_manager.save(1, model, save_only_lora_params=False))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(
+        cp_manager.save(1, model, save_only_lora_params=False)
+    )  # pyrefly: ignore[bad-argument-type]
     assert cp_manager._checkpointer is not None
     cp_manager._checkpointer.wait()
 
@@ -404,7 +415,9 @@ class CheckpointManagerTest(parameterized.TestCase):
 
     # Restore only the model lora params.
     self.assertEqual(
-        cp_manager.maybe_restore(model, restore_only_lora_params=True),  # pyrefly: ignore[bad-argument-type]
+        cp_manager.maybe_restore(
+            model, restore_only_lora_params=True
+        ),  # pyrefly: ignore[bad-argument-type]
         (1, {}),
     )
     # Check the model lora params are restored correctly.
@@ -435,7 +448,9 @@ class CheckpointManagerTest(parameterized.TestCase):
     model = qwix.apply_lora_to_model(model, lora_provider, **dummy_model_input)
 
     # Save only the lora params.
-    self.assertTrue(cp_manager.save(1, model, save_only_lora_params=True))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(
+        cp_manager.save(1, model, save_only_lora_params=True)
+    )  # pyrefly: ignore[bad-argument-type]
     assert cp_manager._checkpointer is not None
     cp_manager._checkpointer.wait()
 
@@ -443,7 +458,9 @@ class CheckpointManagerTest(parameterized.TestCase):
     with self.assertRaisesRegex(
         ValueError, 'If this checkpoint only contains LoRA parameters'
     ):
-      cp_manager.maybe_restore(model, restore_only_lora_params=False)  # pyrefly: ignore[bad-argument-type]
+      cp_manager.maybe_restore(
+          model, restore_only_lora_params=False
+      )  # pyrefly: ignore[bad-argument-type]
 
   def test_save_and_restore_with_custom_metadata(self):
     cp_path = f'{self.temp_path}/{self.id()}'
@@ -840,6 +857,95 @@ class CheckpointManagerTest(parameterized.TestCase):
           to_hf_manifest=self._hf_manifest(model),
           output_dir=f'{self.temp_path}/{self.id()}_out',
       )
+
+  def test_save_only_passes_mesh_devices_in_subworld(self):
+    model, _ = create_sharded_model(TestModel, nnx.Rngs(0), self.mesh)
+    optimizer = nnx.Optimizer(model, optax.adam(1e-3), wrt=nnx.Param)
+    cp_manager = checkpoint_manager.CheckpointManager(
+        f'{self.temp_path}/{self.id()}'
+    )
+    seen_mesh_devices: list[object] = []
+
+    def _spy(x, *, mesh_devices=None):
+      seen_mesh_devices.append(mesh_devices)
+      return x
+
+    try:
+      with (
+          mock.patch.object(
+              checkpoint_manager, '_convert_host_local_array', side_effect=_spy
+          ),
+          mock.patch.object(
+              cp_manager, '_save_checkpointables', return_value=True
+          ),
+      ):
+        cp_manager.save(1, model, optimizer=optimizer, force=True)
+      self.assertNotEmpty(seen_mesh_devices)
+      self.assertTrue(all(d is None for d in seen_mesh_devices))
+
+      seen_mesh_devices.clear()
+      with (
+          mock.patch.object(
+              checkpoint_manager.subworld_checkpoint,
+              'is_subworld',
+              return_value=True,
+          ),
+          mock.patch.object(
+              checkpoint_manager, '_convert_host_local_array', side_effect=_spy
+          ),
+          mock.patch.object(
+              cp_manager, '_save_checkpointables', return_value=True
+          ),
+      ):
+        cp_manager.save(2, model, optimizer=optimizer, force=True)
+      self.assertNotEmpty(seen_mesh_devices)
+      self.assertTrue(all(d is not None for d in seen_mesh_devices))
+    finally:
+      cp_manager.close()
+
+  def test_save_subworld_falls_back_to_active_process_devices(self):
+    model, _ = create_sharded_model(TestModel, nnx.Rngs(0), self.mesh)
+    optimizer = nnx.Optimizer(model, optax.adam(1e-3), wrt=nnx.Param)
+    cp_manager = checkpoint_manager.CheckpointManager(
+        f'{self.temp_path}/{self.id()}',
+        options=checkpoint_options.create_checkpointing_options(
+            active_processes=frozenset({0})
+        ),
+    )
+    seen_mesh_devices: list[object] = []
+
+    def _spy(x, *, mesh_devices=None):
+      seen_mesh_devices.append(mesh_devices)
+      return x
+
+    try:
+      with (
+          mock.patch.object(
+              checkpoint_manager.subworld_checkpoint,
+              'is_subworld',
+              return_value=True,
+          ),
+          mock.patch.object(
+              checkpoint_manager, '_mesh_devices', return_value=None
+          ),
+          mock.patch.object(
+              checkpoint_manager, '_convert_host_local_array', side_effect=_spy
+          ),
+          mock.patch.object(
+              cp_manager, '_save_checkpointables', return_value=True
+          ),
+      ):
+        cp_manager.save(1, model, optimizer=optimizer, force=True)
+      expected = tuple(
+          sorted(
+              (d for d in jax.devices() if d.process_index == 0),
+              key=lambda d: (d.process_index, d.id),
+          )
+      )
+      self.assertNotEmpty(seen_mesh_devices)
+      self.assertTrue(all(d == expected for d in seen_mesh_devices))
+    finally:
+      cp_manager.close()
 
 
 if __name__ == '__main__':

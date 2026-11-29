@@ -25,7 +25,6 @@ from flax import nnx
 import jax
 from tunix.common import configs
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
-from tunix.dist_rl.weight_sync import ici_weight_sync_delegate
 from tunix.dist_rl.weight_sync import weight_sync
 
 
@@ -57,6 +56,8 @@ class RaidenDestinationWeightSyncMixin:
         == weight_sync.WeightSyncMode.ICI
     )
     if self.enable_ici:
+      from tunix.dist_rl.weight_sync import ici_weight_sync_delegate  # pylint: disable=g-import-not-at-top
+
       logging.info(
           "%s [%s] weight_sync: initializing ICI delegate",
           self.__class__.__name__,
@@ -77,7 +78,7 @@ class RaidenDestinationWeightSyncMixin:
     return None
 
   def _require_ici_delegate(self, method: str) -> Any:
-    if not self.enable_ici:
+    if not self.enable_ici or self.ici_sync_delegate is None:
       raise RuntimeError(
           f"{self.__class__.__name__} [{self.server_id}] received {method}"
           " but ICI weight sync is not enabled."
@@ -230,9 +231,7 @@ class RaidenDestinationWeightSyncMixin:
 
     delegate = self._transport_delegate()
     if delegate is not None:
-      return await delegate.pre_weight_sync(
-          sync_request=sync_request, **kwargs
-      )
+      return await delegate.pre_weight_sync(sync_request=sync_request, **kwargs)
     return True
 
   async def weight_sync(
@@ -261,8 +260,8 @@ class RaidenDestinationWeightSyncMixin:
       **kwargs,
   ) -> str | None | Any:
     """Finalizes and switches active policy weights after transfer completion."""
-    delegate = self._transport_delegate()
     if self.enable_ici:
+      delegate = self._require_ici_delegate("post_weight_sync")
       # Under ICI, a failed post_weight_sync may leave deleted/corrupted
       # weights or an uninitialized KV cache; do not unpause serving.
       result = await delegate.post_weight_sync(
@@ -270,6 +269,7 @@ class RaidenDestinationWeightSyncMixin:
       )
       await self.resume()
       return result
+    delegate = self._transport_delegate()
     try:
       if delegate is not None:
         return await delegate.post_weight_sync(
@@ -285,8 +285,8 @@ class RaidenDestinationWeightSyncMixin:
       **kwargs,
   ) -> str | None | Any:
     """Safely aborts weight sync round."""
-    delegate = self._transport_delegate()
     if self.enable_ici:
+      delegate = self._require_ici_delegate("abort_weight_sync")
       # Under ICI, abort raises when serving weights were mutated in place;
       # do not resume serving on deleted/corrupted weight arrays.
       result = await delegate.abort_weight_sync(
@@ -294,6 +294,7 @@ class RaidenDestinationWeightSyncMixin:
       )
       await self.resume()
       return result
+    delegate = self._transport_delegate()
     try:
       if delegate is not None:
         return await delegate.abort_weight_sync(

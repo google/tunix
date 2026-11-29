@@ -48,9 +48,6 @@ from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.train import peft_trainer_v2
-from tunix.dist_rl.weight_sync import ici_maxtext_adapter
-from tunix.dist_rl.weight_sync import ici_transport
-from tunix.dist_rl.weight_sync import ici_weight_sync_delegate
 from tunix.dist_rl.worker import trainer_worker
 from tunix.models import automodel
 from tunix.utils import maxtext_utils
@@ -335,7 +332,7 @@ def _load_actor_model(
       router_frozen = model_config.freeze_router
     except AttributeError as exc:
       raise ValueError(
-          f"actor_model_config.freeze_router is not supported by model"
+          "actor_model_config.freeze_router is not supported by model"
           f" {model_name!r} ({type(model_config).__name__} has no freeze_router"
           " field)."
       ) from exc
@@ -370,8 +367,7 @@ def _create_tunix_trainer_factory(
   logging.info("Prepared trainer safetensors directory: %s", model_dir)
 
   is_ici = (
-      hp.cluster_targets.weight_sync_mode
-      == common_datatypes.WeightSyncMode.ICI
+      hp.cluster_targets.weight_sync_mode == common_datatypes.WeightSyncMode.ICI
   )
   logging.info("Creating trainer mesh...")
   mesh = node_utils.create_mesh(
@@ -412,13 +408,13 @@ def _create_tunix_trainer_factory(
   # rather than on TrainingConfig.
   sampler_type = str(hp.config["rollout_engine"])
   rollout_tp_size = hp.mesh_axes("rollout_model_config")["tp"]
-  worker_factory = (
-      functools.partial(
-          ici_weight_sync_delegate.IciSourceSynchronizer, worker_id
-      )
-      if is_ici
-      else None
-  )
+  worker_factory = None
+  if is_ici:
+    from tunix.dist_rl.weight_sync import ici_weight_sync_delegate  # pylint: disable=g-import-not-at-top
+
+    worker_factory = functools.partial(
+        ici_weight_sync_delegate.IciSourceSynchronizer, worker_id
+    )
 
   def _factory() -> abstract_trainer.AbstractTrainer:
     logging.info("Loading actor model...")
@@ -670,6 +666,8 @@ def _ici_trainer_devices(
         f" {jax.process_index()}; multi-host trainers must be launched by"
         " ici_slice_worker, which makes JAX process r trainer replica r."
     )
+  from tunix.dist_rl.weight_sync import ici_transport  # pylint: disable=g-import-not-at-top
+
   return [
       d for p in range(trainer_replicas) for d in ici_transport.local_devices(p)
   ]
@@ -697,8 +695,7 @@ def _create_maxtext_trainer_factory(
   opt = rl_train[_ACTOR_OPTIMIZER_KEY]
   axes = hp.mesh_axes(_ACTOR_KEY)
   is_ici = (
-      hp.cluster_targets.weight_sync_mode
-      == common_datatypes.WeightSyncMode.ICI
+      hp.cluster_targets.weight_sync_mode == common_datatypes.WeightSyncMode.ICI
   )
   # Under ICI the JAX world is shared with the rollouts, so the trainer owns
   # only the trainer processes' devices.
@@ -773,8 +770,10 @@ def _create_maxtext_trainer_factory(
       skip_step_scaling_factor=_kwarg(kwargs, "skip_step_scaling_factor", 6.0),
   )
   logging.info("Creating MaxText device mesh...")
-  mesh = maxtext_utils.create_maxtext_mesh(
-      maxtext_config, devices=trainer_devices
+  mesh = (
+      maxtext_utils.create_maxtext_mesh(maxtext_config, devices=trainer_devices)
+      if is_ici
+      else maxtext_utils.create_maxtext_mesh(maxtext_config)
   )
   logging.info("Trainer mesh: %s", mesh)
 
@@ -786,8 +785,13 @@ def _create_maxtext_trainer_factory(
         wrap_with_tunix_adapter=True,
     )
     if is_ici:
+      from tunix.dist_rl.weight_sync import ici_maxtext_adapter  # pylint: disable=g-import-not-at-top
+
       return ici_maxtext_adapter.IciMaxTextTrainerAdapter(
-          engine, job_name=worker_id
+          engine,
+          job_name=worker_id,
+          mesh=mesh,
+          maxtext_config=maxtext_config,
       )
     return engine
 

@@ -270,15 +270,40 @@ class IciTrainerDevicesTest(absltest.TestCase):
         mock.patch.object(jax, "process_count", return_value=4),
         mock.patch.object(jax, "process_index", return_value=1),
         mock.patch.dict(os.environ, {node_utils.TRAINER_REPLICA_ENV: "1"}),
-        mock.patch.object(
-            trainer.ici_transport,
-            "local_devices",
+        mock.patch(
+            "tunix.dist_rl.weight_sync.ici_transport.local_devices",
             side_effect=lambda p: (f"d{p}",),
         ),
     ):
       self.assertEqual(
           trainer._ici_trainer_devices(_cluster_hp(2)), ["d0", "d1"]
       )
+
+  def test_non_ici_imports_do_not_load_ici_modules(self):
+    import subprocess  # pylint: disable=g-import-not-at-top
+    import sys  # pylint: disable=g-import-not-at-top
+
+    script = (
+        "import sys\n"
+        "import tunix.dist_rl.launch.nodes.trainer\n"
+        "import tunix.dist_rl.launch.nodes.rollout\n"
+        "import tunix.dist_rl.launch.nodes.orchestrator\n"
+        "import tunix.dist_rl.rollout.raiden_weight_sync_mixin\n"
+        "import tunix.dist_rl.weight_sync.weight_sync_coordinator\n"
+        "ici = sorted(m for m in sys.modules if '.ici_' in m)\n"
+        "assert not ici, f'Unexpected eager ICI imports: {ici}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self.assertEqual(
+        proc.returncode,
+        0,
+        msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+    )
 
   def test_rejects_replica_on_other_process(self):
     with (
@@ -724,7 +749,9 @@ class MaxTextTrainerFactoryTest(absltest.TestCase):
     self.assertEqual(kwargs["max_seq_token_per_tpu"], 0)
     self.assertIsNone(kwargs["profiling_options"])
 
-  def test_skip_step_kwargs_reach_build_maxtext_config(self, mock_build_cfg, *_):
+  def test_skip_step_kwargs_reach_build_maxtext_config(
+      self, mock_build_cfg, *_
+  ):
     kwargs = self._build_kwargs(
         mock_build_cfg,
         "actor_model_config.kwargs.skip_step_on_spikes=true",

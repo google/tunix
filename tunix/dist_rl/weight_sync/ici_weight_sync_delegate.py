@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Worker-side endpoints of the ICI weight transport.
+"""Rollout-side endpoint of the ICI weight transport.
 
-`IciSourceSynchronizer` is the trainer side and `IciWeightSyncDelegate` the
-rollout side. They mirror `RaidenSynchronizer` and `RaidenWeightSyncDelegate`
-closely enough to be swapped in where those are used, and add the two calls
-`IciHandler` fans out to every participant: `check` (validate, no
-collectives) and `transfer` (enter the collectives).
+`IciWeightSyncDelegate` is the rollout side (and `IciSourceSynchronizer`,
+re-exported from `ici_synchronizer.py`, is the trainer side). They mirror
+`RaidenSynchronizer` and `RaidenWeightSyncDelegate` closely enough to be
+swapped in where those are used, and add the two calls `IciHandler` fans out
+to every participant: `check` (validate, no collectives) and `transfer` (enter
+the collectives).
 
 Both sides name leaves with `weight_utils.param_key`, as the Raiden path
 does, so the trainer's converted state and the sampler's live state pair up
@@ -35,100 +36,16 @@ from typing import Any, TypeVar
 from absl import logging
 import jax
 from tunix.dist_rl.common import env_utils
-from tunix.dist_rl.weight_sync import ici_handler
+from tunix.dist_rl.weight_sync import ici_synchronizer
 from tunix.dist_rl.weight_sync import ici_transport
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.weight_sync import weight_utils
 
+# Re-export trainer-side synchronizer for backwards compatibility with callers.
+IciSourceSynchronizer = ici_synchronizer.IciSourceSynchronizer
+
 _T = TypeVar("_T")
-
-
-def _named_arrays(state: Any, label: str) -> dict[str, Any]:
-  """Returns `{canonical key: array}` for transferable weights of `state`."""
-  names, arrays = weight_utils.filter_bindable(
-      *weight_utils.flatten_weights(state), label=label, strict=True
-  )
-  keyed: dict[str, Any] = {}
-  origin: dict[str, str] = {}
-  for name, array in zip(names, arrays, strict=True):
-    key = weight_utils.param_key(name)
-    if not key:
-      raise ValueError(f"{label}: leaf {name!r} has an empty canonical key")
-    if key in keyed:
-      raise ValueError(
-          f"{label}: leaves {origin[key]!r} and {name!r} both canonicalise to"
-          f" {key!r}"
-      )
-    keyed[key] = array
-    origin[key] = name
-  if not keyed:
-    raise ValueError(f"{label}: state has no transferable weights")
-  return keyed
-
-
-def _uniform_process_indices(
-    arrays: Mapping[str, Any], label: str
-) -> tuple[int, ...]:
-  """Returns sorted process indices shared identically by every leaf."""
-  expected: frozenset[int] | None = None
-  expected_name = ""
-  for name, array in arrays.items():
-    sharding = getattr(array, "sharding", None)
-    if sharding is None or not hasattr(sharding, "device_set"):
-      raise ValueError(
-          f"{label}: leaf {name!r} has no valid JAX sharding: {sharding!r}"
-      )
-    procs = frozenset(int(d.process_index) for d in sharding.device_set)
-    if expected is None:
-      expected = procs
-      expected_name = name
-    elif procs != expected:
-      raise ValueError(
-          f"{label}: leaf {name!r} spans processes {sorted(procs)}, which"
-          f" differs from leaf {expected_name!r} on {sorted(expected)}"
-      )
-  if not expected:
-    raise ValueError(f"{label}: no device processes found across weights")
-  return tuple(sorted(expected))
-
-
-def _work_unit_metadata(
-    unit: weight_sync.WorkUnitId,
-    arrays: Mapping[str, Any],
-    process_indices: Sequence[int],
-    checksums: Mapping[str, float | int] | None = None,
-) -> weight_sync.WorkUnitMetadata:
-  """Builds wire-safe `WorkUnitMetadata` describing `arrays`."""
-  variables = tuple(
-      weight_sync.TensorMetadata(
-          name=name,
-          shape=tuple(array.shape),
-          mesh_shape=(1,) * array.ndim,
-          layout=tuple(reversed(range(array.ndim))),
-          item_size=array.dtype.itemsize,
-          layer_idx=index,
-          dtype=str(array.dtype),
-      )
-      for index, (name, array) in enumerate(sorted(arrays.items()))
-  )
-  return weight_sync.WorkUnitMetadata(
-      unit=unit,
-      variables=variables,
-      transport_mode=ici_handler.TRANSPORT_MODE,
-      use_ffi=False,
-      process_indices=tuple(process_indices),
-      devices_per_process=len(ici_transport.local_devices()),
-      checksums=dict(checksums) if checksums is not None else None,
-  )
-
-
-def _full_checksums(arrays: Mapping[str, Any]) -> dict[str, float | int]:
-  """Returns the checksums of every array in `arrays`, by canonical key."""
-  names = sorted(arrays)
-  return weight_utils.compute_checksums(
-      names, [arrays[n] for n in names], sample=None, canonical_keys=True
-  )
 
 
 def _source_checksums(sync_request: Any) -> dict[str, float | int]:
@@ -154,104 +71,6 @@ def _source_checksums(sync_request: Any) -> dict[str, float | int]:
   if any(p != published[0] for p in published[1:]):
     raise RuntimeError("source units published conflicting weight checksums")
   return published[0]
-
-
-def _report() -> dict[str, Any]:
-  """Returns this worker's process index and JAX world view for `check`."""
-  return {
-      "process": int(jax.process_index()),
-      "world": sorted({int(d.process_index) for d in jax.devices()}),
-  }
-
-
-class IciSourceSynchronizer:
-  """Trainer-side ICI endpoint that publishes and sends converted weights."""
-
-  def __init__(self, job_name: str):
-    """Initializes the synchronizer for `job_name`."""
-    self.job_name = job_name
-    self._arrays: dict[str, Any] = {}
-    self._metrics: dict[str, float] = {}
-
-  @property
-  def bound(self) -> bool:
-    """Whether converted weight arrays are currently bound for a sync round."""
-    return bool(self._arrays)
-
-  def bind(self, state: Any) -> None:
-    """Binds this round's weights, already converted to the rollout layout."""
-    self._arrays = _named_arrays(state, f"ici[{self.job_name}]")
-    logging.info(
-        "%s bound %d arrays for ICI weight sync",
-        self.job_name,
-        len(self._arrays),
-    )
-
-  def d2h(self, sync_request: Any = None) -> None:
-    """No-op: ICI transfers keep weights on device without host staging."""
-    del sync_request
-
-  def checksums(self, sample: int = 3) -> Mapping[str, float | int]:
-    """Returns sample L1 checksums of the currently bound arrays."""
-    names = sorted(self._arrays)
-    return weight_utils.compute_checksums(
-        names, [self._arrays[n] for n in names], sample=sample
-    )
-
-  def metrics(self) -> Mapping[str, float]:
-    """Returns timing and byte-count metrics from the last ICI transfer."""
-    return dict(self._metrics)
-
-  def work_unit_metadata(self) -> weight_sync.WorkUnitMetadata:
-    """Returns wire-safe metadata for the currently bound source weights."""
-    if not self.bound:
-      raise RuntimeError(f"{self.job_name}: bind() must run before metadata")
-    processes = _uniform_process_indices(self._arrays, f"ici[{self.job_name}]")
-    return _work_unit_metadata(
-        weight_sync.WorkUnitId(job_name=self.job_name),
-        self._arrays,
-        processes,
-        # Destinations compare every tensor against these after the transfer.
-        _full_checksums(self._arrays)
-        if env_utils.parse_env_bool("VERIFY_WEIGHTS")
-        else None,
-    )
-
-  def check(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Reports this process and validates its part of `request["plan"]`."""
-    plan = request["plan"]
-    if plan is not None:
-      ici_transport.check_plan(plan, source=self._source_for(plan))
-    return _report()
-
-  def transfer(self, request: Mapping[str, Any]) -> Mapping[str, float]:
-    """Executes the ICI transfer collectives as a source or bystander."""
-    plan = request["plan"]
-    self._metrics = dict(
-        ici_transport.execute(plan, source=self._source_for(plan))
-    )
-    return self._metrics
-
-  def _source_for(
-      self, plan: ici_transport.TransferPlan
-  ) -> Mapping[str, Any] | None:
-    # A trainer process outside this round's source role joins as a bystander.
-    if jax.process_index() in plan.source_processes:
-      return self._arrays
-    return None
-
-  def release(self, sync_request: Any = None) -> None:
-    """Drops this round's references so converted copies can be freed."""
-    del sync_request
-    self._arrays = {}
-
-  def abort(self, sync_request: Any = None) -> None:
-    """Releases bound references on an aborted sync round."""
-    self.release(sync_request)
-
-  def close(self) -> None:
-    """Releases bound references on teardown."""
-    self.release()
 
 
 class _SamplerSink:
@@ -325,9 +144,17 @@ class IciWeightSyncDelegate:
       free_kv_cache: Without partial rollout, whether to free the KV cache
         around the sync (`rollout_vllm_free_kv_cache_during_weight_sync`)
         instead of only resetting its prefix entries.
-      **kwargs: Unused keyword arguments for constructor compatibility.
+      **kwargs: Unused keyword arguments for constructor compatibility; any
+        unexpected arguments are logged as a warning.
     """
-    del args, kwargs
+    if args or kwargs:
+      logging.warning(
+          "IciWeightSyncDelegate(%s) ignoring unexpected arguments: args=%r,"
+          " kwargs=%r",
+          server_id,
+          args,
+          sorted(kwargs),
+      )
     self._server_id = server_id
     self._sampler: Any = None
     self.partial_rollout = bool(partial_rollout)
@@ -344,7 +171,7 @@ class IciWeightSyncDelegate:
     self._cache_deleted = False
 
   def is_bounded(self) -> bool:
-    """Whether `bind_weight_sync` has attached a sampler."""
+    """Returns whether `bind_weight_sync` has attached a sampler."""
     return self._sampler is not None
 
   async def bind_weight_sync(
@@ -354,7 +181,17 @@ class IciWeightSyncDelegate:
       sampler: Any = None,
       **kwargs: Any,
   ) -> bool:
-    """Attaches `sampler`; live weights are re-read from it on every round."""
+    """Attaches `sampler`; live weights are re-read from it on every round.
+
+    Args:
+      sync_request: Unused coordinator sync request.
+      state: Unused state argument for delegate protocol compatibility.
+      sampler: Rollout sampler exposing `transformer_state` and cache methods.
+      **kwargs: Unused keyword arguments for delegate protocol compatibility.
+
+    Returns:
+      True once the sampler reference has been recorded.
+    """
     del sync_request, state, kwargs
     if sampler is not None:
       self._sampler = sampler
@@ -363,11 +200,13 @@ class IciWeightSyncDelegate:
   def _live_arrays(self) -> dict[str, Any]:
     if self._sampler is None:
       raise RuntimeError("bind_weight_sync must run before ICI weight sync")
-    arrays = _named_arrays(
+    arrays = ici_synchronizer.named_arrays(
         self._sampler.transformer_state, f"ici[{self._server_id}]"
     )
     me = int(jax.process_index())
-    procs = _uniform_process_indices(arrays, f"ici[{self._server_id}]")
+    procs = ici_synchronizer.uniform_process_indices(
+        arrays, f"ici[{self._server_id}]"
+    )
     if procs != (me,):
       raise ValueError(
           f"ici[{self._server_id}]: rollout weights span processes"
@@ -378,10 +217,17 @@ class IciWeightSyncDelegate:
   async def get_weight_sync_metadata(
       self, **kwargs: Any
   ) -> Sequence[weight_sync.WorkUnitMetadata]:
-    """Returns wire-safe ICI work-unit metadata for this rollout replica."""
+    """Returns wire-safe ICI work-unit metadata for this rollout replica.
+
+    Args:
+      **kwargs: Unused keyword arguments for delegate protocol compatibility.
+
+    Returns:
+      Single-element list containing this replica's `WorkUnitMetadata`.
+    """
     del kwargs
     return [
-        _work_unit_metadata(
+        ici_synchronizer.build_work_unit_metadata(
             weight_sync.WorkUnitId(job_name=self._server_id),
             self._live_arrays(),
             [int(jax.process_index())],
@@ -400,12 +246,12 @@ class IciWeightSyncDelegate:
       sync_request: Any,
       phase: str,
       body: Callable[[], _T],
-      noop_return: _T,
+      noop_return: _T | Callable[[], _T],
   ) -> _T:
     with self._lock:
       has_round = weight_sync_coordinator.has_round(sync_request)
       if has_round and not self._tracker.admit(sync_request, phase):
-        return noop_return
+        return noop_return() if callable(noop_return) else noop_return
       result = body()
       if has_round:
         self._tracker.complete(sync_request, phase)
@@ -416,7 +262,7 @@ class IciWeightSyncDelegate:
       sync_request: Any,
       phase: str,
       body: Callable[[], _T],
-      noop_return: _T,
+      noop_return: _T | Callable[[], _T],
   ) -> _T:
     return await asyncio.to_thread(
         self._run_phase_locked, sync_request, phase, body, noop_return
@@ -437,7 +283,15 @@ class IciWeightSyncDelegate:
   async def pre_weight_sync(
       self, sync_request: Any = None, **kwargs: Any
   ) -> bool:
-    """Frees or resets the KV cache before the weights change."""
+    """Frees or resets the KV cache before the weights change.
+
+    Args:
+      sync_request: Optional coordinator `WeightSyncRequest`.
+      **kwargs: Unused keyword arguments for delegate protocol compatibility.
+
+    Returns:
+      True once the pre-sync phase completes or is admitted as a no-op.
+    """
     del kwargs
     return await self._run_tracked_phase(
         sync_request,
@@ -447,13 +301,24 @@ class IciWeightSyncDelegate:
     )
 
   def check(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Validates this worker's part of the plan (no collectives)."""
+    """Validates this worker's part of the plan without entering collectives.
+
+    Args:
+      request: Coordinator check payload containing `"plan"` (a `TransferPlan`
+        or None for world discovery).
+
+    Returns:
+      Dictionary reporting this worker's `"process"` index and `"world"` view.
+
+    Raises:
+      RuntimeError: If a previous transfer corrupted serving weights.
+    """
     plan = request["plan"]
     with self._lock:
       if self._serving_corrupted:
         raise self._corrupted_error()
       if plan is None:
-        return _report()
+        return ici_synchronizer.process_report()
       self._sink = None
       self._transferred_generation = None
       self._transfer_completed = False
@@ -461,7 +326,7 @@ class IciWeightSyncDelegate:
         # In the world but not receiving this round (e.g. a replica that is
         # not ACTIVE yet): joins the collectives with a throwaway payload.
         ici_transport.check_plan(plan)
-        return _report()
+        return ici_synchronizer.process_report()
       sink = _SamplerSink(
           self._server_id,
           self._sampler,
@@ -469,10 +334,21 @@ class IciWeightSyncDelegate:
       )
       ici_transport.check_plan(plan, sink=sink)
       self._sink = sink
-    return _report()
+    return ici_synchronizer.process_report()
 
   def transfer(self, request: Mapping[str, Any]) -> Mapping[str, float]:
-    """Enters the collectives and receives weights if this is a destination."""
+    """Enters the collectives and receives weights if this is a destination.
+
+    Args:
+      request: Coordinator transfer payload containing `"plan"` and
+        `"generation"`.
+
+    Returns:
+      Mapping of wall-clock stage timings and bytes received.
+
+    Raises:
+      RuntimeError: If serving weights are corrupted or `check` was not run.
+    """
     plan = request["plan"]
     with self._lock:
       if self._serving_corrupted:
@@ -507,7 +383,7 @@ class IciWeightSyncDelegate:
             f" to install round {expected}"
         )
     if env_utils.parse_env_bool("VERIFY_WEIGHTS"):
-      dst_checksums = _full_checksums(self._live_arrays())
+      dst_checksums = ici_synchronizer.full_checksums(self._live_arrays())
       weight_utils.verify_weight_checksums(
           _source_checksums(sync_request), dst_checksums
       )
@@ -517,21 +393,25 @@ class IciWeightSyncDelegate:
           dst_checksums["__tensor_count__"],
       )
     version = getattr(sync_request, "policy_version", None)
-    self._version = (
-        int(version) if version is not None else self._version + 1
-    )
+    self._version = int(version) if version is not None else self._version + 1
     return self._version
 
-  async def weight_sync(
-      self, sync_request: Any = None, **kwargs: Any
-  ) -> int:
-    """Validates the received transfer before cache rebuild."""
+  async def weight_sync(self, sync_request: Any = None, **kwargs: Any) -> int:
+    """Validates the received transfer before cache rebuild.
+
+    Args:
+      sync_request: Optional coordinator `WeightSyncRequest`.
+      **kwargs: Unused keyword arguments for delegate protocol compatibility.
+
+    Returns:
+      Updated policy version integer.
+    """
     del kwargs
     return await self._run_tracked_phase(
         sync_request,
         "h2d_done",
         lambda: self._validate_and_verify_transfer(sync_request),
-        noop_return=self._version,
+        noop_return=lambda: self._version,
     )
 
   def _commit_and_rebuild_cache(self) -> bool:
@@ -551,7 +431,15 @@ class IciWeightSyncDelegate:
   async def post_weight_sync(
       self, sync_request: Any = None, **kwargs: Any
   ) -> bool:
-    """Refreshes sampler state leaves and rebuilds the KV cache."""
+    """Refreshes sampler state leaves and rebuilds the KV cache.
+
+    Args:
+      sync_request: Optional coordinator `WeightSyncRequest`.
+      **kwargs: Unused keyword arguments for delegate protocol compatibility.
+
+    Returns:
+      True once the commit phase finishes or is admitted as a no-op.
+    """
     del kwargs
     return await self._run_tracked_phase(
         sync_request,
@@ -564,9 +452,7 @@ class IciWeightSyncDelegate:
     sink, self._sink = self._sink, None
     self._transferred_generation = None
     self._transfer_completed = False
-    corrupted = self._serving_corrupted or (
-        sink is not None and sink.touched
-    )
+    corrupted = self._serving_corrupted or (sink is not None and sink.touched)
     if corrupted:
       self._serving_corrupted = True
       raise self._corrupted_error()
@@ -578,7 +464,18 @@ class IciWeightSyncDelegate:
   async def abort_weight_sync(
       self, sync_request: Any = None, **kwargs: Any
   ) -> bool:
-    """Discards staged weights and restores KV cache; refuses if corrupted."""
+    """Discards staged weights and restores KV cache; refuses if corrupted.
+
+    Args:
+      sync_request: Optional coordinator `WeightSyncRequest`.
+      **kwargs: Unused keyword arguments for delegate protocol compatibility.
+
+    Returns:
+      True if the round was aborted cleanly, or False if admitted as a no-op.
+
+    Raises:
+      RuntimeError: If serving weights were already modified in place.
+    """
     del kwargs
     return await self._run_tracked_phase(
         sync_request,
@@ -588,5 +485,9 @@ class IciWeightSyncDelegate:
     )
 
   def get_weight_sync_status(self) -> Mapping[str, Any]:
-    """Returns the worker round tracker's status snapshot."""
+    """Returns the worker round tracker's status snapshot.
+
+    Returns:
+      Status dictionary from `WorkerRoundTracker.report()`.
+    """
     return self._tracker.report()

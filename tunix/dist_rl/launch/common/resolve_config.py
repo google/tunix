@@ -115,8 +115,7 @@ _RETIRED_KEYS: Final[Mapping[str, str]] = types.MappingProxyType({
         )
     },
     "training_config": (
-        "the distributed RL nodes never read it; set rl_training_config"
-        " instead"
+        "the distributed RL nodes never read it; set rl_training_config instead"
     ),
     "optimizer_config": (
         "the distributed RL nodes never read it; set"
@@ -355,7 +354,7 @@ def resolve_cluster_targets(
       tuple(p.value for p in execution_target.Placement),
   )
   exec_section["placement"] = placement_raw
-  return execution_target.ClusterTargets(
+  cluster_targets = execution_target.ClusterTargets(
       trainer=execution_target.ExecutionTarget.parse(exec_section["trainer"]),
       rollout=execution_target.ExecutionTarget.parse(exec_section["rollout"]),
       inference=execution_target.ExecutionTarget.parse(
@@ -366,6 +365,19 @@ def resolve_cluster_targets(
           str(hp.config_mapping("weight_sync_config")["mode"])
       ),
   )
+  if (
+      cluster_targets.weight_sync_mode == common_datatypes.WeightSyncMode.ICI
+      and (
+          cluster_targets.trainer != execution_target.JAX_TPU
+          or cluster_targets.rollout != execution_target.JAX_TPU
+      )
+  ):
+    raise ValueError(
+        "weight_sync_config.mode=ici requires jax:tpu execution targets for"
+        f" both trainer and rollout, got trainer={cluster_targets.trainer!r}"
+        f" and rollout={cluster_targets.rollout!r}."
+    )
+  return cluster_targets
 
 
 def _sync_packed_token_budget(section: MutableMapping[str, Any]) -> None:
@@ -1319,7 +1331,7 @@ def pathways_worker_env_json(hp: cli_config.HyperParameters) -> str:
   for name, value in env.items():
     if not isinstance(name, str) or not _ENV_VAR_NAME_RE.match(name):
       raise ValueError(
-          f"cluster_config.pathways.worker_env has the invalid variable name"
+          "cluster_config.pathways.worker_env has the invalid variable name"
           f" {name!r}."
       )
     if not isinstance(value, str):
@@ -1381,9 +1393,7 @@ def _validate_launcher_settings(hp: cli_config.HyperParameters) -> None:
       ("weight_sync_config.raiden.multi_numa", raiden["multi_numa"], bool),
   ):
     if not isinstance(value, expected):
-      raise TypeError(
-          f"{key} must be a {expected.__name__}, got {value!r}."
-      )
+      raise TypeError(f"{key} must be a {expected.__name__}, got {value!r}.")
   for key, memory in (
       ("proxy_memory", pathways["proxy_memory"]),
       ("rm_memory", pathways["rm_memory"]),
@@ -2001,7 +2011,10 @@ def _validate_maxtext_skip_step_kwargs(hp: cli_config.HyperParameters) -> None:
             f"actor_model_config.kwargs.{bool_key} must be a bool, got"
             f" {kwargs[bool_key]!r}."
         )
-  if "skip_step_interval" in kwargs and kwargs["skip_step_interval"] is not None:
+  if (
+      "skip_step_interval" in kwargs
+      and kwargs["skip_step_interval"] is not None
+  ):
     interval = kwargs["skip_step_interval"]
     if (
         isinstance(interval, bool)

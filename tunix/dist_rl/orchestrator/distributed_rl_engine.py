@@ -411,7 +411,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     self._rollout_epoch: int = 0
     self._expected_role_counts: dict[datatypes.Role | str, int] = {}
     self._spmd_locks_loop: asyncio.AbstractEventLoop | None = None
-    self._spmd_locks_by_handle: dict[int, asyncio.Lock] = {}
+    self._spmd_locks_by_worker_id: dict[str, asyncio.Lock] = {}
 
   def _rollout_handles(self) -> list[remote_execution.ActorHandle]:
     return self._registry.handles(datatypes.Role.ROLLOUT)
@@ -458,9 +458,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     """
     workers = self._role_handles(role)
     if not workers:
-      raise ValueError(
-          missing_error or f"No worker registered for role {role}"
-      )
+      raise ValueError(missing_error or f"No worker registered for role {role}")
     if role not in _SPMD_ROLES:
       return workers[:1]
     expected = self._expected_role_counts.get(role)
@@ -517,11 +515,39 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     if self._spmd_locks_loop is not loop:
       # An `asyncio.Lock` is bound to the loop it first waited on.
       self._spmd_locks_loop = loop
-      self._spmd_locks_by_handle = {}
+      self._spmd_locks_by_worker_id = {}
+    reg_ids = {
+        id(handle): info.worker_id
+        for role in _SPMD_ROLES
+        for info, handle, _ in self._registry.targets_with_status(
+            role, statuses=None
+        )
+    }
+    keys = sorted({
+        reg_ids.get(id(w))
+        or getattr(w, "worker_id", None)
+        or getattr(w, "wid", None)
+        or f"__unregistered_{id(w)}"
+        for w in workers
+    })
     return [
-        self._spmd_locks_by_handle.setdefault(key, asyncio.Lock())
-        for key in sorted({id(w) for w in workers})
+        self._spmd_locks_by_worker_id.setdefault(key, asyncio.Lock())
+        for key in keys
     ]
+
+  async def _cancel_fan_out_tasks(
+      self, tasks: Sequence[asyncio.Task[Any]]
+  ) -> None:
+    """Cancels peer tasks and briefly awaits cooperative cleanup."""
+    for task in tasks:
+      if not task.done():
+        task.cancel()
+        task.add_done_callback(
+            lambda t: t.exception() if not t.cancelled() else None
+        )
+      elif not task.cancelled():
+        task.exception()
+    await asyncio.wait(tasks, timeout=0.05)
 
   async def _fan_out(
       self,
@@ -556,14 +582,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
                 " peers may require teardown)."
             ) from exc
     except BaseException:
-      for task in tasks:
-        if not task.done():
-          task.cancel()
-          task.add_done_callback(
-              lambda t: t.exception() if not t.cancelled() else None
-          )
-        elif not task.cancelled():
-          task.exception()
+      await self._cancel_fan_out_tasks(tasks)
       raise
     results = [task.result() for task in tasks]
     return results if return_all else results[0]
@@ -925,15 +944,13 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     if not requests:
       return []
 
-    results = await asyncio.gather(
-        *(
-            self._rollout_session.route(req.traj_id).asubmit(
-                "generate",
-                requests=[req],
-            )
-            for req in requests
+    results = await asyncio.gather(*(
+        self._rollout_session.route(req.traj_id).asubmit(
+            "generate",
+            requests=[req],
         )
-    )
+        for req in requests
+    ))
     raw_items = [
         item
         for sublist in results
@@ -1211,9 +1228,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       case datatypes.Role.ACTOR | datatypes.Role.CRITIC:
         workers = self._require_role_handles(
             role,
-            missing_error=(
-                f"No trainer worker registered for role {role_name}"
-            ),
+            missing_error=f"No trainer worker registered for role {role_name}",
         )
         logging.info(
             "Auto-configuring trainer loss and model input fn on %d %s"
@@ -1733,6 +1748,12 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     results = await self._invoke_role_workers(
         workers, "restore_checkpoint", return_all=True, step=step
     )
+    for res in results:
+      if res is not None and not isinstance(res, Mapping):
+        raise TypeError(
+            f"restore_checkpoint on SPMD {role_name} worker must return a"
+            f" Mapping or None, got {type(res).__name__}."
+        )
     if len(results) > 1:
       signatures = [_restored_step_signature(res) for res in results]
       if len(set(signatures)) != 1:

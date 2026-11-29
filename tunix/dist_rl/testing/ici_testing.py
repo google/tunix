@@ -31,6 +31,7 @@ import threading
 import traceback
 from typing import Any
 
+from tunix.dist_rl.weight_sync import weight_sync
 
 DEFAULT_STARTUP_TIMEOUT_S = 120.0
 DEFAULT_CALL_TIMEOUT_S = 120.0
@@ -78,24 +79,48 @@ def worker_command(binary_name: str, test_file: str) -> list[str]:
   return [sys.executable, script]
 
 
-def set_listener_timeout(
+def accept_with_timeout(
     listener: connection.Listener, timeout_s: float
-) -> None:
-  """Sets an accept timeout on a `multiprocessing.connection.Listener`."""
-  # stdlib Listener does not expose a public timeout API.
-  raw_sock = getattr(getattr(listener, "_listener", None), "_socket", None)
-  if not isinstance(raw_sock, socket.socket):
-    raise TypeError(
-        f"cannot set an accept timeout on {listener!r}: it has no private"
-        " socket to set it on"
-    )
-  raw_sock.settimeout(timeout_s)
+) -> connection.Connection:
+  """Accepts one connection on `listener`, failing after `timeout_s` seconds.
+
+  Uses a daemon thread around the public `listener.accept()` API rather than
+  reaching into CPython's private listener socket.
+
+  Args:
+    listener: Open `multiprocessing.connection.Listener`.
+    timeout_s: Maximum seconds to wait for an incoming connection.
+
+  Returns:
+    The accepted `multiprocessing.connection.Connection`.
+
+  Raises:
+    TimeoutError: If no connection arrives before `timeout_s` elapses.
+  """
+  fut = weight_sync.call_in_daemon_thread(listener.accept)
+  try:
+    return fut.result(timeout=timeout_s)
+  except futures.TimeoutError as exc:
+    listener.close()
+    raise TimeoutError(
+        f"timed out waiting {timeout_s}s for worker connection"
+    ) from exc
 
 
 def init_cpu_gloo_world(
     *, width: int, jax_port: int, processes: int, rank: int
 ) -> Any:
-  """Sets CPU Gloo env vars, initializes `jax.distributed`, and returns jax."""
+  """Sets CPU Gloo env vars, initializes `jax.distributed`, and returns jax.
+
+  Args:
+    width: Number of simulated local CPU devices per process.
+    jax_port: Local TCP port for the `jax.distributed` coordinator.
+    processes: Total number of processes in the simulated JAX world.
+    rank: Process index (0-based) of the calling worker.
+
+  Returns:
+    The imported and initialized `jax` module.
+  """
   os.environ["XLA_FLAGS"] = f"--xla_force_host_platform_device_count={width}"
   os.environ["JAX_PLATFORMS"] = "cpu"
   # Lazy import so XLA_FLAGS and JAX_PLATFORMS take effect before JAX init.
@@ -125,7 +150,13 @@ class FakeSyncRequest:
 
 
 def serve_worker_ipc(control_port: int, rank: int, worker: Any) -> None:
-  """Connects to the test controller and serves `(method, argument)` RPCs."""
+  """Connects to the test controller and serves `(method, argument)` RPCs.
+
+  Args:
+    control_port: Local TCP port of the test controller `Listener`.
+    rank: Process rank reported to the controller upon connecting.
+    worker: Object whose methods are dispatched for incoming RPC requests.
+  """
   conn = connection.Client(("127.0.0.1", control_port))
   conn.send(rank)
   while True:
@@ -203,6 +234,19 @@ class WorkerCluster:
       startup_timeout_s: float = DEFAULT_STARTUP_TIMEOUT_S,
       call_timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
   ):
+    """Spawns worker subprocesses and waits for all IPC handles to connect.
+
+    Args:
+      binary_name: Worker script stem under `test_data/`.
+      test_file: `__file__` of the calling test module.
+      configs_fn: Callable `(jax_port, control_port) -> Sequence[Mapping]`
+        producing one JSON config dict per worker process.
+      startup_timeout_s: Accept timeout in seconds for each worker connection.
+      call_timeout_s: Per-RPC timeout in seconds for `ProcHandle.submit`.
+
+    Raises:
+      RuntimeError: If any worker fails to connect within `startup_timeout_s`.
+    """
     jax_port = free_port()
     listener = connection.Listener(("127.0.0.1", 0))
     control_port = int(listener.address[1])
@@ -223,10 +267,9 @@ class WorkerCluster:
               env=env,
           )
       )
-    set_listener_timeout(listener, startup_timeout_s)
     try:
       for _ in configs:
-        conn = listener.accept()
+        conn = accept_with_timeout(listener, startup_timeout_s)
         rank = int(conn.recv())
         self.handles[rank] = ProcHandle(
             rank, conn, call_timeout_s=call_timeout_s

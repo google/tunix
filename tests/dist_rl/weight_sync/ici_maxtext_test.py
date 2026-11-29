@@ -54,8 +54,8 @@ class _FakeConverter:
     scanned = params_state["decoder"]["layers"]["kernel"]
     return {
         "token_embedder": {
-            "embedding": params_state["token_embedder"]["embedding"].astype(
-                jnp.bfloat16
+            "embedding": (
+                params_state["token_embedder"]["embedding"].astype(jnp.bfloat16)
             )
         },
         "decoder": {
@@ -293,13 +293,92 @@ class IciMaxTextTrainerAdapterTest(absltest.TestCase):
     report = adapter.ici_check({"plan": None})
     self.assertEqual(report["process"], jax.process_index())
 
+  def test_ici_transfer_creates_synchronizer_lazily(self):
+    engine = _FakeMaxTextEngine()
+    adapter = ici_maxtext_adapter.IciMaxTextTrainerAdapter(
+        engine, job_name="trainer"
+    )
+    fake_plan = object()
+    with mock.patch.object(
+        ici_maxtext_adapter.ici_synchronizer.IciSourceSynchronizer,
+        "transfer",
+        return_value={"bytes": 0.0},
+    ) as mock_transfer:
+      out = adapter.ici_transfer({"plan": fake_plan})
+    self.assertEqual(out, {"bytes": 0.0})
+    mock_transfer.assert_called_once_with({"plan": fake_plan})
+
+  def test_verify_weights_computes_checksums_only_once(self):
+    engine = _FakeMaxTextEngine(use_weight_converter=True)
+    adapter = ici_maxtext_adapter.IciMaxTextTrainerAdapter(
+        engine, job_name="trainer"
+    )
+    with (
+        mock.patch.dict("os.environ", {"VERIFY_WEIGHTS": "true"}),
+        mock.patch.object(
+            ici_maxtext_adapter.ici_synchronizer.IciSourceSynchronizer,
+            "checksums",
+            side_effect=AssertionError("should not run a second checksum scan"),
+        ),
+    ):
+      meta_list = adapter.prepare_weight_sync()
+    self.assertIsNotNone(meta_list[0].checksums)
+    self.assertEqual(meta_list[0].checksums["__tensor_count__"], 3)
+
+  def test_fallback_skips_astype_when_dtype_already_matches(self):
+    engine = _FakeMaxTextEngine(use_weight_converter=False, scan_layers=False)
+    bf16_arr = jnp.ones((4, 4), dtype=jnp.bfloat16)
+    engine._params = {"token_embedder": {"embedding": bf16_arr}}
+    converted = ici_maxtext_adapter._convert_maxtext_params_for_rollout(
+        engine, engine._params
+    )
+    self.assertIs(converted["token_embedder"]["embedding"], bf16_arr)
+
+  def test_explicit_mesh_and_maxtext_config_override_private_engine_attrs(self):
+    engine = _FakeMaxTextEngine(use_weight_converter=False, scan_layers=False)
+    del engine._mesh
+    del engine._config
+    explicit_cfg = types.SimpleNamespace(
+        rollout_weight_dtype="bfloat16",
+        scan_layers=False,
+        num_decoder_layers=2,
+        param_scan_axis=0,
+        inhomogeneous_layer_cycle_interval=1,
+    )
+    explicit_mesh = types.SimpleNamespace(
+        devices=np.array([types.SimpleNamespace(process_index=0)])
+    )
+    adapter = ici_maxtext_adapter.IciMaxTextTrainerAdapter(
+        engine,
+        job_name="trainer",
+        mesh=explicit_mesh,
+        maxtext_config=explicit_cfg,
+    )
+    meta_list = adapter.prepare_weight_sync()
+    self.assertLen(meta_list, 1)
+    for var in meta_list[0].variables:
+      self.assertEqual(var.dtype, "bfloat16")
+
+  def test_stage_params_releases_bound_weights_when_metadata_fails(self):
+    engine = _FakeMaxTextEngine(use_weight_converter=True)
+    adapter = ici_maxtext_adapter.IciMaxTextTrainerAdapter(
+        engine, job_name="trainer"
+    )
+    with mock.patch.object(
+        ici_maxtext_adapter.ici_synchronizer.IciSourceSynchronizer,
+        "work_unit_metadata",
+        side_effect=RuntimeError("metadata boom"),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "metadata boom"):
+        adapter.prepare_weight_sync()
+    assert adapter._ici_sync is not None
+    self.assertFalse(adapter._ici_sync.bound)
+
   def test_empty_active_processes_in_multiprocess_world_fails_fast(self):
     engine = _FakeMaxTextEngine()
     with mock.patch.object(jax, "process_count", return_value=2):
       with self.assertRaisesRegex(RuntimeError, "yielded no JAX process"):
-        ici_maxtext_adapter.IciMaxTextTrainerAdapter(
-            engine, job_name="trainer"
-        )
+        ici_maxtext_adapter.IciMaxTextTrainerAdapter(engine, job_name="trainer")
 
   def test_multihost_prepare_batch_places_array_leaves(self):
     engine: Any = _FakeMaxTextEngine()
@@ -319,9 +398,7 @@ class IciMaxTextTrainerAdapterTest(absltest.TestCase):
     engine._input_data_spec = lambda: "data-spec"
     engine._leaf_data_sharding = _leaf_data_sharding
     with mock.patch.object(jax, "process_count", return_value=2):
-      ici_maxtext_adapter.IciMaxTextTrainerAdapter(
-          engine, job_name="trainer"
-      )
+      ici_maxtext_adapter.IciMaxTextTrainerAdapter(engine, job_name="trainer")
 
     batch = engine._prepare_batch(
         {"x": np.zeros((2, 2), dtype=np.float32), "n": 3}
@@ -329,6 +406,7 @@ class IciMaxTextTrainerAdapterTest(absltest.TestCase):
 
     self.assertEqual(batch["n"], 3)
     self.assertEqual(placed, [((2, 2), "data-spec")])
+
 
 class MaxTextIciConfigAndWiringTest(absltest.TestCase):
 
@@ -404,9 +482,7 @@ class MaxTextIciConfigAndWiringTest(absltest.TestCase):
         autospec=True,
     ):
       wrapped = factory()
-    self.assertIsInstance(
-        wrapped, ici_maxtext_adapter.IciMaxTextTrainerAdapter
-    )
+    self.assertIsInstance(wrapped, ici_maxtext_adapter.IciMaxTextTrainerAdapter)
     assert isinstance(wrapped, ici_maxtext_adapter.IciMaxTextTrainerAdapter)
     self.assertIs(wrapped._engine, fake_engine)
 
