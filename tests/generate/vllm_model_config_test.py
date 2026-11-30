@@ -72,6 +72,33 @@ class VllmModelConfigTest(parameterized.TestCase):
         vllm_model_config.is_qwen3p5_moe_model(model_name), expected_moe
     )
 
+  @parameterized.parameters(
+      ("Qwen/Qwen3.8-2.4T-A95B", True),
+      ("Qwen/Qwen3.8-2.4T-A95B-FP8", True),
+      ("qwen3.8-2.4t-a95b", True),
+      ("qwen3_8_2p4t_a95b", True),
+      ("qwen3p8_2p4t_a95b", True),
+      ("Qwen/Qwen3.8-MoE-2.4T", True),
+      ("/ckpt/qwen3.5-baselines/Qwen3.8-2.4T-A95B/0/items", True),
+      ("Qwen/Qwen3.8-27B", True),
+      ("Qwen/Qwen3.8-Flash-Next", True),
+      ("/gcs/moe_experiments/Qwen3.8-27B", True),
+      ("Qwen/Qwen3-8B", False),
+      ("qwen3_8b", False),
+      ("qwen3_8b_base", False),
+      ("qwen38-2.4t-a95b", False),
+      ("Qwen/Qwen3.5-35B-A3B", False),
+      ("/ckpt/qwen3.8-baselines/Qwen3-8B/0/items", False),
+  )
+  def test_is_qwen3p8_model(self, model_name: str, expected_qwen3p8: bool):
+    self.assertEqual(
+        vllm_model_config.is_qwen3p8_model(model_name), expected_qwen3p8
+    )
+    self.assertFalse(
+        vllm_model_config.is_qwen3p8_model(model_name)
+        and vllm_model_config.is_qwen3p5_model(model_name)
+    )
+
   def test_active_tunix_weight_sync_mappings_and_hf_overrides(self):
     gemma4_cfg = vllm_model_config.vllm_mapping_config_for_model(
         "google/gemma-4-E2B-it"
@@ -124,6 +151,15 @@ class VllmModelConfigTest(parameterized.TestCase):
         vllm_model_config.vllm_hf_overrides_for_model("Qwen/Qwen3.5-35B-A3B")
     )
 
+    with self.assertRaisesRegex(NotImplementedError, "Qwen3.8"):
+      vllm_model_config.vllm_mapping_config_for_model(
+          "Qwen/Qwen3.8-2.4T-A95B",
+          weight_sync_mode=common_datatypes.WeightSyncMode.RAIDEN,
+      )
+    self.assertEmpty(
+        vllm_model_config.vllm_hf_overrides_for_model("Qwen/Qwen3.8-2.4T-A95B")
+    )
+
   @parameterized.parameters(
       ("Qwen/Qwen3.5-0.8B", "", common_datatypes.WeightSyncMode.NONE),
       ("Qwen/Qwen3.5-35B-A3B", "", common_datatypes.WeightSyncMode.NOOP),
@@ -131,6 +167,8 @@ class VllmModelConfigTest(parameterized.TestCase):
       ("google/gemma-4-E2B-it", "", common_datatypes.WeightSyncMode.NOOP),
       ("meta-llama/Llama-3.1-8B", "", common_datatypes.WeightSyncMode.NONE),
       ("Qwen/Qwen3.5-35B-A3B", "qwen3.5-35b-a3b", "raiden"),
+      ("Qwen/Qwen3.8-2.4T-A95B", "qwen3.8-2.4t-a95b", "raiden"),
+      ("Qwen/Qwen3.8-2.4T-A95B", "", common_datatypes.WeightSyncMode.NONE),
       ("meta-llama/Llama-3.1-8B", "llama3.1-8b", "raiden"),
   )
   def test_non_tunix_weight_sync_returns_empty_mapping_for_all_families(
@@ -233,6 +271,26 @@ class VllmModelConfigTest(parameterized.TestCase):
           "requires init_with_random_weights=True",
       ),
       (
+          "Qwen/Qwen3.8-2.4T-A95B",
+          "vllm",
+          4,
+          common_datatypes.WeightSyncMode.RAIDEN,
+          False,
+          True,
+          NotImplementedError,
+          "Qwen3.8.*use MaxText",
+      ),
+      (
+          "Qwen/Qwen3.8-2.4T-A95B",
+          "inprocess_vllm",
+          1,
+          common_datatypes.WeightSyncMode.RAIDEN,
+          False,
+          True,
+          NotImplementedError,
+          "Qwen3.8.*use MaxText",
+      ),
+      (
           "Qwen/Qwen3.5-0.8B",
           "inprocess_vllm",
           1,
@@ -301,6 +359,33 @@ class VllmModelConfigTest(parameterized.TestCase):
           "qwen3.5-35b-a3b",
           True,
           True,
+      ),
+      (
+          "Qwen/Qwen3.8-2.4T-A95B",
+          "vanilla",
+          4,
+          "raiden",
+          "",
+          False,
+          True,
+      ),
+      (
+          "Qwen/Qwen3.8-2.4T-A95B",
+          "vllm",
+          4,
+          "raiden",
+          "qwen3.8-2.4t-a95b",
+          False,
+          True,
+      ),
+      (
+          "Qwen/Qwen3.8-2.4T-A95B",
+          "vllm",
+          4,
+          common_datatypes.WeightSyncMode.NONE,
+          "",
+          False,
+          False,
       ),
   )
   def test_validate_allows_supported_and_no_sync_or_maxtext_configs(
