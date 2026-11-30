@@ -342,6 +342,16 @@ class BuildersTest(absltest.TestCase):
     self.assertEqual(config.routed_experts_encode_mode, "uint10")
     self.assertEqual(config.routed_experts_num_experts, 256)
 
+  def test_grpo_config_forwards_drop_zero_variance_groups_settings(self):
+    config = orchestrator.build_grpo_config(
+        _config(
+            "agentic_grpo_config.drop_zero_variance_groups=true",
+            "agentic_grpo_config.max_consecutive_filtered_groups=32",
+        )
+    )
+    self.assertTrue(config.drop_zero_variance_groups)
+    self.assertEqual(config.max_consecutive_filtered_groups, 32)
+
   def test_batch_config(self):
     config = orchestrator.build_batch_config(
         _config(
@@ -1301,7 +1311,10 @@ rl_training_config:
       orchestrator.main(argv, _FakeProcessContext(discovery))
 
     setup_metrics.assert_called_once_with(
-        default_service_name="tunix-orchestrator",
+        service_name="tunix-orchestrator",
+        endpoint="",
+        export_interval_ms=otel_setup.DEFAULT_EXPORT_INTERVAL_MS,
+        export_timeout_s=otel_setup.DEFAULT_EXPORT_TIMEOUT_S,
         resource_attributes={
             "tunix.role": "orchestrator",
             "tunix.run_id": "run_1",

@@ -52,6 +52,7 @@ from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import step_telemetry
 from tunix.dist_rl.queue_manager import trajectory_queue_manager
 from tunix.dist_rl.trajectory import store as trajectory_store_lib
+from tunix.rl import advantages as advantages_lib
 from tunix.rl import algorithm_config
 from tunix.rl import common as rl_common
 from tunix.rl import function_registry
@@ -344,6 +345,9 @@ class ScoredGroup:
       `routed_experts` stripped (`len == G`).
     rewards: Scalar rewards computed by `critique_stage` (`len == G`), also
       stamped into each `item.traj["trajectory_reward"]` for downstream logging.
+    rollout_ready_mono: Orchestrator monotonic time at which the group's
+      rollouts were complete, or None when unknown.
+    critique_time_s: Duration of `_critique_group` in seconds.
     reward_log_metrics: Per-group reward manager log metrics (`name -> (values,
       agg_fn)`) to be aggregated across the step in `train_stage`.
   """
@@ -351,6 +355,8 @@ class ScoredGroup:
   payloads: tuple[datatypes.RLTrainerPayload, ...]
   items: tuple[datatypes.TrajectoryItem, ...]
   rewards: tuple[float, ...]
+  rollout_ready_mono: float | None = None
+  critique_time_s: float = 0.0
   reward_log_metrics: RewardLogMetrics = dataclasses.field(default_factory=dict)
 
   def __post_init__(self) -> None:
@@ -635,6 +641,13 @@ class StandardRLProgram(RLProgram):
           num_generations=self.num_generations,
           batch_config=self.batch_config,
       )
+    # Per-step tied-reward drop counts for
+    # `algo_config.drop_zero_variance_groups`, plus the current run of
+    # consecutive drops. Tracked as scalars so dropped `TrajectoryItem`s are
+    # never retained in host RAM across the step.
+    self._tied_dropped_groups_count = 0
+    self._tied_dropped_trajectories_count = 0
+    self._consecutive_tied_groups = 0
     self.max_staleness = max_staleness
     self.max_version_span = max_version_span
     self.sync_weights = sync_weights
@@ -671,6 +684,14 @@ class StandardRLProgram(RLProgram):
         if isinstance(group_order, GroupOrder)
         else GroupOrder(group_order)
     )
+    if self.algo_config.drop_zero_variance_groups and (
+        self.group_order,
+        self.mode,
+    ) != (GroupOrder.TRAJECTORY_COMPLETION, Mode.TRAIN):
+      raise ValueError(
+          "algo_config.drop_zero_variance_groups requires"
+          " GroupOrder.TRAJECTORY_COMPLETION and Mode.TRAIN."
+      )
     self.on_step_begin = on_step_begin
     self.on_step_end = on_step_end
     self._in_flight_rollouts = 0
@@ -1071,9 +1092,28 @@ class StandardRLProgram(RLProgram):
   def _critique_group(
       self,
       group: Sequence[datatypes.TrajectoryItem],
-  ) -> ScoredGroup:
-    """Scores a trajectory group and builds its RLTrainerPayloads and ScoredGroup off-loop."""
+      rollout_ready_mono: float | None = None,
+  ) -> ScoredGroup | None:
+    """Scores a trajectory group and builds its RLTrainerPayloads and ScoredGroup off-loop.
+
+    Args:
+      group: Raw trajectory items of one prompt group.
+      rollout_ready_mono: Orchestrator monotonic timestamp when the group's
+        rollouts became ready, or `None` when unknown.
+
+    Returns:
+      The `ScoredGroup`, or `None` when `algo_config.drop_zero_variance_groups`
+      is on and the group's rewards tie.
+    """
+    critique_start = time.monotonic()
     rewards, group_reward_log_metrics = self._score_group(group)
+    if (
+        self.algo_config.drop_zero_variance_groups
+        and advantages_lib.tied_rewards(
+            rewards, [item.is_valid for item in group]
+        )
+    ):
+      return None
     payloads = payload_builder.create_trainer_payloads(
         group,
         rewards=rewards,
@@ -1092,8 +1132,35 @@ class StandardRLProgram(RLProgram):
         payloads=tuple(payloads),
         items=tuple(items),
         rewards=tuple(rewards),
+        rollout_ready_mono=rollout_ready_mono,
+        critique_time_s=time.monotonic() - critique_start,
         reward_log_metrics=group_reward_log_metrics,
     )
+
+  def _drop_tied_group(self, group: list[datatypes.TrajectoryItem]) -> None:
+    """Drops a tied-reward group so a replacement prompt can be dispatched.
+
+    Frees the group's dispatch slot and staged MoE routing refs via
+    `_on_raw_group_filtered`, and counts the group and its trajectories for
+    step-end telemetry without holding the raw `TrajectoryItem`s in RAM.
+
+    Args:
+      group: Raw trajectory items of the dropped prompt group.
+
+    Raises:
+      RuntimeError: If `algo_config.max_consecutive_filtered_groups` groups in
+        a row were dropped.
+    """
+    logging.info(
+        "[pipeline] DROP reason=tied_rewards prompt_id=%s", group[0].prompt_id
+    )
+    self._on_raw_group_filtered(group)
+    self._tied_dropped_groups_count += 1
+    self._tied_dropped_trajectories_count += len(group)
+    self._consecutive_tied_groups += 1
+    limit = self.algo_config.max_consecutive_filtered_groups
+    if limit is not None and self._consecutive_tied_groups >= limit:
+      raise RuntimeError(f"Dropped {limit} zero-variance groups in a row.")
 
   async def critique_stage(self) -> None:
     """Stage 2: Scores rewards, PRMs, and reference KL logprobs."""
@@ -1101,11 +1168,12 @@ class StandardRLProgram(RLProgram):
     try:
       while True:
         try:
-          group = await self.raw_q.get_group()
-          if not group:
+          timed_group = await self.raw_q.get_timed_group()
+          if timed_group is None:
             break
         except Exception:
           break
+        group, rollout_ready_mono = timed_group
 
         if len(group) != self.num_generations:
           raise ValueError(
@@ -1113,7 +1181,13 @@ class StandardRLProgram(RLProgram):
               f" num_generations={self.num_generations}."
           )
 
-        scored_group = await asyncio.to_thread(self._critique_group, group)
+        scored_group = await asyncio.to_thread(
+            self._critique_group, group, rollout_ready_mono
+        )
+        if scored_group is None:
+          self._drop_tied_group(group)
+          continue
+        self._consecutive_tied_groups = 0
         if self._relay is not None:
           self._relay.release_unreferenced_critique_refs(
               group, scored_group.payloads
@@ -1162,7 +1236,7 @@ class StandardRLProgram(RLProgram):
   async def _drain_filtered_groups(
       self,
   ) -> list[list[datatypes.TrajectoryItem]]:
-    """Drains and returns all filtered groups from the raw trajectory queue."""
+    """Drains the groups dropped by `raw_q`."""
     return await self.raw_q.get_filtered_groups()
 
   def _collect_and_log_step_metrics(
@@ -1184,8 +1258,11 @@ class StandardRLProgram(RLProgram):
       log_step: int,
       sampler_agreement: dict[str, tuple[Any, list[Any]]] | None = None,
       filtered_groups: Sequence[Sequence[datatypes.TrajectoryItem]] = (),
+      tied_dropped_groups_count: int = 0,
+      tied_dropped_trajectories_count: int = 0,
       step_times: step_telemetry.StepTimes | None = None,
       reward_log_metrics: Sequence[RewardLogMetrics] = (),
+      trainer_data_waits: Sequence[tuple[float, float | None]] = (),
   ) -> dict[str, Any]:
     """Logs rollout, reward, trainer, and orchestrator metrics.
 
@@ -1305,8 +1382,10 @@ class StandardRLProgram(RLProgram):
           tag = "rollout/" + tag.removeprefix("generation/")
         self._log_metric(tag, val, log_step)
 
-    filtered_groups_count = len(filtered_groups)
-    filtered_trajectories_count = sum(len(g) for g in filtered_groups)
+    filtered_groups_count = len(filtered_groups) + tied_dropped_groups_count
+    filtered_trajectories_count = (
+        sum(len(g) for g in filtered_groups) + tied_dropped_trajectories_count
+    )
     self._log_metric(
         "rollout/filtered_groups_count",
         float(filtered_groups_count),
@@ -1388,6 +1467,10 @@ class StandardRLProgram(RLProgram):
     if step_times is not None:
       for tag, val in dataclasses.asdict(step_times).items():
         self._log_metric(f"perf/{tag}", val, log_step)
+    for tag, val in step_telemetry.aggregate_trainer_data_wait(
+        trainer_data_waits
+    ).items():
+      self._log_metric(tag, val, log_step)
     if self.engine is not None:
       for tag, val in self.engine.fault_tolerance_metrics().items():
         self._log_metric(tag, val, log_step)
@@ -1851,6 +1934,11 @@ class StandardRLProgram(RLProgram):
         step_start_time = time.monotonic()
         step_times = step_telemetry.StepTimes()
         last_train_end_mono = 0.0
+        # Latest rollout-ready monotonic time among the groups consumed so far:
+        # a micro-batch can only be built once all of them were ready.
+        rollout_ready_mono: float | None = None
+        minibatch_prep_lags: list[float | None] = []
+        trainer_data_waits: list[tuple[float, float | None]] = []
         consumed_policy_version = self.trainer_policy_version
 
         uncommitted_groups: list[list[datatypes.TrajectoryItem]] = []
@@ -1898,6 +1986,7 @@ class StandardRLProgram(RLProgram):
 
         async def _prepare_and_enqueue_train(
             mb: batch_assembly.AssembledBatch,
+            mb_rollout_ready_mono: float | None,
         ) -> None:
           nonlocal num_microbatches
           batch = mb.payload
@@ -1958,6 +2047,11 @@ class StandardRLProgram(RLProgram):
               or len(pending_trains) >= _MAX_INFLIGHT_TRAIN_STEPS
           ):
             await _await_oldest_train()
+          minibatch_prep_lags.append(
+              None
+              if mb_rollout_ready_mono is None
+              else max(0.0, time.monotonic() - mb_rollout_ready_mono)
+          )
           pending_trains.append(
               asyncio.create_task(
                   self._timed_train_step(batch, apply_optimizer=is_final_batch)
@@ -1975,6 +2069,13 @@ class StandardRLProgram(RLProgram):
               self.on_step_begin(current_step)
 
             groups_consumed += 1
+            step_times.critique_time += scored_group.critique_time_s
+            group_ready_mono = scored_group.rollout_ready_mono
+            if group_ready_mono is not None and (
+                rollout_ready_mono is None
+                or group_ready_mono > rollout_ready_mono
+            ):
+              rollout_ready_mono = group_ready_mono
             group_items = list(scored_group.items)
             if scored_group.reward_log_metrics:
               step_reward_log_metrics.append(scored_group.reward_log_metrics)
@@ -2016,11 +2117,23 @@ class StandardRLProgram(RLProgram):
             await _drain_pending_prep()
             is_final_batch = mb.is_final_batch
             if is_final_batch:
-              await _prepare_and_enqueue_train(mb)
+              await _prepare_and_enqueue_train(mb, rollout_ready_mono)
               del mb
               await _drain_pending_trains()
               if isinstance(step_result, dict):
                 trainer_metrics = step_result.get("metrics")
+                if isinstance(trainer_metrics, datatypes.MetricsBuffer):
+                  waits = trainer_metrics.microbatch_data_waits
+                  if len(waits) == len(minibatch_prep_lags):
+                    trainer_data_waits.extend(
+                        (idle_s, None if lag_s is None else min(idle_s, lag_s))
+                        for idle_s, lag_s in zip(waits, minibatch_prep_lags)
+                    )
+                  else:
+                    trainer_data_waits.extend(
+                        (idle_s, None) for idle_s in waits
+                    )
+              minibatch_prep_lags.clear()
               final_minibatch_completed = True
               # TODO(tunix-dev): Configurable checkpointing frequency. Today we
               # checkpoint at the same frequency as the weight update.
@@ -2037,7 +2150,9 @@ class StandardRLProgram(RLProgram):
               if full_batch_complete:
                 await _maybe_save_checkpoint()
             else:
-              pending_prep = asyncio.create_task(_prepare_and_enqueue_train(mb))
+              pending_prep = asyncio.create_task(
+                  _prepare_and_enqueue_train(mb, rollout_ready_mono)
+              )
               del mb
               await asyncio.sleep(0)
               if pending_prep.done():
@@ -2052,6 +2167,8 @@ class StandardRLProgram(RLProgram):
           await _maybe_save_checkpoint()
 
         if not all_step_items:
+          self._tied_dropped_groups_count = 0
+          self._tied_dropped_trajectories_count = 0
           logging.info(
               "Dataset exhausted at step %d before max_steps.", current_step
           )
@@ -2094,6 +2211,16 @@ class StandardRLProgram(RLProgram):
 
         step_time_sec = time.monotonic() - step_start_time
 
+        tied_dropped_groups_count = self._tied_dropped_groups_count
+        tied_dropped_trajectories_count = self._tied_dropped_trajectories_count
+        self._tied_dropped_groups_count = 0
+        self._tied_dropped_trajectories_count = 0
+        if self.algo_config.drop_zero_variance_groups:
+          self._log_metric(
+              "rollout/tied_rewards_dropped_groups_count",
+              float(tied_dropped_groups_count),
+              current_step,
+          )
         filtered_groups = await self._drain_filtered_groups()
         if self._relay is not None:
           await self._relay.flush_releases()
@@ -2116,8 +2243,11 @@ class StandardRLProgram(RLProgram):
             log_step=current_step,
             sampler_agreement=step_sampler_agreement,
             filtered_groups=filtered_groups,
+            tied_dropped_groups_count=tied_dropped_groups_count,
+            tied_dropped_trajectories_count=tied_dropped_trajectories_count,
             step_times=step_times,
             reward_log_metrics=step_reward_log_metrics,
+            trainer_data_waits=trainer_data_waits,
         )
         del filtered_groups
         self._log_consumed_trajectories(
@@ -2262,6 +2392,9 @@ class StandardRLProgram(RLProgram):
         await asyncio.gather(*tasks, return_exceptions=True)
       with self._assembler_lock:
         self.assembler.reset()
+      self._tied_dropped_groups_count = 0
+      self._tied_dropped_trajectories_count = 0
+      self._consecutive_tied_groups = 0
       if self._relay is not None:
         await self._relay.teardown(suppress_errors=not completed_cleanly)
 

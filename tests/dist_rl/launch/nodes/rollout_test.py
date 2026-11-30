@@ -129,7 +129,12 @@ class ModelFamilyTest(absltest.TestCase):
         ("gemma4_e2b", parser.Gemma4ChatTemplateParser),
         ("google/gemma-2-2b-it", parser.GemmaChatTemplateParser),
         ("Qwen/Qwen3-1.7B", parser.QwenChatTemplateParser),
-        ("Qwen/Qwen3.5-0.8B", parser.QwenChatTemplateParser),
+        ("/ckpt/qwen3.5-baselines/Qwen3-8B", parser.QwenChatTemplateParser),
+        ("Qwen/Qwen3.5-0.8B", parser.Qwen35ChatTemplateParser),
+        ("Qwen/Qwen3.5-35B-A3B", parser.Qwen35ChatTemplateParser),
+        ("qwen3p5-35b-a3b", parser.Qwen35ChatTemplateParser),
+        ("qwen-3.5-0.8b", parser.Qwen35ChatTemplateParser),
+        ("qwen35-35b", parser.Qwen35ChatTemplateParser),
     ):
       with self.subTest(model_id=model_id):
         result = rollout._chat_parser_for(
@@ -452,6 +457,18 @@ class RolloutConfigPlumbingTest(absltest.TestCase):
         _rollout_config(
             "agentic_grpo_config.overlong_filter=true"
         ).overlong_filter
+    )
+
+  def test_use_rollout_logps_controls_return_logprobs(self):
+    self.assertFalse(
+        _rollout_config(
+            "agentic_grpo_config.use_rollout_logps=false"
+        ).return_logprobs
+    )
+    self.assertTrue(
+        _rollout_config(
+            "agentic_grpo_config.use_rollout_logps=true"
+        ).return_logprobs
     )
 
   def test_defaults_disable_top_k(self):
@@ -1213,7 +1230,10 @@ class RolloutMainTest(absltest.TestCase):
       )
 
     setup_metrics.assert_called_once_with(
-        default_service_name="tunix-rollout",
+        service_name="tunix-rollout",
+        endpoint="",
+        export_interval_ms=otel_setup.DEFAULT_EXPORT_INTERVAL_MS,
+        export_timeout_s=otel_setup.DEFAULT_EXPORT_TIMEOUT_S,
         resource_attributes={
             "tunix.worker_id": rollout.LOCAL_WORKER_ID,
             "tunix.role": "rollout",
