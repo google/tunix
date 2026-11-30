@@ -27,6 +27,7 @@ from typing import Any
 @dataclasses.dataclass(frozen=True)
 class ProfilerOptions:
   """Options for configuring the profiler."""
+
   # Number of steps to skip before profiling.
   skip_first_n_steps: int
   # Number of steps to profile.
@@ -48,6 +49,7 @@ class ProfilerOptions:
 @dataclasses.dataclass(frozen=True)
 class AdamWOptions:
   """AdamW hyperparameters that replace MaxText's base.yml defaults."""
+
   b1: float
   b2: float
   eps: float
@@ -61,6 +63,7 @@ def maxtext_modules():
   from maxtext.configs import pyconfig  # pylint: disable=g-import-not-at-top
   from maxtext.training_engine import maxtext_engine  # pylint: disable=g-import-not-at-top
   from maxtext.utils import maxtext_utils  # pylint: disable=g-import-not-at-top
+
   return pyconfig, maxtext_engine, maxtext_utils
 
 
@@ -125,7 +128,10 @@ def get_tokenizer_pad_id(
 
   path = tokenizer_path or model_dir or model_id
   tokenizer: Any = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
-  if getattr(tokenizer, "pad_token_id", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+  if (
+      getattr(tokenizer, "pad_token_id", None) is None
+      and getattr(tokenizer, "eos_token", None) is not None
+  ):
     tokenizer.pad_token = tokenizer.eos_token
   pad_id = getattr(tokenizer, "pad_token_id", None)
   return int(pad_id) if pad_id is not None else 0
@@ -216,15 +222,12 @@ def build_vllm_maxtext_additional_config(
 
 def _d2h_concurrent_gb_argv(gb: int | None) -> list[str]:
   """Formats MaxText's checkpoint D2H cap CLI argument after checking `gb`."""
-  if gb is None:
+  from tunix.sft import checkpoint_options  # pylint: disable=g-import-not-at-top
+
+  validated = checkpoint_options.validate_device_host_concurrent_gb(gb)
+  if validated is None:
     return []
-  if isinstance(gb, bool) or not isinstance(gb, int):
-    raise TypeError(
-        f"device_host_concurrent_gb must be an int or None, got {gb!r}."
-    )
-  if gb <= 0:
-    raise ValueError(f"device_host_concurrent_gb must be positive, got {gb}.")
-  return [f"checkpoint_storage_device_host_concurrent_gb={gb}"]
+  return [f"checkpoint_storage_device_host_concurrent_gb={validated}"]
 
 
 def build_maxtext_config(
@@ -565,8 +568,10 @@ def build_maxtext_config(
         f"adam_b2={adamw_options.b2}",
         f"adam_eps={adamw_options.eps}",
         f"adam_weight_decay={adamw_options.weight_decay}",
-        "gradient_clipping_threshold="
-        f"{adamw_options.gradient_clipping_threshold}",
+        (
+            "gradient_clipping_threshold="
+            f"{adamw_options.gradient_clipping_threshold}"
+        ),
     ])
 
   # TODO(tunix-dev): [legacy-maxtext-a2cf3bc8b] Remove
@@ -696,13 +701,27 @@ def build_maxtext_config(
   return pyconfig.initialize(argv)
 
 
-def create_maxtext_mesh(maxtext_config: Any) -> Any:
-  """Builds the JAX device Mesh with axis names from MaxText config."""
+def create_maxtext_mesh(
+    maxtext_config: Any,
+    devices: Sequence[Any] | None = None,
+) -> Any:
+  """Builds the JAX device Mesh with axis names from MaxText config.
+
+  Args:
+    maxtext_config: MaxText HyperParameters configuration.
+    devices: Optional JAX devices to build the mesh over, e.g. the trainer's
+      devices inside a shared multi-process ICI JAX world. When None, uses
+      MaxText's default device list.
+  """
   from jax.sharding import Mesh  # pylint: disable=g-import-not-at-top
 
   _, _, m_utils = maxtext_modules()
-  devices = m_utils.create_device_mesh(maxtext_config)
-  return Mesh(devices, maxtext_config.mesh_axes)
+  mesh_devices = (
+      m_utils.create_device_mesh(maxtext_config, devices=devices)
+      if devices is not None
+      else m_utils.create_device_mesh(maxtext_config)
+  )
+  return Mesh(mesh_devices, maxtext_config.mesh_axes)
 
 
 def log_param_shapes(model: Any) -> None:
@@ -772,8 +791,8 @@ def _configure_target_free_rollout_dtypes(
     )
     return
 
-  import jax  # pylint: disable=g-import-not-at-top
   from jax import numpy as jnp  # pylint: disable=g-import-not-at-top
+  import jax  # pylint: disable=g-import-not-at-top
 
   # Explicit type check avoids passing auto-created `MagicMock` attributes into
   # `jnp.dtype(...)` in unit tests that pass a bare `MagicMock` config.
@@ -800,9 +819,7 @@ def _configure_target_free_rollout_dtypes(
   # Invariant: trainer `maxtext_config.float32_gate_logits` must match the
   # rollout worker's `--maxtext_float32_gate_logits` flag so both sides agree on
   # per-module storage dtypes during target-free Raiden weight sync.
-  fp32_gate_logits = bool(
-      getattr(maxtext_config, "float32_gate_logits", False)
-  )
+  fp32_gate_logits = bool(getattr(maxtext_config, "float32_gate_logits", False))
   rollout_probe = types.SimpleNamespace(
       weight_dtype=rollout_dtype,
       float32_gate_logits=fp32_gate_logits,
@@ -876,8 +893,21 @@ def create_maxtext_engine(
 ) -> Any:
   """Builds and initializes a MaxTextTrainingEngine within the given mesh."""
   from flax.core.spmd import logical_axis_rules  # pylint: disable=g-import-not-at-top
+  # pylint: disable=g-import-not-at-top
+  from tunix.utils import subworld_checkpoint
+
+  # pylint: enable=g-import-not-at-top
 
   _, maxtext_engine, _ = maxtext_modules()
+  engine_kwargs = {}
+  mesh_procs = subworld_checkpoint.mesh_process_indices(mesh)
+  if subworld_checkpoint.is_subworld(mesh_procs):
+    # Only the mesh's processes checkpoint in a shared JAX world. Needs a
+    # MaxText whose engine accepts Orbax v1 `checkpoint_multiprocessing_options`
+    # (AI-Hypercomputer/maxtext#6603).
+    engine_kwargs["checkpoint_multiprocessing_options"] = (
+        subworld_checkpoint.multiprocessing_options(mesh_procs)
+    )
 
   with mesh, logical_axis_rules(maxtext_config.logical_axis_rules):
     engine = maxtext_engine.MaxTextTrainingEngine(
@@ -885,6 +915,7 @@ def create_maxtext_engine(
         mesh=mesh,
         wrap_with_tunix_adapter=wrap_with_tunix_adapter,
         tokenizer_pad_id=tokenizer_pad_id,
+        **engine_kwargs,
     )
 
   # TODO(tunix-dev): [legacy-maxtext-a2cf3bc8b] Remove once legacy pinned
@@ -897,7 +928,8 @@ def create_maxtext_engine(
   )
   if wrap_with_tunix_adapter and model_type != "TunixMaxTextAdapter":
     raise RuntimeError(
-        f"Expected the engine's model to be TunixMaxTextAdapter, got {model_type}."
+        "Expected the engine's model to be TunixMaxTextAdapter, got"
+        f" {model_type}."
     )
   if log_shapes:
     log_param_shapes(engine.model)

@@ -53,8 +53,15 @@ WeightSyncError = weight_sync_coordinator.WeightSyncError
 PhaseTimeouts = weight_sync_coordinator.PhaseTimeouts
 
 FAST_TIMEOUTS = PhaseTimeouts(
-    bind=5, metadata=5, source_prepare=5, pre=5, transfer=5, h2d=5, post=5,
-    abort=5, status=5,
+    bind=5,
+    metadata=5,
+    source_prepare=5,
+    pre=5,
+    transfer=5,
+    h2d=5,
+    post=5,
+    abort=5,
+    status=5,
 )
 
 
@@ -353,6 +360,8 @@ class FakeHandler(weight_sync.WeightSyncHandler):
   """Records registrations and transfers; moves the wire pattern on transfer."""
 
   transfers_from_staged_copy = True
+  source_joins_transfer = False
+  shares_world = False
 
   def __init__(self, wire: Wire, log: list[str]):
     self._wire = wire
@@ -449,7 +458,7 @@ class CoordinatorTestBase(absltest.TestCase):
 
   def phases(self, worker_id: str) -> list[str]:
     prefix = f"{worker_id}:"
-    return [e[len(prefix):] for e in self.log if e.startswith(prefix)]
+    return [e[len(prefix) :] for e in self.log if e.startswith(prefix)]
 
 
 class SuccessPathTest(CoordinatorTestBase):
@@ -533,7 +542,8 @@ class SuccessPathTest(CoordinatorTestBase):
 
     self.assertEqual(dest.bind_calls, 1)
     dst_addrs = {
-        m.shards[0] for m in self.handler.registered
+        m.shards[0]
+        for m in self.handler.registered
         if m.unit.job_name == "sampler"
     }
     self.assertLen(dst_addrs, 1)
@@ -548,12 +558,11 @@ class SuccessPathTest(CoordinatorTestBase):
     # The registered endpoints and the ones carried in the request are the
     # same collection, not two snapshots of a rebinding synchronizer.
     registered = [
-        m.shards[0] for m in self.handler.registered
+        m.shards[0]
+        for m in self.handler.registered
         if m.unit.job_name == "trainer"
     ]
-    in_request = [
-        m.shards[0] for m in dest.last_request.source_metadata
-    ]
+    in_request = [m.shards[0] for m in dest.last_request.source_metadata]
     self.assertEqual(registered, in_request)
 
   def test_source_release_runs_on_success(self):
@@ -616,9 +625,7 @@ class SuccessPathTest(CoordinatorTestBase):
     self.assertNotEqual(r1.req_id, r2.req_id)
     self.assertNotEqual(r1.uuid, r2.uuid)
     transfers = self.handler.transfers
-    self.assertEqual(
-        [t["generation"] for t in transfers], [r1.uuid, r2.uuid]
-    )
+    self.assertEqual([t["generation"] for t in transfers], [r1.uuid, r2.uuid])
 
   def test_destination_phases_run_concurrently(self):
     # Each destination's pre waits for the other's to have started; serial
@@ -663,12 +670,20 @@ class MultiHostAndVariablesTest(CoordinatorTestBase):
   def test_variables_manifest_travels_to_registration(self):
     variables = (
         weight_sync.TensorMetadata(
-            name="w", shape=(8, 4), mesh_shape=(1, 1), layout=(1, 0),
-            item_size=4, layer_idx=0,
+            name="w",
+            shape=(8, 4),
+            mesh_shape=(1, 1),
+            layout=(1, 0),
+            item_size=4,
+            layer_idx=0,
         ),
         weight_sync.TensorMetadata(
-            name="b", shape=(4,), mesh_shape=(1,), layout=(0,),
-            item_size=2, layer_idx=1,
+            name="b",
+            shape=(4,),
+            mesh_shape=(1,),
+            layout=(0,),
+            item_size=2,
+            layer_idx=1,
         ),
     )
     # Both sides carry the SAME manifest: the preflight enforces exactly
@@ -747,9 +762,7 @@ class ManifestPreflightTest(CoordinatorTestBase):
     with self.assertRaises(WeightSyncError) as ctx:
       self.sync()
 
-    self.assertTrue(
-        any("shape" in f for f in ctx.exception.result.failures)
-    )
+    self.assertTrue(any("shape" in f for f in ctx.exception.result.failures))
     self.assertNotIn("pre", self.phases("sampler"))
     # Source staging is still released on this exit path.
     self.assertEqual(self.sources[0].release_calls, 1)
@@ -859,8 +872,9 @@ class FailurePathTest(CoordinatorTestBase):
     self.assertIsNone(self.coordinator.poisoned)
 
   def test_post_transient_failure_is_retried_to_commit(self):
-    dest = FakeDestination("sampler", [], fail_on="post",
-                           fail_persistently=False)
+    dest = FakeDestination(
+        "sampler", [], fail_on="post", fail_persistently=False
+    )
     self.make(dest)
 
     result = self.sync(policy_version=4)
@@ -881,17 +895,16 @@ class FailurePathTest(CoordinatorTestBase):
     self.assert_serving_old_weights(d2)
 
   def test_abort_failure_is_not_reported_as_a_clean_abort(self):
-    dest = FakeDestination("sampler", [], fail_on="abort",
-                           fail_persistently=True)
+    dest = FakeDestination(
+        "sampler", [], fail_on="abort", fail_persistently=True
+    )
     self.make(dest)
     self.handler.result_success = False
 
     with self.assertRaises(WeightSyncError) as ctx:
       self.sync()
 
-    self.assertIs(
-        ctx.exception.result.state, RoundState.FAILED_NEEDS_RESTART
-    )
+    self.assertIs(ctx.exception.result.state, RoundState.FAILED_NEEDS_RESTART)
 
   def test_source_release_runs_on_the_failure_path_too(self):
     dest = FakeDestination("sampler", [])
@@ -930,9 +943,7 @@ class RoundIdentityTest(CoordinatorTestBase):
     async def scenario():
       gate = asyncio.Event()
       dest._pre_await = gate  # pylint: disable=protected-access
-      task = asyncio.ensure_future(
-          coordinator.sync(1)
-      )
+      task = asyncio.ensure_future(coordinator.sync(1))
       for _ in range(50):
         await asyncio.sleep(0)
         if "sampler:pre" in self.log:
@@ -950,7 +961,8 @@ class RoundIdentityTest(CoordinatorTestBase):
     self.make(dest)
     self.sync(policy_version=1)
     old_addr = next(
-        m.shards[0] for m in self.handler.registered
+        m.shards[0]
+        for m in self.handler.registered
         if m.unit.job_name == "sampler"
     )
 
@@ -958,7 +970,8 @@ class RoundIdentityTest(CoordinatorTestBase):
     self.sync(policy_version=2)
 
     new_addr = [
-        m.shards[0] for m in self.handler.registered
+        m.shards[0]
+        for m in self.handler.registered
         if m.unit.job_name == "sampler"
     ][-1]
     self.assertNotEqual(old_addr, new_addr)
@@ -990,8 +1003,10 @@ class TimeoutReconciliationTest(CoordinatorTestBase):
         [],
         delay_after_phase="pre",
         round_report_override={
-            "req_id": "someone-elses-round", "uuid": 999,
-            "phase": "prepared", "policy_version": 0,
+            "req_id": "someone-elses-round",
+            "uuid": 999,
+            "phase": "prepared",
+            "policy_version": 0,
         },
     )
     self.make(
@@ -1009,6 +1024,7 @@ class ProtocolRejectionTest(CoordinatorTestBase):
 
   def test_source_without_the_protocol_is_rejected(self):
     class Bare:
+
       def info(self):
         return datatypes.WorkerInfo(
             worker_id="bare", roles=frozenset({datatypes.Role.ACTOR.value})
@@ -1023,7 +1039,8 @@ class ProtocolRejectionTest(CoordinatorTestBase):
           registry, wid, worker_registry.AdmissionStatus.ACTIVE
       )
     coordinator = weight_sync_coordinator.WeightSyncCoordinator(
-        registry=registry, handler=FakeHandler(Wire(), []),
+        registry=registry,
+        handler=FakeHandler(Wire(), []),
         timeouts=FAST_TIMEOUTS,
     )
 
@@ -1036,6 +1053,7 @@ class ProtocolRejectionTest(CoordinatorTestBase):
 
   def test_destination_missing_the_lifecycle_is_rejected(self):
     class MetadataOnly:
+
       def info(self):
         return datatypes.WorkerInfo(
             worker_id="half", roles=frozenset({datatypes.Role.ROLLOUT.value})
@@ -1053,7 +1071,8 @@ class ProtocolRejectionTest(CoordinatorTestBase):
           registry, wid, worker_registry.AdmissionStatus.ACTIVE
       )
     coordinator = weight_sync_coordinator.WeightSyncCoordinator(
-        registry=registry, handler=FakeHandler(wire, []),
+        registry=registry,
+        handler=FakeHandler(wire, []),
         timeouts=FAST_TIMEOUTS,
     )
 
@@ -1072,7 +1091,8 @@ class ProtocolRejectionTest(CoordinatorTestBase):
         registry, "trainer", worker_registry.AdmissionStatus.ACTIVE
     )
     coordinator = weight_sync_coordinator.WeightSyncCoordinator(
-        registry=registry, handler=FakeHandler(wire, []),
+        registry=registry,
+        handler=FakeHandler(wire, []),
         timeouts=FAST_TIMEOUTS,
     )
 
@@ -1275,9 +1295,7 @@ class PostReconciliationTest(CoordinatorTestBase):
 
   def test_post_reply_lost_to_timeout_still_commits(self):
     dest = FakeDestination("sampler", [], delay_after_phase="post")
-    self.make(
-        dest, timeouts=dataclasses.replace(FAST_TIMEOUTS, post=0.05)
-    )
+    self.make(dest, timeouts=dataclasses.replace(FAST_TIMEOUTS, post=0.05))
 
     result = self.sync(policy_version=7)
 
@@ -1315,7 +1333,10 @@ class PostReconciliationTest(CoordinatorTestBase):
     # roll back a publish that happened. It gets needs_restart, not an abort.
     d1 = FakeDestination("s1", [])
     d2 = FakeDestination(
-        "s2", [], fail_on="post", fail_persistently=True,
+        "s2",
+        [],
+        fail_on="post",
+        fail_persistently=True,
         status_unreachable=True,
     )
     self.make(d1, d2)
@@ -1348,8 +1369,12 @@ class PostReconciliationTest(CoordinatorTestBase):
             dict(key, phase="h2d_done"),  # _call_phase reconcile, 1st post
             dict(key, phase="h2d_done"),  # classification -> retryable
             dict(key, phase="h2d_done"),  # _call_phase reconcile, retry
-            {"req_id": "someone-elses-round", "uuid": 999,
-             "phase": "prepared", "policy_version": 0},  # retry classify
+            {
+                "req_id": "someone-elses-round",
+                "uuid": 999,
+                "phase": "prepared",
+                "policy_version": 0,
+            },  # retry classify
         ],
     )
     self.make(dest)
@@ -1378,9 +1403,7 @@ class TransferTimeoutTest(CoordinatorTestBase):
     with self.assertRaises(WeightSyncError) as ctx:
       self.sync()
 
-    self.assertIs(
-        ctx.exception.result.state, RoundState.UNKNOWN_TRANSFER_STATE
-    )
+    self.assertIs(ctx.exception.result.state, RoundState.UNKNOWN_TRANSFER_STATE)
     # The thread may still be writing: aborting would discard buffers in use,
     # releasing source staging would pull memory out from under it.
     self.assertNotIn("abort", self.phases("sampler"))
@@ -1392,6 +1415,73 @@ class TransferTimeoutTest(CoordinatorTestBase):
     self.coordinator.reset_after_recovery()
     result = self.sync(policy_version=2)
     self.assertTrue(result.success)
+
+
+class SharedWorldTest(CoordinatorTestBase):
+  """In a shared JAX world (ICI) every failed round is fatal to the run."""
+
+  def make_shared(self, *destinations: FakeDestination, **kwargs):
+    coordinator = self.make(*destinations, **kwargs)
+    self.handler.shares_world = True
+    return coordinator
+
+  def test_failed_transfer_is_fatal_without_rollback_or_release(self):
+    dest = FakeDestination("sampler", [])
+    self.make_shared(dest)
+    self.handler.raise_on_transfer = RuntimeError("ppermute failed")
+
+    with self.assertRaisesRegex(
+        weight_sync_coordinator.FatalWeightSyncError, "ppermute failed"
+    ) as ctx:
+      self.sync()
+
+    self.assertIs(ctx.exception.result.state, RoundState.FAILED_NEEDS_RESTART)
+    self.assertNotIn("abort", self.phases("sampler"))
+    self.assertEqual(self.sources[0].release_calls, 0)
+    self.assertIsNotNone(self.coordinator.poisoned)
+    with self.assertRaisesRegex(RuntimeError, "cannot recover"):
+      self.coordinator.reset_after_recovery()
+    with self.assertRaisesRegex(RuntimeError, "poisoned"):
+      self.sync(policy_version=2)
+
+  def test_timed_out_transfer_is_fatal_and_does_not_block_exit(self):
+    dest = FakeDestination("sampler", [])
+    self.make_shared(
+        dest, timeouts=dataclasses.replace(FAST_TIMEOUTS, transfer=0.05)
+    )
+    self.handler.transfer_delay = 0.4
+    transfer_threads = []
+    original_transfer = self.handler.transfer
+
+    def _transfer(*args, **kwargs):
+      transfer_threads.append(threading.current_thread())
+      return original_transfer(*args, **kwargs)
+
+    self.handler.transfer = _transfer
+
+    with self.assertRaises(weight_sync_coordinator.FatalWeightSyncError):
+      self.sync()
+
+    self.assertLen(transfer_threads, 1)
+    # A wedged transfer must not keep the process alive at exit.
+    self.assertTrue(transfer_threads[0].daemon)
+    self.assertNotIn("abort", self.phases("sampler"))
+
+  def test_pre_failure_is_fatal(self):
+    dest = FakeDestination("sampler", [], fail_on="pre", fail_persistently=True)
+    self.make_shared(dest)
+
+    with self.assertRaises(weight_sync_coordinator.FatalWeightSyncError):
+      self.sync()
+
+    self.assertNotIn("abort", self.phases("sampler"))
+
+  def test_committed_round_is_unchanged(self):
+    dest = FakeDestination("sampler", [])
+    self.make_shared(dest)
+
+    self.assertTrue(self.sync().success)
+    self.assertEqual(self.sources[0].release_calls, 1)
 
 
 class TransferOutcomeUnknownTest(CoordinatorTestBase):
@@ -1409,9 +1499,7 @@ class TransferOutcomeUnknownTest(CoordinatorTestBase):
     with self.assertRaises(WeightSyncError) as ctx:
       self.sync()
 
-    self.assertIs(
-        ctx.exception.result.state, RoundState.UNKNOWN_TRANSFER_STATE
-    )
+    self.assertIs(ctx.exception.result.state, RoundState.UNKNOWN_TRANSFER_STATE)
     self.assertNotIn("abort", self.phases("sampler"))
     self.assertEqual(self.sources[0].release_calls, 0)
     self.assertIsNotNone(self.coordinator.poisoned)
@@ -1428,9 +1516,7 @@ class CancellationTest(CoordinatorTestBase):
       gate = asyncio.Event()  # never set: pre blocks until cancelled
       dest._pre_gate = started  # pylint: disable=protected-access
       dest._pre_await = gate  # pylint: disable=protected-access
-      task = asyncio.ensure_future(
-          coordinator.sync(1)
-      )
+      task = asyncio.ensure_future(coordinator.sync(1))
       # Event-driven, not a capped yield loop: registration runs through the
       # executor, and on a slow machine a fixed number of bare yields can
       # expire before pre begins -- cancelling pre-quiesce, where there is
@@ -1462,9 +1548,7 @@ class CancellationTest(CoordinatorTestBase):
     async def scenario():
       source.release_gate = asyncio.Event()
       source.release_entered = asyncio.Event()
-      task = asyncio.ensure_future(
-          coordinator.sync(1)
-      )
+      task = asyncio.ensure_future(coordinator.sync(1))
       await asyncio.wait_for(source.release_entered.wait(), 10)
       task.cancel()
       # The cancellation must NOT come back while the release is still open.
@@ -1493,9 +1577,7 @@ class CancellationTest(CoordinatorTestBase):
       gate = asyncio.Event()  # never set: pre blocks until cancelled
       dest._pre_gate = started  # pylint: disable=protected-access
       dest._pre_await = gate  # pylint: disable=protected-access
-      task = asyncio.ensure_future(
-          coordinator.sync(1)
-      )
+      task = asyncio.ensure_future(coordinator.sync(1))
       await asyncio.wait_for(started.wait(), 10)
       task.cancel()
       with self.assertRaises(asyncio.CancelledError):
@@ -1515,9 +1597,7 @@ class CancellationTest(CoordinatorTestBase):
     self.handler.transfer_delay = 2.0
 
     async def scenario():
-      task = asyncio.ensure_future(
-          self.coordinator.sync(1)
-      )
+      task = asyncio.ensure_future(self.coordinator.sync(1))
       while "transfer" not in self.log:
         await asyncio.sleep(0.01)
       task.cancel()
@@ -1544,12 +1624,8 @@ class CancellationTest(CoordinatorTestBase):
     self.make(dest_a, dest_b)
 
     async def scenario():
-      task = asyncio.ensure_future(
-          self.coordinator.sync(1)
-      )
-      while not (
-          "sampler-a:post" in self.log and "sampler-b:post" in self.log
-      ):
+      task = asyncio.ensure_future(self.coordinator.sync(1))
+      while not ("sampler-a:post" in self.log and "sampler-b:post" in self.log):
         await asyncio.sleep(0.01)
       await asyncio.sleep(0.1)  # let B's failure reconcile; A still hangs
       task.cancel()
@@ -1577,19 +1653,17 @@ class CancellationTest(CoordinatorTestBase):
         fail_on="post",
         fail_persistently=True,
         round_report_override={
-            "req_id": "someone-elses-round", "uuid": 999,
-            "phase": "prepared", "policy_version": 0,
+            "req_id": "someone-elses-round",
+            "uuid": 999,
+            "phase": "prepared",
+            "policy_version": 0,
         },
     )
     self.make(dest_a, dest_b)
 
     async def scenario():
-      task = asyncio.ensure_future(
-          self.coordinator.sync(1)
-      )
-      while not (
-          "sampler-a:post" in self.log and "sampler-b:post" in self.log
-      ):
+      task = asyncio.ensure_future(self.coordinator.sync(1))
+      while not ("sampler-a:post" in self.log and "sampler-b:post" in self.log):
         await asyncio.sleep(0.01)
       await asyncio.sleep(0.1)  # let B's failure reconcile; A still hangs
       task.cancel()
@@ -1628,9 +1702,7 @@ class CancellationTest(CoordinatorTestBase):
     self.handler.register_work_unit = slow_register
 
     async def scenario():
-      task = asyncio.ensure_future(
-          self.coordinator.sync(1)
-      )
+      task = asyncio.ensure_future(self.coordinator.sync(1))
       while not entered.is_set():
         await asyncio.sleep(0.01)
       task.cancel()
@@ -1663,9 +1735,7 @@ class CancellationTest(CoordinatorTestBase):
     self.make(dest)
 
     async def scenario():
-      task = asyncio.ensure_future(
-          self.coordinator.sync(1)
-      )
+      task = asyncio.ensure_future(self.coordinator.sync(1))
       while "sampler:post" not in self.log:
         await asyncio.sleep(0.01)
       await asyncio.sleep(0.05)  # let the post body complete; reply hangs
@@ -1690,9 +1760,7 @@ class CancellationTest(CoordinatorTestBase):
     self.make(dest)
 
     async def scenario():
-      task = asyncio.ensure_future(
-          self.coordinator.sync(3)
-      )
+      task = asyncio.ensure_future(self.coordinator.sync(3))
       while "sampler:post" not in self.log:
         await asyncio.sleep(0.01)
       await asyncio.sleep(0.05)  # let the post body complete; reply hangs
@@ -1726,8 +1794,10 @@ class TerminalReconciliationTest(CoordinatorTestBase):
         fail_on="post",
         fail_persistently=True,
         round_report_override={
-            "req_id": "wsync-v1-r0", "uuid": 1,
-            "phase": "aborted", "policy_version": 0,
+            "req_id": "wsync-v1-r0",
+            "uuid": 1,
+            "phase": "aborted",
+            "policy_version": 0,
         },
     )
     self.make(dest)
@@ -1754,8 +1824,10 @@ class TerminalReconciliationTest(CoordinatorTestBase):
         fail_on="abort",
         fail_persistently=True,
         round_report_override={
-            "req_id": "wsync-v1-r0", "uuid": 1,
-            "phase": "committed", "policy_version": 1,
+            "req_id": "wsync-v1-r0",
+            "uuid": 1,
+            "phase": "committed",
+            "policy_version": 1,
         },
     )
     self.make(dest)
@@ -1765,9 +1837,7 @@ class TerminalReconciliationTest(CoordinatorTestBase):
     with self.assertRaises(WeightSyncError) as ctx:
       self.sync()
 
-    self.assertIs(
-        ctx.exception.result.state, RoundState.FAILED_NEEDS_RESTART
-    )
+    self.assertIs(ctx.exception.result.state, RoundState.FAILED_NEEDS_RESTART)
     self.assertIsNotNone(self.coordinator.poisoned)
 
   def test_rollback_over_late_commit_is_partial_not_aborted(self):
@@ -1822,8 +1892,12 @@ class TerminalReconciliationTest(CoordinatorTestBase):
             dict(key, phase="h2d_done"),  # classification -> retryable
             dict(key, phase="h2d_done"),  # _call_phase reconcile, retry
             dict(key, phase="h2d_done"),  # retry classify -> still_failed
-            {"req_id": "someone-elses-round", "uuid": 999,
-             "phase": "prepared", "policy_version": 0},  # rollback re-read
+            {
+                "req_id": "someone-elses-round",
+                "uuid": 999,
+                "phase": "prepared",
+                "policy_version": 0,
+            },  # rollback re-read
         ],
     )
     dest_b = FakeDestination(
@@ -1874,8 +1948,10 @@ class TerminalReconciliationTest(CoordinatorTestBase):
         fail_on="post",
         fail_persistently=True,
         round_report_override={
-            "req_id": "wsync-v1-r0", "uuid": 1,
-            "phase": "aborted", "policy_version": 0,
+            "req_id": "wsync-v1-r0",
+            "uuid": 1,
+            "phase": "aborted",
+            "policy_version": 0,
         },
     )
     dest_b = FakeDestination(
@@ -2008,6 +2084,62 @@ class SourcePreparedSignalTest(CoordinatorTestBase):
       asyncio.run(coordinator.sync(2, source_prepared=asyncio.Event()))
     self.assertEmpty(self.log)
     self.assertTrue(asyncio.run(coordinator.sync(2)).success)
+
+  def test_signal_waits_for_transfer_when_source_joins_it(self):
+    dest = FakeDestination("sampler", [])
+    coordinator = self.make(dest)
+    self.handler.source_joins_transfer = True
+
+    async def scenario():
+      source_prepared = asyncio.Event()
+      round_task = asyncio.create_task(
+          coordinator.sync(2, source_prepared=source_prepared)
+      )
+      await asyncio.wait_for(source_prepared.wait(), timeout=5)
+      log_at_signal = list(self.log)
+      release_calls_at_signal = self.sources[0].release_calls
+      return log_at_signal, release_calls_at_signal, await round_task
+
+    log_at_signal, release_calls_at_signal, result = asyncio.run(scenario())
+
+    # The source runs device work inside the transfer (ICI collectives), so
+    # staged weights are released right after transfer returns and BEFORE
+    # unblocking the trainer's next step (with no double-release in finally).
+    self.assertIn("transfer", log_at_signal)
+    self.assertEqual(release_calls_at_signal, 1)
+    self.assertEqual(self.sources[0].release_calls, 1)
+    self.assertNotIn("sampler:sync", log_at_signal)
+    self.assertTrue(result.success)
+    self.assertEqual(dest.serving, expected_pattern(2))
+
+  def test_signal_stays_unset_when_joined_transfer_fails(self):
+    dest = FakeDestination("sampler", [])
+    coordinator = self.make(dest)
+    self.handler.source_joins_transfer = True
+    self.handler.result_success = False
+    source_prepared = asyncio.Event()
+
+    with self.assertRaises(WeightSyncError):
+      asyncio.run(coordinator.sync(2, source_prepared=source_prepared))
+    self.assertFalse(source_prepared.is_set())
+
+  def test_post_transfer_failure_after_early_release_omits_not_released_log(
+      self,
+  ):
+    dest = FakeDestination("sampler", [], fail_on="weight_sync")
+    coordinator = self.make(dest)
+    self.handler.source_joins_transfer = True
+    self.handler.shares_world = True
+
+    with self.assertLogs(level="INFO") as logs:
+      with self.assertRaises(weight_sync_coordinator.FatalWeightSyncError):
+        asyncio.run(coordinator.sync(2))
+
+    self.assertEqual(self.sources[0].release_calls, 1)
+    self.assertFalse(
+        any("source staging NOT released" in msg for msg in logs.output),
+        logs.output,
+    )
 
 
 class PhaseTimeoutsTest(absltest.TestCase):
