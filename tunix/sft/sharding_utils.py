@@ -24,6 +24,7 @@ from tunix.utils import sharding_utils as common_sharding_utils
 
 place_array_on_target = common_sharding_utils.place_array_on_target
 place_arrays_on_targets = common_sharding_utils.place_arrays_on_targets
+place_array_leaf = common_sharding_utils.place_array_leaf
 
 
 def shard_input(
@@ -75,6 +76,26 @@ def shard_input(
         ),
         input_data,
     )
+
+
+def shard_global_input(
+    input_data: jax.Array, data_sharding_axis: Tuple[str, ...]
+) -> jax.Array:
+  """Shards a globally replicated/broadcast batch across the physical mesh.
+
+  On a multi-host mesh, slices each host's addressable piece via
+  `place_array_leaf` (`make_array_from_callback`) instead of
+  `make_array_from_process_local_data` (which would multiply the global batch
+  size by the process count). Falls back to `shard_input` on single-host meshes.
+  """
+  mesh = pxla.thread_resources.env.physical_mesh
+  if not mesh.empty and len({d.process_index for d in mesh.devices.flat}) > 1:
+    pspec = shd.PartitionSpec(*data_sharding_axis)
+    return jax.tree.map(
+        lambda x: place_array_leaf(x, get_sharding(x, mesh=mesh, pspec=pspec)),
+        input_data,
+    )
+  return shard_input(input_data, data_sharding_axis)
 
 
 def get_sharding(

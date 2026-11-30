@@ -51,6 +51,7 @@ from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.distributed.deployment import yaml_generator
+from tunix.dist_rl.ici import launch as ici_launch
 
 LAUNCH_DIR = pathlib.Path(__file__).parent
 REPO_ROOT = LAUNCH_DIR.parents[3]
@@ -355,7 +356,7 @@ def resolve_cluster_targets(
       tuple(p.value for p in execution_target.Placement),
   )
   exec_section["placement"] = placement_raw
-  return execution_target.ClusterTargets(
+  cluster_targets = execution_target.ClusterTargets(
       trainer=execution_target.ExecutionTarget.parse(exec_section["trainer"]),
       rollout=execution_target.ExecutionTarget.parse(exec_section["rollout"]),
       inference=execution_target.ExecutionTarget.parse(
@@ -366,6 +367,8 @@ def resolve_cluster_targets(
           str(hp.config_mapping("weight_sync_config")["mode"])
       ),
   )
+  ici_launch.validate_ici_cluster_targets(cluster_targets)
+  return cluster_targets
 
 
 def _sync_packed_token_budget(section: MutableMapping[str, Any]) -> None:
@@ -882,6 +885,51 @@ def _validate_k8s_worker_jobsets(hp: cli_config.HyperParameters) -> None:
     )
 
 
+def _validate_replica_count(cluster: Mapping[str, Any], role: str) -> int:
+  """Validates `cluster_config.<role>_replicas` and returns it as an int."""
+  key = f"{role}_replicas"
+  replicas = cluster[key]
+  if (
+      isinstance(replicas, bool)
+      or not isinstance(replicas, int)
+      or replicas < 1
+  ):
+    raise ValueError(
+        f"cluster_config.{key} must be an int >= 1, got {replicas!r}."
+    )
+  if cluster["target"] == "local" and replicas != 1:
+    raise ValueError(
+        f"cluster_config.target=local runs one {role} (local.sh starts one), so"
+        f" cluster_config.{key} must be 1, got {replicas}."
+    )
+  return replicas
+
+
+def _validate_trainer_replicas(hp: cli_config.HyperParameters) -> None:
+  """Checks `cluster_config.trainer_replicas`.
+
+  Only the shared-slice `ici_slice_worker` launcher starts more than one
+  trainer; `k8s.sh` and `local.sh` deploy one.
+
+  Args:
+    hp: Loaded configuration.
+
+  Raises:
+    ValueError: If `trainer_replicas` is not an int >= 1, is not 1 on
+      `target: local`, or is above 1 without `weight_sync_config.mode=ici`.
+  """
+  replicas = _validate_replica_count(
+      hp.config_mapping("cluster_config"), "trainer"
+  )
+  mode = hp.config_mapping("weight_sync_config")["mode"]
+  if replicas > 1 and mode != common_datatypes.WeightSyncMode.ICI.value:
+    raise ValueError(
+        f"cluster_config.trainer_replicas={replicas} requires"
+        " weight_sync_config.mode=ici (launched by ici_slice_worker), got"
+        f" mode={mode!r}."
+    )
+
+
 def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
   """Checks `cluster_config.{rollout_replicas,min_rollout_replicas}`.
 
@@ -894,21 +942,7 @@ def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
       null nor an int in `1..rollout_replicas`.
   """
   cluster = hp.config_mapping("cluster_config")
-  replicas = cluster["rollout_replicas"]
-  if (
-      isinstance(replicas, bool)
-      or not isinstance(replicas, int)
-      or replicas < 1
-  ):
-    raise ValueError(
-        "cluster_config.rollout_replicas must be an int >= 1, got"
-        f" {replicas!r}."
-    )
-  if cluster["target"] == "local" and replicas != 1:
-    raise ValueError(
-        "cluster_config.target=local runs one rollout (local.sh starts one), so"
-        f" cluster_config.rollout_replicas must be 1, got {replicas}."
-    )
+  replicas = _validate_replica_count(cluster, "rollout")
   min_replicas = cluster["min_rollout_replicas"]
   if min_replicas is None:
     return
@@ -1089,6 +1123,7 @@ _FORBIDDEN_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
         "set cluster_config.pathways.trainer.persistence instead"
     ),
     "DIST_RL_WORKER_PORT": "launcher-managed worker identity",
+    "DIST_RL_TRAINER_REPLICA": "launcher-managed worker identity",
     "DIST_RL_ROLLOUT_REPLICA": "launcher-managed worker identity",
 })
 _ROLE_ENV_PREFIX_REASONS: Final[tuple[tuple[str, str], ...]] = (
@@ -1249,7 +1284,7 @@ def pathways_worker_env_json(hp: cli_config.HyperParameters) -> str:
   for name, value in env.items():
     if not isinstance(name, str) or not _ENV_VAR_NAME_RE.match(name):
       raise ValueError(
-          f"cluster_config.pathways.worker_env has the invalid variable name"
+          "cluster_config.pathways.worker_env has the invalid variable name"
           f" {name!r}."
       )
     if not isinstance(value, str):
@@ -1311,9 +1346,7 @@ def _validate_launcher_settings(hp: cli_config.HyperParameters) -> None:
       ("weight_sync_config.raiden.multi_numa", raiden["multi_numa"], bool),
   ):
     if not isinstance(value, expected):
-      raise TypeError(
-          f"{key} must be a {expected.__name__}, got {value!r}."
-      )
+      raise TypeError(f"{key} must be a {expected.__name__}, got {value!r}.")
   for key, memory in (
       ("proxy_memory", pathways["proxy_memory"]),
       ("rm_memory", pathways["rm_memory"]),
@@ -1435,6 +1468,7 @@ def _validate_dist_invariants(hp: cli_config.HyperParameters) -> None:
   _validate_k8s_jax_cache_gcs(hp)
   _validate_k8s_scalars(hp)
   _validate_k8s_worker_jobsets(hp)
+  _validate_trainer_replicas(hp)
   _validate_rollout_replicas(hp)
   _validate_role_env(hp)
   _reject_unimplemented_settings(hp)
@@ -1531,6 +1565,7 @@ def _validate_dist_invariants(hp: cli_config.HyperParameters) -> None:
   _validate_maxtext_skip_step_kwargs(hp)
   _validate_freeze_router(hp)
   _validate_rollout_weights(hp)
+  ici_launch.validate_ici_config(hp)
   _validate_library_settings(hp)
   if grpo["reward_mode"] == "reward_fn" and not hp.config["reward_functions"]:
     raise ValueError(
@@ -1605,20 +1640,31 @@ def _validate_maxtext_pairing(hp: cli_config.HyperParameters) -> None:
     )
 
 
+# Modes that move the trainer's weights into the rollout over a transport the
+# coordinator drives, so a rollout may start without real weights.
+_TRANSPORT_WEIGHT_SYNC_MODES: Final[frozenset[str]] = frozenset({
+    common_datatypes.WeightSyncMode.RAIDEN.value,
+    common_datatypes.WeightSyncMode.ICI.value,
+})
+
+
+ici_chunk_bytes = ici_launch.ici_chunk_bytes
+
+
 def rollout_init_with_random_weights(hp: cli_config.HyperParameters) -> bool:
   """Returns the effective `vllm_config.init_with_random_weights`.
 
   True makes the `inprocess_vllm` rollout start from random weights (vLLM's
-  `load_format="dummy"`) instead of loading the checkpoint. Only Raiden weight
-  sync replaces them: its bootstrap sync loads the trainer's weights before
-  step 0, whereas `none` skips the sync.
+  `load_format="dummy"`) instead of loading the checkpoint. Only Raiden and ICI
+  weight sync replace them: their bootstrap sync loads the trainer's weights
+  before step 0, whereas `none` skips the sync.
 
   Args:
     hp: Loaded configuration.
 
   Returns:
     `vllm_config.init_with_random_weights`, or, when it is null, whether
-    `weight_sync_config.mode` is "raiden".
+    `weight_sync_config.mode` is "raiden" or "ici".
 
   Raises:
     TypeError: If `vllm_config.init_with_random_weights` is not a bool or null.
@@ -1626,7 +1672,7 @@ def rollout_init_with_random_weights(hp: cli_config.HyperParameters) -> bool:
   value = hp.config_mapping("vllm_config")["init_with_random_weights"]
   if value is None:
     mode = hp.config_mapping("weight_sync_config")["mode"]
-    return mode == common_datatypes.WeightSyncMode.RAIDEN.value
+    return mode in _TRANSPORT_WEIGHT_SYNC_MODES
   if not isinstance(value, bool):
     raise TypeError(
         "vllm_config.init_with_random_weights must be a bool or null, got"
@@ -1638,24 +1684,25 @@ def rollout_init_with_random_weights(hp: cli_config.HyperParameters) -> bool:
 def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
   """Rejects a vLLM rollout that would never get real weights.
 
-  Without Raiden weight sync, the rollout keeps the weights it starts from for
-  the whole run. vLLM's `MaxTextForCausalLM` always starts from random weights:
-  it loads weights only from `maxtext_config.load_parameters_path`, which the
-  rollout does not set (`maxtext_utils.build_vllm_maxtext_additional_config`).
+  Without Raiden or ICI weight sync, the rollout keeps the weights it starts
+  from for the whole run. vLLM's `MaxTextForCausalLM` always starts from random
+  weights: it loads weights only from `maxtext_config.load_parameters_path`,
+  which the rollout does not set
+  (`maxtext_utils.build_vllm_maxtext_additional_config`).
 
   Args:
     hp: Loaded configuration.
 
   Raises:
     TypeError: If `vllm_config.init_with_random_weights` is not a bool or null.
-    ValueError: If `weight_sync_config.mode` is not "raiden" and either a vLLM
-      `rollout_engine` serves `rollout_model_config.model_source: maxtext`, or
-      `rollout_engine` is "inprocess_vllm" with
-      `vllm_config.init_with_random_weights` true.
+    ValueError: If `weight_sync_config.mode` is not "raiden" or "ici" and
+      either a vLLM `rollout_engine` serves
+      `rollout_model_config.model_source: maxtext`, or `rollout_engine` is
+      "inprocess_vllm" with `vllm_config.init_with_random_weights` true.
   """
   random_init = rollout_init_with_random_weights(hp)
   mode = hp.config_mapping("weight_sync_config")["mode"]
-  if mode == common_datatypes.WeightSyncMode.RAIDEN.value:
+  if mode in _TRANSPORT_WEIGHT_SYNC_MODES:
     return
   rollout_engine = hp.config["rollout_engine"]
   rollout_source = hp.config_mapping("rollout_model_config")["model_source"]
