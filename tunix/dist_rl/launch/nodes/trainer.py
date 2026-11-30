@@ -41,6 +41,7 @@ from orbax import checkpoint as ocp
 from tunix.cli import config as cli_config
 from tunix.cli.utils import model as model_utils
 from tunix.dist_rl.distributed.runtime import context as context_lib
+from tunix.dist_rl.ici import launch as ici_launch
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.train import abstract_trainer
@@ -330,6 +331,7 @@ def _load_actor_model(
 
 def _create_tunix_trainer_factory(
     hp: resolve_config.DistHyperParameters,
+    worker_id: str,
 ) -> tuple[TrainerFactory, Mesh]:
   """Creates the PeftTrainer v2 factory and the trainer mesh."""
   logging.info("Trainer backend: Tunix's PeftTrainer.")
@@ -344,8 +346,20 @@ def _create_tunix_trainer_factory(
   )
   logging.info("Prepared trainer safetensors directory: %s", model_dir)
 
+  is_ici = ici_launch.is_ici_mode(hp)
+  trainer_devices = (
+      ici_launch.ici_trainer_devices(
+          hp,
+          resolve_replica_index=node_utils.resolve_replica_index,
+          trainer_replica_env=node_utils.TRAINER_REPLICA_ENV,
+      )
+      if is_ici
+      else None
+  )
   logging.info("Creating trainer mesh...")
-  mesh = node_utils.create_mesh(hp, _ACTOR_KEY, "Trainer")
+  mesh = node_utils.create_mesh(
+      hp, _ACTOR_KEY, "Trainer", devices=trainer_devices
+  )
   logging.info("Trainer mesh: %s", mesh)
 
   training_config = _tunix_training_config(
@@ -378,6 +392,7 @@ def _create_tunix_trainer_factory(
   # rather than on TrainingConfig.
   sampler_type = str(hp.config["rollout_engine"])
   rollout_tp_size = hp.mesh_axes("rollout_model_config")["tp"]
+  worker_factory = ici_launch.build_ici_tunix_worker_factory(hp, worker_id)
 
   def _factory() -> abstract_trainer.AbstractTrainer:
     logging.info("Loading actor model...")
@@ -388,6 +403,7 @@ def _create_tunix_trainer_factory(
         training_config,
         sampler_type=sampler_type,
         rollout_tp_size=rollout_tp_size,
+        weight_sync_worker_factory=worker_factory,
     )
 
   return _factory, mesh
@@ -594,7 +610,7 @@ def _create_maxtext_trainer_factory(
 
   Args:
     hp: Validated distributed RL configuration.
-    worker_id: Worker id, used as the MaxText run name.
+    worker_id: Worker id, used as the ICI weight sync job name.
 
   Returns:
     The trainer factory and the MaxText device mesh.
@@ -608,6 +624,16 @@ def _create_maxtext_trainer_factory(
   rollout = hp.config_mapping("rollout_config")
   opt = rl_train[_ACTOR_OPTIMIZER_KEY]
   axes = hp.mesh_axes(_ACTOR_KEY)
+  is_ici = ici_launch.is_ici_mode(hp)
+  trainer_devices = (
+      ici_launch.ici_trainer_devices(
+          hp,
+          resolve_replica_index=node_utils.resolve_replica_index,
+          trainer_replica_env=node_utils.TRAINER_REPLICA_ENV,
+      )
+      if is_ici
+      else jax.devices()
+  )
 
   adamw_options = _maxtext_adamw_options(hp)
   pad_id, _ = node_utils.pad_and_eos_ids(node_utils.load_hf_tokenizer(hp))
@@ -620,16 +646,21 @@ def _create_maxtext_trainer_factory(
         _ACTOR_OPTIMIZER_KEY,
         opt["schedule_type"],
     )
+  # All multi-host trainer replicas share one Orbax CheckpointManager directory
+  # (`{base_output_directory}/{run_name}/checkpoints`). Using the per-replica
+  # `worker_id` (`...-0`, `...-1`, ...) would split shards across separate
+  # directories and fail multi-host checkpoint save/restore.
+  maxtext_run_name = node_utils.base_worker_id(hp, "trainer", LOCAL_WORKER_ID)
   max_seq_tokens_per_device = rl_train["max_seq_tokens_per_device"]
   maxtext_config = maxtext_utils.build_maxtext_config(
       model_name=maxtext_model_name,
-      worker_id=worker_id,
+      worker_id=maxtext_run_name,
       train_micro_batch_size=int(rl_train["train_micro_batch_size"]),
       mesh_fsdp=axes["fsdp"],
       mesh_tp=axes["tp"],
       mesh_expert=axes["expert"],
       mesh_context=_kwarg(kwargs, "mesh_context", 1),
-      num_devices=jax.device_count(),
+      num_devices=len(trainer_devices),
       max_prompt_length=int(rollout["max_prompt_length"]),
       max_response_length=int(rollout["total_generation_steps"]),
       learning_rate=float(opt["learning_rate"]),
@@ -673,15 +704,26 @@ def _create_maxtext_trainer_factory(
       skip_step_scaling_factor=_kwarg(kwargs, "skip_step_scaling_factor", 6.0),
   )
   logging.info("Creating MaxText device mesh...")
-  mesh = maxtext_utils.create_maxtext_mesh(maxtext_config)
+  mesh = (
+      maxtext_utils.create_maxtext_mesh(maxtext_config, devices=trainer_devices)
+      if is_ici
+      else maxtext_utils.create_maxtext_mesh(maxtext_config)
+  )
   logging.info("Trainer mesh: %s", mesh)
 
   def _factory() -> abstract_trainer.AbstractTrainer:
-    return maxtext_utils.create_maxtext_engine(
+    engine = maxtext_utils.create_maxtext_engine(
         maxtext_config,
         mesh=mesh,
         tokenizer_pad_id=pad_id,
         wrap_with_tunix_adapter=True,
+    )
+    return ici_launch.wrap_ici_maxtext_engine(
+        hp,
+        engine,
+        worker_id=worker_id,
+        mesh=mesh,
+        maxtext_config=maxtext_config,
     )
 
   return _factory, mesh
@@ -693,7 +735,7 @@ def _create_trainer_factory(
   """Dispatches on `actor_model_config.model_source` (maxtext vs tunix)."""
   if hp.config_mapping(_ACTOR_KEY)["model_source"] == "maxtext":
     return _create_maxtext_trainer_factory(hp, worker_id)
-  return _create_tunix_trainer_factory(hp)
+  return _create_tunix_trainer_factory(hp, worker_id)
 
 
 def main(

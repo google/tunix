@@ -24,7 +24,7 @@ import enum
 import functools
 import threading
 import time
-from typing import Any, ContextManager, TYPE_CHECKING, cast
+from typing import Any, cast, ContextManager, TYPE_CHECKING
 
 from absl import logging
 from flax import nnx
@@ -61,6 +61,35 @@ def _as_metrics_buffer(
       mode=str(mode),
       microbatch_data_waits=microbatch_data_waits,
   )
+
+
+@functools.lru_cache(maxsize=32)
+def _replicated_resharder_for_devices(
+    devices: tuple[jax.Device, ...],
+) -> Callable[[jax.Array], jax.Array]:
+  """Caches the replicated sharding and identity JIT for `devices`."""
+  mesh = jax.sharding.Mesh(np.asarray(devices), ("_gather",))
+  replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+  return jax.jit(lambda x: x, out_shardings=replicated)
+
+
+def _gather_multihost_array(arr: Any) -> Any:
+  """Replicates a multi-host sharded array onto its devices for host reads."""
+  if not isinstance(arr, jax.Array) or arr.is_fully_addressable:
+    return arr
+  devices = tuple(sorted(arr.sharding.device_set, key=lambda d: d.id))
+  return _replicated_resharder_for_devices(devices)(arr)
+
+
+def _normalize_routed_experts(routed_experts: Any) -> np.ndarray | None:
+  """Converts optional routed_experts to the expected packed numpy dtype."""
+  if routed_experts is None:
+    return None
+  routed_raw = np.asarray(routed_experts)
+  routed_enc = packing.routed_experts_encoding(routed_raw, batched=True)
+  if routed_enc in ("uint8", "uint10"):
+    return routed_raw
+  return np.asarray(routed_raw, dtype=np.int16)
 
 
 def _compute_per_token_logps(
@@ -536,16 +565,7 @@ class TrainerWorker(abstract_worker.Worker):
           if items.segment_positions is None
           else np.asarray(items.segment_positions, dtype=np.int32)
       )
-      if items.routed_experts is None:
-        routed = None
-      else:
-        routed_raw = np.asarray(items.routed_experts)
-        routed_enc = packing.routed_experts_encoding(routed_raw, batched=True)
-        routed = (
-            routed_raw
-            if routed_enc in ("uint8", "uint10")
-            else np.asarray(routed_raw, dtype=np.int16)
-        )
+      routed = _normalize_routed_experts(items.routed_experts)
       with self._otel.track_rpc(phase="per_token_logps"):
         micro_batch_size = self._logps_micro_batch_size or batch_size
         outs = []
@@ -562,7 +582,8 @@ class TrainerWorker(abstract_worker.Worker):
               routed_experts=None if routed is None else routed[sl],
           )
           outs.append(trainer.fwd_only(payload))
-        result = np.asarray(jnp.concatenate(outs, axis=0), dtype=np.float32)
+        concat = outs[0] if len(outs) == 1 else jnp.concatenate(outs, axis=0)
+        result = np.asarray(_gather_multihost_array(concat), dtype=np.float32)
       self._last_error = None
       return datatypes.LogprobsResponse(
           request_id=items.request_id,
@@ -629,6 +650,28 @@ class TrainerWorker(abstract_worker.Worker):
       self._last_error = str(exc)
       self.state = WorkerState.ERROR
       raise
+
+  def _require_ici_trainer(self) -> abstract_trainer.IciWeightSyncCapable:
+    trainer = self._ensure_ready()
+    if not isinstance(trainer, abstract_trainer.IciWeightSyncCapable):
+      raise NotImplementedError(
+          f"{type(trainer).__name__} does not support ICI weight sync."
+      )
+    return trainer
+
+  @abstract_worker.offload_to_thread
+  def ici_check(self, request: Any) -> Any:
+    """Validates this trainer's part of an ICI transfer plan."""
+    trainer = self._require_ici_trainer()
+    with self._weight_sync_lock:
+      return trainer.ici_check(request)
+
+  @abstract_worker.offload_to_thread
+  def ici_transfer(self, request: Any) -> Any:
+    """Enters the ICI transfer collectives as the source."""
+    trainer = self._require_ici_trainer()
+    with self._weight_sync_lock:
+      return trainer.ici_transfer(request)
 
   async def release_weight_sync(self, sync_request: Any = None) -> Any:
     """Releases this round's staging.

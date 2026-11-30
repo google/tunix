@@ -33,11 +33,13 @@ import sys
 import types
 from typing import Any, cast
 
+import jax
 from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.common import timeouts
 from tunix.dist_rl.distributed.runtime import context as context_lib
+from tunix.dist_rl.ici import launch as ici_launch
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.rollout import sampler as sampler_lib
@@ -639,6 +641,18 @@ def _vllm_passthrough_kwargs(
   return kwargs
 
 
+def _rollout_mesh(
+    hp: resolve_config.DistHyperParameters,
+) -> jax.sharding.Mesh:
+  """Builds the rollout mesh over the devices this rollout process owns."""
+  return node_utils.create_mesh(
+      hp,
+      _ROLLOUT_KEY,
+      "Rollout",
+      devices=ici_launch.ici_rollout_devices(hp),
+  )
+
+
 def _create_vanilla_sampler(
     hp: resolve_config.DistHyperParameters,
     worker_id: str,
@@ -659,7 +673,7 @@ def _create_vanilla_sampler(
       model_key=_ROLLOUT_KEY,
   )
   logging.info("Creating native sampler on the rollout mesh...")
-  mesh = node_utils.create_mesh(hp, _ROLLOUT_KEY, "Rollout")
+  mesh = _rollout_mesh(hp)
   logging.info("Rollout mesh: %s", mesh)
   with mesh:
     model, _ = automodel.AutoModel.from_pretrained(
@@ -685,17 +699,13 @@ def _create_inprocess_vllm_sampler(
 ) -> sampler_lib.Sampler:
   """Creates the in-process vLLM sampler."""
   _validate_vllm_model_config(hp)
+  ici_launch.validate_ici_rollout_env(hp)
   _import_vllm_sampler()
   from tunix.dist_rl.rollout import (  # pylint: disable=g-import-not-at-top
       inprocess_vllm_sampler,
   )
-
   multihost_backend = os.environ.get("TPU_MULTIHOST_BACKEND", "")
-  rollout_mesh = (
-      None
-      if multihost_backend
-      else node_utils.create_mesh(hp, _ROLLOUT_KEY, "Rollout")
-  )
+  rollout_mesh = None if multihost_backend else _rollout_mesh(hp)
   max_concurrency = int(
       hp.config_mapping("agentic_grpo_config")["max_concurrency"]
   )
@@ -774,6 +784,25 @@ def _create_rollout_worker(
   )
 
 
+def _should_initialize_runtime(
+    hp: resolve_config.DistHyperParameters,
+    rollout_target: execution_target.ExecutionTarget,
+) -> bool:
+  """Returns whether `rollout.main` should initialize the JAX/device runtime.
+
+  On JAX, vLLM samplers initialize the JAX/Ray runtime internally unless ICI
+  weight sync is active (in which case the rollout must join the shared
+  `jax.distributed` world before building its local-device mesh). Vanilla JAX
+  and non-JAX (e.g. `torch:tpu`) rollouts always initialize their runtime here.
+  """
+  return (
+      str(hp.config["rollout_engine"]) == "vanilla"
+      or rollout_target.framework != execution_target.Framework.JAX
+      or hp.cluster_targets.weight_sync_mode
+      == common_datatypes.WeightSyncMode.ICI
+  )
+
+
 def main(
     argv: list[str], context: context_lib.ProcessContext | None = None
 ) -> None:
@@ -829,14 +858,7 @@ def main(
   # before the JAX initialization, which can block on the other processes.
   config_sha256 = node_utils.log_resolved_config(hp, "rollout")
 
-  sampler_type = str(hp.config["rollout_engine"])
-  # On JAX, vLLM samplers (`inprocess_vllm`, `vllm`) initialize the JAX/Ray
-  # distributed runtime internally; vanilla JAX and non-JAX (e.g. `torch:tpu`)
-  # rollouts initialize their runtime here.
-  if (
-      sampler_type == "vanilla"
-      or rollout_target.framework != execution_target.Framework.JAX
-  ):
+  if _should_initialize_runtime(hp, rollout_target):
     process_context.initialize_runtime(rollout_target)
 
   tokenizer = node_utils.load_hf_tokenizer(hp)
