@@ -4,7 +4,9 @@ from collections.abc import Iterator, Sequence
 from concurrent import futures
 import contextlib
 import datetime
+import json
 import logging
+import math
 import os
 import threading
 from typing import Any, ClassVar
@@ -1594,6 +1596,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
         "stdoutclean and " + r"literal\u0000text",
     )
 
+
 class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
   """Unit tests for SqlTrajectoryStore initialization and lifecycle behavior."""
 
@@ -2192,6 +2195,340 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     ]
     self.assertEqual(saved_meta.status, "SUCCEEDED")
     self.assertEqual(saved_meta.total_reward, 10.0)
+
+  def test_get_trajectories_strict_false_clips_at_corrupt_json_text_in_database(
+      self,
+  ) -> None:
+    store_inst = self._create_store(run_id="corrupt_json_sql_run")
+    meta = trajectory_lib.TunixTrajectoryMetadata(
+        trajectory_id="sql_corrupt_json_traj",
+        session_id="sess_sql_corrupt_json",
+        agent=trajectory_lib.Agent(name="agent", version="1.0"),
+        status="SUCCEEDED",
+        total_reward=10.0,
+    )
+    step_1 = trajectory_testing.make_step(step_id=1, message="sql step 1")
+    step_3 = trajectory_testing.make_step(step_id=3, message="sql step 3")
+    store_inst.add_step(step_1, meta)
+    store_inst.add_step(step_3, meta)
+    store_inst.flush()
+    with store_inst.engine.begin() as conn:
+      conn.execute(
+          sa.text(
+              "INSERT INTO steps"
+              " (run_id, trajectory_id, step_id, payload, created_at)"
+              " VALUES (:run_id, :trajectory_id, :step_id, :payload,"
+              " :created_at)"
+          ),
+          {
+              "run_id": "corrupt_json_sql_run",
+              "trajectory_id": "sql_corrupt_json_traj",
+              "step_id": 2,
+              "payload": '{"step_id": 2, "corrupt',
+              "created_at": datetime.datetime.now(datetime.timezone.utc),
+          },
+      )
+
+    with self.assertRaises(pydantic.ValidationError):
+      store_inst.get_trajectories(["sql_corrupt_json_traj"], strict=True)
+
+    traj = store_inst.get_trajectories(["sql_corrupt_json_traj"], strict=False)[
+        "sql_corrupt_json_traj"
+    ]
+    self.assertEqual([s.step_id for s in traj.steps], [0])
+    self.assertEqual([s.message for s in traj.steps], ["sql step 1"])
+    self.assertIsNone(traj.status)
+    self.assertIsNone(traj.total_reward)
+
+  def test_add_step_and_get_trajectories_single_pass_json_round_trip(
+      self,
+  ) -> None:
+    store_inst = self._create_store(run_id="single_pass_json_run")
+    meta = trajectory_testing.make_metadata(
+        trajectory_id="traj_single_pass",
+        agent=trajectory_lib.Agent(name="agent", version="1.0"),
+    )
+    step = trajectory_lib.Step(
+        step_id=1,
+        source=trajectory_lib.Source.AGENT,
+        message="stdout\x00clean and " + r"literal\u0000text",
+    )
+    serializer_calls: list[Any] = []
+    real_serialize = db_engine._serialize_json
+
+    def _recording_serializer(value: Any) -> str:
+      serializer_calls.append(value)
+      return real_serialize(value)
+
+    expected_step_raw = db_engine.RawJson(
+        step.model_dump_json(exclude_none=True)
+    )
+    with (
+        mock.patch.object(
+            store_inst._writer._engine.dialect,
+            "_json_serializer",
+            _recording_serializer,
+        ),
+        mock.patch.object(
+            trajectory_lib.Step,
+            "model_dump",
+            autospec=True,
+            wraps=trajectory_lib.Step.model_dump,
+        ) as mock_step_model_dump,
+    ):
+      store_inst.add_step(step, meta)
+      store_inst.flush()
+
+    mock_step_model_dump.assert_not_called()
+    self.assertIn(expected_step_raw, serializer_calls)
+    with store_inst.engine.connect() as conn:
+      raw_payload = conn.execute(
+          sa.select(sa.cast(schema.STEPS_TABLE.c.payload, sa.Text)).where(
+              schema.STEPS_TABLE.c.run_id == "single_pass_json_run",
+              schema.STEPS_TABLE.c.trajectory_id == "traj_single_pass",
+          )
+      ).scalar_one()
+    self.assertIsInstance(json.loads(raw_payload), dict)
+    self.assertNotIn("model_name", json.loads(raw_payload))
+
+    with (
+        mock.patch.object(
+            trajectory_lib.Step,
+            "model_validate",
+            autospec=True,
+            wraps=trajectory_lib.Step.model_validate,
+        ) as mock_model_validate,
+        mock.patch.object(
+            trajectory_lib.Step,
+            "model_validate_json",
+            autospec=True,
+            wraps=trajectory_lib.Step.model_validate_json,
+        ) as mock_model_validate_json,
+    ):
+      recovered = store_inst.get_trajectories(["traj_single_pass"])[
+          "traj_single_pass"
+      ]
+
+    mock_model_validate.assert_not_called()
+    mock_model_validate_json.assert_called_once()
+    self.assertEqual(
+        recovered.steps[0].message,
+        "stdoutclean and " + r"literal\u0000text",
+    )
+
+  def test_add_step_and_get_trajectories_preserve_nonfinite_floats(
+      self,
+  ) -> None:
+    store_inst = self._create_store(run_id="nonfinite_floats_run")
+    meta = trajectory_lib.TrajectoryMetadata(
+        trajectory_id="traj_nonfinite",
+        agent=trajectory_lib.Agent(name="agent", version="1.0"),
+        total_reward=float("nan"),
+        extra={"nonfinite_metric": float("-inf")},
+    )
+    step = trajectory_lib.TunixAgentStep(
+        step_id=0,
+        source=trajectory_lib.Source.AGENT,
+        message="assistant reply",
+        assistant_tokens=[1, 2, 3],
+        logprobs=[-0.5, float("-inf"), float("nan")],
+        metrics=trajectory_lib.Metrics(
+            logprobs=[-0.1, float("inf"), float("nan")],
+        ),
+    )
+
+    store_inst.add_step(step, meta)
+    store_inst.update_metrics(
+        "traj_nonfinite",
+        trajectory_lib.TrajectoryMetrics(
+            extra={"loss": float("nan"), "kl": float("-inf")}
+        ),
+    )
+    store_inst.flush()
+    store_inst.update_metrics(
+        "traj_nonfinite",
+        trajectory_lib.TrajectoryMetrics(
+            extra={"grad_norm": float("inf"), "kl": float("-inf")}
+        ),
+    )
+    store_inst.flush()
+
+    # Verify stored JSON is strict RFC 8259 (no bare NaN/Infinity tokens),
+    # which PostgreSQL JSONB requires.
+    def _reject_non_rfc_constant(token: str) -> Any:
+      raise ValueError(f"Unexpected non-RFC JSON constant: {token}")
+
+    with store_inst.engine.connect() as conn:
+      raw_step = conn.execute(
+          sa.select(sa.cast(schema.STEPS_TABLE.c.payload, sa.Text)).where(
+              schema.STEPS_TABLE.c.run_id == "nonfinite_floats_run",
+              schema.STEPS_TABLE.c.trajectory_id == "traj_nonfinite",
+          )
+      ).scalar_one()
+      raw_meta = conn.execute(
+          sa.select(
+              sa.cast(schema.TRAJECTORIES_TABLE.c.trajectory_metadata, sa.Text)
+          ).where(
+              schema.TRAJECTORIES_TABLE.c.run_id == "nonfinite_floats_run",
+              schema.TRAJECTORIES_TABLE.c.trajectory_id == "traj_nonfinite",
+          )
+      ).scalar_one()
+      raw_metrics = conn.execute(
+          sa.select(
+              sa.cast(schema.TRAJECTORY_METRICS_TABLE.c.payload, sa.Text)
+          ).where(
+              schema.TRAJECTORY_METRICS_TABLE.c.run_id
+              == "nonfinite_floats_run",
+              schema.TRAJECTORY_METRICS_TABLE.c.trajectory_id
+              == "traj_nonfinite",
+          )
+      ).scalar_one()
+
+    json.loads(raw_step, parse_constant=_reject_non_rfc_constant)
+    json.loads(raw_meta, parse_constant=_reject_non_rfc_constant)
+    json.loads(raw_metrics, parse_constant=_reject_non_rfc_constant)
+
+    recovered_metrics = store_inst.get_trajectories_metrics(["traj_nonfinite"])[
+        "traj_nonfinite"
+    ]
+    self.assertEqual(
+        recovered_metrics.extra,
+        {"loss": "NaN", "kl": "-Infinity", "grad_norm": "Infinity"},
+    )
+
+    recovered = store_inst.get_trajectories(["traj_nonfinite"], strict=True)[
+        "traj_nonfinite"
+    ]
+    self.assertIsNotNone(recovered.total_reward)
+    self.assertTrue(math.isnan(recovered.total_reward))
+    self.assertEqual(len(recovered.steps), 1)
+    recovered_step = trajectory_lib.TunixAgentStep.from_atif_step(
+        recovered.steps[0]
+    )
+    self.assertIsNotNone(recovered_step.logprobs)
+    self.assertEqual(recovered_step.logprobs[0], -0.5)
+    self.assertEqual(recovered_step.logprobs[1], float("-inf"))
+    self.assertTrue(math.isnan(recovered_step.logprobs[2]))
+    self.assertIsNotNone(recovered_step.metrics)
+    self.assertIsNotNone(recovered_step.metrics.logprobs)
+    self.assertEqual(recovered_step.metrics.logprobs[0], -0.1)
+    self.assertEqual(recovered_step.metrics.logprobs[1], float("inf"))
+    self.assertTrue(math.isnan(recovered_step.metrics.logprobs[2]))
+
+  def test_update_metadata_and_read_single_pass_json_round_trip_and_dedup(
+      self,
+  ) -> None:
+    store_inst = self._create_store(run_id="meta_single_pass_run")
+    meta = trajectory_lib.TrajectoryMetadata(
+        trajectory_id="traj_meta_single_pass",
+        agent=trajectory_lib.Agent(name="agent", version="1.0"),
+        notes="meta\x00clean and " + r"literal\u0000text",
+        status="RUNNING",
+        extra={"tag": "v1"},
+    )
+    executed_sql: list[str] = []
+
+    def _record_sql(
+        unused_conn: Any,
+        unused_cursor: Any,
+        statement: str,
+        *unused_args: Any,
+    ) -> None:
+      executed_sql.append(statement)
+
+    sa.event.listen(store_inst.engine, "before_cursor_execute", _record_sql)
+    serializer_calls: list[Any] = []
+    real_serialize = db_engine._serialize_json
+
+    def _recording_serializer(value: Any) -> str:
+      serializer_calls.append(value)
+      return real_serialize(value)
+
+    with mock.patch.object(
+        store_inst._writer._engine.dialect,
+        "_json_serializer",
+        _recording_serializer,
+    ):
+      store_inst.update_metadata(meta)
+      store_inst.flush()
+      store_inst.update_metadata(meta.model_copy(deep=True))
+      store_inst.flush()
+
+    self.assertTrue(
+        any(isinstance(arg, db_engine.RawJson) for arg in serializer_calls)
+    )
+    cached_entry = store_inst._writer._trajectories_by_run[
+        "meta_single_pass_run"
+    ]["traj_meta_single_pass"]
+    self.assertIsInstance(cached_entry, db_engine.RawJson)
+    trajectory_inserts = [
+        sql for sql in executed_sql if "INSERT INTO trajectories" in sql
+    ]
+    self.assertLen(trajectory_inserts, 1)
+
+    with (
+        mock.patch.object(
+            trajectory_lib.TrajectoryMetadata,
+            "model_validate",
+            autospec=True,
+            wraps=trajectory_lib.TrajectoryMetadata.model_validate,
+        ) as mock_model_validate,
+        mock.patch.object(
+            trajectory_lib.TrajectoryMetadata,
+            "model_validate_json",
+            autospec=True,
+            wraps=trajectory_lib.TrajectoryMetadata.model_validate_json,
+        ) as mock_model_validate_json,
+    ):
+      filtered_meta = store_inst.get_trajectories_metadata(
+          ["traj_meta_single_pass"]
+      )["traj_meta_single_pass"]
+      unfiltered_meta = store_inst.get_trajectories_metadata()[
+          "traj_meta_single_pass"
+      ]
+      trajectory = store_inst.get_trajectories(["traj_meta_single_pass"])[
+          "traj_meta_single_pass"
+      ]
+
+    mock_model_validate.assert_not_called()
+    self.assertEqual(mock_model_validate_json.call_count, 3)
+    expected_notes = "metaclean and " + r"literal\u0000text"
+    self.assertEqual(filtered_meta.notes, expected_notes)
+    self.assertEqual(unfiltered_meta.notes, expected_notes)
+    self.assertEqual(trajectory.notes, expected_notes)
+    self.assertEqual(trajectory.extra, {"tag": "v1"})
+
+  def test_get_trajectories_metrics_single_pass_json_reads(self) -> None:
+    store_inst = self._create_store(run_id="metrics_single_pass_run")
+    metrics_1 = trajectory_lib.TrajectoryMetrics(
+        extra={"score": 1.5, "passed": True}
+    )
+    metrics_2 = trajectory_lib.TrajectoryMetrics(extra={"score": 2.5})
+    store_inst.update_metrics("traj_m1", metrics_1)
+    store_inst.update_metrics("traj_m2", metrics_2)
+    store_inst.flush()
+
+    with (
+        mock.patch.object(
+            trajectory_lib.TrajectoryMetrics,
+            "model_validate",
+            autospec=True,
+            wraps=trajectory_lib.TrajectoryMetrics.model_validate,
+        ) as mock_model_validate,
+        mock.patch.object(
+            trajectory_lib.TrajectoryMetrics,
+            "model_validate_json",
+            autospec=True,
+            wraps=trajectory_lib.TrajectoryMetrics.model_validate_json,
+        ) as mock_model_validate_json,
+    ):
+      all_metrics = store_inst.get_trajectories_metrics()
+      filtered_metrics = store_inst.get_trajectories_metrics(["traj_m1"])
+
+    mock_model_validate.assert_not_called()
+    self.assertEqual(mock_model_validate_json.call_count, 3)
+    self.assertEqual(all_metrics, {"traj_m1": metrics_1, "traj_m2": metrics_2})
+    self.assertEqual(filtered_metrics, {"traj_m1": metrics_1})
 
   def test_reader_methods_isolate_trajectories_across_runs(self) -> None:
     store_run_1 = self._create_store(run_id="run_1")
