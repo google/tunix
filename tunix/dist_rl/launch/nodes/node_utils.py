@@ -32,12 +32,12 @@ import pickle
 import signal
 import sys
 from typing import Final, Literal, TypeAlias, TypedDict, cast
-import urllib.parse
 
 import jax
 from jax.experimental import mesh_utils
 from jax.sharding import Mesh
 import transformers
+from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
@@ -448,24 +448,6 @@ def service_port(hp: resolve_config.DistHyperParameters, role: NodeRole) -> int:
   return int(port)
 
 
-def _dashboard_url(
-    *,
-    dashboard_id: str,
-    project: str,
-    run_id: str,
-) -> str:
-  """Builds a Cloud Monitoring dashboard URL filtered to `run_id`."""
-  escaped = run_id.replace("\\", "\\\\").replace(",", "\\,").replace("+", "\\+")
-  encoded_run = urllib.parse.quote(escaped, safe="-._~")
-  return (
-      "https://console.cloud.google.com/monitoring/dashboards/builder/"
-      + urllib.parse.quote(dashboard_id, safe="")
-      + f";filters=type:mlabel,key:tunix_run_id,val:{encoded_run}"
-      + "?project="
-      + urllib.parse.quote(project, safe="")
-  )
-
-
 def setup_otel_metrics(
     hp: resolve_config.DistHyperParameters,
     role: ProcessRole,
@@ -505,7 +487,7 @@ def setup_otel_metrics(
     logging.info(
         "[otel] Dashboard URL (run_id=%s): %s",
         run_id,
-        _dashboard_url(
+        otel_registry.dashboard_url(
             dashboard_id=str(otel["dashboard_id"]),
             project=str(otel["dashboard_project"]),
             run_id=run_id,
