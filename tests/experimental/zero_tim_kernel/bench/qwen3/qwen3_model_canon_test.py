@@ -18,6 +18,7 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import math
 import os
 import typing
 from unittest import mock
@@ -104,6 +105,97 @@ def _tp_mesh(tp_size: int) -> jax.sharding.Mesh:
 
 def _interpret() -> bool:
   return test_utils.is_interpret_default()
+
+
+# Cross-process fingerprint inputs (`_fingerprint_tokens`,
+# `_init_fingerprint_weights`). The sha256 fingerprints printed by the TPU
+# acceptance tests are only comparable across XLA / JAX versions if their
+# inputs are: `jax.random.normal` / `uniform` run XLA-compiled arithmetic
+# (`erf_inv` polynomial, affine maps, f32 -> bf16 rounding) whose last bit
+# can move with the compiler. Across the HEAD move 1018513280 -> 1022340822
+# every fingerprint changed while all Zero-TIM invariants held, and the same-
+# seed op benchmark showed the device-generated inputs (not the kernels)
+# moving. These
+# inputs come from NumPy's frozen legacy `RandomState` stream as small
+# integers times a power of two, which every backend represents exactly in
+# bf16, so they are identical bits on any host, device and toolchain.
+_FINGERPRINT_LEVELS = 64
+
+
+def _fingerprint_tokens(shape: tuple[int, ...], vocab_size: int) -> jax.Array:
+  """Token ids from NumPy's frozen legacy stream (backend-independent)."""
+  rng = np.random.RandomState(2026)
+  return jnp.asarray(rng.randint(0, vocab_size, size=shape), dtype=jnp.int32)
+
+
+def _dyadic_uniform(
+    rng: np.random.RandomState, shape: tuple[int, ...], std: float
+) -> np.ndarray:
+  """`k * 2**e` with `k` uniform in `[-L, L]`: exact in bf16, stddev ~`std`.
+
+  `e` is the largest exponent whose stddev does not exceed `std` (up to the
+  `sqrt(1 + 1/L)` of a discrete uniform), so the scale is within 2x of `std`.
+
+  Args:
+    rng: The host stream.
+    shape: Output shape.
+    std: Target standard deviation.
+
+  Returns:
+    float32 values, each exactly representable in bf16.
+  """
+  levels = _FINGERPRINT_LEVELS
+  exponent = math.floor(math.log2(std * math.sqrt(3.0) / levels))
+  k = rng.randint(-levels, levels + 1, size=shape).astype(np.float32)
+  return k * np.float32(2.0**exponent)
+
+
+def _init_fingerprint_weights(model: qwen3_canon.Qwen3Canon, seed: int) -> None:
+  """`init_non_zero_mlp_weights` placement with host-exact weight values.
+
+  Runs `init_non_zero_mlp_weights` (TP placement, unit norm gammas) and then
+  overwrites every floating-point matrix / tensor parameter with
+  `_dyadic_uniform` values of the same fan-in scale, generated in parameter
+  path order and placed with the parameter's sharding.
+
+  Args:
+    model: The model to initialize in place (under its TP mesh).
+    seed: Seed of the host `RandomState` stream.
+  """
+  qwen3_canon.init_non_zero_mlp_weights(model, seed=seed)
+  rng = np.random.RandomState(seed)
+
+  def regenerate(path, x):
+    if x.ndim < 2 or not jnp.issubdtype(x.dtype, jnp.floating):
+      return x
+    name = jax.tree_util.keystr(path)
+    shape = tuple(map(int, x.shape))
+    if 'embedder' in name:  # [V, D]
+      std = 0.8 * shape[1] ** -0.5
+    elif 'lm_head' in name:  # [D, V]
+      std = shape[0] ** -0.5
+    elif 'o_proj' in name:  # [N, H, D]
+      std = 0.8 * (shape[0] * shape[1]) ** -0.5
+    else:  # q/k/v [D, N, H] and the MLP kernels [in, out]
+      std = 0.8 * shape[0] ** -0.5
+    host = _dyadic_uniform(rng, shape, std).astype(x.dtype)
+    return jax.device_put(host, x.sharding)
+
+  state = nnx.state(model, nnx.Param)
+  nnx.update(model, jax.tree_util.tree_map_with_path(regenerate, state))
+
+
+def _input_digests(model: qwen3_canon.Qwen3Canon, tokens) -> tuple[str, str]:
+  """sha256[:16] of the parameter state (path order) and of the tokens."""
+  h = hashlib.sha256()
+  leaves = jax.tree_util.tree_leaves_with_path(nnx.state(model, nnx.Param))
+  for path, x in leaves:
+    h.update(jax.tree_util.keystr(path).encode())
+    h.update(np.ascontiguousarray(jax.device_get(x)).tobytes())
+  tokens_sha = hashlib.sha256(
+      np.ascontiguousarray(np.asarray(tokens)).tobytes()
+  ).hexdigest()[:16]
+  return h.hexdigest()[:16], tokens_sha
 
 
 # Matches any HLO `all-gather` / `all-gather-start` whose `replica_groups`
@@ -1385,9 +1477,7 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     config = qwen3_canon_benchmark.build_model_config(
         'qwen3_0p6b_2l', tp_size=tp_size
     )
-    tokens = jax.random.randint(
-        jax.random.PRNGKey(2026), (4, 64), 0, config.vocab_size, dtype=jnp.int32
-    )
+    tokens = _fingerprint_tokens((4, 64), config.vocab_size)
     diag_by_mask = {}
     scores_by_mask = {}
     try:
@@ -1413,7 +1503,7 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
                   rngs=nnx.Rngs(params=0),
                   canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
               )
-              qwen3_canon.init_non_zero_mlp_weights(canon, seed=123)
+              _init_fingerprint_weights(canon, seed=123)
               prefill = qwen3_canon.score_sequence_prefill(
                   canon, tokens, use_canon_logsoftmax=True
               )
@@ -1474,9 +1564,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
         f'\nZero-drift masks ({flags} flags): {zero_masks or "none"}',
         flush=True,
     )
-    # Cross-process fingerprints (the tokens and weights are deterministic):
-    # the strict-flag run and the default-flag run of this test can be
-    # compared bit for bit through these.
+    # Cross-process fingerprints (host-generated tokens and weights): the
+    # strict-flag run and the default-flag run of this test can be compared
+    # bit for bit through these.
     print(
         '\n| HARD_ROUNDING | prefill sha256[:16] | fwd+bwd sha256[:16] |'
         ' grad norm |',
@@ -1933,7 +2023,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     2. With `VIRTUAL_TP_SHARDS=4`: the same three programs at TP=1, TP=2 and
        TP=4 produce bitwise identical logprobs (L4), and 1. holds at each TP.
 
-    Prints sha256 fingerprints of every table. TPU-only (`>= 4` devices).
+    Prints sha256 fingerprints of every table, next to the sha256 of its
+    host-generated inputs (`_init_fingerprint_weights`, `_fingerprint_tokens`;
+    stable across XLA / JAX versions). TPU-only (`>= 4` devices).
     """
     if jax.default_backend() != 'tpu' or len(jax.devices()) < 4:
       self.skipTest('TPU-only P2 acceptance.')
@@ -1941,17 +2033,12 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     prompt_len, max_new_tokens, cache_size = 224, 32, 256
     total = prompt_len + max_new_tokens
     config = qwen3_canon_benchmark.build_model_config(preset, tp_size=4)
-    tokens = jax.random.randint(
-        jax.random.PRNGKey(2026),
-        (4, prompt_len),
-        0,
-        config.vocab_size,
-        dtype=jnp.int32,
-    )
+    tokens = _fingerprint_tokens((4, prompt_len), config.vocab_size)
     state = None
+    input_shas = None
 
     def programs(tp_size: int):
-      nonlocal state
+      nonlocal state, input_shas
       with _tp_mesh(tp_size):
         canon = qwen3_canon.Qwen3Canon(
             config,
@@ -1959,8 +2046,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
             canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
         )
         if state is None:
-          qwen3_canon.init_non_zero_mlp_weights(canon, seed=123)
+          _init_fingerprint_weights(canon, seed=123)
           state = jax.device_get(nnx.state(canon))
+          input_shas = _input_digests(canon, tokens)
         else:
           nnx.update(canon, state)
         full, decode, prompt = qwen3_canon.forward_sample_with_logprobs(
@@ -2001,15 +2089,16 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
       test_utils.assert_bitwise_equal(r.b1[0], p[0])
       self.assertTrue(np.isfinite(r.grad_norm), msg=label)
       print(
-          f'| {label} | `{digest(r.decode)}` | `{digest(p)}` |'
-          f' `{digest(r.train)}` | `{r.grad_norm:.6e}` |',
+          f'| {label} | `{digest(r.tokens)}` | `{digest(r.decode)}` |'
+          f' `{digest(p)}` | `{digest(r.train)}` | `{r.grad_norm:.6e}` |',
           flush=True,
       )
 
     print(
         f'\n=== REAL TPU P2 ACCEPTANCE (V={config.vocab_size}, T={total},'
-        ' B=4) ===\n\n| Program set | decode sha | prefill sha | train sha |'
-        ' grad norm |\n| :--- | :---: | :---: | :---: | :---: |',
+        ' B=4) ===\n\n| Program set | sampled tokens sha | decode sha |'
+        ' prefill sha | train sha | grad norm |\n| :--- | :---: | :---: |'
+        ' :---: | :---: | :---: |',
         flush=True,
     )
     try:
@@ -2029,6 +2118,12 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
           check_within(f'TP={tp_size}, VIRTUAL_TP_SHARDS=4', virtual[tp_size])
     finally:
       jax.clear_caches()
+    self.assertIsNotNone(input_shas)
+    print(
+        '\nInputs (host-generated, `_init_fingerprint_weights`): params sha'
+        f' `{input_shas[0]}`, prompt tokens sha `{input_shas[1]}`',
+        flush=True,
+    )
     print('\n=== END P2 ACCEPTANCE ===\n', flush=True)
     # One shard per rank at TP=4 is the default program; at TP=1 the default
     # is 2 virtual shards, matching TP=2 with 1 shard per rank.
@@ -2137,8 +2232,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     (`use_fixed_lm_head`, `use_canon_logsoftmax`, `use_fixed_order_reduce`:
     3 baselines + 3 Leave-One-Out + 3 Add-One-In rows). Every table is
     printed as soon as it exists, followed by sha256 fingerprints of the
-    `canon_all_enabled` `B=16, T=256` prefill / fwd+bwd logprobs for
-    cross-process comparison (e.g. against a strict-flag re-run). Asserted:
+    `canon_all_enabled` `B=16, T=256` prefill / fwd+bwd logprobs on
+    host-generated inputs (`_init_fingerprint_weights`) for cross-process and
+    cross-toolchain comparison (e.g. against a strict-flag re-run). Asserted:
     every `canon_all_enabled` regime is `0.000e+00` / 100% at both row
     buckets and the suite's stock-parity / Zero-TIM invariants hold
     (`_assert_benchmark_suite_rows`); the Leave-One-Out / Add-One-In drifts
@@ -2220,21 +2316,17 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
           flush=True,
       )
       print(qwen3_canon_benchmark.format_markdown_report(rows), flush=True)
-      # Cross-process fingerprints (deterministic tokens and weights).
-      tokens = jax.random.randint(
-          jax.random.PRNGKey(2026),
-          (16, total_len),
-          0,
-          config.vocab_size,
-          dtype=jnp.int32,
-      )
+      # Cross-process fingerprints of host-generated (XLA-version-independent)
+      # tokens and weights.
+      tokens = _fingerprint_tokens((16, total_len), config.vocab_size)
       with _tp_mesh(tp_size):
         canon = qwen3_canon.Qwen3Canon(
             config,
             rngs=nnx.Rngs(params=0),
             canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
         )
-        qwen3_canon.init_non_zero_mlp_weights(canon, seed=123)
+        _init_fingerprint_weights(canon, seed=123)
+        params_sha, tokens_sha = _input_digests(canon, tokens)
         prefill = np.asarray(
             qwen3_canon.score_sequence_prefill(
                 canon, tokens, use_canon_logsoftmax=True
@@ -2256,6 +2348,8 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     print(
         f'\n| canon_all_enabled, B=16, T={total_len} | sha256[:16] |\n'
         '| :--- | :---: |\n'
+        f'| input params (host-generated) | `{params_sha}` |\n'
+        f'| input tokens (host-generated) | `{tokens_sha}` |\n'
         f'| prefill logprobs | `{digests[0]}` |\n'
         f'| fwd+bwd logprobs | `{digests[1]}` |\n'
         f'| fwd+bwd grad norm | `{norm:.6e}` |',
@@ -3673,6 +3767,67 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, 'Unrecognized LM head endpoint'):
         fn(typing.cast(typing.Any, 'tied_embedding'), vocab_local)
 
+  # `zzzz`: sorts last, so absltest's round-robin shard assignment of the
+  # existing cases (see the BUILD shard comments) does not move.
+  def test_zzzz_fingerprint_inputs_are_host_exact_and_deterministic(self):
+    """The fingerprint tests' inputs do not depend on XLA-compiled arithmetic."""
+    cfg = _make_test_config(use_tied_embedding=False, tp_size=4)
+    tokens = _fingerprint_tokens((2, 9), cfg.vocab_size)
+    np.testing.assert_array_equal(
+        np.asarray(tokens),
+        np.random.RandomState(2026).randint(0, cfg.vocab_size, size=(2, 9)),
+    )
+
+    def build():
+      with _tp_mesh(4):
+        canon = qwen3_canon.Qwen3Canon(
+            cfg,
+            rngs=nnx.Rngs(params=0),
+            canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
+        )
+        _init_fingerprint_weights(canon, seed=123)
+      return canon
+
+    first, second = build(), build()
+    self.assertEqual(
+        _input_digests(first, tokens), _input_digests(second, tokens)
+    )
+    # Every matrix is host-exact (`k * 2**e`, |k| <= L, each value exact in
+    # bf16), keeps the sharding of `init_non_zero_mlp_weights`, and has a
+    # fan-in scale within 2x of it; 1-D gammas are left as initialized.
+    with _tp_mesh(4):
+      reference = qwen3_canon.Qwen3Canon(
+          cfg,
+          rngs=nnx.Rngs(params=0),
+          canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
+      )
+      qwen3_canon.init_non_zero_mlp_weights(reference, seed=123)
+    got = jax.tree_util.tree_leaves_with_path(nnx.state(first, nnx.Param))
+    want = jax.tree_util.tree_leaves(nnx.state(reference, nnx.Param))
+    self.assertLen(got, len(want))
+    matrices = 0
+    for (path, x), ref in zip(got, want):
+      name = jax.tree_util.keystr(path)
+      with self.subTest(name):
+        self.assertEqual(x.dtype, ref.dtype)
+        self.assertEqual(x.shape, ref.shape)
+        self.assertEqual(x.sharding, ref.sharding)
+        values = np.asarray(jax.device_get(x), np.float32)
+        if x.ndim < 2:
+          test_utils.assert_bitwise_equal(
+              jax.device_get(x), jax.device_get(ref)
+          )
+          continue
+        matrices += 1
+        step = float(np.min(np.abs(values[values != 0])))
+        k = values / step
+        np.testing.assert_array_equal(k, np.round(k))
+        self.assertLessEqual(float(np.max(np.abs(k))), _FINGERPRINT_LEVELS)
+        self.assertEqual(math.log2(step), round(math.log2(step)))
+        ref_std = float(np.std(np.asarray(jax.device_get(ref), np.float32)))
+        self.assertGreater(ref_std, 0.0)
+        self.assertBetween(float(np.std(values)) / ref_std, 0.45, 1.1)
+    self.assertGreater(matrices, 0)
 
 def _param_grads(model, tokens: jax.Array, *, use_canon_logsoftmax: bool):
   """Returns `d(-mean token logprob) / d params` for a cacheless prefill."""
