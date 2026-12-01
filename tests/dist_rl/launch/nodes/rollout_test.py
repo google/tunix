@@ -39,7 +39,7 @@ from tunix.models import automodel
 from tunix.rl.agentic.parser.chat_template_parser import parser
 from tunix.utils import maxtext_utils
 
-# A MaxText rollout gets real weights only from a MaxText trainer over Raiden.
+# MaxText rollout paired with a MaxText trainer over Raiden.
 _MAXTEXT_ROLLOUT_ARGV = (
     "model_config.model_source=maxtext",
     "model_config.model_name=qwen3-30b-a3b",
@@ -89,6 +89,21 @@ def _inprocess_vllm_rollout_config(*argv: str):
   """Returns the RolloutConfig built for the `inprocess_vllm` worker."""
   hp = _hp(*argv)
   return rollout._rollout_config(hp, mock.Mock(), sampler_type="inprocess_vllm")
+
+
+@contextlib.contextmanager
+def _patch_scanned_checkpoint_loader():
+  """Stubs `maxtext.integration.vllm.scanned_checkpoint_loader` in `sys.modules`."""
+  loader = mock.MagicMock()
+  vllm_pkg = mock.MagicMock(scanned_checkpoint_loader=loader)
+  with mock.patch.dict(
+      "sys.modules",
+      {
+          "maxtext.integration.vllm": vllm_pkg,
+          "maxtext.src.maxtext.integration.vllm": vllm_pkg,
+      },
+  ):
+    yield loader
 
 
 def _rollout_config(*argv: str):
@@ -621,6 +636,76 @@ class CreateRolloutWorkerTest(absltest.TestCase):
       )
     worker_kwargs = self._worker_kwargs()
     self.assertIs(worker_kwargs["sampler"], sampler_cls.return_value)
+    sampler_cls.return_value.initialize.assert_not_called()
+
+  def test_inprocess_vllm_loads_scanned_checkpoint_before_serving(self):
+    for case_name, extra_argv, expected_extra in (
+        ("no_override", (), {}),
+        (
+            "with_maxtext_override",
+            (
+                "vllm_config.engine_kwargs={'additional_config':"
+                " {'maxtext_config': {'fp8_moe': True}}}",
+            ),
+            {"fp8_moe": True},
+        ),
+    ):
+      with self.subTest(case_name):
+        self.mock_worker_cls.reset_mock()
+        hp = _hp(
+            *_MAXTEXT_ROLLOUT_ARGV,
+            "weight_sync_config.mode=none",
+            "rollout_model_config.scanned_checkpoint_path=/ckpt/scanned/0",
+            *extra_argv,
+        )
+        calls = mock.Mock()
+        with (
+            mock.patch.object(
+                rollout, "_import_vllm_sampler", return_value=mock.Mock()
+            ),
+            mock.patch.object(node_utils, "create_mesh") as create_mesh,
+            mock.patch.object(
+                inprocess_vllm_sampler, "InprocessVllmSampler", autospec=True
+            ) as sampler_cls,
+            _patch_scanned_checkpoint_loader() as loader,
+        ):
+          sampler = sampler_cls.return_value
+
+          def mutate_additional_config(sampler_cls=sampler_cls) -> None:
+            cfg = sampler_cls.call_args.kwargs["config"]
+            cfg.rollout_vllm_additional_config["maxtext_config"][
+                "padded_base_moe_mlp_dim"
+            ] = 2048
+
+          sampler.initialize.side_effect = mutate_additional_config
+          calls.attach_mock(loader.resolve_scanned_checkpoint, "resolve")
+          calls.attach_mock(create_mesh, "create_mesh")
+          calls.attach_mock(sampler.initialize, "initialize")
+          calls.attach_mock(loader.load_scanned_checkpoint, "load")
+          rollout._create_rollout_worker(hp, "rollout-0", self.tokenizer)
+        self.assertIs(self._worker_kwargs()["sampler"], sampler)
+        # The file-only resolve runs before the mesh and engine are built; the
+        # load then replaces the engine's random weights before serving.
+        self.assertEqual(
+            [call_name for call_name, _, _ in calls.mock_calls],
+            ["resolve", "create_mesh", "initialize", "load"],
+        )
+        loader.resolve_scanned_checkpoint.assert_called_once_with(
+            "/ckpt/scanned/0"
+        )
+        loader.load_scanned_checkpoint.assert_called_once()
+        path, target, maxtext_config = (
+            loader.load_scanned_checkpoint.call_args.args
+        )
+        self.assertEqual(path, "/ckpt/scanned/0")
+        self.assertIs(target, sampler)
+        # `MaxTextForCausalLM` in-place padding during `initialize()` does not
+        # leak into the snapshot, including without an override (where
+        # `merge_additional_config` aliases the base `maxtext_config` dict).
+        self.assertEqual(maxtext_config["model_name"], "qwen3-30b-a3b")
+        for key, value in expected_extra.items():
+          self.assertIs(maxtext_config[key], value)
+        self.assertNotIn("padded_base_moe_mlp_dim", maxtext_config)
 
 
 class SamplerTest(absltest.TestCase):

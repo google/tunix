@@ -31,7 +31,7 @@ from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.launch.common import resolve_config
 
 
-class ResolveConfigTest(absltest.TestCase):
+class ResolveConfigTest(parameterized.TestCase):
 
   def test_rejects_program_name_or_base_yaml(self):
     for argv in (
@@ -652,7 +652,8 @@ weight_sync_config:
         "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
     ]
     for rollout_engine in ("inprocess_vllm", "vllm"):
-      # vLLM's `MaxTextForCausalLM` never loads the checkpoint itself.
+      # Without a checkpoint path, `MaxTextForCausalLM` starts from random
+      # weights.
       for mode in ("none", "in_memory"):
         with self.subTest(rollout_engine=rollout_engine, mode=mode):
           with self.assertRaisesRegex(
@@ -674,6 +675,211 @@ weight_sync_config:
         self.assertEqual(
             hp.config["rollout_model_config"]["model_source"], "maxtext"
         )
+
+  _MAXTEXT_NONE = (
+      "model_config.model_source=maxtext",
+      "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+      "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+      "weight_sync_config.mode=none",
+  )
+  _UNSCANNED_CKPT = (
+      "vllm_config.engine_kwargs={'additional_config': {'maxtext_config':"
+      " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+  )
+  _UNSCANNED_NULL = (
+      "vllm_config.engine_kwargs={'additional_config': {'maxtext_config':"
+      " {'load_parameters_path': null}}}"
+  )
+  _SCANNED_CKPT = "rollout_model_config.scanned_checkpoint_path=/ckpt/scanned/0"
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unscanned",
+          overrides=(*_MAXTEXT_NONE, _UNSCANNED_CKPT),
+          expected_random_init=False,
+      ),
+      dict(
+          testcase_name="scanned_role_only",
+          overrides=(
+              "rollout_model_config.model_source=maxtext",
+              "rollout_model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+              "weight_sync_config.mode=none",
+              _SCANNED_CKPT,
+          ),
+          expected_scanned="/ckpt/scanned/0",
+          expected_random_init=True,
+      ),
+      dict(
+          testcase_name="scanned_with_null_load_parameters_path",
+          overrides=(*_MAXTEXT_NONE, _SCANNED_CKPT, _UNSCANNED_NULL),
+          expected_scanned="/ckpt/scanned/0",
+          expected_random_init=True,
+      ),
+      dict(
+          testcase_name="scanned_with_explicit_random_init",
+          overrides=(
+              *_MAXTEXT_NONE,
+              _SCANNED_CKPT,
+              "vllm_config.init_with_random_weights=true",
+          ),
+          expected_scanned="/ckpt/scanned/0",
+          expected_random_init=True,
+      ),
+      dict(
+          testcase_name="null_scanned_checkpoint_path",
+          overrides=("rollout_model_config.scanned_checkpoint_path=null",),
+          expected_scanned="",
+      ),
+  )
+  def test_maxtext_rollout_checkpoint_accepts(
+      self,
+      overrides: tuple[str, ...],
+      expected_scanned: str | None = None,
+      expected_random_init: bool | None = None,
+  ):
+    hp = resolve_config.initialize(list(overrides))
+    if expected_scanned is not None:
+      self.assertEqual(
+          resolve_config.rollout_scanned_checkpoint_path(hp), expected_scanned
+      )
+    if expected_random_init is not None:
+      self.assertIs(
+          resolve_config.rollout_init_with_random_weights(hp),
+          expected_random_init,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unscanned_with_raiden",
+          overrides=(
+              *_MAXTEXT_NONE,
+              "weight_sync_config.mode=raiden",
+              _UNSCANNED_CKPT,
+          ),
+          exc_type=ValueError,
+          error="load_parameters_path has no effect",
+      ),
+      dict(
+          testcase_name="unscanned_with_non_none_mode",
+          overrides=(
+              *_MAXTEXT_NONE,
+              "weight_sync_config.mode=in_memory",
+              _UNSCANNED_CKPT,
+          ),
+          exc_type=ValueError,
+          error="needs weight_sync_config.mode=raiden",
+      ),
+      dict(
+          testcase_name="unscanned_null_is_unset",
+          overrides=(*_MAXTEXT_NONE, _UNSCANNED_NULL),
+          exc_type=ValueError,
+          error="needs weight_sync_config.mode=raiden",
+      ),
+      dict(
+          testcase_name="non_string_checkpoint_path",
+          overrides=(
+              *_MAXTEXT_NONE,
+              "rollout_model_config.scanned_checkpoint_path=false",
+          ),
+          exc_type=TypeError,
+          error="scanned_checkpoint_path must be a str or null",
+      ),
+      dict(
+          testcase_name="scanned_with_raiden",
+          overrides=(
+              *_MAXTEXT_NONE,
+              _SCANNED_CKPT,
+              "weight_sync_config.mode=raiden",
+          ),
+          exc_type=ValueError,
+          error=(
+              "rollout_model_config.scanned_checkpoint_path: .*"
+              "weight_sync_config.mode=raiden replaces the loaded weights"
+          ),
+      ),
+      dict(
+          testcase_name="scanned_with_non_none_mode",
+          overrides=(
+              *_MAXTEXT_NONE,
+              _SCANNED_CKPT,
+              "weight_sync_config.mode=in_memory",
+          ),
+          exc_type=ValueError,
+          error=(
+              "rollout_model_config.scanned_checkpoint_path: .*"
+              "needs weight_sync_config.mode: none, got 'in_memory'"
+          ),
+      ),
+      dict(
+          testcase_name="scanned_with_in_flight_weight_updates",
+          overrides=(
+              *_MAXTEXT_NONE,
+              _SCANNED_CKPT,
+              "weight_sync_config.in_flight_weight_updates=true",
+          ),
+          exc_type=ValueError,
+          error=(
+              "rollout_model_config.scanned_checkpoint_path: .*"
+              "in_flight_weight_updates must be false"
+          ),
+      ),
+      dict(
+          testcase_name="scanned_with_non_maxtext_source",
+          overrides=(
+              *_MAXTEXT_NONE,
+              _SCANNED_CKPT,
+              "rollout_model_config.model_source=huggingface",
+          ),
+          exc_type=ValueError,
+          error=(
+              "rollout_model_config.scanned_checkpoint_path: .*"
+              "needs rollout_model_config.model_source: maxtext"
+          ),
+      ),
+      dict(
+          testcase_name="scanned_with_non_inprocess_vllm_engine",
+          overrides=(
+              *_MAXTEXT_NONE,
+              _SCANNED_CKPT,
+              "rollout_engine=vllm",
+          ),
+          exc_type=ValueError,
+          error=(
+              "rollout_model_config.scanned_checkpoint_path: .*"
+              "needs rollout_engine: inprocess_vllm"
+          ),
+      ),
+      dict(
+          testcase_name="scanned_without_random_init",
+          overrides=(
+              *_MAXTEXT_NONE,
+              _SCANNED_CKPT,
+              "vllm_config.init_with_random_weights=false",
+          ),
+          exc_type=ValueError,
+          error=(
+              "rollout_model_config.scanned_checkpoint_path: .*"
+              "init_with_random_weights must be true or null"
+          ),
+      ),
+      dict(
+          testcase_name="scanned_and_unscanned_both_set",
+          overrides=(*_MAXTEXT_NONE, _SCANNED_CKPT, _UNSCANNED_CKPT),
+          exc_type=ValueError,
+          error=(
+              "rollout_model_config.scanned_checkpoint_path: .*"
+              "set either it or maxtext_config.load_parameters_path"
+          ),
+      ),
+  )
+  def test_maxtext_rollout_checkpoint_rejects(
+      self,
+      overrides: tuple[str, ...],
+      exc_type: type[Exception],
+      error: str,
+  ):
+    with self.assertRaisesRegex(exc_type, error):
+      resolve_config.initialize(list(overrides))
 
   def test_k8s_target_resolves_reference_worker(self):
     # `k8s.sh` rejects the reference worker only for the commands that start
@@ -2567,6 +2773,7 @@ class LauncherSettingsTest(absltest.TestCase):
             "implicit-dirs,metadata-cache:negative-ttl-secs:0"
         ),
         "export K8S_ENABLE_PATHWAYS_PERSISTENCE=false",
+        "export K8S_ROLLOUT_ENABLE_PATHWAYS_PERSISTENCE=false",
         "export K8S_PATHWAYS_PROXY_MEMORY=16G",
         "export K8S_PATHWAYS_PROXY_MEMORY_LIMIT=190G",
         "export K8S_PATHWAYS_RM_MEMORY=4G",
@@ -2607,6 +2814,7 @@ class LauncherSettingsTest(absltest.TestCase):
             "only-dir=a"
         ),
         "cluster_config.pathways.trainer.persistence=true",
+        "cluster_config.pathways.rollout.persistence=true",
         "cluster_config.pathways.rm_memory.limit=''",
         "cluster_config.pathways.server_memory.limit=120G",
     )
@@ -2628,6 +2836,7 @@ class LauncherSettingsTest(absltest.TestCase):
         "export K8S_PATHWAYS_CKPT_GCSFUSE_MOUNT_PATH=/mnt/ckpt",
         "export K8S_PATHWAYS_CKPT_GCSFUSE_MOUNT_OPTIONS=only-dir=a",
         "export K8S_ENABLE_PATHWAYS_PERSISTENCE=true",
+        "export K8S_ROLLOUT_ENABLE_PATHWAYS_PERSISTENCE=true",
         "export K8S_PATHWAYS_RM_MEMORY_LIMIT=''",
         "export K8S_PATHWAYS_SERVER_MEMORY_LIMIT=120G",
     ):
@@ -2667,6 +2876,11 @@ class LauncherSettingsTest(absltest.TestCase):
             "cluster_config.pathways.trainer.persistence=1",
             TypeError,
             "pathways.trainer.persistence must be a bool",
+        ),
+        (
+            "cluster_config.pathways.rollout.persistence=1",
+            TypeError,
+            "pathways.rollout.persistence must be a bool",
         ),
         (
             "cluster_config.pathways.sidecar.shm=1",
