@@ -1645,17 +1645,12 @@ def rollout_init_with_random_weights(hp: cli_config.HyperParameters) -> bool:
 
 
 def _optional_checkpoint_path(value: object, field_name: str) -> str:
-  """Returns stripped checkpoint path `value`, or "" when unset ("" or None)."""
+  """Returns checkpoint path `value`, or "" when unset ("" or None)."""
   if value is None:
     return ""
   if not isinstance(value, str):
     raise TypeError(f"{field_name} must be a str or null, got {value!r}.")
-  stripped = value.strip()
-  if value and not stripped:
-    raise ValueError(
-        f"{field_name} must not be whitespace-only, got {value!r}."
-    )
-  return stripped
+  return value
 
 
 def rollout_scanned_checkpoint_path(hp: cli_config.HyperParameters) -> str:

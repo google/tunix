@@ -616,24 +616,12 @@ def _run_rollout(
     )
   maxtext_vllm = types.ModuleType("maxtext.integration.vllm")
   setattr(maxtext_vllm, "scanned_checkpoint_loader", scanned_loader)
-  maxtext_integration = types.ModuleType("maxtext.integration")
-  setattr(maxtext_integration, "vllm", maxtext_vllm)
-  maxtext_pkg = types.ModuleType("maxtext")
-  setattr(maxtext_pkg, "integration", maxtext_integration)
   recorder.stack.enter_context(
       mock.patch.dict(
           sys.modules,
           {
-              "maxtext": maxtext_pkg,
-              "maxtext.integration": maxtext_integration,
               "maxtext.integration.vllm": maxtext_vllm,
-              "maxtext.integration.vllm.scanned_checkpoint_loader": (
-                  scanned_loader
-              ),
               "maxtext.src.maxtext.integration.vllm": maxtext_vllm,
-              "maxtext.src.maxtext.integration.vllm.scanned_checkpoint_loader": (
-                  scanned_loader
-              ),
           },
       )
   )

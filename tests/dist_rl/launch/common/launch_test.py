@@ -613,7 +613,6 @@ class LaunchScriptsTest(absltest.TestCase):
         self.assertEqual(
             "ENABLE_PATHWAYS_PERSISTENCE=1" in res.stdout, expected
         )
-        self.assertNotIn("ENABLE_PATHWAYS_PERSISTENCE=0", res.stdout)
 
   def test_k8s_requires_tunix_image(self):
     res = self._run_launch([

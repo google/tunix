@@ -722,27 +722,17 @@ def _create_inprocess_vllm_sampler(
   if scanned_ckpt:
     # Snapshot before `initialize()`: `MaxTextForCausalLM` mutates
     # `additional_config["maxtext_config"]` in place with rollout padding.
-    additional = copy.deepcopy(
-        generate_utils.merge_additional_config(
-            config.rollout_vllm_additional_config,
-            config.rollout_vllm_kwargs.get("additional_config"),
-        )
+    additional = generate_utils.merge_additional_config(
+        config.rollout_vllm_additional_config,
+        config.rollout_vllm_kwargs.get("additional_config"),
     )
-    if not additional or not isinstance(
-        additional.get("maxtext_config"), Mapping
-    ):
-      raise ValueError(
-          "rollout_model_config.scanned_checkpoint_path needs a vLLM"
-          " additional_config.maxtext_config describing the checkpoint's"
-          " MaxText model (from rollout_model_config.kwargs.maxtext_model_name,"
-          " overridable via"
-          " vllm_config.engine_kwargs.additional_config.maxtext_config)."
-      )
+    assert additional is not None
+    maxtext_config = copy.deepcopy(additional["maxtext_config"])
     # Build the engine on random weights now and load the checkpoint over them,
     # so the worker registers only once it serves the real weights.
     sampler.initialize()
     scanned_checkpoint_loader.load_scanned_checkpoint(
-        scanned_ckpt, sampler, additional["maxtext_config"]
+        scanned_ckpt, sampler, maxtext_config
     )
   return sampler
 
