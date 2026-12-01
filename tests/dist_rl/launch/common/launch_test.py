@@ -1647,5 +1647,77 @@ class LaunchScriptsTest(absltest.TestCase):
     ):
       self.assertIsNone(pathways_tpu_env[tpu_key], msg=tpu_key)
 
+  def test_k8s_tpu_orchestrator_and_torch_tpu_ray_rollout_dry_run(self):
+    res = self._run_launch([
+        "start",
+        "--dry-run",
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=test-image",
+        "cluster_config.run_id=run_v7x_orch_test",
+        "agentic_grpo_config.beta=0.0",
+        "execution_targets.trainer=jax:tpu",
+        "execution_targets.rollout=torch:tpu",
+        "weight_sync_config.mode=fs",
+        "cluster_config.k8s.use_dynamic_slicing=true",
+        "cluster_config.k8s.head_nodepool=cpu-highmem-np",
+        "cluster_config.k8s.tpu_reservation=v7x-res-1",
+        "cluster_config.k8s.fail_fast=true",
+        "cluster_config.k8s.teardown_gang_on_exit=true",
+        (
+            "cluster_config.k8s.orchestrator.jobset_yaml="
+            "jobset.tpu.orchestrator.yaml"
+        ),
+        "cluster_config.k8s.orchestrator.tpu_slice=tpu7x:2x2x1",
+        "cluster_config.k8s.trainer.jobset_yaml=jobset.pathways.yaml",
+        "cluster_config.k8s.trainer.tpu_slice=tpu7x:4x8x16",
+        "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+        "cluster_config.k8s.rollout.tpu_slice=tpu7x:4x4x2",
+    ])
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    jobsets = _dry_run_jobsets(res.stdout)
+    self.assertCountEqual(
+        jobsets, ["testuser-orch", "testuser-train", "testuser-roll"]
+    )
+
+    # Verify k8s.sh wires TPU orchestrator placement, reservation, dynamic
+    # slicing, and gang teardown (without fail-fast guard).
+    orch_pod_tpl = jobsets["testuser-orch"]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]
+    self.assertEqual(
+        orch_pod_tpl["metadata"]["annotations"][
+            "cloud.google.com/gke-tpu-slice-topology"
+        ],
+        "2x2x1",
+    )
+    orch_pod = orch_pod_tpl["spec"]
+    self.assertEqual(
+        orch_pod["nodeSelector"],
+        {
+            "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+            "cloud.google.com/reservation-name": "v7x-res-1",
+        },
+    )
+    (orch_container,) = orch_pod["containers"]
+    orch_env = {
+        e["name"]: e["value"] for e in orch_container["env"] if "value" in e
+    }
+    self.assertEqual(orch_env["JAX_PLATFORMS"], "cpu")
+    self.assertIn(
+        '-l "scheduling.x-k8s.io/gang-id=run_v7x_orch_test"',
+        orch_container["command"][2],
+    )
+    self.assertNotIn("forcing exit code 1", orch_container["command"][2])
+
+    # Verify k8s.sh passes `--ray_torch_tpu` for torch:tpu Ray rollouts.
+    roll_cmd = jobsets["testuser-roll"]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]["spec"]["containers"][0]["command"][2]
+    self.assertIn("unset TPU_VISIBLE_CHIPS", roll_cmd)
+    self.assertIn('--resources=\'{"TPU": 8}\'', roll_cmd)
+    self.assertIn('--labels="ray.io/tpu-worker-id=${POD_INDEX}"', roll_cmd)
+    self.assertIn('grep -E -q "/64(\\.0)? TPU"', roll_cmd)
+
+
 if __name__ == "__main__":
   absltest.main()

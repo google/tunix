@@ -202,8 +202,22 @@ start_orchestrator() {
 
   local startup_cmd="${env_prefix}python -m tunix.dist_rl.distributed.runtime.main --discovery_id=${K8S_ORCHESTRATOR_ID} --discovery_port=${ORCHESTRATOR_PORT} --process_main=${ORCHESTRATOR_MAIN} ${CONTAINER_ARGS_STR}"
 
+  local placement_args=()
+  if [[ "${K8S_ORCHESTRATOR_JOBSET_YAML}" == "jobset.cpu.yaml" ]]; then
+    placement_args=(
+      --cpu_machine="${K8S_CPU_MACHINE}"
+      ${K8S_CPU_NODEPOOL:+--cpu_nodepool="${K8S_CPU_NODEPOOL}"}
+    )
+  else
+    placement_args=(
+      --tpu_slice="${K8S_ORCHESTRATOR_TPU_SLICE}"
+      $(bool_flag "${K8S_USE_DYNAMIC_SLICING}" --use_dynamic_slicing)
+      --tpu_reservation="${K8S_TPU_RESERVATION}"
+    )
+  fi
+
   run_yaml_gen \
-    "${YAML_DIR}/jobset.cpu.yaml" \
+    "${YAML_DIR}/${K8S_ORCHESTRATOR_JOBSET_YAML}" \
     --jobset_name="${K8S_ORCHESTRATOR_ID}" \
     --namespace="${K8S_NAMESPACE}" \
     --queue_name="${K8S_KUEUE_QUEUE_NAME}" \
@@ -213,8 +227,7 @@ start_orchestrator() {
     ${K8S_TERMINATION_GRACE_SECONDS:+--termination_grace_seconds="${K8S_TERMINATION_GRACE_SECONDS}"} \
     $(bool_flag "${K8S_TEARDOWN_GANG_ON_EXIT}" "--gang_id=${RUN_ID}") \
     $(bool_flag "${K8S_TEARDOWN_GANG_ON_EXIT}" --teardown_gang_on_exit) \
-    --cpu_machine="${K8S_CPU_MACHINE}" \
-    ${K8S_CPU_NODEPOOL:+--cpu_nodepool="${K8S_CPU_NODEPOOL}"} \
+    "${placement_args[@]}" \
     ${K8S_CPU_MEMORY:+--cpu_memory="${K8S_CPU_MEMORY}"} \
     ${K8S_CPU_MEMORY_LIMIT:+--cpu_memory_limit="${K8S_CPU_MEMORY_LIMIT}"} \
     --worker_container_image="${K8S_TUNIX_IMAGE}" \
@@ -389,6 +402,11 @@ render_rollout_yaml() {
   env_prefix="${env_prefix# }"
   local startup_cmd="${env_prefix} python -m tunix.dist_rl.distributed.runtime.main --discovery_addrs=${K8S_ORCHESTRATOR_ID}:${ORCHESTRATOR_PORT} --process_executor=tunix.dist_rl.distributed.runtime.executor.K8sExecutor --process_main=${ROLLOUT_MAIN} ${CONTAINER_ARGS_STR}"
 
+  local ray_torch_args=()
+  if [[ "${ROLLOUT_FRAMEWORK}" == "torch" && "${K8S_ROLLOUT_JOBSET_YAML}" == "jobset.mcjax.ray.yaml" ]]; then
+    ray_torch_args=(--ray_torch_tpu)
+  fi
+
   run_yaml_gen \
     "${YAML_DIR}/${K8S_ROLLOUT_JOBSET_YAML}" \
     --jobset_name="${target_id}" \
@@ -418,6 +436,7 @@ render_rollout_yaml() {
     --pathways_worker_memory_limit="${K8S_PATHWAYS_SERVER_MEMORY_LIMIT}" \
     --pathways_gcs_scratch_location="${K8S_GCS_SCRATCH_LOCATION}" \
     "${TPU_JOBSET_GEN_ARGS[@]}" \
+    "${ray_torch_args[@]}" \
     --worker_container_image="${K8S_TUNIX_IMAGE}" \
     --worker_container_port="${ROLLOUT_PORT}" \
     --ray_head_pre_init_command="${ray_head_pre_init_cmd}" \

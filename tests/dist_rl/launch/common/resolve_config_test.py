@@ -2214,6 +2214,66 @@ weight_sync_config:
         with self.assertRaisesRegex(exc_type, pattern):
           resolve_config.initialize(overrides)
 
+  def test_maxtext_pairing_with_torch_tpu_rollout(self):
+    # `torch:tpu` rollout cannot load MaxTextForCausalLM.
+    with self.assertRaisesRegex(
+        ValueError,
+        "execution_targets.rollout='torch:tpu' cannot use"
+        " rollout_model_config.model_source='maxtext'",
+    ):
+      resolve_config.initialize([
+          "execution_targets.trainer=jax:tpu",
+          "execution_targets.rollout=torch:tpu",
+          "rollout_model_config.model_source=maxtext",
+          "rollout_model_config.kwargs.maxtext_model_name=qwen3.8-2.4t-a95b",
+          "weight_sync_config.mode=none",
+      ])
+
+    base_pairing = [
+        "execution_targets.trainer=jax:tpu",
+        "execution_targets.rollout=torch:tpu",
+        "actor_model_config.model_source=maxtext",
+        "actor_model_config.model_path=gs://bucket/ckpt/0/items",
+        "actor_model_config.kwargs.maxtext_model_name=qwen3.8-2.4t-a95b",
+        "rollout_model_config.model_source=huggingface",
+    ]
+    # MaxText actor + HF torch:tpu rollout passes with converter on or sync off.
+    for mode, use_converter in (("fs", "true"), ("none", "false")):
+      with self.subTest(mode=mode, use_converter=use_converter):
+        hp = resolve_config.initialize([
+            *base_pairing,
+            f"weight_sync_config.mode={mode}",
+            f"weight_sync_config.use_weight_converter={use_converter}",
+        ])
+        self.assertEqual(
+            hp.config_mapping("actor_model_config")["model_source"], "maxtext"
+        )
+        self.assertEqual(
+            hp.config_mapping("rollout_model_config")["model_source"],
+            "huggingface",
+        )
+
+    # Active weight sync from MaxText actor to torch:tpu rollout requires
+    # `use_weight_converter=true`.
+    with self.assertRaisesRegex(
+        ValueError,
+        "requires weight_sync_config.use_weight_converter=true",
+    ):
+      resolve_config.initialize([
+          *base_pairing,
+          "weight_sync_config.mode=fs",
+          "weight_sync_config.use_weight_converter=false",
+      ])
+    with self.assertRaisesRegex(
+        TypeError,
+        r"weight_sync_config\.use_weight_converter must be a bool",
+    ):
+      resolve_config.initialize([
+          *base_pairing,
+          "weight_sync_config.mode=fs",
+          "weight_sync_config.use_weight_converter=disabled",
+      ])
+
 
 def _has_key(config: object, dotted_key: str) -> bool:
   """Returns whether the nested mapping `config` has `dotted_key`."""
@@ -2739,6 +2799,129 @@ class TaskConfigTest(absltest.TestCase):
             resolve_config.initialize(list(_TASK_OVERRIDES))
         ),
     )
+
+
+class K8sOrchestratorPlacementTest(parameterized.TestCase):
+
+  def test_defaults_and_tpu_orchestrator_exports(self):
+    k8s = ["cluster_config.target=k8s", "agentic_grpo_config.beta=0.0"]
+    hp_default = resolve_config.initialize(k8s)
+    orch_default = hp_default.config_mapping("cluster_config")["k8s"][
+        "orchestrator"
+    ]
+    self.assertEqual(orch_default["jobset_yaml"], "jobset.cpu.yaml")
+    self.assertEqual(orch_default["tpu_slice"], "")
+    default_exports = resolve_config.render_bash_exports(hp_default)
+    self.assertIn(
+        "export K8S_ORCHESTRATOR_JOBSET_YAML=jobset.cpu.yaml\n",
+        default_exports,
+    )
+    self.assertIn("export K8S_ORCHESTRATOR_TPU_SLICE=''\n", default_exports)
+
+    hp_tpu = resolve_config.initialize([
+        *k8s,
+        "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+        (
+            "cluster_config.k8s.orchestrator.jobset_yaml="
+            "jobset.tpu.orchestrator.yaml"
+        ),
+        "cluster_config.k8s.orchestrator.tpu_slice=tpu7x:2x2x1",
+        "cluster_config.k8s.use_dynamic_slicing=true",
+        "cluster_config.k8s.teardown_gang_on_exit=true",
+        "cluster_config.k8s.tpu_reservation=my-v7x-res",
+    ])
+    tpu_exports = resolve_config.render_bash_exports(hp_tpu)
+    self.assertIn(
+        "export K8S_ORCHESTRATOR_JOBSET_YAML=jobset.tpu.orchestrator.yaml\n",
+        tpu_exports,
+    )
+    self.assertIn(
+        "export K8S_ORCHESTRATOR_TPU_SLICE=tpu7x:2x2x1\n",
+        tpu_exports,
+    )
+
+  @parameterized.named_parameters(
+      (
+          "invalid_template",
+          ["cluster_config.k8s.orchestrator.jobset_yaml=jobset.tpu.yaml"],
+          ValueError,
+          r"cluster_config\.k8s\.orchestrator\.jobset_yaml must be one of",
+      ),
+      (
+          "slice_with_cpu_template",
+          ["cluster_config.k8s.orchestrator.tpu_slice=tpu7x:2x2x1"],
+          ValueError,
+          r"orchestrator\.tpu_slice requires .*jobset\.tpu\.orchestrator\.yaml",
+      ),
+      (
+          "missing_slice_with_tpu_template",
+          [
+              "cluster_config.k8s.orchestrator.jobset_yaml="
+              "jobset.tpu.orchestrator.yaml"
+          ],
+          ValueError,
+          (
+              r"orchestrator\.tpu_slice='' is invalid: requires a single-host"
+              r" 4-chip TPU slice"
+          ),
+      ),
+      (
+          "invalid_slice_propagates",
+          [
+              (
+                  "cluster_config.k8s.orchestrator.jobset_yaml="
+                  "jobset.tpu.orchestrator.yaml"
+              ),
+              "cluster_config.k8s.orchestrator.tpu_slice=tpu7x:2x2x2",
+          ],
+          ValueError,
+          r"orchestrator\.tpu_slice='tpu7x:2x2x2' is invalid",
+      ),
+      (
+          "cpu_nodepool_with_tpu_template",
+          [
+              (
+                  "cluster_config.k8s.orchestrator.jobset_yaml="
+                  "jobset.tpu.orchestrator.yaml"
+              ),
+              "cluster_config.k8s.orchestrator.tpu_slice=tpu7x:2x2x1",
+              "cluster_config.k8s.cpu_nodepool=cpu-np",
+          ],
+          ValueError,
+          r"cluster_config\.k8s\.cpu_nodepool only applies when",
+      ),
+      (
+          "non_str_tpu_slice",
+          ["cluster_config.k8s.orchestrator.tpu_slice=123"],
+          TypeError,
+          r"cluster_config\.k8s\.orchestrator\.tpu_slice must be a str",
+      ),
+      (
+          "torch_tpu_default_rollout_template",
+          ["execution_targets.rollout=torch:tpu", "weight_sync_config.mode=fs"],
+          ValueError,
+          r"execution_targets\.rollout='torch:tpu'.*jobset\.mcjax\.ray\.yaml",
+      ),
+      (
+          "torch_tpu_jax_rollout_template",
+          [
+              "execution_targets.rollout=torch:tpu",
+              "weight_sync_config.mode=fs",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.tpu.yaml",
+          ],
+          ValueError,
+          r"execution_targets\.rollout='torch:tpu'.*jobset\.mcjax\.ray\.yaml",
+      ),
+  )
+  def test_invalid_orchestrator_placement_fails_loud(
+      self, extra_overrides, exc_type, pattern
+  ):
+    with self.assertRaisesRegex(exc_type, pattern):
+      resolve_config.initialize([
+          "cluster_config.target=k8s",
+          "agentic_grpo_config.beta=0.0",
+          *extra_overrides,
+      ])
 
 
 if __name__ == "__main__":

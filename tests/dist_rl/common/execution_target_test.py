@@ -98,6 +98,30 @@ class ExecutionTargetTest(parameterized.TestCase):
           execution_target.Placement.DISAGGREGATED,
           common_datatypes.WeightSyncMode.RAIDEN,
       ),
+      (
+          "raiden_jax_tpu_to_torch_tpu",
+          execution_target.JAX_TPU,
+          execution_target.TORCH_TPU,
+          execution_target.JAX_TPU,
+          execution_target.Placement.DISAGGREGATED,
+          common_datatypes.WeightSyncMode.RAIDEN,
+      ),
+      (
+          "raiden_torch_tpu_to_jax_tpu",
+          execution_target.TORCH_TPU,
+          execution_target.JAX_TPU,
+          execution_target.JAX_TPU,
+          execution_target.Placement.DISAGGREGATED,
+          common_datatypes.WeightSyncMode.RAIDEN,
+      ),
+      (
+          "raiden_torch_tpu_to_torch_tpu",
+          execution_target.TORCH_TPU,
+          execution_target.TORCH_TPU,
+          execution_target.TORCH_TPU,
+          execution_target.Placement.DISAGGREGATED,
+          common_datatypes.WeightSyncMode.RAIDEN,
+      ),
   )
   def test_cluster_targets_accepts_valid_topologies(
       self,
@@ -175,24 +199,40 @@ class ExecutionTargetTest(parameterized.TestCase):
           " rollout execution targets",
       ),
       (
-          "raiden_non_jax_tpu_trainer",
+          "raiden_non_tpu_trainer",
           dict(
-              trainer=execution_target.TORCH_TPU,
+              trainer=execution_target.JAX_GPU,
               rollout=execution_target.JAX_TPU,
               weight_sync_mode=common_datatypes.WeightSyncMode.RAIDEN,
           ),
-          "weight_sync_mode='raiden' requires both trainer and rollout"
-          " execution targets to be 'jax:tpu'",
+          (
+              "weight_sync_mode='raiden' requires TPU accelerators on both"
+              " trainer and rollout"
+          ),
       ),
       (
-          "raiden_non_jax_tpu_rollout",
+          "raiden_non_tpu_rollout",
           dict(
               trainer=execution_target.JAX_TPU,
               rollout=execution_target.JAX_GPU,
               weight_sync_mode=common_datatypes.WeightSyncMode.RAIDEN,
           ),
-          "weight_sync_mode='raiden' requires both trainer and rollout"
-          " execution targets to be 'jax:tpu'",
+          (
+              "weight_sync_mode='raiden' requires TPU accelerators on both"
+              " trainer and rollout"
+          ),
+      ),
+      (
+          "raiden_torch_tpu_trainer_gpu_rollout",
+          dict(
+              trainer=execution_target.TORCH_TPU,
+              rollout=execution_target.JAX_GPU,
+              weight_sync_mode=common_datatypes.WeightSyncMode.RAIDEN,
+          ),
+          (
+              "weight_sync_mode='raiden' requires TPU accelerators on both"
+              " trainer and rollout"
+          ),
       ),
       (
           "nccl_non_gpu_trainer",

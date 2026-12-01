@@ -16,6 +16,7 @@
 
 import argparse
 from collections.abc import Sequence
+import dataclasses
 import json
 import math
 import os
@@ -58,6 +59,119 @@ _WORKER_NONZERO_EXIT_GUARD = """\
                     echo "ERROR: Worker exited with code 0 unexpectedly; forcing exit code 1." >&2
                     EXIT_CODE=1
                   fi"""
+
+_ORCHESTRATOR_TEMPLATES = frozenset({
+    "jobset.cpu.yaml",
+    "jobset.tpu.orchestrator.yaml",
+})
+
+
+@dataclasses.dataclass(frozen=True)
+class TpuSliceSpec:
+  """Parsed `<tpu_type>:<topology>` TPU slice specification."""
+
+  tpu_type: str
+  tpu_topology: str
+  num_chips: int
+  cores_per_chip: int
+  tpu_machine: str
+  slice_topology: str
+  slice_size: int
+  pw_instance_type: str
+
+
+# Maps TPU type alias -> (tpu_type, tpu_machine, pw_instance_type, cores/chip).
+_TPU_SLICE_SPECS: dict[str, tuple[str, str, str, int]] = {
+    **dict.fromkeys(
+        ("tpu7x", "tpu-v7x-slice"),
+        ("tpu7x", "tpu7x-standard-4t", "tpu7x", 2),
+    ),
+    **dict.fromkeys(
+        ("tpuv5", "tpuv5p", "tpu-v5p-slice"),
+        ("tpu-v5p-slice", "ct5p-hightpu-4t", "tpuv5", 2),
+    ),
+    **dict.fromkeys(
+        ("tpuv5e", "tpu-v5-lite-podslice"),
+        ("tpu-v5-lite-podslice", "ct5lp-hightpu-4t", "tpuv5e", 1),
+    ),
+    **dict.fromkeys(
+        ("tpuv6e", "tpu-v6e-slice"),
+        ("tpu-v6e-slice", "ct6e-standard-4t", "tpuv6e", 1),
+    ),
+    **dict.fromkeys(
+        ("tpuv6ea", "tpu-v6ea-slice"),
+        ("tpu-v6ea-slice", "ct6ea-standard-4t", "tpuv6ea", 1),
+    ),
+}
+
+
+def parse_tpu_slice(tpu_slice: str) -> TpuSliceSpec:
+  """Parses a `<tpu_type>:<topology>` string into a typed `TpuSliceSpec`.
+
+  Args:
+    tpu_slice: TPU type and topology, e.g. `tpu7x:2x2x1` or `tpuv5e:4x4`.
+
+  Returns:
+    The parsed `TpuSliceSpec`.
+
+  Raises:
+    ValueError: If `tpu_slice` is malformed, has chip count `< 4` or not
+      divisible by 4, or names an unsupported TPU type.
+  """
+  tpu_type_raw, sep, tpu_topology = tpu_slice.partition(":")
+  if not sep or ":" in tpu_topology or not tpu_type_raw or not tpu_topology:
+    raise ValueError(
+        f"Invalid tpu_slice {tpu_slice!r}: expected '<tpu_type>:<topology>'"
+        " (e.g. 'tpu7x:2x2x1')."
+    )
+  try:
+    dims = [int(d) for d in tpu_topology.split("x")]
+  except ValueError as exc:
+    raise ValueError(
+        f"Invalid TPU topology {tpu_topology!r} in tpu_slice {tpu_slice!r}:"
+        " expected 'x'-separated positive integers."
+    ) from exc
+  if any(d <= 0 for d in dims):
+    raise ValueError(
+        f"Invalid TPU topology {tpu_topology!r} in tpu_slice {tpu_slice!r}:"
+        " dimensions must be positive integers."
+    )
+  num_chips = math.prod(dims)
+  if num_chips < 4 or num_chips % 4 != 0:
+    raise ValueError(
+        f"Invalid TPU topology {tpu_topology!r} in tpu_slice {tpu_slice!r}:"
+        f" chip count ({num_chips}) must be >= 4 and divisible by 4."
+    )
+  spec = _TPU_SLICE_SPECS.get(tpu_type_raw)
+  if spec is None:
+    raise ValueError(f"Unsupported TPU type {tpu_type_raw}")
+  tpu_type, tpu_machine, pw_instance_type, cores_per_chip = spec
+  is_large_v7x = tpu_type == "tpu7x" and num_chips > 64
+  return TpuSliceSpec(
+      tpu_type=tpu_type,
+      tpu_topology=tpu_topology,
+      num_chips=num_chips,
+      cores_per_chip=cores_per_chip,
+      tpu_machine=tpu_machine,
+      slice_topology="4x4x4" if is_large_v7x else tpu_topology,
+      slice_size=16 if is_large_v7x else num_chips // 4,
+      pw_instance_type=pw_instance_type,
+  )
+
+
+def validate_tpu_orchestrator_slice(tpu_slice: str) -> TpuSliceSpec:
+  """Validates a single-host 4-chip TPU slice for the TPU orchestrator."""
+  if not tpu_slice or tpu_slice == ":":
+    raise ValueError(
+        "requires a single-host 4-chip TPU slice (e.g. 'tpu7x:2x2x1')."
+    )
+  slice_spec = parse_tpu_slice(tpu_slice)
+  if slice_spec.num_chips != 4:
+    raise ValueError(
+        "requires a single-host 4-chip TPU slice (e.g. 'tpu7x:2x2x1'), got"
+        f" {tpu_slice!r} ({slice_spec.num_chips} chips)."
+    )
+  return slice_spec
 
 
 def _substitute_template(
@@ -461,8 +575,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
       ),
       type=int,
       help=(
-          "Termination grace period in seconds for pods (default: 300 for CPU"
-          " orchestrator, 10 for TPU/Pathways templates)."
+          "Termination grace period in seconds for pods (default: 300 for"
+          " orchestrator templates, 10 for TPU/Pathways worker templates)."
       ),
   )
   parser.add_argument(
@@ -470,7 +584,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
       action="store_true",
       default=None,
       help=(
-          "When rendering jobset.cpu.yaml with --gang_id, append a kubectl"
+          "When rendering an orchestrator template (jobset.cpu.yaml or"
+          " jobset.tpu.orchestrator.yaml) with --gang_id, append a kubectl"
           " delete of sibling JobSets in the same gang after the orchestrator"
           " exits (or set TEARDOWN_GANG_ON_EXIT=1)."
       ),
@@ -713,6 +828,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
           " keep only `debug` and `file/events`)."
       ),
   )
+  parser.add_argument(
+      "--ray_torch_tpu",
+      action="store_true",
+      help=(
+          "Configure Ray on jobset.mcjax.ray.yaml for TorchTPU multi-host"
+          " rollouts: advertise per-core TPU resources (e.g. 8 per tpu7x host),"
+          " attach ray.io/tpu-worker-id=${POD_INDEX} for ICI-ordered host"
+          " placement, unset TPU_VISIBLE_CHIPS, and default"
+          " RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS=1 before `ray start`."
+      ),
+  )
 
   args = parser.parse_args(argv)
   retired = [
@@ -740,47 +866,21 @@ def build_substitutions(
   tpu_type = None
   tpu_topology = None
   num_chips = None
+  cores_per_chip = None
   tpu_machine = None
   slice_topology = None
   slice_size = None
   pw_instance_type = None
   if args.tpu_slice and args.tpu_slice != ":":
-    tpu_type, tpu_topology = args.tpu_slice.split(":")
-    num_chips = math.prod([int(d) for d in tpu_topology.split("x")])
-    assert num_chips >= 4 and num_chips % 4 == 0
-
-    if tpu_type in ("tpu7x", "tpu-v7x-slice"):
-      slice_topology = tpu_topology if num_chips <= 64 else "4x4x4"
-      slice_size = num_chips // 4 if num_chips <= 64 else 16
-      tpu_machine = "tpu7x-standard-4t"
-      tpu_type = "tpu7x"
-      pw_instance_type = "tpu7x"
-    elif tpu_type in ("tpuv5", "tpuv5p", "tpu-v5p-slice"):
-      slice_topology = tpu_topology
-      slice_size = num_chips // 4
-      tpu_machine = "ct5p-hightpu-4t"
-      tpu_type = "tpu-v5p-slice"
-      pw_instance_type = "tpuv5"
-    elif tpu_type in ("tpuv5e", "tpu-v5-lite-podslice"):
-      slice_topology = tpu_topology
-      slice_size = num_chips // 4
-      tpu_machine = "ct5lp-hightpu-4t"
-      tpu_type = "tpu-v5-lite-podslice"
-      pw_instance_type = "tpuv5e"
-    elif tpu_type in ("tpuv6e", "tpu-v6e-slice"):
-      slice_topology = tpu_topology
-      slice_size = num_chips // 4
-      tpu_machine = "ct6e-standard-4t"
-      tpu_type = "tpu-v6e-slice"
-      pw_instance_type = "tpuv6e"
-    elif tpu_type in ("tpuv6ea", "tpu-v6ea-slice"):
-      slice_topology = tpu_topology
-      slice_size = num_chips // 4
-      tpu_machine = "ct6ea-standard-4t"
-      tpu_type = "tpu-v6ea-slice"
-      pw_instance_type = "tpuv6ea"
-    else:
-      raise ValueError(f"Unsupported TPU type {tpu_type}")
+    slice_spec = parse_tpu_slice(args.tpu_slice)
+    tpu_type = slice_spec.tpu_type
+    tpu_topology = slice_spec.tpu_topology
+    num_chips = slice_spec.num_chips
+    cores_per_chip = slice_spec.cores_per_chip
+    tpu_machine = slice_spec.tpu_machine
+    slice_topology = slice_spec.slice_topology
+    slice_size = slice_spec.slice_size
+    pw_instance_type = slice_spec.pw_instance_type
 
   jobset_name = args.jobset_name
   if jobset_name is None:
@@ -854,7 +954,7 @@ def build_substitutions(
 
   if args.termination_grace_seconds is not None:
     termination_grace_seconds = args.termination_grace_seconds
-  elif os.path.basename(args.template_file or "") == "jobset.cpu.yaml":
+  elif os.path.basename(args.template_file or "") in _ORCHESTRATOR_TEMPLATES:
     termination_grace_seconds = 300
   else:
     termination_grace_seconds = 10
@@ -1134,6 +1234,25 @@ def build_substitutions(
         "- --set=service::pipelines::logs::exporters=[debug,file/events]"
     )
 
+  if args.ray_torch_tpu:
+    if num_chips is None or cores_per_chip is None:
+      raise ValueError("--ray_torch_tpu requires --tpu_slice.")
+    tpus_per_host = 4 * cores_per_chip
+    ray_expected_tpus: int | None = num_chips * cores_per_chip
+    ray_start_extra_args = (
+        f" --resources='{{\"TPU\": {tpus_per_host}}}'"
+        ' --labels="ray.io/tpu-worker-id=${POD_INDEX}"'
+    )
+    ray_pre_start_cleanup = (
+        "unset TPU_VISIBLE_CHIPS; export"
+        " RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS="
+        '"${RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS:-1}"'
+    )
+  else:
+    ray_expected_tpus = num_chips
+    ray_start_extra_args = ""
+    ray_pre_start_cleanup = ""
+
   return {
       "JOBSET_NAME": jobset_name,
       "OTEL_PIPELINE_ARGS": otel_pipeline_args,
@@ -1145,6 +1264,12 @@ def build_substitutions(
       "PRIORITY_CLASS_LINE": priority_class_line,
       "CPU_NODE_SELECTOR": cpu_node_selector,
       "CPU_RESOURCES": cpu_resources,
+      "ORCHESTRATOR_TPU_MEMORY_REQUEST_LINE": memory_line(
+          args.cpu_memory or ""
+      ),
+      "ORCHESTRATOR_TPU_MEMORY_LIMIT_LINE": memory_line(
+          args.cpu_memory_limit or ""
+      ),
       "TERMINATION_GRACE_SECONDS": termination_grace_seconds,
       "TPU_TOPOLOGY_SELECTOR": tpu_topology_selector,
       "TPU_ANNOTATIONS": tpu_annotations,
@@ -1220,7 +1345,31 @@ def build_substitutions(
       "STARTUP_COMMAND": args.worker_startup_command,
       "RAY_HEAD_PRE_INIT_COMMAND": args.ray_head_pre_init_command,
       "RAY_WORKER_PRE_INIT_COMMAND": args.ray_worker_pre_init_command,
+      "RAY_EXPECTED_TPUS": ray_expected_tpus,
+      "RAY_START_EXTRA_ARGS": ray_start_extra_args,
+      "RAY_PRE_START_CLEANUP": ray_pre_start_cleanup,
   }
+
+
+def _validate_ray_and_tpu_orchestrator_template(
+    template_text: str, args: argparse.Namespace
+) -> None:
+  """Validates `--ray_torch_tpu` and single-host TPU orchestrator templates."""
+  if args.ray_torch_tpu and "${RAY_START_EXTRA_ARGS}" not in template_text:
+    raise ValueError(
+        f"--ray_torch_tpu is not supported by template {args.template_file}"
+    )
+  if (
+      "${TPU_TYPE}" not in template_text
+      or "${TEARDOWN_ON_EXIT}" not in template_text
+  ):
+    return
+  try:
+    validate_tpu_orchestrator_slice(args.tpu_slice or "")
+  except ValueError as exc:
+    raise ValueError(
+        f"Template {args.template_file} --tpu_slice {exc}"
+    ) from exc
 
 
 def render_template(template_text: str, args: argparse.Namespace) -> str:
@@ -1234,6 +1383,7 @@ def render_template(template_text: str, args: argparse.Namespace) -> str:
         f"--teardown_gang_on_exit is not supported by template"
         f" {args.template_file}"
     )
+  _validate_ray_and_tpu_orchestrator_template(template_text, args)
   # Only the templates that set the variable took it from the environment.
   if (
       "${TPU_RAIDEN_DATA_NICS_ENV}" in template_text
