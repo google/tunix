@@ -1,0 +1,105 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from absl.testing import absltest
+from tunix.dist_rl.common import otel_registry
+
+
+class OtelRegistryTest(absltest.TestCase):
+
+  def test_spec_defaults_and_validation(self):
+    spec = otel_registry.InstrumentSpec(
+        name="tunix.test.latency",
+        kind="histogram",
+        role="rollout",
+        unit="s",
+        description="Test latency.",
+    )
+    self.assertEqual(spec.effective_y_label, "s")
+    self.assertEqual(
+        spec.effective_aggregations,
+        (("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),),
+    )
+
+    with self.assertRaisesRegex(ValueError, "invalid for 'counter'"):
+      otel_registry.InstrumentSpec(
+          name="tunix.test.bad",
+          kind="counter",
+          role="rollout",
+          unit="1",
+          description="Bad.",
+          aggregations=(("ALIGN_MEAN", "REDUCE_MEAN"),),
+      )
+
+    with self.assertRaisesRegex(ValueError, "high-cardinality"):
+      otel_registry.InstrumentSpec(
+          name="tunix.test.card",
+          kind="gauge",
+          role="rollout",
+          unit="1",
+          description="Bad label.",
+          group_by=("worker_id",),
+      )
+
+  def test_register_rejects_duplicate_name(self):
+    spec = otel_registry.InstrumentSpec(
+        name="tunix.test.dup",
+        kind="counter",
+        role="rollout",
+        unit="1",
+        description="Count.",
+    )
+    self.addCleanup(otel_registry._REGISTRY.pop, spec.name, None)
+    self.assertIs(otel_registry.register(spec), spec)
+    with self.assertRaisesRegex(ValueError, "Duplicate"):
+      otel_registry.register(spec)
+
+  def test_specs_by_role_preserves_canonical_order(self):
+    specs = (
+        otel_registry.InstrumentSpec(
+            name="tunix.trainer.x",
+            kind="gauge",
+            role="trainer",
+            unit="1",
+            description="Trainer.",
+        ),
+        otel_registry.InstrumentSpec(
+            name="tunix.rollout.x",
+            kind="gauge",
+            role="rollout",
+            unit="1",
+            description="Rollout.",
+        ),
+    )
+    grouped = otel_registry.specs_by_role(specs)
+    self.assertEqual(list(grouped), ["rollout", "trainer"])
+
+  def test_dashboard_url_formats_filtered_and_unfiltered_links(self):
+    self.assertEqual(
+        otel_registry.dashboard_url(dashboard_id="d/1", project="p 1"),
+        "https://console.cloud.google.com/monitoring/dashboards/builder/d%2F1"
+        "?project=p%201",
+    )
+    self.assertEqual(
+        otel_registry.dashboard_url(
+            dashboard_id="dash-1", project="proj-1", run_id="r,a+b"
+        ),
+        "https://console.cloud.google.com/monitoring/dashboards/builder/dash-1"
+        ";filters=type:mlabel,key:tunix_run_id,val:r%5C%2Ca%5C%2Bb"
+        "?project=proj-1",
+    )
+
+
+if __name__ == "__main__":
+  absltest.main()

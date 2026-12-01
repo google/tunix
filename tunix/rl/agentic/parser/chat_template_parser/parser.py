@@ -18,7 +18,7 @@ import abc
 from collections.abc import Mapping
 import dataclasses
 import re
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Literal, Tuple
 
 import numpy as np
 from tunix.utils import token_sanitization
@@ -388,6 +388,185 @@ class Qwen35ChatTemplateParser(QwenChatTemplateParser):
     )
 
 
+Qwen38ReasoningEffort = Literal["xhigh", "medium", "low"]
+
+_QWEN38_REASONING_INSTRUCTIONS: dict[Qwen38ReasoningEffort, str] = {
+    "xhigh": (
+        "Reasoning effort is set to xhigh. Please think carefully through the"
+        " task, validate key assumptions, consider plausible alternatives, and"
+        " prioritize correctness, consistency, and clarity in the final answer."
+    ),
+    "medium": "",
+    "low": (
+        "Reasoning effort is set to low. Keep your thinking brief and focused,"
+        " moving directly to the conclusion without unnecessary elaboration."
+    ),
+}
+
+
+class Qwen38ChatTemplateParser(QwenChatTemplateParser):
+  r"""Chat template parser mirroring the Qwen3.8 Jinja chat template.
+
+  Differences from `QwenChatTemplateParser`:
+    - `reasoning_effort` in `{"xhigh", "medium", "low"}` (default `"xhigh"`)
+      injects the matching instruction into the system prompt when
+      `enable_thinking=True`.
+    - Empty system messages are omitted when no reasoning instruction is
+      active, and no default system prompt is injected.
+    - All role contents (and `reasoning_content`) are stripped of leading and
+      trailing whitespace, matching Jinja `|trim`.
+    - Every assistant turn renders a `<think>...</think>` block populated solely
+      from `message["reasoning_content"]`; inline `<think>...</think>` in
+      `content` is left untouched (matching the Qwen3.8 Jinja template; TITO
+      rollout replays token IDs directly).
+    - The generation prompt prefills `<think>\n` when `enable_thinking=True`
+      and `<think>\n\n</think>\n\n` when `enable_thinking=False`.
+  """
+
+  def __init__(
+      self,
+      tokenizer: Any,
+      enable_thinking: bool = True,
+      reasoning_effort: Qwen38ReasoningEffort = "xhigh",
+  ):
+    if reasoning_effort not in _QWEN38_REASONING_INSTRUCTIONS:
+      supported = ", ".join(repr(k) for k in _QWEN38_REASONING_INSTRUCTIONS)
+      raise ValueError(
+          f"Unsupported reasoning_effort {reasoning_effort!r}; expected one of:"
+          f" {supported}."
+      )
+    self._reasoning_instructions = (
+        _QWEN38_REASONING_INSTRUCTIONS[reasoning_effort]
+        if enable_thinking
+        else ""
+    )
+    super().__init__(tokenizer, enable_thinking=enable_thinking)
+    # Also sanitize bare `<|im_start|>` so non-standard or trailing turn
+    # prefixes (e.g. `<|im_start|>developer\n`, `<|im_start|>assistant\r\n`)
+    # cannot survive into rendered prompts.
+    self._tokens_to_sanitize.add("<|im_start|>")
+
+  def _get_assistant_token(self) -> str:
+    return "<|im_start|>assistant\n"
+
+  def _init_generation_prompt(self) -> str:
+    # Matches the base Qwen3.8 chat template where `enable_thinking=False`
+    # closes an empty `<think>` block. Always-thinking checkpoint templates
+    # (such as Qwen3.8-2.4T-A95B-FP8) reject `enable_thinking=False`, so callers
+    # targeting those checkpoints should keep `enable_thinking=True`.
+    think = "<think>\n" if self.enable_thinking else "<think>\n\n</think>\n\n"
+    return self.tokens.assistant_token + think
+
+  def _sanitize(self, text: str) -> str:
+    return token_sanitization.sanitize_control_tokens(
+        text,
+        extra_tokens=self._tokens_to_sanitize,
+        include_default=not self._tokens_to_sanitize,
+    )
+
+  def _handle_first_message(self, messages: List[Dict[str, str]]) -> str:
+    if (
+        messages
+        and messages[0]["role"] != "system"
+        and self._reasoning_instructions
+    ):
+      return self._parse_system("")
+    return ""
+
+  def preprocess_messages(
+      self, messages: List[Dict[str, str]]
+  ) -> List[Dict[str, str]]:
+    """Validates system placement, drops empty leading system, and marks tools.
+
+    Refines `QwenChatTemplateParser.preprocess_messages`: drops a leading
+    `system` message whose sanitized, trimmed content is empty when no
+    reasoning instruction is active (so the returned list may be shorter than
+    `messages`), then marks consecutive `tool` message runs as in the parent.
+
+    Args:
+      messages: The messages to render.
+
+    Returns:
+      Preprocessed messages with any dropped empty leading system omitted and
+      consecutive tool runs annotated with `tool_group`.
+
+    Raises:
+      ValueError: If any `system` message appears after index 0.
+    """
+    if any(msg["role"] == "system" for msg in messages[1:]):
+      raise ValueError("System message must be at the beginning.")
+    if (
+        messages
+        and messages[0]["role"] == "system"
+        and not self._reasoning_instructions
+        and not self._sanitize(messages[0]["content"]).strip()
+    ):
+      messages = messages[1:]
+    return super().preprocess_messages(messages)
+
+  def parse(
+      self,
+      messages: List[Dict[str, str]],
+      add_generation_prompt: bool = False,
+      is_first_msg: bool = False,
+  ) -> str:
+    """Formats messages using Qwen3.8 chat template rules.
+
+    Refines `QwenChatTemplateParser.parse` by rejecting an empty `messages`
+    list on the opening turn (`is_first_msg=True`) in addition to enforcing
+    `preprocess_messages` checks.
+
+    Args:
+      messages: Chat messages to render.
+      add_generation_prompt: Whether to append the assistant generation prompt.
+      is_first_msg: Whether `messages` opens a new conversation (no leading
+        separator; injects reasoning-effort system header when applicable).
+
+    Returns:
+      The rendered chat template string.
+
+    Raises:
+      ValueError: If `is_first_msg` is True and `messages` is empty, or if a
+        `system` message appears after index 0.
+      TypeError: If an assistant message's `reasoning_content` is neither
+        `None` nor `str`.
+    """
+    if is_first_msg and not messages:
+      raise ValueError("No messages provided.")
+    return super().parse(
+        messages,
+        add_generation_prompt=add_generation_prompt,
+        is_first_msg=is_first_msg,
+    )
+
+  def _parse_system(self, content: str) -> str:
+    body = "\n\n".join(
+        part for part in (self._reasoning_instructions, content.strip()) if part
+    )
+    return self.tokens.system_token + body + self.tokens.eot_token
+
+  def _parse_message(self, message: Dict[str, str]) -> str:
+    content = self._sanitize(message["content"]).strip()
+    if message["role"] != "assistant":
+      return super()._parse_message({**message, "content": content})
+    reasoning = ""
+    if (
+        "reasoning_content" in message
+        and message["reasoning_content"] is not None
+    ):
+      raw_reasoning = message["reasoning_content"]
+      if not isinstance(raw_reasoning, str):
+        raise TypeError(
+            "Assistant message 'reasoning_content' must be a str, got"
+            f" {type(raw_reasoning).__name__}."
+        )
+      reasoning = self._sanitize(raw_reasoning).strip()
+    return (
+        f"{self.tokens.assistant_token}<think>\n{reasoning}\n</think>\n\n"
+        f"{content}{self.tokens.eot_token}"
+    )
+
+
 class LlamaChatTemplateParser(BaseChatTemplateParser):
   """Parser for Llama models."""
 
@@ -592,9 +771,19 @@ _MODEL_SEGMENT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Keep in sync with tunix.generate.vllm_model_config._QWEN3P8_PATTERN.
+_QWEN3P8_PATTERN = re.compile(
+    r"(?<![a-z0-9])qwen[-_]?3(?:[._]8|p8)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_QWEN3P8_PARSER_KEY = "qwen3.8"
+
 MODEL_FAMILY_CHAT_PARSERS: dict[str, type[BaseChatTemplateParser]] = {
     "gemma-4": Gemma4ChatTemplateParser,
     "gemma4": Gemma4ChatTemplateParser,
+    # Sentinel key: matched via `_QWEN3P8_PATTERN` in `resolve_chat_parser_cls`
+    # instead of raw substring matching to avoid colliding with `qwen3_8b`.
+    _QWEN3P8_PARSER_KEY: Qwen38ChatTemplateParser,
     "qwen-3.5": Qwen35ChatTemplateParser,
     "qwen3.5": Qwen35ChatTemplateParser,
     "qwen3_5": Qwen35ChatTemplateParser,
@@ -619,10 +808,26 @@ def resolve_chat_parser_cls(
     model_name: str,
     parsers: Mapping[str, type[BaseChatTemplateParser]] | None = None,
 ) -> type[BaseChatTemplateParser]:
-  """Resolves the chat template parser class for a model ID or path."""
+  """Resolves the chat template parser class for a model ID or path.
+
+  When `"qwen3.8"` is present in `parsers` (or the default
+  `MODEL_FAMILY_CHAT_PARSERS`), it is matched using `_QWEN3P8_PATTERN` before
+  falling back to substring matching for all other keys.
+
+  Args:
+    model_name: Hugging Face model ID, local path, or Tunix selector.
+    parsers: Optional override mapping from family keys to parser classes;
+      defaults to `MODEL_FAMILY_CHAT_PARSERS`.
+
+  Returns:
+    The matched `BaseChatTemplateParser` subclass, or
+    `DefaultChatTemplateParser` if no family key matches.
+  """
   parser_map = MODEL_FAMILY_CHAT_PARSERS if parsers is None else parsers
   segment = _target_model_segment(model_name).lower()
+  if _QWEN3P8_PARSER_KEY in parser_map and _QWEN3P8_PATTERN.search(segment):
+    return parser_map[_QWEN3P8_PARSER_KEY]
   for family, parser_cls in parser_map.items():
-    if family in segment:
+    if family != _QWEN3P8_PARSER_KEY and family in segment:
       return parser_cls
   return DefaultChatTemplateParser

@@ -145,6 +145,117 @@ class RaidenIntegrationTest(absltest.TestCase):
       self.assertTrue(jnp.allclose(s, r), f"Mismatch at leaf {i}")
 
   @absltest.skipIf(
+      raiden_synchronizer._ws_lib is None,
+      "Requires TPU Raiden C++ extension (_ws_lib)",
+  )
+  @absltest.skipIf(
+      "proxy" in os.environ.get("JAX_PLATFORMS", ""),
+      "Native trainer-side sync is only the default outside Pathways proxy"
+      " runtimes.",
+  )
+  def test_toy_transformer_raiden_sync_deferred_h2d(self):
+    sender_state_v1, receiver_state = self._build_sharded_states()
+    sender_state_v2 = jax.tree_util.tree_map(
+        lambda x: x + 2.5, sender_state_v1
+    )
+    initial_receiver_leaves = [
+        jax.device_get(leaf).copy()
+        for leaf in jax.tree_util.tree_leaves(receiver_state)
+    ]
+    sender_v1_leaves = [
+        jax.device_get(leaf).copy()
+        for leaf in jax.tree_util.tree_leaves(sender_state_v1)
+    ]
+    sender_v2_leaves = [
+        jax.device_get(leaf).copy()
+        for leaf in jax.tree_util.tree_leaves(sender_state_v2)
+    ]
+    self.assertTrue(
+        any(
+            not jnp.allclose(init, v1)
+            for init, v1 in zip(initial_receiver_leaves, sender_v1_leaves)
+        )
+    )
+
+    handler = RaidenHandler(port=0, transfer_parallelism=2)
+
+    async def run_deferred_sync():
+      trainer_sync = RaidenSynchronizer("trainer")
+      trainer_sync.bind(sender_state_v1)
+
+      sampler_sync = RaidenSynchronizer(
+          "sampler", auto_h2d=False, is_destination=True
+      )
+      sampler_sync.bind(receiver_state)
+      self.assertIs(sampler_sync.work_unit_metadata().auto_h2d, False)
+
+      trainer_sync.d2h()
+      handler.register_work_unit(trainer_sync.work_unit_metadata())
+      handler.register_work_unit(sampler_sync.work_unit_metadata())
+
+      # Round 1: H2H transfer lands in host staging; device weights stay at
+      # initial values until deferred h2d(uuid=1) runs.
+      res_1 = await asyncio.to_thread(
+          handler.transfer,
+          req_id="deferred_test_1",
+          src_units=[trainer_sync.work_unit_metadata().unit],
+          dst_units=[sampler_sync.work_unit_metadata().unit],
+          generation=1,
+      )
+      self.assertTrue(res_1.success, res_1.message)
+      for i, (init, r) in enumerate(
+          zip(
+              initial_receiver_leaves,
+              jax.tree_util.tree_leaves(receiver_state),
+          )
+      ):
+        self.assertTrue(
+            jnp.allclose(init, r),
+            f"Round 1 mutated device leaf {i} before h2d()",
+        )
+
+      sampler_sync.h2d(uuid=1)
+      for i, (s1, r) in enumerate(
+          zip(sender_v1_leaves, jax.tree_util.tree_leaves(receiver_state))
+      ):
+        self.assertTrue(
+            jnp.allclose(s1, r), f"Round 1 mismatch after h2d() at leaf {i}"
+        )
+
+      # Round 2: re-stage updated sender weights and verify generation=2 stays
+      # buffered on host until h2d(uuid=2) installs it.
+      trainer_sync.bind(sender_state_v2)
+      trainer_sync.d2h()
+      res_2 = await asyncio.to_thread(
+          handler.transfer,
+          req_id="deferred_test_2",
+          src_units=[trainer_sync.work_unit_metadata().unit],
+          dst_units=[sampler_sync.work_unit_metadata().unit],
+          generation=2,
+      )
+      self.assertTrue(res_2.success, res_2.message)
+      for i, (s1, r) in enumerate(
+          zip(sender_v1_leaves, jax.tree_util.tree_leaves(receiver_state))
+      ):
+        self.assertTrue(
+            jnp.allclose(s1, r),
+            f"Round 2 mutated device leaf {i} before h2d()",
+        )
+
+      sampler_sync.h2d(uuid=2)
+      for i, (s2, r) in enumerate(
+          zip(sender_v2_leaves, jax.tree_util.tree_leaves(receiver_state))
+      ):
+        self.assertTrue(
+            jnp.allclose(s2, r), f"Round 2 mismatch after h2d() at leaf {i}"
+        )
+
+    try:
+      asyncio.run(run_deferred_sync())
+    finally:
+      handler.close()
+
+  @absltest.skipIf(
       raiden_synchronizer._raiden_ffi is None,
       "Requires Pathways FFI extension (_raiden_ffi)",
   )

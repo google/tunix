@@ -145,6 +145,7 @@
           "top_k": -1,
           "top_p": 1.0,
           "trajectory_store_config": null,
+          "weight_sync_auto_h2d": true,
           "weight_sync_mode": "WeightSyncMode.NONE"
         }
       }

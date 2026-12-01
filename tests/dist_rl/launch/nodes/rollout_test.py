@@ -108,12 +108,20 @@ class ModelFamilyTest(absltest.TestCase):
         ("gemma4_e2b", parser.Gemma4ChatTemplateParser),
         ("google/gemma-2-2b-it", parser.GemmaChatTemplateParser),
         ("Qwen/Qwen3-1.7B", parser.QwenChatTemplateParser),
+        ("qwen3_8b", parser.QwenChatTemplateParser),
+        ("qwen3_8b_base", parser.QwenChatTemplateParser),
+        ("qwen38-2.4t-a95b", parser.QwenChatTemplateParser),
         ("/ckpt/qwen3.5-baselines/Qwen3-8B", parser.QwenChatTemplateParser),
+        ("/ckpt/qwen3.8-baselines/Qwen3-8B", parser.QwenChatTemplateParser),
         ("Qwen/Qwen3.5-0.8B", parser.Qwen35ChatTemplateParser),
         ("Qwen/Qwen3.5-35B-A3B", parser.Qwen35ChatTemplateParser),
         ("qwen3p5-35b-a3b", parser.Qwen35ChatTemplateParser),
         ("qwen-3.5-0.8b", parser.Qwen35ChatTemplateParser),
         ("qwen35-35b", parser.Qwen35ChatTemplateParser),
+        ("Qwen/Qwen3.8-2.4T-A95B", parser.Qwen38ChatTemplateParser),
+        ("Qwen-3.8-2.4T", parser.Qwen38ChatTemplateParser),
+        ("qwen3_8_2p4t", parser.Qwen38ChatTemplateParser),
+        ("qwen3p8_2p4t_a95b", parser.Qwen38ChatTemplateParser),
     ):
       with self.subTest(model_id=model_id):
         result = rollout._chat_parser_for(

@@ -275,12 +275,20 @@ def build_maxtext_config(
       None keeps MaxText's default.
     extra_flags: Extra MaxText config arguments, each `key=value` (a
       ValueError otherwise), appended last so they override the ones built
-      here.
+      here. Passing `rollout_backend=vllm_torch` also stops `rollout_mesh_tp`
+      from defaulting `kv_tp_size` and `moe_mlp_tp_size`, so the trainer keeps
+      its own KV heads and unpadded MoE dim.
   """
   pyconfig, _, _ = maxtext_modules()
 
-  # Backward compatibility: if rollout_mesh_tp was provided, default kv_tp_size and moe_mlp_tp_size
-  if rollout_mesh_tp > 0:
+  # Backward compatibility: if rollout_mesh_tp was provided, default kv_tp_size
+  # and moe_mlp_tp_size. Skip for `rollout_backend=vllm_torch`, which replicates
+  # KV heads on the rollout side and shards experts over EP using unpadded
+  # `base_moe_mlp_dim`. Note: MaxText currently defines `rollout_backend` as
+  # `Literal["maxtext", "vllm_torchax"]`; `"vllm_torch"` depends on the
+  # companion MaxText TorchTPU converter support landing (recheck the spelling
+  # once synced).
+  if rollout_mesh_tp > 0 and "rollout_backend=vllm_torch" not in extra_flags:
     if kv_tp_size == 0:
       logging.info(
           "Overriding kv_tp_size from 0 to rollout_mesh_tp=%d", rollout_mesh_tp
