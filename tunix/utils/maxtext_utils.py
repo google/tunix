@@ -243,9 +243,10 @@ def build_maxtext_config(
     padded_moe_mlp_dim: int = 0,
     base_output_directory: str = "",
     gradient_accumulation_steps: int = 1,
-    checkpointing_options: Any = None,
     profiling_options: ProfilerOptions | None = None,
     *,
+    checkpoint_save_interval_steps: int | None = None,
+    checkpoint_max_to_keep: int | None = None,
     mesh_context: int = 1,
     base_num_kv_heads: int = 0,
     kv_tp_size: int = 0,
@@ -476,30 +477,32 @@ def build_maxtext_config(
   ]
   if load_parameters_path:
     argv.append(f"load_parameters_path={load_parameters_path}")
-  # Checkpointing configs. `save_interval_steps=0` means "never save"
-  save_interval_steps = int(
-      getattr(checkpointing_options, "save_interval_steps", 0) or 0
-  )
-  if checkpointing_options is not None and save_interval_steps < 0:
-    raise ValueError(
-        "checkpoint save_interval_steps must be non-negative, got"
-        f" {save_interval_steps}."
-    )
-  if checkpointing_options is not None and save_interval_steps > 0:
-    argv.extend([
-        "enable_checkpointing=True",
-        f"checkpoint_period={save_interval_steps}",
-        f"max_num_checkpoints_to_keep={checkpointing_options.max_to_keep}",
-    ])
-  elif checkpointing_options is not None:
-    # `enable_checkpointing=False` still warm starts from `load_parameters_path`:
-    # MaxText restores it through its own `ocp.Checkpointer`, not the
-    # CheckpointManager that this flag gates.
-    logging.info(
-        "checkpoint save_interval_steps=0; disabling checkpoint saving "
-        "(load_parameters_path still restores)."
-    )
-    argv.append("enable_checkpointing=False")
+  # Checkpointing configs. `checkpoint_save_interval_steps=0` means "never save".
+  if checkpoint_save_interval_steps is not None:
+    if (
+        isinstance(checkpoint_save_interval_steps, bool)
+        or checkpoint_save_interval_steps < 0
+    ):
+      raise ValueError(
+          "checkpoint save_interval_steps must be non-negative, got"
+          f" {checkpoint_save_interval_steps}."
+      )
+    if checkpoint_save_interval_steps > 0:
+      argv.extend([
+          "enable_checkpointing=True",
+          f"checkpoint_period={checkpoint_save_interval_steps}",
+      ])
+      if checkpoint_max_to_keep is not None:
+        argv.append(f"max_num_checkpoints_to_keep={checkpoint_max_to_keep}")
+    else:
+      # `enable_checkpointing=False` still warm starts from
+      # `load_parameters_path`: MaxText restores it through its own
+      # `ocp.Checkpointer`, not the CheckpointManager that this flag gates.
+      logging.info(
+          "checkpoint save_interval_steps=0; disabling checkpoint saving "
+          "(load_parameters_path still restores)."
+      )
+      argv.append("enable_checkpointing=False")
   elif load_parameters_path:
     argv.append("enable_checkpointing=True")
   else:

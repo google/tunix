@@ -802,8 +802,18 @@ class MaxTextTrainerFactoryTest(absltest.TestCase):
         "rl_training_config.checkpointing_options.save_interval_steps=5",
         "rl_training_config.checkpointing_options.max_to_keep=3",
     )
-    self.assertEqual(kwargs["checkpointing_options"].save_interval_steps, 5)
-    self.assertEqual(kwargs["checkpointing_options"].max_to_keep, 3)
+    self.assertEqual(kwargs["checkpoint_save_interval_steps"], 5)
+    self.assertEqual(kwargs["checkpoint_max_to_keep"], 3)
+
+  def test_plumbs_checkpoint_interval_zero_disables_saving(
+      self, mock_build_cfg, *_
+  ):
+    kwargs = self._build_kwargs(
+        mock_build_cfg,
+        "rl_training_config.checkpointing_options.save_interval_steps=0",
+    )
+    self.assertEqual(kwargs["checkpoint_save_interval_steps"], 0)
+    self.assertEqual(kwargs["checkpoint_max_to_keep"], 10)
 
   def test_plumbs_checkpoint_d2h_cap_and_extra_flags(self, mock_build_cfg, *_):
     defaults = self._build_kwargs(mock_build_cfg)
@@ -856,13 +866,6 @@ class MaxTextTrainerFactoryTest(absltest.TestCase):
 
 
 class MaxTextOptionsTest(absltest.TestCase):
-
-  def test_checkpointing_options_zero_is_read_only(self):
-    opts = trainer._maxtext_checkpointing_options(
-        _hp("rl_training_config.checkpointing_options.save_interval_steps=0")
-    )
-    self.assertTrue(opts.read_only)
-    self.assertEqual(opts.save_interval_steps, 0)
 
   def test_profiling_options_accepts_null_metrics_logging_options(self):
     self.assertIsNone(
@@ -985,7 +988,8 @@ class MaxTextExtraConfigTest(absltest.TestCase):
           model_name="qwen3-0.6b",
           load_parameters_path="/ckpt/qwen3-0.6b/0/items",
           padded_moe_mlp_dim=64,
-          checkpointing_options=trainer._maxtext_checkpointing_options(hp),
+          checkpoint_save_interval_steps=1,
+          checkpoint_max_to_keep=10,
           profiling_options=trainer._maxtext_profiling_options(hp),
           mesh_context=2,
           base_num_kv_heads=8,

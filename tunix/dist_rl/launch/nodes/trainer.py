@@ -37,7 +37,6 @@ from flax import nnx
 import jax
 from jax.sharding import Mesh
 import optax
-from orbax import checkpoint as ocp
 from tunix.cli import config as cli_config
 from tunix.cli.utils import model as model_utils
 from tunix.dist_rl.distributed.runtime import context as context_lib
@@ -393,36 +392,6 @@ def _create_tunix_trainer_factory(
   return _factory, mesh
 
 
-def _maxtext_checkpointing_options(
-    hp: resolve_config.DistHyperParameters,
-) -> ocp.CheckpointManagerOptions:
-  """Builds the Orbax v0 options `maxtext_utils.build_maxtext_config` reads.
-
-  The shared `checkpointing_options_from_dict` builder returns
-  `TunixCheckpointingOptions`, which has no `save_interval_steps` /
-  `max_to_keep`; MaxText reads exactly those, so the v0 options are built here.
-
-  Args:
-    hp: Validated distributed RL configuration.
-
-  Returns:
-    Read-only options when `save_interval_steps=0` (MaxText then disables
-    saving but still restores `load_parameters_path`), otherwise interval and
-    retention options.
-  """
-  interval = _save_interval_steps(hp)
-  if interval == 0:
-    logging.info(
-        "save_interval_steps=0; checkpoint saving is disabled (restore is"
-        " unaffected)."
-    )
-    return ocp.CheckpointManagerOptions(read_only=True)
-  ckpt = hp.config_mapping(_RL_TRAINING_KEY)["checkpointing_options"]
-  return ocp.CheckpointManagerOptions(
-      save_interval_steps=interval, max_to_keep=int(ckpt["max_to_keep"])
-  )
-
-
 def _maxtext_adamw_options(
     hp: resolve_config.DistHyperParameters,
 ) -> maxtext_utils.AdamWOptions:
@@ -646,7 +615,10 @@ def _create_maxtext_trainer_factory(
           ),
       ),
       gradient_accumulation_steps=_gradient_accumulation_steps(hp),
-      checkpointing_options=_maxtext_checkpointing_options(hp),
+      checkpoint_save_interval_steps=_save_interval_steps(hp),
+      checkpoint_max_to_keep=int(
+          rl_train["checkpointing_options"]["max_to_keep"]
+      ),
       profiling_options=_maxtext_profiling_options(hp),
       base_num_kv_heads=_kwarg(kwargs, "base_num_kv_heads", 0),
       rollout_mesh_tp=hp.mesh_axes("rollout_model_config")["tp"],
