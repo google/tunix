@@ -83,17 +83,47 @@ def canonical_rmsnorm(
     raise ValueError(f"pallas_rmsnorm epsilon must be positive, got {epsilon}")
   xf = x.astype(jnp.float32).reshape(m, f // BF, BF)
   wf = weight.astype(jnp.float32)
+  inv = canonical_rms_inv(xf, f=f, epsilon=epsilon)
+  return apply_rms_inv(x, inv, wf, out_dtype=out_dtype)
 
+
+def canonical_rms_inv(xf: jax.Array, *, f: int, epsilon: float) -> jax.Array:
+  """`f32` `1 / rms` of `canonical_rmsnorm` from `xf = f32 x` `[m, f/BF, BF]`."""
   # Keep the `BF`-block reduction as a Python-unrolled loop (not `lax.fori_loop`
   # or `lax.scan`): `canonical_rmsnorm` executes directly inside the Pallas TPU
   # kernels (`pallas_rmsnorm` and `pallas_norm_matmul`), where Mosaic TPU cannot
   # lower the `dynamic_slice` emitted by a dynamic loop over `q`.
-  sumsq = jnp.zeros((m,), dtype=jnp.float32)
+  sumsq = jnp.zeros((xf.shape[0],), dtype=jnp.float32)
   for q in range(f // BF):
     block = xf[:, q, :]
     sumsq = sumsq + jnp.sum(block * block, axis=-1, dtype=jnp.float32)
-  inv = jax.lax.rsqrt(sumsq / jnp.float32(f) + jnp.float32(epsilon))
-  return (x.astype(jnp.float32) * inv[:, None] * wf[None, :]).astype(out_dtype)
+  return jax.lax.rsqrt(sumsq / jnp.float32(f) + jnp.float32(epsilon))
+
+
+def apply_rms_inv(
+    x: jax.Array,
+    inv: jax.Array,
+    wf: jax.Array,
+    *,
+    out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+) -> jax.Array:
+  """`canonical_rmsnorm`'s elementwise step: `(f32 x * inv) * f32 w`, rounded.
+
+  Elementwise, so it may run on any column slice of `x` / `wf` (with `inv`
+  `[m]` or already broadcast to `[m, cols]`) with the same bits.
+
+  Args:
+    x: `bf16` rows `[m, cols]`.
+    inv: `canonical_rms_inv` `[m]`, or `[m, cols]` (row-broadcast).
+    wf: `f32` weight `[cols]` or `[1, cols]`.
+    out_dtype: Output dtype.
+
+  Returns:
+    The normalized rows `[m, cols]`.
+  """
+  inv_2d = inv[:, None] if inv.ndim == 1 else inv
+  wf_2d = wf[None, :] if wf.ndim == 1 else wf
+  return (x.astype(jnp.float32) * inv_2d * wf_2d).astype(out_dtype)
 
 
 def rmsnorm(
