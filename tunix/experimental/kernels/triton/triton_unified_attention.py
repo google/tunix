@@ -15,7 +15,7 @@ from typing import Any
 import triton
 import triton.language as tl
 # tunix: branched import (was `vllm.v1.attention.ops.triton_attention_helpers`).
-from tunix.kernels.triton.triton_attention_helpers import (
+from tunix.experimental.kernels.triton.triton_attention_helpers import (
     apply_alibi_to_score,
     apply_softcap,
     cdiv_fn,
