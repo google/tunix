@@ -828,6 +828,78 @@ class VllmSamplerTest(absltest.TestCase):
     with self.assertRaises(ValueError):
       vllm_sampler.VllmSampler(server_id="bad_mode", config=invalid_cfg)
 
+  def test_bind_weight_sync_omits_auto_h2d_by_default_and_passes_false_when_disabled(
+      self,
+  ):
+    asyncio.run(self.sampler.bind_weight_sync())
+    self.mock_engine.collective_rpc.assert_awaited_once_with(
+        "bind_raiden_sync",
+        args=(0, 4, self.sampler.raiden_job_name),
+        kwargs={},
+    )
+
+    deferred_sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_deferred",
+        config=_config(
+            weight_sync_mode="raiden",
+            weight_sync_auto_h2d=False,
+        ),
+    )
+    deferred_engine = mock.MagicMock()
+    deferred_engine.collective_rpc = mock.AsyncMock(return_value=[])
+    deferred_sampler._engine = deferred_engine
+    deferred_sampler._is_running = True
+
+    asyncio.run(deferred_sampler.bind_weight_sync())
+    deferred_engine.collective_rpc.assert_awaited_once_with(
+        "bind_raiden_sync",
+        args=(0, 4, deferred_sampler.raiden_job_name),
+        kwargs={"auto_h2d": False},
+    )
+
+    with self.assertRaisesRegex(TypeError, "auto_h2d must be a bool or None"):
+      asyncio.run(deferred_sampler.bind_raiden_sync(auto_h2d="false"))
+
+  def test_get_weight_sync_metadata_preserves_auto_h2d_and_rejects_mismatch(
+      self,
+  ):
+    worker_meta_false = {
+        "unit": {
+            "job_name": "rollout",
+            "job_replica_id": "0",
+            "data_name": "",
+            "data_replica_idx": 0,
+        },
+        "variables": (),
+        "mesh_shape": (1,),
+        "mesh_axes": ("fsdp",),
+        "auto_h2d": False,
+    }
+    worker_meta_true = {
+        **worker_meta_false,
+        "unit": {**worker_meta_false["unit"], "job_replica_id": "1"},
+        "auto_h2d": True,
+    }
+
+    self.mock_engine.collective_rpc.return_value = [
+        worker_meta_false,
+        {
+            **worker_meta_false,
+            "unit": {**worker_meta_false["unit"], "job_replica_id": "1"},
+        },
+    ]
+    parsed = asyncio.run(self.sampler.get_weight_sync_metadata())
+    self.assertLen(parsed, 2)
+    for m in parsed:
+      self.assertIs(m.auto_h2d, False)
+
+    self.mock_engine.collective_rpc.return_value = [
+        worker_meta_false,
+        worker_meta_true,
+    ]
+    with self.assertRaisesRegex(RuntimeError, "inconsistent auto_h2d"):
+      asyncio.run(self.sampler.get_weight_sync_metadata())
+
 
 class RoundUuidTest(absltest.TestCase):
   """Covers the extra_config -> Raiden transfer generation extraction."""

@@ -636,6 +636,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       worker_index: int = 0,
       parallelism: int = 4,
       job_name: str = "rollout",
+      auto_h2d: bool | None = None,
   ) -> None:
     """Binds Raiden to each TPU worker's live weights, in-process.
 
@@ -647,9 +648,28 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     rather than the device buffers actually being served. Binding must
     happen in the worker subprocess instead -- see
     `tpu_worker.TPUWorker.bind_raiden_sync`.
+
+    Args:
+      worker_index: Replicated rollout worker index.
+      parallelism: Raiden TCP transfer parallelism.
+      job_name: Raiden job name for this rollout unit.
+      auto_h2d: Optional override for the TPU worker's Raiden `auto_h2d` mode.
+        When None (the default), omits `auto_h2d` from the worker RPC so older
+        worker wheels keep their default behavior.
     """
+    if auto_h2d is not None and not isinstance(auto_h2d, bool):
+      raise TypeError(f"auto_h2d must be a bool or None, got {auto_h2d!r}")
+    if auto_h2d is None:
+      await self._call_worker_method(
+          "bind_raiden_sync", worker_index, parallelism, job_name
+      )
+      return
     await self._call_worker_method(
-        "bind_raiden_sync", worker_index, parallelism, job_name
+        "bind_raiden_sync",
+        worker_index,
+        parallelism,
+        job_name,
+        auto_h2d=auto_h2d,
     )
 
   async def refresh_model_state_leaves(self) -> None:
@@ -688,10 +708,12 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     if not self.enable_raiden:
       return None
     await self._ensure_started()
+    auto_h2d = False if not self.config.weight_sync_auto_h2d else None
     return await self.bind_raiden_sync(
         worker_index=self.worker_index,
         parallelism=self._parallelism,
         job_name=self.raiden_job_name,
+        auto_h2d=auto_h2d,
     )
 
   async def get_weight_sync_metadata(
@@ -708,12 +730,19 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       )
     await self._ensure_started()
     meta = await self.get_raiden_metadata()
-    return [
+    parsed = [
         weight_sync.WorkUnitMetadata.from_dict(
             raiden_weight_sync_delegate.canonicalize_variable_names(m)
         )
         for m in meta or []
     ]
+    auto_h2d_values = {m.auto_h2d for m in parsed}
+    if len(auto_h2d_values) > 1:
+      raise RuntimeError(
+          f"VllmSampler [{self.server_id}] reported inconsistent auto_h2d"
+          f" values across workers: {sorted(auto_h2d_values, key=repr)}."
+      )
+    return parsed
 
   async def pre_weight_sync(
       self,

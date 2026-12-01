@@ -34,6 +34,7 @@ class _FakeWorker:
     self.bound_state = None
     self.arrays = []
     self.h2d_calls = 0
+    self.h2d_uuids = []
     self.bind_calls = 0
 
   def bind(self, state):
@@ -46,8 +47,9 @@ class _FakeWorker:
   def work_unit_metadata(self):
     return {"unit": self.job_name}
 
-  def h2d(self):
+  def h2d(self, *, uuid=None):
     self.h2d_calls += 1
+    self.h2d_uuids.append(uuid)
 
   def metrics(self):
     return {}
@@ -56,10 +58,15 @@ class _FakeWorker:
     return {}
 
 
-def _request(policy_version=0, req_id=None):
+def _request(policy_version=0, req_id=None, uuid=None):
+  extra_config = {}
+  if req_id is not None:
+    extra_config["req_id"] = req_id
+  if uuid is not None:
+    extra_config["uuid"] = uuid
   return datatypes.WeightSyncRequest(
       policy_version=policy_version,
-      extra_config={"req_id": req_id} if req_id else {},
+      extra_config=extra_config,
   )
 
 
@@ -102,7 +109,54 @@ class RaidenWeightSyncDelegateTest(unittest.IsolatedAsyncioTestCase):
   async def test_worker_uses_the_validated_config(self):
     delegate = self._delegate()
     self.assertIs(delegate._synchronizers[0].kwargs["auto_h2d"], True)
-    self.assertEqual(delegate._synchronizers[0].kwargs, {"auto_h2d": True})
+    self.assertEqual(
+        delegate._synchronizers[0].kwargs,
+        {"auto_h2d": True, "is_destination": True},
+    )
+
+  async def test_auto_h2d_true_passes_none_uuid_to_h2d(self):
+    delegate = self._delegate()
+    await delegate.bind_weight_sync(state={"w": 1}, sampler=_sampler())
+    req = _request(policy_version=2, req_id="r1", uuid=9)
+    await delegate.pre_weight_sync(sync_request=req)
+    await delegate.weight_sync(sync_request=req)
+    self.assertEqual(delegate._synchronizers[0].h2d_uuids, [None])
+
+  async def test_auto_h2d_false_constructs_deferred_destination_and_passes_uuid(
+      self,
+  ):
+    delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        auto_h2d=False
+    )
+    worker = delegate._synchronizers[0]
+    self.assertEqual(
+        worker.kwargs, {"auto_h2d": False, "is_destination": True}
+    )
+
+    await delegate.bind_weight_sync(state={"w": 1}, sampler=_sampler())
+    req = _request(policy_version=3, req_id="r1", uuid=42)
+    await delegate.pre_weight_sync(sync_request=req)
+    version = await delegate.weight_sync(sync_request=req)
+    self.assertEqual(version, 3)
+    self.assertEqual(worker.h2d_uuids, [42])
+
+    # A round without a positive uuid fails loudly even when admitted by pre.
+    delegate_missing_uuid = (
+        raiden_weight_sync_delegate.RaidenWeightSyncDelegate(auto_h2d=False)
+    )
+    await delegate_missing_uuid.bind_weight_sync(
+        state={"w": 1}, sampler=_sampler()
+    )
+    missing_uuid_req = _request(policy_version=4, req_id="r2")
+    await delegate_missing_uuid.pre_weight_sync(sync_request=missing_uuid_req)
+    with self.assertRaisesRegex(ValueError, "transfer uuid"):
+      await delegate_missing_uuid.weight_sync(sync_request=missing_uuid_req)
+
+  def test_rejects_non_bool_auto_h2d(self):
+    for bad in (0, 1, "false", None):
+      with self.subTest(auto_h2d=bad):
+        with self.assertRaisesRegex(TypeError, "auto_h2d must be a bool"):
+          raiden_weight_sync_delegate.RaidenWeightSyncDelegate(auto_h2d=bad)
 
   async def test_repeat_phases_bind_exactly_once(self):
     delegate = self._delegate()

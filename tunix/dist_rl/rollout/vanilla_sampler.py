@@ -255,6 +255,7 @@ class VanillaSampler(
       self.raiden_sync_delegate = (
           raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
               server_id=self.server_id,
+              auto_h2d=self.config.weight_sync_auto_h2d,
           )
       )
 

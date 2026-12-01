@@ -1245,6 +1245,24 @@ class VanillaSamplerTest(parameterized.TestCase):
         'tpu_slice_raiden',
     )
     self.assertFalse(sampler_with_raiden.raiden_sync_delegate.is_bounded())
+    self.assertIs(sampler_with_raiden.raiden_sync_delegate._auto_h2d, True)
+
+  def test_weight_sync_auto_h2d_false_wires_to_raiden_delegate(self):
+    sampler_deferred = vanilla_sampler.VanillaSampler(
+        server_id='tpu_slice_raiden_deferred',
+        config=configs.RolloutConfig(
+            kv_cache_size=64,
+            weight_sync_mode=weight_sync.WeightSyncMode.RAIDEN,
+            weight_sync_auto_h2d=False,
+        ),
+        transformer=self.transformer,
+        tokenizer=self.vocab,
+    )
+    self.assertIsNotNone(sampler_deferred.raiden_sync_delegate)
+    self.assertIs(sampler_deferred.raiden_sync_delegate._auto_h2d, False)
+    sync = sampler_deferred.raiden_sync_delegate._synchronizers[0]
+    self.assertIs(sync._auto_h2d, False)
+    self.assertIs(sync._is_destination, True)
 
 
 class SamplerTokenInputTest(absltest.TestCase):
