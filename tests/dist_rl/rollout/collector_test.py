@@ -90,9 +90,13 @@ class _MockSampler(sampler_lib.Sampler):
 
   def __init__(self, token_lengths=None, routed_experts=None):
     self.sampled_requests = []
+    self.released_routes = []
     self.token_lengths = token_lengths or [30, 20]
     self._call_count = 0
     self.routed_experts = routed_experts
+
+  def release_route(self, route_key: str) -> None:
+    self.released_routes.append(route_key)
 
   async def sample(self, req):
     self.sampled_requests.append(req)
@@ -375,6 +379,70 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
       np.testing.assert_array_equal(output.routed_experts[0], mock_routed)
 
     asyncio.run(_run())
+
+  def test_multiturn_episode_forwards_stable_route_key_and_releases(self):
+    sampler = _MockSampler(token_lengths=[10, 10, 10])
+    req = datatypes.RolloutRequest(
+        prompt="multi turn",
+        prompt_id="p_mt",
+        group_index=0,
+        max_turns=3,
+        max_response_length=128,
+    )
+    def _make_engine():
+      return collector.TrajectoryCollectorEngine(
+          traj_id="traj_mt_sticky",
+          request=req,
+          sampler=sampler,
+          env_client=_MultiStepEnv(
+              task={"question": "mt", "answer": "ok"}, max_steps=3
+          ),
+          agent=model_agent.ModelAgent("sys"),
+          tokenizer=_MockTokenizer(),
+          chat_parser=_RecordingParser(),
+          config=base_rollout.RolloutConfig(episode_timeout=10.0),
+      )
+
+    engine_a = _make_engine()
+    engine_b = _make_engine()
+    asyncio.run(engine_a.run_episode())
+
+    keys_a = [r.route_key for r in sampler.sampled_requests]
+    self.assertLen(keys_a, 3)
+    self.assertLen(set(keys_a), 1)
+    self.assertStartsWith(keys_a[0], "traj_mt_sticky#")
+    self.assertEqual(sampler.released_routes, [keys_a[0]])
+
+    # A concurrent collector sharing the same traj_id gets a distinct route_key.
+    sampler.sampled_requests.clear()
+    sampler.released_routes.clear()
+    asyncio.run(engine_b.run_episode())
+    keys_b = [r.route_key for r in sampler.sampled_requests]
+    self.assertNotEqual(keys_b[0], keys_a[0])
+    self.assertEqual(sampler.released_routes, [keys_b[0]])
+
+  def test_run_episode_releases_route_on_sampler_error(self):
+    sampler = _MockSampler()
+    sampler.sample = mock.AsyncMock(side_effect=RuntimeError("sampler boom"))
+    engine = collector.TrajectoryCollectorEngine(
+        traj_id="traj_err",
+        request=datatypes.RolloutRequest(
+            prompt="2+2", prompt_id="p_err", max_turns=1, max_response_length=32
+        ),
+        sampler=sampler,
+        env_client=_MultiStepEnv(
+            task={"question": "2+2", "answer": "4"}, max_steps=1
+        ),
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(episode_timeout=10.0),
+    )
+    with self.assertRaisesRegex(RuntimeError, "sampler boom"):
+      asyncio.run(engine.run_episode())
+    sent_key = sampler.sample.call_args.args[0].route_key
+    self.assertStartsWith(sent_key, "traj_err#")
+    self.assertEqual(sampler.released_routes, [sent_key])
 
 
 class _RecordingSampler:

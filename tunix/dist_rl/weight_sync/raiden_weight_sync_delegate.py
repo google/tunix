@@ -152,17 +152,22 @@ class RaidenWeightSyncDelegate:
       *,
       worker_index: int = 0,
       server_id: str = "rollout",
+      auto_h2d: bool = True,
   ):
+    if not isinstance(auto_h2d, bool):
+      raise TypeError(f"auto_h2d must be a bool, got {auto_h2d!r}")
     # TODO(tunix-dev): add a lock when enabling multiple samplers in one worker.
     # The bound sampler's `config` (a `RolloutConfig`) is the source of truth
     # for `partial_rollout` and `rollout_vllm_free_kv_cache_during_weight_sync`.
     self._sampler = None
+    self._auto_h2d = auto_h2d
 
     self._synchronizers: List[Any] = [
         raiden_synchronizer.RaidenSynchronizer(
             job_name=server_id,
             worker_index=worker_index,
-            auto_h2d=True,
+            auto_h2d=auto_h2d,
+            is_destination=True,
         )
     ]
     self._version = 0
@@ -236,12 +241,14 @@ class RaidenWeightSyncDelegate:
       if not self._tracker.admit(sync_request, "h2d_done"):
         return self._version
 
+    uuid = None if self._auto_h2d else round_uuid(sync_request)
     for sync in self._synchronizers:
       if not sync.bound:
         raise RuntimeError("bind_weight_sync must run before weight_sync")
-      # auto_h2d installs chunks as they arrive; this call is the round's
-      # awaited install, so completion is guaranteed before checksums/post.
-      sync.h2d()
+      # With auto_h2d=True, chunks install as they arrive and h2d() awaits
+      # installation; with auto_h2d=False, transfer staged weights in host DRAM
+      # and h2d(uuid=...) waits for that round's transfer before copying to HBM.
+      sync.h2d(uuid=uuid)
       if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
         logging.info("destination checksums: %s", sync.checksums())
     self._version = sync_request.policy_version

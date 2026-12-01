@@ -36,6 +36,10 @@ class SamplingRequest(datatypes.Request):
       returning routing data. In multi-turn rollouts, set to the cumulative
       length of previously processed tokens to return only newly prefilled
       environment tokens and completion.
+    route_key: Optional sticky routing affinity key (e.g. `traj_id` across
+      multi-turn episodes), assumed unique among concurrently active episodes.
+      When set on a multi-DP sampler, turns sharing `route_key` pin to the same
+      DP engine rank until released via `Sampler.release_route(route_key)`.
     images: Optional image input(s) associated with this prompt.
     audios: Optional audio waveform input(s) associated with this prompt.
   """
@@ -44,6 +48,7 @@ class SamplingRequest(datatypes.Request):
   max_tokens: int | None = None
   cache_salt: str | None = None
   routed_experts_prompt_start: int = 0
+  route_key: str | None = None
   images: Any = None
   audios: Any = None
 
@@ -146,6 +151,19 @@ class Sampler(Protocol):
   ) -> SamplingResponse | Sequence[SamplingResponse]:
     """Generates completions for a batch of prompt conversations concurrently."""
     ...
+
+  def release_route(self, route_key: str) -> None:
+    """Releases any sticky routing affinity associated with `route_key`.
+
+    Default no-op for samplers without stateful multi-turn routing. Multi-DP
+    samplers override this to release per-episode rank pins once an episode
+    completes or aborts.
+
+    Args:
+      route_key: Sticky routing affinity key previously passed on a
+        `SamplingRequest`.
+    """
+    del route_key
 
   # --- Weight Synchronization ---
   def get_target_state(self) -> Any:

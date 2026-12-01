@@ -594,14 +594,15 @@ cluster_config:
     # lineage event logs to it, set `otel_config.enable=true` when launching.
     otel_id: ""
     cpu_machine: "n2-standard-64"
-    # Orchestrator node pool. Empty selects the node by `cpu_machine`.
+    # Orchestrator node pool (only for `orchestrator.jobset_yaml: jobset.cpu.yaml`).
+    # Empty selects the node by `cpu_machine`.
     cpu_nodepool: ""
     # Container image for the trainer/rollout pods; required for target=k8s
     # (`k8s.sh` fails fast when empty). Example launchers set it.
     tunix_image: ""
-    # Compute Engine reservation the TPU pods of a `jobset.*.yaml` trainer or
-    # rollout must run on; empty sets none. A `leaderworkerset.*.yaml` rollout
-    # does not take it.
+    # Compute Engine reservation the TPU pods of a `jobset.*.yaml` orchestrator,
+    # trainer, or rollout must run on; empty sets none. A
+    # `leaderworkerset.*.yaml` rollout does not take it.
     tpu_reservation: ""
     # Fail-fast restarts for the trainer and rollout JobSets: a failed pod fails
     # its Job instead of restarting in place, and JobSet recreates the whole
@@ -618,9 +619,10 @@ cluster_config:
     # worker templates (`leaderworkerset.*.yaml` is not deleted by gang
     # teardown).
     teardown_gang_on_exit: false
-    # tpu7x dynamic slicing for the trainer and rollout JobSets (needs
-    # `jobset.*.yaml` worker templates). `head_nodepool` (requires
-    # `use_dynamic_slicing`) pins the Pathways head pod to a node pool.
+    # tpu7x dynamic slicing for the TPU orchestrator, trainer, and rollout
+    # JobSets (needs `jobset.*.yaml` worker templates). `head_nodepool`
+    # (requires `use_dynamic_slicing`) pins the Pathways head pod to a node
+    # pool.
     use_dynamic_slicing: false
     head_nodepool: ""
     # Without `use_dynamic_slicing`, the Pathways head pod runs on a pw-node
@@ -642,6 +644,16 @@ cluster_config:
       rollout_gcs_dir: ""
       bucket: ""
       save: true
+    orchestrator:
+      # "jobset.cpu.yaml" (CPU node selected by `cpu_nodepool`/`cpu_machine`) or
+      # "jobset.tpu.orchestrator.yaml" (single-host 4-chip TPU node such as
+      # `tpu7x:2x2x1` running CPU-only with `JAX_PLATFORMS=cpu` for high RAM and
+      # high-bandwidth NICs).
+      jobset_yaml: "jobset.cpu.yaml"
+      # Single-host 4-chip TPU slice when `jobset_yaml` is
+      # `jobset.tpu.orchestrator.yaml` (e.g. "tpu7x:2x2x1"); must be empty with
+      # `jobset.cpu.yaml`.
+      tpu_slice: ""
     trainer:
       jobset_yaml: "jobset.pathways.yaml"
       tpu_slice: "tpuv5e:4x4"

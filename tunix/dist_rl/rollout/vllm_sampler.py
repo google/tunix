@@ -24,6 +24,7 @@ Satisfies the open-source Tunix `Sampler` and `WeightSyncDestination` Protocols.
 from __future__ import annotations
 
 import asyncio
+import collections
 from collections.abc import Mapping, Sequence
 import logging
 import os
@@ -197,6 +198,8 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
           " config.rollout_vllm_lora_config. Set data_parallel_size=1 or drop"
           " LoRA."
       )
+    self._data_parallel_size: int = dp_size
+    self._route_to_dp_rank: dict[str, int] = {}
     self._engine_kwargs: dict[str, Any] = engine_kwargs
     self.engine_args: AsyncEngineArgs | None = None
     self.worker_index = worker_index
@@ -266,6 +269,21 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     log_stats_interval_s = float(vllm_envs.VLLM_LOG_STATS_INTERVAL)
     engine = AsyncLLMEngine.from_engine_args(self.engine_args)
     self._engine = engine
+    # Sync routable DP rank count from the live engine config: platforms such as
+    # tpu-inference rewrite data_parallel_size to 1 for single-process SPMD DP,
+    # and hybrid/external/offline modes expose fewer ranks than requested.
+    parallel_config = engine.vllm_config.parallel_config
+    if (
+        parallel_config.data_parallel_external_lb
+        or parallel_config.data_parallel_rank_local is not None
+    ):
+      routable_dp = 1
+    elif parallel_config.local_engines_only:
+      routable_dp = parallel_config.data_parallel_size_local
+    else:
+      routable_dp = parallel_config.data_parallel_size
+    self._data_parallel_size = max(1, int(routable_dp))
+    self._route_to_dp_rank.clear()
     self._is_running = True
     self._log_stats_task = asyncio.create_task(
         _flush_engine_stats_periodically(engine, log_stats_interval_s)
@@ -309,6 +327,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       self._log_stats_task.cancel()
       await asyncio.wait([self._log_stats_task])
       self._log_stats_task = None
+    self._route_to_dp_rank.clear()
     self._engine = None
     self._is_running = False
     logger.info("VllmSampler stopped.")
@@ -581,7 +600,10 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
           engine_prompt = prompt_str
 
       task_gen = self._engine.generate(
-          engine_prompt, vllm_params, request_id=req_id
+          engine_prompt,
+          vllm_params,
+          request_id=req_id,
+          data_parallel_rank=self._resolve_dp_rank(req.route_key),
       )
       pending_tasks.append((req_id, task_gen, expected_prompt_ids))
 
@@ -599,13 +621,46 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     return results[0] if results else base_sampler_lib.SamplingResponse()
 
   # ---------------------------------------------------------------------------
-  # Cache Management
+  # Data-Parallel Sticky Routing & Cache Management
   # ---------------------------------------------------------------------------
 
+  def _resolve_dp_rank(self, route_key: str | None) -> int | None:
+    """Returns a sticky DP rank for `route_key`, or None when unpinned.
+
+    For `data_parallel_size > 1` and a non-empty `route_key` (assumed unique
+    among concurrently active episodes), pins the first turn to the DP rank
+    with the fewest currently pinned route keys and reuses that rank on
+    subsequent turns so multi-turn KV prefix caches stay warm on one engine.
+    Anonymous requests (`route_key` empty/None) remain unpinned so they cannot
+    leak entries without a matching `release_route`.
+
+    Args:
+      route_key: Sticky routing affinity key, or None for unpinned requests.
+
+    Returns:
+      The assigned DP engine rank in `[0, data_parallel_size)`, or `None` when
+      `data_parallel_size <= 1` or `route_key` is empty/None.
+    """
+    if self._data_parallel_size <= 1 or not route_key:
+      return None
+    rank = self._route_to_dp_rank.get(route_key)
+    if rank is None:
+      load = collections.Counter(self._route_to_dp_rank.values())
+      rank = min(range(self._data_parallel_size), key=load.__getitem__)
+      self._route_to_dp_rank[route_key] = rank
+    return rank
+
+  def release_route(self, route_key: str) -> None:
+    """Releases a sticky DP rank pin when an episode completes or aborts."""
+    self._route_to_dp_rank.pop(route_key, None)
+
   async def _clear_prefix_cache(self) -> None:
-    """Purges prefix caching blocks from HBM."""
+    """Purges prefix caching blocks from HBM and clears sticky DP routes."""
     logger.info("Clearing vLLM RadixAttention prefix cache...")
     self._cache_valid = False
+    # Prefix caches are cold after purging; clear pins so surviving episodes
+    # re-spread evenly across DP ranks on their next turn.
+    self._route_to_dp_rank.clear()
     if self._engine is not None:
       await self._engine.reset_prefix_cache()
 
@@ -636,6 +691,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       worker_index: int = 0,
       parallelism: int = 4,
       job_name: str = "rollout",
+      auto_h2d: bool | None = None,
   ) -> None:
     """Binds Raiden to each TPU worker's live weights, in-process.
 
@@ -647,9 +703,28 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     rather than the device buffers actually being served. Binding must
     happen in the worker subprocess instead -- see
     `tpu_worker.TPUWorker.bind_raiden_sync`.
+
+    Args:
+      worker_index: Replicated rollout worker index.
+      parallelism: Raiden TCP transfer parallelism.
+      job_name: Raiden job name for this rollout unit.
+      auto_h2d: Optional override for the TPU worker's Raiden `auto_h2d` mode.
+        When None (the default), omits `auto_h2d` from the worker RPC so older
+        worker wheels keep their default behavior.
     """
+    if auto_h2d is not None and not isinstance(auto_h2d, bool):
+      raise TypeError(f"auto_h2d must be a bool or None, got {auto_h2d!r}")
+    if auto_h2d is None:
+      await self._call_worker_method(
+          "bind_raiden_sync", worker_index, parallelism, job_name
+      )
+      return
     await self._call_worker_method(
-        "bind_raiden_sync", worker_index, parallelism, job_name
+        "bind_raiden_sync",
+        worker_index,
+        parallelism,
+        job_name,
+        auto_h2d=auto_h2d,
     )
 
   async def refresh_model_state_leaves(self) -> None:
@@ -688,10 +763,12 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     if not self.enable_raiden:
       return None
     await self._ensure_started()
+    auto_h2d = False if not self.config.weight_sync_auto_h2d else None
     return await self.bind_raiden_sync(
         worker_index=self.worker_index,
         parallelism=self._parallelism,
         job_name=self.raiden_job_name,
+        auto_h2d=auto_h2d,
     )
 
   async def get_weight_sync_metadata(
@@ -708,12 +785,19 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       )
     await self._ensure_started()
     meta = await self.get_raiden_metadata()
-    return [
+    parsed = [
         weight_sync.WorkUnitMetadata.from_dict(
             raiden_weight_sync_delegate.canonicalize_variable_names(m)
         )
         for m in meta or []
     ]
+    auto_h2d_values = {m.auto_h2d for m in parsed}
+    if len(auto_h2d_values) > 1:
+      raise RuntimeError(
+          f"VllmSampler [{self.server_id}] reported inconsistent auto_h2d"
+          f" values across workers: {sorted(auto_h2d_values, key=repr)}."
+      )
+    return parsed
 
   async def pre_weight_sync(
       self,

@@ -158,6 +158,7 @@
           "top_k": -1,
           "top_p": 1.0,
           "trajectory_store_config": null,
+          "weight_sync_auto_h2d": true,
           "weight_sync_mode": "WeightSyncMode.RAIDEN"
         }
       }
@@ -216,6 +217,7 @@
     {
       "tunix.dist_rl.weight_sync.raiden_weight_sync_delegate.RaidenWeightSyncDelegate": {
         "kwargs": {
+          "auto_h2d": true,
           "server_id": "rollout-0"
         }
       }

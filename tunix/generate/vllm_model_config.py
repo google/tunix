@@ -29,6 +29,11 @@ _GEMMA4_PATTERN = re.compile(
 _QWEN3P5_PATTERN = re.compile(
     r"(?<![a-z0-9])qwen[-_]?3(?:[._]5|p5)(?![a-z0-9])", re.IGNORECASE
 )
+# Keep in sync with
+# tunix.rl.agentic.parser.chat_template_parser.parser._QWEN3P8_PATTERN.
+_QWEN3P8_PATTERN = re.compile(
+    r"(?<![a-z0-9])qwen[-_]?3(?:[._]8|p8)(?![a-z0-9])", re.IGNORECASE
+)
 _QWEN3P5_MOE_PATTERN = re.compile(
     r"(?<![a-z0-9])(?:moe|a[0-9]+b)(?![a-z0-9])", re.IGNORECASE
 )
@@ -125,6 +130,16 @@ def is_qwen3p5_moe_model(model_name: str) -> bool:
   return bool(_QWEN3P5_MOE_PATTERN.search(segment[matches[-1].end() :]))
 
 
+def is_qwen3p8_model(model_name: str) -> bool:
+  """Returns whether `model_name` names a Qwen3.8 variant.
+
+  Args:
+    model_name: Hugging Face model ID, local path, or Tunix selector (e.g.
+      "Qwen/Qwen3.8-2.4T-A95B" or "qwen3p8_2p4t_a95b").
+  """
+  return bool(_QWEN3P8_PATTERN.search(_target_model_segment(model_name)))
+
+
 def validate_vllm_rollout_config(
     model_name: str,
     *,
@@ -152,6 +167,9 @@ def validate_vllm_rollout_config(
     and `tp_size != 1`) and require `init_with_random_weights=True` because
     official `Qwen3.5` checkpoints include `model.visual.*` tensors rejected by
     vLLM's text-only `Qwen3_5ForCausalLM` weight loader.
+  - Tunix `qwen3p8` `vllm_jax` mappings are not yet implemented, so active
+    non-MaxText weight sync for `Qwen3.8` is rejected for both `"vllm"` and
+    `"inprocess_vllm"` samplers.
 
   Args:
     model_name: Rollout model ID or family selector.
@@ -171,14 +189,23 @@ def validate_vllm_rollout_config(
       is paired with active non-MaxText weight sync on `Qwen3.5` or `Gemma4`,
       or if active non-MaxText `Qwen3.5` `inprocess_vllm` weight sync disables
       `init_with_random_weights`.
-    NotImplementedError: If active non-MaxText Qwen3.5 vLLM weight sync uses an
-      MoE Qwen3.5 variant, LoRA adapters, or `tp_size != 1`.
+    NotImplementedError: If active non-MaxText weight sync uses a `Qwen3.8`
+      model with `"vllm"` or `"inprocess_vllm"`, or if active non-MaxText
+      Qwen3.5 vLLM weight sync uses an MoE Qwen3.5 variant, LoRA adapters, or
+      `tp_size != 1`.
   """
   mode = _normalize_weight_sync_mode(weight_sync_mode)
   if not _uses_tunix_weight_sync(
       maxtext_model_name=maxtext_model_name, weight_sync_mode=mode
   ):
     return
+  if sampler_type in ("vllm", "inprocess_vllm") and is_qwen3p8_model(
+      model_name
+  ):
+    raise NotImplementedError(
+        "Qwen3.8 vLLM rollout weight sync without MaxText is not yet"
+        f" implemented for {model_name!r}; use MaxText."
+    )
   if sampler_type == "vllm" and (
       is_qwen3p5_model(model_name) or is_gemma4_model(model_name)
   ):
@@ -240,10 +267,11 @@ def vllm_mapping_config_for_model(
     an empty `MappingConfig()` when Tunix weight sync is inactive.
 
   Raises:
-    NotImplementedError: If `model_name` is a Qwen3.5 MoE variant and Tunix
-      weight sync is active (or `weight_sync_mode` is omitted without MaxText).
+    NotImplementedError: If `model_name` is a Qwen3.8 model or a Qwen3.5 MoE
+      variant and Tunix weight sync is active (or `weight_sync_mode` is omitted
+      without MaxText).
     ValueError: If `weight_sync_mode` is invalid or `model_name` does not belong
-      to Qwen3, Qwen3.5, or Gemma4 when Tunix weight sync is active.
+      to Qwen3, Qwen3.5, Qwen3.8, or Gemma4 when Tunix weight sync is active.
   """
   if not _uses_tunix_weight_sync(
       maxtext_model_name=maxtext_model_name,
@@ -256,6 +284,11 @@ def vllm_mapping_config_for_model(
     )
 
     return mappings_lib.MappingConfig(**gemma4_mapping.VLLM_JAX_MAPPING)
+  if is_qwen3p8_model(model_name):
+    raise NotImplementedError(
+        "Qwen3.8 vLLM JAX weight mapping is not yet implemented for"
+        f" {model_name!r}."
+    )
   if is_qwen3p5_model(model_name):
     if is_qwen3p5_moe_model(model_name):
       raise NotImplementedError(

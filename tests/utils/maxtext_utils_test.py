@@ -785,6 +785,96 @@ class MaxTextUtilsTest(absltest.TestCase):
       argv = self._build_config_argv()
     self.assertNotIn("use_ring_of_experts=true", argv)
 
+  def _build_moe_config_argv(self, **kwargs):
+    mock_pyconfig = mock.MagicMock()
+    mock_pyconfig.initialize.return_value = mock.MagicMock()
+    mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
+    mock_compute = mock.MagicMock(return_value=2048)
+    mock_convert_utils = mock.MagicMock(compute_padded_moe_mlp_dim=mock_compute)
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+        mock.patch(
+            "builtins.open",
+            mock.mock_open(
+                read_data="base_num_kv_heads: 4\nbase_moe_mlp_dim: 2048\n"
+            ),
+        ),
+        mock.patch.dict(
+            "sys.modules",
+            {
+                "maxtext.src.maxtext.integration.vllm.convert_utils": (
+                    mock_convert_utils
+                ),
+                "maxtext.integration.vllm.convert_utils": mock_convert_utils,
+            },
+        ),
+    ):
+      maxtext_utils.build_maxtext_config(
+          model_name="qwen3.8-2.4t-a95b", **kwargs
+      )
+    return mock_pyconfig.initialize.call_args[0][0], mock_compute
+
+  def test_vllm_torch_skips_kv_replication_and_moe_auto_padding(self):
+    argv, mock_compute = self._build_moe_config_argv(
+        base_num_kv_heads=4,
+        rollout_mesh_tp=8,
+        extra_flags=("rollout_backend=vllm_torch",),
+    )
+    mock_compute.assert_not_called()
+    self.assertEmpty(
+        [a for a in argv if a.startswith("padded_base_moe_mlp_dim=")]
+    )
+    self.assertIn("base_num_kv_heads=4", argv)
+    self.assertNotIn("base_num_kv_heads=8", argv)
+    self.assertIn("rollout_tensor_parallelism=8", argv)
+    self.assertIn("rollout_backend=vllm_torch", argv)
+
+    # With base_num_kv_heads omitted and converter keys also set in extra_flags,
+    # neither trainer KV replication nor MoE auto-padding fires.
+    argv_implicit, mock_compute_implicit = self._build_moe_config_argv(
+        rollout_mesh_tp=8,
+        extra_flags=(
+            "rollout_backend=vllm_torch",
+            "kv_tp_size=1",
+            "moe_mlp_tp_size=1",
+        ),
+    )
+    mock_compute_implicit.assert_not_called()
+    self.assertEmpty([a for a in argv_implicit if a.startswith("base_num_kv_")])
+    self.assertNotIn("override_model_config=True", argv_implicit)
+
+    # Default and `vllm_torchax` backends still replicate KV heads up to
+    # rollout_mesh_tp and call MoE auto-padding (exact match, not prefix).
+    for extra_flags in ((), ("rollout_backend=vllm_torchax",)):
+      with self.subTest(extra_flags=extra_flags):
+        argv_default, mock_compute_default = self._build_moe_config_argv(
+            base_num_kv_heads=4,
+            rollout_mesh_tp=8,
+            extra_flags=extra_flags,
+        )
+        mock_compute_default.assert_called_once_with(2048, 8)
+        self.assertIn("base_num_kv_heads=8", argv_default)
+        self.assertIn("override_model_config=True", argv_default)
+
+  def test_extra_flags_kv_tp_size_is_pass_through(self):
+    # MaxText's `kv_tp_size` in extra_flags configures sync-time weight
+    # conversion (e.g. mlperf_397b_256_v7x) and must not replicate trainer KV
+    # heads in `build_maxtext_config`.
+    argv, _ = self._build_moe_config_argv(
+        base_num_kv_heads=2,
+        rollout_mesh_tp=1,
+        prefuse_moe_weights=True,
+        extra_flags=("kv_tp_size=8",),
+    )
+    self.assertIn("base_num_kv_heads=2", argv)
+    self.assertNotIn("base_num_kv_heads=8", argv)
+    self.assertIn("kv_tp_size=8", argv)
+
   def test_vllm_additional_config_returns_routed_experts_only_when_asked(self):
     default = maxtext_utils.build_vllm_maxtext_additional_config(
         "qwen3-30b-a3b"

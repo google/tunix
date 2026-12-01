@@ -285,6 +285,41 @@ class ConfigsTest(absltest.TestCase):
       ):
         configs.RolloutConfig(weight_sync_mode=bad_mode)
 
+  def test_rollout_config_auto_h2d_validation(self):
+    self.assertTrue(configs.RolloutConfig().weight_sync_auto_h2d)
+    self.assertFalse(
+        configs.RolloutConfig(
+            weight_sync_mode="raiden",
+            weight_sync_auto_h2d=False,
+        ).weight_sync_auto_h2d
+    )
+    self.assertFalse(
+        configs.RolloutConfig(
+            weight_sync_mode=datatypes.WeightSyncMode.RAIDEN,
+            weight_sync_auto_h2d=False,
+        ).weight_sync_auto_h2d
+    )
+
+    for bad_flag in (1, 0, "false", None):
+      with self.subTest(bad_flag=bad_flag):
+        with self.assertRaisesRegex(
+            TypeError, "weight_sync_auto_h2d must be a bool"
+        ):
+          configs.RolloutConfig(
+              weight_sync_mode="raiden",
+              weight_sync_auto_h2d=bad_flag,
+          )
+
+    for non_raiden_mode in ("none", "noop", "in_memory", "fs", "nccl"):
+      with self.subTest(mode=non_raiden_mode):
+        with self.assertRaisesRegex(
+            ValueError, "weight_sync_auto_h2d=False requires"
+        ):
+          configs.RolloutConfig(
+              weight_sync_mode=non_raiden_mode,
+              weight_sync_auto_h2d=False,
+          )
+
   def test_rollout_config_validates_sampling_settings(self):
     configs.RolloutConfig(temperature=0.0, top_p=None, top_k=-1)
     configs.RolloutConfig(temperature=1.5, top_p=1.0, top_k=0)

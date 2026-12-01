@@ -903,6 +903,32 @@ class RoutedExpertsTest(absltest.TestCase):
     self.assertEqual(moe_sampler.routed_experts_shape(), (61, 8))
     inner_sampler.routed_experts_shape.assert_called_once_with()
 
+  def test_weight_sync_auto_h2d_false_wires_to_raiden_delegate(self):
+    default_sampler = inprocess_vllm_sampler.InprocessVllmSampler(
+        server_id="inproc_default",
+        tokenizer=mock.MagicMock(),
+        config=configs.RolloutConfig(
+            weight_sync_mode=weight_sync.WeightSyncMode.RAIDEN,
+        ),
+    )
+    self.assertIs(default_sampler.raiden_sync_delegate._auto_h2d, True)
+    self.assertIs(
+        default_sampler.raiden_sync_delegate._synchronizers[0]._auto_h2d, True
+    )
+
+    deferred_sampler = inprocess_vllm_sampler.InprocessVllmSampler(
+        server_id="inproc_deferred",
+        tokenizer=mock.MagicMock(),
+        config=configs.RolloutConfig(
+            weight_sync_mode=weight_sync.WeightSyncMode.RAIDEN,
+            weight_sync_auto_h2d=False,
+        ),
+    )
+    self.assertIs(deferred_sampler.raiden_sync_delegate._auto_h2d, False)
+    sync = deferred_sampler.raiden_sync_delegate._synchronizers[0]
+    self.assertIs(sync._auto_h2d, False)
+    self.assertIs(sync._is_destination, True)
+
 
 if __name__ == "__main__":
   absltest.main()

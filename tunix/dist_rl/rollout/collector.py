@@ -162,6 +162,9 @@ class TrajectoryCollectorEngine:
     self._episode_cache_salt = None
     sampler_time_s = 0.0
     is_first_model_call = True
+    # Scope route_key per collector instance (matching RolloutManager.slot_key)
+    # so concurrent duplicate-traj_id episodes never share or unpin each other.
+    route_key = f"{self.traj_id}#{id(self):x}"
 
     # Note: model_call is an async coroutine callback invoked directly by
     # TrajectoryCollectEngine on the asyncio event loop without blocking
@@ -207,6 +210,7 @@ class TrajectoryCollectorEngine:
           max_tokens=max_tokens,
           cache_salt=cache_salt,
           routed_experts_prompt_start=routed_experts_prompt_start,
+          route_key=route_key,
       )
       sample_start = time.perf_counter()
       try:
@@ -272,7 +276,14 @@ class TrajectoryCollectorEngine:
         routed_experts_num_experts=self.config.routed_experts_num_experts,
     )
     self._inner_engine = inner_engine
-    rl_traj = await inner_engine.collect(mode="Token")
+    try:
+      rl_traj = await inner_engine.collect(mode="Token")
+    finally:
+      # Sampler is a typing.Protocol, so duck-typed structural conformers that
+      # do not nominally subclass Sampler omit release_route.
+      release_route = getattr(self.sampler, "release_route", None)
+      if callable(release_route):
+        release_route(route_key)
     self.is_done = True
     return self._convert_to_trajectory(rl_traj, sampler_time_s=sampler_time_s)
 

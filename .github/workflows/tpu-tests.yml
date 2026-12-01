@@ -179,7 +179,7 @@ jobs:
         run: |
           # This category is to catch tests added but not covered by CI yet. Whenever you add new folders under tests/, please add a new category above and skip those tests here.
           # CPU-offloaded directories (perf, utils, common, diffusion, examples, processors, tests, sft, distillation, rl) are run in cpu-tests.yml.
-          python -m pytest tests/ -v --tb=short --ignore=tests/perf/ --ignore=tests/model_alignment/ --ignore=tests/models/ --ignore=tests/cli/ --ignore=tests/utils/ --ignore=tests/common/ --ignore=tests/diffusion/ --ignore=tests/examples/ --ignore=tests/processors/ --ignore=tests/tests/ --ignore=tests/generate/ --ignore=tests/sft/ --ignore=tests/distillation/ --ignore=tests/rl/ --ignore=tests/smoke_tests/ --ignore=tests/dist_rl/ --ignore=tests/experimental/ --ignore=tests/zero_tim_kernel/ || code=$?
+          python -m pytest tests/ -v --tb=short --ignore=tests/perf/ --ignore=tests/model_alignment/ --ignore=tests/models/ --ignore=tests/cli/ --ignore=tests/utils/ --ignore=tests/common/ --ignore=tests/diffusion/ --ignore=tests/examples/ --ignore=tests/processors/ --ignore=tests/tests/ --ignore=tests/generate/ --ignore=tests/sft/ --ignore=tests/distillation/ --ignore=tests/rl/ --ignore=tests/smoke_tests/ --ignore=tests/dist_rl/ --ignore=tests/experimental/ || code=$?
           if [ "${code:-0}" = "5" ]; then
             echo "No tests collected (expected)."
             exit 0

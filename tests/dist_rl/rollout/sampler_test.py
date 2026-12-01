@@ -43,6 +43,7 @@ def _sampling_request() -> base_sampler_lib.SamplingRequest:
       prompt="Solve 2+2",
       request_id="req-sample-42",
       max_tokens=64,
+      route_key="traj_prompt_42_g0",
       metadata={"priority": "high"},
   )
 
@@ -89,6 +90,7 @@ class SamplerTest(absltest.TestCase):
     self.assertEqual(restored.prompt, original.prompt)
     self.assertEqual(restored.metadata, original.metadata)
     self.assertEqual(restored.max_tokens, original.max_tokens)
+    self.assertEqual(restored.route_key, original.route_key)
 
   def test_sampling_response_round_trips_through_cloudpickle(self):
     original = _sample_response()

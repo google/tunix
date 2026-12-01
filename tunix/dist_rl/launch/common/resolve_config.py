@@ -288,8 +288,13 @@ def finalize_dist_config(
   """
   _finalize_dist_defaults(hp)
   _validate_local_settings(hp)
-  _validate_dist_invariants(hp)
+  _check_choice(
+      "weight_sync_config.mode",
+      hp.config_mapping("weight_sync_config")["mode"],
+      tuple(mode.value for mode in common_datatypes.WeightSyncMode),
+  )
   cluster_targets = resolve_cluster_targets(hp)
+  _validate_dist_invariants(hp, cluster_targets)
   cluster = _mutable_section(hp, "cluster_config")
   local = cluster["local"]
   if (
@@ -765,6 +770,10 @@ _K8S_JOBSET_ONLY_KEYS: Final[tuple[str, ...]] = (
     "teardown_gang_on_exit",
     "use_dynamic_slicing",
 )
+_ORCHESTRATOR_JOBSET_YAMLS: Final[tuple[str, ...]] = (
+    "jobset.cpu.yaml",
+    "jobset.tpu.orchestrator.yaml",
+)
 
 
 def _validate_k8s_scalars(hp: cli_config.HyperParameters) -> None:
@@ -821,7 +830,55 @@ def _head_excluded_nodepools(k8s: Mapping[str, object]) -> str:
   return ",".join(pools)
 
 
-def _validate_k8s_worker_jobsets(hp: cli_config.HyperParameters) -> None:
+def _validate_k8s_orchestrator(k8s: Mapping[str, Any]) -> None:
+  """Validates `cluster_config.k8s.orchestrator` placement settings."""
+  orch = k8s["orchestrator"]
+  if not isinstance(orch, Mapping) or set(orch) != {"jobset_yaml", "tpu_slice"}:
+    raise TypeError(
+        "cluster_config.k8s.orchestrator must be a mapping of `jobset_yaml`"
+        f" and `tpu_slice`, got {orch!r}."
+    )
+  for field in ("jobset_yaml", "tpu_slice"):
+    if not isinstance(orch[field], str):
+      raise TypeError(
+          f"cluster_config.k8s.orchestrator.{field} must be a str, got"
+          f" {orch[field]!r}."
+      )
+  jobset_yaml = orch["jobset_yaml"]
+  tpu_slice = orch["tpu_slice"]
+  _check_choice(
+      "cluster_config.k8s.orchestrator.jobset_yaml",
+      jobset_yaml,
+      _ORCHESTRATOR_JOBSET_YAMLS,
+  )
+  if jobset_yaml == "jobset.cpu.yaml":
+    if tpu_slice:
+      raise ValueError(
+          "cluster_config.k8s.orchestrator.tpu_slice requires"
+          " cluster_config.k8s.orchestrator.jobset_yaml="
+          "'jobset.tpu.orchestrator.yaml', got"
+          f" jobset_yaml={jobset_yaml!r} with tpu_slice={tpu_slice!r}."
+      )
+    return
+  try:
+    yaml_generator.validate_tpu_orchestrator_slice(tpu_slice)
+  except ValueError as exc:
+    raise ValueError(
+        f"cluster_config.k8s.orchestrator.tpu_slice={tpu_slice!r} is invalid:"
+        f" {exc}"
+    ) from exc
+  if k8s["cpu_nodepool"]:
+    raise ValueError(
+        "cluster_config.k8s.cpu_nodepool only applies when"
+        " cluster_config.k8s.orchestrator.jobset_yaml='jobset.cpu.yaml'; clear"
+        " cpu_nodepool when placing the orchestrator on a TPU slice."
+    )
+
+
+def _validate_k8s_worker_jobsets(
+    hp: cli_config.HyperParameters,
+    cluster_targets: execution_target.ClusterTargets,
+) -> None:
   """Rejects `cluster_config.k8s` settings the worker templates cannot render.
 
   `k8s.sh` applies the orchestrator JobSet before it renders the trainer and
@@ -830,19 +887,32 @@ def _validate_k8s_worker_jobsets(hp: cli_config.HyperParameters) -> None:
 
   Args:
     hp: Loaded configuration.
+    cluster_targets: Resolved per-role execution targets.
 
   Raises:
     TypeError: If `head_excluded_nodepools` is not a list of str.
     ValueError: If `target` is "k8s" and `run_id` is not a valid K8s label
       value when `teardown_gang_on_exit` is enabled, `head_nodepool` is set
       without `use_dynamic_slicing`, `head_excluded_nodepools` is set with
-      `use_dynamic_slicing` or names an invalid node pool, or a JobSet-only
-      setting is enabled with a `leaderworkerset.*.yaml` worker template.
+      `use_dynamic_slicing` or names an invalid node pool, a JobSet-only
+      setting is enabled with a `leaderworkerset.*.yaml` worker template, or
+      `torch:tpu` rollout uses a template other than `jobset.mcjax.ray.yaml`.
   """
   cluster = hp.config_mapping("cluster_config")
   if cluster["target"] != "k8s":
     return
   k8s = cluster["k8s"]
+  _validate_k8s_orchestrator(k8s)
+  if (
+      cluster_targets.rollout == execution_target.TORCH_TPU
+      and k8s["rollout"]["jobset_yaml"] != "jobset.mcjax.ray.yaml"
+  ):
+    raise ValueError(
+        "execution_targets.rollout='torch:tpu' on cluster_config.target='k8s'"
+        " requires cluster_config.k8s.rollout.jobset_yaml="
+        "'jobset.mcjax.ray.yaml', got"
+        f" {k8s['rollout']['jobset_yaml']!r}."
+    )
   if k8s["teardown_gang_on_exit"]:
     try:
       yaml_generator.validate_gang_id(str(cluster["run_id"]))
@@ -1432,14 +1502,17 @@ def _validate_drop_zero_variance_settings(grpo: Mapping[str, Any]) -> None:
       )
 
 
-def _validate_dist_invariants(hp: cli_config.HyperParameters) -> None:
+def _validate_dist_invariants(
+    hp: cli_config.HyperParameters,
+    cluster_targets: execution_target.ClusterTargets,
+) -> None:
   """Validates cross-field invariants across trainer and rollout configs."""
   # TODO(noghabi): Check which of these checks can be consolidated with the
   # `tunix.cli` validations or left to the constructors that consume them.
   _validate_rollout_cache_settings(hp)
   _validate_k8s_jax_cache_gcs(hp)
   _validate_k8s_scalars(hp)
-  _validate_k8s_worker_jobsets(hp)
+  _validate_k8s_worker_jobsets(hp, cluster_targets)
   _validate_rollout_replicas(hp)
   _validate_role_env(hp)
   _reject_unimplemented_settings(hp)
@@ -1525,12 +1598,7 @@ def _validate_dist_invariants(hp: cli_config.HyperParameters) -> None:
           " trajectory_group_order='trajectory_completion'."
       )
   _validate_drop_zero_variance_settings(grpo)
-  _check_choice(
-      "weight_sync_config.mode",
-      hp.config_mapping("weight_sync_config")["mode"],
-      tuple(mode.value for mode in common_datatypes.WeightSyncMode),
-  )
-  _validate_maxtext_pairing(hp)
+  _validate_maxtext_pairing(hp, cluster_targets)
   _validate_maxtext_model_names(hp)
   _validate_maxtext_extra_config(hp)
   _validate_maxtext_skip_step_kwargs(hp)
@@ -1573,33 +1641,67 @@ def _validate_dist_invariants(hp: cli_config.HyperParameters) -> None:
       )
 
 
-def _validate_maxtext_pairing(hp: cli_config.HyperParameters) -> None:
-  """Requires a MaxText trainer and a MaxText rollout, or neither.
+def _validate_maxtext_pairing(
+    hp: cli_config.HyperParameters,
+    cluster_targets: execution_target.ClusterTargets,
+) -> None:
+  """Validates actor/rollout `model_source` pairing for the rollout target.
 
-  `model_source: maxtext` selects MaxText's model implementation, and with it
-  MaxText's parameter names; other sources load the same checkpoint into Tunix
-  or vLLM implementations, whose names differ. Weight sync pairs trainer and
-  rollout parameters by name, so both mixes pair nothing: a MaxText trainer
-  with a non-MaxText rollout (e.g. only `actor_model_config.model_source` set),
-  and a Tunix trainer with vLLM's `MaxTextForCausalLM`. Set
-  `model_config.model_source` to set both roles.
+  For a JAX rollout (`tpu-inference`), `model_source: maxtext` selects
+  MaxText's model implementation and parameter names, so active weight sync
+  requires both actor and rollout to use `"maxtext"` or neither.
+
+  For a `torch:tpu` rollout (`vllm-torchtpu`), `MaxTextForCausalLM` is not
+  available, so `rollout_model_config.model_source` must not be `"maxtext"`,
+  and active weight sync from a MaxText actor requires
+  `weight_sync_config.use_weight_converter: true` to translate MaxText tensors
+  into `vllm-torchtpu` parameter names and quantization formats.
 
   Args:
     hp: Loaded configuration.
+    cluster_targets: Resolved per-role execution targets.
 
   Raises:
-    ValueError: If weight sync is on and exactly one of
-      `actor_model_config.model_source` and `rollout_model_config.model_source`
-      is "maxtext".
+    TypeError: If `weight_sync_config.use_weight_converter` is not a bool when
+      validating active MaxText-to-`torch:tpu` weight sync.
+    ValueError: If `torch:tpu` rollout specifies `model_source='maxtext'`,
+      weight sync from a MaxText trainer to a `torch:tpu` rollout disables the
+      weight converter, or a non-`torch:tpu` rollout with active weight sync
+      mismatches `"maxtext"` between actor and rollout.
   """
   mode = hp.config_mapping("weight_sync_config")["mode"]
-  if mode in (
+  active_sync = mode not in (
       common_datatypes.WeightSyncMode.NONE.value,
       common_datatypes.WeightSyncMode.NOOP.value,
-  ):
-    return
+  )
   actor_source = hp.config_mapping("actor_model_config")["model_source"]
   rollout_source = hp.config_mapping("rollout_model_config")["model_source"]
+  if cluster_targets.rollout == execution_target.TORCH_TPU:
+    if rollout_source == "maxtext":
+      raise ValueError(
+          "execution_targets.rollout='torch:tpu' cannot use"
+          " rollout_model_config.model_source='maxtext' (MaxTextForCausalLM"
+          " requires a JAX rollout); set rollout_model_config.model_source to"
+          " 'huggingface' or 'gcs'."
+      )
+    if active_sync and actor_source == "maxtext":
+      use_converter = hp.config_mapping("weight_sync_config")[
+          "use_weight_converter"
+      ]
+      if not isinstance(use_converter, bool):
+        raise TypeError(
+            "weight_sync_config.use_weight_converter must be a bool, got"
+            f" {use_converter!r}."
+        )
+      if not use_converter:
+        raise ValueError(
+            f"weight_sync_config.mode={mode!r} from a MaxText trainer"
+            " (actor_model_config.model_source='maxtext') to a 'torch:tpu'"
+            " rollout requires weight_sync_config.use_weight_converter=true."
+        )
+    return
+  if not active_sync:
+    return
   if (actor_source == "maxtext") != (rollout_source == "maxtext"):
     raise ValueError(
         f"weight_sync_config.mode={mode!r} pairs trainer and rollout tensors by"
@@ -2400,6 +2502,7 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
   local = cli_config.to_str_dict(cluster["local"])
   k8s = cli_config.to_str_dict(cluster["k8s"])
   jax_cache = cli_config.to_str_dict(k8s["jax_cache"])
+  k8s_orchestrator = cli_config.to_str_dict(k8s["orchestrator"])
   k8s_trainer = cli_config.to_str_dict(k8s["trainer"])
   k8s_rollout = cli_config.to_str_dict(k8s["rollout"])
   pathways = cli_config.to_str_dict(cluster["pathways"])
@@ -2467,7 +2570,10 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
       "ROLLOUT_PORT": roles["rollout"]["port"],
       "INFERENCE_PORT": roles["inference"]["port"],
       "OTEL_PORT": cluster["ports"]["otel"],
+      "OTEL_ENABLE": otel["enable"],
       "OTEL_GOOGLECLOUD": otel["googlecloud"],
+      "OTEL_DASHBOARD_ID": otel["dashboard_id"],
+      "OTEL_DASHBOARD_PROJECT": otel["dashboard_project"],
       "ACTOR_MAXTEXT_MODEL_NAME": (
           actor["kwargs"]["maxtext_model_name"]
           if actor["model_source"] == "maxtext"
@@ -2553,6 +2659,8 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
       "K8S_USE_DYNAMIC_SLICING": k8s["use_dynamic_slicing"],
       "K8S_HEAD_NODEPOOL": k8s["head_nodepool"],
       "K8S_HEAD_EXCLUDED_NODEPOOLS": _head_excluded_nodepools(k8s),
+      "K8S_ORCHESTRATOR_JOBSET_YAML": k8s_orchestrator["jobset_yaml"],
+      "K8S_ORCHESTRATOR_TPU_SLICE": k8s_orchestrator["tpu_slice"],
       "K8S_TRAINER_JOBSET_YAML": k8s_trainer["jobset_yaml"],
       "K8S_TRAINER_TPU_SLICE": k8s_trainer["tpu_slice"],
       "K8S_ROLLOUT_JOBSET_YAML": k8s_rollout["jobset_yaml"],
