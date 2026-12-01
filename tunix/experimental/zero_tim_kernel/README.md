@@ -399,8 +399,21 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
         single 1024-column neighbor halo exchange (`lax.ppermute`) aligns every
         rank onto the exact global 1024-column tiles, eliminating `[M, V]`
         all-gathers while remaining 100% bitwise identical to the unsharded
-        normalizer.
-*   **Tests**: `canonical_logsoftmax_test.py`, `qwen3_model_canon_test.py`.
+        normalizer. The realigned `[M, V/TP]` shard is never materialized:
+        `_shifted_tile_stage` loads aligned 1024-column
+        blocks of the unpadded shard plus the next block and rotates them by the
+        rank's offset in VMEM (`pltpu.roll`), so each interior tile holds the
+        same 1024 global columns as before; only the few tiles at the shard end
+        (which reach into the neighbor halo, or exist on some ranks only) come
+        from a small boundary window.
+    *   **Token-column gradient**: The backward of
+        `token_logprobs` / `vocab_parallel_token_logprobs` adds the cotangent at
+        the target column with an iota-compare `where` (bitwise the same as the
+        scatter-add it replaces), which XLA fuses into the `softmax * cotangent`
+        elementwise pass instead of materializing an `f32` `[M, V/TP]` buffer.
+*   **Tests**: `canonical_logsoftmax_test.py`,
+    `canonical_logsoftmax_tpu_test.py` (compiled kernels, `TP = 2 / 4`),
+    `qwen3_model_canon_test.py`.
 
 #### Op T4 — Token Sampling & Temperature Contract (`_forward_sample`, `next_token_logprobs`)
 *   **Why Stock Drifts**: Even when `compute_final_logits` is bitwise identical
