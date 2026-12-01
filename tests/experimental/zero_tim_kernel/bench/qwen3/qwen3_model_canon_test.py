@@ -18,7 +18,9 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import math
 import os
+import re
 import typing
 from unittest import mock
 
@@ -104,6 +106,103 @@ def _tp_mesh(tp_size: int) -> jax.sharding.Mesh:
 
 def _interpret() -> bool:
   return test_utils.is_interpret_default()
+
+
+# Cross-process fingerprint inputs (`_fingerprint_tokens`,
+# `_init_fingerprint_weights`). The sha256 fingerprints printed by the TPU
+# acceptance tests are only comparable across XLA / JAX versions if their
+# inputs are: `jax.random.normal` / `uniform` run XLA-compiled arithmetic
+# (`erf_inv` polynomial, affine maps, f32 -> bf16 rounding) whose last bit
+# can move with the compiler. Across an XLA / JAX upgrade every fingerprint
+# changed while all Zero-TIM invariants held, and the same-seed op benchmark
+# showed the device-generated inputs (not the kernels) moving. These
+# inputs come from NumPy's frozen legacy `RandomState` stream as small
+# integers times a power of two, which every backend represents exactly in
+# bf16, so they are identical bits on any host, device and toolchain.
+_FINGERPRINT_LEVELS = 64
+
+
+def _fingerprint_tokens(shape: tuple[int, ...], vocab_size: int) -> jax.Array:
+  """Token ids from NumPy's frozen legacy stream (backend-independent)."""
+  rng = np.random.RandomState(2026)
+  return jnp.asarray(rng.randint(0, vocab_size, size=shape), dtype=jnp.int32)
+
+
+def _dyadic_uniform(
+    rng: np.random.RandomState, shape: tuple[int, ...], std: float
+) -> np.ndarray:
+  """`k * 2**e` with `k` uniform in `[-L, L]`: exact in bf16, stddev ~`std`.
+
+  `e` is the largest exponent whose stddev does not exceed `std` (up to the
+  `sqrt(1 + 1/L)` of a discrete uniform), so the scale is within 2x of `std`.
+
+  Args:
+    rng: The host stream.
+    shape: Output shape.
+    std: Target standard deviation.
+
+  Returns:
+    float32 values, each exactly representable in bf16.
+  """
+  levels = _FINGERPRINT_LEVELS
+  exponent = math.floor(math.log2(std * math.sqrt(3.0) / levels))
+  k = rng.randint(-levels, levels + 1, size=shape).astype(np.float32)
+  return k * np.float32(2.0**exponent)
+
+
+def _init_fingerprint_weights(model: qwen3_canon.Qwen3Canon, seed: int) -> None:
+  """`init_non_zero_mlp_weights` placement with host-exact weight values.
+
+  Runs `init_non_zero_mlp_weights` (TP placement, unit norm gammas) and then
+  overwrites every floating-point matrix / tensor parameter with
+  `_dyadic_uniform` values of the same fan-in scale, generated in parameter
+  path order and placed with the parameter's sharding.
+
+  Args:
+    model: The model to initialize in place (under its TP mesh).
+    seed: Seed of the host `RandomState` stream.
+  """
+  qwen3_canon.init_non_zero_mlp_weights(model, seed=seed)
+  rng = np.random.RandomState(seed)
+
+  def regenerate(path, x):
+    if x.ndim < 2 or not jnp.issubdtype(x.dtype, jnp.floating):
+      return x
+    name = jax.tree_util.keystr(path)
+    shape = tuple(map(int, x.shape))
+    if 'embedder' in name:  # [V, D]
+      std = 0.8 * shape[1] ** -0.5
+    elif 'lm_head' in name:  # [D, V]
+      std = shape[0] ** -0.5
+    elif 'o_proj' in name:  # [N, H, D]
+      std = 0.8 * (shape[0] * shape[1]) ** -0.5
+    else:  # q/k/v [D, N, H] and the MLP kernels [in, out]
+      std = 0.8 * shape[0] ** -0.5
+    host = _dyadic_uniform(rng, shape, std).astype(x.dtype)
+    return jax.device_put(host, x.sharding)
+
+  state = nnx.state(model, nnx.Param)
+  nnx.update(model, jax.tree_util.tree_map_with_path(regenerate, state))
+
+
+def _hlo_op_count(stablehlo_text: str, op: str) -> int:
+  """Number of `stablehlo.<op>` instructions in lowered StableHLO text."""
+  return len(re.findall(rf'stablehlo\.{op}\b', stablehlo_text))
+
+
+def _input_digests(
+    model: qwen3_canon.Qwen3Canon, tokens: jax.Array
+) -> tuple[str, str]:
+  """sha256[:16] of the parameter state (path order) and of the tokens."""
+  h = hashlib.sha256()
+  leaves = jax.tree_util.tree_leaves_with_path(nnx.state(model, nnx.Param))
+  for path, x in leaves:
+    h.update(jax.tree_util.keystr(path).encode())
+    h.update(np.ascontiguousarray(jax.device_get(x)).tobytes())
+  tokens_sha = hashlib.sha256(
+      np.ascontiguousarray(np.asarray(tokens)).tobytes()
+  ).hexdigest()[:16]
+  return h.hexdigest()[:16], tokens_sha
 
 
 # Matches any HLO `all-gather` / `all-gather-start` whose `replica_groups`
@@ -1037,19 +1136,26 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     # association orders), not a neutral switch (see `canon_attention_test`).
     np.testing.assert_allclose(float(off_norm), float(on_norm), rtol=grad_rtol)
 
-  @parameterized.named_parameters(('gather', None), ('scatter', 0))
-  def test_virtual_tp_shards_sum_is_tp_invariant(self, scatter_min_m):
+  @parameterized.named_parameters(
+      ('gather', None, None),
+      ('scatter', 0, None),
+      ('collective_matmul', 0, 0),
+  )
+  def test_virtual_tp_shards_sum_is_tp_invariant(self, scatter_min_m, cm_min_m):
     """`VIRTUAL_TP_SHARDS=4`: TP=1/2/4 contract-parallel sums are bitwise equal.
 
-    Every TP degree projects the same four K slices (identical operand shapes,
-    so even interpret-mode dots agree) and adds the four bf16 partials in
-    slice order; GATHER and SCATTER collectives give the same chain.
-    Gradients are the dense ones up to bf16 rounding.
+    Every TP degree projects the same four K slices (dyadic `[-16, 16] / 64`
+    bf16 operands keep each slice's f32 dot exact and order-invariant even when
+    `COLLECTIVE_MATMUL` chunks rows, while still exercising non-associative
+    bf16 rounding across the 4-slice sum) and adds the four bf16 partials in
+    slice order; GATHER, SCATTER, and COLLECTIVE_MATMUL (falling back to
+    SCATTER when `per_rank > 1`) produce the same chain. Gradients are the
+    dense ones up to bf16 rounding.
     """
     rng = np.random.default_rng(17)
     m, k, n = 16, 1024, 256
-    a2 = jnp.asarray(rng.standard_normal((m, k)), jnp.bfloat16)
-    w2 = jnp.asarray(rng.standard_normal((k, n)) * 0.05, jnp.bfloat16)
+    a2 = jnp.asarray(rng.integers(-16, 17, size=(m, k)) / 64.0, jnp.bfloat16)
+    w2 = jnp.asarray(rng.integers(-16, 17, size=(k, n)) / 64.0, jnp.bfloat16)
     cot = jnp.asarray(rng.standard_normal((m, n)), jnp.float32)
 
     def local_mm(a, w):
@@ -1077,6 +1183,7 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
         )(a, w)
 
       with mesh if mesh is not None else contextlib.nullcontext():
+        hlo = jax.jit(f).lower(a2, w2).as_text()
         out = jax.jit(f)(a2, w2)
         grads = jax.jit(
             jax.grad(
@@ -1084,22 +1191,35 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
                 argnums=(0, 1),
             )
         )(a2, w2)
-      return out, grads
+      return out, grads, hlo
 
     try:
-      with mock.patch.object(
-          qwen3_canon, 'VIRTUAL_TP_SHARDS', 4
-      ), mock.patch.object(
-          qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', scatter_min_m
+      with (
+          mock.patch.object(qwen3_canon, 'VIRTUAL_TP_SHARDS', 4),
+          mock.patch.object(
+              qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', scatter_min_m
+          ),
+          mock.patch.object(
+              qwen3_canon,
+              'FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M',
+              cm_min_m,
+          ),
       ):
         jax.clear_caches()
         results = {tp: run(tp) for tp in (1, 2, 4)}
     finally:
       jax.clear_caches()
-    ref_out, ref_grads = results[1]
+    ref_out, ref_grads, _ = results[1]
     dense_da = np.asarray(cot) @ np.asarray(w2, np.float32).T
-    for tp, (out, grads) in results.items():
+    for tp, (out, grads, hlo) in results.items():
       with self.subTest(tp=tp):
+        if tp == 1 or scatter_min_m is None:
+          want_a2a = 0
+        elif cm_min_m is not None and tp == 4:
+          want_a2a = qwen3_canon._COLLECTIVE_MATMUL_CHUNKS  # pylint: disable=protected-access
+        else:
+          want_a2a = 1
+        self.assertEqual(_hlo_op_count(hlo, 'all_to_all'), want_a2a)
         test_utils.assert_bitwise_equal(out, ref_out)
         np.testing.assert_allclose(
             test_utils.as_f32(grads[0]), dense_da, rtol=2e-2, atol=5e-2
@@ -1198,24 +1318,30 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
   def test_forward_tp_sum_scatter_threshold_is_bitwise_tp4(self):
     """`FORWARD_TP_SUM_SCATTER_MIN_M` changes the collectives, never the bits.
 
-    `_forward_tp_sum_mode` picks SCATTER for contract-parallel sites with at
-    least `min_m` rows (default 4096, Step 12) and `FORWARD_TP_SUM_MODE`
-    below. Under the default every `o_proj` / `down_proj` site of a `[2, 8]`
+    `_forward_tp_sum_mode` picks `COLLECTIVE_MATMUL` from 2048 rows, SCATTER
+    from `min_m` rows (default 128) and `FORWARD_TP_SUM_MODE` below.
+    Under the default every `o_proj` / `down_proj` site of a `[2, 8]`
     scoring (`M=16`) is GATHER; with the threshold at 0 every site is SCATTER
     (`M=16` is divisible by TP=4, so `fixed_order_reduce` takes its
     `all_to_all` form and not the gather fallback): the lowered program must
     gain `all_to_all` collectives while prefill / fwd+bwd logprobs stay
     bitwise identical (identical operands, identical association order).
     """
-    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_SCATTER_MIN_M, 4096)
+    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_SCATTER_MIN_M, 128)
+    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M, 2048)
     gather, scatter = fixed_order_reduce.GATHER, fixed_order_reduce.SCATTER
+    cm = qwen3_canon.COLLECTIVE_MATMUL
     mode = qwen3_canon._forward_tp_sum_mode  # pylint: disable=protected-access
     self.assertEqual(qwen3_canon.FORWARD_TP_SUM_MODE, gather)
     self.assertEqual(
-        [mode(m) for m in (16, 256, 4095, 4096, 8192)],
-        [gather, gather, gather, scatter, scatter],
+        [mode(m) for m in (16, 127, 128, 1024, 2047, 2048, 8192)],
+        [gather, gather, scatter, scatter, scatter, cm, cm],
     )
-    with mock.patch.object(qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', None):
+    with mock.patch.object(
+        qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', None
+    ), mock.patch.object(
+        qwen3_canon, 'FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M', None
+    ):
       self.assertEqual(mode(1 << 20), gather)
 
     tp_size = 4
@@ -1385,11 +1511,10 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     config = qwen3_canon_benchmark.build_model_config(
         'qwen3_0p6b_2l', tp_size=tp_size
     )
-    tokens = jax.random.randint(
-        jax.random.PRNGKey(2026), (4, 64), 0, config.vocab_size, dtype=jnp.int32
-    )
+    tokens = _fingerprint_tokens((4, 64), config.vocab_size)
     diag_by_mask = {}
     scores_by_mask = {}
+    input_digests = None
     try:
       with mock.patch.object(qwen3_canon, 'FUSED_QK_NORM_ROPE', False):
         for label, mask in masks:
@@ -1413,7 +1538,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
                   rngs=nnx.Rngs(params=0),
                   canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
               )
-              qwen3_canon.init_non_zero_mlp_weights(canon, seed=123)
+              _init_fingerprint_weights(canon, seed=123)
+              if input_digests is None:
+                input_digests = _input_digests(canon, tokens)
               prefill = qwen3_canon.score_sequence_prefill(
                   canon, tokens, use_canon_logsoftmax=True
               )
@@ -1474,9 +1601,14 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
         f'\nZero-drift masks ({flags} flags): {zero_masks or "none"}',
         flush=True,
     )
-    # Cross-process fingerprints (the tokens and weights are deterministic):
-    # the strict-flag run and the default-flag run of this test can be
-    # compared bit for bit through these.
+    # Cross-process fingerprints (host-generated tokens and weights): the
+    # strict-flag run and the default-flag run of this test can be compared
+    # bit for bit through these.
+    assert input_digests is not None
+    print(
+        f'\nInputs: params `{input_digests[0]}` | tokens `{input_digests[1]}`',
+        flush=True,
+    )
     print(
         '\n| HARD_ROUNDING | prefill sha256[:16] | fwd+bwd sha256[:16] |'
         ' grad norm |',
@@ -1615,22 +1747,24 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     """Same-process TPU A/B + bitwise guard of the SCATTER default (`B=32`).
 
     Times `canon_all_enabled` on the `L=8, B=32, T=256` workload under (a)
-    forced GATHER (`FORWARD_TP_SUM_SCATTER_MIN_M=None`, the Step-11 program)
-    and (b) the default (SCATTER at every contract-parallel site of at least
-    4096 rows: the `B=32` prefill / Fwd+Bwd sites, `M = 7168 / 8192`; the
-    decode steps, `M=32`, stay GATHER). The stock rows of the main scaling
+    forced GATHER (`FORWARD_TP_SUM_SCATTER_MIN_M` /
+    `FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M` = `None`) and (b) the default
+    (`COLLECTIVE_MATMUL` at the `B=32` prefill / Fwd+Bwd sites,
+    `M = 7168 / 8192`; the decode steps, `M=32`, stay GATHER). The stock rows
+    of the main scaling
     table bound the run-to-run noise. Both programs must produce bitwise
     identical prefill and Fwd+Bwd logprobs on the TPU: the CPU test proves
     the glue in interpret mode, but on TPU the collective form changes the
     fusion boundaries around the bf16 rank-ordered adds, and the Zero-TIM
-    suite's `B=4, T=64` workloads never reach the threshold -- this test is
-    the only place the default's SCATTER sites are checked against GATHER.
+    suite's `B=4, T=64` workloads (`M=256`) stay below the 2048-row
+    `COLLECTIVE_MATMUL` threshold -- this test checks the default schedule
+    against forced GATHER at `B=32`.
 
-    Result on 4x v5p (Step 12): (a) -> (b) Sample `43.94 -> 41.82 ms`, Prefill
-    `14.38 -> 11.73`, Fwd+Bwd `31.64 -> 29.16` (stock `21.19 / 7.08 / 15.29`),
-    bitwise EQUAL, Code smaller in all three programs, Arena
-    `+0.03 / +0.02 / +4.00 MB` (one `[M/TP, N]` bf16 shard in Fwd+Bwd);
-    accepted as the default with the `+4 MB` as the known cost.
+    Result on 4x v5p (Step 12, SCATTER from 4096 rows as (b)): (a) -> (b)
+    Sample `43.94 -> 41.82 ms`, Prefill `14.38 -> 11.73`, Fwd+Bwd
+    `31.64 -> 29.16` (stock `21.19 / 7.08 / 15.29`), bitwise EQUAL, Code
+    smaller in all three programs, Arena `+0.03 / +0.02 / +4.00 MB` (one
+    `[M/TP, N]` bf16 shard in Fwd+Bwd).
     """
     if jax.default_backend() != 'tpu' or len(jax.devices()) < 4:
       self.skipTest('TPU-only timing A/B; the bitwise check runs on CPU.')
@@ -1638,12 +1772,20 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
       self.skipTest(
           'Set ZERO_TIM_TPU_BENCH=1 to run full-scale TPU benchmarks.'
       )
-    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_SCATTER_MIN_M, 4096)
+    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_SCATTER_MIN_M, 128)
+    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M, 2048)
     workload = _perf_workload('L=8, B=32, T=256 (224+32)')
     zero_tim = 'canon_all_enabled (Zero-TIM)'
+    forced_gather = {
+        'FORWARD_TP_SUM_SCATTER_MIN_M': None,
+        'FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M': None,
+    }
     variants = (
-        ('FORWARD_TP_SUM_SCATTER_MIN_M=None (forced GATHER, Step-11)', None),
-        ('FORWARD_TP_SUM_SCATTER_MIN_M=4096 (default, SCATTER M>=4096)', 4096),
+        ('forced GATHER (Step-11 program)', forced_gather),
+        (
+            'default (GATHER M<128, SCATTER M>=128, COLLECTIVE_MATMUL M>=2048)',
+            {},
+        ),
     )
     tp_size = 4
     config = qwen3_canon_benchmark.build_model_config(
@@ -1660,14 +1802,16 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     perf_by_variant = {}
     outputs = {}
     try:
-      for label, min_m in variants:
-        with mock.patch.object(
-            qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', min_m
-        ), mock.patch.dict(
-            # The B2 dump of this workload belongs to the main scaling table.
-            os.environ,
-            {qwen3_canon_benchmark.HBM_DUMP_ENV: ''},
-        ):
+      for label, patches in variants:
+        with contextlib.ExitStack() as stack:
+          for name, value in patches.items():
+            stack.enter_context(mock.patch.object(qwen3_canon, name, value))
+          # The B2 dump of this workload belongs to the main scaling table.
+          stack.enter_context(
+              mock.patch.dict(
+                  os.environ, {qwen3_canon_benchmark.HBM_DUMP_ENV: ''}
+              )
+          )
           jax.clear_caches()
           perf_by_variant[label] = (
               qwen3_canon_benchmark.run_performance_scaling_benchmark(
@@ -1933,7 +2077,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     2. With `VIRTUAL_TP_SHARDS=4`: the same three programs at TP=1, TP=2 and
        TP=4 produce bitwise identical logprobs (L4), and 1. holds at each TP.
 
-    Prints sha256 fingerprints of every table. TPU-only (`>= 4` devices).
+    Prints sha256 fingerprints of every table, next to the sha256 of its
+    host-generated inputs (`_init_fingerprint_weights`, `_fingerprint_tokens`;
+    stable across XLA / JAX versions). TPU-only (`>= 4` devices).
     """
     if jax.default_backend() != 'tpu' or len(jax.devices()) < 4:
       self.skipTest('TPU-only P2 acceptance.')
@@ -1941,17 +2087,12 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     prompt_len, max_new_tokens, cache_size = 224, 32, 256
     total = prompt_len + max_new_tokens
     config = qwen3_canon_benchmark.build_model_config(preset, tp_size=4)
-    tokens = jax.random.randint(
-        jax.random.PRNGKey(2026),
-        (4, prompt_len),
-        0,
-        config.vocab_size,
-        dtype=jnp.int32,
-    )
+    tokens = _fingerprint_tokens((4, prompt_len), config.vocab_size)
     state = None
+    input_shas = None
 
     def programs(tp_size: int):
-      nonlocal state
+      nonlocal state, input_shas
       with _tp_mesh(tp_size):
         canon = qwen3_canon.Qwen3Canon(
             config,
@@ -1959,8 +2100,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
             canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
         )
         if state is None:
-          qwen3_canon.init_non_zero_mlp_weights(canon, seed=123)
+          _init_fingerprint_weights(canon, seed=123)
           state = jax.device_get(nnx.state(canon))
+          input_shas = _input_digests(canon, tokens)
         else:
           nnx.update(canon, state)
         full, decode, prompt = qwen3_canon.forward_sample_with_logprobs(
@@ -2001,15 +2143,16 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
       test_utils.assert_bitwise_equal(r.b1[0], p[0])
       self.assertTrue(np.isfinite(r.grad_norm), msg=label)
       print(
-          f'| {label} | `{digest(r.decode)}` | `{digest(p)}` |'
-          f' `{digest(r.train)}` | `{r.grad_norm:.6e}` |',
+          f'| {label} | `{digest(r.tokens)}` | `{digest(r.decode)}` |'
+          f' `{digest(p)}` | `{digest(r.train)}` | `{r.grad_norm:.6e}` |',
           flush=True,
       )
 
     print(
         f'\n=== REAL TPU P2 ACCEPTANCE (V={config.vocab_size}, T={total},'
-        ' B=4) ===\n\n| Program set | decode sha | prefill sha | train sha |'
-        ' grad norm |\n| :--- | :---: | :---: | :---: | :---: |',
+        ' B=4) ===\n\n| Program set | sampled tokens sha | decode sha |'
+        ' prefill sha | train sha | grad norm |\n| :--- | :---: | :---: |'
+        ' :---: | :---: | :---: |',
         flush=True,
     )
     try:
@@ -2029,6 +2172,12 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
           check_within(f'TP={tp_size}, VIRTUAL_TP_SHARDS=4', virtual[tp_size])
     finally:
       jax.clear_caches()
+    self.assertIsNotNone(input_shas)
+    print(
+        '\nInputs (host-generated, `_init_fingerprint_weights`): params sha'
+        f' `{input_shas[0]}`, prompt tokens sha `{input_shas[1]}`',
+        flush=True,
+    )
     print('\n=== END P2 ACCEPTANCE ===\n', flush=True)
     # One shard per rank at TP=4 is the default program; at TP=1 the default
     # is 2 virtual shards, matching TP=2 with 1 shard per rank.
@@ -2127,8 +2276,8 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     (`lax.ppermute`) and SMEM tail masking of `vocab_parallel_normalizer`
     (`V/TP = 37984` at `TP=4`), the fixed LM head's `N = 37984 -> 38144`
     column padding, and decode (`M=B`) versus prefill (`M=B*T`) rows on
-    opposite sides of the LM-head row chunking and of the
-    `FORWARD_TP_SUM_SCATTER_MIN_M=4096` threshold.
+    opposite sides of the LM-head row chunking and of the contract-parallel
+    TP-sum schedule thresholds (`_forward_tp_sum_mode`).
 
     Runs drift regimes 1a-3a of the four standard configurations at `B=8` and
     `B=16` with `T=256 (224+32)` -- the learner row buckets `M=2048` and
@@ -2137,8 +2286,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     (`use_fixed_lm_head`, `use_canon_logsoftmax`, `use_fixed_order_reduce`:
     3 baselines + 3 Leave-One-Out + 3 Add-One-In rows). Every table is
     printed as soon as it exists, followed by sha256 fingerprints of the
-    `canon_all_enabled` `B=16, T=256` prefill / fwd+bwd logprobs for
-    cross-process comparison (e.g. against a strict-flag re-run). Asserted:
+    `canon_all_enabled` `B=16, T=256` prefill / fwd+bwd logprobs on
+    host-generated inputs (`_init_fingerprint_weights`) for cross-process and
+    cross-toolchain comparison (e.g. against a strict-flag re-run). Asserted:
     every `canon_all_enabled` regime is `0.000e+00` / 100% at both row
     buckets and the suite's stock-parity / Zero-TIM invariants hold
     (`_assert_benchmark_suite_rows`); the Leave-One-Out / Add-One-In drifts
@@ -2220,21 +2370,17 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
           flush=True,
       )
       print(qwen3_canon_benchmark.format_markdown_report(rows), flush=True)
-      # Cross-process fingerprints (deterministic tokens and weights).
-      tokens = jax.random.randint(
-          jax.random.PRNGKey(2026),
-          (16, total_len),
-          0,
-          config.vocab_size,
-          dtype=jnp.int32,
-      )
+      # Cross-process fingerprints of host-generated (XLA-version-independent)
+      # tokens and weights.
+      tokens = _fingerprint_tokens((16, total_len), config.vocab_size)
       with _tp_mesh(tp_size):
         canon = qwen3_canon.Qwen3Canon(
             config,
             rngs=nnx.Rngs(params=0),
             canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
         )
-        qwen3_canon.init_non_zero_mlp_weights(canon, seed=123)
+        _init_fingerprint_weights(canon, seed=123)
+        params_sha, tokens_sha = _input_digests(canon, tokens)
         prefill = np.asarray(
             qwen3_canon.score_sequence_prefill(
                 canon, tokens, use_canon_logsoftmax=True
@@ -2256,6 +2402,8 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     print(
         f'\n| canon_all_enabled, B=16, T={total_len} | sha256[:16] |\n'
         '| :--- | :---: |\n'
+        f'| input params (host-generated) | `{params_sha}` |\n'
+        f'| input tokens (host-generated) | `{tokens_sha}` |\n'
         f'| prefill logprobs | `{digests[0]}` |\n'
         f'| fwd+bwd logprobs | `{digests[1]}` |\n'
         f'| fwd+bwd grad norm | `{norm:.6e}` |',
@@ -3672,6 +3820,241 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     for vocab_local in (128, 37984):
       with self.assertRaisesRegex(ValueError, 'Unrecognized LM head endpoint'):
         fn(typing.cast(typing.Any, 'tied_embedding'), vocab_local)
+
+  # `zzzz_z`: sorts after `test_zzzz_lm_head_*`, so absltest's round-robin
+  # shard assignment of the existing cases (see the BUILD shard comments) does
+  # not move.
+  def test_zzzz_z_fingerprint_inputs_are_host_exact_and_deterministic(self):
+    """The fingerprint tests' inputs do not depend on XLA-compiled arithmetic."""
+    cfg = _make_test_config(use_tied_embedding=False, tp_size=4)
+    tokens = _fingerprint_tokens((2, 9), cfg.vocab_size)
+    self.assertEqual(tokens.dtype, jnp.int32)
+    np.testing.assert_array_equal(
+        np.asarray(tokens),
+        np.random.RandomState(2026).randint(0, cfg.vocab_size, size=(2, 9)),
+    )
+
+    def build():
+      with _tp_mesh(4):
+        canon = qwen3_canon.Qwen3Canon(
+            cfg,
+            rngs=nnx.Rngs(params=0),
+            canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
+        )
+        _init_fingerprint_weights(canon, seed=123)
+      return canon
+
+    first, second = build(), build()
+    first_digests = _input_digests(first, tokens)
+    self.assertEqual(first_digests, _input_digests(second, tokens))
+    for digest in first_digests:
+      self.assertRegex(digest, r'^[0-9a-f]{16}$')
+    # Every matrix is host-exact (`k * 2**e`, |k| <= L, each value exact in
+    # bf16), keeps the sharding of `init_non_zero_mlp_weights`, and has a
+    # fan-in scale within 2x of it; 1-D gammas are left as initialized.
+    with _tp_mesh(4):
+      reference = qwen3_canon.Qwen3Canon(
+          cfg,
+          rngs=nnx.Rngs(params=0),
+          canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
+      )
+      qwen3_canon.init_non_zero_mlp_weights(reference, seed=123)
+    self.assertNotEqual(first_digests[0], _input_digests(reference, tokens)[0])
+    self.assertNotEqual(
+        first_digests[1], _input_digests(first, tokens ^ jnp.int32(1))[1]
+    )
+    got = jax.tree_util.tree_leaves_with_path(nnx.state(first, nnx.Param))
+    want = jax.tree_util.tree_leaves(nnx.state(reference, nnx.Param))
+    self.assertLen(got, len(want))
+    matrices = 0
+    for (path, x), ref in zip(got, want):
+      name = jax.tree_util.keystr(path)
+      with self.subTest(name):
+        self.assertEqual(x.dtype, ref.dtype)
+        self.assertEqual(x.shape, ref.shape)
+        self.assertEqual(x.sharding, ref.sharding)
+        values = np.asarray(jax.device_get(x), np.float32)
+        if x.ndim < 2:
+          test_utils.assert_bitwise_equal(
+              jax.device_get(x), jax.device_get(ref)
+          )
+          continue
+        matrices += 1
+        step = float(np.min(np.abs(values[values != 0])))
+        k = values / step
+        np.testing.assert_array_equal(k, np.round(k))
+        self.assertLessEqual(float(np.max(np.abs(k))), _FINGERPRINT_LEVELS)
+        self.assertEqual(math.log2(step), round(math.log2(step)))
+        ref_std = float(np.std(np.asarray(jax.device_get(ref), np.float32)))
+        self.assertGreater(ref_std, 0.0)
+        self.assertBetween(float(np.std(values)) / ref_std, 0.45, 1.1)
+    self.assertGreater(matrices, 0)
+
+  # `zzzzz`: sorts after every existing case (shard assignment unchanged).
+  def test_zzzzz_collective_matmul_tp_sum_is_bitwise_tp4(self):
+    """`GATHER`, `SCATTER`, and `COLLECTIVE_MATMUL` produce identical bits.
+
+    The canonical local matmul is row-invariant and the rank-ordered chain is
+    elementwise, so every collective form gives the GATHER program's output bit
+    for bit, and gradients are bitwise too. The operands are dyadic
+    `[-16, 16] / 64` values (exact in bf16): every f32 matmul accumulation is
+    exact, which keeps interpret-mode dots of different row counts identical
+    (on TPU the kernel's `shape_invariant_numerics` guarantees it for any data;
+    XLA:CPU may round a 16-row dot differently from a 64-row one), while the
+    bf16 partials and their cross-rank chain still round non-associatively, so
+    a block or rank routed out of order changes the bits.
+    """
+    tp_size, m, k, n = 4, 64, 1024, 256
+    cfg = _make_test_config(tp_size=tp_size)
+    contract = qwen3_canon.resolve_or_build_contract(cfg, tp_size)
+    rng = np.random.default_rng(29)
+    a2 = jnp.asarray(rng.integers(-16, 17, size=(m, k)) / 64.0, jnp.bfloat16)
+    w2 = jnp.asarray(rng.integers(-16, 17, size=(k, n)) / 64.0, jnp.bfloat16)
+    cot = jnp.asarray(rng.standard_normal((m, n)), jnp.float32)
+    mesh = _tp_mesh(tp_size)
+
+    def local_mm(a, w):
+      return qwen3_canon._canon_matmul_2d(  # pylint: disable=protected-access
+          a,
+          w,
+          contract=contract,
+          interpret=_interpret(),
+          out_dtype=jnp.bfloat16,
+      )
+
+    def run(mode):
+      def site(a, w):
+        return qwen3_canon._contract_parallel_sum(  # pylint: disable=protected-access
+            a,
+            w,
+            local_mm,
+            tp_size=tp_size,
+            rows=m,
+            mode=mode,
+        )
+
+      def f(a, w):
+        return jax.shard_map(
+            site,
+            mesh=mesh,
+            in_specs=(P(None, 'tp'), P('tp', None)),
+            out_specs=P(None, None),
+            check_vma=False,
+        )(a, w)
+
+      with mesh:
+        hlo = jax.jit(f).lower(a2, w2).as_text()
+        out = jax.jit(f)(a2, w2)
+        grads = jax.jit(
+            jax.grad(
+                lambda a, w: jnp.sum(f(a, w).astype(jnp.float32) * cot),
+                argnums=(0, 1),
+            )
+        )(a2, w2)
+      return out, grads, hlo
+
+    gather, scatter = fixed_order_reduce.GATHER, fixed_order_reduce.SCATTER
+    cm = qwen3_canon.COLLECTIVE_MATMUL
+    ref_out, ref_grads, ref_hlo = run(gather)
+    self.assertEqual(_hlo_op_count(ref_hlo, 'all_gather'), 1)
+    for mode in (gather, scatter, cm):
+      with self.subTest(mode=mode):
+        out, grads, hlo = run(mode)
+        test_utils.assert_bitwise_equal(out, ref_out)
+        for g, r in zip(grads, ref_grads):
+          test_utils.assert_bitwise_equal(g, r)
+        if mode == scatter:
+          self.assertEqual(_hlo_op_count(hlo, 'all_to_all'), 1)
+        elif mode == cm:
+          chunks = qwen3_canon._COLLECTIVE_MATMUL_CHUNKS  # pylint: disable=protected-access
+          self.assertEqual(_hlo_op_count(hlo, 'all_to_all'), chunks)
+          self.assertEqual(_hlo_op_count(hlo, 'all_gather'), chunks)
+        else:
+          self.assertEqual(_hlo_op_count(hlo, 'all_gather'), 1)
+
+    # Non-divisible M (8 % (4 * 4) != 0) falls back to SCATTER, bitwise equal.
+    a_small = a2[:8]
+    with mesh:
+      f_small_gather = jax.jit(
+          jax.shard_map(
+              lambda al, wl: qwen3_canon._contract_parallel_sum(  # pylint: disable=protected-access
+                  al, wl, local_mm, tp_size=tp_size, rows=8, mode=gather
+              ),
+              mesh=mesh,
+              in_specs=(P(None, 'tp'), P('tp', None)),
+              out_specs=P(None, None),
+              check_vma=False,
+          )
+      )
+      f_small_cm = jax.jit(
+          jax.shard_map(
+              lambda al, wl: qwen3_canon._contract_parallel_sum(  # pylint: disable=protected-access
+                  al, wl, local_mm, tp_size=tp_size, rows=8, mode=cm
+              ),
+              mesh=mesh,
+              in_specs=(P(None, 'tp'), P('tp', None)),
+              out_specs=P(None, None),
+              check_vma=False,
+          )
+      )
+      self.assertEqual(
+          _hlo_op_count(f_small_cm.lower(a_small, w2).as_text(), 'all_to_all'),
+          1,
+      )
+      test_utils.assert_bitwise_equal(
+          f_small_cm(a_small, w2), f_small_gather(a_small, w2)
+      )
+
+  def test_zzzzz_collective_matmul_model_is_bitwise_tp4(self):
+    """`COLLECTIVE_MATMUL` keeps prefill / fwd+bwd logprobs bitwise (model)."""
+    tp_size = 4
+    cfg = _make_test_config(use_tied_embedding=False, tp_size=tp_size)
+    with _tp_mesh(tp_size):
+      canon = qwen3_canon.Qwen3Canon(
+          cfg,
+          rngs=nnx.Rngs(params=0),
+          canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
+      )
+      qwen3_canon.init_non_zero_mlp_weights(canon, seed=13)
+      tokens = _fingerprint_tokens((2, 16), cfg.vocab_size)
+
+      def run():
+        lowered = qwen3_canon.score_sequence_prefill.lower(
+            canon, tokens, use_canon_logsoftmax=True
+        ).as_text()
+        prefill = qwen3_canon.score_sequence_prefill(
+            canon, tokens, use_canon_logsoftmax=True
+        )
+        lps, norm = qwen3_canon.score_sequence_fwd_bwd(
+            canon, tokens, use_canon_logsoftmax=True
+        )
+        return (
+            _hlo_op_count(lowered, 'all_to_all'),
+            np.asarray(prefill),
+            np.asarray(lps),
+            float(norm),
+        )
+
+      results = {}
+      try:
+        for cm_min_m in (2048, 8):
+          with mock.patch.object(
+              qwen3_canon, 'FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M', cm_min_m
+          ):
+            jax.clear_caches()
+            results[cm_min_m] = run()
+      finally:
+        jax.clear_caches()
+    ref = results[2048]
+    got = results[8]
+    self.assertEqual(ref[0], 0)
+    self.assertGreaterEqual(
+        got[0],
+        2 * qwen3_canon._COLLECTIVE_MATMUL_CHUNKS,  # pylint: disable=protected-access
+    )
+    test_utils.assert_bitwise_equal(got[1], ref[1])
+    test_utils.assert_bitwise_equal(got[2], ref[2])
+    np.testing.assert_allclose(got[3], ref[3], rtol=1e-3)
 
 
 def _param_grads(model, tokens: jax.Array, *, use_canon_logsoftmax: bool):
