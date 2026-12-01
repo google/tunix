@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
 import contextlib
+import itertools
 import math
 import os
 import typing
@@ -82,13 +83,26 @@ def prewarm_sandboxes(
       teardown_on_exit=False,
   )
   try:
-    # `PrewarmDatasetIterator` keeps `max_staleness + 1` previous batches warm.
-    # With `trajectory_completion`, `StandardRLProgram` can read up to
-    # `2 * max_staleness + 1` batches plus its 2-item read-ahead past a batch
-    # that is still rolling out, so the iterator retains
-    # `2 * max_staleness + ceil(2 / batch_size)`. Pools are released by
-    # `close()` when the run ends, not at dataset EOF, since the final batches
-    # may still be rolling out.
+    # Derive both startup lookahead and previous-batch retention from
+    # `DispatchWindow` capacity (`max_staleness + 1` batches) plus
+    # `iter_dataset_async` read-ahead (`prefetch_size=batch_size`, i.e. 1 full
+    # batch, plus up to 2 items parked in `admit()` / the dataset executor):
+    #   - Startup lookahead: `max_staleness + 1` batches behind Batch 0, warming
+    #     batches `0..max_staleness+1` concurrently (all startup batches plus
+    #     one prefetch batch; trades batch-0 priority for parallel pool spinup).
+    #   - Retained previous batches: with `trajectory_completion`, up to
+    #     `2 * max_staleness` batches can advance past an in-flight straggler,
+    #     plus `1` prefetched batch and `ceil(2 / batch_size)` parked items.
+    # Wrap with `itertools.islice` so `iter_dataset_async` hitting EOF does not
+    # call `prewarm.close()` while final batches are still rolling out;
+    # `closing()` tears pools down when the run ends.
+    # TODO(atwigg): Apply checkpoint-resume `skip_count` to `prompt_items`
+    # before constructing `PrewarmDatasetIterator` so resumed runs do not
+    # warm and unwarm skipped batches.
+    initial_lookahead_steps = max_staleness + 1
+    retained_previous_batches = (
+        2 * max_staleness + 1 + math.ceil(2 / batch_size)
+    )
     with contextlib.closing(
         sandbox_utils.PrewarmDatasetIterator(
             prompt_items,
@@ -96,13 +110,15 @@ def prewarm_sandboxes(
             num_generations=num_generations,
             batch_size=batch_size,
             max_warmpool_replicas=max_warmpool_replicas,
-            max_staleness=2 * max_staleness + math.ceil(2 / batch_size),
+            initial_lookahead_steps=initial_lookahead_steps,
+            retained_previous_batches=retained_previous_batches,
             unwarm_on_exhaustion=False,
             scaffold=scaffold,
         )
     ) as prewarm:
-      # `PrewarmDatasetIterator` yields `prompt_items`' records unchanged.
-      yield typing.cast(Iterable[dict[str, object]], prewarm)
+      yield typing.cast(
+          Iterable[dict[str, object]], itertools.islice(prewarm, None)
+      )
   finally:
     sandbox_utils.teardown_global_fleet()
 
