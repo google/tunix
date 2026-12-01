@@ -220,6 +220,10 @@ vllm_config:
 chat_parser_config:
   type: "raw"
   enable_thinking: false
+  # Optional reasoning effort forwarded to `Qwen38ChatTemplateParser`
+  # ("xhigh", "medium", or "low"; null keeps the parser default). Requires
+  # `type: "auto"`, `enable_thinking: true`, and a Qwen3.8 model parser.
+  reasoning_effort: null
 
 # Registered names of the task's agent and environment (see `registry_module`).
 # Each task YAML sets them.

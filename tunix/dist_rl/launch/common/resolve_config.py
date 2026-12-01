@@ -40,7 +40,7 @@ import re
 import shlex
 import sys
 import types
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast, get_args
 
 import omegaconf
 from tunix.cli import config as cli_config
@@ -51,6 +51,7 @@ from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.distributed.deployment import yaml_generator
+from tunix.rl.agentic.parser.chat_template_parser import parser as chat_parser_lib
 
 LAUNCH_DIR = pathlib.Path(__file__).parent
 REPO_ROOT = LAUNCH_DIR.parents[3]
@@ -1574,10 +1575,13 @@ def _validate_dist_invariants(
       _REMAT_CONFIGS,
   )
   _check_choice("rollout_engine", hp.config["rollout_engine"], _ROLLOUT_ENGINES)
-  _check_choice(
-      "chat_parser_config.type",
-      hp.config_mapping("chat_parser_config")["type"],
-      _CHAT_PARSER_TYPES,
+  chat_cfg = hp.config_mapping("chat_parser_config")
+  _check_choice("chat_parser_config.type", chat_cfg["type"], _CHAT_PARSER_TYPES)
+  validate_chat_parser_reasoning_effort(
+      rollout_model_family_name(hp),
+      str(chat_cfg["type"]),
+      chat_cfg["reasoning_effort"],
+      enable_thinking=chat_cfg["enable_thinking"],
   )
   grpo = hp.config_mapping("agentic_grpo_config")
   _check_choice(
@@ -2133,11 +2137,131 @@ _MODEL_DTYPES = ("bfloat16", "float32")
 _REMAT_CONFIGS = ("none", "block", "decoder")
 _ROLLOUT_ENGINES = ("inprocess_vllm", "vllm", "vanilla")
 _CHAT_PARSER_TYPES = ("auto", "raw")
+_CHAT_PARSER_REASONING_EFFORTS: Final[tuple[str, ...]] = get_args(
+    chat_parser_lib.Qwen38ReasoningEffort
+)
 
 
 def _check_choice(key: str, value: object, choices: Sequence[str]) -> None:
   if value not in choices:
     raise ValueError(f"{key} must be one of {choices}, got {value!r}.")
+
+
+def rollout_model_family_name(hp: cli_config.HyperParameters) -> str:
+  """Returns the rollout model identifier used to detect its model family."""
+  rollout_model = hp.config_mapping("rollout_model_config")
+  return str(rollout_model["model_id"] or rollout_model["model_name"])
+
+
+def _validate_enable_thinking(enable_thinking: object) -> bool:
+  if not isinstance(enable_thinking, bool):
+    raise TypeError(
+        "chat_parser_config.enable_thinking must be a bool, got"
+        f" {enable_thinking!r}."
+    )
+  return enable_thinking
+
+
+def validate_chat_parser_reasoning_effort(
+    model_id: str,
+    parser_type: str,
+    reasoning_effort: object,
+    *,
+    enable_thinking: object,
+    parsers: (
+        Mapping[str, type[chat_parser_lib.BaseChatTemplateParser]] | None
+    ) = None,
+) -> chat_parser_lib.Qwen38ReasoningEffort | None:
+  """Validates optional `chat_parser_config.reasoning_effort`."""
+  enabled = _validate_enable_thinking(enable_thinking)
+  if reasoning_effort is None:
+    return None
+  if not isinstance(reasoning_effort, str):
+    raise TypeError(
+        "chat_parser_config.reasoning_effort must be a string or null, got"
+        f" {type(reasoning_effort).__name__}."
+    )
+  _check_choice(
+      "chat_parser_config.reasoning_effort",
+      reasoning_effort,
+      _CHAT_PARSER_REASONING_EFFORTS,
+  )
+  if parser_type != "auto":
+    raise ValueError(
+        "chat_parser_config.reasoning_effort requires"
+        f" chat_parser_config.type='auto', got {parser_type!r}."
+    )
+  if not enabled:
+    raise ValueError(
+        "chat_parser_config.reasoning_effort requires"
+        " chat_parser_config.enable_thinking=true."
+    )
+  parser_cls = chat_parser_lib.resolve_chat_parser_cls(
+      model_id, parsers=parsers
+  )
+  if not issubclass(parser_cls, chat_parser_lib.Qwen38ChatTemplateParser):
+    raise ValueError(
+        f"chat_parser_config.reasoning_effort={reasoning_effort!r} is not"
+        f" supported by {parser_cls.__name__}; only Qwen38ChatTemplateParser"
+        " supports it."
+    )
+  return cast(chat_parser_lib.Qwen38ReasoningEffort, reasoning_effort)
+
+
+def build_chat_parser_for(
+    model_id: str,
+    tokenizer: Any,
+    mode: str,
+    *,
+    enable_thinking: object,
+    reasoning_effort: object = None,
+    parsers: (
+        Mapping[str, type[chat_parser_lib.BaseChatTemplateParser]] | None
+    ) = None,
+) -> chat_parser_lib.BaseChatTemplateParser | chat_parser_lib.RawTextParser:
+  """Selects and constructs the validated chat parser for a rollout model."""
+  enabled = _validate_enable_thinking(enable_thinking)
+  validated_effort = validate_chat_parser_reasoning_effort(
+      model_id,
+      mode,
+      reasoning_effort,
+      enable_thinking=enabled,
+      parsers=parsers,
+  )
+  if mode == "raw":
+    return chat_parser_lib.RawTextParser(tokenizer)
+  parser_cls = chat_parser_lib.resolve_chat_parser_cls(
+      model_id, parsers=parsers
+  )
+  if validated_effort is not None and issubclass(
+      parser_cls, chat_parser_lib.Qwen38ChatTemplateParser
+  ):
+    return parser_cls(
+        tokenizer,
+        enable_thinking=enabled,
+        reasoning_effort=validated_effort,
+    )
+  return parser_cls(tokenizer, enable_thinking=enabled)
+
+
+def build_chat_parser(
+    hp: cli_config.HyperParameters,
+    tokenizer: Any,
+    *,
+    parsers: (
+        Mapping[str, type[chat_parser_lib.BaseChatTemplateParser]] | None
+    ) = None,
+) -> chat_parser_lib.BaseChatTemplateParser | chat_parser_lib.RawTextParser:
+  """Constructs the validated chat parser from distributed RL config."""
+  chat_cfg = hp.config_mapping("chat_parser_config")
+  return build_chat_parser_for(
+      rollout_model_family_name(hp),
+      tokenizer,
+      str(chat_cfg["type"]),
+      enable_thinking=chat_cfg["enable_thinking"],
+      reasoning_effort=chat_cfg["reasoning_effort"],
+      parsers=parsers,
+  )
 
 
 # Settings the worker nodes hand to the libraries as environment variables

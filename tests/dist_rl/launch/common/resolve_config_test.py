@@ -2952,5 +2952,105 @@ class K8sOrchestratorPlacementTest(parameterized.TestCase):
       ])
 
 
+class ChatParserReasoningEffortTest(parameterized.TestCase):
+
+  def test_defaults_to_none(self):
+    hp = resolve_config.initialize([])
+    self.assertIsNone(
+        hp.config_mapping("chat_parser_config")["reasoning_effort"]
+    )
+
+  @parameterized.parameters(None, "xhigh", "medium", "low")
+  def test_accepts_valid_reasoning_effort_with_auto_parser(self, effort):
+    effort_arg = "null" if effort is None else effort
+    overrides = [
+        "rollout_model_config.model_id=Qwen/Qwen3.8-2.4T-A95B",
+        "chat_parser_config.type=auto",
+        f"chat_parser_config.reasoning_effort={effort_arg}",
+    ]
+    if effort is not None:
+      overrides.append("chat_parser_config.enable_thinking=true")
+    hp = resolve_config.initialize(overrides)
+    self.assertEqual(
+        hp.config_mapping("chat_parser_config")["reasoning_effort"], effort
+    )
+
+  @parameterized.parameters(
+      ("Qwen/Qwen3-1.7B", "QwenChatTemplateParser"),
+      ("Qwen/Qwen3-32B", "QwenChatTemplateParser"),
+      ("google/gemma-4-E2B-it", "Gemma4ChatTemplateParser"),
+      ("mistralai/Mistral-7B", "DefaultChatTemplateParser"),
+  )
+  def test_rejects_reasoning_effort_on_unsupported_model(
+      self, model_id, parser_name
+  ):
+    with self.assertRaisesRegex(ValueError, parser_name):
+      resolve_config.initialize([
+          f"rollout_model_config.model_id={model_id}",
+          "chat_parser_config.type=auto",
+          "chat_parser_config.enable_thinking=true",
+          "chat_parser_config.reasoning_effort=low",
+      ])
+
+  @parameterized.parameters("high", "none", "auto", "LOW")
+  def test_rejects_unsupported_reasoning_effort(self, bad_effort):
+    with self.assertRaisesRegex(
+        ValueError, r"chat_parser_config\.reasoning_effort"
+    ):
+      resolve_config.initialize([
+          "rollout_model_config.model_id=Qwen/Qwen3.8-2.4T-A95B",
+          "chat_parser_config.type=auto",
+          "chat_parser_config.enable_thinking=true",
+          f"chat_parser_config.reasoning_effort={bad_effort}",
+      ])
+
+  @parameterized.parameters("123", "true")
+  def test_rejects_non_string_reasoning_effort(self, bad_effort):
+    with self.assertRaisesRegex(
+        TypeError, r"chat_parser_config\.reasoning_effort"
+    ):
+      resolve_config.initialize([
+          "rollout_model_config.model_id=Qwen/Qwen3.8-2.4T-A95B",
+          "chat_parser_config.type=auto",
+          "chat_parser_config.enable_thinking=true",
+          f"chat_parser_config.reasoning_effort={bad_effort}",
+      ])
+
+  def test_rejects_reasoning_effort_with_raw_parser(self):
+    with self.assertRaisesRegex(
+        ValueError, r"chat_parser_config\.reasoning_effort requires"
+    ):
+      resolve_config.initialize([
+          "rollout_model_config.model_id=Qwen/Qwen3.8-2.4T-A95B",
+          "chat_parser_config.type=raw",
+          "chat_parser_config.enable_thinking=true",
+          "chat_parser_config.reasoning_effort=low",
+      ])
+
+  def test_rejects_reasoning_effort_when_thinking_disabled(self):
+    with self.assertRaisesRegex(
+        ValueError, r"chat_parser_config\.enable_thinking=true"
+    ):
+      resolve_config.initialize([
+          "rollout_model_config.model_id=Qwen/Qwen3.8-2.4T-A95B",
+          "chat_parser_config.type=auto",
+          "chat_parser_config.enable_thinking=false",
+          "chat_parser_config.reasoning_effort=low",
+      ])
+
+  def test_rejects_non_bool_enable_thinking(self):
+    with self.assertRaisesRegex(
+        TypeError, r"chat_parser_config\.enable_thinking must be a bool"
+    ):
+      resolve_config.initialize([
+          "chat_parser_config.type=auto",
+          "chat_parser_config.enable_thinking='false'",
+      ])
+
+  def test_rejects_invalid_chat_parser_type(self):
+    with self.assertRaisesRegex(ValueError, r"chat_parser_config\.type"):
+      resolve_config.initialize(["chat_parser_config.type=bogus"])
+
+
 if __name__ == "__main__":
   absltest.main()

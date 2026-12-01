@@ -127,8 +127,7 @@ def _rollout_model_family_name(hp: resolve_config.DistHyperParameters) -> str:
   Args:
     hp: Validated distributed RL configuration.
   """
-  rollout_model = hp.config_mapping(_ROLLOUT_KEY)
-  return str(rollout_model["model_id"] or rollout_model["model_name"])
+  return resolve_config.rollout_model_family_name(hp)
 
 
 def _maxtext_model_name(hp: resolve_config.DistHyperParameters) -> str:
@@ -294,6 +293,8 @@ def _validate_rollout_config(hp: resolve_config.DistHyperParameters) -> None:
       vLLM sampler combination, or a setting the configured `rollout_engine`
       would silently ignore. The typed `vllm_config` routed-experts and
       detokenize settings are validated by `DistHyperParameters`.
+    TypeError: If `chat_parser_config.reasoning_effort` is neither a string nor
+      None.
     NotImplementedError: On model-family or tensor-parallel rollout weight-sync
       combinations that are not yet implemented.
   """
@@ -323,6 +324,7 @@ def _chat_parser_for(
     mode: str,
     *,
     enable_thinking: bool,
+    reasoning_effort: str | None = None,
 ) -> ChatParser:
   """Selects the chat parser: `raw` text, or the model family's template.
 
@@ -335,28 +337,26 @@ def _chat_parser_for(
     tokenizer: Tokenizer handed to the parser.
     mode: Either `auto` (model family's template) or `raw` (no template).
     enable_thinking: Whether the template parser opens a thinking block.
+    reasoning_effort: Optional reasoning effort for `Qwen38ChatTemplateParser`
+      ("xhigh", "medium", or "low"). None keeps the parser default.
 
   Returns:
     The chat parser to use for this rollout worker.
   """
-  if mode == "raw":
-    return chat_parser_lib.RawTextParser(tokenizer)
-  parser_cls = chat_parser_lib.resolve_chat_parser_cls(
-      model_id, parsers=CHAT_PARSERS
+  return resolve_config.build_chat_parser_for(
+      model_id,
+      tokenizer,
+      mode,
+      enable_thinking=enable_thinking,
+      reasoning_effort=reasoning_effort,
+      parsers=CHAT_PARSERS,
   )
-  return parser_cls(tokenizer, enable_thinking=enable_thinking)
 
 
 def _create_chat_parser(
     hp: resolve_config.DistHyperParameters, tokenizer: Tokenizer
 ) -> ChatParser:
-  chat_cfg = hp.config_mapping("chat_parser_config")
-  return _chat_parser_for(
-      _rollout_model_family_name(hp),
-      tokenizer,
-      str(chat_cfg["type"]),
-      enable_thinking=bool(chat_cfg["enable_thinking"]),
-  )
+  return resolve_config.build_chat_parser(hp, tokenizer, parsers=CHAT_PARSERS)
 
 
 def _vllm_hf_overrides(

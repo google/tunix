@@ -55,7 +55,11 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
     self.assertEqual(rollout["eos_tokens"], "")
     self.assertEqual(
         hp.config_mapping("chat_parser_config"),
-        {"type": "auto", "enable_thinking": False},
+        {
+            "type": "auto",
+            "enable_thinking": False,
+            "reasoning_effort": None,
+        },
     )
     grpo = hp.config_mapping("agentic_grpo_config")
     self.assertEqual(grpo["max_turns"], 8)

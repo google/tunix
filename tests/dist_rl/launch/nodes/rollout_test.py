@@ -1346,5 +1346,93 @@ class RolloutMainTest(absltest.TestCase):
     )
 
 
+class ChatParserReasoningEffortTest(absltest.TestCase):
+
+  def test_create_chat_parser_forwards_qwen38_reasoning_effort(self):
+    for configured, expected_instruction in (
+        (None, "Reasoning effort is set to xhigh."),
+        ("xhigh", "Reasoning effort is set to xhigh."),
+        ("medium", ""),
+        ("low", "Reasoning effort is set to low."),
+    ):
+      with self.subTest(configured=configured):
+        effort_arg = "null" if configured is None else configured
+        hp = _hp(
+            "rollout_model_config.model_id=Qwen/Qwen3.8-2.4T-A95B",
+            "chat_parser_config.type=auto",
+            "chat_parser_config.enable_thinking=true",
+            f"chat_parser_config.reasoning_effort={effort_arg}",
+        )
+        rollout._validate_rollout_config(hp)
+        chat_parser = rollout._create_chat_parser(hp, mock.Mock())
+        self.assertIsInstance(chat_parser, parser.Qwen38ChatTemplateParser)
+        rendered = chat_parser.parse(
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=True,
+            is_first_msg=True,
+        )
+        if expected_instruction:
+          self.assertIn(expected_instruction, rendered)
+        else:
+          self.assertNotIn("Reasoning effort is set to", rendered)
+
+  def test_rejects_reasoning_effort_on_unsupported_parser(self):
+    for model_id, parser_name in (
+        ("Qwen/Qwen3-32B", "QwenChatTemplateParser"),
+        ("google/gemma-4-E2B-it", "Gemma4ChatTemplateParser"),
+        ("mistralai/Mistral-7B", "DefaultChatTemplateParser"),
+    ):
+      with self.subTest(model_id=model_id):
+        with self.assertRaisesRegex(ValueError, parser_name):
+          rollout._chat_parser_for(
+              model_id,
+              mock.Mock(),
+              "auto",
+              enable_thinking=True,
+              reasoning_effort="low",
+          )
+
+  def test_chat_parser_for_rejects_raw_invalid_and_non_str_effort(self):
+    with self.assertRaisesRegex(ValueError, "raw"):
+      rollout._chat_parser_for(
+          "Qwen/Qwen3.8-2.4T-A95B",
+          mock.Mock(),
+          "raw",
+          enable_thinking=True,
+          reasoning_effort="low",
+      )
+    with self.assertRaisesRegex(ValueError, "enable_thinking=true"):
+      rollout._chat_parser_for(
+          "Qwen/Qwen3.8-2.4T-A95B",
+          mock.Mock(),
+          "auto",
+          enable_thinking=False,
+          reasoning_effort="low",
+      )
+    with self.assertRaisesRegex(ValueError, "reasoning_effort"):
+      rollout._chat_parser_for(
+          "Qwen/Qwen3.8-2.4T-A95B",
+          mock.Mock(),
+          "auto",
+          enable_thinking=True,
+          reasoning_effort="high",
+      )
+    with self.assertRaisesRegex(TypeError, "reasoning_effort"):
+      rollout._chat_parser_for(
+          "Qwen/Qwen3.8-2.4T-A95B",
+          mock.Mock(),
+          "auto",
+          enable_thinking=True,
+          reasoning_effort=123,  # type: ignore[arg-type]
+      )
+    with self.assertRaisesRegex(TypeError, "enable_thinking must be a bool"):
+      rollout._chat_parser_for(
+          "Qwen/Qwen3.8-2.4T-A95B",
+          mock.Mock(),
+          "auto",
+          enable_thinking="false",  # type: ignore[arg-type]
+      )
+
+
 if __name__ == "__main__":
   absltest.main()
