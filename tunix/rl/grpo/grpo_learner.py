@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Iterable, List, Sequence, TypeVar
 
 import flax
@@ -31,6 +32,7 @@ from tunix.rl import common
 from tunix.rl import function_registry
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
+from tunix.rl.rollout import base_rollout
 from tunix.utils import compat
 
 TrainingInputT = rl_learner.TrainingInputT
@@ -170,6 +172,45 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
         lambda: "kl" if self.algo_config.beta != 0.0 else None,
     ])
 
+  def _record_for_routing(
+      self,
+      mode: rl_engine_lib.Mode,
+      prompts: Sequence[str],
+      rollout_output: base_rollout.RolloutOutput,
+      max_tokens: int,
+      pad_value: int,
+  ) -> None:
+    """Records a train rollout for a routing calibration, if enabled.
+
+    With TUNIX_PER_HOST_ROUTING_RECORD set, appends this process's prompt
+    groups and completion lengths to its observation file (see
+    `per_host_routing_calibration`). Only reads the rollout output on the
+    host and never raises; training is unchanged. Under the per-host learner
+    the first call broadcasts the run id of process 0.
+
+    Args:
+      mode: The rollout mode; only train rollouts are recorded.
+      prompts: Per-row prompts of the rollout.
+      rollout_output: The rollout output.
+      max_tokens: The completion token cap of the rollout.
+      pad_value: The pad id of the rollout's prompt tokens.
+    """
+    if mode != rl_engine_lib.Mode.TRAIN or not os.environ.get(
+        "TUNIX_PER_HOST_ROUTING_RECORD"
+    ):
+      return
+    from tunix.rl import per_host_routing_calibration  # pylint: disable=g-import-not-at-top
+
+    per_host_routing_calibration.record_rollout(
+        prompts=prompts,
+        rollout_output=rollout_output,
+        num_generations=self.algo_config.num_generations,
+        max_tokens=max_tokens,
+        pad_id=pad_value,
+        step=self.rl_engine.global_steps,
+        per_host=rl_learner.per_host_learner_enabled(),
+    )
+
   def _generate_and_compute_advantage(
       self,
       training_input: TrainingInputT,
@@ -210,6 +251,13 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
             self._rollout_micro_batch_size * self.algo_config.num_generations  # pyrefly: ignore[unsupported-operation]
         ),
         trace_tags=perf_tags,
+    )
+    self._record_for_routing(
+        mode,
+        training_input["prompts"],  # pyrefly: ignore[bad-argument-type]
+        rollout_output,
+        rollout_config.max_tokens_to_generate,
+        pad_value,
     )
     padded_completion_ids = np.array([
         utils.pad_to_length(

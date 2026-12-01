@@ -18,13 +18,16 @@ from __future__ import annotations
 
 import abc
 from concurrent import futures
+import hashlib
 import itertools
 import math
 import os
+import re
 from typing import Any, Callable, Dict, Generic, Iterable, Iterator, List, Sequence, TypeAlias, TypeVar
 
 from absl import logging
 import jax
+from jax.experimental import multihost_utils
 import numpy as np
 from tunix.common import datatypes
 from tunix.perf.experimental import constants as perf_constants
@@ -32,6 +35,7 @@ from tunix.rl import algorithm_config as algo_config_lib
 from tunix.rl import common
 from tunix.rl import function_registry
 from tunix.rl import packing
+from tunix.rl import per_host_routing
 from tunix.rl import reward_manager
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import utils as rl_utils
@@ -167,6 +171,183 @@ def balanced_shard_indices(
   return [sorted(b) for b in bins]
 
 
+_ROUTING_ENV = "TUNIX_PER_HOST_ROUTING"
+_ROUTING_CALIBRATION_ENV = "TUNIX_PER_HOST_ROUTING_CALIBRATION"
+_ROUTING_SEED_ENV = "TUNIX_PER_HOST_ROUTING_SEED"
+# TUNIX_PER_HOST_ROUTING values (lower-cased) that leave routing off.
+_ROUTING_OFF = ("", "0", "off", "false", "none")
+
+
+def _routing_setting() -> str | None:
+  """The TUNIX_PER_HOST_ROUTING value, or None when routing is off.
+
+  Returns:
+    The value, or None if the variable is unset or off (the default).
+    `_PerHostRouter` checks that it is one of `per_host_routing.POLICIES`.
+  """
+  value = os.environ.get(_ROUTING_ENV, "").strip()
+  return None if value.lower() in _ROUTING_OFF else value
+
+
+def _routing_seed(value: str) -> int:
+  """A TUNIX_PER_HOST_ROUTING_SEED value as an int >= 0."""
+  try:
+    seed = int(value)
+  except ValueError:
+    seed = -1
+  if seed < 0:
+    raise ValueError(f"{_ROUTING_SEED_ENV}={value!r} must be an int >= 0.")
+  return seed
+
+
+def _load_routing_calibration() -> dict[str, Any] | None:
+  """The TUNIX_PER_HOST_ROUTING_CALIBRATION calibration, or None.
+
+  Without a usable calibration the calibrated policy gives every batch the
+  balanced shard (its planner fallback), so a missing or invalid file only
+  warns.
+
+  Returns:
+    The loaded calibration, or None if the variable is unset or the file
+    cannot be used.
+  """
+  path = os.environ.get(_ROUTING_CALIBRATION_ENV, "").strip()
+  if not path:
+    logging.warning(
+        "%s=calibrated without %s: every batch gets the balanced shard.",
+        _ROUTING_ENV,
+        _ROUTING_CALIBRATION_ENV,
+    )
+    return None
+  try:
+    calibration = per_host_routing.load_calibration(path)
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    logging.warning(
+        "%s: cannot use the calibration %s (%r): every batch gets the"
+        " balanced shard.",
+        _ROUTING_CALIBRATION_ENV,
+        path,
+        e,
+    )
+    return None
+  logging.info(
+      "%s: loaded calibration %s (sha16 %s, %d prompts with history).",
+      _ROUTING_CALIBRATION_ENV,
+      path,
+      calibration["sha16"],
+      len(calibration["history"] or {}),
+  )
+  return calibration
+
+
+class _PerHostRouter:
+  """One process's TUNIX_PER_HOST_ROUTING state (per-host learner).
+
+  Built on the first routed batch: reads the seed and, for "calibrated", the
+  calibration once, then checks that every process routes with the same
+  TUNIX_PER_HOST_ROUTING and TUNIX_PER_HOST_ROUTING_SEED values and the same
+  calibration content. Every process plans the partition of the global batch
+  on its own, so the plans agree only if these do (and `str` of every prompt
+  is the same on every process). The values are validated after the check,
+  so a value that is wrong on some processes fails on all of them instead of
+  leaving the others waiting in the check.
+  """
+
+  def __init__(self, setting: str):
+    seed_text = os.environ.get(_ROUTING_SEED_ENV, "").strip() or "0"
+    self._calibration = (
+        _load_routing_calibration() if setting == "calibrated" else None
+    )
+    # (policy used, fallback reasons) of the last routed batch.
+    self._status = None
+    self._check_processes_agree(setting, seed_text)
+    if setting not in per_host_routing.POLICIES:
+      raise ValueError(
+          f"{_ROUTING_ENV}={setting!r}: expected off or one of"
+          f" {', '.join(per_host_routing.POLICIES)}."
+      )
+    self._policy = setting
+    self._seed = _routing_seed(seed_text)
+
+  def _check_processes_agree(self, setting: str, seed_text: str) -> None:
+    """Asserts that all processes have these values and calibration content."""
+    sha16 = None
+    if self._calibration is not None:
+      sha16 = per_host_routing.calibration_sha16(self._calibration)
+    digest = hashlib.sha256(
+        f"{setting}|{seed_text}|{sha16}".encode("utf-8")
+    ).digest()
+    multihost_utils.assert_equal(
+        np.frombuffer(digest[:16], dtype=np.uint32),
+        fail_message=(
+            f"{_ROUTING_ENV}: the processes route with different settings;"
+            f" this process has {_ROUTING_ENV}={setting!r},"
+            f" {_ROUTING_SEED_ENV}={seed_text!r}, calibration sha16={sha16}"
+        ),
+    )
+
+  def shard_indices(
+      self, prompts: Sequence[Any], num_generations: int
+  ) -> List[int] | None:
+    """This process's sorted rows of a global batch, or None to fall back.
+
+    Fails closed: if routing raises, logs a rate-limited warning and returns
+    None, and the batch gets the shard it would get without
+    TUNIX_PER_HOST_ROUTING. Every process routes the same batch with the same
+    settings, so all processes fall back together.
+
+    Args:
+      prompts: The global batch's prompts.
+      num_generations: Completions per prompt (G).
+
+    Returns:
+      This process's row indices, or None.
+    """
+    try:
+      shards, plan = per_host_routing.route_indices(
+          prompts,
+          jax.process_count(),
+          num_generations,
+          self._calibration,
+          self._seed,
+          self._policy,
+      )
+      indices = shards[jax.process_index()]
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      self._status = None
+      logging.log_every_n(
+          logging.WARNING,
+          "%s=%s failed (%r): the batch gets the shard it would get without"
+          " %s.",
+          100,
+          _ROUTING_ENV,
+          self._policy,
+          e,
+          _ROUTING_ENV,
+      )
+      return None
+    # INFO when the policy used or a fallback reason changes, else DEBUG;
+    # counts and ids in the reasons (words with a digit) are masked.
+    status = (
+        plan.policy_used,
+        tuple(re.sub(r"\w*\d\w*", "#", step) for step in plan.fallback_chain),
+    )
+    logging.log(
+        logging.INFO if status != self._status else logging.DEBUG,
+        "%s=%s: %s shard (fallbacks: %s); prompt groups per process %s, %s"
+        " with calibration history, %s out of the calibrated size range.",
+        _ROUTING_ENV,
+        self._policy,
+        plan.policy_used,
+        "; ".join(plan.fallback_chain) or "none",
+        list(plan.counts),
+        plan.n_history,
+        plan.n_ood,
+    )
+    self._status = status
+    return indices
+
+
 class _ProcessShardedIterable:
   """Re-iterable view of a batch iterable that yields this process's shards."""
 
@@ -185,6 +366,9 @@ class _ProcessShardedIterable:
 
 class RLLearner(abc.ABC, Generic[TConfig]):
   """Base class that should be extended by specific RL algorithms."""
+
+  # TUNIX_PER_HOST_ROUTING state, built on the first routed batch.
+  _per_host_router: _PerHostRouter | None = None
 
   def _uses_reward_model(self) -> bool:
     """Returns True if this learner scores completions via a reward model."""
@@ -919,6 +1103,17 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     together, so fewer hosts wait at the train step for the host with the
     longest prompts. Same rows per process; the union is unchanged.
 
+    TUNIX_PER_HOST_ROUTING=calibrated|balanced|stride supersedes it with the
+    `per_host_routing` planner: "calibrated" places prompt groups by their
+    predicted rollout cost from a frozen calibration
+    (TUNIX_PER_HOST_ROUTING_CALIBRATION; seed TUNIX_PER_HOST_ROUTING_SEED),
+    "balanced" and "stride" are the two shards above. If routing fails, the
+    batch gets the shard it would get without TUNIX_PER_HOST_ROUTING. Set
+    every TUNIX_PER_HOST_ROUTING* variable identically on all processes: the
+    first routed batch compares the settings across processes, and a process
+    with routing off does not take part in that check, so a process that has
+    routing off while the others have it on can hang the first batch.
+
     Args:
       batch: A global batch.
 
@@ -926,7 +1121,16 @@ class RLLearner(abc.ABC, Generic[TConfig]):
       This process's shard.
     """
     indices = None
-    if _env_flag("TUNIX_PER_HOST_BALANCED_SHARD"):
+    setting = _routing_setting()
+    # A batch without prompts gets the error of `shard_batch_by_process`.
+    if setting is not None and isinstance(batch, dict) and "prompts" in batch:
+      if self._per_host_router is None:
+        self._per_host_router = _PerHostRouter(setting)
+      indices = self._per_host_router.shard_indices(
+          batch["prompts"],  # pyrefly: ignore[bad-argument-type]
+          self._num_generations(),
+      )
+    if indices is None and _env_flag("TUNIX_PER_HOST_BALANCED_SHARD"):
       lengths = []
       for prompt in batch["prompts"]:  # pyrefly: ignore[not-iterable]
         try:
