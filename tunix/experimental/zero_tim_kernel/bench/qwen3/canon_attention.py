@@ -336,6 +336,333 @@ def flash_fwd_pallas(
   return out_p[:, :, :, :t, :], m_out[..., 0], l_out[..., 0]
 
 
+# Decode forward geometry. A launch whose `G * T` query rows
+# per KV head fit `DECODE_MAX_ROWS` packs them into ONE query tile of
+# `round_up(G * T, DECODE_ROW_ALIGN)` rows (every query head of the KV head and
+# every position), so each K/V block is fetched once per KV head instead of
+# once per query head, and the per-sub-block work runs on 8 rows instead of
+# `FWD_QUERY_BLOCK = 128`. The per-row arithmetic is the `flash_fwd_pallas`
+# chain verbatim (same 128-key sub-blocks in key order, same rounding points,
+# per-row pass-through); only which rows share a tile changes, which no row
+# can observe (both MXU contractions are single 128-long passes and every
+# reduction is within a row).
+DECODE_MAX_ROWS = 64
+DECODE_ROW_ALIGN = 8
+
+# Keys per packed decode grid step. One grid step walks `decode_kv_steps(...)`
+# consecutive `kv_block_size` key blocks: the body unrolls the same 128-key
+# sub-block updates, in the same key order, on the same VMEM-resident f32
+# m / l / acc scratch, so only the grid-step boundaries between key blocks go
+# away (fewer, larger K / V DMAs per step). K / V blocks of up to this many
+# keys are double-buffered in VMEM: 8192 keys of D = 128 bf16 K and V take
+# 8 MiB (16384 does not fit the default scoped VMEM; 4096 and 8192 measured
+# within 2% of each other). `kv_block_size` gives one key block per step.
+DECODE_KV_STEP_KEYS: int = 8192
+
+
+def packed_decode_admits(t: int, g: int) -> bool:
+  """Whether `attention_decode` takes a launch with `T` rows of `G` heads."""
+  return 0 < t * g <= DECODE_MAX_ROWS
+
+
+def decode_kv_steps(
+    num_kv_blocks: int, kv_block_size: int, kv_step_keys: int | None = None
+) -> int:
+  """Key blocks per decode grid step: the largest divisor that fits the cap."""
+  keys = DECODE_KV_STEP_KEYS if kv_step_keys is None else int(kv_step_keys)
+  cap = max(1, keys // kv_block_size)
+  return max(
+      n for n in range(1, min(cap, num_kv_blocks) + 1) if num_kv_blocks % n == 0
+  )
+
+
+def flash_fwd_pallas_decode(
+    q: jax.Array,  # [B, T, KH * G, D]
+    k: jax.Array,  # [B, S, KH, D] (the KV-cache layout)
+    v: jax.Array,  # [B, S, KH, D]
+    mask: jax.Array,  # [B, T, S] bool
+    *,
+    scale: float,
+    kv_block_size: int = DEFAULT_ATTENTION_KV_BLOCK_SIZE,
+    kv_step_keys: int | None = None,
+    interpret: bool = False,
+) -> jax.Array:
+  """`flash_fwd_pallas` for decode-sized launches, packed per KV head.
+
+  Grid `(B, KH, key steps)`: one program per `(b, kh)` holds the `G * T`
+  query rows of that KV head in one `rp = round_up(G * T, 8)`-row tile and
+  streams the KV head's key blocks once. K / V are read in place from the
+  cache layout `[B, S, KH, D]` (viewed as `[B, S, KH * D]`, a `(n * bkv, D)`
+  block at column block `kh`), so the per-step `[B, KH, S, D]` transpose of
+  the cache is gone. The mask enters as an int32 `(rp, n * bkv)` row block
+  (row `g * T + t` is `mask[b, t]`). Each grid step covers
+  `n = decode_kv_steps(...)` consecutive `bkv`-key blocks and runs their
+  128-key sub-blocks in key order with `flash_fwd_pallas`'s per-sub-block
+  arithmetic (see the kernel comment for the two bit-neutral restructurings),
+  on m / l / acc scratch that stays in VMEM (f32, never rounded) across
+  sub-blocks and grid steps alike, so `n` cannot change a bit.
+
+  Args:
+    q: Queries `[B, T, QH, D]` with `QH = KH * G` (head `h` belongs to KV head
+      `h // G`, as in `_canonical_online_attention_local`).
+    k: Keys `[B, S, KH, D]`.
+    v: Values `[B, S, KH, D]`.
+    mask: Boolean attention mask `[B, T, S]`.
+    scale: Softmax temperature (`1 / sqrt(D)`).
+    kv_block_size: Fixed key block (`bkv_csz`), a multiple of `FWD_KV_SUBBLOCK`.
+    kv_step_keys: Keys per grid step cap (`DECODE_KV_STEP_KEYS` if None).
+    interpret: Run the kernel in Pallas interpret mode (CPU tests).
+
+  Returns:
+    `out[B, T, QH, D]` in the query dtype, bitwise `flash_fwd_pallas`'s output
+    for the same rows.
+
+  Raises:
+    ValueError: On a launch `packed_decode_admits` would not take, a bad
+      `kv_block_size` or mixed dtypes.
+  """
+  b, t, qh, d = q.shape
+  _, s, kh, _ = k.shape
+  g = qh // kh
+  if qh % kh or not 0 < t * g <= DECODE_MAX_ROWS:
+    raise ValueError(
+        f'packed decode needs QH % KH == 0 and 0 < T * G <= {DECODE_MAX_ROWS},'
+        f' got T={t}, QH={qh}, KH={kh}'
+    )
+  bkv = int(kv_block_size)
+  sub = FWD_KV_SUBBLOCK
+  if bkv % sub:
+    raise ValueError(f'kv_block_size={bkv} must be a multiple of {sub}')
+  if not (q.dtype == k.dtype == v.dtype):
+    raise ValueError(
+        'flash_fwd_pallas_decode needs one dtype for q, k and v, got'
+        f' {q.dtype}, {k.dtype}, {v.dtype}'
+    )
+  rows = g * t
+  # Interpret mode (CPU) pads the tile to the grouped kernel's 128 rows: XLA's
+  # CPU dot may pick its accumulation order by shape, the Mosaic MXU does not.
+  rp = round_up(rows, FWD_QUERY_BLOCK if interpret else DECODE_ROW_ALIGN)
+  sp = round_up(s, bkv)
+  nkv = sp // bkv
+  nsub = bkv // sub
+  kv_steps = decode_kv_steps(nkv, bkv, kv_step_keys)
+  step_keys = kv_steps * bkv
+  step_subs = kv_steps * nsub  # 128-key sub-blocks per grid step
+  num_steps = nkv // kv_steps
+  # Row `g * T + t` of KV head `kh` is query head `kh * G + g` at position `t`.
+  q_rows = q.reshape(b, t, kh, g, d).transpose(0, 2, 3, 1, 4)
+  q_rows = _pad_rows(q_rows.reshape(b, kh, rows, d), 2, rp)
+  k_flat = _pad_rows(k, 1, sp).reshape(b, sp, kh * d)
+  v_flat = _pad_rows(v, 1, sp).reshape(b, sp, kh * d)
+  mask_p = jnp.pad(
+      mask.astype(jnp.bool_),
+      ((0, 0), (0, 0), (0, sp - s)),
+      constant_values=False,
+  )
+  mask_rows = jnp.pad(
+      jnp.tile(mask_p, (1, g, 1)).astype(jnp.int32),
+      ((0, 0), (0, rp - rows), (0, 0)),
+      constant_values=0,
+  )  # [B, rp, Sp]; row g * T + t = mask[b, t]
+  step_map = jnp.any(
+      mask_p.reshape(b, t, num_steps, step_keys), axis=(1, 3)
+  ).astype(
+      jnp.int32
+  )  # [B, num_steps]: does any row have a valid key in the step
+
+  c_f32 = float(scale * LOG2_E)
+  neg_inf = float('-inf')
+
+  def kernel(
+      step_map_ref, q_ref, k_ref, v_ref, mask_ref, o_ref, m_acc, l_acc, acc
+  ):
+    bi = pl.program_id(0)
+    j = pl.program_id(2)
+
+    @pl.when(j == 0)
+    def _init():
+      m_acc[...] = jnp.full_like(m_acc, neg_inf)
+      l_acc[...] = jnp.zeros_like(l_acc)
+      acc[...] = jnp.zeros_like(acc)
+
+    # Two departures from `flash_fwd_pallas`'s loop structure, neither of
+    # which changes a bit:
+    # * One `q @ K^T` for the whole step instead of one per 128-key
+    #   sub-block: every score is the same single 128-long MXU contraction
+    #   (D = 128), whatever the number of columns next to it.
+    # * No per-sub-block `pl.when` skip (it serialised the sub-blocks and cost
+    #   more than the work): a sub-block where a row has no valid key leaves
+    #   that row's m / l / acc as they were (the `m_curr > -inf` selects),
+    #   which is exactly what skipping it does. Steps where no row has a valid
+    #   key are still skipped.
+    @pl.when(step_map_ref[bi, j] != 0)
+    def _step():
+      q_blk = q_ref[...]  # (rp, D)
+      q_scaled = (q_blk.astype(jnp.float32) * c_f32).astype(q_blk.dtype)
+      qk_step = lax.dot_general(
+          q_scaled,
+          k_ref[...],
+          _NT_DIMS,
+          precision=lax.Precision.DEFAULT,
+          preferred_element_type=jnp.float32,
+      )  # (rp, step_keys)
+
+      # Sub-block `u` of this step is sub-block `j * step_subs + u` of the
+      # row: key blocks `j * kv_steps ...` back to back, each its `nsub`
+      # sub-blocks in key order, exactly the one-block-per-step sequence.
+      for u in range(step_subs):
+        keys = pl.ds(u * sub, sub)
+        v_sub = v_ref[keys, :]  # (sub, D)
+        m_sub = mask_ref[:, keys] != 0  # (rp, sub)
+        qk = qk_step[:, u * sub : (u + 1) * sub]  # (rp, sub)
+        qk_masked = jnp.where(m_sub, qk, neg_inf)
+
+        m_prev = m_acc[...]  # (rp, NUM_LANES)
+        l_prev = l_acc[...]
+        acc_prev = acc[...]  # (rp, D)
+        m_curr = lax.broadcast_in_dim(
+            jnp.max(qk_masked, axis=-1), m_prev.shape, (0,)
+        )
+        m_cand = jnp.maximum(m_prev, m_curr)
+        m_safe = jnp.where(m_cand == neg_inf, 0.0, m_cand)
+        alpha = jnp.where(m_prev == neg_inf, 0.0, jnp.exp2(m_prev - m_safe))
+        p = jnp.where(m_sub, jnp.exp2(qk_masked - _lane_tile(m_safe, sub)), 0.0)
+        l_blk = lax.broadcast_in_dim(jnp.sum(p, axis=-1), l_prev.shape, (0,))
+        l_cand = l_prev * alpha + l_blk
+        pv = jnp.dot(
+            p.astype(v_sub.dtype),
+            v_sub,
+            precision=lax.Precision.DEFAULT,
+            preferred_element_type=jnp.float32,
+        )  # (rp, D)
+        acc_cand = acc_prev * _lane_tile(alpha, d) + pv
+
+        m_acc[...] = jnp.where(m_curr > neg_inf, m_cand, m_prev)
+        l_acc[...] = jnp.where(m_curr > neg_inf, l_cand, l_prev)
+        acc[...] = jnp.where(
+            _lane_tile(m_curr, d) > neg_inf, acc_cand, acc_prev
+        )
+
+    @pl.when(j == num_steps - 1)
+    def _finalize():
+      l_fin = l_acc[...]
+      denom = jnp.where(l_fin == 0.0, 1.0, l_fin)
+      o_ref[...] = (acc[...] / _lane_tile(denom, d)).astype(o_ref.dtype)
+
+  out_p = pl.pallas_call(
+      kernel,
+      out_shape=jax.ShapeDtypeStruct((b, kh, rp, d), q.dtype),
+      grid_spec=pltpu.PrefetchScalarGridSpec(
+          num_scalar_prefetch=1,
+          in_specs=[
+              pl.BlockSpec(
+                  (None, None, rp, d), lambda bi, h, j, _: (bi, h, 0, 0)
+              ),
+              pl.BlockSpec(
+                  (None, step_keys, d), lambda bi, h, j, _: (bi, j, h)
+              ),
+              pl.BlockSpec(
+                  (None, step_keys, d), lambda bi, h, j, _: (bi, j, h)
+              ),
+              pl.BlockSpec(
+                  (None, rp, step_keys), lambda bi, h, j, _: (bi, 0, j)
+              ),
+          ],
+          out_specs=pl.BlockSpec(
+              (None, None, rp, d), lambda bi, h, j, _: (bi, h, 0, 0)
+          ),
+          scratch_shapes=[
+              pltpu.VMEM((rp, NUM_LANES), jnp.float32),
+              pltpu.VMEM((rp, NUM_LANES), jnp.float32),
+              pltpu.VMEM((rp, d), jnp.float32),
+          ],
+          grid=(b, kh, num_steps),
+      ),
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=('parallel', 'parallel', 'arbitrary'),
+      ),
+      interpret=interpret,
+      name=(
+          f'canon_attention_flash_fwd_decode_b{b}_h{kh}_g{g}_t{t}_s{sp}'
+          + (f'x{kv_steps}' if kv_steps > 1 else '')
+      ),
+  )(step_map, q_rows, k_flat, v_flat, mask_rows)
+  out = out_p[:, :, :rows, :].reshape(b, kh, g, t, d)
+  return out.transpose(0, 3, 1, 2, 4).reshape(b, t, qh, d)
+
+
+def attention_decode(
+    q: jax.Array,  # [B, T, QH, D]
+    k: jax.Array,  # [B, S, KH, D]
+    v: jax.Array,  # [B, S, KH, D]
+    mask: jax.Array,  # [B, T, S] bool
+    *,
+    scale: float,
+    kv_block_size: int = DEFAULT_ATTENTION_KV_BLOCK_SIZE,
+    kv_step_keys: int | None = None,
+    interpret: bool = False,
+) -> jax.Array:
+  """`flash_fwd_pallas_decode` forward with the `attention_core` gradient.
+
+  The backward (only reachable if a decode-sized launch is differentiated)
+  re-runs the grouped `attention_core` on the same operands and returns its
+  pullback; gradients carry no bitwise contract.
+
+  Args:
+    q: Queries `[B, T, QH, D]`.
+    k: Keys `[B, S, KH, D]`.
+    v: Values `[B, S, KH, D]`.
+    mask: Boolean attention mask `[B, T, S]`.
+    scale: Softmax temperature.
+    kv_block_size: Fixed key block (`bkv_csz`).
+    kv_step_keys: Keys per decode grid step cap (`DECODE_KV_STEP_KEYS` if None).
+    interpret: Pallas interpret mode.
+
+  Returns:
+    `out[B, T, QH, D]` in the query dtype.
+  """
+
+  def grouped(q_, k_, v_, m_):
+    b, t, qh, d = q_.shape
+    kh = k_.shape[2]
+    out = attention_core(
+        q_.reshape(b, t, kh, qh // kh, d).transpose(0, 2, 3, 1, 4),
+        k_.transpose(0, 2, 1, 3),
+        v_.transpose(0, 2, 1, 3),
+        m_,
+        scale=scale,
+        kv_block_size=kv_block_size,
+        interpret=interpret,
+    )
+    return out.transpose(0, 3, 1, 2, 4).reshape(b, t, qh, d)
+
+  # The mask is an operand (not a closure) so the custom VJP never captures a
+  # tracer; its cotangent is `None` like in `attention_core`.
+  @jax.custom_vjp
+  def op(q_, k_, v_, m_):
+    return flash_fwd_pallas_decode(
+        q_,
+        k_,
+        v_,
+        m_,
+        scale=scale,
+        kv_block_size=kv_block_size,
+        kv_step_keys=kv_step_keys,
+        interpret=interpret,
+    )
+
+  def op_fwd(q_, k_, v_, m_):
+    return op(q_, k_, v_, m_), (q_, k_, v_, m_)
+
+  def op_bwd(residual, d_out):
+    q_, k_, v_, m_ = residual
+    _, pullback = jax.vjp(lambda a, b_, c: grouped(a, b_, c, m_), q_, k_, v_)
+    return (*pullback(d_out), None)
+
+  op.defvjp(op_fwd, op_bwd)
+  return op(q, k, v, mask)
+
+
 def _bwd_query_block(tp: int) -> int:
   return 256 if tp % 256 == 0 else BWD_QUERY_PAD
 
