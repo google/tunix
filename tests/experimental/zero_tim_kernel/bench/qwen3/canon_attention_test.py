@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import functools
-
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -222,6 +221,94 @@ class CanonAttentionTest(parameterized.TestCase):
       p = 200
       row = fwd(mask_c[:, p : p + 1], q[:, :, :, p : p + 1], k_c, v_c)
       test_utils.assert_bitwise_equal(row[:, :, :, 0], full[:, :, :, p])
+
+  @parameterized.named_parameters(
+      ('b1_s512', 1, 2, 4, 1, 512),
+      ('b8_s1024', 8, 2, 4, 1, 1024),
+      ('b3_s600_partial_block', 3, 2, 4, 1, 600),
+      ('b2_t4_s256_g4', 2, 1, 4, 4, 256),
+      ('b2_t16_s1536_g4_64rows', 2, 1, 4, 16, 1536),
+      ('b128_s1024_tpu', 128, 2, 4, 1, 1024),
+  )
+  def test_packed_decode_is_bitwise_the_grouped_kernel(self, b, kh, g, t, s):
+    """Decode tile (all G*T rows of a KV head) == the 128-row-per-head tile."""
+    if b > 8 and _interpret():
+      self.skipTest('large batch only against the real Mosaic kernel')
+    d = 128  # Qwen3 head_dim.
+    rng = np.random.default_rng(b * 1000 + t * 10 + s)
+    q, k, v, _ = _inputs(rng, b, kh, g, t, s, d=d)
+    # Decode masks: a valid prefix of random length per row (inactive cache
+    # tail), random holes, one row with no valid key at all.
+    lengths = rng.integers(1, s + 1, size=(b, t))
+    mask = np.arange(s)[None, None, :] < lengths[:, :, None]
+    mask &= rng.random((b, t, s)) < 0.9
+    mask[0, 0, :] = False
+    mask = jnp.asarray(mask)
+    want = _forward(mask, d=d)(q, k, v)[0]  # [B, KH, G, T, D]
+    want = want.transpose(0, 3, 1, 2, 4).reshape(b, t, kh * g, d)
+    q_bthd = q.transpose(0, 3, 1, 2, 4).reshape(b, t, kh * g, d)
+    k_bshd = k.transpose(0, 2, 1, 3)
+    v_bshd = v.transpose(0, 2, 1, 3)
+    got = jax.jit(
+        lambda q_, k_, v_: canon_attention.attention_decode(
+            q_,
+            k_,
+            v_,
+            mask,
+            scale=1.0 / np.sqrt(d),
+            interpret=_interpret(),
+        )
+    )(q_bthd, k_bshd, v_bshd)
+    test_utils.assert_bitwise_equal(got, want)
+    np.testing.assert_array_equal(test_utils.as_f32(got)[0, 0], 0.0)
+
+  def test_packed_decode_admission(self):
+    self.assertTrue(canon_attention.packed_decode_admits(1, 4))
+    self.assertTrue(canon_attention.packed_decode_admits(16, 4))
+    self.assertFalse(canon_attention.packed_decode_admits(17, 4))
+    self.assertFalse(canon_attention.packed_decode_admits(256, 4))
+    with self.assertRaisesRegex(ValueError, 'packed decode'):
+      canon_attention.flash_fwd_pallas_decode(
+          jnp.zeros((1, 32, 4, 64), jnp.bfloat16),
+          jnp.zeros((1, 128, 1, 64), jnp.bfloat16),
+          jnp.zeros((1, 128, 1, 64), jnp.bfloat16),
+          jnp.ones((1, 32, 128), jnp.bool_),
+          scale=0.125,
+          interpret=True,
+      )
+
+  def test_packed_decode_gradient_is_the_grouped_gradient(self):
+    b, kh, g, t, s, d = 1, 1, 4, 1, 256, 64
+    rng = np.random.default_rng(12)
+    q, k, v, _ = _inputs(rng, b, kh, g, t, s, d=d)
+    mask = _causal_mask(b, t, s)
+    q_bthd = q.transpose(0, 3, 1, 2, 4).reshape(b, t, kh * g, d)
+    k_bshd = k.transpose(0, 2, 1, 3)
+    v_bshd = v.transpose(0, 2, 1, 3)
+    cot = test_utils.random_bf16(rng, (b, t, kh * g, d))
+    scale = 1.0 / np.sqrt(d)
+
+    def packed(q_, k_, v_):
+      return canon_attention.attention_decode(
+          q_, k_, v_, mask, scale=scale, interpret=_interpret()
+      )
+
+    def grouped(q_, k_, v_):
+      out = canon_attention.attention_core(
+          q_.reshape(b, t, kh, g, d).transpose(0, 2, 3, 1, 4),
+          k_.transpose(0, 2, 1, 3),
+          v_.transpose(0, 2, 1, 3),
+          mask,
+          scale=scale,
+          interpret=_interpret(),
+      )
+      return out.transpose(0, 3, 1, 2, 4).reshape(b, t, kh * g, d)
+
+    out_p, pull_p = jax.vjp(packed, q_bthd, k_bshd, v_bshd)
+    out_g, pull_g = jax.vjp(grouped, q_bthd, k_bshd, v_bshd)
+    test_utils.assert_bitwise_equal(out_p, out_g)
+    for got, want in zip(pull_p(cot), pull_g(cot)):
+      test_utils.assert_bitwise_equal(got, want)
 
   def test_pallas_fwd_row_pass_through_and_sub_block_skipping_are_exact(self):
     b, kh, g, t, s = 1, 1, 2, 128, 256
