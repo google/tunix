@@ -21,7 +21,6 @@ from absl import logging
 import orbax.checkpoint as ocp_v0
 from orbax.checkpoint import v1 as ocp
 
-
 # The subset of config options that are used to allow for configuration of
 # save_decision_policy and preservation_policy.
 CONFIG_OPTIONS = frozenset([
@@ -84,9 +83,34 @@ class CheckpointingOptions(Protocol):
     ...
 
 
+def validate_device_host_concurrent_gb(gb: int | None) -> int | None:
+  """Validates an optional device-to-host concurrent GB cap.
+
+  Args:
+    gb: Maximum GB to copy from device to host concurrently, or None.
+
+  Returns:
+    The validated `gb` value.
+
+  Raises:
+    TypeError: If `gb` is not an int or None (booleans are rejected).
+    ValueError: If `gb` is not positive.
+  """
+  if gb is None:
+    return None
+  if isinstance(gb, bool) or not isinstance(gb, int):
+    raise TypeError(
+        f"device_host_concurrent_gb must be an int or None, got {gb!r}."
+    )
+  if gb <= 0:
+    raise ValueError(f"device_host_concurrent_gb must be positive, got {gb}.")
+  return gb
+
+
 @dataclasses.dataclass(frozen=True)
 class TunixCheckpointingOptions:
   """Concrete implementation of checkpointing options for Tunix."""
+
   save_decision_policy: SaveDecisionPolicyType | None = None
   preservation_policy: PreservationPolicyType | None = None
   step_name_format: StepNameFormatType | None = None
@@ -94,22 +118,14 @@ class TunixCheckpointingOptions:
   async_options: AsyncOptionsType | None = None
   # Caps the GB a save copies from device to host at once; None: no cap.
   device_host_concurrent_gb: int | None = None
+  # JAX process indices participating in checkpointing when running inside a
+  # shared multi-process JAX world (e.g. ICI weight sync); None uses all.
+  active_processes: frozenset[int] | None = None
 
   def __post_init__(self) -> None:
-    if self.device_host_concurrent_gb is None:
-      return
-    if isinstance(self.device_host_concurrent_gb, bool) or not isinstance(
-        self.device_host_concurrent_gb, int
-    ):
-      raise TypeError(
-          "device_host_concurrent_gb must be an int or None, got"
-          f" {self.device_host_concurrent_gb!r}."
-      )
-    if self.device_host_concurrent_gb <= 0:
-      raise ValueError(
-          "device_host_concurrent_gb must be positive, got"
-          f" {self.device_host_concurrent_gb}."
-      )
+    if self.active_processes is not None and not self.active_processes:
+      raise ValueError("active_processes must be non-empty when provided.")
+    validate_device_host_concurrent_gb(self.device_host_concurrent_gb)
 
 
 # Default checkpointing options for Tunix:
@@ -137,6 +153,7 @@ def create_checkpointing_options(
     enable_async_checkpointing: bool | None = None,
     async_options: AsyncOptionsType | None = None,
     device_host_concurrent_gb: int | None = None,
+    active_processes: frozenset[int] | None = None,
 ) -> TunixCheckpointingOptions:
   """Creates a TunixCheckpointingOptions instance."""
   return TunixCheckpointingOptions(
@@ -146,6 +163,7 @@ def create_checkpointing_options(
       enable_async_checkpointing=enable_async_checkpointing,
       async_options=async_options,
       device_host_concurrent_gb=device_host_concurrent_gb,
+      active_processes=active_processes,
   )
 
 
@@ -210,25 +228,22 @@ def resolve_checkpointing_defaults(
   ) is None:
     enable_async = DEFAULT_CHECKPOINTING_OPTIONS.enable_async_checkpointing
 
-  if (
-      options.async_options is not None
-      and options.async_options.timeout_secs is not None
-  ):
+  timeout_secs = getattr(options.async_options, "timeout_secs", None)
+  if timeout_secs is not None:
     # We want to only allow configuration of timeout_secs, and not the entire
     # async_options, so we create a new AsyncOptions object here.
-    async_options = ocp.options.AsyncOptions(
-        timeout_secs=options.async_options.timeout_secs
-    )
+    async_options = ocp.options.AsyncOptions(timeout_secs=timeout_secs)
   else:
     async_options = DEFAULT_CHECKPOINTING_OPTIONS.async_options
 
-  # The cap is a Tunix extension: `CheckpointingOptions` has no such field, and
-  # v0 `ocp.CheckpointManagerOptions` do not set one.
-  device_host_concurrent_gb = (
-      options.device_host_concurrent_gb
-      if isinstance(options, TunixCheckpointingOptions)
-      else None
-  )
+  # The cap and sub-world process set are Tunix extensions:
+  # `CheckpointingOptions` has no such fields, and v0 options do not set them.
+  if isinstance(options, TunixCheckpointingOptions):
+    device_host_concurrent_gb = options.device_host_concurrent_gb
+    active_processes = options.active_processes
+  else:
+    device_host_concurrent_gb = None
+    active_processes = None
 
   return create_checkpointing_options(
       save_decision_policy=save_policy,
@@ -237,6 +252,7 @@ def resolve_checkpointing_defaults(
       enable_async_checkpointing=enable_async,
       async_options=async_options,
       device_host_concurrent_gb=device_host_concurrent_gb,
+      active_processes=active_processes,
   )
 
 

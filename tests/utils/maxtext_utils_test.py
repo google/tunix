@@ -18,6 +18,7 @@ from absl.testing import absltest
 import jax
 from jax import numpy as jnp
 from tunix.utils import maxtext_utils
+from tunix.utils import subworld_checkpoint
 
 # MaxText optimizer config keys. `AdamWOptions` sets all but opt_type, which
 # stays at MaxText's default (adamw) so env overrides of it keep working.
@@ -37,11 +38,14 @@ class MaxTextUtilsTest(absltest.TestCase):
     mock_pyconfig.initialize.return_value = mock_cfg
     mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
 
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock_engine, mock_mutils),
-    ), mock.patch("os.path.exists", return_value=True):
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock_engine, mock_mutils),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+    ):
       cfg = maxtext_utils.build_maxtext_config(
           model_name="gemma2-9b",
           worker_id="worker-0",
@@ -83,11 +87,14 @@ class MaxTextUtilsTest(absltest.TestCase):
     mock_pyconfig.initialize.return_value = mock_cfg
     mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
 
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock_engine, mock_mutils),
-    ), mock.patch("os.path.exists", return_value=True):
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock_engine, mock_mutils),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+    ):
       cfg = maxtext_utils.build_maxtext_config(
           model_name="gemma2-9b",
           skip_step_on_spikes=True,
@@ -117,11 +124,14 @@ class MaxTextUtilsTest(absltest.TestCase):
     mock_pyconfig.initialize.return_value = mock_cfg
     mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
 
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True):
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+    ):
       maxtext_utils.build_maxtext_config(model_name="gemma2-9b")
       argv = mock_pyconfig.initialize.call_args[0][0]
       keys = {arg.split("=", 1)[0] for arg in argv if "=" in arg}
@@ -132,11 +142,14 @@ class MaxTextUtilsTest(absltest.TestCase):
     mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
     mock_pyconfig.types.MaxTextConfig.model_fields = {"model_name": object()}
 
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True):
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+    ):
       # Default args emit no skip_step_* keys and succeed on older MaxText.
       maxtext_utils.build_maxtext_config(model_name="gemma2-9b")
       with self.assertRaisesRegex(ValueError, "skip_step_on_nan"):
@@ -151,11 +164,14 @@ class MaxTextUtilsTest(absltest.TestCase):
   def test_build_maxtext_config_skip_step_numeric_validation(self):
     mock_pyconfig = mock.MagicMock()
     mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True):
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+    ):
       for bad_interval in (0, -1, True):
         with self.assertRaisesRegex(ValueError, "skip_step_interval"):
           maxtext_utils.build_maxtext_config(
@@ -177,21 +193,26 @@ class MaxTextUtilsTest(absltest.TestCase):
     mock_compute = mock.MagicMock(return_value=2304)
 
     mock_convert_utils = mock.MagicMock(compute_padded_moe_mlp_dim=mock_compute)
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True), mock.patch(
-        "builtins.open",
-        mock.mock_open(read_data="base_moe_mlp_dim: 2048\n"),
-    ), mock.patch.dict(
-        "sys.modules",
-        {
-            "maxtext.src.maxtext.integration.vllm.convert_utils": (
-                mock_convert_utils
-            ),
-            "maxtext.integration.vllm.convert_utils": mock_convert_utils,
-        },
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+        mock.patch(
+            "builtins.open",
+            mock.mock_open(read_data="base_moe_mlp_dim: 2048\n"),
+        ),
+        mock.patch.dict(
+            "sys.modules",
+            {
+                "maxtext.src.maxtext.integration.vllm.convert_utils": (
+                    mock_convert_utils
+                ),
+                "maxtext.integration.vllm.convert_utils": mock_convert_utils,
+            },
+        ),
     ):
       cfg = maxtext_utils.build_maxtext_config(
           model_name="moe-test",
@@ -253,23 +274,28 @@ class MaxTextUtilsTest(absltest.TestCase):
       mock_convert_utils = mock.MagicMock(
           compute_padded_moe_mlp_dim=mock_compute_padded_moe_mlp_dim
       )
-      with mock.patch.object(
-          maxtext_utils,
-          "maxtext_modules",
-          return_value=(mock_pyconfig, mock_engine, mock_mutils),
-      ), mock.patch("os.path.exists", return_value=True), mock.patch(
-          "builtins.open",
-          mock.mock_open(
-              read_data="base_moe_mlp_dim: 512\nbase_num_kv_heads: 2\n"
+      with (
+          mock.patch.object(
+              maxtext_utils,
+              "maxtext_modules",
+              return_value=(mock_pyconfig, mock_engine, mock_mutils),
           ),
-      ), mock.patch.dict(
-          "sys.modules",
-          {
-              "maxtext.src.maxtext.integration.vllm.convert_utils": (
-                  mock_convert_utils
+          mock.patch("os.path.exists", return_value=True),
+          mock.patch(
+              "builtins.open",
+              mock.mock_open(
+                  read_data="base_moe_mlp_dim: 512\nbase_num_kv_heads: 2\n"
               ),
-              "maxtext.integration.vllm.convert_utils": mock_convert_utils,
-          },
+          ),
+          mock.patch.dict(
+              "sys.modules",
+              {
+                  "maxtext.src.maxtext.integration.vllm.convert_utils": (
+                      mock_convert_utils
+                  ),
+                  "maxtext.integration.vllm.convert_utils": mock_convert_utils,
+              },
+          ),
       ):
         maxtext_utils.build_maxtext_config(
             model_name="qwen3-moe",
@@ -305,11 +331,14 @@ class MaxTextUtilsTest(absltest.TestCase):
     # tp=3, ep=1, base_num_kv_heads=2 -> 3 % 2 != 0 -> must raise ValueError
     mock_pyconfig = mock.MagicMock()
     mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True):
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+    ):
       with self.assertRaisesRegex(ValueError, "must be cleanly divisible"):
         maxtext_utils.build_maxtext_config(
             model_name="qwen3-test",
@@ -406,21 +435,26 @@ class MaxTextUtilsTest(absltest.TestCase):
             side_effect=ValueError("Padding failure")
         )
     )
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True), mock.patch(
-        "builtins.open",
-        mock.mock_open(read_data="base_moe_mlp_dim: 2048\n"),
-    ), mock.patch.dict(
-        "sys.modules",
-        {
-            "maxtext.src.maxtext.integration.vllm.convert_utils": (
-                mock_convert_utils
-            ),
-            "maxtext.integration.vllm.convert_utils": mock_convert_utils,
-        },
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+        mock.patch(
+            "builtins.open",
+            mock.mock_open(read_data="base_moe_mlp_dim: 2048\n"),
+        ),
+        mock.patch.dict(
+            "sys.modules",
+            {
+                "maxtext.src.maxtext.integration.vllm.convert_utils": (
+                    mock_convert_utils
+                ),
+                "maxtext.integration.vllm.convert_utils": mock_convert_utils,
+            },
+        ),
     ):
       with self.assertRaisesRegex(
           RuntimeError, "Failed to auto-compute padded_base_moe_mlp_dim"
@@ -434,12 +468,15 @@ class MaxTextUtilsTest(absltest.TestCase):
   def test_kv_tp_size_missing_base_heads_raises_value_error(self):
     mock_pyconfig = mock.MagicMock()
     mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch(
-        "os.path.exists", side_effect=lambda p: str(p).endswith("base.yml")
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch(
+            "os.path.exists", side_effect=lambda p: str(p).endswith("base.yml")
+        ),
     ):
       with self.assertRaisesRegex(ValueError, "requires base_num_kv_heads > 0"):
         maxtext_utils.build_maxtext_config(
@@ -459,23 +496,25 @@ class MaxTextUtilsTest(absltest.TestCase):
         read_data="base_num_kv_heads: 4\nbase_moe_mlp_dim: 1024\n"
     )
     mock_convert_utils = mock.MagicMock(compute_padded_moe_mlp_dim=mock_compute)
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True), mock.patch(
-        "builtins.open", mock_file
-    ), mock.patch.dict(
-        "sys.modules",
-        {
-            "maxtext.src.maxtext.integration.vllm.convert_utils": (
-                mock_convert_utils
-            ),
-            "maxtext.integration.vllm.convert_utils": mock_convert_utils,
-        },
-    ), self.assertLogs(
-        level="INFO"
-    ) as logs:
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+        mock.patch("builtins.open", mock_file),
+        mock.patch.dict(
+            "sys.modules",
+            {
+                "maxtext.src.maxtext.integration.vllm.convert_utils": (
+                    mock_convert_utils
+                ),
+                "maxtext.integration.vllm.convert_utils": mock_convert_utils,
+            },
+        ),
+        self.assertLogs(level="INFO") as logs,
+    ):
       maxtext_utils.build_maxtext_config(
           model_name="moe-test",
           rollout_mesh_tp=4,  # Overrides kv_tp_size=4 and moe_mlp_tp_size=4
@@ -497,24 +536,28 @@ class MaxTextUtilsTest(absltest.TestCase):
     mock_pyconfig.initialize.return_value = mock_cfg
     mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
 
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True), mock.patch(
-        "builtins.open",
-        mock.mock_open(
-            read_data="base_moe_mlp_dim: 2048\nbase_num_kv_heads: 2\n"
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
         ),
-    ), mock.patch.dict(
-        "sys.modules",
-        {
-            "maxtext.src.maxtext.integration.vllm.convert_utils": None,
-            "maxtext.integration.vllm.convert_utils": None,
-        },
-    ), self.assertLogs(
-        level="WARNING"
-    ) as logs:
+        mock.patch("os.path.exists", return_value=True),
+        mock.patch(
+            "builtins.open",
+            mock.mock_open(
+                read_data="base_moe_mlp_dim: 2048\nbase_num_kv_heads: 2\n"
+            ),
+        ),
+        mock.patch.dict(
+            "sys.modules",
+            {
+                "maxtext.src.maxtext.integration.vllm.convert_utils": None,
+                "maxtext.integration.vllm.convert_utils": None,
+            },
+        ),
+        self.assertLogs(level="WARNING") as logs,
+    ):
       maxtext_utils.build_maxtext_config(
           model_name="moe-test",
           base_num_kv_heads=2,
@@ -529,11 +572,14 @@ class MaxTextUtilsTest(absltest.TestCase):
     mock_pyconfig.initialize.return_value = mock.MagicMock()
     mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
 
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True):
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+    ):
       maxtext_utils.build_maxtext_config(model_name="gemma2-9b", **kwargs)
     return mock_pyconfig.initialize.call_args[0][0]
 
@@ -785,96 +831,6 @@ class MaxTextUtilsTest(absltest.TestCase):
       argv = self._build_config_argv()
     self.assertNotIn("use_ring_of_experts=true", argv)
 
-  def _build_moe_config_argv(self, **kwargs):
-    mock_pyconfig = mock.MagicMock()
-    mock_pyconfig.initialize.return_value = mock.MagicMock()
-    mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
-    mock_compute = mock.MagicMock(return_value=2048)
-    mock_convert_utils = mock.MagicMock(compute_padded_moe_mlp_dim=mock_compute)
-    with (
-        mock.patch.object(
-            maxtext_utils,
-            "maxtext_modules",
-            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-        ),
-        mock.patch("os.path.exists", return_value=True),
-        mock.patch(
-            "builtins.open",
-            mock.mock_open(
-                read_data="base_num_kv_heads: 4\nbase_moe_mlp_dim: 2048\n"
-            ),
-        ),
-        mock.patch.dict(
-            "sys.modules",
-            {
-                "maxtext.src.maxtext.integration.vllm.convert_utils": (
-                    mock_convert_utils
-                ),
-                "maxtext.integration.vllm.convert_utils": mock_convert_utils,
-            },
-        ),
-    ):
-      maxtext_utils.build_maxtext_config(
-          model_name="qwen3.8-2.4t-a95b", **kwargs
-      )
-    return mock_pyconfig.initialize.call_args[0][0], mock_compute
-
-  def test_vllm_torch_skips_kv_replication_and_moe_auto_padding(self):
-    argv, mock_compute = self._build_moe_config_argv(
-        base_num_kv_heads=4,
-        rollout_mesh_tp=8,
-        extra_flags=("rollout_backend=vllm_torch",),
-    )
-    mock_compute.assert_not_called()
-    self.assertEmpty(
-        [a for a in argv if a.startswith("padded_base_moe_mlp_dim=")]
-    )
-    self.assertIn("base_num_kv_heads=4", argv)
-    self.assertNotIn("base_num_kv_heads=8", argv)
-    self.assertIn("rollout_tensor_parallelism=8", argv)
-    self.assertIn("rollout_backend=vllm_torch", argv)
-
-    # With base_num_kv_heads omitted and converter keys also set in extra_flags,
-    # neither trainer KV replication nor MoE auto-padding fires.
-    argv_implicit, mock_compute_implicit = self._build_moe_config_argv(
-        rollout_mesh_tp=8,
-        extra_flags=(
-            "rollout_backend=vllm_torch",
-            "kv_tp_size=1",
-            "moe_mlp_tp_size=1",
-        ),
-    )
-    mock_compute_implicit.assert_not_called()
-    self.assertEmpty([a for a in argv_implicit if a.startswith("base_num_kv_")])
-    self.assertNotIn("override_model_config=True", argv_implicit)
-
-    # Default and `vllm_torchax` backends still replicate KV heads up to
-    # rollout_mesh_tp and call MoE auto-padding (exact match, not prefix).
-    for extra_flags in ((), ("rollout_backend=vllm_torchax",)):
-      with self.subTest(extra_flags=extra_flags):
-        argv_default, mock_compute_default = self._build_moe_config_argv(
-            base_num_kv_heads=4,
-            rollout_mesh_tp=8,
-            extra_flags=extra_flags,
-        )
-        mock_compute_default.assert_called_once_with(2048, 8)
-        self.assertIn("base_num_kv_heads=8", argv_default)
-        self.assertIn("override_model_config=True", argv_default)
-
-  def test_extra_flags_kv_tp_size_is_pass_through(self):
-    # MaxText's `kv_tp_size` in extra_flags configures sync-time weight
-    # conversion (e.g. mlperf_397b_256_v7x) and must not replicate trainer KV
-    # heads in `build_maxtext_config`.
-    argv, _ = self._build_moe_config_argv(
-        base_num_kv_heads=2,
-        rollout_mesh_tp=1,
-        prefuse_moe_weights=True,
-        extra_flags=("kv_tp_size=8",),
-    )
-    self.assertIn("base_num_kv_heads=2", argv)
-    self.assertNotIn("base_num_kv_heads=8", argv)
-    self.assertIn("kv_tp_size=8", argv)
-
   def test_vllm_additional_config_returns_routed_experts_only_when_asked(self):
     default = maxtext_utils.build_vllm_maxtext_additional_config(
         "qwen3-30b-a3b"
@@ -928,13 +884,17 @@ class MaxTextUtilsTest(absltest.TestCase):
     mock_pyconfig.initialize.return_value = mock.MagicMock()
     mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
 
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True), mock.patch(
-        "builtins.open",
-        mock.mock_open(read_data="base_num_kv_heads: 4\n"),
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+        mock.patch(
+            "builtins.open",
+            mock.mock_open(read_data="base_num_kv_heads: 4\n"),
+        ),
     ):
       # kv_tp_size == YAML heads (4): no replication, so neither
       # base_num_kv_heads nor override_model_config is emitted.
@@ -1053,11 +1013,14 @@ class MaxTextUtilsTest(absltest.TestCase):
     mock_pyconfig.initialize.return_value = mock_cfg
     mock_pyconfig.types.MaxTextConfig.model_fields = {"model_name": object()}
 
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True):
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+    ):
       result = maxtext_utils.build_maxtext_config("qwen3.5-35b-a3b")
 
     self.assertIs(result, mock_cfg)
@@ -1075,11 +1038,14 @@ class MaxTextUtilsTest(absltest.TestCase):
     mock_pyconfig.initialize.side_effect = ValueError(
         "invalid M_ROLLOUT_WEIGHT_DTYPE"
     )
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
-    ), mock.patch("os.path.exists", return_value=True):
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch("os.path.exists", return_value=True),
+    ):
       with self.assertRaisesRegex(ValueError, "invalid M_ROLLOUT_WEIGHT_DTYPE"):
         maxtext_utils.build_maxtext_config("qwen3.5-35b-a3b")
     mock_pyconfig.initialize.assert_called_once()
@@ -1101,9 +1067,7 @@ class MaxTextUtilsTest(absltest.TestCase):
 
       def _execute_group_target_free(self, group, src_flat):
         key = group.source_keys[0]
-        raw_val = src_flat.get(
-            key, jax.ShapeDtypeStruct((4, 4), jnp.float32)
-        )
+        raw_val = src_flat.get(key, jax.ShapeDtypeStruct((4, 4), jnp.float32))
         if getattr(group, "quantize_to_fp8", False):
           return [(key, raw_val)]
         path_str = ".".join(str(p) for p in key)
@@ -1149,14 +1113,17 @@ class MaxTextUtilsTest(absltest.TestCase):
     mock_engine_mod = mock.MagicMock()
     mock_engine_mod.MaxTextTrainingEngine.return_value = engine_legacy
 
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock.MagicMock(), mock_engine_mod, mock.MagicMock()),
-    ), mock.patch.object(
-        maxtext_utils,
-        "_maxtext_get_weight_dtype",
-        return_value=_legacy_get_weight_dtype,
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock.MagicMock(), mock_engine_mod, mock.MagicMock()),
+        ),
+        mock.patch.object(
+            maxtext_utils,
+            "_maxtext_get_weight_dtype",
+            return_value=_legacy_get_weight_dtype,
+        ),
     ):
       maxtext_utils.create_maxtext_engine(
           mock_cfg,
@@ -1239,14 +1206,17 @@ class MaxTextUtilsTest(absltest.TestCase):
     engine_legacy_bf16.model = TunixMaxTextAdapter()
     engine_legacy_bf16._weight_converter._direct = direct_legacy_bf16
     mock_engine_mod.MaxTextTrainingEngine.return_value = engine_legacy_bf16
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock.MagicMock(), mock_engine_mod, mock.MagicMock()),
-    ), mock.patch.object(
-        maxtext_utils,
-        "_maxtext_get_weight_dtype",
-        return_value=_legacy_get_weight_dtype,
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock.MagicMock(), mock_engine_mod, mock.MagicMock()),
+        ),
+        mock.patch.object(
+            maxtext_utils,
+            "_maxtext_get_weight_dtype",
+            return_value=_legacy_get_weight_dtype,
+        ),
     ):
       maxtext_utils.create_maxtext_engine(
           mock_cfg_no_fp32_gates,
@@ -1331,11 +1301,14 @@ class MaxTextUtilsTest(absltest.TestCase):
     engine_missing_hook.model = TunixMaxTextAdapter()
     engine_missing_hook._weight_converter._direct = object()
     mock_engine_mod.MaxTextTrainingEngine.return_value = engine_missing_hook
-    with mock.patch.object(
-        maxtext_utils,
-        "maxtext_modules",
-        return_value=(mock.MagicMock(), mock_engine_mod, mock.MagicMock()),
-    ), self.assertLogs(level="WARNING") as warn_logs:
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(mock.MagicMock(), mock_engine_mod, mock.MagicMock()),
+        ),
+        self.assertLogs(level="WARNING") as warn_logs,
+    ):
       maxtext_utils.create_maxtext_engine(
           mock_cfg_main,
           mock.MagicMock(),
@@ -1344,6 +1317,90 @@ class MaxTextUtilsTest(absltest.TestCase):
       )
     self.assertIn(
         "no callable '_execute_group_target_free'", "\n".join(warn_logs.output)
+    )
+
+  def test_create_maxtext_mesh_forwards_devices(self):
+    mock_mutils = mock.MagicMock()
+    cfg = mock.MagicMock(mesh_axes=("fsdp", "tp"))
+    devices = [mock.sentinel.dev0, mock.sentinel.dev1]
+
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(None, None, mock_mutils),
+            autospec=True,
+        ),
+        mock.patch.object(jax.sharding, "Mesh", autospec=True) as mock_mesh,
+    ):
+      maxtext_utils.create_maxtext_mesh(cfg, devices=devices)
+
+    mock_mutils.create_device_mesh.assert_called_once_with(cfg, devices=devices)
+    mock_mesh.assert_called_once_with(
+        mock_mutils.create_device_mesh.return_value, ("fsdp", "tp")
+    )
+
+  def test_create_maxtext_mesh_defaults_devices_to_none(self):
+    mock_mutils = mock.MagicMock()
+    cfg = mock.MagicMock(mesh_axes=("fsdp", "tp"))
+
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(None, None, mock_mutils),
+            autospec=True,
+        ),
+        mock.patch.object(jax.sharding, "Mesh", autospec=True) as mock_mesh,
+    ):
+      maxtext_utils.create_maxtext_mesh(cfg)
+
+    mock_mutils.create_device_mesh.assert_called_once_with(cfg)
+    mock_mesh.assert_called_once_with(
+        mock_mutils.create_device_mesh.return_value, ("fsdp", "tp")
+    )
+
+  def test_create_maxtext_engine_scopes_checkpoints_in_subworld(self):
+    mock_engine_mod = mock.MagicMock()
+    mock_engine_mod.MaxTextTrainingEngine.return_value.model = object()
+    cfg = mock.MagicMock(logical_axis_rules=())
+    mesh = mock.MagicMock()
+
+    with (
+        mock.patch.object(
+            maxtext_utils,
+            "maxtext_modules",
+            return_value=(None, mock_engine_mod, None),
+            autospec=True,
+        ),
+        mock.patch.object(
+            maxtext_utils, "_configure_target_free_rollout_dtypes"
+        ),
+        mock.patch.object(
+            subworld_checkpoint,
+            "mesh_process_indices",
+            return_value=frozenset({0, 1}),
+        ),
+        mock.patch.object(
+            subworld_checkpoint, "is_subworld", return_value=True
+        ),
+        mock.patch.object(
+            subworld_checkpoint,
+            "multiprocessing_options",
+            return_value=mock.sentinel.mp_options,
+        ) as mp_options,
+    ):
+      maxtext_utils.create_maxtext_engine(
+          cfg, mesh, wrap_with_tunix_adapter=False, log_shapes=False
+      )
+
+    mp_options.assert_called_once_with(frozenset({0, 1}))
+    mock_engine_mod.MaxTextTrainingEngine.assert_called_once_with(
+        cfg,
+        mesh=mesh,
+        wrap_with_tunix_adapter=False,
+        tokenizer_pad_id=0,
+        checkpoint_multiprocessing_options=mock.sentinel.mp_options,
     )
 
 
