@@ -151,9 +151,7 @@ weight_sync_config:
 
   def test_tokenizer_uses_base_cli_validation(self):
     # A Hugging Face hub id or local path works without HF_TOKEN.
-    env_without_token = {
-        k: v for k, v in os.environ.items() if k != "HF_TOKEN"
-    }
+    env_without_token = {k: v for k, v in os.environ.items() if k != "HF_TOKEN"}
     with mock.patch.dict(os.environ, env_without_token, clear=True):
       hp_hub = resolve_config.initialize([])
       self.assertEqual(
@@ -166,9 +164,7 @@ weight_sync_config:
     self.assertEqual(
         hp.config["tokenizer_config"]["tokenizer_path"], "/tmp/models/qwen"
     )
-    with self.assertRaisesRegex(
-        ValueError, "tokenizer_path must be specified"
-    ):
+    with self.assertRaisesRegex(ValueError, "tokenizer_path must be specified"):
       resolve_config.initialize(["tokenizer_config.tokenizer_path="])
     with self.assertRaisesRegex(ValueError, "tokenizer_type"):
       resolve_config.initialize(["tokenizer_config.tokenizer_type=bpe"])
@@ -368,6 +364,82 @@ weight_sync_config:
     )
     self.assertIn("export ROLLOUT_REPLICAS=2\n", exports)
     self.assertNotIn("K8S_ROLLOUT_REPLICAS", exports)
+
+  def test_ici_rejects_per_worker_recovery(self):
+    ici = (
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=img",
+        "cluster_config.rollout_replicas=2",
+        "weight_sync_config.mode=ici",
+        "rollout_engine=inprocess_vllm",
+    )
+    ft_off = "cluster_config.fault_tolerance.enabled=false"
+    resolve_config.initialize([*ici, ft_off])
+    resolve_config.initialize(
+        [*ici, ft_off, "cluster_config.min_rollout_replicas=2"]
+    )
+    with self.assertRaisesRegex(
+        ValueError, "mode=ici requires cluster_config.fault_tolerance.enabled"
+    ):
+      resolve_config.initialize(list(ici))
+    with self.assertRaisesRegex(
+        ValueError, "min_rollout_replicas to be null or equal"
+    ):
+      resolve_config.initialize(
+          [*ici, ft_off, "cluster_config.min_rollout_replicas=1"]
+      )
+    # Fault tolerance stays available without ICI.
+    resolve_config.initialize(["cluster_config.min_rollout_replicas=1"])
+
+  def test_ici_requires_jax_tpu_targets(self):
+    base = (
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=img",
+        "weight_sync_config.mode=ici",
+        "cluster_config.fault_tolerance.enabled=false",
+        "rollout_engine=inprocess_vllm",
+    )
+    for override in (
+        "execution_targets.target=jax:gpu",
+        "execution_targets.trainer=torch:tpu",
+        "execution_targets.rollout=torch:tpu",
+    ):
+      with self.subTest(override=override):
+        with self.assertRaisesRegex(ValueError, "requires jax:tpu"):
+          resolve_config.initialize([*base, override])
+
+  def test_trainer_replicas(self):
+    k8s = ("cluster_config.target=k8s", "cluster_config.k8s.tunix_image=img")
+    ici = (
+        "weight_sync_config.mode=ici",
+        "cluster_config.fault_tolerance.enabled=false",
+        "rollout_engine=inprocess_vllm",
+    )
+
+    def replicas(*overrides: str) -> object:
+      cluster = resolve_config.initialize(list(overrides)).config_mapping(
+          "cluster_config"
+      )
+      return cluster["trainer_replicas"]
+
+    self.assertEqual(replicas(), 1)
+    self.assertEqual(
+        replicas(*k8s, *ici, "cluster_config.trainer_replicas=2"), 2
+    )
+    # `local.sh` starts one trainer.
+    with self.assertRaisesRegex(
+        ValueError, "cluster_config.trainer_replicas must be 1, got 2"
+    ):
+      replicas(*ici, "cluster_config.trainer_replicas=2")
+    # Only `ici_slice_worker` starts more than one trainer.
+    with self.assertRaisesRegex(
+        ValueError, "trainer_replicas=2 requires weight_sync_config.mode=ici"
+    ):
+      replicas(*k8s, "cluster_config.trainer_replicas=2")
+    with self.assertRaisesRegex(
+        ValueError, "cluster_config.trainer_replicas must be an int >= 1"
+    ):
+      replicas(*k8s, *ici, "cluster_config.trainer_replicas=0")
 
   def test_min_rollout_replicas(self):
     k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
@@ -577,7 +649,9 @@ weight_sync_config:
           ["batch_size=5", "rl_training_config.mini_batch_size=2"]
       )
 
-    with self.assertRaisesRegex(ValueError, "must be divisible by.*train_micro"):
+    with self.assertRaisesRegex(
+        ValueError, "must be divisible by.*train_micro"
+    ):
       resolve_config.initialize([
           "batch_size=2",
           "rl_training_config.mini_batch_size=1",
@@ -1980,8 +2054,10 @@ weight_sync_config:
         (
             ["weight_sync_config.mode=nccl"],
             ValueError,
-            "weight_sync_mode='nccl' requires GPU accelerators on both trainer"
-            " and rollout",
+            (
+                "weight_sync_mode='nccl' requires GPU accelerators on both"
+                " trainer and rollout"
+            ),
         ),
     ):
       with self.subTest(overrides=overrides):
