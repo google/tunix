@@ -356,6 +356,12 @@ weight_sync_config:
     # applies them.
     broadcast_k: 64
     multi_numa: false
+    # Whether Raiden destinations pipeline incoming transfers directly to device
+    # HBM (`true`, default) or buffer in host staging DRAM (`false`) so H2H
+    # transfer overlaps with rollout generation and H2D is deferred until after
+    # pre_weight_sync. Setting `false` requires `weight_sync_config.mode:
+    # "raiden"`.
+    auto_h2d: true
 
 trajectory_store_config:
   enable: false

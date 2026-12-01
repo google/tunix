@@ -392,6 +392,15 @@ class RolloutConfigTest(absltest.TestCase):
         ).partial_rollout
     )
 
+  def test_auto_h2d_reaches_rollout_config(self):
+    self.assertTrue(_rollout_config().weight_sync_auto_h2d)
+    self.assertFalse(
+        _rollout_config(
+            "weight_sync_config.mode=raiden",
+            "weight_sync_config.raiden.auto_h2d=false",
+        ).weight_sync_auto_h2d
+    )
+
   def test_routed_experts_settings_reach_rollout_config(self):
     defaults = _rollout_config()
     self.assertFalse(defaults.return_routed_experts)

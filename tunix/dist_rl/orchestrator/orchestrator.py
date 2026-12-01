@@ -48,11 +48,12 @@ class ClusterOrchestrator:
       registry: worker_registry.WorkerRegistry | None = None,
       lifecycle_driver: lifecycle.LifecycleDriver | None = None,
       monitor: health_monitor.HealthMonitor | None = None,
-      weight_sync_mode: str | None = None,
+      weight_sync_mode: str | weight_sync.WeightSyncMode | None = None,
       trajectory_store_config: Mapping[str, Any] | None = None,
       weight_sync_timeouts: weight_sync_coordinator.PhaseTimeouts | None = None,
       fault_tolerance_config: datatypes.FaultToleranceConfig | None = None,
       weight_sync_handler: weight_sync.WeightSyncHandler | None = None,
+      weight_sync_auto_h2d: bool = True,
   ):
     """Initializes ClusterOrchestrator.
 
@@ -73,7 +74,22 @@ class ClusterOrchestrator:
         `FaultToleranceManager`, or None to use `FaultToleranceConfig()`
         defaults.
       weight_sync_handler: Optional explicit WeightSyncHandler instance for DI.
+      weight_sync_auto_h2d: Whether Raiden destinations pipeline incoming
+        transfers directly to device HBM (True, default) or buffer in host
+        staging DRAM so H2H transfer overlaps with rollout generation before
+        `pre_weight_sync` (`WeightSyncCoordinator`'s `auto_h2d=False` mode).
     """
+    if weight_sync_mode is None:
+      normalized_weight_sync_mode: str | None = None
+    elif isinstance(weight_sync_mode, weight_sync.WeightSyncMode):
+      normalized_weight_sync_mode = weight_sync_mode.value.lower()
+    elif isinstance(weight_sync_mode, str):
+      normalized_weight_sync_mode = weight_sync_mode.lower()
+    else:
+      raise TypeError(
+          "weight_sync_mode must be a str, WeightSyncMode, or None, got"
+          f" {type(weight_sync_mode).__name__}."
+      )
     self.config = config
     self.registry = (
         registry if registry is not None else worker_registry.WorkerRegistry()
@@ -91,10 +107,10 @@ class ClusterOrchestrator:
     )
     self.monitor = monitor or health_monitor.HealthMonitor(self.registry)
     self.engine: distributed_rl_engine.DistributedRLEngine | None = None
-    mode = getattr(weight_sync_mode, "value", weight_sync_mode)
-    self._weight_sync_mode = str(mode).lower() if mode is not None else None
+    self._weight_sync_mode = normalized_weight_sync_mode
     self._weight_sync_timeouts = weight_sync_timeouts
     self._weight_sync_handler = weight_sync_handler
+    self._weight_sync_auto_h2d = weight_sync_auto_h2d
     # The sole construction site for this process's Trajectory Store: one
     # ClusterOrchestrator exists per orchestrator process, so building it
     # here — once, in __init__ — is the whole guard. Its lifetime is meant
@@ -257,6 +273,7 @@ class ClusterOrchestrator:
           handler=handler,
           controller_id="auto-coordinator",
           timeouts=self._weight_sync_timeouts,
+          auto_h2d=self._weight_sync_auto_h2d,
       )
 
     return distributed_rl_engine.DistributedRLEngine(

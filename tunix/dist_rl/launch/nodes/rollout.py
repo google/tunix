@@ -480,6 +480,7 @@ def _rollout_config(
   episode_timeout_secs = _episode_timeout_secs(hp)
   config = rollout_worker.RolloutConfig(
       weight_sync_mode=weight_sync_lib.WeightSyncMode(str(ws["mode"])),
+      weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
       max_prompt_length=max_prompt_length,
       max_tokens_to_generate=max_tokens_to_generate,
       max_response_length=max_tokens_to_generate,

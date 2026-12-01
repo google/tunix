@@ -121,6 +121,7 @@
             "root_dir": "/artifacts/trajectory_store",
             "run_id": "golden"
           },
+          "weight_sync_auto_h2d": true,
           "weight_sync_mode": "raiden",
           "weight_sync_timeouts": "<tunix.dist_rl.weight_sync.weight_sync_coordinator.PhaseTimeouts()>"
         }

@@ -1762,6 +1762,7 @@ weight_sync_config:
         ("T_BATCH_SIZE", "Tunix config override"),
         ("M_REMAT_POLICY", "MaxText config override"),
         ("VERIFY_WEIGHTS", "weight_sync_config.verify_weights"),
+        ("WEIGHT_SYNC_PARALLEL_H2H", "weight_sync_config.raiden.auto_h2d"),
         ("DIST_RL_WORKER_PORT", "launcher-managed"),
     ):
       with self.assertRaisesRegex(ValueError, f"{trainer}.*{error}"):
@@ -2646,6 +2647,11 @@ class LauncherSettingsTest(absltest.TestCase):
             "raiden.multi_numa must be a bool",
         ),
         (
+            "weight_sync_config.raiden.auto_h2d=1",
+            TypeError,
+            "raiden.auto_h2d must be a bool",
+        ),
+        (
             "weight_sync_config.raiden.broadcast_k=0",
             ValueError,
             "raiden.broadcast_k must be a positive int",
@@ -2754,6 +2760,28 @@ class LauncherSettingsTest(absltest.TestCase):
     self.assertEqual(
         json.loads(resolve_config.pathways_worker_env_json(hp)), env
     )
+
+  def test_raiden_auto_h2d_requires_raiden_mode(self):
+    deferred_hp = resolve_config.initialize([
+        "weight_sync_config.mode=raiden",
+        "weight_sync_config.raiden.auto_h2d=false",
+    ])
+    self.assertIs(
+        deferred_hp.config_mapping("weight_sync_config")["raiden"]["auto_h2d"],
+        False,
+    )
+
+    for non_raiden_mode in ("none", "in_memory", "fs"):
+      with self.subTest(mode=non_raiden_mode):
+        with self.assertRaisesRegex(
+            ValueError,
+            "weight_sync_config.raiden.auto_h2d=false requires"
+            " weight_sync_config.mode='raiden'",
+        ):
+          resolve_config.initialize([
+              f"weight_sync_config.mode={non_raiden_mode}",
+              "weight_sync_config.raiden.auto_h2d=false",
+          ])
 
 
 _TASK_OVERRIDES = (

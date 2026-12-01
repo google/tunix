@@ -472,6 +472,7 @@ def create_cluster(
 ) -> cluster_orchestrator.ClusterOrchestrator:
   """Creates the `ClusterOrchestrator`; the workers register in `run_program`."""
   ft = hp.config_mapping("cluster_config")["fault_tolerance"]
+  ws = hp.config_mapping("weight_sync_config")
   budget = ft["poll_retry_budget_s"]
   ratio = ft["min_active_rollout_ratio"]
   return cluster_orchestrator.ClusterOrchestrator(
@@ -485,6 +486,7 @@ def create_cluster(
           min_active_rollout_ratio=None if ratio is None else float(ratio),
           min_active_rollout_grace_s=float(ft["min_active_rollout_grace_s"]),
       ),
+      weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
   )
 
 

@@ -806,10 +806,32 @@ class ClusterTest(absltest.TestCase):
         trajectory_store_config=None,
         weight_sync_timeouts=phase_timeouts,
         fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=True),
+        weight_sync_auto_h2d=True,
     )
     self.assertTrue(cluster.fault_tolerance_manager.config.enabled)
     # Workers register later, in `run_program`.
     self.assertEmpty(cluster.registry.infos())
+
+    deferred_hp = _config(
+        "weight_sync_config.mode=raiden",
+        "weight_sync_config.raiden.auto_h2d=false",
+    )
+    with mock.patch.object(
+        cluster_orchestrator,
+        "ClusterOrchestrator",
+        wraps=cluster_orchestrator.ClusterOrchestrator,
+    ) as deferred_cluster_cls:
+      deferred_cluster = orchestrator.create_cluster(
+          deferred_hp, weight_sync_timeouts=phase_timeouts
+      )
+    self.addCleanup(_close_keeping_workers, deferred_cluster)
+    deferred_cluster_cls.assert_called_once_with(
+        weight_sync_mode="raiden",
+        trajectory_store_config=None,
+        weight_sync_timeouts=phase_timeouts,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=True),
+        weight_sync_auto_h2d=False,
+    )
 
     disabled_cluster = self._cluster(
         _config(

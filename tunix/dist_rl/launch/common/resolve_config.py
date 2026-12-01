@@ -1158,6 +1158,9 @@ _FORBIDDEN_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
     "ENABLE_PATHWAYS_PERSISTENCE": (
         "set cluster_config.pathways.trainer.persistence instead"
     ),
+    "WEIGHT_SYNC_PARALLEL_H2H": (
+        "set weight_sync_config.raiden.auto_h2d instead"
+    ),
     "DIST_RL_WORKER_PORT": "launcher-managed worker identity",
     "DIST_RL_ROLLOUT_REPLICA": "launcher-managed worker identity",
 })
@@ -1379,6 +1382,11 @@ def _validate_launcher_settings(hp: cli_config.HyperParameters) -> None:
           str,
       ),
       ("weight_sync_config.raiden.multi_numa", raiden["multi_numa"], bool),
+      (
+          "weight_sync_config.raiden.auto_h2d",
+          raiden["auto_h2d"],
+          bool,
+      ),
   ):
     if not isinstance(value, expected):
       raise TypeError(
@@ -1593,6 +1601,17 @@ def _validate_dist_invariants(
           " trajectory_group_order='trajectory_completion'."
       )
   _validate_drop_zero_variance_settings(grpo)
+  ws = hp.config_mapping("weight_sync_config")
+  if (
+      not ws["raiden"]["auto_h2d"]
+      and ws["mode"] != common_datatypes.WeightSyncMode.RAIDEN.value
+  ):
+    raise ValueError(
+        "weight_sync_config.raiden.auto_h2d=false requires"
+        " weight_sync_config.mode="
+        f"{common_datatypes.WeightSyncMode.RAIDEN.value!r}, got"
+        f" {ws['mode']!r}."
+    )
   _validate_maxtext_pairing(hp, cluster_targets)
   _validate_maxtext_model_names(hp)
   _validate_maxtext_extra_config(hp)

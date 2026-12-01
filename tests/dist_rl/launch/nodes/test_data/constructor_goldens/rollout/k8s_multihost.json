@@ -70,6 +70,7 @@
             "root_dir": "/artifacts/trajectory_store",
             "run_id": "golden"
           },
+          "weight_sync_auto_h2d": true,
           "weight_sync_mode": "WeightSyncMode.RAIDEN"
         }
       }
