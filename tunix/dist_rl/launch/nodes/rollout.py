@@ -695,10 +695,9 @@ def _create_inprocess_vllm_sampler(
       inprocess_vllm_sampler,
   )
 
+  scanned_checkpoint_loader = None
   if scanned_ckpt:
-    from maxtext.integration.vllm import (  # pylint: disable=g-import-not-at-top
-        scanned_checkpoint_loader,
-    )
+    from maxtext.integration.vllm import scanned_checkpoint_loader  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import,missing-module-attribute]
 
     # File I/O only: rejects a bad path before JAX or the engine starts.
     scanned_checkpoint_loader.resolve_scanned_checkpoint(scanned_ckpt)
@@ -719,7 +718,7 @@ def _create_inprocess_vllm_sampler(
       mesh=rollout_mesh,
       max_concurrency=max_concurrency,
   )
-  if scanned_ckpt:
+  if scanned_checkpoint_loader is not None:
     # Snapshot before `initialize()`: `MaxTextForCausalLM` mutates
     # `additional_config["maxtext_config"]` in place with rollout padding.
     additional = generate_utils.merge_additional_config(

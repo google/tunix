@@ -1614,9 +1614,11 @@ def rollout_init_with_random_weights(hp: cli_config.HyperParameters) -> bool:
   """Returns the effective `vllm_config.init_with_random_weights`.
 
   True makes the `inprocess_vllm` rollout start from random weights (vLLM's
-  `load_format="dummy"`) instead of loading the checkpoint. Only Raiden weight
-  sync replaces them: its bootstrap sync loads the trainer's weights before
-  step 0, whereas `none` skips the sync.
+  `load_format="dummy"`) instead of loading the checkpoint through vLLM.
+  Raiden's bootstrap weight sync replaces them with the trainer's weights
+  before step 0, and `rollout_model_config.scanned_checkpoint_path` replaces
+  them by loading that checkpoint at rollout startup; otherwise `none` keeps
+  the random weights.
 
   Args:
     hp: Loaded configuration.
@@ -1628,7 +1630,9 @@ def rollout_init_with_random_weights(hp: cli_config.HyperParameters) -> bool:
     loads that checkpoint over the random weights).
 
   Raises:
-    TypeError: If `vllm_config.init_with_random_weights` is not a bool or null.
+    TypeError: If `vllm_config.init_with_random_weights` is not a bool or null,
+      or if it is null with `weight_sync_config.mode != "raiden"` and
+      `rollout_model_config.scanned_checkpoint_path` is not a str or null.
   """
   value = hp.config_mapping("vllm_config")["init_with_random_weights"]
   if value is None:
