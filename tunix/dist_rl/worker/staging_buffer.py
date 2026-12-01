@@ -34,7 +34,7 @@ from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import timeouts
 
 _MIN_DEFAULT_STAGING_BYTES = 256 * 1024 * 1024  # 256 MiB
-_MAX_DEFAULT_STAGING_BYTES = 32 * 1024 * 1024 * 1024  # 32 GiB
+_MAX_DEFAULT_STAGING_BYTES = 128 * 1024 * 1024 * 1024  # 128 GiB
 _DEFAULT_FALLBACK_STAGING_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_STALL_TIMEOUT_S = 2.0 * timeouts.DEFAULT_PRE_WEIGHT_SYNC_TIMEOUT_S
 
