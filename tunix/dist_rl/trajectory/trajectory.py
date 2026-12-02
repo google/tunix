@@ -823,6 +823,8 @@ class Observation(pydantic.BaseModel):
 class Metrics(pydantic.BaseModel):
   """LLM operational and confidence data for a step."""
 
+  model_config = pydantic.ConfigDict(ser_json_inf_nan="strings")
+
   # Fields whose `list` values hold only JSON scalars once validated, so
   # `deep_copy` copies them with one `list.copy()` instead of a per-element
   # scan. Populated from `model_fields` for `Metrics` and its subclasses.
@@ -873,6 +875,8 @@ Metrics.SCALAR_LIST_FIELDS = _scalar_list_fields(Metrics)
 class FinalMetrics(pydantic.BaseModel):
   """Aggregate statistics for the entire trajectory."""
 
+  model_config = pydantic.ConfigDict(ser_json_inf_nan="strings")
+
   total_prompt_tokens: int | None = pydantic.Field(
       default=None,
       description="Sum of all prompt tokens across all steps.",
@@ -907,7 +911,10 @@ class TrajectoryMetrics(pydantic.BaseModel):
   per-token arrays belong on `Step`.
   """
 
-  model_config = pydantic.ConfigDict(extra="forbid")
+  model_config = pydantic.ConfigDict(
+      extra="forbid",
+      ser_json_inf_nan="strings",
+  )
 
   extra: MetadataDict = pydantic.Field(
       default=None,
@@ -917,6 +924,8 @@ class TrajectoryMetrics(pydantic.BaseModel):
 
 class ToolCall(pydantic.BaseModel):
   """A tool call within a step."""
+
+  model_config = pydantic.ConfigDict(ser_json_inf_nan="strings")
 
   tool_call_id: str = pydantic.Field(
       description="Unique identifier for the tool invocation.",
@@ -967,7 +976,10 @@ def _validate_subclass_extensions_key(cls: type[pydantic.BaseModel]) -> None:
 class Step(pydantic.BaseModel):
   """A single turn/interaction step."""
 
-  model_config = pydantic.ConfigDict(extra="forbid")
+  model_config = pydantic.ConfigDict(
+      extra="forbid",
+      ser_json_inf_nan="strings",
+  )
 
   # Key in `extra` under which subclass-specific fields are packed when
   # projecting to base ATIF. Subclasses must define this ClassVar.
@@ -1186,7 +1198,10 @@ def _rehydrate_sequence(
 class TrajectoryMetadata(pydantic.BaseModel):
   """Metadata for a trajectory (excluding steps and subagents)."""
 
-  model_config = pydantic.ConfigDict(extra="forbid")
+  model_config = pydantic.ConfigDict(
+      extra="forbid",
+      ser_json_inf_nan="strings",
+  )
 
   # Key in `extra` under which subclass-specific fields are packed when
   # projecting to base ATIF. Subclasses must define this ClassVar.
@@ -1810,6 +1825,7 @@ class TunixAgentStep(Step):
   model_config = pydantic.ConfigDict(
       arbitrary_types_allowed=True,
       extra="forbid",
+      ser_json_inf_nan="strings",
   )
 
   EXTENSIONS_KEY: ClassVar[str] = TUNIX_EXTENSIONS_KEY
@@ -1962,6 +1978,7 @@ class TunixEnvStep(Step):
   model_config = pydantic.ConfigDict(
       arbitrary_types_allowed=True,
       extra="forbid",
+      ser_json_inf_nan="strings",
   )
 
   EXTENSIONS_KEY: ClassVar[str] = TUNIX_EXTENSIONS_KEY
