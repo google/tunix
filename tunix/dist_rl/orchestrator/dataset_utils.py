@@ -90,7 +90,12 @@ async def iter_dataset_async(
     try:
       enum_it = enumerate(raw_it)
       if skip_count > 0:
-        collections.deque(itertools.islice(enum_it, skip_count), maxlen=0)
+        release_fn = getattr(raw_it, "release_item", None)
+        if callable(release_fn):
+          for skipped_idx, _ in itertools.islice(enum_it, skip_count):
+            release_fn(skipped_idx)
+        else:
+          collections.deque(itertools.islice(enum_it, skip_count), maxlen=0)
       return raw_it, enum_it
     except BaseException:
       close_fn = getattr(raw_it, "close", None)

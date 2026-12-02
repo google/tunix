@@ -642,6 +642,40 @@ class SandboxUtilsTest(absltest.TestCase):
     self.assertEqual(fleet.active_pools.get("nested_img_B"), 3)
     iterator.close()
 
+  def test_track_active_items_retains_straggler_and_releases_completed(self):
+    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=2))
+    dataset = [
+        {"prompt": f"p{i}", "docker_image": f"img_{i}"} for i in range(10)
+    ]
+    iterator = sandbox_utils.PrewarmDatasetIterator(
+        dataset,
+        fleet=fleet,
+        num_generations=2,
+        batch_size=2,
+        retained_previous_batches=1,
+        track_active_items=True,
+    )
+
+    # Pull item 0 (straggler: never released) and items 1..7 (released as we go).
+    _ = next(iterator)  # idx 0 (straggler)
+    for idx in range(1, 8):
+      _ = next(iterator)
+      self.assertTrue(iterator.release_item(idx))
+    # Releasing an already-released item is a no-op.
+    self.assertFalse(iterator.release_item(1))
+
+    # Even after advancing 4 batches past retained_previous_batches=1, straggler
+    # img_0 is still warm, while earlier released items (img_1..img_5) have been
+    # unwarmed.
+    self.assertIn("img_0", fleet.active_pools)
+    for released_idx in range(1, 6):
+      self.assertNotIn(f"img_{released_idx}", fleet.active_pools)
+
+    # Releasing straggler idx 0 with reconcile=True unwarmes img_0 immediately.
+    self.assertTrue(iterator.release_item(0, reconcile=True))
+    self.assertNotIn("img_0", fleet.active_pools)
+    iterator.close()
+
 
 class SetRuntimeContainerTest(absltest.TestCase):
 
