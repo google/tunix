@@ -392,6 +392,56 @@ class WeightUtilsTest(absltest.TestCase):
         },
     )
 
+  def test_compute_checksums_widens_before_abs(self):
+    # int4 abs(-8) wraps to -8 unless widened first.
+    sums = weight_utils.compute_checksums(
+        ["i4", "bf16", "f32"],
+        [
+            jnp.array([-8, 7, -1], jnp.int4),
+            jnp.array([-2.5, 3.0], jnp.bfloat16),
+            jnp.array([-0.25, 1.5], jnp.float32),
+        ],
+        sample=None,
+    )
+    self.assertEqual(sums["i4"], 16.0)
+    self.assertEqual(sums["bf16"], 5.5)
+    self.assertEqual(sums["f32"], 1.75)
+    self.assertEqual(sums["__grand_total__"], 23.25)
+    # Same for an int4 byte view summed through `packed_4bit`.
+    i4 = jnp.array([[-8, 7]], jnp.int4)
+    packed = jax.lax.bitcast_convert_type(
+        i4.reshape(1, 1, 2), jnp.float8_e4m3fnuz
+    )
+    sums = weight_utils.compute_checksums(
+        ["i4"], [packed], packed_4bit={0: jnp.int4}
+    )
+    self.assertEqual(sums["i4"], 15.0)
+    self.assertEqual(sums["__element_count__"], 2)
+
+  def test_compute_checksums_packed_4bit_matches_logical_values(self):
+    w4 = jnp.array(
+        [[6.0, -6.0, 0.0, -0.0], [0.5, -1.0, 1.5, 3.0]], jnp.float32
+    ).astype(jnp.float4_e2m1fn)
+    w = jnp.arange(3, dtype=jnp.float32)
+    packed = jax.lax.bitcast_convert_type(
+        w4.reshape(2, 2, 2), jnp.float8_e4m3fnuz
+    )
+    np.testing.assert_array_equal(
+        weight_utils.unpack_4bit(packed, w4.dtype), w4
+    )
+    # Summed as raw float8_e4m3fnuz bytes, (0, -0) packs to 0x80 = NaN.
+    self.assertTrue(np.isnan(np.asarray(packed, np.float32)).any())
+
+    names = ["w4", "w"]
+    sums = weight_utils.compute_checksums(
+        names, [packed, w], sample=None, packed_4bit={0: w4.dtype}
+    )
+    self.assertEqual(
+        sums, weight_utils.compute_checksums(names, [w4, w], sample=None)
+    )
+    self.assertEqual(sums["w4"], 18.0)
+    self.assertEqual(sums["__element_count__"], 8 + 3)
+
   def test_global_shard_indices_and_tensor_metadata_use_ffi_skips_addressable_shards(
       self,
   ):

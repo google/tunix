@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import functools
 import inspect
 import os
 import socket
@@ -404,6 +405,67 @@ def _compute_mesh_global_shard_indices(
   return [offset + i for i in range(len(shards))]
 
 
+# 4-bit leaves (e.g. FP4 MoE expert weights) are packed two per byte on TPU,
+# but `dtype.itemsize` reports one byte per element, so Raiden would size and
+# stride them as if unpacked. A source publishes them as float8 views with half
+# the last dimension (same bytes), the layout tpu-inference's RaidenWorkerSync
+# binds on the destination. Only floating dtypes are bound (see
+# `weight_utils.is_bindable`), so int4/uint4 never reach here.
+_FOUR_BIT_DTYPES = frozenset({"float4_e2m1fn"})
+# The carrier must keep every byte pattern bit-exact. Not float8_e4m3fn: XLA
+# TPU relayout copies of it canonicalize its NaN byte 0xFF to 0x7F, flipping
+# the sign of the high nibble (an FP4 (-6, -6) pair is sent as (-6, +6)).
+# float8_e4m3fnuz has a single NaN, 0x80, so canonicalizing it is a no-op.
+# tpu-inference's RaidenWorkerSync binds the same carrier.
+_FOUR_BIT_CARRIER_DTYPE = jnp.float8_e4m3fnuz
+
+
+def _is_packable_4bit(arr: jax.Array) -> bool:
+  """True for a 4-bit array whose shards can be split into byte pairs.
+
+  The check is on each shard's last dimension, not the global one: a pair
+  must not straddle two devices, or a shard's bytes would not cover whole
+  values.
+
+  Args:
+    arr: A bound leaf (rank >= 1, see `weight_utils.is_bindable`).
+
+  Returns:
+    Whether `_pack_4bit` can publish `arr` as a float8 view.
+  """
+  if arr.dtype.name not in _FOUR_BIT_DTYPES:
+    return False
+  return arr.sharding.shard_shape(arr.shape)[-1] % 2 == 0
+
+
+def _pack_4bit_impl(arr: jax.Array) -> jax.Array:
+  pairs = arr.reshape(arr.shape[:-1] + (arr.shape[-1] // 2, 2))
+  return jax.lax.bitcast_convert_type(pairs, _FOUR_BIT_CARRIER_DTYPE)
+
+
+@functools.lru_cache(maxsize=None)
+def _pack_4bit_fn(
+    sharding: jax.sharding.Sharding,
+) -> Callable[[jax.Array], jax.Array]:
+  # One executable per output sharding; jit caches the shapes. Keeping the
+  # input sharding keeps every shard's bytes on the device that owned them.
+  return jax.jit(_pack_4bit_impl, out_shardings=sharding)
+
+
+def _pack_4bit(arr: jax.Array) -> jax.Array:
+  """Reinterprets a 4-bit array as float8 bytes, halving its last dimension.
+
+  `weight_utils.unpack_4bit` is the inverse.
+
+  Args:
+    arr: A 4-bit array that passes `_is_packable_4bit`.
+
+  Returns:
+    The float8 view, with `arr`'s sharding.
+  """
+  return _pack_4bit_fn(arr.sharding)(arr)
+
+
 def _routable_address(endpoint: str, ip: str) -> str:
   """Replaces a wildcard or loopback host in `endpoint` with `ip`."""
   host, sep, port = endpoint.partition(":")
@@ -469,6 +531,9 @@ class RaidenSynchronizer:
     self._ffi_mesh: Any = None
     self._ffi_devices: Optional[Tuple[jax.Device, ...]] = None
     self._global_shard_indices: Optional[List[int]] = None
+    # index into self.arrays -> model dtype, for each 4-bit leaf a source
+    # publishes as a float8 view.
+    self._packed_4bit: dict[int, jax.typing.DTypeLike] = {}
     if state is not None:
       self.bind(state)
 
@@ -600,6 +665,31 @@ class RaidenSynchronizer:
     )
     jax.block_until_ready(self.arrays)
 
+  def _pack_4bit_sources(self) -> None:
+    """Replaces each bound 4-bit leaf with its float8 view (see `_pack_4bit`)."""
+    for idx, arr in enumerate(self.arrays):
+      if _is_packable_4bit(arr):
+        packed = _pack_4bit(arr)
+        self._packed_4bit[idx] = arr.dtype
+        self.arrays[idx] = packed
+      elif arr.dtype.name in _FOUR_BIT_DTYPES:
+        logging.warning(
+            "%s cannot publish 4-bit leaf %s (shape %s, sharding %s) as a"
+            " float8 view: a shard's last dimension is odd",
+            self.job_name,
+            self.names[idx],
+            arr.shape,
+            arr.sharding,
+        )
+    if self._packed_4bit:
+      jax.block_until_ready([self.arrays[i] for i in self._packed_4bit])
+      logging.info(
+          "%s publishing %d 4-bit weight arrays as %s byte views",
+          self.job_name,
+          len(self._packed_4bit),
+          jnp.dtype(_FOUR_BIT_CARRIER_DTYPE).name,
+      )
+
   def bind(self, state: Any) -> None:
     """Binds this host's weights, or rebinds them after a training step."""
     _log_rss("bind:start")
@@ -607,6 +697,7 @@ class RaidenSynchronizer:
     # copies in host memory during rebinds.
     self.names = []
     self.arrays = []
+    self._packed_4bit = {}
     self.names, self.arrays = _filter_bindable(
         # Proxy arrays are bindable only under FFI, which binds them in place;
         # a non-Pathways process should not be seeing them at all.
@@ -614,6 +705,13 @@ class RaidenSynchronizer:
         allow_proxy=self._is_proxy,
     )
     del state
+    if not self._is_destination:
+      try:
+        self._pack_4bit_sources()
+      except Exception:
+        # Stay unbound rather than keep a half-packed set of arrays.
+        self.names, self.arrays, self._packed_4bit = [], [], {}
+        raise
     _log_rss("bind:after_flatten")
     array_mesh = None
     for arr in self.arrays:
@@ -731,6 +829,8 @@ class RaidenSynchronizer:
     count = len(self.arrays)
     self.names = []
     self.arrays = []
+    # Indexes into the arrays just released.
+    self._packed_4bit = {}
     # Do not call `self._sync.bind_weights([])`: the native JAX nanobind wrapper
     # rejects empty buffer lists with InvalidArgumentError, while `self.bound`
     # (`bool(self.arrays)`) already blocks `d2h()`/`h2d()` until `bind()` runs.
@@ -909,19 +1009,21 @@ class RaidenSynchronizer:
   def metrics(self) -> dict[str, Any]:
     return self._sync.get_metrics() if self._sync else {}
 
-  def checksums(self, sample: int = 3) -> dict[str, float | int]:
+  def checksums(self, sample: int | None = 3) -> dict[str, float | int]:
     """Per-tensor float32 abs-sums for cross-process verification.
 
     Args:
       sample: How many leading tensors (canonical param_key order) to report
-        individually.
+        individually, or None to report every tensor.
 
     Returns:
       The sampled per-tensor sums plus `__grand_total__`, `__tensor_count__`,
-      and `__element_count__` over every bound tensor.
+      and `__element_count__` over every bound tensor. 4-bit leaves published
+      as float8 views are summed in their logical (unpacked) form, so the
+      totals compare with a destination that unpacks them.
     """
     return weight_utils.compute_checksums(
-        self.names, self.arrays, sample=sample
+        self.names, self.arrays, sample=sample, packed_4bit=self._packed_4bit
     )
 
   def _shard_addresses(self) -> Tuple[str, ...]:
@@ -1031,11 +1133,21 @@ def patch_raiden_worker_sync() -> None:
       if orig_apply is not None:
         orig_apply(self, runner)
 
-    def _patched_checksums(self, sample: int = 3) -> dict[str, float | int]:
+    def _patched_checksums(
+        self, sample: int | None = 3
+    ) -> dict[str, float | int]:
       if self._sync is not None and hasattr(self._sync, "checksums"):
         return self._sync.checksums(sample=sample)
+      # tpu-inference binds 4-bit leaves as float8 byte views and lists them
+      # in `_packed_4bit` as (index, write_back, dtype, shape)
+      # (vllm-project/tpu-inference#4060). Sum those as their 4-bit values:
+      # the raw bytes can read as float8 NaN. Older versions have no such
+      # attribute and bind no views.
+      packed_4bit = {
+          idx: dtype for idx, _, dtype, _ in getattr(self, "_packed_4bit", ())
+      }
       return weight_utils.compute_checksums(
-          self.names, self.arrays, sample=sample
+          self.names, self.arrays, sample=sample, packed_4bit=packed_4bit
       )
 
     rws.RaidenWorkerSync.apply_to_runner = _patched_apply_to_runner
