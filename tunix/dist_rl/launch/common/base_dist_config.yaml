@@ -168,6 +168,7 @@ rollout_config:
   # EOS token only, and the rollout cannot tell a finished response from a
   # truncated one. Each task YAML sets it for its model.
   eos_tokens: ""
+  num_logprobs: 1
 
 ############################### Other RL Config ###############################
 rollout_engine: "inprocess_vllm"
@@ -281,6 +282,9 @@ agentic_grpo_config:
   max_turns: 8
   overlong_filter: false
   use_rollout_logps: true
+  score_centering: false
+  score_centering_top_k: 128
+  score_centering_eps: 1.0e-6
 
 ############################# Reward Fns #############################
 verl_compatible: false

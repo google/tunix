@@ -65,6 +65,8 @@ class SamplingResponse(datatypes.Response):
       pad_output=True).
     logprobs: Array of per-token log-probabilities under the sampling policy
       (required for RL), or None if not requested.
+    topk_token_ids: Optional `[len(token_ids), k]` top-k candidate token IDs.
+    topk_logprobs: Optional `[len(token_ids), k]` log probs (`-inf` padded).
     logits: Array of per-token output logits when return_logits=True, else None.
     finish_reason: Reason generation terminated (e.g., "stop", "length",
       "cancelled", "error").
@@ -84,6 +86,8 @@ class SamplingResponse(datatypes.Response):
       default_factory=lambda: np.zeros(0, dtype=np.int32)
   )
   logprobs: np.ndarray | None = None
+  topk_token_ids: np.ndarray | None = None
+  topk_logprobs: np.ndarray | None = None
   logits: np.ndarray | None = None
   finish_reason: str = "stop"
   routed_experts: np.ndarray | None = None
@@ -97,6 +101,12 @@ class SamplingResponse(datatypes.Response):
           f"logprobs shape {self.logprobs.shape} != token_ids shape"
           f" {self.token_ids.shape}"
       )
+    for name in ("topk_token_ids", "topk_logprobs"):
+      topk = getattr(self, name)
+      if topk is not None and len(topk) != len(self.token_ids):
+        raise ValueError(
+            f"{name} has {len(topk)} rows for {len(self.token_ids)} token_ids"
+        )
 
 
 # Alias canonical DTO from datatypes module for backwards compatibility.

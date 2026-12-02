@@ -177,8 +177,8 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         "async_scheduling": config.rollout_vllm_async_scheduling,
         "max_num_seqs": config.rollout_vllm_max_num_seqs,
         "max_num_batched_tokens": config.rollout_vllm_max_num_batched_tokens,
-        # Only the logprob of each sampled token is needed.
-        "max_logprobs": 1,
+        # The sampled token's logprob, plus the top-k Score Centering uses.
+        "max_logprobs": config.num_logprobs,
         "logprobs_mode": config.rollout_vllm_logprobs_mode,
         "enable_return_routed_experts": config.return_routed_experts,
         "trust_remote_code": True,
@@ -437,7 +437,13 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         # default. Token-only callers can opt out via
         # `config.rollout_vllm_sampling_kwargs`.
         detokenize=True,
-        logprobs=1 if self.config.return_logprobs else None,
+        # Score Centering's top-k is returned even when the orchestrator does
+        # not use the sampled logprobs.
+        logprobs=(
+            self.config.num_logprobs
+            if self.config.return_logprobs or self.config.num_logprobs > 1
+            else None
+        ),
     )
     vllm_kwargs.update(self.config.rollout_vllm_sampling_kwargs)
     if req.max_tokens is not None:
@@ -515,6 +521,15 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
             for lp_dict in output_choice.logprobs
         ]
         logprobs_arr = np.array(logprob_vals, dtype=np.float32)
+      topk_ids = topk_logps = None
+      if self.config.num_logprobs > 1:
+        # Off the event loop. `SamplingResponse` rejects top-k that does not
+        # cover every token.
+        topk_ids, topk_logps = await asyncio.to_thread(
+            generate_utils.get_topk_logprobs_from_vllm_output,
+            output_choice.logprobs,
+            self.config.num_logprobs,
+        )
 
       routed_experts = getattr(output_choice, "routed_experts", None)
       if routed_experts is not None and not isinstance(
@@ -551,6 +566,8 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         token_ids=token_ids_arr,
         prompt_token_ids=prompt_token_ids_arr,
         logprobs=logprobs_arr,
+        topk_token_ids=topk_ids,
+        topk_logprobs=topk_logps,
         routed_experts=routed_experts,
         finish_reason=finish_reason,
         error=None,

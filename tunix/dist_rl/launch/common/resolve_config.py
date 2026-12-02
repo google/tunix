@@ -533,6 +533,9 @@ def _finalize_dist_defaults(hp: cli_config.HyperParameters) -> None:
   # `GRPOConfig` spells "no sampler importance correction" as None.
   if grpo["sampler_is"] == "":
     grpo["sampler_is"] = None
+  _apply_score_centering_rollout_defaults(
+      _mutable_section(hp, "rollout_config"), grpo
+  )
 
   k8s = cluster["k8s"]
   if isinstance(k8s, MutableMapping):
@@ -676,6 +679,23 @@ def _finalize_otel_config(hp: cli_config.HyperParameters, target: str) -> None:
           " requires an explicit otel_config.endpoint."
       )
   otel["endpoint"] = otel_setup.normalize_endpoint(endpoint)
+
+
+def _apply_score_centering_rollout_defaults(
+    rollout: MutableMapping[str, object], grpo: Mapping[str, object]
+) -> None:
+  """Auto-derives `rollout_config.num_logprobs` when left at default `1`."""
+  top_k = grpo["score_centering_top_k"]
+  if (
+      isinstance(grpo["score_centering"], bool)
+      and grpo["score_centering"]
+      and not isinstance(rollout["num_logprobs"], bool)
+      and rollout["num_logprobs"] == 1
+      and not isinstance(top_k, bool)
+      and isinstance(top_k, int)
+      and top_k >= 1
+  ):
+    rollout["num_logprobs"] = max(2, top_k)
 
 
 def _validate_rollout_cache_settings(hp: cli_config.HyperParameters) -> None:
@@ -1506,6 +1526,51 @@ def _validate_drop_zero_variance_settings(grpo: Mapping[str, Any]) -> None:
       )
 
 
+def _validate_score_centering_settings(hp: cli_config.HyperParameters) -> None:
+  """Validates `num_logprobs` and `score_centering*` invariants."""
+  rollout = hp.config_mapping("rollout_config")
+  grpo = hp.config_mapping("agentic_grpo_config")
+  rl_train = hp.config_mapping("rl_training_config")
+  enabled = grpo["score_centering"]
+  if not isinstance(enabled, bool):
+    raise TypeError(
+        f"agentic_grpo_config.score_centering must be a bool, got {enabled!r}."
+    )
+  num_logprobs = rollout["num_logprobs"]
+  top_k = grpo["score_centering_top_k"]
+  eps = grpo["score_centering_eps"]
+  for key, value, allowed, type_desc in (
+      ("num_logprobs", num_logprobs, int, "an int"),
+      ("score_centering_top_k", top_k, int, "an int"),
+      ("score_centering_eps", eps, (int, float), "a number"),
+  ):
+    if isinstance(value, bool) or not isinstance(value, allowed):
+      raise TypeError(f"{key} must be {type_desc}, got {value!r}.")
+  if num_logprobs < 1 or top_k < 1 or not (0.0 < eps < math.inf):
+    raise ValueError(
+        "num_logprobs and score_centering_top_k must be >= 1, and"
+        " score_centering_eps must be finite and > 0."
+    )
+  if (num_logprobs > 1 or enabled) and hp.config["rollout_engine"] == "vanilla":
+    raise ValueError(
+        "Score Centering and num_logprobs > 1 require a vLLM rollout_engine."
+    )
+  if not enabled:
+    return
+  if any((
+      num_logprobs < max(2, top_k),
+      rl_train["max_seq_tokens_per_device"],
+      int(rl_train["mini_batch_size"]) != int(hp.config["batch_size"]),
+      grpo["sampler_rs"] is not None,
+      grpo["sampler_is"] == "token" and grpo["sampler_is_threshold"] is None,
+  )):
+    raise ValueError(
+        "score_centering=true requires num_logprobs >= max(2, top_k),"
+        " mini_batch_size == batch_size, no max_seq_tokens_per_device, no"
+        " sampler_rs, and clipped or disabled sampler_is."
+    )
+
+
 def _validate_dist_invariants(
     hp: cli_config.HyperParameters,
     cluster_targets: execution_target.ClusterTargets,
@@ -1624,6 +1689,7 @@ def _validate_dist_invariants(
   _validate_fs_weight_sync(hp)
   _validate_rollout_weights(hp)
   _validate_library_settings(hp)
+  _validate_score_centering_settings(hp)
   if grpo["reward_mode"] == "reward_fn" and not hp.config["reward_functions"]:
     raise ValueError(
         "agentic_grpo_config.reward_mode='reward_fn' needs at least one entry"

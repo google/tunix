@@ -252,6 +252,14 @@ class TrajectoryCollectorEngine:
           routed_experts=[np.asarray(routed_experts)]
           if routed_experts is not None
           else None,
+          topk_token_ids=(
+              [res.topk_token_ids]
+              if res.topk_token_ids is not None
+              else None
+          ),
+          topk_logprobs=(
+              [res.topk_logprobs] if res.topk_logprobs is not None else None
+          ),
       )
 
     if not self.agent or not self.env:

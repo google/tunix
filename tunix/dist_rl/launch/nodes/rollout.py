@@ -514,6 +514,7 @@ def _rollout_config(
       episode_timeout=episode_timeout_secs,
       # Only compute rollout logprobs when the trainer consumes them.
       return_logprobs=bool(grpo["use_rollout_logps"]),
+      num_logprobs=int(rollout["num_logprobs"]),
       eos_tokens=_eos_token_ids(hp, tokenizer),
       partial_rollout=bool(ws["in_flight_weight_updates"]),
       drain_timeout_s=timeouts.drain_timeout_for(episode_timeout_secs),

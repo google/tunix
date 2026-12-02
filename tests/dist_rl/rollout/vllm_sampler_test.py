@@ -272,6 +272,53 @@ class VllmSamplerTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "logprobs shape"):
       asyncio.run(self.sampler.sample(req))
 
+  def test_num_logprobs_above_one_returns_topk(self):
+    seen_params = []
+    lp = lambda x: SimpleNamespace(logprob=x)
+    choice = SimpleNamespace(
+        text="ab",
+        token_ids=[5, 6],
+        finish_reason="stop",
+        logprobs=[
+            {5: lp(-2.0), 7: lp(-0.1), 8: lp(-1.5)},
+            {6: lp(-0.2), 9: lp(-1.0)},
+        ],
+    )
+
+    async def mock_generate_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, request_id, data_parallel_rank
+      seen_params.append(sampling_params)
+      yield SimpleNamespace(outputs=[choice])
+
+    self.mock_engine.generate.side_effect = mock_generate_stream
+
+    def _sample(sampler):
+      sampler._engine = self.mock_engine
+      sampler._is_running = True
+      req = base_sampler_lib.SamplingRequest(prompt="p")
+      return asyncio.run(sampler.sample(req))
+
+    # Top-k is requested even when the sampled logprobs are not.
+    topk_sampler = vllm_sampler.VllmSampler(
+        "topk", _config(return_logprobs=False, num_logprobs=2)
+    )
+    topk_sampler.initialize()
+    self.assertEqual(topk_sampler.engine_args.max_logprobs, 2)
+    res = _sample(topk_sampler)
+    np.testing.assert_allclose(res.logprobs, [-2.0, -0.2])
+    np.testing.assert_array_equal(res.topk_token_ids, [[7, 8], [6, 9]])
+    np.testing.assert_allclose(res.topk_logprobs, [[-0.1, -1.5], [-0.2, -1.0]])
+    self.assertIsNone(_sample(self.sampler).topk_token_ids)
+    self.assertEqual([p.logprobs for p in seen_params], [2, 1])
+
+    # Top-k that does not cover the generated tokens is rejected.
+    for missing in (None, []):
+      choice.logprobs = missing
+      with self.assertRaisesRegex(ValueError, "topk_token_ids has 0 rows"):
+        _sample(topk_sampler)
+
   def test_lifecycle_methods(self):
     self.sampler._mesh = "mock_mesh"
     asyncio.run(self.sampler.pause())
