@@ -20,6 +20,7 @@ from collections.abc import Callable
 import dataclasses
 import hashlib
 import threading
+import time
 import types
 from unittest import mock
 
@@ -385,8 +386,11 @@ class FakeLookaheadWarmer:
 
   def add(self, batch_id: object, counts: dict[str, int]):
     self.events.append(("add", (batch_id, dict(counts))))
+    prev = self._batches.get(batch_id, {})
     self._batches[batch_id] = dict(counts)
-    return types.SimpleNamespace(removed=[])
+    still_active = set().union(*self._batches.values())
+    removed = sorted(set(prev) - still_active)
+    return types.SimpleNamespace(removed=removed)
 
   def finish(self, batch_id: object):
     self.events.append(("finish", batch_id))
@@ -442,6 +446,14 @@ class SandboxUtilsTest(parameterized.TestCase):
     sandbox_utils._GLOBAL_FLEET_IN_CLUSTER = False
     sandbox_utils._GLOBAL_IMAGE_REWRITE_FN = None
 
+  def _wait_until(
+      self, predicate: Callable[[], bool], timeout_s: float = 5.0
+  ) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not predicate() and time.monotonic() < deadline:
+      time.sleep(0.01)
+    self.assertTrue(predicate())
+
   def test_prewarm_iterator_registers_plan_and_delegates_to_warmer(self):
     fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=8))
     dataset = [
@@ -457,32 +469,33 @@ class SandboxUtilsTest(parameterized.TestCase):
         num_generations=4,
         batch_size=2,
         max_warmpool_replicas=8,
-        retained_previous_batches=2,
     )
     warmer = FakeLookaheadWarmer.last_instance
     self.assertIsNotNone(warmer)
     assert warmer is not None
     self.assertEqual(
-        (warmer.fleet, warmer.cap, warmer.keep_finished), (fleet, 8, 2)
+        (warmer.fleet, warmer.cap, warmer.keep_finished), (fleet, 8, 0)
     )
     self.assertFalse(warmer.register_images)
     self.assertIsNotNone(fleet.plan_)
     self.assertIsNotNone(fleet.plan_.for_image("img_A"))
     self.assertIsNotNone(fleet.plan_.for_image("img_B"))
+    # Startup reconciles all initial lookahead batches in a single batched add.
     self.assertEqual(
         warmer.events,
-        [("add", (0, {"img_A": 8})), ("add", (1, {"img_B": 8}))],
+        [("add", ("demand", {"img_A": 8, "img_B": 8}))],
     )
 
     self.assertEqual(next(iterator)["prompt"], "p0")
     self.assertEqual(next(iterator)["prompt"], "p1")
     self.assertEqual(next(iterator)["prompt"], "p2")
     self.assertIsNotNone(fleet.plan_.for_image("img_C"))
-    self.assertIn(("add", (2, {"img_C": 4})), warmer.events)
-    self.assertIn(("finish", 0), warmer.events)
+    self.assertIn(
+        ("add", ("demand", {"img_A": 8, "img_B": 8, "img_C": 4})),
+        warmer.events,
+    )
     self.assertEqual(next(iterator)["prompt"], "p3")
     self.assertEqual(next(iterator)["prompt"], "p4")
-    self.assertIn(("finish", 1), warmer.events)
 
     with self.assertRaises(StopIteration):
       next(iterator)
@@ -492,61 +505,79 @@ class SandboxUtilsTest(parameterized.TestCase):
     self.assertIn("img_A", iterator.unwarm_calls)
     self.assertIn("img_C", iterator.unwarm_calls)
 
-  def test_initial_lookahead_and_retained_previous_batches(self):
-    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=4))
+  def test_prewarm_iterator_finish_item_is_non_blocking_and_reconciles_off_thread(
+      self,
+  ):
+    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=8))
     dataset = [
-        {"prompt": "p0", "docker_image": "img_A"},
-        {"prompt": "p1", "docker_image": "img_B"},
-        {"prompt": "p2", "docker_image": "img_C"},
-        {"prompt": "p3", "docker_image": "img_D"},
+        {"prompt": f"p{i}", "docker_image": f"img_{i}"} for i in range(5)
     ]
-    # Default initial_lookahead_steps follows lookahead_steps (1) even when
-    # retained_previous_batches > 1.
-    default_iter = sandbox_utils.PrewarmDatasetIterator(
-        dataset,
-        fleet=fleet,
-        num_generations=4,
-        batch_size=1,
-        retained_previous_batches=2,
-    )
-    warmer = FakeLookaheadWarmer.last_instance
-    assert warmer is not None
-    self.assertEqual(default_iter.initial_lookahead_batches, 1)
-    self.assertEqual(warmer.keep_finished, 2)
-    self.assertEqual(
-        warmer.events,
-        [("add", (0, {"img_A": 4})), ("add", (1, {"img_B": 4}))],
-    )
-    default_iter.close()
-
-    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=4))
     iterator = sandbox_utils.PrewarmDatasetIterator(
         dataset,
         fleet=fleet,
-        num_generations=4,
-        batch_size=1,
-        initial_lookahead_steps=2,
-        retained_previous_batches=2,
+        num_generations=2,
+        batch_size=2,
+        max_warmpool_replicas=8,
     )
     warmer = FakeLookaheadWarmer.last_instance
     assert warmer is not None
-    # Explicit initial_lookahead_steps=2 registers batches 0..2 upfront.
     self.assertEqual(
         warmer.events,
-        [
-            ("add", (0, {"img_A": 4})),
-            ("add", (1, {"img_B": 4})),
-            ("add", (2, {"img_C": 4})),
-        ],
+        [("add", ("demand", {"img_0": 2, "img_1": 2, "img_2": 2, "img_3": 2}))],
     )
-    self.assertEqual(next(iterator)["prompt"], "p0")
-    self.assertEqual(next(iterator)["prompt"], "p1")
-    self.assertEqual(next(iterator)["prompt"], "p2")
-    self.assertIn(("add", (3, {"img_D": 4})), warmer.events)
-    self.assertEqual(next(iterator)["prompt"], "p3")
-    iterator.close()
 
-  def test_lookahead_steps_clamping_and_validation_guards(self):
+    # Reading through subsequent batches keeps straggler 0 active.
+    for i in range(5):
+      self.assertEqual(next(iterator)["prompt"], f"p{i}")
+    self.assertEqual(iterator.unwarm_calls, [])
+
+    # Out-of-order completion retires only item 1 off-thread; straggler 0 stays.
+    iterator.finish_item(1)
+    self._wait_until(lambda: "img_1" in iterator.unwarm_calls)
+    self.assertNotIn("img_0", iterator.unwarm_calls)
+
+    # Duplicate finish_item is a no-op; finishing straggler 0 retires it.
+    events_before = len(warmer.events)
+    iterator.finish_item(1)
+    self.assertLen(warmer.events, events_before)
+    iterator.finish_item(0)
+    self._wait_until(lambda: "img_0" in iterator.unwarm_calls)
+
+    iterator.close()
+    events_after_close = len(warmer.events)
+    iterator.finish_item(2)
+    self.assertLen(warmer.events, events_after_close)
+
+    # finish_item never blocks while a warmer reconcile is in flight.
+    entered_add = threading.Event()
+    release_add = threading.Event()
+
+    class _BlockingDemandWarmer(FakeLookaheadWarmer):
+
+      def add(self, batch_id: object, counts: dict[str, int]):
+        if "img_2" in counts:
+          entered_add.set()
+          release_add.wait(timeout=5.0)
+        return super().add(batch_id, counts)
+
+    with mock.patch.object(
+        FakeAgentSandboxRLModule, "LookaheadWarmer", _BlockingDemandWarmer
+    ):
+      blocked_iter = sandbox_utils.PrewarmDatasetIterator(
+          dataset[:3], fleet=fleet, num_generations=2, batch_size=1
+      )
+      self.assertEqual(next(blocked_iter)["prompt"], "p0")
+      next_thread = threading.Thread(target=lambda: next(blocked_iter))
+      next_thread.start()
+      self.assertTrue(entered_add.wait(timeout=5.0))
+      # Must return immediately without waiting on _warmer_lock.
+      blocked_iter.finish_item(0)
+      release_add.set()
+      next_thread.join(timeout=5.0)
+      self._wait_until(lambda: "img_0" in blocked_iter.unwarm_calls)
+      blocked_iter.close()
+
+  def test_initial_lookahead_and_clamping_validation_guards(self):
     fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=4))
     dataset = [
         {"prompt": f"p{i}", "docker_image": f"img_{i}"} for i in range(5)
@@ -561,12 +592,22 @@ class SandboxUtilsTest(parameterized.TestCase):
       sandbox_utils.PrewarmDatasetIterator(
           dataset, fleet=fleet, batch_size=1, initial_lookahead_steps=0
       )
-    with self.assertRaisesRegex(
-        ValueError, "retained_previous_batches must be positive"
-    ):
-      sandbox_utils.PrewarmDatasetIterator(
-          dataset, fleet=fleet, batch_size=1, retained_previous_batches=0
-      )
+
+    # Explicit initial_lookahead_steps=2 registers batches 0..2 in one add.
+    init_iter = sandbox_utils.PrewarmDatasetIterator(
+        dataset,
+        fleet=fleet,
+        num_generations=4,
+        batch_size=1,
+        initial_lookahead_steps=2,
+    )
+    warmer = FakeLookaheadWarmer.last_instance
+    assert warmer is not None
+    self.assertEqual(
+        warmer.events,
+        [("add", ("demand", {"img_0": 4, "img_1": 4, "img_2": 4}))],
+    )
+    init_iter.close()
 
     # lookahead_steps=3 overrides smaller initial_lookahead_steps=1.
     iterator = sandbox_utils.PrewarmDatasetIterator(
@@ -576,7 +617,6 @@ class SandboxUtilsTest(parameterized.TestCase):
         batch_size=1,
         lookahead_steps=3,
         initial_lookahead_steps=1,
-        retained_previous_batches=1,
     )
     warmer = FakeLookaheadWarmer.last_instance
     assert warmer is not None
@@ -584,17 +624,21 @@ class SandboxUtilsTest(parameterized.TestCase):
     self.assertEqual(iterator.initial_lookahead_batches, 3)
     self.assertEqual(
         warmer.events,
-        [
-            ("add", (0, {"img_0": 2})),
-            ("add", (1, {"img_1": 2})),
-            ("add", (2, {"img_2": 2})),
-            ("add", (3, {"img_3": 2})),
-        ],
+        [("add", ("demand", {"img_0": 2, "img_1": 2, "img_2": 2, "img_3": 2}))],
     )
     # Advancing refills back up to lookahead_steps=3 (img_4 registered).
     self.assertEqual(next(iterator)["prompt"], "p0")
     self.assertEqual(next(iterator)["prompt"], "p1")
-    self.assertIn(("add", (4, {"img_4": 2})), warmer.events)
+    self.assertIn(
+        (
+            "add",
+            (
+                "demand",
+                {"img_0": 2, "img_1": 2, "img_2": 2, "img_3": 2, "img_4": 2},
+            ),
+        ),
+        warmer.events,
+    )
     iterator.close()
 
   def test_init_warm_failure_cleans_up_already_warmed_pools(self):
@@ -644,7 +688,6 @@ class SandboxUtilsTest(parameterized.TestCase):
           fleet=fleet,
           num_generations=2,
           batch_size=1,
-          retained_previous_batches=1,
       )
       self.assertEqual(next(iterator)["prompt"], "p0")
       with self.assertRaisesRegex(RuntimeError, "warm failed for img_bad"):
@@ -676,7 +719,6 @@ class SandboxUtilsTest(parameterized.TestCase):
           fleet=fleet,
           num_generations=2,
           batch_size=1,
-          retained_previous_batches=1,
       )
       self.assertEqual(next(iterator)["prompt"], "p0")
       next_results: list[object] = []
@@ -790,7 +832,7 @@ class SandboxUtilsTest(parameterized.TestCase):
     assert warmer is not None
     self.assertEqual(
         warmer.events,
-        [("add", (0, {"array_img_A": 6})), ("add", (1, {"nested_img_B": 3}))],
+        [("add", ("demand", {"array_img_A": 6, "nested_img_B": 3}))],
     )
     iterator.close()
 

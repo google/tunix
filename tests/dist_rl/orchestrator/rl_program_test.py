@@ -2114,6 +2114,46 @@ class RLProgramTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_on_prompt_finished_tracks_skipped_non_admitted_dropped_and_completed(
+      self,
+  ):
+    async def _run():
+      finished: list[int] = []
+
+      def _attach_prompt_idx(prompt_id, group):
+        idx = int(prompt_id.removeprefix("prompt_"))
+        for item in group:
+          item.metadata["prompt_idx"] = idx
+
+      self.mock_engine.resume_from_checkpoint = mock.AsyncMock(return_value=1)
+      self.mock_engine.restored_checkpoint_metadata = {
+          "resume_skip_count": 1,
+          "committed_prompt_ids": ["prompt_1"],
+          "skipped_prompt_ids": [],
+      }
+      program, dispatched = self._zero_variance_program(
+          [[1.0, 1.0], [0.0, 1.0]],
+          dataset=[f"prompt_{i}" for i in range(4)],
+          max_steps=2,
+          batch_size=1,
+          max_staleness=0,
+          item_mutator=_attach_prompt_idx,
+          on_prompt_finished=finished.append,
+      )
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+      # prompt_0 skipped on resume, prompt_1 rejected by dispatch_window as
+      # already committed, prompt_2 dropped as zero-variance, prompt_3 scored.
+      self.assertEqual(dispatched, ["prompt_2", "prompt_3"])
+      self.assertEqual(finished, [0, 1, 2, 3])
+
+      # Stale-group filtering also invokes on_prompt_finished.
+      stale_group = _make_trajectory_group(prompt_id="prompt_4")
+      _attach_prompt_idx("prompt_4", stale_group)
+      program._on_raw_group_filtered(stale_group)
+      self.assertEqual(finished, [0, 1, 2, 3, 4])
+
+    asyncio.run(_run())
+
   def test_drop_zero_variance_groups_requires_train_and_completion_order(self):
     for kwargs in (
         {"group_order": rl_program.GroupOrder.PROMPT_ARRIVAL},

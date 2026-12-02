@@ -70,6 +70,7 @@ from tunix.dist_rl.distributed.runtime import context as runtime_context
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.orchestrator import batch_assembly
+from tunix.dist_rl.orchestrator import dataset_utils
 from tunix.dist_rl.orchestrator import eval_program
 from tunix.dist_rl.orchestrator import orchestrator as cluster_orchestrator
 from tunix.dist_rl.orchestrator import rl_program
@@ -438,7 +439,10 @@ def load_eval_prompt_items(
 # `managed_cluster_teardown` owns SIGTERM and unwinds it on abort.
 PromptItemsContext: TypeAlias = Callable[
     [resolve_config.DistHyperParameters, grain.MapDataset[dict[str, object]]],
-    contextlib.AbstractContextManager[Iterable[dict[str, object]]],
+    contextlib.AbstractContextManager[
+        Iterable[dict[str, object]]
+        | dataset_utils.PromptItemsScope[dict[str, object]]
+    ],
 ]
 
 
@@ -698,6 +702,7 @@ def build_program(
     prompt_items: Iterable[dict[str, object]],
     trajectory_store: trajectory_store_lib.TrajectoryStore | None,
     metrics_logging_options: metrics_logger_lib.MetricsLoggerOptions | None,
+    on_prompt_finished: Callable[[int], None] | None = None,
 ) -> rl_program.StandardRLProgram:
   """Builds the `StandardRLProgram` from the configuration.
 
@@ -713,6 +718,8 @@ def build_program(
     trajectory_store: The cluster's trajectory store, if enabled.
     metrics_logging_options: Metrics logging (see
       `build_metrics_logging_options`), or None to log no metrics.
+    on_prompt_finished: Optional callback invoked with a prompt's 0-based
+      dataset index when its lifecycle completes (skipped, filtered, or scored).
 
   Returns:
     The RL program.
@@ -744,6 +751,7 @@ def build_program(
         precompile_trainer=bool(
             hp.config_mapping("dist_training_config")["precompile_trainer"]
         ),
+        on_prompt_finished=on_prompt_finished,
     )
 
 
@@ -949,7 +957,18 @@ def main(
         contextlib.nullcontext(prompt_items)
         if prompt_items_context is None
         else prompt_items_context(hp, prompt_items)
-    ) as items:
+    ) as yielded:
+      if isinstance(yielded, dataset_utils.PromptItemsScope):
+        items = yielded.items
+        on_prompt_finished = yielded.on_prompt_finished
+      else:
+        items = yielded
+        on_prompt_finished = None
+      if evaluating and on_prompt_finished is not None:
+        raise ValueError(
+            "prompt_items_context returned an on_prompt_finished callback,"
+            " which is not supported in run_mode=eval."
+        )
       program = (
           build_eval_program(
               hp,
@@ -967,6 +986,7 @@ def main(
               prompt_items=items,
               trajectory_store=cluster.trajectory_store,
               metrics_logging_options=metrics_logging_options,
+              on_prompt_finished=on_prompt_finished,
           )
       )
       result = run_program(
