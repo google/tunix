@@ -1,9 +1,10 @@
 """Metric logger with a unified, protocol-based backend system."""
 
 import collections
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import dataclasses
 import enum
+import importlib.metadata
 from typing import Any
 
 from absl import logging
@@ -17,8 +18,20 @@ TensorboardBackend = metrax_logging.TensorboardBackend
 WandbBackend = metrax_logging.WandbBackend
 CluBackend = getattr(metrax_logging, "CluBackend", None)
 
+METRICS_BACKEND_ENTRY_POINT_GROUP = "tunix.metrics_backends"
+BUILTIN_BACKEND_NAMES = frozenset({
+    "clu",
+    "custom_backend",
+    "tensorboard",
+    "wandb",
+})
+
 # User backends MUST be factories (callables) to keep Options pure and copyable.
 BackendFactory = Callable[[], LoggingBackend]
+# External plugin `log_scalar()` implementations are called synchronously
+# (including on the `dist_rl` orchestrator asyncio event loop) and must stay
+# non-blocking (enqueue in memory and flush off-thread).
+BackendPluginFactory = Callable[["MetricsLoggerOptions"], LoggingBackend | None]
 
 
 @dataclasses.dataclass
@@ -33,6 +46,10 @@ class MetricsLoggerOptions:
   # (e.g., 'wandb', 'clu', 'tensorboard' or 'custom_backend' which uses custom
   # LoggingBackend factories) and the value is a dictionary of
   # keyword arguments to be passed to the backend's constructor.
+  # External packages can also register plugins under the
+  # 'tunix.metrics_backends' entry-point group; opt in via
+  # backend_kwargs['<plugin_name>'] = {...} (or disable an inherited entry
+  # with backend_kwargs['<plugin_name>'] = None).
   # For example:
   # backend_kwargs={
   #   'wandb': {
@@ -46,7 +63,7 @@ class MetricsLoggerOptions:
   #      'flush_every_n_steps': 100,
   #   }
   # }
-  backend_kwargs: dict[str, dict[str, Any] | list[BackendFactory]] = (
+  backend_kwargs: dict[str, dict[str, Any] | list[BackendFactory] | None] = (
       dataclasses.field(default_factory=dict)
   )
 
@@ -56,45 +73,112 @@ class MetricsLoggerOptions:
     if jax.process_index() != 0:
       return []
 
-    # Case 1: Override. Use user-provided factories.
-    if (
-        "custom_backend" in self.backend_kwargs
-        and self.backend_kwargs["custom_backend"]
-    ):
-      return [factory() for factory in self.backend_kwargs["custom_backend"]]  # pyrefly: ignore[not-callable]
-
-    # Case 2: Defaults.
-    active_backends = []
     kwargs_dict = self.backend_kwargs or {}
 
-    if env_utils.is_internal_env():
-      if CluBackend is None:
-        raise ImportError(
-            "Internal environment detected, but CluBackend not available."
-        )
-      clu_kwargs = kwargs_dict.get("clu", {})
-      active_backends.append(CluBackend(log_dir=self.log_dir, **clu_kwargs))
-    else:
-      tb_kwargs = kwargs_dict.get("tensorboard", {})
-      active_backends.append(
-          TensorboardBackend(
-              log_dir=self.log_dir,
-              flush_every_n_steps=self.flush_every_n_steps,
-              **tb_kwargs,  # pyrefly: ignore[bad-unpacking]
+    # Case 1: Override. Use user-provided factories.
+    if "custom_backend" in kwargs_dict and kwargs_dict["custom_backend"]:
+      return [factory() for factory in kwargs_dict["custom_backend"]]  # pyrefly: ignore[not-callable]
+
+    _validate_plugin_backend_kwargs(kwargs_dict)
+
+    # Case 2: Defaults.
+    active_backends: list[LoggingBackend] = []
+    try:
+      if env_utils.is_internal_env():
+        if CluBackend is None:
+          raise ImportError(
+              "Internal environment detected, but CluBackend not available."
           )
-      )
-      try:
-        wandb_kwargs = kwargs_dict.get("wandb", {})
+        clu_kwargs = kwargs_dict.get("clu", {})
+        active_backends.append(CluBackend(log_dir=self.log_dir, **clu_kwargs))
+      else:
+        tb_kwargs = kwargs_dict.get("tensorboard", {})
         active_backends.append(
-            WandbBackend(
-                project=self.project_name,
-                name=self.run_name,
-                **wandb_kwargs,  # pyrefly: ignore[bad-unpacking]
+            TensorboardBackend(
+                log_dir=self.log_dir,
+                flush_every_n_steps=self.flush_every_n_steps,
+                **tb_kwargs,  # pyrefly: ignore[bad-unpacking]
             )
         )
-      except (ImportError, Exception) as e:
-        logging.info("WandbBackend skipped: %s", e)
+        try:
+          wandb_kwargs = kwargs_dict.get("wandb", {})
+          active_backends.append(
+              WandbBackend(
+                  project=self.project_name,
+                  name=self.run_name,
+                  **wandb_kwargs,  # pyrefly: ignore[bad-unpacking]
+              )
+          )
+        except (ImportError, Exception) as e:
+          logging.info("WandbBackend skipped: %s", e)
+
+      _load_entry_point_backends(self, kwargs_dict, active_backends)
+    except Exception:
+      _close_backends(active_backends)
+      raise
     return active_backends
+
+
+def _validate_plugin_backend_kwargs(kwargs_dict: Mapping[str, Any]) -> None:
+  """Validates that plugin entries in `backend_kwargs` are mappings or None."""
+  for name, val in kwargs_dict.items():
+    if (
+        name not in BUILTIN_BACKEND_NAMES
+        and val is not None
+        and not isinstance(val, Mapping)
+    ):
+      raise TypeError(
+          f"backend_kwargs[{name!r}] must be a mapping or None, got"
+          f" {type(val).__name__}."
+      )
+
+
+def _close_backends(backends: list[LoggingBackend]) -> None:
+  """Best-effort cleanup for partially created backends on init failure."""
+  for backend in backends:
+    try:
+      backend.close()
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      logging.warning(
+          "Failed to close metrics backend %r during cleanup: %s", backend, e
+      )
+
+
+def _load_entry_point_backends(
+    options: MetricsLoggerOptions,
+    kwargs_dict: Mapping[str, Any],
+    active_backends: list[LoggingBackend],
+) -> None:
+  """Instantiates external metrics backend plugins requested in `kwargs_dict`."""
+  requested = sorted(
+      name
+      for name, val in kwargs_dict.items()
+      if val is not None and name not in BUILTIN_BACKEND_NAMES
+  )
+  if not requested:
+    return
+
+  ep_by_name: dict[str, importlib.metadata.EntryPoint] = {}
+  for ep in sorted(
+      importlib.metadata.entry_points(group=METRICS_BACKEND_ENTRY_POINT_GROUP),
+      key=lambda e: e.name,
+  ):
+    if ep.name in ep_by_name:
+      if ep.name in requested:
+        logging.warning("Duplicate metrics backend plugin %r ignored.", ep.name)
+      continue
+    ep_by_name[ep.name] = ep
+
+  for name in requested:
+    if name not in ep_by_name:
+      raise ValueError(
+          f"No metrics backend plugin registered for backend_kwargs[{name!r}]"
+          f" in entry-point group {METRICS_BACKEND_ENTRY_POINT_GROUP!r}."
+      )
+    factory: BackendPluginFactory = ep_by_name[name].load()
+    backend = factory(options)
+    if backend is not None:
+      active_backends.append(backend)
 
 
 class Mode(str, enum.Enum):

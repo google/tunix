@@ -179,8 +179,9 @@ def build_metrics_logging_options(
     hp: Resolved distributed RL configuration.
 
   Returns:
-    The metrics logger options, with the resolved config logged to W&B; None
-    when `rl_training_config.metrics_logging_options` is null, so the program
+    The metrics logger options, with the resolved config injected into W&B
+    (preserving any other `backend_kwargs` entries); None when
+    `rl_training_config.metrics_logging_options` is null, so the program
     creates no metrics backends and logs no trajectories unless
     `dist_training_config.trajectory_log_dir` is set.
   """
@@ -194,10 +195,27 @@ def build_metrics_logging_options(
         "rl_training_config.metrics_logging_options must be a mapping or"
         f" null, got {options!r}."
     )
-  return dataclasses.replace(
-      options,
-      backend_kwargs={"wandb": {"config": resolve_config.plain_config(hp)}},
-  )
+  raw_backend_kwargs: object = options.backend_kwargs
+  if raw_backend_kwargs is None:
+    raw_backend_kwargs = {}
+  elif not isinstance(raw_backend_kwargs, Mapping):
+    raise TypeError(
+        "rl_training_config.metrics_logging_options.backend_kwargs must be a"
+        f" mapping or null, got {type(raw_backend_kwargs).__name__}."
+    )
+  plain_cfg = resolve_config.plain_config(hp)
+  backend_kwargs = dict(raw_backend_kwargs)
+  if "wandb" in backend_kwargs:
+    existing_wandb = backend_kwargs["wandb"]
+    if not isinstance(existing_wandb, Mapping):
+      raise TypeError(
+          "rl_training_config.metrics_logging_options.backend_kwargs['wandb']"
+          f" must be a mapping, got {type(existing_wandb).__name__}."
+      )
+    backend_kwargs["wandb"] = {"config": plain_cfg, **existing_wandb}
+  else:
+    backend_kwargs["wandb"] = {"config": plain_cfg}
+  return dataclasses.replace(options, backend_kwargs=backend_kwargs)
 
 
 def _trajectory_log_dir(hp: resolve_config.DistHyperParameters) -> str | None:

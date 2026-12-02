@@ -1,6 +1,7 @@
 """Metrics logger unittest."""
 
 import copy
+import importlib.metadata
 import os
 import tempfile
 import types
@@ -17,6 +18,13 @@ from tunix.sft import utils as sft_utils
 from tunix.utils import env_utils
 
 
+def _fake_ep(name: str, factory=None, *, err=None) -> mock.Mock:
+  ep = mock.Mock(spec=importlib.metadata.EntryPoint)
+  ep.name = name
+  ep.load.configure_mock(side_effect=err, return_value=factory)
+  return ep
+
+
 class MetricLoggerTest(parameterized.TestCase):
 
   def setUp(self):
@@ -24,6 +32,9 @@ class MetricLoggerTest(parameterized.TestCase):
     self._temp_dir_obj = tempfile.TemporaryDirectory()
     self.log_dir = self._temp_dir_obj.name
     self.mock_backends = []
+    self.mock_entry_points = self.enter_context(
+        mock.patch.object(importlib.metadata, "entry_points", return_value=())
+    )
 
     if env_utils.is_internal_env():
       self.mock_backends.append(
@@ -377,6 +388,132 @@ class MetricLoggerTest(parameterized.TestCase):
     reduced = metrics_logger.extract_scalar(metric)
     self.assertIsNotNone(reduced)
     self.assertAlmostEqual(reduced, 3.0)
+
+  def test_entry_point_plugins_explicit_opt_in_and_opt_out(self):
+    b_a, b_z = [mock.Mock(spec=metrax_logging.LoggingBackend) for _ in range(2)]
+    ep_unrequested = _fake_ep("unrequested", mock.Mock())
+    ep_off = _fake_ep("off", mock.Mock())
+    f_none = mock.Mock(return_value=None)
+    self.mock_entry_points.return_value = [
+        _fake_ep("z", mock.Mock(return_value=b_z)),
+        ep_unrequested,
+        ep_off,
+        _fake_ep("none", f_none),
+        _fake_ep("a", mock.Mock(return_value=b_a)),
+    ]
+    opts = metrics_logger.MetricsLoggerOptions(
+        log_dir=self.log_dir,
+        backend_kwargs={"z": {}, "a": {"k": 1}, "none": {}, "off": None},
+    )
+    logger = metrics_logger.MetricsLogger(metrics_logger_options=opts)
+    try:
+      self.mock_entry_points.assert_called_once_with(
+          group=metrics_logger.METRICS_BACKEND_ENTRY_POINT_GROUP
+      )
+      self.assertEqual(logger._backends[len(self.mock_backends) :], [b_a, b_z])
+      f_none.assert_called_once_with(opts)
+      ep_unrequested.load.assert_not_called()
+      ep_off.load.assert_not_called()
+      logger.log("m", "loss", 0.25, metrics_logger.Mode.TRAIN, 5)
+      b_a.log_scalar.assert_called_once_with("m/train/loss", 0.25, step=5)
+    finally:
+      logger.close()
+    b_a.close.assert_called_once_with()
+    b_z.close.assert_called_once_with()
+
+  def test_entry_point_plugins_not_queried_when_unrequested(self):
+    ep = _fake_ep("installed", mock.Mock())
+    self.mock_entry_points.return_value = [ep]
+    for backend_kwargs in ({}, {"off": None}):
+      with self.subTest(backend_kwargs=backend_kwargs):
+        self.mock_entry_points.reset_mock()
+        opts = metrics_logger.MetricsLoggerOptions(
+            self.log_dir, backend_kwargs=backend_kwargs
+        )
+        backends = opts.create_backends()
+        self.assertLen(backends, len(self.mock_backends))
+        self.mock_entry_points.assert_not_called()
+        ep.load.assert_not_called()
+
+  def test_entry_point_plugin_type_validation_and_unknown_plugin_raises(self):
+    bad_ep = _fake_ep("p", mock.Mock())
+    self.mock_entry_points.return_value = [bad_ep]
+    bad_opts = metrics_logger.MetricsLoggerOptions(
+        self.log_dir, backend_kwargs={"p": "invalid"}  # type: ignore
+    )
+    with self.assertRaisesRegex(TypeError, r"backend_kwargs\['p'\]"):
+      bad_opts.create_backends()
+    bad_ep.load.assert_not_called()
+    for backend_mock in self.mock_backends:
+      backend_mock.assert_not_called()
+
+    self.mock_entry_points.return_value = ()
+    unknown_opts = metrics_logger.MetricsLoggerOptions(
+        self.log_dir, backend_kwargs={"typo_plugin": {"k": 1}}
+    )
+    with self.assertRaisesRegex(ValueError, r"backend_kwargs\['typo_plugin'\]"):
+      unknown_opts.create_backends()
+    for backend_mock in self.mock_backends:
+      backend_mock.return_value.close.assert_called_once_with()
+
+  def test_entry_point_configured_plugin_error_raises_and_closes_backends(self):
+    earlier = mock.Mock(spec=metrax_logging.LoggingBackend)
+    for err_ep in (
+        _fake_ep("z_bad", err=ImportError("missing dep")),
+        _fake_ep("z_bad", mock.Mock(side_effect=RuntimeError("bad cfg"))),
+    ):
+      with self.subTest(err_ep=err_ep):
+        earlier.reset_mock()
+        for backend_mock in self.mock_backends:
+          backend_mock.reset_mock()
+        self.mock_entry_points.return_value = [
+            _fake_ep("a_ok", mock.Mock(return_value=earlier)),
+            err_ep,
+        ]
+        opts = metrics_logger.MetricsLoggerOptions(
+            self.log_dir, backend_kwargs={"a_ok": {}, "z_bad": {"k": 1}}
+        )
+        with self.assertRaises((ImportError, RuntimeError)):
+          opts.create_backends()
+        earlier.close.assert_called_once_with()
+        for backend_mock in self.mock_backends:
+          backend_mock.return_value.close.assert_called_once_with()
+
+  def test_entry_point_duplicate_plugin_name_ignored(self):
+    first = mock.Mock(spec=metrax_logging.LoggingBackend)
+    dup_ep = _fake_ep("dup", mock.Mock())
+    self.mock_entry_points.return_value = [
+        _fake_ep("dup", mock.Mock(return_value=first)),
+        dup_ep,
+    ]
+    opts = metrics_logger.MetricsLoggerOptions(
+        self.log_dir, backend_kwargs={"dup": {}}
+    )
+    with self.assertLogs(level="WARNING") as logs:
+      backends = opts.create_backends()
+    self.assertEqual(backends[len(self.mock_backends) :], [first])
+    dup_ep.load.assert_not_called()
+    self.assertIn(
+        "Duplicate metrics backend plugin 'dup'", "\n".join(logs.output)
+    )
+
+  def test_entry_point_plugins_skipped_on_custom_or_secondary(self):
+    ep = _fake_ep("p", mock.Mock())
+    self.mock_entry_points.return_value = [ep]
+    custom = mock.Mock(spec=metrax_logging.LoggingBackend)
+    opts = metrics_logger.MetricsLoggerOptions(
+        self.log_dir,
+        backend_kwargs={"custom_backend": [lambda: custom], "p": {}},
+    )
+    self.assertEqual(opts.create_backends(), [custom])
+    with mock.patch.object(jax, "process_index", return_value=1):
+      self.assertEmpty(
+          metrics_logger.MetricsLoggerOptions(
+              self.log_dir, backend_kwargs={"p": {}}
+          ).create_backends()
+      )
+    self.mock_entry_points.assert_not_called()
+    ep.load.assert_not_called()
 
 
 if __name__ == "__main__":
