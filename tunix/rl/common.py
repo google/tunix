@@ -915,7 +915,8 @@ def _token_agreement_metrics(
   diff_max = jnp.where(mask, diff, 0.0).max()
 
   # Multiplicative probability error: exp(min(|trainer_logp - rollout_logp|, 20))
-  token_mult_err = jnp.exp(jnp.minimum(diff, 20.0))
+  clamped_diff = jnp.minimum(diff, 20.0)
+  token_mult_err = jnp.exp(clamped_diff)
   mult_err_mean = utils.WeightedMetric(
       (token_mult_err * mask_f).sum(), raw_mask_sum, min_denom=1.0
   )
@@ -961,23 +962,30 @@ def _token_agreement_metrics(
           utils.weighted_metric_mean,
       ),
   }
-  return token_mult_err, metrics
+  return clamped_diff, metrics
 
 
 def _apply_seq_error_threshold(
     comp_mask: jax.Array,
     orig_mask_dtype: jnp.dtype,
-    token_mult_err: jax.Array,
+    clamped_abs_log_diff: jax.Array,
     invalid_scored_tok: jax.Array,
     threshold: float,
     seg_ids_jnp: jax.Array | None,
     num_segments: int,
 ) -> tuple[jax.Array, _AgreementMetrics]:
-  """Masks out sequences/segments exceeding `seq_logprob_error_threshold`."""
+  """Masks out sequences/segments exceeding `seq_logprob_error_threshold`.
+
+  Uses the geometric mean of per-token multiplicative probability errors,
+  `exp(mean_t min(|trainer_logp_t - rollout_logp_t|, 20.0))`, so that positive
+  and negative token disagreements cannot cancel while a single-token MoE
+  outlier in a long sequence does not blow up the sequence average.
+  """
   mask_f = jnp.asarray(comp_mask, dtype=jnp.bool_).astype(jnp.float32)
-  seq_mult_err, active_seq = _seq_stats(
-      token_mult_err, mask_f, seg_ids_jnp, num_segments
+  seq_mean_abs_diff, active_seq = _seq_stats(
+      clamped_abs_log_diff, mask_f, seg_ids_jnp, num_segments
   )
+  seq_mult_err = jnp.exp(seq_mean_abs_diff)
   _, seq_has_invalid = _seq_stats(
       jnp.ones_like(mask_f),
       invalid_scored_tok.astype(jnp.float32),
@@ -1207,7 +1215,7 @@ def compute_sampler_trainer_agreement_jax(
   invalid_scored_tok = mask & (~finite_logps)
   safe_rollout_logps = jnp.where(valid_tok, rollout_logps, 0.0)
   safe_trainer_logps = jnp.where(valid_tok, trainer_logps, 0.0)
-  token_mult_err, tok_metrics = _token_agreement_metrics(
+  clamped_abs_log_diff, tok_metrics = _token_agreement_metrics(
       safe_rollout_logps, safe_trainer_logps, valid_tok
   )
   metrics.update(tok_metrics)
@@ -1217,7 +1225,7 @@ def compute_sampler_trainer_agreement_jax(
     filtered_completion_mask, seq_err_metrics = _apply_seq_error_threshold(
         comp_mask,
         orig_mask_dtype,
-        token_mult_err,
+        clamped_abs_log_diff,
         invalid_scored_tok,
         seq_logprob_error_threshold,
         seg_ids_jnp,
