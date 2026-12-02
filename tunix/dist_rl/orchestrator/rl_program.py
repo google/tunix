@@ -768,10 +768,20 @@ class StandardRLProgram(RLProgram):
     if self._relay is not None:
       self._relay.release_dropped_refs(group.payloads)
 
+  def _release_dataset_item(self, prompt_idx: object) -> None:
+    """Notifies `self.dataset` (if supported) that a prompt's rollouts finished."""
+    if prompt_idx is None:
+      return
+    release_fn = getattr(self.dataset, "release_item", None)
+    if callable(release_fn):
+      release_fn(int(prompt_idx))
+
   def _on_raw_group_filtered(
       self, group: list[datatypes.TrajectoryItem]
   ) -> None:
     """Notifies `dispatch_window` and frees staged refs of filtered groups."""
+    if group:
+      self._release_dataset_item(group[0].metadata.get("prompt_idx"))
     self.dispatch_window.on_group_filtered(group)
     if self._relay is not None:
       self._relay.release_dropped_refs(group)
@@ -932,6 +942,8 @@ class StandardRLProgram(RLProgram):
               coordinates,
               tagging.tag_prompt(normalized_item, coordinates),
           ))
+        else:
+          self._release_dataset_item(prompt_idx)
         # Flush at the wave cap, at prompt-batch boundaries, or whenever the
         # dispatch window is full so pending prompts run before `admit()` parks.
         is_batch_end = (prompt_idx + 1) % self.full_batch_size == 0
@@ -1175,6 +1187,8 @@ class StandardRLProgram(RLProgram):
         except Exception:
           break
         group, rollout_ready_mono = timed_group
+        if group:
+          self._release_dataset_item(group[0].metadata.get("prompt_idx"))
 
         if len(group) != self.num_generations:
           raise ValueError(
