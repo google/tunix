@@ -2334,12 +2334,12 @@ class RequestedLogprobsTest(absltest.TestCase):
     np.testing.assert_allclose(logprobs[mask], [0.0, -0.75, 0.0, -0.75])
     np.testing.assert_array_equal(logprobs[~mask], 0.0)
 
-  def test_unrequested_missing_scores_keep_legacy_zero_fill(self):
+  def test_unrequested_missing_scores_drop_old_logprobs(self):
     engine = self._engine(None, requested=False)
     item = asyncio.run(engine.run_episode())
     self.assertTrue(engine.is_done)
     self.assertTrue(np.any(item.traj["conversation_masks"]))
-    np.testing.assert_array_equal(item.traj["old_logprobs"], 0.0)
+    self.assertIsNone(item.traj["old_logprobs"])
 
 
 if __name__ == "__main__":
