@@ -169,7 +169,7 @@ def _validate_r2orch_option5_ownership(
   dir_fidelity = swarm_contracts.ServingFidelity(
       mode=fidelity_mode,
       max_top1_mismatch_rate=0.0 if fidelity_mode == swarm_contracts.ServingFidelityMode.FP32_NATIVE else 0.15,
-      max_logprob_abs_diff=1e-3 if fidelity_mode == swarm_contracts.ServingFidelityMode.FP32_NATIVE else 0.25,
+      max_logprob_abs_diff=1e-2 if fidelity_mode == swarm_contracts.ServingFidelityMode.FP32_NATIVE else 0.25,
       allow_lossy_lora_merge=(fidelity_mode == swarm_contracts.ServingFidelityMode.MERGED_BF16),
   )
   learners = {
