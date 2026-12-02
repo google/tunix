@@ -386,29 +386,42 @@ def _solve_direct_backbone_task(
     *,
     max_tokens: int,
     enable_thinking: bool,
+    temperature: float = 0.6,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    model_name: str | None = None,
 ) -> dict[str, Any]:
   ds_label = str(task.metadata.get("ood_kind") or task.metadata.get("dataset") or "")
   ver_name = str(task.metadata.get("verifier", ""))
   t0 = time.monotonic()
+  extra_body: dict[str, Any] = {
+      "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
+  }
+  if top_k > 0:
+    extra_body["top_k"] = int(top_k)
   body = {
-      "model": gw_state.base_name,
+      "model": model_name or gw_state.base_name,
       "messages": [{"role": "user", "content": task.prompt}],
       "max_tokens": int(max_tokens),
-      "temperature": 0.0,
-      "extra_body": {"chat_template_kwargs": {"enable_thinking": bool(enable_thinking)}},
+      "temperature": float(temperature),
+      "top_p": float(top_p),
+      "extra_body": extra_body,
   }
   resp = gw_state.handle_chat_completion(body)
   msg = (resp.get("choices") or [{}])[0].get("message") or {}
   pred = str(msg.get("content") or "")
+  reasoning = str(msg.get("reasoning_content") or "")
   score = _score_eval_prediction(ver_name, pred, {}, task, cfg)
   return {
       "task_id": task.task_id,
       "dataset": ds_label,
       "score": score,
       "finished": (resp.get("choices") or [{}])[0].get("finish_reason") == "stop",
-      "has_reasoning": bool(msg.get("reasoning_content")),
+      "has_reasoning": bool(reasoning),
       "completion_tokens": int((resp.get("usage") or {}).get("completion_tokens", 0)),
       "elapsed_s": round(time.monotonic() - t0, 2),
+      "pred_tail": pred[-240:],
+      "reasoning_tail": reasoning[-200:],
   }
 
 
@@ -420,6 +433,10 @@ def evaluate_direct_backbone_suites(
     output_dir: Path,
     max_tokens: int = 12288,
     enable_thinking: bool = True,
+    temperature: float = 0.6,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    model_name: str | None = None,
     concurrency: int = 32,
     limit_per_suite: int = 0,
 ) -> dict[str, Any]:
@@ -442,6 +459,10 @@ def evaluate_direct_backbone_suites(
               task,
               max_tokens=max_tokens,
               enable_thinking=enable_thinking,
+              temperature=temperature,
+              top_p=top_p,
+              top_k=top_k,
+              model_name=model_name,
           )
           for task in tasks
       ]
@@ -465,13 +486,17 @@ def evaluate_direct_backbone_suites(
           "finished_pct": fin_pct,
       }
       print(
-          f"[backbone-gate] {sname}: {acc:.2f}% (paper={target}, fin={fin_pct:.1f}%)",
+          f"[backbone-gate:{output_dir.name}] {sname}: {acc:.2f}% (paper={target}, fin={fin_pct:.1f}%)",
           flush=True,
       )
   report = {
       "mode": "direct_backbone",
+      "model": model_name or gw_state.base_name,
       "max_tokens": int(max_tokens),
       "enable_thinking": bool(enable_thinking),
+      "temperature": float(temperature),
+      "top_p": float(top_p),
+      "top_k": int(top_k),
       "suites": summary,
   }
   (output_dir / "backbone_gate_report.json").write_text(

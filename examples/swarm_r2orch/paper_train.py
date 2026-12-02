@@ -766,16 +766,55 @@ def run_backbone_alignment_gate(
     cand = ood_dir / f"{name}.jsonl"
     if cand.is_file():
       suites[name] = cand
-  return paper_eval.evaluate_direct_backbone_suites(
-      gw_state,
-      cfg,
-      suites,
-      output_dir=run_root / "backbone_gate",
-      max_tokens=max_tokens,
-      enable_thinking=True,
-      concurrency=concurrency,
-      limit_per_suite=limit_per_suite,
+  gate_root = run_root / "backbone_gate"
+  gate_root.mkdir(parents=True, exist_ok=True)
+  math_only = {k: v for k, v in suites.items() if k in ("aime", "math_hard")}
+  combined = {
+      "think_sampled": paper_eval.evaluate_direct_backbone_suites(
+          gw_state,
+          cfg,
+          suites,
+          output_dir=gate_root / "think_sampled",
+          max_tokens=max_tokens,
+          enable_thinking=True,
+          temperature=0.6,
+          top_p=0.95,
+          top_k=20,
+          concurrency=concurrency,
+          limit_per_suite=limit_per_suite,
+      ),
+      "nothink_t03": paper_eval.evaluate_direct_backbone_suites(
+          gw_state,
+          cfg,
+          suites,
+          output_dir=gate_root / "nothink_t03",
+          max_tokens=max_tokens,
+          enable_thinking=False,
+          temperature=0.3,
+          top_p=0.95,
+          top_k=0,
+          concurrency=concurrency,
+          limit_per_suite=limit_per_suite,
+      ),
+      "fp32_native_math": paper_eval.evaluate_direct_backbone_suites(
+          gw_state,
+          cfg,
+          math_only,
+          output_dir=gate_root / "fp32_native_math",
+          max_tokens=4096,
+          enable_thinking=False,
+          temperature=0.3,
+          top_p=0.95,
+          top_k=0,
+          model_name=gw_state.director_name,
+          concurrency=4,
+          limit_per_suite=4,
+      ),
+  }
+  (gate_root / "backbone_gate_report.json").write_text(
+      json.dumps(combined, indent=2) + "\n", encoding="utf-8"
   )
+  return combined
 
 
 def run_full_evaluations(
