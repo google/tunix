@@ -74,8 +74,8 @@ def partition_tpu_devices(devices: list[Any] | None = None) -> TpuSlicePartition
   devs = _sort_devices_by_z_slab(raw_devs)
   n = len(devs)
   if n >= 256:
-    # Contiguous z-slabs on 4x8x8: train=32, ret=16, fp32_director=64, worker=144
-    n_train, n_ret, n_dir = 32, 16, 64
+    # Contiguous z-slabs on 4x8x8 (32 chips per z-plane): 1 + 1 + 2 + 4 = 8 planes
+    n_train, n_ret, n_dir = 32, 32, 64
   elif n >= 128:
     # Contiguous z-slabs on 4x4x8 (16 chips per z-plane): 1 + 1 + 2 + 4 = 8 planes
     n_train, n_ret, n_dir = 16, 16, 32

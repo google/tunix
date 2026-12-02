@@ -91,7 +91,10 @@ def partition_parl_devices(
     pathwaysutils.initialize()
   devs = _sort_z_slab(list(devices) if devices is not None else list(jax.devices()))
   n = len(devs)
-  if n >= 128 and tp_serve >= 2:
+  if n >= 256:
+    # Contiguous z-slabs on 4x8x8 (32 chips per z-plane): 1 + 1 + 2 + 4 = 8 planes
+    n_train, n_ret, n_dir = 32, 32, 64
+  elif n >= 128 and tp_serve >= 2:
     n_train, n_ret, n_dir = 32, 16, 32
   elif n >= 128:
     n_train, n_ret, n_dir = 16, 16, 32
