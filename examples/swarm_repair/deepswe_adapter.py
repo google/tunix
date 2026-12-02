@@ -93,13 +93,18 @@ class DeepSweCollectiveEnvironment:
     action_str = _format_r2egym_call(tool, arguments)
     async with self._lock:
       res = await asyncio.to_thread(self._swe_env.step, action_str)
-    obs = str(getattr(res, "observation", res))[: self._max_obs]
+    if isinstance(res, tuple) and len(res) >= 3:
+      raw_obs, raw_done = res[0], bool(res[2])
+    else:
+      raw_obs = getattr(res, "observation", res)
+      raw_done = bool(getattr(res, "done", False))
+    obs = str(raw_obs)[: self._max_obs]
     summary = f"[{agent_id}:{tool}] {obs[:240]}"
     self._recent_events.append(summary)
     return custom_collective.ToolResult(
         observation=obs,
         reward=0.0,
-        terminal=bool(getattr(res, "done", False)),
+        terminal=raw_done,
     )
 
   async def settle(self, final_text: str) -> float:
