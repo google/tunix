@@ -754,6 +754,7 @@ class PrewarmDatasetIterator:
       unwarm_on_exhaustion: bool = False,
       scaffold: str = "r2egym",
       image_rewrite: Callable[[str], str] | None = None,
+      track_active_items: bool = False,
   ):
     if lookahead_steps <= 0:
       raise ValueError(
@@ -786,9 +787,13 @@ class PrewarmDatasetIterator:
         else initial_lookahead_steps,
     )
     self.unwarm_on_exhaustion = unwarm_on_exhaustion
+    self.track_active_items = track_active_items
     self._lifecycle_lock = threading.RLock()
     self._lock = threading.Lock()
     self._closed = False
+    self._next_item_idx = 0
+    self._in_flight_items: dict[int, dict[str, int]] = {}
+    self._in_flight_counts: dict[str, int] = {}
     self.image_rewrite = get_image_rewrite_fn(
         image_rewrite or _GLOBAL_IMAGE_REWRITE_FN
     )
@@ -918,7 +923,11 @@ class PrewarmDatasetIterator:
   def _update_image_counts(self) -> None:
     """Updates dict to maintain samples of active batches."""
     totals: collections.Counter[str] = collections.Counter()
-    totals.update(self._previous_batch_counts)
+    if self.track_active_items:
+      with self._lock:
+        totals.update(self._in_flight_counts)
+    else:
+      totals.update(self._previous_batch_counts)
     totals.update(self._current_batch_counts)
     for batch in self._lookahead:
       totals.update(batch.counts)
@@ -1004,6 +1013,41 @@ class PrewarmDatasetIterator:
         ops.append(_PoolOp("unwarm", img))
     self._run_pool_ops(ops)
 
+  def release_item(self, item_idx: int, *, reconcile: bool = False) -> bool:
+    """Marks a yielded item as finished so its warm pool may be retired.
+
+    When `track_active_items` is True, each yielded item keeps its image(s)
+    pinned in `_in_flight_items` until `release_item(item_idx)` is called.
+    By default this only updates in-memory counts under `_lock` (O(1), never
+    blocking on K8s I/O) and lets the next batch shift in `__next__` reconcile
+    with K8s; pass `reconcile=True` to update the fleet immediately.
+
+    Args:
+      item_idx: 0-based index of the item returned by `__next__`.
+      reconcile: If True, immediately reconcile warm pools with the fleet.
+
+    Returns:
+      True if `item_idx` was tracked and released, False otherwise.
+    """
+    if not self.track_active_items:
+      return False
+    with self._lock:
+      item_counts = self._in_flight_items.pop(item_idx, None)
+      if item_counts is None:
+        return False
+      for img, count in item_counts.items():
+        remaining = self._in_flight_counts.get(img, 0) - count
+        if remaining > 0:
+          self._in_flight_counts[img] = remaining
+        else:
+          self._in_flight_counts.pop(img, None)
+    if reconcile:
+      with self._lifecycle_lock:
+        if not self._closed:
+          self._update_image_counts()
+          self._interact_fleet()
+    return True
+
   def __iter__(self) -> PrewarmDatasetIterator:
     return self
 
@@ -1017,15 +1061,16 @@ class PrewarmDatasetIterator:
             self.close()
           raise StopIteration
 
-        # The previous current_batch is now in-flight/running on the cluster.
-        # Retain up to `retained_previous_batches` so their warm pools stay
-        # alive while workers connect and claim sandboxes.
-        if self._current_batch_counts:
-          self._previous_batches.append(self._current_batch_counts)
-        prev_totals: collections.Counter[str] = collections.Counter()
-        for prev_counts in self._previous_batches:
-          prev_totals.update(prev_counts)
-        self._previous_batch_counts = dict(prev_totals)
+        if not self.track_active_items:
+          # The previous current_batch is now in-flight/running on the cluster.
+          # Retain up to `retained_previous_batches` so their warm pools stay
+          # alive while workers connect and claim sandboxes.
+          if self._current_batch_counts:
+            self._previous_batches.append(self._current_batch_counts)
+          prev_totals: collections.Counter[str] = collections.Counter()
+          for prev_counts in self._previous_batches:
+            prev_totals.update(prev_counts)
+          self._previous_batch_counts = dict(prev_totals)
 
         # Shift head of _lookahead to current_batch and refill lookahead window.
         next_ready = self._lookahead.popleft()
@@ -1042,7 +1087,22 @@ class PrewarmDatasetIterator:
           self._closed = True
           raise
 
-      item, _, _ = self.current_batch.popleft()
+      item, item_counts, _ = self.current_batch.popleft()
+      idx = self._next_item_idx
+      self._next_item_idx += 1
+      if self.track_active_items:
+        with self._lock:
+          self._in_flight_items[idx] = item_counts
+          for img, count in item_counts.items():
+            self._in_flight_counts[img] = (
+                self._in_flight_counts.get(img, 0) + count
+            )
+        for img, count in item_counts.items():
+          remaining = self._current_batch_counts.get(img, 0) - count
+          if remaining > 0:
+            self._current_batch_counts[img] = remaining
+          else:
+            self._current_batch_counts.pop(img, None)
       return item
 
   def close(self) -> None:
@@ -1056,6 +1116,8 @@ class PrewarmDatasetIterator:
       finally:
         with self._lock:
           self._active_replicas.clear()
+          self._in_flight_items.clear()
+          self._in_flight_counts.clear()
         self._image_counts.clear()
         self._previous_batches.clear()
         self._previous_batch_counts.clear()
