@@ -42,7 +42,7 @@ class InprocessVllmSamplerTest(absltest.TestCase):
         logits=None,
         tokens=[np.array([10, 20, 30], dtype=np.int32)],
         padded_prompt_tokens=np.array([[1, 2]], dtype=np.int32),
-        logprobs=None,
+        logprobs=[np.array([-0.1, -0.2, -0.3], dtype=np.float32)],
     )
     self.mock_vllm_sampler.mesh = "mock_mesh"
     self.mock_vllm_lib = mock.MagicMock()
@@ -398,7 +398,10 @@ class InprocessVllmSamplerTest(absltest.TestCase):
             np.array([40, 50], dtype=np.int32),
         ],
         padded_prompt_tokens=np.array([[1, 2], [3, 4]], dtype=np.int32),
-        logprobs=None,
+        logprobs=[
+            np.array([-0.1, -0.2], dtype=np.float32),
+            np.array([-0.3, -0.4], dtype=np.float32),
+        ],
     )
     reqs = [
         base_sampler_lib.SamplingRequest(

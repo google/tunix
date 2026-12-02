@@ -664,7 +664,7 @@ class VllmSamplerTest(absltest.TestCase):
                   text="ok",
                   token_ids=[1],
                   finish_reason="stop",
-                  logprobs=None,
+                  logprobs=[{1: SimpleNamespace(logprob=-0.25)}],
               )
           ]
       )

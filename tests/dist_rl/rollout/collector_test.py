@@ -2296,13 +2296,13 @@ class RequestedLogprobsTest(absltest.TestCase):
         request=datatypes.RolloutRequest(
             prompt_id="scores",
             max_response_length=128,
-            generation_kwargs={"return_logprobs": requested},
         ),
         sampler=_ScoreSampler(),
         env_client=_TwoTurnEnv(task={"question": "q"}, max_steps=max_steps),
         agent=model_agent.ModelAgent("system"),
         tokenizer=_MockTokenizer(),
         chat_parser=_SuffixParser(),
+        config=base_rollout.RolloutConfig(return_logprobs=requested),
     )
 
   def test_requested_scores_reject_missing_misaligned_or_nonfinite(self):
