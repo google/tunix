@@ -111,18 +111,35 @@ class PrewarmSandboxesTest(absltest.TestCase):
         env_kwargs=hp.config_mapping("env_kwargs"),
         max_concurrency=1024,
         max_warmpool_replicas=8,
+        track_active_items=False,
     )
 
-  def test_prompt_items_context_rejects_drop_zero_variance_groups(self):
+  def test_prompt_items_context_enables_active_item_tracking_for_drop_zero_variance_groups(
+      self,
+  ):
     hp = resolve_config.initialize([
         "batch_size=16",
         "agentic_grpo_config.num_generations=8",
+        "agentic_grpo_config.off_policy_steps=1",
         "agentic_grpo_config.drop_zero_variance_groups=true",
     ])
-    with self.assertRaisesRegex(
-        ValueError, "does not support.*drop_zero_variance_groups=True"
-    ):
-      prewarm.prompt_items_context(hp, self.prompt_items)
+    with mock.patch.object(
+        prewarm, "prewarm_sandboxes", autospec=True
+    ) as prewarm_fn:
+      self.assertIs(
+          prewarm.prompt_items_context(hp, self.prompt_items),
+          prewarm_fn.return_value,
+      )
+    prewarm_fn.assert_called_once_with(
+        self.prompt_items,
+        batch_size=16,
+        num_generations=8,
+        max_staleness=1,
+        env_kwargs=hp.config_mapping("env_kwargs"),
+        max_concurrency=1024,
+        max_warmpool_replicas=8,
+        track_active_items=True,
+    )
 
   def test_noop_when_agent_sandbox_disabled(self):
     del os.environ["ORCHESTRATOR_ID"]
@@ -160,6 +177,7 @@ class PrewarmSandboxesTest(absltest.TestCase):
         retained_previous_batches=4,
         unwarm_on_exhaustion=False,
         scaffold="openhands",
+        track_active_items=False,
     )
     self.assertEqual(self.cleanup_calls, ["close", "teardown"])
 

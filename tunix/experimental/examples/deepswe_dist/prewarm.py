@@ -25,7 +25,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
 import contextlib
-import itertools
 import math
 import os
 import typing
@@ -42,6 +41,27 @@ create_dataset = deepswe.create_dataset
 _MAX_CONCURRENCY = 1024
 
 
+class _NonClosingPrewarmIterator:
+  """Delegates iteration and `release_item` without exposing `close()`."""
+
+  def __init__(self, inner: sandbox_utils.PrewarmDatasetIterator):
+    self._inner = inner
+    self._it: Iterator[object] | None = None
+
+  def __iter__(self) -> _NonClosingPrewarmIterator:
+    if self._it is None:
+      self._it = iter(self._inner)
+    return self
+
+  def __next__(self) -> dict[str, object]:
+    if self._it is None:
+      self._it = iter(self._inner)
+    return typing.cast(dict[str, object], next(self._it))
+
+  def release_item(self, item_idx: int, *, reconcile: bool = False) -> bool:
+    return self._inner.release_item(item_idx, reconcile=reconcile)
+
+
 @contextlib.contextmanager
 def prewarm_sandboxes(
     prompt_items: grain.MapDataset[dict[str, object]],
@@ -52,6 +72,7 @@ def prewarm_sandboxes(
     env_kwargs: Mapping[str, object],
     max_concurrency: int,
     max_warmpool_replicas: int,
+    track_active_items: bool = False,
 ) -> Iterator[Iterable[dict[str, object]]]:
   """Warms job-scoped `SandboxFleet` pools ahead of dispatch when enabled."""
   if isinstance(batch_size, bool) or batch_size <= 0:
@@ -114,11 +135,10 @@ def prewarm_sandboxes(
             retained_previous_batches=retained_previous_batches,
             unwarm_on_exhaustion=False,
             scaffold=scaffold,
+            track_active_items=track_active_items,
         )
     ) as prewarm:
-      yield typing.cast(
-          Iterable[dict[str, object]], itertools.islice(prewarm, None)
-      )
+      yield _NonClosingPrewarmIterator(prewarm)
   finally:
     sandbox_utils.teardown_global_fleet()
 
@@ -129,14 +149,6 @@ def prompt_items_context(
 ) -> contextlib.AbstractContextManager[Iterable[dict[str, object]]]:
   """`orchestrator.PromptItemsContext` that prewarms one pool per generation."""
   grpo = hp.config_mapping("agentic_grpo_config")
-  if grpo["drop_zero_variance_groups"]:
-    raise ValueError(
-        "experimental.examples.deepswe_dist.prewarm does not support"
-        " agentic_grpo_config.drop_zero_variance_groups=True: tied-group"
-        " replacements advance PrewarmDatasetIterator past its fixed"
-        " max_staleness retention window while straggler sandboxes are still"
-        " active."
-    )
   num_generations = int(grpo["num_generations"])
   return prewarm_sandboxes(
       prompt_items,
@@ -146,4 +158,5 @@ def prompt_items_context(
       env_kwargs=hp.config_mapping("env_kwargs"),
       max_concurrency=_MAX_CONCURRENCY,
       max_warmpool_replicas=num_generations,
+      track_active_items=bool(grpo["drop_zero_variance_groups"]),
   )
