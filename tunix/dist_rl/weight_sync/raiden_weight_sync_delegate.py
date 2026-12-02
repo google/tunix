@@ -168,6 +168,9 @@ class DestinationWeightSynchronizer(Protocol):
   def checksums(self) -> Mapping[str, float | int]:
     ...
 
+  def close(self) -> None:
+    ...
+
 
 async def _to_thread_uninterruptible(
     fn: Callable[..., Any], /, *args: Any, **kwargs: Any
@@ -204,9 +207,22 @@ class RaidenWeightSyncDelegate:
 
   Caveat: the transport binds the live transformer state directly, so
   weight_sync writes into the serving copy rather than a shadow buffer.
-  Serving is protected by the manager's closed-admission window, but an
-  abort after a partial weight_sync cannot restore the previous weights.
+  Serving is protected by the manager's closed-admission window, and this
+  delegate tracks the live-HBM mutation window from weight_sync()'s install
+  until post_weight_sync() commits: a failed h2d() or an abort after
+  weight_sync() latches serving_corrupted=True and rejects subsequent phases.
+  Known gap: with auto_h2d=True, chunks may land in the bound live state during
+  handler.transfer(), and the delegate has no transfer-started signal, so an
+  abort during transfer (before weight_sync) is not latched.
   """
+
+  @property
+  def serving_corrupted(self) -> bool:
+    return self._serving_corrupted
+
+  @property
+  def has_uncommitted_mutation(self) -> bool:
+    return self._uncommitted_mutation
 
   def __init__(
       self,
@@ -226,6 +242,7 @@ class RaidenWeightSyncDelegate:
 
     # TODO(tunix-dev): Collapse `_synchronizers` to a single synchronizer once
     # multi-sampler-per-worker is ruled out.
+    self._h2d_mutates_in_place = synchronizer is None
     if synchronizer is None:
       synchronizer = raiden_synchronizer.RaidenSynchronizer(
           job_name=server_id,
@@ -239,6 +256,12 @@ class RaidenWeightSyncDelegate:
     self._kv_cache_freed = False
     self._sync_lock = asyncio.Lock()
     self._tracker = weight_sync_coordinator.WorkerRoundTracker()
+    self._uncommitted_mutation: bool = False
+    self._serving_corrupted: bool = False
+
+  def close(self) -> None:
+    for sync in self._synchronizers:
+      sync.close()
 
   def is_bounded(
       self,
@@ -283,6 +306,11 @@ class RaidenWeightSyncDelegate:
     """Pre-sync phase hook executed before weight transfer begins."""
     del kwargs
     async with self._sync_lock:
+      if self._serving_corrupted:
+        raise RuntimeError(
+            "Serving weights are corrupted from a previous failed or aborted"
+            " Raiden H2D; cannot admit new round."
+        )
       if self._has_round(sync_request):
         if not self._tracker.admit(sync_request, "prepared"):
           return True
@@ -312,6 +340,11 @@ class RaidenWeightSyncDelegate:
     """Executes weight installation on device from host staging buffer."""
     del kwargs
     async with self._sync_lock:
+      if self._serving_corrupted:
+        raise RuntimeError(
+            "Serving weights are corrupted from a previous failed or aborted"
+            " Raiden H2D; cannot admit weight_sync."
+        )
       if self._has_round(sync_request):
         if not self._tracker.admit(sync_request, "h2d_done"):
           return (
@@ -323,19 +356,28 @@ class RaidenWeightSyncDelegate:
       if not self.is_bounded():
         raise RuntimeError("bind_weight_sync must run before weight_sync")
       uuid = None if self._auto_h2d else round_uuid(sync_request)
-      for sync in self._synchronizers:
-        # With auto_h2d=True, chunks install as they arrive and h2d() awaits
-        # installation; with auto_h2d=False, transfer staged weights in host
-        # DRAM and h2d(uuid=...) waits for that round's transfer before copying
-        # to HBM.
-        if uuid is None:
-          await _to_thread_uninterruptible(sync.h2d, sync_request=sync_request)
-        else:
-          await _to_thread_uninterruptible(
-              sync.h2d, sync_request=sync_request, uuid=uuid
-          )
-        if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
-          logging.info("destination checksums: %s", sync.checksums())
+      if self._h2d_mutates_in_place:
+        self._uncommitted_mutation = True
+      try:
+        for sync in self._synchronizers:
+          # With auto_h2d=True, chunks install as they arrive and h2d() awaits
+          # installation; with auto_h2d=False, transfer staged weights in host
+          # DRAM and h2d(uuid=...) waits for that round's transfer before
+          # copying to HBM.
+          if uuid is None:
+            await _to_thread_uninterruptible(
+                sync.h2d, sync_request=sync_request
+            )
+          else:
+            await _to_thread_uninterruptible(
+                sync.h2d, sync_request=sync_request, uuid=uuid
+            )
+          if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
+            logging.info("destination checksums: %s", sync.checksums())
+      except Exception:
+        if self._h2d_mutates_in_place:
+          self._serving_corrupted = True
+        raise
       self._pending_version = sync_request.policy_version
 
       if self._has_round(sync_request):
@@ -349,6 +391,11 @@ class RaidenWeightSyncDelegate:
     """Post-sync phase hook executed after weight installation completes."""
     del kwargs
     async with self._sync_lock:
+      if self._serving_corrupted:
+        raise RuntimeError(
+            "Serving weights are corrupted from a previous failed or aborted"
+            " Raiden H2D; cannot commit round."
+        )
       if self._has_round(sync_request):
         if not self._tracker.admit(sync_request, "committed"):
           return True
@@ -360,8 +407,15 @@ class RaidenWeightSyncDelegate:
       if self._sampler is None:
         raise RuntimeError("Sampler is not available for weight sync")
 
-      for sync in self._synchronizers:
-        await _to_thread_uninterruptible(sync.apply_to_sampler, self._sampler)
+      if not self._h2d_mutates_in_place:
+        self._uncommitted_mutation = True
+      try:
+        for sync in self._synchronizers:
+          await _to_thread_uninterruptible(sync.apply_to_sampler, self._sampler)
+      except Exception:
+        if not self._h2d_mutates_in_place:
+          self._serving_corrupted = True
+        raise
       if self._kv_cache_freed:
         self._sampler.reinitialize_cache()
         self._kv_cache_freed = False
@@ -369,6 +423,7 @@ class RaidenWeightSyncDelegate:
         self._sampler.refresh_state_leaves()
       self._version = sync_request.policy_version
       self._pending_version = None
+      self._uncommitted_mutation = False
 
       if self._has_round(sync_request):
         self._tracker.complete(sync_request, "committed")
@@ -381,9 +436,20 @@ class RaidenWeightSyncDelegate:
     """Safely handles abort of weight sync round."""
     del kwargs
     async with self._sync_lock:
+      if self._serving_corrupted:
+        raise RuntimeError(
+            "Cannot abort weight sync after partial Raiden H2D failure; serving"
+            " weights are corrupted."
+        )
       if self._has_round(sync_request):
         if not self._tracker.admit(sync_request, "aborted"):
           return False
+      if self._uncommitted_mutation:
+        self._serving_corrupted = True
+        raise RuntimeError(
+            "Cannot roll back uncommitted weight update when aborting round;"
+            " serving weights may be partially overwritten."
+        )
       for sync in self._synchronizers:
         sync.abort(sync_request)
       self._pending_version = None

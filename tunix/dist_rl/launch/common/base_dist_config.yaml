@@ -179,12 +179,12 @@ vllm_config:
   hbm_utilization: null
   tpu_backend_type: "jax"
   # Start the rollout from random weights instead of loading the checkpoint.
-  # Null means true when `weight_sync_config.mode` is "raiden" or "fs", whose
-  # bootstrap sync loads the trainer's weights before step 0; otherwise a
-  # non-MaxText rollout loads the checkpoint. An explicit true requires
-  # "raiden" or "fs"; only `rollout_engine: inprocess_vllm` reads it. A MaxText
-  # rollout (`rollout_model_config.model_source: maxtext`) never loads the
-  # checkpoint, so it always needs "raiden".
+  # Null means true when `weight_sync_config.mode` is "raiden", "fs", or
+  # "basic", whose bootstrap sync loads the trainer's weights before step 0;
+  # otherwise a non-MaxText rollout loads the checkpoint. An explicit true
+  # requires "raiden", "fs", or "basic"; only `rollout_engine: inprocess_vllm`
+  # reads it. A MaxText rollout (`rollout_model_config.model_source: maxtext`)
+  # never loads the checkpoint, so it always needs "raiden".
   init_with_random_weights: null
   enable_prefix_caching: false
   async_scheduling: false
@@ -337,8 +337,10 @@ dist_training_config:
 
 weight_sync_config:
   # Weight synchronization transport mode ("none", "in_memory", "raiden", "fs",
-  # or "nccl"). "fs" stages checkpoint weights through a shared `staging_dir`
-  # (gs:// or filesystem path) and needs `rollout_engine: inprocess_vllm`.
+  # "basic", or "nccl"). "fs" stages checkpoint weights through a shared
+  # `staging_dir` (gs:// or filesystem path) and needs
+  # `rollout_engine: inprocess_vllm`. "basic" stages whole canonical HF tensors
+  # in host RAM and streams them over TCP.
   mode: "none"
   use_weight_converter: true
   prefuse_moe_weights: true

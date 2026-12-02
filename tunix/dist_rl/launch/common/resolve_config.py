@@ -1681,6 +1681,13 @@ def _validate_dist_invariants(
         f"{common_datatypes.WeightSyncMode.RAIDEN.value!r}, got"
         f" {ws['mode']!r}."
     )
+  if ws["mode"] == common_datatypes.WeightSyncMode.BASIC.value:
+    rollout_engine = hp.config["rollout_engine"]
+    if rollout_engine != "inprocess_vllm":
+      raise ValueError(
+          "weight_sync_config.mode='basic' requires"
+          f" rollout_engine='inprocess_vllm', got {rollout_engine!r}."
+      )
   _validate_maxtext_pairing(hp, cluster_targets)
   _validate_maxtext_model_names(hp)
   _validate_maxtext_extra_config(hp)
@@ -1810,7 +1817,7 @@ def rollout_init_with_random_weights(hp: cli_config.HyperParameters) -> bool:
 
   Returns:
     `vllm_config.init_with_random_weights`, or, when it is null, whether
-    `weight_sync_config.mode` is "raiden" or "fs".
+    `weight_sync_config.mode` is `"raiden"`, `"fs"`, or `"basic"`.
 
   Raises:
     TypeError: If `vllm_config.init_with_random_weights` is not a bool or null.
@@ -1821,6 +1828,7 @@ def rollout_init_with_random_weights(hp: cli_config.HyperParameters) -> bool:
     return mode in (
         common_datatypes.WeightSyncMode.RAIDEN.value,
         common_datatypes.WeightSyncMode.FS.value,
+        common_datatypes.WeightSyncMode.BASIC.value,
     )
   if not isinstance(value, bool):
     raise TypeError(
@@ -1935,10 +1943,10 @@ def _validate_fs_weight_sync(hp: cli_config.HyperParameters) -> None:
 def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
   """Rejects a vLLM rollout that would never get real weights.
 
-  Without Raiden or FS weight sync, the rollout keeps the weights it starts from
-  for the whole run. vLLM's `MaxTextForCausalLM` always starts from random
-  weights: it loads weights only from `maxtext_config.load_parameters_path`,
-  which the rollout does not set
+  Without Raiden, FS, or basic weight sync, the rollout keeps the weights it
+  starts from for the whole run. vLLM's `MaxTextForCausalLM` always starts
+  from random weights: it loads weights only from
+  `maxtext_config.load_parameters_path`, which the rollout does not set
   (`maxtext_utils.build_vllm_maxtext_additional_config`).
 
   Args:
@@ -1946,11 +1954,11 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
 
   Raises:
     TypeError: If `vllm_config.init_with_random_weights` is not a bool or null.
-    ValueError: If `weight_sync_config.mode` is not "raiden" and a vLLM
-      `rollout_engine` serves `rollout_model_config.model_source: maxtext`, or
-      if `weight_sync_config.mode` is not "raiden"/"fs" and
-      `rollout_engine` is "inprocess_vllm" with
-      `vllm_config.init_with_random_weights` true.
+    ValueError: If a vLLM `rollout_engine` serves
+      `rollout_model_config.model_source: maxtext` without `raiden`, or if
+      `rollout_engine` is `"inprocess_vllm"` with
+      `vllm_config.init_with_random_weights` true and `weight_sync_config.mode`
+      is not one of `"raiden"`, `"fs"`, or `"basic"`.
   """
   random_init = rollout_init_with_random_weights(hp)
   mode = hp.config_mapping("weight_sync_config")["mode"]
@@ -1969,7 +1977,10 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
         " Use weight_sync_config.mode=raiden with a MaxText trainer"
         " (model_config.model_source=maxtext sets both roles)."
     )
-  if mode == common_datatypes.WeightSyncMode.FS.value:
+  if mode in (
+      common_datatypes.WeightSyncMode.FS.value,
+      common_datatypes.WeightSyncMode.BASIC.value,
+  ):
     return
   if random_init and rollout_engine == "inprocess_vllm":
     raise ValueError(
@@ -1978,7 +1989,8 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
         " never loads the trainer's weights into it, so the rollout would"
         " sample from random weights for the whole run. Set"
         " vllm_config.init_with_random_weights to false or null to load the"
-        " checkpoint, or use weight_sync_config.mode='raiden' or 'fs'."
+        " checkpoint, or use weight_sync_config.mode='raiden', 'fs', or"
+        " 'basic'."
     )
 
 

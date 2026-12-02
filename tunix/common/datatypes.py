@@ -239,6 +239,10 @@ class WeightSyncMode(str, enum.Enum):
       (gs:// or filesystem path).
     NCCL: GPU collective / NCCL broadcast weight transfer (schema value accepted
       by config resolution; coordinator handler not yet wired).
+    BASIC: Multi-process basic weight transfer staging canonical HuggingFace
+      weights in host RAM and streaming over TCP (wired in
+      `WeightSyncCoordinator` via `BasicWeightSyncHandler`); built for
+      simplicity and generality across framework pairs, not peak performance.
   """
 
   NONE = "none"
@@ -247,6 +251,7 @@ class WeightSyncMode(str, enum.Enum):
   IN_MEMORY = "in_memory"
   FS = "fs"
   NCCL = "nccl"
+  BASIC = "basic"
 
 
 DEFAULT_WEIGHT_SYNC_MODE = WeightSyncMode.NONE
