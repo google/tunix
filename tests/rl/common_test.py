@@ -1348,6 +1348,36 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
         places=5,
     )
 
+  def test_seq_logprob_error_threshold_tolerates_single_token_outlier(self):
+    # Seq 0: 99 exact-match tokens + 1 single outlier with |diff| = 11.0.
+    # Geometric mean exp(11 / 100) = 1.116 <= 2.0 (kept), whereas arithmetic
+    # mean (exp(11) + 99) / 100 = 599.7 would wrongly drop the whole sequence.
+    # Seq 1: uniform |diff| = 0.8 across all 100 tokens -> exp(0.8) = 2.226 > 2.0
+    # (still masked out).
+    rollout = jnp.full((2, 100), -1.0, dtype=jnp.float32)
+    trainer = jnp.full((2, 100), -1.0, dtype=jnp.float32)
+    trainer = trainer.at[0, 0].set(-12.0)
+    trainer = trainer.at[1, :].set(-1.8)
+    mask = jnp.ones((2, 100), dtype=jnp.int32)
+    metrics, _, filtered_mask = common.sampler_trainer_agreement(
+        rollout,
+        trainer,
+        mask,
+        seq_logprob_error_threshold=2.0,
+    )
+    self.assertIsNotNone(filtered_mask)
+    np.testing.assert_array_equal(np.asarray(filtered_mask)[0], np.ones(100))
+    np.testing.assert_array_equal(np.asarray(filtered_mask)[1], np.zeros(100))
+    self.assertAlmostEqual(
+        float(
+            common._metric_scalar(
+                metrics["sampler_trainer/seq_error_masked_frac"][0]
+            )
+        ),
+        0.5,
+        places=5,
+    )
+
   def test_low_variance_identical_logps_preserve_unit_pearson(self):
     # Converged policies often emit high-confidence tokens in [0.998, 1.000]
     # where sigma_p ~ 5e-4 (sigma_p^4 ~ 6e-14 < 1e-12). Pearson correlation must
