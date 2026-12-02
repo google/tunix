@@ -271,8 +271,24 @@ def _vllm_engine_kwargs(
   return dict(engine_kwargs)
 
 
+def _is_torch_tpu_vllm_rollout(hp: resolve_config.DistHyperParameters) -> bool:
+  """Returns whether the rollout uses out-of-process vllm-torchtpu (`torch:tpu`)."""
+  return (
+      hp.cluster_targets.rollout == execution_target.TORCH_TPU
+      and str(hp.config["rollout_engine"]) == "vllm"
+  )
+
+
 def _validate_vllm_model_config(hp: resolve_config.DistHyperParameters) -> None:
   """Validates model-family vLLM rollout constraints for `hp`."""
+  if (
+      _is_torch_tpu_vllm_rollout(hp)
+      and hp.config_mapping("actor_model_config")["model_source"] == "maxtext"
+  ):
+    # MaxText actor -> `vllm-torchtpu` rollout converts weights on the trainer
+    # side (enforced by `resolve_config._validate_maxtext_pairing`), bypassing
+    # Tunix-trainer `MappingConfig` weight sync.
+    return
   vllm_model_config.validate_vllm_rollout_config(
       _rollout_model_family_name(hp),
       sampler_type=str(hp.config["rollout_engine"]),

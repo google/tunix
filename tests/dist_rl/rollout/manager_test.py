@@ -280,16 +280,30 @@ class RegisteredEnvMetadataTest(unittest.IsolatedAsyncioTestCase):
         },
     )
 
-    with mock.patch.object(
-        manager_lib.collector_lib,
-        "TrajectoryCollectorEngine",
-        _FailingCollector,
+    with (
+        mock.patch.object(
+            manager_lib.collector_lib,
+            "TrajectoryCollectorEngine",
+            _FailingCollector,
+        ),
+        self.assertLogs(level="ERROR") as logs,
     ):
       err = await manager.generate(request)
 
     self.assertNotIn("env_config", err.metadata)
     self.assertEqual(err.metadata["question"], "Q0")
     self.assertIn("env_config", request.metadata)
+    exc_entries = [
+        (r, o)
+        for r, o in zip(logs.records, logs.output)
+        if r.exc_info is not None
+    ]
+    self.assertEqual(len(exc_entries), 1)
+    exc_record, exc_output = exc_entries[0]
+    self.assertIsInstance(exc_record.exc_info[1], RuntimeError)
+    self.assertIn("prompt_err", exc_record.getMessage())
+    self.assertIn(err.trajectory_id, exc_record.getMessage())
+    self.assertIn("sandbox boom", exc_output)
 
 
 class AdmissionGateTest(unittest.IsolatedAsyncioTestCase):

@@ -1605,5 +1605,109 @@ class ChatParserReasoningEffortTest(absltest.TestCase):
       )
 
 
+class TorchTpuVllmRolloutTest(absltest.TestCase):
+  """Tests MaxText `jax:tpu` trainer + `torch:tpu` vLLM rollout validation."""
+
+  def _torch_tpu_argv(
+      self, model_name: str, model_id: str, *extra: str
+  ) -> list[str]:
+    return [
+        "execution_targets.trainer=jax:tpu",
+        "execution_targets.rollout=torch:tpu",
+        "execution_targets.placement=disaggregated",
+        f"model_config.model_name={model_name}",
+        f"model_config.model_id={model_id}",
+        "model_config.model_source=huggingface",
+        "rollout_engine=vllm",
+        "rollout_model_config.model_source=huggingface",
+        "rollout_model_config.mesh.shape=(1,2)",
+        "weight_sync_config.mode=raiden",
+        *extra,
+    ]
+
+  def test_maxtext_actor_with_torch_tpu_vllm_rollout_allowed(self):
+    tokenizer = mock.MagicMock(bos_token="", eos_token="<|im_end|>")
+    for model_name, model_id, maxtext_name in (
+        ("Qwen3.5-35B-A3B", "Qwen/Qwen3.5-35B-A3B", "qwen3.5-35b-a3b"),
+        (
+            "Qwen3.8-2.4T-A95B",
+            "Qwen/Qwen3.8-2.4T-A95B-FP8",
+            "qwen3.8-2.4t-a95b",
+        ),
+    ):
+      with self.subTest(model_name=model_name):
+        hp = resolve_config.initialize(
+            self._torch_tpu_argv(
+                model_name,
+                model_id,
+                "actor_model_config.model_source=maxtext",
+                "actor_model_config.model_path=gs://bucket/ckpt",
+                f"actor_model_config.kwargs.maxtext_model_name={maxtext_name}",
+                "weight_sync_config.use_weight_converter=true",
+            )
+        )
+        self.assertTrue(rollout._is_torch_tpu_vllm_rollout(hp))
+        rollout._validate_rollout_config(hp)
+        cfg = rollout._rollout_config(hp, tokenizer, sampler_type="vllm")
+        sampler = rollout._create_vllm_sampler(hp, "rollout-0", tokenizer, cfg)
+        self.assertIsInstance(sampler, vllm_sampler.VllmSampler)
+        self.assertTrue(sampler.enable_raiden)
+
+  def test_non_maxtext_actor_with_torch_tpu_vllm_rollout_still_rejected(self):
+    for model_name, model_id, exc_type, pattern in (
+        (
+            "Qwen3.5-0.8B",
+            "Qwen/Qwen3.5-0.8B",
+            ValueError,
+            "Out-of-process vLLM rollout.*not supported",
+        ),
+        (
+            "Qwen3.8-2.4T-A95B",
+            "Qwen/Qwen3.8-2.4T-A95B-FP8",
+            NotImplementedError,
+            "Qwen3.8 vLLM rollout weight sync without MaxText",
+        ),
+    ):
+      with self.subTest(model_name=model_name):
+        hp = resolve_config.initialize(
+            self._torch_tpu_argv(model_name, model_id)
+        )
+        self.assertTrue(rollout._is_torch_tpu_vllm_rollout(hp))
+        with self.assertRaisesRegex(exc_type, pattern):
+          rollout._validate_rollout_config(hp)
+
+  def test_jax_tpu_vllm_rollout_still_rejects_non_maxtext_qwen38(self):
+    hp = resolve_config.initialize(
+        self._torch_tpu_argv(
+            "Qwen3.8-2.4T-A95B",
+            "Qwen/Qwen3.8-2.4T-A95B-FP8",
+            "execution_targets.rollout=jax:tpu",
+        )
+    )
+    self.assertFalse(rollout._is_torch_tpu_vllm_rollout(hp))
+    with self.assertRaisesRegex(
+        NotImplementedError, "Qwen3.8 vLLM rollout weight sync without MaxText"
+    ):
+      rollout._validate_rollout_config(hp)
+
+  def test_torch_tpu_inprocess_vllm_with_maxtext_actor_still_rejected(self):
+    hp = resolve_config.initialize(
+        self._torch_tpu_argv(
+            "Qwen3.8-2.4T-A95B",
+            "Qwen/Qwen3.8-2.4T-A95B-FP8",
+            "rollout_engine=inprocess_vllm",
+            "actor_model_config.model_source=maxtext",
+            "actor_model_config.model_path=gs://bucket/ckpt",
+            "actor_model_config.kwargs.maxtext_model_name=qwen3.8-2.4t-a95b",
+            "weight_sync_config.use_weight_converter=true",
+        )
+    )
+    self.assertFalse(rollout._is_torch_tpu_vllm_rollout(hp))
+    with self.assertRaisesRegex(
+        NotImplementedError, "Qwen3.8 vLLM rollout weight sync without MaxText"
+    ):
+      rollout._validate_rollout_config(hp)
+
+
 if __name__ == "__main__":
   absltest.main()

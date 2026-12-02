@@ -831,6 +831,24 @@ class RaidenHandlerTest(absltest.TestCase):
         options.skip_tiling, {0: False, 1: False, 2: False, 3: False}
     )
 
+  def test_make_host_staged_transfer_options_defaults_to_4096_layers(self):
+    options = raiden_handler.make_host_staged_transfer_options()
+    self.assertEqual(options.skip_tiling, dict.fromkeys(range(4096), False))
+
+  def test_make_host_staged_transfer_options_rejects_invalid_max_layers(self):
+    for bad_max_layers, exc_type, pattern in (
+        (0, ValueError, "max_layers must be a positive int"),
+        (-1, ValueError, "max_layers must be a positive int"),
+        (False, TypeError, "max_layers must be an int"),
+        (True, TypeError, "max_layers must be an int"),
+        ("4096", TypeError, "max_layers must be an int"),
+    ):
+      with self.subTest(max_layers=bad_max_layers):
+        with self.assertRaisesRegex(exc_type, pattern):
+          raiden_handler.make_host_staged_transfer_options(
+              max_layers=bad_max_layers  # type: ignore[arg-type]
+          )
+
   def test_incomplete_status_is_outcome_unknown(self):
     self._register_both()
     self.controller.get_transfer_status.return_value = (

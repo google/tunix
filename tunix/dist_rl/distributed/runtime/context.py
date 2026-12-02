@@ -34,7 +34,9 @@ _TARGET_ENV_DEFAULTS: dict[
         ("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.85"),
     ),
     execution_target.TORCH_TPU: (
-        ("JAX_PLATFORMS", "cpu"),
+        # Do not force `JAX_PLATFORMS=cpu`: `vllm-torchtpu` traces Pallas TPU
+        # kernels via `pltpu.get_tpu_info()`, which fails when JAX is forced to
+        # CPU (`initialize_runtime(TORCH_TPU)` already skips JAX runtime init).
         ("PJRT_DEVICE", "TPU"),
     ),
 }

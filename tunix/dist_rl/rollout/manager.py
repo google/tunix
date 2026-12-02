@@ -385,6 +385,13 @@ class RolloutManager:
     except Exception as e:  # pylint: disable=broad-exception-caught
       if reservation is not None:
         reservation.cancel()
+      logging.exception(
+          "[RolloutManager] Episode failed for traj_id=%s prompt_id=%s"
+          " group_index=%s",
+          collector.traj_id,
+          request.prompt_id,
+          request.group_index,
+      )
       error_metadata = dict(request.metadata or {})
       error_metadata.pop("env_config", None)
       error_metadata["prompt_id"] = request.prompt_id

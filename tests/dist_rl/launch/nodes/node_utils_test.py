@@ -265,7 +265,6 @@ class ApplyLibraryEnvTest(absltest.TestCase):
         {
             "VERIFY_WEIGHTS": "false",
             "TPU_RAIDEN_DATA_NICS": "eth0",
-            "JAX_PLATFORMS": "cpu",
             "PJRT_DEVICE": "TPU",
         },
     )

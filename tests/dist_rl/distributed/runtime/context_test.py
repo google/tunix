@@ -121,14 +121,14 @@ class ContextTest(parameterized.TestCase):
       proc_ctx.prepare_env(execution_target.JAX_GPU)
       self.assertEqual(dict(os.environ), preset)
 
-  def test_prepare_env_torch_tpu_gates_jax_to_cpu_and_sets_pjrt_device(self):
+  def test_prepare_env_torch_tpu_sets_pjrt_device_without_forcing_jax_cpu(self):
     proc_ctx = context.ProcessContext()
     with mock.patch.dict(os.environ, {}, clear=True):
       proc_ctx.prepare_env(execution_target.TORCH_TPU)
-      self.assertEqual(os.environ["JAX_PLATFORMS"], "cpu")
+      self.assertNotIn("JAX_PLATFORMS", os.environ)
       self.assertEqual(os.environ["PJRT_DEVICE"], "TPU")
 
-    preset = {"JAX_PLATFORMS": "cpu", "PJRT_DEVICE": "TPU_V2"}
+    preset = {"JAX_PLATFORMS": "", "PJRT_DEVICE": "TPU_V2"}
     with mock.patch.dict(os.environ, preset, clear=True):
       proc_ctx.prepare_env(execution_target.TORCH_TPU)
       self.assertEqual(dict(os.environ), preset)

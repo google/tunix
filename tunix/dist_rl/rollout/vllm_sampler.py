@@ -693,16 +693,43 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   async def _call_worker_method(
       self, method_name: str, *args: Any, **kwargs: Any
   ) -> list[Any]:
-    """Dispatches a method call across TPU workers via collective_rpc.
+    """Dispatches a method call across all TPU workers via collective_rpc.
 
-    `AsyncLLMEngine` (an alias of `vllm.v1.engine.async_llm.AsyncLLM`)
-    always exposes an async `collective_rpc`.
+    For live `self._data_parallel_size <= 1` (synced from `engine.vllm_config`
+    in `start()`, so single-process `tpu-inference` SPMD DP stays on the single
+    engine core path), `AsyncLLMEngine.collective_rpc` queries the engine core
+    directly. For `self._data_parallel_size > 1`, vLLM's
+    `DPLBAsyncMPClient.call_utility_async` broadcasts to every DP engine core
+    but returns only rank 0's result, so we call
+    `engine_core.call_utility_all_async("collective_rpc", ...)` directly and
+    flatten per-DP-engine worker results in DP rank order.
+
+    Returns:
+      Flattened list of per-worker RPC results in DP rank order.
+
+    Raises:
+      RuntimeError: If `data_parallel_size > 1` and the returned engine count
+        does not match `self._data_parallel_size`.
     """
     if self._engine is None:
       return []
-    return await self._engine.collective_rpc(
-        method_name, args=args, kwargs=kwargs
+    if self._data_parallel_size <= 1:
+      return await self._engine.collective_rpc(
+          method_name, args=args, kwargs=kwargs
+      )
+    per_engine = await self._engine.engine_core.call_utility_all_async(
+        "collective_rpc", method_name, None, args, kwargs
     )
+    if len(per_engine) != self._data_parallel_size:
+      raise RuntimeError(
+          f"VllmSampler [{self.server_id}] expected"
+          f" {self._data_parallel_size} DP engine results for"
+          f" collective_rpc({method_name!r}), got {len(per_engine)}."
+      )
+    results: list[Any] = []
+    for engine_results in per_engine:
+      results.extend(engine_results)
+    return results
 
   async def get_weights_state(self) -> list[Any]:
     """Returns the PyTree of weights or state from active TPU workers."""
@@ -813,6 +840,13 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         )
         for m in meta or []
     ]
+    if len({m.unit for m in parsed}) != len(parsed):
+      counts = collections.Counter(m.unit for m in parsed)
+      duplicates = [unit for unit, count in counts.items() if count > 1]
+      raise RuntimeError(
+          f"VllmSampler [{self.server_id}] reported duplicate Raiden work unit"
+          f" IDs across workers: {duplicates}."
+      )
     auto_h2d_values = {m.auto_h2d for m in parsed}
     if len(auto_h2d_values) > 1:
       raise RuntimeError(
