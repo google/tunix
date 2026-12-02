@@ -386,13 +386,21 @@ def run(
 
     async def collect(version, step):
       nonlocal last_saved
+      if step and program.history:
+        print(
+            f"[repair-step-{step:03d}] {json.dumps(program.history[-1])}",
+            flush=True,
+        )
       if (
           step
           and step % cfg["val_every_steps"] == 0
           and not any(v["step"] == step for v in validations)
       ):
-        validations.append(
-            {"step": step, "metrics": await evaluate(evaluator, version)}
+        val_metrics = await evaluate(evaluator, version)
+        validations.append({"step": step, "metrics": val_metrics})
+        print(
+            f"[repair-val-{step:03d}] {json.dumps(val_metrics)}",
+            flush=True,
         )
       if step and step % cfg["checkpoint_every_steps"] == 0:
         commit()
