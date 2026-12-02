@@ -38,6 +38,7 @@ from tunix.dist_rl.train import peft_trainer_v2
 from tunix.dist_rl.worker import trainer_worker
 from tunix.rl import algorithm_config
 from tunix.rl import cispo  # pylint: disable=unused-import; registers the native loss
+from tunix.utils import sharding_utils
 
 ROOT = Path(__file__).parent
 
@@ -312,6 +313,13 @@ def run(
 
     pathwaysutils.initialize()
   mesh, _ = shared_train.build_meshes(cfg, backend=backend)
+  if backend != "cpu":
+    jax.block_until_ready(
+        sharding_utils.place_array_on_target(
+            np.zeros((), dtype=np.float32),
+            jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
+        )
+    )
   with mesh:
     actor, ds, es, encode, eval_encode, pad, eos, sync = backends(
         backend, cfg, mesh, model_path

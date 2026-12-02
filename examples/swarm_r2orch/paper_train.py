@@ -188,6 +188,74 @@ def _validate_r2orch_option5_ownership(
   return dir_fidelity
 
 
+def _build_worker_and_director_samplers(
+    *,
+    hub: paper_trainer.SharedTunixLearnerHub,
+    model_path: Path,
+    hf_tok: Any,
+    eos_ids: list[int],
+    part: TpuSlicePartition,
+    max_model_len: int,
+    hbm_utilization: float,
+    director_fidelity: swarm_contracts.ServingFidelity,
+    worker_backend: str,
+    unlink_staged_safetensors: bool,
+) -> tuple[Any, Any]:
+  need_vllm_base = (
+      worker_backend == "vllm"
+      or director_fidelity.mode != swarm_contracts.ServingFidelityMode.FP32_NATIVE
+  )
+  base_bf16 = hub.merged_state_for_vllm("solver") if need_vllm_base else None
+  if worker_backend == "fp32_native":
+    worker_sampler: Any = paper_fp32_director.BatchingFp32DirectorSampler(
+        hub.base_state,
+        hf_tok,
+        list(part.worker_mesh.devices.flat),
+        eos_ids,
+        cache_size=max_model_len,
+        name="fp32-worker",
+    )
+  else:
+    worker_sampler = paper_serving.build_qwen3p5_vllm_sampler(
+        model_path,
+        hf_tok,
+        mesh=part.worker_mesh,
+        max_model_len=max_model_len,
+        hbm_utilization=hbm_utilization,
+        free_kv_cache_during_weight_sync=False,
+        return_logprobs=False,
+        eos_tokens=eos_ids,
+    )
+    worker_sampler.update_params(base_bf16)
+  if unlink_staged_safetensors:
+    for sf in model_path.glob("*.safetensors"):
+      sf.unlink(missing_ok=True)
+    print("[tpu-boot] freed staged Qwen3.5-9B safetensors from tmpfs", flush=True)
+  if director_fidelity.mode == swarm_contracts.ServingFidelityMode.FP32_NATIVE:
+    del base_bf16
+    gc.collect()
+    director_sampler: Any = paper_fp32_director.BatchingFp32DirectorSampler(
+        hub.base_state,
+        hf_tok,
+        list(part.director_mesh.devices.flat),
+        eos_ids,
+        cache_size=max_model_len,
+        name="fp32-director",
+    )
+  else:
+    director_sampler = paper_serving.build_qwen3p5_vllm_sampler(
+        model_path,
+        hf_tok,
+        mesh=part.director_mesh,
+        max_model_len=max_model_len,
+        hbm_utilization=hbm_utilization,
+        free_kv_cache_during_weight_sync=False,
+        eos_tokens=eos_ids,
+    )
+    director_sampler.update_params(base_bf16)
+  return worker_sampler, director_sampler
+
+
 def boot_tpu_services(
     *,
     data_root: Path,
@@ -197,6 +265,7 @@ def boot_tpu_services(
     max_model_len: int = 32768,
     hbm_utilization: float = 0.56,
     director_fidelity: str = "fp32_native",
+    worker_backend: str = "fp32_native",
     unlink_staged_safetensors: bool = False,
 ) -> dict[str, Any]:
   from transformers import AutoTokenizer  # pylint: disable=g-import-not-at-top
@@ -214,7 +283,8 @@ def boot_tpu_services(
       f" ret={len(part.retrieval_devices)}"
       f" director_devs={part.director_mesh.devices.size}"
       f" worker_dp={part.worker_mesh.devices.size}"
-      f" director_fidelity={dir_fidelity.mode.value}",
+      f" director_fidelity={dir_fidelity.mode.value}"
+      f" worker_backend={worker_backend}",
       flush=True,
   )
   hf_tok = AutoTokenizer.from_pretrained(str(model_path), trust_remote_code=True)
@@ -240,44 +310,18 @@ def boot_tpu_services(
     print("[tpu-boot] freed staged Wiki-18 vectors (31 GiB) from tmpfs", flush=True)
 
   t_vllm = time.monotonic()
-  worker_sampler = paper_serving.build_qwen3p5_vllm_sampler(
-      model_path,
-      hf_tok,
-      mesh=part.worker_mesh,
+  worker_sampler, director_sampler = _build_worker_and_director_samplers(
+      hub=hub,
+      model_path=model_path,
+      hf_tok=hf_tok,
+      eos_ids=eos_ids,
+      part=part,
       max_model_len=max_model_len,
       hbm_utilization=hbm_utilization,
-      free_kv_cache_during_weight_sync=False,
-      return_logprobs=False,
-      eos_tokens=eos_ids,
+      director_fidelity=dir_fidelity,
+      worker_backend=worker_backend,
+      unlink_staged_safetensors=unlink_staged_safetensors,
   )
-  base_bf16 = hub.merged_state_for_vllm("solver")
-  worker_sampler.update_params(base_bf16)
-  if unlink_staged_safetensors:
-    for sf in model_path.glob("*.safetensors"):
-      sf.unlink(missing_ok=True)
-    print("[tpu-boot] freed staged Qwen3.5-9B safetensors from tmpfs", flush=True)
-
-  if dir_fidelity.mode == swarm_contracts.ServingFidelityMode.FP32_NATIVE:
-    del base_bf16
-    gc.collect()
-    director_sampler: Any = paper_fp32_director.BatchingFp32DirectorSampler(
-        hub.base_state,
-        hf_tok,
-        list(part.director_mesh.devices.flat),
-        eos_ids,
-        cache_size=max_model_len,
-    )
-  else:
-    director_sampler = paper_serving.build_qwen3p5_vllm_sampler(
-        model_path,
-        hf_tok,
-        mesh=part.director_mesh,
-        max_model_len=max_model_len,
-        hbm_utilization=hbm_utilization,
-        free_kv_cache_during_weight_sync=False,
-        eos_tokens=eos_ids,
-    )
-    director_sampler.update_params(base_bf16)
   print(f"[tpu-boot] synced base weights to serving pools in {time.monotonic() - t_vllm:.1f}s", flush=True)
 
   fidelity_report = paper_fp32_director.run_director_fidelity_gate(
@@ -754,6 +798,8 @@ def run_backbone_alignment_gate(
     concurrency: int,
     max_tokens: int = 12288,
     limit_per_suite: int = 0,
+    min_aime_acc: float = 0.0,
+    min_math_hard_acc: float = 0.0,
 ) -> dict[str, Any]:
   """Runs the single-model Qwen3.5-9B Backbone Gate against Paper Table 1."""
   from r2orch.application import load_adaptive_config  # pylint: disable=g-import-not-at-top
@@ -768,53 +814,28 @@ def run_backbone_alignment_gate(
       suites[name] = cand
   gate_root = run_root / "backbone_gate"
   gate_root.mkdir(parents=True, exist_ok=True)
-  math_only = {k: v for k, v in suites.items() if k in ("aime", "math_hard")}
-  combined = {
-      "think_sampled": paper_eval.evaluate_direct_backbone_suites(
-          gw_state,
-          cfg,
-          suites,
-          output_dir=gate_root / "think_sampled",
-          max_tokens=max_tokens,
-          enable_thinking=True,
-          temperature=0.6,
-          top_p=0.95,
-          top_k=20,
-          concurrency=concurrency,
-          limit_per_suite=limit_per_suite,
-      ),
-      "nothink_t03": paper_eval.evaluate_direct_backbone_suites(
-          gw_state,
-          cfg,
-          suites,
-          output_dir=gate_root / "nothink_t03",
-          max_tokens=max_tokens,
-          enable_thinking=False,
-          temperature=0.3,
-          top_p=0.95,
-          top_k=0,
-          concurrency=concurrency,
-          limit_per_suite=limit_per_suite,
-      ),
-      "fp32_native_math": paper_eval.evaluate_direct_backbone_suites(
-          gw_state,
-          cfg,
-          math_only,
-          output_dir=gate_root / "fp32_native_math",
-          max_tokens=4096,
-          enable_thinking=False,
-          temperature=0.3,
-          top_p=0.95,
-          top_k=0,
-          model_name=gw_state.director_name,
-          concurrency=4,
-          limit_per_suite=4,
-      ),
-  }
-  (gate_root / "backbone_gate_report.json").write_text(
-      json.dumps(combined, indent=2) + "\n", encoding="utf-8"
+  report = paper_eval.evaluate_direct_backbone_suites(
+      gw_state,
+      cfg,
+      suites,
+      output_dir=gate_root,
+      max_tokens=max_tokens,
+      enable_thinking=False,
+      temperature=0.3,
+      top_p=0.95,
+      top_k=0,
+      concurrency=concurrency,
+      limit_per_suite=limit_per_suite,
   )
-  return combined
+  suites_rep = report.get("suites", {})
+  aime_acc = float(suites_rep.get("aime", {}).get("acc_mean", 0.0))
+  math_acc = float(suites_rep.get("math_hard", {}).get("acc_mean", 0.0))
+  if aime_acc < min_aime_acc or math_acc < min_math_hard_acc:
+    raise RuntimeError(
+        f"Backbone parity gate FAILED: aime={aime_acc:.2f}% (< {min_aime_acc:.2f}%)"
+        f" or math_hard={math_acc:.2f}% (< {min_math_hard_acc:.2f}%)"
+    )
+  return report
 
 
 def run_full_evaluations(
@@ -1006,6 +1027,12 @@ def parse_cli() -> argparse.Namespace:
       choices=("fp32_native", "merged_bf16"),
       default="fp32_native",
   )
+  p.add_argument(
+      "--worker-backend",
+      choices=("fp32_native", "vllm"),
+      default="fp32_native",
+  )
+  p.add_argument("--pretrain-backbone-limit", type=int, default=0)
   p.add_argument("--unlink-staged-safetensors", action="store_true")
   return p.parse_args()
 
@@ -1070,6 +1097,7 @@ def main() -> int:
       upstream_root=args.upstream_root,
       hbm_utilization=args.hbm_utilization,
       director_fidelity=args.director_fidelity,
+      worker_backend=args.worker_backend,
       unlink_staged_safetensors=args.unlink_staged_safetensors,
   )
   hub: paper_trainer.SharedTunixLearnerHub = services["hub"]
@@ -1136,6 +1164,20 @@ def main() -> int:
     return 0
 
   if args.mode == "train":
+    gate_done = (args.run_root / "backbone_gate" / "backbone_gate_report.json").is_file()
+    if args.pretrain_backbone_limit > 0 and not gate_done:
+      gate_rep = run_backbone_alignment_gate(
+          rendered_toml=rendered,
+          upstream_root=args.upstream_root,
+          run_root=args.run_root,
+          gw_state=gw_state,
+          concurrency=min(args.eval_concurrency, 32),
+          max_tokens=args.output_ceiling,
+          limit_per_suite=args.pretrain_backbone_limit,
+          min_aime_acc=25.0,
+          min_math_hard_acc=55.0,
+      )
+      print("[pretrain-backbone-gate] PASS:", json.dumps(gate_rep), flush=True)
     exp_args = build_selfplay_args(
         rendered_toml=rendered,
         upstream_root=args.upstream_root,

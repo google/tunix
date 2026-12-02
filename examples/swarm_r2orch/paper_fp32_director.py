@@ -214,7 +214,9 @@ class BatchingFp32DirectorSampler:
       cache_size: int = 32768,
       tp_size: int = 4,
       batch_window_s: float = 0.03,
+      name: str = "fp32-director",
   ) -> None:
+    self.name = str(name)
     self.eos_ids = [int(x) for x in eos_ids]
     self.cache_size = int(cache_size)
     self._batch_window_s = float(batch_window_s)
@@ -266,11 +268,11 @@ class BatchingFp32DirectorSampler:
     self._queue: queue.Queue[_PendingRequest | None] = queue.Queue()
     self._stopped = False
     self._worker = threading.Thread(
-        target=self._batch_loop, name="fp32-director-batcher", daemon=True
+        target=self._batch_loop, name=f"{self.name}-batcher", daemon=True
     )
     self._worker.start()
     print(
-        f"[fp32-director] Built SINGLE compiled TRUE float32 sampler on "
+        f"[{self.name}] Built SINGLE compiled TRUE float32 sampler on "
         f"(dp={self.dp_size}, tp={self.tp_size}) in {time.monotonic() - t0:.1f}s!",
         flush=True,
     )
@@ -357,7 +359,12 @@ class BatchingFp32DirectorSampler:
       if nxt is None:
         self._queue.put(None)
         break
-      same_mode = (nxt.temperature <= 0.0) == (first.temperature <= 0.0)
+      same_mode = (
+          (nxt.temperature <= 0.0) == (first.temperature <= 0.0)
+          and nxt.temperature == first.temperature
+          and nxt.top_p == first.top_p
+          and nxt.top_k == first.top_k
+      )
       if same_mode and nxt.max_p == first.max_p and nxt.actual_gen == first.actual_gen:
         batch.append(nxt)
       else:
