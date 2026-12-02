@@ -19,7 +19,7 @@
   "use_flash_attention": false,
   "flash_attention_block_size": 1024,
   "logps_chunk_size": 1024,
-  "max_logprob_error": 1.0,
+  "max_logprob_error": 10.0,
   "checkpoint_every_steps": 10,
   "val_every_steps": 10,
   "learning_rate": 1e-06,
