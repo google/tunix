@@ -56,6 +56,24 @@ class RepairResult:
   mode: str
 
 
+def _handle_spawn_action(ctx, mode: str, action: dict) -> str:
+  if mode != "swarm":
+    raise ValueError("Dynamic spawn is disabled in this baseline.")
+  if ctx.agent_id != "agent-0":
+    raise ValueError("Only the lead agent (agent-0) may spawn peers.")
+  role_value = action.get("role")
+  if role_value not in {f"repair:{p}" for p in environment.FILES}:
+    raise ValueError("Spawn role must identify a public module file.")
+  try:
+    return "Spawned " + ctx.spawn(role_value)
+  except RuntimeError as exc:
+    if "agent budget exhausted" in str(exc).lower():
+      raise ValueError(
+          "Agent limit reached; use read, write, send, or submit."
+      ) from exc
+    raise
+
+
 class RepairWorkflow:
 
   def __init__(self, config):
@@ -163,12 +181,7 @@ class RepairWorkflow:
           name = action["action"]
           last_action = name
           if name == "spawn":
-            if mode != "swarm":
-              raise ValueError("Dynamic spawn is disabled in this baseline.")
-            role_value = action.get("role")
-            if role_value not in {f"repair:{p}" for p in environment.FILES}:
-              raise ValueError("Spawn role must identify a public module file.")
-            feedback = "Spawned " + ctx.spawn(role_value)
+            feedback = _handle_spawn_action(ctx, mode, action)
           elif name == "read":
             path = action.get("path")
             if path not in environment.FILES:
