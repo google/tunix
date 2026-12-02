@@ -163,6 +163,7 @@
           "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()#2>",
           "max_concurrency": 256,
           "mesh": null,
+          "raiden_sync_delegate": null,
           "server_id": "golden-rollout-1",
           "tokenizer": "<tokenizer>"
         }

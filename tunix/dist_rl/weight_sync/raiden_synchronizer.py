@@ -429,6 +429,8 @@ class RaidenSynchronizer:
   metadata carries no shard addresses, so the handler refuses registration.
   """
 
+  stages_native_weights: bool = False
+
   def __init__(
       self,
       job_name: str,

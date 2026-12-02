@@ -187,6 +187,7 @@
           "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()#2>",
           "max_concurrency": 256,
           "mesh": "<tunix.dist_rl.launch.nodes.node_utils.Mesh()>",
+          "raiden_sync_delegate": null,
           "server_id": "rollout-0",
           "tokenizer": "<tokenizer>"
         }

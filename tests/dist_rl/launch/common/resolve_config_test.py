@@ -594,23 +594,30 @@ weight_sync_config:
     with self.assertRaisesRegex(ValueError, "num_generations must be > 1"):
       resolve_config.initialize(["agentic_grpo_config.num_generations=1"])
 
-  def test_rollout_random_init_defaults_to_raiden_weight_sync(self):
+  def test_rollout_random_init_defaults_to_weight_sync_modes(self):
     hp = resolve_config.initialize([])
     self.assertIsNone(hp.config["vllm_config"]["init_with_random_weights"])
     self.assertIs(resolve_config.rollout_init_with_random_weights(hp), False)
-    for mode, init, expected in (
-        # Null: random weights only when Raiden's bootstrap sync replaces them.
-        ("raiden", "null", True),
-        ("none", "null", False),
-        ("in_memory", "null", False),
+    fs_extra = (
+        "weight_sync_config.mode=fs",
+        "weight_sync_config.staging_dir=gs://b/ws",
+    )
+    for extra, init, expected in (
+        # Null: random weights when bootstrap sync (raiden/fs) replaces them.
+        (("weight_sync_config.mode=raiden",), "null", True),
+        (fs_extra, "null", True),
+        (("weight_sync_config.mode=none",), "null", False),
+        (("weight_sync_config.mode=in_memory",), "null", False),
         # Explicit values are kept; any mode may load the checkpoint.
-        ("raiden", "true", True),
-        ("raiden", "false", False),
-        ("none", "false", False),
+        (("weight_sync_config.mode=raiden",), "true", True),
+        (("weight_sync_config.mode=raiden",), "false", False),
+        (fs_extra, "true", True),
+        (fs_extra, "false", False),
+        (("weight_sync_config.mode=none",), "false", False),
     ):
-      with self.subTest(mode=mode, init=init):
+      with self.subTest(extra=extra, init=init):
         hp = resolve_config.initialize([
-            f"weight_sync_config.mode={mode}",
+            *extra,
             f"vllm_config.init_with_random_weights={init}",
         ])
         self.assertIs(
@@ -969,6 +976,137 @@ weight_sync_config:
           "rl_training_config.max_seq_tokens_per_device=4096",
           "rl_training_config.max_seq_token_per_tpu=8192",
       ])
+
+  def test_fs_weight_sync_staging_dir_and_preconditions(self):
+    hp = resolve_config.initialize([
+        "weight_sync_config.mode=fs",
+        "weight_sync_config.staging_dir=gs://bucket/ws",
+    ])
+    self.assertEqual(
+        hp.config_mapping("weight_sync_config")["staging_dir"],
+        "gs://bucket/ws",
+    )
+    for argv in (
+        ["weight_sync_config.mode=fs"],
+        ["weight_sync_config.mode=fs", "weight_sync_config.staging_dir= "],
+        ["weight_sync_config.mode=fs", "weight_sync_config.staging_dir=null"],
+        [
+            "weight_sync_config.mode=raiden",
+            "weight_sync_config.staging_dir=gs://bucket/ws",
+        ],
+    ):
+      with self.subTest(argv=argv):
+        with self.assertRaisesRegex(
+            ValueError, "staging_dir must be set exactly when"
+        ):
+          resolve_config.initialize(argv)
+
+    for bad_dir in ("123", "true"):
+      with self.subTest(bad_dir=bad_dir):
+        with self.assertRaisesRegex(TypeError, "staging_dir must be a string"):
+          resolve_config.initialize([
+              "weight_sync_config.mode=fs",
+              f"weight_sync_config.staging_dir={bad_dir}",
+          ])
+
+    base_fs = [
+        "weight_sync_config.mode=fs",
+        "weight_sync_config.staging_dir=gs://bucket/ws",
+    ]
+    for extra, pattern in (
+        (["rollout_engine=vllm"], "requires rollout_engine='inprocess_vllm'"),
+        (
+            ["rollout_engine=vanilla"],
+            "requires rollout_engine='inprocess_vllm'",
+        ),
+        (
+            [
+                "model_config.model_source=maxtext",
+                "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+                "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+            ],
+            "not supported with actor_model_config.model_source='maxtext'",
+        ),
+        (
+            ["vllm_config.tpu_backend_type=torchax"],
+            "requires vllm_config.tpu_backend_type='jax'",
+        ),
+        (
+            ["actor_model_config.lora_config={'rank': 8, 'alpha': 16.0}"],
+            "does not support LoRA",
+        ),
+        (
+            ["rollout_model_config.lora_config={'rank': 8, 'alpha': 16.0}"],
+            "does not support LoRA",
+        ),
+        (
+            ["rollout_model_config.model_name=Qwen3-0.6B"],
+            "requires matching actor_model_config.model_name",
+        ),
+        (
+            ["cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND=ray"],
+            "TPU_MULTIHOST_BACKEND",
+        ),
+        (
+            ["cluster_config.target=k8s"],
+            "does not support Ray rollout template",
+        ),
+        (
+            [
+                "cluster_config.target=k8s",
+                "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+            ],
+            "does not support Ray rollout template",
+        ),
+        (
+            ["vllm_config.dtype=auto"],
+            "explicit floating vllm_config.dtype",
+        ),
+        (
+            ["vllm_config.dtype=null"],
+            "explicit floating vllm_config.dtype",
+        ),
+        (
+            ["vllm_config.dtype=int32"],
+            "explicit floating vllm_config.dtype",
+        ),
+        (
+            ["vllm_config.dtype=bf16"],
+            "explicit floating vllm_config.dtype",
+        ),
+        (
+            ["vllm_config.dtype=BFLOAT16"],
+            "explicit floating vllm_config.dtype",
+        ),
+        (
+            ["vllm_config.dtype=float8_e4m3fn"],
+            "explicit floating vllm_config.dtype",
+        ),
+        (
+            ["vllm_config.dtype=fp16"],
+            "explicit floating vllm_config.dtype",
+        ),
+        (
+            ["vllm_config.dtype=fp32"],
+            "explicit floating vllm_config.dtype",
+        ),
+    ):
+      with self.subTest(extra=extra):
+        with self.assertRaisesRegex(ValueError, pattern):
+          resolve_config.initialize([*base_fs, *extra])
+
+    # Non-Ray K8s rollout templates are accepted for mode=fs.
+    hp_k8s = resolve_config.initialize([
+        *base_fs,
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.yaml",
+    ])
+    self.assertEqual(
+        hp_k8s.config_mapping("cluster_config")["k8s"]["rollout"][
+            "jobset_yaml"
+        ],
+        "jobset.mcjax.yaml",
+    )
 
   def test_weight_sync_requires_matching_maxtext_sources(self):
     maxtext_actor = [
@@ -2239,7 +2377,7 @@ weight_sync_config:
         "rollout_model_config.model_source=huggingface",
     ]
     # MaxText actor + HF torch:tpu rollout passes with converter on or sync off.
-    for mode, use_converter in (("fs", "true"), ("none", "false")):
+    for mode, use_converter in (("raiden", "true"), ("none", "false")):
       with self.subTest(mode=mode, use_converter=use_converter):
         hp = resolve_config.initialize([
             *base_pairing,
@@ -2262,7 +2400,7 @@ weight_sync_config:
     ):
       resolve_config.initialize([
           *base_pairing,
-          "weight_sync_config.mode=fs",
+          "weight_sync_config.mode=raiden",
           "weight_sync_config.use_weight_converter=false",
       ])
     with self.assertRaisesRegex(
@@ -2271,7 +2409,7 @@ weight_sync_config:
     ):
       resolve_config.initialize([
           *base_pairing,
-          "weight_sync_config.mode=fs",
+          "weight_sync_config.mode=raiden",
           "weight_sync_config.use_weight_converter=disabled",
       ])
 

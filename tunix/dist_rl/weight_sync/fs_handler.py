@@ -12,17 +12,85 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Coordinator-side `WeightSyncHandler` validating staged Orbax checkpoints."""
+"""Coordinator-side `WeightSyncHandler` validating staged checkpoints."""
+
+# TODO(b/583676207): Extract CheckpointFormat and StorageBackend hooks.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from concurrent import futures
+import json
+import os
 import threading
+from typing import Any, TypeVar
 
 from etils import epath
-from orbax import checkpoint as ocp
 from tunix.dist_rl.weight_sync import weight_sync
-from tunix.experimental.weight_sync import gcs_synchronizer
+
+_T = TypeVar("_T")
+_ORBAX_MARKERS = (
+    "_CHECKPOINT_METADATA",
+    "_METADATA",
+    "manifest.ocdbt",
+    "default",
+)
+
+
+def run_blocking(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
+  """Runs blocking checkpoint I/O off any active thread-local event loop."""
+  try:
+    asyncio.get_running_loop()
+    has_running_loop = True
+  except RuntimeError:
+    has_running_loop = False
+  if not has_running_loop:
+    return fn(*args, **kwargs)
+  with futures.ThreadPoolExecutor(max_workers=1) as executor:
+    return executor.submit(fn, *args, **kwargs).result()
+
+
+def resolve_safetensors_files(ckpt_path: epath.Path) -> list[epath.Path] | None:
+  """Returns validated safetensors shards, None for Orbax, or raises."""
+  if any(tag in ckpt_path.name for tag in (".tmp", ".orbax-checkpoint-tmp")):
+    raise FileNotFoundError(
+        f"Checkpoint directory is not finalized: {ckpt_path}."
+    )
+  index_path = ckpt_path / "model.safetensors.index.json"
+  if not index_path.exists():
+    single_path = ckpt_path / "model.safetensors"
+    if single_path.exists():
+      return [single_path]
+    if any((ckpt_path / marker).exists() for marker in _ORBAX_MARKERS):
+      return None
+    raise FileNotFoundError(
+        f"No finalized safetensors or Orbax checkpoint found in {ckpt_path}."
+    )
+  raw_index = json.loads(index_path.read_text())
+  if not isinstance(raw_index, Mapping) or not isinstance(
+      raw_index.get("weight_map"), Mapping
+  ):
+    raise ValueError(
+        f"Safetensors index {index_path} must contain a 'weight_map' mapping."
+    )
+  shard_names = list(dict.fromkeys(raw_index["weight_map"].values()))
+  if not shard_names:
+    raise FileNotFoundError(f"No safetensors shards listed in {index_path}.")
+  invalid = [
+      name
+      for name in shard_names
+      if not isinstance(name, str)
+      or os.path.basename(name) != name
+      or "\\" in name
+      or name in ("", ".", "..")
+  ]
+  if invalid:
+    raise ValueError(
+        f"Invalid shard filename {invalid[0]!r} in {index_path}; must be a"
+        " single relative filename within the checkpoint directory."
+    )
+  return [ckpt_path / name for name in shard_names]
 
 
 def _resolve_registered_artifact(
@@ -33,11 +101,11 @@ def _resolve_registered_artifact(
 ) -> tuple[str | None, str]:
   """Validates registered units and returns `(artifact_uri, error_message)`."""
   if not src_units:
-    return None, "GCSHandler.transfer requires at least one source work unit."
+    return None, "FSHandler.transfer requires at least one source work unit."
   if not dst_units:
     return (
         None,
-        "GCSHandler.transfer requires at least one destination work unit.",
+        "FSHandler.transfer requires at least one destination work unit.",
     )
   missing_dst = [unit for unit in dst_units if unit not in units]
   if missing_dst:
@@ -67,14 +135,30 @@ def _resolve_registered_artifact(
   return next(iter(artifact_uris)), ""
 
 
-def _check_finalized_artifact(artifact_uri: str) -> tuple[bool, str]:
-  """Verifies `artifact_uri` exists and passes Orbax finalization checks."""
+def _probe_finalized_artifact(artifact_uri: str) -> tuple[bool, bool]:
+  """Probes `(exists, is_finalized)` for Safetensors or Orbax step paths."""
+  ckpt_path = epath.Path(artifact_uri)
+  if not ckpt_path.exists():
+    return False, False
   try:
-    ckpt_path = epath.Path(artifact_uri)
-    if not ckpt_path.exists():
-      return False, f"Checkpoint artifact does not exist: {artifact_uri}"
-    is_finalized = gcs_synchronizer.run_blocking(
-        lambda: ocp.path.step.is_path_finalized(ckpt_path)
+    files = resolve_safetensors_files(ckpt_path)
+  except FileNotFoundError:
+    return True, False
+  if files is not None:
+    return True, True
+  # Lazy import keeps `fs_handler` and `weight_sync_coordinator` Orbax/JAX-free
+  # on the default safetensors path; becomes a pluggable `CheckpointFormat`
+  # under b/583676207.
+  from orbax import checkpoint as ocp  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+
+  return True, ocp.path.step.is_path_finalized(ckpt_path)
+
+
+def _check_finalized_artifact(artifact_uri: str) -> tuple[bool, str]:
+  """Verifies `artifact_uri` exists and passes Safetensors/Orbax finalization."""
+  try:
+    exists, is_finalized = run_blocking(
+        _probe_finalized_artifact, artifact_uri
     )
   except Exception as exc:  # pylint: disable=broad-exception-caught
     return (
@@ -82,13 +166,15 @@ def _check_finalized_artifact(artifact_uri: str) -> tuple[bool, str]:
         f"Failed checking checkpoint artifact finalization for"
         f" {artifact_uri}: {exc}",
     )
+  if not exists:
+    return False, f"Checkpoint artifact does not exist: {artifact_uri}"
   if not is_finalized:
     return False, f"Checkpoint artifact is not finalized: {artifact_uri}"
   return True, ""
 
 
-class GCSHandler(weight_sync.WeightSyncHandler):
-  """Validates per-round Orbax checkpoint finalization before destination H2D."""
+class FSHandler(weight_sync.WeightSyncHandler):
+  """Coordinator-side `WeightSyncHandler` gating H2D on finalized checkpoints."""
 
   def __init__(self) -> None:
     self._lock = threading.Lock()

@@ -1657,7 +1657,7 @@ class LaunchScriptsTest(absltest.TestCase):
         "agentic_grpo_config.beta=0.0",
         "execution_targets.trainer=jax:tpu",
         "execution_targets.rollout=torch:tpu",
-        "weight_sync_config.mode=fs",
+        "weight_sync_config.mode=raiden",
         "cluster_config.k8s.use_dynamic_slicing=true",
         "cluster_config.k8s.head_nodepool=cpu-highmem-np",
         "cluster_config.k8s.tpu_reservation=v7x-res-1",

@@ -17,6 +17,7 @@
 import asyncio
 from collections.abc import Mapping
 import contextlib
+import dataclasses
 import functools
 import json
 import os
@@ -24,6 +25,7 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+import jax.numpy as jnp
 from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.common import otel_setup
@@ -196,10 +198,22 @@ class ModelFamilyTest(absltest.TestCase):
             "requires init_with_random_weights=True",
         ),
         (
-            "inprocess_fs_default_real_weights",
+            "inprocess_in_memory_default_real_weights",
+            (
+                "model_config.model_id=Qwen/Qwen3.5-0.8B",
+                "weight_sync_config.mode=in_memory",
+                "rollout_model_config.mesh.shape=(1,1)",
+            ),
+            ValueError,
+            "requires init_with_random_weights=True",
+        ),
+        (
+            "inprocess_fs_explicit_real_weights",
             (
                 "model_config.model_id=Qwen/Qwen3.5-0.8B",
                 "weight_sync_config.mode=fs",
+                "weight_sync_config.staging_dir=gs://bucket/ws",
+                "vllm_config.init_with_random_weights=false",
                 "rollout_model_config.mesh.shape=(1,1)",
             ),
             ValueError,
@@ -783,6 +797,163 @@ class SamplerTest(absltest.TestCase):
         ).rollout_vllm_hbm_utilization,
         0.8,
     )
+
+  def test_fs_sync_delegate_binds_hf_manifest_and_validates_preconditions(self):
+    self.assertIsNone(
+        rollout._fs_sync_delegate(
+            _hp(), "rollout-0", _inprocess_vllm_rollout_config()
+        )
+    )
+    fs_argv = (
+        "rollout_engine=inprocess_vllm",
+        "weight_sync_config.mode=fs",
+        "weight_sync_config.staging_dir=gs://bucket/ws",
+    )
+    # mode="fs" skips vllm_mapping_config_for_model completely (no coupling to
+    # legacy mapping_vllm_jax.TO_HF_MAPPINGS).
+    with mock.patch.object(
+        rollout.vllm_model_config,
+        "vllm_mapping_config_for_model",
+        side_effect=AssertionError("mode=fs must not read mapping_vllm_jax"),
+    ):
+      config = _inprocess_vllm_rollout_config(*fs_argv)
+    self.assertIsNone(config.rollout_mapping_config)
+
+    builder_calls: list[tuple[object, object]] = []
+
+    def _vllm_jax_builder(cfg, dst_shapes=None):
+      builder_calls.append((cfg, dst_shapes))
+      return {
+          "rules": [{
+              "source_keys": ["model.embed_tokens.weight"],
+              "target_keys": ["embed_tokens.weight"],
+              "ops": [],
+          }],
+      }
+
+    with (
+        mock.patch.object(
+            rollout.automodel,
+            "call_model_config",
+            return_value=mock.sentinel.model_cfg,
+        ),
+        mock.patch.object(
+            rollout.vllm_from_hf_manifest,
+            "resolve_vllm_jax_from_hf_manifest_builder",
+            return_value=_vllm_jax_builder,
+        ),
+    ):
+      delegate = rollout._fs_sync_delegate(
+          _hp(*fs_argv), "rollout-0", config
+      )
+    self.assertEqual(builder_calls, [(mock.sentinel.model_cfg, None)])
+    if delegate is None or not delegate._synchronizers:
+      self.fail("mode=fs built no synchronizer.")
+    synchronizer = delegate._synchronizers[0]
+    self.assertIsInstance(
+        synchronizer, rollout.fs_synchronizer.FSSynchronizer
+    )
+    assert isinstance(synchronizer, rollout.fs_synchronizer.FSSynchronizer)
+    # Inference-only buffers (cos_sin_cache) are filtered out before
+    # building dst_shapes; vLLM `model.` prefix is dropped by param_key.
+    synchronizer.bind({
+        "model": {
+            "embed_tokens": {"weight": jnp.zeros((4, 2), jnp.float32)},
+            "cos_sin_cache": jnp.zeros((8,), jnp.float32),
+        }
+    })
+    self.assertEqual(
+        builder_calls[-1],
+        (mock.sentinel.model_cfg, {"embed_tokens.weight": (4, 2)}),
+    )
+    self.assertEqual(synchronizer.job_name, "rollout-0")
+    self.assertEqual(synchronizer.config.staging_dir, "gs://bucket/ws")
+    manifest = synchronizer._from_hf_manifest
+    if manifest is None:
+      self.fail("mode=fs bound no HF -> vLLM manifest.")
+    self.assertEqual(
+        [r["target_keys"] for r in manifest["rules"]],
+        [["embed_tokens.weight"]],
+    )
+    # Duplicate canonical param_key fails fast.
+    with self.assertRaisesRegex(ValueError, "empty or colliding"):
+      synchronizer.bind({
+          "model": {"w": jnp.zeros((2, 2), jnp.float32)},
+          "base": {"w": jnp.zeros((2, 2), jnp.float32)},
+      })
+
+    with mock.patch.dict(os.environ, {"TPU_MULTIHOST_BACKEND": "ray"}):
+      with self.assertRaisesRegex(ValueError, "TPU_MULTIHOST_BACKEND"):
+        rollout._fs_sync_delegate(_hp(*fs_argv), "rollout-0", config)
+
+    with self.assertRaisesRegex(ValueError, "tpu_backend_type='jax'"):
+      rollout._fs_sync_delegate(
+          _hp(*fs_argv),
+          "rollout-0",
+          dataclasses.replace(
+              config, rollout_vllm_tpu_backend_type="torchax"
+          ),
+      )
+
+    # Families without `HF -> vllm_jax` manifest support fail fast pre-init.
+    with mock.patch.object(
+        rollout.vllm_from_hf_manifest,
+        "resolve_vllm_jax_from_hf_manifest_builder",
+        side_effect=ValueError("vllm_jax HF manifest is not supported"),
+    ):
+      with self.assertRaisesRegex(ValueError, "vllm_jax HF manifest"):
+        rollout._fs_sync_delegate(_hp(*fs_argv), "rollout-0", config)
+
+    # Unsupported variants (e.g. Qwen3 MoE) fail fast during eager validation.
+    def _reject_moe(cfg, dst_shapes=None):
+      del cfg, dst_shapes
+      raise ValueError("does not support Qwen3 MoE")
+
+    with (
+        mock.patch.object(
+            rollout.automodel,
+            "call_model_config",
+            return_value=mock.sentinel.moe_cfg,
+        ),
+        mock.patch.object(
+            rollout.vllm_from_hf_manifest,
+            "resolve_vllm_jax_from_hf_manifest_builder",
+            return_value=_reject_moe,
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "Qwen3 MoE"):
+        rollout._fs_sync_delegate(_hp(*fs_argv), "rollout-0", config)
+
+  def test_create_inprocess_vllm_sampler_passes_sync_delegate(self):
+    sentinel_delegate = mock.sentinel.fs_delegate
+    for label, delegate_value in (
+        ("non_fs", None),
+        ("fs", sentinel_delegate),
+    ):
+      with self.subTest(case=label):
+        with (
+            mock.patch.object(rollout, "_validate_vllm_model_config"),
+            mock.patch.object(
+                rollout, "_fs_sync_delegate", return_value=delegate_value
+            ),
+            mock.patch.object(rollout, "_import_vllm_sampler"),
+            mock.patch.object(
+                rollout.node_utils, "create_mesh", return_value=mock.sentinel.m
+            ),
+            mock.patch(
+                "tunix.dist_rl.rollout.inprocess_vllm_sampler."
+                "InprocessVllmSampler"
+            ) as mock_sampler_cls,
+        ):
+          rollout._create_inprocess_vllm_sampler(
+              _hp(),
+              "rollout-0",
+              mock.MagicMock(),
+              _inprocess_vllm_rollout_config(),
+          )
+        kwargs = mock_sampler_cls.call_args.kwargs
+        self.assertIn("raiden_sync_delegate", kwargs)
+        self.assertIs(kwargs["raiden_sync_delegate"], delegate_value)
 
 
 class EngineKwargsTest(absltest.TestCase):

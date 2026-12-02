@@ -193,8 +193,8 @@ class NeutralContractTest(absltest.TestCase):
     self.assertFalse(hasattr(weight_sync, "raiden_controller"))
     self.assertFalse(hasattr(weight_sync, "create_weight_synchronizer"))
 
-  def test_gcs_mode_and_artifact_metadata_roundtrip(self):
-    self.assertEqual(weight_sync.WeightSyncMode.GCS.value, "gcs")
+  def test_fs_mode_and_artifact_metadata_roundtrip(self):
+    self.assertEqual(weight_sync.WeightSyncMode.FS.value, "fs")
     with self.assertRaisesRegex(ValueError, "artifact_uri"):
       weight_sync.WorkUnitMetadata(
           unit=weight_sync.WorkUnitId("trainer"), artifact_uri="   "

@@ -219,6 +219,13 @@ class VllmSamplerTest(absltest.TestCase):
     self.assertEqual(responses[1].text, "completion b")
     self.assertEqual(responses[1].finish_reason, "length")
 
+  def test_fs_weight_sync_mode_fails_fast(self):
+    with self.assertRaisesRegex(ValueError, "weight_sync_mode='fs' needs"):
+      vllm_sampler.VllmSampler(
+          server_id="fs_unsupported",
+          config=_config(weight_sync_mode="fs"),
+      )
+
   def test_sample_error_resilience(self):
     async def mock_failing_stream(
         prompt, sampling_params, request_id, *, data_parallel_rank=None
