@@ -142,8 +142,8 @@ def make_option5_collective_generator(
   async def _generate(agent_id: str, role: str, prompt: str) -> trace.CallTrace:
     action = await ctx.generate(policy_role, prompt)
     lps = (
-        tuple(action.behavior_logprobs)
-        if action.behavior_logprobs
+        tuple(action.rollout_logprobs)
+        if action.rollout_logprobs
         else tuple(0.0 for _ in action.completion_ids)
     )
     return trace.CallTrace(
