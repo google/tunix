@@ -102,8 +102,8 @@ RUN if [ "$INSTALL_RAIDEN" = "true" ]; then \
       RAIDEN_WHEEL_DIR="$RAIDEN_WHEEL_DIR" bash /app/scripts/install_raiden.sh; \
     fi
 
-# Force install numpy version to avoid version conflicts.
-RUN uv pip install numpy==2.3.5
+# Force install numpy and jax/jaxlib versions matching tpu-inference/libtpu to avoid version conflicts.
+RUN uv pip install numpy==2.3.5 jax==0.11.2 jaxlib==0.11.2
 
 # Copy the rest of the project files
 COPY . .
