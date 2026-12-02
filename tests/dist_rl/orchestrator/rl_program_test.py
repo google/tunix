@@ -11217,6 +11217,82 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_start_weight_sync_gates_source_prepared_on_dispatch_ahead(self):
+    async def _run():
+      for dispatch_ahead, expect_event in ((0, False), (1, True)):
+        with self.subTest(dispatch_ahead=dispatch_ahead):
+          self.mock_engine.sync_weights.reset_mock()
+          program = rl_program.StandardRLProgram(
+              rollout_temperature=1.0,
+              rollout_returns_routed_experts=False,
+              dataset=["q_0", "q_1"],
+              max_steps=1,
+              batch_size=2,
+              algo_config=dataclasses.replace(self.algo_config),
+              batch_config=self.batch_config,
+              reward_fns=[
+                  lambda prompts, completions, **_: [1.0] * len(prompts)
+              ],
+              max_staleness=2,
+              max_dispatch_ahead_batches=dispatch_ahead,
+          )
+          program.engine = self.mock_engine
+          try:
+            await program._start_weight_sync()
+            await program._join_inflight_sync()
+            source_prepared = self.mock_engine.sync_weights.call_args.kwargs[
+                "source_prepared"
+            ]
+            if expect_event:
+              self.assertIsInstance(source_prepared, asyncio.Event)
+            else:
+              self.assertIsNone(source_prepared)
+          finally:
+            program.close()
+
+    asyncio.run(_run())
+
+  def test_relay_bind_engine_uses_max_dispatch_ahead_batches(self):
+    async def _run():
+      algo_cfg = dataclasses.replace(
+          self.algo_config, routed_experts_encode_mode="uint8"
+      )
+      relay_batch_cfg = batch_assembly.BatchConfig(
+          mini_batch_size=2,
+          max_prompt_length=16,
+          max_response_length=16,
+      )
+      program = rl_program.StandardRLProgram(
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=True,
+          use_routed_experts_relay=True,
+          dataset=[],
+          max_steps=1,
+          batch_size=2,
+          algo_config=algo_cfg,
+          batch_config=relay_batch_cfg,
+          reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
+          max_staleness=3,
+          max_dispatch_ahead_batches=1,
+      )
+      self.assertIsNotNone(program._relay)
+      try:
+        with mock.patch.object(
+            program._relay,
+            "bind_engine",
+            autospec=True,
+            side_effect=lambda engine, **_: setattr(
+                program._relay, "_engine", engine
+            ),
+        ) as mock_bind:
+          await program.run_async(self.mock_engine)
+        mock_bind.assert_called_once()
+        self.assertEqual(mock_bind.call_args.kwargs["max_staleness"], 1)
+      finally:
+        program.close()
+
+    asyncio.run(_run())
+
 
 if __name__ == "__main__":
   absltest.main()

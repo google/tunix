@@ -1654,6 +1654,24 @@ def _validate_dist_invariants(
       grpo["trajectory_group_order"],
       tuple(order.value for order in dist_rl_datatypes.GroupOrder),
   )
+  max_dispatch_ahead = grpo["max_dispatch_ahead_batches"]
+  if max_dispatch_ahead is not None:
+    if (
+        isinstance(max_dispatch_ahead, bool)
+        or not isinstance(max_dispatch_ahead, int)
+        or max_dispatch_ahead < 0
+    ):
+      raise ValueError(
+          "agentic_grpo_config.max_dispatch_ahead_batches must be null or a"
+          f" non-negative int, got {max_dispatch_ahead!r}."
+      )
+    off_policy_steps = int(grpo["off_policy_steps"])
+    if max_dispatch_ahead > off_policy_steps:
+      raise ValueError(
+          "agentic_grpo_config.max_dispatch_ahead_batches must be <="
+          " agentic_grpo_config.off_policy_steps, got"
+          f" {max_dispatch_ahead} > {off_policy_steps}."
+      )
   max_version_span = grpo["max_version_span"]
   if max_version_span is not None:
     if int(max_version_span) < 0:

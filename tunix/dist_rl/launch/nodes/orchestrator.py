@@ -683,6 +683,7 @@ def build_program(
         trajectory_log_dir=_trajectory_log_dir(hp),
         trajectory_store=trajectory_store,
         max_staleness=int(grpo["off_policy_steps"]),
+        max_dispatch_ahead_batches=grpo["max_dispatch_ahead_batches"],
         max_version_span=max_version_span,
         group_order=rl_program.GroupOrder(str(grpo["trajectory_group_order"])),
         sync_weights=_weight_sync_mode(hp) != weight_sync.WeightSyncMode.NONE,
