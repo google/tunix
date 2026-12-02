@@ -31,10 +31,10 @@ Use `release_request` upon completion, or `reset_kv_caches` to invalidate all st
 
 from __future__ import annotations
 
-import collections
 from collections.abc import Mapping, Sequence
 
 import jax
+import jax.numpy as jnp
 from tunix.common import datatypes
 from tunix.experimental.generate import configs
 from tunix.experimental.generate import request as request_lib
@@ -47,41 +47,65 @@ Page = single_type_kv_cache_manager.Page
 
 
 def _create_kv_cache_group_managers(
-    config: configs.CacheConfig,
+    cache_configs: Mapping[str, configs.CacheConfig],
     cache_geometries: Mapping[str, datatypes.CacheGeometry],
-) -> tuple[Sequence[single_type_kv_cache_manager.SingleTypeKVCacheManager], int]:
-  """Creates one `SingleTypeKVCacheManager` per unique cache geometry."""
+) -> tuple[
+    Sequence[single_type_kv_cache_manager.SingleTypeKVCacheManager], int
+]:
+  """Creates one `SingleTypeKVCacheManager` per unique `(geometry, config)`."""
   if not cache_geometries:
     raise ValueError("At least one cache must be configured.")
+  if cache_configs.keys() != cache_geometries.keys():
+    raise ValueError(
+        "cache_configs and cache_geometries must have the same cache names. "
+        f"Got {sorted(cache_configs)} and {sorted(cache_geometries)}."
+    )
 
-  caches_by_geometry: dict[datatypes.CacheGeometry, list[str]] = (
-      collections.defaultdict(list)
-  )
-  for cache, geometry in cache_geometries.items():
-    caches_by_geometry[geometry].append(cache)
-
-  kv_shapes: dict[datatypes.CacheGeometry, tuple[int, int, int]] = {
-      geometry: utils.derive_kv_geometry(
-          config, geometry.num_kv_heads, geometry.head_dim
+  first_config = next(iter(cache_configs.values()))
+  for cache_name, config in cache_configs.items():
+    if config.page_size != first_config.page_size:
+      raise ValueError(
+          f"All caches must share the same page_size; cache {cache_name!r} "
+          f"has {config.page_size}, expected {first_config.page_size}."
       )
-      for geometry in caches_by_geometry
-  }
+    if config.enable_prefix_caching != first_config.enable_prefix_caching:
+      raise ValueError(
+          "All caches must share the same enable_prefix_caching setting; "
+          f"cache {cache_name!r} has {config.enable_prefix_caching}, expected "
+          f"{first_config.enable_prefix_caching}."
+      )
+
   sharding = utils.derive_cache_sharding()
-  num_device_pages, num_host_pages = utils.compute_page_limits(
-      config=config,
-      element_shapes=[kv_shapes[g] for g in cache_geometries.values()],
-      sharding=sharding,
-  )
+  caches_by_group: dict[
+      tuple[datatypes.CacheGeometry, int, int, int, bool, jnp.dtype],
+      tuple[datatypes.CacheGeometry, configs.CacheConfig, list[str]],
+  ] = {}
+  for cache_name, geometry in cache_geometries.items():
+    config = cache_configs[cache_name]
+    group_key = (
+        geometry,
+        config.num_device_pages,
+        config.num_host_pages,
+        config.page_size,
+        config.enable_prefix_caching,
+        jnp.dtype(config.dtype),
+    )
+    if group_key not in caches_by_group:
+      caches_by_group[group_key] = (geometry, config, [])
+    caches_by_group[group_key][2].append(cache_name)
 
   managers: list[single_type_kv_cache_manager.SingleTypeKVCacheManager] = []
-  for geometry, caches in caches_by_geometry.items():
+  for geometry, config, caches in caches_by_group.values():
+    element_shape = utils.derive_kv_geometry(
+        config.dtype, geometry.num_kv_heads, geometry.head_dim
+    )
     page_pool_config = page_pool_lib.TieredPagePoolConfig(
         page_size=config.page_size,
-        element_shape=kv_shapes[geometry],
+        element_shape=element_shape,
         dtype=config.dtype,
         partition_keys=tuple(caches),
-        num_device_pages=num_device_pages,
-        num_host_pages=num_host_pages,
+        num_device_pages=config.num_device_pages,
+        num_host_pages=config.num_host_pages,
         sharding=sharding,
     )
     managers.append(
@@ -90,7 +114,15 @@ def _create_kv_cache_group_managers(
             window_size=geometry.window_size,
         )
     )
-  return managers, num_device_pages
+  full_attention_pages = [
+      m.num_device_pages for m in managers if m.window_size is None
+  ]
+  reported_num_device_pages = (
+      min(full_attention_pages)
+      if full_attention_pages
+      else min(m.num_device_pages for m in managers)
+  )
+  return managers, reported_num_device_pages
 
 
 class KVCacheManager:
@@ -98,23 +130,23 @@ class KVCacheManager:
 
   def __init__(
       self,
-      config: configs.CacheConfig,
+      cache_configs: Mapping[str, configs.CacheConfig],
       cache_geometries: Mapping[str, datatypes.CacheGeometry],
   ):
     """Initializes the cache.
 
     Args:
-      config: Cache configuration.
+      cache_configs: Per-cache configuration keyed by cache name.
       cache_geometries: The geometry of each named cache.
     """
     self._cache_names = tuple(cache_geometries.keys())
-
-    self._page_size = config.page_size
-    self._enable_prefix_caching = config.enable_prefix_caching
-    self._request_to_prefix_hashes: dict[str, list[int]] = {}
     self._kv_cache_group_managers, self._num_device_pages = (
-        _create_kv_cache_group_managers(config, cache_geometries)
+        _create_kv_cache_group_managers(cache_configs, cache_geometries)
     )
+    first_config = next(iter(cache_configs.values()))
+    self._page_size = first_config.page_size
+    self._enable_prefix_caching = first_config.enable_prefix_caching
+    self._request_to_prefix_hashes: dict[str, list[int]] = {}
 
   @property
   def page_size(self) -> int:
@@ -122,8 +154,16 @@ class KVCacheManager:
 
   @property
   def num_device_pages(self) -> int:
-    """The number of device pages per cache."""
+    """The number of device pages per full-attention cache."""
     return self._num_device_pages
+
+  @property
+  def group_device_page_counts(self) -> tuple[tuple[int | None, int, int], ...]:
+    """Per-group `(window_size, num_caches, num_device_pages)` summary."""
+    return tuple(
+        (m.window_size, len(m.cache_names), m.num_device_pages)
+        for m in self._kv_cache_group_managers
+    )
 
   @property
   def cache_names(self) -> tuple[str, ...]:

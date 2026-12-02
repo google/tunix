@@ -16,6 +16,7 @@
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+import dataclasses
 import math
 from typing import Any
 
@@ -133,32 +134,109 @@ def resolve_max_device_size_gib(
   return min(available_per_device) / _GIB
 
 
-def to_cache_config(
+def to_cache_configs(
     rollout_config: common_configs.RolloutConfig,
     dtype: jax.typing.DTypeLike,
     mesh: jax.sharding.Mesh,
-) -> configs.CacheConfig:
-  """Returns the cache config of each DP rank of `mesh`.
+    cache_geometries: Mapping[str, datatypes.CacheGeometry],
+) -> dict[str, configs.CacheConfig]:
+  """Returns the per-cache configs of each DP rank of `mesh`.
 
   The device budget is per device, so every rank gets all of it. The host
   budget is for the whole host, so the ranks split it.
+
+  When `rollout_config.rollout_vanilla_v2_use_full_kvcache_for_sliding_window`
+  is `True` (the default), every cache receives the same device and host page
+  counts. When `False`, each sliding-window cache only allocates device pages
+  for its active context (and 0 host pages), redirecting the remaining device
+  and host budget to global-attention caches.
 
   Args:
     rollout_config: The rollout configuration.
     dtype: The data type of KV cache entries.
     mesh: The mesh the KV caches are sharded over.
+    cache_geometries: The geometry of each named cache.
+
+  Returns:
+    A mapping from cache name to its per-rank `CacheConfig`.
+
+  Raises:
+    ValueError: If `cache_geometries` is empty or `rollout_config` settings are
+      invalid.
   """
-  return configs.CacheConfig(
-      max_device_size_gib=resolve_max_device_size_gib(
-          rollout_config.rollout_vanilla_v2_hbm_utilization, mesh
-      ),
-      max_host_size_gib=(
-          rollout_config.rollout_vanilla_v2_host_size_gib / len(dp_ranks(mesh))
-      ),
-      page_size=rollout_config.rollout_vanilla_v2_kv_cache_page_size,
-      enable_prefix_caching=rollout_config.rollout_vanilla_v2_enable_prefix_caching,
-      dtype=dtype,
+  if not cache_geometries:
+    raise ValueError("At least one cache must be configured.")
+
+  ranks = dp_ranks(mesh)
+  max_device_size_gib = resolve_max_device_size_gib(
+      rollout_config.rollout_vanilla_v2_hbm_utilization, mesh
   )
+  max_host_size_gib = rollout_config.rollout_vanilla_v2_host_size_gib / len(
+      ranks
+  )
+  page_size = rollout_config.rollout_vanilla_v2_kv_cache_page_size
+  enable_prefix_caching = (
+      rollout_config.rollout_vanilla_v2_enable_prefix_caching
+  )
+
+  caches_by_geometry: dict[datatypes.CacheGeometry, list[str]] = defaultdict(
+      list
+  )
+  for cache_name, geometry in cache_geometries.items():
+    caches_by_geometry[geometry].append(cache_name)
+
+  # Each DP rank builds its own KVCacheManager under its rank sub-mesh, so
+  # derive per-rank sharding and KV geometry against a single rank sub-mesh.
+  with jax.set_mesh(ranks[0]):
+    sharding = derive_cache_sharding()
+    group_specs = [
+        CacheGroupSpec(
+            element_shape=derive_kv_geometry(
+                dtype, geometry.num_kv_heads, geometry.head_dim
+            ),
+            num_caches=len(caches),
+            window_size=geometry.window_size,
+        )
+        for geometry, caches in caches_by_geometry.items()
+    ]
+
+  if rollout_config.rollout_vanilla_v2_use_full_kvcache_for_sliding_window:
+    group_page_limits = compute_group_page_limits(
+        max_device_size_gib=max_device_size_gib,
+        max_host_size_gib=max_host_size_gib,
+        page_size=page_size,
+        dtype=dtype,
+        group_specs=group_specs,
+        sharding=sharding,
+    )
+  else:
+    scheduler_config = to_scheduler_config(rollout_config, cache_geometries)
+    group_page_limits = compute_group_page_limits(
+        max_device_size_gib=max_device_size_gib,
+        max_host_size_gib=max_host_size_gib,
+        page_size=page_size,
+        dtype=dtype,
+        group_specs=group_specs,
+        sharding=sharding,
+        max_num_seqs=scheduler_config.max_num_seqs,
+        max_chunked_prefill_length=scheduler_config.max_chunked_prefill_length,
+        num_scheduler_steps=scheduler_config.num_scheduler_steps,
+        max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
+    )
+
+  limits_by_geometry = dict(
+      zip(caches_by_geometry, group_page_limits, strict=True)
+  )
+  return {
+      cache_name: configs.CacheConfig(
+          num_device_pages=limits_by_geometry[geometry][0],
+          num_host_pages=limits_by_geometry[geometry][1],
+          page_size=page_size,
+          enable_prefix_caching=enable_prefix_caching,
+          dtype=dtype,
+      )
+      for cache_name, geometry in cache_geometries.items()
+  }
 
 
 def to_scheduler_config(
@@ -419,7 +497,7 @@ def split_physical_pages(
 
 
 def derive_kv_geometry(
-    config: configs.CacheConfig,
+    dtype: jax.typing.DTypeLike,
     num_kv_heads: int,
     head_dim: int,
 ) -> tuple[int, int, int]:
@@ -429,7 +507,7 @@ def derive_kv_geometry(
   that each tensor-parallel shard holds one replicated KV head.
 
   Args:
-    config: Cache configuration specifying dtype.
+    dtype: The data type of KV cache entries.
     num_kv_heads: Number of KV attention heads before tensor-parallel padding.
     head_dim: Dimension of each attention head.
 
@@ -459,7 +537,7 @@ def derive_kv_geometry(
         f"tp_size ({tp_size})."
     )
 
-  kv_packing = get_dtype_packing(config.dtype)
+  kv_packing = get_dtype_packing(dtype)
   if (2 * (num_kv_heads // tp_size)) % kv_packing != 0:
     raise ValueError(
         f"2 * (num_kv_heads // tp_size) ({2 * (num_kv_heads // tp_size)}) must "
@@ -507,31 +585,49 @@ def derive_cache_sharding() -> jax.sharding.NamedSharding:
 
 
 def compute_page_limits(
-    config: configs.CacheConfig,
+    *,
+    max_device_size_gib: float,
+    page_size: int,
+    dtype: jax.typing.DTypeLike,
     element_shapes: Sequence[tuple[int, int, int]],
     sharding: jax.sharding.NamedSharding,
+    max_host_size_gib: float = 0.0,
 ) -> tuple[int, int]:
   """Calculates the per-cache device and host page capacities.
 
   Each cache is assigned the same number of device and host pages.
 
   Args:
-    config: Cache capacity configuration.
+    max_device_size_gib: Maximum GiB to allocate on each device.
+    page_size: The number of tokens per page.
+    dtype: The data type of KV cache entries.
     element_shapes: The packed element shape of every cache, one entry each.
     sharding: The device sharding of every cache.
+    max_host_size_gib: Maximum GiB to allocate on the host.
 
   Returns:
     A `(num_device_pages, num_host_pages)` tuple giving the device and host
     page capacities per cache.
 
   Raises:
-    ValueError: If `element_shapes` is empty, or if `config.max_device_size_gib`
-      cannot hold at least one page per data-parallel replica across all caches.
+    ValueError: If budgets or `page_size` are invalid, `element_shapes` is
+      empty, or `max_device_size_gib` cannot hold at least one page per
+      data-parallel replica across all caches.
   """
+  if max_device_size_gib <= 0:
+    raise ValueError(
+        f"max_device_size_gib must be positive, got {max_device_size_gib}."
+    )
+  if max_host_size_gib < 0:
+    raise ValueError(
+        f"max_host_size_gib cannot be negative, got {max_host_size_gib}."
+    )
+  if page_size <= 0:
+    raise ValueError(f"page_size must be positive, got {page_size}.")
   if not element_shapes:
     raise ValueError("element_shapes must not be empty.")
 
-  dtype_bytes = jnp.dtype(config.dtype).itemsize
+  dtype_bytes = jnp.dtype(dtype).itemsize
 
   # Pages are sharded across DP replicas, so they are allocated in groups of
   # `dp_size`, one page per replica. Each device only stores its shard of a
@@ -540,19 +636,19 @@ def compute_page_limits(
   dp_size = math.prod(sharding.mesh.shape[axis] for axis in dp_axes)
 
   group_shapes = [
-      sharding.shard_shape((dp_size, config.page_size, *shape))
+      sharding.shard_shape((dp_size, page_size, *shape))
       for shape in element_shapes
   ]
   bytes_per_device_per_group = dtype_bytes * sum(
       math.prod(shape) for shape in group_shapes
   )
 
-  max_device_bytes = math.floor(config.max_device_size_gib * _GIB)
+  max_device_bytes = math.floor(max_device_size_gib * _GIB)
   num_groups = max_device_bytes // bytes_per_device_per_group
   if num_groups <= 0:
     raise ValueError(
         "Cannot allocate 0 device pages. max_device_size_gib="
-        f"{config.max_device_size_gib} ({max_device_bytes} bytes) is smaller "
+        f"{max_device_size_gib} ({max_device_bytes} bytes) is smaller "
         f"than the {bytes_per_device_per_group} bytes each device needs to "
         f"hold one page on each of {dp_size} DP replica(s)."
     )
@@ -561,9 +657,257 @@ def compute_page_limits(
   # Host pages are not sharded, so the host stores every page whole.
   bytes_per_page = (
       dtype_bytes
-      * config.page_size
+      * page_size
       * sum(math.prod(shape) for shape in element_shapes)
   )
-  max_host_bytes = math.floor(config.max_host_size_gib * _GIB)
+  max_host_bytes = math.floor(max_host_size_gib * _GIB)
   num_host_pages = max_host_bytes // bytes_per_page
   return num_device_pages, num_host_pages
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class CacheGroupSpec:
+  """Per-geometry KV cache group specification for page-budget allocation."""
+
+  element_shape: tuple[int, int, int]
+  num_caches: int
+  window_size: int | None = None
+
+
+def local_window_active_pages_per_seq(
+    *,
+    window_size: int,
+    page_size: int,
+    max_chunked_prefill_length: int = 0,
+    num_scheduler_steps: int = 1,
+) -> int:
+  """Returns the maximum active device pages one sequence holds in a window."""
+  if window_size <= 0:
+    raise ValueError(f"window_size must be positive, got {window_size}.")
+  if page_size <= 0:
+    raise ValueError(f"page_size must be positive, got {page_size}.")
+  if max_chunked_prefill_length < 0:
+    raise ValueError(
+        "max_chunked_prefill_length must be non-negative, got "
+        f"{max_chunked_prefill_length}."
+    )
+  if num_scheduler_steps <= 0:
+    raise ValueError(
+        f"num_scheduler_steps must be positive, got {num_scheduler_steps}."
+    )
+  step_alloc_tokens = max(
+      max_chunked_prefill_length + num_scheduler_steps - 1,
+      2 * num_scheduler_steps - 1,
+  )
+  return cdiv(window_size + step_alloc_tokens, page_size) + 1
+
+
+def local_window_active_pages(
+    *,
+    window_size: int,
+    page_size: int,
+    max_num_seqs: int,
+    max_chunked_prefill_length: int = 0,
+    num_scheduler_steps: int = 1,
+    max_num_batched_tokens: int | None = None,
+) -> int:
+  """Returns worst-case active device pages for a sliding-window group."""
+  if max_num_seqs <= 0:
+    raise ValueError(f"max_num_seqs must be positive, got {max_num_seqs}.")
+  if max_num_batched_tokens is not None and max_num_batched_tokens <= 0:
+    raise ValueError(
+        "max_num_batched_tokens must be positive when set, got "
+        f"{max_num_batched_tokens}."
+    )
+  per_seq = local_window_active_pages_per_seq(
+      window_size=window_size,
+      page_size=page_size,
+      max_chunked_prefill_length=max_chunked_prefill_length,
+      num_scheduler_steps=num_scheduler_steps,
+  )
+  if max_num_batched_tokens is None or max_chunked_prefill_length < 2:
+    return max_num_seqs * per_seq
+
+  decode_pages = cdiv(window_size + 2 * num_scheduler_steps - 1, page_size) + 1
+  max_extra = per_seq - decode_pages
+  if max_extra == 0:
+    return max_num_seqs * decode_pages
+
+  first_extra_tokens = (
+      (decode_pages - 1) * page_size + 2 - window_size - num_scheduler_steps
+  )
+  k_max = min(max_num_seqs, max_num_batched_tokens // first_extra_tokens)
+  if k_max == 0:
+    return max(per_seq, max_num_seqs * decode_pages)
+  k_full = max_num_batched_tokens // (
+      first_extra_tokens + (max_extra - 1) * page_size
+  )
+  candidates = {k for k in (1, k_full, k_full + 1, k_max) if 1 <= k <= k_max}
+  extra = max(
+      k
+      + min(
+          k * (max_extra - 1),
+          (max_num_batched_tokens - k * first_extra_tokens) // page_size,
+      )
+      for k in candidates
+  )
+  return max(
+      per_seq,
+      min(max_num_seqs * per_seq, max_num_seqs * decode_pages + extra),
+  )
+
+
+def compute_group_page_limits(
+    *,
+    max_device_size_gib: float,
+    page_size: int,
+    dtype: jax.typing.DTypeLike,
+    group_specs: Sequence[CacheGroupSpec],
+    sharding: jax.sharding.NamedSharding,
+    max_host_size_gib: float = 0.0,
+    max_num_seqs: int | None = None,
+    max_chunked_prefill_length: int = 0,
+    num_scheduler_steps: int = 1,
+    max_num_batched_tokens: int | None = None,
+) -> list[tuple[int, int]]:
+  """Calculates per-group `(num_device_pages, num_host_pages)` capacities.
+
+  When `max_num_seqs` is set and `group_specs` contains sliding-window groups
+  (`window_size is not None`), each sliding-window group is allocated only
+  device pages for its active context across `max_num_seqs` concurrent
+  sequences (capped at the uniform limit, with 0 host pages), and any
+  remaining device and host budget is assigned to global-attention groups
+  (`window_size is None`). Otherwise all groups share the uniform limit from
+  `compute_page_limits`.
+
+  Args:
+    max_device_size_gib: Maximum GiB to allocate on each device.
+    page_size: The number of tokens per page.
+    dtype: The data type of KV cache entries.
+    group_specs: One `CacheGroupSpec` per distinct cache geometry group.
+    sharding: The device sharding shared by every cache group.
+    max_host_size_gib: Maximum GiB to allocate on the host.
+    max_num_seqs: Maximum concurrent running sequences, or `None` for uniform
+      limits across all groups.
+    max_chunked_prefill_length: Maximum chunked prefill length per sequence.
+    num_scheduler_steps: Number of forward steps executed per scheduler step.
+    max_num_batched_tokens: Optional total token budget scheduled per step.
+
+  Returns:
+    A list of `(num_device_pages, num_host_pages)` tuples aligned with
+    `group_specs`.
+
+  Raises:
+    ValueError: If inputs are invalid or `max_device_size_gib` cannot hold at
+      least one page per data-parallel replica across all caches.
+  """
+  if not group_specs:
+    raise ValueError("group_specs must not be empty.")
+  for idx, spec in enumerate(group_specs):
+    if spec.num_caches <= 0:
+      raise ValueError(
+          f"group_specs[{idx}].num_caches must be positive, got "
+          f"{spec.num_caches}."
+      )
+    if spec.window_size is not None and spec.window_size <= 0:
+      raise ValueError(
+          f"group_specs[{idx}].window_size must be positive when set, got "
+          f"{spec.window_size}."
+      )
+  if max_num_seqs is not None and max_num_seqs <= 0:
+    raise ValueError(f"max_num_seqs must be positive, got {max_num_seqs}.")
+  if max_chunked_prefill_length < 0:
+    raise ValueError(
+        "max_chunked_prefill_length must be non-negative, got "
+        f"{max_chunked_prefill_length}."
+    )
+  if num_scheduler_steps <= 0:
+    raise ValueError(
+        f"num_scheduler_steps must be positive, got {num_scheduler_steps}."
+    )
+  if max_num_batched_tokens is not None and max_num_batched_tokens <= 0:
+    raise ValueError(
+        "max_num_batched_tokens must be positive when set, got "
+        f"{max_num_batched_tokens}."
+    )
+
+  element_shapes: list[tuple[int, int, int]] = []
+  for spec in group_specs:
+    element_shapes.extend([spec.element_shape] * spec.num_caches)
+  uniform_device_pages, uniform_host_pages = compute_page_limits(
+      max_device_size_gib=max_device_size_gib,
+      max_host_size_gib=max_host_size_gib,
+      page_size=page_size,
+      dtype=dtype,
+      element_shapes=element_shapes,
+      sharding=sharding,
+  )
+  global_indices = [
+      i for i, spec in enumerate(group_specs) if spec.window_size is None
+  ]
+  local_indices = [
+      i for i, spec in enumerate(group_specs) if spec.window_size is not None
+  ]
+  if not local_indices or max_num_seqs is None:
+    return [(uniform_device_pages, uniform_host_pages) for _ in group_specs]
+
+  dtype_bytes = jnp.dtype(dtype).itemsize
+  dp_axes = kv_cache_dp_axes(sharding.mesh)
+  dp_size = math.prod(sharding.mesh.shape[axis] for axis in dp_axes)
+  uniform_dp_groups = uniform_device_pages // dp_size
+
+  dev_bytes_per_dp_group = [
+      dtype_bytes
+      * spec.num_caches
+      * math.prod(
+          sharding.shard_shape((dp_size, page_size, *spec.element_shape))
+      )
+      for spec in group_specs
+  ]
+  host_bytes_per_page = [
+      dtype_bytes * spec.num_caches * page_size * math.prod(spec.element_shape)
+      for spec in group_specs
+  ]
+
+  local_dp_groups: dict[int, int] = {}
+  for idx in local_indices:
+    window_size = group_specs[idx].window_size
+    assert window_size is not None
+    needed_pages = local_window_active_pages(
+        window_size=window_size,
+        page_size=page_size,
+        max_num_seqs=max_num_seqs,
+        max_chunked_prefill_length=max_chunked_prefill_length,
+        num_scheduler_steps=num_scheduler_steps,
+        max_num_batched_tokens=max_num_batched_tokens,
+    )
+    local_dp_groups[idx] = min(cdiv(needed_pages, dp_size), uniform_dp_groups)
+
+  global_device_pages = 0
+  global_host_pages = 0
+  if global_indices:
+    max_device_bytes = math.floor(max_device_size_gib * _GIB)
+    used_local_dev_bytes = sum(
+        local_dp_groups[idx] * dev_bytes_per_dp_group[idx]
+        for idx in local_indices
+    )
+    global_dev_bytes_per_dp_group = sum(
+        dev_bytes_per_dp_group[idx] for idx in global_indices
+    )
+    global_device_pages = (
+        (max_device_bytes - used_local_dev_bytes)
+        // global_dev_bytes_per_dp_group
+    ) * dp_size
+
+    max_host_bytes = math.floor(max_host_size_gib * _GIB)
+    global_host_bytes_per_page = sum(
+        host_bytes_per_page[idx] for idx in global_indices
+    )
+    global_host_pages = max_host_bytes // global_host_bytes_per_page
+
+  return [
+      (global_device_pages, global_host_pages)
+      if group_specs[idx].window_size is None
+      else (local_dp_groups[idx] * dp_size, 0)
+      for idx in range(len(group_specs))
+  ]

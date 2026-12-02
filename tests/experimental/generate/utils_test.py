@@ -106,63 +106,42 @@ class UtilsTest(parameterized.TestCase):
 class CacheSizingTest(parameterized.TestCase):
 
   def test_derive_kv_geometry_without_active_mesh_raises(self):
-    cfg = configs.CacheConfig(
-        max_device_size_gib=1.0,
-        dtype=jnp.bfloat16,
-        page_size=16,
-    )
     with self.assertRaisesRegex(ValueError, r"An active JAX mesh is required"):
-      utils.derive_kv_geometry(cfg, num_kv_heads=8, head_dim=64)
+      utils.derive_kv_geometry(jnp.bfloat16, num_kv_heads=8, head_dim=64)
 
   def test_derive_kv_geometry(self):
-    cfg = configs.CacheConfig(
-        max_device_size_gib=1.0,
-        dtype=jnp.bfloat16,
-        page_size=16,
-    )
     with jax.set_mesh(_create_mesh()):
-      element_shape = utils.derive_kv_geometry(cfg, num_kv_heads=8, head_dim=64)
+      element_shape = utils.derive_kv_geometry(
+          jnp.bfloat16, num_kv_heads=8, head_dim=64
+      )
     self.assertEqual(element_shape, (8, 2, 64))
 
   def test_derive_kv_geometry_pads_kv_heads_to_tp_size(self):
-    cfg = configs.CacheConfig(
-        max_device_size_gib=1.0,
-        dtype=jnp.bfloat16,
-        page_size=16,
-    )
     with jax.set_mesh(_create_mesh()):
-      element_shape = utils.derive_kv_geometry(cfg, num_kv_heads=1, head_dim=64)
+      element_shape = utils.derive_kv_geometry(
+          jnp.bfloat16, num_kv_heads=1, head_dim=64
+      )
     self.assertEqual(element_shape, (2, 2, 64))
 
   def test_derive_kv_geometry_invalid_tp_divisibility_raises(self):
-    cfg = configs.CacheConfig(
-        max_device_size_gib=1.0,
-        dtype=jnp.bfloat16,
-        page_size=16,
-    )
     with jax.set_mesh(_create_mesh((4,), ("tp",))):
       with self.assertRaisesRegex(
           ValueError, r"tp_size \(4\) must be divisible"
       ):
-        utils.derive_kv_geometry(cfg, num_kv_heads=3, head_dim=64)
+        utils.derive_kv_geometry(jnp.bfloat16, num_kv_heads=3, head_dim=64)
       with self.assertRaisesRegex(
           ValueError, r"num_kv_heads \(6\) must be divisible"
       ):
-        utils.derive_kv_geometry(cfg, num_kv_heads=6, head_dim=64)
+        utils.derive_kv_geometry(jnp.bfloat16, num_kv_heads=6, head_dim=64)
 
   def test_derive_kv_geometry_invalid_kv_packing_divisibility_raises(self):
-    cfg = configs.CacheConfig(
-        max_device_size_gib=1.0,
-        dtype=jnp.int8,
-        page_size=16,
-    )
     with jax.set_mesh(_create_mesh()):
       with self.assertRaisesRegex(
           ValueError,
           r"2 \* \(num_kv_heads // tp_size\) \(2\) must be divisible by "
           r"kv_packing \(4\)\.",
       ):
-        utils.derive_kv_geometry(cfg, num_kv_heads=2, head_dim=64)
+        utils.derive_kv_geometry(jnp.int8, num_kv_heads=2, head_dim=64)
 
   @parameterized.named_parameters(
       dict(
@@ -218,36 +197,73 @@ class CacheSizingTest(parameterized.TestCase):
       utils.derive_cache_sharding()
 
   def test_compute_page_limits(self):
-    cfg = configs.CacheConfig(
-        max_device_size_gib=(1024 * 1024) / _GIB,
-        max_host_size_gib=(512 * 1024) / _GIB,
-        dtype=jnp.bfloat16,
-        page_size=16,
-    )
     with jax.set_mesh(_create_mesh((1,), ("tp",))):
-      element_shape = utils.derive_kv_geometry(cfg, num_kv_heads=8, head_dim=64)
+      element_shape = utils.derive_kv_geometry(
+          jnp.bfloat16, num_kv_heads=8, head_dim=64
+      )
       num_device_pages, num_host_pages = utils.compute_page_limits(
-          config=cfg,
+          max_device_size_gib=(1024 * 1024) / _GIB,
+          max_host_size_gib=(512 * 1024) / _GIB,
+          page_size=16,
+          dtype=jnp.bfloat16,
           element_shapes=(element_shape,) * 4,
           sharding=utils.derive_cache_sharding(),
       )
     self.assertEqual(num_device_pages, 8)
     self.assertEqual(num_host_pages, 4)
 
-  def test_compute_page_limits_empty_element_shapes_raises(self):
-    cfg = configs.CacheConfig(
-        max_device_size_gib=1.0,
-        dtype=jnp.bfloat16,
-        page_size=16,
-    )
-    with jax.set_mesh(_create_mesh()):
+  def test_compute_page_limits_invalid_inputs_raises(self):
+    with jax.set_mesh(_create_mesh((1,), ("tp",))):
+      sharding = utils.derive_cache_sharding()
+      elem = utils.derive_kv_geometry(jnp.bfloat16, num_kv_heads=8, head_dim=64)
       with self.assertRaisesRegex(
           ValueError, r"element_shapes must not be empty\."
       ):
         utils.compute_page_limits(
-            config=cfg,
+            max_device_size_gib=1.0,
+            page_size=16,
+            dtype=jnp.bfloat16,
             element_shapes=(),
-            sharding=utils.derive_cache_sharding(),
+            sharding=sharding,
+        )
+      with self.assertRaisesRegex(
+          ValueError, r"max_device_size_gib must be positive"
+      ):
+        utils.compute_page_limits(
+            max_device_size_gib=0.0,
+            page_size=16,
+            dtype=jnp.bfloat16,
+            element_shapes=(elem,),
+            sharding=sharding,
+        )
+      with self.assertRaisesRegex(
+          ValueError, r"max_host_size_gib cannot be negative"
+      ):
+        utils.compute_page_limits(
+            max_device_size_gib=1.0,
+            max_host_size_gib=-1.0,
+            page_size=16,
+            dtype=jnp.bfloat16,
+            element_shapes=(elem,),
+            sharding=sharding,
+        )
+      with self.assertRaisesRegex(ValueError, r"page_size must be positive"):
+        utils.compute_page_limits(
+            max_device_size_gib=1.0,
+            page_size=0,
+            dtype=jnp.bfloat16,
+            element_shapes=(elem,),
+            sharding=sharding,
+        )
+      with self.assertRaisesRegex(
+          ValueError, r"Cannot allocate 0 device pages"
+      ):
+        utils.compute_page_limits(
+            max_device_size_gib=10 / _GIB,
+            page_size=16,
+            dtype=jnp.bfloat16,
+            element_shapes=(elem,),
+            sharding=sharding,
         )
 
   # One page is 16 tokens * (16 KV heads * 64 head dim) * 2 bytes = 32 KiB.
@@ -298,17 +314,14 @@ class CacheSizingTest(parameterized.TestCase):
         (-0.2, expected_device_pages_one_byte_short, 2),
     ):
       with self.subTest(budget_offset=budget_offset), jax.set_mesh(mesh):
-        cfg = configs.CacheConfig(
-            max_device_size_gib=(8 * page_bytes + budget_offset) / _GIB,
-            max_host_size_gib=(3 * page_bytes + budget_offset) / _GIB,
-            dtype=jnp.bfloat16,
-            page_size=16,
-        )
         element_shape = utils.derive_kv_geometry(
-            cfg, num_kv_heads=8, head_dim=64
+            jnp.bfloat16, num_kv_heads=8, head_dim=64
         )
         num_device_pages, num_host_pages = utils.compute_page_limits(
-            config=cfg,
+            max_device_size_gib=(8 * page_bytes + budget_offset) / _GIB,
+            max_host_size_gib=(3 * page_bytes + budget_offset) / _GIB,
+            page_size=16,
+            dtype=jnp.bfloat16,
             element_shapes=(element_shape,),
             sharding=utils.derive_cache_sharding(),
         )
@@ -318,14 +331,9 @@ class CacheSizingTest(parameterized.TestCase):
   def test_compute_page_limits_heterogeneous_geometry(self):
     # Weighting each group's byte budget by its own per-page cost makes the
     # weight cancel, so both groups end up with the same page count.
-    cfg = configs.CacheConfig(
-        max_device_size_gib=(3 * (65536 + 16384)) / _GIB,
-        dtype=jnp.bfloat16,
-        page_size=16,
-    )
     with jax.set_mesh(_create_mesh((1,), ("tp",))):
       element_shapes = tuple(
-          utils.derive_kv_geometry(cfg, num_kv_heads, head_dim)
+          utils.derive_kv_geometry(jnp.bfloat16, num_kv_heads, head_dim)
           for num_kv_heads, head_dim in ((8, 64), (8, 64), (4, 32), (4, 32))
       )
       self.assertEqual(
@@ -333,7 +341,9 @@ class CacheSizingTest(parameterized.TestCase):
       )
 
       num_device_pages, _ = utils.compute_page_limits(
-          config=cfg,
+          max_device_size_gib=(3 * (65536 + 16384)) / _GIB,
+          page_size=16,
+          dtype=jnp.bfloat16,
           element_shapes=element_shapes,
           sharding=utils.derive_cache_sharding(),
       )
@@ -342,15 +352,14 @@ class CacheSizingTest(parameterized.TestCase):
   def test_compute_page_limits_is_multiple_of_dp_size(self):
     # Axis 0 of the pool is partitioned over dp, so a count that isn't a
     # multiple of dp_size would fail allocation with IndivisibleError.
-    cfg = configs.CacheConfig(
-        max_device_size_gib=(37 * 1024) / _GIB,
-        dtype=jnp.bfloat16,
-        page_size=16,
-    )
     with jax.set_mesh(_create_mesh((4,), ("dp",))):
-      element_shape = utils.derive_kv_geometry(cfg, num_kv_heads=2, head_dim=8)
+      element_shape = utils.derive_kv_geometry(
+          jnp.bfloat16, num_kv_heads=2, head_dim=8
+      )
       num_device_pages, _ = utils.compute_page_limits(
-          config=cfg,
+          max_device_size_gib=(37 * 1024) / _GIB,
+          page_size=16,
+          dtype=jnp.bfloat16,
           element_shapes=(element_shape,),
           sharding=utils.derive_cache_sharding(),
       )
@@ -461,39 +470,459 @@ class CacheSizingTest(parameterized.TestCase):
     # 0.5 * 32 GiB - 4 GiB (deduplicated across shards sharing buf_id) = 12 GiB.
     self.assertEqual(size_gib, 12.0)
 
+  def test_compute_group_page_limits_asymmetric_local_and_global(self):
+    budget_bytes = 59_592_687_616
+    with jax.set_mesh(_create_mesh((4,), ("tp",))):
+      local_shape = utils.derive_kv_geometry(
+          jnp.bfloat16, num_kv_heads=16, head_dim=256
+      )
+      global_shape = utils.derive_kv_geometry(
+          jnp.bfloat16, num_kv_heads=4, head_dim=512
+      )
+      sharding = utils.derive_cache_sharding()
+      specs = (
+          utils.CacheGroupSpec(
+              element_shape=local_shape, num_caches=50, window_size=1024
+          ),
+          utils.CacheGroupSpec(
+              element_shape=global_shape, num_caches=10, window_size=None
+          ),
+      )
+      (local_dev, local_host), (global_dev, global_host) = (
+          utils.compute_group_page_limits(
+              max_device_size_gib=budget_bytes / _GIB,
+              max_host_size_gib=0.0,
+              page_size=256,
+              dtype=jnp.bfloat16,
+              group_specs=specs,
+              sharding=sharding,
+              max_num_seqs=32,
+              max_chunked_prefill_length=1024,
+              num_scheduler_steps=8,
+          )
+      )
+    # Per-sequence active bound = cdiv(1024 + 1024 + 7, 256) + 1 = 10 pages ->
+    # 32 * 10 = 320 local pages, leaving remaining HBM for global attention.
+    self.assertEqual(local_dev, 320)
+    self.assertEqual(local_host, 0)
+    self.assertEqual(global_dev, 8166)
+    self.assertEqual(global_host, 0)
+    total_used_bytes = (
+        local_dev * 50 * 256 * (2 * 16 // 4) * 256 * 2
+        + global_dev * 10 * 256 * (2 * 4 // 4) * 512 * 2
+    )
+    self.assertLessEqual(total_used_bytes, budget_bytes)
+
+  def test_compute_group_page_limits_batched_token_bound(self):
+    with jax.set_mesh(_create_mesh((4,), ("tp",))):
+      local_shape = utils.derive_kv_geometry(
+          jnp.bfloat16, num_kv_heads=16, head_dim=256
+      )
+      global_shape = utils.derive_kv_geometry(
+          jnp.bfloat16, num_kv_heads=4, head_dim=512
+      )
+      sharding = utils.derive_cache_sharding()
+      specs = (
+          utils.CacheGroupSpec(
+              element_shape=local_shape, num_caches=50, window_size=1024
+          ),
+          utils.CacheGroupSpec(
+              element_shape=global_shape, num_caches=10, window_size=None
+          ),
+      )
+      (local_tight, _), (global_tight, _) = utils.compute_group_page_limits(
+          max_device_size_gib=64.0,
+          page_size=512,
+          dtype=jnp.bfloat16,
+          group_specs=specs,
+          sharding=sharding,
+          max_num_seqs=64,
+          max_chunked_prefill_length=1024,
+          num_scheduler_steps=16,
+          max_num_batched_tokens=4096,
+      )
+      (local_unbounded, _), (global_unbounded, _) = (
+          utils.compute_group_page_limits(
+              max_device_size_gib=64.0,
+              page_size=512,
+              dtype=jnp.bfloat16,
+              group_specs=specs,
+              sharding=sharding,
+              max_num_seqs=64,
+              max_chunked_prefill_length=1024,
+              num_scheduler_steps=16,
+          )
+      )
+    self.assertEqual(local_tight, 264)
+    self.assertEqual(local_unbounded, 384)
+    self.assertGreater(global_tight, global_unbounded)
+
+  def test_local_window_active_pages_zero_extra_and_subthreshold_budget(self):
+    # decode_pages = cdiv(65, 256) + 1 = 2; prefill_pages = cdiv(127, 256) + 1
+    # = 2 -> max_extra == 0.
+    self.assertEqual(
+        utils.local_window_active_pages(
+            window_size=64,
+            page_size=256,
+            max_num_seqs=4,
+            max_chunked_prefill_length=64,
+            num_scheduler_steps=1,
+            max_num_batched_tokens=128,
+        ),
+        8,
+    )
+    # prefill_pages = cdiv(320, 256) + 1 = 3 (max_extra == 1), while
+    # first_extra_tokens = 193 > max_num_batched_tokens = 64 -> k_max == 0.
+    self.assertEqual(
+        utils.local_window_active_pages(
+            window_size=64,
+            page_size=256,
+            max_num_seqs=4,
+            max_chunked_prefill_length=256,
+            num_scheduler_steps=1,
+            max_num_batched_tokens=64,
+        ),
+        8,
+    )
+    self.assertEqual(
+        utils.local_window_active_pages(
+            window_size=64,
+            page_size=256,
+            max_num_seqs=1,
+            max_chunked_prefill_length=256,
+            num_scheduler_steps=1,
+            max_num_batched_tokens=64,
+        ),
+        3,
+    )
+    # Boundary case where per_seq (6) exceeds decode_pages (5) at chunk size 2.
+    self.assertEqual(
+        utils.local_window_active_pages(
+            window_size=15,
+            page_size=4,
+            max_num_seqs=1,
+            max_chunked_prefill_length=2,
+            num_scheduler_steps=1,
+            max_num_batched_tokens=100,
+        ),
+        utils.local_window_active_pages_per_seq(
+            window_size=15,
+            page_size=4,
+            max_chunked_prefill_length=2,
+            num_scheduler_steps=1,
+        ),
+    )
+    # Exact threshold where two 2-token prefills fit in a 4-token budget.
+    self.assertEqual(
+        utils.local_window_active_pages(
+            window_size=15,
+            page_size=4,
+            max_num_seqs=2,
+            max_chunked_prefill_length=2,
+            num_scheduler_steps=1,
+            max_num_batched_tokens=4,
+        ),
+        12,
+    )
+    # Multi-step decode dominates when chunked prefill is disabled (7 > 3).
+    self.assertEqual(
+        utils.local_window_active_pages_per_seq(
+            window_size=8,
+            page_size=4,
+            max_chunked_prefill_length=0,
+            num_scheduler_steps=4,
+        ),
+        5,
+    )
+
+  def test_compute_group_page_limits_uniform_fallbacks_and_dp_alignment(self):
+    page_bytes = 32 * 1024
+    dp_group_bytes = 16 * 1024
+    with jax.set_mesh(_create_mesh((2, 2), ("dp", "tp"))):
+      elem = utils.derive_kv_geometry(jnp.bfloat16, num_kv_heads=8, head_dim=64)
+      sharding = utils.derive_cache_sharding()
+      specs = (
+          utils.CacheGroupSpec(
+              element_shape=elem, num_caches=1, window_size=16
+          ),
+          utils.CacheGroupSpec(
+              element_shape=elem, num_caches=1, window_size=None
+          ),
+      )
+      tight_budget_bytes = 40 * dp_group_bytes - 1
+      (tight_local, _), (tight_global, _) = utils.compute_group_page_limits(
+          max_device_size_gib=tight_budget_bytes / _GIB,
+          max_host_size_gib=0.0,
+          page_size=16,
+          dtype=jnp.bfloat16,
+          group_specs=specs,
+          sharding=sharding,
+          max_num_seqs=2,
+          max_chunked_prefill_length=16,
+          num_scheduler_steps=1,
+      )
+      self.assertEqual((tight_local + tight_global) // 2, 39)
+      self.assertLessEqual(
+          ((tight_local + tight_global) // 2) * dp_group_bytes,
+          tight_budget_bytes,
+      )
+      dev_gib = (40 * page_bytes) / _GIB
+      host_gib = (20 * page_bytes) / _GIB
+      uniform_dev, uniform_host = utils.compute_page_limits(
+          max_device_size_gib=dev_gib,
+          max_host_size_gib=host_gib,
+          page_size=16,
+          dtype=jnp.bfloat16,
+          element_shapes=(elem, elem),
+          sharding=sharding,
+      )
+      self.assertEqual(
+          utils.compute_group_page_limits(
+              max_device_size_gib=dev_gib,
+              max_host_size_gib=host_gib,
+              page_size=16,
+              dtype=jnp.bfloat16,
+              group_specs=specs,
+              sharding=sharding,
+          ),
+          [(uniform_dev, uniform_host), (uniform_dev, uniform_host)],
+      )
+      (local_dev, local_host), (global_dev, global_host) = (
+          utils.compute_group_page_limits(
+              max_device_size_gib=dev_gib,
+              max_host_size_gib=host_gib,
+              page_size=16,
+              dtype=jnp.bfloat16,
+              group_specs=specs,
+              sharding=sharding,
+              max_num_seqs=2,
+              max_chunked_prefill_length=16,
+              num_scheduler_steps=1,
+          )
+      )
+      self.assertEqual(local_dev % 2, 0)
+      self.assertEqual(global_dev % 2, 0)
+      self.assertLess(local_dev, uniform_dev)
+      self.assertGreater(global_dev, uniform_dev)
+      self.assertEqual(local_host, 0)
+      self.assertEqual(global_host, 20)
+      # Sliding-only model also caps to active device pages with 0 host pages.
+      ((only_local_dev, only_local_host),) = utils.compute_group_page_limits(
+          max_device_size_gib=dev_gib,
+          max_host_size_gib=host_gib,
+          page_size=16,
+          dtype=jnp.bfloat16,
+          group_specs=(specs[0],),
+          sharding=sharding,
+          max_num_seqs=2,
+          max_chunked_prefill_length=16,
+          num_scheduler_steps=1,
+      )
+      self.assertEqual(only_local_dev, local_dev)
+      self.assertEqual(only_local_host, 0)
+      # When active demand exceeds the uniform device limit, device pages cap
+      # at uniform while sliding layers still get 0 host pages.
+      (capped_local_dev, capped_local_host), (
+          capped_global_dev,
+          capped_global_host,
+      ) = utils.compute_group_page_limits(
+          max_device_size_gib=dev_gib,
+          max_host_size_gib=host_gib,
+          page_size=16,
+          dtype=jnp.bfloat16,
+          group_specs=specs,
+          sharding=sharding,
+          max_num_seqs=1000,
+          max_chunked_prefill_length=16,
+          num_scheduler_steps=1,
+      )
+      self.assertEqual(capped_local_dev, uniform_dev)
+      self.assertEqual(capped_global_dev, uniform_dev)
+      self.assertEqual(capped_local_host, 0)
+      self.assertEqual(capped_global_host, 20)
+
+  def test_compute_group_page_limits_invalid_inputs_raises(self):
+    with jax.set_mesh(_create_mesh()):
+      elem = utils.derive_kv_geometry(jnp.bfloat16, num_kv_heads=8, head_dim=64)
+      sharding = utils.derive_cache_sharding()
+      with self.assertRaisesRegex(ValueError, "group_specs must not be empty"):
+        utils.compute_group_page_limits(
+            max_device_size_gib=1.0,
+            page_size=16,
+            dtype=jnp.bfloat16,
+            group_specs=(),
+            sharding=sharding,
+        )
+      with self.assertRaisesRegex(ValueError, "num_caches must be positive"):
+        utils.compute_group_page_limits(
+            max_device_size_gib=1.0,
+            page_size=16,
+            dtype=jnp.bfloat16,
+            group_specs=(
+                utils.CacheGroupSpec(element_shape=elem, num_caches=0),
+            ),
+            sharding=sharding,
+        )
+      with self.assertRaisesRegex(ValueError, "window_size must be positive"):
+        utils.compute_group_page_limits(
+            max_device_size_gib=1.0,
+            page_size=16,
+            dtype=jnp.bfloat16,
+            group_specs=(
+                utils.CacheGroupSpec(
+                    element_shape=elem, num_caches=1, window_size=0
+                ),
+            ),
+            sharding=sharding,
+        )
+      with self.assertRaisesRegex(ValueError, "max_num_seqs must be positive"):
+        utils.compute_group_page_limits(
+            max_device_size_gib=1.0,
+            page_size=16,
+            dtype=jnp.bfloat16,
+            group_specs=(
+                utils.CacheGroupSpec(element_shape=elem, num_caches=1),
+            ),
+            sharding=sharding,
+            max_num_seqs=0,
+        )
+      with self.assertRaisesRegex(
+          ValueError, "max_num_batched_tokens must be positive"
+      ):
+        utils.compute_group_page_limits(
+            max_device_size_gib=1.0,
+            page_size=16,
+            dtype=jnp.bfloat16,
+            group_specs=(
+                utils.CacheGroupSpec(element_shape=elem, num_caches=1),
+            ),
+            sharding=sharding,
+            max_num_seqs=4,
+            max_num_batched_tokens=0,
+        )
+
 
 class ConfigAndSamplingParamsTest(parameterized.TestCase):
 
-  def test_to_cache_config_wires_host_size_gib(self):
+  def test_to_cache_configs_wires_host_size_gib(self):
     mesh = _create_mesh((1,), ("tp",))
+    # One page of (num_kv_heads=8, head_dim=64, bf16, page_size=16) = 32 KiB.
+    page_bytes = 32 * 1024
+    geometries = {
+        "layer_0": datatypes.CacheGeometry(num_kv_heads=8, head_dim=64)
+    }
     rollout_config = common_configs.RolloutConfig(
-        rollout_vanilla_v2_host_size_gib=2.5
+        rollout_vanilla_v2_kv_cache_page_size=16,
+        rollout_vanilla_v2_host_size_gib=(4 * page_bytes) / _GIB,
     )
     with mock.patch.object(
-        utils, "resolve_max_device_size_gib", return_value=8.0
+        utils,
+        "resolve_max_device_size_gib",
+        return_value=(10 * page_bytes) / _GIB,
     ):
-      cache_config = utils.to_cache_config(
-          rollout_config, jnp.bfloat16, mesh
+      cache_configs = utils.to_cache_configs(
+          rollout_config, jnp.bfloat16, mesh, geometries
       )
 
-    self.assertEqual(cache_config.max_device_size_gib, 8.0)
-    self.assertEqual(cache_config.max_host_size_gib, 2.5)
-    self.assertEqual(cache_config.dtype, jnp.bfloat16)
+    self.assertEqual(
+        cache_configs,
+        {
+            "layer_0": configs.CacheConfig(
+                num_device_pages=10,
+                num_host_pages=4,
+                page_size=16,
+                enable_prefix_caching=True,
+                dtype=jnp.bfloat16,
+            )
+        },
+    )
 
-  def test_to_cache_config_splits_host_size_gib_across_dp_ranks(self):
+  def test_to_cache_configs_splits_host_size_gib_across_dp_ranks(self):
     mesh = _create_mesh((4, 1), ("dp", "tp"))
+    page_bytes = 32 * 1024
+    geometries = {
+        "layer_0": datatypes.CacheGeometry(num_kv_heads=8, head_dim=64)
+    }
     rollout_config = common_configs.RolloutConfig(
-        rollout_vanilla_v2_host_size_gib=10.0
+        rollout_vanilla_v2_kv_cache_page_size=16,
+        rollout_vanilla_v2_host_size_gib=(20 * page_bytes) / _GIB,
     )
     with mock.patch.object(
-        utils, "resolve_max_device_size_gib", return_value=8.0
+        utils,
+        "resolve_max_device_size_gib",
+        return_value=(10 * page_bytes) / _GIB,
     ):
-      cache_config = utils.to_cache_config(
-          rollout_config, jnp.bfloat16, mesh
+      cache_configs = utils.to_cache_configs(
+          rollout_config, jnp.bfloat16, mesh, geometries
       )
 
-    self.assertEqual(cache_config.max_device_size_gib, 8.0)
-    self.assertEqual(cache_config.max_host_size_gib, 2.5)
+    # Device budget is per device (10 pages/rank); host splits 20 / 4 = 5.
+    self.assertEqual(cache_configs["layer_0"].num_device_pages, 10)
+    self.assertEqual(cache_configs["layer_0"].num_host_pages, 5)
+
+  def test_to_cache_configs_use_full_kvcache_for_sliding_window_toggle(self):
+    mesh = _create_mesh((1,), ("tp",))
+    # One page of (num_kv_heads=2, head_dim=16, float32, page_size=4) = 1 KiB.
+    page_bytes = 4 * 4 * 16 * 4
+    geometries = {
+        "local_0": datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=16, window_size=8
+        ),
+        "local_1": datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=16, window_size=8
+        ),
+        "global_0": datatypes.CacheGeometry(num_kv_heads=2, head_dim=16),
+    }
+    base_kwargs = dict(
+        rollout_vanilla_v2_kv_cache_page_size=4,
+        rollout_vanilla_v2_host_size_gib=(30 * page_bytes) / _GIB,
+        rollout_vanilla_v2_max_num_seqs=2,
+        rollout_vanilla_v2_max_num_batched_tokens=64,
+        rollout_vanilla_v2_chunked_prefill_length=32,
+        rollout_vanilla_v2_num_scheduler_steps=1,
+    )
+    with mock.patch.object(
+        utils,
+        "resolve_max_device_size_gib",
+        return_value=(90 * page_bytes) / _GIB,
+    ):
+      uniform_configs = utils.to_cache_configs(
+          common_configs.RolloutConfig(**base_kwargs),
+          jnp.float32,
+          mesh,
+          geometries,
+      )
+      compact_configs = utils.to_cache_configs(
+          common_configs.RolloutConfig(
+              **base_kwargs,
+              rollout_vanilla_v2_use_full_kvcache_for_sliding_window=False,
+          ),
+          jnp.float32,
+          mesh,
+          geometries,
+      )
+
+    # Default (True) splits device (90 / 3 = 30) and host (30 / 3 = 10) equally.
+    for name in geometries:
+      self.assertEqual(uniform_configs[name].num_device_pages, 30)
+      self.assertEqual(uniform_configs[name].num_host_pages, 10)
+
+    # False truncates chunked prefill to window_size=8 -> per_seq =
+    # cdiv(8 + 8, 4) + 1 = 5, 2 seqs -> 10 device pages & 0 host pages per
+    # local layer, redirecting 90 - 2 * 10 = 70 device pages and all 30 host
+    # pages to global_0.
+    for name in ("local_0", "local_1"):
+      self.assertEqual(compact_configs[name].num_device_pages, 10)
+      self.assertEqual(compact_configs[name].num_host_pages, 0)
+    self.assertEqual(compact_configs["global_0"].num_device_pages, 70)
+    self.assertEqual(compact_configs["global_0"].num_host_pages, 30)
+
+  def test_to_cache_configs_empty_geometries_raises(self):
+    mesh = _create_mesh((1,), ("tp",))
+    with self.assertRaisesRegex(ValueError, r"(?i)at least one cache"):
+      utils.to_cache_configs(
+          common_configs.RolloutConfig(), jnp.bfloat16, mesh, {}
+      )
 
   def test_to_scheduler_config_truncates_chunked_prefill_to_sliding_window(self):
     rollout_config = common_configs.RolloutConfig(

@@ -295,6 +295,12 @@ class RolloutConfig:
   # The number of model forward passes per engine step.
   rollout_vanilla_v2_num_scheduler_steps: int = 1
 
+  # Whether sliding-window layers receive the same KV cache allocation as
+  # global-attention layers. When False, sliding-window layers only allocate
+  # device pages for their active context (and no host pages), redirecting the
+  # remaining KV cache budget to global-attention layers.
+  rollout_vanilla_v2_use_full_kvcache_for_sliding_window: bool = True
+
   # Trajectory execution configs.
   episode_timeout: float = 600.0
   overlong_filter: bool = False

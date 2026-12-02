@@ -204,6 +204,7 @@ def make_engine(
     return_logits: bool = False,
     eos_token_ids: frozenset[int] = frozenset(),
     max_num_seqs: int = 4,
+    use_full_kvcache_for_sliding_window: bool = True,
     dp_mesh: jax.sharding.Mesh | None = None,
 ) -> engine_lib.LLMEngine:
   """Returns an engine running `transformer`, a `PagedSumTransformer` if None.
@@ -221,6 +222,8 @@ def make_engine(
     return_logits: Whether requests return logits.
     eos_token_ids: The tokens that finish a request.
     max_num_seqs: The sequence budget of each DP rank.
+    use_full_kvcache_for_sliding_window: Whether sliding-window layers share the
+      same KV cache size as global layers.
     dp_mesh: A mesh to split the KV caches into DP ranks over, one per device
       along its axes. None runs one rank on a single device.
   """
@@ -236,6 +239,9 @@ def make_engine(
       rollout_vanilla_v2_max_num_batched_tokens=max_num_batched_tokens,
       rollout_vanilla_v2_chunked_prefill_length=chunked_prefill_length,
       rollout_vanilla_v2_num_scheduler_steps=num_scheduler_steps,
+      rollout_vanilla_v2_use_full_kvcache_for_sliding_window=(
+          use_full_kvcache_for_sliding_window
+      ),
   )
   with mock.patch.object(
       utils, 'resolve_max_device_size_gib', return_value=max_device_size_gib

@@ -114,7 +114,9 @@ class LLMEngine:
     dtype = transformer.config.dtype  # pyrefly: ignore[missing-attribute]
 
     self._rollout_config = rollout_config
-    cache_config = utils.to_cache_config(rollout_config, dtype, mesh)
+    cache_configs = utils.to_cache_configs(
+        rollout_config, dtype, mesh, cache_geometries
+    )
     self._scheduler_config = utils.to_scheduler_config(
         rollout_config, cache_geometries
     )
@@ -128,7 +130,7 @@ class LLMEngine:
     eos_token_ids = frozenset(rollout_config.eos_tokens or ())
     self._dp_coordinators = tuple(
         dp_coordinator_lib.DPCoordinator(
-            cache_config=cache_config,
+            cache_configs=cache_configs,
             scheduler_config=self._scheduler_config,
             cache_geometries=cache_geometries,
             mesh=rank_mesh,

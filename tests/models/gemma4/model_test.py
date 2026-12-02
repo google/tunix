@@ -255,13 +255,14 @@ class ModelTest(parameterized.TestCase):
         },
     )
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ('tp',))
+    cache_config = generate_configs.CacheConfig(
+        num_device_pages=16,
+        page_size=4,
+        dtype=jnp.float32,
+    )
     with jax.set_mesh(mesh):
       manager = kv_cache_manager.KVCacheManager(
-          generate_configs.CacheConfig(
-              max_device_size_gib=(1 << 20) / (1 << 30),
-              page_size=4,
-              dtype=jnp.float32,
-          ),
+          {name: cache_config for name in geometries},
           geometries,
       )
     cache = manager.get_physical_pages()
