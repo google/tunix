@@ -770,6 +770,178 @@ _GIT_EXCLUDE_R2E_AND_OH_CMD = (
 )
 
 
+# Ported from nv-OpenHands `_deep_reset_to_base_commit`
+# (sdevare-nv/nv-OpenHands@25bacbc, evaluation/benchmarks/swe_bench/run_infer.py).
+# Task images are built with `git clone` + `git checkout <base_commit>`, so
+# branches, tags, remote-tracking refs, reflogs, and objects for commits after
+# base_commit (including the gold fix and its tests) remain in /testbed.
+def _deep_reset_cmd(base_ref: str) -> str:
+  """nv-OpenHands `deep_reset_cmd`: careful per-ref reset to BASE."""
+  return (
+      f"BASE=$(git rev-parse --verify {base_ref}) && "
+      'echo "Base commit: $BASE" && '
+      # Capture the branch HEAD currently points at (before we detach below).
+      # Falls back to `main` if HEAD is already detached on entry.
+      "ORIG_BRANCH=$(git symbolic-ref --short -q HEAD || echo main) && "
+      'echo "Original branch: $ORIG_BRANCH" && '
+      # Detach so the current branch can be moved safely.
+      'git checkout --detach "$BASE" && '
+      "echo && "
+      'echo "Resetting local branches that are descendants of base..." && '
+      # Keep local branches, but reset any branch after BASE back to BASE.
+      'git for-each-ref --format="%(refname)" refs/heads | while read -r'
+      " ref; do "
+      'tip="$(git rev-parse -q --verify "$ref^{commit}" 2>/dev/null || true)"; '
+      '[ -z "$tip" ] && continue; '
+      'if [ "$tip" != "$BASE" ] && git merge-base --is-ancestor "$BASE" "$tip";'
+      " then "
+      'echo "reset $ref -> $BASE"; '
+      'git update-ref "$ref" "$BASE"; '
+      "else "
+      'echo "keep $ref"; '
+      "fi; "
+      "done && "
+      "echo && "
+      'echo "Deleting tags, remote-tracking refs, stash, and other refs after'
+      ' base..." && '
+      # Delete non-local-branch refs after BASE.
+      'git for-each-ref --format="%(refname)" refs | while read -r ref; do '
+      'case "$ref" in refs/heads/*) continue ;; esac; '
+      'if git symbolic-ref -q "$ref" >/dev/null 2>&1; then '
+      'echo "skip symbolic ref $ref"; '
+      "continue; "
+      "fi; "
+      'tip="$(git rev-parse -q --verify "$ref^{commit}" 2>/dev/null || true)"; '
+      '[ -z "$tip" ] && continue; '
+      'if [ "$tip" != "$BASE" ] && git merge-base --is-ancestor "$BASE" "$tip";'
+      " then "
+      'echo "delete $ref"; '
+      'git update-ref -d "$ref"; '
+      "else "
+      'echo "keep $ref"; '
+      "fi; "
+      "done && "
+      "echo && "
+      'echo "Removing temporary Git operation refs..." && '
+      "git_dir=$(git rev-parse --git-dir) && "
+      'rm -f "$git_dir"/FETCH_HEAD "$git_dir"/ORIG_HEAD '
+      '"$git_dir"/MERGE_HEAD "$git_dir"/CHERRY_PICK_HEAD '
+      '"$git_dir"/REVERT_HEAD "$git_dir"/BISECT_HEAD '
+      '"$git_dir"/AUTO_MERGE && '
+      "echo && "
+      'echo "Expiring reflogs..." && '
+      "git reflog expire --expire=now --expire-unreachable=now --all && "
+      "echo && "
+      'echo "Pruning unreachable objects..." && '
+      "git repack -ad && "
+      "git prune --expire=now && "
+      "git gc --prune=now && "
+      "echo && "
+      'echo "Checking out $ORIG_BRANCH at base..." && '
+      'git checkout -B "$ORIG_BRANCH" "$BASE" && '
+      "echo && "
+      'echo "Done." && '
+      'echo "Local branches were preserved." && '
+      'echo "Tags/remotes/other refs after base were deleted."'
+  )
+
+
+def _nuclear_reset_cmd(base_ref: str) -> str:
+  """nv-OpenHands `nuclear_reset_cmd`: batch-delete fallback."""
+  return (
+      f"BASE=$(git rev-parse --verify {base_ref}) && "
+      "ORIG_BRANCH=$(git symbolic-ref --short -q HEAD || echo main) && "
+      'echo "Base commit: $BASE, restoring branch: $ORIG_BRANCH" && '
+      # Detach so we can freely delete every branch.
+      'git checkout --detach "$BASE" && '
+      # One git invocation deletes all tags/remotes/stash/notes.
+      'echo "Batch-deleting all tags, remote-tracking refs, stash,'
+      ' notes..." && '
+      'git for-each-ref --format="delete %(refname)" '
+      "refs/tags refs/remotes refs/stash refs/notes 2>/dev/null "
+      "| git update-ref --stdin && "
+      # One git invocation deletes all local branches.
+      'echo "Batch-deleting all local branches..." && '
+      'git for-each-ref --format="delete %(refname)" refs/heads '
+      "| git update-ref --stdin && "
+      # Strip transient operation refs.
+      "git_dir=$(git rev-parse --git-dir) && "
+      'rm -f "$git_dir"/FETCH_HEAD "$git_dir"/ORIG_HEAD '
+      '"$git_dir"/MERGE_HEAD "$git_dir"/CHERRY_PICK_HEAD '
+      '"$git_dir"/REVERT_HEAD "$git_dir"/BISECT_HEAD '
+      '"$git_dir"/AUTO_MERGE && '
+      # Now nothing reaches past base; reflog + gc to reclaim space.
+      "git reflog expire --expire=now --expire-unreachable=now --all && "
+      "git repack -ad && "
+      "git prune --expire=now && "
+      "git gc --prune=now && "
+      # Recreate the original branch at base and check it out.
+      'git checkout -B "$ORIG_BRANCH" "$BASE" && '
+      'echo "Nuclear cleanup done. Only $ORIG_BRANCH at base remains."'
+  )
+
+
+def deep_reset_to_base_commit(
+    target: Any, base_commit: str, repo_path: str = "/testbed"
+) -> None:
+  """Removes git history after `base_commit` so the agent cannot read it.
+
+  Mirrors nv-OpenHands `_deep_reset_to_base_commit`: remove remotes, run the
+  careful per-ref reset (falling back to a batch delete of all refs if it
+  fails, e.g. on repos with thousands of tags), then expire reflogs and
+  `git gc --prune=now`. HEAD ends on the original branch at `base_commit`.
+
+  Args:
+    target: OpenHands workspace or R2E-Gym environment to run commands in.
+    base_commit: Task base commit. Falls back to the current HEAD if empty.
+    repo_path: Path of the task repository inside the container.
+
+  Raises:
+    RuntimeError: If removing git remotes fails.
+  """
+  if target is None:
+    return
+  base_ref = shlex.quote(f"{base_commit or 'HEAD'}^{{commit}}")
+  cd = f"cd {shlex.quote(repo_path)} && "
+
+  def _run(cmd: str, timeout: float) -> tuple[str, int]:
+    return _unpack_exec_output(_exec_in_sandbox(target, cd + cmd, timeout))
+
+  out, code = _run(
+      'for remote_name in $(git remote); do git remote remove "${remote_name}";'
+      " done",
+      timeout=600.0,
+  )
+  if code != 0:
+    raise RuntimeError(f"[SWEEnv] Failed to remove git remotes: {out}")
+
+  out, code = _run(_deep_reset_cmd(base_ref), timeout=600.0)
+  if code != 0:
+    logging.warning(
+        "[SWEEnv] deep_reset_cmd failed (exit_code=%s); falling back to"
+        " batch-delete of all non-current refs: %s",
+        code,
+        out,
+    )
+    out, code = _run(_nuclear_reset_cmd(base_ref), timeout=600.0)
+    if code != 0:
+      logging.warning("[SWEEnv] nuclear_reset_cmd failed: %s", out)
+
+  # Expire reflog so past HEAD positions cannot be walked.
+  out, code = _run(
+      "git reflog expire --expire=now --all && "
+      "git reflog expire --expire-unreachable=now --all",
+      timeout=600.0,
+  )
+  if code != 0:
+    logging.warning("[SWEEnv] Failed to expire reflog: %s", out)
+
+  # Prune objects for commits after base_commit, which are now unreachable.
+  out, code = _run("git gc --prune=now", timeout=900.0)
+  if code != 0:
+    logging.warning("[SWEEnv] Failed to git gc --prune=now: %s", out)
+
+
 def hide_r2e_tests_for_rollout(
     target: Any, entry: Optional[dict[str, Any]] = None
 ) -> None:
@@ -792,6 +964,7 @@ def hide_r2e_tests_for_rollout(
           entry["base_commit"] = lines[-1]
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.warning("[SWEEnv] Failed to hide R2E tests for rollout: %s", e)
+  deep_reset_to_base_commit(target, resolve_base_commit(entry))
 
 
 def setup_openhands_workspace(
@@ -870,6 +1043,7 @@ def setup_openhands_workspace(
             entry["base_commit"] = lines[-1]
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.warning("[SWEEnv] Failed to set up repository in workspace: %s", e)
+  deep_reset_to_base_commit(workspace, resolve_base_commit(entry))
 
 
 def restore_r2e_tests_for_reward(target: Any) -> None:
