@@ -377,6 +377,27 @@ class ScoredGroup:
         )
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _TiedDroppedGroup:
+  """Compact scalar reward summary for a tied-reward dropped group."""
+
+  valid_reward_sum: float
+  valid_reward_count: int
+  is_all_correct: bool
+
+
+@dataclasses.dataclass(kw_only=True)
+class _TiedDropStepStats:
+  """Per-step scalar counters and reward totals for tied-reward dropped groups."""
+
+  groups_count: int = 0
+  trajectories_count: int = 0
+  reward_sum: float = 0.0
+  reward_count: int = 0
+  all_correct_groups: int = 0
+  all_wrong_groups: int = 0
+
+
 def _scored_group_batch_idx(group: ScoredGroup) -> int:
   """Extracts the prompt-batch index for a `ScoredGroup`."""
   return trajectory_queue_manager.default_batch_idx_fn(group.items[0])
@@ -642,12 +663,11 @@ class StandardRLProgram(RLProgram):
           num_generations=self.num_generations,
           batch_config=self.batch_config,
       )
-    # Per-step tied-reward drop counts for
+    # Per-step tied-reward drop counters and scalar reward totals for
     # `algo_config.drop_zero_variance_groups`, plus the current run of
     # consecutive drops. Tracked as scalars so dropped `TrajectoryItem`s are
     # never retained in host RAM across the step.
-    self._tied_dropped_groups_count = 0
-    self._tied_dropped_trajectories_count = 0
+    self._tied_drop_stats = _TiedDropStepStats()
     self._consecutive_tied_groups = 0
     self.max_staleness = max_staleness
     self.max_version_span = max_version_span
@@ -1098,7 +1118,7 @@ class StandardRLProgram(RLProgram):
       self,
       group: Sequence[datatypes.TrajectoryItem],
       rollout_ready_mono: float | None = None,
-  ) -> ScoredGroup | None:
+  ) -> ScoredGroup | _TiedDroppedGroup:
     """Scores a trajectory group and builds its RLTrainerPayloads and ScoredGroup off-loop.
 
     Args:
@@ -1107,18 +1127,24 @@ class StandardRLProgram(RLProgram):
         rollouts became ready, or `None` when unknown.
 
     Returns:
-      The `ScoredGroup`, or `None` when `algo_config.drop_zero_variance_groups`
-      is on and the group's rewards tie.
+      The `ScoredGroup`, or a `_TiedDroppedGroup` scalar summary when
+      `algo_config.drop_zero_variance_groups` is on and the group's rewards tie.
     """
     critique_start = time.monotonic()
     rewards, group_reward_log_metrics = self._score_group(group)
+    valid_mask = [item.is_valid for item in group]
     if (
         self.algo_config.drop_zero_variance_groups
-        and advantages_lib.tied_rewards(
-            rewards, [item.is_valid for item in group]
-        )
+        and advantages_lib.tied_rewards(rewards, valid_mask)
     ):
-      return None
+      rewards_arr = np.asarray(rewards, dtype=np.float64)
+      usable = np.asarray(valid_mask, dtype=bool) & np.isfinite(rewards_arr)
+      valid_rewards = rewards_arr[usable]
+      return _TiedDroppedGroup(
+          valid_reward_sum=float(np.sum(valid_rewards)),
+          valid_reward_count=int(valid_rewards.size),
+          is_all_correct=bool(float(np.mean(valid_rewards)) > 0.5),
+      )
     payloads = payload_builder.create_trainer_payloads(
         group,
         rewards=rewards,
@@ -1142,7 +1168,21 @@ class StandardRLProgram(RLProgram):
         reward_log_metrics=group_reward_log_metrics,
     )
 
-  def _drop_tied_group(self, group: list[datatypes.TrajectoryItem]) -> None:
+  def _reset_tied_drop_step_stats(self) -> None:
+    """Resets per-step scalar accumulators for tied-reward dropped groups."""
+    self._tied_drop_stats = _TiedDropStepStats()
+
+  def _take_tied_drop_step_stats(self) -> _TiedDropStepStats:
+    """Atomically returns and resets per-step tied-reward drop statistics."""
+    stats = self._tied_drop_stats
+    self._tied_drop_stats = _TiedDropStepStats()
+    return stats
+
+  def _drop_tied_group(
+      self,
+      group: list[datatypes.TrajectoryItem],
+      dropped: _TiedDroppedGroup,
+  ) -> None:
     """Drops a tied-reward group so a replacement prompt can be dispatched.
 
     Frees the group's dispatch slot and staged MoE routing refs via
@@ -1151,6 +1191,7 @@ class StandardRLProgram(RLProgram):
 
     Args:
       group: Raw trajectory items of the dropped prompt group.
+      dropped: Scalar reward summary for the dropped group.
 
     Raises:
       RuntimeError: If `algo_config.max_consecutive_filtered_groups` groups in
@@ -1160,8 +1201,14 @@ class StandardRLProgram(RLProgram):
         "[pipeline] DROP reason=tied_rewards prompt_id=%s", group[0].prompt_id
     )
     self._on_raw_group_filtered(group)
-    self._tied_dropped_groups_count += 1
-    self._tied_dropped_trajectories_count += len(group)
+    self._tied_drop_stats.groups_count += 1
+    self._tied_drop_stats.trajectories_count += len(group)
+    self._tied_drop_stats.reward_sum += dropped.valid_reward_sum
+    self._tied_drop_stats.reward_count += dropped.valid_reward_count
+    if dropped.is_all_correct:
+      self._tied_drop_stats.all_correct_groups += 1
+    else:
+      self._tied_drop_stats.all_wrong_groups += 1
     self._consecutive_tied_groups += 1
     limit = self.algo_config.max_consecutive_filtered_groups
     if limit is not None and self._consecutive_tied_groups >= limit:
@@ -1189,8 +1236,8 @@ class StandardRLProgram(RLProgram):
         scored_group = await asyncio.to_thread(
             self._critique_group, group, rollout_ready_mono
         )
-        if scored_group is None:
-          self._drop_tied_group(group)
+        if isinstance(scored_group, _TiedDroppedGroup):
+          self._drop_tied_group(group, scored_group)
           continue
         self._consecutive_tied_groups = 0
         if self._relay is not None:
@@ -1263,8 +1310,7 @@ class StandardRLProgram(RLProgram):
       log_step: int,
       sampler_agreement: dict[str, tuple[Any, list[Any]]] | None = None,
       filtered_groups: Sequence[Sequence[datatypes.TrajectoryItem]] = (),
-      tied_dropped_groups_count: int = 0,
-      tied_dropped_trajectories_count: int = 0,
+      tied_drop_stats: _TiedDropStepStats | None = None,
       step_times: step_telemetry.StepTimes | None = None,
       reward_log_metrics: Sequence[RewardLogMetrics] = (),
       trainer_data_waits: Sequence[tuple[float, float | None]] = (),
@@ -1387,9 +1433,11 @@ class StandardRLProgram(RLProgram):
           tag = "rollout/" + tag.removeprefix("generation/")
         self._log_metric(tag, val, log_step)
 
-    filtered_groups_count = len(filtered_groups) + tied_dropped_groups_count
+    tied_drop_stats = tied_drop_stats or _TiedDropStepStats()
+    filtered_groups_count = len(filtered_groups) + tied_drop_stats.groups_count
     filtered_trajectories_count = (
-        sum(len(g) for g in filtered_groups) + tied_dropped_trajectories_count
+        sum(len(g) for g in filtered_groups)
+        + tied_drop_stats.trajectories_count
     )
     self._log_metric(
         "rollout/filtered_groups_count",
@@ -1426,14 +1474,44 @@ class StandardRLProgram(RLProgram):
         name: float(agg_fn(np.concatenate(values)))
         for name, (agg_fn, values) in reward_metrics_accum.items()
     }
+    if "rewards/mean" in reward_metrics_accum:
+      kept_vals = np.concatenate(reward_metrics_accum["rewards/mean"][1])
+      kept_vals = kept_vals[np.isfinite(kept_vals)]
+      kept_sum = float(np.sum(kept_vals))
+      kept_count = int(kept_vals.size)
+    else:
+      kept_sum = 0.0
+      kept_count = 0
+    # `rewards/kept_mean` is the mean over trained trajectories; `rewards/mean`
+    # also includes valid trajectories from tied-reward groups dropped by
+    # dynamic sampling so the curve tracks unfiltered rollout quality.
+    has_reward_metrics = "rewards/mean" in step_reward_metrics
+    if kept_count > 0:
+      reward_mean = kept_sum / kept_count
+      if self.algo_config.drop_zero_variance_groups:
+        step_reward_metrics["rewards/kept_mean"] = reward_mean
+    elif has_reward_metrics:
+      # Preserve NaN when valid trajectories exist but rewards are non-finite.
+      reward_mean = step_reward_metrics["rewards/mean"]
+    else:
+      reward_mean = 0.0
+    total_reward_count = kept_count + tied_drop_stats.reward_count
+    if total_reward_count > 0:
+      reward_mean_all = (
+          kept_sum + tied_drop_stats.reward_sum
+      ) / total_reward_count
+      step_reward_metrics["rewards/mean"] = reward_mean_all
+    elif has_reward_metrics:
+      reward_mean_all = step_reward_metrics["rewards/mean"]
+    else:
+      reward_mean_all = 0.0
+    reward_std = (
+        step_reward_metrics["rewards/std"]
+        if "rewards/std" in step_reward_metrics
+        else 0.0
+    )
     for name, val in step_reward_metrics.items():
       self._log_metric(name, val, log_step)
-    # A step whose groups all lack valid trajectories has no reward summary.
-    reward_mean, reward_std = (
-        (step_reward_metrics["rewards/mean"], step_reward_metrics["rewards/std"])
-        if "rewards/mean" in step_reward_metrics
-        else (0.0, 0.0)
-    )
 
     # --- Advantage Metrics ---
     advantage_mean = float(np.mean(step_advantages)) if step_advantages else 0.0
@@ -1588,6 +1666,7 @@ class StandardRLProgram(RLProgram):
 
     return {
         "reward_mean": reward_mean,
+        "reward_mean_all": reward_mean_all,
         "reward_std": reward_std,
         "advantage_mean": advantage_mean,
         "advantage_std": advantage_std,
@@ -2160,8 +2239,7 @@ class StandardRLProgram(RLProgram):
           await _maybe_save_checkpoint()
 
         if not all_step_items:
-          self._tied_dropped_groups_count = 0
-          self._tied_dropped_trajectories_count = 0
+          self._reset_tied_drop_step_stats()
           logging.info(
               "Dataset exhausted at step %d before max_steps.", current_step
           )
@@ -2204,14 +2282,21 @@ class StandardRLProgram(RLProgram):
 
         step_time_sec = time.monotonic() - step_start_time
 
-        tied_dropped_groups_count = self._tied_dropped_groups_count
-        tied_dropped_trajectories_count = self._tied_dropped_trajectories_count
-        self._tied_dropped_groups_count = 0
-        self._tied_dropped_trajectories_count = 0
+        tied_drop_stats = self._take_tied_drop_step_stats()
         if self.algo_config.drop_zero_variance_groups:
           self._log_metric(
               "rollout/tied_rewards_dropped_groups_count",
-              float(tied_dropped_groups_count),
+              float(tied_drop_stats.groups_count),
+              current_step,
+          )
+          self._log_metric(
+              "rollout/filtered_all_correct_groups",
+              float(tied_drop_stats.all_correct_groups),
+              current_step,
+          )
+          self._log_metric(
+              "rollout/filtered_all_wrong_groups",
+              float(tied_drop_stats.all_wrong_groups),
               current_step,
           )
         filtered_groups = await self._drain_filtered_groups()
@@ -2236,8 +2321,7 @@ class StandardRLProgram(RLProgram):
             log_step=current_step,
             sampler_agreement=step_sampler_agreement,
             filtered_groups=filtered_groups,
-            tied_dropped_groups_count=tied_dropped_groups_count,
-            tied_dropped_trajectories_count=tied_dropped_trajectories_count,
+            tied_drop_stats=tied_drop_stats,
             step_times=step_times,
             reward_log_metrics=step_reward_log_metrics,
             trainer_data_waits=trainer_data_waits,
@@ -2267,11 +2351,13 @@ class StandardRLProgram(RLProgram):
         perplexity_val = metrics_summary["perplexity_val"]
         if self.mode == Mode.TRAIN:
           logging.info(
-              "Train step %d - loss: %s - reward_mean: %.4f - advantage_mean:"
-              " %.4f - perplexity: %s - step_time: %.2fs",
+              "Train step %d - loss: %s - reward_mean: %.4f - reward_mean_all:"
+              " %.4f - advantage_mean: %.4f - perplexity: %s - step_time:"
+              " %.2fs",
               current_step,
               f"{loss_val:.4f}" if loss_val is not None else "N/A",
               metrics_summary["reward_mean"],
+              metrics_summary["reward_mean_all"],
               metrics_summary["advantage_mean"],
               f"{perplexity_val:.4f}" if perplexity_val is not None else "N/A",
               step_time_sec,
@@ -2385,8 +2471,7 @@ class StandardRLProgram(RLProgram):
         await asyncio.gather(*tasks, return_exceptions=True)
       with self._assembler_lock:
         self.assembler.reset()
-      self._tied_dropped_groups_count = 0
-      self._tied_dropped_trajectories_count = 0
+      self._reset_tied_drop_step_stats()
       self._consecutive_tied_groups = 0
       if self._relay is not None:
         await self._relay.teardown(suppress_errors=not completed_cleanly)
