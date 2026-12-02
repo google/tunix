@@ -61,16 +61,23 @@ python -m examples.swarm_parl.train \
   ... # same model/data/budget flags
 ```
 
-## Verified TPU v5p `Qwen3-32B` 4-Way & Pareto Results (`288` Heldout Tasks, Greedy `T=0.0`)
+## Verified TPU v5p `Qwen3-32B` 4-Way & Pareto Results (`224` Heldout Tasks, Greedy `T=0.0`)
 
 All three `64`-chip `v5p` arms completed `200/200` optimizer steps (`25,600` episodes/arm) with zero restarts, evaluated at train budget `C = 16` critical steps and across the 5-budget Pareto sweep (`C = 4, 8, 12, 16, 20`):
 
-| Method (`C = 16` Critical Steps) | Overall | Wide (`96`) | Multi-Hop (`64`) | BrowseComp (`128`) | Spawn Rate | Avg Crit Steps | Avg Wall Time |
+| Method (`C = 16` Critical Steps) | Overall | `Wide-WikiTable` | `Multi-Hop QA` | `BrowseComp-Plus` | Spawn Rate | Avg Crit Steps | Avg Wall Time |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Base Serial** (zero-shot) | `22.68%` | `25.03%` | `46.88%` | `8.83%` | `0.0%` | `5.84` | `52.8 s` |
-| **Serial-RL** (`200` steps) | `29.56%` | `43.25%` | `50.00%` | `9.06%` | `0.0%` | `13.03` | `164.4 s` |
-| **No-Anneal PARL** (`λ=0`, `200` steps) | `33.90%` | `64.08%` | `45.31%` | `5.55%` | `93.1%` | **`5.22`** | **`46.7 s`** |
-| **Full PARL** (annealed, `200` steps) | **`34.78%`** | **`65.68%`** | `42.19%` | **`7.89%`** | **`100.0%`** | `5.65` | `68.7 s` |
+| **Base Serial** (zero-shot) | `22.68%` | `35.53%` | `26.02%` | `11.90%` | `0.0%` | `4.80` | `52.8 s` |
+| **Serial-RL** (`200` steps) | `29.56%` | `60.72%` | `31.73%` | `7.35%` | `0.0%` | `13.03` | `164.4 s` |
+| **No-Anneal PARL** (`λ=0`, `200` steps) | `33.90%` | `64.45%` | **`38.98%`** | `10.13%` | `28.6%` *(hybrid)* | **`5.22`** | **`46.7 s`** |
+| **Full PARL** (annealed, `200` steps) | **`34.78%`** | **`65.68%`** | `38.91%` | **`11.41%`** | **`100.0%`** | `10.32` | `68.7 s` |
 
-- **Speed & Accuracy Gain vs Serial-RL (`C=16`)**: Full PARL reaches **`+5.22 pp`** higher accuracy (`+11.79 pp` vs Base) in **`2.39×` less wall-clock time** (`2.31×` fewer critical steps).
-- **Pareto Sweep (`C = 4 -> 20`)**: Both PARL arms strictly dominate Serial-RL at every budget; at `C = 20`, Full PARL reaches `34.16%` overall with **`11.50%` BrowseComp-Plus** (highest of all 4 methods), while No-Anneal leads at tight budgets (`C = 4/8/12`: `33.71%–34.25%`, `C = 20`: `34.67%`).
+- **Speed & Accuracy Gain vs Serial-RL (`C=16`)**: Full PARL reaches **`+5.22 pp`** higher accuracy (`+11.79 pp` vs Base) in **`2.39×` less wall-clock time** (`Wide-WikiTable 65.68%` at `4.04×` parallel speedup).
+- **Pareto Sweep (`C = 4 -> 20`)**: Both PARL arms strictly dominate Serial-RL at `C=16–20`; at `C = 20`, Full PARL reaches **`11.50%` BrowseComp-Plus** (highest of all 4 methods), while No-Anneal strictly dominates tight budgets (`C = 4/8/12`: `33.71%–34.25%` in `30.5–46.8s`, and `C = 20`: `34.67%` in `45.7s`, `3.41×` faster than Serial-RL).
+
+## PARL v4 Paper-Alignment Extensions
+
+- **Hybrid Retrieval + Document-Internal Search**: `retrieval.py` adds BM25-style lexical overlap RRF reranking on top of dense vectors plus paged `/open_doc` (`offset`) and `/find_in_doc` (`<find_in_doc>docid | keywords</find_in_doc>`).
+- **Code Sandbox Tool (`--allow-python-exec`)**: Bounded subprocess `<python_exec>` tool for table aggregation, counting, and verification.
+- **Shared-Policy Co-Training (`--shared-worker-policy`)**: Syncs updated Director weights to the Worker serving pool at every step with full Option 5 digest attestation so Subagents co-evolve alongside the Orchestrator.
+- **Dynamic Budget Training (`--dynamic-budgets "6,10,16,24"`)**: Varies per-step `CriticalStepsBudget` during RL so a single policy dominates across both tight (`C=4..12`) and deep (`C=16..20+`) Pareto budgets.

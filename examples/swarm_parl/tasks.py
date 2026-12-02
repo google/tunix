@@ -164,6 +164,51 @@ def _load_browsecomp_rows(browsecomp_dir: Path | None) -> list[dict[str, Any]]:
   return rows
 
 
+def _coerce_widesearch_row(item: Any) -> list[str]:
+  if isinstance(item, list):
+    return [s for x in item if (s := str(x).strip())]
+  if isinstance(item, dict):
+    vals = [s for v in item.values() if (s := str(v).strip())]
+    return [" ".join(vals), *vals] if vals else []
+  txt = str(item).strip()
+  return [txt] if txt else []
+
+
+def _extract_widesearch_answers(rec: dict[str, Any]) -> list[list[str]]:
+  raw_items = rec.get("sub_answers") or rec.get("rows") or rec.get("answers") or []
+  return [row for item in raw_items if (row := _coerce_widesearch_row(item))]
+
+
+def load_widesearch_tasks(
+    widesearch_path: Path | None, *, corpus: str = "wiki18"
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+  """Loads official WideSearch-format JSONL rows into PARL `(public, private)` splits."""
+  if widesearch_path is None or not Path(widesearch_path).is_file():
+    return [], {}
+  pub_list: list[dict[str, Any]] = []
+  priv_map: dict[str, dict[str, Any]] = {}
+  for idx, line in enumerate(Path(widesearch_path).read_text(encoding="utf-8").splitlines()):
+    if not line.strip():
+      continue
+    rec = json.loads(line)
+    tid = str(rec.get("instance_id", rec.get("id", f"ws-{idx}")))
+    question = str(rec.get("query", rec.get("question", rec.get("prompt", "")))).strip()
+    sub_answers = _extract_widesearch_answers(rec)
+    if not question or not sub_answers:
+      continue
+    pub_list.append({
+        "id": tid,
+        "public": {
+            "question": question,
+            "kind": "widesearch",
+            "corpus": str(rec.get("corpus", corpus)),
+            "n_parts": len(sub_answers),
+        },
+    })
+    priv_map[tid] = {"kind": "widesearch", "sub_answers": sub_answers}
+  return pub_list, priv_map
+
+
 def _make_wide_item(
     items: list[dict[str, Any]], task_id: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:

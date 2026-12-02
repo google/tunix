@@ -118,6 +118,22 @@ remain attention context. Prompt/tool/received-message tokens receive no loss.
 The local repair CLI defaults to unshaped binary reward and no optional masks.
 It does not reproduce Avalon's full organisation harness, context compaction,
 private training environments, data/SFT pipeline, GKPO branch, curriculum
+
+## Option 5 + DeepSWE K8s Sandbox Adapter (`deepswe_adapter.py`)
+
+To move beyond the 2-file JSON repair DSL onto real multi-file repository repair
+(SWE-bench / Multi-SWE-bench) with preemptive wall-clock deadlines on TPU:
+
+- `DeepSweCollectiveEnvironment` (`examples/swarm_repair/deepswe_adapter.py`) adapts
+  Tunix's `examples.deepswe.swe_env.SWEEnv` (Kubernetes `SandboxFleet` / Docker
+  `RepoEnv`) to `custom_collective.Environment`, exposing `file_editor`, `search`,
+  and `execute_bash` with serialized atomic tool execution and `compute_reward()`
+  anytime settlement at `finish()` or deadline.
+- `make_option5_collective_generator(...)` connects `custom_collective.run_environment`
+  to **Option 5 `EpisodeRuntime`** over an async-cancellable `VllmSampler`, giving
+  digest attestation, two-level concurrency admission, and real asyncio cancellation.
+- See `configs/qwen3_4b_option5_swe.json` for the 64-chip TPU `v5p` 4-mode
+  (`single`, `independent`, `fixed`, `swarm`) RLCR/CISPO profile.
 schedules, or model scale. The generic adapter's direct mailboxes and notes are
 also a subset of the paper's channels, archive and permission-management tools.
 

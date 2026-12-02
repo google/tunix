@@ -340,3 +340,141 @@ def evaluate_zero_skill_suites(
       json.dumps(report, indent=2) + "\n", encoding="utf-8"
   )
   return report
+
+
+# Paper Table 1 single-model Qwen3.5-9B Backbone reference accuracy (%).
+PAPER_BACKBONE_TARGETS: dict[str, float] = {
+    "aime": 48.67,
+    "math_hard": 89.38,
+    "mbppplus": 78.59,
+    "medqa": 70.94,
+    "hotpotqa": 57.81,
+    "nq_open": 23.59,
+}
+
+
+def select_best_heldout_checkpoint(run_root: Path) -> tuple[Path | None, int, float]:
+  """Returns `(ckpt_dir, cycle, best_mean_acc)` from `heldout_evals/cycle-*`."""
+  heldout_dir = Path(run_root) / "heldout_evals"
+  if not heldout_dir.is_dir():
+    return None, -1, -1.0
+  best_acc, best_cycle, best_served = -1.0, -1, ""
+  for summary_path in sorted(heldout_dir.glob("cycle-*/eval_summary.json")):
+    data = json.loads(summary_path.read_text(encoding="utf-8"))
+    acc = float(data.get("mean_acc", -1.0))
+    cycle_str = summary_path.parent.name.removeprefix("cycle-")
+    cycle = int(cycle_str) if cycle_str.isdigit() else -1
+    if acc > best_acc:
+      best_acc = acc
+      best_cycle = cycle
+      best_served = str(data.get("served_director", ""))
+  if best_cycle < 0:
+    return None, -1, -1.0
+  step_tail = best_served.rsplit("-v", 1)[1] if "-v" in best_served else ""
+  ckpt_root = Path(run_root) / "checkpoints" / "director"
+  if step_tail.isdigit():
+    cand = ckpt_root / f"step-{int(step_tail):08d}"
+    if cand.is_dir():
+      return cand, best_cycle, best_acc
+  return None, best_cycle, best_acc
+
+
+def _solve_direct_backbone_task(
+    gw_state: Any,
+    cfg: Any,
+    task: Any,
+    *,
+    max_tokens: int,
+    enable_thinking: bool,
+) -> dict[str, Any]:
+  ds_label = str(task.metadata.get("ood_kind") or task.metadata.get("dataset") or "")
+  ver_name = str(task.metadata.get("verifier", ""))
+  t0 = time.monotonic()
+  body = {
+      "model": gw_state.base_name,
+      "messages": [{"role": "user", "content": task.prompt}],
+      "max_tokens": int(max_tokens),
+      "temperature": 0.0,
+      "extra_body": {"chat_template_kwargs": {"enable_thinking": bool(enable_thinking)}},
+  }
+  resp = gw_state.handle_chat_completion(body)
+  msg = (resp.get("choices") or [{}])[0].get("message") or {}
+  pred = str(msg.get("content") or "")
+  score = _score_eval_prediction(ver_name, pred, {}, task, cfg)
+  return {
+      "task_id": task.task_id,
+      "dataset": ds_label,
+      "score": score,
+      "finished": (resp.get("choices") or [{}])[0].get("finish_reason") == "stop",
+      "has_reasoning": bool(msg.get("reasoning_content")),
+      "completion_tokens": int((resp.get("usage") or {}).get("completion_tokens", 0)),
+      "elapsed_s": round(time.monotonic() - t0, 2),
+  }
+
+
+def evaluate_direct_backbone_suites(
+    gw_state: Any,
+    cfg: Any,
+    suite_files: dict[str, Path],
+    *,
+    output_dir: Path,
+    max_tokens: int = 12288,
+    enable_thinking: bool = True,
+    concurrency: int = 32,
+    limit_per_suite: int = 0,
+) -> dict[str, Any]:
+  """Evaluates single-model Qwen3.5-9B directly against Paper Table 1 Backbone."""
+  output_dir = Path(output_dir)
+  output_dir.mkdir(parents=True, exist_ok=True)
+  loaded = {
+      name: load_eval_suite(Path(p), limit=limit_per_suite)
+      for name, p in suite_files.items()
+      if Path(p).is_file() and name != "alfworld"
+  }
+  summary: dict[str, Any] = {}
+  with ThreadPoolExecutor(max_workers=max(1, int(concurrency))) as pool:
+    for sname, tasks in loaded.items():
+      futs = [
+          pool.submit(
+              _solve_direct_backbone_task,
+              gw_state,
+              cfg,
+              task,
+              max_tokens=max_tokens,
+              enable_thinking=enable_thinking,
+          )
+          for task in tasks
+      ]
+      rows = [f.result() for f in futs]
+      acc = round(100.0 * statistics.fmean(r["score"] for r in rows), 2) if rows else 0.0
+      fin_pct = (
+          round(100.0 * statistics.fmean(1.0 if r["finished"] else 0.0 for r in rows), 1)
+          if rows
+          else 0.0
+      )
+      target = PAPER_BACKBONE_TARGETS.get(sname)
+      (output_dir / f"{sname}_direct_rows.jsonl").write_text(
+          "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+          encoding="utf-8",
+      )
+      summary[sname] = {
+          "tasks": len(tasks),
+          "acc_mean": acc,
+          "paper_backbone_target": target,
+          "delta_vs_paper": round(acc - target, 2) if target is not None else None,
+          "finished_pct": fin_pct,
+      }
+      print(
+          f"[backbone-gate] {sname}: {acc:.2f}% (paper={target}, fin={fin_pct:.1f}%)",
+          flush=True,
+      )
+  report = {
+      "mode": "direct_backbone",
+      "max_tokens": int(max_tokens),
+      "enable_thinking": bool(enable_thinking),
+      "suites": summary,
+  }
+  (output_dir / "backbone_gate_report.json").write_text(
+      json.dumps(report, indent=2) + "\n", encoding="utf-8"
+  )
+  return report

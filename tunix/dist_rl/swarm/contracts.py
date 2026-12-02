@@ -241,12 +241,13 @@ class PolicySpec:
       cls,
       learner: str,
       *,
+      capture_logprobs: bool = True,
       fidelity: ServingFidelity | None = None,
   ) -> "PolicySpec":
     return cls(
         kind="follow",
         learner=learner,
-        capture_logprobs=True,
+        capture_logprobs=capture_logprobs,
         fidelity=fidelity,
     )
 

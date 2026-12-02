@@ -19,6 +19,8 @@ import asyncio
 import dataclasses
 import json
 import re
+import subprocess
+import sys
 from typing import Any
 import urllib.request
 
@@ -30,7 +32,30 @@ _PARALLEL_RE = re.compile(r"<parallel>(.*?)</parallel>", re.DOTALL | re.IGNORECA
 _ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL | re.IGNORECASE)
 _SEARCH_RE = re.compile(r"<search>(.*?)</search>", re.DOTALL | re.IGNORECASE)
 _OPEN_DOC_RE = re.compile(r"<open_doc>(.*?)</open_doc>", re.DOTALL | re.IGNORECASE)
+_FIND_DOC_RE = re.compile(r"<find_in_doc>(.*?)</find_in_doc>", re.DOTALL | re.IGNORECASE)
+_PYTHON_RE = re.compile(r"<python_exec>(.*?)</python_exec>", re.DOTALL | re.IGNORECASE)
 _REPORT_RE = re.compile(r"<report>(.*?)</report>", re.DOTALL | re.IGNORECASE)
+
+
+def run_python_sandbox(code: str, *, timeout_s: float = 5.0) -> str:
+  """Executes bounded pure-Python snippets for table aggregation & math checks."""
+  src = str(code or "").strip()
+  if not src:
+    return "Empty python_exec code."
+  try:
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", src],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+  except subprocess.TimeoutExpired:
+    return f"python_exec timed out after {timeout_s:.1f}s."
+  out = (proc.stdout or "").strip()
+  err = (proc.stderr or "").strip()
+  combined = out if not err else f"{out}\n[stderr] {err}".strip()
+  return (combined or "(no output)")[:1500]
 
 
 def director_system_prompt(
@@ -126,7 +151,9 @@ class HttpWikiSearchEnv:
       top_k: int = 3,
   ) -> None:
     self.endpoint = endpoint
-    self.open_doc_endpoint = endpoint.rsplit("/", 1)[0] + "/open_doc"
+    base = endpoint.rsplit("/", 1)[0]
+    self.open_doc_endpoint = base + "/open_doc"
+    self.find_in_doc_endpoint = base + "/find_in_doc"
     self.top_k = int(top_k)
 
   def _post_json(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -171,11 +198,23 @@ class HttpWikiSearchEnv:
       hdr += f" ({url})"
     return f"{hdr}\n{body}"
 
+  def _find_in_doc_sync(self, docid: str, query: str) -> str:
+    data = self._post_json(
+        self.find_in_doc_endpoint, {"docid": docid, "query": query, "max_matches": 5}
+    )
+    if not data.get("found"):
+      return f"Document {docid} not found."
+    matches = data.get("matches") or []
+    return "\n---\n".join(matches) if matches else f"No matches for '{query}' in {docid}."
+
   async def search(self, query: str, *, corpus: str = "wiki18") -> str:
     return await asyncio.to_thread(self._search_sync, query, corpus)
 
   async def open_doc(self, docid: str, *, corpus: str = "browsecomp") -> str:
     return await asyncio.to_thread(self._open_doc_sync, docid, corpus)
+
+  async def find_in_doc(self, docid: str, query: str) -> str:
+    return await asyncio.to_thread(self._find_in_doc_sync, docid, query)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -232,13 +271,50 @@ def _parse_subagent_list(raw: str, max_wave_width: int) -> tuple[SubagentSpec, .
   return tuple(specs[:max_wave_width])
 
 
+def _parse_find_in_doc_arg(raw: str) -> tuple[str, str]:
+  txt = raw.strip()
+  try:
+    obj = json.loads(txt)
+    if isinstance(obj, dict):
+      return str(obj.get("docid", "")).strip(), str(obj.get("query", "")).strip()
+  except json.JSONDecodeError:
+    pass
+  if "|" in txt:
+    did, q = txt.split("|", 1)
+    return did.strip(), q.strip()
+  parts = txt.split(None, 1)
+  return (parts[0], parts[1]) if len(parts) == 2 else (txt, "")
+
+
+def _parse_direct_tool_action(body: str) -> DirectorCommand | None:
+  if (py_m := _PYTHON_RE.search(body)) and py_m.group(1).strip():
+    return DirectorCommand(
+        is_final=False, is_valid=True, action_kind="python_exec", query=py_m.group(1).strip()
+    )
+  if (find_m := _FIND_DOC_RE.search(body)) and find_m.group(1).strip():
+    did, q = _parse_find_in_doc_arg(find_m.group(1))
+    if did:
+      return DirectorCommand(
+          is_final=False, is_valid=True, action_kind="find_in_doc", docid=did, query=q
+      )
+  if (open_m := _OPEN_DOC_RE.search(body)) and open_m.group(1).strip():
+    return DirectorCommand(
+        is_final=False, is_valid=True, action_kind="open_doc", docid=open_m.group(1).strip()
+    )
+  if (srch_m := _SEARCH_RE.search(body)) and srch_m.group(1).strip():
+    return DirectorCommand(
+        is_final=False, is_valid=True, action_kind="search", query=srch_m.group(1).strip()
+    )
+  return None
+
+
 def parse_director_action(
     text: str,
     *,
     max_wave_width: int = 4,
     allow_direct_tools: bool = True,
 ) -> DirectorCommand:
-  """Parses Director `<answer>`, `<spawn_wave>`, `<parallel>`, `<search>`, or `<open_doc>`."""
+  """Parses Director `<answer>`, `<spawn_wave>`, `<search>`, `<open_doc>`, `<find_in_doc>`, or `<python_exec>`."""
   body = _strip_thinking(text)
   ans_m = _ANSWER_RE.search(body)
   if ans_m:
@@ -258,22 +334,9 @@ def parse_director_action(
             subagents=specs,
         )
   if allow_direct_tools:
-    open_m = _OPEN_DOC_RE.search(body)
-    if open_m and open_m.group(1).strip():
-      return DirectorCommand(
-          is_final=False,
-          is_valid=True,
-          action_kind="open_doc",
-          docid=open_m.group(1).strip(),
-      )
-    srch_m = _SEARCH_RE.search(body)
-    if srch_m and srch_m.group(1).strip():
-      return DirectorCommand(
-          is_final=False,
-          is_valid=True,
-          action_kind="search",
-          query=srch_m.group(1).strip(),
-      )
+    direct = _parse_direct_tool_action(body)
+    if direct is not None:
+      return direct
   return DirectorCommand(
       is_final=True, is_valid=False, answer=body.strip(), action_kind="invalid"
   )
@@ -314,16 +377,33 @@ async def _env_open_doc(env: Any, docid: str, corpus: str) -> str:
   return f"open_doc unavailable for {docid}"
 
 
+async def _env_find_in_doc(env: Any, docid: str, query: str) -> str:
+  if hasattr(env, "find_in_doc"):
+    return await env.find_in_doc(docid, query)
+  return f"find_in_doc unavailable for {docid}"
+
+
 async def _maybe_exec_tool(
     env: Any,
     text: str,
     corpus: str,
     *,
     allow_open: bool,
+    allow_python: bool = False,
     fallback_query: str = "",
 ) -> str | None:
+  if allow_python:
+    py_m = _PYTHON_RE.search(text)
+    if py_m and py_m.group(1).strip():
+      out = await asyncio.to_thread(run_python_sandbox, py_m.group(1).strip())
+      return f"PythonExec output:\n{out}"
   if env is None:
     return None
+  find_m = _FIND_DOC_RE.search(text) if allow_open else None
+  if find_m:
+    did, q = _parse_find_in_doc_arg(find_m.group(1))
+    if did:
+      return f"FindInDoc({did}, {q}):\n{await _env_find_in_doc(env, did, q)}"
   open_m = _OPEN_DOC_RE.search(text) if allow_open else None
   if open_m:
     did = open_m.group(1).strip()
@@ -389,7 +469,14 @@ async def _exec_director_step(
     corpus: str,
     dual_mode: bool,
     max_worker_steps: int,
+    allow_python: bool = False,
 ) -> list[str]:
+  if cmd.action_kind == "python_exec" and allow_python:
+    out = await asyncio.to_thread(run_python_sandbox, cmd.query)
+    return [f"[Direct PythonExec]\n{out}"]
+  if cmd.action_kind == "find_in_doc" and ctx.env is not None:
+    obs = await _env_find_in_doc(ctx.env, cmd.docid, cmd.query)
+    return [f"[Direct FindInDoc: {cmd.docid} | {cmd.query[:80]}]\n{obs}"]
   if cmd.action_kind == "search" and ctx.env is not None:
     obs = await _env_search(ctx.env, cmd.query, corpus)
     return [f"[Direct Search: {cmd.query[:120]}]\n{obs}"]
@@ -416,6 +503,7 @@ async def parl_episode_workflow(
     max_worker_steps: int = 2,
     dual_mode: bool = False,
     enable_thinking: bool = False,
+    allow_python: bool = False,
 ) -> str:
   """Kimi K2.5 PARL orchestrator over Option 5 `ctx.parallel` + `CriticalSteps`."""
   question = str(task["question"])
@@ -423,10 +511,25 @@ async def parl_episode_workflow(
   sys_prompt = director_system_prompt(
       max_wave_width, dual_mode=dual_mode, allow_open_doc=(corpus == "browsecomp")
   )
+  if allow_python:
+    sys_prompt += (
+        "\nYou may also run bounded Python calculations or table aggregation via "
+        "<python_exec>code</python_exec>."
+    )
+  if corpus == "browsecomp" and dual_mode:
+    sys_prompt += (
+        "\nTo search inside a long document without truncation, use "
+        "<find_in_doc>docid | keywords</find_in_doc>."
+    )
   notes: list[str] = []
   last_answer = ""
   for wave_idx in range(max_waves):
-    body = f"Question:\n{question}"
+    budget_note = (
+        f"[Remaining CriticalSteps: {ctx.remaining_critical_steps}]\n"
+        if ctx.remaining_critical_steps is not None
+        else ""
+    )
+    body = f"{budget_note}Question:\n{question}"
     if notes:
       body += "\n\nEvidence & Subagent Reports:\n" + "\n".join(notes)
     near_end = wave_idx + 1 == max_waves or (
@@ -449,8 +552,13 @@ async def parl_episode_workflow(
     last_answer = _strip_thinking(decision.text)
     notes.extend(
         await _exec_director_step(
-            cmd, decision, ctx,
-            corpus=corpus, dual_mode=dual_mode, max_worker_steps=max_worker_steps,
+            cmd,
+            decision,
+            ctx,
+            corpus=corpus,
+            dual_mode=dual_mode,
+            max_worker_steps=max_worker_steps,
+            allow_python=allow_python,
         )
     )
   return last_answer

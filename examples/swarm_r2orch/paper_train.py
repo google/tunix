@@ -146,12 +146,14 @@ def render_paper_toml(
   return out_path
 
 
-def configure_paper_environment(data_root: Path, upstream_root: Path) -> None:
+def configure_paper_environment(
+    data_root: Path, upstream_root: Path, *, output_ceiling: int = 12288
+) -> None:
   src_dir = str(upstream_root / "src")
   if src_dir not in sys.path:
     sys.path.insert(0, src_dir)
   os.environ.setdefault("R2ORCH_DIRECTOR_CONTEXT_MODE", "append_only")
-  os.environ.setdefault("R2ORCH_OUTPUT_CEILING", "4096")
+  os.environ.setdefault("R2ORCH_OUTPUT_CEILING", str(int(output_ceiling)))
   os.environ.setdefault("R2ORCH_RECOVERY_ATTEMPTS", "0")
   os.environ.setdefault("R2ORCH_ALLOWED_PHYSICAL_GPUS", "0,1,2,3")
   os.environ["ALFWORLD_DATA"] = str(Path(data_root) / "alfworld")
@@ -743,6 +745,39 @@ def build_selfplay_args(
   return parser.parse_args(argv)
 
 
+def run_backbone_alignment_gate(
+    *,
+    rendered_toml: Path,
+    upstream_root: Path,
+    run_root: Path,
+    gw_state: paper_serving.R2OrchTpuGatewayState,
+    concurrency: int,
+    max_tokens: int = 12288,
+    limit_per_suite: int = 0,
+) -> dict[str, Any]:
+  """Runs the single-model Qwen3.5-9B Backbone Gate against Paper Table 1."""
+  from r2orch.application import load_adaptive_config  # pylint: disable=g-import-not-at-top
+
+  cfg = load_adaptive_config(rendered_toml)
+  iid_dir = upstream_root / "data/r2orch/test/iid"
+  ood_dir = upstream_root / "data/r2orch/test/ood"
+  suites = {p.stem: p for p in sorted(iid_dir.glob("*.jsonl"))}
+  for name in ("math_hard", "triviaqa", "musique"):
+    cand = ood_dir / f"{name}.jsonl"
+    if cand.is_file():
+      suites[name] = cand
+  return paper_eval.evaluate_direct_backbone_suites(
+      gw_state,
+      cfg,
+      suites,
+      output_dir=run_root / "backbone_gate",
+      max_tokens=max_tokens,
+      enable_thinking=True,
+      concurrency=concurrency,
+      limit_per_suite=limit_per_suite,
+  )
+
+
 def run_full_evaluations(
     *,
     rendered_toml: Path,
@@ -755,6 +790,7 @@ def run_full_evaluations(
     ood_runs: int,
     eval_base: bool,
     limit_per_suite: int = 0,
+    eval_best_checkpoint: bool = False,
 ) -> dict[str, Any]:
   prev_ceiling = os.environ.get("R2ORCH_OUTPUT_CEILING")
   os.environ["R2ORCH_OUTPUT_CEILING"] = "12288"
@@ -770,6 +806,7 @@ def run_full_evaluations(
         ood_runs=ood_runs,
         eval_base=eval_base,
         limit_per_suite=limit_per_suite,
+        eval_best_checkpoint=eval_best_checkpoint,
     )
   finally:
     if prev_ceiling is None:
@@ -790,6 +827,7 @@ def _run_full_evaluations_body(
     ood_runs: int,
     eval_base: bool,
     limit_per_suite: int = 0,
+    eval_best_checkpoint: bool = False,
 ) -> dict[str, Any]:
   from r2orch.application import load_adaptive_config  # pylint: disable=g-import-not-at-top
   from r2orch.selfplay_runtime import HuggingFaceTokenizer  # pylint: disable=g-import-not-at-top
@@ -862,6 +900,38 @@ def _run_full_evaluations_body(
       runs=ood_runs,
       limit_per_suite=limit_per_suite,
   )
+  if eval_best_checkpoint:
+    best_ckpt, best_cycle, best_acc = paper_eval.select_best_heldout_checkpoint(
+        run_root
+    )
+    if best_ckpt is not None and best_ckpt != dir_ckpt:
+      best_name = f"r2orch-director-best-c{best_cycle:04d}"
+      gw_state.load_adapter(best_name, str(best_ckpt))
+      results["best_heldout_meta"] = {
+          "cycle": best_cycle,
+          "heldout_mean_acc": best_acc,
+          "checkpoint": str(best_ckpt),
+      }
+      results["best_iid"] = paper_eval.evaluate_zero_skill_suites(
+          cfg,
+          tok,
+          iid_suites,
+          output_dir=run_root / "final_eval" / "best_iid",
+          served_director=best_name,
+          concurrency=concurrency,
+          runs=iid_runs,
+          limit_per_suite=limit_per_suite,
+      )
+      results["best_ood"] = paper_eval.evaluate_zero_skill_suites(
+          cfg,
+          tok,
+          ood_suites,
+          output_dir=run_root / "final_eval" / "best_ood",
+          served_director=best_name,
+          concurrency=concurrency,
+          runs=ood_runs,
+          limit_per_suite=limit_per_suite,
+      )
   (run_root / "final_eval" / "paper_comparison_report.json").write_text(
       json.dumps(results, indent=2) + "\n", encoding="utf-8"
   )
@@ -870,7 +940,11 @@ def _run_full_evaluations_body(
 
 def parse_cli() -> argparse.Namespace:
   p = argparse.ArgumentParser(description=__doc__)
-  p.add_argument("--mode", choices=("preflight", "train", "eval"), required=True)
+  p.add_argument(
+      "--mode",
+      choices=("preflight", "train", "eval", "backbone_eval"),
+      required=True,
+  )
   p.add_argument("--data-root", type=Path, required=True)
   p.add_argument("--upstream-root", type=Path, required=True)
   p.add_argument("--run-root", type=Path, required=True)
@@ -882,7 +956,9 @@ def parse_cli() -> argparse.Namespace:
   p.add_argument("--iid-runs", type=int, default=1)
   p.add_argument("--ood-runs", type=int, default=1)
   p.add_argument("--eval-base", action="store_true")
+  p.add_argument("--eval-best-checkpoint", action="store_true")
   p.add_argument("--eval-limit", type=int, default=0)
+  p.add_argument("--output-ceiling", type=int, default=12288)
   p.add_argument("--async-next-cycle", action="store_true")
   p.add_argument("--skip-final-eval", action="store_true")
   p.add_argument("--hbm-utilization", type=float, default=0.56)
@@ -940,7 +1016,9 @@ def reconcile_resume_state(run_root: Path) -> None:
 def main() -> int:
   args = parse_cli()
   reconcile_resume_state(args.run_root)
-  configure_paper_environment(args.data_root, args.upstream_root)
+  configure_paper_environment(
+      args.data_root, args.upstream_root, output_ceiling=args.output_ceiling
+  )
   rendered = render_paper_toml(
       upstream_root=args.upstream_root,
       data_root=args.data_root,
@@ -957,6 +1035,19 @@ def main() -> int:
   )
   hub: paper_trainer.SharedTunixLearnerHub = services["hub"]
   gw_state: paper_serving.R2OrchTpuGatewayState = services["gateway_state"]
+
+  if args.mode == "backbone_eval":
+    rep = run_backbone_alignment_gate(
+        rendered_toml=rendered,
+        upstream_root=args.upstream_root,
+        run_root=args.run_root,
+        gw_state=gw_state,
+        concurrency=args.eval_concurrency,
+        max_tokens=args.output_ceiling,
+        limit_per_suite=args.eval_limit,
+    )
+    print("[backbone_eval] COMPLETE:", json.dumps(rep), flush=True)
+    return 0
 
   import r2orch.training as r2_training  # pylint: disable=g-import-not-at-top
   import r2orch.training_cycle as r2_cycle  # pylint: disable=g-import-not-at-top
@@ -1034,6 +1125,7 @@ def main() -> int:
         ood_runs=args.ood_runs,
         eval_base=args.eval_base,
         limit_per_suite=args.eval_limit,
+        eval_best_checkpoint=args.eval_best_checkpoint,
     )
     return 0
 
@@ -1048,6 +1140,7 @@ def main() -> int:
       ood_runs=args.ood_runs,
       eval_base=args.eval_base,
       limit_per_suite=args.eval_limit,
+      eval_best_checkpoint=args.eval_best_checkpoint,
   )
   return 0
 

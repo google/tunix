@@ -146,6 +146,31 @@ def install_thread_local_vllm_contexts() -> None:
   vfc._tunix_tls_patched = True
 
 
+def split_qwen3_reasoning(raw_text: str) -> tuple[str | None, str]:
+  """Splits Qwen3/3.5 `<think>...</think>` blocks like vLLM's reasoning parser.
+
+  Handles three cases produced by Qwen3.5 chat templates:
+  1. Explicit `<think>reasoning</think>answer`.
+  2. Template-prefilled opening `<think>` where generation begins inside the
+     think block and emits `reasoning</think>answer`.
+  3. Truncated thinking (`<think>...` without closing tag): returns the
+     partial reasoning in `reasoning_content` and empty `content`.
+  """
+  if not raw_text:
+    return None, ""
+  close_tag = "</think>"
+  open_tag = "<think>"
+  if close_tag in raw_text:
+    head, tail = raw_text.split(close_tag, 1)
+    if open_tag in head:
+      head = head.split(open_tag, 1)[1]
+    return head.strip(), tail.lstrip("\n")
+  if open_tag in raw_text:
+    prefix, thought = raw_text.split(open_tag, 1)
+    return thought.strip(), prefix.strip()
+  return None, raw_text
+
+
 def build_qwen3p5_vllm_sampler(
     model_path: str | Path,
     tokenizer: Any,
@@ -156,6 +181,7 @@ def build_qwen3p5_vllm_sampler(
     free_kv_cache_during_weight_sync: bool = False,
     return_logprobs: bool = True,
     eos_tokens: list[int] | None = None,
+    enable_prefix_caching: bool = False,
 ) -> Any:
   """Creates a thread-safe server-mode `VllmSampler` on `mesh` (`tp=1`)."""
   from tunix.generate import vllm_sampler as vllm_lib  # pylint: disable=g-import-not-at-top
@@ -168,7 +194,7 @@ def build_qwen3p5_vllm_sampler(
       "model": str(model_path),
       "max_model_len": int(max_model_len),
       "generation_config": "vllm",
-      "enable_prefix_caching": False,
+      "enable_prefix_caching": bool(enable_prefix_caching),
       "hf_overrides": {"architectures": ["Qwen3_5ForCausalLM"]},
       "max_num_seqs": 64,
       "max_num_batched_tokens": 8192,
@@ -414,8 +440,16 @@ class R2OrchTpuGatewayState:
         body, extra, self.max_model_len, len(prompt_ids)
     )
     out = sampler(prompt_token_ids=[prompt_ids], **gen_args)
+    parse_reasoning = (
+        tmpl_kwargs.get("enable_thinking", True) is not False
+        and not tmpl_kwargs.get("director_append_only", False)
+    )
     return self._decode_sampler_response(
-        model_name, prompt_ids, out, want_lp=bool(body.get("logprobs"))
+        model_name,
+        prompt_ids,
+        out,
+        want_lp=bool(body.get("logprobs")),
+        parse_reasoning=parse_reasoning,
     )
 
   def _decode_sampler_response(
@@ -425,15 +459,20 @@ class R2OrchTpuGatewayState:
       out: Any,
       *,
       want_lp: bool,
+      parse_reasoning: bool = False,
   ) -> dict[str, Any]:
     comp_ids = [int(t) for t in np.asarray(out.tokens[0]).reshape(-1)]
     raw_lps = out.logprobs[0] if out.logprobs else None
     lps = [float(v) for v in raw_lps] if raw_lps is not None else [0.0] * len(comp_ids)
     stopped = bool(comp_ids and comp_ids[-1] in self.eos_ids)
     visible_ids = comp_ids[:-1] if stopped else comp_ids
-    content = self.hf_tokenizer.decode(
+    raw_content = self.hf_tokenizer.decode(
         visible_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
     )
+    reasoning_content: str | None = None
+    content = raw_content
+    if parse_reasoning:
+      reasoning_content, content = split_qwen3_reasoning(raw_content)
     lp_payload = (
         [
             {**self._token_logprob_entry(tid, lp), "top_logprobs": []}
@@ -448,6 +487,7 @@ class R2OrchTpuGatewayState:
         prompt_ids=prompt_ids,
         comp_ids=comp_ids,
         content=content,
+        reasoning_content=reasoning_content,
         finish_reason="stop" if stopped else "length",
         content_logprobs=lp_payload,
     )
@@ -519,10 +559,14 @@ def _format_openai_completion(
     content: str,
     finish_reason: str,
     content_logprobs: list[dict[str, Any]] | None,
+    reasoning_content: str | None = None,
 ) -> dict[str, Any]:
+  message: dict[str, Any] = {"role": "assistant", "content": content}
+  if reasoning_content is not None:
+    message["reasoning_content"] = reasoning_content
   choice: dict[str, Any] = {
       "index": 0,
-      "message": {"role": "assistant", "content": content},
+      "message": message,
       "finish_reason": finish_reason,
       "token_ids": comp_ids,
       "logprobs": (

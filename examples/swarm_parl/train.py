@@ -417,6 +417,9 @@ def parse_args() -> argparse.Namespace:
   p.add_argument("--max-wave-width", type=int, default=12)
   p.add_argument("--max-worker-steps", type=int, default=4)
   p.add_argument("--dual-mode", action="store_true")
+  p.add_argument("--shared-worker-policy", action="store_true")
+  p.add_argument("--allow-python-exec", action="store_true")
+  p.add_argument("--dynamic-budgets", default="")
   p.add_argument("--enable-thinking", action="store_true")
   p.add_argument("--wide-min-width", type=int, default=6)
   p.add_argument("--wide-max-width", type=int, default=10)
@@ -628,6 +631,7 @@ def _boot_parl_stack(args: argparse.Namespace) -> dict[str, Any]:
       "dir_engine": dir_engine,
       "wrk_engine": wrk_engine,
       "dir_mesh": part.director_mesh,
+      "wrk_mesh": part.worker_mesh,
       "ret_server": ret_server,
   }
 
@@ -711,6 +715,7 @@ def _build_recipe(
         max_worker_steps=args.max_worker_steps,
         dual_mode=args.dual_mode,
         enable_thinking=args.enable_thinking,
+        allow_python=args.allow_python_exec,
     )
     step_fn = parl_grpo(
         target="director",
@@ -722,16 +727,71 @@ def _build_recipe(
         mode=CollectionMode.STRICT_BUNDLE,
         max_policy_lag=0,
     )
+  worker_binding = (
+      PolicySpec.follow(
+          "director", capture_logprobs=False, fidelity=dir_fidelity
+      )
+      if args.shared_worker_policy
+      else PolicySpec.fixed(init_snap)
+  )
   return Recipe(
       workflow=wf,
       learners={"director": LearnerSpec.full("director", init_snap, fidelity=dir_fidelity)},
       bindings={
           "director": PolicySpec.follow("director", fidelity=dir_fidelity),
-          "worker": PolicySpec.fixed(init_snap),
+          "worker": worker_binding,
       },
       grade=parl_tasks.grade_parl_episode,
       train_step=step_fn,
       budget=CriticalStepsBudget(limit=args.max_critical_steps),
+  )
+
+
+def _parse_int_csv(raw: str) -> tuple[int, ...]:
+  return tuple(int(x) for x in str(raw or "").split(",") if x.strip())
+
+
+def _recipe_for_step(
+    base_recipe: Recipe, step_id: int, dyn_budgets: tuple[int, ...]
+) -> Recipe:
+  if not dyn_budgets:
+    return base_recipe
+  return dataclasses.replace(
+      base_recipe,
+      budget=CriticalStepsBudget(limit=dyn_budgets[step_id % len(dyn_budgets)]),
+  )
+
+
+def _publish_parl_weights(
+    stack: dict[str, Any],
+    dir_wrapper: _VllmParlSamplerWrapper,
+    wrk_wrapper: _VllmParlSamplerWrapper,
+    model_slug: str,
+    versions: dict[str, int],
+    *,
+    shared_worker: bool,
+) -> None:
+  new_rev = versions["director"]
+  _sync_actor_to_vllm(stack["actor"], stack["dir_engine"], stack["dir_mesh"])
+  dir_wrapper.digest = f"{model_slug}-v{new_rev}"
+  if shared_worker:
+    _sync_actor_to_vllm(stack["actor"], stack["wrk_engine"], stack["wrk_mesh"])
+    wrk_wrapper.digest = f"{model_slug}-v{new_rev}"
+
+
+def _make_snapshot_bundle(
+    step_id: int,
+    cur_snap: SnapshotRef,
+    init_snap: SnapshotRef,
+    shared_worker: bool,
+) -> SnapshotBundle:
+  return SnapshotBundle(
+      step_id=step_id,
+      role_snapshots={
+          "director": cur_snap,
+          "worker": cur_snap if shared_worker else init_snap,
+      },
+      learner_snapshots={"director": cur_snap},
   )
 
 
@@ -849,21 +909,25 @@ def main() -> int:
   )
   print(f"[parl-base-serial] {json.dumps(base_serial)}", flush=True)
 
-  def _publish(versions: dict[str, int]) -> None:
-    new_rev = versions["director"]
-    _sync_actor_to_vllm(stack["actor"], stack["dir_engine"], stack["dir_mesh"])
-    dir_wrapper.digest = f"{model_slug}-v{new_rev}"
+  _publish = lambda versions: _publish_parl_weights(
+      stack,
+      dir_wrapper,
+      wrk_wrapper,
+      model_slug,
+      versions,
+      shared_worker=args.shared_worker_policy,
+  )
 
+  dyn_budgets = _parse_int_csv(args.dynamic_budgets)
   for step_id in range(args.num_steps):
     t0 = time.monotonic()
     cur_snap = SnapshotRef(
         model_id=args.model_id, revision=step_id, digest=dir_wrapper.digest
     )
-    bundle = SnapshotBundle(
-        step_id=step_id,
-        role_snapshots={"director": cur_snap, "worker": init_snap},
-        learner_snapshots={"director": cur_snap},
+    bundle = _make_snapshot_bundle(
+        step_id, cur_snap, init_snap, args.shared_worker_policy
     )
+    step_recipe = _recipe_for_step(recipe, step_id, dyn_budgets)
     eval_metrics: dict[str, float] = {}
     if step_id == 0 or (args.eval_every > 0 and step_id % args.eval_every == 0):
       raw_ev = asyncio.run(
@@ -888,7 +952,7 @@ def main() -> int:
         step_id=step_id,
         tasks=batch_tasks,
         private_examples=train_priv,
-        recipe=recipe,
+        recipe=step_recipe,
         snapshots=bundle,
         adapters=adapters,
         learners={"director": dir_trainer},
@@ -897,7 +961,7 @@ def main() -> int:
         env_factory=lambda _: wiki_env,
         publish_callback=_publish,
     )
-    res = asyncio.run(recipe.train_step(step_ctx))
+    res = asyncio.run(step_recipe.train_step(step_ctx))
     asyncio.run(step_ctx.commit(res))
     row = {"step": step_id, "wall_s": time.monotonic() - t0, **res.metrics, **eval_metrics}
     with live_jsonl.open("a", encoding="utf-8") as f:
@@ -909,10 +973,8 @@ def main() -> int:
   final_snap = SnapshotRef(
       model_id=args.model_id, revision=args.num_steps, digest=dir_wrapper.digest
   )
-  final_bundle = SnapshotBundle(
-      step_id=args.num_steps,
-      role_snapshots={"director": final_snap, "worker": init_snap},
-      learner_snapshots={"director": final_snap},
+  final_bundle = _make_snapshot_bundle(
+      args.num_steps, final_snap, init_snap, args.shared_worker_policy
   )
   raw_final = asyncio.run(
       eval_utils.run_policy_eval(

@@ -68,37 +68,122 @@ class LocalDenseCorpusRetriever:
     raw = self.corpus[start:end].decode("utf-8", errors="replace").strip()
     return json.loads(raw) if raw else {}
 
-  def search(self, texts: list[str], topk: int = 5) -> list[list[dict[str, Any]]]:
+  @staticmethod
+  def _lexical_overlap(query: str, text: str) -> float:
+    q_terms = {t for t in query.lower().split() if len(t) > 2}
+    if not q_terms:
+      return 0.0
+    low = text.lower()
+    hits = sum(1 for t in q_terms if t in low)
+    return hits / len(q_terms)
+
+  def search(
+      self,
+      texts: list[str],
+      topk: int = 5,
+      *,
+      hybrid_rerank: bool = True,
+  ) -> list[list[dict[str, Any]]]:
     with self._lock:
       q_vecs = self._encode_queries(texts)[: len(texts)]
     scores = q_vecs @ self.vectors_f32.T
     k = max(1, min(int(topk), self.total))
+    pool_k = min(self.total, max(k * 8, 40)) if hybrid_rerank else k
     out: list[list[dict[str, Any]]] = []
-    for row in scores:
-      part = np.argpartition(-row, k - 1)[:k]
+    for query, row in zip(texts, scores):
+      part = np.argpartition(-row, pool_k - 1)[:pool_k]
       order = part[np.argsort(-row[part], kind="stable")]
-      hits: list[dict[str, Any]] = []
-      for idx in order:
+      scored: list[tuple[float, dict[str, Any], float]] = []
+      for rank_i, idx in enumerate(order):
         doc = self._read_doc_at(int(idx))
         doc.setdefault("docid", str(int(idx)))
-        hits.append({"document": doc, "score": float(row[int(idx)])})
-      out.append(hits)
+        dense_s = float(row[int(idx)])
+        if hybrid_rerank:
+          txt = f"{doc.get('title', '')} {doc.get('contents', doc.get('text', ''))[:4000]}"
+          lex = self._lexical_overlap(query, txt)
+          rrf = 1.0 / (60.0 + rank_i + 1.0) + 0.025 * lex
+        else:
+          rrf = dense_s
+        scored.append((rrf, doc, dense_s))
+      scored.sort(key=lambda item: item[0], reverse=True)
+      out.append(
+          [{"document": doc, "score": ds} for _, doc, ds in scored[:k]]
+      )
     return out
 
-  def open_doc(self, docid: str, *, max_chars: int = 3000) -> dict[str, Any]:
+  def _resolve_doc(self, docid: str) -> tuple[str, dict[str, Any] | None]:
     key = str(docid or "").strip()
     idx = self.docid_to_idx.get(key)
     if idx is None and key.isdigit():
       idx = int(key)
     if idx is None:
-      return {"found": False, "docid": key, "title": "", "url": "", "contents": ""}
+      return key, None
     doc = self._read_doc_at(idx)
+    return key, (doc if doc else None)
+
+  def open_doc(
+      self, docid: str, *, offset: int = 0, max_chars: int = 3000
+  ) -> dict[str, Any]:
+    key, doc = self._resolve_doc(docid)
+    if doc is None:
+      return {
+          "found": False,
+          "docid": key,
+          "title": "",
+          "url": "",
+          "contents": "",
+          "total_chars": 0,
+      }
+    full = str(doc.get("contents", doc.get("text", "")))
+    start = max(0, min(int(offset), len(full)))
     return {
-        "found": bool(doc),
+        "found": True,
         "docid": str(doc.get("docid", key)),
         "title": str(doc.get("title", "")),
         "url": str(doc.get("url", "")),
-        "contents": str(doc.get("contents", doc.get("text", "")))[:max_chars],
+        "offset": start,
+        "total_chars": len(full),
+        "contents": full[start : start + int(max_chars)],
+    }
+
+  def find_in_doc(
+      self,
+      docid: str,
+      query: str,
+      *,
+      max_matches: int = 5,
+      window: int = 320,
+  ) -> dict[str, Any]:
+    """Finds keyword-matching windows anywhere inside a long document."""
+    key, doc = self._resolve_doc(docid)
+    if doc is None:
+      return {"found": False, "docid": key, "matches": []}
+    full = str(doc.get("contents", doc.get("text", "")))
+    low = full.lower()
+    terms = [t for t in str(query or "").lower().split() if len(t) > 1]
+    if not terms:
+      return {"found": True, "docid": key, "matches": [full[: window * 2]]}
+    spans: list[tuple[int, str]] = []
+    seen_pos: list[int] = []
+    for term in terms:
+      pos = 0
+      while len(spans) < max_matches * 3:
+        hit = low.find(term, pos)
+        if hit < 0:
+          break
+        if all(abs(hit - p) > window for p in seen_pos):
+          seen_pos.append(hit)
+          s = max(0, hit - window // 2)
+          e = min(len(full), hit + window)
+          spans.append((s, full[s:e]))
+        pos = hit + len(term)
+    spans.sort(key=lambda x: x[0])
+    return {
+        "found": True,
+        "docid": str(doc.get("docid", key)),
+        "title": str(doc.get("title", "")),
+        "total_chars": len(full),
+        "matches": [f"[char {s}] {snip}" for s, snip in spans[:max_matches]],
     }
 
 
@@ -150,9 +235,23 @@ class _MultiCorpusHandler(BaseHTTPRequestHandler):
       self._send_json(404, {"error": "browsecomp corpus not loaded"})
       return
     doc = bc.open_doc(
-        str(req.get("docid", "")), max_chars=int(req.get("max_chars", 3000))
+        str(req.get("docid", "")),
+        offset=int(req.get("offset", 0)),
+        max_chars=int(req.get("max_chars", 3000)),
     )
     self._send_json(200, doc)
+
+  def _handle_find_in_doc(self, req: dict[str, Any]) -> None:
+    bc = self.browsecomp_retriever
+    if bc is None:
+      self._send_json(404, {"error": "browsecomp corpus not loaded"})
+      return
+    res = bc.find_in_doc(
+        str(req.get("docid", "")),
+        str(req.get("query", "")),
+        max_matches=int(req.get("max_matches", 5)),
+    )
+    self._send_json(200, res)
 
   def do_POST(self) -> None:  # pylint: disable=invalid-name
     length = int(self.headers.get("Content-Length", "0"))
@@ -161,6 +260,8 @@ class _MultiCorpusHandler(BaseHTTPRequestHandler):
       self._handle_retrieve(req)
     elif self.path == "/open_doc":
       self._handle_open_doc(req)
+    elif self.path == "/find_in_doc":
+      self._handle_find_in_doc(req)
     else:
       self._send_json(404, {"error": "not found"})
 
