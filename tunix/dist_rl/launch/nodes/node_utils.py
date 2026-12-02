@@ -37,6 +37,7 @@ import jax
 from jax.experimental import mesh_utils
 from jax.sharding import Mesh
 import transformers
+from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
@@ -138,7 +139,7 @@ def _library_env(
   ws = hp.config_mapping("weight_sync_config")
   values: dict[str, str | None] = {
       "VERIFY_WEIGHTS": "true" if ws["verify_weights"] else "false",
-      "TPU_RAIDEN_DATA_NICS": str(ws["raiden_data_nics"]) or None,
+      "TPU_RAIDEN_DATA_NICS": str(ws["raiden"]["data_nics"]) or None,
   }
   if role == "rollout":
     skip = hp.config_mapping("vllm_config")["skip_jax_precompile"]
@@ -163,7 +164,7 @@ def apply_library_env(
     as "true" or "false": whether weight syncs log checksums and Raiden
     metrics.
   * `TPU_RAIDEN_DATA_NICS` (trainer, rollout):
-    `weight_sync_config.raiden_data_nics`; unset when empty, so Raiden picks
+    `weight_sync_config.raiden.data_nics`; unset when empty, so Raiden picks
     its NICs itself.
   * `SKIP_JAX_PRECOMPILE` (rollout): `vllm_config.skip_jax_precompile` as "1"
     or "0".
@@ -264,7 +265,7 @@ def log_resolved_config(
 # TODO(noghabi): Reuse the agentic tokenizer loading
 # (`tunix.cli.utils.model.create_tokenizer`, unwrapping `.tokenizer`) so
 # `tokenizer_type`, `add_bos`/`add_eos`, and `HF_TOKEN` are handled in one place.
-# Kept as in the previous `run_*_node.py` mains for now.
+# Kept as in the removed `run_*_node.py` mains for now.
 def load_hf_tokenizer(hp: resolve_config.DistHyperParameters) -> HfTokenizer:
   """Loads the Hugging Face tokenizer from `tokenizer_config.tokenizer_path`.
 
@@ -410,11 +411,11 @@ def service_port(hp: resolve_config.DistHyperParameters, role: NodeRole) -> int:
 
   On `cluster_config.target: external` the launcher assigns each worker its
   port in `WORKER_PORT_ENV`, since every process gets the same config. On the
-  other targets the port is `cluster_config.ports.<role>`.
+  other targets the port is `cluster_config.roles.<role>.port`.
 
   Args:
     hp: Validated distributed RL configuration.
-    role: Node role, which selects the `cluster_config.ports.<role>` key.
+    role: Node role, which selects the `cluster_config.roles.<role>.port` key.
 
   Returns:
     The port.
@@ -429,10 +430,11 @@ def service_port(hp: resolve_config.DistHyperParameters, role: NodeRole) -> int:
     if WORKER_PORT_ENV in os.environ:
       raise ValueError(
           f"{WORKER_PORT_ENV} is only for cluster_config.target=external; on"
-          f" target {target!r} the node listens on cluster_config.ports.{role}."
+          f" target {target!r} the node listens on"
+          f" cluster_config.roles.{role}.port."
           f" Unset {WORKER_PORT_ENV}."
       )
-    return int(cluster["ports"][role])
+    return int(cluster["roles"][role]["port"])
   if WORKER_PORT_ENV not in os.environ:
     raise ValueError(
         f"{WORKER_PORT_ENV} must be set on cluster_config.target=external,"
@@ -451,12 +453,11 @@ def setup_otel_metrics(
     role: ProcessRole,
     worker_id_str: str | None,
 ) -> bool:
-  """Exports this process's metrics to OpenTelemetry when it is configured.
+  """Exports this process's metrics and lineage event logs when configured.
 
-  `otel_setup.setup_metrics` installs an exporter when
-  `OTEL_EXPORTER_OTLP_ENDPOINT` is set, and fails on a malformed OpenTelemetry
-  setting. Every process names its service `tunix-<role>` and tags its metrics
-  with its role, the run id, and its worker id.
+  Reads the validated `otel_config` section from `hp`. Every process names its
+  service `tunix-<role>` and tags its metrics and event logs with its role, the
+  run id, and (for workers) its worker id.
 
   Args:
     hp: Validated distributed RL configuration.
@@ -465,17 +466,34 @@ def setup_otel_metrics(
       which has none.
 
   Returns:
-    Whether an exporter was installed.
+    Whether OpenTelemetry export was installed.
   """
+  run_id = str(hp.config_mapping("cluster_config")["run_id"])
+  otel = hp.config_mapping("otel_config")
   attributes = {
       "tunix.role": role,
-      "tunix.run_id": str(hp.config_mapping("cluster_config")["run_id"]),
+      "tunix.run_id": run_id,
   }
   if worker_id_str is not None:
     attributes["tunix.worker_id"] = worker_id_str
-  return otel_setup.setup_metrics(
-      default_service_name=f"tunix-{role}", resource_attributes=attributes
+  installed = otel_setup.setup_metrics(
+      service_name=f"tunix-{role}",
+      endpoint=str(otel["endpoint"]),
+      export_interval_ms=int(otel["export_interval_ms"]),
+      export_timeout_s=float(otel["export_timeout_s"]),
+      resource_attributes=attributes,
   )
+  if installed and role == "orchestrator" and otel["dashboard_id"]:
+    logging.info(
+        "[otel] Dashboard URL (run_id=%s): %s",
+        run_id,
+        otel_registry.dashboard_url(
+            dashboard_id=str(otel["dashboard_id"]),
+            project=str(otel["dashboard_project"]),
+            run_id=run_id,
+        ),
+    )
+  return installed
 
 
 def optional_bool(mapping: Mapping[str, object], key: str) -> bool | None:
@@ -624,7 +642,7 @@ async def serve_worker(
 # TODO(noghabi): Delegate to `tunix.utils.mesh.create_mesh` with
 # `hp.parse_mesh_config(model_key)`, as the agentic `BasePipeline` does, keeping
 # the exact device-count check below (`mesh_lib.create_mesh(devices=None)` only
-# rejects meshes larger than the device count). Kept as in the previous
+# rejects meshes larger than the device count). Kept as in the removed
 # `run_*_node.py` mains for now.
 def create_mesh(
     hp: resolve_config.DistHyperParameters, model_key: str, label: str
@@ -667,7 +685,7 @@ def create_mesh(
 # TODO(noghabi): Drop `ensure_local_safetensors` and its helpers and let
 # `AutoModel.from_pretrained` download via `model_id`, `model_source`, and
 # `model_download_path` (as `tunix.cli.utils.model.create_model` does). Kept as
-# in the previous `run_*_node.py` mains for now.
+# in the removed `run_*_node.py` mains for now.
 def has_direct_safetensors(model_path: pathlib.Path) -> bool:
   """Returns whether `model_path` directly contains `*.safetensors` shards."""
   return any(model_path.glob("*.safetensors"))

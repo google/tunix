@@ -85,6 +85,32 @@ def validate_routed_experts_encode_config(
     )
 
 
+def validate_rollout_weight_sync_config(
+    weight_sync_mode: str,
+    weight_sync_auto_h2d: bool,
+) -> None:
+  """Validates `weight_sync_mode` and `weight_sync_auto_h2d`."""
+  if weight_sync_mode not in _VALID_WEIGHT_SYNC_MODES:
+    raise ValueError(
+        f"weight_sync_mode must be one of {_VALID_WEIGHT_SYNC_MODES}, got"
+        f" {weight_sync_mode!r}."
+    )
+  if not isinstance(weight_sync_auto_h2d, bool):
+    raise TypeError(
+        "weight_sync_auto_h2d must be a bool, got"
+        f" {weight_sync_auto_h2d!r}."
+    )
+  if (
+      not weight_sync_auto_h2d
+      and weight_sync_mode != datatypes.WeightSyncMode.RAIDEN.value
+  ):
+    raise ValueError(
+        "weight_sync_auto_h2d=False requires weight_sync_mode="
+        f"{datatypes.WeightSyncMode.RAIDEN.value!r}, got"
+        f" {weight_sync_mode!r}."
+    )
+
+
 def resolve_seq_tokens_budget(
     per_device: int | None,
     per_tpu: int | None,
@@ -108,6 +134,23 @@ def resolve_seq_tokens_budget(
         f" both are set, got {per_device} vs {per_tpu}."
     )
   return per_device if per_device is not None else per_tpu
+
+
+def replica_seed(seed: int | None, replica_index: int) -> int | None:
+  """Derives a 32-bit seed for `replica_index`, or `None` when unseeded."""
+  if (
+      isinstance(replica_index, bool)
+      or not isinstance(replica_index, int)
+      or replica_index < 0
+  ):
+    raise ValueError(
+        f"replica_index must be a non-negative int, got {replica_index!r}."
+    )
+  if seed is None:
+    return None
+  if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+    raise ValueError(f"seed must be a non-negative int or None, got {seed!r}.")
+  return (seed + replica_index) % (2**32)
 
 
 CacheConfig = datatypes.CacheConfig
@@ -352,6 +395,13 @@ class RolloutConfig:
   # Distributed rollout worker & sampler orchestration configs.
   weight_sync_mode: str = "none"
 
+  # Whether Raiden destinations pipeline H2D into live device HBM as chunks
+  # arrive (`True`, default) or stage them in host DRAM for an explicit
+  # deferred H2D after `pre_weight_sync` (`False`, allowing H2H transfer to
+  # overlap with rollout generation). `False` is only valid with
+  # `weight_sync_mode="raiden"`.
+  weight_sync_auto_h2d: bool = True
+
   def __post_init__(self):
     _is_positive_integer(self.max_response_length, "max_response_length")
     validate_routed_experts_encode_config(
@@ -368,11 +418,9 @@ class RolloutConfig:
           f" {self.episode_timeout!r}."
       )
     self.episode_timeout = float(self.episode_timeout)
-    if self.weight_sync_mode not in _VALID_WEIGHT_SYNC_MODES:
-      raise ValueError(
-          f"weight_sync_mode must be one of {_VALID_WEIGHT_SYNC_MODES}, got"
-          f" {self.weight_sync_mode!r}."
-      )
+    validate_rollout_weight_sync_config(
+        self.weight_sync_mode, self.weight_sync_auto_h2d
+    )
     if self.num_logprobs < 1:
       raise ValueError(f"num_logprobs must be >= 1, got {self.num_logprobs}.")
     if not math.isfinite(self.temperature) or self.temperature < 0:
@@ -383,6 +431,7 @@ class RolloutConfig:
       raise ValueError(f"top_p must be in (0, 1], got {self.top_p!r}.")
     if self.top_k is not None and self.top_k < -1:
       raise ValueError(f"top_k must be >= -1, got {self.top_k!r}.")
+    _is_positive_integer(self.max_tokens_to_generate, "max_tokens_to_generate")
 
 
 @dataclasses.dataclass(slots=True, kw_only=True)

@@ -1,0 +1,355 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import ast
+import inspect
+import itertools
+import json
+import os
+import subprocess
+from unittest import mock
+
+from absl.testing import absltest
+from tunix.dist_rl.common import otel_registry
+from tunix.dist_rl.distributed.deployment import otel_dashboard
+
+
+def _xy_widgets(dashboard: dict[str, object]) -> list[dict[str, object]]:
+  tiles = dashboard["mosaicLayout"]["tiles"]
+  return [tile["widget"] for tile in tiles if "xyChart" in tile["widget"]]
+
+
+def _queries(widget: dict[str, object]) -> list[dict[str, object]]:
+  return [
+      ds["timeSeriesQuery"]["timeSeriesFilter"]
+      for ds in widget["xyChart"]["dataSets"]
+  ]
+
+
+class OtelDashboardTest(absltest.TestCase):
+
+  def test_auto_discovers_all_registered_metrics_by_role(self):
+    sections = dict(otel_dashboard.charts_by_role())
+    by_role = otel_registry.specs_by_role()
+    self.assertEqual(
+        set(sections),
+        {otel_registry.role_title(role) for role in by_role},
+    )
+    for role, specs in by_role.items():
+      charts = sections[otel_registry.role_title(role)]
+      self.assertEqual(
+          {chart.metric for chart in charts},
+          {spec.name for spec in specs},
+      )
+      for chart in charts:
+        if chart.kind == "histogram":
+          self.assertEqual(chart.plot_type, "LINE", msg=chart.title)
+
+  def test_otel_dashboard_has_no_direct_worker_or_jax_imports(self):
+    # Hermetic AST check so OSS multi-file pytest suites (which already have
+    # `jax` / `worker` loaded in `sys.modules`) still verify `otel_dashboard`
+    # itself imports neither worker/orchestrator packages nor JAX.
+    tree = ast.parse(inspect.getsource(otel_dashboard))
+    imported: list[str] = []
+    for node in ast.walk(tree):
+      if isinstance(node, ast.Import):
+        imported.extend(alias.name for alias in node.names)
+      elif isinstance(node, ast.ImportFrom) and node.module:
+        imported.append(node.module)
+    for mod in imported:
+      self.assertFalse(mod.startswith("tunix.dist_rl.worker"), msg=mod)
+      self.assertFalse(mod.startswith("tunix.dist_rl.orchestrator"), msg=mod)
+      self.assertFalse(mod.startswith("jax"), msg=mod)
+
+  def test_new_spec_automatically_appears_under_its_role_section(self):
+    custom_spec = otel_registry.InstrumentSpec(
+        name="tunix.worker.custom_latency_sec",
+        kind="histogram",
+        role="rollout",
+        unit="s",
+        description="Custom rollout latency.",
+        group_by=("backend",),
+    )
+    dashboard = otel_dashboard.render_dashboard(specs=(custom_spec,))
+    tiles = dashboard["mosaicLayout"]["tiles"]
+    headers = [
+        tile["widget"]["text"]["content"]
+        for tile in tiles
+        if "text" in tile["widget"]
+    ]
+    self.assertIn(f"### {otel_registry.role_title('rollout')}", headers)
+    self.assertIn("### Event Logs", headers)
+    widgets = _xy_widgets(dashboard)
+    self.assertLen(widgets, 1)
+    self.assertEqual(
+        widgets[0]["title"], "tunix.worker.custom_latency_sec (p50)"
+    )
+    query = _queries(widgets[0])[0]
+    self.assertIn(
+        'metric.type="workload.googleapis.com/tunix.worker.custom_latency_sec"',
+        query["filter"],
+    )
+    self.assertEqual(
+        query["aggregation"]["groupByFields"],
+        [otel_dashboard.RUN_ID_LABEL, "metric.label.backend"],
+    )
+    log_titles = [
+        tile["widget"]["title"]
+        for tile in tiles
+        if "logsPanel" in tile["widget"]
+    ]
+    self.assertEqual(
+        log_titles,
+        [
+            'tunix-dist-rl-events (all runs; filter labels."tunix.run_id"'
+            " in Logs Explorer)"
+        ],
+    )
+
+  def test_mosaic_layout_has_no_overlapping_tiles_and_tracks_spec_revision(
+      self,
+  ):
+    dashboard = otel_dashboard.render_dashboard(display_name="d")
+    extra_spec = otel_registry.InstrumentSpec(
+        name="tunix.worker.extra_counter",
+        kind="counter",
+        role="rollout",
+        unit="1",
+        description="Extra counter.",
+    )
+    all_specs = tuple(
+        itertools.chain.from_iterable(otel_registry.specs_by_role().values())
+    )
+    extended = otel_dashboard.render_dashboard(
+        display_name="d", specs=(*all_specs, extra_spec)
+    )
+    self.assertNotEqual(
+        dashboard["labels"][otel_dashboard.DASHBOARD_REV_LABEL],
+        extended["labels"][otel_dashboard.DASHBOARD_REV_LABEL],
+    )
+    occupied: set[tuple[int, int]] = set()
+    for tile in dashboard["mosaicLayout"]["tiles"]:
+      x0, y0 = tile["xPos"], tile["yPos"]
+      w, h = tile["width"], tile["height"]
+      self.assertGreaterEqual(y0, 0)
+      self.assertLessEqual(x0 + w, 12)
+      for x in range(x0, x0 + w):
+        for y in range(y0, y0 + h):
+          self.assertNotIn((x, y), occupied)
+          occupied.add((x, y))
+    occupied_rows = {y for _, y in occupied}
+    self.assertEqual(occupied_rows, set(range(max(occupied_rows) + 1)))
+
+  def test_run_id_filters_every_chart_and_logs_panel(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="Run.42"
+    )
+    self.assertEqual(dashboard["labels"]["tunix_run_id"], "run_42")
+    self.assertEqual(dashboard["dashboardFilters"], [])
+    for widget in _xy_widgets(dashboard):
+      for query in _queries(widget):
+        self.assertIn(
+            f'{otel_dashboard.RUN_ID_LABEL}="Run.42"', query["filter"]
+        )
+        self.assertNotIn(
+            otel_dashboard.RUN_ID_LABEL,
+            query["aggregation"].get("groupByFields", []),
+        )
+    panels = [
+        tile["widget"]["logsPanel"]
+        for tile in dashboard["mosaicLayout"]["tiles"]
+        if "logsPanel" in tile["widget"]
+    ]
+    self.assertEqual(
+        panels,
+        [{
+            "filter": (
+                'log_id("tunix-dist-rl-events") AND'
+                ' labels."tunix.run_id"="Run.42"'
+            )
+        }],
+    )
+
+  def test_ensure_dashboard_reuses_up_to_date_template(self):
+    expected_rev = otel_dashboard.render_dashboard()["labels"][
+        otel_dashboard.DASHBOARD_REV_LABEL
+    ]
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+      calls.append(list(cmd))
+      return subprocess.CompletedProcess(
+          cmd,
+          0,
+          stdout=json.dumps([
+              {
+                  "name": "projects/1/dashboards/unrelated-id",
+                  "displayName": "Other dashboard",
+                  "labels": {"tunix": "dist_rl"},
+              },
+              {
+                  "name": "projects/1/dashboards/manual-same-name",
+                  "displayName": otel_dashboard.DEFAULT_DISPLAY_NAME,
+                  "labels": {},
+              },
+              {
+                  "name": "projects/1/dashboards/shared-id",
+                  "displayName": otel_dashboard.DEFAULT_DISPLAY_NAME,
+                  "labels": {
+                      "tunix": "dist_rl",
+                      otel_dashboard.DASHBOARD_REV_LABEL: expected_rev,
+                  },
+              },
+          ]),
+          stderr="",
+      )
+
+    dash_id, project, action = otel_dashboard.ensure_dashboard(
+        project="proj-a", run_cmd=fake_run
+    )
+    self.assertEqual(
+        (dash_id, project, action), ("shared-id", "proj-a", "reused")
+    )
+    self.assertLen(calls, 1)
+    self.assertIn("--quiet", calls[0])
+
+  def test_ensure_dashboard_updates_in_place_when_revision_changes(self):
+    captured_update: dict[str, object] = {}
+
+    def fake_run(cmd, **_kwargs):
+      if cmd[1:4] == ["monitoring", "dashboards", "list"]:
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps([
+                {
+                    "name": "projects/1/dashboards/manual-same-name",
+                    "displayName": otel_dashboard.DEFAULT_DISPLAY_NAME,
+                },
+                {
+                    "name": "projects/1/dashboards/per-run-static",
+                    "displayName": otel_dashboard.DEFAULT_DISPLAY_NAME,
+                    "labels": {
+                        "tunix": "dist_rl",
+                        "tunix_run_id": "run_old",
+                        otel_dashboard.DASHBOARD_REV_LABEL: "111111111111",
+                    },
+                },
+                {
+                    "name": "projects/1/dashboards/shared-id",
+                    "displayName": otel_dashboard.DEFAULT_DISPLAY_NAME,
+                    "etag": "etag-v1",
+                    "labels": {
+                        "tunix": "dist_rl",
+                        otel_dashboard.DASHBOARD_REV_LABEL: "000000000000",
+                    },
+                },
+            ]),
+            stderr="",
+        )
+      if cmd[1:5] == [
+          "monitoring",
+          "dashboards",
+          "update",
+          "projects/1/dashboards/shared-id",
+      ]:
+        cfg_arg = next(a for a in cmd if a.startswith("--config-from-file="))
+        with open(cfg_arg.split("=", 1)[1]) as f:
+          captured_update.update(json.load(f))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"name": "projects/1/dashboards/shared-id"}),
+            stderr="",
+        )
+      raise AssertionError(f"Unexpected command: {cmd}")
+
+    dash_id, project, action = otel_dashboard.ensure_dashboard(
+        project="proj-a", run_cmd=fake_run
+    )
+    self.assertEqual(
+        (dash_id, project, action), ("shared-id", "proj-a", "updated")
+    )
+    self.assertEqual(captured_update["etag"], "etag-v1")
+
+  def test_ensure_dashboard_creates_shared_template_when_missing(self):
+    captured_payload: dict[str, object] = {}
+
+    def fake_run(cmd, **_kwargs):
+      if cmd[1:4] == ["config", "get-value", "project"]:
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="proj-cfg\n", stderr=""
+        )
+      if cmd[1:4] == ["monitoring", "dashboards", "list"]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+      if cmd[1:4] == ["monitoring", "dashboards", "create"]:
+        cfg_arg = next(a for a in cmd if a.startswith("--config-from-file="))
+        with open(cfg_arg.split("=", 1)[1]) as f:
+          captured_payload.update(json.load(f))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"name": "projects/1/dashboards/new-id"}),
+            stderr="",
+        )
+      raise AssertionError(f"Unexpected command: {cmd}")
+
+    with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": ""}, clear=False):
+      dash_id, project, action = otel_dashboard.ensure_dashboard(
+          run_cmd=fake_run
+      )
+    self.assertEqual(
+        (dash_id, project, action), ("new-id", "proj-cfg", "created")
+    )
+    self.assertEqual(
+        captured_payload["dashboardFilters"],
+        [{"filterType": "METRIC_LABEL", "labelKey": "tunix_run_id"}],
+    )
+
+  def test_ensure_dashboard_fails_clearly_when_project_or_gcloud_missing(self):
+    def unset_project(cmd, **_kwargs):
+      return subprocess.CompletedProcess(cmd, 0, stdout="(unset)\n", stderr="")
+
+    with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": ""}, clear=False):
+      with self.assertRaisesRegex(RuntimeError, "No GCP project configured"):
+        otel_dashboard.ensure_dashboard(run_cmd=unset_project)
+
+    def missing_gcloud(cmd, **_kwargs):
+      del cmd
+      raise FileNotFoundError("gcloud not found")
+
+    with self.assertRaisesRegex(RuntimeError, "failed to invoke gcloud"):
+      otel_dashboard.ensure_dashboard(project="proj-a", run_cmd=missing_gcloud)
+
+    def timed_out_gcloud(cmd, **_kwargs):
+      raise subprocess.TimeoutExpired(cmd, 30.0)
+
+    with self.assertRaisesRegex(RuntimeError, "failed to invoke gcloud"):
+      otel_dashboard.ensure_dashboard(
+          project="proj-a", run_cmd=timed_out_gcloud
+      )
+
+    def stdout_only_error(cmd, **_kwargs):
+      return subprocess.CompletedProcess(
+          cmd, 1, stdout="quota exceeded\n", stderr=""
+      )
+
+    with self.assertRaisesRegex(RuntimeError, "quota exceeded"):
+      otel_dashboard.ensure_dashboard(
+          project="proj-a", run_cmd=stdout_only_error
+      )
+
+
+if __name__ == "__main__":
+  absltest.main()

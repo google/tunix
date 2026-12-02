@@ -50,6 +50,14 @@ class AlgorithmConfig:
       `sampler_is="token"`.
     score_centering_top_k: Number of sampler top-k tokens used per position.
     score_centering_eps: Floor for the tail probability masses.
+    drop_zero_variance_groups: Drops prompt groups whose rewards tie
+      (`advantages.tied_rewards`) before policy training so replacement prompts
+      can fill the step, as in DAPO dynamic sampling
+      (https://arxiv.org/abs/2503.14476). Enforced only by the distributed
+      `StandardRLProgram`.
+    max_consecutive_filtered_groups: Raises `RuntimeError` after this many
+      consecutive groups are dropped by `drop_zero_variance_groups` in the
+      distributed `StandardRLProgram`. `None` disables the guard.
   """
 
   algo_variant: str = "grpo"
@@ -116,6 +124,15 @@ class AlgorithmConfig:
   # IDs happen to be `< 255` do not flip between 4D `uint8` and 5D `uint10`
   # across steps and trigger an extra XLA compilation.
   routed_experts_num_experts: int | None = None
+  # Drops prompt groups whose rewards tie (`advantages.tied_rewards`), so they
+  # carry no group-relative signal, before policy training so replacement
+  # prompts can fill the step (DAPO's dynamic sampling). Enforced only by the
+  # distributed `StandardRLProgram`.
+  drop_zero_variance_groups: bool = False
+  # Raise `RuntimeError` after this many consecutive groups are dropped by
+  # `drop_zero_variance_groups` in `StandardRLProgram`. `None` disables the
+  # guard.
+  max_consecutive_filtered_groups: int | None = None
 
   def __post_init__(self):
     self.temperature = None
@@ -178,6 +195,7 @@ class AlgorithmConfig:
         self.routed_experts_encode_mode,
         self.routed_experts_num_experts,
     )
+    self._validate_drop_zero_variance_groups()
     self._validate_sampler_is_and_rs_options()
 
     # Automatically prints configuration upon initialization.
@@ -187,6 +205,33 @@ class AlgorithmConfig:
   def requires_reference_kl(self) -> bool:
     """Whether reference-model KL log-probabilities must be computed."""
     return self.beta != 0.0 or self.force_compute_kl
+
+  def _validate_drop_zero_variance_groups(self) -> None:
+    """Validates the options for dropping zero-variance prompt groups."""
+    if not isinstance(self.drop_zero_variance_groups, bool):
+      raise TypeError(
+          "drop_zero_variance_groups must be a bool, got"
+          f" {self.drop_zero_variance_groups!r}."
+      )
+    if self.drop_zero_variance_groups:
+      if self.advantage_estimator == "gae":
+        raise ValueError(
+            "drop_zero_variance_groups requires a group-relative"
+            " advantage_estimator, not 'gae'."
+        )
+      if self.num_generations < 2:
+        raise ValueError(
+            "drop_zero_variance_groups requires num_generations >= 2; got"
+            f" {self.num_generations}."
+        )
+    limit = self.max_consecutive_filtered_groups
+    if limit is not None and (
+        isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0
+    ):
+      raise ValueError(
+          "max_consecutive_filtered_groups must be a positive int or None,"
+          f" got {limit!r}."
+      )
 
   def _validate_sampler_is_and_rs_options(self):
     """Checks sampler-vs-trainer error masking, IS and RS.
@@ -274,6 +319,29 @@ def validate_score_centering_options(config: AlgorithmConfig) -> None:
     )
 
 
+def validate_score_centering_rollout(
+    config: AlgorithmConfig,
+    rollout_engine: object,
+    rollout_config: common_configs.RolloutConfig,
+    packing_enabled: bool,
+) -> None:
+  """Validates `score_centering` rollout and packing requirements."""
+  if not config.score_centering:
+    return
+  if (
+      rollout_engine != "vllm"
+      or (config.use_rollout_logps and not rollout_config.return_logprobs)
+      or rollout_config.num_logprobs < max(2, config.score_centering_top_k)
+      or packing_enabled
+  ):
+    raise ValueError(
+        "score_centering requires the vLLM rollout with"
+        " num_logprobs >= max(2, score_centering_top_k) (and"
+        " return_logprobs=True when use_rollout_logps=True) on the train"
+        " RolloutConfig, and no sequence packing."
+    )
+
+
 @dataclasses.dataclass(kw_only=True)
 class GRPOConfig(AlgorithmConfig):
   """Configuration for GRPO algorithms.
@@ -334,6 +402,7 @@ class GRPOConfig(AlgorithmConfig):
 
   References:
     - GRPO: https://arxiv.org/abs/2402.03300
+    - DAPO: https://arxiv.org/abs/2503.14476
     - GSPO: https://arxiv.org/abs/2507.18071
   """
 

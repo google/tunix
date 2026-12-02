@@ -171,14 +171,36 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, err_regex):
       mock_trainer.build_mock_trainer_worker(hp, "trainer-0")
 
-    bad_logps_hp = self._resolve("rollout_config.return_logprobs=false")
-    with self.assertRaisesRegex(ValueError, "return_logprobs"):
-      mock_rollout.build_mock_rollout_worker(
-          bad_logps_hp, "rollout-0", tokenizer
-      )
     bad_eos_hp = self._resolve("rollout_config.eos_tokens='tok tok'")
     with self.assertRaisesRegex(ValueError, "eos_tokens"):
       mock_rollout.build_mock_rollout_worker(bad_eos_hp, "rollout-0", tokenizer)
+
+  def test_mock_rollout_chat_parser_forwards_and_validates_reasoning_effort(
+      self,
+  ):
+    hp = self._resolve(
+        "rollout_model_config.model_id=Qwen/Qwen3.8-2.4T-A95B",
+        "chat_parser_config.type=auto",
+        "chat_parser_config.enable_thinking=true",
+        "chat_parser_config.reasoning_effort=low",
+    )
+    tokenizer = node_utils.load_hf_tokenizer(hp)
+    chat_parser = mock_rollout._build_chat_parser(hp, tokenizer)
+    self.assertEqual(type(chat_parser).__name__, "Qwen38ChatTemplateParser")
+    rendered = chat_parser.parse(
+        [{"role": "user", "content": "hi"}],
+        add_generation_prompt=True,
+        is_first_msg=True,
+    )
+    self.assertIn("Reasoning effort is set to low.", rendered)
+
+    with self.assertRaisesRegex(ValueError, "QwenChatTemplateParser"):
+      self._resolve(
+          "rollout_model_config.model_id=Qwen/Qwen3-32B",
+          "chat_parser_config.type=auto",
+          "chat_parser_config.enable_thinking=true",
+          "chat_parser_config.reasoning_effort=low",
+      )
 
   def test_mock_rollout_worker_uses_word_tokenizer_and_partial_rollout(self):
     # Verifies word-level HF tokenization (no 4x character inflation), stock
@@ -206,7 +228,6 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
                   group_index=1,
                   max_turns=1,
                   max_response_length=16,
-                  generation_kwargs={"return_routed_experts": True},
                   metadata={"env_config": {"seed": 1, "prompt_tokens": 32}},
               )
           )
@@ -262,7 +283,6 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
                   group_index=2,
                   max_turns=item_turns,
                   max_response_length=64,
-                  generation_kwargs={"return_routed_experts": True},
                   metadata=dict(item_meta),
               )
           )

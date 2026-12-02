@@ -95,13 +95,16 @@ class InferenceMainTest(absltest.TestCase):
         "reference_model_config.dtype=bfloat16",
         "reference_model_config.load_dtype=float32",
         "rl_training_config.compute_logps_micro_batch_size=4",
-        "cluster_config.ports.inference=20052",
+        "cluster_config.roles.inference.port=20052",
         "cluster_config.run_id=run_1",
     ]
     inference.main(argv, context=self.mock_context)
 
     self.mock_setup_metrics.assert_called_once_with(
-        default_service_name="tunix-inference",
+        service_name="tunix-inference",
+        endpoint="",
+        export_interval_ms=otel_setup.DEFAULT_EXPORT_INTERVAL_MS,
+        export_timeout_s=otel_setup.DEFAULT_EXPORT_TIMEOUT_S,
         resource_attributes={
             "tunix.worker_id": "reference-inference-0",
             "tunix.role": "inference",

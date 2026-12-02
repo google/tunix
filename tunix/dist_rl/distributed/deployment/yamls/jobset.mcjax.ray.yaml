@@ -92,6 +92,7 @@ spec:
                   # name, which is the only thing the LeaderWorkerSet variant
                   # (leaderworkerset.mcjax.ray.yaml) gets from LWS_LEADER_ADDRESS.
                   export RAY_memory_monitor_refresh_ms=0
+                  ${RAY_PRE_START_CLEANUP}
                   RAY_HEAD="$${JOBSET_NAME}-$${REPLICATED_JOB_NAME}-$${JOB_INDEX}-0.$${JOBSET_NAME}"
                   echo "Ray head: $${RAY_HEAD}, this pod index: $${POD_INDEX}"
 
@@ -101,11 +102,11 @@ spec:
                       ${RAY_HEAD_PRE_INIT_COMMAND}
                       RAY_WAIT_TIMEOUT="$${RAY_CLUSTER_WAIT_TIMEOUT_S:-600}"
                       echo "Starting Ray head..."
-                      ray start --head --port=6379 || exit 1
+                      ray start --head --port=6379${RAY_START_EXTRA_ARGS} || exit 1
                       SECONDS=0
-                      until ray status 2>/dev/null | grep -E -q "/${NUM_CHIPS}(\.0)? TPU"; do
+                      until ray status 2>/dev/null | grep -E -q "/${RAY_EXPECTED_TPUS}(\.0)? TPU"; do
                         if [ "$$SECONDS" -ge "$$RAY_WAIT_TIMEOUT" ]; then
-                          echo "ERROR: Timed out after $${RAY_WAIT_TIMEOUT}s waiting for ${NUM_CHIPS} TPUs in Ray cluster." >&2
+                          echo "ERROR: Timed out after $${RAY_WAIT_TIMEOUT}s waiting for ${RAY_EXPECTED_TPUS} TPUs in Ray cluster." >&2
                           exit 1
                         fi
                         sleep 2
@@ -125,7 +126,7 @@ spec:
                         echo "Ray head $${RAY_HEAD} not ready, retrying in 5s..."
                         sleep 5
                       done
-                      ray start --address=$${RAY_HEAD}:6379 --block
+                      ray start --address=$${RAY_HEAD}:6379${RAY_START_EXTRA_ARGS} --block
                     fi
                   ) & PID=$$!
 
@@ -144,8 +145,7 @@ spec:
                 value: "${RAIDEN_BROADCAST_K}"
               - name: ENABLE_MULTI_NUMA
                 value: "${ENABLE_MULTI_NUMA}"
-              - name: TPU_RAIDEN_DATA_NICS
-                value: "${TPU_RAIDEN_DATA_NICS}"
+              ${TPU_RAIDEN_DATA_NICS_ENV}
               # Injects the JobSet Name
               - name: JOBSET_NAME
                 valueFrom:

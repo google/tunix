@@ -58,7 +58,7 @@ ARG NUMPY_VERSION=2.3.5
 ARG JAX_VERSION=0.11.0
 ARG FLAX_VERSION=0.12.7
 # Keep in sync with requirements/maxtext_requirements.txt.
-ARG DEFAULT_MAXTEXT_COMMIT=aee266d4007149667819c46d0a76edcb18622faf
+ARG DEFAULT_MAXTEXT_COMMIT=ca26c03cb5b8d474a595a0f579d86f99578798f5
 
 # Install SFT/MaxText dependencies (unconditional) in one constrained resolution
 # so unpinned packages (e.g. tokamax) backtrack to versions compatible with the

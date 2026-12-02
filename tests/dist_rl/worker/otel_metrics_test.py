@@ -21,7 +21,7 @@ from opentelemetry import metrics as otel_api
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import lineage
+from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.testing import otel_testing
 from tunix.dist_rl.worker import otel_metrics
 
@@ -177,14 +177,7 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
         [(2, None, {"worker_id": "rollout_3"})],
     )
 
-  def test_extract_lineage_and_validate_trajectory_dict_contracts(self):
-    self.assertIsNone(otel_metrics.extract_lineage(None))
-    self.assertIsNone(otel_metrics.extract_lineage({}))
-    ctx = lineage.LineageContext(tracking_id="t1", task_name="gsm8k")
-    self.assertIs(otel_metrics.extract_lineage({"lineage": ctx}), ctx)
-    with self.assertRaises(TypeError):
-      otel_metrics.extract_lineage({"lineage": "bad"})
-
+  def test_validate_trajectory_dict_contracts(self):
     traj, status = otel_metrics.validate_trajectory_dict(
         {"status": "SUCCEEDED", "env_time": {}, "reward_time": {}}
     )
@@ -197,6 +190,56 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
           datatypes.TrajectoryItem(prompt_id="p", group_index=0, traj={}).traj
           | {"status": 123}
       )
+
+  def test_worker_emitters_match_otel_registry_for_their_role(self):
+    def _created_instruments(build_fn):
+      created: dict[str, str] = {}
+
+      class _RecordingMeter:
+
+        def create_counter(self, name, **_kwargs):
+          created[name] = "counter"
+          return mock.MagicMock()
+
+        def create_histogram(self, name, **_kwargs):
+          created[name] = "histogram"
+          return mock.MagicMock()
+
+        def create_observable_gauge(self, name, **_kwargs):
+          created[name] = "gauge"
+          return mock.MagicMock()
+
+      class _RecordingProvider:
+
+        def get_meter(self, scope):
+          del scope
+          return _RecordingMeter()
+
+      build_fn(_RecordingProvider())
+      return created
+
+    by_role = otel_registry.specs_by_role()
+    trainer_created = _created_instruments(
+        lambda mp: otel_metrics.TrainerWorkerOtelMetrics(
+            worker_id="trainer_0", meter_provider=mp
+        )
+    )
+    self.assertEqual(
+        trainer_created,
+        {spec.name: spec.kind for spec in by_role["trainer"]},
+    )
+
+    def _build_rollout(mp):
+      rec = otel_metrics.RolloutWorkerOtelMetrics(
+          worker_id="rollout_0", inflight_fn=lambda: 0, meter_provider=mp
+      )
+      self.addCleanup(rec.unregister_inflight)
+
+    rollout_created = _created_instruments(_build_rollout)
+    self.assertEqual(
+        rollout_created,
+        {spec.name: spec.kind for spec in by_role["rollout"]},
+    )
 
 
 if __name__ == "__main__":

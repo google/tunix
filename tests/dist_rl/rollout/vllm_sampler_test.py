@@ -17,6 +17,7 @@
 """Tests for VllmSampler."""
 
 import asyncio
+import collections
 import importlib
 import importlib.metadata
 import sys
@@ -88,6 +89,27 @@ def _config(**overrides: Any) -> configs.RolloutConfig:
   return configs.RolloutConfig(**fields)
 
 
+def _parallel_config(
+    dp_size: int = 1,
+    *,
+    dp_local_size: int | None = None,
+    external_lb: bool = False,
+    hybrid_lb: bool = False,
+    dp_rank_local: int | None = None,
+) -> SimpleNamespace:
+  """Returns a live-engine ParallelConfig stub for VllmSampler.start()."""
+  return SimpleNamespace(
+      data_parallel_size=dp_size,
+      data_parallel_size_local=(
+          dp_size if dp_local_size is None else dp_local_size
+      ),
+      data_parallel_external_lb=external_lb,
+      data_parallel_hybrid_lb=hybrid_lb,
+      local_engines_only=external_lb or hybrid_lb,
+      data_parallel_rank_local=dp_rank_local,
+  )
+
+
 class VllmSamplerTest(absltest.TestCase):
 
   def setUp(self):
@@ -98,6 +120,9 @@ class VllmSamplerTest(absltest.TestCase):
     self.mock_engine.reset_prefix_cache = mock.AsyncMock()
     self.mock_engine.collective_rpc = mock.AsyncMock(return_value=[])
     self.mock_engine.do_log_stats = mock.AsyncMock()
+    self.mock_engine.vllm_config = SimpleNamespace(
+        parallel_config=_parallel_config(1)
+    )
 
     self.sampler = vllm_sampler.VllmSampler(
         server_id="vllm_slice_01",
@@ -111,8 +136,10 @@ class VllmSamplerTest(absltest.TestCase):
     self.sampler._is_running = True
 
   def test_single_sampling_request(self):
-    async def mock_generate_stream(prompt, sampling_params, request_id):
-      del prompt, sampling_params
+    async def mock_generate_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, sampling_params, data_parallel_rank
       mock_output_choice = SimpleNamespace(
           text=f"completion result for {request_id}",
           token_ids=[101, 102, 103],
@@ -132,11 +159,7 @@ class VllmSamplerTest(absltest.TestCase):
     req = base_sampler_lib.SamplingRequest(
         request_id="req_01",
         prompt="Test prompt",
-        sampling_params=base_sampler_lib.SamplingParams(
-            max_tokens=16,
-            temperature=0.7,
-            return_logprobs=True,
-        ),
+        max_tokens=16,
     )
     response = asyncio.run(self.sampler.sample(req))
     self.assertIsInstance(response, base_sampler_lib.SamplingResponse)
@@ -147,8 +170,10 @@ class VllmSamplerTest(absltest.TestCase):
     self.assertEqual(response.finish_reason, "stop")
 
   def test_batch_sampling_requests(self):
-    async def mock_generate_stream(prompt, sampling_params, request_id):
-      del prompt, sampling_params
+    async def mock_generate_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, sampling_params, data_parallel_rank
       if request_id == "req_a":
         choice = SimpleNamespace(
             text="completion a",
@@ -194,31 +219,18 @@ class VllmSamplerTest(absltest.TestCase):
     self.assertEqual(responses[1].text, "completion b")
     self.assertEqual(responses[1].finish_reason, "length")
 
-  def test_sample_raw_string_mode(self):
-    async def mock_generate_stream(prompt, sampling_params, request_id):
-      del prompt, sampling_params, request_id
-      yield SimpleNamespace(
-          outputs=[
-              SimpleNamespace(
-                  text="Output text",
-                  token_ids=[1, 2],
-                  finish_reason="stop",
-                  logprobs=None,
-              )
-          ]
+  def test_fs_weight_sync_mode_fails_fast(self):
+    with self.assertRaisesRegex(ValueError, "weight_sync_mode='fs' needs"):
+      vllm_sampler.VllmSampler(
+          server_id="fs_unsupported",
+          config=_config(weight_sync_mode="fs"),
       )
 
-    self.mock_engine.generate.side_effect = mock_generate_stream
-    texts = asyncio.run(
-        self.sampler.sample(
-            ["Prompt string 1", "Prompt string 2"], max_tokens=16
-        )
-    )
-    self.assertEqual(texts, ["Output text", "Output text"])
-
   def test_sample_error_resilience(self):
-    async def mock_failing_stream(prompt, sampling_params, request_id):
-      del prompt, sampling_params, request_id
+    async def mock_failing_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, sampling_params, request_id, data_parallel_rank
       raise RuntimeError("OOM on sequence generation")
       yield None
 
@@ -238,8 +250,10 @@ class VllmSamplerTest(absltest.TestCase):
     self.assertTrue(res.error.retryable)
 
   def test_malformed_response_raises_instead_of_empty_completion(self):
-    async def mock_generate_stream(prompt, sampling_params, request_id):
-      del prompt, sampling_params, request_id
+    async def mock_generate_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, sampling_params, request_id, data_parallel_rank
       yield SimpleNamespace(
           outputs=[
               SimpleNamespace(
@@ -310,7 +324,7 @@ class VllmSamplerTest(absltest.TestCase):
     )
 
     res_sync = asyncio.run(self.sampler.weight_sync(sync_req))
-    self.assertTrue(res_sync)
+    self.assertIsNone(res_sync)
     self.mock_engine.collective_rpc.assert_any_call(
         "raiden_h2d", args=(), kwargs={"uuid": 1}
     )
@@ -354,10 +368,6 @@ class VllmSamplerTest(absltest.TestCase):
     self.assertEqual(load_info.num_requests_running, 1)
     self.assertAlmostEqual(load_info.kv_cache_usage_perc, 25.5)
 
-  def test_sample_none_requests_raises(self):
-    with self.assertRaises(ValueError):
-      asyncio.run(self.sampler.sample(None))
-
   def test_engine_args_built_from_config(self):
     sampler = vllm_sampler.VllmSampler(
         server_id="engine_args",
@@ -366,6 +376,7 @@ class VllmSamplerTest(absltest.TestCase):
             tensor_parallel_size=2,
             data_parallel_size=3,
             return_routed_experts=True,
+            seed=1234,
             rollout_vllm_model_version="Qwen/Qwen3-8B",
             rollout_vllm_hbm_utilization=0.75,
             rollout_vllm_async_scheduling=True,
@@ -393,6 +404,7 @@ class VllmSamplerTest(absltest.TestCase):
     self.assertEqual(engine_args.max_logprobs, 1)
     self.assertEqual(engine_args.logprobs_mode, "processed_logprobs")
     self.assertTrue(engine_args.enable_return_routed_experts)
+    self.assertEqual(engine_args.seed, 1234)
     self.assertEqual(engine_args.dtype, "bfloat16")
 
   def test_lora_config_expanded_and_rejects_dp_greater_than_one(self):
@@ -522,15 +534,27 @@ class VllmSamplerTest(absltest.TestCase):
         server_id="uninit_no_raiden", config=_config(weight_sync_mode="none")
     )
     self.assertIsNone(asyncio.run(uninit.bind_weight_sync()))
-    self.assertTrue(asyncio.run(uninit.pre_weight_sync(None)))
-    self.assertTrue(asyncio.run(uninit.post_weight_sync(None)))
-    self.assertTrue(asyncio.run(uninit.abort_weight_sync(None)))
+    self.assertTrue(
+        asyncio.run(
+            uninit.pre_weight_sync(base_sampler_lib.WeightSyncRequest())
+        )
+    )
+    self.assertTrue(
+        asyncio.run(
+            uninit.post_weight_sync(base_sampler_lib.WeightSyncRequest())
+        )
+    )
+    self.assertTrue(
+        asyncio.run(
+            uninit.abort_weight_sync(base_sampler_lib.WeightSyncRequest())
+        )
+    )
     with self.assertRaises(NotImplementedError):
       asyncio.run(uninit.get_weight_sync_metadata())
     with self.assertRaisesRegex(
         RuntimeError, "supports Raiden weight sync only"
     ):
-      asyncio.run(uninit.weight_sync(None))
+      asyncio.run(uninit.weight_sync(base_sampler_lib.WeightSyncRequest()))
 
   def test_raiden_job_name_derived_from_server_id(self):
     sampler = vllm_sampler.VllmSampler(server_id="worker-42", config=_config())
@@ -615,30 +639,24 @@ class VllmSamplerTest(absltest.TestCase):
     self.mock_engine.reset_prefix_cache.assert_not_awaited()
     self.mock_engine.resume_generation.assert_awaited_once()
 
-    with self.assertRaisesRegex(ValueError, "disagrees with"):
-      asyncio.run(sampler.pause(partial_rollout=False))
-    with self.assertRaisesRegex(ValueError, "disagrees with"):
-      asyncio.run(sampler.pre_weight_sync(req, partial_rollout=False))
-
   def test_build_vllm_params_forwards_cache_salt(self):
     sampler = vllm_sampler.VllmSampler(
         server_id="cache_salt",
         config=_config(temperature=0.6, partial_rollout=True),
     )
-    req_params = SimpleNamespace(
-        max_tokens=32,
-        temperature=0.6,
-        cache_salt="policy_v4",
+    req = base_sampler_lib.SamplingRequest(
+        prompt="test", max_tokens=32, cache_salt="policy_v4"
     )
-    req = SimpleNamespace(sampling_params=req_params)
-    vllm_params = sampler._build_vllm_params(req, {})
+    vllm_params = sampler._build_vllm_params(req)
     self.assertEqual(getattr(vllm_params, "cache_salt", None), "policy_v4")
 
   def test_sample_forwards_cache_salt_for_string_and_token_prompts(self):
     captured_prompts = []
 
-    async def mock_generate_stream(prompt, sampling_params, request_id):
-      del sampling_params, request_id
+    async def mock_generate_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del sampling_params, request_id, data_parallel_rank
       captured_prompts.append(prompt)
       yield SimpleNamespace(
           outputs=[
@@ -656,28 +674,24 @@ class VllmSamplerTest(absltest.TestCase):
         base_sampler_lib.SamplingRequest(
             request_id="turn0_str",
             prompt="Turn 0 prompt string",
-            sampling_params=base_sampler_lib.SamplingParams(
-                max_tokens=16,
-                cache_salt="policy_v0",
-            ),
+            max_tokens=16,
+            cache_salt="policy_v0",
         ),
         base_sampler_lib.SamplingRequest(
             request_id="turn1_tokens",
             prompt=np.array([10, 20, 30], dtype=np.int32),
-            sampling_params=base_sampler_lib.SamplingParams(
-                max_tokens=16,
-                cache_salt="policy_v0",
-            ),
+            max_tokens=16,
+            cache_salt="policy_v0",
         ),
         base_sampler_lib.SamplingRequest(
             request_id="unsalted_str",
             prompt="Unsalted string prompt",
-            sampling_params=base_sampler_lib.SamplingParams(max_tokens=16),
+            max_tokens=16,
         ),
         base_sampler_lib.SamplingRequest(
             request_id="unsalted_tokens",
             prompt=np.array([40, 50], dtype=np.int32),
-            sampling_params=base_sampler_lib.SamplingParams(max_tokens=16),
+            max_tokens=16,
         ),
     ]
     asyncio.run(self.sampler.sample(reqs))
@@ -695,13 +709,10 @@ class VllmSamplerTest(absltest.TestCase):
     sampler = vllm_sampler.VllmSampler(
         server_id="routed_experts", config=_config(temperature=0.6)
     )
-    req_params = SimpleNamespace(
-        max_tokens=32,
-        temperature=0.6,
-        routed_experts_prompt_start=48,
+    req = base_sampler_lib.SamplingRequest(
+        prompt="test", max_tokens=32, routed_experts_prompt_start=48
     )
-    req = SimpleNamespace(sampling_params=req_params)
-    vllm_params = sampler._build_vllm_params(req, {})
+    vllm_params = sampler._build_vllm_params(req)
     self.assertEqual(
         getattr(vllm_params, "routed_experts_prompt_start", 0), 48
     )
@@ -713,55 +724,11 @@ class VllmSamplerTest(absltest.TestCase):
     )
     req = base_sampler_lib.SamplingRequest(
         prompt="test",
-        sampling_params=base_sampler_lib.SamplingParams(max_tokens=32),
+        max_tokens=32,
     )
-    vllm_params = sampler._build_vllm_params(req, {})
+    vllm_params = sampler._build_vllm_params(req)
     self.assertTrue(vllm_params.detokenize)
     self.assertTrue(vllm_params.include_stop_str_in_output)
-
-  def test_build_vllm_params_detokenize_opt_out_via_sampling_params(self):
-    """An explicit detokenize=False from sampling_params is honored."""
-    sampler = vllm_sampler.VllmSampler(
-        server_id="detokenize", config=_config(temperature=0.6)
-    )
-    req = SimpleNamespace(
-        sampling_params=SimpleNamespace(
-            max_tokens=32, temperature=0.6, detokenize=False
-        )
-    )
-    vllm_params = sampler._build_vllm_params(req, {})
-    self.assertFalse(vllm_params.detokenize)
-
-  def test_build_vllm_params_detokenize_opt_out_via_kwargs(self):
-    """An explicit detokenize=False from kwargs is honored even when rollout_vllm_sampling_kwargs sets detokenize=True."""
-    sampler = vllm_sampler.VllmSampler(
-        server_id="detokenize",
-        config=_config(
-            temperature=0.6,
-            rollout_vllm_sampling_kwargs={"detokenize": True},
-        ),
-    )
-    req = base_sampler_lib.SamplingRequest(
-        prompt="test",
-        sampling_params=base_sampler_lib.SamplingParams(
-            max_tokens=32, temperature=0.6
-        ),
-    )
-    vllm_params = sampler._build_vllm_params(req, {"detokenize": False})
-    self.assertFalse(vllm_params.detokenize)
-
-  def test_build_vllm_params_sampling_params_overrides_kwargs(self):
-    """sampling_params.detokenize takes precedence over conflicting kwargs."""
-    sampler = vllm_sampler.VllmSampler(
-        server_id="detokenize", config=_config(temperature=0.6)
-    )
-    req = SimpleNamespace(
-        sampling_params=SimpleNamespace(
-            max_tokens=32, temperature=0.6, detokenize=False
-        )
-    )
-    vllm_params = sampler._build_vllm_params(req, {"detokenize": True})
-    self.assertFalse(vllm_params.detokenize)
 
   def test_build_vllm_params_applies_rollout_vllm_sampling_kwargs(self):
     """A worker opts out of the detokenize and stop-string defaults."""
@@ -776,52 +743,55 @@ class VllmSamplerTest(absltest.TestCase):
     )
     req = base_sampler_lib.SamplingRequest(
         prompt="test",
-        sampling_params=base_sampler_lib.SamplingParams(max_tokens=32),
+        max_tokens=32,
     )
-    vllm_params = sampler._build_vllm_params(req, {})
+    vllm_params = sampler._build_vllm_params(req)
     self.assertFalse(vllm_params.detokenize)
     self.assertFalse(vllm_params.include_stop_str_in_output)
 
-  def test_duck_typed_request_processing(self):
-    async def mock_generate_stream(prompt, sampling_params, request_id):
-      del prompt, sampling_params
-      yield SimpleNamespace(
-          outputs=[
-              SimpleNamespace(
-                  text=f"ans:{request_id}",
-                  token_ids=[1, 2],
-                  finish_reason="stop",
-                  logprobs=None,
-              )
-          ]
-      )
-
-    self.mock_engine.generate.side_effect = mock_generate_stream
-    reqs = [
-        SimpleNamespace(
-            prompt="Solve 2+2",
-            request_id="req_attr_1",
-            sampling_params=SimpleNamespace(
-                max_tokens=64,
-                temperature=0.5,
-                top_p=0.9,
-                top_k=-1,
-                stop_sequences=[],
-                return_logprobs=False,
-            ),
+  def test_build_vllm_params_maps_rollout_config(self):
+    sampler = vllm_sampler.VllmSampler(
+        server_id="config_mapping",
+        config=_config(
+            temperature=0.6,
+            top_p=0.8,
+            top_k=20,
+            max_tokens_to_generate=128,
+            eos_tokens=[1, 2],
+            return_logprobs=True,
         ),
-        {
-            "prompt": "Solve 3+3",
-            "request_id": "req_dict_2",
-            "sampling_params": {"max_tokens": 32, "temperature": 0.2},
-        },
-    ]
-    results = asyncio.run(self.sampler.sample(reqs))
-    self.assertLen(results, 2)
-    self.assertEqual(results[0].request_id, "req_attr_1")
-    self.assertEqual(results[0].text, "ans:req_attr_1")
-    self.assertEqual(results[1].request_id, "req_dict_2")
-    self.assertEqual(results[1].text, "ans:req_dict_2")
+    )
+    req = base_sampler_lib.SamplingRequest(prompt="test")
+    vllm_params = sampler._build_vllm_params(req)
+    self.assertAlmostEqual(vllm_params.temperature, 0.6)
+    self.assertAlmostEqual(vllm_params.top_p, 0.8)
+    self.assertEqual(vllm_params.top_k, 20)
+    self.assertEqual(vllm_params.max_tokens, 128)
+    self.assertEqual(vllm_params.stop_token_ids, [1, 2])
+    self.assertEqual(vllm_params.logprobs, 1)
+
+  def test_build_vllm_params_defaults_unset_rollout_config_fields(self):
+    sampler = vllm_sampler.VllmSampler(
+        server_id="config_defaults",
+        config=_config(top_p=None, top_k=None, return_logprobs=False),
+    )
+    req = base_sampler_lib.SamplingRequest(prompt="test")
+    vllm_params = sampler._build_vllm_params(req)
+    self.assertAlmostEqual(vllm_params.top_p, 0.95)
+    self.assertEqual(vllm_params.top_k, -1)
+    self.assertIsNone(vllm_params.logprobs)
+
+  def test_build_vllm_params_request_max_tokens_takes_precedence(self):
+    sampler = vllm_sampler.VllmSampler(
+        server_id="max_tokens",
+        config=_config(
+            max_tokens_to_generate=128,
+            rollout_vllm_sampling_kwargs={"max_tokens": 64},
+        ),
+    )
+    req = base_sampler_lib.SamplingRequest(prompt="test", max_tokens=32)
+    vllm_params = sampler._build_vllm_params(req)
+    self.assertEqual(vllm_params.max_tokens, 32)
 
   def test_pre_weight_sync_forwards_free_kv_cache_and_tracks_transfer_status(
       self,
@@ -869,6 +839,212 @@ class VllmSamplerTest(absltest.TestCase):
         "raiden_h2d", args=(), kwargs={"uuid": None}
     )
 
+  def _make_dp_sampler(
+      self,
+      dp_size: int,
+      *,
+      live_parallel_config: SimpleNamespace | None = None,
+      **config_overrides: Any,
+  ) -> tuple[vllm_sampler.VllmSampler, list[tuple[str, int | None]]]:
+    recorded: list[tuple[str, int | None]] = []
+    pc = live_parallel_config or _parallel_config(dp_size)
+    self.mock_engine.vllm_config = SimpleNamespace(parallel_config=pc)
+    num_ranks = (
+        pc.data_parallel_size_local
+        if pc.local_engines_only
+        else pc.data_parallel_size
+    )
+
+    async def _gen(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, sampling_params
+      if data_parallel_rank is not None and not (
+          0 <= data_parallel_rank < num_ranks
+      ):
+        raise ValueError(
+            f"data_parallel_rank {data_parallel_rank} out of [0, {num_ranks})"
+        )
+      recorded.append((request_id, data_parallel_rank))
+      yield SimpleNamespace(
+          outputs=[
+              SimpleNamespace(
+                  text="ok", token_ids=[1], finish_reason="stop", logprobs=None
+              )
+          ]
+      )
+
+    self.mock_engine.generate.side_effect = _gen
+    sampler = vllm_sampler.VllmSampler(
+        server_id=f"vllm_dp{dp_size}",
+        config=_config(data_parallel_size=dp_size, **config_overrides),
+    )
+    sampler._engine = self.mock_engine
+    sampler._is_running = True
+    return sampler, recorded
+
+  def _sample_route(
+      self, sampler: vllm_sampler.VllmSampler, route_key: str | None
+  ) -> None:
+    req_id = route_key if route_key else "anon"
+    asyncio.run(
+        sampler.sample(
+            base_sampler_lib.SamplingRequest(
+                request_id=req_id, route_key=route_key, prompt="p"
+            )
+        )
+    )
+
+  def test_sticky_dp_routing_pins_turns_and_balances_across_ranks(self):
+    dp_size = 4
+    sampler, recorded = self._make_dp_sampler(dp_size)
+
+    # Wave 1 spreads 4 distinct episodes evenly across all ranks.
+    wave1 = [f"t{i}" for i in range(dp_size)]
+    for key in wave1:
+      self._sample_route(sampler, key)
+    wave1_ranks = dict(recorded)
+    self.assertEqual(set(wave1_ranks.values()), set(range(dp_size)))
+
+    # Subsequent turns in reverse order reuse each episode's pinned rank.
+    recorded.clear()
+    for _ in range(2):
+      for key in reversed(wave1):
+        self._sample_route(sampler, key)
+    for key, rank in recorded:
+      self.assertEqual(rank, wave1_ranks[key])
+
+    # Wave 2 brings total active load to 2 episodes per rank.
+    recorded.clear()
+    for i in range(dp_size, 2 * dp_size):
+      self._sample_route(sampler, f"t{i}")
+    all_ranks = list(wave1_ranks.values()) + [rank for _, rank in recorded]
+    self.assertEqual(
+        collections.Counter(all_ranks), {r: 2 for r in range(dp_size)}
+    )
+
+    # Releasing a rank-0 pin frees rank 0 (idempotent on repeat release); next
+    # new episode selects the freed least-loaded rank.
+    rank0_key = next(k for k, r in wave1_ranks.items() if r == 0)
+    sampler.release_route(rank0_key)
+    sampler.release_route(rank0_key)
+    recorded.clear()
+    self._sample_route(sampler, "t_new")
+    self.assertEqual(recorded, [("t_new", 0)])
+
+  def test_sticky_dp_routing_anonymous_and_single_dp_not_pinned(self):
+    # Multi-DP with unset/empty route_key passes None and does not skew load.
+    dp_sampler, recorded = self._make_dp_sampler(4)
+    self._sample_route(dp_sampler, None)
+    self._sample_route(dp_sampler, "")
+    self.assertEqual([rank for _, rank in recorded], [None, None])
+    recorded.clear()
+    for i in range(4):
+      self._sample_route(dp_sampler, f"k{i}")
+    self.assertEqual({rank for _, rank in recorded}, {0, 1, 2, 3})
+
+    # Single-DP passes None even when route_key is set.
+    single_sampler, single_recorded = self._make_dp_sampler(1)
+    self._sample_route(single_sampler, "t1")
+    single_sampler.release_route("t1")
+    self.assertEqual(single_recorded, [("t1", None)])
+
+  def test_sticky_dp_routes_reset_on_cache_clear_and_stop(self):
+    sampler, recorded = self._make_dp_sampler(
+        4, weight_sync_mode="raiden", partial_rollout=True
+    )
+    self._sample_route(sampler, "t0")
+    self._sample_route(sampler, "t1")
+    self.assertEqual(recorded, [("t0", 0), ("t1", 1)])
+
+    # partial_rollout with free_kv_cache=False keeps sticky pins intact.
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=1, extra_config={"req_id": "r1", "uuid": 1}
+    )
+    asyncio.run(sampler.pre_weight_sync(sync_req, free_kv_cache=False))
+    asyncio.run(sampler.post_weight_sync(sync_req))
+    recorded.clear()
+    self._sample_route(sampler, "t1")
+    self.assertEqual(recorded, [("t1", 1)])
+
+    # pre_weight_sync with free_kv_cache=True clears prefix cache and drops
+    # pins so surviving episodes re-spread from rank 0; releasing an
+    # already-cleared key is a safe no-op.
+    sync_req_clear = base_sampler_lib.WeightSyncRequest(
+        policy_version=2, extra_config={"req_id": "r2", "uuid": 2}
+    )
+    asyncio.run(sampler.pre_weight_sync(sync_req_clear, free_kv_cache=True))
+    asyncio.run(sampler.post_weight_sync(sync_req_clear))
+    sampler.release_route("t0")
+    recorded.clear()
+    self._sample_route(sampler, "t1")
+    self.assertEqual(recorded, [("t1", 0)])
+
+    # stop() also drops residual pins before a subsequent engine lifecycle.
+    asyncio.run(sampler.stop())
+    sampler._engine = self.mock_engine
+    sampler._is_running = True
+    sampler._is_paused = False
+    recorded.clear()
+    self._sample_route(sampler, "t2")
+    self.assertEqual(recorded, [("t2", 0)])
+
+  def test_sticky_dp_routing_syncs_dp_size_from_live_engine(self):
+    cases = (
+        ("internal_lb", 4, _parallel_config(4, dp_local_size=1), [0, 1, 2, 3]),
+        ("spmd_downgrade", 4, _parallel_config(1, dp_local_size=1), [None] * 4),
+        (
+            "hybrid_lb",
+            8,
+            _parallel_config(8, dp_local_size=2, hybrid_lb=True),
+            [0, 1, 0, 1],
+        ),
+        (
+            "hybrid_lb_zero_sentinel",
+            4,
+            _parallel_config(4, dp_local_size=0, hybrid_lb=True),
+            [None] * 4,
+        ),
+        (
+            "external_lb",
+            4,
+            _parallel_config(4, dp_local_size=2, external_lb=True),
+            [None] * 4,
+        ),
+        (
+            "offline_single_rank",
+            4,
+            _parallel_config(4, dp_rank_local=0),
+            [None] * 4,
+        ),
+    )
+    for name, req_dp, pc, expected_ranks in cases:
+      with self.subTest(name=name):
+        sampler, recorded = self._make_dp_sampler(
+            req_dp, live_parallel_config=pc
+        )
+        sampler._engine = None
+        sampler._is_running = False
+        mock_llm_cls = mock.MagicMock()
+        mock_llm_cls.from_engine_args.return_value = self.mock_engine
+
+        async def _run(s=sampler):
+          await s.start()
+          for i in range(4):
+            res = await s.sample(
+                base_sampler_lib.SamplingRequest(
+                    request_id=f"e{i}", route_key=f"e{i}", prompt="p"
+                )
+            )
+            self.assertIsNone(res.error)
+          await s.stop()
+
+        with mock.patch(
+            "vllm.engine.async_llm_engine.AsyncLLMEngine", mock_llm_cls
+        ):
+          asyncio.run(_run())
+        self.assertEqual([r for _, r in recorded], expected_ranks)
+
   def test_weight_sync_when_raiden_disabled(self):
     sampler = vllm_sampler.VllmSampler(
         server_id="vllm_no_raiden", config=_config(weight_sync_mode="none")
@@ -877,16 +1053,100 @@ class VllmSamplerTest(absltest.TestCase):
     self.assertIsNone(asyncio.run(sampler.bind_weight_sync()))
     with self.assertRaises(NotImplementedError):
       asyncio.run(sampler.get_weight_sync_metadata())
-    self.assertTrue(asyncio.run(sampler.pre_weight_sync()))
+    self.assertTrue(
+        asyncio.run(
+            sampler.pre_weight_sync(base_sampler_lib.WeightSyncRequest())
+        )
+    )
     with self.assertRaises(RuntimeError):
-      asyncio.run(sampler.weight_sync())
-    self.assertTrue(asyncio.run(sampler.post_weight_sync()))
-    self.assertTrue(asyncio.run(sampler.abort_weight_sync()))
+      asyncio.run(sampler.weight_sync(base_sampler_lib.WeightSyncRequest()))
+    self.assertTrue(
+        asyncio.run(
+            sampler.post_weight_sync(base_sampler_lib.WeightSyncRequest())
+        )
+    )
+    self.assertTrue(
+        asyncio.run(
+            sampler.abort_weight_sync(base_sampler_lib.WeightSyncRequest())
+        )
+    )
 
     invalid_cfg = _config()
     invalid_cfg.weight_sync_mode = "invalid"  # type: ignore[assignment]
     with self.assertRaises(ValueError):
       vllm_sampler.VllmSampler(server_id="bad_mode", config=invalid_cfg)
+
+  def test_bind_weight_sync_omits_auto_h2d_by_default_and_passes_false_when_disabled(
+      self,
+  ):
+    asyncio.run(self.sampler.bind_weight_sync())
+    self.mock_engine.collective_rpc.assert_awaited_once_with(
+        "bind_raiden_sync",
+        args=(0, 4, self.sampler.raiden_job_name),
+        kwargs={},
+    )
+
+    deferred_sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_deferred",
+        config=_config(
+            weight_sync_mode="raiden",
+            weight_sync_auto_h2d=False,
+        ),
+    )
+    deferred_engine = mock.MagicMock()
+    deferred_engine.collective_rpc = mock.AsyncMock(return_value=[])
+    deferred_sampler._engine = deferred_engine
+    deferred_sampler._is_running = True
+
+    asyncio.run(deferred_sampler.bind_weight_sync())
+    deferred_engine.collective_rpc.assert_awaited_once_with(
+        "bind_raiden_sync",
+        args=(0, 4, deferred_sampler.raiden_job_name),
+        kwargs={"auto_h2d": False},
+    )
+
+    with self.assertRaisesRegex(TypeError, "auto_h2d must be a bool or None"):
+      asyncio.run(deferred_sampler.bind_raiden_sync(auto_h2d="false"))
+
+  def test_get_weight_sync_metadata_preserves_auto_h2d_and_rejects_mismatch(
+      self,
+  ):
+    worker_meta_false = {
+        "unit": {
+            "job_name": "rollout",
+            "job_replica_id": "0",
+            "data_name": "",
+            "data_replica_idx": 0,
+        },
+        "variables": (),
+        "mesh_shape": (1,),
+        "mesh_axes": ("fsdp",),
+        "auto_h2d": False,
+    }
+    worker_meta_true = {
+        **worker_meta_false,
+        "unit": {**worker_meta_false["unit"], "job_replica_id": "1"},
+        "auto_h2d": True,
+    }
+
+    self.mock_engine.collective_rpc.return_value = [
+        worker_meta_false,
+        {
+            **worker_meta_false,
+            "unit": {**worker_meta_false["unit"], "job_replica_id": "1"},
+        },
+    ]
+    parsed = asyncio.run(self.sampler.get_weight_sync_metadata())
+    self.assertLen(parsed, 2)
+    for m in parsed:
+      self.assertIs(m.auto_h2d, False)
+
+    self.mock_engine.collective_rpc.return_value = [
+        worker_meta_false,
+        worker_meta_true,
+    ]
+    with self.assertRaisesRegex(RuntimeError, "inconsistent auto_h2d"):
+      asyncio.run(self.sampler.get_weight_sync_metadata())
 
 
 class RoundUuidTest(absltest.TestCase):
@@ -934,6 +1194,9 @@ class VllmSamplerLogStatsTest(absltest.TestCase):
     interval_patcher.start()
     self.addCleanup(interval_patcher.stop)
     self.mock_engine = mock.create_autospec(AsyncLLMEngine, instance=True)
+    self.mock_engine.vllm_config = SimpleNamespace(
+        parallel_config=_parallel_config(1)
+    )
     mock_engine_cls = mock.MagicMock()
     mock_engine_cls.from_engine_args.return_value = self.mock_engine
     engine_cls_patcher = mock.patch(

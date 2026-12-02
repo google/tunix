@@ -223,7 +223,7 @@ class WorkUnitMetadata:
       can map device coordinates without guessing axes from equal dimension
       sizes.
     transport_mode: Transport this unit is bound on, e.g. "ffi", "tcp", or
-      "gcs". None means unreported, not a default. Source and destination need
+      "fs". None means unreported, not a default. Source and destination need
       not match.
     use_ffi: `transport_mode == "ffi"` as a bool, for consumers that would
       otherwise compare strings. None when unreported.
@@ -231,6 +231,10 @@ class WorkUnitMetadata:
       artifact staged by a file/object-store source for this round.
     checksums: Optional wire-safe per-tensor/aggregate L1 checksum dictionary
       computed by the source when weight verification is enabled.
+    auto_h2d: Whether a destination work unit's transport streams received
+      chunks directly into device HBM during `transfer()` (`True`) or stages
+      them into host memory for an explicit deferred H2D (`False`). `None` when
+      unreported.
   """
 
   unit: WorkUnitId
@@ -251,11 +255,17 @@ class WorkUnitMetadata:
   checksums: Optional[dict[str, float | int]] = dataclasses.field(
       default=None, hash=False
   )
+  auto_h2d: Optional[bool] = None
 
   def __post_init__(self) -> None:
     if self.artifact_uri is not None and not self.artifact_uri.strip():
       raise ValueError(
           "WorkUnitMetadata.artifact_uri must not be empty when set"
+      )
+    if self.auto_h2d is not None and not isinstance(self.auto_h2d, bool):
+      raise TypeError(
+          "WorkUnitMetadata.auto_h2d must be a bool or None, got"
+          f" {self.auto_h2d!r}"
       )
 
   @classmethod
@@ -304,6 +314,7 @@ class WorkUnitMetadata:
         checksums=(
             dict(d["checksums"]) if d.get("checksums") is not None else None
         ),
+        auto_h2d=d.get("auto_h2d"),
     )
 
 
@@ -366,6 +377,17 @@ class WeightSyncHandler(abc.ABC):
     This is a blocking call and returns once a terminal outcome is known.
     Callers running an event loop wrap it in an executor.
     """
+
+  @property
+  def transfers_from_staged_copy(self) -> bool:
+    """Whether `transfer` reads only what `prepare_weight_sync` staged.
+
+    True by default. A handler whose `transfer` reads the source's live
+    weights must override this to return False: a source may train again as
+    soon as it has staged its weights, and the coordinator refuses a round
+    given `source_prepared` for such a handler.
+    """
+    return True
 
   def close(self) -> None:
     """Releases any transport resources. Optional for implementations."""
@@ -465,9 +487,7 @@ class WeightSyncDestination(Protocol):
     """
     ...
 
-  async def pre_weight_sync(
-      self, sync_request: Any = None, **kwargs: Any
-  ) -> Any:
+  async def pre_weight_sync(self, sync_request: Any, **kwargs: Any) -> Any:
     """Quiesces the worker so the arriving weights have somewhere to land.
 
     Must actually gate admission: stop accepting new requests, drain or cancel
@@ -476,12 +496,12 @@ class WeightSyncDestination(Protocol):
     setting a pause flag does not satisfy this.
 
     Args:
-      sync_request: Optional request context for the sync round.
+      sync_request: Request context for the sync round.
       **kwargs: Additional transport-specific options.
     """
     ...
 
-  async def weight_sync(self, sync_request: Any = None, **kwargs: Any) -> Any:
+  async def weight_sync(self, sync_request: Any, **kwargs: Any) -> Any:
     """Materializes the received weights into the staging copy.
 
     Called only after the transport reported success. A Raiden/JAX worker
@@ -490,14 +510,12 @@ class WeightSyncDestination(Protocol):
     pending policy version for post to publish.
 
     Args:
-      sync_request: Optional request context for the sync round.
+      sync_request: Request context for the sync round.
       **kwargs: Additional transport-specific options.
     """
     ...
 
-  async def post_weight_sync(
-      self, sync_request: Any = None, **kwargs: Any
-  ) -> Any:
+  async def post_weight_sync(self, sync_request: Any, **kwargs: Any) -> Any:
     """Publishes the pending weights atomically, rebuilds caches, resumes.
 
     Must be idempotent for the round key: a retry after a lost reply, or
@@ -505,14 +523,12 @@ class WeightSyncDestination(Protocol):
     same committed state rather than fail or double-apply.
 
     Args:
-      sync_request: Optional request context for the sync round.
+      sync_request: Request context for the sync round.
       **kwargs: Additional transport-specific options.
     """
     ...
 
-  async def abort_weight_sync(
-      self, sync_request: Any = None, **kwargs: Any
-  ) -> Any:
+  async def abort_weight_sync(self, sync_request: Any, **kwargs: Any) -> Any:
     """Rolls back to serving the previous weights.
 
     Invalidates this round's staging -- physically or logically: a
@@ -534,7 +550,7 @@ class WeightSyncDestination(Protocol):
     expensively.
 
     Args:
-      sync_request: Optional request context for the sync round.
+      sync_request: Request context for the sync round.
       **kwargs: Additional transport-specific options.
     """
     ...

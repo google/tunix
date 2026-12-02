@@ -23,29 +23,13 @@ from tunix.dist_rl.common import datatypes
 
 @dataclasses.dataclass(kw_only=True)
 class SamplingParams:
-  """Engine-neutral sampling configuration for a generation request.
+  """Engine-neutral per-request sampling configuration (used by Swarm roles).
 
-  Attributes:
-    max_tokens: Maximum number of tokens to generate.
-    temperature: Softmax temperature applied while sampling. Kept explicit so it
-      can be carried through to any later log-probability scoring, ensuring the
-      sampling distribution and the scoring distribution match.
-    top_p: Nucleus sampling probability threshold.
-    top_k: Top-k sampling candidate count threshold.
-    seed: Random seed for reproducible generation.
-    return_logprobs: Whether to record per-token log probabilities.
-    return_logits: Whether to record per-token output logits.
-    return_routed_experts: Whether to record the MoE expert ids each token was
-      routed through, so training can replay them instead of re-routing. Only
-      meaningful for MoE models on a backend that supports capture; the backend
-      must also be configured to capture, since it is an engine-level setting.
-    routed_experts_prompt_start: Token index in prompt from which to start
-      returning routing data. In multi-turn rollouts, set to the cumulative
-      length of previously processed tokens to return only newly prefilled
-      environment tokens and completion.
-    beam_size: Beam width for beam search decoding.
-    cache_salt: Optional salt string for isolating KV prefix cache entries
-      (e.g., pinned to Turn-1 policy version during partial rollout).
+  When `SamplingRequest.sampling_params` is None, samplers read global
+  parameters from `RolloutConfig` and per-turn fields directly from
+  `SamplingRequest`. When set, per-request fields override `RolloutConfig` so
+  multi-role swarms (e.g. trainable Director vs frozen Worker vs greedy Eval)
+  can share or address samplers with distinct sampling policies.
   """
 
   max_tokens: int = 64
@@ -76,7 +60,11 @@ class SamplingRequest(datatypes.Request):
       returning routing data. In multi-turn rollouts, set to the cumulative
       length of previously processed tokens to return only newly prefilled
       environment tokens and completion.
-    sampling_params: Optional per-request sampling configuration.
+    route_key: Optional sticky routing affinity key (e.g. `traj_id` across
+      multi-turn episodes), assumed unique among concurrently active episodes.
+      When set on a multi-DP sampler, turns sharing `route_key` pin to the same
+      DP engine rank until released via `Sampler.release_route(route_key)`.
+    sampling_params: Optional per-request sampling overrides (used by swarms).
     images: Optional image input(s) associated with this prompt.
     audios: Optional audio waveform input(s) associated with this prompt.
   """
@@ -85,6 +73,7 @@ class SamplingRequest(datatypes.Request):
   max_tokens: int | None = None
   cache_salt: str | None = None
   routed_experts_prompt_start: int = 0
+  route_key: str | None = None
   sampling_params: SamplingParams | None = None
   images: Any = None
   audios: Any = None
@@ -184,16 +173,23 @@ class Sampler(Protocol):
   # --- Inference ---
   async def sample(
       self,
-      sampling_requests: (
-          SamplingRequest
-          | Sequence[SamplingRequest]
-          | Any
-          | Sequence[Any]
-      ),
-      **kwargs,
-  ) -> list[SamplingResponse] | Any:
+      sampling_requests: SamplingRequest | Sequence[SamplingRequest],
+  ) -> SamplingResponse | Sequence[SamplingResponse]:
     """Generates completions for a batch of prompt conversations concurrently."""
     ...
+
+  def release_route(self, route_key: str) -> None:
+    """Releases any sticky routing affinity associated with `route_key`.
+
+    Default no-op for samplers without stateful multi-turn routing. Multi-DP
+    samplers override this to release per-episode rank pins once an episode
+    completes or aborts.
+
+    Args:
+      route_key: Sticky routing affinity key previously passed on a
+        `SamplingRequest`.
+    """
+    del route_key
 
   # --- Weight Synchronization ---
   def get_target_state(self) -> Any:
@@ -213,25 +209,25 @@ class Sampler(Protocol):
     ...
 
   async def pre_weight_sync(
-      self, sync_request: WeightSyncRequest | Any = None, **kwargs
+      self, sync_request: WeightSyncRequest, **kwargs
   ) -> str | None | Any:
     """Prepares staging handshake prior to policy weight update from the specified controller."""
     ...
 
   async def weight_sync(
-      self, sync_request: WeightSyncRequest | Any = None, **kwargs
-  ) -> str | None | Any:
+      self, sync_request: WeightSyncRequest, **kwargs
+  ) -> int | None:
     """Updates model weights in-place from the specified controller."""
     ...
 
   async def post_weight_sync(
-      self, sync_request: WeightSyncRequest | Any = None, **kwargs
+      self, sync_request: WeightSyncRequest, **kwargs
   ) -> str | None | Any:
     """Finalizes and switches active policy weights after transfer completion."""
     ...
 
   async def abort_weight_sync(
-      self, sync_request: WeightSyncRequest | Any = None, **kwargs
+      self, sync_request: WeightSyncRequest, **kwargs
   ) -> str | None | Any:
     """Discards staging and restores serving the previous policy weights."""
     ...

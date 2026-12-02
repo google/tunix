@@ -23,12 +23,15 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 
+from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.train import peft_trainer_v2
+from tunix.dist_rl.weight_sync import fs_synchronizer
 from tunix.dist_rl.weight_sync import raiden_synchronizer
 from tunix.generate import mappings as mappings_lib
 
 
 class _FakeSynchronizer:
+  stages_native_weights = False
 
   def __init__(self, job_name, state=None, **kwargs):
     self.job_name = job_name
@@ -38,13 +41,21 @@ class _FakeSynchronizer:
     self.bound_state = None
     self.d2h_calls = 0
     self.bound = False
+    self.closed = False
 
   def bind(self, state):
     self.bound_state = state
     self.bound = True
 
-  def d2h(self):
+  def d2h(self, sync_request=None):
     self.d2h_calls += 1
+    self.d2h_request = sync_request
+
+  def release(self, sync_request=None):
+    self.released = sync_request
+
+  def close(self):
+    self.closed = True
 
   def work_unit_metadata(self):
     return {"unit": self.job_name}
@@ -72,6 +83,9 @@ class WeightSyncStagingTest(absltest.TestCase):
         _sampler_type="inprocess_vllm",
         _rollout_tp_size=1,
         _weight_sync_worker=None,
+        _weight_sync_worker_factory=lambda: (
+            raiden_synchronizer.RaidenSynchronizer("trainer")
+        ),
     )
 
   def test_prepare_stages_and_returns_metadata(self):
@@ -82,6 +96,97 @@ class WeightSyncStagingTest(absltest.TestCase):
     self.assertEqual(md, [{"unit": "trainer"}])
     self.assertEqual(worker.d2h_calls, 1)
     self.assertIsNotNone(worker.bound_state)
+
+  def test_prepare_fs_binds_native_state_without_target_state(self):
+    self.assertFalse(
+        raiden_synchronizer.RaidenSynchronizer.stages_native_weights
+    )
+    self.assertTrue(fs_synchronizer.FSSynchronizer.stages_native_weights)
+    fake = self._fake_trainer()
+    worker = mock.create_autospec(
+        fs_synchronizer.FSSynchronizer, instance=True
+    )
+    worker.stages_native_weights = True
+    worker.bound = False
+    worker.work_unit_metadata.return_value = "md"
+    fake._weight_sync_worker_factory = lambda: worker
+    # Native-weight synchronizers do not require `_target_state` and do not
+    # allocate a TPU HBM cast copy of the model state.
+    fake._target_state = None
+    req = object()
+    md = peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake, sync_request=req)
+    self.assertEqual(md, ["md"])
+    (bound,), _ = worker.bind.call_args
+    self.assertEqual(bound["w"][...].dtype, jnp.float32)
+    worker.d2h.assert_called_once_with(sync_request=req)
+    worker.unbind.assert_called_once_with()
+
+  def test_prepare_fs_restages_current_weights_each_round(self):
+    fake = self._fake_trainer()
+    worker = fs_synchronizer.FSSynchronizer(
+        "trainer",
+        fs_synchronizer.FSSynchronizerConfig(
+            staging_dir=self.create_tempdir().full_path,
+            max_to_keep=1,
+            wire_dtype="bfloat16",
+        ),
+    )
+    fake._weight_sync_worker_factory = lambda: worker
+    dst = fs_synchronizer.FSSynchronizer("rollout")
+    staged_uris: list[str] = []
+    for version in (1, 2):
+      # An optimizer step replaces the parameter array between rounds.
+      fake.model.w.set_value(
+          jnp.full((2, 2), float(version), dtype=jnp.float32)
+      )
+      req = datatypes.WeightSyncRequest(
+          policy_version=version,
+          extra_config={"req_id": f"r{version}", "uuid": version},
+      )
+      md = peft_trainer_v2.PeftTrainer.prepare_weight_sync(
+          fake, sync_request=req
+      )
+      # Trainer must drop bound weight references right after staging so HBM
+      # does not hold an extra copy across fwd/bwd.
+      self.assertFalse(worker.bound)
+      self.assertEqual(worker.arrays, [])
+      uri = md[0].artifact_uri
+      self.assertIsNotNone(uri)
+      staged_uris.append(uri)
+      dst.bind({"w": jnp.zeros((2, 2), jnp.bfloat16)})
+      dst.h2d(checkpoint_path=uri)
+      self.assertEqual(dst._pending_h2d_arrays[0].dtype, jnp.bfloat16)
+      self.assertTrue(
+          jnp.array_equal(
+              dst._pending_h2d_arrays[0],
+              fake.model.w.get_value().astype(jnp.bfloat16),
+          )
+      )
+      dst.abort()
+      # release_weight_sync still prunes expired checkpoints when unbound.
+      self.assertTrue(
+          peft_trainer_v2.PeftTrainer.release_weight_sync(
+              fake, sync_request=req
+          )
+      )
+    self.assertFalse(os.path.exists(staged_uris[0]))
+    self.assertTrue(os.path.exists(staged_uris[1]))
+
+  def test_close_closes_weight_sync_worker(self):
+    worker = _FakeSynchronizer("fs")
+    fake = types.SimpleNamespace(
+        _write_train_metrics=mock.Mock(),
+        _save_last_checkpoint=mock.Mock(),
+        checkpoint_manager=mock.Mock(),
+        metrics_logger=mock.Mock(),
+        _pbar=None,
+        _weight_sync_worker=worker,
+    )
+    peft_trainer_v2.PeftTrainer.close(fake)
+    self.assertTrue(worker.closed)
+    self.assertIsNone(fake._weight_sync_worker)
+    fake.checkpoint_manager.close.assert_called_once_with()
+    fake.metrics_logger.close.assert_called_once_with()
 
   def test_prepare_reuses_the_worker(self):
     fake = self._fake_trainer()
@@ -136,6 +241,19 @@ class WeightSyncStagingTest(absltest.TestCase):
     self.assertIs(
         fake._weight_sync_worker.bound_state, mock.sentinel.converted_state
     )
+
+  def test_injected_factory_stages_and_releases_the_round(self):
+    fake = self._fake_trainer()
+    fake._weight_sync_worker_factory = lambda: _FakeSynchronizer("fs")
+    req = mock.sentinel.sync_request
+    md = peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake, sync_request=req)
+    worker = fake._weight_sync_worker
+    self.assertEqual(md, [{"unit": "fs"}])
+    self.assertIs(worker.d2h_request, req)
+    self.assertTrue(
+        peft_trainer_v2.PeftTrainer.release_weight_sync(fake, sync_request=req)
+    )
+    self.assertIs(worker.released, req)
 
   def test_release_without_prepare_is_a_no_op(self):
     fake = self._fake_trainer()

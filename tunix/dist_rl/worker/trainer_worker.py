@@ -16,11 +16,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import contextlib
+import dataclasses
+import enum
 import functools
+import threading
+import time
 from typing import Any, ContextManager, TYPE_CHECKING, cast
 
+from absl import logging
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -36,6 +42,25 @@ if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 WorkerState = datatypes.WorkerState
+
+
+def _as_metrics_buffer(
+    raw: datatypes.MetricsBufferLike,
+    *,
+    microbatch_data_waits: tuple[float, ...] = (),
+) -> datatypes.MetricsBuffer:
+  """Wraps a host `MetricsBufferLike` into a wire `datatypes.MetricsBuffer`."""
+  if isinstance(raw, datatypes.MetricsBuffer):
+    return dataclasses.replace(raw, microbatch_data_waits=microbatch_data_waits)
+  mode = raw.mode.value if isinstance(raw.mode, enum.Enum) else raw.mode
+  return datatypes.MetricsBuffer(
+      id=raw.id,
+      weighted_metrics=cast(Any, dict(raw.weighted_metrics)),
+      scalar_metrics=cast(Any, dict(raw.scalar_metrics)),
+      aggregation_fns=dict(raw.aggregation_fns),
+      mode=str(mode),
+      microbatch_data_waits=microbatch_data_waits,
+  )
 
 
 def _compute_per_token_logps(
@@ -110,6 +135,7 @@ class TrainerWorker(abstract_worker.Worker):
       logps_micro_batch_size: int | None = None,
       execution_context: Any = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
+      idle_clock: Callable[[], float] | None = None,
   ):
     """Initializes the TrainerWorker.
 
@@ -124,6 +150,8 @@ class TrainerWorker(abstract_worker.Worker):
         the whole request is scored in one forward.
       otel_meter_provider: Optional OpenTelemetry MeterProvider override for
         testing; defaults to the global MeterProvider when None.
+      idle_clock: Optional monotonic clock override for device idle tracking in
+        tests.
     """
     self._execution_context = execution_context
     self._trainer_factory = trainer_factory
@@ -141,8 +169,13 @@ class TrainerWorker(abstract_worker.Worker):
     # Set when `stop()` failed to close the trainer; later stops re-raise it.
     self._stop_error: str | None = None
     self._otel = otel_metrics.TrainerWorkerOtelMetrics(
-        worker_id=worker_id, meter_provider=otel_meter_provider
+        worker_id=worker_id,
+        meter_provider=otel_meter_provider,
+        **(dict(idle_clock=idle_clock) if idle_clock is not None else {}),
     )
+    # Keeps `release_weight_sync`, which runs on its own thread, apart from
+    # the trainer calls that own the same staging: prepare and close.
+    self._weight_sync_lock = threading.Lock()
 
   def _policy_version(self) -> int:
     trainer = self._trainer
@@ -192,6 +225,7 @@ class TrainerWorker(abstract_worker.Worker):
             self._pending_gen_model_input_fn = None
           self._trainer = trainer
       self._last_error = None
+      self._otel.reset_idle()
       return self._response(initialized=True)
     except Exception as exc:
       self._last_error = str(exc)
@@ -206,12 +240,25 @@ class TrainerWorker(abstract_worker.Worker):
     """Triggers JIT compilation using the provided dummy_data."""
     trainer = self._ensure_ready()
     self.state = WorkerState.COMPILING
+    logging.info(
+        "[%s] Starting trainer compilation (trainer=%s, has_dummy_data=%s)...",
+        self._worker_id,
+        type(trainer).__name__,
+        dummy_data is not None,
+    )
+    t0 = time.perf_counter()
     try:
       with self._otel.track_rpc():
         dummy_data = abstract_trainer.resolve_dummy_routed_experts(
             trainer, dummy_data
         )
         trainer.compile(dummy_data)
+      self._otel.reset_idle()
+      logging.info(
+          "[%s] Finished trainer compilation in %.2fs.",
+          self._worker_id,
+          time.perf_counter() - t0,
+      )
       return self._response(compiled=True)
     except Exception as exc:
       self._last_error = str(exc)
@@ -264,12 +311,14 @@ class TrainerWorker(abstract_worker.Worker):
         self.state = WorkerState.DRAINING
       try:
         if self._trainer is not None:
-          self._trainer.close()
+          with self._weight_sync_lock:
+            self._trainer.close()
       except Exception as exc:
         self._stop_error = self._last_error = str(exc)
         abort = True
         raise
       finally:
+        self._otel.close(wait=not abort)
         self.state = WorkerState.STOPPED
       return self._response(stopped=True, abort=bool(abort))
     finally:
@@ -353,6 +402,7 @@ class TrainerWorker(abstract_worker.Worker):
     mb_ready_s = otel_metrics.extract_mb_ready_time_s(req_metadata)
     trainer = self._ensure_ready()
     self._otel.record_starvation(mb_ready_s)
+    t_enter = self._otel.idle_clock_now()
     try:
       # TODO(b/579110728): `fwd_bwd` records host dispatch duration under JAX
       # async dispatch; queued device time surfaces in the next synchronizing
@@ -360,7 +410,10 @@ class TrainerWorker(abstract_worker.Worker):
       with self._otel.track_rpc(
           phase="fwd_bwd", token_counts=token_counts, arm=True
       ):
-        trainer.fwd_bwd(request.payload)
+        token = trainer.fwd_bwd(request.payload)
+      self._otel.record_fwd_bwd(
+          t_enter, None if token is None else token.block_until_ready
+      )
       self._last_error = None
       resp = self._response(queued=True, **req_metadata)
       resp.request_id = request.request_id
@@ -371,13 +424,17 @@ class TrainerWorker(abstract_worker.Worker):
       raise
 
   @abstract_worker.offload_to_thread
-  def update(self) -> tuple[int, Any]:
+  def update(self) -> tuple[int, datatypes.MetricsBuffer]:
     """Applies the accumulated (mean) gradients and returns `(train_step, metrics)`."""
     trainer = self._ensure_ready()
     try:
       with self._otel.track_rpc(phase="optimizer_step"):
         train_step = trainer.update()
-        metrics = trainer.get_metrics()
+        raw_metrics = trainer.get_metrics()
+      data_waits = self._otel.flush_data_waits()
+      metrics = _as_metrics_buffer(
+          raw_metrics, microbatch_data_waits=data_waits
+      )
       self._last_error = None
       return train_step, metrics
     except Exception as exc:
@@ -387,7 +444,13 @@ class TrainerWorker(abstract_worker.Worker):
 
   @abstract_worker.offload_to_thread
   def eval_step(self, request: datatypes.TrainRequest) -> datatypes.Response:
-    """Executes one evaluation step on the given payload."""
+    """Executes one evaluation micro-batch step on the given payload.
+
+    `run_eval` is the canonical step-boundary evaluation RPC (draining
+    `eval_context` before marking the device busy until now); standalone
+    `eval_step`
+    marks host dispatch completion.
+    """
     trainer = self._ensure_ready()
     req_metadata = dict(request.metadata) if request.metadata else {}
     try:
@@ -558,16 +621,28 @@ class TrainerWorker(abstract_worker.Worker):
     """Restore state from a checkpoint and return the metadata pytree."""
     trainer = self._ensure_ready()
     with self._otel.track_rpc():
-      return trainer.restore_checkpoint(step=step)
+      restored = trainer.restore_checkpoint(step=step)
+    self._otel.reset_idle()
+    return restored
 
   @abstract_worker.offload_to_thread
   def prepare_weight_sync(self, sync_request: Any = None) -> Any:
-    """Stages weights for transfer and returns their metadata."""
+    """Stages weights for transfer and returns their metadata.
+
+    The worker stays READY: staging is complete when this returns. Whether the
+    trainer may take the next batch before the round ends is the caller's
+    decision; it depends on the transport reading only the staged copy.
+    """
     trainer = self._ensure_ready()
-    self.state = WorkerState.SYNCING
     try:
-      with self._otel.track_rpc(weight_sync_direction="send"):
+      with (
+          self._weight_sync_lock,
+          self._otel.track_rpc(weight_sync_direction="send"),
+      ):
         metadata = trainer.prepare_weight_sync(sync_request=sync_request)
+      # Staging occupied the trainer; `track_rpc` marks it busy on exit.
+      # The release does not (`refresh_free_time=False`), so idle time while
+      # the round is still open counts as data wait.
       self._last_error = None
       if metadata is not None:
         return metadata
@@ -577,21 +652,28 @@ class TrainerWorker(abstract_worker.Worker):
       self.state = WorkerState.ERROR
       raise
 
-  @abstract_worker.offload_to_thread
-  def release_weight_sync(self, sync_request: Any = None) -> Any:
-    """Releases this round's staging and restores READY."""
-    # Not `_ensure_ready()`: `prepare_weight_sync` left the state at SYNCING,
-    # and `_ensure_ready()` raises unless the state is READY.
-    if self._trainer is None:
-      result = None
-    else:
-      with self._otel.track_rpc(weight_sync_direction="release"):
-        result = self._trainer.release_weight_sync(sync_request=sync_request)
-    if self.state == WorkerState.SYNCING:
-      self.state = WorkerState.READY
-    return result
+  async def release_weight_sync(self, sync_request: Any = None) -> Any:
+    """Releases this round's staging.
+
+    Runs on a thread of its own. On the event loop it would stall heartbeats
+    for as long as the trainer takes to free its buffers; on the worker thread
+    it would queue behind the trainer's `fwd_bwd` and hold the round open,
+    which delays the rollouts' next version.
+    """
+    return await asyncio.to_thread(self._release_weight_sync, sync_request)
+
+  def _release_weight_sync(self, sync_request: Any) -> Any:
+    with self._weight_sync_lock:
+      if self._trainer is None:
+        return None
+      # The trainer may be waiting for rollouts when the round closes; that
+      # idle time must survive the release.
+      with self._otel.track_rpc(
+          weight_sync_direction="release", refresh_free_time=False
+      ):
+        return self._trainer.release_weight_sync(sync_request=sync_request)
 
   @abstract_worker.offload_to_thread
-  def get_metrics(self) -> Any:
+  def get_metrics(self) -> datatypes.MetricsBuffer:
     """Returns and clears the recently collected step metric records."""
-    return self._ensure_ready().get_metrics()
+    return _as_metrics_buffer(self._ensure_ready().get_metrics())

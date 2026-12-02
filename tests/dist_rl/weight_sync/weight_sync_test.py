@@ -193,8 +193,8 @@ class NeutralContractTest(absltest.TestCase):
     self.assertFalse(hasattr(weight_sync, "raiden_controller"))
     self.assertFalse(hasattr(weight_sync, "create_weight_synchronizer"))
 
-  def test_gcs_mode_and_artifact_metadata_roundtrip(self):
-    self.assertEqual(weight_sync.WeightSyncMode.GCS.value, "gcs")
+  def test_fs_mode_and_artifact_metadata_roundtrip(self):
+    self.assertEqual(weight_sync.WeightSyncMode.FS.value, "fs")
     with self.assertRaisesRegex(ValueError, "artifact_uri"):
       weight_sync.WorkUnitMetadata(
           unit=weight_sync.WorkUnitId("trainer"), artifact_uri="   "
@@ -212,6 +212,33 @@ class NeutralContractTest(absltest.TestCase):
     without_checksums = dataclasses.replace(meta, checksums=None)
     self.assertEqual(hash(meta), hash(without_checksums))
     self.assertNotEqual(meta, without_checksums)
+
+  def test_work_unit_metadata_auto_h2d_roundtrip_and_validation(self):
+    default_meta = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId("rollout")
+    )
+    self.assertIsNone(default_meta.auto_h2d)
+
+    for value in (None, False, True):
+      with self.subTest(auto_h2d=value):
+        raw = {"unit": {"job_name": "rollout"}}
+        if value is not None:
+          raw["auto_h2d"] = value
+        meta = weight_sync.dict_to_metadata(raw)
+        self.assertIs(meta.auto_h2d, value)
+        self.assertIsInstance(hash(meta), int)
+
+    for bad_value in ("false", 0, 1):
+      with self.subTest(bad_value=bad_value):
+        with self.assertRaisesRegex(TypeError, "auto_h2d"):
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("rollout"),
+              auto_h2d=bad_value,
+          )
+        with self.assertRaisesRegex(TypeError, "auto_h2d"):
+          weight_sync.dict_to_metadata(
+              {"unit": {"job_name": "rollout"}, "auto_h2d": bad_value}
+          )
 
 
 class MockVllmSampler(base_sampler.BaseSampler):
@@ -777,7 +804,7 @@ class WeightSyncE2ETest(absltest.TestCase):
         weights=nnx.state(trainer.model),
     )
     result = asyncio.run(adapter.weight_sync(sync_request))
-    self.assertTrue(result)
+    self.assertIsNone(result)
 
     # Verify sampler received the updated weights directly
     tgt_flat = _to_flat_dict(adapter.transformer_state)
@@ -818,7 +845,7 @@ class WeightSyncE2ETest(absltest.TestCase):
         weights=nnx.state(trainer.model),
     )
     result = asyncio.run(adapter.weight_sync(sync_request))
-    self.assertTrue(result)
+    self.assertIsNone(result)
 
     # Verify mock_vllm_sampler received the converted parameter under the vLLM key
     tgt_flat = _to_flat_dict(self.mock_vllm_sampler.transformer_state)

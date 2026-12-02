@@ -3,7 +3,7 @@
     {
       "importlib.import_module": {
         "args": [
-          "tunix.dist_rl.examples.math_gsm8k_dist.gsm8k"
+          "golden_registry_module"
         ]
       }
     },
@@ -70,6 +70,7 @@
             "root_dir": "/artifacts/trajectory_store",
             "run_id": "golden"
           },
+          "weight_sync_auto_h2d": true,
           "weight_sync_mode": "WeightSyncMode.RAIDEN"
         }
       }
@@ -148,6 +149,7 @@
             "root_dir": "/artifacts/trajectory_store",
             "run_id": "golden"
           },
+          "weight_sync_auto_h2d": true,
           "weight_sync_mode": "WeightSyncMode.RAIDEN"
         }
       }
@@ -191,6 +193,7 @@
           "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()#2>",
           "max_concurrency": 256,
           "mesh": "<tunix.dist_rl.launch.nodes.node_utils.Mesh()>",
+          "raiden_sync_delegate": null,
           "server_id": "golden-rollout-1",
           "tokenizer": "<tokenizer>"
         }
@@ -206,7 +209,7 @@
     {
       "tunix.dist_rl.weight_sync.raiden_weight_sync_delegate.RaidenWeightSyncDelegate": {
         "kwargs": {
-          "partial_rollout": false,
+          "auto_h2d": true,
           "server_id": "golden-rollout-1"
         }
       }

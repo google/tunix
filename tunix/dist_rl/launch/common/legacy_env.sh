@@ -36,10 +36,17 @@
 # them from `dist_training_config`. So are the settings of the old mlperf recipe
 # (`experimental/examples/recipes/mlperf_35b_128_v5p.sh`) that only its launcher
 # and the old example mains read, e.g. `ROLLOUT_EXTRA_ENV`,
-# `TRAINER_LIBTPU_INIT_ARGS` and `REMAT_POLICY`. The sandbox code reads
+# `TRAINER_LIBTPU_INIT_ARGS` and `REMAT_POLICY`. So are the Pathways, Raiden
+# and reservation settings `k8s.sh` and `yaml_generator.py` used to read from
+# the environment (e.g. `PATHWAYS_WORKER_EXTRA_ENV`, `TPU_RESERVATION`), which
+# are `cluster_config.pathways`, `weight_sync_config.raiden` and
+# `cluster_config.k8s.tpu_reservation` now. The sandbox code reads
 # `NAMESPACE` and `NODE_SELECTOR_KEY` / `NODE_SELECTOR_VAL`, but `k8s.sh` and
 # `local.sh` set them from `kubernetes_config`: the pods would drop a caller's
-# value, and `local.sh` would overwrite it whenever the config sets them.
+# value, and `local.sh` would overwrite it whenever the config sets them. The
+# three `OTEL_EXPORTER_OTLP_*` / `OTEL_METRIC_EXPORT_INTERVAL` variables are
+# listed because nodes configure OpenTelemetry from `otel_config` and `k8s.sh`
+# does not forward them to the pods.
 
 LEGACY_LAUNCHER_ENV_VARS=(
   ADAM_B1
@@ -54,6 +61,9 @@ LEGACY_LAUNCHER_ENV_VARS=(
   CHECKPOINT_ROOT_DIRECTORY
   CHECKPOINT_SAVE_INTERVAL_STEPS
   CKPT_D2H_CONCURRENT_GB
+  COLOCATED_PYTHON_SIDECAR_IMAGE
+  COLOCATED_PYTHON_SIDECAR_MEMORY
+  COLOCATED_PYTHON_SIDECAR_SHM
   COMPUTE_LOGPS_CHUNK_SIZE
   COMPUTE_LOGPS_MICRO_BATCH_SIZE
   CPU_MACHINE
@@ -66,6 +76,7 @@ LEGACY_LAUNCHER_ENV_VARS=(
   DATASET_SPLIT
   DEBUG
   DRY_RUN
+  ENABLE_MULTI_NUMA
   ENABLE_PREFIX_CACHING
   ENABLE_TPU_PROFILING_OPTIONS
   ENV_BACKEND
@@ -82,6 +93,7 @@ LEGACY_LAUNCHER_ENV_VARS=(
   FLUSH_EVERY_N_STEPS
   FLUSH_METRICS_EVERY_N_STEPS
   FORCE_ARM_SECS
+  FREEZE_ROUTER
   GANG_ID
   GCS_SCRATCH_LOCATION
   GRID_SIZE_RANGE
@@ -149,14 +161,19 @@ LEGACY_LAUNCHER_ENV_VARS=(
   ORCHESTRATOR_EXTRA_ENV
   ORCHESTRATOR_PORT
   ORCHESTRATOR_PROCESS_MAIN
+  OTEL_EXPORTER_OTLP_ENDPOINT
+  OTEL_EXPORTER_OTLP_TIMEOUT
   OTEL_ID
+  OTEL_METRIC_EXPORT_INTERVAL
   OTEL_PORT
   OVERLONG_FILTER
+  PATHWAYS_PROXY_EXTRA_ARGS
   PATHWAYS_PROXY_IMAGE
   PATHWAYS_PROXY_MEMORY
   PATHWAYS_PROXY_MEMORY_LIMIT
   PATHWAYS_RM_MEMORY
   PATHWAYS_SERVER_IMAGE
+  PATHWAYS_WORKER_EXTRA_ENV
   PATHWAYS_WORKER_MEMORY
   POLL_RETRY_BUDGET_S
   PREEMPTIBLE
@@ -164,6 +181,7 @@ LEGACY_LAUNCHER_ENV_VARS=(
   PRIORITY_CLASS
   PROFILER_PERIOD
   PROFILER_STEPS
+  RAIDEN_BROADCAST_K
   REMAT_POLICY
   RETURN_ROUTED_EXPERTS
   REWARD_MODE
@@ -222,6 +240,7 @@ LEGACY_LAUNCHER_ENV_VARS=(
   TOKENIZER_PATH
   TOP_K
   TOP_P
+  TPU_RESERVATION
   TRAINER_BACKEND
   TRAINER_BASE_NUM_KV_HEADS
   TRAINER_DEVICES
@@ -229,6 +248,7 @@ LEGACY_LAUNCHER_ENV_VARS=(
   TRAINER_EXTRA_ENV
   TRAINER_FSDP
   TRAINER_ID
+  TRAINER_IFRT_PROXY_LARGE_TRANSFER_THRESHOLD_BYTES
   TRAINER_JOBSET_YAML
   TRAINER_LIBTPU_INIT_ARGS
   TRAINER_MAXTEXT_ATTENTION
@@ -294,8 +314,9 @@ fail_on_legacy_launcher_env() {
       "${found[*]}." >&2
     echo "launch.sh does not read them. Unset them and pass the settings as" \
       "section.key=value arguments instead (e.g. MAX_STEPS=2 becomes" \
-      "rl_training_config.max_steps=2); see base_dist_config.yaml and the" \
-      "example YAML for the keys." >&2
+      "rl_training_config.max_steps=2, and OTEL_EXPORTER_OTLP_ENDPOINT=..." \
+      "becomes otel_config.enable=true otel_config.endpoint=...); see" \
+      "base_dist_config.yaml and the example YAML for the keys." >&2
     exit 1
   fi
 }

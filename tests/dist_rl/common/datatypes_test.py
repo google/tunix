@@ -90,7 +90,6 @@ def _rollout_request_dto() -> datatypes.RolloutRequest:
       prompt="Solve 2+2",
       prompt_id="req-rollout-42",
       group_index=1,
-      generation_kwargs={"max_tokens": 128, "temperature": 0.5},
       max_turns=5,
       target_policy_version=3,
       metadata={"env": "math"},
@@ -108,7 +107,6 @@ class WireSerializationTest(absltest.TestCase):
     self.assertEqual(restored.prompt, original.prompt)
     self.assertEqual(restored.prompt_id, original.prompt_id)
     self.assertEqual(restored.group_index, original.group_index)
-    self.assertEqual(restored.generation_kwargs, original.generation_kwargs)
     self.assertEqual(restored.max_turns, original.max_turns)
     self.assertEqual(
         restored.target_policy_version, original.target_policy_version
@@ -569,6 +567,7 @@ class GenerationArgsTest(absltest.TestCase):
         "return_routed_experts": True,
     }
     self.assertEqual(args.as_kwargs(), expected)
+
 
 
 class IsValidTrajectoryTest(absltest.TestCase):

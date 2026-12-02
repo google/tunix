@@ -24,6 +24,7 @@ Satisfies the open-source Tunix `Sampler` and `WeightSyncDestination` Protocols.
 from __future__ import annotations
 
 import asyncio
+import collections
 from collections.abc import Mapping, Sequence
 import logging
 import os
@@ -49,30 +50,10 @@ Sampler = base_sampler_lib.Sampler
 logger = logging.getLogger(__name__)
 
 
-def _get_val(obj: Any, key: str, default: Any = None) -> Any:
-  """Helper to extract an attribute or dict key seamlessly from any duck-typed request.
-
-  Falls back to `default` both when `key` is absent and when it's present
-  but explicitly `None` -- request dataclasses across callers (e.g. tunix's
-  rollout requests) commonly default optional sampling fields to `None`
-  rather than omitting them, and vLLM's `SamplingParams` rejects `None` for
-  fields like `top_k` that it compares numerically.
-  """
-  if obj is None:
-    return default
-  if isinstance(obj, dict):
-    val = obj.get(key, default)
-  else:
-    val = getattr(obj, key, default)
-  return default if val is None else val
-
-
 def _sync_request_id(
-    sync_request: base_sampler_lib.WeightSyncRequest | None,
+    sync_request: base_sampler_lib.WeightSyncRequest,
 ) -> Any | None:
   """Extracts the transfer request ID from `sync_request`, if present."""
-  if sync_request is None:
-    return None
   if sync_request.extra_config:
     rid = sync_request.extra_config.get("req_id")
     if rid:
@@ -105,6 +86,35 @@ async def _flush_engine_stats_periodically(
     except Exception:  # pylint: disable=broad-exception-caught
       # Stats are observability-only: log the failure and keep flushing.
       logger.exception("Failed to flush vLLM engine stats.")
+
+
+def _resolve_weight_sync_mode(
+    config: configs.RolloutConfig, server_id: str
+) -> weight_sync.WeightSyncMode:
+  """Returns the configured weight-sync mode; FS needs in-process rollout.
+
+  Args:
+    config: Rollout configuration carrying `weight_sync_mode`.
+    server_id: Rollout replica id, for logging.
+
+  Raises:
+    ValueError: If the mode is FS, which `VllmSampler` cannot serve.
+  """
+  mode = weight_sync.WeightSyncMode(config.weight_sync_mode)
+  if mode == weight_sync.WeightSyncMode.FS:
+    raise ValueError(
+        f"weight_sync_mode={mode.value!r} needs the in-process rollout"
+        " (rollout_engine: inprocess_vllm); VllmSampler syncs only over"
+        " Raiden."
+    )
+  if mode != weight_sync.WeightSyncMode.RAIDEN:
+    logger.info(
+        "VllmSampler [%s] weight_sync_mode=%s; Raiden weight sync is"
+        " disabled.",
+        server_id,
+        mode,
+    )
+  return mode
 
 
 class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
@@ -140,10 +150,10 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         `rollout_vllm_lora_config`, `rollout_vllm_hf_config_path`,
         `rollout_vllm_async_scheduling`, `rollout_vllm_max_num_seqs`,
         `rollout_vllm_max_num_batched_tokens`, `rollout_vllm_logprobs_mode`,
-        `return_routed_experts` and `rollout_vllm_additional_config` fields,
-        then `rollout_vllm_kwargs`. `sample()` reads the sampling settings from
-        it and `rollout_vllm_sampling_kwargs`. Its other `rollout_vllm_*` fields
-        are not used.
+        `return_routed_experts`, `seed` and `rollout_vllm_additional_config`
+        fields, then `rollout_vllm_kwargs`. `sample()` reads the sampling
+        settings from it and `rollout_vllm_sampling_kwargs`. Its other
+        `rollout_vllm_*` fields are not used.
       worker_index: Host index within this replica.
       parallelism: Number of hosts in this replica.
     """
@@ -189,6 +199,8 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       )
     if config.rollout_vllm_hf_config_path is not None:
       engine_kwargs["hf_config_path"] = config.rollout_vllm_hf_config_path
+    if config.seed is not None:
+      engine_kwargs["seed"] = config.seed
     extra_kwargs = dict(config.rollout_vllm_kwargs)
     additional_config = generate_utils.merge_additional_config(
         config.rollout_vllm_additional_config,
@@ -215,6 +227,8 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
           " config.rollout_vllm_lora_config. Set data_parallel_size=1 or drop"
           " LoRA."
       )
+    self._data_parallel_size: int = dp_size
+    self._route_to_dp_rank: dict[str, int] = {}
     self._engine_kwargs: dict[str, Any] = engine_kwargs
     self.engine_args: AsyncEngineArgs | None = None
     self.worker_index = worker_index
@@ -226,19 +240,12 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     self.raiden_job_name = f"replica_{self.server_id}"
     self._parallelism = parallelism
 
-    self.weight_sync_mode = weight_sync.WeightSyncMode(
-        self.config.weight_sync_mode
+    self.weight_sync_mode = _resolve_weight_sync_mode(
+        self.config, self.server_id
     )
     self.enable_raiden = (
         self.weight_sync_mode == weight_sync.WeightSyncMode.RAIDEN
     )
-    if not self.enable_raiden:
-      logger.info(
-          "VllmSampler [%s] weight_sync_mode=%s; Raiden weight sync is"
-          " disabled.",
-          self.server_id,
-          self.weight_sync_mode,
-      )
 
     self._engine: AsyncLLMEngine | None = None
     self._is_running: bool = False
@@ -284,6 +291,21 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     log_stats_interval_s = float(vllm_envs.VLLM_LOG_STATS_INTERVAL)
     engine = AsyncLLMEngine.from_engine_args(self.engine_args)
     self._engine = engine
+    # Sync routable DP rank count from the live engine config: platforms such as
+    # tpu-inference rewrite data_parallel_size to 1 for single-process SPMD DP,
+    # and hybrid/external/offline modes expose fewer ranks than requested.
+    parallel_config = engine.vllm_config.parallel_config
+    if (
+        parallel_config.data_parallel_external_lb
+        or parallel_config.data_parallel_rank_local is not None
+    ):
+      routable_dp = 1
+    elif parallel_config.local_engines_only:
+      routable_dp = parallel_config.data_parallel_size_local
+    else:
+      routable_dp = parallel_config.data_parallel_size
+    self._data_parallel_size = max(1, int(routable_dp))
+    self._route_to_dp_rank.clear()
     self._is_running = True
     self._log_stats_task = asyncio.create_task(
         _flush_engine_stats_periodically(engine, log_stats_interval_s)
@@ -327,29 +349,14 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       self._log_stats_task.cancel()
       await asyncio.wait([self._log_stats_task])
       self._log_stats_task = None
+    self._route_to_dp_rank.clear()
     self._engine = None
     self._is_running = False
     logger.info("VllmSampler stopped.")
 
-  def _check_partial_rollout_kwarg(self, kwargs: Mapping[str, Any]) -> None:
-    """Rejects a per-call `partial_rollout` kwarg that disagrees with config."""
-    # TODO(yatlas): Stop passing `partial_rollout` from
-    # `RolloutManager.pre_weight_sync` and remove `**kwargs` on `pause` /
-    # `pre_weight_sync`.
-    partial_rollout = kwargs.get("partial_rollout")
-    if (
-        partial_rollout is not None
-        and bool(partial_rollout) != self.config.partial_rollout
-    ):
-      raise ValueError(
-          f"VllmSampler [{self.server_id}] received"
-          f" partial_rollout={partial_rollout!r}, which disagrees with"
-          f" config.partial_rollout={self.config.partial_rollout}."
-      )
-
   async def pause(self, **kwargs: Any) -> None:
     """Pauses request intake and drains or freezes active batch iterations during weight updates."""
-    self._check_partial_rollout_kwarg(kwargs)
+    del kwargs
     if self._is_paused:
       return
     self._is_paused = True
@@ -365,7 +372,6 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       # freezes the engine; RolloutManager drains in-flight trajectories before
       # pre_weight_sync. Drain here or correct the docstring.
       self._paused_generation = False
-    await asyncio.sleep(0.01)
 
   async def resume(self, **kwargs: Any) -> None:
     """Resumes inference processing after weight sync completion."""
@@ -407,149 +413,69 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   # ---------------------------------------------------------------------------
 
   def _build_vllm_params(
-      self,
-      req: Any,
-      kwargs: dict[str, Any],
+      self, req: base_sampler_lib.SamplingRequest
   ) -> VllmSamplingParams:
-    """Builds a vLLM SamplingParams object from a SamplingRequest or duck-typed request."""
+    """Builds vLLM SamplingParams for one request."""
     from vllm.sampling_params import SamplingParams as vllm_sampling_params_cls  # pylint: disable=g-import-not-at-top
 
-    sparams = _get_val(req, "sampling_params")
-    stop_token_ids = _get_val(
-        sparams,
-        "stop_token_ids",
-        kwargs.get("stop_token_ids")
-        or kwargs.get("eos_tokens")
-        or self.config.eos_tokens,
-    )
-    cache_salt = _get_val(sparams, "cache_salt", kwargs.get("cache_salt"))
-    routed_experts_prompt_start = _get_val(
-        sparams,
-        "routed_experts_prompt_start",
-        _get_val(kwargs, "routed_experts_prompt_start"),
-    )
-    # TODO(tunix-dev): Read sampling fields directly from the typed request and
-    # RolloutConfig instead of chained `_get_val` fallbacks (one well-lit path).
-    # `kwargs` goes through `_get_val` too: callers pass unset fields as
-    # explicit `None`, so `.get(key, default)` returns `None` rather than
-    # the default, defeating it before `_get_val` can coalesce.
-    sampling_defaults = self.config.rollout_vllm_sampling_kwargs
-    vllm_kwargs: dict[str, Any] = dict(sampling_defaults)
-    vllm_kwargs.update(
-        temperature=_get_val(
-            sparams,
-            "temperature",
-            _get_val(
-                kwargs,
-                "temperature",
-                sampling_defaults.get("temperature", self.config.temperature),
-            ),
-        ),
-        top_p=_get_val(
-            sparams,
-            "top_p",
-            _get_val(
-                kwargs,
-                "top_p",
-                sampling_defaults.get(
-                    "top_p",
-                    self.config.top_p
-                    if self.config.top_p is not None
-                    else 0.95,
-                ),
-            ),
-        ),
-        top_k=_get_val(
-            sparams,
-            "top_k",
-            _get_val(
-                kwargs,
-                "top_k",
-                sampling_defaults.get(
-                    "top_k",
-                    self.config.top_k if self.config.top_k is not None else -1,
-                ),
-            ),
-        ),
-        max_tokens=_get_val(
-            sparams,
-            "max_tokens",
-            _get_val(
-                kwargs,
-                "max_tokens",
-                sampling_defaults.get(
-                    "max_tokens", self.config.max_tokens_to_generate
-                ),
-            ),
-        ),
-        stop=_get_val(sparams, "stop_sequences")
-        or _get_val(sparams, "stop")
-        or kwargs.get("stop")
-        or sampling_defaults.get("stop"),
+    vllm_kwargs: dict[str, Any] = dict(
+        temperature=self.config.temperature,
+        # TODO(tunix-dev): RolloutConfig.top_p=None means greedy decoding in
+        # VanillaSampler, the engine's default top_p in InprocessVllmSampler,
+        # and 0.95 here. Give None one meaning across the samplers.
+        top_p=self.config.top_p if self.config.top_p is not None else 0.95,
+        top_k=self.config.top_k if self.config.top_k is not None else -1,
+        max_tokens=self.config.max_tokens_to_generate,
         stop_token_ids=(
-            list(stop_token_ids)
-            if stop_token_ids is not None
-            else sampling_defaults.get("stop_token_ids")
+            list(self.config.eos_tokens)
+            if self.config.eos_tokens is not None
+            else None
         ),
-        include_stop_str_in_output=bool(
-            _get_val(
-                sparams,
-                "include_stop_str_in_output",
-                _get_val(
-                    kwargs,
-                    "include_stop_str_in_output",
-                    sampling_defaults.get("include_stop_str_in_output", True),
-                ),
-            )
-        ),
+        include_stop_str_in_output=True,
         # Detokenize by default so callers that read `SamplingResponse.text`
         # (e.g. agentic rollouts) receive populated text, matching vLLM's
         # default. Token-only callers can opt out via
-        # `config.rollout_vllm_sampling_kwargs` or per-request
-        # `detokenize=False`.
-        # TODO(yatlas): Drop per-request `detokenize` overrides.
-        detokenize=bool(
-            _get_val(
-                sparams,
-                "detokenize",
-                _get_val(
-                    kwargs,
-                    "detokenize",
-                    sampling_defaults.get("detokenize", True),
-                ),
-            )
-        ),
-        logprobs=1
-        if _get_val(
-            sparams,
-            "return_logprobs",
-            kwargs.get("return_logprobs", self.config.return_logprobs),
-        )
-        else None,
+        # `config.rollout_vllm_sampling_kwargs`.
+        detokenize=True,
+        logprobs=1 if self.config.return_logprobs else None,
     )
+    vllm_kwargs.update(self.config.rollout_vllm_sampling_kwargs)
+    sp = req.sampling_params
+    if sp is not None:
+      vllm_kwargs["temperature"] = sp.temperature
+      if sp.top_p is not None:
+        vllm_kwargs["top_p"] = sp.top_p
+      if sp.top_k is not None:
+        vllm_kwargs["top_k"] = sp.top_k
+      vllm_kwargs["max_tokens"] = sp.max_tokens
+      if sp.seed is not None:
+        vllm_kwargs["seed"] = sp.seed
+      vllm_kwargs["logprobs"] = 1 if sp.return_logprobs else None
+    if req.max_tokens is not None:
+      vllm_kwargs["max_tokens"] = req.max_tokens
     # Public Tunix configuration accepts 0 and -1 for disabled top-k. Older
     # vLLM releases reject 0, while -1 is accepted across both conventions.
     if vllm_kwargs["top_k"] == 0:
       vllm_kwargs["top_k"] = -1
     struct_fields = getattr(vllm_sampling_params_cls, "__struct_fields__", ())
-    if cache_salt is not None and "cache_salt" in struct_fields:
-      vllm_kwargs["cache_salt"] = str(cache_salt)
-    if (
-        routed_experts_prompt_start is not None
-        and "routed_experts_prompt_start" in struct_fields
-    ):
-      vllm_kwargs["routed_experts_prompt_start"] = int(
-          routed_experts_prompt_start
-      )
+    effective_cache_salt = (
+        req.cache_salt
+        if req.cache_salt is not None
+        else (sp.cache_salt if sp is not None else None)
+    )
+    effective_prompt_start = (
+        req.routed_experts_prompt_start
+        if req.routed_experts_prompt_start
+        else (sp.routed_experts_prompt_start if sp is not None else 0)
+    )
+    if effective_cache_salt is not None and "cache_salt" in struct_fields:
+      vllm_kwargs["cache_salt"] = effective_cache_salt
+    if "routed_experts_prompt_start" in struct_fields:
+      vllm_kwargs["routed_experts_prompt_start"] = effective_prompt_start
     params = vllm_sampling_params_cls(**vllm_kwargs)
-    if cache_salt is not None:
-      setattr(params, "cache_salt", str(cache_salt))
-    if routed_experts_prompt_start is not None:
-      setattr(
-          params,
-          "routed_experts_prompt_start",
-          int(routed_experts_prompt_start),
-      )
+    if effective_cache_salt is not None:
+      setattr(params, "cache_salt", effective_cache_salt)
+    setattr(params, "routed_experts_prompt_start", effective_prompt_start)
     return params
 
   async def _process_request_output(
@@ -663,22 +589,14 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       sampling_requests: (
           base_sampler_lib.SamplingRequest
           | Sequence[base_sampler_lib.SamplingRequest]
-          | Any
       ),
-      **kwargs: Any,
+      *,
+      require_unfiltered: bool = False,
   ) -> (
       base_sampler_lib.SamplingResponse
-      | list[base_sampler_lib.SamplingResponse]
-      | Any
+      | Sequence[base_sampler_lib.SamplingResponse]
   ):
-    """Generates completions for a batch of sampling requests or raw prompts.
-
-    Accepts raw string lists, dictionaries, or duck-typed objects from callers
-    (such as `tunix.dist_rl.common.datatypes.SamplingRequest`).
-    """
-    if sampling_requests is None:
-      raise ValueError("sampling_requests cannot be None.")
-
+    """Generates completions for a single SamplingRequest or a batch."""
     while self._is_paused:
       await asyncio.sleep(0.05)
 
@@ -686,56 +604,44 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       await self.start()
     assert self._engine is not None
 
-    raw_input_mode = False
-    is_sequence = isinstance(sampling_requests, (list, tuple))
-    if isinstance(sampling_requests, (str, list)) and (
-        isinstance(sampling_requests, str)
-        or not sampling_requests
-        or isinstance(sampling_requests[0], str)
-        or (
-            isinstance(sampling_requests[0], list)
-            and not _get_val(sampling_requests[0], "prompt")
-        )
-    ):
-      raw_input_mode = True
-      items = (
-          sampling_requests
-          if isinstance(sampling_requests, list)
-          else [sampling_requests]
-      )
-      req_list = [
-          {
-              "prompt": item,
-              "request_id": f"req_{idx}_{time.time_ns()}",
-          }
-          for idx, item in enumerate(items)
-      ]
-    elif (
-        isinstance(sampling_requests, base_sampler_lib.SamplingRequest)
-        or _get_val(sampling_requests, "prompt") is not None
-    ):
-      req_list = [sampling_requests]
+    if isinstance(sampling_requests, base_sampler_lib.SamplingRequest):
+      req_list: list[base_sampler_lib.SamplingRequest] = [sampling_requests]
+      is_sequence = False
     else:
       req_list = list(sampling_requests)
+      is_sequence = True
 
     from vllm.inputs import TextPrompt, TokensPrompt  # pylint: disable=g-import-not-at-top,g-multiple-import
 
     pending_tasks = []
     for idx, req in enumerate(req_list):
-      vllm_params = self._build_vllm_params(req, kwargs)
-      if kwargs.get("require_unfiltered", False):
+      vllm_params = self._build_vllm_params(req)
+      if require_unfiltered:
         # Check the actual engine parameters, not only the orchestrator's
         # request: backend/model defaults must not change the OPD distribution.
-        if _get_val(self.engine_args, "logits_processors"):
+        engine_logits_processors = (
+            self.engine_args.get("logits_processors")
+            if isinstance(self.engine_args, Mapping)
+            else getattr(self.engine_args, "logits_processors", None)
+        )
+        if engine_logits_processors:
           raise ValueError(
               "Unfiltered OPD cannot use engine logits processors."
           )
         generate_utils.validate_unfiltered_sampling(vllm_params)
         if vllm_params.logprobs is None:
           raise ValueError("Unfiltered OPD sampling requires token logprobs.")
-      req_id = _get_val(req, "request_id") or f"req_{time.time_ns()}_{idx}"
-      prompt_val = _get_val(req, "prompt")
-      param_cache_salt = getattr(vllm_params, "cache_salt", None)
+      req_id = req.request_id or f"req_{time.time_ns()}_{idx}"
+      prompt_val = req.prompt
+      cache_salt = (
+          req.cache_salt
+          if req.cache_salt is not None
+          else (
+              req.sampling_params.cache_salt
+              if req.sampling_params is not None
+              else None
+          )
+      )
       engine_prompt: TextPrompt | TokensPrompt | str
       expected_prompt_ids: list[int] | None
       if generate_utils.is_token_id_sequence(prompt_val):
@@ -744,10 +650,10 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
             for x in np.asarray(prompt_val, dtype=np.int32).reshape(-1).tolist()
         ]
         expected_prompt_ids = token_ids
-        if param_cache_salt is not None:
+        if cache_salt is not None:
           engine_prompt = {
               "prompt_token_ids": token_ids,
-              "cache_salt": str(param_cache_salt),
+              "cache_salt": cache_salt,
           }
         else:
           engine_prompt = {"prompt_token_ids": token_ids}
@@ -756,16 +662,19 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         prompt_str = (
             prompt_val if isinstance(prompt_val, str) else str(prompt_val)
         )
-        if param_cache_salt is not None:
+        if cache_salt is not None:
           engine_prompt = {
               "prompt": prompt_str,
-              "cache_salt": str(param_cache_salt),
+              "cache_salt": cache_salt,
           }
         else:
           engine_prompt = prompt_str
 
       task_gen = self._engine.generate(
-          engine_prompt, vllm_params, request_id=req_id
+          engine_prompt,
+          vllm_params,
+          request_id=req_id,
+          data_parallel_rank=self._resolve_dp_rank(req.route_key),
       )
       pending_tasks.append((
           req_id,
@@ -788,20 +697,51 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         ])
     )
 
-    if raw_input_mode:
-      return [r.text for r in results]
     if is_sequence:
       return results
     return results[0] if results else base_sampler_lib.SamplingResponse()
 
   # ---------------------------------------------------------------------------
-  # Cache Management
+  # Data-Parallel Sticky Routing & Cache Management
   # ---------------------------------------------------------------------------
 
+  def _resolve_dp_rank(self, route_key: str | None) -> int | None:
+    """Returns a sticky DP rank for `route_key`, or None when unpinned.
+
+    For `data_parallel_size > 1` and a non-empty `route_key` (assumed unique
+    among concurrently active episodes), pins the first turn to the DP rank
+    with the fewest currently pinned route keys and reuses that rank on
+    subsequent turns so multi-turn KV prefix caches stay warm on one engine.
+    Anonymous requests (`route_key` empty/None) remain unpinned so they cannot
+    leak entries without a matching `release_route`.
+
+    Args:
+      route_key: Sticky routing affinity key, or None for unpinned requests.
+
+    Returns:
+      The assigned DP engine rank in `[0, data_parallel_size)`, or `None` when
+      `data_parallel_size <= 1` or `route_key` is empty/None.
+    """
+    if self._data_parallel_size <= 1 or not route_key:
+      return None
+    rank = self._route_to_dp_rank.get(route_key)
+    if rank is None:
+      load = collections.Counter(self._route_to_dp_rank.values())
+      rank = min(range(self._data_parallel_size), key=load.__getitem__)
+      self._route_to_dp_rank[route_key] = rank
+    return rank
+
+  def release_route(self, route_key: str) -> None:
+    """Releases a sticky DP rank pin when an episode completes or aborts."""
+    self._route_to_dp_rank.pop(route_key, None)
+
   async def _clear_prefix_cache(self) -> None:
-    """Purges prefix caching blocks from HBM."""
+    """Purges prefix caching blocks from HBM and clears sticky DP routes."""
     logger.info("Clearing vLLM RadixAttention prefix cache...")
     self._cache_valid = False
+    # Prefix caches are cold after purging; clear pins so surviving episodes
+    # re-spread evenly across DP ranks on their next turn.
+    self._route_to_dp_rank.clear()
     if self._engine is not None:
       await self._engine.reset_prefix_cache()
 
@@ -832,6 +772,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       worker_index: int = 0,
       parallelism: int = 4,
       job_name: str = "rollout",
+      auto_h2d: bool | None = None,
   ) -> None:
     """Binds Raiden to each TPU worker's live weights, in-process.
 
@@ -843,9 +784,28 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     rather than the device buffers actually being served. Binding must
     happen in the worker subprocess instead -- see
     `tpu_worker.TPUWorker.bind_raiden_sync`.
+
+    Args:
+      worker_index: Replicated rollout worker index.
+      parallelism: Raiden TCP transfer parallelism.
+      job_name: Raiden job name for this rollout unit.
+      auto_h2d: Optional override for the TPU worker's Raiden `auto_h2d` mode.
+        When None (the default), omits `auto_h2d` from the worker RPC so older
+        worker wheels keep their default behavior.
     """
+    if auto_h2d is not None and not isinstance(auto_h2d, bool):
+      raise TypeError(f"auto_h2d must be a bool or None, got {auto_h2d!r}")
+    if auto_h2d is None:
+      await self._call_worker_method(
+          "bind_raiden_sync", worker_index, parallelism, job_name
+      )
+      return
     await self._call_worker_method(
-        "bind_raiden_sync", worker_index, parallelism, job_name
+        "bind_raiden_sync",
+        worker_index,
+        parallelism,
+        job_name,
+        auto_h2d=auto_h2d,
     )
 
   async def refresh_model_state_leaves(self) -> None:
@@ -884,10 +844,12 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     if not self.enable_raiden:
       return None
     await self._ensure_started()
+    auto_h2d = False if not self.config.weight_sync_auto_h2d else None
     return await self.bind_raiden_sync(
         worker_index=self.worker_index,
         parallelism=self._parallelism,
         job_name=self.raiden_job_name,
+        auto_h2d=auto_h2d,
     )
 
   async def get_weight_sync_metadata(
@@ -904,16 +866,23 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       )
     await self._ensure_started()
     meta = await self.get_raiden_metadata()
-    return [
+    parsed = [
         weight_sync.WorkUnitMetadata.from_dict(
             raiden_weight_sync_delegate.canonicalize_variable_names(m)
         )
         for m in meta or []
     ]
+    auto_h2d_values = {m.auto_h2d for m in parsed}
+    if len(auto_h2d_values) > 1:
+      raise RuntimeError(
+          f"VllmSampler [{self.server_id}] reported inconsistent auto_h2d"
+          f" values across workers: {sorted(auto_h2d_values, key=repr)}."
+      )
+    return parsed
 
   async def pre_weight_sync(
       self,
-      sync_request: base_sampler_lib.WeightSyncRequest | None = None,
+      sync_request: base_sampler_lib.WeightSyncRequest,
       free_kv_cache: bool = False,
       **kwargs: Any,
   ) -> Any:
@@ -927,7 +896,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     per-step latency overhead of deallocating (`delete_kv_cache`) and
     reallocating (`reinitialize_kv_cache`) the HBM KV buffer pool.
     """
-    self._check_partial_rollout_kwarg(kwargs)
+    del kwargs
     if not self.enable_raiden:
       return True
     async with self._sync_lock:
@@ -965,9 +934,9 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
 
   async def weight_sync(
       self,
-      sync_request: base_sampler_lib.WeightSyncRequest | None = None,
+      sync_request: base_sampler_lib.WeightSyncRequest,
       **kwargs: Any,
-  ) -> Any:
+  ) -> None:
     """Phase 2: Flushes/awaits H2D transfers across TPU workers and refreshes state_leaves."""
     del kwargs
     if not self.enable_raiden:
@@ -980,7 +949,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       )
     async with self._sync_lock:
       if not self._tracker.admit(sync_request, "h2d_done"):
-        return True
+        return None
 
       logger.info("Executing weight_sync barrier on Raiden synchronizers...")
       checksums = await self.raiden_h2d(
@@ -996,11 +965,11 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       await self.refresh_model_state_leaves()
 
       self._tracker.complete(sync_request, "h2d_done")
-      return True
+      return None
 
   async def post_weight_sync(
       self,
-      sync_request: base_sampler_lib.WeightSyncRequest | None = None,
+      sync_request: base_sampler_lib.WeightSyncRequest,
       **kwargs: Any,
   ) -> Any:
     """Phase 3: Closes weight update session (reinitializes KV cache if freed), restores request intake, and bumps active policy version."""
@@ -1021,10 +990,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         self._transfer_statuses[str(rid)] = "SUCCESS"
       await self.resume()
 
-      if sync_request is not None and sync_request.policy_version is not None:
-        self._policy_version = sync_request.policy_version
-      else:
-        self._policy_version += 1
+      self._policy_version = sync_request.policy_version
 
       if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
         logger.info("Raiden transfer metrics: %s", await self.raiden_metrics())
@@ -1034,7 +1000,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
 
   async def abort_weight_sync(
       self,
-      sync_request: base_sampler_lib.WeightSyncRequest | None = None,
+      sync_request: base_sampler_lib.WeightSyncRequest,
       **kwargs: Any,
   ) -> Any:
     """Safely rolls back to serving previous policy version without publishing staging."""

@@ -49,7 +49,7 @@ class ExperimentalWeightSyncShimTest(absltest.TestCase):
         self.assertEqual(sync.work_unit_metadata().unit.job_replica_id, "2")
 
     for bad_mode in (
-        "gcs",
+        "fs",
         "file",
         "fallback",
         "none",

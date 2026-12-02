@@ -43,6 +43,7 @@ from tunix.dist_rl.testing import worker_registry_testing
 try:
   from tunix.dist_rl.weight_sync import weight_sync
   from tunix.dist_rl.weight_sync import weight_sync_coordinator
+  from tunix.dist_rl.weight_sync import fs_handler  # pylint: disable=g-import-not-at-top
 except ImportError:
   raise unittest.SkipTest("tpu_raiden is required")
 
@@ -169,6 +170,7 @@ class FakeDestination:
       raise_after_complete_once: Optional[str] = None,
       status_unreachable: bool = False,
       transport_mode: Optional[str] = None,
+      auto_h2d: Optional[bool] = None,
   ):
     self._info = datatypes.WorkerInfo(
         worker_id=worker_id, roles=frozenset({datatypes.Role.ROLLOUT.value})
@@ -178,6 +180,7 @@ class FakeDestination:
     self._global_shape = global_shape
     self._item_size = item_size
     self._transport_mode = transport_mode
+    self._auto_h2d = auto_h2d
     self._fail_on = fail_on
     self._fail_persistently = fail_persistently
     self._failed_once: set[str] = set()
@@ -200,10 +203,12 @@ class FakeDestination:
     self.staging: Optional[list[float]] = None
     self.host_staging: Optional[list[float]] = None
     self.admitting = True
+    self.admitting_at_transfer: Optional[bool] = None
     self.kv_cache = True
     self.bound = False
     self.port = 0
     self.bind_calls = 0
+    self.status_calls = 0
     self._port_base = 30000
     self.tracker = weight_sync_coordinator.WorkerRoundTracker()
 
@@ -220,6 +225,7 @@ class FakeDestination:
 
   def receive(self, pattern: list[float]) -> None:
     """Called by the fake handler: bytes landing in host staging."""
+    self.admitting_at_transfer = self.admitting
     self.host_staging = list(pattern)
 
   def _maybe_fail(self, phase: str) -> None:
@@ -259,6 +265,7 @@ class FakeDestination:
               control_plane_rpc_address=f"10.0.0.2:{self.port + 500}",
               variables=self._variables,
               transport_mode=self._transport_mode,
+              auto_h2d=self._auto_h2d,
           )
       ]
     return [
@@ -271,6 +278,7 @@ class FakeDestination:
             layout=(0,),
             item_size=self._item_size,
             transport_mode=self._transport_mode,
+            auto_h2d=self._auto_h2d,
         )
     ]
 
@@ -338,6 +346,7 @@ class FakeDestination:
     self.tracker.complete(sync_request, "aborted")
 
   async def get_weight_sync_status(self):
+    self.status_calls += 1
     if self._status_unreachable:
       raise ConnectionResetError(f"{self._info.worker_id}: status unreachable")
     if self._round_report_sequence:
@@ -351,6 +360,8 @@ class FakeDestination:
 
 class FakeHandler(weight_sync.WeightSyncHandler):
   """Records registrations and transfers; moves the wire pattern on transfer."""
+
+  transfers_from_staged_copy = True
 
   def __init__(self, wire: Wire, log: list[str]):
     self._wire = wire
@@ -410,6 +421,8 @@ class CoordinatorTestBase(absltest.TestCase):
       *destinations: FakeDestination,
       sources=None,
       timeouts=None,
+      auto_h2d: bool = True,
+      first_uuid: int = 1,
   ):
     self.log: list[str] = []
     self.wire = Wire()
@@ -438,7 +451,9 @@ class CoordinatorTestBase(absltest.TestCase):
         registry=self.registry,
         handler=self.handler,
         controller_id="test-controller",
+        first_uuid=first_uuid,
         timeouts=timeouts or FAST_TIMEOUTS,
+        auto_h2d=auto_h2d,
     )
     return self.coordinator
 
@@ -1918,6 +1933,96 @@ class SourcePrepareTimeoutTest(CoordinatorTestBase):
     self.assertEqual(slow_source.release_calls, 1)
 
 
+class SourcePreparedSignalTest(CoordinatorTestBase):
+
+  def test_signal_fires_once_staged_and_before_destinations_are_touched(self):
+    dest = FakeDestination("sampler", [])
+    coordinator = self.make(dest)
+
+    async def scenario():
+      source_prepared = asyncio.Event()
+      round_task = asyncio.create_task(
+          coordinator.sync(2, source_prepared=source_prepared)
+      )
+      await asyncio.wait_for(source_prepared.wait(), timeout=5)
+      log_at_signal = list(self.log)
+      round_open_at_signal = not round_task.done()
+      return log_at_signal, round_open_at_signal, await round_task
+
+    log_at_signal, round_open_at_signal, result = asyncio.run(scenario())
+
+    # The source is staged and nothing else has happened: the caller may let
+    # the trainer go while the whole destination side is still ahead.
+    self.assertEqual(log_at_signal, ["trainer:prepare"])
+    self.assertTrue(round_open_at_signal)
+    self.assertTrue(result.success)
+    self.assertEqual(dest.serving, expected_pattern(2))
+
+  def test_signal_stays_unset_when_source_stages_nothing(self):
+    class _EmptySource(FakeSource):
+
+      async def prepare_weight_sync(self, sync_request: Any = None, **kwargs):
+        del sync_request, kwargs
+        return []
+
+    coordinator = self.make(
+        FakeDestination("sampler", []),
+        sources=[_EmptySource("trainer", Wire(), [])],
+    )
+    signal_set_after_round = []
+
+    async def scenario():
+      source_prepared = asyncio.Event()
+      try:
+        await coordinator.sync(1, source_prepared=source_prepared)
+      finally:
+        signal_set_after_round.append(source_prepared.is_set())
+
+    with self.assertRaises(WeightSyncError):
+      asyncio.run(scenario())
+
+    # A source that returned no metadata staged nothing a round can transfer.
+    self.assertEqual(signal_set_after_round, [False])
+
+  def test_signal_stays_unset_when_source_prepare_fails(self):
+    dest = FakeDestination("sampler", [])
+    slow_source = FakeSource("trainer", Wire(), [], prepare_delay=60)
+    coordinator = self.make(
+        dest,
+        sources=[slow_source],
+        timeouts=dataclasses.replace(FAST_TIMEOUTS, source_prepare=0.05),
+    )
+    signal_set_after_round = []
+
+    async def scenario():
+      source_prepared = asyncio.Event()
+      try:
+        await coordinator.sync(1, source_prepared=source_prepared)
+      finally:
+        signal_set_after_round.append(source_prepared.is_set())
+
+    with self.assertRaises(WeightSyncError):
+      asyncio.run(scenario())
+
+    # A caller waiting on the signal must learn of the failure from the round
+    # itself, never by being told the source is staged.
+    self.assertEqual(signal_set_after_round, [False])
+    self.assertEmpty(self.phases("sampler"))
+    self.assertEqual(slow_source.release_calls, 1)
+
+  def test_round_is_refused_when_transfer_reads_live_source_weights(self):
+    dest = FakeDestination("sampler", [])
+    coordinator = self.make(dest)
+    self.handler.transfers_from_staged_copy = False
+
+    # The caller may train once the source is staged, which such a transfer
+    # cannot tolerate; without the signal the round is an ordinary one.
+    with self.assertRaisesRegex(ValueError, "live weights"):
+      asyncio.run(coordinator.sync(2, source_prepared=asyncio.Event()))
+    self.assertEmpty(self.log)
+    self.assertTrue(asyncio.run(coordinator.sync(2)).success)
+
+
 class PhaseTimeoutsTest(absltest.TestCase):
 
   def test_defaults_align_with_default_rollout_drain(self):
@@ -2008,8 +2113,16 @@ class DestinationStatusFilterTest(CoordinatorTestBase):
             weight_sync_coordinator.NullHandler,
         )
     for mode in (
-        weight_sync.WeightSyncMode.IN_MEMORY,
         weight_sync.WeightSyncMode.FS,
+        "fs",
+    ):
+      with self.subTest(mode=mode):
+        self.assertIsInstance(
+            weight_sync_coordinator.create_default_handler(mode),
+            fs_handler.FSHandler,
+        )
+    for mode in (
+        weight_sync.WeightSyncMode.IN_MEMORY,
         weight_sync.WeightSyncMode.NCCL,
     ):
       with self.subTest(mode=mode.value):
@@ -2019,6 +2132,246 @@ class DestinationStatusFilterTest(CoordinatorTestBase):
       with self.subTest(invalid_mode=invalid_mode):
         with self.assertRaisesRegex(ValueError, "Unknown weight sync mode"):
           weight_sync_coordinator.create_default_handler(invalid_mode)
+
+
+class DeferredH2dCoordinatorTest(CoordinatorTestBase):
+  """Tests for auto_h2d=False (transfer before pre_weight_sync)."""
+
+  def test_init_validates_auto_h2d_and_first_uuid(self):
+    dest = FakeDestination("s1", [], auto_h2d=False)
+    self.make(dest, auto_h2d=False)
+    self.assertFalse(self.coordinator.auto_h2d)
+
+    for bad_flag in (1, 0, "false", None):
+      with self.subTest(auto_h2d=bad_flag):
+        with self.assertRaisesRegex(TypeError, "auto_h2d must be a bool"):
+          weight_sync_coordinator.WeightSyncCoordinator(
+              registry=self.registry,
+              handler=self.handler,
+              auto_h2d=bad_flag,
+          )
+
+    for bad_uuid in (0, -1, True, 1.5, "1"):
+      with self.subTest(first_uuid=bad_uuid):
+        with self.assertRaisesRegex(
+            ValueError, "auto_h2d=False requires an integer first_uuid > 0"
+        ):
+          weight_sync_coordinator.WeightSyncCoordinator(
+              registry=self.registry,
+              handler=self.handler,
+              first_uuid=bad_uuid,
+              auto_h2d=False,
+          )
+
+  def test_transfer_runs_before_pre_while_destinations_admit_then_commits(self):
+    d1 = FakeDestination("s1", [], auto_h2d=False)
+    d2 = FakeDestination("s2", [], auto_h2d=False)
+    self.make(d1, d2, auto_h2d=False)
+
+    result = self.sync(policy_version=2)
+
+    self.assertTrue(result.success)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    for d in (d1, d2):
+      self.assertEqual(d.serving, expected_pattern(2))
+      self.assertTrue(d.admitting)
+      self.assertTrue(d.kv_cache)
+      self.assertIs(d.admitting_at_transfer, True)
+
+    transfer_idx = self.log.index("transfer")
+    for wid in ("s1", "s2"):
+      pre_idx = self.log.index(f"{wid}:pre")
+      sync_idx = self.log.index(f"{wid}:sync")
+      post_idx = self.log.index(f"{wid}:post")
+      self.assertLess(transfer_idx, pre_idx)
+      self.assertLess(pre_idx, sync_idx)
+      self.assertLess(sync_idx, post_idx)
+
+  def test_transfer_failure_before_pre_aborts_without_downtime(self):
+    for mode in ("result_false", "exception"):
+      with self.subTest(mode=mode):
+        d1 = FakeDestination("s1", [], auto_h2d=False)
+        d2 = FakeDestination("s2", [], auto_h2d=False)
+        self.make(d1, d2, auto_h2d=False)
+        if mode == "result_false":
+          self.handler.result_success = False
+          self.handler.result_message = "link down"
+        else:
+          self.handler.raise_on_transfer = RuntimeError("transport error")
+
+        with self.assertRaises(WeightSyncError) as ctx:
+          self.sync(policy_version=1)
+
+        self.assertIs(ctx.exception.result.state, RoundState.ABORTED)
+        self.assertIsNone(self.coordinator.poisoned)
+        self.assertEqual(self.sources[0].release_calls, 1)
+        self.assertEmpty(ctx.exception.result.workers)
+        for d in (d1, d2):
+          self.assertTrue(d.admitting)
+          self.assertTrue(d.kv_cache)
+          self.assertEqual(d.serving, [0.0] * 4)
+          self.assertEqual(d.status_calls, 0)
+          self.assertNotIn("pre", self.phases(d.info().worker_id))
+          self.assertNotIn("abort", self.phases(d.info().worker_id))
+
+  def test_transfer_timeout_and_unknown_outcome_before_pre_poisons(self):
+    for mode in ("timeout", "unknown_error"):
+      with self.subTest(mode=mode):
+        dest = FakeDestination("s1", [], auto_h2d=False)
+        timeouts = (
+            dataclasses.replace(FAST_TIMEOUTS, transfer=0.05)
+            if mode == "timeout"
+            else FAST_TIMEOUTS
+        )
+        self.make(dest, timeouts=timeouts, auto_h2d=False)
+        if mode == "timeout":
+          self.handler.transfer_delay = 0.2
+        else:
+          self.handler.raise_on_transfer = (
+              weight_sync.TransferOutcomeUnknownError("reply lost")
+          )
+
+        with self.assertRaises(WeightSyncError) as ctx:
+          self.sync(policy_version=1)
+
+        self.assertIs(
+            ctx.exception.result.state, RoundState.UNKNOWN_TRANSFER_STATE
+        )
+        self.assertIsNotNone(self.coordinator.poisoned)
+        self.assertEqual(self.sources[0].release_calls, 0)
+        self.assertTrue(dest.admitting)
+        self.assertEqual(dest.status_calls, 0)
+        self.assertNotIn("pre", self.phases("s1"))
+        self.assertNotIn("abort", self.phases("s1"))
+        self.assertLen(ctx.exception.result.workers, 1)
+        report = ctx.exception.result.workers[0]
+        self.assertEqual(report.worker_id, "s1")
+        self.assertEqual(report.phase, "unknown")
+        self.assertEqual(report.error, "transfer timed out")
+        self.assertTrue(report.needs_restart)
+
+  def test_cancellation_during_transfer_before_pre_poisons_and_keeps_source(
+      self,
+  ):
+    dest = FakeDestination("s1", [], auto_h2d=False)
+    self.make(dest, auto_h2d=False)
+    transfer_entered = threading.Event()
+    transfer_release = threading.Event()
+    original_transfer = self.handler.transfer
+
+    def _blocking_transfer(*args, **kwargs):
+      transfer_entered.set()
+      transfer_release.wait(timeout=5.0)
+      return original_transfer(*args, **kwargs)
+
+    self.handler.transfer = _blocking_transfer
+
+    async def _run():
+      task = asyncio.create_task(self.coordinator.sync(1))
+      await asyncio.to_thread(transfer_entered.wait, 5.0)
+      task.cancel()
+      try:
+        with self.assertRaises(asyncio.CancelledError):
+          await task
+      finally:
+        transfer_release.set()
+
+    asyncio.run(_run())
+    self.assertIsNotNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 0)
+    self.assertNotIn("pre", self.phases("s1"))
+    self.assertNotIn("abort", self.phases("s1"))
+
+  def test_cancellation_during_pre_after_transfer_aborts_cleanly(self):
+    async def _run():
+      pre_gate = asyncio.Event()
+      pre_await = asyncio.Event()
+      d1 = FakeDestination(
+          "s1", [], auto_h2d=False, pre_gate=pre_gate, pre_await=pre_await
+      )
+      d2 = FakeDestination("s2", [], auto_h2d=False)
+      self.make(d1, d2, auto_h2d=False)
+
+      task = asyncio.create_task(self.coordinator.sync(1))
+      await asyncio.wait_for(pre_gate.wait(), timeout=5.0)
+      await asyncio.sleep(0)
+      self.assertIn("transfer", self.log)
+      self.assertFalse(d1.admitting)
+
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+      return d1, d2
+
+    d1, d2 = asyncio.run(_run())
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+    for d in (d1, d2):
+      self.assertTrue(d.admitting)
+      self.assertTrue(d.kv_cache)
+      self.assertEqual(d.serving, [0.0] * 4)
+      self.assertIn("abort", self.phases(d.info().worker_id))
+
+    # Clear the test-only pause hooks and verify a follow-up round commits.
+    d1._pre_gate = None  # pylint: disable=protected-access
+    d1._pre_await = None  # pylint: disable=protected-access
+    result = self.sync(policy_version=2)
+    self.assertTrue(result.success)
+    self.assertEqual(d1.serving, expected_pattern(2))
+    self.assertEqual(d2.serving, expected_pattern(2))
+
+  def test_pre_failure_after_transfer_rolls_back_and_allows_retry(self):
+    d1 = FakeDestination("s1", [], auto_h2d=False, fail_on="pre")
+    d2 = FakeDestination("s2", [], auto_h2d=False)
+    self.make(d1, d2, auto_h2d=False)
+
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    self.assertIs(ctx.exception.result.state, RoundState.ABORTED)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+    self.assertIn("transfer", self.log)
+    for d in (d1, d2):
+      self.assertTrue(d.admitting)
+      self.assertTrue(d.kv_cache)
+      self.assertEqual(d.serving, [0.0] * 4)
+      self.assertIn("abort", self.phases(d.info().worker_id))
+
+    result = self.sync(policy_version=2)
+    self.assertTrue(result.success)
+    self.assertEqual(d1.serving, expected_pattern(2))
+    self.assertEqual(d2.serving, expected_pattern(2))
+
+  def test_preflight_rejects_unconfirmed_auto_h2d_before_registration(self):
+    cases = (
+        ("auto_h2d_true", [FakeDestination("s1", [], auto_h2d=True)]),
+        ("auto_h2d_none", [FakeDestination("s1", [], auto_h2d=None)]),
+        (
+            "mixed_fleet",
+            [
+                FakeDestination("s1", [], auto_h2d=False),
+                FakeDestination("s2", [], auto_h2d=True),
+            ],
+        ),
+    )
+    for name, dests in cases:
+      with self.subTest(case=name):
+        self.make(*dests, auto_h2d=False)
+        with self.assertRaises(WeightSyncError) as ctx:
+          self.sync(policy_version=1)
+
+        result = ctx.exception.result
+        self.assertIs(result.state, RoundState.PREPARING)
+        self.assertIsNone(self.coordinator.poisoned)
+        self.assertEmpty(self.handler.registered)
+        self.assertEmpty(self.handler.transfers)
+        self.assertEqual(self.sources[0].release_calls, 1)
+        self.assertTrue(any("auto_h2d" in f for f in result.failures))
+        for d in dests:
+          self.assertTrue(d.admitting)
+          self.assertNotIn("pre", self.phases(d.info().worker_id))
+          self.assertNotIn("abort", self.phases(d.info().worker_id))
 
 
 if __name__ == "__main__":

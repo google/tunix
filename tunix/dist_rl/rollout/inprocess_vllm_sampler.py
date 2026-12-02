@@ -98,8 +98,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
         itself (the Ray multi-host executor).
       max_concurrency: Number of threads that submit `sample()` calls to the
         engine.
-      raiden_sync_delegate: Raiden delegate to use instead of building one when
-        `config.weight_sync_mode` is RAIDEN.
+      raiden_sync_delegate: Destination delegate to use instead of building a
+        Raiden one; required when `config.weight_sync_mode` is FS.
     """
     self.server_id = server_id
     self.tokenizer = tok_adapter.TokenizerAdapter(tokenizer)
@@ -114,19 +114,30 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     self.weight_sync_mode = weight_sync.WeightSyncMode(
         self.config.weight_sync_mode
     )
+    # Raiden and FS both sync through the destination delegate; the FS one is
+    # model-family specific, so the caller injects it.
+    is_fs_mode = self.weight_sync_mode == weight_sync.WeightSyncMode.FS
     self.enable_raiden = (
         self.weight_sync_mode == weight_sync.WeightSyncMode.RAIDEN
+        or is_fs_mode
     )
 
+    if is_fs_mode and raiden_sync_delegate is None:
+      raise ValueError(
+          f"weight_sync_mode={self.weight_sync_mode.value!r} requires an"
+          " injected raiden_sync_delegate that reads the family's canonical"
+          " HF safetensors."
+      )
     if self.enable_raiden and raiden_sync_delegate is None:
       logging.info(
-          "InprocessVllmSampler [%s] weight_sync: initializing Raiden delegate",
+          "InprocessVllmSampler [%s] weight_sync: initializing %s delegate",
           self.server_id,
+          self.weight_sync_mode.value,
       )
       raiden_sync_delegate = (
           raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
               server_id=self.server_id,
-              partial_rollout=self.config.partial_rollout,
+              auto_h2d=self.config.weight_sync_auto_h2d,
           )
       )
 
@@ -195,6 +206,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     multihost_backend = os.environ.get("TPU_MULTIHOST_BACKEND", "")
     if multihost_backend:
       engine_kwargs["distributed_executor_backend"] = multihost_backend
+    if config.seed is not None:
+      engine_kwargs["seed"] = config.seed
     engine_kwargs.update(extra_kwargs)
     if config.rollout_vllm_hbm_utilization is not None:
       hbm_utilization = config.rollout_vllm_hbm_utilization
@@ -247,11 +260,6 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
         tokenizer=self.tokenizer, config=vllm_config
     )
 
-  def _get_underlying_sampler(
-      self,
-  ) -> generate_vllm_lib.VllmSampler | None:
-    return self.vllm_sampler
-
   def _require_vllm_sampler(self) -> generate_vllm_lib.VllmSampler:
     if self.vllm_sampler is None:
       raise RuntimeError(
@@ -261,14 +269,14 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     return self.vllm_sampler
 
   @property
-  def partial_rollout(self) -> bool:
-    """Whether in-flight weight updates (partial rollout) are enabled."""
-    return self.config.partial_rollout
-
-  @property
   def transformer_state(self) -> Any:
     """The underlying vLLM sampler's transformer state."""
     return self._require_vllm_sampler().transformer_state
+
+  @property
+  def model_runner(self) -> Any:
+    """The underlying vLLM sampler's model runner."""
+    return self._require_vllm_sampler().model_runner
 
   def update_params(
       self,
@@ -379,14 +387,12 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
       sampling_requests: (
           base_sampler_lib.SamplingRequest
           | Sequence[base_sampler_lib.SamplingRequest]
-          | Any
-          | Sequence[Any]
       ),
-      **kwargs,
+      *,
+      require_unfiltered: bool = False,
   ) -> (
       base_sampler_lib.SamplingResponse
-      | list[base_sampler_lib.SamplingResponse]
-      | Any
+      | Sequence[base_sampler_lib.SamplingResponse]
   ):
     """Generates completions using underlying Tunix VllmSampler."""
     if not self.vllm_sampler:
@@ -395,44 +401,23 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
           " initialized."
       )
 
-    if sampling_requests is None:
-      raise ValueError("sampling_requests cannot be None.")
-
     if isinstance(sampling_requests, base_sampler_lib.SamplingRequest):
-      requests: list[Any] = [sampling_requests]
-      is_sequence = False
-    elif isinstance(sampling_requests, (list, tuple)):
-      requests = list(sampling_requests)
-      is_sequence = True
-      for req in requests:
-        if not isinstance(
-            req, base_sampler_lib.SamplingRequest
-        ) and not hasattr(req, "prompt"):
-          raise TypeError(
-              "InprocessVllmSampler.sample() expects SamplingRequest instances,"
-              f" got {type(req).__name__}."
-          )
-    elif hasattr(sampling_requests, "prompt"):
-      requests = [sampling_requests]
+      requests: list[base_sampler_lib.SamplingRequest] = [sampling_requests]
       is_sequence = False
     else:
-      raise TypeError(
-          "InprocessVllmSampler.sample() expects SamplingRequest instances,"
-          f" got {type(sampling_requests).__name__}."
-      )
+      requests = list(sampling_requests)
+      is_sequence = True
+      if not requests:
+        return []
 
     prompts = []
     prompt_token_ids_batch = []
     has_token_prompts = False
     max_gen_steps_list = []
-    temps = []
-    top_ps = []
-    top_ks = []
-    seeds = []
-    return_logprobs_list = []
-    return_routed_experts_list = []
     routed_experts_prompt_start_list = []
     cache_salt_list = []
+    per_req_sp: base_sampler_lib.SamplingParams | None = None
+    per_req_return_logprobs = False
 
     for req in requests:
       prompt = req.prompt
@@ -443,69 +428,68 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
         )
       else:
         prompts.append(self._prompt_to_input_string(prompt))
-      sp = (
-          req.sampling_params
-          if hasattr(req, "sampling_params") and req.sampling_params is not None
-          else base_sampler_lib.SamplingParams()
-      )
-      assert sp is not None
 
-      max_gen_steps_list.append(sp.max_tokens)
-      temps.append(sp.temperature)
-      top_ps.append(sp.top_p)
-      top_ks.append(sp.top_k)
-      seeds.append(sp.seed)
-      return_logprobs_list.append(sp.return_logprobs)
-      return_routed_experts_list.append(sp.return_routed_experts)
-      routed_experts_prompt_start_list.append(sp.routed_experts_prompt_start)
-      cache_salt_list.append(sp.cache_salt)
-
-    max_generation_steps = max(max_gen_steps_list) if max_gen_steps_list else 64
-    temperature = temps[0] if temps else 0.0
-    top_p = top_ps[0] if top_ps else None
-    top_k = top_ks[0] if top_ks else None
-    seed = seeds[0] if seeds else None
-    return_logprobs = any(return_logprobs_list) or kwargs.get(
-        "return_logprobs", False
-    )
-    routed_experts_prompt_start = (
-        routed_experts_prompt_start_list
-        if routed_experts_prompt_start_list
-        else kwargs.get("routed_experts_prompt_start", 0)
-    )
-    # Capture is an engine-level vLLM setting, so it cannot be turned on
-    # per request. Warn rather than silently handing back None routing, which
-    # would look like a dense model to the trainer.
-    if (
-        any(return_routed_experts_list)
-        and not self.config.return_routed_experts
-    ):
-      logging.warning(
-          "InprocessVllmSampler [%s]: routed experts were requested per"
-          " request, but the vLLM engine was built without"
-          " return_routed_experts, so none will be returned. Set"
-          " return_routed_experts on the sampler's RolloutConfig.",
-          self.server_id,
+      sp = req.sampling_params
+      if sp is not None:
+        if per_req_sp is None:
+          per_req_sp = sp
+        if sp.return_logprobs:
+          per_req_return_logprobs = True
+      max_tokens = (
+          req.max_tokens
+          if req.max_tokens is not None
+          else (
+              sp.max_tokens
+              if sp is not None
+              else self.config.max_tokens_to_generate
+          )
       )
+      max_gen_steps_list.append(max_tokens)
+      routed_experts_prompt_start_list.append(
+          req.routed_experts_prompt_start
+          if req.routed_experts_prompt_start
+          else (sp.routed_experts_prompt_start if sp is not None else 0)
+      )
+      cache_salt_list.append(
+          req.cache_salt
+          if req.cache_salt is not None
+          else (sp.cache_salt if sp is not None else None)
+      )
+
+    return_logprobs = (
+        per_req_return_logprobs
+        if per_req_sp is not None
+        else self.config.return_logprobs
+    )
+
+    temperature = (
+        per_req_sp.temperature
+        if per_req_sp is not None
+        else self.config.temperature
+    )
+    top_p = (
+        per_req_sp.top_p if per_req_sp is not None else self.config.top_p
+    )
+    raw_top_k = (
+        per_req_sp.top_k if per_req_sp is not None else self.config.top_k
+    )
+    top_k = -1 if raw_top_k in (None, 0) else raw_top_k
 
     loop = asyncio.get_running_loop()
     sampler_call_kwargs: dict[str, Any] = dict(
-        max_generation_steps=max_generation_steps,
+        max_generation_steps=max(max_gen_steps_list),
         temperature=temperature,
         top_p=top_p,
         top_k=top_k,
-        seed=seed,
         return_logprobs=return_logprobs,
-        routed_experts_prompt_start=routed_experts_prompt_start,
+        routed_experts_prompt_start=routed_experts_prompt_start_list,
     )
-    if kwargs.get("require_unfiltered", False):
+    if require_unfiltered:
       sampler_call_kwargs["require_unfiltered"] = True
     if any(s is not None for s in cache_salt_list):
       sampler_call_kwargs["cache_salt"] = (
           cache_salt_list[0] if len(cache_salt_list) == 1 else cache_salt_list
       )
-    elif kwargs.get("cache_salt") is not None:
-      sampler_call_kwargs["cache_salt"] = kwargs["cache_salt"]
     if has_token_prompts:
       sampler_call_kwargs["input_strings"] = None
       sampler_call_kwargs["prompt_token_ids"] = prompt_token_ids_batch
@@ -520,8 +504,6 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     prompt_lengths = sampler_output.prompt_lengths
     responses = []
     for i, req in enumerate(requests):
-      req_id = getattr(req, "request_id", "")
-
       txt = (
           sampler_output.text[i]
           if isinstance(sampler_output.text, list)
@@ -566,7 +548,7 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
 
       responses.append(
           base_sampler_lib.SamplingResponse(
-              request_id=req_id,
+              request_id=req.request_id,
               text=txt,
               prompt_token_ids=prompt_token_ids,
               token_ids=tok_ids,

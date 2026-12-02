@@ -55,7 +55,11 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
     self.assertEqual(rollout["eos_tokens"], "")
     self.assertEqual(
         hp.config_mapping("chat_parser_config"),
-        {"type": "auto", "enable_thinking": False},
+        {
+            "type": "auto",
+            "enable_thinking": False,
+            "reasoning_effort": None,
+        },
     )
     grpo = hp.config_mapping("agentic_grpo_config")
     self.assertEqual(grpo["max_turns"], 8)
@@ -122,10 +126,7 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
     self.assertEqual(grpo.sampler_is_threshold, 2.0)
     self.assertTrue(grpo.use_rollout_logps)
     self.assertEqual(grpo.reward_mode, "env")
-    generation_args = orchestrator.build_generation_args(hp)
-    self.assertEqual(generation_args.temperature, 0.7)
-    self.assertEqual(generation_args.top_p, 1.0)
-    self.assertEqual(generation_args.top_k, 0)
+    self.assertEqual(hp.config_mapping("rollout_config")["temperature"], 0.7)
     batch_config = orchestrator.build_batch_config(hp, pad_id=0, eos_id=1)
     self.assertEqual(batch_config.max_prompt_length, 2048)
     self.assertEqual(batch_config.max_response_length, 2048)

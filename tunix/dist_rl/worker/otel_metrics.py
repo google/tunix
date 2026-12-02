@@ -35,6 +35,8 @@ import weakref
 import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import lineage
+from tunix.dist_rl.common import otel_registry
+from tunix.dist_rl.worker import device_idle_tracker
 from tunix.rl.agentic.agents import agent_types
 
 if TYPE_CHECKING:
@@ -136,6 +138,21 @@ class WorkerMeter:
         name, unit=unit, description=description
     )
     return BoundInstrument(counter.add, self.worker_id)
+
+  def from_spec(self, spec: otel_registry.InstrumentSpec) -> BoundInstrument:
+    """Creates a bound counter or histogram directly from `spec`."""
+    if spec.kind == "histogram":
+      return self.histogram(
+          spec.name, unit=spec.unit, description=spec.description
+      )
+    if spec.kind == "counter":
+      return self.counter(
+          spec.name, unit=spec.unit, description=spec.description
+      )
+    raise ValueError(
+        "WorkerMeter.from_spec only builds counters/histograms, got"
+        f" {spec.kind!r} for {spec.name!r}."
+    )
 
 
 def extract_payload_tokens(
@@ -260,44 +277,50 @@ class TrainerWorkerOtelMetrics:
       self,
       worker_id: str,
       meter_provider: otel_api_types.MeterProvider | None = None,
+      idle_clock: Callable[[], float] = time.monotonic,
   ):
     self.last_free_time_s: float | None = None
+    self._idle_tracker = device_idle_tracker.DeviceIdleTracker(clock=idle_clock)
     self._meter = WorkerMeter("tunix.trainer", worker_id, meter_provider)
-    self._step_duration = self._meter.histogram(
-        "tunix.trainer.step.duration",
-        unit="s",
-        description=(
-            "Host-side execution or dispatch duration of trainer worker"
-            " operations by phase."
-        ),
+    self._step_duration = self._meter.from_spec(
+        otel_registry.TRAINER_STEP_DURATION_SPEC
     )
-    self._tokens_processed = self._meter.counter(
-        "tunix.trainer.tokens.processed",
-        unit="{token}",
-        description=(
-            "Total valid and padded tokens processed by the trainer worker"
-            " across BatchAssembler-stamped RLTrainerPayload microbatches."
-        ),
+    self._tokens_processed = self._meter.from_spec(
+        otel_registry.TRAINER_TOKENS_PROCESSED_SPEC
     )
-    self._weight_sync_duration = self._meter.histogram(
-        "tunix.trainer.weight_sync.duration",
-        unit="s",
-        description=(
-            "Duration of trainer weight sync staging and release (staging"
-            " includes waiting on queued device work)."
-        ),
+    self._weight_sync_duration = self._meter.from_spec(
+        otel_registry.TRAINER_WEIGHT_SYNC_DURATION_SPEC
     )
-    self._starvation_duration = self._meter.histogram(
-        "tunix.trainer.starvation.duration",
-        unit="s",
-        description=(
-            "Host-side trainer idle time (now - last_free_time_s, anchored at"
-            " host RPC completion) and data-fetch delay (max(0, now -"
-            " max(last_free_time_s, mb_ready_time_s)), including post-assembly"
-            " prep and RPC transfer across host wall clocks) before a"
-            " microbatch."
-        ),
+    self._starvation_duration = self._meter.from_spec(
+        otel_registry.TRAINER_STARVATION_DURATION_SPEC
     )
+
+  def idle_clock_now(self) -> float:
+    """Returns the current reading of the device idle tracker's clock."""
+    return self._idle_tracker.now()
+
+  def record_fwd_bwd(
+      self,
+      t_enter: float,
+      wait_until_done: Callable[[], object] | None,
+  ) -> None:
+    """Records a dispatched `fwd_bwd` computation or marks the device busy."""
+    if wait_until_done is not None:
+      self._idle_tracker.record(t_enter, wait_until_done)
+    else:
+      self._idle_tracker.mark_busy_until_now()
+
+  def flush_data_waits(self) -> tuple[float, ...]:
+    """Returns and clears per-microbatch device idle times in dispatch order."""
+    return self._idle_tracker.flush()
+
+  def reset_idle(self) -> None:
+    """Clears recorded device idle times and marks the device busy until now."""
+    self._idle_tracker.reset()
+
+  def close(self, *, wait: bool) -> None:
+    """Stops the device idle tracker's background observer thread."""
+    self._idle_tracker.close(wait=wait)
 
   def record_starvation(self, mb_ready_s: float | None) -> None:
     """Records `trainer_idle` and `data_fetch_delay` before a microbatch."""
@@ -322,8 +345,20 @@ class TrainerWorkerOtelMetrics:
       weight_sync_direction: str | None = None,
       token_counts: tuple[int, int] | None = None,
       arm: bool = False,
+      refresh_free_time: bool = True,
   ) -> Iterator[None]:
-    """Times a worker RPC, updates `last_free_time_s`, and records metrics on success."""
+    """Times a worker RPC, updates `last_free_time_s`, and records metrics on success.
+
+    Args:
+      phase: `step.duration` phase to record the RPC under, if any.
+      weight_sync_direction: `weight_sync.duration` direction to record the RPC
+        under, if any.
+      token_counts: `(valid, padded)` tokens to add to `tokens.processed`.
+      arm: Whether this RPC starts the busy anchor when it is still unset.
+      refresh_free_time: Whether the RPC occupied the trainer. False for an RPC
+        that can land while the trainer is idle, so the idle time before it is
+        not lost.
+    """
     # Trigger: only `fwd_bwd` passes `arm=True`; `compile`,
     # `restore_checkpoint`, and weight-sync RPCs leave `arm=False`. Before the
     # first training microbatch arrives, startup `compile()` and initial weight
@@ -338,8 +373,10 @@ class TrainerWorkerOtelMetrics:
       yield
       elapsed_s = (perf_counter_s() - t0) if timed else 0.0
     finally:
-      if arm or self.last_free_time_s is not None:
+      if refresh_free_time and (arm or self.last_free_time_s is not None):
         self.last_free_time_s = now_s()
+      if refresh_free_time and not arm:
+        self._idle_tracker.mark_busy_until_now()
     if phase is not None:
       self._step_duration.record(float(elapsed_s), phase=phase)
     if weight_sync_direction is not None:
@@ -355,23 +392,6 @@ class TrainerWorkerOtelMetrics:
 _ERROR_STATUS_NAMES: frozenset[str] = frozenset(
     s.name for s in agent_types.INVALID_TRAJECTORY_STATUSES
 )
-
-
-def extract_lineage(
-    metadata: Mapping[str, Any] | None,
-) -> lineage.LineageContext | None:
-  """Extracts `LineageContext` from `metadata` or raises `TypeError`."""
-  if metadata is None:
-    return None
-  lineage_ctx = metadata.get("lineage")
-  if lineage_ctx is None:
-    return None
-  if not isinstance(lineage_ctx, lineage.LineageContext):
-    raise TypeError(
-        "Expected LineageContext for metadata['lineage'], got"
-        f" {type(lineage_ctx)!r}."
-    )
-  return lineage_ctx
 
 
 def _require_mapping(
@@ -431,54 +451,32 @@ class RolloutWorkerOtelMetrics:
     # Per-trajectory recording short-circuits on this flag so a worker without
     # `opentelemetry` skips building attributes on the rollout hot path.
     self._enabled = self._meter.enabled
-    self._traj_completed = self._meter.counter(
-        "tunix.worker.trajectories.completed",
-        unit="{trajectory}",
-        description="Count of completed rollout trajectories.",
+    self._traj_completed = self._meter.from_spec(
+        otel_registry.ROLLOUT_TRAJ_COMPLETED_SPEC
     )
-    self._turns_total = self._meter.counter(
-        "tunix.worker.turns.total",
-        unit="{turn}",
-        description="Total assistant turns generated across trajectories.",
+    self._turns_total = self._meter.from_spec(
+        otel_registry.ROLLOUT_TURNS_TOTAL_SPEC
     )
-    self._prompt_tokens = self._meter.histogram(
-        "tunix.worker.prompt_tokens",
-        unit="{token}",
-        description="Prompt token count per rollout trajectory.",
+    self._prompt_tokens = self._meter.from_spec(
+        otel_registry.ROLLOUT_PROMPT_TOKENS_SPEC
     )
-    self._completion_tokens = self._meter.histogram(
-        "tunix.worker.completion_tokens",
-        unit="{token}",
-        description="Completion token count per rollout trajectory.",
+    self._completion_tokens = self._meter.from_spec(
+        otel_registry.ROLLOUT_COMPLETION_TOKENS_SPEC
     )
-    self._execution_sec = self._meter.histogram(
-        "tunix.worker.execution_sec",
-        unit="s",
-        description="End-to-end episode execution time on the rollout worker.",
+    self._execution_sec = self._meter.from_spec(
+        otel_registry.ROLLOUT_EXECUTION_SEC_SPEC
     )
-    self._sampler_time_s = self._meter.histogram(
-        "tunix.worker.sampler_time_s",
-        unit="s",
-        description=(
-            "Cumulative model sampler inference latency per trajectory."
-        ),
+    self._sampler_time_s = self._meter.from_spec(
+        otel_registry.ROLLOUT_SAMPLER_TIME_SPEC
     )
-    self._env_time_sec = self._meter.histogram(
-        "tunix.worker.env_time_sec",
-        unit="s",
-        description="Environment interaction latency by operation.",
+    self._env_time_sec = self._meter.from_spec(
+        otel_registry.ROLLOUT_ENV_TIME_SPEC
     )
-    self._reward_time_sec = self._meter.histogram(
-        "tunix.worker.reward_time_sec",
-        unit="s",
-        description="Final reward computation latency per trajectory.",
+    self._reward_time_sec = self._meter.from_spec(
+        otel_registry.ROLLOUT_REWARD_TIME_SPEC
     )
-    self._weight_sync_duration = self._meter.histogram(
-        "tunix.worker.weight_sync.duration",
-        unit="s",
-        description=(
-            "Rollout worker weight sync phase and total paused duration."
-        ),
+    self._weight_sync_duration = self._meter.from_spec(
+        otel_registry.ROLLOUT_WEIGHT_SYNC_SPEC
     )
     if self._meter.provider is not None and self._meter.meter is not None:
       self.register_inflight_gauge(
@@ -517,12 +515,10 @@ class RolloutWorkerOtelMetrics:
         )
 
     meter.create_observable_gauge(
-        "tunix.worker.requests_inflight",
+        otel_registry.ROLLOUT_REQUESTS_INFLIGHT_SPEC.name,
         callbacks=[_observe_inflight],
-        unit="{request}",
-        description=(
-            "Number of active rollout episodes in flight on this worker."
-        ),
+        unit=otel_registry.ROLLOUT_REQUESTS_INFLIGHT_SPEC.unit,
+        description=otel_registry.ROLLOUT_REQUESTS_INFLIGHT_SPEC.description,
     )
 
   def unregister_inflight(self) -> None:
@@ -537,7 +533,7 @@ class RolloutWorkerOtelMetrics:
   @staticmethod
   def resolve_task_name(metadata: Mapping[str, Any] | None) -> str:
     """Resolves semantic task_name from LineageContext."""
-    lineage_ctx = extract_lineage(metadata)
+    lineage_ctx = lineage.extract_lineage(metadata)
     return lineage_ctx.task_name if lineage_ctx is not None else ""
 
   def record_trajectory_error(self, metadata: Mapping[str, Any] | None) -> None:

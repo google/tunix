@@ -1577,6 +1577,157 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
           err_msg=f"Mismatch for {k}",
       )
 
+  def test_pearson_metric_stacked_microbatches_compute_and_reduce(self):
+    mb_easy_r = np.full((4, 8), -0.001, dtype=np.float32)
+    mb_easy_t = mb_easy_r + np.array(
+        [[1e-4, -1e-4, 1e-4, -1e-4, 1e-4, -1e-4, 1e-4, -1e-4]] * 4,
+        dtype=np.float32,
+    )
+    mb_hard_r = np.full((4, 8), -0.700, dtype=np.float32)
+    mb_hard_t = mb_hard_r + np.array(
+        [[1e-4, -1e-4, 1e-4, -1e-4, 1e-4, -1e-4, 1e-4, -1e-4]] * 4,
+        dtype=np.float32,
+    )
+    mask = np.ones((4, 8), dtype=np.int32)
+    pm_easy = common.compute_sampler_trainer_agreement_jax(
+        jnp.asarray(mb_easy_r), jnp.asarray(mb_easy_t), jnp.asarray(mask)
+    )[0]["sampler_trainer/probs_pearson_corr"][0]
+    pm_hard = common.compute_sampler_trainer_agreement_jax(
+        jnp.asarray(mb_hard_r), jnp.asarray(mb_hard_t), jnp.asarray(mask)
+    )[0]["sampler_trainer/probs_pearson_corr"][0]
+    expected = float(
+        common.compute_sampler_trainer_agreement_jax(
+            jnp.asarray(np.concatenate([mb_easy_r, mb_hard_r], axis=0)),
+            jnp.asarray(np.concatenate([mb_easy_t, mb_hard_t], axis=0)),
+            jnp.asarray(np.concatenate([mask, mask], axis=0)),
+        )[0]["sampler_trainer/probs_pearson_corr"][0].compute()
+    )
+
+    # Single-microbatch (1, 3) stacked representation matches (3,).
+    stacked_single = common.PearsonMetric(
+        unreduced_sum=jnp.stack([pm_easy.unreduced_sum], axis=0),
+        denominator=jnp.stack([pm_easy.denominator], axis=0),
+        eps=pm_easy.eps,
+        min_denom=pm_easy.min_denom,
+    )
+    np.testing.assert_allclose(
+        float(stacked_single.compute()),
+        float(pm_easy.compute()),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        common.PearsonMetric.reduce([stacked_single]),
+        float(pm_easy.compute()),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    # Multi-microbatch (M, 3) stacked representation (MaxText MetricsRecorder).
+    stacked_multi = common.PearsonMetric(
+        unreduced_sum=jnp.stack(
+            [pm_easy.unreduced_sum, pm_hard.unreduced_sum], axis=0
+        ),
+        denominator=jnp.stack(
+            [pm_easy.denominator, pm_hard.denominator], axis=0
+        ),
+        eps=pm_easy.eps,
+        min_denom=pm_easy.min_denom,
+    )
+    np.testing.assert_allclose(
+        float(stacked_multi.compute()), expected, rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        common.PearsonMetric.reduce([stacked_multi]),
+        expected,
+        rtol=1e-7,
+        atol=1e-7,
+    )
+    # Multiple stacked chunks combine identically to a single concatenated pass.
+    stacked_hard = common.PearsonMetric(
+        unreduced_sum=jnp.stack([pm_hard.unreduced_sum], axis=0),
+        denominator=jnp.stack([pm_hard.denominator], axis=0),
+        eps=pm_hard.eps,
+        min_denom=pm_hard.min_denom,
+    )
+    np.testing.assert_allclose(
+        common.PearsonMetric.reduce([stacked_single, stacked_hard]),
+        expected,
+        rtol=1e-7,
+        atol=1e-7,
+    )
+
+    # Zero-count single- and multi-microbatch stacks return 0.0 cleanly.
+    zero_single = common.PearsonMetric(
+        unreduced_sum=jnp.array([1.0, 1.0, 1.0], dtype=jnp.float32),
+        denominator=jnp.zeros((3,), dtype=jnp.float32),
+        min_denom=1e-12,
+    )
+    self.assertEqual(float(zero_single.compute()), 0.0)
+    self.assertEqual(common.PearsonMetric.reduce([zero_single]), 0.0)
+
+    zero_stacked = common.PearsonMetric(
+        unreduced_sum=jnp.zeros((2, 3), dtype=jnp.float32),
+        denominator=jnp.zeros((2, 3), dtype=jnp.float32),
+        min_denom=1e-12,
+    )
+    self.assertEqual(float(zero_stacked.compute()), 0.0)
+    self.assertEqual(common.PearsonMetric.reduce([zero_stacked]), 0.0)
+
+    # Zero-variance float32 inputs must stay 0.0 (shifted coordinates avoid
+    # 1-ULP cancellation exceeding min_denom=1e-12).
+    const_single = common.PearsonMetric(
+        unreduced_sum=jnp.zeros((3,), dtype=jnp.float32),
+        denominator=jnp.array([366.0, 0.7, 0.7], dtype=jnp.float32),
+        min_denom=1e-12,
+    )
+    self.assertEqual(float(const_single.compute()), 0.0)
+    const_stacked = common.PearsonMetric(
+        unreduced_sum=jnp.zeros((8, 3), dtype=jnp.float32),
+        denominator=jnp.concatenate(
+            [
+                jnp.zeros((1, 3), dtype=jnp.float32),
+                jnp.tile(
+                    jnp.array([[128.0, 0.7, 0.7]], dtype=jnp.float32), (7, 1)
+                ),
+            ],
+            axis=0,
+        ),
+        min_denom=1e-12,
+    )
+    self.assertEqual(float(const_stacked.compute()), 0.0)
+
+    # Empty (0, 3) and flattened (3*M,) arrays fail fast instead of silently
+    # corrupting Pearson.
+    bad_empty = common.PearsonMetric(
+        unreduced_sum=jnp.zeros((0, 3), dtype=jnp.float32),
+        denominator=jnp.zeros((0, 3), dtype=jnp.float32),
+        min_denom=1e-12,
+    )
+    with self.assertRaisesRegex(ValueError, r"shape \(3,\) or \(M, 3\)"):
+      bad_empty.compute()
+    with self.assertRaisesRegex(ValueError, r"shape \(3,\) or \(M, 3\)"):
+      common.PearsonMetric.reduce([bad_empty])
+
+    bad_flattened = common.PearsonMetric(
+        unreduced_sum=jnp.zeros((6,), dtype=jnp.float32),
+        denominator=jnp.zeros((6,), dtype=jnp.float32),
+        min_denom=1e-12,
+    )
+    with self.assertRaisesRegex(ValueError, r"shape \(3,\) or \(M, 3\)"):
+      bad_flattened.compute()
+    with self.assertRaisesRegex(ValueError, r"shape \(3,\) or \(M, 3\)"):
+      common.PearsonMetric.reduce([bad_flattened])
+    with self.assertRaisesRegex(ValueError, "consistent bounds"):
+      common.PearsonMetric.reduce([
+          pm_easy,
+          common.PearsonMetric(
+              unreduced_sum=pm_hard.unreduced_sum,
+              denominator=pm_hard.denominator,
+              min_denom=1e-6,
+          ),
+      ])
+
 
 class ProcessIdsTokenMaskTest(absltest.TestCase):
 
@@ -1888,26 +2039,18 @@ class ProcessIdsTokenMaskTest(absltest.TestCase):
 
 class ScoreCenteringTest(parameterized.TestCase):
 
-  def test_topk_log_softmax_matches_selective_log_softmax(self):
+  def test_selective_log_softmax_3d_topk_matches_per_column(self):
     # A clip-boundary logit, NaN and +/-inf, also at the top-k ids.
     raw_logits = [[
         [1.0, 2.0, -1e9, 0.0],
         [jnp.nan, -jnp.inf, 0.5, -1.0],
         [jnp.inf, 0.0, 1.0, jnp.nan],
     ]]
-    target = jnp.array([[1, 2, 2]], dtype=jnp.int32)
     topk_ids = jnp.array([[[1, 2], [2, 3], [0, 3]]], dtype=jnp.int32)
     for dtype in (jnp.float32, jnp.bfloat16):
       with self.subTest(dtype=jnp.dtype(dtype).name):
         logits = jnp.array(raw_logits, dtype=dtype)
-        target_logps, topk_logps = common.selective_topk_log_softmax(
-            logits, target, topk_ids
-        )
-        np.testing.assert_allclose(
-            target_logps,
-            common.selective_log_softmax(logits, target),
-            rtol=1e-6,
-        )
+        topk_logps = common.selective_log_softmax(logits, topk_ids)
         for k in range(topk_ids.shape[-1]):
           np.testing.assert_allclose(
               topk_logps[..., k],
@@ -1915,9 +2058,7 @@ class ScoreCenteringTest(parameterized.TestCase):
               rtol=1e-6,
           )
         grads = jax.grad(
-            lambda x: common.selective_topk_log_softmax(x, target, topk_ids)[
-                1
-            ].sum()
+            lambda x: common.selective_log_softmax(x, topk_ids).sum()
         )(logits)
         self.assertTrue(np.isfinite(topk_logps).all())
         self.assertTrue(np.isfinite(grads).all())
@@ -2015,9 +2156,7 @@ class ScoreCenteringTest(parameterized.TestCase):
     topk_q_logps, topk_ids = jax.lax.top_k(q_logps, top_k)
 
     def topk_loss(logits):
-      _, trainer_topk_logps = common.selective_topk_log_softmax(
-          logits, topk_ids[..., 0], topk_ids
-      )
+      trainer_topk_logps = common.selective_log_softmax(logits, topk_ids)
       correction, _ = common.compute_score_centering_correction(
           trainer_topk_logps, topk_q_logps, sampler_is, threshold, eps=1e-12
       )
@@ -2048,85 +2187,40 @@ class ScoreCenteringTest(parameterized.TestCase):
         atol=1e-6,
     )
 
-  def test_score_centering_is_finite_with_padded_slots(self):
-    # Position 0 has two padded (-inf) slots; position 1 is all padding.
+  def test_score_centering_padded_slots_and_weighted_metrics(self):
+    # Position 0 has two valid slots (0.6 + 0.2 = 0.8); position 1 is all -inf
+    # padding despite completion_mask=1 and must be excluded from denominators.
     sampler_topk_logps = jnp.array(
-        [[[-0.6, -1.2, -jnp.inf, -jnp.inf], [-jnp.inf] * 4]]
-    )
-    topk_ids = jnp.array([[[1, 2, 0, 0], [0, 0, 0, 0]]], dtype=jnp.int32)
-
-    def loss(logits):
-      _, trainer_topk_logps = common.selective_topk_log_softmax(
-          logits, topk_ids[..., 0], topk_ids
-      )
-      correction, _ = common.compute_score_centering_correction(
-          trainer_topk_logps, sampler_topk_logps, "token", 2.0, eps=1e-6
-      )
-      return correction.sum()
-
-    value, grads = jax.value_and_grad(loss)(jnp.ones((1, 2, 16)))
-    self.assertTrue(np.isfinite(value))
-    self.assertTrue(np.isfinite(grads).all())
-
-  def test_score_centering_weighted_metrics_and_valid_masking(self):
-    # Position 1 has completion_mask=1 but all -inf top-k slots: it must be
-    # excluded from means/min/max rather than contributing head_mass=0, rho=1.
-    sampler_topk_logps = jnp.array(
-        [[[jnp.log(0.6), jnp.log(0.2)], [-jnp.inf, -jnp.inf]]],
+        [[[jnp.log(0.6), jnp.log(0.2), -jnp.inf], [-jnp.inf] * 3]],
         dtype=jnp.float32,
     )
-    trainer_topk_logps = jnp.array(
-        [[[jnp.log(0.5), jnp.log(0.3)], [-0.5, -0.5]]],
-        dtype=jnp.float32,
-    )
-    topk_ids = jnp.array([[[4, 7], [0, 0]]], dtype=jnp.int32)
-    completion_ids = jnp.array([[7, 0]], dtype=jnp.int32)
-    completion_mask = jnp.array([[1.0, 1.0]], dtype=jnp.float32)
+    topk_ids = jnp.array([[[4, 7, 0], [0, 0, 0]]], dtype=jnp.int32)
+    mask = jnp.array([[1.0, 1.0]], dtype=jnp.float32)
 
-    _, stats = common.compute_score_centering_correction(
-        trainer_topk_logps,
-        sampler_topk_logps,
-        sampler_is="token",
-        sampler_is_threshold=2.0,
-        eps=1e-6,
-        completion_mask=completion_mask,
-        completion_ids=completion_ids,
-        topk_token_ids=topk_ids,
-    )
+    def run(logits, m):
+      trainer_topk_logps = common.selective_log_softmax(logits, topk_ids)
+      return common.compute_score_centering_correction(
+          trainer_topk_logps,
+          sampler_topk_logps,
+          "token",
+          2.0,
+          eps=1e-6,
+          completion_mask=m,
+      )
+
+    logits = jnp.ones((1, 2, 16), dtype=jnp.float32)
+    value, grads = jax.value_and_grad(lambda x: run(x, mask)[0].sum())(logits)
+    self.assertTrue(np.isfinite(value) and np.isfinite(grads).all())
+
+    _, stats = run(logits, mask)
     hm_q = stats["score_centering/head_mass_q_mean"]
-    self.assertIsInstance(hm_q, utils.WeightedMetric)
     self.assertAlmostEqual(float(hm_q.denominator), 1.0)
     self.assertAlmostEqual(float(hm_q.compute()), 0.8, places=5)
-    self.assertAlmostEqual(
-        float(stats["score_centering/head_mass_q_min"]), 0.8, places=5
-    )
-    self.assertAlmostEqual(
-        float(stats["score_centering/tail_ratio_rho_max"]), 1.0, places=5
-    )
-    self.assertAlmostEqual(
-        float(stats["score_centering/sampled_in_topk_frac"].compute()),
-        1.0,
-        places=5,
-    )
-    self.assertIn("score_centering/tv_distance_mean", stats)
-    self.assertIn("score_centering/tail_eps_clamped_frac", stats)
-    self.assertIn("score_centering/tail_is_clipped_frac", stats)
 
-    # All-masked micro-batch contributes 0 denominator to global_weighted_mean.
-    _, empty_stats = common.compute_score_centering_correction(
-        trainer_topk_logps,
-        sampler_topk_logps,
-        sampler_is="token",
-        sampler_is_threshold=2.0,
-        eps=1e-6,
-        completion_mask=jnp.zeros_like(completion_mask),
-        completion_ids=completion_ids,
-        topk_token_ids=topk_ids,
+    _, empty_stats = run(logits, jnp.zeros_like(mask))
+    combined = common.global_weighted_mean(
+        [hm_q, empty_stats["score_centering/head_mass_q_mean"]]
     )
-    combined = common.global_weighted_mean([
-        hm_q,
-        empty_stats["score_centering/head_mass_q_mean"],  # pyrefly: ignore[bad-argument-type]
-    ])
     self.assertAlmostEqual(float(combined), 0.8, places=5)
 
 

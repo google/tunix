@@ -17,6 +17,7 @@
 import asyncio
 from collections.abc import Mapping
 import contextlib
+import dataclasses
 import functools
 import json
 import os
@@ -24,6 +25,7 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+import jax.numpy as jnp
 from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.common import otel_setup
@@ -50,6 +52,13 @@ _MAXTEXT_ROLLOUT_ARGV = (
 _ROUTED_EXPERTS_ARGV = (
     *_MAXTEXT_ROLLOUT_ARGV,
     "vllm_config.return_routed_experts=true",
+)
+# `base_dist_config.yaml` names no task; `rollout.main` needs one.
+_TASK_ARGV = (
+    "data_module=my_task.data",
+    "env_class_path=my_env",
+    "agent_class_path=my_agent",
+    "registry_module=my_task.registry",
 )
 # The variables `node_utils.apply_library_env` sets.
 _LIBRARY_ENV_VARS = (
@@ -101,7 +110,20 @@ class ModelFamilyTest(absltest.TestCase):
         ("gemma4_e2b", parser.Gemma4ChatTemplateParser),
         ("google/gemma-2-2b-it", parser.GemmaChatTemplateParser),
         ("Qwen/Qwen3-1.7B", parser.QwenChatTemplateParser),
-        ("Qwen/Qwen3.5-0.8B", parser.QwenChatTemplateParser),
+        ("qwen3_8b", parser.QwenChatTemplateParser),
+        ("qwen3_8b_base", parser.QwenChatTemplateParser),
+        ("qwen38-2.4t-a95b", parser.QwenChatTemplateParser),
+        ("/ckpt/qwen3.5-baselines/Qwen3-8B", parser.QwenChatTemplateParser),
+        ("/ckpt/qwen3.8-baselines/Qwen3-8B", parser.QwenChatTemplateParser),
+        ("Qwen/Qwen3.5-0.8B", parser.Qwen35ChatTemplateParser),
+        ("Qwen/Qwen3.5-35B-A3B", parser.Qwen35ChatTemplateParser),
+        ("qwen3p5-35b-a3b", parser.Qwen35ChatTemplateParser),
+        ("qwen-3.5-0.8b", parser.Qwen35ChatTemplateParser),
+        ("qwen35-35b", parser.Qwen35ChatTemplateParser),
+        ("Qwen/Qwen3.8-2.4T-A95B", parser.Qwen38ChatTemplateParser),
+        ("Qwen-3.8-2.4T", parser.Qwen38ChatTemplateParser),
+        ("qwen3_8_2p4t", parser.Qwen38ChatTemplateParser),
+        ("qwen3p8_2p4t_a95b", parser.Qwen38ChatTemplateParser),
     ):
       with self.subTest(model_id=model_id):
         result = rollout._chat_parser_for(
@@ -127,7 +149,6 @@ class ModelFamilyTest(absltest.TestCase):
           "model_config.model_id=Qwen/Qwen3.5-0.8B",
           "weight_sync_config.mode=raiden",
           "rollout_model_config.mesh.shape=(1,1)",
-          "vllm_config.tensor_parallel_size=1",
       )
       with self.assertRaisesRegex(ValueError, "use inprocess_vllm instead"):
         rollout._validate_rollout_config(oop_hp)
@@ -150,7 +171,6 @@ class ModelFamilyTest(absltest.TestCase):
                 "model_config.model_id=Qwen/Qwen3.5-2B",
                 "weight_sync_config.mode=raiden",
                 "rollout_model_config.mesh.shape=(1,2)",
-                "vllm_config.tensor_parallel_size=2",
             ),
             NotImplementedError,
             "tensor_parallel_size=1 only",
@@ -161,7 +181,6 @@ class ModelFamilyTest(absltest.TestCase):
                 "model_config.model_id=Qwen/Qwen3.5-0.8B",
                 "weight_sync_config.mode=raiden",
                 "rollout_model_config.mesh.shape=(1,1)",
-                "vllm_config.tensor_parallel_size=1",
                 "rollout_model_config.lora_config={'rank': 8, 'alpha': 16.0}",
             ),
             NotImplementedError,
@@ -174,18 +193,28 @@ class ModelFamilyTest(absltest.TestCase):
                 "weight_sync_config.mode=raiden",
                 "vllm_config.init_with_random_weights=false",
                 "rollout_model_config.mesh.shape=(1,1)",
-                "vllm_config.tensor_parallel_size=1",
             ),
             ValueError,
             "requires init_with_random_weights=True",
         ),
         (
-            "inprocess_fs_default_real_weights",
+            "inprocess_in_memory_default_real_weights",
+            (
+                "model_config.model_id=Qwen/Qwen3.5-0.8B",
+                "weight_sync_config.mode=in_memory",
+                "rollout_model_config.mesh.shape=(1,1)",
+            ),
+            ValueError,
+            "requires init_with_random_weights=True",
+        ),
+        (
+            "inprocess_fs_explicit_real_weights",
             (
                 "model_config.model_id=Qwen/Qwen3.5-0.8B",
                 "weight_sync_config.mode=fs",
+                "weight_sync_config.staging_dir=gs://bucket/ws",
+                "vllm_config.init_with_random_weights=false",
                 "rollout_model_config.mesh.shape=(1,1)",
-                "vllm_config.tensor_parallel_size=1",
             ),
             ValueError,
             "requires init_with_random_weights=True",
@@ -204,7 +233,6 @@ class ModelFamilyTest(absltest.TestCase):
           "model_config.model_id=Qwen/Qwen3.5-0.8B",
           "weight_sync_config.mode=raiden",
           "rollout_model_config.mesh.shape=(1,1)",
-          "vllm_config.tensor_parallel_size=1",
       )
       self.assertIsNotNone(dense_inproc.rollout_mapping_config)
       self.assertIsNotNone(
@@ -337,7 +365,8 @@ class RolloutConfigTest(absltest.TestCase):
     self.assertEqual(config.top_p, 0.95)
     self.assertFalse(config.overlong_filter)
     self.assertTrue(config.return_logprobs)
-    self.assertEqual(config.eos_tokens, [151645, 151643])
+    # No `rollout_config.eos_tokens`: generation stops at the tokenizer's EOS.
+    self.assertIsNone(config.eos_tokens)
     self.assertIsNone(config.trajectory_store_config)
 
   def test_eos_token_strings_resolve_through_tokenizer(self):
@@ -375,6 +404,15 @@ class RolloutConfigTest(absltest.TestCase):
         _rollout_config(
             "weight_sync_config.in_flight_weight_updates=true"
         ).partial_rollout
+    )
+
+  def test_auto_h2d_reaches_rollout_config(self):
+    self.assertTrue(_rollout_config().weight_sync_auto_h2d)
+    self.assertFalse(
+        _rollout_config(
+            "weight_sync_config.mode=raiden",
+            "weight_sync_config.raiden.auto_h2d=false",
+        ).weight_sync_auto_h2d
     )
 
   def test_routed_experts_settings_reach_rollout_config(self):
@@ -431,6 +469,18 @@ class RolloutConfigPlumbingTest(absltest.TestCase):
         ).overlong_filter
     )
 
+  def test_use_rollout_logps_controls_return_logprobs(self):
+    self.assertFalse(
+        _rollout_config(
+            "agentic_grpo_config.use_rollout_logps=false"
+        ).return_logprobs
+    )
+    self.assertTrue(
+        _rollout_config(
+            "agentic_grpo_config.use_rollout_logps=true"
+        ).return_logprobs
+    )
+
   def test_defaults_disable_top_k(self):
     config = _rollout_config()
     self.assertEqual(config.top_k, -1)
@@ -454,12 +504,6 @@ class RolloutConfigPlumbingTest(absltest.TestCase):
 
 class ValidateRolloutConfigTest(absltest.TestCase):
 
-  def test_rejects_return_logprobs_false(self):
-    with self.assertRaisesRegex(ValueError, "return_logprobs must be true"):
-      rollout._validate_rollout_config(
-          _hp("rollout_config.return_logprobs=false")
-      )
-
   def test_rejects_lora_with_vanilla_sampler(self):
     with self.assertRaisesRegex(ValueError, "not supported with.*vanilla"):
       rollout._validate_rollout_config(
@@ -468,20 +512,6 @@ class ValidateRolloutConfigTest(absltest.TestCase):
               "rollout_model_config.lora_config={'rank': 8, 'alpha': 8.0}",
           )
       )
-
-  def test_rejects_server_mode_false(self):
-    for rollout_engine in ("inprocess_vllm", "vllm", "vanilla"):
-      with self.subTest(rollout_engine=rollout_engine):
-        with self.assertRaisesRegex(ValueError, "server_mode: false"):
-          rollout._validate_rollout_config(
-              _hp(
-                  f"rollout_engine={rollout_engine}",
-                  "vllm_config.server_mode=false",
-              )
-          )
-    rollout._validate_rollout_config(
-        _hp("rollout_engine=vllm", "vllm_config.server_mode=true")
-    )
 
   def test_rejects_non_default_tpu_backend_type_for_non_inprocess_vllm(self):
     for rollout_engine in ("vllm", "vanilla"):
@@ -649,17 +679,11 @@ class SamplerTest(absltest.TestCase):
 
   def test_vllm_sampler_always_runs_in_server_mode(self):
     self.assertTrue(_vllm_rollout_config().rollout_vllm_server_mode)
-    self.assertTrue(
-        _vllm_rollout_config(
-            "vllm_config.server_mode=true"
-        ).rollout_vllm_server_mode
-    )
 
   def test_vllm_sampler_rejects_lora_with_data_parallelism(self):
     with self.assertRaisesRegex(ValueError, "LoRA is not supported"):
       _vllm_engine_kwargs(
           "rollout_model_config.mesh.shape=(2,1)",
-          "vllm_config.tensor_parallel_size=1",
           "rollout_model_config.lora_config={'rank': 8, 'alpha': 8.0}",
       )
 
@@ -773,6 +797,163 @@ class SamplerTest(absltest.TestCase):
         ).rollout_vllm_hbm_utilization,
         0.8,
     )
+
+  def test_fs_sync_delegate_binds_hf_manifest_and_validates_preconditions(self):
+    self.assertIsNone(
+        rollout._fs_sync_delegate(
+            _hp(), "rollout-0", _inprocess_vllm_rollout_config()
+        )
+    )
+    fs_argv = (
+        "rollout_engine=inprocess_vllm",
+        "weight_sync_config.mode=fs",
+        "weight_sync_config.staging_dir=gs://bucket/ws",
+    )
+    # mode="fs" skips vllm_mapping_config_for_model completely (no coupling to
+    # legacy mapping_vllm_jax.TO_HF_MAPPINGS).
+    with mock.patch.object(
+        rollout.vllm_model_config,
+        "vllm_mapping_config_for_model",
+        side_effect=AssertionError("mode=fs must not read mapping_vllm_jax"),
+    ):
+      config = _inprocess_vllm_rollout_config(*fs_argv)
+    self.assertIsNone(config.rollout_mapping_config)
+
+    builder_calls: list[tuple[object, object]] = []
+
+    def _vllm_jax_builder(cfg, dst_shapes=None):
+      builder_calls.append((cfg, dst_shapes))
+      return {
+          "rules": [{
+              "source_keys": ["model.embed_tokens.weight"],
+              "target_keys": ["embed_tokens.weight"],
+              "ops": [],
+          }],
+      }
+
+    with (
+        mock.patch.object(
+            rollout.automodel,
+            "call_model_config",
+            return_value=mock.sentinel.model_cfg,
+        ),
+        mock.patch.object(
+            rollout.vllm_from_hf_manifest,
+            "resolve_vllm_jax_from_hf_manifest_builder",
+            return_value=_vllm_jax_builder,
+        ),
+    ):
+      delegate = rollout._fs_sync_delegate(
+          _hp(*fs_argv), "rollout-0", config
+      )
+    self.assertEqual(builder_calls, [(mock.sentinel.model_cfg, None)])
+    if delegate is None or not delegate._synchronizers:
+      self.fail("mode=fs built no synchronizer.")
+    synchronizer = delegate._synchronizers[0]
+    self.assertIsInstance(
+        synchronizer, rollout.fs_synchronizer.FSSynchronizer
+    )
+    assert isinstance(synchronizer, rollout.fs_synchronizer.FSSynchronizer)
+    # Inference-only buffers (cos_sin_cache) are filtered out before
+    # building dst_shapes; vLLM `model.` prefix is dropped by param_key.
+    synchronizer.bind({
+        "model": {
+            "embed_tokens": {"weight": jnp.zeros((4, 2), jnp.float32)},
+            "cos_sin_cache": jnp.zeros((8,), jnp.float32),
+        }
+    })
+    self.assertEqual(
+        builder_calls[-1],
+        (mock.sentinel.model_cfg, {"embed_tokens.weight": (4, 2)}),
+    )
+    self.assertEqual(synchronizer.job_name, "rollout-0")
+    self.assertEqual(synchronizer.config.staging_dir, "gs://bucket/ws")
+    manifest = synchronizer._from_hf_manifest
+    if manifest is None:
+      self.fail("mode=fs bound no HF -> vLLM manifest.")
+    self.assertEqual(
+        [r["target_keys"] for r in manifest["rules"]],
+        [["embed_tokens.weight"]],
+    )
+    # Duplicate canonical param_key fails fast.
+    with self.assertRaisesRegex(ValueError, "empty or colliding"):
+      synchronizer.bind({
+          "model": {"w": jnp.zeros((2, 2), jnp.float32)},
+          "base": {"w": jnp.zeros((2, 2), jnp.float32)},
+      })
+
+    with mock.patch.dict(os.environ, {"TPU_MULTIHOST_BACKEND": "ray"}):
+      with self.assertRaisesRegex(ValueError, "TPU_MULTIHOST_BACKEND"):
+        rollout._fs_sync_delegate(_hp(*fs_argv), "rollout-0", config)
+
+    with self.assertRaisesRegex(ValueError, "tpu_backend_type='jax'"):
+      rollout._fs_sync_delegate(
+          _hp(*fs_argv),
+          "rollout-0",
+          dataclasses.replace(
+              config, rollout_vllm_tpu_backend_type="torchax"
+          ),
+      )
+
+    # Families without `HF -> vllm_jax` manifest support fail fast pre-init.
+    with mock.patch.object(
+        rollout.vllm_from_hf_manifest,
+        "resolve_vllm_jax_from_hf_manifest_builder",
+        side_effect=ValueError("vllm_jax HF manifest is not supported"),
+    ):
+      with self.assertRaisesRegex(ValueError, "vllm_jax HF manifest"):
+        rollout._fs_sync_delegate(_hp(*fs_argv), "rollout-0", config)
+
+    # Unsupported variants (e.g. Qwen3 MoE) fail fast during eager validation.
+    def _reject_moe(cfg, dst_shapes=None):
+      del cfg, dst_shapes
+      raise ValueError("does not support Qwen3 MoE")
+
+    with (
+        mock.patch.object(
+            rollout.automodel,
+            "call_model_config",
+            return_value=mock.sentinel.moe_cfg,
+        ),
+        mock.patch.object(
+            rollout.vllm_from_hf_manifest,
+            "resolve_vllm_jax_from_hf_manifest_builder",
+            return_value=_reject_moe,
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "Qwen3 MoE"):
+        rollout._fs_sync_delegate(_hp(*fs_argv), "rollout-0", config)
+
+  def test_create_inprocess_vllm_sampler_passes_sync_delegate(self):
+    sentinel_delegate = mock.sentinel.fs_delegate
+    for label, delegate_value in (
+        ("non_fs", None),
+        ("fs", sentinel_delegate),
+    ):
+      with self.subTest(case=label):
+        with (
+            mock.patch.object(rollout, "_validate_vllm_model_config"),
+            mock.patch.object(
+                rollout, "_fs_sync_delegate", return_value=delegate_value
+            ),
+            mock.patch.object(rollout, "_import_vllm_sampler"),
+            mock.patch.object(
+                rollout.node_utils, "create_mesh", return_value=mock.sentinel.m
+            ),
+            mock.patch(
+                "tunix.dist_rl.rollout.inprocess_vllm_sampler."
+                "InprocessVllmSampler"
+            ) as mock_sampler_cls,
+        ):
+          rollout._create_inprocess_vllm_sampler(
+              _hp(),
+              "rollout-0",
+              mock.MagicMock(),
+              _inprocess_vllm_rollout_config(),
+          )
+        kwargs = mock_sampler_cls.call_args.kwargs
+        self.assertIn("raiden_sync_delegate", kwargs)
+        self.assertIs(kwargs["raiden_sync_delegate"], delegate_value)
 
 
 class EngineKwargsTest(absltest.TestCase):
@@ -1061,10 +1242,7 @@ class RolloutMainTest(absltest.TestCase):
       events.append(f"restore:{params.sampler}")
       return True
 
-    argv = [
-        "rollout_engine=vanilla",
-        "cluster_config.registry_module=my_task.registry",
-    ]
+    argv = [*_TASK_ARGV, "rollout_engine=vanilla"]
     with contextlib.ExitStack() as stack:
       mock_import = stack.enter_context(
           mock.patch.object(rollout.importlib, "import_module")
@@ -1109,10 +1287,15 @@ class RolloutMainTest(absltest.TestCase):
       setup_metrics = stack.enter_context(
           mock.patch.object(otel_setup, "setup_metrics", return_value=False)
       )
-      rollout.main(["cluster_config.run_id=run_1"], context=mock.Mock())
+      rollout.main(
+          [*_TASK_ARGV, "cluster_config.run_id=run_1"], context=mock.Mock()
+      )
 
     setup_metrics.assert_called_once_with(
-        default_service_name="tunix-rollout",
+        service_name="tunix-rollout",
+        endpoint="",
+        export_interval_ms=otel_setup.DEFAULT_EXPORT_INTERVAL_MS,
+        export_timeout_s=otel_setup.DEFAULT_EXPORT_TIMEOUT_S,
         resource_attributes={
             "tunix.worker_id": rollout.LOCAL_WORKER_ID,
             "tunix.role": "rollout",
@@ -1122,7 +1305,7 @@ class RolloutMainTest(absltest.TestCase):
     serve_worker.assert_awaited_once()
 
   def test_main_serves_with_the_config_fingerprint(self):
-    argv = ["cluster_config.run_id=run_1"]
+    argv = [*_TASK_ARGV, "cluster_config.run_id=run_1"]
     worker_service = mock.MagicMock(trajectory_store=None)
     with contextlib.ExitStack() as stack:
       # `main` sets environment defaults; restore the test's environment.
@@ -1169,7 +1352,9 @@ class RolloutMainTest(absltest.TestCase):
               node_utils, "serve_worker", new_callable=mock.AsyncMock
           )
       )
-      rollout.main(["cluster_config.run_id=run_1"], context=mock.Mock())
+      rollout.main(
+          [*_TASK_ARGV, "cluster_config.run_id=run_1"], context=mock.Mock()
+      )
 
     drain_fn = serve_worker.call_args.kwargs["drain_fn"]
     with self.assertRaisesRegex(RuntimeError, "failed to stop cleanly"):
@@ -1204,8 +1389,9 @@ class RolloutMainTest(absltest.TestCase):
       with self.assertRaisesRegex(RuntimeError, "stop after logging"):
         rollout.main(
             [
+                *_TASK_ARGV,
                 "vllm_config.skip_jax_precompile=false",
-                "weight_sync_config.raiden_data_nics=eth1",
+                "weight_sync_config.raiden.data_nics=eth1",
             ],
             context=mock.Mock(),
         )
@@ -1232,7 +1418,7 @@ class RolloutMainTest(absltest.TestCase):
           )
       )
       with self.assertRaisesRegex(RuntimeError, "stop after logging"):
-        rollout.main([], context=mock.Mock())
+        rollout.main(list(_TASK_ARGV), context=mock.Mock())
     self.assertEqual(os.environ["VLLM_WORKER_MULTIPROC_METHOD"], "fork")
 
   def test_main_rejects_another_library_value_before_starting(self):
@@ -1241,8 +1427,16 @@ class RolloutMainTest(absltest.TestCase):
       with self.assertRaisesRegex(
           ValueError, "set vllm_config.skip_jax_precompile instead"
       ):
-        rollout.main([], context=mock.Mock())
+        rollout.main(list(_TASK_ARGV), context=mock.Mock())
     mock_import.assert_not_called()
+
+  def test_main_requires_a_task(self):
+    with self.assertRaisesRegex(
+        ValueError,
+        "names no task: data_module, env_class_path, agent_class_path,"
+        " registry_module must be set",
+    ):
+      rollout.main([], context=mock.Mock())
 
   def test_main_raises_without_discovery_context(self):
     with self.assertRaisesRegex(RuntimeError, "Require discovery API"):
@@ -1275,6 +1469,7 @@ class RolloutMainTest(absltest.TestCase):
       )
       rollout.main(
           [
+              *_TASK_ARGV,
               "cluster_config.target=external",
               "cluster_config.artifact_root=/artifacts/run",
               "execution_targets.rollout=jax:gpu",
@@ -1308,6 +1503,7 @@ class RolloutMainTest(absltest.TestCase):
       )
       rollout.main(
           [
+              *_TASK_ARGV,
               "cluster_config.target=external",
               "cluster_config.artifact_root=/artifacts/run",
               "execution_targets.rollout=torch:tpu",
@@ -1319,6 +1515,94 @@ class RolloutMainTest(absltest.TestCase):
     ctx_torch.initialize_runtime.assert_called_once_with(
         execution_target.TORCH_TPU
     )
+
+
+class ChatParserReasoningEffortTest(absltest.TestCase):
+
+  def test_create_chat_parser_forwards_qwen38_reasoning_effort(self):
+    for configured, expected_instruction in (
+        (None, "Reasoning effort is set to xhigh."),
+        ("xhigh", "Reasoning effort is set to xhigh."),
+        ("medium", ""),
+        ("low", "Reasoning effort is set to low."),
+    ):
+      with self.subTest(configured=configured):
+        effort_arg = "null" if configured is None else configured
+        hp = _hp(
+            "rollout_model_config.model_id=Qwen/Qwen3.8-2.4T-A95B",
+            "chat_parser_config.type=auto",
+            "chat_parser_config.enable_thinking=true",
+            f"chat_parser_config.reasoning_effort={effort_arg}",
+        )
+        rollout._validate_rollout_config(hp)
+        chat_parser = rollout._create_chat_parser(hp, mock.Mock())
+        self.assertIsInstance(chat_parser, parser.Qwen38ChatTemplateParser)
+        rendered = chat_parser.parse(
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=True,
+            is_first_msg=True,
+        )
+        if expected_instruction:
+          self.assertIn(expected_instruction, rendered)
+        else:
+          self.assertNotIn("Reasoning effort is set to", rendered)
+
+  def test_rejects_reasoning_effort_on_unsupported_parser(self):
+    for model_id, parser_name in (
+        ("Qwen/Qwen3-32B", "QwenChatTemplateParser"),
+        ("google/gemma-4-E2B-it", "Gemma4ChatTemplateParser"),
+        ("mistralai/Mistral-7B", "DefaultChatTemplateParser"),
+    ):
+      with self.subTest(model_id=model_id):
+        with self.assertRaisesRegex(ValueError, parser_name):
+          rollout._chat_parser_for(
+              model_id,
+              mock.Mock(),
+              "auto",
+              enable_thinking=True,
+              reasoning_effort="low",
+          )
+
+  def test_chat_parser_for_rejects_raw_invalid_and_non_str_effort(self):
+    with self.assertRaisesRegex(ValueError, "raw"):
+      rollout._chat_parser_for(
+          "Qwen/Qwen3.8-2.4T-A95B",
+          mock.Mock(),
+          "raw",
+          enable_thinking=True,
+          reasoning_effort="low",
+      )
+    with self.assertRaisesRegex(ValueError, "enable_thinking=true"):
+      rollout._chat_parser_for(
+          "Qwen/Qwen3.8-2.4T-A95B",
+          mock.Mock(),
+          "auto",
+          enable_thinking=False,
+          reasoning_effort="low",
+      )
+    with self.assertRaisesRegex(ValueError, "reasoning_effort"):
+      rollout._chat_parser_for(
+          "Qwen/Qwen3.8-2.4T-A95B",
+          mock.Mock(),
+          "auto",
+          enable_thinking=True,
+          reasoning_effort="high",
+      )
+    with self.assertRaisesRegex(TypeError, "reasoning_effort"):
+      rollout._chat_parser_for(
+          "Qwen/Qwen3.8-2.4T-A95B",
+          mock.Mock(),
+          "auto",
+          enable_thinking=True,
+          reasoning_effort=123,  # type: ignore[arg-type]
+      )
+    with self.assertRaisesRegex(TypeError, "enable_thinking must be a bool"):
+      rollout._chat_parser_for(
+          "Qwen/Qwen3.8-2.4T-A95B",
+          mock.Mock(),
+          "auto",
+          enable_thinking="false",  # type: ignore[arg-type]
+      )
 
 
 if __name__ == "__main__":

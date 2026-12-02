@@ -16,6 +16,7 @@ import asyncio
 import builtins
 from collections.abc import Sequence
 import dataclasses
+import itertools
 import threading
 import types
 from typing import Any
@@ -42,6 +43,7 @@ from tunix.dist_rl.worker import inference_worker as exp_inference_worker
 from tunix.dist_rl.worker import remote_execution
 from tunix.rl import algo_core
 from tunix.rl import algorithm_config
+from tunix.rl import common as rl_common
 from tunix.rl import function_registry
 from tunix.rl.inference import inference_worker as rl_inference_worker
 from tunix.sft import metrics_logger as metrics_logger_lib
@@ -269,6 +271,14 @@ def _make_engine(
   )
 
 
+def _dispatched_prompts(mock_engine: Any) -> list[Any]:
+  return list(
+      itertools.chain.from_iterable(
+          call.args[0] for call in mock_engine.dispatch_rollouts.call_args_list
+      )
+  )
+
+
 class RLProgramTest(absltest.TestCase):
 
   def setUp(self):
@@ -372,6 +382,8 @@ class RLProgramTest(absltest.TestCase):
       reward_fns: Any = None,
       assembler: Any = None,
       batch_config: batch_assembly.BatchConfig | None = None,
+      rollout_temperature: float = 0.9,
+      rollout_returns_routed_experts: bool = False,
       **kwargs: Any,
   ) -> rl_program.StandardRLProgram:
     effective_batch_config = (
@@ -380,10 +392,15 @@ class RLProgramTest(absltest.TestCase):
     if assembler is None:
       self.assembler.num_generations = self.algo_config.num_generations
       self.assembler.mini_batch_size = effective_batch_config.mini_batch_size
+    # `StandardRLProgram` sets `algo_config.temperature` from
+    # `rollout_temperature`.
+    self.algo_config.temperature = None
     program = rl_program.StandardRLProgram(
         dataset=dataset,
         max_steps=max_steps,
         algo_config=self.algo_config,
+        rollout_temperature=rollout_temperature,
+        rollout_returns_routed_experts=rollout_returns_routed_experts,
         reward_fns=(
             reward_fns
             if reward_fns is not None
@@ -434,6 +451,8 @@ class RLProgramTest(absltest.TestCase):
     program = rl_program.StandardRLProgram(
         dataset=["prompt_1"],
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
         assembler=self.assembler,
         batch_config=self.batch_config,
@@ -450,6 +469,8 @@ class RLProgramTest(absltest.TestCase):
     program = rl_program.StandardRLProgram(
         dataset=["prompt_1"],
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=self.batch_config,
         reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
     )
@@ -467,6 +488,8 @@ class RLProgramTest(absltest.TestCase):
     program = rl_program.StandardRLProgram(
         dataset=["prompt_1"],
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=self.batch_config,
     )
     self.assertEqual(program.num_generations, 5)
@@ -477,6 +500,8 @@ class RLProgramTest(absltest.TestCase):
       rl_program.StandardRLProgram(  # pyrefly: ignore[unexpected-keyword-arg]
           dataset=["prompt_1"],
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           num_generations=4,
       )
 
@@ -485,40 +510,10 @@ class RLProgramTest(absltest.TestCase):
       rl_program.StandardRLProgram(  # pyrefly: ignore[unexpected-keyword-arg]
           dataset=["prompt_1"],
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           mini_batch_size=3,
       )
-
-  def test_program_use_rollout_logps_matching(self):
-    self.algo_config = algorithm_config.GRPOConfig(
-        num_generations=2,
-        use_rollout_logps=True,
-        reward_mode="env",
-    )
-    program = rl_program.StandardRLProgram(
-        dataset=["prompt_1"],
-        algo_config=self.algo_config,
-        generation_args=datatypes.GenerationArgs(
-            temperature=0.7,
-            return_logprobs=True,
-        ),
-    )
-    self.assertTrue(program.generation_args.return_logprobs)
-    self.assertTrue(self.algo_config.use_rollout_logps)
-
-  def test_program_use_rollout_logps_missing_in_generation_args_inherits_from_algo(
-      self,
-  ):
-    self.algo_config = algorithm_config.GRPOConfig(
-        num_generations=2,
-        use_rollout_logps=True,
-        reward_mode="env",
-    )
-    program = rl_program.StandardRLProgram(
-        dataset=["prompt_1"],
-        algo_config=self.algo_config,
-    )
-    self.assertTrue(program.generation_args.return_logprobs)
-    self.assertTrue(self.algo_config.use_rollout_logps)
 
   def test_run_async_four_stages_with_long_polling(self):
     async def _run():
@@ -563,9 +558,6 @@ class RLProgramTest(absltest.TestCase):
           }],
           num_generations=2,
           policy_version=0,
-          generation_args=datatypes.GenerationArgs(
-              return_logprobs=True,
-          ),
       )
       self.mock_engine.train_step.assert_called_once()
       self.mock_engine.save_checkpoint.assert_called_once_with(
@@ -581,6 +573,7 @@ class RLProgramTest(absltest.TestCase):
       self.mock_engine.sync_weights.assert_called_once_with(
           role=datatypes.Role.ACTOR,
           min_retained_policy_version=None,
+          source_prepared=mock.ANY,
       )
       self.assertIsNotNone(program.last_step_result)
       self.assertEqual(program.last_step_result.num_rollouts, 2)
@@ -615,11 +608,12 @@ class RLProgramTest(absltest.TestCase):
 
       async def _mock_dispatch(prompts, *, policy_version: int = 0, **kwargs):
         del kwargs
-        dispatched_versions.append(policy_version)
-        prompt_id = prompts[0]["prompt_id"]
-        pending_batches.append(
-            _make_trajectory_group(prompt_id, policy_version=policy_version)
-        )
+        for prompt_dict in prompts:
+          dispatched_versions.append(policy_version)
+          prompt_id = prompt_dict["prompt_id"]
+          pending_batches.append(
+              _make_trajectory_group(prompt_id, policy_version=policy_version)
+          )
 
       async def _mock_poll(timeout_s=0.1):
         del timeout_s
@@ -634,6 +628,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=["prompt_data_0", "prompt_data_1"],
           max_steps=2,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=self.assembler,
           batch_config=self.batch_config,
@@ -664,10 +660,381 @@ class RLProgramTest(absltest.TestCase):
       self.mock_engine.sync_weights.assert_called_once_with(
           role=datatypes.Role.ACTOR,
           min_retained_policy_version=None,
+          source_prepared=mock.ANY,
       )
       self.assertEqual(program.policy_version, 5)
       self.assertIsNotNone(program.last_step_result)
       self.assertEqual(program.last_step_result.policy_version, 5)
+
+    asyncio.run(_run())
+
+  def _serve_dispatched_rollouts(self) -> list[int]:
+    """Answers every dispatched prompt with a group at the dispatched version.
+
+    Returns:
+      The `batch_idx` of each dispatched prompt, appended as dispatch happens.
+    """
+    pending_groups: list[list[datatypes.TrajectoryItem]] = []
+    dispatched_batches: list[int] = []
+
+    async def _dispatch(prompts, *, policy_version: int = 0, **kwargs):
+      del kwargs
+      for prompt_item in prompts:
+        batch_idx = prompt_item["metadata"]["batch_idx"]
+        dispatched_batches.append(batch_idx)
+        pending_groups.append([
+            dataclasses.replace(
+                item, metadata={**item.metadata, "batch_idx": batch_idx}
+            )
+            for item in _make_trajectory_group(
+                prompt_item["prompt_id"], policy_version=policy_version
+            )
+        ])
+
+    async def _poll(timeout_s=0.1):
+      del timeout_s
+      if pending_groups:
+        return pending_groups.pop(0)
+      await asyncio.sleep(0.005)
+      return []
+
+    self.mock_engine.dispatch_rollouts.side_effect = _dispatch
+    self.mock_engine.poll_rollouts.side_effect = _poll
+    return dispatched_batches
+
+  def _assert_trainer_overlaps_in_flight_weight_sync(
+      self, group_order: rl_program.GroupOrder
+  ) -> None:
+    async def _run():
+      dispatched_batches = self._serve_dispatched_rollouts()
+      sync_may_commit = asyncio.Event()
+      events: list[str] = []
+      seen_at_second_train: dict[str, Any] = {}
+      committed_versions = iter((1, 2))
+      checkpoint_versions: list[int] = []
+      step_result_versions: list[int] = []
+
+      async def _sync(*, role, source_prepared, **_):
+        del role
+        events.append("sync_staged")
+        source_prepared.set()
+        await sync_may_commit.wait()
+        events.append("sync_committed")
+        return next(committed_versions)
+
+      async def _train(*args, **kwargs):
+        del args, kwargs
+        events.append("train")
+        if events.count("train") == 2:
+          seen_at_second_train["dispatched"] = list(dispatched_batches)
+          seen_at_second_train["rollout_version"] = program.policy_version
+          seen_at_second_train["trainer_version"] = (
+              program.trainer_policy_version
+          )
+        return "step_done"
+
+      async def _save_checkpoint(*, metadata, **_):
+        checkpoint_versions.append(metadata["policy_version"])
+        # Step 0's round stays open through step 1's checkpoint.
+        if len(checkpoint_versions) == 2:
+          sync_may_commit.set()
+        return {"checkpoint_saved": True}
+
+      self.mock_engine.sync_weights = mock.AsyncMock(side_effect=_sync)
+      self.mock_engine.train_step.side_effect = _train
+      self.mock_engine.save_checkpoint = mock.AsyncMock(
+          side_effect=_save_checkpoint
+      )
+      program = rl_program.StandardRLProgram(
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          dataset=[f"prompt_data_{i}" for i in range(4)],
+          max_steps=2,
+          algo_config=self.algo_config,
+          reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
+          assembler=self.assembler,
+          batch_config=self.batch_config,
+          sync_weights=True,
+          max_staleness=1,
+          group_order=group_order,
+          on_step_end=lambda step, result: step_result_versions.append(
+              program.last_step_result.policy_version
+          ),
+      )
+
+      with mock.patch.object(
+          program, "_log_metric", wraps=program._log_metric
+      ) as log_metric:
+        await asyncio.wait_for(program.run_async(self.mock_engine), timeout=30)
+      logged = {
+          (call.args[0], call.args[2]): call.args[1]
+          for call in log_metric.call_args_list
+      }
+
+      # Step 1 trains between step 0's round staging the weights and that
+      # round committing.
+      self.assertEqual(
+          events,
+          [
+              "train",
+              "sync_staged",
+              "train",
+              "sync_committed",
+              "sync_staged",
+              "sync_committed",
+          ],
+      )
+      # While that round is open the rollouts still serve version 0, so the
+      # dispatcher must not admit batch 2: it would be sampled at version 0
+      # and consumed at version 2, past `max_staleness=1`.
+      self.assertEqual(
+          seen_at_second_train,
+          {"dispatched": [0, 1], "rollout_version": 0, "trainer_version": 1},
+      )
+      self.assertEqual(program.policy_version, 2)
+      self.assertEqual(program.trainer_policy_version, 2)
+      # Everything a step reports is the trainer's version, although the
+      # rollouts still served version 0 until step 1's checkpoint was written.
+      self.assertEqual(step_result_versions, [1, 2])
+      self.assertEqual(checkpoint_versions, [1, 2])
+      self.assertEqual(logged[("orchestrator/policy_version", 0)], 1.0)
+      self.assertEqual(logged[("rollout/staleness_mean", 1)], 1.0)
+
+    asyncio.run(_run())
+
+  def test_trainer_overlaps_in_flight_weight_sync_in_completion_order(self):
+    self._assert_trainer_overlaps_in_flight_weight_sync(
+        rl_program.GroupOrder.TRAJECTORY_COMPLETION
+    )
+
+  def test_trainer_overlaps_in_flight_weight_sync_in_prompt_order(self):
+    self._assert_trainer_overlaps_in_flight_weight_sync(
+        rl_program.GroupOrder.PROMPT_ARRIVAL
+    )
+
+  def test_on_policy_step_waits_for_weight_sync_to_commit(self):
+    async def _run():
+      self._serve_dispatched_rollouts()
+      events: list[str] = []
+      committed_versions = iter((1, 2))
+
+      async def _sync(*, role, source_prepared, **_):
+        del role
+        # No early signal is offered: nothing could be trained on before the
+        # rollouts serve the new version.
+        self.assertIsNone(source_prepared)
+        events.append("sync_started")
+        await asyncio.sleep(0.05)
+        events.append("sync_committed")
+        return next(committed_versions)
+
+      async def _train(*args, **kwargs):
+        del args, kwargs
+        events.append("train")
+        return "step_done"
+
+      self.mock_engine.sync_weights = mock.AsyncMock(side_effect=_sync)
+      self.mock_engine.train_step.side_effect = _train
+      program = rl_program.StandardRLProgram(
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          dataset=["prompt_data_0", "prompt_data_1"],
+          max_steps=2,
+          algo_config=self.algo_config,
+          reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
+          assembler=self.assembler,
+          batch_config=self.batch_config,
+          sync_weights=True,
+          max_staleness=0,
+      )
+
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=30)
+
+      self.assertEqual(
+          events,
+          [
+              "train",
+              "sync_started",
+              "sync_committed",
+              "train",
+              "sync_started",
+              "sync_committed",
+          ],
+      )
+      self.assertEqual(program.last_step_result.policy_version, 2)
+
+    asyncio.run(_run())
+
+  def test_in_flight_weight_sync_failure_ends_the_wait_for_rollouts(self):
+    async def _run():
+      # Only the first batch ever comes back, so step 1 waits on `scored_q`.
+      _set_mock_poll_batches(self.mock_engine, _make_trajectory_group())
+
+      async def _sync(*, role, source_prepared, **_):
+        del role
+        source_prepared.set()
+        await asyncio.sleep(0.05)
+        raise RuntimeError("transfer lost")
+
+      self.mock_engine.sync_weights = mock.AsyncMock(side_effect=_sync)
+      program = self._create_program(
+          dataset=("prompt_0", "prompt_1"),
+          max_steps=2,
+          sync_weights=True,
+          max_staleness=1,
+      )
+
+      with self.assertRaisesRegex(RuntimeError, "transfer lost"):
+        await asyncio.wait_for(program.run_async(self.mock_engine), timeout=30)
+
+    asyncio.run(_run())
+
+  def _overlap_program(self, *, max_steps: int) -> rl_program.StandardRLProgram:
+    return rl_program.StandardRLProgram(
+        rollout_temperature=1.0,
+        rollout_returns_routed_experts=False,
+        dataset=[f"prompt_data_{i}" for i in range(4)],
+        max_steps=max_steps,
+        algo_config=self.algo_config,
+        reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
+        assembler=self.assembler,
+        batch_config=self.batch_config,
+        sync_weights=True,
+        max_staleness=1,
+    )
+
+  def test_in_flight_round_judges_staleness_at_the_trainer_version(self):
+    async def _run():
+      self.algo_config.reward_mode = "env"
+      program = rl_program.StandardRLProgram(
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          algo_config=self.algo_config,
+          batch_config=self.batch_config,
+          dataset=["p0"],
+          reward_fns=[],
+          max_staleness=1,
+          group_order=rl_program.GroupOrder.TRAJECTORY_COMPLETION,
+      )
+      program.policy_version = 1
+      # A round is open: the trainer holds version 2, so a version-0 rollout
+      # would be two versions stale by the time it is trained on.
+      program._inflight_sync = asyncio.get_running_loop().create_future()
+      try:
+        for group_index in range(2):
+          await program.raw_q.put(
+              datatypes.TrajectoryItem(
+                  prompt_id="p_stale",
+                  group_index=group_index,
+                  start_step=0,
+                  traj={**_scored_traj(1.0), "policy_versions": [0]},
+              )
+          )
+        self.assertEqual(program.raw_q.ready_groups_count, 0)
+        self.assertEqual(program.raw_q.filtered_groups_count, 1)
+      finally:
+        program._inflight_sync = None
+        program.close()
+
+    asyncio.run(_run())
+
+  def test_committed_round_publishes_version_and_wakes_the_dispatcher(self):
+    async def _run():
+      program = self._overlap_program(max_steps=1)
+      committed = asyncio.get_running_loop().create_future()
+      committed.set_result(7)
+      program._inflight_sync = committed
+
+      with mock.patch.object(program.dispatch_window, "release") as release:
+        program._commit_completed_sync(committed)
+
+      self.assertEqual(program.policy_version, 7)
+      self.assertEqual(program.trainer_policy_version, 7)
+      release.assert_called_once_with()
+      program.close()
+
+    asyncio.run(_run())
+
+  def test_round_failing_during_the_next_step_fails_that_step(self):
+    async def _run():
+      self._serve_dispatched_rollouts()
+      second_train_started = asyncio.Event()
+      trains = []
+
+      async def _sync(*, role, source_prepared, **_):
+        del role
+        source_prepared.set()
+        await second_train_started.wait()
+        raise RuntimeError("transfer lost")
+
+      async def _train(*args, **kwargs):
+        del args, kwargs
+        trains.append("train")
+        if len(trains) == 2:
+          second_train_started.set()
+        return "step_done"
+
+      self.mock_engine.sync_weights = mock.AsyncMock(side_effect=_sync)
+      self.mock_engine.train_step.side_effect = _train
+      program = self._overlap_program(max_steps=3)
+
+      with self.assertRaisesRegex(RuntimeError, "transfer lost"):
+        await asyncio.wait_for(program.run_async(self.mock_engine), timeout=30)
+
+      # Step 1 had its data, so only its own end could surface the failure;
+      # step 2 must not have started on top of a failed round.
+      self.assertLen(trains, 2)
+      self.assertEqual(self.mock_engine.sync_weights.await_count, 1)
+
+    asyncio.run(_run())
+
+  def test_last_round_failing_after_staging_fails_the_program(self):
+    async def _run():
+      self._serve_dispatched_rollouts()
+
+      async def _sync(*, role, source_prepared, **_):
+        del role
+        source_prepared.set()
+        await asyncio.sleep(0.05)
+        raise RuntimeError("transfer lost")
+
+      self.mock_engine.sync_weights = mock.AsyncMock(side_effect=_sync)
+      program = self._overlap_program(max_steps=1)
+
+      # No later step is left to notice: the join after the loop must.
+      with self.assertRaisesRegex(RuntimeError, "transfer lost"):
+        await asyncio.wait_for(program.run_async(self.mock_engine), timeout=30)
+
+    asyncio.run(_run())
+
+  def test_cancelling_the_program_cancels_the_in_flight_round(self):
+    async def _run():
+      self._serve_dispatched_rollouts()
+      round_open = asyncio.Event()
+      round_cancelled = asyncio.Event()
+
+      async def _sync(*, role, source_prepared, **_):
+        del role
+        source_prepared.set()
+        round_open.set()
+        try:
+          await asyncio.Event().wait()
+        except asyncio.CancelledError:
+          round_cancelled.set()
+          raise
+
+      self.mock_engine.sync_weights = mock.AsyncMock(side_effect=_sync)
+      program = self._overlap_program(max_steps=1)
+      run_task = asyncio.create_task(program.run_async(self.mock_engine))
+      await asyncio.wait_for(round_open.wait(), timeout=30)
+
+      run_task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await asyncio.wait_for(run_task, timeout=30)
+
+      # No round outlives the program.
+      self.assertTrue(round_cancelled.is_set())
+      self.assertIsNone(program._inflight_sync)
 
     asyncio.run(_run())
 
@@ -799,8 +1166,9 @@ class RLProgramTest(absltest.TestCase):
         policy_version,
         destination_statuses,
         min_retained_policy_version=None,
+        source_prepared=None,
     ):
-      del destination_statuses, min_retained_policy_version
+      del destination_statuses, min_retained_policy_version, source_prepared
       events.append(("sync", policy_version))
       return mock.MagicMock(policy_version=policy_version, workers=())
 
@@ -814,7 +1182,7 @@ class RLProgramTest(absltest.TestCase):
         max_steps=3,
         sync_weights=True,
         precompile_trainer=True,
-        generation_args=datatypes.GenerationArgs(temperature=1.0),
+        rollout_temperature=1.0,
     )
 
     asyncio.run(program.run_async(engine))
@@ -845,8 +1213,8 @@ class RLProgramTest(absltest.TestCase):
 
     asyncio.run(_run())
     dispatched = [
-        call.args[0][0]["prompt_id"]
-        for call in self.mock_engine.dispatch_rollouts.call_args_list
+        prompt_item["prompt_id"]
+        for prompt_item in _dispatched_prompts(self.mock_engine)
     ]
     self.assertEqual(
         dispatched,
@@ -873,8 +1241,8 @@ class RLProgramTest(absltest.TestCase):
 
     asyncio.run(_run())
     dispatched = [
-        call.args[0][0]["prompt_id"]
-        for call in self.mock_engine.dispatch_rollouts.call_args_list
+        prompt_item["prompt_id"]
+        for prompt_item in _dispatched_prompts(self.mock_engine)
     ]
     self.assertEqual(
         dispatched, ["prompt_4", "prompt_5", "prompt_6", "prompt_7"]
@@ -928,10 +1296,7 @@ class RLProgramTest(absltest.TestCase):
     self.assertIn("dispatch_rollouts", call_order)
 
   def _dispatched_prompts(self) -> list[Any]:
-    return [
-        call.args[0][0]
-        for call in self.mock_engine.dispatch_rollouts.call_args_list
-    ]
+    return _dispatched_prompts(self.mock_engine)
 
   def _run_dispatch(self, program: rl_program.StandardRLProgram) -> None:
     async def _run():
@@ -1101,14 +1466,17 @@ class RLProgramTest(absltest.TestCase):
       dispatched = []
 
       async def mock_dispatch(prompts, **kwargs):
-        dispatched.append((prompts[0], kwargs["policy_version"]))
-        return [f"{prompts[0]}_{kwargs['policy_version']}"]
+        for prompt_item in prompts:
+          dispatched.append((prompt_item, kwargs["policy_version"]))
+        return [f"{p}_{kwargs['policy_version']}" for p in prompts]
 
       self.mock_engine.dispatch_rollouts.side_effect = mock_dispatch
 
       program = rl_program.StandardRLProgram(
           dataset=["prompt_0", "prompt_1"],
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=self.assembler,
@@ -1174,8 +1542,8 @@ class RLProgramTest(absltest.TestCase):
 
       async def mock_dispatch(prompts, **kwargs):
         del kwargs
-        dispatched.append(prompts[0]["prompt_id"])
-        return ["rollout"]
+        dispatched.extend(prompt_item["prompt_id"] for prompt_item in prompts)
+        return ["rollout"] * len(prompts)
 
       self.mock_engine.dispatch_rollouts.side_effect = mock_dispatch
       dataset = [
@@ -1200,8 +1568,66 @@ class RLProgramTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_normalize_prompt_item(self):
+    normalize = rl_program._normalize_prompt_item
+
+    with self.subTest("raw_prompt"):
+      self.assertEqual(
+          normalize(3, "q", 16),
+          (
+              "prompt_3",
+              {
+                  "prompt": "q",
+                  "prompt_id": "prompt_3",
+                  "max_response_length": 16,
+              },
+          ),
+      )
+      self.assertEqual(
+          normalize(3, "q", None),
+          ("prompt_3", {"prompt": "q", "prompt_id": "prompt_3"}),
+      )
+
+    with self.subTest("mapping"):
+      source = types.MappingProxyType({"prompt": "q"})
+      self.assertEqual(
+          normalize(3, source, 16),
+          (
+              "prompt_3",
+              {
+                  "prompt": "q",
+                  "prompt_id": "prompt_3",
+                  "max_response_length": 16,
+              },
+          ),
+      )
+      self.assertEqual(
+          normalize(3, source, None),
+          ("prompt_3", {"prompt": "q", "prompt_id": "prompt_3"}),
+      )
+      # The item's own id and response cap win over the defaults.
+      self.assertEqual(
+          normalize(3, {"prompt_id": 0, "max_response_length": 4}, 16),
+          (0, {"prompt_id": 0, "max_response_length": 4}),
+      )
+
+    with self.subTest("has_prompt_id"):
+      item = types.SimpleNamespace(prompt_id="custom")
+      prompt_id, normalized = normalize(3, item, 16)
+      self.assertEqual(prompt_id, "custom")
+      self.assertIs(normalized, item)
+
+    with self.subTest("unhashable_prompt_id"):
+      for bad_item in (
+          {"prompt": "bad", "prompt_id": ["unhashable"]},
+          types.SimpleNamespace(prompt_id=["unhashable"]),
+      ):
+        with self.assertRaisesRegex(TypeError, "prompt_id must be hashable"):
+          normalize(0, bad_item, None)
+
   def _window_program(self, **kwargs: Any) -> rl_program.StandardRLProgram:
     """A program whose full batch is two single-rollout groups."""
+    self.algo_config.temperature = None
     self.algo_config.num_generations = 1
     self.batch_config.mini_batch_size = 1
     program = rl_program.StandardRLProgram(
@@ -1209,6 +1635,8 @@ class RLProgramTest(absltest.TestCase):
         max_steps=1,
         batch_size=2,
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=self.batch_config,
         reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
         assembler=batch_assembly.PaddedBatchAssembler(
@@ -1249,14 +1677,18 @@ class RLProgramTest(absltest.TestCase):
 
       async def mock_dispatch(prompts, **kwargs):
         del kwargs
-        dispatched.append(prompts[0]["metadata"]["batch_idx"])
-        return ["rollout"]
+        dispatched.extend(
+            prompt_item["metadata"]["batch_idx"] for prompt_item in prompts
+        )
+        return ["rollout"] * len(prompts)
 
       self.mock_engine.dispatch_rollouts.side_effect = mock_dispatch
 
       program = rl_program.StandardRLProgram(
           dataset=[f"prompt_{i}" for i in range(8)],
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=self.assembler,
@@ -1290,6 +1722,417 @@ class RLProgramTest(absltest.TestCase):
       await asyncio.gather(dispatch_task, return_exceptions=True)
 
     asyncio.run(_run())
+
+  def _zero_variance_program(self, group_rewards, **kwargs):
+    """Builds a program whose i-th dispatched prompt gets `group_rewards[i]`."""
+    dispatched: list[str] = []
+    ready: list[list[datatypes.TrajectoryItem]] = []
+    item_mutator = kwargs.pop("item_mutator", None)
+
+    async def mock_dispatch(prompts, **dispatch_kwargs):
+      for prompt in prompts:
+        prompt_id = prompt["prompt_id"]
+        dispatched.append(prompt_id)
+        group = _make_trajectory_group(
+            prompt_id=prompt_id,
+            policy_version=dispatch_kwargs["policy_version"],
+        )
+        if item_mutator is not None:
+          item_mutator(prompt_id, group)
+        ready.append(group)
+
+    async def mock_poll(timeout_s=0.1):
+      del timeout_s
+      if ready:
+        return ready.pop(0)
+      await asyncio.sleep(0.01)
+      return []
+
+    self.mock_engine.dispatch_rollouts.side_effect = mock_dispatch
+    self.mock_engine.poll_rollouts.side_effect = mock_poll
+    rewards_iter = iter(group_rewards)
+    batch_config = kwargs.pop("batch_config", self.batch_config)
+    assembler = kwargs.pop("assembler", self.assembler)
+    program = rl_program.StandardRLProgram(
+        algo_config=dataclasses.replace(
+            self.algo_config,
+            drop_zero_variance_groups=True,
+            max_consecutive_filtered_groups=kwargs.pop(
+                "max_consecutive_filtered_groups", None
+            ),
+        ),
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=kwargs.pop(
+            "rollout_returns_routed_experts", False
+        ),
+        batch_config=batch_config,
+        reward_fns=[lambda prompts, completions, **_: next(rewards_iter)],
+        assembler=assembler,
+        **kwargs,
+    )
+    self.addCleanup(program.close)
+    return program, dispatched
+
+  def test_zero_variance_group_is_dropped_and_replaced(self):
+    async def _run():
+      program, dispatched = self._zero_variance_program(
+          [[1.0, 1.0], [0.0, 1.0]],
+          dataset=["prompt_0", "prompt_1"],
+          max_steps=1,
+      )
+      logged = {}
+      log_metric = program._log_metric
+
+      def _record_metric(name, value, step, **kwargs):
+        logged[(name, step)] = value
+        log_metric(name, value, step, **kwargs)
+
+      program._log_metric = _record_metric
+      dropped_groups = []
+      drop_tied_group = program._drop_tied_group
+
+      def _record_drop(group):
+        dropped_groups.append(group)
+        drop_tied_group(group)
+
+      program._drop_tied_group = _record_drop
+
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+
+      # The tied `prompt_0` was dropped before any trainer payload was built for
+      # it, and only scalar counters were tracked across the step.
+      self.assertLen(dropped_groups, 1)
+      self.assertEqual(
+          [item.prompt_id for item in dropped_groups[0]],
+          ["prompt_0", "prompt_0"],
+      )
+      self.mock_create_trainer_payloads.assert_called_once()
+      self.assertEqual(program._tied_dropped_groups_count, 0)
+      self.assertEqual(program._tied_dropped_trajectories_count, 0)
+      # It freed its dispatch slot for `prompt_1`, which is the only group
+      # trained.
+      self.assertEqual(dispatched, ["prompt_0", "prompt_1"])
+      self.assertEqual(program.step, 1)
+      self.mock_engine.train_step.assert_called_once()
+      self.assertEqual(program.last_step_result.reward_mean, 0.5)
+      # The dropped group is counted with the step's other filtered groups.
+      self.assertEqual(
+          logged[("rollout/tied_rewards_dropped_groups_count", 0)], 1.0
+      )
+      self.assertEqual(logged[("rollout/filtered_groups_count", 0)], 1.0)
+      self.assertEqual(logged[("rollout/filtered_trajectories_count", 0)], 2.0)
+      # A resumed run skips the dropped prompt as well as the trained one.
+      metadata = self.mock_engine.save_checkpoint.call_args.kwargs["metadata"]
+      self.assertEqual(metadata["skipped_prompt_ids"], ["prompt_0"])
+      self.assertEqual(metadata["committed_prompt_ids"], ["prompt_1"])
+
+      # Multi-prompt wave (`batch_size=2`): both `prompt_0` and `prompt_1`
+      # dispatch together, tied `prompt_0` replenishes `prompt_2`.
+      self.mock_engine.train_step.reset_mock()
+      batch_cfg_2 = batch_assembly.BatchConfig(mini_batch_size=2)
+      program_b2, dispatched_b2 = self._zero_variance_program(
+          [[1.0, 1.0], [0.0, 1.0], [1.0, 0.0]],
+          dataset=["prompt_0", "prompt_1", "prompt_2"],
+          batch_size=2,
+          batch_config=batch_cfg_2,
+          assembler=None,
+          max_steps=1,
+      )
+      await asyncio.wait_for(
+          program_b2.run_async(self.mock_engine), timeout=10.0
+      )
+      self.assertEqual(dispatched_b2, ["prompt_0", "prompt_1", "prompt_2"])
+      self.assertEqual(program_b2.step, 1)
+
+    asyncio.run(_run())
+
+  def test_zero_variance_drop_releases_staged_routed_experts_refs(self):
+    async def _run():
+      self.algo_config.routed_experts_encode_mode = "uint8"
+      self.mock_create_trainer_payloads.side_effect = (
+          self._orig_create_trainer_payloads
+      )
+      refs_by_prompt = {
+          "prompt_0": (
+              datatypes.RoutedExpertsRef(
+                  worker_id="w0", instance_id="inst0", ref_id=11
+              ),
+              datatypes.RoutedExpertsRef(
+                  worker_id="w0", instance_id="inst0", ref_id=12
+              ),
+          ),
+          "prompt_1": (
+              datatypes.RoutedExpertsRef(
+                  worker_id="w0", instance_id="inst0", ref_id=21
+              ),
+              datatypes.RoutedExpertsRef(
+                  worker_id="w0", instance_id="inst0", ref_id=22
+              ),
+          ),
+      }
+      ref2, ref3 = refs_by_prompt["prompt_1"]
+      arr = np.full((4, 2, 2), 3, dtype=np.uint8)
+      self.mock_engine.fetch_routed_experts.return_value = (
+          rl_engine_interface.RoutedExpertsFetchResult(
+              fetched={ref2: arr, ref3: arr}, failed_refs=frozenset()
+          )
+      )
+      self.mock_engine.get_metrics = mock.AsyncMock(
+          return_value=[{
+              "staging/used_bytes": 0,
+              "staging/reserved_bytes": 0,
+              "staging/zombie_evictions_total": 0,
+          }]
+      )
+
+      def _attach_refs(prompt_id, group):
+        for idx, item in enumerate(group):
+          item.routed_experts_ref = refs_by_prompt[prompt_id][idx]
+          item.prompt_tokens = np.array([1, 2], dtype=np.int32)
+          item.completion_tokens = np.array([3, 4], dtype=np.int32)
+          item.traj["prompt_tokens"] = np.array([1, 2], dtype=np.int32)
+          item.traj["conversation_tokens"] = np.array([3, 4], dtype=np.int32)
+          item.traj["conversation_masks"] = np.array([1, 1], dtype=np.int32)
+          item.traj["old_logprobs"] = np.array([-0.2, -0.3], dtype=np.float32)
+
+      batch_cfg = batch_assembly.BatchConfig(
+          mini_batch_size=1,
+          train_micro_batch_size=1,
+          max_seq_token_per_tpu=16,
+          max_prompt_length=8,
+          max_response_length=8,
+      )
+      assembler = batch_assembly.SequencePackedBatchAssembler(
+          batch_size=1,
+          num_generations=2,
+          mini_batch_size=1,
+          max_packed_len=16,
+      )
+      program, dispatched = self._zero_variance_program(
+          [[1.0, 1.0], [0.0, 1.0]],
+          dataset=["prompt_0", "prompt_1"],
+          max_steps=1,
+          rollout_returns_routed_experts=True,
+          batch_config=batch_cfg,
+          assembler=assembler,
+          item_mutator=_attach_refs,
+      )
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+
+      self.assertEqual(dispatched, ["prompt_0", "prompt_1"])
+      # Dropped `prompt_0` is never fetched into trainer payloads.
+      self.mock_engine.fetch_routed_experts.assert_awaited_once_with(
+          (ref2, ref3)
+      )
+      released: set[datatypes.RoutedExpertsRef] = set()
+      for call in self.mock_engine.release_routed_experts.await_args_list:
+        released.update(call.args[0])
+      self.assertEqual(
+          released,
+          {*refs_by_prompt["prompt_0"], *refs_by_prompt["prompt_1"]},
+      )
+
+    asyncio.run(_run())
+
+  def test_max_staleness_zero_two_restarts_with_drop_on_second_run_never_replays_step_zero(
+      self,
+  ):
+    async def _run():
+      dataset = [f"prompt_{i}" for i in range(5)]
+      rewards_by_prompt = {
+          "prompt_0": [1.0, 0.0],  # Step 0 (Run 1): kept, 0 drops -> ckpt={}
+          "prompt_1": [1.0, 1.0],  # Step 1 (Run 2): tied -> dropped!
+          "prompt_2": [0.0, 1.0],  # Step 1 (Run 2): kept -> ckpt has skip=1
+          "prompt_3": [1.0, 0.0],  # Step 2 (Run 3): kept
+      }
+
+      async def _run_segment(
+          *, max_steps: int, restored_step: int, ckpt_meta: dict[str, Any]
+      ) -> tuple[list[str], dict[str, Any]]:
+        scored_prompts: list[str] = []
+        ready: list[list[datatypes.TrajectoryItem]] = []
+        engine = mock.create_autospec(
+            rl_program.rl_engine_interface.AbstractRLEngine, instance=True
+        )
+        engine.resume_from_checkpoint = mock.AsyncMock(
+            return_value=restored_step
+        )
+        engine.restored_checkpoint_metadata = ckpt_meta
+        engine.prepare_rollout_policy = mock.AsyncMock(
+            return_value=restored_step
+        )
+        engine.sync_weights = mock.AsyncMock(return_value=restored_step + 1)
+        engine.save_checkpoint = mock.AsyncMock()
+        engine.train_step = mock.AsyncMock(return_value={"metrics": {}})
+
+        async def _dispatch(prompts, **dispatch_kwargs):
+          for prompt in prompts:
+            pid = prompt["prompt_id"]
+            group = _make_trajectory_group(
+                prompt_id=pid,
+                policy_version=dispatch_kwargs["policy_version"],
+            )
+            for item in group:
+              item.traj["conversation_text"][0]["content"] = pid
+            ready.append(group)
+
+        async def _poll(timeout_s=0.1):
+          del timeout_s
+          if ready:
+            return ready.pop(0)
+          await asyncio.sleep(0.01)
+          return []
+
+        engine.dispatch_rollouts = mock.AsyncMock(side_effect=_dispatch)
+        engine.poll_rollouts = mock.AsyncMock(side_effect=_poll)
+
+        def _score_by_prompt(prompts, completions, **_):
+          del completions
+          pid = prompts[0]
+          scored_prompts.append(pid)
+          return rewards_by_prompt[pid]
+
+        prog = rl_program.StandardRLProgram(
+            dataset=dataset,
+            max_steps=max_steps,
+            batch_size=1,
+            max_staleness=0,
+            algo_config=dataclasses.replace(
+                self.algo_config, drop_zero_variance_groups=True
+            ),
+            rollout_temperature=0.9,
+            rollout_returns_routed_experts=False,
+            batch_config=batch_assembly.BatchConfig(mini_batch_size=1),
+            reward_fns=[_score_by_prompt],
+        )
+        try:
+          await asyncio.wait_for(prog.run_async(engine), timeout=10.0)
+          saved = dict(engine.save_checkpoint.call_args.kwargs["metadata"])
+          return scored_prompts, saved
+        finally:
+          prog.close()
+
+      # Run 1 completes step 0 cleanly with zero drops (prefix-only ckpt).
+      scored_1, ckpt_1 = await _run_segment(
+          max_steps=1, restored_step=0, ckpt_meta={}
+      )
+      self.assertIn("prompt_0", scored_1)
+      self.assertNotIn("committed_prompt_ids", ckpt_1)
+      self.assertNotIn("skipped_prompt_ids", ckpt_1)
+
+      # Run 2 resumes at step 1, drops prompt_1, commits prompt_2, and persists
+      # resume_skip_count=1 alongside prompt_id sets.
+      scored_2, ckpt_2 = await _run_segment(
+          max_steps=2, restored_step=1, ckpt_meta=ckpt_1
+      )
+      self.assertNotIn("prompt_0", scored_2)
+      self.assertEqual(ckpt_2["skipped_prompt_ids"], ["prompt_1"])
+      self.assertEqual(ckpt_2["committed_prompt_ids"], ["prompt_2"])
+      self.assertEqual(ckpt_2["resume_skip_count"], 1)
+
+      # Run 3 resumes at step 2: must NOT replay prompt_0 from step 0!
+      scored_3, ckpt_3 = await _run_segment(
+          max_steps=3, restored_step=2, ckpt_meta=ckpt_2
+      )
+      self.assertNotIn("prompt_0", scored_3)
+      self.assertNotIn("prompt_1", scored_3)
+      self.assertNotIn("prompt_2", scored_3)
+      self.assertEqual(ckpt_3["committed_prompt_ids"], ["prompt_2", "prompt_3"])
+      self.assertEqual(ckpt_3["resume_skip_count"], 1)
+
+    asyncio.run(_run())
+
+  def test_raises_after_max_consecutive_zero_variance_groups(self):
+    async def _run():
+      # Dataset has exactly `limit=2` prompts so an off-by-one `>` guard would
+      # exhaust the dataset without raising.
+      program_fail, dispatched_fail = self._zero_variance_program(
+          [[1.0, 1.0]] * 2,
+          dataset=["prompt_0", "prompt_1"],
+          max_steps=1,
+          max_consecutive_filtered_groups=2,
+      )
+      with self.assertRaisesRegex(
+          RuntimeError, "Dropped 2 zero-variance groups in a row"
+      ):
+        await asyncio.wait_for(
+            program_fail.run_async(self.mock_engine), timeout=10.0
+        )
+      self.assertEqual(dispatched_fail, ["prompt_0", "prompt_1"])
+
+      # A kept group in between resets the count.
+      program_ok, dispatched = self._zero_variance_program(
+          [[1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
+          dataset=[f"prompt_{i}" for i in range(4)],
+          max_steps=2,
+          max_consecutive_filtered_groups=2,
+      )
+      await asyncio.wait_for(
+          program_ok.run_async(self.mock_engine), timeout=10.0
+      )
+      self.assertEqual(program_ok.step, 2)
+      self.assertEqual(
+          dispatched, ["prompt_0", "prompt_1", "prompt_2", "prompt_3"]
+      )
+
+    asyncio.run(_run())
+
+  def test_zero_variance_group_keeps_partial_outage_group_via_is_valid_mask(
+      self,
+  ):
+    async def _run():
+      # Invalid item gets a 0.0 placeholder reward, matching the single valid
+      # item's 0.0 reward (`rewards == [0.0, 0.0]`). Passing `item.is_valid` to
+      # `tied_rewards` keeps this partial-outage group visible to rollout health
+      # instead of dropping it as tied.
+      def _invalidate_second(prompt_id, group):
+        del prompt_id
+        group[1].is_valid = False
+
+      program, dispatched = self._zero_variance_program(
+          [[0.0]],
+          dataset=["prompt_0"],
+          max_steps=1,
+          item_mutator=_invalidate_second,
+      )
+      logged = {}
+      log_metric = program._log_metric
+
+      def _record_metric(name, value, step, **kwargs):
+        logged[(name, step)] = value
+        log_metric(name, value, step, **kwargs)
+
+      program._log_metric = _record_metric
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+      self.assertEqual(dispatched, ["prompt_0"])
+      self.assertEqual(program.step, 1)
+      self.mock_engine.train_step.assert_called_once()
+      self.assertEqual(
+          logged[("rollout/tied_rewards_dropped_groups_count", 0)], 0.0
+      )
+
+    asyncio.run(_run())
+
+  def test_drop_zero_variance_groups_requires_train_and_completion_order(self):
+    for kwargs in (
+        {"group_order": rl_program.GroupOrder.PROMPT_ARRIVAL},
+        {"mode": rl_program.Mode.EVAL},
+    ):
+      algo_cfg = dataclasses.replace(
+          self.algo_config, drop_zero_variance_groups=True
+      )
+      with self.assertRaisesRegex(
+          ValueError, "drop_zero_variance_groups requires"
+      ):
+        rl_program.StandardRLProgram(
+            dataset=["p0"],
+            algo_config=algo_cfg,
+            rollout_temperature=0.9,
+            rollout_returns_routed_experts=False,
+            batch_config=self.batch_config,
+            reward_fns=[lambda prompts, completions, **_: [1.0, 1.0]],
+            **kwargs,
+        )
 
   def test_window_advances_a_whole_batch_when_a_group_goes_missing(self):
     async def _run():
@@ -1346,6 +2189,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=TwoMicrobatchAssembler(),
@@ -1445,6 +2290,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=LazyPipelinedAssembler(),
@@ -1616,6 +2463,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=ThreeStageOverlapAssembler(),
@@ -1754,6 +2603,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=SingleMicrobatchPerGroupAssembler(),
@@ -1848,6 +2699,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=TwoGroupPipelinedAssembler(),
@@ -1972,6 +2825,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=FailingSecondMicrobatchAssembler(),
@@ -2054,6 +2909,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda *_: 1.0],
           assembler=FourMicrobatchAssembler(),
@@ -2176,6 +3033,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda *_: 1.0],
           assembler=FailingThirdMicrobatchAssembler(),
@@ -2261,6 +3120,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda *_: 1.0],
           assembler=TwoOverlappingMicrobatchAssembler(),
@@ -2343,6 +3204,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=padded_assembler,
@@ -2418,6 +3281,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           batch_size=4,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
@@ -2467,6 +3332,7 @@ class RLProgramTest(absltest.TestCase):
       self.mock_engine.sync_weights.assert_called_once_with(
           role=datatypes.Role.ACTOR,
           min_retained_policy_version=None,
+          source_prepared=mock.ANY,
       )
       self.mock_engine.save_checkpoint.assert_called_once()
       checkpoint_metadata = self.mock_engine.save_checkpoint.call_args.kwargs[
@@ -2503,6 +3369,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=padded_assembler,
@@ -2570,6 +3438,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           batch_size=4,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
@@ -2676,6 +3546,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=packed_assembler,
@@ -2745,6 +3617,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=packed_assembler,
@@ -2816,6 +3690,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=packed_assembler,
@@ -2894,6 +3770,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=packed_assembler,
@@ -2995,6 +3873,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=TwoMicrobatchAssembler(),
@@ -3055,6 +3935,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=padded_assembler,
@@ -3120,6 +4002,8 @@ class RLProgramTest(absltest.TestCase):
       prog = FailingProgram(
           dataset=["prompt"],
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           assembler=self.assembler,
       )
@@ -3160,6 +4044,8 @@ class RLProgramTest(absltest.TestCase):
       self.algo_config.reward_mode = "env"
       program = rl_program.StandardRLProgram(
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           assembler=self.assembler,
       )
@@ -3196,9 +4082,6 @@ class RLProgramTest(absltest.TestCase):
           }],
           num_generations=2,
           policy_version=0,
-          generation_args=datatypes.GenerationArgs(
-              return_logprobs=True,
-          ),
       )
 
     asyncio.run(_run())
@@ -3279,7 +4162,7 @@ class RLProgramTest(absltest.TestCase):
           dataset=dataset,
           reward_fns=[tracking_reward_fn],
           max_steps=1,
-          generation_args=datatypes.GenerationArgs(temperature=1.0),
+          rollout_temperature=1.0,
       )
 
       await program.run_async(engine)
@@ -3417,7 +4300,7 @@ class RLProgramTest(absltest.TestCase):
       self.assertEqual(set(call.kwargs), {"items"})
       sent_req = call.kwargs["items"]
       self.assertIsInstance(sent_req, datatypes.LogprobsRequest)
-      self.assertEqual(sent_req.temperature, 1.0)
+      self.assertEqual(sent_req.temperature, 0.9)
       np.testing.assert_array_equal(
           sent_req.prompt_tokens, mock_payload.prompt_ids
       )
@@ -3458,7 +4341,7 @@ class RLProgramTest(absltest.TestCase):
       _set_mock_poll_batches(self.mock_engine, _make_trajectory_group())
       program = self._create_program(
           dataset=["prompt_0"],
-          generation_args=datatypes.GenerationArgs(temperature=0.6),
+          rollout_temperature=0.6,
       )
 
       await program.run_async(self.mock_engine)
@@ -3556,7 +4439,8 @@ class RLProgramTest(absltest.TestCase):
         algo_config=algo_config,
         dataset=["prompt_0"],
         max_steps=1,
-        generation_args=datatypes.GenerationArgs(temperature=0.7),
+        rollout_temperature=0.7,
+        rollout_returns_routed_experts=False,
         batch_size=1,
         batch_config=batch_config,
         sync_weights=False,
@@ -3595,7 +4479,7 @@ class RLProgramTest(absltest.TestCase):
       self.assertAlmostEqual(kl_loss_matched, 0.0, places=5)
 
       # Pre-fix regression check: scoring Role.REFERENCE with temperature=1.0
-      # instead of generation_args.temperature (0.7) produces a spurious
+      # instead of the program's temperature (0.7) produces a spurious
       # positive KL even when actor and reference weights are identical.
       unmatched_ref_logps = ref_worker.per_token_logps(
           datatypes.LogprobsRequest(
@@ -3825,6 +4709,8 @@ class RLProgramTest(absltest.TestCase):
       prog_env = rl_program.StandardRLProgram(
           dataset=["prompt_0"],
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=None,
           assembler=self.assembler,
@@ -3839,9 +4725,12 @@ class RLProgramTest(absltest.TestCase):
       # algo_config.reward_mode="reward_fn" -> SequenceRewardManager
       # uses reward_fns only and ignores trajectory_reward.
       self.algo_config.reward_mode = "reward_fn"
+      self.algo_config.temperature = None
       prog_fn = rl_program.StandardRLProgram(
           dataset=["prompt_0"],
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [10.0, 20.0]],
           assembler=self.assembler,
@@ -3856,9 +4745,12 @@ class RLProgramTest(absltest.TestCase):
       # algo_config.reward_mode="env" ->
       # AgenticSequenceRewardManager sums trajectory_reward + reward_fns.
       self.algo_config.reward_mode = "env"
+      self.algo_config.temperature = None
       prog_both = rl_program.StandardRLProgram(
           dataset=["prompt_0"],
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [10.0, 20.0]],
           assembler=self.assembler,
@@ -3872,10 +4764,13 @@ class RLProgramTest(absltest.TestCase):
       # 4. Negative control: algo_config.reward_mode="reward_fn" without
       # reward_fns raises ValueError instead of silently falling back.
       self.algo_config.reward_mode = "reward_fn"
+      self.algo_config.temperature = None
       with self.assertRaisesRegex(ValueError, "reward_fns cannot be empty"):
         rl_program.StandardRLProgram(
             dataset=["prompt_0"],
             algo_config=self.algo_config,
+            rollout_temperature=0.9,
+            rollout_returns_routed_experts=False,
             batch_config=self.batch_config,
             reward_fns=None,
             assembler=self.assembler,
@@ -4175,7 +5070,7 @@ class RLProgramTest(absltest.TestCase):
           dataset=["prompt_data_0"],
           reward_fns=[],
           sync_weights=False,
-          generation_args=datatypes.GenerationArgs(temperature=1.0),
+          rollout_temperature=1.0,
       )
       await program.run_async(engine, max_steps=1)
 
@@ -4380,7 +5275,7 @@ class RLProgramTest(absltest.TestCase):
           dataset=["prompt_0"],
           reward_fns=[],
           sync_weights=False,
-          generation_args=datatypes.GenerationArgs(temperature=1.0),
+          rollout_temperature=1.0,
       )
       await program.run_async(engine, max_steps=1)
 
@@ -4788,7 +5683,7 @@ class RLProgramTest(absltest.TestCase):
 
     asyncio.run(_run())
 
-  def test_rollouts_without_status_report_running_frac(self):
+  def test_rollouts_without_status_count_toward_no_reported_status(self):
     async def _run():
       traj_item_0 = datatypes.TrajectoryItem(
           group_index=0,
@@ -4829,9 +5724,12 @@ class RLProgramTest(absltest.TestCase):
       await program.run_async(self.mock_engine)
 
       logger = program.metrics_logger
-      # A missing producer status is mapped to RUNNING.
+      # A missing producer status is mapped to RUNNING, which is not reported.
       self.assertAlmostEqual(
-          logger.get_metric("rollout", "status/running_frac", "train"), 1.0
+          logger.get_metric("rollout", "status/succeeded_frac", "train"), 0.0
+      )
+      self.assertFalse(
+          logger.metric_exists("rollout", "status/running_frac", "train")
       )
 
     asyncio.run(_run())
@@ -5024,6 +5922,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=TwoMicrobatchAssembler(),
@@ -5241,6 +6141,122 @@ class RLProgramTest(absltest.TestCase):
         raise RuntimeError("Metric compute failed")
 
     self.assertIsNone(rl_program._extract_scalar(FailingMetric()))
+
+  def test_stacked_multi_microbatch_trainer_metrics_reduction(self):
+    async def _run():
+      # 2-microbatch stacked PearsonMetric (shape (2, 3)): within-microbatch
+      # correlation is 0.0 and naive sum/sum is 0.2, while Chan's global
+      # Pearson across means (0, 0) and (4, 4) is 16 / 18 = 8/9.
+      stacked_pearson = rl_common.PearsonMetric(
+          unreduced_sum=np.array([[0.0, 1.0, 1.0], [0.0, 1.0, 1.0]]),
+          denominator=np.array([[2.0, 0.0, 0.0], [2.0, 4.0, 4.0]]),
+          min_denom=1e-12,
+      )
+
+      mock_buffer = datatypes.MetricsBuffer(
+          id=0,
+          scalar_metrics={
+              "loss": np.array([0.4, 0.8]),
+              "sampler_trainer/logp_diff_max": np.array([0.8, 28.4, 1.1, 0.9]),
+              "sampler_trainer/seq_error_masked_count": np.array(
+                  [0.0, 3.0, 1.0, 0.0]
+              ),
+              "sampler_is/weight_min": np.array([0.95, 2.0e-9, 0.88, 0.91]),
+              "custom/override_max": np.array([10.0, 2.0, 5.0]),
+              "custom/p90": np.array([1.0, 2.0, 3.0, 4.0, 5.0]),
+          },
+          weighted_metrics={
+              "kl": sft_utils.WeightedMetric(
+                  unreduced_sum=np.array([1.0, 3.0]),
+                  denominator=np.array([2.0, 6.0]),
+                  min_denom=1.0,
+              ),
+              "sampler_trainer/logp_diff_mean": sft_utils.WeightedMetric(
+                  unreduced_sum=np.array([0.5, 9.5]),
+                  denominator=np.array([10.0, 990.0]),
+                  min_denom=1.0,
+              ),
+              "sampler_trainer/probs_pearson_corr": stacked_pearson,
+              "score_centering/head_mass_q_mean": sft_utils.WeightedMetric(
+                  unreduced_sum=np.array([0.2, 0.8]),
+                  denominator=np.array([1.0, 3.0]),
+                  min_denom=1.0,
+              ),
+          },
+          aggregation_fns={
+              "custom/override_max": np.min,
+              "custom/p90": lambda xs: float(np.percentile(xs, 90)),
+          },
+          mode="train",
+      )
+      rollout_worker = _MockWorkerHandle(role="rollout")
+      rollout_worker.responses = [[
+          _create_rollout_response(
+              "req_0", "prompt_data_0", group_index=0, reward=2.0
+          ),
+          _create_rollout_response(
+              "req_1", "prompt_data_0", group_index=1, reward=1.0
+          ),
+      ]]
+      trainer_worker = _MockWorkerHandle(role="trainer")
+      trainer_worker.metrics_buffer = mock_buffer
+
+      engine = _make_engine(
+          rollout_workers=[rollout_worker],
+          trainer_workers={datatypes.Role.ACTOR: trainer_worker},
+      )
+      self.algo_config.reward_mode = "env"
+      program = self._create_program(
+          dataset=["prompt_data_0"],
+          reward_fns=[],
+          sync_weights=False,
+          rollout_temperature=1.0,
+      )
+      await program.run_async(engine, max_steps=1)
+
+      logger = program.metrics_logger
+      self.assertAlmostEqual(
+          logger.get_metric("sampler_trainer", "logp_diff_max", "train"), 28.4
+      )
+      self.assertAlmostEqual(
+          logger.get_metric(
+              "sampler_trainer", "seq_error_masked_count", "train"
+          ),
+          4.0,
+      )
+      self.assertAlmostEqual(
+          logger.get_metric("sampler_is", "weight_min", "train"),
+          2.0e-9,
+          places=12,
+      )
+      self.assertAlmostEqual(
+          logger.get_metric("actor", "custom/override_max", "train"), 2.0
+      )
+      self.assertAlmostEqual(
+          logger.get_metric("actor", "custom/p90", "train"), 4.6
+      )
+      self.assertAlmostEqual(
+          logger.get_metric("actor", "kl", "train"),
+          0.5,
+          places=6,
+      )
+      self.assertAlmostEqual(
+          logger.get_metric("sampler_trainer", "logp_diff_mean", "train"),
+          0.01,
+          places=6,
+      )
+      self.assertAlmostEqual(
+          logger.get_metric("sampler_trainer", "probs_pearson_corr", "train"),
+          16.0 / 18.0,
+          places=6,
+      )
+      self.assertAlmostEqual(
+          logger.get_metric("score_centering", "head_mass_q_mean", "train"),
+          0.25,
+          places=6,
+      )
+
+    asyncio.run(_run())
 
   def test_generate_mock_dashboard_events(self):
     async def _run():
@@ -5552,7 +6568,7 @@ class RLProgramTest(absltest.TestCase):
     ):
       self._create_program()
 
-  def test_program_passes_generation_args_to_dispatch_rollouts(self):
+  def test_program_passes_max_response_length_to_dispatch_rollouts(self):
     async def _run():
       self.batch_config.max_response_length = 512
       _set_mock_poll_batches(
@@ -5560,51 +6576,11 @@ class RLProgramTest(absltest.TestCase):
           _make_trajectory_group(prompt_id="p0", num_generations=2),
           [],
       )
-      gen_args = datatypes.GenerationArgs(
-          max_generation_steps=128,
-          temperature=0.7,
-          top_p=0.9,
-          return_logprobs=True,
-      )
-      p = self._create_program(
-          dataset=("p0",),
-          generation_args=gen_args,
-          sync_weights=False,
-      )
+      p = self._create_program(dataset=("p0",), sync_weights=False)
       await p.run_async(self.mock_engine)
       self.mock_engine.dispatch_rollouts.assert_called_once()
       args, kwargs = self.mock_engine.dispatch_rollouts.call_args
-      expected_gen_args = datatypes.GenerationArgs(
-          max_generation_steps=128,
-          temperature=0.7,
-          top_p=0.9,
-          return_logprobs=True,
-      )
-      self.assertEqual(kwargs.get("generation_args"), expected_gen_args)
-      self.assertEqual(args[0][0].get("max_response_length"), 512)
-
-    asyncio.run(_run())
-
-  def test_program_passes_algo_max_response_length_when_gen_args_none(self):
-    async def _run():
-      self.batch_config.max_response_length = 512
-      _set_mock_poll_batches(
-          self.mock_engine,
-          _make_trajectory_group(prompt_id="p0", num_generations=2),
-          [],
-      )
-      p = self._create_program(
-          dataset=("p0",),
-          generation_args=None,
-          sync_weights=False,
-      )
-      await p.run_async(self.mock_engine)
-      self.mock_engine.dispatch_rollouts.assert_called_once()
-      args, kwargs = self.mock_engine.dispatch_rollouts.call_args
-      expected_gen_args = datatypes.GenerationArgs(
-          return_logprobs=True,
-      )
-      self.assertEqual(kwargs.get("generation_args"), expected_gen_args)
+      self.assertEqual(kwargs, {"num_generations": 2, "policy_version": 0})
       self.assertEqual(args[0][0].get("max_response_length"), 512)
 
     asyncio.run(_run())
@@ -5617,7 +6593,6 @@ class RLProgramTest(absltest.TestCase):
     )
     algo_config.temperature = 0.8
 
-    gen_args = datatypes.GenerationArgs(temperature=0.8)
     with self.assertRaisesRegex(
         ValueError,
         "Do not set temperature on AlgorithmConfig",
@@ -5625,12 +6600,27 @@ class RLProgramTest(absltest.TestCase):
       rl_program.StandardRLProgram(
           dataset=("p0",),
           algo_config=algo_config,
-          generation_args=gen_args,
+          rollout_temperature=0.8,
+          rollout_returns_routed_experts=False,
       )
 
-  def test_program_temperature_missing_in_generation_args_leaves_none(
-      self,
-  ):
+  def test_program_rejects_non_positive_rollout_temperature(self):
+    for temperature in (0.0, -1.0, float("nan")):
+      with self.subTest(temperature=temperature):
+        algo_config = algorithm_config.GRPOConfig(
+            num_generations=2,
+            use_rollout_logps=False,
+            reward_mode="env",
+        )
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+          rl_program.StandardRLProgram(
+              dataset=("p0",),
+              algo_config=algo_config,
+              rollout_temperature=temperature,
+              rollout_returns_routed_experts=False,
+          )
+
+  def test_program_sets_algo_config_temperature(self):
     algo_config = algorithm_config.GRPOConfig(
         num_generations=2,
         use_rollout_logps=False,
@@ -5640,24 +6630,8 @@ class RLProgramTest(absltest.TestCase):
     program = rl_program.StandardRLProgram(
         dataset=("p0",),
         algo_config=algo_config,
-    )
-    self.assertIsNone(program.generation_args.temperature)
-    self.assertIsNone(algo_config.temperature)
-
-  def test_program_temperature_missing_in_algo_config_propagates_from_generation_args(
-      self,
-  ):
-    algo_config = algorithm_config.GRPOConfig(
-        num_generations=2,
-        use_rollout_logps=False,
-        reward_mode="env",
-    )
-
-    gen_args = datatypes.GenerationArgs(temperature=0.8)
-    program = rl_program.StandardRLProgram(
-        dataset=("p0",),
-        algo_config=algo_config,
-        generation_args=gen_args,
+        rollout_temperature=0.8,
+        rollout_returns_routed_experts=False,
     )
     self.assertIs(program.algo_config, algo_config)
     self.assertEqual(algo_config.temperature, 0.8)
@@ -5800,6 +6774,8 @@ class RLProgramTest(absltest.TestCase):
         dataset=["prompt_0"],
         max_steps=1,
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
         assembler=None,
         batch_config=batch_assembly.BatchConfig(
@@ -5820,6 +6796,8 @@ class RLProgramTest(absltest.TestCase):
         dataset=["prompt_0"],
         max_steps=1,
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
         assembler=None,
         batch_config=batch_assembly.BatchConfig(
@@ -5835,10 +6813,13 @@ class RLProgramTest(absltest.TestCase):
     self.assertEqual(program.assembler.max_response_length, 2048)
     self.assertEqual(program.assembler.pad_id, 5)
 
+    self.algo_config.temperature = None
     program_override = rl_program.StandardRLProgram(
         dataset=["prompt_0"],
         max_steps=1,
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
         assembler=None,
         batch_config=batch_assembly.BatchConfig(
@@ -5854,6 +6835,8 @@ class RLProgramTest(absltest.TestCase):
         dataset=["prompt_0"],
         max_steps=1,
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
         assembler=None,
     )
@@ -6890,6 +7873,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=["prompt_0"],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           metrics_logging_options=metrics_logger_lib.MetricsLoggerOptions(
               log_dir="/tmp/metrics_dir"
@@ -6900,10 +7885,13 @@ class RLProgramTest(absltest.TestCase):
 
       # Case 2: explicit trajectory_log_dir
       mock_logger_cls.reset_mock()
+      self.algo_config.temperature = None
       program2 = rl_program.StandardRLProgram(
           dataset=["prompt_0"],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           trajectory_log_dir="/custom/trajectories",
       )
@@ -6911,10 +7899,13 @@ class RLProgramTest(absltest.TestCase):
       self.assertIs(program2.trajectory_logger, mock_logger_inst)
 
       # Case 3: disabled when no log_dir provided
+      self.algo_config.temperature = None
       program3 = rl_program.StandardRLProgram(
           dataset=["prompt_0"],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
       )
       self.assertIsNone(program3.trajectory_logger)
@@ -6925,6 +7916,8 @@ class RLProgramTest(absltest.TestCase):
         dataset=["prompt_0"],
         max_steps=1,
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=self.batch_config,
     )
     mock_traj_logger = mock.MagicMock()
@@ -7009,6 +8002,8 @@ class RLProgramTest(absltest.TestCase):
         dataset=["prompt_0"],
         max_steps=1,
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=self.batch_config,
     )
     mock_traj_logger = mock.MagicMock()
@@ -7056,6 +8051,8 @@ class RLProgramTest(absltest.TestCase):
         dataset=["prompt_0"],
         max_steps=1,
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=self.batch_config,
     )
     mock_traj_logger = mock.MagicMock()
@@ -7099,6 +8096,8 @@ class RLProgramTest(absltest.TestCase):
         dataset=["prompt_0"],
         max_steps=1,
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=self.batch_config,
     )
     mock_traj_logger = mock.MagicMock()
@@ -7358,6 +8357,8 @@ class RLProgramTest(absltest.TestCase):
       self.algo_config.reward_mode = "env"
       program = rl_program.StandardRLProgram(
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           dataset=["prompt_0", "prompt_1", "prompt_2"],
           reward_fns=[],
@@ -7372,18 +8373,19 @@ class RLProgramTest(absltest.TestCase):
 
       async def _mock_dispatch(prompts, **kwargs):
         del kwargs
-        prompt_id = prompts[0]["prompt_id"]
-        ver = 0 if prompt_id in ("prompt_0", "prompt_1") else 5
-        for g_idx in range(2):
-          resp = _create_rollout_response(
-              f"{prompt_id}_{g_idx}",
-              prompt_id,
-              group_index=g_idx,
-              policy_version=ver,
-          )
-          pending_responses.append(
-              distributed_rl_engine._response_to_trajectory_item(resp)
-          )
+        for prompt_item in prompts:
+          prompt_id = prompt_item["prompt_id"]
+          ver = 0 if prompt_id in ("prompt_0", "prompt_1") else 5
+          for g_idx in range(2):
+            resp = _create_rollout_response(
+                f"{prompt_id}_{g_idx}",
+                prompt_id,
+                group_index=g_idx,
+                policy_version=ver,
+            )
+            pending_responses.append(
+                distributed_rl_engine._response_to_trajectory_item(resp)
+            )
 
       async def _mock_poll():
         if pending_responses:
@@ -7423,7 +8425,6 @@ class RLProgramTest(absltest.TestCase):
   def test_relay_batch_config_requires_explicit_prompt_and_response_lengths(
       self,
   ):
-    gen_args = datatypes.GenerationArgs(return_routed_experts=True)
     relay_algo = algorithm_config.GRPOConfig(
         num_generations=2,
         beta=0.0,
@@ -7440,8 +8441,10 @@ class RLProgramTest(absltest.TestCase):
               max_prompt_length=None,
               max_response_length=8,
           ),
-          generation_args=gen_args,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=True,
       )
+    relay_algo.temperature = None
     with self.assertRaisesRegex(
         ValueError, "BatchConfig.max_response_length must be positive"
     ):
@@ -7453,7 +8456,8 @@ class RLProgramTest(absltest.TestCase):
               max_prompt_length=8,
               max_response_length=None,
           ),
-          generation_args=gen_args,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=True,
       )
 
   def test_relay_two_phase_pipeline_plumbs_spec_fetch_release_and_sync_bound(
@@ -7536,7 +8540,7 @@ class RLProgramTest(absltest.TestCase):
           reward_fns=[
               lambda prompts, completions, **_: [1.0, -1.0][: len(prompts)]
           ],
-          generation_args=datatypes.GenerationArgs(return_routed_experts=True),
+          rollout_returns_routed_experts=True,
           max_staleness=2,
           max_version_span=1,
       )
@@ -7570,6 +8574,7 @@ class RLProgramTest(absltest.TestCase):
         self.mock_engine.sync_weights.assert_awaited_once_with(
             role=datatypes.Role.ACTOR,
             min_retained_policy_version=-6,
+            source_prepared=mock.ANY,
         )
         self.mock_engine.clear_all_staged_routed_experts.assert_awaited_once()
         self.assertAlmostEqual(
@@ -7641,7 +8646,8 @@ class RLProgramTest(absltest.TestCase):
           dataset=["p0"],
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           batch_config=batch_cfg,
-          generation_args=datatypes.GenerationArgs(return_routed_experts=True),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=True,
           max_staleness=0,
       )
       try:
@@ -7706,6 +8712,7 @@ class RLProgramTest(absltest.TestCase):
 
       # 2. Late group dropped in `BatchOrderedGroupQueue` (`PROMPT_ARRIVAL`).
       self.mock_engine.release_routed_experts.reset_mock()
+      self.algo_config.temperature = None
       ordered_prog = rl_program.StandardRLProgram(
           algo_config=self.algo_config,
           dataset=["p0"],
@@ -7713,7 +8720,8 @@ class RLProgramTest(absltest.TestCase):
               lambda prompts, completions, **_: [1.0, -1.0][: len(prompts)]
           ],
           batch_config=batch_cfg,
-          generation_args=datatypes.GenerationArgs(return_routed_experts=True),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=True,
           group_order=rl_program.GroupOrder.PROMPT_ARRIVAL,
       )
       try:
@@ -7753,6 +8761,7 @@ class RLProgramTest(absltest.TestCase):
       # 3. `critique_stage` releases `scored_group` refs when `scored_q.put`
       # raises (e.g. closed `scored_q`).
       self.mock_engine.release_routed_experts.reset_mock()
+      self.algo_config.temperature = None
       put_fail_prog = rl_program.StandardRLProgram(
           algo_config=self.algo_config,
           dataset=["p0"],
@@ -7760,7 +8769,8 @@ class RLProgramTest(absltest.TestCase):
               lambda prompts, completions, **_: [1.0, -1.0][: len(prompts)]
           ],
           batch_config=batch_cfg,
-          generation_args=datatypes.GenerationArgs(return_routed_experts=True),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=True,
       )
       try:
         assert put_fail_prog._relay is not None
@@ -7859,7 +8869,7 @@ class RLProgramTest(absltest.TestCase):
           reward_fns=[
               lambda prompts, completions, **_: [1.0, -1.0][: len(prompts)]
           ],
-          generation_args=datatypes.GenerationArgs(return_routed_experts=True),
+          rollout_returns_routed_experts=True,
       )
       try:
         with self.assertRaisesRegex(RuntimeError, "release RPC boom"):
@@ -7884,7 +8894,7 @@ class RLProgramTest(absltest.TestCase):
           reward_fns=[
               lambda prompts, completions, **_: [1.0, -1.0][: len(prompts)]
           ],
-          generation_args=datatypes.GenerationArgs(return_routed_experts=True),
+          rollout_returns_routed_experts=True,
       )
       try:
         with self.assertRaisesRegex(ValueError, "primary train boom"):
@@ -8147,7 +9157,8 @@ class RLProgramTest(absltest.TestCase):
           reward_fns=[
               lambda prompts, completions, **_: [1.0, -1.0][: len(prompts)]
           ],
-          generation_args=datatypes.GenerationArgs(return_routed_experts=True),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=True,
           use_routed_experts_relay=False,
       )
       self.assertIsNone(program._relay)
@@ -8193,10 +9204,12 @@ class RLProgramTest(absltest.TestCase):
         algo_config=auto_algo,
         batch_config=batch_cfg,
         reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
-        generation_args=datatypes.GenerationArgs(return_routed_experts=True),
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=True,
     )
     self.assertIsNone(fallback_prog._relay)
 
+    auto_algo.temperature = None
     with self.assertRaisesRegex(
         ValueError, "requires a positive routed_experts_num_experts"
     ):
@@ -8204,7 +9217,8 @@ class RLProgramTest(absltest.TestCase):
           algo_config=auto_algo,
           batch_config=batch_cfg,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
-          generation_args=datatypes.GenerationArgs(return_routed_experts=True),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=True,
           use_routed_experts_relay=True,
       )
 
@@ -8308,7 +9322,7 @@ class RLProgramTest(absltest.TestCase):
           reward_fns=[
               lambda prompts, completions, **_: [2.0, -2.0][: len(prompts)]
           ],
-          generation_args=datatypes.GenerationArgs(return_routed_experts=True),
+          rollout_returns_routed_experts=True,
       )
       try:
         await program.run_async(self.mock_engine)
@@ -8497,6 +9511,8 @@ class GenerationMetricsLoggingTest(absltest.TestCase):
         dataset=["prompt_0"],
         max_steps=1,
         algo_config=algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=batch_config,
         reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
     )
@@ -8554,6 +9570,8 @@ class EfficiencyMetricsLoggingTest(absltest.TestCase):
         dataset=["prompt_0"],
         max_steps=1,
         algo_config=algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=batch_config,
         reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
     )
@@ -8629,6 +9647,8 @@ class StandardRLProgramTrajectoryStoreTest(absltest.TestCase):
     return rl_program.StandardRLProgram(
         dataset=["prompt_0"],
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=self.batch_config,
         reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
         assembler=self.assembler,
@@ -8690,6 +9710,8 @@ class StandardRLProgramAsyncDatasetTest(absltest.TestCase):
           max_steps=2,
           batch_size=2,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
       )
@@ -8703,15 +9725,9 @@ class StandardRLProgramAsyncDatasetTest(absltest.TestCase):
 
       await program.rollout_dispatch_stage()
 
-      self.assertEqual(mock_engine.dispatch_rollouts.call_count, 2)
-      dispatched_ids = [
-          call.args[0][0]["prompt_id"]
-          for call in mock_engine.dispatch_rollouts.call_args_list
-      ]
-      dispatched_prompts = [
-          call.args[0][0]["prompt"]
-          for call in mock_engine.dispatch_rollouts.call_args_list
-      ]
+      all_dispatched = _dispatched_prompts(mock_engine)
+      dispatched_ids = [item["prompt_id"] for item in all_dispatched]
+      dispatched_prompts = [item["prompt"] for item in all_dispatched]
       self.assertEqual(dispatched_ids, ["prompt_2", "prompt_3"])
       self.assertEqual(dispatched_prompts, ["prompt_2", "prompt_3"])
       program.close()
@@ -8766,6 +9782,8 @@ class StandardRLProgramRoutedExpertsCleanupTest(absltest.TestCase):
           dataset=[],
           max_steps=1,
           algo_config=algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=batch_config,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=assembler,
@@ -8950,6 +9968,8 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
   ):
     default_prog = rl_program.StandardRLProgram(
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=self.batch_config,
         dataset=["p0", "p1"],
     )
@@ -8963,8 +9983,11 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
     )
     default_prog.close()
 
+    self.algo_config.temperature = None
     ordered_prog = rl_program.StandardRLProgram(
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=self.batch_config,
         dataset=["p0", "p1"],
         batch_size=4,
@@ -8989,6 +10012,8 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
     async def _run():
       program = rl_program.StandardRLProgram(
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           dataset=["p0", "p1", "p2", "p3"],
           batch_size=2,
@@ -9027,10 +10052,74 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_train_stage_attributes_monotonic_prep_lag_and_logs_data_wait(
+      self,
+  ):
+    async def _run():
+      program = rl_program.StandardRLProgram(
+          algo_config=self.algo_config,
+          batch_config=self.batch_config,
+          dataset=["p0", "p1"],
+          batch_size=2,
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+      )
+      program.engine = self.mock_engine
+      # Two groups ready at monotonic t=12.0 and t=10.0: the micro-batch
+      # waited on the later group (12.0). At dispatch time (12.25), local
+      # prep_lag is 0.25s; out of 0.6s trainer idle wait, 0.25s is data_plane
+      # and 0.35s is rollout.
+      for prompt_id, ready_mono, critique_s in (
+          ("p0", 12.0, 0.07),
+          ("p1", 10.0, 0.13),
+      ):
+        await program.scored_q.put(
+            dataclasses.replace(
+                self._make_scored_item(prompt_id, batch_idx=0),
+                rollout_ready_mono=ready_mono,
+                critique_time_s=critique_s,
+            )
+        )
+      await program.scored_q.close()
+
+      async def _train_step(batch, **_):
+        del batch
+        return {
+            "metrics": datatypes.MetricsBuffer(
+                id=1, microbatch_data_waits=(0.6,)
+            )
+        }
+
+      self.mock_engine.train_step.side_effect = _train_step
+
+      with mock.patch.object(
+          rl_program.time, "monotonic", return_value=12.25
+      ):
+        await program.train_stage()
+
+      logged = {
+          name: program.metrics_logger.get_metric("perf", name, "train")
+          for name in (
+              "trainer_data_wait_time",
+              "trainer_data_wait_data_plane",
+              "trainer_data_wait_rollout",
+              "critique_time",
+          )
+      }
+      self.assertAlmostEqual(logged["trainer_data_wait_time"], 0.6)
+      self.assertAlmostEqual(logged["trainer_data_wait_data_plane"], 0.25)
+      self.assertAlmostEqual(logged["trainer_data_wait_rollout"], 0.35)
+      self.assertAlmostEqual(logged["critique_time"], 0.20)
+      program.close()
+
+    asyncio.run(_run())
+
   def test_short_batch_flushes_and_commits_without_waiting_for_next_batch(self):
     async def _run():
       program = rl_program.StandardRLProgram(
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           dataset=["p0"],
           batch_size=2,
@@ -9059,6 +10148,8 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
   def test_skip_updates_next_batch_on_ordered_queue(self):
     program = rl_program.StandardRLProgram(
         algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
         batch_config=self.batch_config,
         dataset=["p0", "p1", "p2"],
         batch_size=2,
@@ -9088,6 +10179,8 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
       dataset = [{"prompt": f"p{i}", "prompt_id": f"p{i}"} for i in range(6)]
       program = rl_program.StandardRLProgram(
           algo_config=grpo_cfg,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=batch_cfg,
           dataset=dataset,
           batch_size=2,
@@ -9113,47 +10206,49 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
 
       async def _dispatch_rollouts(prompts, **kwargs):
         num_generations = kwargs["num_generations"]
-        prompt_dict = prompts[0]
-        pid = prompt_dict["prompt_id"]
-        meta = dict(prompt_dict["metadata"])
-        v = program.policy_version
-        dispatched_versions[pid] = v
-        items = [
-            datatypes.TrajectoryItem(
-                prompt_id=pid,
-                group_index=g,
-                start_step=program.step,
-                prompt_tokens=np.array([1, 2], dtype=np.int32),
-                completion_tokens=np.array([3, 4], dtype=np.int32),
-                action_mask=np.array([1, 1], dtype=np.int32),
-                traj={
-                    "policy_versions": [v],
-                    "status": datatypes.TrajectoryStatus.SUCCEEDED,
-                    "trajectory_reward": 0.0,
-                    "prompt_tokens": [1, 2],
-                    "conversation_tokens": [3, 4],
-                    "conversation_masks": [1, 1],
-                    "conversation_text": [
-                        {"role": "user", "content": pid},
-                        {"role": "assistant", "content": f"{pid}_{g}"},
-                    ],
-                },
-                metadata=meta,
-            )
-            for g in range(num_generations)
-        ]
-        if meta["batch_idx"] == 0:
-          batch0_delayed.extend(items)
-        else:
-          for it in items:
-            await completed_items.put(it)
-          if pid == "p3":
-            for it in batch0_delayed:
+        req_ids: list[str] = []
+        for prompt_dict in prompts:
+          pid = prompt_dict["prompt_id"]
+          meta = dict(prompt_dict["metadata"])
+          v = program.policy_version
+          dispatched_versions[pid] = v
+          items = [
+              datatypes.TrajectoryItem(
+                  prompt_id=pid,
+                  group_index=g,
+                  start_step=program.step,
+                  prompt_tokens=np.array([1, 2], dtype=np.int32),
+                  completion_tokens=np.array([3, 4], dtype=np.int32),
+                  action_mask=np.array([1, 1], dtype=np.int32),
+                  traj={
+                      "policy_versions": [v],
+                      "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                      "trajectory_reward": 0.0,
+                      "prompt_tokens": [1, 2],
+                      "conversation_tokens": [3, 4],
+                      "conversation_masks": [1, 1],
+                      "conversation_text": [
+                          {"role": "user", "content": pid},
+                          {"role": "assistant", "content": f"{pid}_{g}"},
+                      ],
+                  },
+                  metadata=meta,
+              )
+              for g in range(num_generations)
+          ]
+          if meta["batch_idx"] == 0:
+            batch0_delayed.extend(items)
+          else:
+            for it in items:
               await completed_items.put(it)
-            batch0_delayed.clear()
-          if pid == "p5":
-            await completed_items.put(None)
-        return [f"req_{pid}_{g}" for g in range(num_generations)]
+            if pid == "p3":
+              for it in batch0_delayed:
+                await completed_items.put(it)
+              batch0_delayed.clear()
+            if pid == "p5":
+              await completed_items.put(None)
+          req_ids.extend(f"req_{pid}_{g}" for g in range(num_generations))
+        return req_ids
 
       async def _poll_rollouts(timeout_s=0.1):
         del timeout_s
@@ -9239,6 +10334,8 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
       dataset = [f"p{i}" for i in range(6)]
       program = rl_program.StandardRLProgram(
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           dataset=dataset,
           batch_size=2,
@@ -9262,8 +10359,8 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
       # batch 2 (p4, p5).
       await program.rollout_dispatch_stage()
       dispatched_coords = [
-          call.args[0][0]["metadata"]
-          for call in self.mock_engine.dispatch_rollouts.call_args_list
+          prompt_item["metadata"]
+          for prompt_item in _dispatched_prompts(self.mock_engine)
       ]
       self.assertEqual(
           [c["prompt_idx"] for c in dispatched_coords],
@@ -9317,32 +10414,34 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
       self.mock_engine.restored_checkpoint_metadata = None
 
       async def _run1_dispatch(prompts, **kwargs):
-        p = prompts[0]
-        pid = p["prompt_id"]
-        pv = -3 if pid == "prompt_1" else kwargs.get("policy_version", 0)
-        batch = [
-            distributed_rl_engine._response_to_trajectory_item(
-                _create_rollout_response(
-                    f"req_{pid}_{g_idx}",
-                    pid,
-                    group_index=g_idx,
-                    policy_version=pv,
-                    reward=1.0,
-                )
-            )
-            for g_idx in range(4)
-        ]
+        req_ids: list[str] = []
+        for p in prompts:
+          pid = p["prompt_id"]
+          pv = -3 if pid == "prompt_1" else kwargs.get("policy_version", 0)
+          batch = [
+              distributed_rl_engine._response_to_trajectory_item(
+                  _create_rollout_response(
+                      f"req_{pid}_{g_idx}",
+                      pid,
+                      group_index=g_idx,
+                      policy_version=pv,
+                      reward=1.0,
+                  )
+              )
+              for g_idx in range(4)
+          ]
 
-        if pid in ("prompt_0", "prompt_1", "prompt_3"):
-          await run1_poll_queue.put(batch)
-        else:
+          if pid in ("prompt_0", "prompt_1", "prompt_3"):
+            await run1_poll_queue.put(batch)
+          else:
 
-          async def _delayed(b):
-            await asyncio.sleep(10.0)
-            await run1_poll_queue.put(b)
+            async def _delayed(b):
+              await asyncio.sleep(10.0)
+              await run1_poll_queue.put(b)
 
-          run1_bg_tasks.append(asyncio.create_task(_delayed(batch)))
-        return [f"req_{pid}_{g}" for g in range(4)]
+            run1_bg_tasks.append(asyncio.create_task(_delayed(batch)))
+          req_ids.extend(f"req_{pid}_{g}" for g in range(4))
+        return req_ids
 
       async def _run1_poll(timeout_s=0.1):
         del timeout_s
@@ -9360,6 +10459,8 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
           dataset=[f"q_{i}" for i in range(6)],
           max_steps=1,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           batch_size=2,
           max_staleness=2,
@@ -9410,31 +10511,35 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
       delays_run2 = {"prompt_2": 0.04, "prompt_4": 0.01, "prompt_5": 0.08}
 
       async def _run2_dispatch(prompts, **kwargs):
-        p = prompts[0]
-        pid = p["prompt_id"]
-        run2_dispatched.append(pid)
-        pv = kwargs.get("policy_version", 0)
-        batch = [
-            distributed_rl_engine._response_to_trajectory_item(
-                _create_rollout_response(
-                    f"req_{pid}_{g_idx}",
-                    pid,
-                    group_index=g_idx,
-                    policy_version=pv,
-                    reward=1.0,
-                )
-            )
-            for g_idx in range(4)
-        ]
+        req_ids: list[str] = []
+        for p in prompts:
+          pid = p["prompt_id"]
+          run2_dispatched.append(pid)
+          pv = kwargs.get("policy_version", 0)
+          batch = [
+              distributed_rl_engine._response_to_trajectory_item(
+                  _create_rollout_response(
+                      f"req_{pid}_{g_idx}",
+                      pid,
+                      group_index=g_idx,
+                      policy_version=pv,
+                      reward=1.0,
+                  )
+              )
+              for g_idx in range(4)
+          ]
 
-        async def _delayed_put(b, d):
-          await asyncio.sleep(d)
-          await run2_poll_queue.put(b)
+          async def _delayed_put(b, d):
+            await asyncio.sleep(d)
+            await run2_poll_queue.put(b)
 
-        run2_bg_tasks.append(
-            asyncio.create_task(_delayed_put(batch, delays_run2.get(pid, 0.01)))
-        )
-        return [f"req_{pid}_{g}" for g in range(4)]
+          run2_bg_tasks.append(
+              asyncio.create_task(
+                  _delayed_put(batch, delays_run2.get(pid, 0.01))
+              )
+          )
+          req_ids.extend(f"req_{pid}_{g}" for g in range(4))
+        return req_ids
 
       async def _run2_poll(timeout_s=0.1):
         del timeout_s
@@ -9448,10 +10553,13 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
       )
       self.mock_engine.poll_rollouts = mock.AsyncMock(side_effect=_run2_poll)
 
+      self.algo_config.temperature = None
       program2 = rl_program.StandardRLProgram(
           dataset=[f"q_{i}" for i in range(6)],
           max_steps=2,
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           batch_size=2,
           max_staleness=2,
@@ -9530,7 +10638,8 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
           batch_config=self.batch_config,
           batch_size=1,
           max_staleness=1,
-          generation_args=datatypes.GenerationArgs(temperature=1.0),
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
           reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
           assembler=batch_assembly.PaddedBatchAssembler(
               batch_size=1,
@@ -9609,8 +10718,11 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
           (rl_program.GroupOrder.PROMPT_ARRIVAL, ["p0", "p1"]),
       ):
         self.algo_config.reward_mode = "env"
+        self.algo_config.temperature = None
         program = rl_program.StandardRLProgram(
             algo_config=self.algo_config,
+            rollout_temperature=0.9,
+            rollout_returns_routed_experts=False,
             batch_config=self.batch_config,
             dataset=["p0", "p1", "p2"],
             batch_size=2,
@@ -9689,6 +10801,8 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "max_version_span"):
       rl_program.StandardRLProgram(
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           dataset=["p0"],
           reward_fns=[],
@@ -9697,8 +10811,11 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
     with self.assertRaisesRegex(
         ValueError, "max_version_span is only supported"
     ):
+      self.algo_config.temperature = None
       rl_program.StandardRLProgram(
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           dataset=["p0"],
           reward_fns=[],
@@ -9720,8 +10837,11 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
           dummy_payload,
           dummy_payload,
       ]
+      self.algo_config.temperature = None
       program = rl_program.StandardRLProgram(
           algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
           batch_config=self.batch_config,
           dataset=["p0", "p1", "p2"],
           reward_fns=[],
@@ -9863,6 +10983,220 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
         )
         self.assertAlmostEqual(
             logger.get_metric("rollout", "version_span_mean", "train"), 1.5
+        )
+      finally:
+        program.close()
+
+    asyncio.run(_run())
+
+  def test_rollout_dispatch_stage_coalesces_large_batch_into_64_prompt_waves(
+      self,
+  ):
+    async def _run():
+      dataset = [f"q_{i}" for i in range(150)]
+      program = rl_program.StandardRLProgram(
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          dataset=dataset,
+          max_steps=1,
+          batch_size=150,
+          algo_config=self.algo_config,
+          batch_config=self.batch_config,
+          reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
+          max_staleness=0,
+      )
+      program.engine = self.mock_engine
+      try:
+        with self.assertLogs(level="INFO") as logs:
+          await program.rollout_dispatch_stage()
+        wave_sizes = [
+            len(call.args[0])
+            for call in self.mock_engine.dispatch_rollouts.call_args_list
+        ]
+        self.assertEqual(wave_sizes, [64, 64, 22])
+        # Each prompt keeps its `[pipeline] DISPATCH` line with the fields log
+        # parsers read, logged with its wave; the wave line has another prefix.
+        pipeline_logs = [
+            log.split("[pipeline] ", 1)[1]
+            for log in logs.output
+            if "[pipeline] " in log
+        ]
+        self.assertEqual(
+            pipeline_logs[:2],
+            [
+                (
+                    "DISPATCH prompt_id=prompt_0 prompt_idx=0 batch_idx=0"
+                    " intra_batch_idx=0 policy_version=0 next_batch=0"
+                ),
+                (
+                    "DISPATCH prompt_id=prompt_1 prompt_idx=1 batch_idx=0"
+                    " intra_batch_idx=1 policy_version=0 next_batch=0"
+                ),
+            ],
+        )
+        self.assertEqual(
+            [
+                i
+                for i, log in enumerate(pipeline_logs)
+                if not log.startswith("DISPATCH prompt_id=")
+            ],
+            [64, 129, 152],
+        )
+        self.assertEqual(
+            pipeline_logs[64],
+            "WAVE_DISPATCH count=64 policy_version=0 next_batch=0",
+        )
+        dispatched_ids = [
+            prompt_item["prompt_id"]
+            for prompt_item in _dispatched_prompts(self.mock_engine)
+        ]
+        self.assertEqual(dispatched_ids, [f"prompt_{i}" for i in range(150)])
+      finally:
+        program.close()
+
+    asyncio.run(_run())
+
+  def test_rollout_dispatch_stage_flushes_immediately_on_filtered_slot_refill(
+      self,
+  ):
+    async def _run():
+      wave_q: asyncio.Queue[list[str]] = asyncio.Queue()
+
+      async def _mock_dispatch(prompts, **kwargs):
+        del kwargs
+        await wave_q.put([p["prompt_id"] for p in prompts])
+        return ["req"] * len(prompts)
+
+      self.mock_engine.dispatch_rollouts.side_effect = _mock_dispatch
+      program = rl_program.StandardRLProgram(
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          dataset=[f"q_{i}" for i in range(8)],
+          max_steps=2,
+          batch_size=4,
+          algo_config=self.algo_config,
+          batch_config=self.batch_config,
+          reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
+          max_staleness=0,
+      )
+      program.engine = self.mock_engine
+      dispatch_task = asyncio.create_task(program.rollout_dispatch_stage())
+      try:
+        first_wave = await asyncio.wait_for(wave_q.get(), timeout=1.0)
+        self.assertEqual(
+            first_wave,
+            ["prompt_0", "prompt_1", "prompt_2", "prompt_3"],
+        )
+
+        # Filtering 1 group frees exactly 1 slot; prompt_4 must flush
+        # immediately once admitted because `can_admit` returns False again.
+        program.dispatch_window.on_group_filtered([
+            datatypes.TrajectoryItem(
+                group_index=0,
+                prompt_id="prompt_0",
+                start_step=0,
+                traj=_scored_traj(),
+            )
+        ])
+        second_wave = await asyncio.wait_for(wave_q.get(), timeout=1.0)
+        self.assertEqual(second_wave, ["prompt_4"])
+      finally:
+        dispatch_task.cancel()
+        await asyncio.gather(dispatch_task, return_exceptions=True)
+        program.close()
+
+    asyncio.run(_run())
+
+  def test_rollout_dispatch_stage_flushes_when_window_fills_between_reads(
+      self,
+  ):
+    async def _run():
+      wave_q: asyncio.Queue[list[str]] = asyncio.Queue()
+
+      async def _mock_dispatch(prompts, **kwargs):
+        del kwargs
+        await wave_q.put([p["prompt_id"] for p in prompts])
+        return ["req"] * len(prompts)
+
+      self.mock_engine.dispatch_rollouts.side_effect = _mock_dispatch
+      program = rl_program.StandardRLProgram(
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          dataset=[f"q_{i}" for i in range(4)],
+          max_steps=1,
+          batch_size=4,
+          algo_config=self.algo_config,
+          batch_config=self.batch_config,
+          reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
+          max_staleness=0,
+      )
+      program.engine = self.mock_engine
+
+      async def _fill_window_before_third_prompt(dataset, **kwargs):
+        del kwargs
+        yield 0, dataset[0]
+        yield 1, dataset[1]
+        # An in-flight weight sync holds back one batch, which fills the window
+        # while two admitted prompts are still pending.
+        program._inflight_sync = mock.create_autospec(
+            asyncio.Task, instance=True
+        )
+        self.assertFalse(program.dispatch_window.can_admit)
+        yield 2, dataset[2]
+
+      with mock.patch.object(
+          rl_program.dataset_utils,
+          "iter_dataset_async",
+          _fill_window_before_third_prompt,
+      ):
+        dispatch_task = asyncio.create_task(program.rollout_dispatch_stage())
+        try:
+          # The third prompt parks in `admit()`; the first two are sent first.
+          wave = await asyncio.wait_for(wave_q.get(), timeout=1.0)
+          self.assertEqual(wave, ["prompt_0", "prompt_1"])
+          self.assertFalse(dispatch_task.done())
+        finally:
+          dispatch_task.cancel()
+          await asyncio.gather(dispatch_task, return_exceptions=True)
+          program._inflight_sync = None
+          program.close()
+
+    asyncio.run(_run())
+
+  def test_rollout_dispatch_stage_flushes_at_batch_boundaries_and_eof(self):
+    async def _run():
+      dispatched_waves: list[list[str]] = []
+
+      async def _mock_dispatch(prompts, **kwargs):
+        del kwargs
+        dispatched_waves.append([p["prompt_id"] for p in prompts])
+        return ["req"] * len(prompts)
+
+      self.mock_engine.dispatch_rollouts.side_effect = _mock_dispatch
+      program = rl_program.StandardRLProgram(
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          dataset=[f"q_{i}" for i in range(10)],
+          max_steps=3,
+          batch_size=4,
+          algo_config=self.algo_config,
+          batch_config=self.batch_config,
+          reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
+          max_staleness=2,
+      )
+      program.engine = self.mock_engine
+      program.dispatch_window.restore_checkpoint_metadata(
+          {"committed_prompt_ids": ["prompt_3"], "skipped_prompt_ids": []}
+      )
+      try:
+        await program.rollout_dispatch_stage()
+        self.assertEqual(
+            dispatched_waves,
+            [
+                ["prompt_0", "prompt_1", "prompt_2"],
+                ["prompt_4", "prompt_5", "prompt_6", "prompt_7"],
+                ["prompt_8", "prompt_9"],
+            ],
         )
       finally:
         program.close()

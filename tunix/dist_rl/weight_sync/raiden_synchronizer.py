@@ -169,9 +169,12 @@ _filter_bindable = weight_utils.filter_bindable
 def _resolve_device_host_keys(devices: Sequence[Any]) -> List[Any]:
   """Returns per-device host grouping keys with consistent precedence.
 
-  Prefers `task_id` over `mesh.device_host_key` whenever `task_id`
-  distinguishes more hosts (for example, single-controller Pathways devices
-  that expose `task_id` with `process_index == 0` and no `logical_task=` repr).
+  Chooses whichever of `mesh.device_host_key`, `task_id`, or
+  `(slice_index, logical_task_id)` distinguishes the most physical hosts.
+  Single-controller Pathways IFRT TPU devices expose `logical_task_id` as a
+  structured device attribute while reporting `process_index == 0`, so
+  checking it directly avoids relying solely on `mesh.device_host_key`'s
+  `repr()` parsing (which is gated on `_is_pathways_backend_used()`).
 
   Args:
     devices: Sequence of JAX device objects to group by physical host.
@@ -180,12 +183,18 @@ def _resolve_device_host_keys(devices: Sequence[Any]) -> List[Any]:
     A list of host grouping keys aligned with `devices`.
   """
   host_keys = [mesh.device_host_key(d) for d in devices]
-  task_keys = [getattr(d, "task_id", None) for d in devices]
-  distinct_hosts = {k for k in host_keys if k is not None}
-  distinct_tasks = {k for k in task_keys if k is not None}
-  if len(distinct_tasks) > len(distinct_hosts):
-    return task_keys
-  return host_keys
+  task_keys = [mesh.device_attr(d, "task_id") for d in devices]
+  logical_task_keys = []
+  for d in devices:
+    tid = mesh.device_attr(d, "logical_task_id")
+    if isinstance(tid, int) and not isinstance(tid, bool):
+      logical_task_keys.append((mesh.device_slice_id(d), tid))
+    else:
+      logical_task_keys.append(None)
+  return max(
+      (host_keys, task_keys, logical_task_keys),
+      key=lambda ks: len({k for k in ks if k is not None}),
+  )
 
 
 def _devices_per_host(devices: List[Any]) -> int:
@@ -420,6 +429,8 @@ class RaidenSynchronizer:
   metadata carries no shard addresses, so the handler refuses registration.
   """
 
+  stages_native_weights: bool = False
+
   def __init__(
       self,
       job_name: str,
@@ -427,9 +438,16 @@ class RaidenSynchronizer:
       *,
       worker_index: int = 0,
       auto_h2d: bool = False,
+      is_destination: Optional[bool] = None,
       parallelism: int = 4,
       bind_ip: Optional[str] = None,
   ):
+    if not isinstance(auto_h2d, bool):
+      raise TypeError(f"auto_h2d must be a bool, got {auto_h2d!r}")
+    if is_destination is not None and not isinstance(is_destination, bool):
+      raise TypeError(
+          f"is_destination must be a bool or None, got {is_destination!r}"
+      )
     is_proxy = _use_ffi_transport()
     self.job_name = job_name
     self.worker_index = worker_index
@@ -437,6 +455,12 @@ class RaidenSynchronizer:
     self.arrays: List[Any] = []
     self.ip = bind_ip or local_ip()
     self._auto_h2d = auto_h2d
+    # FFI (Pathways/proxy) initializes destination listeners at bind() and
+    # source listeners at d2h(). Keep destination role separate from `auto_h2d`
+    # so deferred-H2D destinations (`auto_h2d=False`) still initialize at bind.
+    self._is_destination = (
+        auto_h2d if is_destination is None else is_destination
+    )
     self._is_proxy = is_proxy
     self._parallelism = parallelism
     self._sync: Any = None
@@ -606,7 +630,7 @@ class RaidenSynchronizer:
       self._ips = []
       self._control_addr = ""
       self._ffi_devices = None
-      if self._auto_h2d:
+      if self._is_destination:
         self._init_ffi_transport(is_d2h=False)
         logging.info(
             "%s FFI destination transport ready: shards=%s control=%s",
@@ -712,16 +736,48 @@ class RaidenSynchronizer:
     # (`bool(self.arrays)`) already blocks `d2h()`/`h2d()` until `bind()` runs.
     return count
 
-  def h2d(self, sync_request: Any = None) -> None:
+  def h2d(
+      self,
+      sync_request: Any = None,
+      *,
+      uuid: Optional[int] = None,
+  ) -> None:
+    """Copies staged host weights to device memory and blocks until ready.
+
+    Args:
+      sync_request: Accepted for compatibility with legacy callers and ignored.
+      uuid: Optional positive Raiden transfer generation. Required for deferred
+        H2D destinations (`is_destination=True, auto_h2d=False`) on the TCP
+        transport so host staging completes for this exact round before `h2d()`
+        reads host buffers.
+
+    Raises:
+      RuntimeError: If `bind()` has not been called.
+      ValueError: If `uuid` is invalid or missing on a deferred-H2D destination.
+    """
     del sync_request
     if not self.bound:
       raise RuntimeError(f"{self.job_name}: bind() must run before h2d()")
+    if uuid is not None and (
+        isinstance(uuid, bool) or not isinstance(uuid, int) or uuid <= 0
+    ):
+      raise ValueError(
+          f"{self.job_name}: transfer uuid must be a positive int, got {uuid!r}"
+      )
     if self._is_proxy:
       self._ffi_h2d()
       return
-    if self._sync is not None:
-      self._sync.h2d()
-      jax.block_until_ready(self.arrays)
+    if self._is_destination and not self._auto_h2d and uuid is None:
+      raise ValueError(
+          f"{self.job_name}: h2d() with auto_h2d=False requires a positive"
+          " transfer uuid"
+      )
+    if self._sync is None:
+      return
+    if uuid is not None:
+      self._sync.wait_for_transfer_completion(uuid)
+    self._sync.h2d()
+    jax.block_until_ready(self.arrays)
 
   # Deliberately not routed through `weight_utils.apply_to_runner`: that helper
   # mutates `nnx.Variable`s and flat dicts in place and rejects dtype
@@ -856,30 +912,17 @@ class RaidenSynchronizer:
   def checksums(self, sample: int = 3) -> dict[str, float | int]:
     """Per-tensor float32 abs-sums for cross-process verification.
 
-    Reduces one tensor at a time and syncs each result to the host, so at most
-    one tensor's float32 temporaries are live on device at once.
-
     Args:
-      sample: How many leading tensors (bind order) to report individually.
+      sample: How many leading tensors (canonical param_key order) to report
+        individually.
 
     Returns:
       The sampled per-tensor sums plus `__grand_total__`, `__tensor_count__`,
       and `__element_count__` over every bound tensor.
     """
-
-    def total(arr):
-      return float(jnp.sum(jnp.abs(arr).astype(jnp.float32)))
-
-    head: dict[str, float | int] = {
-        name: total(arr)
-        for name, arr in list(zip(self.names, self.arrays))[:sample]
-    }
-    head["__grand_total__"] = float(sum(total(a) for a in self.arrays))
-    # Registration pairs tensors by position, so the totals only compare when
-    # both sides bound the same set. Check these before trusting a mismatch.
-    head["__tensor_count__"] = len(self.arrays)
-    head["__element_count__"] = int(sum(a.size for a in self.arrays))
-    return head
+    return weight_utils.compute_checksums(
+        self.names, self.arrays, sample=sample
+    )
 
   def _shard_addresses(self) -> Tuple[str, ...]:
     """Data-plane address of each local shard.
@@ -927,7 +970,11 @@ class RaidenSynchronizer:
     # canonicalising here is what makes the manifests line up.
     variables = tuple(
         _tensor_metadata(
-            _param_key(name), arr, idx, devices=self._ffi_devices
+            _param_key(name),
+            arr,
+            idx,
+            devices=self._ffi_devices,
+            use_ffi=self._is_proxy,
         )
         for idx, (name, arr) in enumerate(zip(self.names, self.arrays))
     )
@@ -957,6 +1004,7 @@ class RaidenSynchronizer:
         mesh_axes=mesh_axes or None,
         transport_mode="ffi" if self._is_proxy else "tcp",
         use_ffi=self._is_proxy,
+        auto_h2d=False if self._is_proxy else self._auto_h2d,
     )
 
 
@@ -983,7 +1031,15 @@ def patch_raiden_worker_sync() -> None:
       if orig_apply is not None:
         orig_apply(self, runner)
 
+    def _patched_checksums(self, sample: int = 3) -> dict[str, float | int]:
+      if self._sync is not None and hasattr(self._sync, "checksums"):
+        return self._sync.checksums(sample=sample)
+      return weight_utils.compute_checksums(
+          self.names, self.arrays, sample=sample
+      )
+
     rws.RaidenWorkerSync.apply_to_runner = _patched_apply_to_runner
+    rws.RaidenWorkerSync.checksums = _patched_checksums
     rws.RaidenWorkerSync._patched_by_tunix = True
     logging.info(
         "Successfully patched RaidenWorkerSync.apply_to_runner with Tunix"

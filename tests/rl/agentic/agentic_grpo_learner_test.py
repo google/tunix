@@ -361,6 +361,25 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
         ValueError, "loss_algo should be either grpo or gspo-token"
     ):
       agentic_grpo_learner.GRPOConfig(loss_algo="invalid")
+    with self.assertRaisesRegex(ValueError, "positive int or None"):
+      agentic_grpo_learner.GRPOConfig(max_consecutive_filtered_groups=0)
+    with self.assertRaisesRegex(
+        TypeError, "drop_zero_variance_groups must be a bool"
+    ):
+      agentic_grpo_learner.GRPOConfig(
+          drop_zero_variance_groups="false"  # pyrefly: ignore[bad-argument-type]
+      )
+    mock_rl_engine = mock.MagicMock()
+    with self.assertRaisesRegex(
+        ValueError, "only supported by the distributed StandardRLProgram"
+    ):
+      agentic_grpo_learner.GRPOLearner(
+          rl_engine=mock_rl_engine,
+          algo_config=agentic_grpo_learner.GRPOConfig(
+              num_generations=2, drop_zero_variance_groups=True
+          ),
+          reward_fns=[lambda prompts, completions, **_: [0.0] * len(prompts)],
+      )
 
   def test_num_iterations_greater_than_1(self):
     vocab = test_common.MockVocab()
@@ -2586,6 +2605,8 @@ class ExactTokenContinuityBatchTest(absltest.TestCase):
       trajectory_store=None,
       mode=rl_engine_lib.Mode.TRAIN,
       expected_step=None,
+      mini_batch_size=None,
+      **cfg,
   ):
     import copy  # pylint: disable=g-import-not-at-top
     from tunix.perf.experimental import tracer  # pylint: disable=g-import-not-at-top
@@ -2596,8 +2617,9 @@ class ExactTokenContinuityBatchTest(absltest.TestCase):
         max_response_length=20,
         beta=0.0,
         use_rollout_logps=True,
+        **cfg,
     )
-    obj._full_batch_size = 0
+    obj._full_batch_size = 4 if mini_batch_size is not None else 0
     obj.metric_fns = []
     obj._compute_rewards = lambda **kw: jnp.array([0.0, 1.0])
     obj.rl_engine = types.SimpleNamespace(
@@ -2616,7 +2638,7 @@ class ExactTokenContinuityBatchTest(absltest.TestCase):
             training_config=types.SimpleNamespace(
                 max_seq_tokens_per_device=32 if packed else None,
                 compute_logps_micro_batch_size=1,
-                mini_batch_size=None,
+                mini_batch_size=mini_batch_size,
             ),
         ),
     )
@@ -2694,6 +2716,35 @@ class ExactTokenContinuityBatchTest(absltest.TestCase):
             for line in logs.output
         )
     )
+
+  def test_score_centering_batch_keeps_leading_topk_columns(self):
+    raw = self._raw_trajectory()
+    n = len(raw["conversation_tokens"])
+    # vLLM may return more candidates (num_logprobs) than score_centering_top_k.
+    raw["old_topk_token_ids"] = np.tile(np.arange(3), (n, 1))
+    raw["old_topk_logprobs"] = np.tile(np.linspace(-0.1, -3, 3), (n, 1))
+    batch = self._make_batch(
+        raw=raw, score_centering=True, score_centering_top_k=2
+    )
+    np.testing.assert_array_equal(
+        batch.old_topk_token_ids[0, :n], raw["old_topk_token_ids"][:, :2]
+    )
+    np.testing.assert_allclose(
+        batch.old_topk_logps[0, :n], raw["old_topk_logprobs"][:, :2]
+    )
+
+  def test_score_centering_needs_one_on_policy_update(self):
+    raw = self._raw_trajectory()
+    n = len(raw["conversation_tokens"])
+    raw["old_topk_token_ids"] = np.zeros((n, 2), np.int32)
+    raw["old_topk_logprobs"] = np.full((n, 2), -1.0, np.float32)
+    with self.assertRaisesRegex(ValueError, "one on-policy update"):
+      self._make_batch(
+          raw=raw,
+          score_centering=True,
+          score_centering_top_k=2,
+          mini_batch_size=2,
+      )
 
   def test_exact_batch_keeps_recorded_ids_masks_and_logprobs(self):
     raw = self._raw_trajectory()

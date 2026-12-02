@@ -428,6 +428,7 @@ class GenerationArgs:
     }
 
 
+
 @dataclasses.dataclass(kw_only=True)
 class RolloutRequest(Request):
   """Request to generate a rollout from a given prompt.
@@ -438,8 +439,6 @@ class RolloutRequest(Request):
     prompt_id: Unique identifier for this prompt within a task or dataset.
     group_index: Optional index within a group for group-based algorithms (e.g.,
       GRPO). Defaults to 0 for ungrouped.
-    generation_kwargs: Additional per-turn keyword arguments for generation
-      (e.g. sampling parameters like max_generation_steps and temperature).
     max_turns: Maximum number of conversation turns for environment interaction.
     max_response_length: Optional cumulative response token budget across all
       turns of the rollout episode.
@@ -453,7 +452,6 @@ class RolloutRequest(Request):
   prompt: Any = ""
   prompt_id: str = ""
   group_index: int = 0
-  generation_kwargs: dict[str, Any] = dataclasses.field(default_factory=dict)
   max_turns: int = 10
   max_response_length: int | None = None
   target_policy_version: int = 0
@@ -583,59 +581,6 @@ class WeightSyncRequest(Request):
           "WeightSyncRequest.min_retained_policy_version must be an int or"
           f" None, got {self.min_retained_policy_version!r}."
       )
-
-
-@dataclasses.dataclass
-class WeightSyncMetadata:
-  """Metadata passed by Orchestrator during Phase 3 decentralized weight synchronization.
-
-  Used to coordinate peer-to-peer (P2P) or broadcast weight transfers between
-  TPU Trainer slices and RolloutWorker inference pods without routing large
-  model weights through the central orchestrator.
-
-  Attributes:
-    worker_ips: List of target rollout worker IP addresses participating in
-      sync.
-    data_ports: Corresponding list of high-speed data transfer ports for each
-      worker.
-    ctrl_ports: List of control plane ports for coordination.
-    mesh: Optional device mesh object for sharded tensor transfer.
-    layout: Optional tensor memory sharding layout dimensions.
-    new_policy_version: The updated policy weight version index being
-      synchronized.
-    transfer_mode: Transport mechanism option for decentralized weight sync: -
-      "p2p" (default): Direct peer-to-peer transfer (e.g., direct RPC, Ray, or
-      Raiden KV/weight streaming between source Trainer pods and target
-      RolloutWorker pods using P2P DMA). - "broadcast" (Not implemented):
-      Collective/tree broadcast (e.g., distributing weights across a pod mesh
-      via collective communication like NCCL or Gloo over DMA links). - "fs"
-      (Not implemented): Shared filesystem checkpoint transfer (where trainers
-      save checkpoint weights to a shared filesystem like CNS/POSIX and rollout
-      workers reload from disk).
-    source_endpoints: Host/port endpoints of the source trainer pods serving the
-      weights.
-    sharding_topology: Optional device mesh sharding layout (e.g., {"mesh": [2,
-      2]}).
-  """
-
-  worker_ips: list[str] = dataclasses.field(default_factory=list)
-  data_ports: list[str] = dataclasses.field(default_factory=list)
-  ctrl_ports: list[str] = dataclasses.field(default_factory=list)
-  mesh: Any = None
-  layout: list[int] = dataclasses.field(default_factory=list)
-  new_policy_version: int = 0
-  transfer_mode: str = "p2p"
-  source_endpoints: list[str] = dataclasses.field(default_factory=list)
-  sharding_topology: Dict[str, Any] = dataclasses.field(default_factory=dict)
-
-  def __post_init__(self):
-    if self.transfer_mode in ("broadcast", "fs"):
-      raise NotImplementedError(
-          f"transfer_mode='{self.transfer_mode}' is not implemented yet."
-          " Currently only 'p2p' is supported."
-      )
-    elif self.transfer_mode != "p2p":
-      raise ValueError(f"Unknown transfer_mode: '{self.transfer_mode}'")
 
 
 ##### Training DTOs #####
@@ -912,6 +857,10 @@ class MetricsBuffer:
       `scalar_metrics`, keyed by metric name.
     mode: The training mode the metrics were collected in (`"train"` /
       `"eval"`).
+    microbatch_data_waits: Device idle time in seconds before each micro-batch
+      of the update, in execution order, measured on the trainer's monotonic
+      clock and set by `TrainerWorker.update()`. Empty when the trainer does
+      not return a `DeviceReadinessToken` from `fwd_bwd`.
   """
 
   id: int | str
@@ -925,6 +874,7 @@ class MetricsBuffer:
       str, Callable[[np.ndarray | np.number | float], Any]
   ] = dataclasses.field(default_factory=dict)
   mode: str = "train"
+  microbatch_data_waits: tuple[float, ...] = ()
 
 
 @dataclasses.dataclass(kw_only=True)

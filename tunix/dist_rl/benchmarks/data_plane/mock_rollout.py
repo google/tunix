@@ -38,13 +38,6 @@ from tunix.rl.agentic.parser.chat_template_parser import (
 
 LOCAL_ROLLOUT_WORKER_ID = "rollout-0"
 _ENV_OBS_RESERVE_PER_TURN = 8
-_CHAT_PARSERS: dict[str, type[chat_parser_lib.BaseChatTemplateParser]] = {
-    "gemma-4": chat_parser_lib.Gemma4ChatTemplateParser,
-    "gemma4": chat_parser_lib.Gemma4ChatTemplateParser,
-    "qwen": chat_parser_lib.QwenChatTemplateParser,
-    "llama": chat_parser_lib.LlamaChatTemplateParser,
-    "gemma": chat_parser_lib.GemmaChatTemplateParser,
-}
 
 
 def _resolve_eos_token_ids(
@@ -78,20 +71,7 @@ def _build_chat_parser(
     hp: resolve_config.DistHyperParameters, tokenizer: node_utils.HfTokenizer
 ) -> chat_parser_lib.BaseChatTemplateParser | chat_parser_lib.RawTextParser:
   """Constructs the chat parser without importing `launch/nodes/rollout.py`."""
-  chat_cfg = hp.config_mapping("chat_parser_config")
-  if str(chat_cfg["type"]) == "raw":
-    return chat_parser_lib.RawTextParser(tokenizer)
-  rollout_model = hp.config_mapping("rollout_model_config")
-  family = str(
-      rollout_model["model_name"] or rollout_model["model_id"]
-  ).lower()
-  parser_cls = next(
-      (cls for key, cls in _CHAT_PARSERS.items() if key in family),
-      chat_parser_lib.DefaultChatTemplateParser,
-  )
-  return parser_cls(
-      tokenizer, enable_thinking=bool(chat_cfg["enable_thinking"])
-  )
+  return resolve_config.build_chat_parser(hp, tokenizer)
 
 
 def _resolve_response_tokens_per_turn(
@@ -136,8 +116,6 @@ def build_mock_rollout_worker(
 ) -> rollout_worker.RolloutWorker:
   """Constructs a `RolloutWorker` backed by `MockBaseSamplerImpl`."""
   rollout_cfg = hp.config_mapping("rollout_config")
-  if not rollout_cfg["return_logprobs"]:
-    raise ValueError("rollout_config.return_logprobs must be true.")
   grpo_cfg = hp.config_mapping("agentic_grpo_config")
   ws_cfg = hp.config_mapping("weight_sync_config")
   vllm_cfg = hp.config_mapping("vllm_config")
@@ -162,6 +140,8 @@ def build_mock_rollout_worker(
       return_logprobs=True,
       eos_tokens=_resolve_eos_token_ids(rollout_cfg["eos_tokens"], tokenizer),
       partial_rollout=bool(ws_cfg["in_flight_weight_updates"]),
+      episode_timeout=episode_timeout_s,
+      overlong_filter=bool(grpo_cfg["overlong_filter"]),
       drain_timeout_s=timeouts.drain_timeout_for(episode_timeout_s),
       trajectory_store_config=node_utils.trajectory_store_config(hp),
       return_routed_experts=bool(vllm_cfg["return_routed_experts"]),
@@ -235,7 +215,7 @@ def rollout_main(
   port = node_utils.service_port(hp, "rollout")
   node_utils.setup_otel_metrics(hp, "rollout", worker_id_str)
   node_utils.ensure_repo_root_on_path()
-  registry_mod = str(hp.config_mapping("cluster_config")["registry_module"])
+  registry_mod = str(hp.config["registry_module"])
   if registry_mod:
     importlib.import_module(registry_mod)
   config_sha256 = node_utils.log_resolved_config(hp, "rollout")

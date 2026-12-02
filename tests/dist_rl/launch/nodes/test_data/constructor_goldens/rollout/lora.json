@@ -3,7 +3,7 @@
     {
       "importlib.import_module": {
         "args": [
-          "tunix.dist_rl.examples.math_gsm8k_dist.gsm8k"
+          "golden_registry_module"
         ]
       }
     },
@@ -66,6 +66,7 @@
           "top_k": -1,
           "top_p": 1.0,
           "trajectory_store_config": null,
+          "weight_sync_auto_h2d": true,
           "weight_sync_mode": "WeightSyncMode.NONE"
         }
       }
@@ -145,6 +146,7 @@
           "top_k": -1,
           "top_p": 1.0,
           "trajectory_store_config": null,
+          "weight_sync_auto_h2d": true,
           "weight_sync_mode": "WeightSyncMode.NONE"
         }
       }

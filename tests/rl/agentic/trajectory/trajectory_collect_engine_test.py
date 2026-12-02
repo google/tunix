@@ -1302,10 +1302,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         self.mock_model_call.side_effect = [
             _output([101], [201, 202], [[201, 5], [202, 6]]),
             _output(
-                [101, 201, 202, 999, 301, 302],
-                [203],
-                second_ids,
-                second_lps,
+                [101, 201, 202, 999, 301, 302], [203], second_ids, second_lps
             ),
         ]
         engine = trajectory_collect_engine.TrajectoryCollectEngine(
@@ -1316,11 +1313,10 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
             chat_parser=self.mock_chat_parser,
         )
         if second_lps != 'ok':
-          with self.assertRaisesRegex(ValueError, 'top-k|topk'):
+          with self.assertRaisesRegex(ValueError, 'top-k'):
             asyncio.run(self._run_collect(engine, mode='Token'))
           continue
         token_data = asyncio.run(self._run_collect(engine, mode='Token'))
-
         np.testing.assert_array_equal(
             token_data['conversation_tokens'],
             [201, 202, 999, 301, 302, 203, 999],
@@ -1332,7 +1328,6 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
             ids[sampled], [[201, 5], [202, 6], [203, 7]]
         )
         np.testing.assert_allclose(logps[sampled], [[-0.1, -2.0]] * 3)
-        # Parser-suffix and environment tokens were not sampled.
         np.testing.assert_array_equal(ids[~sampled], 0)
         np.testing.assert_array_equal(logps[~sampled], -np.inf)
 
@@ -2939,6 +2934,56 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         natural_data['conversation_masks'],
         np.array([1, 1, 0, 1, 1], dtype=np.int32),
     )
+
+  def test_slow_reset_logs_info_only_above_threshold(self):
+    threshold = trajectory_collect_engine._SLOW_RESET_LOG_THRESHOLD_SECONDS
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=self.mock_agent,
+        env=self.mock_env,
+        model_call=self.mock_model_call,
+    )
+    with mock.patch.object(
+        trajectory_collect_engine, 'time', autospec=True
+    ) as mock_time:
+      mock_time.perf_counter.side_effect = [
+          0.0,
+          0.5,
+          0.5,
+          10.0,
+          10.0 + threshold,
+          10.0 + threshold,
+      ]
+      orig_verbosity = trajectory_collect_engine.logging.get_verbosity()
+      try:
+        trajectory_collect_engine.logging.set_verbosity(
+            trajectory_collect_engine.logging.DEBUG
+        )
+        with (
+            self.assertNoLogs(logger='absl', level='INFO'),
+            self.assertLogs(logger='absl', level='DEBUG') as debug_cm,
+        ):
+          asyncio.run(engine._reset())
+        self.assertTrue(
+            any('env.reset done in 0.5s' in msg for msg in debug_cm.output),
+            debug_cm.output,
+        )
+
+        trajectory_collect_engine.logging.set_verbosity(
+            trajectory_collect_engine.logging.INFO
+        )
+        with self.assertLogs(logger='absl', level='INFO') as info_cm:
+          asyncio.run(engine._reset())
+        self.assertTrue(
+            any(
+                f'[SLOW] env.reset: {threshold:.1f}s'
+                f' (threshold={threshold:.1f}s)'
+                in msg
+                for msg in info_cm.output
+            ),
+            info_cm.output,
+        )
+      finally:
+        trajectory_collect_engine.logging.set_verbosity(orig_verbosity)
 
 
 class _FreshTextTokenizer:

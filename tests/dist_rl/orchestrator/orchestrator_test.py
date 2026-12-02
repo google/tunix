@@ -18,6 +18,7 @@ import signal
 import tempfile
 import threading
 import time
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -280,6 +281,46 @@ class ClusterOrchestratorTest(absltest.TestCase):
     self.assertEqual(engine._rollout_session._max_task_retries, 0)
     self.assertIsNone(engine._rollout_session._on_worker_unreachable)
     self.assertEqual(engine._rollout_session._poll_retry_budget_s, 45.0)
+
+  def test_create_engine_forwards_weight_sync_auto_h2d(self):
+    default_orch = orchestrator.ClusterOrchestrator(
+        registry=worker_registry.WorkerRegistry(),
+        weight_sync_handler=weight_sync_coordinator.NullHandler(),
+    )
+    self.addCleanup(default_orch.monitor.close)
+    default_coord = default_orch._create_engine()._weight_sync_coordinator
+    self.assertIsNotNone(default_coord)
+    self.assertTrue(default_coord.auto_h2d)
+
+    deferred_orch = orchestrator.ClusterOrchestrator(
+        registry=worker_registry.WorkerRegistry(),
+        weight_sync_handler=weight_sync_coordinator.NullHandler(),
+        weight_sync_auto_h2d=False,
+    )
+    self.addCleanup(deferred_orch.monitor.close)
+    deferred_coord = deferred_orch._create_engine()._weight_sync_coordinator
+    self.assertIsNotNone(deferred_coord)
+    self.assertFalse(deferred_coord.auto_h2d)
+
+  def test_weight_sync_mode_normalization(self):
+    for raw_mode, expected in (
+        (weight_sync_coordinator.weight_sync.WeightSyncMode.RAIDEN, "raiden"),
+        ("RAIDEN", "raiden"),
+        (None, None),
+    ):
+      orch = orchestrator.ClusterOrchestrator(
+          registry=worker_registry.WorkerRegistry(),
+          monitor=mock.MagicMock(),
+          weight_sync_mode=raw_mode,
+      )
+      self.assertEqual(orch._weight_sync_mode, expected)
+    bad_mode: Any = 123
+    with self.assertRaisesRegex(TypeError, "weight_sync_mode must be a str"):
+      orchestrator.ClusterOrchestrator(
+          registry=worker_registry.WorkerRegistry(),
+          monitor=mock.MagicMock(),
+          weight_sync_mode=bad_mode,
+      )
 
   def test_run_with_bring_up(self):
     mock_program = mock.MagicMock(spec=rl_program.RLProgram)

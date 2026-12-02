@@ -21,7 +21,7 @@ import dataclasses
 import functools
 import os
 import time
-from typing import Any, Callable, Concatenate, Dict, List, ParamSpec, Tuple, TypeAlias
+from typing import Any, Callable, Concatenate, Dict, List, ParamSpec, Protocol, Tuple, TypeAlias, cast
 
 from absl import logging
 import flax
@@ -352,7 +352,41 @@ class GradientAccumulator(nnx.Module):
     self.denom.set_value(jnp.zeros_like(self.denom[...]))
 
 
-def _default_weight_sync_worker() -> Any:
+class SourceWeightSynchronizer(Protocol):
+  """Structural contract for trainer-side weight sync workers."""
+
+  stages_native_weights: bool
+
+  def bind(self, state: Any) -> None:
+    ...
+
+  def d2h(self, sync_request: Any = None) -> None:
+    ...
+
+  def work_unit_metadata(self) -> Any:
+    ...
+
+  def checksums(self) -> Mapping[str, float | int]:
+    ...
+
+  def metrics(self) -> Mapping[str, Any]:
+    ...
+
+  def release(self, sync_request: Any = None) -> None:
+    ...
+
+  def close(self) -> None:
+    ...
+
+
+class _NativeStagingSynchronizer(SourceWeightSynchronizer, Protocol):
+  """Source synchronizer that stages native weights and supports `unbind()`."""
+
+  def unbind(self) -> None:
+    ...
+
+
+def _default_weight_sync_worker() -> SourceWeightSynchronizer:
   from tunix.dist_rl.weight_sync import raiden_synchronizer  # pylint: disable=g-import-not-at-top
 
   return raiden_synchronizer.RaidenSynchronizer("trainer")
@@ -443,7 +477,9 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       metrics_logger: MetricsLogger | None = None,
       perf_tracer: perf_trace.Tracer | None = None,
       perf_tracer_v2: perf_tracer_lib.Tracer | None = None,
-      weight_sync_worker_factory: Callable[[], Any] | None = None,
+      weight_sync_worker_factory: (
+          Callable[[], SourceWeightSynchronizer] | None
+      ) = None,
       sampler_type: str = "inprocess_vllm",
       rollout_tp_size: int = 1,
   ):
@@ -547,7 +583,10 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     self._target_state = None
     self._sampler_type = sampler_type
     self._rollout_tp_size = rollout_tp_size
-    self._weight_sync_worker: Any = None
+    self._weight_sync_worker: SourceWeightSynchronizer | None = None
+    self._weight_sync_worker_factory: Callable[[], SourceWeightSynchronizer] = (
+        weight_sync_worker_factory or _default_weight_sync_worker
+    )
 
   def _sync_step_derived_state(self) -> None:
     """Recomputes everything derived from `_train_steps`"""
@@ -915,43 +954,31 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     """Override this function for additional input preparation."""
     return input_data
 
-  def _post_process_train_step(self, aux: Any) -> None:
-    """Override this function for post processing aux data from train step."""
-    if not isinstance(aux, Mapping) or self._buffered_train_metrics is None:
+  def _buffer_aux_metrics(
+      self, metrics_buffer: MetricsBuffer | None, aux: Any
+  ) -> None:
+    """Appends auxiliary metrics to `metrics_buffer` with canonical reducers."""
+    if not isinstance(aux, Mapping) or metrics_buffer is None:
       return
-    metrics = self._buffered_train_metrics.additional_metrics
+    metrics = metrics_buffer.additional_metrics
     for k, v in aux.items():
       if k not in metrics:
-        if k.endswith(("_max", "/max")):
-          op = np.max
-        elif k.endswith(("_min", "/min")):
-          op = np.min
-        elif k.endswith(("_count", "/count")):
-          op = np.sum
-        else:
-          op = utils.metric_reducer(v)
+        op = (
+            utils.weighted_metric_mean
+            if utils.is_weighted_metric(v)
+            else sft_metrics_logger.default_scalar_reducer(k)
+        )
         metrics[k] = ([v], op)
       else:
         metrics[k][0].append(v)
 
+  def _post_process_train_step(self, aux: Any) -> None:
+    """Override this function for post processing aux data from train step."""
+    self._buffer_aux_metrics(self._buffered_train_metrics, aux)
+
   def _post_process_eval_step(self, aux: Any) -> None:
     """Override this function for post processing aux data from eval step."""
-    if not isinstance(aux, Mapping) or self._buffered_eval_metrics is None:
-      return
-    metrics = self._buffered_eval_metrics.additional_metrics
-    for k, v in aux.items():
-      if k not in metrics:
-        if k.endswith(("_max", "/max")):
-          op = np.max
-        elif k.endswith(("_min", "/min")):
-          op = np.min
-        elif k.endswith(("_count", "/count")):
-          op = np.sum
-        else:
-          op = utils.metric_reducer(v)
-        metrics[k] = ([v], op)
-      else:
-        metrics[k][0].append(v)
+    self._buffer_aux_metrics(self._buffered_eval_metrics, aux)
 
   def _try_get_learning_rate(self) -> float | jax.Array | None:
     """Returns the learning rate from the optimizer state if available."""
@@ -989,7 +1016,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
           perplexity,
       )
     for k, v in (additional_metrics or {}).items():
-      if k.startswith(("sampler_trainer/", "sampler_is/", "sampler_rs/")):
+      if k.startswith(sft_metrics_logger.TOP_LEVEL_METRIC_PREFIXES):
         prefix, metric_name = k.split("/", maxsplit=1)
         self.metrics_logger.log(
             prefix, metric_name, v, self._mode, step
@@ -1086,6 +1113,8 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
         weighted_metrics[k] = val
       else:
         scalar_metrics[k] = val
+    if weighted_metrics:
+      weighted_metrics = jax.device_get(weighted_metrics)
     self._written_metrics = datatypes.MetricsBuffer(
         id=metrics_buffer.step,
         weighted_metrics=weighted_metrics,
@@ -1185,18 +1214,18 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       *,
       skip_jit: bool = False,
       cache_nnx_graph: bool = True,
-  ) -> None:
-    """Executes forward and backward passes."""
+  ) -> jax.Array:
+    """Executes forward and backward passes and returns the micro-batch loss."""
     self._ensure_persistent_grad_accumulator()
     fwd_bwd_step, _, _ = self.jit_fwd_bwd_update_and_eval_step(
         skip_jit, cache_nnx_graph
     )
-    self._record_fwd_bwd(
-        *fwd_bwd_step(
-            grad_accumulator=self.grad_accumulator,
-            inputs=self._prepare_payload(payload),
-        )
+    train_loss, aux = fwd_bwd_step(
+        grad_accumulator=self.grad_accumulator,
+        inputs=self._prepare_payload(payload),
     )
+    self._record_fwd_bwd(train_loss, aux)
+    return jnp.asarray(train_loss)
 
   @override
   def update(
@@ -1454,12 +1483,21 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
 
   @override
   def prepare_weight_sync(self, *, sync_request: Any = None) -> Any:
-    """Stages this round's weights on the raiden transport, returns metadata."""
-    del sync_request
+    """Stages this round's weights on the sync transport, returns metadata."""
     worker = self._weight_sync_worker
     if worker is None:
-      worker = _default_weight_sync_worker()
+      worker = self._weight_sync_worker_factory()
       self._weight_sync_worker = worker
+
+    if worker.stages_native_weights:
+      worker.bind(nnx.state(self.model))
+      try:
+        worker.d2h(sync_request=sync_request)
+        return [worker.work_unit_metadata()]
+      finally:
+        # Release the bound weight references before the next training step
+        # so trainer HBM does not pin an extra model copy during fwd/bwd.
+        cast(_NativeStagingSynchronizer, worker).unbind()
 
     backend = "vllm_jax" if "vllm" in self._sampler_type else self._sampler_type
     mapping_config = getattr(self.config, "mapping_config", None)
@@ -1506,7 +1544,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
         src_state = _cast_state_to_target_dtypes(src_state, self._target_state)
       worker.bind(src_state)
 
-    worker.d2h()
+    worker.d2h(sync_request=sync_request)
     if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
       logging.info("source checksums: %s", worker.checksums())
     return [worker.work_unit_metadata()]
@@ -1514,10 +1552,10 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
   @override
   def release_weight_sync(self, *, sync_request: Any = None) -> Any:
     """Ends this round's staging hold."""
-    del sync_request
     worker = self._weight_sync_worker
-    if worker is not None and worker.bound:
-      logging.vlog(1, "raiden metrics: %s", worker.metrics())
+    if worker is not None:
+      logging.vlog(1, "weight sync metrics: %s", worker.metrics())
+      worker.release(sync_request=sync_request)
     return True
 
   @override
@@ -1770,7 +1808,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     """Closes the trainer and its associated resources.
 
     This includes writing any buffered metrics, saving the last checkpoint,
-    and closing the checkpoint manager and metrics logger.
+    and closing the checkpoint manager, weight-sync worker, and metrics logger.
 
     An externally managed trainer saves only when its current optimizer step
     matches the most recent explicit checkpoint boundary. Otherwise, it keeps
@@ -1779,6 +1817,9 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     self._write_train_metrics()
     self._save_last_checkpoint()
     self.checkpoint_manager.close()
+    if self._weight_sync_worker is not None:
+      self._weight_sync_worker.close()
+      self._weight_sync_worker = None
     self.metrics_logger.close()  # pyrefly: ignore[missing-attribute]
     if self._pbar is not None:
       self._pbar.close()

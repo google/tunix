@@ -25,14 +25,6 @@
       }
     },
     {
-      "orbax.checkpoint.checkpoint_manager.CheckpointManagerOptions": {
-        "kwargs": {
-          "max_to_keep": 10,
-          "save_interval_steps": 1
-        }
-      }
-    },
-    {
       "tunix.sft.checkpoint_options.TunixCheckpointingOptions": {
         "kwargs": {
           "async_options": {
@@ -57,7 +49,7 @@
         "kwargs": {
           "flush_every_n_steps": 1,
           "log_dir": "/artifacts/metrics",
-          "project_name": "trellis-gsm8k",
+          "project_name": "tunix-dist-rl",
           "run_name": ""
         }
       }
@@ -83,7 +75,8 @@
           "attention": "flash",
           "base_num_kv_heads": 0,
           "base_output_directory": "/artifacts/maxtext",
-          "checkpointing_options": "<orbax.checkpoint.checkpoint_manager.CheckpointManagerOptions()>",
+          "checkpoint_max_to_keep": 10,
+          "checkpoint_save_interval_steps": 1,
           "device_host_concurrent_gb": null,
           "extra_flags": [],
           "gradient_accumulation_steps": 32,

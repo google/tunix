@@ -24,6 +24,7 @@ import collections
 from collections.abc import (
     AsyncIterator,
     Callable,
+    Hashable,
     Iterable,
     Iterator,
     Mapping,
@@ -35,7 +36,7 @@ import os
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, TypeAlias
 
 from absl import logging
 import numpy as np
@@ -54,6 +55,7 @@ from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import step_telemetry
 from tunix.dist_rl.queue_manager import trajectory_queue_manager
 from tunix.dist_rl.trajectory import store as trajectory_store_lib
+from tunix.rl import advantages as advantages_lib
 from tunix.rl import algorithm_config
 from tunix.rl import common as rl_common
 from tunix.rl import function_registry
@@ -86,6 +88,61 @@ RewardLogMetrics = Mapping[
 # Orchestrator host memory to at most 4 microbatches across packing,
 # `pending_prep`, and `pending_trains`).
 _MAX_INFLIGHT_TRAIN_STEPS = 2
+
+# Maximum number of prompts coalesced into a single `dispatch_rollouts` RPC
+# wave in `StandardRLProgram.rollout_dispatch_stage`. Caps each wave so rollout
+# workers begin prefill promptly while reducing per-step dispatch round-trips
+# from `O(batch_size)` to `O(ceil(batch_size / _MAX_DISPATCH_BATCH_SIZE))`. On
+# threaded iterators (`iter_dataset_async`), up to
+# `min(_MAX_DISPATCH_BATCH_SIZE, full_batch_size)` prefetched dataset reads
+# accumulate before the wave's RPC fires.
+_MAX_DISPATCH_BATCH_SIZE = 64
+
+
+_DispatchedPromptItem: TypeAlias = (
+    dict[str, object] | dispatch_window.HasPromptId
+)
+# An admitted prompt waiting for its wave: `prompt_id`, the dataset coordinates
+# from `tagging.prompt_coordinates`, and the tagged item to dispatch.
+_PendingPrompt: TypeAlias = tuple[
+    Hashable, Mapping[str, int], _DispatchedPromptItem
+]
+
+
+def _normalize_prompt_item(
+    prompt_idx: int,
+    prompt_item: object,
+    max_response_length: int | None,
+) -> tuple[Hashable, _DispatchedPromptItem]:
+  """Ensures `prompt_item` carries a unique `prompt_id` and response cap."""
+  if isinstance(prompt_item, Mapping):
+    item_dict = dict(prompt_item)
+    if "prompt_id" not in item_dict:
+      item_dict["prompt_id"] = f"prompt_{prompt_idx}"
+    if (
+        max_response_length is not None
+        and "max_response_length" not in item_dict
+    ):
+      item_dict["max_response_length"] = max_response_length
+    prompt_id = item_dict["prompt_id"]
+    normalized_item: _DispatchedPromptItem = item_dict
+  elif isinstance(prompt_item, dispatch_window.HasPromptId):
+    prompt_id = prompt_item.prompt_id
+    normalized_item = prompt_item
+  else:
+    prompt_id = f"prompt_{prompt_idx}"
+    item_dict = {
+        "prompt": prompt_item,
+        "prompt_id": prompt_id,
+    }
+    if max_response_length is not None:
+      item_dict["max_response_length"] = max_response_length
+    normalized_item = item_dict
+  if not isinstance(prompt_id, Hashable):
+    raise TypeError(
+        f"prompt_id must be hashable, got {type(prompt_id).__name__}."
+    )
+  return prompt_id, normalized_item
 
 
 def _opd_token_mean(values: np.ndarray) -> float:
@@ -298,6 +355,9 @@ class ScoredGroup:
       `routed_experts` stripped (`len == G`).
     rewards: Scalar rewards computed by `critique_stage` (`len == G`), also
       stamped into each `item.traj["trajectory_reward"]` for downstream logging.
+    rollout_ready_mono: Orchestrator monotonic time at which the group's
+      rollouts were complete, or None when unknown.
+    critique_time_s: Duration of `_critique_group` in seconds.
     reward_log_metrics: Per-group reward manager log metrics (`name -> (values,
       agg_fn)`) to be aggregated across the step in `train_stage`.
   """
@@ -305,6 +365,8 @@ class ScoredGroup:
   payloads: tuple[datatypes.RLTrainerPayload, ...]
   items: tuple[datatypes.TrajectoryItem, ...]
   rewards: tuple[float, ...]
+  rollout_ready_mono: float | None = None
+  critique_time_s: float = 0.0
   reward_log_metrics: RewardLogMetrics = dataclasses.field(default_factory=dict)
 
   def __post_init__(self) -> None:
@@ -408,7 +470,7 @@ class StandardRLProgram(RLProgram):
   3. Critique stage: Scores rewards, PRMs, and reference KL logprobs.
   4. Train stage: Streaming gradient accumulation over microbatches.
 
-  When `generation_args.return_routed_experts=True`:
+  When `rollout_returns_routed_experts=True`:
   - `use_routed_experts_relay=None` (default): enables Orchestrator Relay
     automatically when the wire encoding is statically resolvable
     (`algo_config.routed_experts_encode_mode != "auto"` or positive
@@ -434,6 +496,8 @@ class StandardRLProgram(RLProgram):
   def __init__(
       self,
       algo_config: algorithm_config.AlgorithmConfig,
+      rollout_temperature: float | None = None,
+      rollout_returns_routed_experts: bool = False,
       dataset: Iterable[Any] | None = None,
       max_steps: int | None = None,
       reward_fns: (
@@ -443,7 +507,6 @@ class StandardRLProgram(RLProgram):
       ) = None,
       assembler: batch_assembly.BatchAssembler | None = None,
       batch_config: batch_assembly.BatchConfig | None = None,
-      generation_args: datatypes.GenerationArgs | None = None,
       batch_size: int | None = None,
       max_staleness: int = 0,
       max_version_span: int | None = None,
@@ -457,6 +520,7 @@ class StandardRLProgram(RLProgram):
       group_order: GroupOrder | str = GroupOrder.TRAJECTORY_COMPLETION,
       on_step_begin: Callable[[int], None] | None = None,
       on_step_end: Callable[[int, Any], None] | None = None,
+      generation_args: datatypes.GenerationArgs | None = None,
       opd_config: on_policy.OnPolicyDistillationConfig | None = None,
       teacher_scorer: teacher.TeacherScorer | None = None,
       opd_teacher_identity: identity.TeacherIdentity | None = None,
@@ -483,6 +547,25 @@ class StandardRLProgram(RLProgram):
         else self.pad_id
     )
     self.generation_args = generation_args or datatypes.GenerationArgs()
+    effective_temp = (
+        rollout_temperature
+        if rollout_temperature is not None
+        else (
+            self.generation_args.temperature
+            if self.generation_args.temperature is not None
+            else 1.0
+        )
+    )
+    if not effective_temp > 0:
+      raise ValueError(
+          f"rollout_temperature must be positive, got {effective_temp!r}."
+      )
+    effective_routed_experts = bool(
+        rollout_returns_routed_experts
+        or self.generation_args.return_routed_experts
+    )
+    self._rollout_temperature = effective_temp
+    self._rollout_returns_routed_experts = effective_routed_experts
     self.opd_config = opd_config
     self.teacher_scorer = teacher_scorer
     if opd_config is None and teacher_scorer is not None:
@@ -510,23 +593,32 @@ class StandardRLProgram(RLProgram):
 
     # `algo_config` has a 1:1 relationship with a single `StandardRLProgram`
     # instance and is not shared across multiple programs, so we propagate
-    # `generation_args.temperature` into `algo_config.temperature` in place.
+    # `rollout_temperature` into `algo_config.temperature` in place.
     if self.algo_config.temperature is not None:
       raise ValueError(
-          "Do not set temperature on AlgorithmConfig; configure it via"
-          " generation_args on StandardRLProgram."
+          "Do not set temperature on AlgorithmConfig; pass it to"
+          " StandardRLProgram."
       )
-    gen_temp = self.generation_args.temperature
-    if gen_temp is not None:
-      self.algo_config.temperature = gen_temp
-
+    self.algo_config.temperature = effective_temp
     self.generation_args = dataclasses.replace(
         self.generation_args,
         return_logprobs=self.algo_config.use_rollout_logps,
     )
     if opd_config is not None:
       self.generation_args = dataclasses.replace(
-          self.generation_args, require_unfiltered=True
+          self.generation_args,
+          temperature=effective_temp,
+          top_p=(
+              self.generation_args.top_p
+              if self.generation_args.top_p is not None
+              else 1.0
+          ),
+          top_k=(
+              self.generation_args.top_k
+              if self.generation_args.top_k is not None
+              else -1
+          ),
+          require_unfiltered=True,
       )
       self._validate_opd_sampling(self.generation_args.as_kwargs())
     self._opd_manifest = identity.build_manifest(
@@ -544,7 +636,7 @@ class StandardRLProgram(RLProgram):
       )
     self._relay: relay_coordinator.RelayCoordinator | None = None
     if (
-        self.generation_args.return_routed_experts
+        effective_routed_experts
         and use_routed_experts_relay is not False
     ):
       try:
@@ -635,6 +727,13 @@ class StandardRLProgram(RLProgram):
           num_generations=self.num_generations,
           batch_config=self.batch_config,
       )
+    # Per-step tied-reward drop counts for
+    # `algo_config.drop_zero_variance_groups`, plus the current run of
+    # consecutive drops. Tracked as scalars so dropped `TrajectoryItem`s are
+    # never retained in host RAM across the step.
+    self._tied_dropped_groups_count = 0
+    self._tied_dropped_trajectories_count = 0
+    self._consecutive_tied_groups = 0
     self.max_staleness = max_staleness
     self.max_version_span = max_version_span
     self.sync_weights = sync_weights
@@ -671,9 +770,24 @@ class StandardRLProgram(RLProgram):
         if isinstance(group_order, GroupOrder)
         else GroupOrder(group_order)
     )
+    if self.algo_config.drop_zero_variance_groups and (
+        self.group_order,
+        self.mode,
+    ) != (GroupOrder.TRAJECTORY_COMPLETION, Mode.TRAIN):
+      raise ValueError(
+          "algo_config.drop_zero_variance_groups requires"
+          " GroupOrder.TRAJECTORY_COMPLETION and Mode.TRAIN."
+      )
     self.on_step_begin = on_step_begin
     self.on_step_end = on_step_end
     self._in_flight_rollouts = 0
+    # The weight sync round the trainer is no longer waiting on, if any. It is
+    # the one fact both lags below are derived from: while it is set the
+    # trainer is a version ahead of the rollouts (`trainer_policy_version`),
+    # and the dispatch cursor is a batch behind the trained one. The lag keeps
+    # every batch within `max_staleness` when it is consumed: a batch admitted
+    # now is stamped with the rollouts' version, not the trainer's.
+    self._inflight_sync: asyncio.Task[int] | None = None
     self._dispatch_done = asyncio.Event()
     self._assembler_lock = threading.Lock()
     self.scored_q: (
@@ -702,7 +816,9 @@ class StandardRLProgram(RLProgram):
       )
       self.dispatch_window = dispatch_window.DispatchWindow(
           max_staleness=max_staleness,
-          next_batch_fn=lambda: ordered_q.next_batch_idx,
+          next_batch_fn=lambda: (
+              ordered_q.next_batch_idx - int(self._inflight_sync is not None)
+          ),
           full_batch_size=self.full_batch_size,
       )
     else:
@@ -714,7 +830,9 @@ class StandardRLProgram(RLProgram):
       )
       self.dispatch_window = dispatch_window.DispatchWindow(
           max_staleness=max_staleness,
-          next_batch_fn=lambda: self._step,
+          next_batch_fn=lambda: (
+              self._step - int(self._inflight_sync is not None)
+          ),
           full_batch_size=self.full_batch_size,
           out_of_order_resume=True,
       )
@@ -722,7 +840,7 @@ class StandardRLProgram(RLProgram):
           num_generations=self.num_generations,
           max_staleness=max_staleness,
           max_version_span=max_version_span,
-          current_policy_version=lambda: self.policy_version,
+          current_policy_version=lambda: self.trainer_policy_version,
           on_group_filtered=self._on_raw_group_filtered,
       )
 
@@ -819,6 +937,48 @@ class StandardRLProgram(RLProgram):
         self.dispatch_window.dataset_skip_count,
     )
 
+  async def _dispatch_wave(self, pending: Sequence[_PendingPrompt]) -> None:
+    """Logs, accounts, and dispatches one coalesced wave of admitted prompts."""
+    assert self.engine is not None
+    batch_version = self.policy_version
+    next_batch = self.dispatch_window.next_batch
+    # One `[pipeline] DISPATCH` line per prompt, logged when its wave is sent.
+    # Log parsers read `policy_version` from this line, and its timestamp is
+    # the start of the prompt's rollout latency.
+    for prompt_id, coordinates, _ in pending:
+      logging.info(
+          "[pipeline] DISPATCH prompt_id=%s prompt_idx=%d batch_idx=%d"
+          " intra_batch_idx=%d policy_version=%d next_batch=%d",
+          prompt_id,
+          coordinates["prompt_idx"],
+          coordinates["batch_idx"],
+          coordinates["intra_batch_idx"],
+          batch_version,
+          next_batch,
+      )
+    logging.info(
+        "[pipeline] WAVE_DISPATCH count=%d policy_version=%d next_batch=%d",
+        len(pending),
+        batch_version,
+        next_batch,
+    )
+    prompts = [prompt_item for _, _, prompt_item in pending]
+    self._in_flight_rollouts += len(prompts) * self.num_generations
+    if self._relay is not None:
+      await self.engine.dispatch_rollouts(
+          prompts,
+          num_generations=self.num_generations,
+          policy_version=batch_version,
+          stage_routed_experts=True,
+          max_response_length=self.max_response_length,
+      )
+    else:
+      await self.engine.dispatch_rollouts(
+          prompts,
+          num_generations=self.num_generations,
+          policy_version=batch_version,
+      )
+
   async def rollout_dispatch_stage(self) -> None:
     """Stage 1A: Dispatches rollout requests across workers asynchronously.
 
@@ -837,72 +997,42 @@ class StandardRLProgram(RLProgram):
           "StandardRLProgram requires a dataset either at init or in run()."
       )
 
+    pending: list[_PendingPrompt] = []
     try:
       async for prompt_idx, prompt_item in dataset_utils.iter_dataset_async(
           self.dataset,
           skip_count=self.dispatch_window.dataset_skip_count,
           prefetch_size=max(1, self.full_batch_size),
       ):
-        if isinstance(prompt_item, Mapping):
-          prompt_item = dict(prompt_item)
-          if "prompt_id" not in prompt_item:
-            prompt_item["prompt_id"] = f"prompt_{prompt_idx}"
-          if (
-              self.max_response_length is not None
-              and "max_response_length" not in prompt_item
-          ):
-            prompt_item["max_response_length"] = self.max_response_length
-          prompt_id = prompt_item["prompt_id"]
-        elif hasattr(prompt_item, "prompt_id"):
-          prompt_id = prompt_item.prompt_id
-        else:
-          prompt_id = f"prompt_{prompt_idx}"
-          prompt_item = {
-              "prompt": prompt_item,
-              "prompt_id": prompt_id,
-          }
-          if self.max_response_length is not None:
-            prompt_item["max_response_length"] = self.max_response_length
-
-        if not await self.dispatch_window.admit(prompt_id):
-          continue
-        coordinates = tagging.prompt_coordinates(
-            prompt_idx, self.full_batch_size
+        prompt_id, normalized_item = _normalize_prompt_item(
+            prompt_idx, prompt_item, self.max_response_length
         )
-        prompt_item = tagging.tag_prompt(prompt_item, coordinates)
-        if self.opd_config is not None:
-          sampling = self.generation_args.as_kwargs()
-          overrides = (
-              prompt_item.get("generation_kwargs", {})
-              if isinstance(prompt_item, Mapping)
-              else getattr(prompt_item, "generation_kwargs", {})
+        # The window can fill while this loop waits for the dataset (starting
+        # a weight sync holds back one batch), so flush before `admit()` parks.
+        if pending and not self.dispatch_window.can_admit:
+          await self._dispatch_wave(pending)
+          pending = []
+        if await self.dispatch_window.admit(prompt_id):
+          coordinates = tagging.prompt_coordinates(
+              prompt_idx, self.full_batch_size
           )
-          sampling.update(overrides or {})
-          self._validate_opd_sampling(sampling)
-        logging.info(
-            "[pipeline] DISPATCH prompt_id=%s prompt_idx=%d batch_idx=%d"
-            " intra_batch_idx=%d policy_version=%d next_batch=%d",
-            prompt_id,
-            coordinates["prompt_idx"],
-            coordinates["batch_idx"],
-            coordinates["intra_batch_idx"],
-            self.policy_version,
-            self.dispatch_window.next_batch,
-        )
-        self._in_flight_rollouts += self.num_generations
-        dispatch_kwargs: dict[str, Any] = {
-            "num_generations": self.num_generations,
-            "policy_version": self.policy_version,
-        }
-        if self.generation_args is not None:
-          dispatch_kwargs["generation_args"] = self.generation_args
-        if self._relay is not None:
-          dispatch_kwargs["stage_routed_experts"] = True
-          dispatch_kwargs["max_response_length"] = self.max_response_length
-        await self.engine.dispatch_rollouts(
-            [prompt_item],
-            **dispatch_kwargs,
-        )
+          pending.append((
+              prompt_id,
+              coordinates,
+              tagging.tag_prompt(normalized_item, coordinates),
+          ))
+        # Flush at the wave cap, at prompt-batch boundaries, or whenever the
+        # dispatch window is full so pending prompts run before `admit()` parks.
+        is_batch_end = (prompt_idx + 1) % self.full_batch_size == 0
+        if pending and (
+            len(pending) >= _MAX_DISPATCH_BATCH_SIZE
+            or is_batch_end
+            or not self.dispatch_window.can_admit
+        ):
+          await self._dispatch_wave(pending)
+          pending = []
+      if pending:
+        await self._dispatch_wave(pending)
     finally:
       self._dispatch_done.set()
 
@@ -1184,16 +1314,35 @@ class StandardRLProgram(RLProgram):
   def _critique_group(
       self,
       group: Sequence[datatypes.TrajectoryItem],
-  ) -> ScoredGroup:
-    """Scores a trajectory group and builds its RLTrainerPayloads and ScoredGroup off-loop."""
+      rollout_ready_mono: float | None = None,
+  ) -> ScoredGroup | None:
+    """Scores a trajectory group and builds its RLTrainerPayloads and ScoredGroup off-loop.
+
+    Args:
+      group: Raw trajectory items of one prompt group.
+      rollout_ready_mono: Orchestrator monotonic timestamp when the group's
+        rollouts became ready, or `None` when unknown.
+
+    Returns:
+      The `ScoredGroup`, or `None` when `algo_config.drop_zero_variance_groups`
+      is on and the group's rewards tie.
+    """
+    critique_start = time.monotonic()
     rewards, group_reward_log_metrics = self._score_group(group)
-    # Pure OPD keeps task scores for reporting without creating task advantages.
-    training_rewards = (
-        [0.0] * len(rewards)
-        if self.opd_config is not None
+    is_pure_opd = (
+        self.opd_config is not None
         and self.opd_config.task_reward_coefficient == 0
-        else rewards
     )
+    if (
+        not is_pure_opd
+        and self.algo_config.drop_zero_variance_groups
+        and advantages_lib.tied_rewards(
+            rewards, [item.is_valid for item in group]
+        )
+    ):
+      return None
+    # Pure OPD keeps task scores for reporting without creating task advantages.
+    training_rewards = [0.0] * len(rewards) if is_pure_opd else rewards
     payloads = payload_builder.create_trainer_payloads(
         group,
         rewards=training_rewards,
@@ -1212,8 +1361,35 @@ class StandardRLProgram(RLProgram):
         payloads=tuple(payloads),
         items=tuple(items),
         rewards=tuple(rewards),
+        rollout_ready_mono=rollout_ready_mono,
+        critique_time_s=time.monotonic() - critique_start,
         reward_log_metrics=group_reward_log_metrics,
     )
+
+  def _drop_tied_group(self, group: list[datatypes.TrajectoryItem]) -> None:
+    """Drops a tied-reward group so a replacement prompt can be dispatched.
+
+    Frees the group's dispatch slot and staged MoE routing refs via
+    `_on_raw_group_filtered`, and counts the group and its trajectories for
+    step-end telemetry without holding the raw `TrajectoryItem`s in RAM.
+
+    Args:
+      group: Raw trajectory items of the dropped prompt group.
+
+    Raises:
+      RuntimeError: If `algo_config.max_consecutive_filtered_groups` groups in
+        a row were dropped.
+    """
+    logging.info(
+        "[pipeline] DROP reason=tied_rewards prompt_id=%s", group[0].prompt_id
+    )
+    self._on_raw_group_filtered(group)
+    self._tied_dropped_groups_count += 1
+    self._tied_dropped_trajectories_count += len(group)
+    self._consecutive_tied_groups += 1
+    limit = self.algo_config.max_consecutive_filtered_groups
+    if limit is not None and self._consecutive_tied_groups >= limit:
+      raise RuntimeError(f"Dropped {limit} zero-variance groups in a row.")
 
   async def critique_stage(self) -> None:
     """Stage 2: Scores rewards, PRMs, and reference KL logprobs."""
@@ -1221,11 +1397,12 @@ class StandardRLProgram(RLProgram):
     try:
       while True:
         try:
-          group = await self.raw_q.get_group()
-          if not group:
+          timed_group = await self.raw_q.get_timed_group()
+          if timed_group is None:
             break
         except Exception:
           break
+        group, rollout_ready_mono = timed_group
 
         if len(group) != self.num_generations:
           raise ValueError(
@@ -1233,7 +1410,13 @@ class StandardRLProgram(RLProgram):
               f" num_generations={self.num_generations}."
           )
 
-        scored_group = await asyncio.to_thread(self._critique_group, group)
+        scored_group = await asyncio.to_thread(
+            self._critique_group, group, rollout_ready_mono
+        )
+        if scored_group is None:
+          self._drop_tied_group(group)
+          continue
+        self._consecutive_tied_groups = 0
         if self._relay is not None:
           self._relay.release_unreferenced_critique_refs(
               group, scored_group.payloads
@@ -1292,7 +1475,7 @@ class StandardRLProgram(RLProgram):
   async def _drain_filtered_groups(
       self,
   ) -> list[list[datatypes.TrajectoryItem]]:
-    """Drains and returns all filtered groups from the raw trajectory queue."""
+    """Drains the groups dropped by `raw_q`."""
     return await self.raw_q.get_filtered_groups()
 
   def _collect_and_log_step_metrics(
@@ -1314,8 +1497,11 @@ class StandardRLProgram(RLProgram):
       log_step: int,
       sampler_agreement: dict[str, tuple[Any, list[Any]]] | None = None,
       filtered_groups: Sequence[Sequence[datatypes.TrajectoryItem]] = (),
+      tied_dropped_groups_count: int = 0,
+      tied_dropped_trajectories_count: int = 0,
       step_times: step_telemetry.StepTimes | None = None,
       reward_log_metrics: Sequence[RewardLogMetrics] = (),
+      trainer_data_waits: Sequence[tuple[float, float | None]] = (),
   ) -> dict[str, Any]:
     """Logs rollout, reward, trainer, and orchestrator metrics.
 
@@ -1435,8 +1621,10 @@ class StandardRLProgram(RLProgram):
           tag = "rollout/" + tag.removeprefix("generation/")
         self._log_metric(tag, val, log_step)
 
-    filtered_groups_count = len(filtered_groups)
-    filtered_trajectories_count = sum(len(g) for g in filtered_groups)
+    filtered_groups_count = len(filtered_groups) + tied_dropped_groups_count
+    filtered_trajectories_count = (
+        sum(len(g) for g in filtered_groups) + tied_dropped_trajectories_count
+    )
     self._log_metric(
         "rollout/filtered_groups_count",
         float(filtered_groups_count),
@@ -1512,7 +1700,7 @@ class StandardRLProgram(RLProgram):
     # --- 3. Perf & Orchestrator Metrics ---
     self._log_metric("perf/global_step_time", float(step_time_sec), log_step)
     orchestrator_stats = {
-        "policy_version": float(self.policy_version),
+        "policy_version": float(self.trainer_policy_version),
         "num_rollouts": float(num_rollouts),
         "num_microbatches": float(num_microbatches),
     }
@@ -1521,6 +1709,10 @@ class StandardRLProgram(RLProgram):
     if step_times is not None:
       for tag, val in dataclasses.asdict(step_times).items():
         self._log_metric(f"perf/{tag}", val, log_step)
+    for tag, val in step_telemetry.aggregate_trainer_data_wait(
+        trainer_data_waits
+    ).items():
+      self._log_metric(tag, val, log_step)
     if self.engine is not None:
       for tag, val in self.engine.fault_tolerance_metrics().items():
         self._log_metric(tag, val, log_step)
@@ -1548,12 +1740,13 @@ class StandardRLProgram(RLProgram):
     if trainer_metrics is not None:
       scalar_metrics = {}
       weighted_metrics = {}
+      aggregation_fns: dict[str, Callable[[Any], Any]] = {}
       if hasattr(trainer_metrics, "scalar_metrics"):
-        scalar_metrics.update(getattr(trainer_metrics, "scalar_metrics", {}))
+        scalar_metrics.update(trainer_metrics.scalar_metrics or {})
       if hasattr(trainer_metrics, "weighted_metrics"):
-        weighted_metrics.update(
-            getattr(trainer_metrics, "weighted_metrics", {})
-        )
+        weighted_metrics.update(trainer_metrics.weighted_metrics or {})
+      if hasattr(trainer_metrics, "aggregation_fns"):
+        aggregation_fns.update(trainer_metrics.aggregation_fns or {})
       if isinstance(trainer_metrics, dict):
         if (
             "scalar_metrics" in trainer_metrics
@@ -1561,77 +1754,64 @@ class StandardRLProgram(RLProgram):
         ):
           scalar_metrics.update(trainer_metrics.get("scalar_metrics") or {})
           weighted_metrics.update(trainer_metrics.get("weighted_metrics") or {})
+          aggregation_fns.update(trainer_metrics.get("aggregation_fns") or {})
         else:
           for k, v in trainer_metrics.items():
             if k == "metrics":
               continue
             scalar_metrics[k] = v
 
-      # Loss & Perplexity
-      raw_loss = scalar_metrics.pop(
-          "loss",
-          scalar_metrics.pop(
-              "trainer/loss", scalar_metrics.pop("actor/loss", None)
-          ),
-      )
-      if raw_loss is None and "loss" in weighted_metrics:
-        raw_loss = weighted_metrics.pop("loss")
-      elif raw_loss is None and "trainer/loss" in weighted_metrics:
-        raw_loss = weighted_metrics.pop("trainer/loss")
-      elif raw_loss is None and "actor/loss" in weighted_metrics:
-        raw_loss = weighted_metrics.pop("actor/loss")
+      def _reducer(key: str, clean_key: str) -> Callable[[Any], Any]:
+        return (
+            aggregation_fns.get(key)
+            or aggregation_fns.get(clean_key)
+            or metrics_logger_lib.default_scalar_reducer(clean_key)
+        )
 
-      loss_val = _extract_scalar(raw_loss)
+      def _pop_metric(clean_key: str, *dicts: dict[str, Any]) -> float | None:
+        for d in dicts:
+          for k in (clean_key, f"trainer/{clean_key}", f"actor/{clean_key}"):
+            if k in d and (val := d.pop(k)) is not None:
+              return _extract_scalar(val, aggregation_fn=_reducer(k, clean_key))
+        return None
+
+      def _log_aux(clean_key: str, val: float | None) -> None:
+        if val is None:
+          return
+        prefix = (
+            None
+            if clean_key.startswith(
+                metrics_logger_lib.TOP_LEVEL_METRIC_PREFIXES
+            )
+            else "actor"
+        )
+        self._log_metric(clean_key, val, log_step, prefix=prefix)
+
+      # Loss & Perplexity
+      loss_val = _pop_metric("loss", scalar_metrics, weighted_metrics)
       if loss_val is not None:
         self._log_metric("loss", loss_val, log_step, prefix="actor")
         perplexity_val = float(np.exp(loss_val))
         self._log_metric("perplexity", perplexity_val, log_step, prefix="actor")
 
-      # Learning Rate
-      raw_lr = scalar_metrics.pop(
-          "learning_rate",
-          scalar_metrics.pop(
-              "trainer/learning_rate",
-              scalar_metrics.pop("actor/learning_rate", None),
-          ),
-      )
-      lr_val = _extract_scalar(raw_lr)
-      if lr_val is not None:
-        self._log_metric("learning_rate", lr_val, log_step, prefix="actor")
-
-      # Grad Norm
-      raw_gn = scalar_metrics.pop(
-          "grad_norm",
-          scalar_metrics.pop(
-              "trainer/grad_norm", scalar_metrics.pop("actor/grad_norm", None)
-          ),
-      )
-      gn_val = _extract_scalar(raw_gn)
-      if gn_val is not None:
-        self._log_metric("grad_norm", gn_val, log_step, prefix="actor")
+      # Learning Rate & Grad Norm
+      for name in ("learning_rate", "grad_norm"):
+        if (val := _pop_metric(name, scalar_metrics)) is not None:
+          self._log_metric(name, val, log_step, prefix="actor")
 
       # Auxiliary weighted metrics
       for k, v in weighted_metrics.items():
-        val = _extract_scalar(v)
-        if val is not None:
-          clean_key = k.removeprefix("trainer/").removeprefix("actor/")
-          self._log_metric(clean_key, val, log_step, prefix="actor")
+        clean_key = k.removeprefix("trainer/").removeprefix("actor/")
+        _log_aux(clean_key, _extract_scalar(v))
 
       # Auxiliary scalar metrics
       for k, v in scalar_metrics.items():
         if k in ("perplexity", "trainer/perplexity", "actor/perplexity"):
           continue
-        val = _extract_scalar(v)
-        if val is not None:
-          clean_key = k.removeprefix("trainer/").removeprefix("actor/")
-          if clean_key.startswith((
-              "sampler_trainer/",
-              "sampler_is/",
-              "sampler_rs/",
-          )):
-            self._log_metric(clean_key, val, log_step)
-          else:
-            self._log_metric(clean_key, val, log_step, prefix="actor")
+        clean_key = k.removeprefix("trainer/").removeprefix("actor/")
+        _log_aux(
+            clean_key, _extract_scalar(v, aggregation_fn=_reducer(k, clean_key))
+        )
 
     # --- 5. Sampler/Trainer Agreement Metrics ---
     # Names are already namespaced (``sampler_trainer/*``, ``sampler_is/*``,
@@ -1679,11 +1859,10 @@ class StandardRLProgram(RLProgram):
       IS/RS weights and trainer logps when configured.
     """
     assert self.engine is not None
-    gen_temp = self.generation_args.temperature
     logps_req = datatypes.LogprobsRequest(
         prompt_tokens=batch.prompt_ids,
         completion_tokens=batch.completion_ids,
-        temperature=gen_temp if gen_temp is not None else 1.0,
+        temperature=self._rollout_temperature,
         model_role="actor",
         pad_id=self.pad_id,
         eos_id=self.eos_id,
@@ -1852,6 +2031,83 @@ class StandardRLProgram(RLProgram):
       del mb
       yield ready.pop(), pack_dt
 
+  @property
+  def trainer_policy_version(self) -> int:
+    """Policy version of the weights the trainer holds.
+
+    One ahead of `policy_version`, the version the rollouts serve, while a
+    weight sync round is in flight.
+    """
+    return self.policy_version + int(self._inflight_sync is not None)
+
+  def _commit_completed_sync(self, sync_task: asyncio.Task[int]) -> None:
+    """Publishes a committed round: rollout version, then dispatch capacity.
+
+    Also the round's done callback, so the rollouts' new version is dispatched
+    on without waiting for the next join. A failed or cancelled round stays
+    attached, and the next join raises it.
+    """
+    if (
+        self._inflight_sync is not sync_task
+        or sync_task.cancelled()
+        or sync_task.exception() is not None
+    ):
+      return
+    self._inflight_sync = None
+    new_version = sync_task.result()
+    self.policy_version = (
+        new_version if new_version is not None else self.policy_version + 1
+    )
+    self.dispatch_window.release()
+
+  async def _join_inflight_sync(self) -> None:
+    """Waits for the in-flight weight sync round, if any, and publishes it."""
+    sync_task = self._inflight_sync
+    if sync_task is None:
+      return
+    await sync_task
+    self._commit_completed_sync(sync_task)
+
+  async def _start_weight_sync(self) -> None:
+    """Starts a weight sync round; returns once the trainer may train again.
+
+    That is when the round reports the trainer's weights staged: the rest of
+    it reads only the staged copy. An on-policy program (`max_staleness == 0`)
+    has nothing to train on until the rollouts serve the new version, so it
+    waits for the commit.
+    """
+    assert self.engine is not None
+    # On-policy the trainer waits for the commit, so no early signal is needed.
+    source_prepared = asyncio.Event() if self.max_staleness > 0 else None
+    min_retained: int | None = None
+    if self._relay is not None:
+      min_retained = relay_coordinator.min_retained_policy_version(
+          self.policy_version + 1,
+          max_staleness=self.max_staleness,
+          max_version_span=self.max_version_span,
+      )
+    sync_task = asyncio.create_task(
+        self.engine.sync_weights(
+            role=datatypes.Role.ACTOR,
+            min_retained_policy_version=min_retained,
+            source_prepared=source_prepared,
+        )
+    )
+    # Attached before the first await: the trainer already holds the next
+    # version, so the dispatch lag must apply to every admission from here.
+    self._inflight_sync = sync_task
+    sync_task.add_done_callback(self._commit_completed_sync)
+    if source_prepared is not None:
+      staged = asyncio.create_task(source_prepared.wait())
+      try:
+        await asyncio.wait(
+            (sync_task, staged), return_when=asyncio.FIRST_COMPLETED
+        )
+      finally:
+        staged.cancel()
+    if source_prepared is None or sync_task.done():
+      await self._join_inflight_sync()
+
   async def train_stage(self) -> None:
     """Stage 3: Streaming gradient accumulation with RLTrainerPayloads."""
     assert self.engine is not None
@@ -1871,16 +2127,26 @@ class StandardRLProgram(RLProgram):
         await task
 
     async def _next_scored_group() -> ScoredGroup | None:
-      # Surface a failed in-flight `pending_prep` while waiting for the next
-      # group instead of stalling until that group arrives from `scored_q`.
+      # Surface a failed in-flight `pending_prep` or weight sync round while
+      # waiting for the next group instead of stalling until that group
+      # arrives from `scored_q`.
       get_task = asyncio.ensure_future(self.scored_q.get())
       try:
-        while (prep := pending_prep) is not None and not get_task.done():
+        while not get_task.done():
+          watched = [
+              task
+              for task in (pending_prep, self._inflight_sync)
+              if task is not None
+          ]
+          if not watched:
+            break
           await asyncio.wait(
-              (get_task, prep), return_when=asyncio.FIRST_COMPLETED
+              (get_task, *watched), return_when=asyncio.FIRST_COMPLETED
           )
-          if prep.done():
+          if pending_prep is not None and pending_prep.done():
             await _drain_pending_prep()
+          if self._inflight_sync is not None and self._inflight_sync.done():
+            await self._join_inflight_sync()
         return await get_task
       finally:
         get_task.cancel()
@@ -1905,7 +2171,12 @@ class StandardRLProgram(RLProgram):
         step_start_time = time.monotonic()
         step_times = step_telemetry.StepTimes()
         last_train_end_mono = 0.0
-        consumed_policy_version = self.policy_version
+        # Latest rollout-ready monotonic time among the groups consumed so far:
+        # a micro-batch can only be built once all of them were ready.
+        rollout_ready_mono: float | None = None
+        minibatch_prep_lags: list[float | None] = []
+        trainer_data_waits: list[tuple[float, float | None]] = []
+        consumed_policy_version = self.trainer_policy_version
 
         uncommitted_groups: list[list[datatypes.TrajectoryItem]] = []
         step_reward_log_metrics: list[RewardLogMetrics] = []
@@ -1939,7 +2210,7 @@ class StandardRLProgram(RLProgram):
               metadata={
                   "step": optimizer_step,
                   "global_step": self.step + 1,
-                  "policy_version": self.policy_version + 1,
+                  "policy_version": self.trainer_policy_version + 1,
                   "num_rollouts": num_rollouts,
                   "num_microbatches": num_microbatches,
                   **self.dispatch_window.checkpoint_metadata(
@@ -1953,6 +2224,7 @@ class StandardRLProgram(RLProgram):
 
         async def _prepare_and_enqueue_train(
             mb: batch_assembly.AssembledBatch,
+            mb_rollout_ready_mono: float | None,
         ) -> None:
           nonlocal num_microbatches
           batch = self._with_opd_attention_mask(mb.payload, mb.padding_stats)
@@ -1964,12 +2236,11 @@ class StandardRLProgram(RLProgram):
                   f"{type(batch).__name__}."
               )
             reference_start = time.monotonic()
-            gen_temp = self.generation_args.temperature
             ref_req = datatypes.LogprobsRequest(
                 request_id="reference_logps",
                 prompt_tokens=batch.prompt_ids,
                 completion_tokens=batch.completion_ids,
-                temperature=gen_temp if gen_temp is not None else 1.0,
+                temperature=self._rollout_temperature,
                 model_role="reference",
                 segment_ids=batch.segment_ids,
                 segment_positions=batch.segment_positions,
@@ -2022,6 +2293,11 @@ class StandardRLProgram(RLProgram):
               or len(pending_trains) >= _MAX_INFLIGHT_TRAIN_STEPS
           ):
             await _await_oldest_train()
+          minibatch_prep_lags.append(
+              None
+              if mb_rollout_ready_mono is None
+              else max(0.0, time.monotonic() - mb_rollout_ready_mono)
+          )
           pending_trains.append(
               asyncio.create_task(
                   self._timed_train_step(batch, apply_optimizer=is_final_batch)
@@ -2039,6 +2315,13 @@ class StandardRLProgram(RLProgram):
               self.on_step_begin(current_step)
 
             groups_consumed += 1
+            step_times.critique_time += scored_group.critique_time_s
+            group_ready_mono = scored_group.rollout_ready_mono
+            if group_ready_mono is not None and (
+                rollout_ready_mono is None
+                or group_ready_mono > rollout_ready_mono
+            ):
+              rollout_ready_mono = group_ready_mono
             group_items = list(scored_group.items)
             if scored_group.reward_log_metrics:
               step_reward_log_metrics.append(scored_group.reward_log_metrics)
@@ -2080,11 +2363,23 @@ class StandardRLProgram(RLProgram):
             await _drain_pending_prep()
             is_final_batch = mb.is_final_batch
             if is_final_batch:
-              await _prepare_and_enqueue_train(mb)
+              await _prepare_and_enqueue_train(mb, rollout_ready_mono)
               del mb
               await _drain_pending_trains()
               if isinstance(step_result, dict):
                 trainer_metrics = step_result.get("metrics")
+                if isinstance(trainer_metrics, datatypes.MetricsBuffer):
+                  waits = trainer_metrics.microbatch_data_waits
+                  if len(waits) == len(minibatch_prep_lags):
+                    trainer_data_waits.extend(
+                        (idle_s, None if lag_s is None else min(idle_s, lag_s))
+                        for idle_s, lag_s in zip(waits, minibatch_prep_lags)
+                    )
+                  else:
+                    trainer_data_waits.extend(
+                        (idle_s, None) for idle_s in waits
+                    )
+              minibatch_prep_lags.clear()
               final_minibatch_completed = True
               # TODO(tunix-dev): Configurable checkpointing frequency. Today we
               # checkpoint at the same frequency as the weight update.
@@ -2101,7 +2396,9 @@ class StandardRLProgram(RLProgram):
               if full_batch_complete:
                 await _maybe_save_checkpoint()
             else:
-              pending_prep = asyncio.create_task(_prepare_and_enqueue_train(mb))
+              pending_prep = asyncio.create_task(
+                  _prepare_and_enqueue_train(mb, rollout_ready_mono)
+              )
               del mb
               await asyncio.sleep(0)
               if pending_prep.done():
@@ -2116,6 +2413,8 @@ class StandardRLProgram(RLProgram):
           await _maybe_save_checkpoint()
 
         if not all_step_items:
+          self._tied_dropped_groups_count = 0
+          self._tied_dropped_trajectories_count = 0
           logging.info(
               "Dataset exhausted at step %d before max_steps.", current_step
           )
@@ -2128,24 +2427,13 @@ class StandardRLProgram(RLProgram):
           # TODO(tunix-dev): Split into drain/transfer/publish once
           # `sync_weights` reports per-phase times; draining in-flight rollouts
           # can dominate this.
+          # Charged here is only the time the trainer is held: the previous
+          # round still closing (at most one is in flight) plus this round up
+          # to its weights being staged, or to its commit when on-policy.
           sync_start = time.monotonic()
-          min_retained: int | None = None
-          if self._relay is not None:
-            min_retained = relay_coordinator.min_retained_policy_version(
-                self.policy_version + 1,
-                max_staleness=self.max_staleness,
-                max_version_span=self.max_version_span,
-            )
-          new_version = await self.engine.sync_weights(
-              role=datatypes.Role.ACTOR,
-              min_retained_policy_version=min_retained,
-          )
+          await self._join_inflight_sync()
+          await self._start_weight_sync()
           step_times.weight_sync_time += time.monotonic() - sync_start
-          self.policy_version = (
-              new_version
-              if new_version is not None
-              else self.policy_version + 1
-          )
 
         # Before `commit()`, which will eventually take ownership of the groups.
         generation_metrics = _generation_metrics(uncommitted_groups)
@@ -2153,7 +2441,9 @@ class StandardRLProgram(RLProgram):
             "[pipeline] COMMIT step=%d batch_idx=%s consumed_version=%d"
             " rollout_versions=%s groups=%s",
             current_step,
-            self.dispatch_window.next_batch,
+            # The trained batch: the cursor lags it while a round is in flight.
+            self.dispatch_window.next_batch
+            + int(self._inflight_sync is not None),
             consumed_policy_version,
             [_group_latest_policy_version(g) for g in uncommitted_groups if g],
             [
@@ -2167,6 +2457,16 @@ class StandardRLProgram(RLProgram):
 
         step_time_sec = time.monotonic() - step_start_time
 
+        tied_dropped_groups_count = self._tied_dropped_groups_count
+        tied_dropped_trajectories_count = self._tied_dropped_trajectories_count
+        self._tied_dropped_groups_count = 0
+        self._tied_dropped_trajectories_count = 0
+        if self.algo_config.drop_zero_variance_groups:
+          self._log_metric(
+              "rollout/tied_rewards_dropped_groups_count",
+              float(tied_dropped_groups_count),
+              current_step,
+          )
         filtered_groups = await self._drain_filtered_groups()
         if self._relay is not None:
           await self._relay.flush_releases()
@@ -2189,8 +2489,11 @@ class StandardRLProgram(RLProgram):
             log_step=current_step,
             sampler_agreement=step_sampler_agreement,
             filtered_groups=filtered_groups,
+            tied_dropped_groups_count=tied_dropped_groups_count,
+            tied_dropped_trajectories_count=tied_dropped_trajectories_count,
             step_times=step_times,
             reward_log_metrics=step_reward_log_metrics,
+            trainer_data_waits=trainer_data_waits,
         )
         del filtered_groups
         self._log_consumed_trajectories(
@@ -2201,7 +2504,9 @@ class StandardRLProgram(RLProgram):
 
         self.last_step_result = RLStepResult(
             step=current_step,
-            policy_version=self.policy_version,
+            # The version this step produced. The rollouts serve it once the
+            # step's sync round commits, which may be after this result.
+            policy_version=self.trainer_policy_version,
             num_rollouts=num_rollouts,
             num_microbatches=num_microbatches,
             reward_mean=metrics_summary["reward_mean"],
@@ -2232,7 +2537,15 @@ class StandardRLProgram(RLProgram):
         # `in_flight_prompts` on waking, and waking it on the old step would
         # park it again with no one left to set the event.
         self.dispatch_window.release()
+      # The last step's round: the program is not done until the rollouts
+      # serve the final weights, and a failure in it must not pass silently.
+      await self._join_inflight_sync()
     finally:
+      if self._inflight_sync is not None:
+        sync_task, self._inflight_sync = self._inflight_sync, None
+        sync_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+          await sync_task
       if pending_prep is not None:
         pending_prep.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -2282,9 +2595,7 @@ class StandardRLProgram(RLProgram):
           eos_id=self.eos_id,
           can_fuse_agreement_in_loss=self.can_fuse_agreement_in_loss,
           precompile=self.precompile_trainer,
-          return_routed_experts=bool(
-              self.generation_args.return_routed_experts
-          ),
+          return_routed_experts=self._rollout_returns_routed_experts,
       )
 
       if self.sync_weights:
@@ -2327,6 +2638,9 @@ class StandardRLProgram(RLProgram):
         await asyncio.gather(*tasks, return_exceptions=True)
       with self._assembler_lock:
         self.assembler.reset()
+      self._tied_dropped_groups_count = 0
+      self._tied_dropped_trajectories_count = 0
+      self._consecutive_tied_groups = 0
       if self._relay is not None:
         await self._relay.teardown(suppress_errors=not completed_cleanly)
 

@@ -277,7 +277,7 @@ class VanillaSampler(
       self.raiden_sync_delegate = (
           raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
               server_id=self.server_id,
-              partial_rollout=self.config.partial_rollout,
+              auto_h2d=self.config.weight_sync_auto_h2d,
           )
       )
 
@@ -878,10 +878,9 @@ class VanillaSampler(
       max_audio_length: int | None = None,
       max_audio_clips: int | None = None,
       require_unfiltered: bool = False,
-      **kwargs,
   ) -> (
       base_sampler_lib.SamplingResponse
-      | list[base_sampler_lib.SamplingResponse]
+      | Sequence[base_sampler_lib.SamplingResponse]
   ):
     """Generates completions for a single SamplingRequest or a batch.
 
@@ -917,7 +916,6 @@ class VanillaSampler(
       require_unfiltered: Require actual temperature-one full-distribution
         sampling and token logprobs for OPD. Checks the worker's static decode
         configuration, which owns sampling on this backend.
-      **kwargs: Additional unused keyword arguments.
 
     Returns:
       A single SamplingResponse or a list of SamplingResponse objects.
@@ -935,7 +933,6 @@ class VanillaSampler(
           tuple(forbidden_tokens) if forbidden_tokens is not None else None
       )
       utils.validate_unfiltered_sampling({
-          **kwargs,
           'temperature': self.config.temperature,
           'top_p': self.config.top_p,
           'top_k': 0 if self.config.top_k is None else self.config.top_k,
@@ -948,7 +945,6 @@ class VanillaSampler(
         raise ValueError('OPD requires unpadded completion-only output.')
       if images is not None or audios is not None:
         raise ValueError('OPD currently supports text-only sampling.')
-    del kwargs
     is_sequence = not isinstance(
         sampling_requests, base_sampler_lib.SamplingRequest
     )
@@ -972,9 +968,13 @@ class VanillaSampler(
         prompt_token_ids_batch.append(prompt)
 
       max_tokens = (
-          req.sampling_params.max_tokens
-          if req.sampling_params is not None
-          else self.config.max_tokens_to_generate
+          req.max_tokens
+          if req.max_tokens is not None
+          else (
+              req.sampling_params.max_tokens
+              if req.sampling_params is not None
+              else self.config.max_tokens_to_generate
+          )
       )
       max_gen_steps_list.append(max_tokens)
 

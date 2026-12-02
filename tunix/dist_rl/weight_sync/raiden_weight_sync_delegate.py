@@ -16,11 +16,14 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 import os
-from typing import Any, List, Mapping
+from typing import Any, List, Mapping, Protocol
 
 from absl import logging
 import jax
+from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.weight_sync import raiden_synchronizer
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 
@@ -133,21 +136,59 @@ def canonicalize_variable_names(entry: Mapping[str, Any]) -> Mapping[str, Any]:
   return out
 
 
-def _free_kv_cache_during_weight_sync(sampler: Any) -> bool:
-  """Whether `sampler` wants its KV cache freed around the weight sync.
+class DestinationWeightSynchronizer(Protocol):
+  """Structural contract for destination-side weight synchronizers."""
 
-  Mirrors `VllmConfig.free_kv_cache_during_weight_sync`; samplers without
-  that setting keep the historical free/re-allocate behaviour.
-  """
-  config = getattr(sampler, "config", None)
-  return bool(getattr(config, "free_kv_cache_during_weight_sync", True))
+  @property
+  def bound(self) -> bool:
+    ...
+
+  def bind(self, state: Any) -> None:
+    ...
+
+  def h2d(
+      self, sync_request: datatypes.WeightSyncRequest | None = None
+  ) -> None:
+    ...
+
+  def apply_to_sampler(self, sampler: Any) -> None:
+    ...
+
+  def abort(
+      self, sync_request: datatypes.WeightSyncRequest | None = None
+  ) -> None:
+    ...
+
+  def work_unit_metadata(self) -> Any:
+    ...
+
+  def metrics(self) -> Mapping[str, Any]:
+    ...
+
+  def checksums(self) -> Mapping[str, float | int]:
+    ...
 
 
-def _partial_rollout_enabled(sampler: Any, default: bool = False) -> bool:
-  """Whether `sampler` has partial-rollout (in-flight weight updates) enabled."""
-  config = getattr(sampler, "config", None)
-  flag = getattr(config, "partial_rollout", False)
-  return bool(default or (isinstance(flag, bool) and flag))
+async def _to_thread_uninterruptible(
+    fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+) -> Any:
+  """Runs `fn` in a worker thread, keeping caller locks held until it exits."""
+  task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+  cancel_exc: asyncio.CancelledError | None = None
+  while not task.done():
+    try:
+      await asyncio.wait((task,))
+    except asyncio.CancelledError as exc:
+      cancel_exc = exc
+  if cancel_exc is not None:
+    if not task.cancelled():
+      err = task.exception()
+      if err is not None:
+        logging.warning(
+            "Worker thread for %r raised after cancellation: %r", fn, err
+        )
+    raise cancel_exc
+  return task.result()
 
 
 class RaidenWeightSyncDelegate:
@@ -157,6 +198,10 @@ class RaidenWeightSyncDelegate:
   sampler's transformer state to the raiden transport, the transfer lands
   in host staging, and weight_sync installs it on device.
 
+  The transport is any synchronizer implementing `DestinationWeightSynchronizer`
+  (`bind`/`h2d`/`apply_to_sampler`/`abort`): Raiden by default, or an injected
+  `synchronizer` (e.g. a checkpoint-staged `FSSynchronizer`).
+
   Caveat: the transport binds the live transformer state directly, so
   weight_sync writes into the serving copy rather than a shadow buffer.
   Serving is protected by the manager's closed-admission window, but an
@@ -165,32 +210,43 @@ class RaidenWeightSyncDelegate:
 
   def __init__(
       self,
-      *args,
+      *,
       worker_index: int = 0,
       server_id: str = "rollout",
-      partial_rollout: bool = False,
-      **kwargs,
+      auto_h2d: bool = True,
+      synchronizer: DestinationWeightSynchronizer | None = None,
   ):
-    del args, kwargs
+    if not isinstance(auto_h2d, bool):
+      raise TypeError(f"auto_h2d must be a bool, got {auto_h2d!r}")
     # TODO(tunix-dev): add a lock when enabling multiple samplers in one worker.
+    # The bound sampler's `config` (a `RolloutConfig`) is the source of truth
+    # for `partial_rollout` and `rollout_vllm_free_kv_cache_during_weight_sync`.
     self._sampler = None
-    self.partial_rollout: bool = bool(partial_rollout)
+    self._auto_h2d = auto_h2d
 
-    self._synchronizers: List[Any] = [
-        raiden_synchronizer.RaidenSynchronizer(
-            job_name=server_id,
-            worker_index=worker_index,
-            auto_h2d=True,
-        )
-    ]
+    # TODO(tunix-dev): Collapse `_synchronizers` to a single synchronizer once
+    # multi-sampler-per-worker is ruled out.
+    if synchronizer is None:
+      synchronizer = raiden_synchronizer.RaidenSynchronizer(
+          job_name=server_id,
+          worker_index=worker_index,
+          auto_h2d=auto_h2d,
+          is_destination=True,
+      )
+    self._synchronizers: List[DestinationWeightSynchronizer] = [synchronizer]
     self._version = 0
+    self._pending_version: int | None = None
+    self._kv_cache_freed = False
+    self._sync_lock = asyncio.Lock()
     self._tracker = weight_sync_coordinator.WorkerRoundTracker()
 
   def is_bounded(
       self,
   ) -> bool:
-    """Returns whether all managed synchronizers are bound."""
-    return all(s.bound for s in self._synchronizers)
+    """Returns whether every managed synchronizer exists and is bound."""
+    return bool(self._synchronizers) and all(
+        s.bound for s in self._synchronizers
+    )
 
   async def bind_weight_sync(
       self,
@@ -201,15 +257,16 @@ class RaidenWeightSyncDelegate:
   ) -> Any:
     """Binds destination-side transport resources for weight sync."""
     del sync_request, kwargs
-    if sampler is not None:
-      self._sampler = sampler
+    async with self._sync_lock:
+      if sampler is not None:
+        self._sampler = sampler
 
-    for sync in self._synchronizers:
-      # The state arrays never change, so one bind covers every round.
-      if not sync.bound:
-        sync.bind(state)
+      for sync in self._synchronizers:
+        # The state arrays never change, so one bind covers every round.
+        if not sync.bound:
+          sync.bind(state)
 
-    return True
+      return True
 
   async def get_weight_sync_metadata(self, **kwargs) -> Any:
     """Retrieves destination worker metadata for the sync coordinator."""
@@ -220,94 +277,122 @@ class RaidenWeightSyncDelegate:
     extra = getattr(sync_request, "extra_config", None) or {}
     return extra.get("req_id") is not None
 
-  async def pre_weight_sync(self, sync_request: Any = None, **kwargs) -> Any:
+  async def pre_weight_sync(
+      self, sync_request: datatypes.WeightSyncRequest, **kwargs
+  ) -> Any:
     """Pre-sync phase hook executed before weight transfer begins."""
-    use_partial = _partial_rollout_enabled(
-        self._sampler,
-        default=bool(kwargs.get("partial_rollout", self.partial_rollout)),
-    )
-    if self._has_round(sync_request):
-      if not self._tracker.admit(sync_request, "prepared"):
-        return True
-      self._tracker.complete(sync_request, "prepared")
+    del kwargs
+    async with self._sync_lock:
+      if self._has_round(sync_request):
+        if not self._tracker.admit(sync_request, "prepared"):
+          return True
 
-    if self._sampler is None:
-      raise RuntimeError("Sampler is not available for weight sync")
+      if self._sampler is None:
+        raise RuntimeError("Sampler is not available for weight sync")
 
-    if use_partial:
-      pass
-    elif _free_kv_cache_during_weight_sync(self._sampler):
-      self._sampler.delete_cache()
-    else:
-      # The KV pool stays allocated; only its stale prefix entries go.
-      self._sampler.reset_prefix_cache()
-    jax.effects_barrier()
+      config = self._sampler.config
+      if config.partial_rollout:
+        pass
+      elif config.rollout_vllm_free_kv_cache_during_weight_sync:
+        self._sampler.delete_cache()
+        self._kv_cache_freed = True
+      else:
+        # The KV pool stays allocated; only its stale prefix entries go.
+        self._sampler.reset_prefix_cache()
+      jax.effects_barrier()
 
-    return True
+      if self._has_round(sync_request):
+        self._tracker.complete(sync_request, "prepared")
 
-  async def weight_sync(self, sync_request: Any = None, **kwargs) -> Any:
+      return True
+
+  async def weight_sync(
+      self, sync_request: datatypes.WeightSyncRequest, **kwargs
+  ) -> Any:
     """Executes weight installation on device from host staging buffer."""
     del kwargs
-    if self._has_round(sync_request):
-      if not self._tracker.admit(sync_request, "h2d_done"):
-        return self._version
+    async with self._sync_lock:
+      if self._has_round(sync_request):
+        if not self._tracker.admit(sync_request, "h2d_done"):
+          return (
+              self._pending_version
+              if self._pending_version is not None
+              else self._version
+          )
 
-    for sync in self._synchronizers:
-      if not sync.bound:
+      if not self.is_bounded():
         raise RuntimeError("bind_weight_sync must run before weight_sync")
-      # auto_h2d installs chunks as they arrive; this call is the round's
-      # awaited install, so completion is guaranteed before checksums/post.
-      sync.h2d()
-      if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
-        logging.info("destination checksums: %s", sync.checksums())
-    version = getattr(sync_request, "policy_version", None)
-    self._version = (
-        int(version) if version is not None else self._version + 1
-    )
-
-    if self._has_round(sync_request):
-      self._tracker.complete(sync_request, "h2d_done")
-
-    return self._version
-
-  async def post_weight_sync(self, sync_request: Any = None, **kwargs) -> Any:
-    """Post-sync phase hook executed after weight installation completes."""
-    use_partial = _partial_rollout_enabled(
-        self._sampler,
-        default=bool(kwargs.get("partial_rollout", self.partial_rollout)),
-    )
-    if self._has_round(sync_request):
-      if not self._tracker.admit(sync_request, "committed"):
-        return True
-
-    if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
+      uuid = None if self._auto_h2d else round_uuid(sync_request)
       for sync in self._synchronizers:
-        logging.info("raiden metrics: %s", sync.metrics())
+        # With auto_h2d=True, chunks install as they arrive and h2d() awaits
+        # installation; with auto_h2d=False, transfer staged weights in host
+        # DRAM and h2d(uuid=...) waits for that round's transfer before copying
+        # to HBM.
+        if uuid is None:
+          await _to_thread_uninterruptible(sync.h2d, sync_request=sync_request)
+        else:
+          await _to_thread_uninterruptible(
+              sync.h2d, sync_request=sync_request, uuid=uuid
+          )
+        if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
+          logging.info("destination checksums: %s", sync.checksums())
+      self._pending_version = sync_request.policy_version
 
-    if self._sampler is None:
-      raise RuntimeError("Sampler is not available for weight sync")
+      if self._has_round(sync_request):
+        self._tracker.complete(sync_request, "h2d_done")
 
-    if (
-        _free_kv_cache_during_weight_sync(self._sampler)
-        and not use_partial
-    ):
-      self._sampler.reinitialize_cache()
-    else:
-      self._sampler.refresh_state_leaves()
+      return self._pending_version
 
-    if self._has_round(sync_request):
-      self._tracker.complete(sync_request, "committed")
+  async def post_weight_sync(
+      self, sync_request: datatypes.WeightSyncRequest, **kwargs
+  ) -> Any:
+    """Post-sync phase hook executed after weight installation completes."""
+    del kwargs
+    async with self._sync_lock:
+      if self._has_round(sync_request):
+        if not self._tracker.admit(sync_request, "committed"):
+          return True
 
-    return True
+      if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
+        for sync in self._synchronizers:
+          logging.info("raiden metrics: %s", sync.metrics())
 
-  async def abort_weight_sync(self, sync_request: Any = None, **kwargs) -> Any:
+      if self._sampler is None:
+        raise RuntimeError("Sampler is not available for weight sync")
+
+      for sync in self._synchronizers:
+        await _to_thread_uninterruptible(sync.apply_to_sampler, self._sampler)
+      if self._kv_cache_freed:
+        self._sampler.reinitialize_cache()
+        self._kv_cache_freed = False
+      else:
+        self._sampler.refresh_state_leaves()
+      self._version = sync_request.policy_version
+      self._pending_version = None
+
+      if self._has_round(sync_request):
+        self._tracker.complete(sync_request, "committed")
+
+      return True
+
+  async def abort_weight_sync(
+      self, sync_request: datatypes.WeightSyncRequest, **kwargs
+  ) -> Any:
     """Safely handles abort of weight sync round."""
     del kwargs
-    if self._has_round(sync_request):
-      if not self._tracker.admit(sync_request, "aborted"):
-        return False
-      self._tracker.complete(sync_request, "aborted")
-    return True
+    async with self._sync_lock:
+      if self._has_round(sync_request):
+        if not self._tracker.admit(sync_request, "aborted"):
+          return False
+      for sync in self._synchronizers:
+        sync.abort(sync_request)
+      self._pending_version = None
+      if self._kv_cache_freed and self._sampler is not None:
+        self._sampler.reinitialize_cache()
+        self._kv_cache_freed = False
+      if self._has_round(sync_request):
+        self._tracker.complete(sync_request, "aborted")
+      return True
 
   def get_weight_sync_status(self) -> Mapping[str, Any]:
     """Reports worker-side round status for coordinator recovery checks."""
