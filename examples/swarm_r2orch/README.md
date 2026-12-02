@@ -66,3 +66,31 @@ Both **SW3** (`hy-swarm-r2o-run1`, 32-chip `v5p`, `32 × 4 = 12,800` episodes) a
 | **Heldout Macro (`126`)** | `53.96 / 57.55` | **`58.39 / 64.06`** *(Step 60: `59.24 / 63.28`)* | **`55.08 / 57.50`** *(Step 20: `53.96 / 61.61`, Step 40: `55.99 / 58.39`)* | `100.0%` finish rate, `-16.1%` cost; Step 60 `HotpotQA` **`70.31 / 71.88`** |
 | **Locked Test IID Macro (`414`)** | `44.30 / 47.47` | **`47.03`** / `48.79` | `45.81` / **`48.98`** | **Best `pass@2` (`48.98`)**, **best `MBPP+` (`72.27 / 73.44`)**, **best `MedQA pass@2` (`71.88`)**, `100.0%` finish, `-22.5%` cost |
 | **Locked Test OOD Macro (`256`)** | `42.77 / 48.05` | **`44.53 / 50.78`** | `43.16 / 46.88` | **`MATH-Hard`: `60.55 / 66.41` (`+6.25 / +7.03` pp over Base)**, `100.0%` finish, lowest cost (`0.205`) |
+
+## Option 5 Full-Paper `Qwen3.5-9B` Stack (`paper_train.py` + `paper_fp32_director.py`)
+
+For full-paper 7-domain reproduction (`AIME`, `HotpotQA`, `MedQA`, `MBPP+`, `GAIA`, `ALFWorld`, `WebShop` + OOD `MATH-Hard`, `MuSiQue`, `ToolBench`) on **128 TPU `v5p` chips** (`16` train + `16` Wiki-18 HBM retrieval + `32` `float32` Director + `64` frozen Worker), use `examples/swarm_r2orch/paper_train.py`:
+
+- **`paper_fp32_director.py`**: Native `float32` `BatchingFp32DirectorSampler` with on-TPU FP32 LoRA merge (`465 MB` adapter sync vs `36 GB` full weights) and Option 5 L3 `ServingFidelity` gate (`max|lp_serve - lp_train| <= 1e-4`, verified `2.98e-6` on TPU).
+- **`paper_retrieval.py`**: On-TPU HBM-sharded `Wiki-18` (`21M` passages, E5-base-v2) dense retrieval server.
+- **`paper_lora.py`, `paper_trainer.py`, `paper_serving.py`, `paper_eval.py`**: Hybrid GDN + full-attention `Qwen3.5-9B` LoRA, two-timescale Director + Proposer training, and zero-skill evaluation.
+
+```bash
+python -m examples.swarm_r2orch.paper_train \
+  --mode train \
+  --data-root /path/to/r2orch-9b-data \
+  --upstream-root /path/to/R2Orch \
+  --run-root /tmp/r2orch-9b-opt5 \
+  --cycles 200 --eval-every 25 \
+  --director-fidelity fp32_native \
+  --iid-runs 2 --ood-runs 2 --eval-base
+```
+
+### Verified TPU v5p `Qwen3.5-9B` Results (`200` Cycles, Zero-Skill Deployment, `12,288` Locked Test Ceiling)
+
+| Suite (`k=2`, `skill_context=""`) | Untrained Base | Run 1 (`bf16` Director, `120` cycles) | **Option 5 Run 2 (`fp32_native` Director, `200` cycles)** | Gain vs Base / vs Run 1 |
+| :--- | :---: | :---: | :---: | :---: |
+| **Heldout Macro** (`6` domains) | `19.30%` | `38.94%` (peak `42.20%`) | **`40.17%`** *(Peak C49 `45.97%`, C149 `45.94%`)* | **`+20.87 pp`** (`+26.67 pp` peak) |
+| **Locked Test IID Macro** (`7` domains) | `17.32%` | `31.90%` | **`38.41%`** | **`+21.09 pp`** / **`+6.51 pp`** |
+| **Locked Test OOD Macro** (`3` domains) | `21.09%` | `35.42%` | **`43.75%`** | **`+22.66 pp`** / **`+8.33 pp`** |
+

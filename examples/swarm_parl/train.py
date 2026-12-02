@@ -441,7 +441,7 @@ def parse_args() -> argparse.Namespace:
   p.add_argument("--pareto-budgets", default="4,8,12,16,20")
   p.add_argument("--hbm-utilization", type=float, default=0.60)
   p.add_argument("--unlink-staged-weights", action="store_true")
-  p.add_argument("--wandb-name", default="haoyugao-parl-v3-qwen3-32b")
+  p.add_argument("--wandb-name", default="parl-v3-qwen3-32b")
   return p.parse_args()
 
 
