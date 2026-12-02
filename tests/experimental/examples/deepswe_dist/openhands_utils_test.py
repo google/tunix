@@ -18,10 +18,16 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import os
+import pathlib
 import re
 import shlex
+import shutil
+import subprocess
+import tempfile
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from tunix.experimental.examples.deepswe_dist import openhands_utils
 
 
@@ -190,6 +196,193 @@ class OpenhandsUtilsTest(absltest.TestCase):
     self.assertEqual(runtime.setup_env_calls, 1)
     self.assertEmpty(runtime.applied_patches)
     self.assertFalse(any("git apply" in cmd for _, cmd in runtime.commands))
+
+
+@dataclasses.dataclass
+class _FakeCommandResult:
+  stdout: str
+  stderr: str
+  exit_code: int
+
+
+class _RewrittenPathWorkspace:
+  """Runs OpenHands commands locally, mapping `/testbed` to a temp repo."""
+
+  def __init__(
+      self, repo_dir: str, home_dir: str, path_prefix: str | None = None
+  ):
+    self._repo_dir = repo_dir
+    self._env = {**os.environ, "HOME": home_dir}
+    if path_prefix:
+      self._env["PATH"] = f"{path_prefix}:{self._env.get('PATH', '')}"
+
+  def execute_command(
+      self, command: str, timeout: float = 60.0
+  ) -> _FakeCommandResult:
+    proc = subprocess.run(
+        ["/bin/sh", "-c", command.replace("/testbed", self._repo_dir)],
+        env=self._env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return _FakeCommandResult(proc.stdout, proc.stderr, proc.returncode)
+
+
+class _FailingWorkspace:
+  """Workspace whose commands all fail."""
+
+  def execute_command(
+      self, command: str, timeout: float = 60.0
+  ) -> _FakeCommandResult:
+    del command, timeout
+    return _FakeCommandResult(stdout="", stderr="permission denied", exit_code=1)
+
+
+@dataclasses.dataclass
+class _TaskRepo:
+  path: str
+  old_sha: str
+  base_sha: str
+  future_sha: str
+
+
+def _git(cwd: str, *args: str) -> str:
+  return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+
+def _create_task_repo(root_dir: str) -> _TaskRepo:
+  """Builds a clone checked out at base_commit, like an R2E-Gym task image."""
+  upstream = os.path.join(root_dir, "upstream")
+  clone = os.path.join(root_dir, "clone")
+  os.makedirs(upstream)
+  _git(upstream, "init", "-q", "-b", "main")
+  _git(upstream, "config", "user.email", "jdoe@example.com")
+  _git(upstream, "config", "user.name", "John Doe")
+  module = pathlib.Path(upstream, "module.py")
+
+  module.write_text("VALUE = 0\n", encoding="utf-8")
+  _git(upstream, "add", ".")
+  _git(upstream, "commit", "-qm", "old")
+  _git(upstream, "tag", "v0.9")
+  old_sha = _git(upstream, "rev-parse", "HEAD")
+
+  module.write_text("VALUE = 1\n", encoding="utf-8")
+  _git(upstream, "commit", "-qam", "base")
+  base_sha = _git(upstream, "rev-parse", "HEAD")
+
+  module.write_text("VALUE = 42  # FUTURE_GOLD_SENTINEL\n", encoding="utf-8")
+  _git(upstream, "commit", "-qam", "FUTURE_COMMIT_MESSAGE_SENTINEL")
+  _git(upstream, "tag", "v2.0")
+  future_sha = _git(upstream, "rev-parse", "HEAD")
+  _git(upstream, "gc", "--quiet")
+
+  subprocess.run(
+      ["git", "clone", "--quiet", f"file://{upstream}", clone], check=True
+  )
+  _git(clone, "branch", "old", old_sha)
+  _git(clone, "checkout", "--quiet", base_sha)
+  return _TaskRepo(clone, old_sha, base_sha, future_sha)
+
+
+def _write_git_shim_failing_once_on(shim_dir: str, subcommand: str) -> None:
+  """Writes a `git` wrapper that fails the first `subcommand` call only."""
+  real_git = shutil.which("git")
+  os.makedirs(shim_dir, exist_ok=True)
+  marker = os.path.join(shim_dir, "failed_once")
+  shim = pathlib.Path(shim_dir, "git")
+  shim.write_text(
+      "#!/bin/sh\n"
+      f'for a in "$@"; do if [ "$a" = "{subcommand}" ] && [ ! -e {marker} ];'
+      f" then touch {marker}; exit 1; fi; done\n"
+      f'exec {real_git} "$@"\n',
+      encoding="utf-8",
+  )
+  shim.chmod(0o755)
+
+
+class DeepResetToBaseCommitTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    if shutil.which("git") is None:
+      self.skipTest("git binary is unavailable in test environment")
+    self._tmpdir = tempfile.TemporaryDirectory()
+    self.addCleanup(self._tmpdir.cleanup)
+    self.root_dir = self._tmpdir.name
+    self.repo = _create_task_repo(self.root_dir)
+    self.home = os.path.join(self.root_dir, "home")
+    os.makedirs(self.home)
+
+  def _refs(self) -> dict[str, str]:
+    out = _git(
+        self.repo.path, "for-each-ref", "--format=%(refname) %(objectname)"
+    )
+    return dict(line.split() for line in out.splitlines())
+
+  def _assert_future_unreachable(self):
+    path, future = self.repo.path, self.repo.future_sha
+    self.assertNotIn(
+        "FUTURE_COMMIT_MESSAGE_SENTINEL", _git(path, "log", "--all")
+    )
+    self.assertNotIn(future, _git(path, "reflog", "--all"))
+    cat = subprocess.run(
+        ["git", "-C", path, "cat-file", "-e", future], check=False
+    )
+    self.assertNotEqual(cat.returncode, 0)
+    self.assertEqual(_git(path, "rev-parse", "HEAD"), self.repo.base_sha)
+    self.assertEqual(_git(path, "symbolic-ref", "HEAD"), "refs/heads/main")
+
+  @parameterized.named_parameters(
+      ("setup_openhands_workspace", "openhands"),
+      ("hide_r2e_tests_for_rollout", "r2egym"),
+  )
+  def test_workspace_init_removes_history_after_base_commit(self, mode: str):
+    ws = _RewrittenPathWorkspace(self.repo.path, self.home)
+    entry = {"base_commit": self.repo.base_sha}
+
+    if mode == "openhands":
+      openhands_utils.setup_openhands_workspace(ws, entry)
+    else:
+      openhands_utils.hide_r2e_tests_for_rollout(ws, entry)
+
+    self._assert_future_unreachable()
+    self.assertEqual(
+        self._refs(),
+        {
+            "refs/heads/main": self.repo.base_sha,
+            "refs/heads/old": self.repo.old_sha,
+            "refs/tags/v0.9": self.repo.old_sha,
+        },
+    )
+
+    pathlib.Path(self.repo.path, "module.py").write_text(
+        "VALUE = 7\n", encoding="utf-8"
+    )
+    patch = openhands_utils.extract_agent_patch(
+        ws, base_commit=self.repo.base_sha, workspace_path=self.repo.path
+    )
+    self.assertIn("-VALUE = 1", patch)
+    self.assertIn("+VALUE = 7", patch)
+    self.assertNotIn("FUTURE_GOLD_SENTINEL", patch)
+
+  def test_falls_back_to_batch_delete_when_careful_pass_fails(self):
+    shim_dir = os.path.join(self.root_dir, "shim")
+    _write_git_shim_failing_once_on(shim_dir, "repack")
+    ws = _RewrittenPathWorkspace(self.repo.path, self.home, shim_dir)
+
+    openhands_utils.deep_reset_to_base_commit(ws, self.repo.base_sha)
+
+    self._assert_future_unreachable()
+    self.assertEqual(self._refs(), {"refs/heads/main": self.repo.base_sha})
+
+
+class DeepResetErrorTest(absltest.TestCase):
+
+  def test_raises_when_removing_remotes_fails(self):
+    with self.assertRaisesRegex(RuntimeError, "remove git remotes"):
+      openhands_utils.setup_openhands_workspace(_FailingWorkspace(), {})
 
 
 if __name__ == "__main__":
