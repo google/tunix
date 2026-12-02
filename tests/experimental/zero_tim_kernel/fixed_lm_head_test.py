@@ -13,7 +13,6 @@
 # limitations under the License.
 """Tests for fixed_lm_head (CPU, Pallas interpret mode)."""
 
-import os
 from unittest import mock
 
 from absl.testing import absltest
@@ -23,7 +22,6 @@ from jax.experimental import pallas as pl
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 import numpy as np
-from tunix.experimental.zero_tim_kernel import canonical_vjp
 from tunix.experimental.zero_tim_kernel import fixed_lm_head
 from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import test_utils
@@ -41,10 +39,6 @@ class FixedLmHeadTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    patcher = mock.patch.dict(os.environ)
-    patcher.start()
-    self.addCleanup(patcher.stop)
-    os.environ.pop(canonical_vjp.PLAIN_VJP_ENV, None)
     self.contract = model_contracts.get_contract("qwen8b")
     self.local_matmul = fixed_lm_head.canonical_local_matmul(
         self.contract, interpret=True
@@ -90,25 +84,33 @@ class FixedLmHeadTest(parameterized.TestCase):
     self.assertTrue(call.kwargs["compiler_params"].shape_invariant_numerics)
 
   def test_wide_tiles_branches_and_validation(self):
-    # Decode buckets (m <= fixed_m).
-    self.assertEqual(fixed_lm_head.wide_tiles(1, 4096), (8, 8, 1024, 4))
-    self.assertEqual(fixed_lm_head.wide_tiles(256, 4096), (256, 256, 1024, 4))
+    # Decode buckets (m <= fixed_m) use WIDE_DECODE_BLOCK_N=1024,
+    # WIDE_K_STEPS=16.
+    self.assertEqual(fixed_lm_head.wide_tiles(1, 4096), (8, 8, 1024, 16))
+    self.assertEqual(fixed_lm_head.wide_tiles(256, 4096), (256, 256, 1024, 16))
     # 256 < m < 512 with default fixed_m=256, block_m=512: round_up(m, 256) ==
     # 512 does not save padded rows, so bm stays 512 (one row block, not two).
-    self.assertEqual(fixed_lm_head.wide_tiles(300, 4096), (512, 512, 1024, 4))
+    self.assertEqual(fixed_lm_head.wide_tiles(300, 4096), (512, 512, 1152, 16))
     # When round_up(m, fixed_m) < block_m, step down to fixed_m.
     self.assertEqual(
         fixed_lm_head.wide_tiles(300, 4096, fixed_m=128, block_m=512),
-        (384, 128, 1024, 4),
+        (384, 128, 1152, 16),
     )
-    # Learner rows (m >= 512).
-    self.assertEqual(fixed_lm_head.wide_tiles(512, 4096), (512, 512, 1024, 4))
-    self.assertEqual(fixed_lm_head.wide_tiles(1100, 4096), (1536, 512, 1024, 4))
+    # Learner rows (m >= 512) use WIDE_BLOCK_N=1152, WIDE_K_STEPS=16.
+    self.assertEqual(fixed_lm_head.wide_tiles(512, 4096), (512, 512, 1152, 16))
+    self.assertEqual(
+        fixed_lm_head.wide_tiles(1100, 4096), (1536, 512, 1152, 16)
+    )
     # k_steps falls back to the largest divisor of k_blocks <= k_steps.
-    self.assertEqual(fixed_lm_head.wide_tiles(512, 512), (512, 512, 1024, 2))
-    self.assertEqual(fixed_lm_head.wide_tiles(512, 768), (512, 512, 1024, 3))
-    self.assertEqual(fixed_lm_head.wide_tiles(512, 1280), (512, 512, 1024, 1))
-    self.assertEqual(fixed_lm_head.wide_tiles(512, 1024), (512, 512, 1024, 4))
+    self.assertEqual(fixed_lm_head.wide_tiles(512, 512), (512, 512, 1152, 2))
+    self.assertEqual(fixed_lm_head.wide_tiles(512, 768), (512, 512, 1152, 3))
+    self.assertEqual(fixed_lm_head.wide_tiles(512, 1024), (512, 512, 1152, 4))
+    self.assertEqual(
+        fixed_lm_head.wide_tiles(512, 1280, k_steps=4), (512, 512, 1152, 1)
+    )
+    self.assertEqual(
+        fixed_lm_head.wide_tiles(512, 17 * 256), (512, 512, 1152, 1)
+    )
     for bad in (
         {"m": 0},
         {"k": 0},
@@ -116,6 +118,7 @@ class FixedLmHeadTest(parameterized.TestCase):
         {"block_k": 0},
         {"block_m": 0},
         {"block_n": 0},
+        {"decode_block_n": 0},
         {"k_steps": 0},
         {"k_steps": -2},
     ):
@@ -123,19 +126,36 @@ class FixedLmHeadTest(parameterized.TestCase):
       with self.assertRaises(ValueError):
         fixed_lm_head.wide_tiles(**kwargs)
 
-  def test_wide_learner_launch_uses_bm512_bn1024_ks4(self):
+  def test_wide_learner_launch_uses_bm512_bn1152_ks4(self):
     rng = np.random.default_rng(61)
     x = test_utils.exact_bf16(rng, (512, 1024))
-    w = test_utils.exact_bf16(rng, (1024, 1024))
+    w = test_utils.exact_bf16(rng, (1024, 1152))
     with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
       out = fixed_lm_head.fixed_m_lm_head_local(
           x, w, local_matmul=self.local_matmul
       )
-    self.assertEqual(out.shape, (512, 1024))
+    self.assertEqual(out.shape, (512, 1152))
     self.assertLen(spy.call_args_list, 1)
     call = spy.call_args_list[0]
-    self.assertEqual(call.kwargs["name"], "canon_matmul_bm512_bn1024_bk256_ks4")
+    self.assertEqual(call.kwargs["name"], "canon_matmul_bm512_bn1152_bk256_ks4")
     self.assertEqual(tuple(call.kwargs["grid_spec"].grid), (1, 1, 1))
+
+  @parameterized.parameters("TPU v5 lite", "TPU v6 lite", "TPU v4")
+  def test_unvalidated_devices_keep_default_vmem_tiles(self, device_kind):
+    device = mock.Mock(device_kind=device_kind)
+    with (
+        mock.patch.object(jax, "devices", return_value=[device]),
+        mock.patch.object(jax, "default_backend", return_value="tpu"),
+    ):
+      self.assertEqual(fixed_lm_head.wide_defaults(), (1024, 1024, 4, None))
+      self.assertEqual(
+          fixed_lm_head.wide_tiles(4096, 4096), (4096, 512, 1024, 4)
+      )
+    # CPU (Pallas interpret) and TPU v5p use the wide defaults.
+    self.assertEqual(
+        fixed_lm_head.wide_tiles(4096, 4096),
+        (4096, 512, fixed_lm_head.WIDE_BLOCK_N, fixed_lm_head.WIDE_K_STEPS),
+    )
 
   @parameterized.parameters(8, 256, _LEARNER_M)
   def test_exact_operands_give_the_rounded_product(self, m):

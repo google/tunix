@@ -85,18 +85,18 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 | **Layer** | **Op 0** | Remat / Checkpoint Boundaries (`NONE`/`BLOCK`/`DECODER`) | XLA excess-precision `f32 -> bf16` elision across checkpoint boundaries (`R3`) | `fixed_order_reduce.py` (`hard_round`, `hard_upcast`), `CanonDecoderLayer` | `fixed_order_reduce_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Layer** | **Op 1** | `input_layernorm` (Pre-Attention RMSNorm) | Feature-axis `mean(x^2)` tree order & `div`/`rsqrt` fusion vary with `M` | `pallas_rmsnorm.py`, `pallas_norm_matmul.py`, `canonical_vjp.py` | `pallas_rmsnorm_test.py`, `pallas_norm_matmul_test.py`, `canonical_vjp_test.py` | Complete |
 | **Layer** | **Op 2** | `q_proj`, `k_proj`, `v_proj` (Column-Parallel Matmul) | MXU tiling, K-split, and operand order vary with `M = B * T` | `pallas_matmul.py`, `padded_matmul.py`, `model_contracts.py`, `canonical_vjp.py` | `pallas_matmul_test.py`, `padded_matmul_test.py`, `model_contracts_test.py` | Complete (TP) |
-| **Layer** | **Op 3** | `q_norm`, `k_norm` (Per-Head QK RMSNorm) | Shape-dependent fusion with QKV matmul and RoPE; weight sharding | `pallas_rmsnorm.py` (`BF = 128`), `_canon_rmsnorm_nd` | `pallas_rmsnorm_test.py`, `qwen3_model_canon_test.py` | Complete |
-| **Layer** | **Op 4** | `apply_rope` (Rotary Position Embedding) | Asymmetric FMA selection, `sin`/`cos` excess precision, `T=1` vs `T=64` VPU layout | `apply_rope_canonical_qk` (`ROPE_PAD_ROWS=64`, FMA barriers, `hard_round`) | `qwen3_model_canon_test.py` | Complete |
+| **Layer** | **Op 3** | `q_norm`, `k_norm` (Per-Head QK RMSNorm) | Shape-dependent fusion with QKV matmul and RoPE; weight sharding | `pallas_qk_norm_rope.py` (fused `head_dim=128`), `pallas_rmsnorm.py` (`BF = 128`) | `pallas_qk_norm_rope_test.py`, `pallas_rmsnorm_test.py`, `qwen3_model_canon_test.py` | Complete |
+| **Layer** | **Op 4** | `apply_rope` (Rotary Position Embedding) | Asymmetric FMA selection, `sin`/`cos` excess precision, `T=1` vs `T=64` VPU layout | `pallas_qk_norm_rope.py` (fused), `apply_rope_canonical_qk` fallback (`ROPE_PAD_ROWS=64`, FMA barriers, `hard_round`) | `pallas_qk_norm_rope_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Layer** | **Op 5** | KV Cache Update & Paged Layout | Unwritten cache slots (`index >= kv_len`) vs. cacheless trainer tensor | `rpa_diff_chunked.py`, `bench/qwen3/rpa_backend.py`, `bench/qwen3/canon_attention.py` | `rpa_diff_chunked_test.py`, `rpa_backend_test.py`, `canon_attention_test.py` | Complete |
 | **Layer** | **Op 6** | Core Attention | Decode vs. prefill algorithm switch; dynamic RPA block sizes (`R2`, `R4`) | `rpa_canonical.py`, `rpa_diff_chunked.py`, `rpa_diff.py`, `bench/qwen3/canon_attention.py` | `rpa_canonical_test.py`, `rpa_diff_chunked_test.py`, `rpa_diff_test.py`, `canon_attention_test.py` | Complete |
-| **Layer** | **Op 7** | `o_proj` (Row-Parallel Matmul + TP All-Reduce) | Local contraction varies with `M`; ring `all-reduce` is non-associative (`R1`) | `padded_matmul.py` + `fixed_order_reduce.py` (`RING` / `GATHER` / `SCATTER`) | `fixed_order_reduce_test.py`, `padded_matmul_test.py`, `qwen3_model_canon_test.py` | Complete |
+| **Layer** | **Op 7** | `o_proj` (Row-Parallel Matmul + TP All-Reduce) | Local contraction varies with `M`; ring `all-reduce` is non-associative (`R1`) | `padded_matmul.py` + `fixed_order_reduce.py` (`GATHER` / `SCATTER` / `COLLECTIVE_MATMUL`) | `fixed_order_reduce_test.py`, `padded_matmul_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Layer** | **Op 8** | Pre-MLP Residual Add (`x + attn_out`) | Upstream `f32` accumulator fused into residual add in `Fwd` vs `Fwd+Bwd` (`R3`) | `fixed_order_reduce.py` (`hard_upcast`, `hard_round`), `_residual_add` | `fixed_order_reduce_test.py`, `qwen3_model_canon_test.py` | Complete |
-| **Layer** | **Op 9** | `post_attention_layernorm` (Post-Attention RMSNorm) | Same as **Op 1** (feature-axis reduction & fusion drift) | `pallas_rmsnorm.py`, `pallas_norm_matmul.py`, `canonical_vjp.py` | `pallas_rmsnorm_test.py`, `pallas_norm_matmul_test.py`, `canonical_vjp_test.py` | Complete |
-| **Layer** | **Op 10A** | Dense `MLP`: `gate_proj`/`up_proj` $\to$ `SwiGLU` $\to$ `down_proj` | Matmul `M`-dependent tiling, `silu(gate) * up` epilogue/prologue fusion, TP sum (`R1`) | `padded_matmul.py`, `pallas_swiglu.py`, `fixed_order_reduce.py` | `pallas_swiglu_test.py`, `padded_matmul_test.py`, `fixed_order_reduce_test.py` | Complete (TP) |
-| **Layer** | **Op 10B** | `MoELayer` (Router `top_k` + `megablox.gmm`) | Discrete router `top_k` flips & batch-dependent `gmm` group tiling | Falls back to stock `MoELayer` （dense layers only) | N/A | Follow-up |
+| **Layer** | **Op 9** | `post_attention_layernorm` (Post-Attention RMSNorm) | Same as **Op 1** (feature-axis reduction & fusion drift) | `pallas_rmsnorm.py`, `pallas_norm_matmul.py`, `pallas_gate_up_swiglu.py`, `canonical_vjp.py` | `pallas_rmsnorm_test.py`, `pallas_norm_matmul_test.py`, `pallas_gate_up_swiglu_test.py` | Complete |
+| **Layer** | **Op 10A** | Dense `MLP`: `gate_proj`/`up_proj` $\to$ `SwiGLU` $\to$ `down_proj` | Matmul `M`-dependent tiling, `silu(gate) * up` epilogue/prologue fusion, TP sum (`R1`) | `pallas_gate_up_swiglu.py`, `padded_matmul.py`, `pallas_swiglu.py`, `fixed_order_reduce.py` | `pallas_gate_up_swiglu_test.py`, `pallas_swiglu_test.py`, `padded_matmul_test.py` | Complete (TP) |
+| **Layer** | **Op 10B** | `MoELayer` (Router `top_k` + `megablox.gmm`) | Discrete router `top_k` flips & batch-dependent `gmm` group tiling | Falls back to stock `MoELayer` (dense layers only) | N/A | Follow-up |
 | **Layer** | **Op 11** | Post-MLP Residual Add (`residual + mlp_out`) | Same as **Op 8** (`f32` fusion across layer boundary, `R3`) | `fixed_order_reduce.py` (`hard_upcast`, `hard_round`), `_residual_add` | `fixed_order_reduce_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Tail** | **Op T1** | `final_norm` (Final Layer RMSNorm) | Fusion drift between final residual add (**Op 11**) and LM head (**Op T2**) | `pallas_rmsnorm.py`, `CanonRMSNorm` | `pallas_rmsnorm_test.py`, `qwen3_model_canon_test.py` | Complete |
-| **Tail** | **Op T2** | `compute_final_logits` (Tied `embedder.decode` / Untied `lm_head`) | `M` spans `1..256` (decode) vs `1024..4096` (trainer); non-256 `V/TP` tail | `fixed_lm_head.py` (single wide-tile launch over all rows: adaptive `BM in {8..256}` for `M <= 256`, `BM = 512` for `M > 256`, `BN = 1024`, `k_steps = 4`, `bf16` output) | `fixed_lm_head_test.py`, `qwen3_model_canon_test.py` | Complete (TP) |
+| **Tail** | **Op T2** | `compute_final_logits` (Tied `embedder.decode` / Untied `lm_head`) | `M` spans `1..256` (decode) vs `1024..4096` (trainer); non-256 `V/TP` tail | `fixed_lm_head.py` (single-launch adaptive `BM` + wide `N`/`K` tiles, `bf16` output) | `fixed_lm_head_test.py`, `qwen3_model_canon_test.py` | Complete (TP) |
 | **Tail** | **Op T3** | `log_softmax` & `token_logprobs` (`R5`) | `V = 151,936` reduction tree varies with `M` & TP sharding | `canonical_logsoftmax.py` (2-stage `VOCAB_TILE = 1024` normalizer + halo-aligned vocab-parallel TP) | `canonical_logsoftmax_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Tail** | **Op T4** | Token Sampling & Temperature Contract | Inconsistent `bf16`/`f32` cast or temperature division before `log_softmax` | `_forward_sample` & `next_token_logprobs` (`bench/qwen3/qwen3_model_canon.py`) | `qwen3_model_canon_test.py` | Complete |
 
@@ -349,12 +349,13 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 *   **Implementation (`fixed_lm_head.py`)**:
     *   Runs ONE `pallas_matmul.matmul` launch over `[mp, K] @ [K, V / TP]`
         with `BK = 256` (the only tile in the numerics), wide bitwise-neutral
-        tiles (`block_n = 1024`, `k_steps = 4` `BK` sub-blocks per grid step
-        added in ascending order, `block_m = 512` for `M > 256`), a partial
-        last column block for the non-multiple `V / TP` tail (no per-call
-        weight pad), the NT form on `W.T` when the weight shard is column-major
-        for XLA (tied embedding, or `V / TP % 128 != 0`; no per-call relayout
-        copy), and adaptive row buckets:
+        tiles (the whole `K` per grid step as `k_steps = 16` `BK` sub-blocks
+        added in ascending order, `block_m = 512` and `block_n = 1152` for
+        `M > 256`, `block_n = 1024` for decode buckets), a partial last column
+        block for the non-multiple `V / TP` tail (no per-call weight pad), the
+        NT form on `W.T` when the weight shard is column-major for XLA (tied
+        embedding, or `V / TP % 128 != 0`; no per-call relayout copy), and
+        adaptive row buckets:
         *   **Small `M <= 256` (decode / scoring buckets)**: pads `M` to its
             smallest adaptive row bucket in `{8, 16, 32, 64, 128}` (for
             `M <= 128`) or `FIXED_M = 256` (for `128 < M <= 256`), runs the
@@ -399,8 +400,21 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
         single 1024-column neighbor halo exchange (`lax.ppermute`) aligns every
         rank onto the exact global 1024-column tiles, eliminating `[M, V]`
         all-gathers while remaining 100% bitwise identical to the unsharded
-        normalizer.
-*   **Tests**: `canonical_logsoftmax_test.py`, `qwen3_model_canon_test.py`.
+        normalizer. The realigned `[M, V/TP]` shard is never materialized:
+        `_shifted_tile_stage` loads aligned 1024-column
+        blocks of the unpadded shard plus the next block and rotates them by the
+        rank's offset in VMEM (`pltpu.roll`), so each interior tile holds the
+        same 1024 global columns as before; only the few tiles at the shard end
+        (which reach into the neighbor halo, or exist on some ranks only) come
+        from a small boundary window.
+    *   **Token-column gradient**: The backward of
+        `token_logprobs` / `vocab_parallel_token_logprobs` adds the cotangent at
+        the target column with an iota-compare `where` (bitwise the same as the
+        scatter-add it replaces), which XLA fuses into the `softmax * cotangent`
+        elementwise pass instead of materializing an `f32` `[M, V/TP]` buffer.
+*   **Tests**: `canonical_logsoftmax_test.py`,
+    `canonical_logsoftmax_tpu_test.py` (compiled kernels, `TP = 2 / 4`),
+    `qwen3_model_canon_test.py`.
 
 #### Op T4 — Token Sampling & Temperature Contract (`_forward_sample`, `next_token_logprobs`)
 *   **Why Stock Drifts**: Even when `compute_final_logits` is bitwise identical
@@ -428,9 +442,8 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     disabled, adaptive decode row buckets `{8, 16, 32, 64, 128}` (`BF = 256`),
     and a single `bf16` output store.
 *   `pallas_norm_matmul.py`: Fused `pallas_rmsnorm` VMEM prologue +
-    `pallas_matmul` over a 3D `(row_tile, col_group, k_step)` grid
-    (`MAX_GROUP_N = 3072`, wide `block_n` promotion), bitwise equal to the
-    two-kernel chain.
+    `pallas_matmul` (`norm_matmul` and multi-output `norm_matmul_parts` for
+    split Q/K/V projections), bitwise equal to the two-kernel chain.
 *   `pallas_gate_up_swiglu.py`: `Gate + Up` projection (optionally with the
     RMSNorm prologue) with a SwiGLU epilogue in VMEM: bitwise the
     `matmul -> matmul -> swiglu` chain without writing the `[M, 2F]`
@@ -439,16 +452,21 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 *   `pallas_qk_norm_rope.py`: `q_norm / k_norm + RoPE` in one launch over
     `[tokens, heads * 128]` rows with shared `(cos, sin)` tables
     (`rope_tables`), plus its pure-JAX replica and `custom_vjp`.
+*   `fused_tiles.py`: VMEM-budgeted bitwise-neutral tile planner (`block_m`,
+    `block_n`, `group_n`, `k_steps`, `vmem_limit_bytes`) shared by the fused
+    projection kernels and `padded_matmul`.
 *   `model_contracts.py`: Per-model and per-TP tile contracts (`qwen1p7b`,
     `qwen4b`, `qwen8b`, `qwen32b` across `TP = 1, 2, 4, 8`).
 *   `padded_matmul.py`: Adaptive decode row-bucket padding (`M < 128` ->
-    `{8..128}`), `K` zero-padding and ragged-`N` (partial last column block)
-    wrapper around `pallas_matmul`, optionally on the transposed weight.
+    `{8..128}`), `K` zero-padding, ragged-`N` (partial last column block), and
+    wide-tile promotion (`matmul_tiles`) around `pallas_matmul`, optionally on
+    the transposed weight.
 *   `canonical_vjp.py`: `jax.custom_vjp` wrappers binding `pallas_matmul`,
-    `pallas_rmsnorm`, `pallas_swiglu`, and `pallas_norm_matmul` as forward
-    primals with selectable `plain` or `K`-blocked backward passes, plus
-    copy-free residual fused projection coats (`fused_matmul`,
-    `fused_norm_matmul`).
+    `pallas_rmsnorm`, `pallas_swiglu`, `pallas_norm_matmul`, and
+    `pallas_gate_up_swiglu` as forward primals with plain XLA backward passes
+    (`plain_matmul_pullback`, `plain_rmsnorm`), plus copy-free residual fused
+    projection coats (`fused_matmul`, `fused_norm_matmul`,
+    `fused_norm_matmul_split`, `fused_gate_up_swiglu`).
 *   `fixed_order_reduce.py`: Axis-agnostic fixed rank-order
     (`((p0 + p1) + p2) + p3`) TP collectives (`RING`, `GATHER`, `SCATTER`) and
     explicit `bf16` rounding helpers (`hard_bf16_add`, `hard_round`,
@@ -463,9 +481,9 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     in `bf16` or `f32`.
 *   `rpa_canonical.py`: Configurable outer `bkv_sz` (`bkv_sz % 512 == 0`),
     minimal idle decode block sizes under `force_mixed=True`, 256-row token
-    bucket, and differentiable wrapper selection.
+    bucket, and scratch KV cache binding.
 *   `rpa_diff_chunked.py`: Chunked-cache differentiable RPA v3 (`jax.custom_vjp`)
-    and its multi-sequence ragged adapter (`make_diff_rpa_chunked_ragged`).
+    multi-sequence ragged adapter (`make_diff_rpa_chunked_ragged`).
 *   `rpa_diff.py`: Prefill-only differentiable RPA v3 wrapper with zero KV-cache
     cotangent.
 *   `test_utils.py`: Shared CPU test helpers (`exact_bf16`, `cosine_similarity`).
@@ -475,12 +493,17 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
         per-kernel `CanonKernelConfig` switches for Leave-One-Out and Add-One-In
         ablations.
     *   `canon_attention.py`: Standalone fixed-tile Pallas Flash Attention
-        forward (`flash_fwd_pallas`) and backward (`flash_bwd_pallas`) kernels.
+        forward (`flash_fwd_pallas`), packed decode forward
+        (`flash_fwd_pallas_decode`), and flash backward (`flash_bwd_pallas`)
+        kernels.
     *   `rpa_backend.py`: Dense $\leftrightarrow$ paged adapter running
         `Qwen3Canon`'s cacheless prefill, KV-cached prefill, and decode attention
         programs on the `tpu_inference` RPA v3 kernel.
     *   `qwen3_canon_benchmark.py`: Numeric invariance suite, drift-regime
         diagnostics, and latency / HBM scaling benchmarks.
+    *   `op_bench/`: Per-op and end-to-end Qwen3-8B benchmarks comparing
+        Zero-TIM against XLA and Tokamax baselines (`op_bench_lib.py`,
+        `specs_dense.py`, `specs_head.py`, `specs_misc.py`, `e2e_bench.py`).
 
 ---
 
@@ -489,20 +512,14 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 *   **`R1` (TP reduction mode)**: `CANON_FIXED_AR_GATHER=1` (and optionally
     `CANON_FIXED_AR_SCATTER=1` alongside `CANON_FIXED_AR_GATHER=1`; defaults to
     `RING` in `fixed_order_reduce`; `Qwen3Canon` selects `GATHER` for
-    `M < 4096` and `SCATTER` for `M >= 4096`).
-*   **`R2` (RPA block sizes & forced mixed distribution)**:
-    `CANON_RPA_D=128,512,128,512`, `CANON_RPA_P=128,512,128,512`,
-    `CANON_RPA_M=128,512,128,512`, `CANON_FORCE_MIXED=1`.
-*   **`R3` (Rounding boundaries)**: Pinned in code by default (`hard_bf16_add`
-    in `fixed_order_reduce` and `ZERO_TIM_HARD_ROUNDING` in `Qwen3Canon`);
+    `M < 128`, `SCATTER` for `128 <= M < 2048`, and `COLLECTIVE_MATMUL` for
+    `M >= 2048`).
+*   **`R3` (Rounding boundaries)**: Pinned in code by default (`hard_bf16_add` /
+    `hard_round` / `hard_upcast` in `fixed_order_reduce` and `Qwen3Canon`);
     `XLA_FLAGS=--xla_allow_excess_precision=false` is optional defense in depth.
-*   **`R4` (Differentiable RPA)**: `CANON_RPA_VJP2=1`, `CANON_RPA_VJP=1`,
-    `CANON_VJP2_MAX_SEQS=1` (or batch size `B` when unrolling multi-sequence
-    ragged training batches).
-*   **Projections & VJPs**: `CANON_PALLAS_INPUT_FUSION=1`,
-    `CANON_MATMUL_VJP_PLAIN=1` (default on; `0` selects the `K`-blocked replica
-    pullback). The RMSNorm pullback of every norm coat is the transpose of
-    `canonical_vjp.plain_rmsnorm` (leaving the Pallas forward unchanged).
+*   **`R4` (Differentiable RPA)**: `CANON_VJP2_MAX_SEQS=1` (set to batch size
+    `B` when unrolling multi-sequence ragged training batches in
+    `rpa_diff_chunked.make_diff_rpa_chunked_ragged`).
 
 ---
 
@@ -520,7 +537,7 @@ contract = model_contracts.get_contract("qwen8b")  # Qwen3-8B at TP=4.
 
 # Column-parallel projection (Op 2 / Op 10A.1): fixed tiles and padding, differentiable.
 forward = lambda a, b: padded_matmul.matmul(a, b, contract=contract)
-y = canonical_vjp.matmul(x, w, forward=forward, contract=contract)
+y = canonical_vjp.matmul(x, w, forward=forward)
 
 # Contract-parallel TP sum (Op 7 o_proj / Op 10A.3 down_proj) inside shard_map.
 out_local = fixed_order_reduce.fixed_order_tp_sum(
@@ -534,8 +551,8 @@ logprobs = canonical_logsoftmax.gathered_logprobs(logits, token_ids)
 ```
 
 For attention (**Op 6**), build the kernel call with
-`rpa_canonical.pinned_block_size_kwargs()` and wrap it with
-`rpa_canonical.differentiable_rpa(kernel_fn, ...)` for training.
+`rpa_canonical.canonical_block_size_kwargs(force_mixed=True)` and wrap it with
+`rpa_diff_chunked.make_diff_rpa_chunked_ragged(kernel_fn, ...)` for training.
 
 ---
 

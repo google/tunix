@@ -91,6 +91,209 @@ class NormMatmulTest(parameterized.TestCase):
         fused, _two_kernel_chain(x, gamma, y, block_m=16)
     )
 
+  @parameterized.parameters(
+      (256, 512, 1536, 2),
+      (512, 768, 768, 4),
+      (128, 384, 768, 1),
+      (512, 1536, 1536, 2),
+  )
+  def test_group_n_and_k_steps_are_bitwise_neutral(
+      self, block_m, block_n, group_n, k_steps
+  ):
+    # Exact operands (see above): the planned tiles of `fused_tiles` and the
+    # pre-P3 tiles agree bit for bit; the TPU sweep checks random operands.
+    rng = np.random.default_rng(block_m + group_n + k_steps)
+    x = test_utils.exact_bf16(rng, (512, 1024))
+    gamma = jnp.ones((1024,), jnp.bfloat16)
+    y = test_utils.exact_bf16(rng, (1024, 1536))
+    want = pallas_norm_matmul.norm_matmul(
+        x, gamma, y, epsilon=_EPS, interpret=True
+    )
+    got = pallas_norm_matmul.norm_matmul(
+        x,
+        gamma,
+        y,
+        epsilon=_EPS,
+        interpret=True,
+        block_m=block_m,
+        block_n=block_n,
+        group_n=group_n,
+        k_steps=k_steps,
+        vmem_limit_bytes=48 << 20,
+    )
+    test_utils.assert_bitwise_equal(got, want)
+
+  def test_explicit_group_n_with_default_block_n_avoids_incompatible_promotion(
+      self,
+  ):
+    rng = np.random.default_rng(19)
+    x = test_utils.exact_bf16(rng, (8, 512))
+    gamma = jnp.ones((512,), jnp.bfloat16)
+    y = test_utils.exact_bf16(rng, (512, 1536))
+    want = pallas_norm_matmul.norm_matmul(
+        x, gamma, y, epsilon=_EPS, block_m=8, interpret=True
+    )
+    for group_n, expected_bn in ((768, 256), (1536, 512)):
+      with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+        got = pallas_norm_matmul.norm_matmul(
+            x,
+            gamma,
+            y,
+            epsilon=_EPS,
+            block_m=8,
+            group_n=group_n,
+            interpret=True,
+        )
+      self.assertLen(spy.call_args_list, 1)
+      self.assertIn(
+          f"_bn{expected_bn}_gn{group_n}_",
+          spy.call_args_list[0].kwargs["name"],
+      )
+      test_utils.assert_bitwise_equal(got, want)
+
+  def test_k_steps_preserves_ascending_subblock_order(self):
+    # Case 1 (k_steps=4, 1 slab): sub-blocks 0/1/2 = +0.5/+2^24/-2^24 catches a
+    # reversed inner loop: ascending gives ((0.5 + 2^24) - 2^24) == 0.0,
+    # descending gives ((-2^24 + 2^24) + 0.5) == 0.5.
+    # Case 2 (k_steps=2, 2 slabs): sub-blocks 0/2/3 = +0.5/+2^24/-2^24 catches
+    # a hoisted per-slab partial sum or merged slab dot: sequential accumulation
+    # into `acc` gives ((0.5 + 2^24) - 2^24) == 0.0, whereas summing slab 1
+    # first gives 0.5 + (2^24 - 2^24) == 0.5.
+    x = jnp.ones((8, 1024), jnp.bfloat16)
+    gamma = jnp.ones((1024,), jnp.bfloat16)
+    kwargs = dict(
+        epsilon=_EPS,
+        interpret=True,
+        block_m=8,
+        block_n=256,
+        block_k=256,
+        group_n=256,
+    )
+    for k_steps, pos_row, neg_row in ((4, 256, 512), (2, 512, 768)):
+      with self.subTest(k_steps=k_steps):
+        y = (
+            jnp.zeros((1024, 256), jnp.bfloat16)
+            .at[0, :]
+            .set(jnp.bfloat16(0.5))
+            .at[pos_row, :]
+            .set(jnp.bfloat16(16777216.0))
+            .at[neg_row, :]
+            .set(jnp.bfloat16(-16777216.0))
+        )
+        ks1 = pallas_norm_matmul.norm_matmul(x, gamma, y, k_steps=1, **kwargs)
+        got = pallas_norm_matmul.norm_matmul(
+            x, gamma, y, k_steps=k_steps, **kwargs
+        )
+        test_utils.assert_bitwise_equal(got, ks1)
+        np.testing.assert_array_equal(np.asarray(got, np.float32), 0.0)
+
+  @parameterized.parameters(
+      (256, 512, 1, (1024, 256, 256)),
+      (512, 512, 4, (1024, 256, 256)),
+      (128, 256, 2, (384, 128)),
+      (512, 1024, 1, (1536,)),
+  )
+  def test_parts_and_lazy_norm_are_the_concatenated_kernel(
+      self, block_m, block_n, k_steps, widths
+  ):
+    # Exact operands (see above). The per-slab normalization and the split
+    # outputs are elementwise / column regroupings of the same chain.
+    rng = np.random.default_rng(block_m + k_steps + len(widths))
+    x = test_utils.exact_bf16(rng, (512, 1024))
+    gamma = jnp.ones((1024,), jnp.bfloat16)
+    ys = tuple(test_utils.exact_bf16(rng, (1024, w)) for w in widths)
+    want = pallas_norm_matmul.norm_matmul(
+        x, gamma, jnp.concatenate(ys, axis=1), epsilon=_EPS, interpret=True
+    )
+    got = pallas_norm_matmul.norm_matmul_parts(
+        x,
+        gamma,
+        ys,
+        epsilon=_EPS,
+        interpret=True,
+        block_m=block_m,
+        block_n=block_n,
+        k_steps=k_steps,
+    )
+    self.assertLen(got, len(ys))
+    test_utils.assert_bitwise_equal(jnp.concatenate(got, axis=1), want)
+
+  def test_parts_on_random_operands_match_the_two_kernel_chain(self):
+    # Random gamma / weights with exact rows (order-free sum of squares).
+    rng = np.random.default_rng(7)
+    x = test_utils.exact_bf16(rng, (128, 512))
+    gamma = test_utils.random_bf16(rng, (512,))
+    ys = (
+        test_utils.random_bf16(rng, (512, 512), scale=0.05),
+        test_utils.random_bf16(rng, (512, 256), scale=0.05),
+    )
+    got = pallas_norm_matmul.norm_matmul_parts(
+        x, gamma, ys, epsilon=_EPS, interpret=True, block_m=128
+    )
+    want = _two_kernel_chain(x, gamma, jnp.concatenate(ys, axis=1))
+    test_utils.assert_bitwise_equal(jnp.concatenate(got, axis=1), want)
+    got_ng2 = pallas_norm_matmul.norm_matmul_parts(
+        x, gamma, ys, epsilon=_EPS, interpret=True, block_m=128, n_groups=2
+    )
+    test_utils.assert_bitwise_equal(jnp.concatenate(got_ng2, axis=1), want)
+
+  def test_parts_rejects(self):
+    x = jnp.zeros((128, 512), jnp.bfloat16)
+    gamma = jnp.ones((512,), jnp.bfloat16)
+    with self.assertRaisesRegex(ValueError, "multiple of 128"):
+      pallas_norm_matmul.norm_matmul_parts(
+          x,
+          gamma,
+          (jnp.zeros((512, 200), jnp.bfloat16),),
+          epsilon=_EPS,
+          interpret=True,
+      )
+    with self.assertRaisesRegex(ValueError, "multiple of 256"):
+      pallas_norm_matmul.norm_matmul_parts(
+          x,
+          gamma,
+          (jnp.zeros((512, 128), jnp.bfloat16),),
+          epsilon=_EPS,
+          interpret=True,
+          n_groups=2,
+      )
+    with self.assertRaisesRegex(ValueError, "ys of shape"):
+      pallas_norm_matmul.norm_matmul_parts(
+          x,
+          gamma,
+          (jnp.zeros((256, 128), jnp.bfloat16),),
+          epsilon=_EPS,
+          interpret=True,
+      )
+  def test_rejects_bad_group_n_and_k_steps(self):
+    x = jnp.zeros((8, 512), jnp.bfloat16)
+    gamma = jnp.ones((512,), jnp.bfloat16)
+    y = jnp.zeros((512, 1536), jnp.bfloat16)
+    # (group_n, k_steps) with block_n=512, N=1536, K=512, block_k=256:
+    # covers non-positive group_n, group_n % block_n != 0, N % group_n != 0,
+    # non-positive k_steps, and K % (block_k * k_steps) != 0.
+    for group_n, k_steps in (
+        (0, 1),
+        (-512, 1),
+        (768, 1),
+        (1024, 1),
+        (None, 0),
+        (None, -1),
+        (None, 4),
+    ):
+      with self.assertRaises(ValueError, msg=f"{group_n=} {k_steps=}"):
+        pallas_norm_matmul.norm_matmul(
+            x,
+            gamma,
+            y,
+            epsilon=_EPS,
+            interpret=True,
+            block_m=8,
+            block_n=512,
+            group_n=group_n,
+            k_steps=k_steps,
+        )
+
   def test_column_group_width(self):
     self.assertEqual(pallas_norm_matmul.column_group_width(1536, 512), 1536)
     self.assertEqual(pallas_norm_matmul.column_group_width(2560, 1280), 2560)
