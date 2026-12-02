@@ -5024,6 +5024,62 @@ class RLProgramTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_weighted_trainer_metrics_preserve_sampler_prefix(self):
+    async def _run():
+      mock_buffer = datatypes.MetricsBuffer(
+          id=0,
+          scalar_metrics={"loss": 0.5},
+          weighted_metrics={
+              "kl": sft_utils.WeightedMetric(
+                  unreduced_sum=np.array(0.04), denominator=np.array(2.0)
+              ),
+              "sampler_is/weight_mean": sft_utils.WeightedMetric(
+                  unreduced_sum=np.array(3.0), denominator=np.array(2.0)
+              ),
+          },
+          mode="train",
+      )
+      rollout_worker = _MockWorkerHandle(role="rollout")
+      rollout_worker.responses = [[
+          _create_rollout_response(
+              "req_0", "prompt_data_0", group_index=0, reward=2.5
+          ),
+          _create_rollout_response(
+              "req_1", "prompt_data_0", group_index=1, reward=2.5
+          ),
+      ]]
+      trainer_worker = _MockWorkerHandle(role="trainer")
+      trainer_worker.metrics_buffer = mock_buffer
+      engine = _make_engine(
+          rollout_workers=[rollout_worker],
+          trainer_workers={datatypes.Role.ACTOR: trainer_worker},
+      )
+      self.algo_config.reward_mode = "env"
+      program = self._create_program(
+          dataset=["prompt_data_0"],
+          reward_fns=[],
+          sync_weights=False,
+          rollout_temperature=1.0,
+      )
+      await program.run_async(engine, max_steps=1)
+      program.close()
+
+      logger = program.metrics_logger
+      self.assertIsNotNone(logger)
+      self.assertTrue(logger.metric_exists("actor", "kl", "train"))
+      self.assertAlmostEqual(logger.get_metric("actor", "kl", "train"), 0.02)
+      self.assertTrue(
+          logger.metric_exists("sampler_is", "weight_mean", "train")
+      )
+      self.assertAlmostEqual(
+          logger.get_metric("sampler_is", "weight_mean", "train"), 1.5
+      )
+      self.assertFalse(
+          logger.metric_exists("actor", "sampler_is/weight_mean", "train")
+      )
+
+    asyncio.run(_run())
+
   def test_metrics_logging_full_pipeline(self):
     async def _run():
       mock_buffer = datatypes.MetricsBuffer(
@@ -6131,6 +6187,137 @@ class RLProgramTest(absltest.TestCase):
           ),
           msg=logs.output,
       )
+
+    asyncio.run(_run())
+
+  def test_train_stage_logs_goodput_ledger_each_step(self):
+    async def _run():
+      # The ledger reads the real loss masks and advantages, so build payloads
+      # with the real builder instead of the fixed mock payload.
+      self.mock_create_trainer_payloads.side_effect = (
+          self._orig_create_trainer_payloads
+      )
+      program = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=2,
+              use_rollout_logps=False,
+              beta=0.0,
+              reward_mode="env",
+          ),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          dataset=[],
+          max_steps=2,
+          reward_fns=[],
+          assembler=self.assembler,
+          batch_config=self.batch_config,
+      )
+      program.engine = self.mock_engine
+
+      def _rollout(prompt_id, group_index, reward, turn_lengths=(2, 2)):
+        return datatypes.TrajectoryItem(
+            prompt_id=prompt_id,
+            group_index=group_index,
+            traj={
+                "policy_versions": [0],
+                "trajectory_reward": reward,
+                "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                "conversation_text": [
+                    {"role": "user", "content": "task"},
+                    {"role": "assistant", "content": "answer"},
+                ],
+                "prompt_tokens": np.array([1, 2], dtype=np.int32),
+                # Two assistant turns of two sampled tokens around one
+                # environment token. The last sampled token is outside the
+                # loss mask, so each rollout has 3 loss tokens of 4 sampled.
+                "conversation_tokens": np.array(
+                    [3, 4, 5, 6, 7], dtype=np.int32
+                ),
+                "conversation_masks": np.array(
+                    [1, 1, 0, 1, 0], dtype=np.float32
+                ),
+                "assistant_turn_lengths": list(turn_lengths),
+            },
+        )
+
+      # p0's rewards are all equal, so GRPO gives both its rollouts a zero
+      # advantage; p1's are mixed.
+      for item in (
+          _rollout("p0", 0, 1.0),
+          _rollout("p0", 1, 1.0),
+          _rollout("p1", 0, 1.0),
+          _rollout("p1", 1, 0.0),
+      ):
+        await program.raw_q.put(item)
+      await program.raw_q.close()
+      await program.critique_stage()
+      # A group the staleness filter dropped, which step 0 drains.
+      program.raw_q._filtered_groups.append(
+          [_rollout("p_stale", 0, 1.0, turn_lengths=(5,))]
+      )
+
+      with self.assertLogs(level="INFO") as logs:
+        await program.train_stage()
+
+      logger = program.metrics_logger
+
+      def _per_step(name):
+        return logger.get_metric_history("goodput", name, "train").tolist()
+
+      # Step 0 trains on p0: its 2 x 3 loss tokens are zero-advantage tokens.
+      # Step 1 trains on p1, whose mixed rewards make the same tokens
+      # effective.
+      self.assertEqual(_per_step("zero_advantage_tokens"), [6.0, 0.0])
+      self.assertEqual(_per_step("effective_tokens"), [0.0, 6.0])
+      self.assertEqual(_per_step("loss_masked_tokens"), [2.0, 2.0])
+      self.assertEqual(_per_step("filtered_tokens"), [5.0, 0.0])
+      self.assertEqual(_per_step("generated_tokens"), [13.0, 8.0])
+      self.assertEqual(_per_step("sample_goodput"), [0.0, 0.75])
+      for name in (
+          "generated_tokens",
+          "effective_tokens",
+          "zero_advantage_tokens",
+          "loss_masked_tokens",
+          "invalid_tokens",
+          "filtered_tokens",
+          "accounting_error_tokens",
+          "ledger_coverage",
+          "sample_goodput",
+          "effective_rollouts",
+          "effective_tokens_per_sec",
+      ):
+        self.assertLen(_per_step(name), 2, msg=name)
+      for step in range(2):
+        fates = sum(
+            _per_step(name)[step]
+            for name in (
+                "effective_tokens",
+                "zero_advantage_tokens",
+                "loss_masked_tokens",
+                "invalid_tokens",
+                "filtered_tokens",
+            )
+        )
+        self.assertEqual(
+            fates,
+            _per_step("generated_tokens")[step]
+            + _per_step("accounting_error_tokens")[step],
+            msg=f"step={step}",
+        )
+      messages = [record.getMessage() for record in logs.records]
+      self.assertIn(
+          "[goodput] step=0 generated_tokens=13 effective_tokens=0"
+          " zero_advantage_tokens=6 loss_masked_tokens=2 invalid_tokens=0"
+          " filtered_tokens=5 accounting_error_tokens=0 covered_rollouts=3"
+          " total_rollouts=3 effective_rollouts=0 sample_goodput=0.0000"
+          " effective_tokens_per_sec=0.0",
+          messages,
+      )
+      self.assertLen(
+          [message for message in messages if message.startswith("[goodput]")],
+          2,
+      )
+      program.close()
 
     asyncio.run(_run())
 

@@ -46,6 +46,7 @@ from tunix.dist_rl.common import logging_utils
 from tunix.dist_rl.common import tagging
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import dataset_utils
+from tunix.dist_rl.orchestrator import goodput
 from tunix.dist_rl.orchestrator import payload_builder
 from tunix.dist_rl.orchestrator import relay_coordinator
 from tunix.dist_rl.orchestrator import rl_engine_interface
@@ -351,6 +352,9 @@ class ScoredGroup:
     critique_time_s: Duration of `_critique_group` in seconds.
     reward_log_metrics: Per-group reward manager log metrics (`name -> (values,
       agg_fn)`) to be aggregated across the step in `train_stage`.
+    rollout_tokens: Derived per-rollout token counts (`len == G`), computed on
+      construction inside worker-thread `_critique_group` for the goodput
+      ledger.
   """
 
   payloads: tuple[datatypes.RLTrainerPayload, ...]
@@ -359,6 +363,9 @@ class ScoredGroup:
   rollout_ready_mono: float | None = None
   critique_time_s: float = 0.0
   reward_log_metrics: RewardLogMetrics = dataclasses.field(default_factory=dict)
+  rollout_tokens: tuple[goodput.RolloutTokens, ...] = dataclasses.field(
+      init=False
+  )
 
   def __post_init__(self) -> None:
     if not (len(self.payloads) == len(self.items) == len(self.rewards)):
@@ -375,6 +382,14 @@ class ScoredGroup:
             "ScoredGroup requires all items to share a single prompt_id;"
             f" got {first_prompt_id!r} and {item.prompt_id!r}."
         )
+    object.__setattr__(
+        self,
+        "rollout_tokens",
+        tuple(
+            goodput.RolloutTokens.of(item, payload)
+            for item, payload in zip(self.items, self.payloads, strict=True)
+        ),
+    )
 
 
 def _scored_group_batch_idx(group: ScoredGroup) -> int:
@@ -1268,6 +1283,7 @@ class StandardRLProgram(RLProgram):
       step_times: step_telemetry.StepTimes | None = None,
       reward_log_metrics: Sequence[RewardLogMetrics] = (),
       trainer_data_waits: Sequence[tuple[float, float | None]] = (),
+      step_goodput: goodput.StepGoodput | None = None,
   ) -> dict[str, Any]:
     """Logs rollout, reward, trainer, and orchestrator metrics.
 
@@ -1443,11 +1459,12 @@ class StandardRLProgram(RLProgram):
     advantage_abs_mean = (
         float(np.mean(np.abs(step_advantages))) if step_advantages else 0.0
     )
-    advantage_nonzero_frac = (
-        float(np.mean(np.abs(step_advantages) > 1e-8))
-        if step_advantages
-        else 0.0
-    )
+    if step_advantages:
+      advantage_nonzero_frac = float(
+          np.mean(np.abs(step_advantages) > goodput.ZERO_ADVANTAGE_ATOL)
+      )
+    else:
+      advantage_nonzero_frac = 0.0
     if step_advantages:
       advantage_stats = {
           "mean": advantage_mean,
@@ -1585,6 +1602,15 @@ class StandardRLProgram(RLProgram):
         if not values:
           continue
         self._log_metric(name, float(agg_fn(values)), log_step)
+
+    # --- 6. Goodput (see goodput.py) ---
+    if step_goodput is not None:
+      for tag, val in goodput.goodput_metrics(step_goodput).items():
+        self._log_metric(tag, val, log_step)
+      logging.info(
+          "%s",
+          goodput.goodput_log_line(step_goodput, step=log_step),
+      )
 
     return {
         "reward_mean": reward_mean,
@@ -1947,6 +1973,7 @@ class StandardRLProgram(RLProgram):
         step_packing_time_sec = 0.0
         num_rollouts = 0
         all_step_items: list[datatypes.TrajectoryItem] = []
+        step_rollout_tokens: list[goodput.RolloutTokens] = []
         had_scored_items = False
         groups_consumed = 0
         checkpoint_saved = False
@@ -2073,9 +2100,10 @@ class StandardRLProgram(RLProgram):
             if scored_group.reward_log_metrics:
               step_reward_log_metrics.append(scored_group.reward_log_metrics)
             payloads = []
-            for item, payload in zip(
+            for item, payload, rollout_tok in zip(
                 scored_group.items,
                 scored_group.payloads,
+                scored_group.rollout_tokens,
                 strict=True,
             ):
               advantages = np.asarray(payload.advantages)
@@ -2085,9 +2113,8 @@ class StandardRLProgram(RLProgram):
               step_prompt_lengths.append(
                   int(np.count_nonzero(payload.prompt_mask))
               )
-              step_completion_lengths.append(
-                  int(np.count_nonzero(payload.completion_mask))
-              )
+              step_completion_lengths.append(rollout_tok.loss_tokens)
+              step_rollout_tokens.append(rollout_tok)
               payload = dataclasses.replace(
                   payload,
                   metadata={
@@ -2218,6 +2245,10 @@ class StandardRLProgram(RLProgram):
         if self._relay is not None:
           await self._relay.flush_releases()
           await self._relay.log_staging_metrics(current_step, self._log_metric)
+        step_goodput = goodput.StepGoodput(
+            ledger=goodput.token_ledger(step_rollout_tokens, filtered_groups),
+            step_time_sec=step_time_sec,
+        )
 
         metrics_summary = self._collect_and_log_step_metrics(
             all_step_items=all_step_items,
@@ -2241,6 +2272,7 @@ class StandardRLProgram(RLProgram):
             step_times=step_times,
             reward_log_metrics=step_reward_log_metrics,
             trainer_data_waits=trainer_data_waits,
+            step_goodput=step_goodput,
         )
         del filtered_groups
         self._log_consumed_trajectories(
