@@ -42,6 +42,7 @@ from jax import lax
 import jax.numpy as jnp
 from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import padded_matmul
+from tunix.experimental.zero_tim_kernel import pallas_gate_up_swiglu
 from tunix.experimental.zero_tim_kernel import pallas_matmul
 from tunix.experimental.zero_tim_kernel import pallas_norm_matmul
 from tunix.experimental.zero_tim_kernel import pallas_rmsnorm
@@ -492,3 +493,157 @@ def fused_norm_matmul(
 
   op.defvjp(op_fwd, op_bwd)
   return op(x_bf16, gamma_bf16, parts).astype(out_dtype)
+
+
+def fused_gate_up_swiglu(
+    x_2d: jax.Array,
+    w_gate: jax.Array,
+    w_up: jax.Array,
+    *,
+    gamma: jax.Array | None,
+    norm_eps: float,
+    contract: model_contracts.ModelContract,
+    interpret: bool = False,
+    out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+) -> jax.Array:
+  """`swiglu(norm?(x) @ W_gate, norm?(x) @ W_up)` with a SwiGLU epilogue.
+
+  Forward: one `pallas_gate_up_swiglu` launch (bitwise the chain
+  `fused_matmul` / `fused_norm_matmul` -> `swiglu`) that never writes the
+  `[M, 2F]` gate / up projections to HBM in inference programs. The backward
+  is the composition of the existing pullbacks: `canonical_swiglu` on
+  `(gate, up)`, one plain (or K-block replica) matmul pullback per weight, and
+  the `canonical_rmsnorm` pullback when `gamma` is given.
+
+  `op_fwd` runs `gate_up_swiglu_with_projections` and keeps `(gate, up)` as the
+  VJP residual, registered with `optimize_remat=True`: under `jax.checkpoint`
+  (default `nothing_saveable`), the outer forward runs the 1-output
+  `gate_up_swiglu` (no dead `[M, 2F]` writes or cross-layer residuals) and the
+  remat backward runs `gate_up_swiglu_with_projections` once (2 launches per
+  layer total).
+
+  Args:
+    x_2d: `[M, K]` rows (un-normalized iff `gamma` is given).
+    w_gate: `[K, F]` gate weight.
+    w_up: `[K, F]` up weight.
+    gamma: Optional `[K]` RMSNorm weight fused as a prologue (the caller checks
+      `norm_matmul_admits`).
+    norm_eps: RMSNorm epsilon.
+    contract: Model contract (tile policy) of the Pallas matmul.
+    interpret: Pallas interpret mode.
+    out_dtype: Output dtype.
+
+  Returns:
+    `[M, F]` SwiGLU activations.
+  """
+  m, k, _, _ = _validate_fused_operands(
+      x_2d, (w_gate, w_up), what="fused_gate_up_swiglu"
+  )
+  if w_gate.shape != w_up.shape:
+    raise ValueError(
+        f"fused_gate_up_swiglu weights differ: {w_gate.shape} vs {w_up.shape}"
+    )
+  f = int(w_gate.shape[1])
+  if gamma is not None:
+    if gamma.ndim != 1 or int(gamma.shape[0]) != k:
+      raise ValueError(f"gamma must be [{k}], got {gamma.shape}")
+    if not norm_matmul_admits(k, contract):
+      raise ValueError(
+          f"gate_up_swiglu norm prologue needs K={k} to divide"
+          f" block_k={contract.block_k} and BF={pallas_rmsnorm.BF}"
+      )
+  x_bf16 = x_2d.astype(jnp.bfloat16)
+  wg_bf16 = w_gate.astype(jnp.bfloat16)
+  wu_bf16 = w_up.astype(jnp.bfloat16)
+  g_bf16 = None if gamma is None else gamma.astype(jnp.bfloat16)
+
+  m_padded, block_m = pallas_matmul.adaptive_row_bucket(m, contract.block_m)
+  block_n, block_k = contract.block_n, contract.block_k
+  kp, f_padded = padded_matmul.padded_matmul_extents(
+      k, f, contract=contract, block_k=block_k, block_n=block_n
+  )
+  wide = padded_matmul.wide_n_tiles(
+      m_padded, kp, f, (block_m, block_n, block_k)
+  )
+  if wide is not None:
+    f_padded, block_n = wide
+
+  def _pad_operands(a, wg, wu):
+    if m_padded != m or kp != k:
+      a = jnp.pad(a, ((0, m_padded - m), (0, kp - k)), constant_values=0)
+    if kp != k or f_padded != f:
+      pad = ((0, kp - k), (0, f_padded - f))
+      wg = jnp.pad(wg, pad, constant_values=0)
+      wu = jnp.pad(wu, pad, constant_values=0)
+    return a, wg, wu
+
+  def _kwargs(g):
+    return dict(
+        gamma=g,
+        epsilon=norm_eps,
+        interpret=interpret,
+        shape_invariant_numerics=True,
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+    )
+
+  def run(a, g, wg, wu) -> jax.Array:
+    a, wg, wu = _pad_operands(a, wg, wu)
+    out = pallas_gate_up_swiglu.gate_up_swiglu(a, wg, wu, **_kwargs(g))
+    return out[:m, :f]
+
+  def run_with_projections(
+      a, g, wg, wu
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    a, wg, wu = _pad_operands(a, wg, wu)
+    act, gate, up = pallas_gate_up_swiglu.gate_up_swiglu_with_projections(
+        a, wg, wu, **_kwargs(g)
+    )
+    return act[:m, :f], gate[:m, :f], up[:m, :f]
+
+  @jax.custom_vjp
+  def op(a, g, wg, wu):
+    return run(a, g, wg, wu)
+
+  def op_fwd(a, g, wg, wu):
+    act, gate, up = run_with_projections(a, g, wg, wu)
+    return act, (a, g, wg, wu, gate, up)
+
+  def op_bwd(residual, cotangent):
+    a, g, wg, wu, gate, up = residual
+    _, swiglu_pullback = jax.vjp(canonical_swiglu, gate, up)
+    d_gate, d_up = swiglu_pullback(cotangent.astype(jnp.bfloat16))
+    if g is None:
+      h, norm_pullback = a, None
+    else:
+      h, norm_pullback = jax.vjp(
+          lambda a_, g_: pallas_rmsnorm.canonical_rmsnorm(
+              a_, g_, epsilon=norm_eps
+          ),
+          a,
+          g,
+      )
+    # One pullback per weight: no `[K, 2F]` weight or `[M, 2F]` cotangent
+    # concatenation is ever materialized (the two `dh` partials are summed in
+    # f32; gradients have no bitwise contract).
+    if plain_matmul_vjp_enabled():
+      dh_g, dwg = plain_matmul_pullback(h, wg, d_gate)
+      dh_u, dwu = plain_matmul_pullback(h, wu, d_up)
+    else:
+
+      def replica(h_, b_):
+        return canonical_matmul(h_, b_, contract=contract)
+
+      _, pullback_g = jax.vjp(replica, h, wg)
+      _, pullback_u = jax.vjp(replica, h, wu)
+      dh_g, dwg = pullback_g(d_gate)
+      dh_u, dwu = pullback_u(d_up)
+    dh = (dh_g.astype(jnp.float32) + dh_u.astype(jnp.float32)).astype(h.dtype)
+    if norm_pullback is None:
+      return dh, None, dwg, dwu
+    da, dg = norm_pullback(dh)
+    return da, dg, dwg, dwu
+
+  op.defvjp(op_fwd, op_bwd, optimize_remat=True)
+  return op(x_bf16, g_bf16, wg_bf16, wu_bf16).astype(out_dtype)

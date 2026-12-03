@@ -234,6 +234,51 @@ class FixedOrderSumTest(_EnvTestCase):
           x, "model", mode=mode
       )
 
+  @parameterized.product(
+      mode=(fixed_order_reduce.GATHER, fixed_order_reduce.SCATTER),
+      rows=(8, 6),
+  )
+  def test_tuple_partials_sum_in_global_slice_order(self, mode, rows):
+    rng = np.random.default_rng(100 + rows)
+    per_rank = 2
+    partials = test_utils.random_bf16(rng, (_TP, per_rank, rows, 32), scale=4.0)
+    expected = _sequential_sum(partials.reshape(_TP * per_rank, rows, 32))
+
+    def body(local):
+      slices = tuple(local[0, j] for j in range(per_rank))
+      return fixed_order_reduce.fixed_order_tp_sum(
+          slices, "model", _TP, mode=mode
+      )[None]
+
+    mapped = jax.shard_map(
+        body,
+        mesh=_model_mesh(),
+        in_specs=P("model"),
+        out_specs=P("model"),
+        check_vma=False,
+    )
+    sums = np.asarray(jax.jit(mapped)(partials))
+    for rank in range(_TP):
+      test_utils.assert_bitwise_equal(sums[rank], expected)
+
+  @parameterized.parameters(*_MODES)
+  def test_tuple_partials_count_one_chains_without_collective(self, mode):
+    rng = np.random.default_rng(111)
+    p0 = test_utils.random_bf16(rng, (8, 32), scale=4.0)
+    p1 = test_utils.random_bf16(rng, (8, 32), scale=4.0)
+    expected = _sequential_sum(np.stack([p0, p1], axis=0))
+    got = fixed_order_reduce.fixed_order_tp_sum((p0, p1), "model", 1, mode=mode)
+    test_utils.assert_bitwise_equal(np.asarray(got), expected)
+
+  def test_tuple_partials_validation(self):
+    x = jnp.zeros((8, 8), dtype=jnp.bfloat16)
+    with self.assertRaisesRegex(ValueError, "non-empty"):
+      fixed_order_reduce.fixed_order_tp_sum((), "model", 1, mode="gather")
+    with self.assertRaisesRegex(ValueError, "GATHER or SCATTER"):
+      fixed_order_reduce.fixed_order_tp_sum(
+          (x, x), "model", _TP, mode=fixed_order_reduce.RING
+      )
+
 
 class EnvironmentTest(_EnvTestCase):
 

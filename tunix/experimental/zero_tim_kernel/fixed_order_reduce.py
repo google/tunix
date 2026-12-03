@@ -50,6 +50,8 @@ SCATTER_ENV = "CANON_FIXED_AR_SCATTER"
 
 # Per-step binary combiner `add(acc, operand) -> acc`.
 AddFn = Callable[[jax.Array, jax.Array], jax.Array]
+# Single per-rank partial or tuple of per-rank virtual-shard partials.
+Partials = jax.Array | tuple[jax.Array, ...]
 
 _BF16_EXPONENT_BITS = 8
 _BF16_MANTISSA_BITS = 7
@@ -121,15 +123,34 @@ def _validate_count(count: int) -> None:
     raise ValueError(f"count must be positive, got {count}")
 
 
-def _singleton_result(partial: jax.Array, add: AddFn | None) -> jax.Array:
+def _validate_partials(partial: Partials) -> tuple[bool, jax.Array, int]:
+  if isinstance(partial, tuple):
+    if not partial:
+      raise ValueError("partial tuple must be non-empty")
+    return True, partial[0], len(partial)
+  return False, partial, 1
+
+
+def _chain(slices: Partials, add_fn: AddFn) -> jax.Array:
+  n_slices = len(slices) if isinstance(slices, tuple) else int(slices.shape[0])
+  acc = slices[0]
+  for i in range(1, n_slices):
+    acc = add_fn(acc, slices[i])
+  return acc
+
+
+def _singleton_result(partial: Partials, add: AddFn | None) -> jax.Array:
+  is_tuple, first, per_rank = _validate_partials(partial)
   add_fn = hard_bf16_add if add is None else add
-  if add_fn is hard_bf16_add and jnp.dtype(partial.dtype) == jnp.bfloat16:
-    return hard_round(partial, jnp.bfloat16)
-  return partial
+  if is_tuple and per_rank > 1:
+    return _chain(partial, add_fn)
+  if add_fn is hard_bf16_add and jnp.dtype(first.dtype) == jnp.bfloat16:
+    return hard_round(first, jnp.bfloat16)
+  return first
 
 
 def fixed_order_tp_sum_ring(
-    partial: jax.Array,
+    partial: Partials,
     axis_name: str,
     count: int,
     *,
@@ -137,14 +158,20 @@ def fixed_order_tp_sum_ring(
 ) -> jax.Array:
   """Sums `partial` across `axis_name` in rank `0..count-1` order via `ppermute`."""
   _validate_count(count)
+  _, first, per_rank = _validate_partials(partial)
   if count == 1:
     return _singleton_result(partial, add)
+  if per_rank > 1:
+    raise ValueError(
+        f"virtual-shard TP sum requires GATHER or SCATTER, got mode={RING!r}"
+    )
+  p = first
   add_fn = hard_bf16_add if add is None else add
   perm = [(i, (i + 1) % count) for i in range(count)]
   me = lax.axis_index(axis_name)
-  entries = [partial]
+  entries = [p]
   ranks = [me]
-  cur = partial
+  cur = p
   for step in range(1, count):
     cur = lax.ppermute(cur, axis_name, perm=perm)
     entries.append(cur)
@@ -152,73 +179,101 @@ def fixed_order_tp_sum_ring(
   stacked = jnp.stack(entries, axis=0)
   order = jnp.argsort(jnp.stack(ranks, axis=0))
   ordered = stacked[order]
-  acc = ordered[0]
-  for r in range(1, count):
-    acc = add_fn(acc, ordered[r])
-  return acc
+  return _chain(ordered, add_fn)
 
 
 def fixed_order_tp_sum_gather(
-    partial: jax.Array,
+    partial: Partials,
     axis_name: str,
     count: int,
     *,
     add: AddFn | None = None,
 ) -> jax.Array:
-  """Sums `partial` across `axis_name` in rank `0..count-1` order via `all_gather`."""
-  _validate_count(count)
-  if count == 1:
-    return _singleton_result(partial, add)
-  add_fn = hard_bf16_add if add is None else add
-  stacked = lax.all_gather(partial, axis_name, axis=0, tiled=False)
-  acc = stacked[0]
-  for r in range(1, count):
-    acc = add_fn(acc, stacked[r])
-  return acc
+  """Sums `partial` across `axis_name` in global slice order via `all_gather`.
 
-
-def fixed_order_tp_sum_scatter(
-    partial: jax.Array,
-    axis_name: str,
-    count: int,
-    *,
-    add: AddFn | None = None,
-) -> jax.Array:
-  """Sums `partial` across `axis_name` via `all_to_all` + rank-ordered sum + `all_gather`.
-
-  When the leading dimension `M` is divisible by `count`, each rank reduces
-  `M // count` rows in rank `0..count-1` order and all-gathers the reduced
-  shards; otherwise falls back to `fixed_order_tp_sum_gather` (bitwise
-  identical).
+  When `partial` is a `per_rank`-tuple of same-shape `[M, ...]` arrays, each
+  rank's slices are gathered in rank-major order (`rank 0` slices
+  `0..per_rank-1`,
+  then `rank 1`, etc.) and summed sequentially.
 
   Args:
-    partial: Per-rank partial array of shape `[M, ...]`.
+    partial: Per-rank partial array `[M, ...]` or `per_rank`-tuple of partials.
     axis_name: Mesh axis name to reduce across.
     count: Size of `axis_name`.
     add: Optional binary combiner (defaults to `hard_bf16_add`).
 
   Returns:
-    The replicated rank-ordered sum of shape `[M, ...]`.
+    The replicated fixed-order sum of shape `[M, ...]`.
   """
   _validate_count(count)
+  _validate_partials(partial)
   if count == 1:
     return _singleton_result(partial, add)
-  if partial.ndim < 1 or int(partial.shape[0]) % count != 0:
+  add_fn = hard_bf16_add if add is None else add
+  if isinstance(partial, tuple):
+    stacked = lax.all_gather(
+        jnp.stack(partial, axis=0), axis_name, axis=0, tiled=True
+    )
+  else:
+    stacked = lax.all_gather(partial, axis_name, axis=0, tiled=False)
+  return _chain(stacked, add_fn)
+
+
+def fixed_order_tp_sum_scatter(
+    partial: Partials,
+    axis_name: str,
+    count: int,
+    *,
+    add: AddFn | None = None,
+) -> jax.Array:
+  """Sums `partial` across `axis_name` via `all_to_all` + fixed-order sum + `all_gather`.
+
+  When the leading dimension `M` is divisible by `count`, each rank reduces
+  `M // count` rows in global slice order (`rank 0..count-1`, and local slice
+  `0..per_rank-1` within each rank when `partial` is a tuple) and all-gathers
+  the reduced shards; otherwise falls back to `fixed_order_tp_sum_gather`
+  (bitwise identical).
+
+  Args:
+    partial: Per-rank partial array `[M, ...]` or `per_rank`-tuple of partials.
+    axis_name: Mesh axis name to reduce across.
+    count: Size of `axis_name`.
+    add: Optional binary combiner (defaults to `hard_bf16_add`).
+
+  Returns:
+    The replicated fixed-order sum of shape `[M, ...]`.
+  """
+  _validate_count(count)
+  _, first, per_rank = _validate_partials(partial)
+  if count == 1:
+    return _singleton_result(partial, add)
+  if first.ndim < 1 or int(first.shape[0]) % count != 0:
     return fixed_order_tp_sum_gather(partial, axis_name, count, add=add)
   add_fn = hard_bf16_add if add is None else add
-  m = int(partial.shape[0])
-  reshaped = partial.reshape((count, m // count) + partial.shape[1:])
-  stacked = lax.all_to_all(
-      reshaped, axis_name, split_axis=0, concat_axis=0, tiled=False
-  )
-  acc = stacked[0]
-  for r in range(1, count):
-    acc = add_fn(acc, stacked[r])
+  m = int(first.shape[0])
+  if isinstance(partial, tuple):
+    p3 = jnp.stack(partial, axis=0)
+    reshaped = p3.reshape(
+        (per_rank, count, m // count) + first.shape[1:]
+    ).swapaxes(0, 1)
+    stacked = lax.all_to_all(
+        reshaped, axis_name, split_axis=0, concat_axis=0, tiled=False
+    )
+    acc = _chain(
+        stacked.reshape((count * per_rank, m // count) + first.shape[1:]),
+        add_fn,
+    )
+  else:
+    reshaped = first.reshape((count, m // count) + first.shape[1:])
+    stacked = lax.all_to_all(
+        reshaped, axis_name, split_axis=0, concat_axis=0, tiled=False
+    )
+    acc = _chain(stacked, add_fn)
   return lax.all_gather(acc, axis_name, axis=0, tiled=True)
 
 
 def fixed_order_tp_sum(
-    partial: jax.Array,
+    partial: Partials,
     axis_name: str,
     count: int,
     *,

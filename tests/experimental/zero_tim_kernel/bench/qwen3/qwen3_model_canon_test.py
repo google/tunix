@@ -26,6 +26,8 @@ from absl.testing import parameterized
 from flax import nnx
 import jax
 from jax import numpy as jnp
+from jax.experimental import pallas as pl
+from jax.sharding import PartitionSpec as P
 import numpy as np
 from tunix.experimental.zero_tim_kernel import canonical_logsoftmax
 from tunix.experimental.zero_tim_kernel import fixed_order_reduce
@@ -212,6 +214,19 @@ def _sliced_scoring(model, tokens: jax.Array, *, use_canon_logsoftmax: bool):
 
 
 _scoring_logits = jax.jit(_prefill_logits)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ProgramSet:
+  """Sampler / scoring / learner logprobs of one model configuration."""
+
+  tokens: np.ndarray  # [B, L] sampled sequences
+  decode: np.ndarray  # [B, new] KV-cached decode logprobs
+  prompt: np.ndarray  # [B, prompt - 1] sampler prefill logprobs
+  prefill: np.ndarray  # [B, L - 1] cacheless scoring logprobs
+  b1: np.ndarray  # [1, L - 1] scoring of row 0 alone
+  train: np.ndarray  # [B, L - 1] logprobs inside fwd+bwd
+  grad_norm: float
 
 
 @dataclasses.dataclass(frozen=True)
@@ -934,13 +949,31 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(decode_lps, prefill_full[:, 4:])
 
   @parameterized.named_parameters(
-      ('vocab_parallel_logsoftmax', 'VOCAB_PARALLEL_LOGSOFTMAX', False, 1e-3),
-      ('checkpoint_attn_core', 'CHECKPOINT_ATTN_CORE', False, 1e-3),
-      ('rope_fuse_qk', 'ROPE_FUSE_QK', False, 1e-3),
-      ('hard_rounding', 'HARD_ROUNDING', 0, 1e-3),
+      (
+          'vocab_parallel_logsoftmax',
+          'VOCAB_PARALLEL_LOGSOFTMAX',
+          False,
+          1e-3,
+          {},
+      ),
+      ('checkpoint_attn_core', 'CHECKPOINT_ATTN_CORE', False, 1e-3, {}),
+      (
+          'rope_fuse_qk',
+          'ROPE_FUSE_QK',
+          False,
+          1e-3,
+          {'FUSED_QK_NORM_ROPE': False},
+      ),
+      ('swiglu_epilogue_fusion', 'SWIGLU_EPILOGUE_FUSION', False, 1e-3, {}),
+      ('fused_qk_norm_rope', 'FUSED_QK_NORM_ROPE', False, 1e-3, {}),
+      ('hard_rounding', 'HARD_ROUNDING', 0, 1e-3, {}),
   )
   def test_optimization_switch_is_forward_bitwise_neutral_tp4(
-      self, switch: str, alt_value, grad_rtol: float
+      self,
+      switch: str,
+      alt_value,
+      grad_rtol: float,
+      base_patches: dict[str, object],
   ):
     """Each HBM/latency switch changes the program, never the logprob bits.
 
@@ -948,7 +981,8 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     group off (`0`, the plain `astype` glue) must reproduce the default's
     `reduce_precision` bits under the strict
     `--xla_allow_excess_precision=false`
-    these tests run with.
+    these tests run with. `rope_fuse_qk` patches `FUSED_QK_NORM_ROPE=False` so
+    both sides exercise `apply_rope_canonical_qk` rather than the fused kernel.
     """
     module = qwen3_canon
     self.assertNotEqual(
@@ -966,24 +1000,29 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
       tokens = jax.random.randint(
           jax.random.PRNGKey(2), (2, 9), 0, cfg.vocab_size, dtype=jnp.int32
       )
-      on_prefill = qwen3_canon.score_sequence_prefill(
-          canon, tokens, use_canon_logsoftmax=True
-      )
-      on_lps, on_norm = qwen3_canon.score_sequence_fwd_bwd(
-          canon, tokens, use_canon_logsoftmax=True
-      )
       # The switches are read at trace time; drop the cached traces so the
       # patched value is seen, and again afterwards so no later test reuses a
       # program traced with the alternative value.
       try:
-        with mock.patch.object(module, switch, alt_value):
-          jax.clear_caches()
-          off_prefill = qwen3_canon.score_sequence_prefill(
+        with contextlib.ExitStack() as stack:
+          for name, value in base_patches.items():
+            stack.enter_context(mock.patch.object(module, name, value))
+          if base_patches:
+            jax.clear_caches()
+          on_prefill = qwen3_canon.score_sequence_prefill(
               canon, tokens, use_canon_logsoftmax=True
           )
-          off_lps, off_norm = qwen3_canon.score_sequence_fwd_bwd(
+          on_lps, on_norm = qwen3_canon.score_sequence_fwd_bwd(
               canon, tokens, use_canon_logsoftmax=True
           )
+          with mock.patch.object(module, switch, alt_value):
+            jax.clear_caches()
+            off_prefill = qwen3_canon.score_sequence_prefill(
+                canon, tokens, use_canon_logsoftmax=True
+            )
+            off_lps, off_norm = qwen3_canon.score_sequence_fwd_bwd(
+                canon, tokens, use_canon_logsoftmax=True
+            )
       finally:
         jax.clear_caches()
     test_utils.assert_bitwise_equal(off_prefill, on_prefill)
@@ -996,6 +1035,163 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     # not in this list: the two forwards are two contracts (different
     # association orders), not a neutral switch (see `canon_attention_test`).
     np.testing.assert_allclose(float(off_norm), float(on_norm), rtol=grad_rtol)
+
+  @parameterized.named_parameters(('gather', None), ('scatter', 0))
+  def test_virtual_tp_shards_sum_is_tp_invariant(self, scatter_min_m):
+    """`VIRTUAL_TP_SHARDS=4`: TP=1/2/4 contract-parallel sums are bitwise equal.
+
+    Every TP degree projects the same four K slices (identical operand shapes,
+    so even interpret-mode dots agree) and adds the four bf16 partials in
+    slice order; GATHER and SCATTER collectives give the same chain.
+    Gradients are the dense ones up to bf16 rounding.
+    """
+    rng = np.random.default_rng(17)
+    m, k, n = 16, 1024, 256
+    a2 = jnp.asarray(rng.standard_normal((m, k)), jnp.bfloat16)
+    w2 = jnp.asarray(rng.standard_normal((k, n)) * 0.05, jnp.bfloat16)
+    cot = jnp.asarray(rng.standard_normal((m, n)), jnp.float32)
+
+    def local_mm(a, w):
+      return jnp.dot(a, w, preferred_element_type=jnp.float32).astype(
+          jnp.bfloat16
+      )
+
+    def run(tp_size):
+      mesh = _tp_mesh(tp_size) if tp_size > 1 else None
+
+      def site(a, w):
+        return qwen3_canon._contract_parallel_sum(  # pylint: disable=protected-access
+            a, w, local_mm, tp_size=tp_size, rows=m
+        )
+
+      def f(a, w):
+        if mesh is None:
+          return site(a, w)
+        return jax.shard_map(
+            site,
+            mesh=mesh,
+            in_specs=(P(None, 'tp'), P('tp', None)),
+            out_specs=P(None, None),
+            check_vma=False,
+        )(a, w)
+
+      with mesh if mesh is not None else contextlib.nullcontext():
+        out = jax.jit(f)(a2, w2)
+        grads = jax.jit(
+            jax.grad(
+                lambda a, w: jnp.sum(f(a, w).astype(jnp.float32) * cot),
+                argnums=(0, 1),
+            )
+        )(a2, w2)
+      return out, grads
+
+    try:
+      with mock.patch.object(
+          qwen3_canon, 'VIRTUAL_TP_SHARDS', 4
+      ), mock.patch.object(
+          qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', scatter_min_m
+      ):
+        jax.clear_caches()
+        results = {tp: run(tp) for tp in (1, 2, 4)}
+    finally:
+      jax.clear_caches()
+    ref_out, ref_grads = results[1]
+    dense_da = np.asarray(cot) @ np.asarray(w2, np.float32).T
+    for tp, (out, grads) in results.items():
+      with self.subTest(tp=tp):
+        test_utils.assert_bitwise_equal(out, ref_out)
+        np.testing.assert_allclose(
+            test_utils.as_f32(grads[0]), dense_da, rtol=2e-2, atol=5e-2
+        )
+        for g, r in zip(grads, ref_grads):
+          np.testing.assert_allclose(
+              test_utils.as_f32(g), test_utils.as_f32(r), rtol=2e-2, atol=5e-2
+          )
+    self.assertEqual(qwen3_canon.virtual_shards_per_rank(1, k), 2)
+    self.assertEqual(
+        qwen3_canon.virtual_shards_per_rank(1, k, split_units=4), 2
+    )
+    self.assertEqual(qwen3_canon.virtual_shards_per_rank(1, 128), 1)
+    self.assertEqual(
+        qwen3_canon.virtual_shards_per_rank(1, 384, split_units=3), 1
+    )
+    self.assertEqual(qwen3_canon.virtual_shards_per_rank(4, k), 1)
+    with self.assertRaisesRegex(ValueError, 'multiple of the TP degree'):
+      with mock.patch.object(qwen3_canon, 'VIRTUAL_TP_SHARDS', 6):
+        qwen3_canon.virtual_shards_per_rank(4, k)
+
+  @parameterized.named_parameters(('tp1', 1), ('tp4', 4))
+  def test_p2_fused_kernels_are_on_the_default_path(self, tp_size):
+    """`canon_all_enabled` lowers to the P2 fused kernels (no silent fallback).
+
+    The prefill, decode and learner programs must contain the fused q/k-norm +
+    RoPE kernel and the Gate+Up+SwiGLU epilogue kernel, and none of the
+    kernels they replace (`canon_swiglu`, the XLA RoPE glue's separate norm
+    launches); the single-device log-softmax runs the fused one-launch
+    normalizer.
+    """
+    cfg = _make_test_config(use_tied_embedding=True, tp_size=tp_size)
+    mesh = _tp_mesh(tp_size) if tp_size > 1 else contextlib.nullcontext()
+    with mesh:
+      canon = qwen3_canon.Qwen3Canon(
+          cfg,
+          rngs=nnx.Rngs(params=0),
+          canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
+      )
+      qwen3_canon.init_non_zero_mlp_weights(canon, seed=1)
+      tokens = jax.random.randint(
+          jax.random.PRNGKey(3), (2, 9), 0, cfg.vocab_size, dtype=jnp.int32
+      )
+
+      def kernel_names(trace) -> str:
+        names = []
+        real = pl.pallas_call
+
+        def spy(*args, **kwargs):
+          names.append(str(kwargs.get('name', '')))
+          return real(*args, **kwargs)
+
+        try:
+          with mock.patch.object(pl, 'pallas_call', side_effect=spy):
+            jax.clear_caches()
+            trace()
+        finally:
+          jax.clear_caches()
+        return ' '.join(names)
+
+      prefill = kernel_names(
+          lambda: qwen3_canon.score_sequence_prefill.lower(
+              canon, tokens, use_canon_logsoftmax=True
+          )
+      )
+      decode = kernel_names(
+          lambda: qwen3_canon.forward_sample_with_logprobs.lower(
+              canon,
+              tokens[:, :5],
+              max_new_tokens=2,
+              cache_size=16,
+              use_canon_logsoftmax=True,
+          )
+      )
+      fwdbwd = kernel_names(
+          lambda: qwen3_canon.score_sequence_fwd_bwd.lower(
+              canon, tokens, use_canon_logsoftmax=True
+          )
+      )
+    for name, text in (
+        ('prefill', prefill),
+        ('decode', decode),
+        ('fwdbwd', fwdbwd),
+    ):
+      with self.subTest(program=name):
+        self.assertIn('canon_qk_norm_rope', text)
+        self.assertIn('canon_gate_up_swiglu', text)
+        self.assertNotIn('canon_swiglu_bm', text)
+        self.assertNotIn('_f128', text)
+        if tp_size == 1:
+          self.assertIn('canon_logsoftmax_fused', text)
+          self.assertNotIn('canon_logsoftmax_combine', text)
+    self.assertIn('canon_qk_norm_rope_bwd', fwdbwd)
 
   def test_forward_tp_sum_scatter_threshold_is_bitwise_tp4(self):
     """`FORWARD_TP_SUM_SCATTER_MIN_M` changes the collectives, never the bits.
@@ -1193,40 +1389,41 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     diag_by_mask = {}
     scores_by_mask = {}
     try:
-      for label, mask in masks:
-        with mock.patch.object(qwen3_canon, 'HARD_ROUNDING', mask):
-          jax.clear_caches()
-          diag_by_mask[label] = (
-              qwen3_canon_benchmark.run_drift_regime_diagnostics(
-                  preset='qwen3_0p6b_2l',
-                  batch_size=4,
-                  prompt_len=48,
-                  max_new_tokens=16,
-                  cache_size=128,
-                  tp_size=tp_size,
-                  configs=(zero_tim,),
-                  include_deep_stack=False,
+      with mock.patch.object(qwen3_canon, 'FUSED_QK_NORM_ROPE', False):
+        for label, mask in masks:
+          with mock.patch.object(qwen3_canon, 'HARD_ROUNDING', mask):
+            jax.clear_caches()
+            diag_by_mask[label] = (
+                qwen3_canon_benchmark.run_drift_regime_diagnostics(
+                    preset='qwen3_0p6b_2l',
+                    batch_size=4,
+                    prompt_len=48,
+                    max_new_tokens=16,
+                    cache_size=128,
+                    tp_size=tp_size,
+                    configs=(zero_tim,),
+                    include_deep_stack=False,
+                )
+            )
+            with _tp_mesh(tp_size):
+              canon = qwen3_canon.Qwen3Canon(
+                  config,
+                  rngs=nnx.Rngs(params=0),
+                  canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
               )
-          )
-          with _tp_mesh(tp_size):
-            canon = qwen3_canon.Qwen3Canon(
-                config,
-                rngs=nnx.Rngs(params=0),
-                canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
-            )
-            qwen3_canon.init_non_zero_mlp_weights(canon, seed=123)
-            prefill = qwen3_canon.score_sequence_prefill(
-                canon, tokens, use_canon_logsoftmax=True
-            )
-            lps, norm = qwen3_canon.score_sequence_fwd_bwd(
-                canon, tokens, use_canon_logsoftmax=True
-            )
-            scores_by_mask[label] = (
-                np.asarray(prefill),
-                np.asarray(lps),
-                float(norm),
-            )
-            del canon
+              qwen3_canon.init_non_zero_mlp_weights(canon, seed=123)
+              prefill = qwen3_canon.score_sequence_prefill(
+                  canon, tokens, use_canon_logsoftmax=True
+              )
+              lps, norm = qwen3_canon.score_sequence_fwd_bwd(
+                  canon, tokens, use_canon_logsoftmax=True
+              )
+              scores_by_mask[label] = (
+                  np.asarray(prefill),
+                  np.asarray(lps),
+                  float(norm),
+              )
+              del canon
     finally:
       jax.clear_caches()
 
@@ -1352,30 +1549,31 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     perf_by_variant = {}
     diag_rows = []
     try:
-      for label, fuse_qk, pad_rows in variants:
-        with mock.patch.object(
-            qwen3_canon, 'ROPE_FUSE_QK', fuse_qk
-        ), mock.patch.object(qwen3_canon, 'ROPE_PAD_ROWS', pad_rows):
-          jax.clear_caches()
-          perf_by_variant[label] = (
-              qwen3_canon_benchmark.run_performance_scaling_benchmark(
-                  tp_size=4,
-                  num_iters=5,
-                  workloads=(workload,),
-                  leave_one_out_workloads=(),
-              )
-          )
-          if pad_rows is None:
-            diag_rows = qwen3_canon_benchmark.run_drift_regime_diagnostics(
-                preset='qwen3_0p6b_2l',
-                batch_size=4,
-                prompt_len=48,
-                max_new_tokens=16,
-                cache_size=128,
-                tp_size=4,
-                configs=(zero_tim,),
-                include_deep_stack=False,
+      with mock.patch.object(qwen3_canon, 'FUSED_QK_NORM_ROPE', False):
+        for label, fuse_qk, pad_rows in variants:
+          with mock.patch.object(
+              qwen3_canon, 'ROPE_FUSE_QK', fuse_qk
+          ), mock.patch.object(qwen3_canon, 'ROPE_PAD_ROWS', pad_rows):
+            jax.clear_caches()
+            perf_by_variant[label] = (
+                qwen3_canon_benchmark.run_performance_scaling_benchmark(
+                    tp_size=4,
+                    num_iters=5,
+                    workloads=(workload,),
+                    leave_one_out_workloads=(),
+                )
             )
+            if pad_rows is None:
+              diag_rows = qwen3_canon_benchmark.run_drift_regime_diagnostics(
+                  preset='qwen3_0p6b_2l',
+                  batch_size=4,
+                  prompt_len=48,
+                  max_new_tokens=16,
+                  cache_size=128,
+                  tp_size=4,
+                  configs=(zero_tim,),
+                  include_deep_stack=False,
+              )
     finally:
       jax.clear_caches()
 
@@ -1717,6 +1915,204 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
           self.assertEqual(arena, 0.0, msg=f'{prog}: {r}')
         self.assertGreater(code, 0.0, msg=f'{prog}: {r}')
         self.assertLessEqual(arena, temp + 1e-6, msg=f'{prog}: {r}')
+
+  def test_p2_prefill_decode_train_bitwise_and_virtual_tp_tpu(self):
+    """P2 acceptance on real TPU: prefill == decode == train, TP=1/2/4 equal.
+
+    `canon_all_enabled` with every P2 fusion on (fused log-softmax normalizer,
+    Gate+Up+SwiGLU epilogue, fused q/k-norm + RoPE) at the production
+    vocabulary (`qwen3_0p6b_2l_fullvocab`, `V=151936`) and the Qwen3-0.6B
+    geometry, `T=256 (224+32)`, `B=4`:
+
+    1. Under TP=4 (default `VIRTUAL_TP_SHARDS=None`): the sampler's KV-cached
+       decode logprobs, its prompt logprobs, the cacheless prefill and the
+       learner's fwd+bwd logprobs are bitwise identical (and `B=1` equals row
+       0 of `B=4`).
+    2. With `VIRTUAL_TP_SHARDS=4`: the same three programs at TP=1, TP=2 and
+       TP=4 produce bitwise identical logprobs (L4), and 1. holds at each TP.
+
+    Prints sha256 fingerprints of every table. TPU-only (`>= 4` devices).
+    """
+    if jax.default_backend() != 'tpu' or len(jax.devices()) < 4:
+      self.skipTest('TPU-only P2 acceptance.')
+    preset = 'qwen3_0p6b_2l_fullvocab'
+    prompt_len, max_new_tokens, cache_size = 224, 32, 256
+    total = prompt_len + max_new_tokens
+    config = qwen3_canon_benchmark.build_model_config(preset, tp_size=4)
+    tokens = jax.random.randint(
+        jax.random.PRNGKey(2026),
+        (4, prompt_len),
+        0,
+        config.vocab_size,
+        dtype=jnp.int32,
+    )
+    state = None
+
+    def programs(tp_size: int):
+      nonlocal state
+      with _tp_mesh(tp_size):
+        canon = qwen3_canon.Qwen3Canon(
+            config,
+            rngs=nnx.Rngs(params=0),
+            canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
+        )
+        if state is None:
+          qwen3_canon.init_non_zero_mlp_weights(canon, seed=123)
+          state = jax.device_get(nnx.state(canon))
+        else:
+          nnx.update(canon, state)
+        full, decode, prompt = qwen3_canon.forward_sample_with_logprobs(
+            canon,
+            tokens,
+            max_new_tokens=max_new_tokens,
+            cache_size=cache_size,
+            use_canon_logsoftmax=True,
+        )
+        prefill = qwen3_canon.score_sequence_prefill(
+            canon, full, use_canon_logsoftmax=True
+        )
+        b1 = qwen3_canon.score_sequence_prefill(
+            canon, full[:1], use_canon_logsoftmax=True
+        )
+        train, norm = qwen3_canon.score_sequence_fwd_bwd(
+            canon, full, use_canon_logsoftmax=True
+        )
+        del canon
+      return _ProgramSet(
+          tokens=np.asarray(full),
+          decode=np.asarray(decode),
+          prompt=np.asarray(prompt),
+          prefill=np.asarray(prefill),
+          b1=np.asarray(b1),
+          train=np.asarray(train),
+          grad_norm=float(norm),
+      )
+
+    def digest(a: np.ndarray) -> str:
+      return hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest()[:16]
+
+    def check_within(label: str, r: _ProgramSet) -> None:
+      p = r.prefill
+      test_utils.assert_bitwise_equal(r.prompt, p[:, : prompt_len - 1])
+      test_utils.assert_bitwise_equal(r.decode, p[:, prompt_len - 1 :])
+      test_utils.assert_bitwise_equal(r.train, p)
+      test_utils.assert_bitwise_equal(r.b1[0], p[0])
+      self.assertTrue(np.isfinite(r.grad_norm), msg=label)
+      print(
+          f'| {label} | `{digest(r.decode)}` | `{digest(p)}` |'
+          f' `{digest(r.train)}` | `{r.grad_norm:.6e}` |',
+          flush=True,
+      )
+
+    print(
+        f'\n=== REAL TPU P2 ACCEPTANCE (V={config.vocab_size}, T={total},'
+        ' B=4) ===\n\n| Program set | decode sha | prefill sha | train sha |'
+        ' grad norm |\n| :--- | :---: | :---: | :---: | :---: |',
+        flush=True,
+    )
+    try:
+      base_by_tp = {}
+      for tp_size in (4, 2, 1):
+        jax.clear_caches()
+        base_by_tp[tp_size] = programs(tp_size)
+        check_within(
+            f'TP={tp_size}, VIRTUAL_TP_SHARDS=None', base_by_tp[tp_size]
+        )
+      base = base_by_tp[4]
+      virtual = {}
+      with mock.patch.object(qwen3_canon, 'VIRTUAL_TP_SHARDS', 4):
+        for tp_size in (4, 2, 1):
+          jax.clear_caches()
+          virtual[tp_size] = programs(tp_size)
+          check_within(f'TP={tp_size}, VIRTUAL_TP_SHARDS=4', virtual[tp_size])
+    finally:
+      jax.clear_caches()
+    print('\n=== END P2 ACCEPTANCE ===\n', flush=True)
+    # One shard per rank at TP=4 is the default program; at TP=1 the default
+    # is 2 virtual shards, matching TP=2 with 1 shard per rank.
+    test_utils.assert_bitwise_equal(virtual[4].prefill, base.prefill)
+    for key in ('tokens', 'decode', 'prefill', 'train'):
+      with self.subTest(tp='1_vs_2_default', program=key):
+        test_utils.assert_bitwise_equal(
+            getattr(base_by_tp[1], key), getattr(base_by_tp[2], key)
+        )
+    for tp_size in (2, 1):
+      for key in ('tokens', 'decode', 'prefill', 'train'):
+        with self.subTest(tp=tp_size, program=key):
+          test_utils.assert_bitwise_equal(
+              getattr(virtual[tp_size], key), getattr(virtual[4], key)
+          )
+
+  def test_p2_switch_attribution_tpu(self):
+    """Same-process A/B of the P2 fusions on the `L=8, B=4` workloads.
+
+    Times `canon_all_enabled` on `L=8, B=4, T=256` with and without block
+    remat under every combination of `SWIGLU_EPILOGUE_FUSION` and
+    `FUSED_QK_NORM_ROPE` (the fused log-softmax has no switch); both off is
+    the P1 program. Prints the Sample / Fwd+Bwd latency and temp HBM per mask
+    so a regression can be attributed to one fusion instead of inferred.
+    Measurement only: nothing but the table shape is asserted.
+
+    TPU-only; runs when `ZERO_TIM_P2_AB=1` is set (8 compiles, ~4 min).
+    """
+    if jax.default_backend() != 'tpu' or len(jax.devices()) < 4:
+      self.skipTest('TPU-only attribution.')
+    if not os.environ.get('ZERO_TIM_P2_AB'):
+      self.skipTest('Set ZERO_TIM_P2_AB=1 (see docstring).')
+    zero_tim = 'canon_all_enabled (Zero-TIM)'
+    workloads = (
+        _perf_workload('L=8, B=4, T=256 (224+32)'),
+        _perf_workload('L=8, B=4, T=256 (Remat=BLOCK)'),
+    )
+    switches = (
+        'SWIGLU_EPILOGUE_FUSION',
+        'FUSED_QK_NORM_ROPE',
+    )
+    rows_by_mask = {}
+    try:
+      for mask in range(1 << len(switches)):
+        values = {s: bool(mask >> i & 1) for i, s in enumerate(switches)}
+        with contextlib.ExitStack() as stack:
+          for name, value in values.items():
+            stack.enter_context(mock.patch.object(qwen3_canon, name, value))
+          jax.clear_caches()
+          rows_by_mask[mask] = (
+              values,
+              qwen3_canon_benchmark.run_performance_scaling_benchmark(
+                  tp_size=4,
+                  num_iters=5,
+                  workloads=workloads,
+                  leave_one_out_workloads=(),
+                  configs=(zero_tim,),
+              ),
+          )
+    finally:
+      jax.clear_caches()
+
+    print('\n=== REAL TPU (TP=4) P2 SWITCH ATTRIBUTION (L=8, B=4) ===\n')
+    print(
+        '| SWIGLU_EPILOGUE | FUSED_QK_ROPE | Workload |'
+        ' Sample (ms) | Prefill (ms) | Fwd+Bwd (ms) | Sample Temp (MB) |'
+        ' Prefill Temp (MB) | Fwd+Bwd Temp (MB) |\n'
+        '| :---: | :---: | :--- | :---: | :---: | :---: | :---: |'
+        ' :---: | :---: |',
+        flush=True,
+    )
+    for mask in sorted(rows_by_mask):
+      values, rows = rows_by_mask[mask]
+      flags = ' | '.join('on' if values[s] else 'off' for s in switches)
+      for r in rows:
+        print(
+            f'| {flags} | `{r.workload}` | `{r.sample_latency_ms:.2f}` |'
+            f' `{r.prefill_latency_ms:.2f}` | `{r.fwdbwd_latency_ms:.2f}` |'
+            f' `{r.sample_temp_hbm_mb:.2f}` | `{r.prefill_temp_hbm_mb:.2f}` |'
+            f' `{r.fwdbwd_temp_hbm_mb:.2f}` |',
+            flush=True,
+        )
+    print('\n=== END P2 SWITCH ATTRIBUTION ===\n', flush=True)
+    self.assertLen(rows_by_mask, 1 << len(switches))
+    for _, rows in rows_by_mask.values():
+      self.assertLen(rows, len(workloads))
 
   def test_production_vocab_zero_tim_tpu(self):
     """Zero-TIM contract at the production vocabulary and learner row buckets.
@@ -3099,6 +3495,166 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     )
     self.assertRegex(legacy_hlo4, _FSDP_ALL_GATHER_RE)
     self.assertNotRegex(hlo4, _FSDP_ALL_GATHER_RE)
+
+  def test_zzz_canon_qk_norm_rope_data_axes_avoids_fsdp_gather(self):
+    """`canon_qk_norm_rope` shards batch over `fsdp` and heads over `tp`."""
+    fsdp, tp_size = 2, 2
+    dp_mesh = test_utils.cpu_mesh((fsdp, tp_size), ('fsdp', 'tp'))
+    rng = np.random.default_rng(789)
+    # `b_loc * t = 4` (fsdp=2) and `b * t = 8` (fsdp=1) both bucket to
+    # `block_rows = 8` so CPU interpret mode runs the same tile shape.
+    b, t, qh, kh, hd = 2, 4, 4, 2, 128
+    q = jnp.asarray(rng.standard_normal((b, t, qh, hd)), jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((b, t, kh, hd)), jnp.bfloat16)
+    gq = jnp.asarray(1.0 + 0.1 * rng.standard_normal((hd,)), jnp.bfloat16)
+    gk = jnp.asarray(1.0 + 0.1 * rng.standard_normal((hd,)), jnp.bfloat16)
+    pos = jnp.broadcast_to(jnp.arange(t, dtype=jnp.int32)[None, :], (b, t))
+    cq = jnp.asarray(rng.standard_normal((b, t, qh, hd)), jnp.bfloat16)
+    ck = jnp.asarray(rng.standard_normal((b, t, kh, hd)), jnp.bfloat16)
+    q_shd = jax.sharding.NamedSharding(dp_mesh, P('fsdp', None, 'tp', None))
+    k_shd = jax.sharding.NamedSharding(dp_mesh, P('fsdp', None, 'tp', None))
+    pos_shd = jax.sharding.NamedSharding(dp_mesh, P('fsdp', None))
+    rep_shd = jax.sharding.NamedSharding(dp_mesh, P())
+
+    def raw(q_, k_, gq_, gk_, pos_):
+      return qwen3_canon.canon_qk_norm_rope(
+          q_,
+          k_,
+          gq_,
+          gk_,
+          pos_,
+          norm_eps=1e-6,
+          rope_theta=1_000_000.0,
+          interpret=_interpret(),
+      )
+
+    fn = jax.jit(raw)
+
+    def loss(q_, k_, gq_, gk_, pos_):
+      qo, ko = raw(q_, k_, gq_, gk_, pos_)
+      return jnp.sum(qo.astype(jnp.float32) * cq.astype(jnp.float32)) + jnp.sum(
+          ko.astype(jnp.float32) * ck.astype(jnp.float32)
+      )
+
+    grad_fn = jax.jit(
+        jax.grad(loss, argnums=(0, 1, 2, 3)),
+        out_shardings=(q_shd, k_shd, rep_shd, rep_shd),
+    )
+    with dp_mesh:
+      q_s = jax.device_put(q, q_shd)
+      k_s = jax.device_put(k, k_shd)
+      pos_s = jax.device_put(pos, pos_shd)
+      qo, ko = fn(q_s, k_s, gq, gk, pos_s)
+      dq, dk, dgq, dgk = grad_fn(q_s, k_s, gq, gk, pos_s)
+      hlo = str(grad_fn.lower(q_s, k_s, gq, gk, pos_s).compile().as_text())
+      with mock.patch.object(qwen3_canon, '_data_axes', return_value=((), 1)):
+        legacy_hlo = str(
+            jax.jit(lambda *a: raw(*a))  # pylint: disable=unnecessary-lambda
+            .lower(q_s, k_s, gq, gk, pos_s)
+            .compile()
+            .as_text()
+        )
+    with _tp_mesh(tp_size):
+      qo_ref, ko_ref = fn(q, k, gq, gk, pos)
+      dq_ref, dk_ref, dgq_ref, dgk_ref = jax.jit(
+          jax.grad(loss, argnums=(0, 1, 2, 3))
+      )(q, k, gq, gk, pos)
+    test_utils.assert_bitwise_equal(qo, qo_ref)
+    test_utils.assert_bitwise_equal(ko, ko_ref)
+    test_utils.assert_bitwise_equal(dq, dq_ref)
+    test_utils.assert_bitwise_equal(dk, dk_ref)
+    for g, g_ref in ((dgq, dgq_ref), (dgk, dgk_ref)):
+      np.testing.assert_allclose(
+          np.asarray(g, np.float32),
+          np.asarray(g_ref, np.float32),
+          rtol=2e-2,
+          atol=0.15,
+      )
+    self.assertRegex(legacy_hlo, _FSDP_ALL_GATHER_RE)
+    self.assertNotRegex(hlo, _FSDP_ALL_GATHER_RE)
+
+  def test_zzz_virtual_tp_shards_contract_and_guards(self):
+    """Effective-TP contract resolution, RING at TP=1, and misconfig guard."""
+
+    def resolved_contract(cfg, tp_size):
+      with mock.patch.object(
+          qwen3_canon, '_active_tp_size_and_mesh', return_value=(tp_size, None)
+      ):
+        abstract = nnx.eval_shape(
+            lambda: qwen3_canon.Qwen3Canon(cfg, rngs=nnx.Rngs(params=0))
+        )
+      return abstract.contract
+
+    q4b = qwen3_stock.ModelConfig.qwen3_4b()
+    q8b = qwen3_stock.ModelConfig.qwen3_8b()
+    # Default VIRTUAL_TP_SHARDS=None keeps per-physical-TP resolution.
+    self.assertEqual(resolved_contract(q4b, 1).block_k, 256)
+    self.assertEqual(resolved_contract(q4b, 2).block_k, 256)
+    self.assertEqual(resolved_contract(q4b, 4).block_k, 128)
+    self.assertEqual(resolved_contract(q8b, 4).block_k, 256)
+    self.assertEqual(resolved_contract(q8b, 8).block_k, 128)
+
+    # With VIRTUAL_TP_SHARDS set, every dividing TP resolves the same block_k.
+    with mock.patch.object(qwen3_canon, 'VIRTUAL_TP_SHARDS', 4):
+      c4 = [resolved_contract(q4b, tp) for tp in (1, 2, 4)]
+      self.assertEqual([c.block_k for c in c4], [128, 128, 128])
+      self.assertEqual([c.name for c in c4], ['qwen4b_tp4'] * 3)
+    with mock.patch.object(qwen3_canon, 'VIRTUAL_TP_SHARDS', 8):
+      c8 = [resolved_contract(q8b, tp) for tp in (4, 8)]
+      self.assertEqual([c.block_k for c in c8], [128, 128])
+      self.assertEqual([c.name for c in c8], ['qwen8b_tp8'] * 2)
+
+    # FORWARD_TP_SUM_MODE=RING on TP=1 chains local virtual shards cleanly.
+    rng = np.random.default_rng(31)
+    a2 = jnp.asarray(rng.standard_normal((8, 512)), jnp.bfloat16)
+    w2 = jnp.asarray(rng.standard_normal((512, 128)) * 0.05, jnp.bfloat16)
+    mm = lambda a, w: jnp.dot(a, w, preferred_element_type=jnp.float32).astype(
+        jnp.bfloat16
+    )
+    ref_tp1 = qwen3_canon._contract_parallel_sum(  # pylint: disable=protected-access
+        a2, w2, mm, tp_size=1, rows=8
+    )
+    with mock.patch.object(
+        qwen3_canon, 'FORWARD_TP_SUM_MODE', fixed_order_reduce.RING
+    ):
+      ring_tp1 = qwen3_canon._contract_parallel_sum(  # pylint: disable=protected-access
+          a2, w2, mm, tp_size=1, rows=8
+      )
+    test_utils.assert_bitwise_equal(ring_tp1, ref_tp1)
+
+    # Explicit VIRTUAL_TP_SHARDS with use_fixed_order_reduce=False fails fast.
+    for tp_size in (1, 4):
+      cfg = _make_test_config(use_tied_embedding=False, tp_size=tp_size)
+      mesh = _tp_mesh(tp_size) if tp_size > 1 else contextlib.nullcontext()
+      with mesh:
+        canon = qwen3_canon.Qwen3Canon(
+            cfg,
+            rngs=nnx.Rngs(params=0),
+            canon_config=qwen3_canon.CanonKernelConfig.without(
+                'use_fixed_order_reduce'
+            ),
+        )
+        attn = canon.layers[0].attn
+        mlp = canon.layers[0].mlp
+        self.assertIsInstance(mlp, qwen3_canon.CanonMLP)
+        assert isinstance(mlp, qwen3_canon.CanonMLP)
+        o_in = jnp.zeros((1, 2, cfg.num_heads, cfg.head_dim), jnp.bfloat16)
+        m_in = jnp.zeros((1, 2, cfg.embed_dim), jnp.bfloat16)
+        with mock.patch.object(qwen3_canon, 'VIRTUAL_TP_SHARDS', 4):
+          with self.assertRaisesRegex(
+              ValueError, 'requires use_fixed_order_reduce'
+          ):
+            attn.o_proj(
+                o_in,
+                use_canon=True,
+                use_fixed_order_reduce=False,
+                contract=canon.contract,
+                interpret=_interpret(),
+            )
+          with self.assertRaisesRegex(
+              ValueError, 'requires use_fixed_order_reduce'
+          ):
+            mlp.block(m_in)
 
 
 def _param_grads(model, tokens: jax.Array, *, use_canon_logsoftmax: bool):
