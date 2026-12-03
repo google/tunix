@@ -32,7 +32,9 @@ from tunix.experimental.generate import kv_cache_manager
 from tunix.models import cache_utils
 from tunix.models import paged_attention
 from tunix.models.gemma4 import attention as attention_lib
+from tunix.models.gemma4 import audio as audio_lib
 from tunix.models.gemma4 import model as model_lib
+from tunix.models.gemma4 import vision as vision_lib
 
 
 class ModelTest(parameterized.TestCase):
@@ -645,6 +647,80 @@ class ModelTest(parameterized.TestCase):
     self.assertEqual(ptq_einsum.w.dtype, jnp.float32)
     ptq_out = nnx.jit(lambda m, inp: m(inp))(ptq_einsum, x)
     self.assertEqual(ptq_out.dtype, jnp.bfloat16)
+    self.assertTrue(jnp.all(jnp.isfinite(ptq_out)))
+
+  @parameterized.named_parameters(
+      ('vision_einsum', vision_lib.Einsum, 'w'),
+      ('vision_clipped_einsum', vision_lib.ClippedEinsum, 'w'),
+      ('audio_clipped_einsum', audio_lib.ClippedEinsum, 'kernel'),
+  )
+  def test_multimodal_einsum_mixed_precision_dtype_cast(
+      self, einsum_cls, weight_attr
+  ):
+    equation = 'btd,dh->bth'
+    einsum = einsum_cls(
+        shape=(32, 16),
+        rngs=nnx.Rngs(0),
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.float32,
+    )
+    x = jnp.ones((2, 4, 32), dtype=jnp.float32)
+
+    self.assertEqual(getattr(einsum, weight_attr).value.dtype, jnp.float32)
+    plain_out = einsum(equation, x)
+    expected_dtype = (
+        jnp.bfloat16 if einsum_cls is vision_lib.Einsum else plain_out.dtype
+    )
+    self.assertEqual(plain_out.dtype, expected_dtype)
+    self.assertTrue(jnp.all(jnp.isfinite(plain_out)))
+
+    lora_provider = qwix.LoraProvider(
+        module_path='.*',
+        rank=4,
+        alpha=2.0,
+        weight_qtype='nf4',
+        tile_size=16,
+    )
+    qlora_einsum = qwix.apply_lora_to_model(
+        einsum, lora_provider, equation, x, rngs=nnx.Rngs(0)
+    )
+    qlora_out = nnx.jit(lambda m, inp: m(equation, inp))(qlora_einsum, x)
+    self.assertEqual(qlora_out.dtype, expected_dtype)
+    self.assertTrue(jnp.all(jnp.isfinite(qlora_out)))
+
+    @nnx.jit
+    def train_step(m, inp):
+      def loss_fn(model_in):
+        return jnp.mean(model_in(equation, inp).astype(jnp.float32))
+
+      return nnx.value_and_grad(
+          loss_fn, argnums=nnx.DiffState(0, nnx.LoRAParam)
+      )(m)
+
+    loss, grads = train_step(qlora_einsum, x)
+    self.assertTrue(jnp.isfinite(loss))
+    lora_grads = jax.tree.leaves(grads)
+    self.assertNotEmpty(lora_grads)
+    self.assertTrue(all(jnp.all(jnp.isfinite(g)) for g in lora_grads))
+    self.assertTrue(any(jnp.any(g != 0) for g in lora_grads))
+
+    ptq_provider = qwix.PtqProvider([
+        qwix.QuantizationRule(
+            module_path='.*',
+            weight_qtype='nf4',
+            tile_size=16,
+        )
+    ])
+    ptq_einsum = nnx.eval_shape(
+        lambda: qwix.quantize_model(einsum, ptq_provider, equation, x)
+    )
+    quantized_params = qwix.quantize_params(
+        nnx.to_pure_dict(nnx.state(einsum, nnx.Param)), ptq_einsum
+    )
+    nnx.update(ptq_einsum, quantized_params)
+    self.assertEqual(getattr(ptq_einsum, weight_attr).dtype, jnp.float32)
+    ptq_out = nnx.jit(lambda m, inp: m(equation, inp))(ptq_einsum, x)
+    self.assertEqual(ptq_out.dtype, expected_dtype)
     self.assertTrue(jnp.all(jnp.isfinite(ptq_out)))
 
   def test_remat_while_loop_trace_context(self):
