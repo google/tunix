@@ -203,6 +203,7 @@ def to_model_runner_config(
       return_logits=rollout_config.return_logits,
       num_scheduler_steps=rollout_config.rollout_vanilla_v2_num_scheduler_steps,
       seed=0 if rollout_config.seed is None else int(rollout_config.seed),
+      is_zero_tim=rollout_config.rollout_vanilla_v2_is_zero_tim,
   )
 
 

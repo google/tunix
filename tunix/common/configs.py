@@ -295,6 +295,10 @@ class RolloutConfig:
   # The number of model forward passes per engine step.
   rollout_vanilla_v2_num_scheduler_steps: int = 1
 
+  # If True, requires the sampler and trainer logprobs to agree bitwise
+  # (Zero-TIM).
+  rollout_vanilla_v2_is_zero_tim: bool = False
+
   # Trajectory execution configs.
   episode_timeout: float = 600.0
   overlong_filter: bool = False
