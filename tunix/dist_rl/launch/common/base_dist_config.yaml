@@ -446,7 +446,9 @@ cluster_config:
   # Rollout worker fault tolerance (`FaultToleranceConfig`). When `enabled` is
   # false, `max_task_retries` resolves to 0, `min_active_rollout_ratio` is
   # ignored, and a null `poll_retry_budget_s` resolves to 300.0 s instead of
-  # 60.0 s.
+  # 60.0 s. With `cluster_config.k8s.rollout.autoscaling.enabled=true`, a
+  # non-null `min_active_rollout_ratio` is clamped to at most
+  # `min_replicas / max_replicas`.
   fault_tolerance:
     enabled: true
     max_task_retries: 1
@@ -459,8 +461,9 @@ cluster_config:
   run_inference_node: null
   # Rollout workers in the cluster: `k8s.sh` deploys this many, and an external
   # launcher starts this many. `target: local` requires 1 (`local.sh` starts
-  # one). With more than one, each rollout reads its 0-based index from the
-  # `DIST_RL_ROLLOUT_REPLICA` environment variable.
+  # one). With more than one (or with
+  # `cluster_config.k8s.rollout.autoscaling.enabled=true`), each rollout reads
+  # its 0-based index from the `DIST_RL_ROLLOUT_REPLICA` environment variable.
   rollout_replicas: 1
   # Minimum rollout workers the orchestrator waits for before starting
   # bring-up; slower initial replicas join in the background and promote to
@@ -676,3 +679,21 @@ cluster_config:
     rollout:
       jobset_yaml: "leaderworkerset.mcjax.ray.yaml"
       tpu_slice: "tpuv5e:4x4"
+      # Rollout worker pool autoscaling. With `enabled: true`, `rollout_replicas`
+      # is the initial pool size, `min_replicas` / `max_replicas` bound it (and
+      # override the policy file's bounds), and `policy_file` replaces the
+      # default KEDA `ScaledObject` (empty uses the default). `enabled` also
+      # clamps `fault_tolerance.min_active_rollout_ratio` (see above) and
+      # requires `jobset_yaml` to start with `leaderworkerset.`.
+      # `min_rollout_replicas` keeps its meaning as the startup quorum.
+      # TODO(edwinhernandez): `k8s.sh` does not deploy the LeaderWorkerSet or
+      # `ScaledObject` yet, so
+      # `cluster_config.k8s.rollout.autoscaling.enabled=true` is rejected in
+      # `resolve_config._UNIMPLEMENTED_KEYS` until then. Delete that
+      # `_UNIMPLEMENTED_KEYS` entry and the test patch when the deployment tasks
+      # land.
+      autoscaling:
+        enabled: false
+        policy_file: ""
+        min_replicas: null
+        max_replicas: null
