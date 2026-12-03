@@ -30,6 +30,7 @@ The data flow is designed around an asynchronous producer-consumer pattern:
 from __future__ import annotations
 
 import dataclasses
+import math
 from typing import Any, Dict, List, Sequence, Type, TypeVar
 
 from absl import logging
@@ -681,14 +682,19 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         self.rl_engine.cluster_config.training_config
     )
 
-    configured_compute_logps = (
-        self.rl_engine.cluster_config.training_config.compute_logps_micro_batch_size
-    )
-    compute_logps_micro_batch_size = (
-        configured_compute_logps * self.algo_config.num_generations
-        if configured_compute_logps
-        else len(trajectories)
-    )
+    training_config = self.rl_engine.cluster_config.training_config
+    if training_config.compute_logps_micro_batch_size is not None:
+      compute_logps_micro_batch_size = (
+          training_config.compute_logps_micro_batch_size
+          * self.algo_config.num_generations
+      )
+    elif training_config.train_trajectory_micro_batch_size is not None:
+      compute_logps_micro_batch_size = math.gcd(
+          len(trajectories),
+          training_config.train_trajectory_micro_batch_size,
+      )
+    else:
+      compute_logps_micro_batch_size = len(trajectories)
 
     can_fuse_in_loss = self._can_fuse_agreement_in_loss()
     rollout_per_token_logps = None

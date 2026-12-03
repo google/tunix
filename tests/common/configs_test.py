@@ -204,6 +204,53 @@ class ConfigsTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "num_logprobs must be >= 1"):
       configs.RolloutConfig(num_logprobs=0)
 
+  def test_train_trajectory_micro_batch_size(self):
+    mk = lambda **kw: configs.RLTrainingConfig(
+        eval_every_n_steps=1, actor_optimizer=self.actor_optimizer, **kw
+    )
+    self.assertEqual(
+        mk(
+            mini_batch_size=16,
+            train_micro_batch_size=8,
+            num_generations=16,
+            train_trajectory_micro_batch_size=8,
+        ).gradient_accumulation_steps,
+        32,
+    )
+    self.assertEqual(
+        mk(
+            mini_batch_size=4,
+            num_generations=2,
+            train_trajectory_micro_batch_size=4,
+        ).gradient_accumulation_steps,
+        2,
+    )
+    for kw, msg in (
+        (dict(mini_batch_size=4), "requires `num_generations`"),
+        (
+            dict(
+                mini_batch_size=4,
+                num_generations=3,
+                max_seq_tokens_per_device=64,
+            ),
+            "not supported with sequence",
+        ),
+        (
+            dict(
+                mini_batch_size=4,
+                train_micro_batch_size=2,
+                num_generations=3,
+            ),
+            r"train_micro_batch_size \* num_generations=6",
+        ),
+        (
+            dict(mini_batch_size=4, num_generations=3),
+            r"mini_batch_size \* num_generations=12",
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, msg):
+        mk(**kw, train_trajectory_micro_batch_size=5)
+
   def test_rl_profile_config_defaults_and_validation(self):
     cfg = configs.RLProfileConfig()
     self.assertEqual(cfg.start_invocation, 2)

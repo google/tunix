@@ -558,6 +558,23 @@ class BasePipeline(abc.ABC, config.HyperParameters):
       constructed_rl_training_config["critic_optimizer"] = (
           self.create_optimizer(base_key, "critic_optimizer_config")
       )
+    if (
+        constructed_rl_training_config.get("train_trajectory_micro_batch_size")
+        is not None
+        and constructed_rl_training_config.get("num_generations") is None
+    ):
+      mode = self._config_string("training_mode", self._default_training_mode)
+      if self._is_agentic_mode(mode):
+        algo_key = "agentic_grpo_config"
+      else:
+        algo_key = "grpo_config"
+      algo_cfg = self.config.get(algo_key)
+      if isinstance(algo_cfg, MutableMapping) and (
+          algo_cfg.get("num_generations") is not None
+      ):
+        constructed_rl_training_config["num_generations"] = algo_cfg[
+            "num_generations"
+        ]
 
     return rl_engine_lib.RLTrainingConfig(**constructed_rl_training_config)
 

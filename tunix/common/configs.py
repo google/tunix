@@ -585,6 +585,13 @@ class RLTrainingConfig(TrainingConfig):
       a `compute_final_logits` method.
     rl_profiler_config: Configuration for targeted Reinforcement Learning
       profiling.
+    num_generations: Trajectories per prompt (agentic RL); required by
+      `train_trajectory_micro_batch_size`.
+    train_trajectory_micro_batch_size: Optional agentic training micro-batch
+      size in trajectories instead of prompt groups, so that a prompt group can
+      span several micro-batches. Must divide `train_micro_batch_size *
+      num_generations` (or `mini_batch_size * num_generations` if
+      `train_micro_batch_size` is `None`). Not supported with sequence packing.
   """
 
   actor_optimizer: optax.GradientTransformation
@@ -595,6 +602,8 @@ class RLTrainingConfig(TrainingConfig):
   compute_logps_micro_batch_size: int | None = None
   compute_logps_chunk_size: int = 0
   rl_profiler_config: Optional[RLProfileConfig] = None
+  num_generations: int | None = None
+  train_trajectory_micro_batch_size: int | None = None
 
   def __post_init__(self):
     """Validates the configuration after initialization."""
@@ -617,6 +626,8 @@ class RLTrainingConfig(TrainingConfig):
         "train_micro_batch_size",
         "rollout_micro_batch_size",
         "compute_logps_micro_batch_size",
+        "num_generations",
+        "train_trajectory_micro_batch_size",
         "max_segments_per_packed_row",
     ]:
       _is_positive_integer(getattr(self, name, None), name)
@@ -628,6 +639,10 @@ class RLTrainingConfig(TrainingConfig):
           "`mini_batch_size // train_micro_batch_size`."
       )
 
+    self._init_gradient_accumulation()
+
+  def _init_gradient_accumulation(self) -> None:
+    """Validates micro-batch sizes and derives `gradient_accumulation_steps`."""
     if (
         self.train_micro_batch_size is not None
         and not self.sequence_packing_enabled
@@ -643,6 +658,44 @@ class RLTrainingConfig(TrainingConfig):
           f"{self.train_micro_batch_size=}",
           f"{self.mini_batch_size=}",
       )
+
+    if self.train_trajectory_micro_batch_size is not None:
+      if self.num_generations is None or self.mini_batch_size is None:
+        raise ValueError(
+            "`train_trajectory_micro_batch_size` requires `num_generations`"
+            " and `mini_batch_size`."
+        )
+      if self.sequence_packing_enabled:
+        raise ValueError(
+            "`train_trajectory_micro_batch_size` is not supported with"
+            " sequence packing."
+        )
+      # Also divides `mini_batch_size * num_generations`, since a streamed
+      # micro-batch divides the mini-batch (checked above).
+      stream_field = (
+          "train_micro_batch_size"
+          if self.train_micro_batch_size is not None
+          else "mini_batch_size"
+      )
+      stream_trajectories = (
+          self.train_micro_batch_size or self.mini_batch_size
+      ) * self.num_generations
+      _check_divisibility(
+          self.train_trajectory_micro_batch_size,
+          stream_trajectories,
+          f"{self.train_trajectory_micro_batch_size=}",
+          f"{stream_field} * num_generations={stream_trajectories}",
+      )
+      self.gradient_accumulation_steps = (
+          self.mini_batch_size
+          * self.num_generations
+          // self.train_trajectory_micro_batch_size
+      )
+    elif (
+        self.train_micro_batch_size is not None
+        and not self.sequence_packing_enabled
+    ):
+      assert self.mini_batch_size is not None
       self.gradient_accumulation_steps = (
           self.mini_batch_size // self.train_micro_batch_size
       )

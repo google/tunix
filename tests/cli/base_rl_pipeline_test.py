@@ -1188,6 +1188,46 @@ class Qwen3p5VllmRolloutConfigTest(parameterized.TestCase):
         {"architectures": ["Qwen3_5ForCausalLM"]},
     )
 
+  def test_trajectory_micro_batch_yaml_schema_and_num_generations_autofill(
+      self,
+  ):
+    for yaml_name, mode_overrides, expected_generations in (
+        (
+            "base_agentic_config.yaml",
+            [
+                "training_mode=agentic_dummy",
+                "agentic_grpo_config.num_generations=8",
+            ],
+            8,
+        ),
+        (
+            "base_config.yaml",
+            ["grpo_config.num_generations=6"],
+            6,
+        ),
+    ):
+      with self.subTest(yaml_name=yaml_name):
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "fake"}):
+          pipeline = DummyPipeline(
+              [
+                  "",
+                  yaml_name,
+                  "rl_training_config.gradient_accumulation_steps=null",
+                  "rl_training_config.mini_batch_size=4",
+                  "rl_training_config.train_trajectory_micro_batch_size=4",
+                  *mode_overrides,
+              ],
+              merge_replace_keys=True,
+              validate_nested=True,
+          )
+        training_cfg = pipeline.create_rl_training_config()
+        self.assertEqual(training_cfg.num_generations, expected_generations)
+        self.assertEqual(training_cfg.train_trajectory_micro_batch_size, 4)
+        self.assertEqual(
+            training_cfg.gradient_accumulation_steps,
+            4 * expected_generations // 4,
+        )
+
 
 if __name__ == "__main__":
   absltest.main()
