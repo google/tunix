@@ -5,7 +5,9 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from concurrent import futures
 import contextlib
 import dataclasses
+import datetime
 import functools
+import importlib
 import itertools
 import re
 import types
@@ -13,6 +15,8 @@ from typing import Any, ClassVar, Final, TypeVar
 
 from absl import logging
 from etils import epath
+from etils.epath import backend as epath_backend
+from etils.epath import gpath as epath_gpath
 import pydantic
 from tunix.dist_rl.trajectory import async_writer
 from tunix.dist_rl.trajectory import base_store as store
@@ -57,6 +61,13 @@ _BATCHABLE_HTTP_STATUS_CODES: Final[frozenset[int]] = frozenset({
     429,  # Too Many Requests.
     503,  # Service Unavailable.
 })
+# Status tokens in plain `OSError` messages raised by C++ object-store clients
+# (such as PyArrow `GcsFileSystem`) for the same throttling conditions.
+_BATCHABLE_ERROR_SUBSTRINGS: Final[tuple[str, ...]] = (
+    "RESOURCE_EXHAUSTED",
+    "ABORTED",
+    "UNAVAILABLE",
+)
 # Canonical `grpc.StatusCode.NOT_FOUND` (5) and HTTP 404 status codes raised by
 # cloud storage backends (`gfile.GOSError`, `tf.errors.NotFoundError`,
 # `GoogleAPICallError`) when an object or prefix does not exist.
@@ -75,6 +86,15 @@ _READ_THREAD_NAME_PREFIX: Final[str] = "FileTrajectoryStoreReader"
 # Maximum number of trajectory metrics entries retained in the worker's LRU
 # cache to avoid re-reading `metrics.json` across repeated updates.
 _MAX_CACHED_METRICS: Final[int] = 1024
+# Bounded retry limit for PyArrow `GcsFileSystem` (defaults to 15 minutes).
+_STREAMING_FS_RETRY_TIME_LIMIT: Final[datetime.timedelta] = datetime.timedelta(
+    seconds=60
+)
+# Read buffer size for PyArrow `open_input_stream` calls on cloud object stores.
+_STREAMING_FS_READ_BUFFER_BYTES: Final[int] = 4 * 1024 * 1024
+# URI schemes routed to `pyarrow.fs.GcsFileSystem` with
+# `_STREAMING_FS_RETRY_TIME_LIMIT`.
+_GCS_SCHEMES: Final[frozenset[str]] = frozenset({"gs", "gcs"})
 
 
 def _validate_trajectory_id(trajectory_id: str | None) -> str:
@@ -273,8 +293,76 @@ def _is_local_filesystem(path: epath.Path) -> bool:
   return not path.is_absolute() or path.as_uri().startswith("file://")
 
 
+@functools.lru_cache(maxsize=16)
+def _load_streaming_fs(
+    scheme: str, authority: str
+) -> tuple[Any, str, object] | None:
+  """Loads `(fs, base_path, not_found_type)` for `(scheme, authority)`."""
+  try:
+    # Lazy import keeps `pyarrow` optional when another native backend is used.
+    pafs = importlib.import_module("pyarrow.fs")
+    if scheme in _GCS_SCHEMES:
+      fs = pafs.GcsFileSystem(retry_time_limit=_STREAMING_FS_RETRY_TIME_LIMIT)
+      base_path = ""
+    else:
+      fs, base_path = pafs.FileSystem.from_uri(f"{scheme}://{authority}")
+    return (fs, base_path, pafs.FileType.NotFound)
+  except ImportError:
+    return None
+  except (
+      AttributeError,
+      NotImplementedError,
+      OSError,
+      ValueError,
+  ) as exc:
+    logging.warning(
+        "Failed to initialize streaming filesystem for %s://; falling back to"
+        " epath: %s",
+        scheme,
+        exc,
+    )
+    return None
+
+
+def _resolve_streaming_target(
+    path: epath.Path,
+) -> tuple[Any, str, object] | None:
+  """Returns `(fs, object_path, not_found_type)` for `fsspec` cloud paths."""
+  if not isinstance(path, epath_gpath._GPath):  # pylint: disable=protected-access
+    return None
+  if not isinstance(path._backend, epath_backend._FileSystemSpecBackend):  # pylint: disable=protected-access
+    return None
+  scheme, sep, rest = path.as_uri().partition("://")
+  if not sep or not scheme or scheme == "file":
+    return None
+  trimmed = rest.rstrip("/")
+  authority, _, rel = trimmed.partition("/")
+  if not authority:
+    return None
+  cache_authority = "" if scheme in _GCS_SCHEMES else authority
+  loaded = _load_streaming_fs(scheme, cache_authority)
+  if loaded is None:
+    return None
+  fs, base_path, not_found_type = loaded
+  if scheme in _GCS_SCHEMES:
+    object_path = trimmed
+  elif base_path:
+    object_path = f"{base_path.rstrip('/')}/{rel}" if rel else base_path
+  else:
+    object_path = rel
+  return (fs, object_path, not_found_type)
+
+
 def _write_text(path: epath.Path, content: str) -> None:
   """Writes `content` to `path`, using atomic temp-file replacement locally."""
+  target = _resolve_streaming_target(path)
+  if target is not None:
+    fs, object_path, _ = target
+    encoded = content.encode("utf-8")
+    with fs.open_output_stream(object_path, compression=None) as stream:
+      stream.write(encoded)
+    return
+
   if not _is_local_filesystem(path):
     path.write_text(content)
     return
@@ -305,6 +393,35 @@ def _is_not_found_error(exc: BaseException) -> bool:
   )
 
 
+def _read_bytes(path: epath.Path) -> bytes:
+  """Reads raw bytes from `path`, releasing the GIL on cloud `fsspec` paths."""
+  target = _resolve_streaming_target(path)
+  if target is not None:
+    fs, object_path, not_found_type = target
+    try:
+      with fs.open_input_stream(
+          object_path,
+          compression=None,
+          buffer_size=_STREAMING_FS_READ_BUFFER_BYTES,
+      ) as stream:
+        return stream.read()
+    except OSError as exc:
+      if (
+          not _is_not_found_error(exc)
+          and fs.get_file_info(object_path).type == not_found_type
+      ):
+        raise FileNotFoundError(object_path) from exc
+      raise
+  return path.read_bytes()
+
+
+def _read_text(path: epath.Path) -> str:
+  """Reads UTF-8 text from `path`, releasing the GIL on cloud `fsspec` paths."""
+  if _resolve_streaming_target(path) is not None:
+    return _read_bytes(path).decode("utf-8")
+  return path.read_text()
+
+
 def _read_text_or_none(path: epath.Path) -> str | None:
   """Returns the contents of the file at `path`, or None if it is missing.
 
@@ -316,11 +433,15 @@ def _read_text_or_none(path: epath.Path) -> str | None:
     path: The path of the file to read.
   """
   try:
-    return path.read_text()
+    return _read_text(path)
   except Exception as exc:  # pylint: disable=broad-exception-caught
     if _is_not_found_error(exc):
       return None
-    if isinstance(exc, OSError) and not path.exists():
+    if (
+        isinstance(exc, OSError)
+        and _resolve_streaming_target(path) is None
+        and not path.exists()
+    ):
       return None
     raise
 
@@ -413,8 +534,8 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
     Args:
       batching: Optional BatchConfig governing how queued writes are coalesced.
       copy_step: If True, deep copies step objects before enqueuing.
-      exclude_step_arrays: Step array fields dropped before queueing step
-        writes (see `AsyncWriter`).
+      exclude_step_arrays: Step array fields dropped before queueing step writes
+        (see `AsyncWriter`).
     """
     super().__init__(
         batching=batching,
@@ -484,10 +605,15 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
         exc, "error_code", None
     )
     http_code = getattr(exc, "code", None)
-    return (
+    if (
         status_code in _BATCHABLE_STATUS_CODES
         or http_code in _BATCHABLE_HTTP_STATUS_CODES
-    )
+    ):
+      return True
+    if isinstance(exc, OSError):
+      msg = str(exc)
+      return any(token in msg for token in _BATCHABLE_ERROR_SUBSTRINGS)
+    return False
 
   def _ensure_traj_dir(self, traj_id: str, traj_dir: epath.Path) -> None:
     """Creates `traj_dir` once per trajectory on local filesystems."""
@@ -747,8 +873,8 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
       exclude_step_arrays: Heavy step array fields to drop before steps are
         queued and written, e.g. `("assistant_tokens", "logprobs")` for
         observability-only runs. Names must be declared in
-        `EXCLUDABLE_ARRAY_FIELDS` by the step classes of the bound metadata
-        type (checked on the first write, or at startup via a schema-bound
+        `EXCLUDABLE_ARRAY_FIELDS` by the step classes of the bound metadata type
+        (checked on the first write, or at startup via a schema-bound
         `from_config`). Defaults to keeping all arrays.
 
     Raises:
@@ -1229,7 +1355,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         matched_entries.append((sort_key, entry))
     matched_entries.sort()
     return collections.deque(
-        (entry.name, executor.submit(entry.read_bytes))
+        (entry.name, executor.submit(_read_bytes, entry))
         for _, entry in matched_entries
     )
 
