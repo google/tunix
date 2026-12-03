@@ -56,6 +56,26 @@ class OtelDashboardTest(absltest.TestCase):
         if chart.kind == "histogram":
           self.assertEqual(chart.plot_type, "LINE", msg=chart.title)
 
+  def test_rollout_requests_inflight_chart_stacks_by_phase(self):
+    for run_id, expected_group_by in (
+        (None, [otel_dashboard.RUN_ID_LABEL, "metric.label.phase"]),
+        ("run_7", ["metric.label.phase"]),
+    ):
+      dashboard = otel_dashboard.render_dashboard(
+          display_name="d", run_id=run_id
+      )
+      inflight_widget = next(
+          w
+          for w in _xy_widgets(dashboard)
+          if w["title"] == "tunix.worker.requests_inflight"
+      )
+      dataset = inflight_widget["xyChart"]["dataSets"][0]
+      self.assertEqual(dataset["plotType"], "STACKED_AREA")
+      agg = dataset["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+      self.assertEqual(agg["perSeriesAligner"], "ALIGN_MEAN")
+      self.assertEqual(agg["crossSeriesReducer"], "REDUCE_SUM")
+      self.assertEqual(agg["groupByFields"], expected_group_by)
+
   def test_otel_dashboard_has_no_direct_worker_or_jax_imports(self):
     # Hermetic AST check so OSS multi-file pytest suites (which already have
     # `jax` / `worker` loaded in `sys.modules`) still verify `otel_dashboard`

@@ -828,6 +828,23 @@ class MockGlobalOrchestrator:
     return 1
 
 
+async def wait_until(
+    predicate: Callable[[], bool],
+    *,
+    timeout_s: float = 5.0,
+    poll_interval_s: float = 0.005,
+    message: str | None = None,
+) -> None:
+  """Polls `predicate` asynchronously until it becomes true or times out."""
+  deadline = time.monotonic() + timeout_s
+  while not predicate():
+    if time.monotonic() >= deadline:
+      raise AssertionError(
+          message or f"Timed out after {timeout_s}s waiting for condition."
+      )
+    await asyncio.sleep(poll_interval_s)
+
+
 def is_tpu_available() -> bool:
   """Checks whether physical TPU hardware (XLA/PjRt TPU devices) is available without prematurely locking PjRt."""
   if (

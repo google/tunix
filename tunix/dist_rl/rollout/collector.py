@@ -20,6 +20,7 @@ from typing import Any, Callable, Collection, List, Mapping, Optional, Sequence,
 from absl import logging
 import numpy as np
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.rollout import sampler as sampler_lib
 from tunix.dist_rl.trajectory import base_store as store
 from tunix.dist_rl.trajectory import converter as converter_lib
@@ -119,6 +120,7 @@ class TrajectoryCollectorEngine:
     self._policy_version_fn: Callable[[], int] | None = policy_version_fn
     self._unpaused = asyncio.Event()
     self._unpaused.set()
+    self._inflight_phase: otel_registry.RolloutInflightPhase = "env"
     self._episode_cache_salt: str | None = None
     self._inner_engine: Optional[rl_collect_engine.TrajectoryCollectEngine] = (
         None
@@ -157,6 +159,29 @@ class TrajectoryCollectorEngine:
             exc_info=True,
         )
 
+  @property
+  def inflight_phase(self) -> otel_registry.RolloutInflightPhase:
+    """Returns the collector-level phase; see `ROLLOUT_REQUESTS_INFLIGHT_SPEC`.
+
+    `RolloutManager.inflight_phase_counts()` reclassifies `"sampling"` as
+    `"paused"` while `partial_rollout` weight sync freezes the sampler in place.
+    """
+    return self._inflight_phase
+
+  async def _wait_until_unpaused(self) -> None:
+    """Blocks at the turn-boundary pause gate, marking phase as `paused`."""
+    # Short-circuit when already unpaused so an off-loop scrape cannot observe
+    # a brief false `"paused"` blip before `Event.wait()` returns without yield.
+    if self._unpaused.is_set():
+      return
+    # Separate turn-boundary weight-sync pauses from `env` so dashboards and
+    # autoscalers do not misread paused collectors as stalled environments.
+    self._inflight_phase = "paused"
+    try:
+      await self._unpaused.wait()
+    finally:
+      self._inflight_phase = "env"
+
   async def run_episode(self) -> agent_types.TrajectoryItem:
     """Executes multi-turn agentic rollout episode and returns TrajectoryItem."""
     self._episode_cache_salt = None
@@ -179,7 +204,7 @@ class TrajectoryCollectorEngine:
       del env
       nonlocal sampler_time_s, is_first_model_call
       is_turn0, is_first_model_call = is_first_model_call, False
-      await self._unpaused.wait()
+      await self._wait_until_unpaused()
       max_tokens = self.config.max_tokens_to_generate
       if max_generation_steps is not None:
         max_tokens = min(max_tokens, max_generation_steps)
@@ -213,12 +238,14 @@ class TrajectoryCollectorEngine:
           route_key=route_key,
       )
       sample_start = time.perf_counter()
+      self._inflight_phase = "sampling"
       try:
         res = cast(
             sampler_lib.SamplingResponse,
             await self.sampler.sample(sampling_req),
         )
       finally:
+        self._inflight_phase = "env"
         sampler_time_s += time.perf_counter() - sample_start
       text = res.text
       tokens = res.token_ids

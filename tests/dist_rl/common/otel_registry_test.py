@@ -100,6 +100,21 @@ class OtelRegistryTest(absltest.TestCase):
         "?project=proj-1",
     )
 
+  def test_rollout_requests_inflight_spec_groups_by_phase_as_stacked_area(self):
+    self.assertEqual(
+        otel_registry.ROLLOUT_INFLIGHT_PHASES,
+        ("sampling", "env", "paused"),
+    )
+    spec = otel_registry.ROLLOUT_REQUESTS_INFLIGHT_SPEC
+    self.assertEqual(spec.name, "tunix.worker.requests_inflight")
+    self.assertEqual(spec.kind, "gauge")
+    self.assertEqual(spec.group_by, ("phase",))
+    self.assertEqual(spec.plot_type, "STACKED_AREA")
+    self.assertEqual(
+        spec.effective_aggregations,
+        (("ALIGN_MEAN", "REDUCE_SUM"),),
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

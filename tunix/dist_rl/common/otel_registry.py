@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import dataclasses
-from typing import Literal
+from typing import Literal, get_args
 import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
@@ -41,6 +41,11 @@ Reducer = Literal[
     "REDUCE_PERCENTILE_99",
 ]
 PlotType = Literal["LINE", "STACKED_AREA", "STACKED_BAR"]
+RolloutInflightPhase = Literal["sampling", "env", "paused"]
+
+ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
+    RolloutInflightPhase
+)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -355,9 +360,17 @@ ROLLOUT_REQUESTS_INFLIGHT_SPEC = register(
         role="rollout",
         unit="{request}",
         description=(
-            "Number of active rollout episodes in flight on this worker."
+            "Number of active rollout episodes in flight on this worker by"
+            " execution phase: sampling (awaiting sampler.sample() while the"
+            " sampler is not frozen for weight sync, including sampler"
+            " queueing), env (environment reset/step/close, reward, and host"
+            " work outside sampling and pause), and paused (held at the"
+            " collector turn-boundary pause gate or frozen in-place inside"
+            " sampler.sample() during a partial-rollout weight sync)."
         ),
+        group_by=("phase",),
         y_label="requests",
+        plot_type="STACKED_AREA",
         aggregations=(("ALIGN_MEAN", "REDUCE_SUM"),),
     )
 )

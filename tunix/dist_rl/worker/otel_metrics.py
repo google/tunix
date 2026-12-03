@@ -441,11 +441,13 @@ class RolloutWorkerOtelMetrics:
   def __init__(
       self,
       worker_id: str,
-      inflight_fn: Callable[[], int],
+      inflight_phase_counts_fn: Callable[
+          [], Mapping[otel_registry.RolloutInflightPhase, int]
+      ],
       meter_provider: otel_api_types.MeterProvider | None = None,
   ):
     self._worker_id = worker_id
-    self._inflight_fn = inflight_fn
+    self._inflight_fn = inflight_phase_counts_fn
     self._sync_pause_start_s: float | None = None
     self._meter = WorkerMeter("tunix.worker", worker_id, meter_provider)
     # Per-trajectory recording short-circuits on this flag so a worker without
@@ -509,10 +511,13 @@ class RolloutWorkerOtelMetrics:
       with cls._inflight_lock:
         live = list(instances)
       for inst in live:
-        yield api.Observation(
-            inst._inflight_fn(),  # pylint: disable=protected-access
-            attributes={"worker_id": inst._worker_id},  # pylint: disable=protected-access
-        )
+        worker_id = inst._worker_id  # pylint: disable=protected-access
+        counts = inst._inflight_fn()  # pylint: disable=protected-access
+        for phase in otel_registry.ROLLOUT_INFLIGHT_PHASES:
+          yield api.Observation(
+              counts[phase],
+              attributes={"worker_id": worker_id, "phase": phase},
+          )
 
     meter.create_observable_gauge(
         otel_registry.ROLLOUT_REQUESTS_INFLIGHT_SPEC.name,

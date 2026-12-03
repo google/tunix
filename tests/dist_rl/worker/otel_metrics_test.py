@@ -118,7 +118,11 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
   def test_weight_sync_phase_durations_follow_perf_counter_seam(self):
     rec = otel_metrics.RolloutWorkerOtelMetrics(
         worker_id="rollout_3",
-        inflight_fn=lambda: 2,
+        inflight_phase_counts_fn=lambda: {
+            "sampling": 2,
+            "env": 1,
+            "paused": 0,
+        },
         meter_provider=self.provider,
     )
     self.addCleanup(rec.unregister_inflight)
@@ -172,9 +176,13 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
     self.assertAlmostEqual(by_phase["aborted_paused"][0], 0.35)
     for _, _, attrs in by_phase.values():
       self.assertEqual(attrs["worker_id"], "rollout_3")
-    self.assertEqual(
+    self.assertCountEqual(
         metrics["tunix.worker.requests_inflight"],
-        [(2, None, {"worker_id": "rollout_3"})],
+        [
+            (2, None, {"worker_id": "rollout_3", "phase": "sampling"}),
+            (1, None, {"worker_id": "rollout_3", "phase": "env"}),
+            (0, None, {"worker_id": "rollout_3", "phase": "paused"}),
+        ],
     )
 
   def test_validate_trajectory_dict_contracts(self):
@@ -231,7 +239,13 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
 
     def _build_rollout(mp):
       rec = otel_metrics.RolloutWorkerOtelMetrics(
-          worker_id="rollout_0", inflight_fn=lambda: 0, meter_provider=mp
+          worker_id="rollout_0",
+          inflight_phase_counts_fn=lambda: {
+              "sampling": 0,
+              "env": 0,
+              "paused": 0,
+          },
+          meter_provider=mp,
       )
       self.addCleanup(rec.unregister_inflight)
 
