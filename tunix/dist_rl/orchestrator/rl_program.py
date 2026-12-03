@@ -503,6 +503,7 @@ class StandardRLProgram(RLProgram):
       max_version_span: int | None = None,
       sync_weights: bool = True,
       precompile_trainer: bool = True,
+      loss_fn: str | algorithm_config.PolicyLossFn | None = None,
       metrics_logging_options: MetricsLoggerOptions | None = None,
       trajectory_log_dir: str | None = None,
       trajectory_store: trajectory_store_lib.TrajectoryStore | None = None,
@@ -607,8 +608,12 @@ class StandardRLProgram(RLProgram):
           f"batch_size={self.full_batch_size}, "
           f"mini_batch_size={self.mini_batch_size}."
       )
+    effective_loss_fn = (
+        loss_fn if loss_fn is not None else self.algo_config.policy_loss_fn
+    )
     self.can_fuse_agreement_in_loss = (
-        self.algo_config.policy_loss_fn == "grpo"
+        isinstance(effective_loss_fn, str)
+        and effective_loss_fn == "grpo"
         and self.algo_config.num_iterations == 1
         and self.mini_batch_size >= self.full_batch_size
     )
@@ -653,6 +658,7 @@ class StandardRLProgram(RLProgram):
     self.max_version_span = max_version_span
     self.sync_weights = sync_weights
     self.precompile_trainer = precompile_trainer
+    self.loss_fn = loss_fn
     self.metrics_logger: MetricsLogger = MetricsLogger(metrics_logging_options)
     if trajectory_log_dir is None and metrics_logging_options is not None:
       log_dir = getattr(metrics_logging_options, "log_dir", "")
@@ -2334,6 +2340,9 @@ class StandardRLProgram(RLProgram):
     tasks: list[asyncio.Task[Any]] = []
     completed_cleanly = False
     try:
+      extra_kwargs: dict[str, Any] = (
+          {"loss_fn": self.loss_fn} if self.loss_fn is not None else {}
+      )
       engine.configure_worker(
           role=datatypes.Role.ACTOR,
           algo_config=self.algo_config,
@@ -2343,6 +2352,7 @@ class StandardRLProgram(RLProgram):
           can_fuse_agreement_in_loss=self.can_fuse_agreement_in_loss,
           precompile=self.precompile_trainer,
           return_routed_experts=self._rollout_returns_routed_experts,
+          **extra_kwargs,
       )
 
       if self.sync_weights:

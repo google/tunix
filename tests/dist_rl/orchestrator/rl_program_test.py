@@ -1191,8 +1191,7 @@ class RLProgramTest(absltest.TestCase):
         events,
         [
             ("restore_checkpoint", None),
-            ("with_loss_fn", None),
-            ("with_gen_model_input_fn", None),
+            ("configure", None),
             ("compile", None),
             ("sync", 3),
         ],
@@ -6724,6 +6723,64 @@ class RLProgramTest(absltest.TestCase):
             precompile=precompile_trainer,
             return_routed_experts=False,
         )
+
+  def test_loss_fn_forwarded_to_configure_worker_when_set(self):
+    def _custom_loss(inputs, cfg):
+      del cfg
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-inputs.per_token_logps.sum(),
+          denominator=inputs.completion_mask.sum(),
+      )
+
+    for loss_fn in (None, "grpo", _custom_loss):
+      with self.subTest(loss_fn=loss_fn):
+        self.mock_engine.configure_worker.reset_mock()
+        program = self._create_program(
+            dataset=[],
+            max_steps=0,
+            loss_fn=loss_fn,
+            sync_weights=False,
+        )
+        asyncio.run(program.run_async(self.mock_engine))
+        expected_kwargs = dict(
+            role=datatypes.Role.ACTOR,
+            algo_config=program.algo_config,
+            assembler=program.assembler,
+            pad_id=program.batch_config.pad_id,
+            eos_id=program.eos_id,
+            can_fuse_agreement_in_loss=program.can_fuse_agreement_in_loss,
+            precompile=True,
+            return_routed_experts=False,
+        )
+        if loss_fn is not None:
+          expected_kwargs["loss_fn"] = loss_fn
+        self.mock_engine.configure_worker.assert_called_once_with(
+            **expected_kwargs
+        )
+
+  def test_can_fuse_agreement_in_loss_respects_effective_loss_fn(self):
+    def _custom_loss(inputs, cfg):
+      del cfg
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-inputs.per_token_logps.sum(),
+          denominator=inputs.completion_mask.sum(),
+      )
+
+    for loss_fn, expected_fused in (
+        (None, True),
+        ("grpo", True),
+        ("ppo", False),
+        (_custom_loss, False),
+    ):
+      with self.subTest(loss_fn=loss_fn):
+        program = self._create_program(
+            dataset=[],
+            max_steps=0,
+            loss_fn=loss_fn,
+            sync_weights=False,
+        )
+        self.assertEqual(program.algo_config.policy_loss_fn, "grpo")
+        self.assertEqual(program.can_fuse_agreement_in_loss, expected_fused)
 
   def test_run_async_configures_worker_before_prepare_rollout_policy(self):
     async def _run():

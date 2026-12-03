@@ -42,9 +42,7 @@ from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
-from tunix.rl import algo_core
 from tunix.rl import algorithm_config
-from tunix.rl import function_registry
 
 _summarize_list = logging_utils.summarize_list
 # Maximum number of contiguous trajectories per prompt stripe.
@@ -57,6 +55,28 @@ _WEIGHT_SYNC_DESTINATION_STATUSES = (
     worker_registry.AdmissionStatus.ACTIVE,
     worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
 )
+
+
+def _resolve_trainer_loss_spec(
+    role: datatypes.Role,
+    algo_config: algorithm_config.AlgorithmConfig,
+    loss_fn: str | algorithm_config.PolicyLossFn | None,
+) -> str | algorithm_config.PolicyLossFn:
+  """Validates `role`/`algo_config` and returns the effective loss spec."""
+  if role == datatypes.Role.CRITIC:
+    # TODO(sizhi): The PPO critic is not supported end to end yet:
+    # `create_trainer_payloads` never fills `old_values` and
+    # `build_dummy_payload` carries no `returns` / `old_values`, so the value
+    # loss cannot be precompiled or trained. This branch only wires the loss.
+    if not isinstance(algo_config, algorithm_config.PPOConfig):
+      raise ValueError(
+          "Configuring a CRITIC trainer worker requires a PPOConfig"
+          f" (with value_loss_fn), got {type(algo_config).__name__}."
+      )
+    return algo_config.value_loss_fn if loss_fn is None else loss_fn
+  if role == datatypes.Role.ACTOR:
+    return algo_config.policy_loss_fn if loss_fn is None else loss_fn
+  raise ValueError(f"Unsupported trainer role: {role!r}")
 
 
 def _response_to_trajectory_item(resp: Any) -> datatypes.TrajectoryItem:
@@ -948,11 +968,11 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
 
     Args:
       role: Target worker role to configure (defaults to `Role.ACTOR`).
-      algo_config: Algorithm configuration used to resolve the loss and
-        model-input functions.
+      algo_config: Algorithm configuration forwarded to the trainer worker.
       assembler: Batch assembler used to build the dummy microbatch for
         ahead-of-time compilation.
       **kwargs: Role-specific configuration options (for trainer roles:
+        `loss_fn: str | PolicyLossFn | None = None`,
         `can_fuse_agreement_in_loss: bool = True`, `precompile: bool = True`,
         `return_routed_experts: bool = False`, and `pad_id` / `eos_id`.
         `StandardRLProgram` passes both from its `BatchConfig`; direct callers
@@ -974,7 +994,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         if worker is None:
           raise ValueError(f"No trainer worker registered for role {role_name}")
         logging.info(
-            "Auto-configuring trainer loss and model input fn on %s worker...",
+            "Configuring trainer loss on %s worker...",
             role_name,
         )
         pad_id = kwargs.get("pad_id", assembler.pad_id)
@@ -984,34 +1004,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         )
         precompile = bool(kwargs.get("precompile", True))
         return_routed_experts = bool(kwargs.get("return_routed_experts", False))
-        if role == datatypes.Role.CRITIC:
-          # TODO(sizhi): The PPO critic is not supported end to end yet:
-          # `create_trainer_payloads` never fills `old_values` and
-          # `build_dummy_payload` carries no `returns` / `old_values`, so the
-          # value loss cannot be precompiled or trained. This branch only wires
-          # the loss and model-input functions.
-          if not isinstance(algo_config, algorithm_config.PPOConfig):
-            raise ValueError(
-                "Configuring a CRITIC trainer worker requires a PPOConfig"
-                f" (with value_loss_fn), got {type(algo_config).__name__}."
-            )
-          loss_fn = function_registry.get_value_loss_fn(
-              algo_config.value_loss_fn
-          )
-          gen_fn = algo_core.build_critic_model_input_fn(
-              algo_config,
-              pad_id=pad_id,
-              eos_id=eos_id,
-          )
-        else:
-          loss_fn = function_registry.get_policy_loss_fn(
-              algo_config.policy_loss_fn
-          )
-          gen_fn = algo_core.build_gen_model_input_fn(
-              algo_config,
-              pad_id=pad_id,
-              eos_id=eos_id,
-          )
+        resolved_loss_fn = _resolve_trainer_loss_spec(
+            role, algo_config, kwargs.get("loss_fn")
+        )
         use_rollout_logps = algo_config.use_rollout_logps
         sampler_agreement_applied = (
             use_rollout_logps and not can_fuse_agreement_in_loss
@@ -1033,10 +1028,16 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
 
         def _configure():
           assert worker is not None
-          # Both setters clear the trainer's JIT cache, so the ahead-of-time
-          # compile must run strictly after them.
-          worker.submit("with_loss_fn", loss_fn, has_aux=True)
-          worker.submit("with_gen_model_input_fn", gen_fn)
+          # `configure` clears the trainer's JIT cache, so the ahead-of-time
+          # compile must run strictly after it.
+          worker.submit(
+              "configure",
+              algo_config,
+              loss_fn=resolved_loss_fn,
+              role=role,
+              pad_id=int(pad_id),
+              eos_id=int(eos_id),
+          )
           if not precompile:
             return
           routed_experts_encode_mode = (

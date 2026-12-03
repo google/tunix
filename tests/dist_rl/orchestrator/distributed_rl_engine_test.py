@@ -34,7 +34,6 @@ from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.testing import worker_registry_testing
 from tunix.dist_rl.weight_sync import weight_sync_coordinator as weight_sync_coordinator_lib
 from tunix.dist_rl.worker import remote_execution
-from tunix.rl import algo_core
 from tunix.rl import algorithm_config
 
 
@@ -95,6 +94,7 @@ class MockActorHandle(mock.MagicMock):
     self.clear_staged = mock.AsyncMock(return_value=0)
     self.with_loss_fn = mock.MagicMock()
     self.with_gen_model_input_fn = mock.MagicMock()
+    self.configure = mock.MagicMock()
     self.compile = mock.MagicMock()
 
   def submit(self, method_name: str, *args, **kwargs):
@@ -1633,7 +1633,7 @@ class DistributedRLEngineTest(absltest.TestCase):
     with self.assertRaises(TypeError):
       distributed_rl_engine._response_to_trajectory_item(item)
 
-  def test_configure_worker_actor_configures_loss_and_gen_model_input_fn(self):
+  def test_configure_worker_actor_configures_loss_via_configure(self):
     algo_cfg = algorithm_config.GRPOConfig(
         beta=0.0,
         use_rollout_logps=True,
@@ -1645,10 +1645,7 @@ class DistributedRLEngineTest(absltest.TestCase):
     mock_dummy = mock.MagicMock()
     mock_assembler.build_dummy_payload.return_value = mock_dummy
     parent = mock.MagicMock()
-    parent.attach_mock(self.mock_actor.with_loss_fn, "with_loss_fn")
-    parent.attach_mock(
-        self.mock_actor.with_gen_model_input_fn, "with_gen_model_input_fn"
-    )
+    parent.attach_mock(self.mock_actor.configure, "configure")
     parent.attach_mock(self.mock_actor.compile, "compile")
 
     self.engine.configure_worker(
@@ -1658,20 +1655,15 @@ class DistributedRLEngineTest(absltest.TestCase):
         eos_id=20,
     )
 
-    self.mock_actor.with_loss_fn.assert_called_once_with(
-        algo_core.grpo_loss_fn, has_aux=True
+    self.mock_actor.configure.assert_called_once_with(
+        algo_cfg,
+        loss_fn="grpo",
+        role=datatypes.Role.ACTOR,
+        pad_id=10,
+        eos_id=20,
     )
-    self.mock_actor.with_gen_model_input_fn.assert_called_once()
-    gen_fn = self.mock_actor.with_gen_model_input_fn.call_args.args[0]
-    self.assertEqual(
-        gen_fn("batch"),
-        {
-            "train_example": "batch",
-            "algo_config": algo_cfg,
-            "pad_id": 10,
-            "eos_id": 20,
-        },
-    )
+    self.mock_actor.with_loss_fn.assert_not_called()
+    self.mock_actor.with_gen_model_input_fn.assert_not_called()
     mock_assembler.build_dummy_payload.assert_called_once_with(
         with_old_per_token_logps=True,
         with_ref_per_token_logps=False,
@@ -1682,10 +1674,39 @@ class DistributedRLEngineTest(absltest.TestCase):
         score_centering_top_k=None,
     )
     self.mock_actor.compile.assert_called_once_with(mock_dummy)
-    # Both setters clear the trainer JIT cache; compile must come last.
+    # `configure` clears the trainer JIT cache; compile must come last.
     self.assertEqual(
         [c[0] for c in parent.mock_calls],
-        ["with_loss_fn", "with_gen_model_input_fn", "compile"],
+        ["configure", "compile"],
+    )
+
+  def test_configure_worker_forwards_custom_loss_fn(self):
+    def _custom_loss(inputs, cfg):
+      del cfg
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-inputs.per_token_logps.sum(),
+          denominator=inputs.completion_mask.sum(),
+      )
+
+    algo_cfg = algorithm_config.GRPOConfig(beta=0.0, use_rollout_logps=True)
+    algo_cfg.temperature = 1.0
+    mock_assembler = mock.MagicMock()
+    mock_assembler.pad_id = 3
+
+    self.engine.configure_worker(
+        role=datatypes.Role.ACTOR,
+        algo_config=algo_cfg,
+        assembler=mock_assembler,
+        loss_fn=_custom_loss,
+        precompile=False,
+    )
+
+    self.mock_actor.configure.assert_called_once_with(
+        algo_cfg,
+        loss_fn=_custom_loss,
+        role=datatypes.Role.ACTOR,
+        pad_id=3,
+        eos_id=3,
     )
 
   def test_configure_worker_actor_forwards_non_fused_sampler_agreement_flags(
@@ -1792,8 +1813,9 @@ class DistributedRLEngineTest(absltest.TestCase):
         precompile=False,
     )
 
-    self.mock_actor.with_loss_fn.assert_called_once()
-    self.mock_actor.with_gen_model_input_fn.assert_called_once()
+    self.mock_actor.configure.assert_called_once()
+    self.mock_actor.with_loss_fn.assert_not_called()
+    self.mock_actor.with_gen_model_input_fn.assert_not_called()
     mock_assembler.build_dummy_payload.assert_not_called()
     self.mock_actor.compile.assert_not_called()
 
@@ -1813,7 +1835,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           assembler=None,
       )
 
-  def test_configure_worker_critic_configures_loss_and_gen_model_input_fn(self):
+  def test_configure_worker_critic_configures_loss_with_ppo_config(self):
     mock_critic = MockActorHandle()
     algo_cfg = algorithm_config.PPOConfig()
     algo_cfg.temperature = 1.0
@@ -1837,20 +1859,15 @@ class DistributedRLEngineTest(absltest.TestCase):
         eos_id=6,
     )
 
-    mock_critic.with_loss_fn.assert_called_once_with(
-        algo_core.ppo_value_loss_fn, has_aux=True
+    mock_critic.configure.assert_called_once_with(
+        algo_cfg,
+        loss_fn="ppo",
+        role=datatypes.Role.CRITIC,
+        pad_id=5,
+        eos_id=6,
     )
-    mock_critic.with_gen_model_input_fn.assert_called_once()
-    gen_fn = mock_critic.with_gen_model_input_fn.call_args.args[0]
-    self.assertEqual(
-        gen_fn("batch"),
-        {
-            "train_example": "batch",
-            "clip_range_value": algo_cfg.clip_range_value,
-            "pad_id": 5,
-            "eos_id": 6,
-        },
-    )
+    mock_critic.with_loss_fn.assert_not_called()
+    mock_critic.with_gen_model_input_fn.assert_not_called()
 
   def test_configure_worker_fallback_pad_and_eos_kwargs(self):
     algo_cfg = algorithm_config.GRPOConfig()
@@ -1866,15 +1883,12 @@ class DistributedRLEngineTest(absltest.TestCase):
         eos_id=43,
     )
 
-    gen_fn = self.mock_actor.with_gen_model_input_fn.call_args.args[0]
-    self.assertEqual(
-        gen_fn("batch"),
-        {
-            "train_example": "batch",
-            "algo_config": algo_cfg,
-            "pad_id": 42,
-            "eos_id": 43,
-        },
+    self.mock_actor.configure.assert_called_once_with(
+        algo_cfg,
+        loss_fn="grpo",
+        role=datatypes.Role.ACTOR,
+        pad_id=42,
+        eos_id=43,
     )
 
   def test_configure_worker_raises_on_missing_worker(self):
@@ -1944,20 +1958,15 @@ class DistributedRLEngineTest(absltest.TestCase):
         eos_id=2,
     )
 
-    self.mock_actor.with_loss_fn.assert_called_once_with(
-        algo_core.grpo_loss_fn, has_aux=True
+    self.mock_actor.configure.assert_called_once_with(
+        algo_cfg,
+        loss_fn="grpo",
+        role=datatypes.Role.ACTOR,
+        pad_id=1,
+        eos_id=2,
     )
-    self.mock_actor.with_gen_model_input_fn.assert_called_once()
-    gen_fn = self.mock_actor.with_gen_model_input_fn.call_args.args[0]
-    self.assertEqual(
-        gen_fn("batch"),
-        {
-            "train_example": "batch",
-            "algo_config": algo_cfg,
-            "pad_id": 1,
-            "eos_id": 2,
-        },
-    )
+    self.mock_actor.with_loss_fn.assert_not_called()
+    self.mock_actor.with_gen_model_input_fn.assert_not_called()
 
   def test_configure_worker_actor_raises_when_no_actor_worker(self):
     engine = _make_engine(
@@ -1985,16 +1994,8 @@ class DistributedRLEngineTest(absltest.TestCase):
             spec=["pad_id", "build_dummy_payload"], pad_id=0
         ),
     )
-    gen_fn = self.mock_actor.with_gen_model_input_fn.call_args.args[0]
-    self.assertEqual(
-        gen_fn("batch"),
-        {
-            "train_example": "batch",
-            "algo_config": algo_cfg,
-            "pad_id": 0,
-            "eos_id": 0,
-        },
-    )
+    self.assertEqual(self.mock_actor.configure.call_args.kwargs["pad_id"], 0)
+    self.assertEqual(self.mock_actor.configure.call_args.kwargs["eos_id"], 0)
 
     # 2. eos_id defaults to pad_id when only pad_id is set on assembler
     mock_assembler_pad_only = mock.MagicMock(
@@ -2006,16 +2007,8 @@ class DistributedRLEngineTest(absltest.TestCase):
         algo_config=algo_cfg,
         assembler=mock_assembler_pad_only,
     )
-    gen_fn = self.mock_actor.with_gen_model_input_fn.call_args.args[0]
-    self.assertEqual(
-        gen_fn("batch"),
-        {
-            "train_example": "batch",
-            "algo_config": algo_cfg,
-            "pad_id": 7,
-            "eos_id": 7,
-        },
-    )
+    self.assertEqual(self.mock_actor.configure.call_args.kwargs["pad_id"], 7)
+    self.assertEqual(self.mock_actor.configure.call_args.kwargs["eos_id"], 7)
 
   def test_poll_rollouts_does_not_block_on_slow_or_idle_worker(self):
     async def _run():
