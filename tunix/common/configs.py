@@ -463,6 +463,9 @@ class RolloutConfig:
   # holds fewer pages, so fewer prefix hits reach full length.
   rollout_vanilla_v2_use_full_kv_cache_for_sliding_window: bool = True
 
+  # If True, requires the sampler and trainer logprobs to agree bitwise
+  # (Zero-TIM).
+  rollout_vanilla_v2_is_zero_tim: bool = False
   # Trajectory execution configs.
   episode_timeout: float = 600.0
   overlong_filter: bool = False

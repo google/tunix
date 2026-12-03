@@ -230,6 +230,7 @@ def ppo_policy_loss_fn(
       segment_positions=getattr(train_example, "segment_positions", None),
       chunk_size=kwargs.get("compute_logps_chunk_size", 0),
       token_mask=explicit_token_mask(train_example),
+      is_zero_tim=kwargs.get("is_zero_tim", False),
   )
   if return_entropy:
     per_token_logps, token_entropy = outputs
@@ -538,6 +539,7 @@ def grpo_loss_fn(
       routed_experts=getattr(train_example, "routed_experts", None),
       token_mask=token_mask,
       topk_token_ids=topk_token_ids,
+      is_zero_tim=kwargs.get("is_zero_tim", False),
   )
   trainer_topk_logps = None
   if use_score_centering:

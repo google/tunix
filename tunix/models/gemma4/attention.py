@@ -550,6 +550,17 @@ class Attention(nnx.Module):
         and not (is_rectangular and segment_ids is not None)
         and not force_eager
     )
+    if self.config.is_zero_tim and (
+        not use_flash or jax.default_backend() == 'gpu'
+    ):
+      raise ValueError(
+          'Zero-TIM requires Tokamax flash attention on a non-GPU backend; got'
+          f' backend={jax.default_backend()!r},'
+          f' use_flash_attention={self.config.use_flash_attention},'
+          f' seq_len={seq_len}, kv_len={kv_len},'
+          f' flash_attention_block_size={self.config.flash_attention_block_size},'
+          f' force_eager={force_eager}.'
+      )
 
     if use_flash and (is_rectangular, cache, jax.default_backend()) == (
         False,
@@ -604,6 +615,12 @@ class Attention(nnx.Module):
             shd_t,
         )
       else:
+        if self.config.is_zero_tim:
+          raise ValueError(
+              'Zero-TIM flash attention requires'
+              ' splash_attention_impl=SplashAttentionImpl.TOKAMAX; got'
+              f' {self.config.splash_attention_impl!r}.'
+          )
         mask = self._build_flash_mask(q_len, kv_len, offset)
 
         multi_head_mask = mask_lib.MultiHeadMask([mask for _ in range(qh)])
@@ -677,16 +694,27 @@ class Attention(nnx.Module):
       tokamax_mask = _get_tokamax_causal_mask(q_len, kv_len, offset=offset)
 
     bs = self.config.flash_attention_block_size
-    splash_config = tokamax_splash.SplashConfig(
-        block_q=bs,
-        block_kv=bs,
-        block_kv_compute=bs,
-        block_q_dkv=bs,
-        block_kv_dkv=bs,
-        block_kv_dkv_compute=bs,
-        # Enabling use_base2 can improve performance but reduce numeric precision.
-        use_base2_exp=False,
-    )
+    splash_kwargs: dict[str, int | bool] = {
+        'block_q': bs,
+        'block_kv': bs,
+        'block_kv_compute': bs,
+        'block_q_dkv': bs,
+        'block_kv_dkv': bs,
+        'block_kv_dkv_compute': bs,
+        # Enabling use_base2 can improve performance but reduce numeric
+        # precision.
+        'use_base2_exp': False,
+    }
+    if self.config.is_zero_tim:
+      width = paged_attention.online_update_width()
+      if bs % width != 0:
+        raise ValueError(
+            'Zero-TIM requires flash_attention_block_size to be a multiple of'
+            f' online_update_width ({width}); got {bs}.'
+        )
+      splash_kwargs['block_kv_compute'] = width
+      splash_kwargs['fuse_reciprocal'] = True
+    splash_config = tokamax_splash.SplashConfig(**splash_kwargs)
     splash_attn_kernel = tokamax_splash.make_splash_mha(
         tokamax_mask,
         config=splash_config,

@@ -268,6 +268,51 @@ def create_gemma_model_from_params(
   return model, model_params
 
 
+def _coerce_model_config_overrides(
+    model_name: str, overrides: dict[str, Any]
+) -> dict[str, Any]:
+  """Coerces string enum and dtype config overrides in-place."""
+  if 'remat_config' in overrides and isinstance(overrides['remat_config'], str):
+    model_module = get_model_module(model_name, ModelModule.MODEL)
+    if hasattr(model_module, 'RematConfig'):
+      remat_cfg_str = overrides['remat_config']
+      try:
+        overrides['remat_config'] = getattr(
+            model_module.RematConfig, remat_cfg_str.upper()
+        )
+      except AttributeError as e:
+        raise ValueError(
+            f'Invalid remat_config: {remat_cfg_str}. Must be a valid'
+            ' RematConfig type.'
+        ) from e
+  if 'splash_attention_impl' in overrides and isinstance(
+      overrides['splash_attention_impl'], str
+  ):
+    model_module = get_model_module(model_name, ModelModule.MODEL)
+    if hasattr(model_module, 'SplashAttentionImpl'):
+      impl_str = overrides['splash_attention_impl']
+      try:
+        overrides['splash_attention_impl'] = getattr(
+            model_module.SplashAttentionImpl, impl_str.upper()
+        )
+      except AttributeError as e:
+        raise ValueError(
+            f'Invalid splash_attention_impl: {impl_str}. Must be a valid'
+            ' SplashAttentionImpl type.'
+        ) from e
+  if 'dtype' in overrides:
+    dtype_str = overrides['dtype']
+    try:
+      overrides['dtype'] = getattr(jnp, dtype_str)
+    except AttributeError as e:
+      raise ValueError(
+          f'Invalid dtype: {dtype_str}. Must be a valid jax.numpy type.'
+      ) from e
+    except TypeError:
+      pass
+  return overrides
+
+
 # TODO(b/451662153): make gemma3 and gemma2 loading logic more consistent.
 # Currently, gemma2 uses _create_gemma_model_from_params while gemma3 uses
 # _create_gemma3_model_from_checkpoint.
@@ -293,6 +338,7 @@ def create_gemma3_model_from_checkpoint(
       for k, v in kwargs.items()
       if hasattr(model_params, k) and v is not None
   }
+  _coerce_model_config_overrides(model_name, valid_kwargs)
   model_params = dataclasses.replace(model_params, **valid_kwargs)
   params_lib = get_model_module(model_name, ModelModule.PARAMS)
   model = params_lib.create_model_from_checkpoint(ckpt_path, model_params, mesh)
@@ -650,33 +696,9 @@ class AutoModel:
             for k, v in kwargs.items()
             if k in valid_fields and v is not None
         }
-        if 'remat_config' in overrides and isinstance(
-            overrides['remat_config'], str
-        ):
-          model_module = get_model_module(
-              naming_info.model_name, ModelModule.MODEL  # pyrefly: ignore[bad-argument-type]
-          )
-          if hasattr(model_module, 'RematConfig'):
-            remat_cfg_str = overrides['remat_config']
-            try:
-              overrides['remat_config'] = getattr(
-                  model_module.RematConfig, remat_cfg_str.upper()
-              )
-            except AttributeError:
-              raise ValueError(
-                  f"Invalid remat_config: {remat_cfg_str}. Must be a valid"
-                  " RematConfig type."
-              )
-        if 'dtype' in overrides:
-          dtype_str = overrides['dtype']
-          try:
-            overrides['dtype'] = getattr(jnp, dtype_str)
-          except AttributeError:
-            raise ValueError(
-                f"Invalid dtype: {dtype_str}. Must be a valid jax.numpy type."
-            )
-          except TypeError:
-            pass
+        _coerce_model_config_overrides(
+            naming_info.model_name, overrides  # pyrefly: ignore[bad-argument-type]
+        )
 
         if overrides:
           logging.info('Applying model config overrides: %s', overrides)
