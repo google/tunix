@@ -1079,6 +1079,44 @@ class ClusterTest(absltest.TestCase):
           config_sha256=sha,
       )
 
+  def test_wait_for_workers_waits_for_min_workers_when_given(self):
+    hp = _config(
+        "cluster_config.target=k8s",
+        "agentic_grpo_config.beta=0.0",
+        "cluster_config.rollout_replicas=3",
+        "cluster_config.init_timeout_s=0.5",
+    )
+    sha = resolve_config.config_fingerprint(hp)
+    with self.assertRaisesRegex(
+        TimeoutError,
+        r"did not register within cluster_config.init_timeout_s=0\.5s\."
+        r" Required: \{[^,}]*'rollout'>: 2\},"
+        r" registered: \{[^,}]*'rollout'>: 1\}",
+    ):
+      orchestrator.wait_for_workers(
+          hp,
+          self._cluster(hp),
+          _FakeDiscovery(["rollout"], config_sha256=sha),
+          rpc_timeout_s=1.0,
+          config_sha256=sha,
+          min_workers={datatypes.Role.ROLLOUT: 2},
+      )
+
+    cluster = self._cluster(hp)
+    # No trainer registers and only 2 of 3 configured rollouts register, which
+    # `required_workers(hp)` would keep waiting for.
+    orchestrator.wait_for_workers(
+        hp,
+        cluster,
+        _FakeDiscovery(["rollout", "rollout"], config_sha256=sha),
+        rpc_timeout_s=1.0,
+        config_sha256=sha,
+        min_workers={datatypes.Role.ROLLOUT: 2},
+    )
+    self.assertLen(
+        cluster.registry.handles(datatypes.Role.ROLLOUT, statuses=None), 2
+    )
+
   def test_wait_for_workers_raises_a_rejection_even_past_the_deadline(self):
     hp = _config(
         "agentic_grpo_config.beta=0.0", "cluster_config.init_timeout_s=0.2"
