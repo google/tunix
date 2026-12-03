@@ -92,6 +92,7 @@ MODEL_PRESETS: tuple[str, ...] = (
     'qwen3_0p6b_2l_fullvocab',
     'qwen3_0p6b_2l_fullvocab_aligned',
     'qwen3_0p6b',
+    'qwen3_8b',
 )
 
 _MODEL_PRESET = flags.DEFINE_enum(
@@ -281,6 +282,16 @@ def build_model_config(
     cfg.dtype = bf16_dtype
     cfg.param_dtype = bf16_dtype
     return cfg
+  if preset == 'qwen3_8b':
+    # Production Qwen3-8B (36 layers, `embed_dim=4096`, `hidden_dim=12288`,
+    # 32 / 8 heads, untied `V=151936` LM head): the shapes of
+    # `model_contracts.find_contract(hidden_size=4096, ...)`. Used by the
+    # end-to-end op benchmark (`op_bench/e2e_bench.py`).
+    cfg = qwen3_stock.ModelConfig.qwen3_8b()
+    cfg.shd_config = shd_cfg
+    cfg.dtype = bf16_dtype
+    cfg.param_dtype = bf16_dtype
+    return cfg
   raise ValueError(f'Unknown preset: {preset}')
 
 
@@ -291,12 +302,28 @@ def _stat_bytes(stats: Any, name: str) -> float:
 
 def _extract_memory_profile(fn, *args, **kwargs) -> MemoryProfile:
   """Extracts per-device HBM breakdown (MB) from `fn.lower(...).compile()`."""
+  try:
+    compiled = fn.lower(*args, **kwargs).compile()
+  except Exception:  # pylint: disable=broad-exception-caught
+    compiled = None
+  return memory_profile_from_compiled(compiled)
+
+
+def memory_profile_from_compiled(compiled: Any) -> MemoryProfile:
+  """Per-device HBM breakdown (MB) of an already compiled executable.
+
+  Args:
+    compiled: A `jax.stages.Compiled` (or `None`, giving zero program columns).
+
+  Returns:
+    The `MemoryProfile`; the `device_*` columns are the live device counters
+    at call time.
+  """
   mb = 1024.0 * 1024.0
   arg_mb = out_mb = temp_mb = alias_mb = total_mb = 0.0
   arena_mb = code_mb = ba_peak_mb = 0.0
   try:
-    compiled = fn.lower(*args, **kwargs).compile()
-    stats = compiled.memory_analysis()
+    stats = None if compiled is None else compiled.memory_analysis()
     if stats is not None:
       arg_mb = _stat_bytes(stats, 'argument_size_in_bytes') / mb
       out_mb = _stat_bytes(stats, 'output_size_in_bytes') / mb

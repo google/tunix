@@ -421,6 +421,48 @@ def _residual_add(a: jax.Array, b: jax.Array, hard: bool) -> jax.Array:
   return _hard_add(a, b) if hard else a + b
 
 
+# Per-op `jax.named_scope`s (metadata only: no effect on the compiled
+# arithmetic). Every Zero-TIM op boundary of the forward is wrapped in
+# `op_scope(<op>)`, so the HLO `op_name` of each instruction (forward, and its
+# `transpose(jvp(...))` backward) carries `OP_<op>`; the e2e benchmark
+# (`op_bench/e2e_bench.py`) uses the same names on the stock model to
+# attribute profiled device time per op.
+OP_SCOPE_PREFIX = 'OP_'
+OP_EMBED = 'embed'
+OP_INPUT_NORM = 'input_norm'
+OP_QKV_PROJ = 'qkv_proj'
+OP_QK_NORM_ROPE = 'qk_norm_rope'
+OP_ATTENTION = 'attention'
+OP_O_PROJ = 'o_proj'
+OP_RESIDUAL = 'residual'
+OP_POST_NORM = 'post_norm'
+OP_GATE_UP_SWIGLU = 'gate_up_swiglu'
+OP_DOWN_PROJ = 'down_proj'
+OP_FINAL_NORM = 'final_norm'
+OP_LM_HEAD = 'lm_head'
+OP_LOGPROB = 'logprob'
+OP_NAMES: tuple[str, ...] = (
+    OP_EMBED,
+    OP_INPUT_NORM,
+    OP_QKV_PROJ,
+    OP_QK_NORM_ROPE,
+    OP_ATTENTION,
+    OP_O_PROJ,
+    OP_RESIDUAL,
+    OP_POST_NORM,
+    OP_GATE_UP_SWIGLU,
+    OP_DOWN_PROJ,
+    OP_FINAL_NORM,
+    OP_LM_HEAD,
+    OP_LOGPROB,
+)
+
+
+def op_scope(op: str):
+  """`jax.named_scope` marking one model op (`OP_NAMES`) for attribution."""
+  return jax.named_scope(OP_SCOPE_PREFIX + op)
+
+
 ABLATION_SWITCH_NAMES: tuple[str, ...] = (
     'use_canon_rmsnorm',
     'use_canon_qkv_proj',
@@ -2234,12 +2276,13 @@ class CanonAttention(nnx.Module):
     cc = self.canon_config
     interpret = cc.resolve_interpret()
 
-    q_raw, k_raw, value_proj = self._qkv_proj(
-        x,
-        use_canon=cc.use_canon_qkv_proj,
-        interpret=interpret,
-        norm_weight=norm_weight,
-    )
+    with op_scope(OP_QKV_PROJ):
+      q_raw, k_raw, value_proj = self._qkv_proj(
+          x,
+          use_canon=cc.use_canon_qkv_proj,
+          interpret=interpret,
+          norm_weight=norm_weight,
+      )
 
     def _run_qk_norm(
         inp: jax.Array,
@@ -2339,11 +2382,13 @@ class CanonAttention(nnx.Module):
         mask: jax.Array | None,
         seg_ids: jax.Array | None,
     ) -> jax.Array:
-      query_proj, key_proj = _norm_and_rope(q_in, k_in, q_w, k_w, seg_pos)
-      v_sharded = shard(
-          v_in, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
-      )
-      return _attend(query_proj, key_proj, v_sharded, mask, seg_ids)
+      with op_scope(OP_QK_NORM_ROPE):
+        query_proj, key_proj = _norm_and_rope(q_in, k_in, q_w, k_w, seg_pos)
+        v_sharded = shard(
+            v_in, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
+        )
+      with op_scope(OP_ATTENTION):
+        return _attend(query_proj, key_proj, v_sharded, mask, seg_ids)
 
     def _attend(
         query_proj: jax.Array,
@@ -2423,86 +2468,89 @@ class CanonAttention(nnx.Module):
       )
       new_cache = None
     else:
-      query_proj, key_proj = _norm_and_rope(
-          q_raw, k_raw, self.q_norm.w.value, self.k_norm.w.value, segment_pos
-      )
-      value_proj = shard(
-          value_proj, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
-      )
-
-      if cc.use_canon_attention and rpa_attention_selected():
-        # The engine kernel writes the new rows into its paged cache itself
-        # (the dense `dynamic_update_slice` cache below is not materialized).
-        new_cache, qkv = rpa_attention_cached(
-            cache,
-            query_proj,
-            key_proj,
-            value_proj,
-            scale=self.scale,
-            attn_mask=attn_mask,
-            segment_ids=segment_ids,
+      with op_scope(OP_QK_NORM_ROPE):
+        query_proj, key_proj = _norm_and_rope(
+            q_raw, k_raw, self.q_norm.w.value, self.k_norm.w.value, segment_pos
         )
-      else:
-        end_index = cache['end_index'][0]
-        slice_indices = (0, end_index % cache['v'].shape[1], 0, 0)
-        value_proj = jax.lax.dynamic_update_slice(
-            cache['v'],
-            value_proj,
-            slice_indices,
+        value_proj = shard(
+            value_proj, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
         )
-        key_proj = jax.lax.dynamic_update_slice(
-            cache['k'], key_proj, slice_indices
-        )
-        cache_value_proj = value_proj
-        cache_key_proj = key_proj
 
-        b, t, qh, d = query_proj.shape
-        _, _, kh, _ = key_proj.shape
-
-        if cc.use_canon_attention:
-          qkv = canonical_online_attention(
+      with op_scope(OP_ATTENTION):
+        if cc.use_canon_attention and rpa_attention_selected():
+          # The engine kernel writes the new rows into its paged cache itself
+          # (the dense `dynamic_update_slice` cache below is not materialized).
+          new_cache, qkv = rpa_attention_cached(
+              cache,
               query_proj,
               key_proj,
               value_proj,
               scale=self.scale,
               attn_mask=attn_mask,
               segment_ids=segment_ids,
-              kv_block_size=cc.attention_kv_block_size,
-              interpret=interpret,
           )
         else:
-          query_grouped = query_proj.reshape((b, t, kh, qh // kh, d))
-          attn = (
-              jnp.einsum('BTHGD,BSHD->BHGTS', query_grouped, key_proj)
-              * self.scale
+          end_index = cache['end_index'][0]
+          slice_indices = (0, end_index % cache['v'].shape[1], 0, 0)
+          value_proj = jax.lax.dynamic_update_slice(
+              cache['v'],
+              value_proj,
+              slice_indices,
           )
-          if attn_mask is not None:
-            attn = jnp.where(attn_mask[:, None, None, :, :], attn, K_MASK)
-          if segment_ids is not None:
-            seg_mask = segment_ids[:, :, None] == segment_ids[:, None, :]
-            attn = jnp.where(seg_mask[:, None, None, :, :], attn, K_MASK)
-          attn = jax.nn.softmax(attn.astype(jnp.float32), axis=-1).astype(
-              key_proj.dtype
+          key_proj = jax.lax.dynamic_update_slice(
+              cache['k'], key_proj, slice_indices
           )
-          qkv = jnp.einsum('BHGTS,BSHD->BTHGD', attn, value_proj)
-          qkv = qkv.reshape((b, t, qh, d))
+          cache_value_proj = value_proj
+          cache_key_proj = key_proj
 
-        new_cache = {
-            'v': cache_value_proj,
-            'k': cache_key_proj,
-            'end_index': cache['end_index'] + seq_len,
-        }
+          b, t, qh, d = query_proj.shape
+          _, _, kh, _ = key_proj.shape
 
-    outputs = self.o_proj(
-        qkv,
-        use_canon=cc.use_canon_o_proj,
-        use_fixed_order_reduce=cc.use_fixed_order_reduce,
-        contract=self.contract,
-        interpret=interpret,
-    )
-    outputs = shard(
-        outputs, self.shd_config.act_btd  # pyrefly: ignore[bad-argument-type]
-    )
+          if cc.use_canon_attention:
+            qkv = canonical_online_attention(
+                query_proj,
+                key_proj,
+                value_proj,
+                scale=self.scale,
+                attn_mask=attn_mask,
+                segment_ids=segment_ids,
+                kv_block_size=cc.attention_kv_block_size,
+                interpret=interpret,
+            )
+          else:
+            query_grouped = query_proj.reshape((b, t, kh, qh // kh, d))
+            attn = (
+                jnp.einsum('BTHGD,BSHD->BHGTS', query_grouped, key_proj)
+                * self.scale
+            )
+            if attn_mask is not None:
+              attn = jnp.where(attn_mask[:, None, None, :, :], attn, K_MASK)
+            if segment_ids is not None:
+              seg_mask = segment_ids[:, :, None] == segment_ids[:, None, :]
+              attn = jnp.where(seg_mask[:, None, None, :, :], attn, K_MASK)
+            attn = jax.nn.softmax(attn.astype(jnp.float32), axis=-1).astype(
+                key_proj.dtype
+            )
+            qkv = jnp.einsum('BHGTS,BSHD->BTHGD', attn, value_proj)
+            qkv = qkv.reshape((b, t, qh, d))
+
+          new_cache = {
+              'v': cache_value_proj,
+              'k': cache_key_proj,
+              'end_index': cache['end_index'] + seq_len,
+          }
+
+    with op_scope(OP_O_PROJ):
+      outputs = self.o_proj(
+          qkv,
+          use_canon=cc.use_canon_o_proj,
+          use_fixed_order_reduce=cc.use_fixed_order_reduce,
+          contract=self.contract,
+          interpret=interpret,
+      )
+      outputs = shard(
+          outputs, self.shd_config.act_btd  # pyrefly: ignore[bad-argument-type]
+      )
 
     return new_cache, outputs
 
@@ -2913,26 +2961,32 @@ class CanonMLP(nnx.Module):
     cc = self.canon_config
     interpret = cc.resolve_interpret()
 
-    if SWIGLU_EPILOGUE_FUSION and cc.use_canon_mlp_proj and cc.use_canon_swiglu:
-      activations = self._gate_up_swiglu_fused(
-          x, interpret=interpret, norm_weight=norm_weight
-      )
-    else:
-      activations = self._gate_up_then_swiglu(
-          x, interpret=interpret, norm_weight=norm_weight
-      )
+    with op_scope(OP_GATE_UP_SWIGLU):
+      if (
+          SWIGLU_EPILOGUE_FUSION
+          and cc.use_canon_mlp_proj
+          and cc.use_canon_swiglu
+      ):
+        activations = self._gate_up_swiglu_fused(
+            x, interpret=interpret, norm_weight=norm_weight
+        )
+      else:
+        activations = self._gate_up_then_swiglu(
+            x, interpret=interpret, norm_weight=norm_weight
+        )
 
-    activations = shard(
-        activations, self.shd_config.act_btf  # pyrefly: ignore[bad-argument-type]
-    )
-    return self._linear_proj(
-        activations,
-        self.down_proj,
-        use_canon=cc.use_canon_mlp_proj,
-        use_fixed_order_reduce=cc.use_fixed_order_reduce,
-        contract_parallel=True,
-        interpret=interpret,
-    )
+      activations = shard(
+          activations, self.shd_config.act_btf  # pyrefly: ignore[bad-argument-type]
+      )
+    with op_scope(OP_DOWN_PROJ):
+      return self._linear_proj(
+          activations,
+          self.down_proj,
+          use_canon=cc.use_canon_mlp_proj,
+          use_fixed_order_reduce=cc.use_fixed_order_reduce,
+          contract_parallel=True,
+          interpret=interpret,
+      )
 
   def _gate_up_then_swiglu(
       self,
@@ -3086,9 +3140,10 @@ class CanonDecoderLayer(nnx.Module):
       inputs_normalized = x
       attn_norm_weight = self.input_layernorm.w.value
     else:
-      inputs_normalized = self.input_layernorm(
-          x, use_canon=cc.use_canon_rmsnorm, interpret=interpret
-      )
+      with op_scope(OP_INPUT_NORM):
+        inputs_normalized = self.input_layernorm(
+            x, use_canon=cc.use_canon_rmsnorm, interpret=interpret
+        )
       attn_norm_weight = None
     cache, attn_output = self.attn(
         inputs_normalized,
@@ -3101,18 +3156,21 @@ class CanonDecoderLayer(nnx.Module):
     # `HARD_ROUNDING_RESIDUAL`: the two residual adds round through
     # `reduce_precision`; `canon_all_disabled` stays the stock program.
     hard_residual = _hard(HARD_ROUNDING_RESIDUAL) and cc.any_enabled()
-    attn_output = _residual_add(attn_output, x, hard_residual)
+    with op_scope(OP_RESIDUAL):
+      attn_output = _residual_add(attn_output, x, hard_residual)
     residual = attn_output
     if isinstance(mlp, CanonMLP) and fuse_mlp_norm:
       outputs = mlp(
           attn_output, norm_weight=self.post_attention_layernorm.w.value
       )
     else:
-      attn_output = self.post_attention_layernorm(
-          attn_output, use_canon=cc.use_canon_rmsnorm, interpret=interpret
-      )
+      with op_scope(OP_POST_NORM):
+        attn_output = self.post_attention_layernorm(
+            attn_output, use_canon=cc.use_canon_rmsnorm, interpret=interpret
+        )
       outputs = mlp(attn_output)
-    outputs = _residual_add(residual, outputs, hard_residual)
+    with op_scope(OP_RESIDUAL):
+      outputs = _residual_add(residual, outputs, hard_residual)
     return cache, outputs
 
   def __call__(
@@ -3231,7 +3289,8 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
   ) -> tuple[jaxtyping.Array, Cache | None]:
     new_cache: Cache | None = None if cache is None else {}
     cc = self.canon_config
-    x = self.embedder.encode(input_tokens, use_canon=cc.any_enabled())
+    with op_scope(OP_EMBED):
+      x = self.embedder.encode(input_tokens, use_canon=cc.any_enabled())
 
     for i, layer in enumerate(self.layers):
       layer_name = f'layer_{i}'
@@ -3247,14 +3306,18 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
         new_cache[layer_name] = layer_cache
 
     interpret = cc.resolve_interpret()
-    x = self.final_norm(x, use_canon=cc.use_canon_rmsnorm, interpret=interpret)
+    with op_scope(OP_FINAL_NORM):
+      x = self.final_norm(
+          x, use_canon=cc.use_canon_rmsnorm, interpret=interpret
+      )
     if output_hidden_states:
       self.sow(nnx.Intermediate, 'all_hidden_states', x)
 
     if skip_lm_head:
       return x, new_cache
 
-    logits = self.compute_final_logits(x)
+    with op_scope(OP_LM_HEAD):
+      logits = self.compute_final_logits(x)
     return logits, new_cache
 
   def compute_final_logits(
@@ -3548,6 +3611,7 @@ def compute_log_softmax(
   return run_2d(flat_in).reshape(orig_shape)
 
 
+@op_scope(OP_LOGPROB)
 def compute_token_logprobs(
     logits: jaxtyping.Array,
     token_ids: jaxtyping.Array,
@@ -4103,6 +4167,57 @@ def forward_sample_with_logits(
   return full_tokens, decode_logprobs, prefill_prompt_logprobs, step_logits
 
 
+def kv_cached_decode_step(
+    model: qwen3_stock.Qwen3 | Qwen3Canon,
+    cache: Cache,
+    prev_tokens: jax.Array,  # [B, 1]
+    *,
+    use_canon_logsoftmax: bool = False,
+) -> tuple[jax.Array, jax.Array, Cache]:
+  """One KV-cached greedy decode step (the body of `_forward_sample`'s scan).
+
+  The step writes `prev_tokens`' K/V at slot `end_index` of every layer cache
+  and attends over slots `[0, end_index]` (the decode program of a rollout
+  whose context has `end_index` tokens), then scores its greedy next token.
+  Unjitted so that callers can jit it with their own options (e.g. donating
+  `cache`, which a standalone step otherwise copies: `B * S * 2 * L * N_kv *
+  H` elements per call).
+
+  Args:
+    model: `Qwen3` or `Qwen3Canon` model.
+    cache: Per-layer `{'k', 'v': [B, S, N_kv, H], 'end_index': [B]}`.
+    prev_tokens: `[B, 1]` int32 tokens of the step.
+    use_canon_logsoftmax: Whether to use `canonical_logsoftmax` for scoring.
+
+  Returns:
+    `(next_token[B, 1], next_token_logprob[B, 1] f32, new_cache)`.
+  """
+  b = prev_tokens.shape[0]
+  first = next(iter(cache.values()))
+  cache_size = int(first['k'].shape[1])
+  cache = {
+      name: dict(
+          layer_cache,
+          k=shard(layer_cache['k'], model.config.shd_config.act_btnh),  # pyrefly: ignore[bad-argument-type]
+          v=shard(layer_cache['v'], model.config.shd_config.act_btnh),  # pyrefly: ignore[bad-argument-type]
+      )
+      for name, layer_cache in cache.items()
+  }
+  cur_pos = first['end_index'].astype(jnp.int32).reshape(b, 1)
+  cache_positions = jnp.arange(cache_size, dtype=jnp.int32)[None, None, :]
+  step_mask = cache_positions <= cur_pos[:, :, None]
+  step_logits, next_cache = model(prev_tokens, cur_pos, cache, step_mask)
+  assert next_cache is not None
+  next_token = jnp.argmax(step_logits, axis=-1).astype(jnp.int32)
+  step_logprob = compute_token_logprobs(
+      step_logits,
+      next_token,
+      use_canon_logsoftmax=use_canon_logsoftmax,
+      exact_residual_dtype=model.config.dtype,
+  )
+  return next_token, step_logprob, next_cache
+
+
 @functools.partial(
     jax.jit,
     static_argnames=('use_canon_logsoftmax',),
@@ -4115,6 +4230,18 @@ def score_sequence_prefill(
     use_canon_logsoftmax: bool = False,
 ) -> jax.Array:
   """Computes next-token logprobs over `full_tokens` via cacheless prefill (Path B)."""
+  return score_sequence_prefill_body(
+      model, full_tokens, use_canon_logsoftmax=use_canon_logsoftmax
+  )
+
+
+def score_sequence_prefill_body(
+    model: qwen3_stock.Qwen3 | Qwen3Canon,
+    full_tokens: jax.Array,  # [B, L_total]
+    *,
+    use_canon_logsoftmax: bool = False,
+) -> jax.Array:
+  """Unjitted `score_sequence_prefill` (for callers' own top-level jit)."""
   b, l_total = full_tokens.shape
   positions = jnp.broadcast_to(
       jnp.arange(l_total, dtype=jnp.int32)[None, :], (b, l_total)
@@ -4162,6 +4289,18 @@ def score_sequence_fwd_bwd(
       - `token_logprobs`: `[B, L_total - 1]` float32 next-token logprobs
       - `grad_norm`: scalar float32 L2 norm of parameter gradients
   """
+  return score_sequence_fwd_bwd_body(
+      model, full_tokens, use_canon_logsoftmax=use_canon_logsoftmax
+  )
+
+
+def score_sequence_fwd_bwd_body(
+    model: qwen3_stock.Qwen3 | Qwen3Canon,
+    full_tokens: jax.Array,  # [B, L_total]
+    *,
+    use_canon_logsoftmax: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+  """Unjitted `score_sequence_fwd_bwd` (for callers' own top-level jit)."""
   b, l_total = full_tokens.shape
   positions = jnp.broadcast_to(
       jnp.arange(l_total, dtype=jnp.int32)[None, :], (b, l_total)
