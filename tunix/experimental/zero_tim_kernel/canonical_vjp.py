@@ -22,7 +22,11 @@ as the primal and differentiates a pure-JAX replica in the backward:
   accumulation order; optionally replaced by one plain dot's transpose
   (`CANON_MATMUL_VJP_PLAIN`, default on) because the backward only has to be
   a correct gradient, not a bitwise one;
-* `canonical_rmsnorm`: the declared bit-exact semantic of the Pallas norm;
+* `canonical_rmsnorm`: the declared bit-exact semantic of the Pallas norm. Its
+  pullback is the transpose of `plain_rmsnorm` (one f32 row reduction):
+  differentiating the `BF`-block unrolled replica transposes into one slice /
+  reduce fusion per block (~9x the plain VJP on TPU), and the gradient has no
+  bitwise contract;
 * `canonical_swiglu`: `silu(gate) * up` in bf16;
 * `fused_matmul` / `fused_norm_matmul`: horizontally fused projection coats
   that keep the un-concatenated parameter views `(w_parts)` as the VJP residual
@@ -145,6 +149,37 @@ def plain_matmul_pullback(a, b, cotangent):
   return pullback(cotangent)
 
 
+def plain_rmsnorm(
+    x: jax.Array, weight: jax.Array, *, epsilon: float
+) -> jax.Array:
+  """RMSNorm with one f32 row reduction; differentiated, never executed fwd.
+
+  Same math as `pallas_rmsnorm.canonical_rmsnorm` (f32 `x * rsqrt(mean(x^2) +
+  eps) * w`, rounded once to bf16) without the fixed `BF`-block accumulation
+  order, so its transpose is the stock RMSNorm VJP (two fusions).
+
+  Args:
+    x: `[M, F]` bf16 rows.
+    weight: `[F]` bf16 RMSNorm weight.
+    epsilon: RMSNorm epsilon.
+
+  Returns:
+    `[M, F]` bf16 normalized rows (bf16-close to the Pallas forward).
+  """
+  xf = x.astype(jnp.float32)
+  inv = lax.rsqrt(
+      jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(epsilon)
+  )
+  return (xf * inv * weight.astype(jnp.float32)[None, :]).astype(x.dtype)
+
+
+def _rmsnorm_for_vjp(
+    epsilon: float,
+) -> Callable[[jax.Array, jax.Array], jax.Array]:
+  """The RMSNorm function whose transpose is the coats' norm pullback."""
+  return lambda a, w: plain_rmsnorm(a, w, epsilon=epsilon)
+
+
 def _require_contract(contract, what: str) -> model_contracts.ModelContract:
   if contract is None:
     raise ValueError(
@@ -221,11 +256,12 @@ def norm_matmul(
     forward,
     contract: model_contracts.ModelContract | None = None,
 ):
-  """`pallas_norm_matmul` coat: fused Pallas primal, composed replica VJP."""
+  """`pallas_norm_matmul` coat: fused Pallas primal, composed plain-norm VJP."""
+  norm_for_vjp = _rmsnorm_for_vjp(epsilon)
 
   def oracle(a, g, b):
     return canonical_matmul(
-        pallas_rmsnorm.canonical_rmsnorm(a, g, epsilon=epsilon),
+        norm_for_vjp(a, g),
         b,
         contract=_require_contract(contract, "pallas_norm_matmul"),
     )
@@ -240,13 +276,7 @@ def norm_matmul(
   def bwd(residual, cotangent):
     a, g, b = residual
     if plain_matmul_vjp_enabled():
-      h, norm_pullback = jax.vjp(
-          lambda a_, g_: pallas_rmsnorm.canonical_rmsnorm(
-              a_, g_, epsilon=epsilon
-          ),
-          a,
-          g,
-      )
+      h, norm_pullback = jax.vjp(norm_for_vjp, a, g)
       dh, db = plain_matmul_pullback(h, b, cotangent)
       da, dg = norm_pullback(dh)
       return da, dg, db
@@ -258,10 +288,8 @@ def norm_matmul(
 
 
 def rmsnorm(x, weight, *, epsilon: float, forward):
-  """Use promoted Pallas RMSNorm for primal and fixed-BF replica for VJP."""
-
-  def oracle(a, w):
-    return pallas_rmsnorm.canonical_rmsnorm(a, w, epsilon=epsilon)
+  """Use promoted Pallas RMSNorm for primal and `_rmsnorm_for_vjp` for VJP."""
+  oracle = _rmsnorm_for_vjp(epsilon)
 
   @jax.custom_vjp
   def op(a, w):
@@ -398,8 +426,8 @@ def fused_norm_matmul(
 
   Stores only `(x, gamma, w_parts)` as the `custom_vjp` residual (neither the
   normalized activations nor the concatenated weight copy is kept alive across
-  the forward-to-backward span) and re-derives `h = canonical_rmsnorm(x, gamma)`
-  and `w_fused` (behind an `optimization_barrier`) inside the backward.
+  the forward-to-backward span) and re-derives `h` (`_rmsnorm_for_vjp`) and
+  `w_fused` (behind an `optimization_barrier`) inside the backward.
 
   Args:
     x_2d: `[M, K]` un-normalized rows (residual stream).
@@ -428,6 +456,7 @@ def fused_norm_matmul(
   x_bf16 = x_2d.astype(jnp.bfloat16)
   gamma_bf16 = gamma.astype(jnp.bfloat16)
   parts = tuple(w.astype(jnp.bfloat16) for w in w_parts)
+  norm_for_vjp = _rmsnorm_for_vjp(norm_eps)
 
   # Cap `block_m` at `contract.block_m` (`128`) while using adaptive power-of-2
   # row buckets (`{8, 16, 32, 64}`) for small decode batches (`m < 128`), and
@@ -471,13 +500,7 @@ def fused_norm_matmul(
     a, g, ws = residual
     ws_late, cotangent = lax.optimization_barrier((ws, cotangent))
     w_fused = jnp.concatenate(ws_late, axis=1)
-    h, norm_pullback = jax.vjp(
-        lambda a_, g_: pallas_rmsnorm.canonical_rmsnorm(
-            a_, g_, epsilon=norm_eps
-        ),
-        a,
-        g,
-    )
+    h, norm_pullback = jax.vjp(norm_for_vjp, a, g)
     if plain_matmul_vjp_enabled():
       dh, dw = plain_matmul_pullback(h, w_fused, cotangent)
     else:
@@ -513,7 +536,7 @@ def fused_gate_up_swiglu(
   `[M, 2F]` gate / up projections to HBM in inference programs. The backward
   is the composition of the existing pullbacks: `canonical_swiglu` on
   `(gate, up)`, one plain (or K-block replica) matmul pullback per weight, and
-  the `canonical_rmsnorm` pullback when `gamma` is given.
+  the RMSNorm pullback (`_rmsnorm_for_vjp`) when `gamma` is given.
 
   `op_fwd` runs `gate_up_swiglu_with_projections` and keeps `(gate, up)` as the
   VJP residual, registered with `optimize_remat=True`: under `jax.checkpoint`
@@ -556,6 +579,7 @@ def fused_gate_up_swiglu(
   wg_bf16 = w_gate.astype(jnp.bfloat16)
   wu_bf16 = w_up.astype(jnp.bfloat16)
   g_bf16 = None if gamma is None else gamma.astype(jnp.bfloat16)
+  norm_for_vjp = _rmsnorm_for_vjp(norm_eps)
 
   m_padded, block_m = pallas_matmul.adaptive_row_bucket(m, contract.block_m)
   block_n, block_k = contract.block_n, contract.block_k
@@ -617,13 +641,7 @@ def fused_gate_up_swiglu(
     if g is None:
       h, norm_pullback = a, None
     else:
-      h, norm_pullback = jax.vjp(
-          lambda a_, g_: pallas_rmsnorm.canonical_rmsnorm(
-              a_, g_, epsilon=norm_eps
-          ),
-          a,
-          g,
-      )
+      h, norm_pullback = jax.vjp(norm_for_vjp, a, g)
     # One pullback per weight: no `[K, 2F]` weight or `[M, 2F]` cotangent
     # concatenation is ever materialized (the two `dh` partials are summed in
     # f32; gradients have no bitwise contract).

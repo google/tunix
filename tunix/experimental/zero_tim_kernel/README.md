@@ -492,7 +492,8 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     ragged training batches).
 *   **Projections & VJPs**: `CANON_PALLAS_INPUT_FUSION=1`,
     `CANON_MATMUL_VJP_PLAIN=1` (default on; `0` selects the `K`-blocked replica
-    pullback).
+    pullback). The RMSNorm pullback of every norm coat is the transpose of
+    `canonical_vjp.plain_rmsnorm` (leaving the Pallas forward unchanged).
 
 ---
 

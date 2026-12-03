@@ -19,16 +19,9 @@ The `zero_tim` impl is the exact call the canonical model
 (`qwen3_model_canon`) makes per rank, including its `canonical_vjp` coat so
 fwd+bwd times the training backward; `xla` is the stock `tunix.models.qwen3`
 math (XLA free to fuse); `tokamax_xla` is the Tokamax XLA implementation
-(Tokamax has no TPU kernel for these ops); `zero_tim_unfused` is the P1
+(Tokamax has no TPU kernel for these ops); `zero_tim_unfused` is the unfused
 Zero-TIM chain without the prologue / epilogue fusion so the fusion gain
-inside Zero-TIM is visible; `zero_tim_plainvjp` (RMSNorm only) is a what-if
-row pricing a stock-XLA pullback for the Pallas norm.
-
-The RMSNorm pullback of the canonical coats (`canonical_vjp.rmsnorm`,
-`fused_norm_matmul`, `fused_gate_up_swiglu(gamma=...)`) differentiates
-`pallas_rmsnorm.canonical_rmsnorm`; its Python-unrolled `BF`-block sum
-transposes into per-block f32 slice fusions that cost ~9x the stock RMSNorm
-VJP on TPU and dominate the fwd+bwd of every norm-carrying op here.
+inside Zero-TIM is visible.
 """
 
 from __future__ import annotations
@@ -109,7 +102,7 @@ def _weight(key: jax.Array, k: int, n: int) -> jax.Array:
 
 
 def zero_tim_rmsnorm(x: jax.Array, gamma: jax.Array) -> jax.Array:
-  """`CanonRMSNorm(use_canon=True)` per rank: Pallas primal, replica VJP."""
+  """`CanonRMSNorm(use_canon=True)` per rank: Pallas primal, plain XLA VJP."""
   forward = functools.partial(
       pallas_rmsnorm.rmsnorm,
       epsilon=NORM_EPS,
@@ -124,39 +117,6 @@ def xla_rmsnorm(x: jax.Array, gamma: jax.Array) -> jax.Array:
   x_f32 = x.astype(jnp.float32)
   rms = jnp.sqrt(jnp.mean(x_f32**2, axis=-1, keepdims=True) + NORM_EPS)
   return (gamma.astype(jnp.float32) * (x_f32 / rms)).astype(x.dtype)
-
-
-def zero_tim_plainvjp_rmsnorm(x: jax.Array, gamma: jax.Array) -> jax.Array:
-  """What-if (not the shipped coat): Pallas primal, stock-XLA RMSNorm VJP.
-
-  `canonical_vjp.rmsnorm` differentiates `canonical_rmsnorm`, whose
-  Python-unrolled `BF`-block sum transposes into one pad + add per block.
-  Gradients carry no bitwise contract (cf. `CANON_MATMUL_VJP_PLAIN`), so this
-  row prices replacing that pullback with the transpose of the stock norm.
-
-  Args:
-    x: `[M, F]` bf16 rows.
-    gamma: `[F]` bf16 RMSNorm weight.
-
-  Returns:
-    The Pallas RMSNorm of `x` (bitwise `zero_tim_rmsnorm`'s forward).
-  """
-
-  @jax.custom_vjp
-  def op(a, w):
-    return pallas_rmsnorm.rmsnorm(
-        a, w, epsilon=NORM_EPS, interpret=_interpret()
-    )
-
-  def fwd(a, w):
-    return op(a, w), (a, w)
-
-  def bwd(residual, cotangent):
-    _, pullback = jax.vjp(xla_rmsnorm, *residual)
-    return pullback(cotangent)
-
-  op.defvjp(fwd, bwd)
-  return op(x, gamma)
 
 
 def tokamax_xla_rmsnorm(x: jax.Array, gamma: jax.Array) -> jax.Array:
@@ -354,7 +314,6 @@ def _rmsnorm_case(m: int, d: Dims) -> op_bench_lib.OpCase:
       make_args=make_args,
       impls=(
           op_bench_lib.Impl('zero_tim', zero_tim_rmsnorm),
-          op_bench_lib.Impl('zero_tim_plainvjp', zero_tim_plainvjp_rmsnorm),
           op_bench_lib.Impl('xla', xla_rmsnorm),
           op_bench_lib.Impl('tokamax_xla', tokamax_xla_rmsnorm),
       ),
@@ -362,14 +321,9 @@ def _rmsnorm_case(m: int, d: Dims) -> op_bench_lib.OpCase:
       invariance=_row_invariance(make_args, m, (0,)),
       reference=_ref_rmsnorm,
       note=(
-          'zero_tim bwd = jax.vjp of canonical_rmsnorm (canonical_vjp.rmsnorm,'
-          ' as CanonRMSNorm uses it): the 32 unrolled BF=128 block sums'
-          ' transpose into multi-output fusions over f32 [M,1,128]'
-          ' (1,128)-tiled block slices + a bf16 [M,32,128] reassembly + an f32'
-          ' relayout copy, which dominate f+b. zero_tim_plainvjp = what-if (not'
-          ' shipped): the same Pallas forward (identical fwd program) + the'
-          ' stock XLA RMSNorm VJP. Tokamax has no TPU norm kernel (xla impl'
-          ' only).'
+          'zero_tim = canonical_vjp.rmsnorm as CanonRMSNorm uses it (Pallas'
+          ' fwd, plain_rmsnorm pullback). Tokamax has no TPU norm kernel (xla'
+          ' impl only).'
       ),
   )
 
@@ -400,7 +354,7 @@ def _norm_qkv_case(m: int, d: Dims) -> op_bench_lib.OpCase:
       note=(
           'zero_tim = fused_norm_matmul (norm prologue in the QKV kernel);'
           ' zero_tim_unfused = Pallas RMSNorm -> fused_matmul; xla = stock'
-          ' RMSNorm + 3 dots. zero_tim bwd = canonical_rmsnorm pullback +'
+          ' RMSNorm + 3 dots. zero_tim bwd = plain_rmsnorm pullback +'
           ' plain-dot pullback.'
       ),
   )
@@ -439,8 +393,9 @@ def _gate_up_swiglu_case(m: int, d: Dims, *, norm: bool) -> op_bench_lib.OpCase:
       ),
       note=(
           'zero_tim = fused_gate_up_swiglu (optimize_remat=True);'
-          ' zero_tim_unfused = P1 fused_(norm_)matmul -> pallas_swiglu'
-          ' (concatenates [Wg|Wu] per call); bwd of both = plain-dot pullbacks.'
+          ' zero_tim_unfused = unfused fused_(norm_)matmul -> pallas_swiglu'
+          ' (concatenates [Wg|Wu] per call); bwd of both = plain-dot pullbacks'
+          ' (+ plain_rmsnorm pullback).'
           ' xla = stock MLP (bf16 silu); tokamax_xla = gated_linear_unit xla'
           ' impl (f32 silu; Tokamax has no TPU GLU kernel).'
       ),

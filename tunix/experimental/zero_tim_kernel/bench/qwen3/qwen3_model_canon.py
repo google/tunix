@@ -905,7 +905,7 @@ def _shard_map_with_local_vjp(
   *forward* shard_map, so no transpose rule is ever applied to the mapped body.
   Reduced-precision residuals are upcast to the primal dtype *before*
   differentiating, so the cotangents keep the primal dtype and value. Cost: the
-  body's primal is re-traced in the backward (`canonical_rmsnorm` in XLA; the
+  body's primal is re-traced in the backward (`plain_rmsnorm` in XLA; the
   log-softmax Stages 1+2 normalizer, one HBM pass over `[M, V]`), far below the
   all-reduce it replaces. With `mesh=None` (TP=1) the body runs unmapped and
   only the residual policy applies.
@@ -2111,8 +2111,8 @@ class CanonAttention(nnx.Module):
       the normalized rows never leave VMEM, saving one kernel launch and one
       `[M, D]` bf16 HBM round trip per layer in the forward, and the matmul's
       `[M, D]` normalized-row residual in `Remat=NONE` training (the norm is
-      re-derived bit-exactly in the backward). Bitwise identical to the un-fused
-      `input_layernorm -> _qkv_proj` chain.
+      re-derived via `plain_rmsnorm` in the backward). Forward is bitwise
+      identical to the un-fused `input_layernorm -> _qkv_proj` chain.
 
     Args:
       x: `[B, T, D]` hidden states (un-normalized iff `norm_weight` is given).

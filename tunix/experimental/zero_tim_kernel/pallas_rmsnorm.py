@@ -18,7 +18,7 @@ blocks strictly left-to-right, so the reduction order depends only on `F`, never
 on the number of rows `M`, the row tile `BM`, or the backend's reduction
 strategy. `canonical_rmsnorm` is the pure-JAX statement of this arithmetic; it
 is invoked directly inside both `pallas_rmsnorm` and `pallas_norm_matmul` as a
-single source of truth and differentiated by `canonical_vjp`.
+single source of truth (gradients use `canonical_vjp.plain_rmsnorm`).
 """
 
 from __future__ import annotations

@@ -303,6 +303,59 @@ class FusedGateUpSwigluVjpTest(parameterized.TestCase):
       ratio = float(np.linalg.norm(g32) / np.linalg.norm(w32))
       self.assertAlmostEqual(ratio, 1.0, delta=0.02)
 
+  def test_norm_prologue_pullback_uses_plain_rmsnorm_vjp(self):
+    m = 12
+    rng = np.random.default_rng(31)
+    x = test_utils.random_bf16(rng, (m, 512), scale=2.0)
+    gamma = test_utils.random_bf16(rng, (512,))
+    w_gate = test_utils.random_bf16(rng, (512, 768), scale=0.05)
+    w_up = test_utils.random_bf16(rng, (512, 768), scale=0.05)
+    cot = test_utils.random_bf16(rng, (m, 768))
+
+    def fused(x_, g_, wg_, wu_):
+      return canonical_vjp.fused_gate_up_swiglu(
+          x_,
+          wg_,
+          wu_,
+          gamma=g_,
+          norm_eps=_EPS,
+          contract=self.contract,
+          interpret=True,
+      )
+
+    def norm(a, g):
+      return canonical_vjp.plain_rmsnorm(a, g, epsilon=_EPS)
+
+    # The composed backward of the coat, written out: the kernel's own bf16
+    # (gate, up) feed the SwiGLU pullback, the RMSNorm pullback is `norm`'s.
+    _, gate, up = pallas_gate_up_swiglu.gate_up_swiglu_with_projections(
+        jnp.pad(x, ((0, 16 - m), (0, 0))),
+        w_gate,
+        w_up,
+        gamma=gamma,
+        epsilon=_EPS,
+        interpret=True,
+        block_m=16,
+        block_n=self.contract.block_n,
+        block_k=self.contract.block_k,
+    )
+    gate, up = gate[:m], up[:m]
+    _, swiglu_pullback = jax.vjp(canonical_vjp.canonical_swiglu, gate, up)
+    d_gate, d_up = swiglu_pullback(cot)
+    h, norm_pullback = jax.vjp(norm, x, gamma)
+    dh_g, want_dwg = canonical_vjp.plain_matmul_pullback(h, w_gate, d_gate)
+    dh_u, want_dwu = canonical_vjp.plain_matmul_pullback(h, w_up, d_up)
+    dh = (dh_g.astype(jnp.float32) + dh_u.astype(jnp.float32)).astype(h.dtype)
+    want_dx, want_dg = norm_pullback(dh)
+
+    with mock.patch.dict(os.environ, {canonical_vjp.PLAIN_VJP_ENV: "1"}):
+      out, pullback = jax.vjp(fused, x, gamma, w_gate, w_up)
+      inference = fused(x, gamma, w_gate, w_up)
+      got_grads = pullback(cot)
+    test_utils.assert_bitwise_equal(out, inference)
+    for got, want in zip(got_grads, (want_dx, want_dg, want_dwg, want_dwu)):
+      test_utils.assert_bitwise_equal(got, want)
+
 
 if __name__ == "__main__":
   absltest.main()

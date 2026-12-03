@@ -36,6 +36,24 @@ def setUpModule():
   test_utils.configure_cpu()
 
 
+def _norm_vjp_reference(a, g):
+  """The RMSNorm whose transpose the coats use."""
+  return canonical_vjp.plain_rmsnorm(a, g, epsilon=_EPS)
+
+
+def _rmsnorm_grads_f64(x, w, cotangent):
+  """Analytic float64 `(dx, dw)` of `<x * rsqrt(mean(x^2) + eps) * w, c>`."""
+  x = np.asarray(x, np.float64)
+  w = np.asarray(w, np.float64)
+  c = np.asarray(cotangent, np.float64)
+  f = x.shape[-1]
+  r = 1.0 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + _EPS)
+  g = c * w[None, :]
+  dx = r * g - r**3 * x * np.sum(g * x, axis=-1, keepdims=True) / f
+  dw = np.sum(c * x * r, axis=0)
+  return dx, dw
+
+
 def _grads(fn, cotangent, *args):
   """Gradients of <fn(*args), cotangent> with respect to every argument."""
 
@@ -193,7 +211,7 @@ class CoatTest(parameterized.TestCase):
     for grad, want in zip(grads, expected):
       test_utils.assert_bitwise_equal(grad, want)
 
-  def test_rmsnorm_pullback_is_the_canonical_replica(self):
+  def test_rmsnorm_pullback(self):
     cotangent = jnp.asarray(
         np.random.default_rng(4).standard_normal((16, 512)), jnp.float32
     )
@@ -201,18 +219,202 @@ class CoatTest(parameterized.TestCase):
     def forward(a, w):
       return pallas_rmsnorm.rmsnorm(a, w, epsilon=_EPS, interpret=True)
 
-    def replica(a, w):
-      return pallas_rmsnorm.canonical_rmsnorm(a, w, epsilon=_EPS)
+    def coat(a, w):
+      return canonical_vjp.rmsnorm(a, w, epsilon=_EPS, forward=forward)
 
-    grads = _grads(
-        lambda a, w: canonical_vjp.rmsnorm(a, w, epsilon=_EPS, forward=forward),
-        cotangent,
-        self.x,
-        self.gamma,
+    # The primal (inference and training forward) is the kernel verbatim.
+    test_utils.assert_bitwise_equal(
+        coat(self.x, self.gamma), forward(self.x, self.gamma)
     )
-    expected = _grads(replica, cotangent, self.x, self.gamma)
+    primal, _ = jax.vjp(coat, self.x, self.gamma)
+    test_utils.assert_bitwise_equal(primal, forward(self.x, self.gamma))
+    grads = _grads(coat, cotangent, self.x, self.gamma)
+    expected = _grads(_norm_vjp_reference, cotangent, self.x, self.gamma)
     for grad, want in zip(grads, expected):
       test_utils.assert_bitwise_equal(grad, want)
+
+  def test_plain_rmsnorm_pullback_matches_the_replica_and_float64(self):
+    rng = np.random.default_rng(8)
+    x = test_utils.random_bf16(rng, (64, 1024), scale=2.0)
+    gamma = test_utils.random_bf16(rng, (1024,))
+    # A bf16 cotangent, as the coats receive from a bf16 consumer.
+    cotangent = test_utils.random_bf16(rng, (64, 1024))
+
+    def forward(a, w):
+      return pallas_rmsnorm.rmsnorm(a, w, epsilon=_EPS, interpret=True)
+
+    _, plain_pullback = jax.vjp(
+        lambda a, w: canonical_vjp.rmsnorm(
+            a, w, epsilon=_EPS, forward=forward
+        ),
+        x,
+        gamma,
+    )
+    plain = plain_pullback(cotangent)
+    _, replica_pullback = jax.vjp(
+        lambda a, w: pallas_rmsnorm.canonical_rmsnorm(a, w, epsilon=_EPS),
+        x,
+        gamma,
+    )
+    replica = replica_pullback(cotangent)
+    want = _rmsnorm_grads_f64(x, gamma, cotangent)
+    for got_plain, got_replica, ref in zip(plain, replica, want):
+      self.assertEqual(got_plain.dtype, jnp.bfloat16)
+      scale = float(np.max(np.abs(ref)))
+      err_plain = float(np.max(np.abs(test_utils.as_f32(got_plain) - ref)))
+      err_replica = float(np.max(np.abs(test_utils.as_f32(got_replica) - ref)))
+      # bf16 output rounding of the gradient (2^-8 relative) dominates; the
+      # plain pullback is as accurate as the replica it replaces.
+      self.assertLess(err_plain / scale, 1e-2)
+      self.assertLess(err_plain, 2.0 * err_replica + 1e-6 * scale)
+      np.testing.assert_allclose(
+          test_utils.as_f32(got_plain),
+          test_utils.as_f32(got_replica),
+          rtol=2e-2,
+          atol=2e-2 * scale,
+      )
+
+  def test_rmsnorm_pullback_jaxpr_size_is_independent_of_feature_width(self):
+    # Pin the core motivation of `plain_rmsnorm`: backward equation count stays
+    # O(1) as feature width `F` grows (whereas differentiating the unrolled
+    # `BF=128`-block `canonical_rmsnorm` scales linearly with `F / BF`).
+    def _bwd_eqns(fn, *args):
+      closed = jax.make_jaxpr(
+          jax.grad(
+              lambda *a: jnp.sum(fn(*a).astype(jnp.float32)),
+              argnums=(0, 1),
+          )
+      )(*args)
+      return len(closed.jaxpr.eqns)
+
+    small_x = jax.ShapeDtypeStruct((16, 512), jnp.bfloat16)
+    small_g = jax.ShapeDtypeStruct((512,), jnp.bfloat16)
+    small_w = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
+    large_x = jax.ShapeDtypeStruct((16, 4096), jnp.bfloat16)
+    large_g = jax.ShapeDtypeStruct((4096,), jnp.bfloat16)
+    large_w = jax.ShapeDtypeStruct((4096, 256), jnp.bfloat16)
+
+    # Sanity check: the unrolled BF=128 replica grows linearly with F.
+    replica_small = _bwd_eqns(
+        lambda a, w: pallas_rmsnorm.canonical_rmsnorm(a, w, epsilon=_EPS),
+        small_x,
+        small_g,
+    )
+    replica_large = _bwd_eqns(
+        lambda a, w: pallas_rmsnorm.canonical_rmsnorm(a, w, epsilon=_EPS),
+        large_x,
+        large_g,
+    )
+    self.assertGreater(replica_large - replica_small, 50)
+
+    # Every norm coat's backward jaxpr size is independent of F.
+    with mock.patch.dict(os.environ, {canonical_vjp.PLAIN_VJP_ENV: "1"}):
+      self.assertEqual(
+          _bwd_eqns(
+              lambda a, w: canonical_vjp.rmsnorm(
+                  a, w, epsilon=_EPS, forward=lambda a_, _: jnp.zeros_like(a_)
+              ),
+              small_x,
+              small_g,
+          ),
+          _bwd_eqns(
+              lambda a, w: canonical_vjp.rmsnorm(
+                  a, w, epsilon=_EPS, forward=lambda a_, _: jnp.zeros_like(a_)
+              ),
+              large_x,
+              large_g,
+          ),
+      )
+      self.assertEqual(
+          _bwd_eqns(
+              lambda a, g, w: canonical_vjp.norm_matmul(
+                  a,
+                  g,
+                  w,
+                  epsilon=_EPS,
+                  forward=lambda a_, _, w_: jnp.zeros(
+                      (a_.shape[0], w_.shape[1]), jnp.bfloat16
+                  ),
+              ),
+              small_x,
+              small_g,
+              small_w,
+          ),
+          _bwd_eqns(
+              lambda a, g, w: canonical_vjp.norm_matmul(
+                  a,
+                  g,
+                  w,
+                  epsilon=_EPS,
+                  forward=lambda a_, _, w_: jnp.zeros(
+                      (a_.shape[0], w_.shape[1]), jnp.bfloat16
+                  ),
+              ),
+              large_x,
+              large_g,
+              large_w,
+          ),
+      )
+      self.assertEqual(
+          _bwd_eqns(
+              lambda a, g, w: canonical_vjp.fused_norm_matmul(
+                  a,
+                  g,
+                  (w,),
+                  norm_eps=_EPS,
+                  contract=self.contract,
+                  interpret=False,
+              ),
+              small_x,
+              small_g,
+              small_w,
+          ),
+          _bwd_eqns(
+              lambda a, g, w: canonical_vjp.fused_norm_matmul(
+                  a,
+                  g,
+                  (w,),
+                  norm_eps=_EPS,
+                  contract=self.contract,
+                  interpret=False,
+              ),
+              large_x,
+              large_g,
+              large_w,
+          ),
+      )
+      self.assertEqual(
+          _bwd_eqns(
+              lambda a, g, wg, wu: canonical_vjp.fused_gate_up_swiglu(
+                  a,
+                  wg,
+                  wu,
+                  gamma=g,
+                  norm_eps=_EPS,
+                  contract=self.contract,
+                  interpret=False,
+              ),
+              small_x,
+              small_g,
+              small_w,
+              small_w,
+          ),
+          _bwd_eqns(
+              lambda a, g, wg, wu: canonical_vjp.fused_gate_up_swiglu(
+                  a,
+                  wg,
+                  wu,
+                  gamma=g,
+                  norm_eps=_EPS,
+                  contract=self.contract,
+                  interpret=False,
+              ),
+              large_x,
+              large_g,
+              large_w,
+              large_w,
+          ),
+      )
 
   @parameterized.parameters("1", "0")
   def test_norm_matmul_pullback(self, plain):
@@ -236,7 +438,7 @@ class CoatTest(parameterized.TestCase):
     )
 
     def reference(a, g, b):
-      normed = pallas_rmsnorm.canonical_rmsnorm(a, g, epsilon=_EPS)
+      normed = _norm_vjp_reference(a, g)
       if plain == "1":
         return canonical_vjp.plain_matmul(normed, b)
       return canonical_vjp.canonical_matmul(normed, b, contract=self.contract)
@@ -306,8 +508,7 @@ class CoatTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(out_norm_fused, out_two_step)
 
     def fused_norm_mm_ref(a, g, b1, b2):
-      h = pallas_rmsnorm.canonical_rmsnorm(a, g, epsilon=_EPS)
-      return fused_mm_ref(h, b1, b2)
+      return fused_mm_ref(_norm_vjp_reference(a, g), b1, b2)
 
     dx, dg, dw1, dw2 = _grads(
         lambda a, g, b1, b2: canonical_vjp.fused_norm_matmul(
