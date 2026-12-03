@@ -24,7 +24,7 @@ import dataclasses
 import enum
 import math
 import time
-from typing import Any, Dict, Protocol, TypeVar, runtime_checkable
+from typing import Any, Dict, Protocol, TypeAlias, TypeVar, runtime_checkable
 import uuid
 import numpy as np
 from tunix.common import configs as common_configs
@@ -331,9 +331,9 @@ class FaultToleranceConfig:
       `min_active_rollout_ratio` and to any Relay staging-slot floor installed
       via `DistributedRLEngine.configure_staging_liveness` (during a staging
       shortfall, surviving rollout workers may block in
-      `RolloutStagingBuffer.reserve()` until capacity recovers or grace
-      elapses; when `enabled=False`, staging-slot shortfalls fail fast). Both
-      timers start immediately on worker eviction and are checked at
+      `RolloutStagingBuffer.reserve()` until capacity recovers or grace elapses;
+      when `enabled=False`, staging-slot shortfalls fail fast). Both timers
+      start immediately on worker eviction and are checked at
       `DistributedRLEngine` construction, after each `poll_rollouts()`, and
       after `sync_weights()` promotion, so `RolloutCapacityError` surfaces on
       the first poll or weight-sync boundary once `min_active_rollout_grace_s`
@@ -501,6 +501,24 @@ class RolloutResponse(Response):
 
 
 ##### Weight Sync DTOs #####
+
+
+@dataclasses.dataclass(frozen=True)
+class WeightSyncParamSpec:
+  """Framework-neutral shape and dtype leaf descriptor for weight-sync target state.
+
+  Attributes:
+    shape: Dimension sizes of the rollout parameter tensor.
+    dtype: Canonical dtype name (for example `"bfloat16"` or `"float32"`).
+  """
+
+  shape: tuple[int, ...]
+  dtype: str
+
+
+WeightSyncTargetState: TypeAlias = Mapping[
+    Any, "WeightSyncParamSpec | WeightSyncTargetState"
+]
 
 
 @dataclasses.dataclass(kw_only=True)

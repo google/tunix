@@ -21,9 +21,38 @@ from collections.abc import Mapping
 from typing import Any, Protocol, TYPE_CHECKING, runtime_checkable
 
 from flax import nnx
-import jax
+import jax.numpy as jnp
 from tunix.common import configs
+from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
+
+
+def _to_weight_sync_param_specs(
+    state: Any,
+) -> datatypes.WeightSyncTargetState:
+  """Converts an NNX/array mapping tree to WeightSyncParamSpec dicts."""
+  if not isinstance(state, Mapping):
+    raise TypeError(
+        "Expected transformer_state to be a Mapping, got"
+        f" {type(state).__name__}."
+    )
+
+  def _convert(node: Any) -> Any:
+    if isinstance(node, Mapping):
+      return {k: _convert(v) for k, v in node.items()}
+    raw = node.value if isinstance(node, nnx.Variable) else node
+    if hasattr(raw, "shape") and hasattr(raw, "dtype"):
+      return datatypes.WeightSyncParamSpec(
+          shape=tuple(int(d) for d in raw.shape),
+          dtype=jnp.dtype(raw.dtype).name,
+      )
+    raise TypeError(
+        "Expected Mapping, nnx.Variable, or array leaf in"
+        f" transformer_state, got {type(node).__name__}."
+    )
+
+  return _convert(state)
+
 
 if TYPE_CHECKING:
   from tunix.dist_rl.weight_sync import weight_sync  # pylint: disable=g-import-not-at-top
@@ -195,14 +224,9 @@ class DestinationWeightSyncMixin:
         **kwargs,
     )
 
-  def get_target_state(self) -> Any:
-    """Returns target state shape/dtype pytree for weight conversion."""
-    state = self.transformer_state
-    return jax.tree.map(
-        lambda x: nnx.Param(jax.ShapeDtypeStruct(shape=x.shape, dtype=x.dtype)),
-        state,
-        is_leaf=lambda x: isinstance(x, nnx.Variable),
-    )
+  def get_target_state(self) -> datatypes.WeightSyncTargetState:
+    """Returns a framework-neutral shape/dtype tree for weight conversion."""
+    return _to_weight_sync_param_specs(self.transformer_state)
 
   # TODO(tunix-dev): Make `pause`/`resume` abstract (or type the host sampler
   # with a Protocol) so a sampler that forgets to override them fails loudly

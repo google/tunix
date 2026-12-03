@@ -19,10 +19,12 @@ import unittest
 from unittest import mock
 
 from absl.testing import absltest
+import cloudpickle
 from flax import nnx
-import jax
 import jax.numpy as jnp
 from tunix.common import configs
+from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import rpc_utils
 from tunix.dist_rl.rollout import raiden_weight_sync_mixin
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
@@ -234,17 +236,68 @@ class RaidenDestinationWeightSyncMixinTest(unittest.IsolatedAsyncioTestCase):
     self.assertIsNone(await adapter.weight_sync(sync_request=sync_req))
     adapter.update_params.assert_called_once_with({"w": 2})
 
-  def test_get_target_state_maps_nnx_variables_to_shape_dtype_structs(self):
+  def test_get_target_state_maps_nnx_variables_to_weight_sync_param_specs(
+      self,
+  ):
+    adapter = _MockAdapter(enable_raiden=False)
+    adapter._transformer_state = nnx.State({
+        "w": nnx.Param(jnp.ones((2, 3), dtype=jnp.float32)),
+        "nested": {"b": nnx.Param(jnp.zeros((3,), dtype=jnp.bfloat16))},
+    })
+    target = adapter.get_target_state()
+    self.assertIs(type(target), dict)
+    self.assertIs(type(target["nested"]), dict)
+    self.assertEqual(
+        target["w"],
+        datatypes.WeightSyncParamSpec(shape=(2, 3), dtype="float32"),
+    )
+    self.assertEqual(
+        target["nested"]["b"],
+        datatypes.WeightSyncParamSpec(shape=(3,), dtype="bfloat16"),
+    )
+    rpc_utils.validate_wire_safe(target)
+    serialized = cloudpickle.dumps(target)
+    self.assertEqual(cloudpickle.loads(serialized), target)
+    self.assertNotIn(b"flax", serialized)
+    self.assertNotIn(b"jax", serialized)
+
+  def test_get_target_state_maps_flat_jax_array_dict_and_round_trips(self):
     adapter = _MockAdapter(enable_raiden=False)
     adapter._transformer_state = {
-        "w": nnx.Param(jnp.ones((2, 3), dtype=jnp.float32))
+        "vllm_model.model.embed_tokens.weight": jnp.ones(
+            (4, 3), dtype=jnp.bfloat16
+        ),
+        "vllm_model.lm_head.weight": jnp.zeros((4, 3), dtype=jnp.float32),
     }
     target = adapter.get_target_state()
-    self.assertIsInstance(target["w"], nnx.Param)
+    self.assertIs(type(target), dict)
     self.assertEqual(
-        target["w"].value,
-        jax.ShapeDtypeStruct(shape=(2, 3), dtype=jnp.float32),
+        target,
+        {
+            "vllm_model.model.embed_tokens.weight": (
+                datatypes.WeightSyncParamSpec(shape=(4, 3), dtype="bfloat16")
+            ),
+            "vllm_model.lm_head.weight": datatypes.WeightSyncParamSpec(
+                shape=(4, 3), dtype="float32"
+            ),
+        },
     )
+    rpc_utils.validate_wire_safe(target)
+    serialized = cloudpickle.dumps(target)
+    self.assertEqual(cloudpickle.loads(serialized), target)
+    self.assertNotIn(b"flax", serialized)
+    self.assertNotIn(b"jax", serialized)
+
+  def test_get_target_state_rejects_unsupported_containers_and_leaves(self):
+    adapter = _MockAdapter(enable_raiden=False)
+    for invalid_state in (
+        [jnp.ones((2,))],
+        {"w": [jnp.ones((2,))]},
+        {"w": 123},
+    ):
+      adapter._transformer_state = invalid_state
+      with self.assertRaises(TypeError):
+        adapter.get_target_state()
 
   def test_default_stubs_raise_not_implemented_error(self):
     adapter = _BareAdapter()

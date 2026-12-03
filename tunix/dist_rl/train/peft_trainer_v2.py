@@ -335,10 +335,12 @@ class GradientAccumulator(nnx.Module):
     gradients.
     """
     if self.persistent:
+
       def _zero_in_place(v):
         # `x * 0` rather than `jnp.zeros_like(x)`, to preserve the buffer's
         # sharding.
         v.set_value(v[...] * 0)
+
       jax.tree_util.tree_map(
           _zero_in_place,
           self.grads,
@@ -438,6 +440,35 @@ def _cast_state_to_target_dtypes(
       converted_leaves.append(src_leaf)
 
   return jax.tree_util.tree_unflatten(src_treedef, converted_leaves)
+
+
+def _to_nnx_target_state(
+    target_state: datatypes.WeightSyncTargetState | nnx.State | None,
+) -> nnx.State | None:
+  """Converts a `WeightSyncParamSpec` mapping tree into `nnx.State`."""
+  if target_state is None or isinstance(target_state, nnx.State):
+    return target_state
+  if not isinstance(target_state, Mapping):
+    raise TypeError(
+        "Expected target_state to be None, nnx.State, or a Mapping of"
+        f" WeightSyncParamSpec, got {type(target_state).__name__}."
+    )
+
+  def _convert(node: Any) -> Any:
+    if isinstance(node, datatypes.WeightSyncParamSpec):
+      return nnx.Param(
+          jax.ShapeDtypeStruct(
+              shape=node.shape, dtype=jnp.dtype(node.dtype)
+          )
+      )
+    if isinstance(node, Mapping):
+      return nnx.State({k: _convert(v) for k, v in node.items()})
+    raise TypeError(
+        "Expected WeightSyncParamSpec or Mapping inside target_state,"
+        f" got {type(node).__name__}."
+    )
+
+  return _convert(target_state)
 
 
 class PeftTrainer(abstract_trainer.AbstractTrainer):
@@ -606,7 +637,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     self.data_hooks = data_hooks
 
   def set_target_state(self, target_state: Any) -> None:
-    self._target_state = target_state
+    self._target_state = _to_nnx_target_state(target_state)
 
   def clear_jit_cache(self):
     """Clears the JIT cache of the train and eval step functions.
@@ -1252,9 +1283,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     return self._record_update(grad_norm)
 
   @override
-  def compile(
-      self, dummy_data: datatypes.TrainerPayload | None = None
-  ) -> None:
+  def compile(self, dummy_data: datatypes.TrainerPayload | None = None) -> None:
     """Pre-compiles jitted trainer step executables ahead of time."""
     if dummy_data is None:
       return
@@ -1300,7 +1329,8 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     mode is set to EVAL and buffered metrics are written on exit.
     """
     _, _, eval_step_fn = self.jit_fwd_bwd_update_and_eval_step(
-        skip_jit=skip_jit, cache_nnx_graph=cache_nnx_graph,
+        skip_jit=skip_jit,
+        cache_nnx_graph=cache_nnx_graph,
     )
     loss, aux = eval_step_fn(self._prepare_payload(payload))
     loss = jax.lax.stop_gradient(loss)

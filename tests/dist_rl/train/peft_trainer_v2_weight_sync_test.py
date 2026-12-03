@@ -22,7 +22,6 @@ from absl.testing import absltest
 from flax import nnx
 import jax
 import jax.numpy as jnp
-
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.train import peft_trainer_v2
 from tunix.dist_rl.weight_sync import fs_synchronizer
@@ -90,7 +89,9 @@ class WeightSyncStagingTest(absltest.TestCase):
 
   def test_prepare_stages_and_returns_metadata(self):
     fake = self._fake_trainer()
-    with mock.patch.object(raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer):
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
       md = peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
     worker = fake._weight_sync_worker
     self.assertEqual(md, [{"unit": "trainer"}])
@@ -190,7 +191,9 @@ class WeightSyncStagingTest(absltest.TestCase):
 
   def test_prepare_reuses_the_worker(self):
     fake = self._fake_trainer()
-    with mock.patch.object(raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer):
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
       peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
       first = fake._weight_sync_worker
       peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
@@ -198,7 +201,9 @@ class WeightSyncStagingTest(absltest.TestCase):
 
   def test_prepare_uses_ffi_under_proxy(self):
     fake = self._fake_trainer()
-    with mock.patch.object(raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer):
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
       with mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy,cpu"}):
         peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
     self.assertTrue(fake._weight_sync_worker.is_proxy)
@@ -333,6 +338,88 @@ class WeightSyncStagingTest(absltest.TestCase):
       ):
         with self.assertRaisesRegex(ValueError, "shape mismatch"):
           peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+
+  def test_set_target_state_converts_weight_sync_param_spec_dict(self):
+    fake = self._fake_trainer()
+    serialized = {
+        "w": datatypes.WeightSyncParamSpec(shape=(2, 2), dtype="bfloat16"),
+        "nested": {
+            "b": datatypes.WeightSyncParamSpec(shape=(2,), dtype="float32"),
+        },
+    }
+    peft_trainer_v2.PeftTrainer.set_target_state(fake, serialized)
+    self.assertIsInstance(fake._target_state, nnx.State)
+    self.assertIsInstance(fake._target_state["w"], nnx.Param)
+    self.assertEqual(
+        fake._target_state["w"].value,
+        jax.ShapeDtypeStruct((2, 2), jnp.bfloat16),
+    )
+    self.assertIsInstance(fake._target_state["nested"], nnx.State)
+    self.assertEqual(
+        fake._target_state["nested"]["b"].value,
+        jax.ShapeDtypeStruct((2,), jnp.float32),
+    )
+
+    peft_trainer_v2.PeftTrainer.set_target_state(fake, {})
+    self.assertIsInstance(fake._target_state, nnx.State)
+    self.assertEmpty(fake._target_state)
+
+    # Round-trip through prepare_weight_sync casts model weights to bfloat16.
+    peft_trainer_v2.PeftTrainer.set_target_state(
+        fake,
+        {"w": datatypes.WeightSyncParamSpec(shape=(2, 2), dtype="bfloat16")},
+    )
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+    self.assertEqual(
+        fake._weight_sync_worker.bound_state["w"].value.dtype, jnp.bfloat16
+    )
+
+  def test_set_target_state_mapped_prepare_weight_sync_round_trip(self):
+    fake = self._fake_trainer()
+    fake.config = types.SimpleNamespace(
+        mapping_config=mappings_lib.MappingConfig(
+            to_hf_mappings={"w": ("vllm_model.w", (None, None))}
+        )
+    )
+    peft_trainer_v2.PeftTrainer.set_target_state(
+        fake,
+        {
+            "vllm_model.w": datatypes.WeightSyncParamSpec(
+                shape=(2, 2), dtype="bfloat16"
+            )
+        },
+    )
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+    bound_leaf = fake._weight_sync_worker.bound_state["vllm_model.w"].value
+    self.assertEqual(bound_leaf.shape, (2, 2))
+    self.assertEqual(bound_leaf.dtype, jnp.bfloat16)
+
+  def test_set_target_state_accepts_none_and_nnx_state_and_rejects_invalid_inputs(
+      self,
+  ):
+    fake = self._fake_trainer()
+    peft_trainer_v2.PeftTrainer.set_target_state(fake, None)
+    self.assertIsNone(fake._target_state)
+
+    direct_state = nnx.State(
+        {"w": nnx.Param(jax.ShapeDtypeStruct((2, 2), jnp.bfloat16))}
+    )
+    peft_trainer_v2.PeftTrainer.set_target_state(fake, direct_state)
+    self.assertIs(fake._target_state, direct_state)
+
+    for bad_target in (
+        [1, 2],
+        {"w": 1},
+        {"w": [datatypes.WeightSyncParamSpec((2, 2), "float32")]},
+    ):
+      with self.assertRaises(TypeError):
+        peft_trainer_v2.PeftTrainer.set_target_state(fake, bad_target)
 
 
 if __name__ == "__main__":
