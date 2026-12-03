@@ -42,8 +42,9 @@ from tunix.generate import base_sampler
 from tunix.generate import sampler as sampler_lib
 from tunix.models.qwen3p5 import model as qwen3p5_model
 
-PROMPT_BUCKETS = (2048, 8192, 16384, 30720)
-GEN_BUCKETS = (32, 256, 1024, 2048, 4096, 12288)
+PROMPT_BUCKETS = (4096, 16384)
+GEN_BUCKETS = (2048, 12288)
+_GLOBAL_COMPILE_LOCK = threading.Lock()
 
 
 def _delete_unshared_leaves(tree: Any, keep_ids: set[int]) -> None:
@@ -265,6 +266,7 @@ class BatchingFp32DirectorSampler:
       mdl = nnx.merge(gdef, sharded_st)
       self._sampler = MeshBoundBatchedSampler(mdl, hf_tok, cache_cfg, self.mesh)
     self._exec_lock = threading.Lock()
+    self._compiled_keys: set[tuple[Any, ...]] = set()
     self._queue: queue.Queue[_PendingRequest | None] = queue.Queue()
     self._stopped = False
     self._worker = threading.Thread(
@@ -328,7 +330,7 @@ class BatchingFp32DirectorSampler:
       gc.collect()
 
   def _choose_bucket(self, prompt_len: int, req_max: int) -> tuple[int, int]:
-    max_p = max(1, self.cache_size - 512)
+    max_p = min(PROMPT_BUCKETS[-1], max(1, self.cache_size - 512))
     for b in PROMPT_BUCKETS:
       if prompt_len <= b and b < self.cache_size - 1:
         max_p = b
@@ -416,14 +418,44 @@ class BatchingFp32DirectorSampler:
         "echo": False,
         "pad_output": False,
     }
+    compile_key = (
+        first.max_p,
+        first.actual_gen,
+        greedy,
+        0.0 if greedy else float(first.temperature),
+        None if greedy else float(first.top_p),
+        None if greedy else first.top_k,
+    )
+    need_compile = compile_key not in self._compiled_keys
     try:
-      with self._exec_lock:
-        with self.mesh:
-          out = self._sampler(
-              input_strings=None,
-              prompt_token_ids=padded_prompts,
-              **call_kwargs,
+      if need_compile:
+        with _GLOBAL_COMPILE_LOCK:
+          t_c = time.monotonic()
+          print(
+              f"[{self.name}] compiling XLA bucket {compile_key}...",
+              flush=True,
           )
+          with self._exec_lock:
+            with self.mesh:
+              out = self._sampler(
+                  input_strings=None,
+                  prompt_token_ids=padded_prompts,
+                  **call_kwargs,
+              )
+          self._compiled_keys.add(compile_key)
+          print(
+              f"[{self.name}] compiled XLA bucket {compile_key} in "
+              f"{time.monotonic() - t_c:.1f}s (total={len(self._compiled_keys)})",
+              flush=True,
+          )
+      else:
+        with self._exec_lock:
+          with self.mesh:
+            out = self._sampler(
+                input_strings=None,
+                prompt_token_ids=padded_prompts,
+                **call_kwargs,
+            )
       for i, req in enumerate(batch):
         raw_lps = out.logprobs[i] if out.logprobs is not None else None
         self._deliver_batch_item(req, out.text[i], out.tokens[i], raw_lps, first.actual_gen)
