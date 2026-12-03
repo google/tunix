@@ -108,6 +108,7 @@
           "rollout_vanilla_v2_max_num_batched_tokens": 2048,
           "rollout_vanilla_v2_max_num_seqs": 32,
           "rollout_vanilla_v2_num_scheduler_steps": 1,
+          "rollout_vanilla_v2_num_top_logprobs": 0,
           "rollout_vanilla_v2_server_mode": false,
           "rollout_vanilla_v2_server_mode_submission_threshold": 0,
           "rollout_vanilla_v2_server_mode_submission_timeout_s": 0.0,

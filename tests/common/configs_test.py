@@ -251,6 +251,15 @@ class ConfigsTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, msg):
         mk(**kw, train_trajectory_micro_batch_size=5)
 
+  def test_rollout_config_vanilla_v2_num_top_logprobs_validation(self):
+    self.assertEqual(
+        configs.RolloutConfig().rollout_vanilla_v2_num_top_logprobs, 0
+    )
+    with self.assertRaisesRegex(
+        ValueError, "rollout_vanilla_v2_num_top_logprobs must be >= -1"
+    ):
+      configs.RolloutConfig(rollout_vanilla_v2_num_top_logprobs=-2)
+
   def test_rl_profile_config_defaults_and_validation(self):
     cfg = configs.RLProfileConfig()
     self.assertEqual(cfg.start_invocation, 2)

@@ -585,6 +585,56 @@ class ConfigAndSamplingParamsTest(parameterized.TestCase):
           rollout_config,
       )
 
+  @parameterized.named_parameters(
+      ("some", True, 7, 7),
+      ("vocab_size", True, 16, 16),
+      ("every_token", True, -1, 16),
+      ("none", True, 0, 0),
+      ("none_without_return_logprobs", False, 0, 0),
+  )
+  def test_to_model_runner_config_resolves_num_top_logprobs(
+      self, return_logprobs, num_top_logprobs, expected
+  ):
+    rollout_config = common_configs.RolloutConfig(
+        return_logprobs=return_logprobs,
+        rollout_vanilla_v2_num_top_logprobs=num_top_logprobs,
+    )
+
+    config = utils.to_model_runner_config(
+        rollout_config,
+        jax.sharding.Mesh(np.array(jax.devices()[:1]), ("x",)),
+        16,
+    )
+
+    self.assertEqual(config.num_top_logprobs, expected)
+
+  @parameterized.named_parameters(("some", 7), ("every_token", -1))
+  def test_to_model_runner_config_top_logprobs_without_return_logprobs_raises(
+      self, num_top_logprobs
+  ):
+    rollout_config = common_configs.RolloutConfig(
+        rollout_vanilla_v2_num_top_logprobs=num_top_logprobs
+    )
+
+    with self.assertRaisesRegex(ValueError, "requires return_logprobs"):
+      utils.to_model_runner_config(
+          rollout_config,
+          jax.sharding.Mesh(np.array(jax.devices()[:1]), ("x",)),
+          16,
+      )
+
+  def test_to_model_runner_config_top_logprobs_above_vocab_size_raises(self):
+    rollout_config = common_configs.RolloutConfig(
+        return_logprobs=True, rollout_vanilla_v2_num_top_logprobs=17
+    )
+
+    with self.assertRaisesRegex(ValueError, "vocabulary size"):
+      utils.to_model_runner_config(
+          rollout_config,
+          jax.sharding.Mesh(np.array(jax.devices()[:1]), ("x",)),
+          16,
+      )
+
 
 class DPRanksTest(parameterized.TestCase):
 
