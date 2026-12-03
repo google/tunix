@@ -33,6 +33,7 @@ import jax.numpy as jnp
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 import numpy as np
+from examples.swarm_r2orch import paper_fp32_director
 
 EMBED_DIM = 768
 SHORTLIST_K = 50
@@ -216,11 +217,12 @@ class TpuWiki18Retriever:
     t0 = time.monotonic()
     q_bucket = self.encode_queries(texts)
     t_enc = time.monotonic()
-    shortlist_vals_jax, shortlist_jax = self._search_fn(
-        jnp.asarray(q_bucket), self.matrix_bf16, self.row_ids
-    )
-    shortlist_vals = np.asarray(jax.device_get(shortlist_vals_jax))[: len(texts)]
-    shortlist_ids = np.asarray(jax.device_get(shortlist_jax))[: len(texts)]
+    with paper_fp32_director.GLOBAL_JAX_LOCK:
+      shortlist_vals_jax, shortlist_jax = self._search_fn(
+          jnp.asarray(q_bucket), self.matrix_bf16, self.row_ids
+      )
+      shortlist_vals = np.asarray(jax.device_get(shortlist_vals_jax))[: len(texts)]
+      shortlist_ids = np.asarray(jax.device_get(shortlist_jax))[: len(texts)]
     t_ip = time.monotonic()
     results = self._rescore_and_fetch(
         q_bucket[: len(texts)],

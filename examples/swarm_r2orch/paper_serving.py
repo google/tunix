@@ -31,6 +31,7 @@ import uuid
 
 import jax
 import numpy as np
+from examples.swarm_r2orch import paper_fp32_director
 from tunix.dist_rl.swarm import trace as swarm_trace
 from tunix.generate import mappings as mappings_lib
 from tunix.models.qwen3p5 import mapping_vllm_jax
@@ -382,9 +383,10 @@ class R2OrchTpuGatewayState:
         if "proposer" in model_name
         else ("solver" if "director" in model_name else None)
     )
-    logits = self.hub.predict_last_logits(
-        prompt_ids, role=role, served_name=model_name
-    )
+    with paper_fp32_director.GLOBAL_JAX_LOCK:
+      logits = self.hub.predict_last_logits(
+          prompt_ids, role=role, served_name=model_name
+      )
     shifted = logits.astype(np.float64) - float(np.max(logits))
     full_lp = shifted - math.log(float(np.sum(np.exp(shifted))))
     temp = float(body.get("temperature", 1.0))

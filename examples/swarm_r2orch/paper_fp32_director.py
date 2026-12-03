@@ -24,7 +24,6 @@ with ONE `tunix.generate.sampler.Sampler` sharded on `(fsdp=dp, tp=4)` using
 from __future__ import annotations
 
 import concurrent.futures
-import contextlib
 import dataclasses
 import gc
 import queue
@@ -45,7 +44,7 @@ from tunix.models.qwen3p5 import model as qwen3p5_model
 
 PROMPT_BUCKETS = (4096, 16384)
 GEN_BUCKETS = (2048, 12288)
-_GLOBAL_COMPILE_LOCK = threading.Lock()
+GLOBAL_JAX_LOCK = threading.RLock()
 
 
 def _delete_unshared_leaves(tree: Any, keep_ids: set[int]) -> None:
@@ -266,7 +265,7 @@ class BatchingFp32DirectorSampler:
       )
       mdl = nnx.merge(gdef, sharded_st)
       self._sampler = MeshBoundBatchedSampler(mdl, hf_tok, cache_cfg, self.mesh)
-    self._exec_lock = threading.Lock()
+    self._exec_lock = GLOBAL_JAX_LOCK
     self._compiled_keys: set[tuple[Any, ...]] = set()
     self._queue: queue.Queue[_PendingRequest | None] = queue.Queue()
     self._stopped = False
@@ -427,16 +426,14 @@ class BatchingFp32DirectorSampler:
         call_kwargs["top_k"],
     )
     need_compile = compile_key not in self._compiled_keys
-    compile_ctx = _GLOBAL_COMPILE_LOCK if need_compile else contextlib.nullcontext()
     try:
-      with compile_ctx:
+      with self._exec_lock, self.mesh:
         t_c = time.monotonic()
-        with self._exec_lock, self.mesh:
-          out = self._sampler(
-              input_strings=None,
-              prompt_token_ids=padded_prompts,
-              **call_kwargs,
-          )
+        out = self._sampler(
+            input_strings=None,
+            prompt_token_ids=padded_prompts,
+            **call_kwargs,
+        )
         if need_compile:
           self._compiled_keys.add(compile_key)
           print(
