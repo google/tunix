@@ -16,11 +16,11 @@
 
 # pylint: disable=g-importing-member
 
-from tunix.diffusion.interfaces import compute_diffusion_logits
-from tunix.diffusion.interfaces import DiffusionBatchAdapter
-from tunix.diffusion.interfaces import DiffusionLogitsFn
-from tunix.diffusion.types import DiffusionTokenBatch
-from tunix.diffusion.types import validate_diffusion_logits
+from tunix.experimental.diffusion.interfaces import compute_diffusion_logits
+from tunix.experimental.diffusion.interfaces import DiffusionBatchAdapter
+from tunix.experimental.diffusion.interfaces import DiffusionLogitsFn
+from tunix.experimental.diffusion.types import DiffusionTokenBatch
+from tunix.experimental.diffusion.types import validate_diffusion_logits
 
 __all__ = [
     "DiffusionBatchAdapter",

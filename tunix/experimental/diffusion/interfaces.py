@@ -17,7 +17,7 @@
 from typing import Protocol, TypeVar
 
 from flax import nnx
-from tunix.diffusion import types
+from tunix.experimental.diffusion import types
 
 RawBatchT_contra = TypeVar("RawBatchT_contra", contravariant=True)
 

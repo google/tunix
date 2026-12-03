@@ -20,7 +20,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from tunix.diffusion import types as diffusion_types
+from tunix.experimental.diffusion import types as diffusion_types
 from tunix.sft import diffusion
 from tunix.sft import peft_trainer
 from tunix.sft import utils as sft_utils
