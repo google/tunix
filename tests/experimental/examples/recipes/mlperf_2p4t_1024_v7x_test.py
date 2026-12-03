@@ -129,6 +129,8 @@ class Mlperf2p4tRecipeTest(launcher_testing.LauncherTestCase):
     grpo = cfg["agentic_grpo_config"]
     self.assertEqual(grpo["max_concurrency"], 256)
     self.assertEqual(grpo["episode_timeout"], 3600)
+    self.assertEqual(grpo["sampler_is"], "token")
+    self.assertAlmostEqual(grpo["sampler_is_threshold"], 2.0)
     self.assertEqual(grpo["sampler_rs"], "geometric")
     self.assertAlmostEqual(grpo["sampler_rs_min"], 0.97)
     self.assertAlmostEqual(grpo["sampler_rs_max"], 1.03)

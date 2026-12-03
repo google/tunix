@@ -325,7 +325,7 @@ agentic_grpo_config:
   kl_loss_mode: "kl"
   advantage_estimator: "grpo-loo"
   sampler_is: "token"
-  sampler_is_threshold: null
+  sampler_is_threshold: 2.0
   # Geometric rejection-sampling band tuned for BF16/FP8 cross-framework
   # trainer/rollout parity (`seq_geo_ratio_mean` ~0.992-1.000).
   sampler_rs: "geometric"

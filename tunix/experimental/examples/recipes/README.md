@@ -85,7 +85,8 @@ CPU-only orchestrator** (**1,028 physical chips total**):
 - **Training Defaults**: `batch_size=8`, `num_generations=16`,
   `off_policy_steps=1`, `max_version_span=2`, `max_concurrency=256` (`2`
   req/DP), `max_steps=30`, `episode_timeout=3600`,
-  `chat_parser_config.reasoning_effort="low"`, `sampler_rs=[0.97, 1.03]`.
+  `chat_parser_config.reasoning_effort="low"`, `sampler_is_threshold=2.0`,
+  `sampler_rs=[0.97, 1.03]`.
 - **Weight Sync**: Raiden cross-framework Pathways FFI (JAX) → TorchTPU FP8 MoE.
 
 ```bash
