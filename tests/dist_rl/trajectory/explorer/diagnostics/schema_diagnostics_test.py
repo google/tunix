@@ -402,6 +402,9 @@ class DefaultHooksTest(absltest.TestCase):
         self.diagnostics.format_summary_totals({}, num_trajectories=2)
     )
 
+  def test_group_key_is_none(self) -> None:
+    self.assertIsNone(self.diagnostics.group_key(_metadata(verdict="pass")))
+
 
 if __name__ == "__main__":
   absltest.main()
