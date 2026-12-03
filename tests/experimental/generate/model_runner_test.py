@@ -27,6 +27,7 @@ from tunix.experimental.generate import configs
 from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import request as request_lib
 from tunix.models import paged_attention
+from tunix.rl import common as rl_common
 from tunix.rl import reshard
 from tunix.tests import test_common as tc
 
@@ -288,6 +289,31 @@ class SampleTest(absltest.TestCase):
     )
 
     self.assertIsNone(logp)
+
+  def test_zero_tim_logprobs_match_the_trainer(self):
+    # Zero-TIM: every sampling path scores the sampled tokens as the trainer
+    # does. Covers top-k (8), unconstrained (16) and hierarchical (4096).
+    for max_top_k, vocab_size in ((8, 16), (-1, 16), (-1, 4096)):
+      metadata = _metadata(
+          _params(temperature=0.0),
+          _params(temperature=0.7),
+          max_top_k=max_top_k,
+      )
+      logits = jax.random.normal(
+          jax.random.PRNGKey(1), (2, vocab_size), dtype=jnp.bfloat16
+      )
+      tokens, logp = model_runner_lib.sample(
+          logits,
+          jax.random.PRNGKey(0),
+          metadata,
+          max_top_k=max_top_k,
+          return_logprobs=True,
+          is_zero_tim=True,
+      )
+      scaled = logits.astype(jnp.float32) / jnp.array([[1.0], [0.7]])
+      np.testing.assert_array_equal(
+          logp, rl_common.selective_log_softmax(scaled, tokens)
+      )
 
   def test_unconstrained_skips_top_k_and_handles_all_neg_inf(self):
     metadata = _metadata(_params(temperature=0.0), _params(), max_top_k=-1)

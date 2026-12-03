@@ -27,6 +27,7 @@ import numpy as np
 from tunix.common import datatypes
 from tunix.rl import packing
 from tunix.sft import utils
+from tunix.experimental.zero_tim_hijax import intercept
 
 ArrayLike: TypeAlias = datatypes.ArrayLike
 make_causal_attn_mask = utils.make_causal_attn_mask
@@ -565,8 +566,11 @@ def _format_logp_outputs(
         "return_entropy",
         "temperature",
         "chunk_size",
+        "is_zero_tim",
     ),
 )
+# Zero-TIM: computes the logprobs in the order the sampler's step does.
+@intercept.canonicalize_fn
 def compute_per_token_logps(
     graphdef,
     state,
@@ -584,6 +588,7 @@ def compute_per_token_logps(
     routed_experts: jax.Array | None = None,
     token_mask: jax.Array | None = None,
     topk_token_ids: jax.Array | None = None,
+    is_zero_tim: bool = False,
 ) -> (
     jax.Array
     | tuple[jax.Array, jax.Array]
@@ -621,6 +626,7 @@ def compute_per_token_logps(
     token_mask: Optional explicit valid positions for prompt plus completion.
     topk_token_ids: Optional `[B, L, K]` token ids (e.g. the rollout sampler's
       top-k) whose log probs are also returned. Not supported with packing.
+    is_zero_tim: Whether to canonicalize order-sensitive ops for Zero-TIM.
 
   Returns:
     per_token_logps: jax.Array token-level logarithmic values.
@@ -646,6 +652,23 @@ def compute_per_token_logps(
       segment_positions,
       token_mask,
   )
+
+  # Zero-TIM: roll each left-padded row so its first real token is at index 0,
+  # as in the sampler's paged KV cache. Splash attention's online-softmax
+  # update boundaries then fall on the same tokens as the sampler's RPA.
+  start_idx = None
+  if is_zero_tim and segment_ids is None and input_seg_ids is not None:
+    start_idx = jnp.argmax(input_seg_ids, axis=-1)
+    roll_left_1d = jax.vmap(lambda x, s: jnp.roll(x, -s, axis=0))
+    roll_left_2d = jax.vmap(
+        lambda m, s: jnp.roll(jnp.roll(m, -s, axis=0), -s, axis=1)
+    )
+    input_tokens = roll_left_1d(input_tokens, start_idx)
+    calculated_positions = roll_left_1d(calculated_positions, start_idx)
+    attn_mask = roll_left_2d(attn_mask, start_idx)
+    input_seg_ids = roll_left_1d(input_seg_ids, start_idx)
+    if routed_experts is not None:
+      routed_experts = roll_left_1d(routed_experts, start_idx)
 
   model_kwargs = {
       "positions": calculated_positions,
@@ -695,6 +718,10 @@ def compute_per_token_logps(
 
   outputs, _ = model(input_tokens, **model_kwargs)
 
+  if start_idx is not None:
+    roll_right = jax.vmap(lambda x, s: jnp.roll(x, s, axis=0))
+    input_tokens = roll_right(input_tokens, start_idx)
+
   if segment_ids is not None:
     # Packed Mode: Evaluate the full sequence (mixed prompts + completions).
     # Since predicting token[i] requires logit[i-1], we skip the first token.
@@ -708,8 +735,20 @@ def compute_per_token_logps(
   )
   has_topk = topk_token_ids is not None
 
+  # Rows `-logits_to_keep - 1 : -1` of `outputs`, in the unrolled order. With
+  # rolled rows, original row `p` is rolled row `p - start_idx`; gather just
+  # those, rather than rolling all of `outputs` back, which materializes copies
+  # of it (logits, at full vocab width, when unchunked).
+  seq_len = outputs.shape[1]
+  if start_idx is None:
+    outputs = outputs[:, -logits_to_keep - 1 : -1, :]
+  else:
+    rows = jnp.arange(seq_len - logits_to_keep - 1, seq_len - 1)
+    rows = (rows[None, :] - start_idx[:, None]) % seq_len
+    outputs = jnp.take_along_axis(outputs, rows[..., None], axis=1)
+
   if chunk_size > 0:
-    hidden_state = outputs[:, -logits_to_keep - 1 : -1, :]
+    hidden_state = outputs
     out = compute_chunked_logps(
         model,
         hidden_state,
@@ -729,7 +768,7 @@ def compute_per_token_logps(
         per_token_logps, entropy, has_topk, stop_gradient
     )
 
-  logits = outputs[:, -logits_to_keep - 1 : -1, :]
+  logits = outputs
   if temperature != 0.0 and temperature != 1.0:
     logits /= temperature
 

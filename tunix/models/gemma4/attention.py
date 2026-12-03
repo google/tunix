@@ -680,12 +680,13 @@ class Attention(nnx.Module):
     splash_config = tokamax_splash.SplashConfig(
         block_q=bs,
         block_kv=bs,
-        block_kv_compute=bs,
+        block_kv_compute=min(bs, paged_attention.online_update_width()),
         block_q_dkv=bs,
         block_kv_dkv=bs,
         block_kv_dkv_compute=bs,
         # Enabling use_base2 can improve performance but reduce numeric precision.
         use_base2_exp=False,
+        fuse_reciprocal=True,
     )
     splash_attn_kernel = tokamax_splash.make_splash_mha(
         tokamax_mask,

@@ -38,8 +38,10 @@ from tunix.experimental.generate import configs
 from tunix.experimental.generate import request as request_lib
 from tunix.experimental.generate import utils
 from tunix.models import paged_attention
+from tunix.rl import common as rl_common
 from tunix.rl import reshard
 from tunix.rl import utils as rl_utils
+from tunix.experimental.zero_tim_hijax import intercept
 
 
 _HIERARCHICAL_BLOCK_SIZE = 256
@@ -261,6 +263,26 @@ def _top_k(
   return top_vals, top_token_ids
 
 
+def _target_logprobs(
+    logits: jax.Array, temperature: jax.Array, next_tokens: jax.Array
+) -> jax.Array:
+  """The sampled tokens' logprobs, scored as the trainer scores them (Zero-TIM).
+
+  The trainer runs the same `rl.common.selective_log_softmax` over the same
+  temperature-scaled logits, so sampled and trained logprobs are bitwise equal.
+
+  Args:
+    logits: The `[num_rows, vocab_size]` next-token logits.
+    temperature: The `[num_rows]` temperatures (1 for greedy rows).
+    next_tokens: The `[num_rows]` sampled tokens.
+
+  Returns:
+    The `[num_rows]` logprobs.
+  """
+  scaled = logits.astype(jnp.float32) / temperature[:, None]
+  return rl_common.selective_log_softmax(scaled, next_tokens)
+
+
 def sample(
     logits: jax.Array,
     key: jax.Array,
@@ -268,6 +290,7 @@ def sample(
     max_top_k: int,
     return_logprobs: bool = False,
     tp_size: int = 1,
+    is_zero_tim: bool = False,
 ) -> tuple[jax.Array, jax.Array | None]:
   """Samples one token per row, under each row's own sampling settings.
 
@@ -286,6 +309,8 @@ def sample(
     tp_size: Size of the `'tp'` mesh axis, used to align the vocabulary blocks
       of two-stage `top_k` and of unconstrained block sampling with
       tensor-parallel vocabulary sharding.
+    is_zero_tim: If True, scores the sampled tokens with `_target_logprobs` so
+      sampler and trainer logprobs agree bitwise.
 
   Returns:
     A tuple of
@@ -303,14 +328,17 @@ def sample(
   )
   vocab_size = logits.shape[-1]
   if metadata.unconstrained:
-    return _sample_hierarchical_256(
+    next_tokens, logp = _sample_hierarchical_256(
         logits,
         key,
         is_greedy,
         temperature,
-        return_logprobs=return_logprobs,
+        return_logprobs=return_logprobs and not is_zero_tim,
         tp_size=tp_size,
     )
+    if return_logprobs and is_zero_tim:
+      logp = _target_logprobs(logits, temperature, next_tokens)
+    return next_tokens, logp
 
   k = vocab_size if max_top_k <= 0 else min(max_top_k, vocab_size)
   candidate_logits, candidate_tokens = _top_k(logits, k, tp_size)
@@ -340,6 +368,8 @@ def sample(
 
   if not return_logprobs:
     return next_tokens, None
+  if is_zero_tim:
+    return next_tokens, _target_logprobs(logits, temperature, next_tokens)
 
   # Upscale logits before computing logprobs to preserve precision.
   scaled_full_logits = logits.astype(jnp.float32) / temperature[:, None]
@@ -407,6 +437,9 @@ class ModelRunner:
 
     self._config = config
     self._rng = self._to_device(jax.random.PRNGKey(config.seed))
+    self._model_step_fn = intercept.canonicalize_fn(
+        self._model_step_fn, is_zero_tim=config.is_zero_tim
+    )
 
     self._compiled_model_step_fn = jax.jit(
         self._model_step_fn,
@@ -688,6 +721,7 @@ class ModelRunner:
         max_top_k=config.max_top_k,
         return_logprobs=config.return_logprobs,
         tp_size=tp_size,
+        is_zero_tim=config.is_zero_tim,
     )
 
     res_logits = logits if config.return_logits else None
