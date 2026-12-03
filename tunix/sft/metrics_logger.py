@@ -45,7 +45,9 @@ class MetricsLoggerOptions:
   # Keyword arguments for backend initialization. The key is the backend name
   # (e.g., 'wandb', 'clu', 'tensorboard' or 'custom_backend' which uses custom
   # LoggingBackend factories) and the value is a dictionary of
-  # keyword arguments to be passed to the backend's constructor.
+  # keyword arguments to be passed to the backend's constructor. Setting a
+  # built-in backend entry ('wandb', 'tensorboard', or 'clu') to None disables
+  # that backend.
   # External packages can also register plugins under the
   # 'tunix.metrics_backends' entry-point group; opt in via
   # backend_kwargs['<plugin_name>'] = {...} (or disable an inherited entry
@@ -66,6 +68,11 @@ class MetricsLoggerOptions:
   backend_kwargs: dict[str, dict[str, Any] | list[BackendFactory] | None] = (
       dataclasses.field(default_factory=dict)
   )
+  # Optional run configuration / hyperparameters recorded by backends that
+  # support run metadata (forwarded as `config` to `WandbBackend` unless
+  # overridden in `backend_kwargs['wandb']['config']`, and readable by external
+  # plugins even when `backend_kwargs['wandb']` is None).
+  run_config: Mapping[str, object] | None = None
 
   def create_backends(self) -> list[LoggingBackend]:
     """Factory method to create a fresh set of live backends."""
@@ -73,45 +80,18 @@ class MetricsLoggerOptions:
     if jax.process_index() != 0:
       return []
 
-    kwargs_dict = self.backend_kwargs or {}
+    kwargs_dict = validate_backend_kwargs(self.backend_kwargs)
 
     # Case 1: Override. Use user-provided factories.
     if "custom_backend" in kwargs_dict and kwargs_dict["custom_backend"]:
-      return [factory() for factory in kwargs_dict["custom_backend"]]  # pyrefly: ignore[not-callable]
+      return [factory() for factory in kwargs_dict["custom_backend"]]
 
-    _validate_plugin_backend_kwargs(kwargs_dict)
+    run_config = _validate_run_config(self.run_config)
 
     # Case 2: Defaults.
     active_backends: list[LoggingBackend] = []
     try:
-      if env_utils.is_internal_env():
-        if CluBackend is None:
-          raise ImportError(
-              "Internal environment detected, but CluBackend not available."
-          )
-        clu_kwargs = kwargs_dict.get("clu", {})
-        active_backends.append(CluBackend(log_dir=self.log_dir, **clu_kwargs))
-      else:
-        tb_kwargs = kwargs_dict.get("tensorboard", {})
-        active_backends.append(
-            TensorboardBackend(
-                log_dir=self.log_dir,
-                flush_every_n_steps=self.flush_every_n_steps,
-                **tb_kwargs,  # pyrefly: ignore[bad-unpacking]
-            )
-        )
-        try:
-          wandb_kwargs = kwargs_dict.get("wandb", {})
-          active_backends.append(
-              WandbBackend(
-                  project=self.project_name,
-                  name=self.run_name,
-                  **wandb_kwargs,  # pyrefly: ignore[bad-unpacking]
-              )
-          )
-        except (ImportError, Exception) as e:
-          logging.info("WandbBackend skipped: %s", e)
-
+      _create_builtin_backends(self, kwargs_dict, run_config, active_backends)
       _load_entry_point_backends(self, kwargs_dict, active_backends)
     except Exception:
       _close_backends(active_backends)
@@ -119,18 +99,88 @@ class MetricsLoggerOptions:
     return active_backends
 
 
-def _validate_plugin_backend_kwargs(kwargs_dict: Mapping[str, Any]) -> None:
-  """Validates that plugin entries in `backend_kwargs` are mappings or None."""
-  for name, val in kwargs_dict.items():
+def validate_backend_kwargs(
+    raw_backend_kwargs: object,
+    *,
+    key_prefix: str = "backend_kwargs",
+    null_label: str = "None",
+) -> dict[str, Any]:
+  """Normalizes and validates `backend_kwargs`, failing fast on bad types."""
+  if raw_backend_kwargs is None:
+    return {}
+  if not isinstance(raw_backend_kwargs, Mapping):
+    raise TypeError(
+        f"{key_prefix} must be a mapping or {null_label}, got"
+        f" {type(raw_backend_kwargs).__name__}."
+    )
+  backend_kwargs = dict(raw_backend_kwargs)
+  for name, val in backend_kwargs.items():
     if (
-        name not in BUILTIN_BACKEND_NAMES
+        name != "custom_backend"
         and val is not None
         and not isinstance(val, Mapping)
     ):
       raise TypeError(
-          f"backend_kwargs[{name!r}] must be a mapping or None, got"
+          f"{key_prefix}[{name!r}] must be a mapping or {null_label}, got"
           f" {type(val).__name__}."
       )
+  return backend_kwargs
+
+
+def _validate_run_config(
+    raw_run_config: object,
+) -> Mapping[str, object] | None:
+  """Validates `run_config`, failing fast on non-mapping values."""
+  if raw_run_config is not None and not isinstance(raw_run_config, Mapping):
+    raise TypeError(
+        "run_config must be a mapping or None, got"
+        f" {type(raw_run_config).__name__}."
+    )
+  return raw_run_config
+
+
+def _create_builtin_backends(
+    options: MetricsLoggerOptions,
+    kwargs_dict: Mapping[str, Any],
+    run_config: Mapping[str, object] | None,
+    active_backends: list[LoggingBackend],
+) -> None:
+  """Instantiates built-in metrics backends unless disabled with None."""
+  if env_utils.is_internal_env():
+    clu_kwargs = kwargs_dict.get("clu", {})
+    if clu_kwargs is None:
+      return
+    if CluBackend is None:
+      raise ImportError(
+          "Internal environment detected, but CluBackend not available."
+      )
+    active_backends.append(CluBackend(log_dir=options.log_dir, **clu_kwargs))
+    return
+
+  tb_kwargs = kwargs_dict.get("tensorboard", {})
+  if tb_kwargs is not None:
+    active_backends.append(
+        TensorboardBackend(
+            log_dir=options.log_dir,
+            flush_every_n_steps=options.flush_every_n_steps,
+            **tb_kwargs,
+        )
+    )
+  wandb_kwargs = kwargs_dict.get("wandb", {})
+  if wandb_kwargs is None:
+    return
+  if run_config is not None and "config" not in wandb_kwargs:
+    wandb_kwargs = {**wandb_kwargs, "config": run_config}
+  try:
+    active_backends.append(
+        WandbBackend(
+            project=options.project_name,
+            name=options.run_name,
+            **wandb_kwargs,
+        )
+    )
+  except (ImportError, Exception) as e:
+    logging.info("WandbBackend skipped: %s", e)
 
 
 def _close_backends(backends: list[LoggingBackend]) -> None:

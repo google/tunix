@@ -179,11 +179,11 @@ def build_metrics_logging_options(
     hp: Resolved distributed RL configuration.
 
   Returns:
-    The metrics logger options, with the resolved config injected into W&B
-    (preserving any other `backend_kwargs` entries); None when
-    `rl_training_config.metrics_logging_options` is null, so the program
-    creates no metrics backends and logs no trajectories unless
-    `dist_training_config.trajectory_log_dir` is set.
+    The metrics logger options, with the resolved config attached as
+    `run_config` (preserving all `backend_kwargs` entries, including `None`
+    disable signals); None when `rl_training_config.metrics_logging_options`
+    is null, so the program creates no metrics backends and logs no
+    trajectories unless `dist_training_config.trajectory_log_dir` is set.
   """
   options = hp.obtain_training_config_dict("rl_training_config")[
       "metrics_logging_options"
@@ -195,27 +195,16 @@ def build_metrics_logging_options(
         "rl_training_config.metrics_logging_options must be a mapping or"
         f" null, got {options!r}."
     )
-  raw_backend_kwargs: object = options.backend_kwargs
-  if raw_backend_kwargs is None:
-    raw_backend_kwargs = {}
-  elif not isinstance(raw_backend_kwargs, Mapping):
-    raise TypeError(
-        "rl_training_config.metrics_logging_options.backend_kwargs must be a"
-        f" mapping or null, got {type(raw_backend_kwargs).__name__}."
-    )
-  plain_cfg = resolve_config.plain_config(hp)
-  backend_kwargs = dict(raw_backend_kwargs)
-  if "wandb" in backend_kwargs:
-    existing_wandb = backend_kwargs["wandb"]
-    if not isinstance(existing_wandb, Mapping):
-      raise TypeError(
-          "rl_training_config.metrics_logging_options.backend_kwargs['wandb']"
-          f" must be a mapping, got {type(existing_wandb).__name__}."
-      )
-    backend_kwargs["wandb"] = {"config": plain_cfg, **existing_wandb}
-  else:
-    backend_kwargs["wandb"] = {"config": plain_cfg}
-  return dataclasses.replace(options, backend_kwargs=backend_kwargs)
+  backend_kwargs = metrics_logger_lib.validate_backend_kwargs(
+      options.backend_kwargs,
+      key_prefix="rl_training_config.metrics_logging_options.backend_kwargs",
+      null_label="null",
+  )
+  return dataclasses.replace(
+      options,
+      backend_kwargs=backend_kwargs,
+      run_config=resolve_config.plain_config(hp),
+  )
 
 
 def _trajectory_log_dir(hp: resolve_config.DistHyperParameters) -> str | None:

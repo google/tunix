@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 import contextlib
 import dataclasses
 import importlib
+import importlib.metadata
 import pickle
 import signal
 import sys
@@ -440,15 +441,17 @@ class BuildersTest(absltest.TestCase):
     assert isinstance(options, metrics_logger_lib.MetricsLoggerOptions)
     self.assertEqual(options.log_dir, "/tmp/metrics")
     self.assertEqual(options.project_name, "proj")
-    self.assertEqual(set(options.backend_kwargs.keys()), {"wandb"})
-    wandb_kwargs = options.backend_kwargs["wandb"]
-    assert isinstance(wandb_kwargs, dict)  # Narrows the type for pytype.
-    self.assertEqual(set(wandb_kwargs.keys()), {"config"})
-    logged = wandb_kwargs["config"]
+    self.assertEqual(options.backend_kwargs, {})
+    logged = options.run_config
+    assert isinstance(logged, dict)  # Narrows the type for pytype.
     self.assertEqual(logged["batch_size"], 8)
-    self.assertEqual(logged["rl_training_config"]["mini_batch_size"], 8)
+    rl_train = logged["rl_training_config"]
+    assert isinstance(rl_train, dict)
+    self.assertEqual(rl_train["mini_batch_size"], 8)
 
-  def test_metrics_logging_options_preserves_and_merges_backend_kwargs(self):
+  def test_metrics_logging_options_preserves_backend_kwargs_and_sets_run_config(
+      self,
+  ):
     hp = _config(
         "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
         "batch_size=8",
@@ -460,28 +463,87 @@ class BuildersTest(absltest.TestCase):
     options = orchestrator.build_metrics_logging_options(hp)
     assert isinstance(options, metrics_logger_lib.MetricsLoggerOptions)
 
-    wandb_kwargs = options.backend_kwargs["wandb"]
-    assert isinstance(wandb_kwargs, dict)
-    self.assertEqual(wandb_kwargs["entity"], "wandb-team")
-    self.assertEqual(wandb_kwargs["config"]["batch_size"], 8)
-
+    self.assertEqual(options.backend_kwargs["wandb"], {"entity": "wandb-team"})
     self.assertEqual(options.backend_kwargs["my_plugin"], {"entity": "team"})
     self.assertEqual(options.backend_kwargs["empty_plugin"], {})
     self.assertEqual(
         options.backend_kwargs["tensorboard"], {"flush_interval_s": 10.0}
     )
+    assert isinstance(options.run_config, dict)
+    self.assertEqual(options.run_config["batch_size"], 8)
 
-  def test_metrics_logging_options_preserves_none_disable_signal(self):
+  def test_metrics_logging_options_preserves_none_disable_signals(self):
     hp = _config(
         "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
-        "rl_training_config.metrics_logging_options.backend_kwargs.my_plugin=null",
+        "batch_size=8",
+        "rl_training_config.metrics_logging_options.backend_kwargs.wandb=null",
+        "rl_training_config.metrics_logging_options.backend_kwargs.tensorboard=null",
+        "rl_training_config.metrics_logging_options.backend_kwargs.clu=null",
+        "rl_training_config.metrics_logging_options.backend_kwargs.disabled_plugin=null",
+        "rl_training_config.metrics_logging_options.backend_kwargs.my_plugin={}",
     )
     options = orchestrator.build_metrics_logging_options(hp)
     assert isinstance(options, metrics_logger_lib.MetricsLoggerOptions)
-    self.assertIsNone(options.backend_kwargs["my_plugin"])
-    wandb_kwargs = options.backend_kwargs["wandb"]
-    assert isinstance(wandb_kwargs, dict)
-    self.assertIn("config", wandb_kwargs)
+    self.assertIsNone(options.backend_kwargs["wandb"])
+    self.assertIsNone(options.backend_kwargs["tensorboard"])
+    self.assertIsNone(options.backend_kwargs["clu"])
+    self.assertIsNone(options.backend_kwargs["disabled_plugin"])
+    self.assertEqual(options.backend_kwargs["my_plugin"], {})
+    assert isinstance(options.run_config, dict)
+    self.assertEqual(options.run_config["batch_size"], 8)
+
+  def test_metrics_logging_options_create_backends_forwards_run_config(self):
+    hp_default = _config(
+        "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
+        "batch_size=8",
+    )
+    opts_default = orchestrator.build_metrics_logging_options(hp_default)
+    assert isinstance(opts_default, metrics_logger_lib.MetricsLoggerOptions)
+
+    hp_wandb_disabled = _config(
+        "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
+        "batch_size=8",
+        "rl_training_config.metrics_logging_options.backend_kwargs.wandb=null",
+        "rl_training_config.metrics_logging_options.backend_kwargs.my_plugin={}",
+    )
+    opts_wandb_disabled = orchestrator.build_metrics_logging_options(
+        hp_wandb_disabled
+    )
+    assert isinstance(
+        opts_wandb_disabled, metrics_logger_lib.MetricsLoggerOptions
+    )
+
+    plugin_backend = mock.Mock()
+    plugin_factory = mock.Mock(return_value=plugin_backend)
+    fake_ep = mock.Mock(spec=importlib.metadata.EntryPoint)
+    fake_ep.name = "my_plugin"
+    fake_ep.load.return_value = plugin_factory
+
+    with (
+        mock.patch.object(jax, "process_index", return_value=0),
+        mock.patch.object(
+            metrics_logger_lib.env_utils, "is_internal_env", return_value=False
+        ),
+        mock.patch.object(metrics_logger_lib, "TensorboardBackend"),
+        mock.patch.object(metrics_logger_lib, "WandbBackend") as mock_wandb,
+        mock.patch.object(
+            importlib.metadata, "entry_points", return_value=[fake_ep]
+        ) as mock_entry_points,
+    ):
+      opts_default.create_backends()
+      mock_wandb.assert_called_once_with(
+          project="tunix-dist-rl", name="", config=opts_default.run_config
+      )
+      mock_entry_points.assert_not_called()
+
+      mock_wandb.reset_mock()
+      backends = opts_wandb_disabled.create_backends()
+      mock_wandb.assert_not_called()
+      mock_entry_points.assert_called_once_with(
+          group=metrics_logger_lib.METRICS_BACKEND_ENTRY_POINT_GROUP
+      )
+      plugin_factory.assert_called_once_with(opts_wandb_disabled)
+      self.assertIn(plugin_backend, backends)
 
   def test_metrics_logging_options_normalizes_null_backend_kwargs(self):
     hp = _config(
@@ -490,10 +552,9 @@ class BuildersTest(absltest.TestCase):
     )
     options = orchestrator.build_metrics_logging_options(hp)
     assert isinstance(options, metrics_logger_lib.MetricsLoggerOptions)
-    self.assertEqual(set(options.backend_kwargs.keys()), {"wandb"})
-    wandb_kwargs = options.backend_kwargs["wandb"]
-    assert isinstance(wandb_kwargs, dict)
-    self.assertIn("config", wandb_kwargs)
+    self.assertEqual(options.backend_kwargs, {})
+    assert isinstance(options.run_config, dict)
+    self.assertIn("batch_size", options.run_config)
 
   def test_metrics_logging_options_rejects_non_mapping_top_level_backend_kwargs(
       self,
@@ -509,18 +570,20 @@ class BuildersTest(absltest.TestCase):
     ):
       orchestrator.build_metrics_logging_options(hp)
 
-  def test_metrics_logging_options_rejects_non_mapping_wandb_backend_kwargs(
+  def test_metrics_logging_options_rejects_non_mapping_backend_kwargs_entries(
       self,
   ):
-    hp = _config(
-        "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
-        "rl_training_config.metrics_logging_options.backend_kwargs.wandb=not-a-mapping",
-    )
-    with self.assertRaisesRegex(
-        TypeError,
-        r"backend_kwargs\['wandb'\] must be a mapping, got str\.",
-    ):
-      orchestrator.build_metrics_logging_options(hp)
+    for key in ("wandb", "tensorboard", "clu", "my_plugin"):
+      with self.subTest(key=key):
+        hp = _config(
+            "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
+            f"rl_training_config.metrics_logging_options.backend_kwargs.{key}=not-a-mapping",
+        )
+        with self.assertRaisesRegex(
+            TypeError,
+            rf"backend_kwargs\['{key}'\] must be a mapping or null, got str\.",
+        ):
+          orchestrator.build_metrics_logging_options(hp)
 
   def test_base_weight_sync_timeouts_match_coordinator_defaults(self):
     # `episode_timeout=600` derives the default `PhaseTimeouts`, and the

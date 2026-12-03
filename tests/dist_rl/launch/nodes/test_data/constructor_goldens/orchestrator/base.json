@@ -71,14 +71,11 @@
     {
       "tunix.sft.metrics_logger.MetricsLoggerOptions": {
         "kwargs": {
-          "backend_kwargs": {
-            "wandb": {
-              "config": "<resolve_config.plain_config(hp)>"
-            }
-          },
+          "backend_kwargs": {},
           "flush_every_n_steps": 1,
           "log_dir": "/artifacts/metrics",
           "project_name": "tunix-dist-rl",
+          "run_config": "<resolve_config.plain_config(hp)>",
           "run_name": ""
         }
       }
