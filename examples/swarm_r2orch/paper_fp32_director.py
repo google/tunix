@@ -24,6 +24,7 @@ with ONE `tunix.generate.sampler.Sampler` sharded on `(fsdp=dp, tp=4)` using
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import dataclasses
 import gc
 import queue
@@ -421,41 +422,28 @@ class BatchingFp32DirectorSampler:
     compile_key = (
         first.max_p,
         first.actual_gen,
-        greedy,
-        0.0 if greedy else float(first.temperature),
-        None if greedy else float(first.top_p),
-        None if greedy else first.top_k,
+        call_kwargs["temperature"],
+        call_kwargs["top_p"],
+        call_kwargs["top_k"],
     )
     need_compile = compile_key not in self._compiled_keys
+    compile_ctx = _GLOBAL_COMPILE_LOCK if need_compile else contextlib.nullcontext()
     try:
-      if need_compile:
-        with _GLOBAL_COMPILE_LOCK:
-          t_c = time.monotonic()
-          print(
-              f"[{self.name}] compiling XLA bucket {compile_key}...",
-              flush=True,
+      with compile_ctx:
+        t_c = time.monotonic()
+        with self._exec_lock, self.mesh:
+          out = self._sampler(
+              input_strings=None,
+              prompt_token_ids=padded_prompts,
+              **call_kwargs,
           )
-          with self._exec_lock:
-            with self.mesh:
-              out = self._sampler(
-                  input_strings=None,
-                  prompt_token_ids=padded_prompts,
-                  **call_kwargs,
-              )
+        if need_compile:
           self._compiled_keys.add(compile_key)
           print(
               f"[{self.name}] compiled XLA bucket {compile_key} in "
               f"{time.monotonic() - t_c:.1f}s (total={len(self._compiled_keys)})",
               flush=True,
           )
-      else:
-        with self._exec_lock:
-          with self.mesh:
-            out = self._sampler(
-                input_strings=None,
-                prompt_token_ids=padded_prompts,
-                **call_kwargs,
-            )
       for i, req in enumerate(batch):
         raw_lps = out.logprobs[i] if out.logprobs is not None else None
         self._deliver_batch_item(req, out.text[i], out.tokens[i], raw_lps, first.actual_gen)
