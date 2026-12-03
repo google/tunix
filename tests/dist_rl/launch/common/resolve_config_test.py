@@ -2136,8 +2136,11 @@ weight_sync_config:
         {
             "enable": False,
             "googlecloud": True,
+            "export_jsonl": True,
             "endpoint": "",
+            "export_dir": "",
             "export_interval_ms": 10000,
+            "jsonl_flush_interval_ms": 60000,
             "export_timeout_s": 5.0,
             "dashboard_id": "",
             "dashboard_project": "",
@@ -2174,6 +2177,94 @@ weight_sync_config:
     self.assertEqual(k8s_hp.config["otel_config"]["dashboard_id"], "dash-1")
     self.assertEqual(
         k8s_hp.config["otel_config"]["dashboard_project"], "proj-1"
+    )
+    self.assertEqual(k8s_hp.config["otel_config"]["export_dir"], "")
+
+    # Co-location with file-backed TrajectoryStore (`gs://` URI) and standalone
+    # JSONL export on `target=external`.
+    gcs_colocated = resolve_config.initialize([
+        "cluster_config.target=k8s",
+        "cluster_config.run_id=run_gcs_1",
+        "trajectory_store_config.enable=true",
+        "trajectory_store_config.backend=file",
+        "trajectory_store_config.dir=gs://my-bucket/traj_store/",
+        "otel_config.enable=true",
+    ])
+    self.assertEqual(
+        gcs_colocated.config["otel_config"]["export_dir"],
+        "gs://my-bucket/traj_store/run_gcs_1/otel",
+    )
+    # `otel_config.export_jsonl=false` opts out of auto-colocated JSONL writes.
+    k8s_no_jsonl = resolve_config.initialize([
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.otel_id=alice-otel",
+        "cluster_config.run_id=run_gcs_1",
+        "trajectory_store_config.enable=true",
+        "trajectory_store_config.backend=file",
+        "trajectory_store_config.dir=gs://my-bucket/traj_store/",
+        "otel_config.enable=true",
+        "otel_config.export_jsonl=false",
+    ])
+    self.assertEqual(k8s_no_jsonl.config["otel_config"]["export_dir"], "")
+    self.assertEqual(
+        k8s_no_jsonl.config["otel_config"]["endpoint"], "http://alice-otel:4317"
+    )
+    explicit_override = resolve_config.initialize([
+        "cluster_config.run_id=run_gcs_1",
+        "trajectory_store_config.enable=true",
+        "trajectory_store_config.backend=file",
+        "trajectory_store_config.dir=gs://my-bucket/traj_store/",
+        "otel_config.enable=true",
+        "otel_config.export_dir=gs://my-bucket/explicit_otel",
+    ])
+    self.assertEqual(
+        explicit_override.config["otel_config"]["export_dir"],
+        "gs://my-bucket/explicit_otel",
+    )
+    # Default relative `artifact_root` on `k8s` skips the colocated default
+    # rather than failing on an implicit relative `otel_config.export_dir`.
+    k8s_rel_traj = resolve_config.initialize([
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.otel_id=alice-otel",
+        "trajectory_store_config.enable=true",
+        "otel_config.enable=true",
+    ])
+    self.assertEqual(k8s_rel_traj.config["otel_config"]["export_dir"], "")
+    self.assertEqual(
+        k8s_rel_traj.config["otel_config"]["endpoint"], "http://alice-otel:4317"
+    )
+    # Whitespace-only or bare-scheme `trajectory_store_config.dir` skips
+    # derivation rather than writing to `/<run_id>/otel`.
+    for bad_dir in ("'   '", "gs://"):
+      hp_blank = resolve_config.initialize([
+          "trajectory_store_config.enable=true",
+          "trajectory_store_config.backend=file",
+          f"trajectory_store_config.dir={bad_dir}",
+          "otel_config.enable=true",
+      ])
+      self.assertEqual(hp_blank.config["otel_config"]["export_dir"], "")
+
+    ext_jsonl = resolve_config.initialize([
+        "cluster_config.target=external",
+        "cluster_config.artifact_root=/artifacts/run",
+        "otel_config.enable=true",
+        "otel_config.export_dir=gs://my-bucket/custom_otel",
+    ])
+    self.assertEqual(ext_jsonl.config["otel_config"]["endpoint"], "")
+    self.assertEqual(
+        ext_jsonl.config["otel_config"]["export_dir"],
+        "gs://my-bucket/custom_otel",
+    )
+    ext_colocated = resolve_config.initialize([
+        "cluster_config.target=external",
+        "cluster_config.artifact_root=/artifacts/run",
+        "cluster_config.run_id=run_ext_1",
+        "trajectory_store_config.enable=true",
+        "otel_config.enable=true",
+    ])
+    self.assertEqual(
+        ext_colocated.config["otel_config"]["export_dir"],
+        "/artifacts/run/trajectory_store/run_ext_1/otel",
     )
 
     # Pod environments never leak into `otel_config` or `config_sha256`.
@@ -2220,6 +2311,29 @@ weight_sync_config:
             ["otel_config.googlecloud=yes_please"],
             TypeError,
             "otel_config.googlecloud must be a bool",
+        ),
+        (
+            ["otel_config.export_jsonl=yes_please"],
+            TypeError,
+            "otel_config.export_jsonl must be a bool",
+        ),
+        (
+            [
+                "otel_config.enable=true",
+                "otel_config.export_jsonl=false",
+                "otel_config.export_dir=gs://my-bucket/otel",
+            ],
+            ValueError,
+            "require otel_config.export_jsonl=true",
+        ),
+        (
+            [
+                "otel_config.enable=true",
+                "otel_config.export_jsonl=false",
+                "otel_config.jsonl_flush_interval_ms=30000",
+            ],
+            ValueError,
+            "require otel_config.export_jsonl=true",
         ),
         (
             ["otel_config.endpoint=123"],
@@ -2270,6 +2384,75 @@ weight_sync_config:
             ["otel_config.export_timeout_s=2.0"],
             ValueError,
             "only take effect with otel_config.enable=true",
+        ),
+        (
+            ["otel_config.export_dir=/tmp/otel"],
+            ValueError,
+            "only take effect with otel_config.enable=true",
+        ),
+        (
+            ["otel_config.export_dir=123"],
+            TypeError,
+            "otel_config.export_dir must be a str",
+        ),
+        (
+            ["otel_config.jsonl_flush_interval_ms=0"],
+            ValueError,
+            "otel_config.jsonl_flush_interval_ms must be > 0",
+        ),
+        (
+            ["otel_config.jsonl_flush_interval_ms=30000"],
+            ValueError,
+            "only take effect with otel_config.enable=true",
+        ),
+        (
+            [
+                "otel_config.enable=true",
+                "otel_config.jsonl_flush_interval_ms=30000",
+            ],
+            ValueError,
+            "only takes effect when otel_config.export_dir is set",
+        ),
+        (
+            [
+                "cluster_config.target=k8s",
+                "otel_config.enable=true",
+                "otel_config.export_dir=relative/otel",
+            ],
+            ValueError,
+            "must be a URI or absolute path",
+        ),
+        (
+            [
+                "cluster_config.target=external",
+                "cluster_config.artifact_root=/artifacts/run",
+                "otel_config.enable=true",
+                "otel_config.export_dir=relative/otel",
+            ],
+            ValueError,
+            "must be a URI or absolute path",
+        ),
+        (
+            [
+                "cluster_config.run_id=run_1/../escape",
+                "trajectory_store_config.enable=true",
+                "trajectory_store_config.backend=file",
+                "trajectory_store_config.dir=gs://my-bucket/traj",
+                "otel_config.enable=true",
+            ],
+            ValueError,
+            r"cluster_config\.run_id must match",
+        ),
+        (
+            [
+                "cluster_config.run_id='   '",
+                "trajectory_store_config.enable=true",
+                "trajectory_store_config.backend=file",
+                "trajectory_store_config.dir=gs://my-bucket/traj",
+                "otel_config.enable=true",
+            ],
+            ValueError,
+            r"cluster_config\.run_id must match",
         ),
         (
             [

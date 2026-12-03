@@ -112,6 +112,8 @@ class TrainerMainTest(absltest.TestCase):
             "tunix.role": "trainer",
             "tunix.run_id": "run_1",
         },
+        export_dir="",
+        jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
     )
 
     self.mock_context.initialize_runtime.assert_called_once_with(

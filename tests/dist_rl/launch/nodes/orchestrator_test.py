@@ -1536,6 +1536,8 @@ rl_training_config:
             "tunix.role": "orchestrator",
             "tunix.run_id": "run_1",
         },
+        export_dir="",
+        jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
     )
 
     self.assertEqual(jax.config.jax_platforms, "cpu")

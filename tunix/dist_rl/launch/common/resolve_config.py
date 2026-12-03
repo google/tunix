@@ -586,31 +586,25 @@ def _validate_otel_cluster_settings(
   return otel_port, str(otel_id)
 
 
-def _validate_otel_scalars(otel: Mapping[str, Any]) -> tuple[bool, int, float]:
+def _validate_otel_scalars(
+    otel: Mapping[str, Any],
+) -> tuple[bool, bool, int, int, float]:
   """Checks types and numeric ranges of `otel_config` scalar fields."""
-  enable = otel["enable"]
-  if not isinstance(enable, bool):
-    raise TypeError(f"otel_config.enable must be a bool, got {enable!r}.")
-  googlecloud = otel["googlecloud"]
-  if not isinstance(googlecloud, bool):
-    raise TypeError(
-        f"otel_config.googlecloud must be a bool, got {googlecloud!r}."
-    )
-  for key in ("endpoint", "dashboard_id", "dashboard_project"):
+  for key in ("enable", "googlecloud", "export_jsonl"):
+    if not isinstance(otel[key], bool):
+      raise TypeError(f"otel_config.{key} must be a bool, got {otel[key]!r}.")
+  for key in ("endpoint", "export_dir", "dashboard_id", "dashboard_project"):
     if not isinstance(otel[key], str):
       raise TypeError(
           f"otel_config.{key} must be a str, got {otel[key]!r} (quote numeric"
           " IDs on the command line)."
       )
-  interval_ms = otel["export_interval_ms"]
-  if isinstance(interval_ms, bool) or not isinstance(interval_ms, int):
-    raise TypeError(
-        f"otel_config.export_interval_ms must be an int, got {interval_ms!r}."
-    )
-  if interval_ms <= 0:
-    raise ValueError(
-        f"otel_config.export_interval_ms must be > 0, got {interval_ms}."
-    )
+  for key in ("export_interval_ms", "jsonl_flush_interval_ms"):
+    val = otel[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+      raise TypeError(f"otel_config.{key} must be an int, got {val!r}.")
+    if val <= 0:
+      raise ValueError(f"otel_config.{key} must be > 0, got {val}.")
   timeout_s = otel["export_timeout_s"]
   if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
     raise TypeError(
@@ -621,15 +615,55 @@ def _validate_otel_scalars(otel: Mapping[str, Any]) -> tuple[bool, int, float]:
         "otel_config.export_timeout_s must be finite and > 0, got"
         f" {timeout_s!r}."
     )
-  return enable, interval_ms, float(timeout_s)
+  return (
+      otel["enable"],
+      otel["export_jsonl"],
+      otel["export_interval_ms"],
+      otel["jsonl_flush_interval_ms"],
+      float(timeout_s),
+  )
+
+
+_OTEL_RUN_ID_RE: Final[re.Pattern[str]] = re.compile(r"[a-zA-Z0-9_-]+")
+
+
+def _default_otel_export_dir(
+    hp: cli_config.HyperParameters, target: str
+) -> str:
+  """Returns `<trajectory_store.dir>/<run_id>/otel` when file store is on."""
+  traj_store = hp.config_mapping("trajectory_store_config")
+  if not (traj_store["enable"] and traj_store["backend"] == "file"):
+    return ""
+  raw_dir = str(traj_store["dir"]).strip()
+  traj_dir = raw_dir.rstrip("/")
+  if not traj_dir or ("://" in raw_dir and "://" not in traj_dir):
+    return ""
+  if (
+      target != "local"
+      and "://" not in traj_dir
+      and not pathlib.Path(traj_dir).is_absolute()
+  ):
+    return ""
+  run_id = str(hp.config_mapping("cluster_config")["run_id"])
+  # Matches `FileTrajectoryStore._TRAJECTORY_ID_REGEX` (`file_store.py`).
+  if not _OTEL_RUN_ID_RE.fullmatch(run_id):
+    raise ValueError(
+        "cluster_config.run_id must match ^[a-zA-Z0-9_-]+$ when deriving"
+        " otel_config.export_dir from trajectory_store_config.dir, got"
+        f" {run_id!r}."
+    )
+  return f"{traj_dir}/{run_id}/otel"
 
 
 def _finalize_otel_config(hp: cli_config.HyperParameters, target: str) -> None:
-  """Validates `otel_config` and derives a default collector endpoint when enabled."""
+  """Validates `otel_config` and derives collector endpoint and export_dir."""
   otel_port, otel_id = _validate_otel_cluster_settings(hp, target)
   otel = _mutable_section(hp, "otel_config")
-  enable, interval_ms, timeout_s = _validate_otel_scalars(otel)
+  enable, export_jsonl, interval_ms, jsonl_flush_ms, timeout_s = (
+      _validate_otel_scalars(otel)
+  )
   endpoint = otel["endpoint"].strip()
+  export_dir = otel["export_dir"].strip()
   dash_id = otel["dashboard_id"].strip()
   dash_proj = otel["dashboard_project"].strip()
   otel["export_timeout_s"] = timeout_s
@@ -638,11 +672,16 @@ def _finalize_otel_config(hp: cli_config.HyperParameters, target: str) -> None:
         name
         for name, is_set in (
             ("endpoint", bool(endpoint)),
+            ("export_dir", bool(export_dir)),
             ("dashboard_id", bool(dash_id)),
             ("dashboard_project", bool(dash_proj)),
             (
                 "export_interval_ms",
                 interval_ms != otel_setup.DEFAULT_EXPORT_INTERVAL_MS,
+            ),
+            (
+                "jsonl_flush_interval_ms",
+                jsonl_flush_ms != otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
             ),
             (
                 "export_timeout_s",
@@ -657,6 +696,7 @@ def _finalize_otel_config(hp: cli_config.HyperParameters, target: str) -> None:
           " otel_config.enable=true. Set otel_config.enable=true or clear them."
       )
     otel["endpoint"] = ""
+    otel["export_dir"] = ""
     otel["dashboard_id"] = ""
     otel["dashboard_project"] = ""
     return
@@ -668,17 +708,48 @@ def _finalize_otel_config(hp: cli_config.HyperParameters, target: str) -> None:
     )
   otel["dashboard_id"] = dash_id
   otel["dashboard_project"] = dash_proj
+  if not export_jsonl:
+    if (
+        export_dir
+        or jsonl_flush_ms != otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS
+    ):
+      raise ValueError(
+          "otel_config.export_dir and otel_config.jsonl_flush_interval_ms"
+          " require otel_config.export_jsonl=true."
+      )
+    export_dir = ""
+  else:
+    if (
+        export_dir
+        and target != "local"
+        and "://" not in export_dir
+        and not pathlib.Path(export_dir).is_absolute()
+    ):
+      raise ValueError(
+          "otel_config.export_dir must be a URI or absolute path on"
+          f" cluster_config.target={target!r}, got {export_dir!r}."
+      )
+    export_dir = export_dir or _default_otel_export_dir(hp, target)
+  otel["export_dir"] = export_dir
+  if (
+      not export_dir
+      and jsonl_flush_ms != otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS
+  ):
+    raise ValueError(
+        "otel_config.jsonl_flush_interval_ms only takes effect when"
+        " otel_config.export_dir is set (or file trajectory store is enabled)."
+    )
   if not endpoint:
     if target == "k8s":
       endpoint = f"http://{otel_id}:{otel_port}"
     elif target == "local":
       endpoint = f"http://localhost:{otel_port}"
-    else:
+    elif not export_dir:
       raise ValueError(
-          "otel_config.enable=true on cluster_config.target='external'"
-          " requires an explicit otel_config.endpoint."
+          "otel_config.enable=true on cluster_config.target='external' requires"
+          " an explicit otel_config.endpoint or otel_config.export_dir."
       )
-  otel["endpoint"] = otel_setup.normalize_endpoint(endpoint)
+  otel["endpoint"] = otel_setup.normalize_endpoint(endpoint) if endpoint else ""
 
 
 def _apply_score_centering_rollout_defaults(

@@ -498,6 +498,8 @@ class SetupOtelMetricsTest(absltest.TestCase):
                     "tunix.run_id": "run_1",
                     "tunix.worker_id": "rollout-0",
                 },
+                export_dir="",
+                jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
             ),
             # The orchestrator registers no worker id.
             mock.call(
@@ -509,6 +511,8 @@ class SetupOtelMetricsTest(absltest.TestCase):
                     "tunix.role": "orchestrator",
                     "tunix.run_id": "run_1",
                 },
+                export_dir="",
+                jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
             ),
         ],
     )
@@ -562,6 +566,25 @@ class SetupOtelMetricsTest(absltest.TestCase):
                 node_utils.setup_otel_metrics(hp, role, worker_id_str=None),
                 installed,
             )
+
+  def test_passes_colocated_trajectory_store_export_dir(self):
+    hp = resolve_config.initialize([
+        "cluster_config.run_id=run_coloc",
+        "trajectory_store_config.enable=true",
+        "trajectory_store_config.backend=file",
+        "trajectory_store_config.dir=gs://test-bucket/trajs",
+        "otel_config.enable=true",
+        "otel_config.jsonl_flush_interval_ms=15000",
+    ])
+    with mock.patch.object(
+        otel_setup, "setup_metrics", return_value=True
+    ) as sm:
+      self.assertTrue(node_utils.setup_otel_metrics(hp, "orchestrator", None))
+    self.assertEqual(
+        sm.call_args.kwargs["export_dir"],
+        "gs://test-bucket/trajs/run_coloc/otel",
+    )
+    self.assertEqual(sm.call_args.kwargs["jsonl_flush_interval_ms"], 15000)
 
 
 class OptionalBoolTest(absltest.TestCase):

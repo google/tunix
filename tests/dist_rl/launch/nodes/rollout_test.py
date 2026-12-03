@@ -1315,6 +1315,8 @@ class RolloutMainTest(absltest.TestCase):
             "tunix.role": "rollout",
             "tunix.run_id": "run_1",
         },
+        export_dir="",
+        jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
     )
     serve_worker.assert_awaited_once()
 

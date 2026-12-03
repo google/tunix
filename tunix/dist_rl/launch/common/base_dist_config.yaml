@@ -393,10 +393,20 @@ otel_config:
   # Empty with `enable: true`: the collector that `launch.sh otel` deploys on
   # k8s (`http://<cluster_config.k8s.otel_id>:<cluster_config.ports.otel>`), or
   # `http://localhost:<cluster_config.ports.otel>` on local.
-  # `cluster_config.target: external` requires an explicit value.
+  # `cluster_config.target: external` requires an explicit value (or
+  # `export_dir`).
   endpoint: ""
-  # Keep in sync with `otel_setup.DEFAULT_EXPORT_INTERVAL_MS` / `_TIMEOUT_S`.
+  # Set `false` to opt out of rotated JSONL export (including the colocated
+  # `<trajectory_store_config.dir>/<run_id>/otel` default).
+  export_jsonl: true
+  # GCS URI (`gs://...`) or local directory for rotated immutable JSONL chunks
+  # (`events_*.jsonl`, `metrics_*.jsonl`). Empty with `enable: true`,
+  # `export_jsonl: true`, and a file-backed `trajectory_store_config` defaults
+  # to `<trajectory_store_config.dir>/<run_id>/otel`.
+  export_dir: ""
+  # Keep in sync with `otel_setup.DEFAULT_EXPORT_INTERVAL_MS` / `_JSONL_FLUSH_INTERVAL_MS` / `_TIMEOUT_S`.
   export_interval_ms: 10000
+  jsonl_flush_interval_ms: 60000
   export_timeout_s: 5.0
   # Cloud Monitoring dashboard the orchestrator links to at startup, filtered
   # to `cluster_config.run_id`. Set both or neither.
