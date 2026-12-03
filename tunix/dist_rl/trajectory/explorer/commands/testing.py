@@ -17,6 +17,7 @@
 from collections.abc import Sequence
 import contextlib
 import io
+from typing import Any
 
 from tunix.dist_rl.trajectory import in_memory_store
 from tunix.dist_rl.trajectory import store
@@ -24,6 +25,42 @@ from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.dist_rl.trajectory import trajectory_testing
 from tunix.dist_rl.trajectory.explorer.commands import base
 from tunix.dist_rl.trajectory.explorer.diagnostics import schema_diagnostics
+
+
+class TrackingReader(store.TrajectoryReader[trajectory_lib.TrajectoryMetadata]):
+  """Tracks which trajectory IDs were requested via get_trajectories."""
+
+  def __init__(self, delegate: store.TrajectoryReader[Any]) -> None:
+    self._delegate = delegate
+    self.requested_ids: list[list[str]] = []
+
+  def get_trajectories_metadata(
+      self,
+      trajectory_ids: Sequence[str] | None = None,
+      *,
+      ignore_missing: bool = False,
+  ) -> dict[str, trajectory_lib.TrajectoryMetadata]:
+    return self._delegate.get_trajectories_metadata(
+        trajectory_ids, ignore_missing=ignore_missing
+    )
+
+  def get_trajectories(
+      self,
+      trajectory_ids: Sequence[str],
+      *,
+      ignore_missing: bool = False,
+      strict: bool = True,
+  ) -> dict[str, trajectory_lib.Trajectory[Any]]:
+    self.requested_ids.append(list(trajectory_ids))
+    return self._delegate.get_trajectories(
+        trajectory_ids, ignore_missing=ignore_missing, strict=strict
+    )
+
+  def get_trajectories_metrics(
+      self,
+      trajectory_ids: Sequence[str] | None = None,
+  ) -> dict[str, trajectory_lib.TrajectoryMetrics]:
+    return self._delegate.get_trajectories_metrics(trajectory_ids)
 
 
 def create_store(

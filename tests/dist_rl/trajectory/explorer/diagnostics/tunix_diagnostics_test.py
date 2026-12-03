@@ -20,6 +20,7 @@ from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
+import pandas as pd
 from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.dist_rl.trajectory import trajectory_testing
 from tunix.dist_rl.trajectory.explorer.diagnostics import schema_diagnostics
@@ -120,12 +121,36 @@ class TunixDiagnosticsTest(parameterized.TestCase):
         },
     )
 
-  def test_show_header_prints_only_the_logprobs(self) -> None:
+  def test_show_header_prints_the_validity_and_the_logprobs(self) -> None:
     values = self.diagnostics.extract(_VALID_TRAJECTORY)
 
     self.assertEqual(
         list(self.diagnostics.format_show_header(values)),
-        ["logp_mean: -0.35", "logp_min: -0.5"],
+        ["valid: True", "logp_mean: -0.35", "logp_min: -0.5"],
+    )
+
+  @parameterized.named_parameters(
+      ("succeeded", _VALID_TRAJECTORY),
+      ("not_post_processed", trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY),
+      (
+          "masked_out_with_empty_prompt_id",
+          _rollout("", 1.0, masked_out=True),
+      ),
+  )
+  def test_metadata_columns_match_the_full_trajectory(
+      self, trajectory: trajectory_lib.TunixTrajectory
+  ) -> None:
+    diagnostics = (self.diagnostics,)
+    columns = list(stats.metadata_column_dtypes(diagnostics))
+    run = stats.RunStats.from_trajectories(
+        [trajectory], diagnostics=diagnostics
+    )
+
+    pd.testing.assert_frame_equal(
+        stats.metadata_frame(
+            [trajectory.get_metadata()], diagnostics=diagnostics
+        ),
+        run.df[columns],
     )
 
   @parameterized.named_parameters(

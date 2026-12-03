@@ -763,6 +763,33 @@ class JsonDictTest(absltest.TestCase):
         },
     )
 
+  def test_run_records_keep_full_precision_and_nulls_as_none(self) -> None:
+    run = stats_lib.RunStats.from_trajectories([
+        _tunix_trajectory(total_reward=1 / 3),
+        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY,
+    ])
+
+    records = run.to_json_records()
+
+    self.assertEqual(
+        [r["trajectory_id"] for r in records], ["traj_test", "t_rollout"]
+    )
+    self.assertEqual(list(records[0]), list(stats_lib.COLUMN_DTYPES))
+    # `to_json` would round 1/3 to 10 digits; a null is None, not NaN.
+    self.assertEqual(records[0]["total_reward"], 1 / 3)
+    self.assertIsNone(records[1]["total_reward"])
+    self.assertEqual(json.loads(json.dumps(records)), records)
+
+  def test_run_records_only_of_the_selected_rows(self) -> None:
+    run = stats_lib.RunStats.from_trajectories([
+        _tunix_trajectory(total_reward=1 / 3),
+        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY,
+    ])
+
+    records = run.to_json_records(rows=run.df["trajectory_id"] == "t_rollout")
+
+    self.assertEqual(records, run.to_json_records()[1:])
+
 
 class SchemaDiagnosticsTest(parameterized.TestCase):
   """Tests for the schema diagnostics passed as `diagnostics=`."""
@@ -1035,6 +1062,113 @@ class SchemaDiagnosticsTest(parameterized.TestCase):
           _EvalMetadata(agent=_AGENT).create_trajectory(steps=[]),
           diagnostics=(Untyped(),),
       )
+
+
+class MetadataFrameTest(absltest.TestCase):
+
+  def test_core_columns_are_normalized_as_in_run_stats(self) -> None:
+    frame = stats_lib.metadata_frame([
+        _tunix_trajectory(
+            "traj_1", status=" succeeded ", total_reward=1.5
+        ).get_metadata(),
+        _trajectory(total_reward=float("inf")).get_metadata(),
+    ])
+
+    self.assertEqual(
+        frame.columns.tolist(), ["trajectory_id", "status", "total_reward"]
+    )
+    self.assertEqual(
+        frame.dtypes.astype(str).tolist(), ["string", "string", "float64"]
+    )
+    self.assertEqual(frame["trajectory_id"].tolist(), ["traj_1", "traj_test"])
+    # Statuses are stripped and upper-cased; a non-finite reward is null.
+    self.assertEqual(frame["status"].iloc[0], "SUCCEEDED")
+    self.assertEqual(frame["status"].isna().tolist(), [False, True])
+    self.assertEqual(frame["total_reward"].iloc[0], 1.5)
+    self.assertEqual(frame["total_reward"].isna().tolist(), [False, True])
+
+  def test_schema_columns_are_the_metadata_columns_of_the_diagnostics(
+      self,
+  ) -> None:
+    frame = stats_lib.metadata_frame(
+        [
+            _tunix_trajectory(
+                "traj_1", prompt_id="p_1", masked_out=True
+            ).get_metadata(),
+            _trajectory().get_metadata(),
+        ],
+        diagnostics=(_TUNIX_DIAGNOSTICS,),
+    )
+
+    self.assertEqual(
+        frame.columns.tolist(),
+        [
+            "trajectory_id",
+            "status",
+            "total_reward",
+            "tunix__masked_out",
+            "tunix__prompt_id",
+        ],
+    )
+    self.assertEqual(
+        frame.dtypes.astype(str).tolist()[3:], ["boolean", "string"]
+    )
+    self.assertTrue(frame["tunix__masked_out"].iloc[0])
+    self.assertEqual(frame["tunix__prompt_id"].iloc[0], "p_1")
+    # The base ATIF trajectory is not a Tunix one: its Tunix columns are null.
+    self.assertEqual(frame["tunix__masked_out"].isna().tolist(), [False, True])
+    self.assertEqual(frame["tunix__prompt_id"].isna().tolist(), [False, True])
+
+  def test_no_records_give_an_empty_frame_with_the_columns(self) -> None:
+    diagnostics = (_TUNIX_DIAGNOSTICS,)
+
+    frame = stats_lib.metadata_frame([], diagnostics=diagnostics)
+
+    self.assertEmpty(frame)
+    self.assertEqual(
+        frame.dtypes.astype(str).to_dict(),
+        dict(stats_lib.metadata_column_dtypes(diagnostics)),
+    )
+
+  def test_diagnostics_without_metadata_columns_are_not_run(self) -> None:
+    class StepReading(schema_diagnostics.SchemaDiagnostics[_EvalMetadata]):
+      COLUMN_DTYPES = {"verdict": "string"}
+
+      def compute_columns(
+          self, record: _EvalMetadata
+      ) -> Mapping[str, schema_diagnostics.JsonScalar]:
+        raise ValueError(f"{record.trajectory_id} has no steps to read.")
+
+    frame = stats_lib.metadata_frame(
+        [_EvalMetadata(trajectory_id="traj_1", agent=_AGENT)],
+        diagnostics=(StepReading(),),
+    )
+
+    self.assertEqual(
+        frame.columns.tolist(), ["trajectory_id", "status", "total_reward"]
+    )
+    self.assertEqual(frame["trajectory_id"].tolist(), ["traj_1"])
+
+  def test_diagnostics_are_checked_up_front(self) -> None:
+    class Shadowing(
+        schema_diagnostics.SchemaDiagnostics[
+            trajectory_lib.TunixTrajectoryMetadata
+        ]
+    ):
+      COLUMN_DTYPES = {"status": "string"}
+
+    shadowing = (Shadowing(),)
+    duplicated = (_TUNIX_DIAGNOSTICS, tunix_diagnostics.TunixDiagnostics())
+
+    # As in `RunStats.from_trajectories`, even without records.
+    with self.assertRaisesRegex(ValueError, "names of core columns"):
+      stats_lib.metadata_column_dtypes(shadowing)
+    with self.assertRaisesRegex(ValueError, "names of core columns"):
+      stats_lib.metadata_frame([], diagnostics=shadowing)
+    with self.assertRaisesRegex(ValueError, "share 'tunix'"):
+      stats_lib.metadata_column_dtypes(duplicated)
+    with self.assertRaisesRegex(ValueError, "share 'tunix'"):
+      stats_lib.metadata_frame([], diagnostics=duplicated)
 
 
 if __name__ == "__main__":
