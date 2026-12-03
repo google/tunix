@@ -40,6 +40,7 @@ from tunix.dist_rl.launch.nodes import orchestrator
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import orchestrator as cluster_orchestrator
+from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
@@ -209,13 +210,22 @@ class _FakeCluster(cluster_orchestrator.ClusterOrchestrator):
         trajectory_store_config=trajectory_store_config,
     )
     self.programs: list[rl_program.RLProgram] = []
+    self.brought_up_trainer_setup: rl_engine_interface.TrainerSetup | None = (
+        None
+    )
     self.run_kwargs: dict[str, object] = {}
     self._run_error = run_error
     self._on_run = on_run
 
-  def bring_up_workers(self, dummy_data: object = None) -> None:
+  def bring_up_workers(
+      self,
+      dummy_data: object = None,
+      *,
+      trainer_setup: rl_engine_interface.TrainerSetup | None = None,
+  ) -> None:
     del dummy_data  # Unused.
     self.calls.append("bring_up_workers")
+    self.brought_up_trainer_setup = trainer_setup
 
   def run(
       self,
@@ -1312,6 +1322,14 @@ class ProgramTest(absltest.TestCase):
     self.assertLen(cluster.registry.infos(), 2)
     # The caller tears the cluster down (`managed_cluster_teardown`).
     self.assertEqual(cluster.calls, ["bring_up_workers", "run"])
+    expected_setup = program.trainer_setup()
+    got_setup = cluster.brought_up_trainer_setup
+    self.assertIsNotNone(got_setup)
+    assert got_setup is not None
+    self.assertEqual(got_setup, expected_setup)
+    self.assertIs(
+        type(got_setup.compile_dummy), type(expected_setup.compile_dummy)
+    )
     self.assertEqual(cluster.programs, [program])
     # `StandardRLProgram` stops after its own `max_steps`.
     self.assertEqual(cluster.run_kwargs, {"bring_up": False})
@@ -1743,9 +1761,7 @@ rl_training_config:
     sha = resolve_config.config_fingerprint(resolve_config.initialize(argv))
     prev_sigint = signal.getsignal(signal.SIGINT)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
-    cluster = _FakeCluster(
-        on_run=lambda: signal.raise_signal(signal.SIGTERM)
-    )
+    cluster = _FakeCluster(on_run=lambda: signal.raise_signal(signal.SIGTERM))
     with (
         mock.patch.object(
             node_utils,

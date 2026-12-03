@@ -25,6 +25,22 @@ from tunix.dist_rl.worker import remote_execution
 from tunix.rl import algorithm_config
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class TrainerSetup:
+  """Trainer loss configuration and optional compile dummy for worker setup."""
+
+  # TODO(yangmu): Move pad_id and eos_id onto RLTrainerPayload (as static
+  # fields, matching LogprobsScoringPayload) so TrainerSetup only carries
+  # algorithm/loss configuration and optional compile dummy.
+  algo_config: algorithm_config.AlgorithmConfig
+  loss_fn: str | algorithm_config.PolicyLossFn | None = None
+  pad_id: int = 0
+  eos_id: int = 0
+  compile_dummy: datatypes.RLTrainerPayload | None = dataclasses.field(
+      default=None, compare=False
+  )
+
+
 @dataclasses.dataclass(frozen=True)
 class RoutedExpertsFetchResult:
   """Materialized staged `routed_experts` arrays plus unrecoverable refs.

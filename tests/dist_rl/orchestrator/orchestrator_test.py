@@ -26,6 +26,7 @@ from etils import epath
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import orchestrator
+from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.testing import worker_registry_testing
@@ -35,6 +36,7 @@ from tunix.dist_rl.trajectory import trajectory_testing
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import remote_execution
+from tunix.rl import algorithm_config
 
 
 class ClusterOrchestratorTest(absltest.TestCase):
@@ -324,6 +326,7 @@ class ClusterOrchestratorTest(absltest.TestCase):
 
   def test_run_with_bring_up(self):
     mock_program = mock.MagicMock(spec=rl_program.RLProgram)
+    mock_program.trainer_setup.return_value = None
     mock_engine = mock.MagicMock()
 
     with mock.patch.object(
@@ -707,6 +710,343 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
     self.assertIn("secret_key", str(ctx.exception))
     self.assertNotIn("secret_password", str(ctx.exception))
     orch.shutdown()
+
+  def test_bring_up_workers_with_standard_program_configures_and_precompiles(
+      self,
+  ):
+    for precompile_trainer in (True, False):
+      with self.subTest(precompile_trainer=precompile_trainer):
+        registry = worker_registry.WorkerRegistry()
+        mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_actor.submit.return_value = datatypes.Response()
+        mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_rollout.submit.return_value = datatypes.Response()
+        registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+        registry.register_handle(
+            "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+        )
+
+        orch = orchestrator.ClusterOrchestrator(
+            registry=registry,
+            monitor=mock.MagicMock(),
+            weight_sync_mode="none",
+        )
+        self.addCleanup(orch.shutdown)
+        program = rl_program.StandardRLProgram(
+            algo_config=algorithm_config.GRPOConfig(
+                beta=0.0, reward_mode="env"
+            ),
+            rollout_temperature=1.0,
+            rollout_returns_routed_experts=False,
+            precompile_trainer=precompile_trainer,
+            sync_weights=False,
+        )
+
+        orch.bring_up_workers(
+            dummy_data=None,
+            trainer_setup=program.trainer_setup(),
+        )
+
+        actor_calls = mock_actor.submit.call_args_list
+        methods = [c.args[0] for c in actor_calls]
+        self.assertEqual(
+            methods, ["initialize", "configure", "compile", "start"]
+        )
+        compile_arg = actor_calls[2].args[1]
+        if precompile_trainer:
+          self.assertIsInstance(compile_arg, datatypes.RLTrainerPayload)
+        else:
+          self.assertIsNone(compile_arg)
+        mock_rollout.submit.assert_any_call("compile", None)
+
+        # Calling configure_worker afterwards with identical setup skips RPC.
+        assert orch.engine is not None
+        orch.engine.configure_worker(
+            role=datatypes.Role.ACTOR,
+            algo_config=program.algo_config,
+            assembler=program.assembler,
+            pad_id=program.pad_id,
+            eos_id=program.eos_id,
+        )
+        self.assertEqual(
+            [c.args[0] for c in mock_actor.submit.call_args_list].count(
+                "configure"
+            ),
+            1,
+        )
+
+  def test_bring_up_workers_with_explicit_trainer_setup(self):
+    actor_cfg = algorithm_config.GRPOConfig(beta=0.0, reward_mode="env")
+    actor_cfg.temperature = 1.0
+    actor_dummy = mock.MagicMock(spec=datatypes.RLTrainerPayload)
+
+    registry = worker_registry.WorkerRegistry()
+    mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_actor.submit.return_value = datatypes.Response()
+    mock_critic = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_critic.submit.return_value = datatypes.Response()
+    mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_rollout.submit.return_value = datatypes.Response()
+    registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+    registry.register_handle("critic-0", [datatypes.Role.CRITIC], mock_critic)
+    registry.register_handle(
+        "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+    )
+
+    orch = orchestrator.ClusterOrchestrator(
+        registry=registry,
+        monitor=mock.MagicMock(),
+        weight_sync_mode="none",
+    )
+    self.addCleanup(orch.shutdown)
+
+    orch.bring_up_workers(
+        dummy_data=None,
+        trainer_setup=rl_engine_interface.TrainerSetup(
+            algo_config=actor_cfg,
+            pad_id=0,
+            eos_id=1,
+            compile_dummy=actor_dummy,
+        ),
+    )
+
+    self.assertEqual(
+        [c.args[0] for c in mock_actor.submit.call_args_list],
+        ["initialize", "configure", "compile", "start"],
+    )
+    self.assertIs(mock_actor.submit.call_args_list[2].args[1], actor_dummy)
+    self.assertEqual(
+        [c.args[0] for c in mock_critic.submit.call_args_list],
+        ["initialize", "compile", "start"],
+    )
+    mock_critic.submit.assert_any_call("compile", None)
+    self.assertEqual(
+        [c.args[0] for c in mock_rollout.submit.call_args_list],
+        ["initialize", "compile", "start"],
+    )
+    mock_rollout.submit.assert_any_call("compile", None)
+
+    assert orch.engine is not None
+    mock_assembler = mock.MagicMock()
+    mock_assembler.pad_id = 0
+    orch.engine.configure_worker(
+        role=datatypes.Role.ACTOR,
+        algo_config=actor_cfg,
+        assembler=mock_assembler,
+        pad_id=0,
+        eos_id=1,
+    )
+    self.assertEqual(
+        [c.args[0] for c in mock_actor.submit.call_args_list].count(
+            "configure"
+        ),
+        1,
+    )
+
+  def test_run_with_bring_up_forwards_trainer_setup(self):
+    registry = worker_registry.WorkerRegistry()
+    mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_actor.submit.return_value = datatypes.Response()
+    mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_rollout.submit.return_value = datatypes.Response()
+    registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+    registry.register_handle(
+        "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+    )
+
+    orch = orchestrator.ClusterOrchestrator(
+        registry=registry,
+        monitor=mock.MagicMock(),
+        weight_sync_mode="none",
+    )
+    self.addCleanup(orch.shutdown)
+    program = rl_program.StandardRLProgram(
+        algo_config=algorithm_config.GRPOConfig(beta=0.0, reward_mode="env"),
+        rollout_temperature=1.0,
+        rollout_returns_routed_experts=False,
+        precompile_trainer=True,
+        sync_weights=False,
+    )
+    with mock.patch.object(program, "run"):
+      orch.run(program, bring_up=True)
+
+    actor_calls = mock_actor.submit.call_args_list
+    self.assertEqual(
+        [c.args[0] for c in actor_calls],
+        ["initialize", "configure", "compile", "start"],
+    )
+    self.assertIsInstance(actor_calls[2].args[1], datatypes.RLTrainerPayload)
+
+  def test_bring_up_workers_trainer_setup_overrides_dummy_data(self):
+    actor_cfg = algorithm_config.GRPOConfig(beta=0.0, reward_mode="env")
+    actor_cfg.temperature = 1.0
+    actor_dummy = mock.MagicMock(spec=datatypes.RLTrainerPayload)
+
+    for compile_dummy in (actor_dummy, None):
+      with self.subTest(compile_dummy=compile_dummy):
+        registry = worker_registry.WorkerRegistry()
+        mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_actor.submit.return_value = datatypes.Response()
+        mock_critic = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_critic.submit.return_value = datatypes.Response()
+        mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_rollout.submit.return_value = datatypes.Response()
+        registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+        registry.register_handle(
+            "critic-0", [datatypes.Role.CRITIC], mock_critic
+        )
+        registry.register_handle(
+            "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+        )
+
+        orch = orchestrator.ClusterOrchestrator(
+            registry=registry,
+            monitor=mock.MagicMock(),
+            weight_sync_mode="none",
+        )
+        self.addCleanup(orch.shutdown)
+        orch.bring_up_workers(
+            dummy_data="cluster_dummy",
+            trainer_setup=rl_engine_interface.TrainerSetup(
+                algo_config=actor_cfg,
+                compile_dummy=compile_dummy,
+            ),
+        )
+        mock_actor.submit.assert_any_call("compile", compile_dummy)
+        mock_critic.submit.assert_any_call("compile", "cluster_dummy")
+        mock_rollout.submit.assert_any_call("compile", "cluster_dummy")
+
+  def test_repeated_bring_up_preserves_engine_and_configured_trainers(self):
+    registry = worker_registry.WorkerRegistry()
+    mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_actor.submit.return_value = datatypes.Response()
+    mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_rollout.submit.return_value = datatypes.Response()
+    registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+    registry.register_handle(
+        "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+    )
+
+    orch = orchestrator.ClusterOrchestrator(
+        registry=registry,
+        monitor=mock.MagicMock(),
+        weight_sync_mode="none",
+    )
+    self.addCleanup(orch.shutdown)
+    program = rl_program.StandardRLProgram(
+        algo_config=algorithm_config.GRPOConfig(beta=0.0, reward_mode="env"),
+        rollout_temperature=1.0,
+        rollout_returns_routed_experts=False,
+        precompile_trainer=True,
+        sync_weights=False,
+    )
+    orch.bring_up_workers(trainer_setup=program.trainer_setup())
+    first_engine = orch.engine
+    self.assertIsNotNone(first_engine)
+
+    def _run_side_effect(*, engine, **kwargs):
+      del kwargs
+      engine.configure_worker(
+          role=datatypes.Role.ACTOR,
+          algo_config=program.algo_config,
+          assembler=program.assembler,
+          pad_id=program.pad_id,
+          eos_id=program.eos_id,
+      )
+
+    with mock.patch.object(program, "run", side_effect=_run_side_effect):
+      orch.run(program, bring_up=True)
+
+    self.assertIs(orch.engine, first_engine)
+    self.assertEqual(
+        [c.args[0] for c in mock_actor.submit.call_args_list].count(
+            "configure"
+        ),
+        1,
+    )
+
+  def test_bring_up_workers_skips_actor_configure_when_rollout_verify_fails(
+      self,
+  ):
+    actor_cfg = algorithm_config.GRPOConfig(beta=0.0, reward_mode="env")
+    actor_cfg.temperature = 1.0
+    registry = worker_registry.WorkerRegistry()
+    mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_actor.submit.return_value = datatypes.Response()
+    mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_rollout.submit.return_value = datatypes.Response()
+    registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+    registry.register_handle(
+        "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+    )
+
+    orch = orchestrator.ClusterOrchestrator(
+        registry=registry,
+        monitor=mock.MagicMock(),
+        weight_sync_handler=weight_sync_coordinator.NullHandler(),
+    )
+    self.addCleanup(orch.shutdown)
+    with self.assertRaisesRegex(ValueError, "missing required resource key"):
+      orch.bring_up_workers(
+          trainer_setup=rl_engine_interface.TrainerSetup(
+              algo_config=actor_cfg
+          )
+      )
+    self.assertEqual(
+        [c.args[0] for c in mock_actor.submit.call_args_list],
+        ["initialize"],
+    )
+
+  def test_run_warns_when_precompile_requested_after_plain_bring_up(self):
+    for use_context_manager, bring_up in (
+        (True, True),
+        (False, False),
+    ):
+      with self.subTest(
+          use_context_manager=use_context_manager, bring_up=bring_up
+      ):
+        registry = worker_registry.WorkerRegistry()
+        mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_actor.submit.return_value = datatypes.Response()
+        mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_rollout.submit.return_value = datatypes.Response()
+        registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+        registry.register_handle(
+            "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+        )
+
+        orch = orchestrator.ClusterOrchestrator(
+            registry=registry,
+            monitor=mock.MagicMock(),
+            weight_sync_mode="none",
+        )
+        program = rl_program.StandardRLProgram(
+            algo_config=algorithm_config.GRPOConfig(
+                beta=0.0, reward_mode="env"
+            ),
+            rollout_temperature=1.0,
+            rollout_returns_routed_experts=False,
+            precompile_trainer=True,
+            sync_weights=False,
+        )
+        with mock.patch.object(program, "run"):
+          if use_context_manager:
+            with orch:
+              with self.assertLogs(level="WARNING") as logs:
+                orch.run(program, bring_up=bring_up)
+          else:
+            self.addCleanup(orch.shutdown)
+            orch.bring_up_workers()
+            with self.assertLogs(level="WARNING") as logs:
+              orch.run(program, bring_up=bring_up)
+
+        self.assertTrue(
+            any(
+                "requested trainer precompilation" in msg
+                for msg in logs.output
+            ),
+            logs.output,
+        )
 
   def test_bring_up_workers_filters_non_rollout_workers_in_verify(self):
     tmp_dir = epath.Path(self.enter_context(tempfile.TemporaryDirectory()))

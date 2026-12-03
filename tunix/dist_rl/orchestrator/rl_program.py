@@ -447,6 +447,10 @@ class RLProgram(abc.ABC):
     """Entry point running all stages on an event loop."""
     raise NotImplementedError("Subclasses must implement run.")
 
+  def trainer_setup(self) -> rl_engine_interface.TrainerSetup | None:
+    """Returns the actor trainer setup and optional compile dummy, if any."""
+    return None
+
   def close(self) -> None:
     """Closes and releases program resources."""
     pass
@@ -617,6 +621,15 @@ class StandardRLProgram(RLProgram):
         and self.algo_config.num_iterations == 1
         and self.mini_batch_size >= self.full_batch_size
     )
+    if (
+        self.algo_config.score_centering
+        and not self.can_fuse_agreement_in_loss
+    ):
+      raise ValueError(
+          "score_centering needs one on-policy update per batch:"
+          " policy_loss_fn='grpo', num_iterations=1, and"
+          " mini_batch_size >= batch_size."
+      )
     if assembler is not None:
       # The loss derives attention masks and positions from the pad id the
       # program forwards to the trainer, so a pre-built assembler must pad
@@ -768,6 +781,58 @@ class StandardRLProgram(RLProgram):
   @property
   def trajectory_store(self) -> trajectory_store_lib.TrajectoryStore | None:
     return self._trajectory_store
+
+  def _actor_setup(
+      self,
+      *,
+      compile_dummy: datatypes.RLTrainerPayload | None = None,
+  ) -> rl_engine_interface.TrainerSetup:
+    """Returns `Role.ACTOR` trainer setup shared by bring-up and `run_async`."""
+    return rl_engine_interface.TrainerSetup(
+        algo_config=self.algo_config,
+        loss_fn=self.loss_fn,
+        pad_id=self.pad_id,
+        eos_id=self.eos_id,
+        compile_dummy=compile_dummy,
+    )
+
+  def _build_trainer_dummy_payload(self) -> datatypes.RLTrainerPayload:
+    """Builds a synthetic dummy microbatch matching the trainer step layout."""
+    use_rollout_logps = bool(self.algo_config.use_rollout_logps)
+    sampler_agreement_applied = (
+        use_rollout_logps and not self.can_fuse_agreement_in_loss
+    )
+    with_sampler_is_weights = sampler_agreement_applied and (
+        self.algo_config.sampler_is is not None
+        or self.algo_config.sampler_rs is not None
+    )
+    routed_experts_encode_mode = (
+        self.algo_config.routed_experts_encode_mode
+        if self._rollout_returns_routed_experts
+        else "auto"
+    )
+    score_centering_top_k = (
+        self.algo_config.score_centering_top_k
+        if self.algo_config.score_centering
+        else None
+    )
+    return self.assembler.build_dummy_payload(
+        with_old_per_token_logps=use_rollout_logps,
+        with_ref_per_token_logps=self.algo_config.requires_reference_kl,
+        with_sampler_is_weights=with_sampler_is_weights,
+        sampler_agreement_applied=sampler_agreement_applied,
+        with_routed_experts=self._rollout_returns_routed_experts,
+        routed_experts_encode_mode=routed_experts_encode_mode,
+        score_centering_top_k=score_centering_top_k,
+    )
+
+  def trainer_setup(self) -> rl_engine_interface.TrainerSetup:
+    dummy = (
+        self._build_trainer_dummy_payload()
+        if self.precompile_trainer
+        else None
+    )
+    return self._actor_setup(compile_dummy=dummy)
 
   def _on_scored_group_dropped(self, group: ScoredGroup) -> None:
     """Releases staged routing refs owned by a dropped `ScoredGroup`."""
@@ -2340,18 +2405,18 @@ class StandardRLProgram(RLProgram):
     tasks: list[asyncio.Task[Any]] = []
     completed_cleanly = False
     try:
+      actor_setup = self._actor_setup()
       extra_kwargs: dict[str, Any] = (
-          {"loss_fn": self.loss_fn} if self.loss_fn is not None else {}
+          {"loss_fn": actor_setup.loss_fn}
+          if actor_setup.loss_fn is not None
+          else {}
       )
       engine.configure_worker(
           role=datatypes.Role.ACTOR,
-          algo_config=self.algo_config,
+          algo_config=actor_setup.algo_config,
           assembler=self.assembler,
-          pad_id=self.pad_id,
-          eos_id=self.eos_id,
-          can_fuse_agreement_in_loss=self.can_fuse_agreement_in_loss,
-          precompile=self.precompile_trainer,
-          return_routed_experts=self._rollout_returns_routed_experts,
+          pad_id=actor_setup.pad_id,
+          eos_id=actor_setup.eos_id,
           **extra_kwargs,
       )
 

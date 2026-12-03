@@ -440,7 +440,10 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
           metrics_logging_options=None,
       )
       try:
-        cluster.bring_up_workers(dummy_data=None)
+        cluster.bring_up_workers(
+            dummy_data=None,
+            trainer_setup=program.trainer_setup(),
+        )
         cluster.run(program=program, bring_up=False)
       finally:
         program.close()
