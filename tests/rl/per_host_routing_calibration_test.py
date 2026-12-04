@@ -18,6 +18,7 @@
 
 import contextlib
 import dataclasses
+import functools
 import io
 import itertools
 import json
@@ -29,6 +30,7 @@ from unittest import mock
 from absl.testing import absltest
 import jax.numpy as jnp
 import numpy as np
+from tunix.common import configs
 from tunix.rl import per_host_routing
 from tunix.rl import per_host_routing_calibration as calib
 from tunix.rl import rl_cluster as rl_engine_lib
@@ -599,9 +601,10 @@ class RecorderTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "groups of 2"):
       calib.group_observations(["a"] * 3, [1] * 3, [1] * 3, 2, 9, 0, 0, "r")
 
-  def test_unset_is_a_no_op(self):
-    with mock.patch.dict(os.environ, {calib.RECORD_ENV: ""}):
+  def test_no_directory_is_a_no_op(self):
+    for directory in (None, ""):
       calib.record_rollout(
+          directory=directory,
           prompts=["a", "a"],
           rollout_output=_Untouchable(),
           num_generations=2,
@@ -614,19 +617,19 @@ class RecorderTest(absltest.TestCase):
     self.assertEmpty(calib._recorders)
 
   def test_records_and_builds(self):
-    env = {calib.RECORD_ENV: self.tmp, calib.RUN_ID_ENV: "job-1"}
     output = _rollout_output([2, 2, 4, 4], [3, 8, 1, 2])
-    with mock.patch.dict(os.environ, env):
-      for step in (0, 1):
-        calib.record_rollout(
-            prompts=["ab", "ab", "wxyz", "wxyz"],
-            rollout_output=output,
-            num_generations=2,
-            max_tokens=8,
-            pad_id=0,
-            step=step,
-            per_host=True,
-        )
+    for step in (0, 1):
+      calib.record_rollout(
+          directory=self.tmp,
+          prompts=["ab", "ab", "wxyz", "wxyz"],
+          rollout_output=output,
+          num_generations=2,
+          max_tokens=8,
+          pad_id=0,
+          step=step,
+          per_host=True,
+          run_id="job-1",
+      )
     lines = self._lines()
     self.assertLen(lines, 4)
     self.assertEqual(
@@ -659,29 +662,29 @@ class RecorderTest(absltest.TestCase):
     self.assertEqual(self._lines()[0]["prompt_tokens"], 9)
 
   def test_only_process_zero_without_per_host(self):
-    env = {calib.RECORD_ENV: self.tmp}
     output = _rollout_output([2, 2], [3, 8])
-    with mock.patch.dict(os.environ, env):
-      with mock.patch.object(calib.jax, "process_index", return_value=1):
-        calib.record_rollout(
-            prompts=["ab", "ab"],
-            rollout_output=output,
-            num_generations=2,
-            max_tokens=8,
-            pad_id=0,
-            step=0,
-            per_host=False,
-        )
-        self.assertEmpty(os.listdir(self.tmp))
-        calib.record_rollout(
-            prompts=["ab", "ab"],
-            rollout_output=output,
-            num_generations=2,
-            max_tokens=8,
-            pad_id=0,
-            step=0,
-            per_host=True,
-        )
+    with mock.patch.object(calib.jax, "process_index", return_value=1):
+      calib.record_rollout(
+          directory=self.tmp,
+          prompts=["ab", "ab"],
+          rollout_output=output,
+          num_generations=2,
+          max_tokens=8,
+          pad_id=0,
+          step=0,
+          per_host=False,
+      )
+      self.assertEmpty(os.listdir(self.tmp))
+      calib.record_rollout(
+          directory=self.tmp,
+          prompts=["ab", "ab"],
+          rollout_output=output,
+          num_generations=2,
+          max_tokens=8,
+          pad_id=0,
+          step=0,
+          per_host=True,
+      )
     self.assertLen(self._lines(process=1), 1)
     self.assertEqual(self._lines(process=1)[0]["process"], 1)
 
@@ -698,39 +701,49 @@ class RecorderTest(absltest.TestCase):
     self.assertLen(logs.records, 1)
     self.assertEqual(recorder.record_rollout(["a", "a"], output, 2, 8, 0, 0), 0)
     # A malformed rollout output also only disables recording.
-    with mock.patch.dict(os.environ, {calib.RECORD_ENV: self.tmp}):
-      with self.assertLogs(level="WARNING"):
-        calib.record_rollout(
-            prompts=["a", "a"],
-            rollout_output=object(),
-            num_generations=2,
-            max_tokens=8,
-            pad_id=0,
-            step=0,
-            per_host=True,
-        )
+    with self.assertLogs(level="WARNING"):
+      calib.record_rollout(
+          directory=self.tmp,
+          prompts=["a", "a"],
+          rollout_output=object(),
+          num_generations=2,
+          max_tokens=8,
+          pad_id=0,
+          step=0,
+          per_host=True,
+      )
     self.assertTrue(all(r.disabled for r in calib._recorders.values()))
 
   def test_default_run_id_is_fixed_per_process(self):
     calib._process_run_id.cache_clear()
     self.addCleanup(calib._process_run_id.cache_clear)
-    with mock.patch.dict(os.environ, {calib.RUN_ID_ENV: ""}):
-      with mock.patch.object(
-          calib.time, "time", side_effect=itertools.count(1000)
-      ):
-        first = calib.run_id()
-        self.assertEqual(calib.run_id(), first)
-      self.assertIn(str(os.getpid()), first)
-      self.assertTrue(first.endswith("-1000"), first)
-    with mock.patch.dict(os.environ, {calib.RUN_ID_ENV: "job"}):
-      self.assertEqual(calib.run_id(), "job")
+    output = _rollout_output([2, 2], [3, 8])
+    record = functools.partial(
+        calib.record_rollout,
+        directory=self.tmp,
+        prompts=["ab", "ab"],
+        rollout_output=output,
+        num_generations=2,
+        max_tokens=8,
+        pad_id=0,
+        per_host=False,
+    )
+    with mock.patch.object(
+        calib.time, "time", side_effect=itertools.count(1000)
+    ):
+      record(step=0)
+      record(step=1, run_id=None)
+    record(step=2, run_id="job")
+    runs = [line["run"] for line in self._lines()]
+    self.assertEqual(runs[1], runs[0])
+    self.assertIn(str(os.getpid()), runs[0])
+    self.assertTrue(runs[0].endswith("-1000"), runs[0])
+    self.assertEqual(runs[2], "job")
 
   def _record_on_process_one(self, broadcast, steps=(0,)):
     """Records on process 1 of 2 (per-host learner) with `broadcast`."""
-    env = {calib.RECORD_ENV: self.tmp, calib.RUN_ID_ENV: "host1-run"}
     output = _rollout_output([2, 2], [3, 8])
     with (
-        mock.patch.dict(os.environ, env),
         mock.patch.object(calib.jax, "process_index", return_value=1),
         mock.patch.object(calib.jax, "process_count", return_value=2),
         mock.patch.object(
@@ -739,6 +752,7 @@ class RecorderTest(absltest.TestCase):
     ):
       for step in steps:
         calib.record_rollout(
+            directory=self.tmp,
             prompts=["ab", "ab"],
             rollout_output=output,
             num_generations=2,
@@ -746,6 +760,7 @@ class RecorderTest(absltest.TestCase):
             pad_id=0,
             step=step,
             per_host=True,
+            run_id="host1-run",
         )
     return mocked
 
@@ -781,12 +796,23 @@ class RecorderTest(absltest.TestCase):
 class GrpoRecorderHookTest(absltest.TestCase):
   """The GRPO learner records train rollouts without changing its output."""
 
-  def _learner(self, output):
-    """A GRPO learner whose stubbed engine rolls out `output`."""
+  def _learner(self, output, routing):
+    """A GRPO learner whose stubbed engine rolls out `output`.
+
+    Args:
+      output: The rollout output of every `generate` call.
+      routing: The `PerHostRoutingConfig` of the cluster config, or None for
+        no host-local rollout config at all.
+    """
     learner = object.__new__(grpo_learner.GRPOLearner)
     engine = mock.MagicMock()
     engine.cluster_config.rollout_config = types.SimpleNamespace(
         max_tokens_to_generate=8
+    )
+    engine.cluster_config.host_local_rollout = (
+        None
+        if routing is None
+        else configs.HostLocalRolloutConfig(routing=routing)
     )
     engine.rollout.pad_id.return_value = 0
     engine.rollout.eos_id.return_value = 1
@@ -803,9 +829,9 @@ class GrpoRecorderHookTest(absltest.TestCase):
     )
     return learner
 
-  def _run(self, mode=rl_engine_lib.Mode.TRAIN):
+  def _run(self, routing, mode=rl_engine_lib.Mode.TRAIN):
     output = _rollout_output([2, 2, 4, 4], [3, 8, 1, 2])
-    learner = self._learner(output)
+    learner = self._learner(output, routing)
     example = learner._generate_and_compute_advantage(
         {"prompts": np.array(["ab", "ab", "wxyz", "wxyz"])}, mode
     )
@@ -814,13 +840,13 @@ class GrpoRecorderHookTest(absltest.TestCase):
   def test_records_without_changing_the_example(self):
     tmp = self.create_tempdir().full_path
     calib._recorders.clear()
-    with mock.patch.dict(os.environ, {calib.RECORD_ENV: ""}):
-      baseline = self._run()
-    with mock.patch.dict(
-        os.environ, {calib.RECORD_ENV: tmp, calib.RUN_ID_ENV: "job"}
-    ):
-      recorded = self._run()
-      self._run(mode=rl_engine_lib.Mode.EVAL)  # Not recorded.
+    routing = configs.PerHostRoutingConfig(record_dir=tmp, run_id="job")
+    with mock.patch.object(calib, "record_rollout") as record:
+      baseline = self._run(None)
+      self._run(configs.PerHostRoutingConfig())  # No record_dir.
+    record.assert_not_called()
+    recorded = self._run(routing)
+    self._run(routing, mode=rl_engine_lib.Mode.EVAL)  # Not recorded.
     for field in (
         "prompt_ids",
         "prompt_mask",
@@ -847,23 +873,20 @@ class GrpoRecorderHookTest(absltest.TestCase):
     )
     self.assertEqual([l["prompt_tokens"] for l in lines], [2, 4])
     self.assertEqual({l["max_tokens"] for l in lines}, {8})
+    self.assertEqual({l["run"] for l in lines}, {"job"})
 
   def test_only_process_zero_records_without_the_per_host_learner(self):
     tmp = self.create_tempdir().full_path
     calib._recorders.clear()
-    env = {calib.RECORD_ENV: tmp, calib.RUN_ID_ENV: "job"}
-    with mock.patch.dict(os.environ, env):
-      os.environ.pop("TUNIX_PER_HOST_LEARNER", None)
-      with mock.patch.object(calib.jax, "process_index", return_value=1):
-        self._run()
-      self.assertEmpty(os.listdir(tmp))
-      with (
-          mock.patch.object(calib.jax, "process_index", return_value=1),
-          mock.patch.object(
-              grpo_learner.GRPOLearner, "_per_host_learner", True
-          ),
-      ):
-        self._run()
+    routing = configs.PerHostRoutingConfig(record_dir=tmp, run_id="job")
+    with mock.patch.object(calib.jax, "process_index", return_value=1):
+      self._run(routing)
+    self.assertEmpty(os.listdir(tmp))
+    with (
+        mock.patch.object(calib.jax, "process_index", return_value=1),
+        mock.patch.object(grpo_learner.GRPOLearner, "_per_host_learner", True),
+    ):
+      self._run(routing)
     self.assertEqual(os.listdir(tmp), ["routing_observations.p1.jsonl"])
 
 

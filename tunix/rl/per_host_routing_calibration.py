@@ -18,15 +18,16 @@ The "calibrated" policy of `tunix.rl.per_host_routing` needs a FROZEN
 calibration: per-prompt completion-length history from earlier runs, prompt
 size bins, load scales and a reliability gate. This module
 
-* records its inputs: with TUNIX_PER_HOST_ROUTING_RECORD=<directory>, the GRPO
-  learner calls `record_rollout` after every train rollout, which appends one
-  JSON line per prompt group of this process's rows to
-  `<directory>/routing_observations.p<process_index>.jsonl` (unset: no effect
-  at all). The run id is TUNIX_PER_HOST_ROUTING_RUN_ID, else
+* records its inputs: with `PerHostRoutingConfig.record_dir` set (on
+  `ClusterConfig.host_local_rollout.routing`), the GRPO learner calls
+  `record_rollout` after every train rollout, which appends one JSON line per
+  prompt group of this process's rows to
+  `<record_dir>/routing_observations.p<process_index>.jsonl` (unset: no effect
+  at all). The run id is `PerHostRoutingConfig.run_id`, else
   "<hostname>-<pid>-<start time>", fixed once per process; under the per-host
   learner every process records the run id of process 0 (one broadcast when
   recording starts), because the reliability gate holds out whole runs. Set
-  TUNIX_PER_HOST_ROUTING_RECORD on every process of a run or on none;
+  `record_dir` on every process of a run or on none;
 * builds one calibration from such files (`build_calibration`, or the CLI):
 
     python -m tunix.rl.per_host_routing_calibration \\
@@ -107,8 +108,6 @@ import numpy as np
 from tunix.rl import per_host_routing
 
 VERSION = "per-host-routing-calibration/1"
-RECORD_ENV = "TUNIX_PER_HOST_ROUTING_RECORD"
-RUN_ID_ENV = "TUNIX_PER_HOST_ROUTING_RUN_ID"
 OBSERVATIONS_PREFIX = "routing_observations.p"
 OBSERVATIONS_SUFFIX = ".jsonl"
 
@@ -544,11 +543,6 @@ def _process_run_id() -> str:
   return f"{socket.gethostname()}-{os.getpid()}-{int(time.time())}"
 
 
-def run_id() -> str:
-  """TUNIX_PER_HOST_ROUTING_RUN_ID, else a value fixed once per process."""
-  return os.environ.get(RUN_ID_ENV, "").strip() or _process_run_id()
-
-
 @functools.cache
 def _run_id_of_process_zero(local_run_id: str) -> str:
   """The run id of process 0, on every process (per-host learner).
@@ -558,7 +552,7 @@ def _run_id_of_process_zero(local_run_id: str) -> str:
   broadcast fails, this process keeps its own run id.
 
   Args:
-    local_run_id: This process's `run_id()`.
+    local_run_id: This process's run id.
 
   Returns:
     Process 0's run id (at most 255 UTF-8 bytes of it).
@@ -571,9 +565,8 @@ def _run_id_of_process_zero(local_run_id: str) -> str:
     words = np.asarray(multihost_utils.broadcast_one_to_all(words))
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.warning(
-        "%s: cannot share the run id of process 0 (%r); this process records"
-        " run %s.",
-        RECORD_ENV,
+        "Routing observations: cannot share the run id of process 0 (%r);"
+        " this process records run %s.",
         e,
         local_run_id,
     )
@@ -678,8 +671,7 @@ class ObservationRecorder:
   def _disable(self, error: BaseException) -> None:
     self.disabled = True
     logging.warning(
-        "%s: routing observation recording disabled on process %d (%s): %r",
-        RECORD_ENV,
+        "Routing observation recording disabled on process %d (%s): %r",
         self.process_index,
         self.path,
         error,
@@ -756,6 +748,7 @@ _recorders_lock = threading.Lock()
 
 def record_rollout(
     *,
+    directory: str | None,
     prompts: Sequence[Any],
     rollout_output: Any,
     num_generations: int,
@@ -763,15 +756,17 @@ def record_rollout(
     pad_id: int,
     step: int,
     per_host: bool,
+    run_id: str | None = None,
 ) -> None:
-  """Records a train rollout if TUNIX_PER_HOST_ROUTING_RECORD is set.
+  """Records a train rollout in `directory`, if it is set.
 
-  A no-op when the variable is unset. Only reads its arguments and never
-  raises, so training is unchanged. Its only device computation is the
-  broadcast of process 0's run id on the first call under the per-host
-  learner.
+  A no-op without a directory. Only reads its arguments and never raises, so
+  training is unchanged. Its only device computation is the broadcast of
+  process 0's run id on the first call under the per-host learner.
 
   Args:
+    directory: The observation directory (`PerHostRoutingConfig.record_dir`),
+      or None to record nothing.
     prompts: Per-row prompts of the rollout (G consecutive rows per group).
     rollout_output: The rollout output (`tokens`, and `prompt_lengths` or
       `left_padded_prompt_tokens`).
@@ -782,15 +777,16 @@ def record_rollout(
     per_host: Whether every process rolls out its own rows (per-host
       learner); every process then records under process 0's run id.
       Otherwise all processes hold the same rows and only process 0 records.
+    run_id: The run id (`PerHostRoutingConfig.run_id`); None uses
+      "<hostname>-<pid>-<start time>", fixed once per process.
   """
-  directory = os.environ.get(RECORD_ENV, "").strip()
   if not directory:
     return
   try:
     process_index = jax.process_index()
     if not per_host and process_index != 0:
       return
-    run = run_id()
+    run = run_id or _process_run_id()
     if per_host and jax.process_count() > 1:
       run = _run_id_of_process_zero(run)
     key = (directory, process_index, run)
@@ -802,9 +798,8 @@ def record_rollout(
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.log_first_n(
         logging.WARNING,
-        "%s: routing observation not recorded: %r",
+        "Routing observation not recorded: %r",
         1,
-        RECORD_ENV,
         e,
     )
     return
@@ -822,7 +817,8 @@ def main(argv: Sequence[str] | None = None) -> int:
       prog="python -m tunix.rl.per_host_routing_calibration",
       description=(
           "Build a frozen per-host routing calibration from the observation"
-          f" files written with {RECORD_ENV}=<directory>."
+          " files written with HostLocalRolloutConfig.routing.record_dir set"
+          " (tunix.common.configs.PerHostRoutingConfig)."
       ),
   )
   parser.add_argument(

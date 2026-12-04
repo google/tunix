@@ -21,7 +21,6 @@ from concurrent import futures
 import hashlib
 import itertools
 import math
-import os
 import re
 from typing import Any, Callable, Dict, Generic, Iterable, Iterator, List, Sequence, TypeAlias, TypeVar
 
@@ -145,68 +144,32 @@ def balanced_shard_indices(
   return [sorted(b) for b in bins]
 
 
-_ROUTING_ENV = "TUNIX_PER_HOST_ROUTING"
-_ROUTING_CALIBRATION_ENV = "TUNIX_PER_HOST_ROUTING_CALIBRATION"
-_ROUTING_SEED_ENV = "TUNIX_PER_HOST_ROUTING_SEED"
-# TUNIX_PER_HOST_ROUTING values (lower-cased) that leave routing off.
-_ROUTING_OFF = ("", "0", "off", "false", "none")
-
-
-def _routing_setting() -> str | None:
-  """The TUNIX_PER_HOST_ROUTING value, or None when routing is off.
-
-  Returns:
-    The value, or None if the variable is unset or off (the default).
-    `_PerHostRouter` checks that it is one of `per_host_routing.POLICIES`.
-  """
-  value = os.environ.get(_ROUTING_ENV, "").strip()
-  return None if value.lower() in _ROUTING_OFF else value
-
-
-def _routing_seed(value: str) -> int:
-  """A TUNIX_PER_HOST_ROUTING_SEED value as an int >= 0."""
-  try:
-    seed = int(value)
-  except ValueError:
-    seed = -1
-  if seed < 0:
-    raise ValueError(f"{_ROUTING_SEED_ENV}={value!r} must be an int >= 0.")
-  return seed
-
-
-def _load_routing_calibration() -> dict[str, Any] | None:
-  """The TUNIX_PER_HOST_ROUTING_CALIBRATION calibration, or None.
+def _load_routing_calibration(path: str) -> dict[str, Any] | None:
+  """The calibration at `path` for `prompt_sharding="calibrated"`, or None.
 
   Without a usable calibration the calibrated policy gives every batch the
-  balanced shard (its planner fallback), so a missing or invalid file only
-  warns.
+  length-balanced shard (its planner fallback), so a missing or invalid file
+  only warns.
+
+  Args:
+    path: `PerHostRoutingConfig.calibration_path`.
 
   Returns:
-    The loaded calibration, or None if the variable is unset or the file
-    cannot be used.
+    The loaded calibration, or None if the file cannot be used.
   """
-  path = os.environ.get(_ROUTING_CALIBRATION_ENV, "").strip()
-  if not path:
-    logging.warning(
-        "%s=calibrated without %s: every batch gets the balanced shard.",
-        _ROUTING_ENV,
-        _ROUTING_CALIBRATION_ENV,
-    )
-    return None
   try:
     calibration = per_host_routing.load_calibration(path)
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.warning(
-        "%s: cannot use the calibration %s (%r): every batch gets the"
-        " balanced shard.",
-        _ROUTING_CALIBRATION_ENV,
+        "prompt_sharding=calibrated: cannot use the calibration %s (%r);"
+        " every batch gets the length-balanced shard.",
         path,
         e,
     )
     return None
   logging.info(
-      "%s: loaded calibration %s (sha16 %s, %d prompts with history).",
-      _ROUTING_CALIBRATION_ENV,
+      "prompt_sharding=calibrated: loaded calibration %s (sha16 %s, %d"
+      " prompts with history).",
       path,
       calibration["sha16"],
       len(calibration["history"] or {}),
@@ -215,48 +178,38 @@ def _load_routing_calibration() -> dict[str, Any] | None:
 
 
 class _PerHostRouter:
-  """One process's TUNIX_PER_HOST_ROUTING state (per-host learner).
+  """One process's calibrated prompt routing (per-host learner).
 
-  Built on the first routed batch: reads the seed and, for "calibrated", the
-  calibration once, then checks that every process routes with the same
-  TUNIX_PER_HOST_ROUTING and TUNIX_PER_HOST_ROUTING_SEED values and the same
-  calibration content. Every process plans the partition of the global batch
-  on its own, so the plans agree only if these do (and `str` of every prompt
-  is the same on every process). The values are validated after the check,
-  so a value that is wrong on some processes fails on all of them instead of
-  leaving the others waiting in the check.
+  Built on the first batch with `prompt_sharding="calibrated"`: loads the
+  calibration once, then checks that every process routes with the same seed
+  and the same calibration content. Every process plans the partition of the
+  global batch on its own, so the plans agree only if these do (and `str` of
+  every prompt is the same on every process).
   """
 
-  def __init__(self, setting: str):
-    seed_text = os.environ.get(_ROUTING_SEED_ENV, "").strip() or "0"
-    self._calibration = (
-        _load_routing_calibration() if setting == "calibrated" else None
-    )
+  def __init__(self, config: rl_engine_lib.PerHostRoutingConfig):
+    # `HostLocalRolloutConfig` requires it for "calibrated".
+    assert config.calibration_path is not None
+    self._seed = int(config.seed)
+    self._calibration = _load_routing_calibration(config.calibration_path)
     # (policy used, fallback reasons) of the last routed batch.
     self._status = None
-    self._check_processes_agree(setting, seed_text)
-    if setting not in per_host_routing.POLICIES:
-      raise ValueError(
-          f"{_ROUTING_ENV}={setting!r}: expected off or one of"
-          f" {', '.join(per_host_routing.POLICIES)}."
-      )
-    self._policy = setting
-    self._seed = _routing_seed(seed_text)
+    self._check_processes_agree()
 
-  def _check_processes_agree(self, setting: str, seed_text: str) -> None:
-    """Asserts that all processes have these values and calibration content."""
+  def _check_processes_agree(self) -> None:
+    """Asserts that all processes have this seed and calibration content."""
     sha16 = None
     if self._calibration is not None:
       sha16 = per_host_routing.calibration_sha16(self._calibration)
     digest = hashlib.sha256(
-        f"{setting}|{seed_text}|{sha16}".encode("utf-8")
+        f"calibrated|{self._seed}|{sha16}".encode("utf-8")
     ).digest()
     multihost_utils.assert_equal(
         np.frombuffer(digest[:16], dtype=np.uint32),
         fail_message=(
-            f"{_ROUTING_ENV}: the processes route with different settings;"
-            f" this process has {_ROUTING_ENV}={setting!r},"
-            f" {_ROUTING_SEED_ENV}={seed_text!r}, calibration sha16={sha16}"
+            "prompt_sharding=calibrated: the processes route with different"
+            f" settings; this process has routing.seed={self._seed},"
+            f" calibration sha16={sha16}"
         ),
     )
 
@@ -266,9 +219,9 @@ class _PerHostRouter:
     """This process's sorted rows of a global batch, or None to fall back.
 
     Fails closed: if routing raises, logs a rate-limited warning and returns
-    None, and the batch gets the shard it would get without
-    TUNIX_PER_HOST_ROUTING. Every process routes the same batch with the same
-    settings, so all processes fall back together.
+    None, and the batch gets the length-balanced shard. Every process routes
+    the same batch with the same settings, so all processes fall back
+    together.
 
     Args:
       prompts: The global batch's prompts.
@@ -284,20 +237,17 @@ class _PerHostRouter:
           num_generations,
           self._calibration,
           self._seed,
-          self._policy,
+          "calibrated",
       )
       indices = shards[jax.process_index()]
     except Exception as e:  # pylint: disable=broad-exception-caught
       self._status = None
       logging.log_every_n(
           logging.WARNING,
-          "%s=%s failed (%r): the batch gets the shard it would get without"
-          " %s.",
+          "prompt_sharding=calibrated: routing failed (%r); the batch gets the"
+          " length-balanced shard.",
           100,
-          _ROUTING_ENV,
-          self._policy,
           e,
-          _ROUTING_ENV,
       )
       return None
     # INFO when the policy used or a fallback reason changes, else DEBUG;
@@ -308,10 +258,9 @@ class _PerHostRouter:
     )
     logging.log(
         logging.INFO if status != self._status else logging.DEBUG,
-        "%s=%s: %s shard (fallbacks: %s); prompt groups per process %s, %s"
-        " with calibration history, %s out of the calibrated size range.",
-        _ROUTING_ENV,
-        self._policy,
+        "prompt_sharding=calibrated: %s shard (fallbacks: %s); prompt groups"
+        " per process %s, %s with calibration history, %s out of the"
+        " calibrated size range.",
         plan.policy_used,
         "; ".join(plan.fallback_chain) or "none",
         list(plan.counts),
@@ -456,7 +405,7 @@ class RLLearner(abc.ABC, Generic[TConfig]):
   # Whether `train` runs the per-host learner (host-local rollout).
   _per_host_learner: bool = False
 
-  # TUNIX_PER_HOST_ROUTING state, built on the first routed batch.
+  # Calibrated routing state, built on the first calibrated batch.
   _per_host_router: _PerHostRouter | None = None
 
   def _uses_reward_model(self) -> bool:
@@ -1217,18 +1166,16 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     stride. "length_balanced" takes this process's part of
     `balanced_shard_indices` over the prompt lengths: the per-host rollouts
     end together, so fewer hosts wait at the train step for the host with the
-    longest prompts. Same rows per process; the union is unchanged.
+    longest prompts. "calibrated" takes this process's part of the
+    `per_host_routing` plan, which places the prompt groups by their predicted
+    rollout cost from a frozen calibration (`PerHostRoutingConfig`); if the
+    planner fails, the batch gets the "length_balanced" shard. Same rows per
+    process; the union is unchanged.
 
-    TUNIX_PER_HOST_ROUTING=calibrated|balanced|stride supersedes it with the
-    `per_host_routing` planner: "calibrated" places prompt groups by their
-    predicted rollout cost from a frozen calibration
-    (TUNIX_PER_HOST_ROUTING_CALIBRATION; seed TUNIX_PER_HOST_ROUTING_SEED),
-    "balanced" and "stride" are the two shards above. If routing fails, the
-    batch gets the shard it would get without TUNIX_PER_HOST_ROUTING. Set
-    every TUNIX_PER_HOST_ROUTING* variable identically on all processes: the
-    first routed batch compares the settings across processes, and a process
-    with routing off does not take part in that check, so a process that has
-    routing off while the others have it on can hang the first batch.
+    With "calibrated", the first batch compares the routing seed and the
+    calibration content across processes, a collective that processes with
+    another `prompt_sharding` do not join: set `prompt_sharding` identically
+    on all processes, or the first batch can hang.
 
     Args:
       batch: A global batch.
@@ -1238,31 +1185,31 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     """
     indices = None
     host_local_rollout = self.rl_engine.cluster_config.host_local_rollout
-    setting = _routing_setting()
     # A batch without prompts gets the error of `shard_batch_by_process`.
-    if setting is not None and isinstance(batch, dict) and "prompts" in batch:
-      if self._per_host_router is None:
-        self._per_host_router = _PerHostRouter(setting)
-      indices = self._per_host_router.shard_indices(
-          batch["prompts"],  # pyrefly: ignore[bad-argument-type]
-          self._num_generations(),
-      )
     if (
-        indices is None
-        and host_local_rollout is not None
-        and host_local_rollout.prompt_sharding == "length_balanced"
+        host_local_rollout is not None
         and isinstance(batch, dict)
         and "prompts" in batch
     ):
-      lengths = []
-      for prompt in batch["prompts"]:  # pyrefly: ignore[not-iterable]
-        try:
-          lengths.append(len(prompt))
-        except TypeError:
-          lengths.append(0)
-      indices = balanced_shard_indices(lengths, jax.process_count())[
-          jax.process_index()
-      ]
+      sharding = host_local_rollout.prompt_sharding
+      if sharding == "calibrated":
+        if self._per_host_router is None:
+          self._per_host_router = _PerHostRouter(host_local_rollout.routing)
+        indices = self._per_host_router.shard_indices(
+            batch["prompts"],  # pyrefly: ignore[bad-argument-type]
+            self._num_generations(),
+        )
+      # "length_balanced", and the fallback of "calibrated".
+      if indices is None and sharding in ("length_balanced", "calibrated"):
+        lengths = []
+        for prompt in batch["prompts"]:  # pyrefly: ignore[not-iterable]
+          try:
+            lengths.append(len(prompt))
+          except TypeError:
+            lengths.append(0)
+        indices = balanced_shard_indices(lengths, jax.process_count())[
+            jax.process_index()
+        ]
     return shard_batch_by_process(
         batch, jax.process_index(), jax.process_count(), indices
     )

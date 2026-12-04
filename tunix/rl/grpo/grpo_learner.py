@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import Iterable, List, Sequence, TypeVar
 
 import flax
@@ -182,11 +181,12 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
   ) -> None:
     """Records a train rollout for a routing calibration, if enabled.
 
-    With TUNIX_PER_HOST_ROUTING_RECORD set, appends this process's prompt
-    groups and completion lengths to its observation file (see
-    `per_host_routing_calibration`). Only reads the rollout output on the
-    host and never raises; training is unchanged. Under the per-host learner
-    the first call broadcasts the run id of process 0.
+    With `ClusterConfig.host_local_rollout.routing.record_dir` set, appends
+    this process's prompt groups and completion lengths to its observation
+    file (see `PerHostRoutingConfig` and `per_host_routing_calibration`). Only
+    reads the rollout output on the host and never raises; training is
+    unchanged. Under the per-host learner the first call broadcasts the run id
+    of process 0.
 
     Args:
       mode: The rollout mode; only train rollouts are recorded.
@@ -195,13 +195,20 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
       max_tokens: The completion token cap of the rollout.
       pad_value: The pad id of the rollout's prompt tokens.
     """
-    if mode != rl_engine_lib.Mode.TRAIN or not os.environ.get(
-        "TUNIX_PER_HOST_ROUTING_RECORD"
+    host_local_rollout = self.rl_engine.cluster_config.host_local_rollout
+    if (
+        mode != rl_engine_lib.Mode.TRAIN
+        or not isinstance(
+            host_local_rollout, rl_engine_lib.HostLocalRolloutConfig
+        )
+        or host_local_rollout.routing.record_dir is None
     ):
       return
     from tunix.rl import per_host_routing_calibration  # pylint: disable=g-import-not-at-top
 
     per_host_routing_calibration.record_rollout(
+        directory=host_local_rollout.routing.record_dir,
+        run_id=host_local_rollout.routing.run_id,
         prompts=prompts,
         rollout_output=rollout_output,
         num_generations=self.algo_config.num_generations,

@@ -14,9 +14,10 @@
 
 """Calibrated prompt-group routing for the per-host learner.
 
-Under the per-host learner (TUNIX_PER_HOST_LEARNER=1) every JAX process takes
-a shard of the same global prompt batch, rolls it out on its own engine and
-then waits at the shared train step for the slowest process. This module
+Under the per-host learner (multi-process host-local rollout, see
+`ClusterConfig.host_local_rollout`) every JAX process takes a shard of the
+same global prompt batch, rolls it out on its own engine and then waits at
+the shared train step for the slowest process. This module
 decides which process (owner) rolls out which prompt group. It is a pure,
 deterministic planner: no I/O, no clocks, no random state, no communication
 and no use of the built-in `hash`. Every process runs `plan` on the identical
@@ -38,8 +39,12 @@ Policies:
   (the remainder, if any, rotates with the seed).
 * "balanced": the length-balanced snake partition over prompt characters,
   identical to `rl_learner.balanced_shard_indices`
-  (TUNIX_PER_HOST_BALANCED_SHARD=1).
-* "stride": the `[process_index::process_count]` stride.
+  (`HostLocalRolloutConfig.prompt_sharding="length_balanced"`).
+* "stride": the `[process_index::process_count]` stride
+  (`prompt_sharding="stride"`, the default).
+
+The learner runs this planner for `prompt_sharding="calibrated"` only; the
+other two policies are its fallbacks.
 
 Fallbacks (recorded in `Plan.fallback_chain`): "calibrated" runs "balanced"
 instead when the calibration is missing or unusable, when its decode
@@ -702,7 +707,7 @@ def route_indices(
   `prompt_key(prompt)`; its group id is that key for the first occurrence of
   the prompt in the batch and "<key>#<k>" for its k-th repeat. The prompt
   size is `len(prompt)` characters (0 if it has no length), as for
-  TUNIX_PER_HOST_BALANCED_SHARD=1; the calibrated policy converts it to
+  `prompt_sharding="length_balanced"`; the calibrated policy converts it to
   tokens with the calibrated tokens per char.
 
   Args:
