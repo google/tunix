@@ -1692,5 +1692,373 @@ class OrderDevicesIciRingTest(_IciRingAssertions, parameterized.TestCase):
       mesh.order_devices_ici_ring(_chip_box(nx, ny))
 
 
+class CreateMeshDeviceOrderTest(_IciRingAssertions, absltest.TestCase):
+
+  def test_ici_ring_gives_each_dp_row_its_own_closed_ring(self):
+    # 4x2 face, ids 4y + x. Cutting the face's 8-chip ring into two rows of
+    # 4 leaves two open 1x4 lines; ici_ring allocates one 2x2 box per row.
+    devices = _chip_box(4, 2)
+    full_ring = mesh.order_devices_ici_ring(devices)
+    for half in (full_ring[:4], full_ring[4:]):
+      first, last = half[0].coords, half[-1].coords
+      self.assertEqual(sum(abs(a - b) for a, b in zip(first, last)), 3)
+
+    created = mesh.create_mesh(
+        (2, 4), ("data", "model"), devices=devices, device_order="ici_ring"
+    )
+
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 5, 4], [2, 3, 7, 6]])
+    self.assertEqual(created.axis_names, ("data", "model"))
+    self.assert_rows_are_closed_ici_rings(created)
+    rows = [set(_ids(row)) for row in created.devices]
+    self.assertEmpty(rows[0] & rows[1])
+
+  def test_ici_ring_rows_on_a_2x4_face(self):
+    created = mesh.create_mesh(
+        (2, 4),
+        ("data", "model"),
+        devices=_chip_box(2, 4),
+        device_order="ici_ring",
+    )
+
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 3, 2], [4, 5, 7, 6]])
+
+  def test_ici_ring_dual_core_rows_hold_whole_chips(self):
+    devices = _chip_box(2, 2, cores=2, device_kind="TPU v5p")
+
+    created = mesh.create_mesh(
+        (2, 4), ("data", "model"), devices=devices, device_order="ici_ring"
+    )
+
+    # Row 0: chips (0,0) and (1,0); row 1: chips (0,1) and (1,1).
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 3, 2], [4, 5, 7, 6]])
+    self.assert_rows_are_closed_ici_rings(created)
+
+  def test_ici_ring_with_one_row_orders_the_whole_pool(self):
+    created = mesh.create_mesh(
+        (1, 8),
+        ("data", "model"),
+        devices=_chip_box(2, 4),
+        device_order="ici_ring",
+    )
+
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 3, 5, 7, 6, 4, 2]])
+
+  def test_ici_ring_rejects_a_face_without_a_ring(self):
+    with self.assertRaisesRegex(ValueError, "no closed 1-hop cycle"):
+      mesh.create_mesh(
+          (1, 9),
+          ("data", "model"),
+          devices=_chip_box(3, 3),
+          device_order="ici_ring",
+      )
+
+  def test_ici_ring_rejects_rows_without_a_contiguous_box(self):
+    # On an 8x1 line no row of 4 chips is a supported box with a ring.
+    with self.assertRaisesRegex(ValueError, "contiguous whole-chip boxes"):
+      mesh.create_mesh(
+          (2, 4),
+          ("data", "model"),
+          devices=_chip_box(8, 1),
+          device_order="ici_ring",
+      )
+
+  def test_ici_ring_without_devices_allocates_from_jax_devices(self):
+    with mock.patch.object(
+        jax, "devices", return_value=_chip_box(4, 2)
+    ), mock.patch.object(jax, "device_count", return_value=8):
+      created = mesh.create_mesh(
+          (1, 4), ("data", "model"), device_order="ici_ring"
+      )
+
+    # A 2x2 box, not the first four devices (a 1x4 line).
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 5, 4]])
+
+  def test_preserve_is_the_default(self):
+    devices = _chip_box(2, 2)
+
+    default = mesh.create_mesh((1, 4), ("data", "model"), devices=devices)
+    explicit = mesh.create_mesh(
+        (1, 4), ("data", "model"), devices=devices, device_order="preserve"
+    )
+
+    self.assertEqual(default.device_ids.tolist(), [[0, 1, 2, 3]])
+    self.assertEqual(explicit.device_ids.tolist(), [[0, 1, 2, 3]])
+
+  def test_unknown_device_order_is_rejected(self):
+    with self.assertRaisesRegex(ValueError, "device_order must be one of"):
+      mesh.create_mesh(
+          (1, 4),
+          ("data", "model"),
+          devices=_chip_box(2, 2),
+          device_order="snake",
+      )
+
+  def test_auto_without_devices_is_jax_make_mesh(self):
+    expected_mesh = object()
+    with mock.patch.object(
+        jax, "device_count", return_value=4
+    ), mock.patch.object(
+        jax, "make_mesh", return_value=expected_mesh
+    ) as make_mesh_mock:
+      created = mesh.create_mesh((2, 2), ("x", "y"), device_order="auto")
+
+    make_mesh_mock.assert_called_once_with(
+        (2, 2), ("x", "y"), axis_types=(jax.sharding.AxisType.Auto,) * 2
+    )
+    self.assertIs(created, expected_mesh)
+
+  def test_auto_keeps_a_jax_layout_whose_rows_are_rings(self):
+    devices = _chip_box(2, 2)
+    jax_layout = _mesh_from([devices[i] for i in (0, 1, 3, 2)], (1, 4))
+
+    with mock.patch.object(
+        jax, "make_mesh", return_value=jax_layout
+    ) as make_mesh_mock:
+      created = mesh.create_mesh(
+          (1, 4), ("data", "model"), devices=devices, device_order="auto"
+      )
+
+    self.assertIs(created, jax_layout)
+    make_mesh_mock.assert_called_once_with(
+        (1, 4),
+        ("data", "model"),
+        axis_types=(jax.sharding.AxisType.Auto,) * 2,
+        devices=devices,
+    )
+
+  def test_auto_replaces_a_jax_layout_whose_rows_are_not_rings(self):
+    # jax lays a dual-core v5p 2x2x1 face out as chips (0,0) (0,1) (1,0)
+    # (1,1): the (0,1) -> (1,0) step is a diagonal.
+    devices = _chip_box(2, 2, cores=2, device_kind="TPU v5p")
+    by_chip_core = {(d.coords[:2], d.core_on_chip): d for d in devices}
+    jax_order = [
+        by_chip_core[(chip, core)]
+        for chip in ((0, 0), (0, 1), (1, 0), (1, 1))
+        for core in (0, 1)
+    ]
+    jax_layout = _mesh_from(jax_order, (1, 8))
+
+    with mock.patch.object(jax, "make_mesh", return_value=jax_layout):
+      created = mesh.create_mesh(
+          (1, 8), ("data", "model"), devices=devices, device_order="auto"
+      )
+
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 3, 2, 6, 7, 5, 4]])
+
+  def test_auto_replaces_jax_rows_that_are_open_paths(self):
+    # One 8-chip ring of a 4x2 face cut into two rows (what jax gives for
+    # (2, 4)): each row is an open 1x4 line.
+    devices = _chip_box(4, 2)
+    jax_layout = _mesh_from(
+        [devices[i] for i in (0, 1, 2, 3, 7, 6, 5, 4)], (2, 4)
+    )
+
+    with mock.patch.object(jax, "make_mesh", return_value=jax_layout):
+      created = mesh.create_mesh(
+          (2, 4), ("data", "model"), devices=devices, device_order="auto"
+      )
+
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 5, 4], [2, 3, 7, 6]])
+
+  def test_auto_rejects_jax_rows_that_split_chips(self):
+    # Each row takes one core of every chip of a dual-core 1x2 face.
+    devices = _chip_box(2, 1, cores=2, device_kind="TPU v5p")
+    jax_layout = _mesh_from([devices[i] for i in (0, 2, 1, 3)], (2, 2))
+
+    with mock.patch.object(jax, "make_mesh", return_value=jax_layout):
+      created = mesh.create_mesh(
+          (2, 2), ("data", "model"), devices=devices, device_order="auto"
+      )
+
+    self.assertEqual(created.device_ids.tolist(), [[0, 1], [2, 3]])
+
+  def test_auto_uses_the_ring_when_jax_make_mesh_fails(self):
+    with mock.patch.object(
+        jax, "make_mesh", side_effect=NotImplementedError("no assignment")
+    ):
+      created = mesh.create_mesh(
+          (1, 4),
+          ("data", "model"),
+          devices=_chip_box(2, 2),
+          device_order="auto",
+      )
+
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 3, 2]])
+
+  def test_auto_keeps_the_jax_layout_when_no_ring_exists(self):
+    devices = _chip_box(2, 2, 2)
+    jax_layout = _mesh_from(devices, (1, 8))
+
+    with mock.patch.object(jax, "make_mesh", return_value=jax_layout):
+      created = mesh.create_mesh(
+          (1, 8), ("data", "model"), devices=devices, device_order="auto"
+      )
+
+    self.assertIs(created, jax_layout)
+
+  def test_auto_falls_back_to_a_plain_reshape(self):
+    devices = _chip_box(2, 2, 2)
+
+    with mock.patch.object(jax, "make_mesh", side_effect=ValueError("no")):
+      created = mesh.create_mesh(
+          (1, 8), ("data", "model"), devices=devices, device_order="auto"
+      )
+
+    self.assertEqual(created.device_ids.tolist(), [list(range(8))])
+    self.assertEqual(created.axis_types, (jax.sharding.AxisType.Auto,) * 2)
+
+  def test_auto_keeps_the_jax_layout_for_devices_without_coords(self):
+    class CpuLikeDevice:
+
+      def __init__(self, device_id):
+        self.id = device_id
+
+    devices = [CpuLikeDevice(i) for i in range(4)]
+    jax_layout = _mesh_from(devices, (2, 2))
+
+    with mock.patch.object(jax, "make_mesh", return_value=jax_layout):
+      created = mesh.create_mesh(
+          (2, 2), ("data", "model"), devices=devices, device_order="auto"
+      )
+
+    self.assertIs(created, jax_layout)
+
+  def test_auto_with_the_real_jax_make_mesh(self):
+    for name, devices, shape in (
+        (
+            "v5p_dual_core_2x2x1",
+            _chip_box(2, 2, cores=2, device_kind="TPU v5p"),
+            (1, 8),
+        ),
+        ("v5e_4x2_two_rows", _chip_box(4, 2), (2, 4)),
+        ("v5e_2x2", _chip_box(2, 2), (1, 4)),
+    ):
+      with self.subTest(name):
+        created = mesh.create_mesh(
+            shape, ("data", "model"), devices=devices, device_order="auto"
+        )
+        self.assert_rows_are_closed_ici_rings(created)
+
+
+class CreateHostLocalMeshTest(_IciRingAssertions, absltest.TestCase):
+
+  def test_keeps_the_source_mesh_subslice(self):
+    # 8 local devices on a 4x2 face. The rollout mesh holds the 2x2 box at
+    # x=2..3 (ids 2 3 6 7); the trainer holds the rest.
+    local_devices = _chip_box(4, 2)
+    rollout_mesh = _mesh_from(
+        [local_devices[i] for i in (2, 3, 6, 7)], (1, 4), ("fsdp", "tp")
+    )
+
+    with mock.patch.object(
+        jax, "local_devices", return_value=local_devices
+    ), mock.patch.object(jax, "process_index", return_value=0):
+      created = mesh.create_host_local_mesh(
+          (1, 4), ("data", "model"), source_mesh=rollout_mesh
+      )
+
+    self.assertCountEqual(_ids(created.devices.flat), [2, 3, 6, 7])
+    self.assert_rows_are_closed_ici_rings(created)
+
+  def test_takes_this_process_devices_from_a_multi_process_mesh(self):
+    host0 = _chip_box(2, 2, process_index=0)
+    host1 = [
+        _FakeTpuDevice(4 + d.id, (d.coords[0] + 2, d.coords[1], 0), 0, 1)
+        for d in _chip_box(2, 2)
+    ]
+    rollout_mesh = _mesh_from(host0 + host1, (2, 4), ("fsdp", "tp"))
+
+    for process_index, expected in ((0, [[0, 1, 3, 2]]), (1, [[4, 5, 7, 6]])):
+      with self.subTest(process_index=process_index), mock.patch.object(
+          jax, "process_index", return_value=process_index
+      ):
+        created = mesh.create_host_local_mesh(
+            (1, 4),
+            ("data", "model"),
+            source_mesh=rollout_mesh,
+            device_order="ici_ring",
+        )
+        self.assertEqual(created.device_ids.tolist(), expected)
+
+  def test_allocates_a_box_instead_of_a_prefix(self):
+    # The first 4 devices of a 4x2 face are a 1x4 line without a ring; the
+    # allocator picks the 2x2 box ids 0 1 4 5.
+    with mock.patch.object(jax, "local_devices", return_value=_chip_box(4, 2)):
+      created = mesh.create_host_local_mesh(
+          (1, 4), ("data", "model"), device_order="ici_ring"
+      )
+
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 5, 4]])
+
+  def test_dp2_tp4_over_all_local_devices(self):
+    with mock.patch.object(jax, "local_devices", return_value=_chip_box(4, 2)):
+      created = mesh.create_host_local_mesh(
+          (2, 4), ("data", "model"), device_order="ici_ring"
+      )
+
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 5, 4], [2, 3, 7, 6]])
+
+  def test_devices_take_precedence_over_the_source_mesh(self):
+    devices = _chip_box(2, 2)
+    # Devices without a process_index count as local.
+    del devices[0].process_index
+    other_mesh = _mesh_from(_chip_box(4, 2), (1, 8))
+
+    with mock.patch.object(jax, "process_index", return_value=0):
+      created = mesh.create_host_local_mesh(
+          (1, 4),
+          ("data", "model"),
+          source_mesh=other_mesh,
+          devices=devices,
+          device_order="ici_ring",
+      )
+
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 3, 2]])
+    self.assertTrue(all(d in devices for d in created.devices.flat))
+
+  def test_default_device_order_is_auto(self):
+    devices = _chip_box(2, 2)
+    with mock.patch.object(
+        mesh, "create_mesh", wraps=mesh.create_mesh
+    ) as create_mesh_mock:
+      mesh.create_host_local_mesh((1, 4), ("data", "model"), devices=devices)
+
+    create_mesh_mock.assert_called_once_with(
+        (1, 4), ("data", "model"), devices=devices, device_order="auto"
+    )
+
+  def test_rejects_devices_of_other_processes(self):
+    devices = _chip_box(2, 2) + [_FakeTpuDevice(4, (2, 0, 0), 0, 1)]
+
+    with mock.patch.object(jax, "process_index", return_value=0):
+      with self.assertRaisesRegex(ValueError, "other processes"):
+        mesh.create_host_local_mesh((1, 4), ("data", "model"), devices=devices)
+
+  def test_rejects_a_source_mesh_without_local_devices(self):
+    rollout_mesh = _mesh_from(_chip_box(2, 2, process_index=1), (1, 4))
+
+    with mock.patch.object(jax, "process_index", return_value=0):
+      with self.assertRaisesRegex(ValueError, "no devices of process 0"):
+        mesh.create_host_local_mesh(
+            (1, 4), ("data", "model"), source_mesh=rollout_mesh
+        )
+
+  def test_rejects_a_mesh_larger_than_the_pool(self):
+    with self.assertRaisesRegex(ValueError, "needs 8 devices"):
+      mesh.create_host_local_mesh(
+          (2, 4), ("data", "model"), devices=_chip_box(2, 2)
+      )
+
+  def test_rejects_an_unknown_allocation_policy(self):
+    with self.assertRaisesRegex(ValueError, "allocation_policy"):
+      mesh.create_host_local_mesh(
+          (1, 4),
+          ("data", "model"),
+          devices=_chip_box(2, 2),
+          allocation_policy="bogus",
+      )
+
+
 if __name__ == "__main__":
   absltest.main()
