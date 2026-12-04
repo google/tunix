@@ -19,6 +19,9 @@
 #
 # Usage:
 #   bash launcher.sh [--dry-run] [section.key=value ...]
+# Evaluate on 512 maps generated from another seed (`eval_config` in
+# `frozenlake.yaml`), without training:
+#   bash launcher.sh run_mode=eval
 
 set -Eeuo pipefail
 

@@ -71,16 +71,13 @@ and the `eval_config` settings, to the training command. `eval_config` holds
 only what differs from training (see `launch/common/base_dist_config.yaml`);
 the turn limit, the model, and the environment are the training keys.
 
-One greedy attempt per SWE-Bench Verified task, with the model the rollout
-workers load at startup (`model_config.model_id`):
+`deepswe.yaml` sets the evaluation dataset (`eval_config.data_config`):
+SWE-Bench Verified, in order. One greedy attempt per task, with the model the
+rollout workers load at startup (`model_config.model_id`) and a 30-turn limit:
 
 ```bash
 bash tunix/dist_rl/examples/deepswe_dist/launcher.sh \
-  run_mode=eval \
-  eval_config.data_config.dataset_name=R2E-Gym/SWE-Bench-Verified \
-  eval_config.data_config.split=test \
-  eval_config.data_config.shuffle=false \
-  agentic_grpo_config.max_turns=30 env_kwargs.max_steps=30
+  run_mode=eval agentic_grpo_config.max_turns=30 env_kwargs.max_steps=30
 ```
 
 `eval_config.attempts_per_prompt=4 eval_config.temperature=0.7` samples four

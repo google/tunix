@@ -49,15 +49,15 @@ NodeRole = Literal["trainer", "rollout", "inference"]
 # Every process of a run: the orchestrator and the worker nodes.
 ProcessRole = resolve_config.ProcessRole
 
-# Environment variable that `k8s.sh` or an external launcher
-# (`cluster_config.target: external`) sets to each rollout replica's index
-# (0-based) when `cluster_config.rollout_replicas > 1`, instead of giving each
-# replica its own config.
+# Environment variable that `k8s.sh`, `local.sh` (for an evaluation's rollout
+# replicas), or an external launcher (`cluster_config.target: external`) sets to
+# each rollout replica's index (0-based) when `cluster_config.rollout_replicas >
+# 1`, instead of giving each replica its own config.
 ROLLOUT_REPLICA_ENV = "DIST_RL_ROLLOUT_REPLICA"
-# Environment variable holding the worker's gRPC port on
-# `cluster_config.target: external`, where the launcher assigns each process
-# its own port (e.g. one a job scheduler allocates), instead of giving each
-# worker its own config.
+# Environment variable holding the worker's gRPC port where several workers
+# share one config on one host: every worker on `cluster_config.target:
+# external`, where the launcher assigns each process its own port (e.g. one a
+# job scheduler allocates), and each rollout replica `local.sh` starts.
 WORKER_PORT_ENV = "DIST_RL_WORKER_PORT"
 
 # Marker that starts the resolved-config log line, so the record can be found in
@@ -339,11 +339,10 @@ def worker_id(
   launcher's value). On `target: local` and `target: external` it is the fixed
   `local_worker_id`, which keeps the ids stable across users.
 
-  With several rollout replicas (`cluster_config.rollout_replicas > 1`, which
-  `target: local` rejects), each rollout replica takes its index from
-  `ROLLOUT_REPLICA_ENV`, so the replicas share one config: on k8s it appends
-  `-<index>` to its id, matching its JobSet name; on external its id is
-  `rollout-<index>`.
+  With several rollout replicas (`cluster_config.rollout_replicas > 1`), each
+  rollout replica takes its index from `ROLLOUT_REPLICA_ENV`, so the replicas
+  share one config: on k8s it appends `-<index>` to its id, matching its JobSet
+  name; on local and external its id is `rollout-<index>`.
 
   Args:
     hp: Validated distributed RL configuration.
@@ -371,8 +370,8 @@ def worker_id(
   if ROLLOUT_REPLICA_ENV not in os.environ:
     raise ValueError(
         f"{ROLLOUT_REPLICA_ENV} must be set on each rollout replica when"
-        f" cluster_config.rollout_replicas={replicas} (k8s.sh or the external"
-        " launcher sets it)."
+        f" cluster_config.rollout_replicas={replicas} (local.sh, k8s.sh or"
+        " the external launcher sets it)."
     )
   raw_replica = os.environ[ROLLOUT_REPLICA_ENV]
   if not raw_replica.isdecimal():
@@ -395,9 +394,11 @@ def worker_id(
 def service_port(hp: resolve_config.DistHyperParameters, role: NodeRole) -> int:
   """Returns the node's gRPC port.
 
-  On `cluster_config.target: external` the launcher assigns each worker its
-  port in `WORKER_PORT_ENV`, since every process gets the same config. On the
-  other targets the port is `cluster_config.roles.<role>.port`.
+  The launcher assigns a worker its port in `WORKER_PORT_ENV` when several
+  workers share one config on one host: every worker on
+  `cluster_config.target: external`, and each rollout replica that `local.sh`
+  starts when `cluster_config.rollout_replicas > 1`. Otherwise the port is
+  `cluster_config.roles.<role>.port`.
 
   Args:
     hp: Validated distributed RL configuration.
@@ -407,24 +408,32 @@ def service_port(hp: resolve_config.DistHyperParameters, role: NodeRole) -> int:
     The port.
 
   Raises:
-    ValueError: If `WORKER_PORT_ENV` is unset or not a port number on
-      `target: external`, or set on another target.
+    ValueError: If `WORKER_PORT_ENV` is unset or not a port number where the
+      launcher assigns the port, or set elsewhere.
   """
   cluster = hp.config_mapping("cluster_config")
   target = cluster["target"]
-  if target != "external":
+  if target == "external":
+    where = "cluster_config.target=external"
+  elif (
+      target == "local"
+      and role == "rollout"
+      and int(cluster["rollout_replicas"]) > 1
+  ):
+    where = "each rollout replica of cluster_config.target=local"
+  else:
     if WORKER_PORT_ENV in os.environ:
       raise ValueError(
-          f"{WORKER_PORT_ENV} is only for cluster_config.target=external; on"
-          f" target {target!r} the node listens on"
-          f" cluster_config.roles.{role}.port."
-          f" Unset {WORKER_PORT_ENV}."
+          f"{WORKER_PORT_ENV} is only for cluster_config.target=external and"
+          " the rollout replicas of cluster_config.target=local; this"
+          f" {role} node on target {target!r} listens on"
+          f" cluster_config.roles.{role}.port. Unset {WORKER_PORT_ENV}."
       )
     return int(cluster["roles"][role]["port"])
   if WORKER_PORT_ENV not in os.environ:
     raise ValueError(
-        f"{WORKER_PORT_ENV} must be set on cluster_config.target=external,"
-        " where the launcher assigns each worker its gRPC port."
+        f"{WORKER_PORT_ENV} must be set on {where}, where the launcher assigns"
+        " each worker its gRPC port."
     )
   port = os.environ[WORKER_PORT_ENV]
   if not port.isdecimal() or not 0 < int(port) <= 65535:

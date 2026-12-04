@@ -38,27 +38,82 @@ ORCHESTRATOR_LOG="${LOG_ROOT}/orchestrator.log"
 SHUTDOWN_SIGNAL_COUNT=0
 DRAIN_START_SECONDS=0
 FORCE_KILL=0
+# Set when auto-detect changed `ROLLOUT_REPLICAS`, which every node then gets.
+AUTO_ROLLOUT_REPLICAS=0
+# One entry per rollout replica, filled as they start.
+ROLLOUT_PIDS=()
+ROLLOUT_PORTS=()
+ROLLOUT_LOGS=()
 
-if is_true "${LOCAL_AUTO_DETECT_DEVICES:-false}"; then
+# An evaluation starts no trainer, so auto-detect runs as many rollout
+# replicas as the detected devices hold, each on the devices its mesh spans
+# (`ROLLOUT_MESH_DEVICES`), rather than one rollout on half of them.
+select_eval_rollout_devices() {
+  local detected=("$@")
+  local count="${#detected[@]}"
+  if (( ROLLOUT_MESH_DEVICES < 1 || ROLLOUT_MESH_DEVICES > count )); then
+    echo "Error: run_mode=eval: the rollout mesh (rollout_model_config.mesh) spans ${ROLLOUT_MESH_DEVICES} devices; ${count} were detected." >&2
+    exit 1
+  fi
+  local configured_replicas="${ROLLOUT_REPLICAS}"
+  ROLLOUT_REPLICAS=$(( count / ROLLOUT_MESH_DEVICES ))
+  if [[ -n "${MIN_ROLLOUT_REPLICAS}" ]] && (( ROLLOUT_REPLICAS < MIN_ROLLOUT_REPLICAS )); then
+    echo "Error: run_mode=eval: the ${count} detected devices hold ${ROLLOUT_REPLICAS} rollout replica(s) of ${ROLLOUT_MESH_DEVICES} devices, fewer than cluster_config.min_rollout_replicas=${MIN_ROLLOUT_REPLICAS}." >&2
+    exit 1
+  fi
+  if (( ROLLOUT_REPLICAS != configured_replicas )); then
+    AUTO_ROLLOUT_REPLICAS=1
+  fi
+  local used=$(( ROLLOUT_REPLICAS * ROLLOUT_MESH_DEVICES ))
+  LOCAL_ROLLOUT_DEVICES="$(IFS=,; echo "${detected[*]:0:used}")"
+  echo "Evaluation: ${ROLLOUT_REPLICAS} rollout replica(s) of ${ROLLOUT_MESH_DEVICES} devices on [${LOCAL_ROLLOUT_DEVICES}] (${used} of ${count} detected)."
+  if (( used < count )); then
+    echo "Note: $((count - used)) detected devices stay idle; they are fewer than one rollout mesh (rollout_model_config.mesh)."
+  fi
+}
+
+# Sets `DETECTED_ALL_TPUS` and `detected_tpu_ids` to the PCI-sorted TPU ids;
+# none without `scripts/get_sorted_tpu_ids.py` or `/dev/vfio`.
+detect_tpu_ids() {
+  DETECTED_ALL_TPUS=""
+  detected_tpu_ids=()
+  local script="${REPO_ROOT}/scripts/get_sorted_tpu_ids.py"
+  if [[ -f "${script}" && -d /dev/vfio ]]; then
+    DETECTED_ALL_TPUS=$("$PYTHON_BIN" "${script}" 2>/dev/null || true)
+    IFS=, read -r -a detected_tpu_ids <<<"$DETECTED_ALL_TPUS"
+  fi
+}
+
+if is_true "${LOCAL_AUTO_DETECT_DEVICES:-false}" && ! runs_trainer_node; then
+  # An evaluation runs no trainer, so only the rollout accelerator matters.
+  if [[ "${ROLLOUT_ACCELERATOR}" == "tpu" ]]; then
+    detect_tpu_ids
+    if (( ${#detected_tpu_ids[@]} >= 1 )); then
+      select_eval_rollout_devices "${detected_tpu_ids[@]}"
+    fi
+  elif [[ "${ROLLOUT_ACCELERATOR}" == "gpu" ]]; then
+    DETECTED_GPU_COUNT="$(detect_gpu_count)"
+    if (( DETECTED_GPU_COUNT >= 1 )); then
+      mapfile -t detected_gpu_ids < <(seq 0 $((DETECTED_GPU_COUNT - 1)))
+      select_eval_rollout_devices "${detected_gpu_ids[@]}"
+    fi
+  fi
+elif is_true "${LOCAL_AUTO_DETECT_DEVICES:-false}"; then
   if [[ "${TRAINER_ACCELERATOR}" == "tpu" && "${ROLLOUT_ACCELERATOR}" == "tpu" ]]; then
-    GET_SORTED_TPUS_SCRIPT="${REPO_ROOT}/scripts/get_sorted_tpu_ids.py"
-    if [[ -f "$GET_SORTED_TPUS_SCRIPT" && -d /dev/vfio ]]; then
-      DETECTED_ALL_TPUS=$("$PYTHON_BIN" "$GET_SORTED_TPUS_SCRIPT" 2>/dev/null || true)
-      IFS=, read -r -a detected_tpu_ids <<<"$DETECTED_ALL_TPUS"
-      DETECTED_TPU_COUNT="${#detected_tpu_ids[@]}"
-      if [[ "${EXECUTION_PLACEMENT}" == "colocated" ]] && (( DETECTED_TPU_COUNT >= 1 )); then
-        LOCAL_TRAINER_DEVICES="$DETECTED_ALL_TPUS"
-        LOCAL_ROLLOUT_DEVICES="$LOCAL_TRAINER_DEVICES"
-        if [[ "${INFERENCE_ACCELERATOR}" == "tpu" ]]; then
-          LOCAL_INFERENCE_DEVICES="$LOCAL_TRAINER_DEVICES"
-        fi
-        echo "Discovered PCI-sorted TPU devices: Trainer=[$LOCAL_TRAINER_DEVICES], Rollout=[$LOCAL_ROLLOUT_DEVICES], Inference=[$LOCAL_INFERENCE_DEVICES]"
-      elif (( DETECTED_TPU_COUNT >= 2 )); then
-        DETECTED_HALF_TPUS=$((DETECTED_TPU_COUNT / 2))
-        LOCAL_TRAINER_DEVICES="$(IFS=,; echo "${detected_tpu_ids[*]:0:DETECTED_HALF_TPUS}")"
-        LOCAL_ROLLOUT_DEVICES="$(IFS=,; echo "${detected_tpu_ids[*]:DETECTED_HALF_TPUS:DETECTED_HALF_TPUS}")"
-        echo "Discovered PCI-sorted TPU devices: Trainer=[$LOCAL_TRAINER_DEVICES], Rollout=[$LOCAL_ROLLOUT_DEVICES], Inference=[$LOCAL_INFERENCE_DEVICES]"
+    detect_tpu_ids
+    DETECTED_TPU_COUNT="${#detected_tpu_ids[@]}"
+    if [[ "${EXECUTION_PLACEMENT}" == "colocated" ]] && (( DETECTED_TPU_COUNT >= 1 )); then
+      LOCAL_TRAINER_DEVICES="$DETECTED_ALL_TPUS"
+      LOCAL_ROLLOUT_DEVICES="$LOCAL_TRAINER_DEVICES"
+      if [[ "${INFERENCE_ACCELERATOR}" == "tpu" ]]; then
+        LOCAL_INFERENCE_DEVICES="$LOCAL_TRAINER_DEVICES"
       fi
+      echo "Discovered PCI-sorted TPU devices: Trainer=[$LOCAL_TRAINER_DEVICES], Rollout=[$LOCAL_ROLLOUT_DEVICES], Inference=[$LOCAL_INFERENCE_DEVICES]"
+    elif (( DETECTED_TPU_COUNT >= 2 )); then
+      DETECTED_HALF_TPUS=$((DETECTED_TPU_COUNT / 2))
+      LOCAL_TRAINER_DEVICES="$(IFS=,; echo "${detected_tpu_ids[*]:0:DETECTED_HALF_TPUS}")"
+      LOCAL_ROLLOUT_DEVICES="$(IFS=,; echo "${detected_tpu_ids[*]:DETECTED_HALF_TPUS:DETECTED_HALF_TPUS}")"
+      echo "Discovered PCI-sorted TPU devices: Trainer=[$LOCAL_TRAINER_DEVICES], Rollout=[$LOCAL_ROLLOUT_DEVICES], Inference=[$LOCAL_INFERENCE_DEVICES]"
     fi
   elif [[ "${TRAINER_ACCELERATOR}" == "gpu" && "${ROLLOUT_ACCELERATOR}" == "gpu" ]]; then
     DETECTED_GPU_COUNT="$(detect_gpu_count)"
@@ -87,6 +142,39 @@ NODE_CONFIG_ARGS=(
   "cluster_config.run_id=${RUN_ID}"
   "${CONFIG_ARGS[@]}"
 )
+if (( AUTO_ROLLOUT_REPLICAS )); then
+  # Every node resolves the same config, so the orchestrator waits for all of
+  # them.
+  NODE_CONFIG_ARGS+=("cluster_config.rollout_replicas=${ROLLOUT_REPLICAS}")
+fi
+
+# Each rollout replica runs on its own equal share of the rollout devices.
+LOCAL_ROLLOUT_DEVICE_IDS=()
+IFS=, read -r -a LOCAL_ROLLOUT_DEVICE_IDS <<<"${LOCAL_ROLLOUT_DEVICES}"
+if (( ROLLOUT_REPLICAS > 1 )); then
+  # Without its own devices a replica would see every device on the host.
+  if (( ${#LOCAL_ROLLOUT_DEVICE_IDS[@]} == 0 )); then
+    echo "Error: cluster_config.rollout_replicas=${ROLLOUT_REPLICAS} needs cluster_config.local.rollout_devices (or auto_detect_devices) to split between the replicas." >&2
+    exit 1
+  fi
+  for device_id in "${LOCAL_ROLLOUT_DEVICE_IDS[@]}"; do
+    if [[ -z "${device_id// /}" ]]; then
+      echo "Error: cluster_config.local.rollout_devices=[${LOCAL_ROLLOUT_DEVICES}] has an empty device id." >&2
+      exit 1
+    fi
+  done
+fi
+if (( ${#LOCAL_ROLLOUT_DEVICE_IDS[@]} % ROLLOUT_REPLICAS != 0 )); then
+  echo "Error: cluster_config.rollout_replicas=${ROLLOUT_REPLICAS} does not divide the ${#LOCAL_ROLLOUT_DEVICE_IDS[@]} rollout devices [${LOCAL_ROLLOUT_DEVICES}] evenly." >&2
+  exit 1
+fi
+ROLLOUT_REPLICA_DEVICE_COUNT=$(( ${#LOCAL_ROLLOUT_DEVICE_IDS[@]} / ROLLOUT_REPLICAS ))
+
+# Prints the devices of rollout replica `$1`.
+rollout_replica_devices() {
+  local start=$(( $1 * ROLLOUT_REPLICA_DEVICE_COUNT ))
+  (IFS=,; echo "${LOCAL_ROLLOUT_DEVICE_IDS[*]:start:ROLLOUT_REPLICA_DEVICE_COUNT}")
+}
 
 TRAINER_CMD=(
   "$PYTHON_BIN" -m tunix.dist_rl.distributed.runtime.main
@@ -160,6 +248,11 @@ if is_true "${DRY_RUN}"; then
   fi
   print_env "Rollout" "${ROLE_ENV_ROLLOUT}"
   print_command "Rollout command" "${ROLLOUT_CMD[@]}"
+  if (( ROLLOUT_REPLICAS > 1 )); then
+    for (( replica = 0; replica < ROLLOUT_REPLICAS; replica++ )); do
+      echo "Rollout replica ${replica} devices: [$(rollout_replica_devices "${replica}")]"
+    done
+  fi
   if is_true "${RUN_INFERENCE_NODE}"; then
     print_env "Inference" "${ROLE_ENV_INFERENCE}"
     print_command "Inference command" "${INFERENCE_CMD[@]}"
@@ -217,20 +310,24 @@ dump_debug_snapshot() {
   if [[ -n "${TRAINER_PID:-}" ]]; then
     print_process_debug "trainer" "$TRAINER_PID"
   fi
-  if [[ -n "${ROLLOUT_PID:-}" ]]; then
-    print_process_debug "rollout" "$ROLLOUT_PID"
-  fi
+  for replica in "${!ROLLOUT_PIDS[@]}"; do
+    print_process_debug "rollout ${replica}" "${ROLLOUT_PIDS[replica]}"
+  done
   if [[ -n "${INFERENCE_PID:-}" ]]; then
     print_process_debug "inference" "$INFERENCE_PID"
   fi
   print_related_processes
   print_section "port snapshot"
   print_port_debug "$TRAINER_PORT"
-  print_port_debug "$ROLLOUT_PORT"
+  for port in "${ROLLOUT_PORTS[@]}"; do
+    print_port_debug "$port"
+  done
   print_port_debug "$INFERENCE_PORT"
   print_section "log snapshot"
   print_file_debug "trainer" "$TRAINER_LOG"
-  print_file_debug "rollout" "$ROLLOUT_LOG"
+  for replica in "${!ROLLOUT_LOGS[@]}"; do
+    print_file_debug "rollout ${replica}" "${ROLLOUT_LOGS[replica]}"
+  done
   print_file_debug "inference" "$INFERENCE_LOG"
   print_file_debug "orchestrator" "$ORCHESTRATOR_LOG"
 }
@@ -397,7 +494,7 @@ cleanup() {
     trainer_pids+=("$TRAINER_PID")
     all_pids+=("$TRAINER_PID")
   fi
-  for pid in "${ROLLOUT_PID:-}" "${INFERENCE_PID:-}"; do
+  for pid in "${ROLLOUT_PIDS[@]}" "${INFERENCE_PID:-}"; do
     if [[ -n "$pid" ]]; then
       worker_pids+=("$pid")
       all_pids+=("$pid")
@@ -468,7 +565,6 @@ fi
 
 mkdir -p "$LOG_ROOT" "$ARTIFACT_ROOT"
 : > "$TRAINER_LOG"
-: > "$ROLLOUT_LOG"
 : > "$INFERENCE_LOG"
 : > "$ORCHESTRATOR_LOG"
 
@@ -530,18 +626,63 @@ if runs_trainer_node; then
   echo "Trainer pid=$TRAINER_PID log=$TRAINER_LOG"
 fi
 
-echo "Launching rollout node (${ROLLOUT_FRAMEWORK}:${ROLLOUT_ACCELERATOR}) on devices ${LOCAL_ROLLOUT_DEVICES}..."
-(
-  configure_local_worker_env "${ROLLOUT_FRAMEWORK}" "${ROLLOUT_ACCELERATOR}" "${LOCAL_ROLLOUT_DEVICES}" "false"
-  export_sandbox_env
-  export PYTHONUNBUFFERED=1
-  export_env "${ROLE_ENV_ROLLOUT}"
-  print_env "Rollout" "${ROLE_ENV_ROLLOUT}"
-  print_command "Rollout command" "${ROLLOUT_CMD[@]}"
-  exec "${ROLLOUT_CMD[@]}" > "$ROLLOUT_LOG" 2>&1
-) &
-ROLLOUT_PID=$!
-echo "Rollout pid=$ROLLOUT_PID log=$ROLLOUT_LOG"
+# Prints a free local TCP port other than the ports given as arguments (ones
+# already taken by this run but not yet listening). Probes a dual-stack IPv6
+# socket, as gRPC binds `[::]:<port>`.
+free_port() {
+  "$PYTHON_BIN" - "$@" <<'PY'
+import socket
+import sys
+
+taken = {int(port) for port in sys.argv[1:]}
+while True:
+  with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    s.bind(("::", 0))
+    port = s.getsockname()[1]
+  if port not in taken:
+    print(port)
+    break
+PY
+}
+
+for (( replica = 0; replica < ROLLOUT_REPLICAS; replica++ )); do
+  if (( ROLLOUT_REPLICAS == 1 )); then
+    replica_devices="${LOCAL_ROLLOUT_DEVICES}"
+    replica_port="${ROLLOUT_PORT}"
+    replica_log="${ROLLOUT_LOG}"
+    echo "Launching rollout node (${ROLLOUT_FRAMEWORK}:${ROLLOUT_ACCELERATOR}) on devices ${replica_devices}..."
+  else
+    replica_devices="$(rollout_replica_devices "${replica}")"
+    # Replica 0 keeps `cluster_config.roles.rollout.port`; the others take
+    # free ports, which they register with the orchestrator.
+    if (( replica == 0 )); then
+      replica_port="${ROLLOUT_PORT}"
+    else
+      replica_port="$(free_port "${ORCHESTRATOR_PORT}" "${TRAINER_PORT}" "${INFERENCE_PORT}" "${ROLLOUT_PORT}" "${ROLLOUT_PORTS[@]}")"
+    fi
+    replica_log="${LOG_ROOT}/rollout_${replica}.log"
+    echo "Launching rollout replica ${replica} (${ROLLOUT_FRAMEWORK}:${ROLLOUT_ACCELERATOR}) on devices ${replica_devices}, port ${replica_port}..."
+  fi
+  : > "${replica_log}"
+  (
+    configure_local_worker_env "${ROLLOUT_FRAMEWORK}" "${ROLLOUT_ACCELERATOR}" "${replica_devices}" "false"
+    export_sandbox_env
+    export PYTHONUNBUFFERED=1
+    if (( ROLLOUT_REPLICAS > 1 )); then
+      export DIST_RL_ROLLOUT_REPLICA="${replica}"
+      export DIST_RL_WORKER_PORT="${replica_port}"
+    fi
+    export_env "${ROLE_ENV_ROLLOUT}"
+    print_env "Rollout" "${ROLE_ENV_ROLLOUT}"
+    print_command "Rollout command" "${ROLLOUT_CMD[@]}"
+    exec "${ROLLOUT_CMD[@]}" > "${replica_log}" 2>&1
+  ) &
+  ROLLOUT_PIDS+=("$!")
+  ROLLOUT_PORTS+=("${replica_port}")
+  ROLLOUT_LOGS+=("${replica_log}")
+  echo "Rollout pid=$! log=${replica_log}"
+done
 
 if is_true "${RUN_INFERENCE_NODE}"; then
   echo "Launching reference inference node (${INFERENCE_FRAMEWORK}:${INFERENCE_ACCELERATOR}) on devices ${LOCAL_INFERENCE_DEVICES}..."
@@ -561,7 +702,9 @@ echo "Waiting for gRPC servers to bind..."
 if runs_trainer_node; then
   wait_for_port "trainer" "$TRAINER_PORT" "$TRAINER_PID" "$TRAINER_LOG"
 fi
-wait_for_port "rollout" "$ROLLOUT_PORT" "$ROLLOUT_PID" "$ROLLOUT_LOG"
+for replica in "${!ROLLOUT_PIDS[@]}"; do
+  wait_for_port "rollout" "${ROLLOUT_PORTS[replica]}" "${ROLLOUT_PIDS[replica]}" "${ROLLOUT_LOGS[replica]}"
+done
 if is_true "${RUN_INFERENCE_NODE}"; then
   wait_for_port "inference" "$INFERENCE_PORT" "$INFERENCE_PID" "$INFERENCE_LOG"
 fi
@@ -581,7 +724,9 @@ echo "Distributed RL pipeline finished successfully."
 if runs_trainer_node; then
   echo "Trainer log:      $TRAINER_LOG"
 fi
-echo "Rollout log:      $ROLLOUT_LOG"
+for replica_log in "${ROLLOUT_LOGS[@]}"; do
+  echo "Rollout log:      ${replica_log}"
+done
 if is_true "${RUN_INFERENCE_NODE}"; then
   echo "Inference log:    $INFERENCE_LOG"
 fi

@@ -64,6 +64,49 @@ class OpenMathLaunchersTest(launcher_testing.LauncherTestCase):
   def test_launcher_contract(self, expected: launcher_testing.Expected):
     self.assert_launcher(expected)
 
+  def test_local_eval_of_a_trainer_checkpoint(self):
+    # The MaxText recipe trains with a `vllm` rollout; an evaluation loads the
+    # checkpoint into an `inprocess_vllm` rollout.
+    run = self.dry_run(
+        "openmath_dist/launcher.sh",
+        "run_mode=eval",
+        "rollout_engine=inprocess_vllm",
+        "eval_config.checkpoint_dir=/runs/1/maxtext/trainer-0/checkpoints",
+        "eval_config.checkpoint_step=20",
+    )
+    self.assertNotIn("Trainer command:", run.stdout)
+    self.assertIn("Rollout command:", run.stdout)
+    config = run.resolve().config
+    self.assertEqual(config["weight_sync_config"]["mode"], "none")
+    # The rollout starts from random weights; the checkpoint replaces them.
+    self.assertTrue(config["vllm_config"]["init_with_random_weights"])
+    # `openmath.yaml`'s evaluation sample.
+    self.assertEqual(
+        config["eval_config"]["data_config"],
+        {"seed": 1234, "max_examples": 1024},
+    )
+
+  def test_k8s_eval_of_a_trainer_checkpoint(self):
+    # The command in `k8s_launcher.sh`'s usage.
+    run = self.dry_run(
+        "openmath_dist/k8s_launcher.sh",
+        "start",
+        _K8S_IMAGE,
+        _CKPT,
+        "run_mode=eval",
+        "rollout_engine=inprocess_vllm",
+        "eval_config.checkpoint_dir=gs://test-bucket/trainer-0/checkpoints",
+        "eval_config.checkpoint_step=20",
+    )
+    self.assertNotIn("nodes.trainer.main", run.stdout)
+    self.assertIn("nodes.rollout.main", run.stdout)
+
+  def test_local_eval_without_a_checkpoint_is_rejected(self):
+    # A MaxText `vllm` rollout loads no weights by itself.
+    run = self.run_launcher("openmath_dist/launcher.sh", "run_mode=eval")
+    self.assertNotEqual(run.returncode, 0)
+    self.assertIn("would evaluate random weights", run.stderr)
+
   def test_local_derives_default_artifact_and_checkpoint_paths(self):
     _, hp = self.assert_launcher(_LOCAL)
     cfg = hp.config
