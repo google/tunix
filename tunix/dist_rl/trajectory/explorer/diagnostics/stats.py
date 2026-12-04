@@ -22,6 +22,9 @@ quantity a trajectory does not report (status, reward, each token count) is
 
 Both also compute the schema diagnostics passed to them (`diagnostics=`): the
 values that only one trajectory schema reports. See `schema_diagnostics.py`.
+
+`metadata_frame` computes, without loading any step, the columns of
+`RunStats.df` that metadata alone determines.
 """
 
 from __future__ import annotations
@@ -429,7 +432,7 @@ class TrajectoryStats:
     }
     for namespace, values in self.schema_stats.items():
       for column, value in values.items():
-        row[_schema_column(namespace, column)] = value
+        row[schema_column(namespace, column)] = value
     return row
 
 
@@ -443,7 +446,7 @@ def _prefixed(
   return {f"{prefix}_{field}": values[field] for field in fields}
 
 
-def _schema_column(namespace: str, column: str) -> str:
+def schema_column(namespace: str, column: str) -> str:
   """Returns the `RunStats.df` name of a schema diagnostics column."""
   # `__` separates the namespace, which may contain `_` but never `__`. No base
   # column contains `__`, so the names cannot collide.
@@ -468,7 +471,7 @@ def _columns_of(
       the `SCHEMA` of `diagnostics`.
   """
   names = {
-      _schema_column(diagnostics.NAMESPACE, column): column
+      schema_column(diagnostics.NAMESPACE, column): column
       for column in diagnostics.COLUMN_DTYPES
   }
   return df.loc[rows, [*COLUMN_DTYPES, *names]].rename(columns=names)
@@ -504,10 +507,17 @@ def _check_diagnostics(
     seen[d.NAMESPACE] = d
 
 
-COLUMN_DTYPES: Mapping[str, str] = types.MappingProxyType({
+# The core columns that come from fields of every `TrajectoryMetadata`, so that
+# metadata alone determines them. The others need the steps: `tokens_*` too,
+# since they are summed over the steps unless `final_metrics` reports tokens.
+_METADATA_CORE_COLUMN_DTYPES: Mapping[str, str] = types.MappingProxyType({
     "trajectory_id": "string",
     "status": "string",
     "total_reward": "float64",
+})
+
+COLUMN_DTYPES: Mapping[str, str] = types.MappingProxyType({
+    **_METADATA_CORE_COLUMN_DTYPES,
     **{f"steps_{field}": "int64" for field in StepCounts._fields},
     # Capitalized "Int64" is pandas' nullable integer dtype: each token count
     # may be unreported.
@@ -594,7 +604,7 @@ class RunStats:
     column_dtypes = dict(COLUMN_DTYPES)
     for d in active:
       for column, dtype in d.COLUMN_DTYPES.items():
-        column_dtypes[_schema_column(d.NAMESPACE, column)] = dtype
+        column_dtypes[schema_column(d.NAMESPACE, column)] = dtype
     # Built as `object` so that values reach their dtype unchanged: inference
     # would first turn an integer column with a null into float64.
     df = pd.DataFrame(rows, columns=list(column_dtypes), dtype=object).astype(
@@ -772,3 +782,80 @@ class RunStats:
         {k: None if pd.isna(v) else v for k, v in row.items()}
         for row in self.df.to_dict(orient="records")
     ]
+
+
+def metadata_column_dtypes(
+    diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
+) -> Mapping[str, str]:
+  """Returns the columns of `RunStats.df` that metadata alone determines.
+
+  They are `trajectory_id`, `status` and `total_reward`, then the
+  `METADATA_COLUMNS` of each of `diagnostics` as `{NAMESPACE}__{column}`, in
+  the order of its `COLUMN_DTYPES`.
+
+  Args:
+    diagnostics: The schema diagnostics that `RunStats.df` is computed with.
+
+  Returns:
+    The dtype of each column, by `RunStats.df` name.
+
+  Raises:
+    ValueError: If two `diagnostics` share a `NAMESPACE`, or a diagnostics has
+      a column named like a core column of `RunStats.df`.
+  """
+  _check_diagnostics(diagnostics)
+  dtypes = dict(_METADATA_CORE_COLUMN_DTYPES)
+  for d in diagnostics:
+    for column, dtype in d.COLUMN_DTYPES.items():
+      if column in d.METADATA_COLUMNS:
+        dtypes[schema_column(d.NAMESPACE, column)] = dtype
+  return types.MappingProxyType(dtypes)
+
+
+def metadata_frame(
+    records: Iterable[trajectory_lib.TrajectoryMetadata],
+    *,
+    diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics] = (),
+) -> pd.DataFrame:
+  """Returns the columns that metadata alone determines, without any step.
+
+  Each record becomes a trajectory with no steps, which
+  `TrajectoryStats.from_trajectory` summarizes as it does for `RunStats.df`.
+  Each value therefore equals the one that `RunStats.df` reports for the full
+  trajectory, as long as the diagnostics list in `METADATA_COLUMNS` only
+  columns that do not depend on the steps. Only the diagnostics that list
+  `METADATA_COLUMNS` see these trajectories.
+
+  Args:
+    records: The metadata of the trajectories, iterated once.
+    diagnostics: The schema diagnostics that `RunStats.df` is computed with.
+
+  Returns:
+    One row per record, in order, with the columns and dtypes of
+    `metadata_column_dtypes(diagnostics)`. The columns of a diagnostics are
+    null in the rows of trajectories that are not instances of its `SCHEMA`,
+    as in `RunStats.df`.
+
+  Raises:
+    ValueError: If two `diagnostics` share a `NAMESPACE`, a diagnostics has a
+      column named like a core column of `RunStats.df`, or a diagnostics that
+      lists `METADATA_COLUMNS` has a `compute_columns()` that does not return
+      exactly the columns of its `COLUMN_DTYPES`.
+    TypeError: If such a `compute_columns()` returns a value that does not fit
+      its column's dtype.
+  """
+  # `metadata_column_dtypes` checks `diagnostics` first, even without records.
+  dtypes = metadata_column_dtypes(diagnostics)
+  listing = tuple(d for d in diagnostics if d.METADATA_COLUMNS)
+  rows = [
+      TrajectoryStats.from_trajectory(
+          record.create_trajectory(), diagnostics=listing
+      ).to_row()
+      for record in records
+  ]
+  # As in `RunStats.from_trajectories`: built as `object` so that values reach
+  # their dtype unchanged. `columns` drops the step-derived columns, and leaves
+  # the columns of a diagnostics null in the rows of other schemas.
+  return pd.DataFrame(rows, columns=list(dtypes), dtype=object).astype(
+      dict(dtypes)
+  )
