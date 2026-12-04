@@ -562,7 +562,8 @@ def _run_id_of_process_zero(local_run_id: str) -> str:
   words[0] = len(data)
   words[1 : len(data) + 1] = np.frombuffer(data, np.uint8)
   try:
-    words = np.asarray(multihost_utils.broadcast_one_to_all(words))
+    with jax.transfer_guard("allow"):
+      words = np.asarray(multihost_utils.broadcast_one_to_all(words))
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.warning(
         "Routing observations: cannot share the run id of process 0 (%r);"

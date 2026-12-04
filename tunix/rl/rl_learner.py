@@ -204,14 +204,15 @@ class _PerHostRouter:
     digest = hashlib.sha256(
         f"calibrated|{self._seed}|{sha16}".encode("utf-8")
     ).digest()
-    multihost_utils.assert_equal(
-        np.frombuffer(digest[:16], dtype=np.uint32),
-        fail_message=(
-            "prompt_sharding=calibrated: the processes route with different"
-            f" settings; this process has routing.seed={self._seed},"
-            f" calibration sha16={sha16}"
-        ),
-    )
+    with jax.transfer_guard("allow"):
+      multihost_utils.assert_equal(
+          np.frombuffer(digest[:16], dtype=np.uint32),
+          fail_message=(
+              "prompt_sharding=calibrated: the processes route with different"
+              f" settings; this process has routing.seed={self._seed},"
+              f" calibration sha16={sha16}"
+          ),
+      )
 
   def shard_indices(
       self, prompts: Sequence[Any], num_generations: int
