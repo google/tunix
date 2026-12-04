@@ -48,7 +48,18 @@ class MockRolloutWorker(abstract_worker.Worker):
     self.policy_version = 0
 
   def initialize(self) -> datatypes.Response:
-    return datatypes.Response()
+    return datatypes.Response(
+        metadata={
+            datatypes.ACCELERATOR_INFO_METADATA_KEY: datatypes.AcceleratorInfo(
+                accelerator_kind="cpu",
+                family="cpu",
+                num_chips=0,
+                num_devices=1,
+                devices_per_chip=1,
+                pool_id=f"worker:{self.worker_id}",
+            )
+        }
+    )
 
   def compile(self, dummy_data: Any) -> datatypes.Response:
     del dummy_data

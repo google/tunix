@@ -166,9 +166,21 @@ class MockBaseSamplerImpl(base_sampler_lib.Sampler):
       num_experts: int = 256,
       eos_token_id: int | None = None,
       tokenizer: TokenizerLike | None = None,
+      accelerator_info: datatypes.AcceleratorInfo | None = None,
       **kwargs,
   ):
     self.server_id = server_id or sampler_name
+    if accelerator_info is not None:
+      self._accelerator_info = accelerator_info
+    else:
+      self._accelerator_info = datatypes.AcceleratorInfo(
+          accelerator_kind="cpu",
+          family="cpu",
+          num_chips=0,
+          num_devices=1,
+          devices_per_chip=1,
+          pool_id=f"worker:{self.server_id}",
+      )
     self.config = kwargs.pop("config", None) or configs.RolloutConfig()
     self.sampler_name = sampler_name
     self.default_delay = float(default_delay)
@@ -207,6 +219,10 @@ class MockBaseSamplerImpl(base_sampler_lib.Sampler):
   def routed_experts_shape(self) -> tuple[int, int] | None:
     """Returns `(num_layers, top_k)` for `Sampler.routed_experts_shape()`."""
     return self._routed_experts_shape
+
+  def accelerator_info(self) -> datatypes.AcceleratorInfo:
+    """Returns mock accelerator inventory (default CPU, 0 chips)."""
+    return self._accelerator_info
 
   def initialize(self) -> None:
     pass

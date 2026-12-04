@@ -154,6 +154,10 @@ class Sampler(Protocol):
     """Returns `(num_layers, top_k)` when MoE routing capture is enabled, else None."""
     ...
 
+  def accelerator_info(self) -> datatypes.AcceleratorInfo | None:
+    """Returns verified accelerator hardware inventory once runtime is live, else None."""
+    ...
+
   # --- Inference ---
   async def sample(
       self,

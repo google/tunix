@@ -187,8 +187,10 @@
       "tunix.dist_rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler": {
         "kwargs": {
           "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()#2>",
+          "expected_accelerator": "tpu",
           "max_concurrency": 256,
           "mesh": "<tunix.dist_rl.launch.nodes.node_utils.Mesh()>",
+          "pool_id": "worker:rollout-0",
           "raiden_sync_delegate": null,
           "server_id": "rollout-0",
           "tokenizer": "<tokenizer>"

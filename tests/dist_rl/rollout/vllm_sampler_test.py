@@ -72,11 +72,17 @@ for _name in (
 importlib.import_module("torch._inductor.pattern_matcher")
 
 from tunix.common import configs  # pylint: disable=g-import-not-at-top
+from tunix.dist_rl.common import datatypes  # pylint: disable=g-import-not-at-top
 from tunix.dist_rl.rollout import sampler as base_sampler_lib  # pylint: disable=g-import-not-at-top
 from tunix.dist_rl.rollout import vllm_sampler  # pylint: disable=g-import-not-at-top
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate  # pylint: disable=g-import-not-at-top
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib  # pylint: disable=g-import-not-at-top
 from vllm.engine.async_llm_engine import AsyncLLMEngine  # pylint: disable=g-import-not-at-top
 from vllm.v1.engine import core_client  # pylint: disable=g-import-not-at-top
+
+_FAKE_CPU_DEVICE_WIRE = [
+    {"platform": "cpu", "device_kind": "cpu", "device_id": 0}
+]
 
 
 def _config(**overrides: Any) -> configs.RolloutConfig:
@@ -553,6 +559,11 @@ class VllmSamplerTest(absltest.TestCase):
 
   def test_weight_sync_starts_an_idle_engine(self):
     self.sampler._is_running = False
+    self.mock_engine.collective_rpc.side_effect = lambda method, **_kwargs: (
+        [_FAKE_CPU_DEVICE_WIRE]
+        if method == accelerator_info_lib.VLLM_DEVICE_RECORDS_RPC
+        else []
+    )
     mock_llm_cls = mock.MagicMock()
     mock_llm_cls.from_engine_args.return_value = self.mock_engine
 
@@ -1099,6 +1110,19 @@ class VllmSamplerTest(absltest.TestCase):
         mock_llm_cls = mock.MagicMock()
         mock_llm_cls.from_engine_args.return_value = self.mock_engine
 
+        self.mock_engine.collective_rpc.return_value = [_FAKE_CPU_DEVICE_WIRE]
+        self.mock_engine.engine_core.call_utility_all_async.return_value = [
+            [_FAKE_CPU_DEVICE_WIRE]
+            for _ in range(
+                max(
+                    1,
+                    pc.data_parallel_size_local
+                    if pc.local_engines_only
+                    else pc.data_parallel_size,
+                )
+            )
+        ]
+
         async def _run(s=sampler):
           await s.start()
           for i in range(4):
@@ -1118,13 +1142,33 @@ class VllmSamplerTest(absltest.TestCase):
         self.assertEqual([r for _, r in recorded], expected_ranks)
         engine_core = self.mock_engine.engine_core
         if expects_all_engines:
-          engine_core.call_utility_all_async.assert_awaited_once_with(
-              "collective_rpc", "raiden_h2d", None, (), {"uuid": 1}
+          self.assertEqual(
+              engine_core.call_utility_all_async.await_args_list,
+              [
+                  mock.call(
+                      "collective_rpc",
+                      accelerator_info_lib.VLLM_DEVICE_RECORDS_RPC,
+                      None,
+                      (),
+                      {},
+                  ),
+                  mock.call(
+                      "collective_rpc", "raiden_h2d", None, (), {"uuid": 1}
+                  ),
+              ],
           )
           self.mock_engine.collective_rpc.assert_not_awaited()
         else:
-          self.mock_engine.collective_rpc.assert_awaited_once_with(
-              "raiden_h2d", args=(), kwargs={"uuid": 1}
+          self.assertEqual(
+              self.mock_engine.collective_rpc.await_args_list,
+              [
+                  mock.call(
+                      accelerator_info_lib.VLLM_DEVICE_RECORDS_RPC,
+                      args=(),
+                      kwargs={},
+                  ),
+                  mock.call("raiden_h2d", args=(), kwargs={"uuid": 1}),
+              ],
           )
           engine_core.call_utility_all_async.assert_not_awaited()
 
@@ -1442,6 +1486,7 @@ class VllmSamplerLogStatsTest(absltest.TestCase):
     interval_patcher.start()
     self.addCleanup(interval_patcher.stop)
     self.mock_engine = mock.create_autospec(AsyncLLMEngine, instance=True)
+    self.mock_engine.collective_rpc.return_value = [_FAKE_CPU_DEVICE_WIRE]
     self.mock_engine.vllm_config = SimpleNamespace(
         parallel_config=_parallel_config(1)
     )
@@ -1736,6 +1781,69 @@ class VllmSamplerLogStatsTest(absltest.TestCase):
             kv_cache_usage_ratio=0.12,
             decode_tokens_total=1790,
             preemptions_total=4,
+        ),
+    )
+
+  def test_start_collects_and_deduplicates_tpu_accelerator_info(self):
+    self.assertIsNone(self.sampler.accelerator_info())
+    # Two workers returning overlapping 2-core TPU v7x chip coordinates.
+    chip_0 = [
+        {
+            "platform": "tpu",
+            "device_kind": "TPU7x",
+            "slice_index": 0,
+            "coords": [0, 0, 0],
+            "core_on_chip": 0,
+            "device_id": 0,
+        },
+        {
+            "platform": "tpu",
+            "device_kind": "TPU7x",
+            "slice_index": 0,
+            "coords": [0, 0, 0],
+            "core_on_chip": 1,
+            "device_id": 1,
+        },
+    ]
+    chip_1 = [
+        {
+            "platform": "tpu",
+            "device_kind": "TPU7x",
+            "slice_index": 0,
+            "coords": [1, 0, 0],
+            "core_on_chip": 0,
+            "device_id": 2,
+        },
+        {
+            "platform": "tpu",
+            "device_kind": "TPU7x",
+            "slice_index": 0,
+            "coords": [1, 0, 0],
+            "core_on_chip": 1,
+            "device_id": 3,
+        },
+    ]
+    self.mock_engine.collective_rpc.return_value = [
+        chip_0 + chip_1,
+        chip_0 + chip_1,
+    ]
+
+    async def _run():
+      await self.sampler.start()
+      info = self.sampler.accelerator_info()
+      await self.sampler.stop()
+      return info
+
+    info = asyncio.run(_run())
+    self.assertEqual(
+        info,
+        datatypes.AcceleratorInfo(
+            accelerator_kind="tpu",
+            family="v7x",
+            num_chips=2,
+            num_devices=4,
+            devices_per_chip=2,
+            pool_id="worker:vllm-rollout-0",
         ),
     )
 

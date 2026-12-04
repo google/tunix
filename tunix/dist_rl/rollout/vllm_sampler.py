@@ -38,6 +38,7 @@ from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 from tunix.generate import utils as generate_utils
 
 # TODO(yatlas): Clean up lazy vLLM imports so TYPE_CHECKING is not needed.
@@ -138,6 +139,10 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       config: configs.RolloutConfig,
       worker_index: int = 0,
       parallelism: int = 4,
+      *,
+      pool_id: str | None = None,
+      expected_accelerator: str | None = None,
+      accelerator_info: datatypes.AcceleratorInfo | None = None,
   ):
     """Initializes the sampler and builds its vLLM engine arguments.
 
@@ -156,6 +161,12 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         `rollout_vllm_*` fields are not used.
       worker_index: Host index within this replica.
       parallelism: Number of hosts in this replica.
+      pool_id: Optional deterministic physical chip-pool identifier for
+        colocated deduplication; defaults to `"worker:<server_id>"`.
+      expected_accelerator: Optional expected accelerator kind (`"tpu"`,
+        `"gpu"`, or `"cpu"`) checked against runtime devices.
+      accelerator_info: Optional explicit `AcceleratorInfo` override; defaults
+        to querying worker processes over `collective_rpc`.
     """
     self.config: configs.RolloutConfig = config
     self.server_id = server_id
@@ -183,6 +194,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         "enable_return_routed_experts": config.return_routed_experts,
         "trust_remote_code": True,
         "enable_lora": lora_config is not None,
+        "worker_extension_cls": accelerator_info_lib.VLLM_WORKER_EXTENSION_CLS,
     }
     if lora_config is not None:
       max_lora_rank = lora_config.get("max_lora_rank")
@@ -260,6 +272,11 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     self._kv_cache_freed: bool = False
     self._log_stats_task: asyncio.Task[None] | None = None
     self._routed_experts_shape: tuple[int, int] | None = None
+    self._pool_id = accelerator_info_lib.worker_pool_id(
+        self.server_id, pool_id=pool_id
+    )
+    self._expected_accelerator = expected_accelerator
+    self._accelerator_info = accelerator_info
 
   def initialize(self) -> None:
     """Builds the vLLM `AsyncEngineArgs` from the rollout configuration."""
@@ -306,6 +323,19 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       routable_dp = parallel_config.data_parallel_size
     self._data_parallel_size = max(1, int(routable_dp))
     self._route_to_dp_rank.clear()
+    if self._accelerator_info is None:
+      per_worker = await self._call_worker_method(
+          accelerator_info_lib.VLLM_DEVICE_RECORDS_RPC
+      )
+      records = accelerator_info_lib.device_records_from_rpc_results(per_worker)
+      self._accelerator_info = (
+          accelerator_info_lib.accelerator_info_from_device_records(
+              records,
+              pool_id=self._pool_id,
+              expected_accelerator=self._expected_accelerator,
+              deduplicate=True,
+          )
+      )
     self._is_running = True
     self._log_stats_task = asyncio.create_task(
         _flush_engine_stats_periodically(engine, log_stats_interval_s)
@@ -706,6 +736,10 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   # ---------------------------------------------------------------------------
   # Weight Synchronization (Integrated with TPUWorker)
   # ---------------------------------------------------------------------------
+
+  def accelerator_info(self) -> datatypes.AcceleratorInfo | None:
+    """Returns verified physical chip inventory once `start()` has launched the engine."""
+    return self._accelerator_info
 
   async def _call_worker_method(
       self, method_name: str, *args: Any, **kwargs: Any
