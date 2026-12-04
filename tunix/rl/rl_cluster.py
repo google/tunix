@@ -75,6 +75,7 @@ RLProfiler = profiler_lib.RLProfiler
 ProfileScope = profiler_lib.ProfileScope
 ClusterConfig = configs.ClusterConfig
 HostLocalRolloutConfig = configs.HostLocalRolloutConfig
+PerHostRoutingConfig = configs.PerHostRoutingConfig
 
 ModelOrPath = nnx.Module | str
 MetricsT = perf_metrics.MetricsT

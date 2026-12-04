@@ -714,7 +714,61 @@ class RLTrainingConfig(TrainingConfig):
 
 
 _HOST_LOCAL_DEVICE_ORDERS = ("preserve", "auto", "ici_ring")
-_PROMPT_SHARDINGS = ("stride", "length_balanced")
+_PROMPT_SHARDINGS = ("stride", "length_balanced", "calibrated")
+
+
+@dataclasses.dataclass(frozen=True)
+class PerHostRoutingConfig:
+  """Calibrated per-host prompt routing, and recording its calibration data.
+
+  With `HostLocalRolloutConfig.prompt_sharding="calibrated"` the per-host
+  learner places every prompt group on a process by its predicted rollout cost
+  (`tunix.rl.per_host_routing`), using a frozen calibration that is built
+  offline from recorded runs (`tunix.rl.per_host_routing_calibration`). The
+  workflow: record two or more runs with `record_dir` set (with any
+  `prompt_sharding`), build the calibration with
+  `python -m tunix.rl.per_host_routing_calibration --observations <record_dir>
+  --output <calibration.json>`, then train with `prompt_sharding="calibrated"`
+  and `calibration_path=<calibration.json>`. Every process plans the same
+  partition on its own, so set this config identically on all processes.
+
+  Attributes:
+    calibration_path: The calibration JSON that `prompt_sharding="calibrated"`
+      routes with; that setting requires it. Every process reads it once, on
+      its first batch. If it cannot be read or used, every batch gets the
+      length-balanced shard, with a warning.
+    seed: Seed of the calibrated planner's deterministic tie-breaks, an int
+      >= 0.
+    record_dir: If set, the GRPO learner appends one JSON line per prompt group
+      of every train rollout of this process to
+      `<record_dir>/routing_observations.p<process_index>.jsonl`, the input of
+      the calibration builder. Recording only reads the rollout outputs; an
+      error disables it with a warning and never stops training.
+    run_id: The run id of recorded observations. None uses
+      "<hostname>-<pid>-<start time>", fixed once per process; under the
+      per-host learner every process records the run id of process 0.
+  """
+
+  calibration_path: str | None = None
+  seed: int = 0
+  record_dir: str | None = None
+  run_id: str | None = None
+
+  def __post_init__(self):
+    for name in ("calibration_path", "record_dir", "run_id"):
+      value = getattr(self, name)
+      if value is not None and (
+          not isinstance(value, str) or not value.strip()
+      ):
+        raise ValueError(
+            f"{name} must be None or a non-empty string, got {value!r}."
+        )
+    if (
+        isinstance(self.seed, bool)
+        or not isinstance(self.seed, (int, np.integer))
+        or self.seed < 0
+    ):
+      raise ValueError(f"seed must be an int >= 0, got {self.seed!r}.")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -753,6 +807,12 @@ class HostLocalRolloutConfig:
       the rows by prompt length (longest first, reversing the direction every
       round), so that every process gets as many rows and nearly the same
       total prompt length, and the per-host rollouts end closer together.
+      "calibrated" places the prompt groups by their predicted rollout cost
+      (see `PerHostRoutingConfig`; requires `routing.calibration_path`) and
+      falls back to the "length_balanced" shard for a batch it cannot plan
+      with the calibration.
+    routing: Settings of the "calibrated" prompt sharding, and recording of
+      its calibration data (see `PerHostRoutingConfig`).
   """
 
   tensor_parallel_size: int | None = None
@@ -760,7 +820,10 @@ class HostLocalRolloutConfig:
   expert_parallel_size: int = 1
   device_order: Literal["preserve", "auto", "ici_ring"] = "auto"
   pre_reshard_barrier: bool = True
-  prompt_sharding: Literal["stride", "length_balanced"] = "stride"
+  prompt_sharding: Literal["stride", "length_balanced", "calibrated"] = "stride"
+  routing: PerHostRoutingConfig = dataclasses.field(
+      default_factory=PerHostRoutingConfig
+  )
 
   def __post_init__(self):
     _is_positive_integer(self.tensor_parallel_size, "tensor_parallel_size")
@@ -783,6 +846,18 @@ class HostLocalRolloutConfig:
       raise ValueError(
           f"prompt_sharding must be one of {_PROMPT_SHARDINGS}, got"
           f" {self.prompt_sharding!r}."
+      )
+    if not isinstance(self.routing, PerHostRoutingConfig):
+      raise ValueError(
+          "routing must be a PerHostRoutingConfig, got"
+          f" {type(self.routing).__name__}."
+      )
+    if (
+        self.prompt_sharding == "calibrated"
+        and self.routing.calibration_path is None
+    ):
+      raise ValueError(
+          'prompt_sharding="calibrated" requires routing.calibration_path.'
       )
 
 
