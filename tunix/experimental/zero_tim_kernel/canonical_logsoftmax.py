@@ -107,7 +107,13 @@ def _combine_rows(l_max: jax.Array, l_sum: jax.Array) -> jax.Array:
       axis=-1,
       dtype=jnp.float32,
   )
-  return global_max + jnp.log(global_sum)
+  # All-masked (-inf) rows with no padded summary columns have global_sum == 0;
+  # return finite 0.0 so logits - normalizer stays -inf rather than NaN.
+  is_empty = global_sum == jnp.float32(0.0)
+  safe_sum = jnp.where(is_empty, jnp.float32(1.0), global_sum)
+  return jnp.where(
+      is_empty, jnp.float32(0.0), global_max + jnp.log(safe_sum)
+  )
 
 
 def _tiles_per_step(tiles: int) -> int:
@@ -240,9 +246,16 @@ def _tile_stage(
             + jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
         )
         x = jnp.where(global_cols < vocab_limit, x, f32_min)
-      tile_max = jnp.max(x, axis=-1)
+      neg_inf = jnp.isneginf(x)
+      all_neg_inf = jnp.all(neg_inf, axis=-1)
+      tile_max = jnp.where(all_neg_inf, f32_min, jnp.max(x, axis=-1))
+      safe_x = jnp.where(neg_inf, tile_max[:, None], x)
       tile_sum = jnp.sum(
-          jnp.exp(x - tile_max[:, None]), axis=-1, dtype=jnp.float32
+          jnp.where(
+              neg_inf, jnp.float32(0.0), jnp.exp(safe_x - tile_max[:, None])
+          ),
+          axis=-1,
+          dtype=jnp.float32,
       )
       hit = lane == j * tiles_per_step + k
       cur_max = jnp.where(hit, tile_max[:, None], cur_max)
