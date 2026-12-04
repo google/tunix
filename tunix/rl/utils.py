@@ -879,6 +879,86 @@ def _pad_rows(arr: np.ndarray, rows: int, fill: Any = 0) -> np.ndarray:
   return np.concatenate([arr, pad], axis=0)
 
 
+def per_host_pack_chunks(
+    packed: packing.PackedChunk,
+    example_cls: type[Any],
+    *,
+    num_chunks: int,
+    rows_per_chunk: int,
+    pad_id: int,
+    mask_dtype: np.dtype,
+    num_segments: int,
+    applied: bool,
+) -> list[common.TrainExample]:
+  """Cuts one process's packed rows into the chunks of its per-host plan.
+
+  The rows are padded with dummy rows (segment 0, every mask 0) to
+  `num_chunks * rows_per_chunk` rows, which add nothing to the loss or to its
+  denominators; the last chunk has `is_update_step=True`.
+
+  Args:
+    packed: This process's packed rows.
+    example_cls: The TrainExample type of the unpacked examples.
+    num_chunks: Train steps of the mini-batch (`per_host_pack_plan`).
+    rows_per_chunk: Process-local rows per train step (`per_host_pack_plan`).
+    pad_id: The rollout pad id, which fills the ids of the dummy rows.
+    mask_dtype: The dtype of the unpacked completion masks.
+    num_segments: `num_segments` of every chunk.
+    applied: `sampler_agreement_applied` of the unpacked examples.
+
+  Returns:
+    The `num_chunks` packed TrainExamples.
+  """
+  total_rows = num_chunks * rows_per_chunk
+  ids = _pad_rows(packed.ids, total_rows, fill=pad_id)
+  completion_mask = _pad_rows(packed.completion_mask, total_rows).astype(
+      mask_dtype
+  )
+  advantages = _pad_rows(packed.advantages, total_rows)
+  segment_ids = _pad_rows(packed.segment_ids, total_rows)
+  segment_positions = _pad_rows(packed.segment_positions, total_rows)
+  per_token = {
+      name: _pad_rows(arr, total_rows) for name, arr in packed.per_token.items()
+  }
+  versions = list(packed.policy_versions) + [None] * (total_rows - len(packed))
+  policy_version = None
+  if any(v is not None for v in versions):
+    fallback = next(v for v in versions if v is not None)
+    policy_version = np.concatenate([
+        np.asarray(v if v is not None else fallback).reshape(-1)
+        for v in versions
+    ])
+  chunks = []
+  for c in range(num_chunks):
+    rows = slice(c * rows_per_chunk, (c + 1) * rows_per_chunk)
+    kwargs: dict[str, Any] = dict(
+        prompt_ids=np.zeros((rows_per_chunk, 0), dtype=np.int32),
+        prompt_mask=np.zeros((rows_per_chunk, 0), dtype=mask_dtype),
+        completion_ids=ids[rows],
+        completion_mask=completion_mask[rows],
+        advantages=advantages[rows],
+        segment_ids=segment_ids[rows],
+        segment_positions=segment_positions[rows],
+        ref_per_token_logps=None,
+        old_per_token_logps=None,
+    )
+    for name, arr in per_token.items():
+      kwargs[name] = arr[rows]
+    if policy_version is not None:
+      kwargs["policy_version"] = policy_version[rows]
+    chunk = example_cls(**kwargs)
+    # A 0-d flag: `shard_input` replicates it on any mesh, and the trainer
+    # reads it with `.item()`.
+    chunks.append(
+        chunk.replace(
+            is_update_step=np.asarray(c == num_chunks - 1),
+            num_segments=num_segments,
+            sampler_agreement_applied=applied,
+        )
+    )
+  return chunks
+
+
 def _pack_mini_batch_per_host(
     examples: Sequence[common.TrainExample],
     *,
@@ -975,17 +1055,17 @@ def _pack_mini_batch_per_host(
         int(p): _PH_ERROR_NAMES.get(int(table[p, _PH_ERR]), "unknown")
         for p in failed
     }
+    local = detail or "ok"
     logging.error(
         "[TUNIX-PH-PACK] FAILED step=%d proc=%d local=%s header_table=%s",
         step,
         process_index,
-        detail or "ok",
+        local,
         table.tolist(),
     )
     raise RuntimeError(
         f"pack_sequences_per_host: packing failed on process(es) {reasons};"
-        f" this process ({process_index}): {detail or 'ok'}. Every process"
-        " raises here."
+        f" this process ({process_index}): {local}. Every process raises here."
     )
   if len(set(table[:, _PH_SIG].tolist())) != 1:
     raise RuntimeError(
@@ -998,52 +1078,16 @@ def _pack_mini_batch_per_host(
       int(table[:, _PH_ROWS].max()), unit, max_rows_per_shard, row_multiple
   )
   total_rows = num_chunks * rows_per_chunk
-  ids = _pad_rows(packed.ids, total_rows, fill=pad_id)
-  completion_mask = _pad_rows(packed.completion_mask, total_rows).astype(
-      mask_dtype
+  chunks = per_host_pack_chunks(
+      packed,
+      example_cls,
+      num_chunks=num_chunks,
+      rows_per_chunk=rows_per_chunk,
+      pad_id=pad_id,
+      mask_dtype=mask_dtype,
+      num_segments=num_segments,
+      applied=applied,
   )
-  advantages = _pad_rows(packed.advantages, total_rows)
-  segment_ids = _pad_rows(packed.segment_ids, total_rows)
-  segment_positions = _pad_rows(packed.segment_positions, total_rows)
-  per_token = {
-      name: _pad_rows(arr, total_rows) for name, arr in packed.per_token.items()
-  }
-  versions = list(packed.policy_versions) + [None] * (total_rows - rows_used)
-  policy_version = None
-  if any(v is not None for v in versions):
-    fallback = next(v for v in versions if v is not None)
-    policy_version = np.concatenate([
-        np.asarray(v if v is not None else fallback).reshape(-1)
-        for v in versions
-    ])
-  chunks = []
-  for c in range(num_chunks):
-    rows = slice(c * rows_per_chunk, (c + 1) * rows_per_chunk)
-    kwargs: dict[str, Any] = dict(
-        prompt_ids=np.zeros((rows_per_chunk, 0), dtype=np.int32),
-        prompt_mask=np.zeros((rows_per_chunk, 0), dtype=mask_dtype),
-        completion_ids=ids[rows],
-        completion_mask=completion_mask[rows],
-        advantages=advantages[rows],
-        segment_ids=segment_ids[rows],
-        segment_positions=segment_positions[rows],
-        ref_per_token_logps=None,
-        old_per_token_logps=None,
-    )
-    for name, arr in per_token.items():
-      kwargs[name] = arr[rows]
-    if policy_version is not None:
-      kwargs["policy_version"] = policy_version[rows]
-    chunk = example_cls(**kwargs)
-    # A 0-d flag: `shard_input` replicates it on any mesh, and the trainer
-    # reads it with `.item()`.
-    chunks.append(
-        chunk.replace(
-            is_update_step=np.asarray(c == num_chunks - 1),
-            num_segments=num_segments,
-            sampler_agreement_applied=applied,
-        )
-    )
   t3 = time.perf_counter()
   nproc = table.shape[0]
   glob_pad_frac = 1.0 - float(table[:, _PH_TOKENS].sum()) / float(

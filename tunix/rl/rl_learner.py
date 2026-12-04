@@ -1450,16 +1450,24 @@ class RLLearner(abc.ABC, Generic[TConfig]):
         first_step=self.rl_engine.global_steps,
     )
     mesh = self.rl_engine.cluster_config.role_to_mesh[rl_engine_lib.Role.ACTOR]
+    return (
+        [self._shard_packed_chunk(chunk, mesh, leading_dim_factor)]
+        for [chunk] in chunks
+    )
 
-    def shard(chunk: common.TrainExample) -> common.TrainExample:
-      with mesh:
-        return sharding_utils.shard_input(
-            chunk,
-            config.data_sharding_axis,
-            leading_dim_factor=leading_dim_factor,
-        )
-
-    return ([shard(chunk)] for [chunk] in chunks)
+  def _shard_packed_chunk(
+      self,
+      chunk: common.TrainExample,
+      mesh: jax.sharding.Mesh,
+      leading_dim_factor: int,
+  ) -> common.TrainExample:
+    """Shards one packed chunk of `_pack_sequences_per_host` in `mesh`."""
+    with mesh:
+      return sharding_utils.shard_input(
+          chunk,
+          self._training_config.data_sharding_axis,
+          leading_dim_factor=leading_dim_factor,
+      )
 
   @property
   def rl_cluster(self) -> rl_engine_lib.RLEngine:
