@@ -149,12 +149,7 @@ def create_mesh(
         axis_types=(jax.sharding.AxisType.Auto,) * len(axis_names),
     )
   if device_order == "ici_ring":
-    pool = list(jax.devices())
-    if len(pool) > required_devices:
-      pool = allocate_devices(
-          required_devices, devices=pool, mesh_name="ici_ring_mesh"
-      )
-    return _create_ici_ring_mesh(axis_shapes, axis_names, pool)
+    return _create_ici_ring_mesh(axis_shapes, axis_names)
   return jax.make_mesh(
       axis_shapes,
       axis_names,
@@ -2008,6 +2003,48 @@ def _build_2d_chip_hamiltonian_cycle(
   return cycle
 
 
+def _chip_face_grid(
+    chip_shape: Sequence[int], chip_origin: Sequence[int]
+) -> list[list[tuple[int, ...]]]:
+  """Lays out a chip box on one face of the chip grid in rows and columns.
+
+  Rows run along the higher face axis and columns along the lower one, so the
+  positions of ``_build_2d_chip_hamiltonian_cycle(len(grid), len(grid[0]))``
+  index the grid.
+
+  Args:
+    chip_shape: Shape of the chip box, one size per chip axis.
+    chip_origin: Chip coords of the box's lowest corner.
+
+  Returns:
+    The chip coords ``grid[r0][r1]`` at row ``r0`` and column ``r1``.
+
+  Raises:
+    ValueError: If the box spans three chip axes.
+  """
+  active_axes = [axis for axis, size in enumerate(chip_shape) if size > 1]
+  if len(active_axes) > 2:
+    raise ValueError(
+        "ICI ring ordering needs the chips on one 2D face, but they span a 3D"
+        f" chip box of shape {chip_shape}."
+    )
+  # Columns run along the lower face axis, rows along the higher one.
+  column_axis = active_axes[0] if active_axes else None
+  row_axis = active_axes[1] if len(active_axes) == 2 else None
+  n0 = chip_shape[row_axis] if row_axis is not None else 1
+  n1 = chip_shape[column_axis] if column_axis is not None else 1
+
+  def chip_key(r0: int, r1: int) -> tuple[int, ...]:
+    key = list(chip_origin)
+    if row_axis is not None:
+      key[row_axis] += r0
+    if column_axis is not None:
+      key[column_axis] += r1
+    return tuple(key)
+
+  return [[chip_key(r0, r1) for r1 in range(n1)] for r0 in range(n0)]
+
+
 def order_devices_ici_ring(devices: Sequence[Any]) -> list[Any]:
   """Orders a dense 2D chip pool along a 1-hop ICI ring.
 
@@ -2052,32 +2089,13 @@ def order_devices_ici_ring(devices: Sequence[Any]) -> list[Any]:
       1 if coord_topology.has_core_on_chip_dimension else 0
   )
   chip_shape = coord_topology.max_shape[:chip_rank]
-  active_axes = [axis for axis, size in enumerate(chip_shape) if size > 1]
-  if len(active_axes) > 2:
-    raise ValueError(
-        "ICI ring ordering needs the chips on one 2D face, but they span a 3D"
-        f" chip box of shape {chip_shape}."
-    )
-  # Columns run along the lower face axis, rows along the higher one.
-  column_axis = active_axes[0] if active_axes else None
-  row_axis = active_axes[1] if len(active_axes) == 2 else None
-  n0 = chip_shape[row_axis] if row_axis is not None else 1
-  n1 = chip_shape[column_axis] if column_axis is not None else 1
-  chip_origin = coord_topology.min_coords[:chip_rank]
-
-  def chip_key(r0: int, r1: int) -> tuple[int, ...]:
-    key = list(chip_origin)
-    if row_axis is not None:
-      key[row_axis] += r0
-    if column_axis is not None:
-      key[column_axis] += r1
-    return tuple(key)
-
+  grid = _chip_face_grid(chip_shape, coord_topology.min_coords[:chip_rank])
+  n0, n1 = len(grid), len(grid[0])
   missing_chips = [
-      chip_key(r0, r1)
-      for r0 in range(n0)
-      for r1 in range(n1)
-      if chip_key(r0, r1) not in coord_topology.chip_coord_to_coords
+      chip
+      for row in grid
+      for chip in row
+      if chip not in coord_topology.chip_coord_to_coords
   ]
   if missing_chips:
     raise ValueError(
@@ -2110,7 +2128,7 @@ def order_devices_ici_ring(devices: Sequence[Any]) -> list[Any]:
 
   ordered_devices = []
   for index, (r0, r1) in enumerate(cycle):
-    chip_coords = coord_topology.chip_coord_to_coords[chip_key(r0, r1)]
+    chip_coords = coord_topology.chip_coord_to_coords[grid[r0][r1]]
     if cores_per_chip > 1 and index % 2 == 1:
       chip_coords = tuple(reversed(chip_coords))
     ordered_devices.extend(
@@ -2189,14 +2207,15 @@ def _mesh_rows_are_ici_rings(device_grid: np.ndarray) -> bool | None:
 def _create_ici_ring_mesh(
     axis_shapes: tuple[int, ...],
     axis_names: tuple[str, ...],
-    devices: Sequence[Any],
+    devices: Sequence[Any] | None = None,
 ) -> jax.sharding.Mesh:
   """Builds the ``create_mesh(..., device_order="ici_ring")`` layout.
 
   Args:
     axis_shapes: Mesh dimension sizes, whose product is ``len(devices)``.
     axis_names: Mesh axis names.
-    devices: The devices to lay out.
+    devices: The devices to lay out. By default, ``jax.devices()``, or as many
+      of them as the mesh needs, allocated as one box (`allocate_devices`).
 
   Returns:
     A mesh where each row along the last axis is its own contiguous
@@ -2206,6 +2225,13 @@ def _create_ici_ring_mesh(
     ValueError: If the devices cannot be split into such boxes, or a box has
       no closed 1-hop ring.
   """
+  if devices is None:
+    required_devices = math.prod(axis_shapes)
+    devices = list(jax.devices())
+    if len(devices) > required_devices:
+      devices = allocate_devices(
+          required_devices, devices=devices, mesh_name="ici_ring_mesh"
+      )
   devices = list(devices)
   row_size = axis_shapes[-1] if axis_shapes else 1
   num_rows = math.prod(axis_shapes[:-1])
