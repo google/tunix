@@ -247,7 +247,7 @@ class MetricLoggerTest(parameterized.TestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="suffix_underscore_max",
-          name="sampler_trainer/logp_diff_max",
+          name="rollout_corr/logp_diff_max",
           expected=np.max,
       ),
       dict(
@@ -257,7 +257,7 @@ class MetricLoggerTest(parameterized.TestCase):
       ),
       dict(
           testcase_name="suffix_underscore_min",
-          name="sampler_is/weight_min",
+          name="rollout_corr/is_weight_min",
           expected=np.min,
       ),
       dict(
@@ -267,7 +267,7 @@ class MetricLoggerTest(parameterized.TestCase):
       ),
       dict(
           testcase_name="suffix_underscore_count",
-          name="sampler_trainer/seq_error_masked_count",
+          name="rollout_corr/seq_error_masked_count",
           expected=np.sum,
       ),
       dict(

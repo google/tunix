@@ -6158,11 +6158,13 @@ class RLProgramTest(absltest.TestCase):
           id=0,
           scalar_metrics={
               "loss": np.array([0.4, 0.8]),
-              "sampler_trainer/logp_diff_max": np.array([0.8, 28.4, 1.1, 0.9]),
-              "sampler_trainer/seq_error_masked_count": np.array(
+              "rollout_corr/logp_diff_max": np.array([0.8, 28.4, 1.1, 0.9]),
+              "rollout_corr/seq_error_masked_count": np.array(
                   [0.0, 3.0, 1.0, 0.0]
               ),
-              "sampler_is/weight_min": np.array([0.95, 2.0e-9, 0.88, 0.91]),
+              "rollout_corr/is_weight_min": np.array(
+                  [0.95, 2.0e-9, 0.88, 0.91]
+              ),
               "custom/override_max": np.array([10.0, 2.0, 5.0]),
               "custom/p90": np.array([1.0, 2.0, 3.0, 4.0, 5.0]),
           },
@@ -6172,16 +6174,18 @@ class RLProgramTest(absltest.TestCase):
                   denominator=np.array([2.0, 6.0]),
                   min_denom=1.0,
               ),
-              "sampler_trainer/logp_diff_mean": sft_utils.WeightedMetric(
+              "rollout_corr/logp_diff_mean": sft_utils.WeightedMetric(
                   unreduced_sum=np.array([0.5, 9.5]),
                   denominator=np.array([10.0, 990.0]),
                   min_denom=1.0,
               ),
-              "sampler_trainer/probs_pearson_corr": stacked_pearson,
-              "score_centering/head_mass_q_mean": sft_utils.WeightedMetric(
-                  unreduced_sum=np.array([0.2, 0.8]),
-                  denominator=np.array([1.0, 3.0]),
-                  min_denom=1.0,
+              "rollout_corr/probs_pearson_corr": stacked_pearson,
+              "rollout_corr/score_centering/head_mass_q_mean": (
+                  sft_utils.WeightedMetric(
+                      unreduced_sum=np.array([0.2, 0.8]),
+                      denominator=np.array([1.0, 3.0]),
+                      min_denom=1.0,
+                  )
               ),
           },
           aggregation_fns={
@@ -6217,16 +6221,14 @@ class RLProgramTest(absltest.TestCase):
 
       logger = program.metrics_logger
       self.assertAlmostEqual(
-          logger.get_metric("sampler_trainer", "logp_diff_max", "train"), 28.4
+          logger.get_metric("rollout_corr", "logp_diff_max", "train"), 28.4
       )
       self.assertAlmostEqual(
-          logger.get_metric(
-              "sampler_trainer", "seq_error_masked_count", "train"
-          ),
+          logger.get_metric("rollout_corr", "seq_error_masked_count", "train"),
           4.0,
       )
       self.assertAlmostEqual(
-          logger.get_metric("sampler_is", "weight_min", "train"),
+          logger.get_metric("rollout_corr", "is_weight_min", "train"),
           2.0e-9,
           places=12,
       )
@@ -6242,17 +6244,19 @@ class RLProgramTest(absltest.TestCase):
           places=6,
       )
       self.assertAlmostEqual(
-          logger.get_metric("sampler_trainer", "logp_diff_mean", "train"),
+          logger.get_metric("rollout_corr", "logp_diff_mean", "train"),
           0.01,
           places=6,
       )
       self.assertAlmostEqual(
-          logger.get_metric("sampler_trainer", "probs_pearson_corr", "train"),
+          logger.get_metric("rollout_corr", "probs_pearson_corr", "train"),
           16.0 / 18.0,
           places=6,
       )
       self.assertAlmostEqual(
-          logger.get_metric("score_centering", "head_mass_q_mean", "train"),
+          logger.get_metric(
+              "rollout_corr", "score_centering/head_mass_q_mean", "train"
+          ),
           0.25,
           places=6,
       )
@@ -6926,7 +6930,7 @@ class RLProgramTest(absltest.TestCase):
               id=1,
               scalar_metrics={
                   "loss": 0.5,
-                  "sampler_trainer/logp_diff_mean": 0.15,
+                  "rollout_corr/logp_diff_mean": 0.15,
               },
           ),
       }
@@ -6936,10 +6940,10 @@ class RLProgramTest(absltest.TestCase):
       self.mock_engine.per_token_logps.assert_not_awaited()
       logger = program.metrics_logger
       self.assertTrue(
-          logger.metric_exists("sampler_trainer", "logp_diff_mean", "train")
+          logger.metric_exists("rollout_corr", "logp_diff_mean", "train")
       )
       self.assertAlmostEqual(
-          logger.get_metric("sampler_trainer", "logp_diff_mean", "train"),
+          logger.get_metric("rollout_corr", "logp_diff_mean", "train"),
           0.15,
           places=5,
       )
@@ -6983,10 +6987,10 @@ class RLProgramTest(absltest.TestCase):
       self.mock_engine.per_token_logps.assert_awaited()
       logger = program.metrics_logger
       self.assertTrue(
-          logger.metric_exists("sampler_trainer", "logp_diff_mean", "train")
+          logger.metric_exists("rollout_corr", "logp_diff_mean", "train")
       )
       self.assertAlmostEqual(
-          logger.get_metric("sampler_trainer", "logp_diff_mean", "train"),
+          logger.get_metric("rollout_corr", "logp_diff_mean", "train"),
           0.15,
           places=5,
       )
@@ -7030,12 +7034,12 @@ class RLProgramTest(absltest.TestCase):
       # rather than None (TrainerWorker rejects a None eos_id).
       self.assertIsNone(program.batch_config.eos_id)
       self.assertEqual(req.eos_id, program.batch_config.pad_id)
-      self.assertIn("sampler_trainer/logp_diff_mean", acc)
-      diff_mean_fn, diff_mean_vals = acc["sampler_trainer/logp_diff_mean"]
+      self.assertIn("rollout_corr/logp_diff_mean", acc)
+      diff_mean_fn, diff_mean_vals = acc["rollout_corr/logp_diff_mean"]
       self.assertAlmostEqual(
           float(diff_mean_fn(diff_mean_vals)), 0.4 / 3, places=5
       )
-      self.assertIn("sampler_trainer/probs_pearson_corr", acc)
+      self.assertIn("rollout_corr/probs_pearson_corr", acc)
       # sampler_is is None -> marks agreement applied without mutating logps/weights.
       self.assertTrue(out.sampler_agreement_applied)
       self.assertIs(out.old_per_token_logps, batch.old_per_token_logps)
@@ -7149,9 +7153,9 @@ class RLProgramTest(absltest.TestCase):
       np.testing.assert_allclose(
           np.asarray(out.old_per_token_logps), trainer_logps
       )
-      self.assertIn("sampler_is/weight_mean", acc)
-      self.assertIn("sampler_is/weight_max", acc)
-      self.assertIn("sampler_is/frac_clipped_at_threshold", acc)
+      self.assertIn("rollout_corr/is_weight_mean", acc)
+      self.assertIn("rollout_corr/is_weight_max", acc)
+      self.assertIn("rollout_corr/is_clipped_frac", acc)
 
     asyncio.run(_run())
 
@@ -7200,7 +7204,7 @@ class RLProgramTest(absltest.TestCase):
       np.testing.assert_allclose(
           np.asarray(out.old_per_token_logps), trainer_logps
       )
-      self.assertIn("sampler_rs/rejected_fraction", acc)
+      self.assertIn("rollout_corr/rs_rejected_frac", acc)
 
     asyncio.run(_run())
 
@@ -7243,9 +7247,9 @@ class RLProgramTest(absltest.TestCase):
       np.testing.assert_allclose(
           np.asarray(out.old_per_token_logps), trainer_logps
       )
-      self.assertIn("sampler_trainer/seq_error_masked_frac", acc)
+      self.assertIn("rollout_corr/seq_error_masked_frac", acc)
       masked_frac_fn, masked_frac_vals = acc[
-          "sampler_trainer/seq_error_masked_frac"
+          "rollout_corr/seq_error_masked_frac"
       ]
       self.assertAlmostEqual(
           float(masked_frac_fn(masked_frac_vals)), 0.5, places=5
@@ -7366,19 +7370,19 @@ class RLProgramTest(absltest.TestCase):
         consumed_policy_version=0,
         log_step=0,
         sampler_agreement={
-            "sampler_trainer/logp_diff_mean": (np.mean, [0.2, 0.4]),
-            "sampler_trainer/logp_diff_max": (np.max, [0.5, 0.9]),
+            "rollout_corr/logp_diff_mean": (np.mean, [0.2, 0.4]),
+            "rollout_corr/logp_diff_max": (np.max, [0.5, 0.9]),
         },
     )
     logger = program.metrics_logger
     self.assertTrue(
-        logger.metric_exists("sampler_trainer", "logp_diff_mean", "train")
+        logger.metric_exists("rollout_corr", "logp_diff_mean", "train")
     )
     self.assertAlmostEqual(
-        logger.get_metric("sampler_trainer", "logp_diff_mean", "train"), 0.3
+        logger.get_metric("rollout_corr", "logp_diff_mean", "train"), 0.3
     )
     self.assertAlmostEqual(
-        logger.get_metric("sampler_trainer", "logp_diff_max", "train"), 0.9
+        logger.get_metric("rollout_corr", "logp_diff_max", "train"), 0.9
     )
 
   def test_collect_and_log_step_metrics_rejects_valid_item_without_version(

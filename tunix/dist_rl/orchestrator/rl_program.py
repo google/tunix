@@ -1720,9 +1720,9 @@ class StandardRLProgram(RLProgram):
         )
 
     # --- 5. Sampler/Trainer Agreement Metrics ---
-    # Names are already namespaced (``sampler_trainer/*``, ``sampler_is/*``,
-    # ``sampler_rs/*``) by the shared helper; reduce each metric's
-    # per-microbatch values with the aggregation fn the helper paired with it.
+    # Names are already namespaced under ``rollout_corr/*`` by the shared
+    # helper; reduce each metric's per-microbatch values with the aggregation fn
+    # the helper paired with it.
     if sampler_agreement:
       for name, (agg_fn, values) in sampler_agreement.items():
         if not values:

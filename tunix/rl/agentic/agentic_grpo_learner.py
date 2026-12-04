@@ -246,37 +246,20 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         }
     )
     self.rl_engine.actor_trainer.with_rl_metrics_to_log({
-        "kl": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
-        "entropy": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
-        "reduced_pg_loss": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
-        "unreduced_pg_loss": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "pg_clipfrac": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
-        "ppo_kl": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
-        "kl_loss": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
-        "is_ratio/mean": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
+        "kl": common.mean_of_means,
+        "entropy": common.mean_of_means,
+        "reduced_pg_loss": common.mean_of_means,
+        "unreduced_pg_loss": common.global_weighted_mean,
+        "pg_clipfrac": common.mean_of_means,
+        "ppo_kl": common.mean_of_means,
+        "kl_loss": common.mean_of_means,
+        "is_ratio/mean": common.mean_of_means,
         "is_ratio/max": np.max,
         "is_ratio/min": np.min,
-        "log_ratio/abs_mean": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
-        "pg_loss/unclipped_mean": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
-        "pg_loss/clipped_mean": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
-        "sampler_is/weight_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_is/weight_min": np.min,
-        "sampler_is/weight_max": np.max,
-        "sampler_is/frac_clipped_at_threshold": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_is/seq_kl_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_is/seq_geo_ratio_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_is/seq_geo_ratio_max": np.max,
-        "sampler_rs/rejected_fraction": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/logp_diff_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/logp_diff_max": np.max,
-        "sampler_trainer/mult_prob_error_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/mult_prob_error_max": np.max,
-        "sampler_trainer/prob_diff_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/prob_diff_max": np.max,
-        "sampler_trainer/probs_pearson_corr": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/seq_error_masked_frac": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/seq_error_masked_count": np.sum,
-        **common.SCORE_CENTERING_METRICS,
+        "log_ratio/abs_mean": common.mean_of_means,
+        "pg_loss/unclipped_mean": common.mean_of_means,
+        "pg_loss/clipped_mean": common.mean_of_means,
+        **common.ROLLOUT_CORR_METRICS,
     })
     self.rl_engine.actor_trainer.with_tqdm_metrics_to_display([  # pyrefly: ignore[bad-argument-type]
         lambda: "kl"
