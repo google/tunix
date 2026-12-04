@@ -14,7 +14,7 @@
 """Base class for RL pipelines."""
 
 import abc
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 import dataclasses
 import importlib
 import os
@@ -118,6 +118,24 @@ def _resolve_enable_thinking(raw_value: Any, *, default: bool) -> bool:
       "chat_parser_config.enable_thinking must be a bool, bool string"
       f" ('true'/'false'), or null; got {raw_value!r}."
   )
+
+
+def _check_config_keys(
+    name: str, section: Mapping[str, Any], config_cls: type[Any]
+) -> None:
+  """Raises a ValueError if `section` has keys that are not `config_cls` fields.
+
+  Args:
+    name: The section's name, for the message.
+    section: A config section, mapping field names to values.
+    config_cls: The dataclass that the section configures.
+  """
+  fields = sorted(f.name for f in dataclasses.fields(config_cls))
+  unknown = sorted(set(section) - set(fields))
+  if unknown:
+    raise ValueError(
+        f"Unknown {name} keys {unknown}; the allowed keys are {fields}."
+    )
 
 
 class BasePipeline(abc.ABC, config.HyperParameters):
@@ -553,27 +571,38 @@ class BasePipeline(abc.ABC, config.HyperParameters):
 
     `host_local_rollout: null` (the default) keeps one rollout engine over the
     whole rollout mesh. A mapping of `HostLocalRolloutConfig` fields (`{}` for
-    the defaults) runs one rollout engine per process.
+    the defaults) runs one rollout engine per process; its `routing` entry is
+    a mapping of `PerHostRoutingConfig` fields (null or absent for the
+    defaults).
 
     Returns:
       The `HostLocalRolloutConfig`, or None.
 
     Raises:
       ValueError: The section has a key that is not a `HostLocalRolloutConfig`
-        field.
+        field, or its `routing` entry is not a mapping of
+        `PerHostRoutingConfig` fields.
     """
     if self.config.get("host_local_rollout") is None:
       return None
     section = self._config_mapping("host_local_rollout")
-    fields = sorted(
-        f.name for f in dataclasses.fields(rl_engine_lib.HostLocalRolloutConfig)
+    _check_config_keys(
+        "host_local_rollout", section, rl_engine_lib.HostLocalRolloutConfig
     )
-    unknown = sorted(set(section) - set(fields))
-    if unknown:
-      raise ValueError(
-          f"Unknown host_local_rollout keys {unknown}; the allowed keys are"
-          f" {fields}."
+    routing = section.pop("routing", None)
+    if routing is not None:
+      if not isinstance(routing, Mapping):
+        raise ValueError(
+            "host_local_rollout.routing must be a mapping of"
+            " PerHostRoutingConfig fields, got"
+            f" {type(routing).__name__}."
+        )
+      _check_config_keys(
+          "host_local_rollout.routing",
+          routing,
+          rl_engine_lib.PerHostRoutingConfig,
       )
+      section["routing"] = rl_engine_lib.PerHostRoutingConfig(**routing)
     return rl_engine_lib.HostLocalRolloutConfig(**section)
 
   def create_rl_training_config(self):

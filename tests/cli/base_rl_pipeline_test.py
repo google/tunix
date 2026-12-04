@@ -1269,6 +1269,26 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
                   prompt_sharding="length_balanced"
               ),
           ),
+          (
+              (
+                  "host_local_rollout={prompt_sharding: calibrated, routing:"
+                  " {calibration_path: /tmp/cal.json, seed: 3, record_dir:"
+                  " /tmp/obs, run_id: job-1}}"
+              ),
+              rl_engine_lib.HostLocalRolloutConfig(
+                  prompt_sharding="calibrated",
+                  routing=rl_engine_lib.PerHostRoutingConfig(
+                      calibration_path="/tmp/cal.json",
+                      seed=3,
+                      record_dir="/tmp/obs",
+                      run_id="job-1",
+                  ),
+              ),
+          ),
+          (
+              "host_local_rollout={routing: null}",
+              rl_engine_lib.HostLocalRolloutConfig(),
+          ),
           ("host_local_rollout={}", rl_engine_lib.HostLocalRolloutConfig()),
           ("host_local_rollout=null", None),
       ),
@@ -1290,6 +1310,25 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
     )
     with self.assertRaisesRegex(
         ValueError, r"Unknown host_local_rollout keys \['tensor_parallel'\]"
+    ):
+      pipeline.create_host_local_rollout_config()
+
+  def test_unknown_routing_key_is_named(self):
+    pipeline = self._pipeline(
+        "base_config.yaml", "host_local_rollout={routing: {calibration: x}}"
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Unknown host_local_rollout.routing keys \['calibration'\]",
+    ):
+      pipeline.create_host_local_rollout_config()
+
+  def test_routing_must_be_a_mapping(self):
+    pipeline = self._pipeline(
+        "base_config.yaml", "host_local_rollout={routing: calibrated}"
+    )
+    with self.assertRaisesRegex(
+        ValueError, "host_local_rollout.routing must be a mapping"
     ):
       pipeline.create_host_local_rollout_config()
 
