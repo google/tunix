@@ -20,6 +20,7 @@ import time
 from typing import Any
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import cloudpickle
 import numpy as np
 from tunix.common import datatypes as common_datatypes
@@ -663,6 +664,231 @@ class IsValidTrajectoryTest(absltest.TestCase):
   def test_weight_sync_mode_basic(self):
     self.assertEqual(common_datatypes.WeightSyncMode.BASIC, "basic")
     self.assertEqual(common_datatypes.WeightSyncMode.BASIC.value, "basic")
+
+
+class AcceleratorInfoAndRolesTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="v5p_megacore",
+          kwargs=dict(
+              accelerator_kind="tpu",
+              family="v5p",
+              num_chips=8,
+              num_devices=8,
+              devices_per_chip=1,
+              pool_id="worker:trainer-0",
+          ),
+      ),
+      dict(
+          testcase_name="v5p_two_core",
+          kwargs=dict(
+              accelerator_kind="tpu",
+              family="v5p",
+              num_chips=8,
+              num_devices=16,
+              devices_per_chip=2,
+              pool_id="worker:trainer-0",
+          ),
+      ),
+      dict(
+          testcase_name="v7x_two_core",
+          kwargs=dict(
+              accelerator_kind="tpu",
+              family="v7x",
+              num_chips=4,
+              num_devices=8,
+              devices_per_chip=2,
+              pool_id="colocated:host0:0,1,2,3",
+          ),
+      ),
+      dict(
+          testcase_name="gpu_h100",
+          kwargs=dict(
+              accelerator_kind="gpu",
+              family="h100",
+              num_chips=8,
+              num_devices=8,
+              devices_per_chip=1,
+              pool_id="worker:rollout-0",
+          ),
+      ),
+      dict(
+          testcase_name="cpu_zero_chips",
+          kwargs=dict(
+              accelerator_kind="cpu",
+              family="cpu",
+              num_chips=0,
+              num_devices=1,
+              devices_per_chip=1,
+              pool_id="worker:mock-0",
+          ),
+      ),
+  )
+  def test_valid_accelerator_info_and_wire_roundtrip(self, kwargs):
+    info = datatypes.AcceleratorInfo(**kwargs)
+    rpc_utils.validate_wire_safe(info)
+    restored = cloudpickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        cloudpickle.dumps(info)
+    )
+    self.assertEqual(restored, info)
+    worker = datatypes.WorkerInfo(
+        worker_id="w0", roles=frozenset({"rollout"}), accelerator_info=info
+    )
+    self.assertEqual(worker.accelerator_info, info)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unknown_family",
+          kwargs=dict(
+              accelerator_kind="tpu",
+              family="TPU v5",
+              num_chips=4,
+              num_devices=4,
+              devices_per_chip=1,
+              pool_id="worker:w0",
+          ),
+          exc_type=ValueError,
+      ),
+      dict(
+          testcase_name="kind_family_mismatch",
+          kwargs=dict(
+              accelerator_kind="gpu",
+              family="v6e",
+              num_chips=4,
+              num_devices=4,
+              devices_per_chip=1,
+              pool_id="worker:w0",
+          ),
+          exc_type=ValueError,
+      ),
+      dict(
+          testcase_name="cpu_nonzero_chips",
+          kwargs=dict(
+              accelerator_kind="cpu",
+              family="cpu",
+              num_chips=1,
+              num_devices=1,
+              devices_per_chip=1,
+              pool_id="worker:w0",
+          ),
+          exc_type=ValueError,
+      ),
+      dict(
+          testcase_name="tpu_zero_chips",
+          kwargs=dict(
+              accelerator_kind="tpu",
+              family="v6e",
+              num_chips=0,
+              num_devices=0,
+              devices_per_chip=1,
+              pool_id="worker:w0",
+          ),
+          exc_type=ValueError,
+      ),
+      dict(
+          testcase_name="devices_product_mismatch",
+          kwargs=dict(
+              accelerator_kind="tpu",
+              family="v7x",
+              num_chips=4,
+              num_devices=4,
+              devices_per_chip=2,
+              pool_id="worker:w0",
+          ),
+          exc_type=ValueError,
+      ),
+      dict(
+          testcase_name="v7x_wrong_devices_per_chip",
+          kwargs=dict(
+              accelerator_kind="tpu",
+              family="v7x",
+              num_chips=4,
+              num_devices=4,
+              devices_per_chip=1,
+              pool_id="worker:w0",
+          ),
+          exc_type=ValueError,
+      ),
+      dict(
+          testcase_name="v5p_invalid_devices_per_chip",
+          kwargs=dict(
+              accelerator_kind="tpu",
+              family="v5p",
+              num_chips=4,
+              num_devices=12,
+              devices_per_chip=3,
+              pool_id="worker:w0",
+          ),
+          exc_type=ValueError,
+      ),
+      dict(
+          testcase_name="empty_pool_id",
+          kwargs=dict(
+              accelerator_kind="tpu",
+              family="v6e",
+              num_chips=4,
+              num_devices=4,
+              devices_per_chip=1,
+              pool_id="   ",
+          ),
+          exc_type=ValueError,
+      ),
+      dict(
+          testcase_name="bool_num_chips",
+          kwargs=dict(
+              accelerator_kind="tpu",
+              family="v6e",
+              num_chips=True,
+              num_devices=1,
+              devices_per_chip=1,
+              pool_id="worker:w0",
+          ),
+          exc_type=TypeError,
+      ),
+  )
+  def test_invalid_accelerator_info_fails_fast(self, kwargs, exc_type):
+    with self.assertRaises(exc_type):
+      datatypes.AcceleratorInfo(**kwargs)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="torchtitan_trainer_actor_weight_sync",
+          raw=("trainer", "actor", "weight_sync"),
+          expected=frozenset({"trainer"}),
+      ),
+      dict(
+          testcase_name="inference_to_reference",
+          raw=("inference",),
+          expected=frozenset({"reference"}),
+      ),
+      dict(
+          testcase_name="fused_trainer_and_inference",
+          raw=("trainer", "inference", "weight_sync"),
+          expected=frozenset({"trainer", "reference"}),
+      ),
+      dict(
+          testcase_name="reward_and_critic",
+          raw=("reward", "critic"),
+          expected=frozenset({"reward", "critic"}),
+      ),
+      dict(
+          testcase_name="rollout",
+          raw=("rollout",),
+          expected=frozenset({"rollout"}),
+      ),
+  )
+  def test_normalize_compute_roles(self, raw, expected):
+    self.assertEqual(datatypes.normalize_compute_roles(raw), expected)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="empty", raw=()),
+      dict(testcase_name="only_weight_sync", raw=("weight_sync",)),
+      dict(testcase_name="unknown", raw=("rollout", "mystery")),
+  )
+  def test_normalize_compute_roles_rejects_invalid(self, raw):
+    with self.assertRaises(ValueError):
+      datatypes.normalize_compute_roles(raw)
 
 
 if __name__ == "__main__":

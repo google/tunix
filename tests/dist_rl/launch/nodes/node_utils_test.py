@@ -611,7 +611,18 @@ class _StubWorker(abstract_worker.Worker):
     super().set_on_stop(callback)
 
   def initialize(self) -> datatypes.Response:
-    return datatypes.Response()
+    return datatypes.Response(
+        metadata={
+            datatypes.ACCELERATOR_INFO_METADATA_KEY: datatypes.AcceleratorInfo(
+                accelerator_kind="cpu",
+                family="cpu",
+                num_chips=0,
+                num_devices=1,
+                devices_per_chip=1,
+                pool_id="worker:rollout-0",
+            )
+        }
+    )
 
   def compile(self, dummy_data: object) -> datatypes.Response:
     del dummy_data

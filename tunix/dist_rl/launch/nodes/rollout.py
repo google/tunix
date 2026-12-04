@@ -98,6 +98,7 @@ _FORBIDDEN_ROLLOUT_KWARGS = frozenset({
     "logprobs_mode",
     "trust_remote_code",
     "server_mode",
+    "worker_extension_cls",
 })
 
 # Keep in sync with config-owned keys and rollout invariants in
@@ -705,6 +706,8 @@ def _create_vanilla_sampler(
       transformer=model,
       tokenizer=tokenizer,
       config=config,
+      pool_id=node_utils.accelerator_pool_id(hp, worker_id),
+      expected_accelerator=hp.cluster_targets.rollout.accelerator.value,
   )
 
 
@@ -738,6 +741,8 @@ def _create_inprocess_vllm_sampler(
       mesh=rollout_mesh,
       max_concurrency=max_concurrency,
       raiden_sync_delegate=sync_delegate,
+      pool_id=node_utils.accelerator_pool_id(hp, worker_id),
+      expected_accelerator=hp.cluster_targets.rollout.accelerator.value,
   )
 
 
@@ -837,6 +842,8 @@ def _create_vllm_sampler(
   return vllm_sampler.VllmSampler(
       server_id=worker_id,
       config=config,
+      pool_id=node_utils.accelerator_pool_id(hp, worker_id),
+      expected_accelerator=hp.cluster_targets.rollout.accelerator.value,
   )
 
 
