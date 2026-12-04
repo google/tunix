@@ -52,12 +52,26 @@ def canonical_local_matmul(
     contract: model_contracts.ModelContract | None = None,
     *,
     interpret: bool = False,
+    transpose_rhs: bool = False,
 ) -> Callable[..., jax.Array]:
   """Builds the canonical `local_matmul` (`canonical_vjp` over `padded_matmul`).
+
+  `transpose_rhs=True` runs the kernel on `W.T` (`[V_local, K]` rows, both
+  minor dims contracted; bitwise identical to the `[K, V_local]` kernel). Use
+  it when XLA holds the head weight column-major: the tied path's
+  `embedding.T` view of a row-major `[V, D]` table, or an untied `[D, V]`
+  shard whose `V / TP` is not a multiple of 128 (Qwen3's `151936 / {2, 4, 8}`,
+  where TPU's default device layout is `{0, 1}`; `151936 = 1187 * 128`, so
+  untied `TP = 1` is row-major). `W.T` is a bitcast
+  there, removing the per-call row-major relayout copy of the weight shard
+  that the `[K, N]` kernel needs. For a row-major weight it would add a
+  transpose instead (`qwen3_model_canon._lm_head_weight_is_column_major`
+  selects it).
 
   Args:
     contract: Optional model contract providing default `(block_k, block_n)`.
     interpret: Run the Pallas kernel in interpret mode (CPU tests).
+    transpose_rhs: Feed the kernel `W.T` (see above).
 
   Returns:
     `local_matmul(x, y, *, shape_invariant_numerics=True, **tiles)`.
@@ -71,6 +85,7 @@ def canonical_local_matmul(
           contract=contract,
           interpret=interpret,
           shape_invariant_numerics=shape_invariant_numerics,
+          transpose_rhs=transpose_rhs,
           **tiles,
       )
 

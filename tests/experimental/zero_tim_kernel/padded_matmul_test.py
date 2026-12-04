@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import padded_matmul
+from tunix.experimental.zero_tim_kernel import pallas_matmul
 from tunix.experimental.zero_tim_kernel import test_utils
 
 
@@ -172,6 +173,93 @@ class PaddedMatmulTest(parameterized.TestCase):
         )
     )(x, y)
     self.assertEqual(str(jaxpr).count(" pad["), 0 if m == expected_bm else 1)
+
+  @parameterized.parameters(
+      # 6 full 256-column blocks + a 96-column tail (matching 37984 % 256 = 96).
+      (8, "qwen8b", 1632, 256, 7),
+      (300, "qwen8b", 1632, 256, 7),
+      # Qwen3-4B TP=4 MLP width: 2432 -> wide_n_tiles (2560, bn=1280), 2 blocks.
+      (16, "qwen4b_tp4", 2432, 1280, 2),
+  )
+  def test_unaligned_n_runs_ragged_without_weight_pad(
+      self, m, contract_name, n, expected_bn, expected_grid_n
+  ):
+    """`N % block_n != 0`: partial last block at grid[1] > 1, no `y` pad."""
+    contract = _contract(contract_name)
+    rng = np.random.default_rng(7 + m + n)
+    k = 512
+    x = test_utils.exact_bf16(rng, (m, k))
+    y = test_utils.exact_bf16(rng, (k, n))
+    jaxpr = str(
+        jax.make_jaxpr(
+            lambda a, b: padded_matmul.matmul(
+                a, b, contract=contract, interpret=True
+            )
+        )(x, y)
+    )
+    mp, _ = pallas_matmul.adaptive_row_bucket(m, contract.block_m)
+    _, n_pad = padded_matmul.padded_matmul_extents(k, n, contract=contract)
+    # Only the row pad of `x` (if any); `y` is consumed as is.
+    self.assertEqual(jaxpr.count(" pad["), 0 if mp == m else 1)
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      out = padded_matmul.matmul(x, y, contract=contract, interpret=True)
+    self.assertLen(spy.call_args_list, 1)
+    call = spy.call_args_list[0]
+    self.assertIn(f"_bn{expected_bn}_", call.kwargs["name"])
+    grid = tuple(call.kwargs["grid_spec"].grid)
+    self.assertEqual(grid[1], expected_grid_n)
+    self.assertGreater(grid[1], 1)
+    self.assertEqual(out.shape, (m, n))
+    test_utils.assert_bitwise_equal(
+        out, test_utils.exact_matmul_reference(x, y)
+    )
+    # Bitwise the zero-padded-N program it replaces.
+    padded = padded_matmul.matmul(
+        x,
+        jnp.pad(y, ((0, 0), (0, n_pad - n))),
+        contract=contract,
+        interpret=True,
+    )
+    test_utils.assert_bitwise_equal(out, padded[:, :n])
+
+  @parameterized.parameters(
+      ("qwen8b", 8, 512, 1632),
+      ("qwen8b", 300, 512, 1024),
+      ("qwen4b", 16, 200, 200),  # K zero-padded on the transposed operand.
+  )
+  def test_transpose_rhs_is_bitwise_neutral(self, contract_name, m, k, n):
+    contract = _contract(contract_name)
+    rng = np.random.default_rng(m + k + n)
+    x = test_utils.exact_bf16(rng, (m, k))
+    y = test_utils.exact_bf16(rng, (k, n))
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as nn_spy:
+      nn = padded_matmul.matmul(x, y, contract=contract, interpret=True)
+    self.assertLen(nn_spy.call_args_list, 1)
+    self.assertTrue(
+        nn_spy.call_args_list[0].kwargs["name"].startswith("canon_matmul_bm")
+    )
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as nt_spy:
+      nt = padded_matmul.matmul(
+          x, y, contract=contract, interpret=True, transpose_rhs=True
+      )
+    self.assertLen(nt_spy.call_args_list, 1)
+    self.assertTrue(
+        nt_spy.call_args_list[0].kwargs["name"].startswith("canon_matmul_nt_bm")
+    )
+    kp, _ = padded_matmul.padded_matmul_extents(k, n, contract=contract)
+    if kp == k:
+      mp, _ = pallas_matmul.adaptive_row_bucket(m, contract.block_m)
+      jaxpr = str(
+          jax.make_jaxpr(
+              lambda a, b: padded_matmul.matmul(
+                  a, b, contract=contract, interpret=True, transpose_rhs=True
+              )
+          )(x, y)
+      )
+      self.assertEqual(jaxpr.count(" pad["), 0 if mp == m else 1)
+    self.assertEqual(nt.shape, (m, n))
+    test_utils.assert_bitwise_equal(nt, nn)
+    test_utils.assert_bitwise_equal(nt, test_utils.exact_matmul_reference(x, y))
 
   def test_rejects(self):
     contract = _contract("qwen8b")

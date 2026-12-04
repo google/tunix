@@ -14,10 +14,11 @@
 """Automatic zero-padding wrapper around fixed-tile `pallas_matmul.matmul`.
 
 Zero-pads `M` to an adaptive power-of-2 bucket in `{8, 16, 32, 64}` for small
-decode batches (`M < 128`) or a multiple of `BM = 128` otherwise, `K` to a
-multiple of `block_k`, and `N` to a multiple of `block_n` (or to a 256-aligned
-wide-`N` tile when within 10% padding overhead), runs `pallas_matmul.matmul`,
-and slices `[:M, :N]`.
+decode batches (`M < 128`) or a multiple of `BM = 128` otherwise and `K` to a
+multiple of `block_k`, runs `pallas_matmul.matmul` with `block_n` chosen for `N`
+rounded up to a multiple of `block_n` (or to a 256-aligned wide-`N` tile when
+within 10% padding overhead) and a partial last column block instead of a
+padded `N` (`ragged_n`), and slices `[:M]`.
 
 Why zero-padding and adaptive `block_m` preserve Zero-TIM bitwise invariance:
 - `M` rows are independent and `block_m` only partitions output rows across
@@ -25,7 +26,9 @@ Why zero-padding and adaptive `block_m` preserve Zero-TIM bitwise invariance:
   chain as a 128- or 256-row prefill slice.
 - Zero `K`-padding appends exact `+0.0` blocks at the end of the `f32`
   contraction loop (`acc + 0.0 == acc` under IEEE-754 RNE).
-- Zero `N`-padding appends output columns that are sliced off.
+- A partial last `N` block computes output columns past `N` from unspecified
+  `y` lanes and discards them; every in-bounds column reads only its own `y`
+  column, exactly as with zero `N`-padding (which appended sliced-off columns).
 """
 
 from __future__ import annotations
@@ -78,7 +81,22 @@ def padded_matmul_extents(
     block_k: int | None = None,
     block_n: int | None = None,
 ) -> tuple[int, int]:
-  """Returns zero-padded `(kp, np)` extents executed by `padded_matmul.matmul`."""
+  """Returns the tile-aligned `(kp, np)` extents of `padded_matmul.matmul`.
+
+  `kp` is the zero-padded contraction width it executes; `np` is the column
+  extent its `block_n` is chosen for (`N` itself is not padded: the last column
+  block is partial).
+
+  Args:
+    k: Contraction width.
+    n: Output columns.
+    contract: Optional contract providing default `(block_k, block_n)`.
+    block_k: Optional contraction tile override.
+    block_n: Optional column tile override.
+
+  Returns:
+    `(kp, np)`.
+  """
   default_bm = BM if contract is None else contract.block_m
   default_bk = pallas_matmul.BK if contract is None else contract.block_k
   default_bn = pallas_matmul.BN if contract is None else contract.block_n
@@ -102,8 +120,29 @@ def matmul(
     block_m: int = BM,
     block_n: int | None = None,
     block_k: int | None = None,
+    transpose_rhs: bool = False,
 ):
-  """Fixed-tile matmul of arbitrary positive `(M, K) @ (K, N)` with zero-padding."""
+  """Fixed-tile matmul of arbitrary positive `(M, K) @ (K, N)` with zero-padding.
+
+  Args:
+    x: `bf16 [M, K]`.
+    y: `bf16 [K, N]`.
+    contract: Optional contract providing default tiles.
+    interpret: Pallas interpret mode.
+    shape_invariant_numerics: Mosaic shape-invariant numerics flag.
+    block_m: Row tile (adapted to small `M`).
+    block_n: Optional column tile override.
+    block_k: Optional contraction tile override.
+    transpose_rhs: Run the kernel on `y.T` (`pallas_matmul`'s `rhs_transposed`,
+      bitwise the same result). For a column-major `y` (e.g. a vocab-sharded
+      LM-head weight whose `N % 128 != 0`, or the `w.T` view of a row-major `[V,
+      D]` tied embedding) `y.T` is a free bitcast, so this skips the row-major
+      relayout copy of `y` that the `[K, N]` kernel needs; for a row-major `y`
+      it would add a transpose copy instead.
+
+  Returns:
+    `bf16 [M, N]`.
+  """
   if x.ndim != 2 or y.ndim != 2:
     raise ValueError(
         f"padded_matmul expects rank-2 inputs, got {x.shape}, {y.shape} "
@@ -135,11 +174,25 @@ def matmul(
       if (mp != m or kp != k)
       else x
   )
-  y_in = (
-      jnp.pad(y, ((0, kp - k), (0, np - n)), constant_values=0)
-      if (kp != k or np != n)
-      else y
-  )
+  # `N` is not padded: the kernel runs `cdiv(n, block_n)` column blocks with
+  # a partial last block (`ragged_n`), which leaves the in-bounds columns
+  # bitwise equal to the zero-padded `np`-column program while skipping the
+  # `[kp, np]` copy of `y` (for the vocab-sharded LM head a full 312 MB weight
+  # copy per call, which XLA additionally sinks into `fixed_lm_head`'s
+  # `lax.map` body, i.e. once per 256-row chunk) and the `[:, :n]` output
+  # slice. `np` only selects `block_n` (bitwise neutral). Aligned `n` runs the
+  # same program as before.
+  if transpose_rhs:
+    y_t = y.T
+    y_in = (
+        jnp.pad(y_t, ((0, 0), (0, kp - k)), constant_values=0)
+        if kp != k
+        else y_t
+    )
+  else:
+    y_in = (
+        jnp.pad(y, ((0, kp - k), (0, 0)), constant_values=0) if kp != k else y
+    )
   out = pallas_matmul.matmul(
       x_in,
       y_in,
@@ -148,5 +201,7 @@ def matmul(
       block_m=block_m,
       block_n=block_n,
       block_k=block_k,
+      ragged_n=np != n,
+      rhs_transposed=transpose_rhs,
   )
-  return out[:m, :n] if (mp != m or np != n) else out
+  return out[:m] if mp != m else out

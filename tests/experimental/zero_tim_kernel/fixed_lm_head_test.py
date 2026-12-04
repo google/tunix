@@ -138,6 +138,51 @@ class FixedLmHeadTest(parameterized.TestCase):
         test_utils.as_f32(dw), x64.T @ cot64, rtol=2e-2, atol=0.25
     )
 
+  @parameterized.parameters(8, 256, 300)
+  def test_transpose_rhs_head_is_bitwise_the_nn_head(self, m):
+    """`W.T` (NT) kernel == `[K, N]` kernel: forward and both gradients."""
+    rng = np.random.default_rng(m + 31)
+    # Exact operands: the CPU dot behind interpret mode may order a tile's
+    # products differently for the two operand layouts (the TPU kernel and
+    # model fingerprints check the real kernel).
+    x = test_utils.exact_bf16(rng, (m, _HIDDEN))
+    w = test_utils.exact_bf16(rng, (_HIDDEN, _LOCAL_VOCAB))
+    cot = test_utils.random_bf16(rng, (m, _LOCAL_VOCAB))
+    nt_matmul = fixed_lm_head.canonical_local_matmul(
+        self.contract, interpret=True, transpose_rhs=True
+    )
+
+    def run(local_matmul):
+      def loss(a, b):
+        out = fixed_lm_head.fixed_m_lm_head_local(
+            a, b, local_matmul=local_matmul
+        )
+        return jnp.sum(out.astype(jnp.float32) * cot.astype(jnp.float32)), out
+
+      with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+        (_, out), grads = jax.jit(
+            jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)
+        )(x, w)
+      names = [call.kwargs["name"] for call in spy.call_args_list]
+      return out, grads, names
+
+    out_nn, grads_nn, nn_names = run(self.local_matmul)
+    out_nt, grads_nt, nt_names = run(nt_matmul)
+    self.assertTrue(
+        any(name.startswith("canon_matmul_bm") for name in nn_names), nn_names
+    )
+    self.assertFalse(
+        any(name.startswith("canon_matmul_nt_bm") for name in nn_names),
+        nn_names,
+    )
+    self.assertTrue(
+        any(name.startswith("canon_matmul_nt_bm") for name in nt_names),
+        nt_names,
+    )
+    test_utils.assert_bitwise_equal(out_nt, out_nn)
+    for g_nt, g_nn in zip(grads_nt, grads_nn):
+      test_utils.assert_bitwise_equal(g_nt, g_nn)
+
   @parameterized.parameters(8, 256, 4096)
   def test_real_qwen8b_tp4_head_traces_at_every_family(self, m):
     mesh = test_utils.cpu_mesh((4,), ("tp",))

@@ -118,14 +118,47 @@ def matmul(
     block_m: int = BM,
     block_n: int = BN,
     block_k: int = BK,
+    ragged_n: bool = False,
+    rhs_transposed: bool = False,
 ):
-  """Computes `bf16 [M, K] @ [K, N]` with fixed `BM/BN/BK` and `f32` accumulation."""
+  """Computes `bf16 [M, K] @ [K, N]` with fixed `BM/BN/BK` and `f32` accumulation.
+
+  Args:
+    x: `bf16 [M, K]`; `M % block_m == 0` and `K % block_k == 0`.
+    y: `bf16 [K, N]`, or `bf16 [N, K]` (`y.T` of the right operand) when
+      `rhs_transposed`.
+    interpret: Run the kernel in Pallas interpret mode (CPU tests).
+    shape_invariant_numerics: Mosaic shape-invariant numerics flag.
+    block_m: Row tile (bitwise neutral).
+    block_n: Column tile (bitwise neutral).
+    block_k: Contraction tile (fixes the accumulation order).
+    ragged_n: Allow `N % block_n != 0`: the last column block is partial (Pallas
+      pads its out-of-bounds `y` lanes with unspecified values and discards its
+      out-of-bounds stores). Output column `j` only reads column `j` of `y`, so
+      the in-bounds columns are bitwise the result on `y` zero-padded to a
+      multiple of `block_n`, without materializing the pad. `K` is never ragged:
+      out-of-bounds contraction lanes would enter every sum.
+    rhs_transposed: `y` is `[N, K]`: each step reads a `[block_n, block_k]` tile
+      of it and contracts both minor dims, i.e. the same per-element products
+      and the same `block_k`-step f32 accumulation as the `[K, N]` form (bitwise
+      equal on TPU, asserted by the TPU model fingerprints; interpret-mode CPU
+      dots may reorder products within a tile, so CPU tests assert bitwise
+      equality on exact bf16 operands). Lets a caller whose weight is
+      column-major (for XLA's layout assignment) pass `w.T` as a free bitcast
+      instead of paying a row-major relayout copy of `w` per call.
+
+  Returns:
+    `bf16 [M, N]`.
+  """
   if x.ndim != 2 or y.ndim != 2:
     raise ValueError(
         f"pallas_matmul expects rank-2 inputs, got {x.shape}, {y.shape} "
     )
   m, k = map(int, x.shape)
-  ky, n = map(int, y.shape)
+  if rhs_transposed:
+    n, ky = map(int, y.shape)
+  else:
+    ky, n = map(int, y.shape)
   if k != ky:
     raise ValueError(f"pallas_matmul contracted dimensions differ: {k} vs {ky}")
   if x.dtype != jnp.bfloat16 or y.dtype != jnp.bfloat16:
@@ -139,12 +172,14 @@ def matmul(
       and (block_n, block_k) in CONTRACT_NK_TILES
   )
   if (block_m, block_n, block_k) in CONTRACT_TILES or is_adaptive_small_m:
+    # A ragged `N` picks its tiles like the zero-padded `N` it replaces.
+    n_tiled = pl.cdiv(n, block_n) * block_n if ragged_n else n
     block_m, block_n, block_k = tile_policy(
-        m, k, n, (block_m, block_n, block_k)
+        m, k, n_tiled, (block_m, block_n, block_k)
     )
   if min(block_m, block_n, block_k) <= 0:
     raise ValueError("pallas_matmul block sizes must be positive")
-  if m % block_m or n % block_n or k % block_k:
+  if m % block_m or (n % block_n and not ragged_n) or k % block_k:
     raise ValueError(
         "pallas_matmul shape must divide BM/BN/BK="
         f"{block_m}/{block_n}/{block_k}, got {(m, k, n)}"
@@ -155,12 +190,22 @@ def matmul(
     def _init():
       acc_ref[...] = jnp.zeros_like(acc_ref)
 
-    acc_ref[...] = acc_ref[...] + jnp.dot(
-        x_ref[...],
-        y_ref[...],
-        precision=jax.lax.Precision.DEFAULT,
-        preferred_element_type=jnp.float32,
-    )
+    if rhs_transposed:
+      step = jax.lax.dot_general(
+          x_ref[...],
+          y_ref[...],
+          (((1,), (1,)), ((), ())),
+          precision=jax.lax.Precision.DEFAULT,
+          preferred_element_type=jnp.float32,
+      )
+    else:
+      step = jnp.dot(
+          x_ref[...],
+          y_ref[...],
+          precision=jax.lax.Precision.DEFAULT,
+          preferred_element_type=jnp.float32,
+      )
+    acc_ref[...] = acc_ref[...] + step
 
     @pl.when(pl.program_id(2) == pl.num_programs(2) - 1)
     def _finalize():
@@ -173,10 +218,12 @@ def matmul(
           num_scalar_prefetch=0,
           in_specs=[
               pl.BlockSpec((block_m, block_k), lambda i, _j, q: (i, q)),
-              pl.BlockSpec((block_k, block_n), lambda _i, j, q: (q, j)),
+              pl.BlockSpec((block_n, block_k), lambda _i, j, q: (j, q))
+              if rhs_transposed
+              else pl.BlockSpec((block_k, block_n), lambda _i, j, q: (q, j)),
           ],
           out_specs=pl.BlockSpec((block_m, block_n), lambda i, j, _q: (i, j)),
-          grid=(m // block_m, n // block_n, k // block_k),
+          grid=(m // block_m, pl.cdiv(n, block_n), k // block_k),
           scratch_shapes=[pltpu.VMEM((block_m, block_n), jnp.float32)],
       ),
       compiler_params=pltpu.CompilerParams(
@@ -187,5 +234,8 @@ def matmul(
           shape_invariant_numerics=shape_invariant_numerics,
       ),
       interpret=interpret,
-      name=f"canon_matmul_bm{block_m}_bn{block_n}_bk{block_k}",
+      name=(
+          f"canon_matmul{'_nt' if rhs_transposed else ''}"
+          f"_bm{block_m}_bn{block_n}_bk{block_k}"
+      ),
   )(x, y)

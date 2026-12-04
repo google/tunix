@@ -242,6 +242,84 @@ class MatmulValidationTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       pallas_matmul.matmul(x, y, interpret=True, **kwargs)
 
+  @parameterized.named_parameters(
+      # Last block holds 232 / 6 / 96 / 976 valid columns at grid index > 0:
+      # the in-bounds columns of a partial block must be read from the right
+      # offset (no clamped, shifted window), in interpret mode as on TPU.
+      ("n744_bn256", 16, 744, {}, 256),
+      ("n1542_bn256", 8, 1542, {}, 256),
+      ("lm_head_tail", 8, 6 * 256 + 96, {}, 256),
+      ("tile_policy_bn1024", 128, 2000, {}, 1024),
+      ("small_bm", 8, 744, {"block_m": 8}, 256),
+  )
+  def test_ragged_n_matches_zero_padded_bitwise(
+      self, m, n, kwargs, expected_bn
+  ):
+    rng = np.random.default_rng(n)
+    x = test_utils.random_bf16(rng, (m, 512))
+    y = test_utils.random_bf16(rng, (512, n), scale=0.05)
+    block_n = kwargs.get("block_n", pallas_matmul.BN)
+    n_pad = -(-n // block_n) * block_n
+    tiles = dict(kwargs)
+    if m < pallas_matmul.BM:
+      tiles.setdefault("block_m", m)
+    ragged, launches = _launches(
+        lambda: pallas_matmul.matmul(
+            x, y, interpret=True, ragged_n=True, **tiles
+        )
+    )
+    padded = pallas_matmul.matmul(
+        x, jnp.pad(y, ((0, 0), (0, n_pad - n))), interpret=True, **tiles
+    )
+    self.assertEqual(ragged.shape, (m, n))
+    test_utils.assert_bitwise_equal(ragged, padded[:, :n])
+    ((name, grid),) = launches
+    bn = int(name.split("_bn")[1].split("_")[0])
+    self.assertEqual(bn, expected_bn)
+    self.assertEqual(grid[1], -(-n // bn))
+    self.assertGreater(grid[1], 1)
+
+  @parameterized.named_parameters(
+      ("aligned", 128, 512, {}),
+      ("ragged_tail", 8, 6 * 256 + 96, {"ragged_n": True}),
+      ("ragged_bn1024", 128, 2000, {"ragged_n": True}),
+  )
+  def test_rhs_transposed_matches_nn_bitwise(self, m, n, kwargs):
+    rng = np.random.default_rng(m + n)
+    # Exact bf16 operands: the CPU dot behind interpret mode may order a tile's
+    # products differently for the NN and NT layouts (TPU fingerprints verify
+    # general bf16 values on hardware).
+    x = test_utils.exact_bf16(rng, (m, 512))
+    y = test_utils.exact_bf16(rng, (512, n))
+    tiles = dict(kwargs)
+    if m < pallas_matmul.BM:
+      tiles["block_m"] = m
+    nn = pallas_matmul.matmul(x, y, interpret=True, **tiles)
+    nt, launches = _launches(
+        lambda: pallas_matmul.matmul(
+            x, y.T, interpret=True, rhs_transposed=True, **tiles
+        )
+    )
+    test_utils.assert_bitwise_equal(nt, nn)
+    ((name, grid),) = launches
+    self.assertTrue(name.startswith("canon_matmul_nt_bm"), name)
+    if kwargs.get("ragged_n"):
+      self.assertGreater(grid[1], 1)
+
+  def test_ragged_n_is_opt_in(self):
+    x = jnp.zeros((128, 256), jnp.bfloat16)
+    y = jnp.zeros((256, 200), jnp.bfloat16)
+    with self.assertRaises(ValueError):
+      pallas_matmul.matmul(x, y, interpret=True)
+    # K is never ragged.
+    with self.assertRaises(ValueError):
+      pallas_matmul.matmul(
+          jnp.zeros((128, 200), jnp.bfloat16),
+          jnp.zeros((200, 256), jnp.bfloat16),
+          interpret=True,
+          ragged_n=True,
+      )
+
   def test_rejects_non_bf16(self):
     with self.assertRaisesRegex(ValueError, "bf16"):
       pallas_matmul.matmul(

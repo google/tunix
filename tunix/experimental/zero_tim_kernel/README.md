@@ -174,11 +174,14 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
         accumulated left to right in `f32` with a single `bf16` store at the
         final `K` step (`BM = 128, BN = 128` are bitwise neutral).
     *   `model_contracts.py` & `padded_matmul.matmul`: enforces per-model,
-        per-TP tile contracts (`round_up(K, block_k)` and
-        `round_up(N, block_n)`), skips no-op weight padding when `(K, N)` are
-        already aligned, and pads small decode row counts (`M < 128`) to their
-        smallest adaptive row bucket in `{8, 16, 32, 64, 128}` (`BM` has zero
-        effect on per-row contraction bits).
+        per-TP tile contracts (`round_up(K, block_k)` zero-padding; an
+        unaligned `N` runs a partial last `block_n` column block instead of a
+        padded weight copy, bitwise the same in-bounds columns), skips no-op
+        weight padding when `K` is already aligned, and pads small decode row
+        counts (`M < 128`) to their smallest adaptive row bucket in
+        `{8, 16, 32, 64, 128}` (`BM` has zero effect on per-row contraction
+        bits). `transpose_rhs` runs the kernel on `y.T` (`[N, K]` tiles, both
+        minor dims contracted, bitwise identical) for column-major weights.
     *   `canonical_vjp.matmul`: binds the Pallas forward kernel as the primal
         with either a single-dot or `K`-blocked custom VJP backward pass.
 *   **Tests**: `pallas_matmul_test.py`, `padded_matmul_test.py`,
@@ -344,8 +347,12 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
         elide the `bf16` rounding of the matmul accumulator in one program while
         keeping it in another.
 *   **Implementation (`fixed_lm_head.py`)**:
-    *   Runs `pallas_matmul.matmul` over `[mp, K] @ [K, round_up(V / TP, 256)]`
-        with `(BN = 256, BK = 256)` and adaptive row buckets:
+    *   Runs `pallas_matmul.matmul` over `[mp, K] @ [K, V / TP]` with
+        `(BN = 256, BK = 256)`, a partial last column block for the
+        non-256-multiple `V / TP` tail (no per-call weight pad), the NT form on
+        `W.T` when the weight shard is column-major for XLA (tied embedding, or
+        `V / TP % 128 != 0`; no per-call relayout copy), and adaptive row
+        buckets:
         *   **Small `M <= 256` (decode / scoring buckets)**: pads `M` to its
             smallest adaptive row bucket in `{8, 16, 32, 64, 128}` (for
             `M <= 128`) or `FIXED_M = 256` (for `128 < M <= 256`), runs the
@@ -434,7 +441,8 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 *   `model_contracts.py`: Per-model and per-TP tile contracts (`qwen1p7b`,
     `qwen4b`, `qwen8b`, `qwen32b` across `TP = 1, 2, 4, 8`).
 *   `padded_matmul.py`: Adaptive decode row-bucket padding (`M < 128` ->
-    `{8..128}`) and `K`/`N` zero-padding wrapper around `pallas_matmul`.
+    `{8..128}`), `K` zero-padding and ragged-`N` (partial last column block)
+    wrapper around `pallas_matmul`, optionally on the transposed weight.
 *   `canonical_vjp.py`: `jax.custom_vjp` wrappers binding `pallas_matmul`,
     `pallas_rmsnorm`, `pallas_swiglu`, and `pallas_norm_matmul` as forward
     primals with selectable `plain` or `K`-blocked backward passes, plus
