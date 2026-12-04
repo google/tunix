@@ -354,10 +354,13 @@ def worker_id(
   `local_worker_id`, which keeps the ids stable across users.
 
   With several rollout replicas (`cluster_config.rollout_replicas > 1`, which
-  `target: local` rejects), each rollout replica takes its index from
-  `ROLLOUT_REPLICA_ENV`, so the replicas share one config: on k8s it appends
-  `-<index>` to its id, matching its JobSet name; on external its id is
-  `rollout-<index>`.
+  `target: local` rejects) or with
+  `cluster_config.k8s.rollout.autoscaling.enabled=true`, each rollout replica
+  takes its index from `ROLLOUT_REPLICA_ENV`, so the replicas share one config:
+  on k8s it appends `-<index>` to its id, matching its JobSet name (or
+  LeaderWorkerSet pod index); on external its id is `rollout-<index>`. When
+  autoscaling is enabled, `-<index>` is always appended (even when
+  `rollout_replicas == 1`) and the index has no upper bound.
 
   Args:
     hp: Validated distributed RL configuration.
@@ -368,9 +371,9 @@ def worker_id(
     The worker id.
 
   Raises:
-    ValueError: If `ROLLOUT_REPLICA_ENV` is unset (when `rollout_replicas > 1`),
-      not a non-negative integer, or out of `[0, rollout_replicas)` on a rollout
-      worker.
+    ValueError: If `ROLLOUT_REPLICA_ENV` is unset (when `rollout_replicas > 1`
+      or autoscaling is enabled), not a non-negative integer, or out of
+      `[0, rollout_replicas)` on a rollout worker when autoscaling is disabled.
   """
   cluster = hp.config_mapping("cluster_config")
   target = cluster["target"]
@@ -379,10 +382,21 @@ def worker_id(
   )
   if role != "rollout":
     return role_id
+  autoscaling = cluster["k8s"]["rollout"]["autoscaling"]
+  autoscaling_enabled = bool(autoscaling["enabled"])
   replicas = int(cluster["rollout_replicas"])
-  if replicas == 1 and ROLLOUT_REPLICA_ENV not in os.environ:
+  if (
+      not autoscaling_enabled
+      and replicas == 1
+      and ROLLOUT_REPLICA_ENV not in os.environ
+  ):
     return role_id
   if ROLLOUT_REPLICA_ENV not in os.environ:
+    if autoscaling_enabled:
+      raise ValueError(
+          f"{ROLLOUT_REPLICA_ENV} must be set on each rollout replica when"
+          " cluster_config.k8s.rollout.autoscaling.enabled=true."
+      )
     raise ValueError(
         f"{ROLLOUT_REPLICA_ENV} must be set on each rollout replica when"
         f" cluster_config.rollout_replicas={replicas} (k8s.sh or the external"
@@ -395,12 +409,16 @@ def worker_id(
         f" {raw_replica!r}."
     )
   replica = int(raw_replica)
-  if not 0 <= replica < replicas:
+  # With autoscaling on, skip the upper bound: the launcher writes the config
+  # into the pod template once, so a worker added after the autoscaler's
+  # maximum is raised during a run still carries the launch-time maximum; the
+  # LeaderWorkerSet and the autoscaler bound the index instead.
+  if not autoscaling_enabled and not 0 <= replica < replicas:
     raise ValueError(
         f"{ROLLOUT_REPLICA_ENV}={replica} is out of range for"
         f" cluster_config.rollout_replicas={replicas}."
     )
-  if replicas == 1:
+  if not autoscaling_enabled and replicas == 1:
     return role_id
   # `rollout-<i>` matches `rollout.LOCAL_WORKER_ID = "rollout-0"`.
   return f"{role_id}-{replica}" if target == "k8s" else f"{role}-{replica}"

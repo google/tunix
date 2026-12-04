@@ -452,6 +452,369 @@ weight_sync_config:
     self.assertIn("export ROLLOUT_REPLICAS=4\n", exports)
     self.assertNotIn("MIN_ROLLOUT_REPLICAS", exports)
 
+  def _allow_autoscaling(self):
+    unimplemented = {
+        k: v
+        for k, v in resolve_config._UNIMPLEMENTED_KEYS.items()
+        if k != "cluster_config.k8s.rollout.autoscaling.enabled"
+    }
+    return mock.patch.object(
+        resolve_config, "_UNIMPLEMENTED_KEYS", unimplemented
+    )
+
+  def test_autoscaling_enabled_rejected_until_implemented(self):
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "does not deploy an autoscaled rollout pool yet",
+    ):
+      resolve_config.initialize(
+          ["cluster_config.k8s.rollout.autoscaling.enabled=true"]
+      )
+
+  def test_autoscaling_off_preserves_ratio(self):
+    hp = resolve_config.initialize([])
+    self.assertIs(
+        hp.config_mapping("cluster_config")["k8s"]["rollout"]["autoscaling"][
+            "enabled"
+        ],
+        False,
+    )
+    # With autoscaling off, user-set fault_tolerance.min_active_rollout_ratio
+    # is preserved untouched.
+    hp_custom = resolve_config.initialize(
+        ["cluster_config.fault_tolerance.min_active_rollout_ratio=0.75"]
+    )
+    self.assertEqual(
+        hp_custom.config_mapping("cluster_config")["fault_tolerance"][
+            "min_active_rollout_ratio"
+        ],
+        0.75,
+    )
+
+  def test_autoscaling_valid_configurations(self):
+    self.enter_context(self._allow_autoscaling())
+    k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
+    prefix = "cluster_config.k8s.rollout.autoscaling"
+    for overrides, expected_policy in (
+        (
+            [
+                *k8s,
+                f"{prefix}.enabled=true",
+                f"{prefix}.min_replicas=1",
+                f"{prefix}.max_replicas=4",
+                "cluster_config.rollout_replicas=2",
+            ],
+            "",
+        ),
+        (
+            [
+                *k8s,
+                f"{prefix}.enabled=true",
+                f"{prefix}.policy_file=/etc/keda/policy.yaml",
+                f"{prefix}.min_replicas=2",
+                f"{prefix}.max_replicas=6",
+                "cluster_config.rollout_replicas=2",
+            ],
+            "/etc/keda/policy.yaml",
+        ),
+        (
+            [
+                *k8s,
+                f"{prefix}.enabled=true",
+                f"{prefix}.policy_file=null",
+                f"{prefix}.min_replicas=1",
+                f"{prefix}.max_replicas=1",
+                "cluster_config.rollout_replicas=1",
+            ],
+            "",
+        ),
+        (
+            [
+                *k8s,
+                f"{prefix}.enabled=true",
+                f"{prefix}.min_replicas=2",
+                f"{prefix}.max_replicas=4",
+                "cluster_config.rollout_replicas=4",
+                "cluster_config.min_rollout_replicas=2",
+            ],
+            "",
+        ),
+    ):
+      with self.subTest(overrides=overrides):
+        cluster = resolve_config.initialize(overrides).config_mapping(
+            "cluster_config"
+        )
+        autoscaling = cluster["k8s"]["rollout"]["autoscaling"]
+        self.assertIs(autoscaling["enabled"], True)
+        self.assertEqual(autoscaling["policy_file"], expected_policy)
+
+  def test_autoscaling_validation_errors(self):
+    self.enter_context(self._allow_autoscaling())
+    k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
+    prefix = "cluster_config.k8s.rollout.autoscaling"
+    valid_enabled = (
+        *k8s,
+        f"{prefix}.enabled=true",
+        f"{prefix}.min_replicas=1",
+        f"{prefix}.max_replicas=4",
+        "cluster_config.rollout_replicas=2",
+    )
+
+    for arg in (
+        f"{prefix}=true",
+        f"{prefix}=null",
+        f"{prefix}.enabled=1",
+        f"{prefix}.enabled=maybe",
+        f"{prefix}.enabled=null",
+        f"{prefix}.policy_file=123",
+        f"{prefix}.policy_file=true",
+        f"{prefix}.min_replicas=true",
+        f"{prefix}.min_replicas=false",
+        f"{prefix}.min_replicas=1.5",
+        f"{prefix}.min_replicas=two",
+        f"{prefix}.max_replicas=true",
+        f"{prefix}.max_replicas=false",
+        f"{prefix}.max_replicas=2.5",
+        f"{prefix}.max_replicas=four",
+    ):
+      key = arg.split("=", 1)[0]
+      with self.subTest(arg=arg):
+        with self.assertRaisesRegex(TypeError, re.escape(key)):
+          resolve_config.initialize([*valid_enabled, arg])
+
+    for overrides, pattern in (
+        (
+            [*valid_enabled, f"{prefix}.policy_file='   '"],
+            "policy_file must not be whitespace-only",
+        ),
+        (
+            [*valid_enabled, f"{prefix}.min_replicas=0"],
+            "min_replicas must be null or an int >= 1",
+        ),
+        (
+            [*valid_enabled, f"{prefix}.max_replicas=-1"],
+            "max_replicas must be null or an int >= 1",
+        ),
+        (
+            [f"{prefix}.policy_file=/tmp/p.yaml"],
+            (
+                r"enabled=false, but"
+                r" cluster_config\.k8s\.rollout\.autoscaling\.policy_file="
+                r"'/tmp/p\.yaml' is set"
+            ),
+        ),
+        (
+            [f"{prefix}.min_replicas=2"],
+            (
+                r"enabled=false, but"
+                r" cluster_config\.k8s\.rollout\.autoscaling\.min_replicas=2"
+                r" is set"
+            ),
+        ),
+        (
+            [f"{prefix}.max_replicas=4"],
+            (
+                r"enabled=false, but"
+                r" cluster_config\.k8s\.rollout\.autoscaling\.max_replicas=4"
+                r" is set"
+            ),
+        ),
+        (
+            [
+                f"{prefix}.enabled=true",
+                f"{prefix}.min_replicas=1",
+                f"{prefix}.max_replicas=4",
+            ],
+            "requires cluster_config.target=k8s, got 'local'",
+        ),
+        (
+            [
+                "cluster_config.target=external",
+                "cluster_config.artifact_root=/artifacts/run",
+                f"{prefix}.enabled=true",
+                f"{prefix}.min_replicas=1",
+                f"{prefix}.max_replicas=4",
+            ],
+            "requires cluster_config.target=k8s, got 'external'",
+        ),
+        (
+            [
+                *valid_enabled,
+                "cluster_config.k8s.rollout.jobset_yaml=jobset.tpu.yaml",
+            ],
+            (
+                r"requires a LeaderWorkerSet rollout template"
+                r".*'leaderworkerset\.'\), got 'jobset\.tpu\.yaml'"
+            ),
+        ),
+        (
+            [
+                *k8s,
+                f"{prefix}.enabled=true",
+                f"{prefix}.max_replicas=4",
+            ],
+            f"requires both {re.escape(prefix)}.min_replicas",
+        ),
+        (
+            [
+                *k8s,
+                f"{prefix}.enabled=true",
+                f"{prefix}.min_replicas=1",
+            ],
+            f"requires both {re.escape(prefix)}.min_replicas",
+        ),
+        (
+            [
+                *k8s,
+                f"{prefix}.enabled=true",
+                f"{prefix}.min_replicas=4",
+                f"{prefix}.max_replicas=2",
+                "cluster_config.rollout_replicas=2",
+            ],
+            r"min_replicas \(4\) must be <= .*max_replicas \(2\)",
+        ),
+        (
+            [
+                *k8s,
+                f"{prefix}.enabled=true",
+                f"{prefix}.min_replicas=2",
+                f"{prefix}.max_replicas=4",
+                "cluster_config.rollout_replicas=1",
+            ],
+            (
+                r"rollout_replicas \(1\) must be between"
+                r" .*min_replicas \(2\) and .*max_replicas \(4\)"
+            ),
+        ),
+        (
+            [
+                *k8s,
+                f"{prefix}.enabled=true",
+                f"{prefix}.min_replicas=2",
+                f"{prefix}.max_replicas=4",
+                "cluster_config.rollout_replicas=5",
+            ],
+            (
+                r"rollout_replicas \(5\) must be between"
+                r" .*min_replicas \(2\) and .*max_replicas \(4\)"
+            ),
+        ),
+    ):
+      with self.subTest(pattern=pattern):
+        with self.assertRaisesRegex(ValueError, pattern):
+          resolve_config.initialize(overrides)
+
+  def test_autoscaling_guard_derivation(self):
+    self.enter_context(self._allow_autoscaling())
+    k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
+    prefix = "cluster_config.k8s.rollout.autoscaling"
+    for min_r, max_r, init_r, expected in (
+        (1, 4, 2, 0.25),
+        (2, 5, 3, 0.4),
+        (3, 7, 4, 3 / 7),
+        (1, 1, 1, 0.5),
+        (4, 4, 4, 0.5),
+    ):
+      with self.subTest(min_r=min_r, max_r=max_r, init_r=init_r):
+        hp = resolve_config.initialize([
+            *k8s,
+            f"{prefix}.enabled=true",
+            f"{prefix}.min_replicas={min_r}",
+            f"{prefix}.max_replicas={max_r}",
+            f"cluster_config.rollout_replicas={init_r}",
+        ])
+        ratio = hp.config_mapping("cluster_config")["fault_tolerance"][
+            "min_active_rollout_ratio"
+        ]
+        self.assertEqual(ratio, expected)
+        # Mirrors FaultToleranceManager._evaluate_ratio_floor_locked: trips
+        # strictly below `ratio` (`active / peak < ratio`).
+        for peak in range(min_r, max_r + 1):
+          for active in range(min_r, peak + 1):
+            self.assertGreaterEqual(active / peak, ratio)
+        if min_r / max_r <= 0.5:
+          self.assertLess((min_r - 1) / max_r, ratio)
+
+  def test_autoscaling_guard_clamps_user_ratio(self):
+    self.enter_context(self._allow_autoscaling())
+    k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
+    prefix = "cluster_config.k8s.rollout.autoscaling"
+    hp_clamped = resolve_config.initialize([
+        *k8s,
+        f"{prefix}.enabled=true",
+        f"{prefix}.min_replicas=1",
+        f"{prefix}.max_replicas=4",
+        "cluster_config.rollout_replicas=2",
+        "cluster_config.fault_tolerance.min_active_rollout_ratio=0.8",
+    ])
+    self.assertEqual(
+        hp_clamped.config_mapping("cluster_config")["fault_tolerance"][
+            "min_active_rollout_ratio"
+        ],
+        0.25,
+    )
+    hp_lower = resolve_config.initialize([
+        *k8s,
+        f"{prefix}.enabled=true",
+        f"{prefix}.min_replicas=2",
+        f"{prefix}.max_replicas=4",
+        "cluster_config.rollout_replicas=2",
+        "cluster_config.fault_tolerance.min_active_rollout_ratio=0.2",
+    ])
+    self.assertEqual(
+        hp_lower.config_mapping("cluster_config")["fault_tolerance"][
+            "min_active_rollout_ratio"
+        ],
+        0.2,
+    )
+    with self.assertRaisesRegex(ValueError, "min_active_rollout_ratio"):
+      resolve_config.initialize([
+          *k8s,
+          f"{prefix}.enabled=true",
+          f"{prefix}.min_replicas=1",
+          f"{prefix}.max_replicas=4",
+          "cluster_config.rollout_replicas=2",
+          "cluster_config.fault_tolerance.min_active_rollout_ratio=0.0",
+      ])
+
+  def test_autoscaling_guard_skips_when_fault_tolerance_disabled(self):
+    self.enter_context(self._allow_autoscaling())
+    prefix = "cluster_config.k8s.rollout.autoscaling"
+    hp_ft_off = resolve_config.initialize([
+        "cluster_config.target=k8s",
+        "agentic_grpo_config.beta=0.0",
+        f"{prefix}.enabled=true",
+        f"{prefix}.min_replicas=1",
+        f"{prefix}.max_replicas=4",
+        "cluster_config.rollout_replicas=2",
+        "cluster_config.fault_tolerance.enabled=false",
+        "cluster_config.fault_tolerance.min_active_rollout_ratio=0.8",
+    ])
+    self.assertEqual(
+        hp_ft_off.config_mapping("cluster_config")["fault_tolerance"][
+            "min_active_rollout_ratio"
+        ],
+        0.8,
+    )
+
+  def test_autoscaling_guard_preserves_null_ratio(self):
+    self.enter_context(self._allow_autoscaling())
+    prefix = "cluster_config.k8s.rollout.autoscaling"
+    hp_null = resolve_config.initialize([
+        "cluster_config.target=k8s",
+        "agentic_grpo_config.beta=0.0",
+        f"{prefix}.enabled=true",
+        f"{prefix}.min_replicas=1",
+        f"{prefix}.max_replicas=4",
+        "cluster_config.rollout_replicas=2",
+        "cluster_config.fault_tolerance.min_active_rollout_ratio=null",
+    ])
+    self.assertIsNone(
+        hp_null.config_mapping("cluster_config")["fault_tolerance"][
+            "min_active_rollout_ratio"
+        ]
+    )
+
   def test_output_dirs_default_under_artifact_root(self):
     def output_dirs(*overrides: str) -> tuple[object, object]:
       rl_train = resolve_config.initialize(list(overrides)).config_mapping(
@@ -2801,8 +3164,9 @@ class UnimplementedKeysTest(parameterized.TestCase):
   def test_base_config_accepts_the_defaults(self):
     hp = resolve_config.initialize([])
     for key, (accepted, _) in resolve_config._UNIMPLEMENTED_KEYS.items():
-      section, _, name = key.rpartition(".")
-      value = hp.config_mapping(section)[name] if section else hp.config[name]
+      value = hp.config
+      for part in key.split("."):
+        value = value[part]
       with self.subTest(key=key):
         self.assertEqual(value, accepted)
 
