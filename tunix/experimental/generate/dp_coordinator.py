@@ -82,14 +82,27 @@ class DPCoordinator:
         max_model_len + self._scheduler_config.num_scheduler_steps,
         self._kv_cache_manager.page_size,
     )
-    if self._max_pages_per_seq > self._kv_cache_manager.num_device_pages:
-      raise ValueError(
-          f'A sequence of max_model_len={max_model_len} with'
-          f' num_scheduler_steps={self._scheduler_config.num_scheduler_steps} and'
-          f' page_size={self._kv_cache_manager.page_size} needs up to'
-          f' {self._max_pages_per_seq} pages, but the KV cache only has'
-          f' {self._kv_cache_manager.num_device_pages} device pages.'
-      )
+    device_pages_by_window = self._kv_cache_manager.device_pages_by_window
+    for window_size, num_device_pages in device_pages_by_window.items():
+      max_pages_per_seq = self._max_pages_per_seq
+      if window_size is not None:
+        max_pages_per_seq = min(
+            max_pages_per_seq,
+            utils.max_window_pages_per_seq(
+                self._scheduler_config,
+                window_size,
+                self._kv_cache_manager.page_size,
+            ),
+        )
+      if max_pages_per_seq > num_device_pages:
+        raise ValueError(
+            f'A sequence of max_model_len={max_model_len} with'
+            f' num_scheduler_steps={self._scheduler_config.num_scheduler_steps}'
+            f' and page_size={self._kv_cache_manager.page_size} needs up to'
+            f' {max_pages_per_seq} pages of each cache with'
+            f' window_size={window_size}, but they only have'
+            f' {num_device_pages} device pages.'
+        )
 
     # Requests submitted since the last step, in submission order.
     self._queued_requests: list[request_lib.RequestState] = []

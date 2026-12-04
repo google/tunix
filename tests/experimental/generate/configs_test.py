@@ -86,6 +86,27 @@ class CacheConfigTest(parameterized.TestCase):
       )
 
 
+  def test_non_positive_max_window_pages_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, r"max_window_pages\[8\] must be positive"
+    ):
+      configs.CacheConfig(
+          page_size=16,
+          max_device_size_gib=1.0,
+          dtype=jnp.float32,
+          max_window_pages={8: 0},
+      )
+    with self.assertRaisesRegex(
+        ValueError, r"max_window_pages key must be positive"
+    ):
+      configs.CacheConfig(
+          page_size=16,
+          max_device_size_gib=1.0,
+          dtype=jnp.float32,
+          max_window_pages={0: 4},
+      )
+
+
 class SchedulerConfigTest(parameterized.TestCase):
 
   def test_valid_config(self):
@@ -158,6 +179,13 @@ class SchedulerConfigTest(parameterized.TestCase):
           max_num_seqs=8,
           max_chunked_prefill_length=32,
       )
+
+
+  def test_chunked_prefill_length_rounds_down_to_a_power_of_2(self):
+    config = configs.SchedulerConfig(
+        max_num_batched_tokens=64, max_num_seqs=4, max_chunked_prefill_length=24
+    )
+    self.assertEqual(config.chunked_prefill_length, 16)
 
 
 class ModelRunnerConfigTest(absltest.TestCase):

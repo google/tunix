@@ -103,6 +103,20 @@ class UtilsTest(parameterized.TestCase):
     np.testing.assert_array_equal(result, [0, 31, 0, 11, 0])
 
 
+def _compute_page_limits(
+    config, caches, mesh_shape=(1,), axis_names=("tp",)
+):
+  """Computes the page limits of `caches` under a mesh of the given shape."""
+  with jax.set_mesh(_create_mesh(mesh_shape, axis_names)):
+    element_shapes = {
+        g: utils.derive_kv_geometry(config, g.num_kv_heads, g.head_dim)
+        for g in caches.values()
+    }
+    return utils.compute_page_limits(
+        config, caches, element_shapes, utils.derive_cache_sharding()
+    )
+
+
 class CacheSizingTest(parameterized.TestCase):
 
   def test_derive_kv_geometry_without_active_mesh_raises(self):
@@ -217,40 +231,47 @@ class CacheSizingTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, r"An active JAX mesh is required"):
       utils.derive_cache_sharding()
 
+  # One page of a 16 KV head, 64 head dim cache is 16 tokens * (16 * 64) * 2
+  # bytes = 32 KiB. A sliding window does not change a cache's page size.
+  _FULL = datatypes.CacheGeometry(num_kv_heads=8, head_dim=64)
+  _SLIDING = datatypes.CacheGeometry(
+      num_kv_heads=8, head_dim=64, window_size=64
+  )
+  _PAGE_BYTES_32K = 32 * 1024
+
+  def _limits(
+      self,
+      mesh_shape=(1,),
+      axis_names=("tp",),
+      *,
+      caches,
+      max_device_bytes,
+      max_host_bytes=0,
+      max_window_pages=None,
+  ):
+    config = configs.CacheConfig(
+        max_device_size_gib=max_device_bytes / _GIB,
+        max_host_size_gib=max_host_bytes / _GIB,
+        dtype=jnp.bfloat16,
+        page_size=16,
+        max_window_pages=max_window_pages,
+    )
+    return _compute_page_limits(config, caches, mesh_shape, axis_names)
+
   def test_compute_page_limits(self):
-    cfg = configs.CacheConfig(
-        max_device_size_gib=(1024 * 1024) / _GIB,
-        max_host_size_gib=(512 * 1024) / _GIB,
-        dtype=jnp.bfloat16,
-        page_size=16,
+    limits = self._limits(
+        caches={f"cache_{i}": self._FULL for i in range(4)},
+        max_device_bytes=1024 * 1024,
+        max_host_bytes=512 * 1024,
     )
-    with jax.set_mesh(_create_mesh((1,), ("tp",))):
-      element_shape = utils.derive_kv_geometry(cfg, num_kv_heads=8, head_dim=64)
-      num_device_pages, num_host_pages = utils.compute_page_limits(
-          config=cfg,
-          element_shapes=(element_shape,) * 4,
-          sharding=utils.derive_cache_sharding(),
-      )
-    self.assertEqual(num_device_pages, 8)
-    self.assertEqual(num_host_pages, 4)
+    self.assertEqual(limits, {self._FULL: (8, 4)})
 
-  def test_compute_page_limits_empty_element_shapes_raises(self):
-    cfg = configs.CacheConfig(
-        max_device_size_gib=1.0,
-        dtype=jnp.bfloat16,
-        page_size=16,
-    )
-    with jax.set_mesh(_create_mesh()):
-      with self.assertRaisesRegex(
-          ValueError, r"element_shapes must not be empty\."
-      ):
-        utils.compute_page_limits(
-            config=cfg,
-            element_shapes=(),
-            sharding=utils.derive_cache_sharding(),
-        )
+  def test_compute_page_limits_no_caches_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, r"cache_geometries must not be empty\."
+    ):
+      self._limits(caches={}, max_device_bytes=1024 * 1024)
 
-  # One page is 16 tokens * (16 KV heads * 64 head dim) * 2 bytes = 32 KiB.
   # The budget fits 8 unsharded pages on a device, and 16 pages sharded over
   # TP. DP places one page of each group of dp_size on every device.
   @parameterized.named_parameters(
@@ -290,72 +311,136 @@ class CacheSizingTest(parameterized.TestCase):
       expected_device_pages,
       expected_device_pages_one_byte_short,
   ):
-    page_bytes = 32 * 1024
-    mesh = _create_mesh(shape, axis_names)
     for budget_offset, expected_device, expected_host in (
         (0, expected_device_pages, 3),
         (-1, expected_device_pages_one_byte_short, 2),
         (-0.2, expected_device_pages_one_byte_short, 2),
     ):
-      with self.subTest(budget_offset=budget_offset), jax.set_mesh(mesh):
-        cfg = configs.CacheConfig(
-            max_device_size_gib=(8 * page_bytes + budget_offset) / _GIB,
-            max_host_size_gib=(3 * page_bytes + budget_offset) / _GIB,
-            dtype=jnp.bfloat16,
-            page_size=16,
+      with self.subTest(budget_offset=budget_offset):
+        limits = self._limits(
+            shape,
+            axis_names,
+            caches={"cache_0": self._FULL},
+            max_device_bytes=8 * self._PAGE_BYTES_32K + budget_offset,
+            max_host_bytes=3 * self._PAGE_BYTES_32K + budget_offset,
         )
-        element_shape = utils.derive_kv_geometry(
-            cfg, num_kv_heads=8, head_dim=64
+        self.assertEqual(
+            limits, {self._FULL: (expected_device, expected_host)}
         )
-        num_device_pages, num_host_pages = utils.compute_page_limits(
-            config=cfg,
-            element_shapes=(element_shape,),
-            sharding=utils.derive_cache_sharding(),
-        )
-        self.assertEqual(num_device_pages, expected_device)
-        self.assertEqual(num_host_pages, expected_host)
 
   def test_compute_page_limits_heterogeneous_geometry(self):
-    # Weighting each group's byte budget by its own per-page cost makes the
-    # weight cancel, so both groups end up with the same page count.
-    cfg = configs.CacheConfig(
-        max_device_size_gib=(3 * (65536 + 16384)) / _GIB,
-        dtype=jnp.bfloat16,
-        page_size=16,
+    # Every cache gets the same page count, so the larger caches take a larger
+    # share of the bytes: 3 * (2 * 32 KiB + 2 * 8 KiB) fits 3 pages each.
+    small = datatypes.CacheGeometry(num_kv_heads=4, head_dim=32)
+    limits = self._limits(
+        caches={"a": self._FULL, "b": self._FULL, "c": small, "d": small},
+        max_device_bytes=3 * (65536 + 16384),
     )
-    with jax.set_mesh(_create_mesh((1,), ("tp",))):
-      element_shapes = tuple(
-          utils.derive_kv_geometry(cfg, num_kv_heads, head_dim)
-          for num_kv_heads, head_dim in ((8, 64), (8, 64), (4, 32), (4, 32))
-      )
-      self.assertEqual(
-          element_shapes, ((8, 2, 64), (8, 2, 64), (4, 2, 32), (4, 2, 32))
-      )
-
-      num_device_pages, _ = utils.compute_page_limits(
-          config=cfg,
-          element_shapes=element_shapes,
-          sharding=utils.derive_cache_sharding(),
-      )
-    self.assertEqual(num_device_pages, 3)
+    self.assertEqual(limits, {self._FULL: (3, 0), small: (3, 0)})
 
   def test_compute_page_limits_is_multiple_of_dp_size(self):
     # Axis 0 of the pool is partitioned over dp, so a count that isn't a
-    # multiple of dp_size would fail allocation with IndivisibleError.
-    cfg = configs.CacheConfig(
-        max_device_size_gib=(37 * 1024) / _GIB,
-        dtype=jnp.bfloat16,
-        page_size=16,
+    # multiple of dp_size would fail allocation with IndivisibleError. One page
+    # is 1 KiB, so each of the 4 devices holds 37 pages.
+    geometry = datatypes.CacheGeometry(num_kv_heads=2, head_dim=8)
+    limits = self._limits(
+        (4,), ("dp",), caches={"cache_0": geometry}, max_device_bytes=37 * 1024
     )
-    with jax.set_mesh(_create_mesh((4,), ("dp",))):
-      element_shape = utils.derive_kv_geometry(cfg, num_kv_heads=2, head_dim=8)
-      num_device_pages, _ = utils.compute_page_limits(
-          config=cfg,
-          element_shapes=(element_shape,),
-          sharding=utils.derive_cache_sharding(),
-      )
-    # One page is 1 KiB, so each of the 4 devices holds 37 pages.
-    self.assertEqual(num_device_pages, 4 * 37)
+    self.assertEqual(limits, {geometry: (4 * 37, 0)})
+
+  def test_compute_page_limits_gives_the_rest_to_uncapped_caches(self):
+    # The equal split is 10 device and 6 host pages each; the sliding cache is
+    # capped at 4 device pages, so the full cache gets the other 16 device
+    # pages, while host pages stay split equally.
+    limits = self._limits(
+        caches={"full": self._FULL, "sliding": self._SLIDING},
+        max_device_bytes=20 * self._PAGE_BYTES_32K,
+        max_host_bytes=12 * self._PAGE_BYTES_32K,
+        max_window_pages={64: 4},
+    )
+    self.assertEqual(limits, {self._FULL: (16, 6), self._SLIDING: (4, 6)})
+
+  def test_compute_page_limits_rounds_caps_down_to_dp_size(self):
+    limits = self._limits(
+        (2,),
+        ("dp",),
+        caches={"full": self._FULL, "sliding": self._SLIDING},
+        max_device_bytes=20 * self._PAGE_BYTES_32K,
+        max_window_pages={64: 3},
+    )
+    # Each device holds one page of every pair of pages, so 40 pages fit. The
+    # sliding cache rounds its 3-page cap down to 2, leaving 38 to the full one.
+    self.assertEqual(limits, {self._FULL: (38, 0), self._SLIDING: (2, 0)})
+
+  def test_compute_page_limits_cap_at_or_above_the_equal_split_is_unused(self):
+    for cap in (10, 11):
+      with self.subTest(cap=cap):
+        limits = self._limits(
+            caches={"full": self._FULL, "sliding": self._SLIDING},
+            max_device_bytes=20 * self._PAGE_BYTES_32K,
+            max_window_pages={64: cap},
+        )
+        self.assertEqual(
+            limits, {self._FULL: (10, 0), self._SLIDING: (10, 0)}
+        )
+
+  def test_compute_page_limits_caps_every_geometry(self):
+    # With every cache capped, nothing takes the rest of the budget.
+    other_sliding = datatypes.CacheGeometry(
+        num_kv_heads=8, head_dim=64, window_size=32
+    )
+    limits = self._limits(
+        caches={"sliding": self._SLIDING, "other_sliding": other_sliding},
+        max_device_bytes=20 * self._PAGE_BYTES_32K,
+        max_window_pages={64: 4, 32: 6},
+    )
+    self.assertEqual(limits, {self._SLIDING: (4, 0), other_sliding: (6, 0)})
+
+  def test_compute_page_limits_only_redistributes_to_uncapped_geometries(self):
+    # Equal split across 3 identical-cost caches is 10 pages each (30 total).
+    # Window 32 is capped at 2 (freeing 8 pages), window 64 stays at the equal
+    # split (min(10, 12) = 10), and only the uncapped full cache gets the freed
+    # pages (18 total).
+    small_window = datatypes.CacheGeometry(
+        num_kv_heads=8, head_dim=64, window_size=32
+    )
+    limits = self._limits(
+        caches={
+            "full": self._FULL,
+            "sliding_64": self._SLIDING,
+            "sliding_32": small_window,
+        },
+        max_device_bytes=30 * self._PAGE_BYTES_32K,
+        max_window_pages={32: 2, 64: 12},
+    )
+    self.assertEqual(
+        limits,
+        {self._FULL: (18, 0), self._SLIDING: (10, 0), small_window: (2, 0)},
+    )
+
+  def test_max_window_pages_per_seq_covers_a_full_prefill(self):
+    config = configs.SchedulerConfig(
+        max_num_batched_tokens=64,
+        max_num_seqs=4,
+        max_chunked_prefill_length=24,
+        num_scheduler_steps=2,
+    )
+    # A 16-token prefill plus 1 extra decode slot past a 32-token window spans
+    # 49 slots (13 pages of 4, crossing the 48-slot boundary), plus one page for
+    # a window starting mid-page.
+    self.assertEqual(utils.max_window_pages_per_seq(config, 32, 4), 14)
+
+  def test_max_window_pages_per_seq_covers_in_flight_decodes(self):
+    config = configs.SchedulerConfig(
+        max_num_batched_tokens=64,
+        max_num_seqs=4,
+        max_chunked_prefill_length=2,
+        num_scheduler_steps=5,
+    )
+    # 5 decode slots past 5 in-flight tokens, less the one the window ends on,
+    # past an 8-token window: 17 slots (5 pages of 4, vs 4 pages for the prefill
+    # arm's 14 slots), plus one.
+    self.assertEqual(utils.max_window_pages_per_seq(config, 8, 4), 6)
 
   @parameterized.parameters(0.0, -0.1, 1.5)
   def test_resolve_max_device_size_gib_invalid_hbm_utilization_raises(
@@ -464,36 +549,104 @@ class CacheSizingTest(parameterized.TestCase):
 
 class ConfigAndSamplingParamsTest(parameterized.TestCase):
 
-  def test_to_cache_config_wires_host_size_gib(self):
-    mesh = _create_mesh((1,), ("tp",))
-    rollout_config = common_configs.RolloutConfig(
-        rollout_vanilla_v2_host_size_gib=2.5
-    )
+  # Both geometries have 8 KiB pages: 16 tokens * (2 KV heads * 128 head dim)
+  # * 2 bytes.
+  _PAGE_BYTES = 16 * 2 * 128 * 2
+  _FULL = datatypes.CacheGeometry(num_kv_heads=1, head_dim=128)
+  _SLIDING = datatypes.CacheGeometry(
+      num_kv_heads=1, head_dim=128, window_size=128
+  )
+
+  def _to_cache_config(
+      self, rollout_config, mesh, geometries, max_device_size_gib=8.0
+  ):
+    scheduler_config = utils.to_scheduler_config(rollout_config, geometries)
     with mock.patch.object(
-        utils, "resolve_max_device_size_gib", return_value=8.0
+        utils,
+        "resolve_max_device_size_gib",
+        return_value=max_device_size_gib,
     ):
-      cache_config = utils.to_cache_config(
-          rollout_config, jnp.bfloat16, mesh
+      return utils.to_cache_config(
+          rollout_config, scheduler_config, jnp.bfloat16, mesh, geometries
       )
+
+  def test_to_cache_config_wires_host_size_gib(self):
+    cache_config = self._to_cache_config(
+        common_configs.RolloutConfig(rollout_vanilla_v2_host_size_gib=2.5),
+        _create_mesh((1,), ("tp",)),
+        {"layer": self._FULL},
+    )
 
     self.assertEqual(cache_config.max_device_size_gib, 8.0)
     self.assertEqual(cache_config.max_host_size_gib, 2.5)
     self.assertEqual(cache_config.dtype, jnp.bfloat16)
+    self.assertIsNone(cache_config.max_window_pages)
 
   def test_to_cache_config_splits_host_size_gib_across_dp_ranks(self):
-    mesh = _create_mesh((4, 1), ("dp", "tp"))
-    rollout_config = common_configs.RolloutConfig(
-        rollout_vanilla_v2_host_size_gib=10.0
+    cache_config = self._to_cache_config(
+        common_configs.RolloutConfig(rollout_vanilla_v2_host_size_gib=10.0),
+        _create_mesh((4, 1), ("dp", "tp")),
+        {"layer": self._FULL},
     )
-    with mock.patch.object(
-        utils, "resolve_max_device_size_gib", return_value=8.0
-    ):
-      cache_config = utils.to_cache_config(
-          rollout_config, jnp.bfloat16, mesh
-      )
 
     self.assertEqual(cache_config.max_device_size_gib, 8.0)
     self.assertEqual(cache_config.max_host_size_gib, 2.5)
+
+  # With 4 running sequences, a 64-token prefill past the 128-token window
+  # spans 12 pages, plus one, so the sliding cache needs 4 * 13 = 52.
+  _SLIDING_PAGES = 4 * 13
+
+  def _sliding_window_limits(self, num_equal_split_pages):
+    """Returns the page limits for an equal split of `num_equal_split_pages`."""
+    rollout_config = common_configs.RolloutConfig(
+        rollout_vanilla_v2_use_full_kv_cache_for_sliding_window=False,
+        rollout_vanilla_v2_max_num_seqs=4,
+        rollout_vanilla_v2_chunked_prefill_length=64,
+        rollout_vanilla_v2_max_num_batched_tokens=64,
+        rollout_vanilla_v2_host_size_gib=10 * 2 * self._PAGE_BYTES / _GIB,
+    )
+    geometries = {"full": self._FULL, "sliding": self._SLIDING}
+    mesh = _create_mesh((1,), ("tp",))
+    cache_config = self._to_cache_config(
+        rollout_config,
+        mesh,
+        geometries,
+        max_device_size_gib=num_equal_split_pages * 2 * self._PAGE_BYTES / _GIB,
+    )
+    self.assertEqual(
+        cache_config.max_window_pages, {128: self._SLIDING_PAGES}
+    )
+    return _compute_page_limits(cache_config, geometries)
+
+  def test_to_cache_config_small_cache_keeps_the_equal_split(self):
+    # Up to the 52 pages the windows need, capping the sliding cache would
+    # leave the full cache no more than the equal split.
+    for num_equal_split_pages in (1, 40, self._SLIDING_PAGES):
+      with self.subTest(num_equal_split_pages=num_equal_split_pages):
+        equal_split = (num_equal_split_pages, 10)
+        self.assertEqual(
+            self._sliding_window_limits(num_equal_split_pages),
+            {self._FULL: equal_split, self._SLIDING: equal_split},
+        )
+
+  def test_to_cache_config_large_cache_gives_sliding_windows_what_they_need(
+      self,
+  ):
+    for num_equal_split_pages in (self._SLIDING_PAGES + 1, 1000):
+      with self.subTest(num_equal_split_pages=num_equal_split_pages):
+        # The sliding cache gets only the device pages its windows need, the
+        # full cache gets the rest of the device budget, and host pages stay
+        # split equally.
+        self.assertEqual(
+            self._sliding_window_limits(num_equal_split_pages),
+            {
+                self._FULL: (
+                    2 * num_equal_split_pages - self._SLIDING_PAGES,
+                    10,
+                ),
+                self._SLIDING: (self._SLIDING_PAGES, 10),
+            },
+        )
 
   def test_to_scheduler_config_truncates_chunked_prefill_to_sliding_window(self):
     rollout_config = common_configs.RolloutConfig(

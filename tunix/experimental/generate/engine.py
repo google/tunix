@@ -114,9 +114,11 @@ class LLMEngine:
     dtype = transformer.config.dtype  # pyrefly: ignore[missing-attribute]
 
     self._rollout_config = rollout_config
-    cache_config = utils.to_cache_config(rollout_config, dtype, mesh)
     self._scheduler_config = utils.to_scheduler_config(
         rollout_config, cache_geometries
+    )
+    cache_config = utils.to_cache_config(
+        rollout_config, self._scheduler_config, dtype, mesh, cache_geometries
     )
 
     self._model_runner_config = utils.to_model_runner_config(
