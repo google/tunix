@@ -1096,6 +1096,41 @@ class VllmSamplerConfigTest(absltest.TestCase):
         messages = [c.args[0] % c.args[1:] for c in warning.call_args_list]
         self.assertFalse(any("ici_ring" in m for m in messages), messages)
 
+  def test_host_local_dp_above_one_logs_that_the_order_is_dropped(self):
+    # tpu-inference rebuilds the mesh of any engine with dp > 1, so the
+    # default "auto" (or no hint) loses the host-local mesh's order too:
+    # an info log. "ici_ring" gets the warning instead.
+    for device_order, data, model, process_count, logged in (
+        ("auto", 2, 4, 2, True),
+        ("preserve", 2, 4, 2, True),
+        (None, 2, 4, 2, True),
+        ("ici_ring", 2, 4, 2, False),
+        ("auto", 1, 8, 2, False),
+        ("auto", 2, 4, 1, False),
+    ):
+      with self.subTest(
+          device_order=device_order, data=data, process_count=process_count
+      ):
+        config = vllm_sampler.VllmConfig(
+            mesh=self._make_engine_mesh(data, model),
+            tensor_parallel_size=model,
+            data_parallel_size=data,
+            device_order=device_order,
+            init_with_random_weights=False,
+        )
+        with mock.patch.object(vllm_sampler.logging, "info") as info:
+          self._make_sampler_in_job(config, process_count=process_count)
+        messages = [
+            c.args[0] % c.args[1:]
+            for c in info.call_args_list
+            if "builds its own mesh" in str(c.args[0])
+        ]
+        if logged:
+          self.assertLen(messages, 1)
+          self.assertIn(f"device_order={device_order!r}", messages[0])
+        else:
+          self.assertEmpty(messages)
+
   def test_device_order_must_be_known(self):
     for device_order in (None, "preserve", "auto", "ici_ring"):
       self.assertEqual(

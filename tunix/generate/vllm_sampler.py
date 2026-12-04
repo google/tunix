@@ -93,8 +93,9 @@ class VllmConfig:
   expert_parallel_size: int = 1
   # The layout the caller built `mesh` with ("preserve", "auto" or "ici_ring",
   # see `tunix.utils.mesh.create_mesh`), or None. Only a hint: the sampler
-  # forwards the mesh's device order as is, and warns when tpu-inference
-  # cannot keep an "ici_ring" order (data parallelism > 1).
+  # forwards the mesh's device order as is. With data parallelism > 1
+  # tpu-inference rebuilds the mesh and drops that order: a warning for
+  # "ici_ring", an info log for any other order of a host-local engine.
   device_order: Optional[str] = None
   # Default to True to ensure old weights are deleted to free up HBM memory
   delete_dst_buffers: bool = True
@@ -389,8 +390,9 @@ def _configure_parallelism_env(config: VllmConfig) -> None:
   * dp > 1: `NEW_MODEL_DESIGN=1`, tpu-inference's data-parallel mesh, plus
     `TPU_MULTIPROCESS_DP=0` (single-process DP inside the engine) when
     host-local. That mesh is built with `mesh_utils.create_device_mesh`,
-    which reorders the devices, so a requested `device_order="ici_ring"` is
-    reported as not applied.
+    which reorders the devices, so the order of `config.mesh` is not
+    applied: a warning says so for `device_order="ici_ring"`, an info log
+    for any other order (or None) of a host-local engine.
   * dp == 1 and host-local: `TPU_MULTIPROCESS_DP=1`. `NEW_MODEL_DESIGN` is
     left alone, so tpu-inference's 2D mesh keeps the order of
     `device_indexes`.
@@ -417,6 +419,16 @@ def _configure_parallelism_env(config: VllmConfig) -> None:
           " jax.experimental.mesh_utils.create_device_mesh, which reorders"
           " the devices.",
           dp,
+      )
+    elif is_host_local:
+      logging.info(
+          "tpu-inference builds its own mesh for this host-local vLLM"
+          " engine: with data_parallel_size=%d it runs NEW_MODEL_DESIGN=1"
+          " and calls jax.experimental.mesh_utils.create_device_mesh, so"
+          " the device order of VllmConfig.mesh (device_order=%r) is not"
+          " applied.",
+          dp,
+          config.device_order,
       )
   elif is_host_local:
     os.environ["TPU_MULTIPROCESS_DP"] = "1"
