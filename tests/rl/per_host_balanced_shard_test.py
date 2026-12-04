@@ -12,28 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Length-balanced per-host prompt shards (TUNIX_PER_HOST_BALANCED_SHARD=1).
+"""Length-balanced per-host prompt shards.
 
-With the flag on, every process of the per-host learner rolls out the prompts
-that `balanced_shard_indices` assigns to it. Each process computes the
-partition on its own, so it must be exact and deterministic: a regression
-would silently drop or duplicate prompts across processes while every shape
-still matches.
+With `HostLocalRolloutConfig(prompt_sharding="length_balanced")`, every process
+of the per-host learner rolls out the prompts that `balanced_shard_indices`
+assigns to it. Each process computes the partition on its own, so it must be
+exact and deterministic: a regression would silently drop or duplicate prompts
+across processes while every shape still matches.
 """
 
 # pylint: disable=protected-access
 
 import os
+import types
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import numpy as np
+from tunix.common import configs
 from tunix.rl import algorithm_config as algo_config_lib
 from tunix.rl import rl_learner
-
-_FLAG = "TUNIX_PER_HOST_BALANCED_SHARD"
 
 # (name, per-row lengths, process count).
 _PARTITIONS = (
@@ -130,21 +130,35 @@ class BalancedShardIndicesTest(parameterized.TestCase):
 
 class ShardBatchForProcessTest(parameterized.TestCase):
 
-  def _shards(self, batch, process_count, flag=None):
-    """Every process's `_shard_batch_for_process` with `_FLAG` set to `flag`."""
+  def _shards(self, batch, process_count, host_local_rollout):
+    """Every process's `_shard_batch_for_process` under `host_local_rollout`."""
+    with mock.patch(
+        "tunix.utils.env_utils.is_pathways_initialized", return_value=False
+    ):
+      cluster_config = configs.ClusterConfig(
+          role_to_mesh={},
+          training_config=None,
+          rollout_config=None,
+          host_local_rollout=host_local_rollout,
+      )
     learner = _Learner.__new__(_Learner)
+    learner.rl_engine = types.SimpleNamespace(cluster_config=cluster_config)
     shards = []
-    with mock.patch.dict(os.environ):
-      os.environ.pop(_FLAG, None)
-      if flag is not None:
-        os.environ[_FLAG] = flag
-      for process_index in range(process_count):
-        with (
-            mock.patch.object(jax, "process_count", return_value=process_count),
-            mock.patch.object(jax, "process_index", return_value=process_index),
-        ):
-          shards.append(learner._shard_batch_for_process(batch))
+    for process_index in range(process_count):
+      with (
+          mock.patch.object(jax, "process_count", return_value=process_count),
+          mock.patch.object(jax, "process_index", return_value=process_index),
+      ):
+        shards.append(learner._shard_batch_for_process(batch))
     return shards
+
+  def _balanced_shards(self, batch, process_count):
+    """`_shards` with `prompt_sharding="length_balanced"`."""
+    return self._shards(
+        batch,
+        process_count,
+        configs.HostLocalRolloutConfig(prompt_sharding="length_balanced"),
+    )
 
   def _batch(self, prompts):
     rows = len(prompts)
@@ -162,14 +176,14 @@ class ShardBatchForProcessTest(parameterized.TestCase):
       ("text_four_processes", [str(i) * (i % 5 + 1) for i in range(16)], 4),
       ("token_ids", [list(range(k)) for k in (3, 6, 1, 4, 2, 5)], 3),
   )
-  def test_flag_on_shards_by_the_balanced_partition(
+  def test_length_balanced_shards_by_the_balanced_partition(
       self, prompts, process_count
   ):
     batch = self._batch(prompts)
     want = rl_learner.balanced_shard_indices(
         [len(prompt) for prompt in prompts], process_count
     )
-    shards = self._shards(batch, process_count, flag="1")
+    shards = self._balanced_shards(batch, process_count)
     for shard, rows in zip(shards, want):
       self.assertEqual(shard["prompts"], [prompts[i] for i in rows])
       self.assertEqual(shard["answer"], [batch["answer"][i] for i in rows])
@@ -181,20 +195,34 @@ class ShardBatchForProcessTest(parameterized.TestCase):
     self.assertCountEqual(rows, range(len(prompts)))
     self.assertLen({len(shard["prompts"]) for shard in shards}, 1)
 
-  @parameterized.named_parameters(("unset", None), ("zero", "0"))
-  def test_flag_off_keeps_the_stride(self, flag):
+  @parameterized.named_parameters(
+      ("default", configs.HostLocalRolloutConfig()),
+      ("stride", configs.HostLocalRolloutConfig(prompt_sharding="stride")),
+      ("no_host_local_rollout", None),
+  )
+  def test_stride_is_the_default(self, host_local_rollout):
     prompts = ["a" * k for k in (5, 1, 9, 3, 7, 2, 8, 4)]
-    shards = self._shards(self._batch(prompts), 2, flag)
+    shards = self._shards(self._batch(prompts), 2, host_local_rollout)
     for process_index, shard in enumerate(shards):
       self.assertEqual(shard["prompts"], prompts[process_index::2])
       np.testing.assert_array_equal(
           shard["row"], np.arange(8)[process_index::2]
       )
 
+  def test_the_removed_env_flag_is_ignored(self):
+    prompts = ["a" * k for k in (5, 1, 9, 3, 7, 2, 8, 4)]
+    with mock.patch.dict(os.environ, {"TUNIX_PER_HOST_BALANCED_SHARD": "1"}):
+      shards = self._shards(
+          self._batch(prompts), 2, configs.HostLocalRolloutConfig()
+      )
+    self.assertEqual(
+        [shard["prompts"] for shard in shards], [prompts[0::2], prompts[1::2]]
+    )
+
   def test_tied_prompt_lengths_give_the_same_shards_every_time(self):
     prompts = [f"prompt {i}" for i in range(8)]  # All of the same length.
-    first = self._shards(self._batch(prompts), 2, flag="1")
-    again = self._shards(self._batch(list(prompts)), 2, flag="1")
+    first = self._balanced_shards(self._batch(prompts), 2)
+    again = self._balanced_shards(self._batch(list(prompts)), 2)
     self.assertEqual(
         [shard["prompts"] for shard in first],
         [shard["prompts"] for shard in again],
@@ -205,14 +233,21 @@ class ShardBatchForProcessTest(parameterized.TestCase):
 
   def test_prompts_without_len_are_balanced_as_length_zero(self):
     prompts = [None, "aaaa", None, "bb"]
-    shards = self._shards(self._batch(prompts), 2, flag="1")
+    shards = self._balanced_shards(self._batch(prompts), 2)
     want = rl_learner.balanced_shard_indices([0, 4, 0, 2], 2)
     self.assertEqual([shard["row"].tolist() for shard in shards], want)
     self.assertEqual(shards[0]["prompts"], [prompts[i] for i in want[0]])
 
   def test_uneven_batch_still_raises(self):
     with self.assertRaisesRegex(ValueError, "not divisible"):
-      self._shards(self._batch(["a", "bb", "ccc"]), 2, flag="1")
+      self._balanced_shards(self._batch(["a", "bb", "ccc"]), 2)
+
+  @parameterized.named_parameters(
+      ("not_a_dict", ["a", "bb"]), ("no_prompts", {"answer": ["a", "b"]})
+  )
+  def test_malformed_batch_gets_the_shard_error(self, batch):
+    with self.assertRaisesRegex(ValueError, "must be a dict with 'prompts'"):
+      self._balanced_shards(batch, 2)
 
 
 if __name__ == "__main__":

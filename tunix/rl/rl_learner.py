@@ -20,7 +20,6 @@ import abc
 from concurrent import futures
 import itertools
 import math
-import os
 from typing import Any, Callable, Dict, Generic, Iterable, Iterator, List, Sequence, TypeAlias, TypeVar
 
 from absl import logging
@@ -1029,9 +1028,11 @@ class RLLearner(abc.ABC, Generic[TConfig]):
   def _shard_batch_for_process(self, batch: TrainingInputT) -> TrainingInputT:
     """This process's prompt shard of a global batch (per-host learner).
 
-    With TUNIX_PER_HOST_BALANCED_SHARD=1 the shard is length-balanced instead
-    of the `[process_index::process_count]` stride: the per-host rollouts end
-    together, so fewer hosts wait at the train step for the host with the
+    `HostLocalRolloutConfig.prompt_sharding` of the cluster config picks the
+    rows. "stride" (the default) takes the `[process_index::process_count]`
+    stride. "length_balanced" takes this process's part of
+    `balanced_shard_indices` over the prompt lengths: the per-host rollouts
+    end together, so fewer hosts wait at the train step for the host with the
     longest prompts. Same rows per process; the union is unchanged.
 
     Args:
@@ -1041,9 +1042,14 @@ class RLLearner(abc.ABC, Generic[TConfig]):
       This process's shard.
     """
     indices = None
-    # The refactored base has no `_env_flag`; same parsing.
-    flag = os.environ.get("TUNIX_PER_HOST_BALANCED_SHARD", "0") or "0"
-    if flag.strip() in ("1", "true", "True"):
+    host_local_rollout = self.rl_engine.cluster_config.host_local_rollout
+    # A batch without prompts gets the error of `shard_batch_by_process`.
+    if (
+        host_local_rollout is not None
+        and host_local_rollout.prompt_sharding == "length_balanced"
+        and isinstance(batch, dict)
+        and "prompts" in batch
+    ):
       lengths = []
       for prompt in batch["prompts"]:  # pyrefly: ignore[not-iterable]
         try:
