@@ -19,6 +19,7 @@ from typing import Any
 
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.worker import abstract_worker
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 
 WorkerState = datatypes.WorkerState
 
@@ -39,6 +40,7 @@ class MockWorker(abstract_worker.Worker):
       resources: dict[str, Any] | None = None,
       log: list[str] | None = None,
       fail_stop: bool = False,
+      accelerator_info: datatypes.AcceleratorInfo | None = None,
   ):
     """Initializes the mock worker.
 
@@ -52,6 +54,8 @@ class MockWorker(abstract_worker.Worker):
         workers.
       fail_stop: If True, the worker will raise a RuntimeError when stop() is
         called to simulate a failure during shutdown.
+      accelerator_info: Optional explicit `AcceleratorInfo` reported during
+        `initialize()`; defaults to a 0-chip CPU record.
     """
     self._info = datatypes.WorkerInfo(
         worker_id=worker_id,
@@ -64,6 +68,11 @@ class MockWorker(abstract_worker.Worker):
     self.last_stop_abort = False
     self._log = log
     self._fail_stop = fail_stop
+    self._accelerator_info = (
+        accelerator_info
+        if accelerator_info is not None
+        else accelerator_info_lib.cpu_accelerator_info(worker_id)
+    )
 
   def info(self) -> datatypes.WorkerInfo:
     return self._info
@@ -76,7 +85,11 @@ class MockWorker(abstract_worker.Worker):
     self.state = WorkerState.INITIALIZING
     if self._log is not None:
       self._log.append(f"{self._info.worker_id}:initialize")
-    return datatypes.Response()
+    return datatypes.Response(
+        metadata={
+            datatypes.ACCELERATOR_INFO_METADATA_KEY: self._accelerator_info
+        }
+    )
 
   def compile(self, dummy_data: Any = None) -> datatypes.Response:
     self.call_counts["compile"] += 1

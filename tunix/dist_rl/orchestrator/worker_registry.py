@@ -21,11 +21,12 @@ role, so a fused worker (e.g. one serving both "trainer" and "inference") joins
 every matching role query. Role membership is snapshotted at registration time.
 """
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 import dataclasses
 import pickle
 import threading
-from typing import Any
+import time
+from typing import Any, TypeVar
 
 from absl import logging
 from tunix.dist_rl.common import datatypes
@@ -38,6 +39,74 @@ from tunix.dist_rl.worker import remote_execution
 _LIVENESS_PROBE_TIMEOUT_S = 5.0
 
 AdmissionStatus = datatypes.AdmissionStatus
+
+_POST_BRINGUP_STATUSES = (
+    AdmissionStatus.ACTIVE,
+    AdmissionStatus.PENDING_WEIGHT_SYNC,
+)
+_STATUS_PRECEDENCE = {
+    AdmissionStatus.PENDING_WEIGHT_SYNC: 1,
+    AdmissionStatus.ACTIVE: 2,
+}
+_RANK_TO_STATUS = {rank: status for status, rank in _STATUS_PRECEDENCE.items()}
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ChipTransition:
+  """Snapshot of a live chip-count change logged outside the registry lock."""
+
+  event: str
+  worker_id: str
+  before: Mapping[tuple[str, str], int]
+  after: Mapping[tuple[str, str], int]
+  family: str | None = None
+
+
+_PoolKeyT = TypeVar("_PoolKeyT")
+
+
+def _update_pool_status(
+    pools: dict[_PoolKeyT, tuple[int, int]],
+    key: _PoolKeyT,
+    rank: int,
+    chips: int,
+) -> None:
+  """Records the highest post-bring-up status rank seen for one physical pool."""
+  prev = pools.get(key)
+  if prev is None or rank > prev[0]:
+    pools[key] = (rank, chips)
+
+
+def _emit_chip_transition(transition: _ChipTransition | None) -> None:
+  """Logs a structured chip-delta line outside the registry lock."""
+  if transition is None or transition.before == transition.after:
+    return
+  active_key = ("all", AdmissionStatus.ACTIVE.value)
+  pending_key = ("all", AdmissionStatus.PENDING_WEIGHT_SYNC.value)
+  active_before = transition.before.get(active_key, 0)
+  active_after = transition.after.get(active_key, 0)
+  pending_before = transition.before.get(pending_key, 0)
+  pending_after = transition.after.get(pending_key, 0)
+  role_summary = ", ".join(
+      f"{role}={transition.after[(role, AdmissionStatus.ACTIVE.value)]}"
+      for role in datatypes.COMPUTE_ROLES
+      if (role, AdmissionStatus.ACTIVE.value) in transition.after
+  )
+  logging.info(
+      "[cluster-chips] event=%s worker=%s family=%s"
+      " active_total=%d->%d (%+d) pending_total=%d->%d (%+d)"
+      " active_by_role={%s}",
+      transition.event,
+      transition.worker_id,
+      transition.family or "unknown",
+      active_before,
+      active_after,
+      active_after - active_before,
+      pending_before,
+      pending_after,
+      pending_after - pending_before,
+      role_summary,
+  )
 
 
 @dataclasses.dataclass
@@ -62,11 +131,17 @@ def _is_same_instance(a: datatypes.WorkerInfo, b: datatypes.WorkerInfo) -> bool:
 class WorkerRegistry:
   """Single source of truth owning all cluster ActorHandles and WorkerInfos."""
 
-  def __init__(self):
+  def __init__(self, *, clock: Callable[[], float] = time.monotonic):
     self._lock = threading.Lock()
     self._condition = threading.Condition(self._lock)
     self._entries: dict[str, _WorkerEntry] = {}
     self._closed: bool = False
+    self._clock = clock
+    self._last_flush_ts: float = self._clock()
+    self._observed_compute_roles: set[str] = set()
+    self._chip_seconds: dict[str, float] = {
+        role: 0.0 for role in (*datatypes.COMPUTE_ROLES, "all")
+    }
 
   @property
   def is_closed(self) -> bool:
@@ -105,12 +180,96 @@ class WorkerRegistry:
         self._condition.wait()
       return []
 
+  def _compute_chip_counts_locked(self) -> dict[tuple[str, str], int]:
+    """Computes pool-deduplicated post-bring-up chip counts by `(role, status)`."""
+    per_role_pools: dict[tuple[str, str], tuple[int, int]] = {}
+    all_pools: dict[str, tuple[int, int]] = {}
+    for entry in self._entries.values():
+      acc = entry.info.accelerator_info
+      rank = _STATUS_PRECEDENCE.get(entry.status)
+      if acc is None or rank is None:
+        continue
+      _update_pool_status(all_pools, acc.pool_id, rank, acc.num_chips)
+      for role in datatypes.normalize_compute_roles(entry.info.roles):
+        self._observed_compute_roles.add(role)
+        _update_pool_status(
+            per_role_pools, (role, acc.pool_id), rank, acc.num_chips
+        )
+
+    counts: dict[tuple[str, str], int] = {}
+    for role in (*sorted(self._observed_compute_roles), "all"):
+      for status in _POST_BRINGUP_STATUSES:
+        counts[(role, status.value)] = 0
+    for (role, _), (rank, chips) in per_role_pools.items():
+      counts[(role, _RANK_TO_STATUS[rank].value)] += chips
+    for rank, chips in all_pools.values():
+      counts[("all", _RANK_TO_STATUS[rank].value)] += chips
+    return counts
+
+  def _flush_chip_seconds_locked(
+      self,
+  ) -> tuple[dict[tuple[str, str], int], float]:
+    """Advances piecewise-constant active chip-seconds up to `self._clock()`."""
+    counts = self._compute_chip_counts_locked()
+    now = self._clock()
+    dt = now - self._last_flush_ts
+    if dt > 0.0:
+      active_label = AdmissionStatus.ACTIVE.value
+      for role in (*datatypes.COMPUTE_ROLES, "all"):
+        active_chips = counts.get((role, active_label), 0)
+        if active_chips:
+          self._chip_seconds[role] += active_chips * dt
+      self._last_flush_ts = now
+    return counts, self._last_flush_ts
+
+  def chip_counts(self) -> dict[tuple[str, str], int]:
+    """Returns pool-deduplicated post-bring-up chip counts by `(role, status)`."""
+    with self._lock:
+      return self._compute_chip_counts_locked()
+
+  def chip_seconds_snapshot(self) -> tuple[dict[str, float], float]:
+    """Flushes and returns `(cumulative_chip_seconds_by_role, monotonic_ts)`."""
+    with self._lock:
+      _, now = self._flush_chip_seconds_locked()
+      return dict(self._chip_seconds), now
+
+  def chip_telemetry_snapshot(
+      self,
+  ) -> tuple[dict[tuple[str, str], int], dict[str, float], float]:
+    """Atomically flushes and returns `(chip_counts, chip_seconds, monotonic_ts)`."""
+    with self._lock:
+      counts, now = self._flush_chip_seconds_locked()
+      return counts, dict(self._chip_seconds), now
+
+  def _validate_pool_consistency_locked(
+      self, worker_id: str, info: datatypes.AcceleratorInfo
+  ) -> None:
+    """Fails fast if another live worker in `info.pool_id` reports different hardware."""
+    expected = (info.accelerator_kind, info.family, info.num_chips)
+    for other_wid, other in self._entries.items():
+      if other_wid == worker_id or other.info.accelerator_info is None:
+        continue
+      other_acc = other.info.accelerator_info
+      if other_acc.pool_id != info.pool_id:
+        continue
+      actual = (
+          other_acc.accelerator_kind,
+          other_acc.family,
+          other_acc.num_chips,
+      )
+      if actual != expected:
+        raise ValueError(
+            f"AcceleratorInfo mismatch within shared pool {info.pool_id!r}:"
+            f" worker {worker_id!r} reported {expected}, but live worker"
+            f" {other_wid!r} reported {actual}."
+        )
+
   def _insert_locked(
       self,
       info: datatypes.WorkerInfo,
       handle: remote_execution.ActorHandle,
       override: bool,
-  ) -> remote_execution.ActorHandle | None:
+  ) -> tuple[remote_execution.ActorHandle | None, _ChipTransition | None]:
     worker_id = info.worker_id
     if not info.roles:
       raise ValueError(f"worker {worker_id!r} declares no roles")
@@ -120,7 +279,11 @@ class WorkerRegistry:
       )
     if worker_id in self._entries and not override:
       raise ValueError(f"duplicate worker_id: {worker_id!r}")
+    if info.accelerator_info is not None:
+      datatypes.normalize_compute_roles(info.roles)
+      self._validate_pool_consistency_locked(worker_id, info.accelerator_info)
 
+    before, _ = self._flush_chip_seconds_locked()
     old_entry = self._entries.get(worker_id)
     displaced_handle = (
         old_entry.handle
@@ -128,8 +291,19 @@ class WorkerRegistry:
         else None
     )
     self._entries[worker_id] = _WorkerEntry(info=info, handle=handle)
+    after = self._compute_chip_counts_locked()
+    old_family = (
+        old_entry.info.accelerator_info.family
+        if old_entry is not None and old_entry.info.accelerator_info is not None
+        else None
+    )
+    transition = (
+        _ChipTransition("displace", worker_id, before, after, family=old_family)
+        if before != after
+        else None
+    )
     self._condition.notify_all()
-    return displaced_handle
+    return displaced_handle, transition
 
   def register(
       self, worker: abstract_worker.Worker, override: bool = False
@@ -155,12 +329,15 @@ class WorkerRegistry:
     )
     try:
       with self._condition:
-        displaced_handle = self._insert_locked(info, handle, override=override)
+        displaced_handle, transition = self._insert_locked(
+            info, handle, override=override
+        )
     except BaseException:
       handle.sync_close()
       raise
     if displaced_handle is not None:
       displaced_handle.sync_close()
+    _emit_chip_transition(transition)
     return info
 
   def register_handle(
@@ -190,9 +367,12 @@ class WorkerRegistry:
         resources={"remote": True, **dict(resources or {})},
     )
     with self._condition:
-      displaced_handle = self._insert_locked(info, handle, override=override)
+      displaced_handle, transition = self._insert_locked(
+          info, handle, override=override
+      )
     if displaced_handle is not None:
       displaced_handle.sync_close()
+    _emit_chip_transition(transition)
     logging.info(
         "Registered remote worker %r with roles %s.",
         worker_id,
@@ -285,6 +465,7 @@ class WorkerRegistry:
         rpc_timeout_s=rpc_timeout_s,
     )
     displaced_handle: remote_execution.ActorHandle | None = None
+    transition: _ChipTransition | None = None
     duplicate_info: datatypes.WorkerInfo | None = None
     to_probe: tuple[remote_execution.ActorHandle, str] | None = None
     try:
@@ -323,7 +504,9 @@ class WorkerRegistry:
             # it outside the lock before replacing it.
             to_probe = (existing.handle, existing_addr)
         if duplicate_info is None and to_probe is None:
-          displaced_handle = self._insert_locked(info, handle, override=True)
+          displaced_handle, transition = self._insert_locked(
+              info, handle, override=True
+          )
       if to_probe is not None:
         existing_handle, existing_addr = to_probe
         if self._is_remote_worker_alive(existing_addr):
@@ -347,7 +530,9 @@ class WorkerRegistry:
                 f" concurrently or promoted to {current.status.value!r} while"
                 f" {service_address} was registering"
             )
-          displaced_handle = self._insert_locked(info, handle, override=True)
+          displaced_handle, transition = self._insert_locked(
+              info, handle, override=True
+          )
     except BaseException:
       handle.sync_close()
       raise
@@ -363,6 +548,7 @@ class WorkerRegistry:
       return duplicate_info
     if displaced_handle is not None:
       displaced_handle.sync_close()
+    _emit_chip_transition(transition)
     logging.info(
         "Registered remote worker %r with roles %s.",
         worker_id,
@@ -430,6 +616,58 @@ class WorkerRegistry:
       entry.info.resources.update(resources)
       return True
 
+  def set_accelerator_info(
+      self,
+      worker_id: str,
+      accelerator_info: datatypes.AcceleratorInfo,
+      *,
+      expected_handle: remote_execution.ActorHandle,
+  ) -> bool:
+    """Stores verified `AcceleratorInfo` on `worker_id` if `expected_handle` matches.
+
+    Enforces fail-fast hardware equality across all live workers sharing the
+    same `pool_id` and advances the piecewise-constant chip-second integrator.
+
+    Args:
+      worker_id: Registered worker identifier.
+      accelerator_info: Verified `AcceleratorInfo` reported by the worker.
+      expected_handle: Handle `worker_id` must still be registered with.
+
+    Returns:
+      True if stored, False if `worker_id` is absent or bound to another handle.
+
+    Raises:
+      TypeError: If `accelerator_info` is not a `datatypes.AcceleratorInfo`.
+      ValueError: If `worker_id` has an invalid compute role or conflicts with
+        another live worker in the same `pool_id`.
+    """
+    if not isinstance(accelerator_info, datatypes.AcceleratorInfo):
+      raise TypeError(
+          "set_accelerator_info expects datatypes.AcceleratorInfo, got"
+          f" {type(accelerator_info).__name__}."
+      )
+    with self._condition:
+      entry = self._entries.get(worker_id)
+      if entry is None or entry.handle is not expected_handle:
+        return False
+      datatypes.normalize_compute_roles(entry.info.roles)
+      self._validate_pool_consistency_locked(worker_id, accelerator_info)
+      before, _ = self._flush_chip_seconds_locked()
+      entry.info = dataclasses.replace(
+          entry.info, accelerator_info=accelerator_info
+      )
+      after = self._compute_chip_counts_locked()
+      transition = _ChipTransition(
+          "accelerator_info",
+          worker_id,
+          before,
+          after,
+          family=accelerator_info.family,
+      )
+      self._condition.notify_all()
+    _emit_chip_transition(transition)
+    return True
+
   def status(self, worker_id: str) -> AdmissionStatus:
     """Returns the current `AdmissionStatus` for `worker_id`."""
     with self._lock:
@@ -463,27 +701,53 @@ class WorkerRegistry:
           or entry.status is not expected_status
       ):
         return False
+      before, _ = self._flush_chip_seconds_locked()
       entry.status = status
+      after = self._compute_chip_counts_locked()
+      family = (
+          entry.info.accelerator_info.family
+          if entry.info.accelerator_info is not None
+          else None
+      )
+      transition = _ChipTransition(
+          f"status:{expected_status.value}->{status.value}",
+          worker_id,
+          before,
+          after,
+          family=family,
+      )
       self._condition.notify_all()
-      return True
+    _emit_chip_transition(transition)
+    return True
 
   def unregister(self, worker_id: str) -> None:
     """Removes a worker from the registry and closes its ActorHandle outside the lock."""
     with self._condition:
-      handle = self._entries.pop(worker_id).handle
+      before, _ = self._flush_chip_seconds_locked()
+      entry = self._entries.pop(worker_id)
+      after = self._compute_chip_counts_locked()
+      family = (
+          entry.info.accelerator_info.family
+          if entry.info.accelerator_info is not None
+          else None
+      )
+      transition = _ChipTransition(
+          "unregister", worker_id, before, after, family=family
+      )
       self._condition.notify_all()
-    handle.sync_close()
+    _emit_chip_transition(transition)
+    entry.handle.sync_close()
 
   def unregister_handle(
       self, handle: remote_execution.ActorHandle
-  ) -> str | None:
+  ) -> datatypes.WorkerInfo | None:
     """Evicts the worker owning `handle` (if still registered) and closes it.
 
     Args:
       handle: The `ActorHandle` of the worker to evict.
 
     Returns:
-      The evicted `worker_id`, or None if `handle` is not registered.
+      The evicted `WorkerInfo`, or None if `handle` is not registered.
     """
     with self._condition:
       worker_id = next(
@@ -491,18 +755,33 @@ class WorkerRegistry:
       )
       if worker_id is None:
         return None
-      self._entries.pop(worker_id)
+      before, _ = self._flush_chip_seconds_locked()
+      entry = self._entries.pop(worker_id)
+      after = self._compute_chip_counts_locked()
+      family = (
+          entry.info.accelerator_info.family
+          if entry.info.accelerator_info is not None
+          else None
+      )
+      transition = _ChipTransition(
+          "evict", worker_id, before, after, family=family
+      )
       self._condition.notify_all()
+    _emit_chip_transition(transition)
     handle.sync_close()
-    return worker_id
+    return entry.info
 
   def close(self) -> None:
     """Closes all registered ActorHandles outside the lock and clears registry state."""
     with self._condition:
+      before, _ = self._flush_chip_seconds_locked()
       handles = [self._entries[wid].handle for wid in sorted(self._entries)]
       self._entries.clear()
+      after = self._compute_chip_counts_locked()
+      transition = _ChipTransition("close", "*", before, after)
       self._closed = True
       self._condition.notify_all()
+    _emit_chip_transition(transition)
 
     errors: list[BaseException] = []
     for handle in handles:

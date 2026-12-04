@@ -108,6 +108,7 @@ class RolloutWorker(abstract_worker.Worker):
       max_concurrency: int = 64,
       jax_cache_config: Optional[gcs_cache.JaxCacheConfig] = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
+      accelerator_info: datatypes.AcceleratorInfo | None = None,
   ):
     """Initializes the RolloutWorker.
 
@@ -127,9 +128,12 @@ class RolloutWorker(abstract_worker.Worker):
       jax_cache_config: Optional JAX compilation cache configuration.
       otel_meter_provider: Optional OpenTelemetry MeterProvider override for
         testing; defaults to the global MeterProvider when None.
+      accelerator_info: Optional explicit `AcceleratorInfo` override; defaults
+        to querying `sampler.accelerator_info()`.
     """
     super().__init__()
     self.worker_id = worker_id
+    self._accelerator_info_override = accelerator_info
     self.config: RolloutConfig = config
     self._policy_version = 0
     self._state = datatypes.WorkerState.PENDING
@@ -236,6 +240,16 @@ class RolloutWorker(abstract_worker.Worker):
     if self.state == WorkerState.PENDING:
       self.initialize()
 
+  def _accelerator_metadata(self) -> dict[str, Any]:
+    info = (
+        self._accelerator_info_override
+        if self._accelerator_info_override is not None
+        else self.sampler.accelerator_info()
+    )
+    if info is None:
+      return {}
+    return {datatypes.ACCELERATOR_INFO_METADATA_KEY: info}
+
   def initialize(self) -> datatypes.Response:
     with self._init_lock:
       trajectory_store_config = (
@@ -252,6 +266,7 @@ class RolloutWorker(abstract_worker.Worker):
             partial_rollout=self.manager.partial_rollout,
             routed_experts_shape=self.sampler.routed_experts_shape(),
             staging_max_bytes=self._staging_buffer.max_bytes,
+            **self._accelerator_metadata(),
         )
       self.state = WorkerState.INITIALIZING
       try:
@@ -262,6 +277,7 @@ class RolloutWorker(abstract_worker.Worker):
             partial_rollout=self.manager.partial_rollout,
             routed_experts_shape=self.sampler.routed_experts_shape(),
             staging_max_bytes=self._staging_buffer.max_bytes,
+            **self._accelerator_metadata(),
         )
       except Exception:
         self.state = WorkerState.ERROR
@@ -284,7 +300,7 @@ class RolloutWorker(abstract_worker.Worker):
       await self.sampler.start()
       await self.manager.bind_weight_sync()
       self._jax_cache_syncer.sync(wait=False)
-      return self._response(started=True)
+      return self._response(started=True, **self._accelerator_metadata())
     except Exception:
       self.state = WorkerState.ERROR
       raise

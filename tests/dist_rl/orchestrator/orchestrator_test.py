@@ -39,6 +39,23 @@ from tunix.dist_rl.worker import remote_execution
 from tunix.rl import algorithm_config
 
 
+def _cpu_response(worker_id: str, **extra_metadata: Any) -> datatypes.Response:
+  """Returns a lifecycle Response carrying minimal CPU AcceleratorInfo."""
+  return datatypes.Response(
+      metadata={
+          datatypes.ACCELERATOR_INFO_METADATA_KEY: datatypes.AcceleratorInfo(
+              accelerator_kind="cpu",
+              family="cpu",
+              num_chips=0,
+              num_devices=1,
+              devices_per_chip=1,
+              pool_id=f"worker:{worker_id}",
+          ),
+          **extra_metadata,
+      }
+  )
+
+
 class ClusterOrchestratorTest(absltest.TestCase):
 
   def setUp(self):
@@ -177,9 +194,9 @@ class ClusterOrchestratorTest(absltest.TestCase):
 
   def test_bring_up_and_shutdown_remote_worker_handles(self):
     mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
-    mock_rollout.submit.return_value = datatypes.Response()
+    mock_rollout.submit.return_value = _cpu_response("rollout-0")
     mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
-    mock_actor.submit.return_value = datatypes.Response()
+    mock_actor.submit.return_value = _cpu_response("actor-0")
 
     registry = worker_registry.WorkerRegistry()
     orch = orchestrator.ClusterOrchestrator(
@@ -219,7 +236,7 @@ class ClusterOrchestratorTest(absltest.TestCase):
         )
 
       def initialize(self):
-        return datatypes.Response()
+        return _cpu_response("rollout-0")
 
       def compile(self, dummy_data=None):
         del dummy_data
@@ -374,7 +391,7 @@ class ClusterOrchestratorTest(absltest.TestCase):
     actor_handle.submit.side_effect = lambda method, *a, **kw: (
         datatypes.HealthReport(state=datatypes.WorkerState.READY)
         if method == "heartbeat"
-        else datatypes.Response()
+        else _cpu_response("actor-0")
     )
     pending_sync_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
 
@@ -511,7 +528,7 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
     )
     mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
     mock_rollout.submit.side_effect = [
-        datatypes.Response(metadata={"trajectory_store_config": cfg}),
+        _cpu_response("rollout-0", trajectory_store_config=cfg),
         datatypes.Response(),
         datatypes.Response(),
         datatypes.Response(),
@@ -642,8 +659,8 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
     )
     mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
     mock_rollout.submit.side_effect = [
-        datatypes.Response(
-            metadata={"drain_timeout_s": 1860.0, "partial_rollout": False}
+        _cpu_response(
+            "rollout-aligned", drain_timeout_s=1860.0, partial_rollout=False
         ),
         datatypes.Response(),
         datatypes.Response(),
@@ -671,8 +688,8 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
     )
     mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
     mock_rollout.submit.side_effect = [
-        datatypes.Response(
-            metadata={"drain_timeout_s": 1860.0, "partial_rollout": True}
+        _cpu_response(
+            "rollout-partial", drain_timeout_s=1860.0, partial_rollout=True
         ),
         datatypes.Response(),
         datatypes.Response(),
@@ -718,9 +735,9 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
       with self.subTest(precompile_trainer=precompile_trainer):
         registry = worker_registry.WorkerRegistry()
         mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
-        mock_actor.submit.return_value = datatypes.Response()
+        mock_actor.submit.return_value = _cpu_response("actor-0")
         mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
-        mock_rollout.submit.return_value = datatypes.Response()
+        mock_rollout.submit.return_value = _cpu_response("rollout-0")
         registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
         registry.register_handle(
             "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
@@ -782,11 +799,11 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
 
     registry = worker_registry.WorkerRegistry()
     mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
-    mock_actor.submit.return_value = datatypes.Response()
+    mock_actor.submit.return_value = _cpu_response("actor-0")
     mock_critic = mock.MagicMock(spec=remote_execution.ActorHandle)
-    mock_critic.submit.return_value = datatypes.Response()
+    mock_critic.submit.return_value = _cpu_response("critic-0")
     mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
-    mock_rollout.submit.return_value = datatypes.Response()
+    mock_rollout.submit.return_value = _cpu_response("rollout-0")
     registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
     registry.register_handle("critic-0", [datatypes.Role.CRITIC], mock_critic)
     registry.register_handle(
@@ -846,9 +863,9 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
   def test_run_with_bring_up_forwards_trainer_setup(self):
     registry = worker_registry.WorkerRegistry()
     mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
-    mock_actor.submit.return_value = datatypes.Response()
+    mock_actor.submit.return_value = _cpu_response("actor-0")
     mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
-    mock_rollout.submit.return_value = datatypes.Response()
+    mock_rollout.submit.return_value = _cpu_response("rollout-0")
     registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
     registry.register_handle(
         "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
@@ -886,11 +903,11 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
       with self.subTest(compile_dummy=compile_dummy):
         registry = worker_registry.WorkerRegistry()
         mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
-        mock_actor.submit.return_value = datatypes.Response()
+        mock_actor.submit.return_value = _cpu_response("actor-0")
         mock_critic = mock.MagicMock(spec=remote_execution.ActorHandle)
-        mock_critic.submit.return_value = datatypes.Response()
+        mock_critic.submit.return_value = _cpu_response("critic-0")
         mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
-        mock_rollout.submit.return_value = datatypes.Response()
+        mock_rollout.submit.return_value = _cpu_response("rollout-0")
         registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
         registry.register_handle(
             "critic-0", [datatypes.Role.CRITIC], mock_critic
@@ -919,9 +936,9 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
   def test_repeated_bring_up_preserves_engine_and_configured_trainers(self):
     registry = worker_registry.WorkerRegistry()
     mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
-    mock_actor.submit.return_value = datatypes.Response()
+    mock_actor.submit.return_value = _cpu_response("actor-0")
     mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
-    mock_rollout.submit.return_value = datatypes.Response()
+    mock_rollout.submit.return_value = _cpu_response("rollout-0")
     registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
     registry.register_handle(
         "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
@@ -972,9 +989,9 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
     actor_cfg.temperature = 1.0
     registry = worker_registry.WorkerRegistry()
     mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
-    mock_actor.submit.return_value = datatypes.Response()
+    mock_actor.submit.return_value = _cpu_response("actor-0")
     mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
-    mock_rollout.submit.return_value = datatypes.Response()
+    mock_rollout.submit.return_value = _cpu_response("rollout-0")
     registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
     registry.register_handle(
         "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
@@ -1007,9 +1024,9 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
       ):
         registry = worker_registry.WorkerRegistry()
         mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
-        mock_actor.submit.return_value = datatypes.Response()
+        mock_actor.submit.return_value = _cpu_response("actor-0")
         mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
-        mock_rollout.submit.return_value = datatypes.Response()
+        mock_rollout.submit.return_value = _cpu_response("rollout-0")
         registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
         registry.register_handle(
             "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
@@ -1062,17 +1079,16 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
         trajectory_store_config=cfg,
     )
     mock_trainer = mock.MagicMock(spec=remote_execution.ActorHandle)
-    # Trainer returns empty metadata (no trajectory_store_config or
+    # Trainer returns no rollout metadata (no trajectory_store_config or
     # drain_timeout_s), which must be ignored by rollout verification.
-    mock_trainer.submit.return_value = datatypes.Response()
+    mock_trainer.submit.return_value = _cpu_response("actor-0")
     mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
     mock_rollout.submit.side_effect = [
-        datatypes.Response(
-            metadata={
-                "trajectory_store_config": cfg,
-                "drain_timeout_s": 120.0,
-                "partial_rollout": False,
-            }
+        _cpu_response(
+            "rollout-0",
+            trajectory_store_config=cfg,
+            drain_timeout_s=120.0,
+            partial_rollout=False,
         ),
         datatypes.Response(),
         datatypes.Response(),
@@ -1109,8 +1125,8 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
       )
       mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
       mock_rollout.submit.side_effect = [
-          datatypes.Response(
-              metadata={"drain_timeout_s": 1860.0, "partial_rollout": False}
+          _cpu_response(
+              "rollout-nosync", drain_timeout_s=1860.0, partial_rollout=False
           ),
           datatypes.Response(),
           datatypes.Response(),
@@ -1132,8 +1148,8 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
     mock_rollout_0 = mock.MagicMock(spec=remote_execution.ActorHandle)
     mock_rollout_1 = mock.MagicMock(spec=remote_execution.ActorHandle)
     mock_rollout_1.submit.side_effect = [
-        datatypes.Response(
-            metadata={"drain_timeout_s": 120.0, "partial_rollout": False}
+        _cpu_response(
+            "rollout-1", drain_timeout_s=120.0, partial_rollout=False
         ),
         datatypes.Response(),
         datatypes.Response(),
@@ -1146,8 +1162,8 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
         orch.registry.register_handle(
             "rollout-1", [datatypes.Role.ROLLOUT], mock_rollout_1
         )
-        return datatypes.Response(
-            metadata={"drain_timeout_s": 120.0, "partial_rollout": False}
+        return _cpu_response(
+            "rollout-0", drain_timeout_s=120.0, partial_rollout=False
         )
       return datatypes.Response()
 
@@ -1184,7 +1200,7 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
     )
     self.addCleanup(orch.shutdown)
     h_ok = mock.MagicMock(spec=remote_execution.ActorHandle)
-    h_ok.submit.return_value = datatypes.Response()
+    h_ok.submit.return_value = _cpu_response("rollout-0")
     orch.registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], h_ok)
     orch.bring_up_workers()
     self.assertIsNotNone(orch.engine)
@@ -1230,6 +1246,7 @@ def _mock_cluster() -> mock.MagicMock:
   # Instance attributes are not part of the class spec, so set them explicitly.
   cluster.monitor = mock.MagicMock()
   cluster.trajectory_store = mock.MagicMock()
+  cluster._cluster_otel_metrics = mock.MagicMock()
   return cluster
 
 

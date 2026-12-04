@@ -19,14 +19,16 @@ This module centralizes type aliases and dataclasses used for:
 2) Defining common data structures used by Orchestrator and workers.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 import dataclasses
 import enum
 import math
 import time
-from typing import Any, Dict, Protocol, TypeAlias, TypeVar, runtime_checkable
+import types
+from typing import Any, Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
 import uuid
 import numpy as np
+from tunix.common import accelerator_specs
 from tunix.common import configs as common_configs
 from tunix.common import datatypes as common_datatypes
 from tunix.rl.agentic.agents import agent_types
@@ -234,6 +236,185 @@ class HealthReport:
   heartbeat_unix_s: float = dataclasses.field(default_factory=time.time)
 
 
+ACCELERATOR_INFO_METADATA_KEY = "accelerator_info"
+
+COMPUTE_ROLES: frozenset[str] = frozenset({
+    "trainer",
+    "rollout",
+    "reference",
+    "reward",
+    "critic",
+})
+
+_ROLE_ALIASES: Mapping[str, str] = types.MappingProxyType({
+    "actor": "trainer",
+    "trainer": "trainer",
+    "rollout": "rollout",
+    "reference": "reference",
+    "inference": "reference",
+    "reward": "reward",
+    "critic": "critic",
+})
+
+_NON_COMPUTE_ROLES: frozenset[str] = frozenset({"weight_sync"})
+
+
+def normalize_compute_roles(roles: Collection[str]) -> frozenset[str]:
+  """Normalizes worker role labels into a read-only telemetry compute-role set.
+
+  Maps historical and service-type aliases (`"actor"` -> `"trainer"`,
+  `"inference"` -> `"reference"`), ignores transport-only `"weight_sync"` tags,
+  deduplicates per worker, and fails fast on unknown or empty compute roles.
+  Never mutates `WorkerInfo.roles`.
+
+  Args:
+    roles: Raw role strings from `WorkerInfo.roles`.
+
+  Returns:
+    Non-empty frozenset of canonical compute roles in `COMPUTE_ROLES`.
+
+  Raises:
+    ValueError: If any role is unknown or if no compute roles remain.
+  """
+  normalized: set[str] = set()
+  for role in roles:
+    if not isinstance(role, str):
+      raise TypeError(
+          f"Worker role must be str, got {type(role).__name__} ({role!r})."
+      )
+    key = role.strip().lower()
+    if key in _NON_COMPUTE_ROLES:
+      continue
+    canonical = _ROLE_ALIASES.get(key)
+    if canonical is None:
+      raise ValueError(
+          f"Unknown worker compute role {role!r}; expected one of"
+          f" {sorted(_ROLE_ALIASES)} (or ignored {sorted(_NON_COMPUTE_ROLES)})."
+      )
+    normalized.add(canonical)
+  if not normalized:
+    raise ValueError(
+        f"Worker declared no compute roles (raw roles={sorted(roles)!r})."
+    )
+  return frozenset(normalized)
+
+
+def _require_strict_int(value: Any, name: str) -> int:
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise TypeError(
+        f"AcceleratorInfo.{name} must be an int (not bool), got"
+        f" {type(value).__name__} ({value!r})."
+    )
+  return value
+
+
+def _validate_accelerator_counts(
+    *,
+    accelerator_kind: str,
+    family: str,
+    spec: accelerator_specs.AcceleratorSpec,
+    num_chips: int,
+    num_devices: int,
+    devices_per_chip: int,
+) -> None:
+  """Validates `num_chips`, `num_devices`, and `devices_per_chip` consistency."""
+  if devices_per_chip < 1:
+    raise ValueError(
+        "AcceleratorInfo.devices_per_chip must be >= 1, got"
+        f" {devices_per_chip}."
+    )
+  if spec.fixed_devices_per_chip is not None:
+    if devices_per_chip != spec.fixed_devices_per_chip:
+      raise ValueError(
+          f"AcceleratorInfo.devices_per_chip={devices_per_chip} is invalid for"
+          f" family {family!r} (expected {spec.fixed_devices_per_chip})."
+      )
+  elif devices_per_chip not in (1, spec.tensorcores_per_chip):
+    raise ValueError(
+        f"AcceleratorInfo.devices_per_chip={devices_per_chip} is invalid for"
+        f" mode-configurable family {family!r} (expected 1 or"
+        f" {spec.tensorcores_per_chip})."
+    )
+  if accelerator_kind == "cpu":
+    if num_chips != 0 or num_devices < 1:
+      raise ValueError(
+          "CPU AcceleratorInfo requires num_chips == 0 and num_devices >= 1,"
+          f" got num_chips={num_chips}, num_devices={num_devices}."
+      )
+    return
+  if num_chips <= 0:
+    raise ValueError(
+        f"{accelerator_kind.upper()} AcceleratorInfo must have num_chips > 0,"
+        f" got {num_chips}."
+    )
+  expected_devices = num_chips * devices_per_chip
+  if num_devices != expected_devices:
+    raise ValueError(
+        f"AcceleratorInfo.num_devices ({num_devices}) must equal"
+        f" num_chips ({num_chips}) * devices_per_chip ({devices_per_chip}) ="
+        f" {expected_devices}."
+    )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AcceleratorInfo:
+  """Verified hardware accelerator inventory reported by a worker process.
+
+  Attributes:
+    accelerator_kind: Coarse hardware category (`"tpu"`, `"gpu"`, or `"cpu"`).
+    family: Canonical lowercase hardware family (e.g. `"v7x"`, `"v5p"`,
+      `"h100"`, `"cpu"`), validated against `accelerator_specs.SPECS_BY_FAMILY`.
+    num_chips: Physical accelerator chips held by the worker process (`0` for
+      `"cpu"`, strictly `> 0` for `"tpu"` and `"gpu"`).
+    num_devices: Logical accelerator devices visible to the worker process (must
+      equal `num_chips * devices_per_chip` for `"tpu"` and `"gpu"`).
+    devices_per_chip: Runtime logical devices exposed per physical chip (`>= 1`;
+      for example `1` in v5p megacore mode, `2` in v7x or v5p two-core mode).
+    pool_id: Non-empty deterministic shared-pool identifier (`"worker:<id>"` in
+      disaggregated placement; `"colocated:<host>:<devices>"` or
+      `"colocated:pathways:<target>"` when co-located worker processes share one
+      physical pool).
+  """
+
+  accelerator_kind: Literal["tpu", "gpu", "cpu"]
+  family: str
+  num_chips: int
+  num_devices: int
+  devices_per_chip: int
+  pool_id: str
+
+  def __post_init__(self) -> None:
+    if not isinstance(self.family, str):
+      raise TypeError(
+          "AcceleratorInfo.family must be str, got"
+          f" {type(self.family).__name__}."
+      )
+    spec = accelerator_specs.spec_for_family(self.family)
+    if self.accelerator_kind != spec.accelerator_kind:
+      raise ValueError(
+          f"AcceleratorInfo.accelerator_kind {self.accelerator_kind!r} does not"
+          f" match family {self.family!r} (expected {spec.accelerator_kind!r})."
+      )
+    num_chips = _require_strict_int(self.num_chips, "num_chips")
+    num_devices = _require_strict_int(self.num_devices, "num_devices")
+    devices_per_chip = _require_strict_int(
+        self.devices_per_chip, "devices_per_chip"
+    )
+    if not isinstance(self.pool_id, str) or not self.pool_id.strip():
+      raise ValueError(
+          "AcceleratorInfo.pool_id must be a non-empty string, got"
+          f" {self.pool_id!r}."
+      )
+    _validate_accelerator_counts(
+        accelerator_kind=self.accelerator_kind,
+        family=self.family,
+        spec=spec,
+        num_chips=num_chips,
+        num_devices=num_devices,
+        devices_per_chip=devices_per_chip,
+    )
+
+
 @dataclasses.dataclass(kw_only=True)
 class WorkerInfo:
   """Static metadata describing a worker's identity and capabilities.
@@ -247,12 +428,15 @@ class WorkerInfo:
       "rollout").
     resources: Unstructured dictionary of hardware or configuration details
       (e.g., tokenizer_hash, fsdp_size) used during startup validation.
+    accelerator_info: Verified runtime hardware inventory synced by
+      `LifecycleDriver` during bring-up, or `None` before bring-up completes.
   """
 
   worker_id: str
   instance_id: str = ""
   roles: frozenset[str] = frozenset()
   resources: dict[str, Any] = dataclasses.field(default_factory=dict)
+  accelerator_info: AcceleratorInfo | None = None
 
 
 # Default poll retry budgets used when `poll_retry_budget_s` is None.

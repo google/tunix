@@ -34,6 +34,7 @@ import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.worker import abstract_worker
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 from tunix.dist_rl.worker import otel_metrics
 from tunix.rl import algo_core
 from tunix.rl import algorithm_config
@@ -290,6 +291,9 @@ class TrainerWorker(abstract_worker.Worker):
       execution_context: Any = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
       idle_clock: Callable[[], float] | None = None,
+      pool_id: str | None = None,
+      expected_accelerator: str | None = None,
+      accelerator_info: datatypes.AcceleratorInfo | None = None,
   ):
     """Initializes the TrainerWorker.
 
@@ -318,6 +322,13 @@ class TrainerWorker(abstract_worker.Worker):
     self._logps_micro_batch_size = logps_micro_batch_size
     self._is_running = False
     self._worker_id = worker_id
+    self._pool_id = (
+        pool_id
+        if pool_id is not None
+        else accelerator_info_lib.worker_pool_id(worker_id)
+    )
+    self._expected_accelerator = expected_accelerator
+    self._accelerator_info = accelerator_info
     self._state = WorkerState.PENDING
     self._last_error: str | None = None
     # Set when `stop()` failed to close the trainer; later stops re-raise it.
@@ -354,11 +365,30 @@ class TrainerWorker(abstract_worker.Worker):
       raise RuntimeError(f"TrainerWorker is not ready: {self.state.value}.")
     return self._trainer
 
+  def _resolve_accelerator_info(self) -> datatypes.AcceleratorInfo:
+    if self._accelerator_info is None:
+      self._accelerator_info = (
+          accelerator_info_lib.accelerator_info_from_jax_devices(
+              jax.devices(),
+              pool_id=self._pool_id,
+              expected_accelerator=self._expected_accelerator,
+          )
+      )
+    return self._accelerator_info
+
   @abstract_worker.offload_to_thread
   def initialize(self) -> datatypes.Response:
     """Initializes the worker and the underlying trainer."""
     if self.state == WorkerState.READY:
-      return self._response(initialized=True, ready=True)
+      return self._response(
+          initialized=True,
+          ready=True,
+          **{
+              datatypes.ACCELERATOR_INFO_METADATA_KEY: (
+                  self._resolve_accelerator_info()
+              )
+          },
+      )
     self.state = WorkerState.INITIALIZING
     try:
       if self._trainer is None:
@@ -378,7 +408,14 @@ class TrainerWorker(abstract_worker.Worker):
           self._trainer = trainer
       self._last_error = None
       self._otel.reset_idle()
-      return self._response(initialized=True)
+      return self._response(
+          initialized=True,
+          **{
+              datatypes.ACCELERATOR_INFO_METADATA_KEY: (
+                  self._resolve_accelerator_info()
+              )
+          },
+      )
     except Exception as exc:
       self._last_error = str(exc)
       self.state = WorkerState.ERROR

@@ -14,7 +14,7 @@
 
 """Test-only single-machine real-gRPC cluster harness for Tunix Orchestrator."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import concurrent.futures
 import contextlib
 import dataclasses
@@ -132,6 +132,7 @@ class FakeClusterHarness:
       routed_experts_num_experts: int | None = None,
       rollout_max_prompt_length: int = 32,
       response_tokens_per_turn: int | None = None,
+      accelerator_infos: Mapping[str, datatypes.AcceleratorInfo] | None = None,
   ) -> None:
     self.num_rollout_workers = num_rollout_workers
     self.weight_sync_mode = weight_sync_mode
@@ -171,6 +172,9 @@ class FakeClusterHarness:
     self.routed_experts_num_experts = routed_experts_num_experts
     self.rollout_max_prompt_length = rollout_max_prompt_length
     self.response_tokens_per_turn = response_tokens_per_turn
+    self.accelerator_infos: dict[str, datatypes.AcceleratorInfo] = dict(
+        accelerator_infos or {}
+    )
 
     self.injector = fault_injection.FaultInjector()
     self.orchestrator = orchestrator.ClusterOrchestrator(
@@ -217,6 +221,7 @@ class FakeClusterHarness:
     self.trainer_worker = trainer_worker_lib.TrainerWorker(
         lambda: self.fake_trainer,
         worker_id=wid,
+        accelerator_info=self.accelerator_infos.get(wid),
     )
     server = fault_injection.FaultInjectingServer(
         self.trainer_worker,
@@ -279,6 +284,7 @@ class FakeClusterHarness:
         chat_parser=test_utils.MockChatParser(),
         config=config,
         max_concurrency=self.max_concurrency,
+        accelerator_info=self.accelerator_infos.get(wid),
     )
     self.rollout_workers[wid] = worker
     server = fault_injection.FaultInjectingServer(

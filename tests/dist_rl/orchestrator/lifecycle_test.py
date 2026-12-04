@@ -36,6 +36,22 @@ WorkerState = datatypes.WorkerState
 _DUMMY_DATA = {"max_prompt_length": 4, "max_response_tokens": 8}
 
 
+def _cpu_response(worker_id: str, **extra_metadata) -> datatypes.Response:
+  """Returns a lifecycle Response carrying minimal CPU AcceleratorInfo."""
+  metadata = {
+      datatypes.ACCELERATOR_INFO_METADATA_KEY: datatypes.AcceleratorInfo(
+          accelerator_kind="cpu",
+          family="cpu",
+          num_chips=0,
+          num_devices=1,
+          devices_per_chip=1,
+          pool_id=f"worker:{worker_id}",
+      ),
+      **extra_metadata,
+  }
+  return datatypes.Response(metadata=metadata)
+
+
 def _wait_until(predicate: Callable[[], bool], timeout_s: float = 5.0) -> bool:
   """Polls `predicate` until it holds or `timeout_s` elapses."""
   deadline = time.monotonic() + timeout_s
@@ -82,7 +98,7 @@ class LifecycleDriverTest(absltest.TestCase):
     registry = worker_registry.WorkerRegistry()
     trainer = mock_worker.MockWorker(worker_id="t0", roles={"trainer"})
     remote_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
-    remote_handle.submit.return_value = datatypes.Response()
+    remote_handle.submit.return_value = _cpu_response("r-remote")
     registry.register(trainer)
     registry.register_handle(
         "r-remote", [datatypes.Role.ROLLOUT], remote_handle
@@ -397,9 +413,7 @@ class LifecycleDriverTest(absltest.TestCase):
 
     h_late = mock.MagicMock(spec=remote_execution.ActorHandle)
     h_late.submit.side_effect = [
-        datatypes.Response(
-            metadata={"drain_timeout_s": 120.0, "untracked_key": 1}
-        ),
+        _cpu_response("rollout-late", drain_timeout_s=120.0, untracked_key=1),
         datatypes.Response(),
         datatypes.Response(),
         datatypes.Response(),
@@ -480,7 +494,7 @@ class LifecycleDriverTest(absltest.TestCase):
     old_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
     new_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
     new_handle.submit.side_effect = [
-        datatypes.Response(metadata={"drain_timeout_s": 240.0}),
+        _cpu_response("r-rejoin", drain_timeout_s=240.0),
         datatypes.Response(),
         datatypes.Response(),
         datatypes.Response(),
@@ -491,7 +505,7 @@ class LifecycleDriverTest(absltest.TestCase):
       if method_name == "initialize":
         old_init_started.set()
         old_init_release.wait(timeout=5.0)
-        return datatypes.Response(metadata={"drain_timeout_s": 120.0})
+        return _cpu_response("r-rejoin", drain_timeout_s=120.0)
       return datatypes.Response()
 
     old_handle.submit.side_effect = _old_submit
@@ -603,7 +617,7 @@ class LifecycleDriverTest(absltest.TestCase):
     self.addCleanup(registry.close)
 
     h_late = mock.MagicMock(spec=remote_execution.ActorHandle)
-    h_late.submit.return_value = datatypes.Response()
+    h_late.submit.return_value = _cpu_response("rollout-late")
     registry.register_handle("rollout-late", [datatypes.Role.ROLLOUT], h_late)
     registry.wait_for_workers(
         {datatypes.Role.ROLLOUT: 1},
@@ -631,13 +645,14 @@ class LifecycleDriverTest(absltest.TestCase):
     self.addCleanup(slow_init_release.set)
     h_slow = mock.MagicMock(spec=remote_execution.ActorHandle)
     h_fast = mock.MagicMock(spec=remote_execution.ActorHandle)
-    h_fast.submit.return_value = datatypes.Response()
+    h_fast.submit.return_value = _cpu_response("w-fast")
 
     def _slow_submit(method_name, *args, **kwargs):
       del args, kwargs
       if method_name == "initialize":
         slow_init_started.set()
         slow_init_release.wait(timeout=5.0)
+        return _cpu_response("w-slow")
       return datatypes.Response()
 
     h_slow.submit.side_effect = _slow_submit
@@ -787,11 +802,10 @@ class LifecycleDriverTest(absltest.TestCase):
     def _submit(method_name, *args, **kwargs):
       del args, kwargs
       if method_name == "initialize":
-        return datatypes.Response(
-            metadata={
-                "routed_experts_shape": (61, 8),
-                "staging_max_bytes": 16 * 1024 * 1024,
-            }
+        return _cpu_response(
+            "r-moe",
+            routed_experts_shape=(61, 8),
+            staging_max_bytes=16 * 1024 * 1024,
         )
       return datatypes.Response()
 
@@ -817,6 +831,8 @@ class LifecycleDriverTest(absltest.TestCase):
           def _submit(method_name, *args, **kwargs):
             del args, kwargs
             events.append(f"{wid}:{method_name}")
+            if method_name == "initialize":
+              return _cpu_response(wid)
             return datatypes.Response()
 
           handle.submit.side_effect = _submit
@@ -865,7 +881,7 @@ class LifecycleDriverTest(absltest.TestCase):
 
     registry = worker_registry.WorkerRegistry()
     r_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
-    r_handle.submit.return_value = datatypes.Response()
+    r_handle.submit.return_value = _cpu_response("r0")
     registry.register_handle("r0", [datatypes.Role.ROLLOUT], r_handle)
     lifecycle.LifecycleDriver(registry).bring_up(
         "default-dummy", pre_compile_fn=lambda targets: None
@@ -875,7 +891,7 @@ class LifecycleDriverTest(absltest.TestCase):
   def test_bring_up_skips_pre_compile_fn_when_verify_fn_raises(self):
     registry = worker_registry.WorkerRegistry()
     actor_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
-    actor_handle.submit.return_value = datatypes.Response()
+    actor_handle.submit.return_value = _cpu_response("actor-0")
     registry.register_handle("actor-0", [datatypes.Role.ACTOR], actor_handle)
     pre_compile_fn = mock.MagicMock()
 
@@ -892,6 +908,81 @@ class LifecycleDriverTest(absltest.TestCase):
     self.assertEqual(
         [c.args[0] for c in actor_handle.submit.call_args_list],
         ["initialize"],
+    )
+
+  def test_bring_up_captures_start_override_without_duplicating_into_resources(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    init_acc = datatypes.AcceleratorInfo(
+        accelerator_kind="cpu",
+        family="cpu",
+        num_chips=0,
+        num_devices=1,
+        devices_per_chip=1,
+        pool_id="worker:r-vllm",
+    )
+    start_acc = datatypes.AcceleratorInfo(
+        accelerator_kind="tpu",
+        family="v7x",
+        num_chips=4,
+        num_devices=8,
+        devices_per_chip=2,
+        pool_id="worker:r-vllm",
+    )
+    handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    handle.submit.side_effect = [
+        datatypes.Response(
+            metadata={datatypes.ACCELERATOR_INFO_METADATA_KEY: init_acc}
+        ),
+        datatypes.Response(),
+        datatypes.Response(
+            metadata={datatypes.ACCELERATOR_INFO_METADATA_KEY: start_acc}
+        ),
+    ]
+    registry.register_handle("r-vllm", [datatypes.Role.ROLLOUT], handle)
+
+    seen_in_verify: list[datatypes.AcceleratorInfo | None] = []
+    lifecycle.LifecycleDriver(
+        registry,
+        verify_fn=lambda infos: seen_in_verify.append(
+            infos[0].accelerator_info
+        ),
+    ).bring_up(_DUMMY_DATA)
+
+    self.assertEqual(seen_in_verify, [init_acc])
+    info = registry.info("r-vllm")
+    self.assertEqual(info.accelerator_info, start_acc)
+    self.assertNotIn(datatypes.ACCELERATOR_INFO_METADATA_KEY, info.resources)
+
+  def test_bring_up_fails_fast_when_worker_omits_accelerator_info(self):
+    registry = worker_registry.WorkerRegistry()
+    bad_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    bad_handle.submit.return_value = datatypes.Response()
+    registry.register_handle("r-missing", [datatypes.Role.ROLLOUT], bad_handle)
+
+    with self.assertRaisesRegex(RuntimeError, "without reporting"):
+      lifecycle.LifecycleDriver(registry).bring_up(_DUMMY_DATA)
+    self.assertEqual(
+        registry.status("r-missing"), worker_registry.AdmissionStatus.REGISTERED
+    )
+
+    # Late rollout worker omitting accelerator_info is unregistered and counted.
+    late_registry = worker_registry.WorkerRegistry()
+    self.addCleanup(late_registry.close)
+    driver = lifecycle.LifecycleDriver(late_registry)
+    self.addCleanup(driver.shutdown)
+    driver.enable_late_registration()
+    late_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    late_handle.submit.return_value = datatypes.Response()
+    late_registry.register_handle(
+        "r-late-missing", [datatypes.Role.ROLLOUT], late_handle
+    )
+    self.assertTrue(
+        _wait_until(
+            lambda: driver.bring_up_failures_total == 1
+            and "r-late-missing" not in late_registry
+        )
     )
 
 

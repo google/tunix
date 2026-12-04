@@ -6056,6 +6056,57 @@ class RLProgramTest(absltest.TestCase):
         logger.get_metric("ft", "evictions_total/task_session", "train"), 1.0
     )
 
+  def test_collect_and_log_step_metrics_logs_cluster_chip_metrics(self):
+    program = self._create_program()
+    self.addCleanup(program.close)
+    program.engine = mock.MagicMock(
+        spec=distributed_rl_engine.DistributedRLEngine
+    )
+    program.engine.fault_tolerance_metrics.return_value = {}
+    program.engine.cluster_chip_metrics.return_value = {
+        "cluster/chips/active_total": 16.0,
+        "cluster/chips/step_avg_total": 12.5,
+        "cluster/chips/active/rollout": 8.0,
+        "cluster/chips/step_avg/rollout": 4.5,
+        "cluster/chips/pending_weight_sync/rollout": 4.0,
+    }
+    start_snap = ({"all": 0.0}, 10.0)
+
+    program._collect_and_log_step_metrics(
+        all_step_items=[],
+        num_rollouts=0,
+        num_microbatches=0,
+        padding_stats=[],
+        packing_time_sec=0.0,
+        step_time_sec=1.0,
+        consumed_policy_version=0,
+        log_step=0,
+        step_chip_start=start_snap,
+    )
+
+    program.engine.cluster_chip_metrics.assert_called_once_with(
+        start_snapshot=start_snap
+    )
+    logger = program.metrics_logger
+    self.assertEqual(
+        logger.get_metric("cluster", "chips/active_total", "train"), 16.0
+    )
+    self.assertEqual(
+        logger.get_metric("cluster", "chips/step_avg_total", "train"), 12.5
+    )
+    self.assertEqual(
+        logger.get_metric("cluster", "chips/active/rollout", "train"), 8.0
+    )
+    self.assertEqual(
+        logger.get_metric("cluster", "chips/step_avg/rollout", "train"), 4.5
+    )
+    self.assertEqual(
+        logger.get_metric(
+            "cluster", "chips/pending_weight_sync/rollout", "train"
+        ),
+        4.0,
+    )
+
   def test_run_logs_rollout_health_and_slowest_rollouts(self):
     async def _run():
       conversation = [

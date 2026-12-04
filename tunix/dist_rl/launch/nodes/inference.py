@@ -103,6 +103,8 @@ def main(
           ]
       ),
       execution_context=mesh,
+      pool_id=node_utils.accelerator_pool_id(hp, worker_id),
+      expected_accelerator=hp.cluster_targets.inference.accelerator.value,
   )
 
   # On SIGTERM/SIGINT, stop the gRPC server first so in-flight scoring RPCs

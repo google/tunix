@@ -1529,6 +1529,55 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     )
     return metrics
 
+  def chip_seconds_snapshot(self) -> tuple[dict[str, float], float]:
+    """Returns flushed `(cumulative_active_chip_seconds_by_role, monotonic_ts)`."""
+    return self._registry.chip_seconds_snapshot()
+
+  def cluster_chip_metrics(
+      self,
+      *,
+      start_snapshot: tuple[Mapping[str, float], float] | None = None,
+  ) -> dict[str, float]:
+    """Returns live and step-averaged cluster chip metrics (`cluster/chips/*`)."""
+    counts, end_chip_secs, end_ts = self._registry.chip_telemetry_snapshot()
+    active_label = worker_registry.AdmissionStatus.ACTIVE.value
+    pending_label = worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC.value
+    metrics: dict[str, float] = {
+        "cluster/chips/active_total": float(counts[("all", active_label)]),
+        "cluster/chips/pending_weight_sync/rollout": float(
+            counts.get(("rollout", pending_label), 0)
+        ),
+    }
+    observed_roles = sorted(
+        role
+        for role, status in counts
+        if role != "all" and status == active_label
+    )
+    for role in observed_roles:
+      metrics[f"cluster/chips/active/{role}"] = float(
+          counts[(role, active_label)]
+      )
+    if start_snapshot is not None:
+      start_secs, start_ts = start_snapshot
+      dt = end_ts - start_ts
+      if dt > 0.0:
+        metrics["cluster/chips/step_avg_total"] = (
+            end_chip_secs["all"] - start_secs.get("all", 0.0)
+        ) / dt
+        for role in observed_roles:
+          metrics[f"cluster/chips/step_avg/{role}"] = (
+              end_chip_secs[role] - start_secs.get(role, 0.0)
+          ) / dt
+      else:
+        metrics["cluster/chips/step_avg_total"] = metrics[
+            "cluster/chips/active_total"
+        ]
+        for role in observed_roles:
+          metrics[f"cluster/chips/step_avg/{role}"] = metrics[
+              f"cluster/chips/active/{role}"
+          ]
+    return metrics
+
   async def save_checkpoint(
       self,
       role: datatypes.Role = datatypes.Role.ACTOR,
