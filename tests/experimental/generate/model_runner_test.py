@@ -19,6 +19,7 @@ import re
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -128,16 +129,192 @@ class SamplingMetadataTest(absltest.TestCase):
       self.assertIs(metadata.unconstrained, expected)
 
 
+class TopLogprobsTest(parameterized.TestCase):
+
+  def _sample(self, logits, metadata, num_top_logprobs, max_top_k=8):
+    tokens, logp, top_token_ids, top_logprobs = model_runner_lib.sample(
+        logits,
+        jax.random.PRNGKey(0),
+        metadata,
+        max_top_k=max_top_k,
+        return_logprobs=True,
+        num_top_logprobs=num_top_logprobs,
+    )
+    assert logp is not None
+    assert top_token_ids is not None and top_logprobs is not None
+    return tokens, logp, top_token_ids, top_logprobs
+
+  @parameterized.named_parameters(
+      ('top_k_path', 8, dict(top_k=4)),
+      ('unconstrained', -1, dict()),
+  )
+  def test_returns_the_most_likely_tokens(self, max_top_k, row_kwargs):
+    logits = jnp.array(
+        [[0.0, 3.0, 1.0, 2.0], [4.0, 0.0, 1.0, -1.0]], dtype=jnp.float32
+    )
+    metadata = _metadata(
+        _params(temperature=0.5, **row_kwargs),
+        _params(temperature=0.0, **row_kwargs),
+        max_top_k=max_top_k,
+    )
+
+    tokens, _, top_token_ids, top_logprobs = self._sample(
+        logits, metadata, 3, max_top_k=max_top_k
+    )
+
+    self.assertEqual(top_token_ids.shape, (2, 3))
+    self.assertEqual(top_token_ids.dtype, jnp.int32)
+    np.testing.assert_array_equal(top_token_ids, [[1, 3, 2], [0, 2, 1]])
+    # Greedy row 1 samples its most likely token.
+    self.assertEqual(int(tokens[1]), 0)
+    # Row 0 is scaled by its temperature; greedy row 1 is not scaled.
+    expected = np.stack([
+        jax.nn.log_softmax(logits[0] / 0.5)[top_token_ids[0]],
+        jax.nn.log_softmax(logits[1])[top_token_ids[1]],
+    ])
+    np.testing.assert_allclose(top_logprobs, expected, rtol=1e-6, atol=1e-6)
+
+  def test_ignores_top_k_and_top_p(self):
+    probs = jnp.array([0.5, 0.3, 0.2], dtype=jnp.float32)
+    metadata = _metadata(_params(top_k=1, top_p=0.1))
+
+    _, logp, top_token_ids, top_logprobs = self._sample(
+        jnp.log(probs)[None], metadata, 3
+    )
+
+    np.testing.assert_allclose(logp, np.log([0.5]), rtol=1e-6)
+    np.testing.assert_array_equal(top_token_ids[0], [0, 1, 2])
+    np.testing.assert_allclose(
+        top_logprobs, jnp.log(probs)[top_token_ids], rtol=1e-6
+    )
+
+  @parameterized.named_parameters(
+      ('top_k_path', 8, dict(top_k=4)),
+      ('unconstrained', -1, dict()),
+  )
+  def test_top_logprobs_span_blocks(self, max_top_k, row_kwargs):
+    # Wider than one `_top_k` block, so it takes the two-stage path.
+    vocab_size = 20000
+    logits = jax.random.normal(
+        jax.random.PRNGKey(1), (2, vocab_size), dtype=jnp.float32
+    )
+    metadata = _metadata(
+        _params(temperature=0.7, **row_kwargs),
+        _params(temperature=0.0, **row_kwargs),
+        max_top_k=max_top_k,
+    )
+
+    tokens, _, top_token_ids, top_logprobs = self._sample(
+        logits, metadata, 10, max_top_k
+    )
+
+    if 'top_k' in row_kwargs:
+      # Sampling still only draws from the `top_k` most likely tokens.
+      _, candidates = jax.lax.top_k(logits[0], row_kwargs['top_k'])
+      self.assertIn(int(tokens[0]), np.asarray(candidates).tolist())
+    self.assertEqual(int(tokens[1]), int(jnp.argmax(logits[1])))
+    _, expected_ids = jax.lax.top_k(logits, 10)
+    np.testing.assert_array_equal(top_token_ids, expected_ids)
+    expected = np.stack([
+        jax.nn.log_softmax(logits[0] / 0.7)[top_token_ids[0]],
+        jax.nn.log_softmax(logits[1])[top_token_ids[1]],
+    ])
+    np.testing.assert_allclose(top_logprobs, expected, rtol=1e-5, atol=1e-5)
+
+  @parameterized.named_parameters(
+      ('top_k_path', 8, dict(top_k=4)),
+      ('block_sampler', -1, dict()),
+  )
+  def test_vocab_size_top_logprobs_return_every_token(
+      self, max_top_k, row_kwargs
+  ):
+    # 300 tokens pad out to two blocks.
+    vocab_size = 300
+    logits = jax.random.normal(
+        jax.random.PRNGKey(2), (2, vocab_size), dtype=jnp.float32
+    )
+    metadata = _metadata(
+        _params(temperature=0.7, **row_kwargs),
+        _params(temperature=0.0, **row_kwargs),
+        max_top_k=max_top_k,
+    )
+
+    tokens, logp, top_token_ids, top_logprobs = self._sample(
+        logits, metadata, vocab_size, max_top_k
+    )
+
+    _, expected_ids = jax.lax.top_k(logits, vocab_size)
+    np.testing.assert_array_equal(top_token_ids, expected_ids)
+    expected = np.stack([
+        jax.nn.log_softmax(logits[0] / 0.7),
+        jax.nn.log_softmax(logits[1]),
+    ])
+    np.testing.assert_allclose(
+        top_logprobs,
+        np.take_along_axis(expected, np.asarray(top_token_ids), axis=-1),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        logp,
+        np.take_along_axis(expected, np.asarray(tokens)[:, None], axis=-1)[
+            :, 0
+        ],
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+  @parameterized.named_parameters(
+      ('top_k_path', 8),
+      ('unconstrained', -1),
+  )
+  def test_no_top_logprobs_by_default(self, max_top_k):
+    _, logp, top_token_ids, top_logprobs = model_runner_lib.sample(
+        jnp.zeros((1, 4), dtype=jnp.float32),
+        jax.random.PRNGKey(0),
+        _metadata(_params(), max_top_k=max_top_k),
+        max_top_k=max_top_k,
+        return_logprobs=True,
+    )
+
+    self.assertIsNotNone(logp)
+    self.assertIsNone(top_token_ids)
+    self.assertIsNone(top_logprobs)
+
+  @parameterized.parameters(-1, 5)
+  def test_num_top_logprobs_outside_the_vocab_raises(self, num_top_logprobs):
+    with self.assertRaisesRegex(ValueError, 'between 0 and 4'):
+      model_runner_lib.sample(
+          jnp.zeros((1, 4), dtype=jnp.float32),
+          jax.random.PRNGKey(0),
+          _metadata(_params()),
+          max_top_k=8,
+          return_logprobs=True,
+          num_top_logprobs=num_top_logprobs,
+      )
+
+  def test_top_logprobs_require_return_logprobs(self):
+    with self.assertRaisesRegex(ValueError, 'return_logprobs'):
+      model_runner_lib.sample(
+          jnp.zeros((1, 4), dtype=jnp.float32),
+          jax.random.PRNGKey(0),
+          _metadata(_params()),
+          max_top_k=8,
+          num_top_logprobs=2,
+      )
+
+
 class SampleTest(absltest.TestCase):
 
   def _sample(self, logits, metadata, max_top_k=8, seed=0):
-    return model_runner_lib.sample(
+    tokens, logp, _, _ = model_runner_lib.sample(
         logits,
         jax.random.PRNGKey(seed),
         metadata,
         max_top_k=max_top_k,
         return_logprobs=True,
     )
+    return tokens, logp
 
   def _sampled_set(self, tokens) -> set[int]:
     return set(np.asarray(tokens).tolist())
@@ -264,7 +441,7 @@ class SampleTest(absltest.TestCase):
   def test_rows_sample_independently_under_one_key(self):
     logits = _logits([0.0, 0.0, 0.0, 0.0], num_rows=64)
 
-    tokens, _ = model_runner_lib.sample(
+    tokens, _, _, _ = model_runner_lib.sample(
         logits, jax.random.PRNGKey(3), _metadata(*[_params()] * 64), max_top_k=8
     )
 
@@ -280,7 +457,7 @@ class SampleTest(absltest.TestCase):
     np.testing.assert_array_equal(first, second)
 
   def test_without_logprobs_returns_none(self):
-    _, logp = model_runner_lib.sample(
+    _, logp, top_token_ids, top_logprobs = model_runner_lib.sample(
         _logits([0.0, 1.0]),
         jax.random.PRNGKey(0),
         _metadata(_params()),
@@ -288,19 +465,23 @@ class SampleTest(absltest.TestCase):
     )
 
     self.assertIsNone(logp)
+    self.assertIsNone(top_token_ids)
+    self.assertIsNone(top_logprobs)
 
   def test_unconstrained_skips_top_k_and_handles_all_neg_inf(self):
     metadata = _metadata(_params(temperature=0.0), _params(), max_top_k=-1)
     for vocab_size in (16, 4096):
       logits = jnp.full((2, vocab_size), -jnp.inf, dtype=jnp.bfloat16)
       with mock.patch.object(jax.lax, 'top_k') as mock_top_k:
-        tokens, logp = model_runner_lib.sample(
+        tokens, logp, top_token_ids, top_logprobs = model_runner_lib.sample(
             logits, jax.random.PRNGKey(0), metadata, max_top_k=-1
         )
         mock_top_k.assert_not_called()
       self.assertEqual(tokens.dtype, jnp.int32)
       np.testing.assert_array_equal(tokens, [0, 0])
       self.assertIsNone(logp)
+      self.assertIsNone(top_token_ids)
+      self.assertIsNone(top_logprobs)
       _, neg_inf_logp = self._sample(logits, metadata, max_top_k=-1)
       assert neg_inf_logp is not None
       self.assertTrue(bool(jnp.all(jnp.isnan(neg_inf_logp))))
@@ -371,7 +552,7 @@ class SampleTest(absltest.TestCase):
         model_runner_lib.sample,
         static_argnames=['max_top_k', 'return_logprobs'],
     )
-    tokens, _ = jit_sample(
+    tokens, _, _, _ = jit_sample(
         jnp.broadcast_to(row_logits, (num_rows, 4096)),
         jax.random.PRNGKey(0),
         metadata,
@@ -392,7 +573,7 @@ class SampleTest(absltest.TestCase):
     num_rows = 8192
     metadata = _metadata(*[_params()] * num_rows, max_top_k=-1)
 
-    tokens, logp = model_runner_lib.sample(
+    tokens, logp, _, _ = model_runner_lib.sample(
         jnp.broadcast_to(row_logits, (num_rows, 300)),
         jax.random.PRNGKey(0),
         metadata,
@@ -844,6 +1025,8 @@ def _fake_step_fn(params, cache, tokens, metadata, sampling_metadata, rng):
       sampled_tokens=jnp.ones((num_rows,), dtype=jnp.int32),
       logits=None,
       logprobs=None,
+      top_token_ids=None,
+      top_logprobs=None,
   )
   return output, cache, rng
 
@@ -1044,6 +1227,77 @@ class MultiStepExecuteTest(absltest.TestCase):
     )[11]
     np.testing.assert_allclose(logp[2, 1], expected, rtol=1e-6)
 
+  def test_returns_the_most_likely_tokens_for_every_step(self):
+    runner = _runner(
+        _NextTokenTransformer(),
+        num_scheduler_steps=3,
+        return_logprobs=True,
+        num_top_logprobs=2,
+    )
+
+    output, _ = self._execute(runner)
+    tokens = output.sampled_tokens
+    top_token_ids = output.top_token_ids
+    top_logprobs = output.top_logprobs
+    assert top_token_ids is not None and top_logprobs is not None
+
+    self.assertEqual(top_token_ids.shape, (4, 3, 2))
+    self.assertEqual(top_logprobs.shape, (4, 3, 2))
+    # The full prefill's second step decoded 10, so it favours 11, then 12.
+    self.assertEqual(int(tokens[2, 1]), 11)
+    np.testing.assert_array_equal(top_token_ids[2, 1], [11, 12])
+    expected = jax.nn.log_softmax(
+        10.0 * jax.nn.one_hot(11, _VOCAB_SIZE)
+        + 5.0 * jax.nn.one_hot(12, _VOCAB_SIZE)
+    )[top_token_ids[2, 1]]
+    np.testing.assert_allclose(
+        top_logprobs[2, 1], expected, rtol=1e-6, atol=1e-6
+    )
+
+  def test_returns_no_top_logprobs_without_num_top_logprobs(self):
+    runner = _runner(
+        _NextTokenTransformer(), num_scheduler_steps=3, return_logprobs=True
+    )
+
+    output, _ = self._execute(runner)
+    logp = output.logprobs
+    top_token_ids = output.top_token_ids
+    top_logprobs = output.top_logprobs
+
+    self.assertIsNotNone(logp)
+    self.assertIsNone(top_token_ids)
+    self.assertIsNone(top_logprobs)
+
+  def test_vocab_size_num_top_logprobs_returns_every_token(self):
+    # Without `top_k`, the greedy rows take the block sampler.
+    runner = _runner(
+        _NextTokenTransformer(),
+        num_scheduler_steps=3,
+        return_logprobs=True,
+        num_top_logprobs=_VOCAB_SIZE,
+        max_top_k=-1,
+    )
+
+    output, _ = self._execute(runner)
+    top_token_ids, top_logprobs = output.top_token_ids, output.top_logprobs
+    assert top_token_ids is not None and top_logprobs is not None
+
+    self.assertEqual(top_token_ids.shape, (4, 3, _VOCAB_SIZE))
+    self.assertEqual(top_logprobs.shape, (4, 3, _VOCAB_SIZE))
+    # The full prefill's second step decoded 10, so it favours 11, then 12. The
+    # other tokens tie, so only their set is checked.
+    np.testing.assert_array_equal(top_token_ids[2, 1, :2], [11, 12])
+    np.testing.assert_array_equal(
+        np.sort(top_token_ids[2, 1]), np.arange(_VOCAB_SIZE)
+    )
+    expected = jax.nn.log_softmax(
+        10.0 * jax.nn.one_hot(11, _VOCAB_SIZE)
+        + 5.0 * jax.nn.one_hot(12, _VOCAB_SIZE)
+    )[top_token_ids[2, 1]]
+    np.testing.assert_allclose(
+        top_logprobs[2, 1], expected, rtol=1e-6, atol=1e-6
+    )
+
   def test_the_metadata_advances_between_steps(self):
     runner = _runner(_NextTokenTransformer(), num_scheduler_steps=3)
     mock_step = mock.Mock(wraps=_fake_step_fn)
@@ -1157,7 +1411,7 @@ class MultiStepExecuteTest(absltest.TestCase):
     np.testing.assert_array_equal(tokens[:, 1:], 0)
 
 
-class TwoStageTopKTest(absltest.TestCase):
+class TwoStageTopKTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -1297,7 +1551,7 @@ class TwoStageTopKTest(absltest.TestCase):
         top_p=jnp.array([1.0, 0.9, 0.95, 1.0], dtype=jnp.float32),
         top_k=jnp.array([1, 8, 12, 4], dtype=jnp.int32),
     )
-    ref_toks, ref_logp = jax.jit(
+    ref_toks, ref_logp, _, _ = jax.jit(
         lambda x: model_runner_lib.sample(
             x, key, meta, max_top_k=12, return_logprobs=True, tp_size=1
         )
@@ -1308,7 +1562,7 @@ class TwoStageTopKTest(absltest.TestCase):
             mesh, jax.sharding.PartitionSpec(None, 'tp')
         ),
     )
-    got_toks, got_logp = jax.jit(
+    got_toks, got_logp, _, _ = jax.jit(
         lambda x: model_runner_lib.sample(
             x, key, meta, max_top_k=12, return_logprobs=True, tp_size=4
         )
@@ -1347,14 +1601,16 @@ class TwoStageTopKTest(absltest.TestCase):
           tp_size=tp_size,
       )
 
-    ref_toks, _ = jax.jit(lambda x: _sample(x, 1))(logits)
+    ref_toks, _, _, _ = jax.jit(lambda x: _sample(x, 1))(logits)
     sharded_logits = jax.device_put(
         logits,
         jax.sharding.NamedSharding(
             mesh, jax.sharding.PartitionSpec(None, 'tp')
         ),
     )
-    got_toks, got_logp = jax.jit(lambda x: _sample(x, 4))(sharded_logits)
+    got_toks, got_logp, _, _ = jax.jit(lambda x: _sample(x, 4))(
+        sharded_logits
+    )
 
     # The block counts differ, so only the greedy row samples the same token.
     self.assertEqual(int(got_toks[0]), int(ref_toks[0]))
@@ -1366,6 +1622,62 @@ class TwoStageTopKTest(absltest.TestCase):
     np.testing.assert_allclose(
         got_logp,
         jnp.take_along_axis(expected, got_toks[:, None], axis=-1)[:, 0],
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+  @parameterized.named_parameters(
+      ('top_k_path', 8, 4, False),
+      ('block_sampler', -1, 0, True),
+  )
+  def test_top_logprobs_with_tp_match_reference(
+      self, max_top_k, top_k, unconstrained
+  ):
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:4]).reshape(1, 4), ('fsdp', 'tp')
+    )
+    rng = np.random.default_rng(7)
+    logits = jnp.asarray(rng.normal(size=(4, 600)).astype(np.float32))
+    sharded_logits = jax.device_put(
+        logits,
+        jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec(None, 'tp')
+        ),
+    )
+    temperature = np.array([0.0, 0.7, 1.0, 0.5], dtype=np.float32)
+    scale = np.where(temperature > 0.0, temperature, 1.0)
+    expected_logprobs = jax.nn.log_softmax(logits / scale[:, None], axis=-1)
+    _, expected_ids = jax.lax.top_k(logits, 10)
+    meta = model_runner_lib.SamplingMetadata(
+        temperature=jnp.asarray(temperature),
+        top_p=jnp.ones((4,), dtype=jnp.float32),
+        top_k=jnp.full((4,), top_k, dtype=jnp.int32),
+        unconstrained=unconstrained,
+    )
+
+    def _sample(x):
+      return model_runner_lib.sample(
+          x,
+          jax.random.PRNGKey(123),
+          meta,
+          max_top_k=max_top_k,
+          return_logprobs=True,
+          num_top_logprobs=10,
+          tp_size=4,
+      )
+
+    with mock.patch.object(
+        model_runner_lib, '_top_k', wraps=model_runner_lib._top_k
+    ) as mock_top_k:
+      _, _, top_token_ids, top_logprobs = jax.jit(_sample)(sharded_logits)
+    assert top_token_ids is not None and top_logprobs is not None
+
+    mock_top_k.assert_called_once()
+    self.assertEqual(mock_top_k.call_args.args[1:], (10, 4))
+    np.testing.assert_array_equal(top_token_ids, expected_ids)
+    np.testing.assert_allclose(
+        top_logprobs,
+        jnp.take_along_axis(expected_logprobs, top_token_ids, axis=-1),
         rtol=1e-5,
         atol=1e-5,
     )

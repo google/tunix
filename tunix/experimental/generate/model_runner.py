@@ -151,8 +151,9 @@ def _sample_hierarchical_256(
     is_greedy: jax.Array,
     temp: jax.Array,
     return_logprobs: bool = False,
+    num_top_logprobs: int = 0,
     tp_size: int = 1,
-) -> tuple[jax.Array, jax.Array | None]:
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]:
   """Samples tokens in two 256-wide stages without full-vocab fp32 buffers."""
   num_rows, vocab_size = logits.shape
 
@@ -162,13 +163,14 @@ def _sample_hierarchical_256(
   pad_width = num_blocks * _HIERARCHICAL_BLOCK_SIZE - vocab_size
   inv_temp = 1.0 / temp
 
+  padded_logits = logits
   if pad_width:
-    logits = jnp.pad(
+    padded_logits = jnp.pad(
         logits,
         ((0, 0), (0, pad_width)),
         constant_values=-jnp.inf,
     )
-  blocks = logits.reshape(num_rows, num_blocks, _HIERARCHICAL_BLOCK_SIZE)
+  blocks = padded_logits.reshape(num_rows, num_blocks, _HIERARCHICAL_BLOCK_SIZE)
   block_max = jnp.max(blocks, axis=-1).astype(jnp.float32)
   row_max = _finite_or_zero(jnp.max(block_max, axis=-1))
 
@@ -197,11 +199,20 @@ def _sample_hierarchical_256(
   )
 
   if not return_logprobs:
-    return next_tokens, None
+    return next_tokens, None, None, None
 
+  row_lse = jax.nn.logsumexp(block_lse, axis=-1)
   chosen_logit = chosen_scaled[jnp.arange(num_rows), within_idx]
-  logprobs = chosen_logit - jax.nn.logsumexp(block_lse, axis=-1)
-  return next_tokens, logprobs
+  logprobs = chosen_logit - row_lse
+  if not num_top_logprobs:
+    return next_tokens, logprobs, None, None
+
+  top_logits, top_token_ids = _top_k(logits, num_top_logprobs, tp_size)
+  top_logprobs = (
+      (top_logits.astype(jnp.float32) - row_max[:, None]) * inv_temp[:, None]
+      - row_lse[:, None]
+  )
+  return next_tokens, logprobs, top_token_ids, top_logprobs
 
 
 def _top_k_num_blocks(vocab: int, k: int, tp_size: int = 1) -> int:
@@ -267,8 +278,9 @@ def sample(
     metadata: SamplingMetadata,
     max_top_k: int,
     return_logprobs: bool = False,
+    num_top_logprobs: int = 0,
     tp_size: int = 1,
-) -> tuple[jax.Array, jax.Array | None]:
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]:
   """Samples one token per row, under each row's own sampling settings.
 
   A row with zero temperature takes its most likely token. Every other row
@@ -282,7 +294,9 @@ def sample(
     metadata: Each row's sampling settings.
     max_top_k: How many candidate tokens to draw for every row. Each row's
       `top_k` must not exceed it. -1 draws every token in the vocabulary.
-    return_logprobs: Whether to return the sampled tokens' logprobs.
+    return_logprobs: Whether to return logprobs.
+    num_top_logprobs: How many of the most likely tokens to also return. Must
+      be 0 unless `return_logprobs` is set, and at most the vocabulary size.
     tp_size: Size of the `'tp'` mesh axis, used to align the vocabulary blocks
       of two-stage `top_k` and of unconstrained block sampling with
       tensor-parallel vocabulary sharding.
@@ -292,6 +306,14 @@ def sample(
     - `next_tokens`: The `[num_rows]` sampled tokens.
     - `logprobs`: The `[num_rows]` logprobs, or None if `return_logprobs` is
       False.
+    - `top_token_ids`: The `[num_rows, num_top_logprobs]` most likely tokens,
+      most likely first, or None if `num_top_logprobs` is 0.
+    - `top_logprobs`: The `[num_rows, num_top_logprobs]` logprobs of
+      `top_token_ids`, or None if `num_top_logprobs` is 0.
+
+  Raises:
+    ValueError: If `num_top_logprobs` is set without `return_logprobs`, or is
+      not between 0 and the vocabulary size.
   """
   # For most current use cases of Tunix, k does not vary across rows. If this
   # changes, this function should be updated to sample individually per row so
@@ -301,7 +323,15 @@ def sample(
   temperature = jnp.where(
       is_greedy, 1.0, jnp.clip(temp, _MIN_SAFE_TEMP, _MAX_SAFE_TEMP)
   )
+  if num_top_logprobs and not return_logprobs:
+    raise ValueError('num_top_logprobs requires return_logprobs.')
+
   vocab_size = logits.shape[-1]
+  if not 0 <= num_top_logprobs <= vocab_size:
+    raise ValueError(
+        f'num_top_logprobs must be between 0 and {vocab_size}, got'
+        f' {num_top_logprobs}.'
+    )
   if metadata.unconstrained:
     return _sample_hierarchical_256(
         logits,
@@ -309,11 +339,13 @@ def sample(
         is_greedy,
         temperature,
         return_logprobs=return_logprobs,
+        num_top_logprobs=num_top_logprobs,
         tp_size=tp_size,
     )
 
   k = vocab_size if max_top_k <= 0 else min(max_top_k, vocab_size)
-  candidate_logits, candidate_tokens = _top_k(logits, k, tp_size)
+  top_logits, top_tokens = _top_k(logits, max(k, num_top_logprobs), tp_size)
+  candidate_logits, candidate_tokens = top_logits[:, :k], top_tokens[:, :k]
   scaled_logits = candidate_logits.astype(jnp.float32) / temperature[:, None]
 
   ranks = jnp.arange(k)
@@ -339,14 +371,19 @@ def sample(
   next_tokens = jnp.where(is_greedy, candidate_tokens[:, 0], sampled_tokens)
 
   if not return_logprobs:
-    return next_tokens, None
+    return next_tokens, None, None, None
 
   # Upscale logits before computing logprobs to preserve precision.
   scaled_full_logits = logits.astype(jnp.float32) / temperature[:, None]
 
   logp = jax.nn.log_softmax(scaled_full_logits, axis=-1)
-  logp_sampled = jnp.take_along_axis(logp, next_tokens[:, None], axis=-1)
-  return next_tokens, logp_sampled[:, 0]
+  logp_sampled = logp[jnp.arange(logp.shape[0]), next_tokens]
+  if not num_top_logprobs:
+    return next_tokens, logp_sampled, None, None
+
+  top_token_ids = top_tokens[:, :num_top_logprobs]
+  top_logprobs = jnp.take_along_axis(logp, top_token_ids, axis=-1)
+  return next_tokens, logp_sampled, top_token_ids, top_logprobs
 
 
 Cache = dict[str, jax.Array]
@@ -368,6 +405,12 @@ class ModelRunnerOutput:
   # `[num_rows, ...]` logprobs of `sampled_tokens`, or None unless
   # `return_logprobs`.
   logprobs: jax.Array | None
+  # `[num_rows, ..., num_top_logprobs]` most likely tokens, most likely first,
+  # or None unless `num_top_logprobs`.
+  top_token_ids: jax.Array | None
+  # `[num_rows, ..., num_top_logprobs]` logprobs of `top_token_ids`, or None
+  # unless `num_top_logprobs`.
+  top_logprobs: jax.Array | None
 
 
 @functools.partial(jax.jit, static_argnames=['num_steps'])
@@ -661,8 +704,8 @@ class ModelRunner:
 
     Returns:
       A tuple of
-      - output: The step's sampled tokens, with their logits and logprobs, as
-        `[num_rows, ...]` arrays.
+      - output: The step's sampled tokens, with their logits, logprobs and
+        most likely tokens, as `[num_rows, ...]` arrays.
       - updated_cache: The updated KV cache pages.
       - rng: The updated PRNG key for subsequent steps.
     """
@@ -703,12 +746,13 @@ class ModelRunner:
     )
 
     rng, step_rng = jax.random.split(rng)
-    next_tokens, logp = sample(
+    next_tokens, logp, top_token_ids, top_logprobs = sample(
         logits,
         step_rng,
         sampling_metadata,
         max_top_k=config.max_top_k,
         return_logprobs=config.return_logprobs,
+        num_top_logprobs=config.num_top_logprobs,
         tp_size=tp_size,
     )
 
@@ -716,6 +760,8 @@ class ModelRunner:
         sampled_tokens=next_tokens,
         logits=logits if config.return_logits else None,
         logprobs=logp,
+        top_token_ids=top_token_ids,
+        top_logprobs=top_logprobs,
     )
     return output, updated_cache, rng
 
@@ -779,8 +825,8 @@ class ModelRunner:
 
     Returns:
       A tuple of
-      - output: Each decode step's sampled tokens, with their logits and
-        logprobs, as `[num_rows, num_steps, ...]` arrays.
+      - output: Each decode step's sampled tokens, with their logits, logprobs
+        and most likely tokens, as `[num_rows, num_steps, ...]` arrays.
       - updated cache: The updated KV cache pages.
       - rng: The updated PRNG key for subsequent steps.
     """
@@ -921,8 +967,9 @@ class ModelRunner:
 
     Returns:
       A tuple of:
-        - output: Each step's sampled tokens, with their logits and logprobs,
-          as `[num_rows, num_scheduler_steps, ...]` arrays.
+        - output: Each step's sampled tokens, with their logits, logprobs and
+          most likely tokens, as `[num_rows, num_scheduler_steps, ...]`
+          arrays.
         - updated cache: The updated KV cache pages.
 
     Raises:
