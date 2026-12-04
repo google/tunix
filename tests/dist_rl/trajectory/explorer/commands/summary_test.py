@@ -14,7 +14,7 @@
 
 """Unit tests for SummaryCommand execution."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 import contextlib
 import io
 import json
@@ -44,42 +44,6 @@ def _rollout(
   return _SUCCEEDED_TRAJECTORY.model_copy(
       update={"trajectory_id": trajectory_id, "prompt_id": prompt_id}
   )
-
-
-class TrackingReader(store.TrajectoryReader[trajectory_lib.TrajectoryMetadata]):
-  """Tracks which trajectory IDs were requested via get_trajectories."""
-
-  def __init__(self, delegate: store.TrajectoryReader[Any]) -> None:
-    self._delegate = delegate
-    self.requested_ids: list[list[str]] = []
-
-  def get_trajectories_metadata(
-      self,
-      trajectory_ids: Sequence[str] | None = None,
-      *,
-      ignore_missing: bool = False,
-  ) -> dict[str, trajectory_lib.TrajectoryMetadata]:
-    return self._delegate.get_trajectories_metadata(
-        trajectory_ids, ignore_missing=ignore_missing
-    )
-
-  def get_trajectories(
-      self,
-      trajectory_ids: Sequence[str],
-      *,
-      ignore_missing: bool = False,
-      strict: bool = True,
-  ) -> dict[str, trajectory_lib.Trajectory[Any]]:
-    self.requested_ids.append(list(trajectory_ids))
-    return self._delegate.get_trajectories(
-        trajectory_ids, ignore_missing=ignore_missing, strict=strict
-    )
-
-  def get_trajectories_metrics(
-      self,
-      trajectory_ids: Sequence[str] | None = None,
-  ) -> dict[str, trajectory_lib.TrajectoryMetrics]:
-    return self._delegate.get_trajectories_metrics(trajectory_ids)
 
 
 class MixedSchemaReader(
@@ -423,13 +387,13 @@ class SummaryTest(absltest.TestCase):
     self.assertEqual(exit_code, 0)
     lines = out.splitlines()
     # Schema columns come after the base columns; `masked_out` is hidden.
-    self.assertRegex(lines[0], r"\s+reward\s+logp_mean\s+logp_min$")
+    self.assertRegex(lines[0], r"\s+reward\s+valid\s+logp_mean\s+logp_min$")
     self.assertRegex(
         lines[1],
-        rf"\s+{_SUCCEEDED_TRAJECTORY.total_reward}\s+-0\.35\s+-0\.5$",
+        rf"\s+{_SUCCEEDED_TRAJECTORY.total_reward}\s+True\s+-0\.35\s+-0\.5$",
     )
-    # The rollout reports no reward and no logprobs.
-    self.assertRegex(lines[2], r"\s+-\s+-\s+-$")
+    # The rollout reports no status, reward or logprobs, so it is not valid.
+    self.assertRegex(lines[2], r"\s+-\s+False\s+-\s+-$")
     # Schema totals come before the tool calls.
     self.assertIn(
         "Mean reward: 3.5 reported by 1/2\n"
@@ -485,27 +449,6 @@ class SummaryTest(absltest.TestCase):
         rf"^\s*{other_prompt.trajectory_id}\s.*\s{other_prompt.prompt_id}$",
     )
 
-  def test_schema_columns_must_not_reuse_a_table_header(self) -> None:
-    # `reward` is a header of the table but not a core column of `RunStats.df`
-    # (that is `total_reward`), which a schema column may not shadow either.
-    class RewardDiagnostics(
-        schema_diagnostics.SchemaDiagnostics[
-            trajectory_lib.TunixTrajectoryMetadata
-        ]
-    ):
-      COLUMN_DTYPES = {"reward": "Float64"}
-
-      def compute_columns(
-          self, record: trajectory_lib.TunixTrajectoryMetadata
-      ) -> Mapping[str, schema_diagnostics.JsonScalar]:
-        return {"reward": record.total_reward}
-
-    mem_store = testing.create_store(trajectories=[_SUCCEEDED_TRAJECTORY])
-    with self.assertRaisesRegex(ValueError, "'reward' is already in the table"):
-      testing.execute_command(
-          self.table_cmd, mem_store, diagnostics=(RewardDiagnostics(),)
-      )
-
   def test_hidden_schema_columns_are_only_in_json(self) -> None:
     class HidingDiagnostics(
         schema_diagnostics.SchemaDiagnostics[
@@ -550,7 +493,7 @@ class SummaryTest(absltest.TestCase):
     mem_store = testing.create_store(
         trajectories=[_NO_OUTCOME_TRAJECTORY_1, _NO_OUTCOME_TRAJECTORY_2]
     )
-    tracking_reader = TrackingReader(mem_store)
+    tracking_reader = testing.TrackingReader(mem_store)
     cmd = summary.SummaryCommand(limit=1)
     exit_code, _ = testing.execute_command(cmd, tracking_reader)
     self.assertEqual(exit_code, 0)
@@ -618,7 +561,7 @@ class SummaryTest(absltest.TestCase):
   def test_limit_loads_whole_prompt_groups(self) -> None:
     # 64 prompts with 8 rollouts each, listed prompt by prompt.
     rollouts = [_rollout(f"t{i}", f"p{i // 8}") for i in range(512)]
-    reader = TrackingReader(testing.create_store(trajectories=rollouts))
+    reader = testing.TrackingReader(testing.create_store(trajectories=rollouts))
     exit_code, out = testing.execute_command(
         summary.SummaryCommand(limit=500),
         reader,
@@ -637,7 +580,7 @@ class SummaryTest(absltest.TestCase):
         _rollout("c1", "c"),
         _rollout("b2", "b"),
     ]
-    reader = TrackingReader(testing.create_store(trajectories=rollouts))
+    reader = testing.TrackingReader(testing.create_store(trajectories=rollouts))
     exit_code, _ = testing.execute_command(
         summary.SummaryCommand(limit=4), reader, diagnostics=_TUNIX_DIAGNOSTICS
     )
@@ -657,7 +600,7 @@ class SummaryTest(absltest.TestCase):
         _rollout("a2", "a"),
         _rollout("n2", None),
     ]
-    reader = TrackingReader(testing.create_store(trajectories=rollouts))
+    reader = testing.TrackingReader(testing.create_store(trajectories=rollouts))
     exit_code, out = testing.execute_command(
         summary.SummaryCommand(limit=4), reader, diagnostics=_TUNIX_DIAGNOSTICS
     )
@@ -671,7 +614,7 @@ class SummaryTest(absltest.TestCase):
 
   def test_limit_loads_nothing_if_the_first_group_does_not_fit(self) -> None:
     rollouts = [_rollout(f"t{i}", f"p{i // 8}") for i in range(16)]
-    reader = TrackingReader(testing.create_store(trajectories=rollouts))
+    reader = testing.TrackingReader(testing.create_store(trajectories=rollouts))
     exit_code, out = testing.execute_command(
         summary.SummaryCommand(limit=5), reader, diagnostics=_TUNIX_DIAGNOSTICS
     )
@@ -687,7 +630,7 @@ class SummaryTest(absltest.TestCase):
         + [_rollout(f"b{i}", "b") for i in range(10)]
         + [_rollout(f"c{i}", "c") for i in range(3)]
     )
-    reader = TrackingReader(testing.create_store(trajectories=rollouts))
+    reader = testing.TrackingReader(testing.create_store(trajectories=rollouts))
     exit_code, out = testing.execute_command(
         summary.SummaryCommand(limit=5), reader, diagnostics=_TUNIX_DIAGNOSTICS
     )

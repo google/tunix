@@ -171,6 +171,18 @@ class DefinitionTest(parameterized.TestCase):
         COLUMN_DTYPES = {"verdict": "string"}
         HIDDEN_COLUMNS = frozenset({"verdict", "latency_ms"})
 
+  def test_metadata_columns_are_empty_by_default(self) -> None:
+    self.assertEmpty(_EvalDiagnostics.METADATA_COLUMNS)
+
+  def test_metadata_columns_must_be_columns(self) -> None:
+    with self.assertRaisesRegex(
+        TypeError, r"METADATA_COLUMNS \['latency_ms'\]"
+    ):
+
+      class Diagnostics(schema_diagnostics.SchemaDiagnostics[_EvalMetadata]):  # pylint: disable=unused-variable
+        COLUMN_DTYPES = {"verdict": "string"}
+        METADATA_COLUMNS = frozenset({"verdict", "latency_ms"})
+
   def test_extract_cannot_be_overridden(self) -> None:
     with self.assertRaisesRegex(TypeError, "override compute_columns"):
 
