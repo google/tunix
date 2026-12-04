@@ -16,13 +16,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 import contextlib
 import dataclasses
+import inspect
 import math
 import os
 import tempfile
-from typing import Any
+from typing import Any, Final, TYPE_CHECKING
 
 from etils import epath
 import numpy as np
@@ -31,6 +32,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import checkpoint as dcp
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import _random as dtensor_random
 from torch.distributed.tensor import distribute_tensor
 from torch.distributed.tensor import DTensor
 from torchtitan.components.optimizer.utils import get_flat_optim_state_dict
@@ -46,6 +48,22 @@ from tunix.experimental.torchtitan import model_registry
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
 
+if TYPE_CHECKING:
+  import jax  # pylint: disable=g-import-not-at-top
+
+
+_DEFAULT_DTENSOR_RNG_SEED: Final[int] = 42
+_HF_EXPORT_SYNC_CHUNK_SIZE: Final[int] = 8
+_TPU_DEVICE_KIND_BY_NAME: Final[Mapping[str, tuple[str, int]]] = {
+    "TPU v5e": ("TPU v5 lite", 1),
+    "TPU v5p": ("TPU v5", 2),
+    "TPU v6e": ("TPU v6 lite", 1),
+    "TPU v7": ("TPU7x", 1),
+    "TPU v8i": ("TPU8i", 1),
+    "TPU v8t": ("TPU8t", 1),
+}
+
+
 def round_up_to_bucket(length: int, bucket_size: int) -> int:
   """Rounds `length` up to the nearest multiple of `bucket_size`."""
   if bucket_size <= 0:
@@ -55,17 +73,39 @@ def round_up_to_bucket(length: int, bucket_size: int) -> int:
 
 def reject_unsupported_payload(
     payload: datatypes.RLTrainerPayload,
-    algo_config: algorithm_config.AlgorithmConfig | None = None,
 ) -> None:
-  """Rejects packed, routed-expert, sampler-IS, top-k, or fused payloads."""
+  """Rejects packed, routed-expert, top-k, or malformed payloads."""
   if payload.segment_ids is not None or payload.segment_positions is not None:
     raise ValueError(
         "TorchTitanEngine does not support packed payloads (segment_ids and"
         " segment_positions must be None)."
     )
-  if payload.sampler_is_weights is not None:
+  if (
+      payload.old_per_token_logps is not None
+      and payload.old_per_token_logps.shape != payload.completion_mask.shape
+  ):
     raise ValueError(
-        "TorchTitanEngine does not yet support non-None sampler_is_weights."
+        "RLTrainerPayload.old_per_token_logps shape"
+        f" {payload.old_per_token_logps.shape} must match completion_mask"
+        f" shape {payload.completion_mask.shape}."
+    )
+  if (
+      payload.ref_per_token_logps is not None
+      and payload.ref_per_token_logps.shape != payload.completion_mask.shape
+  ):
+    raise ValueError(
+        "RLTrainerPayload.ref_per_token_logps shape"
+        f" {payload.ref_per_token_logps.shape} must match completion_mask"
+        f" shape {payload.completion_mask.shape}."
+    )
+  if (
+      payload.sampler_is_weights is not None
+      and payload.sampler_is_weights.shape != payload.completion_mask.shape
+  ):
+    raise ValueError(
+        "RLTrainerPayload.sampler_is_weights shape"
+        f" {payload.sampler_is_weights.shape} must match completion_mask shape"
+        f" {payload.completion_mask.shape}."
     )
   if payload.routed_experts is not None:
     raise ValueError(
@@ -78,17 +118,6 @@ def reject_unsupported_payload(
     raise ValueError(
         "TorchTitanEngine does not yet support Score Centering payloads"
         " (old_topk_token_ids and old_topk_logps must be None)."
-    )
-  if (
-      algo_config is not None
-      and algo_config.use_rollout_logps
-      and payload.old_per_token_logps is not None
-      and not payload.sampler_agreement_applied
-  ):
-    raise ValueError(
-        "TorchTitanEngine does not yet support fused in-loss sampler-trainer"
-        " agreement (received old_per_token_logps with use_rollout_logps=True"
-        " and sampler_agreement_applied=False)."
     )
 
 
@@ -127,23 +156,42 @@ def _validate_custom_torch_policy_loss_fn(
         "PolicyLossOutput.loss_sum must retain the autograd graph"
         " (requires_grad=True) with respect to per_token_logps."
     )
+  if out.loss_sum.ndim != 0:
+    raise ValueError(
+        "PolicyLossOutput.loss_sum must be a 0D scalar torch.Tensor, got shape"
+        f" {tuple(out.loss_sum.shape)}."
+    )
   if not isinstance(out.denominator, torch.Tensor):
     raise TypeError(
         "PolicyLossOutput.denominator must be a torch.Tensor, got"
         f" {type(out.denominator).__name__}."
     )
-  if out.token_denom is not None and not isinstance(
-      out.token_denom, torch.Tensor
-  ):
-    raise TypeError(
-        "PolicyLossOutput.token_denom must be a torch.Tensor or None, got"
-        f" {type(out.token_denom).__name__}."
+  if out.denominator.ndim != 0:
+    raise ValueError(
+        "PolicyLossOutput.denominator must be a 0D scalar torch.Tensor, got"
+        f" shape {tuple(out.denominator.shape)}."
     )
+  if out.token_denom is not None:
+    if not isinstance(out.token_denom, torch.Tensor):
+      raise TypeError(
+          "PolicyLossOutput.token_denom must be a torch.Tensor or None, got"
+          f" {type(out.token_denom).__name__}."
+      )
+    if out.token_denom.ndim != 0:
+      raise ValueError(
+          "PolicyLossOutput.token_denom must be a 0D scalar torch.Tensor, got"
+          f" shape {tuple(out.token_denom.shape)}."
+      )
   for metric_name, metric_val in out.metrics.items():
     if not isinstance(metric_val, torch.Tensor):
       raise TypeError(
           f"PolicyLossOutput.metrics[{metric_name!r}] must be a torch.Tensor,"
           f" got {type(metric_val).__name__}."
+      )
+    if metric_val.ndim != 0:
+      raise ValueError(
+          f"PolicyLossOutput.metrics[{metric_name!r}] must be a 0D scalar"
+          f" torch.Tensor, got shape {tuple(metric_val.shape)}."
       )
 
 
@@ -186,6 +234,100 @@ def _parse_torch_dtype(field_name: str, value: str) -> torch.dtype:
   )
 
 
+def compute_fused_linear_logps(
+    hidden: torch.Tensor,
+    target_ids: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    b_block_size: int = 1024,
+    h_block_size: int = 512,
+    v_block_size: int = 2048,
+    fused_ce_fn: Callable[..., torch.Tensor] | None = None,
+) -> torch.Tensor:
+  """Computes completion log-probabilities via fused linear cross-entropy.
+
+  Projects completion hidden states with `lm_head_weight` inside the Pallas
+  fused linear softmax cross-entropy kernel (`reduction="none"`) so full
+  `[B, R, V]` logits are never materialized.
+
+  Args:
+    hidden: `[B, R, H]` completion hidden states (before `lm_head`).
+    target_ids: `[B, R]` target token IDs.
+    lm_head_weight: `[V, H]` output projection weight matrix.
+    temperature: Positive finite softmax scaling temperature.
+    b_block_size: Token tile size for the Pallas kernel.
+    h_block_size: Hidden dimension tile size for the Pallas kernel.
+    v_block_size: Vocabulary tile size for the Pallas kernel.
+    fused_ce_fn: Optional override callable matching
+      `linear_softmax_cross_entropy_loss` for unit testing.
+
+  Returns:
+    `[B, R]` float32 log-probabilities for `target_ids`.
+  """
+  if not math.isfinite(temperature) or temperature <= 0:
+    raise ValueError(
+        f"temperature must be finite and > 0, got {temperature!r}."
+    )
+  if min(b_block_size, h_block_size, v_block_size) <= 0:
+    raise ValueError(
+        "Block sizes must all be positive, got"
+        f" {(b_block_size, h_block_size, v_block_size)}."
+    )
+  if hidden.ndim != 3:
+    raise ValueError(
+        f"hidden must be a 3D [B, R, H] tensor, got shape {hidden.shape}."
+    )
+  if target_ids.shape != hidden.shape[:2]:
+    raise ValueError(
+        f"target_ids shape {target_ids.shape} must match hidden[:2] shape"
+        f" {hidden.shape[:2]}."
+    )
+  if lm_head_weight.ndim != 2 or lm_head_weight.shape[1] != hidden.shape[2]:
+    raise ValueError(
+        f"lm_head_weight must be [V, {hidden.shape[2]}], got shape"
+        f" {lm_head_weight.shape}."
+    )
+
+  batch_size, comp_width, hidden_dim = hidden.shape
+  num_tokens = batch_size * comp_width
+  if num_tokens == 0:
+    return (
+        hidden.sum(dim=-1).to(torch.float32) * 0.0
+        + lm_head_weight[:0, :].sum().to(torch.float32)
+    )
+
+  x = hidden.reshape(num_tokens, hidden_dim)
+  labels = target_ids.reshape(num_tokens).to(torch.int32)
+  weights_hv = lm_head_weight.to(dtype=hidden.dtype).transpose(0, 1)
+
+  rem = num_tokens % b_block_size
+  pad = (b_block_size - rem) if rem != 0 else 0
+  if pad > 0:
+    x = torch.nn.functional.pad(x, (0, 0, 0, pad), value=0.0)
+    labels = torch.nn.functional.pad(labels, (0, pad), value=0)
+
+  if fused_ce_fn is None:
+    from torchtitan.experiments.tpu.kernels import linear_softmax_cross_entropy_loss  # pylint: disable=g-import-not-at-top
+
+    ce_fn = linear_softmax_cross_entropy_loss.linear_softmax_cross_entropy_loss
+  else:
+    ce_fn = fused_ce_fn
+
+  ce = ce_fn(
+      x,
+      labels,
+      weights_hv,
+      reduction="none",
+      implementation="mosaic_tpu",
+      b_block_size=b_block_size,
+      h_block_size=h_block_size,
+      v_block_size=v_block_size,
+      output_multiplier=1.0 / temperature,
+  )
+  return -ce[:num_tokens].reshape(batch_size, comp_width).to(torch.float32)
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class TorchTitanEngineConfig:
   """Configuration for TorchTitanEngine."""
@@ -212,6 +354,7 @@ class TorchTitanEngineConfig:
   max_context_length: int = 512
   device_type: str = "cpu"
   load_hf_weights: bool = True
+  use_fused_ce: bool = True
 
 
 class TorchTitanEngine:
@@ -233,12 +376,10 @@ class TorchTitanEngine:
     ) = None
     self.pad_id = 0
 
-    self._accum_loss_sum: torch.Tensor | None = None
-    self._accum_denom: torch.Tensor | None = None
-    self._accum_token_denom: torch.Tensor | None = None
-    self._accum_metric_sums: dict[str, torch.Tensor] = {}
+    self._metrics = grpo_loss.StepMetricAccumulator()
     self.train_step = 0
     self.policy_version = 0
+    self._tpu_pallas_abstract_mesh: jax.sharding.AbstractMesh | None = None
 
     self.master_dtype = _parse_torch_dtype("dtype", config.dtype)
     self.compute_dtype = _parse_torch_dtype(
@@ -283,6 +424,11 @@ class TorchTitanEngine:
         self.model = built_model
         self._parallelize_model(self.model, dp_mesh, self.compute_dtype)
         self.model.to_empty(device=self.device)
+        # TODO(b/498659628): Wire from actor_model_config.rng_seed once
+        # resolve_config supports it. Seeding DTensor RNG explicitly avoids
+        # multi-chip TPU broadcast deadlocks during lazy _rng_tracker creation.
+        if self.device.type == "tpu" and dp_mesh is not None:
+          dtensor_random.manual_seed(_DEFAULT_DTENSOR_RNG_SEED, dp_mesh)
         with torch.no_grad():
           self.model.init_states(buffer_device=self.device)
         self.model.to(self.master_dtype)
@@ -332,6 +478,71 @@ class TorchTitanEngine:
           device_type=self.device.type, dtype=self.compute_dtype
       )
     return contextlib.nullcontext()
+
+  def _get_tpu_pallas_abstract_mesh(self) -> jax.sharding.AbstractMesh:
+    """Builds and caches a 1-device TPU AbstractMesh for Pallas lowering."""
+    if self._tpu_pallas_abstract_mesh is not None:
+      return self._tpu_pallas_abstract_mesh
+
+    import jax  # pylint: disable=g-import-not-at-top
+
+    prop_name = torch.tpu.get_device_properties().name  # pyrefly: ignore[missing-attribute]
+    if prop_name not in _TPU_DEVICE_KIND_BY_NAME:
+      raise ValueError(
+          f"Unsupported TPU device property name {prop_name!r}; expected one"
+          f" of {sorted(_TPU_DEVICE_KIND_BY_NAME)}."
+      )
+    device_kind, num_cores = _TPU_DEVICE_KIND_BY_NAME[prop_name]
+
+    abstract_device_cls = jax.sharding.AbstractDevice
+    if "platform" in inspect.signature(abstract_device_cls).parameters:
+      abstract_device = abstract_device_cls(device_kind, num_cores, "tpu")
+    else:
+      abstract_device = abstract_device_cls(device_kind, num_cores)  # pyrefly: ignore[missing-argument]
+
+    self._tpu_pallas_abstract_mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=abstract_device,
+    )
+    return self._tpu_pallas_abstract_mesh
+
+  @contextlib.contextmanager
+  def _tpu_pallas_mesh_ctx(self) -> Iterator[None]:
+    """Sets TPU Pallas AbstractMesh and disables multithreaded autograd."""
+    if self.device.type != "tpu":
+      yield
+      return
+
+    import jax  # pylint: disable=g-import-not-at-top
+
+    abstract_mesh = self._get_tpu_pallas_abstract_mesh()
+    with contextlib.ExitStack() as stack:
+      stack.enter_context(torch.autograd.set_multithreading_enabled(False))
+      prev_mesh = jax.sharding.get_abstract_mesh()
+      if not prev_mesh.empty and prev_mesh.size != abstract_mesh.size:
+        stack.enter_context(
+            jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((), ()))
+        )
+      stack.enter_context(jax.sharding.use_abstract_mesh(abstract_mesh))
+      yield
+
+  def _should_use_fused_ce(self) -> bool:
+    """Returns whether completion log-probs should use TPU fused linear CE."""
+    if not (
+        self.config.use_fused_ce
+        and self.device.type == "tpu"
+        and isinstance(self.model, Decoder)
+    ):
+      return False
+    lm_head = self.model.lm_head
+    return (
+        isinstance(lm_head, torch.nn.Linear)
+        and lm_head.bias is None
+        and type(lm_head).forward is torch.nn.Linear.forward
+        and (not self._is_sharded or "SimpleFSDP" in type(lm_head).__name__)
+    )
 
   def _parallelize_model(
       self,
@@ -454,29 +665,7 @@ class TorchTitanEngine:
       raise ValueError(
           f"TorchTitanEngine only supports Role.ACTOR, got {role!r}."
       )
-    temperature = (
-        1.0
-        if algo_config.temperature is None
-        else float(algo_config.temperature)
-    )
-    if temperature <= 0:
-      raise ValueError(
-          "AlgorithmConfig.temperature must be > 0, got"
-          f" {algo_config.temperature!r}."
-      )
-    if algo_config.score_centering:
-      raise ValueError(
-          "TorchTitanEngine does not yet support score_centering=True."
-      )
-    if (
-        algo_config.sampler_is is not None
-        or algo_config.sampler_rs is not None
-        or algo_config.sampler_rs_min is not None
-        or algo_config.sampler_rs_max is not None
-    ):
-      raise ValueError(
-          "TorchTitanEngine does not yet support sampler_is or sampler_rs."
-      )
+    grpo_loss.validate_supported_algo_options(algo_config)
 
     effective_loss_fn = (
         algo_config.policy_loss_fn if loss_fn is None else loss_fn
@@ -507,7 +696,7 @@ class TorchTitanEngine:
   ) -> None:
     """Warmup compilation without mutating weights or optimizer state."""
     if dummy_payload is not None:
-      reject_unsupported_payload(dummy_payload, algo_config=self.algo_config)
+      reject_unsupported_payload(dummy_payload)
     return None
 
   def _bucket_lengths(
@@ -517,7 +706,7 @@ class TorchTitanEngine:
     bucket_size = self.config.seq_bucket_size
     if bucket_size <= 0:
       return 0, None
-    p_bucket = round_up_to_bucket(prompt_len, bucket_size)
+    p_bucket = round_up_to_bucket(max(prompt_len, 1), bucket_size)
     c_bucket = round_up_to_bucket(completion_len, bucket_size)
     return c_bucket - completion_len, p_bucket + c_bucket
 
@@ -530,7 +719,9 @@ class TorchTitanEngine:
       pad_id: int,
       temperature: float,
       total_length: int | None,
-  ) -> torch.Tensor:
+      completion_mask: np.ndarray | None = None,
+      compute_entropy: bool = False,
+  ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compacts a batch, runs model forward, and returns `[B, R]` log-probs."""
     compact_tokens_np, positions_np, prompt_lens_np = (
         grpo_loss.compact_left_padded_batch_np(
@@ -539,6 +730,7 @@ class TorchTitanEngine:
             completion_ids=completion_ids,
             pad_id=pad_id,
             total_length=total_length,
+            completion_mask=completion_mask,
         )
     )
     batch_size = compact_tokens_np.shape[0]
@@ -547,6 +739,35 @@ class TorchTitanEngine:
     positions = torch.from_numpy(positions_np).to(self.device)
     prompt_lens = torch.from_numpy(prompt_lens_np).to(self.device)
     completion_ids_t = torch.from_numpy(completion_ids).to(self.device)
+
+    if self._should_use_fused_ce():
+      assert isinstance(self.model, Decoder) and self.model.lm_head is not None
+      prev_skip = self.model._skip_lm_head  # pylint: disable=protected-access
+      self.model._skip_lm_head = True  # pylint: disable=protected-access
+      try:
+        with (
+            self._forward_precision_context(),
+            unflatten_shim.set_unflatten_seq_len(eff_total),
+        ):
+          out = self.model(tokens_1d, positions=positions)
+      finally:
+        self.model._skip_lm_head = prev_skip  # pylint: disable=protected-access
+      hidden_flat = out[0] if isinstance(out, (tuple, list)) else out
+      hidden = hidden_flat.reshape(batch_size, eff_total, -1)
+      comp_hidden = grpo_loss.extract_completion_logits(
+          logits=hidden,
+          prompt_lens=prompt_lens,
+          completion_width=completion_ids.shape[1],
+      )
+      comp_hidden = comp_hidden.to(dtype=self.compute_dtype)
+      lm_head_weight = self.model.lm_head.weight
+      logps = compute_fused_linear_logps(
+          comp_hidden,
+          completion_ids_t,
+          lm_head_weight,
+          temperature=temperature,
+      )
+      return logps, None
 
     with (
         self._forward_precision_context(),
@@ -560,11 +781,18 @@ class TorchTitanEngine:
         prompt_lens=prompt_lens,
         completion_width=completion_ids.shape[1],
     )
-    return grpo_loss.compute_selective_log_softmax(
+    if compute_entropy:
+      return grpo_loss.compute_selective_log_softmax_and_entropy(
+          logits=extracted_logits,
+          target_ids=completion_ids_t,
+          temperature=temperature,
+      )
+    logps = grpo_loss.compute_selective_log_softmax(
         logits=extracted_logits,
         target_ids=completion_ids_t,
         temperature=temperature,
     )
+    return logps, None
 
   def fwd_bwd(
       self,
@@ -576,7 +804,7 @@ class TorchTitanEngine:
           "TorchTitanEngine.configure must be called before fwd_bwd."
       )
 
-    reject_unsupported_payload(local_payload, algo_config=self.algo_config)
+    reject_unsupported_payload(local_payload)
 
     self.model.train()
 
@@ -590,6 +818,7 @@ class TorchTitanEngine:
     advantages = local_payload.advantages
     old_logps = local_payload.old_per_token_logps
     ref_logps = local_payload.ref_per_token_logps
+    sampler_is_weights = local_payload.sampler_is_weights
 
     pad_id = self.pad_id
     c_pad, total_length = self._bucket_lengths(
@@ -614,106 +843,114 @@ class TorchTitanEngine:
         ref_logps = np.pad(
             ref_logps, ((0, 0), (0, c_pad)), constant_values=0.0
         )
+      if sampler_is_weights is not None:
+        sampler_is_weights = np.pad(
+            sampler_is_weights, ((0, 0), (0, c_pad)), constant_values=0.0
+        )
 
     temperature = (
         1.0
         if self.algo_config.temperature is None
         else float(self.algo_config.temperature)
     )
-    per_token_logps = self._compute_completion_logps(
-        prompt_ids=prompt_ids,
-        prompt_mask=prompt_mask,
-        completion_ids=completion_ids,
-        pad_id=pad_id,
-        temperature=temperature,
-        total_length=total_length,
+    with self._tpu_pallas_mesh_ctx():
+      per_token_logps, token_entropy = self._compute_completion_logps(
+          prompt_ids=prompt_ids,
+          prompt_mask=prompt_mask,
+          completion_ids=completion_ids,
+          pad_id=pad_id,
+          temperature=temperature,
+          total_length=total_length,
+          completion_mask=completion_mask,
+          compute_entropy=True,
+      )
+      completion_mask_t = torch.from_numpy(completion_mask).to(self.device)
+      advantages_t = torch.from_numpy(advantages).to(self.device)
+      old_logps_t = (
+          torch.from_numpy(old_logps).to(self.device)
+          if old_logps is not None
+          else None
+      )
+      ref_logps_t = (
+          torch.from_numpy(ref_logps).to(self.device)
+          if ref_logps is not None
+          else None
+      )
+      sampler_is_weights_t = (
+          torch.from_numpy(sampler_is_weights).to(self.device)
+          if sampler_is_weights is not None
+          else None
+      )
+
+      loss_inputs = algorithm_config.PolicyLossInputs(
+          per_token_logps=per_token_logps,
+          completion_mask=completion_mask_t,
+          advantages=advantages_t,
+          old_per_token_logps=old_logps_t,
+          ref_per_token_logps=ref_logps_t,
+          sampler_is_weights=sampler_is_weights_t,
+          sampler_agreement_applied=local_payload.sampler_agreement_applied,
+      )
+      if isinstance(self._loss_fn, grpo_loss.GRPOPolicyLoss):
+        loss_out, aux_stats = self._loss_fn._compute_with_aux(  # pylint: disable=protected-access
+            loss_inputs, self.algo_config
+        )
+      else:
+        loss_out = self._loss_fn(loss_inputs, self.algo_config)
+        aux_stats = None
+
+      token_denom = (
+          loss_out.token_denom
+          if loss_out.token_denom is not None
+          else torch.sum(completion_mask_t.to(torch.float32))
+      )
+      entropy_sum: torch.Tensor | None = None
+      entropy_denom: torch.Tensor | None = None
+      if token_entropy is not None:
+        if (
+            isinstance(self.algo_config, algorithm_config.GRPOConfig)
+            and self.algo_config.loss_agg_mode == "token-mean"
+        ):
+          loss_agg_mode = "token-mean"
+        else:
+          loss_agg_mode = "sequence-mean-token-mean"
+        entropy_mask = (completion_mask_t > 0) & torch.isfinite(token_entropy)
+        entropy_sum, entropy_denom = grpo_loss.aggregate_per_token_metric(
+            token_entropy,
+            completion_mask_t,
+            loss_agg_mode,
+            active_mask=entropy_mask,
+        )
+
+      if self.device.type == "tpu":
+        try:
+          from torch_tpu._internal.sync import synchronize  # pylint: disable=g-import-not-at-top
+
+          synchronize(loss_out.loss_sum, wait=False)
+        except ImportError:
+          pass
+
+      loss_out.loss_sum.backward()
+
+    self._metrics.add(
+        loss_out,
+        token_denom=token_denom,
+        entropy_sum=entropy_sum,
+        entropy_denom=entropy_denom,
+        aux_stats=aux_stats,
     )
-    completion_mask_t = torch.from_numpy(completion_mask).to(self.device)
-    advantages_t = torch.from_numpy(advantages).to(self.device)
-    old_logps_t = (
-        torch.from_numpy(old_logps).to(self.device)
-        if old_logps is not None
-        else None
-    )
-    ref_logps_t = (
-        torch.from_numpy(ref_logps).to(self.device)
-        if ref_logps is not None
-        else None
-    )
-
-    loss_out = self._loss_fn(
-        algorithm_config.PolicyLossInputs(
-            per_token_logps=per_token_logps,
-            completion_mask=completion_mask_t,
-            advantages=advantages_t,
-            old_per_token_logps=old_logps_t,
-            ref_per_token_logps=ref_logps_t,
-            sampler_agreement_applied=(
-                local_payload.sampler_agreement_applied
-            ),
-        ),
-        self.algo_config,
-    )
-
-    if self.device.type == "tpu":
-      try:
-        from torch_tpu._internal.sync import synchronize  # pylint: disable=g-import-not-at-top
-
-        synchronize(loss_out.loss_sum, wait=False)
-      except ImportError:
-        pass
-
-    loss_out.loss_sum.backward()
-
-    loss_sum = loss_out.loss_sum.detach()
-    local_denom = loss_out.denominator.detach()
-    token_denom = (
-        loss_out.token_denom
-        if loss_out.token_denom is not None
-        else torch.sum(completion_mask_t.to(torch.float32))
-    ).detach()
-
-    if self._accum_loss_sum is None:
-      self._accum_loss_sum = torch.zeros_like(loss_sum)
-      self._accum_denom = torch.zeros_like(local_denom)
-      self._accum_token_denom = torch.zeros_like(token_denom)
-    self._accum_loss_sum += loss_sum
-    self._accum_denom += local_denom
-    self._accum_token_denom += token_denom
-
-    for k, v in loss_out.metrics.items():
-      v_det = v.detach()
-      if k not in self._accum_metric_sums:
-        self._accum_metric_sums[k] = torch.zeros_like(v_det)
-      self._accum_metric_sums[k] += v_det
 
   def update(
       self,
       dp_group: dist.ProcessGroup | None = None,
   ) -> tuple[int, dict[str, float]]:
     """Applies accumulated gradients, steps optimizer, and returns step metrics."""
-    if self._accum_loss_sum is None:
+    if self._metrics.is_empty:
       return self.train_step, {}
 
-    metric_keys = sorted(self._accum_metric_sums.keys())
-    stats_tensors = [
-        self._accum_loss_sum,
-        self._accum_denom,
-        self._accum_token_denom,
-        *[self._accum_metric_sums[k] for k in metric_keys],
-    ]
-    stats = torch.stack(stats_tensors).to(
-        dtype=torch.float32, device=self.device
+    global_loss_sum, global_denom, aux_metrics = self._metrics.reduce(
+        device=self.device, dp_group=dp_group
     )
-
-    if dp_group is not None and dist.get_world_size(dp_group) > 1:
-      dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=dp_group)
-
-    stats_list = stats.tolist()
-    global_loss_sum = stats_list[0]
-    global_denom = stats_list[1]
-    global_token_denom = stats_list[2]
-    global_metric_sums = {k: val for k, val in zip(metric_keys, stats_list[3:])}
 
     eff_denom = max(global_denom, 1.0)
     for p in self.model.parameters():
@@ -728,20 +965,16 @@ class TorchTitanEngine:
     self.lr_scheduler.step()
     self.optimizer.zero_grad()
 
-    token_d = max(global_token_denom, 1.0)
-    metrics_buffer = {
+    metrics_buffer: dict[str, float] = {
         "loss": global_loss_sum / eff_denom,
         "learning_rate": current_lr,
         "grad_norm": float(
             grad_norm.item() if hasattr(grad_norm, "item") else grad_norm
         ),
-        **{k: val / token_d for k, val in global_metric_sums.items()},
     }
+    metrics_buffer.update(aux_metrics)
 
-    self._accum_loss_sum = None
-    self._accum_denom = None
-    self._accum_token_denom = None
-    self._accum_metric_sums.clear()
+    self._metrics.reset()
 
     self.train_step += 1
     return self.train_step, metrics_buffer
@@ -754,6 +987,7 @@ class TorchTitanEngine:
       temperature: float = 1.0,
       *,
       prompt_mask: np.ndarray,
+      completion_mask: np.ndarray | None = None,
   ) -> np.ndarray:
     """Computes per-token log-probabilities under current weights.
 
@@ -762,8 +996,9 @@ class TorchTitanEngine:
       completion_tokens: `[B, C]` right-padded completion token IDs.
       pad_id: Pad token ID used to fill the compacted sequence.
       temperature: Sampling temperature the logits are divided by.
-      prompt_mask: `[B, P]` boolean validity of `prompt_tokens`. Completion
-        tokens need no mask: they are placed by position after the prompt.
+      prompt_mask: `[B, P]` boolean validity of `prompt_tokens`.
+      completion_mask: Optional `[B, C]` boolean validity of
+        `completion_tokens`; defaults to `completion_tokens != pad_id`.
 
     Returns:
       `[B, C]` log-probabilities of the completion tokens.
@@ -772,19 +1007,32 @@ class TorchTitanEngine:
     with torch.no_grad():
       orig_c_width = completion_tokens.shape[1]
       c_ids = completion_tokens
+      if completion_mask is not None:
+        c_mask = np.asarray(completion_mask, dtype=np.bool_)
+        if c_mask.shape != c_ids.shape:
+          raise ValueError(
+              f"completion_mask shape {c_mask.shape} does not match"
+              f" completion_tokens shape {c_ids.shape}."
+          )
+      else:
+        c_mask = c_ids != pad_id
       c_pad, total_length = self._bucket_lengths(
           prompt_tokens.shape[1], c_ids.shape[1]
       )
       if c_pad > 0:
         c_ids = np.pad(c_ids, ((0, 0), (0, c_pad)), constant_values=pad_id)
-      logps = self._compute_completion_logps(
-          prompt_ids=prompt_tokens,
-          prompt_mask=prompt_mask,
-          completion_ids=c_ids,
-          pad_id=pad_id,
-          temperature=temperature,
-          total_length=total_length,
-      )
+        c_mask = np.pad(c_mask, ((0, 0), (0, c_pad)), constant_values=False)
+      with self._tpu_pallas_mesh_ctx():
+        logps, _ = self._compute_completion_logps(
+            prompt_ids=prompt_tokens,
+            prompt_mask=prompt_mask,
+            completion_ids=c_ids,
+            pad_id=pad_id,
+            temperature=temperature,
+            total_length=total_length,
+            completion_mask=c_mask,
+            compute_entropy=False,
+        )
       return logps.cpu().numpy()[:, :orig_c_width]
 
   def export_hf_state_dict(
@@ -792,26 +1040,30 @@ class TorchTitanEngine:
       *,
       is_rank_zero: bool = True,
   ) -> dict[str, torch.Tensor]:
-    """Exports model weights to HF schema CPU tensors one tensor at a time."""
+    """Exports model weights to HF schema CPU tensors in lockstep chunks."""
     state_dict = self.model.state_dict()
     unsharded_state_dict: dict[str, torch.Tensor] = {}
+    sorted_keys = sorted(state_dict.keys())
 
-    for k in sorted(state_dict.keys()):
-      v = state_dict[k]
-      if isinstance(v, DTensor):
-        full_tensor = v.full_tensor().detach()
-      else:
-        full_tensor = v.detach()
-
-      if not is_rank_zero:
+    for i in range(0, len(sorted_keys), _HF_EXPORT_SYNC_CHUNK_SIZE):
+      chunk_keys = sorted_keys[i : i + _HF_EXPORT_SYNC_CHUNK_SIZE]
+      chunk_tensors: list[tuple[str, torch.Tensor]] = []
+      for k in chunk_keys:
+        v = state_dict[k]
+        full_tensor = (
+            v.full_tensor().detach() if isinstance(v, DTensor) else v.detach()
+        )
+        cast_tensor = full_tensor.to(dtype=self.compute_dtype)
         del full_tensor
-        continue
+        chunk_tensors.append((k, cast_tensor))
 
-      cpu_tensor = full_tensor.to(
-          dtype=self.compute_dtype, device="cpu"
-      ).contiguous()
-      del full_tensor
-      unsharded_state_dict[k] = cpu_tensor
+      if self.device.type != "cpu" and torch.accelerator.is_available():
+        torch.accelerator.synchronize()
+
+      if is_rank_zero:
+        for k, cast_tensor in chunk_tensors:
+          unsharded_state_dict[k] = cast_tensor.to(device="cpu").contiguous()
+      del chunk_tensors
 
     if not is_rank_zero:
       return {}
@@ -844,7 +1096,7 @@ class TorchTitanEngine:
     }
     dcp.save(
         state,
-        checkpoint_id=local_dir,
+        storage_writer=dcp.FileSystemWriter(local_dir, sync_files=False),
         process_group=process_group,
         no_dist=(process_group is None),
     )

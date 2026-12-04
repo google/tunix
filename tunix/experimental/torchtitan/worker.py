@@ -33,6 +33,7 @@ from etils import epath
 import numpy as np
 import torch
 import torch.distributed as dist
+from tunix.experimental.torchtitan import grpo_loss
 from tunix.experimental.torchtitan.engine import reject_unsupported_payload
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
 from tunix.rl.algo import algorithm_config
@@ -359,9 +360,7 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
     with self._step_lock:
       self._check_spmd_healthy()
       if isinstance(dummy_payload, datatypes.RLTrainerPayload):
-        reject_unsupported_payload(
-            dummy_payload, algo_config=self._engine.algo_config
-        )
+        reject_unsupported_payload(dummy_payload)
       with self._spmd_collective():
         if self._control_pg is not None:
           dist.broadcast_object_list(
@@ -383,12 +382,10 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
             "TorchTitanTrainerWorker requires RLTrainerPayload, got"
             f" {type(payload)}"
         )
-      if np.any((payload.prompt_mask > 0).sum(axis=1) <= 0):
-        raise ValueError(
-            "Every RL prompt must have >= 1 valid token; found row with"
-            " prompt_len <= 0."
-        )
-      reject_unsupported_payload(payload, algo_config=self._engine.algo_config)
+      grpo_loss.validate_active_prompts(
+          payload.prompt_mask, payload.completion_mask
+      )
+      reject_unsupported_payload(payload)
       world_size = (
           dist.get_world_size(self._dp_pg) if self._dp_pg is not None else 1
       )
@@ -468,6 +465,7 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
     pad_id = int(items.pad_id)
     if items.token_mask is None:
       prompt_mask = prompt != pad_id
+      completion_mask = completion != pad_id
     else:
       token_mask = np.asarray(items.token_mask, dtype=np.bool_)
       expected_shape = (batch_size, prompt.shape[1] + completion.shape[1])
@@ -476,14 +474,10 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
             f"token_mask shape {token_mask.shape} does not match expected"
             f" shape {expected_shape}."
         )
-      # Keeps real prompt tokens equal to `pad_id`. The completion part is not
-      # needed: the engine places completion tokens by position.
+      # Keep real tokens equal to `pad_id` and preserve FAILED tombstone rows.
       prompt_mask = token_mask[:, : prompt.shape[1]]
-    if np.any(prompt_mask.sum(axis=1) <= 0):
-      raise ValueError(
-          "Every RL prompt must have >= 1 valid token; found row with"
-          " prompt_len <= 0."
-      )
+      completion_mask = token_mask[:, prompt.shape[1] :]
+    grpo_loss.validate_active_prompts(prompt_mask, completion_mask)
     temperature = (
         float(items.temperature) if items.temperature is not None else 1.0
     )
@@ -502,13 +496,16 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
           dummy_p = np.tile(prompt[:1], (pad_count, 1))
           dummy_m = np.tile(prompt_mask[:1], (pad_count, 1))
           dummy_c = np.tile(completion[:1], (pad_count, 1))
+          dummy_cm = np.tile(completion_mask[:1], (pad_count, 1))
           padded_p = np.concatenate([prompt, dummy_p], axis=0)
           padded_m = np.concatenate([prompt_mask, dummy_m], axis=0)
           padded_c = np.concatenate([completion, dummy_c], axis=0)
+          padded_cm = np.concatenate([completion_mask, dummy_cm], axis=0)
         else:
           padded_p = prompt
           padded_m = prompt_mask
           padded_c = completion
+          padded_cm = completion_mask
 
         slices_p = [
             padded_p[r * per_rank : (r + 1) * per_rank]
@@ -522,6 +519,10 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
             padded_c[r * per_rank : (r + 1) * per_rank]
             for r in range(world_size)
         ]
+        slices_cm = [
+            padded_cm[r * per_rank : (r + 1) * per_rank]
+            for r in range(world_size)
+        ]
 
         with self._spmd_collective():
           dist.broadcast_object_list(
@@ -530,6 +531,7 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
                   slices_p,
                   slices_m,
                   slices_c,
+                  slices_cm,
                   pad_id,
                   temperature,
               ]],
@@ -542,6 +544,7 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
               pad_id=pad_id,
               temperature=temperature,
               prompt_mask=slices_m[0],
+              completion_mask=slices_cm[0],
           )
           gathered: list[Any] = [None] * world_size
           dist.gather_object(
@@ -561,6 +564,7 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
             pad_id=pad_id,
             temperature=temperature,
             prompt_mask=prompt_mask,
+            completion_mask=completion_mask,
         )
       return datatypes.LogprobsResponse(
           request_id=items.request_id,
@@ -875,13 +879,16 @@ def run_follower_loop(
     elif cmd == "update":
       engine.update(dp_group=dp_pg)
     elif cmd == "per_token_logps":
-      slices_p, slices_m, slices_c, pad_id, temperature = cmd_data[1:]
+      slices_p, slices_m, slices_c, slices_cm, pad_id, temperature = cmd_data[
+          1:
+      ]
       local_logps = engine.per_token_logps(
           prompt_tokens=slices_p[rank],
           completion_tokens=slices_c[rank],
           pad_id=pad_id,
           temperature=temperature,
           prompt_mask=slices_m[rank],
+          completion_mask=slices_cm[rank],
       )
       dist.gather_object(local_logps, None, dst=0, group=control_pg)
     elif cmd == "prepare_weight_sync":
