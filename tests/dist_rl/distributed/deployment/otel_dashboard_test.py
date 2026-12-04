@@ -196,6 +196,37 @@ class OtelDashboardTest(absltest.TestCase):
       self.assertEqual(tot_agg["crossSeriesReducer"], "REDUCE_SUM")
       self.assertEqual(tot_agg["groupByFields"], expected_group_by)
       self.assertEqual(tot_widget["xyChart"]["yAxis"]["label"], "s/s")
+
+  def test_weight_sync_charts_render_expected_aggregations(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_11"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+
+    phase_ds = by_title["tunix.perf.weight_sync.phase_sec (p50)"]["xyChart"][
+        "dataSets"
+    ][0]
+    self.assertEqual(phase_ds["plotType"], "LINE")
+    phase_agg = phase_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(phase_agg["perSeriesAligner"], "ALIGN_DELTA")
+    self.assertEqual(phase_agg["crossSeriesReducer"], "REDUCE_PERCENTILE_50")
+    self.assertEqual(
+        phase_agg["groupByFields"],
+        ["metric.label.mode", "metric.label.auto_h2d", "metric.label.phase"],
+    )
+
+    bytes_ds = by_title["tunix.perf.weight_sync.bytes_total"]["xyChart"][
+        "dataSets"
+    ][0]
+    self.assertEqual(bytes_ds["plotType"], "LINE")
+    bytes_agg = bytes_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(bytes_agg["perSeriesAligner"], "ALIGN_RATE")
+    self.assertEqual(bytes_agg["crossSeriesReducer"], "REDUCE_SUM")
+    self.assertEqual(
+        bytes_agg["groupByFields"],
+        ["metric.label.mode", "metric.label.auto_h2d"],
+    )
+
   def test_otel_dashboard_has_no_direct_worker_or_jax_imports(self):
     # Hermetic AST check so OSS multi-file pytest suites (which already have
     # `jax` / `worker` loaded in `sys.modules`) still verify `otel_dashboard`

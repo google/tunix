@@ -149,7 +149,7 @@ class FaultToleranceManager:
     yet), and `ft/fleet/degraded_sec/*` reports elapsed seconds spent below
     each configured capacity floor (`0.0` when healthy). Every other metric is
     a monotonic total since the manager was created, exported live via
-    OpenTelemetry (`orchestrator.otel_metrics`).
+    OpenTelemetry (`common.otel_metrics`).
 
     `ft/rollout/task_unrecovered_total` counts tasks lost to worker/transport
     faults (retries exhausted, or no surviving worker), not application errors

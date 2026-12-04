@@ -14,6 +14,7 @@
 
 """Unit tests for ClusterOrchestrator."""
 
+import asyncio
 import signal
 import tempfile
 import threading
@@ -22,13 +23,22 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from etils import epath
+from opentelemetry import metrics as otel_api
+from opentelemetry.sdk import metrics as sdk_metrics
+from opentelemetry.sdk.metrics import export as sdk_export
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import otel_metrics
+from tunix.dist_rl.common import otel_registry
+from tunix.dist_rl.orchestrator import distributed_rl_engine
+from tunix.dist_rl.orchestrator import fault_tolerance_manager
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import orchestrator
 from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
+from tunix.dist_rl.testing import otel_testing
 from tunix.dist_rl.testing import worker_registry_testing
 from tunix.dist_rl.trajectory import file_store
 from tunix.dist_rl.trajectory import trajectory as trajectory_lib
@@ -36,6 +46,7 @@ from tunix.dist_rl.trajectory import trajectory_testing
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import remote_execution
+from tunix.dist_rl.worker import task_session
 from tunix.rl import algorithm_config
 
 
@@ -1372,6 +1383,254 @@ class ManagedClusterTeardownTest(absltest.TestCase):
     self.assertEmpty(errors)
     mock_signal.assert_not_called()
     cluster.shutdown.assert_called_once_with()
+
+
+def _register_rollout_for_otel(
+    registry: worker_registry.WorkerRegistry,
+    worker_id: str,
+    status: worker_registry.AdmissionStatus | None = None,
+) -> None:
+  registry.register_handle(
+      worker_id,
+      [datatypes.Role.ROLLOUT],
+      mock.MagicMock(spec=remote_execution.ActorHandle),
+  )
+  if status is not None:
+    worker_registry_testing.set_status(registry, worker_id, status)
+
+
+class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_emitter_matches_registry_and_engine_keys_one_to_one(self):
+    registry = worker_registry.WorkerRegistry()
+    engine = distributed_rl_engine.DistributedRLEngine(registry=registry)
+    self.addCleanup(lambda: asyncio.run(engine.close()))
+    emitter = otel_metrics.FaultToleranceOtelMetrics(
+        engine.fault_tolerance_metrics, meter_provider=self.provider
+    )
+    self.addCleanup(emitter.close)
+
+    kinds, _ = otel_testing.collect_metric_kinds_and_points(self.reader)
+    expected_specs = {
+        spec.name: spec.kind
+        for spec in otel_registry.specs_by_role()["fault_tolerance"]
+    }
+    self.assertEqual(kinds, expected_specs)
+
+    mapped_keys = (
+        {key for _, key in otel_metrics.FT_FLEET_KEYS}
+        | {otel_metrics.FT_ACTIVE_RATIO_KEY}
+        | {key for _, key in otel_metrics.FT_DEGRADED_KEYS}
+        | {key for _, key in otel_metrics.FT_EVENT_KEYS}
+    )
+    self.assertEqual(set(engine.fault_tolerance_metrics()), mapped_keys)
+    self.assertEqual(
+        {label for label, _ in otel_metrics.FT_FLEET_KEYS},
+        {status.value for status in worker_registry.AdmissionStatus},
+    )
+
+  def test_emits_live_fleet_degraded_and_event_metrics_until_closed(self):
+    registry = worker_registry.WorkerRegistry()
+    _register_rollout_for_otel(
+        registry, "active-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    _register_rollout_for_otel(
+        registry, "active-1", worker_registry.AdmissionStatus.ACTIVE
+    )
+    _register_rollout_for_otel(
+        registry,
+        "pending-0",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    _register_rollout_for_otel(registry, "reg-0")
+
+    now = [100.0]
+    mock_session = mock.MagicMock(
+        spec=task_session.TaskSession,
+        task_retries_total=3,
+        task_unrecovered_total=1,
+        stale_responses_total=4,
+    )
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_ratio=0.75,
+            min_active_rollout_grace_s=60.0,
+        ),
+    )
+    ftm.set_staging_slot_floor(lambda targets: len(targets) * 10, 20)
+    emitter = otel_metrics.FaultToleranceOtelMetrics(
+        lambda: {
+            **ftm.metrics(rollout_session=mock_session),
+            "ft/rollout/evicted_release_skips_total": 2.0,
+        },
+        meter_provider=self.provider,
+    )
+    self.addCleanup(emitter.close)
+
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      ftm.check_rollout_capacity()
+      _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+      self.assertEqual(
+          otel_testing.points_by_attr(
+              points, otel_registry.FT_FLEET_WORKERS_SPEC, "status"
+          ),
+          {"registered": 1.0, "pending_weight_sync": 1.0, "active": 2.0},
+      )
+      self.assertEqual(
+          points[otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC.name], [({}, 1.0)]
+      )
+      self.assertEqual(
+          otel_testing.points_by_attr(
+              points, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
+          ),
+          {"active_ratio": 0.0, "staging_slots": 0.0},
+      )
+      events = otel_testing.points_by_attr(
+          points, otel_registry.FT_EVENTS_SPEC, "event"
+      )
+      self.assertEqual(events["task_retry"], 3.0)
+      self.assertEqual(events["task_unrecovered"], 1.0)
+      self.assertEqual(events["stale_response"], 4.0)
+      self.assertEqual(events["evicted_release_skip"], 2.0)
+
+      # Dropping active-1 breaches both ratio (0.5 < 0.75) and slots (10 < 20).
+      registry.unregister("active-1")
+      ftm.check_rollout_capacity()
+      now[0] = 117.5
+      _, degraded = otel_testing.collect_metric_kinds_and_points(self.reader)
+      self.assertEqual(
+          degraded[otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC.name], [({}, 0.5)]
+      )
+      self.assertEqual(
+          otel_testing.points_by_attr(
+              degraded, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
+          ),
+          {"active_ratio": 17.5, "staging_slots": 17.5},
+      )
+
+      # Promoting pending-0 restores capacity and resets both degraded timers.
+      worker_registry_testing.set_status(
+          registry, "pending-0", worker_registry.AdmissionStatus.ACTIVE
+      )
+      ftm.check_rollout_capacity()
+      _, recovered = otel_testing.collect_metric_kinds_and_points(self.reader)
+      self.assertEqual(
+          otel_testing.points_by_attr(
+              recovered, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
+          ),
+          {"active_ratio": 0.0, "staging_slots": 0.0},
+      )
+
+    emitter.close()
+    emitter.close()  # Idempotent.
+    self.assertEmpty(
+        otel_testing.collect_metric_kinds_and_points(self.reader)[1]
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="shutdown_stops_workers", stop_workers=True),
+      dict(testcase_name="local_teardown_only", stop_workers=False),
+  )
+  def test_cluster_orchestrator_emits_pre_and_post_engine_and_detaches(
+      self, stop_workers: bool
+  ):
+    registry = worker_registry.WorkerRegistry()
+    _register_rollout_for_otel(registry, "r0")
+
+    with mock.patch.object(
+        otel_api, "get_meter_provider", return_value=self.provider
+    ):
+      cluster = orchestrator.ClusterOrchestrator(registry=registry)
+      self.addCleanup(cluster.shutdown)
+
+    _, pre_points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            pre_points, otel_registry.FT_FLEET_WORKERS_SPEC, "status"
+        ),
+        {"registered": 1.0, "pending_weight_sync": 0.0, "active": 0.0},
+    )
+    self.assertEqual(
+        pre_points[otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC.name], [({}, 1.0)]
+    )
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            pre_points, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
+        ),
+        {"active_ratio": 0.0, "staging_slots": 0.0},
+    )
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            pre_points, otel_registry.FT_EVENTS_SPEC, "event"
+        ),
+        {label: 0.0 for label, _ in otel_metrics.FT_EVENT_KEYS},
+    )
+
+    observed_during_run: dict[object, float] = {}
+
+    def _run_program(engine, **kwargs):
+      del kwargs
+      self.assertIs(cluster.engine, engine)
+      with mock.patch.object(
+          engine,
+          "fault_tolerance_metrics",
+          return_value=otel_testing.full_ft_snapshot(
+              **{"ft/rollout/evicted_release_skips_total": 5.0}
+          ),
+      ):
+        _, post_points = otel_testing.collect_metric_kinds_and_points(
+            self.reader
+        )
+        observed_during_run.update(
+            otel_testing.points_by_attr(
+                post_points, otel_registry.FT_EVENTS_SPEC, "event"
+            )
+        )
+
+    program = mock.MagicMock(spec=rl_program.RLProgram)
+    program.trainer_setup.return_value = None
+    program.run.side_effect = _run_program
+    cluster.run(program, bring_up=False)
+    self.assertIsNotNone(cluster.engine)
+    engine = cluster.engine
+    self.addCleanup(lambda: asyncio.run(engine.close()))
+    self.assertEqual(observed_during_run["evicted_release_skip"], 5.0)
+
+    orchestrator._teardown_cluster(  # pylint: disable=protected-access
+        cluster, stop_workers=stop_workers, abort=False
+    )
+    self.assertEmpty(
+        otel_testing.collect_metric_kinds_and_points(self.reader)[1]
+    )
+
+  def test_cluster_orchestrator_init_failure_does_not_register_emitter(self):
+    registry = worker_registry.WorkerRegistry()
+    with (
+        mock.patch.object(
+            otel_api, "get_meter_provider", return_value=self.provider
+        ),
+        mock.patch.object(
+            orchestrator.trajectory_store_lib.TunixTrajectoryStore,
+            "from_config",
+            side_effect=RuntimeError("bad trajectory store config"),
+        ),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "bad trajectory store config"):
+        orchestrator.ClusterOrchestrator(registry=registry)
+
+    self.assertEmpty(
+        otel_testing.collect_metric_kinds_and_points(self.reader)[1]
+    )
 
 
 if __name__ == "__main__":

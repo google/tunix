@@ -27,12 +27,12 @@ from typing import Any
 
 from absl import logging
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import otel_metrics
 from tunix.dist_rl.common import timeouts
 from tunix.dist_rl.orchestrator import distributed_rl_engine
 from tunix.dist_rl.orchestrator import fault_tolerance_manager as fault_tolerance_manager_lib
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import lifecycle
-from tunix.dist_rl.orchestrator import otel_metrics
 from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry

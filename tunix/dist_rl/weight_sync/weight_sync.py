@@ -57,6 +57,11 @@ class WorkUnitId:
       raise ValueError("work-unit data_replica_idx must be non-negative")
 
 
+def _is_positive_int(value: Any) -> bool:
+  """Returns True when `value` is a positive `int` (excluding `bool`)."""
+  return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 @dataclasses.dataclass(frozen=True)
 class TensorMetadata:
   """Describes a single weight tensor inside a work unit.
@@ -104,7 +109,7 @@ class TensorMetadata:
     rank = len(self.shape)
     if not self.name:
       raise ValueError("variable name must not be empty")
-    if not self.shape or any(dim <= 0 for dim in self.shape):
+    if not self.shape or any(not _is_positive_int(dim) for dim in self.shape):
       raise ValueError(f"variable {self.name!r} has invalid shape {self.shape}")
     if len(self.mesh_shape) != rank or any(
         dim <= 0 for dim in self.mesh_shape
@@ -123,7 +128,7 @@ class TensorMetadata:
           f"variable {self.name!r}: layout {self.layout} must have rank"
           f" {rank}"
       )
-    if self.item_size <= 0:
+    if not _is_positive_int(self.item_size):
       raise ValueError(
           f"variable {self.name!r}: item_size must be positive, got"
           f" {self.item_size}"
@@ -160,7 +165,7 @@ def _parse_tensor_metadata(variables_raw: Any) -> tuple[TensorMetadata, ...]:
               shape=tuple(v["shape"]),
               mesh_shape=tuple(v["mesh_shape"]),
               layout=tuple(v["layout"]),
-              item_size=int(v["item_size"]),
+              item_size=v["item_size"],
               layer_idx=int(v.get("layer_idx", 0)),
               sharding_spec=tuple(v.get("sharding_spec", ())),
               global_shard_indices=tuple(v.get("global_shard_indices", ())),
@@ -173,7 +178,7 @@ def _parse_tensor_metadata(variables_raw: Any) -> tuple[TensorMetadata, ...]:
               shape=tuple(v.shape),
               mesh_shape=tuple(v.mesh_shape),
               layout=tuple(v.layout),
-              item_size=int(v.item_size),
+              item_size=v.item_size,
               layer_idx=int(getattr(v, "layer_idx", 0)),
               sharding_spec=tuple(getattr(v, "sharding_spec", ())),
               global_shard_indices=tuple(
@@ -258,6 +263,20 @@ class WorkUnitMetadata:
   auto_h2d: Optional[bool] = None
 
   def __post_init__(self) -> None:
+    if self.global_shape is not None and (
+        not isinstance(self.global_shape, tuple)
+        or not self.global_shape
+        or any(not _is_positive_int(dim) for dim in self.global_shape)
+    ):
+      raise ValueError(
+          "WorkUnitMetadata.global_shape must be a non-empty tuple of positive"
+          f" ints when set, got {self.global_shape!r}"
+      )
+    if self.item_size is not None and not _is_positive_int(self.item_size):
+      raise ValueError(
+          "WorkUnitMetadata.item_size must be a positive int when set, got"
+          f" {self.item_size!r}"
+      )
     if self.artifact_uri is not None and not self.artifact_uri.strip():
       raise ValueError(
           "WorkUnitMetadata.artifact_uri must not be empty when set"
@@ -297,9 +316,7 @@ class WorkUnitMetadata:
             tuple(d["mesh_shape"]) if d.get("mesh_shape") is not None else None
         ),
         layout=tuple(d["layout"]) if d.get("layout") is not None else None,
-        item_size=(
-            int(d["item_size"]) if d.get("item_size") is not None else None
-        ),
+        item_size=d.get("item_size"),
         variables=_parse_tensor_metadata(d.get("variables", ())),
         mesh_axes=(
             tuple(d["mesh_axes"]) if d.get("mesh_axes") is not None else None
@@ -377,6 +394,11 @@ class WeightSyncHandler(abc.ABC):
     This is a blocking call and returns once a terminal outcome is known.
     Callers running an event loop wrap it in an executor.
     """
+
+  @property
+  def mode(self) -> str:
+    """Bounded transport mode label ('raiden', 'fs', 'basic', 'noop', or 'custom')."""
+    return "custom"
 
   @property
   def transfers_from_staged_copy(self) -> bool:
