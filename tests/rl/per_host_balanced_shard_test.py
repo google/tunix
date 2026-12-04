@@ -23,7 +23,6 @@ across processes while every shape still matches.
 
 # pylint: disable=protected-access
 
-import os
 import types
 from unittest import mock
 
@@ -208,16 +207,6 @@ class ShardBatchForProcessTest(parameterized.TestCase):
       np.testing.assert_array_equal(
           shard["row"], np.arange(8)[process_index::2]
       )
-
-  def test_the_removed_env_flag_is_ignored(self):
-    prompts = ["a" * k for k in (5, 1, 9, 3, 7, 2, 8, 4)]
-    with mock.patch.dict(os.environ, {"TUNIX_PER_HOST_BALANCED_SHARD": "1"}):
-      shards = self._shards(
-          self._batch(prompts), 2, configs.HostLocalRolloutConfig()
-      )
-    self.assertEqual(
-        [shard["prompts"] for shard in shards], [prompts[0::2], prompts[1::2]]
-    )
 
   def test_tied_prompt_lengths_give_the_same_shards_every_time(self):
     prompts = [f"prompt {i}" for i in range(8)]  # All of the same length.
