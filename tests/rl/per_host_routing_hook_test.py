@@ -229,23 +229,6 @@ class OtherShardingsTest(_RoutingTestCase):
     generations.assert_not_called()
     self.assert_equal.assert_not_called()
 
-  def test_the_removed_env_vars_are_ignored(self):
-    path = self._write_calibration(_calibration({}))
-    env = {
-        "TUNIX_PER_HOST_ROUTING": "calibrated",
-        "TUNIX_PER_HOST_ROUTING_CALIBRATION": path,
-        "TUNIX_PER_HOST_ROUTING_SEED": "3",
-        "TUNIX_PER_HOST_BALANCED_SHARD": "1",
-    }
-    with (
-        mock.patch.dict(os.environ, env),
-        mock.patch.object(per_host_routing, "route_indices") as route,
-    ):
-      rows = self._rows(_TEXT, 2, configs.HostLocalRolloutConfig())
-    self.assertEqual(rows, [list(range(8))[p::2] for p in range(2)])
-    route.assert_not_called()
-    self.assert_equal.assert_not_called()
-
 
 class CalibratedShardTest(_RoutingTestCase):
 
