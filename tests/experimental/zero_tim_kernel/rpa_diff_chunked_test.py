@@ -82,8 +82,16 @@ class ChunkedChainTest(_X64TestCase):
     table = jnp.asarray(rng.permutation(_NP)[: _T // _PAGE].astype(np.int32))
     self.assertEqual(x.dtype, jnp.float64)
 
-    op = rpa_diff_chunked.make_diff_rpa_chunked(
-        _write_and_attend,
+    def ragged_kernel(
+        q, k, v, cache, kv_lens, page_indices, cu_q_lens, dist
+    ):
+      del dist
+      return _write_and_attend(
+          q, k, v, cache, kv_lens[0], cu_q_lens[1] - cu_q_lens[0], page_indices
+      )
+
+    op = rpa_diff_chunked.make_diff_rpa_chunked_ragged(
+        ragged_kernel,
         sm_scale=_SM,
         page_size=_PAGE,
         num_q_heads=_NQ,
@@ -94,15 +102,16 @@ class ChunkedChainTest(_X64TestCase):
 
     def chain(x_):
       cache = jnp.zeros((_NP, _PAGE, _NKV, 2, _HD))
+      cu_q_lens = jnp.asarray([0, _CHUNK], jnp.int32)
+      dist = jnp.asarray([0, 0, 1], jnp.int32)
       outs = []
       for c0 in range(0, _T, _CHUNK):
         xc = x_[c0 : c0 + _CHUNK]
         q = (xc @ wq).reshape(-1, _NQ, _HD)
         k = (xc @ wk).reshape(-1, _NKV, _HD)
         v = (xc @ wv).reshape(-1, _NKV, _HD)
-        o, cache = op(
-            q, k, v, cache, jnp.int32(c0 + _CHUNK), jnp.int32(_CHUNK), table
-        )
+        kv_lens = jnp.asarray([c0 + _CHUNK], jnp.int32)
+        o, cache = op(q, k, v, cache, kv_lens, table, cu_q_lens, dist)
         outs.append(o.reshape(-1, _NQ * _HD))
       return jnp.concatenate(outs)
 
@@ -230,8 +239,8 @@ class RaggedAdapterTest(_X64TestCase):
         self._assert_close(grad[lo:hi], want)
 
   def test_default_differentiates_only_the_first_sequence(self):
-    # Event 21: the default of one unrolled sequence keeps compile time
-    # bounded; later sequences silently receive zero gradient.
+    # The default of one unrolled sequence keeps compile time bounded; later
+    # sequences receive zero gradient unless CANON_VJP2_MAX_SEQS is set.
     grads = self._grads()
     (lo0, hi0), (lo1, hi1) = self._SEQS
     for grad, want in zip(grads, self._oracle_grads(lo0, hi0)):

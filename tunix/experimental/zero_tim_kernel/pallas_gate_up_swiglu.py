@@ -56,6 +56,9 @@ def _launch(
     block_n: int,
     block_k: int,
     max_group_n: int,
+    group_n: int | None,
+    k_steps: int,
+    vmem_limit_bytes: int | None,
 ) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
   """Shared Pallas launch for `gate_up_swiglu` and `gate_up_swiglu_with_projections`."""
   if x.ndim != 2 or w_gate.ndim != 2 or w_up.ndim != 2:
@@ -92,16 +95,26 @@ def _launch(
       if f % candidate == 0:
         block_n = candidate
         break
-  if m % block_m or f % block_n or k % block_k:
+  if k_steps <= 0:
+    raise ValueError(f"k_steps must be positive, got {k_steps}")
+  slab_k = block_k * k_steps
+  if m % block_m or f % block_n or k % slab_k:
     raise ValueError(
-        "gate_up_swiglu shape must divide BM/BN/BK="
-        f"{block_m}/{block_n}/{block_k}, got (M, K, F)={(m, k, f)}"
+        "gate_up_swiglu shape must divide BM/BN/BK*k_steps="
+        f"{block_m}/{block_n}/{slab_k}, got (M, K, F)={(m, k, f)}"
     )
-  # Two accumulators per program: halve the column group so the VMEM budget
-  # matches `pallas_norm_matmul`'s single `(block_m, MAX_GROUP_N)` accumulator.
-  group_n = pallas_norm_matmul.column_group_width(
-      f, block_n, max(block_n, max_group_n // 2)
-  )
+  if group_n is None:
+    # Two accumulators per program: halve the column group so the VMEM budget
+    # matches `pallas_norm_matmul`'s single `(block_m, MAX_GROUP_N)`
+    # accumulator.
+    group_n = pallas_norm_matmul.column_group_width(
+        f, block_n, max(block_n, max_group_n // 2)
+    )
+  elif group_n <= 0 or group_n % block_n or f % group_n:
+    raise ValueError(
+        f"group_n={group_n} must be a multiple of block_n={block_n} dividing"
+        f" F={f}"
+    )
 
   def _kernel(*refs):
     if norm:
@@ -129,20 +142,22 @@ def _launch(
       acc_g[...] = jnp.zeros_like(acc_g)
       acc_u[...] = jnp.zeros_like(acc_u)
 
-    if norm:
-      (normed_ref,) = scratch
-      xk = normed_ref[:, pl.ds(q * block_k, block_k)]
-    else:
-      xk = x_ref[...]
-    for j in range(group_n // block_n):
-      lo = j * block_n
-      for acc, w_ref in ((acc_g, wg_ref), (acc_u, wu_ref)):
-        acc[:, lo : lo + block_n] = acc[:, lo : lo + block_n] + jnp.dot(
-            xk,
-            w_ref[:, lo : lo + block_n],
-            precision=jax.lax.Precision.DEFAULT,
-            preferred_element_type=jnp.float32,
-        )
+    for s in range(k_steps):
+      if norm:
+        (normed_ref,) = scratch
+        xk = normed_ref[:, pl.ds((q * k_steps + s) * block_k, block_k)]
+      else:
+        xk = x_ref[:, s * block_k : (s + 1) * block_k]
+      kk = slice(s * block_k, (s + 1) * block_k)
+      for j in range(group_n // block_n):
+        lo = j * block_n
+        for acc, w_ref in ((acc_g, wg_ref), (acc_u, wu_ref)):
+          acc[:, lo : lo + block_n] = acc[:, lo : lo + block_n] + jnp.dot(
+              xk,
+              w_ref[kk, lo : lo + block_n],
+              precision=jax.lax.Precision.DEFAULT,
+              preferred_element_type=jnp.float32,
+          )
 
     @pl.when(q == pl.num_programs(2) - 1)
     def _store():
@@ -163,10 +178,10 @@ def _launch(
     operands = (x, gamma)
     scratch_shapes = [pltpu.VMEM((block_m, k), jnp.bfloat16)]
   else:
-    in_specs = [pl.BlockSpec((block_m, block_k), lambda i, _g, q: (i, q))]
+    in_specs = [pl.BlockSpec((block_m, slab_k), lambda i, _g, q: (i, q))]
     operands = (x,)
     scratch_shapes = []
-  w_spec = pl.BlockSpec((block_k, group_n), lambda _i, g, q: (q, g))
+  w_spec = pl.BlockSpec((slab_k, group_n), lambda _i, g, q: (q, g))
   in_specs += [w_spec, w_spec]
   out_tile = pl.BlockSpec((block_m, group_n), lambda i, g, _q: (i, g))
   out_struct = jax.ShapeDtypeStruct((m, f), jnp.bfloat16)
@@ -178,7 +193,7 @@ def _launch(
           num_scalar_prefetch=0,
           in_specs=in_specs,
           out_specs=[out_tile] * n_out if emit_gate_up else out_tile,
-          grid=(m // block_m, f // group_n, k // block_k),
+          grid=(m // block_m, f // group_n, k // slab_k),
           scratch_shapes=[
               pltpu.VMEM((block_m, group_n), jnp.float32),
               pltpu.VMEM((block_m, group_n), jnp.float32),
@@ -189,11 +204,13 @@ def _launch(
           dimension_semantics=("parallel", "parallel", "arbitrary"),
           allow_input_fusion=(False,) * len(in_specs),
           shape_invariant_numerics=shape_invariant_numerics,
+          vmem_limit_bytes=vmem_limit_bytes,
       ),
       interpret=interpret,
       name=(
           f"canon_gate_up_swiglu{'_norm' if norm else ''}_bm{block_m}"
-          f"_bn{block_n}_gn{group_n}_bk{block_k}_k{k}"
+          f"_bn{block_n}_gn{group_n}_bk{block_k}"
+          f"{f'x{k_steps}' if k_steps > 1 else ''}_k{k}"
       ),
   )(*operands, w_gate, w_up)
   return result
@@ -212,6 +229,9 @@ def gate_up_swiglu(
     block_n: int = pallas_matmul.BN,
     block_k: int = pallas_matmul.BK,
     max_group_n: int = pallas_norm_matmul.MAX_GROUP_N,
+    group_n: int | None = None,
+    k_steps: int = 1,
+    vmem_limit_bytes: int | None = None,
 ) -> jax.Array:
   """`swiglu(norm?(x) @ w_gate, norm?(x) @ w_up)` as one custom call.
 
@@ -227,6 +247,13 @@ def gate_up_swiglu(
     block_n: Column tile; must divide `F` (promoted like `pallas_matmul`).
     block_k: Contracted tile (the only numerics-relevant tile).
     max_group_n: Cap on the per-program column group (VMEM bound).
+    group_n: Explicit per-program column group (a multiple of `block_n` dividing
+      `F`); overrides `max_group_n`. Bitwise neutral.
+    k_steps: `block_k` sub-steps per grid step: each program loads a `k_steps *
+      block_k` slab of `x` / `W` and accumulates its `block_k` sub-blocks in
+      ascending order, so the per-element `f32` chain is the `k_steps = 1` chain
+      (bitwise neutral; fewer, larger DMAs).
+    vmem_limit_bytes: Mosaic scoped-VMEM limit (`None`: compiler default).
 
   Returns:
     `act[M, F]` bf16.
@@ -244,6 +271,9 @@ def gate_up_swiglu(
       block_n=block_n,
       block_k=block_k,
       max_group_n=max_group_n,
+      group_n=group_n,
+      k_steps=k_steps,
+      vmem_limit_bytes=vmem_limit_bytes,
   )
   assert isinstance(out, jax.Array)
   return out
@@ -262,6 +292,9 @@ def gate_up_swiglu_with_projections(
     block_n: int = pallas_matmul.BN,
     block_k: int = pallas_matmul.BK,
     max_group_n: int = pallas_norm_matmul.MAX_GROUP_N,
+    group_n: int | None = None,
+    k_steps: int = 1,
+    vmem_limit_bytes: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   """`gate_up_swiglu` also returning the bf16 `(gate, up)` projections.
 
@@ -277,6 +310,9 @@ def gate_up_swiglu_with_projections(
     block_n: See `gate_up_swiglu`.
     block_k: See `gate_up_swiglu`.
     max_group_n: See `gate_up_swiglu`.
+    group_n: See `gate_up_swiglu`.
+    k_steps: See `gate_up_swiglu`.
+    vmem_limit_bytes: See `gate_up_swiglu`.
 
   Returns:
     `(act, gate, up)`, each `[M, F]` bf16.
@@ -294,6 +330,9 @@ def gate_up_swiglu_with_projections(
       block_n=block_n,
       block_k=block_k,
       max_group_n=max_group_n,
+      group_n=group_n,
+      k_steps=k_steps,
+      vmem_limit_bytes=vmem_limit_bytes,
   )
   assert isinstance(out, tuple)
   return out

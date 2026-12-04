@@ -18,12 +18,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import functools
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import test_utils
 from tunix.experimental.zero_tim_kernel.bench.qwen3 import canon_attention
 
@@ -90,7 +92,7 @@ def _dense_ref_attention(
 
 
 def _core(
-    mask, *, bwd=None, fwd=None, kv_block_size=512, d=_D
+    mask, *, fwd=None, kv_block_size=512, d=_D
 ) -> Callable[..., jax.Array]:
   scale = 1.0 / np.sqrt(d)
   return lambda q, k, v: canon_attention.attention_core(
@@ -101,7 +103,6 @@ def _core(
       scale=scale,
       kv_block_size=kv_block_size,
       interpret=_interpret(),
-      bwd=bwd,
       fwd=fwd,
   )
 
@@ -129,8 +130,8 @@ def _vjp(fn, q, k, v, do):
   return (out, *pullback(do))
 
 
-def _grads(mask, q, k, v, do, *, bwd=None, fwd=None, kv_block_size=512):
-  fn = _core(mask, bwd=bwd, fwd=fwd, kv_block_size=kv_block_size, d=q.shape[-1])
+def _grads(mask, q, k, v, do, *, fwd=None, kv_block_size=512):
+  fn = _core(mask, fwd=fwd, kv_block_size=kv_block_size, d=q.shape[-1])
   return _vjp(fn, q, k, v, do)
 
 
@@ -190,7 +191,7 @@ class CanonAttentionTest(parameterized.TestCase):
     mask = _causal_mask(b, t, s)
     expected, m_p, l_p = _forward(mask, kv_block_size=kv_block_size)(q, k, v)
     self.assertEqual(expected.shape, (b, kh, g, t, _D))
-    tp = canon_attention.round_up(t, canon_attention.FWD_QUERY_BLOCK)
+    tp = model_contracts.round_up(t, canon_attention.FWD_QUERY_BLOCK)
     self.assertEqual(m_p.shape, (b, kh, g, tp))
     self.assertEqual(l_p.shape, (b, kh, g, tp))
     out = jax.jit(_core(mask, kv_block_size=kv_block_size))(q, k, v)
@@ -222,6 +223,181 @@ class CanonAttentionTest(parameterized.TestCase):
       p = 200
       row = fwd(mask_c[:, p : p + 1], q[:, :, :, p : p + 1], k_c, v_c)
       test_utils.assert_bitwise_equal(row[:, :, :, 0], full[:, :, :, p])
+
+  @parameterized.named_parameters(
+      ('b1_s512', 1, 2, 4, 1, 512),
+      ('b8_s1024', 8, 2, 4, 1, 1024),
+      ('b3_s600_partial_block', 3, 2, 4, 1, 600),
+      ('b2_t4_s256_g4', 2, 1, 4, 4, 256),
+      ('b2_t16_s1536_g4_64rows', 2, 1, 4, 16, 1536),
+      ('b128_s1024_tpu', 128, 2, 4, 1, 1024),
+  )
+  def test_packed_decode_is_bitwise_the_grouped_kernel(self, b, kh, g, t, s):
+    """Decode tile (all G*T rows of a KV head) == the 128-row-per-head tile."""
+    if b > 8 and _interpret():
+      self.skipTest('large batch only against the real Mosaic kernel')
+    d = 128  # Qwen3 head_dim.
+    rng = np.random.default_rng(b * 1000 + t * 10 + s)
+    q, k, v, _ = _inputs(rng, b, kh, g, t, s, d=d)
+    # Decode masks: a valid prefix of random length per row (inactive cache
+    # tail), random holes, one row with no valid key at all.
+    lengths = rng.integers(1, s + 1, size=(b, t))
+    mask = np.arange(s)[None, None, :] < lengths[:, :, None]
+    mask &= rng.random((b, t, s)) < 0.9
+    mask[0, 0, :] = False
+    mask = jnp.asarray(mask)
+    want = _forward(mask, d=d)(q, k, v)[0]  # [B, KH, G, T, D]
+    want = want.transpose(0, 3, 1, 2, 4).reshape(b, t, kh * g, d)
+    q_bthd = q.transpose(0, 3, 1, 2, 4).reshape(b, t, kh * g, d)
+    k_bshd = k.transpose(0, 2, 1, 3)
+    v_bshd = v.transpose(0, 2, 1, 3)
+    got = jax.jit(
+        lambda q_, k_, v_: canon_attention.attention_decode(
+            q_,
+            k_,
+            v_,
+            mask,
+            scale=1.0 / np.sqrt(d),
+            interpret=_interpret(),
+        )
+    )(q_bthd, k_bshd, v_bshd)
+    test_utils.assert_bitwise_equal(got, want)
+    np.testing.assert_array_equal(test_utils.as_f32(got)[0, 0], 0.0)
+
+  @parameterized.named_parameters(
+      (f'b{b}_t{t}_s{s}', b, t, s)
+      for b, t, s in (
+          (1, 1, 512),
+          (1, 1, 1024),
+          (8, 1, 1024),
+          (8, 1, 1536),
+          (8, 1, 4096),
+          (1, 16, 4096),
+          (128, 1, 512),
+          (128, 1, 1024),
+          (128, 1, 1536),
+          (128, 1, 4096),
+          (1, 1, 8192),
+          (8, 1, 8192),
+          (128, 1, 8192),
+          (2, 16, 8192),
+          (1, 1, 600),
+          (8, 1, 600),
+          (8, 1, 1000),
+          (2, 16, 1000),
+          (128, 1, 600),
+          (128, 1, 1000),
+          (8, 1, 4600),
+      )
+  )
+  def test_decode_kv_steps_are_bitwise_one_block_per_step(self, b, t, s):
+    """Many key blocks per grid step == one per step == the grouped kernel."""
+    if _interpret() and (b > 8 or s > 4096):
+      self.skipTest('large batch / cache only against the real Mosaic kernel')
+    kh, g, d = 2, 4, 128  # Qwen3-8B at TP=4: 2 KV heads of 4 query heads.
+    rng = np.random.default_rng(b * 100_000 + t * 10_000 + s)
+    q, k, v, _ = _inputs(rng, b, kh, g, t, s, d=d)
+    # Valid prefix of random length (inactive cache tail: fully masked
+    # trailing sub-blocks, blocks and steps), random holes, a hole spanning
+    # sub-blocks and a block boundary inside one grid step, an empty row.
+    lengths = rng.integers(1, s + 1, size=(b, t))
+    mask_np = np.arange(s)[None, None, :] < lengths[:, :, None]
+    mask_np &= rng.random((b, t, s)) < 0.9
+    mask_np[:, :, 300 : min(s, 1300)] &= rng.random((b, t, 1)) < 0.5
+    # Left-padded rows: a third of the rows start after a random invalid
+    # prefix (whole leading sub-blocks / blocks / steps fully masked).
+    starts = rng.integers(0, s, size=(b, t)) * (rng.random((b, t)) < 1 / 3)
+    mask_np &= np.arange(s)[None, None, :] >= starts[:, :, None]
+    mask_np[0, 0, :] = False
+    mask = jnp.asarray(mask_np)
+    q_bthd = q.transpose(0, 3, 1, 2, 4).reshape(b, t, kh * g, d)
+    k_bshd = k.transpose(0, 2, 1, 3)
+    v_bshd = v.transpose(0, 2, 1, 3)
+
+    def decode(kv_step_keys):
+      return jax.jit(
+          lambda q_, k_, v_: canon_attention.flash_fwd_pallas_decode(
+              q_,
+              k_,
+              v_,
+              mask,
+              scale=1.0 / np.sqrt(d),
+              kv_step_keys=kv_step_keys,
+              interpret=_interpret(),
+          )
+      )(q_bthd, k_bshd, v_bshd)
+
+    one_block = decode(512)
+    want = _forward(mask, d=d)(q, k, v)[0]  # [B, KH, G, T, D]
+    want = want.transpose(0, 3, 1, 2, 4).reshape(b, t, kh * g, d)
+    test_utils.assert_bitwise_equal(one_block, want)
+    for keys in (1024, None):
+      test_utils.assert_bitwise_equal(decode(keys), want)
+    np.testing.assert_array_equal(test_utils.as_f32(want)[0, 0], 0.0)
+
+  def test_decode_kv_steps(self):
+    steps = canon_attention.decode_kv_steps
+    self.assertEqual(canon_attention.DECODE_KV_STEP_KEYS, 8192)
+    self.assertEqual(steps(1, 512), 1)
+    self.assertEqual(steps(2, 512), 2)
+    self.assertEqual(steps(3, 512), 3)
+    self.assertEqual(steps(16, 512), 16)
+    self.assertEqual(steps(32, 512), 16)
+    self.assertEqual(steps(24, 512), 12)
+    self.assertEqual(steps(17, 512), 1)
+    self.assertEqual(steps(4, 512, kv_step_keys=512), 1)
+    self.assertEqual(steps(4, 512, kv_step_keys=1024), 2)
+    self.assertEqual(steps(4, 512, kv_step_keys=100), 1)
+    with mock.patch.object(canon_attention, 'DECODE_KV_STEP_KEYS', 512):
+      self.assertEqual(steps(4, 512), 1)
+
+  def test_packed_decode_admission(self):
+    self.assertTrue(canon_attention.packed_decode_admits(1, 4))
+    self.assertTrue(canon_attention.packed_decode_admits(16, 4))
+    self.assertFalse(canon_attention.packed_decode_admits(17, 4))
+    self.assertFalse(canon_attention.packed_decode_admits(256, 4))
+    with self.assertRaisesRegex(ValueError, 'packed decode'):
+      canon_attention.flash_fwd_pallas_decode(
+          jnp.zeros((1, 32, 4, 64), jnp.bfloat16),
+          jnp.zeros((1, 128, 1, 64), jnp.bfloat16),
+          jnp.zeros((1, 128, 1, 64), jnp.bfloat16),
+          jnp.ones((1, 32, 128), jnp.bool_),
+          scale=0.125,
+          interpret=True,
+      )
+
+  def test_packed_decode_gradient_is_the_grouped_gradient(self):
+    b, kh, g, t, s, d = 1, 1, 4, 1, 256, 64
+    rng = np.random.default_rng(12)
+    q, k, v, _ = _inputs(rng, b, kh, g, t, s, d=d)
+    mask = _causal_mask(b, t, s)
+    q_bthd = q.transpose(0, 3, 1, 2, 4).reshape(b, t, kh * g, d)
+    k_bshd = k.transpose(0, 2, 1, 3)
+    v_bshd = v.transpose(0, 2, 1, 3)
+    cot = test_utils.random_bf16(rng, (b, t, kh * g, d))
+    scale = 1.0 / np.sqrt(d)
+
+    def packed(q_, k_, v_):
+      return canon_attention.attention_decode(
+          q_, k_, v_, mask, scale=scale, interpret=_interpret()
+      )
+
+    def grouped(q_, k_, v_):
+      out = canon_attention.attention_core(
+          q_.reshape(b, t, kh, g, d).transpose(0, 2, 3, 1, 4),
+          k_.transpose(0, 2, 1, 3),
+          v_.transpose(0, 2, 1, 3),
+          mask,
+          scale=scale,
+          interpret=_interpret(),
+      )
+      return out.transpose(0, 3, 1, 2, 4).reshape(b, t, kh * g, d)
+
+    out_p, pull_p = jax.vjp(packed, q_bthd, k_bshd, v_bshd)
+    out_g, pull_g = jax.vjp(grouped, q_bthd, k_bshd, v_bshd)
+    test_utils.assert_bitwise_equal(out_p, out_g)
+    for got, want in zip(pull_p(cot), pull_g(cot)):
+      test_utils.assert_bitwise_equal(got, want)
 
   def test_pallas_fwd_row_pass_through_and_sub_block_skipping_are_exact(self):
     b, kh, g, t, s = 1, 1, 2, 128, 256
@@ -325,8 +501,6 @@ class CanonAttentionTest(parameterized.TestCase):
     rng = np.random.default_rng(7)
     q, k, v, do = _inputs(rng, b, kh, g, t, s)
     mask = _causal_mask(b, t, s)
-    with self.assertRaisesRegex(ValueError, 'unknown attention backward'):
-      canon_attention.attention_core(q, k, v, mask, scale=0.125, bwd='nope')
     with self.assertRaisesRegex(ValueError, 'unknown attention forward'):
       canon_attention.attention_core(q, k, v, mask, scale=0.125, fwd='nope')
     with self.assertRaisesRegex(ValueError, 'multiple of 128'):

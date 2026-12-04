@@ -11,18 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Chunked-cache differentiable RPA wrapper -- the F_canonical building block.
+"""Chunked-cache differentiable RPA wrapper.
 
-Extends rpa_diff's design to the cache-reading case (kv_len > q_len),
-single-sequence mode:
-  forward  = kernel_fn verbatim (real RPA v3 contract: attend + write the
+Extends `rpa_diff`'s design to the cache-reading case (`kv_len > q_len`):
+  forward  = `kernel_fn` verbatim (real RPA v3 contract: attend + write the
              chunk's kv into the cache)
-  backward = extended replica VJP (G2x2-proven math) + g[1] cache-cotangent
-             routing (G2x3-proven): old cache slots pass through, this
-             chunk's slots fold into dk/dv, context slots receive the
-             attention cotangents dck/dcv.
-All shapes static; traced kv_len/q_len handled via masks (rpa_diff's
-discipline).
+  backward = extended replica VJP + `g[1]` cache-cotangent routing (old cache
+             slots pass through, this chunk's slots fold into `dk`/`dv`, and
+             context slots receive the attention cotangents `dck`/`dcv`).
+All shapes are static; traced `kv_len`/`q_len` are handled via masks.
 
 Cache layout: ``kv_cache[num_pages, page_size, num_kv_heads, 2, head_dim]``,
 i.e. the RPA v3 combined-KV layout at bf16 packing 2 (index 0 of the packing
@@ -125,90 +122,6 @@ def make_chunked_replica(
   return _replica
 
 
-def make_diff_rpa_chunked(
-    kernel_fn,
-    *,
-    sm_scale,
-    page_size,
-    num_q_heads,
-    num_kv_heads,
-    out_dtype=None,
-    compute_dtype=jnp.float32,
-):
-  """Wraps a single-sequence chunked RPA kernel with a replica-based VJP.
-
-  Args:
-    kernel_fn: ``kernel_fn(q, k, v, kv_cache, kv_len, q_len, page_indices)``
-      returning ``(output, new_kv_cache)``; used verbatim as the forward.
-    sm_scale: Softmax scale applied after the QK matmul.
-    page_size: Tokens per KV-cache page.
-    num_q_heads: Global number of query heads (documentation only; the replica
-      derives local head counts from operand shapes).
-    num_kv_heads: Global number of KV heads (see ``num_q_heads``).
-    out_dtype: Output dtype of the replica; defaults to ``q.dtype``.
-    compute_dtype: Dtype the replica computes in.
-
-  Returns:
-    A ``jax.custom_vjp`` function with the kernel's signature.  Its backward
-    differentiates ``make_chunked_replica(...)``.
-  """
-  del num_q_heads, num_kv_heads  # Local head counts come from operand shapes.
-  replica = make_chunked_replica(
-      sm_scale=sm_scale,
-      page_size=page_size,
-      out_dtype=out_dtype,
-      compute_dtype=compute_dtype,
-  )
-
-  @jax.custom_vjp
-  def diff_rpa(q, k, v, kv_cache, kv_len, q_len, page_indices):
-    return kernel_fn(q, k, v, kv_cache, kv_len, q_len, page_indices)
-
-  def _fwd(q, k, v, kv_cache, kv_len, q_len, page_indices):
-    out = diff_rpa(q, k, v, kv_cache, kv_len, q_len, page_indices)
-    return out, (q, k, v, kv_cache, kv_len, q_len, page_indices)
-
-  def _bwd(res, g):
-    q, k, v, kv_cache, kv_len, q_len, page_indices = res
-    g_out, g_cache = g
-    T = q.shape[0]  # pylint: disable=invalid-name
-    ctx = kv_len - q_len
-
-    def f(q_, k_, v_, cache_):
-      return replica(q_, k_, v_, cache_, kv_len, q_len, page_indices)
-
-    _, vjp = jax.vjp(f, q, k, v, kv_cache)
-    dq, dk, dv, dcache_attn = vjp(g_out.astype(q.dtype))
-    # dcache_attn already lands on context slots in PAGED layout (replica
-    # gathers via jnp indexing => JAX derives the scatter transpose) -- G2x2
-    # form A ≡ form B proven.
-
-    # g[1] routing (G2x3): this chunk's written slots fold into dk/dv; the rest
-    # passes through to the incoming cache; written slots zeroed in the
-    # pass-through.
-    pos = ctx + jnp.arange(T)  # logical pos of chunk rows
-    pg = page_indices[pos // page_size]
-    off = pos % page_size
-    row_ok = jnp.arange(T) < q_len
-    gk = g_cache[pg, off, :, 0]
-    gv = g_cache[pg, off, :, 1]
-    zero = jnp.zeros_like(gk)
-    dk = dk + jnp.where(row_ok[:, None, None], gk, zero)
-    dv = dv + jnp.where(row_ok[:, None, None], gv, zero)
-    dcache = g_cache
-    dcache = dcache.at[pg, off, :, 0].set(
-        jnp.where(row_ok[:, None, None], zero, gk)
-    )
-    dcache = dcache.at[pg, off, :, 1].set(
-        jnp.where(row_ok[:, None, None], zero, gv)
-    )
-    dcache = dcache + dcache_attn
-    return dq, dk, dv, dcache, None, None, None
-
-  diff_rpa.defvjp(_fwd, _bwd)
-  return diff_rpa
-
-
 def make_diff_rpa_chunked_ragged(
     kernel_fn,
     *,
@@ -278,14 +191,12 @@ def make_diff_rpa_chunked_ragged(
     n_seqs_max = kv_lens.shape[0]
     bpr = page_indices.shape[0] // n_seqs_max
     T = q.shape[0]  # pylint: disable=invalid-name
-    # Static window of one sequence's rows (F1b: differentiate each sequence
-    # on its own rows, not on the whole flattened buffer).
+    # Static window of one sequence's rows: differentiate each sequence on its
+    # own rows rather than on the whole flattened buffer.
     L = T if max_q_len is None else min(int(max_q_len), T)  # pylint: disable=invalid-name
-    # Event 21 (root cause of the compile stall): defaulting to n_seqs_max=64
-    # expands backward to 64 sequences x 64 layers = 4096 replica VJPs. Trace
-    # time grew from 0.014s to 151s and compilation did not converge. Default
-    # to one sequence; callers must explicitly set CANON_VJP2_MAX_SEQS for
-    # multi-sequence workloads.
+    # Unrolling all `n_seqs_max` sequences (e.g. 64 across 64 layers) blows up
+    # trace/compile time; default to 1 sequence unless `CANON_VJP2_MAX_SEQS` is
+    # explicitly set for multi-sequence workloads.
     # TODO(tunix-dev): Derive active sequence count dynamically or via lax.scan
     # instead of defaulting CANON_VJP2_MAX_SEQS to 1.
     n_active = int(os.environ.get(MAX_SEQS_ENV, "1"))
@@ -299,7 +210,7 @@ def make_diff_rpa_chunked_ragged(
     # cotangent routes into dk/dv and must not pass through to the input cache.
     # The mask is built per slot of each sequence's page table and merged with
     # a scatter-max, which is order independent, so neither a padded (clamped)
-    # row nor a duplicated page-table entry can undo the zeroing (F1a).
+    # row nor a duplicated page-table entry can undo the zeroing.
     written = jnp.zeros(kv_cache.shape[:2], jnp.bool_)
     slot_pos = jnp.arange(bpr * page_size, dtype=jnp.int32).reshape(
         bpr, page_size
