@@ -29,7 +29,7 @@ class DummyLearner(rl_learner.RLLearner[DummyConfig]):
     pass
 
   def _compute_trajectory_ids(self, example, steps):
-    return [''] * len(example['prompts'])
+    return [f'{steps}_{i}' for i in range(len(example['prompts']))]
 
   def _num_iterations(self):
     return 1
@@ -38,18 +38,14 @@ class DummyLearner(rl_learner.RLLearner[DummyConfig]):
     return 1
 
 
-_PER_HOST_SWITCHES = ('TUNIX_PER_HOST_LEARNER', 'TUNIX_PER_HOST_SAFE_LOGPS')
-
-
 @contextlib.contextmanager
-def _per_host_env(process_count, **switches):
-  """Sets exactly `switches` and fakes `process_count` JAX processes."""
-  with mock.patch.dict(os.environ), mock.patch.object(
+def _processes(process_count, process_index=0):
+  """Fakes `process_count` JAX processes, this one being `process_index`."""
+  with mock.patch.object(
       rl_learner.jax, 'process_count', return_value=process_count
+  ), mock.patch.object(
+      rl_learner.jax, 'process_index', return_value=process_index
   ):
-    for name in _PER_HOST_SWITCHES:
-      os.environ.pop(name, None)
-    os.environ.update(switches)
     yield
 
 
@@ -59,12 +55,17 @@ def _mesh(fsdp):
   return mesh
 
 
-def _mock_engine(actor_mesh, rollout_mesh):
-  config = rl_engine_lib.RLTrainingConfig(
-      actor_optimizer=optax.sgd(1e-3),
-      eval_every_n_steps=1,
-      max_steps=1,
-  )
+def _mock_engine(
+    actor_mesh, rollout_mesh, host_local_rollout=False, **training_config
+):
+  config = rl_engine_lib.RLTrainingConfig(**(
+      dict(
+          actor_optimizer=optax.sgd(1e-3),
+          eval_every_n_steps=1,
+          max_steps=1,
+      )
+      | training_config
+  ))
   engine = mock.MagicMock()
   engine.actor_trainer.model = DummyModel()
   engine.rollout.model.return_value = DummyModel()
@@ -75,25 +76,26 @@ def _mock_engine(actor_mesh, rollout_mesh):
   }
   # Separate mesh objects stand for actor and rollout on different devices.
   engine.is_colocated.return_value = actor_mesh is rollout_mesh
+  engine.is_host_local_rollout = host_local_rollout
   engine.actor_trainer.train_steps = 0
   engine.actor_trainer.iter_steps = 0
   return engine
 
 
-def _learner(engine):
+def _learner(engine, **algo_config):
   return DummyLearner(
       rl_engine=engine,
-      algo_config=DummyConfig(),
+      algo_config=DummyConfig(**algo_config),
       reward_fns=lambda prompts, completions, **kwargs: [1.0] * len(prompts),
   )
 
 
 class PerHostLearnerTest(parameterized.TestCase):
-  """The per-host learner (TUNIX_PER_HOST_LEARNER=1) with a mock engine."""
+  """The per-host learner (`RLEngine.is_host_local_rollout`), mock engine."""
 
   def test_separate_meshes_load_data_synchronously(self):
     engine = _mock_engine(_mesh(2), _mesh(2))
-    with _per_host_env(2):
+    with _processes(2):
       learner = _learner(engine)
     # Not colocated: asynchronous rollout is on without the per-host learner.
     self.assertTrue(learner.can_enable_async_rollout)
@@ -104,7 +106,8 @@ class PerHostLearnerTest(parameterized.TestCase):
       return mock.MagicMock()
 
     engine.actor_trainer.train_steps = 1  # Stop after one global step.
-    with _per_host_env(2, TUNIX_PER_HOST_LEARNER='1'), mock.patch.object(
+    engine.is_host_local_rollout = True
+    with _processes(2), mock.patch.object(
         learner.executor, 'submit', side_effect=fake_submit
     ) as submit:
       with self.assertLogs(level='WARNING') as logs:
@@ -113,6 +116,34 @@ class PerHostLearnerTest(parameterized.TestCase):
     self.assertIn('asynchronous rollout is turned off', '\n'.join(logs.output))
     submit.assert_called_once()
     self.assertIs(submit.call_args.kwargs['async_loading'], False)
+
+  @parameterized.named_parameters(
+      # (full_batch_size, mini_batch_size) of every process.
+      ('stock', False, (8, 4)),
+      ('host_local_rollout', True, (4, 2)),
+  )
+  def test_host_local_rollout_turns_on_the_per_host_learner(
+      self, host_local_rollout, batch_sizes
+  ):
+    mesh = _mesh(2)
+    engine = _mock_engine(
+        mesh, mesh, host_local_rollout=host_local_rollout, mini_batch_size=4
+    )
+    # The removed environment switches have no effect.
+    switches = {'TUNIX_PER_HOST_LEARNER': '1', 'TUNIX_PER_HOST_SAFE_LOGPS': '1'}
+    with _processes(2), mock.patch.dict(os.environ, switches):
+      learner = _learner(engine)
+      engine.actor_trainer.train_steps = 1  # Stop after one global step.
+      with mock.patch.object(learner, '_run_global_step') as run_global_step:
+        learner.train([{'prompts': [''] * 8}])
+    self.assertEqual(run_global_step.call_args.args[:2], batch_sizes)
+    reduce_calls = engine.reduce_metrics_across_processes.call_args_list
+    self.assertEqual(
+        reduce_calls,
+        [mock.call(), mock.call(include_current=True)]
+        if host_local_rollout
+        else [],
+    )
 
   def test_shard_batch_by_process_slices_tensor_like_columns(self):
     values = np.arange(4, dtype=np.float32)
@@ -137,37 +168,20 @@ class PerHostLearnerTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ('none', {}, []),
       ('reference_logps', {'beta': 0.04}, ['reference logprobs (beta=0.04)']),
-      (
-          'trainer_logps',
-          {'use_rollout_logps': False},
-          ['trainer logprobs (use_rollout_logps=False)'],
-      ),
-      # GRPOLearner skips trainer logprobs under score centering.
-      (
-          'score_centering',
-          {'use_rollout_logps': False, 'score_centering': True},
-          [],
-      ),
+      # GRPO's trainer logprob pass is GRPOLearner's, not the base learner's.
+      ('grpo_flags', {'use_rollout_logps': False, 'sampler_is': 'token'}, []),
   )
-  def test_trainer_side_logps_mirror_grpo(self, config, want):
+  def test_trainer_side_logps_passes(self, config, want):
     mesh = _mesh(2)
-    learner = DummyLearner(
-        rl_engine=_mock_engine(mesh, mesh),
-        algo_config=DummyConfig(**config),
-        reward_fns=lambda prompts, completions, **kwargs: [1.0] * len(prompts),
-    )
-    self.assertEqual(learner._per_host_trainer_side_logps(), want)
+    learner = _learner(_mock_engine(mesh, mesh), **config)
+    self.assertEqual(learner._trainer_side_logps_passes(), want)
 
-  @parameterized.named_parameters(
-      # TUNIX_PER_HOST_SAFE_LOGPS=1: rows x 2 processes must divide fsdp=4.
-      ('global_rows', {'TUNIX_PER_HOST_SAFE_LOGPS': '1'}, 4),
-      # Otherwise the process-local rows must divide fsdp=2 by themselves.
-      ('process_local_rows', {}, 2),
-  )
-  def test_eval_batches_must_divide_the_data_axis(self, switches, fsdp):
-    mesh = _mesh(fsdp)
-    with _per_host_env(2, TUNIX_PER_HOST_LEARNER='1', **switches):
-      learner = _learner(_mock_engine(mesh, mesh))
+  def test_eval_batches_must_divide_the_data_axis(self):
+    # Eval batches reach the trainer's eval step with leading_dim_factor=1:
+    # the process-local rows must divide fsdp=2 by themselves.
+    mesh = _mesh(2)
+    with _processes(2):
+      learner = _learner(_mock_engine(mesh, mesh, host_local_rollout=True))
       # 4 prompts: 2 rows per process.
       local = learner._shard_eval_batch_for_process(
           {'prompts': ['a', 'b', 'c', 'd']}
@@ -177,12 +191,42 @@ class PerHostLearnerTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, 'eval batch has 1 rows'):
         learner._shard_eval_batch_for_process({'prompts': ['e', 'f']})
 
-  def test_train_checks_eval_batches_and_unbatched_train_tails(self):
+  def test_logps_chunks_are_judged_by_their_global_rows(self):
+    # RLEngine globalises the logps chunks with leading_dim_factor=2: 2 local
+    # rows x 2 processes divide fsdp=4, although 2 rows alone do not.
     mesh = _mesh(4)
-    engine = _mock_engine(mesh, mesh)
-    with _per_host_env(
-        2, TUNIX_PER_HOST_LEARNER='1', TUNIX_PER_HOST_SAFE_LOGPS='1'
-    ):
+    with _processes(2):
+      learner = _learner(_mock_engine(mesh, mesh))
+      learner._check_per_host_data_axis(4, logps_micro_batch_size=2)
+      with self.assertRaisesRegex(
+          ValueError,
+          r'logps chunk has 1 rows; shard_input judges 2 \(local rows x 2'
+          r' processes\)',
+      ):
+        learner._check_per_host_data_axis(4, logps_micro_batch_size=1)
+      with self.assertRaisesRegex(
+          ValueError,
+          r'train micro-batch has 2 rows; shard_input judges 2'
+          r' \(process-local rows\)',
+      ):
+        learner._check_per_host_data_axis(2, logps_micro_batch_size=None)
+
+  def test_compound_data_axis_is_judged_by_its_size(self):
+    mesh = mock.MagicMock()
+    mesh.shape = {'dp': 2, 'fsdp': 2, 'tp': 2}
+    engine = _mock_engine(mesh, mesh, data_sharding_axis=(('dp', 'fsdp'), 'tp'))
+    with _processes(2):
+      learner = _learner(engine)
+      # The rows are sharded over ('dp', 'fsdp'): 4 shards; tp shards axis 1.
+      self.assertEqual(learner._data_axis_size(), 4)
+      learner._check_per_host_rows(4, 'train micro-batch')
+      with self.assertRaisesRegex(ValueError, 'not divisible by the data axis'):
+        learner._check_per_host_rows(2, 'train micro-batch')
+
+  def test_train_checks_eval_batches_and_unbatched_train_tails(self):
+    mesh = _mesh(2)
+    engine = _mock_engine(mesh, mesh, host_local_rollout=True)
+    with _processes(2):
       learner = _learner(engine)
       engine.actor_trainer.train_steps = 1  # Stop after one global step.
       with mock.patch.object(learner, '_run_global_step') as run_global_step:
@@ -191,8 +235,8 @@ class PerHostLearnerTest(parameterized.TestCase):
             [{'prompts': [''] * 4}, {'prompts': [''] * 2}],
         )
       train_iterator, eval_ds = run_global_step.call_args.args[4:6]
-      # The configured train micro-batch (8 prompts) is fine, the smaller last
-      # batch is not.
+      # The configured train micro-batch (8 prompts, 4 per process) is fine,
+      # the smaller last batch is not.
       self.assertLen(next(train_iterator)['prompts'], 4)
       with self.assertRaisesRegex(ValueError, 'train batch has 1 rows'):
         next(train_iterator)
@@ -200,6 +244,36 @@ class PerHostLearnerTest(parameterized.TestCase):
       self.assertLen(next(eval_batches)['prompts'], 2)
       with self.assertRaisesRegex(ValueError, 'eval batch has 1 rows'):
         next(eval_batches)
+
+  @parameterized.named_parameters(
+      ('divides', 4, None),
+      # 1 local prompt per chunk: 1 row x 2 processes does not divide fsdp=4.
+      ('does_not_divide', 2, 'reference/trainer logps chunk has 1 rows'),
+  )
+  def test_reference_logps_need_no_extra_switch(
+      self, compute_logps_micro_batch_size, error
+  ):
+    # With beta != 0 the reference logprobs run on the trainer side; RLEngine
+    # scores every process's own rows under host-local rollout by itself.
+    mesh = _mesh(4)
+    engine = _mock_engine(
+        mesh,
+        mesh,
+        host_local_rollout=True,
+        mini_batch_size=16,
+        train_micro_batch_size=8,
+        compute_logps_micro_batch_size=compute_logps_micro_batch_size,
+    )
+    with _processes(2):
+      learner = _learner(engine, beta=0.04)
+      engine.actor_trainer.train_steps = 1  # Stop after one global step.
+      with mock.patch.object(learner, '_run_global_step'):
+        if error:
+          with self.assertRaisesRegex(ValueError, error):
+            learner.train([{'prompts': [''] * 16}])
+        else:
+          learner.train([{'prompts': [''] * 16}])
+          self.assertEqual(learner._compute_logps_micro_batch_size, 2)
 
 
 class RLLearnerTest(parameterized.TestCase):
@@ -234,6 +308,7 @@ class RLLearnerTest(parameterized.TestCase):
     actor_model = DummyModel()
     rollout_model = DummyModel()
     mock_engine = mock.MagicMock()
+    mock_engine.is_host_local_rollout = False
     mock_engine.actor_trainer.model = actor_model
     mock_engine.rollout.model.return_value = rollout_model
     mock_engine.cluster_config.training_config = config
@@ -281,6 +356,7 @@ class RLLearnerTest(parameterized.TestCase):
     actor_model = DummyModel()
     rollout_model = DummyModel()
     mock_engine = mock.MagicMock()
+    mock_engine.is_host_local_rollout = False
     mock_engine.actor_trainer.model = actor_model
     mock_engine.rollout.model.return_value = rollout_model
     mock_engine.cluster_config.training_config = config
@@ -315,6 +391,7 @@ class RLLearnerTest(parameterized.TestCase):
         max_steps=10,
     )
     mock_engine = mock.MagicMock()
+    mock_engine.is_host_local_rollout = False
     mock_engine.actor_trainer.model = DummyModel()
     mock_engine.rollout.model.return_value = DummyModel()
     mock_engine.cluster_config.training_config = config
