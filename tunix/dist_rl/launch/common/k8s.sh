@@ -596,7 +596,9 @@ case "${COMMAND}" in
     stop_trainer
     stop_rollout
     start_orchestrator
-    start_trainer
+    if runs_trainer_node; then
+      start_trainer
+    fi
     start_rollout
     if is_true "${OTEL_ENABLE}"; then
       ensure_otel_dashboard "${RUN_ID}"
@@ -615,6 +617,10 @@ case "${COMMAND}" in
     fi
     ;;
   trainer)
+    if ! runs_trainer_node; then
+      echo "Error: run_mode=eval starts no trainer; the 'trainer' command needs run_mode=train." >&2
+      exit 1
+    fi
     stop_trainer
     start_trainer
     ;;

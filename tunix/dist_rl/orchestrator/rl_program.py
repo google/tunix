@@ -223,7 +223,7 @@ def _generation_metrics(
 # Rollouts named per step in the `[rollout] ... slowest` log line.
 _NUM_SLOWEST_ROLLOUTS_LOGGED = 3
 
-# Trajectory metadata that `_score_group` does not forward to reward functions:
+# Trajectory metadata that `score_group` does not forward to reward functions:
 # keys it already passes explicitly, plus orchestration plumbing that the engine
 # and rollout workers attach to every trajectory (lineage telemetry, environment
 # construction config, MoE routing replay arrays, and the group size, which
@@ -429,6 +429,88 @@ class RLStepResult:
   advantage_mean: float = 0.0
   advantage_std: float = 0.0
   train_result: Any = None
+
+
+def score_group(
+    group: Sequence[datatypes.TrajectoryItem],
+    *,
+    reward_manager: reward_manager_lib.AbstractRewardManager,
+    mode: Mode,
+) -> tuple[list[float], RewardLogMetrics]:
+  """Scores a trajectory group via `reward_manager`.
+
+  Shared by training (`StandardRLProgram`) and evaluation
+  (`eval_program.evaluate`), so both score a trajectory the same way.
+
+  Skips reward evaluation or extraction for failed, timed-out, or masked-out
+  trajectories (`not item.is_valid`), assigning them `0.0`: although their
+  payloads still go through trainer fwd/bwd to keep static batch shapes, their
+  advantage and completion_mask are zeroed out, so scoring them is wasted work
+  (and an aborted trajectory may lack a user turn or `trajectory_reward`).
+
+  Forwards prompt text (`datatypes.prompt_text(conversation_text)`), assistant
+  completions (`datatypes.assistant_text(conversation_text)`), environment
+  `trajectory_rewards`, and the non-plumbing `metadata` fields shared by all
+  valid items to `reward_manager`. Also returns the reward manager's
+  `log_metrics` entries that carry an aggregation function, for the caller to
+  reduce over a training step (`_collect_and_log_step_metrics`) or an
+  evaluation pass.
+
+  Args:
+    group: Sequence of `TrajectoryItem`s in the group.
+    reward_manager: The reward manager to score with.
+    mode: Passed to the reward functions as `mode`.
+
+  Returns:
+    A `(rewards, log_metrics)` tuple aligned with `group` (`0.0` for invalid
+    items).
+
+  Raises:
+    KeyError: If any valid item's `traj` is missing `"conversation_text"` or
+      `"trajectory_reward"`.
+    TypeError: If `conversation_text` or `traj` does not match the Token-mode
+      schema.
+    ValueError: If `conversation_text` contains no `"user"` message.
+  """
+  valid_items = [item for item in group if item.is_valid]
+  if not valid_items:
+    return [0.0] * len(group), {}
+  prompts = [
+      datatypes.prompt_text(item.traj["conversation_text"])
+      for item in valid_items
+  ]
+  completions = [
+      datatypes.assistant_text(item.traj["conversation_text"])
+      for item in valid_items
+  ]
+  trajectory_rewards = [_extract_reward(item) for item in valid_items]
+  metadata_keys = [
+      k
+      for k in valid_items[0].metadata
+      if k not in _NON_REWARD_METADATA_KEYS
+      and all(k in item.metadata for item in valid_items)
+  ]
+  reward_kwargs: dict[str, list[Any]] = {
+      k: [item.metadata[k] for item in valid_items] for k in metadata_keys
+  }
+  rewards_info = reward_manager(
+      prompts=prompts,
+      completions=completions,
+      trajectory_rewards=trajectory_rewards,
+      mode=str(mode),
+      **reward_kwargs,
+  )
+  log_metrics: RewardLogMetrics = {
+      name: (value, agg_fn)
+      for name, (value, agg_fn) in rewards_info["log_metrics"].items()
+      if agg_fn is not None
+  }
+  valid_rewards = iter(rewards_info["rewards"])
+  rewards = [
+      float(next(valid_rewards)) if item.is_valid else 0.0 for item in group
+  ]
+  return rewards, log_metrics
+
 
 
 class RLProgram(abc.ABC):
@@ -1083,78 +1165,6 @@ class StandardRLProgram(RLProgram):
       # NB: We currently assume it's safe to silently drop partial groups upon EOF.
       await self.raw_q.close()
 
-  def _score_group(
-      self,
-      group: Sequence[datatypes.TrajectoryItem],
-  ) -> tuple[list[float], RewardLogMetrics]:
-    """Scores a trajectory group via `self.reward_manager`.
-
-    Skips reward evaluation or extraction for failed, timed-out, or masked-out
-    trajectories (`not item.is_valid`), assigning them `0.0`: although their
-    payloads still go through trainer fwd/bwd to keep static batch shapes, their
-    advantage and completion_mask are zeroed out, so scoring them is wasted work
-    (and an aborted trajectory may lack a user turn or `trajectory_reward`).
-
-    Forwards prompt text (`datatypes.prompt_text(conversation_text)`), assistant
-    completions (`datatypes.assistant_text(conversation_text)`), environment
-    `trajectory_rewards`, and the non-plumbing `metadata` fields shared by all
-    valid items to `self.reward_manager`. Also returns the reward manager's
-    `log_metrics` entries that carry an aggregation function, which
-    `_collect_and_log_step_metrics` reduces once per training step.
-
-    Args:
-      group: Sequence of `TrajectoryItem`s in the group.
-
-    Returns:
-      A `(rewards, log_metrics)` tuple aligned with `group` (`0.0` for invalid
-      items).
-
-    Raises:
-      KeyError: If any valid item's `traj` is missing `"conversation_text"` or
-        `"trajectory_reward"`.
-      TypeError: If `conversation_text` or `traj` does not match the Token-mode
-        schema.
-      ValueError: If `conversation_text` contains no `"user"` message.
-    """
-    valid_items = [item for item in group if item.is_valid]
-    if not valid_items:
-      return [0.0] * len(group), {}
-    prompts = [
-        datatypes.prompt_text(item.traj["conversation_text"])
-        for item in valid_items
-    ]
-    completions = [
-        datatypes.assistant_text(item.traj["conversation_text"])
-        for item in valid_items
-    ]
-    trajectory_rewards = [_extract_reward(item) for item in valid_items]
-    metadata_keys = [
-        k
-        for k in valid_items[0].metadata
-        if k not in _NON_REWARD_METADATA_KEYS
-        and all(k in item.metadata for item in valid_items)
-    ]
-    reward_kwargs: dict[str, list[Any]] = {
-        k: [item.metadata[k] for item in valid_items] for k in metadata_keys
-    }
-    rewards_info = self.reward_manager(
-        prompts=prompts,
-        completions=completions,
-        trajectory_rewards=trajectory_rewards,
-        mode=str(self.mode),
-        **reward_kwargs,
-    )
-    log_metrics: RewardLogMetrics = {
-        name: (value, agg_fn)
-        for name, (value, agg_fn) in rewards_info["log_metrics"].items()
-        if agg_fn is not None
-    }
-    valid_rewards = iter(rewards_info["rewards"])
-    rewards = [
-        float(next(valid_rewards)) if item.is_valid else 0.0 for item in group
-    ]
-    return rewards, log_metrics
-
   def _build_scored_item(
       self,
       src_item: datatypes.TrajectoryItem,
@@ -1233,7 +1243,9 @@ class StandardRLProgram(RLProgram):
       is on and the group's rewards tie.
     """
     critique_start = time.monotonic()
-    rewards, group_reward_log_metrics = self._score_group(group)
+    rewards, group_reward_log_metrics = score_group(
+        group, reward_manager=self.reward_manager, mode=self.mode
+    )
     if (
         self.algo_config.drop_zero_variance_groups
         and advantages_lib.tied_rewards(

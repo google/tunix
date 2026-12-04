@@ -297,6 +297,11 @@ def finalize_dist_config(
   )
   cluster_targets = resolve_cluster_targets(hp)
   _validate_dist_invariants(hp, cluster_targets)
+  _finalize_eval_config(hp)
+  if hp.config["run_mode"] == "eval":
+    # The training config passed the checks above; the evaluation run turned
+    # weight sync off, which the targets carry.
+    cluster_targets = resolve_cluster_targets(hp)
   cluster = _mutable_section(hp, "cluster_config")
   local = cluster["local"]
   if (
@@ -1999,6 +2004,42 @@ def rollout_init_with_random_weights(hp: cli_config.HyperParameters) -> bool:
   return value
 
 
+def _reject_ray_multihost_rollout(
+    hp: cli_config.HyperParameters, setting: str
+) -> None:
+  """Rejects a Ray multi-host rollout for `setting`.
+
+  `setting` needs the rollout's live model weights in the rollout process,
+  which an `inprocess_vllm` rollout behind an external executor does not have.
+
+  Args:
+    hp: Loaded configuration.
+    setting: The setting that needs the weights in-process, for the error.
+
+  Raises:
+    ValueError: If the rollout runs on a Ray multi-host backend.
+  """
+  multihost_env = (
+      role_env(hp)["rollout"].get("TPU_MULTIHOST_BACKEND", "").strip()
+  )
+  if multihost_env:
+    raise ValueError(
+        f"{setting} does not support"
+        " cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND="
+        f"{multihost_env!r}: inprocess_vllm cannot bind live local model"
+        " weights through an external executor."
+    )
+  cluster = hp.config_mapping("cluster_config")
+  rollout_yaml = str(cluster["k8s"]["rollout"]["jobset_yaml"])
+  if cluster["target"] == "k8s" and rollout_yaml.endswith(".ray.yaml"):
+    raise ValueError(
+        f"{setting} does not support Ray rollout"
+        f" template cluster_config.k8s.rollout.jobset_yaml={rollout_yaml!r}"
+        " (which sets TPU_MULTIHOST_BACKEND=ray); use a non-Ray template such"
+        " as 'jobset.mcjax.yaml' or 'jobset.pathways.yaml'."
+    )
+
+
 def _validate_fs_rollout_deployment(
     hp: cli_config.HyperParameters, mode: str
 ) -> None:
@@ -2011,25 +2052,7 @@ def _validate_fs_rollout_deployment(
         " actor_model_config.model_name and rollout_model_config.model_name;"
         f" got {actor_name!r} and {rollout_name!r}."
     )
-  multihost_env = (
-      role_env(hp)["rollout"].get("TPU_MULTIHOST_BACKEND", "").strip()
-  )
-  if multihost_env:
-    raise ValueError(
-        f"weight_sync_config.mode={mode!r} does not support"
-        " cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND="
-        f"{multihost_env!r}: inprocess_vllm cannot bind live local model"
-        " weights through an external executor."
-    )
-  cluster = hp.config_mapping("cluster_config")
-  rollout_yaml = str(cluster["k8s"]["rollout"]["jobset_yaml"])
-  if cluster["target"] == "k8s" and rollout_yaml.endswith(".ray.yaml"):
-    raise ValueError(
-        f"weight_sync_config.mode={mode!r} does not support Ray rollout"
-        f" template cluster_config.k8s.rollout.jobset_yaml={rollout_yaml!r}"
-        " (which sets TPU_MULTIHOST_BACKEND=ray); use a non-Ray template such"
-        " as 'jobset.mcjax.yaml' or 'jobset.pathways.yaml'."
-    )
+  _reject_ray_multihost_rollout(hp, f"weight_sync_config.mode={mode!r}")
 
 
 _FS_VALID_VLLM_DTYPES: Final[frozenset[str]] = frozenset({
@@ -2491,6 +2514,185 @@ _CHAT_PARSER_REASONING_EFFORTS: Final[tuple[str, ...]] = get_args(
 )
 
 
+_RUN_MODES: Final[tuple[str, ...]] = ("train", "eval")
+
+
+def eval_checkpoint_path(hp: cli_config.HyperParameters) -> str | None:
+  """Returns the checkpoint an evaluation's rollout workers load at startup.
+
+  Args:
+    hp: Resolved configuration.
+
+  Returns:
+    `<eval_config.checkpoint_dir>/<eval_config.checkpoint_step>`, or None when
+    the run is a training run or evaluates the weights the rollout workers
+    start with.
+  """
+  eval_config = hp.config_mapping("eval_config")
+  if hp.config["run_mode"] != "eval" or eval_config["checkpoint_step"] is None:
+    return None
+  return os.path.join(
+      str(eval_config["checkpoint_dir"]), str(eval_config["checkpoint_step"])
+  )
+
+
+def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
+  """Turns a training config into the config of its evaluation run.
+
+  An evaluation runs the orchestrator and the rollout workers only, so the
+  settings that need a trainer or a reference worker are resolved away: weight
+  sync is off, no reference inference worker runs, and the training-only
+  rollout settings (router replay, the overlong filter) are off. The rollout
+  workers sample at `eval_config.temperature`, and serve the checkpoint they
+  load at startup or the weights they start with.
+
+  Args:
+    hp: Configuration that passed the training checks; updated in place.
+
+  Raises:
+    NotImplementedError: If the run evaluates a checkpoint that its rollout
+      workers cannot load.
+    ValueError: If the rollout workers would evaluate random weights.
+  """
+  eval_config = hp.config_mapping("eval_config")
+  rollout_model = hp.config_mapping("rollout_model_config")
+  rollout_engine = hp.config["rollout_engine"]
+  maxtext_rollout = rollout_model["model_source"] == "maxtext"
+  vllm = _mutable_section(hp, "vllm_config")
+  if eval_config["checkpoint_step"] is not None:
+    # TODO(noghabi): Load checkpoints into the other rollouts:
+    # - `rollout_engine: vllm`, which the MaxText recipes train with. Its
+    #   weights live in the vLLM engine process, so the TPU worker there has
+    #   to load the checkpoint.
+    # - Checkpoints of the Tunix trainer. A vLLM rollout cannot read its Orbax
+    #   parameter tree; evaluate the Hugging Face safetensors that
+    #   `CheckpointManager.export_safetensors` writes.
+    # - LoRA checkpoints.
+    if (
+        not maxtext_rollout
+        or rollout_engine != "inprocess_vllm"
+        or rollout_model["lora_config"]
+    ):
+      raise NotImplementedError(
+          "run_mode=eval can only load a MaxText training checkpoint into a"
+          " MaxText inprocess_vllm rollout without LoRA"
+          " (rollout_model_config.model_source='maxtext',"
+          " rollout_engine='inprocess_vllm'); got model_source="
+          f"{rollout_model['model_source']!r}, rollout_engine="
+          f"{rollout_engine!r}, lora_config={rollout_model['lora_config']!r}."
+          " Leave eval_config.checkpoint_dir and eval_config.checkpoint_step"
+          " unset to evaluate the weights the rollout workers start with."
+      )
+    # Each rollout worker loads the checkpoint into its in-process weights.
+    _reject_ray_multihost_rollout(hp, "eval_config.checkpoint_step")
+    # The rollout starts from random weights, which the checkpoint replaces
+    # before the worker registers.
+    vllm["init_with_random_weights"] = True
+  elif maxtext_rollout and rollout_engine != "vanilla":
+    raise ValueError(
+        "run_mode=eval without a checkpoint would evaluate random weights: a"
+        " MaxText vLLM rollout loads none by itself. Set"
+        " eval_config.checkpoint_dir and eval_config.checkpoint_step."
+    )
+  elif vllm["init_with_random_weights"]:
+    raise ValueError(
+        "run_mode=eval with vllm_config.init_with_random_weights=true would"
+        " evaluate random weights: no trainer runs to sync any. Set it to"
+        " false or null."
+    )
+  _mutable_section(hp, "rollout_config")["temperature"] = float(
+      eval_config["temperature"]
+  )
+  # Training-only rollout settings: router replay, and the overlong filter,
+  # which would zero the masks of truncated attempts so they score 0.
+  vllm["return_routed_experts"] = False
+  _mutable_section(hp, "agentic_grpo_config")["overlong_filter"] = False
+  weight_sync = _mutable_section(hp, "weight_sync_config")
+  weight_sync["mode"] = common_datatypes.WeightSyncMode.NONE.value
+  # `auto_h2d=false` is a Raiden setting, which `RolloutConfig` rejects
+  # without Raiden.
+  weight_sync["raiden"]["auto_h2d"] = True
+  _mutable_section(hp, "cluster_config")["run_inference_node"] = False
+
+
+def _finalize_eval_config(hp: cli_config.HyperParameters) -> None:
+  """Checks `run_mode` and `eval_config`, and resolves an evaluation run.
+
+  Runs after the training checks: an evaluation run takes the training run's
+  config plus `run_mode=eval`, so that config must be valid for training too.
+
+  Args:
+    hp: Loaded configuration; updated in place.
+
+  Raises:
+    TypeError: If an `eval_config` setting has the wrong type.
+    ValueError: If `run_mode` or an `eval_config` setting is invalid.
+    NotImplementedError: See `_resolve_eval_run`.
+  """
+  run_mode = hp.config["run_mode"]
+  _check_choice("run_mode", run_mode, _RUN_MODES)
+  eval_config = hp.config_mapping("eval_config")
+  attempts = eval_config["attempts_per_prompt"]
+  if not _is_int(attempts) or attempts < 1:
+    raise ValueError(
+        "eval_config.attempts_per_prompt must be an int >= 1, got"
+        f" {attempts!r}."
+    )
+  temperature = eval_config["temperature"]
+  if (
+      isinstance(temperature, bool)
+      or not isinstance(temperature, (int, float))
+      or not math.isfinite(temperature)
+      or temperature < 0
+  ):
+    raise ValueError(
+        "eval_config.temperature must be a finite number >= 0, got"
+        f" {temperature!r}."
+    )
+  if attempts > 1 and temperature == 0:
+    raise ValueError(
+        f"eval_config.attempts_per_prompt={attempts} needs"
+        " eval_config.temperature > 0: greedy attempts of one prompt are all"
+        " the same."
+    )
+  if not isinstance(eval_config["data_config"], Mapping):
+    raise TypeError(
+        "eval_config.data_config must be a mapping, got"
+        f" {eval_config['data_config']!r}."
+    )
+  if not isinstance(eval_config["fail_on_failed_attempts"], bool):
+    raise TypeError(
+        "eval_config.fail_on_failed_attempts must be a bool, got"
+        f" {eval_config['fail_on_failed_attempts']!r}."
+    )
+  checkpoint_dir = eval_config["checkpoint_dir"]
+  checkpoint_step = eval_config["checkpoint_step"]
+  if not isinstance(checkpoint_dir, str):
+    raise TypeError(
+        f"eval_config.checkpoint_dir must be a str, got {checkpoint_dir!r}."
+    )
+  if checkpoint_step is not None and (
+      not _is_int(checkpoint_step) or checkpoint_step < 0
+  ):
+    raise ValueError(
+        "eval_config.checkpoint_step must be null or an int >= 0, got"
+        f" {checkpoint_step!r}."
+    )
+  if checkpoint_dir != checkpoint_dir.strip():
+    raise ValueError(
+        "eval_config.checkpoint_dir must not start or end with whitespace,"
+        f" got {checkpoint_dir!r}."
+    )
+  if bool(checkpoint_dir) != (checkpoint_step is not None):
+    raise ValueError(
+        "eval_config.checkpoint_dir and eval_config.checkpoint_step must be"
+        f" set together or not at all; got checkpoint_dir={checkpoint_dir!r},"
+        f" checkpoint_step={checkpoint_step!r}."
+    )
+  if run_mode == "eval":
+    _resolve_eval_run(hp)
+
+
 def _check_choice(key: str, value: object, choices: Sequence[str]) -> None:
   if value not in choices:
     raise ValueError(f"{key} must be one of {choices}, got {value!r}.")
@@ -2903,6 +3105,7 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
 
   exports: dict[str, object] = {
       "CLUSTER_TARGET": cluster["target"],
+      "RUN_MODE": hp.config["run_mode"],
       # Empty when the config names a task (`task_config_error`).
       "TASK_CONFIG_ERROR": task_config_error(hp),
       "EXECUTION_PLACEMENT": cluster_targets.placement.value,

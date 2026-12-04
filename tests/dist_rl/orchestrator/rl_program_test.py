@@ -7649,7 +7649,9 @@ class RLProgramTest(absltest.TestCase):
   def test_collect_and_log_step_metrics_logs_invalid_trajectory_frac(self):
     program = self._create_program()
     items = self._masked_metrics_items()
-    _, reward_log_metrics = program._score_group(items)
+    _, reward_log_metrics = rl_program.score_group(
+        items, reward_manager=program.reward_manager, mode=program.mode
+    )
 
     program._collect_and_log_step_metrics(
         all_step_items=items,
@@ -8375,7 +8377,11 @@ class RLProgramTest(absltest.TestCase):
           ValueError,
           "Expected conversation_text to contain at least one 'user' message",
       ):
-        prog_no_user._score_group(no_user_items)
+        rl_program.score_group(
+            no_user_items,
+            reward_manager=prog_no_user.reward_manager,
+            mode=prog_no_user.mode,
+        )
       prog_no_user.close()
 
     asyncio.run(_run())

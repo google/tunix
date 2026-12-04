@@ -166,6 +166,19 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
       )
       self.raiden_sync_delegate = raiden_sync_delegate
 
+  def vllm_additional_config(self) -> dict[str, Any] | None:
+    """Returns the vLLM `additional_config` the engine is built with.
+
+    `config.rollout_vllm_additional_config` with the `additional_config` of
+    `config.rollout_vllm_kwargs` merged over it. A MaxText rollout model reads
+    its MaxText config from the `maxtext_config` entry.
+    """
+    kwargs = self.config.rollout_vllm_kwargs
+    return generate_utils.merge_additional_config(
+        self.config.rollout_vllm_additional_config,
+        kwargs["additional_config"] if "additional_config" in kwargs else None,
+    )
+
   def initialize(self) -> None:
     """Builds the vLLM engine from `config` on the first call."""
     if self.vllm_sampler is not None:
@@ -202,10 +215,8 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
     extra_kwargs = dict(config.rollout_vllm_kwargs)
     extra_kwargs.pop("server_mode", None)
     gpu_memory_utilization = extra_kwargs.pop("gpu_memory_utilization", None)
-    additional_config = generate_utils.merge_additional_config(
-        config.rollout_vllm_additional_config,
-        extra_kwargs.pop("additional_config", None),
-    )
+    additional_config = self.vllm_additional_config()
+    extra_kwargs.pop("additional_config", None)
     # TODO(tunix-dev): Share this engine-kwargs construction with
     # `VllmSampler.__init__` in one helper so the two samplers can't drift.
     engine_kwargs: dict[str, Any] = {

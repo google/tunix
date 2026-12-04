@@ -203,6 +203,25 @@ class LaunchScriptsTest(absltest.TestCase):
     # the orchestrator, gets the same config arguments.
     self.assertNotIn("inference_addr", res.stdout)
 
+  def test_local_eval_starts_the_rollout_and_the_orchestrator_only(self):
+    res = self._run_launch(
+        [
+            "--dry-run",
+            "cluster_config.target=local",
+            "run_mode=eval",
+            # In training, the KL penalty starts a reference worker.
+            "agentic_grpo_config.beta=0.04",
+            "cluster_config.local.inference_devices=4,5",
+        ],
+    )
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    self.assertNotIn("Trainer command:", res.stdout)
+    self.assertNotIn("Inference command:", res.stdout)
+    self.assertIn("Rollout command:", res.stdout)
+    self.assertIn("Orchestrator command:", res.stdout)
+    # Every node resolves the evaluation from the same arguments.
+    self.assertEqual(res.stdout.count("run_mode=eval"), 2)
+
   def test_local_dry_run_flag_does_not_launch(self):
     res = self._run_launch([
         "--dry-run",
@@ -591,6 +610,29 @@ class LaunchScriptsTest(absltest.TestCase):
     self.assertEqual(res_persistence.returncode, 0, msg=res_persistence.stderr)
     self.assertIn("ENABLE_PATHWAYS_PERSISTENCE=1", res_persistence.stdout)
     self.assertNotIn("ENABLE_PATHWAYS_PERSISTENCE=true", res_persistence.stdout)
+
+  def test_k8s_eval_starts_no_trainer(self):
+    eval_args = [
+        "--dry-run",
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=test-image",
+        "run_mode=eval",
+        # In training, the KL penalty needs a reference worker, which k8s.sh
+        # does not deploy.
+        "agentic_grpo_config.beta=0.04",
+    ]
+    res = self._run_launch(["start", *eval_args])
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    # A trainer left over from the training run is still deleted.
+    self.assertIn("kubectl delete jobset testuser-train -n default", res.stdout)
+    self.assertCountEqual(_dry_run_jobsets(res.stdout), ["testuser-orch"])
+    self.assertNotIn("nodes.trainer.main", res.stdout)
+    self.assertIn("nodes.rollout.main", res.stdout)
+
+    res = self._run_launch(["trainer", *eval_args])
+    self.assertNotEqual(res.returncode, 0)
+    self.assertIn("run_mode=eval starts no trainer", res.stderr)
+    self.assertNotIn("apiVersion:", res.stdout)
 
   def test_k8s_requires_tunix_image(self):
     res = self._run_launch([
