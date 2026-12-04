@@ -320,13 +320,11 @@ class MultiControllerRoutingTest(_MultiControllerTestCase):
   def test_leaf_spanning_processes_onto_local_devices_is_routed(self):
     leaf = _spanning(_named(self.src_mesh, 'data'))
     with mock.patch.object(jax, 'process_count', return_value=2):
-      # No environment flag: a stale one changes nothing.
-      with mock.patch.dict(os.environ, TUNIX_MULTI_CONTROLLER_RESHARD='0'):
-        self.assertTrue(
-            reshard._use_multicontroller_reshard(
-                {'w': leaf}, {'w': _named(self.dst_mesh)}
-            )
-        )
+      self.assertTrue(
+          reshard._use_multicontroller_reshard(
+              {'w': leaf}, {'w': _named(self.dst_mesh)}
+          )
+      )
       with mock.patch.object(
           reshard.env_utils, 'is_pathways_initialized', return_value=True
       ):

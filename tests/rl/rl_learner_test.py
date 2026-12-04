@@ -162,9 +162,7 @@ class PerHostLearnerTest(parameterized.TestCase):
     engine = _mock_engine(
         mesh, mesh, host_local_rollout=host_local_rollout, mini_batch_size=4
     )
-    # The removed environment switches have no effect.
-    switches = {'TUNIX_PER_HOST_LEARNER': '1', 'TUNIX_PER_HOST_SAFE_LOGPS': '1'}
-    with _processes(2) as gather, mock.patch.dict(os.environ, switches):
+    with _processes(2) as gather:
       learner = _learner(engine)
       engine.actor_trainer.train_steps = 1  # Stop after one global step.
       with mock.patch.object(learner, '_run_global_step') as run_global_step:

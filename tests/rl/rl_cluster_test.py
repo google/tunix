@@ -1676,12 +1676,10 @@ class RlEngineTokenInputTest(parameterized.TestCase):
     engine = self._fake_engine()
     mesh_cm = engine._get_mesh_and_logical_axis_rules_cm
     engine._get_mesh_and_logical_axis_rules_cm = mock.Mock(side_effect=mesh_cm)
-    # The removed TUNIX_ROLLOUT_NO_MESH_CONTEXT flag has no effect: under
-    # host-local rollout the ROLLOUT mesh is already this process's own.
-    with mock.patch.dict(os.environ, {'TUNIX_ROLLOUT_NO_MESH_CONTEXT': '1'}):
-      out = rl_engine_lib.RLEngine.generate(
-          engine, None, prompt_token_ids=[[0, 3]]
-      )
+    # Under host-local rollout the ROLLOUT mesh is already this process's own.
+    out = rl_engine_lib.RLEngine.generate(
+        engine, None, prompt_token_ids=[[0, 3]]
+    )
     engine._get_mesh_and_logical_axis_rules_cm.assert_called_once_with(
         rl_engine_lib.Role.ROLLOUT
     )
