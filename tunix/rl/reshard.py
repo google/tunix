@@ -424,6 +424,36 @@ def _mc_place(
   return outs
 
 
+def _mc_device_put_others(
+    leaves: Sequence[Any],
+    targets: Sequence[Any],
+    uses: collections.Counter[int],
+    *,
+    donate: bool,
+) -> tuple[list[Any], list[int]]:
+  """Moves with `jax.device_put` every leaf that `_mc_transfers` does not.
+
+  Args:
+    leaves: The source leaves.
+    targets: The target sharding of each leaf.
+    uses: How many leaves each source array (by id) is; only an array that is
+      one leaf is donated here.
+    donate: Whether the source leaves may be freed.
+
+  Returns:
+    The moved leaves, with None for each leaf that `_mc_transfers` moves, and
+    the indices of those leaves.
+  """
+  outs: list[Any] = [None] * len(leaves)
+  moved = []
+  for i, (x, sharding) in enumerate(zip(leaves, targets)):
+    if _mc_transfers(x, sharding):
+      moved.append(i)
+    else:
+      outs[i] = jax.device_put(x, sharding, donate=donate and uses[id(x)] == 1)
+  return outs, moved
+
+
 def _multicontroller_reshard(
     source: jaxtyping.PyTree, target: jaxtyping.PyTree, *, donate: bool
 ) -> jaxtyping.PyTree:
@@ -456,23 +486,16 @@ def _multicontroller_reshard(
   targets = treedef.flatten_up_to(target)
   # A tree may hold an array twice; it is freed only once nothing reads it.
   uses = collections.Counter(id(x) for x in leaves)
-  outs: list[Any] = [None] * len(leaves)
-  moved = []
-  for i, (x, sharding) in enumerate(zip(leaves, targets)):
-    if _mc_transfers(x, sharding):
-      moved.append(i)
-    else:
-      outs[i] = jax.device_put(x, sharding, donate=donate and uses[id(x)] == 1)
+  outs, moved = _mc_device_put_others(leaves, targets, uses, donate=donate)
   chunks = [
       [moved[j] for j in chunk]
       for chunk in _mc_chunks([leaves[i] for i in moved], _MC_CHUNK_BYTES)
   ]
   # The chunk after which each source array may be freed: the last one that
   # reads it, if only chunks read it.
-  free_after = {}
-  for k, chunk in enumerate(chunks):
-    for i in chunk:
-      free_after[id(leaves[i])] = k
+  free_after = {
+      id(leaves[i]): k for k, chunk in enumerate(chunks) for i in chunk
+  }
   moved_uses = collections.Counter(id(leaves[i]) for i in moved)
   for k, chunk in enumerate(chunks):
     chunk_leaves = [leaves[i] for i in chunk]

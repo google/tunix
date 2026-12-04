@@ -54,6 +54,34 @@ TConfig = TypeVar("TConfig", bound=algo_config_lib.AlgorithmConfig)
 _T = TypeVar("_T")
 
 
+def _shard_column(value: Any, rows: slice | np.ndarray, num_rows: int) -> Any:
+  """One process's rows of a batch column (see `shard_batch_by_process`).
+
+  Args:
+    value: A batch entry.
+    rows: This process's rows.
+    num_rows: The rows of the global batch.
+
+  Returns:
+    The `rows` of `value` if it is a batch-aligned column (a list, tuple or
+    tensor of `num_rows` rows), else `value` itself.
+  """
+  if isinstance(value, datatypes.TensorLike):
+    aligned = len(value.shape) > 0 and value.shape[0] == num_rows
+  else:
+    aligned = isinstance(value, (list, tuple)) and len(value) == num_rows
+  if not aligned:
+    return value
+  if isinstance(value, (np.ndarray, jax.Array)):
+    return value[rows]
+  if isinstance(value, datatypes.TensorLike):
+    # Other tensors (e.g. torch): a host copy, as the micro-batch iterator
+    # (`_create_micro_batch_iterator`) makes of them.
+    return np.asarray(value)[rows]
+  value = list(value)
+  return value[rows] if isinstance(rows, slice) else [value[i] for i in rows]
+
+
 def shard_batch_by_process(
     batch: TrainingInputT,
     process_index: int,
@@ -90,26 +118,9 @@ def shard_batch_by_process(
     rows = slice(process_index, None, process_count)
   else:
     rows = np.asarray(indices, dtype=np.int64)
-  out = {}
-  for key, value in batch.items():
-    if isinstance(value, datatypes.TensorLike):
-      aligned = len(value.shape) > 0 and value.shape[0] == num_rows
-    else:
-      aligned = isinstance(value, (list, tuple)) and len(value) == num_rows
-    if not aligned:
-      out[key] = value
-    elif isinstance(value, (np.ndarray, jax.Array)):
-      out[key] = value[rows]
-    elif isinstance(value, datatypes.TensorLike):
-      # Other tensors (e.g. torch): a host copy, as the micro-batch iterator
-      # (`_create_micro_batch_iterator`) makes of them.
-      out[key] = np.asarray(value)[rows]
-    else:
-      value = list(value)
-      out[key] = (
-          value[rows] if isinstance(rows, slice) else [value[i] for i in rows]
-      )
-  return out
+  return {
+      key: _shard_column(value, rows, num_rows) for key, value in batch.items()
+  }
 
 
 # Status of one process's data fetch, gathered by `_next_on_every_process`.

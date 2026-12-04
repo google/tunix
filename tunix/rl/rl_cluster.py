@@ -179,6 +179,31 @@ def _process_local_rows(
   return pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces, axis=0)
 
 
+def _merge_reduced_metrics(
+    metrics: MetricsT, reduced: dict[str, Any]
+) -> perf_metrics.GlobalMetrics:
+  """One buffer's metrics, with the global values of its reducible metrics.
+
+  Args:
+    metrics: The buffer's metrics, as buffered on this process.
+    reduced: The cross-process reduction of the buffer's reducible metrics
+      (those with a reducer), by name. Consumed.
+
+  Returns:
+    The metrics without a reducer as buffered, then the reduced metrics. A
+    reducible metric missing from `reduced` is dropped (on every process).
+  """
+  global_metrics = perf_metrics.GlobalMetrics()
+  for name, entry in metrics.items():
+    if entry[1] is None:
+      global_metrics[name] = entry
+    elif name in reduced:
+      global_metrics[name] = reduced.pop(name)
+    # Otherwise dropped on every process (a warning says why).
+  global_metrics.update(reduced)  # Only other processes had these.
+  return global_metrics
+
+
 @contextlib.contextmanager
 def _profile_scope(
     engine: Any,
@@ -1218,6 +1243,31 @@ class RLEngine:
     else:
       logging.info("Rollout string metric %s: %s", metric_name, value)
 
+  def _pending_metrics_buffers(
+      self, include_current: bool
+  ) -> dict[str, MetricsBuffer]:
+    """The buffers that `reduce_metrics_across_processes` reduces.
+
+    Args:
+      include_current: Also take the buffers of the current global step.
+
+    Returns:
+      Every buffer that is not reduced yet, of a completed step (or of the
+      current one), keyed `mode/step/occurrence`: the occurrence counts the
+      buffers of the same mode and step before it.
+    """
+    pending = {}
+    occurrences = collections.Counter()
+    for buf in self._buffered_train_metrics + self._buffered_eval_metrics:
+      if isinstance(buf.metrics, perf_metrics.GlobalMetrics) or (
+          not include_current and buf.global_steps >= self.global_steps
+      ):
+        continue
+      step_key = (buf.mode, buf.global_steps)
+      pending[f"{buf.mode}/{buf.global_steps}/{occurrences[step_key]}"] = buf
+      occurrences[step_key] += 1
+    return pending
+
   def reduce_metrics_across_processes(
       self, include_current: bool = False
   ) -> None:
@@ -1246,16 +1296,7 @@ class RLEngine:
     # Each pending buffer is named `mode/step/occurrence`, the same on every
     # process, and its metrics `mode/step/occurrence/name`, so that one
     # collective covers all of them whatever each process buffered.
-    pending = {}
-    occurrences = collections.Counter()
-    for buf in self._buffered_train_metrics + self._buffered_eval_metrics:
-      if isinstance(buf.metrics, perf_metrics.GlobalMetrics) or (
-          not include_current and buf.global_steps >= self.global_steps
-      ):
-        continue
-      step_key = (buf.mode, buf.global_steps)
-      pending[f"{buf.mode}/{buf.global_steps}/{occurrences[step_key]}"] = buf
-      occurrences[step_key] += 1
+    pending = self._pending_metrics_buffers(include_current)
     reducible = {
         f"{key}/{name}": entry
         for key, buf in pending.items()
@@ -1274,15 +1315,7 @@ class RLEngine:
       else:
         remote_only.add(key)
     for key, buf in pending.items():
-      global_metrics = perf_metrics.GlobalMetrics()
-      for name, entry in buf.metrics.items():
-        if entry[1] is None:
-          global_metrics[name] = entry
-        elif name in reduced[key]:
-          global_metrics[name] = reduced[key].pop(name)
-        # Otherwise dropped on every process (a warning says why).
-      global_metrics.update(reduced[key])  # Only other processes had these.
-      buf.metrics = global_metrics
+      buf.metrics = _merge_reduced_metrics(buf.metrics, reduced[key])
     if remote_only:
       logging.warning(
           "Host-local rollout: process %d has no metrics buffer for %s; their"
