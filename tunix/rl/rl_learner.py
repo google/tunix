@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Generic, Iterable, Iterator, List, Seque
 
 from absl import logging
 import jax
+from jax.experimental import multihost_utils
 import numpy as np
 from tunix.common import datatypes
 from tunix.perf.experimental import constants as perf_constants
@@ -50,6 +51,7 @@ RewardFn = Callable[..., List[float]]
 MetricFn = Callable[..., rl_engine_lib.MetricsT]
 
 TConfig = TypeVar("TConfig", bound=algo_config_lib.AlgorithmConfig)
+_T = TypeVar("_T")
 
 
 def shard_batch_by_process(
@@ -110,24 +112,139 @@ def shard_batch_by_process(
   return out
 
 
+# Status of one process's data fetch, gathered by `_next_on_every_process`.
+_FETCHED = 0
+_EXHAUSTED = 1
+_FAILED = 2
+
+
+def _allgather_fetch_status(status: int) -> np.ndarray:
+  """Gathers one fetch status from every JAX process, in process order.
+
+  This is a collective: every process must call it for the same fetch, from
+  the same thread and in the same order relative to its other multi-process
+  computations.
+
+  Args:
+    status: This process's status (`_FETCHED`, `_EXHAUSTED` or `_FAILED`).
+
+  Returns:
+    The status of every process, indexed by process index.
+  """
+  with jax.transfer_guard("allow"):
+    gathered = multihost_utils.process_allgather(np.asarray([status], np.int32))
+  return np.asarray(gathered).reshape(-1)
+
+
+def _next_on_every_process(iterator: Iterator[_T], what: str) -> _T:
+  """`next(iterator)`, stopping on every process when one process stops.
+
+  Under the per-host learner every process iterates its own shard of the data
+  and joins multi-process programs (trainer-side logprobs, train steps, the
+  metrics reduction) for every item. If one process ran out of data and left
+  the training loop while the others went on, its next collective would be
+  matched with theirs, and they would wait forever. So every fetch gathers
+  one status per process (fetched, exhausted or failed), and the item is used
+  only if every process fetched one: if a process is exhausted, every process
+  raises StopIteration; if one failed, it re-raises its error and the others
+  raise RuntimeError.
+
+  This is a collective (`_allgather_fetch_status`): every process must call it
+  for the same fetch, from the same thread.
+
+  Args:
+    iterator: This process's iterator.
+    what: The data, for messages.
+
+  Returns:
+    This process's next item.
+
+  Raises:
+    StopIteration: Some process's iterator is exhausted.
+    RuntimeError: Fetching failed on another process.
+  """
+  item, error, status = None, None, _FETCHED
+  try:
+    item = next(iterator)
+  except StopIteration:
+    status = _EXHAUSTED
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    error, status = e, _FAILED
+  statuses = _allgather_fetch_status(status)
+  failed = np.flatnonzero(statuses == _FAILED).tolist()
+  if failed:
+    if error is not None:
+      raise error
+    raise RuntimeError(
+        f"Per-host learner: loading {what} data failed on process(es)"
+        f" {failed}, so process {jax.process_index()} stops too."
+    )
+  exhausted = np.flatnonzero(statuses == _EXHAUSTED).tolist()
+  if exhausted:
+    if len(exhausted) < len(statuses):
+      logging.warning(
+          "Per-host learner: process(es) %s ran out of %s data before the"
+          " others; every process stops here.",
+          exhausted,
+          what,
+      )
+    raise StopIteration
+  return item  # pyrefly: ignore[bad-return]
+
+
+class _ProcessSyncedIterator(Generic[_T]):
+  """An iterator whose every `next` is `_next_on_every_process`.
+
+  Once it is exhausted, it stays exhausted without further collectives.
+  """
+
+  def __init__(self, iterator: Iterator[_T], what: str):
+    self._iterator = iterator
+    self._what = what
+    self._exhausted = False
+
+  def __iter__(self) -> _ProcessSyncedIterator[_T]:
+    return self
+
+  def __next__(self) -> _T:
+    if self._exhausted:
+      raise StopIteration
+    try:
+      return _next_on_every_process(self._iterator, self._what)
+    except StopIteration:
+      self._exhausted = True
+      raise
+
+
 class _ProcessShardedIterable:
-  """Re-iterable view of a batch iterable that yields this process's shards."""
+  """Re-iterable view of a batch iterable that yields this process's shards.
+
+  With `what` set, every iteration is a `_ProcessSyncedIterator`: it stops on
+  every process as soon as one process runs out of batches.
+  """
 
   def __init__(
       self,
       iterable: Iterable[TrainingInputT],
       shard_fn: Callable[[TrainingInputT], TrainingInputT],
+      what: str | None = None,
   ):
     self._iterable = iterable
     self._shard_fn = shard_fn
+    self._what = what
 
   def __iter__(self) -> Iterator[TrainingInputT]:
-    for batch in self._iterable:
-      yield self._shard_fn(batch)
+    shards = map(self._shard_fn, self._iterable)
+    if self._what is None:
+      return shards
+    return _ProcessSyncedIterator(shards, self._what)
 
 
 class RLLearner(abc.ABC, Generic[TConfig]):
   """Base class that should be extended by specific RL algorithms."""
+
+  # Whether `train` runs the per-host learner (host-local rollout).
+  _per_host_learner: bool = False
 
   def _uses_reward_model(self) -> bool:
     """Returns True if this learner scores completions via a reward model."""
@@ -550,6 +667,12 @@ class RLLearner(abc.ABC, Generic[TConfig]):
             if mode == rl_engine_lib.Mode.TRAIN
             else self._eval_iter_steps,
         )
+        if self._per_host_learner:
+          # Every process numbers its own rows from 0: without the process
+          # index, one id would name a different trajectory on every process.
+          trajectory_ids = [
+              f"p{jax.process_index()}-{t_id}" for t_id in trajectory_ids
+          ]
         assert "trajectory_ids" not in example
         example["trajectory_ids"] = trajectory_ids
 
@@ -667,6 +790,7 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     # divided by the process count, so one optimizer update still covers one
     # global mini-batch.
     per_host = self.rl_engine.is_host_local_rollout
+    self._per_host_learner = per_host
     local_size = self._per_host_size if per_host else (lambda size, _: size)
     if per_host:
       if self._packing_enabled:
@@ -693,7 +817,7 @@ class RLLearner(abc.ABC, Generic[TConfig]):
       )
       if eval_ds is not None:
         eval_ds = _ProcessShardedIterable(
-            eval_ds, self._shard_eval_batch_for_process
+            eval_ds, self._shard_eval_batch_for_process, what="eval"
         )
       self._rollout_micro_batch_size = local_size(
           self._training_config.rollout_micro_batch_size,
@@ -704,7 +828,10 @@ class RLLearner(abc.ABC, Generic[TConfig]):
           "compute_logps_micro_batch_size",
       )
     full_batch_iterator = iter(train_ds)
-    first_item = next(full_batch_iterator)
+    if per_host:
+      first_item = _next_on_every_process(full_batch_iterator, "train")
+    else:
+      first_item = next(full_batch_iterator)
     full_batch_size = len(first_item["prompts"])  # pyrefly: ignore[bad-argument-type]
     full_batch_iterator = itertools.chain([first_item], full_batch_iterator)
     # Initialize batch sizes.
@@ -794,6 +921,10 @@ class RLLearner(abc.ABC, Generic[TConfig]):
       train_iterator = self._create_micro_batch_iterator(
           full_batch_iterator, iterator_batch_size
       )
+    if per_host:
+      # Every process stops at the same fetch, the first one that some process
+      # has no data for, so all processes run the same multi-process programs.
+      train_iterator = _ProcessSyncedIterator(train_iterator, "train")
 
     try:
       while True:  # loop over M
@@ -858,7 +989,8 @@ class RLLearner(abc.ABC, Generic[TConfig]):
         except StopIteration:
           break
       if per_host:
-        # Every process leaves the loop at the same step; `close` logs the
+        # Every process leaves the loop at the same step (running out of data
+        # is agreed on by `_next_on_every_process`); `close` logs the
         # remaining buffers.
         self.rl_engine.reduce_metrics_across_processes(include_current=True)
     finally:
