@@ -51,12 +51,14 @@ import numpy as np
 from tunix.perf import metrics as perf_metrics
 from tunix.rl import common
 from tunix.rl import rl_cluster as rl_engine_lib
+from tunix.rl import rl_learner
 from tunix.sft import metrics_logger
 from tunix.sft import utils as sft_utils
 
 # Tells a test process that it is one process of a 2-process job.
 _CHILD_ENV = "TUNIX_PER_HOST_METRICS_TEST_CHILD"
 _NUM_PROCESSES = 2
+_NUM_GENERATIONS = 2
 _TRAIN_STEPS = 2
 _REF_LOGPS_ATOL = 1e-4
 # Wall-clock budget of one 2-process job, shared by both processes.
@@ -456,9 +458,12 @@ def _run_learner_child(args):
         (1.0 if str(p) in _HIGH_REWARD else 0.0) + 0.1 * n
         for p, n in zip(prompts, lengths)
     ]
-    local_examples.append(
-        {"mode": mode, "lengths": lengths, "rewards": rewards}
-    )
+    local_examples.append({
+        "mode": mode,
+        "lengths": lengths,
+        "rewards": rewards,
+        "prompts": [str(p) for p in prompts],
+    })
     return rewards
 
   def valid_item_metrics(completions, rewards, **kwargs):
@@ -527,7 +532,8 @@ def _run_learner_child(args):
       ),
       # CPU devices have no ICI topology to order by.
       host_local_rollout=rl_engine_lib.HostLocalRolloutConfig(
-          device_order="preserve"
+          device_order="preserve",
+          prompt_sharding=args.get("prompt_sharding", "stride"),
       ),
   )
   rl_engine = rl_engine_lib.RLEngine(
@@ -550,7 +556,9 @@ def _run_learner_child(args):
       rl_engine=rl_engine,
       reward_fns=shard_reward,
       algo_config=grpo_lib.GRPOConfig(
-          num_generations=2, num_iterations=1, beta=args["beta"]
+          num_generations=_NUM_GENERATIONS,
+          num_iterations=1,
+          beta=args["beta"],
       ),
       metric_fns=[valid_item_metrics],
   )
@@ -735,6 +743,14 @@ _JOBS = {
             rollout_micro_batch_size=2,
             compute_logps_micro_batch_size=4,
         ),
+    ),
+    # Length-balanced prompt shards instead of the stride.
+    "length_balanced": dict(
+        beta=0.0,
+        prompts=_PROMPTS,
+        eval_prompts=[_PROMPTS],
+        batch_sizes={},
+        prompt_sharding="length_balanced",
     ),
     # Multi-controller weight publish only (no learner).
     "reshard": {},
@@ -963,6 +979,38 @@ class HostLocalLogpsTest(absltest.TestCase):
             if a.shape == b.shape
         )
     )
+
+
+def _rolled_out_prompts(result, mode: str) -> list[list[str]]:
+  """Per rollout call of one process, its prompts (one per prompt group)."""
+  return [
+      e["prompts"][::_NUM_GENERATIONS]
+      for e in result["examples"]
+      if e["mode"] == mode
+  ]
+
+
+class HostLocalPromptShardingTest(absltest.TestCase):
+
+  def test_length_balanced_shards_are_rolled_out(self):
+    with tempfile.TemporaryDirectory() as out_dir:
+      results = _run_job(out_dir, job="length_balanced")
+    shards = rl_learner.balanced_shard_indices(
+        [len(p) for p in _PROMPTS], _NUM_PROCESSES
+    )
+    # Not the stride, so the run would notice a fallback to it.
+    self.assertNotEqual(
+        shards,
+        [list(range(len(_PROMPTS)))[p::_NUM_PROCESSES] for p in range(2)],
+    )
+    for process_id, result in enumerate(results):
+      want = [_PROMPTS[i] for i in shards[process_id]]
+      train = _rolled_out_prompts(result, "train")
+      self.assertEqual(train, [want] * _TRAIN_STEPS)
+      self.assertNotEmpty(_rolled_out_prompts(result, "eval"))
+      for prompts in _rolled_out_prompts(result, "eval"):
+        self.assertEqual(prompts, want)
+      self.assertLen(result["trainer"]["loss"], _TRAIN_STEPS)
 
 
 class MultiControllerPublishTest(absltest.TestCase):
