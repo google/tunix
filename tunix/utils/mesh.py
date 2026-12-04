@@ -184,8 +184,9 @@ def create_host_local_mesh(
 
   When the mesh needs fewer devices than the pool holds, a contiguous
   whole-chip box is allocated from the pool (`allocate_devices`) instead of
-  taking a prefix. `create_mesh` then lays the selection out with
-  ``device_order``.
+  taking a prefix. Devices without coords (e.g. CPU or GPU devices) cannot
+  be allocated that way, so the first devices of such a pool are taken, in
+  order. `create_mesh` then lays the selection out with ``device_order``.
 
   Args:
     axis_shapes: Mesh dimension sizes such as ``(1, 4)``.
@@ -254,12 +255,24 @@ def create_host_local_mesh(
         f" {pool_source})."
     )
   if required_devices < len(pool):
-    pool = allocate_devices(
-        required_devices,
-        devices=pool,
-        mesh_name="host_local_mesh",
-        allocation_policy=allocation_policy,
-    )
+    if get_coord_topology(pool) is None:
+      logging.info(
+          "Host-local mesh %s takes the first %d of the %d devices from %s,"
+          " in order: the devices have no coords (e.g. CPU or GPU devices),"
+          " so no whole-chip box can be allocated.",
+          axis_shapes,
+          required_devices,
+          len(pool),
+          pool_source,
+      )
+      pool = pool[:required_devices]
+    else:
+      pool = allocate_devices(
+          required_devices,
+          devices=pool,
+          mesh_name="host_local_mesh",
+          allocation_policy=allocation_policy,
+      )
   return create_mesh(
       axis_shapes, axis_names, devices=pool, device_order=device_order
   )
