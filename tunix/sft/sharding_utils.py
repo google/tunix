@@ -181,6 +181,7 @@ def get_sharding(
     return replicate_or_raise("axis 0 is not sharded")
 
   # Check for divisibility for all sharded axes.
+  global_shape = (x.shape[0] * leading_dim_factor, *x.shape[1:])
   for i, axis in enumerate(pspec):
     if axis is None:
       continue
@@ -189,7 +190,7 @@ def get_sharding(
       if name not in mesh.shape:
         return replicate_or_raise(f"the mesh has no axis {name!r}")
     axis_size = math.prod(mesh.shape[name] for name in names)
-    dim = x.shape[i] * (leading_dim_factor if i == 0 else 1)
+    dim = global_shape[i]
     if dim % axis_size:
       # Replicate if not evenly divisible.
       return replicate_or_raise(

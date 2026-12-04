@@ -57,6 +57,34 @@ TConfig = TypeVar("TConfig", bound=algo_config_lib.AlgorithmConfig)
 _T = TypeVar("_T")
 
 
+def _shard_column(value: Any, rows: slice | np.ndarray, num_rows: int) -> Any:
+  """One process's rows of a batch column (see `shard_batch_by_process`).
+
+  Args:
+    value: A batch entry.
+    rows: This process's rows.
+    num_rows: The rows of the global batch.
+
+  Returns:
+    The `rows` of `value` if it is a batch-aligned column (a list, tuple or
+    tensor of `num_rows` rows), else `value` itself.
+  """
+  if isinstance(value, datatypes.TensorLike):
+    aligned = len(value.shape) > 0 and value.shape[0] == num_rows
+  else:
+    aligned = isinstance(value, (list, tuple)) and len(value) == num_rows
+  if not aligned:
+    return value
+  if isinstance(value, (np.ndarray, jax.Array)):
+    return value[rows]
+  if isinstance(value, datatypes.TensorLike):
+    # Other tensors (e.g. torch): a host copy, as the micro-batch iterator
+    # (`_create_micro_batch_iterator`) makes of them.
+    return np.asarray(value)[rows]
+  value = list(value)
+  return value[rows] if isinstance(rows, slice) else [value[i] for i in rows]
+
+
 def shard_batch_by_process(
     batch: TrainingInputT,
     process_index: int,
@@ -93,26 +121,9 @@ def shard_batch_by_process(
     rows = slice(process_index, None, process_count)
   else:
     rows = np.asarray(indices, dtype=np.int64)
-  out = {}
-  for key, value in batch.items():
-    if isinstance(value, datatypes.TensorLike):
-      aligned = len(value.shape) > 0 and value.shape[0] == num_rows
-    else:
-      aligned = isinstance(value, (list, tuple)) and len(value) == num_rows
-    if not aligned:
-      out[key] = value
-    elif isinstance(value, (np.ndarray, jax.Array)):
-      out[key] = value[rows]
-    elif isinstance(value, datatypes.TensorLike):
-      # Other tensors (e.g. torch): a host copy, as the micro-batch iterator
-      # (`_create_micro_batch_iterator`) makes of them.
-      out[key] = np.asarray(value)[rows]
-    else:
-      value = list(value)
-      out[key] = (
-          value[rows] if isinstance(rows, slice) else [value[i] for i in rows]
-      )
-  return out
+  return {
+      key: _shard_column(value, rows, num_rows) for key, value in batch.items()
+  }
 
 
 def balanced_shard_indices(
@@ -952,44 +963,9 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     # process-local rows. All configured batch sizes stay global and are
     # divided by the process count, so one optimizer update still covers one
     # global mini-batch.
-    per_host = self.rl_engine.is_host_local_rollout
-    self._per_host_learner = per_host
-    local_size = self._per_host_size if per_host else (lambda size, _: size)
-    if per_host:
-      if self._packing_enabled:
-        raise NotImplementedError(
-            "The per-host learner (host-local rollout) does not support"
-            " sequence packing: the number of packed chunks is data dependent,"
-            " so processes would run different numbers of train steps."
-        )
-      if self.can_enable_async_rollout:
-        # Asynchronous loading runs `_prepare_data` (rollout and the per-host
-        # reference/trainer logprob programs) on the executor thread while the
-        # main thread runs train steps. Those are multi-process programs, which
-        # every process must launch in the same order; from two threads they
-        # can interleave differently on different processes and hang.
-        logging.warning(
-            "Per-host learner (host-local rollout): the actor and rollout are"
-            " not colocated, but asynchronous rollout is turned off. Data"
-            " loading stays synchronous so that every process launches its"
-            " multi-process programs (logprobs, train steps) in the same order."
-        )
-        self.can_enable_async_rollout = False
-      train_ds = _ProcessShardedIterable(
-          train_ds, self._shard_batch_for_process
-      )
-      if eval_ds is not None:
-        eval_ds = _ProcessShardedIterable(
-            eval_ds, self._shard_eval_batch_for_process, what="eval"
-        )
-      self._rollout_micro_batch_size = local_size(
-          self._training_config.rollout_micro_batch_size,
-          "rollout_micro_batch_size",
-      )
-      self._compute_logps_micro_batch_size = local_size(
-          self._training_config.compute_logps_micro_batch_size,
-          "compute_logps_micro_batch_size",
-      )
+    train_ds, eval_ds = self._init_per_host_learner(train_ds, eval_ds)
+    per_host = self._per_host_learner
+    local_size = self._per_host_size
     full_batch_iterator = iter(train_ds)
     if per_host:
       first_item = _next_on_every_process(full_batch_iterator, "train")
@@ -1047,47 +1023,15 @@ class RLLearner(abc.ABC, Generic[TConfig]):
         self._rollout_micro_batch_size,
         self._compute_logps_micro_batch_size,
     )
-    if per_host:
-      logps_passes = self._trainer_side_logps_passes()
-      self._check_per_host_data_axis(
-          iterator_batch_size,
-          self._compute_logps_micro_batch_size if logps_passes else None,
-      )
-      logging.info(
-          "Per-host learner (host-local rollout): process %d/%d trains on its"
-          " own prompt shard: full_batch_size=%d mini_batch_size=%d"
-          " train_micro_batch_size=%s rollout_micro_batch_size=%d"
-          " compute_logps_micro_batch_size=%d (global sizes / %d);"
-          " trainer-side logprob passes: %s.",
-          jax.process_index(),
-          jax.process_count(),
-          full_batch_size,
-          mini_batch_size,
-          train_micro_batch_size,
-          self._rollout_micro_batch_size,
-          self._compute_logps_micro_batch_size,
-          jax.process_count(),
-          ", ".join(logps_passes) or "none",
-      )
-
-    # if the iterator batch size is the same as the full batch size, we can
-    # use the full batch iterator directly.
-    if iterator_batch_size == full_batch_size:
-      train_iterator = full_batch_iterator
-      if per_host:
-        # Batches are used as they come, so a smaller last batch is a train
-        # micro-batch of its own: check every batch like the configured size.
-        train_iterator = self._check_per_host_batches(
-            train_iterator, "train batch"
-        )
-    else:
-      train_iterator = self._create_micro_batch_iterator(
-          full_batch_iterator, iterator_batch_size
-      )
-    if per_host:
-      # Every process stops at the same fetch, the first one that some process
-      # has no data for, so all processes run the same multi-process programs.
-      train_iterator = _ProcessSyncedIterator(train_iterator, "train")
+    self._check_per_host_batch_sizes(
+        full_batch_size,
+        mini_batch_size,
+        train_micro_batch_size,
+        iterator_batch_size,
+    )
+    train_iterator = self._train_iterator(
+        full_batch_iterator, full_batch_size, iterator_batch_size
+    )
 
     try:
       while True:  # loop over M
@@ -1158,6 +1102,151 @@ class RLLearner(abc.ABC, Generic[TConfig]):
         self.rl_engine.reduce_metrics_across_processes(include_current=True)
     finally:
       self.rl_engine.close()
+
+  def _init_per_host_learner(
+      self,
+      train_ds: Iterable[TrainingInputT],
+      eval_ds: Iterable[TrainingInputT] | None,
+  ) -> tuple[Iterable[TrainingInputT], Iterable[TrainingInputT] | None]:
+    """Turns the per-host learner on under host-local rollout.
+
+    Sets `_per_host_learner` from `RLEngine.is_host_local_rollout`. The
+    per-host learner loads data synchronously, takes this process's prompt
+    shard of every batch, and divides the rollout and logps micro-batch sizes
+    by the process count.
+
+    Args:
+      train_ds: The global train batches.
+      eval_ds: The global eval batches, if any.
+
+    Returns:
+      `train_ds` and `eval_ds`; under the per-host learner, as this process's
+      shards.
+
+    Raises:
+      NotImplementedError: Sequence packing is on under the per-host learner.
+    """
+    self._per_host_learner = self.rl_engine.is_host_local_rollout
+    if not self._per_host_learner:
+      return train_ds, eval_ds
+    if self._packing_enabled:
+      raise NotImplementedError(
+          "The per-host learner (host-local rollout) does not support"
+          " sequence packing: the number of packed chunks is data dependent,"
+          " so processes would run different numbers of train steps."
+      )
+    if self.can_enable_async_rollout:
+      # Asynchronous loading runs `_prepare_data` (rollout and the per-host
+      # reference/trainer logprob programs) on the executor thread while the
+      # main thread runs train steps. Those are multi-process programs, which
+      # every process must launch in the same order; from two threads they
+      # can interleave differently on different processes and hang.
+      logging.warning(
+          "Per-host learner (host-local rollout): the actor and rollout are"
+          " not colocated, but asynchronous rollout is turned off. Data"
+          " loading stays synchronous so that every process launches its"
+          " multi-process programs (logprobs, train steps) in the same order."
+      )
+      self.can_enable_async_rollout = False
+    train_ds = _ProcessShardedIterable(train_ds, self._shard_batch_for_process)
+    if eval_ds is not None:
+      eval_ds = _ProcessShardedIterable(
+          eval_ds, self._shard_eval_batch_for_process, what="eval"
+      )
+    self._rollout_micro_batch_size = self._per_host_size(
+        self._training_config.rollout_micro_batch_size,
+        "rollout_micro_batch_size",
+    )
+    self._compute_logps_micro_batch_size = self._per_host_size(
+        self._training_config.compute_logps_micro_batch_size,
+        "compute_logps_micro_batch_size",
+    )
+    return train_ds, eval_ds
+
+  def _check_per_host_batch_sizes(
+      self,
+      full_batch_size: int,
+      mini_batch_size: int,
+      train_micro_batch_size: int | None,
+      iterator_batch_size: int,
+  ) -> None:
+    """Checks the per-host batch sizes against the data axis and logs them.
+
+    Does nothing unless the per-host learner runs. A train micro-batch reaches
+    `shard_input` with its process-local rows, and a chunk of a trainer-side
+    logprob pass with `leading_dim_factor=jax.process_count()`
+    (`_check_per_host_rows`).
+
+    Args:
+      full_batch_size: Per-host prompts per batch.
+      mini_batch_size: Per-host prompts per mini-batch.
+      train_micro_batch_size: Per-host prompts per train micro-batch; None with
+        sequence packing.
+      iterator_batch_size: Per-host prompts per train iterator step.
+    """
+    if not self._per_host_learner:
+      return
+    logps_passes = self._trainer_side_logps_passes()
+    self._check_per_host_rows(iterator_batch_size, "train micro-batch")
+    if logps_passes:
+      self._check_per_host_rows(
+          self._compute_logps_micro_batch_size,
+          "reference/trainer logps chunk",
+          leading_dim_factor=jax.process_count(),
+      )
+    logging.info(
+        "Per-host learner (host-local rollout): process %d/%d trains on its"
+        " own prompt shard: full_batch_size=%d mini_batch_size=%d"
+        " train_micro_batch_size=%s rollout_micro_batch_size=%d"
+        " compute_logps_micro_batch_size=%d (global sizes / %d);"
+        " trainer-side logprob passes: %s.",
+        jax.process_index(),
+        jax.process_count(),
+        full_batch_size,
+        mini_batch_size,
+        train_micro_batch_size,
+        self._rollout_micro_batch_size,
+        self._compute_logps_micro_batch_size,
+        jax.process_count(),
+        ", ".join(logps_passes) or "none",
+    )
+
+  def _train_iterator(
+      self,
+      full_batch_iterator: Iterator[TrainingInputT],
+      full_batch_size: int,
+      iterator_batch_size: int,
+  ) -> Iterator[TrainingInputT]:
+    """The train batches of `iterator_batch_size` prompts each.
+
+    Args:
+      full_batch_iterator: The full batches.
+      full_batch_size: Prompts per full batch.
+      iterator_batch_size: Prompts per train batch.
+
+    Returns:
+      The train batches; under the per-host learner, every process stops at
+      the same one.
+    """
+    # if the iterator batch size is the same as the full batch size, we can
+    # use the full batch iterator directly.
+    if iterator_batch_size == full_batch_size:
+      train_iterator = full_batch_iterator
+      if self._per_host_learner:
+        # Batches are used as they come, so a smaller last batch is a train
+        # micro-batch of its own: check every batch like the configured size.
+        train_iterator = self._check_per_host_batches(
+            train_iterator, "train batch"
+        )
+    else:
+      train_iterator = self._create_micro_batch_iterator(
+          full_batch_iterator, iterator_batch_size
+      )
+    if self._per_host_learner:
+      # Every process stops at the same fetch, the first one that some process
+      # has no data for, so all processes run the same multi-process programs.
+      train_iterator = _ProcessSyncedIterator(train_iterator, "train")
+    return train_iterator
 
   def _shard_batch_for_process(self, batch: TrainingInputT) -> TrainingInputT:
     """This process's prompt shard of a global batch (per-host learner).
@@ -1243,9 +1332,23 @@ class RLLearner(abc.ABC, Generic[TConfig]):
       yield batch
 
   def _per_host_size(self, size: int | None, name: str) -> int | None:
-    """Divides a configured global batch size by the process count."""
-    if size is None:
-      return None
+    """Divides a configured global batch size by the process count.
+
+    Only under the per-host learner (`_per_host_learner`); otherwise returns
+    `size` as is.
+
+    Args:
+      size: The configured size, or None.
+      name: Its name, for the error message.
+
+    Returns:
+      This process's share of `size`, or `size`.
+
+    Raises:
+      ValueError: `size` is not divisible by the process count.
+    """
+    if size is None or not self._per_host_learner:
+      return size
     process_count = jax.process_count()
     if size % process_count:
       raise ValueError(
@@ -1262,7 +1365,7 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     trainer-side mesh. Under the per-host learner they get process-local rows,
     which `RLEngine` globalises with `leading_dim_factor=jax.process_count()`,
     so their chunks are checked against the data axis
-    (`_check_per_host_data_axis`). The base learner runs the reference pass
+    (`_check_per_host_batch_sizes`). The base learner runs the reference pass
     when `beta != 0`; learners with other trainer-side passes extend this
     (see `GRPOLearner`).
 
@@ -1329,26 +1432,6 @@ class RLLearner(abc.ABC, Generic[TConfig]):
           f"Per-host learner: the per-host {what} has {rows} rows;"
           f" shard_input judges {rows * leading_dim_factor} ({counted}), which"
           f" is not divisible by the data axis size {axis_size}."
-      )
-
-  def _check_per_host_data_axis(
-      self,
-      train_micro_batch_size: int,
-      logps_micro_batch_size: int | None,
-  ) -> None:
-    """Checks the configured per-host batch sizes (`_check_per_host_rows`).
-
-    Args:
-      train_micro_batch_size: Per-host prompts per train micro-batch.
-      logps_micro_batch_size: Per-host prompts per reference/trainer logps
-        chunk, or None if no trainer-side logps pass runs.
-    """
-    self._check_per_host_rows(train_micro_batch_size, "train micro-batch")
-    if logps_micro_batch_size is not None:
-      self._check_per_host_rows(
-          logps_micro_batch_size,
-          "reference/trainer logps chunk",
-          leading_dim_factor=jax.process_count(),
       )
 
   def _run_global_step(

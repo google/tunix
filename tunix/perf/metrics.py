@@ -392,6 +392,35 @@ def _numeric_array(value: Any) -> np.ndarray | None:
   return array
 
 
+def _encode_value(value: Any) -> tuple[list[Any], list[np.ndarray]] | None:
+  """Describes one host value for the wire.
+
+  Args:
+    value: One buffered value of a metric, on the host.
+
+  Returns:
+    `(JSON descriptor, arrays to send)`, or None if `value` is not numeric or
+    an unknown kind of weighted metric.
+  """
+  if _is_weighted_metric(value):
+    tag = _weighted_tag(value)
+    fields = [_numeric_array(value.unreduced_sum)]
+    fields.append(_numeric_array(value.denominator))
+    if tag is None or any(field is None for field in fields):
+      return None
+    bounds = []
+    for bound in (value.eps, value.min_denom):
+      bounds.append(None if bound is None else float(bound))
+    descriptor = ["w", tag, *bounds] + [
+        [field.dtype.name, list(field.shape)] for field in fields
+    ]
+    return descriptor, fields
+  array = _numeric_array(value)
+  if array is None:
+    return None
+  return ["a", array.dtype.name, list(array.shape)], [array]
+
+
 def _encode_values(
     values: Sequence[Any], arrays: list[np.ndarray]
 ) -> list[Any] | None:
@@ -407,26 +436,12 @@ def _encode_values(
   """
   descriptors, new_arrays = [], []
   for value in values:
-    if _is_weighted_metric(value):
-      tag = _weighted_tag(value)
-      fields = [_numeric_array(value.unreduced_sum)]
-      fields.append(_numeric_array(value.denominator))
-      if tag is None or any(field is None for field in fields):
-        return None
-      bounds = []
-      for bound in (value.eps, value.min_denom):
-        bounds.append(None if bound is None else float(bound))
-      descriptors.append(
-          ["w", tag, *bounds]
-          + [[field.dtype.name, list(field.shape)] for field in fields]
-      )
-      new_arrays.extend(fields)
-    else:
-      array = _numeric_array(value)
-      if array is None:
-        return None
-      descriptors.append(["a", array.dtype.name, list(array.shape)])
-      new_arrays.append(array)
+    encoded = _encode_value(value)
+    if encoded is None:
+      return None
+    descriptor, value_arrays = encoded
+    descriptors.append(descriptor)
+    new_arrays.extend(value_arrays)
   arrays.extend(new_arrays)
   return descriptors
 
@@ -691,6 +706,50 @@ def _drop_reason(
   return None
 
 
+def _global_metric(
+    name: str,
+    local: tuple[Sequence[Any], Callable[..., Any] | None] | None,
+    payloads: Sequence[_Payload],
+) -> tuple[Sequence[Any], Callable[..., Any] | None] | None:
+  """One metric of `reduce_metrics_across_processes`, from every payload.
+
+  Args:
+    name: The metric's name.
+    local: This process's `(buffered values, reducer)` of the metric, or None
+      if this process did not buffer it.
+    payloads: Every process's payload.
+
+  Returns:
+    The metric's entry in the result: `(values of all processes, reducer)`,
+    or `local` if no process sent its values (no reducer, or values that are
+    already global). None if the result has no entry for it.
+  """
+  entries = [
+      (process, payload.metrics[name])
+      for process, payload in enumerate(payloads)
+      if name in payload.metrics
+  ]
+  if not entries:  # No process has a reducer for it.
+    return local
+  reason = _drop_reason(entries, payloads)
+  if reason is not None:
+    logging.warning(
+        "Cross-process metrics: not logging metric %s on any process: %s.",
+        name,
+        reason,
+    )
+    return None
+  if entries[0][1][0] == _GLOBAL:
+    return local
+  reducer = None if local is None else local[1]
+  if reducer is None:  # Buffered by other processes only.
+    reducer = _REDUCERS[entries[0][1][1]]
+  return (
+      _union_values([payloads[p].values(name) for p, _ in entries]),
+      reducer,
+  )
+
+
 def reduce_metrics_across_processes(
     metrics: Mapping[str, tuple[Sequence[Any], Callable[..., Any] | None]],
 ) -> GlobalMetrics:
@@ -764,32 +823,7 @@ def reduce_metrics_across_processes(
     names.update(dict.fromkeys(payload.metrics))
   reduced = GlobalMetrics()
   for name in names:
-    entries = [
-        (process, payload.metrics[name])
-        for process, payload in enumerate(payloads)
-        if name in payload.metrics
-    ]
-    local = metrics.get(name)
-    if not entries:  # No process has a reducer for it.
-      reduced[name] = local
-      continue
-    reason = _drop_reason(entries, payloads)
-    if reason is not None:
-      logging.warning(
-          "Cross-process metrics: not logging metric %s on any process: %s.",
-          name,
-          reason,
-      )
-      continue
-    if entries[0][1][0] == _GLOBAL:
-      if local is not None:
-        reduced[name] = local
-      continue
-    reducer = None if local is None else local[1]
-    if reducer is None:  # Buffered by other processes only.
-      reducer = _REDUCERS[entries[0][1][1]]
-    reduced[name] = (
-        _union_values([payloads[p].values(name) for p, _ in entries]),
-        reducer,
-    )
+    entry = _global_metric(name, metrics.get(name), payloads)
+    if entry is not None:
+      reduced[name] = entry
   return reduced

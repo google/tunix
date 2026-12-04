@@ -230,19 +230,24 @@ class PerHostLearnerTest(parameterized.TestCase):
     mesh = _mesh(4)
     with _processes(2):
       learner = _learner(_mock_engine(mesh, mesh))
-      learner._check_per_host_data_axis(4, logps_micro_batch_size=2)
+      learner._check_per_host_rows(4, 'train micro-batch')
+      learner._check_per_host_rows(
+          2, 'reference/trainer logps chunk', leading_dim_factor=2
+      )
       with self.assertRaisesRegex(
           ValueError,
           r'logps chunk has 1 rows; shard_input judges 2 \(local rows x 2'
           r' processes\)',
       ):
-        learner._check_per_host_data_axis(4, logps_micro_batch_size=1)
+        learner._check_per_host_rows(
+            1, 'reference/trainer logps chunk', leading_dim_factor=2
+        )
       with self.assertRaisesRegex(
           ValueError,
           r'train micro-batch has 2 rows; shard_input judges 2'
           r' \(process-local rows\)',
       ):
-        learner._check_per_host_data_axis(2, logps_micro_batch_size=None)
+        learner._check_per_host_rows(2, 'train micro-batch')
 
   def test_compound_data_axis_is_judged_by_its_size(self):
     mesh = mock.MagicMock()
