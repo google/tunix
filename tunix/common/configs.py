@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Any, Optional, TYPE_CHECKING, Tuple
+from typing import Any, Literal, Optional, TYPE_CHECKING, Tuple
 
 import numpy as np
 from tunix.common import datatypes
@@ -713,6 +713,65 @@ class RLTrainingConfig(TrainingConfig):
       )
 
 
+_HOST_LOCAL_DEVICE_ORDERS = ("preserve", "auto", "ici_ring")
+
+
+@dataclasses.dataclass(frozen=True)
+class HostLocalRolloutConfig:
+  """Enables per-host rollout engines under multi-controller JAX.
+
+  With multi-controller JAX (one process per host, `jax.distributed`, no
+  Pathways), every process runs its own rollout engine on its own devices of
+  the rollout mesh, while training and the trainer-side logprob passes keep
+  running on the global meshes. Before it builds the rollout engine,
+  `RLCluster` replaces the rollout mesh by a host-local one: this process's
+  devices of `ClusterConfig.role_to_mesh[Role.ROLLOUT]`, so that a rollout
+  mesh on a subset of each host's devices keeps that subset, shaped
+  `(data_parallel_size, tensor_parallel_size * expert_parallel_size)` with the
+  axes `("data", "model")`.
+
+  Attributes:
+    tensor_parallel_size: Tensor parallelism of each host-local engine. None
+      uses all of this process's rollout devices: their number divided by
+      `data_parallel_size * expert_parallel_size`.
+    data_parallel_size: Data parallelism of each host-local engine.
+    expert_parallel_size: Expert parallelism of each host-local engine.
+    device_order: Order of the devices in the host-local mesh, see
+      `tunix.utils.mesh.create_mesh`: "preserve" keeps the order of the rollout
+      mesh, "ici_ring" orders the devices of every data-parallel replica along
+      a closed one-hop ICI ring, and "auto" picks a topology-aware order. With
+      `data_parallel_size > 1` the vLLM TPU backend builds its own mesh and
+      does not keep this order.
+    pre_reshard_barrier: Whether all processes synchronize once before the
+      first trainer -> rollout weight publish, so that a host that starts late
+      cannot abort that first collective for everyone.
+  """
+
+  tensor_parallel_size: int | None = None
+  data_parallel_size: int = 1
+  expert_parallel_size: int = 1
+  device_order: Literal["preserve", "auto", "ici_ring"] = "auto"
+  pre_reshard_barrier: bool = True
+
+  def __post_init__(self):
+    _is_positive_integer(self.tensor_parallel_size, "tensor_parallel_size")
+    for name in ("data_parallel_size", "expert_parallel_size"):
+      value = getattr(self, name)
+      if value is None:
+        raise ValueError(f"{name} must be a positive integer. Got: None")
+      _is_positive_integer(value, name)
+    if self.device_order not in _HOST_LOCAL_DEVICE_ORDERS:
+      raise ValueError(
+          f"device_order must be one of {_HOST_LOCAL_DEVICE_ORDERS}, got"
+          f" {self.device_order!r}."
+      )
+    if not isinstance(self.pre_reshard_barrier, bool):
+      raise ValueError(
+          "pre_reshard_barrier must be a bool, got"
+          f" {self.pre_reshard_barrier!r}."
+      )
+
+
 @dataclasses.dataclass(kw_only=True, frozen=True)
 class ClusterConfig:
   """Cluster config.
@@ -745,6 +804,10 @@ class ClusterConfig:
       random weights instead of loading from the given path.
     rollout_vllm_tpu_backend_type: The TPU Jax backend type for vllm rollout
       engine, E.g. "jax", "torchax" or "pytorch_xla".
+    host_local_rollout: If set, every process of a multi-controller JAX job
+      runs its own rollout engine on its own devices of the rollout mesh (see
+      `HostLocalRolloutConfig`). Not supported with Pathways. None (default)
+      keeps a single rollout engine over the whole rollout mesh.
   """
 
   role_to_mesh: dict[Role, Mesh]
@@ -755,3 +818,23 @@ class ClusterConfig:
 
   training_config: RLTrainingConfig
   rollout_config: dict[Mode, RolloutConfig] | RolloutConfig
+  host_local_rollout: HostLocalRolloutConfig | None = None
+
+  def __post_init__(self):
+    if self.host_local_rollout is None:
+      return
+    if not isinstance(self.host_local_rollout, HostLocalRolloutConfig):
+      raise ValueError(
+          "host_local_rollout must be a HostLocalRolloutConfig or None, got"
+          f" {type(self.host_local_rollout).__name__}."
+      )
+    # Imported here: `env_utils` imports flax, and this module stays importable
+    # without the ML frameworks.
+    from tunix.utils import env_utils  # pylint: disable=g-import-not-at-top
+
+    if env_utils.is_pathways_initialized():
+      raise ValueError(
+          "host_local_rollout needs multi-controller JAX without Pathways:"
+          " under Pathways a single controller drives every device, so there"
+          " are no per-host processes to run host-local rollout engines."
+      )
