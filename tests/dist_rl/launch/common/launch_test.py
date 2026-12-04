@@ -1783,6 +1783,105 @@ class LaunchScriptsTest(absltest.TestCase):
     self.assertIn('--labels="ray.io/tpu-worker-id=${POD_INDEX}"', roll_cmd)
     self.assertIn('grep -E -q "/64(\\.0)? TPU"', roll_cmd)
 
+  def _resolve_config_allowing_autoscaling(self, tempdir: pathlib.Path) -> str:
+    wrapper = tempdir / "resolve_config_allow_autoscaling.sh"
+    if sys.executable:
+      cmd = [sys.executable, str(pathlib.Path(__file__).resolve())]
+    else:
+      cmd = [str(pathlib.Path(sys.argv[0]).resolve())]
+    wrapper.write_text(
+        "#!/bin/bash\n"
+        "export _LAUNCH_TEST_RESOLVE_CONFIG_ALLOW_AUTOSCALING=1\n"
+        f'exec {shlex.join(cmd)} "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    return str(wrapper)
+
+  def test_k8s_autoscaling_deploys_and_stops_single_leaderworkerset(self):
+    # Production resolver still rejects autoscaling.enabled=true until 2.6.
+    res_gated = self._run_launch([
+        "rollout",
+        "--dry-run",
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=test-image",
+        "cluster_config.k8s.rollout.autoscaling.enabled=true",
+        "cluster_config.k8s.rollout.autoscaling.min_replicas=1",
+        "cluster_config.k8s.rollout.autoscaling.max_replicas=4",
+        "agentic_grpo_config.beta=0.0",
+    ])
+    self.assertNotEqual(res_gated.returncode, 0)
+    self.assertIn(
+        "does not deploy an autoscaled rollout pool yet", res_gated.stderr
+    )
+
+    tempdir = pathlib.Path(self.create_tempdir().full_path)
+    wrapper = self._resolve_config_allowing_autoscaling(tempdir)
+    common_args = [
+        "--dry-run",
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=test-image",
+        "cluster_config.run_id=run_k8s_auto",
+        "cluster_config.rollout_replicas=2",
+        "cluster_config.k8s.rollout.autoscaling.enabled=true",
+        "cluster_config.k8s.rollout.autoscaling.min_replicas=1",
+        "cluster_config.k8s.rollout.autoscaling.max_replicas=4",
+        "agentic_grpo_config.beta=0.0",
+    ]
+    res_rollout = self._run_launch(
+        ["rollout", *common_args],
+        extra_env={"RESOLVE_CONFIG_BIN": wrapper},
+    )
+    self.assertEqual(res_rollout.returncode, 0, msg=res_rollout.stderr)
+    self.assertIn(
+        "kubectl delete leaderworkerset testuser-roll -n default",
+        res_rollout.stdout,
+    )
+    self.assertNotIn("testuser-roll-0", res_rollout.stdout)
+    self.assertNotIn("testuser-roll-1", res_rollout.stdout)
+
+    yaml_sections = res_rollout.stdout.split("\n---\n")[1:]
+    self.assertLen(yaml_sections, 1)
+    lws = yaml.safe_load(yaml_sections[0])
+    self.assertEqual(lws["kind"], "LeaderWorkerSet")
+    self.assertEqual(lws["metadata"]["name"], "testuser-roll")
+    self.assertEqual(lws["metadata"]["namespace"], "default")
+    self.assertEqual(lws["spec"]["replicas"], 2)
+    pod_spec = lws["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]
+    container = pod_spec["containers"][0]
+    env_by_name = {e["name"]: e for e in container["env"]}
+    self.assertEqual(
+        env_by_name["DIST_RL_ROLLOUT_REPLICA"],
+        {
+            "name": "DIST_RL_ROLLOUT_REPLICA",
+            "valueFrom": {
+                "fieldRef": {
+                    "fieldPath": (
+                        "metadata.labels['leaderworkerset.sigs.k8s.io/group-index']"
+                    ),
+                }
+            },
+        },
+    )
+    self.assertNotIn("DIST_RL_ROLLOUT_REPLICA=", container["command"][2])
+
+    res_stop = self._run_launch(
+        ["stop", *common_args],
+        extra_env={"RESOLVE_CONFIG_BIN": wrapper},
+    )
+    self.assertEqual(res_stop.returncode, 0, msg=res_stop.stderr)
+    self.assertIn(
+        "kubectl delete leaderworkerset testuser-roll -n default",
+        res_stop.stdout,
+    )
+    self.assertNotIn("testuser-roll-0", res_stop.stdout)
+
 
 if __name__ == "__main__":
+  if os.environ.get("_LAUNCH_TEST_RESOLVE_CONFIG_ALLOW_AUTOSCALING") == "1":
+    resolve_config._UNIMPLEMENTED_KEYS = {
+        k: v
+        for k, v in resolve_config._UNIMPLEMENTED_KEYS.items()
+        if k != "cluster_config.k8s.rollout.autoscaling.enabled"
+    }
+    raise SystemExit(resolve_config.main([sys.argv[0], *sys.argv[1:]]))
   absltest.main()

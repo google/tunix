@@ -2326,6 +2326,67 @@ class YamlGeneratorTest(parameterized.TestCase):
           "--ray_torch_tpu",
       )
 
+  def test_leaderworkerset_autoscaling_and_pod_settings(self):
+    lws_template = _get_template_path("leaderworkerset.mcjax.ray.yaml")
+    default_doc = self._render_yaml(
+        lws_template,
+        "--jobset_name=test-lws-default",
+        "--tpu_slice=tpuv5e:2x4",
+    )
+    self.assertEqual(default_doc["spec"]["replicas"], 1)
+    default_pod_spec = default_doc["spec"]["leaderWorkerTemplate"][
+        "workerTemplate"
+    ]["spec"]
+    default_env = {
+        e["name"]: e for e in default_pod_spec["containers"][0]["env"]
+    }
+    self.assertNotIn("DIST_RL_ROLLOUT_REPLICA", default_env)
+
+    autoscaled_doc = self._render_yaml(
+        lws_template,
+        "--jobset_name=test-lws-auto",
+        "--replicas=3",
+        "--rollout_replica_env_from_lws",
+        "--tpu_slice=tpuv5e:2x4",
+    )
+    self.assertEqual(autoscaled_doc["spec"]["replicas"], 3)
+    pod_spec = autoscaled_doc["spec"]["leaderWorkerTemplate"]["workerTemplate"][
+        "spec"
+    ]
+    env_by_name = {e["name"]: e for e in pod_spec["containers"][0]["env"]}
+    self.assertEqual(
+        env_by_name["DIST_RL_ROLLOUT_REPLICA"],
+        {
+            "name": "DIST_RL_ROLLOUT_REPLICA",
+            "valueFrom": {
+                "fieldRef": {
+                    "fieldPath": (
+                        "metadata.labels['leaderworkerset.sigs.k8s.io/group-index']"
+                    ),
+                }
+            },
+        },
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, "--rollout_replica_env_from_lws is not supported"
+    ):
+      self._render_yaml(
+          _get_template_path("jobset.tpu.yaml"),
+          "--jobset_name=test-tpu",
+          "--tpu_slice=tpu7x:2x2x1",
+          "--rollout_replica_env_from_lws",
+      )
+    with self.assertRaisesRegex(
+        ValueError, "--replicas is not supported"
+    ):
+      self._render_yaml(
+          _get_template_path("jobset.tpu.yaml"),
+          "--jobset_name=test-tpu",
+          "--tpu_slice=tpu7x:2x2x1",
+          "--replicas=2",
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

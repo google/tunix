@@ -829,6 +829,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
       ),
   )
   parser.add_argument(
+      "--replicas",
+      type=int,
+      default=1,
+      help=(
+          "Number of replicas for templates with ${REPLICAS} (e.g."
+          " LeaderWorkerSet groups)."
+      ),
+  )
+  parser.add_argument(
+      "--rollout_replica_env_from_lws",
+      action="store_true",
+      help=(
+          "LeaderWorkerSet templates: inject DIST_RL_ROLLOUT_REPLICA from the"
+          " pod's leaderworkerset.sigs.k8s.io/group-index label via the"
+          " Kubernetes Downward API."
+      ),
+  )
+  parser.add_argument(
       "--ray_torch_tpu",
       action="store_true",
       help=(
@@ -850,6 +868,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.error(
         "these environment variables are no longer read: " + ", ".join(retired)
     )
+  if args.replicas < 1:
+    parser.error(f"--replicas must be >= 1, got {args.replicas}")
   if not 0 < args.ifrt_proxy_large_transfer_threshold_bytes <= 2**63 - 1:
     # The IFRT proxy client parses the value as a positive int64.
     parser.error(
@@ -1253,6 +1273,17 @@ def build_substitutions(
     ray_start_extra_args = ""
     ray_pre_start_cleanup = ""
 
+  if args.rollout_replica_env_from_lws:
+    rollout_replica_env = (
+        "- name: DIST_RL_ROLLOUT_REPLICA\n"
+        "  valueFrom:\n"
+        "    fieldRef:\n"
+        "      fieldPath:"
+        " metadata.labels['leaderworkerset.sigs.k8s.io/group-index']"
+    )
+  else:
+    rollout_replica_env = ""
+
   return {
       "JOBSET_NAME": jobset_name,
       "OTEL_PIPELINE_ARGS": otel_pipeline_args,
@@ -1334,7 +1365,7 @@ def build_substitutions(
       "TPU_TOPOLOGY": tpu_topology,
       "NUM_CHIPS": num_chips,
       "PW_INSTANCE_TYPE": pw_instance_type,
-      "REPLICAS": 1,
+      "REPLICAS": args.replicas,
       "COMPLETIONS": num_chips // 4 if num_chips else None,
       "PARALLELISM": num_chips // 4 if num_chips else None,
       "PODSET_SLICE_TOPOLOGY": slice_topology,
@@ -1348,6 +1379,7 @@ def build_substitutions(
       "RAY_EXPECTED_TPUS": ray_expected_tpus,
       "RAY_START_EXTRA_ARGS": ray_start_extra_args,
       "RAY_PRE_START_CLEANUP": ray_pre_start_cleanup,
+      "ROLLOUT_REPLICA_ENV": rollout_replica_env,
   }
 
 
@@ -1374,6 +1406,18 @@ def _validate_ray_and_tpu_orchestrator_template(
 
 def render_template(template_text: str, args: argparse.Namespace) -> str:
   """Validates template compatibility and renders substituted YAML."""
+  if args.replicas != 1 and "${REPLICAS}" not in template_text:
+    raise ValueError(
+        f"--replicas is not supported by template {args.template_file}"
+    )
+  if (
+      args.rollout_replica_env_from_lws
+      and "${ROLLOUT_REPLICA_ENV}" not in template_text
+  ):
+    raise ValueError(
+        "--rollout_replica_env_from_lws is not supported by template"
+        f" {args.template_file}"
+    )
   if args.fail_fast and "${WORKER_NONZERO_EXIT_GUARD}" not in template_text:
     raise ValueError(
         f"--fail_fast is not supported by template {args.template_file}"
