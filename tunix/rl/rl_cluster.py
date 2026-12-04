@@ -266,10 +266,9 @@ class RLEngine:
     # Resolved (tp, dp, ep) of this process's rollout engine under host-local
     # rollout; None otherwise.
     self._host_local_parallelism: tuple[int, int, int] | None = None
-    if self.cluster_config.host_local_rollout is not None:
-      # Before the rollout model, the engine, the rollout mesh contexts and the
-      # perf tracers bind to the rollout mesh.
-      self._init_host_local_rollout_mesh()
+    # Before the rollout model, the engine, the rollout mesh contexts and the
+    # perf tracers bind to the rollout mesh.
+    self._init_host_local_rollout_mesh()
 
     self._default_memory_kind = jax.devices()[0].default_memory().kind
     self.train_actor = self._load_model(actor, self.r2m[Role.ACTOR])
@@ -292,15 +291,11 @@ class RLEngine:
           if isinstance(self.cluster_config.rollout_config, dict)
           else self.cluster_config.rollout_config.data_type
       )
-      host_local_rollout = self.cluster_config.host_local_rollout
       self.rollout_actor = self._load_model(
           actor,
           self.r2m[Role.ROLLOUT],
           rollout_data_type,
-          pre_reshard_barrier=(
-              host_local_rollout is None
-              or host_local_rollout.pre_reshard_barrier
-          ),
+          pre_reshard_barrier=self._pre_reshard_barrier,
       )
     else:
       # Provide initial weights for non vanilla rollout engines.
@@ -360,20 +355,28 @@ class RLEngine:
         and jax.process_count() > 1
     )
 
+  @property
+  def _pre_reshard_barrier(self) -> bool:
+    """`HostLocalRolloutConfig.pre_reshard_barrier`; True without the config."""
+    config = self.cluster_config.host_local_rollout
+    return config is None or config.pre_reshard_barrier
+
   def _init_host_local_rollout_mesh(self) -> None:
     """Replaces the rollout mesh by this process's host-local rollout mesh.
 
     The engine only uses this process's devices of the caller's rollout mesh,
     so a rollout mesh on part of each host's devices (e.g. 4 of 8, next to the
     trainer's) keeps to that part. The physical rollout mesh is replaced as
-    well: the weight placement and the `vanilla_v2` mesh derive from it.
+    well: the weight placement and the `vanilla_v2` mesh derive from it. Does
+    nothing without `cluster_config.host_local_rollout`.
 
     Raises:
       ValueError: This process has no device of the rollout mesh, or the
         configured sizes do not fit its devices.
     """
     config = self.cluster_config.host_local_rollout
-    assert config is not None
+    if config is None:
+      return
     source_mesh = self._physical_r2m[Role.ROLLOUT]
     process_index = jax.process_index()
     local_devices = [

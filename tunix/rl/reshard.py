@@ -603,6 +603,13 @@ def _get_reshard_fn(
   raise ValueError('Could not find a reshard function from {get_reshard_fns=}.')
 
 
+def _is_prng_key(x: Any) -> bool:
+  """Check if an array is a JAX PRNG key."""
+  return hasattr(x, 'dtype') and jax.dtypes.issubdtype(
+      x.dtype, jax.dtypes.prng_key
+  )
+
+
 def reshard_pytree(
     source: jaxtyping.PyTree,
     target: jaxtyping.PyTree,
@@ -652,12 +659,6 @@ def reshard_pytree(
   )
 
   start = time.time()
-
-  def _is_prng_key(x):
-    """Check if an array is a JAX PRNG key."""
-    return hasattr(x, 'dtype') and jax.dtypes.issubdtype(
-        x.dtype, jax.dtypes.prng_key
-    )
 
   impl_tree = jax.tree.map(
       lambda x: jax.random.key_impl(x) if _is_prng_key(x) else None,
