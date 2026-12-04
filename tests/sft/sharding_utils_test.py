@@ -24,8 +24,9 @@ from tunix.sft import checkpoint_manager
 from tunix.sft import sharding_utils
 from tunix.utils import sharding_utils as core_sharding_utils
 
-# CPU environment setup to simulate multi device env.
-os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=8'
+# CPU environment setup to simulate multi device env. A device count set by
+# the caller wins: CI's SFT step forces 4 devices.
+os.environ.setdefault('XLA_FLAGS', '--xla_force_host_platform_device_count=8')
 
 
 class ShardingUtilsTest(parameterized.TestCase):
@@ -336,10 +337,12 @@ class GetShardingTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    if jax.device_count() < 8:
-      self.skipTest('needs 8 devices')
+    if jax.device_count() < 4:
+      self.skipTest('needs 4 devices')
+    # 4 devices, as in CI: the compound axis ('dp', 'fsdp') has 4 shards
+    # while dp and fsdp have 2 each; tp has 1.
     self.mesh = shd.Mesh(
-        np.array(jax.devices()[:8]).reshape(2, 2, 2), ('dp', 'fsdp', 'tp')
+        np.array(jax.devices()[:4]).reshape(2, 2, 1), ('dp', 'fsdp', 'tp')
     )
 
   @parameterized.product(
@@ -398,14 +401,14 @@ class GetShardingTest(parameterized.TestCase):
 
   def test_factor_judges_axis_0_by_its_global_size(self):
     pspec = shd.PartitionSpec('fsdp')
-    mesh = shd.Mesh(np.array(jax.devices()[:8]).reshape(8, 1), ('fsdp', 'tp'))
-    local = np.ones((4, 5))
-    # 4 local rows alone do not divide fsdp=8: replicated, as on main.
+    mesh = shd.Mesh(np.array(jax.devices()[:4]).reshape(4, 1), ('fsdp', 'tp'))
+    local = np.ones((2, 5))
+    # 2 local rows alone do not divide fsdp=4: replicated, as on main.
     self.assertEqual(
         sharding_utils.get_sharding(local, mesh, pspec).spec,
         shd.PartitionSpec(),
     )
-    # 4 local rows x 2 processes do.
+    # 2 local rows x 2 processes do; 3 x 2 do not.
     self.assertEqual(
         sharding_utils.get_sharding(
             local, mesh, pspec, leading_dim_factor=2
@@ -421,7 +424,7 @@ class GetShardingTest(parameterized.TestCase):
       dict(
           testcase_name='later_axis_does_not_divide',
           shape=(2, 3),
-          pspec=shd.PartitionSpec('fsdp', 'tp'),
+          pspec=shd.PartitionSpec('dp', 'fsdp'),
           stock=shd.PartitionSpec(),
           reason='axis 1 of size 3 is not divisible by 2',
       ),
@@ -489,14 +492,14 @@ class ShardInputLeadingDimFactorTest(absltest.TestCase):
 
   def setUp(self):
     super().setUp()
-    if jax.device_count() < 8:
-      self.skipTest('needs 8 devices')
+    if jax.device_count() < 4:
+      self.skipTest('needs 4 devices')
     self.mesh = shd.Mesh(
-        np.array(jax.devices()[:8]).reshape(8, 1), ('fsdp', 'tp')
+        np.array(jax.devices()[:4]).reshape(4, 1), ('fsdp', 'tp')
     )
 
   def test_factor_above_1_passes_the_global_shape(self):
-    batch = {'rows': np.ones((4, 3)), 'scalar': np.float32(0.5)}
+    batch = {'rows': np.ones((2, 3)), 'scalar': np.float32(0.5)}
     with (
         self.mesh,
         mock.patch.object(
@@ -508,13 +511,13 @@ class ShardInputLeadingDimFactorTest(absltest.TestCase):
     sharding, local, global_shape = rows_call.args
     self.assertEqual(sharding.spec, shd.PartitionSpec('fsdp'))
     self.assertIs(local, batch['rows'])
-    self.assertEqual(global_shape, (8, 3))
+    self.assertEqual(global_shape, (4, 3))
     # A scalar has no rows: replicated, with its own shape.
     self.assertEqual(scalar_call.args[0].spec, shd.PartitionSpec())
     self.assertLen(scalar_call.args, 2)
 
   def test_default_factor_keeps_the_stock_call(self):
-    x = np.ones((4, 3))
+    x = np.ones((2, 3))
     with (
         self.mesh,
         mock.patch.object(
@@ -523,7 +526,7 @@ class ShardInputLeadingDimFactorTest(absltest.TestCase):
     ):
       sharding_utils.shard_input(x, ('fsdp',))
     (sharding, local), kwargs = make_array.call_args
-    # 4 rows do not divide fsdp=8: replicated, as on main.
+    # 2 rows do not divide fsdp=4: replicated, as on main.
     self.assertEqual(sharding.spec, shd.PartitionSpec())
     self.assertIs(local, x)
     self.assertEqual(kwargs, {})
