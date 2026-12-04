@@ -110,6 +110,8 @@ class InferenceMainTest(absltest.TestCase):
             "tunix.role": "inference",
             "tunix.run_id": "run_1",
         },
+        export_dir="",
+        jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
     )
 
     self.mock_context.jax.initialize.assert_called_once()

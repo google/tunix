@@ -1,0 +1,444 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Zero-dependency OpenTelemetry instrument catalog and URL helper for dist_rl.
+
+Every streaming instrument is declared once here as an `InstrumentSpec` (with
+`deps = []` under the namespace package `tunix.dist_rl.common`, so OSS and
+Blaze launchers never pull in JAX or compiled worker extensions). Producer
+modules build their OpenTelemetry meters from these specs, and
+`otel_dashboard.py` reads the same registry and groups charts by `role` with
+no edits to dashboard code when new specs are added.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import dataclasses
+from typing import Literal, get_args
+import urllib.parse
+
+Kind = Literal["counter", "histogram", "gauge"]
+Role = Literal["rollout", "trainer"]
+Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
+Reducer = Literal[
+    "REDUCE_SUM",
+    "REDUCE_MEAN",
+    "REDUCE_MAX",
+    "REDUCE_PERCENTILE_50",
+    "REDUCE_PERCENTILE_90",
+    "REDUCE_PERCENTILE_99",
+]
+PlotType = Literal["LINE", "STACKED_AREA", "STACKED_BAR"]
+RolloutInflightPhase = Literal["sampling", "env", "paused"]
+VllmRequestState = Literal["running", "waiting"]
+
+ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
+    RolloutInflightPhase
+)
+VLLM_REQUEST_STATES: tuple[VllmRequestState, ...] = get_args(VllmRequestState)
+
+VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
+    "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
+    "histogram": frozenset({
+        ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+        ("ALIGN_DELTA", "REDUCE_PERCENTILE_90"),
+        ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+    }),
+    "gauge": frozenset({
+        ("ALIGN_MEAN", "REDUCE_MEAN"),
+        ("ALIGN_MEAN", "REDUCE_SUM"),
+        ("ALIGN_MAX", "REDUCE_MAX"),
+    }),
+}
+
+DEFAULT_AGGREGATIONS: Mapping[Kind, tuple[tuple[Aligner, Reducer], ...]] = {
+    "counter": (("ALIGN_RATE", "REDUCE_SUM"),),
+    "histogram": (("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),),
+    "gauge": (("ALIGN_MEAN", "REDUCE_MEAN"),),
+}
+
+ROLE_TITLES: Mapping[Role, str] = {
+    "rollout": "Rollout Worker",
+    "trainer": "Trainer Worker",
+}
+
+
+def dashboard_url(
+    *,
+    dashboard_id: str,
+    project: str,
+    run_id: str | None = None,
+) -> str:
+  """Builds a Cloud Monitoring dashboard URL, optionally filtered to `run_id`."""
+  base = (
+      "https://console.cloud.google.com/monitoring/dashboards/builder/"
+      + urllib.parse.quote(dashboard_id, safe="")
+  )
+  if run_id:
+    escaped = (
+        run_id.replace("\\", "\\\\").replace(",", "\\,").replace("+", "\\+")
+    )
+    encoded_run = urllib.parse.quote(escaped, safe="-._~")
+    base += f";filters=type:mlabel,key:tunix_run_id,val:{encoded_run}"
+  return base + "?project=" + urllib.parse.quote(project, safe="")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class InstrumentSpec:
+  """Canonical definition of one streaming dist_rl OpenTelemetry instrument.
+
+  Attributes:
+    name: OpenTelemetry instrument name (for example
+      `"tunix.worker.execution_sec"`).
+    kind: Instrument kind (`"counter"`, `"histogram"`, or `"gauge"`).
+    role: Logical role section for automatic dashboard grouping.
+    unit: OpenTelemetry unit string (for example `"s"`, `"{token}"`, `"1"`).
+    description: Instrument description passed to the OpenTelemetry meter.
+    group_by: Bounded attribute names to group by on the dashboard (without the
+      `"metric.label."` prefix). High-cardinality `"worker_id"` is forbidden.
+    y_label: Optional chart y-axis label; defaults to `unit`.
+    plot_type: Cloud Monitoring plot type (`"LINE"`, `"STACKED_AREA"`, or
+      `"STACKED_BAR"`).
+    aggregations: Sequence of `(aligner, reducer)` pairs to render as charts;
+      empty tuple uses `DEFAULT_AGGREGATIONS[kind]`.
+  """
+
+  name: str
+  kind: Kind
+  role: Role
+  unit: str
+  description: str
+  group_by: tuple[str, ...] = ()
+  y_label: str = ""
+  plot_type: PlotType = "LINE"
+  aggregations: tuple[tuple[Aligner, Reducer], ...] = ()
+
+  def __post_init__(self) -> None:
+    for label in self.group_by:
+      clean = label.removeprefix("metric.label.")
+      if clean in ("worker_id", "tunix_worker_id"):
+        raise ValueError(
+            f"{self.name}: group_by must not contain high-cardinality"
+            f" {label!r}."
+        )
+    valid = VALID_AGGREGATIONS[self.kind]
+    for agg in self.effective_aggregations:
+      if agg not in valid:
+        raise ValueError(
+            f"{self.name}: aggregation {agg} is invalid for {self.kind!r};"
+            f" expected one of {sorted(valid)}."
+        )
+
+  @property
+  def effective_y_label(self) -> str:
+    """Returns the Y-axis label, falling back to `unit`."""
+    return self.y_label or self.unit
+
+  @property
+  def effective_aggregations(self) -> tuple[tuple[Aligner, Reducer], ...]:
+    """Returns explicit aggregations or kind-based defaults."""
+    return self.aggregations or DEFAULT_AGGREGATIONS[self.kind]
+
+
+_REGISTRY: dict[str, InstrumentSpec] = {}
+
+
+def register(spec: InstrumentSpec) -> InstrumentSpec:
+  """Registers `spec` globally and returns it, rejecting duplicate names."""
+  if spec.name in _REGISTRY:
+    raise ValueError(
+        f"Duplicate InstrumentSpec registration for {spec.name!r}."
+    )
+  _REGISTRY[spec.name] = spec
+  return spec
+
+
+def role_title(role: Role) -> str:
+  """Returns the display header for `role`."""
+  return ROLE_TITLES[role]
+
+
+def specs_by_role(
+    specs: Sequence[InstrumentSpec] | None = None,
+) -> dict[Role, tuple[InstrumentSpec, ...]]:
+  """Groups `specs` (defaulting to the global registry) by `role`."""
+  items = tuple(_REGISTRY.values()) if specs is None else tuple(specs)
+  grouped: dict[Role, list[InstrumentSpec]] = {}
+  for spec in items:
+    grouped.setdefault(spec.role, []).append(spec)
+  return {role: tuple(grouped[role]) for role in ROLE_TITLES if role in grouped}
+
+
+# Registered streaming worker instruments (single source of truth for both
+# OpenTelemetry meter creation and automatic Cloud Monitoring dashboards).
+# Histograms keep the default `plot_type="LINE"` because stacking per-label
+# percentiles sums medians and double-counts overlapping intervals (such as
+# `total_paused` with `pre`/`h2d`/`post`).
+TRAINER_STEP_DURATION_SPEC = register(
+    InstrumentSpec(
+        name="tunix.trainer.step.duration",
+        kind="histogram",
+        role="trainer",
+        unit="s",
+        description=(
+            "Host-side execution or dispatch duration of trainer worker"
+            " operations by phase."
+        ),
+        group_by=("phase",),
+        y_label="seconds",
+    )
+)
+TRAINER_TOKENS_PROCESSED_SPEC = register(
+    InstrumentSpec(
+        name="tunix.trainer.tokens.processed",
+        kind="counter",
+        role="trainer",
+        unit="{token}",
+        description=(
+            "Total valid and padded tokens processed by the trainer worker"
+            " across BatchAssembler-stamped RLTrainerPayload microbatches."
+        ),
+        group_by=("token_type",),
+        y_label="tokens/s",
+        plot_type="STACKED_AREA",
+    )
+)
+TRAINER_WEIGHT_SYNC_DURATION_SPEC = register(
+    InstrumentSpec(
+        name="tunix.trainer.weight_sync.duration",
+        kind="histogram",
+        role="trainer",
+        unit="s",
+        description=(
+            "Duration of trainer weight sync staging and release (staging"
+            " includes waiting on queued device work)."
+        ),
+        group_by=("direction",),
+        y_label="seconds",
+    )
+)
+TRAINER_STARVATION_DURATION_SPEC = register(
+    InstrumentSpec(
+        name="tunix.trainer.starvation.duration",
+        kind="histogram",
+        role="trainer",
+        unit="s",
+        description=(
+            "Host-side trainer idle time (now - last_free_time_s, anchored at"
+            " host RPC completion) and data-fetch delay (max(0, now -"
+            " max(last_free_time_s, mb_ready_time_s)), including post-assembly"
+            " prep and RPC transfer across host wall clocks) before a"
+            " microbatch."
+        ),
+        group_by=("kind",),
+        y_label="seconds",
+    )
+)
+
+ROLLOUT_TRAJ_COMPLETED_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.trajectories.completed",
+        kind="counter",
+        role="rollout",
+        unit="{trajectory}",
+        description="Count of completed rollout trajectories.",
+        group_by=("status",),
+        y_label="trajectories/s",
+        plot_type="STACKED_AREA",
+    )
+)
+ROLLOUT_TURNS_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.turns.total",
+        kind="counter",
+        role="rollout",
+        unit="{turn}",
+        description="Total assistant turns generated across trajectories.",
+        group_by=("task_name",),
+        y_label="turns/s",
+    )
+)
+ROLLOUT_PROMPT_TOKENS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.prompt_tokens",
+        kind="histogram",
+        role="rollout",
+        unit="{token}",
+        description="Prompt token count per rollout trajectory.",
+        group_by=("task_name",),
+        y_label="tokens",
+    )
+)
+ROLLOUT_COMPLETION_TOKENS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.completion_tokens",
+        kind="histogram",
+        role="rollout",
+        unit="{token}",
+        description="Completion token count per rollout trajectory.",
+        group_by=("task_name",),
+        y_label="tokens",
+    )
+)
+ROLLOUT_EXECUTION_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.execution_sec",
+        kind="histogram",
+        role="rollout",
+        unit="s",
+        description="End-to-end episode execution time on the rollout worker.",
+        group_by=("status",),
+        y_label="seconds",
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+)
+ROLLOUT_SAMPLER_TIME_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.sampler_time_s",
+        kind="histogram",
+        role="rollout",
+        unit="s",
+        description=(
+            "Cumulative model sampler inference latency per trajectory."
+        ),
+        group_by=("task_name",),
+        y_label="seconds",
+    )
+)
+ROLLOUT_ENV_TIME_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.env_time_sec",
+        kind="histogram",
+        role="rollout",
+        unit="s",
+        description="Environment interaction latency by operation.",
+        group_by=("op",),
+        y_label="seconds",
+    )
+)
+ROLLOUT_REWARD_TIME_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.reward_time_sec",
+        kind="histogram",
+        role="rollout",
+        unit="s",
+        description="Final reward computation latency per trajectory.",
+        group_by=("task_name",),
+        y_label="seconds",
+    )
+)
+ROLLOUT_WEIGHT_SYNC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.weight_sync.duration",
+        kind="histogram",
+        role="rollout",
+        unit="s",
+        description=(
+            "Rollout worker weight sync phase and total paused duration."
+        ),
+        group_by=("phase",),
+        y_label="seconds",
+    )
+)
+ROLLOUT_REQUESTS_INFLIGHT_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.requests_inflight",
+        kind="gauge",
+        role="rollout",
+        unit="{request}",
+        description=(
+            "Number of active rollout episodes in flight on this worker by"
+            " execution phase: sampling (awaiting sampler.sample() while the"
+            " sampler is not frozen for weight sync, including sampler"
+            " queueing), env (environment reset/step/close, reward, and host"
+            " work outside sampling and pause), and paused (held at the"
+            " collector turn-boundary pause gate or frozen in-place inside"
+            " sampler.sample() during a partial-rollout weight sync)."
+        ),
+        group_by=("phase",),
+        y_label="requests",
+        plot_type="STACKED_AREA",
+        aggregations=(("ALIGN_MEAN", "REDUCE_SUM"),),
+    )
+)
+ROLLOUT_VLLM_REQUESTS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.vllm.requests",
+        kind="gauge",
+        role="rollout",
+        unit="{request}",
+        description=(
+            "Active vLLM engine request counts by scheduler state: running"
+            " (admitted to KV cache across DP ranks) and waiting (queued in"
+            " vLLM scheduler waiting/deferred queues, including preempted"
+            " requests awaiting recomputation). During partial_rollout weight"
+            " sync (pause(mode='keep')), vLLM keeps frozen requests in"
+            " running/waiting with KV cache retained while"
+            " tunix.worker.requests_inflight reclassifies them as"
+            " phase='paused'. Absent when vLLM stats are unavailable or the"
+            " worker is stopped."
+        ),
+        group_by=("state",),
+        y_label="requests",
+        plot_type="STACKED_AREA",
+        aggregations=(("ALIGN_MEAN", "REDUCE_SUM"),),
+    )
+)
+ROLLOUT_KV_CACHE_USAGE_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.kv_cache_usage_ratio",
+        kind="gauge",
+        role="rollout",
+        unit="1",
+        description=(
+            "Fraction of vLLM KV cache blocks currently in use in [0.0, 1.0]"
+            " (max across DP ranks on this worker). Absent when vLLM stats are"
+            " unavailable or the worker is stopped."
+        ),
+        y_label="ratio",
+        aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+)
+ROLLOUT_DECODE_TOKENS_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.decode_tokens.total",
+        kind="counter",
+        role="rollout",
+        unit="{token}",
+        description=(
+            "Cumulative decode tokens generated by the vLLM engine across"
+            " steps, updated live before trajectories finish. Absent when vLLM"
+            " stats are unavailable or the worker is stopped."
+        ),
+        y_label="tokens/s",
+    )
+)
+ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.vllm.preemptions.total",
+        kind="counter",
+        role="rollout",
+        unit="{preemption}",
+        description=(
+            "Cumulative KV-cache preemptions where vLLM evicted a running"
+            " request back to the waiting queue across DP ranks. Absent when"
+            " vLLM stats are unavailable or the worker is stopped."
+        ),
+        y_label="preemptions/s",
+    )
+)

@@ -34,7 +34,30 @@ class VllmRollout(base_rollout.BaseRollout):
       cache_config_or_size: base_rollout.CacheConfig | int,
       mesh: jax.sharding.Mesh,
       rollout_config: base_rollout.RolloutConfig,
+      *,
+      device_order: str | None = None,
+      pre_reshard_barrier: bool = True,
+      load_initial_weights: bool = True,
   ):
+    """Initializes the vLLM rollout.
+
+    Args:
+      model: The model whose weights the engine starts from.
+      tokenizer: The tokenizer.
+      cache_config_or_size: The engine's `max_model_len`.
+      mesh: The devices of the engine. Under host-local rollout, `RLCluster`
+        passes this process's own, already ordered devices.
+      rollout_config: The rollout config; its parallelism sizes are those of
+        this engine.
+      device_order: How the devices of `mesh` were ordered
+        (`HostLocalRolloutConfig.device_order`), a hint for the sampler; None
+        if they were not reordered.
+      pre_reshard_barrier: Whether the first multi-controller weight publish
+        (trainer -> host-local engine) synchronizes all processes first.
+      load_initial_weights: Whether to load `model`'s weights into the engine
+        here. Under host-local rollout, `RLCluster` loads them afterwards,
+        outside the rollout mesh context.
+    """
     mapping_config = mappings.MappingConfig.build(
         mapping_obj=rollout_config.rollout_mapping_config,
         model=model,
@@ -71,6 +94,8 @@ class VllmRollout(base_rollout.BaseRollout):
             tensor_parallel_size=rollout_config.tensor_parallel_size,
             data_parallel_size=rollout_config.data_parallel_size,
             expert_parallel_size=rollout_config.expert_parallel_size,
+            device_order=device_order,
+            pre_reshard_barrier=pre_reshard_barrier,
             delete_dst_buffers=rollout_config.rollout_vllm_delete_dst_buffers,
             reshard_chunk_size=rollout_config.rollout_vllm_reshard_chunk_size,
             free_kv_cache_during_weight_sync=(
@@ -97,8 +122,9 @@ class VllmRollout(base_rollout.BaseRollout):
             sampling_kwargs=rollout_config.rollout_vllm_sampling_kwargs,
         ),
     )
-    state = nnx.state(model)
-    self._sampler.load_checkpoint(state)
+    if load_initial_weights:
+      state = nnx.state(model)
+      self._sampler.load_checkpoint(state)
 
   @property
   def mesh(self) -> jax.sharding.Mesh:

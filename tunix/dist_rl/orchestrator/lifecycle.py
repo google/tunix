@@ -23,11 +23,11 @@ bring-up, unregisters late-joining workers still in `REGISTERED`, and runs
 best-effort `stop()` across every remaining worker.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import concurrent.futures
 import threading
 import time
-from typing import Any
+from typing import Any, TypeAlias
 
 from absl import logging
 from tunix.dist_rl.common import datatypes
@@ -41,6 +41,13 @@ _INIT_METADATA_KEYS = (
     "routed_experts_shape",
     "staging_max_bytes",
 )
+
+WorkerTarget: TypeAlias = tuple[
+    datatypes.WorkerInfo, remote_execution.ActorHandle
+]
+PreCompileFn: TypeAlias = Callable[
+    [Sequence[WorkerTarget]], Mapping[str, Any] | None
+]
 
 
 class LifecycleError(RuntimeError):
@@ -86,16 +93,14 @@ class LifecycleDriver:
 
   def _run_bring_up_phases(
       self,
-      resolved_targets: Sequence[
-          tuple[datatypes.WorkerInfo, remote_execution.ActorHandle]
-      ],
+      resolved_targets: Sequence[WorkerTarget],
       dummy_data: Any = None,
+      *,
+      pre_compile_fn: PreCompileFn | None = None,
   ) -> None:
-    """Runs initialize -> verify -> compile -> start, phase by phase."""
+    """Runs initialize -> verify -> pre_compile_fn -> compile -> start."""
 
-    def _init_worker(
-        target: tuple[datatypes.WorkerInfo, remote_execution.ActorHandle],
-    ) -> None:
+    def _init_worker(target: WorkerTarget) -> None:
       info, handle = target
       t0 = time.monotonic()
       resp = handle.submit("initialize")
@@ -129,15 +134,25 @@ class LifecycleDriver:
       list(pool.map(_init_worker, resolved_targets))
       if self._verify_fn is not None:
         self._verify_fn([info for info, _ in resolved_targets])
+      per_worker_dummy: Mapping[str, Any] = {}
+      if pre_compile_fn is not None:
+        resolved_dummies = pre_compile_fn(resolved_targets)
+        if resolved_dummies is not None:
+          per_worker_dummy = resolved_dummies
+
+      def _compile_worker(target: WorkerTarget) -> None:
+        info, handle = target
+        worker_dummy = (
+            per_worker_dummy[info.worker_id]
+            if info.worker_id in per_worker_dummy
+            else dummy_data
+        )
+        handle.submit("compile", worker_dummy)
+
       t_compile = time.monotonic()
       if worker_ids:
         logging.info("Lifecycle bring-up: starting compile for %s.", worker_ids)
-      list(
-          pool.map(
-              lambda target: target[1].submit("compile", dummy_data),
-              resolved_targets,
-          )
-      )
+      list(pool.map(_compile_worker, resolved_targets))
       if worker_ids:
         logging.info(
             "Lifecycle bring-up: finished compile for %s in %.2fs.",
@@ -163,27 +178,35 @@ class LifecycleDriver:
   def bring_up(
       self,
       dummy_data: Any = None,
+      *,
+      pre_compile_fn: PreCompileFn | None = None,
   ) -> None:
-    """Runs initialize -> verify -> compile -> start across workers, phase by phase.
+    """Runs initialize -> verify -> pre_compile_fn -> compile -> start.
 
     Brings up all currently `REGISTERED` workers and promotes them to `ACTIVE`
     on completion. Each phase runs across all target workers before the next
     phase begins. If any worker raises an exception during a phase, the
-    exception is re-raised after all workers have attempted the phase,
-    preventing subsequent phases from running.
+    exception is re-raised after all workers have attempted the phase, preventing
+    subsequent phases from running.
 
     Args:
-      dummy_data: Dummy data each worker uses to synthesize warmup dummies.
+      dummy_data: Default dummy data each worker uses during `compile`.
+      pre_compile_fn: Optional hook called after `initialize` and `verify_fn`
+        with the brought-up `(WorkerInfo, ActorHandle)` targets; may return a
+        `{worker_id: dummy}` mapping overriding `dummy_data` for `compile`
+        (including explicit `None` entries).
 
     Raises:
       RuntimeError: If a target worker was unregistered or re-registered with a
         different handle during bring-up.
     """
-    targets = self._registry.targets(
+    resolved_targets = self._registry.targets(
         statuses=(worker_registry.AdmissionStatus.REGISTERED,)
     )
-    self._run_bring_up_phases(targets, dummy_data)
-    for info, handle in targets:
+    self._run_bring_up_phases(
+        resolved_targets, dummy_data, pre_compile_fn=pre_compile_fn
+    )
+    for info, handle in resolved_targets:
       if not self._registry.set_status(
           info.worker_id,
           worker_registry.AdmissionStatus.ACTIVE,

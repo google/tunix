@@ -40,12 +40,20 @@ class _FakeWeightSynchronizer:
     self.num_shards = 2
     self.bound_with = None
     self.d2h_calls = 0
+    self.h2d_calls = 0
+    self.wait_uuids = []
+    self.call_order = []
 
   def d2h(self):
     self.d2h_calls += 1
 
+  def wait_for_transfer_completion(self, uuid=None):
+    self.wait_uuids.append(uuid)
+    self.call_order.append(("wait", uuid))
+
   def h2d(self):
-    pass
+    self.h2d_calls += 1
+    self.call_order.append(("h2d", None))
 
   def bind_weights(self, arrays):
     arrays = list(arrays)
@@ -1556,6 +1564,125 @@ class RaidenSynchronizerTest(absltest.TestCase):
     sync._control_addr = "10.0.0.1:6000"
     meta = sync.work_unit_metadata()
     self.assertEqual(meta.variables[0].global_shard_indices, (0, 1, 2, 3))
+    self.assertIs(meta.auto_h2d, False)
+
+  def test_auto_h2d_and_is_destination_validation(self):
+    for bad in (1, 0, "false", None):
+      with self.subTest(auto_h2d=bad):
+        with self.assertRaisesRegex(TypeError, "auto_h2d must be a bool"):
+          raiden_synchronizer.RaidenSynchronizer("rollout", auto_h2d=bad)
+    for bad in (1, 0, "true"):
+      with self.subTest(is_destination=bad):
+        with self.assertRaisesRegex(
+            TypeError, "is_destination must be a bool or None"
+        ):
+          raiden_synchronizer.RaidenSynchronizer("rollout", is_destination=bad)
+
+  def test_work_unit_metadata_reports_auto_h2d_for_tcp_and_ffi(self):
+    sync_auto = raiden_synchronizer.RaidenSynchronizer(
+        "rollout", self._state(), auto_h2d=True
+    )
+    self.assertIs(sync_auto.work_unit_metadata().auto_h2d, True)
+
+    sync_deferred = raiden_synchronizer.RaidenSynchronizer(
+        "rollout", self._state(), auto_h2d=False, is_destination=True
+    )
+    self.assertIs(sync_deferred.work_unit_metadata().auto_h2d, False)
+
+    fake_wheel = mock.MagicMock()
+    with (
+        mock.patch.object(
+            raiden_synchronizer, "_get_raiden_ffi", return_value=fake_wheel
+        ),
+        mock.patch.dict("os.environ", {"JAX_PLATFORMS": "proxy,cpu"}),
+    ):
+      sync_ffi = raiden_synchronizer.RaidenSynchronizer(
+          "rollout", auto_h2d=True
+      )
+    self.assertIs(sync_ffi.work_unit_metadata().auto_h2d, False)
+
+  def test_deferred_h2d_waits_for_uuid_before_h2d_and_validates_uuid(self):
+    sync = raiden_synchronizer.RaidenSynchronizer(
+        "rollout", self._state(), auto_h2d=False, is_destination=True
+    )
+    ws = self.ws_lib.instances[0]
+    self.assertIs(ws.kwargs["auto_h2d"], False)
+
+    sync.h2d(uuid=7)
+    self.assertEqual(ws.call_order, [("wait", 7), ("h2d", None)])
+
+    with self.assertRaisesRegex(
+        ValueError, "requires a positive transfer uuid"
+    ):
+      sync.h2d()
+    for bad_uuid in (0, -1, True, "7"):
+      with self.subTest(bad_uuid=bad_uuid):
+        with self.assertRaisesRegex(ValueError, "positive int"):
+          sync.h2d(uuid=bad_uuid)
+
+    sync_auto = raiden_synchronizer.RaidenSynchronizer(
+        "rollout", self._state(), auto_h2d=True
+    )
+    ws_auto = self.ws_lib.instances[1]
+    sync_auto.h2d()
+    self.assertEqual(ws_auto.call_order, [("h2d", None)])
+    sync_auto.h2d(uuid=11)
+    self.assertEqual(
+        ws_auto.call_order, [("h2d", None), ("wait", 11), ("h2d", None)]
+    )
+
+    # Validation still fails fast even when native _sync is unavailable.
+    sync._sync = None
+    with self.assertRaisesRegex(
+        ValueError, "requires a positive transfer uuid"
+    ):
+      sync.h2d()
+    with self.assertRaisesRegex(ValueError, "positive int"):
+      sync.h2d(uuid=0)
+
+    # Invalid uuid is also rejected before dispatching on the FFI/proxy path.
+    with (
+        mock.patch.object(
+            raiden_synchronizer,
+            "_get_raiden_ffi",
+            return_value=mock.MagicMock(),
+        ),
+        mock.patch.dict("os.environ", {"JAX_PLATFORMS": "proxy,cpu"}),
+    ):
+      sync_ffi = raiden_synchronizer.RaidenSynchronizer(
+          "rollout", auto_h2d=False, is_destination=True
+      )
+      with mock.patch.object(sync_ffi, "_init_ffi_transport"):
+        sync_ffi.bind(self._state())
+      with self.assertRaisesRegex(ValueError, "positive int"):
+        sync_ffi.h2d(uuid=0)
+
+  def test_ffi_destination_binds_with_is_destination_when_auto_h2d_false(self):
+    fake_wheel = mock.MagicMock()
+    with (
+        mock.patch.object(
+            raiden_synchronizer, "_get_raiden_ffi", return_value=fake_wheel
+        ),
+        mock.patch.dict("os.environ", {"JAX_PLATFORMS": "proxy,cpu"}),
+    ):
+      dst = raiden_synchronizer.RaidenSynchronizer(
+          "rollout", auto_h2d=False, is_destination=True
+      )
+      src = raiden_synchronizer.RaidenSynchronizer(
+          "trainer", auto_h2d=False, is_destination=False
+      )
+      with mock.patch.object(dst, "_init_ffi_transport") as mock_dst_init:
+        dst.bind(self._state())
+      mock_dst_init.assert_called_once_with(is_d2h=False)
+
+      with mock.patch.object(src, "_init_ffi_transport") as mock_src_init:
+        src.bind(self._state())
+      mock_src_init.assert_not_called()
+
+  def test_h2d_mutates_in_place_is_true(self):
+    self.assertIs(
+        raiden_synchronizer.RaidenSynchronizer.h2d_mutates_in_place, True
+    )
 
 
 if __name__ == "__main__":

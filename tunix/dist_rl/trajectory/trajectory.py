@@ -38,15 +38,6 @@ class Source(enum.StrEnum):
   AGENT = enum.auto()
 
 
-def _serialize_array(value: list[Any] | np.ndarray | None) -> list[Any] | None:
-  """Serializes a NumPy array or list into a plain Python list."""
-  if value is None:
-    return None
-  if isinstance(value, np.ndarray):
-    return value.tolist()
-  return list(value)
-
-
 # Sequences whose elements all have one of these exact types are copied without
 # per-element recursion: one C-level scan of `map(type, ...)` vets the whole
 # sequence. Any other element type, including subclasses such as `StrEnum` and
@@ -533,14 +524,236 @@ def _unpack_step_from_atif(
   return target_cls.model_validate(target_values_by_field)
 
 
-# `np.ndarray` comes first in these unions: smart-mode union validation returns
-# the first exact match, so an array input passes one `isinstance` check. With
-# `list[...]` first, the lax list validator would iterate and convert every
-# array element before the array matched exactly and the result was discarded.
+_ARRAY_BLOB_KEYS: Final[frozenset[str]] = frozenset({"shape", "dtype", "data"})
+
+IntArrayDtype = Literal[
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+]
+_INT_DTYPE_BY_NAME: Final[Mapping[str, np.dtype[Any]]] = {
+    name: np.dtype(name).newbyteorder("<") for name in get_args(IntArrayDtype)
+}
+_DEFAULT_INT_DTYPE: Final[np.dtype[np.int64]] = np.dtype("<i8")
+
+FloatArrayDtype = Literal["float16", "float32", "float64"]
+_FLOAT_DTYPE_BY_NAME: Final[Mapping[str, np.dtype[Any]]] = {
+    name: np.dtype(name).newbyteorder("<") for name in get_args(FloatArrayDtype)
+}
+_DEFAULT_FLOAT_DTYPE: Final[np.dtype[np.float64]] = np.dtype("<f8")
+
+_NUMERIC_DTYPE_NAMES: Final[frozenset[str]] = frozenset(
+    _INT_DTYPE_BY_NAME
+) | frozenset(_FLOAT_DTYPE_BY_NAME)
+
+
+def _encode_base64_array(arr: np.ndarray) -> dict[str, Any]:
+  """Encodes a C-contiguous little-endian array into a base64 blob dict."""
+  if arr.size == 0:
+    data = ""
+  else:
+    data = base64.b64encode(arr.data).decode("ascii")
+  return {
+      "shape": list(arr.shape),
+      "dtype": arr.dtype.name,
+      "data": data,
+  }
+
+
+def _decode_base64_array(
+    value: Mapping[str, Any],
+    *,
+    type_label: str,
+    dtype_by_name: Mapping[str, np.dtype[Any]],
+    validate_shape: Callable[[tuple[int, ...], str], None],
+) -> np.ndarray:
+  """Validates and decodes a serialized base64 array blob dict."""
+  if set(value.keys()) != _ARRAY_BLOB_KEYS:
+    raise ValueError(
+        f"Invalid serialized {type_label} keys {sorted(value.keys())};"
+        f" expected {sorted(_ARRAY_BLOB_KEYS)}."
+    )
+  dtype_name = value["dtype"]
+  if not isinstance(dtype_name, str) or dtype_name not in dtype_by_name:
+    raise ValueError(
+        f"Unsupported {type_label} dtype {dtype_name!r}; expected"
+        f" {sorted(dtype_by_name)}."
+    )
+  dtype = dtype_by_name[dtype_name]
+  raw_shape = value["shape"]
+  if not isinstance(raw_shape, (list, tuple)) or not all(
+      isinstance(dim, int) and not isinstance(dim, bool) and dim >= 0
+      for dim in raw_shape
+  ):
+    raise ValueError(
+        f"Invalid {type_label} shape {raw_shape!r}; expected non-negative"
+        " integer dimensions."
+    )
+  shape = tuple(int(dim) for dim in raw_shape)
+  validate_shape(shape, dtype_name)
+  encoded = value["data"]
+  if not isinstance(encoded, str):
+    raise ValueError(
+        f"Expected base64 string for {type_label} data, got"
+        f" {type(encoded).__name__}."
+    )
+  try:
+    raw_bytes = base64.b64decode(encoded.encode("ascii"), validate=True)
+  except (UnicodeEncodeError, binascii.Error) as exc:
+    raise ValueError(f"Failed to decode {type_label} blob: {exc}") from exc
+  expected_bytes = math.prod(shape) * dtype.itemsize
+  if len(raw_bytes) != expected_bytes:
+    raise ValueError(
+        f"Decoded {type_label} byte length {len(raw_bytes)} does not match"
+        f" shape {shape} * {dtype.itemsize} ({expected_bytes} bytes)."
+    )
+  arr = np.frombuffer(raw_bytes, dtype=dtype)
+  if len(shape) > 1:
+    arr = arr.reshape(shape)
+  return arr.astype(dtype.newbyteorder("="), copy=True)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Array1DCodec:
+  """Validation and base64 serialization codec for a 1D typed array field."""
+
+  label: str
+  dtype_by_name: Mapping[str, np.dtype[Any]]
+  default_dtype: np.dtype[Any]
+  exact_scalar_types: frozenset[type[object]]
+  allowed_ndarray_dtypes: Set[str]
+
+  def _validate_blob_shape(
+      self, shape: tuple[int, ...], dtype_name: str
+  ) -> None:
+    """Enforces 1D rank on decoded base64 blob shapes."""
+    del dtype_name  # Unused for 1D arrays.
+    if len(shape) != 1:
+      raise ValueError(
+          f"Invalid {self.label} shape {list(shape)!r}; expected 1"
+          " non-negative integer."
+      )
+
+  def _validate_ndarray(self, value: np.ndarray) -> np.ndarray:
+    """Validates 1D shape and numeric dtype, normalizing empty arrays."""
+    if value.ndim != 1:
+      raise ValueError(
+          f"Expected a 1D array for {self.label}, got shape {value.shape}."
+      )
+    if value.dtype.name in self.allowed_ndarray_dtypes:
+      return value
+    if value.size == 0 and value.dtype.name in _NUMERIC_DTYPE_NAMES:
+      return np.empty(0, dtype=self.default_dtype)
+    raise ValueError(
+        f"Unsupported {self.label} dtype {value.dtype.name!r}; expected"
+        f" {sorted(self.allowed_ndarray_dtypes)}."
+    )
+
+  def validate(
+      self,
+      value: Any,
+      handler: pydantic.ValidatorFunctionWrapHandler,
+  ) -> np.ndarray | list[Any] | None:
+    """Fast-paths None, 1D np.ndarray, base64 blobs, and exact scalar lists."""
+    if value is None:
+      return None
+    if isinstance(value, np.ndarray):
+      return self._validate_ndarray(value)
+    if isinstance(value, Mapping):
+      return _decode_base64_array(
+          value,
+          type_label=self.label,
+          dtype_by_name=self.dtype_by_name,
+          validate_shape=self._validate_blob_shape,
+      )
+    if isinstance(value, list) and self.exact_scalar_types.issuperset(
+        map(type, value)
+    ):
+      return list(value)
+    return handler(value)
+
+  def serialize(
+      self,
+      value: np.ndarray | Sequence[Any] | None,
+  ) -> dict[str, Any] | None:
+    """Serializes a 1D array or sequence into a base64 binary blob dict."""
+    if value is None:
+      return None
+    if isinstance(value, np.ndarray):
+      arr = self._validate_ndarray(value)
+    else:
+      if isinstance(value, (Mapping, str, bytes)):
+        raise ValueError(
+            f"Unsupported type for {self.label}: {type(value).__name__}."
+        )
+      arr = self._validate_ndarray(np.asarray(value))
+    target_dtype = self.dtype_by_name.get(arr.dtype.name, self.default_dtype)
+    if arr.dtype == target_dtype and arr.flags.c_contiguous:
+      contig = arr
+    else:
+      contig = np.ascontiguousarray(arr, dtype=target_dtype)
+    return _encode_base64_array(contig)
+
+
+_INT_1D_CODEC: Final[_Array1DCodec] = _Array1DCodec(
+    label="IntArray",
+    dtype_by_name=_INT_DTYPE_BY_NAME,
+    default_dtype=_DEFAULT_INT_DTYPE,
+    exact_scalar_types=frozenset({int}),
+    allowed_ndarray_dtypes=frozenset(_INT_DTYPE_BY_NAME),
+)
+
+_FLOAT_1D_CODEC: Final[_Array1DCodec] = _Array1DCodec(
+    label="FloatArray",
+    dtype_by_name=_FLOAT_DTYPE_BY_NAME,
+    default_dtype=_DEFAULT_FLOAT_DTYPE,
+    exact_scalar_types=frozenset({float}),
+    allowed_ndarray_dtypes=_NUMERIC_DTYPE_NAMES,
+)
+
+
+class SerializedIntArray(TypedDict):
+  """Compact JSON-serializable Base64 envelope for a 1D integer array."""
+
+  shape: list[int]
+  dtype: IntArrayDtype
+  data: str
+
+
+# `np.ndarray` comes first in these unions, and `_Array1DCodec.validate`
+# fast-paths `None`, `np.ndarray`, serialized Base64 dicts, and exact
+# `list[int]` / `list[float]` inputs with one C-level scan.
 IntArray = Annotated[
     np.ndarray | list[int] | None,
+    pydantic.WrapValidator(_INT_1D_CODEC.validate),
     pydantic.PlainSerializer(
-        _serialize_array, return_type=list[int] | None, when_used="always"
+        _INT_1D_CODEC.serialize,
+        return_type=SerializedIntArray | None,
+        when_used="always",
+    ),
+]
+
+
+class SerializedFloatArray(TypedDict):
+  """Compact JSON-serializable Base64 envelope for a 1D float array."""
+
+  shape: list[int]
+  dtype: FloatArrayDtype
+  data: str
+
+
+FloatArray = Annotated[
+    np.ndarray | list[float] | None,
+    pydantic.WrapValidator(_FLOAT_1D_CODEC.validate),
+    pydantic.PlainSerializer(
+        _FLOAT_1D_CODEC.serialize,
+        return_type=SerializedFloatArray | None,
+        when_used="always",
     ),
 ]
 
@@ -548,7 +761,10 @@ _INT3D_DTYPE: Final[np.dtype[np.int16]] = np.dtype("<i2")
 _UINT8_DTYPE: Final[np.dtype[np.uint8]] = np.dtype("uint8")
 _INT3D_DTYPE_NAME: Final[Literal["int16"]] = "int16"
 _UINT8_DTYPE_NAME: Final[Literal["uint8"]] = "uint8"
-_INT3D_BLOB_KEYS: Final[frozenset[str]] = frozenset({"shape", "dtype", "data"})
+_INT3D_DTYPE_BY_NAME: Final[Mapping[str, np.dtype[Any]]] = {
+    _INT3D_DTYPE_NAME: _INT3D_DTYPE,
+    _UINT8_DTYPE_NAME: _UINT8_DTYPE,
+}
 
 
 class SerializedInt3DArray(TypedDict):
@@ -581,61 +797,18 @@ def _is_valid_uint8_routed_shape(shape: Sequence[int]) -> bool:
   )
 
 
-def _decode_int_3d_array_blob(value: Mapping[str, Any]) -> np.ndarray:
-  """Decodes and validates a base64-serialized routed-experts blob dict."""
-  if set(value.keys()) != _INT3D_BLOB_KEYS:
-    raise ValueError(
-        f"Invalid serialized Int3DArray keys {sorted(value.keys())};"
-        f" expected {sorted(_INT3D_BLOB_KEYS)}."
-    )
-  dtype = value["dtype"]
-  if dtype == _INT3D_DTYPE_NAME:
-    np_dtype, out_dtype = _INT3D_DTYPE, np.int16
-  elif dtype == _UINT8_DTYPE_NAME:
-    np_dtype, out_dtype = _UINT8_DTYPE, np.uint8
-  else:
-    raise ValueError(
-        f"Unsupported Int3DArray dtype {dtype!r}; expected"
-        f" {_INT3D_DTYPE_NAME!r} or {_UINT8_DTYPE_NAME!r}."
-    )
-  raw_shape = value["shape"]
-  valid_dims = isinstance(raw_shape, (list, tuple)) and all(
-      isinstance(dim, int) and not isinstance(dim, bool) and dim >= 0
-      for dim in raw_shape
-  )
-  valid_rank = valid_dims and (
-      (dtype == _INT3D_DTYPE_NAME and len(raw_shape) == 3)
-      or (
-          dtype == _UINT8_DTYPE_NAME and _is_valid_uint8_routed_shape(raw_shape)
-      )
+def _validate_int_3d_blob_shape(
+    shape: tuple[int, ...], dtype_name: str
+) -> None:
+  """Validates 3D int16/uint8 or 4D uint10-packed uint8 blob shapes."""
+  valid_rank = (dtype_name == _INT3D_DTYPE_NAME and len(shape) == 3) or (
+      dtype_name == _UINT8_DTYPE_NAME and _is_valid_uint8_routed_shape(shape)
   )
   if not valid_rank:
     raise ValueError(
-        f"Invalid Int3DArray shape {raw_shape!r} for dtype {dtype!r}; expected"
-        " 3 non-negative integers (or 4D uint10 shape for uint8)."
+        f"Invalid Int3DArray shape {list(shape)!r} for dtype {dtype_name!r};"
+        " expected 3 non-negative integers (or 4D uint10 shape for uint8)."
     )
-  shape = tuple(int(dim) for dim in raw_shape)
-  encoded = value["data"]
-  if not isinstance(encoded, str):
-    raise ValueError(
-        "Expected base64 string for Int3DArray data, got"
-        f" {type(encoded).__name__}."
-    )
-  try:
-    raw_bytes = base64.b64decode(encoded.encode("ascii"), validate=True)
-  except (UnicodeEncodeError, binascii.Error) as exc:
-    raise ValueError(f"Failed to decode Int3DArray blob: {exc}") from exc
-  expected_bytes = math.prod(shape) * np_dtype.itemsize
-  if len(raw_bytes) != expected_bytes:
-    raise ValueError(
-        f"Decoded Int3DArray byte length {len(raw_bytes)} does not match"
-        f" shape {shape} * {np_dtype.itemsize} ({expected_bytes} bytes)."
-    )
-  return (
-      np.frombuffer(raw_bytes, dtype=np_dtype)
-      .reshape(shape)
-      .astype(out_dtype, copy=True)
-  )
 
 
 def _is_valid_contiguous_int_3d_array(value: Any) -> TypeGuard[np.ndarray]:
@@ -662,7 +835,12 @@ def _validate_int_3d_array(
   if _is_valid_contiguous_int_3d_array(value):
     return value
   if isinstance(value, Mapping):
-    return _decode_int_3d_array_blob(value)
+    return _decode_base64_array(
+        value,
+        type_label="Int3DArray",
+        dtype_by_name=_INT3D_DTYPE_BY_NAME,
+        validate_shape=_validate_int_3d_blob_shape,
+    )
   if not isinstance(value, (np.ndarray, list)):
     raise ValueError(
         f"Unsupported type for Int3DArray: {type(value).__name__}."
@@ -714,18 +892,7 @@ def _serialize_int_3d_array(
         arr,
         dtype=_UINT8_DTYPE if arr.dtype == np.uint8 else _INT3D_DTYPE,
     )
-  dtype_name: Literal["int16", "uint8"] = (
-      _UINT8_DTYPE_NAME if contig.dtype == np.uint8 else _INT3D_DTYPE_NAME
-  )
-  return {
-      "shape": list(contig.shape),
-      "dtype": dtype_name,
-      "data": (
-          base64.b64encode(
-              memoryview(contig)  # pyrefly: ignore[bad-argument-type]
-          ).decode("ascii")
-      ),
-  }
+  return cast(SerializedInt3DArray, _encode_base64_array(contig))
 
 
 Int3DArray = Annotated[
@@ -735,13 +902,6 @@ Int3DArray = Annotated[
         _serialize_int_3d_array,
         return_type=SerializedInt3DArray | None,
         when_used="always",
-    ),
-]
-
-FloatArray = Annotated[
-    np.ndarray | list[float] | None,
-    pydantic.PlainSerializer(
-        _serialize_array, return_type=list[float] | None, when_used="always"
     ),
 ]
 

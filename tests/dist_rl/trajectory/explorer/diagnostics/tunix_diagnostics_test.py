@@ -77,6 +77,17 @@ class TunixDiagnosticsTest(parameterized.TestCase):
   def test_namespace_comes_from_the_tunix_extensions_key(self) -> None:
     self.assertEqual(self.diagnostics.NAMESPACE, "tunix")
 
+  @parameterized.named_parameters(
+      ("prompt_id", _rollout("p_1", 1.0).get_metadata(), "p_1"),
+      ("unset_prompt_id", _rollout(None, 1.0).get_metadata(), None),
+      ("empty_prompt_id", _rollout("", 1.0).get_metadata(), None),
+      ("other_schema", trajectory_testing.METADATA_1, None),
+  )
+  def test_group_key_is_the_prompt_id(
+      self, metadata: trajectory_lib.TrajectoryMetadata, expected: str | None
+  ) -> None:
+    self.assertEqual(self.diagnostics.group_key(metadata), expected)
+
   def test_extract_reports_each_column(self) -> None:
     self.assertEqual(
         self.diagnostics.extract(_VALID_TRAJECTORY),

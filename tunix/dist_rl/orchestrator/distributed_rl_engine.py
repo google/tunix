@@ -23,8 +23,11 @@ AbstractRLEngine.
 import asyncio
 import bisect
 import collections
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import concurrent.futures
+import copy
+import dataclasses
+import functools
 import inspect
 import itertools
 import math
@@ -42,9 +45,7 @@ from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
-from tunix.rl import algo_core
 from tunix.rl import algorithm_config
-from tunix.rl import function_registry
 
 _summarize_list = logging_utils.summarize_list
 # Maximum number of contiguous trajectories per prompt stripe.
@@ -57,6 +58,92 @@ _WEIGHT_SYNC_DESTINATION_STATUSES = (
     worker_registry.AdmissionStatus.ACTIVE,
     worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
 )
+_TRAINER_CONFIGURE_KWARGS: frozenset[str] = frozenset(
+    {"loss_fn", "pad_id", "eos_id"}
+)
+
+
+def _resolve_trainer_loss_spec(
+    role: datatypes.Role,
+    algo_config: algorithm_config.AlgorithmConfig,
+    loss_fn: str | algorithm_config.PolicyLossFn | None,
+) -> str | algorithm_config.PolicyLossFn:
+  """Validates `role`/`algo_config` and returns the effective loss spec."""
+  if role == datatypes.Role.CRITIC:
+    # TODO(sizhi): The PPO critic is not supported end to end yet:
+    # `create_trainer_payloads` never fills `old_values` and
+    # `build_dummy_payload` carries no `returns` / `old_values`, so the value
+    # loss cannot be precompiled or trained. This branch only wires the loss.
+    if not isinstance(algo_config, algorithm_config.PPOConfig):
+      raise ValueError(
+          "Configuring a CRITIC trainer worker requires a PPOConfig"
+          f" (with value_loss_fn), got {type(algo_config).__name__}."
+      )
+    return algo_config.value_loss_fn if loss_fn is None else loss_fn
+  if role == datatypes.Role.ACTOR:
+    return algo_config.policy_loss_fn if loss_fn is None else loss_fn
+  raise ValueError(f"Unsupported trainer role: {role!r}")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _TrainerConfigSnapshot:
+  """Immutable value snapshot of a trainer's applied `configure` settings."""
+
+  role: datatypes.Role
+  algo_config: algorithm_config.AlgorithmConfig
+  loss_fn: str | algorithm_config.PolicyLossFn
+  pad_id: int
+  eos_id: int
+
+  @classmethod
+  def from_setup(
+      cls,
+      setup: rl_engine_interface.TrainerSetup,
+      *,
+      role: datatypes.Role = datatypes.Role.ACTOR,
+  ) -> "_TrainerConfigSnapshot":
+    return cls(
+        role=role,
+        algo_config=copy.deepcopy(setup.algo_config),
+        loss_fn=_resolve_trainer_loss_spec(
+            role, setup.algo_config, setup.loss_fn
+        ),
+        pad_id=int(setup.pad_id),
+        eos_id=int(setup.eos_id),
+    )
+
+
+def configure_trainer_handle(
+    worker: remote_execution.ActorHandle,
+    setup: rl_engine_interface.TrainerSetup,
+    *,
+    role: datatypes.Role = datatypes.Role.ACTOR,
+) -> None:
+  """Configures one trainer handle via `configure` using `setup`."""
+  resolved_loss_fn = _resolve_trainer_loss_spec(
+      role, setup.algo_config, setup.loss_fn
+  )
+  worker.submit(
+      "configure",
+      setup.algo_config,
+      loss_fn=resolved_loss_fn,
+      role=role,
+      pad_id=int(setup.pad_id),
+      eos_id=int(setup.eos_id),
+  )
+
+
+def _run_sync_rpc(fn: Callable[[], None]) -> None:
+  """Runs a blocking RPC callable safely even inside a running asyncio loop."""
+  try:
+    loop = asyncio.get_running_loop()
+  except RuntimeError:
+    loop = None
+  if loop is not None and loop.is_running():
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+      pool.submit(fn).result()
+  else:
+    fn()
 
 
 def _response_to_trajectory_item(resp: Any) -> datatypes.TrajectoryItem:
@@ -337,6 +424,12 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       fault_tolerance_manager: (
           fault_tolerance_manager_lib.FaultToleranceManager | None
       ) = None,
+      configured_trainers: (
+          Mapping[
+              remote_execution.ActorHandle, rl_engine_interface.TrainerSetup
+          ]
+          | None
+      ) = None,
   ):
     """Initializes DistributedRLEngine."""
     self._registry = registry
@@ -369,6 +462,23 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     self._staging_overcommit_factor: float = 1.0
     self._evicted_release_skips_total: int = 0
     self._rollout_epoch: int = 0
+    self._configured_trainers: dict[
+        remote_execution.ActorHandle, _TrainerConfigSnapshot
+    ] = {}
+    if configured_trainers is not None:
+      self.record_configured_trainers(configured_trainers)
+
+  def record_configured_trainers(
+      self,
+      configured_trainers: Mapping[
+          remote_execution.ActorHandle, rl_engine_interface.TrainerSetup
+      ],
+  ) -> None:
+    """Records actor setups already applied during cluster bring-up."""
+    for handle, setup in configured_trainers.items():
+      self._configured_trainers[handle] = _TrainerConfigSnapshot.from_setup(
+          setup, role=datatypes.Role.ACTOR
+      )
 
   def _rollout_handles(self) -> list[remote_execution.ActorHandle]:
     return self._registry.handles(datatypes.Role.ROLLOUT)
@@ -931,6 +1041,47 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         raise ValueError(f"No worker registered for role {role}")
       return await self._invoke_worker(worker, "get_metrics", **kwargs)
 
+  def _configure_trainer(
+      self,
+      role: datatypes.Role,
+      algo_config: algorithm_config.AlgorithmConfig,
+      assembler: batch_assembly.BatchAssembler[Any],
+      kwargs: Mapping[str, Any],
+  ) -> None:
+    """Configures a trainer worker unless its applied setup already matches."""
+    unexpected = set(kwargs) - _TRAINER_CONFIGURE_KWARGS
+    if unexpected:
+      raise TypeError(
+          "configure_worker() got unexpected keyword argument(s) for role"
+          f" {role.value}: {sorted(unexpected)}. Trainer precompilation now"
+          " runs in ClusterOrchestrator.bring_up_workers(trainer_setup=...)."
+      )
+    worker = self._role_handle(role)
+    if worker is None:
+      raise ValueError(f"No trainer worker registered for role {role.value}")
+
+    pad_id = kwargs.get("pad_id", assembler.pad_id)
+    setup = rl_engine_interface.TrainerSetup(
+        algo_config=algo_config,
+        loss_fn=kwargs.get("loss_fn"),
+        pad_id=int(pad_id),
+        eos_id=int(kwargs.get("eos_id", pad_id)),
+    )
+    snapshot = _TrainerConfigSnapshot.from_setup(setup, role=role)
+    if self._configured_trainers.get(worker) == snapshot:
+      logging.info(
+          "Skipping redundant trainer configuration on %s worker"
+          " (setup unchanged).",
+          role.value,
+      )
+      return
+
+    logging.info("Configuring trainer loss on %s worker...", role.value)
+    _run_sync_rpc(
+        functools.partial(configure_trainer_handle, worker, setup, role=role)
+    )
+    self._configured_trainers[worker] = snapshot
+
   def configure_worker(
       self,
       role: datatypes.Role = datatypes.Role.ACTOR,
@@ -939,22 +1090,14 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       assembler: batch_assembly.BatchAssembler[Any],
       **kwargs: Any,
   ) -> None:
-    """Configures worker(s) under the specified role with algorithm or runtime settings.
-
-    For trainer roles this registers the loss and model-input functions, then
-    precompiles the trainer step executables against a dummy microbatch built
-    by `assembler.build_dummy_payload(...)`, so the first real train step does
-    not stall on XLA compilation.
+    """Configures worker(s) under the specified role with algorithm settings.
 
     Args:
       role: Target worker role to configure (defaults to `Role.ACTOR`).
-      algo_config: Algorithm configuration used to resolve the loss and
-        model-input functions.
-      assembler: Batch assembler used to build the dummy microbatch for
-        ahead-of-time compilation.
+      algo_config: Algorithm configuration forwarded to the trainer worker.
+      assembler: Batch assembler providing tokenizer padding defaults.
       **kwargs: Role-specific configuration options (for trainer roles:
-        `can_fuse_agreement_in_loss: bool = True`, `precompile: bool = True`,
-        `return_routed_experts: bool = False`, and `pad_id` / `eos_id`.
+        `loss_fn: str | PolicyLossFn | None = None`, and `pad_id` / `eos_id`.
         `StandardRLProgram` passes both from its `BatchConfig`; direct callers
         may omit them, in which case `pad_id` is read from the assembler and
         `eos_id` defaults to `pad_id`).
@@ -970,97 +1113,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       )
     match role:
       case datatypes.Role.ACTOR | datatypes.Role.CRITIC:
-        worker = self._role_handle(role)
-        if worker is None:
-          raise ValueError(f"No trainer worker registered for role {role_name}")
-        logging.info(
-            "Auto-configuring trainer loss and model input fn on %s worker...",
-            role_name,
-        )
-        pad_id = kwargs.get("pad_id", assembler.pad_id)
-        eos_id = kwargs.get("eos_id", pad_id)
-        can_fuse_agreement_in_loss = bool(
-            kwargs.get("can_fuse_agreement_in_loss", True)
-        )
-        precompile = bool(kwargs.get("precompile", True))
-        return_routed_experts = bool(kwargs.get("return_routed_experts", False))
-        if role == datatypes.Role.CRITIC:
-          # TODO(sizhi): The PPO critic is not supported end to end yet:
-          # `create_trainer_payloads` never fills `old_values` and
-          # `build_dummy_payload` carries no `returns` / `old_values`, so the
-          # value loss cannot be precompiled or trained. This branch only wires
-          # the loss and model-input functions.
-          if not isinstance(algo_config, algorithm_config.PPOConfig):
-            raise ValueError(
-                "Configuring a CRITIC trainer worker requires a PPOConfig"
-                f" (with value_loss_fn), got {type(algo_config).__name__}."
-            )
-          loss_fn = function_registry.get_value_loss_fn(
-              algo_config.value_loss_fn
-          )
-          gen_fn = algo_core.build_critic_model_input_fn(
-              algo_config,
-              pad_id=pad_id,
-              eos_id=eos_id,
-          )
-        else:
-          loss_fn = function_registry.get_policy_loss_fn(
-              algo_config.policy_loss_fn
-          )
-          gen_fn = algo_core.build_gen_model_input_fn(
-              algo_config,
-              pad_id=pad_id,
-              eos_id=eos_id,
-          )
-        use_rollout_logps = algo_config.use_rollout_logps
-        sampler_agreement_applied = (
-            use_rollout_logps and not can_fuse_agreement_in_loss
-        )
-        with_sampler_is_weights = sampler_agreement_applied and (
-            algo_config.sampler_is is not None
-            or algo_config.sampler_rs is not None
-        )
-
-        def _configure():
-          assert worker is not None
-          # Both setters clear the trainer's JIT cache, so the ahead-of-time
-          # compile must run strictly after them.
-          worker.submit("with_loss_fn", loss_fn, has_aux=True)
-          worker.submit("with_gen_model_input_fn", gen_fn)
-          if not precompile:
-            return
-          routed_experts_encode_mode = (
-              algo_config.routed_experts_encode_mode
-              if return_routed_experts
-              else "auto"
-          )
-          dummy_payload = assembler.build_dummy_payload(
-              with_old_per_token_logps=use_rollout_logps,
-              with_ref_per_token_logps=algo_config.requires_reference_kl,
-              with_sampler_is_weights=with_sampler_is_weights,
-              sampler_agreement_applied=sampler_agreement_applied,
-              with_routed_experts=return_routed_experts,
-              routed_experts_encode_mode=routed_experts_encode_mode,
-          )
-          # TODO(tunix-dev): Move to the worker lifecycle (e.g., the
-          # `initialize` step) so pre-compilation runs during the standard
-          # lifecycle `compile` phase instead of re-compiling here.
-          logging.info(
-              "Precompiling trainer step executables on %s worker...",
-              role_name,
-          )
-          worker.submit("compile", dummy_payload)
-
-        try:
-          loop = asyncio.get_running_loop()
-        except RuntimeError:
-          loop = None
-
-        if loop is not None and loop.is_running():
-          with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(_configure).result()
-        else:
-          _configure()
+        self._configure_trainer(role, algo_config, assembler, kwargs)
 
       case datatypes.Role.ROLLOUT:
         if not self._rollout_handles():

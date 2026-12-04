@@ -30,11 +30,11 @@ The data flow is designed around an asynchronous producer-consumer pattern:
 from __future__ import annotations
 
 import dataclasses
+import math
 from typing import Any, Dict, List, Sequence, Type, TypeVar
 
 from absl import logging
 from flax import nnx
-import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.perf.experimental import constants as perf_constants
@@ -211,10 +211,15 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         env_kwargs=env_kwargs,
     )
 
-    self.algo_config.temperature = (
-        self.rl_engine.get_rollout_config(
-            mode=rl_engine_lib.Mode.TRAIN
-        ).temperature
+    rollout_config = self.rl_engine.get_rollout_config(
+        mode=rl_engine_lib.Mode.TRAIN
+    )
+    self.algo_config.temperature = rollout_config.temperature
+    agentic_rl_learner.algo_config_lib.validate_score_centering_rollout(
+        self.algo_config,
+        self.rl_engine.cluster_config.rollout_engine,
+        rollout_config,
+        self._packing_enabled,
     )
 
     # Workaround to pass loss fn with algorithm flag
@@ -271,6 +276,7 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         "sampler_trainer/probs_pearson_corr": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
         "sampler_trainer/seq_error_masked_frac": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
         "sampler_trainer/seq_error_masked_count": np.sum,
+        **common.SCORE_CENTERING_METRICS,
     })
     self.rl_engine.actor_trainer.with_tqdm_metrics_to_display([  # pyrefly: ignore[bad-argument-type]
         lambda: "kl"
@@ -465,6 +471,15 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         "Processing results to compute advantage for %d items.",
         len(trajectories),
     )
+    # Known only once training starts (it needs the batch size).
+    if (
+        self.algo_config.score_centering
+        and not self._can_fuse_agreement_in_loss()
+    ):
+      raise ValueError(
+          "score_centering needs one on-policy update per batch:"
+          " mini_batch_size must be None or >= the batch size."
+      )
     # With a full group, sorting by pair_index is not necessary as they all
     # originate from the same initial prompt.
     pad_value = self.rl_engine.rollout.pad_id()
@@ -628,6 +643,15 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
     prompt_ids = jnp.asarray(padded_prompt_ids)
     completion_ids = jnp.asarray(padded_completion_ids)
     completion_mask = jnp.asarray(padded_completion_masks)
+    old_topk_token_ids = old_topk_logps = None
+    if self.algo_config.score_centering:
+      old_topk_token_ids, old_topk_logps = common.pad_topk(
+          [it.traj["old_topk_token_ids"] for it in trajectories],
+          [it.traj["old_topk_logprobs"] for it in trajectories],
+          [len(tokens) for tokens in completion_tokens_list],
+          max_response_length,
+          self.algo_config.score_centering_top_k,
+      )
     # Validity by length: environment/template tokens are context, and a real
     # token equal to the pad id stays valid.
     prompt_mask = jnp.asarray(padded_prompt_masks)
@@ -658,14 +682,19 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         self.rl_engine.cluster_config.training_config
     )
 
-    configured_compute_logps = (
-        self.rl_engine.cluster_config.training_config.compute_logps_micro_batch_size
-    )
-    compute_logps_micro_batch_size = (
-        configured_compute_logps * self.algo_config.num_generations
-        if configured_compute_logps
-        else len(trajectories)
-    )
+    training_config = self.rl_engine.cluster_config.training_config
+    if training_config.compute_logps_micro_batch_size is not None:
+      compute_logps_micro_batch_size = (
+          training_config.compute_logps_micro_batch_size
+          * self.algo_config.num_generations
+      )
+    elif training_config.train_trajectory_micro_batch_size is not None:
+      compute_logps_micro_batch_size = math.gcd(
+          len(trajectories),
+          training_config.train_trajectory_micro_batch_size,
+      )
+    else:
+      compute_logps_micro_batch_size = len(trajectories)
 
     can_fuse_in_loss = self._can_fuse_agreement_in_loss()
     rollout_per_token_logps = None
@@ -943,6 +972,8 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         old_per_token_logps=old_per_token_logps,
         policy_version=policy_versions,
         sampler_is_weights=sampler_is_weights,
+        old_topk_token_ids=old_topk_token_ids,
+        old_topk_logps=old_topk_logps,
         completion_attention_mask=completion_attention_mask,
         routed_experts=routed_experts,
         sampler_agreement_applied=trainer_per_token_logps is not None,

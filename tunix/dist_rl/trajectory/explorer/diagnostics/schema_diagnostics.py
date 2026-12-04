@@ -64,16 +64,18 @@ class SchemaDiagnostics(Generic[MetadataT]):
   """Diagnostics for one schema, a `TrajectoryMetadata` or `Trajectory` subclass.
 
   A subclass passes its schema as the generic parameter, declares its columns in
-  `COLUMN_DTYPES`, and may override `compute_columns`, `compute_run_summary` and
-  the `format_*` hooks, which all have defaults. `extract` and `summarize` are
-  final. Instances hold no state.
+  `COLUMN_DTYPES`, and may override `compute_columns`, `compute_run_summary`,
+  `group_key` and the `format_*` hooks, which all have defaults. `extract` and
+  `summarize` are final. Instances hold no state.
 
   `compute_columns` and `format_show_header` are called only for trajectories
   that are instances of the schema, and `compute_run_summary` and
   `format_summary_columns` receive only their rows of the run: the core columns
   of `RunStats.df` (`stats.COLUMN_DTYPES`, e.g. `df["total_reward"]`), then
   this class's columns under their own names (e.g. `df["masked_out"]`). A
-  column must therefore not have the name of a core column.
+  column must therefore not have the name of a core column. Unlike these hooks,
+  `group_key` receives the listed metadata of every trajectory, whatever its
+  schema, so an override returns None for metadata of other schemas.
 
   Attributes:
     SCHEMA: The generic parameter of the class's `SchemaDiagnostics[X]` base.
@@ -231,6 +233,25 @@ class SchemaDiagnostics(Generic[MetadataT]):
     """
     del df  # Unused.
     return {}
+
+  def group_key(
+      self, metadata: trajectory_lib.TrajectoryMetadata
+  ) -> str | None:
+    """Returns the key of the group that a listed trajectory belongs to.
+
+    `summary --limit` loads whole groups, so that it never splits a group. It
+    calls this on the metadata it lists, before any steps load. The default
+    returns None.
+
+    Args:
+      metadata: The listed metadata of a trajectory of any schema.
+
+    Returns:
+      The group key, or None if the trajectory is in no group, which makes it
+      a group of one.
+    """
+    del metadata  # Unused.
+    return None
 
   # Presentation hooks, used only by the explorer's CLI commands.
 

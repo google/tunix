@@ -19,8 +19,8 @@ from typing import Any, TypeVar
 from flax import nnx
 import jax.numpy as jnp
 import optax
-from tunix.diffusion import interfaces as diffusion_interfaces
-from tunix.diffusion import types as diffusion_types
+from tunix.experimental.diffusion import interfaces as diffusion_interfaces
+from tunix.experimental.diffusion import types as diffusion_types
 from tunix.sft import peft_trainer
 from tunix.sft import utils as sft_utils
 

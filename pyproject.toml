@@ -99,6 +99,7 @@ cli = [
 ]
 otel = [
   # OpenTelemetry metrics and event-log export for dist_rl.
+  "etils[epath]",
   "opentelemetry-api>=1.39.0",
   "opentelemetry-sdk>=1.39.0",
   # OTLP/gRPC exporter so the SDK can reach a collector.

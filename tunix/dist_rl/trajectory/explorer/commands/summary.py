@@ -14,6 +14,7 @@
 
 """Summarizes every trajectory in a run."""
 
+import collections
 from collections.abc import Mapping, Sequence
 import dataclasses
 import json
@@ -22,6 +23,7 @@ import sys
 import pandas as pd
 import simple_parsing
 from tunix.dist_rl.trajectory import store
+from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.dist_rl.trajectory.explorer.commands import base
 from tunix.dist_rl.trajectory.explorer.diagnostics import formatting
 from tunix.dist_rl.trajectory.explorer.diagnostics import schema_diagnostics
@@ -34,7 +36,11 @@ class SummaryCommand(base.BaseCommand):
 
   limit: int | None = simple_parsing.field(
       default=None,
-      help="Maximum number of trajectories to load and display.",
+      help=(
+          "Load whole trajectory groups in store order, stopping before the"
+          " first group that would take the total past this many trajectories;"
+          " 0 or a first group larger than the limit loads none."
+      ),
   )
   show_trajectory_table: bool = simple_parsing.field(
       default=False,
@@ -72,13 +78,13 @@ class SummaryCommand(base.BaseCommand):
     # and SQL backends re-read every trajectory's metadata in the second call).
     # Extend `get_trajectories` to accept `None` for "all", as
     # `get_trajectories_metadata` already does, and call it directly here.
-    all_ids = [
-        m.trajectory_id
+    listing = [
+        (m.trajectory_id, _group_key(m, diagnostics))
         for m in reader.get_trajectories_metadata().values()
         if m.trajectory_id is not None
     ]
-    total_count = len(all_ids)
-    ids = all_ids[: self.limit] if self.limit is not None else all_ids
+    total_count = len(listing)
+    ids = _select_ids(listing, self.limit)
     run_stats = stats.RunStats.from_trajectories(
         reader.get_trajectories(ids).values(),
         num_total_trajectories=total_count,
@@ -100,10 +106,56 @@ class SummaryCommand(base.BaseCommand):
     elif total_count == 0:
       print("No trajectories found.")
     else:
-      if self.show_trajectory_table:
+      if self.show_trajectory_table and run_stats.num_trajectories:
         print(_table(run_stats, diagnostics), end="\n\n")
       print(*_totals(run_stats, diagnostics), sep="\n")
     return 0
+
+
+def _group_key(
+    metadata: trajectory_lib.TrajectoryMetadata,
+    diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
+) -> str | None:
+  """Returns the first group key that `diagnostics` give `metadata`, or None."""
+  for d in diagnostics:
+    key = d.group_key(metadata)
+    if key is not None:
+      return key
+  return None
+
+
+def _select_ids(
+    listing: Sequence[tuple[str, str | None]], limit: int | None
+) -> Sequence[str]:
+  """Returns the IDs of the trajectories to load, in store order.
+
+  Without `limit`, these are all of them. Otherwise groups are taken whole in
+  order of first appearance, stopping before the first group that would take
+  the total past `limit` trajectories; a trajectory without a group key is a
+  group of one.
+
+  Args:
+    listing: The `(trajectory_id, group_key)` of each listed trajectory, in
+      store order.
+    limit: The `--limit` value, or None to select every trajectory.
+  """
+  if limit is None:
+    return [trajectory_id for trajectory_id, _ in listing]
+  # A trajectory without a group key is keyed by its position, an int, which
+  # never equals a (str) group key.
+  keyed = [
+      (trajectory_id, i if key is None else key)
+      for i, (trajectory_id, key) in enumerate(listing)
+  ]
+  chosen: set[str | int] = set()
+  count = 0
+  # `Counter` keeps the groups in order of first appearance.
+  for group, size in collections.Counter(g for _, g in keyed).items():
+    if count + size > limit:
+      break
+    chosen.add(group)
+    count += size
+  return [trajectory_id for trajectory_id, group in keyed if group in chosen]
 
 
 def _table(

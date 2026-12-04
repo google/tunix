@@ -18,10 +18,12 @@ import asyncio
 from collections.abc import Mapping
 import functools
 import logging
+import threading
 import time
 import types
 from typing import Any, Callable, Dict, Optional, Sequence, Union
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.common import timeouts as timeouts_lib
 from tunix.dist_rl.rollout import collector as collector_lib
 from tunix.dist_rl.rollout import sampler as sampler_lib
@@ -106,6 +108,11 @@ class RolloutManager:
     self.chat_parser = chat_parser
     self.trajectory_store = trajectory_store
 
+    # All mutations to `_active_collectors` run on the event-loop thread;
+    # holding `_collectors_lock` around every mutation and around cross-thread
+    # snapshots (`inflight_phase_counts`) keeps background OpenTelemetry gauge
+    # scrapes safe without locking same-thread read-only checks.
+    self._collectors_lock = threading.Lock()
     self._active_collectors: Dict[
         str, collector_lib.TrajectoryCollectorEngine
     ] = {}
@@ -123,6 +130,39 @@ class RolloutManager:
   @property
   def active_tasks(self) -> tuple[asyncio.Task[Any], ...]:
     return tuple(self._active_tasks.values())
+
+  def inflight_phase_counts(
+      self,
+  ) -> dict[otel_registry.RolloutInflightPhase, int]:
+    """Returns active episode counts grouped by canonical inflight phase.
+
+    Thread-safe for OpenTelemetry observable gauge callbacks invoked on
+    background export threads while episodes start and finish on the event loop
+    thread. While `partial_rollout` is enabled and the worker is in `SYNCING`,
+    collectors suspended inside `sampler.sample()` are frozen in place and
+    reported under `"paused"` rather than `"sampling"`.
+    """
+    counts: dict[otel_registry.RolloutInflightPhase, int] = {
+        phase: 0 for phase in otel_registry.ROLLOUT_INFLIGHT_PHASES
+    }
+    # Read `_traffic_inst` directly: `_traffic` lazily constructs a
+    # TrafficController (which requires a running event loop), whereas this runs
+    # on OpenTelemetry's background export thread. `None` means no request or
+    # weight sync has started yet, so the sampler is not frozen.
+    traffic = self._traffic_inst
+    sampler_frozen = (
+        self.config.partial_rollout
+        and traffic is not None
+        and traffic.state == datatypes.WorkerState.SYNCING
+    )
+    with self._collectors_lock:
+      collectors = tuple(self._active_collectors.values())
+    for collector in collectors:
+      phase = collector.inflight_phase
+      if sampler_frozen and phase == "sampling":
+        phase = "paused"
+      counts[phase] += 1
+    return counts
 
   @property
   def _traffic(self) -> traffic_controller_lib.TrafficController:
@@ -152,8 +192,9 @@ class RolloutManager:
       reservation.cancel()
     if self._active_tasks.get(slot_key) is done_task:
       self._active_tasks.pop(slot_key, None)
-    if self._active_collectors.get(slot_key) is collector:
-      self._active_collectors.pop(slot_key, None)
+    with self._collectors_lock:
+      if self._active_collectors.get(slot_key) is collector:
+        self._active_collectors.pop(slot_key, None)
     if done_task.cancelled() and not future.done():
       future.cancel()
 
@@ -290,7 +331,6 @@ class RolloutManager:
           or traj_id in self._active_collectors
       ):
         slot_key = f"{traj_id}#{id(collector):x}"
-      self._active_collectors[slot_key] = collector
       owned_reservation, reservation = reservation, None
       task = asyncio.create_task(
           self._run_and_enqueue(
@@ -310,6 +350,8 @@ class RolloutManager:
               future,
           )
       )
+      with self._collectors_lock:
+        self._active_collectors[slot_key] = collector
       self._active_tasks[slot_key] = task
       self._traffic.track(task)
     except BaseException:
@@ -385,6 +427,13 @@ class RolloutManager:
     except Exception as e:  # pylint: disable=broad-exception-caught
       if reservation is not None:
         reservation.cancel()
+      logging.exception(
+          "[RolloutManager] Episode failed for traj_id=%s prompt_id=%s"
+          " group_index=%s",
+          collector.traj_id,
+          request.prompt_id,
+          request.group_index,
+      )
       error_metadata = dict(request.metadata or {})
       error_metadata.pop("env_config", None)
       error_metadata["prompt_id"] = request.prompt_id
@@ -400,8 +449,9 @@ class RolloutManager:
     finally:
       if reservation is not None:
         reservation.cancel()
-      if self._active_collectors.get(slot_key) is collector:
-        self._active_collectors.pop(slot_key, None)
+      with self._collectors_lock:
+        if self._active_collectors.get(slot_key) is collector:
+          self._active_collectors.pop(slot_key, None)
       if self._active_tasks.get(slot_key) is asyncio.current_task():
         self._active_tasks.pop(slot_key, None)
 
