@@ -1366,6 +1366,9 @@ class FSSynchronizerTest(absltest.TestCase):
         ["hf.w"],
     )
 
+  def test_h2d_mutates_in_place_is_false(self):
+    self.assertIs(fs_synchronizer.FSSynchronizer.h2d_mutates_in_place, False)
+
 
 if __name__ == "__main__":
   absltest.main()

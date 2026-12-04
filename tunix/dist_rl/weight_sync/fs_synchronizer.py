@@ -375,6 +375,7 @@ class FSSynchronizer:
   """
 
   stages_native_weights: bool = True
+  h2d_mutates_in_place: bool = False
 
   def __init__(
       self,

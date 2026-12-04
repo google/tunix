@@ -1679,6 +1679,11 @@ class RaidenSynchronizerTest(absltest.TestCase):
         src.bind(self._state())
       mock_src_init.assert_not_called()
 
+  def test_h2d_mutates_in_place_is_true(self):
+    self.assertIs(
+        raiden_synchronizer.RaidenSynchronizer.h2d_mutates_in_place, True
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

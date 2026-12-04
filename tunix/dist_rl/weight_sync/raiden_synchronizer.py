@@ -430,6 +430,7 @@ class RaidenSynchronizer:
   """
 
   stages_native_weights: bool = False
+  h2d_mutates_in_place: bool = True
 
   def __init__(
       self,

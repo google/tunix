@@ -27,9 +27,17 @@ from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
 
 class _FakeWorker:
 
-  def __init__(self, job_name, worker_index=0, **kwargs):
+  def __init__(
+      self,
+      job_name,
+      worker_index=0,
+      *,
+      h2d_mutates_in_place=True,
+      **kwargs,
+  ):
     self.job_name = job_name
     self.worker_index = worker_index
+    self.h2d_mutates_in_place = h2d_mutates_in_place
     self.kwargs = kwargs
     self.bound = False
     self.active = False
@@ -303,7 +311,7 @@ class RaidenWeightSyncDelegateTest(unittest.IsolatedAsyncioTestCase):
     self.assertIs(delegate._synchronizers[0].aborted, req)
 
   async def test_injected_synchronizer_runs_full_destination_contract(self):
-    sync = _FakeWorker("gcs_rollout")
+    sync = _FakeWorker("gcs_rollout", h2d_mutates_in_place=False)
     delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
         synchronizer=sync
     )
@@ -330,7 +338,7 @@ class RaidenWeightSyncDelegateTest(unittest.IsolatedAsyncioTestCase):
   ):
     sampler = _sampler(rollout_vllm_free_kv_cache_during_weight_sync=True)
     delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
-        synchronizer=_FakeWorker("fs_rollout")
+        synchronizer=_FakeWorker("fs_rollout", h2d_mutates_in_place=False)
     )
     await delegate.bind_weight_sync(state={"w": 1}, sampler=sampler)
 
@@ -372,7 +380,7 @@ class RaidenWeightSyncDelegateTest(unittest.IsolatedAsyncioTestCase):
         observed_threads["apply"] = threading.get_ident()
         super().apply_to_sampler(sampler)
 
-    worker = _ThreadRecordingWorker("gcs_rollout")
+    worker = _ThreadRecordingWorker("gcs_rollout", h2d_mutates_in_place=False)
     delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
         synchronizer=worker
     )
@@ -418,7 +426,7 @@ class RaidenWeightSyncDelegateTest(unittest.IsolatedAsyncioTestCase):
         no_sampler_delegate.get_weight_sync_status().get("phase"), "prepared"
     )
 
-    worker = _BlockingH2dWorker("fs_rollout")
+    worker = _BlockingH2dWorker("fs_rollout", h2d_mutates_in_place=False)
     delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
         synchronizer=worker
     )
@@ -471,7 +479,7 @@ class RaidenWeightSyncDelegateTest(unittest.IsolatedAsyncioTestCase):
         events.append("abort")
         super().abort(sync_request=sync_request)
 
-    worker = _BlockingWorker("fs_rollout")
+    worker = _BlockingWorker("fs_rollout", h2d_mutates_in_place=False)
     delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
         synchronizer=worker
     )
@@ -619,6 +627,284 @@ class RaidenWeightSyncDelegateTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(await delegate.abort_weight_sync(sync_request=req))
     self.assertFalse(delegate.serving_corrupted)
     self.assertEqual(delegate.get_weight_sync_status()["phase"], "aborted")
+
+  def test_rejects_non_bool_h2d_mutates_in_place(self):
+    for bad in ("false", None, 1):
+      with self.subTest(h2d_mutates_in_place=bad):
+        worker = _FakeWorker("bad", h2d_mutates_in_place=bad)
+        with self.assertRaisesRegex(
+            TypeError, "synchronizer.h2d_mutates_in_place must be a bool"
+        ):
+          raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+              synchronizer=worker
+          )
+
+  async def test_injected_in_place_synchronizer_latches_on_h2d_failure(self):
+    worker = _FakeWorker("custom_raiden", h2d_mutates_in_place=True)
+    delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        synchronizer=worker
+    )
+    await delegate.bind_weight_sync(state={"w": 1}, sampler=_sampler())
+    req = _request(policy_version=1, req_id="req-1", uuid=1)
+    await delegate.pre_weight_sync(sync_request=req)
+
+    with mock.patch.object(
+        worker, "h2d", side_effect=RuntimeError("partial h2d failure")
+    ):
+      with self.assertRaisesRegex(RuntimeError, "partial h2d failure"):
+        await delegate.weight_sync(sync_request=req)
+
+    self.assertTrue(delegate.serving_corrupted)
+    self.assertTrue(delegate.has_uncommitted_mutation)
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      await delegate.abort_weight_sync(sync_request=req)
+
+  async def test_abort_after_cancelled_post_apply_latches_serving_corrupted(
+      self,
+  ):
+    apply_started = threading.Event()
+    allow_apply_finish = threading.Event()
+
+    class _BlockingApplyWorker(_FakeWorker):
+
+      def apply_to_sampler(self, sampler):
+        apply_started.set()
+        allow_apply_finish.wait(timeout=5.0)
+        super().apply_to_sampler(sampler)
+
+    delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        synchronizer=_BlockingApplyWorker(
+            "fs_rollout", h2d_mutates_in_place=False
+        )
+    )
+    sampler = _sampler(rollout_vllm_free_kv_cache_during_weight_sync=True)
+    req = _request(policy_version=2, req_id="req-2", uuid=2)
+    await delegate.bind_weight_sync(state={"w": 1}, sampler=sampler)
+    await delegate.pre_weight_sync(sync_request=req)
+    await delegate.weight_sync(sync_request=req)
+
+    post_task = asyncio.create_task(delegate.post_weight_sync(sync_request=req))
+    await asyncio.to_thread(apply_started.wait, 5.0)
+    post_task.cancel()
+    allow_apply_finish.set()
+    with self.assertRaises(asyncio.CancelledError):
+      await post_task
+
+    self.assertTrue(delegate.has_uncommitted_mutation)
+    self.assertFalse(delegate.serving_corrupted)
+    with self.assertRaisesRegex(RuntimeError, "Cannot roll back uncommitted"):
+      await delegate.abort_weight_sync(sync_request=req)
+    self.assertTrue(delegate.serving_corrupted)
+    self.assertEqual(delegate.get_weight_sync_status()["phase"], "h2d_done")
+
+    req_next = _request(policy_version=3, req_id="req-3", uuid=3)
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      await delegate.pre_weight_sync(sync_request=req_next)
+
+  async def test_abort_after_reinitialize_cache_failure_latches_corrupted(
+      self,
+  ):
+    sampler = _sampler(rollout_vllm_free_kv_cache_during_weight_sync=True)
+    sampler.reinitialize_cache.side_effect = RuntimeError("kv realloc boom")
+    delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        synchronizer=_FakeWorker("fs_rollout", h2d_mutates_in_place=False)
+    )
+    req = _request(policy_version=2, req_id="req-2", uuid=2)
+    await delegate.bind_weight_sync(state={"w": 1}, sampler=sampler)
+    await delegate.pre_weight_sync(sync_request=req)
+    await delegate.weight_sync(sync_request=req)
+
+    with self.assertRaisesRegex(RuntimeError, "kv realloc boom"):
+      await delegate.post_weight_sync(sync_request=req)
+    self.assertTrue(delegate.has_uncommitted_mutation)
+    self.assertFalse(delegate.serving_corrupted)
+
+    sampler.reinitialize_cache.side_effect = None
+    with self.assertRaisesRegex(RuntimeError, "Cannot roll back uncommitted"):
+      await delegate.abort_weight_sync(sync_request=req)
+    self.assertTrue(delegate.serving_corrupted)
+    self.assertEqual(delegate.get_weight_sync_status()["phase"], "h2d_done")
+
+  async def test_apply_to_sampler_exception_latches_corrupted_immediately(self):
+    worker = _FakeWorker("fs_rollout", h2d_mutates_in_place=False)
+    delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        synchronizer=worker
+    )
+    req = _request(policy_version=2, req_id="req-2", uuid=2)
+    await delegate.bind_weight_sync(state={"w": 1}, sampler=_sampler())
+    await delegate.pre_weight_sync(sync_request=req)
+    await delegate.weight_sync(sync_request=req)
+
+    with mock.patch.object(
+        worker, "apply_to_sampler", side_effect=RuntimeError("partial swap")
+    ):
+      with self.assertRaisesRegex(RuntimeError, "partial swap"):
+        await delegate.post_weight_sync(sync_request=req)
+
+    self.assertTrue(delegate.serving_corrupted)
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      await delegate.post_weight_sync(sync_request=req)
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      await delegate.abort_weight_sync(sync_request=req)
+
+  async def test_cancelled_post_apply_exception_latches_corrupted_immediately(
+      self,
+  ):
+    apply_started = threading.Event()
+    allow_apply_fail = threading.Event()
+
+    class _FailingAfterCancelApplyWorker(_FakeWorker):
+
+      def apply_to_sampler(self, sampler):
+        del sampler
+        apply_started.set()
+        allow_apply_fail.wait(timeout=5.0)
+        raise RuntimeError("partial swap")
+
+    delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        synchronizer=_FailingAfterCancelApplyWorker(
+            "fs_rollout", h2d_mutates_in_place=False
+        )
+    )
+    req = _request(policy_version=2, req_id="req-2", uuid=2)
+    await delegate.bind_weight_sync(state={"w": 1}, sampler=_sampler())
+    await delegate.pre_weight_sync(sync_request=req)
+    await delegate.weight_sync(sync_request=req)
+
+    post_task = asyncio.create_task(delegate.post_weight_sync(sync_request=req))
+    await asyncio.to_thread(apply_started.wait, 5.0)
+    post_task.cancel()
+    allow_apply_fail.set()
+    with self.assertRaises(asyncio.CancelledError):
+      await post_task
+
+    self.assertTrue(delegate.serving_corrupted)
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      await delegate.post_weight_sync(sync_request=req)
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      await delegate.abort_weight_sync(sync_request=req)
+
+  async def test_cancelled_in_place_h2d_exception_latches_corrupted_immediately(
+      self,
+  ):
+    h2d_started = threading.Event()
+    allow_h2d_fail = threading.Event()
+
+    class _FailingAfterCancelH2dWorker(_FakeWorker):
+
+      def h2d(self, sync_request=None, *, uuid=None):
+        del sync_request, uuid
+        h2d_started.set()
+        allow_h2d_fail.wait(timeout=5.0)
+        raise RuntimeError("partial h2d")
+
+    delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        synchronizer=_FailingAfterCancelH2dWorker(
+            "custom_raiden", h2d_mutates_in_place=True
+        )
+    )
+    req = _request(policy_version=2, req_id="req-2", uuid=2)
+    await delegate.bind_weight_sync(state={"w": 1}, sampler=_sampler())
+    await delegate.pre_weight_sync(sync_request=req)
+
+    h2d_task = asyncio.create_task(delegate.weight_sync(sync_request=req))
+    await asyncio.to_thread(h2d_started.wait, 5.0)
+    h2d_task.cancel()
+    allow_h2d_fail.set()
+    with self.assertRaises(asyncio.CancelledError):
+      await h2d_task
+
+    self.assertTrue(delegate.serving_corrupted)
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      await delegate.weight_sync(sync_request=req)
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      await delegate.abort_weight_sync(sync_request=req)
+
+  async def test_staged_h2d_failure_allows_clean_abort(self):
+    # Synchronous staged h2d failure must not latch corruption.
+    worker = _FakeWorker("fs_rollout", h2d_mutates_in_place=False)
+    sampler = _sampler(rollout_vllm_free_kv_cache_during_weight_sync=True)
+    delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        synchronizer=worker
+    )
+    await delegate.bind_weight_sync(state={"w": 1}, sampler=sampler)
+    req1 = _request(policy_version=1, req_id="req-1", uuid=1)
+    await delegate.pre_weight_sync(sync_request=req1)
+
+    with mock.patch.object(
+        worker, "h2d", side_effect=RuntimeError("transient fs read error")
+    ):
+      with self.assertRaisesRegex(RuntimeError, "transient fs read error"):
+        await delegate.weight_sync(sync_request=req1)
+
+    self.assertFalse(delegate.serving_corrupted)
+    self.assertFalse(delegate.has_uncommitted_mutation)
+    self.assertTrue(await delegate.abort_weight_sync(sync_request=req1))
+    self.assertEqual(delegate.get_weight_sync_status()["phase"], "aborted")
+    sampler.reinitialize_cache.assert_called_once()
+
+    # Cancelled staged h2d that also raises must still allow clean abort.
+    h2d_started = threading.Event()
+    allow_h2d_fail = threading.Event()
+
+    class _FailingAfterCancelStagedWorker(_FakeWorker):
+
+      def h2d(self, sync_request=None, *, uuid=None):
+        del sync_request, uuid
+        h2d_started.set()
+        allow_h2d_fail.wait(timeout=5.0)
+        raise RuntimeError("cancelled fs read error")
+
+    delegate2 = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        synchronizer=_FailingAfterCancelStagedWorker(
+            "fs_rollout", h2d_mutates_in_place=False
+        )
+    )
+    sampler2 = _sampler(rollout_vllm_free_kv_cache_during_weight_sync=True)
+    await delegate2.bind_weight_sync(state={"w": 1}, sampler=sampler2)
+    req2 = _request(policy_version=2, req_id="req-2", uuid=2)
+    await delegate2.pre_weight_sync(sync_request=req2)
+
+    h2d_task = asyncio.create_task(delegate2.weight_sync(sync_request=req2))
+    await asyncio.to_thread(h2d_started.wait, 5.0)
+    h2d_task.cancel()
+    allow_h2d_fail.set()
+    with self.assertRaises(asyncio.CancelledError):
+      await h2d_task
+
+    self.assertFalse(delegate2.serving_corrupted)
+    self.assertFalse(delegate2.has_uncommitted_mutation)
+    self.assertTrue(await delegate2.abort_weight_sync(sync_request=req2))
+    self.assertEqual(delegate2.get_weight_sync_status()["phase"], "aborted")
+    sampler2.reinitialize_cache.assert_called_once()
+
+  async def test_deferred_auto_h2d_false_failure_latches_serving_corrupted(
+      self,
+  ):
+    delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        auto_h2d=False
+    )
+    worker = delegate._synchronizers[0]
+    await delegate.bind_weight_sync(state={"w": 1}, sampler=_sampler())
+    req = _request(policy_version=1, req_id="req-1", uuid=42)
+    await delegate.pre_weight_sync(sync_request=req)
+
+    seen_uuids: list[int | None] = []
+
+    def _failing_h2d(sync_request=None, *, uuid=None):
+      del sync_request
+      seen_uuids.append(uuid)
+      raise RuntimeError("deferred h2d boom")
+
+    with mock.patch.object(worker, "h2d", side_effect=_failing_h2d):
+      with self.assertRaisesRegex(RuntimeError, "deferred h2d boom"):
+        await delegate.weight_sync(sync_request=req)
+
+    self.assertEqual(seen_uuids, [42])
+    self.assertTrue(delegate.serving_corrupted)
+    self.assertTrue(delegate.has_uncommitted_mutation)
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      await delegate.abort_weight_sync(sync_request=req)
 
 
 if __name__ == "__main__":

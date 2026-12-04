@@ -112,7 +112,7 @@ class RaidenDestinationWeightSyncMixinTest(unittest.IsolatedAsyncioTestCase):
     adapter.raiden_sync_delegate.bind_weight_sync.assert_awaited_once()
 
   async def test_bind_weight_sync_binds_injected_synchronizer(self):
-    sync = mock.MagicMock(bound=False)
+    sync = mock.MagicMock(bound=False, h2d_mutates_in_place=False)
     sync.bind.side_effect = lambda state: setattr(sync, "bound", True)
     sync.work_unit_metadata.return_value = {"unit": "fs"}
     adapter = _MockAdapter(enable_raiden=True)
