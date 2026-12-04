@@ -155,6 +155,27 @@ def balanced_shard_indices(
   return [sorted(b) for b in bins]
 
 
+def _prompt_lengths(prompts: Iterable[Any]) -> list[int]:
+  """The length of every prompt, 0 for a prompt without one.
+
+  The lengths that "length_balanced" prompt sharding balances
+  (`balanced_shard_indices`).
+
+  Args:
+    prompts: The prompts of a global batch.
+
+  Returns:
+    One length per prompt.
+  """
+  lengths = []
+  for prompt in prompts:
+    try:
+      lengths.append(len(prompt))
+    except TypeError:
+      lengths.append(0)
+  return lengths
+
+
 def _load_routing_calibration(path: str) -> dict[str, Any] | None:
   """The calibration at `path` for `prompt_sharding="calibrated"`, or None.
 
@@ -1291,12 +1312,9 @@ class RLLearner(abc.ABC, Generic[TConfig]):
         )
       # "length_balanced", and the fallback of "calibrated".
       if indices is None and sharding in ("length_balanced", "calibrated"):
-        lengths = []
-        for prompt in batch["prompts"]:  # pyrefly: ignore[not-iterable]
-          try:
-            lengths.append(len(prompt))
-          except TypeError:
-            lengths.append(0)
+        lengths = _prompt_lengths(
+            batch["prompts"]  # pyrefly: ignore[bad-argument-type]
+        )
         indices = balanced_shard_indices(lengths, jax.process_count())[
             jax.process_index()
         ]

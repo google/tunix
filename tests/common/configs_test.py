@@ -455,9 +455,27 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
           "prompt_sharding must be one of",
       ),
       (
-          "routing_mapping",
-          dict(routing={"seed": 1}),
-          "routing must be a PerHostRoutingConfig, got dict",
+          "routing_type",
+          dict(routing="cal.json"),
+          (
+              "routing must be a PerHostRoutingConfig or a mapping of its"
+              " fields, got str"
+          ),
+      ),
+      (
+          "routing_unknown_key",
+          dict(routing={"seed": 1, "calibration": "cal.json"}),
+          r"Unknown routing keys \['calibration'\]",
+      ),
+      (
+          "routing_mapping_bad_value",
+          dict(routing={"seed": -1}),
+          "seed must be an int >= 0",
+      ),
+      (
+          "calibrated_routing_mapping_without_calibration",
+          dict(prompt_sharding="calibrated", routing={"seed": 1}),
+          r'prompt_sharding="calibrated" requires routing.calibration_path',
       ),
       (
           "calibrated_without_calibration",
@@ -483,6 +501,26 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
     )
     self.assertEqual(config.prompt_sharding, "calibrated")
     self.assertIs(config.routing, routing)
+
+  def test_routing_mapping_becomes_a_routing_config(self):
+    # E.g. MaxText's train_rl passes host_local_rollout as nested dicts.
+    config = configs.HostLocalRolloutConfig(
+        prompt_sharding="calibrated",
+        routing={"calibration_path": "/tmp/calibration.json", "seed": 7},
+    )
+    self.assertEqual(
+        config.routing,
+        configs.PerHostRoutingConfig(
+            calibration_path="/tmp/calibration.json", seed=7
+        ),
+    )
+    self.assertEqual(
+        configs.HostLocalRolloutConfig(routing={}).routing,
+        configs.PerHostRoutingConfig(),
+    )
+    self.assertEqual(
+        configs.HostLocalRolloutConfig(**dataclasses.asdict(config)), config
+    )
 
   def test_cluster_config_takes_only_a_host_local_rollout_config(self):
     with mock.patch(

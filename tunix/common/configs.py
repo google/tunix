@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import math
 from typing import Any, Literal, Optional, TYPE_CHECKING, Tuple
@@ -771,6 +772,30 @@ class PerHostRoutingConfig:
       raise ValueError(f"seed must be an int >= 0, got {self.seed!r}.")
 
 
+def _per_host_routing_config(
+    routing: Mapping[Any, Any],
+) -> PerHostRoutingConfig:
+  """`PerHostRoutingConfig(**routing)`, for a mapping of its fields.
+
+  Args:
+    routing: `PerHostRoutingConfig` field names and values.
+
+  Returns:
+    The `PerHostRoutingConfig`.
+
+  Raises:
+    ValueError: `routing` has a key that is not a `PerHostRoutingConfig` field,
+      or a value that `PerHostRoutingConfig` rejects.
+  """
+  fields = sorted(f.name for f in dataclasses.fields(PerHostRoutingConfig))
+  unknown = sorted(set(routing) - set(fields), key=str)
+  if unknown:
+    raise ValueError(
+        f"Unknown routing keys {unknown}; the allowed keys are {fields}."
+    )
+  return PerHostRoutingConfig(**routing)
+
+
 @dataclasses.dataclass(frozen=True)
 class HostLocalRolloutConfig:
   """Enables per-host rollout engines under multi-controller JAX.
@@ -812,7 +837,9 @@ class HostLocalRolloutConfig:
       falls back to the "length_balanced" shard for a batch it cannot plan
       with the calibration.
     routing: Settings of the "calibrated" prompt sharding, and recording of
-      its calibration data (see `PerHostRoutingConfig`).
+      its calibration data (see `PerHostRoutingConfig`). A mapping of its
+      fields (e.g. from a config built of nested dicts) is converted to a
+      `PerHostRoutingConfig`.
   """
 
   tensor_parallel_size: int | None = None
@@ -847,10 +874,15 @@ class HostLocalRolloutConfig:
           f"prompt_sharding must be one of {_PROMPT_SHARDINGS}, got"
           f" {self.prompt_sharding!r}."
       )
+    if isinstance(self.routing, Mapping):
+      # E.g. MaxText's train_rl passes host_local_rollout as nested dicts.
+      object.__setattr__(
+          self, "routing", _per_host_routing_config(self.routing)
+      )
     if not isinstance(self.routing, PerHostRoutingConfig):
       raise ValueError(
-          "routing must be a PerHostRoutingConfig, got"
-          f" {type(self.routing).__name__}."
+          "routing must be a PerHostRoutingConfig or a mapping of its fields,"
+          f" got {type(self.routing).__name__}."
       )
     if (
         self.prompt_sharding == "calibrated"
