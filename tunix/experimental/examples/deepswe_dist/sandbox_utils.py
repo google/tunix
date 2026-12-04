@@ -20,22 +20,20 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Callable, Iterable, Iterator
-import concurrent.futures
 import dataclasses
 import hashlib
 import logging
 import os
 import re
 import threading
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 from tunix.experimental.examples.deepswe_dist import openhands_template
 
-RUNTIME_CONTAINER_NAME = "agent-runtime"
-EVAL_CONTAINER_NAME = "eval"
+RUNTIME_CONTAINER_NAME = openhands_template.RUNTIME_CONTAINER_NAME
+EVAL_CONTAINER_NAME = openhands_template.EVAL_CONTAINER_NAME
 _LEGACY_ACQUIRE_RETRIES = 5
-_PREWARM_MAX_WORKERS = 32
 
 
 def set_runtime_container(target: Any, container_name: str) -> None:
@@ -116,11 +114,12 @@ class FleetConfigLike(Protocol):
   install_teardown_hooks: bool
   template_name_prefix: str
   labels: dict[str, str]
+  template: openhands_template.TemplateSpecLike | None
 
 
 @runtime_checkable
 class SandboxFleetLike(Protocol):
-  """Typed protocol for `agent_sandbox_rl.fleet.SandboxFleet`.
+  """Typed protocol for `agent_sandbox_rl.fleet.SandboxFleet` at commit 1b7d5336539b.
 
   `warm_image`, `set_pool_replicas`, and `unwarm_image` guard internal `_warmed`
   state under `SandboxFleet._lock` and are thread-safe across distinct images
@@ -133,6 +132,14 @@ class SandboxFleetLike(Protocol):
   plan_: FleetPlanLike | None
 
   def load_tasks(
+      self,
+      source: list[object],
+      *,
+      image_rewrite: Callable[[str], str] | None = None,
+  ) -> list[object]:
+    ...
+
+  def add_tasks(
       self,
       source: list[object],
       *,
@@ -178,10 +185,147 @@ class SandboxFleetLike(Protocol):
 
 
 _GLOBAL_FLEET: SandboxFleetLike | None = None
+_GLOBAL_FLEET_KEY: tuple[str, str | None, str] | None = None
+_GLOBAL_FLEET_NS: str | None = None
+_GLOBAL_FLEET_IN_CLUSTER: bool = False
 _GLOBAL_IMAGE_REWRITE_FN: Callable[[str], str] | None = None
 _FLEET_LOCK = threading.Lock()
 _PATCH_LOCK = threading.Lock()
 _R2EGYM_PATCHED = False
+_K8S_SANDBOX_INIT_TLS = threading.local()
+
+
+def _is_k8s_sandbox_runtime(obj: object) -> bool:
+  """Returns whether `obj` is an R2E-Gym runtime using `kubernetes-sandbox`."""
+  return (
+      hasattr(obj, "_actual_backend")
+      and getattr(obj, "_actual_backend") == "kubernetes-sandbox"
+  ) or (
+      hasattr(obj, "backend")
+      and getattr(obj, "backend") == "kubernetes-sandbox"
+  )
+
+
+class _K8sInitSkipProxy:
+  """Module proxy that no-ops selected attributes during sandbox init."""
+
+  def __init__(self, target: Any, noop_attrs: frozenset[str]):
+    self._target = target
+    self._noop_attrs = noop_attrs
+
+  def __getattr__(self, name: str) -> Any:
+    attr = getattr(self._target, name)
+    if name not in self._noop_attrs:
+      return attr
+
+    def _guarded(*args: Any, **kwargs: Any) -> Any:
+      if (
+          not args
+          and not kwargs
+          and getattr(_K8S_SANDBOX_INIT_TLS, "skip_global_k8s_config", False)
+      ):
+        return None
+      return attr(*args, **kwargs)
+
+    return _guarded
+
+
+def _r2egym_patched_init(self: object, *args: object, **kwargs: object):
+  """Routes `kubernetes-sandbox` backend initialization on `DockerRuntime`."""
+  is_sandbox = "backend" in kwargs and kwargs["backend"] == "kubernetes-sandbox"
+  if not is_sandbox:
+    return getattr(self, "_orig_init")(*args, **kwargs)
+  kwargs["backend"] = "kubernetes"
+  setattr(self, "_actual_backend", "kubernetes-sandbox")
+  prev = getattr(_K8S_SANDBOX_INIT_TLS, "skip_global_k8s_config", False)
+  _K8S_SANDBOX_INIT_TLS.skip_global_k8s_config = True
+  try:
+    return getattr(self, "_orig_init")(*args, **kwargs)
+  finally:
+    _K8S_SANDBOX_INIT_TLS.skip_global_k8s_config = prev
+
+
+def _r2egym_patched_start_container(
+    self: object,
+    docker_image: str,
+    command: object,
+    ctr_name: str,
+    **kwargs: object,
+):
+  """Routes `kubernetes-sandbox` backend start to `_start_kubernetes_sandbox`."""
+  if not _is_k8s_sandbox_runtime(self):
+    return getattr(self, "_orig_start_container")(
+        docker_image, command, ctr_name, **kwargs
+    )
+  return getattr(self, "_start_kubernetes_sandbox")()
+
+
+def _r2egym_patched_stop_container(
+    self: object, *args: object, **kwargs: object
+):
+  """Routes `kubernetes-sandbox` backend stop to `_stop_kubernetes_sandbox`."""
+  if not _is_k8s_sandbox_runtime(self):
+    return getattr(self, "_orig_stop_container")(*args, **kwargs)
+  return getattr(self, "_stop_kubernetes_sandbox")()
+
+
+def _r2egym_patched_setup_env(self: object, *args: object, **kwargs: object):
+  """Defers `setup_env` on OpenHands `eval` sidecars until reward grading."""
+  defer_self = hasattr(self, "_defer_setup_env") and bool(
+      getattr(self, "_defer_setup_env")
+  )
+  handle = getattr(self, "_handle") if hasattr(self, "_handle") else None
+  defer_handle = (
+      handle is not None
+      and hasattr(handle, "_defer_setup_env")
+      and bool(getattr(handle, "_defer_setup_env"))
+  )
+  if defer_self or defer_handle:
+    setattr(self, "_needs_deferred_setup_env", True)
+    ctr = (
+        getattr(self, "_container")
+        if hasattr(self, "_container") and getattr(self, "_container")
+        else EVAL_CONTAINER_NAME
+    )
+    logging.debug(
+        "[SandboxFleet] Deferring setup_env on container '%s' until evaluation",
+        ctr,
+    )
+    return None
+  setattr(self, "_needs_deferred_setup_env", False)
+  return getattr(self, "_orig_setup_env")(*args, **kwargs)
+
+
+def _patch_docker_runtime(docker_mod: Any) -> None:
+  """Applies `kubernetes-sandbox` init/start/stop/setup_env hooks on `docker_mod`."""
+  for mod_attr, skip_attrs in (
+      ("config", frozenset({"load_incluster_config", "load_kube_config"})),
+      ("client", frozenset({"CoreV1Api"})),
+  ):
+    raw_mod = getattr(docker_mod, mod_attr, None)
+    if raw_mod is not None and not isinstance(raw_mod, _K8sInitSkipProxy):
+      setattr(docker_mod, mod_attr, _K8sInitSkipProxy(raw_mod, skip_attrs))
+
+  runtime_cls = docker_mod.DockerRuntime
+  for method_name, orig_attr, replacement in (
+      ("__init__", "_orig_init", _r2egym_patched_init),
+      (
+          "start_container",
+          "_orig_start_container",
+          _r2egym_patched_start_container,
+      ),
+      (
+          "stop_container",
+          "_orig_stop_container",
+          _r2egym_patched_stop_container,
+      ),
+      ("setup_env", "_orig_setup_env", _r2egym_patched_setup_env),
+  ):
+    if not hasattr(runtime_cls, orig_attr) and hasattr(
+        runtime_cls, method_name
+    ):
+      setattr(runtime_cls, orig_attr, getattr(runtime_cls, method_name))
+      setattr(runtime_cls, method_name, replacement)
 
 
 def patch_r2egym_for_agent_sandbox() -> None:
@@ -199,7 +343,7 @@ def patch_r2egym_for_agent_sandbox() -> None:
         from huggingface_hub._login import HfFolder  # pyrefly: ignore[missing-import]
 
         huggingface_hub.HfFolder = HfFolder
-      except Exception:  # pylint: disable=broad-exception-caught
+      except ImportError:
 
         class DummyHfFolder:
 
@@ -208,170 +352,16 @@ def patch_r2egym_for_agent_sandbox() -> None:
             return None
 
         huggingface_hub.HfFolder = DummyHfFolder
-  except Exception as e:  # pylint: disable=broad-exception-caught
+  except ImportError as e:
     logging.debug("[SandboxFleet] HfFolder patch note: %s", e)
 
   try:
-    from kubernetes import client as k8s_client  # pyrefly: ignore[missing-import]
-
-    orig_exec = getattr(
-        k8s_client.CoreV1Api, "_orig_connect_get_namespaced_pod_exec", None
-    )
-    if orig_exec is None and hasattr(
-        k8s_client.CoreV1Api, "connect_get_namespaced_pod_exec"
-    ):
-      k8s_client.CoreV1Api._orig_connect_get_namespaced_pod_exec = (
-          k8s_client.CoreV1Api.connect_get_namespaced_pod_exec
-      )
-
-      def _patched_connect_get_namespaced_pod_exec(self, *args, **kwargs):
-        if not kwargs.get("container"):
-          kwargs["container"] = getattr(
-              self, "_default_container", RUNTIME_CONTAINER_NAME
-          )
-        return self._orig_connect_get_namespaced_pod_exec(*args, **kwargs)
-
-      k8s_client.CoreV1Api.connect_get_namespaced_pod_exec = (
-          _patched_connect_get_namespaced_pod_exec
-      )
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logging.debug("[SandboxFleet] CoreV1Api exec patch note: %s", e)
-
-  try:
     from r2egym.agenthub.runtime import docker as docker_mod  # pyrefly: ignore[missing-import]
+  except ImportError as e:
+    logging.debug("[SandboxFleet] r2egym not installed, skipping patch: %s", e)
+    return
 
-    if not hasattr(docker_mod.DockerRuntime, "_orig_init"):
-      docker_mod.DockerRuntime._orig_init = docker_mod.DockerRuntime.__init__
-
-      def _patched_init(self, *args, **kwargs):
-        if "backend" in kwargs and kwargs["backend"] == "kubernetes-sandbox":
-          kwargs["backend"] = "kubernetes"
-          self._actual_backend = "kubernetes-sandbox"
-        return self._orig_init(*args, **kwargs)
-
-      docker_mod.DockerRuntime.__init__ = _patched_init
-
-    if not hasattr(docker_mod.DockerRuntime, "_orig_start_container"):
-      docker_mod.DockerRuntime._orig_start_container = (
-          docker_mod.DockerRuntime.start_container
-      )
-
-      def _patched_start_container(
-          self, docker_image, command, ctr_name, **kwargs
-      ):
-        if (
-            hasattr(self, "_actual_backend")
-            and self._actual_backend == "kubernetes-sandbox"
-        ) or (
-            hasattr(self, "backend") and self.backend == "kubernetes-sandbox"
-        ):
-          res = self._start_kubernetes_sandbox()
-          target_ctr = (
-              getattr(self, "_target_container", None)
-              or getattr(
-                  getattr(self, "_handle", None),
-                  "_target_container",
-                  None,
-              )
-              or RUNTIME_CONTAINER_NAME
-          )
-          self._target_container = target_ctr
-          if getattr(self, "client", None) is not None:
-            self.client._default_container = target_ctr
-          return res
-        return self._orig_start_container(
-            docker_image, command, ctr_name, **kwargs
-        )
-
-      docker_mod.DockerRuntime.start_container = _patched_start_container
-
-    orig_setup_env = getattr(
-        docker_mod.DockerRuntime, "_orig_setup_env", None
-    )
-    if orig_setup_env is None and hasattr(
-        docker_mod.DockerRuntime, "setup_env"
-    ):
-      docker_mod.DockerRuntime._orig_setup_env = (
-          docker_mod.DockerRuntime.setup_env
-      )
-
-      def _patched_setup_env(self, *args, **kwargs):
-        if getattr(self, "_defer_setup_env", False) or getattr(
-            getattr(self, "_handle", None), "_defer_setup_env", False
-        ):
-          self._needs_deferred_setup_env = True
-          logging.debug(
-              "[SandboxFleet] Deferring setup_env on container '%s' until"
-              " evaluation",
-              getattr(self, "_target_container", EVAL_CONTAINER_NAME),
-          )
-          return None
-        self._needs_deferred_setup_env = False
-        return self._orig_setup_env(*args, **kwargs)
-
-      docker_mod.DockerRuntime.setup_env = _patched_setup_env
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logging.debug("[SandboxFleet] r2egym in-memory patch note: %s", e)
-
-  patch_agent_sandbox_rl_templates()
-
-
-def patch_agent_sandbox_rl_templates() -> None:
-  """Patches generated SandboxTemplates for network policy and fresh eval sidecar."""
-  try:
-    from agent_sandbox_rl import resources as asrl_resources  # pyrefly: ignore[missing-import]
-
-    if not hasattr(asrl_resources.Resources, "_orig_template_manifest") and (
-        hasattr(asrl_resources.Resources, "_template_manifest")
-    ):
-      asrl_resources.Resources._orig_template_manifest = (
-          asrl_resources.Resources._template_manifest
-      )
-
-      def _patched_template_manifest(self, image, template_name, template):
-        manifest = self._orig_template_manifest(image, template_name, template)
-        spec = manifest["spec"]
-        spec["networkPolicyManagement"] = "Unmanaged"
-        pod_spec = spec["podTemplate"]["spec"]
-        pod_spec["automountServiceAccountToken"] = False
-        pod_spec["shareProcessNamespace"] = False
-        containers = pod_spec["containers"]
-        if containers:
-          containers[0]["name"] = RUNTIME_CONTAINER_NAME
-        if not any(
-            "name" in c and c["name"] == EVAL_CONTAINER_NAME
-            for c in containers
-        ):
-          pull_policy = (
-              template.image_pull_policy
-              if template is not None and template.image_pull_policy
-              else "IfNotPresent"
-          )
-          containers.append({
-              "name": EVAL_CONTAINER_NAME,
-              "image": image,
-              "imagePullPolicy": pull_policy,
-              "command": ["sleep", "infinity"],
-              "stdin": True,
-              "tty": True,
-              "resources": {
-                  "requests": {
-                      "cpu": os.getenv("SANDBOX_EVAL_CPU", "50m"),
-                      "memory": os.getenv("SANDBOX_EVAL_MEM", "128Mi"),
-                  },
-                  "limits": {
-                      "cpu": os.getenv("SANDBOX_CPU_LIMIT", "2"),
-                      "memory": os.getenv("SANDBOX_MEM_LIMIT", "4Gi"),
-                  },
-              },
-          })
-        return manifest
-
-      asrl_resources.Resources._template_manifest = _patched_template_manifest
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logging.debug(
-        "[SandboxFleet] agent_sandbox_rl template patch note: %s", e
-    )
+  _patch_docker_runtime(docker_mod)
 
 
 def get_image_rewrite_fn(
@@ -381,10 +371,17 @@ def get_image_rewrite_fn(
   if image_rewrite is not None:
     return image_rewrite
   prefix = os.getenv("IMAGE_REWRITE_PREFIX")
-  if prefix:
-    prefix = prefix.rstrip("/")
-    return lambda img: f"{prefix}/{img.split('/')[-1]}"
-  return None
+  if not prefix:
+    return None
+  clean_prefix = prefix.strip().rstrip("/")
+  if not clean_prefix:
+    return None
+  parts = clean_prefix.split("/")
+  if len(parts) == 3:
+    from agent_sandbox_rl import make_rewriter  # pyrefly: ignore[missing-import]
+
+    return make_rewriter(registry=parts[0], project=parts[1], repo=parts[2])
+  return lambda img: f"{clean_prefix}/{img.split('/')[-1]}"
 
 
 def _coerce_str(val: object) -> str:
@@ -430,6 +427,37 @@ def extract_task_image(item: dict[str, object]) -> object | None:
   return None
 
 
+def _normalize_dict_task(
+    item: dict[str, object],
+    task_cls: Any,
+    to_tasks_fn: Callable[..., list[Any]],
+    rewrite_fn: Callable[[str], str] | None,
+) -> object:
+  """Converts a single dataset dict into a `Task` with `metadata={'ds': item}`."""
+  try:
+    converted = to_tasks_fn([item], id_field=("instance_id", "id", "prompt_id"))
+  except KeyError:
+    converted = []
+  if converted:
+    str_img = str(converted[0].image)
+    if rewrite_fn is not None:
+      str_img = rewrite_fn(str_img)
+    return task_cls(
+        id=str(converted[0].id), image=str_img, metadata={"ds": item}
+    )
+
+  raw_img = extract_task_image(item)
+  str_img = _coerce_str(raw_img) if raw_img is not None else "default"
+  if rewrite_fn is not None:
+    str_img = rewrite_fn(str_img)
+  raw_id: object = str_img
+  for key in ("instance_id", "id", "prompt_id"):
+    if key in item and item[key]:
+      raw_id = item[key]
+      break
+  return task_cls(id=_coerce_str(raw_id), image=str_img, metadata={"ds": item})
+
+
 def normalize_tasks_for_fleet(
     tasks: Iterable[object],
     scaffold: str = "r2egym",
@@ -437,30 +465,25 @@ def normalize_tasks_for_fleet(
 ) -> list[object]:
   """Normalize dataset entries into `Task` objects for `SandboxFleet`."""
   del scaffold
-  try:
-    from agent_sandbox_rl import Task  # pyrefly: ignore[missing-import]
-  except ImportError:
-    return list(tasks)
+  from agent_sandbox_rl import Task  # pyrefly: ignore[missing-import]
+  from agent_sandbox_rl import to_tasks  # pyrefly: ignore[missing-import]
 
   rewrite_fn = get_image_rewrite_fn(image_rewrite)
   normalized: list[object] = []
   for item in tasks:
     if isinstance(item, dict):
-      raw_img = extract_task_image(item)
-      str_img = _coerce_str(raw_img) if raw_img is not None else "default"
-      if rewrite_fn is not None:
-        str_img = rewrite_fn(str_img)
-
-      raw_id: object = str_img
-      for key in ("instance_id", "id", "prompt_id"):
-        if key in item and item[key]:
-          raw_id = item[key]
-          break
-      str_id = _coerce_str(raw_id)
-      normalized.append(Task(id=str_id, image=str_img, metadata={"ds": item}))
+      normalized.append(_normalize_dict_task(item, Task, to_tasks, rewrite_fn))
     else:
       normalized.append(item)
   return normalized
+
+
+def _sanitize_k8s_label_value(raw: str) -> str:
+  """Sanitizes `raw` to a valid Kubernetes label value (<= 63 chars)."""
+  cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw.strip())
+  cleaned = cleaned[:63]
+  cleaned = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", cleaned)
+  return cleaned
 
 
 def derive_job_run_id_and_prefix(
@@ -512,17 +535,60 @@ def ensure_tasks_in_fleet_plan(
   )
   if not normalized_tasks:
     return
-  needs_replan = fleet.plan_ is None
-  if not needs_replan and fleet.plan_ is not None:
-    for t in normalized_tasks:
-      img = _task_image_str(t)
-      if img and fleet.plan_.for_image(img) is None:
-        needs_replan = True
-        break
-  if needs_replan:
-    existing = list(fleet.tasks) if fleet.tasks else []
-    fleet.load_tasks(existing + normalized_tasks)
+  if fleet.plan_ is not None:
+    unseen = [
+        t
+        for t in normalized_tasks
+        if (img := _task_image_str(t)) is not None
+        and fleet.plan_.for_image(img) is None
+    ]
+    if not unseen:
+      return
+    tasks_to_add = unseen
+  else:
+    tasks_to_add = normalized_tasks
+
+  fleet.add_tasks(tasks_to_add)
+  if fleet.plan_ is None:
     fleet.plan()
+
+
+def _configure_job_scope(
+    fleet_kwargs: dict[str, object],
+    job_id: str,
+    scaffold: str,
+    fleet_ns: str,
+    node_sel: dict[str, str] | None,
+    warm_on_init: bool,
+    teardown_on_exit: bool,
+) -> tuple[str, str]:
+  """Populates shared `run_id`, prefix, and sanitized labels on `fleet_kwargs`."""
+  shared_run_id, template_prefix = derive_job_run_id_and_prefix(
+      job_id, scaffold=scaffold
+  )
+  fleet_kwargs["run_id"] = shared_run_id
+  fleet_kwargs["template_name_prefix"] = template_prefix
+  labels: dict[str, str] = {
+      "app": "agent-sandbox-rl",
+      "agent-sandbox-rl-run": shared_run_id,
+  }
+  created_by = _sanitize_k8s_label_value(job_id)
+  if created_by:
+    labels["app.kubernetes.io/created-by"] = created_by
+  fleet_kwargs["labels"] = labels
+  logging.info(
+      "[SandboxFleet] Initializing job-scoped SandboxFleet in namespace"
+      " '%s' (job_id=%s, run_id=%s, template_name_prefix=%s,"
+      " node_selector=%s, warm_on_init=%s, teardown_on_exit=%s)",
+      fleet_ns,
+      job_id,
+      shared_run_id,
+      template_prefix,
+      node_sel,
+      warm_on_init,
+      teardown_on_exit,
+  )
+  return shared_run_id, template_prefix
 
 
 def init_global_fleet(
@@ -540,9 +606,27 @@ def init_global_fleet(
     teardown_on_exit: bool = True,
 ) -> SandboxFleetLike:
   """Initialize or reuse the process-wide `SandboxFleet` instance."""
-  global _GLOBAL_FLEET, _GLOBAL_IMAGE_REWRITE_FN
+  global _GLOBAL_FLEET, _GLOBAL_FLEET_KEY, _GLOBAL_FLEET_NS
+  global _GLOBAL_FLEET_IN_CLUSTER, _GLOBAL_IMAGE_REWRITE_FN
   with _FLEET_LOCK:
+    fleet_ns = (
+        namespace
+        or os.getenv("SANDBOX_NAMESPACE")
+        or os.getenv("NAMESPACE")
+        or "rl-tunix-swebench"
+    )
+    requested_key = (
+        fleet_ns,
+        job_id.strip() if job_id is not None else None,
+        scaffold,
+    )
     if _GLOBAL_FLEET is not None:
+      if _GLOBAL_FLEET_KEY is not None and _GLOBAL_FLEET_KEY != requested_key:
+        raise ValueError(
+            "Global SandboxFleet already initialized with"
+            f" (namespace, job_id, scaffold)={_GLOBAL_FLEET_KEY!r}; cannot"
+            f" reuse for {requested_key!r}."
+        )
       if tasks is not None:
         ensure_tasks_in_fleet_plan(
             _GLOBAL_FLEET,
@@ -559,13 +643,8 @@ def init_global_fleet(
       from agent_sandbox_rl import FleetConfig  # pyrefly: ignore[missing-import]
       from agent_sandbox_rl import SandboxFleet  # pyrefly: ignore[missing-import]
     except ImportError as e:
-      raise ImportError(
-          "use_agent_sandbox=True strictly requires the 'agent_sandbox_rl'"
-          " package. Install via: pip install"
-          " git+https://github.com/kubernetes-sigs/agent-sandbox.git@9afee7039342f18fa9ad402929cabf8b66eebaa7#subdirectory=examples/agent-sandbox-rl"
-      ) from e
+      raise ImportError(openhands_template._AGENT_SANDBOX_INSTALL_HINT) from e
 
-    fleet_ns = namespace or os.getenv("NAMESPACE", "rl-tunix-swebench")
     if node_selector is None:
       key = os.environ.get("NODE_SELECTOR_KEY")
       val = os.environ.get("NODE_SELECTOR_VAL")
@@ -596,29 +675,17 @@ def init_global_fleet(
         "window_size": batch_size,
         "max_warmpool_size": target_warmpool_size,
         "warm_per_task": True,
+        "run_isolation": "names",
         "install_teardown_hooks": teardown_on_exit,
     }
     shared_run_id = ""
     template_prefix = ""
     if job_id is not None:
-      shared_run_id, template_prefix = derive_job_run_id_and_prefix(
-          job_id, scaffold=scaffold
-      )
-      fleet_kwargs["run_id"] = shared_run_id
-      fleet_kwargs["template_name_prefix"] = template_prefix
-      fleet_kwargs["labels"] = {
-          "app": "agent-sandbox-rl",
-          "agent-sandbox-rl-run": shared_run_id,
-          "app.kubernetes.io/created-by": job_id.strip(),
-      }
-      logging.info(
-          "[SandboxFleet] Initializing job-scoped SandboxFleet in namespace"
-          " '%s' (job_id=%s, run_id=%s, template_name_prefix=%s,"
-          " node_selector=%s, warm_on_init=%s, teardown_on_exit=%s)",
-          fleet_ns,
+      shared_run_id, template_prefix = _configure_job_scope(
+          fleet_kwargs,
           job_id,
-          shared_run_id,
-          template_prefix,
+          scaffold,
+          fleet_ns,
           node_sel,
           warm_on_init,
           teardown_on_exit,
@@ -635,21 +702,21 @@ def init_global_fleet(
     if fail_fast.ready_timeout_s is not None:
       fleet_kwargs["ready_timeout"] = fail_fast.ready_timeout_s
 
-    template = openhands_template.get_template(scaffold, node_sel)
-    if template is not None:
-      fleet_kwargs["template"] = template
+    fleet_kwargs["template"] = openhands_template.get_template(
+        scaffold, node_sel
+    )
 
     fleet_cfg = FleetConfig(**fleet_kwargs)
     fleet_inst: SandboxFleetLike = SandboxFleet(fleet_cfg)
+    resolved_prefix = fleet_inst.config.template_name_prefix
     if job_id is not None and (
         fleet_inst.run_id != shared_run_id
-        or fleet_inst.config.template_name_prefix != template_prefix
+        or not resolved_prefix.startswith(template_prefix)
     ):
       raise RuntimeError(
           "SandboxFleet did not honor shared run_id/template_name_prefix:"
           f" got run_id={fleet_inst.run_id!r} (expected {shared_run_id!r}),"
-          " template_name_prefix="
-          f"{fleet_inst.config.template_name_prefix!r} (expected"
+          f" template_name_prefix={resolved_prefix!r} (expected prefix"
           f" {template_prefix!r})."
       )
 
@@ -684,6 +751,9 @@ def init_global_fleet(
           )
 
     _GLOBAL_FLEET = fleet_inst
+    _GLOBAL_FLEET_KEY = requested_key
+    _GLOBAL_FLEET_NS = fleet_ns
+    _GLOBAL_FLEET_IN_CLUSTER = in_cluster
     return _GLOBAL_FLEET
 
 
@@ -696,17 +766,43 @@ def get_global_fleet() -> SandboxFleetLike:
   return _GLOBAL_FLEET
 
 
-def teardown_global_fleet() -> None:
-  """Atexit handler to cleanly tear down warm pools on process exit."""
-  global _GLOBAL_FLEET
-  if _GLOBAL_FLEET is not None:
-    logging.info(
-        "[SandboxFleet] Automatically tearing down warm pools on exit..."
-    )
+def teardown_global_fleet(*, reap_run: bool = False) -> None:
+  """Cleanly tears down the active fleet, optionally reaping its shared run."""
+  global _GLOBAL_FLEET, _GLOBAL_FLEET_KEY, _GLOBAL_FLEET_NS
+  global _GLOBAL_FLEET_IN_CLUSTER
+  fleet = _GLOBAL_FLEET
+  fleet_ns = _GLOBAL_FLEET_NS
+  in_cluster = _GLOBAL_FLEET_IN_CLUSTER
+  if fleet is None:
+    return
+  logging.info(
+      "[SandboxFleet] Automatically tearing down warm pools on exit..."
+  )
+  try:
     try:
-      _GLOBAL_FLEET.teardown()
+      fleet.teardown()
     finally:
-      _GLOBAL_FLEET = None
+      if reap_run and getattr(fleet, "run_id", None) and fleet_ns:
+        from agent_sandbox_rl import reap  # pyrefly: ignore[missing-import]
+
+        try:
+          reap(
+              run_id=fleet.run_id,
+              namespace=fleet_ns,
+              in_cluster=in_cluster,
+          )
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          logging.warning(
+              "[SandboxFleet] Failed to reap run %s in namespace %s: %s",
+              fleet.run_id,
+              fleet_ns,
+              exc,
+          )
+  finally:
+    _GLOBAL_FLEET = None
+    _GLOBAL_FLEET_KEY = None
+    _GLOBAL_FLEET_NS = None
+    _GLOBAL_FLEET_IN_CLUSTER = False
 
 
 @dataclasses.dataclass
@@ -715,26 +811,20 @@ class _LookaheadBatch:
       dataclasses.field(default_factory=collections.deque)
   )
   counts: dict[str, int] = dataclasses.field(default_factory=dict)
-
-
-@dataclasses.dataclass(frozen=True)
-class _PoolOp:
-  kind: Literal["warm", "scale", "unwarm"]
-  image: str
-  replicas: int = 0
-  prev_replicas: int = 0
+  batch_id: int | None = None
 
 
 class PrewarmDatasetIterator:
-  """Lookahead dataset iterator: pre-warms Agent Sandboxes on Kubernetes.
+  """Lookahead dataset iterator backed by `agent_sandbox_rl.LookaheadWarmer`.
 
   Maintains:
     - current_batch: samples for the batch currently being dispatched (Batch 0).
     - _lookahead: upcoming batches (`initial_lookahead_steps` warmed upfront at
       startup, defaulting to `lookahead_steps`, then topped up to
       `lookahead_steps` on each batch transition).
-    - _previous_batches: up to `retained_previous_batches` in-flight previous
-      batches whose warm pools stay alive while workers claim sandboxes.
+    - `LookaheadWarmer` retention of up to `retained_previous_batches` in-flight
+      previous batches whose warm pools stay alive while workers claim
+      sandboxes.
   Cleans up all warm pools upon iteration completion or close().
   If a fleet operation fails during `__next__()`, the iterator is marked closed
   and unusable for further iteration (call `close()` to clean up remaining
@@ -769,6 +859,8 @@ class PrewarmDatasetIterator:
           "retained_previous_batches must be positive, got"
           f" {retained_previous_batches}."
       )
+    from agent_sandbox_rl import LookaheadWarmer  # pyrefly: ignore[missing-import]
+
     self.scaffold = scaffold
     self.dataset_iter: Iterator[object] = iter(dataset)
     self.fleet: SandboxFleetLike = (
@@ -787,7 +879,6 @@ class PrewarmDatasetIterator:
     )
     self.unwarm_on_exhaustion = unwarm_on_exhaustion
     self._lifecycle_lock = threading.RLock()
-    self._lock = threading.Lock()
     self._closed = False
     self.image_rewrite = get_image_rewrite_fn(
         image_rewrite or _GLOBAL_IMAGE_REWRITE_FN
@@ -798,38 +889,43 @@ class PrewarmDatasetIterator:
     ] = collections.deque()
     self._lookahead: collections.deque[_LookaheadBatch] = collections.deque()
     self._current_batch_counts: dict[str, int] = {}
-    self._previous_batches: collections.deque[dict[str, int]] = (
-        collections.deque(maxlen=self.retained_previous_batches)
-    )
-    self._previous_batch_counts: dict[str, int] = {}
-    self._image_counts: dict[str, int] = {}
-    self._active_replicas: dict[str, int] = {}
     self.unwarm_calls: list[str] = []
     self._exhausted = False
+    self._warmer: Any = LookaheadWarmer(
+        self.fleet,
+        cap=self.max_warmpool_replicas,
+        keep_finished=self.retained_previous_batches,
+        register_images=False,
+    )
+    self._batch_seq = 0
+    self._current_batch_id: int | None = None
 
-    # 1. Fill current_batch queue up to batch_size (Batch 0).
     self._fill_batch(self.current_batch, self._current_batch_counts)
-
-    # 2. Fill startup lookahead window (Batches 1..initial_lookahead_batches).
     self._refill_lookahead(self.initial_lookahead_batches)
+    try:
+      if self._current_batch_counts:
+        self._current_batch_id = self._register_warmer_batch(
+            self._current_batch_counts
+        )
+      for batch in self._lookahead:
+        if batch.counts:
+          batch.batch_id = self._register_warmer_batch(batch.counts)
+    except BaseException:
+      self.close()
+      raise
 
-    # 3. Dict maintains the samples of active batches.
-    self._update_image_counts()
-
-    # 4. Create all startup warm pools concurrently (wait=False). Clean up any
-    # already-warmed pools if startup fails before __init__ returns.
-    if self._image_counts:
-      logging.info(
-          "[PrewarmDatasetIterator] Priming initial sandboxes on K8s"
-          " (pools=%d, initial_lookahead_batches=%d)...",
-          len(self._image_counts),
-          self.initial_lookahead_batches,
-      )
-      try:
-        self._interact_fleet()
-      except BaseException:
-        self.close()
-        raise
+  def _register_warmer_batch(self, batch_counts: dict[str, int]) -> int:
+    """Adds a batch to `LookaheadWarmer` and records any unwarmed images."""
+    batch_id = self._batch_seq
+    self._batch_seq += 1
+    scaled = {
+        img: cnt * self.num_generations
+        for img, cnt in batch_counts.items()
+        if cnt > 0
+    }
+    report = self._warmer.add(batch_id, scaled)
+    self.unwarm_calls.extend(report.removed)
+    return batch_id
 
   def _extract_item_image_counts(self, item: object) -> dict[str, int]:
     """Extracts a dict mapping docker_image -> count for a dataset item."""
@@ -907,105 +1003,39 @@ class PrewarmDatasetIterator:
       )
     return current_samples
 
-  def _refill_lookahead(self, target_batches: int) -> None:
+  def _refill_lookahead(self, target_batches: int) -> list[_LookaheadBatch]:
     """Fills `_lookahead` up to `target_batches` upcoming batches."""
+    added: list[_LookaheadBatch] = []
     while len(self._lookahead) < target_batches and not self._exhausted:
       batch = _LookaheadBatch()
       if self._fill_batch(batch.items, batch.counts) <= 0:
         break
       self._lookahead.append(batch)
-
-  def _update_image_counts(self) -> None:
-    """Updates dict to maintain samples of active batches."""
-    totals: collections.Counter[str] = collections.Counter()
-    totals.update(self._previous_batch_counts)
-    totals.update(self._current_batch_counts)
-    for batch in self._lookahead:
-      totals.update(batch.counts)
-    self._image_counts = dict(totals)
-
-  def _reconcile_pool(self, op: _PoolOp) -> None:
-    """Applies a single warm, scale, or unwarm operation on K8s."""
-    if op.kind == "unwarm":
-      self.fleet.unwarm_image(op.image)
-      with self._lock:
-        self._active_replicas.pop(op.image, None)
-        self.unwarm_calls.append(op.image)
-      logging.info(
-          "[PrewarmDatasetIterator] Unwarmed retired pool on K8s: %s", op.image
-      )
-    elif op.kind == "warm":
-      self.fleet.warm_image(
-          op.image, replicas_override=op.replicas, wait=False
-      )
-      with self._lock:
-        self._active_replicas[op.image] = op.replicas
-      logging.info(
-          "[PrewarmDatasetIterator] Warmed new pool on K8s: %s (replicas=%d)",
-          op.image,
-          op.replicas,
-      )
-    else:
-      self.fleet.set_pool_replicas(op.image, op.replicas)
-      with self._lock:
-        self._active_replicas[op.image] = op.replicas
-      logging.info(
-          "[PrewarmDatasetIterator] Scaled pool on K8s: %s (replicas %d -> %d)",
-          op.image,
-          op.prev_replicas,
-          op.replicas,
-      )
-
-  def _run_pool_ops(self, ops: list[_PoolOp]) -> None:
-    """Executes pool operations concurrently, logging every failure."""
-    if not ops:
-      return
-    workers = min(len(ops), _PREWARM_MAX_WORKERS)
-    errors: list[BaseException] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-      future_to_op = {
-          pool.submit(self._reconcile_pool, op): op for op in ops
-      }
-      for fut, op in future_to_op.items():
-        try:
-          fut.result()
-        except BaseException as exc:  # pylint: disable=broad-exception-caught
-          logging.error(
-              "[PrewarmDatasetIterator] Fleet op %s failed for %s: %s",
-              op.kind,
-              op.image,
-              exc,
-          )
-          errors.append(exc)
-    if errors:
-      raise errors[0]
-
-  def _interact_fleet(self) -> None:
-    """Reconciles active warm pools concurrently across distinct images."""
-    desired: dict[str, int] = {}
-    for img, count in self._image_counts.items():
-      reps = count * self.num_generations
-      if self.max_warmpool_replicas is not None:
-        reps = min(reps, self.max_warmpool_replicas)
-      desired[img] = reps
-
-    with self._lock:
-      active = dict(self._active_replicas)
-    ops: list[_PoolOp] = []
-    for img, reps in desired.items():
-      if img not in active:
-        ops.append(_PoolOp("warm", img, replicas=reps))
-      elif active[img] != reps:
-        ops.append(
-            _PoolOp("scale", img, replicas=reps, prev_replicas=active[img])
-        )
-    for img in active:
-      if img not in desired:
-        ops.append(_PoolOp("unwarm", img))
-    self._run_pool_ops(ops)
+      added.append(batch)
+    return added
 
   def __iter__(self) -> PrewarmDatasetIterator:
     return self
+
+  def _advance_batch(self) -> None:
+    """Shifts head of `_lookahead` to `current_batch`, refills, and reconciles."""
+    finished_batch_id = self._current_batch_id
+    next_ready = self._lookahead.popleft()
+    self.current_batch = next_ready.items
+    self._current_batch_counts = next_ready.counts
+    self._current_batch_id = next_ready.batch_id
+
+    added_batches = self._refill_lookahead(self.lookahead_batches)
+    try:
+      for batch in added_batches:
+        if batch.counts:
+          batch.batch_id = self._register_warmer_batch(batch.counts)
+      if finished_batch_id is not None:
+        report = self._warmer.finish(finished_batch_id)
+        self.unwarm_calls.extend(report.removed)
+    except BaseException:
+      self._closed = True
+      raise
 
   def __next__(self) -> object:
     with self._lifecycle_lock:
@@ -1016,31 +1046,7 @@ class PrewarmDatasetIterator:
           if self.unwarm_on_exhaustion:
             self.close()
           raise StopIteration
-
-        # The previous current_batch is now in-flight/running on the cluster.
-        # Retain up to `retained_previous_batches` so their warm pools stay
-        # alive while workers connect and claim sandboxes.
-        if self._current_batch_counts:
-          self._previous_batches.append(self._current_batch_counts)
-        prev_totals: collections.Counter[str] = collections.Counter()
-        for prev_counts in self._previous_batches:
-          prev_totals.update(prev_counts)
-        self._previous_batch_counts = dict(prev_totals)
-
-        # Shift head of _lookahead to current_batch and refill lookahead window.
-        next_ready = self._lookahead.popleft()
-        self.current_batch = next_ready.items
-        self._current_batch_counts = next_ready.counts
-        self._refill_lookahead(self.lookahead_batches)
-
-        # Reconcile active warm pools; mark closed on error so the iterator
-        # cannot be half-advanced by subsequent reads.
-        self._update_image_counts()
-        try:
-          self._interact_fleet()
-        except BaseException:
-          self._closed = True
-          raise
+        self._advance_batch()
 
       item, _, _ = self.current_batch.popleft()
       return item
@@ -1049,16 +1055,11 @@ class PrewarmDatasetIterator:
     """Explicitly tears down active warm pools managed by this iterator."""
     with self._lifecycle_lock:
       self._closed = True
-      with self._lock:
-        to_unwarm = [_PoolOp("unwarm", img) for img in self._active_replicas]
       try:
-        self._run_pool_ops(to_unwarm)
+        report = self._warmer.close()
+        self.unwarm_calls.extend(report.removed)
       finally:
-        with self._lock:
-          self._active_replicas.clear()
-        self._image_counts.clear()
-        self._previous_batches.clear()
-        self._previous_batch_counts.clear()
+        self._current_batch_id = None
         self._current_batch_counts.clear()
         self.current_batch.clear()
         self._lookahead.clear()
