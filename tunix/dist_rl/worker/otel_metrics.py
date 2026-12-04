@@ -26,14 +26,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
 import contextlib
-import dataclasses
 import functools
-import logging
 import math
-import os
 import threading
 import time
-from typing import Any, Literal, Protocol, TYPE_CHECKING
+from typing import Any, Literal, TYPE_CHECKING, TypeVar
 import weakref
 
 import numpy as np
@@ -45,6 +42,8 @@ from tunix.rl.agentic.agents import agent_types
 
 if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
+  import prometheus_client  # pylint: disable=g-bad-import-order,g-import-not-at-top
+  from prometheus_client import samples as prom_samples  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 try:
   from opentelemetry import metrics as otel_api  # pylint: disable=g-import-not-at-top
@@ -428,39 +427,13 @@ def validate_trajectory_dict(traj: Any) -> tuple[Mapping[str, Any], str]:
   return traj, status
 
 
-class _PrometheusSampleLike(Protocol):
-  """Structural view of a `prometheus_client` `Sample`."""
+_LabelT = TypeVar("_LabelT", bound=str)
 
-  @property
-  def name(self) -> str:
-    ...
-
-  @property
-  def value(self) -> float:
-    ...
-
-
-class _PrometheusMetricFamilyLike(Protocol):
-  """Structural view of a `prometheus_client` `Metric` family."""
-
-  @property
-  def name(self) -> str:
-    ...
-
-  @property
-  def samples(self) -> Iterable[_PrometheusSampleLike]:
-    ...
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class VllmStatsSnapshot:
-  """Point-in-time vLLM scheduler load and cumulative engine counters."""
-
-  requests_running: int
-  requests_waiting: int
-  kv_cache_usage_ratio: float
-  decode_tokens_total: int
-  preemptions_total: int
+_VLLM_PROM_RUNNING_SAMPLE = "vllm:num_requests_running"
+_VLLM_PROM_WAITING_SAMPLE = "vllm:num_requests_waiting"
+_VLLM_PROM_KV_CACHE_SAMPLE = "vllm:kv_cache_usage_perc"
+_VLLM_PROM_GEN_TOKENS_SAMPLE = "vllm:generation_tokens_total"
+_VLLM_PROM_PREEMPTIONS_SAMPLE = "vllm:num_preemptions_total"
 
 
 class _MonotonicOffset:
@@ -477,50 +450,19 @@ class _MonotonicOffset:
     return self._offset + raw
 
 
-_VLLM_PROM_RUNNING_FAMILY = "vllm:num_requests_running"
-_VLLM_PROM_WAITING_FAMILY = "vllm:num_requests_waiting"
-_VLLM_PROM_KV_CACHE_FAMILY = "vllm:kv_cache_usage_perc"
-_VLLM_PROM_GEN_TOKENS_FAMILY = "vllm:generation_tokens"
-_VLLM_PROM_GEN_TOKENS_SAMPLE = "vllm:generation_tokens_total"
-_VLLM_PROM_PREEMPTIONS_FAMILY = "vllm:num_preemptions"
-_VLLM_PROM_PREEMPTIONS_SAMPLE = "vllm:num_preemptions_total"
-_VLLM_PROM_FAMILIES = frozenset({
-    _VLLM_PROM_RUNNING_FAMILY,
-    _VLLM_PROM_WAITING_FAMILY,
-    _VLLM_PROM_KV_CACHE_FAMILY,
-    _VLLM_PROM_GEN_TOKENS_FAMILY,
-    _VLLM_PROM_PREEMPTIONS_FAMILY,
-})
-_LOGGER = logging.getLogger(__name__)
-_WARNED_MISSING_MULTIPROC_DIRS: set[str] = set()
-
-
-def _default_prometheus_collect() -> Iterable[_PrometheusMetricFamilyLike]:
-  """Collects metrics from the process (or multiprocess) Prometheus registry."""
+def _default_prometheus_registry() -> (
+    prometheus_client.CollectorRegistry | None
+):
+  """Returns the process-global `prometheus_client.REGISTRY`, or None."""
   try:
-    import prometheus_client  # pylint: disable=g-import-not-at-top
-    from prometheus_client import multiprocess  # pylint: disable=g-import-not-at-top
+    import prometheus_client as prom_client  # pylint: disable=g-import-not-at-top
   except ImportError:
-    return ()
-  multiproc_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
-  if multiproc_dir:
-    if not os.path.isdir(multiproc_dir):
-      if multiproc_dir not in _WARNED_MISSING_MULTIPROC_DIRS:
-        _WARNED_MISSING_MULTIPROC_DIRS.add(multiproc_dir)
-        _LOGGER.warning(
-            "PROMETHEUS_MULTIPROC_DIR=%r is not an existing directory; vLLM"
-            " OTel metrics will stay Absent.",
-            multiproc_dir,
-        )
-      return ()
-    registry = prometheus_client.CollectorRegistry()
-    multiprocess.MultiProcessCollector(registry, path=multiproc_dir)
-    return registry.collect()
-  return prometheus_client.REGISTRY.collect()
+    return None
+  return prom_client.REGISTRY
 
 
 def _aggregate_prometheus_samples(
-    samples: Iterable[_PrometheusSampleLike],
+    samples: Iterable[prom_samples.Sample],
     *,
     sample_name: str,
     agg: Literal["sum", "max"],
@@ -543,152 +485,96 @@ def _aggregate_prometheus_samples(
 
 
 class VllmPrometheusStatsReader:
-  """Reads vLLM V1 Prometheus metrics and preserves monotonic counters.
+  """Reads individual vLLM V1 Prometheus metrics via `restricted_registry`.
 
-  vLLM V1 `StatLoggerManager` registers `PrometheusStatLogger` whenever
-  `disable_log_stats=False`, populating `vllm:num_requests_running`,
-  `vllm:num_requests_waiting` (including skipped waiting requests),
-  `vllm:kv_cache_usage_perc`, `vllm:generation_tokens_total`, and
-  `vllm:num_preemptions_total` across DP ranks. Reading those public Prometheus
-  families avoids a shadow stats state machine in `tunix/generate/` while
-  returning `None` (Absent) when vLLM is inactive, non-vLLM, or opted out via
-  `disable_log_stats=True`.
+  Each `read_*` method scrapes only its own 1-2 Prometheus sample names, keeps
+  monotonic counter offsets across `unregister_vllm_metrics()` engine restarts,
+  and degrades independently to `None` (Absent) when `prometheus_client` or
+  that specific vLLM metric family is unavailable or invalid.
+
+  When `registry` is omitted, this reader scrapes the process-global
+  `prometheus_client.REGISTRY`, assuming one vLLM `LLM` instance (any number of
+  DP engines) per rollout worker process. In-process multi-worker harnesses
+  should give all but one worker a reader on an empty `CollectorRegistry`;
+  otherwise each worker re-reports the same global series.
   """
 
   def __init__(
       self,
       *,
-      collect_fn: Callable[
-          [], Iterable[_PrometheusMetricFamilyLike]
-      ] = _default_prometheus_collect,
+      registry: prometheus_client.CollectorRegistry | None = None,
   ) -> None:
-    self._collect_fn = collect_fn
-    self._lock = threading.Lock()
-    # Preserved across `unregister_vllm_metrics()` engine restarts so OTel
-    # ObservableCounters stay monotonically non-decreasing.
+    self._registry = registry
+    self._counter_lock = threading.Lock()
     self._decode_tokens = _MonotonicOffset()
     self._preemptions = _MonotonicOffset()
 
-  def __call__(self) -> VllmStatsSnapshot | None:
-    with self._lock:
-      by_name = {
-          family.name: family.samples
-          for family in self._collect_fn()
-          if family.name in _VLLM_PROM_FAMILIES
-      }
-      if len(by_name) != len(_VLLM_PROM_FAMILIES):
+  def _collect_samples(
+      self, sample_names: tuple[str, ...]
+  ) -> tuple[prom_samples.Sample, ...]:
+    """Collects only samples matching `sample_names` via restricted lookup."""
+    registry = self._registry
+    if registry is None:
+      registry = _default_prometheus_registry()
+      if registry is None:
+        return ()
+    samples: list[prom_samples.Sample] = []
+    for family in registry.restricted_registry(sample_names).collect():
+      samples.extend(family.samples)
+    return tuple(samples)
+
+  def _read_monotonic_counter(
+      self,
+      offset: _MonotonicOffset,
+      sample_name: str,
+  ) -> int | None:
+    """Reads one counter sample under `_counter_lock` preserving monotonicity."""
+    with self._counter_lock:
+      samples = self._collect_samples((sample_name,))
+      raw = _aggregate_prometheus_samples(
+          samples, sample_name=sample_name, agg="sum"
+      )
+      if raw is None:
         return None
-      running = _aggregate_prometheus_samples(
-          by_name[_VLLM_PROM_RUNNING_FAMILY],
-          sample_name=_VLLM_PROM_RUNNING_FAMILY,
-          agg="sum",
-      )
-      waiting = _aggregate_prometheus_samples(
-          by_name[_VLLM_PROM_WAITING_FAMILY],
-          sample_name=_VLLM_PROM_WAITING_FAMILY,
-          agg="sum",
-      )
-      kv_ratio = _aggregate_prometheus_samples(
-          by_name[_VLLM_PROM_KV_CACHE_FAMILY],
-          sample_name=_VLLM_PROM_KV_CACHE_FAMILY,
-          agg="max",
-          max_value=1.0,
-      )
-      raw_tokens = _aggregate_prometheus_samples(
-          by_name[_VLLM_PROM_GEN_TOKENS_FAMILY],
-          sample_name=_VLLM_PROM_GEN_TOKENS_SAMPLE,
-          agg="sum",
-      )
-      raw_preemptions = _aggregate_prometheus_samples(
-          by_name[_VLLM_PROM_PREEMPTIONS_FAMILY],
-          sample_name=_VLLM_PROM_PREEMPTIONS_SAMPLE,
-          agg="sum",
-      )
-      if (
-          running is None
-          or waiting is None
-          or kv_ratio is None
-          or raw_tokens is None
-          or raw_preemptions is None
-      ):
-        return None
-      total_tokens = self._decode_tokens.update(int(raw_tokens))
-      total_preemptions = self._preemptions.update(int(raw_preemptions))
-    return VllmStatsSnapshot(
-        requests_running=int(running),
-        requests_waiting=int(waiting),
-        kv_cache_usage_ratio=kv_ratio,
-        decode_tokens_total=total_tokens,
-        preemptions_total=total_preemptions,
+      return offset.update(int(raw))
+
+  def read_requests(
+      self,
+  ) -> dict[otel_registry.VllmRequestState, int] | None:
+    """Returns DP-summed running and waiting vLLM request counts, or None."""
+    samples = self._collect_samples(
+        (_VLLM_PROM_RUNNING_SAMPLE, _VLLM_PROM_WAITING_SAMPLE)
+    )
+    running = _aggregate_prometheus_samples(
+        samples, sample_name=_VLLM_PROM_RUNNING_SAMPLE, agg="sum"
+    )
+    waiting = _aggregate_prometheus_samples(
+        samples, sample_name=_VLLM_PROM_WAITING_SAMPLE, agg="sum"
+    )
+    if running is None or waiting is None:
+      return None
+    return {"running": int(running), "waiting": int(waiting)}
+
+  def read_kv_cache_usage_ratio(self) -> float | None:
+    """Returns max KV cache usage ratio in `[0.0, 1.0]` across DP ranks."""
+    samples = self._collect_samples((_VLLM_PROM_KV_CACHE_SAMPLE,))
+    return _aggregate_prometheus_samples(
+        samples,
+        sample_name=_VLLM_PROM_KV_CACHE_SAMPLE,
+        agg="max",
+        max_value=1.0,
     )
 
-
-def _observe_rollout_workers(
-    lock: threading.Lock,
-    instances: weakref.WeakSet[RolloutWorkerOtelMetrics],
-    emit_fn: Callable[
-        [type[otel_api_types.Observation], RolloutWorkerOtelMetrics],
-        Iterable[otel_api_types.Observation],
-    ],
-    options: otel_api_types.CallbackOptions,
-) -> Iterable[otel_api_types.Observation]:
-  """Iterates live `RolloutWorkerOtelMetrics` registered on a MeterProvider."""
-  del options
-  api = otel_api
-  if api is None:  # Narrows module-global Optional for Pyrefly.
-    return
-  observation_cls = api.Observation
-  with lock:
-    live = list(instances)
-  for inst in live:
-    yield from emit_fn(observation_cls, inst)
-
-
-def _emit_inflight_phases(
-    observation_cls: type[otel_api_types.Observation],
-    inst: RolloutWorkerOtelMetrics,
-) -> Iterable[otel_api_types.Observation]:
-  """Emits all canonical `requests_inflight` phases (including idle 0s)."""
-  worker_id = inst._worker_id  # pylint: disable=protected-access
-  counts = inst._inflight_fn()  # pylint: disable=protected-access
-  for phase in otel_registry.ROLLOUT_INFLIGHT_PHASES:
-    yield observation_cls(
-        counts[phase],
-        attributes={"worker_id": worker_id, "phase": phase},
+  def read_decode_tokens_total(self) -> int | None:
+    """Returns monotonic DP-summed cumulative decode tokens, or None."""
+    return self._read_monotonic_counter(
+        self._decode_tokens, _VLLM_PROM_GEN_TOKENS_SAMPLE
     )
 
-
-def _emit_vllm_requests(
-    observation_cls: type[otel_api_types.Observation],
-    inst: RolloutWorkerOtelMetrics,
-) -> Iterable[otel_api_types.Observation]:
-  """Emits running/waiting vLLM request counts when vLLM stats are active."""
-  snap = inst._vllm_stats_fn()  # pylint: disable=protected-access
-  if snap is None:
-    return
-  worker_id = inst._worker_id  # pylint: disable=protected-access
-  counts = {
-      "running": snap.requests_running,
-      "waiting": snap.requests_waiting,
-  }
-  for state in otel_registry.VLLM_REQUEST_STATES:
-    yield observation_cls(
-        counts[state],
-        attributes={"worker_id": worker_id, "state": state},
-    )
-
-
-def _emit_vllm_scalar(
-    extract: Callable[[VllmStatsSnapshot], int | float],
-    observation_cls: type[otel_api_types.Observation],
-    inst: RolloutWorkerOtelMetrics,
-) -> Iterable[otel_api_types.Observation]:
-  """Emits one scalar `VllmStatsSnapshot` field when vLLM stats are active."""
-  snap = inst._vllm_stats_fn()  # pylint: disable=protected-access
-  if snap is not None:
-    yield observation_cls(
-        extract(snap),
-        attributes={"worker_id": inst._worker_id},  # pylint: disable=protected-access
+  def read_preemptions_total(self) -> int | None:
+    """Returns monotonic DP-summed cumulative KV-cache preemptions, or None."""
+    return self._read_monotonic_counter(
+        self._preemptions, _VLLM_PROM_PREEMPTIONS_SAMPLE
     )
 
 
@@ -713,15 +599,29 @@ class RolloutWorkerOtelMetrics:
           [], Mapping[otel_registry.RolloutInflightPhase, int]
       ],
       meter_provider: otel_api_types.MeterProvider | None = None,
-      vllm_stats_snapshot_fn: (
-          Callable[[], VllmStatsSnapshot | None] | None
-      ) = None,
+      vllm_stats_reader: VllmPrometheusStatsReader | None = None,
   ):
+    """Initializes rollout worker OTel instruments.
+
+    Args:
+      worker_id: Worker identifier stamped on every data point.
+      inflight_phase_counts_fn: Callback returning current in-flight counts by
+        canonical phase.
+      meter_provider: Optional `MeterProvider` override; defaults to the global
+        `MeterProvider` when None.
+      vllm_stats_reader: Optional `VllmPrometheusStatsReader` override. When
+        None, defaults to `VllmPrometheusStatsReader()` scraping the
+        process-global `prometheus_client.REGISTRY` (assumes one vLLM `LLM`
+        instance with any number of DP engines per process; in-process
+        multi-worker harnesses should give all but one worker a reader on an
+        empty `CollectorRegistry` so workers do not re-report the same global
+        series).
+    """
     self._worker_id = worker_id
     self._inflight_fn = inflight_phase_counts_fn
-    self._vllm_stats_fn = (
-        vllm_stats_snapshot_fn
-        if vllm_stats_snapshot_fn is not None
+    self._vllm_stats_reader = (
+        vllm_stats_reader
+        if vllm_stats_reader is not None
         else VllmPrometheusStatsReader()
     )
     self._sync_pause_start_s: float | None = None
@@ -757,12 +657,102 @@ class RolloutWorkerOtelMetrics:
         otel_registry.ROLLOUT_WEIGHT_SYNC_SPEC
     )
     if self._meter.provider is not None and self._meter.meter is not None:
-      self.register_inflight_gauge(
-          self._meter.provider, self._meter.meter, self
-      )
+      self._register_observables(self._meter.provider, self._meter.meter, self)
 
   @classmethod
-  def register_inflight_gauge(
+  def _observe_workers(
+      cls,
+      instances: weakref.WeakSet[RolloutWorkerOtelMetrics],
+      emit_method: Callable[
+          [RolloutWorkerOtelMetrics, type[otel_api_types.Observation]],
+          Iterable[otel_api_types.Observation],
+      ],
+      options: otel_api_types.CallbackOptions,
+  ) -> Iterable[otel_api_types.Observation]:
+    """Iterates live `RolloutWorkerOtelMetrics` registered on a provider."""
+    del options
+    api = otel_api
+    if api is None:  # Narrows module-global Optional for Pyrefly.
+      return
+    observation_cls = api.Observation
+    with cls._inflight_lock:
+      live = list(instances)
+    for inst in live:
+      yield from emit_method(inst, observation_cls)
+
+  def _emit_labeled(
+      self,
+      observation_cls: type[otel_api_types.Observation],
+      label_key: str,
+      labels: tuple[_LabelT, ...],
+      counts: Mapping[_LabelT, int] | None,
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits one series per canonical label when `counts` is available."""
+    if counts is None:
+      return
+    for label in labels:
+      yield observation_cls(
+          counts[label],
+          attributes={"worker_id": self._worker_id, label_key: label},
+      )
+
+  def _emit_scalar(
+      self,
+      observation_cls: type[otel_api_types.Observation],
+      value: int | float | None,
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits one scalar observation when `value` is available."""
+    if value is not None:
+      yield observation_cls(value, attributes={"worker_id": self._worker_id})
+
+  def _emit_inflight_phases(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits all canonical `requests_inflight` phases (including idle 0s)."""
+    return self._emit_labeled(
+        observation_cls,
+        "phase",
+        otel_registry.ROLLOUT_INFLIGHT_PHASES,
+        self._inflight_fn(),
+    )
+
+  def _emit_vllm_requests(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits running/waiting vLLM request counts when vLLM stats are active."""
+    return self._emit_labeled(
+        observation_cls,
+        "state",
+        otel_registry.VLLM_REQUEST_STATES,
+        self._vllm_stats_reader.read_requests(),
+    )
+
+  def _emit_vllm_kv_cache_usage(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits vLLM KV cache usage ratio when vLLM stats are active."""
+    return self._emit_scalar(
+        observation_cls, self._vllm_stats_reader.read_kv_cache_usage_ratio()
+    )
+
+  def _emit_vllm_decode_tokens(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits cumulative vLLM decode tokens when vLLM stats are active."""
+    return self._emit_scalar(
+        observation_cls, self._vllm_stats_reader.read_decode_tokens_total()
+    )
+
+  def _emit_vllm_preemptions(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits cumulative vLLM preemptions when vLLM stats are active."""
+    return self._emit_scalar(
+        observation_cls, self._vllm_stats_reader.read_preemptions_total()
+    )
+
+  @classmethod
+  def _register_observables(
       cls,
       provider: otel_api_types.MeterProvider,
       meter: otel_api_types.Meter,
@@ -781,29 +771,29 @@ class RolloutWorkerOtelMetrics:
         "gauge": meter.create_observable_gauge,
         "counter": meter.create_observable_counter,
     }
-    for spec, emit_fn in (
-        (otel_registry.ROLLOUT_REQUESTS_INFLIGHT_SPEC, _emit_inflight_phases),
-        (otel_registry.ROLLOUT_VLLM_REQUESTS_SPEC, _emit_vllm_requests),
+    for spec, emit_method in (
+        (
+            otel_registry.ROLLOUT_REQUESTS_INFLIGHT_SPEC,
+            RolloutWorkerOtelMetrics._emit_inflight_phases,
+        ),
+        (
+            otel_registry.ROLLOUT_VLLM_REQUESTS_SPEC,
+            RolloutWorkerOtelMetrics._emit_vllm_requests,
+        ),
         (
             otel_registry.ROLLOUT_KV_CACHE_USAGE_SPEC,
-            functools.partial(
-                _emit_vllm_scalar, lambda s: s.kv_cache_usage_ratio
-            ),
+            RolloutWorkerOtelMetrics._emit_vllm_kv_cache_usage,
         ),
         (
             otel_registry.ROLLOUT_DECODE_TOKENS_TOTAL_SPEC,
-            functools.partial(
-                _emit_vllm_scalar, lambda s: s.decode_tokens_total
-            ),
+            RolloutWorkerOtelMetrics._emit_vllm_decode_tokens,
         ),
         (
             otel_registry.ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC,
-            functools.partial(_emit_vllm_scalar, lambda s: s.preemptions_total),
+            RolloutWorkerOtelMetrics._emit_vllm_preemptions,
         ),
     ):
-      callback = functools.partial(
-          _observe_rollout_workers, cls._inflight_lock, instances, emit_fn
-      )
+      callback = functools.partial(cls._observe_workers, instances, emit_method)
       creators[spec.kind](
           spec.name,
           callbacks=[callback],
