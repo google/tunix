@@ -76,6 +76,45 @@ class OtelDashboardTest(absltest.TestCase):
       self.assertEqual(agg["crossSeriesReducer"], "REDUCE_SUM")
       self.assertEqual(agg["groupByFields"], expected_group_by)
 
+  def test_rollout_vllm_charts_render_expected_aggregations(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_9"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+
+    req_ds = by_title["tunix.worker.vllm.requests"]["xyChart"]["dataSets"][0]
+    self.assertEqual(req_ds["plotType"], "STACKED_AREA")
+    req_agg = req_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(req_agg["perSeriesAligner"], "ALIGN_MEAN")
+    self.assertEqual(req_agg["crossSeriesReducer"], "REDUCE_SUM")
+    self.assertEqual(req_agg["groupByFields"], ["metric.label.state"])
+
+    kv_ds = by_title["tunix.worker.kv_cache_usage_ratio"]["xyChart"][
+        "dataSets"
+    ][0]
+    self.assertEqual(kv_ds["plotType"], "LINE")
+    kv_agg = kv_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(kv_agg["perSeriesAligner"], "ALIGN_MAX")
+    self.assertEqual(kv_agg["crossSeriesReducer"], "REDUCE_MAX")
+
+    tok_ds = by_title["tunix.worker.decode_tokens.total"]["xyChart"][
+        "dataSets"
+    ][0]
+    self.assertEqual(tok_ds["plotType"], "LINE")
+    tok_agg = tok_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(tok_agg["perSeriesAligner"], "ALIGN_RATE")
+    self.assertEqual(tok_agg["crossSeriesReducer"], "REDUCE_SUM")
+
+    preempt_ds = by_title["tunix.worker.vllm.preemptions.total"]["xyChart"][
+        "dataSets"
+    ][0]
+    self.assertEqual(preempt_ds["plotType"], "LINE")
+    preempt_agg = preempt_ds["timeSeriesQuery"]["timeSeriesFilter"][
+        "aggregation"
+    ]
+    self.assertEqual(preempt_agg["perSeriesAligner"], "ALIGN_RATE")
+    self.assertEqual(preempt_agg["crossSeriesReducer"], "REDUCE_SUM")
+
   def test_otel_dashboard_has_no_direct_worker_or_jax_imports(self):
     # Hermetic AST check so OSS multi-file pytest suites (which already have
     # `jax` / `worker` loaded in `sys.modules`) still verify `otel_dashboard`

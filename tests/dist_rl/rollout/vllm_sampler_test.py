@@ -1572,6 +1572,173 @@ class VllmSamplerLogStatsTest(absltest.TestCase):
     )
     self.assertEqual(engine_moe.routed_experts_shape(), (48, 6))
 
+  def test_vllm_prometheus_stats_reader_integrates_with_stat_logger_manager(
+      self,
+  ):
+    from tunix.dist_rl.worker import otel_metrics  # pylint: disable=g-import-not-at-top
+    from vllm.v1.metrics import loggers as vllm_loggers  # pylint: disable=g-import-not-at-top
+    from vllm.v1.metrics import prometheus as vllm_prometheus  # pylint: disable=g-import-not-at-top
+    from vllm.v1.metrics import stats as vllm_stats  # pylint: disable=g-import-not-at-top
+
+    self.addCleanup(vllm_prometheus.unregister_vllm_metrics)
+    vllm_prometheus.unregister_vllm_metrics()
+
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            served_model_name="test-model",
+            max_model_len=2048,
+            is_diffusion=False,
+        ),
+        observability_config=SimpleNamespace(
+            show_hidden_metrics=False,
+            kv_cache_metrics=False,
+            custom_histogram_buckets=None,
+            enable_mfu_metrics=False,
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+        ec_transfer_config=None,
+        cache_config=SimpleNamespace(metrics_info=lambda: {"block_size": "16"}),
+        watermark_config=None,
+        lora_config=None,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=2,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+        ),
+    )
+
+    reader = otel_metrics.VllmPrometheusStatsReader()
+    # Before vLLM creates StatLoggerManager, Prometheus metrics are Absent.
+    self.assertIsNone(reader())
+
+    manager = vllm_loggers.StatLoggerManager(
+        vllm_config=vllm_cfg,  # type: ignore[arg-type]
+        engine_idxs=[0, 1],
+        enable_default_loggers=False,
+    )
+    manager.log_engine_initialized()
+    self.assertEqual(
+        reader(),
+        otel_metrics.VllmStatsSnapshot(
+            requests_running=0,
+            requests_waiting=0,
+            kv_cache_usage_ratio=0.0,
+            decode_tokens_total=0,
+            preemptions_total=0,
+        ),
+    )
+
+    iter0 = vllm_stats.IterationStats()
+    iter0.num_generation_tokens = 1100
+    iter0.num_preempted_reqs = 2
+    manager.record(
+        scheduler_stats=vllm_stats.SchedulerStats(
+            num_running_reqs=5,
+            num_waiting_reqs=3,
+            num_skipped_waiting_reqs=1,
+            kv_cache_usage=0.84,
+        ),
+        iteration_stats=iter0,
+        engine_idx=0,
+    )
+    iter1 = vllm_stats.IterationStats()
+    iter1.num_generation_tokens = 650
+    iter1.num_preempted_reqs = 1
+    manager.record(
+        scheduler_stats=vllm_stats.SchedulerStats(
+            num_running_reqs=3,
+            num_waiting_reqs=3,
+            num_skipped_waiting_reqs=0,
+            kv_cache_usage=0.61,
+        ),
+        iteration_stats=iter1,
+        engine_idx=1,
+    )
+    self.assertEqual(
+        reader(),
+        otel_metrics.VllmStatsSnapshot(
+            requests_running=8,
+            requests_waiting=7,
+            kv_cache_usage_ratio=0.84,
+            decode_tokens_total=1750,
+            preemptions_total=3,
+        ),
+    )
+
+    # Verify default `RolloutWorkerOtelMetrics` wiring (without passing
+    # `vllm_stats_snapshot_fn`) emits all four vLLM OTel instruments end to end
+    # from the live Prometheus registry populated by `StatLoggerManager`.
+    from opentelemetry.sdk import metrics as sdk_metrics  # pylint: disable=g-import-not-at-top
+    from opentelemetry.sdk.metrics import export as sdk_metrics_export  # pylint: disable=g-import-not-at-top
+    from tunix.dist_rl.testing import otel_testing  # pylint: disable=g-import-not-at-top
+
+    otel_reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[otel_reader])
+    self.addCleanup(provider.shutdown)
+    worker_otel = otel_metrics.RolloutWorkerOtelMetrics(
+        worker_id="rollout-vllm",
+        inflight_phase_counts_fn=lambda: {
+            "sampling": 8,
+            "env": 0,
+            "paused": 0,
+        },
+        meter_provider=provider,
+    )
+    self.addCleanup(worker_otel.unregister_inflight)
+    collected = otel_testing.collect_metrics(otel_reader)
+    self.assertEqual(
+        {
+            attrs["state"]: val
+            for val, _, attrs in collected["tunix.worker.vllm.requests"]
+        },
+        {"running": 8, "waiting": 7},
+    )
+    self.assertEqual(
+        collected["tunix.worker.kv_cache_usage_ratio"],
+        [(0.84, None, {"worker_id": "rollout-vllm"})],
+    )
+    self.assertEqual(
+        collected["tunix.worker.decode_tokens.total"],
+        [(1750, None, {"worker_id": "rollout-vllm"})],
+    )
+    self.assertEqual(
+        collected["tunix.worker.vllm.preemptions.total"],
+        [(3, None, {"worker_id": "rollout-vllm"})],
+    )
+
+    # Restarting StatLoggerManager unregisters and resets Prometheus counters to
+    # 0, while VllmPrometheusStatsReader keeps both counters monotonic.
+    restarted = vllm_loggers.StatLoggerManager(
+        vllm_config=vllm_cfg,  # type: ignore[arg-type]
+        engine_idxs=[0, 1],
+        enable_default_loggers=False,
+    )
+    restarted.log_engine_initialized()
+    iter_post = vllm_stats.IterationStats()
+    iter_post.num_generation_tokens = 40
+    iter_post.num_preempted_reqs = 1
+    restarted.record(
+        scheduler_stats=vllm_stats.SchedulerStats(
+            num_running_reqs=1,
+            num_waiting_reqs=0,
+            num_skipped_waiting_reqs=0,
+            kv_cache_usage=0.12,
+        ),
+        iteration_stats=iter_post,
+        engine_idx=0,
+    )
+    self.assertEqual(
+        reader(),
+        otel_metrics.VllmStatsSnapshot(
+            requests_running=1,
+            requests_waiting=0,
+            kv_cache_usage_ratio=0.12,
+            decode_tokens_total=1790,
+            preemptions_total=4,
+        ),
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

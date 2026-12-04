@@ -661,6 +661,11 @@ def _vllm_passthrough_kwargs(
     # in `_FORBIDDEN_ROLLOUT_KWARGS`.
     kwargs["kv_cache_metrics"] = True
     kwargs["disable_log_stats"] = False
+  if bool(hp.config_mapping("otel_config")["enable"]):
+    # Enable vLLM V1 Prometheus stats when OTel export is active so
+    # `RolloutWorkerOtelMetrics` can export live queue, KV cache, and decode
+    # token metrics; explicit `vllm_config.engine_kwargs` can still opt out.
+    kwargs["disable_log_stats"] = False
   kwargs.update(_vllm_engine_kwargs(hp))
   return kwargs
 

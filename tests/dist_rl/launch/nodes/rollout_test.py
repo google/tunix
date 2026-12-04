@@ -1066,6 +1066,30 @@ class EngineKwargsTest(absltest.TestCase):
     self.assertIs(overridden["kv_cache_metrics"], False)
     self.assertIs(overridden["disable_log_stats"], True)
 
+  def test_otel_enable_sets_disable_log_stats_false_and_allows_override(self):
+    self.assertNotIn("disable_log_stats", _vllm_engine_kwargs())
+    self.assertNotIn(
+        "disable_log_stats",
+        _inprocess_vllm_rollout_config().rollout_vllm_kwargs,
+    )
+    for rollout_engine, kwargs in (
+        ("vllm", _vllm_engine_kwargs("otel_config.enable=true")),
+        (
+            "inprocess_vllm",
+            _inprocess_vllm_rollout_config(
+                "otel_config.enable=true"
+            ).rollout_vllm_kwargs,
+        ),
+    ):
+      with self.subTest(rollout_engine=rollout_engine):
+        self.assertIs(kwargs["disable_log_stats"], False)
+
+    overridden = _inprocess_vllm_rollout_config(
+        "otel_config.enable=true",
+        "vllm_config.engine_kwargs.disable_log_stats=true",
+    ).rollout_vllm_kwargs
+    self.assertIs(overridden["disable_log_stats"], True)
+
   def test_engine_kwargs_reach_the_inprocess_vllm_engine(self):
     # `InprocessVllmSampler` forwards `rollout_vllm_kwargs` to vLLM's
     # `EngineArgs`, merging `additional_config` with the MaxText one.
