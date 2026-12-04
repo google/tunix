@@ -761,3 +761,14 @@ class RunStats:
             for namespace, summary in self.schema_stats.items()
         },
     )
+
+  def to_json_records(self) -> list[dict[str, schema_diagnostics.JsonScalar]]:
+    """Returns the rows of `df` as JSON-serializable records, nulls as None.
+
+    `to_dict` yields native Python values (unlike `to_json`, which rounds floats
+    to 10 significant digits); only the nulls need mapping to None.
+    """
+    return [
+        {k: None if pd.isna(v) else v for k, v in row.items()}
+        for row in self.df.to_dict(orient="records")
+    ]

@@ -6,7 +6,7 @@
 ## Scope
 
 - **Tunix entry point**: run as a program (`trajectory-explore`), `run_explorer.py` passes `TunixDiagnostics` (`diagnostics/tunix_diagnostics.py`), the statistics specific to Tunix RL rollouts, to the subcommands.
-- **Schema-agnostic CLI and library**: the subcommands (`commands/`), `run_explorer.launch_cli()` and the rest of `diagnostics/` (`stats.py`, `schema_diagnostics.py`, `formatting.py`) depend on no particular trajectory schema: statistics specific to one schema come from the schema diagnostics they are given (see *Schema Diagnostics* below). The library has no CLI dependencies. They are planned to move into a standalone trajectory library, leaving `trajectory-explore` in Tunix as a thin entry point.
+- **Schema-agnostic CLI and library**: the subcommands (`commands/`), `run_explorer.launch_cli()` and the rest of `diagnostics/` (`stats.py`, `schema_diagnostics.py`, `formatting.py`, `table.py`) depend on no particular trajectory schema: statistics specific to one schema come from the schema diagnostics they are given (see *Schema Diagnostics* below). The library has no CLI dependencies. They are planned to move into a standalone trajectory library, leaving `trajectory-explore` in Tunix as a thin entry point.
 
 ## Core Design Concepts
 
@@ -99,7 +99,7 @@ class AcmeEvalDiagnostics(
 
 ## How to Add a New Subcommand
 
-Adding a new subcommand requires **4 steps**. `commands/summary.py` and `commands/show.py` are complete examples; shared formatting helpers (missing-value marker, float format spec, optional values, counts) live in `diagnostics/formatting.py`, and `StepCounts`/`TokenCounts` render themselves via `str()`.
+Adding a new subcommand requires **4 steps**. `commands/summary.py` and `commands/show.py` are complete examples; shared formatting helpers (missing-value marker, float format spec, optional values, counts) live in `diagnostics/formatting.py`, the per-trajectory table of `summary` in `diagnostics/table.py`, and `StepCounts`/`TokenCounts` render themselves via `str()`.
 
 ### Step 1: Implement `BaseCommand` in `commands/<name>.py`
 Create a frozen dataclass inheriting from `base.BaseCommand`. Any fields declared on the dataclass automatically become subcommand-specific CLI flags via `simple_parsing`.

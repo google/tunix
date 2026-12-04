@@ -763,6 +763,23 @@ class JsonDictTest(absltest.TestCase):
         },
     )
 
+  def test_run_records_keep_full_precision_and_nulls_as_none(self) -> None:
+    run = stats_lib.RunStats.from_trajectories([
+        _tunix_trajectory(total_reward=1 / 3),
+        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY,
+    ])
+
+    records = run.to_json_records()
+
+    self.assertEqual(
+        [r["trajectory_id"] for r in records], ["traj_test", "t_rollout"]
+    )
+    self.assertEqual(list(records[0]), list(stats_lib.COLUMN_DTYPES))
+    # `to_json` would round 1/3 to 10 digits; a null is None, not NaN.
+    self.assertEqual(records[0]["total_reward"], 1 / 3)
+    self.assertIsNone(records[1]["total_reward"])
+    self.assertEqual(json.loads(json.dumps(records)), records)
+
 
 class SchemaDiagnosticsTest(parameterized.TestCase):
   """Tests for the schema diagnostics passed as `diagnostics=`."""
