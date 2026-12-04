@@ -20,13 +20,14 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Callable, Iterable, Iterator
+import concurrent.futures
 import dataclasses
 import hashlib
 import logging
 import os
 import re
 import threading
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
 from tunix.experimental.examples.deepswe_dist import openhands_template
@@ -34,6 +35,7 @@ from tunix.experimental.examples.deepswe_dist import openhands_template
 RUNTIME_CONTAINER_NAME = "agent-runtime"
 EVAL_CONTAINER_NAME = "eval"
 _LEGACY_ACQUIRE_RETRIES = 5
+_PREWARM_MAX_WORKERS = 32
 
 
 def set_runtime_container(target: Any, container_name: str) -> None:
@@ -118,7 +120,12 @@ class FleetConfigLike(Protocol):
 
 @runtime_checkable
 class SandboxFleetLike(Protocol):
-  """Typed protocol for `agent_sandbox_rl.fleet.SandboxFleet` at commit 9afee7039342."""
+  """Typed protocol for `agent_sandbox_rl.fleet.SandboxFleet`.
+
+  `warm_image`, `set_pool_replicas`, and `unwarm_image` guard internal `_warmed`
+  state under `SandboxFleet._lock` and are thread-safe across distinct images
+  (matching `SandboxFleet.warm_images` / `unwarm_images`).
+  """
 
   config: FleetConfigLike
   run_id: str
@@ -702,19 +709,36 @@ def teardown_global_fleet() -> None:
       _GLOBAL_FLEET = None
 
 
+@dataclasses.dataclass
+class _LookaheadBatch:
+  items: collections.deque[tuple[object, dict[str, int], int]] = (
+      dataclasses.field(default_factory=collections.deque)
+  )
+  counts: dict[str, int] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True)
+class _PoolOp:
+  kind: Literal["warm", "scale", "unwarm"]
+  image: str
+  replicas: int = 0
+  prev_replicas: int = 0
+
+
 class PrewarmDatasetIterator:
   """Lookahead dataset iterator: pre-warms Agent Sandboxes on Kubernetes.
 
-  Maintains two queues:
-    - current_batch: samples for the current batch being processed.
-    - next_batch: samples for the next batch being pre-warmed.
-  A dictionary maintains the sample counts of active batches (including up to
-  `max_staleness + 1` in-flight previous batches).
-  After the dictionary is updated, we interact with the fleet:
-    * New image: fleet.warm_image(img, replicas_override=replicas, wait=wait)
-    * Changed count: fleet.set_pool_replicas(img, replicas)
-    * Deleted image key (count 0): fleet.unwarm_image(img)
+  Maintains:
+    - current_batch: samples for the batch currently being dispatched (Batch 0).
+    - _lookahead: upcoming batches (`initial_lookahead_steps` warmed upfront at
+      startup, defaulting to `lookahead_steps`, then topped up to
+      `lookahead_steps` on each batch transition).
+    - _previous_batches: up to `retained_previous_batches` in-flight previous
+      batches whose warm pools stay alive while workers claim sandboxes.
   Cleans up all warm pools upon iteration completion or close().
+  If a fleet operation fails during `__next__()`, the iterator is marked closed
+  and unusable for further iteration (call `close()` to clean up remaining
+  active pools).
   """
 
   def __init__(
@@ -724,13 +748,27 @@ class PrewarmDatasetIterator:
       num_generations: int = 8,
       batch_size: int = 8,
       lookahead_steps: int = 1,
+      initial_lookahead_steps: int | None = None,
       max_warmpool_replicas: int | None = None,
-      max_staleness: int = 0,
+      retained_previous_batches: int = 1,
       unwarm_on_exhaustion: bool = False,
       scaffold: str = "r2egym",
       image_rewrite: Callable[[str], str] | None = None,
   ):
-    del lookahead_steps
+    if lookahead_steps <= 0:
+      raise ValueError(
+          f"lookahead_steps must be positive, got {lookahead_steps}."
+      )
+    if initial_lookahead_steps is not None and initial_lookahead_steps <= 0:
+      raise ValueError(
+          "initial_lookahead_steps must be positive when set, got"
+          f" {initial_lookahead_steps}."
+      )
+    if retained_previous_batches <= 0:
+      raise ValueError(
+          "retained_previous_batches must be positive, got"
+          f" {retained_previous_batches}."
+      )
     self.scaffold = scaffold
     self.dataset_iter: Iterator[object] = iter(dataset)
     self.fleet: SandboxFleetLike = (
@@ -739,8 +777,18 @@ class PrewarmDatasetIterator:
     self.num_generations = num_generations
     self.batch_size = max(1, batch_size)
     self.max_warmpool_replicas = max_warmpool_replicas
-    self.max_staleness = max(0, max_staleness)
+    self.retained_previous_batches = retained_previous_batches
+    self.lookahead_batches = lookahead_steps
+    self.initial_lookahead_batches = max(
+        self.lookahead_batches,
+        self.lookahead_batches
+        if initial_lookahead_steps is None
+        else initial_lookahead_steps,
+    )
     self.unwarm_on_exhaustion = unwarm_on_exhaustion
+    self._lifecycle_lock = threading.RLock()
+    self._lock = threading.Lock()
+    self._closed = False
     self.image_rewrite = get_image_rewrite_fn(
         image_rewrite or _GLOBAL_IMAGE_REWRITE_FN
     )
@@ -748,13 +796,10 @@ class PrewarmDatasetIterator:
     self.current_batch: collections.deque[
         tuple[object, dict[str, int], int]
     ] = collections.deque()
-    self.next_batch: collections.deque[
-        tuple[object, dict[str, int], int]
-    ] = collections.deque()
+    self._lookahead: collections.deque[_LookaheadBatch] = collections.deque()
     self._current_batch_counts: dict[str, int] = {}
-    self._next_batch_counts: dict[str, int] = {}
     self._previous_batches: collections.deque[dict[str, int]] = (
-        collections.deque(maxlen=max(1, self.max_staleness + 1))
+        collections.deque(maxlen=self.retained_previous_batches)
     )
     self._previous_batch_counts: dict[str, int] = {}
     self._image_counts: dict[str, int] = {}
@@ -762,21 +807,29 @@ class PrewarmDatasetIterator:
     self.unwarm_calls: list[str] = []
     self._exhausted = False
 
-    # 1. Fill current_batch queue up to batch_size
+    # 1. Fill current_batch queue up to batch_size (Batch 0).
     self._fill_batch(self.current_batch, self._current_batch_counts)
 
-    # 2. Fill next_batch queue up to batch_size
-    self._fill_batch(self.next_batch, self._next_batch_counts)
+    # 2. Fill startup lookahead window (Batches 1..initial_lookahead_batches).
+    self._refill_lookahead(self.initial_lookahead_batches)
 
-    # 3. Dict maintains the samples of active batches
+    # 3. Dict maintains the samples of active batches.
     self._update_image_counts()
 
-    # 4. After the dict updated, we interact the fleet
+    # 4. Create all startup warm pools concurrently (wait=False). Clean up any
+    # already-warmed pools if startup fails before __init__ returns.
     if self._image_counts:
       logging.info(
-          "[PrewarmDatasetIterator] Priming initial sandboxes on K8s..."
+          "[PrewarmDatasetIterator] Priming initial sandboxes on K8s"
+          " (pools=%d, initial_lookahead_batches=%d)...",
+          len(self._image_counts),
+          self.initial_lookahead_batches,
       )
-      self._interact_fleet(wait=False)
+      try:
+        self._interact_fleet()
+      except BaseException:
+        self.close()
+        raise
 
   def _extract_item_image_counts(self, item: object) -> dict[str, int]:
     """Extracts a dict mapping docker_image -> count for a dataset item."""
@@ -854,112 +907,158 @@ class PrewarmDatasetIterator:
       )
     return current_samples
 
+  def _refill_lookahead(self, target_batches: int) -> None:
+    """Fills `_lookahead` up to `target_batches` upcoming batches."""
+    while len(self._lookahead) < target_batches and not self._exhausted:
+      batch = _LookaheadBatch()
+      if self._fill_batch(batch.items, batch.counts) <= 0:
+        break
+      self._lookahead.append(batch)
+
   def _update_image_counts(self) -> None:
     """Updates dict to maintain samples of active batches."""
-    self._image_counts.clear()
-    for img, count in self._previous_batch_counts.items():
-      self._image_counts[img] = self._image_counts.get(img, 0) + count
-    for img, count in self._current_batch_counts.items():
-      self._image_counts[img] = self._image_counts.get(img, 0) + count
-    for img, count in self._next_batch_counts.items():
-      self._image_counts[img] = self._image_counts.get(img, 0) + count
+    totals: collections.Counter[str] = collections.Counter()
+    totals.update(self._previous_batch_counts)
+    totals.update(self._current_batch_counts)
+    for batch in self._lookahead:
+      totals.update(batch.counts)
+    self._image_counts = dict(totals)
 
-  def _interact_fleet(self, wait: bool = False) -> None:
-    """Interacts with the fleet to reconcile warm pools with self._image_counts."""
+  def _reconcile_pool(self, op: _PoolOp) -> None:
+    """Applies a single warm, scale, or unwarm operation on K8s."""
+    if op.kind == "unwarm":
+      self.fleet.unwarm_image(op.image)
+      with self._lock:
+        self._active_replicas.pop(op.image, None)
+        self.unwarm_calls.append(op.image)
+      logging.info(
+          "[PrewarmDatasetIterator] Unwarmed retired pool on K8s: %s", op.image
+      )
+    elif op.kind == "warm":
+      self.fleet.warm_image(
+          op.image, replicas_override=op.replicas, wait=False
+      )
+      with self._lock:
+        self._active_replicas[op.image] = op.replicas
+      logging.info(
+          "[PrewarmDatasetIterator] Warmed new pool on K8s: %s (replicas=%d)",
+          op.image,
+          op.replicas,
+      )
+    else:
+      self.fleet.set_pool_replicas(op.image, op.replicas)
+      with self._lock:
+        self._active_replicas[op.image] = op.replicas
+      logging.info(
+          "[PrewarmDatasetIterator] Scaled pool on K8s: %s (replicas %d -> %d)",
+          op.image,
+          op.prev_replicas,
+          op.replicas,
+      )
+
+  def _run_pool_ops(self, ops: list[_PoolOp]) -> None:
+    """Executes pool operations concurrently, logging every failure."""
+    if not ops:
+      return
+    workers = min(len(ops), _PREWARM_MAX_WORKERS)
+    errors: list[BaseException] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+      future_to_op = {
+          pool.submit(self._reconcile_pool, op): op for op in ops
+      }
+      for fut, op in future_to_op.items():
+        try:
+          fut.result()
+        except BaseException as exc:  # pylint: disable=broad-exception-caught
+          logging.error(
+              "[PrewarmDatasetIterator] Fleet op %s failed for %s: %s",
+              op.kind,
+              op.image,
+              exc,
+          )
+          errors.append(exc)
+    if errors:
+      raise errors[0]
+
+  def _interact_fleet(self) -> None:
+    """Reconciles active warm pools concurrently across distinct images."""
     desired: dict[str, int] = {}
     for img, count in self._image_counts.items():
-      if count > 0:
-        reps = count * self.num_generations
-        if self.max_warmpool_replicas is not None:
-          reps = min(reps, self.max_warmpool_replicas)
-        desired[img] = reps
+      reps = count * self.num_generations
+      if self.max_warmpool_replicas is not None:
+        reps = min(reps, self.max_warmpool_replicas)
+      desired[img] = reps
 
-    # 1. Warm new keys or scale existing keys (fail loud on errors).
-    for img, target_reps in desired.items():
-      if img not in self._active_replicas:
-        self.fleet.warm_image(img, replicas_override=target_reps, wait=wait)
-        self._active_replicas[img] = target_reps
-        logging.info(
-            "[PrewarmDatasetIterator] Warmed new pool on K8s: %s"
-            " (replicas=%d, wait=%s)",
-            img,
-            target_reps,
-            wait,
+    with self._lock:
+      active = dict(self._active_replicas)
+    ops: list[_PoolOp] = []
+    for img, reps in desired.items():
+      if img not in active:
+        ops.append(_PoolOp("warm", img, replicas=reps))
+      elif active[img] != reps:
+        ops.append(
+            _PoolOp("scale", img, replicas=reps, prev_replicas=active[img])
         )
-      elif self._active_replicas[img] != target_reps:
-        self.fleet.set_pool_replicas(img, target_reps)
-        logging.info(
-            "[PrewarmDatasetIterator] Scaled pool on K8s: %s (replicas %d ->"
-            " %d)",
-            img,
-            self._active_replicas[img],
-            target_reps,
-        )
-        self._active_replicas[img] = target_reps
-
-    # 2. Delete / unwarm keys no longer in desired (fail loud on errors).
-    to_delete = [img for img in self._active_replicas if img not in desired]
-    for img in to_delete:
-      self.fleet.unwarm_image(img)
-      self.unwarm_calls.append(img)
-      logging.info(
-          "[PrewarmDatasetIterator] Unwarmed retired pool on K8s: %s", img
-      )
-      del self._active_replicas[img]
+    for img in active:
+      if img not in desired:
+        ops.append(_PoolOp("unwarm", img))
+    self._run_pool_ops(ops)
 
   def __iter__(self) -> PrewarmDatasetIterator:
     return self
 
   def __next__(self) -> object:
-    if not self.current_batch:
-      if not self.next_batch:
-        if self.unwarm_on_exhaustion:
-          self.close()
+    with self._lifecycle_lock:
+      if self._closed:
         raise StopIteration
+      if not self.current_batch:
+        if not self._lookahead:
+          if self.unwarm_on_exhaustion:
+            self.close()
+          raise StopIteration
 
-      # The previous current_batch is now in-flight/running on the cluster.
-      # Retain up to (max_staleness + 1) previous batches so their warm pools
-      # stay alive while workers connect and claim sandboxes.
-      if self._current_batch_counts:
-        self._previous_batches.append(self._current_batch_counts)
-      self._previous_batch_counts = {}
-      for prev_counts in self._previous_batches:
-        for img, count in prev_counts.items():
-          self._previous_batch_counts[img] = (
-              self._previous_batch_counts.get(img, 0) + count
-          )
+        # The previous current_batch is now in-flight/running on the cluster.
+        # Retain up to `retained_previous_batches` so their warm pools stay
+        # alive while workers connect and claim sandboxes.
+        if self._current_batch_counts:
+          self._previous_batches.append(self._current_batch_counts)
+        prev_totals: collections.Counter[str] = collections.Counter()
+        for prev_counts in self._previous_batches:
+          prev_totals.update(prev_counts)
+        self._previous_batch_counts = dict(prev_totals)
 
-      # Shift next_batch to current_batch
-      self.current_batch = self.next_batch
-      self._current_batch_counts = self._next_batch_counts
+        # Shift head of _lookahead to current_batch and refill lookahead window.
+        next_ready = self._lookahead.popleft()
+        self.current_batch = next_ready.items
+        self._current_batch_counts = next_ready.counts
+        self._refill_lookahead(self.lookahead_batches)
 
-      # Refill new next_batch from dataset
-      self.next_batch = collections.deque()
-      self._next_batch_counts = {}
-      self._fill_batch(self.next_batch, self._next_batch_counts)
+        # Reconcile active warm pools; mark closed on error so the iterator
+        # cannot be half-advanced by subsequent reads.
+        self._update_image_counts()
+        try:
+          self._interact_fleet()
+        except BaseException:
+          self._closed = True
+          raise
 
-      # Dict maintains the samples of active batches
-      self._update_image_counts()
-
-      # After the dict updated, we interact the fleet
-      self._interact_fleet(wait=False)
-
-    item, _, _ = self.current_batch.popleft()
-    return item
+      item, _, _ = self.current_batch.popleft()
+      return item
 
   def close(self) -> None:
     """Explicitly tears down active warm pools managed by this iterator."""
-    for img in list(self._active_replicas):
-      self.fleet.unwarm_image(img)
-      self.unwarm_calls.append(img)
-      logging.info(
-          "[PrewarmDatasetIterator] Cleaned up warm pool on K8s: %s", img
-      )
-    self._active_replicas.clear()
-    self._image_counts.clear()
-    self._previous_batches.clear()
-    self._previous_batch_counts.clear()
-    self._current_batch_counts.clear()
-    self._next_batch_counts.clear()
-    self.current_batch.clear()
-    self.next_batch.clear()
+    with self._lifecycle_lock:
+      self._closed = True
+      with self._lock:
+        to_unwarm = [_PoolOp("unwarm", img) for img in self._active_replicas]
+      try:
+        self._run_pool_ops(to_unwarm)
+      finally:
+        with self._lock:
+          self._active_replicas.clear()
+        self._image_counts.clear()
+        self._previous_batches.clear()
+        self._previous_batch_counts.clear()
+        self._current_batch_counts.clear()
+        self.current_batch.clear()
+        self._lookahead.clear()

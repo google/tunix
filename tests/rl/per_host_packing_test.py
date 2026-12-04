@@ -14,17 +14,20 @@
 
 """Per-host sequence packing (`utils.pack_sequences_per_host`).
 
-Under the per-host learner (TUNIX_PER_HOST_LEARNER=1) every process packs its
-own rollouts; the processes agree on the packed shape with one allgather. These
-tests check the packed layout, that the GRPO loss, its gradient and the
-per-token log-probs equal the unpacked ones (for one packed step and for
-accumulated capped chunks), that segments do not attend to each other, that
-processes agree on the plan and abort together, and (2-process CPU job) that the
+Under the per-host learner (host-local rollout, see
+`ClusterConfig.host_local_rollout`) every process packs its own rollouts; the
+processes agree on the packed shape with one allgather. These tests check the
+packed layout, that the GRPO loss, its gradient and the per-token log-probs
+equal the unpacked ones (for one packed step and for accumulated capped
+chunks), that segments do not attend to each other, that processes agree on
+the plan and abort together, that the learner shards the packed chunks with
+`leading_dim_factor=jax.process_count()`, and (2-process CPU job) that the
 per-host learner trains the same with and without packing.
 """
 
 # pylint: disable=protected-access
 
+import contextlib
 import json
 import os
 import socket
@@ -514,73 +517,90 @@ class _DummyModel(nnx.Module):
   pass
 
 
-class PerHostRowChecksTest(absltest.TestCase):
-  """`RLLearner`'s per-host row checks with packing on (mock engine)."""
+def _mock_learner(**training_config):
+  """An `RLLearner` on a mock engine with host-local rollout and fsdp=8."""
+  # Imported here, as in `_run_child`: this file is also the 2-process job's
+  # child program, which starts jax.distributed before loading them.
+  # pylint: disable=g-import-not-at-top
+  import optax
+  from tunix.rl import algorithm_config
+  from tunix.rl import rl_cluster as rl_engine_lib
+  from tunix.rl import rl_learner
+  # pylint: enable=g-import-not-at-top
+
+  class Learner(rl_learner.RLLearner):
+
+    def _generate_and_compute_advantage(self, training_input, mode=None):
+      raise NotImplementedError()
+
+    def _compute_trajectory_ids(self, example, steps):
+      return [""] * len(example["prompts"])
+
+    def _num_iterations(self):
+      return 1
+
+    def _num_generations(self):
+      return 1
+
+  mesh = mock.MagicMock()
+  mesh.shape = {"fsdp": 8}
+  engine = mock.MagicMock()
+  engine.actor_trainer.model = _DummyModel()
+  engine.rollout.model.return_value = _DummyModel()
+  engine.cluster_config.training_config = rl_engine_lib.RLTrainingConfig(
+      actor_optimizer=optax.sgd(1e-3),
+      eval_every_n_steps=1,
+      max_steps=1,
+      **training_config,
+  )
+  engine.cluster_config.role_to_mesh = {
+      rl_engine_lib.Role.ACTOR: mesh,
+      rl_engine_lib.Role.ROLLOUT: mesh,
+  }
+  engine.cluster_config.rollout_config = mock.MagicMock(
+      max_prompt_length=8, max_tokens_to_generate=8
+  )
+  engine.is_colocated.return_value = True
+  engine.is_host_local_rollout = True
+  engine.actor_trainer.train_steps = 0
+  engine.actor_trainer.iter_steps = 0
+  return Learner(
+      rl_engine=engine,
+      algo_config=algorithm_config.AlgorithmConfig(),
+      reward_fns=lambda prompts, completions, **kw: [1.0] * len(prompts),
+  )
+
+
+@contextlib.contextmanager
+def _two_processes():
+  """Fakes 2 JAX processes, each in the same data fetch state as this one."""
+  from tunix.rl import rl_learner  # pylint: disable=g-import-not-at-top
+
+  with mock.patch.object(
+      rl_learner.jax, "process_count", return_value=2
+  ), mock.patch.object(
+      rl_learner,
+      "_allgather_fetch_status",
+      side_effect=lambda status: np.full((2,), status, np.int32),
+  ):
+    yield
+
+
+class PerHostLearnerPackingTest(parameterized.TestCase):
+  """`RLLearner` with host-local rollout and sequence packing (mock engine)."""
 
   def test_packing_skips_the_train_batch_row_checks(self):
-    # Imported here, as in `_run_child`: this file is also the 2-process job's
-    # child program, which starts jax.distributed before loading them.
-    # pylint: disable=g-import-not-at-top
-    import optax
-    from tunix.rl import algorithm_config
-    from tunix.rl import rl_cluster as rl_engine_lib
-    from tunix.rl import rl_learner
-    # pylint: enable=g-import-not-at-top
-
-    class Learner(rl_learner.RLLearner):
-
-      def _generate_and_compute_advantage(self, training_input, mode=None):
-        raise NotImplementedError()
-
-      def _compute_trajectory_ids(self, example, steps):
-        return [""] * len(example["prompts"])
-
-      def _num_iterations(self):
-        return 1
-
-      def _num_generations(self):
-        return 1
-
-    def learner(**training_config):
-      mesh = mock.MagicMock()
-      mesh.shape = {"fsdp": 8}
-      engine = mock.MagicMock()
-      engine.actor_trainer.model = _DummyModel()
-      engine.rollout.model.return_value = _DummyModel()
-      engine.cluster_config.training_config = rl_engine_lib.RLTrainingConfig(
-          actor_optimizer=optax.sgd(1e-3),
-          eval_every_n_steps=1,
-          max_steps=1,
-          **training_config,
-      )
-      engine.cluster_config.role_to_mesh = {
-          rl_engine_lib.Role.ACTOR: mesh,
-          rl_engine_lib.Role.ROLLOUT: mesh,
-      }
-      engine.cluster_config.rollout_config = mock.MagicMock(
-          max_prompt_length=8, max_tokens_to_generate=8
-      )
-      engine.is_colocated.return_value = True
-      engine.actor_trainer.train_steps = 0
-      engine.actor_trainer.iter_steps = 0
-      return Learner(
-          rl_engine=engine,
-          algo_config=algorithm_config.AlgorithmConfig(),
-          reward_fns=lambda prompts, completions, **kw: [1.0] * len(prompts),
-      )
-
-    # 2 processes, fsdp=8: 2 prompts per process are 4 global rows, which
-    # `shard_input` would replicate, so unpacked training is refused. Packed
-    # chunks hold a multiple of `per_host_pack_unit` rows instead.
+    # 2 processes, fsdp=8: 2 prompts per process are 2 process-local rows,
+    # which the train step's `shard_input` (leading_dim_factor=1) would
+    # replicate, so unpacked training is refused. Packed chunks hold a
+    # multiple of `per_host_pack_unit` rows per process instead, and the
+    # learner shards them with leading_dim_factor=2.
     batches = [{"prompts": [""] * 4}]
-    env = {"TUNIX_PER_HOST_LEARNER": "1", "TUNIX_PER_HOST_SAFE_LOGPS": "1"}
-    with mock.patch.dict(os.environ, env), mock.patch.object(
-        rl_learner.jax, "process_count", return_value=2
-    ):
+    with _two_processes():
       with self.assertRaisesRegex(ValueError, "train micro-batch has 2 rows"):
-        learner().train(batches)
+        _mock_learner().train(batches)
 
-      packed = learner(max_seq_tokens_per_device=64)
+      packed = _mock_learner(max_seq_tokens_per_device=64)
       packed.rl_engine.actor_trainer.train_steps = 1  # One global step.
       with mock.patch.object(packed, "_run_global_step") as run_global_step:
         packed.train(batches)
@@ -589,6 +609,72 @@ class PerHostRowChecksTest(absltest.TestCase):
       # Eval batches are not packed: they keep their check.
       with self.assertRaisesRegex(ValueError, "eval batch has 1 rows"):
         packed._shard_eval_batch_for_process({"prompts": ["e", "f"]})
+
+  @parameterized.named_parameters(("per_host", True), ("stock", False))
+  def test_packs_per_host_and_shards_the_chunks(self, per_host):
+    # pylint: disable=g-import-not-at-top
+    from tunix.rl import rl_cluster as rl_engine_lib
+    from tunix.rl import rl_learner
+    # pylint: enable=g-import-not-at-top
+
+    learner = _mock_learner(max_seq_tokens_per_device=64)
+    learner._per_host_learner = per_host
+    learner._per_host_pack_knobs = (4, 2)  # Set by `train`.
+    engine = learner.rl_engine
+    mesh = engine.cluster_config.role_to_mesh[rl_engine_lib.Role.ACTOR]
+    chunks = [_batch([(2, 2)]), _batch([(3, 3)])]
+    in_mesh = []
+
+    def submit(fn, **kwargs):
+      del fn  # The unpacked mini-batch; the packers are mocks.
+      kwargs["data_queue"].put([_batch([(2, 2)] * 2)])
+      kwargs["data_queue"].put(None)
+      return mock.MagicMock()
+
+    def shard_input(chunk, data_sharding_axis, *, leading_dim_factor):
+      in_mesh.append(mesh.__enter__.call_count - mesh.__exit__.call_count)
+      return ("sharded", chunk, data_sharding_axis, leading_dim_factor)
+
+    with _two_processes(), mock.patch.object(
+        learner.executor, "submit", side_effect=submit
+    ), mock.patch.object(
+        rl_learner.rl_utils,
+        "pack_sequences_per_host",
+        return_value=iter([[chunk] for chunk in chunks]),
+    ) as pack_per_host, mock.patch.object(
+        rl_learner.rl_utils, "pack_sequences", return_value=iter([])
+    ) as pack, mock.patch.object(
+        rl_learner.sharding_utils, "shard_input", side_effect=shard_input
+    ):
+      learner._run_all_micro_batch_steps(
+          initial_steps=0,
+          mini_batch_size=2,
+          service_target_batch_size=2,
+          iterator_steps_per_mini_batch=1,
+          train_iterator=iter([]),
+          eval_ds=None,
+          skip_jit=False,
+      )
+    trained = [call.args[0] for call in engine.update_actor.call_args_list]
+    if not per_host:
+      # Without host-local rollout the stock packer runs.
+      pack_per_host.assert_not_called()
+      pack.assert_called_once()
+      self.assertEmpty(trained)
+      return
+    pack.assert_not_called()
+    kwargs = pack_per_host.call_args.kwargs
+    self.assertEqual(kwargs["max_rows_per_shard"], 4)
+    self.assertEqual(kwargs["row_multiple"], 2)
+    self.assertEqual(kwargs["data_axis_size"], 8)
+    self.assertEqual(kwargs["leading_dim_factor"], 2)
+    self.assertEqual(kwargs["sequences_per_update"], 2)
+    # Every packed chunk reaches the trainer sharded, in the actor mesh, with
+    # the factor the packer sized it for.
+    self.assertEqual(
+        trained, [[("sharded", chunk, ("fsdp",), 2)] for chunk in chunks]
+    )
+    self.assertEqual(in_mesh, [1, 1])
 
 
 # -----------------------------------------------------------------------------
@@ -705,6 +791,10 @@ def _run_child():
       rollout_config=base_rollout.RolloutConfig(
           max_tokens_to_generate=10, max_prompt_length=8, kv_cache_size=64
       ),
+      # The per-host learner. CPU devices have no ICI topology to order by.
+      host_local_rollout=rl_engine_lib.HostLocalRolloutConfig(
+          device_order="preserve"
+      ),
   )
   rl_engine = rl_engine_lib.RLEngine(
       actor=_TinyCausalLM(vocab=vocab.GetPieceSize(), rngs=nnx.Rngs(0)),
@@ -767,8 +857,6 @@ def _run_job(out_dir: str, budget: int, max_rows_per_shard: int = 0):
   env.update(
       JAX_PLATFORMS="cpu",
       XLA_FLAGS="--xla_force_host_platform_device_count=2",
-      TUNIX_PER_HOST_LEARNER="1",
-      TUNIX_PER_HOST_SAFE_LOGPS="1",
       TUNIX_PER_HOST_PACK_MAX_ROWS_PER_SHARD=str(max_rows_per_shard),
       PYTHONPATH=os.pathsep.join(
           [os.path.abspath(repo_root), env.get("PYTHONPATH", "")]
@@ -837,7 +925,7 @@ def _run_job(out_dir: str, budget: int, max_rows_per_shard: int = 0):
 class PerHostPackedJobTest(absltest.TestCase):
 
   def test_packed_training_matches_unpacked(self):
-    runs = {}
+    runs, caps = {}, {}
     for name, budget, cap in (
         ("unpacked", 0, 0),
         ("packed", 18, 0),  # 8 prompt + 10 completion tokens per row
@@ -845,6 +933,7 @@ class PerHostPackedJobTest(absltest.TestCase):
     ):
       with tempfile.TemporaryDirectory() as out_dir:
         runs[name] = _run_job(out_dir, budget, cap)
+      caps[name] = cap
     ref_results, ref_params, _ = runs["unpacked"]
     for name in ("packed", "packed_capped"):
       results, params, logs = runs[name]
@@ -854,6 +943,11 @@ class PerHostPackedJobTest(absltest.TestCase):
           any("[TUNIX-PH-PACK]" in log for log in logs), f"{name}: no receipt"
       )
       self.assertTrue(any("Per-host packing:" in log for log in logs[:1]))
+      # Every process packs with the configured cap.
+      self.assertTrue(
+          all(f"max_rows_per_shard: {caps[name]}," in log for log in logs),
+          f"{name}: no max_rows_per_shard={caps[name]}",
+      )
       np.testing.assert_allclose(
           results[0]["trainer"]["loss"],
           ref_results[0]["trainer"]["loss"],

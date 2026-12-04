@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 import contextlib
 import dataclasses
 import importlib
+import importlib.metadata
 import pickle
 import signal
 import sys
@@ -40,6 +41,7 @@ from tunix.dist_rl.launch.nodes import orchestrator
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import orchestrator as cluster_orchestrator
+from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
@@ -209,13 +211,22 @@ class _FakeCluster(cluster_orchestrator.ClusterOrchestrator):
         trajectory_store_config=trajectory_store_config,
     )
     self.programs: list[rl_program.RLProgram] = []
+    self.brought_up_trainer_setup: rl_engine_interface.TrainerSetup | None = (
+        None
+    )
     self.run_kwargs: dict[str, object] = {}
     self._run_error = run_error
     self._on_run = on_run
 
-  def bring_up_workers(self, dummy_data: object = None) -> None:
+  def bring_up_workers(
+      self,
+      dummy_data: object = None,
+      *,
+      trainer_setup: rl_engine_interface.TrainerSetup | None = None,
+  ) -> None:
     del dummy_data  # Unused.
     self.calls.append("bring_up_workers")
+    self.brought_up_trainer_setup = trainer_setup
 
   def run(
       self,
@@ -430,11 +441,149 @@ class BuildersTest(absltest.TestCase):
     assert isinstance(options, metrics_logger_lib.MetricsLoggerOptions)
     self.assertEqual(options.log_dir, "/tmp/metrics")
     self.assertEqual(options.project_name, "proj")
-    wandb_kwargs = options.backend_kwargs["wandb"]
-    assert isinstance(wandb_kwargs, dict)  # Narrows the type for pytype.
-    logged = wandb_kwargs["config"]
+    self.assertEqual(options.backend_kwargs, {})
+    logged = options.run_config
+    assert isinstance(logged, dict)  # Narrows the type for pytype.
     self.assertEqual(logged["batch_size"], 8)
-    self.assertEqual(logged["rl_training_config"]["mini_batch_size"], 8)
+    rl_train = logged["rl_training_config"]
+    assert isinstance(rl_train, dict)
+    self.assertEqual(rl_train["mini_batch_size"], 8)
+
+  def test_metrics_logging_options_preserves_backend_kwargs_and_sets_run_config(
+      self,
+  ):
+    hp = _config(
+        "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
+        "batch_size=8",
+        "rl_training_config.metrics_logging_options.backend_kwargs.wandb.entity=wandb-team",
+        "rl_training_config.metrics_logging_options.backend_kwargs.my_plugin.entity=team",
+        "rl_training_config.metrics_logging_options.backend_kwargs.empty_plugin={}",
+        "rl_training_config.metrics_logging_options.backend_kwargs.tensorboard.flush_interval_s=10.0",
+    )
+    options = orchestrator.build_metrics_logging_options(hp)
+    assert isinstance(options, metrics_logger_lib.MetricsLoggerOptions)
+
+    self.assertEqual(options.backend_kwargs["wandb"], {"entity": "wandb-team"})
+    self.assertEqual(options.backend_kwargs["my_plugin"], {"entity": "team"})
+    self.assertEqual(options.backend_kwargs["empty_plugin"], {})
+    self.assertEqual(
+        options.backend_kwargs["tensorboard"], {"flush_interval_s": 10.0}
+    )
+    assert isinstance(options.run_config, dict)
+    self.assertEqual(options.run_config["batch_size"], 8)
+
+  def test_metrics_logging_options_preserves_none_disable_signals(self):
+    hp = _config(
+        "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
+        "batch_size=8",
+        "rl_training_config.metrics_logging_options.backend_kwargs.wandb=null",
+        "rl_training_config.metrics_logging_options.backend_kwargs.tensorboard=null",
+        "rl_training_config.metrics_logging_options.backend_kwargs.clu=null",
+        "rl_training_config.metrics_logging_options.backend_kwargs.disabled_plugin=null",
+        "rl_training_config.metrics_logging_options.backend_kwargs.my_plugin={}",
+    )
+    options = orchestrator.build_metrics_logging_options(hp)
+    assert isinstance(options, metrics_logger_lib.MetricsLoggerOptions)
+    self.assertIsNone(options.backend_kwargs["wandb"])
+    self.assertIsNone(options.backend_kwargs["tensorboard"])
+    self.assertIsNone(options.backend_kwargs["clu"])
+    self.assertIsNone(options.backend_kwargs["disabled_plugin"])
+    self.assertEqual(options.backend_kwargs["my_plugin"], {})
+    assert isinstance(options.run_config, dict)
+    self.assertEqual(options.run_config["batch_size"], 8)
+
+  def test_metrics_logging_options_create_backends_forwards_run_config(self):
+    hp_default = _config(
+        "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
+        "batch_size=8",
+    )
+    opts_default = orchestrator.build_metrics_logging_options(hp_default)
+    assert isinstance(opts_default, metrics_logger_lib.MetricsLoggerOptions)
+
+    hp_wandb_disabled = _config(
+        "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
+        "batch_size=8",
+        "rl_training_config.metrics_logging_options.backend_kwargs.wandb=null",
+        "rl_training_config.metrics_logging_options.backend_kwargs.my_plugin={}",
+    )
+    opts_wandb_disabled = orchestrator.build_metrics_logging_options(
+        hp_wandb_disabled
+    )
+    assert isinstance(
+        opts_wandb_disabled, metrics_logger_lib.MetricsLoggerOptions
+    )
+
+    plugin_backend = mock.Mock()
+    plugin_factory = mock.Mock(return_value=plugin_backend)
+    fake_ep = mock.Mock(spec=importlib.metadata.EntryPoint)
+    fake_ep.name = "my_plugin"
+    fake_ep.load.return_value = plugin_factory
+
+    with (
+        mock.patch.object(jax, "process_index", return_value=0),
+        mock.patch.object(
+            metrics_logger_lib.env_utils, "is_internal_env", return_value=False
+        ),
+        mock.patch.object(metrics_logger_lib, "TensorboardBackend"),
+        mock.patch.object(metrics_logger_lib, "WandbBackend") as mock_wandb,
+        mock.patch.object(
+            importlib.metadata, "entry_points", return_value=[fake_ep]
+        ) as mock_entry_points,
+    ):
+      opts_default.create_backends()
+      mock_wandb.assert_called_once_with(
+          project="tunix-dist-rl", name="", config=opts_default.run_config
+      )
+      mock_entry_points.assert_not_called()
+
+      mock_wandb.reset_mock()
+      backends = opts_wandb_disabled.create_backends()
+      mock_wandb.assert_not_called()
+      mock_entry_points.assert_called_once_with(
+          group=metrics_logger_lib.METRICS_BACKEND_ENTRY_POINT_GROUP
+      )
+      plugin_factory.assert_called_once_with(opts_wandb_disabled)
+      self.assertIn(plugin_backend, backends)
+
+  def test_metrics_logging_options_normalizes_null_backend_kwargs(self):
+    hp = _config(
+        "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
+        "rl_training_config.metrics_logging_options.backend_kwargs=null",
+    )
+    options = orchestrator.build_metrics_logging_options(hp)
+    assert isinstance(options, metrics_logger_lib.MetricsLoggerOptions)
+    self.assertEqual(options.backend_kwargs, {})
+    assert isinstance(options.run_config, dict)
+    self.assertIn("batch_size", options.run_config)
+
+  def test_metrics_logging_options_rejects_non_mapping_top_level_backend_kwargs(
+      self,
+  ):
+    hp = _config(
+        "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
+        "rl_training_config.metrics_logging_options.backend_kwargs=not-a-mapping",
+    )
+    with self.assertRaisesRegex(
+        TypeError,
+        r"metrics_logging_options\.backend_kwargs must be a mapping or null,"
+        r" got str\.",
+    ):
+      orchestrator.build_metrics_logging_options(hp)
+
+  def test_metrics_logging_options_rejects_non_mapping_backend_kwargs_entries(
+      self,
+  ):
+    for key in ("wandb", "tensorboard", "clu", "my_plugin"):
+      with self.subTest(key=key):
+        hp = _config(
+            "rl_training_config.metrics_logging_options.log_dir=/tmp/metrics",
+            f"rl_training_config.metrics_logging_options.backend_kwargs.{key}=not-a-mapping",
+        )
+        with self.assertRaisesRegex(
+            TypeError,
+            rf"backend_kwargs\['{key}'\] must be a mapping or null, got str\.",
+        ):
+          orchestrator.build_metrics_logging_options(hp)
 
   def test_base_weight_sync_timeouts_match_coordinator_defaults(self):
     # `episode_timeout=600` derives the default `PhaseTimeouts`, and the
@@ -806,10 +955,32 @@ class ClusterTest(absltest.TestCase):
         trajectory_store_config=None,
         weight_sync_timeouts=phase_timeouts,
         fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=True),
+        weight_sync_auto_h2d=True,
     )
     self.assertTrue(cluster.fault_tolerance_manager.config.enabled)
     # Workers register later, in `run_program`.
     self.assertEmpty(cluster.registry.infos())
+
+    deferred_hp = _config(
+        "weight_sync_config.mode=raiden",
+        "weight_sync_config.raiden.auto_h2d=false",
+    )
+    with mock.patch.object(
+        cluster_orchestrator,
+        "ClusterOrchestrator",
+        wraps=cluster_orchestrator.ClusterOrchestrator,
+    ) as deferred_cluster_cls:
+      deferred_cluster = orchestrator.create_cluster(
+          deferred_hp, weight_sync_timeouts=phase_timeouts
+      )
+    self.addCleanup(_close_keeping_workers, deferred_cluster)
+    deferred_cluster_cls.assert_called_once_with(
+        weight_sync_mode="raiden",
+        trajectory_store_config=None,
+        weight_sync_timeouts=phase_timeouts,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=True),
+        weight_sync_auto_h2d=False,
+    )
 
     disabled_cluster = self._cluster(
         _config(
@@ -970,6 +1141,44 @@ class ClusterTest(absltest.TestCase):
           rpc_timeout_s=1.0,
           config_sha256=sha,
       )
+
+  def test_wait_for_workers_waits_for_min_workers_when_given(self):
+    hp = _config(
+        "cluster_config.target=k8s",
+        "agentic_grpo_config.beta=0.0",
+        "cluster_config.rollout_replicas=3",
+        "cluster_config.init_timeout_s=0.5",
+    )
+    sha = resolve_config.config_fingerprint(hp)
+    with self.assertRaisesRegex(
+        TimeoutError,
+        r"did not register within cluster_config.init_timeout_s=0\.5s\."
+        r" Required: \{[^,}]*'rollout'>: 2\},"
+        r" registered: \{[^,}]*'rollout'>: 1\}",
+    ):
+      orchestrator.wait_for_workers(
+          hp,
+          self._cluster(hp),
+          _FakeDiscovery(["rollout"], config_sha256=sha),
+          rpc_timeout_s=1.0,
+          config_sha256=sha,
+          min_workers={datatypes.Role.ROLLOUT: 2},
+      )
+
+    cluster = self._cluster(hp)
+    # No trainer registers and only 2 of 3 configured rollouts register, which
+    # `required_workers(hp)` would keep waiting for.
+    orchestrator.wait_for_workers(
+        hp,
+        cluster,
+        _FakeDiscovery(["rollout", "rollout"], config_sha256=sha),
+        rpc_timeout_s=1.0,
+        config_sha256=sha,
+        min_workers={datatypes.Role.ROLLOUT: 2},
+    )
+    self.assertLen(
+        cluster.registry.handles(datatypes.Role.ROLLOUT, statuses=None), 2
+    )
 
   def test_wait_for_workers_raises_a_rejection_even_past_the_deadline(self):
     hp = _config(
@@ -1214,6 +1423,14 @@ class ProgramTest(absltest.TestCase):
     self.assertLen(cluster.registry.infos(), 2)
     # The caller tears the cluster down (`managed_cluster_teardown`).
     self.assertEqual(cluster.calls, ["bring_up_workers", "run"])
+    expected_setup = program.trainer_setup()
+    got_setup = cluster.brought_up_trainer_setup
+    self.assertIsNotNone(got_setup)
+    assert got_setup is not None
+    self.assertEqual(got_setup, expected_setup)
+    self.assertIs(
+        type(got_setup.compile_dummy), type(expected_setup.compile_dummy)
+    )
     self.assertEqual(cluster.programs, [program])
     # `StandardRLProgram` stops after its own `max_steps`.
     self.assertEqual(cluster.run_kwargs, {"bring_up": False})
@@ -1319,6 +1536,8 @@ rl_training_config:
             "tunix.role": "orchestrator",
             "tunix.run_id": "run_1",
         },
+        export_dir="",
+        jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
     )
 
     self.assertEqual(jax.config.jax_platforms, "cpu")
@@ -1645,9 +1864,7 @@ rl_training_config:
     sha = resolve_config.config_fingerprint(resolve_config.initialize(argv))
     prev_sigint = signal.getsignal(signal.SIGINT)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
-    cluster = _FakeCluster(
-        on_run=lambda: signal.raise_signal(signal.SIGTERM)
-    )
+    cluster = _FakeCluster(on_run=lambda: signal.raise_signal(signal.SIGTERM))
     with (
         mock.patch.object(
             node_utils,

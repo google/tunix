@@ -36,6 +36,10 @@ class SamplingRequest(datatypes.Request):
       returning routing data. In multi-turn rollouts, set to the cumulative
       length of previously processed tokens to return only newly prefilled
       environment tokens and completion.
+    route_key: Optional sticky routing affinity key (e.g. `traj_id` across
+      multi-turn episodes), assumed unique among concurrently active episodes.
+      When set on a multi-DP sampler, turns sharing `route_key` pin to the same
+      DP engine rank until released via `Sampler.release_route(route_key)`.
     images: Optional image input(s) associated with this prompt.
     audios: Optional audio waveform input(s) associated with this prompt.
   """
@@ -44,6 +48,7 @@ class SamplingRequest(datatypes.Request):
   max_tokens: int | None = None
   cache_salt: str | None = None
   routed_experts_prompt_start: int = 0
+  route_key: str | None = None
   images: Any = None
   audios: Any = None
 
@@ -60,6 +65,8 @@ class SamplingResponse(datatypes.Response):
       pad_output=True).
     logprobs: Array of per-token log-probabilities under the sampling policy
       (required for RL), or None if not requested.
+    topk_token_ids: Optional `[len(token_ids), k]` top-k candidate token IDs.
+    topk_logprobs: Optional `[len(token_ids), k]` log probs (`-inf` padded).
     logits: Array of per-token output logits when return_logits=True, else None.
     finish_reason: Reason generation terminated (e.g., "stop", "length",
       "cancelled", "error").
@@ -79,6 +86,8 @@ class SamplingResponse(datatypes.Response):
       default_factory=lambda: np.zeros(0, dtype=np.int32)
   )
   logprobs: np.ndarray | None = None
+  topk_token_ids: np.ndarray | None = None
+  topk_logprobs: np.ndarray | None = None
   logits: np.ndarray | None = None
   finish_reason: str = "stop"
   routed_experts: np.ndarray | None = None
@@ -92,6 +101,12 @@ class SamplingResponse(datatypes.Response):
           f"logprobs shape {self.logprobs.shape} != token_ids shape"
           f" {self.token_ids.shape}"
       )
+    for name in ("topk_token_ids", "topk_logprobs"):
+      topk = getattr(self, name)
+      if topk is not None and len(topk) != len(self.token_ids):
+        raise ValueError(
+            f"{name} has {len(topk)} rows for {len(self.token_ids)} token_ids"
+        )
 
 
 # Alias canonical DTO from datatypes module for backwards compatibility.
@@ -146,6 +161,19 @@ class Sampler(Protocol):
   ) -> SamplingResponse | Sequence[SamplingResponse]:
     """Generates completions for a batch of prompt conversations concurrently."""
     ...
+
+  def release_route(self, route_key: str) -> None:
+    """Releases any sticky routing affinity associated with `route_key`.
+
+    Default no-op for samplers without stateful multi-turn routing. Multi-DP
+    samplers override this to release per-episode rank pins once an episode
+    completes or aborts.
+
+    Args:
+      route_key: Sticky routing affinity key previously passed on a
+        `SamplingRequest`.
+    """
+    del route_key
 
   # --- Weight Synchronization ---
   def get_target_state(self) -> Any:

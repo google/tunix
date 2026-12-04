@@ -184,7 +184,7 @@ class RolloutWorker(abstract_worker.Worker):
     )
     self._otel = otel_metrics.RolloutWorkerOtelMetrics(
         worker_id=worker_id,
-        inflight_fn=lambda: len(self.manager._active_tasks),  # pylint: disable=protected-access
+        inflight_phase_counts_fn=self.manager.inflight_phase_counts,
         meter_provider=otel_meter_provider,
     )
 

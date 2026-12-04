@@ -467,7 +467,11 @@ class DeepSWEDistTest(parameterized.TestCase):
     self.assertIsNone(actor["flash_attention_block_size"])
     self.assertEqual(
         hp.config_mapping("chat_parser_config"),
-        {"type": "auto", "enable_thinking": False},
+        {
+            "type": "auto",
+            "enable_thinking": False,
+            "reasoning_effort": None,
+        },
     )
     self.assertEqual(hp.config["rollout_engine"], "inprocess_vllm")
     rollout_cfg = hp.config_mapping("rollout_config")

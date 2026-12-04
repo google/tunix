@@ -555,22 +555,6 @@ class VllmSamplerTest(absltest.TestCase):
     self.assertEqual(sampling_params.presence_penalty, 0.3)
 
 
-def _chip_face(nx, ny, cores=(0,), z=None):
-  """Fake TPU devices of an nx x ny chip face, ids in row-major order."""
-  devices = []
-  for y in range(ny):
-    for x in range(nx):
-      for core in cores:
-        devices.append(
-            types.SimpleNamespace(
-                id=len(devices),
-                coords=(x, y) if z is None else (x, y, z),
-                core_on_chip=core,
-            )
-        )
-  return devices
-
-
 class VllmSamplerConfigTest(absltest.TestCase):
   """Unit tests for VllmSampler config plumbing (no hardware required)."""
 
@@ -920,103 +904,230 @@ class VllmSamplerConfigTest(absltest.TestCase):
     )
     self.assertFalse(override_sampler.args["language_model_only"])
 
-  # `_snake_device_order` with fake device coordinates.
+  # NEW_MODEL_DESIGN / TPU_MULTIPROCESS_DP follow the resolved local sizes.
 
-  def assert_ici_ring(self, devices, order):
-    self.assertCountEqual(order, [d.id for d in devices])
-    by_id = {d.id: d for d in devices}
-    chips = []
-    for device_id in order:
-      chip = tuple(by_id[device_id].coords[:2])
-      if not chips or chips[-1] != chip:
-        chips.append(chip)
-    # Every chip appears once (its cores are consecutive), and every step,
-    # including the one from the last chip back to the first, is one hop.
-    self.assertLen(set(chips), len(chips))
-    for a, b in zip(chips, chips[1:] + chips[:1]):
-      if a != b:
-        self.assertEqual(abs(a[0] - b[0]) + abs(a[1] - b[1]), 1, chips)
+  def _make_engine_mesh(self, data, model, *, multi_process=False):
+    mesh = self._make_mock_mesh(data * model)
+    mesh.shape = {"data": data, "model": model}
+    mesh.is_multi_process = multi_process
+    return mesh
 
-  def test_faces_with_a_ring(self):
-    for nx, ny in [
-        (1, 1),
-        (1, 2),
-        (2, 1),
-        (2, 2),
-        (2, 4),
-        (4, 2),
-        (4, 4),
-        (2, 6),
-        (4, 3),
-        (3, 4),
-    ]:
-      with self.subTest(face=f"{nx}x{ny}"):
-        devices = _chip_face(nx, ny)
-        self.assert_ici_ring(devices, vllm_sampler._snake_device_order(devices))
-
-  def test_2x2_face_order_is_unchanged(self):
-    # Row-major ids 0 1 / 2 3: (0,0) (1,0) (1,1) (0,1).
-    devices = _chip_face(2, 2)
-    self.assertEqual(vllm_sampler._snake_device_order(devices), [0, 1, 3, 2])
-
-  def test_2x4_face_closes_the_ring(self):
-    # Row-major ids: (x, y) -> 2y + x. The old x-major snake ended at (0, 3),
-    # three hops from (0, 0); this ring snakes along y and ends at (0, 1).
-    devices = _chip_face(2, 4)
-    order = vllm_sampler._snake_device_order(devices)
-    self.assertEqual(order, [0, 1, 3, 5, 7, 6, 4, 2])
-    self.assert_ici_ring(devices, order)
-
-  def test_two_cores_per_chip_stay_together_and_flip(self):
-    devices = _chip_face(2, 2, cores=(0, 1), z=0)
-    order = vllm_sampler._snake_device_order(devices)
-    self.assert_ici_ring(devices, order)
-    # Chips (0,0) (1,0) (1,1) (0,1) hold ids 0-1, 2-3, 6-7, 4-5.
-    self.assertEqual(order, [0, 1, 3, 2, 6, 7, 5, 4])
-
-  def test_offset_face(self):
-    devices = _chip_face(2, 2)
-    for d in devices:
-      d.coords = (d.coords[0] + 2, d.coords[1] + 4)
-    self.assertEqual(vllm_sampler._snake_device_order(devices), [0, 1, 3, 2])
-
-  def test_faces_without_a_ring_are_rejected(self):
-    for nx, ny in [(3, 3), (1, 4), (4, 1), (3, 1)]:
-      with self.subTest(face=f"{nx}x{ny}"):
-        with self.assertRaisesRegex(ValueError, "no ICI-adjacent ring"):
-          vllm_sampler._snake_device_order(_chip_face(nx, ny))
-
-  def test_devices_that_do_not_fill_one_face_are_rejected(self):
-    missing_chip = _chip_face(2, 2)[:3]
-    two_faces = _chip_face(2, 2, z=0) + [
-        types.SimpleNamespace(id=9, coords=(0, 0, 1), core_on_chip=0)
-    ]
-    uneven_cores = _chip_face(2, 2, cores=(0, 1))[:-1]
-    for devices in (missing_chip, two_faces, uneven_cores):
-      with self.assertRaisesRegex(ValueError, "do not fill one chip face"):
-        vllm_sampler._snake_device_order(devices)
-
-  def test_host_local_engine_args_use_the_ring(self):
-    args = {
-        "tensor_parallel_size": 8,
-        "data_parallel_size": 1,
-        "additional_config": {"sharding": {"sharding_strategy": {}}},
-    }
-    with mock.patch.dict(
-        os.environ,
-        {"TUNIX_VLLM_SNAKE_DEVICE_ORDER": "1", "TPU_MULTIPROCESS_DP": "1"},
+  def _make_sampler_in_job(self, config, process_count):
+    with mock.patch.object(
+        vllm_sampler.jax, "process_count", return_value=process_count
     ):
-      os.environ.pop("TUNIX_VLLM_HOST_LOCAL_TP", None)
-      os.environ.pop("TUNIX_VLLM_HOST_LOCAL_DP", None)
-      out = vllm_sampler._host_local_engine_args(args, _chip_face(2, 4))
-    strategy = out["additional_config"]["sharding"]["sharding_strategy"]
-    self.assertEqual(strategy["device_indexes"], [0, 1, 3, 5, 7, 6, 4, 2])
-    self.assertEqual(out["tensor_parallel_size"], 8)
-    self.assertEqual(out["data_parallel_size"], 1)
-    # The input args are not modified.
-    self.assertEqual(
-        args["additional_config"]["sharding"]["sharding_strategy"], {}
+      return self._make_sampler(config)
+
+  def _parallelism_env(self):
+    return {
+        name: os.environ.get(name)
+        for name in ("NEW_MODEL_DESIGN", "TPU_MULTIPROCESS_DP")
+    }
+
+  def test_host_local_dp1_keeps_new_model_design_with_global_dp(self):
+    # Two hosts, each running its own engine (global rollout DP 2, local DP
+    # 1). RLCluster passes the local sizes and a host-local mesh. A stale
+    # NEW_MODEL_DESIGN=0 is kept: the 2D mesh path honors device_indexes.
+    os.environ["NEW_MODEL_DESIGN"] = "0"
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 8),
+        tensor_parallel_size=8,
+        data_parallel_size=1,
+        init_with_random_weights=False,
     )
+    sampler = self._make_sampler_in_job(config, process_count=2)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "0", "TPU_MULTIPROCESS_DP": "1"},
+    )
+    self.assertEqual(sampler.args["tensor_parallel_size"], 8)
+    self.assertEqual(sampler.args["data_parallel_size"], 1)
+    strategy = sampler.args["additional_config"]["sharding"][
+        "sharding_strategy"
+    ]
+    self.assertEqual(strategy["device_indexes"], list(range(8)))
+
+  def test_host_local_dp1_with_inferred_sizes(self):
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 4), init_with_random_weights=False
+    )
+    sampler = self._make_sampler_in_job(config, process_count=4)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": None, "TPU_MULTIPROCESS_DP": "1"},
+    )
+    self.assertEqual(sampler.args["tensor_parallel_size"], 4)
+    self.assertEqual(sampler.args["data_parallel_size"], 1)
+
+  def test_host_local_dp2_overrides_stale_env(self):
+    # Explicit values, not setdefault: stale ones from the environment lose.
+    os.environ["NEW_MODEL_DESIGN"] = "0"
+    os.environ["TPU_MULTIPROCESS_DP"] = "1"
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(2, 4),
+        tensor_parallel_size=4,
+        data_parallel_size=2,
+        init_with_random_weights=False,
+    )
+    sampler = self._make_sampler_in_job(config, process_count=2)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "1", "TPU_MULTIPROCESS_DP": "0"},
+    )
+    self.assertEqual(sampler.args["tensor_parallel_size"], 4)
+    self.assertEqual(sampler.args["data_parallel_size"], 2)
+
+  def test_single_controller_dp2_sets_only_new_model_design(self):
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(2, 4),
+        data_parallel_size=2,
+        init_with_random_weights=False,
+    )
+    self._make_sampler_in_job(config, process_count=1)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "1", "TPU_MULTIPROCESS_DP": None},
+    )
+
+  def test_single_controller_dp1_leaves_env_alone(self):
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 8), init_with_random_weights=False
+    )
+    self._make_sampler_in_job(config, process_count=1)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": None, "TPU_MULTIPROCESS_DP": None},
+    )
+
+  def test_multi_process_mesh_is_not_host_local(self):
+    # One global engine mesh over every process's devices (no host-local
+    # rollout): TPU_MULTIPROCESS_DP stays untouched.
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 16, multi_process=True),
+        init_with_random_weights=False,
+    )
+    self._make_sampler_in_job(config, process_count=2)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": None, "TPU_MULTIPROCESS_DP": None},
+    )
+
+  def test_inferred_dp_sets_new_model_design(self):
+    # dp=-1 with tp=4 on 8 devices resolves to dp=2. Reading the raw config
+    # value (-1) would leave NEW_MODEL_DESIGN unset although the engine gets
+    # data_parallel_size=2.
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_mock_mesh(8),
+        tensor_parallel_size=4,
+        init_with_random_weights=False,
+    )
+    sampler = self._make_sampler_in_job(config, process_count=1)
+
+    self.assertEqual(sampler.args["data_parallel_size"], 2)
+    self.assertEqual(os.environ.get("NEW_MODEL_DESIGN"), "1")
+
+  def test_no_mesh_uses_configured_sizes(self):
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=None,
+        tensor_parallel_size=4,
+        data_parallel_size=2,
+        init_with_random_weights=False,
+    )
+    with mock.patch.object(vllm_sampler.jax, "process_count") as process_count:
+      self._make_sampler(config)
+
+    # Without a mesh the JAX backend may not be up yet; it is not queried.
+    process_count.assert_not_called()
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "1", "TPU_MULTIPROCESS_DP": None},
+    )
+
+  def test_ici_ring_with_dp_above_one_warns(self):
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(2, 4),
+        tensor_parallel_size=4,
+        data_parallel_size=2,
+        device_order="ici_ring",
+        init_with_random_weights=False,
+    )
+    with mock.patch.object(vllm_sampler.logging, "warning") as warning:
+      self._make_sampler_in_job(config, process_count=2)
+
+    messages = [c.args[0] % c.args[1:] for c in warning.call_args_list]
+    self.assertTrue(
+        any("device_order='ici_ring'" in m for m in messages), messages
+    )
+
+  def test_no_ring_warning_without_ici_ring_or_with_dp1(self):
+    for device_order, data, model in (
+        ("auto", 2, 4),
+        (None, 2, 4),
+        ("ici_ring", 1, 8),
+    ):
+      with self.subTest(device_order=device_order, data=data):
+        config = vllm_sampler.VllmConfig(
+            mesh=self._make_engine_mesh(data, model),
+            tensor_parallel_size=model,
+            data_parallel_size=data,
+            device_order=device_order,
+            init_with_random_weights=False,
+        )
+        with mock.patch.object(vllm_sampler.logging, "warning") as warning:
+          self._make_sampler_in_job(config, process_count=2)
+        messages = [c.args[0] % c.args[1:] for c in warning.call_args_list]
+        self.assertFalse(any("ici_ring" in m for m in messages), messages)
+
+  def test_device_order_must_be_known(self):
+    for device_order in (None, "preserve", "auto", "ici_ring"):
+      self.assertEqual(
+          vllm_sampler.VllmConfig(device_order=device_order).device_order,
+          device_order,
+      )
+    with self.assertRaisesRegex(ValueError, "device_order"):
+      vllm_sampler.VllmConfig(device_order="snake")
+
+  def test_weight_sync_reshard_fn_honors_pre_reshard_barrier(self):
+    for pre_reshard_barrier in (True, False):
+      with self.subTest(pre_reshard_barrier=pre_reshard_barrier):
+        config = vllm_sampler.VllmConfig(
+            init_with_random_weights=False,
+            additional_config={"maxtext_config": {}},
+            pre_reshard_barrier=pre_reshard_barrier,
+        )
+        sampler = self._make_sampler(config)
+        sampler.to_hf_key_mappings = None
+        with mock.patch.object(
+            vllm_sampler.utils, "transfer_state_directly"
+        ) as transfer, mock.patch.object(vllm_sampler.jax, "effects_barrier"):
+          sampler.update_params({})
+
+        reshard_fn = transfer.call_args.kwargs["reshard_fn"]
+        if pre_reshard_barrier:
+          # Unchanged default: the plain function, as before.
+          self.assertIs(reshard_fn, vllm_sampler.reshard.reshard_pytree)
+        else:
+          self.assertIsInstance(reshard_fn, functools.partial)
+          self.assertIs(reshard_fn.func, vllm_sampler.reshard.reshard_pytree)
+          self.assertEqual(reshard_fn.keywords, {"pre_reshard_barrier": False})
 
 
 class VllmSamplerTokenInputTest(absltest.TestCase):
@@ -1064,6 +1175,7 @@ class VllmSamplerTokenInputTest(absltest.TestCase):
         sampling_kwargs={},
         overlap_postprocessing=False,  # upstream 323946941 added this field
         num_logprobs=1,
+        pre_reshard_barrier=True,
     )
     obj._driver = None
     obj._request_counter = itertools.count()

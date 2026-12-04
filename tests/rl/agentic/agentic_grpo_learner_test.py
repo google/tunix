@@ -1266,12 +1266,33 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
           batch_size=8,
           mini_batch_size=8,
           train_micro_batch_size=4,
+          expected_iter_steps=2,
       ),
       dict(
           testcase_name="multi_update",
           batch_size=8,
           mini_batch_size=4,
           train_micro_batch_size=2,
+          expected_iter_steps=4,
+      ),
+      dict(
+          # Each streamed batch of 2 prompts x 2 generations is split into two
+          # micro-steps of 2 trajectories.
+          testcase_name="trajectory_micro_batch",
+          batch_size=8,
+          mini_batch_size=4,
+          train_micro_batch_size=2,
+          train_trajectory_micro_batch_size=2,
+          expected_iter_steps=8,
+      ),
+      dict(
+          testcase_name="trajectory_micro_batch_multi_iter",
+          batch_size=8,
+          mini_batch_size=4,
+          train_micro_batch_size=2,
+          train_trajectory_micro_batch_size=2,
+          num_iterations=2,
+          expected_iter_steps=16,
       ),
   )
   def test_micro_batch_training(
@@ -1279,24 +1300,22 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
       batch_size,
       mini_batch_size,
       train_micro_batch_size,
+      expected_iter_steps,
+      train_trajectory_micro_batch_size=None,
+      num_iterations=1,
   ):
-    def reward_fn(prompts, **kwargs):
-      del kwargs
-      return [1.0] * len(prompts)
-
     def create_learner(
         mini_batch_size,
         train_micro_batch_size,
-        trajectories,
+        train_trajectory_micro_batch_size=None,
     ):
-      vocab = test_common.MockVocab()
-      tokenizer = tokenizer_adapter.TokenizerAdapter(vocab)
+      vocab_size = self.vocab.GetPieceSize()
       model = test_common.ToyTransformer(
-          config=test_common.ModelConfig(vocab_size=vocab.GetPieceSize()),
+          config=test_common.ModelConfig(vocab_size=vocab_size),
           rngs=nnx.Rngs(0),
       )
       ref_model = test_common.ToyTransformer(
-          config=test_common.ModelConfig(vocab_size=vocab.GetPieceSize()),
+          config=test_common.ModelConfig(vocab_size=vocab_size),
           rngs=nnx.Rngs(0),
       )
 
@@ -1310,39 +1329,45 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
           rollout_engine="vanilla",
           offload_to_cpu=False,
           training_config=rl_engine_lib.RLTrainingConfig(
-              actor_optimizer=optax.sgd(1e-3),
+              actor_optimizer=optax.sgd(1e-2),
               eval_every_n_steps=10,
               max_steps=20,
               mini_batch_size=mini_batch_size,
               train_micro_batch_size=train_micro_batch_size,
+              num_generations=2,
+              train_trajectory_micro_batch_size=(
+                  train_trajectory_micro_batch_size
+              ),
           ),
           rollout_config=base_rollout.RolloutConfig(
               max_prompt_length=32,
               max_tokens_to_generate=10,
               return_logprobs=True,
               kv_cache_size=256,
-              temperature=0.5,
           ),
       )
       rl_engine = rl_engine_lib.RLEngine(
           actor=model,
           reference=ref_model,
-          tokenizer=tokenizer,
+          tokenizer=self.tokenizer,
           cluster_config=cluster_config,
       )
 
       grpo_config = agentic_grpo_learner.GRPOConfig(
           num_generations=2,
-          num_iterations=1,
+          num_iterations=num_iterations,
           max_response_length=10,
+          max_concurrency=1,
       )
       grpo_learner = agentic_grpo_learner.GRPOLearner(
           rl_engine=rl_engine,
-          reward_fns=reward_fn,
+          reward_fns=lambda completions, **_: [
+              float(len(c)) for c in completions
+          ],
           algo_config=grpo_config,
           chat_parser=MockChatParser(),
       )
-      return grpo_learner
+      return grpo_learner, model
 
     train_ds = [{
         "prompts": [str(i) for i in range(batch_size)],
@@ -1350,30 +1375,128 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
         "question": [str(i) for i in range(batch_size)],
     }]
 
-    # Baseline with no micro batching for train updates.
-    base_trajectories = {"train": {}, "eval": {}}
-    grpo_learner_base = create_learner(
-        mini_batch_size=None,
-        train_micro_batch_size=None,
-        trajectories=base_trajectories,
-    )
-    grpo_learner_base.train(train_ds)
+    def run_train(learner):
+      random.seed(0)
+      np.random.seed(0)
+      with mock.patch.object(
+          learner.rl_engine, "generate", side_effect=self._mock_generate
+      ):
+        learner.train(train_ds)
 
-    # Train with micro batching for train updates.
-    micro_batch_trajectories = {"train": {}, "eval": {}}
-    grpo_learner_micro = create_learner(
+    grpo_learner_base, base_model = create_learner(
+        mini_batch_size=mini_batch_size, train_micro_batch_size=None
+    )
+    original_params = jax.tree.map(jnp.copy, nnx.state(base_model, nnx.Param))
+    run_train(grpo_learner_base)
+    base_params = nnx.state(base_model, nnx.Param)
+
+    grpo_learner_micro, micro_model = create_learner(
         mini_batch_size=mini_batch_size,
         train_micro_batch_size=train_micro_batch_size,
-        trajectories=micro_batch_trajectories,
+        train_trajectory_micro_batch_size=train_trajectory_micro_batch_size,
     )
-    grpo_learner_micro.train(train_ds)
+    run_train(grpo_learner_micro)
+    micro_params = nnx.state(micro_model, nnx.Param)
 
-    self.assertEqual(base_trajectories, micro_batch_trajectories)
+    expected_train_steps = (batch_size // mini_batch_size) * num_iterations
+    self.assertEqual(grpo_learner_micro.rl_engine.global_steps, 1)
     self.assertEqual(
-        grpo_learner_base.rl_engine.global_steps,
-        grpo_learner_micro.rl_engine.global_steps,
+        grpo_learner_micro.rl_engine.actor_trainer.train_steps,
+        expected_train_steps,
     )
-    self.assertEqual(grpo_learner_base.rl_engine.global_steps, 1)
+    self.assertEqual(
+        grpo_learner_micro.rl_engine.actor_trainer.iter_steps,
+        expected_iter_steps,
+    )
+    self.assertEqual(grpo_learner_micro._iter_steps, expected_iter_steps)
+    jax.tree.map_with_path(
+        test_common.assert_not_equal, original_params, micro_params
+    )
+    chex.assert_trees_all_close(base_params, micro_params, atol=1e-5, rtol=1e-5)
+
+  def test_trajectory_micro_batch_chunks_actor_and_ref_logps(self):
+    vocab_size = self.vocab.GetPieceSize()
+    model = test_common.ToyTransformer(
+        config=test_common.ModelConfig(vocab_size=vocab_size),
+        rngs=nnx.Rngs(0),
+    )
+    ref_model = test_common.ToyTransformer(
+        config=test_common.ModelConfig(vocab_size=vocab_size),
+        rngs=nnx.Rngs(1),
+    )
+    mesh = pxla.thread_resources.env.physical_mesh
+    cluster_config = rl_engine_lib.ClusterConfig(
+        role_to_mesh={
+            rl_engine_lib.Role.ACTOR: mesh,
+            rl_engine_lib.Role.REFERENCE: mesh,
+            rl_engine_lib.Role.ROLLOUT: mesh,
+        },
+        rollout_engine="vanilla",
+        offload_to_cpu=False,
+        training_config=rl_engine_lib.RLTrainingConfig(
+            actor_optimizer=optax.sgd(1e-3),
+            eval_every_n_steps=10,
+            max_steps=10,
+            mini_batch_size=2,
+            num_generations=4,
+            train_trajectory_micro_batch_size=2,
+        ),
+        rollout_config=base_rollout.RolloutConfig(
+            max_prompt_length=32,
+            max_tokens_to_generate=10,
+            return_logprobs=True,
+            kv_cache_size=256,
+        ),
+    )
+    rl_engine = rl_engine_lib.RLEngine(
+        actor=model,
+        reference=ref_model,
+        tokenizer=self.tokenizer,
+        cluster_config=cluster_config,
+    )
+    grpo_learner = agentic_grpo_learner.GRPOLearner(
+        rl_engine=rl_engine,
+        reward_fns=lambda completions, **_: [
+            float(len(c)) for c in completions
+        ],
+        algo_config=agentic_grpo_learner.GRPOConfig(
+            num_generations=4,
+            num_iterations=2,
+            beta=0.04,
+            use_rollout_logps=False,
+            max_response_length=10,
+            max_concurrency=1,
+        ),
+        chat_parser=MockChatParser(),
+    )
+    train_ds = [{
+        "prompts": ["0", "1"],
+        "answer": ["0", "1"],
+        "question": ["0", "1"],
+    }]
+    with (
+        mock.patch.object(
+            rl_engine, "generate", side_effect=self._mock_generate
+        ),
+        mock.patch.object(
+            rl_engine,
+            "get_actor_per_token_logps",
+            wraps=rl_engine.get_actor_per_token_logps,
+        ) as spy_actor_logps,
+        mock.patch.object(
+            rl_engine,
+            "get_ref_per_token_logps",
+            wraps=rl_engine.get_ref_per_token_logps,
+        ) as spy_ref_logps,
+    ):
+      grpo_learner.train(train_ds)
+
+    self.assertEqual(spy_actor_logps.call_count, 2)
+    self.assertEqual(spy_ref_logps.call_count, 2)
+    for call in spy_actor_logps.call_args_list:
+      self.assertEqual(call.kwargs["micro_batch_size"], 2)
+    for call in spy_ref_logps.call_args_list:
+      self.assertEqual(call.kwargs["micro_batch_size"], 2)
 
   def test_resume_training(self):
     ckpt_dir = tempfile.mkdtemp()
@@ -2605,6 +2728,8 @@ class ExactTokenContinuityBatchTest(absltest.TestCase):
       trajectory_store=None,
       mode=rl_engine_lib.Mode.TRAIN,
       expected_step=None,
+      mini_batch_size=None,
+      **cfg,
   ):
     import copy  # pylint: disable=g-import-not-at-top
     from tunix.perf.experimental import tracer  # pylint: disable=g-import-not-at-top
@@ -2615,8 +2740,9 @@ class ExactTokenContinuityBatchTest(absltest.TestCase):
         max_response_length=20,
         beta=0.0,
         use_rollout_logps=True,
+        **cfg,
     )
-    obj._full_batch_size = 0
+    obj._full_batch_size = 4 if mini_batch_size is not None else 0
     obj.metric_fns = []
     obj._compute_rewards = lambda **kw: jnp.array([0.0, 1.0])
     obj.rl_engine = types.SimpleNamespace(
@@ -2635,7 +2761,8 @@ class ExactTokenContinuityBatchTest(absltest.TestCase):
             training_config=types.SimpleNamespace(
                 max_seq_tokens_per_device=32 if packed else None,
                 compute_logps_micro_batch_size=1,
-                mini_batch_size=None,
+                mini_batch_size=mini_batch_size,
+                train_trajectory_micro_batch_size=None,
             ),
         ),
     )
@@ -2713,6 +2840,35 @@ class ExactTokenContinuityBatchTest(absltest.TestCase):
             for line in logs.output
         )
     )
+
+  def test_score_centering_batch_keeps_leading_topk_columns(self):
+    raw = self._raw_trajectory()
+    n = len(raw["conversation_tokens"])
+    # vLLM may return more candidates (num_logprobs) than score_centering_top_k.
+    raw["old_topk_token_ids"] = np.tile(np.arange(3), (n, 1))
+    raw["old_topk_logprobs"] = np.tile(np.linspace(-0.1, -3, 3), (n, 1))
+    batch = self._make_batch(
+        raw=raw, score_centering=True, score_centering_top_k=2
+    )
+    np.testing.assert_array_equal(
+        batch.old_topk_token_ids[0, :n], raw["old_topk_token_ids"][:, :2]
+    )
+    np.testing.assert_allclose(
+        batch.old_topk_logps[0, :n], raw["old_topk_logprobs"][:, :2]
+    )
+
+  def test_score_centering_needs_one_on_policy_update(self):
+    raw = self._raw_trajectory()
+    n = len(raw["conversation_tokens"])
+    raw["old_topk_token_ids"] = np.zeros((n, 2), np.int32)
+    raw["old_topk_logprobs"] = np.full((n, 2), -1.0, np.float32)
+    with self.assertRaisesRegex(ValueError, "one on-policy update"):
+      self._make_batch(
+          raw=raw,
+          score_centering=True,
+          score_centering_top_k=2,
+          mini_batch_size=2,
+      )
 
   def test_exact_batch_keeps_recorded_ids_masks_and_logprobs(self):
     raw = self._raw_trajectory()

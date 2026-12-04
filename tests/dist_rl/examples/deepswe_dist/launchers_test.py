@@ -72,7 +72,11 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
     self.assertFalse(config["cluster_config"]["run_inference_node"])
     self.assertEqual(
         config["chat_parser_config"],
-        {"type": "auto", "enable_thinking": False},
+        {
+            "type": "auto",
+            "enable_thinking": False,
+            "reasoning_effort": None,
+        },
     )
     self.assertEqual(config["rollout_config"]["eos_tokens"], "151645")
     self.assertEqual(config["env_class_path"], "deepswe_env")

@@ -19,6 +19,7 @@ import functools
 import importlib
 import json
 import os
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -32,6 +33,7 @@ from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import trainer
 from tunix.dist_rl.train import peft_trainer_v2
+from tunix.dist_rl.weight_sync import fs_synchronizer
 from tunix.dist_rl.worker import trainer_worker
 from tunix.sft import checkpoint_options
 from tunix.utils import maxtext_utils
@@ -110,6 +112,8 @@ class TrainerMainTest(absltest.TestCase):
             "tunix.role": "trainer",
             "tunix.run_id": "run_1",
         },
+        export_dir="",
+        jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
     )
 
     self.mock_context.initialize_runtime.assert_called_once_with(
@@ -223,6 +227,101 @@ class TrainerMainTest(absltest.TestCase):
 
     with self.assertRaisesRegex(RuntimeError, "Require discovery API"):
       trainer.main([], context=mock.MagicMock(ipc=None))
+
+  def test_weight_sync_worker_factory_builds_fs_source_and_validates_manifest(
+      self,
+  ):
+    fs_hp = _hp(
+        "weight_sync_config.mode=fs",
+        "weight_sync_config.staging_dir=gs://bucket/ws",
+    )
+    actor = mock.Mock(spec=["config"], config=mock.sentinel.actor_cfg)
+    self.assertIsNone(trainer.weight_sync_worker_factory(_hp(), actor))
+
+    # 1-arg manifest builder (e.g. Qwen3 / Llama3 / Qwen2 / Gemma).
+    one_arg_calls: list[object] = []
+
+    def _one_arg_builder(cfg):
+      one_arg_calls.append(cfg)
+      return {"rules": []}
+
+    with mock.patch.object(
+        trainer.automodel,
+        "get_model_module",
+        return_value=types.SimpleNamespace(
+            build_to_hf_manifest=_one_arg_builder
+        ),
+    ):
+      factory = trainer.weight_sync_worker_factory(fs_hp, actor)
+    self.assertEqual(one_arg_calls, [mock.sentinel.actor_cfg])
+    if factory is None:
+      self.fail("mode=fs built no weight-sync worker factory.")
+    worker = factory()
+    self.assertIsInstance(worker, fs_synchronizer.FSSynchronizer)
+    self.assertEqual(worker.job_name, "trainer")
+    self.assertEqual(worker.config.staging_dir, "gs://bucket/ws")
+    self.assertEqual(worker.config.wire_dtype, "bfloat16")
+
+    # wire_dtype tracks vllm_config.dtype (normalizing vLLM dtype aliases).
+    for dtype_override, expected_wire_dtype in (
+        ("vllm_config.dtype=float32", "float32"),
+        ("vllm_config.dtype=half", "float16"),
+        ("vllm_config.dtype=float", "float32"),
+    ):
+      dtype_hp = _hp(
+          "weight_sync_config.mode=fs",
+          "weight_sync_config.staging_dir=gs://bucket/ws",
+          dtype_override,
+      )
+      with mock.patch.object(
+          trainer.automodel,
+          "get_model_module",
+          return_value=types.SimpleNamespace(
+              build_to_hf_manifest=_one_arg_builder
+          ),
+      ):
+        dtype_factory = trainer.weight_sync_worker_factory(dtype_hp, actor)
+      assert dtype_factory is not None
+      self.assertEqual(dtype_factory().config.wire_dtype, expected_wire_dtype)
+
+    # 2-arg variant builder (e.g. Gemma3 / Gemma4 / Qwen3.5).
+    variant_calls: list[tuple[object, object]] = []
+
+    def _variant_builder(cfg, hf_variant=None):
+      if hf_variant is None:
+        raise ValueError("Pass `hf_variant` (HfVariant) explicitly; got None.")
+      variant_calls.append((cfg, hf_variant))
+      return {"rules": []}
+
+    variant_params = types.SimpleNamespace(
+        build_to_hf_manifest=_variant_builder
+    )
+    with mock.patch.object(
+        trainer.automodel, "get_model_module", return_value=variant_params
+    ):
+      variant_actor = mock.Mock(
+          spec=["config", "_hf_variant"],
+          config=mock.sentinel.variant_cfg,
+          _hf_variant=mock.sentinel.hf_variant,
+      )
+      self.assertIsNotNone(
+          trainer.weight_sync_worker_factory(fs_hp, variant_actor)
+      )
+
+      unstamped_actor = mock.Mock(
+          spec=["config", "_hf_variant"],
+          config=mock.sentinel.variant_cfg,
+          _hf_variant=None,
+      )
+      with self.assertRaisesRegex(ValueError, "Pass `hf_variant`"):
+        trainer.weight_sync_worker_factory(fs_hp, unstamped_actor)
+
+    self.assertEqual(
+        variant_calls,
+        [
+            (mock.sentinel.variant_cfg, mock.sentinel.hf_variant),
+        ],
+    )
 
   def test_main_raises_on_non_positive_micro_batch_size(self):
     with self.assertRaisesRegex(
@@ -427,6 +526,9 @@ class TrainerFactoryTest(absltest.TestCase):
     # so they ride on the trainer's weight-sync surface, not TrainingConfig.
     self.assertEqual(mock_peft_trainer.call_args.kwargs["sampler_type"], "vllm")
     self.assertEqual(mock_peft_trainer.call_args.kwargs["rollout_tp_size"], 4)
+    self.assertIsNone(
+        mock_peft_trainer.call_args.kwargs["weight_sync_worker_factory"]
+    )
     self.assertIsInstance(training_config, peft_trainer_v2.TrainingConfig)
     self.assertEqual(training_config.eval_every_n_steps, 1)
     self.assertEqual(training_config.gradient_accumulation_steps, 4)
@@ -802,8 +904,18 @@ class MaxTextTrainerFactoryTest(absltest.TestCase):
         "rl_training_config.checkpointing_options.save_interval_steps=5",
         "rl_training_config.checkpointing_options.max_to_keep=3",
     )
-    self.assertEqual(kwargs["checkpointing_options"].save_interval_steps, 5)
-    self.assertEqual(kwargs["checkpointing_options"].max_to_keep, 3)
+    self.assertEqual(kwargs["checkpoint_save_interval_steps"], 5)
+    self.assertEqual(kwargs["checkpoint_max_to_keep"], 3)
+
+  def test_plumbs_checkpoint_interval_zero_disables_saving(
+      self, mock_build_cfg, *_
+  ):
+    kwargs = self._build_kwargs(
+        mock_build_cfg,
+        "rl_training_config.checkpointing_options.save_interval_steps=0",
+    )
+    self.assertEqual(kwargs["checkpoint_save_interval_steps"], 0)
+    self.assertEqual(kwargs["checkpoint_max_to_keep"], 10)
 
   def test_plumbs_checkpoint_d2h_cap_and_extra_flags(self, mock_build_cfg, *_):
     defaults = self._build_kwargs(mock_build_cfg)
@@ -856,13 +968,6 @@ class MaxTextTrainerFactoryTest(absltest.TestCase):
 
 
 class MaxTextOptionsTest(absltest.TestCase):
-
-  def test_checkpointing_options_zero_is_read_only(self):
-    opts = trainer._maxtext_checkpointing_options(
-        _hp("rl_training_config.checkpointing_options.save_interval_steps=0")
-    )
-    self.assertTrue(opts.read_only)
-    self.assertEqual(opts.save_interval_steps, 0)
 
   def test_profiling_options_accepts_null_metrics_logging_options(self):
     self.assertIsNone(
@@ -985,7 +1090,8 @@ class MaxTextExtraConfigTest(absltest.TestCase):
           model_name="qwen3-0.6b",
           load_parameters_path="/ckpt/qwen3-0.6b/0/items",
           padded_moe_mlp_dim=64,
-          checkpointing_options=trainer._maxtext_checkpointing_options(hp),
+          checkpoint_save_interval_steps=1,
+          checkpoint_max_to_keep=10,
           profiling_options=trainer._maxtext_profiling_options(hp),
           mesh_context=2,
           base_num_kv_heads=8,

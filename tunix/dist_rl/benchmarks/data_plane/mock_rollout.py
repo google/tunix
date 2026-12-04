@@ -71,15 +71,7 @@ def _build_chat_parser(
     hp: resolve_config.DistHyperParameters, tokenizer: node_utils.HfTokenizer
 ) -> chat_parser_lib.BaseChatTemplateParser | chat_parser_lib.RawTextParser:
   """Constructs the chat parser without importing `launch/nodes/rollout.py`."""
-  chat_cfg = hp.config_mapping("chat_parser_config")
-  if str(chat_cfg["type"]) == "raw":
-    return chat_parser_lib.RawTextParser(tokenizer)
-  rollout_model = hp.config_mapping("rollout_model_config")
-  model_id = str(rollout_model["model_id"] or rollout_model["model_name"])
-  parser_cls = chat_parser_lib.resolve_chat_parser_cls(model_id)
-  return parser_cls(
-      tokenizer, enable_thinking=bool(chat_cfg["enable_thinking"])
-  )
+  return resolve_config.build_chat_parser(hp, tokenizer)
 
 
 def _resolve_response_tokens_per_turn(

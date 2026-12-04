@@ -1,6 +1,7 @@
 """Unit tests for db_engine."""
 
 from concurrent import futures
+import json
 import os
 from typing import Any
 from unittest import mock
@@ -253,6 +254,39 @@ class DbEngineTest(parameterized.TestCase):
             "long_backslash_run": "\\" * 16_000,
         },
     )
+
+  @parameterized.named_parameters(
+      ("clean_payload", "plain payload", "plain payload"),
+      ("zero_backslashes_nul", "\x00", ""),
+      ("one_backslash_literal", r"\u0000", r"\u0000"),
+      ("two_backslashes_nul", "\\\x00", "\\"),
+      ("three_backslashes_literal", r"\\u0000", r"\\u0000"),
+      ("four_backslashes_nul", "\\\\\x00", "\\\\"),
+      (
+          "mixed_multiple_occurrences",
+          "a\x00b" + r"\u0000" + "\\\x00c" + r"\\u0000" + "\\\\\x00d" + "\x00",
+          "ab" + r"\u0000" + "\\c" + r"\\u0000" + "\\\\d",
+      ),
+  )
+  def test_serialize_json_backslash_parity_round_trips(
+      self, raw_value: str, expected_value: str
+  ) -> None:
+    self.assertEqual(
+        json.loads(db_engine._serialize_json({"text": raw_value})),
+        {"text": expected_value},
+    )
+
+  @parameterized.named_parameters(
+      ("clean_payload", {"msg": "plain payload", "count": 42}),
+      (
+          "literal_only_odd_backslashes",
+          {"msg": r"\u0000 and " + r"\\u0000"},
+      ),
+  )
+  def test_serialize_json_clean_or_literal_only_matches_json_dumps(
+      self, payload: dict[str, Any]
+  ) -> None:
+    self.assertEqual(db_engine._serialize_json(payload), json.dumps(payload))
 
   def test_engine_config_defaults_match_single_writer_budget(self) -> None:
     config = db_engine.EngineConfig(url="sqlite:///:memory:")

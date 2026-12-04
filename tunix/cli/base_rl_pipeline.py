@@ -542,8 +542,39 @@ class BasePipeline(abc.ABC, config.HyperParameters):
         rollout_engine=self._config_string("rollout_engine"),
         offload_to_cpu=self._config_bool("offload_to_cpu"),
         training_config=self.create_rl_training_config(),
-        rollout_config=rollout_config
+        rollout_config=rollout_config,
+        host_local_rollout=self.create_host_local_rollout_config(),
     )
+
+  def create_host_local_rollout_config(
+      self,
+  ) -> rl_engine_lib.HostLocalRolloutConfig | None:
+    """Creates the host-local rollout config from the YAML config.
+
+    `host_local_rollout: null` (the default) keeps one rollout engine over the
+    whole rollout mesh. A mapping of `HostLocalRolloutConfig` fields (`{}` for
+    the defaults) runs one rollout engine per process.
+
+    Returns:
+      The `HostLocalRolloutConfig`, or None.
+
+    Raises:
+      ValueError: The section has a key that is not a `HostLocalRolloutConfig`
+        field.
+    """
+    if self.config.get("host_local_rollout") is None:
+      return None
+    section = self._config_mapping("host_local_rollout")
+    fields = sorted(
+        f.name for f in dataclasses.fields(rl_engine_lib.HostLocalRolloutConfig)
+    )
+    unknown = sorted(set(section) - set(fields))
+    if unknown:
+      raise ValueError(
+          f"Unknown host_local_rollout keys {unknown}; the allowed keys are"
+          f" {fields}."
+      )
+    return rl_engine_lib.HostLocalRolloutConfig(**section)
 
   def create_rl_training_config(self):
     base_key = "rl_training_config"
@@ -558,6 +589,23 @@ class BasePipeline(abc.ABC, config.HyperParameters):
       constructed_rl_training_config["critic_optimizer"] = (
           self.create_optimizer(base_key, "critic_optimizer_config")
       )
+    if (
+        constructed_rl_training_config.get("train_trajectory_micro_batch_size")
+        is not None
+        and constructed_rl_training_config.get("num_generations") is None
+    ):
+      mode = self._config_string("training_mode", self._default_training_mode)
+      if self._is_agentic_mode(mode):
+        algo_key = "agentic_grpo_config"
+      else:
+        algo_key = "grpo_config"
+      algo_cfg = self.config.get(algo_key)
+      if isinstance(algo_cfg, MutableMapping) and (
+          algo_cfg.get("num_generations") is not None
+      ):
+        constructed_rl_training_config["num_generations"] = algo_cfg[
+            "num_generations"
+        ]
 
     return rl_engine_lib.RLTrainingConfig(**constructed_rl_training_config)
 

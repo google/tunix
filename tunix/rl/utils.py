@@ -632,12 +632,13 @@ def pack_sequences(
 # ------------------------------------------------------------------------------
 # Per-host (multi-controller) sequence packing.
 #
-# Under the per-host learner (TUNIX_PER_HOST_LEARNER=1) every process packs its
-# own rollouts only. `pack_sequences` would then emit a data-dependent number of
-# chunks per process, and the processes would run different numbers of train
-# steps (mismatched collectives). `pack_sequences_per_host` packs a process's
-# whole mini-batch at once and agrees on the packed shape with one small
-# allgather, so every process runs the same number of identically shaped steps.
+# Under the per-host learner (host-local rollout, see
+# `ClusterConfig.host_local_rollout`) every process packs its own rollouts
+# only. `pack_sequences` would then emit a data-dependent number of chunks per
+# process, and the processes would run different numbers of train steps
+# (mismatched collectives). `pack_sequences_per_host` packs a process's whole
+# mini-batch at once and agrees on the packed shape with one small allgather,
+# so every process runs the same number of identically shaped steps.
 # ------------------------------------------------------------------------------
 
 # Columns of the int32 header every process contributes to the allgather.
@@ -675,12 +676,13 @@ def per_host_pack_unit(data_axis_size: int, leading_dim_factor: int) -> int:
   """Smallest process-local row count that shards evenly over the data axis.
 
   `sharding_utils.shard_input` builds the global batch from process-local rows
-  (`jax.make_array_from_process_local_data`) and falls back to a replicated
-  sharding unless `local_rows * leading_dim_factor` divides by the data axis
-  size (`leading_dim_factor` is the process count with
-  TUNIX_PER_HOST_SAFE_LOGPS=1, else 1). Replicated process-local rows would
-  silently train on the wrong data, so every packed chunk holds a multiple of
-  this many rows per process.
+  (`jax.make_array_from_process_local_data`) and shards axis 0 only if
+  `local_rows * leading_dim_factor` divides by the data axis size. Otherwise it
+  raises if `leading_dim_factor > 1`, and with factor 1 it falls back to a
+  replicated sharding: replicated process-local rows would silently train on
+  the wrong data. So every packed chunk holds a multiple of this many rows per
+  process. The per-host learner shards packed chunks with
+  `leading_dim_factor=jax.process_count()`.
 
   Args:
     data_axis_size: Product of the actor-mesh sizes of `data_sharding_axis`.
@@ -1111,9 +1113,9 @@ def pack_sequences_per_host(
 ) -> Iterator[list[common.TrainExample]]:
   """Per-host learner counterpart of `pack_sequences`, with an agreed shape.
 
-  Under TUNIX_PER_HOST_LEARNER=1 each process packs only its own sequences, so
-  the number of packed rows differs between processes. Per mini-batch
-  (`sequences_per_update` process-local sequences) this:
+  Under the per-host learner (host-local rollout) each process packs only its
+  own sequences, so the number of packed rows differs between processes. Per
+  mini-batch (`sequences_per_update` process-local sequences) this:
 
   1. Packs locally, FFD, into rows of `max_token_budget` tokens: one segment
      per sequence, `[prompt | completion]`, positions restarting at 0.
@@ -1137,8 +1139,8 @@ def pack_sequences_per_host(
     sequences_per_update: Process-local sequences per mini-batch.
     pad_id: The rollout pad id (marks invalid tokens, fills padding).
     data_axis_size: Product of the actor-mesh sizes of `data_sharding_axis`.
-    leading_dim_factor: The factor `shard_input` applies to process-local rows
-      (the process count with TUNIX_PER_HOST_SAFE_LOGPS=1, else 1).
+    leading_dim_factor: The `leading_dim_factor` the packed chunks are passed
+      to `shard_input` with; the per-host learner uses the process count.
     max_segments_per_packed_row: As in `pack_sequences`.
     max_rows_per_shard: As in `per_host_pack_plan` (0 = one step).
     row_multiple: As in `per_host_pack_plan`.
