@@ -120,7 +120,7 @@ def prewarm_sandboxes(
           Iterable[dict[str, object]], itertools.islice(prewarm, None)
       )
   finally:
-    sandbox_utils.teardown_global_fleet()
+    sandbox_utils.teardown_global_fleet(reap_run=True)
 
 
 def prompt_items_context(
