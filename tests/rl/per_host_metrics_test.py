@@ -50,6 +50,8 @@ from absl.testing import absltest
 import numpy as np
 from tunix.perf import metrics as perf_metrics
 from tunix.rl import common
+from tunix.rl import per_host_routing
+from tunix.rl import per_host_routing_calibration
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
 from tunix.sft import metrics_logger
@@ -75,6 +77,42 @@ _BASE_LENGTH = {
 }
 _HIGH_REWARD = ("hello world", "input string")
 _LONG = 5  # Completions longer than this are "valid"; process 0 has none.
+# Recorded decode tokens per prompt for the calibrated job: its plan pairs
+# "hello world" with "My name", neither the stride nor the length-balanced
+# shard.
+_DECODE_HISTORY = {
+    "hello world": 1000.0,
+    "My name": 100.0,
+    "input string": 900.0,
+    "hello there": 200.0,
+}
+_ROUTING_SEED = 1
+
+
+def _calibration() -> dict[str, object]:
+  """A G=2 calibration of `_PROMPTS` with decode-dominated cost."""
+  return {
+      "G": _NUM_GENERATIONS,
+      "x_range": [5, 15],
+      "dbins": [6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+      "dhat_bin": [100.0] * 8,
+      "rhat_bin": [0.0] * 8,
+      "dhat_ood": 100.0,
+      "rhat_ood": 0.0,
+      "ood_margin": 0.1,
+      "ood_batch_frac_max": 0.25,
+      "nohist_frac_max": 0.5,
+      "kappa": 0.5,
+      "history": {
+          per_host_routing.prompt_key(prompt): [8, decode, 0.0]
+          for prompt, decode in _DECODE_HISTORY.items()
+      },
+      "tokens_per_char": 1.0,
+      "d_reliable": True,
+      "kappa_prefill": 1.0,
+      "scale": {"p": 20.0, "d": 1000.0, "r": 0.2, "t": 1020.0},
+      "weight": {"p": 0.02, "d": 1.0, "r": 0.0, "t": 0.1},
+  }
 
 
 class _Opaque:
@@ -503,6 +541,15 @@ def _run_learner_child(args):
     )
 
   logps_job = args["job"] == "logps"
+  # Routing paths are relative to the job's output directory.
+  routing = {
+      key: (
+          os.path.join(args["out_dir"], value)
+          if key in ("calibration_path", "record_dir")
+          else value
+      )
+      for key, value in args.get("routing", {}).items()
+  }
   devices = np.array(jax.devices()).reshape(2, 2)  # [process, local device]
   if logps_job:
     # Actor and rollout on different devices (local device 0 and 1 of every
@@ -534,6 +581,7 @@ def _run_learner_child(args):
       host_local_rollout=rl_engine_lib.HostLocalRolloutConfig(
           device_order="preserve",
           prompt_sharding=args.get("prompt_sharding", "stride"),
+          routing=rl_engine_lib.PerHostRoutingConfig(**routing),
       ),
   )
   rl_engine = rl_engine_lib.RLEngine(
@@ -751,6 +799,20 @@ _JOBS = {
         eval_prompts=[_PROMPTS],
         batch_sizes={},
         prompt_sharding="length_balanced",
+    ),
+    # Calibrated prompt routing (`_calibration`, written by the test) with
+    # observation recording.
+    "calibrated": dict(
+        beta=0.0,
+        prompts=_PROMPTS,
+        eval_prompts=[_PROMPTS],
+        batch_sizes={},
+        prompt_sharding="calibrated",
+        routing=dict(
+            calibration_path="calibration.json",
+            seed=_ROUTING_SEED,
+            record_dir="observations",
+        ),
     ),
     # Multi-controller weight publish only (no learner).
     "reshard": {},
@@ -1011,6 +1073,62 @@ class HostLocalPromptShardingTest(absltest.TestCase):
       for prompts in _rolled_out_prompts(result, "eval"):
         self.assertEqual(prompts, want)
       self.assertLen(result["trainer"]["loss"], _TRAIN_STEPS)
+
+  def test_calibrated_shards_are_rolled_out_and_recorded(self):
+    with tempfile.TemporaryDirectory() as out_dir:
+      path = os.path.join(out_dir, "calibration.json")
+      with open(path, "w", encoding="utf-8") as f:
+        json.dump(_calibration(), f)
+      calibration = per_host_routing.load_calibration(path)
+      results = _run_job(out_dir, job="calibrated")
+      observations, skipped = per_host_routing_calibration.read_observations(
+          [os.path.join(out_dir, "observations")]
+      )
+    shards, plan = per_host_routing.route_indices(
+        _PROMPTS,
+        _NUM_PROCESSES,
+        _NUM_GENERATIONS,
+        calibration,
+        _ROUTING_SEED,
+        "calibrated",
+    )
+    self.assertEqual(plan.policy_used, "calibrated")
+    # Neither the stride nor the length-balanced shard (as sets of rows), so
+    # the run would notice a fallback to either.
+    partition = sorted(map(sorted, shards))
+    self.assertNotIn(
+        partition,
+        [
+            sorted(map(sorted, [[0, 2], [1, 3]])),
+            sorted(
+                map(
+                    sorted,
+                    rl_learner.balanced_shard_indices(
+                        [len(p) for p in _PROMPTS], _NUM_PROCESSES
+                    ),
+                )
+            ),
+        ],
+    )
+    for process_id, result in enumerate(results):
+      want = [_PROMPTS[i] for i in shards[process_id]]
+      self.assertEqual(
+          _rolled_out_prompts(result, "train"), [want] * _TRAIN_STEPS
+      )
+      self.assertNotEmpty(_rolled_out_prompts(result, "eval"))
+      for prompts in _rolled_out_prompts(result, "eval"):
+        self.assertEqual(prompts, want)
+      self.assertLen(result["trainer"]["loss"], _TRAIN_STEPS)
+    # Every process recorded its own train rollouts (one line per prompt
+    # group and step) under one run id, process 0's.
+    self.assertEqual(skipped, 0)
+    self.assertLen({o.run for o in observations}, 1)
+    for process_id in range(_NUM_PROCESSES):
+      keys = [o.key for o in observations if o.process == process_id]
+      want = [
+          per_host_routing.prompt_key(_PROMPTS[i]) for i in shards[process_id]
+      ]
+      self.assertCountEqual(keys, want * _TRAIN_STEPS)
 
 
 class MultiControllerPublishTest(absltest.TestCase):
