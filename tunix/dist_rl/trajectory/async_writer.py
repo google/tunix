@@ -47,22 +47,26 @@ _BATCH_WAIT_STEP_UP_FRACTION: Final[float] = 0.2
 _BATCH_WAIT_STEP_DOWN_FRACTION: Final[float] = 0.04
 
 
+# Default maximum time in seconds `close()` waits for the worker thread to drain
+# queued writes before discarding remaining tasks.
+DEFAULT_CLOSE_TIMEOUT_S: Final[float] = 60.0
+
+
 @dataclasses.dataclass(frozen=True)
 class BatchConfig:
   """Configuration for adaptive worker write batching.
 
-  In normal operation (`batch_wait_s == 0.0`), the worker writes each task
-  immediately (`1` task per write) with zero waiting and zero batching. When a
-  backend reports a batchable contention or rate-limit error via
-  `_should_batch_on_error`, the worker increases `batch_wait_s` up to
-  `max_wait_s` and collects queued tasks into a batch up to `max_items`.
+  When `batch_wait_s == 0.0`, the worker drains any already-queued tasks up to
+  `max_items` with zero waiting so backlogged writes coalesce per trajectory.
+  On a batchable contention or rate-limit error (`_should_batch_on_error`),
+  `batch_wait_s` steps up toward `max_wait_s` to wait for more arrivals.
 
   Attributes:
-    max_items: Maximum number of `WriteTask` items collected into one batch when
-      batching is active. Defaults to 32.
+    max_items: Maximum number of `WriteTask` items collected into one batch.
+      Defaults to 32.
     max_wait_s: Upper bound in seconds on how long the worker waits for
-      additional tasks to accumulate when batching is active. Normal single-task
-      operation waits `0.0` seconds. Defaults to 0.25 seconds.
+      additional tasks when contention-driven waiting is active. Defaults to
+      0.25 seconds.
   """
 
   max_items: int = 32
@@ -319,17 +323,18 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
        lazily initialized under a thread lock on the first enqueue operation.
        This prevents unnecessary OS thread allocation in read-only processes.
 
-    4. Adaptive Contention-Driven Batching (AIMD on `batch_wait_s`):
+    4. Opportunistic Coalescing & Adaptive Contention-Driven Waiting:
        `BatchConfig` is active by default (`DEFAULT_BATCH_CONFIG`). In normal
-       operation (`batch_wait_s == 0.0`), the worker executes each task
-       immediately (`1` task per write) with zero waiting and zero batching
-       latency. When a backend subclass reports a batchable error via
-       `_should_batch_on_error`, `_increase_batch_wait` steps `batch_wait_s`
-       up by 20% of `max_wait_s` (up to `max_wait_s`), activating batch
-       collection via `queue.get(timeout=...)` up to `max_items`. Each
-       successful batch decays `batch_wait_s` by 4% of `max_wait_s` down to
-       `0.0` (5 clean batches per step-up, up to 25 clean batches from full
-       saturation).
+       operation (`batch_wait_s == 0.0`), the worker never artificially waits:
+       it writes single tasks immediately when the queue is idle and drains
+       already-queued tasks up to `max_items` via `get_nowait()` when backlogged
+       so stores can coalesce per-trajectory writes. When a backend subclass
+       reports a batchable error via `_should_batch_on_error`,
+       `_increase_batch_wait` steps `batch_wait_s` up by 20% of `max_wait_s`
+       (up to `max_wait_s`), adding a bounded `queue.get(timeout=...)` wait
+       window to collect more tasks per batch. Each successful batch decays
+       `batch_wait_s` by 4% of `max_wait_s` down to `0.0` (5 clean batches per
+       step-up, up to 25 clean batches from full saturation).
 
     5. Best-Effort Fault Tolerance:
        Persistence errors (e.g. disk full, transient network database errors)
@@ -369,11 +374,10 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       copy_step: If True, deep copies step objects before enqueuing to prevent
         caller mutations from leaking. Defaults to False (zero-copy step
         handover) to avoid synchronous GIL contention on rollout workers.
-      exclude_step_arrays: Names of step array fields that `_enqueue` drops
-        (via `Step.without_excluded_fields`) before queueing a step write.
-        Only the container type is checked here; field names are validated
-        against the step schema by the owning store. Defaults to keeping all
-        arrays.
+      exclude_step_arrays: Names of step array fields that `_enqueue` drops (via
+        `Step.without_excluded_fields`) before queueing a step write. Only the
+        container type is checked here; field names are validated against the
+        step schema by the owning store. Defaults to keeping all arrays.
 
     Raises:
       ValueError: If `max_queue_size` is not positive.
@@ -407,9 +411,10 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     self._queue: queue.Queue[_TaskT | None] = queue.Queue()
     # Lock protecting lazy thread spawning, queue admission, and closed state.
     self._lock = threading.Lock()
-    # Current adaptive batch wait time in seconds (`0.0` in normal single-task
-    # mode; scales up to `_batching.max_wait_s` on batchable errors and decays
-    # back to `0.0` across clean batches). Mutated only by the worker thread.
+    # Current adaptive batch wait time in seconds (`0.0` by default, where
+    # already-queued tasks still drain opportunistically without waiting; scales
+    # up to `_batching.max_wait_s` on batchable errors and decays back to `0.0`
+    # across clean batches). Mutated only by the worker thread.
     self._batch_wait_s: float = 0.0
     # Users are not expected to explicitly call close() on the writer, as its
     # lifecycle is managed automatically.
@@ -541,11 +546,10 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
   def _worker_loop(self) -> None:
     """Collects task batches from the queue and passes them to `_process_batch`.
 
-    In normal operation (`_batch_wait_s == 0.0`), collects a 1-task batch
-    immediately without waiting. When batching is active (`_batch_wait_s > 0`),
-    collects up to `max_items` or `_batch_wait_s`. Always calls `task_done()`
-    in a `finally` block for every dequeued item so `flush()` barriers never
-    hang.
+    Always drains already-queued tasks up to `max_items` with zero waiting, and
+    additionally waits up to `_batch_wait_s` when contention-driven batching is
+    active. Calls `task_done()` in a `finally` block for every dequeued item so
+    `flush()` barriers never hang.
     """
     try:
       while True:
@@ -569,6 +573,11 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
             self._queue.task_done()
     except Exception:  # pylint: disable=broad-exception-caught
       logging.exception("%s exited on an unhandled error.", self._thread_name)
+    finally:
+      self._on_worker_exit()
+
+  def _on_worker_exit(self) -> None:
+    """Lifecycle hook invoked on the worker thread before it terminates."""
 
   def _project_task_to_atif(self, task: _TaskT) -> bool:
     """Projects `task` to ATIF in-place, logging and returning False on error."""
@@ -579,8 +588,45 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       self._safe_log_task_error(task)
       return False
 
+  def _drain_queued_tasks(
+      self,
+      collected_tasks: list[_TaskT],
+      max_items: int,
+      *,
+      deadline: float | None = None,
+  ) -> bool:
+    """Appends queued tasks up to `max_items`; returns True if shutdown seen."""
+    while len(collected_tasks) < max_items:
+      try:
+        if deadline is None:
+          next_task = self._queue.get_nowait()
+        else:
+          remaining_wait_s = deadline - time.monotonic()
+          if remaining_wait_s <= 0.0:
+            break
+          next_task = self._queue.get(timeout=remaining_wait_s)
+      except queue.Empty:
+        break
+      if next_task is None:
+        # Re-queue the shutdown signal so this partial batch flushes first
+        # and the next loop iteration exits cleanly.
+        self._queue.put_nowait(None)
+        self._queue.task_done()
+        return True
+      collected_tasks.append(next_task)
+    return False
+
   def _collect_next_batch(self) -> list[_TaskT]:
-    """Waits for a task and collects up to `max_items` within `batch_wait_s`."""
+    """Waits for a task and collects up to `max_items` queued tasks.
+
+    Already-queued tasks are always drained opportunistically via `get_nowait()`
+    with zero added wait so backlogged writes coalesce immediately. When
+    adaptive batching is active (`_batch_wait_s > 0.0`) and the batch is not yet
+    full, waits up to `_batch_wait_s` for additional arrivals.
+
+    Returns:
+      The collected batch of write tasks, or an empty list on shutdown.
+    """
     # Wait until at least one task (or the `None` shutdown signal) arrives so
     # the worker thread sleeps when the queue is empty.
     first_task = self._queue.get()
@@ -589,26 +635,15 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       return []
 
     collected_tasks: list[_TaskT] = [first_task]
-    batch_wait_s = self._batch_wait_s
     max_items = self._batching.max_items
-    if batch_wait_s > 0.0 and max_items > 1:
-      batch_deadline = time.monotonic() + batch_wait_s
-      while len(collected_tasks) < max_items:
-        remaining_wait_s = batch_deadline - time.monotonic()
-        if remaining_wait_s <= 0.0:
-          break
-        try:
-          next_task = self._queue.get(timeout=remaining_wait_s)
-        except queue.Empty:
-          break
-        if next_task is None:
-          # Re-queue the shutdown signal so this partial batch flushes first
-          # and the next loop iteration exits cleanly.
-          self._queue.put_nowait(None)
-          self._queue.task_done()
-          break
-        collected_tasks.append(next_task)
-
+    if self._drain_queued_tasks(collected_tasks, max_items):
+      return collected_tasks
+    if self._batch_wait_s > 0.0 and len(collected_tasks) < max_items:
+      self._drain_queued_tasks(
+          collected_tasks,
+          max_items,
+          deadline=time.monotonic() + self._batch_wait_s,
+      )
     return collected_tasks
 
   def _safe_log_task_error(self, task: _TaskT) -> None:
@@ -708,7 +743,7 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       return
     self._queue.join()
 
-  def close(self, timeout: float | None = 5.0) -> None:
+  def close(self, timeout: float | None = DEFAULT_CLOSE_TIMEOUT_S) -> None:
     """Flushes pending writes and shuts down the background worker thread.
 
     Users are not expected to explicitly call close() on the writer, as its
@@ -724,7 +759,7 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
 
     Args:
       timeout: Maximum time in seconds to wait for the worker thread to
-        terminate. Defaults to 5.0 seconds.
+        terminate. Defaults to `DEFAULT_CLOSE_TIMEOUT_S`.
     """
     _LIVE_WRITERS.discard(self)
     with self._lock:

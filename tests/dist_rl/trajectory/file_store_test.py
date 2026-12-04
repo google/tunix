@@ -428,7 +428,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     """Verifies the step files of a trajectory are read at the same time."""
     for step in trajectory_testing.TRAJECTORY_2.steps:
       self.file_s.add_step(step, trajectory_testing.METADATA_2)
-    self.file_s.flush()
+      self.file_s.flush()
     # Each step read waits for all of them to start, so reading the steps one at
     # a time breaks the barrier. Passing it needs a read thread for each step.
     # Only step files are read as bytes, so the metadata read does not wait.
@@ -660,7 +660,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     """Verifies an error reading a step file fails the read with that error."""
     for step in trajectory_testing.TRAJECTORY_2.steps:
       self.file_s.add_step(step, trajectory_testing.METADATA_2)
-    self.file_s.flush()
+      self.file_s.flush()
     failing_path = self.file_s.get_step_path(
         trajectory_testing.TRAJECTORY_ID_2, 3
     )
@@ -871,7 +871,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
           ),
           meta,
       )
-    self.file_s.flush()
+      self.file_s.flush()
     last_step_path = self.file_s.get_step_path("missing_tail_traj", 3)
     path_cls = type(self.tmp_dir)
     orig_read_bytes = path_cls.read_bytes
@@ -914,9 +914,11 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     self.file_s.add_step(
         trajectory_testing.make_step(step_id=1, message="step 1"), meta
     )
+    self.file_s.flush()
     self.file_s.add_step(
         trajectory_testing.make_step(step_id=2, message="step 2"), meta
     )
+    self.file_s.flush()
     self.file_s.add_step(
         trajectory_testing.make_step(step_id=3, message="caf\u00e9"), meta
     )
@@ -1210,7 +1212,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     ]
     for step in steps:
       self.file_s.add_step(step, trajectory_testing.METADATA_1)
-    self.file_s.flush()
+      self.file_s.flush()
 
     traj_id = trajectory_testing.TRAJECTORY_ID_1
     traj_dir = self.file_s.get_trajectory_dir(traj_id)
@@ -2094,9 +2096,24 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     )
     if step_up and writer.batch_wait_s == 0.0:
       writer._increase_batch_wait()
-    for task in held_tasks:
-      orig_enqueue(task)
-    self.file_s.flush()
+    # Gate the worker's drain until all held tasks are queued so zero-wait
+    # draining always collects them in a single batch without racing.
+    all_enqueued = threading.Event()
+    orig_drain = writer._drain_queued_tasks
+
+    def gated_drain(*args: Any, **kwargs: Any) -> bool:
+      all_enqueued.wait(timeout=_CONCURRENT_READ_TIMEOUT_SECONDS)
+      return orig_drain(*args, **kwargs)
+
+    with mock.patch.object(
+        writer, "_drain_queued_tasks", side_effect=gated_drain
+    ):
+      try:
+        for task in held_tasks:
+          orig_enqueue(task)
+      finally:
+        all_enqueued.set()
+      self.file_s.flush()
 
   def test_add_step_in_batch_mode_writes_jsonl_chunk_and_coalesces_metadata_and_metrics(
       self,
@@ -2250,7 +2267,9 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     # Write steps 1 and 2 unbatched, then revise step 1 unbatched so the
     # highest persisted step ID stays 2 rather than regressing to 1.
     self.file_s.add_step(trajectory_testing.STEP_2_1, meta)
+    self.file_s.flush()
     self.file_s.add_step(trajectory_testing.STEP_2_2, meta)
+    self.file_s.flush()
     self.file_s.add_step(revised_step_1, meta)
     self.file_s.flush()
 
@@ -2595,6 +2614,210 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
             step_5.message,
         ],
     )
+
+  def test_reopened_store_single_write_then_zero_wait_batch_preserves_revisions(
+      self,
+  ) -> None:
+    traj_id = trajectory_testing.TRAJECTORY_ID_2
+    meta = trajectory_testing.METADATA_2
+    step_1, step_2, step_3, step_4, step_5 = (
+        trajectory_testing.TRAJECTORY_2.steps
+    )
+    with file_store.FileTrajectoryStore(root_dir=self.tmp_dir) as first_store:
+      for step in (step_1, step_2, step_3):
+        first_store.add_step(step, meta)
+        first_store.flush()
+    revised_step_1 = step_1.model_copy(update={"message": "step 1 revised"})
+    revised_step_2 = step_2.model_copy(update={"message": "step 2 revised"})
+    revised_step_3 = step_3.model_copy(update={"message": "step 3 revised"})
+
+    # Writing step 1 alone caches `_max_step_id_by_trajectory_id[traj_id] = 1`
+    # without seeding from disk; the subsequent zero-wait multi-step batch must
+    # still seed disk max step_id=3 so steps 2 and 3 overwrite their `.json`
+    # files instead of writing a chunk shadowed by the pre-existing files.
+    self.file_s.add_step(revised_step_1, meta)
+    self.file_s.flush()
+    with self._hold_batch(step_up=False):
+      self.file_s.add_step(revised_step_2, meta)
+      self.file_s.add_step(revised_step_3, meta)
+      self.file_s.add_step(step_4, meta)
+      self.file_s.add_step(step_5, meta)
+
+    self.assertEqual(self.file_s._writer.batch_wait_s, 0.0)
+    self.assertFalse(self.file_s.get_steps_chunk_path(traj_id, 2, 5).exists())
+    self.assertTrue(self.file_s.get_steps_chunk_path(traj_id, 4, 5).exists())
+    recovered = self.file_s.get_trajectories([traj_id])[traj_id]
+    self.assertEqual(
+        [s.message for s in recovered.steps],
+        [
+            "step 1 revised",
+            "step 2 revised",
+            "step 3 revised",
+            step_4.message,
+            step_5.message,
+        ],
+    )
+
+  def test_zero_wait_coalesces_backlogged_steps_and_metadata(self) -> None:
+    traj_id = trajectory_testing.TRAJECTORY_ID_2
+    meta_v1 = trajectory_testing.METADATA_2.model_copy(
+        update={"notes": "running"}
+    )
+    meta_v2 = trajectory_testing.METADATA_2.model_copy(
+        update={"notes": "completed"}
+    )
+    step_1, step_2, step_3, step_4, _ = trajectory_testing.TRAJECTORY_2.steps
+    first_write_started = threading.Event()
+    unblock_first_write = threading.Event()
+    self.addCleanup(unblock_first_write.set)
+    path_cls = type(self.tmp_dir)
+    orig_write_text = path_cls.write_text
+    first_step_tmp = (
+        self.file_s.get_trajectory_dir(traj_id) / ".step_000001.json.tmp"
+    )
+
+    def block_first_step_write(
+        path_self: epath.Path, *args: Any, **kwargs: Any
+    ) -> Any:
+      if path_self == first_step_tmp and not first_write_started.is_set():
+        first_write_started.set()
+        unblock_first_write.wait(timeout=_CONCURRENT_READ_TIMEOUT_SECONDS)
+      return orig_write_text(path_self, *args, **kwargs)
+
+    with mock.patch.object(
+        path_cls,
+        "write_text",
+        autospec=True,
+        side_effect=block_first_step_write,
+    ):
+      self.file_s.add_step(step_1, meta_v1)
+      self.assertTrue(
+          first_write_started.wait(timeout=_CONCURRENT_READ_TIMEOUT_SECONDS)
+      )
+      for step, meta in (
+          (step_2, meta_v1),
+          (step_3, meta_v1),
+          (step_4, meta_v2),
+      ):
+        self.file_s.add_step(step, meta)
+      self.file_s.update_metadata(meta_v2)
+      unblock_first_write.set()
+      self.file_s.flush()
+
+    self.assertEqual(self.file_s._writer.batch_wait_s, 0.0)
+    self.assertTrue(self.file_s.get_steps_chunk_path(traj_id, 2, 4).exists())
+    recovered = self.file_s.get_trajectories([traj_id])[traj_id]
+    self.assertEqual(recovered.notes, "completed")
+    self.assertEqual(recovered.steps, [step_1, step_2, step_3, step_4])
+
+  def test_batch_writes_distinct_trajectories_concurrently(self) -> None:
+    metas = [
+        trajectory_testing.make_metadata(
+            trajectory_id=f"parallel_traj_{idx}"
+        ).model_copy(update={"notes": f"final_{idx}"})
+        for idx in range(4)
+    ]
+    all_writes_started = threading.Event()
+    barrier = threading.Barrier(
+        len(metas),
+        action=all_writes_started.set,
+        timeout=_CONCURRENT_READ_TIMEOUT_SECONDS,
+    )
+    chunk_tmp_paths = {
+        self.file_s.get_trajectory_dir(m.trajectory_id)
+        / ".steps_000001_000002.jsonl.tmp"
+        for m in metas
+    }
+    path_cls = type(self.tmp_dir)
+    orig_write_text = path_cls.write_text
+
+    def write_text_with_barrier(
+        path_self: epath.Path, *args: Any, **kwargs: Any
+    ) -> Any:
+      if path_self in chunk_tmp_paths:
+        barrier.wait()
+      return orig_write_text(path_self, *args, **kwargs)
+
+    with (
+        mock.patch.object(
+            path_cls,
+            "write_text",
+            autospec=True,
+            side_effect=write_text_with_barrier,
+        ),
+        mock.patch.object(file_store, "_MAX_CACHED_METRICS", 2),
+        self._hold_batch(step_up=False),
+    ):
+      for meta in metas:
+        self.file_s.add_step(trajectory_testing.make_step(step_id=1), meta)
+        self.file_s.add_step(trajectory_testing.make_step(step_id=2), meta)
+        self.file_s.update_metrics(
+            meta.trajectory_id,
+            trajectory_lib.TrajectoryMetrics(
+                extra={"traj": meta.trajectory_id}
+            ),
+        )
+
+    self.assertTrue(all_writes_started.is_set())
+    self.assertLessEqual(len(self.file_s._writer._metrics_by_trajectory_id), 2)
+    traj_ids = [m.trajectory_id for m in metas]
+    trajs = self.file_s.get_trajectories(traj_ids)
+    metrics = self.file_s.get_trajectories_metrics(traj_ids)
+    for meta in metas:
+      traj = trajs[meta.trajectory_id]
+      self.assertEqual([s.step_id for s in traj.steps], [1, 2])
+      self.assertEqual(traj.notes, meta.notes)
+      self.assertEqual(
+          metrics[meta.trajectory_id].extra, {"traj": meta.trajectory_id}
+      )
+
+    with self.assertNoLogs(level=logging.WARNING):
+      self.file_s.close()
+    self.assertEmpty([
+        thread.name
+        for thread in threading.enumerate()
+        if thread.name.startswith(file_store._WRITE_THREAD_NAME_PREFIX)
+    ])
+
+  def test_batch_falls_back_to_inline_writes_when_executor_rejects_submit(
+      self,
+  ) -> None:
+    metas = [
+        trajectory_testing.make_metadata(
+            trajectory_id=f"shutdown_traj_{idx}"
+        ).model_copy(update={"notes": f"done_{idx}"})
+        for idx in range(3)
+    ]
+    real_executor = self.file_s._writer._get_write_executor()
+    orig_submit = real_executor.submit
+    submit_calls = 0
+
+    def reject_after_first_submit(*args: Any, **kwargs: Any) -> Any:
+      nonlocal submit_calls
+      submit_calls += 1
+      if submit_calls > 1:
+        raise RuntimeError(
+            "cannot schedule new futures after interpreter shutdown"
+        )
+      return orig_submit(*args, **kwargs)
+
+    with (
+        mock.patch.object(
+            real_executor, "submit", side_effect=reject_after_first_submit
+        ),
+        self._hold_batch(step_up=False),
+    ):
+      for meta in metas:
+        self.file_s.add_step(trajectory_testing.make_step(step_id=1), meta)
+        self.file_s.add_step(trajectory_testing.make_step(step_id=2), meta)
+
+    self.assertEqual(submit_calls, 2)
+    self.assertEqual(self.file_s._writer.batch_wait_s, 0.0)
+    trajs = self.file_s.get_trajectories([m.trajectory_id for m in metas])
+    for meta in metas:
+      traj = trajs[meta.trajectory_id]
+      self.assertEqual([s.step_id for s in traj.steps], [1, 2])
+      self.assertEqual(traj.notes, meta.notes)
 
 
 class FileTrajectoryStoreMetadataClsTest(
