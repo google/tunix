@@ -432,7 +432,7 @@ class WorkerRegistryTest(absltest.TestCase):
 
     # `_is_remote_worker_alive` catches `Exception`, which would swallow
     # assertions inside the probe, so record observations and assert below.
-    evicted_during_probe: list[str | None] = []
+    evicted_during_probe: list[datatypes.WorkerInfo | None] = []
 
     def _evict_during_probe(method_name):
       del method_name
@@ -454,7 +454,9 @@ class WorkerRegistryTest(absltest.TestCase):
     registry.register_from_hostname("hostA", 0, meta_race_a)
     registry.register_from_hostname("hostB", 0, meta_race_b)
     probe_rollout.submit.assert_called_once_with("heartbeat")
-    self.assertEqual(evicted_during_probe, ["rollout-race"])
+    self.assertLen(evicted_during_probe, 1)
+    assert evicted_during_probe[0] is not None
+    self.assertEqual(evicted_during_probe[0].worker_id, "rollout-race")
     old_rollout.sync_close.assert_called_once()
     probe_rollout.sync_close.assert_called_once()
     new_rollout.sync_close.assert_not_called()
@@ -589,7 +591,9 @@ class WorkerRegistryTest(absltest.TestCase):
     h1 = mock.MagicMock(spec=remote_execution.ActorHandle)
     registry.register_handle("w0", [datatypes.Role.ROLLOUT], h0)
 
-    self.assertEqual(registry.unregister_handle(h0), "w0")
+    evicted = registry.unregister_handle(h0)
+    assert evicted is not None
+    self.assertEqual(evicted.worker_id, "w0")
     self.assertNotIn("w0", registry)
     h0.sync_close.assert_called_once()
 
@@ -652,7 +656,9 @@ class WorkerRegistryTest(absltest.TestCase):
     )
     self.assertEqual(registry.handles(datatypes.Role.ROLLOUT), [h0])
 
-    self.assertEqual(registry.unregister_handle(h0), "w0")
+    evicted = registry.unregister_handle(h0)
+    assert evicted is not None
+    self.assertEqual(evicted.worker_id, "w0")
     self.assertEmpty(registry.handles(datatypes.Role.ROLLOUT))
 
     # A restarted worker re-registering under the same id enters REGISTERED and
@@ -804,7 +810,9 @@ class WorkerRegistryTest(absltest.TestCase):
     h_new.sync_close.assert_not_called()
 
     # The current handle succeeds.
-    self.assertEqual(registry.unregister_handle(h_new), "r0")
+    evicted = registry.unregister_handle(h_new)
+    assert evicted is not None
+    self.assertEqual(evicted.worker_id, "r0")
     self.assertNotIn("r0", registry)
     h_new.sync_close.assert_called_once()
 
@@ -1031,6 +1039,175 @@ class WorkerRegistryTest(absltest.TestCase):
     self.assertIs(registry.handle("trainer-0"), h_trainer_1)
     h_trainer_1.sync_close.assert_not_called()
     h_trainer_dup.sync_close.assert_called_once()
+
+  def _tpu_info(
+      self, num_chips: int, pool_id: str, family: str = "v6e"
+  ) -> datatypes.AcceleratorInfo:
+    return datatypes.AcceleratorInfo(
+        accelerator_kind="tpu",
+        family=family,
+        num_chips=num_chips,
+        num_devices=num_chips,
+        devices_per_chip=1,
+        pool_id=pool_id,
+    )
+
+  def test_chip_counts_deduplicate_fused_and_colocated_pools_and_fail_fast(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    # Fused trainer + reference worker (8 chips, exclusive pool).
+    h_fused = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "fused-0", [datatypes.Role.ACTOR, datatypes.Role.REFERENCE], h_fused
+    )
+    self.assertTrue(
+        registry.set_accelerator_info(
+            "fused-0",
+            self._tpu_info(8, "worker:fused-0"),
+            expected_handle=h_fused,
+        )
+    )
+    # Stale handle is ignored without mutating state.
+    h_stale = mock.MagicMock(spec=remote_execution.ActorHandle)
+    self.assertFalse(
+        registry.set_accelerator_info(
+            "fused-0",
+            self._tpu_info(4, "worker:fused-0"),
+            expected_handle=h_stale,
+        )
+    )
+    self.assertEqual(registry.info("fused-0").accelerator_info.num_chips, 8)
+    worker_registry_testing.set_status(
+        registry, "fused-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+
+    # Two separate colocated processes sharing one 4-chip pool: trainer ACTIVE
+    # and rollout PENDING_WEIGHT_SYNC -> pool resolves to ACTIVE in `all`.
+    h_col_t = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_col_r = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("col-trainer", [datatypes.Role.ACTOR], h_col_t)
+    registry.register_handle("col-rollout", [datatypes.Role.ROLLOUT], h_col_r)
+    shared_pool = "colocated:host0:0,1,2,3"
+    registry.set_accelerator_info(
+        "col-trainer",
+        self._tpu_info(4, shared_pool),
+        expected_handle=h_col_t,
+    )
+    registry.set_accelerator_info(
+        "col-rollout",
+        self._tpu_info(4, shared_pool),
+        expected_handle=h_col_r,
+    )
+    worker_registry_testing.set_status(
+        registry, "col-trainer", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry,
+        "col-rollout",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+
+    counts = registry.chip_counts()
+    self.assertEqual(counts[("trainer", "active")], 12)
+    self.assertEqual(counts[("reference", "active")], 8)
+    self.assertEqual(counts[("rollout", "active")], 0)
+    self.assertEqual(counts[("rollout", "pending_weight_sync")], 4)
+    # Cluster total counts fused-0 (8) + shared_pool (4, ACTIVE beats PENDING).
+    self.assertEqual(counts[("all", "active")], 12)
+    self.assertEqual(counts[("all", "pending_weight_sync")], 0)
+
+    # A conflicting chip count in the same shared pool fails fast.
+    h_bad = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("col-bad", [datatypes.Role.REFERENCE], h_bad)
+    with self.assertRaisesRegex(ValueError, "AcceleratorInfo mismatch"):
+      registry.set_accelerator_info(
+          "col-bad",
+          self._tpu_info(8, shared_pool),
+          expected_handle=h_bad,
+      )
+
+  def test_flushed_chip_seconds_integrates_mid_step_surge_and_logs_transitions(
+      self,
+  ):
+    now = [100.0]
+    registry = worker_registry.WorkerRegistry(clock=lambda: now[0])
+
+    # Initial 16 active rollout chips + 48 pending rollout chips.
+    h_r0 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_r1 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("r0", [datatypes.Role.ROLLOUT], h_r0)
+    registry.register_handle("r1", [datatypes.Role.ROLLOUT], h_r1)
+    registry.set_accelerator_info(
+        "r0", self._tpu_info(16, "worker:r0"), expected_handle=h_r0
+    )
+    registry.set_accelerator_info(
+        "r1", self._tpu_info(48, "worker:r1"), expected_handle=h_r1
+    )
+    with self.assertLogs(level="INFO") as logs:
+      worker_registry_testing.set_status(
+          registry, "r0", worker_registry.AdmissionStatus.ACTIVE
+      )
+      worker_registry_testing.set_status(
+          registry, "r1", worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC
+      )
+    self.assertTrue(
+        any(
+            "[cluster-chips]" in line and "active_total=0->16" in line
+            for line in logs.output
+        )
+    )
+
+    start_secs, start_ts = registry.chip_seconds_snapshot()
+    # 90 seconds at 16 active chips, then promote r1 (+48 -> 64) for 10 seconds.
+    now[0] = 190.0
+    registry.set_status(
+        "r1",
+        worker_registry.AdmissionStatus.ACTIVE,
+        expected_handle=h_r1,
+        expected_status=worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    now[0] = 200.0
+    end_secs, end_ts = registry.chip_seconds_snapshot()
+    dt = end_ts - start_ts
+    self.assertAlmostEqual(dt, 100.0)
+    self.assertAlmostEqual(
+        (end_secs["rollout"] - start_secs["rollout"]) / dt, 20.8
+    )
+    self.assertAlmostEqual((end_secs["all"] - start_secs["all"]) / dt, 20.8)
+
+    # Crash-restart displacement under same worker_id drops active chips and
+    # logs.
+    h_r1_restarted = mock.MagicMock(spec=remote_execution.ActorHandle)
+    with self.assertLogs(level="INFO") as displace_logs:
+      registry.register_handle(
+          "r1", [datatypes.Role.ROLLOUT], h_r1_restarted, override=True
+      )
+    self.assertTrue(
+        any(
+            "[cluster-chips] event=displace worker=r1" in line
+            and "active_total=64->16 (-48)" in line
+            for line in displace_logs.output
+        )
+    )
+    self.assertEqual(registry.chip_counts()[("rollout", "active")], 16)
+
+    # Evicting remaining active worker drops counts to 0 and returns WorkerInfo.
+    with self.assertLogs(level="INFO") as evict_logs:
+      evicted = registry.unregister_handle(h_r0)
+    assert evicted is not None
+    self.assertEqual(evicted.worker_id, "r0")
+    assert evicted.accelerator_info is not None
+    self.assertEqual(evicted.accelerator_info.num_chips, 16)
+    self.assertEqual(registry.chip_counts()[("rollout", "active")], 0)
+    self.assertEqual(registry.chip_counts()[("all", "active")], 0)
+    self.assertTrue(
+        any(
+            "[cluster-chips] event=evict worker=r0" in line
+            and "active_total=16->0 (-16)" in line
+            for line in evict_logs.output
+        )
+    )
 
 
 if __name__ == "__main__":

@@ -1677,6 +1677,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
 
   def test_stop_abort_does_not_block_on_step_lock(self):
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 0
     worker = TorchTitanTrainerWorker(engine=mock_engine)
     worker.start()
@@ -1698,6 +1699,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
 
   def test_spmd_broken_poisons_subsequent_calls_after_broadcast_failure(self):
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 1
     mock_engine.update.side_effect = RuntimeError("boom after broadcast")
     mock_pg = mock.MagicMock()
@@ -1762,6 +1764,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
 
   def test_rank0_rejects_empty_prompt_before_broadcast_without_poisoning(self):
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 1
     mock_pg = mock.MagicMock()
     mock_dp_pg = mock.MagicMock()
@@ -1802,6 +1805,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
       self,
   ):
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 1
     mock_exporter = mock.MagicMock()
     worker = TorchTitanTrainerWorker(
@@ -1816,6 +1820,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
 
   def test_prepare_weight_sync_failure_transitions_to_error(self):
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 1
     mock_engine.export_hf_state_dict.side_effect = RuntimeError("export boom")
     worker = TorchTitanTrainerWorker(engine=mock_engine)
@@ -2217,6 +2222,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
   def test_checkpoint_save_and_restore_reject_multihost_local_world_size(self):
     ckpt_dir = self.create_tempdir("multihost_ckpt").full_path
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 0
     mock_engine.train_step = 1
     mock_engine.config = TorchTitanEngineConfig(
@@ -2239,6 +2245,36 @@ class TorchTitanWorkerTest(absltest.TestCase):
       mock_bcast.assert_not_called()
       mock_engine.save_dcp_checkpoint.assert_not_called()
       mock_engine.load_dcp_checkpoint.assert_not_called()
+
+  def test_initialize_reports_explicit_and_fails_fast_on_unconfigured_non_cpu(
+      self,
+  ):
+    explicit = datatypes.AcceleratorInfo(
+        accelerator_kind="tpu",
+        family="v7x",
+        num_chips=4,
+        num_devices=8,
+        devices_per_chip=2,
+        pool_id="worker:tt-0",
+    )
+    mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cuda", 0)
+    worker = TorchTitanTrainerWorker(
+        engine=mock_engine,
+        worker_id="tt-0",
+        accelerator_info=explicit,
+    )
+    resp = worker.initialize()
+    self.assertEqual(
+        resp.metadata[datatypes.ACCELERATOR_INFO_METADATA_KEY], explicit
+    )
+
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(torch.cuda, "is_available", return_value=False),
+        self.assertRaisesRegex(ValueError, "Non-CPU TorchTitan worker"),
+    ):
+      TorchTitanTrainerWorker(engine=mock_engine, worker_id="tt-1")
 
 
 if __name__ == "__main__":

@@ -1339,6 +1339,7 @@ class StandardRLProgram(RLProgram):
       step_times: step_telemetry.StepTimes | None = None,
       reward_log_metrics: Sequence[RewardLogMetrics] = (),
       trainer_data_waits: Sequence[tuple[float, float | None]] = (),
+      step_chip_start: tuple[Mapping[str, float], float] | None = None,
   ) -> dict[str, Any]:
     """Logs rollout, reward, trainer, and orchestrator metrics.
 
@@ -1549,6 +1550,10 @@ class StandardRLProgram(RLProgram):
       self._log_metric(tag, val, log_step)
     if self.engine is not None:
       for tag, val in self.engine.fault_tolerance_metrics().items():
+        self._log_metric(tag, val, log_step)
+      for tag, val in self.engine.cluster_chip_metrics(
+          start_snapshot=step_chip_start
+      ).items():
         self._log_metric(tag, val, log_step)
     if padding_stats:
       for tag, val in batch_assembly.summarize_padding_stats(
@@ -1996,6 +2001,11 @@ class StandardRLProgram(RLProgram):
       while self.max_steps is None or self._step < self.max_steps:
         current_step = self._step
         step_start_time = time.monotonic()
+        step_chip_start = (
+            self.engine.chip_seconds_snapshot()
+            if self.engine is not None
+            else None
+        )
         step_times = step_telemetry.StepTimes()
         last_train_end_mono = 0.0
         # Latest rollout-ready monotonic time among the groups consumed so far:
@@ -2312,6 +2322,7 @@ class StandardRLProgram(RLProgram):
             step_times=step_times,
             reward_log_metrics=step_reward_log_metrics,
             trainer_data_waits=trainer_data_waits,
+            step_chip_start=step_chip_start,
         )
         del filtered_groups
         self._log_consumed_trajectories(

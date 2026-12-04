@@ -2931,6 +2931,82 @@ class DistributedRLEngineTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_cluster_chip_metrics_computes_live_and_step_avg_chips(self):
+    now = [10.0]
+    registry = worker_registry.WorkerRegistry(clock=lambda: now[0])
+    h_t = MockActorHandle()
+    h_r0 = MockActorHandle()
+    h_r1 = MockActorHandle()
+    registry.register_handle("trainer-0", [datatypes.Role.ACTOR], h_t)
+    registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], h_r0)
+    registry.register_handle("rollout-1", [datatypes.Role.ROLLOUT], h_r1)
+    registry.set_accelerator_info(
+        "trainer-0",
+        datatypes.AcceleratorInfo(
+            accelerator_kind="tpu",
+            family="v7x",
+            num_chips=8,
+            num_devices=16,
+            devices_per_chip=2,
+            pool_id="worker:trainer-0",
+        ),
+        expected_handle=h_t,
+    )
+    registry.set_accelerator_info(
+        "rollout-0",
+        datatypes.AcceleratorInfo(
+            accelerator_kind="tpu",
+            family="v6e",
+            num_chips=16,
+            num_devices=16,
+            devices_per_chip=1,
+            pool_id="worker:rollout-0",
+        ),
+        expected_handle=h_r0,
+    )
+    registry.set_accelerator_info(
+        "rollout-1",
+        datatypes.AcceleratorInfo(
+            accelerator_kind="tpu",
+            family="v6e",
+            num_chips=48,
+            num_devices=48,
+            devices_per_chip=1,
+            pool_id="worker:rollout-1",
+        ),
+        expected_handle=h_r1,
+    )
+    worker_registry_testing.set_status(
+        registry, "trainer-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry,
+        "rollout-1",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+
+    engine = distributed_rl_engine.DistributedRLEngine(registry=registry)
+    start_snap = engine.chip_seconds_snapshot()
+    now[0] = 100.0
+    registry.set_status(
+        "rollout-1",
+        worker_registry.AdmissionStatus.ACTIVE,
+        expected_handle=h_r1,
+        expected_status=worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    now[0] = 110.0
+    metrics = engine.cluster_chip_metrics(start_snapshot=start_snap)
+    self.assertEqual(metrics["cluster/chips/active_total"], 72.0)
+    self.assertEqual(metrics["cluster/chips/active/trainer"], 8.0)
+    self.assertEqual(metrics["cluster/chips/active/rollout"], 64.0)
+    self.assertEqual(metrics["cluster/chips/pending_weight_sync/rollout"], 0.0)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg/trainer"], 8.0)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg/rollout"], 20.8)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg_total"], 28.8)
+
   def test_engine_enforces_rollout_capacity_floor_across_init_poll_and_sync(
       self,
   ):

@@ -36,6 +36,7 @@ import torch.distributed as dist
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.weight_sync import basic_handler
 from tunix.dist_rl.worker import abstract_worker
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 from tunix.experimental.torchtitan.engine import reject_unsupported_payload
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
 from tunix.rl import algorithm_config
@@ -211,6 +212,32 @@ def _prune_old_checkpoints(
       _remove_tree_epath(d)
 
 
+def _default_torchtitan_accelerator_info(
+    engine: TorchTitanEngine,
+    *,
+    worker_id: str,
+    world_size: int,
+) -> datatypes.AcceleratorInfo:
+  """Derives `AcceleratorInfo` from a live `TorchTitanEngine` device & env."""
+  device_type = engine.device.type
+  if device_type == "cpu":
+    return accelerator_info_lib.cpu_accelerator_info(
+        worker_id, num_devices=world_size
+    )
+  raw_dpc = os.environ.get("TORCH_TPU_DEVICES_PER_CHIP", "").strip()
+  accel_type = os.environ.get("TPU_ACCELERATOR_TYPE", "").strip() or None
+  if accel_type is None and device_type == "cuda" and torch.cuda.is_available():
+    accel_type = str(torch.cuda.get_device_name(0))
+  return accelerator_info_lib.accelerator_info_from_torch_env(
+      worker_id=worker_id,
+      world_size=world_size,
+      device_type=device_type,
+      accelerator_family=os.environ.get("TORCH_TPU_FAMILY", "").strip() or None,
+      accelerator_type=accel_type,
+      devices_per_chip=int(raw_dpc) if raw_dpc else None,
+  )
+
+
 class TorchTitanTrainerWorker(abstract_worker.Worker):
   """Trainer worker running on Rank 0 of a multi-process TorchTitan cluster."""
 
@@ -221,12 +248,24 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
       dp_pg: dist.ProcessGroup | None = None,
       worker_id: str = "trainer_0",
       weight_sync_exporter: basic_handler.BasicSourceExporter | None = None,
+      accelerator_info: datatypes.AcceleratorInfo | None = None,
   ):
     super().__init__()
     self._engine = engine
     self._control_pg = control_pg
     self._dp_pg = dp_pg
     self._worker_id = worker_id
+    world_size = (
+        dist.get_world_size(dp_pg)
+        if dp_pg is not None and dist.is_initialized()
+        else int(os.environ.get("WORLD_SIZE", "1"))
+    )
+    if accelerator_info is not None:
+      self._accelerator_info = accelerator_info
+    else:
+      self._accelerator_info = _default_torchtitan_accelerator_info(
+          engine, worker_id=worker_id, world_size=world_size
+      )
     self._state = WorkerState.PENDING
     self._step_lock = threading.Lock()
     self._spmd_broken = False
@@ -299,7 +338,11 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
   @abstract_worker.offload_to_thread
   def initialize(self) -> datatypes.Response:
     self._state = WorkerState.READY
-    return self._response(initialized=True, ready=True)
+    return self._response(
+        initialized=True,
+        ready=True,
+        **{datatypes.ACCELERATOR_INFO_METADATA_KEY: self._accelerator_info},
+    )
 
   @abstract_worker.offload_to_thread
   def set_target_state(self, target_state: Any) -> datatypes.Response:

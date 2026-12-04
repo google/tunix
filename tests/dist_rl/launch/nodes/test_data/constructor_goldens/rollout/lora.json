@@ -157,6 +157,8 @@
       "tunix.dist_rl.rollout.vllm_sampler.VllmSampler": {
         "kwargs": {
           "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()#2>",
+          "expected_accelerator": "tpu",
+          "pool_id": "worker:rollout-0",
           "server_id": "rollout-0"
         }
       }
@@ -231,7 +233,8 @@
           "model": "Qwen/Qwen3-1.7B",
           "tensor_parallel_size": 4,
           "tokenizer": "/models/tokenizer",
-          "trust_remote_code": true
+          "trust_remote_code": true,
+          "worker_extension_cls": "tunix.dist_rl.worker.accelerator_info.VllmAcceleratorInfoExtension"
         }
       }
     }

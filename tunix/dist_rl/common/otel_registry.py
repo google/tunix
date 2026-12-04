@@ -30,7 +30,7 @@ from typing import Literal, get_args
 import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
-Role = Literal["rollout", "trainer"]
+Role = Literal["cluster", "rollout", "trainer"]
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
     "REDUCE_SUM",
@@ -70,6 +70,7 @@ DEFAULT_AGGREGATIONS: Mapping[Kind, tuple[tuple[Aligner, Reducer], ...]] = {
 }
 
 ROLE_TITLES: Mapping[Role, str] = {
+    "cluster": "Cluster Capacity",
     "rollout": "Rollout Worker",
     "trainer": "Trainer Worker",
 }
@@ -440,5 +441,22 @@ ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC = register(
             " vLLM stats are unavailable or the worker is stopped."
         ),
         y_label="preemptions/s",
+    )
+)
+CLUSTER_ALLOCATED_CHIPS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.cluster.allocated_chips",
+        kind="gauge",
+        role="cluster",
+        unit="{chip}",
+        description=(
+            "Live Orchestrator-managed physical accelerator chips by canonical"
+            " compute role (plus pool-deduplicated 'all') and post-bring-up"
+            " admission status."
+        ),
+        group_by=("role", "status"),
+        y_label="chips",
+        plot_type="LINE",
+        aggregations=(("ALIGN_MEAN", "REDUCE_MEAN"),),
     )
 )

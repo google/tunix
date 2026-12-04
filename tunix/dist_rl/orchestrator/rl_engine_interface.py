@@ -367,6 +367,18 @@ class AbstractRLEngine(Protocol):
     """Returns fault-tolerance metrics (`ft/*`) to log with each train step."""
     ...
 
+  def chip_seconds_snapshot(self) -> tuple[dict[str, float], float]:
+    """Returns `(cumulative_active_chip_seconds_by_role, monotonic_ts)`."""
+    ...
+
+  def cluster_chip_metrics(
+      self,
+      *,
+      start_snapshot: tuple[Mapping[str, float], float] | None = None,
+  ) -> Mapping[str, float]:
+    """Returns live and step-averaged cluster chip metrics (`cluster/chips/*`)."""
+    ...
+
   async def save_checkpoint(
       self,
       role: datatypes.Role = datatypes.Role.ACTOR,

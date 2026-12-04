@@ -30,6 +30,7 @@ import jaxtyping
 import numpy as np
 import transformers
 from tunix.common import configs
+from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.rollout.raiden_weight_sync_mixin import (
     DestinationWeightSyncMixin,
@@ -38,6 +39,7 @@ from tunix.dist_rl.weight_sync import basic_delegate
 from tunix.dist_rl.weight_sync import basic_handler
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
 from tunix.dist_rl.weight_sync import weight_sync
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 from tunix.generate import mappings
 from tunix.generate import tokenizer_adapter as tok_adapter
 from tunix.generate import utils as generate_utils
@@ -89,6 +91,10 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
       raiden_sync_delegate: (
           raiden_weight_sync_delegate.RaidenWeightSyncDelegate | None
       ) = None,
+      *,
+      pool_id: str | None = None,
+      expected_accelerator: str | None = None,
+      accelerator_info: datatypes.AcceleratorInfo | None = None,
   ):
     """Initializes the sampler.
 
@@ -103,12 +109,26 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
         engine.
       raiden_sync_delegate: Destination delegate to use instead of building a
         Raiden one; required when `config.weight_sync_mode` is FS.
+      pool_id: Optional deterministic physical chip-pool identifier for
+        colocated deduplication; defaults to `"worker:<server_id>"`.
+      expected_accelerator: Optional expected accelerator kind (`"tpu"`,
+        `"gpu"`, or `"cpu"`) checked against runtime devices.
+      accelerator_info: Optional explicit `AcceleratorInfo` override; defaults
+        to probing JAX devices or querying Ray workers over `collective_rpc`.
     """
     self.server_id = server_id
     self.tokenizer = tok_adapter.TokenizerAdapter(tokenizer)
     self.config: configs.RolloutConfig = config
     self._mesh = mesh
     self.vllm_sampler: generate_vllm_lib.VllmSampler | None = None
+    self._pool_id = (
+        pool_id
+        if pool_id is not None
+        else accelerator_info_lib.worker_pool_id(server_id)
+    )
+    self._expected_accelerator = expected_accelerator
+    self._accelerator_info = accelerator_info
+    self._is_ray_backend: bool = False
     self.max_concurrency = max_concurrency
     self._executor = futures.ThreadPoolExecutor(
         max_workers=self.max_concurrency,
@@ -223,6 +243,9 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
     multihost_backend = os.environ.get("TPU_MULTIHOST_BACKEND", "")
     if multihost_backend:
       engine_kwargs["distributed_executor_backend"] = multihost_backend
+      engine_kwargs["worker_extension_cls"] = (
+          accelerator_info_lib.VLLM_WORKER_EXTENSION_CLS
+      )
     if config.seed is not None:
       engine_kwargs["seed"] = config.seed
     engine_kwargs.update(extra_kwargs)
@@ -277,6 +300,48 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
     self.vllm_sampler = vllm_lib.VllmSampler(
         tokenizer=self.tokenizer, config=vllm_config
     )
+    self._is_ray_backend = multihost_backend.lower() == "ray"
+
+  def _collect_accelerator_info(
+      self, *, is_ray: bool
+  ) -> datatypes.AcceleratorInfo:
+    """Collects verified physical chip inventory for local or Ray vLLM."""
+    if not is_ray:
+      return accelerator_info_lib.accelerator_info_from_jax_devices(
+          jax.devices(),
+          pool_id=self._pool_id,
+          expected_accelerator=self._expected_accelerator,
+      )
+    sampler = self._require_vllm_sampler()
+    driver = getattr(sampler, "_driver", None)
+    engine = getattr(driver, "llm_engine", None) if driver is not None else None
+    if engine is None:
+      engine = getattr(sampler, "llm", None)
+    if engine is None or not hasattr(engine, "collective_rpc"):
+      raise RuntimeError(
+          f"InprocessVllmSampler [{self.server_id}] Ray backend does not"
+          " expose collective_rpc to query worker devices."
+      )
+    per_worker = engine.collective_rpc(
+        accelerator_info_lib.VLLM_DEVICE_RECORDS_RPC
+    )
+    records = accelerator_info_lib.device_records_from_rpc_results(per_worker)
+    return accelerator_info_lib.accelerator_info_from_device_records(
+        records,
+        pool_id=self._pool_id,
+        expected_accelerator=self._expected_accelerator,
+        deduplicate=True,
+    )
+
+  def accelerator_info(self) -> datatypes.AcceleratorInfo | None:
+    """Returns verified physical chip inventory once initialized."""
+    if self._accelerator_info is None:
+      if self.vllm_sampler is None:
+        return None
+      self._accelerator_info = self._collect_accelerator_info(
+          is_ray=self._is_ray_backend
+      )
+    return self._accelerator_info
 
   def _require_vllm_sampler(self) -> generate_vllm_lib.VllmSampler:
     if self.vllm_sampler is None:

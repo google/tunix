@@ -91,6 +91,49 @@ class LifecycleDriver:
     with self._late_lock:
       return self._bring_up_failures_total
 
+  def _sync_accelerator_info(
+      self,
+      worker_id: str,
+      handle: remote_execution.ActorHandle,
+      resp: Any,
+  ) -> None:
+    """Stores verified `AcceleratorInfo` from a lifecycle response if present."""
+    if not isinstance(resp, datatypes.Response):
+      return
+    acc_info = resp.metadata.get(datatypes.ACCELERATOR_INFO_METADATA_KEY)
+    if acc_info is None:
+      return
+    if not self._registry.set_accelerator_info(
+        worker_id, acc_info, expected_handle=handle
+    ):
+      raise RuntimeError(
+          f"worker {worker_id!r} was unregistered or re-registered"
+          " with a different handle during bring-up"
+      )
+
+  def _require_accelerator_info(
+      self, resolved_targets: Sequence[WorkerTarget]
+  ) -> None:
+    """Fails fast if any target lost its handle or omitted AcceleratorInfo."""
+    for info, handle in resolved_targets:
+      try:
+        current_info = self._registry.info(info.worker_id)
+        current_handle = self._registry.handle(info.worker_id)
+      except KeyError as exc:
+        raise RuntimeError(
+            f"worker {info.worker_id!r} was unregistered during bring-up"
+        ) from exc
+      if current_handle is not handle:
+        raise RuntimeError(
+            f"worker {info.worker_id!r} was re-registered with a different"
+            " handle during bring-up"
+        )
+      if current_info.accelerator_info is None:
+        raise RuntimeError(
+            f"worker {info.worker_id!r} completed bring-up without reporting"
+            f" metadata[{datatypes.ACCELERATOR_INFO_METADATA_KEY!r}]."
+        )
+
   def _run_bring_up_phases(
       self,
       resolved_targets: Sequence[WorkerTarget],
@@ -114,11 +157,17 @@ class LifecycleDriver:
             f"worker {info.worker_id!r} was unregistered or re-registered"
             " with a different handle during bring-up"
         )
+      self._sync_accelerator_info(info.worker_id, handle, resp)
       logging.info(
           "Lifecycle bring-up: worker %r finished initialize in %.2fs.",
           info.worker_id,
           time.monotonic() - t0,
       )
+
+    def _start_worker(target: WorkerTarget) -> None:
+      info, handle = target
+      resp = handle.submit("start")
+      self._sync_accelerator_info(info.worker_id, handle, resp)
 
     worker_ids = [info.worker_id for info, _ in resolved_targets]
     with concurrent.futures.ThreadPoolExecutor(
@@ -133,7 +182,9 @@ class LifecycleDriver:
         )
       list(pool.map(_init_worker, resolved_targets))
       if self._verify_fn is not None:
-        self._verify_fn([info for info, _ in resolved_targets])
+        self._verify_fn([
+            self._registry.info(info.worker_id) for info, _ in resolved_targets
+        ])
       per_worker_dummy: Mapping[str, Any] = {}
       if pre_compile_fn is not None:
         resolved_dummies = pre_compile_fn(resolved_targets)
@@ -162,18 +213,15 @@ class LifecycleDriver:
       t_start = time.monotonic()
       if worker_ids:
         logging.info("Lifecycle bring-up: starting start for %s.", worker_ids)
-      list(
-          pool.map(
-              lambda target: target[1].submit("start"),
-              resolved_targets,
-          )
-      )
+      list(pool.map(_start_worker, resolved_targets))
       if worker_ids:
         logging.info(
             "Lifecycle bring-up: finished start for %s in %.2fs.",
             worker_ids,
             time.monotonic() - t_start,
         )
+
+    self._require_accelerator_info(resolved_targets)
 
   def bring_up(
       self,

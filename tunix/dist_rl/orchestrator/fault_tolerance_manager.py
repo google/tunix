@@ -395,12 +395,19 @@ class FaultToleranceManager:
       exc: Exception,
   ) -> None:
     """Evicts a worker handle that `TaskSession` found unreachable."""
-    worker_id = self._registry.unregister_handle(handle)
-    if worker_id is None:
+    evicted = self._registry.unregister_handle(handle)
+    if evicted is None:
       return
+    acc = evicted.accelerator_info
+    chip_detail = (
+        f" (lost {acc.num_chips} {acc.family} chip(s))"
+        if acc is not None
+        else ""
+    )
     logging.warning(
-        "Evicted failed worker %r from WorkerRegistry (task_session): %s",
-        worker_id,
+        "Evicted failed worker %r%s from WorkerRegistry (task_session): %s",
+        evicted.worker_id,
+        chip_detail,
         exc,
     )
     # Arm the capacity grace timer at eviction time without raising inside
