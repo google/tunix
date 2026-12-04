@@ -25,7 +25,6 @@ from unittest import mock
 
 from absl.testing import absltest
 import numpy as np
-from opentelemetry import _logs as otel_logs
 from opentelemetry import metrics as otel_metrics
 from opentelemetry.exporter.otlp.proto.grpc import _log_exporter as otlp_log_exporter
 from opentelemetry.exporter.otlp.proto.grpc import metric_exporter as otlp_metric_exporter
@@ -36,6 +35,13 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.util import _once
 from tunix.dist_rl.common import lineage
 from tunix.dist_rl.common import otel_setup
+
+# pylint: disable=g-import-not-at-top
+try:
+  from opentelemetry import logs as otel_logs  # pyrefly: ignore[missing-module-attribute]
+except ImportError:
+  from opentelemetry import _logs as otel_logs
+# pylint: enable=g-import-not-at-top
 
 
 def _reset_global_providers() -> None:
