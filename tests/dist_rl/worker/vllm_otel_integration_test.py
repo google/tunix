@@ -68,6 +68,7 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     self.assertIsNone(reader.read_requests())
     self.assertIsNone(reader.read_kv_cache_usage_ratio())
     self.assertIsNone(reader.read_decode_tokens_total())
+    self.assertIsNone(reader.read_prefill_tokens())
     self.assertIsNone(reader.read_preemptions_total())
 
     manager = vllm_loggers.StatLoggerManager(
@@ -79,11 +80,17 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     self.assertEqual(reader.read_requests(), {"running": 0, "waiting": 0})
     self.assertEqual(reader.read_kv_cache_usage_ratio(), 0.0)
     self.assertEqual(reader.read_decode_tokens_total(), 0)
+    self.assertEqual(reader.read_prefill_tokens(), {"computed": 0, "cached": 0})
     self.assertEqual(reader.read_preemptions_total(), 0)
 
     iter0 = vllm_stats.IterationStats()
     iter0.num_generation_tokens = 1100
     iter0.num_preempted_reqs = 2
+    iter0.prompt_token_stats.computed = 900
+    iter0.prompt_token_stats.local_cache_hit = 300
+    iter0.prompt_token_stats.external_kv_transfer = 50
+    iter0.prompt_token_stats.cached_tokens = 350
+    iter0.prompt_token_stats.total = 1250
     manager.record(
         scheduler_stats=vllm_stats.SchedulerStats(
             num_running_reqs=5,
@@ -97,6 +104,10 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     iter1 = vllm_stats.IterationStats()
     iter1.num_generation_tokens = 650
     iter1.num_preempted_reqs = 1
+    iter1.prompt_token_stats.computed = 400
+    iter1.prompt_token_stats.local_cache_hit = 100
+    iter1.prompt_token_stats.cached_tokens = 100
+    iter1.prompt_token_stats.total = 500
     manager.record(
         scheduler_stats=vllm_stats.SchedulerStats(
             num_running_reqs=3,
@@ -110,10 +121,13 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     self.assertEqual(reader.read_requests(), {"running": 8, "waiting": 7})
     self.assertEqual(reader.read_kv_cache_usage_ratio(), 0.84)
     self.assertEqual(reader.read_decode_tokens_total(), 1750)
+    self.assertEqual(
+        reader.read_prefill_tokens(), {"computed": 1300, "cached": 450}
+    )
     self.assertEqual(reader.read_preemptions_total(), 3)
 
     # Verify default `RolloutWorkerOtelMetrics` wiring (without passing
-    # `vllm_stats_reader`) emits all four vLLM OTel instruments end to end from
+    # `vllm_stats_reader`) emits all five vLLM OTel instruments end to end from
     # the live Prometheus registry populated by `StatLoggerManager`.
     otel_reader = sdk_metrics_export.InMemoryMetricReader()
     provider = sdk_metrics.MeterProvider(metric_readers=[otel_reader])
@@ -145,12 +159,19 @@ class VllmOtelIntegrationTest(absltest.TestCase):
         [(1750, None, {"worker_id": "rollout-vllm"})],
     )
     self.assertEqual(
+        {
+            attrs["source"]: val
+            for val, _, attrs in collected["tunix.worker.prefill_tokens.total"]
+        },
+        {"computed": 1300, "cached": 450},
+    )
+    self.assertEqual(
         collected["tunix.worker.vllm.preemptions.total"],
         [(3, None, {"worker_id": "rollout-vllm"})],
     )
 
     # Restarting StatLoggerManager unregisters and resets Prometheus counters to
-    # 0, while VllmPrometheusStatsReader keeps both counters monotonic.
+    # 0, while VllmPrometheusStatsReader keeps all counters monotonic.
     restarted = vllm_loggers.StatLoggerManager(
         vllm_config=vllm_cfg,  # type: ignore[arg-type]
         engine_idxs=[0, 1],
@@ -160,6 +181,10 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     iter_post = vllm_stats.IterationStats()
     iter_post.num_generation_tokens = 40
     iter_post.num_preempted_reqs = 1
+    iter_post.prompt_token_stats.computed = 250
+    iter_post.prompt_token_stats.local_cache_hit = 120
+    iter_post.prompt_token_stats.cached_tokens = 120
+    iter_post.prompt_token_stats.total = 370
     restarted.record(
         scheduler_stats=vllm_stats.SchedulerStats(
             num_running_reqs=1,
@@ -173,6 +198,9 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     self.assertEqual(reader.read_requests(), {"running": 1, "waiting": 0})
     self.assertEqual(reader.read_kv_cache_usage_ratio(), 0.12)
     self.assertEqual(reader.read_decode_tokens_total(), 1790)
+    self.assertEqual(
+        reader.read_prefill_tokens(), {"computed": 1550, "cached": 570}
+    )
     self.assertEqual(reader.read_preemptions_total(), 4)
 
 

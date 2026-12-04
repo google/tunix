@@ -104,6 +104,13 @@ class OtelDashboardTest(absltest.TestCase):
             None,
         ),
         (
+            "tunix.worker.prefill_tokens.total",
+            "STACKED_AREA",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            ["metric.label.source"],
+        ),
+        (
             "tunix.worker.vllm.preemptions.total",
             "LINE",
             "ALIGN_RATE",

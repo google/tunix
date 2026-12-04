@@ -34,6 +34,7 @@ from tunix.dist_rl.worker import otel_metrics
 class _Sample:
   name: str
   value: float
+  labels: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -342,15 +343,29 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
     )
 
   def test_rollout_vllm_metrics_emit_independent_absent_and_unregister(self):
-    registry_w0 = _FakeRegistry(
-        _vllm_families(
+    registry_w0 = _FakeRegistry([
+        *_vllm_families(
             running=(5.0,),
             waiting=(3.0,),
             kv=(0.75,),
             tokens=(420.0,),
             preemptions=(0.0,),
-        )
-    )
+        ),
+        _Family(
+            "vllm:prompt_tokens_by_source",
+            (
+                _Sample(
+                    "vllm:prompt_tokens_by_source_total",
+                    900.0,
+                    {"source": "local_compute"},
+                ),
+            ),
+        ),
+        _Family(
+            "vllm:prompt_tokens_cached",
+            (_Sample("vllm:prompt_tokens_cached_total", 300.0),),
+        ),
+    ])
     w0 = otel_metrics.RolloutWorkerOtelMetrics(
         worker_id="rollout_0",
         inflight_phase_counts_fn=lambda: {"sampling": 1, "env": 0, "paused": 0},
@@ -387,17 +402,27 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
         metrics["tunix.worker.decode_tokens.total"],
         [(420, None, {"worker_id": "rollout_0"})],
     )
+    self.assertCountEqual(
+        metrics["tunix.worker.prefill_tokens.total"],
+        [
+            (900, None, {"worker_id": "rollout_0", "source": "computed"}),
+            (300, None, {"worker_id": "rollout_0", "source": "cached"}),
+        ],
+    )
     self.assertEqual(
         metrics["tunix.worker.vllm.preemptions.total"],
         [(0, None, {"worker_id": "rollout_0"})],
     )
 
-    # One unavailable vLLM metric stays Absent while the others stay live.
+    # Unavailable vLLM metrics stay Absent independently while others stay live.
     registry_w0.families[:] = [
-        f for f in registry_w0.families if f.name != "vllm:num_preemptions"
+        f
+        for f in registry_w0.families
+        if f.name not in {"vllm:num_preemptions", "vllm:prompt_tokens_cached"}
     ]
     with self.assertNoLogs("opentelemetry", level="WARNING"):
       metrics_partial = otel_testing.collect_metrics(self.reader)
+    self.assertNotIn("tunix.worker.prefill_tokens.total", metrics_partial)
     self.assertNotIn("tunix.worker.vllm.preemptions.total", metrics_partial)
     self.assertIn("tunix.worker.vllm.requests", metrics_partial)
     self.assertIn("tunix.worker.kv_cache_usage_ratio", metrics_partial)
@@ -411,6 +436,7 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
     self.assertNotIn("tunix.worker.vllm.requests", metrics_absent)
     self.assertNotIn("tunix.worker.kv_cache_usage_ratio", metrics_absent)
     self.assertNotIn("tunix.worker.decode_tokens.total", metrics_absent)
+    self.assertNotIn("tunix.worker.prefill_tokens.total", metrics_absent)
     self.assertNotIn("tunix.worker.vllm.preemptions.total", metrics_absent)
     self.assertIn("tunix.worker.requests_inflight", metrics_absent)
 
@@ -589,6 +615,18 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
     preemptions = prometheus_client.Counter(
         "vllm:num_preemptions", "Preemptions", ["engine"], registry=registry
     )
+    prompt_by_source = prometheus_client.Counter(
+        "vllm:prompt_tokens_by_source",
+        "Prompt by source",
+        ["engine", "source"],
+        registry=registry,
+    )
+    prompt_cached = prometheus_client.Counter(
+        "vllm:prompt_tokens_cached",
+        "Cached prompt",
+        ["engine"],
+        registry=registry,
+    )
     prometheus_client.Histogram(
         "vllm:time_to_first_token_seconds", "Unrelated", registry=registry
     ).observe(0.2)
@@ -603,11 +641,19 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
     gen_tokens.labels(engine="1").inc(650)
     preemptions.labels(engine="0").inc(2)
     preemptions.labels(engine="1").inc(1)
+    prompt_by_source.labels(engine="0", source="local_compute").inc(900)
+    prompt_by_source.labels(engine="1", source="local_compute").inc(400)
+    prompt_by_source.labels(engine="0", source="local_cache_hit").inc(350)
+    prompt_cached.labels(engine="0").inc(350)
+    prompt_cached.labels(engine="1").inc(100)
 
     reader = otel_metrics.VllmPrometheusStatsReader(registry=registry)
     self.assertEqual(reader.read_requests(), {"running": 8, "waiting": 6})
     self.assertEqual(reader.read_kv_cache_usage_ratio(), 0.84)
     self.assertEqual(reader.read_decode_tokens_total(), 1750)
+    self.assertEqual(
+        reader.read_prefill_tokens(), {"computed": 1300, "cached": 450}
+    )
     self.assertEqual(reader.read_preemptions_total(), 3)
 
   def test_default_prometheus_registry_returns_none_when_package_missing(self):
@@ -616,7 +662,148 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
       self.assertIsNone(reader.read_requests())
       self.assertIsNone(reader.read_kv_cache_usage_ratio())
       self.assertIsNone(reader.read_decode_tokens_total())
+      self.assertIsNone(reader.read_prefill_tokens())
       self.assertIsNone(reader.read_preemptions_total())
+
+  def test_vllm_prefill_tokens_dp_aggregation_restricted_scrape_and_restart(
+      self,
+  ):
+    registry = _FakeRegistry([
+        *_vllm_families(),
+        _Family(
+            "vllm:prompt_tokens_by_source",
+            (
+                _Sample(
+                    "vllm:prompt_tokens_by_source_total",
+                    900.0,
+                    {"engine": "0", "source": "local_compute"},
+                ),
+                _Sample(
+                    "vllm:prompt_tokens_by_source_total",
+                    400.0,
+                    {"engine": "1", "source": "local_compute"},
+                ),
+                _Sample(
+                    "vllm:prompt_tokens_by_source_total",
+                    350.0,
+                    {"engine": "0", "source": "local_cache_hit"},
+                ),
+                _Sample(
+                    "vllm:prompt_tokens_by_source_created",
+                    1764790000.0,
+                    {"engine": "0", "source": "local_compute"},
+                ),
+            ),
+        ),
+        _Family(
+            "vllm:prompt_tokens_cached",
+            (
+                _Sample("vllm:prompt_tokens_cached_total", 350.0),
+                _Sample("vllm:prompt_tokens_cached_total", 100.0),
+                _Sample("vllm:prompt_tokens_cached_created", 1764790000.0),
+            ),
+        ),
+    ])
+    reader = otel_metrics.VllmPrometheusStatsReader(registry=registry)
+    self.assertEqual(
+        reader.read_prefill_tokens(), {"computed": 1300, "cached": 450}
+    )
+    self.assertEqual(
+        registry.requested_name_sets,
+        [
+            frozenset({
+                "vllm:prompt_tokens_by_source_total",
+                "vllm:prompt_tokens_cached_total",
+            })
+        ],
+    )
+
+    for raw_comp, raw_cached, expected in (
+        (200.0, 80.0, {"computed": 1500, "cached": 530}),
+        (50.0, 20.0, {"computed": 1550, "cached": 550}),
+    ):
+      registry.families[:] = [
+          _Family(
+              "vllm:prompt_tokens_by_source",
+              (
+                  _Sample(
+                      "vllm:prompt_tokens_by_source_total",
+                      raw_comp,
+                      {"source": "local_compute"},
+                  ),
+              ),
+          ),
+          _Family(
+              "vllm:prompt_tokens_cached",
+              (_Sample("vllm:prompt_tokens_cached_total", raw_cached),),
+          ),
+      ]
+      self.assertEqual(reader.read_prefill_tokens(), expected)
+
+  def test_vllm_prefill_tokens_optional_degradation_preserves_offsets(self):
+    def _prefill_families(
+        computed: float | None,
+        cached: float | None,
+        *,
+        source_label: str = "local_compute",
+    ) -> list[_Family]:
+      fams: list[_Family] = []
+      if computed is not None:
+        fams.append(
+            _Family(
+                "vllm:prompt_tokens_by_source",
+                (
+                    _Sample(
+                        "vllm:prompt_tokens_by_source_total",
+                        computed,
+                        {"source": source_label},
+                    ),
+                ),
+            )
+        )
+      if cached is not None:
+        fams.append(
+            _Family(
+                "vllm:prompt_tokens_cached",
+                (_Sample("vllm:prompt_tokens_cached_total", cached),),
+            )
+        )
+      return fams
+
+    registry = _FakeRegistry([
+        *_vllm_families(running=(2.0,)),
+        *_prefill_families(50.0, 20.0),
+    ])
+    reader = otel_metrics.VllmPrometheusStatsReader(registry=registry)
+    self.assertEqual(
+        reader.read_prefill_tokens(), {"computed": 50, "cached": 20}
+    )
+
+    for case, extra in (
+        ("missing_both", []),
+        ("missing_by_source_family", _prefill_families(None, 10.0)),
+        ("missing_cached_family", _prefill_families(10.0, None)),
+        (
+            "missing_local_compute_label",
+            _prefill_families(10.0, 10.0, source_label="local_cache_hit"),
+        ),
+        ("negative_cached", _prefill_families(10.0, -1.0)),
+        ("nan_computed", _prefill_families(float("nan"), 5.0)),
+    ):
+      with self.subTest(case=case):
+        registry.families[:] = [*_vllm_families(running=(2.0,)), *extra]
+        self.assertIsNone(reader.read_prefill_tokens())
+        self.assertEqual(reader.read_requests(), {"running": 2, "waiting": 0})
+
+    # Partial/invalid scrapes above (including raw values below the last valid
+    # scrape: 10.0 < 50.0 and 5.0 < 20.0) must not mutate either offset.
+    registry.families[:] = [
+        *_vllm_families(running=(2.0,)),
+        *_prefill_families(60.0, 25.0),
+    ]
+    self.assertEqual(
+        reader.read_prefill_tokens(), {"computed": 60, "cached": 25}
+    )
 
   def test_vllm_prometheus_reader_serializes_concurrent_counter_reads(self):
     in_collect = threading.Event()

@@ -145,6 +145,20 @@ class OtelRegistryTest(absltest.TestCase):
         tok_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+    self.assertEqual(
+        otel_registry.VLLM_PREFILL_TOKEN_SOURCES,
+        ("computed", "cached"),
+    )
+    prefill_spec = otel_registry.ROLLOUT_PREFILL_TOKENS_TOTAL_SPEC
+    self.assertEqual(prefill_spec.name, "tunix.worker.prefill_tokens.total")
+    self.assertEqual(prefill_spec.kind, "counter")
+    self.assertEqual(prefill_spec.unit, "{token}")
+    self.assertEqual(prefill_spec.group_by, ("source",))
+    self.assertEqual(prefill_spec.plot_type, "STACKED_AREA")
+    self.assertEqual(
+        prefill_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
+
     preempt_spec = otel_registry.ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC
     self.assertEqual(preempt_spec.name, "tunix.worker.vllm.preemptions.total")
     self.assertEqual(preempt_spec.kind, "counter")

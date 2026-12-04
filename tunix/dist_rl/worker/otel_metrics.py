@@ -434,6 +434,8 @@ _VLLM_PROM_WAITING_SAMPLE = "vllm:num_requests_waiting"
 _VLLM_PROM_KV_CACHE_SAMPLE = "vllm:kv_cache_usage_perc"
 _VLLM_PROM_GEN_TOKENS_SAMPLE = "vllm:generation_tokens_total"
 _VLLM_PROM_PREEMPTIONS_SAMPLE = "vllm:num_preemptions_total"
+_VLLM_PROM_PROMPT_BY_SOURCE_SAMPLE = "vllm:prompt_tokens_by_source_total"
+_VLLM_PROM_PROMPT_CACHED_SAMPLE = "vllm:prompt_tokens_cached_total"
 
 
 class _MonotonicOffset:
@@ -467,11 +469,17 @@ def _aggregate_prometheus_samples(
     sample_name: str,
     agg: Literal["sum", "max"],
     max_value: float | None = None,
+    label_match: tuple[str, str] | None = None,
 ) -> float | None:
   """Aggregates finite non-negative samples matching `sample_name`, or None."""
   values: list[float] = []
   for sample in samples:
     if sample.name != sample_name:
+      continue
+    if (
+        label_match is not None
+        and sample.labels.get(label_match[0]) != label_match[1]
+    ):
       continue
     val = float(sample.value)
     if not math.isfinite(val) or val < 0.0:
@@ -508,6 +516,8 @@ class VllmPrometheusStatsReader:
     self._counter_lock = threading.Lock()
     self._decode_tokens = _MonotonicOffset()
     self._preemptions = _MonotonicOffset()
+    self._prefill_computed = _MonotonicOffset()
+    self._prefill_cached = _MonotonicOffset()
 
   def _collect_samples(
       self, sample_names: tuple[str, ...]
@@ -576,6 +586,38 @@ class VllmPrometheusStatsReader:
     return self._read_monotonic_counter(
         self._preemptions, _VLLM_PROM_PREEMPTIONS_SAMPLE
     )
+
+  def read_prefill_tokens(
+      self,
+  ) -> dict[otel_registry.VllmPrefillTokenSource, int] | None:
+    """Returns monotonic DP-summed computed and cached prefill tokens, or None."""
+    # Read `prompt_tokens_by_source{source="local_compute"}` and
+    # `prompt_tokens_cached` independently rather than subtracting
+    # `prompt_tokens - prompt_tokens_cached`: concurrent OTel scrapes between
+    # the two Prometheus `.inc()` calls could otherwise observe a transient
+    # drop in the difference and falsely trigger `_MonotonicOffset`.
+    with self._counter_lock:
+      samples = self._collect_samples((
+          _VLLM_PROM_PROMPT_BY_SOURCE_SAMPLE,
+          _VLLM_PROM_PROMPT_CACHED_SAMPLE,
+      ))
+      raw_computed = _aggregate_prometheus_samples(
+          samples,
+          sample_name=_VLLM_PROM_PROMPT_BY_SOURCE_SAMPLE,
+          agg="sum",
+          label_match=("source", "local_compute"),
+      )
+      raw_cached = _aggregate_prometheus_samples(
+          samples,
+          sample_name=_VLLM_PROM_PROMPT_CACHED_SAMPLE,
+          agg="sum",
+      )
+      if raw_computed is None or raw_cached is None:
+        return None
+      return {
+          "computed": self._prefill_computed.update(int(raw_computed)),
+          "cached": self._prefill_cached.update(int(raw_cached)),
+      }
 
 
 class RolloutWorkerOtelMetrics:
@@ -743,6 +785,17 @@ class RolloutWorkerOtelMetrics:
         observation_cls, self._vllm_stats_reader.read_decode_tokens_total()
     )
 
+  def _emit_vllm_prefill_tokens(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits computed/cached vLLM prefill tokens when prompt stats are active."""
+    return self._emit_labeled(
+        observation_cls,
+        "source",
+        otel_registry.VLLM_PREFILL_TOKEN_SOURCES,
+        self._vllm_stats_reader.read_prefill_tokens(),
+    )
+
   def _emit_vllm_preemptions(
       self, observation_cls: type[otel_api_types.Observation]
   ) -> Iterable[otel_api_types.Observation]:
@@ -787,6 +840,10 @@ class RolloutWorkerOtelMetrics:
         (
             otel_registry.ROLLOUT_DECODE_TOKENS_TOTAL_SPEC,
             RolloutWorkerOtelMetrics._emit_vllm_decode_tokens,
+        ),
+        (
+            otel_registry.ROLLOUT_PREFILL_TOKENS_TOTAL_SPEC,
+            RolloutWorkerOtelMetrics._emit_vllm_prefill_tokens,
         ),
         (
             otel_registry.ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC,
