@@ -244,17 +244,14 @@ class ConfigValidationTest(absltest.TestCase):
       ])
       config_validation.validate_torchtitan_config(hp)
 
-  def test_reject_fused_agreement_in_loss(self):
-    with self.assertRaisesRegex(
-        ValueError, "fused in-loss sampler-trainer agreement"
-    ):
-      hp = resolve_config.initialize([
-          *self.base_overrides,
-          "agentic_grpo_config.num_iterations=1",
-          "batch_size=4",
-          "rl_training_config.mini_batch_size=4",
-      ])
-      config_validation.validate_torchtitan_config(hp)
+  def test_fused_agreement_in_loss_passes(self):
+    hp = resolve_config.initialize([
+        *self.base_overrides,
+        "agentic_grpo_config.num_iterations=1",
+        "batch_size=4",
+        "rl_training_config.mini_batch_size=4",
+    ])
+    config_validation.validate_torchtitan_config(hp)
 
   def test_reject_flash_attention_lora_freeze_router_and_invalid_optimizer_value(
       self,
@@ -356,13 +353,34 @@ class ConfigValidationTest(absltest.TestCase):
         [
             "agentic_grpo_config.kl_loss_mode=kl",
         ],
+        [
+            "agentic_grpo_config.sampler_is=token",
+            "agentic_grpo_config.sampler_is_threshold=2.0",
+        ],
+        [
+            "agentic_grpo_config.sampler_is=token",
+            "agentic_grpo_config.sampler_is_threshold=null",
+        ],
     ):
       hp = resolve_config.initialize([*self.base_overrides, *overrides])
       config_validation.validate_torchtitan_config(hp)
 
   def test_reject_unsupported_grpo_loss_options(self):
     cases = (
-        ("agentic_grpo_config.sampler_is=token", "sampler_is"),
+        ("agentic_grpo_config.sampler_is=sequence", "sampler_is"),
+        ("agentic_grpo_config.sampler_is_threshold=0", "sampler_is_threshold"),
+        (
+            "agentic_grpo_config.sampler_is_threshold=-1.0",
+            "sampler_is_threshold",
+        ),
+        (
+            "agentic_grpo_config.sampler_is_threshold=nan",
+            "sampler_is_threshold",
+        ),
+        (
+            "agentic_grpo_config.sampler_is_threshold=inf",
+            "sampler_is_threshold",
+        ),
         ("agentic_grpo_config.sampler_rs=geometric", "sampler_rs"),
         ("agentic_grpo_config.sampler_rs_min=0.5", "sampler_rs"),
         ("agentic_grpo_config.sampler_rs_max=2.0", "sampler_rs"),
