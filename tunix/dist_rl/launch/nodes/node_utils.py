@@ -482,6 +482,8 @@ def setup_otel_metrics(
       export_interval_ms=int(otel["export_interval_ms"]),
       export_timeout_s=float(otel["export_timeout_s"]),
       resource_attributes=attributes,
+      export_dir=str(otel["export_dir"]),
+      jsonl_flush_interval_ms=int(otel["jsonl_flush_interval_ms"]),
   )
   if installed and role == "orchestrator" and otel["dashboard_id"]:
     logging.info(

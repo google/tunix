@@ -100,6 +100,59 @@ class OtelRegistryTest(absltest.TestCase):
         "?project=proj-1",
     )
 
+  def test_rollout_requests_inflight_spec_groups_by_phase_as_stacked_area(self):
+    self.assertEqual(
+        otel_registry.ROLLOUT_INFLIGHT_PHASES,
+        ("sampling", "env", "paused"),
+    )
+    spec = otel_registry.ROLLOUT_REQUESTS_INFLIGHT_SPEC
+    self.assertEqual(spec.name, "tunix.worker.requests_inflight")
+    self.assertEqual(spec.kind, "gauge")
+    self.assertEqual(spec.group_by, ("phase",))
+    self.assertEqual(spec.plot_type, "STACKED_AREA")
+    self.assertEqual(
+        spec.effective_aggregations,
+        (("ALIGN_MEAN", "REDUCE_SUM"),),
+    )
+
+  def test_rollout_vllm_specs_contracts(self):
+    self.assertEqual(
+        otel_registry.VLLM_REQUEST_STATES,
+        ("running", "waiting"),
+    )
+    req_spec = otel_registry.ROLLOUT_VLLM_REQUESTS_SPEC
+    self.assertEqual(req_spec.name, "tunix.worker.vllm.requests")
+    self.assertEqual(req_spec.kind, "gauge")
+    self.assertEqual(req_spec.group_by, ("state",))
+    self.assertEqual(req_spec.plot_type, "STACKED_AREA")
+    self.assertEqual(
+        req_spec.effective_aggregations, (("ALIGN_MEAN", "REDUCE_SUM"),)
+    )
+
+    kv_spec = otel_registry.ROLLOUT_KV_CACHE_USAGE_SPEC
+    self.assertEqual(kv_spec.name, "tunix.worker.kv_cache_usage_ratio")
+    self.assertEqual(kv_spec.kind, "gauge")
+    self.assertEqual(kv_spec.unit, "1")
+    self.assertEqual(
+        kv_spec.effective_aggregations, (("ALIGN_MAX", "REDUCE_MAX"),)
+    )
+
+    tok_spec = otel_registry.ROLLOUT_DECODE_TOKENS_TOTAL_SPEC
+    self.assertEqual(tok_spec.name, "tunix.worker.decode_tokens.total")
+    self.assertEqual(tok_spec.kind, "counter")
+    self.assertEqual(tok_spec.unit, "{token}")
+    self.assertEqual(
+        tok_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
+
+    preempt_spec = otel_registry.ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC
+    self.assertEqual(preempt_spec.name, "tunix.worker.vllm.preemptions.total")
+    self.assertEqual(preempt_spec.kind, "counter")
+    self.assertEqual(preempt_spec.unit, "{preemption}")
+    self.assertEqual(
+        preempt_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

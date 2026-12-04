@@ -24,7 +24,6 @@ import gc
 import itertools
 import operator
 import os
-import pickle
 import time
 from typing import Any, Callable, Mapping, Sequence, cast
 
@@ -36,7 +35,6 @@ from flax.nnx import filterlib
 from flax.nnx import statelib
 import jax
 import jax.numpy as jnp
-from jax.experimental import multihost_utils
 from jax.sharding import Mesh  # pylint: disable=g-importing-member
 import jaxtyping
 import numpy as np
@@ -65,6 +63,7 @@ from tunix.sft import metrics_logger
 from tunix.sft import peft_trainer
 from tunix.sft import sharding_utils
 from tunix.sft import utils as sft_utils
+from tunix.utils import mesh as mesh_lib
 
 Mode = datatypes.Mode
 Role = datatypes.Role
@@ -75,6 +74,7 @@ RLProfileConfig = configs.RLProfileConfig
 RLProfiler = profiler_lib.RLProfiler
 ProfileScope = profiler_lib.ProfileScope
 ClusterConfig = configs.ClusterConfig
+HostLocalRolloutConfig = configs.HostLocalRolloutConfig
 
 ModelOrPath = nnx.Module | str
 MetricsT = perf_metrics.MetricsT
@@ -99,175 +99,84 @@ class WeightPlacement(enum.Enum):
   SEPARATE = "separate"
 
 
-def _env_flag(name: str, default: str = "0") -> bool:
-  """True iff the environment variable `name` is set to 1/true/True."""
-  return (os.environ.get(name, default) or default).strip() in (
-      "1",
-      "true",
-      "True",
+def _resolve_host_local_parallelism(
+    config: configs.HostLocalRolloutConfig, num_local_devices: int
+) -> tuple[int, int, int]:
+  """Resolves the parallelism of one host-local rollout engine.
+
+  Args:
+    config: The host-local rollout config.
+    num_local_devices: This process's devices of the rollout mesh.
+
+  Returns:
+    `(tensor_parallel_size, data_parallel_size, expert_parallel_size)`. An
+    unset `tensor_parallel_size` takes all local devices, which must then be
+    divisible by `data_parallel_size * expert_parallel_size`.
+
+  Raises:
+    ValueError: The sizes do not fit the local devices.
+  """
+  dp = config.data_parallel_size
+  ep = config.expert_parallel_size
+  tp = config.tensor_parallel_size
+  if tp is None:
+    if num_local_devices % (dp * ep):
+      raise ValueError(
+          f"host_local_rollout: the {num_local_devices} local rollout devices"
+          " are not divisible by data_parallel_size * expert_parallel_size ="
+          f" {dp} * {ep}; set tensor_parallel_size to use a subset of them."
+      )
+    tp = num_local_devices // (dp * ep)
+  if dp * tp * ep > num_local_devices:
+    raise ValueError(
+        "host_local_rollout: data_parallel_size * tensor_parallel_size *"
+        f" expert_parallel_size = {dp} * {tp} * {ep} exceeds the"
+        f" {num_local_devices} local rollout devices."
+    )
+  return tp, dp, ep
+
+
+def _process_local_rows(
+    x: jax.Array, rows_sharding: jax.sharding.NamedSharding, num_rows: int
+) -> jax.Array:
+  """Returns this process's rows of a global array, without leaving the device.
+
+  The inverse of the `jax.make_array_from_process_local_data` call that
+  `shard_input` made with `rows_sharding`: this process's rows are its
+  addressable row blocks under that sharding, in ascending global order.
+
+  Args:
+    x: A global array whose leading axis holds the rows of every process.
+    rows_sharding: The sharding the rows were assembled with.
+    num_rows: The number of rows this process contributed.
+
+  Returns:
+    This process's `num_rows` rows of `x`, on one of its devices.
+
+  Raises:
+    RuntimeError: This process's row blocks do not add up to `num_rows` rows.
+  """
+  rows_only = jax.sharding.NamedSharding(
+      rows_sharding.mesh, jax.sharding.PartitionSpec(rows_sharding.spec[0])
   )
-
-
-class _GlobalMetrics(dict):
-  """`MetricsBuffer.metrics` reduced across processes (per-host learner).
-
-  Marks a buffer whose reducible metrics already hold the values of every
-  process, so logging it needs no collective (it may run on a background
-  thread).
-  """
-
-
-def _allgather_bytes(payload: bytes) -> list[bytes]:
-  """Gathers one byte string from every JAX process, in process order.
-
-  This is a collective: every process must call it at the same point of the
-  program, from the thread that issues the other multi-process computations.
-
-  Args:
-    payload: This process's bytes.
-
-  Returns:
-    The payload of every process, indexed by process index.
-  """
-  local = np.frombuffer(payload, dtype=np.uint8)
-  with jax.transfer_guard("allow"):
-    sizes = np.asarray(
-        multihost_utils.process_allgather(np.asarray([local.size], np.int32))
-    ).reshape(-1)
-    # Pad to a power of two so the gather compiles for few distinct shapes.
-    width = 1 << max(int(sizes.max()) - 1, 0).bit_length()
-    padded = np.zeros((width,), np.uint8)
-    padded[: local.size] = local
-    gathered = np.asarray(multihost_utils.process_allgather(padded)).reshape(
-        sizes.size, width
+  if not x.sharding.is_equivalent_to(rows_only, x.ndim):
+    # A collective: every process reshards the same global array.
+    x = jax.device_put(x, rows_only)
+  blocks = {}
+  for shard in x.addressable_shards:
+    start, stop, _ = shard.index[0].indices(x.shape[0])
+    blocks.setdefault((start, stop), shard.data)  # Replicas share a block.
+  spans = sorted(blocks)
+  disjoint = all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
+  if not disjoint or sum(stop - start for start, stop in spans) != num_rows:
+    raise RuntimeError(
+        f"Process {jax.process_index()} holds the rows {spans} of a"
+        f" {x.shape} array with sharding {x.sharding}, not its own {num_rows}"
+        " rows."
     )
-  return [gathered[i, : sizes[i]].tobytes() for i in range(sizes.size)]
-
-
-def _union_metric_values(value_lists: Sequence[list[Any]]) -> list[Any]:
-  """Concatenates every process's buffered values of one metric.
-
-  Numeric values of different shapes (per-example arrays of different lengths,
-  or an empty array from a process without valid items) are flattened into one
-  array, so an elementwise reducer (mean, min, max, sum) sees every value once
-  instead of failing on a ragged list.
-
-  Args:
-    value_lists: The buffered values of each process, in process order.
-
-  Returns:
-    The values of all processes.
-  """
-  values = [value for value_list in value_lists for value in value_list]
-  arrays = []
-  for value in values:
-    if isinstance(value, (str, bytes)) or sft_utils.is_weighted_metric(value):
-      return values
-    array = np.asarray(value)
-    if array.dtype.kind not in "biuf":
-      return values
-    arrays.append(array)
-  if len({array.shape for array in arrays}) > 1:
-    return [np.concatenate([array.reshape(-1) for array in arrays])]
-  return values
-
-
-# Gathered instead of `(values, reducer)` for a metric whose values this process
-# could not send (they cannot be pickled).
-_UNSENDABLE = "unsendable"
-# Gathered instead of `(values, reducer)` for a metric whose values are already
-# global on this process (computed by a multi-process program).
-_ALREADY_GLOBAL = "already global"
-
-
-def _dropped_metrics(
-    per_process: Sequence[Mapping[str, Any]],
-) -> dict[str, str]:
-  """The metrics of one buffer that no process may log, with the reason.
-
-  A metric is merged only if every process that buffered it sent its values,
-  and kept as buffered only if all of those processes report its values as
-  already global. Otherwise a logged value would cover only some processes'
-  rows, so the metric is dropped. Every process decides this from the same
-  gathered payloads, so all processes drop the same metrics.
-
-  Args:
-    per_process: The gathered `{name: (values, reducer) or _UNSENDABLE or
-      _ALREADY_GLOBAL}` of each process, in process order.
-
-  Returns:
-    `{name: reason}` of the metrics to drop.
-  """
-  dropped = {}
-  for name in dict.fromkeys(n for metrics in per_process for n in metrics):
-    status = collections.defaultdict(list)
-    for process, metrics in enumerate(per_process):
-      if name in metrics:
-        entry = metrics[name]
-        status[entry if isinstance(entry, str) else "sent"].append(process)
-    if _UNSENDABLE in status:
-      dropped[name] = (
-          f"its values could not be sent from process(es) {status[_UNSENDABLE]}"
-      )
-    elif len(status) > 1:
-      dropped[name] = (
-          "its values are already global on process(es) "
-          f"{status[_ALREADY_GLOBAL]} but not on process(es) {status['sent']}"
-      )
-  return dropped
-
-
-def _merge_process_metrics(
-    per_process: Sequence[Mapping[str, Any]],
-    local_ops: Mapping[str, Callable[..., Any]],
-) -> dict[str, tuple[list[Any], Callable[..., Any]]]:
-  """Merges the reducible metrics of one buffer across processes.
-
-  Every metric gets the values of all processes, so its reducer runs over what
-  one controller would have buffered for the whole global batch: a mean over
-  per-example values is global sum / global count, min and max are global
-  extrema, `WeightedMetric` values keep their real numerators and
-  denominators, and a process that buffered nothing for a metric (no valid
-  items) contributes nothing. A metric that some process did not send (see
-  `_dropped_metrics`) is not merged.
-
-  Args:
-    per_process: `{name: (values, reducer or None)}` of each process, in
-      process order. A reducer is None if it could not be sent. A process
-      sends `_UNSENDABLE` or `_ALREADY_GLOBAL` instead of `(values, reducer)`
-      for a metric it could not send.
-    local_ops: This process's reducer of each metric it buffered.
-
-  Returns:
-    `{name: (values of all processes, reducer)}`.
-  """
-  merged = {}
-  for name in dict.fromkeys(n for metrics in per_process for n in metrics):
-    entries = [metrics[name] for metrics in per_process if name in metrics]
-    if any(isinstance(entry, str) for entry in entries):
-      continue  # Not sent by every process.
-    op = local_ops.get(name) or next(
-        (entry[1] for entry in entries if entry[1] is not None), None
-    )
-    if op is None:
-      logging.warning(
-          "Per-host learner: skipping metric %s, its reducer is unknown on"
-          " process %d.",
-          name,
-          jax.process_index(),
-      )
-      continue
-    merged[name] = (_union_metric_values([entry[0] for entry in entries]), op)
-  return merged
-
-
-def _sendable_op(op: Callable[..., Any]) -> Callable[..., Any] | None:
-  """`op` if it can be pickled (sent to other processes), else None."""
-  try:
-    pickle.dumps(op)
-  except Exception:  # pylint: disable=broad-exception-caught
-    return None
-  return op
+  device = next(iter(blocks[spans[0]].devices()))
+  pieces = [jax.device_put(blocks[span], device) for span in spans]
+  return pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces, axis=0)
 
 
 @contextlib.contextmanager
@@ -329,6 +238,14 @@ class RLEngine:
           f" config: {self.cluster_config.rollout_config}"
       )
 
+    # Resolved (tp, dp, ep) of this process's rollout engine under host-local
+    # rollout; None otherwise.
+    self._host_local_parallelism: tuple[int, int, int] | None = None
+    if self.cluster_config.host_local_rollout is not None:
+      # Before the rollout model, the engine, the rollout mesh contexts and the
+      # perf tracers bind to the rollout mesh.
+      self._init_host_local_rollout_mesh()
+
     self._default_memory_kind = jax.devices()[0].default_memory().kind
     self.train_actor = self._load_model(actor, self.r2m[Role.ACTOR])
     self._weight_placement: WeightPlacement = self._get_weight_placement(
@@ -336,9 +253,6 @@ class RLEngine:
     )
     self._init_backbone_sharing_map(actor, reference)
     self._anchor_policy_state = None
-    # TUNIX_PER_HOST_SAFE_LOGPS: the first per-host logps chunk is round-trip
-    # checked.
-    self._per_host_logps_checked = False
 
     if self.cluster_config.rollout_engine == "vanilla_v2":
       # The engine runs each DP rank on its own slice of the rollout devices,
@@ -353,10 +267,15 @@ class RLEngine:
           if isinstance(self.cluster_config.rollout_config, dict)
           else self.cluster_config.rollout_config.data_type
       )
+      host_local_rollout = self.cluster_config.host_local_rollout
       self.rollout_actor = self._load_model(
           actor,
           self.r2m[Role.ROLLOUT],
           rollout_data_type,
+          pre_reshard_barrier=(
+              host_local_rollout is None
+              or host_local_rollout.pre_reshard_barrier
+          ),
       )
     else:
       # Provide initial weights for non vanilla rollout engines.
@@ -392,9 +311,6 @@ class RLEngine:
     self._external_metrics_logger = None
     self._trajectory_store = self._create_trajectory_store()
     self._rollout_released_for_training: bool = False
-    # Per-host learner: RL metrics are reduced across processes before they
-    # are logged (see `reduce_metrics_across_processes`).
-    self._cross_process_metrics = False
 
     self._init_engine()
     gc.collect()
@@ -403,6 +319,85 @@ class RLEngine:
     # algorithm. E.g. when loading from a checkpoint with additional inner loops
     # that update the model, we should properly update the global steps.
     self.global_steps = 0
+
+  @property
+  def is_host_local_rollout(self) -> bool:
+    """Whether every process runs its own rollout engine and learner shard.
+
+    True iff `cluster_config.host_local_rollout` is set and the job has more
+    than one JAX process. Each process then rolls out, scores and trains on its
+    own rows of every batch: the trainer-side logprob passes take and return
+    process-local rows, and buffered RL metrics must be reduced across
+    processes (`reduce_metrics_across_processes`) before they are logged.
+    """
+    return (
+        self.cluster_config.host_local_rollout is not None
+        and jax.process_count() > 1
+    )
+
+  def _init_host_local_rollout_mesh(self) -> None:
+    """Replaces the rollout mesh by this process's host-local rollout mesh.
+
+    The engine only uses this process's devices of the caller's rollout mesh,
+    so a rollout mesh on part of each host's devices (e.g. 4 of 8, next to the
+    trainer's) keeps to that part. The physical rollout mesh is replaced as
+    well: the weight placement and the `vanilla_v2` mesh derive from it.
+
+    Raises:
+      ValueError: This process has no device of the rollout mesh, or the
+        configured sizes do not fit its devices.
+    """
+    config = self.cluster_config.host_local_rollout
+    assert config is not None
+    source_mesh = self._physical_r2m[Role.ROLLOUT]
+    process_index = jax.process_index()
+    local_devices = [
+        d for d in source_mesh.devices.flat if d.process_index == process_index
+    ]
+    if not local_devices:
+      raise ValueError(
+          f"host_local_rollout: process {process_index} has no device of the"
+          " rollout mesh; every process needs rollout devices of its own."
+      )
+    tp, dp, ep = _resolve_host_local_parallelism(config, len(local_devices))
+    mesh = mesh_lib.create_host_local_mesh(
+        (dp, tp * ep),
+        ("data", "model"),
+        source_mesh=source_mesh,
+        device_order=config.device_order,
+    )
+    logging.info(
+        "host_local_rollout: process %d of %d runs its rollout engine on"
+        " devices %s (%d of its %d rollout devices) with"
+        " tensor_parallel_size=%d, data_parallel_size=%d,"
+        " expert_parallel_size=%d, device_order=%s.",
+        process_index,
+        jax.process_count(),
+        mesh.device_ids.flatten().tolist(),
+        mesh.devices.size,
+        len(local_devices),
+        tp,
+        dp,
+        ep,
+        config.device_order,
+    )
+    self._host_local_parallelism = (tp, dp, ep)
+    self._physical_r2m[Role.ROLLOUT] = mesh
+    self.r2m[Role.ROLLOUT] = mesh
+
+  def _engine_rollout_config(
+      self, config: base_rollout.RolloutConfig
+  ) -> base_rollout.RolloutConfig:
+    """`config` with this process's rollout engine parallelism, if host-local."""
+    if self._host_local_parallelism is None:
+      return config
+    tp, dp, ep = self._host_local_parallelism
+    return dataclasses.replace(
+        config,
+        tensor_parallel_size=tp,
+        data_parallel_size=dp,
+        expert_parallel_size=ep,
+    )
 
   def _init_backbone_sharing_map(
       self,
@@ -441,7 +436,9 @@ class RLEngine:
     physical_mesh = self._physical_r2m[Role.ROLLOUT]
     if physical_mesh.empty:
       return physical_mesh
-    rollout_cfg = self.get_rollout_config(Mode.TRAIN)
+    rollout_cfg = self._engine_rollout_config(
+        self.get_rollout_config(Mode.TRAIN)
+    )
     num_devices = physical_mesh.devices.size
     tp_size = rollout_cfg.tensor_parallel_size
     dp_size = rollout_cfg.data_parallel_size
@@ -618,6 +615,7 @@ class RLEngine:
       model_or_path: ModelOrPath,
       mesh: Mesh,
       data_type: jnp.dtype | None = None,
+      pre_reshard_barrier: bool = True,
   ) -> nnx.Module:
     """Loads model with given mesh to the given memory_kind.
 
@@ -628,6 +626,9 @@ class RLEngine:
       model_or_path: either a nnx.Module or a path to a model.
       mesh: the mesh to load the model on.
       data_type: optional data type to cast the model parameters to.
+      pre_reshard_barrier: Whether a first multi-controller weight publish
+        (actor -> host-local rollout) synchronizes all processes first, see
+        `reshard.reshard_pytree`.
 
     Returns:
       The model loaded on the given mesh.
@@ -656,8 +657,13 @@ class RLEngine:
           tmp_state = jax.tree.map(lambda x: x.astype(data_type), state)
         else:
           tmp_state = state
+        # Only a disabled barrier is passed: the default call stays as is.
+        reshard_kwargs = (
+            {} if pre_reshard_barrier else {"pre_reshard_barrier": False}
+        )
         model_or_path = nnx.merge(
-            graph, reshard.reshard_pytree(tmp_state, dst_shardings)
+            graph,
+            reshard.reshard_pytree(tmp_state, dst_shardings, **reshard_kwargs),
         )
         del tmp_state
         gc.collect()
@@ -693,10 +699,11 @@ class RLEngine:
       export_fn_v2 = self.perf_config.custom_export_fn_v2
 
       if export_fn_v1 or export_fn_v2:
+        # `self.r2m`, not the caller's meshes: under host-local rollout the
+        # rollout devices are this process's own.
         devices = list(
             itertools.chain.from_iterable(
-                mesh.devices.flatten().tolist()
-                for mesh in self.cluster_config.role_to_mesh.values()
+                mesh.devices.flatten().tolist() for mesh in self.r2m.values()
             )
         )
 
@@ -871,6 +878,16 @@ class RLEngine:
       if loaded_vllm_config.rollout_vllm_model_version is None:
         raise ValueError("Rollout vllm model version or path is missing!")
 
+      loaded_vllm_config = self._engine_rollout_config(loaded_vllm_config)
+      host_local_rollout = self.cluster_config.host_local_rollout
+      host_local_kwargs = {}
+      if host_local_rollout is not None:
+        host_local_kwargs = dict(
+            device_order=host_local_rollout.device_order,
+            pre_reshard_barrier=host_local_rollout.pre_reshard_barrier,
+            load_initial_weights=False,
+        )
+
       # TODO(linchai): maybe support offloading for vllm rollout.
       with self._get_mesh_and_logical_axis_rules_cm(Role.ROLLOUT):
         # vLLM handles model initialization and loading internally, so we need
@@ -886,7 +903,12 @@ class RLEngine:
             cache_config_or_size=max_kv_cache_size,
             mesh=self.r2m[Role.ROLLOUT],
             rollout_config=loaded_vllm_config,
+            **host_local_kwargs,
         )
+      if host_local_rollout is not None:
+        # The initial weight publish (global actor -> host-local engine) runs
+        # outside any mesh context, like `sync_weights`.
+        self._rollout.update_params(nnx.state(self.rollout_actor))
     elif (
         isinstance(self.cluster_config.rollout_engine, type)
         and issubclass(
@@ -908,7 +930,7 @@ class RLEngine:
           rollout_actor=self.rollout_actor,
           tokenizer=self.tokenizer,
           mesh=self.r2m[Role.ROLLOUT],
-          rollout_config=loaded_config,
+          rollout_config=self._engine_rollout_config(loaded_config),
       )
     else:
       raise NotImplementedError(
@@ -1116,14 +1138,14 @@ class RLEngine:
 
   def _log_metrics(self, metrics_buffer: MetricsBuffer) -> None:
     """Log metrics."""
-    cross_process = self._cross_process_metrics
+    cross_process = self.is_host_local_rollout
     unreduced = cross_process and not isinstance(
-        metrics_buffer.metrics, _GlobalMetrics
+        metrics_buffer.metrics, perf_metrics.GlobalMetrics
     )
     skipped = []
     for metric_name, (value, op) in metrics_buffer.metrics.items():
       if unreduced and op is not None:
-        # Per-host learner: these values cover this process's rows only;
+        # Host-local rollout: these values cover this process's rows only;
         # logging them under the global name would misreport the metric.
         skipped.append(metric_name)
         continue
@@ -1169,7 +1191,7 @@ class RLEngine:
 
     if skipped:
       logging.warning(
-          "Per-host learner: not logging %d metrics of %s step %d (%s): they"
+          "Host-local rollout: not logging %d metrics of %s step %d (%s): they"
           " were not reduced across processes.",
           len(skipped),
           metrics_buffer.mode,
@@ -1185,7 +1207,7 @@ class RLEngine:
   ) -> None:
     """Logs a string metric (e.g. prompts); never reduced across processes."""
     if cross_process:
-      # Per-host learner: per-example data of this process's rows only.
+      # Host-local rollout: per-example data of this process's rows only.
       logging.info(
           "Rollout string metric %s (process %d of %d): %s",
           metric_name,
@@ -1196,136 +1218,74 @@ class RLEngine:
     else:
       logging.info("Rollout string metric %s: %s", metric_name, value)
 
-  def enable_cross_process_metrics(self) -> None:
-    """Turns on the per-host learner's cross-process metric contract.
-
-    Under the per-host learner (TUNIX_PER_HOST_LEARNER=1) every process
-    buffers RL metrics (rewards, completion lengths, user metrics, ...) of its
-    own prompt shard, and only process 0 exports them. Once this is on, a
-    buffer is logged only after `reduce_metrics_across_processes` replaced its
-    reducible metrics (those with a reducer) by their global values; reducible
-    metrics of a buffer that was not reduced are not logged. Metrics without a
-    reducer (prompts, completions and trajectory ids, perf timings) stay
-    host-local.
-    """
-    self._cross_process_metrics = True
-
   def reduce_metrics_across_processes(
       self, include_current: bool = False
   ) -> None:
     """Replaces the buffered RL metrics of completed steps by global values.
 
-    For the per-host learner (see `enable_cross_process_metrics`; a no-op
-    otherwise). Every reducible metric of every buffered, not yet reduced
-    step gets the buffered values of all processes (`_merge_process_metrics`)
-    and its reducer runs over them, as if one controller had buffered every
-    call of every process. A process without values for a metric contributes
-    nothing.
-
-    The exported value is exactly the one of the global batch for:
-      * per-example values (one value per row or item, e.g. the per-row
-        rewards behind `rewards/mean` and each reward fn's metric, or a
-        metric fn that returns an array) reduced by mean (global sum / global
-        count), min, max or sum;
-      * per-call extrema and sums (`np.min`, `np.max` or `np.sum` of each
-        call's values, reduced by the same function), e.g.
-        `completions/max_length`;
-      * `WeightedMetric` values, including `PearsonMetric` (e.g. the sampler
-        / trainer agreement metrics): their numerators and denominators (for
-        `PearsonMetric`, its sufficient statistics) are combined, so every
-        process is weighted by its real denominator.
-    A per-call scalar mean (`np.mean` of each call's values, reduced by
-    `np.mean`) becomes the unweighted mean of the per-process, per-call means,
-    as when one controller buffers several calls of a step. This equals the
-    global mean only if every call has the same denominator, e.g. a mean over
-    each call's rows such as GRPO's `completions/mean_length` (every process
-    holds the same number of rows). With a data-dependent denominator, e.g. a
-    mean over valid tokens or valid items such as PPO's `advantages/mean`, it
-    is a mean of per-process means, not the global mean. To export such a
-    metric exactly, buffer per-example values or a `WeightedMetric`.
-
-    A metric is dropped on every process, with a warning, if some process
-    could not send its values (they cannot be pickled), or if its values are
-    already global (computed by a multi-process program) on some processes but
-    not on others: its logged value would cover only some processes' rows.
-    All processes decide this from the same gathered payloads. A metric whose
-    values are already global on every process that buffered it is logged as
-    buffered.
+    Under host-local rollout (`is_host_local_rollout`; a no-op otherwise)
+    every process buffers the RL metrics (rewards, completion lengths, user
+    metrics, ...) of its own rows, and a buffer is only logged once its
+    reducible metrics (those with a reducer) hold the values of every process.
+    This reduces every buffered, not yet reduced step with one call of
+    `tunix.perf.metrics.reduce_metrics_across_processes`, which documents how
+    each reducer combines the processes' values and which metrics it drops.
+    Metrics without a reducer (prompts, completions, trajectory ids, perf
+    timings) stay host-local.
 
     This is a collective: every process must call it at the same point, on
-    the main thread, after the step's rollouts and train steps, so that every
-    process gathers in the same order. Logging (also asynchronous logging)
-    then needs no collective.
+    the main thread, after the step's rollouts and train steps. Logging (also
+    asynchronous logging) then needs no collective.
 
     Args:
       include_current: Also reduce the buffers of the current global step
         (at the end of training).
     """
-    if not self._cross_process_metrics:
+    if not self.is_host_local_rollout:
       return
-    pending = []
+    # Each pending buffer is named `mode/step/occurrence`, the same on every
+    # process, and its metrics `mode/step/occurrence/name`, so that one
+    # collective covers all of them whatever each process buffered.
+    pending = {}
     occurrences = collections.Counter()
     for buf in self._buffered_train_metrics + self._buffered_eval_metrics:
-      if isinstance(buf.metrics, _GlobalMetrics) or (
+      if isinstance(buf.metrics, perf_metrics.GlobalMetrics) or (
           not include_current and buf.global_steps >= self.global_steps
       ):
         continue
       step_key = (buf.mode, buf.global_steps)
-      pending.append(((*step_key, occurrences[step_key]), buf))
+      pending[f"{buf.mode}/{buf.global_steps}/{occurrences[step_key]}"] = buf
       occurrences[step_key] += 1
-    payload = {}
-    for key, buf in pending:
-      payload[key] = {}
-      for name, (values, op) in buf.metrics.items():
-        if op is None:
-          continue
-        if any(
-            isinstance(x, jax.Array) and not x.is_fully_addressable
-            for x in jax.tree.leaves(values)
-        ):
-          # Computed by a multi-process program: already global.
-          payload[key][name] = _ALREADY_GLOBAL
-          continue
-        try:
-          entry = (jax.device_get(values), _sendable_op(op))
-          pickle.dumps(entry)
-        except Exception:  # pylint: disable=broad-exception-caught
-          # Tell the other processes, so that every process drops it.
-          payload[key][name] = _UNSENDABLE
-          continue
-        payload[key][name] = entry
-    gathered = [
-        pickle.loads(data)
-        for data in _allgather_bytes(
-            pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
-        )
-    ]
-    for key, buf in pending:
-      local_ops = {
-          name: op for name, (_, op) in buf.metrics.items() if op is not None
-      }
-      per_process = [metrics.get(key, {}) for metrics in gathered]
-      dropped = _dropped_metrics(per_process)
-      merged = _merge_process_metrics(per_process, local_ops)
-      reduced = _GlobalMetrics()
+    reducible = {
+        f"{key}/{name}": entry
+        for key, buf in pending.items()
+        for name, entry in buf.metrics.items()
+        if entry[1] is not None
+    }
+    reduced = {key: {} for key in pending}
+    remote_only = set()
+    for flat_name, entry in perf_metrics.reduce_metrics_across_processes(
+        reducible
+    ).items():
+      mode, step, occurrence, name = flat_name.split("/", 3)
+      key = f"{mode}/{step}/{occurrence}"
+      if key in reduced:
+        reduced[key][name] = entry
+      else:
+        remote_only.add(key)
+    for key, buf in pending.items():
+      global_metrics = perf_metrics.GlobalMetrics()
       for name, entry in buf.metrics.items():
-        if name not in dropped:
-          reduced[name] = merged.pop(name, entry)
-      reduced.update(merged)  # Metrics only other processes buffered.
-      for name, reason in dropped.items():
-        logging.warning(
-            "Per-host learner: not logging metric %s of %s step %d on any"
-            " process: %s.",
-            name,
-            buf.mode,
-            buf.global_steps,
-            reason,
-        )
-      buf.metrics = reduced
-    remote_only = set().union(*gathered) - set(payload)
+        if entry[1] is None:
+          global_metrics[name] = entry
+        elif name in reduced[key]:
+          global_metrics[name] = reduced[key].pop(name)
+        # Otherwise dropped on every process (a warning says why).
+      global_metrics.update(reduced[key])  # Only other processes had these.
+      buf.metrics = global_metrics
     if remote_only:
       logging.warning(
-          "Per-host learner: process %d has no metrics buffer for %s; their"
+          "Host-local rollout: process %d has no metrics buffer for %s; their"
           " metrics are not logged.",
           jax.process_index(),
           sorted(remote_only),
@@ -1565,19 +1525,7 @@ class RLEngine:
       raise ValueError("Cannot generate from an empty list of prompts.")
     micro_batch_size = micro_batch_size or len(prompt_rows)
 
-    # With TUNIX_ROLLOUT_NO_MESH_CONTEXT=1, `generate` yields the ROLLOUT mesh
-    # without entering it. A host-local in-process engine
-    # (TUNIX_VLLM_HOST_LOCAL_ENGINE=1) sets its own per-process mesh inside
-    # `execute_model`; entering the global ROLLOUT mesh around it makes jit
-    # read two meshes, and eager ops in the engine's decode loop then fail on
-    # some processes with "Attempted to execute with N argument lists when
-    # local device count is M". Other roles and the ROLLOUT uses outside
-    # `generate` keep the normal context.
-    if _env_flag("TUNIX_ROLLOUT_NO_MESH_CONTEXT"):
-      generate_mesh_cm = contextlib.nullcontext((self.r2m[Role.ROLLOUT], None))
-    else:
-      generate_mesh_cm = self._get_mesh_and_logical_axis_rules_cm(Role.ROLLOUT)
-    with generate_mesh_cm as (mesh, _):
+    with self._get_mesh_and_logical_axis_rules_cm(Role.ROLLOUT) as (mesh, _):
       self.maybe_restore_rollout_for_generation()
       model = self.rollout.model()
       self._maybe_load_model_from_cpu(model, Role.ROLLOUT)
@@ -1730,92 +1678,49 @@ class RLEngine:
       segment_positions: jax.Array | None = None,
       token_mask: jax.Array | None = None,
   ) -> jax.Array:
-    """Gets the per-token logps of the reference model."""
+    """Gets the per-token logps of the reference model.
+
+    Under host-local rollout (`is_host_local_rollout`) every process passes
+    and gets back its own rows.
+    """
     batch_size = prompt_tokens.shape[0]
     if batch_size == 0:
       raise ValueError(
           "Cannot get reference log probabilities from an empty batch."
       )
     micro_batch_size = micro_batch_size or batch_size
-    if sharding_utils.per_host_safe_logps_enabled():
-      return self._per_host_safe_ref_per_token_logps(
-          prompt_tokens=prompt_tokens,
-          completion_tokens=completion_tokens,
-          pad_id=pad_id,
-          eos_id=eos_id,
-          micro_batch_size=micro_batch_size,
-          segment_ids=segment_ids,
-          segment_positions=segment_positions,
-          token_mask=token_mask,
-      )
 
     with self._get_mesh_and_logical_axis_rules_cm(Role.REFERENCE):
       # This assumes reference model shards same data sharding as actor, which
       # should be true as ref model and policy model shares same architecture.
-      dest_prompt_tokens = sharding_utils.shard_input(
-          prompt_tokens,
-          self.cluster_config.training_config.data_sharding_axis,
-      )
-      dest_completion_tokens = sharding_utils.shard_input(
-          completion_tokens,
-          self.cluster_config.training_config.data_sharding_axis,
-      )
-      dest_segment_ids = (
-          None
-          if segment_ids is None
-          else sharding_utils.shard_input(
-              segment_ids,
-              self.cluster_config.training_config.data_sharding_axis,
-          )
-      )
-      dest_segment_positions = (
-          None
-          if segment_positions is None
-          else sharding_utils.shard_input(
-              segment_positions,
-              self.cluster_config.training_config.data_sharding_axis,
-          )
-      )
-      dest_token_mask = (
-          None
-          if token_mask is None
-          else sharding_utils.shard_input(
-              token_mask, self.cluster_config.training_config.data_sharding_axis
-          )
-      )
       self._maybe_load_model_from_cpu(
           self.inference_worker.get_model("reference"), Role.REFERENCE
       )
       temperature = self.get_rollout_config(mode=Mode.TRAIN).temperature
-      outs = []
-      for batch_slice in rl_utils.chunk_slices_by_size(
-          stop=batch_size, step=micro_batch_size
-      ):
-        outs.append(
-            self.inference_worker.get_ref_per_token_logps(
-                dest_prompt_tokens[batch_slice],
-                dest_completion_tokens[batch_slice],
-                pad_id,
-                eos_id,
-                temperature=temperature,
-                segment_ids=(
-                    None
-                    if dest_segment_ids is None
-                    else dest_segment_ids[batch_slice]
-                ),
-                segment_positions=(
-                    None
-                    if dest_segment_positions is None
-                    else dest_segment_positions[batch_slice]
-                ),
-                token_mask=(
-                    None
-                    if dest_token_mask is None
-                    else dest_token_mask[batch_slice]
-                ),
-            )
+
+      def compute(
+          prompt_tokens: jax.Array,
+          completion_tokens: jax.Array,
+          **kwargs: jax.Array | None,
+      ) -> jax.Array:
+        return self.inference_worker.get_ref_per_token_logps(
+            prompt_tokens,
+            completion_tokens,
+            pad_id,
+            eos_id,
+            temperature=temperature,
+            **kwargs,
         )
-      ref_per_token_logps = jnp.concatenate(outs, axis=0)
+
+      ref_per_token_logps = self._compute_chunked_logps(
+          compute,
+          micro_batch_size,
+          prompt_tokens=prompt_tokens,
+          completion_tokens=completion_tokens,
+          segment_ids=segment_ids,
+          segment_positions=segment_positions,
+          token_mask=token_mask,
+      )
       self._maybe_offload_model_to_cpu(
           self.inference_worker.get_model("reference"), Role.REFERENCE
       )
@@ -1891,280 +1796,12 @@ class RLEngine:
       )
     self.release_rollout_for_training()
     micro_batch_size = micro_batch_size or batch_size
-    if sharding_utils.per_host_safe_logps_enabled():
-      return self._per_host_safe_actor_per_token_logps(
-          prompt_tokens=prompt_tokens,
-          completion_tokens=completion_tokens,
-          pad_id=pad_id,
-          eos_id=eos_id,
-          micro_batch_size=micro_batch_size,
-          temperature=temperature,
-          segment_ids=segment_ids,
-          segment_positions=segment_positions,
-          token_mask=token_mask,
-      )
-    with self._get_mesh_and_logical_axis_rules_cm(Role.ACTOR) as (mesh, _):
-      dest_prompt_tokens = sharding_utils.shard_input(
-          prompt_tokens,
-          self.cluster_config.training_config.data_sharding_axis,
-      )
-      dest_completion_tokens = sharding_utils.shard_input(
-          completion_tokens,
-          self.cluster_config.training_config.data_sharding_axis,
-      )
-      dest_segment_ids = (
-          None
-          if segment_ids is None
-          else sharding_utils.shard_input(
-              segment_ids,
-              self.cluster_config.training_config.data_sharding_axis,
-          )
-      )
-      dest_segment_positions = (
-          None
-          if segment_positions is None
-          else sharding_utils.shard_input(
-              segment_positions,
-              self.cluster_config.training_config.data_sharding_axis,
-          )
-      )
-
-      dest_token_mask = (
-          None
-          if token_mask is None
-          else sharding_utils.shard_input(
-              token_mask, self.cluster_config.training_config.data_sharding_axis
-          )
-      )
-
+    with self._get_mesh_and_logical_axis_rules_cm(Role.ACTOR):
       # Use the anchor (start-of-global-step) actor weights so old_per_token_logps
       # reference the same policy vllm sampled with even when mini_batch_size <
       # full_batch_size or num_iterations > 1. Only offload the live actor when
       # `offload_to_cpu` is enabled cluster-wide; otherwise the host round-trip
       # was both unnecessary and risked leaving stray weights pinned to host.
-      actor_trainer_state_on_device = self._is_state_on_device(
-          nnx.state(self.actor_trainer.model)
-      )
-      if actor_trainer_state_on_device and self.cluster_config.offload_to_cpu:
-        self._put_model_on_memory_kind(self.actor_trainer.model, "pinned_host")
-        gc.collect()
-      graphdef, _ = nnx.split(self.actor_trainer.model)
-      anchor_on_device = self._is_state_on_device(self._anchor_policy_state)
-      if anchor_on_device:
-        anchor_policy_state = self._anchor_policy_state
-      else:
-        anchor_policy_state = rl_utils.put_params_on_memory_kind(
-            self._anchor_policy_state, self._default_memory_kind
-        )
-      outs = []
-      for batch_slice in rl_utils.chunk_slices_by_size(
-          stop=batch_size, step=micro_batch_size
-      ):
-        outs.append(
-            common.compute_per_token_logps(
-                graphdef,
-                anchor_policy_state,
-                prompt_tokens=dest_prompt_tokens[batch_slice],
-                completion_tokens=dest_completion_tokens[batch_slice],
-                pad_id=pad_id,
-                eos_id=eos_id,
-                stop_gradient=True,
-                temperature=temperature,
-                chunk_size=self.cluster_config.training_config.compute_logps_chunk_size,
-                segment_ids=(
-                    None
-                    if dest_segment_ids is None
-                    else dest_segment_ids[batch_slice]
-                ),
-                segment_positions=(
-                    None
-                    if dest_segment_positions is None
-                    else dest_segment_positions[batch_slice]
-                ),
-                token_mask=(
-                    None
-                    if dest_token_mask is None
-                    else dest_token_mask[batch_slice]
-                ),
-            )
-        )
-      actor_per_token_logps = jnp.concatenate(outs, axis=0)
-      if not anchor_on_device:
-        del anchor_policy_state
-      if actor_trainer_state_on_device and self.cluster_config.offload_to_cpu:
-        # Release the host-side references the log-prob pass leaves behind
-        # before the model moves back; without offloading there is nothing
-        # to reclaim and a full collection is a pure stall.
-        gc.collect()
-        self._put_model_on_memory_kind(
-            self.actor_trainer.model, self._default_memory_kind
-        )
-      return actor_per_token_logps
-
-  def _per_host_chunked_logps(
-      self,
-      compute_fn: Callable[..., jax.Array],
-      micro_batch_size: int,
-      **inputs: jax.Array | np.ndarray | None,
-  ) -> jax.Array:
-    """Per-token logps of this process's own rows (TUNIX_PER_HOST_SAFE_LOGPS=1).
-
-    Under the per-host learner (TUNIX_PER_HOST_LEARNER=1) every process
-    passes its own rows. The stock reference/actor paths globalise the whole
-    process-local batch with `shard_input` (local rows x process count) and
-    then slice the global array with process-local offsets, so every process
-    but the first would get another process's rows. Here the process-local
-    batch is chunked first; each chunk is globalised and run through
-    `compute_fn` on every process in lockstep, and this process's rows of each
-    result are copied back, so the result is host-local like every other
-    TrainExample field. Every process holds the same number of rows (the
-    learner splits every batch evenly), so every process runs the same chunk
-    sequence, including a smaller last chunk (e.g. the tail of an eval set).
-
-    Args:
-      compute_fn: Called with the globalised chunk of every input (by name).
-      micro_batch_size: Process-local rows per chunk (the last may have
-        fewer).
-      **inputs: Process-local inputs (None entries are passed through).
-
-    Returns:
-      This process's per-token logps, host-local.
-    """
-    axis = self.cluster_config.training_config.data_sharding_axis
-    pspec = jax.sharding.PartitionSpec(*axis)
-    batch_size = inputs["prompt_tokens"].shape[0]
-    for name, x in inputs.items():
-      if isinstance(x, jax.Array) and not x.is_fully_addressable:
-        raise ValueError(
-            f"TUNIX_PER_HOST_SAFE_LOGPS: {name} is a global array; the per-host"
-            " logps path expects process-local rows."
-        )
-    outs = []
-    for batch_slice in rl_utils.chunk_slices_by_size(
-        stop=batch_size, step=micro_batch_size
-    ):
-      rows = batch_slice.stop - batch_slice.start
-      chunk = {}
-      for name, x in inputs.items():
-        if x is None:
-          chunk[name] = None
-          continue
-        chunk[name] = sharding_utils.shard_input(x[batch_slice], axis)
-        sharding = chunk[name].sharding
-        if (
-            not isinstance(sharding, jax.sharding.NamedSharding)
-            or sharding.spec != pspec
-        ):
-          raise ValueError(
-              f"TUNIX_PER_HOST_SAFE_LOGPS: a {name} chunk of {rows} rows per"
-              f" process got sharding {sharding}, not {pspec}; process-local"
-              " rows must never be treated as replicated."
-          )
-      out = compute_fn(**chunk)
-      local = sharding_utils.process_local_rows(out)
-      in_rows = sharding_utils.process_row_ranges(chunk["prompt_tokens"])
-      out_rows = (
-          sharding_utils.process_row_ranges(out)
-          if isinstance(out, jax.Array) and not out.is_fully_addressable
-          else None
-      )
-      if out_rows != in_rows or local.shape[0] != rows:
-        raise RuntimeError(
-            f"TUNIX_PER_HOST_SAFE_LOGPS: output rows {out_rows} (shape"
-            f" {local.shape}) of process {jax.process_index()} do not match its"
-            f" input rows {in_rows}."
-        )
-      if not self._per_host_logps_checked:
-        # Host-local round trip: re-globalise this process's rows exactly as
-        # shard_input does and compare every addressable shard (no
-        # collective).
-        again = jax.make_array_from_process_local_data(
-            out.sharding, local, out.shape
-        )
-        got = sorted(out.addressable_shards, key=lambda z: z.device.id)
-        want = sorted(again.addressable_shards, key=lambda z: z.device.id)
-        if len(got) != len(want) or not all(
-            np.array_equal(np.asarray(a.data), np.asarray(b.data))
-            for a, b in zip(got, want)
-        ):
-          raise RuntimeError(
-              "TUNIX_PER_HOST_SAFE_LOGPS: host-local extraction does not invert"
-              " jax.make_array_from_process_local_data."
-          )
-        self._per_host_logps_checked = True
-        logging.info(
-            "TUNIX_PER_HOST_SAFE_LOGPS: per-host logps on process %d/%d: %d"
-            " local rows in chunks of %d, global chunk %s, round trip ok.",
-            jax.process_index(),
-            jax.process_count(),
-            batch_size,
-            micro_batch_size,
-            out.shape,
-        )
-      outs.append(local)
-    return jnp.asarray(np.concatenate(outs, axis=0))
-
-  def _per_host_safe_ref_per_token_logps(
-      self,
-      prompt_tokens: jax.Array,
-      completion_tokens: jax.Array,
-      pad_id: int,
-      eos_id: int,
-      micro_batch_size: int,
-      segment_ids: jax.Array | None,
-      segment_positions: jax.Array | None,
-      token_mask: jax.Array | None,
-  ) -> jax.Array:
-    """`get_ref_per_token_logps` under TUNIX_PER_HOST_SAFE_LOGPS=1."""
-    with self._get_mesh_and_logical_axis_rules_cm(Role.REFERENCE):
-      ref_model = self.inference_worker.get_model("reference")
-      self._maybe_load_model_from_cpu(ref_model, Role.REFERENCE)
-      temperature = self.get_rollout_config(mode=Mode.TRAIN).temperature
-
-      def compute(
-          prompt_tokens: jax.Array,
-          completion_tokens: jax.Array,
-          **kwargs: jax.Array | None,
-      ) -> jax.Array:
-        return self.inference_worker.get_ref_per_token_logps(
-            prompt_tokens,
-            completion_tokens,
-            pad_id,
-            eos_id,
-            temperature=temperature,
-            **kwargs,
-        )
-
-      ref_per_token_logps = self._per_host_chunked_logps(
-          compute,
-          micro_batch_size,
-          prompt_tokens=prompt_tokens,
-          completion_tokens=completion_tokens,
-          segment_ids=segment_ids,
-          segment_positions=segment_positions,
-          token_mask=token_mask,
-      )
-      self._maybe_offload_model_to_cpu(ref_model, Role.REFERENCE)
-      return ref_per_token_logps
-
-  def _per_host_safe_actor_per_token_logps(
-      self,
-      prompt_tokens: jax.Array,
-      completion_tokens: jax.Array,
-      pad_id: int,
-      eos_id: int,
-      micro_batch_size: int,
-      temperature: float,
-      segment_ids: jax.Array | None,
-      segment_positions: jax.Array | None,
-      token_mask: jax.Array | None,
-  ) -> jax.Array:
-    """`get_actor_per_token_logps` under TUNIX_PER_HOST_SAFE_LOGPS=1.
-
-    Same anchor-policy handling as the stock path; only the chunking and the
-    host-local result differ.
-    """
-    with self._get_mesh_and_logical_axis_rules_cm(Role.ACTOR):
       actor_trainer_state_on_device = self._is_state_on_device(
           nnx.state(self.actor_trainer.model)
       )
@@ -2189,7 +1826,7 @@ class RLEngine:
           temperature=temperature,
           chunk_size=self.cluster_config.training_config.compute_logps_chunk_size,
       )
-      actor_per_token_logps = self._per_host_chunked_logps(
+      actor_per_token_logps = self._compute_chunked_logps(
           compute,
           micro_batch_size,
           prompt_tokens=prompt_tokens,
@@ -2198,15 +1835,80 @@ class RLEngine:
           segment_positions=segment_positions,
           token_mask=token_mask,
       )
-      del compute
+      del compute  # It holds `anchor_policy_state`.
       if not anchor_on_device:
         del anchor_policy_state
       if actor_trainer_state_on_device and self.cluster_config.offload_to_cpu:
+        # Release the host-side references the log-prob pass leaves behind
+        # before the model moves back; without offloading there is nothing
+        # to reclaim and a full collection is a pure stall.
         gc.collect()
         self._put_model_on_memory_kind(
             self.actor_trainer.model, self._default_memory_kind
         )
       return actor_per_token_logps
+
+  def _compute_chunked_logps(
+      self,
+      compute_fn: Callable[..., jax.Array],
+      micro_batch_size: int,
+      **inputs: jax.Array | None,
+  ) -> jax.Array:
+    """Computes per-token logps of a batch in micro-batches of rows.
+
+    Runs inside the mesh context of the role whose model `compute_fn` runs:
+    every input is sharded once over the trainer's data sharding axis, the
+    sharded inputs are sliced into micro-batches, and the sharded outputs are
+    concatenated.
+
+    Under host-local rollout (`is_host_local_rollout`) every process passes its
+    own rows. The sharded inputs then hold the rows of every process
+    (`shard_input(..., leading_dim_factor=jax.process_count())`), so does each
+    micro-batch (`micro_batch_size` rows of every process), and the outputs
+    stay sharded until this process's rows of the result are taken at the end,
+    on device.
+
+    Args:
+      compute_fn: Called on each micro-batch with the sharded inputs as keyword
+        arguments; returns the logps of its rows.
+      micro_batch_size: Rows per micro-batch (per process under host-local
+        rollout).
+      **inputs: The batch: `prompt_tokens`, `completion_tokens` and optional
+        inputs, which are passed through when None.
+
+    Returns:
+      The per-token logps of the batch's rows.
+    """
+    axis = self.cluster_config.training_config.data_sharding_axis
+    factor = jax.process_count() if self.is_host_local_rollout else 1
+    # Only rows that differ per process need `leading_dim_factor`; otherwise
+    # `shard_input` is called exactly as on a single controller.
+    shard_kwargs = {"leading_dim_factor": factor} if factor > 1 else {}
+    sharded = {
+        name: (
+            None
+            if x is None
+            else sharding_utils.shard_input(x, axis, **shard_kwargs)
+        )
+        for name, x in inputs.items()
+    }
+    batch_size = inputs["prompt_tokens"].shape[0]
+    outs = []
+    for batch_slice in rl_utils.chunk_slices_by_size(
+        stop=batch_size * factor, step=micro_batch_size * factor
+    ):
+      outs.append(
+          compute_fn(**{
+              name: None if x is None else x[batch_slice]
+              for name, x in sharded.items()
+          })
+      )
+    per_token_logps = jnp.concatenate(outs, axis=0)
+    if factor > 1:
+      per_token_logps = _process_local_rows(
+          per_token_logps, sharded["prompt_tokens"].sharding, batch_size
+      )
+    return per_token_logps
 
   def sync_weights(self, *, increment_global_steps: bool = True):
     """Syncs the weights of between the sampler model and trainer model.

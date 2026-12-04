@@ -22,9 +22,9 @@ import jax
 import jax.numpy as jnp
 import jax.sharding as shd
 import numpy as np
-from tunix import diffusion
-from tunix.diffusion import interfaces
-from tunix.diffusion import types
+from tunix.experimental import diffusion
+from tunix.experimental.diffusion import interfaces
+from tunix.experimental.diffusion import types
 from tunix.sft import sharding_utils
 
 

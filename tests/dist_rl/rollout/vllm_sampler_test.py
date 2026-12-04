@@ -76,6 +76,7 @@ from tunix.dist_rl.rollout import sampler as base_sampler_lib  # pylint: disable
 from tunix.dist_rl.rollout import vllm_sampler  # pylint: disable=g-import-not-at-top
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate  # pylint: disable=g-import-not-at-top
 from vllm.engine.async_llm_engine import AsyncLLMEngine  # pylint: disable=g-import-not-at-top
+from vllm.v1.engine import core_client  # pylint: disable=g-import-not-at-top
 
 
 def _config(**overrides: Any) -> configs.RolloutConfig:
@@ -219,6 +220,13 @@ class VllmSamplerTest(absltest.TestCase):
     self.assertEqual(responses[1].text, "completion b")
     self.assertEqual(responses[1].finish_reason, "length")
 
+  def test_fs_weight_sync_mode_fails_fast(self):
+    with self.assertRaisesRegex(ValueError, "weight_sync_mode='fs' needs"):
+      vllm_sampler.VllmSampler(
+          server_id="fs_unsupported",
+          config=_config(weight_sync_mode="fs"),
+      )
+
   def test_sample_error_resilience(self):
     async def mock_failing_stream(
         prompt, sampling_params, request_id, *, data_parallel_rank=None
@@ -263,6 +271,53 @@ class VllmSamplerTest(absltest.TestCase):
     req = base_sampler_lib.SamplingRequest(request_id="bad", prompt="p")
     with self.assertRaisesRegex(ValueError, "logprobs shape"):
       asyncio.run(self.sampler.sample(req))
+
+  def test_num_logprobs_above_one_returns_topk(self):
+    seen_params = []
+    lp = lambda x: SimpleNamespace(logprob=x)
+    choice = SimpleNamespace(
+        text="ab",
+        token_ids=[5, 6],
+        finish_reason="stop",
+        logprobs=[
+            {5: lp(-2.0), 7: lp(-0.1), 8: lp(-1.5)},
+            {6: lp(-0.2), 9: lp(-1.0)},
+        ],
+    )
+
+    async def mock_generate_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, request_id, data_parallel_rank
+      seen_params.append(sampling_params)
+      yield SimpleNamespace(outputs=[choice])
+
+    self.mock_engine.generate.side_effect = mock_generate_stream
+
+    def _sample(sampler):
+      sampler._engine = self.mock_engine
+      sampler._is_running = True
+      req = base_sampler_lib.SamplingRequest(prompt="p")
+      return asyncio.run(sampler.sample(req))
+
+    # Top-k is requested even when the sampled logprobs are not.
+    topk_sampler = vllm_sampler.VllmSampler(
+        "topk", _config(return_logprobs=False, num_logprobs=2)
+    )
+    topk_sampler.initialize()
+    self.assertEqual(topk_sampler.engine_args.max_logprobs, 2)
+    res = _sample(topk_sampler)
+    np.testing.assert_allclose(res.logprobs, [-2.0, -0.2])
+    np.testing.assert_array_equal(res.topk_token_ids, [[7, 8], [6, 9]])
+    np.testing.assert_allclose(res.topk_logprobs, [[-0.1, -1.5], [-0.2, -1.0]])
+    self.assertIsNone(_sample(self.sampler).topk_token_ids)
+    self.assertEqual([p.logprobs for p in seen_params], [2, 1])
+
+    # Top-k that does not cover the generated tokens is rejected.
+    for missing in (None, []):
+      choice.logprobs = missing
+      with self.assertRaisesRegex(ValueError, "topk_token_ids has 0 rows"):
+        _sample(topk_sampler)
 
   def test_lifecycle_methods(self):
     self.sampler._mesh = "mock_mesh"
@@ -868,6 +923,13 @@ class VllmSamplerTest(absltest.TestCase):
       )
 
     self.mock_engine.generate.side_effect = _gen
+    self.mock_engine.collective_rpc.reset_mock()
+    self.mock_engine.engine_core = mock.create_autospec(
+        core_client.DPLBAsyncMPClient, instance=True
+    )
+    self.mock_engine.engine_core.call_utility_all_async.return_value = [
+        [] for _ in range(max(1, num_ranks))
+    ]
     sampler = vllm_sampler.VllmSampler(
         server_id=f"vllm_dp{dp_size}",
         config=_config(data_parallel_size=dp_size, **config_overrides),
@@ -984,34 +1046,50 @@ class VllmSamplerTest(absltest.TestCase):
 
   def test_sticky_dp_routing_syncs_dp_size_from_live_engine(self):
     cases = (
-        ("internal_lb", 4, _parallel_config(4, dp_local_size=1), [0, 1, 2, 3]),
-        ("spmd_downgrade", 4, _parallel_config(1, dp_local_size=1), [None] * 4),
+        (
+            "internal_lb",
+            4,
+            _parallel_config(4, dp_local_size=1),
+            [0, 1, 2, 3],
+            True,
+        ),
+        (
+            "spmd_downgrade",
+            4,
+            _parallel_config(1, dp_local_size=1),
+            [None] * 4,
+            False,
+        ),
         (
             "hybrid_lb",
             8,
             _parallel_config(8, dp_local_size=2, hybrid_lb=True),
             [0, 1, 0, 1],
+            True,
         ),
         (
             "hybrid_lb_zero_sentinel",
             4,
             _parallel_config(4, dp_local_size=0, hybrid_lb=True),
             [None] * 4,
+            False,
         ),
         (
             "external_lb",
             4,
             _parallel_config(4, dp_local_size=2, external_lb=True),
             [None] * 4,
+            False,
         ),
         (
             "offline_single_rank",
             4,
             _parallel_config(4, dp_rank_local=0),
             [None] * 4,
+            False,
         ),
     )
-    for name, req_dp, pc, expected_ranks in cases:
+    for name, req_dp, pc, expected_ranks, expects_all_engines in cases:
       with self.subTest(name=name):
         sampler, recorded = self._make_dp_sampler(
             req_dp, live_parallel_config=pc
@@ -1030,6 +1108,7 @@ class VllmSamplerTest(absltest.TestCase):
                 )
             )
             self.assertIsNone(res.error)
+          await s.raiden_h2d(uuid=1)
           await s.stop()
 
         with mock.patch(
@@ -1037,6 +1116,182 @@ class VllmSamplerTest(absltest.TestCase):
         ):
           asyncio.run(_run())
         self.assertEqual([r for _, r in recorded], expected_ranks)
+        engine_core = self.mock_engine.engine_core
+        if expects_all_engines:
+          engine_core.call_utility_all_async.assert_awaited_once_with(
+              "collective_rpc", "raiden_h2d", None, (), {"uuid": 1}
+          )
+          self.mock_engine.collective_rpc.assert_not_awaited()
+        else:
+          self.mock_engine.collective_rpc.assert_awaited_once_with(
+              "raiden_h2d", args=(), kwargs={"uuid": 1}
+          )
+          engine_core.call_utility_all_async.assert_not_awaited()
+
+  def test_multi_dp_collective_rpc_flattens_all_dp_engines(self):
+    sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_dp3_tp2",
+        config=_config(
+            tensor_parallel_size=2,
+            data_parallel_size=3,
+            weight_sync_mode="raiden",
+        ),
+    )
+
+    def _unit_dict(dp_rank: int, tp_rank: int) -> dict[str, Any]:
+      return {
+          "unit": {
+              "job_name": "replica_vllm_dp3_tp2",
+              "job_replica_id": f"{dp_rank}_{tp_rank}",
+              "data_name": "weights",
+              "data_replica_idx": dp_rank * 2 + tp_rank,
+          },
+          "variables": (),
+          "mesh_shape": (3, 2),
+          "mesh_axes": ("dp", "tp"),
+          "shards": (f"10.0.0.{dp_rank + 1}:{20000 + tp_rank}",),
+          "control_plane_rpc_address": (
+              f"10.0.0.{dp_rank + 1}:{21000 + tp_rank}"
+          ),
+      }
+
+    engine_core = mock.create_autospec(
+        core_client.DPLBAsyncMPClient, instance=True
+    )
+    engine_core.call_utility_all_async.side_effect = [
+        [
+            [_unit_dict(dp, 0), _unit_dict(dp, 1)]
+            for dp in range(3)
+        ],
+        [
+            [{"w": float(dp * 2)}, {"w": float(dp * 2 + 1)}]
+            for dp in range(3)
+        ],
+        [[None, None], [None, None], [None, None]],
+    ]
+    engine = mock.MagicMock()
+    engine.collective_rpc = mock.AsyncMock(
+        side_effect=AssertionError(
+            "dp_size > 1 must call engine_core.call_utility_all_async"
+        )
+    )
+    engine.engine_core = engine_core
+    sampler._engine = engine
+    sampler._is_running = True
+
+    meta = asyncio.run(sampler.get_weight_sync_metadata())
+    self.assertLen(meta, 6)
+    self.assertEqual(
+        [m.unit.data_replica_idx for m in meta], [0, 1, 2, 3, 4, 5]
+    )
+    self.assertEqual(meta[0].shards, ("10.0.0.1:20000",))
+    self.assertEqual(meta[-1].shards, ("10.0.0.3:20001",))
+    engine_core.call_utility_all_async.assert_any_await(
+        "collective_rpc", "get_raiden_metadata", None, (), {}
+    )
+
+    checksums = asyncio.run(sampler.raiden_h2d(uuid=7))
+    self.assertEqual(
+        checksums,
+        [
+            {"w": 0.0},
+            {"w": 1.0},
+            {"w": 2.0},
+            {"w": 3.0},
+            {"w": 4.0},
+            {"w": 5.0},
+        ],
+    )
+    engine_core.call_utility_all_async.assert_any_await(
+        "collective_rpc", "raiden_h2d", None, (), {"uuid": 7}
+    )
+
+    asyncio.run(sampler.refresh_model_state_leaves())
+    engine_core.call_utility_all_async.assert_any_await(
+        "collective_rpc", "refresh_model_state_leaves", None, (), {}
+    )
+    engine.collective_rpc.assert_not_awaited()
+
+  def test_multi_dp_collective_rpc_fails_fast_on_dp_count_mismatch(self):
+    sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_dp4",
+        config=_config(
+            tensor_parallel_size=2,
+            data_parallel_size=4,
+            weight_sync_mode="raiden",
+        ),
+    )
+    engine_core = mock.create_autospec(
+        core_client.DPLBAsyncMPClient, instance=True
+    )
+    engine = mock.MagicMock()
+    engine.engine_core = engine_core
+    sampler._engine = engine
+    sampler._is_running = True
+
+    for returned_count in (1, 5):
+      with self.subTest(returned_count=returned_count):
+        engine_core.call_utility_all_async.return_value = [
+            [{"w": 0.0}, {"w": 1.0}] for _ in range(returned_count)
+        ]
+        with self.assertRaisesRegex(
+            RuntimeError, f"expected 4 DP engine results.*got {returned_count}"
+        ):
+          asyncio.run(sampler.raiden_h2d(uuid=1))
+
+  def test_multi_dp_get_weight_sync_metadata_rejects_duplicate_units(self):
+    sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_dp2_dup",
+        config=_config(
+            tensor_parallel_size=2,
+            data_parallel_size=2,
+            weight_sync_mode="raiden",
+        ),
+    )
+    dup_unit = {
+        "unit": {
+            "job_name": "replica_vllm_dp2_dup",
+            "job_replica_id": "0_0",
+            "data_name": "weights",
+            "data_replica_idx": 0,
+        },
+        "variables": (),
+        "mesh_shape": (2, 2),
+        "mesh_axes": ("dp", "tp"),
+        "shards": ("10.0.0.1:20000",),
+        "control_plane_rpc_address": "10.0.0.1:21000",
+    }
+    unique_unit = {
+        "unit": {
+            "job_name": "replica_vllm_dp2_dup",
+            "job_replica_id": "0_1",
+            "data_name": "weights",
+            "data_replica_idx": 1,
+        },
+        "variables": (),
+        "mesh_shape": (2, 2),
+        "mesh_axes": ("dp", "tp"),
+        "shards": ("10.0.0.1:20001",),
+        "control_plane_rpc_address": "10.0.0.1:21001",
+    }
+    engine_core = mock.create_autospec(
+        core_client.DPLBAsyncMPClient, instance=True
+    )
+    engine_core.call_utility_all_async.return_value = [
+        [dup_unit, unique_unit],
+        [dup_unit],
+    ]
+    engine = mock.MagicMock()
+    engine.engine_core = engine_core
+    sampler._engine = engine
+    sampler._is_running = True
+
+    with self.assertRaisesRegex(
+        RuntimeError, "duplicate Raiden work unit IDs"
+    ) as ctx:
+      asyncio.run(sampler.get_weight_sync_metadata())
+    self.assertIn("job_replica_id='0_0'", str(ctx.exception))
+    self.assertNotIn("job_replica_id='0_1'", str(ctx.exception))
 
   def test_weight_sync_when_raiden_disabled(self):
     sampler = vllm_sampler.VllmSampler(
@@ -1316,6 +1571,173 @@ class VllmSamplerLogStatsTest(absltest.TestCase):
         )
     )
     self.assertEqual(engine_moe.routed_experts_shape(), (48, 6))
+
+  def test_vllm_prometheus_stats_reader_integrates_with_stat_logger_manager(
+      self,
+  ):
+    from tunix.dist_rl.worker import otel_metrics  # pylint: disable=g-import-not-at-top
+    from vllm.v1.metrics import loggers as vllm_loggers  # pylint: disable=g-import-not-at-top
+    from vllm.v1.metrics import prometheus as vllm_prometheus  # pylint: disable=g-import-not-at-top
+    from vllm.v1.metrics import stats as vllm_stats  # pylint: disable=g-import-not-at-top
+
+    self.addCleanup(vllm_prometheus.unregister_vllm_metrics)
+    vllm_prometheus.unregister_vllm_metrics()
+
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            served_model_name="test-model",
+            max_model_len=2048,
+            is_diffusion=False,
+        ),
+        observability_config=SimpleNamespace(
+            show_hidden_metrics=False,
+            kv_cache_metrics=False,
+            custom_histogram_buckets=None,
+            enable_mfu_metrics=False,
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+        ec_transfer_config=None,
+        cache_config=SimpleNamespace(metrics_info=lambda: {"block_size": "16"}),
+        watermark_config=None,
+        lora_config=None,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=2,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+        ),
+    )
+
+    reader = otel_metrics.VllmPrometheusStatsReader()
+    # Before vLLM creates StatLoggerManager, Prometheus metrics are Absent.
+    self.assertIsNone(reader())
+
+    manager = vllm_loggers.StatLoggerManager(
+        vllm_config=vllm_cfg,  # type: ignore[arg-type]
+        engine_idxs=[0, 1],
+        enable_default_loggers=False,
+    )
+    manager.log_engine_initialized()
+    self.assertEqual(
+        reader(),
+        otel_metrics.VllmStatsSnapshot(
+            requests_running=0,
+            requests_waiting=0,
+            kv_cache_usage_ratio=0.0,
+            decode_tokens_total=0,
+            preemptions_total=0,
+        ),
+    )
+
+    iter0 = vllm_stats.IterationStats()
+    iter0.num_generation_tokens = 1100
+    iter0.num_preempted_reqs = 2
+    manager.record(
+        scheduler_stats=vllm_stats.SchedulerStats(
+            num_running_reqs=5,
+            num_waiting_reqs=3,
+            num_skipped_waiting_reqs=1,
+            kv_cache_usage=0.84,
+        ),
+        iteration_stats=iter0,
+        engine_idx=0,
+    )
+    iter1 = vllm_stats.IterationStats()
+    iter1.num_generation_tokens = 650
+    iter1.num_preempted_reqs = 1
+    manager.record(
+        scheduler_stats=vllm_stats.SchedulerStats(
+            num_running_reqs=3,
+            num_waiting_reqs=3,
+            num_skipped_waiting_reqs=0,
+            kv_cache_usage=0.61,
+        ),
+        iteration_stats=iter1,
+        engine_idx=1,
+    )
+    self.assertEqual(
+        reader(),
+        otel_metrics.VllmStatsSnapshot(
+            requests_running=8,
+            requests_waiting=7,
+            kv_cache_usage_ratio=0.84,
+            decode_tokens_total=1750,
+            preemptions_total=3,
+        ),
+    )
+
+    # Verify default `RolloutWorkerOtelMetrics` wiring (without passing
+    # `vllm_stats_snapshot_fn`) emits all four vLLM OTel instruments end to end
+    # from the live Prometheus registry populated by `StatLoggerManager`.
+    from opentelemetry.sdk import metrics as sdk_metrics  # pylint: disable=g-import-not-at-top
+    from opentelemetry.sdk.metrics import export as sdk_metrics_export  # pylint: disable=g-import-not-at-top
+    from tunix.dist_rl.testing import otel_testing  # pylint: disable=g-import-not-at-top
+
+    otel_reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[otel_reader])
+    self.addCleanup(provider.shutdown)
+    worker_otel = otel_metrics.RolloutWorkerOtelMetrics(
+        worker_id="rollout-vllm",
+        inflight_phase_counts_fn=lambda: {
+            "sampling": 8,
+            "env": 0,
+            "paused": 0,
+        },
+        meter_provider=provider,
+    )
+    self.addCleanup(worker_otel.unregister_inflight)
+    collected = otel_testing.collect_metrics(otel_reader)
+    self.assertEqual(
+        {
+            attrs["state"]: val
+            for val, _, attrs in collected["tunix.worker.vllm.requests"]
+        },
+        {"running": 8, "waiting": 7},
+    )
+    self.assertEqual(
+        collected["tunix.worker.kv_cache_usage_ratio"],
+        [(0.84, None, {"worker_id": "rollout-vllm"})],
+    )
+    self.assertEqual(
+        collected["tunix.worker.decode_tokens.total"],
+        [(1750, None, {"worker_id": "rollout-vllm"})],
+    )
+    self.assertEqual(
+        collected["tunix.worker.vllm.preemptions.total"],
+        [(3, None, {"worker_id": "rollout-vllm"})],
+    )
+
+    # Restarting StatLoggerManager unregisters and resets Prometheus counters to
+    # 0, while VllmPrometheusStatsReader keeps both counters monotonic.
+    restarted = vllm_loggers.StatLoggerManager(
+        vllm_config=vllm_cfg,  # type: ignore[arg-type]
+        engine_idxs=[0, 1],
+        enable_default_loggers=False,
+    )
+    restarted.log_engine_initialized()
+    iter_post = vllm_stats.IterationStats()
+    iter_post.num_generation_tokens = 40
+    iter_post.num_preempted_reqs = 1
+    restarted.record(
+        scheduler_stats=vllm_stats.SchedulerStats(
+            num_running_reqs=1,
+            num_waiting_reqs=0,
+            num_skipped_waiting_reqs=0,
+            kv_cache_usage=0.12,
+        ),
+        iteration_stats=iter_post,
+        engine_idx=0,
+    )
+    self.assertEqual(
+        reader(),
+        otel_metrics.VllmStatsSnapshot(
+            requests_running=1,
+            requests_waiting=0,
+            kv_cache_usage_ratio=0.12,
+            decode_tokens_total=1790,
+            preemptions_total=4,
+        ),
+    )
 
 
 if __name__ == "__main__":

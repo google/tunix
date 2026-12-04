@@ -37,6 +37,15 @@ _ROLLOUT_TRAJECTORY = trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY
 _TUNIX_DIAGNOSTICS = (tunix_diagnostics.TunixDiagnostics(),)
 
 
+def _rollout(
+    trajectory_id: str, prompt_id: str | None
+) -> trajectory_lib.TunixTrajectory:
+  """Returns a succeeded Tunix rollout of `prompt_id`."""
+  return _SUCCEEDED_TRAJECTORY.model_copy(
+      update={"trajectory_id": trajectory_id, "prompt_id": prompt_id}
+  )
+
+
 class TrackingReader(store.TrajectoryReader[trajectory_lib.TrajectoryMetadata]):
   """Tracks which trajectory IDs were requested via get_trajectories."""
 
@@ -605,6 +614,98 @@ class SummaryTest(absltest.TestCase):
         "trajectory-explore: error: --limit must be non-negative, got -1",
         stderr.getvalue(),
     )
+
+  def test_limit_loads_whole_prompt_groups(self) -> None:
+    # 64 prompts with 8 rollouts each, listed prompt by prompt.
+    rollouts = [_rollout(f"t{i}", f"p{i // 8}") for i in range(512)]
+    reader = TrackingReader(testing.create_store(trajectories=rollouts))
+    exit_code, out = testing.execute_command(
+        summary.SummaryCommand(limit=500),
+        reader,
+        diagnostics=_TUNIX_DIAGNOSTICS,
+    )
+    self.assertEqual(exit_code, 0)
+    # The 63rd group would take the count past the limit, so it does not load.
+    self.assertEqual(reader.requested_ids, [[f"t{i}" for i in range(496)]])
+    self.assertIn("Trajectories: 496 (of 512)", out)
+
+  def test_limit_loads_interleaved_groups_whole(self) -> None:
+    rollouts = [
+        _rollout("a1", "a"),
+        _rollout("b1", "b"),
+        _rollout("a2", "a"),
+        _rollout("c1", "c"),
+        _rollout("b2", "b"),
+    ]
+    reader = TrackingReader(testing.create_store(trajectories=rollouts))
+    exit_code, _ = testing.execute_command(
+        summary.SummaryCommand(limit=4), reader, diagnostics=_TUNIX_DIAGNOSTICS
+    )
+    self.assertEqual(exit_code, 0)
+    # Groups a and b load whole, in store order, and group c would not fit.
+    self.assertEqual(reader.requested_ids, [["a1", "b1", "a2", "b2"]])
+
+  def test_limit_counts_a_rollout_without_prompt_id_as_a_group_of_one(
+      self,
+  ) -> None:
+    # The e rollouts have an empty `prompt_id`, and the n rollouts have none.
+    rollouts = [
+        _rollout("e1", ""),
+        _rollout("n1", None),
+        _rollout("a1", "a"),
+        _rollout("e2", ""),
+        _rollout("a2", "a"),
+        _rollout("n2", None),
+    ]
+    reader = TrackingReader(testing.create_store(trajectories=rollouts))
+    exit_code, out = testing.execute_command(
+        summary.SummaryCommand(limit=4), reader, diagnostics=_TUNIX_DIAGNOSTICS
+    )
+    self.assertEqual(exit_code, 0)
+    self.assertEqual(reader.requested_ids, [["e1", "n1", "a1", "a2"]])
+    self.assertIn("Trajectories: 4 (of 6)", out)
+    # The run summary agrees: e1 and n1 are ungrouped, and a is one group.
+    self.assertIn(
+        "Prompt Groups: 1 (0 incomplete, 2 ungrouped trajectories)", out
+    )
+
+  def test_limit_loads_nothing_if_the_first_group_does_not_fit(self) -> None:
+    rollouts = [_rollout(f"t{i}", f"p{i // 8}") for i in range(16)]
+    reader = TrackingReader(testing.create_store(trajectories=rollouts))
+    exit_code, out = testing.execute_command(
+        summary.SummaryCommand(limit=5), reader, diagnostics=_TUNIX_DIAGNOSTICS
+    )
+    self.assertEqual(exit_code, 0)
+    self.assertEqual(reader.requested_ids, [[]])
+    self.assertStartsWith(out, "Trajectories: 0 (of 16)\n")
+
+  def test_limit_stops_at_the_first_group_that_does_not_fit(self) -> None:
+    # Groups of 2, 10 and 3 rollouts: b does not fit, so c does not load
+    # either, although it would fit.
+    rollouts = (
+        [_rollout(f"a{i}", "a") for i in range(2)]
+        + [_rollout(f"b{i}", "b") for i in range(10)]
+        + [_rollout(f"c{i}", "c") for i in range(3)]
+    )
+    reader = TrackingReader(testing.create_store(trajectories=rollouts))
+    exit_code, out = testing.execute_command(
+        summary.SummaryCommand(limit=5), reader, diagnostics=_TUNIX_DIAGNOSTICS
+    )
+    self.assertEqual(exit_code, 0)
+    self.assertEqual(reader.requested_ids, [["a0", "a1"]])
+    self.assertIn("Trajectories: 2 (of 15)", out)
+
+  def test_limit_zero_prints_no_trajectory_table(self) -> None:
+    mem_store = testing.create_store(
+        trajectories=[_NO_OUTCOME_TRAJECTORY_1, _NO_OUTCOME_TRAJECTORY_2]
+    )
+    _, out = testing.execute_command(summary.SummaryCommand(limit=0), mem_store)
+    exit_code, with_table = testing.execute_command(
+        summary.SummaryCommand(limit=0, show_trajectory_table=True), mem_store
+    )
+    self.assertEqual(exit_code, 0)
+    self.assertEqual(with_table, out)
+    self.assertStartsWith(out, "Trajectories: 0 (of 2)\n")
 
 
 if __name__ == "__main__":

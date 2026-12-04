@@ -6,25 +6,35 @@ import enum
 import functools
 import json
 import os
-import re
 import sqlite3
 import threading
-from typing import Any, Final
+from typing import Any
 
 import sqlalchemy as sa
-
-_NUL_ESCAPE_RE: Final[re.Pattern[str]] = re.compile(r"(\\\\)+|\\u0000")
 
 
 def _serialize_json(value: Any) -> str:
   """Serializes JSON payloads and strips NUL escapes rejected by PostgreSQL JSONB."""
   dumped = json.dumps(value)
-  if "\\u0000" not in dumped:
+  idx = dumped.find("\\u0000")
+  if idx == -1:
     return dumped
-  return _NUL_ESCAPE_RE.sub(
-      lambda m: "" if m.group(0) == "\\u0000" else m.group(0),
-      dumped,
-  )
+  parts: list[str] = []
+  start = 0
+  while idx != -1:
+    # An even count of preceding backslashes means this backslash starts a
+    # real NUL escape (\u0000 or \\\u0000). An odd count means literal text.
+    bs = idx - 1
+    while bs >= 0 and dumped[bs] == "\\":
+      bs -= 1
+    if (idx - 1 - bs) % 2 == 0:
+      parts.append(dumped[start:idx])
+      start = idx + 6
+    idx = dumped.find("\\u0000", idx + 6)
+  if not parts:
+    return dumped
+  parts.append(dumped[start:])
+  return "".join(parts)
 
 
 class Dialect(enum.StrEnum):

@@ -607,14 +607,13 @@ class MaxTextUtilsTest(absltest.TestCase):
   def test_checkpoint_save_interval_zero_keeps_restore_but_disables_saving(
       self,
   ):
-    # `save_interval_steps=0` means "never save". MaxText restores
+    # `checkpoint_save_interval_steps=0` means "never save". MaxText restores
     # `load_parameters_path` through its own `ocp.Checkpointer`, so warm start
     # still works with `enable_checkpointing=False`.
     argv = self._build_config_argv(
         load_parameters_path="gs://bucket/ckpt",
-        checkpointing_options=mock.MagicMock(
-            save_interval_steps=0, max_to_keep=10
-        ),
+        checkpoint_save_interval_steps=0,
+        checkpoint_max_to_keep=10,
     )
     self.assertIn("enable_checkpointing=False", argv)
     self.assertNotIn("enable_checkpointing=True", argv)
@@ -623,9 +622,8 @@ class MaxTextUtilsTest(absltest.TestCase):
   def test_checkpoint_save_interval_zero_without_restore_disables_saving(self):
     argv = self._build_config_argv(
         load_parameters_path=None,
-        checkpointing_options=mock.MagicMock(
-            save_interval_steps=0, max_to_keep=10
-        ),
+        checkpoint_save_interval_steps=0,
+        checkpoint_max_to_keep=10,
     )
     self.assertIn("enable_checkpointing=False", argv)
     self.assertNotIn("enable_checkpointing=True", argv)
@@ -648,9 +646,8 @@ class MaxTextUtilsTest(absltest.TestCase):
 
   def test_checkpoint_save_interval_positive_enables_saving(self):
     argv = self._build_config_argv(
-        checkpointing_options=mock.MagicMock(
-            save_interval_steps=5, max_to_keep=3
-        ),
+        checkpoint_save_interval_steps=5,
+        checkpoint_max_to_keep=3,
     )
     self.assertIn("enable_checkpointing=True", argv)
     self.assertIn("checkpoint_period=5", argv)
@@ -659,9 +656,8 @@ class MaxTextUtilsTest(absltest.TestCase):
   def test_checkpoint_save_interval_negative_raises(self):
     with self.assertRaisesRegex(ValueError, "must be non-negative"):
       self._build_config_argv(
-          checkpointing_options=mock.MagicMock(
-              save_interval_steps=-1, max_to_keep=3
-          ),
+          checkpoint_save_interval_steps=-1,
+          checkpoint_max_to_keep=3,
       )
 
   def test_max_seq_token_per_tpu_ignores_train_micro_batch_size(self):

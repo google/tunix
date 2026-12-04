@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 import dataclasses
+import inspect
 import logging
 import os
 import re
@@ -37,14 +38,15 @@ from flax import nnx
 import jax
 from jax.sharding import Mesh
 import optax
-from orbax import checkpoint as ocp
 from tunix.cli import config as cli_config
 from tunix.cli.utils import model as model_utils
+from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.train import peft_trainer_v2
+from tunix.dist_rl.weight_sync import fs_synchronizer
 from tunix.dist_rl.worker import trainer_worker
 from tunix.models import automodel
 from tunix.utils import maxtext_utils
@@ -382,10 +384,12 @@ def _create_tunix_trainer_factory(
   def _factory() -> abstract_trainer.AbstractTrainer:
     logging.info("Loading actor model...")
     actor_model = _load_actor_model(hp, model_dir, mesh)
+    worker_factory = weight_sync_worker_factory(hp, actor_model)
     return peft_trainer_v2.PeftTrainer(
         actor_model,
         optimizer,
         training_config,
+        weight_sync_worker_factory=worker_factory,
         sampler_type=sampler_type,
         rollout_tp_size=rollout_tp_size,
     )
@@ -393,33 +397,62 @@ def _create_tunix_trainer_factory(
   return _factory, mesh
 
 
-def _maxtext_checkpointing_options(
-    hp: resolve_config.DistHyperParameters,
-) -> ocp.CheckpointManagerOptions:
-  """Builds the Orbax v0 options `maxtext_utils.build_maxtext_config` reads.
+_VLLM_DTYPE_ALIASES: Final[Mapping[str, str]] = {
+    "half": "float16",
+    "float": "float32",
+}
 
-  The shared `checkpointing_options_from_dict` builder returns
-  `TunixCheckpointingOptions`, which has no `save_interval_steps` /
-  `max_to_keep`; MaxText reads exactly those, so the v0 options are built here.
+
+def _fs_wire_dtype(hp: resolve_config.DistHyperParameters) -> str | None:
+  """Resolves the rollout weight dtype to cast floating wire tensors to."""
+  raw_value = hp.config_mapping("vllm_config")["dtype"]
+  if raw_value is None:
+    return None
+  raw = str(raw_value).strip().lower()
+  if not raw or raw == "auto":
+    return None
+  return _VLLM_DTYPE_ALIASES.get(raw, raw)
+
+
+def weight_sync_worker_factory(
+    hp: resolve_config.DistHyperParameters,
+    actor_model: nnx.Module,
+) -> Callable[[], fs_synchronizer.FSSynchronizer] | None:
+  """Returns the trainer's weight-sync source for `weight_sync_config.mode`.
+
+  "fs" stages each round under `weight_sync_config.staging_dir` as canonical HF
+  safetensors, exported through the actor family's
+  `build_to_hf_manifest`; other modes return None, keeping `PeftTrainer`'s
+  Raiden source.
 
   Args:
     hp: Validated distributed RL configuration.
-
-  Returns:
-    Read-only options when `save_interval_steps=0` (MaxText then disables
-    saving but still restores `load_parameters_path`), otherwise interval and
-    retention options.
+    actor_model: The actor whose config sizes the HF export manifest.
   """
-  interval = _save_interval_steps(hp)
-  if interval == 0:
-    logging.info(
-        "save_interval_steps=0; checkpoint saving is disabled (restore is"
-        " unaffected)."
+  ws = hp.config_mapping("weight_sync_config")
+  mode = str(ws["mode"])
+  if mode != common_datatypes.WeightSyncMode.FS:
+    return None
+  model_name = str(hp.config_mapping(_ACTOR_KEY)["model_name"])
+  config = fs_synchronizer.FSSynchronizerConfig(
+      staging_dir=str(ws["staging_dir"]),
+      wire_dtype=_fs_wire_dtype(hp),
+  )
+  params_lib = automodel.get_model_module(
+      model_name,
+      automodel.ModelModule.PARAMS,
+  )
+  model_cfg = actor_model.config  # pyrefly: ignore[missing-attribute]
+  sig = inspect.signature(params_lib.build_to_hf_manifest)
+  if "hf_variant" in sig.parameters:
+    to_hf_manifest = params_lib.build_to_hf_manifest(
+        model_cfg,
+        hf_variant=actor_model._hf_variant,  # pylint: disable=protected-access  # pyrefly: ignore[missing-attribute]
     )
-    return ocp.CheckpointManagerOptions(read_only=True)
-  ckpt = hp.config_mapping(_RL_TRAINING_KEY)["checkpointing_options"]
-  return ocp.CheckpointManagerOptions(
-      save_interval_steps=interval, max_to_keep=int(ckpt["max_to_keep"])
+  else:
+    to_hf_manifest = params_lib.build_to_hf_manifest(model_cfg)
+  return lambda: fs_synchronizer.FSSynchronizer(
+      "trainer", config, to_hf_manifest=to_hf_manifest
   )
 
 
@@ -646,7 +679,10 @@ def _create_maxtext_trainer_factory(
           ),
       ),
       gradient_accumulation_steps=_gradient_accumulation_steps(hp),
-      checkpointing_options=_maxtext_checkpointing_options(hp),
+      checkpoint_save_interval_steps=_save_interval_steps(hp),
+      checkpoint_max_to_keep=int(
+          rl_train["checkpointing_options"]["max_to_keep"]
+      ),
       profiling_options=_maxtext_profiling_options(hp),
       base_num_kv_heads=_kwarg(kwargs, "base_num_kv_heads", 0),
       rollout_mesh_tp=hp.mesh_axes("rollout_model_config")["tp"],

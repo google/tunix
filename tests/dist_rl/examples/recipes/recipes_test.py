@@ -261,7 +261,11 @@ class RecipesTest(launcher_testing.LauncherTestCase):
     self.assertEqual(hp.config_mapping("rollout_config")["eos_tokens"], "")
     self.assertEqual(
         hp.config_mapping("chat_parser_config"),
-        {"type": "auto", "enable_thinking": False},
+        {
+            "type": "auto",
+            "enable_thinking": False,
+            "reasoning_effort": None,
+        },
     )
     vllm = hp.config_mapping("vllm_config")
     self.assertEqual(
@@ -293,7 +297,11 @@ class RecipesTest(launcher_testing.LauncherTestCase):
     )
     self.assertEqual(
         hp.config_mapping("chat_parser_config"),
-        {"type": "auto", "enable_thinking": False},
+        {
+            "type": "auto",
+            "enable_thinking": False,
+            "reasoning_effort": None,
+        },
     )
     cluster = hp.config_mapping("cluster_config")
     self.assertTrue(

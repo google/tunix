@@ -25,6 +25,7 @@ shards must be the ones of TUNIX_PER_HOST_BALANCED_SHARD / the stride.
 
 import json
 import os
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -32,6 +33,7 @@ from absl.testing import parameterized
 import jax
 from jax.experimental import multihost_utils
 import numpy as np
+from tunix.common import configs
 from tunix.rl import algorithm_config as algo_config_lib
 from tunix.rl import per_host_routing
 from tunix.rl import rl_learner
@@ -137,10 +139,20 @@ class _RoutingTestCase(parameterized.TestCase):
   def _route(self, batches, process_count, env, generations=4):
     """Per process (one learner each), its shard of every batch in turn."""
     os.environ.update(env)
+    # The base replaced TUNIX_PER_HOST_BALANCED_SHARD=1 by
+    # HostLocalRolloutConfig(prompt_sharding="length_balanced").
+    balanced = os.environ.get(_BALANCED) == "1"
+    host_local_rollout = configs.HostLocalRolloutConfig(
+        prompt_sharding="length_balanced" if balanced else "stride"
+    )
+    cluster_config = types.SimpleNamespace(
+        host_local_rollout=host_local_rollout
+    )
     out = []
     for process_index in range(process_count):
       learner = object.__new__(_Learner)
       learner.generations = generations
+      learner.rl_engine = types.SimpleNamespace(cluster_config=cluster_config)
       with (
           mock.patch.object(jax, "process_count", return_value=process_count),
           mock.patch.object(jax, "process_index", return_value=process_index),

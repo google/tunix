@@ -1,6 +1,7 @@
 """Metrics logger unittest."""
 
 import copy
+import importlib.metadata
 import os
 import tempfile
 import types
@@ -17,6 +18,13 @@ from tunix.sft import utils as sft_utils
 from tunix.utils import env_utils
 
 
+def _fake_ep(name: str, factory=None, *, err=None) -> mock.Mock:
+  ep = mock.Mock(spec=importlib.metadata.EntryPoint)
+  ep.name = name
+  ep.load.configure_mock(side_effect=err, return_value=factory)
+  return ep
+
+
 class MetricLoggerTest(parameterized.TestCase):
 
   def setUp(self):
@@ -24,6 +32,9 @@ class MetricLoggerTest(parameterized.TestCase):
     self._temp_dir_obj = tempfile.TemporaryDirectory()
     self.log_dir = self._temp_dir_obj.name
     self.mock_backends = []
+    self.mock_entry_points = self.enter_context(
+        mock.patch.object(importlib.metadata, "entry_points", return_value=())
+    )
 
     if env_utils.is_internal_env():
       self.mock_backends.append(
@@ -377,6 +388,360 @@ class MetricLoggerTest(parameterized.TestCase):
     reduced = metrics_logger.extract_scalar(metric)
     self.assertIsNotNone(reduced)
     self.assertAlmostEqual(reduced, 3.0)
+
+  def test_entry_point_plugins_explicit_opt_in_and_opt_out(self):
+    b_a, b_z = [mock.Mock(spec=metrax_logging.LoggingBackend) for _ in range(2)]
+    ep_unrequested = _fake_ep("unrequested", mock.Mock())
+    ep_off = _fake_ep("off", mock.Mock())
+    f_none = mock.Mock(return_value=None)
+    self.mock_entry_points.return_value = [
+        _fake_ep("z", mock.Mock(return_value=b_z)),
+        ep_unrequested,
+        ep_off,
+        _fake_ep("none", f_none),
+        _fake_ep("a", mock.Mock(return_value=b_a)),
+    ]
+    opts = metrics_logger.MetricsLoggerOptions(
+        log_dir=self.log_dir,
+        backend_kwargs={"z": {}, "a": {"k": 1}, "none": {}, "off": None},
+    )
+    logger = metrics_logger.MetricsLogger(metrics_logger_options=opts)
+    try:
+      self.mock_entry_points.assert_called_once_with(
+          group=metrics_logger.METRICS_BACKEND_ENTRY_POINT_GROUP
+      )
+      self.assertEqual(logger._backends[len(self.mock_backends) :], [b_a, b_z])
+      f_none.assert_called_once_with(opts)
+      ep_unrequested.load.assert_not_called()
+      ep_off.load.assert_not_called()
+      logger.log("m", "loss", 0.25, metrics_logger.Mode.TRAIN, 5)
+      b_a.log_scalar.assert_called_once_with("m/train/loss", 0.25, step=5)
+    finally:
+      logger.close()
+    b_a.close.assert_called_once_with()
+    b_z.close.assert_called_once_with()
+
+  def test_entry_point_plugins_not_queried_when_unrequested(self):
+    ep = _fake_ep("installed", mock.Mock())
+    self.mock_entry_points.return_value = [ep]
+    for backend_kwargs in ({}, {"off": None}):
+      with self.subTest(backend_kwargs=backend_kwargs):
+        self.mock_entry_points.reset_mock()
+        opts = metrics_logger.MetricsLoggerOptions(
+            self.log_dir, backend_kwargs=backend_kwargs
+        )
+        backends = opts.create_backends()
+        self.assertLen(backends, len(self.mock_backends))
+        self.mock_entry_points.assert_not_called()
+        ep.load.assert_not_called()
+
+  def test_entry_point_plugin_type_validation_and_unknown_plugin_raises(self):
+    bad_ep = _fake_ep("p", mock.Mock())
+    self.mock_entry_points.return_value = [bad_ep]
+    bad_opts = metrics_logger.MetricsLoggerOptions(
+        self.log_dir, backend_kwargs={"p": "invalid"}  # type: ignore
+    )
+    with self.assertRaisesRegex(TypeError, r"backend_kwargs\['p'\]"):
+      bad_opts.create_backends()
+    bad_ep.load.assert_not_called()
+    for backend_mock in self.mock_backends:
+      backend_mock.assert_not_called()
+
+    self.mock_entry_points.return_value = ()
+    unknown_opts = metrics_logger.MetricsLoggerOptions(
+        self.log_dir, backend_kwargs={"typo_plugin": {"k": 1}}
+    )
+    with self.assertRaisesRegex(ValueError, r"backend_kwargs\['typo_plugin'\]"):
+      unknown_opts.create_backends()
+    for backend_mock in self.mock_backends:
+      backend_mock.return_value.close.assert_called_once_with()
+
+  def test_entry_point_configured_plugin_error_raises_and_closes_backends(self):
+    earlier = mock.Mock(spec=metrax_logging.LoggingBackend)
+    for err_ep in (
+        _fake_ep("z_bad", err=ImportError("missing dep")),
+        _fake_ep("z_bad", mock.Mock(side_effect=RuntimeError("bad cfg"))),
+    ):
+      with self.subTest(err_ep=err_ep):
+        earlier.reset_mock()
+        for backend_mock in self.mock_backends:
+          backend_mock.reset_mock()
+        self.mock_entry_points.return_value = [
+            _fake_ep("a_ok", mock.Mock(return_value=earlier)),
+            err_ep,
+        ]
+        opts = metrics_logger.MetricsLoggerOptions(
+            self.log_dir, backend_kwargs={"a_ok": {}, "z_bad": {"k": 1}}
+        )
+        with self.assertRaises((ImportError, RuntimeError)):
+          opts.create_backends()
+        earlier.close.assert_called_once_with()
+        for backend_mock in self.mock_backends:
+          backend_mock.return_value.close.assert_called_once_with()
+
+  def test_entry_point_duplicate_plugin_name_ignored(self):
+    first = mock.Mock(spec=metrax_logging.LoggingBackend)
+    dup_ep = _fake_ep("dup", mock.Mock())
+    self.mock_entry_points.return_value = [
+        _fake_ep("dup", mock.Mock(return_value=first)),
+        dup_ep,
+    ]
+    opts = metrics_logger.MetricsLoggerOptions(
+        self.log_dir, backend_kwargs={"dup": {}}
+    )
+    with self.assertLogs(level="WARNING") as logs:
+      backends = opts.create_backends()
+    self.assertEqual(backends[len(self.mock_backends) :], [first])
+    dup_ep.load.assert_not_called()
+    self.assertIn(
+        "Duplicate metrics backend plugin 'dup'", "\n".join(logs.output)
+    )
+
+  def test_entry_point_plugins_skipped_on_custom_or_secondary(self):
+    ep = _fake_ep("p", mock.Mock())
+    self.mock_entry_points.return_value = [ep]
+    custom = mock.Mock(spec=metrax_logging.LoggingBackend)
+    opts = metrics_logger.MetricsLoggerOptions(
+        self.log_dir,
+        backend_kwargs={"custom_backend": [lambda: custom], "p": {}},
+    )
+    self.assertEqual(opts.create_backends(), [custom])
+    with mock.patch.object(jax, "process_index", return_value=1):
+      self.assertEmpty(
+          metrics_logger.MetricsLoggerOptions(
+              self.log_dir, backend_kwargs={"p": {}}
+          ).create_backends()
+      )
+    self.mock_entry_points.assert_not_called()
+    ep.load.assert_not_called()
+
+  @mock.patch.object(env_utils, "is_internal_env", return_value=False)
+  def test_disable_external_builtin_backends_with_none(
+      self, mock_is_internal_env
+  ):
+    del mock_is_internal_env
+    with (
+        mock.patch.object(metrics_logger, "TensorboardBackend") as mock_tb,
+        mock.patch.object(metrics_logger, "WandbBackend") as mock_wandb,
+        mock.patch.object(metrics_logger.logging, "info") as mock_info,
+    ):
+      # Disable wandb only: TensorBoard runs, W&B is skipped without hitting
+      # the exception fallback.
+      opts = metrics_logger.MetricsLoggerOptions(
+          log_dir=self.log_dir, backend_kwargs={"wandb": None}
+      )
+      backends = opts.create_backends()
+      self.assertEqual(backends, [mock_tb.return_value])
+      mock_tb.assert_called_once_with(
+          log_dir=self.log_dir, flush_every_n_steps=100
+      )
+      mock_wandb.assert_not_called()
+      mock_info.assert_not_called()
+
+      # Disable tensorboard only.
+      mock_tb.reset_mock()
+      mock_wandb.reset_mock()
+      opts = metrics_logger.MetricsLoggerOptions(
+          log_dir=self.log_dir, backend_kwargs={"tensorboard": None}
+      )
+      backends = opts.create_backends()
+      self.assertEqual(backends, [mock_wandb.return_value])
+      mock_tb.assert_not_called()
+      mock_wandb.assert_called_once_with(project="tunix", name="")
+
+      # Disable both built-ins for a plugin-only run.
+      mock_tb.reset_mock()
+      mock_wandb.reset_mock()
+      plugin_backend = mock.Mock(spec=metrax_logging.LoggingBackend)
+      plugin_factory = mock.Mock(return_value=plugin_backend)
+      self.mock_entry_points.return_value = [
+          _fake_ep("my_plugin", plugin_factory)
+      ]
+      opts = metrics_logger.MetricsLoggerOptions(
+          log_dir=self.log_dir,
+          backend_kwargs={
+              "wandb": None,
+              "tensorboard": None,
+              "my_plugin": {},
+          },
+          run_config={"lr": 1e-4},
+      )
+      backends = opts.create_backends()
+      self.assertEqual(backends, [plugin_backend])
+      mock_tb.assert_not_called()
+      mock_wandb.assert_not_called()
+      mock_info.assert_not_called()
+      plugin_factory.assert_called_once_with(opts)
+      self.assertEqual(opts.run_config, {"lr": 1e-4})
+
+      # Disable both built-ins with no plugins -> empty list.
+      self.mock_entry_points.return_value = ()
+      opts = metrics_logger.MetricsLoggerOptions(
+          log_dir=self.log_dir,
+          backend_kwargs={"wandb": None, "tensorboard": None},
+      )
+      self.assertEmpty(opts.create_backends())
+
+  @mock.patch.object(env_utils, "is_internal_env", return_value=True)
+  def test_disable_clu_backend_with_none_in_internal_env(
+      self, mock_is_internal_env
+  ):
+    del mock_is_internal_env
+    with mock.patch.object(metrics_logger, "CluBackend") as mock_clu:
+      opts = metrics_logger.MetricsLoggerOptions(
+          log_dir=self.log_dir, backend_kwargs={"clu": None}
+      )
+      self.assertEmpty(opts.create_backends())
+      mock_clu.assert_not_called()
+
+      plugin_backend = mock.Mock(spec=metrax_logging.LoggingBackend)
+      self.mock_entry_points.return_value = [
+          _fake_ep("plugin", mock.Mock(return_value=plugin_backend))
+      ]
+      opts = metrics_logger.MetricsLoggerOptions(
+          log_dir=self.log_dir, backend_kwargs={"clu": None, "plugin": {}}
+      )
+      self.assertEqual(opts.create_backends(), [plugin_backend])
+      mock_clu.assert_not_called()
+
+    # Disabling CLU also skips the missing-CluBackend ImportError.
+    with mock.patch.object(metrics_logger, "CluBackend", new=None):
+      self.mock_entry_points.return_value = ()
+      opts = metrics_logger.MetricsLoggerOptions(
+          log_dir=self.log_dir, backend_kwargs={"clu": None}
+      )
+      self.assertEmpty(opts.create_backends())
+
+  @parameterized.named_parameters(
+      dict(testcase_name="wandb_str", key="wandb", bad_val="invalid"),
+      dict(testcase_name="tensorboard_int", key="tensorboard", bad_val=123),
+      dict(testcase_name="clu_list", key="clu", bad_val=["bad"]),
+      dict(testcase_name="plugin_str", key="p", bad_val="invalid"),
+  )
+  def test_backend_kwargs_invalid_entry_raises_type_error(self, key, bad_val):
+    for is_internal in (False, True):
+      with self.subTest(is_internal=is_internal):
+        with (
+            mock.patch.object(
+                env_utils, "is_internal_env", return_value=is_internal
+            ),
+            mock.patch.object(metrics_logger, "CluBackend") as mock_clu,
+            mock.patch.object(metrics_logger, "TensorboardBackend") as mock_tb,
+            mock.patch.object(metrics_logger, "WandbBackend") as mock_wandb,
+        ):
+          opts = metrics_logger.MetricsLoggerOptions(
+              log_dir=self.log_dir,
+              backend_kwargs={key: bad_val},  # type: ignore
+          )
+          with self.assertRaisesRegex(
+              TypeError,
+              rf"backend_kwargs\['{key}'\] must be a mapping or None",
+          ):
+            opts.create_backends()
+          mock_clu.assert_not_called()
+          mock_tb.assert_not_called()
+          mock_wandb.assert_not_called()
+
+  @mock.patch.object(env_utils, "is_internal_env", return_value=False)
+  def test_none_backend_kwargs_uses_default_backends(
+      self, mock_is_internal_env
+  ):
+    del mock_is_internal_env
+    with (
+        mock.patch.object(metrics_logger, "TensorboardBackend") as mock_tb,
+        mock.patch.object(metrics_logger, "WandbBackend") as mock_wandb,
+    ):
+      opts = metrics_logger.MetricsLoggerOptions(
+          log_dir=self.log_dir,
+          backend_kwargs=None,  # type: ignore
+      )
+      backends = opts.create_backends()
+      self.assertEqual(
+          backends, [mock_tb.return_value, mock_wandb.return_value]
+      )
+      mock_tb.assert_called_once_with(
+          log_dir=self.log_dir, flush_every_n_steps=100
+      )
+      mock_wandb.assert_called_once_with(project="tunix", name="")
+
+  def test_invalid_top_level_backend_kwargs_and_run_config_raise_type_error(
+      self,
+  ):
+    bad_kwargs_opts = metrics_logger.MetricsLoggerOptions(
+        log_dir=self.log_dir,
+        backend_kwargs="invalid",  # type: ignore
+    )
+    with self.assertRaisesRegex(
+        TypeError, "backend_kwargs must be a mapping or None"
+    ):
+      bad_kwargs_opts.create_backends()
+
+    bad_cfg_opts = metrics_logger.MetricsLoggerOptions(
+        log_dir=self.log_dir,
+        run_config="invalid",  # type: ignore
+    )
+    with self.assertRaisesRegex(
+        TypeError, "run_config must be a mapping or None"
+    ):
+      bad_cfg_opts.create_backends()
+
+  @mock.patch.object(env_utils, "is_internal_env", return_value=False)
+  def test_run_config_forwarded_to_wandb_and_overridable(
+      self, mock_is_internal_env
+  ):
+    del mock_is_internal_env
+    run_cfg = {"batch_size": 8, "lr": 1e-4}
+    with (
+        mock.patch.object(metrics_logger, "TensorboardBackend"),
+        mock.patch.object(metrics_logger, "WandbBackend") as mock_wandb,
+    ):
+      # Default: run_config forwarded as config without mutating backend_kwargs.
+      opts = metrics_logger.MetricsLoggerOptions(
+          log_dir=self.log_dir, run_config=run_cfg
+      )
+      opts.create_backends()
+      mock_wandb.assert_called_once_with(
+          project="tunix", name="", config=run_cfg
+      )
+      self.assertEqual(opts.backend_kwargs, {})
+
+      # Merged alongside other wandb kwargs without mutating them.
+      mock_wandb.reset_mock()
+      wandb_kw = {"entity": "team"}
+      opts = metrics_logger.MetricsLoggerOptions(
+          log_dir=self.log_dir,
+          backend_kwargs={"wandb": wandb_kw},
+          run_config=run_cfg,
+      )
+      opts.create_backends()
+      mock_wandb.assert_called_once_with(
+          project="tunix", name="", entity="team", config=run_cfg
+      )
+      self.assertEqual(wandb_kw, {"entity": "team"})
+
+      # Explicit backend_kwargs['wandb']['config'] takes precedence (even None).
+      for explicit_cfg in ({"custom": 1}, None):
+        with self.subTest(explicit_cfg=explicit_cfg):
+          mock_wandb.reset_mock()
+          opts = metrics_logger.MetricsLoggerOptions(
+              log_dir=self.log_dir,
+              backend_kwargs={"wandb": {"config": explicit_cfg}},
+              run_config=run_cfg,
+          )
+          opts.create_backends()
+          mock_wandb.assert_called_once_with(
+              project="tunix", name="", config=explicit_cfg
+          )
+
+      # Disabled wandb does not instantiate even when run_config is set.
+      mock_wandb.reset_mock()
+      opts = metrics_logger.MetricsLoggerOptions(
+          log_dir=self.log_dir,
+          backend_kwargs={"wandb": None},
+          run_config=run_cfg,
+      )
+      opts.create_backends()
+      mock_wandb.assert_not_called()
 
 
 if __name__ == "__main__":

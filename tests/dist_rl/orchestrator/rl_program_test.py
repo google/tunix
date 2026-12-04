@@ -1191,9 +1191,7 @@ class RLProgramTest(absltest.TestCase):
         events,
         [
             ("restore_checkpoint", None),
-            ("with_loss_fn", None),
-            ("with_gen_model_input_fn", None),
-            ("compile", None),
+            ("configure", None),
             ("sync", 3),
         ],
     )
@@ -6684,9 +6682,6 @@ class RLProgramTest(absltest.TestCase):
           assembler=mock_assembler,
           pad_id=program.batch_config.pad_id,
           eos_id=program.eos_id,
-          can_fuse_agreement_in_loss=True,
-          precompile=True,
-          return_routed_experts=False,
       )
       self.assertIs(
           self.mock_engine.configure_worker.call_args.kwargs["algo_config"],
@@ -6703,27 +6698,60 @@ class RLProgramTest(absltest.TestCase):
 
     asyncio.run(_run())
 
-  def test_precompile_trainer_forwarded_to_configure_worker(self):
-    for precompile_trainer in (True, False):
-      with self.subTest(precompile_trainer=precompile_trainer):
+  def test_loss_fn_forwarded_to_configure_worker_when_set(self):
+    def _custom_loss(inputs, cfg):
+      del cfg
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-inputs.per_token_logps.sum(),
+          denominator=inputs.completion_mask.sum(),
+      )
+
+    for loss_fn in (None, "grpo", _custom_loss):
+      with self.subTest(loss_fn=loss_fn):
         self.mock_engine.configure_worker.reset_mock()
         program = self._create_program(
             dataset=[],
             max_steps=0,
-            precompile_trainer=precompile_trainer,
+            loss_fn=loss_fn,
             sync_weights=False,
         )
         asyncio.run(program.run_async(self.mock_engine))
-        self.mock_engine.configure_worker.assert_called_once_with(
+        expected_kwargs = dict(
             role=datatypes.Role.ACTOR,
             algo_config=program.algo_config,
             assembler=program.assembler,
             pad_id=program.batch_config.pad_id,
             eos_id=program.eos_id,
-            can_fuse_agreement_in_loss=program.can_fuse_agreement_in_loss,
-            precompile=precompile_trainer,
-            return_routed_experts=False,
         )
+        if loss_fn is not None:
+          expected_kwargs["loss_fn"] = loss_fn
+        self.mock_engine.configure_worker.assert_called_once_with(
+            **expected_kwargs
+        )
+
+  def test_can_fuse_agreement_in_loss_respects_effective_loss_fn(self):
+    def _custom_loss(inputs, cfg):
+      del cfg
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-inputs.per_token_logps.sum(),
+          denominator=inputs.completion_mask.sum(),
+      )
+
+    for loss_fn, expected_fused in (
+        (None, True),
+        ("grpo", True),
+        ("ppo", False),
+        (_custom_loss, False),
+    ):
+      with self.subTest(loss_fn=loss_fn):
+        program = self._create_program(
+            dataset=[],
+            max_steps=0,
+            loss_fn=loss_fn,
+            sync_weights=False,
+        )
+        self.assertEqual(program.algo_config.policy_loss_fn, "grpo")
+        self.assertEqual(program.can_fuse_agreement_in_loss, expected_fused)
 
   def test_run_async_configures_worker_before_prepare_rollout_policy(self):
     async def _run():
@@ -9754,6 +9782,7 @@ class StandardRLProgramRoutedExpertsCleanupTest(absltest.TestCase):
 
       routed = np.full((4, 2, 2), 3, dtype=np.int16)
       routed_ref = weakref.ref(routed)
+      topk = np.zeros((2, 4), dtype=np.int32)
       payload = datatypes.RLTrainerPayload(
           prompt_ids=np.array([10, 11], dtype=np.int32),
           prompt_mask=np.ones((2,), dtype=np.float32),
@@ -9761,6 +9790,8 @@ class StandardRLProgramRoutedExpertsCleanupTest(absltest.TestCase):
           completion_mask=np.ones((2,), dtype=np.float32),
           advantages=np.ones((2,), dtype=np.float32),
           routed_experts=routed,
+          old_topk_token_ids=topk,
+          old_topk_logps=topk.astype(np.float32),
       )
       mock_create_payloads = self.enterContext(
           mock.patch.object(
@@ -9834,6 +9865,8 @@ class StandardRLProgramRoutedExpertsCleanupTest(absltest.TestCase):
               "policy_versions": [0],
               "trajectory_reward": 1.0,
               "routed_experts": routed,
+              "old_topk_token_ids": topk,
+              "old_topk_logprobs": topk,
               "conversation_text": [
                   {"role": "user", "content": "q0"},
                   {"role": "assistant", "content": "answer"},
@@ -9846,7 +9879,7 @@ class StandardRLProgramRoutedExpertsCleanupTest(absltest.TestCase):
           metadata={"routed_experts": routed, "question": "q0"},
       )
       await program.raw_q.put(src_item)
-      del routed, payload
+      del routed, topk, payload
 
       # Run critique_stage concurrently with raw_q kept open so its coroutine
       # frame stays suspended at `await self.raw_q.get_group()` during training.
@@ -9855,6 +9888,8 @@ class StandardRLProgramRoutedExpertsCleanupTest(absltest.TestCase):
       mock_create_payloads.return_value = None
       mock_create_payloads.reset_mock()
       self.assertNotIn("routed_experts", src_item.traj)
+      self.assertNotIn("old_topk_token_ids", src_item.traj)
+      self.assertNotIn("old_topk_logprobs", src_item.traj)
       self.assertNotIn("routed_experts", src_item.metadata)
 
       self.assertIsNotNone(scored_group)
@@ -9862,7 +9897,12 @@ class StandardRLProgramRoutedExpertsCleanupTest(absltest.TestCase):
       self.assertIsNone(getattr(scored_group.items[0], "routed_experts", None))
       self.assertNotIn("routed_experts", scored_group.items[0].metadata)
       self.assertNotIn("routed_experts", scored_group.items[0].traj)
+      self.assertNotIn("old_topk_token_ids", scored_group.items[0].traj)
+      self.assertNotIn("old_topk_logprobs", scored_group.items[0].traj)
       self.assertIsNotNone(scored_group.payloads[0].routed_experts)
+      self.assertEqual(
+          scored_group.payloads[0].old_topk_token_ids.shape, (2, 4)
+      )
       self.assertIsNotNone(routed_ref())
 
       # Re-enqueue for train_stage consumption while critique_task remains
@@ -9890,6 +9930,8 @@ class StandardRLProgramRoutedExpertsCleanupTest(absltest.TestCase):
       logged_row = program.trajectory_logger.log_item_async.call_args.args[0]
       self.assertNotIn("routed_experts", logged_row["metadata"])
       self.assertNotIn("routed_experts", logged_row["trajectory"])
+      self.assertNotIn("old_topk_token_ids", logged_row["trajectory"])
+      self.assertNotIn("old_topk_logprobs", logged_row["trajectory"])
 
     asyncio.run(_run())
 
@@ -11202,6 +11244,177 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
         program.close()
 
     asyncio.run(_run())
+
+  def test_trainer_setup_builds_expected_setup_and_dummy_payload(
+      self,
+  ):
+    class _MinimalProgram(rl_program.RLProgram):
+
+      def run(self, engine, **kwargs):
+        del engine, kwargs
+
+    self.assertIsNone(_MinimalProgram().trainer_setup())
+
+    batch_cfg = batch_assembly.BatchConfig(
+        mini_batch_size=1,
+        pad_id=0,
+        eos_id=2,
+        max_prompt_length=4,
+        max_response_length=4,
+    )
+    assembler = batch_assembly.PaddedBatchAssembler(
+        batch_size=2,
+        max_prompt_length=4,
+        max_response_length=4,
+        pad_id=0,
+        num_generations=2,
+        mini_batch_size=1,
+    )
+    algo_cfg = algorithm_config.GRPOConfig(
+        num_generations=2,
+        beta=0.04,
+        reward_mode="env",
+        use_rollout_logps=True,
+        sampler_is="token",
+        routed_experts_encode_mode="uint10",
+    )
+    program = rl_program.StandardRLProgram(
+        algo_config=algo_cfg,
+        rollout_temperature=1.0,
+        rollout_returns_routed_experts=True,
+        use_routed_experts_relay=False,
+        assembler=assembler,
+        batch_config=batch_cfg,
+        batch_size=2,
+        precompile_trainer=True,
+        sync_weights=False,
+    )
+    try:
+      setup = program.trainer_setup()
+      self.assertIsInstance(setup, rl_engine_interface.TrainerSetup)
+      self.assertEqual(
+          setup,
+          rl_engine_interface.TrainerSetup(
+              algo_config=algo_cfg,
+              loss_fn=None,
+              pad_id=0,
+              eos_id=2,
+              compile_dummy=None,
+          ),
+      )
+      dummy = setup.compile_dummy
+      self.assertIsNotNone(dummy)
+      assert dummy is not None
+      self.assertIsNotNone(dummy.old_per_token_logps)
+      self.assertIsNotNone(dummy.ref_per_token_logps)
+      self.assertIsNotNone(dummy.sampler_is_weights)
+      self.assertTrue(dummy.sampler_agreement_applied)
+      self.assertIsNotNone(dummy.routed_experts)
+      self.assertEqual(dummy.routed_experts.shape, (2, 8, 0, 0))
+      self.assertEqual(dummy.routed_experts.dtype, np.int16)
+      self.assertEqual(
+          dummy.metadata["routed_experts_encode_fn"].keywords["mode"],
+          "uint10",
+      )
+    finally:
+      program.close()
+
+    algo_cfg_no_precompile = algorithm_config.GRPOConfig(
+        num_generations=2,
+        beta=0.04,
+        reward_mode="env",
+        use_rollout_logps=True,
+        sampler_is="token",
+        routed_experts_encode_mode="uint10",
+    )
+    program_no_precompile = rl_program.StandardRLProgram(
+        algo_config=algo_cfg_no_precompile,
+        rollout_temperature=1.0,
+        rollout_returns_routed_experts=True,
+        use_routed_experts_relay=False,
+        assembler=assembler,
+        batch_config=batch_cfg,
+        batch_size=2,
+        precompile_trainer=False,
+        loss_fn="custom_loss",
+        sync_weights=False,
+    )
+    try:
+      setup_no_precompile = program_no_precompile.trainer_setup()
+      self.assertIsInstance(
+          setup_no_precompile, rl_engine_interface.TrainerSetup
+      )
+      self.assertEqual(
+          setup_no_precompile,
+          rl_engine_interface.TrainerSetup(
+              algo_config=algo_cfg_no_precompile,
+              loss_fn="custom_loss",
+              pad_id=0,
+              eos_id=2,
+              compile_dummy=None,
+          ),
+      )
+      self.assertIsNone(setup_no_precompile.compile_dummy)
+    finally:
+      program_no_precompile.close()
+
+  def test_score_centering_requires_fused_update_and_sets_dummy_topk(self):
+    def _make_sc_program(*, mini_batch_size: int, loss_fn: str | None = None):
+      batch_cfg = batch_assembly.BatchConfig(
+          mini_batch_size=mini_batch_size,
+          pad_id=0,
+          eos_id=2,
+          max_prompt_length=4,
+          max_response_length=4,
+      )
+      assembler = batch_assembly.PaddedBatchAssembler(
+          batch_size=2,
+          max_prompt_length=4,
+          max_response_length=4,
+          pad_id=0,
+          num_generations=2,
+          mini_batch_size=mini_batch_size,
+      )
+      algo_cfg = algorithm_config.GRPOConfig(
+          num_generations=2,
+          beta=0.0,
+          reward_mode="env",
+          score_centering=True,
+          score_centering_top_k=16,
+      )
+      return rl_program.StandardRLProgram(
+          algo_config=algo_cfg,
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          assembler=assembler,
+          batch_config=batch_cfg,
+          batch_size=2,
+          precompile_trainer=True,
+          loss_fn=loss_fn,
+          sync_weights=False,
+      )
+
+    for bad_kwargs in (
+        {"mini_batch_size": 1, "loss_fn": None},
+        {"mini_batch_size": 2, "loss_fn": "ppo"},
+    ):
+      with self.subTest(bad_kwargs=bad_kwargs):
+        with self.assertRaisesRegex(ValueError, "one on-policy update"):
+          _make_sc_program(**bad_kwargs)
+
+    program = _make_sc_program(mini_batch_size=2, loss_fn=None)
+    try:
+      dummy = program.trainer_setup().compile_dummy
+      self.assertIsNotNone(dummy)
+      assert dummy is not None
+      self.assertIsNotNone(dummy.old_topk_token_ids)
+      self.assertIsNotNone(dummy.old_topk_logps)
+      assert dummy.old_topk_token_ids is not None
+      assert dummy.old_topk_logps is not None
+      self.assertEqual(dummy.old_topk_token_ids.shape[-1], 16)
+      self.assertEqual(dummy.old_topk_logps.shape[-1], 16)
+    finally:
+      program.close()
 
 
 if __name__ == "__main__":

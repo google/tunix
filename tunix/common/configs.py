@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Any, Optional, TYPE_CHECKING, Tuple
+from typing import Any, Literal, Optional, TYPE_CHECKING, Tuple
 
 import numpy as np
 from tunix.common import datatypes
@@ -295,6 +295,13 @@ class RolloutConfig:
   # The number of model forward passes per engine step.
   rollout_vanilla_v2_num_scheduler_steps: int = 1
 
+  # How many of the most likely tokens to return logprobs for at each position,
+  # besides the sampled token, when `return_logprobs` is set. -1 returns every
+  # token.
+  # TODO(yatlas): Merge with `num_logprobs`, which the vLLM rollout reads with
+  # different semantics.
+  rollout_vanilla_v2_num_top_logprobs: int = 0
+
   # Trajectory execution configs.
   episode_timeout: float = 600.0
   overlong_filter: bool = False
@@ -423,6 +430,11 @@ class RolloutConfig:
     )
     if self.num_logprobs < 1:
       raise ValueError(f"num_logprobs must be >= 1, got {self.num_logprobs}.")
+    if self.rollout_vanilla_v2_num_top_logprobs < -1:
+      raise ValueError(
+          "rollout_vanilla_v2_num_top_logprobs must be >= -1, got"
+          f" {self.rollout_vanilla_v2_num_top_logprobs}."
+      )
     if not math.isfinite(self.temperature) or self.temperature < 0:
       raise ValueError(
           f"temperature must be a finite number >= 0, got {self.temperature!r}."
@@ -585,6 +597,13 @@ class RLTrainingConfig(TrainingConfig):
       a `compute_final_logits` method.
     rl_profiler_config: Configuration for targeted Reinforcement Learning
       profiling.
+    num_generations: Trajectories per prompt (agentic RL); required by
+      `train_trajectory_micro_batch_size`.
+    train_trajectory_micro_batch_size: Optional agentic training micro-batch
+      size in trajectories instead of prompt groups, so that a prompt group can
+      span several micro-batches. Must divide `train_micro_batch_size *
+      num_generations` (or `mini_batch_size * num_generations` if
+      `train_micro_batch_size` is `None`). Not supported with sequence packing.
   """
 
   actor_optimizer: optax.GradientTransformation
@@ -595,6 +614,8 @@ class RLTrainingConfig(TrainingConfig):
   compute_logps_micro_batch_size: int | None = None
   compute_logps_chunk_size: int = 0
   rl_profiler_config: Optional[RLProfileConfig] = None
+  num_generations: int | None = None
+  train_trajectory_micro_batch_size: int | None = None
 
   def __post_init__(self):
     """Validates the configuration after initialization."""
@@ -617,6 +638,8 @@ class RLTrainingConfig(TrainingConfig):
         "train_micro_batch_size",
         "rollout_micro_batch_size",
         "compute_logps_micro_batch_size",
+        "num_generations",
+        "train_trajectory_micro_batch_size",
         "max_segments_per_packed_row",
     ]:
       _is_positive_integer(getattr(self, name, None), name)
@@ -628,6 +651,10 @@ class RLTrainingConfig(TrainingConfig):
           "`mini_batch_size // train_micro_batch_size`."
       )
 
+    self._init_gradient_accumulation()
+
+  def _init_gradient_accumulation(self) -> None:
+    """Validates micro-batch sizes and derives `gradient_accumulation_steps`."""
     if (
         self.train_micro_batch_size is not None
         and not self.sequence_packing_enabled
@@ -643,8 +670,119 @@ class RLTrainingConfig(TrainingConfig):
           f"{self.train_micro_batch_size=}",
           f"{self.mini_batch_size=}",
       )
+
+    if self.train_trajectory_micro_batch_size is not None:
+      if self.num_generations is None or self.mini_batch_size is None:
+        raise ValueError(
+            "`train_trajectory_micro_batch_size` requires `num_generations`"
+            " and `mini_batch_size`."
+        )
+      if self.sequence_packing_enabled:
+        raise ValueError(
+            "`train_trajectory_micro_batch_size` is not supported with"
+            " sequence packing."
+        )
+      # Also divides `mini_batch_size * num_generations`, since a streamed
+      # micro-batch divides the mini-batch (checked above).
+      stream_field = (
+          "train_micro_batch_size"
+          if self.train_micro_batch_size is not None
+          else "mini_batch_size"
+      )
+      stream_trajectories = (
+          self.train_micro_batch_size or self.mini_batch_size
+      ) * self.num_generations
+      _check_divisibility(
+          self.train_trajectory_micro_batch_size,
+          stream_trajectories,
+          f"{self.train_trajectory_micro_batch_size=}",
+          f"{stream_field} * num_generations={stream_trajectories}",
+      )
+      self.gradient_accumulation_steps = (
+          self.mini_batch_size
+          * self.num_generations
+          // self.train_trajectory_micro_batch_size
+      )
+    elif (
+        self.train_micro_batch_size is not None
+        and not self.sequence_packing_enabled
+    ):
+      assert self.mini_batch_size is not None
       self.gradient_accumulation_steps = (
           self.mini_batch_size // self.train_micro_batch_size
+      )
+
+
+_HOST_LOCAL_DEVICE_ORDERS = ("preserve", "auto", "ici_ring")
+_PROMPT_SHARDINGS = ("stride", "length_balanced")
+
+
+@dataclasses.dataclass(frozen=True)
+class HostLocalRolloutConfig:
+  """Enables per-host rollout engines under multi-controller JAX.
+
+  With multi-controller JAX (one process per host, `jax.distributed`, no
+  Pathways), every process runs its own rollout engine on its own devices of
+  the rollout mesh, while training and the trainer-side logprob passes keep
+  running on the global meshes. Before it builds the rollout engine,
+  `RLCluster` replaces the rollout mesh by a host-local one: this process's
+  devices of `ClusterConfig.role_to_mesh[Role.ROLLOUT]`, so that a rollout
+  mesh on a subset of each host's devices keeps that subset, shaped
+  `(data_parallel_size, tensor_parallel_size * expert_parallel_size)` with the
+  axes `("data", "model")`.
+
+  Attributes:
+    tensor_parallel_size: Tensor parallelism of each host-local engine. None
+      uses all of this process's rollout devices: their number divided by
+      `data_parallel_size * expert_parallel_size`.
+    data_parallel_size: Data parallelism of each host-local engine.
+    expert_parallel_size: Expert parallelism of each host-local engine.
+    device_order: Order of the devices in the host-local mesh, see
+      `tunix.utils.mesh.create_mesh`: "preserve" keeps the order of the rollout
+      mesh, "ici_ring" orders the devices of every data-parallel replica along
+      a closed one-hop ICI ring, and "auto" picks a topology-aware order. With
+      `data_parallel_size > 1` the vLLM TPU backend builds its own mesh and
+      does not keep this order.
+    pre_reshard_barrier: Whether all processes synchronize once before the
+      first trainer -> rollout weight publish, so that a host that starts late
+      cannot abort that first collective for everyone.
+    prompt_sharding: How the per-host learner splits every global prompt batch
+      over the processes; each process rolls out its rows on its own engine,
+      and every prompt group stays on one process. "stride" (default) gives
+      process p the rows `[p::jax.process_count()]`. "length_balanced" deals
+      the rows by prompt length (longest first, reversing the direction every
+      round), so that every process gets as many rows and nearly the same
+      total prompt length, and the per-host rollouts end closer together.
+  """
+
+  tensor_parallel_size: int | None = None
+  data_parallel_size: int = 1
+  expert_parallel_size: int = 1
+  device_order: Literal["preserve", "auto", "ici_ring"] = "auto"
+  pre_reshard_barrier: bool = True
+  prompt_sharding: Literal["stride", "length_balanced"] = "stride"
+
+  def __post_init__(self):
+    _is_positive_integer(self.tensor_parallel_size, "tensor_parallel_size")
+    for name in ("data_parallel_size", "expert_parallel_size"):
+      value = getattr(self, name)
+      if value is None:
+        raise ValueError(f"{name} must be a positive integer. Got: None")
+      _is_positive_integer(value, name)
+    if self.device_order not in _HOST_LOCAL_DEVICE_ORDERS:
+      raise ValueError(
+          f"device_order must be one of {_HOST_LOCAL_DEVICE_ORDERS}, got"
+          f" {self.device_order!r}."
+      )
+    if not isinstance(self.pre_reshard_barrier, bool):
+      raise ValueError(
+          "pre_reshard_barrier must be a bool, got"
+          f" {self.pre_reshard_barrier!r}."
+      )
+    if self.prompt_sharding not in _PROMPT_SHARDINGS:
+      raise ValueError(
+          f"prompt_sharding must be one of {_PROMPT_SHARDINGS}, got"
+          f" {self.prompt_sharding!r}."
       )
 
 
@@ -680,6 +818,10 @@ class ClusterConfig:
       random weights instead of loading from the given path.
     rollout_vllm_tpu_backend_type: The TPU Jax backend type for vllm rollout
       engine, E.g. "jax", "torchax" or "pytorch_xla".
+    host_local_rollout: If set, every process of a multi-controller JAX job
+      runs its own rollout engine on its own devices of the rollout mesh (see
+      `HostLocalRolloutConfig`). Not supported with Pathways. None (default)
+      keeps a single rollout engine over the whole rollout mesh.
   """
 
   role_to_mesh: dict[Role, Mesh]
@@ -690,3 +832,23 @@ class ClusterConfig:
 
   training_config: RLTrainingConfig
   rollout_config: dict[Mode, RolloutConfig] | RolloutConfig
+  host_local_rollout: HostLocalRolloutConfig | None = None
+
+  def __post_init__(self):
+    if self.host_local_rollout is None:
+      return
+    if not isinstance(self.host_local_rollout, HostLocalRolloutConfig):
+      raise ValueError(
+          "host_local_rollout must be a HostLocalRolloutConfig or None, got"
+          f" {type(self.host_local_rollout).__name__}."
+      )
+    # Imported here: `env_utils` imports flax, and this module stays importable
+    # without the ML frameworks.
+    from tunix.utils import env_utils  # pylint: disable=g-import-not-at-top
+
+    if env_utils.is_pathways_initialized():
+      raise ValueError(
+          "host_local_rollout needs multi-controller JAX without Pathways:"
+          " under Pathways a single controller drives every device, so there"
+          " are no per-host processes to run host-local rollout engines."
+      )

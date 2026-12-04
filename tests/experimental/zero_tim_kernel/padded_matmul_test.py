@@ -89,9 +89,14 @@ class PaddedMatmulTest(parameterized.TestCase):
   @parameterized.parameters(1, 7, 8, 100, 127)
   def test_decode_rows_equal_the_128_row_program(self, m):
     contract = _contract("qwen8b")
+    # Exact operands: in interpret mode the CPU dot's internal order may
+    # depend on `M` (random operands flaked at ~1/4096 elements by one ULP);
+    # the TPU kernel is `M`-invariant by construction and the model-level
+    # TPU tests check decode == prefill on real hardware. This test keeps
+    # the row-padding and slicing of the decode program under check.
     rng = np.random.default_rng(m)
-    x = test_utils.random_bf16(rng, (128, 512))
-    y = test_utils.random_bf16(rng, (512, 1024), scale=0.05)
+    x = test_utils.exact_bf16(rng, (128, 512))
+    y = test_utils.exact_bf16(rng, (512, 1024))
     full = padded_matmul.matmul(x, y, contract=contract, interpret=True)
     part = padded_matmul.matmul(x[:m], y, contract=contract, interpret=True)
     test_utils.assert_bitwise_equal(part, full[:m])

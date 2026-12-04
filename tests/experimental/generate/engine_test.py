@@ -94,6 +94,21 @@ class LLMEngineTest(absltest.TestCase):
 
     self.assertEqual(engine._scheduler_config.max_chunked_prefill_length, 8)
 
+  def test_every_top_logprob_resolves_to_the_vocab_size(self):
+    engine = testing_utils.make_engine(
+        return_logprobs=True, num_top_logprobs=-1
+    )
+
+    self.assertEqual(
+        engine._model_runner_config.num_top_logprobs, testing_utils.VOCAB_SIZE
+    )
+
+  def test_num_top_logprobs_above_the_vocab_size_raises(self):
+    with self.assertRaisesRegex(ValueError, 'vocabulary size'):
+      testing_utils.make_engine(
+          return_logprobs=True, num_top_logprobs=testing_utils.VOCAB_SIZE + 1
+      )
+
 
 class AddRequestTest(parameterized.TestCase):
 

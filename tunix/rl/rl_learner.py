@@ -40,7 +40,6 @@ from tunix.rl import reward_manager
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import utils as rl_utils
 from tunix.rl.queue import data_queue as queue_lib
-from tunix.sft import sharding_utils
 from tunix.sft import utils as sft_utils
 from tunix.utils import compat
 
@@ -56,32 +55,7 @@ RewardFn = Callable[..., List[float]]
 MetricFn = Callable[..., rl_engine_lib.MetricsT]
 
 TConfig = TypeVar("TConfig", bound=algo_config_lib.AlgorithmConfig)
-
-
-def _env_flag(name: str, default: str = "0") -> bool:
-  """True iff the environment variable `name` is set to 1/true/True."""
-  return (os.environ.get(name, default) or default).strip() in (
-      "1",
-      "true",
-      "True",
-  )
-
-
-def per_host_learner_enabled() -> bool:
-  """Whether the per-host learner is on (TUNIX_PER_HOST_LEARNER=1, >1 process).
-
-  Multi-controller JAX (one process per host, `jax.distributed`, no Pathways)
-  with a host-local in-process rollout engine: every process feeds the same
-  global batch stream, takes its own 1/N prompt shard, rolls it out on its
-  own engine, computes rewards and advantages for it, and feeds it to the
-  shared train step as process-local data (`shard_input` assembles the global
-  array with `jax.make_array_from_process_local_data`). The train step's
-  gradient reduction is the only cross-host step of a cycle besides the
-  weight publish. All configured batch sizes stay GLOBAL and are divided by
-  the process count, so one optimizer update still covers one global
-  mini-batch.
-  """
-  return _env_flag("TUNIX_PER_HOST_LEARNER") and jax.process_count() > 1
+_T = TypeVar("_T")
 
 
 def shard_batch_by_process(
@@ -348,24 +322,139 @@ class _PerHostRouter:
     return indices
 
 
+# Status of one process's data fetch, gathered by `_next_on_every_process`.
+_FETCHED = 0
+_EXHAUSTED = 1
+_FAILED = 2
+
+
+def _allgather_fetch_status(status: int) -> np.ndarray:
+  """Gathers one fetch status from every JAX process, in process order.
+
+  This is a collective: every process must call it for the same fetch, from
+  the same thread and in the same order relative to its other multi-process
+  computations.
+
+  Args:
+    status: This process's status (`_FETCHED`, `_EXHAUSTED` or `_FAILED`).
+
+  Returns:
+    The status of every process, indexed by process index.
+  """
+  with jax.transfer_guard("allow"):
+    gathered = multihost_utils.process_allgather(np.asarray([status], np.int32))
+  return np.asarray(gathered).reshape(-1)
+
+
+def _next_on_every_process(iterator: Iterator[_T], what: str) -> _T:
+  """`next(iterator)`, stopping on every process when one process stops.
+
+  Under the per-host learner every process iterates its own shard of the data
+  and joins multi-process programs (trainer-side logprobs, train steps, the
+  metrics reduction) for every item. If one process ran out of data and left
+  the training loop while the others went on, its next collective would be
+  matched with theirs, and they would wait forever. So every fetch gathers
+  one status per process (fetched, exhausted or failed), and the item is used
+  only if every process fetched one: if a process is exhausted, every process
+  raises StopIteration; if one failed, it re-raises its error and the others
+  raise RuntimeError.
+
+  This is a collective (`_allgather_fetch_status`): every process must call it
+  for the same fetch, from the same thread.
+
+  Args:
+    iterator: This process's iterator.
+    what: The data, for messages.
+
+  Returns:
+    This process's next item.
+
+  Raises:
+    StopIteration: Some process's iterator is exhausted.
+    RuntimeError: Fetching failed on another process.
+  """
+  item, error, status = None, None, _FETCHED
+  try:
+    item = next(iterator)
+  except StopIteration:
+    status = _EXHAUSTED
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    error, status = e, _FAILED
+  statuses = _allgather_fetch_status(status)
+  failed = np.flatnonzero(statuses == _FAILED).tolist()
+  if failed:
+    if error is not None:
+      raise error
+    raise RuntimeError(
+        f"Per-host learner: loading {what} data failed on process(es)"
+        f" {failed}, so process {jax.process_index()} stops too."
+    )
+  exhausted = np.flatnonzero(statuses == _EXHAUSTED).tolist()
+  if exhausted:
+    if len(exhausted) < len(statuses):
+      logging.warning(
+          "Per-host learner: process(es) %s ran out of %s data before the"
+          " others; every process stops here.",
+          exhausted,
+          what,
+      )
+    raise StopIteration
+  return item  # pyrefly: ignore[bad-return]
+
+
+class _ProcessSyncedIterator(Generic[_T]):
+  """An iterator whose every `next` is `_next_on_every_process`.
+
+  Once it is exhausted, it stays exhausted without further collectives.
+  """
+
+  def __init__(self, iterator: Iterator[_T], what: str):
+    self._iterator = iterator
+    self._what = what
+    self._exhausted = False
+
+  def __iter__(self) -> _ProcessSyncedIterator[_T]:
+    return self
+
+  def __next__(self) -> _T:
+    if self._exhausted:
+      raise StopIteration
+    try:
+      return _next_on_every_process(self._iterator, self._what)
+    except StopIteration:
+      self._exhausted = True
+      raise
+
+
 class _ProcessShardedIterable:
-  """Re-iterable view of a batch iterable that yields this process's shards."""
+  """Re-iterable view of a batch iterable that yields this process's shards.
+
+  With `what` set, every iteration is a `_ProcessSyncedIterator`: it stops on
+  every process as soon as one process runs out of batches.
+  """
 
   def __init__(
       self,
       iterable: Iterable[TrainingInputT],
       shard_fn: Callable[[TrainingInputT], TrainingInputT],
+      what: str | None = None,
   ):
     self._iterable = iterable
     self._shard_fn = shard_fn
+    self._what = what
 
   def __iter__(self) -> Iterator[TrainingInputT]:
-    for batch in self._iterable:
-      yield self._shard_fn(batch)
+    shards = map(self._shard_fn, self._iterable)
+    if self._what is None:
+      return shards
+    return _ProcessSyncedIterator(shards, self._what)
 
 
 class RLLearner(abc.ABC, Generic[TConfig]):
   """Base class that should be extended by specific RL algorithms."""
+
+  # Whether `train` runs the per-host learner (host-local rollout).
+  _per_host_learner: bool = False
 
   # TUNIX_PER_HOST_ROUTING state, built on the first routed batch.
   _per_host_router: _PerHostRouter | None = None
@@ -434,6 +523,21 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     )
 
     self._training_config = self.rl_engine.cluster_config.training_config
+    if isinstance(self._training_config, rl_engine_lib.RLTrainingConfig):
+      if self._training_config.train_trajectory_micro_batch_size is not None:
+        raise ValueError(
+            "`train_trajectory_micro_batch_size` is only supported by"
+            " `AgenticRLLearner`."
+        )
+      if (
+          self._training_config.num_generations is not None
+          and self._training_config.num_generations != self._num_generations()
+      ):
+        raise ValueError(
+            "RLTrainingConfig num_generations"
+            f" ({self._training_config.num_generations}) must match the"
+            f" algorithm config ({self._num_generations()})."
+        )
     self._packing_enabled = rl_engine_lib.configs.is_sequence_packing_enabled(
         self._training_config
     )
@@ -776,6 +880,12 @@ class RLLearner(abc.ABC, Generic[TConfig]):
             if mode == rl_engine_lib.Mode.TRAIN
             else self._eval_iter_steps,
         )
+        if self._per_host_learner:
+          # Every process numbers its own rows from 0: without the process
+          # index, one id would name a different trajectory on every process.
+          trajectory_ids = [
+              f"p{jax.process_index()}-{t_id}" for t_id in trajectory_ids
+          ]
         assert "trajectory_ids" not in example
         example["trajectory_ids"] = trajectory_ids
 
@@ -884,24 +994,23 @@ class RLLearner(abc.ABC, Generic[TConfig]):
       skip_jit: bool = False,
   ) -> None:
     """Main entry point for the training loop."""
-    per_host = per_host_learner_enabled()
+    # Under host-local rollout (multi-controller JAX with an in-process
+    # rollout engine per host) the per-host learner runs: every process feeds
+    # the same global batch stream, takes its own 1/N prompt shard, rolls it
+    # out on its own engine, computes rewards and advantages for it, and feeds
+    # it to the shared train step and the trainer-side logprob passes as
+    # process-local rows. All configured batch sizes stay global and are
+    # divided by the process count, so one optimizer update still covers one
+    # global mini-batch.
+    per_host = self.rl_engine.is_host_local_rollout
+    self._per_host_learner = per_host
     local_size = self._per_host_size if per_host else (lambda size, _: size)
     if per_host:
       if self._packing_enabled:
         raise NotImplementedError(
-            "TUNIX_PER_HOST_LEARNER=1 does not support sequence packing: the"
-            " number of packed chunks is data dependent, so processes would"
-            " run different numbers of train steps."
-        )
-      logps_passes = self._per_host_trainer_side_logps()
-      if logps_passes and not sharding_utils.per_host_safe_logps_enabled():
-        raise ValueError(
-            "TUNIX_PER_HOST_LEARNER=1 with "
-            + " and ".join(logps_passes)
-            + " needs TUNIX_PER_HOST_SAFE_LOGPS=1: the stock"
-            " RLCluster.get_ref_per_token_logps/get_actor_per_token_logps"
-            " slice the globalised batch with process-local offsets, so every"
-            " process but the first would score another process's rows."
+            "The per-host learner (host-local rollout) does not support"
+            " sequence packing: the number of packed chunks is data dependent,"
+            " so processes would run different numbers of train steps."
         )
       if self.can_enable_async_rollout:
         # Asynchronous loading runs `_prepare_data` (rollout and the per-host
@@ -910,9 +1019,9 @@ class RLLearner(abc.ABC, Generic[TConfig]):
         # every process must launch in the same order; from two threads they
         # can interleave differently on different processes and hang.
         logging.warning(
-            "TUNIX_PER_HOST_LEARNER=1: the actor and rollout are not"
-            " colocated, but asynchronous rollout is turned off. Data loading"
-            " stays synchronous so that every process launches its"
+            "Per-host learner (host-local rollout): the actor and rollout are"
+            " not colocated, but asynchronous rollout is turned off. Data"
+            " loading stays synchronous so that every process launches its"
             " multi-process programs (logprobs, train steps) in the same order."
         )
         self.can_enable_async_rollout = False
@@ -921,7 +1030,7 @@ class RLLearner(abc.ABC, Generic[TConfig]):
       )
       if eval_ds is not None:
         eval_ds = _ProcessShardedIterable(
-            eval_ds, self._shard_eval_batch_for_process
+            eval_ds, self._shard_eval_batch_for_process, what="eval"
         )
       self._rollout_micro_batch_size = local_size(
           self._training_config.rollout_micro_batch_size,
@@ -931,12 +1040,11 @@ class RLLearner(abc.ABC, Generic[TConfig]):
           self._training_config.compute_logps_micro_batch_size,
           "compute_logps_micro_batch_size",
       )
-      # Rewards, completion lengths and metric fns see this process's shard
-      # only: reduce them across processes before they are logged (see
-      # `RLEngine.reduce_metrics_across_processes` for which are exact).
-      self.rl_engine.enable_cross_process_metrics()
     full_batch_iterator = iter(train_ds)
-    first_item = next(full_batch_iterator)
+    if per_host:
+      first_item = _next_on_every_process(full_batch_iterator, "train")
+    else:
+      first_item = next(full_batch_iterator)
     full_batch_size = len(first_item["prompts"])  # pyrefly: ignore[bad-argument-type]
     full_batch_iterator = itertools.chain([first_item], full_batch_iterator)
     # Initialize batch sizes.
@@ -990,17 +1098,17 @@ class RLLearner(abc.ABC, Generic[TConfig]):
         self._compute_logps_micro_batch_size,
     )
     if per_host:
+      logps_passes = self._trainer_side_logps_passes()
       self._check_per_host_data_axis(
           iterator_batch_size,
-          self._compute_logps_micro_batch_size
-          if self._per_host_trainer_side_logps()
-          else None,
+          self._compute_logps_micro_batch_size if logps_passes else None,
       )
       logging.info(
-          "Per-host learner (TUNIX_PER_HOST_LEARNER=1): process %d/%d trains"
-          " on its own prompt shard: full_batch_size=%d mini_batch_size=%d"
+          "Per-host learner (host-local rollout): process %d/%d trains on its"
+          " own prompt shard: full_batch_size=%d mini_batch_size=%d"
           " train_micro_batch_size=%s rollout_micro_batch_size=%d"
-          " compute_logps_micro_batch_size=%d (global sizes / %d).",
+          " compute_logps_micro_batch_size=%d (global sizes / %d);"
+          " trainer-side logprob passes: %s.",
           jax.process_index(),
           jax.process_count(),
           full_batch_size,
@@ -1009,6 +1117,7 @@ class RLLearner(abc.ABC, Generic[TConfig]):
           self._rollout_micro_batch_size,
           self._compute_logps_micro_batch_size,
           jax.process_count(),
+          ", ".join(logps_passes) or "none",
       )
 
     # if the iterator batch size is the same as the full batch size, we can
@@ -1025,6 +1134,10 @@ class RLLearner(abc.ABC, Generic[TConfig]):
       train_iterator = self._create_micro_batch_iterator(
           full_batch_iterator, iterator_batch_size
       )
+    if per_host:
+      # Every process stops at the same fetch, the first one that some process
+      # has no data for, so all processes run the same multi-process programs.
+      train_iterator = _ProcessSyncedIterator(train_iterator, "train")
 
     try:
       while True:  # loop over M
@@ -1089,7 +1202,8 @@ class RLLearner(abc.ABC, Generic[TConfig]):
         except StopIteration:
           break
       if per_host:
-        # Every process leaves the loop at the same step; `close` logs the
+        # Every process leaves the loop at the same step (running out of data
+        # is agreed on by `_next_on_every_process`); `close` logs the
         # remaining buffers.
         self.rl_engine.reduce_metrics_across_processes(include_current=True)
     finally:
@@ -1098,9 +1212,11 @@ class RLLearner(abc.ABC, Generic[TConfig]):
   def _shard_batch_for_process(self, batch: TrainingInputT) -> TrainingInputT:
     """This process's prompt shard of a global batch (per-host learner).
 
-    With TUNIX_PER_HOST_BALANCED_SHARD=1 the shard is length-balanced instead
-    of the `[process_index::process_count]` stride: the per-host rollouts end
-    together, so fewer hosts wait at the train step for the host with the
+    `HostLocalRolloutConfig.prompt_sharding` of the cluster config picks the
+    rows. "stride" (the default) takes the `[process_index::process_count]`
+    stride. "length_balanced" takes this process's part of
+    `balanced_shard_indices` over the prompt lengths: the per-host rollouts
+    end together, so fewer hosts wait at the train step for the host with the
     longest prompts. Same rows per process; the union is unchanged.
 
     TUNIX_PER_HOST_ROUTING=calibrated|balanced|stride supersedes it with the
@@ -1121,6 +1237,7 @@ class RLLearner(abc.ABC, Generic[TConfig]):
       This process's shard.
     """
     indices = None
+    host_local_rollout = self.rl_engine.cluster_config.host_local_rollout
     setting = _routing_setting()
     # A batch without prompts gets the error of `shard_batch_by_process`.
     if setting is not None and isinstance(batch, dict) and "prompts" in batch:
@@ -1130,7 +1247,13 @@ class RLLearner(abc.ABC, Generic[TConfig]):
           batch["prompts"],  # pyrefly: ignore[bad-argument-type]
           self._num_generations(),
       )
-    if indices is None and _env_flag("TUNIX_PER_HOST_BALANCED_SHARD"):
+    if (
+        indices is None
+        and host_local_rollout is not None
+        and host_local_rollout.prompt_sharding == "length_balanced"
+        and isinstance(batch, dict)
+        and "prompts" in batch
+    ):
       lengths = []
       for prompt in batch["prompts"]:  # pyrefly: ignore[not-iterable]
         try:
@@ -1178,88 +1301,86 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     process_count = jax.process_count()
     if size % process_count:
       raise ValueError(
-          f"TUNIX_PER_HOST_LEARNER=1: {name}={size} must be divisible by the"
+          f"Per-host learner: {name}={size} must be divisible by the"
           f" {process_count} processes (batch sizes are global)."
       )
     return size // process_count
 
-  def _per_host_trainer_side_logps(self) -> list[str]:
-    """Trainer-side logprob passes the algorithm config turns on.
+  def _trainer_side_logps_passes(self) -> list[str]:
+    """Logprob passes this learner runs on the trainer side.
 
-    Under the per-host learner they need TUNIX_PER_HOST_SAFE_LOGPS=1. Mirrors
-    GRPOLearner: reference logps when beta != 0; trainer (actor) logps when
-    score_centering is off and use_rollout_logps is off or sampler_is/
-    sampler_rs/seq_logprob_error_threshold is set.
+    These passes (`RLEngine.get_ref_per_token_logps` and
+    `get_actor_per_token_logps`) score the learner's rows with a model on a
+    trainer-side mesh. Under the per-host learner they get process-local rows,
+    which `RLEngine` globalises with `leading_dim_factor=jax.process_count()`,
+    so their chunks are checked against the data axis
+    (`_check_per_host_data_axis`). The base learner runs the reference pass
+    when `beta != 0`; learners with other trainer-side passes extend this
+    (see `GRPOLearner`).
 
     Returns:
       A description of each pass that runs; empty if none does.
     """
-    cfg = self.algo_config
-    passes = []
-    if cfg.beta != 0.0:
-      passes.append(f"reference logprobs (beta={cfg.beta})")
-    reasons = [] if cfg.use_rollout_logps else ["use_rollout_logps=False"]
-    reasons += [
-        f"{name}={value!r}"
-        for name, value in (
-            ("sampler_is", cfg.sampler_is),
-            ("sampler_rs", cfg.sampler_rs),
-            ("seq_logprob_error_threshold", cfg.seq_logprob_error_threshold),
-        )
-        if value is not None
-    ]
-    if reasons and not cfg.score_centering:
-      passes.append(f"trainer logprobs ({', '.join(reasons)})")
-    return passes
+    if self.algo_config.beta != 0.0:
+      return [f"reference logprobs (beta={self.algo_config.beta})"]
+    return []
 
   def _data_axis_size(self) -> int:
-    """Actor-mesh size of the trainer's data sharding axes (their product)."""
+    """Actor-mesh size of the data sharding axis of the rows (axis 0)."""
     mesh = self.rl_engine.cluster_config.role_to_mesh[rl_engine_lib.Role.ACTOR]
-    axis_size = 1
-    for axis in self._training_config.data_sharding_axis:
-      for name in axis if isinstance(axis, tuple) else (axis,):
-        if name is None:
-          continue
-        if name not in mesh.shape:
-          raise ValueError(
-              f"TUNIX_PER_HOST_LEARNER=1: data sharding axis {name!r} is not"
-              f" in the actor mesh {dict(mesh.shape)}; shard_input would"
-              " replicate process-local data."
-          )
-        axis_size *= mesh.shape[name]
-    return axis_size
+    pspec = jax.sharding.PartitionSpec(
+        *self._training_config.data_sharding_axis
+    )
+    if not pspec or pspec[0] is None:
+      raise ValueError(
+          "Per-host learner: data_sharding_axis"
+          f" {self._training_config.data_sharding_axis} does not shard the"
+          " rows, so shard_input would replicate process-local data."
+      )
+    names = pspec[0] if isinstance(pspec[0], tuple) else (pspec[0],)
+    for name in names:
+      if name not in mesh.shape:
+        raise ValueError(
+            f"Per-host learner: data sharding axis {name!r} is not in the"
+            f" actor mesh {dict(mesh.shape)}, so shard_input would replicate"
+            " process-local data."
+        )
+    return math.prod(mesh.shape[name] for name in names)
 
-  def _check_per_host_rows(self, prompts: int, what: str) -> None:
-    """Fails fast where `shard_input` would silently replicate local data.
+  def _check_per_host_rows(
+      self, prompts: int, what: str, leading_dim_factor: int = 1
+  ) -> None:
+    """Fails fast where `shard_input` would replicate process-local rows.
 
-    `shard_input` falls back to a replicated sharding when the leading
-    dimension of the input is not divisible by the global data axis size
-    (judged by the process-local rows, or by local rows x process count with
-    TUNIX_PER_HOST_SAFE_LOGPS=1). Process-local rows that differ between
-    processes must never be treated as replicated.
+    Under the per-host learner the processes' rows differ, so they must never
+    be treated as replicated. The trainer's train and eval steps pass them to
+    `shard_input` with the default `leading_dim_factor=1`, which judges the
+    process-local row count and replicates the rows if it does not divide the
+    data axis. The trainer-side logprob passes use
+    `leading_dim_factor=jax.process_count()`, so there the global row count
+    must divide the data axis.
 
     Args:
       prompts: Per-host prompts of the batch, `_num_generations()` rows each.
       what: The batch, for the error message.
+      leading_dim_factor: The `leading_dim_factor` the rows reach
+        `shard_input` with.
 
     Raises:
-      ValueError: `shard_input` would replicate the batch.
+      ValueError: The rows do not divide the data axis.
     """
     rows = prompts * (self._num_generations() or 1)
-    global_rows = sharding_utils.per_host_safe_logps_enabled()
-    factor = jax.process_count() if global_rows else 1
     axis_size = self._data_axis_size()
-    if (rows * factor) % axis_size:
+    if (rows * leading_dim_factor) % axis_size:
       counted = (
-          "local rows x process count (TUNIX_PER_HOST_SAFE_LOGPS=1)"
-          if global_rows
-          else "process-local rows"
+          "process-local rows"
+          if leading_dim_factor == 1
+          else f"local rows x {leading_dim_factor} processes"
       )
       raise ValueError(
-          f"TUNIX_PER_HOST_LEARNER=1: the per-host {what} has {rows} rows;"
-          f" shard_input judges {rows * factor} ({counted}), which is not"
-          f" divisible by the data axis size {axis_size}, so it would"
-          " replicate process-local data."
+          f"Per-host learner: the per-host {what} has {rows} rows;"
+          f" shard_input judges {rows * leading_dim_factor} ({counted}), which"
+          f" is not divisible by the data axis size {axis_size}."
       )
 
   def _check_per_host_data_axis(
@@ -1277,7 +1398,9 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     self._check_per_host_rows(train_micro_batch_size, "train micro-batch")
     if logps_micro_batch_size is not None:
       self._check_per_host_rows(
-          logps_micro_batch_size, "reference/trainer logps chunk"
+          logps_micro_batch_size,
+          "reference/trainer logps chunk",
+          leading_dim_factor=jax.process_count(),
       )
 
   def _run_global_step(

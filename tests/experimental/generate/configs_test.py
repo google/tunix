@@ -175,6 +175,31 @@ class ModelRunnerConfigTest(absltest.TestCase):
           max_top_k=1, mesh=_create_mesh(), num_scheduler_steps=0
       )
 
+  def test_negative_num_top_logprobs_raises(self):
+    with self.assertRaisesRegex(ValueError, "num_top_logprobs"):
+      configs.ModelRunnerConfig(
+          max_top_k=1,
+          mesh=_create_mesh(),
+          num_top_logprobs=-1,
+          return_logprobs=True,
+      )
+
+  def test_num_top_logprobs_without_return_logprobs_raises(self):
+    with self.assertRaisesRegex(ValueError, "return_logprobs"):
+      configs.ModelRunnerConfig(
+          max_top_k=1, mesh=_create_mesh(), num_top_logprobs=2
+      )
+
+  def test_num_top_logprobs_with_return_logprobs(self):
+    config = configs.ModelRunnerConfig(
+        max_top_k=1,
+        mesh=_create_mesh(),
+        num_top_logprobs=2,
+        return_logprobs=True,
+    )
+
+    self.assertEqual(config.num_top_logprobs, 2)
+
 
 if __name__ == "__main__":
   absltest.main()

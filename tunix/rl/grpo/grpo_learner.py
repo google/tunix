@@ -208,7 +208,7 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
         max_tokens=max_tokens,
         pad_id=pad_value,
         step=self.rl_engine.global_steps,
-        per_host=rl_learner.per_host_learner_enabled(),
+        per_host=self._per_host_learner,
     )
 
   def _generate_and_compute_advantage(
@@ -516,6 +516,34 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
 
   def _num_generations(self) -> int:
     return self.algo_config.num_generations
+
+  def _trainer_side_logps_passes(self) -> list[str]:
+    """See base class; GRPO can also recompute old logprobs on the trainer.
+
+    Mirrors `_generate_and_compute_advantage`: besides the reference pass, the
+    trainer (actor) logprob pass runs unless score centering is on, either
+    when rollout logprobs are not used or when sampler IS/RS or the sequence
+    logprob error threshold compares them with the trainer's (assuming the
+    rollout returns logprobs).
+
+    Returns:
+      A description of each pass that runs; empty if none does.
+    """
+    passes = super()._trainer_side_logps_passes()
+    cfg = self.algo_config
+    reasons = [] if cfg.use_rollout_logps else ["use_rollout_logps=False"]
+    reasons += [
+        f"{name}={value!r}"
+        for name, value in (
+            ("sampler_is", cfg.sampler_is),
+            ("sampler_rs", cfg.sampler_rs),
+            ("seq_logprob_error_threshold", cfg.seq_logprob_error_threshold),
+        )
+        if value is not None
+    ]
+    if reasons and not cfg.score_centering:
+      passes.append(f"trainer logprobs ({', '.join(reasons)})")
+    return passes
 
   def train(  # pylint: disable=useless-parent-delegation
       self,

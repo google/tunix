@@ -120,6 +120,7 @@ parameter gradients to stock `Qwen3` at TP=4.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import dataclasses
 import functools
 import math
@@ -140,6 +141,7 @@ from tunix.experimental.zero_tim_kernel import fixed_lm_head
 from tunix.experimental.zero_tim_kernel import fixed_order_reduce
 from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import padded_matmul
+from tunix.experimental.zero_tim_kernel import pallas_qk_norm_rope
 from tunix.experimental.zero_tim_kernel import pallas_rmsnorm
 from tunix.experimental.zero_tim_kernel import pallas_swiglu
 from tunix.experimental.zero_tim_kernel.bench.qwen3 import canon_attention
@@ -259,6 +261,40 @@ VOCAB_PARALLEL_LOGSOFTMAX = True
 # did not shrink; the gain is a fixed per-call cost, so it does not touch the
 # `B=16/32` steady-state throughput gap (D0).
 ROPE_FUSE_QK = True
+
+# Fused Gate+Up+SwiGLU epilogue: run `Gate + Up` and SwiGLU as ONE Pallas launch
+# (`canonical_vjp.fused_gate_up_swiglu` / `pallas_gate_up_swiglu`) whenever
+# both `use_canon_mlp_proj` and `use_canon_swiglu` are on. The epilogue rounds
+# each accumulator to bf16 exactly like the matmul output store and evaluates
+# `canonical_swiglu` on those tiles in VMEM, so the activations are bitwise the
+# `fused(_norm)_matmul -> pallas_swiglu` chain; the `[M, 2F]` gate / up tensor
+# is never written to HBM in inference programs and one launch per layer goes
+# away. `False` restores the two-launch chain for A/B runs.
+SWIGLU_EPILOGUE_FUSION = True
+
+# Fused q/k-norm + RoPE: `q_norm / k_norm -> RoPE` as ONE Pallas launch per
+# layer (`canon_qk_norm_rope` / `pallas_qk_norm_rope`) whenever both
+# `use_canon_rmsnorm` and `use_canon_rope` are on and the geometry is admitted
+# (`fused_qk_norm_rope_admitted`: head_dim 128, bf16, shared epsilon). The
+# kernel keeps the q/k-norm bf16 rounding point and evaluates RoPE on fixed
+# `(rows, 128)` tiles in VMEM, which retires `ROPE_PAD_ROWS`, the four RoPE
+# `optimization_barrier`s and `HARD_ROUNDING_ROPE` on this path. `False`
+# restores the XLA glue (`_canon_rmsnorm_nd` + `apply_rope_canonical_qk`).
+FUSED_QK_NORM_ROPE = True
+
+# Virtual contract-parallel shards. `None` keeps one shard per physical TP rank
+# when `TP > 1` and defaults to 2 virtual shards on a single device (`TP = 1`)
+# whenever the site admits an even split (`virtual_shards_per_rank`). An integer
+# `V` splits every contract-parallel site (`o_proj`, `down_proj`) into `V` equal
+# contiguous K slices -- `V / TP` per rank -- each projected and rounded to bf16
+# on its own, then summed in global slice order
+# (`_fixed_order_tp_sum_with_vjp`). Every other site is column-parallel or
+# row-independent, and the vocab-parallel log-softmax combines tile summaries in
+# global tile order already, so the forward is bitwise identical for every TP
+# degree dividing `V` (e.g. a `TP=1/2` sampler and a `TP=4` learner with `V=4`).
+# Requires `use_fixed_order_reduce`; costs `V / TP - 1` extra partial rounds per
+# site.
+VIRTUAL_TP_SHARDS: int | None = None
 
 # `ROPE_PAD_ROWS`: rows the sequence axis is padded to inside
 # `_apply_rope_canonical_local` before the barriered products (`None`: no
@@ -383,6 +419,48 @@ def _hard_add(a: jax.Array, b: jax.Array) -> jax.Array:
 def _residual_add(a: jax.Array, b: jax.Array, hard: bool) -> jax.Array:
   """The decoder layer's residual add (`a + b`), hard-rounded when `hard`."""
   return _hard_add(a, b) if hard else a + b
+
+
+# Per-op `jax.named_scope`s (metadata only: no effect on the compiled
+# arithmetic). Every Zero-TIM op boundary of the forward is wrapped in
+# `op_scope(<op>)`, so the HLO `op_name` of each instruction (forward, and its
+# `transpose(jvp(...))` backward) carries `OP_<op>`; the e2e benchmark
+# (`op_bench/e2e_bench.py`) uses the same names on the stock model to
+# attribute profiled device time per op.
+OP_SCOPE_PREFIX = 'OP_'
+OP_EMBED = 'embed'
+OP_INPUT_NORM = 'input_norm'
+OP_QKV_PROJ = 'qkv_proj'
+OP_QK_NORM_ROPE = 'qk_norm_rope'
+OP_ATTENTION = 'attention'
+OP_O_PROJ = 'o_proj'
+OP_RESIDUAL = 'residual'
+OP_POST_NORM = 'post_norm'
+OP_GATE_UP_SWIGLU = 'gate_up_swiglu'
+OP_DOWN_PROJ = 'down_proj'
+OP_FINAL_NORM = 'final_norm'
+OP_LM_HEAD = 'lm_head'
+OP_LOGPROB = 'logprob'
+OP_NAMES: tuple[str, ...] = (
+    OP_EMBED,
+    OP_INPUT_NORM,
+    OP_QKV_PROJ,
+    OP_QK_NORM_ROPE,
+    OP_ATTENTION,
+    OP_O_PROJ,
+    OP_RESIDUAL,
+    OP_POST_NORM,
+    OP_GATE_UP_SWIGLU,
+    OP_DOWN_PROJ,
+    OP_FINAL_NORM,
+    OP_LM_HEAD,
+    OP_LOGPROB,
+)
+
+
+def op_scope(op: str):
+  """`jax.named_scope` marking one model op (`OP_NAMES`) for attribution."""
+  return jax.named_scope(OP_SCOPE_PREFIX + op)
 
 
 ABLATION_SWITCH_NAMES: tuple[str, ...] = (
@@ -588,45 +666,42 @@ def _data_axes(
 
 
 def _fixed_order_tp_sum_with_vjp(
-    partial: jax.Array,
-    axis_name: str,
+    partial: jax.Array | tuple[jax.Array, ...],
+    axis_name: str | None,
     count: int,
     *,
     mode: str,
 ) -> jax.Array:
-  """`fixed_order_tp_sum` forward with the exact VJP of a cross-rank sum.
+  """Fixed-order sum of per-rank or virtual-shard partials with exact TP VJP.
 
-  Forward: the rank-ordered sum `((p_0 + p_1) + p_2) + ...` of the per-rank
-  partials (`fixed_order_reduce`, bitwise identical on every rank).
+  Forward: delegates to `fixed_order_reduce.fixed_order_tp_sum` to sum all
+  `count * per_rank` `[M, N]` partials in global slice order
+  `((s_0 + s_1) + s_2) + ...` (`partial` is either a single `[M, N]` array for
+  `per_rank == 1` or a `per_rank`-tuple of `[M, N]` arrays when virtual shards
+  are split per rank). Single-device (`axis_name is None` or `count == 1`)
+  chains locally with no collective and no `custom_vjp`, so `mode=RING` is
+  valid at `TP=1` too.
 
-  Backward: `y = sum_r partial_r`, so `d partial_r = ct` (the full output
-  cotangent) on every rank. The learner differentiates OUTSIDE the
-  `check_vma=False` shard_map that calls this, and JAX's transpose rule for
-  such a map (`_shard_map_transpose`) divides the cotangent of an output whose
-  `out_specs` leaves a mesh axis unmentioned by that axis' size and `psum`s the
-  input cotangents over the axes *their* specs leave unmentioned. For an axis
-  over which the body is merely replicated (e.g. a size-1 or data-parallel
-  `fsdp`) the two cancel; for the TP axis the body's cross-rank sum is what
-  must transpose into the broadcast `d partial_r = ct`, so a custom VJP that
-  returns the cotangent unscaled hands `ct / TP` to the local matmul. The
-  previous identity VJP did exactly that and scaled every gradient flowing
-  through `o_proj`, `down_proj` and the embedding gather by `1/TP` (measured
-  `0.25x` on the CPU TP=4 test, see `test_param_grads_match_stock_tp4`).
-  Multiplying by `count` (the TP axis size only, never the full mesh size)
-  restores it exactly for power-of-two TP degrees and needs no collective,
-  whereas a `psum` of the identical per-rank copies would re-round the bf16
-  chain `(c/4 + c/4) + c/4 + c/4` and cost an all-reduce per site.
+  Backward: `y = sum_s partial_s`, so every partial receives the full output
+  cotangent `ct`. The learner differentiates OUTSIDE the `check_vma=False`
+  shard_map that calls this, and JAX's transpose rule for such a map
+  (`_shard_map_transpose`) divides the cotangent of an output whose `out_specs`
+  leaves a mesh axis unmentioned by that axis' size and `psum`s the input
+  cotangents over the axes *their* specs leave unmentioned. Multiplying by
+  `count` (the TP axis size only, never the full mesh size) restores `ct`
+  exactly for power-of-two TP degrees without an extra collective.
 
   Args:
-    partial: This rank's `[M, N]` bf16 partial.
-    axis_name: TP mesh axis.
-    count: TP degree (the size of `axis_name`).
-    mode: `fixed_order_reduce.RING` / `GATHER` / `SCATTER` (bitwise equal).
+    partial: This rank's `[M, N]` bf16 partial or `per_rank`-tuple of `[M, N]`
+      partials.
+    axis_name: TP mesh axis (`None` for `TP=1`).
+    count: TP degree (the size of `axis_name`, or `1` for single-device).
+    mode: `fixed_order_reduce.GATHER` / `SCATTER` (or `RING` for a single 2D
+      `partial` or `count == 1`).
 
   Returns:
     The replicated `[M, N]` sum.
   """
-
   # `HARD_ROUNDING_TP_SUM`: every rank-step add rounds through
   # `reduce_precision` (same operands, same association order). The library's
   # default `add` already pins the rounding (`fixed_order_reduce.hard_bf16_add`,
@@ -636,6 +711,15 @@ def _fixed_order_tp_sum_with_vjp(
   add = (
       _hard_add if _hard(HARD_ROUNDING_TP_SUM) else fixed_order_reduce.plain_add
   )
+  is_tuple = isinstance(partial, tuple)
+  first = partial[0] if is_tuple else partial
+  per_rank = len(partial) if is_tuple else 1
+  if axis_name is None or count == 1:
+    if axis_name is None and count != 1:
+      raise ValueError(f'axis_name is required when count={count} != 1')
+    return fixed_order_reduce.fixed_order_tp_sum(
+        partial, axis_name or '', count, mode=mode, add=add
+    )
 
   @jax.custom_vjp
   def op(p):
@@ -647,11 +731,123 @@ def _fixed_order_tp_sum_with_vjp(
     return op(p), None
 
   def bwd(_, cotangent):
-    full = cotangent * jnp.asarray(count, dtype=cotangent.dtype)
-    return (full.astype(partial.dtype),)
+    full = (cotangent * jnp.asarray(count, dtype=cotangent.dtype)).astype(
+        first.dtype
+    )
+    if is_tuple:
+      return ((full,) * per_rank,)
+    return (full,)
 
   op.defvjp(fwd, bwd)
   return op(partial)
+
+
+def virtual_shards_per_rank(
+    tp_size: int, k_local: int, *, split_units: int | None = None
+) -> int:
+  """Virtual contract-parallel shards per physical TP rank (`VIRTUAL_TP_SHARDS`).
+
+  When `VIRTUAL_TP_SHARDS` is `None`:
+  - `tp_size > 1` uses `1` shard per physical TP rank;
+  - `tp_size == 1` defaults to `2` virtual shards whenever the site admits an
+    even 2-way split (`split_units >= 2` and even when given, e.g. `n_heads` in
+    `o_proj`, or `k_local >= 256` and even in `down_proj`), falling back to `1`
+    (the unsplit local matmul) otherwise.
+
+  Args:
+    tp_size: Physical TP degree (`1` without a TP mesh).
+    k_local: This rank's contracted width at the site.
+    split_units: Optional coarse unit count that a default single-device split
+      must divide evenly (e.g. `n_heads` for `o_proj`).
+
+  Returns:
+    Virtual shards per rank (`>= 1`).
+
+  Raises:
+    ValueError: If an explicit `VIRTUAL_TP_SHARDS` is not a multiple of
+      `tp_size` or `k_local` does not split into that many equal slices.
+  """
+  tp = max(1, int(tp_size))
+  if VIRTUAL_TP_SHARDS is None:
+    if tp > 1:
+      return 1
+    units = k_local if split_units is None else split_units
+    min_units = 256 if split_units is None else 2
+    if units >= min_units and units % 2 == 0 and k_local % 2 == 0:
+      return 2
+    return 1
+  shards = int(VIRTUAL_TP_SHARDS)
+  if shards < tp or shards % tp:
+    raise ValueError(
+        f'VIRTUAL_TP_SHARDS={shards} must be a positive multiple of the TP'
+        f' degree {tp}'
+    )
+  per_rank = shards // tp
+  if k_local % per_rank:
+    raise ValueError(
+        f'contracted width {k_local} does not split into {per_rank} virtual'
+        f' shards (VIRTUAL_TP_SHARDS={shards}, TP={tp})'
+    )
+  return per_rank
+
+
+def _virtual_partials(
+    a2: jax.Array,
+    w2: jax.Array,
+    per_rank: int,
+    local_mm: Callable[[jax.Array, jax.Array], jax.Array],
+) -> tuple[jax.Array, ...]:
+  """Per-slice `[M, N]` bf16 partials of equal, contiguous K slices."""
+  m, k = map(int, a2.shape)
+  n = int(w2.shape[1])
+  ks = k // per_rank
+  a_tp = a2.reshape(m, per_rank, ks)
+  w_tp = w2.reshape(per_rank, ks, n)
+  return tuple(local_mm(a_tp[:, j, :], w_tp[j, :, :]) for j in range(per_rank))
+
+
+def _contract_parallel_sum(
+    a2: jax.Array,
+    w2: jax.Array,
+    local_mm: Callable[[jax.Array, jax.Array], jax.Array],
+    *,
+    tp_size: int,
+    rows: int,
+    split_units: int | None = None,
+) -> jax.Array:
+  """Fixed-order sum of a contract-parallel site (`o_proj` / `down_proj`).
+
+  Inside the TP `shard_map` (`tp_size > 1`) or on one device (`tp_size == 1`,
+  where the default is 2 virtual shards when admitted, or `VIRTUAL_TP_SHARDS`
+  when set).
+
+  Args:
+    a2: `[M, K_local]` bf16 rows of this rank.
+    w2: `[K_local, N]` bf16 weight slice of this rank.
+    local_mm: The canonical local matmul.
+    tp_size: TP degree (`1` without a TP mesh).
+    rows: `M`, selects the collective form (`_forward_tp_sum_mode`).
+    split_units: Optional coarse unit count for single-device default splitting.
+
+  Returns:
+    The replicated `[M, N]` bf16 sum.
+  """
+  per_rank = virtual_shards_per_rank(
+      tp_size, int(a2.shape[1]), split_units=split_units
+  )
+  if per_rank == 1 and tp_size == 1:
+    return local_mm(a2, w2)
+  partials = (
+      local_mm(a2, w2)
+      if per_rank == 1
+      else _virtual_partials(a2, w2, per_rank, local_mm)
+  )
+  return _fixed_order_tp_sum_with_vjp(
+      partials,
+      'tp' if tp_size > 1 else None,
+      tp_size,
+      mode=_forward_tp_sum_mode(rows),
+  )
 
 
 def _column_parallel_local(local, *args):
@@ -709,7 +905,7 @@ def _shard_map_with_local_vjp(
   *forward* shard_map, so no transpose rule is ever applied to the mapped body.
   Reduced-precision residuals are upcast to the primal dtype *before*
   differentiating, so the cotangents keep the primal dtype and value. Cost: the
-  body's primal is re-traced in the backward (`canonical_rmsnorm` in XLA; the
+  body's primal is re-traced in the backward (`plain_rmsnorm` in XLA; the
   log-softmax Stages 1+2 normalizer, one HBM pass over `[M, V]`), far below the
   all-reduce it replaces. With `mesh=None` (TP=1) the body runs unmapped and
   only the residual policy applies.
@@ -1135,6 +1331,118 @@ def apply_rope_canonical_qk(
   )
 
 
+def fused_qk_norm_rope_admitted(
+    cc: CanonKernelConfig,
+    q_norm: CanonRMSNorm,
+    k_norm: CanonRMSNorm,
+    query: jax.Array,
+    key: jax.Array,
+) -> bool:
+  """Whether `canon_qk_norm_rope` replaces `q_norm / k_norm -> RoPE` here.
+
+  Requires both canonical switches, the kernel's geometry (`head_dim == 128`,
+  bf16 outputs, one epsilon for q and k) and head counts the TP mesh splits.
+
+  Args:
+    cc: The kernel switches.
+    q_norm: The `q_norm` module.
+    k_norm: The `k_norm` module.
+    query: Raw query projections `[B, T, QH, H]`.
+    key: Raw key projections `[B, T, KH, H]`.
+
+  Returns:
+    `True` if the fused kernel applies.
+  """
+  if not (FUSED_QK_NORM_ROPE and cc.use_canon_rmsnorm and cc.use_canon_rope):
+    return False
+  tp_size, mesh = _active_tp_size_and_mesh('tp')
+  if mesh is not None and tp_size > 1:
+    if int(query.shape[2]) % tp_size or int(key.shape[2]) % tp_size:
+      return False
+  head = pallas_qk_norm_rope.HEAD_DIM
+  return (
+      int(query.shape[-1]) == head
+      and int(key.shape[-1]) == head
+      and float(q_norm.norm_eps) == float(k_norm.norm_eps)
+      and jnp.dtype(q_norm.dtype) == jnp.bfloat16
+      and jnp.dtype(k_norm.dtype) == jnp.bfloat16
+  )
+
+
+def canon_qk_norm_rope(
+    q_raw: jax.Array,  # [B, T, QH, H]
+    k_raw: jax.Array,  # [B, T, KH, H]
+    q_weight: jax.Array,  # [H]
+    k_weight: jax.Array,  # [H]
+    positions: jax.Array,  # [B, T]
+    *,
+    norm_eps: float,
+    rope_theta: float,
+    interpret: bool,
+) -> tuple[jax.Array, jax.Array]:
+  """`q_norm / k_norm -> RoPE` as one Pallas launch (`FUSED_QK_NORM_ROPE`).
+
+  Replaces `_canon_rmsnorm_nd` (twice) and `apply_rope_canonical_qk`: per TP
+  shard (heads over `tp`, batch over the data axes when divisible) the raw
+  projections are viewed as `[B*T_local, heads * H]` rows and normalized +
+  rotated in VMEM (`pallas_qk_norm_rope`). The `(cos, sin)` tables depend on
+  the positions only (XLA shares identical subgraphs across layers). Decode
+  (`T=1`) and prefill (`T=L`) rows run the same tile program without
+  `ROPE_PAD_ROWS`, `optimization_barrier`s or `HARD_ROUNDING_ROPE`.
+
+  Args:
+    q_raw: Raw query projections.
+    k_raw: Raw key projections.
+    q_weight: `q_norm` gamma.
+    k_weight: `k_norm` gamma.
+    positions: Token positions.
+    norm_eps: RMSNorm epsilon (shared by `q_norm` and `k_norm`).
+    rope_theta: RoPE base frequency.
+    interpret: Pallas interpret mode.
+
+  Returns:
+    The normalized, rotated `(query, key)` in bf16.
+  """
+  b, t = int(q_raw.shape[0]), int(q_raw.shape[1])
+  head = pallas_qk_norm_rope.HEAD_DIM
+  tp_size, _ = _active_tp_size_and_mesh('tp')
+  mesh = _active_mesh()
+  data_axes, num_shards = _data_axes(mesh)
+  batch_spec = data_axes if (data_axes and b % num_shards == 0) else None
+
+  def local(q_loc, k_loc, gq, gk, pos_loc):
+    b_loc = int(q_loc.shape[0])
+    qh_loc, kh_loc = int(q_loc.shape[2]), int(k_loc.shape[2])
+    # Tables are derived from the positions inside the body in both the
+    # forward and the VJP so only the int32 positions are kept as a residual.
+    q_out, k_out = pallas_qk_norm_rope.qk_norm_rope_vjp(
+        q_loc.reshape(b_loc * t, qh_loc * head).astype(jnp.bfloat16),
+        k_loc.reshape(b_loc * t, kh_loc * head).astype(jnp.bfloat16),
+        gq.astype(jnp.bfloat16),
+        gk.astype(jnp.bfloat16),
+        pos_loc,
+        epsilon=norm_eps,
+        rope_theta=rope_theta,
+        interpret=interpret,
+    )
+    return (
+        q_out.reshape(b_loc, t, qh_loc, head),
+        k_out.reshape(b_loc, t, kh_loc, head),
+    )
+
+  if mesh is not None and (tp_size > 1 or batch_spec is not None):
+    head_spec = 'tp' if tp_size > 1 else None
+    spec = P(batch_spec, None, head_spec, None)
+    return jax.shard_map(
+        lambda *a: _column_parallel_local(local, *a),
+        mesh=mesh,
+        in_specs=(spec, spec, P(None), P(None), P(batch_spec, None)),
+        out_specs=(spec, spec),
+        check_vma=False,
+    )(q_raw, k_raw, q_weight, k_weight, positions)
+  return local(q_raw, k_raw, q_weight, k_weight, positions)
+
+
 def _canonical_online_attention_local(
     query_proj: jax.Array,  # [B, T, QH, D]
     key_proj: jax.Array,  # [B, S, KH, D]
@@ -1474,6 +1782,11 @@ class CanonEinsum(nnx.Module):
             jnp.bfloat16
         )
 
+      if VIRTUAL_TP_SHARDS is not None and not use_fixed_order_reduce:
+        raise ValueError(
+            f'VIRTUAL_TP_SHARDS={VIRTUAL_TP_SHARDS} requires'
+            ' use_fixed_order_reduce=True'
+        )
       if not use_canon and not use_fixed_order_reduce:
         return jnp.einsum(self.einsum_str, x_arr, w_arr)
 
@@ -1482,19 +1795,16 @@ class CanonEinsum(nnx.Module):
         def local_o_proj(x_loc: jax.Array, w_loc: jax.Array) -> jax.Array:
           a2 = x_loc.reshape(b * t, -1).astype(jnp.bfloat16)
           w2 = w_loc.reshape(a2.shape[1], d).astype(jnp.bfloat16)
-          partial = local_mm(a2, w2)
           if use_fixed_order_reduce:
-            # Contract-parallel site: the bf16 per-rank partials are summed in
-            # rank order (bitwise identical to every other reducer mode); the
-            # VJP broadcasts the full cotangent to every rank.
-            acc = _fixed_order_tp_sum_with_vjp(
-                partial,
-                'tp',
-                tp_size,
-                mode=_forward_tp_sum_mode(b * t),
+            # Contract-parallel site: the bf16 per-rank (or per virtual shard,
+            # `VIRTUAL_TP_SHARDS`) partials are summed in fixed order (bitwise
+            # identical to every other reducer mode); the VJP broadcasts the
+            # full cotangent to every partial.
+            acc = _contract_parallel_sum(
+                a2, w2, local_mm, tp_size=tp_size, rows=b * t
             )
           else:
-            acc = lax.psum(partial, 'tp')
+            acc = lax.psum(local_mm(a2, w2), 'tp')
           return acc.astype(self.dtype).reshape(b, t, d)
 
         return jax.shard_map(
@@ -1505,15 +1815,12 @@ class CanonEinsum(nnx.Module):
             check_vma=False,
         )(x_arr, w_arr)
 
-      if use_fixed_order_reduce and n_heads >= 2 and n_heads % 2 == 0:
-        tp_shards = 2
-        h_per_tp = n_heads // tp_shards
-        x_tp = x_arr.reshape(b * t, tp_shards, h_per_tp * head_dim)
-        w_tp = w_arr.reshape(tp_shards, h_per_tp * head_dim, d)
-        acc = jnp.zeros((b * t, d), dtype=jnp.float32)
-        for r in range(tp_shards):
-          part = local_mm(x_tp[:, r, :], w_tp[r, :, :])
-          acc = acc + part.astype(jnp.float32)
+      if use_fixed_order_reduce:
+        a2 = x_arr.reshape(b * t, n_heads * head_dim).astype(jnp.bfloat16)
+        w2 = w_arr.reshape(n_heads * head_dim, d).astype(jnp.bfloat16)
+        acc = _contract_parallel_sum(
+            a2, w2, local_mm, tp_size=1, rows=b * t, split_units=n_heads
+        )
         return acc.astype(self.dtype).reshape(b, t, d)
 
       if not use_canon or contract is None:
@@ -1804,8 +2111,8 @@ class CanonAttention(nnx.Module):
       the normalized rows never leave VMEM, saving one kernel launch and one
       `[M, D]` bf16 HBM round trip per layer in the forward, and the matmul's
       `[M, D]` normalized-row residual in `Remat=NONE` training (the norm is
-      re-derived bit-exactly in the backward). Bitwise identical to the un-fused
-      `input_layernorm -> _qkv_proj` chain.
+      re-derived via `plain_rmsnorm` in the backward). Forward is bitwise
+      identical to the un-fused `input_layernorm -> _qkv_proj` chain.
 
     Args:
       x: `[B, T, D]` hidden states (un-normalized iff `norm_weight` is given).
@@ -1969,12 +2276,13 @@ class CanonAttention(nnx.Module):
     cc = self.canon_config
     interpret = cc.resolve_interpret()
 
-    q_raw, k_raw, value_proj = self._qkv_proj(
-        x,
-        use_canon=cc.use_canon_qkv_proj,
-        interpret=interpret,
-        norm_weight=norm_weight,
-    )
+    with op_scope(OP_QKV_PROJ):
+      q_raw, k_raw, value_proj = self._qkv_proj(
+          x,
+          use_canon=cc.use_canon_qkv_proj,
+          interpret=interpret,
+          norm_weight=norm_weight,
+      )
 
     def _run_qk_norm(
         inp: jax.Array,
@@ -1997,6 +2305,73 @@ class CanonAttention(nnx.Module):
           out_dtype=dtype,
       )
 
+    def _norm_and_rope(
+        q_in: jax.Array,
+        k_in: jax.Array,
+        q_w: jax.Array,
+        k_w: jax.Array,
+        seg_pos: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+      if fused_qk_norm_rope_admitted(cc, self.q_norm, self.k_norm, q_in, k_in):
+        query_proj, key_proj = canon_qk_norm_rope(
+            q_in,
+            k_in,
+            q_w,
+            k_w,
+            seg_pos,
+            norm_eps=self.q_norm.norm_eps,
+            rope_theta=self.config.rope_theta,
+            interpret=interpret,
+        )
+      else:
+        query_proj = shard(
+            _run_qk_norm(
+                q_in,
+                q_w,
+                norm_eps=self.q_norm.norm_eps,
+                dtype=self.q_norm.dtype,
+            ),
+            self.shd_config.act_btnh,  # pyrefly: ignore[bad-argument-type]
+        )
+        key_proj = shard(
+            _run_qk_norm(
+                k_in,
+                k_w,
+                norm_eps=self.k_norm.norm_eps,
+                dtype=self.k_norm.dtype,
+            ),
+            self.shd_config.act_btnh,  # pyrefly: ignore[bad-argument-type]
+        )
+        if cc.use_canon_rope:
+          query_proj, key_proj = apply_rope_canonical_qk(
+              query_proj,
+              key_proj,
+              seg_pos,
+              head_dim=self.head_dim,
+              rope_theta=self.config.rope_theta,
+          )
+        else:
+          query_proj = qwen3_stock.apply_rope(
+              query_proj,
+              seg_pos,
+              head_dim=self.head_dim,
+              rope_theta=self.config.rope_theta,
+          )
+          key_proj = qwen3_stock.apply_rope(
+              key_proj,
+              seg_pos,
+              head_dim=self.head_dim,
+              rope_theta=self.config.rope_theta,
+          )
+      return (
+          shard(
+              query_proj, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
+          ),
+          shard(
+              key_proj, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
+          ),
+      )
+
     def _norm_rope_and_attend_cacheless(
         q_in: jax.Array,
         k_in: jax.Array,
@@ -2007,48 +2382,21 @@ class CanonAttention(nnx.Module):
         mask: jax.Array | None,
         seg_ids: jax.Array | None,
     ) -> jax.Array:
-      query_proj = _run_qk_norm(
-          q_in,
-          q_w,
-          norm_eps=self.q_norm.norm_eps,
-          dtype=self.q_norm.dtype,
-      )
-      key_proj = _run_qk_norm(
-          k_in,
-          k_w,
-          norm_eps=self.k_norm.norm_eps,
-          dtype=self.k_norm.dtype,
-      )
-      query_proj = shard(
-          query_proj, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
-      )
-      key_proj = shard(
-          key_proj, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
-      )
-      v_sharded = shard(
-          v_in, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
-      )
-      if cc.use_canon_rope:
-        query_proj, key_proj = apply_rope_canonical_qk(
-            query_proj,
-            key_proj,
-            seg_pos,
-            head_dim=self.head_dim,
-            rope_theta=self.config.rope_theta,
+      with op_scope(OP_QK_NORM_ROPE):
+        query_proj, key_proj = _norm_and_rope(q_in, k_in, q_w, k_w, seg_pos)
+        v_sharded = shard(
+            v_in, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
         )
-      else:
-        query_proj = qwen3_stock.apply_rope(
-            query_proj,
-            seg_pos,
-            head_dim=self.head_dim,
-            rope_theta=self.config.rope_theta,
-        )
-        key_proj = qwen3_stock.apply_rope(
-            key_proj,
-            seg_pos,
-            head_dim=self.head_dim,
-            rope_theta=self.config.rope_theta,
-        )
+      with op_scope(OP_ATTENTION):
+        return _attend(query_proj, key_proj, v_sharded, mask, seg_ids)
+
+    def _attend(
+        query_proj: jax.Array,
+        key_proj: jax.Array,
+        v_sharded: jax.Array,
+        mask: jax.Array | None,
+        seg_ids: jax.Array | None,
+    ) -> jax.Array:
       b, t, qh, d = query_proj.shape
       _, _, kh, _ = key_proj.shape
       if cc.use_canon_attention:
@@ -2120,118 +2468,89 @@ class CanonAttention(nnx.Module):
       )
       new_cache = None
     else:
-      query_proj = self.q_norm(
-          q_raw, use_canon=cc.use_canon_rmsnorm, interpret=interpret
-      )
-      key_proj = self.k_norm(
-          k_raw, use_canon=cc.use_canon_rmsnorm, interpret=interpret
-      )
-
-      query_proj = shard(
-          query_proj, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
-      )
-      key_proj = shard(
-          key_proj, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
-      )
-      value_proj = shard(
-          value_proj, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
-      )
-
-      if cc.use_canon_rope:
-        query_proj, key_proj = apply_rope_canonical_qk(
-            query_proj,
-            key_proj,
-            segment_pos,
-            head_dim=self.head_dim,
-            rope_theta=self.config.rope_theta,
+      with op_scope(OP_QK_NORM_ROPE):
+        query_proj, key_proj = _norm_and_rope(
+            q_raw, k_raw, self.q_norm.w.value, self.k_norm.w.value, segment_pos
         )
-      else:
-        query_proj = qwen3_stock.apply_rope(
-            query_proj,
-            segment_pos,
-            head_dim=self.head_dim,
-            rope_theta=self.config.rope_theta,
-        )
-        key_proj = qwen3_stock.apply_rope(
-            key_proj,
-            segment_pos,
-            head_dim=self.head_dim,
-            rope_theta=self.config.rope_theta,
+        value_proj = shard(
+            value_proj, self.shd_config.act_btnh  # pyrefly: ignore[bad-argument-type]
         )
 
-      if cc.use_canon_attention and rpa_attention_selected():
-        # The engine kernel writes the new rows into its paged cache itself
-        # (the dense `dynamic_update_slice` cache below is not materialized).
-        new_cache, qkv = rpa_attention_cached(
-            cache,
-            query_proj,
-            key_proj,
-            value_proj,
-            scale=self.scale,
-            attn_mask=attn_mask,
-            segment_ids=segment_ids,
-        )
-      else:
-        end_index = cache['end_index'][0]
-        slice_indices = (0, end_index % cache['v'].shape[1], 0, 0)
-        value_proj = jax.lax.dynamic_update_slice(
-            cache['v'],
-            value_proj,
-            slice_indices,
-        )
-        key_proj = jax.lax.dynamic_update_slice(
-            cache['k'], key_proj, slice_indices
-        )
-        cache_value_proj = value_proj
-        cache_key_proj = key_proj
-
-        b, t, qh, d = query_proj.shape
-        _, _, kh, _ = key_proj.shape
-
-        if cc.use_canon_attention:
-          qkv = canonical_online_attention(
+      with op_scope(OP_ATTENTION):
+        if cc.use_canon_attention and rpa_attention_selected():
+          # The engine kernel writes the new rows into its paged cache itself
+          # (the dense `dynamic_update_slice` cache below is not materialized).
+          new_cache, qkv = rpa_attention_cached(
+              cache,
               query_proj,
               key_proj,
               value_proj,
               scale=self.scale,
               attn_mask=attn_mask,
               segment_ids=segment_ids,
-              kv_block_size=cc.attention_kv_block_size,
-              interpret=interpret,
           )
         else:
-          query_grouped = query_proj.reshape((b, t, kh, qh // kh, d))
-          attn = (
-              jnp.einsum('BTHGD,BSHD->BHGTS', query_grouped, key_proj)
-              * self.scale
+          end_index = cache['end_index'][0]
+          slice_indices = (0, end_index % cache['v'].shape[1], 0, 0)
+          value_proj = jax.lax.dynamic_update_slice(
+              cache['v'],
+              value_proj,
+              slice_indices,
           )
-          if attn_mask is not None:
-            attn = jnp.where(attn_mask[:, None, None, :, :], attn, K_MASK)
-          if segment_ids is not None:
-            seg_mask = segment_ids[:, :, None] == segment_ids[:, None, :]
-            attn = jnp.where(seg_mask[:, None, None, :, :], attn, K_MASK)
-          attn = jax.nn.softmax(attn.astype(jnp.float32), axis=-1).astype(
-              key_proj.dtype
+          key_proj = jax.lax.dynamic_update_slice(
+              cache['k'], key_proj, slice_indices
           )
-          qkv = jnp.einsum('BHGTS,BSHD->BTHGD', attn, value_proj)
-          qkv = qkv.reshape((b, t, qh, d))
+          cache_value_proj = value_proj
+          cache_key_proj = key_proj
 
-        new_cache = {
-            'v': cache_value_proj,
-            'k': cache_key_proj,
-            'end_index': cache['end_index'] + seq_len,
-        }
+          b, t, qh, d = query_proj.shape
+          _, _, kh, _ = key_proj.shape
 
-    outputs = self.o_proj(
-        qkv,
-        use_canon=cc.use_canon_o_proj,
-        use_fixed_order_reduce=cc.use_fixed_order_reduce,
-        contract=self.contract,
-        interpret=interpret,
-    )
-    outputs = shard(
-        outputs, self.shd_config.act_btd  # pyrefly: ignore[bad-argument-type]
-    )
+          if cc.use_canon_attention:
+            qkv = canonical_online_attention(
+                query_proj,
+                key_proj,
+                value_proj,
+                scale=self.scale,
+                attn_mask=attn_mask,
+                segment_ids=segment_ids,
+                kv_block_size=cc.attention_kv_block_size,
+                interpret=interpret,
+            )
+          else:
+            query_grouped = query_proj.reshape((b, t, kh, qh // kh, d))
+            attn = (
+                jnp.einsum('BTHGD,BSHD->BHGTS', query_grouped, key_proj)
+                * self.scale
+            )
+            if attn_mask is not None:
+              attn = jnp.where(attn_mask[:, None, None, :, :], attn, K_MASK)
+            if segment_ids is not None:
+              seg_mask = segment_ids[:, :, None] == segment_ids[:, None, :]
+              attn = jnp.where(seg_mask[:, None, None, :, :], attn, K_MASK)
+            attn = jax.nn.softmax(attn.astype(jnp.float32), axis=-1).astype(
+                key_proj.dtype
+            )
+            qkv = jnp.einsum('BHGTS,BSHD->BTHGD', attn, value_proj)
+            qkv = qkv.reshape((b, t, qh, d))
+
+          new_cache = {
+              'v': cache_value_proj,
+              'k': cache_key_proj,
+              'end_index': cache['end_index'] + seq_len,
+          }
+
+    with op_scope(OP_O_PROJ):
+      outputs = self.o_proj(
+          qkv,
+          use_canon=cc.use_canon_o_proj,
+          use_fixed_order_reduce=cc.use_fixed_order_reduce,
+          contract=self.contract,
+          interpret=interpret,
+      )
+      outputs = shard(
+          outputs, self.shd_config.act_btd  # pyrefly: ignore[bad-argument-type]
+      )
 
     return new_cache, outputs
 
@@ -2364,6 +2683,11 @@ class CanonMLP(nnx.Module):
       )
 
     if contract_parallel:
+      if VIRTUAL_TP_SHARDS is not None and not use_fixed_order_reduce:
+        raise ValueError(
+            f'VIRTUAL_TP_SHARDS={VIRTUAL_TP_SHARDS} requires'
+            ' use_fixed_order_reduce=True'
+        )
       if not use_canon and not use_fixed_order_reduce:
         return linear_mod(x)
       if mesh is not None and tp_size > 1:
@@ -2371,18 +2695,15 @@ class CanonMLP(nnx.Module):
         def local_down_proj(x_loc: jax.Array, w_loc: jax.Array) -> jax.Array:
           a2 = x_loc.reshape(b * t, -1).astype(jnp.bfloat16)
           w2 = w_loc.astype(jnp.bfloat16)
-          partial = local_mm(a2, w2)
           if use_fixed_order_reduce:
-            # Contract-parallel site (see `o_proj`): rank-ordered sum of the
-            # bf16 partials, full-cotangent broadcast in the VJP.
-            acc = _fixed_order_tp_sum_with_vjp(
-                partial,
-                'tp',
-                tp_size,
-                mode=_forward_tp_sum_mode(b * t),
+            # Contract-parallel site (see `o_proj`): fixed-order sum of the
+            # bf16 (virtual-shard) partials, full-cotangent broadcast in the
+            # VJP.
+            acc = _contract_parallel_sum(
+                a2, w2, local_mm, tp_size=tp_size, rows=b * t
             )
           else:
-            acc = lax.psum(partial, 'tp')
+            acc = lax.psum(local_mm(a2, w2), 'tp')
           return acc.astype(self.config.dtype).reshape(b, t, d_out)
 
         return jax.shard_map(
@@ -2392,15 +2713,10 @@ class CanonMLP(nnx.Module):
             out_specs=P(None, None, None),
             check_vma=False,
         )(x, w)
-      if use_fixed_order_reduce and d_in >= 256 and d_in % 2 == 0:
-        tp_shards = 2
-        k_per_tp = d_in // tp_shards
-        x_tp = x.reshape(b * t, tp_shards, k_per_tp)
-        w_tp = w.reshape(tp_shards, k_per_tp, d_out)
-        acc = jnp.zeros((b * t, d_out), dtype=jnp.float32)
-        for r in range(tp_shards):
-          part = local_mm(x_tp[:, r, :], w_tp[r, :, :])
-          acc = acc + part.astype(jnp.float32)
+      if use_fixed_order_reduce:
+        a2 = x.reshape(b * t, d_in).astype(jnp.bfloat16)
+        w2 = w.astype(jnp.bfloat16)
+        acc = _contract_parallel_sum(a2, w2, local_mm, tp_size=1, rows=b * t)
         return acc.astype(self.config.dtype).reshape(b, t, d_out)
 
     if not use_canon:
@@ -2567,6 +2883,76 @@ class CanonMLP(nnx.Module):
     g_2d, u_2d = jnp.split(out_gu_2d, [d_out], axis=1)
     return g_2d.reshape(b, t, d_out), u_2d.reshape(b, t, d_out)
 
+  def _gate_up_swiglu_fused(
+      self,
+      x: jax.Array,
+      *,
+      interpret: bool,
+      norm_weight: jax.Array | None,
+  ) -> jax.Array:
+    """`swiglu(gate_proj(x), up_proj(x))` as one Pallas launch per TP shard.
+
+    Bitwise the `_gate_up_proj -> pallas_swiglu` chain (see
+    `SWIGLU_EPILOGUE_FUSION`); with `norm_weight` the RMSNorm prologue runs in
+    the same kernel like `_gate_up_proj(norm_weight=...)`.
+
+    Args:
+      x: `[B, T, D]` hidden states (un-normalized iff `norm_weight` is given).
+      interpret: Pallas interpret mode.
+      norm_weight: Optional `[D]` RMSNorm gamma fused as a prologue.
+
+    Returns:
+      `[B, T, F]` activations (TP-sharded over `F` under a TP mesh).
+    """
+    b, t, d_in = x.shape
+    w_gate = jnp.astype(self.gate_proj.kernel.value, self.config.dtype)
+    w_up = jnp.astype(self.up_proj.kernel.value, self.config.dtype)
+    gamma = (
+        None
+        if norm_weight is None
+        else jnp.astype(norm_weight, self.config.dtype)
+    )
+    d_out = int(w_gate.shape[1])
+    tp_size, mesh = _active_tp_size_and_mesh('tp')
+
+    def local(
+        x_loc: jax.Array,
+        wg_loc: jax.Array,
+        wu_loc: jax.Array,
+        g_loc: jax.Array | None,
+    ) -> jax.Array:
+      f_loc = int(wg_loc.shape[1])
+
+      def body(a_3d, wg_2d, wu_2d, g_1d):
+        act_2d = canonical_vjp.fused_gate_up_swiglu(
+            a_3d.reshape(b * t, d_in),
+            wg_2d,
+            wu_2d,
+            gamma=g_1d,
+            norm_eps=self.config.norm_eps,
+            contract=self.contract,
+            interpret=interpret,
+            out_dtype=self.config.dtype,
+        )
+        return act_2d.reshape(b, t, f_loc)
+
+      return _column_parallel_local(body, x_loc, wg_loc, wu_loc, g_loc)
+
+    if mesh is not None and tp_size > 1 and d_out % tp_size == 0:
+      return jax.shard_map(
+          local,
+          mesh=mesh,
+          in_specs=(
+              P(None, None, None),
+              P(None, 'tp'),
+              P(None, 'tp'),
+              P(None) if gamma is not None else None,
+          ),
+          out_specs=P(None, None, 'tp'),
+          check_vma=False,
+      )(x, w_gate, w_up, gamma)
+    return local(x, w_gate, w_up, gamma)
+
   def block(
       self,
       x: jaxtyping.Array,
@@ -2575,6 +2961,42 @@ class CanonMLP(nnx.Module):
     cc = self.canon_config
     interpret = cc.resolve_interpret()
 
+    with op_scope(OP_GATE_UP_SWIGLU):
+      if (
+          SWIGLU_EPILOGUE_FUSION
+          and cc.use_canon_mlp_proj
+          and cc.use_canon_swiglu
+      ):
+        activations = self._gate_up_swiglu_fused(
+            x, interpret=interpret, norm_weight=norm_weight
+        )
+      else:
+        activations = self._gate_up_then_swiglu(
+            x, interpret=interpret, norm_weight=norm_weight
+        )
+
+      activations = shard(
+          activations, self.shd_config.act_btf  # pyrefly: ignore[bad-argument-type]
+      )
+    with op_scope(OP_DOWN_PROJ):
+      return self._linear_proj(
+          activations,
+          self.down_proj,
+          use_canon=cc.use_canon_mlp_proj,
+          use_fixed_order_reduce=cc.use_fixed_order_reduce,
+          contract_parallel=True,
+          interpret=interpret,
+      )
+
+  def _gate_up_then_swiglu(
+      self,
+      x: jax.Array,
+      *,
+      interpret: bool,
+      norm_weight: jax.Array | None,
+  ) -> jax.Array:
+    """The two-launch chain `_gate_up_proj -> swiglu` (stock or Pallas)."""
+    cc = self.canon_config
     gate, up = self._gate_up_proj(
         x,
         use_canon=cc.use_canon_mlp_proj,
@@ -2617,19 +3039,7 @@ class CanonMLP(nnx.Module):
         activations = act_2d.astype(self.config.dtype).reshape(b, t, f)
     else:
       activations = nnx.silu(gate) * up
-
-    activations = shard(
-        activations, self.shd_config.act_btf  # pyrefly: ignore[bad-argument-type]
-    )
-    outputs = self._linear_proj(
-        activations,
-        self.down_proj,
-        use_canon=cc.use_canon_mlp_proj,
-        use_fixed_order_reduce=cc.use_fixed_order_reduce,
-        contract_parallel=True,
-        interpret=interpret,
-    )
-    return outputs
+    return activations
 
   @jax.named_scope('feed_forward')
   def __call__(
@@ -2730,9 +3140,10 @@ class CanonDecoderLayer(nnx.Module):
       inputs_normalized = x
       attn_norm_weight = self.input_layernorm.w.value
     else:
-      inputs_normalized = self.input_layernorm(
-          x, use_canon=cc.use_canon_rmsnorm, interpret=interpret
-      )
+      with op_scope(OP_INPUT_NORM):
+        inputs_normalized = self.input_layernorm(
+            x, use_canon=cc.use_canon_rmsnorm, interpret=interpret
+        )
       attn_norm_weight = None
     cache, attn_output = self.attn(
         inputs_normalized,
@@ -2745,18 +3156,21 @@ class CanonDecoderLayer(nnx.Module):
     # `HARD_ROUNDING_RESIDUAL`: the two residual adds round through
     # `reduce_precision`; `canon_all_disabled` stays the stock program.
     hard_residual = _hard(HARD_ROUNDING_RESIDUAL) and cc.any_enabled()
-    attn_output = _residual_add(attn_output, x, hard_residual)
+    with op_scope(OP_RESIDUAL):
+      attn_output = _residual_add(attn_output, x, hard_residual)
     residual = attn_output
     if isinstance(mlp, CanonMLP) and fuse_mlp_norm:
       outputs = mlp(
           attn_output, norm_weight=self.post_attention_layernorm.w.value
       )
     else:
-      attn_output = self.post_attention_layernorm(
-          attn_output, use_canon=cc.use_canon_rmsnorm, interpret=interpret
-      )
+      with op_scope(OP_POST_NORM):
+        attn_output = self.post_attention_layernorm(
+            attn_output, use_canon=cc.use_canon_rmsnorm, interpret=interpret
+        )
       outputs = mlp(attn_output)
-    outputs = _residual_add(residual, outputs, hard_residual)
+    with op_scope(OP_RESIDUAL):
+      outputs = _residual_add(residual, outputs, hard_residual)
     return cache, outputs
 
   def __call__(
@@ -2796,8 +3210,11 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
     self.config = config
     self.canon_config = canon_config
     tp_size, _ = _active_tp_size_and_mesh('tp')
+    effective_tp = (
+        tp_size if VIRTUAL_TP_SHARDS is None else int(VIRTUAL_TP_SHARDS)
+    )
     self.contract = (
-        resolve_or_build_contract(config, tp_size=tp_size)
+        resolve_or_build_contract(config, tp_size=effective_tp)
         if contract is None
         else contract
     )
@@ -2872,7 +3289,8 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
   ) -> tuple[jaxtyping.Array, Cache | None]:
     new_cache: Cache | None = None if cache is None else {}
     cc = self.canon_config
-    x = self.embedder.encode(input_tokens, use_canon=cc.any_enabled())
+    with op_scope(OP_EMBED):
+      x = self.embedder.encode(input_tokens, use_canon=cc.any_enabled())
 
     for i, layer in enumerate(self.layers):
       layer_name = f'layer_{i}'
@@ -2888,14 +3306,18 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
         new_cache[layer_name] = layer_cache
 
     interpret = cc.resolve_interpret()
-    x = self.final_norm(x, use_canon=cc.use_canon_rmsnorm, interpret=interpret)
+    with op_scope(OP_FINAL_NORM):
+      x = self.final_norm(
+          x, use_canon=cc.use_canon_rmsnorm, interpret=interpret
+      )
     if output_hidden_states:
       self.sow(nnx.Intermediate, 'all_hidden_states', x)
 
     if skip_lm_head:
       return x, new_cache
 
-    logits = self.compute_final_logits(x)
+    with op_scope(OP_LM_HEAD):
+      logits = self.compute_final_logits(x)
     return logits, new_cache
 
   def compute_final_logits(
@@ -3189,6 +3611,7 @@ def compute_log_softmax(
   return run_2d(flat_in).reshape(orig_shape)
 
 
+@op_scope(OP_LOGPROB)
 def compute_token_logprobs(
     logits: jaxtyping.Array,
     token_ids: jaxtyping.Array,
@@ -3744,6 +4167,57 @@ def forward_sample_with_logits(
   return full_tokens, decode_logprobs, prefill_prompt_logprobs, step_logits
 
 
+def kv_cached_decode_step(
+    model: qwen3_stock.Qwen3 | Qwen3Canon,
+    cache: Cache,
+    prev_tokens: jax.Array,  # [B, 1]
+    *,
+    use_canon_logsoftmax: bool = False,
+) -> tuple[jax.Array, jax.Array, Cache]:
+  """One KV-cached greedy decode step (the body of `_forward_sample`'s scan).
+
+  The step writes `prev_tokens`' K/V at slot `end_index` of every layer cache
+  and attends over slots `[0, end_index]` (the decode program of a rollout
+  whose context has `end_index` tokens), then scores its greedy next token.
+  Unjitted so that callers can jit it with their own options (e.g. donating
+  `cache`, which a standalone step otherwise copies: `B * S * 2 * L * N_kv *
+  H` elements per call).
+
+  Args:
+    model: `Qwen3` or `Qwen3Canon` model.
+    cache: Per-layer `{'k', 'v': [B, S, N_kv, H], 'end_index': [B]}`.
+    prev_tokens: `[B, 1]` int32 tokens of the step.
+    use_canon_logsoftmax: Whether to use `canonical_logsoftmax` for scoring.
+
+  Returns:
+    `(next_token[B, 1], next_token_logprob[B, 1] f32, new_cache)`.
+  """
+  b = prev_tokens.shape[0]
+  first = next(iter(cache.values()))
+  cache_size = int(first['k'].shape[1])
+  cache = {
+      name: dict(
+          layer_cache,
+          k=shard(layer_cache['k'], model.config.shd_config.act_btnh),  # pyrefly: ignore[bad-argument-type]
+          v=shard(layer_cache['v'], model.config.shd_config.act_btnh),  # pyrefly: ignore[bad-argument-type]
+      )
+      for name, layer_cache in cache.items()
+  }
+  cur_pos = first['end_index'].astype(jnp.int32).reshape(b, 1)
+  cache_positions = jnp.arange(cache_size, dtype=jnp.int32)[None, None, :]
+  step_mask = cache_positions <= cur_pos[:, :, None]
+  step_logits, next_cache = model(prev_tokens, cur_pos, cache, step_mask)
+  assert next_cache is not None
+  next_token = jnp.argmax(step_logits, axis=-1).astype(jnp.int32)
+  step_logprob = compute_token_logprobs(
+      step_logits,
+      next_token,
+      use_canon_logsoftmax=use_canon_logsoftmax,
+      exact_residual_dtype=model.config.dtype,
+  )
+  return next_token, step_logprob, next_cache
+
+
 @functools.partial(
     jax.jit,
     static_argnames=('use_canon_logsoftmax',),
@@ -3756,6 +4230,18 @@ def score_sequence_prefill(
     use_canon_logsoftmax: bool = False,
 ) -> jax.Array:
   """Computes next-token logprobs over `full_tokens` via cacheless prefill (Path B)."""
+  return score_sequence_prefill_body(
+      model, full_tokens, use_canon_logsoftmax=use_canon_logsoftmax
+  )
+
+
+def score_sequence_prefill_body(
+    model: qwen3_stock.Qwen3 | Qwen3Canon,
+    full_tokens: jax.Array,  # [B, L_total]
+    *,
+    use_canon_logsoftmax: bool = False,
+) -> jax.Array:
+  """Unjitted `score_sequence_prefill` (for callers' own top-level jit)."""
   b, l_total = full_tokens.shape
   positions = jnp.broadcast_to(
       jnp.arange(l_total, dtype=jnp.int32)[None, :], (b, l_total)
@@ -3803,6 +4289,18 @@ def score_sequence_fwd_bwd(
       - `token_logprobs`: `[B, L_total - 1]` float32 next-token logprobs
       - `grad_norm`: scalar float32 L2 norm of parameter gradients
   """
+  return score_sequence_fwd_bwd_body(
+      model, full_tokens, use_canon_logsoftmax=use_canon_logsoftmax
+  )
+
+
+def score_sequence_fwd_bwd_body(
+    model: qwen3_stock.Qwen3 | Qwen3Canon,
+    full_tokens: jax.Array,  # [B, L_total]
+    *,
+    use_canon_logsoftmax: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+  """Unjitted `score_sequence_fwd_bwd` (for callers' own top-level jit)."""
   b, l_total = full_tokens.shape
   positions = jnp.broadcast_to(
       jnp.arange(l_total, dtype=jnp.int32)[None, :], (b, l_total)

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for `GCSHandler`."""
+"""Unit tests for `FSHandler`."""
 
 from __future__ import annotations
 
@@ -25,9 +25,9 @@ from etils import epath
 import jax
 import numpy as np
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.weight_sync import fs_handler
+from tunix.dist_rl.weight_sync import fs_synchronizer
 from tunix.dist_rl.weight_sync import weight_sync
-from tunix.experimental.weight_sync import gcs_handler
-from tunix.experimental.weight_sync import gcs_synchronizer
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
@@ -35,14 +35,17 @@ _SRC = weight_sync.WorkUnitId("trainer")
 _DST = weight_sync.WorkUnitId("rollout")
 
 
-class GCSHandlerTest(absltest.TestCase):
+class FSHandlerTest(absltest.TestCase):
 
-  def _stage_checkpoint(self) -> weight_sync.WorkUnitMetadata:
-    """Saves a real finalized Orbax checkpoint and returns source metadata."""
-    sync = gcs_synchronizer.GCSSynchronizer(
+  def _stage_checkpoint(
+      self, checkpoint_format: str = "safetensors"
+  ) -> weight_sync.WorkUnitMetadata:
+    """Saves a finalized Safetensors or Orbax checkpoint and returns metadata."""
+    sync = fs_synchronizer.FSSynchronizer(
         job_name="trainer",
-        config=gcs_synchronizer.GCSSynchronizerConfig(
-            staging_dir=self.create_tempdir().full_path
+        config=fs_synchronizer.FSSynchronizerConfig(
+            staging_dir=self.create_tempdir().full_path,
+            checkpoint_format=checkpoint_format,
         ),
     )
     sync.bind({"layers.0.w": jax.device_put(np.ones((2, 2), np.float32))})
@@ -55,8 +58,8 @@ class GCSHandlerTest(absltest.TestCase):
 
   def _handler(
       self, src_meta: weight_sync.WorkUnitMetadata
-  ) -> gcs_handler.GCSHandler:
-    handler = gcs_handler.GCSHandler()
+  ) -> fs_handler.FSHandler:
+    handler = fs_handler.FSHandler()
     handler.register_work_unit(weight_sync.WorkUnitMetadata(unit=_DST))
     handler.register_work_unit(src_meta)
     return handler
@@ -123,6 +126,38 @@ class GCSHandlerTest(absltest.TestCase):
     self.assertFalse(unfinalized.success)
     self.assertIn("not finalized", unfinalized.message)
 
+    tmp_st = root / "step_1_r1.tmp"
+    tmp_st.mkdir()
+    (tmp_st / "model.safetensors").write_bytes(b"partial")
+    unfinalized_st_tmp = self._handler(
+        weight_sync.WorkUnitMetadata(unit=_SRC, artifact_uri=str(tmp_st))
+    ).transfer([_SRC], [_DST])
+    self.assertFalse(unfinalized_st_tmp.success)
+    self.assertIn("not finalized", unfinalized_st_tmp.message)
+
+    empty_ckpt = root / "step_1_empty"
+    empty_ckpt.mkdir()
+    unfinalized_empty = self._handler(
+        weight_sync.WorkUnitMetadata(unit=_SRC, artifact_uri=str(empty_ckpt))
+    ).transfer([_SRC], [_DST])
+    self.assertFalse(unfinalized_empty.success)
+    self.assertIn("not finalized", unfinalized_empty.message)
+
+    orbax_ok = self._handler(
+        self._stage_checkpoint(checkpoint_format="orbax")
+    ).transfer([_SRC], [_DST], req_id="orbax-r1")
+    self.assertTrue(orbax_ok.success, orbax_ok.message)
+
+    sharded_st = root / "step_1_sharded_st"
+    sharded_st.mkdir()
+    (sharded_st / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"w": "model-00001-of-00001.safetensors"}}'
+    )
+    st_ok = self._handler(
+        weight_sync.WorkUnitMetadata(unit=_SRC, artifact_uri=str(sharded_st))
+    ).transfer([_SRC], [_DST], req_id="st-sharded")
+    self.assertTrue(st_ok.success, st_ok.message)
+
   def test_transfer_inside_running_event_loop(self):
     handler = self._handler(self._stage_checkpoint())
 
@@ -133,10 +168,9 @@ class GCSHandlerTest(absltest.TestCase):
     self.assertTrue(res.success, res.message)
 
   def test_transfer_reports_storage_errors_as_failed_result(self):
-    handler = self._handler(self._stage_checkpoint())
-    with mock.patch.object(
-        gcs_handler.ocp.path.step,
-        "is_path_finalized",
+    handler = self._handler(self._stage_checkpoint(checkpoint_format="orbax"))
+    with mock.patch(
+        "orbax.checkpoint.path.step.is_path_finalized",
         autospec=True,
         side_effect=OSError("gcs timeout"),
     ):
@@ -144,6 +178,29 @@ class GCSHandlerTest(absltest.TestCase):
     self.assertFalse(res.success)
     self.assertEqual(res.req_id, "req-io")
     self.assertIn("Failed checking checkpoint artifact", res.message)
+
+  def test_fs_handler_and_coordinator_avoid_top_level_heavy_imports(self):
+    import ast  # pylint: disable=g-import-not-at-top
+    import inspect  # pylint: disable=g-import-not-at-top
+    from tunix.dist_rl.weight_sync import weight_sync_coordinator  # pylint: disable=g-import-not-at-top
+
+    forbidden = {"fs_synchronizer", "orbax", "jax"}
+    for mod in (fs_handler, weight_sync_coordinator):
+      tree = ast.parse(inspect.getsource(mod))
+      top_imports: set[str] = set()
+      for node in tree.body:
+        if isinstance(node, ast.Import):
+          for alias in node.names:
+            top_imports.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+          if node.module:
+            top_imports.add(node.module.split(".")[0])
+          for alias in node.names:
+            top_imports.add(alias.name)
+      self.assertTrue(
+          forbidden.isdisjoint(top_imports),
+          f"{mod.__name__} top-level imports leak {forbidden & top_imports}",
+      )
 
 
 if __name__ == "__main__":

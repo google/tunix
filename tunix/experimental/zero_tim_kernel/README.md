@@ -423,6 +423,14 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     `pallas_matmul` over a 3D `(row_tile, col_group, k_step)` grid
     (`MAX_GROUP_N = 3072`, wide `block_n` promotion), bitwise equal to the
     two-kernel chain.
+*   `pallas_gate_up_swiglu.py`: `Gate + Up` projection (optionally with the
+    RMSNorm prologue) with a SwiGLU epilogue in VMEM: bitwise the
+    `matmul -> matmul -> swiglu` chain without writing the `[M, 2F]`
+    projections to HBM; `gate_up_swiglu_with_projections` also returns them as
+    the VJP residual of the training forward.
+*   `pallas_qk_norm_rope.py`: `q_norm / k_norm + RoPE` in one launch over
+    `[tokens, heads * 128]` rows with shared `(cos, sin)` tables
+    (`rope_tables`), plus its pure-JAX replica and `custom_vjp`.
 *   `model_contracts.py`: Per-model and per-TP tile contracts (`qwen1p7b`,
     `qwen4b`, `qwen8b`, `qwen32b` across `TP = 1, 2, 4, 8`).
 *   `padded_matmul.py`: Adaptive decode row-bucket padding (`M < 128` ->
@@ -484,7 +492,8 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     ragged training batches).
 *   **Projections & VJPs**: `CANON_PALLAS_INPUT_FUSION=1`,
     `CANON_MATMUL_VJP_PLAIN=1` (default on; `0` selects the `K`-blocked replica
-    pullback).
+    pullback). The RMSNorm pullback of every norm coat is the transpose of
+    `canonical_vjp.plain_rmsnorm` (leaving the Pallas forward unchanged).
 
 ---
 

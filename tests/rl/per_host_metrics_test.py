@@ -12,21 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The per-host learner (TUNIX_PER_HOST_LEARNER=1) on 2 CPU processes.
+"""Host-local rollout (`ClusterConfig.host_local_rollout`) on 2 CPU processes.
 
-Every process of the per-host learner rolls out and scores its own prompt
+Under host-local rollout every process rolls out and scores its own prompt
 shard, and only process 0 exports metrics. These tests check that the
 exported rewards, completion lengths and metric fn values are the ones of the
 union of all processes' examples, including uneven completion lengths and a
 process without valid items, and that training itself is unchanged. They also
-check that the per-host-safe reference logprobs (beta > 0,
-TUNIX_PER_HOST_SAFE_LOGPS=1) score every process's own rows, with separate
-actor and rollout meshes, and that the multi-controller weight publish
-(TUNIX_MULTI_CONTROLLER_RESHARD=1) to host-local devices is bit-exact.
+check that the trainer-side reference logprobs (beta > 0) score every
+process's own rows, with separate actor and rollout meshes, and that the
+multi-controller weight publish to host-local devices is bit-exact.
+
+The 2-process jobs need the whole host-local stack: `tunix.utils.mesh`
+(`create_host_local_mesh`), `tunix.perf.metrics`
+(`reduce_metrics_across_processes`), `tunix.sft.sharding_utils`
+(`shard_input(..., leading_dim_factor=...)`), the per-host `RLLearner` and the
+multi-controller path of `tunix.rl.reshard`.
 """
 
 # pylint: disable=protected-access
 
+import contextlib
 import inspect
 import json
 import os
@@ -37,15 +43,18 @@ import tempfile
 import threading
 import time
 import traceback
+import types
 from unittest import mock
 
 from absl.testing import absltest
 import numpy as np
+from tunix.perf import metrics as perf_metrics
 from tunix.rl import common
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.sft import metrics_logger
 from tunix.sft import utils as sft_utils
 
+# Tells a test process that it is one process of a 2-process job.
 _CHILD_ENV = "TUNIX_PER_HOST_METRICS_TEST_CHILD"
 _NUM_PROCESSES = 2
 _TRAIN_STEPS = 2
@@ -66,177 +75,74 @@ _HIGH_REWARD = ("hello world", "input string")
 _LONG = 5  # Completions longer than this are "valid"; process 0 has none.
 
 
-def _apply(values, op):
-  """Reduces buffered values the way `RLEngine._log_metrics` does."""
-  return op(np.array(values))
+class _Opaque:
+  """A metric value that is not a number, so no process can send it."""
+
+  def __init__(self, value: float):
+    self.value = value
 
 
-class _Unpicklable(float):
-  """A metric value that works locally but cannot be sent to other processes."""
-
-  def __reduce_ex__(self, protocol):
-    raise TypeError("cannot pickle this metric value")
+class _GlobalMetrics(dict):
+  """Stands in for `perf_metrics.GlobalMetrics` in the unit tests."""
 
 
-class MergeProcessMetricsTest(absltest.TestCase):
-
-  def test_per_example_values_of_uneven_and_empty_shards(self):
-    # Process 0 has no valid items (empty array), the others differ in size.
-    shards = [np.array([]), np.array([1.0, 3.0]), np.array([2.0, 6.0, 7.0])]
-    union = np.concatenate(shards)
-    for op in (np.mean, np.min, np.max, np.sum):
-      merged = rl_engine_lib._merge_process_metrics(
-          [{"m": ([shard], op)} for shard in shards], {"m": op}
-      )
-      self.assertAlmostEqual(_apply(*merged["m"]), op(union))
-
-  def test_equal_shapes_keep_the_buffered_structure(self):
-    merged = rl_engine_lib._merge_process_metrics(
-        [{"m": ([1.0, 2.0], np.mean)}, {"m": ([4.0, 5.0], np.mean)}],
-        {"m": np.mean},
-    )
-    self.assertEqual(merged["m"][0], [1.0, 2.0, 4.0, 5.0])
-
-  def test_metric_only_other_processes_buffered(self):
-    merged = rl_engine_lib._merge_process_metrics(
-        [{}, {"m": ([np.array([3.0, 5.0])], np.max)}], {}
-    )
-    self.assertEqual(_apply(*merged["m"]), 5.0)
-
-  def test_unknown_reducer_is_skipped(self):
-    merged = rl_engine_lib._merge_process_metrics(
-        [{}, {"m": ([1.0], None)}], {}
-    )
-    self.assertNotIn("m", merged)
-
-  def test_per_call_scalar_mean_becomes_a_mean_of_process_means(self):
-    # A data-dependent number of valid items: 1 on process 0, 3 on process 1.
-    shards = [np.array([4.0]), np.array([0.0, 0.0, 0.0])]
-    global_mean = np.concatenate(shards).mean()  # 1.0
-    # One np.mean per call: the documented mean of per-process means.
-    merged = rl_engine_lib._merge_process_metrics(
-        [{"m": ([np.mean(s)], np.mean)} for s in shards], {"m": np.mean}
-    )
-    self.assertEqual(_apply(*merged["m"]), 2.0)
-    self.assertNotEqual(global_mean, 2.0)
-    # Per-example values and WeightedMetric values give the global mean.
-    merged = rl_engine_lib._merge_process_metrics(
-        [{"m": ([s], np.mean)} for s in shards], {"m": np.mean}
-    )
-    self.assertEqual(_apply(*merged["m"]), global_mean)
-    merged = rl_engine_lib._merge_process_metrics(
-        [
-            {
-                "m": (
-                    [sft_utils.WeightedMetric(s.sum(), np.float32(s.size))],
-                    common.global_weighted_mean,
-                )
-            }
-            for s in shards
-        ],
-        {"m": common.global_weighted_mean},
-    )
-    self.assertEqual(_apply(*merged["m"]), global_mean)
-
-  def test_metric_a_process_could_not_send_is_dropped(self):
-    per_process = [
-        {"m": ([1.0], np.mean), "ok": ([1.0], np.mean)},
-        {"m": rl_engine_lib._UNSENDABLE, "ok": ([3.0], np.mean)},
-        {"m": ([2.0], np.mean)},
-    ]
-    dropped = rl_engine_lib._dropped_metrics(per_process)
-    self.assertEqual(list(dropped), ["m"])
-    self.assertIn("could not be sent from process(es) [1]", dropped["m"])
-    merged = rl_engine_lib._merge_process_metrics(
-        per_process, {"m": np.mean, "ok": np.mean}
-    )
-    self.assertNotIn("m", merged)
-    self.assertEqual(_apply(*merged["ok"]), 2.0)
-
-  def test_metric_already_global_on_some_processes_only_is_dropped(self):
-    per_process = [
-        {"m": rl_engine_lib._ALREADY_GLOBAL},
-        {},
-        {"m": ([2.0], np.mean)},
-    ]
-    dropped = rl_engine_lib._dropped_metrics(per_process)
-    self.assertIn(
-        "already global on process(es) [0] but not on process(es) [2]",
-        dropped["m"],
-    )
-    self.assertNotIn(
-        "m", rl_engine_lib._merge_process_metrics(per_process, {"m": np.mean})
-    )
-
-  def test_metric_already_global_on_every_process_is_kept(self):
-    per_process = [
-        {"m": rl_engine_lib._ALREADY_GLOBAL},
-        {"m": rl_engine_lib._ALREADY_GLOBAL},
-        {},
-    ]
-    self.assertEqual(rl_engine_lib._dropped_metrics(per_process), {})
-    # Not merged: every process logs the global value it buffered.
-    self.assertNotIn(
-        "m", rl_engine_lib._merge_process_metrics(per_process, {"m": np.mean})
-    )
-
-  def test_weighted_metric_keeps_real_denominators(self):
-    # Process 0 has no valid tokens (denominator 0).
-    shards = [
-        sft_utils.WeightedMetric(np.float32(0.0), np.float32(0.0)),
-        sft_utils.WeightedMetric(np.float32(6.0), np.float32(2.0)),
-        sft_utils.WeightedMetric(np.float32(30.0), np.float32(4.0)),
-    ]
-    merged = rl_engine_lib._merge_process_metrics(
-        [{"m": ([s], common.global_weighted_mean)} for s in shards],
-        {"m": common.global_weighted_mean},
-    )
-    self.assertAlmostEqual(_apply(*merged["m"]), 36.0 / 6.0)
-
-  def test_pearson_metric_of_the_union(self):
-    def pearson(x, y):
-      if not x.size:
-        return common.make_pearson_metric(*np.zeros(6, np.float32))
-      mx, my = x.mean(), y.mean()
-      return common.make_pearson_metric(
-          ((x - mx) * (y - my)).sum(),
-          ((x - mx) ** 2).sum(),
-          ((y - my) ** 2).sum(),
-          np.float32(x.size),
-          mx,
-          my,
-      )
-
-    rng = np.random.default_rng(0)
-    x = rng.normal(size=9).astype(np.float32)
-    y = (0.5 * x + rng.normal(size=9)).astype(np.float32)
-    # Process 0 has no valid tokens; the others hold 4 and 5 of them.
-    shards = [
-        pearson(x[:0], y[:0]),
-        pearson(x[:4], y[:4]),
-        pearson(x[4:], y[4:]),
-    ]
-    merged = rl_engine_lib._merge_process_metrics(
-        [{"m": ([s], sft_utils.weighted_metric_mean)} for s in shards],
-        {"m": sft_utils.weighted_metric_mean},
-    )
-    self.assertAlmostEqual(
-        _apply(*merged["m"]), np.corrcoef(x, y)[0, 1], places=5
-    )
-
-
-def _engine(cross_process: bool):
+def _engine(host_local: bool):
   """An RLEngine with only the metric buffering state."""
   engine = rl_engine_lib.RLEngine.__new__(rl_engine_lib.RLEngine)
+  engine.cluster_config = types.SimpleNamespace(
+      host_local_rollout=(
+          rl_engine_lib.HostLocalRolloutConfig() if host_local else None
+      )
+  )
   engine._rl_metrics_logger = metrics_logger.MetricsLogger(None)
   engine._buffered_train_metrics = []
   engine._buffered_eval_metrics = []
   engine._external_metrics_logger = None
-  engine._cross_process_metrics = False
   engine.global_steps = 0
-  if cross_process:
-    engine.enable_cross_process_metrics()
   return engine
+
+
+@contextlib.contextmanager
+def _two_processes(remote=None, dropped=()):
+  """Fakes `perf_metrics.reduce_metrics_across_processes` for 2 processes.
+
+  This process is process 0; `remote` holds what process 1 passes. A name
+  gets the values of both processes in process order, with the reducer of the
+  first process that has it, unless it is in `dropped`.
+
+  Args:
+    remote: The flattened `{name: (values, reducer)}` of process 1.
+    dropped: Names to drop on every process.
+
+  Yields:
+    The mapping passed by this process at each call.
+  """
+  calls = []
+
+  def reduce_metrics_across_processes(metrics):
+    calls.append(dict(metrics))
+    out = _GlobalMetrics()
+    for name in dict.fromkeys([*metrics, *(remote or {})]):
+      if name in dropped:
+        continue
+      entries = [m[name] for m in (metrics, remote or {}) if name in m]
+      out[name] = ([v for values, _ in entries for v in values], entries[0][1])
+    return out
+
+  with mock.patch.object(
+      rl_engine_lib.RLEngine,
+      "is_host_local_rollout",
+      new_callable=mock.PropertyMock,
+      return_value=True,
+  ), mock.patch.object(
+      perf_metrics, "GlobalMetrics", _GlobalMetrics, create=True
+  ), mock.patch.object(
+      perf_metrics,
+      "reduce_metrics_across_processes",
+      reduce_metrics_across_processes,
+      create=True,
+  ):
+    yield calls
 
 
 def _flush(engine, buffers):
@@ -251,43 +157,11 @@ def _history(engine, prefix, name, mode="train"):
   ]
 
 
-class _Gathered(Exception):
-  """Raised by the gather of the first pass of `_reduce_as_processes`."""
-
-
-def _reduce_as_processes(engines):
-  """Runs `reduce_metrics_across_processes` of `engines` as one gather.
-
-  Each engine stands for one process. A first pass collects the payload every
-  engine sends (the reduction changes nothing before its gather); the second
-  pass gives each engine the payloads of all of them.
-
-  Args:
-    engines: One engine per process, in process order.
-  """
-  payloads = []
-
-  def collect(payload):
-    payloads.append(payload)
-    raise _Gathered()
-
-  with mock.patch.object(rl_engine_lib, "_allgather_bytes", collect):
-    for engine in engines:
-      try:
-        engine.reduce_metrics_across_processes()
-      except _Gathered:
-        pass
-  with mock.patch.object(
-      rl_engine_lib, "_allgather_bytes", lambda payload: list(payloads)
-  ):
-    for engine in engines:
-      engine.reduce_metrics_across_processes()
-
-
 class RLEngineCrossProcessMetricsTest(absltest.TestCase):
+  """RLEngine's buffer bookkeeping around the cross-process reduction."""
 
-  def test_flags_off_logging_is_unchanged(self):
-    engine = _engine(cross_process=False)
+  def test_without_host_local_rollout_logging_is_unchanged(self):
+    engine = _engine(host_local=False)
     engine.buffer_metrics({
         "rewards/mean": (np.array([1.0, 3.0]), np.mean),
         "rewards/max": (np.array([1.0, 3.0]), np.max),
@@ -301,34 +175,24 @@ class RLEngineCrossProcessMetricsTest(absltest.TestCase):
         "Rollout string metric prompts: [['a' 'b']]", "\n".join(logs.output)
     )
 
-  def test_flags_off_reduce_is_a_noop(self):
-    engine = _engine(cross_process=False)
+  def test_without_host_local_rollout_reduce_is_a_noop(self):
+    engine = _engine(host_local=False)
     engine.buffer_metrics({"rewards/mean": (np.array([1.0, 3.0]), np.mean)})
     engine.global_steps = 1
-    with mock.patch.object(rl_engine_lib, "_allgather_bytes") as gather:
+    with mock.patch.object(
+        perf_metrics, "reduce_metrics_across_processes", create=True
+    ) as reduce_metrics_across_processes:
       engine.reduce_metrics_across_processes()
       engine.reduce_metrics_across_processes(include_current=True)
-    gather.assert_not_called()
-    self.assertNotIsInstance(
-        engine._buffered_train_metrics[0].metrics, rl_engine_lib._GlobalMetrics
-    )
+    reduce_metrics_across_processes.assert_not_called()
 
-  def test_reduced_buffer_holds_every_process_values(self):
-    engine = _engine(cross_process=True)
+  def test_completed_buffers_are_reduced_in_one_collective_per_call(self):
+    engine = _engine(host_local=True)
     remote = {
-        ("train", 0, 0): {
-            "rewards/mean": ([np.array([0.0, 0.0])], np.mean),
-            "only_remote": ([np.array([7.0])], np.max),
-        },
-        ("eval", 0, 0): {"rewards/mean": ([np.array([4.0])], np.mean)},
+        "train/0/0/rewards/mean": ([np.array([0.0, 0.0])], np.mean),
+        "train/0/0/only_remote": ([np.array([7.0])], np.max),
+        "eval/0/0/rewards/mean": ([np.array([4.0])], np.mean),
     }
-    payloads = []
-
-    def fake_gather(payload):
-      payloads.append(rl_engine_lib.pickle.loads(payload))
-      other = remote if payloads[-1] else {}
-      return [payload, rl_engine_lib.pickle.dumps(other)]
-
     engine.buffer_metrics({
         "rewards/mean": (np.array([1.0, 1.0]), np.mean),
         "prompts": (["a", "b"], None),
@@ -337,84 +201,94 @@ class RLEngineCrossProcessMetricsTest(absltest.TestCase):
         {"rewards/mean": (np.array([2.0]), np.mean)},
         mode=rl_engine_lib.Mode.EVAL,
     )
-    with mock.patch.object(rl_engine_lib, "_allgather_bytes", fake_gather):
-      # Every call gathers (all processes must take part), but only buffers
-      # of completed steps that were not reduced yet are sent.
+    with _two_processes(remote) as calls:
+      # Every call is one collective (all processes must take part), but only
+      # buffers of completed steps that were not reduced yet are sent.
       engine.reduce_metrics_across_processes()  # Step 0 is not completed.
       engine.global_steps = 1
       engine.reduce_metrics_across_processes()
       engine.reduce_metrics_across_processes()  # Already reduced.
-    self.assertLen(payloads, 3)
-    self.assertEqual(payloads[0], {})
-    self.assertEqual(sorted(payloads[1]), [("eval", 0, 0), ("train", 0, 0)])
-    self.assertNotIn("prompts", payloads[1][("train", 0, 0)])  # Host-local.
-    self.assertEqual(payloads[2], {})
-    _flush(engine, engine._buffered_train_metrics)
-    _flush(engine, engine._buffered_eval_metrics)
+      self.assertEqual(
+          [sorted(c) for c in calls],
+          [
+              [],
+              [
+                  "eval/0/0/rewards/mean",
+                  "train/0/0/rewards/mean",
+              ],  # No prompts.
+              [],
+          ],
+      )
+      for buffers in (
+          engine._buffered_train_metrics,
+          engine._buffered_eval_metrics,
+      ):
+        self.assertIsInstance(buffers[0].metrics, _GlobalMetrics)
+      # Host-local metrics are kept as buffered.
+      self.assertEqual(
+          engine._buffered_train_metrics[0].metrics["prompts"],
+          ([["a", "b"]], None),
+      )
+      with self.assertLogs(level="INFO") as logs:
+        _flush(engine, engine._buffered_train_metrics)
+        _flush(engine, engine._buffered_eval_metrics)
     self.assertEqual(_history(engine, "rewards", "mean"), [0.5])
     self.assertEqual(_history(engine, "rewards", "mean", "eval"), [3.0])
     self.assertEqual(_history(engine, "global", "only_remote"), [7.0])
-
-  def test_metric_one_process_cannot_send_is_dropped_on_every_process(self):
-    engines = [_engine(cross_process=True) for _ in range(2)]
-    for process, engine in enumerate(engines):
-      value_type = _Unpicklable if process == 1 else float
-      engine.buffer_metrics({
-          "rewards/mean": (np.array([float(process)] * 2), np.mean),
-          "custom/odd": (value_type(process + 1.0), np.mean),
-      })
-      engine.global_steps = 1
-    with self.assertLogs(level="WARNING") as logs:
-      _reduce_as_processes(engines)
-    for engine in engines:
-      _flush(engine, engine._buffered_train_metrics)
-      self.assertEqual(_history(engine, "rewards", "mean"), [0.5])
-      # Process 0 must not log its own value as the global one.
-      self.assertFalse(
-          engine._rl_metrics_logger.metric_exists("custom", "odd", "train")
-      )
     self.assertIn(
-        "not logging metric custom/odd of train step 0 on any process: its"
-        " values could not be sent from process(es) [1]",
+        "Rollout string metric prompts (process", "\n".join(logs.output)
+    )
+
+  def test_include_current_reduces_the_current_step(self):
+    engine = _engine(host_local=True)
+    engine.buffer_metrics({"rewards/mean": (np.array([1.0]), np.mean)})
+    with _two_processes() as calls:
+      engine.reduce_metrics_across_processes(include_current=True)
+    self.assertEqual(list(calls[0]), ["train/0/0/rewards/mean"])
+
+  def test_metric_dropped_by_the_reduction_is_not_logged(self):
+    engine = _engine(host_local=True)
+    engine.buffer_metrics({
+        "rewards/mean": (np.array([1.0]), np.mean),
+        "custom/odd": (_Opaque(1.0), np.mean),
+    })
+    engine.global_steps = 1
+    with _two_processes(dropped={"train/0/0/custom/odd"}):
+      engine.reduce_metrics_across_processes()
+      _flush(engine, engine._buffered_train_metrics)
+    self.assertEqual(_history(engine, "rewards", "mean"), [1.0])
+    self.assertFalse(
+        engine._rl_metrics_logger.metric_exists("custom", "odd", "train")
+    )
+
+  def test_metrics_of_a_buffer_only_another_process_has_are_not_logged(self):
+    engine = _engine(host_local=True)
+    engine.buffer_metrics({"rewards/mean": (np.array([1.0]), np.mean)})
+    engine.global_steps = 1
+    remote = {"eval/0/0/rewards/mean": ([np.array([4.0])], np.mean)}
+    with _two_processes(remote):
+      with self.assertLogs(level="WARNING") as logs:
+        engine.reduce_metrics_across_processes()
+    self.assertIn(
+        "process 0 has no metrics buffer for ['eval/0/0']",
         "\n".join(logs.output),
     )
 
-  def test_metric_already_global_on_another_process_only_is_dropped(self):
-    engine = _engine(cross_process=True)
+  def test_unreduced_buffer_is_not_logged_under_the_global_name(self):
+    engine = _engine(host_local=True)
     engine.buffer_metrics({
         "rewards/mean": (np.array([1.0]), np.mean),
-        "rewards/max": (np.array([1.0]), np.max),
+        "prompts": (["a"], None),
     })
-    engine.global_steps = 1
-    remote = {
-        ("train", 0, 0): {
-            "rewards/mean": rl_engine_lib._ALREADY_GLOBAL,
-            "rewards/max": ([np.array([5.0])], np.max),
-        }
-    }
-    with mock.patch.object(
-        rl_engine_lib,
-        "_allgather_bytes",
-        lambda payload: [payload, rl_engine_lib.pickle.dumps(remote)],
-    ):
-      with self.assertLogs(level="WARNING") as logs:
-        engine.reduce_metrics_across_processes()
-    self.assertIn("rewards/mean", "\n".join(logs.output))
-    _flush(engine, engine._buffered_train_metrics)
+    with _two_processes():
+      with self.assertLogs(level="INFO") as logs:
+        engine._log_metrics(engine._buffered_train_metrics[0])
     self.assertFalse(
         engine._rl_metrics_logger.metric_exists("rewards", "mean", "train")
     )
-    self.assertEqual(_history(engine, "rewards", "max"), [5.0])
-
-  def test_unreduced_buffer_is_not_logged_under_the_global_name(self):
-    engine = _engine(cross_process=True)
-    engine.buffer_metrics({"rewards/mean": (np.array([1.0]), np.mean)})
-    with self.assertLogs(level="WARNING") as logs:
-      engine._log_metrics(engine._buffered_train_metrics[0])
-    self.assertFalse(
-        engine._rl_metrics_logger.metric_exists("rewards", "mean", "train")
-    )
-    self.assertIn("not reduced across processes", "\n".join(logs.output))
+    output = "\n".join(logs.output)
+    self.assertIn("not reduced across processes", output)
+    self.assertIn("Rollout string metric prompts (process", output)
 
 
 def _run_child():
@@ -490,10 +364,7 @@ def _run_reshard_child(args):
 
   published = reshard.reshard_pytree(source, target)
 
-  result = {
-      "multi_controller_publish": reshard._MC_STATE["logged"],
-      "leaves": {},
-  }
+  result = {"leaves": {}}
   for name, (value, _, _) in leaves.items():
     got = published[name]
     host = np.asarray(got)
@@ -608,18 +479,19 @@ def _run_learner_child(args):
     if valid.any():  # Not buffered at all by a process without valid items.
       metrics["custom/valid_max_len"] = (lengths[valid], np.max)
     # Only process 1 cannot send this value: no process may log it.
-    value_type = _Unpicklable if args["process_id"] == 1 else float
+    value_type = _Opaque if args["process_id"] == 1 else float
     metrics["custom/p1_unsendable"] = (value_type(lengths.mean()), np.mean)
     return metrics
 
+  # Every reduction is one collective: record the thread each one ran on.
   gather_threads = []
-  allgather_bytes = rl_engine_lib._allgather_bytes
+  reduce_metrics_across_processes = perf_metrics.reduce_metrics_across_processes
 
-  def recording_allgather(payload):
+  def recording_reduce(metrics):
     gather_threads.append(threading.current_thread().name)
-    return allgather_bytes(payload)
+    return reduce_metrics_across_processes(metrics)
 
-  rl_engine_lib._allgather_bytes = recording_allgather
+  perf_metrics.reduce_metrics_across_processes = recording_reduce
   if args["disable_reduction"]:
     rl_engine_lib.RLEngine.reduce_metrics_across_processes = (
         lambda self, include_current=False: None
@@ -630,7 +502,7 @@ def _run_learner_child(args):
   if logps_job:
     # Actor and rollout on different devices (local device 0 and 1 of every
     # process). `RLEngine.is_colocated` compares physical devices, so without
-    # the per-host learner this would turn on asynchronous rollout.
+    # host-local rollout this would turn on asynchronous rollout.
     mesh = jax.sharding.Mesh(devices[:, :1], ("fsdp", "tp"))
     rollout_mesh = jax.sharding.Mesh(devices[:, 1:], ("fsdp", "tp"))
   else:
@@ -652,6 +524,10 @@ def _run_learner_child(args):
       ),
       rollout_config=base_rollout.RolloutConfig(
           max_tokens_to_generate=10, max_prompt_length=8, kv_cache_size=64
+      ),
+      # CPU devices have no ICI topology to order by.
+      host_local_rollout=rl_engine_lib.HostLocalRolloutConfig(
+          device_order="preserve"
       ),
   )
   rl_engine = rl_engine_lib.RLEngine(
@@ -814,6 +690,13 @@ def _run_learner_child(args):
             "gather_threads": gather_threads,
             "main_thread": threading.main_thread().name,
             "meshes_differ": rollout_mesh != mesh,
+            "host_local_rollout": rl_engine.is_host_local_rollout,
+            "local_rollout_devices": [
+                d.process_index
+                for d in rl_engine.r2m[
+                    rl_engine_lib.Role.ROLLOUT
+                ].devices.flatten()
+            ],
             "can_enable_async_rollout": learner.can_enable_async_rollout,
             "events": events,
             "ref_checks": ref_checks,
@@ -837,7 +720,7 @@ _JOBS = {
         eval_prompts=[_PROMPTS],
         batch_sizes={},
     ),
-    # Per-host-safe reference logps, actor and rollout on separate devices. Per
+    # Trainer-side reference logps, actor and rollout on separate devices. Per
     # process: 4 prompts per batch, train micro-batches of 2 (each rolled out
     # and scored on its own, so asynchronous loading would overlap them with
     # train steps), logps chunks of 2 prompts (4 rows). The eval set (4 + 1
@@ -862,9 +745,8 @@ def _run_job(
     out_dir: str,
     disable_reduction: bool = False,
     job: str = "metrics",
-    extra_env: dict[str, str] | None = None,
 ) -> list[dict]:
-  """Runs a 2-process per-host job on CPU (gloo collectives)."""
+  """Runs a 2-process host-local job on CPU (gloo collectives)."""
   port = _free_port()
   env = {
       k: v
@@ -875,12 +757,10 @@ def _run_job(
   env.update(
       JAX_PLATFORMS="cpu",
       XLA_FLAGS="--xla_force_host_platform_device_count=2",
-      TUNIX_PER_HOST_LEARNER="1",
       PYTHONPATH=os.pathsep.join(
           [os.path.abspath(repo_root), env.get("PYTHONPATH", "")]
       ),
   )
-  env.update(extra_env or {})
   procs, log_paths = [], []
   timed_out = False
   try:
@@ -929,7 +809,7 @@ def _run_job(
             + f.read()[-3000:]
         )
     reason = f"timed out after {_JOB_TIMEOUT_S}s" if timed_out else "failed"
-    raise AssertionError(f"per-host job {reason}:\n" + "\n".join(tails))
+    raise AssertionError(f"host-local job {reason}:\n" + "\n".join(tails))
   results = []
   for process_id in range(_NUM_PROCESSES):
     with open(
@@ -977,13 +857,17 @@ def _reference(results, mode: str) -> dict[str, list[float]]:
   return ref
 
 
-class PerHostLearnerMetricsTest(absltest.TestCase):
+class HostLocalLearnerMetricsTest(absltest.TestCase):
 
   def test_process0_exports_global_metrics_and_training_is_unchanged(self):
     with tempfile.TemporaryDirectory() as out_dir:
       results = _run_job(out_dir)
       with np.load(os.path.join(out_dir, "params.npz")) as f:
         params = [f[k] for k in sorted(f.files, key=lambda k: int(k[4:]))]
+    for process_id, result in enumerate(results):
+      self.assertTrue(result["host_local_rollout"])
+      # Each engine runs on its own process's devices of the rollout mesh.
+      self.assertEqual(result["local_rollout_devices"], [process_id] * 2)
     exported = results[0]["exported"]
     for mode in ("train", "eval"):
       reference = _reference(results, mode)
@@ -1031,15 +915,11 @@ class PerHostLearnerMetricsTest(absltest.TestCase):
       np.testing.assert_array_equal(got, want)
 
 
-class PerHostSafeLogpsTest(absltest.TestCase):
+class HostLocalLogpsTest(absltest.TestCase):
 
   def test_reference_logps_score_each_process_own_rows(self):
     with tempfile.TemporaryDirectory() as out_dir:
-      results = _run_job(
-          out_dir,
-          job="logps",
-          extra_env={"TUNIX_PER_HOST_SAFE_LOGPS": "1"},
-      )
+      results = _run_job(out_dir, job="logps")
       ref_logps = []
       for process_id in range(_NUM_PROCESSES):
         with np.load(
@@ -1089,13 +969,10 @@ class MultiControllerPublishTest(absltest.TestCase):
 
   def test_publish_to_host_local_devices_is_bit_exact(self):
     with tempfile.TemporaryDirectory() as out_dir:
-      results = _run_job(
-          out_dir,
-          job="reshard",
-          extra_env={"TUNIX_MULTI_CONTROLLER_RESHARD": "1"},
-      )
+      results = _run_job(out_dir, job="reshard")
     for result in results:
-      self.assertTrue(result["multi_controller_publish"])
+      # Only the multi-controller transfer can move the trainer-sharded
+      # leaves onto this process's devices.
       self.assertCountEqual(result["leaves"], ["w", "b", "e", "local"])
       for name, leaf in result["leaves"].items():
         self.assertEqual(

@@ -1385,6 +1385,39 @@ class GRPOLearnerTest(parameterized.TestCase):
           packing_enabled=False,
       )
 
+  @parameterized.named_parameters(
+      ('none', dict(beta=0.0), []),
+      ('reference', dict(beta=0.04), ['reference logprobs (beta=0.04)']),
+      (
+          'recompute',
+          dict(beta=0.0, use_rollout_logps=False),
+          ['trainer logprobs (use_rollout_logps=False)'],
+      ),
+      (
+          'sampler_is',
+          dict(beta=0.04, sampler_is='token'),
+          [
+              'reference logprobs (beta=0.04)',
+              "trainer logprobs (sampler_is='token')",
+          ],
+      ),
+      (
+          'seq_logprob_error_threshold',
+          dict(beta=0.0, seq_logprob_error_threshold=1.5),
+          ['trainer logprobs (seq_logprob_error_threshold=1.5)'],
+      ),
+      # Score centering runs no trainer logprob pass.
+      (
+          'score_centering',
+          dict(beta=0.0, use_rollout_logps=False, score_centering=True),
+          [],
+      ),
+  )
+  def test_trainer_side_logps_passes(self, config, want):
+    learner = grpo_lib.GRPOLearner.__new__(grpo_lib.GRPOLearner)
+    learner.algo_config = grpo_lib.GRPOConfig(**config)
+    self.assertEqual(learner._trainer_side_logps_passes(), want)
+
   def test_drop_zero_variance_groups_rejected_in_non_distributed_grpo_learner(
       self,
   ):

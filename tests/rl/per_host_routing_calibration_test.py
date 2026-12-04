@@ -860,9 +860,7 @@ class GrpoRecorderHookTest(absltest.TestCase):
       with (
           mock.patch.object(calib.jax, "process_index", return_value=1),
           mock.patch.object(
-              grpo_learner.rl_learner,
-              "per_host_learner_enabled",
-              return_value=True,
+              grpo_learner.GRPOLearner, "_per_host_learner", True
           ),
       ):
         self._run()

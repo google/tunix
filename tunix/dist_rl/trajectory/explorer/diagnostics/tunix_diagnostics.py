@@ -73,7 +73,9 @@ class TunixDiagnostics(
     prompt_id: The prompt the rollout answered; the rollouts of a prompt form
       its group, whose rewards set their advantages. Null if unset or empty
       (`RolloutRequest`'s default): such a rollout is ungrouped, as in the
-      trainer's `trajectory_queue_manager.default_key_fn`.
+      trainer's `trajectory_queue_manager.default_key_fn`. It is the rollout's
+      `group_key`, so `summary --limit` and the prompt groups agree on what a
+      group is.
     trainable_tokens: The number of tokens the policy sampled (mask 1), the
       sum of the agent steps' `assistant_masks`: 0 if the rollout has no agent
       step, and null if it has some but none reports masks. The overlong
@@ -128,7 +130,7 @@ class TunixDiagnostics(
     trainable_tokens = _trainable_tokens(record)
     return {
         "masked_out": record.masked_out,
-        "prompt_id": record.prompt_id or None,
+        "prompt_id": self.group_key(record),
         "trainable_tokens": trainable_tokens,
         "valid": _is_valid(record, trainable_tokens),
         **_logprob_columns(record),
@@ -153,6 +155,22 @@ class TunixDiagnostics(
         "logprobs": _logprobs(df),
         "sample_groups": _sample_groups(groups, rollouts),
     }
+
+  def group_key(
+      self, metadata: trajectory_lib.TrajectoryMetadata
+  ) -> str | None:
+    """Returns the rollout's `prompt_id`, the key of its prompt group.
+
+    Args:
+      metadata: The listed metadata of a trajectory of any schema.
+
+    Returns:
+      The `prompt_id`, or None if it is unset or empty, or if `metadata` is not
+      Tunix metadata.
+    """
+    if not isinstance(metadata, trajectory_lib.TunixTrajectoryMetadata):
+      return None
+    return metadata.prompt_id or None
 
   def format_summary_totals(
       self,

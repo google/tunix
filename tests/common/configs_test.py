@@ -1,4 +1,6 @@
 import copy
+import dataclasses
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -204,6 +206,62 @@ class ConfigsTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "num_logprobs must be >= 1"):
       configs.RolloutConfig(num_logprobs=0)
 
+  def test_train_trajectory_micro_batch_size(self):
+    mk = lambda **kw: configs.RLTrainingConfig(
+        eval_every_n_steps=1, actor_optimizer=self.actor_optimizer, **kw
+    )
+    self.assertEqual(
+        mk(
+            mini_batch_size=16,
+            train_micro_batch_size=8,
+            num_generations=16,
+            train_trajectory_micro_batch_size=8,
+        ).gradient_accumulation_steps,
+        32,
+    )
+    self.assertEqual(
+        mk(
+            mini_batch_size=4,
+            num_generations=2,
+            train_trajectory_micro_batch_size=4,
+        ).gradient_accumulation_steps,
+        2,
+    )
+    for kw, msg in (
+        (dict(mini_batch_size=4), "requires `num_generations`"),
+        (
+            dict(
+                mini_batch_size=4,
+                num_generations=3,
+                max_seq_tokens_per_device=64,
+            ),
+            "not supported with sequence",
+        ),
+        (
+            dict(
+                mini_batch_size=4,
+                train_micro_batch_size=2,
+                num_generations=3,
+            ),
+            r"train_micro_batch_size \* num_generations=6",
+        ),
+        (
+            dict(mini_batch_size=4, num_generations=3),
+            r"mini_batch_size \* num_generations=12",
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, msg):
+        mk(**kw, train_trajectory_micro_batch_size=5)
+
+  def test_rollout_config_vanilla_v2_num_top_logprobs_validation(self):
+    self.assertEqual(
+        configs.RolloutConfig().rollout_vanilla_v2_num_top_logprobs, 0
+    )
+    with self.assertRaisesRegex(
+        ValueError, "rollout_vanilla_v2_num_top_logprobs must be >= -1"
+    ):
+      configs.RolloutConfig(rollout_vanilla_v2_num_top_logprobs=-2)
+
   def test_rl_profile_config_defaults_and_validation(self):
     cfg = configs.RLProfileConfig()
     self.assertEqual(cfg.start_invocation, 2)
@@ -273,11 +331,13 @@ class ConfigsTest(absltest.TestCase):
         "in_memory",
         "fs",
         "nccl",
+        "basic",
     ):
       self.assertEqual(
           configs.RolloutConfig(weight_sync_mode=valid_mode).weight_sync_mode,
           valid_mode,
       )
+    self.assertEqual(datatypes.WeightSyncMode.BASIC, "basic")
 
     for bad_mode in ("fallback", "raden", "RAIDEN", "invalid", ""):
       with self.assertRaisesRegex(
@@ -355,6 +415,80 @@ class ReplicaSeedTest(parameterized.TestCase):
     for seed, idx in ((-1, 0), (42, -1), (None, -1), (True, 0), (42, False)):
       with self.subTest(seed=seed, idx=idx), self.assertRaises(ValueError):
         configs.replica_seed(seed, idx)
+
+
+class HostLocalRolloutConfigTest(parameterized.TestCase):
+
+  def test_defaults_and_frozen(self):
+    config = configs.HostLocalRolloutConfig()
+    self.assertIsNone(config.tensor_parallel_size)
+    self.assertEqual(config.data_parallel_size, 1)
+    self.assertEqual(config.expert_parallel_size, 1)
+    self.assertEqual(config.device_order, "auto")
+    self.assertTrue(config.pre_reshard_barrier)
+    self.assertEqual(config.prompt_sharding, "stride")
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      config.data_parallel_size = 2  # pytype: disable=attribute-error
+
+  @parameterized.named_parameters(
+      ("zero_tp", dict(tensor_parallel_size=0), "tensor_parallel_size"),
+      ("bool_tp", dict(tensor_parallel_size=True), "tensor_parallel_size"),
+      ("negative_dp", dict(data_parallel_size=-1), "data_parallel_size"),
+      ("none_dp", dict(data_parallel_size=None), "data_parallel_size"),
+      ("float_ep", dict(expert_parallel_size=2.0), "expert_parallel_size"),
+      ("device_order", dict(device_order="snake"), "device_order must be"),
+      (
+          "barrier",
+          dict(pre_reshard_barrier="yes"),
+          "pre_reshard_barrier must be a bool",
+      ),
+      (
+          "prompt_sharding",
+          dict(prompt_sharding="contiguous"),
+          "prompt_sharding must be one of",
+      ),
+      (
+          "prompt_sharding_none",
+          dict(prompt_sharding=None),
+          "prompt_sharding must be one of",
+      ),
+  )
+  def test_invalid_values_fail_fast(self, kwargs, error):
+    with self.assertRaisesRegex(ValueError, error):
+      configs.HostLocalRolloutConfig(**kwargs)
+
+  @parameterized.parameters("stride", "length_balanced")
+  def test_prompt_sharding(self, prompt_sharding):
+    config = configs.HostLocalRolloutConfig(prompt_sharding=prompt_sharding)
+    self.assertEqual(config.prompt_sharding, prompt_sharding)
+
+  def test_cluster_config_takes_only_a_host_local_rollout_config(self):
+    with mock.patch(
+        "tunix.utils.env_utils.is_pathways_initialized", return_value=False
+    ):
+      config = configs.HostLocalRolloutConfig(tensor_parallel_size=4)
+      cluster_config = configs.ClusterConfig(
+          role_to_mesh={},
+          training_config=None,
+          rollout_config=None,
+          host_local_rollout=config,
+      )
+      self.assertIs(cluster_config.host_local_rollout, config)
+      with self.assertRaisesRegex(
+          ValueError, "must be a HostLocalRolloutConfig or None, got dict"
+      ):
+        configs.ClusterConfig(
+            role_to_mesh={},
+            training_config=None,
+            rollout_config=None,
+            host_local_rollout={"tensor_parallel_size": 4},
+        )
+
+  def test_cluster_config_default_is_none(self):
+    cluster_config = configs.ClusterConfig(
+        role_to_mesh={}, training_config=None, rollout_config=None
+    )
+    self.assertIsNone(cluster_config.host_local_rollout)
 
 
 if __name__ == "__main__":

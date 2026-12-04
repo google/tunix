@@ -88,6 +88,35 @@ async def _flush_engine_stats_periodically(
       logger.exception("Failed to flush vLLM engine stats.")
 
 
+def _resolve_weight_sync_mode(
+    config: configs.RolloutConfig, server_id: str
+) -> weight_sync.WeightSyncMode:
+  """Returns the configured weight-sync mode; FS needs in-process rollout.
+
+  Args:
+    config: Rollout configuration carrying `weight_sync_mode`.
+    server_id: Rollout replica id, for logging.
+
+  Raises:
+    ValueError: If the mode is FS, which `VllmSampler` cannot serve.
+  """
+  mode = weight_sync.WeightSyncMode(config.weight_sync_mode)
+  if mode == weight_sync.WeightSyncMode.FS:
+    raise ValueError(
+        f"weight_sync_mode={mode.value!r} needs the in-process rollout"
+        " (rollout_engine: inprocess_vllm); VllmSampler syncs only over"
+        " Raiden."
+    )
+  if mode != weight_sync.WeightSyncMode.RAIDEN:
+    logger.info(
+        "VllmSampler [%s] weight_sync_mode=%s; Raiden weight sync is"
+        " disabled.",
+        server_id,
+        mode,
+    )
+  return mode
+
+
 class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   """Rollout sampler backed by vLLM's asynchronous engine (`AsyncLLMEngine`).
 
@@ -148,8 +177,8 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         "async_scheduling": config.rollout_vllm_async_scheduling,
         "max_num_seqs": config.rollout_vllm_max_num_seqs,
         "max_num_batched_tokens": config.rollout_vllm_max_num_batched_tokens,
-        # Only the logprob of each sampled token is needed.
-        "max_logprobs": 1,
+        # The sampled token's logprob, plus the top-k Score Centering uses.
+        "max_logprobs": config.num_logprobs,
         "logprobs_mode": config.rollout_vllm_logprobs_mode,
         "enable_return_routed_experts": config.return_routed_experts,
         "trust_remote_code": True,
@@ -211,19 +240,12 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     self.raiden_job_name = f"replica_{self.server_id}"
     self._parallelism = parallelism
 
-    self.weight_sync_mode = weight_sync.WeightSyncMode(
-        self.config.weight_sync_mode
+    self.weight_sync_mode = _resolve_weight_sync_mode(
+        self.config, self.server_id
     )
     self.enable_raiden = (
         self.weight_sync_mode == weight_sync.WeightSyncMode.RAIDEN
     )
-    if not self.enable_raiden:
-      logger.info(
-          "VllmSampler [%s] weight_sync_mode=%s; Raiden weight sync is"
-          " disabled.",
-          self.server_id,
-          self.weight_sync_mode,
-      )
 
     self._engine: AsyncLLMEngine | None = None
     self._is_running: bool = False
@@ -415,7 +437,13 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         # default. Token-only callers can opt out via
         # `config.rollout_vllm_sampling_kwargs`.
         detokenize=True,
-        logprobs=1 if self.config.return_logprobs else None,
+        # Score Centering's top-k is returned even when the orchestrator does
+        # not use the sampled logprobs.
+        logprobs=(
+            self.config.num_logprobs
+            if self.config.return_logprobs or self.config.num_logprobs > 1
+            else None
+        ),
     )
     vllm_kwargs.update(self.config.rollout_vllm_sampling_kwargs)
     if req.max_tokens is not None:
@@ -493,6 +521,15 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
             for lp_dict in output_choice.logprobs
         ]
         logprobs_arr = np.array(logprob_vals, dtype=np.float32)
+      topk_ids = topk_logps = None
+      if self.config.num_logprobs > 1:
+        # Off the event loop. `SamplingResponse` rejects top-k that does not
+        # cover every token.
+        topk_ids, topk_logps = await asyncio.to_thread(
+            generate_utils.get_topk_logprobs_from_vllm_output,
+            output_choice.logprobs,
+            self.config.num_logprobs,
+        )
 
       routed_experts = getattr(output_choice, "routed_experts", None)
       if routed_experts is not None and not isinstance(
@@ -529,6 +566,8 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         token_ids=token_ids_arr,
         prompt_token_ids=prompt_token_ids_arr,
         logprobs=logprobs_arr,
+        topk_token_ids=topk_ids,
+        topk_logprobs=topk_logps,
         routed_experts=routed_experts,
         finish_reason=finish_reason,
         error=None,
@@ -671,16 +710,43 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   async def _call_worker_method(
       self, method_name: str, *args: Any, **kwargs: Any
   ) -> list[Any]:
-    """Dispatches a method call across TPU workers via collective_rpc.
+    """Dispatches a method call across all TPU workers via collective_rpc.
 
-    `AsyncLLMEngine` (an alias of `vllm.v1.engine.async_llm.AsyncLLM`)
-    always exposes an async `collective_rpc`.
+    For live `self._data_parallel_size <= 1` (synced from `engine.vllm_config`
+    in `start()`, so single-process `tpu-inference` SPMD DP stays on the single
+    engine core path), `AsyncLLMEngine.collective_rpc` queries the engine core
+    directly. For `self._data_parallel_size > 1`, vLLM's
+    `DPLBAsyncMPClient.call_utility_async` broadcasts to every DP engine core
+    but returns only rank 0's result, so we call
+    `engine_core.call_utility_all_async("collective_rpc", ...)` directly and
+    flatten per-DP-engine worker results in DP rank order.
+
+    Returns:
+      Flattened list of per-worker RPC results in DP rank order.
+
+    Raises:
+      RuntimeError: If `data_parallel_size > 1` and the returned engine count
+        does not match `self._data_parallel_size`.
     """
     if self._engine is None:
       return []
-    return await self._engine.collective_rpc(
-        method_name, args=args, kwargs=kwargs
+    if self._data_parallel_size <= 1:
+      return await self._engine.collective_rpc(
+          method_name, args=args, kwargs=kwargs
+      )
+    per_engine = await self._engine.engine_core.call_utility_all_async(
+        "collective_rpc", method_name, None, args, kwargs
     )
+    if len(per_engine) != self._data_parallel_size:
+      raise RuntimeError(
+          f"VllmSampler [{self.server_id}] expected"
+          f" {self._data_parallel_size} DP engine results for"
+          f" collective_rpc({method_name!r}), got {len(per_engine)}."
+      )
+    results: list[Any] = []
+    for engine_results in per_engine:
+      results.extend(engine_results)
+    return results
 
   async def get_weights_state(self) -> list[Any]:
     """Returns the PyTree of weights or state from active TPU workers."""
@@ -791,6 +857,13 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         )
         for m in meta or []
     ]
+    if len({m.unit for m in parsed}) != len(parsed):
+      counts = collections.Counter(m.unit for m in parsed)
+      duplicates = [unit for unit, count in counts.items() if count > 1]
+      raise RuntimeError(
+          f"VllmSampler [{self.server_id}] reported duplicate Raiden work unit"
+          f" IDs across workers: {duplicates}."
+      )
     auto_h2d_values = {m.auto_h2d for m in parsed}
     if len(auto_h2d_values) > 1:
       raise RuntimeError(

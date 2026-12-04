@@ -210,6 +210,13 @@ rl_training_config:
     <<: *base_optimizer_config
 
   critic_optimizer_config: null
+  mini_batch_size: null
+  train_micro_batch_size: null
+  rollout_micro_batch_size: null
+  compute_logps_micro_batch_size: null
+  compute_logps_chunk_size: 0
+  num_generations: null
+  train_trajectory_micro_batch_size: null
 
 ############################### PPO Config ###############################
 ppo_config:
@@ -280,6 +287,9 @@ rollout_engine: "vanilla"
 vllm_config: {}
 
 offload_to_cpu: false
+
+# Per-host rollout engines under multi-controller JAX; see HostLocalRolloutConfig.
+host_local_rollout: null
 
  ############################# Reward Fns #############################
 

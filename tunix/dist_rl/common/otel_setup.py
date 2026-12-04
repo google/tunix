@@ -39,13 +39,17 @@ import math
 import os
 import socket
 import threading
+import types
 from typing import Any, cast
 import urllib.parse
 
 _logger = logging.getLogger(__name__)
 
 DEFAULT_EXPORT_INTERVAL_MS = 10_000
+DEFAULT_JSONL_FLUSH_INTERVAL_MS = 60_000
 DEFAULT_EXPORT_TIMEOUT_S = 5.0
+_JSONL_LOG_MAX_BATCH_SIZE = 2048
+_JSONL_LOG_MAX_QUEUE_SIZE = _JSONL_LOG_MAX_BATCH_SIZE * 4
 
 # Explicit bucket boundaries of every histogram recorded with ``unit="s"``.
 SECONDS_HISTOGRAM_BOUNDARIES: tuple[float, ...] = (
@@ -132,17 +136,15 @@ def normalize_endpoint(endpoint: str) -> str:
 def _validate_timing(
     export_interval_ms: int,
     export_timeout_s: float,
-) -> tuple[int, float]:
-  """Validates positive `export_interval_ms` and finite `export_timeout_s`."""
-  if (
-      isinstance(export_interval_ms, bool)
-      or not isinstance(export_interval_ms, int)
-      or export_interval_ms <= 0
+    jsonl_flush_interval_ms: int = DEFAULT_JSONL_FLUSH_INTERVAL_MS,
+) -> tuple[int, float, int]:
+  """Validates positive ms intervals and finite `export_timeout_s`."""
+  for name, val in (
+      ("export_interval_ms", export_interval_ms),
+      ("jsonl_flush_interval_ms", jsonl_flush_interval_ms),
   ):
-    raise ValueError(
-        "export_interval_ms must be a positive integer (ms), got"
-        f" {export_interval_ms!r}."
-    )
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+      raise ValueError(f"{name} must be a positive integer (ms), got {val!r}.")
   if (
       isinstance(export_timeout_s, bool)
       or not isinstance(export_timeout_s, (int, float))
@@ -153,7 +155,7 @@ def _validate_timing(
         "export_timeout_s must be a positive finite number (s), got"
         f" {export_timeout_s!r}."
     )
-  return export_interval_ms, float(export_timeout_s)
+  return export_interval_ms, float(export_timeout_s), jsonl_flush_interval_ms
 
 
 def _build_resource_attrs(
@@ -198,47 +200,100 @@ def _commit_if_accepted(provider: Any, set_fn: Any, get_fn: Any) -> None:
     _shutdown_owner(provider)
 
 
+def _resource_identity(resource: Any) -> tuple[str, str]:
+  attrs = resource.attributes
+  return (
+      str(attrs.get("tunix.role") or attrs["service.name"]),
+      str(attrs.get("tunix.worker_id", "")),
+  )
+
+
+def _import_jsonl_exporter(export_dir: str) -> types.ModuleType | None:
+  """Imports the optional JSONL exporter module or warns and returns None."""
+  try:
+    # pylint: disable-next=g-import-not-at-top
+    from tunix.dist_rl.common import otel_jsonl_exporter
+
+    return otel_jsonl_exporter
+  except ImportError as exc:
+    _logger.warning(
+        "[otel] JSONL OTel export disabled (export_dir=%s, %s; pip install"
+        " 'google-tunix[otel]').",
+        export_dir,
+        exc,
+    )
+    return None
+
+
 def _build_logger_provider(
-    enabled: bool, resource: Any, endpoint: str, timeout_s: float
+    *,
+    enabled: bool,
+    resource: Any,
+    endpoint: str,
+    jsonl_flush_interval_ms: int,
+    timeout_s: float,
+    export_dir: str,
+    jsonl_mod: types.ModuleType | None,
 ) -> Any:
-  """Constructs an SDK ``LoggerProvider`` wired to an owner-guarded exporter."""
+  """Constructs an SDK ``LoggerProvider`` wired to owner-guarded exporters."""
   if not enabled:
     return None
   # pylint: disable=g-import-not-at-top
-  from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
   from opentelemetry.sdk._logs import LoggerProvider
   from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
   # pylint: enable=g-import-not-at-top
 
   log_owner: Any = None
+  provider = LoggerProvider(resource=resource)
+  atexit.unregister(provider.shutdown)
   try:
-    log_exporter = OTLPLogExporter(endpoint=endpoint, timeout=timeout_s)
-    log_owner = log_exporter
-    provider = LoggerProvider(resource=resource)
-    atexit.unregister(provider.shutdown)
-    provider.add_log_record_processor(
-        BatchLogRecordProcessor(cast(Any, _OwnerProcessExporter(log_exporter)))
-    )
+    if endpoint:
+      # pylint: disable-next=g-import-not-at-top
+      from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+
+      log_owner = OTLPLogExporter(endpoint=endpoint, timeout=timeout_s)
+      provider.add_log_record_processor(
+          BatchLogRecordProcessor(cast(Any, _OwnerProcessExporter(log_owner)))
+      )
+      log_owner = None
+    if export_dir:
+      assert jsonl_mod is not None
+      role, worker_id = _resource_identity(resource)
+      jsonl = jsonl_mod.ChunkedJsonlLogExporter(
+          export_dir, role=role, worker_id=worker_id
+      )
+      provider.add_log_record_processor(
+          BatchLogRecordProcessor(
+              cast(Any, _OwnerProcessExporter(jsonl)),
+              schedule_delay_millis=jsonl_flush_interval_ms,
+              max_export_batch_size=_JSONL_LOG_MAX_BATCH_SIZE,
+              max_queue_size=_JSONL_LOG_MAX_QUEUE_SIZE,
+          )
+      )
     atexit.register(provider.shutdown)
     return provider
   except Exception:
     _shutdown_owner(log_owner)
+    _shutdown_owner(provider)
     raise
 
 
 def _build_meter_provider(
+    *,
     enabled: bool,
     resource: Any,
     endpoint: str,
     interval_ms: int,
     timeout_s: float,
+    export_dir: str,
+    jsonl_flush_interval_ms: int,
+    jsonl_mod: types.ModuleType | None,
 ) -> Any:
   """Constructs an SDK ``MeterProvider`` with log-spaced s-buckets and delta gauges."""
   if not enabled:
     return None
   # pylint: disable=g-import-not-at-top
   from opentelemetry import metrics as otel_metrics
-  from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
   from opentelemetry.sdk import metrics as sdk_metrics
   from opentelemetry.sdk.metrics import MeterProvider
   from opentelemetry.sdk.metrics import view as sdk_view
@@ -246,20 +301,46 @@ def _build_meter_provider(
   from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
   # pylint: enable=g-import-not-at-top
 
-  metric_owner: Any = None
+  # Synchronous gauges (`_Gauge`) export with delta temporality so each step's
+  # scalar is emitted only in the interval in which it was recorded.
+  # pylint: disable=protected-access
+  preferred_temporality = {sdk_metrics._Gauge: AggregationTemporality.DELTA}
+  # pylint: enable=protected-access
+  otlp_exporter: Any = None
+  readers: list[Any] = []
   try:
-    # Synchronous gauges (`_Gauge`) export with delta temporality so each step's
-    # scalar is emitted only in the interval in which it was recorded.
-    # pylint: disable=protected-access
-    metric_exporter = OTLPMetricExporter(
-        endpoint=endpoint,
-        timeout=timeout_s,
-        preferred_temporality={
-            sdk_metrics._Gauge: AggregationTemporality.DELTA
-        },
-    )
-    # pylint: enable=protected-access
-    metric_owner = metric_exporter
+    if endpoint:
+      # pylint: disable-next=g-import-not-at-top
+      from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
+
+      otlp_exporter = OTLPMetricExporter(
+          endpoint=endpoint,
+          timeout=timeout_s,
+          preferred_temporality=preferred_temporality,
+      )
+      readers.append(
+          PeriodicExportingMetricReader(
+              cast(Any, _OwnerProcessExporter(otlp_exporter)),
+              export_interval_millis=interval_ms,
+          )
+      )
+      otlp_exporter = None
+    if export_dir:
+      assert jsonl_mod is not None
+      role, worker_id = _resource_identity(resource)
+      jsonl = jsonl_mod.ChunkedJsonlMetricExporter(
+          export_dir,
+          role=role,
+          worker_id=worker_id,
+          preferred_temporality=preferred_temporality,
+          flush_interval_s=jsonl_flush_interval_ms / 1000.0,
+      )
+      readers.append(
+          PeriodicExportingMetricReader(
+              cast(Any, _OwnerProcessExporter(jsonl)),
+              export_interval_millis=interval_ms,
+          )
+      )
     views = [
         sdk_view.View(
             instrument_type=otel_metrics.Histogram,
@@ -269,26 +350,23 @@ def _build_meter_provider(
             ),
         )
     ]
-    reader = PeriodicExportingMetricReader(
-        cast(Any, _OwnerProcessExporter(metric_exporter)),
-        export_interval_millis=interval_ms,
-    )
-    metric_owner = reader
-    return MeterProvider(
-        resource=resource, metric_readers=[reader], views=views
-    )
+    return MeterProvider(resource=resource, metric_readers=readers, views=views)
   except Exception:
-    _shutdown_owner(metric_owner)
+    _shutdown_owner(otlp_exporter)
+    for reader in readers:
+      _shutdown_owner(reader)
     raise
 
 
 def setup_metrics(
     *,
     service_name: str,
-    endpoint: str,
+    endpoint: str = "",
     export_interval_ms: int = DEFAULT_EXPORT_INTERVAL_MS,
     export_timeout_s: float = DEFAULT_EXPORT_TIMEOUT_S,
     resource_attributes: Mapping[str, str] | None = None,
+    export_dir: str | None = None,
+    jsonl_flush_interval_ms: int = DEFAULT_JSONL_FLUSH_INTERVAL_MS,
 ) -> bool:
   """Installs global OpenTelemetry MeterProvider and LoggerProvider when enabled.
 
@@ -296,12 +374,15 @@ def setup_metrics(
     service_name: ``service.name`` resource attribute identifying the process
       role (for example ``tunix-orchestrator`` or ``tunix-rollout``).
     endpoint: OTLP collector endpoint (for example ``http://localhost:4317``);
-      an empty string leaves export disabled.
-    export_interval_ms: Metric export interval in milliseconds.
+      may be empty when ``export_dir`` is set for standalone JSONL export.
+    export_interval_ms: Metric sampling and OTLP export interval in ms.
     export_timeout_s: OTLP gRPC export timeout in seconds.
     resource_attributes: Optional process-level resource attributes (such as
       ``tunix.worker_id``, ``tunix.role``, ``tunix.run_id``); empty values are
       omitted.
+    export_dir: Optional directory or object-storage URI for chunked immutable
+      JSONL export.
+    jsonl_flush_interval_ms: Chunk flush cadence in ms for JSONL exporters.
 
   Returns:
     True when export is active in this process; False when disabled, when the
@@ -311,32 +392,57 @@ def setup_metrics(
     ValueError: If the endpoint, interval, or timeout is malformed.
   """
   global _installed_pid
-  if not endpoint.strip():
+  cleaned_endpoint = endpoint.strip()
+  cleaned_export_dir = (export_dir or "").strip()
+  if not cleaned_endpoint and not cleaned_export_dir:
     return False
-  normalized_endpoint = normalize_endpoint(endpoint)
-  interval_ms, timeout_s = _validate_timing(
-      export_interval_ms, export_timeout_s
+  normalized_endpoint = (
+      normalize_endpoint(cleaned_endpoint) if cleaned_endpoint else ""
+  )
+  interval_ms, timeout_s, jsonl_flush_ms = _validate_timing(
+      export_interval_ms, export_timeout_s, jsonl_flush_interval_ms
   )
   try:
     # pylint: disable=g-import-not-at-top
     from opentelemetry import _logs as otel_logs
     from opentelemetry import metrics as otel_metrics
-    from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
-    from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
     from opentelemetry.sdk._logs import LoggerProvider
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.resources import Resource
     from tunix.dist_rl.common import lineage_otel
     # pylint: enable=g-import-not-at-top
-    del OTLPLogExporter, OTLPMetricExporter
   except ImportError as exc:
     _logger.warning(
-        "[otel] OTLP endpoint %s is set but OpenTelemetry >= 1.39.0 is not"
-        " installed (%s; pip install 'google-tunix[otel]'); export stays"
-        " disabled.",
+        "[otel] OTel export requested (endpoint=%s, export_dir=%s) but"
+        " required packages are not installed (%s; pip install"
+        " 'google-tunix[otel]'); export stays disabled.",
         normalized_endpoint,
+        cleaned_export_dir,
         exc,
     )
+    return False
+  if normalized_endpoint:
+    try:
+      # pylint: disable=g-import-not-at-top
+      from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+      from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
+      # pylint: enable=g-import-not-at-top
+
+      del OTLPLogExporter, OTLPMetricExporter
+    except ImportError as exc:
+      _logger.warning(
+          "[otel] OTLP gRPC export disabled (endpoint=%s, %s; pip install"
+          " 'google-tunix[otel]').",
+          normalized_endpoint,
+          exc,
+      )
+      normalized_endpoint = ""
+  jsonl_mod = (
+      _import_jsonl_exporter(cleaned_export_dir) if cleaned_export_dir else None
+  )
+  if jsonl_mod is None:
+    cleaned_export_dir = ""
+  if not normalized_endpoint and not cleaned_export_dir:
     return False
 
   current_pid = os.getpid()
@@ -359,11 +465,24 @@ def setup_metrics(
     attrs = _build_resource_attrs(service_name, resource_attributes)
     resource = Resource.create(attrs)
     logger_provider = _build_logger_provider(
-        need_log, resource, normalized_endpoint, timeout_s
+        enabled=need_log,
+        resource=resource,
+        endpoint=normalized_endpoint,
+        jsonl_flush_interval_ms=jsonl_flush_ms,
+        timeout_s=timeout_s,
+        export_dir=cleaned_export_dir,
+        jsonl_mod=jsonl_mod,
     )
     try:
       meter_provider = _build_meter_provider(
-          need_meter, resource, normalized_endpoint, interval_ms, timeout_s
+          enabled=need_meter,
+          resource=resource,
+          endpoint=normalized_endpoint,
+          interval_ms=interval_ms,
+          timeout_s=timeout_s,
+          export_dir=cleaned_export_dir,
+          jsonl_flush_interval_ms=jsonl_flush_ms,
+          jsonl_mod=jsonl_mod,
       )
     except Exception:
       _shutdown_owner(logger_provider)
@@ -391,10 +510,12 @@ def setup_metrics(
     _installed_pid = current_pid
     _logger.info(
         "[otel] OpenTelemetry export enabled (metrics=%s, event_logs=%s):"
-        " endpoint=%s service.name=%s interval=%dms attributes=%s",
+        " endpoint=%s export_dir=%s service.name=%s interval=%dms"
+        " attributes=%s",
         metrics_active,
         logs_active,
         normalized_endpoint,
+        cleaned_export_dir,
         service_name,
         interval_ms,
         attrs,

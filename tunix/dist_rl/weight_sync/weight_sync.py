@@ -223,7 +223,7 @@ class WorkUnitMetadata:
       can map device coordinates without guessing axes from equal dimension
       sizes.
     transport_mode: Transport this unit is bound on, e.g. "ffi", "tcp", or
-      "gcs". None means unreported, not a default. Source and destination need
+      "fs". None means unreported, not a default. Source and destination need
       not match.
     use_ffi: `transport_mode == "ffi"` as a bool, for consumers that would
       otherwise compare strings. None when unreported.
