@@ -268,6 +268,7 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         "sampler_rs/rejected_fraction": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
         "sampler_trainer/logp_diff_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
         "sampler_trainer/logp_diff_max": np.max,
+        "sampler_trainer/exact_frac": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
         "sampler_trainer/mult_prob_error_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
         "sampler_trainer/mult_prob_error_max": np.max,
         "sampler_trainer/prob_diff_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
@@ -275,6 +276,9 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         "sampler_trainer/probs_pearson_corr": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
         "sampler_trainer/seq_error_masked_frac": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
         "sampler_trainer/seq_error_masked_count": np.sum,
+        "train_vs_old/logp_diff_max": np.max,
+        "train_vs_old/logp_diff_mean": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
+        "train_vs_old/exact_frac": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
         **common.SCORE_CENTERING_METRICS,
     })
     self.rl_engine.actor_trainer.with_tqdm_metrics_to_display([  # pyrefly: ignore[bad-argument-type]
@@ -716,6 +720,7 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
             eos_id=eos_value,
             micro_batch_size=compute_logps_micro_batch_size,
             token_mask=token_mask,
+            release_rollout=False,
         )
       # When sampler-IS / RS correction is enabled, use the trainer's recomputed
       # logp as ``old_per_token_logps`` so the PPO ratio is
@@ -738,6 +743,7 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
           eos_id=eos_value,
           micro_batch_size=compute_logps_micro_batch_size,
           token_mask=token_mask,
+          release_rollout=False,
       )
       old_per_token_logps = trainer_per_token_logps
 

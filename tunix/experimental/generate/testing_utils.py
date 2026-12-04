@@ -205,6 +205,8 @@ def make_engine(
     eos_token_ids: frozenset[int] = frozenset(),
     max_num_seqs: int = 4,
     dp_mesh: jax.sharding.Mesh | None = None,
+    token_bucket: int | None = None,
+    zero_tim: bool = False,
 ) -> engine_lib.LLMEngine:
   """Returns an engine running `transformer`, a `PagedSumTransformer` if None.
 
@@ -223,6 +225,8 @@ def make_engine(
     max_num_seqs: The sequence budget of each DP rank.
     dp_mesh: A mesh to split the KV caches into DP ranks over, one per device
       along its axes. None runs one rank on a single device.
+    token_bucket: The scheduler's token row bucket (Zero-TIM), or None.
+    zero_tim: The model runner's Zero-TIM mode.
   """
   device_mesh = dp_mesh if dp_mesh is not None else mesh()
   rollout_config = common_configs.RolloutConfig(
@@ -236,9 +240,23 @@ def make_engine(
       rollout_vanilla_v2_max_num_batched_tokens=max_num_batched_tokens,
       rollout_vanilla_v2_chunked_prefill_length=chunked_prefill_length,
       rollout_vanilla_v2_num_scheduler_steps=num_scheduler_steps,
+      rollout_vanilla_v2_zero_tim=zero_tim,
   )
-  with mock.patch.object(
-      utils, 'resolve_max_device_size_gib', return_value=max_device_size_gib
+  orig_to_scheduler_config = utils.to_scheduler_config
+
+  def _to_scheduler_config(rc, geometries):
+    cfg = orig_to_scheduler_config(rc, geometries)
+    if token_bucket is not None:
+      cfg = dataclasses.replace(cfg, token_bucket=token_bucket)
+    return cfg
+
+  with (
+      mock.patch.object(
+          utils, 'resolve_max_device_size_gib', return_value=max_device_size_gib
+      ),
+      mock.patch.object(
+          utils, 'to_scheduler_config', side_effect=_to_scheduler_config
+      ),
   ):
     return engine_lib.LLMEngine(
         transformer if transformer is not None else PagedSumTransformer(),

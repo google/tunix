@@ -159,6 +159,29 @@ class SchedulerConfigTest(parameterized.TestCase):
           max_chunked_prefill_length=32,
       )
 
+  def test_token_bucket_must_divide_max_num_batched_tokens(self):
+    config = configs.SchedulerConfig(
+        max_num_batched_tokens=512,
+        max_num_seqs=8,
+        max_chunked_prefill_length=16,
+        token_bucket=256,
+    )
+    self.assertEqual(config.token_bucket, 256)
+    with self.assertRaisesRegex(ValueError, "multiple of token_bucket"):
+      configs.SchedulerConfig(
+          max_num_batched_tokens=300,
+          max_num_seqs=8,
+          max_chunked_prefill_length=16,
+          token_bucket=256,
+      )
+    with self.assertRaisesRegex(ValueError, "token_bucket must be positive"):
+      configs.SchedulerConfig(
+          max_num_batched_tokens=512,
+          max_num_seqs=8,
+          max_chunked_prefill_length=16,
+          token_bucket=0,
+      )
+
 
 class ModelRunnerConfigTest(absltest.TestCase):
 
@@ -168,6 +191,16 @@ class ModelRunnerConfigTest(absltest.TestCase):
           max_top_k=max_top_k, mesh=_create_mesh()
       )
       self.assertEqual(config.max_top_k, max_top_k)
+
+  def test_zero_tim_requires_a_single_scheduler_step(self):
+    with self.assertRaisesRegex(ValueError, "zero_tim"):
+      configs.ModelRunnerConfig(
+          max_top_k=1, mesh=_create_mesh(), num_scheduler_steps=2, zero_tim=True
+      )
+    config = configs.ModelRunnerConfig(
+        max_top_k=1, mesh=_create_mesh(), zero_tim=True
+    )
+    self.assertTrue(config.zero_tim)
 
   def test_non_positive_num_scheduler_steps_raises(self):
     with self.assertRaisesRegex(ValueError, "num_scheduler_steps"):

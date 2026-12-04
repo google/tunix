@@ -585,6 +585,16 @@ def grpo_loss_fn(
   safe_per_token_logps = jnp.where(active_mask, per_token_logps, 0.0)
   safe_old_per_token_logps = jnp.where(active_mask, old_per_token_logps, 0.0)
   seq_importance_ratio = safe_per_token_logps - safe_old_per_token_logps
+  # Training-forward vs `old_per_token_logps` agreement, per token, before any
+  # clipping or pooling: zero bitwise under Zero-TIM when `old` is the
+  # trainer's re-score of the same anchor weights (and trivially zero when the
+  # on-policy `stop_gradient(per_token_logps)` baseline is used).
+  train_vs_old_abs = jnp.abs(seq_importance_ratio)
+  train_vs_old_max = jnp.max(jnp.where(active_mask, train_vs_old_abs, 0.0))
+  train_vs_old_mean = masked_mean(train_vs_old_abs, active_mask)
+  train_vs_old_exact_frac = masked_mean(
+      (train_vs_old_abs == 0.0).astype(jnp.float32), active_mask
+  )
   # Record KL divergence before clipping.
   token_denom = jnp.sum(completion_mask)
   unreduced_ppo_kl = jnp.sum(-seq_importance_ratio)
@@ -752,6 +762,9 @@ def grpo_loss_fn(
       "log_ratio/abs_mean": log_ratio_abs_mean,
       "pg_loss/unclipped_mean": pg_loss_1_mean,
       "pg_loss/clipped_mean": pg_loss_2_mean,
+      "train_vs_old/logp_diff_max": train_vs_old_max,
+      "train_vs_old/logp_diff_mean": train_vs_old_mean,
+      "train_vs_old/exact_frac": train_vs_old_exact_frac,
   }
   if sampler_is_weights is not None:
     aux["sampler_is/weight_mean"] = sft_utils.WeightedMetric(

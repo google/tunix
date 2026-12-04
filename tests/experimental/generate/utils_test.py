@@ -665,5 +665,33 @@ class DPRanksTest(parameterized.TestCase):
           split_rank["layer_0"].sharding, orig_rank["layer_0"].sharding
       )
       np.testing.assert_array_equal(split_rank["layer_0"], r + 1)
+
+  def test_zero_tim_config_conversion(self):
+    geometries = {
+        "layer_0": datatypes.CacheGeometry(num_kv_heads=2, head_dim=64)
+    }
+    rc = common_configs.RolloutConfig(
+        rollout_vanilla_v2_max_num_batched_tokens=512,
+        rollout_vanilla_v2_chunked_prefill_length=256,
+        rollout_vanilla_v2_num_scheduler_steps=1,
+        rollout_vanilla_v2_zero_tim=True,
+    )
+    sched_cfg = utils.to_scheduler_config(rc, geometries)
+    self.assertEqual(sched_cfg.token_bucket, 256)
+    mr_cfg = utils.to_model_runner_config(rc, _create_mesh((1,), ("tp",)))
+    self.assertTrue(mr_cfg.zero_tim)
+
+    bad_rc = common_configs.RolloutConfig(
+        rollout_vanilla_v2_max_num_batched_tokens=512,
+        rollout_vanilla_v2_chunked_prefill_length=256,
+        rollout_vanilla_v2_num_scheduler_steps=2,
+        rollout_vanilla_v2_zero_tim=True,
+    )
+    with self.assertRaisesRegex(
+        ValueError, "rollout_vanilla_v2_num_scheduler_steps == 1"
+    ):
+      utils.to_scheduler_config(bad_rc, geometries)
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -27,6 +27,7 @@ interleaved `k0, v0, k1, v1, ...`.
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import Any
 
@@ -73,7 +74,7 @@ def paged_attention(
     metadata: PagedAttnMetadata,
     *,
     cache_name: str,
-    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None,
     decode_only: bool = False,
     max_q_len: int | None = None,
     backend: str | None = None,
@@ -87,6 +88,8 @@ def paged_attention(
     q_scale: float | None = None,
     k_scale: float | None = None,
     v_scale: float | None = None,
+    canonical: bool = False,
+    kv_compute_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
   """Paged attention over one named cache; returns `(output, kv_cache)`.
 
@@ -97,11 +100,12 @@ def paged_attention(
     kv_cache: the 5D cache described in the module docstring.
     metadata: the batch's ragged layout and page tables.
     cache_name: the key of `kv_cache` in `metadata.page_indices`.
-    mesh: the mesh to run the kernel over. KV heads are sharded across `'tp'`.
-      With several DP groups (`metadata.distribution` has more than one row),
-      the cache pages, queries, keys, values, and metadata are sharded across
-      the DP axes (`'dp'` and `'fsdp'`), and each device runs its group's slice
-      of rows and tokens against its own pages.
+    mesh: the mesh to run the kernel over, or None for an unsharded single-group
+      call. KV heads are sharded across `'tp'`. With several DP groups
+      (`metadata.distribution` has more than one row), the cache pages, queries,
+      keys, values, and metadata are sharded across the automatic DP axes
+      (`'dp'` and `'fsdp'`), and each device runs its group's slice of rows and
+      tokens against its own pages.
     decode_only: static promise of one query token per sequence. Combined with
       `metadata.decode_only`; on GPU it enables vLLM's split-KV decode launch.
     max_q_len: static per-sequence query bound for the JAX path; tokens past it
@@ -120,6 +124,14 @@ def paged_attention(
     q_scale: query dequantization scale. Not supported on GPU.
     k_scale: key dequantization scale. Not supported on GPU.
     v_scale: value dequantization scale. Not supported on GPU.
+    canonical: Zero-TIM canonical mode: on TPU, runs the vendored Tokamax
+      Batched RPA kernel with `is_zero_tim=True` and `kv_compute_size`
+      (defaulting to `128`), so decode, prefill, and Tokamax Splash Attention
+      (with matching `block_kv_compute`, `use_base2_exp=False`,
+      `fuse_reciprocal=True`) produce bit-exact outputs independent of KV tile
+      size while keeping the fast decode pass.
+    kv_compute_size: Online-softmax KV reduction chunk size for `canonical=True`
+      on TPU (must be a positive multiple of 128; defaults to 128).
   """
   decode_only = bool(decode_only or metadata.decode_only)
 
@@ -146,18 +158,44 @@ def paged_attention(
         q_scale=q_scale,
         k_scale=k_scale,
         v_scale=v_scale,
+        canonical=canonical,
+        kv_compute_size=kv_compute_size,
     )
 
   num_groups = metadata.distribution.shape[0]
-  dp_axes = tuple(axis for axis in mesh.axis_names if axis in ('dp', 'fsdp'))
-  mesh_groups = math.prod(mesh.shape[axis] for axis in dp_axes)
-  if num_groups != mesh_groups:
-    raise ValueError(
-        f'Got {num_groups} DP groups, but the mesh axes {dp_axes} hold'
-        f' {mesh_groups}.'
+  if mesh is None:
+    if num_groups != 1:
+      raise ValueError(
+          f'Got {num_groups} DP groups, which need a mesh to run over.'
+      )
+    return _call_paged_attention(
+        queries,
+        keys,
+        values,
+        kv_cache,
+        jnp.asarray(metadata.kv_lens, dtype=jnp.int32),
+        jnp.asarray(metadata.page_indices[cache_name], dtype=jnp.int32),
+        jnp.asarray(metadata.query_lens, dtype=jnp.int32),
+        jnp.asarray(metadata.distribution, dtype=jnp.int32),
     )
 
-  tp_spec = 'tp' if 'tp' in mesh.shape else None
+  manual = set(mesh.manual_axes)
+  if num_groups == 1:
+    dp_axes = ()
+  else:
+    dp_axes = tuple(
+        axis
+        for axis in mesh.axis_names
+        if axis in ('dp', 'fsdp') and axis not in manual
+    )
+    mesh_groups = math.prod(mesh.shape[axis] for axis in dp_axes)
+    if num_groups != mesh_groups:
+      raise ValueError(
+          f'Got {num_groups} DP groups, but the mesh axes {dp_axes} hold'
+          f' {mesh_groups}.'
+      )
+
+  tp_spec = 'tp' if 'tp' in mesh.shape and 'tp' not in manual else None
   if tp_spec is not None:
     tp_size = mesh.shape[tp_spec]
     if keys.shape[1] < tp_size:
@@ -238,6 +276,8 @@ def _paged_attention(
     q_scale: float | None,
     k_scale: float | None,
     v_scale: float | None,
+    canonical: bool = False,
+    kv_compute_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
   """Dispatches paged attention to the backend's kernel.
 
@@ -267,6 +307,8 @@ def _paged_attention(
     q_scale: query dequantization scale. Not supported on GPU.
     k_scale: key dequantization scale. Not supported on GPU.
     v_scale: value dequantization scale. Not supported on GPU.
+    canonical: see `paged_attention`.
+    kv_compute_size: see `paged_attention`.
   """
   backend = backend or jax.default_backend()
   page_indices = jnp.maximum(page_indices, 0)
@@ -288,28 +330,52 @@ def _paged_attention(
   # TPU and the GPU path only loads triton and jax_triton on GPU.
   # pylint: disable=g-import-not-at-top
   if backend == "tpu":
-    from tokamax import ops as tokamax_ops
+    if canonical:
+      from tunix.experimental.zero_tim_hijax.tokamax.batched_rpa import wrapper as batched_rpa_wrapper
 
-    return tokamax_ops.ragged_paged_attention(
-        *args,
-        **common,
-        skip_kv_update=not update_kv_cache,
-        implementation="mosaic_tpu",
-    )
-  if backend == "gpu":
+      kernel_fn = functools.partial(
+          batched_rpa_wrapper.ragged_paged_attention,
+          **common,
+          update_kv_cache=update_kv_cache,
+          kv_compute_size=128 if kv_compute_size is None else kv_compute_size,
+          is_zero_tim=True,
+      )
+    else:
+      try:
+        from tokamax import ops as tokamax_ops
+
+        kernel_fn = functools.partial(
+            tokamax_ops.ragged_paged_attention,
+            **common,
+            skip_kv_update=not update_kv_cache,
+            implementation="mosaic_tpu",
+        )
+      except ImportError:
+        from tunix.experimental.zero_tim_hijax.tokamax.batched_rpa import wrapper as batched_rpa_wrapper
+
+        kernel_fn = functools.partial(
+            batched_rpa_wrapper.ragged_paged_attention,
+            **common,
+            update_kv_cache=update_kv_cache,
+            is_zero_tim=False,
+        )
+  elif backend == "gpu":
     from tunix.models import paged_attention_vllm_gpu
 
-    return paged_attention_vllm_gpu.paged_attention(
-        *args,
+    kernel_fn = functools.partial(
+        paged_attention_vllm_gpu.paged_attention,
         **common,
         update_kv_cache=update_kv_cache,
         decode_only=decode_only,
     )
-  from tunix.models import paged_attention_jax
+  else:
+    from tunix.models import paged_attention_jax
 
-  return paged_attention_jax.paged_attention(
-      *args,
-      **common,
-      update_kv_cache=update_kv_cache,
-      max_q_len=max_q_len,
-  )
+    kernel_fn = functools.partial(
+        paged_attention_jax.paged_attention,
+        **common,
+        update_kv_cache=update_kv_cache,
+        max_q_len=max_q_len,
+    )
+
+  return kernel_fn(*args)

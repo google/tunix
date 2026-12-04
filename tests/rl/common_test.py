@@ -2224,5 +2224,98 @@ class ScoreCenteringTest(parameterized.TestCase):
     self.assertAlmostEqual(float(combined), 0.8, places=5)
 
 
+class ZeroTimScoringHookTest(parameterized.TestCase):
+  """Models with `token_logprobs` score their own logits (Zero-TIM)."""
+
+  @parameterized.named_parameters(
+      ("temperature_0p7", 0.7, 0.7),
+      ("greedy_scores_at_one", 0.0, 1.0),
+      ("chunked_0p7", 0.7, 0.7, 2),
+  )
+  def test_model_token_logprobs_hook(
+      self, temperature, expected_temperature, chunk_size=0
+  ):
+    vocab = 16
+    captured = {}
+
+    class ScoringModel(nnx.Module):
+
+      def __call__(
+          self,
+          x,
+          positions=None,
+          attention_mask=None,
+          cache=None,
+          skip_lm_head=False,
+          **kwargs,
+      ):
+        del positions, attention_mask, cache, kwargs
+        rows = jnp.arange(x.shape[0] * x.shape[1], dtype=jnp.float32)
+        hidden = rows.reshape(x.shape[0], x.shape[1], 1)
+        if skip_lm_head:
+          return hidden, None
+        return self.compute_final_logits(hidden), None
+
+      def compute_final_logits(self, hidden):
+        return hidden * jnp.arange(vocab, dtype=jnp.float32)
+
+      def token_logprobs(self, logits, tokens, temperature):
+        captured["logits_dtype"] = logits.dtype
+        captured["temperature"] = temperature
+        captured["tokens_shape"] = tokens.shape
+        # A sentinel: the selected logit over the temperature.
+        return (
+            jnp.take_along_axis(
+                logits.astype(jnp.float32), tokens[..., None], axis=-1
+            )[..., 0]
+            / temperature
+        )
+
+    model = ScoringModel()
+    graphdef, state = nnx.split(model)
+    prompt = jnp.array([[0, 3, 4]], dtype=jnp.int32)
+    completion = jnp.array([[5, 6, 7, 8]], dtype=jnp.int32)
+
+    logps = common.compute_per_token_logps(
+        graphdef,
+        state,
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        pad_id=0,
+        eos_id=1,
+        temperature=temperature,
+        chunk_size=chunk_size,
+    )
+
+    self.assertEqual(logps.shape, (1, 4))
+    self.assertEqual(captured["logits_dtype"], jnp.float32)
+    self.assertIsInstance(captured["temperature"], jax.Array)
+    self.assertEqual(captured["temperature"].dtype, jnp.float32)
+    self.assertEqual(captured["temperature"].shape, captured["tokens_shape"])
+    rows = np.arange(2, 6, dtype=jnp.float32)
+    expected = rows * np.array([5, 6, 7, 8], np.float32) / expected_temperature
+    np.testing.assert_allclose(np.asarray(logps)[0], expected, rtol=1e-6)
+
+  def test_traced_temperature_is_not_a_constant_in_the_division(self):
+    """`x / traced_temperature` lowers to a divide, not a reciprocal multiply."""
+
+    def f(x):
+      return x / common._traced_temperature(0.7, (3,))[:, None]  # pylint: disable=protected-access
+
+    hlo = jax.jit(f).lower(jnp.ones((3, 5), jnp.float32)).compile().as_text()
+    self.assertIn("divide", hlo)
+
+  def test_sampler_trainer_exact_frac_metric(self):
+    rollout = jnp.array([[-1.0, -2.0, -3.0]], dtype=jnp.float32)
+    trainer = jnp.array([[-1.0, -2.5, -3.0]], dtype=jnp.float32)
+    mask = jnp.array([[1, 1, 1]], dtype=jnp.int32)
+    metrics, _, _ = common.sampler_trainer_agreement(rollout, trainer, mask)
+    self.assertAlmostEqual(
+        float(common._metric_scalar(metrics["sampler_trainer/exact_frac"][0])),  # pylint: disable=protected-access
+        2.0 / 3.0,
+        places=5,
+    )
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -66,12 +66,18 @@ class SchedulerConfig:
       in tokens.
     num_scheduler_steps: The number of model forward passes to execute per
       engine step.
+    token_bucket: If set, each DP rank's token buffer is padded to a multiple
+      of this many tokens instead of the next power of 2 (Zero-TIM: the
+      batch-invariant kernels need the same row bucket for every program, see
+      `rpa_canonical.CANONICAL_MIN_TOKEN_BUCKET`). Must divide
+      `max_num_batched_tokens`.
   """
 
   max_num_batched_tokens: int
   max_num_seqs: int
   max_chunked_prefill_length: int
   num_scheduler_steps: int = 1
+  token_bucket: int | None = None
 
   def __post_init__(self):
     is_positive = {
@@ -91,6 +97,17 @@ class SchedulerConfig:
           f"and {self.max_num_batched_tokens}."
       )
 
+    if self.token_bucket is not None:
+      if self.token_bucket <= 0:
+        raise ValueError(
+            f"token_bucket must be positive, got {self.token_bucket}."
+        )
+      if self.max_num_batched_tokens % self.token_bucket:
+        raise ValueError(
+            "max_num_batched_tokens must be a multiple of token_bucket. Got"
+            f" {self.max_num_batched_tokens} and {self.token_bucket}."
+        )
+
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class ModelRunnerConfig:
@@ -106,6 +123,12 @@ class ModelRunnerConfig:
       engine step.
     seed: The engine's single sampling seed. Each step's key is derived from it,
       and every row samples independently under that key.
+    zero_tim: Zero-TIM mode: the sampled tokens' logprobs come from the
+      transformer's own `token_logprobs(logits, tokens, temperature)` (the
+      canonical log-softmax the learner re-scores with) instead of
+      `jax.nn.log_softmax`. Requires `num_scheduler_steps == 1`: the decode
+      loop rewrites every row as a decode row, which the batch-invariant
+      kernels must not see.
   """
 
   max_top_k: int
@@ -114,10 +137,16 @@ class ModelRunnerConfig:
   return_logits: bool = False
   num_scheduler_steps: int = 1
   seed: int = 0
+  zero_tim: bool = False
 
   def __post_init__(self):
     if self.num_scheduler_steps < 1:
       raise ValueError(
           "num_scheduler_steps must be positive, got"
+          f" {self.num_scheduler_steps}."
+      )
+    if self.zero_tim and self.num_scheduler_steps != 1:
+      raise ValueError(
+          "zero_tim requires num_scheduler_steps == 1, got"
           f" {self.num_scheduler_steps}."
       )

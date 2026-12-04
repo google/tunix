@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import padded_matmul
+from tunix.experimental.zero_tim_kernel import pallas_matmul
 from tunix.experimental.zero_tim_kernel import test_utils
 
 
@@ -83,15 +84,68 @@ class ExtentsTest(parameterized.TestCase):
         padded_matmul.wide_n_tiles(128, 2560, 1216, (128, 128, 256))
     )
 
+  @parameterized.named_parameters(
+      ("o_proj_decode_m8", 8, 1024, 4096, (8, 1024, 256, 4, None)),
+      ("o_proj_decode_m128", 128, 1024, 4096, (128, 1024, 256, 4, None)),
+      ("o_proj_m256", 256, 1024, 4096, (256, 1024, 256, 4, None)),
+      ("o_proj_cm_block_m512", 512, 1024, 4096, (512, 1024, 256, 4, None)),
+      ("o_proj_train_m4096", 4096, 1024, 4096, (512, 1024, 256, 4, None)),
+      ("down_proj_decode_m8", 8, 3072, 4096, (8, 1024, 256, 4, None)),
+      ("down_proj_cm_block_m512", 512, 3072, 4096, (512, 1024, 256, 4, None)),
+      ("down_proj_train_m4096", 4096, 3072, 4096, (512, 1024, 256, 4, None)),
+      # K = 768 = 3 * 256: only k_steps = 1 divides kp / bk.
+      ("k768_ks1", 1024, 768, 4096, (512, 1024, 256, 1, None)),
+      # Single N tile at m = 512 keeps bm = 256 so both TensorCores have work.
+      ("megacore_m512_n1024", 512, 1024, 1024, (256, 1024, 256, 4, None)),
+  )
+  def test_matmul_tiles_qwen8b(self, m, k, n, want):
+    self.assertEqual(
+        padded_matmul.matmul_tiles(
+            m, k, n, contract=_contract("qwen8b"), interpret=True
+        ),
+        want,
+    )
+
+  @parameterized.parameters("TPU v5 lite", "TPU v6 lite", "TPU v4", "cpu")
+  def test_unvalidated_devices_keep_default_matmul_tiles(self, device_kind):
+    contract = _contract("qwen8b")
+    device = mock.Mock(device_kind=device_kind)
+    with mock.patch.object(jax, "devices", return_value=[device]):
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              4096, 3072, 4096, contract=contract, interpret=False
+          ),
+          (256, 1024, 256, 1, None),
+      )
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              8, 3072, 4096, contract=contract, interpret=False
+          ),
+          (8, 1024, 256, 1, None),
+      )
+    v5p = mock.Mock(device_kind="TPU v5p")
+    with mock.patch.object(jax, "devices", return_value=[v5p]):
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              4096, 3072, 4096, contract=contract, interpret=False
+          ),
+          (512, 1024, 256, 4, None),
+      )
+
 
 class PaddedMatmulTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 7, 8, 100, 127)
   def test_decode_rows_equal_the_128_row_program(self, m):
     contract = _contract("qwen8b")
+    # Exact operands: in interpret mode the CPU dot's internal order may
+    # depend on `M` (random operands flaked at ~1/4096 elements by one ULP);
+    # the TPU kernel is `M`-invariant by construction and the model-level
+    # TPU tests check decode == prefill on real hardware. This test keeps
+    # the row-padding and slicing of the decode program under check.
     rng = np.random.default_rng(m)
-    x = test_utils.random_bf16(rng, (128, 512))
-    y = test_utils.random_bf16(rng, (512, 1024), scale=0.05)
+    x = test_utils.exact_bf16(rng, (128, 512))
+    y = test_utils.exact_bf16(rng, (512, 1024))
     full = padded_matmul.matmul(x, y, contract=contract, interpret=True)
     part = padded_matmul.matmul(x[:m], y, contract=contract, interpret=True)
     test_utils.assert_bitwise_equal(part, full[:m])
@@ -167,6 +221,116 @@ class PaddedMatmulTest(parameterized.TestCase):
         )
     )(x, y)
     self.assertEqual(str(jaxpr).count(" pad["), 0 if m == expected_bm else 1)
+
+  @parameterized.parameters(
+      # 6 full 256-column blocks + a 96-column tail (matching 37984 % 256 = 96).
+      (8, "qwen8b", 1632, 256, 7),
+      (300, "qwen8b", 1632, 256, 7),
+      # Qwen3-4B TP=4 MLP width: 2432 -> wide_n_tiles (2560, bn=1280), 2 blocks.
+      (16, "qwen4b_tp4", 2432, 1280, 2),
+  )
+  def test_unaligned_n_runs_ragged_without_weight_pad(
+      self, m, contract_name, n, expected_bn, expected_grid_n
+  ):
+    """`N % block_n != 0`: partial last block at grid[1] > 1, no `y` pad."""
+    contract = _contract(contract_name)
+    rng = np.random.default_rng(7 + m + n)
+    k = 512
+    x = test_utils.exact_bf16(rng, (m, k))
+    y = test_utils.exact_bf16(rng, (k, n))
+    jaxpr = str(
+        jax.make_jaxpr(
+            lambda a, b: padded_matmul.matmul(
+                a, b, contract=contract, interpret=True
+            )
+        )(x, y)
+    )
+    mp, _ = pallas_matmul.adaptive_row_bucket(m, contract.block_m)
+    _, n_pad = padded_matmul.padded_matmul_extents(k, n, contract=contract)
+    # Only the row pad of `x` (if any); `y` is consumed as is.
+    self.assertEqual(jaxpr.count(" pad["), 0 if mp == m else 1)
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      out = padded_matmul.matmul(x, y, contract=contract, interpret=True)
+    self.assertLen(spy.call_args_list, 1)
+    call = spy.call_args_list[0]
+    self.assertIn(f"_bn{expected_bn}_", call.kwargs["name"])
+    grid = tuple(call.kwargs["grid_spec"].grid)
+    self.assertEqual(grid[1], expected_grid_n)
+    self.assertGreater(grid[1], 1)
+    self.assertEqual(out.shape, (m, n))
+    test_utils.assert_bitwise_equal(
+        out, test_utils.exact_matmul_reference(x, y)
+    )
+    # Bitwise the zero-padded-N program it replaces.
+    padded = padded_matmul.matmul(
+        x,
+        jnp.pad(y, ((0, 0), (0, n_pad - n))),
+        contract=contract,
+        interpret=True,
+    )
+    test_utils.assert_bitwise_equal(out, padded[:, :n])
+
+  @parameterized.parameters(
+      ("qwen8b", 8, 512, 1632),
+      ("qwen8b", 300, 512, 1024),
+      ("qwen4b", 16, 200, 200),  # K zero-padded on the transposed operand.
+  )
+  def test_transpose_rhs_is_bitwise_neutral(self, contract_name, m, k, n):
+    contract = _contract(contract_name)
+    rng = np.random.default_rng(m + k + n)
+    x = test_utils.exact_bf16(rng, (m, k))
+    y = test_utils.exact_bf16(rng, (k, n))
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as nn_spy:
+      nn = padded_matmul.matmul(x, y, contract=contract, interpret=True)
+    self.assertLen(nn_spy.call_args_list, 1)
+    self.assertTrue(
+        nn_spy.call_args_list[0].kwargs["name"].startswith("canon_matmul_bm")
+    )
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as nt_spy:
+      nt = padded_matmul.matmul(
+          x, y, contract=contract, interpret=True, transpose_rhs=True
+      )
+    self.assertLen(nt_spy.call_args_list, 1)
+    self.assertTrue(
+        nt_spy.call_args_list[0].kwargs["name"].startswith("canon_matmul_nt_bm")
+    )
+    kp, _ = padded_matmul.padded_matmul_extents(k, n, contract=contract)
+    if kp == k:
+      mp, _ = pallas_matmul.adaptive_row_bucket(m, contract.block_m)
+      jaxpr = str(
+          jax.make_jaxpr(
+              lambda a, b: padded_matmul.matmul(
+                  a, b, contract=contract, interpret=True, transpose_rhs=True
+              )
+          )(x, y)
+      )
+      self.assertEqual(jaxpr.count(" pad["), 0 if mp == m else 1)
+    self.assertEqual(nt.shape, (m, n))
+    test_utils.assert_bitwise_equal(nt, nn)
+    test_utils.assert_bitwise_equal(nt, test_utils.exact_matmul_reference(x, y))
+
+  @parameterized.parameters(8, 200, 512)
+  def test_matmul_tiles_is_bitwise_neutral(self, m):
+    contract = _contract("qwen8b")
+    rng = np.random.default_rng(m + 500)
+    x = test_utils.exact_bf16(rng, (m, 1024))
+    y = test_utils.exact_bf16(rng, (1024, 2048))
+    base = padded_matmul.matmul(x, y, contract=contract, interpret=True)
+    bm, bn, bk, ks, vmem = padded_matmul.matmul_tiles(
+        m, 1024, 2048, contract=contract, interpret=True
+    )
+    wide = padded_matmul.matmul(
+        x,
+        y,
+        contract=contract,
+        interpret=True,
+        block_m=bm,
+        block_n=bn,
+        block_k=bk,
+        k_steps=ks,
+        vmem_limit_bytes=vmem,
+    )
+    test_utils.assert_bitwise_equal(wide, base)
 
   def test_rejects(self):
     contract = _contract("qwen8b")

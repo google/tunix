@@ -154,6 +154,60 @@ class SampleTest(absltest.TestCase):
     expected = jax.nn.log_softmax(logits, axis=-1)[jnp.arange(2), tokens]
     np.testing.assert_allclose(logp, expected, rtol=1e-6)
 
+  def test_logprobs_fn_scores_the_sampled_tokens(self):
+    logits = jnp.array([[0.0, 2.0, 1.0], [3.0, 0.0, 1.0]], jnp.bfloat16)
+    for top_k in (8, 0):
+      # top_k=8 exercises the constrained top-k path; top_k=0 (with top_p=1.0)
+      # exercises the unconstrained hierarchical-256 fast path.
+      metadata = _metadata(
+          _params(temperature=0.0, top_k=top_k),
+          _params(temperature=0.5, top_k=top_k),
+          max_top_k=-1 if top_k == 0 else 8,
+      )
+      calls = []
+
+      def logprobs_fn(unscaled_logits, tokens, temperature, calls=calls):
+        calls.append((unscaled_logits, tokens, temperature))
+        return -(tokens.astype(jnp.float32) + 10.0 * temperature)
+
+      tokens, logp = model_runner_lib.sample(
+          logits,
+          jax.random.PRNGKey(0),
+          metadata,
+          max_top_k=-1 if top_k == 0 else 8,
+          return_logprobs=True,
+          logprobs_fn=logprobs_fn,
+      )
+
+      ((unscaled, scored_tokens, temperature),) = calls
+      assert logp is not None
+      self.assertEqual(unscaled.dtype, jnp.float32)
+      np.testing.assert_array_equal(unscaled, logits.astype(jnp.float32))
+      np.testing.assert_array_equal(scored_tokens, tokens)
+      np.testing.assert_allclose(temperature, [1.0, 0.5])
+      np.testing.assert_allclose(
+          logp, -(np.asarray(tokens, np.float32) + 10.0 * np.array([1.0, 0.5]))
+      )
+
+  def test_logprobs_fn_is_not_called_without_return_logprobs(self):
+    logits = jnp.array([[0.0, 2.0, 1.0]])
+    for top_k in (8, 0):
+      hook = mock.MagicMock()
+      _, logp = model_runner_lib.sample(
+          logits,
+          jax.random.PRNGKey(0),
+          _metadata(
+              _params(temperature=0.0, top_k=top_k),
+              max_top_k=-1 if top_k == 0 else 8,
+          ),
+          max_top_k=-1 if top_k == 0 else 8,
+          return_logprobs=False,
+          logprobs_fn=hook,
+      )
+
+      self.assertIsNone(logp)
+      hook.assert_not_called()
+
   def test_rows_follow_their_own_settings(self):
     # Row 0 is greedy, row 1 samples, both from the same logits.
     logits = _logits([0.0, 1.0, 1.0, 1.0], num_rows=2)

@@ -588,6 +588,67 @@ class StepTest(parameterized.TestCase):
         atol=1e-5,
     )
 
+  def test_token_bucket_pads_the_token_buffer(self):
+    engine = testing_utils.make_engine(
+        max_num_batched_tokens=32, token_bucket=16
+    )
+    spy = spy_on_execute_step(engine)
+
+    generated = self._run(engine, _PROMPTS)
+
+    self.assertEqual(generated, [reference_generate(p) for p in _PROMPTS])
+    for call in spy.call_args_list:
+      tokens_per_rank = call.kwargs['tokens'].shape[1]
+      self.assertEqual(tokens_per_rank % 16, 0, tokens_per_rank)
+      self.assertGreaterEqual(tokens_per_rank, 16)
+    # Decode steps of three rows pad to one bucket, not to the next power of 2.
+    self.assertIn(
+        16, {c.kwargs['tokens'].shape[1] for c in spy.call_args_list}
+    )
+
+  def test_zero_tim_scores_with_the_models_token_logprobs(self):
+    scored = {}
+
+    class ScoredTransformer(testing_utils.PagedSumTransformer):
+
+      def token_logprobs(self, logits, tokens, temperature, *, mesh=None):
+        del mesh
+        scored['logits_dtype'] = logits.dtype
+        # A sentinel the stock `log_softmax` path cannot produce.
+        return -(tokens.astype(jnp.float32) + 100.0 * temperature)
+
+    engine = testing_utils.make_engine(
+        ScoredTransformer(),
+        max_num_batched_tokens=256,
+        return_logprobs=True,
+        zero_tim=True,
+    )
+    engine.add_request(
+        testing_utils.make_request('0', [1, 2, 3], return_logprobs=True)
+    )
+
+    output = drive(engine)['0']
+
+    tokens = output.token_ids
+    self.assertEqual(tokens.tolist(), reference_generate([1, 2, 3]))
+    assert output.logprobs is not None
+    # Greedy rows score at temperature 1.0, as `sample` scales them.
+    np.testing.assert_allclose(
+        output.logprobs, -(tokens.astype(np.float32) + 100.0), atol=1e-6
+    )
+    self.assertEqual(scored['logits_dtype'], jnp.float32)
+
+  def test_zero_tim_requires_a_model_with_token_logprobs(self):
+    engine = testing_utils.make_engine(
+        max_num_batched_tokens=256, return_logprobs=True, zero_tim=True
+    )
+    engine.add_request(
+        testing_utils.make_request('0', [1, 2, 3], return_logprobs=True)
+    )
+
+    with self.assertRaisesRegex(ValueError, 'token_logprobs'):
+      engine.step()
+
   def test_aborted_request_stops_generating(self):
     engine = testing_utils.make_engine()
     engine.add_request(testing_utils.make_request('kept', [1, 2, 3]))

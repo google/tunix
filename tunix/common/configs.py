@@ -295,6 +295,15 @@ class RolloutConfig:
   # The number of model forward passes per engine step.
   rollout_vanilla_v2_num_scheduler_steps: int = 1
 
+  # Zero-TIM (zero training-inference mismatch) mode of the engine: the token
+  # buffer is padded to the canonical 256-row bucket,
+  # `rollout_vanilla_v2_num_scheduler_steps` must be 1, and the sampled tokens'
+  # logprobs come from the model's own `token_logprobs` (the canonical
+  # log-softmax the learner re-scores with). The model must implement the
+  # Zero-TIM paged interface (`tunix.experimental.zero_tim_kernel.bench.qwen3.
+  # qwen3_model_canon.Qwen3Canon`); stock models are unaffected when False.
+  rollout_vanilla_v2_zero_tim: bool = False
+
   # Trajectory execution configs.
   episode_timeout: float = 600.0
   overlong_filter: bool = False

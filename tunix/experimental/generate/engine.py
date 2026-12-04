@@ -447,10 +447,18 @@ class LLMEngine:
     ) = zip(*rank_batches)
 
     # Pad each DP rank's token slice to the same power-of-2 length to limit
-    # jax recompilation in the model runner and shard evenly across DP ranks.
+    # jax recompilation in the model runner and shard evenly across DP ranks;
+    # with a `token_bucket`, to a multiple of it (Zero-TIM row bucket).
     max_rank_tokens = max((len(t) for t in rank_batch_tokens), default=0)
+    token_bucket = self._scheduler_config.token_bucket
+    if token_bucket is None:
+      tokens_per_rank = utils.next_power_of_2(max_rank_tokens)
+    else:
+      tokens_per_rank = (
+          -(-max(max_rank_tokens, 1) // token_bucket) * token_bucket
+      )
     tokens_per_rank = min(
-        utils.next_power_of_2(max_rank_tokens),
+        tokens_per_rank,
         self._scheduler_config.max_num_batched_tokens,
     )
     num_tokens = num_ranks * tokens_per_rank

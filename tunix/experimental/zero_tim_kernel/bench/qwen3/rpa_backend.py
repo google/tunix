@@ -97,6 +97,7 @@ import jax
 from jax import lax
 from jax import numpy as jnp
 from jax.sharding import PartitionSpec as P
+from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import rpa_canonical
 from tunix.experimental.zero_tim_kernel import rpa_diff_chunked
 
@@ -189,10 +190,6 @@ def resolve_kernel(kernel: Callable[..., Any] | None = None):
   return load_kernel()
 
 
-def round_up(x: int, multiple: int) -> int:
-  return -(-x // multiple) * multiple
-
-
 def cdiv(a: int, b: int) -> int:
   return -(-a // b)
 
@@ -214,9 +211,9 @@ def paged_cache_shape(
   return (
       num_pages,
       page_size,
-      round_up(2 * num_kv_heads, packing) // packing,
+      model_contracts.round_up(2 * num_kv_heads, packing) // packing,
       packing,
-      round_up(head_dim, HEAD_DIM_ALIGN),
+      model_contracts.round_up(head_dim, HEAD_DIM_ALIGN),
   )
 
 
@@ -238,8 +235,8 @@ def merge_kv(k: jax.Array, v: jax.Array) -> jax.Array:
     raise ValueError(f'k {k.shape}/{k.dtype} vs v {v.shape}/{v.dtype}')
   *lead, kh, d = (int(s) for s in k.shape)
   packing = kv_packing(k.dtype)
-  n2 = round_up(2 * kh, packing)
-  dp = round_up(d, HEAD_DIM_ALIGN)
+  n2 = model_contracts.round_up(2 * kh, packing)
+  dp = model_contracts.round_up(d, HEAD_DIM_ALIGN)
   kv = jnp.concatenate([k, v], axis=-1).reshape(*lead, 2 * kh, d)
   pad = [(0, 0)] * len(lead) + [(0, n2 - 2 * kh), (0, dp - d)]
   kv = jnp.pad(kv, pad)
@@ -344,7 +341,7 @@ def build_metadata(
 
 def token_rows(batch_size: int, seq_len: int, token_bucket: int) -> int:
   """`max_num_tokens` of a `[B, T]` call: `B * T` rounded up to the bucket."""
-  return round_up(batch_size * seq_len, token_bucket)
+  return model_contracts.round_up(batch_size * seq_len, token_bucket)
 
 
 def flatten_tokens(x: jax.Array, rows: int) -> jax.Array:

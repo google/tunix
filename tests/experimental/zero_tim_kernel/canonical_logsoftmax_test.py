@@ -338,6 +338,60 @@ class VocabParallelLogSoftmaxTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(vp_grad_lp, ref_grad_lp)
     test_utils.assert_bitwise_equal(vp_ls, ref_ls)
 
+  @parameterized.named_parameters(
+      # V = 1000 has no vocab-parallel admission: single-device only.
+      ("small_1000_single", 1000, 2, 11),
+      # No interior tile (every rank's realigned span fits the boundary path).
+      ("partial_tail_5000_tp4", 5000, 4, 9),
+      # v_local = 2250 / 4500: 1 / 3 interior tiles through the shifted kernel.
+      ("small_9000_tp4", 9000, 4, 13),
+      ("small_9000_tp2", 9000, 2, 7),
+      ("qwen3_prod_151936_tp2", 151936, 2, 3),
+      ("qwen3_prod_151936_tp4", 151936, 4, 5),
+      ("qwen3_prod_151936_tp8", 151936, 8, 3),
+  )
+  def test_in_kernel_halo_and_select_grad_structure_and_parity(
+      self, vocab: int, tp_size: int, m: int
+  ):
+    """In-kernel halo + select token gradient match single-device bitwise."""
+    vocab_parallel = canonical_logsoftmax.vocab_parallel_logsoftmax_admitted(
+        vocab, tp_size
+    )
+    mesh = test_utils.cpu_mesh((tp_size,), ("tp",))
+    logits_bf16 = _logits(vocab + 7 * m, m, vocab).astype(jnp.bfloat16)
+    tokens = _tokens(vocab + 7 * m, m, vocab)
+    cot_1d = _logits(vocab + 7 * m + 1, m, 1, scale=1.0)[:, 0]
+
+    single_fn = lambda x: canonical_logsoftmax.token_logprobs(
+        x, tokens, interpret=True
+    )
+    single, single_vjp = jax.vjp(single_fn, logits_bf16)
+    single_grad = single_vjp(cot_1d)[0]
+    jaxpr = str(
+        jax.make_jaxpr(lambda x: jax.vjp(single_fn, x)[1](cot_1d))(logits_bf16)
+    )
+    self.assertNotIn("scatter-add", jaxpr)
+    if vocab_parallel:
+      with mesh:
+        vp = lambda x: canonical_logsoftmax.vocab_parallel_token_logprobs(
+            x,
+            tokens,
+            mesh=mesh,
+            tp_axis="tp",
+            tp_size=tp_size,
+            interpret=True,
+        )
+        out, vjp = jax.vjp(vp, logits_bf16)
+        vp_grad = vjp(cot_1d)[0]
+        vp_jaxpr = str(
+            jax.make_jaxpr(lambda x: jax.vjp(vp, x)[1](cot_1d))(logits_bf16)
+        )
+      test_utils.assert_bitwise_equal(out, single)
+      test_utils.assert_bitwise_equal(vp_grad, single_grad)
+      if vocab != 5000:
+        self.assertIn("vp_stage1_shifted", vp_jaxpr)
+      self.assertNotIn("scatter-add", vp_jaxpr)
+
   @parameterized.parameters(6, 13)
   def test_vocab_parallel_with_data_axes_matches_unsharded_bitwise(
       self, m: int

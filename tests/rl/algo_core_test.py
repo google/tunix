@@ -740,6 +740,38 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
     defaults.update(overrides)
     return algo_core.common.TrainExample(**defaults)
 
+  def test_train_vs_old_metrics_measure_the_training_forward_against_old(self):
+    """`train_vs_old/*` is the per-token |C - old| before clipping / pooling."""
+    lp = self.trainer_logp
+    # `sampler_agreement_applied=True` keeps `old_per_token_logps` as the
+    # ratio baseline (the non-fused path: `old` is the trainer's re-score).
+    old = jnp.array(
+        [[lp, lp - 0.5, lp], [lp + 0.25, lp, lp - 9.0]], dtype=jnp.float32
+    )
+    ex = self._example(old_per_token_logps=old, sampler_agreement_applied=True)
+    out = algo_core.grpo_loss_fn(
+        self.model, ex, self._config(), pad_id=0, eos_id=-1
+    )
+    # The masked token (row 1, col 2) does not count.
+    np.testing.assert_allclose(
+        float(out.aux_metrics['train_vs_old/logp_diff_max']), 0.5, rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        float(out.aux_metrics['train_vs_old/logp_diff_mean']),
+        0.75 / 5,
+        rtol=1e-6,
+    )
+    np.testing.assert_allclose(
+        float(out.aux_metrics['train_vs_old/exact_frac']), 3 / 5, rtol=1e-6
+    )
+
+    # The on-policy baseline (`old` is None) is trivially exact.
+    out = algo_core.grpo_loss_fn(
+        self.model, self._example(), self._config(), pad_id=0, eos_id=-1
+    )
+    self.assertEqual(float(out.aux_metrics['train_vs_old/logp_diff_max']), 0.0)
+    self.assertEqual(float(out.aux_metrics['train_vs_old/exact_frac']), 1.0)
+
   def test_score_centering_requires_sampler_topk_and_fused_agreement(self):
     topk_ids = jnp.zeros((2, 3, 2), jnp.int32)
     topk_logps = jnp.zeros((2, 3, 2), jnp.float32)

@@ -556,6 +556,45 @@ def _format_logp_outputs(
   return (result, logps[..., 1:]) if has_topk else result
 
 
+def _traced_temperature(temperature: float, shape: tuple[int, ...]) -> jax.Array:
+  """A `float32[shape]` temperature XLA treats as data, not as a constant.
+
+  Models with a `token_logprobs` method (Zero-TIM) divide the logits by this
+  array exactly as the sampler divides by its per-row temperature. The sampler's
+  temperature is a traced input; a Python constant here would let XLA rewrite
+  the learner's division into a multiply by the constant's reciprocal, which
+  rounds differently, so the constant is hidden behind an optimization barrier.
+  `0.0` (greedy) scores at temperature 1.0, like the sampler.
+
+  Args:
+    temperature: The rollout temperature.
+    shape: The shape of the tokens being scored.
+
+  Returns:
+    The temperature broadcast to `shape`.
+  """
+  value = 1.0 if temperature == 0.0 else float(temperature)
+  return jax.lax.optimization_barrier(jnp.full(shape, value, jnp.float32))
+
+
+def _model_token_logprobs_fn(model):
+  """The model's own `token_logprobs(logits, tokens, temperature)`, if any.
+
+  Zero-TIM models (`Qwen3Canon`) score their logits with the canonical
+  log-softmax the sampler used, so the learner's per-token log-probabilities are
+  the sampler's bits. Models without the method take the stock
+  `selective_log_softmax` path.
+
+  Args:
+    model: The policy model.
+
+  Returns:
+    The bound method, or None.
+  """
+  fn = getattr(model, "token_logprobs", None)
+  return fn if callable(fn) else None
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -652,6 +691,7 @@ def compute_per_token_logps(
       "cache": None,
       "attention_mask": attn_mask,
   }
+  defer_lm_head = False
   if chunk_size > 0:
     sig = inspect.signature(model.__call__)
     if "skip_lm_head" not in sig.parameters:
@@ -663,6 +703,18 @@ def compute_per_token_logps(
           "Model must contain a function called compute_final_logits."
       )
     model_kwargs["skip_lm_head"] = True
+  elif segment_ids is None:
+    # Slice off prompt tokens before running the LM head so custom-call heads
+    # (e.g. Zero-TIM Pallas `fixed_lm_head`, which XLA cannot push a slice
+    # through) only project the completion positions.
+    sig = inspect.signature(model.__call__)
+    if (
+        "skip_lm_head" in sig.parameters
+        and hasattr(model, "compute_final_logits")
+        and callable(getattr(model, "compute_final_logits"))
+    ):
+      model_kwargs["skip_lm_head"] = True
+      defer_lm_head = True
 
   # Pass through any segment ids so the model's attention kernel can respect
   # them only if the model signature accepts it: caller-provided packing ids take
@@ -729,11 +781,25 @@ def compute_per_token_logps(
         per_token_logps, entropy, has_topk, stop_gradient
     )
 
-  logits = outputs[:, -logits_to_keep - 1 : -1, :]
-  if temperature != 0.0 and temperature != 1.0:
-    logits /= temperature
+  if defer_lm_head:
+    logits = model.compute_final_logits(
+        outputs[:, -logits_to_keep - 1 : -1, :]
+    )
+  else:
+    logits = outputs[:, -logits_to_keep - 1 : -1, :]
+  token_logprobs_fn = _model_token_logprobs_fn(model)
+  if token_logprobs_fn is not None and not has_topk:
+    # Zero-TIM: the model scores its own logits with the sampler's arithmetic
+    # (f32 upcast, traced per-row temperature, canonical log-softmax). The
+    # scaled f32 logits below only feed the entropy.
+    temperature_rows = _traced_temperature(temperature, target_ids.shape)
+    per_token_logps = token_logprobs_fn(logits, target_ids, temperature_rows)
+    logits = logits.astype(jnp.float32) / temperature_rows[..., None]
+  else:
+    if temperature != 0.0 and temperature != 1.0:
+      logits /= temperature
 
-  per_token_logps = selective_log_softmax(logits, target_ids)
+    per_token_logps = selective_log_softmax(logits, target_ids)
 
   if segment_ids is not None:
     # Pad the front with 0.0 to restore [Batch, FullSeqLen] so logp[i] matches
@@ -913,6 +979,12 @@ def _token_agreement_metrics(
       (diff * mask_f).sum(), raw_mask_sum, min_denom=1.0
   )
   diff_max = jnp.where(mask, diff, 0.0).max()
+  # Fraction of scored tokens whose two logps are the same bits (Zero-TIM).
+  exact_frac = utils.WeightedMetric(
+      ((diff == 0.0).astype(jnp.float32) * mask_f).sum(),
+      raw_mask_sum,
+      min_denom=1.0,
+  )
 
   # Multiplicative probability error: exp(min(|trainer_logp - rollout_logp|, 20))
   token_mult_err = jnp.exp(jnp.minimum(diff, 20.0))
@@ -946,6 +1018,7 @@ def _token_agreement_metrics(
   metrics: _AgreementMetrics = {
       "sampler_trainer/logp_diff_mean": (diff_mean, utils.weighted_metric_mean),
       "sampler_trainer/logp_diff_max": (diff_max, np.max),
+      "sampler_trainer/exact_frac": (exact_frac, utils.weighted_metric_mean),
       "sampler_trainer/mult_prob_error_mean": (
           mult_err_mean,
           utils.weighted_metric_mean,
@@ -1335,10 +1408,11 @@ def sampler_trainer_agreement(
   }
   if scalar_metrics:
     logging.info(
-        "sampler-trainer: logp_diff=(%.5f,%.5f) mult_err=(%.5f,%.5f)"
-        " prob_diff=(%.5f,%.5f) pearson=%.5f",
+        "sampler-trainer: logp_diff=(%.5f,%.5f) exact_frac=%.5f"
+        " mult_err=(%.5f,%.5f) prob_diff=(%.5f,%.5f) pearson=%.5f",
         scalar_metrics["sampler_trainer/logp_diff_mean"],
         scalar_metrics["sampler_trainer/logp_diff_max"],
+        scalar_metrics["sampler_trainer/exact_frac"],
         scalar_metrics["sampler_trainer/mult_prob_error_mean"],
         scalar_metrics["sampler_trainer/mult_prob_error_max"],
         scalar_metrics["sampler_trainer/prob_diff_mean"],
@@ -1426,10 +1500,17 @@ def compute_chunked_logps(
     # Peak memory: [Batch, ChunkSize, VocabSize]
     logits_chunk = model.compute_final_logits(hs_chunk).astype(jnp.float32)
 
-    if temperature != 0.0 and temperature != 1.0:
-      logits_chunk /= temperature
+    token_logprobs_fn = _model_token_logprobs_fn(model)
+    if token_logprobs_fn is not None and not extra_dims:
+      # Zero-TIM: the model's canonical scoring, see `compute_per_token_logps`.
+      temperature_rows = _traced_temperature(temperature, ids_chunk.shape)
+      logps_chunk = token_logprobs_fn(logits_chunk, ids_chunk, temperature_rows)
+      logits_chunk = logits_chunk / temperature_rows[..., None]
+    else:
+      if temperature != 0.0 and temperature != 1.0:
+        logits_chunk /= temperature
 
-    logps_chunk = selective_log_softmax(logits_chunk, ids_chunk)
+      logps_chunk = selective_log_softmax(logits_chunk, ids_chunk)
 
     if return_entropy:
       entropy_chunk = compute_entropy_from_logits(logits_chunk)

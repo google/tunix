@@ -18,7 +18,7 @@
 sampling on device.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 import math
@@ -268,6 +268,9 @@ def sample(
     max_top_k: int,
     return_logprobs: bool = False,
     tp_size: int = 1,
+    logprobs_fn: (
+        Callable[[jax.Array, jax.Array, jax.Array], jax.Array] | None
+    ) = None,
 ) -> tuple[jax.Array, jax.Array | None]:
   """Samples one token per row, under each row's own sampling settings.
 
@@ -286,6 +289,11 @@ def sample(
     tp_size: Size of the `'tp'` mesh axis, used to align the vocabulary blocks
       of two-stage `top_k` and of unconstrained block sampling with
       tensor-parallel vocabulary sharding.
+    logprobs_fn: Optional `fn(logits_f32, tokens, temperature) -> [num_rows]`
+      that scores the sampled tokens instead of `jax.nn.log_softmax`. It gets
+      the unscaled float32 logits and the `[num_rows]` effective temperature
+      (1.0 for greedy rows) and owns the temperature scaling, so a learner that
+      calls the same function re-scores with the same arithmetic.
 
   Returns:
     A tuple of
@@ -303,6 +311,20 @@ def sample(
   )
   vocab_size = logits.shape[-1]
   if metadata.unconstrained:
+    if logprobs_fn is not None:
+      next_tokens, _ = _sample_hierarchical_256(
+          logits,
+          key,
+          is_greedy,
+          temperature,
+          return_logprobs=False,
+          tp_size=tp_size,
+      )
+      if not return_logprobs:
+        return next_tokens, None
+      return next_tokens, logprobs_fn(
+          logits.astype(jnp.float32), next_tokens, temperature
+      )
     return _sample_hierarchical_256(
         logits,
         key,
@@ -340,6 +362,10 @@ def sample(
 
   if not return_logprobs:
     return next_tokens, None
+  if logprobs_fn is not None:
+    return next_tokens, logprobs_fn(
+        logits.astype(jnp.float32), next_tokens, temperature
+    )
 
   # Upscale logits before computing logprobs to preserve precision.
   scaled_full_logits = logits.astype(jnp.float32) / temperature[:, None]
@@ -680,6 +706,17 @@ class ModelRunner:
         logits, trailing_spec=('tp',) if tp_size > 1 else ()
     )
 
+    logprobs_fn = None
+    if config.zero_tim:
+      token_logprobs = getattr(transformer, 'token_logprobs', None)
+      if not callable(token_logprobs):
+        raise ValueError(
+            'zero_tim needs a transformer with a `token_logprobs(logits,'
+            f' tokens, temperature)` method; {type(transformer).__name__} has'
+            ' none.'
+        )
+      logprobs_fn = functools.partial(token_logprobs, mesh=config.mesh)
+
     rng, step_rng = jax.random.split(rng)
     next_tokens, logp = sample(
         logits,
@@ -688,6 +725,7 @@ class ModelRunner:
         max_top_k=config.max_top_k,
         return_logprobs=config.return_logprobs,
         tp_size=tp_size,
+        logprobs_fn=logprobs_fn,
     )
 
     res_logits = logits if config.return_logits else None

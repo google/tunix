@@ -1499,6 +1499,7 @@ class RLEngine:
       segment_ids: jax.Array | None = None,
       segment_positions: jax.Array | None = None,
       token_mask: jax.Array | None = None,
+      release_rollout: bool = True,
   ) -> jax.Array:
     """Gets per-token logps from the actor model on the trainer side.
 
@@ -1520,7 +1521,8 @@ class RLEngine:
           "Anchor policy state is not initialized. Please run `sync_weights`"
           " first."
       )
-    self.release_rollout_for_training()
+    if release_rollout:
+      self.release_rollout_for_training()
     micro_batch_size = micro_batch_size or batch_size
     with self._get_mesh_and_logical_axis_rules_cm(Role.ACTOR) as (mesh, _):
       dest_prompt_tokens = sharding_utils.shard_input(

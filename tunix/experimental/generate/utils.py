@@ -183,11 +183,24 @@ def to_scheduler_config(
         max_chunked_prefill_length,
         1 << (min_window_size.bit_length() - 1),
     )
+  token_bucket = None
+  if rollout_config.rollout_vanilla_v2_zero_tim:
+    if rollout_config.rollout_vanilla_v2_num_scheduler_steps != 1:
+      raise ValueError(
+          "rollout_vanilla_v2_zero_tim requires"
+          " rollout_vanilla_v2_num_scheduler_steps == 1, got"
+          f" {rollout_config.rollout_vanilla_v2_num_scheduler_steps}."
+      )
+    # pylint: disable=g-import-not-at-top
+    from tunix.experimental.zero_tim_kernel import rpa_canonical
+
+    token_bucket = rpa_canonical.CANONICAL_MIN_TOKEN_BUCKET
   return configs.SchedulerConfig(
       max_num_batched_tokens=rollout_config.rollout_vanilla_v2_max_num_batched_tokens,
       max_num_seqs=rollout_config.rollout_vanilla_v2_max_num_seqs,
       max_chunked_prefill_length=max_chunked_prefill_length,
       num_scheduler_steps=rollout_config.rollout_vanilla_v2_num_scheduler_steps,
+      token_bucket=token_bucket,
   )
 
 
@@ -203,6 +216,7 @@ def to_model_runner_config(
       return_logits=rollout_config.return_logits,
       num_scheduler_steps=rollout_config.rollout_vanilla_v2_num_scheduler_steps,
       seed=0 if rollout_config.seed is None else int(rollout_config.seed),
+      zero_tim=rollout_config.rollout_vanilla_v2_zero_tim,
   )
 
 
