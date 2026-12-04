@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from absl.testing import absltest
 import jax
 import jax.numpy as jnp
@@ -1554,6 +1556,51 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
     np.testing.assert_allclose(
         float(out.aux_metrics['pg_clipfrac_lower'].compute()), 0.5, rtol=1e-5
     )
+
+  def test_loss_fns_forward_sharded_head_options(self):
+    ex = self._example(
+        completion_mask=jnp.ones((2, 3), dtype=jnp.float32),
+        advantages=jnp.ones((2,), dtype=jnp.float32),
+        old_per_token_logps=jnp.zeros((2, 3), dtype=jnp.float32),
+    )
+    fake_out = (
+        jnp.zeros((2, 3), dtype=jnp.float32),
+        jnp.zeros((2, 3), dtype=jnp.float32),
+    )
+    with mock.patch.object(
+        algo_core.common, 'compute_per_token_logps', return_value=fake_out
+    ) as mock_logps:
+      algo_core.grpo_loss_fn(
+          self.model,
+          ex,
+          self._config(),
+          pad_id=0,
+          eos_id=-1,
+          compute_logps_chunk_size=16,
+          compute_logps_sharded_head='fused',
+          compute_logps_head_grad_scatter='chunk_f32',
+      )
+      self.assertEqual(mock_logps.call_args.kwargs['sharded_head'], 'fused')
+      self.assertEqual(
+          mock_logps.call_args.kwargs['head_grad_scatter'], 'chunk_f32'
+      )
+
+      ppo_cfg = algorithm_config.PPOConfig()
+      ppo_cfg.entropy_coef = 0.01
+      algo_core.ppo_policy_loss_fn(
+          self.model,
+          ex,
+          ppo_cfg,
+          pad_id=0,
+          eos_id=-1,
+          compute_logps_chunk_size=16,
+          compute_logps_sharded_head='local',
+          compute_logps_head_grad_scatter='chunk',
+      )
+      self.assertEqual(mock_logps.call_args.kwargs['sharded_head'], 'local')
+      self.assertEqual(
+          mock_logps.call_args.kwargs['head_grad_scatter'], 'chunk'
+      )
 
 
 if __name__ == '__main__':

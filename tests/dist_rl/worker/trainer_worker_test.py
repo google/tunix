@@ -2203,6 +2203,68 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
     self.assertLen(metrics.microbatch_data_waits, 1)
     self.assertAlmostEqual(metrics.microbatch_data_waits[0], 0.35)
 
+  def test_sharded_head_options_validate_and_bind(self):
+    with self.assertRaisesRegex(
+        ValueError, "compute_logps_sharded_head requires"
+    ):
+      trainer_worker.TrainerWorker(
+          trainer_factory=lambda: self.fake_trainer,
+          logps_chunk_size=0,
+          logps_sharded_head="fused",
+      )
+    with self.assertRaisesRegex(
+        ValueError, "compute_logps_head_grad_scatter requires"
+    ):
+      trainer_worker.TrainerWorker(
+          trainer_factory=lambda: self.fake_trainer,
+          logps_chunk_size=16,
+          logps_head_grad_scatter="chunk",
+      )
+
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: self.fake_trainer,
+        logps_chunk_size=16,
+        logps_sharded_head="fused",
+        logps_head_grad_scatter="chunk_f32",
+    )
+    worker.with_loss_fn(lambda model, **kwargs: kwargs, has_aux=True)
+    worker.initialize()
+    self.assertEqual(
+        self.fake_trainer.loss_fn(None, pad_id=0),
+        {
+            "pad_id": 0,
+            "compute_logps_chunk_size": 16,
+            "compute_logps_sharded_head": "fused",
+            "compute_logps_head_grad_scatter": "chunk_f32",
+        },
+    )
+    self.assertEqual(
+        self.fake_trainer.fwd_only_fn.keywords,
+        {
+            "chunk_size": 16,
+            "sharded_head": "fused",
+            "head_grad_scatter": "chunk_f32",
+        },
+    )
+
+    payload = datatypes.LogprobsScoringPayload(
+        prompt_ids=np.array([[1, 2]], dtype=np.int32),
+        completion_ids=np.array([[3, 4]], dtype=np.int32),
+        pad_id=0,
+        eos_id=1,
+        temperature=1.0,
+    )
+    with mock.patch.object(
+        trainer_worker.rl_common,
+        "compute_per_token_logps",
+        return_value=jnp.zeros((1, 2), dtype=jnp.float32),
+    ) as mock_logps:
+      self.fake_trainer.fwd_only_fn(self.fake_trainer.model, payload)
+    self.assertEqual(mock_logps.call_args.kwargs["chunk_size"], 16)
+    self.assertEqual(mock_logps.call_args.kwargs["sharded_head"], "fused")
+    self.assertEqual(
+        mock_logps.call_args.kwargs["head_grad_scatter"], "chunk_f32"
+    )
 
 if __name__ == "__main__":
   absltest.main()

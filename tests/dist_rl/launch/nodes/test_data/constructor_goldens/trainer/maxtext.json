@@ -120,7 +120,9 @@
         "kwargs": {
           "execution_context": "<tunix.utils.maxtext_utils.create_maxtext_mesh()>",
           "logps_chunk_size": 0,
+          "logps_head_grad_scatter": null,
           "logps_micro_batch_size": 1,
+          "logps_sharded_head": null,
           "trainer_factory": "<function tunix.dist_rl.launch.nodes.trainer._create_maxtext_trainer_factory.<locals>._factory>",
           "worker_id": "trainer-0"
         }

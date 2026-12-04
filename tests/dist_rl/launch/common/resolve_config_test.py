@@ -3577,6 +3577,65 @@ class ChatParserReasoningEffortTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, r"chat_parser_config\.type"):
       resolve_config.initialize(["chat_parser_config.type=bogus"])
 
+  def test_sharded_logps_head_options_defaults_and_validation(self):
+    rl_train = resolve_config.initialize([]).config["rl_training_config"]
+    self.assertIsNone(rl_train["compute_logps_sharded_head"])
+    self.assertIsNone(rl_train["compute_logps_head_grad_scatter"])
+
+    rl_train = resolve_config.initialize([
+        "rl_training_config.compute_logps_sharded_head=null",
+        "rl_training_config.compute_logps_head_grad_scatter=null",
+    ]).config["rl_training_config"]
+    self.assertIsNone(rl_train["compute_logps_sharded_head"])
+    self.assertIsNone(rl_train["compute_logps_head_grad_scatter"])
+
+    rl_train = resolve_config.initialize([
+        "rl_training_config.compute_logps_sharded_head=",
+        "rl_training_config.compute_logps_head_grad_scatter=",
+    ]).config["rl_training_config"]
+    self.assertIsNone(rl_train["compute_logps_sharded_head"])
+    self.assertIsNone(rl_train["compute_logps_head_grad_scatter"])
+
+    rl_train = resolve_config.initialize([
+        "rl_training_config.compute_logps_chunk_size=256",
+        "rl_training_config.compute_logps_sharded_head=fused",
+        "rl_training_config.compute_logps_head_grad_scatter=chunk_f32",
+    ]).config["rl_training_config"]
+    self.assertEqual(rl_train["compute_logps_sharded_head"], "fused")
+    self.assertEqual(
+        rl_train["compute_logps_head_grad_scatter"], "chunk_f32"
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, "compute_logps_sharded_head requires"
+    ):
+      resolve_config.initialize([
+          "rl_training_config.compute_logps_chunk_size=0",
+          "rl_training_config.compute_logps_sharded_head=fused",
+      ])
+    with self.assertRaisesRegex(
+        ValueError, "compute_logps_head_grad_scatter requires"
+    ):
+      resolve_config.initialize([
+          "rl_training_config.compute_logps_chunk_size=256",
+          "rl_training_config.compute_logps_head_grad_scatter=chunk",
+      ])
+    with self.assertRaisesRegex(
+        ValueError, "Unknown compute_logps_sharded_head"
+    ):
+      resolve_config.initialize([
+          "rl_training_config.compute_logps_chunk_size=256",
+          "rl_training_config.compute_logps_sharded_head=bogus",
+      ])
+    with self.assertRaisesRegex(
+        ValueError, "Unknown compute_logps_head_grad_scatter"
+    ):
+      resolve_config.initialize([
+          "rl_training_config.compute_logps_chunk_size=256",
+          "rl_training_config.compute_logps_sharded_head=fused",
+          "rl_training_config.compute_logps_head_grad_scatter=bogus",
+      ])
+
 
 _MAXTEXT_TRAINING_OVERRIDES = (
     "model_config.model_source=maxtext",

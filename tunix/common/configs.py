@@ -578,6 +578,46 @@ def is_sequence_packing_enabled(
   return isinstance(budget, int) and not isinstance(budget, bool) and budget > 0
 
 
+def validate_sharded_logps_head_options(
+    chunk_size: int,
+    sharded_head: str | None,
+    head_grad_scatter: str | None,
+) -> None:
+  """Validates `compute_logps_{chunk_size,sharded_head,head_grad_scatter}`."""
+  if sharded_head is not None and (
+      not isinstance(sharded_head, str)
+      or sharded_head not in datatypes.SHARDED_HEAD_MODES
+  ):
+    raise ValueError(
+        "Unknown compute_logps_sharded_head "
+        f"{sharded_head!r}; expected one of {datatypes.SHARDED_HEAD_MODES} or"
+        " None."
+    )
+  if head_grad_scatter is not None and (
+      not isinstance(head_grad_scatter, str)
+      or head_grad_scatter not in datatypes.HEAD_GRAD_SCATTER_MODES
+  ):
+    raise ValueError(
+        "Unknown compute_logps_head_grad_scatter "
+        f"{head_grad_scatter!r}; expected one of"
+        f" {datatypes.HEAD_GRAD_SCATTER_MODES} or None."
+    )
+  if head_grad_scatter is not None and sharded_head is None:
+    raise ValueError(
+        "compute_logps_head_grad_scatter requires compute_logps_sharded_head"
+        " to be set ('local' or 'fused')."
+    )
+  if sharded_head is not None and (
+      isinstance(chunk_size, bool)
+      or not isinstance(chunk_size, int)
+      or chunk_size <= 0
+  ):
+    raise ValueError(
+        "compute_logps_sharded_head requires compute_logps_chunk_size > 0, got"
+        f" {chunk_size!r}."
+    )
+
+
 @dataclasses.dataclass(slots=True, kw_only=True)
 class RLTrainingConfig(TrainingConfig):
   """RLTraining config.
@@ -602,6 +642,12 @@ class RLTrainingConfig(TrainingConfig):
       512, etc. When value is 0, it means this feature is disabled. This also
       requires model to support `skip_lm_head` in its `__call__` method and have
       a `compute_final_logits` method.
+    compute_logps_sharded_head: Optional sharded vocab-head mode for
+      `compute_per_token_logps` on packed rows (`"local"` or `"fused"`).
+      Requires `compute_logps_chunk_size > 0`.
+    compute_logps_head_grad_scatter: Optional per-chunk head-parameter gradient
+      reduce-scatter mode (`"chunk"`, `"chunk_f32"`, or `"chunk_unroll"`).
+      Requires `compute_logps_sharded_head` to be set.
     rl_profiler_config: Configuration for targeted Reinforcement Learning
       profiling.
     num_generations: Trajectories per prompt (agentic RL); required by
@@ -620,6 +666,8 @@ class RLTrainingConfig(TrainingConfig):
   rollout_micro_batch_size: int | None = None
   compute_logps_micro_batch_size: int | None = None
   compute_logps_chunk_size: int = 0
+  compute_logps_sharded_head: datatypes.ShardedHeadMode | None = None
+  compute_logps_head_grad_scatter: datatypes.HeadGradScatterMode | None = None
   rl_profiler_config: Optional[RLProfileConfig] = None
   num_generations: int | None = None
   train_trajectory_micro_batch_size: int | None = None
@@ -659,6 +707,11 @@ class RLTrainingConfig(TrainingConfig):
       )
 
     self._init_gradient_accumulation()
+    validate_sharded_logps_head_options(
+        self.compute_logps_chunk_size,
+        self.compute_logps_sharded_head,
+        self.compute_logps_head_grad_scatter,
+    )
 
   def _init_gradient_accumulation(self) -> None:
     """Validates micro-batch sizes and derives `gradient_accumulation_steps`."""

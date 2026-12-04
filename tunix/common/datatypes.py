@@ -17,7 +17,7 @@
 from collections.abc import Callable, Sequence
 import dataclasses
 import enum
-from typing import Any, Literal, Protocol, TypeAlias, runtime_checkable
+from typing import Any, Literal, Protocol, TypeAlias, get_args, runtime_checkable
 
 import numpy as np
 
@@ -96,6 +96,14 @@ ROUTED_EXPERTS_ENCODE_MODES: tuple[str, ...] = (
 )
 RoutedExpertsEncodeMode = Literal["auto", "uint8", "uint10", "int16"]
 RoutedExpertsWireEncoding = Literal["int16", "uint8", "uint10"]
+
+ShardedHeadMode: TypeAlias = Literal["local", "fused"]
+SHARDED_HEAD_MODES: tuple[ShardedHeadMode, ...] = get_args(ShardedHeadMode)
+
+HeadGradScatterMode: TypeAlias = Literal["chunk", "chunk_f32", "chunk_unroll"]
+HEAD_GRAD_SCATTER_MODES: tuple[HeadGradScatterMode, ...] = get_args(
+    HeadGradScatterMode
+)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

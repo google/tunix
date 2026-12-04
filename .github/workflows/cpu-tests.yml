@@ -175,7 +175,8 @@ jobs:
       - name: Run RL unit tests
         if: ${{ matrix.shard == 'rl' }}
         run: |
-          python -m pytest tests/rl/ -n auto --dist loadscope -v --tb=short -k "not test_grpo_with_lora_model" --ignore=tests/rl/agentic --ignore=tests/rl/rl_cluster_test.py
+          python -m pytest tests/rl/ -n auto --dist loadscope -v --tb=short -k "not test_grpo_with_lora_model" --ignore=tests/rl/agentic --ignore=tests/rl/rl_cluster_test.py --ignore=tests/rl/sharded_logps_head_test.py
+          XLA_FLAGS="--xla_force_host_platform_device_count=8" python -m pytest tests/rl/sharded_logps_head_test.py -v --tb=short
           python -m pytest tests/rl/rl_cluster_test.py -n auto --dist loadscope -v --tb=short -k "not vllm and not sglang_jax"
 
       - name: Run model tests

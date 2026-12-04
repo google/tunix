@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 from flax import nnx
@@ -2261,6 +2263,38 @@ class ScoreCenteringTest(parameterized.TestCase):
         [hm_q, empty_stats["rollout_corr/score_centering/head_mass_q_mean"]]
     )
     self.assertAlmostEqual(float(combined), 0.8, places=5)
+
+  def test_compute_per_token_logps_default_has_no_sharded_head(self):
+    model = tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    graphdef, state = nnx.split(model)
+    tokens = jnp.array(
+        [[1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 0, 0, 0, 0]],
+        dtype=jnp.int32,
+    )
+    segment_ids = jnp.array(
+        [[1, 1, 1, 1, 2, 2, 2, 2], [1, 1, 1, 1, 0, 0, 0, 0]],
+        dtype=jnp.int32,
+    )
+    segment_positions = jnp.array(
+        [[0, 1, 2, 3, 0, 1, 2, 3], [0, 1, 2, 3, 0, 1, 2, 3]],
+        dtype=jnp.int32,
+    )
+    with mock.patch.object(
+        common, "maybe_compute_sharded_chunked_logps"
+    ) as sharded_fn:
+      out = common.compute_per_token_logps(
+          graphdef,
+          state,
+          jnp.zeros((2, 0), dtype=jnp.int32),
+          tokens,
+          pad_id=0,
+          eos_id=-1,
+          segment_ids=segment_ids,
+          segment_positions=segment_positions,
+          chunk_size=4,
+      )
+    sharded_fn.assert_not_called()
+    self.assertEqual(out.shape, (2, 8))
 
 
 if __name__ == "__main__":

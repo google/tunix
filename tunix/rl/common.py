@@ -15,22 +15,27 @@
 
 import functools
 import inspect
+import math
 import types
-from typing import Any, Iterable, Mapping, Sequence, TypeAlias
+from typing import Any, Iterable, Literal, Mapping, Sequence, TypeAlias
 
 from absl import logging
 import flax
 from flax import nnx
 import jax
 from jax import numpy as jnp
+from jax.custom_derivatives import SymbolicZero  # pylint: disable=g-importing-member
 import jax.tree_util as jtu
 import numpy as np
+from tunix.common import configs
 from tunix.common import datatypes
 from tunix.rl import packing
 from tunix.sft import utils
 
 ArrayLike: TypeAlias = datatypes.ArrayLike
 MetricReducer: TypeAlias = datatypes.MetricReducer
+ShardedHeadMode: TypeAlias = datatypes.ShardedHeadMode
+HeadGradScatterMode: TypeAlias = datatypes.HeadGradScatterMode
 make_causal_attn_mask = utils.make_causal_attn_mask
 build_positions_from_mask = utils.build_positions_from_mask
 
@@ -212,13 +217,18 @@ def compute_kl_divergence(
   return kl
 
 
-def selective_log_softmax(logits: jax.Array, input_ids: jax.Array) -> jax.Array:
-  """Computes log probabilities at `input_ids` (`[B, L]` or `[B, L, K]`)."""
-  logits_f32 = jnp.where(
+def _sanitize_logits_f32(logits: jax.Array) -> jax.Array:
+  """Casts logits to float32, replaces NaNs with -1e9, and clips to [-1e9, 1e9]."""
+  return jnp.where(
       jnp.isnan(logits),
       -1e9,
       jnp.clip(logits.astype(jnp.float32), min=-1e9, max=1e9),
   )
+
+
+def selective_log_softmax(logits: jax.Array, input_ids: jax.Array) -> jax.Array:
+  """Computes log probabilities at `input_ids` (`[B, L]` or `[B, L, K]`)."""
+  logits_f32 = _sanitize_logits_f32(logits)
   idx = input_ids[..., None] if input_ids.ndim < logits.ndim else input_ids
   logps = jnp.take_along_axis(logits_f32, idx, axis=-1) - jax.nn.logsumexp(
       logits_f32, axis=-1, keepdims=True
@@ -567,6 +577,8 @@ def _format_logp_outputs(
         "return_entropy",
         "temperature",
         "chunk_size",
+        "sharded_head",
+        "head_grad_scatter",
     ),
 )
 def compute_per_token_logps(
@@ -586,6 +598,8 @@ def compute_per_token_logps(
     routed_experts: jax.Array | None = None,
     token_mask: jax.Array | None = None,
     topk_token_ids: jax.Array | None = None,
+    sharded_head: ShardedHeadMode | None = None,
+    head_grad_scatter: HeadGradScatterMode | None = None,
 ) -> (
     jax.Array
     | tuple[jax.Array, jax.Array]
@@ -612,7 +626,8 @@ def compute_per_token_logps(
     segment_positions: optional 1D local position indices used for packing.
     temperature: temperature used for rollout.
     chunk_size: If not 0, computes the log probabilities in sequence chunks of
-      this size.
+      this size. With `sharded_head` set and packed rows, chunks along each
+      device's local sequence shard using `maybe_compute_sharded_chunked_logps`.
     routed_experts: Optional `[B, T, num_layers, top_k]` MoE experts captured
       during rollout (either `int16`/`int32`, `+1`-shifted `uint8`, or 5D `[B,
       T, num_layers, top_k // 4, 5]` / `[B, T, num_layers, 1, ceil(10 * top_k /
@@ -623,6 +638,10 @@ def compute_per_token_logps(
     token_mask: Optional explicit valid positions for prompt plus completion.
     topk_token_ids: Optional `[B, L, K]` token ids (e.g. the rollout sampler's
       top-k) whose log probs are also returned. Not supported with packing.
+    sharded_head: Optional sharded chunked head mode (`"local"` or `"fused"`)
+      for packed rows when `chunk_size > 0`.
+    head_grad_scatter: Optional per-chunk head gradient reduce-scatter mode
+      (`"chunk"`, `"chunk_f32"`, or `"chunk_unroll"`). Requires `sharded_head`.
 
   Returns:
     per_token_logps: jax.Array token-level logarithmic values.
@@ -637,6 +656,10 @@ def compute_per_token_logps(
     With `topk_token_ids`, returns `(result, topk_logps)`: the value above and
     the `[B, L, K]` log probs of `topk_token_ids`.
   """
+  configs.validate_sharded_logps_head_options(
+      chunk_size, sharded_head, head_grad_scatter
+  )
+
   model = nnx.merge(graphdef, state)
 
   input_tokens, calculated_positions, attn_mask, input_seg_ids = process_ids(
@@ -711,22 +734,37 @@ def compute_per_token_logps(
   has_topk = topk_token_ids is not None
 
   if chunk_size > 0:
-    hidden_state = outputs[:, -logits_to_keep - 1 : -1, :]
-    out = compute_chunked_logps(
-        model,
-        hidden_state,
-        target_ids,
-        temperature,
-        chunk_size,
-        return_entropy,
-    )
-    per_token_logps, entropy = out if return_entropy else (out, None)
-    if segment_ids is not None:
-      per_token_logps = jnp.pad(
-          per_token_logps, ((0, 0), (1, 0)), constant_values=0.0
+    out = None
+    if segment_ids is not None and sharded_head is not None:
+      out = maybe_compute_sharded_chunked_logps(
+          model,
+          outputs,
+          input_tokens,
+          temperature,
+          chunk_size,
+          return_entropy,
+          mode=sharded_head,
+          grad_scatter=head_grad_scatter,
       )
-      if entropy is not None:
-        entropy = jnp.pad(entropy, ((0, 0), (1, 0)), constant_values=0.0)
+    if out is None:
+      hidden_state = outputs[:, -logits_to_keep - 1 : -1, :]
+      out = compute_chunked_logps(
+          model,
+          hidden_state,
+          target_ids,
+          temperature,
+          chunk_size,
+          return_entropy,
+      )
+      per_token_logps, entropy = out if return_entropy else (out, None)
+      if segment_ids is not None:
+        per_token_logps = jnp.pad(
+            per_token_logps, ((0, 0), (1, 0)), constant_values=0.0
+        )
+        if entropy is not None:
+          entropy = jnp.pad(entropy, ((0, 0), (1, 0)), constant_values=0.0)
+    else:
+      per_token_logps, entropy = out
     return _format_logp_outputs(
         per_token_logps, entropy, has_topk, stop_gradient
     )
@@ -1433,6 +1471,791 @@ def compute_chunked_logps(
   return jnp.swapaxes(logps_chunked, 0, 1).reshape(logps_shape)[:, :seq_len]
 
 
+# Sharded chunked log-prob head, opt-in via `sharded_head` (`"local"` /
+# `"fused"`).
+#
+# Under GSPMD, `compute_chunked_logps` pays per chunk: an all-gather of every
+# head weight (a [4096, 248320] vocab table is 2 GB in bf16) in the forward and
+# again in the rematerialized backward, and an all-reduce of the full-size table
+# gradient. And because `lax.scan` iterates over the sequence axis, a sequence
+# sharded over a context-parallel axis is gathered, so every context rank
+# computes every chunk. The sharded head runs the same per-chunk math inside
+# `shard_map`: each head parameter is all-gathered once, in the forward, and the
+# backward reuses that copy (so it stays live from the forward to the
+# backward); each device scans only the tokens it holds; the table gradient is
+# accumulated per device in float32 and reduce-scattered once; and chunks are
+# read and written with dynamic slices rather than reshapes.
+#
+# Per-chunk reduce-scatter of the sharded head's parameter gradients, opt-in via
+# `head_grad_scatter` (requires `sharded_head` on):
+# Off, the head's backward adds every chunk's parameter gradient into a
+# full-size float32 accumulator per device and reduce-scatters it once, after
+# the chunk loop. For a [4096, 248320] vocabulary table that accumulator is
+# 3.8 GiB per device, and XLA may keep it live past the decoder's backward and
+# lower the reduce-scatter as an all-reduce plus a slice. On, each chunk's
+# gradient is reduce-scattered inside the chunk loop and each device keeps only
+# its float32 shard (1 / devices of each parameter):
+#   chunk: reduce-scatter the gradient in the dtype the head's vjp returns it
+#     in (the gather dtype: bfloat16 for MaxText's vocabulary table), then add
+#     the shard to the float32 accumulator. The cross-device sum then runs in
+#     that dtype, so the gradient changes in its low bits.
+#   chunk_f32: cast the gradient to float32 before the reduce-scatter: the same
+#     float32 sums as off in another order, at twice the wire bytes of chunk
+#     for a bfloat16 gradient.
+#   chunk_unroll: chunk with the chunk loop unrolled, so that the scheduler can
+#     overlap one chunk's reduce-scatter with the next chunk's matmuls.
+#
+# Logical names of the hidden states' batch and length axes. When the active
+# flax logical-axis rules (MaxText's) map them, the head uses that layout.
+_LOGICAL_BATCH_AXIS = "activation_batch"
+_LOGICAL_LENGTH_AXIS = "activation_length"
+
+
+# Fused scoring for the sharded head: `sharded_head="fused"`.
+#
+# With "local" the head scores each chunk with `selective_log_softmax` (and
+# `compute_entropy_from_logits`), and its backward differentiates that with
+# `jax.vjp`. At a 248,320-entry vocabulary two parts of it cost more than the
+# arithmetic:
+#   * The target logit is a `take_along_axis` gather. On TPU, XLA writes an f32
+#     copy of the [chunk, vocab] logits for SparseCore to gather the targets
+#     from, and the transpose of the gather is a scatter-add: an f32
+#     [chunk, vocab] cotangent, a flattened copy of it, a sort of the indices, a
+#     SparseCore scatter and a copy back to bf16, per chunk.
+#   * The backward recomputes the logsumexp's max and exp-sum, and the entropy
+#     recomputes the same reductions, plus one more exp pass, in the forward.
+# "fused" scores a chunk in one pass over its logits (`_head_logps_stats`): the
+# target logit by a one-hot select-sum, the max and exp-sum once, the entropy
+# from the same exponentials, and the max and exp-sum kept for the backward
+# (8 bytes per token). When only the log-probs have a cotangent, as in GRPO,
+# whose loss stops the entropy's gradient, the backward forms the logits'
+# cotangent in one elementwise pass over the recomputed logits
+# (`_head_logps_cotangent`): no f32 [chunk, vocab] intermediate, no scatter and
+# no reductions. An entropy cotangent takes the "local" backward.
+# The log-probs and the logits' cotangent are the f32 operations of the "local"
+# path in the same order. The exp-sum, though, is reduced in a different fusion
+# (with the entropy's sum, when the entropy is returned), and XLA may order
+# that reduction differently, so the log-probs and the gradients can differ
+# from "local" in their last bits. The entropy is computed by another formula
+# and differs in its last bits.
+
+
+def _target_hit(
+    ids: jax.Array, shape: tuple[int, ...]
+) -> tuple[jax.Array, jax.Array]:
+  """One-hot of `ids` over the last axis of `shape`, as take_along_axis reads it.
+
+  Args:
+    ids: [...] target ids.
+    shape: Shape [..., V] of the logits the ids index.
+
+  Returns:
+    (hit, valid): `hit[..., v]` is True where v is the target, a negative id
+    counting from the end as in take_along_axis; `valid` is False for an id
+    outside [-V, V), which take_along_axis's default "fill" mode reads as NaN
+    and whose scatter, in its transpose, drops the cotangent.
+  """
+  vocab = shape[-1]
+  ids = jnp.where(ids < 0, ids + vocab, ids)  # take_along_axis wraps negatives
+  hit = (
+      jax.lax.broadcasted_iota(ids.dtype, shape, len(shape) - 1)
+      == ids[..., None]
+  )
+  return hit, (ids >= 0) & (ids < vocab)
+
+
+def _head_logps_stats(
+    logits: jax.Array, ids: jax.Array, with_entropy: bool
+) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array]:
+  """`selective_log_softmax` (and the entropy) of a chunk, keeping max and sum.
+
+  Args:
+    logits: [..., V] logits, as `selective_log_softmax` receives them.
+    ids: [...] target ids.
+    with_entropy: Also compute the entropy of `compute_entropy_from_logits`.
+
+  Returns:
+    (logps, entropy, m, s): `selective_log_softmax(logits, ids)` by the same f32
+    operations; the entropy of `compute_entropy_from_logits(logits)` up to f32
+    rounding, or None; and the logsumexp's per-token max `m` and exp-sum `s`
+    (f32 [...]) for `_head_logps_cotangent`.
+  """
+  x = _sanitize_logits_f32(logits)
+  # jax.nn.logsumexp(x, axis=-1), op for op (jax/_src/ops/special.py, b=None),
+  # with its max and exp-sum kept. The max is a stop_gradient there too.
+  amax = jnp.max(x, axis=-1, initial=-jnp.inf)
+  m = jax.lax.stop_gradient(
+      jax.lax.select(jnp.isfinite(amax), amax, jax.lax.full_like(amax, 0))
+  )
+  shifted = x - m[..., None]
+  e = jnp.exp(shifted)
+  s = jnp.abs(jnp.sum(e, axis=-1))
+  log_s = jnp.log(s)
+  # The target logit as a select-sum over the one-hot. It has one non-zero term,
+  # so it is exactly the gathered value, and its transpose is a select instead
+  # of take_along_axis's scatter-add.
+  hit, valid = _target_hit(ids, x.shape)
+  target = jnp.sum(jnp.where(hit, x, 0.0), axis=-1)
+  target = jnp.where(valid, target, jnp.nan)
+  logps = target - (log_s + m)
+  entropy = None
+  if with_entropy:
+    # The entropy from the same exponentials, so the whole forward is one pass
+    # over the logits: with p = e / s, -sum(p * log p) = log(s) - sum(e * (x -
+    # m)) / s. compute_entropy_from_logits reaches the same value through a
+    # second log_softmax and a second exp pass. The entropy is a metric here:
+    # GRPO's loss stops its gradient, and an entropy with a cotangent takes the
+    # autodiff backward.
+    entropy = log_s - jnp.sum(e * shifted, axis=-1) / s
+  return logps, entropy, m, s
+
+
+def _head_logps_cotangent(
+    logits: jax.Array,
+    ids: jax.Array,
+    g: jax.Array,
+    m: jax.Array,
+    s: jax.Array,
+) -> jax.Array:
+  """Cotangent of `logits` for `selective_log_softmax(logits, ids)` and `g`.
+
+  What `jax.vjp` of `selective_log_softmax` computes, as one elementwise
+  expression. With x the sanitized f32 logits from `_sanitize_logits_f32`,
+  autodiff adds the transpose of the gather (a scatter-add of g into zeros) to
+  the transpose of the logsumexp (sub -> -g, log -> divide by s, abs ->
+  unchanged for s > 0, reduce_sum -> broadcast, exp -> multiply by exp(x - m))
+  and applies the VJP gate of `_sanitize_logits_f32`. Here the scatter is a
+  select on the one-hot, which puts the same g at the target and zeros
+  elsewhere; the other operations are the same f32 operations in the same
+  order, with the max `m` and exp-sum `s` that `_head_logps_stats` kept.
+
+  Args:
+    logits: [..., V] logits, as `selective_log_softmax` received them.
+    ids: [...] target ids.
+    g: [...] cotangent of the log-probs.
+    m: [...] max from `_head_logps_stats`.
+    s: [...] exp-sum from `_head_logps_stats`.
+
+  Returns:
+    f32 [..., V] cotangent of `logits`.
+  """
+  x = _sanitize_logits_f32(logits)
+  logits_f32 = logits.astype(jnp.float32)
+  # Exact VJP gate of `_sanitize_logits_f32`: NaN -> 0 (via `where`); JAX's
+  # `clip` (`min(max(x, -1e9), 1e9)`) gives 0.5 at exact `±1e9` ties, 0 outside
+  # `[-1e9, 1e9]`, and 1 strictly inside.
+  gate = jnp.where(
+      jnp.isnan(logits_f32) | (logits_f32 < -1e9) | (logits_f32 > 1e9),
+      0.0,
+      jnp.where((logits_f32 == -1e9) | (logits_f32 == 1e9), 0.5, 1.0),
+  )
+  hit, _ = _target_hit(ids, x.shape)
+  g = g.astype(jnp.float32)
+  d_x = jnp.where(hit, g[..., None], 0.0) + (-g / s)[..., None] * jnp.exp(
+      x - m[..., None]
+  )
+  return d_x * gate
+
+
+def _mesh_axes(entry: str | Sequence[str] | None) -> tuple[str, ...]:
+  if entry is None:
+    return ()
+  if isinstance(entry, str):
+    return (entry,)
+  return tuple(entry)
+
+
+def _token_partition(
+    mesh: jax.sharding.AbstractMesh, batch: int, seq_len: int
+) -> (
+    tuple[
+        tuple[str, ...],
+        tuple[str, ...],
+        Literal["logical-axis-rules", "mesh-order"],
+    ]
+    | None
+):
+  """Mesh axes sharding the [batch, seq] dims of the hidden states.
+
+  Every mesh axis of size > 1 must shard one of the two, so that every device
+  holds distinct tokens and the gradient sum runs over all devices. Tries the
+  layout the active flax logical-axis rules give `activation_batch` and
+  `activation_length`, then one greedy pass over the mesh axes in mesh order:
+  each axis of size > 1 shards the batch if the batch still divides, else the
+  sequence if it still divides, else the pass fails.
+
+  Returns:
+    (batch_axes, seq_axes, source), with source "logical-axis-rules" or
+    "mesh-order"; or None if both steps fail. The greedy pass can miss a
+    layout that exists.
+
+  Args:
+    mesh: Abstract mesh to shard tokens across.
+    batch: Global batch size of the packed rows.
+    seq_len: Sequence length of the packed rows.
+  """
+  sizes = dict(mesh.shape)
+  nontrivial = {a for a, n in sizes.items() if n > 1}
+
+  def valid(b, s):
+    if set(b) & set(s) or not set(b + s) <= set(sizes):
+      return False
+    if not nontrivial <= set(b + s):
+      return False
+    return (
+        batch % math.prod(sizes[a] for a in b) == 0
+        and seq_len % math.prod(sizes[a] for a in s) == 0
+    )
+
+  rules = flax.linen.get_logical_axis_rules()
+  if rules:
+    spec = flax.linen.logical_to_mesh_axes(
+        (_LOGICAL_BATCH_AXIS, _LOGICAL_LENGTH_AXIS), rules
+    )
+    if spec is not None:
+      b, s = _mesh_axes(spec[0]), _mesh_axes(spec[1])
+      if valid(b, s):
+        return b, s, "logical-axis-rules"
+  b, s = [], []
+  for a in mesh.axis_names:
+    n = sizes[a]
+    if n == 1:
+      continue
+    if batch % (math.prod(sizes[x] for x in b) * n) == 0:
+      b.append(a)
+    elif seq_len % (math.prod(sizes[x] for x in s) * n) == 0:
+      s.append(a)
+    else:
+      return None
+  return tuple(b), tuple(s), "mesh-order"
+
+
+def _head_parameters(
+    graphdef: nnx.GraphDef,
+    treedef: jax.tree_util.PyTreeDef,
+    abstract_leaves: Sequence[jax.ShapeDtypeStruct],
+    hidden_struct: jax.ShapeDtypeStruct,
+) -> dict[int, np.dtype]:
+  """Leaves `compute_final_logits` reads, mapped to the dtype to gather in.
+
+  A leaf whose every use is a cast to one narrower float dtype (MaxText casts an
+  fp32 vocab table to bf16 before the dot) is gathered after that cast, which is
+  what XLA already does for the gather inside `compute_chunked_logps`.
+
+  Args:
+    graphdef: Model graph definition for reconstructing the head module.
+    treedef: PyTree structure of the model state leaves.
+    abstract_leaves: Abstract parameter leaves of the model state.
+    hidden_struct: Abstract shape/dtype of the chunked hidden states input.
+
+  Returns:
+    {index into `abstract_leaves`: dtype to gather that leaf in}, for every
+    leaf `compute_final_logits` reads that `use_dtypes` sees. A leaf read only
+    through an output of an inner call (for example an identity `jax.jit`,
+    `jax.checkpoint` or `custom_jvp`) is missed; see `use_dtypes`.
+  """
+
+  def head(leaves, hs):
+    model = nnx.merge(graphdef, jax.tree.unflatten(treedef, leaves))
+    return model.compute_final_logits(hs)
+
+  closed = jax.make_jaxpr(head)(list(abstract_leaves), hidden_struct)
+  closed_cls = type(closed)
+  jaxpr = closed.jaxpr
+  jaxpr_cls = type(jaxpr)
+
+  def use_dtypes(sub_jaxpr, var) -> set[np.dtype]:
+    # Recurses into an equation's inner jaxpr (its `jaxpr` or `call_jaxpr`
+    # param) when that jaxpr has one input per equation input. Known gap: a
+    # pass-through output records no use.
+    out: set[np.dtype] = set()
+    for eqn in sub_jaxpr.eqns:
+      for k, v in enumerate(eqn.invars):
+        if v is not var:
+          continue
+        if eqn.primitive.name == "convert_element_type":
+          out.add(jnp.dtype(eqn.params["new_dtype"]))
+          continue
+        # `jaxpr` and `call_jaxpr` are JAX IR eqn.params keys, not a Tunix
+        # contract.
+        inner = None
+        for key in ("jaxpr", "call_jaxpr"):
+          if key in eqn.params:
+            inner = eqn.params[key]
+            break
+        if isinstance(inner, closed_cls):
+          inner = inner.jaxpr
+        if isinstance(inner, jaxpr_cls) and len(inner.invars) == len(
+            eqn.invars
+        ):
+          out |= use_dtypes(inner, inner.invars[k])
+        elif isinstance(var.aval, jax.core.ShapedArray):
+          out.add(jnp.dtype(var.aval.dtype))
+        else:
+          raise TypeError(
+              f"Expected ShapedArray aval for jaxpr var, got {type(var.aval)}."
+          )
+    return out
+
+  out: dict[int, np.dtype] = {}
+  for i, var in enumerate(jaxpr.invars[: len(abstract_leaves)]):
+    dtypes = use_dtypes(jaxpr, var)
+    if not dtypes:
+      continue
+    own = jnp.dtype(abstract_leaves[i].dtype)
+    dtype = next(iter(dtypes)) if len(dtypes) == 1 else own
+    narrower = (
+        jnp.issubdtype(dtype, jnp.floating) and dtype.itemsize < own.itemsize
+    )
+    out[i] = dtype if narrower else own
+  return out
+
+
+def maybe_compute_sharded_chunked_logps(
+    model: nnx.Module,
+    hidden_states: jax.Array,
+    input_tokens: jax.Array,
+    temperature: float,
+    chunk_size: int,
+    return_entropy: bool,
+    *,
+    mode: ShardedHeadMode,
+    grad_scatter: HeadGradScatterMode | None,
+) -> tuple[jax.Array, jax.Array | None] | None:
+  """`compute_chunked_logps` for packed rows, with a shard_map'ed vocab head.
+
+  With `mode="fused"`, chunks are scored by `_head_logps_stats`, and a backward
+  in which only the log-probs have a cotangent forms the logits' cotangent with
+  `_head_logps_cotangent` (see the comment above `_target_hit`).
+
+  Returns None, after logging
+  "[logps-head] sharded head off, using compute_chunked_logps: <reason>", when:
+    * no mesh is set with `jax.set_mesh` (a legacy `with mesh:` sets none);
+    * `_token_partition` finds no token layout;
+    * `compute_final_logits` reads no model state;
+    * a head parameter has no dimension divisible by the number of devices
+      (a scalar parameter never has one).
+  Some other unsupported inputs raise instead of falling back, for example, on
+  a mesh with Explicit axes, or an input whose sharding differs from the head's
+  `in_specs` (inside `jax.shard_map`). Sequence axes are used in mesh order, so
+  logical-axis rules that list them in another order reshard the input.
+
+  Args:
+    model: The merged model; must expose `compute_final_logits`.
+    hidden_states: [B, T, H], the model output for every position.
+    input_tokens: [B, T] token ids; position t is scored from position t - 1.
+    temperature: Sampling temperature the logits are divided by (0 or 1: none).
+    chunk_size: Sequence positions per scan step on each device, capped at the
+      length of the device's block of the sequence.
+    return_entropy: Whether to also return the per-token entropy.
+    mode: Sharded head mode (`"local"` or `"fused"`).
+    grad_scatter: Optional per-chunk head gradient reduce-scatter mode
+      (`"chunk"`, `"chunk_f32"`, or `"chunk_unroll"`). When set, the backward
+      reduce-scatters each chunk's parameter gradient inside the chunk loop
+      instead of accumulating full-size float32 gradients, and logs one
+      "[logps-head] table-gradient scatter <mode>: ..." warning per trace.
+
+  Returns:
+    None, or `(per_token_logps, entropy)` for packed rows: per-token
+    log-probs [B, T] whose index j scores `input_tokens[:, j]` from
+    `hidden_states[:, j - 1]` (index 0 is 0), plus the entropy [B, T] if
+    `return_entropy` (or `None` otherwise).
+  """
+
+  def fallback(reason: str) -> None:
+    logging.warning(
+        "[logps-head] sharded head off, using compute_chunked_logps: %s", reason
+    )
+    if grad_scatter is not None:
+      logging.warning(
+          "[logps-head] head_grad_scatter=%s has no effect: the sharded head"
+          " is off",
+          grad_scatter,
+      )
+    return None
+
+  mesh = jax.sharding.get_abstract_mesh()
+  if mesh.empty:
+    return fallback("no mesh in context (jax.set_mesh)")
+  batch, seq_len, hidden_dim = hidden_states.shape
+  partition = _token_partition(mesh, batch, seq_len)
+  if partition is None:
+    return fallback(f"no token layout for {batch}x{seq_len} on {mesh.shape}")
+  batch_axes, seq_axes, layout_source = partition
+  # `jax.lax.ppermute` numbers the sequence shards in mesh order, so the specs
+  # list the sequence axes in mesh order too. A rule that lists them in another
+  # order then costs a reshard on entry instead of shifting tokens across the
+  # wrong shards.
+  seq_axes = tuple(a for a in mesh.axis_names if a in seq_axes)
+  gather_axes = tuple(a for a in mesh.axis_names if mesh.shape[a] > 1)
+  num_devices = math.prod(mesh.shape[a] for a in gather_axes)
+  local_batch = batch // math.prod(mesh.shape[a] for a in batch_axes)
+  local_len = seq_len // math.prod(mesh.shape[a] for a in seq_axes)
+  chunk = min(chunk_size, local_len)
+
+  graphdef, state = nnx.split(model)
+  leaves, treedef = jax.tree.flatten(state)
+  abstract = [
+      jax.ShapeDtypeStruct(jnp.shape(x), jnp.result_type(x)) for x in leaves
+  ]
+  head = _head_parameters(
+      graphdef,
+      treedef,
+      abstract,
+      jax.ShapeDtypeStruct(
+          (local_batch, chunk, hidden_dim), hidden_states.dtype
+      ),
+  )
+  if not head:
+    return fallback("compute_final_logits reads no model state")
+  head_index = sorted(head)
+  params = [leaves[i] for i in head_index]
+  gather_dtypes = [head[i] for i in head_index]
+  gather_dims = []
+  for p in params:
+    dim = next((d for d, n in enumerate(p.shape) if n % num_devices == 0), None)
+    if dim is None:
+      return fallback(
+          f"head parameter {p.shape} not divisible by {num_devices}"
+      )
+    gather_dims.append(dim)
+  param_dtypes = [jnp.result_type(p) for p in params]
+  num_out = 2 if return_entropy else 1
+  fused = mode == "fused"
+  logging.info(
+      "[logps-head] sharded head %s: tokens batch=%s seq=%s (%s), %dx%d local"
+      " tokens in %d steps of %d; gathers %s over %s",
+      mode,
+      batch_axes,
+      seq_axes,
+      layout_source,
+      local_batch,
+      local_len,
+      -(-local_len // chunk),  # ceil(local_len / chunk) scan steps
+      chunk,
+      [(p.shape, str(d)) for p, d in zip(params, gather_dtypes)],
+      gather_axes,
+  )
+  grad_shard_shapes = [
+      tuple(n // num_devices if k == d else n for k, n in enumerate(p.shape))
+      for p, d in zip(params, gather_dims)
+  ]
+  if grad_scatter is not None:
+    logging.warning(
+        "[logps-head] table-gradient scatter %s: each of the %d chunks'"
+        " parameter gradients is reduce-scattered over %s inside the backward's"
+        " chunk loop (wire %s), accumulated in float32 shards %s%s",
+        grad_scatter,
+        -(-local_len // chunk),
+        gather_axes,
+        "float32"
+        if grad_scatter == "chunk_f32"
+        else [str(d) for d in gather_dtypes],
+        grad_shard_shapes,
+        "; chunk loop unrolled" if grad_scatter == "chunk_unroll" else "",
+    )
+
+  def merged(full):
+    # Only the head leaves carry values. The others stay ShapeDtypeStruct
+    # placeholders, which compute_final_logits never reads (_head_parameters
+    # found the leaves it reads).
+    values = list(abstract)
+    for i, x in zip(head_index, full):
+      values[i] = x
+    return nnx.merge(graphdef, jax.tree.unflatten(treedef, values))
+
+  def chunk_logits(full, hs):
+    # The f32 logits a chunk is scored from.
+    logits = merged(full).compute_final_logits(hs).astype(jnp.float32)
+    if temperature != 0.0 and temperature != 1.0:
+      logits /= temperature
+    return logits
+
+  def chunk_outputs(full, hs, ids, with_entropy):
+    logits = chunk_logits(full, hs)
+    logps = selective_log_softmax(logits, ids)
+    if with_entropy:
+      return logps, compute_entropy_from_logits(logits)
+    return (logps,)
+
+  def gather(p, dim, dtype):
+    p = p.astype(dtype)
+    if not gather_axes:
+      return p
+    return jax.lax.all_gather(p, gather_axes, axis=dim, tiled=True)
+
+  def scatter(g, dim):
+    if not gather_axes:
+      return g
+    return jax.lax.psum_scatter(
+        g, gather_axes, scatter_dimension=dim, tiled=True
+    )
+
+  # `grad_scatter` on: the chunk loop's carry is each parameter's float32
+  # shard, and each chunk's gradient is reduce-scattered (in float32 for
+  # chunk_f32, else in the dtype it arrives in) and added to it.
+  def chunk_grad_acc_init():
+    return tuple(jnp.zeros(s, jnp.float32) for s in grad_shard_shapes)
+
+  def chunk_grad_acc_add(acc, d_full):
+    out = []
+    for a, g, d in zip(acc, d_full, gather_dims):
+      if grad_scatter == "chunk_f32":
+        g = g.astype(jnp.float32)
+      # The barrier keeps XLA's while-loop all-reduce code motion from moving
+      # the reduce-scatter after the loop, which would bring back the full-size
+      # accumulator (and, with the cast below, fails a RET_CHECK on TPU).
+      shard = jax.lax.optimization_barrier(scatter(g, d))
+      out.append(a + shard.astype(jnp.float32))
+    return tuple(out)
+
+  chunk_scan_kwargs = (
+      {"unroll": True} if grad_scatter == "chunk_unroll" else {}
+  )
+
+  def chunk_outputs_fused(full, hs, ids, with_stats):
+    # `chunk_outputs` for "fused", plus each token's max and exp-sum when the
+    # backward will need them.
+    logps, entropy, m, s = _head_logps_stats(
+        chunk_logits(full, hs), ids, return_entropy
+    )
+    outs = (logps, entropy) if return_entropy else (logps,)
+    return outs + (m, s) if with_stats else outs
+
+  def scan_forward(full, h, t, with_stats=False):
+    def step(bufs, i):
+      start = i * chunk
+      hs = jax.lax.dynamic_slice_in_dim(h, start, chunk, axis=1)
+      ids = jax.lax.dynamic_slice_in_dim(t, start, chunk, axis=1)
+      if fused:
+        outs = chunk_outputs_fused(full, hs, ids, with_stats)
+      else:
+        outs = chunk_outputs(full, hs, ids, return_entropy)
+      bufs = tuple(
+          jax.lax.dynamic_update_slice_in_dim(b, o, start, axis=1)
+          for b, o in zip(bufs, outs)
+      )
+      return bufs, None
+
+    num_bufs = num_out + (2 if with_stats else 0)
+    bufs = tuple(jnp.zeros(t.shape, jnp.float32) for _ in range(num_bufs))
+    bufs, _ = jax.lax.scan(step, bufs, jnp.arange(h.shape[1] // chunk))
+    return bufs
+
+  @jax.custom_vjp
+  def head_local(h, t, *ps):
+    full = [
+        gather(p, d, dt) for p, d, dt in zip(ps, gather_dims, gather_dtypes)
+    ]
+    return scan_forward(full, h, t)
+
+  def head_local_fwd(h, t, *ps):
+    # With symbolic_zeros=True the inputs arrive as CustomVJPPrimal wrappers,
+    # hence `.value`. Their `.perturbed` flags are ignored, so the backward
+    # builds the f32 accumulator even for a frozen head. The gathered
+    # parameters are the residuals: the backward reuses them instead of
+    # gathering again.
+    h, t = h.value, t.value
+    ps = [p.value for p in ps]
+    full = [
+        gather(p, d, dt) for p, d, dt in zip(ps, gather_dims, gather_dtypes)
+    ]
+    if fused:
+      # Also keep the max and exp-sum of every token (f32 [B, T] each).
+      bufs = scan_forward(full, h, t, with_stats=True)
+      return bufs[:num_out], (h, t, tuple(full), bufs[num_out:])
+    return scan_forward(full, h, t), (h, t, tuple(full))
+
+  def bwd_fused(h, t, full, stats, d_logps):
+    # The "local" backward's token chunks, with the logits' cotangent formed in
+    # one pass (`_head_logps_cotangent`) from the forward's max and exp-sum
+    # instead of by autodiff of `selective_log_softmax` (a scatter-add and f32
+    # [chunk, vocab] copies). The table and hidden-state cotangents still come
+    # from `jax.vjp` of `compute_final_logits` and are accumulated as there.
+    m_all, s_all = stats
+    scaled = temperature != 0.0 and temperature != 1.0
+
+    def step(carry, i):
+      acc, dh = carry
+      start = i * chunk
+      hs = jax.lax.dynamic_slice_in_dim(h, start, chunk, axis=1)
+      ids = jax.lax.dynamic_slice_in_dim(t, start, chunk, axis=1)
+      g = jax.lax.dynamic_slice_in_dim(d_logps, start, chunk, axis=1)
+      m = jax.lax.dynamic_slice_in_dim(m_all, start, chunk, axis=1)
+      s = jax.lax.dynamic_slice_in_dim(s_all, start, chunk, axis=1)
+      raw, vjp = jax.vjp(
+          lambda full_, hs_: merged(full_).compute_final_logits(hs_),
+          list(full),
+          hs,
+      )
+      # `chunk_logits` on `raw`, the logits' cotangent, then the transposes of
+      # the temperature division (a division) and of `astype(float32)` (a
+      # cast).
+      logits = raw.astype(jnp.float32)
+      if scaled:
+        logits /= temperature
+      d_logits = _head_logps_cotangent(logits, ids, g, m, s)
+      if scaled:
+        d_logits /= temperature
+      # Do not place an `optimization_barrier` on `d_logits`: on TPU (H=4096,
+      # V=248320, bf16 table, chunk=1024), omitting the barrier still cuts temp
+      # HBM by 1.89 GiB vs "local" (6.65 GiB vs 8.54 GiB), and although a
+      # barrier saves another 0.47 GiB and avoids recomputing the cotangent
+      # across both gradient matmuls (+50% transcendentals without it),
+      # XLA:TPU `Bfloat16Propagation` demotes a barrier-materialized cotangent
+      # to bf16, increasing bf16 gradient error vs an f32 reference by 1.5-2x.
+      d_logits = d_logits.astype(raw.dtype)
+      d_full, d_hs = vjp(d_logits)
+      if grad_scatter is None:
+        acc = tuple(a + gg.astype(jnp.float32) for a, gg in zip(acc, d_full))
+      else:
+        acc = chunk_grad_acc_add(acc, d_full)
+      dh = jax.lax.dynamic_update_slice_in_dim(
+          dh, d_hs.astype(dh.dtype), start, axis=1
+      )
+      return (acc, dh), None
+
+    if grad_scatter is None:
+      acc = tuple(jnp.zeros(f.shape, jnp.float32) for f in full)
+      (acc, dh), _ = jax.lax.scan(
+          step, (acc, jnp.zeros_like(h)), jnp.arange(h.shape[1] // chunk)
+      )
+      acc = [scatter(a, d) for a, d in zip(acc, gather_dims)]
+    else:
+      (acc, dh), _ = jax.lax.scan(
+          step,
+          (chunk_grad_acc_init(), jnp.zeros_like(h)),
+          jnp.arange(h.shape[1] // chunk),
+          **chunk_scan_kwargs,
+      )
+    return (dh, None, *[a.astype(dt) for a, dt in zip(acc, param_dtypes)])
+
+  def head_local_bwd(res, cts):
+    if fused:
+      h, t, full, stats = res
+    else:
+      h, t, full = res
+      stats = None
+    d_logps = cts[0]
+    use_logps = not isinstance(d_logps, SymbolicZero)
+    use_entropy = return_entropy and not isinstance(cts[1], SymbolicZero)
+    if not (use_logps or use_entropy):
+      shard_shapes = [
+          tuple(
+              n // num_devices if k == d else n for k, n in enumerate(f.shape)
+          )
+          for f, d in zip(full, gather_dims)
+      ]
+      zeros = [jnp.zeros(s, dt) for s, dt in zip(shard_shapes, param_dtypes)]
+      return (jnp.zeros_like(h), None, *zeros)
+    if stats is not None and use_logps and not use_entropy:
+      # An entropy with a cotangent (a loss that differentiates the entropy)
+      # takes the autodiff backward below, which is the "local" backward
+      # exactly.
+      return bwd_fused(h, t, full, stats, d_logps)
+
+    def step(carry, i):
+      acc, dh = carry
+      start = i * chunk
+      hs = jax.lax.dynamic_slice_in_dim(h, start, chunk, axis=1)
+      ids = jax.lax.dynamic_slice_in_dim(t, start, chunk, axis=1)
+      cot = []
+      if use_logps:
+        cot.append(jax.lax.dynamic_slice_in_dim(d_logps, start, chunk, axis=1))
+      if use_entropy:
+        cot.append(jax.lax.dynamic_slice_in_dim(cts[1], start, chunk, axis=1))
+
+      def outputs_fn(full_, hs_):
+        # Exactly the outputs that have a cotangent in `cot`, in that order.
+        outs = chunk_outputs(full_, hs_, ids, use_entropy)
+        return outs if use_logps else outs[1:]
+
+      _, vjp = jax.vjp(outputs_fn, list(full), hs)
+      d_full, d_hs = vjp(tuple(cot))
+      if grad_scatter is None:
+        acc = tuple(a + g.astype(jnp.float32) for a, g in zip(acc, d_full))
+      else:
+        acc = chunk_grad_acc_add(acc, d_full)
+      dh = jax.lax.dynamic_update_slice_in_dim(
+          dh, d_hs.astype(dh.dtype), start, axis=1
+      )
+      return (acc, dh), None
+
+    if grad_scatter is None:
+      acc = tuple(jnp.zeros(f.shape, jnp.float32) for f in full)
+      (acc, dh), _ = jax.lax.scan(
+          step, (acc, jnp.zeros_like(h)), jnp.arange(h.shape[1] // chunk)
+      )
+      acc = [scatter(a, d) for a, d in zip(acc, gather_dims)]
+    else:
+      (acc, dh), _ = jax.lax.scan(
+          step,
+          (chunk_grad_acc_init(), jnp.zeros_like(h)),
+          jnp.arange(h.shape[1] // chunk),
+          **chunk_scan_kwargs,
+      )
+    d_params = [a.astype(dt) for a, dt in zip(acc, param_dtypes)]
+    return (dh, None, *d_params)
+
+  head_local.defvjp(head_local_fwd, head_local_bwd, symbolic_zeros=True)
+
+  seq_shards = math.prod(mesh.shape[a] for a in seq_axes)
+
+  def neighbour(x, step):
+    """`x` of the sequence shard `step` places later; zeros past either end."""
+    if seq_shards == 1:
+      return jnp.zeros_like(x)
+    perm = [
+        (i, i - step) for i in range(seq_shards) if 0 <= i - step < seq_shards
+    ]
+    return jax.lax.ppermute(x, seq_axes, perm)
+
+  def local(h, tok, *ps):
+    # Position t predicts token t + 1; a shard's last position predicts the
+    # next shard's first token. The sequence's last position has no next
+    # token: its target is token id 0 (`neighbour` returns zeros past the last
+    # shard) and its score is dropped by the output shift below. Both one-token
+    # shifts are explicit collective-permutes, so neither depends on how XLA
+    # partitions a shift of a sequence-sharded array.
+    t = jnp.concatenate([tok[:, 1:], neighbour(tok[:, :1], 1)], axis=1)
+    pad = -h.shape[1] % chunk  # up to the next multiple of chunk
+    if pad:
+      h = jnp.pad(h, ((0, 0), (0, pad), (0, 0)))
+      t = jnp.pad(t, ((0, 0), (0, pad)))
+    outs = [o[:, : o.shape[1] - pad] for o in head_local(h, t, *ps)]
+    # Index j holds token j's log-prob (scored at position j - 1); index 0 is 0.
+    return tuple(
+        jnp.concatenate([neighbour(o[:, -1:], -1), o[:, :-1]], axis=1)
+        for o in outs
+    )
+
+  P = jax.sharding.PartitionSpec  # pylint: disable=invalid-name
+  token_spec = P(batch_axes or None, seq_axes or None)
+  in_specs = (
+      P(batch_axes or None, seq_axes or None, None),
+      token_spec,
+      *[
+          P(*[gather_axes if k == d else None for k in range(p.ndim)])
+          for p, d in zip(params, gather_dims)
+      ],
+  )
+  # Zero non-finite hidden states, as compute_chunked_logps does.
+  hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0.0)
+  outs = jax.shard_map(
+      local,
+      mesh=mesh,
+      in_specs=in_specs,
+      out_specs=(token_spec,) * num_out,
+      # The scan carries start as jnp.zeros, which the vma check types as the
+      # same on every device, while each chunk's outputs vary by device, so
+      # with the check lax.scan rejects the carry. Unchecked is still exact:
+      # every mesh axis of size > 1 is in every in and out spec, so the
+      # transpose adds no psum or division over a nontrivial axis.
+      check_vma=False,
+  )(hidden_states, input_tokens, *params)
+  return outs[0], (outs[1] if return_entropy else None)
+
+
 @nnx.jit(static_argnames=("pad_id", "eos_id", "stop_gradient"))
 def compute_score(
     model,
@@ -2039,11 +2862,7 @@ def compute_entropy_from_logits(logits: jax.Array) -> jax.Array:
   Returns:
     A JAX array of shape `[batch_size, seq_len]`, containing the entropy values.
   """
-  logits_f32 = jnp.where(
-      jnp.isnan(logits),
-      -1e9,
-      jnp.clip(logits.astype(jnp.float32), min=-1e9, max=1e9),
-  )
+  logits_f32 = _sanitize_logits_f32(logits)
   log_probs = jax.nn.log_softmax(logits_f32, axis=-1)
   return -jnp.sum(jnp.exp(log_probs) * log_probs, axis=-1)
 

@@ -123,6 +123,8 @@ class TrainerMainTest(absltest.TestCase):
     self.mock_create_trainer_factory.assert_called_once()
     worker_kwargs = self.mock_trainer_worker_cls.call_args.kwargs
     self.assertEqual(worker_kwargs["worker_id"], trainer.LOCAL_WORKER_ID)
+    self.assertIsNone(worker_kwargs["logps_sharded_head"])
+    self.assertIsNone(worker_kwargs["logps_head_grad_scatter"])
     self.assertIs(worker_kwargs["execution_context"], self.mock_mesh)
 
     self.mock_serve_worker.assert_awaited_once()

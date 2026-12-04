@@ -1590,6 +1590,8 @@ class RLEngine:
                 stop_gradient=True,
                 temperature=temperature,
                 chunk_size=self.cluster_config.training_config.compute_logps_chunk_size,
+                sharded_head=self.cluster_config.training_config.compute_logps_sharded_head,
+                head_grad_scatter=self.cluster_config.training_config.compute_logps_head_grad_scatter,
                 segment_ids=(
                     None
                     if dest_segment_ids is None

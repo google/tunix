@@ -62,6 +62,8 @@ def build_mock_trainer_worker(
       trainer_factory=lambda: fake_trainer,
       worker_id=worker_id_str,
       logps_chunk_size=int(rl_train["compute_logps_chunk_size"]),
+      logps_sharded_head=rl_train["compute_logps_sharded_head"],
+      logps_head_grad_scatter=rl_train["compute_logps_head_grad_scatter"],
       logps_micro_batch_size=int(rl_train["compute_logps_micro_batch_size"]),
   )
   return worker_service, fake_trainer

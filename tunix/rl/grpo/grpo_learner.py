@@ -125,13 +125,18 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
 
     # Workaround for passing in importance_sampling_algo as jax transforms
     # doesn't like partial functions with kwargs.
+    training_config = self.rl_engine.cluster_config.training_config
     loss_fn = lambda model, train_example, algo_config: policy_loss_fn(
         model,
         train_example,
         algo_config=self.algo_config,
         pad_id=self.rl_engine.rollout.pad_id(),
         eos_id=self.rl_engine.rollout.eos_id(),
-        compute_logps_chunk_size=self.rl_engine.cluster_config.training_config.compute_logps_chunk_size,
+        compute_logps_chunk_size=training_config.compute_logps_chunk_size,
+        compute_logps_sharded_head=training_config.compute_logps_sharded_head,
+        compute_logps_head_grad_scatter=(
+            training_config.compute_logps_head_grad_scatter
+        ),
     )
 
     self.rl_engine.actor_trainer.with_loss_fn(

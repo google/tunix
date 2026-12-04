@@ -494,6 +494,9 @@ def _finalize_dist_defaults(hp: cli_config.HyperParameters) -> None:
 
   rl_train = _mutable_section(hp, "rl_training_config")
   _sync_packed_token_budget(rl_train)
+  for key in ("compute_logps_sharded_head", "compute_logps_head_grad_scatter"):
+    if isinstance(rl_train[key], str) and not rl_train[key]:
+      rl_train[key] = None
   if rl_train["mini_batch_size"] is None:
     rl_train["mini_batch_size"] = int(hp.config["batch_size"])
   if not rl_train["checkpoint_root_directory"]:
@@ -1758,6 +1761,11 @@ def _validate_dist_invariants(
   _validate_fault_tolerance(hp)
   batch_size = int(hp.config["batch_size"])
   rl_train = hp.config_mapping("rl_training_config")
+  common_configs.validate_sharded_logps_head_options(
+      rl_train["compute_logps_chunk_size"],
+      rl_train["compute_logps_sharded_head"],
+      rl_train["compute_logps_head_grad_scatter"],
+  )
   mini_batch_size = int(rl_train["mini_batch_size"])
   if batch_size <= 0 or mini_batch_size <= 0:
     raise ValueError(

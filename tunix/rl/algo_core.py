@@ -20,6 +20,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.common import datatypes
 from tunix.rl import advantages as rl_advantages
 from tunix.rl import algorithm_config
 from tunix.rl import common
@@ -177,6 +178,10 @@ def ppo_policy_loss_fn(
     algo_config,
     pad_id,
     eos_id,
+    compute_logps_sharded_head: datatypes.ShardedHeadMode | None = None,
+    compute_logps_head_grad_scatter: (
+        datatypes.HeadGradScatterMode | None
+    ) = None,
     **kwargs,
 ) -> sft_utils.LossOutput:
   """PPO policy loss function."""
@@ -202,6 +207,8 @@ def ppo_policy_loss_fn(
       segment_ids=getattr(train_example, "segment_ids", None),
       segment_positions=getattr(train_example, "segment_positions", None),
       chunk_size=kwargs.get("compute_logps_chunk_size", 0),
+      sharded_head=compute_logps_sharded_head,
+      head_grad_scatter=compute_logps_head_grad_scatter,
   )
   if return_entropy:
     per_token_logps, token_entropy = outputs
@@ -441,6 +448,10 @@ def grpo_loss_fn(
     algo_config,
     pad_id,
     eos_id,
+    compute_logps_sharded_head: datatypes.ShardedHeadMode | None = None,
+    compute_logps_head_grad_scatter: (
+        datatypes.HeadGradScatterMode | None
+    ) = None,
     **kwargs,
 ) -> sft_utils.LossOutput:
   """GRPO loss function.
@@ -513,6 +524,8 @@ def grpo_loss_fn(
       segment_positions=getattr(train_example, "segment_positions", None),
       temperature=algo_config.temperature,
       chunk_size=kwargs.get("compute_logps_chunk_size", 0),
+      sharded_head=compute_logps_sharded_head,
+      head_grad_scatter=compute_logps_head_grad_scatter,
       routed_experts=getattr(train_example, "routed_experts", None),
       token_mask=token_mask,
       topk_token_ids=topk_token_ids,

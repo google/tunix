@@ -172,6 +172,8 @@ rl_training_config:
   train_micro_batch_size: 1
   compute_logps_micro_batch_size: 1
   compute_logps_chunk_size: 0
+  compute_logps_sharded_head: null
+  compute_logps_head_grad_scatter: null
   actor_optimizer_config:
     learning_rate: 2.0e-7
     opt_type: "adamw"

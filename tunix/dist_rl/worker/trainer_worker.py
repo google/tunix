@@ -31,6 +31,8 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.common import configs as common_configs
+from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.worker import abstract_worker
@@ -125,6 +127,12 @@ def _wrap_policy_loss_fn(
       algo_config: algorithm_config.AlgorithmConfig,
       pad_id: int,
       eos_id: int,
+      compute_logps_sharded_head: (
+          common_datatypes.ShardedHeadMode | None
+      ) = None,
+      compute_logps_head_grad_scatter: (
+          common_datatypes.HeadGradScatterMode | None
+      ) = None,
       **kwargs: Any,
   ) -> sft_utils.LossOutput:
     graphdef, state = nnx.split(model)
@@ -148,6 +156,8 @@ def _wrap_policy_loss_fn(
             segment_positions=train_example.segment_positions,
             temperature=temperature,
             chunk_size=kwargs.get("compute_logps_chunk_size", 0),
+            sharded_head=compute_logps_sharded_head,
+            head_grad_scatter=compute_logps_head_grad_scatter,
             routed_experts=train_example.routed_experts,
         ),
     )
@@ -227,6 +237,8 @@ def _compute_per_token_logps(
     payload: datatypes.LogprobsScoringPayload,
     *,
     chunk_size: int,
+    sharded_head: common_datatypes.ShardedHeadMode | None = None,
+    head_grad_scatter: common_datatypes.HeadGradScatterMode | None = None,
 ) -> jax.Array:
   """Computes per-token log-probabilities on the read-only model copy.
 
@@ -237,6 +249,9 @@ def _compute_per_token_logps(
       and optional packing/routing arrays.
     chunk_size: Sequence chunk size for computing log-probabilities (0 computes
       all at once).
+    sharded_head: Optional sharded vocab-head mode (`"local"` or `"fused"`).
+    head_grad_scatter: Optional per-chunk head-parameter gradient reduce-scatter
+      mode (`"chunk"`, `"chunk_f32"`, or `"chunk_unroll"`).
 
   Returns:
     A JAX Array containing the computed per-token log-probabilities.
@@ -263,6 +278,8 @@ def _compute_per_token_logps(
       ),
       temperature=payload.temperature,
       chunk_size=chunk_size,
+      sharded_head=sharded_head,
+      head_grad_scatter=head_grad_scatter,
       routed_experts=(
           None
           if payload.routed_experts is None
@@ -286,6 +303,10 @@ class TrainerWorker(abstract_worker.Worker):
       *,
       worker_id: str = "trainer_worker",
       logps_chunk_size: int = 0,
+      logps_sharded_head: common_datatypes.ShardedHeadMode | None = None,
+      logps_head_grad_scatter: (
+          common_datatypes.HeadGradScatterMode | None
+      ) = None,
       logps_micro_batch_size: int | None = None,
       execution_context: Any = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
@@ -300,6 +321,10 @@ class TrainerWorker(abstract_worker.Worker):
         a context manager (e.g., a JAX Mesh) to enter during trainer
         initialization and worker method execution.
       logps_chunk_size: Optionally chunk the vocab (final-logits) computation.
+      logps_sharded_head: Optional sharded vocab-head mode (`"local"` or
+        `"fused"`).
+      logps_head_grad_scatter: Optional per-chunk head-parameter gradient
+        reduce-scatter mode (`"chunk"`, `"chunk_f32"`, or `"chunk_unroll"`).
       logps_micro_batch_size: Row chunk size for `per_token_logps`. If `None`,
         the whole request is scored in one forward.
       otel_meter_provider: Optional OpenTelemetry MeterProvider override for
@@ -307,6 +332,9 @@ class TrainerWorker(abstract_worker.Worker):
       idle_clock: Optional monotonic clock override for device idle tracking in
         tests.
     """
+    common_configs.validate_sharded_logps_head_options(
+        logps_chunk_size, logps_sharded_head, logps_head_grad_scatter
+    )
     self._execution_context = execution_context
     self._trainer_factory = trainer_factory
     self._trainer: abstract_trainer.AbstractTrainer | None = None
@@ -315,6 +343,8 @@ class TrainerWorker(abstract_worker.Worker):
         None
     )
     self._logps_chunk_size = logps_chunk_size
+    self._logps_sharded_head = logps_sharded_head
+    self._logps_head_grad_scatter = logps_head_grad_scatter
     self._logps_micro_batch_size = logps_micro_batch_size
     self._is_running = False
     self._worker_id = worker_id
@@ -366,7 +396,10 @@ class TrainerWorker(abstract_worker.Worker):
           trainer = self._trainer_factory()
           trainer.with_fwd_only_fn(
               functools.partial(
-                  _compute_per_token_logps, chunk_size=self._logps_chunk_size
+                  _compute_per_token_logps,
+                  chunk_size=self._logps_chunk_size,
+                  sharded_head=self._logps_sharded_head,
+                  head_grad_scatter=self._logps_head_grad_scatter,
               )
           )
           if self._pending_loss_fn is not None:
@@ -507,10 +540,17 @@ class TrainerWorker(abstract_worker.Worker):
       gen_model_input_fn: Callable[[Any], dict[str, Any]] | None = None,
   ) -> None:
     """Applies chunking and installs the resolved loss (and optional adapter)."""
+    chunk_kwargs: dict[str, Any] = {}
     if self._logps_chunk_size and self._logps_chunk_size > 0:
-      loss_fn = functools.partial(
-          loss_fn, compute_logps_chunk_size=self._logps_chunk_size
+      chunk_kwargs["compute_logps_chunk_size"] = self._logps_chunk_size
+    if self._logps_sharded_head is not None:
+      chunk_kwargs["compute_logps_sharded_head"] = self._logps_sharded_head
+    if self._logps_head_grad_scatter is not None:
+      chunk_kwargs["compute_logps_head_grad_scatter"] = (
+          self._logps_head_grad_scatter
       )
+    if chunk_kwargs:
+      loss_fn = functools.partial(loss_fn, **chunk_kwargs)
     if self._trainer is None:
       self._pending_loss_fn = (loss_fn, has_aux)
       if gen_model_input_fn is not None:

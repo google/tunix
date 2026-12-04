@@ -395,6 +395,60 @@ class ConfigsTest(absltest.TestCase):
       ):
         configs.RolloutConfig(max_tokens_to_generate=bad_max_tokens)
 
+  def test_rl_training_config_sharded_head_options(self):
+    for sharded_head in ("local", "fused"):
+      for grad_scatter in (None, "chunk", "chunk_f32", "chunk_unroll"):
+        cfg = configs.RLTrainingConfig(
+            actor_optimizer=self.actor_optimizer,
+            eval_every_n_steps=1,
+            compute_logps_chunk_size=128,
+            compute_logps_sharded_head=sharded_head,
+            compute_logps_head_grad_scatter=grad_scatter,
+        )
+        self.assertEqual(cfg.compute_logps_sharded_head, sharded_head)
+        self.assertEqual(cfg.compute_logps_head_grad_scatter, grad_scatter)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        "compute_logps_sharded_head requires compute_logps_chunk_size",
+    ):
+      configs.RLTrainingConfig(
+          actor_optimizer=self.actor_optimizer,
+          eval_every_n_steps=1,
+          compute_logps_chunk_size=0,
+          compute_logps_sharded_head="fused",
+      )
+    with self.assertRaisesRegex(
+        ValueError, "compute_logps_head_grad_scatter requires"
+    ):
+      configs.RLTrainingConfig(
+          actor_optimizer=self.actor_optimizer,
+          eval_every_n_steps=1,
+          compute_logps_chunk_size=128,
+          compute_logps_head_grad_scatter="chunk",
+      )
+    for bad_head in ("", "invalid"):
+      with self.assertRaisesRegex(
+          ValueError, "Unknown compute_logps_sharded_head"
+      ):
+        configs.RLTrainingConfig(
+            actor_optimizer=self.actor_optimizer,
+            eval_every_n_steps=1,
+            compute_logps_chunk_size=128,
+            compute_logps_sharded_head=bad_head,  # type: ignore[arg-type]
+        )
+    for bad_scatter in ("", "invalid"):
+      with self.assertRaisesRegex(
+          ValueError, "Unknown compute_logps_head_grad_scatter"
+      ):
+        configs.RLTrainingConfig(
+            actor_optimizer=self.actor_optimizer,
+            eval_every_n_steps=1,
+            compute_logps_chunk_size=128,
+            compute_logps_sharded_head="fused",
+            compute_logps_head_grad_scatter=bad_scatter,  # type: ignore[arg-type]
+        )
+
 
 class ReplicaSeedTest(parameterized.TestCase):
 

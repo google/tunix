@@ -215,6 +215,8 @@ rl_training_config:
   rollout_micro_batch_size: null
   compute_logps_micro_batch_size: null
   compute_logps_chunk_size: 0
+  compute_logps_sharded_head: null
+  compute_logps_head_grad_scatter: null
   num_generations: null
   train_trajectory_micro_batch_size: null
 
