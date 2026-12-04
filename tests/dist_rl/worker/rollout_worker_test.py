@@ -17,6 +17,7 @@
 import asyncio
 import collections
 import dataclasses
+import json
 import tempfile
 import threading
 import types
@@ -25,11 +26,16 @@ from unittest import mock
 from absl.testing import absltest
 from etils import epath
 import numpy as np
+from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk import metrics as sdk_metrics
+from opentelemetry.sdk import resources as sdk_resources
+from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 import portpicker
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import lineage
+from tunix.dist_rl.common import lineage_otel
+from tunix.dist_rl.common import otel_jsonl_exporter
 from tunix.dist_rl.common import registry
 from tunix.dist_rl.common import test_utils as mocks
 from tunix.dist_rl.testing import otel_testing
@@ -1420,6 +1426,153 @@ class RolloutWorkerOTelMetricsTest(absltest.TestCase):
             {"worker_id": "rollout_otel_0", "phase": "paused"},
         ],
     )
+
+  def test_emits_rollout_worker_otel_events_without_mutating_lineage(self):
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(exporter)
+    )
+    self.addCleanup(provider.shutdown)
+    worker = rollout_worker.RolloutWorker(
+        worker_id="rollout_ev_0",
+        sampler=mocks.MockBaseSamplerImpl(
+            sampler_name="test_sampler", default_delay=0.0
+        ),
+        env_name="mock_env",
+        agent_name="mock_agent",
+        tokenizer=mocks.MockTokenizer(),
+        chat_parser=mocks.MockChatParser(),
+        config=rollout_worker.RolloutConfig(),
+        otel_logger_provider=provider,
+    )
+    worker.initialize()
+    ctx = lineage.LineageContext(
+        tracking_id="traj_ev_0", parent_tracking_ids=["p_ev"]
+    )
+    ctx.add_event("engine.dispatch", "rollout")
+    req = datatypes.RolloutRequest(
+        prompt="hi",
+        prompt_id="p_ev",
+        target_policy_version=0,
+        metadata={"lineage": ctx},
+    )
+
+    async def _run():
+      return await worker.generate(requests=req)
+
+    resp = asyncio.run(_run())
+    # LineageContext.events stays strictly at the 3 provenance milestones.
+    self.assertEqual(
+        [(e.component, e.operation) for e in resp.metadata["lineage"].events],
+        [
+            ("engine.dispatch", "rollout"),
+            ("worker.received", "generate"),
+            ("worker.rollout", "generate"),
+        ],
+    )
+    records = [r.log_record for r in exporter.get_finished_logs()]
+    names = [r.event_name for r in records]
+    self.assertIn("tunix.event.worker.rollout.episode.start", names)
+    self.assertIn("tunix.event.worker.rollout.episode.env_reset_done", names)
+    self.assertIn("tunix.event.worker.rollout.episode.sample_done", names)
+    self.assertIn("tunix.event.worker.rollout.episode.env_step_done", names)
+    for rec in records:
+      self.assertEqual(rec.attributes.get("tunix.tracking_id"), "traj_ev_0")
+      self.assertEqual(
+          rec.attributes.get("tunix.parent_tracking_ids"), ("p_ev",)
+      )
+      self.assertEqual(rec.attributes.get("tunix.worker_id"), "rollout_ev_0")
+    ep_start = next(
+        r
+        for r in records
+        if r.event_name == "tunix.event.worker.rollout.episode.start"
+    )
+    self.assertEqual(ep_start.attributes.get("tunix.policy_version"), 0)
+
+  def test_exports_rollout_otel_events_to_jsonl_on_disk(self):
+    export_dir = epath.Path(self.create_tempdir().full_path) / "otel_export"
+    resource = sdk_resources.Resource.create({
+        "service.name": "tunix-rollout",
+        "tunix.role": "rollout",
+        "tunix.run_id": "run_rollout_disk_test",
+        "tunix.worker_id": "rollout_disk_0",
+    })
+    exporter = otel_jsonl_exporter.ChunkedJsonlLogExporter(
+        export_dir, role="rollout", worker_id="rollout_disk_0"
+    )
+    provider = sdk_logs.LoggerProvider(resource=resource)
+    provider.add_log_record_processor(
+        sdk_logs_export.BatchLogRecordProcessor(exporter)
+    )
+    self.addCleanup(provider.shutdown)
+    lineage_otel.install(provider)
+    self.addCleanup(lineage.set_event_sink, None)
+
+    worker = rollout_worker.RolloutWorker(
+        worker_id="rollout_disk_0",
+        sampler=mocks.MockBaseSamplerImpl(
+            sampler_name="test_sampler", default_delay=0.0
+        ),
+        env_name="mock_env",
+        agent_name="mock_agent",
+        tokenizer=mocks.MockTokenizer(),
+        chat_parser=mocks.MockChatParser(),
+        config=rollout_worker.RolloutConfig(),
+        otel_logger_provider=provider,
+    )
+    worker.initialize()
+    ctx = lineage.LineageContext(
+        tracking_id="traj_disk_0", parent_tracking_ids=["p_disk"]
+    )
+    req = datatypes.RolloutRequest(
+        prompt="hi",
+        prompt_id="p_disk",
+        target_policy_version=1,
+        metadata={"lineage": ctx},
+    )
+
+    asyncio.run(worker.generate(requests=req))
+    self.assertTrue(provider.force_flush())
+
+    self.assertEmpty(list(export_dir.glob(".*.tmp")))
+    jsonl_files = sorted(export_dir.glob("events_rollout_rollout_disk_0_*.jsonl"))
+    self.assertNotEmpty(jsonl_files)
+    rows = [
+        json.loads(line)
+        for path in jsonl_files
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    names = [row["event_name"] for row in rows]
+    self.assertEqual(
+        names,
+        [
+            "tunix.lineage.worker.received.generate",
+            "tunix.event.worker.rollout.episode.start",
+            "tunix.event.worker.rollout.episode.env_reset_start",
+            "tunix.event.worker.rollout.episode.env_reset_done",
+            "tunix.event.worker.rollout.episode.sample_start",
+            "tunix.event.worker.rollout.episode.sample_done",
+            "tunix.event.worker.rollout.episode.env_step_start",
+            "tunix.event.worker.rollout.episode.env_step_done",
+            "tunix.event.worker.rollout.episode.env_close_start",
+            "tunix.event.worker.rollout.episode.env_close_done",
+            "tunix.lineage.worker.rollout.generate",
+        ],
+    )
+    for row in rows:
+      self.assertEqual(
+          row["resource"]["attributes"]["tunix.run_id"],
+          "run_rollout_disk_test",
+      )
+      self.assertEqual(row["resource"]["attributes"]["tunix.role"], "rollout")
+      self.assertEqual(row["attributes"]["tunix.tracking_id"], "traj_disk_0")
+      self.assertEqual(
+          row["attributes"]["tunix.parent_tracking_ids"], ["p_disk"]
+      )
+      self.assertIsInstance(row["body"]["timestamp_s"], float)
+      self.assertTrue(row["timestamp"])
 
 
 class RolloutWorkerStagingRpcTest(absltest.TestCase):

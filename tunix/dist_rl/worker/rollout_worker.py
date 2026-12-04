@@ -33,6 +33,7 @@ from tunix.dist_rl.common import lineage
 from tunix.dist_rl.common import registry
 from tunix.dist_rl.common import timeouts
 from tunix.dist_rl.rollout import manager as manager_lib
+from tunix.dist_rl.rollout import otel_events as rollout_otel_events
 from tunix.dist_rl.rollout import sampler as sampler_lib
 from tunix.dist_rl.trajectory import store as trajectory_store_lib
 from tunix.dist_rl.trajectory import trajectory as trajectory_lib
@@ -42,6 +43,7 @@ from tunix.dist_rl.worker import staging_buffer as staging_buffer_lib
 from tunix.rl.rollout import base_rollout
 
 if TYPE_CHECKING:
+  from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 
@@ -108,6 +110,7 @@ class RolloutWorker(abstract_worker.Worker):
       max_concurrency: int = 64,
       jax_cache_config: Optional[gcs_cache.JaxCacheConfig] = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
+      otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
   ):
     """Initializes the RolloutWorker.
 
@@ -127,6 +130,8 @@ class RolloutWorker(abstract_worker.Worker):
       jax_cache_config: Optional JAX compilation cache configuration.
       otel_meter_provider: Optional OpenTelemetry MeterProvider override for
         testing; defaults to the global MeterProvider when None.
+      otel_logger_provider: Optional OpenTelemetry LoggerProvider override for
+        testing; defaults to the global LoggerProvider when None.
     """
     super().__init__()
     self.worker_id = worker_id
@@ -168,6 +173,9 @@ class RolloutWorker(abstract_worker.Worker):
         max_bytes=config.staging_max_bytes,
     )
     self._clear_staged_lock = asyncio.Lock()
+    self._events = rollout_otel_events.RolloutEventLogger(
+        worker_id=worker_id, logger_provider=otel_logger_provider
+    )
     self.manager = manager_lib.RolloutManager(
         config=config,
         sampler=sampler,
@@ -181,6 +189,7 @@ class RolloutWorker(abstract_worker.Worker):
         drain_timeout_s=drain_timeout_s,
         trajectory_store=self._trajectory_store,
         staging_buffer=self._staging_buffer,
+        event_logger=self._events,
     )
     self._otel = otel_metrics.RolloutWorkerOtelMetrics(
         worker_id=worker_id,
