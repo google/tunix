@@ -732,6 +732,17 @@ class LaunchScriptsTest(absltest.TestCase):
       self.assertIn(f"DIST_RL_ROLLOUT_REPLICA={i}", yaml.safe_dump(doc))
 
   def test_k8s_rollout_compilation_cache_comes_from_the_config(self):
+    k8s_sh = (LAUNCH_DIR / "k8s.sh").read_text()
+    cache_loop = re.search(
+        r"for cache_var in (.*?); do", k8s_sh, flags=re.DOTALL
+    )
+    self.assertIsNotNone(cache_loop)
+    assert cache_loop is not None
+    k8s_cache_vars = set(
+        cache_loop.group(1).replace("\\\n", " ").split()
+    )
+    self.assertEqual(k8s_cache_vars, resolve_config.JAX_CACHE_ENV_VARS)
+
     args = [
         "start",
         "--dry-run",
@@ -1568,6 +1579,18 @@ class LaunchScriptsTest(absltest.TestCase):
         "TRAINER_PATHWAYS_LOCAL_INIT",
         "ALLOW_MULTIPLE_LIBTPU_LOAD",
     )
+    managed_vars: set[str] = set()
+    for line in fn_src.splitlines():
+      stripped = line.strip()
+      if stripped.startswith("export "):
+        managed_vars.add(stripped.removeprefix("export ").split("=", 1)[0])
+      elif stripped.startswith("unset "):
+        managed_vars.update(stripped.removeprefix("unset ").split())
+    self.assertEqual(
+        managed_vars,
+        resolve_config.LOCAL_WORKER_ENV_VARS | {"LIBTPU_INIT_ARGS"},
+    )
+    self.assertEqual(set(tracked_keys), managed_vars)
 
     def run_worker_env(
         framework: str, accelerator: str, devices: str, use_pathways: str

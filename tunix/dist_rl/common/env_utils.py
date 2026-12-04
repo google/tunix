@@ -30,6 +30,48 @@ from typing import Final
 _TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes"})
 _FALSY_ENV_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no"})
 
+_CREDENTIAL_ENV_STEMS: Final[frozenset[str]] = frozenset({
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "KEY",
+})
+_CREDENTIAL_ENV_SUFFIXES: Final[tuple[str, ...]] = tuple(
+    f"_{stem}" for stem in sorted(_CREDENTIAL_ENV_STEMS)
+)
+# Known non-credential variables matching the suffixes above:
+# - GOOGLE_APPLICATION_CREDENTIALS: path to a mounted key file, not an inline
+#   secret value.
+# - NODE_SELECTOR_KEY: Kubernetes node-selector label key.
+_NON_CREDENTIAL_ENV_VARS: Final[frozenset[str]] = frozenset({
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "NODE_SELECTOR_KEY",
+})
+
+
+def is_credential_env_var(name: str) -> bool:
+  """Returns whether environment variable `name` may hold a credential.
+
+  Matches bare stems and `_*` suffixes case-insensitively (`TOKEN`, `SECRET`,
+  `PASSWORD`, `CREDENTIAL`, `CREDENTIALS`, `KEY`), while excluding known
+  non-credential variables (`GOOGLE_APPLICATION_CREDENTIALS` and
+  `NODE_SELECTOR_KEY`).
+
+  Args:
+    name: Environment variable name to inspect.
+
+  Returns:
+    True if `name` matches a credential environment variable pattern.
+  """
+  upper = name.upper()
+  if upper in _NON_CREDENTIAL_ENV_VARS:
+    return False
+  return upper in _CREDENTIAL_ENV_STEMS or upper.endswith(
+      _CREDENTIAL_ENV_SUFFIXES
+  )
+
 
 def parse_env_bool(
     name: str,

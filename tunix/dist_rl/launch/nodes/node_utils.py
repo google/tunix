@@ -37,6 +37,7 @@ import jax
 from jax.experimental import mesh_utils
 from jax.sharding import Mesh
 import transformers
+from tunix.dist_rl.common import env_utils
 from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.distributed.runtime import context as context_lib
@@ -100,16 +101,6 @@ _LOGGED_ENV_PREFIXES = (
     "TUNIX_",
     "VLLM_",
     "XLA_",
-)
-# Credentials can live under those prefixes (e.g. vLLM's `VLLM_API_KEY`); the
-# suffixes are matched in any case.
-_CREDENTIAL_ENV_SUFFIXES = (
-    "_CREDENTIAL",
-    "_CREDENTIALS",
-    "_KEY",
-    "_PASSWORD",
-    "_SECRET",
-    "_TOKEN",
 )
 
 # Axis names of the 2D device mesh the tunix trainer, the vanilla/in-process
@@ -217,18 +208,13 @@ class ResolvedConfigRecord(TypedDict):
   config: dict[str, object]
 
 
-def is_credential_env_var(name: str) -> bool:
-  """Returns whether environment variable `name` may hold a credential."""
-  return name.upper().endswith(_CREDENTIAL_ENV_SUFFIXES)
-
-
 def _logged_env() -> dict[str, str]:
   """Returns the runtime environment variables to record, without credentials."""
   return {
       name: value
       for name, value in sorted(os.environ.items())
       if (name in _LOGGED_ENV_VARS or name.startswith(_LOGGED_ENV_PREFIXES))
-      and not is_credential_env_var(name)
+      and not env_utils.is_credential_env_var(name)
   }
 
 

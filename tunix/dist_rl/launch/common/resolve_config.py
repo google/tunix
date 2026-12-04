@@ -47,6 +47,7 @@ from tunix.cli import config as cli_config
 from tunix.common import configs as common_configs
 from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.common import datatypes as dist_rl_datatypes
+from tunix.dist_rl.common import env_utils
 from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.common import otel_setup
@@ -1244,24 +1245,117 @@ OTEL_ENV_CONFIG_HINTS: Final[Mapping[str, str]] = types.MappingProxyType({
         "set otel_config.enable=true and otel_config.export_timeout_s instead"
     ),
 })
+# JAX compilation cache variables that `k8s.sh` rejects in the caller's
+# environment (`launch_test` checks both lists stay in sync).
+JAX_CACHE_ENV_VARS: Final[frozenset[str]] = frozenset({
+    "DISABLE_JAX_CACHE",
+    "JAX_CACHE_BUCKET",
+    "JAX_CACHE_DIR",
+    "JAX_CACHE_GCS_DIR",
+    "JAX_CACHE_SYNC_TIMEOUT_S",
+    "LOCAL_JAX_CACHE_DIR",
+    "ROLLOUT_JAX_CACHE_GCS_DIR",
+    "SAVE_JAX_CACHE",
+    "VLLM_DISABLE_COMPILE_CACHE",
+    "VLLM_JAX_CACHE_GCS_DIR",
+    "VLLM_LOCAL_JAX_CACHE_DIR",
+    "VLLM_SAVE_JAX_CACHE",
+})
+# Cache path variables that `k8s.sh` exports in Ray pre-init on rollout pods
+# before appending `ROLE_ENV_ROLLOUT`. Rejected on `rollout` only so `trainer`
+# can still point JAX at a custom compilation cache directory.
+_ROLLOUT_JAX_CACHE_ENV_VARS: Final[frozenset[str]] = frozenset({
+    "JAX_COMPILATION_CACHE_DIR",
+    "VLLM_XLA_CACHE_PATH",
+})
+# Accelerator/Pathways variables managed by `local.sh`'s
+# `configure_local_worker_env` (`launch_test` checks this stays in sync with
+# `local.sh`, minus `LIBTPU_INIT_ARGS` which stays settable).
+LOCAL_WORKER_ENV_VARS: Final[frozenset[str]] = frozenset({
+    "ALLOW_MULTIPLE_LIBTPU_LOAD",
+    "CUDA_VISIBLE_DEVICES",
+    "JAX_BACKEND_TARGET",
+    "JAX_PLATFORMS",
+    "TPU_CHIPS_PER_HOST_BOUNDS",
+    "TPU_HOST_BOUNDS",
+    "TPU_VISIBLE_CHIPS",
+    "TPU_VISIBLE_DEVICES",
+    "TRAINER_PATHWAYS_LOCAL_INIT",
+})
+_K8S_JAX_CACHE_REASON: Final[str] = (
+    "on k8s, set cluster_config.k8s.jax_cache instead (local.sh ignores"
+    " cluster_config.k8s.jax_cache)"
+)
 _FORBIDDEN_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
     **{k: f"set {v} instead" for k, v in LIBRARY_ENV_CONFIG_KEYS.items()},
     **OTEL_ENV_CONFIG_HINTS,
+    **{
+        k: _K8S_JAX_CACHE_REASON
+        for k in JAX_CACHE_ENV_VARS
+        if k != "JAX_CACHE_SYNC_TIMEOUT_S"
+    },
+    "JAX_CACHE_SYNC_TIMEOUT_S": (
+        "JAX cache sync timeout is not configurable on k8s (uses gcs_cache's"
+        " default timeout)"
+    ),
+    **{
+        k: "launcher-managed accelerator/Pathways environment"
+        for k in LOCAL_WORKER_ENV_VARS
+    },
     "ENABLE_PATHWAYS_PERSISTENCE": (
         "set cluster_config.pathways.trainer.persistence instead"
     ),
+    "IFRT_PROXY_GRPC_LARGE_TRANSFER_OPTIMIZATION_THRESHOLD_BYTES": (
+        "set cluster_config.pathways.trainer."
+        "ifrt_proxy_large_transfer_threshold_bytes instead"
+    ),
+    "RAIDEN_USE_FFI": "set weight_sync_config.raiden.use_ffi instead",
+    "USE_RAIDEN_FFI": "set weight_sync_config.raiden.use_ffi instead",
+    "RAIDEN_BROADCAST_K": "set weight_sync_config.raiden.broadcast_k instead",
+    "ENABLE_MULTI_NUMA": "set weight_sync_config.raiden.multi_numa instead",
     "WEIGHT_SYNC_PARALLEL_H2H": (
         "set weight_sync_config.raiden.auto_h2d instead"
     ),
     "DIST_RL_WORKER_PORT": "launcher-managed worker identity",
     "DIST_RL_ROLLOUT_REPLICA": "launcher-managed worker identity",
 })
+_SANDBOX_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
+    "ORCHESTRATOR_ID": (
+        "launcher-managed sandbox run identity; set"
+        " cluster_config.k8s.orchestrator_id or cluster_config.run_id instead"
+    ),
+    "NAMESPACE": "set kubernetes_config.namespace instead",
+    "NODE_SELECTOR_KEY": "set kubernetes_config.node_selector_key instead",
+    "NODE_SELECTOR_VAL": "set kubernetes_config.node_selector_val instead",
+})
 _ROLE_ENV_PREFIX_REASONS: Final[tuple[tuple[str, str], ...]] = (
     ("T_", "Tunix config override"),
     ("M_", "MaxText config override"),
 )
+_CREDENTIAL_ENV_REASON: Final[str] = (
+    "credential variable; every node logs the resolved config—pass credentials"
+    " through the launcher environment or a Kubernetes Secret instead"
+)
 # The manifest generator's rule, so a name the config accepts also renders.
 _ENV_VAR_NAME_RE: Final[re.Pattern[str]] = yaml_generator.ENV_VAR_NAME_RE
+
+
+def _role_env_rejection_reason(role: ProcessRole, name: str) -> str:
+  """Returns why `cluster_config.roles.<role>.env` rejects `name`, or `""`."""
+  if not _ENV_VAR_NAME_RE.match(name):
+    return "invalid variable name"
+  for prefix, reason in _ROLE_ENV_PREFIX_REASONS:
+    if name.startswith(prefix):
+      return reason
+  if env_utils.is_credential_env_var(name):
+    return _CREDENTIAL_ENV_REASON
+  if name in _FORBIDDEN_ROLE_ENVS:
+    return _FORBIDDEN_ROLE_ENVS[name]
+  if role == "rollout" and name in _ROLLOUT_JAX_CACHE_ENV_VARS:
+    return _K8S_JAX_CACHE_REASON
+  if role in ("orchestrator", "rollout") and name in _SANDBOX_ROLE_ENVS:
+    return _SANDBOX_ROLE_ENVS[name]
+  return ""
 
 
 def role_env(
@@ -1309,22 +1403,13 @@ def _validate_role_env(hp: cli_config.HyperParameters) -> None:
         "cluster_config.roles.inference.env is set, but"
         " cluster_config.run_inference_node resolved to false."
     )
-  pairs: list[tuple[str, str]] = []
   for role, env in parsed.items():
-    pairs.extend((role, k) for k in env)
-  for role, name in pairs:
-    default_reason = (
-        _FORBIDDEN_ROLE_ENVS[name] if name in _FORBIDDEN_ROLE_ENVS else ""
-    )
-    reason = next(
-        (msg for pfx, msg in _ROLE_ENV_PREFIX_REASONS if name.startswith(pfx)),
-        default_reason,
-    )
-    if reason or not _ENV_VAR_NAME_RE.match(name):
-      raise ValueError(
-          f"cluster_config.roles.{role}.env rejects {name!r}"
-          f" ({reason or 'invalid variable name'})."
-      )
+    for name in env:
+      reason = _role_env_rejection_reason(role, name)
+      if reason:
+        raise ValueError(
+            f"cluster_config.roles.{role}.env rejects {name!r} ({reason})."
+        )
 
 
 def _reject_unimplemented_settings(hp: cli_config.HyperParameters) -> None:
@@ -1403,8 +1488,8 @@ def pathways_worker_env_json(hp: cli_config.HyperParameters) -> str:
 
   Raises:
     TypeError: If the section is not a mapping of strings to strings.
-    ValueError: If a name is not a variable name or is one the Pathways
-      template sets itself.
+    ValueError: If a name is not a variable name, looks like a credential
+      variable, or is one the Pathways template sets itself.
   """
   env = hp.config_mapping("cluster_config")["pathways"]["worker_env"]
   if not isinstance(env, Mapping):
@@ -1421,6 +1506,11 @@ def pathways_worker_env_json(hp: cli_config.HyperParameters) -> str:
       raise TypeError(
           f"cluster_config.pathways.worker_env.{name} must be a string, got"
           f" {value!r}."
+      )
+    if env_utils.is_credential_env_var(name):
+      raise ValueError(
+          f"cluster_config.pathways.worker_env rejects {name!r}"
+          f" ({_CREDENTIAL_ENV_REASON})."
       )
   env_json = json.dumps(dict(env))
   try:

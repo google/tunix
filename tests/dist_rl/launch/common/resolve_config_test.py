@@ -1896,15 +1896,6 @@ weight_sync_config:
       resolve_config.initialize([f"{trainer}.FOO=1"])
     with self.assertRaisesRegex(TypeError, f"{trainer} must be a mapping"):
       resolve_config.initialize([f"{trainer}=null"])
-    for name, error in (
-        ("T_BATCH_SIZE", "Tunix config override"),
-        ("M_REMAT_POLICY", "MaxText config override"),
-        ("VERIFY_WEIGHTS", "weight_sync_config.verify_weights"),
-        ("WEIGHT_SYNC_PARALLEL_H2H", "weight_sync_config.raiden.auto_h2d"),
-        ("DIST_RL_WORKER_PORT", "launcher-managed"),
-    ):
-      with self.assertRaisesRegex(ValueError, f"{trainer}.*{error}"):
-        resolve_config.initialize([f"{trainer}.{name}=x"])
     with self.assertRaisesRegex(
         ValueError, "run_inference_node resolved to false"
     ):
@@ -1920,6 +1911,138 @@ weight_sync_config:
           "cluster_config.artifact_root=/artifacts/run",
           f"{trainer}.FOO=x",
       ])
+
+  def test_role_env_rejects_credentials(self):
+    trainer = "cluster_config.roles.trainer.env"
+    for name in (
+        "HF_TOKEN",
+        "WANDB_API_KEY",
+        "CUSTOM_SECRET",
+        "DB_PASSWORD",
+        "MY_CREDENTIAL",
+        "DB_CREDENTIALS",
+        "AWS_SECRET_ACCESS_KEY",
+        "SSH_PRIVATE_KEY",
+        "KAGGLE_KEY",
+        "SECRET_KEY",
+        "SERVICE_AUTH_KEY",
+        "SANDBOX_SESSION_KEY",
+        "SIGNING_KEY",
+        "VLLM_ENCRYPTION_KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "KEY",
+        "API_KEY",
+        "my_api_token",
+    ):
+      with self.subTest(name=name):
+        with self.assertRaisesRegex(
+            ValueError, f"{trainer}.*credential variable"
+        ):
+          resolve_config.initialize([f"{trainer}.{name}=x"])
+    # Non-secret W&B/HF settings and mounted GCP key-file paths stay allowed.
+    hp_allowed = resolve_config.initialize([
+        "agentic_grpo_config.beta=0.0",
+        "cluster_config.roles.orchestrator.env.WANDB_ENTITY=team",
+        "cluster_config.roles.trainer.env.HF_HOME=/dev/shm/hf",
+        (
+            "cluster_config.roles.trainer.env.GOOGLE_APPLICATION_CREDENTIALS="
+            "/var/secrets/gcp/key.json"
+        ),
+    ])
+    self.assertEqual(
+        resolve_config.role_env(hp_allowed)["trainer"][
+            "GOOGLE_APPLICATION_CREDENTIALS"
+        ],
+        "/var/secrets/gcp/key.json",
+    )
+
+  def test_role_env_rejects_launcher_vars(self):
+    trainer = "cluster_config.roles.trainer.env"
+    for name, error in (
+        ("T_BATCH_SIZE", "Tunix config override"),
+        ("M_REMAT_POLICY", "MaxText config override"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "otel_config.enable=true"),
+        ("VERIFY_WEIGHTS", "weight_sync_config.verify_weights"),
+        ("RAIDEN_USE_FFI", "weight_sync_config.raiden.use_ffi"),
+        ("USE_RAIDEN_FFI", "weight_sync_config.raiden.use_ffi"),
+        ("RAIDEN_BROADCAST_K", "weight_sync_config.raiden.broadcast_k"),
+        ("ENABLE_MULTI_NUMA", "weight_sync_config.raiden.multi_numa"),
+        (
+            "IFRT_PROXY_GRPC_LARGE_TRANSFER_OPTIMIZATION_THRESHOLD_BYTES",
+            "ifrt_proxy_large_transfer_threshold_bytes",
+        ),
+        ("WEIGHT_SYNC_PARALLEL_H2H", "weight_sync_config.raiden.auto_h2d"),
+        ("SAVE_JAX_CACHE", r"on k8s.*cluster_config\.k8s\.jax_cache"),
+        (
+            "VLLM_DISABLE_COMPILE_CACHE",
+            r"on k8s.*cluster_config\.k8s\.jax_cache",
+        ),
+        ("JAX_CACHE_SYNC_TIMEOUT_S", "not configurable on k8s"),
+        *(
+            (local_var, "accelerator/Pathways")
+            for local_var in sorted(resolve_config.LOCAL_WORKER_ENV_VARS)
+        ),
+        ("DIST_RL_WORKER_PORT", "launcher-managed"),
+    ):
+      with self.subTest(name=name):
+        with self.assertRaisesRegex(ValueError, f"{trainer}.*{error}"):
+          resolve_config.initialize([f"{trainer}.{name}=x"])
+    for name in ("JAX_COMPILATION_CACHE_DIR", "VLLM_XLA_CACHE_PATH"):
+      with self.subTest(rollout_cache_var=name):
+        with self.assertRaisesRegex(
+            ValueError,
+            r"cluster_config\.roles\.rollout\.env.*on k8s.*"
+            r"cluster_config\.k8s\.jax_cache",
+        ):
+          resolve_config.initialize([
+              "agentic_grpo_config.beta=0.0",
+              f"cluster_config.roles.rollout.env.{name}=/tmp/cache",
+          ])
+    for role in ("orchestrator", "rollout"):
+      for name, error in (
+          ("ORCHESTRATOR_ID", "sandbox run identity"),
+          ("NAMESPACE", "kubernetes_config.namespace"),
+          ("NODE_SELECTOR_KEY", "kubernetes_config.node_selector_key"),
+          ("NODE_SELECTOR_VAL", "kubernetes_config.node_selector_val"),
+      ):
+        with self.subTest(role=role, name=name):
+          with self.assertRaisesRegex(
+              ValueError, f"cluster_config.roles.{role}.env.*{error}"
+          ):
+            resolve_config.initialize([
+                "agentic_grpo_config.beta=0.0",
+                f"cluster_config.roles.{role}.env.{name}=x",
+            ])
+    # LIBTPU_INIT_ARGS and trainer-side sandbox or compilation-cache path
+    # overrides stay allowed.
+    hp_allowed = resolve_config.initialize([
+        "agentic_grpo_config.beta=0.0",
+        f"{trainer}.LIBTPU_INIT_ARGS='--xla_tpu_scoped_vmem_limit_kib=65536'",
+        f"{trainer}.ORCHESTRATOR_ID=custom-orch",
+        f"{trainer}.NAMESPACE=custom-ns",
+        f"{trainer}.NODE_SELECTOR_KEY=pool",
+        f"{trainer}.NODE_SELECTOR_VAL=tpu",
+        f"{trainer}.JAX_COMPILATION_CACHE_DIR=/tmp/trainer_jax_cache",
+        f"{trainer}.VLLM_XLA_CACHE_PATH=/tmp/trainer_xla_cache",
+    ])
+    self.assertEqual(
+        resolve_config.role_env(hp_allowed)["trainer"]["LIBTPU_INIT_ARGS"],
+        "--xla_tpu_scoped_vmem_limit_kib=65536",
+    )
+    self.assertEqual(
+        resolve_config.role_env(hp_allowed)["trainer"]["NAMESPACE"],
+        "custom-ns",
+    )
+    self.assertEqual(
+        resolve_config.role_env(hp_allowed)["trainer"][
+            "JAX_COMPILATION_CACHE_DIR"
+        ],
+        "/tmp/trainer_jax_cache",
+    )
 
   def test_render_bash_exports_evaluates_in_bash(self):
     hp = resolve_config.initialize([
@@ -3114,6 +3237,31 @@ class LauncherSettingsTest(absltest.TestCase):
                 "worker_env: Pathways worker environment variable"
                 " 'RAIDEN_BROADCAST_K' is set by the template"
             ),
+        ),
+        (
+            "cluster_config.pathways.worker_env.HF_TOKEN='secret'",
+            ValueError,
+            "worker_env rejects 'HF_TOKEN'.*credential variable",
+        ),
+        (
+            "cluster_config.pathways.worker_env.SECRET='secret'",
+            ValueError,
+            "worker_env rejects 'SECRET'.*credential variable",
+        ),
+        (
+            "cluster_config.pathways.worker_env.AWS_SECRET_ACCESS_KEY='secret'",
+            ValueError,
+            "worker_env rejects 'AWS_SECRET_ACCESS_KEY'.*credential variable",
+        ),
+        (
+            "cluster_config.pathways.worker_env.KAGGLE_KEY='secret'",
+            ValueError,
+            "worker_env rejects 'KAGGLE_KEY'.*credential variable",
+        ),
+        (
+            "cluster_config.pathways.worker_env.SANDBOX_SESSION_KEY='secret'",
+            ValueError,
+            "worker_env rejects 'SANDBOX_SESSION_KEY'.*credential variable",
         ),
     ):
       with self.subTest(override=override):
