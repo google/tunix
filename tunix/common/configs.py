@@ -714,6 +714,7 @@ class RLTrainingConfig(TrainingConfig):
 
 
 _HOST_LOCAL_DEVICE_ORDERS = ("preserve", "auto", "ici_ring")
+_PROMPT_SHARDINGS = ("stride", "length_balanced")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -745,6 +746,13 @@ class HostLocalRolloutConfig:
     pre_reshard_barrier: Whether all processes synchronize once before the
       first trainer -> rollout weight publish, so that a host that starts late
       cannot abort that first collective for everyone.
+    prompt_sharding: How the per-host learner splits every global prompt batch
+      over the processes; each process rolls out its rows on its own engine,
+      and every prompt group stays on one process. "stride" (default) gives
+      process p the rows `[p::jax.process_count()]`. "length_balanced" deals
+      the rows by prompt length (longest first, reversing the direction every
+      round), so that every process gets as many rows and nearly the same
+      total prompt length, and the per-host rollouts end closer together.
   """
 
   tensor_parallel_size: int | None = None
@@ -752,6 +760,7 @@ class HostLocalRolloutConfig:
   expert_parallel_size: int = 1
   device_order: Literal["preserve", "auto", "ici_ring"] = "auto"
   pre_reshard_barrier: bool = True
+  prompt_sharding: Literal["stride", "length_balanced"] = "stride"
 
   def __post_init__(self):
     _is_positive_integer(self.tensor_parallel_size, "tensor_parallel_size")
@@ -769,6 +778,11 @@ class HostLocalRolloutConfig:
       raise ValueError(
           "pre_reshard_barrier must be a bool, got"
           f" {self.pre_reshard_barrier!r}."
+      )
+    if self.prompt_sharding not in _PROMPT_SHARDINGS:
+      raise ValueError(
+          f"prompt_sharding must be one of {_PROMPT_SHARDINGS}, got"
+          f" {self.prompt_sharding!r}."
       )
 
 

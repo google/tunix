@@ -426,6 +426,7 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
     self.assertEqual(config.expert_parallel_size, 1)
     self.assertEqual(config.device_order, "auto")
     self.assertTrue(config.pre_reshard_barrier)
+    self.assertEqual(config.prompt_sharding, "stride")
     with self.assertRaises(dataclasses.FrozenInstanceError):
       config.data_parallel_size = 2  # pytype: disable=attribute-error
 
@@ -441,10 +442,25 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
           dict(pre_reshard_barrier="yes"),
           "pre_reshard_barrier must be a bool",
       ),
+      (
+          "prompt_sharding",
+          dict(prompt_sharding="contiguous"),
+          "prompt_sharding must be one of",
+      ),
+      (
+          "prompt_sharding_none",
+          dict(prompt_sharding=None),
+          "prompt_sharding must be one of",
+      ),
   )
   def test_invalid_values_fail_fast(self, kwargs, error):
     with self.assertRaisesRegex(ValueError, error):
       configs.HostLocalRolloutConfig(**kwargs)
+
+  @parameterized.parameters("stride", "length_balanced")
+  def test_prompt_sharding(self, prompt_sharding):
+    config = configs.HostLocalRolloutConfig(prompt_sharding=prompt_sharding)
+    self.assertEqual(config.prompt_sharding, prompt_sharding)
 
   def test_cluster_config_takes_only_a_host_local_rollout_config(self):
     with mock.patch(

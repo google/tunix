@@ -1263,6 +1263,12 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
                   pre_reshard_barrier=False,
               ),
           ),
+          (
+              "host_local_rollout={prompt_sharding: length_balanced}",
+              rl_engine_lib.HostLocalRolloutConfig(
+                  prompt_sharding="length_balanced"
+              ),
+          ),
           ("host_local_rollout={}", rl_engine_lib.HostLocalRolloutConfig()),
           ("host_local_rollout=null", None),
       ),
