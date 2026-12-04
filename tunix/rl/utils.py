@@ -1142,8 +1142,11 @@ def pack_sequences_per_host(
     leading_dim_factor: The `leading_dim_factor` the packed chunks are passed
       to `shard_input` with; the per-host learner uses the process count.
     max_segments_per_packed_row: As in `pack_sequences`.
-    max_rows_per_shard: As in `per_host_pack_plan` (0 = one step).
-    row_multiple: As in `per_host_pack_plan`.
+    max_rows_per_shard: As in `per_host_pack_plan` (0 = one step). The
+      per-host learner passes
+      `RLTrainingConfig.per_host_pack_max_rows_per_shard`.
+    row_multiple: As in `per_host_pack_plan`. The per-host learner passes
+      `RLTrainingConfig.per_host_pack_row_multiple`.
     allgather_fn: Gathers a 1-D int32 row from every process into
       `[process_count, len]`; defaults to `multihost_utils.process_allgather`.
     process_index: This process's index, for logs; defaults to JAX's.

@@ -20,7 +20,6 @@ import abc
 from concurrent import futures
 import itertools
 import math
-import os
 from typing import Any, Callable, Dict, Generic, Iterable, Iterator, List, Sequence, TypeAlias, TypeVar
 
 from absl import logging
@@ -54,35 +53,6 @@ MetricFn = Callable[..., rl_engine_lib.MetricsT]
 
 TConfig = TypeVar("TConfig", bound=algo_config_lib.AlgorithmConfig)
 _T = TypeVar("_T")
-
-
-def _env_nonneg_int(name: str, default: int) -> int:
-  """A non-negative integer environment variable (same on every process)."""
-  raw = (os.environ.get(name, "") or "").strip()
-  if not raw:
-    return default
-  value = int(raw)
-  if value < 0:
-    raise ValueError(f"{name}={raw!r} must be >= 0.")
-  return value
-
-
-def _per_host_pack_knobs() -> tuple[int, int]:
-  """Per-host packing knobs from the environment, validated.
-
-  TUNIX_PER_HOST_PACK_MAX_ROWS_PER_SHARD (default 0): if > 0, the most packed
-  rows per data shard in one train step. A mini-batch that needs more is split
-  into equal chunks whose gradients are accumulated, which bounds activation
-  memory. TUNIX_PER_HOST_PACK_ROW_MULTIPLE (default 1): rounds the rows per
-  data shard up to a multiple, so fewer distinct shapes are compiled.
-
-  Returns:
-    `(max_rows_per_shard, row_multiple)`.
-  """
-  max_rows = _env_nonneg_int("TUNIX_PER_HOST_PACK_MAX_ROWS_PER_SHARD", 0)
-  multiple = _env_nonneg_int("TUNIX_PER_HOST_PACK_ROW_MULTIPLE", 1) or 1
-  rl_utils.per_host_pack_plan(0, 1, max_rows, multiple)  # Raises if invalid.
-  return max_rows, multiple
 
 
 def shard_batch_by_process(
@@ -359,9 +329,6 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     self._packing_enabled = rl_engine_lib.configs.is_sequence_packing_enabled(
         self._training_config
     )
-    # `(max_rows_per_shard, row_multiple)`; `train` sets it, validated, when
-    # the per-host learner packs sequences.
-    self._per_host_pack_knobs: tuple[int, int] | None = None
 
     if self._packing_enabled:
       assert self._training_config.max_seq_tokens_per_device is not None
@@ -827,8 +794,6 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     self._per_host_learner = per_host
     local_size = self._per_host_size if per_host else (lambda size, _: size)
     if per_host:
-      if self._packing_enabled:
-        self._per_host_pack_knobs = _per_host_pack_knobs()
       if self.can_enable_async_rollout:
         # Asynchronous loading runs `_prepare_data` (rollout and the per-host
         # reference/trainer logprob programs) on the executor thread while the
@@ -1383,8 +1348,8 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     """
     config = self._training_config
     assert config.max_seq_tokens_per_device is not None
-    assert self._per_host_pack_knobs is not None  # Set by `train`.
-    max_rows_per_shard, row_multiple = self._per_host_pack_knobs
+    max_rows_per_shard = config.per_host_pack_max_rows_per_shard
+    row_multiple = config.per_host_pack_row_multiple
     logging.info(
         "Using per-host sequence packing with max_seq_tokens_per_device: %d,"
         " max_rows_per_shard: %d, row_multiple: %d",

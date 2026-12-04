@@ -20,7 +20,8 @@ processes agree on the packed shape with one allgather. These tests check the
 packed layout, that the GRPO loss, its gradient and the per-token log-probs
 equal the unpacked ones (for one packed step and for accumulated capped
 chunks), that segments do not attend to each other, that processes agree on
-the plan and abort together, that the learner shards the packed chunks with
+the plan and abort together, that the learner packs with the
+`RLTrainingConfig.per_host_pack_*` knobs and shards the packed chunks with
 `leading_dim_factor=jax.process_count()`, and (2-process CPU job) that the
 per-host learner trains the same with and without packing.
 """
@@ -617,9 +618,12 @@ class PerHostLearnerPackingTest(parameterized.TestCase):
     from tunix.rl import rl_learner
     # pylint: enable=g-import-not-at-top
 
-    learner = _mock_learner(max_seq_tokens_per_device=64)
+    learner = _mock_learner(
+        max_seq_tokens_per_device=64,
+        per_host_pack_max_rows_per_shard=4,
+        per_host_pack_row_multiple=2,
+    )
     learner._per_host_learner = per_host
-    learner._per_host_pack_knobs = (4, 2)  # Set by `train`.
     engine = learner.rl_engine
     mesh = engine.cluster_config.role_to_mesh[rl_engine_lib.Role.ACTOR]
     chunks = [_batch([(2, 2)]), _batch([(3, 3)])]
@@ -787,6 +791,7 @@ def _run_child():
           eval_every_n_steps=1,
           max_steps=_TRAIN_STEPS,
           max_seq_tokens_per_device=budget or None,
+          per_host_pack_max_rows_per_shard=args["max_rows_per_shard"],
       ),
       rollout_config=base_rollout.RolloutConfig(
           max_tokens_to_generate=10, max_prompt_length=8, kv_cache_size=64
@@ -857,7 +862,6 @@ def _run_job(out_dir: str, budget: int, max_rows_per_shard: int = 0):
   env.update(
       JAX_PLATFORMS="cpu",
       XLA_FLAGS="--xla_force_host_platform_device_count=2",
-      TUNIX_PER_HOST_PACK_MAX_ROWS_PER_SHARD=str(max_rows_per_shard),
       PYTHONPATH=os.pathsep.join(
           [os.path.abspath(repo_root), env.get("PYTHONPATH", "")]
       ),
@@ -871,6 +875,7 @@ def _run_job(out_dir: str, budget: int, max_rows_per_shard: int = 0):
           "port": port,
           "out_dir": out_dir,
           "budget": budget,
+          "max_rows_per_shard": max_rows_per_shard,
       })
       # Output goes to a file, so a chatty child never blocks on a full pipe.
       log_paths.append(os.path.join(out_dir, f"process{process_id}.log"))

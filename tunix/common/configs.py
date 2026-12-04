@@ -604,6 +604,16 @@ class RLTrainingConfig(TrainingConfig):
       span several micro-batches. Must divide `train_micro_batch_size *
       num_generations` (or `mini_batch_size * num_generations` if
       `train_micro_batch_size` is `None`). Not supported with sequence packing.
+    per_host_pack_max_rows_per_shard: Sequence packing under host-local
+      rollout (`ClusterConfig.host_local_rollout`) only, where every process
+      packs its own rollouts: if > 0, the most packed rows per data shard in
+      one train step. A mini-batch that needs more is split into equal chunks
+      whose gradients are accumulated, which bounds activation memory. 0 (the
+      default) trains each mini-batch in one step.
+    per_host_pack_row_multiple: Sequence packing under host-local rollout
+      only: the packed rows per data shard of a train step are rounded up to
+      a multiple of this, so that fewer distinct shapes are compiled. Must
+      divide `per_host_pack_max_rows_per_shard` when that is set.
   """
 
   actor_optimizer: optax.GradientTransformation
@@ -616,6 +626,8 @@ class RLTrainingConfig(TrainingConfig):
   rl_profiler_config: Optional[RLProfileConfig] = None
   num_generations: int | None = None
   train_trajectory_micro_batch_size: int | None = None
+  per_host_pack_max_rows_per_shard: int = 0
+  per_host_pack_row_multiple: int = 1
 
   def __post_init__(self):
     """Validates the configuration after initialization."""
@@ -652,6 +664,31 @@ class RLTrainingConfig(TrainingConfig):
       )
 
     self._init_gradient_accumulation()
+    self._validate_per_host_packing()
+
+  def _validate_per_host_packing(self) -> None:
+    """Validates `per_host_pack_max_rows_per_shard` and its row multiple."""
+    max_rows = self.per_host_pack_max_rows_per_shard
+    if (
+        isinstance(max_rows, bool)
+        or not isinstance(max_rows, (int, np.integer))
+        or max_rows < 0
+    ):
+      raise ValueError(
+          "per_host_pack_max_rows_per_shard must be a non-negative integer."
+          f" Got: {max_rows}"
+      )
+    multiple = self.per_host_pack_row_multiple
+    if multiple is None:
+      raise ValueError(
+          "per_host_pack_row_multiple must be a positive integer. Got: None"
+      )
+    _is_positive_integer(multiple, "per_host_pack_row_multiple")
+    if max_rows % multiple:
+      raise ValueError(
+          f"per_host_pack_row_multiple={multiple} must divide"
+          f" per_host_pack_max_rows_per_shard={max_rows}."
+      )
 
   def _init_gradient_accumulation(self) -> None:
     """Validates micro-batch sizes and derives `gradient_accumulation_steps`."""
@@ -729,6 +766,11 @@ class HostLocalRolloutConfig:
   mesh on a subset of each host's devices keeps that subset, shaped
   `(data_parallel_size, tensor_parallel_size * expert_parallel_size)` with the
   axes `("data", "model")`.
+
+  The learner then feeds every process's own rollouts to the shared train
+  step. With sequence packing every process packs its own sequences;
+  `RLTrainingConfig.per_host_pack_max_rows_per_shard` and
+  `RLTrainingConfig.per_host_pack_row_multiple` shape the packed train steps.
 
   Attributes:
     tensor_parallel_size: Tensor parallelism of each host-local engine. None

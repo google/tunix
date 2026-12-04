@@ -475,5 +475,74 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
     self.assertIsNone(cluster_config.host_local_rollout)
 
 
+class PerHostPackingConfigTest(parameterized.TestCase):
+
+  def _config(self, **kwargs):
+    return configs.RLTrainingConfig(
+        eval_every_n_steps=1,
+        actor_optimizer=optax.sgd(1e-3),
+        max_seq_tokens_per_device=1024,
+        **kwargs,
+    )
+
+  def test_defaults_train_each_mini_batch_in_one_step(self):
+    config = self._config()
+    self.assertEqual(config.per_host_pack_max_rows_per_shard, 0)
+    self.assertEqual(config.per_host_pack_row_multiple, 1)
+
+  def test_valid_knobs(self):
+    config = self._config(
+        per_host_pack_max_rows_per_shard=4, per_host_pack_row_multiple=2
+    )
+    self.assertEqual(config.per_host_pack_max_rows_per_shard, 4)
+    self.assertEqual(config.per_host_pack_row_multiple, 2)
+    # Without a cap, any row multiple is fine.
+    self.assertEqual(
+        self._config(per_host_pack_row_multiple=3).per_host_pack_row_multiple,
+        3,
+    )
+
+  @parameterized.named_parameters(
+      (
+          "negative_cap",
+          dict(per_host_pack_max_rows_per_shard=-1),
+          "per_host_pack_max_rows_per_shard must be a non-negative integer",
+      ),
+      (
+          "bool_cap",
+          dict(per_host_pack_max_rows_per_shard=True),
+          "per_host_pack_max_rows_per_shard must be a non-negative integer",
+      ),
+      (
+          "float_cap",
+          dict(per_host_pack_max_rows_per_shard=2.0),
+          "per_host_pack_max_rows_per_shard must be a non-negative integer",
+      ),
+      (
+          "zero_multiple",
+          dict(per_host_pack_row_multiple=0),
+          "per_host_pack_row_multiple must be a positive integer",
+      ),
+      (
+          "none_multiple",
+          dict(per_host_pack_row_multiple=None),
+          "per_host_pack_row_multiple must be a positive integer",
+      ),
+      (
+          "multiple_does_not_divide_cap",
+          dict(
+              per_host_pack_max_rows_per_shard=3, per_host_pack_row_multiple=2
+          ),
+          (
+              "per_host_pack_row_multiple=2 must divide"
+              " per_host_pack_max_rows_per_shard=3"
+          ),
+      ),
+  )
+  def test_invalid_knobs_fail_fast(self, kwargs, error):
+    with self.assertRaisesRegex(ValueError, error):
+      self._config(**kwargs)
+
+
 if __name__ == "__main__":
   absltest.main()
