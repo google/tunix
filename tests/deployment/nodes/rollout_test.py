@@ -1548,7 +1548,10 @@ class RolloutMainTest(absltest.TestCase):
           )
       )
       setup_metrics = stack.enter_context(
-          mock.patch.object(otel_setup, "setup_metrics", return_value=False)
+          mock.patch.object(otel_setup, "setup_metrics", return_value=True)
+      )
+      shutdown_metrics = stack.enter_context(
+          mock.patch.object(otel_setup, "shutdown_metrics")
       )
       rollout.main(
           [*_TASK_ARGV, "cluster_config.run_id=run_1"], context=mock.Mock()
@@ -1568,6 +1571,7 @@ class RolloutMainTest(absltest.TestCase):
         jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
     )
     serve_worker.assert_awaited_once()
+    shutdown_metrics.assert_called_once_with()
 
   def test_main_serves_with_the_config_fingerprint(self):
     argv = [*_TASK_ARGV, "cluster_config.run_id=run_1"]
@@ -1588,9 +1592,13 @@ class RolloutMainTest(absltest.TestCase):
               node_utils, "serve_worker", new_callable=mock.AsyncMock
           )
       )
+      shutdown_metrics = stack.enter_context(
+          mock.patch.object(otel_setup, "shutdown_metrics")
+      )
       rollout.main(argv, context=mock.Mock())
 
     serve_worker.assert_awaited_once()
+    shutdown_metrics.assert_not_called()
     self.assertEqual(
         serve_worker.call_args.kwargs["config_sha256"],
         resolve_config.config_fingerprint(resolve_config.initialize(argv)),

@@ -733,6 +733,7 @@ def _create_trainer_factory(
   return _create_tunix_trainer_factory(hp)
 
 
+@node_utils.flush_otel_on_exit
 def main(
     argv: list[str], context: context_lib.ProcessContext | None = None
 ) -> None:

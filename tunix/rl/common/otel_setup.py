@@ -33,14 +33,15 @@ policies across orchestrator, trainer, and rollout processes:
 from __future__ import annotations
 
 import atexit
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+import dataclasses
 import logging
 import math
 import os
 import socket
 import threading
 import types
-from typing import Any, cast
+from typing import Any, Protocol, cast
 import urllib.parse
 
 _logger = logging.getLogger(__name__)
@@ -74,7 +75,37 @@ SECONDS_HISTOGRAM_BOUNDARIES: tuple[float, ...] = (
     3600.0,
 )
 
+
+class _LogProvider(Protocol):
+
+  def force_flush(self, timeout_millis: int = ...) -> bool:
+    ...
+
+  def shutdown(self) -> None:
+    ...
+
+
+class _MetricProvider(Protocol):
+
+  def force_flush(self, timeout_millis: float = ...) -> bool:
+    ...
+
+  def shutdown(self, timeout_millis: float = ...) -> None:
+    ...
+
+
+@dataclasses.dataclass(frozen=True)
+class _ActiveOtelState:
+  logger_provider: _LogProvider | None
+  owns_logger: bool
+  meter_provider: _MetricProvider | None
+  owns_meter: bool
+  timeout_ms: int
+
+
 _installed_pid: int | None = None
+_active_sessions: int = 0
+_active_state: _ActiveOtelState | None = None
 _setup_lock = threading.Lock()
 
 
@@ -244,18 +275,8 @@ def _build_logger_provider(
   # pylint: enable=g-import-not-at-top
 
   log_owner: Any = None
-  provider = LoggerProvider(resource=resource)
-  atexit.unregister(provider.shutdown)
+  provider = LoggerProvider(resource=resource, shutdown_on_exit=False)
   try:
-    if endpoint:
-      # pylint: disable-next=g-import-not-at-top
-      from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
-
-      log_owner = OTLPLogExporter(endpoint=endpoint, timeout=timeout_s)
-      provider.add_log_record_processor(
-          BatchLogRecordProcessor(cast(Any, _OwnerProcessExporter(log_owner)))
-      )
-      log_owner = None
     if export_dir:
       assert jsonl_mod is not None
       role, worker_id = _resource_identity(resource)
@@ -270,7 +291,15 @@ def _build_logger_provider(
               max_queue_size=_JSONL_LOG_MAX_QUEUE_SIZE,
           )
       )
-    atexit.register(provider.shutdown)
+    if endpoint:
+      # pylint: disable-next=g-import-not-at-top
+      from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+
+      log_owner = OTLPLogExporter(endpoint=endpoint, timeout=timeout_s)
+      provider.add_log_record_processor(
+          BatchLogRecordProcessor(cast(Any, _OwnerProcessExporter(log_owner)))
+      )
+      log_owner = None
     return provider
   except Exception:
     _shutdown_owner(log_owner)
@@ -335,11 +364,13 @@ def _build_meter_provider(
           preferred_temporality=preferred_temporality,
           flush_interval_s=jsonl_flush_interval_ms / 1000.0,
       )
-      readers.append(
+      # Insert ahead of OTLP so local/GCS JSONL flushes first on shutdown.
+      readers.insert(
+          0,
           PeriodicExportingMetricReader(
               cast(Any, _OwnerProcessExporter(jsonl)),
               export_interval_millis=interval_ms,
-          )
+          ),
       )
     views = [
         sdk_view.View(
@@ -350,7 +381,12 @@ def _build_meter_provider(
             ),
         )
     ]
-    return MeterProvider(resource=resource, metric_readers=readers, views=views)
+    return MeterProvider(
+        resource=resource,
+        metric_readers=readers,
+        views=views,
+        shutdown_on_exit=False,
+    )
   except Exception:
     _shutdown_owner(otlp_exporter)
     for reader in readers:
@@ -391,7 +427,7 @@ def setup_metrics(
   Raises:
     ValueError: If the endpoint, interval, or timeout is malformed.
   """
-  global _installed_pid
+  global _installed_pid, _active_sessions, _active_state
   cleaned_endpoint = endpoint.strip()
   cleaned_export_dir = (export_dir or "").strip()
   if not cleaned_endpoint and not cleaned_export_dir:
@@ -453,8 +489,11 @@ def setup_metrics(
       return False
     existing_meter = otel_metrics.get_meter_provider()
     if _installed_pid == current_pid:
+      if _active_state is None:
+        return False
       if isinstance(existing_meter, MeterProvider):
         _warn_on_service_collision(existing_meter, service_name)
+      _active_sessions += 1
       return True
 
     need_meter = not isinstance(existing_meter, MeterProvider)
@@ -502,12 +541,24 @@ def setup_metrics(
     logs_active = isinstance(active_log, LoggerProvider)
     if logs_active:
       lineage_otel.install(active_log)
-    metrics_active = isinstance(
-        otel_metrics.get_meter_provider(), MeterProvider
-    )
+    active_meter = otel_metrics.get_meter_provider()
+    metrics_active = isinstance(active_meter, MeterProvider)
     if not (metrics_active or logs_active):
       return False
     _installed_pid = current_pid
+    _active_sessions = 1
+    _active_state = _ActiveOtelState(
+        logger_provider=active_log if logs_active else None,
+        owns_logger=(
+            logger_provider is not None and active_log is logger_provider
+        ),
+        meter_provider=active_meter if metrics_active else None,
+        owns_meter=(
+            meter_provider is not None and active_meter is meter_provider
+        ),
+        timeout_ms=max(1, round(timeout_s * 1000)),
+    )
+    atexit.register(_atexit_shutdown)
     _logger.info(
         "[otel] OpenTelemetry export enabled (metrics=%s, event_logs=%s):"
         " endpoint=%s export_dir=%s service.name=%s interval=%dms"
@@ -521,3 +572,69 @@ def setup_metrics(
         attrs,
     )
     return True
+
+
+def _run_teardown(
+    label: str, action: Callable[..., object], **kwargs: object
+) -> None:
+  try:
+    action(**kwargs)
+  except Exception:  # pylint: disable=broad-exception-caught
+    _logger.warning("[otel] Failed to %s.", label, exc_info=True)
+
+
+def _shutdown(*, force_all: bool = False) -> None:
+  """Flushes or shuts down active OTel providers in the installing process."""
+  global _active_sessions, _active_state
+  if _active_state is None or _installed_pid != os.getpid():
+    return
+  with _setup_lock:
+    if _installed_pid != os.getpid() or _active_state is None:
+      return
+    state = _active_state
+    final = force_all or _active_sessions <= 1
+    if final:
+      _active_sessions = 0
+      _active_state = None
+      atexit.unregister(_atexit_shutdown)
+    else:
+      _active_sessions -= 1
+  if state.logger_provider is not None:
+    if final and state.owns_logger:
+      _run_teardown("shut down logger provider", state.logger_provider.shutdown)
+    else:
+      _run_teardown(
+          "flush logger provider",
+          state.logger_provider.force_flush,
+          timeout_millis=state.timeout_ms,
+      )
+  if state.meter_provider is not None:
+    action = (
+        state.meter_provider.shutdown
+        if final and state.owns_meter
+        else state.meter_provider.force_flush
+    )
+    label = (
+        "shut down meter provider"
+        if final and state.owns_meter
+        else "flush meter provider"
+    )
+    _run_teardown(label, action, timeout_millis=state.timeout_ms)
+
+
+def _atexit_shutdown() -> None:
+  _shutdown(force_all=True)
+
+
+def shutdown_metrics() -> None:
+  """Flushes and shuts down OTel providers installed by `setup_metrics`.
+
+  Call explicitly before process exit (e.g. via
+  `@node_utils.flush_otel_on_exit`)
+  when using thread-pool-backed exporters such as GCS/epath, since CPython's
+  `atexit` fallback runs after `concurrent.futures` thread pools close. No-op
+  when disabled, in forked children, or after final shutdown. Multi-role
+  intermediate calls only flush; pre-installed external providers are flushed
+  but never shut down.
+  """
+  _shutdown(force_all=False)

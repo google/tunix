@@ -198,6 +198,7 @@ def build_mock_rollout_worker(
   )
 
 
+@node_utils.flush_otel_on_exit
 def rollout_main(
     argv: list[str], context: context_lib.ProcessContext | None = None
 ) -> None:

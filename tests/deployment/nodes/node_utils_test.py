@@ -605,6 +605,75 @@ class SetupOtelMetricsTest(absltest.TestCase):
     self.assertEqual(sm.call_args.kwargs["jsonl_flush_interval_ms"], 15000)
 
 
+class FlushOtelOnExitTest(absltest.TestCase):
+
+  def test_flushes_only_when_setup_succeeded_and_isolates_threads(self):
+    hp = resolve_config.initialize(["cluster_config.run_id=run_1"])
+    events: list[str] = []
+
+    @node_utils.flush_otel_on_exit
+    def _run(call_setup: bool = True, exc: BaseException | None = None) -> str:
+      if call_setup:
+        node_utils.setup_otel_metrics(hp, "orchestrator", worker_id_str=None)
+      events.append("body")
+      if exc is not None:
+        raise exc
+      return "ok"
+
+    for label, installed, call_setup, exc, expect_shutdown in (
+        ("normal_installed", True, True, None, True),
+        ("disabled", False, True, None, False),
+        ("pre_setup_error", True, False, RuntimeError("bad config"), False),
+        ("post_setup_error", True, True, RuntimeError("boom"), True),
+        ("post_setup_sigterm", True, True, SystemExit(143), True),
+    ):
+      with self.subTest(case=label):
+        events.clear()
+        with (
+            mock.patch.object(
+                otel_setup, "setup_metrics", return_value=installed
+            ),
+            mock.patch.object(
+                otel_setup,
+                "shutdown_metrics",
+                side_effect=lambda: events.append("shutdown"),
+            ) as shutdown_metrics,
+        ):
+          if exc is not None:
+            with self.assertRaises(type(exc)):
+              _run(call_setup=call_setup, exc=exc)
+          else:
+            self.assertEqual(_run(call_setup=call_setup), "ok")
+        if expect_shutdown:
+          shutdown_metrics.assert_called_once_with()
+          self.assertEqual(events, ["body", "shutdown"])
+        else:
+          shutdown_metrics.assert_not_called()
+
+    # Sibling thread pre-setup failure does not affect another thread's scope.
+    ready, release = threading.Event(), threading.Event()
+
+    @node_utils.flush_otel_on_exit
+    def _installed_thread() -> None:
+      node_utils.setup_otel_metrics(hp, "orchestrator", worker_id_str=None)
+      ready.set()
+      release.wait(timeout=5.0)
+
+    with (
+        mock.patch.object(otel_setup, "setup_metrics", return_value=True),
+        mock.patch.object(otel_setup, "shutdown_metrics") as shutdown_metrics,
+    ):
+      worker_thread = threading.Thread(target=_installed_thread)
+      worker_thread.start()
+      self.assertTrue(ready.wait(timeout=5.0))
+      with self.assertRaises(RuntimeError):
+        _run(call_setup=False, exc=RuntimeError("pre-setup"))
+      shutdown_metrics.assert_not_called()
+      release.set()
+      worker_thread.join(timeout=5.0)
+    shutdown_metrics.assert_called_once_with()
+
+
 class OptionalBoolTest(absltest.TestCase):
 
   def test_absent_or_null_key_is_none(self):
