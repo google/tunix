@@ -3300,6 +3300,70 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     finally:
       jax.clear_caches()
 
+  # `zzzzzzz`: sorts last so absltest shard assignment is unchanged.
+  def test_zzzzzzz_decoder_remat_skips_nested_attn_checkpoint(self):
+    """`RematConfig.DECODER` does not nest inner attention checkpointing."""
+    base_cfg = _make_test_config(tp_size=1)
+    rng = np.random.default_rng(73)
+    x = test_utils.exact_bf16(rng, (1, 8, base_cfg.embed_dim))
+    pos = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (1, 8))
+    mask = jnp.tril(jnp.ones((1, 8, 8), dtype=jnp.bool_))
+
+    outputs = {}
+    grads = {}
+    for remat_kind, want_inner_ckpt in (
+        (qwen3_canon.RematConfig.NONE, True),
+        (qwen3_canon.RematConfig.BLOCK, False),
+        (qwen3_canon.RematConfig.DECODER, False),
+    ):
+      with self.subTest(remat=remat_kind.name):
+        cfg = dataclasses.replace(base_cfg, remat_config=remat_kind)
+        with _tp_mesh(1):
+          canon = qwen3_canon.Qwen3Canon(
+              cfg,
+              rngs=nnx.Rngs(params=0),
+              canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
+          )
+          qwen3_canon.init_non_zero_mlp_weights(canon, seed=19)
+          layer = canon.layers[0]
+          with mock.patch.object(
+              jax, 'checkpoint', wraps=jax.checkpoint
+          ) as ckpt_spy:
+            out, gx = jax.jit(
+                jax.value_and_grad(
+                    lambda a, lyr=layer: jnp.sum(
+                        lyr(a, pos, None, mask)[1].astype(jnp.float32)
+                    )
+                )
+            )(x)
+            _, y = jax.jit(lambda a, lyr=layer: lyr(a, pos, None, mask))(x)
+          outputs[remat_kind] = np.asarray(y)
+          grads[remat_kind] = (np.asarray(out), np.asarray(gx))
+          fn_names = [call.args[0].__name__ for call in ckpt_spy.call_args_list]
+          has_inner = '_norm_rope_and_attend_cacheless' in fn_names
+          self.assertEqual(has_inner, want_inner_ckpt, fn_names)
+          if remat_kind == qwen3_canon.RematConfig.DECODER:
+            self.assertEqual(
+                fn_names.count('_checkpointed_block'),
+                2,  # once for value_and_grad trace, once for forward trace
+                fn_names,
+            )
+
+    for remat_kind in (
+        qwen3_canon.RematConfig.BLOCK,
+        qwen3_canon.RematConfig.DECODER,
+    ):
+      with self.subTest(parity=remat_kind.name):
+        test_utils.assert_bitwise_equal(
+            outputs[remat_kind], outputs[qwen3_canon.RematConfig.NONE]
+        )
+        test_utils.assert_bitwise_equal(
+            grads[remat_kind][0], grads[qwen3_canon.RematConfig.NONE][0]
+        )
+        test_utils.assert_bitwise_equal(
+            grads[remat_kind][1], grads[qwen3_canon.RematConfig.NONE][1]
+        )
+
 
 def _param_grads(model, tokens: jax.Array, *, use_canon_logsoftmax: bool):
   """Returns `d(-mean token logprob) / d params` for a cacheless prefill."""
