@@ -12,10 +12,50 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import collections.abc
+import dataclasses
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 from tunix.rl import algorithm_config
 from tunix.rl import function_registry
+
+
+class _CustomMapping(collections.abc.Mapping):
+  """Minimal non-dict Mapping to test generic Mapping coercion."""
+
+  def __init__(self, data: dict[str, object]):
+    self._data = data
+
+  def __getitem__(self, key: str) -> object:
+    return self._data[key]
+
+  def __iter__(self):
+    return iter(self._data)
+
+  def __len__(self) -> int:
+    return len(self._data)
+
+
+_MIMO_NUMERIC_FIELDS = (
+    "lp_grace_ratio",
+    "lp_max_penalty",
+    "lp_pass_rate_threshold",
+    "lp_percentile",
+    "lp_ramp_exponent",
+    "lp_saturation_ratio",
+    "gar_lambda_max",
+    "gar_rank_quality_discount",
+    "span_kappa",
+    "span_alpha_max",
+    "span_beta_min",
+    "span_beta_pos",
+)
+_MIMO_BOOL_FIELDS = (
+    "span_renormalize",
+    "std_normalize",
+)
 
 
 class AlgorithmConfigTest(parameterized.TestCase):
@@ -470,6 +510,448 @@ class AlgorithmConfigTest(parameterized.TestCase):
     self.assertAlmostEqual(out.denominator, 1.0)
     self.assertEqual(out.metrics, {"clipfrac": 0.25})
     self.assertAlmostEqual(out.token_denom, 2.0)
+  def test_mimo_advantage_config_defaults(self):
+    """Verifies MimoAdvantageConfig default values and slots/kw_only."""
+    mimo_cfg = algorithm_config.MimoAdvantageConfig()
+    self.assertEqual(mimo_cfg.lp_pass_rate_threshold, 0.5)
+    self.assertEqual(mimo_cfg.lp_percentile, 25.0)
+    self.assertEqual(mimo_cfg.lp_max_penalty, 0.4)
+    self.assertEqual(mimo_cfg.lp_grace_ratio, 0.2)
+    self.assertEqual(mimo_cfg.lp_saturation_ratio, 0.5)
+    self.assertEqual(mimo_cfg.lp_ramp_exponent, 1.0)
+    self.assertEqual(mimo_cfg.gar_lambda_max, 2.0)
+    self.assertEqual(mimo_cfg.gar_rank_quality_discount, 0.5)
+    self.assertEqual(mimo_cfg.span_kappa, 1.5)
+    self.assertEqual(mimo_cfg.span_alpha_max, 2.0)
+    self.assertEqual(mimo_cfg.span_beta_min, 0.5)
+    self.assertEqual(mimo_cfg.span_beta_pos, 0.5)
+    self.assertTrue(mimo_cfg.span_renormalize)
+    self.assertTrue(mimo_cfg.std_normalize)
+    self.assertEqual(
+        {
+            f.name
+            for f in dataclasses.fields(algorithm_config.MimoAdvantageConfig)
+        },
+        set(_MIMO_NUMERIC_FIELDS) | set(_MIMO_BOOL_FIELDS),
+    )
+    with self.assertRaises(AttributeError):
+      mimo_cfg.unknown_field = 123
+    with self.assertRaises(TypeError):
+      algorithm_config.MimoAdvantageConfig(0.2)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="lp_pass_rate_threshold_min",
+          kwargs={"lp_pass_rate_threshold": 0.0},
+      ),
+      dict(
+          testcase_name="lp_pass_rate_threshold_max",
+          kwargs={"lp_pass_rate_threshold": 1.0},
+      ),
+      dict(
+          testcase_name="lp_percentile_min",
+          kwargs={"lp_percentile": 0.0},
+      ),
+      dict(
+          testcase_name="lp_percentile_near_max",
+          kwargs={"lp_percentile": 99.99},
+      ),
+      dict(
+          testcase_name="lp_max_penalty_zero",
+          kwargs={"lp_max_penalty": 0.0},
+      ),
+      dict(
+          testcase_name="lp_max_penalty_one",
+          kwargs={"lp_max_penalty": 1.0},
+      ),
+      dict(
+          testcase_name="lp_grace_ratio_zero_default_saturation",
+          kwargs={"lp_grace_ratio": 0.0},
+      ),
+      dict(
+          testcase_name="lp_grace_ratio_zero_small_saturation",
+          kwargs={"lp_grace_ratio": 0.0, "lp_saturation_ratio": 1e-6},
+      ),
+      dict(
+          testcase_name="lp_ramp_exponent_min",
+          kwargs={"lp_ramp_exponent": 1.0},
+      ),
+      dict(
+          testcase_name="lp_ramp_exponent_convex",
+          kwargs={"lp_ramp_exponent": 2.0},
+      ),
+      dict(
+          testcase_name="gar_lambda_max_min",
+          kwargs={"gar_lambda_max": 1.0},
+      ),
+      dict(
+          testcase_name="gar_rank_quality_discount_min",
+          kwargs={"gar_rank_quality_discount": 0.0},
+      ),
+      dict(
+          testcase_name="gar_rank_quality_discount_near_max",
+          kwargs={"gar_rank_quality_discount": 0.99},
+      ),
+      dict(
+          testcase_name="span_kappa_min",
+          kwargs={"span_kappa": 1.0},
+      ),
+      dict(
+          testcase_name="span_alpha_max_min",
+          kwargs={"span_alpha_max": 1.0},
+      ),
+      dict(
+          testcase_name="span_beta_min_small_positive",
+          kwargs={"span_beta_min": 0.01},
+      ),
+      dict(
+          testcase_name="span_beta_min_one",
+          kwargs={"span_beta_min": 1.0},
+      ),
+      dict(
+          testcase_name="span_beta_pos_zero",
+          kwargs={"span_beta_pos": 0.0},
+      ),
+      dict(
+          testcase_name="span_beta_pos_one",
+          kwargs={"span_beta_pos": 1.0},
+      ),
+      dict(
+          testcase_name="boolean_flags_false",
+          kwargs={"span_renormalize": False, "std_normalize": False},
+      ),
+      dict(
+          testcase_name="integer_numeric_values",
+          kwargs={
+              "lp_percentile": 25,
+              "gar_lambda_max": 2,
+              "lp_max_penalty": 0,
+          },
+      ),
+  )
+  def test_mimo_advantage_config_valid_boundaries(
+      self, kwargs: dict[str, float | bool]
+  ):
+    """Verifies valid boundary values pass MimoAdvantageConfig validation."""
+    mimo_cfg = algorithm_config.MimoAdvantageConfig(**kwargs)
+    for field_name, expected_value in kwargs.items():
+      self.assertEqual(getattr(mimo_cfg, field_name), expected_value)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="lp_pass_rate_threshold_below_zero",
+          kwargs={"lp_pass_rate_threshold": -0.01},
+          expected_regex=r"lp_pass_rate_threshold must be in \[0, 1\]\.",
+      ),
+      dict(
+          testcase_name="lp_pass_rate_threshold_above_one",
+          kwargs={"lp_pass_rate_threshold": 1.01},
+          expected_regex=r"lp_pass_rate_threshold must be in \[0, 1\]\.",
+      ),
+      dict(
+          testcase_name="lp_percentile_below_zero",
+          kwargs={"lp_percentile": -0.1},
+          expected_regex=r"lp_percentile must be in \[0, 100\)\.",
+      ),
+      dict(
+          testcase_name="lp_percentile_hundred",
+          kwargs={"lp_percentile": 100.0},
+          expected_regex=r"lp_percentile must be in \[0, 100\)\.",
+      ),
+      dict(
+          testcase_name="lp_percentile_above_hundred",
+          kwargs={"lp_percentile": 100.1},
+          expected_regex=r"lp_percentile must be in \[0, 100\)\.",
+      ),
+      dict(
+          testcase_name="lp_max_penalty_negative",
+          kwargs={"lp_max_penalty": -0.1},
+          expected_regex=r"lp_max_penalty must be >= 0\.",
+      ),
+      dict(
+          testcase_name="lp_grace_ratio_negative",
+          kwargs={"lp_grace_ratio": -0.01},
+          expected_regex=r"lp_grace_ratio must be >= 0\.0\.",
+      ),
+      dict(
+          testcase_name="lp_grace_ratio_negative_checked_before_saturation",
+          kwargs={"lp_grace_ratio": -1.0, "lp_saturation_ratio": -0.5},
+          expected_regex=r"lp_grace_ratio must be >= 0\.0\.",
+      ),
+      dict(
+          testcase_name="lp_saturation_equals_grace_zero",
+          kwargs={"lp_grace_ratio": 0.0, "lp_saturation_ratio": 0.0},
+          expected_regex=r"lp_saturation_ratio must be > lp_grace_ratio\.",
+      ),
+      dict(
+          testcase_name="lp_saturation_equals_grace",
+          kwargs={"lp_grace_ratio": 0.5, "lp_saturation_ratio": 0.5},
+          expected_regex=r"lp_saturation_ratio must be > lp_grace_ratio\.",
+      ),
+      dict(
+          testcase_name="lp_saturation_below_grace",
+          kwargs={"lp_grace_ratio": 0.6, "lp_saturation_ratio": 0.5},
+          expected_regex=r"lp_saturation_ratio must be > lp_grace_ratio\.",
+      ),
+      dict(
+          testcase_name="lp_ramp_exponent_below_one",
+          kwargs={"lp_ramp_exponent": 0.99},
+          expected_regex=r"lp_ramp_exponent must be >= 1\.0\.",
+      ),
+      dict(
+          testcase_name="lp_ramp_exponent_zero",
+          kwargs={"lp_ramp_exponent": 0.0},
+          expected_regex=r"lp_ramp_exponent must be >= 1\.0\.",
+      ),
+      dict(
+          testcase_name="lp_ramp_exponent_negative",
+          kwargs={"lp_ramp_exponent": -1.0},
+          expected_regex=r"lp_ramp_exponent must be >= 1\.0\.",
+      ),
+      dict(
+          testcase_name="gar_lambda_max_below_one",
+          kwargs={"gar_lambda_max": 0.99},
+          expected_regex=r"gar_lambda_max must be >= 1\.0\.",
+      ),
+      dict(
+          testcase_name="gar_rank_quality_discount_below_zero",
+          kwargs={"gar_rank_quality_discount": -0.01},
+          expected_regex=r"gar_rank_quality_discount must be in \[0, 1\)\.",
+      ),
+      dict(
+          testcase_name="gar_rank_quality_discount_one",
+          kwargs={"gar_rank_quality_discount": 1.0},
+          expected_regex=r"gar_rank_quality_discount must be in \[0, 1\)\.",
+      ),
+      dict(
+          testcase_name="gar_rank_quality_discount_above_one",
+          kwargs={"gar_rank_quality_discount": 1.01},
+          expected_regex=r"gar_rank_quality_discount must be in \[0, 1\)\.",
+      ),
+      dict(
+          testcase_name="span_kappa_below_one",
+          kwargs={"span_kappa": 0.99},
+          expected_regex=r"span_kappa must be >= 1\.0\.",
+      ),
+      dict(
+          testcase_name="span_alpha_max_below_one",
+          kwargs={"span_alpha_max": 0.99},
+          expected_regex=r"span_alpha_max must be >= 1\.0\.",
+      ),
+      dict(
+          testcase_name="span_beta_min_below_zero",
+          kwargs={"span_beta_min": -0.01},
+          expected_regex=r"span_beta_min must be in \(0, 1\]\.",
+      ),
+      dict(
+          testcase_name="span_beta_min_zero",
+          kwargs={"span_beta_min": 0.0},
+          expected_regex=r"span_beta_min must be in \(0, 1\]\.",
+      ),
+      dict(
+          testcase_name="span_beta_min_above_one",
+          kwargs={"span_beta_min": 1.01},
+          expected_regex=r"span_beta_min must be in \(0, 1\]\.",
+      ),
+      dict(
+          testcase_name="span_beta_pos_below_zero",
+          kwargs={"span_beta_pos": -0.01},
+          expected_regex=r"span_beta_pos must be in \[0, 1\]\.",
+      ),
+      dict(
+          testcase_name="span_beta_pos_above_one",
+          kwargs={"span_beta_pos": 1.01},
+          expected_regex=r"span_beta_pos must be in \[0, 1\]\.",
+      ),
+  )
+  def test_mimo_advantage_config_invalid_values(
+      self, kwargs: dict[str, float], expected_regex: str
+  ):
+    """Verifies MimoAdvantageConfig rejects out-of-range field values."""
+    with self.assertRaisesRegex(ValueError, expected_regex):
+      algorithm_config.MimoAdvantageConfig(**kwargs)
+
+  @parameterized.product(
+      field_name=_MIMO_NUMERIC_FIELDS,
+      bad_value=(float("nan"), float("inf"), float("-inf")),
+  )
+  def test_mimo_advantage_config_non_finite_values(
+      self, field_name: str, bad_value: float
+  ):
+    """Verifies MimoAdvantageConfig rejects NaN and +/-inf on numeric fields."""
+    with self.assertRaisesRegex(
+        ValueError, rf"{field_name} must be finite, got "
+    ):
+      algorithm_config.MimoAdvantageConfig(**{field_name: bad_value})
+
+  @parameterized.product(
+      field_name=_MIMO_NUMERIC_FIELDS,
+      bad_value=(True, False, "0.5", None),
+  )
+  def test_mimo_advantage_config_invalid_numeric_types(
+      self, field_name: str, bad_value: object
+  ):
+    """Verifies MimoAdvantageConfig rejects bool and non-numeric inputs."""
+    with self.assertRaisesRegex(
+        TypeError, rf"{field_name} must be a real number, got "
+    ):
+      algorithm_config.MimoAdvantageConfig(
+          **{field_name: bad_value}  # pyrefly: ignore[bad-argument-type]
+      )
+
+  @parameterized.product(
+      field_name=_MIMO_BOOL_FIELDS,
+      bad_value=("false", "true", 1, 0, None),
+  )
+  def test_mimo_advantage_config_invalid_bool_flags(
+      self, field_name: str, bad_value: object
+  ):
+    """Verifies MimoAdvantageConfig rejects non-bool values on boolean flags."""
+    with self.assertRaisesRegex(
+        TypeError, rf"{field_name} must be a bool, got "
+    ):
+      algorithm_config.MimoAdvantageConfig(
+          **{field_name: bad_value}  # pyrefly: ignore[bad-argument-type]
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="algorithm_config",
+          config_cls=algorithm_config.AlgorithmConfig,
+      ),
+      dict(
+          testcase_name="grpo_config",
+          config_cls=algorithm_config.GRPOConfig,
+      ),
+      dict(
+          testcase_name="ppo_config",
+          config_cls=algorithm_config.PPOConfig,
+      ),
+  )
+  def test_mimo_config_validation_and_coercion(
+      self, config_cls: type[algorithm_config.AlgorithmConfig]
+  ):
+    """Verifies _validate_mimo_config validates inputs and fails while pending."""
+    # Standard estimators keep mimo=None.
+    cfg_default = config_cls()
+    self.assertIsNone(cfg_default.mimo)
+    for estimator in ("grpo", "drgrpo", "rloo", "grpo-loo"):
+      with self.subTest(estimator=estimator):
+        self.assertIsNone(config_cls(advantage_estimator=estimator).mimo)
+
+    # Explicit MimoAdvantageConfig instance fails loudly while pending.
+    custom_mimo = algorithm_config.MimoAdvantageConfig(
+        gar_lambda_max=1.8, std_normalize=False
+    )
+    with self.assertRaisesRegex(NotImplementedError, "pending implementation"):
+      config_cls(mimo=custom_mimo)
+
+    # Valid plain dict (including empty) and custom Mapping fail loudly while
+    # pending.
+    for mapping in (
+        {},
+        {"gar_lambda_max": 1.75, "lp_percentile": 40.0},
+        _CustomMapping({"gar_lambda_max": 1.75, "lp_percentile": 40.0}),
+    ):
+      with self.subTest(mapping=mapping):
+        with self.assertRaisesRegex(
+            NotImplementedError, "pending implementation"
+        ):
+          config_cls(mimo=mapping)  # pyrefly: ignore[bad-argument-type]
+
+    # Invalid values inside a mapping raise ValueError.
+    with self.assertRaisesRegex(
+        ValueError, r"gar_lambda_max must be >= 1\.0\."
+    ):
+      config_cls(mimo={"gar_lambda_max": 0.5})  # pyrefly: ignore[bad-argument-type]
+
+    # Non-finite values and wrong field types inside a mapping fail fast.
+    with self.assertRaisesRegex(ValueError, r"lp_max_penalty must be finite"):
+      config_cls(mimo={"lp_max_penalty": float("inf")})  # pyrefly: ignore[bad-argument-type]
+    with self.assertRaisesRegex(
+        TypeError, r"gar_lambda_max must be a real number"
+    ):
+      config_cls(mimo={"gar_lambda_max": True})  # pyrefly: ignore[bad-argument-type]
+    with self.assertRaisesRegex(TypeError, r"span_renormalize must be a bool"):
+      config_cls(mimo={"span_renormalize": "false"})  # pyrefly: ignore[bad-argument-type]
+
+    # Unknown keys inside a mapping raise TypeError.
+    with self.assertRaises(TypeError):
+      config_cls(mimo={"unknown_mimo_field": 1.0})  # pyrefly: ignore[bad-argument-type]
+
+    # Invalid mimo types raise TypeError.
+    for bad_mimo in ("mimo", 123):
+      with self.subTest(bad_mimo=bad_mimo):
+        with self.assertRaisesRegex(
+            TypeError,
+            "mimo must be a MimoAdvantageConfig, Mapping, or None",
+        ):
+          config_cls(mimo=bad_mimo)  # pyrefly: ignore[bad-argument-type]
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="algorithm_config",
+          config_cls=algorithm_config.AlgorithmConfig,
+      ),
+      dict(
+          testcase_name="grpo_config",
+          config_cls=algorithm_config.GRPOConfig,
+      ),
+      dict(
+          testcase_name="ppo_config",
+          config_cls=algorithm_config.PPOConfig,
+      ),
+  )
+  def test_mimo_estimator_registration_and_auto_instantiation(
+      self, config_cls: type[algorithm_config.AlgorithmConfig]
+  ):
+    """Verifies unregistered and registered mimo estimator both fail loudly."""
+    with mock.patch.object(
+        function_registry, "list_advantage_estimators", return_value=[]
+    ):
+      with self.assertRaisesRegex(
+          ValueError, "advantage_estimator must be one of .* Received: mimo"
+      ):
+        config_cls(advantage_estimator="mimo")
+
+    with mock.patch.object(
+        function_registry, "list_advantage_estimators", return_value=["mimo"]
+    ):
+      with self.assertRaisesRegex(
+          NotImplementedError, "pending implementation"
+      ):
+        config_cls(advantage_estimator="mimo")
+
+      custom_mimo = algorithm_config.MimoAdvantageConfig(lp_max_penalty=0.8)
+      with self.assertRaisesRegex(
+          NotImplementedError, "pending implementation"
+      ):
+        config_cls(advantage_estimator="mimo", mimo=custom_mimo)
+
+      with self.assertRaisesRegex(
+          NotImplementedError, "pending implementation"
+      ):
+        config_cls(
+            advantage_estimator="mimo",
+            mimo={"lp_max_penalty": 0.6},  # pyrefly: ignore[bad-argument-type]
+        )
+
+  def test_gspo_turn_rejected(self):
+    """Verifies gspo-turn is rejected for algo_variant and loss_algo."""
+    with self.assertRaisesRegex(
+        ValueError, "algo_variant must be one of .* Received: 'gspo-turn'"
+    ):
+      algorithm_config.AlgorithmConfig(algo_variant="gspo-turn")
+    with self.assertRaisesRegex(
+        ValueError, "algo_variant must be one of .* Received: 'gspo-turn'"
+    ):
+      algorithm_config.GRPOConfig(algo_variant="gspo-turn")
+    with self.assertRaisesRegex(
+        ValueError,
+        "loss_algo should be either grpo or gspo-token. Received: gspo-turn",
+    ):
+      algorithm_config.GRPOConfig(loss_algo="gspo-turn")
+
 
 if __name__ == "__main__":
   absltest.main()
