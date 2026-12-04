@@ -619,6 +619,10 @@ class TorchTitanWorkerTest(absltest.TestCase):
     c_ids = np.arange(12).reshape(4, 3)
     c_mask = np.ones((4, 3), dtype=np.int32)
     adv = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    old_topk_token_ids = np.arange(24, dtype=np.int32).reshape(4, 3, 2)
+    old_topk_logps = np.linspace(-1.0, -0.1, 24, dtype=np.float32).reshape(
+        4, 3, 2
+    )
 
     payload = datatypes.RLTrainerPayload(
         prompt_ids=p_ids,
@@ -626,6 +630,8 @@ class TorchTitanWorkerTest(absltest.TestCase):
         completion_ids=c_ids,
         completion_mask=c_mask,
         advantages=adv,
+        old_topk_token_ids=old_topk_token_ids,
+        old_topk_logps=old_topk_logps,
     )
 
     sliced_0 = slice_payload_for_rank(payload, rank=0, world_size=2)
@@ -635,6 +641,22 @@ class TorchTitanWorkerTest(absltest.TestCase):
     self.assertEqual(sliced_1.prompt_ids.shape, (2, 2))
     np.testing.assert_array_equal(sliced_0.advantages, [1.0, 2.0])
     np.testing.assert_array_equal(sliced_1.advantages, [3.0, 4.0])
+    self.assertIsNotNone(sliced_0.old_topk_token_ids)
+    self.assertIsNotNone(sliced_1.old_topk_token_ids)
+    self.assertIsNotNone(sliced_0.old_topk_logps)
+    self.assertIsNotNone(sliced_1.old_topk_logps)
+    assert sliced_0.old_topk_token_ids is not None
+    assert sliced_1.old_topk_token_ids is not None
+    assert sliced_0.old_topk_logps is not None
+    assert sliced_1.old_topk_logps is not None
+    np.testing.assert_array_equal(
+        sliced_0.old_topk_token_ids, old_topk_token_ids[:2]
+    )
+    np.testing.assert_array_equal(
+        sliced_1.old_topk_token_ids, old_topk_token_ids[2:]
+    )
+    np.testing.assert_array_equal(sliced_0.old_topk_logps, old_topk_logps[:2])
+    np.testing.assert_array_equal(sliced_1.old_topk_logps, old_topk_logps[2:])
 
     with self.assertRaises(ValueError):
       slice_payload_for_rank(payload, rank=0, world_size=3)
@@ -821,6 +843,20 @@ class TorchTitanWorkerTest(absltest.TestCase):
                 routed_experts=np.zeros((2, 7, 1, 1), dtype=np.int16),
             ),
         ),
+        (
+            "old_topk_token_ids",
+            dataclasses.replace(
+                payload,
+                old_topk_token_ids=np.zeros((2, 3, 4), dtype=np.int32),
+            ),
+        ),
+        (
+            "old_topk_logps",
+            dataclasses.replace(
+                payload,
+                old_topk_logps=np.zeros((2, 3, 4), dtype=np.float32),
+            ),
+        ),
     ):
       with self.assertRaisesRegex(ValueError, field_name):
         engine.compile(bad_payload)
@@ -984,6 +1020,20 @@ class TorchTitanWorkerTest(absltest.TestCase):
             dataclasses.replace(
                 payload,
                 routed_experts=np.zeros((2, 7, 1, 1), dtype=np.int16),
+            ),
+        ),
+        (
+            "old_topk_token_ids",
+            dataclasses.replace(
+                payload,
+                old_topk_token_ids=np.zeros((2, 3, 4), dtype=np.int32),
+            ),
+        ),
+        (
+            "old_topk_logps",
+            dataclasses.replace(
+                payload,
+                old_topk_logps=np.zeros((2, 3, 4), dtype=np.float32),
             ),
         ),
     ):

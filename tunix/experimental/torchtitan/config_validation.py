@@ -74,6 +74,11 @@ def validate_torchtitan_config(hp: resolve_config.DistHyperParameters) -> None:
   batch_size = int(hp.config["batch_size"])
   mini_batch = int(rl_train["mini_batch_size"])
   grpo_cfg = hp.config_mapping("agentic_grpo_config")
+  if bool(grpo_cfg["score_centering"]):
+    raise ValueError(
+        "TorchTitan trainer (execution_targets.trainer='torch:tpu') does not"
+        " yet support agentic_grpo_config.score_centering=True."
+    )
   if int(grpo_cfg["num_iterations"]) == 1 and mini_batch >= batch_size:
     raise ValueError(
         "TorchTitan trainer does not yet support fused in-loss"
@@ -82,6 +87,48 @@ def validate_torchtitan_config(hp: resolve_config.DistHyperParameters) -> None:
         f" batch_size ({batch_size}) with"
         " agentic_grpo_config.num_iterations=1); set"
         " rl_training_config.mini_batch_size < batch_size."
+    )
+
+  if (
+      grpo_cfg["sampler_is"] is not None
+      or grpo_cfg["sampler_rs"] is not None
+      or grpo_cfg["sampler_rs_min"] is not None
+      or grpo_cfg["sampler_rs_max"] is not None
+  ):
+    raise ValueError(
+        "TorchTitan trainer (execution_targets.trainer='torch:tpu') does not"
+        " yet support agentic_grpo_config.sampler_is or sampler_rs (got"
+        f" sampler_is={grpo_cfg['sampler_is']!r},"
+        f" sampler_rs={grpo_cfg['sampler_rs']!r},"
+        f" sampler_rs_min={grpo_cfg['sampler_rs_min']!r},"
+        f" sampler_rs_max={grpo_cfg['sampler_rs_max']!r})."
+    )
+  if grpo_cfg["seq_logprob_error_threshold"] is not None:
+    raise ValueError(
+        "TorchTitan trainer (execution_targets.trainer='torch:tpu') does not"
+        " yet support agentic_grpo_config.seq_logprob_error_threshold (got"
+        f" {grpo_cfg['seq_logprob_error_threshold']!r})."
+    )
+  loss_algo = str(grpo_cfg["loss_algo"])
+  if loss_algo not in ("grpo", "gspo-token"):
+    raise ValueError(
+        "TorchTitan trainer (execution_targets.trainer='torch:tpu') only"
+        " supports agentic_grpo_config.loss_algo in ('grpo', 'gspo-token'),"
+        f" got {loss_algo!r}."
+    )
+  loss_agg_mode = str(grpo_cfg["loss_agg_mode"])
+  if loss_agg_mode not in ("token-mean", "sequence-mean-token-mean"):
+    raise ValueError(
+        "TorchTitan trainer (execution_targets.trainer='torch:tpu') only"
+        " supports agentic_grpo_config.loss_agg_mode in ('token-mean',"
+        f" 'sequence-mean-token-mean'), got {loss_agg_mode!r}."
+    )
+  kl_loss_mode = str(grpo_cfg["kl_loss_mode"])
+  if kl_loss_mode not in ("kl", "mse_kl", "low_var_kl"):
+    raise ValueError(
+        "TorchTitan trainer (execution_targets.trainer='torch:tpu') only"
+        " supports agentic_grpo_config.kl_loss_mode in ('kl', 'mse_kl',"
+        f" 'low_var_kl'), got {kl_loss_mode!r}."
     )
 
   if bool(hp.config_mapping("vllm_config")["return_routed_experts"]):

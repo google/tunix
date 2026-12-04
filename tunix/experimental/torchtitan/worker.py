@@ -78,6 +78,8 @@ def slice_payload_for_rank(
       ref_per_token_logps=_slice_optional(payload.ref_per_token_logps),
       old_per_token_logps=_slice_optional(payload.old_per_token_logps),
       sampler_is_weights=_slice_optional(payload.sampler_is_weights),
+      old_topk_token_ids=_slice_optional(payload.old_topk_token_ids),
+      old_topk_logps=_slice_optional(payload.old_topk_logps),
       routed_experts=_slice_optional(payload.routed_experts),
       returns=_slice_optional(payload.returns),
       old_values=_slice_optional(payload.old_values),

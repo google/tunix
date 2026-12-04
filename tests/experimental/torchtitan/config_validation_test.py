@@ -34,6 +34,7 @@ class ConfigValidationTest(absltest.TestCase):
         "batch_size=4",
         "rl_training_config.mini_batch_size=2",
         "rl_training_config.train_micro_batch_size=8",
+        "agentic_grpo_config.sampler_is=null",
     ]
 
   def test_valid_config_passes(self):
@@ -332,6 +333,57 @@ class ConfigValidationTest(absltest.TestCase):
           "vllm_config.return_routed_experts=true",
       ])
       config_validation.validate_torchtitan_config(hp)
+
+  def test_reject_score_centering(self):
+    hp = resolve_config.initialize([
+        *self.base_overrides,
+        "batch_size=4",
+        "rl_training_config.mini_batch_size=4",
+        "agentic_grpo_config.score_centering=true",
+    ])
+    with self.assertRaisesRegex(
+        ValueError, r"TorchTitan trainer.*score_centering"
+    ):
+      config_validation.validate_torchtitan_config(hp)
+
+  def test_supported_grpo_loss_options_pass(self):
+    for overrides in (
+        [
+            "agentic_grpo_config.loss_algo=gspo-token",
+            "agentic_grpo_config.loss_agg_mode=token-mean",
+            "agentic_grpo_config.kl_loss_mode=mse_kl",
+        ],
+        [
+            "agentic_grpo_config.kl_loss_mode=kl",
+        ],
+    ):
+      hp = resolve_config.initialize([*self.base_overrides, *overrides])
+      config_validation.validate_torchtitan_config(hp)
+
+  def test_reject_unsupported_grpo_loss_options(self):
+    cases = (
+        ("agentic_grpo_config.sampler_is=token", "sampler_is"),
+        ("agentic_grpo_config.sampler_rs=geometric", "sampler_rs"),
+        ("agentic_grpo_config.sampler_rs_min=0.5", "sampler_rs"),
+        ("agentic_grpo_config.sampler_rs_max=2.0", "sampler_rs"),
+        (
+            "agentic_grpo_config.seq_logprob_error_threshold=2.0",
+            "seq_logprob_error_threshold",
+        ),
+        (
+            "agentic_grpo_config.loss_agg_mode=seq-mean-token-sum",
+            "loss_agg_mode",
+        ),
+        ("agentic_grpo_config.loss_algo=ppo", "loss_algo"),
+        ("agentic_grpo_config.kl_loss_mode=invalid_kl", "kl_loss_mode"),
+    )
+    for override, expected_key in cases:
+      with self.subTest(override=override):
+        hp = resolve_config.initialize([*self.base_overrides, override])
+        with self.assertRaisesRegex(
+            ValueError, rf"TorchTitan trainer.*{expected_key}"
+        ):
+          config_validation.validate_torchtitan_config(hp)
 
 
 if __name__ == "__main__":

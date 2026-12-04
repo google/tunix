@@ -57,7 +57,7 @@ def reject_unsupported_payload(
     payload: datatypes.RLTrainerPayload,
     algo_config: algorithm_config.AlgorithmConfig | None = None,
 ) -> None:
-  """Rejects packed, routed-expert, sampler-IS, or fused-agreement payloads."""
+  """Rejects packed, routed-expert, sampler-IS, top-k, or fused payloads."""
   if payload.segment_ids is not None or payload.segment_positions is not None:
     raise ValueError(
         "TorchTitanEngine does not support packed payloads (segment_ids and"
@@ -70,6 +70,14 @@ def reject_unsupported_payload(
   if payload.routed_experts is not None:
     raise ValueError(
         "TorchTitanEngine does not support non-None routed_experts."
+    )
+  if (
+      payload.old_topk_token_ids is not None
+      or payload.old_topk_logps is not None
+  ):
+    raise ValueError(
+        "TorchTitanEngine does not yet support Score Centering payloads"
+        " (old_topk_token_ids and old_topk_logps must be None)."
     )
   if (
       algo_config is not None
