@@ -1787,3 +1787,175 @@ def allocate_named_mesh_device_slices(
       },
   )
   return allocations
+
+
+def _build_2d_chip_hamiltonian_cycle(
+    n0: int,
+    n1: int,
+) -> list[tuple[int, int]]:
+  """Returns a 1-hop closed cycle on an n0 x n1 chip grid.
+
+  The cycle visits every ``(r0, r1)`` with ``0 <= r0 < n0`` and
+  ``0 <= r1 < n1`` once, and every step, including the one from the last
+  position back to the first, moves one position along one axis. For an even
+  ``n0`` it runs along row 0, snakes through columns ``1..n1-1`` of the inner
+  rows, comes back along the last row and returns up column 0. For an odd
+  ``n0`` and an even ``n1`` it is the transpose of the ``n1 x n0`` cycle. A
+  grid of one or two chips is a trivial cycle.
+
+  Args:
+    n0: Number of rows, at least 1.
+    n1: Number of columns, at least 1.
+
+  Returns:
+    The ``(r0, r1)`` positions in cycle order, starting at ``(0, 0)``.
+
+  Raises:
+    ValueError: If a side is below 1, or the grid has no such cycle without
+      torus wrap-around links: both sides odd (other than 1x1), or a line of
+      more than two chips.
+
+  Example:
+    ``_build_2d_chip_hamiltonian_cycle(2, 2)`` returns
+    ``[(0, 0), (0, 1), (1, 1), (1, 0)]``.
+  """
+  if n0 < 1 or n1 < 1:
+    raise ValueError(f"Chip grid sides must be at least 1, got {n0}x{n1}.")
+  if (n0, n1) == (1, 1):
+    return [(0, 0)]
+  if (n0, n1) == (1, 2):
+    return [(0, 0), (0, 1)]
+  if (n0, n1) == (2, 1):
+    return [(0, 0), (1, 0)]
+  if min(n0, n1) == 1:
+    raise ValueError(
+        f"A {n0}x{n1} line of chips has no closed 1-hop cycle: its ends are"
+        f" {max(n0, n1) - 1} hops apart without torus wrap-around."
+    )
+  if n0 % 2 == 1 and n1 % 2 == 1:
+    raise ValueError(
+        f"A {n0}x{n1} chip grid has no closed 1-hop cycle: both sides are odd."
+    )
+  if n0 % 2 == 1:
+    return [(r, c) for c, r in _build_2d_chip_hamiltonian_cycle(n1, n0)]
+
+  cycle = [(0, c) for c in range(n1)]
+  for r in range(1, n0 - 1):
+    if r % 2 == 1:
+      cycle.extend((r, c) for c in range(n1 - 1, 0, -1))
+    else:
+      cycle.extend((r, c) for c in range(1, n1))
+  cycle.extend((n0 - 1, c) for c in range(n1 - 1, -1, -1))
+  cycle.extend((r, 0) for r in range(n0 - 2, 0, -1))
+  return cycle
+
+
+def order_devices_ici_ring(devices: Sequence[Any]) -> list[Any]:
+  """Orders a dense 2D chip pool along a 1-hop ICI ring.
+
+  The chips must fill a whole rectangle on one face of the chip grid (x-y, x-z
+  or y-z; one chip or a line of two also works), and every chip must hold the
+  same number of devices (cores). The chips are walked along
+  `_build_2d_chip_hamiltonian_cycle`, whose steps are all one hop and which
+  closes back on the first chip, so a ring collective over the result only
+  uses neighboring ICI links. Rows run along the higher face axis and columns
+  along the lower one, so the ring leaves the first chip along the lower axis,
+  like jax's built-in ring for a 2x2 tray. The cores of a chip stay adjacent,
+  in reverse order on every other chip, which alternates the core that links
+  to the next chip around the even-length cycle.
+
+  The whole pool is ordered. A larger ring is never cut down to a prefix,
+  which would be an open path.
+
+  Args:
+    devices: The devices to order, e.g. one ring group of a host's rollout
+      devices.
+
+  Returns:
+    The same device objects in ring order.
+
+  Raises:
+    ValueError: If the devices expose no consistent coords, span a 3D chip box,
+      leave holes in their chip rectangle, hold different numbers of cores per
+      chip, or form a chip grid without a closed 1-hop cycle (both sides odd,
+      or a line of more than two chips).
+
+  Example:
+    On a 2x2 face of single-core chips with ids ``0 1`` (y=0) and ``2 3``
+    (y=1), the ring is ids ``[0, 1, 3, 2]``.
+  """
+  coord_topology = get_coord_topology(devices)
+  if coord_topology is None:
+    raise ValueError(
+        "ICI ring ordering needs devices with distinct coords of one rank, got"
+        f" {summarize_devices_for_logging(list(devices), debug=True, limit=8)}."
+    )
+  chip_rank = coord_topology.num_dims - (
+      1 if coord_topology.has_core_on_chip_dimension else 0
+  )
+  chip_shape = coord_topology.max_shape[:chip_rank]
+  active_axes = [axis for axis, size in enumerate(chip_shape) if size > 1]
+  if len(active_axes) > 2:
+    raise ValueError(
+        "ICI ring ordering needs the chips on one 2D face, but they span a 3D"
+        f" chip box of shape {chip_shape}."
+    )
+  # Columns run along the lower face axis, rows along the higher one.
+  column_axis = active_axes[0] if active_axes else None
+  row_axis = active_axes[1] if len(active_axes) == 2 else None
+  n0 = chip_shape[row_axis] if row_axis is not None else 1
+  n1 = chip_shape[column_axis] if column_axis is not None else 1
+  chip_origin = coord_topology.min_coords[:chip_rank]
+
+  def chip_key(r0: int, r1: int) -> tuple[int, ...]:
+    key = list(chip_origin)
+    if row_axis is not None:
+      key[row_axis] += r0
+    if column_axis is not None:
+      key[column_axis] += r1
+    return tuple(key)
+
+  missing_chips = [
+      chip_key(r0, r1)
+      for r0 in range(n0)
+      for r1 in range(n1)
+      if chip_key(r0, r1) not in coord_topology.chip_coord_to_coords
+  ]
+  if missing_chips:
+    raise ValueError(
+        f"ICI ring ordering needs every chip of the {chip_shape} chip box,"
+        f" but chips {missing_chips} are missing."
+    )
+  core_counts = {
+      len(chip_coords)
+      for chip_coords in coord_topology.chip_coord_to_coords.values()
+  }
+  if len(core_counts) != 1:
+    raise ValueError(
+        "ICI ring ordering needs the same number of cores on every chip, got"
+        f" {sorted(core_counts)}."
+    )
+  cores_per_chip = core_counts.pop()
+  if len(devices) != n0 * n1 * cores_per_chip:
+    raise ValueError(
+        f"ICI ring ordering expected {n0 * n1 * cores_per_chip} devices on a"
+        f" {n0}x{n1} chip face with {cores_per_chip} cores per chip, got"
+        f" {len(devices)}."
+    )
+  try:
+    cycle = _build_2d_chip_hamiltonian_cycle(n0, n1)
+  except ValueError as e:
+    raise ValueError(
+        f"Cannot order the devices of the {chip_shape} chip box along a closed"
+        f" ICI ring: {e}"
+    ) from e
+
+  ordered_devices = []
+  for index, (r0, r1) in enumerate(cycle):
+    chip_coords = coord_topology.chip_coord_to_coords[chip_key(r0, r1)]
+    if cores_per_chip > 1 and index % 2 == 1:
+      chip_coords = tuple(reversed(chip_coords))
+    ordered_devices.extend(
+        coord_topology.coord_to_device[coords] for coords in chip_coords
+    )
+  return ordered_devices
