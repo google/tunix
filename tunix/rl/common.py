@@ -654,6 +654,7 @@ def compute_per_token_logps(
       "cache": None,
       "attention_mask": attn_mask,
   }
+  defer_lm_head = False
   if chunk_size > 0:
     sig = inspect.signature(model.__call__)
     if "skip_lm_head" not in sig.parameters:
@@ -665,6 +666,22 @@ def compute_per_token_logps(
           "Model must contain a function called compute_final_logits."
       )
     model_kwargs["skip_lm_head"] = True
+  elif segment_ids is None:
+    # Slice off prompt tokens before running the LM head so custom-call heads
+    # (e.g. Pallas LM heads that XLA cannot push a slice through) and stock
+    # models alike only project completion positions.
+    try:
+      sig = inspect.signature(model.__call__)
+    except (TypeError, ValueError):
+      sig = None
+    if (
+        sig is not None
+        and "skip_lm_head" in sig.parameters
+        and hasattr(model, "compute_final_logits")
+        and callable(getattr(model, "compute_final_logits"))
+    ):
+      model_kwargs["skip_lm_head"] = True
+      defer_lm_head = True
 
   # Pass through any segment ids so the model's attention kernel can respect
   # them only if the model signature accepts it: caller-provided packing ids take
@@ -731,7 +748,10 @@ def compute_per_token_logps(
         per_token_logps, entropy, has_topk, stop_gradient
     )
 
-  logits = outputs[:, -logits_to_keep - 1 : -1, :]
+  if defer_lm_head:
+    logits = model.compute_final_logits(outputs[:, -logits_to_keep - 1 : -1, :])
+  else:
+    logits = outputs[:, -logits_to_keep - 1 : -1, :]
   if temperature != 0.0 and temperature != 1.0:
     logits /= temperature
 

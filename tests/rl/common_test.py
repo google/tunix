@@ -1013,6 +1013,114 @@ class CommonTest(parameterized.TestCase):
         packed[:, 1:], unpacked[:, 1:], atol=1e-4, rtol=1e-4
     )
 
+  def test_compute_per_token_logps_defers_lm_head_after_prompt_slice(self):
+    vocab_size, hidden_dim = 12, 6
+    seen_skip_flags = []
+    seen_head_shapes = []
+
+    class DeferrableModel(nnx.Module):
+
+      def __init__(self):
+        self.embed = nnx.Param(
+            jax.random.normal(jax.random.key(10), (vocab_size, hidden_dim))
+        )
+        self.head = nnx.Param(
+            jax.random.normal(jax.random.key(11), (hidden_dim, vocab_size))
+        )
+
+      def compute_final_logits(self, hidden):
+        seen_head_shapes.append(hidden.shape)
+        return hidden @ self.head[...]
+
+      def __call__(
+          self,
+          tokens,
+          positions,
+          cache,
+          attention_mask,
+          skip_lm_head=False,
+      ):
+        del positions, cache, attention_mask
+        seen_skip_flags.append(skip_lm_head)
+        hidden = self.embed[...][tokens]
+        out = hidden if skip_lm_head else self.compute_final_logits(hidden)
+        return out, None
+
+    class DirectOnlyModel(nnx.Module):
+
+      def __init__(self, embed, head):
+        self.embed = nnx.Param(embed)
+        self.head = nnx.Param(head)
+
+      def __call__(self, tokens, positions, cache, attention_mask):
+        del positions, cache, attention_mask
+        return self.embed[...][tokens] @ self.head[...], None
+
+    defer_model = DeferrableModel()
+    direct_model = DirectOnlyModel(
+        defer_model.embed[...], defer_model.head[...]
+    )
+    defer_gd, defer_st = nnx.split(defer_model)
+    direct_gd, direct_st = nnx.split(direct_model)
+
+    prompt_tokens = jnp.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=jnp.int32)
+    completion_tokens = jnp.array([[2, 4, 6], [1, 3, 5]], dtype=jnp.int32)
+
+    def eval_fn(
+        gd, st, *, stop_gradient=True, segment_ids=None, segment_positions=None
+    ):
+      return common.compute_per_token_logps(
+          gd,
+          st,
+          prompt_tokens,
+          completion_tokens,
+          pad_id=0,
+          eos_id=-1,
+          stop_gradient=stop_gradient,
+          return_entropy=True,
+          temperature=0.8,
+          segment_ids=segment_ids,
+          segment_positions=segment_positions,
+      )
+
+    defer_logps, defer_entropy = eval_fn(defer_gd, defer_st)
+    direct_logps, direct_entropy = eval_fn(direct_gd, direct_st)
+    # Prompt length 4 + completion length 3 = 7; deferred head only sees 3.
+    self.assertEqual(seen_skip_flags, [True])
+    self.assertEqual(seen_head_shapes, [(2, 3, hidden_dim)])
+    np.testing.assert_array_equal(
+        np.asarray(defer_logps), np.asarray(direct_logps)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(defer_entropy), np.asarray(direct_entropy)
+    )
+
+    # Gradients match direct evaluation too.
+    defer_grads = jax.grad(
+        lambda s: eval_fn(defer_gd, s, stop_gradient=False)[0].sum()
+    )(defer_st)
+    direct_grads = jax.grad(
+        lambda s: eval_fn(direct_gd, s, stop_gradient=False)[0].sum()
+    )(direct_st)
+    for dg, rg in zip(
+        jax.tree.leaves(defer_grads), jax.tree.leaves(direct_grads)
+    ):
+      np.testing.assert_allclose(dg, rg, rtol=1e-5, atol=1e-5)
+
+    # Packed mode (`segment_ids is not None`) does not defer the LM head.
+    seen_skip_flags.clear()
+    seen_head_shapes.clear()
+    packed_seg_ids = jnp.ones((2, 7), dtype=jnp.int32)
+    packed_seg_pos = jnp.broadcast_to(jnp.arange(7, dtype=jnp.int32), (2, 7))
+    eval_fn(
+        defer_gd,
+        defer_st,
+        segment_ids=packed_seg_ids,
+        segment_positions=packed_seg_pos,
+    )
+    self.assertEqual(seen_skip_flags, [False])
+    self.assertEqual(seen_head_shapes, [(2, 7, hidden_dim)])
+
 
 _ROUTING_LAYERS = 2
 _ROUTING_TOP_K = 2
