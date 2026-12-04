@@ -1991,6 +1991,40 @@ class CreateHostLocalMeshTest(_IciRingAssertions, absltest.TestCase):
 
     self.assertEqual(created.device_ids.tolist(), [[0, 1, 5, 4]])
 
+  def test_takes_a_prefix_of_a_pool_without_coords(self):
+    # CPU (and GPU) devices have no coords to allocate a whole-chip box from.
+    # 8 local CPU devices: the rollout mesh holds ids 4..7, the trainer the
+    # rest. An engine with tp=2, dp=1 takes the first 2 rollout devices.
+    class CpuLikeDevice:
+      platform = "cpu"
+      device_kind = "cpu"
+
+      def __init__(self, device_id):
+        self.id = device_id
+        self.process_index = 0
+
+    local_devices = [CpuLikeDevice(i) for i in range(8)]
+    rollout_mesh = _mesh_from(local_devices[4:], (1, 4), ("fsdp", "tp"))
+
+    for device_order in ("auto", "preserve"):
+      with self.subTest(device_order=device_order), mock.patch.object(
+          jax, "local_devices", return_value=local_devices
+      ), mock.patch.object(
+          jax, "process_index", return_value=0
+      ), mock.patch.object(
+          mesh.logging, "info"
+      ) as info_mock:
+        created = mesh.create_host_local_mesh(
+            (1, 2),
+            ("data", "model"),
+            source_mesh=rollout_mesh,
+            device_order=device_order,
+        )
+
+        self.assertEqual(created.device_ids.tolist(), [[4, 5]])
+        messages = [c.args[0] % c.args[1:] for c in info_mock.call_args_list]
+        self.assertTrue(any("no coords" in m for m in messages), messages)
+
   def test_dp2_tp4_over_all_local_devices(self):
     with mock.patch.object(jax, "local_devices", return_value=_chip_box(4, 2)):
       created = mesh.create_host_local_mesh(
