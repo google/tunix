@@ -43,10 +43,15 @@ Config API:
 
 from __future__ import annotations
 
+import collections
 import dataclasses
-from typing import Any, Callable, Dict, Mapping, Tuple, TypeAlias
+import importlib
+import json
+import math
+from typing import Any, Callable, Dict, Mapping, Sequence, Tuple, TypeAlias
 
 from absl import logging
+import numpy as np
 from tunix.common import datatypes
 from tunix.perf import span
 
@@ -224,3 +229,567 @@ class PerfSpanQuery:
       curr_groups = next_groups
       next_groups = []
     return curr_groups
+
+
+class GlobalMetrics(dict):
+  """Buffered metrics that already hold the values of every process.
+
+  `reduce_metrics_across_processes` returns this type: `MetricsBuffer.metrics`
+  whose reducible metrics need no further collective, so logging them may run
+  on any thread.
+  """
+
+
+# Reducers that processes can name to each other, by name. A metric is reduced
+# across processes only if its reducer is registered: processes exchange its
+# name, never the callable. Every process must register the same reducers.
+_REDUCERS: dict[str, Callable[..., Any]] = {}
+# The `WeightedMetric` types whose values processes can send, by wire tag.
+_WEIGHTED_TYPES: dict[str, type[Any]] = {}
+# Registered by the first reduction: their modules need JAX, and this module
+# imports without it. (name or tag, module, attribute)
+_DEFERRED_REDUCERS = (
+    ("weighted_mean", "tunix.sft.utils", "weighted_metric_mean"),
+    ("global_weighted_mean", "tunix.rl.common", "global_weighted_mean"),
+    ("mean_of_means", "tunix.rl.common", "mean_of_means"),
+)
+_DEFERRED_WEIGHTED_TYPES = (
+    ("weighted", "tunix.sft.utils", "WeightedMetric"),
+    ("pearson", "tunix.rl.common", "PearsonMetric"),
+)
+_deferred_registered = False
+# The fields of a weighted metric (`tunix.sft.utils.is_weighted_metric`).
+_WEIGHTED_METRIC_FIELDS = ("unreduced_sum", "denominator", "eps", "min_denom")
+# A metric's state in one process's payload.
+_SENT = "sent"  # Its values and reducer name.
+_GLOBAL = "global"  # Its values are already global; nothing is sent.
+_UNSENDABLE = "unsendable"  # Its values cannot be sent.
+_UNREGISTERED = "unregistered"  # Its reducer is not registered.
+
+
+def register_reducer(name: str, reducer: Callable[..., Any]) -> None:
+  """Registers a metric reducer for `reduce_metrics_across_processes`.
+
+  Processes refer to a reducer by its registered name. A metric whose reducer
+  is not registered is not logged under multi-controller cross-process
+  reduction (see `reduce_metrics_across_processes`). Register custom reducers
+  on every process, e.g. at import time. Registering the same pair again does
+  nothing.
+
+  Built in: `mean`, `sum`, `min`, `max`, `std` and their NaN-aware NumPy
+  variants (`nanmean`, ...), `weighted_mean`
+  (`tunix.sft.utils.weighted_metric_mean`, which also reduces
+  `PearsonMetric`), `global_weighted_mean` and `mean_of_means` (from
+  `tunix.rl.common`).
+
+  Args:
+    name: The reducer's name.
+    reducer: The reducer. It is called on the values of every process.
+
+  Raises:
+    TypeError: `reducer` is not callable.
+    ValueError: `name` is empty, or `name` or `reducer` is registered with
+      another reducer or name.
+  """
+  if not isinstance(name, str) or not name:
+    raise ValueError(f"A reducer name must be a non-empty string: {name!r}.")
+  if not callable(reducer):
+    raise TypeError(f"Reducer {name!r} is not callable: {reducer!r}.")
+  registered = _REDUCERS.get(name)
+  if registered is not None and registered is not reducer:
+    raise ValueError(
+        f"Reducer name {name!r} is already registered for {registered!r}."
+    )
+  registered_name = _reducer_name(reducer)
+  if registered_name is not None and registered_name != name:
+    raise ValueError(
+        f"{reducer!r} is already registered as {registered_name!r}."
+    )
+  _REDUCERS[name] = reducer
+
+
+def _reducer_name(reducer: Any) -> str | None:
+  """The registered name of `reducer` (by identity), or None."""
+  for name, registered in _REDUCERS.items():
+    if registered is reducer:
+      return name
+  return None
+
+
+for _name, _reducer in (
+    ("mean", np.mean),
+    ("sum", np.sum),
+    ("min", np.min),
+    ("max", np.max),
+    ("std", np.std),
+    ("nanmean", np.nanmean),
+    ("nansum", np.nansum),
+    ("nanmin", np.nanmin),
+    ("nanmax", np.nanmax),
+    ("nanstd", np.nanstd),
+):
+  register_reducer(_name, _reducer)
+del _name, _reducer
+
+
+def _register_deferred() -> None:
+  """Registers the reducers and weighted metric types of modules using JAX."""
+  global _deferred_registered
+  if _deferred_registered:
+    return
+  _deferred_registered = True
+  for name, module, attribute in _DEFERRED_REDUCERS:
+    try:
+      reducer = getattr(importlib.import_module(module), attribute)
+    except ImportError:
+      logging.debug("Cannot register metric reducer %s.", name, exc_info=True)
+      continue
+    if name not in _REDUCERS and _reducer_name(reducer) is None:
+      _REDUCERS[name] = reducer
+  for tag, module, attribute in _DEFERRED_WEIGHTED_TYPES:
+    try:
+      _WEIGHTED_TYPES.setdefault(
+          tag, getattr(importlib.import_module(module), attribute)
+      )
+    except ImportError:
+      logging.debug("Cannot register weighted metric %s.", tag, exc_info=True)
+
+
+def _is_weighted_metric(value: Any) -> bool:
+  return all(hasattr(value, field) for field in _WEIGHTED_METRIC_FIELDS)
+
+
+def _weighted_tag(value: Any) -> str | None:
+  """The wire tag of weighted metric `value`, or None if it cannot be sent."""
+  for tag, cls in _WEIGHTED_TYPES.items():
+    if type(value) is cls:  # pylint: disable=unidiomatic-typecheck
+      return tag
+  if getattr(type(value), "reduce", None) is None and "weighted" in (
+      _WEIGHTED_TYPES
+  ):
+    # No custom reduction: it reduces like a `WeightedMetric`.
+    return "weighted"
+  return None
+
+
+def _is_numeric_dtype(dtype: np.dtype) -> bool:
+  """Whether values of `dtype` are numbers (sent as their raw bytes)."""
+  return dtype.kind in "biufc" or dtype.type.__module__ == "ml_dtypes"
+
+
+def _numeric_array(value: Any) -> np.ndarray | None:
+  """`value` as a numeric, native-endian array, or None if it is not one."""
+  if isinstance(value, (str, bytes)):
+    return None
+  try:
+    array = np.asarray(value)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return None
+  if not _is_numeric_dtype(array.dtype):
+    return None
+  if not array.dtype.isnative:
+    array = array.astype(array.dtype.newbyteorder("="))
+  return array
+
+
+def _encode_values(
+    values: Sequence[Any], arrays: list[np.ndarray]
+) -> list[Any] | None:
+  """Describes host `values` for the wire and appends their arrays to `arrays`.
+
+  Args:
+    values: The buffered values of one metric, on the host.
+    arrays: The arrays of the payload so far.
+
+  Returns:
+    One JSON descriptor per value, or None (and `arrays` unchanged) if some
+    value is not numeric or an unknown kind of weighted metric.
+  """
+  descriptors, new_arrays = [], []
+  for value in values:
+    if _is_weighted_metric(value):
+      tag = _weighted_tag(value)
+      fields = [_numeric_array(value.unreduced_sum)]
+      fields.append(_numeric_array(value.denominator))
+      if tag is None or any(field is None for field in fields):
+        return None
+      bounds = []
+      for bound in (value.eps, value.min_denom):
+        bounds.append(None if bound is None else float(bound))
+      descriptors.append(
+          ["w", tag, *bounds]
+          + [[field.dtype.name, list(field.shape)] for field in fields]
+      )
+      new_arrays.extend(fields)
+    else:
+      array = _numeric_array(value)
+      if array is None:
+        return None
+      descriptors.append(["a", array.dtype.name, list(array.shape)])
+      new_arrays.append(array)
+  arrays.extend(new_arrays)
+  return descriptors
+
+
+def _wire_array_spec(spec: Any) -> tuple[np.dtype, tuple[int, ...]]:
+  """The validated (dtype, shape) of an array descriptor `[dtype, shape]`."""
+  dtype_name, shape = spec
+  try:
+    dtype = np.dtype(dtype_name) if isinstance(dtype_name, str) else None
+  except TypeError:
+    dtype = None
+  if dtype is None or not _is_numeric_dtype(dtype):
+    raise ValueError(f"Non-numeric dtype in a metrics payload: {dtype_name!r}.")
+  if not isinstance(shape, list) or not all(
+      isinstance(n, int) and n >= 0 for n in shape
+  ):
+    raise ValueError(f"Bad shape in a metrics payload: {shape!r}.")
+  return dtype, tuple(shape)
+
+
+def _value_specs(descriptor: Any) -> list[Any]:
+  """The array descriptors of one value descriptor, in payload order."""
+  if descriptor[0] == "a":
+    return [descriptor[1:]]
+  if descriptor[0] == "w":
+    return descriptor[4:]
+  raise ValueError(f"Bad value in a metrics payload: {descriptor!r}.")
+
+
+def _nbytes(descriptors: list[Any]) -> int:
+  total = 0
+  for descriptor in descriptors:
+    for spec in _value_specs(descriptor):
+      dtype, shape = _wire_array_spec(spec)
+      total += dtype.itemsize * math.prod(shape)
+  return total
+
+
+@dataclasses.dataclass(frozen=True)
+class _Payload:
+  """One process's metrics as gathered (see `reduce_metrics_across_processes`).
+
+  Attributes:
+    metrics: name -> (state, reducer name or description, value descriptors,
+      byte offset of the values in `data`).
+    reducers: The reducer names registered on the process.
+    weighted_types: The weighted metric tags registered on the process.
+    data: The raw bytes of every sent array.
+  """
+
+  metrics: dict[str, tuple[str, str | None, list[Any] | None, int]]
+  reducers: frozenset[str]
+  weighted_types: frozenset[str]
+  data: memoryview
+
+  @classmethod
+  def parse(cls, payload: bytes) -> "_Payload":
+    """Parses the bytes that `_pack` made, validating every array spec."""
+    size = int.from_bytes(payload[:8], "little")
+    manifest = json.loads(payload[8 : 8 + size].decode("utf-8"))
+    data = memoryview(payload)[8 + size :]
+    metrics, offset = {}, 0
+    for name, state, reducer, descriptors in manifest["metrics"]:
+      metrics[name] = (state, reducer, descriptors, offset)
+      if state == _SENT:
+        offset += _nbytes(descriptors)
+    if offset != len(data):
+      raise ValueError(
+          f"Metrics payload holds {len(data)} bytes of values, not {offset}."
+      )
+    return cls(
+        metrics,
+        frozenset(manifest["reducers"]),
+        frozenset(manifest["weighted_types"]),
+        data,
+    )
+
+  def values(self, name: str) -> list[Any]:
+    """Decodes the values that this process sent for metric `name`."""
+    _, _, descriptors, offset = self.metrics[name]
+    values = []
+    for descriptor in descriptors:
+      arrays = []
+      for spec in _value_specs(descriptor):
+        dtype, shape = _wire_array_spec(spec)
+        count = math.prod(shape)
+        arrays.append(
+            np.frombuffer(self.data, dtype, count, offset).reshape(shape).copy()
+        )
+        offset += dtype.itemsize * count
+      if descriptor[0] == "w":
+        values.append(
+            _WEIGHTED_TYPES[descriptor[1]](
+                unreduced_sum=arrays[0],
+                denominator=arrays[1],
+                eps=descriptor[2],
+                min_denom=descriptor[3],
+            )
+        )
+      else:
+        values.append(arrays[0][()] if arrays[0].ndim == 0 else arrays[0])
+    return values
+
+
+def _pack(manifest: dict[str, Any], arrays: Sequence[np.ndarray]) -> bytes:
+  text = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+  return b"".join(
+      [len(text).to_bytes(8, "little"), text, *(a.tobytes() for a in arrays)]
+  )
+
+
+def _allgather_bytes(payload: bytes) -> list[bytes]:
+  """Gathers one byte string from every JAX process, in process order.
+
+  This is a collective: every process must call it at the same point of the
+  program, from the thread that issues the other multi-process computations.
+  The bytes travel as `uint8` arrays through
+  `multihost_utils.process_allgather`.
+
+  Args:
+    payload: This process's bytes.
+
+  Returns:
+    The payload of every process, indexed by process index.
+  """
+  import jax  # pylint: disable=g-import-not-at-top
+  from jax.experimental import multihost_utils  # pylint: disable=g-import-not-at-top
+
+  local = np.frombuffer(payload, dtype=np.uint8)
+  with jax.transfer_guard("allow"):
+    sizes = np.asarray(
+        multihost_utils.process_allgather(np.asarray([local.size], np.int32))
+    ).reshape(-1)
+    # Pad to a power of two so the gather compiles for few distinct shapes.
+    width = 1 << max(int(sizes.max()) - 1, 0).bit_length()
+    padded = np.zeros((width,), np.uint8)
+    padded[: local.size] = local
+    gathered = np.asarray(multihost_utils.process_allgather(padded)).reshape(
+        sizes.size, width
+    )
+  return [gathered[i, : sizes[i]].tobytes() for i in range(sizes.size)]
+
+
+def _union_values(value_lists: Sequence[list[Any]]) -> list[Any]:
+  """Concatenates every process's values of one metric, in process order.
+
+  Numeric values of different shapes (per-example arrays of different lengths,
+  or an empty array from a process without valid items) are flattened into one
+  array, so an elementwise reducer (mean, min, max, sum) sees every value once
+  instead of failing on a ragged list.
+
+  Args:
+    value_lists: The values of each process.
+
+  Returns:
+    The values of all processes.
+  """
+  values = [value for value_list in value_lists for value in value_list]
+  if any(_is_weighted_metric(value) for value in values):
+    return values
+  arrays = [np.asarray(value) for value in values]
+  if len({array.shape for array in arrays}) > 1:
+    return [np.concatenate([array.reshape(-1) for array in arrays])]
+  return values
+
+
+def _describe(reducer: Any) -> str:
+  module = getattr(reducer, "__module__", None)
+  name = getattr(reducer, "__qualname__", None) or repr(reducer)
+  return f"{module}.{name}" if module else name
+
+
+def _local_entry(
+    name: str,
+    values: Sequence[Any],
+    reducer: Callable[..., Any],
+    arrays: list[np.ndarray],
+) -> list[Any]:
+  """This process's wire entry of one reducible metric."""
+  import jax  # pylint: disable=g-import-not-at-top
+
+  if any(
+      isinstance(x, jax.Array) and not x.is_fully_addressable
+      for x in jax.tree.leaves(list(values))
+  ):
+    # Computed by a multi-process program: already global.
+    return [name, _GLOBAL, None, None]
+  reducer_name = _reducer_name(reducer)
+  if reducer_name is None:
+    return [name, _UNREGISTERED, _describe(reducer), None]
+  try:
+    descriptors = _encode_values(jax.device_get(list(values)), arrays)
+  except Exception:  # pylint: disable=broad-exception-caught
+    descriptors = None
+  if descriptors is None:
+    return [name, _UNSENDABLE, None, None]
+  return [name, _SENT, reducer_name, descriptors]
+
+
+def _drop_reason(
+    entries: Sequence[tuple[int, tuple[str, str | None, Any, int]]],
+    payloads: Sequence[_Payload],
+) -> str | None:
+  """Why no process may log a metric, from every process's entry of it.
+
+  Args:
+    entries: (process index, wire entry) of every process that buffered the
+      metric.
+    payloads: Every process's payload.
+
+  Returns:
+    The reason, or None if the metric is logged.
+  """
+  states = collections.defaultdict(list)
+  for process, (state, _, _, _) in entries:
+    states[state].append(process)
+  if _UNSENDABLE in states:
+    return (
+        f"its values could not be sent from process(es) {states[_UNSENDABLE]}"
+    )
+  if _UNREGISTERED in states:
+    described = next(e[1] for _, e in entries if e[0] == _UNREGISTERED)
+    return (
+        f"its reducer {described} is not registered on process(es)"
+        f" {states[_UNREGISTERED]}; register it with"
+        " tunix.perf.metrics.register_reducer on every process"
+    )
+  if len(states) > 1:
+    return (
+        f"its values are already global on process(es) {states[_GLOBAL]} but"
+        f" not on process(es) {states[_SENT]}"
+    )
+  if _SENT not in states:
+    return None  # Already global on every process that buffered it.
+  by_reducer = collections.defaultdict(list)
+  for process, (_, reducer, _, _) in entries:
+    by_reducer[reducer].append(process)
+  if len(by_reducer) > 1:
+    return f"its reducer differs across processes: {dict(by_reducer)}"
+  (reducer,) = by_reducer
+  missing = [
+      p for p, payload in enumerate(payloads) if reducer not in payload.reducers
+  ]
+  if missing:
+    return f"its reducer {reducer} is not registered on process(es) {missing}"
+  tags = {
+      descriptor[1]
+      for _, (_, _, descriptors, _) in entries
+      for descriptor in descriptors
+      if descriptor[0] == "w"
+  }
+  missing = [
+      p
+      for p, payload in enumerate(payloads)
+      if not tags <= payload.weighted_types
+  ]
+  if missing:
+    return (
+        f"its weighted metric types {sorted(tags)} are not known on"
+        f" process(es) {missing}"
+    )
+  return None
+
+
+def reduce_metrics_across_processes(
+    metrics: Mapping[str, tuple[Sequence[Any], Callable[..., Any] | None]],
+) -> GlobalMetrics:
+  """Gives every buffered metric the values of every JAX process.
+
+  For multi-controller jobs where every process buffers metrics of its own
+  share of the data (e.g. host-local rollout) and process 0 logs them. Every
+  process gathers every other process's buffered values of each reducible
+  metric (one with a reducer), so the reducer runs over what one controller
+  would have buffered for the whole global batch:
+    * per-example values (one value per row or item, e.g. per-row rewards)
+      reduced by mean (global sum / global count), min, max, sum, std or
+      their NaN-aware variants give exactly the global value;
+    * per-call extrema and sums (`np.max` of each call's values, reduced by
+      `np.max`) also do;
+    * `WeightedMetric` values, including `PearsonMetric`, keep their real
+      numerators and denominators (sufficient statistics), so every process
+      is weighted by its real denominator;
+    * a per-call scalar mean (`np.mean` of each call's values, reduced by
+      `np.mean`) becomes the unweighted mean of every process's per-call
+      means. That is the global mean only if every call has the same
+      denominator; to export a mean with a data-dependent denominator exactly,
+      buffer per-example values or a `WeightedMetric`.
+  A process that buffered no values for a metric contributes nothing, and a
+  metric that only some processes buffered is returned on every process.
+
+  Processes exchange each metric's values as numeric arrays (raw bytes of
+  whitelisted dtypes, described by a JSON manifest) through
+  `multihost_utils.process_allgather`, and its reducer by its registered name
+  (`register_reducer`); nothing is pickled.
+
+  A metric is dropped, with a warning on every process, if some process cannot
+  send it: its values are not numeric, its reducer is not registered (a
+  lambda, say; register it with `register_reducer` to keep the metric), its
+  reducer differs across processes or is not registered on every process, or
+  its values are already global (computed by a multi-process program) on some
+  processes but not on others. Every process decides this from the same
+  gathered payloads, so all processes return the same metrics. A metric
+  whose values are already global on every process that buffered it is
+  returned as buffered. Metrics without a reducer (strings, perf timings) are
+  not sent and are returned as buffered.
+
+  This is a collective: every process must call it at the same point, on the
+  thread that issues the other multi-process computations.
+
+  Args:
+    metrics: `{name: (buffered values, reducer or None)}`, e.g.
+      `MetricsBuffer.metrics`.
+
+  Returns:
+    `{name: (values of all processes, reducer)}`, plus the metrics without a
+    reducer, marked as already global.
+  """
+  _register_deferred()
+  entries, arrays = [], []
+  for name, (values, reducer) in metrics.items():
+    if reducer is not None:
+      entries.append(_local_entry(name, values, reducer, arrays))
+  manifest = {
+      "metrics": entries,
+      "reducers": sorted(_REDUCERS),
+      "weighted_types": sorted(_WEIGHTED_TYPES),
+  }
+  payloads = [
+      _Payload.parse(payload)
+      for payload in _allgather_bytes(_pack(manifest, arrays))
+  ]
+
+  names = dict.fromkeys(metrics)
+  for payload in payloads:
+    names.update(dict.fromkeys(payload.metrics))
+  reduced = GlobalMetrics()
+  for name in names:
+    entries = [
+        (process, payload.metrics[name])
+        for process, payload in enumerate(payloads)
+        if name in payload.metrics
+    ]
+    local = metrics.get(name)
+    if not entries:  # No process has a reducer for it.
+      reduced[name] = local
+      continue
+    reason = _drop_reason(entries, payloads)
+    if reason is not None:
+      logging.warning(
+          "Cross-process metrics: not logging metric %s on any process: %s.",
+          name,
+          reason,
+      )
+      continue
+    if entries[0][1][0] == _GLOBAL:
+      if local is not None:
+        reduced[name] = local
+      continue
+    reducer = None if local is None else local[1]
+    if reducer is None:  # Buffered by other processes only.
+      reducer = _REDUCERS[entries[0][1][1]]
+    reduced[name] = (
+        _union_values([payloads[p].values(name) for p, _ in entries]),
+        reducer,
+    )
+  return reduced
