@@ -26,7 +26,7 @@ Ops:
     with `use_fixed_lm_head` + `compute_token_logprobs` with
     `use_canon_logsoftmax`, `exact_residual_dtype=bf16` as in
     `next_token_logprobs`): per-rank `fixed_lm_head.fixed_m_lm_head_local`
-    (`FIXED_M = 256` chunked Pallas head, bf16 logits) in a `shard_map`,
+    (single-launch wide-tile Pallas head, bf16 logits) in a `shard_map`,
     then `canonical_logsoftmax.vocab_parallel_token_logprobs` (Pallas Stages
     1+2 normalizer, 1024-column halo `ppermute`, summary `all_gather`).
   - `xla`: stock math under GSPMD: bf16 `jnp.dot` -> f32
@@ -145,12 +145,7 @@ def _zero_tim_head_local(x: jax.Array, w: jax.Array) -> jax.Array:
       w.astype(jnp.bfloat16),
       local_matmul=local_matmul,
       fixed_m=fixed_lm_head.FIXED_M,
-      block_m=fixed_lm_head.BM,
-      block_n=fixed_lm_head.BN
-      if vocab >= fixed_lm_head.BN
-      else contract.block_n,
       block_k=fixed_lm_head.BK if hidden >= 1024 else contract.block_k,
-      use_fast_plain_vjp=True,
   )
 
 

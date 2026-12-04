@@ -121,6 +121,8 @@ def matmul(
     block_n: int | None = None,
     block_k: int | None = None,
     transpose_rhs: bool = False,
+    k_steps: int = 1,
+    vmem_limit_bytes: int | None = None,
 ):
   """Fixed-tile matmul of arbitrary positive `(M, K) @ (K, N)` with zero-padding.
 
@@ -139,6 +141,10 @@ def matmul(
       D]` tied embedding) `y.T` is a free bitcast, so this skips the row-major
       relayout copy of `y` that the `[K, N]` kernel needs; for a row-major `y`
       it would add a transpose copy instead.
+    k_steps: `pallas_matmul`'s contraction sub-blocks per grid step (bitwise
+      neutral); `K` is zero-padded to a multiple of `block_k * k_steps`
+      (trailing exact `+0.0` blocks).
+    vmem_limit_bytes: Optional Mosaic scoped-VMEM limit.
 
   Returns:
     `bf16 [M, N]`.
@@ -158,9 +164,13 @@ def matmul(
   block_m = int(block_m)
   block_k = int(default_bk if block_k is None else block_k)
   block_n = int(default_bn if block_n is None else block_n)
+  k_steps = int(k_steps)
+  if k_steps <= 0:
+    raise ValueError(f"padded_matmul requires positive k_steps, got {k_steps}")
   kp, np = padded_matmul_extents(
       k, n, contract=contract, block_k=block_k, block_n=block_n
   )
+  kp = model_contracts.round_up(kp, block_k * k_steps)
   mp, block_m = pallas_matmul.adaptive_row_bucket(m, block_m)
 
   wide = wide_n_tiles(mp, kp, n, (block_m, block_n, block_k))
@@ -178,10 +188,8 @@ def matmul(
   # a partial last block (`ragged_n`), which leaves the in-bounds columns
   # bitwise equal to the zero-padded `np`-column program while skipping the
   # `[kp, np]` copy of `y` (for the vocab-sharded LM head a full 312 MB weight
-  # copy per call, which XLA additionally sinks into `fixed_lm_head`'s
-  # `lax.map` body, i.e. once per 256-row chunk) and the `[:, :n]` output
-  # slice. `np` only selects `block_n` (bitwise neutral). Aligned `n` runs the
-  # same program as before.
+  # copy per call) and the `[:, :n]` output slice. `np` only selects `block_n`
+  # (bitwise neutral). Aligned `n` runs the same program as before.
   if transpose_rhs:
     y_t = y.T
     y_in = (
@@ -203,5 +211,7 @@ def matmul(
       block_k=block_k,
       ragged_n=np != n,
       rhs_transposed=transpose_rhs,
+      k_steps=k_steps,
+      vmem_limit_bytes=vmem_limit_bytes,
   )
   return out[:m] if mp != m else out

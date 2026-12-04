@@ -50,13 +50,12 @@ class FixedLmHeadTest(parameterized.TestCase):
         self.contract, interpret=True
     )
 
-  def _head(self, x, w, *, use_fast_plain_vjp: bool = True):
+  def _head(self, x, w):
     def run(a, b):
       return fixed_lm_head.fixed_m_lm_head_local(
           a,
           b,
           local_matmul=self.local_matmul,
-          use_fast_plain_vjp=use_fast_plain_vjp,
       )
 
     return jax.jit(run)(x, w)
@@ -82,10 +81,61 @@ class FixedLmHeadTest(parameterized.TestCase):
     self.assertEqual(out.shape, (m, 1024))
     self.assertLen(spy.call_args_list, 1)
     call = spy.call_args_list[0]
+    # Single wide launch: the row bucket, WIDE_BLOCK_N columns and both
+    # K=512 `BK` sub-blocks in one grid step.
     self.assertEqual(
-        call.kwargs["name"], f"canon_matmul_bm{expected_bm}_bn1024_bk256"
+        call.kwargs["name"], f"canon_matmul_bm{expected_bm}_bn1024_bk256_ks2"
     )
-    self.assertEqual(tuple(call.kwargs["grid_spec"].grid), (1, 1, 2))
+    self.assertEqual(tuple(call.kwargs["grid_spec"].grid), (1, 1, 1))
+    self.assertTrue(call.kwargs["compiler_params"].shape_invariant_numerics)
+
+  def test_wide_tiles_branches_and_validation(self):
+    # Decode buckets (m <= fixed_m).
+    self.assertEqual(fixed_lm_head.wide_tiles(1, 4096), (8, 8, 1024, 4))
+    self.assertEqual(fixed_lm_head.wide_tiles(256, 4096), (256, 256, 1024, 4))
+    # 256 < m < 512 with default fixed_m=256, block_m=512: round_up(m, 256) ==
+    # 512 does not save padded rows, so bm stays 512 (one row block, not two).
+    self.assertEqual(fixed_lm_head.wide_tiles(300, 4096), (512, 512, 1024, 4))
+    # When round_up(m, fixed_m) < block_m, step down to fixed_m.
+    self.assertEqual(
+        fixed_lm_head.wide_tiles(300, 4096, fixed_m=128, block_m=512),
+        (384, 128, 1024, 4),
+    )
+    # Learner rows (m >= 512).
+    self.assertEqual(fixed_lm_head.wide_tiles(512, 4096), (512, 512, 1024, 4))
+    self.assertEqual(fixed_lm_head.wide_tiles(1100, 4096), (1536, 512, 1024, 4))
+    # k_steps falls back to the largest divisor of k_blocks <= k_steps.
+    self.assertEqual(fixed_lm_head.wide_tiles(512, 512), (512, 512, 1024, 2))
+    self.assertEqual(fixed_lm_head.wide_tiles(512, 768), (512, 512, 1024, 3))
+    self.assertEqual(fixed_lm_head.wide_tiles(512, 1280), (512, 512, 1024, 1))
+    self.assertEqual(fixed_lm_head.wide_tiles(512, 1024), (512, 512, 1024, 4))
+    for bad in (
+        {"m": 0},
+        {"k": 0},
+        {"fixed_m": 0},
+        {"block_k": 0},
+        {"block_m": 0},
+        {"block_n": 0},
+        {"k_steps": 0},
+        {"k_steps": -2},
+    ):
+      kwargs = {"m": 8, "k": 512, **bad}
+      with self.assertRaises(ValueError):
+        fixed_lm_head.wide_tiles(**kwargs)
+
+  def test_wide_learner_launch_uses_bm512_bn1024_ks4(self):
+    rng = np.random.default_rng(61)
+    x = test_utils.exact_bf16(rng, (512, 1024))
+    w = test_utils.exact_bf16(rng, (1024, 1024))
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      out = fixed_lm_head.fixed_m_lm_head_local(
+          x, w, local_matmul=self.local_matmul
+      )
+    self.assertEqual(out.shape, (512, 1024))
+    self.assertLen(spy.call_args_list, 1)
+    call = spy.call_args_list[0]
+    self.assertEqual(call.kwargs["name"], "canon_matmul_bm512_bn1024_bk256_ks4")
+    self.assertEqual(tuple(call.kwargs["grid_spec"].grid), (1, 1, 1))
 
   @parameterized.parameters(8, 256, _LEARNER_M)
   def test_exact_operands_give_the_rounded_product(self, m):
@@ -99,37 +149,62 @@ class FixedLmHeadTest(parameterized.TestCase):
   @parameterized.parameters(_LEARNER_M, 300)
   def test_learner_chunks_run_the_fixed_program(self, m):
     rng = np.random.default_rng(m + 9)
-    x = test_utils.random_bf16(rng, (m, _HIDDEN))
-    w = test_utils.random_bf16(rng, (_HIDDEN, _LOCAL_VOCAB), scale=0.05)
+    # Exact operands avoid CPU-ISA-dependent 1-ULP dot reordering across
+    # distinct `block_m` buckets in interpret mode.
+    x = test_utils.exact_bf16(rng, (m, _HIDDEN))
+    w = test_utils.exact_bf16(rng, (_HIDDEN, _LOCAL_VOCAB))
     out = self._head(x, w)
     self.assertEqual(out.shape, (m, _LOCAL_VOCAB))
     test_utils.assert_bitwise_equal(out[:256], self._head(x[:256], w))
     test_utils.assert_bitwise_equal(out[256:], self._head(x[256:], w))
 
-  @parameterized.parameters(True, False)
-  def test_learner_vjp_accumulates_chunks_in_ascending_order(
-      self, use_fast_plain_vjp
-  ):
-    rng = np.random.default_rng(10)
-    x = test_utils.random_bf16(rng, (_LEARNER_M, _HIDDEN))
+  @parameterized.parameters(8, 200, 256, 300, _LEARNER_M, 1100)
+  def test_single_launch_forward_is_bitwise_the_256_row_program(self, m):
+    """One wide launch reproduces the fixed-BK 256-row program bitwise."""
+    rng = np.random.default_rng(m + 77)
+    x = test_utils.exact_bf16(rng, (m, _HIDDEN))
+    w = test_utils.exact_bf16(rng, (_HIDDEN, _LOCAL_VOCAB))
+
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      wide = self._head(x, w)
+    self.assertLen(spy.call_args_list, 1)
+    # Compare against the 256-row-chunked contract matmul (default BM=128,
+    # BN=256, BK=256) to verify wide tiles do not alter forward bits.
+    ref_chunks = [
+        self.local_matmul(
+            x[lo : lo + 256],
+            w,
+            block_m=128,
+            block_n=256,
+            block_k=fixed_lm_head.BK,
+        )
+        for lo in range(0, m, 256)
+    ]
+    test_utils.assert_bitwise_equal(wide, jnp.concatenate(ref_chunks, axis=0))
+
+  def test_single_launch_vjp_is_one_plain_pullback(self):
+    rng = np.random.default_rng(12)
+    x = test_utils.random_bf16(rng, (_LEARNER_M + 44, _HIDDEN))
     w = test_utils.random_bf16(rng, (_HIDDEN, _LOCAL_VOCAB), scale=0.05)
-    cot = test_utils.random_bf16(rng, (_LEARNER_M, _LOCAL_VOCAB))
+    cot = test_utils.random_bf16(rng, (_LEARNER_M + 44, _LOCAL_VOCAB))
 
-    def loss(a, b, c):
+    def loss(a, b):
       out = fixed_lm_head.fixed_m_lm_head_local(
-          a,
-          b,
-          local_matmul=self.local_matmul,
-          use_fast_plain_vjp=use_fast_plain_vjp,
+          a, b, local_matmul=self.local_matmul
       )
-      return jnp.sum(out.astype(jnp.float32) * c.astype(jnp.float32))
+      return jnp.sum(out.astype(jnp.float32) * cot.astype(jnp.float32))
 
-    grad = jax.jit(jax.grad(loss, argnums=(0, 1)))
-    dx, dw = grad(x, w, cot)
-    _, dw0 = grad(x[:256], w, cot[:256])
-    _, dw1 = grad(x[256:], w, cot[256:])
-    dw0, dw1 = np.asarray(dw0), np.asarray(dw1)
-    test_utils.assert_bitwise_equal(dw, (np.zeros_like(dw0) + dw0) + dw1)
+    grad_fn = jax.jit(jax.grad(loss, argnums=(0, 1)))
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      lowered = grad_fn.lower(x, w)
+    hlo = lowered.as_text()
+    dx, dw = lowered.compile()(x, w)
+    # One forward Pallas launch and one plain pullback with no chunked scan.
+    self.assertLen(spy.call_args_list, 1)
+    self.assertNotIn("while(", hlo)
+    self.assertNotIn("scan", hlo)
+    # One plain-dot pullback over all rows: f32-accumulated dW in one dot
+    # (the chunked path sums bf16 per-chunk partials).
     x64, w64, cot64 = (np.asarray(v, np.float64) for v in (x, w, cot))
     np.testing.assert_allclose(
         test_utils.as_f32(dx), cot64 @ w64.T, rtol=2e-2, atol=5e-2
@@ -250,7 +325,6 @@ class FixedLmHeadTest(parameterized.TestCase):
           a,
           b,
           local_matmul=self.local_matmul,
-          use_fast_plain_vjp=False,
       )
       return jnp.sum(out.astype(jnp.float32))
 

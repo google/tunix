@@ -96,7 +96,7 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 | **Layer** | **Op 10B** | `MoELayer` (Router `top_k` + `megablox.gmm`) | Discrete router `top_k` flips & batch-dependent `gmm` group tiling | Falls back to stock `MoELayer` （dense layers only) | N/A | Follow-up |
 | **Layer** | **Op 11** | Post-MLP Residual Add (`residual + mlp_out`) | Same as **Op 8** (`f32` fusion across layer boundary, `R3`) | `fixed_order_reduce.py` (`hard_upcast`, `hard_round`), `_residual_add` | `fixed_order_reduce_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Tail** | **Op T1** | `final_norm` (Final Layer RMSNorm) | Fusion drift between final residual add (**Op 11**) and LM head (**Op T2**) | `pallas_rmsnorm.py`, `CanonRMSNorm` | `pallas_rmsnorm_test.py`, `qwen3_model_canon_test.py` | Complete |
-| **Tail** | **Op T2** | `compute_final_logits` (Tied `embedder.decode` / Untied `lm_head`) | `M` spans `1..256` (decode) vs `1024..4096` (trainer); non-256 `V/TP` tail | `fixed_lm_head.py` (adaptive `BM in {8..128}` up to `FIXED_M = 256` + chunk map, `bf16` output) | `fixed_lm_head_test.py`, `qwen3_model_canon_test.py` | Complete (TP) |
+| **Tail** | **Op T2** | `compute_final_logits` (Tied `embedder.decode` / Untied `lm_head`) | `M` spans `1..256` (decode) vs `1024..4096` (trainer); non-256 `V/TP` tail | `fixed_lm_head.py` (single wide-tile launch over all rows: adaptive `BM in {8..256}` for `M <= 256`, `BM = 512` for `M > 256`, `BN = 1024`, `k_steps = 4`, `bf16` output) | `fixed_lm_head_test.py`, `qwen3_model_canon_test.py` | Complete (TP) |
 | **Tail** | **Op T3** | `log_softmax` & `token_logprobs` (`R5`) | `V = 151,936` reduction tree varies with `M` & TP sharding | `canonical_logsoftmax.py` (2-stage `VOCAB_TILE = 1024` normalizer + halo-aligned vocab-parallel TP) | `canonical_logsoftmax_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Tail** | **Op T4** | Token Sampling & Temperature Contract | Inconsistent `bf16`/`f32` cast or temperature division before `log_softmax` | `_forward_sample` & `next_token_logprobs` (`bench/qwen3/qwen3_model_canon.py`) | `qwen3_model_canon_test.py` | Complete |
 
@@ -347,20 +347,21 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
         elide the `bf16` rounding of the matmul accumulator in one program while
         keeping it in another.
 *   **Implementation (`fixed_lm_head.py`)**:
-    *   Runs `pallas_matmul.matmul` over `[mp, K] @ [K, V / TP]` with
-        `(BN = 256, BK = 256)`, a partial last column block for the
-        non-256-multiple `V / TP` tail (no per-call weight pad), the NT form on
-        `W.T` when the weight shard is column-major for XLA (tied embedding, or
-        `V / TP % 128 != 0`; no per-call relayout copy), and adaptive row
-        buckets:
+    *   Runs ONE `pallas_matmul.matmul` launch over `[mp, K] @ [K, V / TP]`
+        with `BK = 256` (the only tile in the numerics), wide bitwise-neutral
+        tiles (`block_n = 1024`, `k_steps = 4` `BK` sub-blocks per grid step
+        added in ascending order, `block_m = 512` for `M > 256`), a partial
+        last column block for the non-multiple `V / TP` tail (no per-call
+        weight pad), the NT form on `W.T` when the weight shard is column-major
+        for XLA (tied embedding, or `V / TP % 128 != 0`; no per-call relayout
+        copy), and adaptive row buckets:
         *   **Small `M <= 256` (decode / scoring buckets)**: pads `M` to its
             smallest adaptive row bucket in `{8, 16, 32, 64, 128}` (for
             `M <= 128`) or `FIXED_M = 256` (for `128 < M <= 256`), runs the
             canonical kernel, and slices the first `M` rows.
         *   **Large `M > 256` (learner batches, e.g., `1024, 2048, 4096`)**:
-            reshapes `x` into `(-1, 256, K)` and maps the `FIXED_M = 256`
-            kernel over chunks via `jax.lax.map`; the custom VJP accumulates
-            `dW` across chunks in ascending order via `jax.lax.scan`.
+            pads `M` to a multiple of the row block and runs the same launch;
+            the backward is one plain-dot pullback over all rows.
     *   Returns explicit `bf16` logits so no `f32` logit copy is materialized in
         HBM and `bf16` rounding is never elided.
 *   **Tests**: `fixed_lm_head_test.py`, `qwen3_model_canon_test.py`.
@@ -452,9 +453,9 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     (`((p0 + p1) + p2) + p3`) TP collectives (`RING`, `GATHER`, `SCATTER`) and
     explicit `bf16` rounding helpers (`hard_bf16_add`, `hard_round`,
     `hard_upcast`, `plain_add`).
-*   `fixed_lm_head.py`: Local LM-head Pallas program (`fixed_m_lm_head_local`)
-    with adaptive small-`M` row buckets (`{8..128, 256}`), learner chunk mapping
-    (`M > 256`), and ordered `lax.scan` weight-gradient accumulation.
+*   `fixed_lm_head.py`: Local single-launch LM-head Pallas program
+    (`fixed_m_lm_head_local`) with adaptive small-`M` row buckets
+    (`{8..128, 256}`) and wide bitwise-neutral tiles over all learner rows.
 *   `canonical_logsoftmax.py`: Fixed two-stage normalizer (both stages fused
     into one Pallas launch on a single device, tile summaries kept in VMEM),
     `log_softmax`, `token_logprobs`, `gathered_logprobs`, and halo-aligned

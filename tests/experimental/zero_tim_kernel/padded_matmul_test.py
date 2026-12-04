@@ -261,6 +261,49 @@ class PaddedMatmulTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(nt, nn)
     test_utils.assert_bitwise_equal(nt, test_utils.exact_matmul_reference(x, y))
 
+  @parameterized.parameters(False, True)
+  def test_k_steps_pads_unaligned_k_and_forwards_vmem_limit(
+      self, transpose_rhs
+  ):
+    """`k_steps > 1` zero-pads K and forwards `vmem_limit_bytes`."""
+    contract = _contract("qwen4b_tp4")  # block_k = 128
+    rng = np.random.default_rng(19 + int(transpose_rhs))
+    m, k, n = 16, 300, 300  # kp = round_up(300, 128 * 4) = 512
+    x = test_utils.exact_bf16(rng, (m, k))
+    y = test_utils.exact_bf16(rng, (k, n))
+    vmem_limit = 32 * 1024 * 1024
+    ref = padded_matmul.matmul(
+        x,
+        y,
+        contract=contract,
+        interpret=True,
+        transpose_rhs=transpose_rhs,
+        k_steps=1,
+    )
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      got = padded_matmul.matmul(
+          x,
+          y,
+          contract=contract,
+          interpret=True,
+          transpose_rhs=transpose_rhs,
+          k_steps=4,
+          vmem_limit_bytes=vmem_limit,
+      )
+    self.assertLen(spy.call_args_list, 1)
+    call = spy.call_args_list[0]
+    self.assertTrue(call.kwargs["name"].endswith("_ks4"), call.kwargs["name"])
+    self.assertEqual(tuple(call.kwargs["grid_spec"].grid)[2], 1)
+    self.assertEqual(
+        call.kwargs["compiler_params"].vmem_limit_bytes, vmem_limit
+    )
+    test_utils.assert_bitwise_equal(got, ref)
+    test_utils.assert_bitwise_equal(
+        got, test_utils.exact_matmul_reference(x, y)
+    )
+    with self.assertRaises(ValueError):
+      padded_matmul.matmul(x, y, contract=contract, interpret=True, k_steps=0)
+
   def test_rejects(self):
     contract = _contract("qwen8b")
     with self.assertRaises(ValueError):

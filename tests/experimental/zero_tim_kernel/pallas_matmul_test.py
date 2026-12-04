@@ -235,6 +235,9 @@ class MatmulValidationTest(parameterized.TestCase):
       ("k_not_tiled", (128, 200), (200, 256), {}),
       ("n_not_tiled", (128, 256), (256, 200), {}),
       ("non_positive_tile", (128, 256), (256, 256), {"block_m": 0}),
+      ("non_positive_k_steps", (128, 256), (256, 256), {"k_steps": 0}),
+      ("negative_k_steps", (128, 256), (256, 256), {"k_steps": -1}),
+      ("k_not_multiple_of_k_slab", (128, 512), (512, 256), {"k_steps": 4}),
   )
   def test_rejects(self, x_shape, y_shape, kwargs):
     x = jnp.zeros(x_shape, jnp.bfloat16)
@@ -305,6 +308,65 @@ class MatmulValidationTest(parameterized.TestCase):
     self.assertTrue(name.startswith("canon_matmul_nt_bm"), name)
     if kwargs.get("ragged_n"):
       self.assertGreater(grid[1], 1)
+
+  @parameterized.named_parameters(
+      ("nn_ks2", 128, 1024, 2, False, False),
+      ("nn_ks4_ragged", 8, 1100, 4, True, False),
+      ("nt_ks4_ragged", 16, 1100, 4, True, True),
+      ("nt_ks8", 256, 2048, 8, False, True),
+  )
+  def test_k_steps_matches_one_block_per_step_bitwise(
+      self, m, n, k_steps, ragged, transposed
+  ):
+    rng = np.random.default_rng(m + n + k_steps)
+    x = test_utils.random_bf16(rng, (m, 2048))
+    y = test_utils.random_bf16(rng, (2048, n), scale=0.05)
+    rhs = y.T if transposed else y
+    tiles = dict(block_m=min(m, 128), block_n=1024, block_k=256)
+    common = dict(
+        interpret=True, ragged_n=ragged, rhs_transposed=transposed, **tiles
+    )
+    base = pallas_matmul.matmul(x, rhs, **common)
+    wide, launches = _launches(
+        lambda: pallas_matmul.matmul(x, rhs, k_steps=k_steps, **common)
+    )
+    test_utils.assert_bitwise_equal(wide, base)
+    ((name, grid),) = launches
+    self.assertTrue(name.endswith(f"_ks{k_steps}"), name)
+    self.assertEqual(grid[2], 2048 // (256 * k_steps))
+
+  def test_k_steps_preserves_ascending_subblock_order(self):
+    """Canceling terms verify `k_steps` accumulates sub-blocks in order."""
+    # Sub-block 0 contributes +2^24, sub-block 1 contributes +0.5 (swamped in
+    # f32 against 2^24), and sub-block 2 contributes -2^24: ascending order
+    # gives ((2^24 + 0.5) - 2^24) == 0.0, whereas pairing sub-blocks 0 and 2
+    # first would give 0.5.
+    x = jnp.zeros((128, 1024), jnp.bfloat16)
+    y = jnp.zeros((1024, 256), jnp.bfloat16)
+    x = (
+        x.at[:, 0]
+        .set(jnp.bfloat16(4096.0))
+        .at[:, 256]
+        .set(jnp.bfloat16(0.5))
+        .at[:, 512]
+        .set(jnp.bfloat16(4096.0))
+    )
+    y = (
+        y.at[0, :]
+        .set(jnp.bfloat16(4096.0))
+        .at[256, :]
+        .set(jnp.bfloat16(1.0))
+        .at[512, :]
+        .set(jnp.bfloat16(-4096.0))
+    )
+    ks1 = pallas_matmul.matmul(
+        x, y, interpret=True, block_m=128, block_n=256, block_k=256, k_steps=1
+    )
+    ks4 = pallas_matmul.matmul(
+        x, y, interpret=True, block_m=128, block_n=256, block_k=256, k_steps=4
+    )
+    test_utils.assert_bitwise_equal(ks4, ks1)
+    np.testing.assert_array_equal(np.asarray(ks4, np.float32), 0.0)
 
   def test_ragged_n_is_opt_in(self):
     x = jnp.zeros((128, 256), jnp.bfloat16)

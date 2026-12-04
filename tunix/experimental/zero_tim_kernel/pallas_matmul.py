@@ -120,11 +120,13 @@ def matmul(
     block_k: int = BK,
     ragged_n: bool = False,
     rhs_transposed: bool = False,
+    k_steps: int = 1,
+    vmem_limit_bytes: int | None = None,
 ):
   """Computes `bf16 [M, K] @ [K, N]` with fixed `BM/BN/BK` and `f32` accumulation.
 
   Args:
-    x: `bf16 [M, K]`; `M % block_m == 0` and `K % block_k == 0`.
+    x: `bf16 [M, K]`; `M % block_m == 0` and `K % (block_k * k_steps) == 0`.
     y: `bf16 [K, N]`, or `bf16 [N, K]` (`y.T` of the right operand) when
       `rhs_transposed`.
     interpret: Run the kernel in Pallas interpret mode (CPU tests).
@@ -146,6 +148,13 @@ def matmul(
       equality on exact bf16 operands). Lets a caller whose weight is
       column-major (for XLA's layout assignment) pass `w.T` as a free bitcast
       instead of paying a row-major relayout copy of `w` per call.
+    k_steps: Contraction sub-blocks per grid step. A step loads a `k_steps *
+      block_k` slab of `x` / `y` and adds its `block_k` sub-block products to
+      the f32 accumulator one by one in ascending order, i.e. the exact
+      `k_steps=1` chain `((acc + p_0) + p_1) + ...` with `k_steps` times fewer
+      grid steps (and DMA descriptors) per output tile. `block_k`, the only tile
+      that enters the numerics, is unchanged.
+    vmem_limit_bytes: Optional Mosaic scoped-VMEM limit for wide tiles.
 
   Returns:
     `bf16 [M, N]`.
@@ -177,12 +186,29 @@ def matmul(
     block_m, block_n, block_k = tile_policy(
         m, k, n_tiled, (block_m, block_n, block_k)
     )
-  if min(block_m, block_n, block_k) <= 0:
+  if min(block_m, block_n, block_k, k_steps) <= 0:
     raise ValueError("pallas_matmul block sizes must be positive")
-  if m % block_m or (n % block_n and not ragged_n) or k % block_k:
+  k_slab = block_k * k_steps
+  if m % block_m or (n % block_n and not ragged_n) or k % k_slab:
     raise ValueError(
-        "pallas_matmul shape must divide BM/BN/BK="
-        f"{block_m}/{block_n}/{block_k}, got {(m, k, n)}"
+        "pallas_matmul shape must divide BM/BN/BK*k_steps="
+        f"{block_m}/{block_n}/{block_k}*{k_steps}, got {(m, k, n)}"
+    )
+
+  def _step(x_blk, y_blk):
+    if rhs_transposed:
+      return jax.lax.dot_general(
+          x_blk,
+          y_blk,
+          (((1,), (1,)), ((), ())),
+          precision=jax.lax.Precision.DEFAULT,
+          preferred_element_type=jnp.float32,
+      )
+    return jnp.dot(
+        x_blk,
+        y_blk,
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
     )
 
   def _kernel(x_ref, y_ref, out_ref, acc_ref):
@@ -190,22 +216,15 @@ def matmul(
     def _init():
       acc_ref[...] = jnp.zeros_like(acc_ref)
 
-    if rhs_transposed:
-      step = jax.lax.dot_general(
-          x_ref[...],
-          y_ref[...],
-          (((1,), (1,)), ((), ())),
-          precision=jax.lax.Precision.DEFAULT,
-          preferred_element_type=jnp.float32,
-      )
+    if k_steps == 1:
+      acc_ref[...] = acc_ref[...] + _step(x_ref[...], y_ref[...])
     else:
-      step = jnp.dot(
-          x_ref[...],
-          y_ref[...],
-          precision=jax.lax.Precision.DEFAULT,
-          preferred_element_type=jnp.float32,
-      )
-    acc_ref[...] = acc_ref[...] + step
+      # Ascending `block_k` sub-blocks, one f32 add each (the `k_steps=1`
+      # chain).
+      for s in range(k_steps):
+        cols = pl.ds(s * block_k, block_k)
+        y_blk = y_ref[:, cols] if rhs_transposed else y_ref[cols, :]
+        acc_ref[...] = acc_ref[...] + _step(x_ref[:, cols], y_blk)
 
     @pl.when(pl.program_id(2) == pl.num_programs(2) - 1)
     def _finalize():
@@ -217,13 +236,13 @@ def matmul(
       grid_spec=pltpu.PrefetchScalarGridSpec(
           num_scalar_prefetch=0,
           in_specs=[
-              pl.BlockSpec((block_m, block_k), lambda i, _j, q: (i, q)),
-              pl.BlockSpec((block_n, block_k), lambda _i, j, q: (j, q))
+              pl.BlockSpec((block_m, k_slab), lambda i, _j, q: (i, q)),
+              pl.BlockSpec((block_n, k_slab), lambda _i, j, q: (j, q))
               if rhs_transposed
-              else pl.BlockSpec((block_k, block_n), lambda _i, j, q: (q, j)),
+              else pl.BlockSpec((k_slab, block_n), lambda _i, j, q: (q, j)),
           ],
           out_specs=pl.BlockSpec((block_m, block_n), lambda i, j, _q: (i, j)),
-          grid=(m // block_m, pl.cdiv(n, block_n), k // block_k),
+          grid=(m // block_m, pl.cdiv(n, block_n), k // k_slab),
           scratch_shapes=[pltpu.VMEM((block_m, block_n), jnp.float32)],
       ),
       compiler_params=pltpu.CompilerParams(
@@ -232,10 +251,12 @@ def matmul(
               (True, True) if input_fusion_enabled() else (False, False)
           ),
           shape_invariant_numerics=shape_invariant_numerics,
+          vmem_limit_bytes=vmem_limit_bytes,
       ),
       interpret=interpret,
       name=(
           f"canon_matmul{'_nt' if rhs_transposed else ''}"
           f"_bm{block_m}_bn{block_n}_bk{block_k}"
+          + (f"_ks{k_steps}" if k_steps != 1 else "")
       ),
   )(x, y)

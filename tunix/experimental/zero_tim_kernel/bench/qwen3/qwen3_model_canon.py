@@ -45,8 +45,8 @@ mismatch (TIM):
    `gate_proj`, `up_proj`, and `down_proj`.
 7. `use_canon_swiglu`: Padded Pallas SwiGLU (`pallas_swiglu` +
    `canonical_vjp.swiglu`).
-8. `use_fixed_lm_head`: the `FIXED_M=256` padded/chunked output head with
-   ascending-chunk `lax.scan` VJP (`fixed_lm_head`).
+8. `use_fixed_lm_head`: single-launch wide-tile Pallas output head with
+   plain-dot VJP (`fixed_lm_head`).
 9. `use_canon_logsoftmax`: Fixed 1024-tile 2-stage log-softmax / gathered
    logprobs (`canonical_logsoftmax`).
 10. `use_fixed_order_reduce`: Rank-0-to-(TP-1) f32 TP reduction
@@ -1714,7 +1714,7 @@ def _fixed_m_lm_head_2d_local(
     interpret: bool,
     endpoint: _LmHeadEndpoint,
 ) -> jax.Array:
-  """Local per-rank `FIXED_M=256` padded/chunked LM head."""
+  """Local per-rank single-launch wide-tile LM head."""
   hidden = int(x_bf16.shape[1])
   vocab = int(w_bf16.shape[1])
   local_matmul = fixed_lm_head.canonical_local_matmul(
@@ -1722,17 +1722,13 @@ def _fixed_m_lm_head_2d_local(
       interpret=interpret,
       transpose_rhs=_lm_head_weight_is_column_major(endpoint, vocab),
   )
-  bn = fixed_lm_head.BN if vocab >= fixed_lm_head.BN else contract.block_n
   bk = fixed_lm_head.BK if hidden >= 1024 else contract.block_k
   return fixed_lm_head.fixed_m_lm_head_local(
       x_bf16,
       w_bf16,
       local_matmul=local_matmul,
       fixed_m=fixed_lm_head.FIXED_M,
-      block_m=fixed_lm_head.BM,
-      block_n=bn,
       block_k=bk,
-      use_fast_plain_vjp=True,
   )
 
 
@@ -1744,7 +1740,7 @@ def _fixed_m_lm_head_2d(
     interpret: bool,
     endpoint: _LmHeadEndpoint,
 ) -> jax.Array:
-  """Runs the `FIXED_M=256` padded/chunked LM head on `[M, D] @ [D, V]`."""
+  """Runs the single-launch wide-tile LM head on `[M, D] @ [D, V]`."""
   x_bf16 = x_2d.astype(jnp.bfloat16)
   w_bf16 = w_dv.astype(jnp.bfloat16)
   tp_size, mesh = _active_tp_size_and_mesh('tp')
