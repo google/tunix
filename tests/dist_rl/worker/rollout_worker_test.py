@@ -1193,29 +1193,183 @@ class RolloutWorkerOTelMetricsTest(absltest.TestCase):
       self.assertEqual(attrs["worker_id"], "rollout_otel_0")
 
     active_inflight = {
-        attrs["worker_id"]: val
+        (attrs["worker_id"], attrs["phase"]): val
         for val, _, attrs in active_metrics["tunix.worker.requests_inflight"]
     }
     self.assertEqual(
         active_inflight,
-        {"rollout_otel_0": 0, "rollout_otel_1": 1},
+        {
+            ("rollout_otel_0", "sampling"): 0,
+            ("rollout_otel_0", "env"): 0,
+            ("rollout_otel_0", "paused"): 0,
+            ("rollout_otel_1", "sampling"): 1,
+            ("rollout_otel_1", "env"): 0,
+            ("rollout_otel_1", "paused"): 0,
+        },
     )
     idle_inflight = {
-        attrs["worker_id"]: val
+        (attrs["worker_id"], attrs["phase"]): val
         for val, _, attrs in idle_metrics["tunix.worker.requests_inflight"]
     }
     self.assertEqual(
         idle_inflight,
-        {"rollout_otel_0": 0, "rollout_otel_1": 0},
+        {
+            ("rollout_otel_0", "sampling"): 0,
+            ("rollout_otel_0", "env"): 0,
+            ("rollout_otel_0", "paused"): 0,
+            ("rollout_otel_1", "sampling"): 0,
+            ("rollout_otel_1", "env"): 0,
+            ("rollout_otel_1", "paused"): 0,
+        },
     )
 
     worker_1.stop()
     post_stop_metrics = otel_testing.collect_metrics(self.reader)
     post_stop_inflight = {
-        attrs["worker_id"]: val
+        (attrs["worker_id"], attrs["phase"]): val
         for val, _, attrs in post_stop_metrics["tunix.worker.requests_inflight"]
     }
-    self.assertEqual(post_stop_inflight, {"rollout_otel_0": 0})
+    self.assertEqual(
+        post_stop_inflight,
+        {
+            ("rollout_otel_0", "sampling"): 0,
+            ("rollout_otel_0", "env"): 0,
+            ("rollout_otel_0", "paused"): 0,
+        },
+    )
+
+  def test_requests_inflight_gauge_tracks_sampling_env_and_paused(
+      self,
+  ):
+    step_entered = threading.Event()
+    step_release = threading.Event()
+    sample_entered: list[asyncio.Event] = []
+    sample_release: list[asyncio.Event] = []
+
+    class _GatedEnv(mocks.MockEnvironment):
+
+      def __init__(self, **kwargs):
+        super().__init__(max_steps=2, **kwargs)
+
+      def step(self, action):
+        self.step_count += 1
+        if self.step_count == 1:
+          step_entered.set()
+          step_release.wait(timeout=5.0)
+          return ("step_1_obs", 0.1, False, {})
+        return ("done_obs", 1.0, True, {})
+
+    env_name = "mock_gated_phase_env"
+    registry.ENV_REGISTRY.register(env_name)(_GatedEnv)
+    reg = registry.ENV_REGISTRY._registry  # pylint: disable=protected-access
+    self.addCleanup(reg.pop, env_name, None)
+
+    class _TwoTurnBlockingSampler(mocks.MockBaseSamplerImpl):
+
+      def __init__(self):
+        super().__init__(sampler_name="two_turn_sampler", default_delay=0.0)
+        self._turn = 0
+
+      async def sample(self, req):
+        idx = self._turn
+        self._turn += 1
+        sample_entered[idx].set()
+        await sample_release[idx].wait()
+        return await super().sample(req)
+
+    phase_worker = rollout_worker.RolloutWorker(
+        config=rollout_worker.RolloutConfig(partial_rollout=True),
+        worker_id="rollout_phase_e2e",
+        sampler=_TwoTurnBlockingSampler(),
+        env_name=env_name,
+        agent_name="mock_agent",
+        tokenizer=mocks.MockTokenizer(),
+        chat_parser=mocks.MockChatParser(),
+        otel_meter_provider=self.meter_provider,
+    )
+    self.addCleanup(phase_worker.stop)
+
+    def _worker_phases() -> dict[str, int]:
+      collected = otel_testing.collect_metrics(self.reader)
+      return {
+          attrs["phase"]: int(val)
+          for val, _, attrs in collected["tunix.worker.requests_inflight"]
+          if attrs["worker_id"] == "rollout_phase_e2e"
+      }
+
+    async def _run():
+      sample_entered.extend([asyncio.Event(), asyncio.Event()])
+      sample_release.extend([asyncio.Event(), asyncio.Event()])
+      gen_task = asyncio.create_task(
+          phase_worker.generate(
+              datatypes.RolloutRequest(
+                  request_id="req_phase_e2e",
+                  prompt="Solve multi-turn task",
+                  prompt_id="p_phase_e2e",
+                  group_index=0,
+                  max_turns=2,
+              )
+          )
+      )
+      try:
+        # Turn 1 sampling inside sampler.sample().
+        await asyncio.wait_for(sample_entered[0].wait(), timeout=5.0)
+        self.assertEqual(
+            _worker_phases(),
+            {"sampling": 1, "env": 0, "paused": 0},
+        )
+        sample_release[0].set()
+
+        # Turn 1 environment execution inside env.step().
+        self.assertTrue(await asyncio.to_thread(step_entered.wait, 5.0))
+        self.assertEqual(
+            _worker_phases(),
+            {"sampling": 0, "env": 1, "paused": 0},
+        )
+
+        # Weight sync pauses the collector before turn 2 model_call().
+        sync_req = datatypes.WeightSyncRequest(
+            controller_id="c",
+            policy_version=2,
+            extra_config={"req_id": "wsync-phase-v2", "uuid": 10},
+        )
+        await phase_worker.pre_weight_sync(sync_req)
+        step_release.set()
+        await mocks.wait_until(
+            lambda: _worker_phases()["paused"] == 1,
+            message="Timed out waiting for paused phase observation.",
+        )
+        self.assertEqual(
+            _worker_phases(),
+            {"sampling": 0, "env": 0, "paused": 1},
+        )
+
+        # Completing weight sync resumes turn 2 sampling, then returns to idle.
+        await phase_worker.weight_sync(sync_req)
+        await phase_worker.post_weight_sync(sync_req)
+        await asyncio.wait_for(sample_entered[1].wait(), timeout=5.0)
+        self.assertEqual(
+            _worker_phases(),
+            {"sampling": 1, "env": 0, "paused": 0},
+        )
+        sample_release[1].set()
+        await asyncio.wait_for(gen_task, timeout=5.0)
+        self.assertEqual(
+            _worker_phases(),
+            {"sampling": 0, "env": 0, "paused": 0},
+        )
+      finally:
+        step_release.set()
+        for ev in sample_release:
+          ev.set()
+        if not gen_task.done():
+          gen_task.cancel()
+          try:
+            await gen_task
+          except BaseException:  # pylint: disable=broad-exception-caught
+            pass
+
+    asyncio.run(_run())
 
   def test_records_nothing_when_opentelemetry_is_not_installed(self):
     with mock.patch.object(otel_metrics, "otel_api", None):
@@ -1258,9 +1412,13 @@ class RolloutWorkerOTelMetricsTest(absltest.TestCase):
     metrics = otel_testing.collect_metrics(self.reader)
     self.assertNotIn("tunix.worker.trajectories.completed", metrics)
     self.assertNotIn("tunix.worker.weight_sync.duration", metrics)
-    self.assertEqual(
+    self.assertCountEqual(
         [attrs for _, _, attrs in metrics["tunix.worker.requests_inflight"]],
-        [{"worker_id": "rollout_otel_0"}],
+        [
+            {"worker_id": "rollout_otel_0", "phase": "sampling"},
+            {"worker_id": "rollout_otel_0", "phase": "env"},
+            {"worker_id": "rollout_otel_0", "phase": "paused"},
+        ],
     )
 
 

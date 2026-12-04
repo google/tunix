@@ -235,13 +235,14 @@ class WeightSyncMode(str, enum.Enum):
       when trainer and rollout samplers share a Python process (used by
       in-process `VanillaSampler` / `InprocessVllmSampler` sync; not used by the
       multi-process `WeightSyncCoordinator`).
-    FS: Shared-filesystem / checkpoint-staged weight transfer (schema value
-      accepted by config resolution; coordinator handler not yet wired).
+    FS: Checkpoint-staged weight transfer through a shared staging directory
+      (gs:// or filesystem path).
     NCCL: GPU collective / NCCL broadcast weight transfer (schema value accepted
       by config resolution; coordinator handler not yet wired).
-    GCS: Experimental Orbax checkpoint-staged transfer through a shared
-      `gs://` or filesystem staging directory (wired via
-      `tunix.experimental.weight_sync`).
+    BASIC: Multi-process basic weight transfer staging canonical HuggingFace
+      weights in host RAM and streaming over TCP (wired in
+      `WeightSyncCoordinator` via `BasicWeightSyncHandler`); built for
+      simplicity and generality across framework pairs, not peak performance.
   """
 
   NONE = "none"
@@ -250,7 +251,7 @@ class WeightSyncMode(str, enum.Enum):
   IN_MEMORY = "in_memory"
   FS = "fs"
   NCCL = "nccl"
-  GCS = "gcs"
+  BASIC = "basic"
 
 
 DEFAULT_WEIGHT_SYNC_MODE = WeightSyncMode.NONE

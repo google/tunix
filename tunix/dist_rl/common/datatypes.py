@@ -24,7 +24,7 @@ import dataclasses
 import enum
 import math
 import time
-from typing import Any, Dict, Protocol, TypeVar, runtime_checkable
+from typing import Any, Dict, Protocol, TypeAlias, TypeVar, runtime_checkable
 import uuid
 import numpy as np
 from tunix.common import configs as common_configs
@@ -331,9 +331,9 @@ class FaultToleranceConfig:
       `min_active_rollout_ratio` and to any Relay staging-slot floor installed
       via `DistributedRLEngine.configure_staging_liveness` (during a staging
       shortfall, surviving rollout workers may block in
-      `RolloutStagingBuffer.reserve()` until capacity recovers or grace
-      elapses; when `enabled=False`, staging-slot shortfalls fail fast). Both
-      timers start immediately on worker eviction and are checked at
+      `RolloutStagingBuffer.reserve()` until capacity recovers or grace elapses;
+      when `enabled=False`, staging-slot shortfalls fail fast). Both timers
+      start immediately on worker eviction and are checked at
       `DistributedRLEngine` construction, after each `poll_rollouts()`, and
       after `sync_weights()` promotion, so `RolloutCapacityError` surfaces on
       the first poll or weight-sync boundary once `min_active_rollout_grace_s`
@@ -503,6 +503,24 @@ class RolloutResponse(Response):
 ##### Weight Sync DTOs #####
 
 
+@dataclasses.dataclass(frozen=True)
+class WeightSyncParamSpec:
+  """Framework-neutral shape and dtype leaf descriptor for weight-sync target state.
+
+  Attributes:
+    shape: Dimension sizes of the rollout parameter tensor.
+    dtype: Canonical dtype name (for example `"bfloat16"` or `"float32"`).
+  """
+
+  shape: tuple[int, ...]
+  dtype: str
+
+
+WeightSyncTargetState: TypeAlias = Mapping[
+    Any, "WeightSyncParamSpec | WeightSyncTargetState"
+]
+
+
 @dataclasses.dataclass(kw_only=True)
 class WeightSyncRequest(Request):
   """Configuration and routing metadata for synchronizing policy model weights.
@@ -608,6 +626,10 @@ class RLTrainerPayload(TrainerPayload):
     ref_per_token_logps: Optional [B, C] reference model log-probabilities.
     old_per_token_logps: Optional [B, C] behavior policy log-probabilities.
     sampler_is_weights: Optional [B, C] importance sampling weights.
+    old_topk_token_ids: Optional [B, C, k] (unbatched [C, k]) `int32` sampler
+      top-k token IDs for Score Centering (`0`-padded).
+    old_topk_logps: Optional `float32` log probs of `old_topk_token_ids` (`-inf`
+      padded).
     routed_experts: Optional MoE expert ids captured during rollout. May be
       encoded in one of three wire representations: (1) raw `int16` of shape
       `[T, num_layers, top_k]` (unbatched) or `[B, T, num_layers, top_k]`
@@ -643,6 +665,8 @@ class RLTrainerPayload(TrainerPayload):
   ref_per_token_logps: np.ndarray | None = None
   old_per_token_logps: np.ndarray | None = None
   sampler_is_weights: np.ndarray | None = None
+  old_topk_token_ids: np.ndarray | None = None
+  old_topk_logps: np.ndarray | None = None
   routed_experts: np.ndarray | None = None
   routed_experts_ref: RoutedExpertsRef | None = dataclasses.field(
       default=None, metadata=STATIC_FIELD_METADATA

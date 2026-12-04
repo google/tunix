@@ -38,8 +38,8 @@ def create_weight_synchronizer(
 
   Args:
     mode: Weight synchronization transport mode (`WeightSyncMode.RAIDEN` or
-      `"raiden"`, case-insensitive). Legacy `"gcs"` and `"file"` modes are
-      unsupported and raise `ValueError`.
+      `"raiden"`, case-insensitive). Other modes are unsupported and raise
+      `ValueError`.
     job_name: Logical role name for work-unit registration (e.g. `"trainer"`).
     state: Optional initial model weight state to bind immediately.
     worker_index: Zero-based worker replica index.

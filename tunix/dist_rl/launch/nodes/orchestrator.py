@@ -179,10 +179,11 @@ def build_metrics_logging_options(
     hp: Resolved distributed RL configuration.
 
   Returns:
-    The metrics logger options, with the resolved config logged to W&B; None
-    when `rl_training_config.metrics_logging_options` is null, so the program
-    creates no metrics backends and logs no trajectories unless
-    `dist_training_config.trajectory_log_dir` is set.
+    The metrics logger options, with the resolved config attached as
+    `run_config` (preserving all `backend_kwargs` entries, including `None`
+    disable signals); None when `rl_training_config.metrics_logging_options`
+    is null, so the program creates no metrics backends and logs no
+    trajectories unless `dist_training_config.trajectory_log_dir` is set.
   """
   options = hp.obtain_training_config_dict("rl_training_config")[
       "metrics_logging_options"
@@ -194,9 +195,15 @@ def build_metrics_logging_options(
         "rl_training_config.metrics_logging_options must be a mapping or"
         f" null, got {options!r}."
     )
+  backend_kwargs = metrics_logger_lib.validate_backend_kwargs(
+      options.backend_kwargs,
+      key_prefix="rl_training_config.metrics_logging_options.backend_kwargs",
+      null_label="null",
+  )
   return dataclasses.replace(
       options,
-      backend_kwargs={"wandb": {"config": resolve_config.plain_config(hp)}},
+      backend_kwargs=backend_kwargs,
+      run_config=resolve_config.plain_config(hp),
   )
 
 
@@ -472,6 +479,7 @@ def create_cluster(
 ) -> cluster_orchestrator.ClusterOrchestrator:
   """Creates the `ClusterOrchestrator`; the workers register in `run_program`."""
   ft = hp.config_mapping("cluster_config")["fault_tolerance"]
+  ws = hp.config_mapping("weight_sync_config")
   budget = ft["poll_retry_budget_s"]
   ratio = ft["min_active_rollout_ratio"]
   return cluster_orchestrator.ClusterOrchestrator(
@@ -485,6 +493,7 @@ def create_cluster(
           min_active_rollout_ratio=None if ratio is None else float(ratio),
           min_active_rollout_grace_s=float(ft["min_active_rollout_grace_s"]),
       ),
+      weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
   )
 
 
@@ -529,8 +538,9 @@ def wait_for_workers(
     *,
     rpc_timeout_s: float,
     config_sha256: str,
+    min_workers: Mapping[datatypes.Role | str, int] | None = None,
 ) -> None:
-  """Registers the workers announced through `discovery` until `required_workers(hp)` are up.
+  """Registers workers through `discovery` until `min_workers` are up.
 
   A worker whose config fingerprint differs from `config_sha256` is rejected:
   its registration fails, and while this waits, so does the wait. A worker
@@ -543,10 +553,11 @@ def wait_for_workers(
     rpc_timeout_s: Deadline for worker RPCs.
     config_sha256: The orchestrator's config fingerprint
       (`node_utils.log_resolved_config`); every worker must match it.
+    min_workers: Workers per role to wait for; `required_workers(hp)` if None.
 
   Raises:
     ValueError: If a worker resolved a different config.
-    TimeoutError: If `required_workers(hp)` do not register within
+    TimeoutError: If `min_workers` do not register within
       `cluster_config.init_timeout_s`.
   """
   rejected: list[ValueError] = []
@@ -567,7 +578,8 @@ def wait_for_workers(
     )
 
   discovery.on_register(register)
-  min_workers = required_workers(hp)
+  if min_workers is None:
+    min_workers = required_workers(hp)
   init_timeout_s = hp.config_mapping("cluster_config")["init_timeout_s"]
   deadline = (
       None
@@ -710,7 +722,10 @@ def run_program(
         config_sha256=config_sha256,
     )
     logging.info("Bringing up remote workers...")
-    cluster.bring_up_workers(dummy_data=None)
+    cluster.bring_up_workers(
+        dummy_data=None,
+        trainer_setup=program.trainer_setup(),
+    )
     logging.info(
         "Workers ready: %s. Running StandardRLProgram...",
         [info.worker_id for info in cluster.registry.infos()],

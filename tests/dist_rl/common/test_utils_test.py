@@ -388,5 +388,30 @@ class FakeTrainerTest(absltest.TestCase):
       callback_trainer.fwd_only(scoring_payload)
 
 
+class WaitUntilTest(absltest.TestCase):
+
+  def test_wait_until_succeeds_when_predicate_becomes_true(self):
+    checks = 0
+
+    def _ready() -> bool:
+      nonlocal checks
+      checks += 1
+      return checks >= 3
+
+    asyncio.run(test_utils.wait_until(_ready, timeout_s=1.0, poll_interval_s=0))
+    self.assertEqual(checks, 3)
+
+  def test_wait_until_raises_assertion_error_on_timeout(self):
+    with self.assertRaisesRegex(AssertionError, "custom wait failure"):
+      asyncio.run(
+          test_utils.wait_until(
+              lambda: False,
+              timeout_s=0.01,
+              poll_interval_s=0.002,
+              message="custom wait failure",
+          )
+      )
+
+
 if __name__ == "__main__":
   absltest.main()

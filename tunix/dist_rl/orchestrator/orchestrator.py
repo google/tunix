@@ -32,11 +32,13 @@ from tunix.dist_rl.orchestrator import distributed_rl_engine
 from tunix.dist_rl.orchestrator import fault_tolerance_manager as fault_tolerance_manager_lib
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import lifecycle
+from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.trajectory import store as trajectory_store_lib
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
+from tunix.dist_rl.worker import remote_execution
 
 
 class ClusterOrchestrator:
@@ -48,11 +50,12 @@ class ClusterOrchestrator:
       registry: worker_registry.WorkerRegistry | None = None,
       lifecycle_driver: lifecycle.LifecycleDriver | None = None,
       monitor: health_monitor.HealthMonitor | None = None,
-      weight_sync_mode: str | None = None,
+      weight_sync_mode: str | weight_sync.WeightSyncMode | None = None,
       trajectory_store_config: Mapping[str, Any] | None = None,
       weight_sync_timeouts: weight_sync_coordinator.PhaseTimeouts | None = None,
       fault_tolerance_config: datatypes.FaultToleranceConfig | None = None,
       weight_sync_handler: weight_sync.WeightSyncHandler | None = None,
+      weight_sync_auto_h2d: bool = True,
   ):
     """Initializes ClusterOrchestrator.
 
@@ -73,7 +76,22 @@ class ClusterOrchestrator:
         `FaultToleranceManager`, or None to use `FaultToleranceConfig()`
         defaults.
       weight_sync_handler: Optional explicit WeightSyncHandler instance for DI.
+      weight_sync_auto_h2d: Whether Raiden destinations pipeline incoming
+        transfers directly to device HBM (True, default) or buffer in host
+        staging DRAM so H2H transfer overlaps with rollout generation before
+        `pre_weight_sync` (`WeightSyncCoordinator`'s `auto_h2d=False` mode).
     """
+    if weight_sync_mode is None:
+      normalized_weight_sync_mode: str | None = None
+    elif isinstance(weight_sync_mode, weight_sync.WeightSyncMode):
+      normalized_weight_sync_mode = weight_sync_mode.value.lower()
+    elif isinstance(weight_sync_mode, str):
+      normalized_weight_sync_mode = weight_sync_mode.lower()
+    else:
+      raise TypeError(
+          "weight_sync_mode must be a str, WeightSyncMode, or None, got"
+          f" {type(weight_sync_mode).__name__}."
+      )
     self.config = config
     self.registry = (
         registry if registry is not None else worker_registry.WorkerRegistry()
@@ -91,10 +109,11 @@ class ClusterOrchestrator:
     )
     self.monitor = monitor or health_monitor.HealthMonitor(self.registry)
     self.engine: distributed_rl_engine.DistributedRLEngine | None = None
-    mode = getattr(weight_sync_mode, "value", weight_sync_mode)
-    self._weight_sync_mode = str(mode).lower() if mode is not None else None
+    self._precompiled_trainers: set[remote_execution.ActorHandle] = set()
+    self._weight_sync_mode = normalized_weight_sync_mode
     self._weight_sync_timeouts = weight_sync_timeouts
     self._weight_sync_handler = weight_sync_handler
+    self._weight_sync_auto_h2d = weight_sync_auto_h2d
     # The sole construction site for this process's Trajectory Store: one
     # ClusterOrchestrator exists per orchestrator process, so building it
     # here — once, in __init__ — is the whole guard. Its lifetime is meant
@@ -129,7 +148,12 @@ class ClusterOrchestrator:
     return self.monitor
 
   def __enter__(self) -> "ClusterOrchestrator":
-    """Interactive context manager bring-up."""
+    """Interactive context manager bring-up.
+
+    Calls `bring_up_workers()` without `trainer_setup`. For AOT trainer
+    precompilation, pass `trainer_setup=program.trainer_setup()` to
+    `bring_up_workers()` or call `run(program, bring_up=True)` directly.
+    """
     self.bring_up_workers()
     return self
 
@@ -144,22 +168,65 @@ class ClusterOrchestrator:
     else:
       self.shutdown()
 
-  def bring_up_workers(self, dummy_data: Any = None) -> None:
+  def bring_up_workers(
+      self,
+      dummy_data: Any = None,
+      *,
+      trainer_setup: rl_engine_interface.TrainerSetup | None = None,
+  ) -> None:
     """Brings up registered workers and enables late rollout registration.
 
     Rollout workers that register afterwards are brought up in the background
     and staged in `PENDING_WEIGHT_SYNC` until the next weight sync (or promoted
     directly to `ACTIVE` when weight sync is disabled).
+
+    Args:
+      dummy_data: Default dummy data passed to worker `compile` RPCs.
+      trainer_setup: Optional actor trainer loss configuration and dummy
+        precompile layout. When provided, actor workers are configured after
+        `initialize()` and rollout verification, before `compile`, and compiled
+        with `trainer_setup.compile_dummy` (overriding `dummy_data` for
+        `Role.ACTOR`, including explicit `None`).
     """
     logging.info(
         "Bringing up %d registered worker(s)...",
         len(self.registry),
     )
-    self.lifecycle_driver.bring_up(dummy_data)
+    configured_trainers: dict[
+        remote_execution.ActorHandle, rl_engine_interface.TrainerSetup
+    ] = {}
+    precompiled_handles: set[remote_execution.ActorHandle] = set()
+    if trainer_setup is not None:
+
+      def _pre_compile(
+          targets: Sequence[lifecycle.WorkerTarget],
+      ) -> dict[str, Any]:
+        per_worker_dummy: dict[str, Any] = {}
+        for info, handle in targets:
+          if datatypes.Role.ACTOR.value not in info.roles:
+            continue
+          distributed_rl_engine.configure_trainer_handle(
+              handle, trainer_setup
+          )
+          configured_trainers[handle] = trainer_setup
+          if trainer_setup.compile_dummy is not None:
+            precompiled_handles.add(handle)
+          per_worker_dummy[info.worker_id] = trainer_setup.compile_dummy
+        return per_worker_dummy
+
+      self.lifecycle_driver.bring_up(dummy_data, pre_compile_fn=_pre_compile)
+    else:
+      self.lifecycle_driver.bring_up(dummy_data)
+    self._precompiled_trainers.update(precompiled_handles)
     self.lifecycle_driver.enable_late_registration(
         require_weight_sync=self._weight_sync_enabled
     )
-    self.engine = self._create_engine()
+    if self.engine is None:
+      self.engine = self._create_engine(
+          configured_trainers=configured_trainers
+      )
+    elif configured_trainers:
+      self.engine.record_configured_trainers(configured_trainers)
     logging.info("All workers brought up successfully.")
 
   def _verify_rollout_workers(
@@ -231,6 +298,7 @@ class ClusterOrchestrator:
     with contextlib.ExitStack() as stack:
       # Registered in reverse order of execution (LIFO) so that every stage
       # runs even if a preceding stage raises an exception.
+      stack.callback(self._precompiled_trainers.clear)
       if self.trajectory_store is not None:
         stack.callback(self.trajectory_store.close)
       stack.callback(self.registry.close)
@@ -241,7 +309,16 @@ class ClusterOrchestrator:
       stack.callback(self.monitor.close)
     logging.info("Shutdown complete.")
 
-  def _create_engine(self) -> distributed_rl_engine.DistributedRLEngine:
+  def _create_engine(
+      self,
+      *,
+      configured_trainers: (
+          Mapping[
+              remote_execution.ActorHandle, rl_engine_interface.TrainerSetup
+          ]
+          | None
+      ) = None,
+  ) -> distributed_rl_engine.DistributedRLEngine:
     """Constructs a DistributedRLEngine from the registered role groups."""
     coordinator = None
     if self._weight_sync_enabled:
@@ -257,12 +334,14 @@ class ClusterOrchestrator:
           handler=handler,
           controller_id="auto-coordinator",
           timeouts=self._weight_sync_timeouts,
+          auto_h2d=self._weight_sync_auto_h2d,
       )
 
     return distributed_rl_engine.DistributedRLEngine(
         registry=self.registry,
         weight_sync_coordinator=coordinator,
         fault_tolerance_manager=self.fault_tolerance_manager,
+        configured_trainers=configured_trainers,
     )
 
   def run(
@@ -280,10 +359,33 @@ class ClusterOrchestrator:
       dummy_data: Optional initialization data passed to worker compilation.
       **kwargs: Additional keyword arguments forwarded to program.run.
     """
+    setup = program.trainer_setup() if bring_up else None
     if bring_up:
-      self.bring_up_workers(dummy_data=dummy_data)
+      self.bring_up_workers(
+          dummy_data=dummy_data,
+          trainer_setup=setup,
+      )
 
     self.monitor.poll(statuses=(worker_registry.AdmissionStatus.ACTIVE,))
+    unprecompiled_actors = [
+        h
+        for h in self.registry.handles(datatypes.Role.ACTOR)
+        if h not in self._precompiled_trainers
+    ]
+    if unprecompiled_actors:
+      if not bring_up:
+        setup = program.trainer_setup()
+      if setup is not None and setup.compile_dummy is not None:
+        logging.warning(
+            "Program %s requested trainer precompilation, but %d active"
+            " actor worker(s) were brought up without a compile dummy;"
+            " trainer kernels will compile lazily on the first step. Pass"
+            " trainer_setup=program.trainer_setup() to bring_up_workers()"
+            " or call cluster.run(program, bring_up=True) without"
+            " pre-entering ClusterOrchestrator.",
+            type(program).__name__,
+            len(unprecompiled_actors),
+        )
     logging.info("Executing program %s...", type(program).__name__)
     engine = self.engine or self._create_engine()
 

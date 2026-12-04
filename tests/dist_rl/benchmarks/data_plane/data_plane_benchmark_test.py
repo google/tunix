@@ -37,17 +37,18 @@ from tunix.dist_rl.testing import fault_injection
 
 _BENCH_DIR = pathlib.Path(data_plane_benchmark.__file__).parent
 _YAML_PATH = _BENCH_DIR / "data_plane_benchmark.yaml"
+_QWEN3P8_YAML_PATH = _BENCH_DIR / "qwen3p8_2p4t_benchmark.yaml"
 _TOKENIZER_DIR = _BENCH_DIR / "tokenizer"
 
 
 class DataPlaneBenchmarkTest(parameterized.TestCase):
 
   def _resolve(
-      self, *extra_overrides: str
+      self, *extra_overrides: str, yaml_path: pathlib.Path = _YAML_PATH
   ) -> resolve_config.DistHyperParameters:
     artifact_root = self.create_tempdir().full_path
     return resolve_config.initialize([
-        f"override_config_file={_YAML_PATH}",
+        f"override_config_file={yaml_path}",
         f"model_config.model_id={_TOKENIZER_DIR}",
         f"tokenizer_config.tokenizer_path={_TOKENIZER_DIR}",
         f"cluster_config.artifact_root={artifact_root}",
@@ -174,6 +175,33 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
     bad_eos_hp = self._resolve("rollout_config.eos_tokens='tok tok'")
     with self.assertRaisesRegex(ValueError, "eos_tokens"):
       mock_rollout.build_mock_rollout_worker(bad_eos_hp, "rollout-0", tokenizer)
+
+  def test_mock_rollout_chat_parser_forwards_and_validates_reasoning_effort(
+      self,
+  ):
+    hp = self._resolve(
+        "rollout_model_config.model_id=Qwen/Qwen3.8-2.4T-A95B",
+        "chat_parser_config.type=auto",
+        "chat_parser_config.enable_thinking=true",
+        "chat_parser_config.reasoning_effort=low",
+    )
+    tokenizer = node_utils.load_hf_tokenizer(hp)
+    chat_parser = mock_rollout._build_chat_parser(hp, tokenizer)
+    self.assertEqual(type(chat_parser).__name__, "Qwen38ChatTemplateParser")
+    rendered = chat_parser.parse(
+        [{"role": "user", "content": "hi"}],
+        add_generation_prompt=True,
+        is_first_msg=True,
+    )
+    self.assertIn("Reasoning effort is set to low.", rendered)
+
+    with self.assertRaisesRegex(ValueError, "QwenChatTemplateParser"):
+      self._resolve(
+          "rollout_model_config.model_id=Qwen/Qwen3-32B",
+          "chat_parser_config.type=auto",
+          "chat_parser_config.enable_thinking=true",
+          "chat_parser_config.reasoning_effort=low",
+      )
 
   def test_mock_rollout_worker_uses_word_tokenizer_and_partial_rollout(self):
     # Verifies word-level HF tokenization (no 4x character inflation), stock
@@ -334,6 +362,26 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
         "cluster_config.k8s.tunix_image=test-image",
         "cluster_config.rollout_replicas=2",
     )
+    result, fake_trainer = self._run_pipeline(hp, num_rollouts=2)
+    self.assertEqual(result.step, 2)
+    self.assertEqual(result.policy_version, 3)
+    self.assertGreater(result.reward_std, 0.0)
+    self.assertGreaterEqual(fake_trainer.fwd_bwd_calls, 3)
+    self.assertGreater(fake_trainer.total_tokens, 0)
+    self.assertLess(fake_trainer.total_tokens, fake_trainer.total_token_slots)
+    self.assertGreater(fake_trainer.total_routed_experts_bytes, 0)
+    # 4 packed rows (actor fsdp=4), 2048 seq_len, 8 layers, uint10 (8//4=2, 5)
+    self.assertEqual(
+        fake_trainer.compiled_routed_experts_shape, (4, 2048, 8, 2, 5)
+    )
+    self.assertEqual(fake_trainer.last_routed_experts_shape, (4, 2048, 8, 2, 5))
+
+  def _run_pipeline(
+      self,
+      hp: resolve_config.DistHyperParameters,
+      *,
+      num_rollouts: int,
+  ):
     tokenizer = node_utils.load_hf_tokenizer(hp)
     pad_id, eos_id = node_utils.pad_and_eos_ids(tokenizer)
     phase_timeouts, rpc_timeout_s = orchestrator.resolve_weight_sync_timeouts(
@@ -345,56 +393,40 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
     injector = fault_injection.FaultInjector()
     servers: list[fault_injection.RunningWorkerServer] = []
     try:
-      t_worker, fake_trainer = mock_trainer.build_mock_trainer_worker(
-          hp, "trainer-0"
-      )
-      t_server = fault_injection.RunningWorkerServer(
-          fault_injection.FaultInjectingServer(
-              t_worker,
-              worker_id="trainer-0",
-              injector=injector,
-              enable_bulk_transport=True,
-          )
-      )
-      t_port = t_server.start()
-      servers.append(t_server)
-      cluster.registry.register_from_hostname(
-          "127.0.0.1",
-          t_port,
-          pickle.dumps({
-              "service_type": "trainer",
-              "service_port": t_port,
-              "worker_id": "trainer-0",
-              "instance_id": t_worker.instance_id,
-          }),
-          rpc_timeout_s=rpc_timeout_s,
-      )
 
-      for idx in range(2):
-        wid = f"rollout-{idx}"
-        r_worker = mock_rollout.build_mock_rollout_worker(
-            hp, wid, tokenizer
-        )
-        r_server = fault_injection.RunningWorkerServer(
+      def _start_and_register(service_type: str, worker_id: str, worker):
+        srv = fault_injection.RunningWorkerServer(
             fault_injection.FaultInjectingServer(
-                r_worker,
-                worker_id=wid,
+                worker,
+                worker_id=worker_id,
                 injector=injector,
                 enable_bulk_transport=True,
             )
         )
-        r_port = r_server.start()
-        servers.append(r_server)
+        port = srv.start()
+        servers.append(srv)
         cluster.registry.register_from_hostname(
             "127.0.0.1",
-            r_port,
+            port,
             pickle.dumps({
-                "service_type": "rollout",
-                "service_port": r_port,
-                "worker_id": wid,
-                "instance_id": r_worker.instance_id,
+                "service_type": service_type,
+                "service_port": port,
+                "worker_id": worker_id,
+                "instance_id": worker.instance_id,
             }),
             rpc_timeout_s=rpc_timeout_s,
+        )
+
+      t_worker, fake_trainer = mock_trainer.build_mock_trainer_worker(
+          hp, "trainer-0"
+      )
+      _start_and_register("trainer", "trainer-0", t_worker)
+      for idx in range(num_rollouts):
+        wid = f"rollout-{idx}"
+        _start_and_register(
+            "rollout",
+            wid,
+            mock_rollout.build_mock_rollout_worker(hp, wid, tokenizer),
         )
 
       program = orchestrator.build_program(
@@ -408,7 +440,10 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
           metrics_logging_options=None,
       )
       try:
-        cluster.bring_up_workers(dummy_data=None)
+        cluster.bring_up_workers(
+            dummy_data=None,
+            trainer_setup=program.trainer_setup(),
+        )
         cluster.run(program=program, bring_up=False)
       finally:
         program.close()
@@ -416,22 +451,7 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
       result = program.last_step_result
       self.assertIsNotNone(result)
       assert result is not None
-      self.assertEqual(result.step, 2)
-      self.assertEqual(result.policy_version, 3)
-      self.assertGreater(result.reward_std, 0.0)
-      self.assertGreaterEqual(fake_trainer.fwd_bwd_calls, 3)
-      self.assertGreater(fake_trainer.total_tokens, 0)
-      self.assertLess(
-          fake_trainer.total_tokens, fake_trainer.total_token_slots
-      )
-      self.assertGreater(fake_trainer.total_routed_experts_bytes, 0)
-      # 4 packed rows (actor fsdp=4), 2048 seq_len, 8 layers, uint10 (8//4=2, 5)
-      self.assertEqual(
-          fake_trainer.compiled_routed_experts_shape, (4, 2048, 8, 2, 5)
-      )
-      self.assertEqual(
-          fake_trainer.last_routed_experts_shape, (4, 2048, 8, 2, 5)
-      )
+      return result, fake_trainer
     finally:
       with contextlib.suppress(Exception):
         cluster.shutdown()
@@ -440,6 +460,48 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
       for srv in servers:
         with contextlib.suppress(Exception):
           srv.stop(grace=0.1)
+
+  def test_qwen3p8_2p4t_92_layer_top10_uint10_end_to_end_pipeline(self):
+    # Exercises `qwen3p8_2p4t_benchmark.yaml` (92 layers, top-10, 512 experts,
+    # uint10 -> trailing `(1, 13)` uint8 = 1,196 B/tok) across real gRPC + Bulk
+    # TCP transport, verifying exact packed shape and byte accounting.
+    hp = self._resolve(
+        "batch_size=2",
+        "rl_training_config.max_steps=2",
+        "rl_training_config.max_seq_tokens_per_device=1024",
+        "rollout_config.max_prompt_length=128",
+        "rollout_config.total_generation_steps=256",
+        "data_config.num_records=16",
+        "data_config.prompt_tokens=32",
+        "model_config.mesh.shape=(4,1)",
+        "model_config.kwargs.mock_decode_sleep_s=0.0",
+        "model_config.kwargs.mock_fwd_bwd_sleep_s=0.0",
+        "agentic_grpo_config.num_generations=2",
+        "agentic_grpo_config.off_policy_steps=1",
+        yaml_path=_QWEN3P8_YAML_PATH,
+    )
+    self.assertEqual(hp.config["model_config"]["kwargs"]["mock_num_layers"], 92)
+    self.assertEqual(hp.config["model_config"]["kwargs"]["mock_top_k"], 10)
+    self.assertEqual(
+        hp.config["vllm_config"]["routed_experts_encode_mode"], "uint10"
+    )
+    self.assertEqual(
+        hp.config["vllm_config"]["routed_experts_num_experts"], 512
+    )
+
+    result, fake_trainer = self._run_pipeline(hp, num_rollouts=1)
+    self.assertEqual(result.step, 1)
+    self.assertEqual(result.policy_version, 2)
+    # 4 packed rows (actor fsdp=4), 1024 seq_len, 92 layers, uint10 top-10 ->
+    # `(1, 13)` uint8 (1,196 B/tok).
+    self.assertEqual(
+        fake_trainer.last_routed_experts_shape, (4, 1024, 92, 1, 13)
+    )
+    expected_batch_bytes = 4 * 1024 * 92 * 13
+    self.assertEqual(
+        fake_trainer.total_routed_experts_bytes,
+        fake_trainer.fwd_bwd_calls * expected_batch_bytes,
+    )
 
 
 if __name__ == "__main__":

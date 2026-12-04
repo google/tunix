@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from concurrent import futures
 import functools
 import os
@@ -25,14 +25,17 @@ from typing import Any, TYPE_CHECKING
 
 from absl import logging
 import jax
+import jax.numpy as jnp
 import jaxtyping
 import numpy as np
 import transformers
 from tunix.common import configs
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.rollout.raiden_weight_sync_mixin import (
-    RaidenDestinationWeightSyncMixin,
+    DestinationWeightSyncMixin,
 )
+from tunix.dist_rl.weight_sync import basic_delegate
+from tunix.dist_rl.weight_sync import basic_handler
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.generate import mappings
@@ -58,7 +61,7 @@ def _get_vllm_sampler_cls():
   return generate_vllm_lib
 
 
-class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
+class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
   """Rollout sampler that runs the vLLM engine inside the rollout process.
 
   This is the default rollout sampler for RL training with the Tunix trainer.
@@ -98,8 +101,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
         itself (the Ray multi-host executor).
       max_concurrency: Number of threads that submit `sample()` calls to the
         engine.
-      raiden_sync_delegate: Raiden delegate to use instead of building one when
-        `config.weight_sync_mode` is RAIDEN.
+      raiden_sync_delegate: Destination delegate to use instead of building a
+        Raiden one; required when `config.weight_sync_mode` is FS.
     """
     self.server_id = server_id
     self.tokenizer = tok_adapter.TokenizerAdapter(tokenizer)
@@ -114,19 +117,45 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     self.weight_sync_mode = weight_sync.WeightSyncMode(
         self.config.weight_sync_mode
     )
+    # Raiden and FS both sync through the destination delegate; the FS one is
+    # model-family specific, so the caller injects it.
+    is_fs_mode = self.weight_sync_mode == weight_sync.WeightSyncMode.FS
     self.enable_raiden = (
         self.weight_sync_mode == weight_sync.WeightSyncMode.RAIDEN
+        or is_fs_mode
     )
+    self.raiden_sync_delegate = None
+    self._sync_delegate = None
 
-    if self.enable_raiden and raiden_sync_delegate is None:
+    if is_fs_mode and raiden_sync_delegate is None:
+      raise ValueError(
+          f"weight_sync_mode={self.weight_sync_mode.value!r} requires an"
+          " injected raiden_sync_delegate that reads the family's canonical"
+          " HF safetensors."
+      )
+    if self.enable_raiden:
+      if raiden_sync_delegate is None:
+        logging.info(
+            "InprocessVllmSampler [%s] weight_sync: initializing %s delegate",
+            self.server_id,
+            self.weight_sync_mode.value,
+        )
+        raiden_sync_delegate = (
+            raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+                server_id=self.server_id,
+                auto_h2d=self.config.weight_sync_auto_h2d,
+            )
+        )
+      self.raiden_sync_delegate = raiden_sync_delegate
+      self._sync_delegate = self.raiden_sync_delegate
+    elif self.weight_sync_mode == weight_sync.WeightSyncMode.BASIC:
       logging.info(
-          "InprocessVllmSampler [%s] weight_sync: initializing Raiden delegate",
+          "InprocessVllmSampler [%s] weight_sync: initializing basic delegate",
           self.server_id,
       )
-      raiden_sync_delegate = (
-          raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
-              server_id=self.server_id,
-          )
+      self._sync_delegate = basic_delegate.BasicDestinationDelegate(
+          server_id=self.server_id,
+          partial_rollout=self.config.partial_rollout,
       )
 
     if not self.enable_raiden and raiden_sync_delegate is not None:
@@ -135,7 +164,7 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
           " enable_raiden is False.",
           self.server_id,
       )
-    self.raiden_sync_delegate = raiden_sync_delegate
+      self.raiden_sync_delegate = raiden_sync_delegate
 
   def initialize(self) -> None:
     """Builds the vLLM engine from `config` on the first call."""
@@ -186,8 +215,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
         "max_num_batched_tokens": config.rollout_vllm_max_num_batched_tokens,
         "max_num_seqs": config.rollout_vllm_max_num_seqs,
         "hf_config_path": config.rollout_vllm_hf_config_path,
-        # Only the logprob of each sampled token is needed.
-        "max_logprobs": 1,
+        # The sampled token's logprob, plus the top-k Score Centering uses.
+        "max_logprobs": config.num_logprobs,
         "logprobs_mode": config.rollout_vllm_logprobs_mode,
         "trust_remote_code": True,
     }
@@ -222,6 +251,7 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
             config.rollout_mapping_config or mappings.MappingConfig()
         ),
         return_logprobs=config.return_logprobs,
+        num_logprobs=config.num_logprobs,
         return_routed_experts=config.return_routed_experts,
         eos_tokens=config.eos_tokens,
         init_with_random_weights=config.rollout_vllm_init_with_random_weights,
@@ -261,6 +291,11 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     """The underlying vLLM sampler's transformer state."""
     return self._require_vllm_sampler().transformer_state
 
+  @property
+  def model_runner(self) -> Any:
+    """The underlying vLLM sampler's model runner."""
+    return self._require_vllm_sampler().model_runner
+
   def update_params(
       self,
       updated_weights: jaxtyping.PyTree,
@@ -269,6 +304,65 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     """Updates model parameters on the underlying vLLM sampler."""
     self._require_vllm_sampler().update_params(
         updated_weights, filter_types=filter_types
+    )
+
+  def from_hf_manifest(self) -> dict[str, Any]:
+    """Returns the declarative HF-to-vLLM-JAX weight-mapping manifest."""
+    return self._require_vllm_sampler().from_hf_manifest()
+
+  def expected_hf_variables(self) -> tuple[weight_sync.TensorMetadata, ...]:
+    """Returns canonical HF TensorMetadata expected by the underlying sampler."""
+    hf_shapes = self._require_vllm_sampler().expected_hf_shapes()
+    return tuple(
+        weight_sync.TensorMetadata(
+            name=hf_key,
+            shape=tuple(struct.shape),
+            mesh_shape=(1,) * len(struct.shape),
+            layout=tuple(range(len(struct.shape) - 1, -1, -1)),
+            item_size=int(np.dtype(struct.dtype).itemsize),
+        )
+        for hf_key, struct in sorted(hf_shapes.items())
+    )
+
+  def update_params_from_hf(
+      self,
+      hf_weights: Mapping[
+          str, basic_handler.RawTensorPayload | jax.Array | np.ndarray
+      ],
+      *,
+      preserve_active_kv_cache: bool | None = None,
+  ) -> None:
+    """Updates model parameters on the underlying sampler from HF weights."""
+    unpacked: dict[str, jax.Array | np.ndarray] = {}
+    cpu_device = None
+
+    def _unpack_one(
+        value: basic_handler.RawTensorPayload | jax.Array | np.ndarray,
+    ) -> jax.Array | np.ndarray:
+      nonlocal cpu_device
+      if isinstance(value, basic_handler.RawTensorPayload):
+        if cpu_device is None:
+          local_cpus = jax.local_devices(backend="cpu")
+          cpu_device = local_cpus[0] if local_cpus else jax.devices("cpu")[0]
+        with jax.default_device(cpu_device):
+          if value.dtype in ("bf16", "bfloat16"):
+            return jax.lax.bitcast_convert_type(
+                jnp.asarray(value.buffer), jnp.bfloat16
+            )
+          return jnp.asarray(value.buffer)
+      return value
+
+    if isinstance(hf_weights, MutableMapping):
+      while hf_weights:
+        name, value = hf_weights.popitem()
+        unpacked[name] = _unpack_one(value)
+        del value
+    else:
+      for name, value in hf_weights.items():
+        unpacked[name] = _unpack_one(value)
+    self._require_vllm_sampler().update_params_from_hf(
+        unpacked,
+        preserve_active_kv_cache=preserve_active_kv_cache,
     )
 
   def delete_cache(self) -> None:
@@ -325,6 +419,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     del kwargs
     if self._executor is not None:
       self._executor.shutdown(wait=False, cancel_futures=True)
+    if self._sync_delegate is not None:
+      await asyncio.to_thread(self._sync_delegate.close)
     if self.vllm_sampler is not None:
       self.vllm_sampler.stop()
     return True
@@ -475,6 +571,11 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
           req, sampler_output.padded_prompt_tokens[i], prompt_length=prompt_len
       )
       log_ps = np.array(lps, dtype=np.float32) if lps is not None else None
+      topk_ids = topk_logps = None
+      if sampler_output.topk_token_ids is not None:
+        topk_ids = sampler_output.topk_token_ids[i]
+      if sampler_output.topk_logprobs is not None:
+        topk_logps = sampler_output.topk_logprobs[i]
 
       responses.append(
           base_sampler_lib.SamplingResponse(
@@ -483,6 +584,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
               prompt_token_ids=prompt_token_ids,
               token_ids=tok_ids,
               logprobs=log_ps,
+              topk_token_ids=topk_ids,
+              topk_logprobs=topk_logps,
               routed_experts=routed,
               finish_reason="stop",
           )

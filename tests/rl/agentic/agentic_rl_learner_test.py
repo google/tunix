@@ -15,20 +15,24 @@
 """Tests for agentic_rl_learner."""
 
 import asyncio
+import os
 import types
 from typing import Any
 from unittest import mock
 
-from absl import logging
-from absl.testing import absltest
-from absl.testing import parameterized
-import numpy as np
-from tunix.common import test_utils
-from tunix.rl import rl_cluster as rl_engine_lib
-from tunix.rl import utils as rl_utils
-from tunix.rl.agentic import agentic_grpo_learner
-from tunix.rl.agentic import agentic_rl_learner
-from tunix.rl.rollout import base_rollout
+os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
+
+from absl.testing import absltest  # pylint: disable=g-import-not-at-top
+from absl.testing import parameterized  # pylint: disable=g-import-not-at-top
+import jax  # pylint: disable=g-import-not-at-top
+import numpy as np  # pylint: disable=g-import-not-at-top
+import optax  # pylint: disable=g-import-not-at-top
+from tunix.common import test_utils  # pylint: disable=g-import-not-at-top
+from tunix.rl import rl_cluster as rl_engine_lib  # pylint: disable=g-import-not-at-top
+from tunix.rl import utils as rl_utils  # pylint: disable=g-import-not-at-top
+from tunix.rl.agentic import agentic_grpo_learner  # pylint: disable=g-import-not-at-top
+from tunix.rl.agentic import agentic_rl_learner  # pylint: disable=g-import-not-at-top
+from tunix.rl.rollout import base_rollout  # pylint: disable=g-import-not-at-top
 
 
 def _dummy_reward_fn(
@@ -194,6 +198,42 @@ class AgenticRLLearnerTest(parameterized.TestCase):
       ):
         learner.train(train_dataset)
 
+  @parameterized.parameters((None,), (2,))
+  def test_mismatched_num_generations_fails_in_init(
+      self, train_trajectory_micro_batch_size
+  ):
+    with mock.patch.object(rl_utils, "is_sharing_weights", return_value=False):
+      rl_engine = mock.Mock()
+      rl_engine.cluster_config.role_to_mesh = {
+          rl_engine_lib.Role.ACTOR: mock.Mock(),
+          rl_engine_lib.Role.ROLLOUT: mock.Mock(),
+      }
+      rl_engine.cluster_config.training_config = rl_engine_lib.RLTrainingConfig(
+          actor_optimizer=optax.sgd(1e-3),
+          eval_every_n_steps=1,
+          mini_batch_size=1,
+          train_micro_batch_size=1,
+          num_generations=4,
+          train_trajectory_micro_batch_size=train_trajectory_micro_batch_size,
+      )
+      rl_engine.cluster_config.rollout_config = base_rollout.RolloutConfig(
+          max_tokens_to_generate=10, return_logprobs=True
+      )
+      rl_engine.cluster_config.rollout_engine = "generic"
+      rl_engine.actor_trainer.restored_global_step.return_value = 0
+      rl_engine.actor_trainer.iter_steps = 0
+      with self.assertRaisesRegex(
+          ValueError,
+          r"num_generations \(4\) must match the algorithm config \(2\)",
+      ):
+        DummyLearner(
+            rl_engine=rl_engine,
+            reward_fns=_dummy_reward_fn,
+            algo_config=agentic_rl_learner.AgenticRLConfig(
+                max_response_length=10, num_generations=2
+            ),
+        )
+
   def test_train_with_packing_executes_end_to_end(self):
     with mock.patch.object(rl_utils, "is_sharing_weights", return_value=False):
       rl_engine = mock.Mock()
@@ -287,6 +327,58 @@ class AgenticRLLearnerTest(parameterized.TestCase):
     self.assertEqual(scalar_out[0]["weight"].dtype, np.float32)
     np.testing.assert_array_equal(scalar_out[0]["step"], [3, 4])
     self.assertEqual(scalar_out[0]["step"].dtype, np.int32)
+
+  def test_trajectory_micro_batch_requires_divisible_actor_shards(self):
+    devices = np.asarray(jax.devices()[:4])
+    with mock.patch.object(rl_utils, "is_sharing_weights", return_value=False):
+      for mesh_shape, should_fail in (((4, 1), True), ((2, 2), False)):
+        with self.subTest(mesh_shape=mesh_shape):
+          actor_mesh = jax.sharding.Mesh(
+              devices.reshape(mesh_shape), ("fsdp", "tp")
+          )
+          rl_engine = mock.Mock()
+          rl_engine.cluster_config.role_to_mesh = {
+              rl_engine_lib.Role.ACTOR: actor_mesh,
+              rl_engine_lib.Role.ROLLOUT: actor_mesh,
+          }
+          rl_engine.cluster_config.training_config = (
+              rl_engine_lib.RLTrainingConfig(
+                  actor_optimizer=optax.sgd(1e-3),
+                  eval_every_n_steps=1,
+                  mini_batch_size=2,
+                  train_micro_batch_size=1,
+                  num_generations=4,
+                  train_trajectory_micro_batch_size=2,
+              )
+          )
+          rl_engine.cluster_config.rollout_config = base_rollout.RolloutConfig(
+              max_tokens_to_generate=10, return_logprobs=True
+          )
+          rl_engine.cluster_config.rollout_engine = "generic"
+          rl_engine.actor_trainer.restored_global_step.return_value = 0
+          rl_engine.actor_trainer.iter_steps = 0
+          rl_engine.is_colocated.return_value = True
+          if should_fail:
+            with self.assertRaisesRegex(
+                ValueError,
+                r"train_trajectory_micro_batch_size=2 must be a multiple of"
+                r" actor data_sharding_axis shards=4",
+            ):
+              DummyLearner(
+                  rl_engine=rl_engine,
+                  reward_fns=_dummy_reward_fn,
+                  algo_config=agentic_rl_learner.AgenticRLConfig(
+                      max_response_length=10, num_generations=4
+                  ),
+              )
+          else:
+            DummyLearner(
+                rl_engine=rl_engine,
+                reward_fns=_dummy_reward_fn,
+                algo_config=agentic_rl_learner.AgenticRLConfig(
+                    max_response_length=10, num_generations=4
+                ),
+            )
 
 
 class ExactTokenContinuityConfigTest(absltest.TestCase):

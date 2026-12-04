@@ -221,6 +221,21 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     )
 
     self._training_config = self.rl_engine.cluster_config.training_config
+    if isinstance(self._training_config, rl_engine_lib.RLTrainingConfig):
+      if self._training_config.train_trajectory_micro_batch_size is not None:
+        raise ValueError(
+            "`train_trajectory_micro_batch_size` is only supported by"
+            " `AgenticRLLearner`."
+        )
+      if (
+          self._training_config.num_generations is not None
+          and self._training_config.num_generations != self._num_generations()
+      ):
+        raise ValueError(
+            "RLTrainingConfig num_generations"
+            f" ({self._training_config.num_generations}) must match the"
+            f" algorithm config ({self._num_generations()})."
+        )
     self._packing_enabled = rl_engine_lib.configs.is_sequence_packing_enabled(
         self._training_config
     )

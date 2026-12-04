@@ -95,6 +95,7 @@ _MAX_INFLIGHT_TRAIN_STEPS = 2
 # accumulate before the wave's RPC fires.
 _MAX_DISPATCH_BATCH_SIZE = 64
 
+
 _DispatchedPromptItem: TypeAlias = (
     dict[str, object] | dispatch_window.HasPromptId
 )
@@ -342,7 +343,7 @@ class ScoredGroup:
       produced by `payload_builder.create_trainer_payloads`. Single owner of
       each rollout's `routed_experts` until packed by the batch assembler.
     items: Telemetry and lineage views of the group's rollouts with
-      `routed_experts` stripped (`len == G`).
+      `routed_experts` and Score Centering top-k stripped (`len == G`).
     rewards: Scalar rewards computed by `critique_stage` (`len == G`), also
       stamped into each `item.traj["trajectory_reward"]` for downstream logging.
     rollout_ready_mono: Orchestrator monotonic time at which the group's
@@ -446,6 +447,10 @@ class RLProgram(abc.ABC):
     """Entry point running all stages on an event loop."""
     raise NotImplementedError("Subclasses must implement run.")
 
+  def trainer_setup(self) -> rl_engine_interface.TrainerSetup | None:
+    """Returns the actor trainer setup and optional compile dummy, if any."""
+    return None
+
   def close(self) -> None:
     """Closes and releases program resources."""
     pass
@@ -502,6 +507,7 @@ class StandardRLProgram(RLProgram):
       max_version_span: int | None = None,
       sync_weights: bool = True,
       precompile_trainer: bool = True,
+      loss_fn: str | algorithm_config.PolicyLossFn | None = None,
       metrics_logging_options: MetricsLoggerOptions | None = None,
       trajectory_log_dir: str | None = None,
       trajectory_store: trajectory_store_lib.TrajectoryStore | None = None,
@@ -606,11 +612,24 @@ class StandardRLProgram(RLProgram):
           f"batch_size={self.full_batch_size}, "
           f"mini_batch_size={self.mini_batch_size}."
       )
+    effective_loss_fn = (
+        loss_fn if loss_fn is not None else self.algo_config.policy_loss_fn
+    )
     self.can_fuse_agreement_in_loss = (
-        self.algo_config.policy_loss_fn == "grpo"
+        isinstance(effective_loss_fn, str)
+        and effective_loss_fn == "grpo"
         and self.algo_config.num_iterations == 1
         and self.mini_batch_size >= self.full_batch_size
     )
+    if (
+        self.algo_config.score_centering
+        and not self.can_fuse_agreement_in_loss
+    ):
+      raise ValueError(
+          "score_centering needs one on-policy update per batch:"
+          " policy_loss_fn='grpo', num_iterations=1, and"
+          " mini_batch_size >= batch_size."
+      )
     if assembler is not None:
       # The loss derives attention masks and positions from the pad id the
       # program forwards to the trainer, so a pre-built assembler must pad
@@ -652,6 +671,7 @@ class StandardRLProgram(RLProgram):
     self.max_version_span = max_version_span
     self.sync_weights = sync_weights
     self.precompile_trainer = precompile_trainer
+    self.loss_fn = loss_fn
     self.metrics_logger: MetricsLogger = MetricsLogger(metrics_logging_options)
     if trajectory_log_dir is None and metrics_logging_options is not None:
       log_dir = getattr(metrics_logging_options, "log_dir", "")
@@ -761,6 +781,58 @@ class StandardRLProgram(RLProgram):
   @property
   def trajectory_store(self) -> trajectory_store_lib.TrajectoryStore | None:
     return self._trajectory_store
+
+  def _actor_setup(
+      self,
+      *,
+      compile_dummy: datatypes.RLTrainerPayload | None = None,
+  ) -> rl_engine_interface.TrainerSetup:
+    """Returns `Role.ACTOR` trainer setup shared by bring-up and `run_async`."""
+    return rl_engine_interface.TrainerSetup(
+        algo_config=self.algo_config,
+        loss_fn=self.loss_fn,
+        pad_id=self.pad_id,
+        eos_id=self.eos_id,
+        compile_dummy=compile_dummy,
+    )
+
+  def _build_trainer_dummy_payload(self) -> datatypes.RLTrainerPayload:
+    """Builds a synthetic dummy microbatch matching the trainer step layout."""
+    use_rollout_logps = bool(self.algo_config.use_rollout_logps)
+    sampler_agreement_applied = (
+        use_rollout_logps and not self.can_fuse_agreement_in_loss
+    )
+    with_sampler_is_weights = sampler_agreement_applied and (
+        self.algo_config.sampler_is is not None
+        or self.algo_config.sampler_rs is not None
+    )
+    routed_experts_encode_mode = (
+        self.algo_config.routed_experts_encode_mode
+        if self._rollout_returns_routed_experts
+        else "auto"
+    )
+    score_centering_top_k = (
+        self.algo_config.score_centering_top_k
+        if self.algo_config.score_centering
+        else None
+    )
+    return self.assembler.build_dummy_payload(
+        with_old_per_token_logps=use_rollout_logps,
+        with_ref_per_token_logps=self.algo_config.requires_reference_kl,
+        with_sampler_is_weights=with_sampler_is_weights,
+        sampler_agreement_applied=sampler_agreement_applied,
+        with_routed_experts=self._rollout_returns_routed_experts,
+        routed_experts_encode_mode=routed_experts_encode_mode,
+        score_centering_top_k=score_centering_top_k,
+    )
+
+  def trainer_setup(self) -> rl_engine_interface.TrainerSetup:
+    dummy = (
+        self._build_trainer_dummy_payload()
+        if self.precompile_trainer
+        else None
+    )
+    return self._actor_setup(compile_dummy=dummy)
 
   def _on_scored_group_dropped(self, group: ScoredGroup) -> None:
     """Releases staged routing refs owned by a dropped `ScoredGroup`."""
@@ -1042,13 +1114,18 @@ class StandardRLProgram(RLProgram):
     src_traj = src_item.traj
     if isinstance(src_traj, dict):
       raw_status = src_traj.get("status") or getattr(src_item, "status", None)
-      traj_dict = dict(src_traj)
+      # The payload owns `routed_experts` and the `[T, k]` Score Centering
+      # top-k from here on, which also keeps them out of the trajectory logs.
       src_traj.pop("routed_experts", None)
+      src_traj.pop("old_topk_token_ids", None)
+      src_traj.pop("old_topk_logprobs", None)
+      traj_dict = dict(src_traj)
     elif src_traj is not None:
       raw_status = getattr(src_traj, "status", None) or getattr(
           src_item, "status", None
       )
       traj_dict = src_traj.to_dict() if hasattr(src_traj, "to_dict") else {}
+      traj_dict.pop("routed_experts", None)
     else:
       raw_status = getattr(src_item, "status", None)
       traj_dict = {}
@@ -1068,7 +1145,6 @@ class StandardRLProgram(RLProgram):
     if isinstance(src_item.metadata, dict):
       src_item.metadata.pop("routed_experts", None)
     metadata.pop("routed_experts", None)
-    traj_dict.pop("routed_experts", None)
     traj_dict["trajectory_reward"] = reward_val
     traj_dict["status"] = status
     traj_dict["conversation_masks"] = payload.completion_mask
@@ -1498,12 +1574,13 @@ class StandardRLProgram(RLProgram):
     if trainer_metrics is not None:
       scalar_metrics = {}
       weighted_metrics = {}
+      aggregation_fns: dict[str, Callable[[Any], Any]] = {}
       if hasattr(trainer_metrics, "scalar_metrics"):
-        scalar_metrics.update(getattr(trainer_metrics, "scalar_metrics", {}))
+        scalar_metrics.update(trainer_metrics.scalar_metrics or {})
       if hasattr(trainer_metrics, "weighted_metrics"):
-        weighted_metrics.update(
-            getattr(trainer_metrics, "weighted_metrics", {})
-        )
+        weighted_metrics.update(trainer_metrics.weighted_metrics or {})
+      if hasattr(trainer_metrics, "aggregation_fns"):
+        aggregation_fns.update(trainer_metrics.aggregation_fns or {})
       if isinstance(trainer_metrics, dict):
         if (
             "scalar_metrics" in trainer_metrics
@@ -1511,77 +1588,64 @@ class StandardRLProgram(RLProgram):
         ):
           scalar_metrics.update(trainer_metrics.get("scalar_metrics") or {})
           weighted_metrics.update(trainer_metrics.get("weighted_metrics") or {})
+          aggregation_fns.update(trainer_metrics.get("aggregation_fns") or {})
         else:
           for k, v in trainer_metrics.items():
             if k == "metrics":
               continue
             scalar_metrics[k] = v
 
-      # Loss & Perplexity
-      raw_loss = scalar_metrics.pop(
-          "loss",
-          scalar_metrics.pop(
-              "trainer/loss", scalar_metrics.pop("actor/loss", None)
-          ),
-      )
-      if raw_loss is None and "loss" in weighted_metrics:
-        raw_loss = weighted_metrics.pop("loss")
-      elif raw_loss is None and "trainer/loss" in weighted_metrics:
-        raw_loss = weighted_metrics.pop("trainer/loss")
-      elif raw_loss is None and "actor/loss" in weighted_metrics:
-        raw_loss = weighted_metrics.pop("actor/loss")
+      def _reducer(key: str, clean_key: str) -> Callable[[Any], Any]:
+        return (
+            aggregation_fns.get(key)
+            or aggregation_fns.get(clean_key)
+            or metrics_logger_lib.default_scalar_reducer(clean_key)
+        )
 
-      loss_val = _extract_scalar(raw_loss)
+      def _pop_metric(clean_key: str, *dicts: dict[str, Any]) -> float | None:
+        for d in dicts:
+          for k in (clean_key, f"trainer/{clean_key}", f"actor/{clean_key}"):
+            if k in d and (val := d.pop(k)) is not None:
+              return _extract_scalar(val, aggregation_fn=_reducer(k, clean_key))
+        return None
+
+      def _log_aux(clean_key: str, val: float | None) -> None:
+        if val is None:
+          return
+        prefix = (
+            None
+            if clean_key.startswith(
+                metrics_logger_lib.TOP_LEVEL_METRIC_PREFIXES
+            )
+            else "actor"
+        )
+        self._log_metric(clean_key, val, log_step, prefix=prefix)
+
+      # Loss & Perplexity
+      loss_val = _pop_metric("loss", scalar_metrics, weighted_metrics)
       if loss_val is not None:
         self._log_metric("loss", loss_val, log_step, prefix="actor")
         perplexity_val = float(np.exp(loss_val))
         self._log_metric("perplexity", perplexity_val, log_step, prefix="actor")
 
-      # Learning Rate
-      raw_lr = scalar_metrics.pop(
-          "learning_rate",
-          scalar_metrics.pop(
-              "trainer/learning_rate",
-              scalar_metrics.pop("actor/learning_rate", None),
-          ),
-      )
-      lr_val = _extract_scalar(raw_lr)
-      if lr_val is not None:
-        self._log_metric("learning_rate", lr_val, log_step, prefix="actor")
-
-      # Grad Norm
-      raw_gn = scalar_metrics.pop(
-          "grad_norm",
-          scalar_metrics.pop(
-              "trainer/grad_norm", scalar_metrics.pop("actor/grad_norm", None)
-          ),
-      )
-      gn_val = _extract_scalar(raw_gn)
-      if gn_val is not None:
-        self._log_metric("grad_norm", gn_val, log_step, prefix="actor")
+      # Learning Rate & Grad Norm
+      for name in ("learning_rate", "grad_norm"):
+        if (val := _pop_metric(name, scalar_metrics)) is not None:
+          self._log_metric(name, val, log_step, prefix="actor")
 
       # Auxiliary weighted metrics
       for k, v in weighted_metrics.items():
-        val = _extract_scalar(v)
-        if val is not None:
-          clean_key = k.removeprefix("trainer/").removeprefix("actor/")
-          self._log_metric(clean_key, val, log_step, prefix="actor")
+        clean_key = k.removeprefix("trainer/").removeprefix("actor/")
+        _log_aux(clean_key, _extract_scalar(v))
 
       # Auxiliary scalar metrics
       for k, v in scalar_metrics.items():
         if k in ("perplexity", "trainer/perplexity", "actor/perplexity"):
           continue
-        val = _extract_scalar(v)
-        if val is not None:
-          clean_key = k.removeprefix("trainer/").removeprefix("actor/")
-          if clean_key.startswith((
-              "sampler_trainer/",
-              "sampler_is/",
-              "sampler_rs/",
-          )):
-            self._log_metric(clean_key, val, log_step)
-          else:
-            self._log_metric(clean_key, val, log_step, prefix="actor")
+        clean_key = k.removeprefix("trainer/").removeprefix("actor/")
+        _log_aux(
+            clean_key, _extract_scalar(v, aggregation_fn=_reducer(k, clean_key))
+        )
 
     # --- 5. Sampler/Trainer Agreement Metrics ---
     # Names are already namespaced (``sampler_trainer/*``, ``sampler_is/*``,
@@ -2341,15 +2405,19 @@ class StandardRLProgram(RLProgram):
     tasks: list[asyncio.Task[Any]] = []
     completed_cleanly = False
     try:
+      actor_setup = self._actor_setup()
+      extra_kwargs: dict[str, Any] = (
+          {"loss_fn": actor_setup.loss_fn}
+          if actor_setup.loss_fn is not None
+          else {}
+      )
       engine.configure_worker(
           role=datatypes.Role.ACTOR,
-          algo_config=self.algo_config,
+          algo_config=actor_setup.algo_config,
           assembler=self.assembler,
-          pad_id=self.pad_id,
-          eos_id=self.eos_id,
-          can_fuse_agreement_in_loss=self.can_fuse_agreement_in_loss,
-          precompile=self.precompile_trainer,
-          return_routed_experts=self._rollout_returns_routed_experts,
+          pad_id=actor_setup.pad_id,
+          eos_id=actor_setup.eos_id,
+          **extra_kwargs,
       )
 
       if self.sync_weights:

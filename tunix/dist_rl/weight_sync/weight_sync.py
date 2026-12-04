@@ -223,7 +223,7 @@ class WorkUnitMetadata:
       can map device coordinates without guessing axes from equal dimension
       sizes.
     transport_mode: Transport this unit is bound on, e.g. "ffi", "tcp", or
-      "gcs". None means unreported, not a default. Source and destination need
+      "fs". None means unreported, not a default. Source and destination need
       not match.
     use_ffi: `transport_mode == "ffi"` as a bool, for consumers that would
       otherwise compare strings. None when unreported.
@@ -231,6 +231,10 @@ class WorkUnitMetadata:
       artifact staged by a file/object-store source for this round.
     checksums: Optional wire-safe per-tensor/aggregate L1 checksum dictionary
       computed by the source when weight verification is enabled.
+    auto_h2d: Whether a destination work unit's transport streams received
+      chunks directly into device HBM during `transfer()` (`True`) or stages
+      them into host memory for an explicit deferred H2D (`False`). `None` when
+      unreported.
   """
 
   unit: WorkUnitId
@@ -251,11 +255,17 @@ class WorkUnitMetadata:
   checksums: Optional[dict[str, float | int]] = dataclasses.field(
       default=None, hash=False
   )
+  auto_h2d: Optional[bool] = None
 
   def __post_init__(self) -> None:
     if self.artifact_uri is not None and not self.artifact_uri.strip():
       raise ValueError(
           "WorkUnitMetadata.artifact_uri must not be empty when set"
+      )
+    if self.auto_h2d is not None and not isinstance(self.auto_h2d, bool):
+      raise TypeError(
+          "WorkUnitMetadata.auto_h2d must be a bool or None, got"
+          f" {self.auto_h2d!r}"
       )
 
   @classmethod
@@ -304,6 +314,7 @@ class WorkUnitMetadata:
         checksums=(
             dict(d["checksums"]) if d.get("checksums") is not None else None
         ),
+        auto_h2d=d.get("auto_h2d"),
     )
 
 

@@ -194,11 +194,37 @@ def to_scheduler_config(
 def to_model_runner_config(
     rollout_config: common_configs.RolloutConfig,
     mesh: jax.sharding.Mesh,
+    vocab_size: int,
 ) -> configs.ModelRunnerConfig:
-  """Returns the model runner config for the given rollout config and mesh."""
+  """Returns the model runner config for the given rollout config and mesh.
+
+  Args:
+    rollout_config: The engine's rollout configuration.
+    mesh: The device mesh the model runs on.
+    vocab_size: The model's vocabulary size.
+
+  Raises:
+    ValueError: If `rollout_vanilla_v2_num_top_logprobs` is set without
+      `return_logprobs`, or exceeds `vocab_size`.
+  """
+  num_top_logprobs = rollout_config.rollout_vanilla_v2_num_top_logprobs
+  if num_top_logprobs and not rollout_config.return_logprobs:
+    raise ValueError(
+        "rollout_vanilla_v2_num_top_logprobs != 0 "
+        f" requires return_logprobs=True got {num_top_logprobs}."
+    )
+  if num_top_logprobs == -1:
+    num_top_logprobs = vocab_size
+  elif num_top_logprobs > vocab_size:
+    raise ValueError(
+        f"rollout_vanilla_v2_num_top_logprobs={num_top_logprobs} exceeds the"
+        f" vocabulary size {vocab_size}."
+    )
+
   return configs.ModelRunnerConfig(
       max_top_k=rollout_config.top_k or -1,
       mesh=mesh,
+      num_top_logprobs=num_top_logprobs,
       return_logprobs=rollout_config.return_logprobs,
       return_logits=rollout_config.return_logits,
       num_scheduler_steps=rollout_config.rollout_vanilla_v2_num_scheduler_steps,

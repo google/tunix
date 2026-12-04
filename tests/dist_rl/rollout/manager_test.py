@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
+import threading
 import types
 from typing import Any
 import unittest
@@ -22,6 +24,7 @@ from absl.testing import absltest
 import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import test_utils
+from tunix.dist_rl.rollout import collector as collector_lib
 from tunix.dist_rl.rollout import manager as manager_lib
 from tunix.dist_rl.rollout import sampler as sampler_lib
 from tunix.dist_rl.trajectory import trajectory as trajectory_lib
@@ -280,16 +283,30 @@ class RegisteredEnvMetadataTest(unittest.IsolatedAsyncioTestCase):
         },
     )
 
-    with mock.patch.object(
-        manager_lib.collector_lib,
-        "TrajectoryCollectorEngine",
-        _FailingCollector,
+    with (
+        mock.patch.object(
+            manager_lib.collector_lib,
+            "TrajectoryCollectorEngine",
+            _FailingCollector,
+        ),
+        self.assertLogs(level="ERROR") as logs,
     ):
       err = await manager.generate(request)
 
     self.assertNotIn("env_config", err.metadata)
     self.assertEqual(err.metadata["question"], "Q0")
     self.assertIn("env_config", request.metadata)
+    exc_entries = [
+        (r, o)
+        for r, o in zip(logs.records, logs.output)
+        if r.exc_info is not None
+    ]
+    self.assertEqual(len(exc_entries), 1)
+    exc_record, exc_output = exc_entries[0]
+    self.assertIsInstance(exc_record.exc_info[1], RuntimeError)
+    self.assertIn("prompt_err", exc_record.getMessage())
+    self.assertIn(err.trajectory_id, exc_record.getMessage())
+    self.assertIn("sandbox boom", exc_output)
 
 
 class AdmissionGateTest(unittest.IsolatedAsyncioTestCase):
@@ -1517,6 +1534,341 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
     assert item.routed_experts_ref is not None
     evicted = buf.on_post_weight_sync(3, min_retained_policy_version=3)
     self.assertEqual(evicted, 1)
+
+
+class InflightPhaseCountsTest(unittest.IsolatedAsyncioTestCase):
+
+  def _make_manager(
+      self,
+      *,
+      partial_rollout: bool = False,
+      sampler: sampler_lib.Sampler | None = None,
+      env_factory: Any = test_utils.MockEnvironment,
+      drain_timeout_s: float = 5.0,
+  ) -> manager_lib.RolloutManager:
+    return manager_lib.RolloutManager(
+        config=rollout_worker.RolloutConfig(partial_rollout=partial_rollout),
+        sampler=sampler
+        or test_utils.MockBaseSamplerImpl(
+            sampler_name="phase_sampler", default_delay=0.0
+        ),
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=env_factory,
+        agent_factory=test_utils.MockAgent,
+        drain_timeout_s=drain_timeout_s,
+    )
+
+  @contextlib.asynccontextmanager
+  async def _running_decode_and_env(
+      self,
+      *,
+      partial_rollout: bool = False,
+      drain_timeout_s: float = 5.0,
+  ):
+    decode_entered = asyncio.Event()
+    decode_release = asyncio.Event()
+    env_entered = threading.Event()
+    env_release = threading.Event()
+    pause_reset_entered = threading.Event()
+    pause_reset_release = threading.Event()
+    pre_sync_entered = asyncio.Event()
+    pre_sync_release = asyncio.Event()
+
+    class _PhaseEnv(test_utils.MockEnvironment):
+
+      def __init__(self, reset_gate: str | None = None, **kwargs):
+        super().__init__(**kwargs)
+        self._reset_gate = reset_gate
+
+      def reset(self, seed=None, options=None):
+        if self._reset_gate == "env":
+          env_entered.set()
+          env_release.wait(timeout=5.0)
+        elif self._reset_gate == "pause":
+          pause_reset_entered.set()
+          pause_reset_release.wait(timeout=5.0)
+        return super().reset(seed=seed, options=options)
+
+    class _PhaseSampler(test_utils.MockBaseSamplerImpl):
+
+      def __init__(self):
+        super().__init__(sampler_name="phase_sampler", default_delay=0.0)
+        self.fail_pre = False
+        self.gate_pre = False
+
+      async def sample(self, req):
+        if req.request_id == "traj_dec_g0":
+          decode_entered.set()
+          await decode_release.wait()
+        return await super().sample(req)
+
+      async def pre_weight_sync(self, sync_request=None, **kwargs):
+        del sync_request, kwargs
+        if self.gate_pre:
+          pre_sync_entered.set()
+          await pre_sync_release.wait()
+        if self.fail_pre:
+          raise RuntimeError("pre_weight_sync failed")
+        return "ok"
+
+    sampler = _PhaseSampler()
+    mgr = self._make_manager(
+        partial_rollout=partial_rollout,
+        sampler=sampler,
+        env_factory=_PhaseEnv,
+        drain_timeout_s=drain_timeout_s,
+    )
+    req_dec = datatypes.RolloutRequest(
+        prompt="dec", prompt_id="dec", group_index=0, max_turns=1
+    )
+    req_env = datatypes.RolloutRequest(
+        prompt="env",
+        prompt_id="env",
+        group_index=0,
+        max_turns=1,
+        metadata={"env_config": {"reset_gate": "env"}},
+    )
+    t_dec = asyncio.create_task(mgr.generate(req_dec))
+    t_env = asyncio.create_task(mgr.generate(req_env))
+    try:
+      await asyncio.wait_for(decode_entered.wait(), timeout=5.0)
+      self.assertTrue(await asyncio.to_thread(env_entered.wait, 5.0))
+      yield types.SimpleNamespace(
+          mgr=mgr,
+          sampler=sampler,
+          pre_sync_entered=pre_sync_entered,
+          pre_sync_release=pre_sync_release,
+          pause_reset_entered=pause_reset_entered,
+          pause_reset_release=pause_reset_release,
+      )
+    finally:
+      pre_sync_release.set()
+      pause_reset_release.set()
+      decode_release.set()
+      env_release.set()
+      mgr.resume_all()
+      await asyncio.gather(t_dec, t_env)
+
+  async def test_idle_returns_all_zero_phases(self):
+    mgr = self._make_manager()
+    self.assertEqual(
+        mgr.inflight_phase_counts(),
+        {"sampling": 0, "env": 0, "paused": 0},
+    )
+
+  async def test_concurrent_sampling_env_and_paused_counts(self):
+    req_pause = datatypes.RolloutRequest(
+        prompt="pause",
+        prompt_id="pause",
+        group_index=0,
+        max_turns=1,
+        metadata={"env_config": {"reset_gate": "pause"}},
+    )
+    async with self._running_decode_and_env() as ctx:
+      self.assertEqual(
+          ctx.mgr.inflight_phase_counts(),
+          {"sampling": 1, "env": 1, "paused": 0},
+      )
+
+      # Hold a third request in reset(), pause via the public `pause_all()`
+      # seam (active decode stays in `sampling` and held env stays in
+      # `env`), then release reset() so it parks in `paused`.
+      t_pause = asyncio.create_task(ctx.mgr.generate(req_pause))
+      try:
+        self.assertTrue(
+            await asyncio.to_thread(ctx.pause_reset_entered.wait, 5.0)
+        )
+        ctx.mgr.pause_all()
+        ctx.pause_reset_release.set()
+        await test_utils.wait_until(
+            lambda: ctx.mgr.inflight_phase_counts()["paused"] == 1
+        )
+        self.assertEqual(
+            ctx.mgr.inflight_phase_counts(),
+            {"sampling": 1, "env": 1, "paused": 1},
+        )
+      finally:
+        ctx.pause_reset_release.set()
+        ctx.mgr.resume_all()
+        await t_pause
+
+    self.assertEqual(
+        ctx.mgr.inflight_phase_counts(),
+        {"sampling": 0, "env": 0, "paused": 0},
+    )
+
+  async def test_unknown_collector_phase_raises_key_error(self):
+    async with self._running_decode_and_env() as ctx:
+      with mock.patch.object(
+          collector_lib.TrajectoryCollectorEngine,
+          "inflight_phase",
+          new_callable=mock.PropertyMock,
+          return_value="bogus_phase",
+      ):
+        with self.assertRaises(KeyError):
+          ctx.mgr.inflight_phase_counts()
+
+  async def test_create_task_failure_does_not_leak_inflight_collector(self):
+    mgr = self._make_manager()
+    req = datatypes.RolloutRequest(
+        prompt="boom", prompt_id="boom", group_index=0, max_turns=1
+    )
+
+    def _fail_create_task(coro, *args, **kwargs):
+      del args, kwargs
+      coro.close()
+      raise RuntimeError("create_task failed")
+
+    with mock.patch.object(
+        manager_lib.asyncio, "create_task", side_effect=_fail_create_task
+    ):
+      with self.assertRaisesRegex(RuntimeError, "create_task failed"):
+        await mgr.generate(req)
+    self.assertEqual(
+        mgr.inflight_phase_counts(),
+        {"sampling": 0, "env": 0, "paused": 0},
+    )
+
+  async def test_inflight_phase_counts_zero_inside_on_complete_callback(self):
+    mgr = self._make_manager()
+    req = datatypes.RolloutRequest(
+        prompt="done", prompt_id="done", group_index=0, max_turns=1
+    )
+    counts_during_callback: list[dict[str, int]] = []
+    await mgr.generate(
+        req,
+        on_complete=lambda _: counts_during_callback.append(
+            mgr.inflight_phase_counts()
+        ),
+    )
+    self.assertEqual(
+        counts_during_callback,
+        [{"sampling": 0, "env": 0, "paused": 0}],
+    )
+
+  async def test_cancel_all_before_task_starts_clears_inflight_collector(self):
+    mgr = self._make_manager()
+    req = datatypes.RolloutRequest(
+        prompt="cancel", prompt_id="cancel", group_index=0, max_turns=1
+    )
+    counts_before_cancel: list[dict[str, int]] = []
+
+    def _cancel_before_episode_starts():
+      counts_before_cancel.append(mgr.inflight_phase_counts())
+      mgr.cancel_all()
+
+    gen_task = asyncio.create_task(mgr.generate(req))
+    asyncio.get_running_loop().call_soon(_cancel_before_episode_starts)
+    with self.assertRaises(asyncio.CancelledError):
+      await gen_task
+    self.assertEqual(
+        counts_before_cancel,
+        [{"sampling": 0, "env": 1, "paused": 0}],
+    )
+    self.assertEqual(
+        mgr.inflight_phase_counts(),
+        {"sampling": 0, "env": 0, "paused": 0},
+    )
+
+  async def test_inflight_phase_counts_blocks_on_collectors_lock(self):
+    # `partial_rollout=True` on a fresh manager (with `_traffic_inst is None`)
+    # also verifies that off-loop OTel scrapes do not lazily construct a
+    # TrafficController (which requires a running event loop).
+    mgr = self._make_manager(partial_rollout=True)
+    entered = threading.Event()
+    finished = threading.Event()
+    result: list[dict[str, int]] = []
+
+    def _reader():
+      entered.set()
+      result.append(mgr.inflight_phase_counts())
+      finished.set()
+
+    with mgr._collectors_lock:
+      reader = threading.Thread(target=_reader, daemon=True)
+      reader.start()
+      self.assertTrue(entered.wait(timeout=5.0))
+      self.assertFalse(finished.wait(timeout=0.05))
+    self.assertTrue(finished.wait(timeout=5.0))
+    reader.join(timeout=5.0)
+    self.assertEqual(result, [{"sampling": 0, "env": 0, "paused": 0}])
+
+  async def test_partial_rollout_weight_sync_reclassifies_sampling_as_paused(
+      self,
+  ):
+    async with self._running_decode_and_env(partial_rollout=True) as ctx:
+      self.assertEqual(
+          ctx.mgr.inflight_phase_counts(),
+          {"sampling": 1, "env": 1, "paused": 0},
+      )
+      sync_req = _sync_req(2)
+      ctx.sampler.gate_pre = True
+      pre_task = asyncio.create_task(ctx.mgr.pre_weight_sync(sync_req))
+      await asyncio.wait_for(ctx.pre_sync_entered.wait(), timeout=5.0)
+      self.assertEqual(
+          ctx.mgr.inflight_phase_counts(),
+          {"sampling": 0, "env": 1, "paused": 1},
+      )
+      ctx.pre_sync_release.set()
+      await asyncio.wait_for(pre_task, timeout=5.0)
+      await ctx.mgr.weight_sync(sync_req)
+      self.assertEqual(
+          ctx.mgr.inflight_phase_counts(),
+          {"sampling": 0, "env": 1, "paused": 1},
+      )
+      await ctx.mgr.post_weight_sync(sync_req)
+      self.assertEqual(
+          ctx.mgr.inflight_phase_counts(),
+          {"sampling": 1, "env": 1, "paused": 0},
+      )
+
+  async def test_partial_rollout_duplicate_pre_sync_failure_preserves_paused(
+      self,
+  ):
+    async with self._running_decode_and_env(partial_rollout=True) as ctx:
+      sync_req = _sync_req(2)
+      await ctx.mgr.pre_weight_sync(sync_req)
+      ctx.sampler.fail_pre = True
+      with self.assertRaisesRegex(RuntimeError, "pre_weight_sync failed"):
+        await ctx.mgr.pre_weight_sync(sync_req)
+      ctx.sampler.fail_pre = False
+      self.assertEqual(
+          ctx.mgr.inflight_phase_counts(),
+          {"sampling": 0, "env": 1, "paused": 1},
+      )
+      await ctx.mgr.post_weight_sync(sync_req)
+      self.assertEqual(
+          ctx.mgr.inflight_phase_counts(),
+          {"sampling": 1, "env": 1, "paused": 0},
+      )
+
+  async def test_partial_rollout_failed_pre_sync_recovers_on_abort(self):
+    async with self._running_decode_and_env(partial_rollout=True) as ctx:
+      ctx.sampler.fail_pre = True
+      with self.assertRaisesRegex(RuntimeError, "pre_weight_sync failed"):
+        await ctx.mgr.pre_weight_sync(_sync_req(3))
+      ctx.sampler.fail_pre = False
+      self.assertEqual(
+          ctx.mgr.inflight_phase_counts(),
+          {"sampling": 0, "env": 1, "paused": 1},
+      )
+      await ctx.mgr.abort_weight_sync(_sync_req(3))
+      self.assertEqual(
+          ctx.mgr.inflight_phase_counts(),
+          {"sampling": 1, "env": 1, "paused": 0},
+      )
+
+  async def test_non_partial_rollout_weight_sync_preserves_sampling_phase(self):
+    async with self._running_decode_and_env(
+        partial_rollout=False, drain_timeout_s=0.01
+    ) as ctx:
+      await ctx.mgr.pre_weight_sync(_sync_req(4))
+      self.assertEqual(
+          ctx.mgr.inflight_phase_counts(),
+          {"sampling": 1, "env": 1, "paused": 0},
+      )
+      await ctx.mgr.post_weight_sync(_sync_req(4))
 
 
 if __name__ == "__main__":

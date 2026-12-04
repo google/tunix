@@ -102,7 +102,8 @@ contracts (no silent fallbacks):
 :              :                                                : all 7 model families                :
 | **Paged KV   | `tunix.models.paged_attention`,                | vLLM Triton unified paged           |
 : Attention**  : `tunix.models.paged_attention_vllm_gpu`        : attention and `reshape_and_cache`   :
-:              :                                                : kernels (`tunix.kernels.triton`)    :
+:              :                                                : kernels                             :
+:              :                                                : (`tunix.experimental.kernels.triton`) :
 :              :                                                : via `jax_triton` (GPU paged         :
 :              :                                                : attention is not yet supported by   :
 :              :                                                : Tokamax)                            :

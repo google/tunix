@@ -17,6 +17,7 @@
 import asyncio
 import dataclasses
 import pathlib
+import threading
 import types
 import unittest
 from unittest import mock
@@ -90,9 +91,13 @@ class _MockSampler(sampler_lib.Sampler):
 
   def __init__(self, token_lengths=None, routed_experts=None):
     self.sampled_requests = []
+    self.released_routes = []
     self.token_lengths = token_lengths or [30, 20]
     self._call_count = 0
     self.routed_experts = routed_experts
+
+  def release_route(self, route_key: str) -> None:
+    self.released_routes.append(route_key)
 
   async def sample(self, req):
     self.sampled_requests.append(req)
@@ -336,6 +341,36 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
     self.assertEqual(item.traj["assistant_turn_lengths"], [10])
     self.assertAlmostEqual(item.traj["sampler_time_s"], 0.20)
 
+  def test_run_episode_carries_sampler_topk_into_trajectory(self):
+    class _TopKSampler(_MockSampler):
+
+      async def sample(self, req):
+        res = await super().sample(req)
+        res.topk_token_ids = np.full(
+            (len(res.token_ids), 2), self._call_count, dtype=np.int32
+        )
+        res.topk_logprobs = -res.topk_token_ids.astype(np.float32)
+        return res
+
+    engine = collector.TrajectoryCollectorEngine(
+        traj_id="t1",
+        request=datatypes.RolloutRequest(
+            prompt_id="p1", prompt="2+2?", max_response_length=50
+        ),
+        sampler=_TopKSampler(token_lengths=[30, 20]),
+        env_client=_MultiStepEnv(task={"question": "2+2"}, max_steps=3),
+        agent=model_agent.ModelAgent("test_agent"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(),
+    )
+    traj = asyncio.run(engine.run_episode()).traj
+    ids, logps = traj["old_topk_token_ids"], traj["old_topk_logprobs"]
+    sampled = np.asarray(traj["conversation_masks"]) > 0
+    expected = np.repeat([[1, 1], [2, 2]], [30, 20], axis=0)
+    np.testing.assert_array_equal(ids[sampled], expected)
+    np.testing.assert_array_equal(logps[sampled], -expected)
+
   def test_model_call_returns_routed_experts(self):
     async def _run():
       mock_routed = np.ones((10, 4, 8), dtype=np.int32)
@@ -375,6 +410,70 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
       np.testing.assert_array_equal(output.routed_experts[0], mock_routed)
 
     asyncio.run(_run())
+
+  def test_multiturn_episode_forwards_stable_route_key_and_releases(self):
+    sampler = _MockSampler(token_lengths=[10, 10, 10])
+    req = datatypes.RolloutRequest(
+        prompt="multi turn",
+        prompt_id="p_mt",
+        group_index=0,
+        max_turns=3,
+        max_response_length=128,
+    )
+    def _make_engine():
+      return collector.TrajectoryCollectorEngine(
+          traj_id="traj_mt_sticky",
+          request=req,
+          sampler=sampler,
+          env_client=_MultiStepEnv(
+              task={"question": "mt", "answer": "ok"}, max_steps=3
+          ),
+          agent=model_agent.ModelAgent("sys"),
+          tokenizer=_MockTokenizer(),
+          chat_parser=_RecordingParser(),
+          config=base_rollout.RolloutConfig(episode_timeout=10.0),
+      )
+
+    engine_a = _make_engine()
+    engine_b = _make_engine()
+    asyncio.run(engine_a.run_episode())
+
+    keys_a = [r.route_key for r in sampler.sampled_requests]
+    self.assertLen(keys_a, 3)
+    self.assertLen(set(keys_a), 1)
+    self.assertStartsWith(keys_a[0], "traj_mt_sticky#")
+    self.assertEqual(sampler.released_routes, [keys_a[0]])
+
+    # A concurrent collector sharing the same traj_id gets a distinct route_key.
+    sampler.sampled_requests.clear()
+    sampler.released_routes.clear()
+    asyncio.run(engine_b.run_episode())
+    keys_b = [r.route_key for r in sampler.sampled_requests]
+    self.assertNotEqual(keys_b[0], keys_a[0])
+    self.assertEqual(sampler.released_routes, [keys_b[0]])
+
+  def test_run_episode_releases_route_on_sampler_error(self):
+    sampler = _MockSampler()
+    sampler.sample = mock.AsyncMock(side_effect=RuntimeError("sampler boom"))
+    engine = collector.TrajectoryCollectorEngine(
+        traj_id="traj_err",
+        request=datatypes.RolloutRequest(
+            prompt="2+2", prompt_id="p_err", max_turns=1, max_response_length=32
+        ),
+        sampler=sampler,
+        env_client=_MultiStepEnv(
+            task={"question": "2+2", "answer": "4"}, max_steps=1
+        ),
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(episode_timeout=10.0),
+    )
+    with self.assertRaisesRegex(RuntimeError, "sampler boom"):
+      asyncio.run(engine.run_episode())
+    sent_key = sampler.sample.call_args.args[0].route_key
+    self.assertStartsWith(sent_key, "traj_err#")
+    self.assertEqual(sampler.released_routes, [sent_key])
 
 
 class _RecordingSampler:
@@ -2185,6 +2284,347 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "Turn-0 prompt length"):
       asyncio.run(engine.run_episode())
     self.assertEqual(sample_calls, 1)
+
+
+class CollectorInflightPhaseTest(absltest.TestCase):
+
+  def _make_gated_sampler(
+      self,
+      sample_entered: list[asyncio.Event],
+      sample_release: list[asyncio.Event],
+  ):
+    class _GatedSampler(sampler_lib.Sampler):
+
+      def __init__(self):
+        self._turn = 0
+
+      async def sample(self, req):
+        idx = self._turn
+        self._turn += 1
+        sample_entered[idx].set()
+        await sample_release[idx].wait()
+        prompt_token_ids = (
+            np.asarray(req.prompt, dtype=np.int32)
+            if isinstance(req.prompt, np.ndarray)
+            else np.array([1, 2], dtype=np.int32)
+        )
+        return sampler_lib.SamplingResponse(
+            request_id=req.request_id,
+            text=f"turn_{idx}",
+            token_ids=np.array([10, 11], dtype=np.int32),
+            prompt_token_ids=prompt_token_ids,
+            logprobs=np.zeros(2, dtype=np.float32),
+        )
+
+    return _GatedSampler()
+
+  def _make_single_turn_env(self):
+    class _OneTurnEnv(base_environment.BaseTaskEnv):
+
+      def _initial_observation(self):
+        return {"observation": "start"}
+
+      def _step_impl(self, action):
+        del action
+        return base_environment.EnvStepResult(
+            observation={"observation": "done"},
+            reward=1.0,
+            done=True,
+            info={},
+        )
+
+    return _OneTurnEnv()
+
+  def test_inflight_phase_transitions_across_env_decode_and_pause(self):
+    reset_entered = threading.Event()
+    reset_release = threading.Event()
+    step_entered = threading.Event()
+    step_release = threading.Event()
+    sample_entered: list[asyncio.Event] = []
+    sample_release: list[asyncio.Event] = []
+
+    class _GatedTwoTurnEnv(base_environment.BaseTaskEnv):
+
+      def __init__(self):
+        super().__init__()
+        self.max_steps = 2
+        self._steps = 0
+
+      def _initial_observation(self):
+        reset_entered.set()
+        reset_release.wait(timeout=5.0)
+        return {"observation": "start"}
+
+      def _step_impl(self, action):
+        del action
+        self._steps += 1
+        if self._steps == 1:
+          step_entered.set()
+          step_release.wait(timeout=5.0)
+        return base_environment.EnvStepResult(
+            observation={"observation": f"step_{self._steps}"},
+            reward=1.0,
+            done=self._steps >= 2,
+            info={},
+        )
+
+    async def _run():
+      sample_entered.extend([asyncio.Event(), asyncio.Event()])
+      sample_release.extend([asyncio.Event(), asyncio.Event()])
+      engine = collector.TrajectoryCollectorEngine(
+          traj_id="traj_phase_transitions",
+          request=datatypes.RolloutRequest(
+              prompt="solve",
+              prompt_id="p_phase",
+              max_turns=2,
+              max_response_length=32,
+          ),
+          sampler=self._make_gated_sampler(sample_entered, sample_release),
+          env_client=_GatedTwoTurnEnv(),
+          agent=model_agent.ModelAgent("sys"),
+          tokenizer=_MockTokenizer(),
+          chat_parser=_RecordingParser(),
+          config=base_rollout.RolloutConfig(),
+      )
+      self.assertEqual(engine.inflight_phase, "env")
+      task = asyncio.create_task(engine.run_episode())
+      try:
+        self.assertTrue(await asyncio.to_thread(reset_entered.wait, 5.0))
+        self.assertEqual(engine.inflight_phase, "env")
+        reset_release.set()
+
+        await asyncio.wait_for(sample_entered[0].wait(), timeout=5.0)
+        self.assertEqual(engine.inflight_phase, "sampling")
+        sample_release[0].set()
+
+        self.assertTrue(await asyncio.to_thread(step_entered.wait, 5.0))
+        self.assertEqual(engine.inflight_phase, "env")
+        engine.pause()
+        # Still executing env.step(); phase stays env until turn 2
+        # blocks on the pause gate.
+        self.assertEqual(engine.inflight_phase, "env")
+        step_release.set()
+
+        await mocks.wait_until(lambda: engine.inflight_phase == "paused")
+        self.assertEqual(engine.inflight_phase, "paused")
+        self.assertFalse(sample_entered[1].is_set())
+
+        engine.resume()
+        await asyncio.wait_for(sample_entered[1].wait(), timeout=5.0)
+        self.assertEqual(engine.inflight_phase, "sampling")
+        sample_release[1].set()
+
+        await asyncio.wait_for(task, timeout=5.0)
+        self.assertEqual(engine.inflight_phase, "env")
+      finally:
+        reset_release.set()
+        step_release.set()
+        for ev in sample_release:
+          ev.set()
+        if not task.done():
+          task.cancel()
+          try:
+            await task
+          except BaseException:  # pylint: disable=broad-exception-caught
+            pass
+
+    asyncio.run(_run())
+
+  def test_inflight_phase_restores_env_on_error_and_cancel(self):
+    async def _run():
+      # 1. Exception raised inside sampler.sample() restores env.
+      observed_phases: list[str] = []
+
+      class _FailingSampler(sampler_lib.Sampler):
+
+        async def sample(self, req):
+          del req
+          observed_phases.append(failing_engine.inflight_phase)
+          raise RuntimeError("sampler failed")
+
+      failing_engine = collector.TrajectoryCollectorEngine(
+          traj_id="traj_fail_phase",
+          request=datatypes.RolloutRequest(
+              prompt="fail", prompt_id="p_fail", max_turns=1
+          ),
+          sampler=_FailingSampler(),
+          env_client=self._make_single_turn_env(),
+          agent=model_agent.ModelAgent("sys"),
+          tokenizer=_MockTokenizer(),
+          chat_parser=_RecordingParser(),
+          config=base_rollout.RolloutConfig(),
+      )
+      with self.assertRaisesRegex(RuntimeError, "sampler failed"):
+        await failing_engine.run_episode()
+      self.assertEqual(observed_phases, ["sampling"])
+      self.assertEqual(failing_engine.inflight_phase, "env")
+
+      # 2. Cancellation inside sampler.sample() restores env.
+      entered_decode = asyncio.Event()
+
+      class _NeverReturningSampler(sampler_lib.Sampler):
+
+        async def sample(self, req):
+          del req
+          entered_decode.set()
+          await asyncio.Future()
+
+      cancel_decode_engine = collector.TrajectoryCollectorEngine(
+          traj_id="traj_cancel_decode",
+          request=datatypes.RolloutRequest(
+              prompt="cancel", prompt_id="p_cancel_decode", max_turns=1
+          ),
+          sampler=_NeverReturningSampler(),
+          env_client=self._make_single_turn_env(),
+          agent=model_agent.ModelAgent("sys"),
+          tokenizer=_MockTokenizer(),
+          chat_parser=_RecordingParser(),
+          config=base_rollout.RolloutConfig(),
+      )
+      t_decode = asyncio.create_task(cancel_decode_engine.run_episode())
+      await asyncio.wait_for(entered_decode.wait(), timeout=5.0)
+      self.assertEqual(cancel_decode_engine.inflight_phase, "sampling")
+      t_decode.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await t_decode
+      self.assertEqual(cancel_decode_engine.inflight_phase, "env")
+
+      # 3. Cancellation while blocked in paused restores env.
+      cancel_pause_engine = collector.TrajectoryCollectorEngine(
+          traj_id="traj_cancel_pause",
+          request=datatypes.RolloutRequest(
+              prompt="pause", prompt_id="p_cancel_pause", max_turns=1
+          ),
+          sampler=_NeverReturningSampler(),
+          env_client=self._make_single_turn_env(),
+          agent=model_agent.ModelAgent("sys"),
+          tokenizer=_MockTokenizer(),
+          chat_parser=_RecordingParser(),
+          config=base_rollout.RolloutConfig(),
+      )
+      cancel_pause_engine.pause()
+      t_pause = asyncio.create_task(cancel_pause_engine.run_episode())
+      await mocks.wait_until(
+          lambda: cancel_pause_engine.inflight_phase == "paused"
+      )
+      self.assertEqual(cancel_pause_engine.inflight_phase, "paused")
+      t_pause.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await t_pause
+      self.assertEqual(cancel_pause_engine.inflight_phase, "env")
+
+    asyncio.run(_run())
+
+  def test_inflight_phase_pause_during_decode_stays_sampling_until_next_turn(
+      self,
+  ):
+    sample_entered: list[asyncio.Event] = []
+    sample_release: list[asyncio.Event] = []
+
+    class _TwoTurnEnv(base_environment.BaseTaskEnv):
+
+      def __init__(self):
+        super().__init__()
+        self.max_steps = 2
+        self._steps = 0
+
+      def _initial_observation(self):
+        return {"observation": "start"}
+
+      def _step_impl(self, action):
+        del action
+        self._steps += 1
+        return base_environment.EnvStepResult(
+            observation={"observation": f"step_{self._steps}"},
+            reward=1.0,
+            done=self._steps >= 2,
+            info={},
+        )
+
+    async def _run():
+      sample_entered.extend([asyncio.Event(), asyncio.Event()])
+      sample_release.extend([asyncio.Event(), asyncio.Event()])
+      engine = collector.TrajectoryCollectorEngine(
+          traj_id="traj_pause_during_decode",
+          request=datatypes.RolloutRequest(
+              prompt="solve",
+              prompt_id="p_pause_decode",
+              max_turns=2,
+              max_response_length=32,
+          ),
+          sampler=self._make_gated_sampler(sample_entered, sample_release),
+          env_client=_TwoTurnEnv(),
+          agent=model_agent.ModelAgent("sys"),
+          tokenizer=_MockTokenizer(),
+          chat_parser=_RecordingParser(),
+          config=base_rollout.RolloutConfig(partial_rollout=True),
+      )
+      task = asyncio.create_task(engine.run_episode())
+      try:
+        # Pause arrives while turn 1 is mid-sample (e.g. partial-rollout
+        # weight sync). Phase stays `sampling` at the collector level;
+        # RolloutManager counts it as `paused` while the sampler is frozen.
+        await asyncio.wait_for(sample_entered[0].wait(), timeout=5.0)
+        self.assertEqual(engine.inflight_phase, "sampling")
+        engine.pause()
+        await asyncio.sleep(0.01)
+        self.assertEqual(engine.inflight_phase, "sampling")
+
+        # Once turn 1 finishes sampling and env.step() completes, turn 2 parks
+        # at the collector's turn-boundary pause gate.
+        sample_release[0].set()
+        await mocks.wait_until(lambda: engine.inflight_phase == "paused")
+        self.assertFalse(sample_entered[1].is_set())
+
+        engine.resume()
+        await asyncio.wait_for(sample_entered[1].wait(), timeout=5.0)
+        self.assertEqual(engine.inflight_phase, "sampling")
+        sample_release[1].set()
+        await asyncio.wait_for(task, timeout=5.0)
+        self.assertEqual(engine.inflight_phase, "env")
+      finally:
+        engine.resume()
+        for ev in sample_release:
+          ev.set()
+        if not task.done():
+          task.cancel()
+          try:
+            await task
+          except BaseException:  # pylint: disable=broad-exception-caught
+            pass
+
+    asyncio.run(_run())
+
+  def test_unpaused_turn_never_transitions_through_paused(self):
+    observed_phases: list[str] = []
+
+    class _RecordingEngine(collector.TrajectoryCollectorEngine):
+
+      def __setattr__(self, name, value):
+        if name == "_inflight_phase":
+          observed_phases.append(value)
+        super().__setattr__(name, value)
+
+    async def _run():
+      sample_entered = [asyncio.Event()]
+      sample_release = [asyncio.Event()]
+      sample_release[0].set()
+      engine = _RecordingEngine(
+          traj_id="traj_no_pause_blip",
+          request=datatypes.RolloutRequest(
+              prompt="solve", prompt_id="p_no_blip", max_turns=1
+          ),
+          sampler=self._make_gated_sampler(sample_entered, sample_release),
+          env_client=self._make_single_turn_env(),
+          agent=model_agent.ModelAgent("sys"),
+          tokenizer=_MockTokenizer(),
+          chat_parser=_RecordingParser(),
+          config=base_rollout.RolloutConfig(),
+      )
+      await engine.run_episode()
+
+    asyncio.run(_run())
+    self.assertEqual(observed_phases, ["env", "sampling", "env"])
 
 
 if __name__ == "__main__":

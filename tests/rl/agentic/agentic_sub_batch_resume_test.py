@@ -147,6 +147,7 @@ def make_learner(
       num_iterations=num_iterations,
   )
   learner._training_config = SimpleNamespace(
+      train_trajectory_micro_batch_size=None,
       get_with_default=lambda key, default: (
           k if key == "gradient_accumulation_steps" else default
       ),
