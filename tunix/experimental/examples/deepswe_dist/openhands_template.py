@@ -14,10 +14,14 @@
 
 """Templates and specifications for OpenHands DeepSWE agents and environments."""
 
+from __future__ import annotations
+
+import ast
+from collections.abc import Callable
 import json
-import logging
 import os
-from typing import Any, Optional
+import re
+from typing import Any, Protocol, runtime_checkable
 
 OPENHANDS_SCAFFOLDS = ("openhands",)
 
@@ -832,146 +836,311 @@ def format_openhands_user_prompt(
   return prompt.replace("{problem_statement}", str(problem_statement))
 
 
-DEFAULT_OPENHANDS_KEEPALIVE_CMD = [
-    "sh",
-    "-c",
-    (
-        "chmod +x /oh/openhands-agent-server 2>/dev/null || true; if [ -d"
-        ' /testbed/.venv/bin ]; then export PATH="/testbed/.venv/bin:${PATH}";'
-        " fi; if [ -d /oh/pkgs ]; then for sp in"
-        " /testbed/.venv/lib/python*/site-packages"
-        " /root/.venv/lib/python*/site-packages"
-        ' /usr/local/lib/python*/site-packages; do if [ -d "$sp" ] && [ ! -d'
-        ' "$sp/chardet" ]; then cp -a /oh/pkgs/. "$sp/"'
-        " 2>/dev/null || true; fi; done; fi; ([ -d /testbed ] && [ ! -e"
-        " /workspace ] && ln -s /testbed /workspace 2>/dev/null || true); (["
-        " -d /workspace ] && [ ! -e /testbed ] && ln -s /workspace /testbed"
-        " 2>/dev/null || true); git config --global --add safe.directory '*'"
-        " 2>/dev/null || true; cd /; if [ -x /oh/openhands-agent-server ];"
-        " then exec /oh/openhands-agent-server --host 0.0.0.0 --port 8000; elif"
-        " [ -x /usr/local/bin/openhands-agent-server ]; then [ -d /testbed ] &&"
-        " cd /testbed; exec tini -- /usr/local/bin/openhands-agent-server --host"
-        " 0.0.0.0 --port 8000; elif [ -x"
-        " /openhands/poetry/openhands-ai-5O4_aCHf-py3.12/bin/agent-server ];"
-        " then [ -d /testbed ] && cd /testbed; exec"
-        " /openhands/poetry/openhands-ai-5O4_aCHf-py3.12/bin/agent-server --host"
-        " 0.0.0.0 --port 8000; fi"
-    ),
-]
-
-
 RUNTIME_CONTAINER_NAME = "agent-runtime"
 EVAL_CONTAINER_NAME = "eval"
+DEFAULT_OPENHANDS_SERVER_IMAGE = (
+    "gcr.io/cloud-tpu-multipod-dev/tunix/openhands-agent-server:0.62-chardet"
+)
 
 
-def get_openhands_pod_template(
-    node_selector: Optional[dict[str, str]] = None,
-) -> Any:
-  """Builds and returns the TemplateSpec for OpenHands agent sandbox."""
-  try:
-    from agent_sandbox_rl import ResourceSpec, TemplateSpec  # pylint: disable=g-import-not-at-top,g-multiple-import  # pyrefly: ignore[missing-import]  # pytype: disable=import-error
-  except ImportError as e:
-    raise ImportError(
-        "use_agent_sandbox=True strictly requires the 'agent_sandbox_rl'"
-        " package. Install via: pip install"
-        " git+https://github.com/kubernetes-sigs/agent-sandbox.git#subdirectory=examples/agent-sandbox-rl"
-    ) from e
+@runtime_checkable
+class TemplateSpecLike(Protocol):
+  """Typed protocol for `agent_sandbox_rl.config.TemplateSpec`."""
 
-  session_key = os.getenv("SANDBOX_SESSION_KEY", "")
-  if os.getenv("AGENT_SERVER_COMMAND"):
-    try:
-      keepalive_cmd = json.loads(os.environ["AGENT_SERVER_COMMAND"])
-    except Exception:  # pylint: disable=broad-exception-caught
-      keepalive_cmd = os.environ["AGENT_SERVER_COMMAND"].split()
-  else:
-    keepalive_cmd = list(DEFAULT_OPENHANDS_KEEPALIVE_CMD)
+  image_pull_policy: str
+  keepalive_command: list[str]
+  resources: object
+  node_selector: dict[str, str] | None
+  extra_pod_spec: dict[str, object]
+  network_policy_management: str | None
+  automount_service_account_token: bool
+  share_process_namespace: bool
 
-  server_image = (
-      os.getenv("OPENHANDS_SERVER_IMAGE")
-      or os.getenv("SANDBOX_RUNTIME_CONTAINER_IMAGE")
-      or os.getenv("AGENT_SERVER_IMAGE")
-      or "gcr.io/cloud-tpu-multipod-dev/tunix/openhands-agent-server:0.62-chardet"
-  )
 
-  extra_pod_spec = {
-      "automountServiceAccountToken": False,
-      "shareProcessNamespace": False,
-      "initContainers": [{
-          "name": "oh-server",
-          "image": server_image,
-          "command": [
-              "sh",
-              "-c",
-              (
-                  "cp -a /opt/oh/. /oh/ 2>/dev/null || cp -a"
-                  " /usr/local/bin/openhands-agent-server /oh/ 2>/dev/null ||"
-                  " cp -a /openhands/poetry/*/bin/agent-server /oh/openhands-agent-server 2>/dev/null || true"
-              ),
-          ],
-          "volumeMounts": [{"name": "oh", "mountPath": "/oh"}],
-      }],
-      "volumes": [{"name": "oh", "emptyDir": {}}],
-      "containers": [{
-          "ports": [{"containerPort": 8000}],
-          "volumeMounts": [{"name": "oh", "mountPath": "/oh"}],
-          "readinessProbe": {
-              "httpGet": {"path": "/health", "port": 8000},
-              "periodSeconds": 2,
-              "failureThreshold": 150,
-          },
-          "resources": {
-              "limits": {
-                  "cpu": os.getenv("SANDBOX_CPU_LIMIT", "2"),
-                  "memory": os.getenv("SANDBOX_MEM_LIMIT", "4Gi"),
-              }
-          },
-          "env": (
-              [{"name": "OH_SESSION_API_KEYS_0", "value": session_key}]
-              if session_key
-              else []
-          ),
-      }],
-  }
+def get_image_pull_policy() -> str:
+  """Returns the container `imagePullPolicy` for sandbox pods."""
+  return os.getenv("SANDBOX_IMAGE_PULL_POLICY") or "IfNotPresent"
 
+
+def _resolve_tolerations(
+    node_selector: dict[str, str] | None,
+) -> list[dict[str, object]] | None:
+  """Resolves sandbox pod tolerations from env or `sandbox-np` nodepool."""
   tolerations_raw = os.getenv("SANDBOX_TOLERATIONS")
   if tolerations_raw:
     try:
-      extra_pod_spec["tolerations"] = json.loads(tolerations_raw)
-    except Exception:  # pylint: disable=broad-exception-caught
+      parsed = json.loads(tolerations_raw)
+    except json.JSONDecodeError:
       try:
-        import ast  # pylint: disable=g-import-not-at-top
-        extra_pod_spec["tolerations"] = ast.literal_eval(tolerations_raw)
-      except Exception as e:  # pylint: disable=broad-exception-caught
-        logging.warning("Failed to parse SANDBOX_TOLERATIONS: %s", e)
+        parsed = ast.literal_eval(tolerations_raw)
+      except (ValueError, SyntaxError) as e:
+        raise ValueError(
+            f"Failed to parse SANDBOX_TOLERATIONS: {tolerations_raw!r}"
+        ) from e
+    if not isinstance(parsed, list) or not all(
+        isinstance(item, dict) for item in parsed
+    ):
+      raise ValueError(
+          "SANDBOX_TOLERATIONS must parse to a list of dicts, got"
+          f" {type(parsed).__name__}"
+      )
+    return parsed
 
   if (
-      "tolerations" not in extra_pod_spec
-      and node_selector
-      and node_selector.get("cloud.google.com/gke-nodepool") == "sandbox-np"
+      node_selector
+      and "cloud.google.com/gke-nodepool" in node_selector
+      and node_selector["cloud.google.com/gke-nodepool"] == "sandbox-np"
   ):
-    extra_pod_spec["tolerations"] = [{
+    return [{
         "key": "workload",
         "operator": "Equal",
         "value": "sandbox",
         "effect": "NoSchedule",
     }]
+  return None
+
+
+_AGENT_SANDBOX_COMMIT = "1b7d5336539b9acd44ec431a61f4e83700a0a392"
+_AGENT_SANDBOX_INSTALL_HINT = (
+    "use_agent_sandbox=True strictly requires the 'agent_sandbox_rl'"
+    f" package (>= {_AGENT_SANDBOX_COMMIT[:12]}). Install via: pip install"
+    " git+https://github.com/kubernetes-sigs/agent-sandbox.git"
+    f"@{_AGENT_SANDBOX_COMMIT}#subdirectory=examples/agent-sandbox-rl"
+)
+
+_CPU_QUANTITY_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)(n|u|m)?$")
+_CPU_UNIT_TO_MILLICORES: dict[str, float] = {
+    "n": 1e-6,
+    "u": 1e-3,
+    "m": 1.0,
+    "": 1000.0,
+}
+_MEM_QUANTITY_RE = re.compile(
+    r"^([0-9]+(?:\.[0-9]+)?)(Ki|Mi|Gi|Ti|Pi|Ei|K|k|M|G|T|P|E)?$"
+)
+_MEM_UNIT_TO_BYTES: dict[str, float] = {
+    "": 1.0,
+    "k": 1e3,
+    "K": 1e3,
+    "M": 1e6,
+    "G": 1e9,
+    "T": 1e12,
+    "P": 1e15,
+    "E": 1e18,
+    "Ki": float(1024),
+    "Mi": float(1024**2),
+    "Gi": float(1024**3),
+    "Ti": float(1024**4),
+    "Pi": float(1024**5),
+    "Ei": float(1024**6),
+}
+
+
+def _parse_cpu_millicores(quantity: str) -> float:
+  """Parses a Kubernetes CPU quantity string into millicores."""
+  match = _CPU_QUANTITY_RE.match(quantity.strip())
+  if not match:
+    raise ValueError(f"Invalid Kubernetes CPU quantity: {quantity!r}")
+  return float(match.group(1)) * _CPU_UNIT_TO_MILLICORES[match.group(2) or ""]
+
+
+def _parse_memory_bytes(quantity: str) -> float:
+  """Parses a Kubernetes memory quantity string into bytes."""
+  match = _MEM_QUANTITY_RE.match(quantity.strip())
+  if not match:
+    raise ValueError(f"Invalid Kubernetes memory quantity: {quantity!r}")
+  return float(match.group(1)) * _MEM_UNIT_TO_BYTES[match.group(2) or ""]
+
+
+def _clamp_limit(
+    request: str, limit: str, parser: Callable[[str], float]
+) -> str:
+  """Ensures a Kubernetes resource limit is at least its configured request."""
+  return request if parser(request) > parser(limit) else limit
+
+
+def _resolve_resource_bounds() -> tuple[str, str, str, str, str, str]:
+  """Resolves runtime and eval container CPU/memory requests and clamped limits."""
+  cpu_req = os.getenv("SANDBOX_CPU") or "500m"
+  mem_req = os.getenv("SANDBOX_MEM") or "1Gi"
+  raw_cpu_limit = os.getenv("SANDBOX_CPU_LIMIT") or "2"
+  raw_mem_limit = os.getenv("SANDBOX_MEM_LIMIT") or "4Gi"
+  cpu_limit = _clamp_limit(cpu_req, raw_cpu_limit, _parse_cpu_millicores)
+  mem_limit = _clamp_limit(mem_req, raw_mem_limit, _parse_memory_bytes)
+  eval_cpu_req = os.getenv("SANDBOX_EVAL_CPU") or "50m"
+  eval_mem_req = os.getenv("SANDBOX_EVAL_MEM") or "128Mi"
+  return cpu_req, mem_req, cpu_limit, mem_limit, eval_cpu_req, eval_mem_req
+
+
+def _build_eval_sidecar(
+    *,
+    task_image_placeholder: str,
+    pull_policy: str,
+    eval_cpu_req: str,
+    eval_mem_req: str,
+    cpu_limit: str,
+    mem_limit: str,
+) -> dict[str, object]:
+  """Builds the fresh `{task_image}` `eval` sidecar container spec."""
+  eval_cpu_limit = _clamp_limit(eval_cpu_req, cpu_limit, _parse_cpu_millicores)
+  eval_mem_limit = _clamp_limit(eval_mem_req, mem_limit, _parse_memory_bytes)
+  return {
+      "name": EVAL_CONTAINER_NAME,
+      "image": task_image_placeholder,
+      "imagePullPolicy": pull_policy,
+      "command": ["sleep", "infinity"],
+      "stdin": True,
+      "tty": True,
+      "resources": {
+          "requests": {
+              "cpu": eval_cpu_req,
+              "memory": eval_mem_req,
+          },
+          "limits": {
+              "cpu": eval_cpu_limit,
+              "memory": eval_mem_limit,
+          },
+      },
+  }
+
+
+def _parse_session_key_secret() -> tuple[str, str] | None:
+  """Parses `SANDBOX_SESSION_KEY_SECRET` (`secret_name:key`) if set."""
+  raw = os.getenv("SANDBOX_SESSION_KEY_SECRET")
+  if not raw:
+    return None
+  secret_name, sep, secret_key = raw.partition(":")
+  if not sep or not secret_name.strip() or not secret_key.strip():
+    raise ValueError(
+        "SANDBOX_SESSION_KEY_SECRET must be formatted as 'secret_name:key',"
+        f" got {raw!r}"
+    )
+  return secret_name.strip(), secret_key.strip()
+
+
+def get_openhands_pod_template(
+    node_selector: dict[str, str] | None = None,
+) -> TemplateSpecLike:
+  """Builds the `TemplateSpec` for OpenHands sandboxes via `agent_server_template`."""
+  try:
+    from agent_sandbox_rl import ResourceSpec  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+    from agent_sandbox_rl.adapters.openhands import agent_server_template  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+    from agent_sandbox_rl.constants import TASK_IMAGE_PLACEHOLDER as sdk_task_image_placeholder  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+  except ImportError as e:
+    raise ImportError(_AGENT_SANDBOX_INSTALL_HINT) from e
+
+  pull_policy = get_image_pull_policy()
+  cpu_req, mem_req, cpu_limit, mem_limit, eval_cpu_req, eval_mem_req = (
+      _resolve_resource_bounds()
+  )
+  eval_sidecar = _build_eval_sidecar(
+      task_image_placeholder=sdk_task_image_placeholder,
+      pull_policy=pull_policy,
+      eval_cpu_req=eval_cpu_req,
+      eval_mem_req=eval_mem_req,
+      cpu_limit=cpu_limit,
+      mem_limit=mem_limit,
+  )
+  session_key = os.getenv("SANDBOX_SESSION_KEY") or None
+  session_key_secret = _parse_session_key_secret()
+  server_image = (
+      os.getenv("OPENHANDS_SERVER_IMAGE")
+      or os.getenv("SANDBOX_RUNTIME_CONTAINER_IMAGE")
+      or os.getenv("AGENT_SERVER_IMAGE")
+      or DEFAULT_OPENHANDS_SERVER_IMAGE
+  )
+  template = agent_server_template(
+      server_image=server_image,
+      session_key=session_key,
+      session_key_secret=session_key_secret,
+      allow_unauthenticated=(
+          session_key is None and session_key_secret is None
+      ),
+      server_port=8000,
+      workspace_dir=os.getenv("OPENHANDS_WORKING_DIR") or "/testbed",
+      resources=ResourceSpec(
+          cpu=cpu_req,
+          memory=mem_req,
+          cpu_limit=cpu_limit,
+          memory_limit=mem_limit,
+      ),
+      limits={"cpu": cpu_limit, "memory": mem_limit},
+      node_selector=node_selector,
+      tolerations=_resolve_tolerations(node_selector),
+      image_pull_policy=pull_policy,
+      extra_pod_spec={"containers": [eval_sidecar]},
+  )
+  template.network_policy_management = "Unmanaged"
+  template.automount_service_account_token = False
+  template.share_process_namespace = False
+  raw_cmd = os.getenv("AGENT_SERVER_COMMAND")
+  if raw_cmd:
+    try:
+      parsed_cmd = json.loads(raw_cmd)
+    except json.JSONDecodeError:
+      template.keepalive_command = raw_cmd.split()
+    else:
+      if not isinstance(parsed_cmd, list) or not all(
+          isinstance(item, str) for item in parsed_cmd
+      ):
+        raise ValueError(
+            "AGENT_SERVER_COMMAND JSON must parse to a list of strings, got"
+            f" {type(parsed_cmd).__name__}"
+        )
+      template.keepalive_command = parsed_cmd
+  return template
+
+
+def get_r2egym_pod_template(
+    node_selector: dict[str, str] | None = None,
+) -> TemplateSpecLike:
+  """Builds and returns the `TemplateSpec` for R2E-Gym / SWE-agent sandboxes."""
+  try:
+    from agent_sandbox_rl import ResourceSpec  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+    from agent_sandbox_rl import TemplateSpec  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+    from agent_sandbox_rl.constants import TASK_IMAGE_PLACEHOLDER as sdk_task_image_placeholder  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+  except ImportError as e:
+    raise ImportError(_AGENT_SANDBOX_INSTALL_HINT) from e
+
+  pull_policy = get_image_pull_policy()
+  cpu_req, mem_req, cpu_limit, mem_limit, eval_cpu_req, eval_mem_req = (
+      _resolve_resource_bounds()
+  )
+  eval_sidecar = _build_eval_sidecar(
+      task_image_placeholder=sdk_task_image_placeholder,
+      pull_policy=pull_policy,
+      eval_cpu_req=eval_cpu_req,
+      eval_mem_req=eval_mem_req,
+      cpu_limit=cpu_limit,
+      mem_limit=mem_limit,
+  )
+  extra_pod_spec: dict[str, object] = {"containers": [eval_sidecar]}
+  tolerations = _resolve_tolerations(node_selector)
+  if tolerations is not None:
+    extra_pod_spec["tolerations"] = tolerations
 
   return TemplateSpec(
-      keepalive_command=keepalive_cmd,
+      image_pull_policy=pull_policy,
+      keepalive_command=["sleep", "infinity"],
       resources=ResourceSpec(
-          cpu=os.getenv("SANDBOX_CPU", "500m"),
-          memory=os.getenv("SANDBOX_MEM", "1Gi"),
+          cpu=cpu_req,
+          memory=mem_req,
+          cpu_limit=cpu_limit,
+          memory_limit=mem_limit,
       ),
       extra_pod_spec=extra_pod_spec,
       node_selector=node_selector,
+      network_policy_management="Unmanaged",
+      automount_service_account_token=False,
+      share_process_namespace=False,
   )
 
 
 def get_template(
     scaffold: str,
-    node_selector: Optional[dict[str, str]] = None,
-) -> Any:
-  """Returns the fleet TemplateSpec for the given scaffold, or None."""
+    node_selector: dict[str, str] | None = None,
+) -> TemplateSpecLike:
+  """Returns the fleet `TemplateSpec` for the given scaffold."""
   if scaffold in OPENHANDS_SCAFFOLDS:
     return get_openhands_pod_template(node_selector=node_selector)
-  return None
+  return get_r2egym_pod_template(node_selector=node_selector)

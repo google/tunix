@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for tunix.experimental.examples.deepswe_dist.sandbox_utils."""
+"""Unit tests for DeepSWE Agent Sandbox templates, runtime routing, and fleet."""
 
 from __future__ import annotations
 
@@ -20,11 +20,19 @@ from collections.abc import Callable
 import dataclasses
 import hashlib
 import threading
+import types
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import numpy as np
+from tunix.experimental.examples.deepswe_dist import openhands_template
 from tunix.experimental.examples.deepswe_dist import sandbox_utils
+
+try:
+  from tunix.experimental.examples.deepswe_dist import deepswe  # pylint: disable=g-import-not-at-top
+except ImportError:
+  deepswe = None
 
 
 @dataclasses.dataclass
@@ -51,19 +59,48 @@ class FakeFleetPlan:
 
 
 @dataclasses.dataclass
+class FakeResourceSpec:
+  cpu: str = "250m"
+  memory: str = "512Mi"
+  cpu_limit: str | None = None
+  memory_limit: str | None = None
+
+
+@dataclasses.dataclass
+class FakeTemplateSpec:
+  resources: FakeResourceSpec = dataclasses.field(
+      default_factory=FakeResourceSpec
+  )
+  keepalive_command: list[str] = dataclasses.field(
+      default_factory=lambda: ["sleep", "infinity"]
+  )
+  runtime_class: str | None = None
+  node_selector: dict[str, str] | None = None
+  image_pull_secret: str | None = None
+  image_pull_policy: str = "IfNotPresent"
+  colocate_replicas: bool = False
+  extra_pod_spec: dict[str, object] = dataclasses.field(default_factory=dict)
+  network_policy_management: str | None = None
+  automount_service_account_token: bool = False
+  share_process_namespace: bool = False
+
+
+@dataclasses.dataclass
 class FakeFleetConfig:
   clusters: list[object] = dataclasses.field(default_factory=list)
   max_concurrent: int = 1
   window_size: int | None = None
   max_warmpool_size: int = 8
   warm_per_task: bool = False
+  run_isolation: str = "none"
   install_teardown_hooks: bool = True
   run_id: str | None = None
   template_name_prefix: str = "r2e-img-"
   labels: dict[str, str] = dataclasses.field(
       default_factory=lambda: {"app": "agent-sandbox-rl"}
   )
-  pod_template: dict[str, object] | None = None
+  template: FakeTemplateSpec | None = None
+  ready_timeout: int | None = None
 
 
 @dataclasses.dataclass
@@ -71,19 +108,85 @@ class FakeClusterConfig:
   name: str = "default"
   namespace: str = "default"
   node_selector: dict[str, str] | None = None
-  tolerations: list[dict[str, object]] | None = None
   in_cluster: bool = False
 
 
+@dataclasses.dataclass
+class FakeSandboxHandle:
+  task: FakeTask
+  pod_name: str = "sandbox-pod-0"
+  runtime_container: str = "agent-runtime"
+  target_container: str | None = None
+  _defer_setup_env: bool = False
+
+
+class _FakeFleetRuntime:
+  """Typed fake runtime recording container routing per command."""
+
+  def __init__(self, container: str = "agent-runtime"):
+    self._container: str | None = container
+    self._defer_setup_env = False
+    self._handle: FakeSandboxHandle | None = None
+    self.repo_path = "/testbed"
+    self.executed_commands: list[tuple[str | None, str]] = []
+    self.setup_env_containers: list[str | None] = []
+
+  def run(self, cmd: str, timeout: float = 30.0) -> tuple[str, str]:
+    del timeout
+    self.executed_commands.append((self._container, cmd))
+    if "git diff --no-color --cached" in cmd:
+      return (
+          "diff --git a/app.py b/app.py\n"
+          "--- a/app.py\n"
+          "+++ b/app.py\n"
+          "@@ -1 +1 @@\n"
+          "-old\n"
+          "+new\n"
+      ), "0"
+    if "rev-parse HEAD" in cmd:
+      return "deadbeef1234567\n", "0"
+    return "", "0"
+
+  def setup_env(self) -> None:
+    self.setup_env_containers.append(self._container)
+
+
+class FakeRepoEnv:
+  """Typed fake RepoEnv wrapping `_FakeFleetRuntime`."""
+
+  def __init__(self, runtime: _FakeFleetRuntime):
+    self.runtime = runtime
+    self.entry: dict[str, object] = {}
+
+  def get_task_instruction(self) -> str:
+    return "Fix bug in app.py"
+
+  def reset(self) -> str:
+    return "Environment reset"
+
+  def close(self) -> None:
+    self.closed = True
+
+  def compute_reward(self) -> float:
+    return 1.0
+
+
 class FakeSandboxFleet:
-  """Typed fake matching `agent_sandbox_rl.fleet.SandboxFleet` at 9afee7039342."""
+  """Typed fake matching `agent_sandbox_rl.fleet.SandboxFleet` at 1b7d5336539b."""
 
   def __init__(self, config: FakeFleetConfig | None = None):
     self._lock = threading.Lock()
     self.config = config or FakeFleetConfig()
     self.run_id = self.config.run_id or "default-run"
+    if self.config.run_isolation == "names" and (
+        f"{self.run_id}-" not in self.config.template_name_prefix
+    ):
+      self.config.template_name_prefix = (
+          f"{self.config.template_name_prefix}{self.run_id}-"
+      )
     self.plan_: FakeFleetPlan | None = None
     self.tasks: list[object] = []
+    self.add_tasks_calls: list[list[object]] = []
     self.warm_calls: list[tuple[str, int | None, bool]] = []
     self.warm_images_calls: list[tuple[list[str], int | None, bool]] = []
     self.set_replicas_calls: list[tuple[str, int]] = []
@@ -91,6 +194,8 @@ class FakeSandboxFleet:
     self.active_pools: dict[str, int] = {}
     self.preflight_called = False
     self.teardown_hooks_installed = False
+    self.acquired_handles: list[FakeSandboxHandle] = []
+    self.released_handles: list[FakeSandboxHandle] = []
 
   def load_tasks(
       self,
@@ -102,6 +207,20 @@ class FakeSandboxFleet:
     with self._lock:
       self.tasks = list(source)
       return self.tasks
+
+  def add_tasks(
+      self,
+      source: list[object],
+      *,
+      image_rewrite: Callable[[str], str] | None = None,
+  ) -> list[object]:
+    del image_rewrite
+    new_items = list(source)
+    self.add_tasks_calls.append(new_items)
+    self.tasks.extend(new_items)
+    if self.plan_ is not None:
+      self.plan()
+    return new_items
 
   def preflight(self) -> dict[str, object]:
     self.preflight_called = True
@@ -120,6 +239,14 @@ class FakeSandboxFleet:
       ]
       self.plan_ = FakeFleetPlan(entries)
       return self.plan_
+
+  def acquire(self, task: FakeTask) -> FakeSandboxHandle:
+    handle = FakeSandboxHandle(task=task)
+    self.acquired_handles.append(handle)
+    return handle
+
+  def release(self, handle: FakeSandboxHandle) -> None:
+    self.released_handles.append(handle)
 
   def warm_images(
       self,
@@ -174,27 +301,149 @@ class FakeSandboxFleet:
     self.teardown_hooks_installed = True
 
 
+def _fake_agent_server_template(**kwargs: object) -> FakeTemplateSpec:
+  """Lightweight stub recording kwargs passed to `agent_server_template`."""
+  FakeOpenHandsAdapterModule.last_kwargs = dict(kwargs)
+  extra = dict(kwargs.get("extra_pod_spec") or {})
+  if kwargs.get("tolerations") is not None:
+    extra["tolerations"] = list(kwargs["tolerations"])
+  return FakeTemplateSpec(
+      resources=kwargs.get("resources") or FakeResourceSpec(),
+      image_pull_policy=str(kwargs.get("image_pull_policy", "IfNotPresent")),
+      node_selector=kwargs.get("node_selector"),
+      extra_pod_spec=extra,
+      automount_service_account_token=True,
+      share_process_namespace=True,
+  )
+
+
+class FakeOpenHandsAdapterModule:
+  last_kwargs: dict[str, object] = {}
+  agent_server_template = staticmethod(_fake_agent_server_template)
+
+
+class FakeAdaptersPackage:
+  openhands = FakeOpenHandsAdapterModule
+
+
+class FakeConstantsModule:
+  TASK_IMAGE_PLACEHOLDER = "{task_image}"
+
+
+def _fake_to_tasks(
+    source: list[object],
+    *,
+    image_field: object = None,
+    id_field: tuple[str, ...] | str | None = None,
+) -> list[FakeTask]:
+  del image_field
+  id_keys = (
+      (id_field,)
+      if isinstance(id_field, str)
+      else tuple(id_field or ("id", "instance_id", "task_id"))
+  )
+  out: list[FakeTask] = []
+  for item in source:
+    if isinstance(item, FakeTask):
+      out.append(item)
+    elif isinstance(item, dict):
+      raw_img = sandbox_utils.extract_task_image(item)
+      if raw_img is None:
+        raise KeyError("no image field")
+      img = sandbox_utils._coerce_str(raw_img)
+      task_id = None
+      for k in id_keys:
+        if item.get(k):
+          task_id = sandbox_utils._coerce_str(item[k])
+          break
+      if task_id is None:
+        raise KeyError("no id field")
+      out.append(FakeTask(id=task_id, image=img, metadata=dict(item)))
+  return out
+
+
+class FakeLookaheadWarmer:
+  """Lightweight recording stub for `agent_sandbox_rl.LookaheadWarmer`."""
+
+  last_instance: FakeLookaheadWarmer | None = None
+
+  def __init__(
+      self,
+      fleet: FakeSandboxFleet,
+      *,
+      cap: int | None = None,
+      keep_finished: int = 0,
+      register_images: bool = True,
+  ):
+    self.fleet = fleet
+    self.cap = cap
+    self.keep_finished = keep_finished
+    self.register_images = register_images
+    self.events: list[tuple[str, object]] = []
+    self._batches: dict[object, dict[str, int]] = {}
+    FakeLookaheadWarmer.last_instance = self
+
+  def add(self, batch_id: object, counts: dict[str, int]):
+    self.events.append(("add", (batch_id, dict(counts))))
+    self._batches[batch_id] = dict(counts)
+    return types.SimpleNamespace(removed=[])
+
+  def finish(self, batch_id: object):
+    self.events.append(("finish", batch_id))
+    counts = self._batches.pop(batch_id, {})
+    return types.SimpleNamespace(removed=list(counts.keys()))
+
+  def close(self):
+    self.events.append(("close", None))
+    removed: list[str] = []
+    for counts in self._batches.values():
+      removed.extend(counts)
+    self._batches.clear()
+    return types.SimpleNamespace(removed=removed)
+
+
 class FakeAgentSandboxRLModule:
   Task = FakeTask  # pylint: disable=invalid-name
+  ResourceSpec = FakeResourceSpec  # pylint: disable=invalid-name
+  TemplateSpec = FakeTemplateSpec  # pylint: disable=invalid-name
   FleetConfig = FakeFleetConfig  # pylint: disable=invalid-name
   ClusterConfig = FakeClusterConfig  # pylint: disable=invalid-name
   SandboxFleet = FakeSandboxFleet  # pylint: disable=invalid-name
+  LookaheadWarmer = FakeLookaheadWarmer  # pylint: disable=invalid-name
+  make_rewriter = staticmethod(
+      lambda *, registry, project, repo: (
+          lambda img: f"{registry}/{project}/{repo}/{img}"
+      )
+  )
+  to_tasks = staticmethod(_fake_to_tasks)
+  reap = staticmethod(lambda **kw: {})
+  constants = FakeConstantsModule
+  adapters = FakeAdaptersPackage
 
 
-class SandboxUtilsTest(absltest.TestCase):
+class SandboxUtilsTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
     self._modules_patch = mock.patch.dict(
-        "sys.modules", {"agent_sandbox_rl": FakeAgentSandboxRLModule}
+        "sys.modules",
+        {
+            "agent_sandbox_rl": FakeAgentSandboxRLModule,
+            "agent_sandbox_rl.constants": FakeConstantsModule,
+            "agent_sandbox_rl.adapters": FakeAdaptersPackage,
+            "agent_sandbox_rl.adapters.openhands": FakeOpenHandsAdapterModule,
+        },
     )
     self._modules_patch.start()
     self.addCleanup(self._modules_patch.stop)
     sandbox_utils._GLOBAL_FLEET = None
+    sandbox_utils._GLOBAL_FLEET_KEY = None
+    sandbox_utils._GLOBAL_FLEET_NS = None
+    sandbox_utils._GLOBAL_FLEET_IN_CLUSTER = False
     sandbox_utils._GLOBAL_IMAGE_REWRITE_FN = None
 
-  def test_prewarm_iterator_registers_plan_and_warms_pools(self):
-    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=4))
+  def test_prewarm_iterator_registers_plan_and_delegates_to_warmer(self):
+    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=8))
     dataset = [
         {"prompt": "p0", "docker_image": "img_A"},
         {"prompt": "p1", "docker_image": "img_A"},
@@ -207,42 +456,41 @@ class SandboxUtilsTest(absltest.TestCase):
         fleet=fleet,
         num_generations=4,
         batch_size=2,
+        max_warmpool_replicas=8,
+        retained_previous_batches=2,
     )
-
+    warmer = FakeLookaheadWarmer.last_instance
+    self.assertIsNotNone(warmer)
+    assert warmer is not None
+    self.assertEqual(
+        (warmer.fleet, warmer.cap, warmer.keep_finished), (fleet, 8, 2)
+    )
+    self.assertFalse(warmer.register_images)
     self.assertIsNotNone(fleet.plan_)
     self.assertIsNotNone(fleet.plan_.for_image("img_A"))
     self.assertIsNotNone(fleet.plan_.for_image("img_B"))
-    self.assertCountEqual(
-        fleet.warm_calls,
-        [("img_A", 8, False), ("img_B", 8, False)],
+    self.assertEqual(
+        warmer.events,
+        [("add", (0, {"img_A": 8})), ("add", (1, {"img_B": 8}))],
     )
-    self.assertEqual(fleet.active_pools, {"img_A": 8, "img_B": 8})
 
-    # Consume batch 0 (p0, p1)
     self.assertEqual(next(iterator)["prompt"], "p0")
     self.assertEqual(next(iterator)["prompt"], "p1")
-
-    # Step 2 transitions batch 0 -> previous, batch 1 -> current,
-    # and batch 2 (img_C: 4) -> next.
     self.assertEqual(next(iterator)["prompt"], "p2")
     self.assertIsNotNone(fleet.plan_.for_image("img_C"))
-    self.assertEqual(fleet.warm_calls[-1], ("img_C", 4, False))
-    self.assertLen(fleet.warm_calls, 3)
-    self.assertEqual(
-        fleet.active_pools, {"img_A": 8, "img_B": 8, "img_C": 4}
-    )
+    self.assertIn(("add", (2, {"img_C": 4})), warmer.events)
+    self.assertIn(("finish", 0), warmer.events)
     self.assertEqual(next(iterator)["prompt"], "p3")
-
-    # Step 4 retires img_A (since max_staleness=0 retains 1 previous batch)
     self.assertEqual(next(iterator)["prompt"], "p4")
-    self.assertIn("img_A", fleet.unwarm_calls)
-    self.assertEqual(fleet.active_pools, {"img_B": 8, "img_C": 4})
+    self.assertIn(("finish", 1), warmer.events)
 
     with self.assertRaises(StopIteration):
       next(iterator)
 
     iterator.close()
-    self.assertEqual(fleet.active_pools, {})
+    self.assertEqual(warmer.events[-1], ("close", None))
+    self.assertIn("img_A", iterator.unwarm_calls)
+    self.assertIn("img_C", iterator.unwarm_calls)
 
   def test_initial_lookahead_and_retained_previous_batches(self):
     fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=4))
@@ -261,8 +509,14 @@ class SandboxUtilsTest(absltest.TestCase):
         batch_size=1,
         retained_previous_batches=2,
     )
+    warmer = FakeLookaheadWarmer.last_instance
+    assert warmer is not None
     self.assertEqual(default_iter.initial_lookahead_batches, 1)
-    self.assertEqual(fleet.active_pools, {"img_A": 4, "img_B": 4})
+    self.assertEqual(warmer.keep_finished, 2)
+    self.assertEqual(
+        warmer.events,
+        [("add", (0, {"img_A": 4})), ("add", (1, {"img_B": 4}))],
+    )
     default_iter.close()
 
     fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=4))
@@ -274,50 +528,22 @@ class SandboxUtilsTest(absltest.TestCase):
         initial_lookahead_steps=2,
         retained_previous_batches=2,
     )
-    # Explicit initial_lookahead_steps=2 warms batches 0..2 upfront.
+    warmer = FakeLookaheadWarmer.last_instance
+    assert warmer is not None
+    # Explicit initial_lookahead_steps=2 registers batches 0..2 upfront.
     self.assertEqual(
-        fleet.active_pools, {"img_A": 4, "img_B": 4, "img_C": 4}
+        warmer.events,
+        [
+            ("add", (0, {"img_A": 4})),
+            ("add", (1, {"img_B": 4})),
+            ("add", (2, {"img_C": 4})),
+        ],
     )
-    self.assertEmpty([call for call in fleet.warm_calls if call[2]])
     self.assertEqual(next(iterator)["prompt"], "p0")
     self.assertEqual(next(iterator)["prompt"], "p1")
-    self.assertNotIn("img_A", fleet.unwarm_calls)
     self.assertEqual(next(iterator)["prompt"], "p2")
-    self.assertEqual(fleet.active_pools.get("img_D"), 4)
-    self.assertNotIn("img_A", fleet.unwarm_calls)
+    self.assertIn(("add", (3, {"img_D": 4})), warmer.events)
     self.assertEqual(next(iterator)["prompt"], "p3")
-    self.assertIn("img_A", fleet.unwarm_calls)
-    self.assertNotIn("img_B", fleet.unwarm_calls)
-    iterator.close()
-
-  def test_scales_pool_replicas_when_shared_image_count_changes(self):
-    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=16))
-    dataset = [
-        {"prompt": "p0", "docker_image": "img_A"},
-        {"prompt": "p1", "docker_image": "img_B"},
-        {"prompt": "p2", "docker_image": "img_A"},
-        {"prompt": "p3", "docker_image": "img_C"},
-    ]
-    iterator = sandbox_utils.PrewarmDatasetIterator(
-        dataset,
-        fleet=fleet,
-        num_generations=4,
-        batch_size=1,
-        retained_previous_batches=1,
-    )
-    self.assertEqual(fleet.active_pools, {"img_A": 4, "img_B": 4})
-
-    # Batch 0 consumed; Batch 1 becomes current and Batch 2 (img_A) enters
-    # lookahead while Batch 0 (img_A) is retained in previous -> scales 4 -> 8.
-    self.assertEqual(next(iterator)["prompt"], "p0")
-    self.assertEqual(next(iterator)["prompt"], "p1")
-    self.assertEqual(fleet.set_replicas_calls, [("img_A", 8)])
-    self.assertEqual(fleet.active_pools["img_A"], 8)
-
-    # Batch 0 retires from previous while Batch 2 (img_A) is current -> 8 -> 4.
-    self.assertEqual(next(iterator)["prompt"], "p2")
-    self.assertEqual(fleet.set_replicas_calls, [("img_A", 8), ("img_A", 4)])
-    self.assertEqual(fleet.active_pools["img_A"], 4)
     iterator.close()
 
   def test_lookahead_steps_clamping_and_validation_guards(self):
@@ -352,211 +578,131 @@ class SandboxUtilsTest(absltest.TestCase):
         initial_lookahead_steps=1,
         retained_previous_batches=1,
     )
+    warmer = FakeLookaheadWarmer.last_instance
+    assert warmer is not None
     self.assertEqual(iterator.lookahead_batches, 3)
     self.assertEqual(iterator.initial_lookahead_batches, 3)
     self.assertEqual(
-        set(fleet.active_pools), {"img_0", "img_1", "img_2", "img_3"}
+        warmer.events,
+        [
+            ("add", (0, {"img_0": 2})),
+            ("add", (1, {"img_1": 2})),
+            ("add", (2, {"img_2": 2})),
+            ("add", (3, {"img_3": 2})),
+        ],
     )
-    # Advancing refills back up to lookahead_steps=3 (img_4 warmed).
+    # Advancing refills back up to lookahead_steps=3 (img_4 registered).
     self.assertEqual(next(iterator)["prompt"], "p0")
     self.assertEqual(next(iterator)["prompt"], "p1")
-    self.assertIn("img_4", fleet.active_pools)
+    self.assertIn(("add", (4, {"img_4": 2})), warmer.events)
     iterator.close()
 
   def test_init_warm_failure_cleans_up_already_warmed_pools(self):
-    class InitFailingFleet(FakeSandboxFleet):
+    class _InitFailingWarmer(FakeLookaheadWarmer):
 
-      def warm_image(
-          self,
-          image: str,
-          *,
-          replicas_override: int | None = None,
-          wait: bool = True,
-      ) -> None:
-        if image == "img_bad":
+      def add(self, batch_id: object, counts: dict[str, int]):
+        if "img_bad" in counts:
           raise RuntimeError("init warm failed for img_bad")
-        super().warm_image(
-            image, replicas_override=replicas_override, wait=wait
-        )
+        return super().add(batch_id, counts)
 
-    fleet = InitFailingFleet(FakeFleetConfig(max_warmpool_size=4))
+    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=4))
     dataset = [
         {"prompt": "p0", "docker_image": "img_ok"},
         {"prompt": "p1", "docker_image": "img_bad"},
     ]
-    with self.assertRaisesRegex(RuntimeError, "init warm failed for img_bad"):
-      sandbox_utils.PrewarmDatasetIterator(
-          dataset, fleet=fleet, num_generations=2, batch_size=1
+    with mock.patch.object(
+        FakeAgentSandboxRLModule, "LookaheadWarmer", _InitFailingWarmer
+    ):
+      with self.assertRaisesRegex(RuntimeError, "init warm failed for img_bad"):
+        sandbox_utils.PrewarmDatasetIterator(
+            dataset, fleet=fleet, num_generations=2, batch_size=1
+        )
+    warmer = FakeLookaheadWarmer.last_instance
+    assert warmer is not None
+    self.assertEqual(warmer.events[-1], ("close", None))
+
+  def test_next_failure_marks_closed_and_close_serializes_with_in_flight_next(
+      self,
+  ):
+    class _NextFailingWarmer(FakeLookaheadWarmer):
+
+      def add(self, batch_id: object, counts: dict[str, int]):
+        if "img_bad" in counts:
+          raise RuntimeError("warm failed for img_bad")
+        return super().add(batch_id, counts)
+
+    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=4))
+    with mock.patch.object(
+        FakeAgentSandboxRLModule, "LookaheadWarmer", _NextFailingWarmer
+    ):
+      iterator = sandbox_utils.PrewarmDatasetIterator(
+          [
+              {"prompt": "p0", "docker_image": "img_0"},
+              {"prompt": "p1", "docker_image": "img_ok"},
+              {"prompt": "p2", "docker_image": "img_bad"},
+          ],
+          fleet=fleet,
+          num_generations=2,
+          batch_size=1,
+          retained_previous_batches=1,
       )
-    self.assertIn("img_ok", fleet.unwarm_calls)
-    self.assertEqual(fleet.active_pools, {})
-
-  def test_fleet_ops_run_concurrently(self):
-    barrier = threading.Barrier(2, timeout=5.0)
-
-    class BarrierFleet(FakeSandboxFleet):
-
-      def warm_image(
-          self,
-          image: str,
-          *,
-          replicas_override: int | None = None,
-          wait: bool = True,
-      ) -> None:
-        # Both images must enter warm_image concurrently to pass the barrier.
-        barrier.wait()
-        super().warm_image(
-            image, replicas_override=replicas_override, wait=wait
-        )
-
-    fleet = BarrierFleet(FakeFleetConfig(max_warmpool_size=4))
-    dataset = [
-        {"prompt": "p0", "docker_image": "img_0"},
-        {"prompt": "p1", "docker_image": "img_1"},
-    ]
-    iterator = sandbox_utils.PrewarmDatasetIterator(
-        dataset, fleet=fleet, num_generations=2, batch_size=1
-    )
-    self.assertEqual(set(fleet.active_pools), {"img_0", "img_1"})
-    iterator.close()
-
-  def test_multiple_failures_logged_and_next_marks_closed(self):
-    class MultiFailingFleet(FakeSandboxFleet):
-
-      def warm_image(
-          self,
-          image: str,
-          *,
-          replicas_override: int | None = None,
-          wait: bool = True,
-      ) -> None:
-        if image in ("img_bad_1", "img_bad_2"):
-          raise RuntimeError(f"warm failed for {image}")
-        super().warm_image(
-            image, replicas_override=replicas_override, wait=wait
-        )
-
-    fleet = MultiFailingFleet(FakeFleetConfig(max_warmpool_size=4))
-    dataset = [
-        {"prompt": "p0", "docker_image": "img_0"},
-        {"prompt": "p1", "docker_image": "img_0"},
-        {"prompt": "p2", "docker_image": "img_ok"},
-        {"prompt": "p3", "docker_image": "img_ok"},
-        {"prompt": "p4", "docker_image": "img_bad_1"},
-        {"prompt": "p5", "docker_image": "img_bad_2"},
-    ]
-    iterator = sandbox_utils.PrewarmDatasetIterator(
-        dataset,
-        fleet=fleet,
-        num_generations=2,
-        batch_size=2,
-        retained_previous_batches=1,
-    )
-    self.assertEqual(next(iterator)["prompt"], "p0")
-    self.assertEqual(next(iterator)["prompt"], "p1")
-    self.assertIn("img_ok", fleet.active_pools)
-
-    # Batch transition fails on both img_bad_1 and img_bad_2 in one pass.
-    with self.assertLogs(level="ERROR") as logs:
+      self.assertEqual(next(iterator)["prompt"], "p0")
       with self.assertRaisesRegex(RuntimeError, "warm failed for img_bad"):
         next(iterator)
-    joined_logs = "\n".join(logs.output)
-    self.assertIn("img_bad_1", joined_logs)
-    self.assertIn("img_bad_2", joined_logs)
-    # Iterator is marked closed after error, while close() cleans up live pools.
-    with self.assertRaises(StopIteration):
-      next(iterator)
-    self.assertNotIn("img_bad_1", iterator._active_replicas)  # pylint: disable=protected-access
-    self.assertIn("img_ok", iterator._active_replicas)  # pylint: disable=protected-access
-    iterator.close()
-    self.assertIn("img_ok", fleet.unwarm_calls)
-    self.assertEqual(fleet.active_pools, {})
-
-  def test_close_unwarms_remaining_pools_when_one_unwarm_fails(self):
-    class FailingUnwarmFleet(FakeSandboxFleet):
-
-      def unwarm_image(self, image: str) -> None:
-        if image == "img_0":
-          raise RuntimeError("unwarm failed for img_0")
-        super().unwarm_image(image)
-
-    fleet = FailingUnwarmFleet(FakeFleetConfig(max_warmpool_size=4))
-    dataset = [
-        {"prompt": "p0", "docker_image": "img_0"},
-        {"prompt": "p1", "docker_image": "img_1"},
-    ]
-    iterator = sandbox_utils.PrewarmDatasetIterator(
-        dataset, fleet=fleet, num_generations=2, batch_size=1
-    )
-    with self.assertLogs(level="ERROR") as logs:
-      with self.assertRaisesRegex(RuntimeError, "unwarm failed for img_0"):
-        iterator.close()
-    self.assertIn("img_0", "\n".join(logs.output))
-    self.assertIn("img_1", fleet.unwarm_calls)
-    self.assertEqual(iterator._active_replicas, {})  # pylint: disable=protected-access
-
-  def test_close_serializes_with_in_flight_next(self):
-    entered_warm = threading.Event()
-    release_warm = threading.Event()
-
-    class BlockingWarmFleet(FakeSandboxFleet):
-
-      def warm_image(
-          self,
-          image: str,
-          *,
-          replicas_override: int | None = None,
-          wait: bool = True,
-      ) -> None:
-        if image == "img_2":
-          entered_warm.set()
-          release_warm.wait(timeout=5.0)
-        super().warm_image(
-            image, replicas_override=replicas_override, wait=wait
-        )
-
-    fleet = BlockingWarmFleet(FakeFleetConfig(max_warmpool_size=4))
-    dataset = [
-        {"prompt": "p0", "docker_image": "img_0"},
-        {"prompt": "p1", "docker_image": "img_1"},
-        {"prompt": "p2", "docker_image": "img_2"},
-    ]
-    iterator = sandbox_utils.PrewarmDatasetIterator(
-        dataset,
-        fleet=fleet,
-        num_generations=2,
-        batch_size=1,
-        retained_previous_batches=1,
-    )
-    self.assertEqual(next(iterator)["prompt"], "p0")
-
-    next_results: list[object] = []
-    next_thread = threading.Thread(
-        target=lambda: next_results.append(next(iterator))
-    )
-    next_thread.start()
-    self.assertTrue(entered_warm.wait(timeout=5.0))
-
-    close_done = threading.Event()
-
-    def _run_close() -> None:
+      with self.assertRaises(StopIteration):
+        next(iterator)
       iterator.close()
-      close_done.set()
 
-    close_thread = threading.Thread(target=_run_close)
-    close_thread.start()
-    # close() must block until the in-flight __next__() finishes _interact_fleet
-    self.assertFalse(close_done.wait(timeout=0.05))
+    entered_add = threading.Event()
+    release_add = threading.Event()
 
-    release_warm.set()
-    next_thread.join(timeout=5.0)
-    close_thread.join(timeout=5.0)
-    self.assertTrue(close_done.is_set())
-    self.assertEqual(next_results[0]["prompt"], "p1")
-    self.assertIn("img_2", fleet.unwarm_calls)
-    self.assertEqual(fleet.active_pools, {})
-    with self.assertRaises(StopIteration):
-      next(iterator)
+    class _BlockingWarmer(FakeLookaheadWarmer):
+
+      def add(self, batch_id: object, counts: dict[str, int]):
+        if "img_2" in counts:
+          entered_add.set()
+          release_add.wait(timeout=5.0)
+        return super().add(batch_id, counts)
+
+    with mock.patch.object(
+        FakeAgentSandboxRLModule, "LookaheadWarmer", _BlockingWarmer
+    ):
+      iterator = sandbox_utils.PrewarmDatasetIterator(
+          [
+              {"prompt": "p0", "docker_image": "img_0"},
+              {"prompt": "p1", "docker_image": "img_1"},
+              {"prompt": "p2", "docker_image": "img_2"},
+          ],
+          fleet=fleet,
+          num_generations=2,
+          batch_size=1,
+          retained_previous_batches=1,
+      )
+      self.assertEqual(next(iterator)["prompt"], "p0")
+      next_results: list[object] = []
+      next_thread = threading.Thread(
+          target=lambda: next_results.append(next(iterator))
+      )
+      next_thread.start()
+      self.assertTrue(entered_add.wait(timeout=5.0))
+
+      close_done = threading.Event()
+
+      def _run_close() -> None:
+        iterator.close()
+        close_done.set()
+
+      close_thread = threading.Thread(target=_run_close)
+      close_thread.start()
+      self.assertFalse(close_done.wait(timeout=0.05))
+
+      release_add.set()
+      next_thread.join(timeout=5.0)
+      close_thread.join(timeout=5.0)
+      self.assertTrue(close_done.is_set())
+      self.assertEqual(next_results[0]["prompt"], "p1")
+      with self.assertRaises(StopIteration):
+        next(iterator)
 
   def test_init_global_fleet_rollout_worker_registers_plan_on_singleton_reuse(
       self,
@@ -564,16 +710,20 @@ class SandboxUtilsTest(absltest.TestCase):
     fleet1 = sandbox_utils.init_global_fleet(
         tasks=[{"instance_id": "id_1", "docker_image": "img_1"}],
         num_generations=16,
-        job_id="tsbao-mlperf-35b-orch",
+        job_id="jdoe-mlperf-35b-orch",
         warm_on_init=False,
         teardown_on_exit=False,
     )
-    expected_run_id = hashlib.sha256(
-        b"tsbao-mlperf-35b-orch"
-    ).hexdigest()[:8]
+    expected_run_id = hashlib.sha256(b"jdoe-mlperf-35b-orch").hexdigest()[:8]
     self.assertEqual(fleet1.run_id, expected_run_id)
+    self.assertEqual(fleet1.config.run_isolation, "names")
     self.assertEqual(
-        fleet1.config.template_name_prefix, "r2e-tsbao-mlperf-35b-"
+        fleet1.config.template_name_prefix,
+        f"r2e-jdoe-mlperf-35b-{expected_run_id}-",
+    )
+    self.assertIsNotNone(fleet1.config.template)
+    self.assertEqual(
+        fleet1.config.template.network_policy_management, "Unmanaged"
     )
     self.assertEqual(
         fleet1.config.labels["agent-sandbox-rl-run"],
@@ -581,7 +731,7 @@ class SandboxUtilsTest(absltest.TestCase):
     )
     self.assertEqual(
         fleet1.config.labels["app.kubernetes.io/created-by"],
-        "tsbao-mlperf-35b-orch",
+        "jdoe-mlperf-35b-orch",
     )
     self.assertIsNotNone(fleet1.plan_)
     self.assertIsNotNone(fleet1.plan_.for_image("img_1"))
@@ -590,12 +740,10 @@ class SandboxUtilsTest(absltest.TestCase):
     self.assertFalse(getattr(fleet1, "_torndown", True))
     self.assertFalse(fleet1.teardown_hooks_installed)
 
-    # Episode 2+ reuses the singleton and registers the new task image in plan_
-    # via load_tasks + plan().
     fleet2 = sandbox_utils.init_global_fleet(
         tasks=[{"instance_id": "id_2", "docker_image": "img_2"}],
         num_generations=16,
-        job_id="tsbao-mlperf-35b-orch",
+        job_id="jdoe-mlperf-35b-orch",
         warm_on_init=False,
         teardown_on_exit=False,
     )
@@ -618,11 +766,11 @@ class SandboxUtilsTest(absltest.TestCase):
       ):
         sandbox_utils.init_global_fleet(
             tasks=[{"instance_id": "id_1", "docker_image": "img_1"}],
-            job_id="tsbao-mlperf-35b-orch",
+            job_id="jdoe-mlperf-35b-orch",
         )
 
   def test_numpy_array_and_nested_metadata_extraction(self):
-    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=3))
+    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=6))
     dataset = [
         {
             "prompt": np.array(["p0", "p1"]),
@@ -638,9 +786,723 @@ class SandboxUtilsTest(absltest.TestCase):
     iterator = sandbox_utils.PrewarmDatasetIterator(
         dataset, fleet=fleet, num_generations=3, batch_size=2
     )
-    self.assertEqual(fleet.active_pools.get("array_img_A"), 6)
-    self.assertEqual(fleet.active_pools.get("nested_img_B"), 3)
+    warmer = FakeLookaheadWarmer.last_instance
+    assert warmer is not None
+    self.assertEqual(
+        warmer.events,
+        [("add", (0, {"array_img_A": 6})), ("add", (1, {"nested_img_B": 3}))],
+    )
     iterator.close()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="openhands",
+          scaffold="openhands",
+          expect_agent_server_template=True,
+      ),
+      dict(
+          testcase_name="r2egym",
+          scaffold="r2egym",
+          expect_agent_server_template=False,
+      ),
+      dict(
+          testcase_name="sweagent",
+          scaffold="sweagent",
+          expect_agent_server_template=False,
+      ),
+  )
+  def test_get_template_uses_direct_sdk_fields_and_task_image_sidecar(
+      self,
+      scaffold: str,
+      expect_agent_server_template: bool,
+  ):
+    self.assertFalse(hasattr(sandbox_utils, "patch_agent_sandbox_rl_templates"))
+    FakeOpenHandsAdapterModule.last_kwargs = {}
+    with mock.patch.dict(
+        "os.environ",
+        {
+            "SANDBOX_IMAGE_PULL_POLICY": "Always",
+            "SANDBOX_CPU": "",
+            "SANDBOX_CPU_LIMIT": "",
+        },
+        clear=False,
+    ):
+      tmpl = openhands_template.get_template(
+          scaffold,
+          node_selector={"cloud.google.com/gke-nodepool": "sandbox-np"},
+      )
+
+    self.assertIsInstance(tmpl, FakeTemplateSpec)
+    self.assertEqual(tmpl.image_pull_policy, "Always")
+    self.assertEqual(tmpl.network_policy_management, "Unmanaged")
+    self.assertFalse(tmpl.automount_service_account_token)
+    self.assertFalse(tmpl.share_process_namespace)
+    self.assertEqual(tmpl.resources.cpu, "500m")
+    self.assertEqual(tmpl.resources.memory, "1Gi")
+    self.assertEqual(tmpl.resources.cpu_limit, "2")
+    self.assertEqual(tmpl.resources.memory_limit, "4Gi")
+    expected_tolerations = [{
+        "key": "workload",
+        "operator": "Equal",
+        "value": "sandbox",
+        "effect": "NoSchedule",
+    }]
+    self.assertEqual(tmpl.extra_pod_spec["tolerations"], expected_tolerations)
+
+    containers = tmpl.extra_pod_spec["containers"]
+    self.assertIsInstance(containers, list)
+    self.assertEqual([c["name"] for c in containers], ["eval"])
+
+    eval_ctr = containers[-1]
+    self.assertEqual(eval_ctr["name"], "eval")
+    self.assertEqual(eval_ctr["image"], "{task_image}")
+    self.assertEqual(eval_ctr["imagePullPolicy"], "Always")
+    self.assertEqual(eval_ctr["command"], ["sleep", "infinity"])
+    self.assertTrue(eval_ctr["stdin"])
+    self.assertTrue(eval_ctr["tty"])
+    self.assertNotIn("volumeMounts", eval_ctr)
+
+    if expect_agent_server_template:
+      kw = FakeOpenHandsAdapterModule.last_kwargs
+      self.assertEqual(
+          kw["server_image"], openhands_template.DEFAULT_OPENHANDS_SERVER_IMAGE
+      )
+      self.assertIsNone(kw["session_key"])
+      self.assertIsNone(kw["session_key_secret"])
+      self.assertTrue(kw["allow_unauthenticated"])
+      self.assertEqual(kw["server_port"], 8000)
+      self.assertEqual(kw["limits"], {"cpu": "2", "memory": "4Gi"})
+      self.assertEqual(kw["tolerations"], expected_tolerations)
+      self.assertEqual(kw["image_pull_policy"], "Always")
+    else:
+      self.assertEqual(FakeOpenHandsAdapterModule.last_kwargs, {})
+
+  def test_get_template_fails_fast_when_sdk_lacks_task_image_placeholder(self):
+    empty_constants = types.ModuleType("agent_sandbox_rl.constants")
+    with mock.patch.dict(
+        "sys.modules", {"agent_sandbox_rl.constants": empty_constants}
+    ):
+      with self.assertRaisesRegex(ImportError, "1b7d5336539b"):
+        openhands_template.get_template("openhands")
+
+  def test_get_template_clamps_limits_to_at_least_requests(self):
+    with mock.patch.dict(
+        "os.environ",
+        {
+            "SANDBOX_CPU": "4",
+            "SANDBOX_MEM": "8Gi",
+            "SANDBOX_CPU_LIMIT": "",
+            "SANDBOX_MEM_LIMIT": "",
+            "SANDBOX_EVAL_MEM": "256Mi",
+        },
+        clear=False,
+    ):
+      tmpl = openhands_template.get_template("r2egym")
+    self.assertEqual(tmpl.resources.cpu, "4")
+    self.assertEqual(tmpl.resources.cpu_limit, "4")
+    self.assertEqual(tmpl.resources.memory, "8Gi")
+    self.assertEqual(tmpl.resources.memory_limit, "8Gi")
+    eval_ctr = tmpl.extra_pod_spec["containers"][-1]
+    self.assertEqual(eval_ctr["resources"]["requests"]["memory"], "256Mi")
+
+  def test_get_template_rejects_malformed_sandbox_tolerations(self):
+    with mock.patch.dict(
+        "os.environ", {"SANDBOX_TOLERATIONS": "not-valid-json"}, clear=False
+    ):
+      with self.assertRaisesRegex(ValueError, "SANDBOX_TOLERATIONS"):
+        openhands_template.get_template("r2egym")
+
+  def test_get_template_honors_custom_cpu_and_memory_limits(self):
+    with mock.patch.dict(
+        "os.environ",
+        {
+            "SANDBOX_CPU": "500m",
+            "SANDBOX_MEM": "1Gi",
+            "SANDBOX_CPU_LIMIT": "4",
+            "SANDBOX_MEM_LIMIT": "8Gi",
+            "SANDBOX_EVAL_CPU": "100m",
+            "SANDBOX_TOLERATIONS": "",
+        },
+        clear=False,
+    ):
+      tmpl = openhands_template.get_template("r2egym")
+      other_np_tmpl = openhands_template.get_template(
+          "r2egym",
+          node_selector={"cloud.google.com/gke-nodepool": "other-np"},
+      )
+    self.assertEqual(tmpl.resources.cpu_limit, "4")
+    self.assertEqual(tmpl.resources.memory_limit, "8Gi")
+    self.assertNotIn("tolerations", tmpl.extra_pod_spec)
+    self.assertNotIn("tolerations", other_np_tmpl.extra_pod_spec)
+    eval_ctr = tmpl.extra_pod_spec["containers"][-1]
+    self.assertEqual(eval_ctr["resources"]["requests"]["cpu"], "100m")
+
+  def test_get_openhands_template_validates_agent_server_command(self):
+    with mock.patch.dict(
+        "os.environ",
+        {"AGENT_SERVER_COMMAND": '["python", "-m", "agent_server"]'},
+        clear=False,
+    ):
+      tmpl = openhands_template.get_template("openhands")
+    self.assertEqual(tmpl.keepalive_command, ["python", "-m", "agent_server"])
+
+    with mock.patch.dict(
+        "os.environ",
+        {"AGENT_SERVER_COMMAND": "python -m agent_server"},
+        clear=False,
+    ):
+      tmpl = openhands_template.get_template("openhands")
+    self.assertEqual(tmpl.keepalive_command, ["python", "-m", "agent_server"])
+
+    for bad_cmd in ("123", '["python", 1]', '{"cmd": "sleep"}'):
+      with mock.patch.dict(
+          "os.environ", {"AGENT_SERVER_COMMAND": bad_cmd}, clear=False
+      ):
+        with self.assertRaisesRegex(ValueError, "AGENT_SERVER_COMMAND"):
+          openhands_template.get_template("openhands")
+
+  def test_patch_r2egym_for_agent_sandbox_defers_setup_env(self):
+    class _StubDockerRuntime:
+
+      def __init__(self, backend: str = "docker"):
+        self.backend = backend
+        self.setup_calls = 0
+
+      def _start_kubernetes_sandbox(self) -> str:
+        return "bound-pod"
+
+      def start_container(
+          self, docker_image: str, command: object, ctr_name: str
+      ) -> str:
+        del docker_image, command, ctr_name
+        return "local-docker"
+
+      def setup_env(self) -> str:
+        self.setup_calls += 1
+        return "setup-ok"
+
+    r2egym_pkg = types.ModuleType("r2egym")
+    agenthub_pkg = types.ModuleType("r2egym.agenthub")
+    runtime_pkg = types.ModuleType("r2egym.agenthub.runtime")
+    docker_mod = types.ModuleType("r2egym.agenthub.runtime.docker")
+    docker_mod.DockerRuntime = _StubDockerRuntime
+
+    with mock.patch.dict(
+        "sys.modules",
+        {
+            "r2egym": r2egym_pkg,
+            "r2egym.agenthub": agenthub_pkg,
+            "r2egym.agenthub.runtime": runtime_pkg,
+            "r2egym.agenthub.runtime.docker": docker_mod,
+        },
+    ):
+      sandbox_utils._R2EGYM_PATCHED = False
+      sandbox_utils.patch_r2egym_for_agent_sandbox()
+
+      rt = _StubDockerRuntime(backend="kubernetes-sandbox")
+      self.assertEqual(rt.backend, "kubernetes")
+      handle = FakeSandboxHandle(
+          task=FakeTask(id="t1", image="img:v1", metadata={}),
+          _defer_setup_env=True,
+      )
+      rt._handle = handle
+      self.assertEqual(
+          rt.start_container("img:v1", ["/bin/bash"], "pod-0"), "bound-pod"
+      )
+      with mock.patch.object(sandbox_utils.logging, "debug") as mock_debug:
+        self.assertIsNone(rt.setup_env())
+      mock_debug.assert_called_once_with(
+          "[SandboxFleet] Deferring setup_env on container '%s' until"
+          " evaluation",
+          sandbox_utils.EVAL_CONTAINER_NAME,
+      )
+      self.assertEqual(rt.setup_calls, 0)
+
+      handle._defer_setup_env = False
+      self.assertEqual(rt.setup_env(), "setup-ok")
+      self.assertEqual(rt.setup_calls, 1)
+
+      rt._handle = None
+      rt._container = None
+      rt._defer_setup_env = True
+      with mock.patch.object(sandbox_utils.logging, "debug") as mock_debug:
+        self.assertIsNone(rt.setup_env())
+      mock_debug.assert_called_once_with(
+          "[SandboxFleet] Deferring setup_env on container '%s' until"
+          " evaluation",
+          sandbox_utils.EVAL_CONTAINER_NAME,
+      )
+      rt._container = sandbox_utils.RUNTIME_CONTAINER_NAME
+      with mock.patch.object(sandbox_utils.logging, "debug") as mock_debug:
+        self.assertIsNone(rt.setup_env())
+      mock_debug.assert_called_once_with(
+          "[SandboxFleet] Deferring setup_env on container '%s' until"
+          " evaluation",
+          sandbox_utils.RUNTIME_CONTAINER_NAME,
+      )
+      self.assertEqual(rt.setup_calls, 1)
+      rt._defer_setup_env = False
+      self.assertEqual(rt.setup_env(), "setup-ok")
+      self.assertEqual(rt.setup_calls, 2)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="openhands",
+          scaffold="openhands",
+          expected_env_container="eval",
+          expected_defer_during_init=True,
+      ),
+      dict(
+          testcase_name="r2egym",
+          scaffold="r2egym",
+          expected_env_container="agent-runtime",
+          expected_defer_during_init=False,
+      ),
+  )
+  @absltest.skipIf(deepswe is None, "r2egym is not installed")
+  def test_deepswe_env_agent_sandbox_passes_direct_container_and_grades_in_eval(
+      self,
+      scaffold: str,
+      expected_env_container: str,
+      expected_defer_during_init: bool,
+  ):
+    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=2))
+    captured_init: dict[str, object] = {}
+
+    def _fake_make_fleet_repo_env(
+        handle: FakeSandboxHandle,
+        *,
+        command_files: list[str] | None = None,
+        step_timeout: int = 90,
+        reward_timeout: int = 300,
+        verbose: bool = False,
+        container: str | None = None,
+    ) -> FakeRepoEnv:
+      del command_files, step_timeout, reward_timeout, verbose
+      captured_init["container"] = container
+      captured_init["handle_target_container"] = handle.target_container
+      captured_init["defer_setup_env"] = handle._defer_setup_env
+      rt = _FakeFleetRuntime(container=container or "agent-runtime")
+      rt._handle = handle
+      return FakeRepoEnv(runtime=rt)
+
+    class _FakeWorkspace:
+
+      def execute_command(
+          self, cmd: str, timeout: float = 60.0
+      ) -> types.SimpleNamespace:
+        del timeout
+        if "git diff --no-color --cached" in cmd:
+          return types.SimpleNamespace(
+              exit_code=0,
+              stdout=(
+                  "diff --git a/app.py b/app.py\n"
+                  "--- a/app.py\n"
+                  "+++ b/app.py\n"
+                  "@@ -1 +1 @@\n"
+                  "-old\n"
+                  "+new\n"
+              ),
+              stderr="",
+          )
+        return types.SimpleNamespace(
+            exit_code=0, stdout="deadbeef1234567\n", stderr=""
+        )
+
+    r2egym_adapter = types.ModuleType("agent_sandbox_rl.adapters.r2egym")
+    r2egym_adapter.make_fleet_repo_env = _fake_make_fleet_repo_env
+    r2egym_adapter.r2egym_command_files = lambda: ["/tools/finish.py"]
+    oh_adapter = types.ModuleType("agent_sandbox_rl.adapters.openhands")
+    oh_adapter.make_handle_workspace = lambda handle, **kw: _FakeWorkspace()
+    adapters_pkg = types.ModuleType("agent_sandbox_rl.adapters")
+    adapters_pkg.r2egym = r2egym_adapter
+    adapters_pkg.openhands = oh_adapter
+
+    with mock.patch.dict(
+        "sys.modules",
+        {
+            "agent_sandbox_rl.adapters": adapters_pkg,
+            "agent_sandbox_rl.adapters.r2egym": r2egym_adapter,
+            "agent_sandbox_rl.adapters.openhands": oh_adapter,
+        },
+    ):
+      env = deepswe.DeepSWEEnv(
+          entry={
+              "instance_id": "inst-1",
+              "docker_image": "repo-img:v1",
+              "problem_statement": "Fix bug in app.py",
+          },
+          scaffold=scaffold,
+          use_agent_sandbox=True,
+          fleet=fleet,
+      )
+      obs, info = env.reset()
+      self.assertEqual(obs, "Fix bug in app.py")
+      if scaffold == "openhands":
+        self.assertEqual(info["base_commit"], "deadbeef1234567")
+
+      self.assertEqual(captured_init["container"], expected_env_container)
+      self.assertIsNone(captured_init["handle_target_container"])
+      self.assertEqual(
+          captured_init["defer_setup_env"], expected_defer_during_init
+      )
+      self.assertIsNone(env.handle.target_container)
+      self.assertFalse(env.handle._defer_setup_env)
+      self.assertEqual(env.env.runtime._container, expected_env_container)
+
+      reward = env.env.compute_reward()
+      self.assertEqual(reward, 1.0)
+      if scaffold == "openhands":
+        self.assertEqual(
+            env.env.runtime.setup_env_containers,
+            [sandbox_utils.EVAL_CONTAINER_NAME],
+        )
+        self.assertEqual(
+            env.env.runtime._container, sandbox_utils.EVAL_CONTAINER_NAME
+        )
+      else:
+        # r2egym builds a separate eval-bound grading env without mutating the
+        # rollout runtime's container.
+        self.assertEqual(
+            env.env.runtime._container, sandbox_utils.RUNTIME_CONTAINER_NAME
+        )
+        self.assertEqual(
+            captured_init["container"], sandbox_utils.EVAL_CONTAINER_NAME
+        )
+      env.close()
+
+  def test_patch_r2egym_stop_container_and_skips_global_kubeconfig(self):
+    kube_calls: list[str] = []
+
+    class _StubConfig:
+
+      @staticmethod
+      def load_incluster_config():
+        kube_calls.append("incluster")
+
+      @staticmethod
+      def load_kube_config():
+        kube_calls.append("kubeconfig")
+
+    class _StubClient:
+
+      @staticmethod
+      def CoreV1Api():  # pylint: disable=invalid-name
+        kube_calls.append("core_v1")
+        return "raw-api"
+
+    docker_mod = types.ModuleType("r2egym.agenthub.runtime.docker")
+    docker_mod.config = _StubConfig
+    docker_mod.client = _StubClient
+
+    class _StubDockerRuntime:
+
+      def __init__(self, backend: str = "docker"):
+        self.backend = backend
+        self.stopped: list[str] = []
+        if self.backend == "kubernetes":
+          docker_mod.config.load_incluster_config()
+          self.client = docker_mod.client.CoreV1Api()
+
+      def _start_kubernetes_sandbox(self) -> str:
+        return "bound-pod"
+
+      def _stop_kubernetes_sandbox(self) -> str:
+        self.stopped.append("sandbox")
+        return "stopped-sandbox"
+
+      def _stop_kubernetes_pod(self) -> str:
+        self.stopped.append("pod")
+        return "stopped-pod"
+
+      def start_container(
+          self, docker_image: str, command: object, ctr_name: str
+      ) -> str:
+        del docker_image, command, ctr_name
+        return "local-docker"
+
+      def stop_container(self) -> str:
+        return self._stop_kubernetes_pod()
+
+    docker_mod.DockerRuntime = _StubDockerRuntime
+    with mock.patch.dict(
+        "sys.modules",
+        {
+            "r2egym": types.ModuleType("r2egym"),
+            "r2egym.agenthub": types.ModuleType("r2egym.agenthub"),
+            "r2egym.agenthub.runtime": types.ModuleType(
+                "r2egym.agenthub.runtime"
+            ),
+            "r2egym.agenthub.runtime.docker": docker_mod,
+        },
+    ):
+      sandbox_utils._R2EGYM_PATCHED = False
+      sandbox_utils.patch_r2egym_for_agent_sandbox()
+
+      rt = _StubDockerRuntime(backend="kubernetes-sandbox")
+      self.assertEqual(kube_calls, [])
+      self.assertEqual(rt.stop_container(), "stopped-sandbox")
+      self.assertEqual(rt.stopped, ["sandbox"])
+
+      plain_k8s = _StubDockerRuntime(backend="kubernetes")
+      self.assertEqual(kube_calls, ["incluster", "core_v1"])
+      self.assertEqual(plain_k8s.stop_container(), "stopped-pod")
+
+      default_rt = _StubDockerRuntime()
+      self.assertEqual(default_rt.backend, "docker")
+      self.assertEqual(default_rt.stop_container(), "stopped-pod")
+      self.assertFalse(sandbox_utils._is_k8s_sandbox_runtime(default_rt))
+      self.assertFalse(sandbox_utils._is_k8s_sandbox_runtime(object()))
+      self.assertFalse(
+          sandbox_utils._is_k8s_sandbox_runtime(
+              types.SimpleNamespace(_actual_backend="docker")
+          )
+      )
+      self.assertTrue(
+          sandbox_utils._is_k8s_sandbox_runtime(
+              types.SimpleNamespace(backend="kubernetes-sandbox")
+          )
+      )
+
+  def test_init_global_fleet_namespace_precedence_label_sanitization_and_reuse_validation(
+      self,
+  ):
+    with mock.patch.dict(
+        "os.environ",
+        {"SANDBOX_NAMESPACE": "sandbox-ns", "NAMESPACE": "pod-ns"},
+        clear=False,
+    ):
+      fleet = sandbox_utils.init_global_fleet(
+          tasks=None,
+          job_id="  jdoe/run:2026!@#  ",
+          scaffold="r2egym",
+          warm_on_init=False,
+          teardown_on_exit=False,
+      )
+      self.assertEqual(fleet.config.clusters[0].namespace, "sandbox-ns")
+      self.assertEqual(
+          fleet.config.labels["app.kubernetes.io/created-by"],
+          "jdoe-run-2026",
+      )
+
+      with self.assertRaisesRegex(ValueError, "already initialized"):
+        sandbox_utils.init_global_fleet(
+            tasks=None,
+            namespace="other-ns",
+            job_id="jdoe/run:2026!@#",
+            scaffold="r2egym",
+        )
+      with self.assertRaisesRegex(ValueError, "already initialized"):
+        sandbox_utils.init_global_fleet(
+            tasks=None,
+            job_id="other-job",
+            scaffold="r2egym",
+        )
+      with self.assertRaisesRegex(ValueError, "already initialized"):
+        sandbox_utils.init_global_fleet(
+            tasks=None,
+            job_id="jdoe/run:2026!@#",
+            scaffold="openhands",
+        )
+
+  def test_teardown_global_fleet_reaps_shared_run(self):
+    reap_calls: list[dict[str, object]] = []
+
+    def _fake_reap(*, run_id: str, namespace: str, in_cluster: bool):
+      reap_calls.append({
+          "run_id": run_id,
+          "namespace": namespace,
+          "in_cluster": in_cluster,
+      })
+      return {}
+
+    with mock.patch.object(
+        FakeAgentSandboxRLModule, "reap", staticmethod(_fake_reap), create=True
+    ):
+      fleet = sandbox_utils.init_global_fleet(
+          tasks=None,
+          namespace="sandbox-ns",
+          job_id="jdoe-reap-test-orch",
+          warm_on_init=False,
+          teardown_on_exit=False,
+      )
+      expected_run_id = fleet.run_id
+      fleet.teardown = mock.Mock(side_effect=RuntimeError("teardown failed"))
+      with self.assertRaisesRegex(RuntimeError, "teardown failed"):
+        sandbox_utils.teardown_global_fleet(reap_run=True)
+
+    self.assertEqual(
+        reap_calls,
+        [{
+            "run_id": expected_run_id,
+            "namespace": "sandbox-ns",
+            "in_cluster": False,
+        }],
+    )
+
+  def test_get_image_rewrite_fn_uses_make_rewriter_and_pull_policy_default(
+      self,
+  ):
+    with mock.patch.dict("os.environ", {}, clear=True):
+      self.assertEqual(
+          openhands_template.get_image_pull_policy(), "IfNotPresent"
+      )
+    sentinel_rewriter = lambda img: f"rewritten:{img}"
+    with (
+        mock.patch.dict(
+            "os.environ",
+            {"IMAGE_REWRITE_PREFIX": "us-docker.pkg.dev/proj/repo/"},
+            clear=False,
+        ),
+        mock.patch.object(
+            FakeAgentSandboxRLModule,
+            "make_rewriter",
+            return_value=sentinel_rewriter,
+        ) as mock_make_rewriter,
+    ):
+      fn = sandbox_utils.get_image_rewrite_fn()
+      mock_make_rewriter.assert_called_once_with(
+          registry="us-docker.pkg.dev", project="proj", repo="repo"
+      )
+      self.assertIs(fn, sentinel_rewriter)
+
+  @absltest.skipIf(deepswe is None, "r2egym is not installed")
+  def test_deepswe_env_releases_handle_on_post_acquire_setup_failure(self):
+    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=2))
+
+    def _failing_make_fleet_repo_env(*args, **kwargs):
+      del args, kwargs
+      raise RuntimeError("pod bind failed")
+
+    r2egym_adapter = types.ModuleType("agent_sandbox_rl.adapters.r2egym")
+    r2egym_adapter.make_fleet_repo_env = _failing_make_fleet_repo_env
+    r2egym_adapter.r2egym_command_files = lambda: []
+    adapters_pkg = types.ModuleType("agent_sandbox_rl.adapters")
+    adapters_pkg.r2egym = r2egym_adapter
+
+    with mock.patch.dict(
+        "sys.modules",
+        {
+            "agent_sandbox_rl.adapters": adapters_pkg,
+            "agent_sandbox_rl.adapters.r2egym": r2egym_adapter,
+        },
+    ):
+      env = deepswe.DeepSWEEnv(
+          entry={
+              "instance_id": "inst-fail",
+              "docker_image": "repo-img:v1",
+              "problem_statement": "Fix bug",
+          },
+          scaffold="r2egym",
+          use_agent_sandbox=True,
+          fleet=fleet,
+      )
+      with self.assertRaisesRegex(RuntimeError, "pod bind failed"):
+        env.reset()
+      self.assertIsNone(env.handle)
+      self.assertIsNone(env.env)
+      self.assertLen(fleet.acquired_handles, 1)
+      self.assertEqual(fleet.released_handles, fleet.acquired_handles)
+
+  @absltest.skipIf(deepswe is None, "r2egym is not installed")
+  def test_deepswe_env_closes_env_and_releases_handle_on_post_env_setup_error(
+      self,
+  ):
+    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=2))
+    created_envs: list[FakeRepoEnv] = []
+
+    def _make_env(handle, **kwargs):
+      del kwargs
+      rt = _FakeFleetRuntime()
+      rt._handle = handle
+      repo_env = FakeRepoEnv(runtime=rt)
+      repo_env.closed = False
+      created_envs.append(repo_env)
+      return repo_env
+
+    r2egym_adapter = types.ModuleType("agent_sandbox_rl.adapters.r2egym")
+    r2egym_adapter.make_fleet_repo_env = _make_env
+    r2egym_adapter.r2egym_command_files = lambda: []
+    adapters_pkg = types.ModuleType("agent_sandbox_rl.adapters")
+    adapters_pkg.r2egym = r2egym_adapter
+
+    with (
+        mock.patch.dict(
+            "sys.modules",
+            {
+                "agent_sandbox_rl.adapters": adapters_pkg,
+                "agent_sandbox_rl.adapters.r2egym": r2egym_adapter,
+            },
+        ),
+        mock.patch.object(
+            deepswe.openhands_utils,
+            "hide_r2e_tests_for_rollout",
+            side_effect=RuntimeError("hide tests failed"),
+        ),
+    ):
+      env = deepswe.DeepSWEEnv(
+          entry={
+              "instance_id": "inst-fail-2",
+              "docker_image": "repo-img:v1",
+              "problem_statement": "Fix bug",
+          },
+          scaffold="r2egym",
+          use_agent_sandbox=True,
+          fleet=fleet,
+      )
+      with self.assertRaisesRegex(RuntimeError, "hide tests failed"):
+        env.reset()
+      self.assertIsNone(env.handle)
+      self.assertIsNone(env.env)
+      self.assertLen(created_envs, 1)
+      self.assertTrue(created_envs[0].closed)
+      self.assertEqual(fleet.released_handles, fleet.acquired_handles)
+
+  @absltest.skipIf(deepswe is None, "r2egym is not installed")
+  def test_deepswe_env_empty_patch_skips_eval_env_setup(self):
+    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=2))
+    init_calls: list[str | None] = []
+
+    def _make_env(handle, *, container: str | None = None, **kwargs):
+      del kwargs
+      init_calls.append(container)
+      rt = _FakeFleetRuntime(container=container or "agent-runtime")
+      rt._handle = handle
+      return FakeRepoEnv(runtime=rt)
+
+    r2egym_adapter = types.ModuleType("agent_sandbox_rl.adapters.r2egym")
+    r2egym_adapter.make_fleet_repo_env = _make_env
+    r2egym_adapter.r2egym_command_files = lambda: []
+    adapters_pkg = types.ModuleType("agent_sandbox_rl.adapters")
+    adapters_pkg.r2egym = r2egym_adapter
+
+    with (
+        mock.patch.dict(
+            "sys.modules",
+            {
+                "agent_sandbox_rl.adapters": adapters_pkg,
+                "agent_sandbox_rl.adapters.r2egym": r2egym_adapter,
+            },
+        ),
+        mock.patch.object(
+            deepswe.openhands_utils, "extract_agent_patch", return_value=""
+        ),
+    ):
+      env = deepswe.DeepSWEEnv(
+          entry={
+              "instance_id": "inst-empty-patch",
+              "docker_image": "repo-img:v1",
+              "problem_statement": "Fix bug",
+          },
+          scaffold="r2egym",
+          use_agent_sandbox=True,
+          fleet=fleet,
+      )
+      env.reset()
+      self.assertEqual(init_calls, [sandbox_utils.RUNTIME_CONTAINER_NAME])
+      self.assertEqual(env.env.compute_reward(), 0.0)
+      self.assertEqual(init_calls, [sandbox_utils.RUNTIME_CONTAINER_NAME])
+      env.close()
 
 
 class SetRuntimeContainerTest(absltest.TestCase):

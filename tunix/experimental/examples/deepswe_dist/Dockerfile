@@ -95,8 +95,8 @@ ARG INSTALL_DEEPSWE_DEPS=false
 # Install DeepSWE specific dependencies and apply runtime patches conditionally
 RUN if [ "$INSTALL_DEEPSWE_DEPS" = "true" ]; then \
       uv pip install -c /opt/venv/constraints.txt kubernetes gym swebench==3.0.2 && \
-      uv pip install --no-deps git+https://github.com/kubernetes-sigs/agent-sandbox.git@9afee7039342f18fa9ad402929cabf8b66eebaa7#subdirectory=clients/python/agentic-sandbox-client && \
-      uv pip install --no-deps git+https://github.com/kubernetes-sigs/agent-sandbox.git@9afee7039342f18fa9ad402929cabf8b66eebaa7#subdirectory=examples/agent-sandbox-rl && \
+      uv pip install --no-deps git+https://github.com/kubernetes-sigs/agent-sandbox.git@1b7d5336539b9acd44ec431a61f4e83700a0a392#subdirectory=clients/python/agentic-sandbox-client && \
+      uv pip install --no-deps git+https://github.com/kubernetes-sigs/agent-sandbox.git@1b7d5336539b9acd44ec431a61f4e83700a0a392#subdirectory=examples/agent-sandbox-rl && \
       uv pip install --no-deps git+https://github.com/r2e-gym/r2e-gym.git@0d94c4eb9431cd195c55a7ea3abd54006c9a1735 && \
       sed -i 's/create_repo, upload_folder, HfFolder/create_repo, upload_folder/' /opt/venv/lib/python3.12/site-packages/r2egym/agenthub/utils/utils.py && \
       sed -i 's/self.commit = ParsedCommit(\*\*json.loads(self.commit_json))/self.commit = ParsedCommit(\*\*(json.loads(self.commit_json) if isinstance(self.commit_json, str) else self.commit_json))/' /opt/venv/lib/python3.12/site-packages/r2egym/agenthub/runtime/docker.py; \

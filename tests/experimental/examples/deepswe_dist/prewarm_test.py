@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import math
 import os
 import threading
+import types
 import unittest
 from unittest import mock
 
@@ -68,11 +70,71 @@ class PrewarmSandboxesTest(absltest.TestCase):
     self.iter_cls.return_value.close.side_effect = (
         lambda: self.cleanup_calls.append("close")
     )
-    self.teardown_fleet.side_effect = lambda: self.cleanup_calls.append(
-        "teardown"
+    self.teardown_fleet.side_effect = (
+        lambda *, reap_run=False: self.cleanup_calls.append(
+            f"teardown(reap={reap_run})"
+        )
     )
     self.prompt_items: grain.MapDataset[dict[str, object]] = (
         grain.MapDataset.source([{"prompt": "p0"}])
+    )
+
+    class _FakeTask:
+
+      def __init__(self, id: str, image: str, metadata: dict[str, object]):  # pylint: disable=redefined-builtin
+        self.id = id
+        self.image = image
+        self.metadata = metadata
+
+    class _FakeLookaheadWarmer:
+
+      def __init__(
+          self, fleet, *, cap=None, keep_finished=0, register_images=True
+      ):
+        del cap, register_images
+        self._fleet = fleet
+        self._live: dict[object, dict[str, int]] = {}
+        self._finished: collections.deque[dict[str, int]] = collections.deque(
+            maxlen=max(0, int(keep_finished)) or None
+        )
+        self._active: set[str] = set()
+
+      def _reconcile(self):
+        desired: dict[str, int] = {}
+        for counts in list(self._finished) + list(self._live.values()):
+          for img, n in counts.items():
+            desired[img] = desired.get(img, 0) + n
+        for img, n in desired.items():
+          if img not in self._active:
+            self._fleet.warm_image(img, replicas_override=n, wait=False)
+        removed = sorted(self._active - set(desired))
+        for img in removed:
+          self._fleet.unwarm_image(img)
+        self._active = set(desired)
+        return types.SimpleNamespace(removed=removed)
+
+      def add(self, batch_id, counts):
+        self._live[batch_id] = dict(counts)
+        return self._reconcile()
+
+      def finish(self, batch_id):
+        counts = self._live.pop(batch_id, None)
+        if counts is None:
+          return types.SimpleNamespace(removed=[])
+        self._finished.append(counts)
+        return self._reconcile()
+
+      def close(self):
+        self._live.clear()
+        self._finished.clear()
+        return self._reconcile()
+
+    fake_sdk = types.ModuleType("agent_sandbox_rl")
+    setattr(fake_sdk, "Task", _FakeTask)
+    setattr(fake_sdk, "to_tasks", lambda src, **kw: [])
+    setattr(fake_sdk, "LookaheadWarmer", _FakeLookaheadWarmer)
+    self.enter_context(
+        mock.patch.dict("sys.modules", {"agent_sandbox_rl": fake_sdk})
     )
 
   def _wrap(self, *, use_agent_sandbox: bool = True):
@@ -161,19 +223,19 @@ class PrewarmSandboxesTest(absltest.TestCase):
         unwarm_on_exhaustion=False,
         scaffold="openhands",
     )
-    self.assertEqual(self.cleanup_calls, ["close", "teardown"])
+    self.assertEqual(self.cleanup_calls, ["close", "teardown(reap=True)"])
 
     self.cleanup_calls.clear()
     with self.assertRaisesRegex(RuntimeError, "boom"), self._wrap():
       raise RuntimeError("boom")
-    self.assertEqual(self.cleanup_calls, ["close", "teardown"])
+    self.assertEqual(self.cleanup_calls, ["close", "teardown(reap=True)"])
 
     self.cleanup_calls.clear()
     self.iter_cls.side_effect = RuntimeError("iterator init failed")
     with self.assertRaisesRegex(RuntimeError, "iterator init failed"):
       with self._wrap():
         pass
-    self.assertEqual(self.cleanup_calls, ["teardown"])
+    self.assertEqual(self.cleanup_calls, ["teardown(reap=True)"])
 
     del os.environ["ORCHESTRATOR_ID"]
     with self.assertRaisesRegex(KeyError, "ORCHESTRATOR_ID"), self._wrap():
