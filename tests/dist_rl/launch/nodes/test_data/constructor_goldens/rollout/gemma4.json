@@ -99,6 +99,7 @@
             "__type__": "MappingConfig"
           },
           "rollout_vanilla_v2_chunked_prefill_length": 512,
+          "rollout_vanilla_v2_device_size_gib": 0.0,
           "rollout_vanilla_v2_enable_prefix_caching": true,
           "rollout_vanilla_v2_hbm_utilization": 0.2,
           "rollout_vanilla_v2_host_size_gib": 0.0,
