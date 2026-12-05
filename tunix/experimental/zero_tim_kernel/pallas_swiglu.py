@@ -119,11 +119,7 @@ def swiglu(
       ),
       compiler_params=pltpu.CompilerParams(
           dimension_semantics=("parallel", "parallel"),
-          allow_input_fusion=(
-              (True, True)
-              if pallas_matmul.input_fusion_enabled()
-              else (False, False)
-          ),
+          allow_input_fusion=(False, False),
           shape_invariant_numerics=shape_invariant_numerics,
       ),
       interpret=interpret,
