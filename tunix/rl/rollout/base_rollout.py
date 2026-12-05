@@ -128,5 +128,12 @@ class BaseRollout(ABC):
   def restore_after_training(self) -> None:
     """Restores rollout HBM resources after training when colocated."""
 
+  def reinitialize_cache(self) -> None:
+    """Discards cached KV after the model weights changed in place.
+
+    Rollouts that cache KV across requests (e.g. a prefix cache) and run the
+    actor's own weights override this. The default does nothing.
+    """
+
   def close(self) -> None:
     """Releases background rollout resources when shutting down."""
