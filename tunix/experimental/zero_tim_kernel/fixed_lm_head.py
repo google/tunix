@@ -21,8 +21,8 @@ contraction chain whatever the row block, column block, or row position
 over all (padded) rows:
 
 * `M <= 256` is zero-padded to the smallest power-of-2 row bucket in
-  `{8, 16, 32, 64, 128, 256}` and uses `WIDE_BLOCK_N`-column blocks with
-  `WIDE_K_STEPS` `BK` sub-blocks per grid step;
+  `{8, 16, 32, 64, 128, 256}` and uses `WIDE_DECODE_BLOCK_N`-column blocks
+  with `WIDE_K_STEPS` `BK` sub-blocks per grid step;
 * `M > 256` is zero-padded to a multiple of `WIDE_BLOCK_M = 512` (stepping down
   to `fixed_m` only when `round_up(M, fixed_m) < block_m`) and runs in one
   launch with `WIDE_BLOCK_N` columns and `WIDE_K_STEPS` `BK` sub-blocks per
@@ -36,6 +36,7 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 from tunix.experimental.zero_tim_kernel import canonical_vjp
+from tunix.experimental.zero_tim_kernel import fused_tiles
 from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import padded_matmul
 from tunix.experimental.zero_tim_kernel import pallas_matmul
@@ -43,9 +44,42 @@ from tunix.experimental.zero_tim_kernel import pallas_matmul
 FIXED_M = 256
 BK = model_contracts.LM_HEAD_TILE
 
-WIDE_BLOCK_M = 512
-WIDE_BLOCK_N = 1024
-WIDE_K_STEPS = 4
+WIDE_BLOCK_M: int = 512
+# Learner rows (`M > FIXED_M`): 1152 = 9 * 128 columns, so a Qwen3 `V / 4 =
+# 37984` shard (296.75 lane tiles) is 33 blocks with 0.1% waste in the ragged
+# last one (1024: 2.4%). Decode buckets keep 1024 (faster at M <= 256 on v5p).
+WIDE_BLOCK_N: int = 1152
+WIDE_DECODE_BLOCK_N: int = 1024
+# Up to the whole `K = 4096` per grid step (16 `BK` sub-blocks, ascending): one
+# grid step per output tile, and the x block is reused across column blocks.
+WIDE_K_STEPS: int = 16
+# Double-buffered 512x4096 x / 1152x4096 W blocks + f32 accumulator ~ 32 MB.
+WIDE_VMEM_LIMIT_BYTES: int | None = 48 * 1024 * 1024
+
+
+# Fallback tiles (~10 MiB of VMEM, default scoped limit) for TPU generations
+# without validated VMEM sizing in `fused_tiles.vmem_capacity_bytes`.
+_DEFAULT_VMEM_TILES = (1024, 1024, 4, None)
+
+
+def wide_defaults() -> tuple[int, int, int, int | None]:
+  """Single-launch head tiles for the default device.
+
+  Returns:
+    `(block_n, decode_block_n, k_steps, vmem_limit_bytes)`: the `WIDE_*`
+    constants on validated TPU generations (`fused_tiles.vmem_capacity_bytes`:
+    TPU v5p) and in Pallas interpret mode on CPU (same tiles as TPU v5p);
+    `_DEFAULT_VMEM_TILES` elsewhere.
+  """
+  interpret = jax.default_backend() == "cpu"
+  if fused_tiles.vmem_capacity_bytes(interpret=interpret) is None:
+    return _DEFAULT_VMEM_TILES
+  return (
+      WIDE_BLOCK_N,
+      WIDE_DECODE_BLOCK_N,
+      WIDE_K_STEPS,
+      WIDE_VMEM_LIMIT_BYTES,
+  )
 
 
 def wide_tiles(
@@ -54,38 +88,56 @@ def wide_tiles(
     *,
     fixed_m: int = FIXED_M,
     block_k: int = BK,
-    block_m: int = WIDE_BLOCK_M,
-    block_n: int = WIDE_BLOCK_N,
-    k_steps: int = WIDE_K_STEPS,
+    block_m: int | None = None,
+    block_n: int | None = None,
+    decode_block_n: int | None = None,
+    k_steps: int | None = None,
 ) -> tuple[int, int, int, int]:
   """`(m_padded, block_m, block_n, k_steps)` of the single-launch head.
+
+  The `None` defaults come from `wide_defaults()` when called (i.e. when the
+  head is traced), so benchmarks can A/B the `WIDE_*` constants.
 
   Args:
     m: Rows.
     k: Contraction width (`hidden`).
     fixed_m: Largest decode / scoring row bucket.
     block_k: Contraction tile (never changed).
-    block_m: Row block for `m > fixed_m`.
-    block_n: Column block (bitwise neutral; the last block may be partial).
+    block_m: Row block for `m > fixed_m` (`None`: `WIDE_BLOCK_M`).
+    block_n: Column block for `m > fixed_m` (bitwise neutral; the last block may
+      be partial; `None`: `WIDE_BLOCK_N`).
+    decode_block_n: Column block for `m <= fixed_m` (`None`:
+      `WIDE_DECODE_BLOCK_N`).
     k_steps: Upper bound on `block_k` sub-blocks per grid step; the largest
-      value `<= k_steps` that divides `round_up(k, block_k) / block_k` is used.
+      value `<= k_steps` that divides `round_up(k, block_k) / block_k` is used
+      (`None`: `WIDE_K_STEPS`).
 
   Returns:
     The padded row count and the tiles.
   """
-  if min(m, k, fixed_m, block_k, block_m, block_n, k_steps) <= 0:
+  wide_bn, wide_decode_bn, wide_ks, _ = wide_defaults()
+  block_m = WIDE_BLOCK_M if block_m is None else block_m
+  block_n = wide_bn if block_n is None else block_n
+  decode_block_n = wide_decode_bn if decode_block_n is None else decode_block_n
+  k_steps = wide_ks if k_steps is None else k_steps
+  if (
+      min(m, k, fixed_m, block_k, block_m, block_n, decode_block_n, k_steps)
+      <= 0
+  ):
     raise ValueError(
         "wide_tiles arguments must be positive, got "
-        f"{(m, k, fixed_m, block_k, block_m, block_n, k_steps)}"
+        f"{(m, k, fixed_m, block_k, block_m, block_n, decode_block_n, k_steps)}"
     )
   if m <= fixed_m:
     m_padded, bm = pallas_matmul.adaptive_row_bucket(m, fixed_m)
+    bn = decode_block_n
   else:
     bm = fixed_m if model_contracts.round_up(m, fixed_m) < block_m else block_m
     m_padded = model_contracts.round_up(m, bm)
+    bn = block_n
   k_blocks = model_contracts.round_up(k, block_k) // block_k
   ks = max(s for s in range(1, k_steps + 1) if k_blocks % s == 0)
-  return m_padded, bm, block_n, ks
+  return m_padded, bm, bn, ks
 
 
 def canonical_local_matmul(
@@ -198,6 +250,7 @@ def fixed_m_lm_head_local(
       block_n=wide_bn,
       block_k=block_k,
       k_steps=k_steps,
+      vmem_limit_bytes=wide_defaults()[3],
       shape_invariant_numerics=True,
   )
   return out[:m, :] if mp != m else out
