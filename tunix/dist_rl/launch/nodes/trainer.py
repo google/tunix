@@ -768,6 +768,8 @@ def main(
       logps_chunk_size=int(rl_train["compute_logps_chunk_size"]),
       logps_micro_batch_size=int(rl_train["compute_logps_micro_batch_size"]),
       execution_context=mesh,
+      pool_id=node_utils.accelerator_pool_id(hp, worker_id),
+      expected_accelerator=hp.cluster_targets.trainer.accelerator,
   )
 
   # On SIGTERM/SIGINT, stop the gRPC server first: `stop_serving` cancels the

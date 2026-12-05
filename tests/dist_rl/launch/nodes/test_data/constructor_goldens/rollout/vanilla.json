@@ -131,6 +131,8 @@
       "tunix.dist_rl.rollout.vanilla_sampler.VanillaSampler": {
         "kwargs": {
           "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()>",
+          "expected_accelerator": "Accelerator.TPU",
+          "pool_id": "worker:rollout-0",
           "server_id": "rollout-0",
           "tokenizer": "<tokenizer>",
           "transformer": "<tunix.models.automodel.AutoModel.from_pretrained()[0]>"

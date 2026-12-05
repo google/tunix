@@ -30,6 +30,8 @@ import jaxtyping
 import numpy as np
 import transformers
 from tunix.common import configs
+from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.rollout.raiden_weight_sync_mixin import (
     DestinationWeightSyncMixin,
@@ -38,6 +40,7 @@ from tunix.dist_rl.weight_sync import basic_delegate
 from tunix.dist_rl.weight_sync import basic_handler
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
 from tunix.dist_rl.weight_sync import weight_sync
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 from tunix.generate import mappings
 from tunix.generate import tokenizer_adapter as tok_adapter
 from tunix.generate import utils as generate_utils
@@ -89,6 +92,9 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
       raiden_sync_delegate: (
           raiden_weight_sync_delegate.RaidenWeightSyncDelegate | None
       ) = None,
+      *,
+      pool_id: str | None = None,
+      expected_accelerator: execution_target.Accelerator | None = None,
   ):
     """Initializes the sampler.
 
@@ -103,12 +109,22 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
         engine.
       raiden_sync_delegate: Destination delegate to use instead of building a
         Raiden one; required when `config.weight_sync_mode` is FS.
+      pool_id: Optional deterministic physical chip-pool identifier for
+        colocated deduplication; defaults to `"worker:<server_id>"`.
+      expected_accelerator: Optional expected accelerator kind checked against
+        runtime devices.
     """
     self.server_id = server_id
     self.tokenizer = tok_adapter.TokenizerAdapter(tokenizer)
     self.config: configs.RolloutConfig = config
     self._mesh = mesh
     self.vllm_sampler: generate_vllm_lib.VllmSampler | None = None
+    self._pool_id = accelerator_info_lib.worker_pool_id(
+        server_id, pool_id=pool_id
+    )
+    self._expected_accelerator = expected_accelerator
+    self._accelerator_info: datatypes.AcceleratorInfo | None = None
+    self._accelerator_info_resolved = False
     self.max_concurrency = max_concurrency
     self._executor = futures.ThreadPoolExecutor(
         max_workers=self.max_concurrency,
@@ -230,6 +246,7 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
         "max_logprobs": config.num_logprobs,
         "logprobs_mode": config.rollout_vllm_logprobs_mode,
         "trust_remote_code": True,
+        "worker_extension_cls": accelerator_info_lib.VLLM_WORKER_EXTENSION_CLS,
     }
     multihost_backend = os.environ.get("TPU_MULTIHOST_BACKEND", "")
     if multihost_backend:
@@ -288,6 +305,25 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
     self.vllm_sampler = vllm_lib.VllmSampler(
         tokenizer=self.tokenizer, config=vllm_config
     )
+
+  def accelerator_info(self) -> datatypes.AcceleratorInfo | None:
+    """Returns verified physical chip inventory once initialized."""
+    if not self._accelerator_info_resolved:
+      if self.vllm_sampler is None:
+        return None
+      per_worker = self.vllm_sampler.collective_rpc(
+          accelerator_info_lib.VLLM_DEVICE_RECORDS_RPC
+      )
+      records = accelerator_info_lib.device_records_from_rpc_results(per_worker)
+      self._accelerator_info = (
+          accelerator_info_lib.accelerator_info_from_device_records(
+              records,
+              pool_id=self._pool_id,
+              expected_accelerator=self._expected_accelerator,
+          )
+      )
+      self._accelerator_info_resolved = True
+    return self._accelerator_info
 
   def _require_vllm_sampler(self) -> generate_vllm_lib.VllmSampler:
     if self.vllm_sampler is None:

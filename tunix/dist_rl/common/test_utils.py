@@ -255,6 +255,10 @@ class MockBaseSamplerImpl(base_sampler_lib.Sampler):
     """Returns `(num_layers, top_k)` for `Sampler.routed_experts_shape()`."""
     return self._routed_experts_shape
 
+  def accelerator_info(self) -> datatypes.AcceleratorInfo:
+    """Returns deterministic CPU hardware inventory for `Sampler.accelerator_info()`."""
+    return datatypes.AcceleratorInfo.cpu(f"worker:{self.server_id}")
+
   def initialize(self) -> None:
     pass
 

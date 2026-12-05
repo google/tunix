@@ -24,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.common import configs
 from tunix.dist_rl.common import datatypes as dist_rl_datatypes
+from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.rollout import inprocess_vllm_sampler
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.weight_sync import basic_delegate
@@ -31,6 +32,7 @@ from tunix.dist_rl.weight_sync import basic_handler
 from tunix.dist_rl.weight_sync import fs_synchronizer
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
 from tunix.dist_rl.weight_sync import weight_sync
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 from tunix.generate import base_sampler
 from tunix.generate import mappings
 
@@ -944,6 +946,67 @@ class InprocessVllmSamplerTest(absltest.TestCase):
     sampler.initialize()
     self.assertIsNotNone(sampler.vllm_sampler)
     self.mock_vllm_lib.VllmSampler.assert_called_once()
+
+  def test_accelerator_info_uses_collective_rpc_and_registers_extension(self):
+    sampler = inprocess_vllm_sampler.InprocessVllmSampler(
+        server_id="inproc_accel",
+        tokenizer=self.mock_tokenizer,
+        config=configs.RolloutConfig(
+            weight_sync_mode=weight_sync.WeightSyncMode.NONE,
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+        ),
+        pool_id="colocated:tpu-0:0,1",
+        expected_accelerator=execution_target.Accelerator.TPU,
+    )
+    self.assertIsNone(sampler.accelerator_info())
+
+    self.mock_vllm_lib.VllmConfig.reset_mock()
+    chip_wire = [
+        accelerator_info_lib.DeviceRecord(
+            platform="tpu",
+            device_kind="TPU7x",
+            slice_index=0,
+            coords=(0, 0, 0),
+            core_on_chip=0,
+            device_id=0,
+            hostname="tpu-0",
+        ).to_wire_dict(),
+        accelerator_info_lib.DeviceRecord(
+            platform="tpu",
+            device_kind="TPU7x",
+            slice_index=0,
+            coords=(0, 0, 0),
+            core_on_chip=1,
+            device_id=1,
+            hostname="tpu-0",
+        ).to_wire_dict(),
+    ]
+    self.mock_vllm_sampler.collective_rpc.return_value = [chip_wire, chip_wire]
+    sampler.initialize()
+    engine_kwargs = self.mock_vllm_lib.VllmConfig.call_args.kwargs[
+        "engine_kwargs"
+    ]
+    self.assertEqual(
+        engine_kwargs["worker_extension_cls"],
+        accelerator_info_lib.VLLM_WORKER_EXTENSION_CLS,
+    )
+
+    info = sampler.accelerator_info()
+    self.assertEqual(
+        info,
+        dist_rl_datatypes.AcceleratorInfo(
+            accelerator_kind="tpu",
+            family="v7x",
+            num_chips=1,
+            num_devices=2,
+            devices_per_chip=2,
+            pool_id="colocated:tpu-0:0,1",
+        ),
+    )
+    self.mock_vllm_sampler.collective_rpc.assert_called_once_with(
+        accelerator_info_lib.VLLM_DEVICE_RECORDS_RPC
+    )
 
 
 class RoutedExpertsTest(absltest.TestCase):
