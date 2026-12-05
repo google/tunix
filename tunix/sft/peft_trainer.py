@@ -19,7 +19,7 @@ import contextlib
 import dataclasses
 import functools
 import time
-from typing import Any, Callable, Concatenate, Dict, List, ParamSpec, Tuple, TypeAlias, cast
+from typing import Any, Callable, Concatenate, Dict, List, ParamSpec, Tuple, TypeAlias, TypeVar, cast
 
 from absl import logging
 import flax
@@ -55,6 +55,7 @@ TrainingConfig = configs.TrainingConfig
 
 _ModelInputT = Dict[str, ArrayLike]
 P = ParamSpec("P")
+_R = TypeVar("_R")
 MetricsLogger = sft_metrics_logger.MetricsLogger
 MetricsLoggerOptions = sft_metrics_logger.MetricsLoggerOptions
 _MetricValue = ArrayLike | utils.WeightedMetric | Any
@@ -288,7 +289,7 @@ class GradientAccumulator(nnx.Module):
 _FROZEN_BASE = nnx.All(nnx.Param, nnx.Not(nnx.LoRAParam))
 
 
-def _frozen_base_variables(node: Any) -> list[nnx.Variable]:
+def _frozen_base_variables(node: nnx.Module) -> list[nnx.Variable]:
   """Returns the frozen base Variables (`nnx.Param`, not LoRA) under `node`."""
   is_frozen = nnx.filterlib.to_predicate(_FROZEN_BASE)
   return [
@@ -298,7 +299,9 @@ def _frozen_base_variables(node: Any) -> list[nnx.Variable]:
   ]
 
 
-def _frozen_base_input_only(step: Callable[..., Any]) -> Callable[..., Any]:
+def _frozen_base_input_only(
+    step: Callable[Concatenate[nnx.Module, P], _R],
+) -> Callable[Concatenate[nnx.Module, P], _R]:
   """Wraps a step so `nnx.jit` does not return the model's frozen base.
 
   `nnx.jit` returns every Variable of its graph arguments, so without donating
@@ -315,7 +318,7 @@ def _frozen_base_input_only(step: Callable[..., Any]) -> Callable[..., Any]:
   """
 
   @functools.wraps(step)
-  def wrapped(model, *args, **kwargs):
+  def wrapped(model: nnx.Module, *args: P.args, **kwargs: P.kwargs) -> _R:
     frozen = _frozen_base_variables(model)
     inputs = [v.get_raw_value() for v in frozen]
     out = step(model, *args, **kwargs)
@@ -333,8 +336,8 @@ def _frozen_base_input_only(step: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def _restore_frozen_base(
-    jitted: Callable[..., Any], model: nnx.Module, cache_nnx_graph: bool
-) -> Callable[..., Any]:
+    jitted: Callable[P, _R], model: nnx.Module, cache_nnx_graph: bool
+) -> Callable[P, _R]:
   """Puts the frozen base arrays back after a `_frozen_base_input_only` step.
 
   The arrays are the same objects before and after every step, so other
@@ -353,7 +356,7 @@ def _restore_frozen_base(
   cached = _frozen_base_variables(model) if cache_nnx_graph else None
 
   @functools.wraps(jitted)
-  def call(*args, **kwargs):
+  def call(*args: P.args, **kwargs: P.kwargs) -> _R:
     frozen = cached if cached is not None else _frozen_base_variables(model)
     arrays = [v.get_raw_value() for v in frozen]
     try:
