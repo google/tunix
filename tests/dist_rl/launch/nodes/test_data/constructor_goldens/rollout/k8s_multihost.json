@@ -164,8 +164,10 @@
       "tunix.dist_rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler": {
         "kwargs": {
           "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()#2>",
+          "expected_accelerator": "Accelerator.TPU",
           "max_concurrency": 256,
           "mesh": null,
+          "pool_id": "worker:golden-rollout-1",
           "raiden_sync_delegate": null,
           "server_id": "golden-rollout-1",
           "tokenizer": "<tokenizer>"
@@ -258,7 +260,8 @@
             "max_num_seqs": null,
             "model": "Qwen/Qwen3-1.7B",
             "tokenizer": "/models/tokenizer",
-            "trust_remote_code": true
+            "trust_remote_code": true,
+            "worker_extension_cls": "tunix.dist_rl.worker.accelerator_info.VllmAcceleratorInfoExtension"
           },
           "eos_tokens": [
             151645,

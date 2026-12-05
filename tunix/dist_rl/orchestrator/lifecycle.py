@@ -91,6 +91,94 @@ class LifecycleDriver:
     with self._late_lock:
       return self._bring_up_failures_total
 
+  def _current_info_for_handle(
+      self,
+      worker_id: str,
+      handle: remote_execution.ActorHandle,
+  ) -> datatypes.WorkerInfo | None:
+    """Returns `WorkerInfo` if `worker_id` is still bound to `handle`, else None."""
+    try:
+      current_info = self._registry.info(worker_id)
+      current_handle = self._registry.handle(worker_id)
+    except KeyError:
+      return None
+    if current_handle is not handle:
+      return None
+    return current_info
+
+  def _sync_accelerator_info(
+      self,
+      worker_id: str,
+      handle: remote_execution.ActorHandle,
+      resp: datatypes.Response,
+  ) -> None:
+    """Stores verified `AcceleratorInfo` from a lifecycle response if present."""
+    acc_info = resp.metadata.get(datatypes.ACCELERATOR_INFO_METADATA_KEY)
+    if acc_info is None:
+      return
+    if not self._registry.set_accelerator_info(
+        worker_id, acc_info, expected_handle=handle
+    ):
+      raise RuntimeError(
+          f"worker {worker_id!r} was unregistered or re-registered"
+          " with a different handle during bring-up"
+      )
+
+  def _warn_missing_accelerator_info(
+      self, resolved_targets: Sequence[WorkerTarget]
+  ) -> None:
+    """Warns if any brought-up target completed without reporting AcceleratorInfo."""
+    for info, handle in resolved_targets:
+      current_info = self._current_info_for_handle(info.worker_id, handle)
+      if current_info is None:
+        # Lost or replaced handles are handled by `bring_up()`'s `set_status`
+        # or the late-registration reconciler.
+        continue
+      if current_info.accelerator_info is None:
+        # Unlisted TPU SKUs without runtime coordinates omit AcceleratorInfo so
+        # bring-up is never blocked; log loudly so missing telemetry is visible.
+        logging.warning(
+            "Worker %r completed bring-up without reporting metadata[%r];"
+            " its chips are omitted from cluster chip metrics.",
+            info.worker_id,
+            datatypes.ACCELERATOR_INFO_METADATA_KEY,
+        )
+
+  def _initialize_worker(self, target: WorkerTarget) -> WorkerTarget:
+    """Runs `initialize` on one worker and stores metadata + AcceleratorInfo."""
+    info, handle = target
+    t0 = time.monotonic()
+    resp = handle.submit("initialize")
+    metadata = {
+        k: resp.metadata[k] for k in _INIT_METADATA_KEYS if k in resp.metadata
+    }
+    if not self._registry.update_resources(
+        info.worker_id, metadata, expected_handle=handle
+    ):
+      raise RuntimeError(
+          f"worker {info.worker_id!r} was unregistered or re-registered"
+          " with a different handle during bring-up"
+      )
+    self._sync_accelerator_info(info.worker_id, handle, resp)
+    updated = self._current_info_for_handle(info.worker_id, handle)
+    if updated is None:
+      raise RuntimeError(
+          f"worker {info.worker_id!r} was unregistered or re-registered"
+          " with a different handle during bring-up"
+      )
+    logging.info(
+        "Lifecycle bring-up: worker %r finished initialize in %.2fs.",
+        info.worker_id,
+        time.monotonic() - t0,
+    )
+    return (updated, handle)
+
+  def _start_worker(self, target: WorkerTarget) -> None:
+    """Runs `start` on one worker and captures any updated AcceleratorInfo."""
+    info, handle = target
+    resp = handle.submit("start")
+    self._sync_accelerator_info(info.worker_id, handle, resp)
+
   def _run_bring_up_phases(
       self,
       resolved_targets: Sequence[WorkerTarget],
@@ -99,27 +187,6 @@ class LifecycleDriver:
       pre_compile_fn: PreCompileFn | None = None,
   ) -> None:
     """Runs initialize -> verify -> pre_compile_fn -> compile -> start."""
-
-    def _init_worker(target: WorkerTarget) -> None:
-      info, handle = target
-      t0 = time.monotonic()
-      resp = handle.submit("initialize")
-      metadata = {
-          k: resp.metadata[k] for k in _INIT_METADATA_KEYS if k in resp.metadata
-      }
-      if not self._registry.update_resources(
-          info.worker_id, metadata, expected_handle=handle
-      ):
-        raise RuntimeError(
-            f"worker {info.worker_id!r} was unregistered or re-registered"
-            " with a different handle during bring-up"
-        )
-      logging.info(
-          "Lifecycle bring-up: worker %r finished initialize in %.2fs.",
-          info.worker_id,
-          time.monotonic() - t0,
-      )
-
     worker_ids = [info.worker_id for info, _ in resolved_targets]
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=self._max_workers
@@ -131,12 +198,14 @@ class LifecycleDriver:
         logging.info(
             "Lifecycle bring-up: starting initialize for %s.", worker_ids
         )
-      list(pool.map(_init_worker, resolved_targets))
+      refreshed_targets = list(
+          pool.map(self._initialize_worker, resolved_targets)
+      )
       if self._verify_fn is not None:
-        self._verify_fn([info for info, _ in resolved_targets])
+        self._verify_fn([info for info, _ in refreshed_targets])
       per_worker_dummy: Mapping[str, Any] = {}
       if pre_compile_fn is not None:
-        resolved_dummies = pre_compile_fn(resolved_targets)
+        resolved_dummies = pre_compile_fn(refreshed_targets)
         if resolved_dummies is not None:
           per_worker_dummy = resolved_dummies
 
@@ -162,18 +231,15 @@ class LifecycleDriver:
       t_start = time.monotonic()
       if worker_ids:
         logging.info("Lifecycle bring-up: starting start for %s.", worker_ids)
-      list(
-          pool.map(
-              lambda target: target[1].submit("start"),
-              resolved_targets,
-          )
-      )
+      list(pool.map(self._start_worker, refreshed_targets))
       if worker_ids:
         logging.info(
             "Lifecycle bring-up: finished start for %s in %.2fs.",
             worker_ids,
             time.monotonic() - t_start,
         )
+
+    self._warn_missing_accelerator_info(refreshed_targets)
 
   def bring_up(
       self,
