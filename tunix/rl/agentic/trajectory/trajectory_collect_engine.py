@@ -21,11 +21,22 @@ multi-pair trajectory collection.
 """
 
 import asyncio
+from collections.abc import Sequence
 import copy
 import inspect
 import json
 import time
-from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import (
+    Any,
+    AsyncGenerator,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    TypeVar,
+)
 
 from absl import logging
 import numpy as np
@@ -39,6 +50,8 @@ from tunix.rl.agentic import utils
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
+from tunix.rl.agentic.trajectory import router_replay_assembler
+from tunix.rl.agentic.trajectory import tito_stream
 from tunix.rl.rollout import base_rollout
 
 BaseTaskEnv = base_environment.BaseTaskEnv
@@ -46,181 +59,14 @@ ConversationAgentBase = base_agent.ConversationAgentBase
 
 _SLOW_RESET_LOG_THRESHOLD_SECONDS = 30.0
 
-
-def encode_turn_routed_experts(
-    routed: np.ndarray,
-    encode_mode: packing.RoutedExpertsEncodeMode,
-    num_experts: Optional[int],
-    ep_enc: Optional[packing.RoutedExpertsWireEncoding],
-    prompt_routed: Optional[np.ndarray],
-    step_routed_pairs: Sequence[
-        Tuple[Optional[np.ndarray], Optional[np.ndarray]]
-    ],
-) -> Tuple[
-    np.ndarray,
-    Optional[packing.RoutedExpertsWireEncoding],
-    Optional[np.ndarray],
-    Optional[List[Tuple[Optional[np.ndarray], Optional[np.ndarray]]]],
-]:
-  """Pure worker-thread helper that encodes one turn's `routed_experts`.
-
-  Widens raw model output (including raw 0-based `uint8` arrays emitted by vLLM
-  when `num_experts <= 256`, which must never be passed to
-  `encode_routed_experts`
-  as `uint8` since `uint8` denotes already `+1`-shifted wire bytes) to `int16`
-  before encoding, and performs zero mutations on `TrajectoryCollectEngine` or
-  `Trajectory` state so an `asyncio.timeout` cancellation never partially
-  mutates
-  episode slices.
-
-  Args:
-    routed: Unbatched `(T, L, K)` integer array of raw expert IDs for this turn.
-    encode_mode: Configured wire encoding mode (`"auto"`, `"uint8"`, `"uint10"`,
-      or `"int16"`).
-    num_experts: Optional total expert count per MoE layer for bounds/tiering.
-    ep_enc: Active episode wire tier from earlier turns, or `None` on turn 0.
-    prompt_routed: Existing encoded `traj.prompt_routed_experts`, if any.
-    step_routed_pairs: Existing `(assistant_routed_experts, env_routed_experts)`
-      tuples for recorded steps prior to this turn.
-
-  Returns:
-    A 4-tuple `(encoded_turn, new_ep_enc, new_prompt, new_steps)` where
-    `new_prompt` and `new_steps` are non-`None` only when this turn promoted
-    `ep_enc` to a wider wire tier.
-  """
-  raw = np.asarray(routed)
-  if raw.dtype.kind not in ("i", "u"):
-    raise ValueError(
-        f"routed_experts must have an integer dtype, got {raw.dtype}."
-    )
-  if (
-      raw.size
-      and (raw.dtype.itemsize > 2 or raw.dtype == np.uint16)
-      and not (-32768 <= int(raw.min()) <= int(raw.max()) <= 32767)
-  ):
-    raise ValueError("routed_experts values exceed int16 range.")
-  raw_i16 = np.asarray(raw, dtype=np.int16)
-  if encode_mode == "auto" and num_experts is None and ep_enc != "int16":
-    logging.log_first_n(
-        logging.WARNING,
-        "Encoding routed_experts with routed_experts_encode_mode='auto'"
-        " and routed_experts_num_experts=None. For MoE models with >255"
-        " experts, set routed_experts_num_experts (or"
-        " routed_experts_encode_mode='uint10') to avoid re-encoding"
-        " earlier turns on mid-episode tier promotion and tier mismatches"
-        " across trajectories in a batch.",
-        1,
-    )
-  effective_mode: packing.RoutedExpertsEncodeMode = (
-      "int16" if ep_enc == "int16" else encode_mode
-  )
-  encoded = packing.encode_routed_experts(
-      raw_i16,
-      mode=effective_mode,
-      num_experts=num_experts,
-      batched=False,
-  )
-  turn_enc = packing.routed_experts_encoding(encoded, batched=False)
-  if ep_enc is None or ep_enc == turn_enc:
-    return encoded, turn_enc, None, None
-  if packing.widest_routed_encoding((ep_enc, turn_enc)) == ep_enc:
-    return (
-        packing.encode_routed_experts(raw_i16, mode=ep_enc, batched=False),
-        ep_enc,
-        None,
-        None,
-    )
-  # Rare safety-net branch: (a) triggers only when `mode="auto"` and
-  # `num_experts=None` encounters a wider expert ID on a later turn; (b)
-  # `num_experts` (recommended; see warning above) or an explicit tier pins the
-  # tier at turn 0, and under the default `auto`/`None` config `E <= 255` never
-  # promotes while `E >= 256` almost always reaches its final tier on turn 0
-  # because its `T * L * K` samples already span IDs `> 254`; (c) computing
-  # widened slices purely here and committing on the event-loop thread beats the
-  # naive alternative of keeping raw `int16` for the whole episode and encoding
-  # at exit (which doubles in-memory routing RAM across concurrent long-context
-  # episodes) while keeping `asyncio.timeout` cancellation atomic.
-  new_prompt = packing.encode_routed_experts(
-      prompt_routed,
-      mode=turn_enc,
-      batched=False,
-  )
-  new_steps = [
-      (
-          packing.encode_routed_experts(asst_r, mode=turn_enc, batched=False),
-          packing.encode_routed_experts(env_r, mode=turn_enc, batched=False),
-      )
-      for asst_r, env_r in step_routed_pairs
-  ]
-  return encoded, turn_enc, new_prompt, new_steps
+_T = TypeVar("_T")
 
 
-async def _encode_turn_routed_async(
-    engine: "TrajectoryCollectEngine", routed: np.ndarray
-) -> np.ndarray:
-  """Offloads turn router encoding to a worker thread and commits atomically."""
-  traj: agent_types.Trajectory = engine.agent.trajectory
-  prompt_routed = traj.prompt_routed_experts
-  step_pairs = [
-      (s.assistant_routed_experts, s.env_routed_experts) for s in traj.steps
-  ]
-  encoded, new_ep_enc, new_prompt, new_steps = await asyncio.to_thread(
-      encode_turn_routed_experts,
-      routed,
-      engine.routed_experts_encode_mode,
-      engine.routed_experts_num_experts,
-      engine._episode_routed_experts_encoding,  # pylint: disable=protected-access
-      prompt_routed,
-      step_pairs,
-  )
-  engine._episode_routed_experts_encoding = new_ep_enc  # pylint: disable=protected-access
-  if new_steps is not None:
-    traj.prompt_routed_experts = new_prompt
-    for step_obj, (asst_r, env_r) in zip(traj.steps, new_steps):
-      step_obj.assistant_routed_experts = asst_r
-      step_obj.env_routed_experts = env_r
-  return encoded
-
-
-def _concat_steps_topk(
-    steps: Sequence[agent_types.Step],
-    turn_lengths: Sequence[int],
-    total_len: int,
-) -> tuple[np.ndarray | None, np.ndarray | None]:
-  """Aligns per-turn `[n_sampled, k]` top-k arrays onto `conversation_tokens`."""
-  arrays = (
-      s.topk_token_ids if s.topk_token_ids is not None else s.topk_logprobs
-      for s in steps
-  )
-  first = next((a for a in arrays if a is not None), None)
-  if first is None:
-    return None, None
-  top_k = first.shape[-1]
-  ids = np.zeros((total_len, top_k), dtype=np.int32)
-  logps = np.full(ids.shape, -np.inf, dtype=np.float32)
-  pos = 0
-  has_tokens = False
-  for idx, (step, n_sampled) in enumerate(zip(steps, turn_lengths)):
-    if step.assistant_tokens is not None:
-      has_tokens = True
-      expected = (n_sampled, top_k)
-      if (
-          step.topk_token_ids is None
-          or step.topk_logprobs is None
-          or step.topk_token_ids.shape != expected
-          or step.topk_logprobs.shape != expected
-      ):
-        raise ValueError(
-            f"Step {idx} missing or mismatched top-k logprobs; expected"
-            f" {expected}."
-        )
-      ids[pos : pos + n_sampled] = step.topk_token_ids
-      logps[pos : pos + n_sampled] = step.topk_logprobs
-      pos += len(step.assistant_tokens)
-    if step.env_tokens is not None:
-      has_tokens = True
-      pos += len(step.env_tokens)
-  return (ids, logps) if has_tokens else (None, None)
+def _first_item(items: Optional[Sequence[_T]]) -> Optional[_T]:
+  """Returns `items[0]` when `items` is non-empty, or `None` otherwise."""
+  if items is None or len(items) == 0:
+    return None
+  return items[0]
 
 
 class TrajectoryCollectEngine:
@@ -348,8 +194,17 @@ class TrajectoryCollectEngine:
     )
     self.max_steps = getattr(self.env, "max_steps", 1)
     self.gamma = gamma
-    self.max_response_length = max_response_length
-    self._response_token_count = 0
+    if max_response_length is not None and (
+        isinstance(max_response_length, bool)
+        or not isinstance(max_response_length, (int, np.integer))
+    ):
+      raise ValueError(
+          "max_response_length must be an int or None, got"
+          f" {max_response_length!r}."
+      )
+    self.max_response_length: Optional[int] = (
+        int(max_response_length) if max_response_length is not None else None
+    )
     # Tokens the chat parser appends after each sampled assistant turn; probed
     # lazily from the parser (see `_assistant_suffix_len`).
     self._assistant_suffix_len_cache: Optional[int] = None
@@ -365,26 +220,24 @@ class TrajectoryCollectEngine:
     )
     self._start_ts: float = 0.0
     self._logged_clip_reasons: Set[str] = set()
-    self.filter_statuses = filter_statuses or {
-        agent_types.TrajectoryStatus.MAX_STEPS_REACHED,
-        agent_types.TrajectoryStatus.MAX_CONTEXT_LIMIT_REACHED,
-        agent_types.TrajectoryStatus.TIMEOUT,
-        agent_types.TrajectoryStatus.ENV_TIMEOUT,
-    }
+    self.filter_statuses: Set[agent_types.TrajectoryStatus] = (
+        set(filter_statuses)
+        if filter_statuses
+        else set(tito_stream.DEFAULT_FILTER_STATUSES)
+    )
 
     self.overlong_filter = overlong_filter
     self.perf_v2 = perf_v2 or perf_tracer_v2.NoopTracer()
-    self._assistant_turn_lengths: List[int] = []
-    self._cumulative_prompt_tokens: int = 0
-    self._current_step_initial_routed_experts: Optional[np.ndarray] = None
-    # Whether any turn so far returned routed experts.
-    self._has_routed_experts: bool = False
     # This turn's raw prefill routing as (rows, prefill_start,
     # prefill_num_context), persisted as-is on the turn's agent step.
     self._current_prefill: Optional[Tuple[np.ndarray, int, int]] = None
-    self._episode_routed_experts_encoding: Optional[
-        packing.RoutedExpertsWireEncoding
-    ] = None
+    # Created lazily on `_reset()` so `__init__` never probes `chat_parser`.
+    self._tito_stream: Optional[tito_stream.TitoTokenStream] = None
+    self._routing_assembler: router_replay_assembler.RouterReplayAssembler = (
+        self._create_routing_assembler()
+    )
+    self._untracked_assistant_turn_lengths: List[int] = []
+    self._untracked_response_token_count: int = 0
     self.env_time = {
         "reset_latency": 0.0,  # Wall-clock time (Total real-world time elapsed)
         "step_latency": [],  # List of per-step wall-clock times, ordered by step index
@@ -402,6 +255,48 @@ class TrajectoryCollectEngine:
           " provided. response length limits will not be enforced.",
           self.max_response_length,
       )
+
+  def _create_routing_assembler(
+      self,
+  ) -> router_replay_assembler.RouterReplayAssembler:
+    """Creates a fresh orthogonal MoE R3 assembler for untracked episodes."""
+    return router_replay_assembler.RouterReplayAssembler(
+        encode_mode=self.routed_experts_encode_mode,
+        num_experts=self.routed_experts_num_experts,
+    )
+
+  def _create_tito_stream(self) -> tito_stream.TitoTokenStream:
+    """Creates a fresh TITO token stream for tracked episodes."""
+    # Baseline `TrajectoryCollectEngine` tolerates `max_response_length <= 0`
+    # by ending immediately with `MAX_CONTEXT_LIMIT_REACHED` in
+    # `_check_and_set_context_limit_reached()`; keep `TitoTokenStream` strict
+    # on positive bounds.
+    stream_max_response_length: Optional[int] = (
+        self.max_response_length
+        if self.max_response_length is not None and self.max_response_length > 0
+        else None
+    )
+    return tito_stream.TitoTokenStream(
+        max_response_length=stream_max_response_length,
+        max_close_tokens=self._assistant_suffix_len(),
+        overlong_filter=self.overlong_filter,
+        filter_statuses=frozenset(self.filter_statuses),
+        routed_experts_encode_mode=self.routed_experts_encode_mode,
+        routed_experts_num_experts=self.routed_experts_num_experts,
+    )
+
+  @property
+  def _response_token_count(self) -> int:
+    if self._tito_stream is not None:
+      return self._tito_stream.response_token_count
+    return self._untracked_response_token_count
+
+  def _active_routing_assembler(
+      self,
+  ) -> router_replay_assembler.RouterReplayAssembler:
+    if self._tito_stream is not None:
+      return self._tito_stream.routing
+    return self._routing_assembler
 
   async def _run_with_timing(
       self, func: Callable[..., Any], *args, timeout: Optional[float] = None
@@ -440,51 +335,116 @@ class TrajectoryCollectEngine:
     self._logged_clip_reasons.add(reason)
     logging.warning("%s trajectory clipped: %s", self._debug_prefix, reason)
 
-  def _finalize_terminal_step_routing(self) -> None:
-    """Pad the terminal step's unrouted trailing tokens with unset routing.
+  def _project_routing_to_trajectory(
+      self,
+      assembler: router_replay_assembler.RouterReplayAssembler,
+      routing: router_replay_assembler.CommittedTurnRouting,
+      cur_step: agent_types.Step,
+  ) -> None:
+    """Projects committed R3 slices (and any promotions) onto `Trajectory`."""
+    steps = self.agent.trajectory.steps
+    if routing.promoted:
+      self.agent.trajectory.prompt_routed_experts = (
+          assembler.prompt_routed_experts
+      )
+      for step_obj, (asst_r, env_r) in zip(
+          steps[:-1], assembler.step_routings[:-1], strict=True
+      ):
+        step_obj.assistant_routed_experts = asst_r
+        step_obj.env_routed_experts = env_r
+    elif routing.prompt_routed_experts is not None:
+      self.agent.trajectory.prompt_routed_experts = (
+          routing.prompt_routed_experts
+      )
+    if len(steps) >= 2:
+      prev_step = steps[-2]
+      if routing.prev_assistant_routed_experts is not None:
+        prev_step.assistant_routed_experts = (
+            routing.prev_assistant_routed_experts
+        )
+      if routing.prev_env_routed_experts is not None:
+        prev_step.env_routed_experts = routing.prev_env_routed_experts
+    cur_step.assistant_routed_experts = routing.cur_assistant_routed_experts
 
-    Uses `UNSET_ROUTED_EXPERT` (`-1`) for raw `int16` and `0` for compact
-    `uint8`/`uint10`. In autoregressive sampling, vLLM routes P + G - 1 tokens;
-    the G-th token (plus any chat-parser suffix tokens and any terminal env
-    tokens when MAX_STEPS_REACHED terminates a turn with done=False) is only
-    routed if a subsequent turn prefills it. On episode termination, those
-    trailing tokens were never forwarded through a subsequent prefill. In causal
-    loss, targets are rolled by -1 and targets_segmentation is 0 at all suffix,
-    env, and past-end positions, so padding with unset routing has zero effect
-    on training loss.
-    """
-    if not self.agent.trajectory.steps:
-      return
-    final_step = self.agent.trajectory.steps[-1]
-    if final_step.assistant_routed_experts is None:
-      return
-    expert_shape = final_step.assistant_routed_experts.shape[1:]
-    pad_dtype = final_step.assistant_routed_experts.dtype
-    pad_fill = 0 if pad_dtype == np.uint8 else agent_types.UNSET_ROUTED_EXPERT
-    if final_step.assistant_tokens is not None and len(
-        final_step.assistant_routed_experts
-    ) < len(final_step.assistant_tokens):
-      missing = len(final_step.assistant_tokens) - len(
-          final_step.assistant_routed_experts
+  def _finalize_terminal_step_routing(self) -> None:
+    """Pad the terminal step's unrouted trailing tokens with unset routing."""
+    assembler = self._active_routing_assembler()
+    if assembler.finalize_terminal_routing() and self.agent.trajectory.steps:
+      asst_r, env_r = assembler.step_routings[-1]
+      last_step = self.agent.trajectory.steps[-1]
+      last_step.assistant_routed_experts = asst_r
+      if env_r is not None:
+        last_step.env_routed_experts = env_r
+
+  def _collect_policy_versions(self) -> Optional[List[int]]:
+    """Returns ordered per-turn policy versions across trajectory steps."""
+    step_versions = [
+        step.info["policy_version"]
+        for step in self.agent.trajectory.steps
+        if step.info and step.info.get("policy_version") is not None
+    ]
+    return step_versions or None
+
+  def _should_mask_out(self, status: agent_types.TrajectoryStatus) -> bool:
+    if self._tito_stream is not None:
+      return self._tito_stream.should_mask_out(status)
+    return self.overlong_filter and status in self.filter_statuses
+
+  def _build_token_mode_result(self) -> Dict[str, Any]:
+    """Builds the Token-mode dict from `TitoTokenStream` or untracked state."""
+    if self._tito_stream is not None:
+      tensors = self._tito_stream.finalize(status=self.agent.trajectory.status)
+      self.agent.trajectory.masked_out = tensors.masked_out
+      prompt_tokens = (
+          tensors.prompt_tokens
+          if tensors.prompt_tokens is not None
+          else self.agent.trajectory.prompt_tokens
       )
-      pad = np.full(
-          (missing,) + expert_shape,
-          pad_fill,
-          dtype=pad_dtype,
-      )
-      final_step.assistant_routed_experts = np.concatenate(
-          [final_step.assistant_routed_experts, pad], axis=0
-      )
-    if (
-        final_step.env_tokens is not None
-        and len(final_step.env_tokens) > 0
-        and final_step.env_routed_experts is None
-    ):
-      final_step.env_routed_experts = np.full(
-          (len(final_step.env_tokens),) + expert_shape,
-          pad_fill,
-          dtype=pad_dtype,
-      )
+      result: Dict[str, Any] = {
+          "conversation_text": self.agent.chat_completions,
+          "prompt_tokens": prompt_tokens,
+          "conversation_tokens": tensors.conversation_tokens,
+          "conversation_masks": tensors.conversation_masks,
+          "assistant_turn_lengths": tensors.assistant_turn_lengths,
+          "status": self.agent.trajectory.status.name,
+          "trajectory_reward": self.agent.trajectory.reward,
+          "env_time": self.env_time,
+          "reward_time": self.reward_time,
+          "old_logprobs": tensors.old_logprobs,
+          "old_topk_token_ids": tensors.old_topk_token_ids,
+          "old_topk_logprobs": tensors.old_topk_logprobs,
+          "routed_experts": tensors.routed_experts,
+          "policy_versions": tensors.policy_versions,
+          "original_input": self.agent.trajectory.task,
+          "group_id": self.env.extra_kwargs.get("group_id"),
+      }
+      if tensors.prompt_length is not None:
+        result["prompt_length"] = tensors.prompt_length
+      return result
+
+    masked_out = self._should_mask_out(self.agent.trajectory.status)
+    self.agent.trajectory.masked_out = masked_out
+    result = {
+        "conversation_text": self.agent.chat_completions,
+        "prompt_tokens": self.agent.trajectory.prompt_tokens,
+        "conversation_tokens": np.array([], dtype=np.int32),
+        "conversation_masks": np.array([], dtype=np.int32),
+        "assistant_turn_lengths": list(self._untracked_assistant_turn_lengths),
+        "status": self.agent.trajectory.status.name,
+        "trajectory_reward": self.agent.trajectory.reward,
+        "env_time": self.env_time,
+        "reward_time": self.reward_time,
+        "old_logprobs": None,
+        "old_topk_token_ids": None,
+        "old_topk_logprobs": None,
+        "routed_experts": self._routing_assembler.assemble(),
+        "policy_versions": self._collect_policy_versions(),
+        "original_input": self.agent.trajectory.task,
+        "group_id": self.env.extra_kwargs.get("group_id"),
+    }
+    if self.agent.trajectory.prompt_length is not None:
+      result["prompt_length"] = self.agent.trajectory.prompt_length
+    return result
 
   def _resolve_policy_version(self) -> Optional[int]:
     """Resolves policy version from `self.policy_version` or `env.task`.
@@ -498,15 +458,6 @@ class TrajectoryCollectEngine:
     if isinstance(task, dict):
       return task.get("policy_version")
     return None
-
-  def _collect_policy_versions(self) -> Optional[List[int]]:
-    """Returns the ordered per-turn policy versions across trajectory steps."""
-    step_versions = [
-        step.info["policy_version"]
-        for step in self.agent.trajectory.steps
-        if step.info and step.info.get("policy_version") is not None
-    ]
-    return step_versions or None
 
   def _sync_trajectory_metadata(
       self,
@@ -613,11 +564,9 @@ class TrajectoryCollectEngine:
       step: Optional[agent_types.Step],
   ) -> None:
     """Writes an agent turn step (2*i + 1) live to trajectory_store."""
-    policy_version = self._resolve_policy_version()
-    if step is not None and policy_version is not None:
-      step.info["policy_version"] = policy_version
     if self.trajectory_store is None or self.metadata is None or step is None:
       return
+    policy_version = self._resolve_policy_version()
     try:
       # Use `trajectory.step_idx` (incremented once per `_one_step()` entry)
       # rather than `len(trajectory.steps)` because `update_from_model()` has
@@ -757,167 +706,7 @@ class TrajectoryCollectEngine:
           for step in self.agent.trajectory.steps
       ]
     elif mode == "Token":
-      # flatten all steps into single batch dict
-      conversation_tokens, conversation_masks, logprobs = [], [], []
-      routed_experts = []
-      prompt_tokens = getattr(self.agent.trajectory, "prompt_tokens", [])
-      has_routed_experts = getattr(
-          self.agent.trajectory, "prompt_routed_experts", None
-      ) is not None or any(
-          getattr(step, "assistant_routed_experts", None) is not None
-          or getattr(step, "env_routed_experts", None) is not None
-          for step in self.agent.trajectory.steps
-      )
-
-      for idx, step in enumerate(self.agent.trajectory.steps):
-        # Keep tokens/masks/logprobs/routed_experts appended in lockstep.
-        assistant_tokens = getattr(step, "assistant_tokens", None)
-        env_tokens = getattr(step, "env_tokens", None)
-        step_logprobs = getattr(step, "logprobs", None)
-        step_routed = getattr(step, "assistant_routed_experts", None)
-        step_env_routed = getattr(step, "env_routed_experts", None)
-        if assistant_tokens is not None:
-          conversation_tokens.append(assistant_tokens)
-          conversation_masks.append(step.assistant_masks)
-          if step_logprobs is not None:
-            assert len(step_logprobs) == len(assistant_tokens), (
-                f"Logprobs length {len(step_logprobs)} does not match assistant"
-                f" tokens length {len(assistant_tokens)}"
-            )
-            logprobs.append(step_logprobs)
-          else:
-            logprobs.append(np.zeros(len(assistant_tokens)))
-          if has_routed_experts:
-            if step_routed is None:
-              raise ValueError(
-                  f"Step {idx} has assistant_tokens (len"
-                  f" {len(assistant_tokens)}) but missing"
-                  " assistant_routed_experts while routed_experts is active."
-              )
-            if len(step_routed) != len(assistant_tokens):
-              raise ValueError(
-                  f"Step {idx} assistant_routed_experts length"
-                  f" {len(step_routed)} does not match assistant_tokens length"
-                  f" {len(assistant_tokens)}."
-              )
-            routed_experts.append(np.asarray(step_routed))
-        if env_tokens is not None:
-          conversation_tokens.append(env_tokens)
-          conversation_masks.append(step.env_masks)
-          logprobs.append(np.zeros(len(env_tokens)))
-          if has_routed_experts:
-            if step_env_routed is None:
-              raise ValueError(
-                  f"Step {idx} has env_tokens (len {len(env_tokens)}) but"
-                  " missing env_routed_experts while routed_experts is active."
-              )
-            if len(step_env_routed) != len(env_tokens):
-              raise ValueError(
-                  f"Step {idx} env_routed_experts length"
-                  f" {len(step_env_routed)} does not match env_tokens length"
-                  f" {len(env_tokens)}."
-              )
-            routed_experts.append(np.asarray(step_env_routed))
-
-      conversation_tokens = [
-          np.asarray(tokens)
-          for tokens in conversation_tokens
-          if len(tokens) > 0
-      ]
-      conversation_masks = [
-          np.asarray(masks) for masks in conversation_masks if len(masks) > 0
-      ]
-      logprobs = [
-          np.asarray(step_logprobs)
-          for step_logprobs in logprobs
-          if len(step_logprobs) > 0
-      ]
-      conversation_masks = (
-          np.concatenate(conversation_masks, axis=0)
-          if conversation_masks
-          else np.array([], dtype=np.int32)
-      )
-      conversation_tokens = (
-          np.concatenate(conversation_tokens, axis=0)
-          if conversation_tokens
-          else np.array([], dtype=np.int32)
-      )
-      final_masks = (
-          np.zeros_like(conversation_masks)
-          if self.agent.trajectory.masked_out
-          else conversation_masks
-      )
-
-      final_routed_experts = None
-      if has_routed_experts:
-        prompt_routed = getattr(
-            self.agent.trajectory, "prompt_routed_experts", None
-        )
-        sample_arr = next(
-            iter(routed_experts),
-            prompt_routed,
-        )
-        sample_shape, sample_dtype = (
-            (sample_arr.shape[1:], sample_arr.dtype)
-            if sample_arr is not None
-            else ((0, 0), np.int16)
-        )
-        prompt_len = self.agent.trajectory.prompt_length or 0
-        if prompt_len > 0:
-          if prompt_routed is None:
-            raise ValueError(
-                f"Trajectory has prompt_tokens (len {prompt_len}) but missing"
-                " prompt_routed_experts while routed_experts is active."
-            )
-          if getattr(prompt_routed, "shape", (0,))[0] != prompt_len:
-            raise ValueError(
-                "prompt_routed_experts shape"
-                f" {getattr(prompt_routed, 'shape', None)} does not match"
-                f" prompt_tokens length {prompt_len}."
-            )
-          prompt_routed_arr = np.asarray(prompt_routed)
-        else:
-          prompt_routed_arr = np.zeros((0,) + sample_shape, dtype=sample_dtype)
-
-        final_routed_experts = np.concatenate(
-            [prompt_routed_arr, *routed_experts],
-            axis=0,
-            dtype=sample_dtype,
-            casting="no",
-        )
-
-      old_topk_ids, old_topk_logps = _concat_steps_topk(
-          self.agent.trajectory.steps,
-          self._assistant_turn_lengths,
-          len(conversation_tokens),
-      )
-      result = {
-          "conversation_text": self.agent.chat_completions,
-          "prompt_tokens": prompt_tokens,
-          "conversation_tokens": conversation_tokens,
-          "conversation_masks": final_masks,
-          # Kept apart from `conversation_masks`, which the overlong filter
-          # zeroes, so consumers still see how long a masked-out rollout's
-          # turns ran.
-          "assistant_turn_lengths": list(self._assistant_turn_lengths),
-          "status": self.agent.trajectory.status.name,
-          "trajectory_reward": self.agent.trajectory.reward,
-          "env_time": self.env_time,
-          "reward_time": self.reward_time,
-          "old_logprobs": (
-              np.concatenate(logprobs, axis=0) if logprobs else None
-          ),
-          "old_topk_token_ids": old_topk_ids,
-          "old_topk_logprobs": old_topk_logps,
-          "routed_experts": final_routed_experts,
-          "policy_versions": self._collect_policy_versions(),
-          "original_input": self.agent.trajectory.task,
-          "group_id": self.env.extra_kwargs.get("group_id"),
-      }
-      if self.agent.trajectory.prompt_length is not None:
-        # Lets training unpad left-padded first-turn prompt tokens by length.
-        result["prompt_length"] = self.agent.trajectory.prompt_length
-      return result
+      return self._build_token_mode_result()
     elif mode == "Conversation":
       # return raw conversation history
       return self.agent.chat_completions
@@ -1003,15 +792,17 @@ class TrajectoryCollectEngine:
     self.agent.trajectory.masked_out = None
     self.agent.trajectory.prompt_tokens = []
     self.agent.trajectory.prompt_length = None
+    self.agent.trajectory.prompt_routed_experts = None
     self.agent.trajectory.env_time = {}
     self.agent.trajectory.reward_time = {}
-    self._response_token_count = 0
-    self._assistant_turn_lengths = []
-    self._cumulative_prompt_tokens = 0
-    self._current_step_initial_routed_experts = None
-    self._has_routed_experts = False
     self._current_prefill = None
-    self._episode_routed_experts_encoding = None
+    self._untracked_assistant_turn_lengths = []
+    self._untracked_response_token_count = 0
+    if self._tracks_tokens:
+      self._tito_stream = self._create_tito_stream()
+    else:
+      self._tito_stream = None
+      self._routing_assembler = self._create_routing_assembler()
     self.env_time = {
         "reset_latency": 0.0,
         "step_latency": [],
@@ -1129,11 +920,18 @@ class TrajectoryCollectEngine:
 
   def _check_and_set_context_limit_reached(self) -> bool:
     """Returns True and updates trajectory status if response budget is exhausted."""
-    if (
-        self.max_response_length is not None
-        and self._response_token_count + self._assistant_suffix_len()
-        >= self.max_response_length
-    ):
+    if self.max_response_length is None:
+      exhausted = False
+    elif self.max_response_length <= 0:
+      exhausted = True
+    elif self._tito_stream is not None:
+      remaining = self._tito_stream.remaining_generation_budget()
+      exhausted = remaining is not None and remaining <= 0
+    else:
+      exhausted = (
+          self._untracked_response_token_count >= self.max_response_length
+      )
+    if exhausted:
       self.agent.trajectory.status = (
           agent_types.TrajectoryStatus.MAX_CONTEXT_LIMIT_REACHED
       )
@@ -1197,42 +995,22 @@ class TrajectoryCollectEngine:
     finally:
       self._record_env_step(cur_step)
 
-  async def _on_model_interact(
+  async def _invoke_model_call(
       self,
-  ) -> Tuple[Any, agent_types.Step]:
-    """Executes model call, updates agent, and populates model-side step fields."""
-    max_generation_steps = (
-        self.max_response_length
-        - self._response_token_count
-        - self._assistant_suffix_len()
-        if self.max_response_length is not None
-        else None
-    )
-    logging.debug("%s model_call starting", self._debug_prefix)
-
-    chat_input = self.agent.chat_completions
-    call_kwargs = dict(self.model_call_kwargs)
-    if self._tracks_tokens and self.agent.trajectory.steps:
-      chat_input = None  # later turn: recorded ids, not re-encoded text
-      call_kwargs["prompt_token_ids"] = utils.continuation_prompt_tokens(
-          self.agent.trajectory
-      )
-
+      chat_input: Any,
+      *,
+      max_generation_steps: Optional[int],
+      call_kwargs: Dict[str, Any],
+  ) -> base_rollout.RolloutOutput:
+    """Invokes `self.model_call` directly (async) or via default executor."""
     model_call_fn = self.model_call
     is_async = inspect.iscoroutinefunction(model_call_fn) or (
         hasattr(model_call_fn, "__call__")
-        and inspect.iscoroutinefunction(
-            getattr(model_call_fn, "__call__")
-        )
+        and inspect.iscoroutinefunction(getattr(model_call_fn, "__call__"))
     )
-    if self._cumulative_prompt_tokens > 0:
-      call_kwargs["routed_experts_prompt_start"] = (
-          self._cumulative_prompt_tokens
-      )
-
     if is_async:
       try:
-        rollout_output = await model_call_fn(  # pyrefly: ignore[not-async]
+        return await model_call_fn(  # pyrefly: ignore[not-async]
             chat_input,
             self.env,
             max_generation_steps=max_generation_steps,
@@ -1241,138 +1019,29 @@ class TrajectoryCollectEngine:
       except Exception as e:
         logging.exception("Caught exception inside async model_call: %s", e)
         raise
-    else:
 
-      def _safe_model_call():
-        try:
-          return model_call_fn(
-              chat_input,
-              self.env,
-              max_generation_steps=max_generation_steps,
-              **call_kwargs,
-          )
-        except Exception as e:
-          logging.exception("Caught exception inside model_call: %s", e)
-          raise
+    def _safe_model_call():
+      try:
+        return model_call_fn(
+            chat_input,
+            self.env,
+            max_generation_steps=max_generation_steps,
+            **call_kwargs,
+        )
+      except Exception as e:
+        logging.exception("Caught exception inside model_call: %s", e)
+        raise
 
-      rollout_output = await asyncio.get_running_loop().run_in_executor(
-          None,
-          _safe_model_call,
-      )
-    logging.debug("%s model_call done", self._debug_prefix)
-
-    if self._tracks_tokens:
-      if rollout_output.prompt_lengths is None:
-        raise ValueError(
-            "model_call must return RolloutOutput.prompt_lengths when tokenizer"
-            " and chat_parser are provided"
-        )
-      if not self.agent.trajectory.steps:
-        # The owned first-turn prompt; later turns replay exactly these ids.
-        self.agent.trajectory.prompt_tokens = (
-            rollout_output.left_padded_prompt_tokens[0]
-        )
-        self.agent.trajectory.prompt_length = int(
-            rollout_output.prompt_lengths[0]
-        )
-        # Prompt ids are only known now; upsert step 0 to include them.
-        self._record_task_step()
-      else:
-        echoed = packing.unpad_prompt(
-            rollout_output.left_padded_prompt_tokens[0],
-            rollout_output.prompt_lengths[0],
-        )
-        if not np.array_equal(echoed, call_kwargs["prompt_token_ids"]):
-          raise ValueError("later-turn prompt differs from recorded history")
-
-    self._current_step_initial_routed_experts = None
-    self._current_prefill = None
-    routed = (
-        rollout_output.routed_experts[0]
-        if rollout_output.routed_experts
-        else None
+    return await asyncio.get_running_loop().run_in_executor(
+        None,
+        _safe_model_call,
     )
-    # Mirror `collect(mode="Token")`: once any turn is routed, every turn must
-    # be. Fail at the offending turn rather than when building the batch.
-    if routed is None:
-      if self._has_routed_experts:
-        raise ValueError(
-            "model_call returned no routed_experts at turn"
-            f" {self.agent.trajectory.step_idx} after earlier turns did."
-        )
-    elif self.agent.trajectory.steps and not self._has_routed_experts:
-      raise ValueError(
-          "model_call first returned routed_experts at turn"
-          f" {self.agent.trajectory.step_idx}; earlier turns and the prompt"
-          " have no routing."
-      )
 
-    if routed is not None and not self.agent.trajectory.steps:
-      init_routed = await _encode_turn_routed_async(self, routed)
-      prompt_len = self.agent.trajectory.prompt_length or 0
-      self.agent.trajectory.prompt_routed_experts = (  # pyrefly: ignore[missing-attribute]
-          init_routed[:prompt_len]
-      )
-      self._has_routed_experts = True
-      self._current_prefill = (init_routed, 0, prompt_len)
-      self._cumulative_prompt_tokens = init_routed.shape[0]
-      self._current_step_initial_routed_experts = init_routed[prompt_len:]
-    elif routed is not None:
-      delta_routed = await _encode_turn_routed_async(self, routed)
-      prev_step = self.agent.trajectory.steps[-1]
-      needed_asst = 0
-      if (
-          prev_step.assistant_tokens is not None
-          and prev_step.assistant_routed_experts is not None
-      ):
-        needed_asst = max(
-            0,
-            len(prev_step.assistant_tokens)
-            - len(prev_step.assistant_routed_experts),
-        )
-        if needed_asst > 0:
-          if len(delta_routed) < needed_asst:
-            raise ValueError(
-                f"Insufficient delta_routed length {len(delta_routed)} to"
-                f" stitch {needed_asst} trailing assistant tokens at step"
-                f" {len(self.agent.trajectory.steps) - 1}."
-            )
-          prev_step.assistant_routed_experts = np.concatenate(
-              [prev_step.assistant_routed_experts, delta_routed[:needed_asst]],
-              axis=0,
-          )
-      num_env = (
-          len(prev_step.env_tokens) if prev_step.env_tokens is not None else 0
-      )
-      if num_env > 0:
-        prev_step.env_routed_experts = delta_routed[
-            needed_asst : needed_asst + num_env
-        ]
-        if len(prev_step.env_routed_experts) != num_env:
-          raise ValueError(
-              "Mismatch between captured env_routed_experts length "
-              f"{len(prev_step.env_routed_experts)} and env_tokens length "
-              f"{num_env} at step {len(self.agent.trajectory.steps) - 1}."
-          )
-      # The store keeps the raw delta on this turn's step (append-only); the
-      # in-memory split above only updates `prev_step` for Token/Steps modes.
-      self._current_prefill = (
-          delta_routed,
-          self._cumulative_prompt_tokens,
-          needed_asst + num_env,
-      )
-      self._current_step_initial_routed_experts = delta_routed[
-          needed_asst + num_env :
-      ]
-      self._cumulative_prompt_tokens += delta_routed.shape[0]
-
-    sampled_tokens = (
-        len(rollout_output.tokens[0]) if rollout_output.tokens else 0
-    )
-    self._assistant_turn_lengths.append(sampled_tokens)
-    self._response_token_count += sampled_tokens
-
-    action = self.agent.update_from_model(rollout_output.text[0]).action
+  def _apply_agent_model_update(
+      self, response_text: str
+  ) -> Tuple[Any, agent_types.Step]:
+    """Calls `agent.update_from_model` and checks exactly one Step was added."""
+    action = self.agent.update_from_model(response_text).action
     # `step_idx` is tracked separately from `len(steps)`, so verify that
     # `update_from_model()` appended exactly one step, at `steps[step_idx]`.
     step_idx = self.agent.trajectory.step_idx
@@ -1383,43 +1052,193 @@ class TrajectoryCollectEngine:
           f" len(trajectory.steps)={num_steps} after update_from_model(); the"
           " agent must append exactly one Step per turn."
       )
-    cur_step = self.agent.trajectory.steps[step_idx]
-    if rollout_output.logprobs is not None:
-      cur_step.logprobs = rollout_output.logprobs[0]
-    if rollout_output.topk_token_ids is not None:
-      cur_step.topk_token_ids = rollout_output.topk_token_ids[0]
-    if rollout_output.topk_logprobs is not None:
-      cur_step.topk_logprobs = rollout_output.topk_logprobs[0]
-    if self._current_step_initial_routed_experts is not None:
-      cur_step.assistant_routed_experts = (
-          self._current_step_initial_routed_experts
+    return action, self.agent.trajectory.steps[step_idx]
+
+  async def _on_tracked_model_interact(
+      self, call_kwargs: Dict[str, Any]
+  ) -> Tuple[Any, agent_types.Step]:
+    """Executes one TITO-tracked turn and commits atomically via `TitoTokenStream`."""
+    assert self._tito_stream is not None
+    stream = self._tito_stream
+    plan = stream.plan_turn()
+    chat_input = self.agent.chat_completions
+    if plan.prompt_token_ids is not None:
+      chat_input = None  # later turn: recorded ids, not re-encoded text
+      call_kwargs["prompt_token_ids"] = plan.prompt_token_ids
+    if plan.routed_experts_prompt_start > 0:
+      call_kwargs["routed_experts_prompt_start"] = (
+          plan.routed_experts_prompt_start
       )
-    if self._tracks_tokens and rollout_output.tokens:
+
+    rollout_output = await self._invoke_model_call(
+        chat_input,
+        max_generation_steps=plan.max_generation_steps,
+        call_kwargs=call_kwargs,
+    )
+    logging.debug("%s model_call done", self._debug_prefix)
+
+    if rollout_output.prompt_lengths is None:
+      raise ValueError(
+          "model_call must return RolloutOutput.prompt_lengths when tokenizer"
+          " and chat_parser are provided"
+      )
+
+    routed = _first_item(rollout_output.routed_experts)
+    raw_tokens = _first_item(rollout_output.tokens)
+    sampled_tokens = (
+        packing.as_token_ids(raw_tokens)
+        if raw_tokens is not None
+        else np.zeros((0,), dtype=np.int32)
+    )
+    echoed_prompt_tokens = rollout_output.left_padded_prompt_tokens[0]
+    echoed_prompt_length = int(rollout_output.prompt_lengths[0])
+    routed_token_count: Optional[int] = None
+    if routed is not None:
+      if not routed.shape:
+        raise ValueError(
+            "routed_experts must have at least 1 dimension, got shape"
+            f" {routed.shape}."
+        )
+      routed_token_count = int(routed.shape[0])
+    # Validate echo, routing presence, and R3 row bounds before offloading R3
+    # encoding or mutating agent/trajectory state via `update_from_model()`.
+    stream.validate_turn_echo(
+        plan=plan,
+        echoed_prompt_tokens=echoed_prompt_tokens,
+        echoed_prompt_length=echoed_prompt_length,
+        has_routed_experts=routed is not None,
+        routed_token_count=routed_token_count,
+        sampled_token_count=(
+            int(sampled_tokens.size) if routed is not None else None
+        ),
+    )
+
+    encoded_routing: router_replay_assembler.EncodedTurnRouting | None = None
+    if routed is not None:
+      encoded_routing = await asyncio.to_thread(
+          stream.routing.encode_pure, routed
+      )
+
+    # Compute assistant turn-closure suffix and validate/commit the turn
+    # atomically before mutating agent chat history or trajectory steps.
+    missing_close = np.zeros((0,), dtype=np.int32)
+    if raw_tokens is not None:
       assert self.chat_parser is not None
-      assistant_message = utils.get_recent_assistant_message(
-          self.agent.chat_completions
+      updated_tokens, n_append = self.chat_parser.update_assistant_end_tokens(
+          raw_tokens
       )
-      if assistant_message:
-        updated_tokens, n_append = self.chat_parser.update_assistant_end_tokens(
-            rollout_output.tokens[0]
-        )
-        cur_step.assistant_tokens = utils.assistant_with_suffix(
-            rollout_output.tokens[0], updated_tokens, n_append
-        )
-        # Sampled tokens were counted after the model call; count the suffix.
-        self._response_token_count += n_append
-        cur_step.assistant_masks = np.concatenate(
-            [
-                np.ones(len(rollout_output.tokens[0]), dtype=np.int32),
-                np.zeros(n_append, dtype=np.int32),
-            ],
-            axis=0,
-        )
-        if cur_step.logprobs is not None:
-          cur_step.logprobs = np.concatenate(
-              [cur_step.logprobs, np.zeros(n_append, dtype=np.float32)],
-              axis=0,
-          )
+      full_assistant = utils.assistant_with_suffix(
+          raw_tokens, updated_tokens, n_append
+      )
+      missing_close = full_assistant[sampled_tokens.size :]
+
+    committed = stream.commit_turn(
+        plan=plan,
+        echoed_prompt_tokens=echoed_prompt_tokens,
+        echoed_prompt_length=echoed_prompt_length,
+        sampled_token_ids=sampled_tokens,
+        missing_close_token_ids=missing_close,
+        sampled_logprobs=_first_item(rollout_output.logprobs),
+        topk_token_ids=_first_item(rollout_output.topk_token_ids),
+        topk_logprobs=_first_item(rollout_output.topk_logprobs),
+        encoded_routing=encoded_routing,
+        policy_version=self._resolve_policy_version(),
+    )
+    action, cur_step = self._apply_agent_model_update(rollout_output.text[0])
+    if committed.prompt_tokens is not None:
+      self.agent.trajectory.prompt_tokens = committed.prompt_tokens
+      self.agent.trajectory.prompt_length = committed.prompt_length
+    cur_step.assistant_tokens = committed.assistant_tokens
+    cur_step.assistant_masks = committed.assistant_masks
+    if committed.logprobs is not None:
+      cur_step.logprobs = committed.logprobs
+    if committed.topk_token_ids is not None:
+      cur_step.topk_token_ids = committed.topk_token_ids
+    if committed.topk_logprobs is not None:
+      cur_step.topk_logprobs = committed.topk_logprobs
+    if committed.policy_version is not None:
+      cur_step.info["policy_version"] = committed.policy_version
+    if committed.routing is not None:
+      self._current_prefill = committed.routing.prefill_record
+      self._project_routing_to_trajectory(
+          stream.routing, committed.routing, cur_step
+      )
+    if plan.turn_idx == 0:
+      # Prompt ids are only known now; upsert step 0 to include them.
+      self._record_task_step()
+    return action, cur_step
+
+  async def _on_untracked_model_interact(
+      self, call_kwargs: Dict[str, Any]
+  ) -> Tuple[Any, agent_types.Step]:
+    """Executes one non-token-tracked turn (no tokenizer or chat_parser)."""
+    max_generation_steps = (
+        self.max_response_length - self._untracked_response_token_count
+        if self.max_response_length is not None
+        else None
+    )
+    if self._routing_assembler.cumulative_routed_tokens > 0:
+      call_kwargs["routed_experts_prompt_start"] = (
+          self._routing_assembler.cumulative_routed_tokens
+      )
+    rollout_output = await self._invoke_model_call(
+        self.agent.chat_completions,
+        max_generation_steps=max_generation_steps,
+        call_kwargs=call_kwargs,
+    )
+    logging.debug("%s model_call done", self._debug_prefix)
+
+    routed = _first_item(rollout_output.routed_experts)
+    self._routing_assembler.validate_presence(
+        has_routed_experts=routed is not None
+    )
+    encoded_routing: router_replay_assembler.EncodedTurnRouting | None = None
+    if routed is not None:
+      encoded_routing = await asyncio.to_thread(
+          self._routing_assembler.encode_pure, routed
+      )
+
+    raw_tokens = _first_item(rollout_output.tokens)
+    action, cur_step = self._apply_agent_model_update(rollout_output.text[0])
+    sampled_logprobs = _first_item(rollout_output.logprobs)
+    topk_ids = _first_item(rollout_output.topk_token_ids)
+    topk_lps = _first_item(rollout_output.topk_logprobs)
+    policy_version = self._resolve_policy_version()
+    if sampled_logprobs is not None:
+      cur_step.logprobs = sampled_logprobs
+    if topk_ids is not None:
+      cur_step.topk_token_ids = topk_ids
+    if topk_lps is not None:
+      cur_step.topk_logprobs = topk_lps
+    if policy_version is not None:
+      cur_step.info["policy_version"] = policy_version
+
+    committed_routing = self._routing_assembler.commit_untracked_turn(
+        encoded_routing=encoded_routing,
+        prompt_len=self.agent.trajectory.prompt_length or 0,
+    )
+    if committed_routing is not None:
+      self._current_prefill = committed_routing.prefill_record
+      self._project_routing_to_trajectory(
+          self._routing_assembler, committed_routing, cur_step
+      )
+    n_sampled = len(raw_tokens) if raw_tokens is not None else 0
+    self._untracked_assistant_turn_lengths.append(n_sampled)
+    self._untracked_response_token_count += n_sampled
+    return action, cur_step
+
+  async def _on_model_interact(
+      self,
+  ) -> Tuple[Any, agent_types.Step]:
+    """Executes model call, updates agent, and populates model-side step fields."""
+    logging.debug("%s model_call starting", self._debug_prefix)
+    call_kwargs = dict(self.model_call_kwargs)
+    self._current_prefill = None
+
+    if self._tracks_tokens:
+      action, cur_step = await self._on_tracked_model_interact(call_kwargs)
+    else:
+      action, cur_step = await self._on_untracked_model_interact(call_kwargs)
 
     logging.debug(
         "%s Agent Action:\n%s",
@@ -1505,6 +1324,7 @@ class TrajectoryCollectEngine:
       # Terminal-step environment messages are not appended to the response
       # token stream when the step ends the trajectory.
       if env_messages and not done and not step_timed_out:
+        assert self._tito_stream is not None
         e_tokens, e_masks = utils.tokenize_and_generate_masks(
             env_messages,
             tokenizer=self.tokenizer,
@@ -1512,13 +1332,12 @@ class TrajectoryCollectEngine:
             contains_first_msg=False,
             contains_generation_msg=True,
         )
-        if (
-            self.max_response_length is not None
-            and self._response_token_count
-            + len(e_tokens)
-            + self._assistant_suffix_len()
-            >= self.max_response_length
-        ):
+        env_tokens_arr = np.asarray(e_tokens, dtype=np.int32)
+        env_masks_arr = np.asarray(e_masks, dtype=np.int32)
+        if self._tito_stream.commit_env_tokens(env_tokens_arr, env_masks_arr):
+          cur_step.env_tokens = env_tokens_arr
+          cur_step.env_masks = env_masks_arr
+        else:
           # The observation would leave no room for a following assistant turn
           # (including its parser suffix). End here without recording it (env
           # tokens are loss-masked anyway) so the completion stays within the
@@ -1528,10 +1347,6 @@ class TrajectoryCollectEngine:
           )
           self._log_trajectory_clip("MAX_CONTEXT_LIMIT_REACHED")
           done = True
-        else:
-          cur_step.env_tokens = np.array(e_tokens)
-          cur_step.env_masks = np.array(e_masks)
-          self._response_token_count += len(e_tokens)
 
       self._record_turn(cur_step, terminal=done or step_timed_out)
 
@@ -1556,10 +1371,7 @@ class TrajectoryCollectEngine:
     """
     self._finalize_terminal_step_routing()
 
-    masked_out = bool(
-        self.overlong_filter
-        and self.agent.trajectory.status in self.filter_statuses
-    )
+    masked_out = self._should_mask_out(self.agent.trajectory.status)
     self.agent.trajectory.masked_out = masked_out
     if not masked_out:
       await self._append_final_reward()
