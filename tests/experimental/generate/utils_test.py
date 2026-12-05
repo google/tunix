@@ -487,6 +487,50 @@ class CacheSizingTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "memory_stats"):
         utils.resolve_max_device_size_gib(0.5, mesh)
 
+  def test_resolve_max_device_size_gib_fixed_size_checks_utilization_headroom(
+      self,
+  ):
+    mesh = _create_mesh((1,), ("tp",))
+    devices = [
+        _FakeDevice({"bytes_limit": 4 * _GIB, "bytes_in_use": 1 * _GIB}),
+        _FakeDevice({"bytes_limit": 4 * _GIB, "bytes_in_use": 2 * _GIB}),
+    ]
+    with mock.patch.object(
+        jax.sharding.Mesh,
+        "local_devices",
+        new_callable=mock.PropertyMock,
+        return_value=devices,
+    ):
+      # Headroom is int(4 GiB * 0.75) - in use: 2 GiB and 1 GiB.
+      self.assertEqual(
+          utils.resolve_max_device_size_gib(0.75, mesh, fixed_size_gib=1.0),
+          1.0,
+      )
+      # 1.5 GiB fits in free HBM (2 GiB) but not in the utilization headroom.
+      with self.assertRaisesRegex(
+          ValueError,
+          "rollout_vanilla_v2_device_size_gib=1.5.*"
+          "rollout_vanilla_v2_hbm_utilization=0.75",
+      ):
+        utils.resolve_max_device_size_gib(0.75, mesh, fixed_size_gib=1.5)
+
+  @parameterized.parameters(-1.0, float("inf"), float("nan"))
+  def test_resolve_max_device_size_gib_invalid_fixed_size_raises(self, value):
+    with self.assertRaisesRegex(
+        ValueError, "rollout_vanilla_v2_device_size_gib"
+    ):
+      utils.resolve_max_device_size_gib(
+          0.5, _create_mesh(), fixed_size_gib=value
+      )
+
+  def test_resolve_max_device_size_gib_fixed_size_validates_utilization(self):
+    with self.assertRaisesRegex(
+        ValueError, "rollout_vanilla_v2_hbm_utilization"
+    ):
+      utils.resolve_max_device_size_gib(
+          1.5, _create_mesh(), fixed_size_gib=1.0
+      )
+
   @parameterized.parameters(
       ("TPU v5p", 95),
       ("TPU v5", 95),
@@ -581,6 +625,42 @@ class ConfigAndSamplingParamsTest(parameterized.TestCase):
     self.assertEqual(cache_config.max_host_size_gib, 2.5)
     self.assertEqual(cache_config.dtype, jnp.bfloat16)
     self.assertIsNone(cache_config.max_window_pages)
+
+  def test_to_cache_config_passes_fixed_device_size(self):
+    mesh = _create_mesh((1,), ("tp",))
+    geometries = {"layer": self._FULL}
+    rollout_config = common_configs.RolloutConfig(
+        rollout_vanilla_v2_device_size_gib=5.25
+    )
+    scheduler_config = utils.to_scheduler_config(rollout_config, geometries)
+    with mock.patch.object(
+        utils, "resolve_max_device_size_gib", return_value=5.25
+    ) as resolve:
+      cache_config = utils.to_cache_config(
+          rollout_config, scheduler_config, jnp.bfloat16, mesh, geometries
+      )
+
+    resolve.assert_called_once_with(
+        rollout_config.rollout_vanilla_v2_hbm_utilization,
+        mesh,
+        fixed_size_gib=5.25,
+    )
+    self.assertEqual(cache_config.max_device_size_gib, 5.25)
+
+  @parameterized.parameters(-1.0, float("inf"), float("nan"), True, "4")
+  def test_rollout_config_rejects_invalid_device_size_gib(self, value):
+    with self.assertRaisesRegex(
+        ValueError, "rollout_vanilla_v2_device_size_gib"
+    ):
+      common_configs.RolloutConfig(rollout_vanilla_v2_device_size_gib=value)
+
+  @parameterized.parameters(2, np.float32(2.0), np.int64(2))
+  def test_rollout_config_normalizes_device_size_gib_to_float(self, value):
+    config = common_configs.RolloutConfig(
+        rollout_vanilla_v2_device_size_gib=value
+    )
+    self.assertIs(type(config.rollout_vanilla_v2_device_size_gib), float)
+    self.assertEqual(config.rollout_vanilla_v2_device_size_gib, 2.0)
 
   def test_to_cache_config_splits_host_size_gib_across_dp_ranks(self):
     cache_config = self._to_cache_config(
