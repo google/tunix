@@ -28,8 +28,8 @@ from tunix.experimental.generate import configs
 from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import request as request_lib
 from tunix.models import paged_attention
-from tunix.rl import reshard
 from tunix.tests import test_common as tc
+from tunix.utils import reshard
 
 # Splitting the sampled rows across DP groups needs up to 4 devices.
 os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=4'

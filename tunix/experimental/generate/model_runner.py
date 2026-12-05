@@ -38,8 +38,8 @@ from tunix.experimental.generate import configs
 from tunix.experimental.generate import request as request_lib
 from tunix.experimental.generate import utils
 from tunix.models import paged_attention
-from tunix.rl import reshard
 from tunix.rl import utils as rl_utils
+from tunix.utils import reshard
 
 
 _HIERARCHICAL_BLOCK_SIZE = 256

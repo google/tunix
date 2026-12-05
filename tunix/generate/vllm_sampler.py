@@ -42,7 +42,7 @@ from tunix.generate import vllm_hf_manifest
 from tunix.generate.mappings import MappingConfig
 from tunix.generate.vllm_async_driver import VLLMInProcessDriver
 from tunix.models import hf_mapping
-from tunix.rl import reshard
+from tunix.utils import reshard
 from tunix.utils import sharding_utils
 from vllm import LLM
 from vllm.engine.arg_utils import EngineArgs
