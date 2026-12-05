@@ -27,10 +27,13 @@ from absl.testing import absltest
 from flax import nnx
 import metrax.logging as metrax_logging
 import numpy as np
+from opentelemetry.sdk import _logs as sdk_logs
+from opentelemetry.sdk._logs import export as sdk_logs_export
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import lineage
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import distributed_rl_engine
+from tunix.dist_rl.orchestrator import otel_events
 from tunix.dist_rl.orchestrator import payload_builder
 from tunix.dist_rl.orchestrator import relay_coordinator
 from tunix.dist_rl.orchestrator import rl_engine_interface
@@ -6155,11 +6158,13 @@ class RLProgramTest(absltest.TestCase):
           id=0,
           scalar_metrics={
               "loss": np.array([0.4, 0.8]),
-              "sampler_trainer/logp_diff_max": np.array([0.8, 28.4, 1.1, 0.9]),
-              "sampler_trainer/seq_error_masked_count": np.array(
+              "rollout_corr/logp_diff_max": np.array([0.8, 28.4, 1.1, 0.9]),
+              "rollout_corr/seq_error_masked_count": np.array(
                   [0.0, 3.0, 1.0, 0.0]
               ),
-              "sampler_is/weight_min": np.array([0.95, 2.0e-9, 0.88, 0.91]),
+              "rollout_corr/is_weight_min": np.array(
+                  [0.95, 2.0e-9, 0.88, 0.91]
+              ),
               "custom/override_max": np.array([10.0, 2.0, 5.0]),
               "custom/p90": np.array([1.0, 2.0, 3.0, 4.0, 5.0]),
           },
@@ -6169,16 +6174,18 @@ class RLProgramTest(absltest.TestCase):
                   denominator=np.array([2.0, 6.0]),
                   min_denom=1.0,
               ),
-              "sampler_trainer/logp_diff_mean": sft_utils.WeightedMetric(
+              "rollout_corr/logp_diff_mean": sft_utils.WeightedMetric(
                   unreduced_sum=np.array([0.5, 9.5]),
                   denominator=np.array([10.0, 990.0]),
                   min_denom=1.0,
               ),
-              "sampler_trainer/probs_pearson_corr": stacked_pearson,
-              "score_centering/head_mass_q_mean": sft_utils.WeightedMetric(
-                  unreduced_sum=np.array([0.2, 0.8]),
-                  denominator=np.array([1.0, 3.0]),
-                  min_denom=1.0,
+              "rollout_corr/probs_pearson_corr": stacked_pearson,
+              "rollout_corr/score_centering/head_mass_q_mean": (
+                  sft_utils.WeightedMetric(
+                      unreduced_sum=np.array([0.2, 0.8]),
+                      denominator=np.array([1.0, 3.0]),
+                      min_denom=1.0,
+                  )
               ),
           },
           aggregation_fns={
@@ -6214,16 +6221,14 @@ class RLProgramTest(absltest.TestCase):
 
       logger = program.metrics_logger
       self.assertAlmostEqual(
-          logger.get_metric("sampler_trainer", "logp_diff_max", "train"), 28.4
+          logger.get_metric("rollout_corr", "logp_diff_max", "train"), 28.4
       )
       self.assertAlmostEqual(
-          logger.get_metric(
-              "sampler_trainer", "seq_error_masked_count", "train"
-          ),
+          logger.get_metric("rollout_corr", "seq_error_masked_count", "train"),
           4.0,
       )
       self.assertAlmostEqual(
-          logger.get_metric("sampler_is", "weight_min", "train"),
+          logger.get_metric("rollout_corr", "is_weight_min", "train"),
           2.0e-9,
           places=12,
       )
@@ -6239,17 +6244,19 @@ class RLProgramTest(absltest.TestCase):
           places=6,
       )
       self.assertAlmostEqual(
-          logger.get_metric("sampler_trainer", "logp_diff_mean", "train"),
+          logger.get_metric("rollout_corr", "logp_diff_mean", "train"),
           0.01,
           places=6,
       )
       self.assertAlmostEqual(
-          logger.get_metric("sampler_trainer", "probs_pearson_corr", "train"),
+          logger.get_metric("rollout_corr", "probs_pearson_corr", "train"),
           16.0 / 18.0,
           places=6,
       )
       self.assertAlmostEqual(
-          logger.get_metric("score_centering", "head_mass_q_mean", "train"),
+          logger.get_metric(
+              "rollout_corr", "score_centering/head_mass_q_mean", "train"
+          ),
           0.25,
           places=6,
       )
@@ -6923,7 +6930,7 @@ class RLProgramTest(absltest.TestCase):
               id=1,
               scalar_metrics={
                   "loss": 0.5,
-                  "sampler_trainer/logp_diff_mean": 0.15,
+                  "rollout_corr/logp_diff_mean": 0.15,
               },
           ),
       }
@@ -6933,10 +6940,10 @@ class RLProgramTest(absltest.TestCase):
       self.mock_engine.per_token_logps.assert_not_awaited()
       logger = program.metrics_logger
       self.assertTrue(
-          logger.metric_exists("sampler_trainer", "logp_diff_mean", "train")
+          logger.metric_exists("rollout_corr", "logp_diff_mean", "train")
       )
       self.assertAlmostEqual(
-          logger.get_metric("sampler_trainer", "logp_diff_mean", "train"),
+          logger.get_metric("rollout_corr", "logp_diff_mean", "train"),
           0.15,
           places=5,
       )
@@ -6980,10 +6987,10 @@ class RLProgramTest(absltest.TestCase):
       self.mock_engine.per_token_logps.assert_awaited()
       logger = program.metrics_logger
       self.assertTrue(
-          logger.metric_exists("sampler_trainer", "logp_diff_mean", "train")
+          logger.metric_exists("rollout_corr", "logp_diff_mean", "train")
       )
       self.assertAlmostEqual(
-          logger.get_metric("sampler_trainer", "logp_diff_mean", "train"),
+          logger.get_metric("rollout_corr", "logp_diff_mean", "train"),
           0.15,
           places=5,
       )
@@ -7027,12 +7034,12 @@ class RLProgramTest(absltest.TestCase):
       # rather than None (TrainerWorker rejects a None eos_id).
       self.assertIsNone(program.batch_config.eos_id)
       self.assertEqual(req.eos_id, program.batch_config.pad_id)
-      self.assertIn("sampler_trainer/logp_diff_mean", acc)
-      diff_mean_fn, diff_mean_vals = acc["sampler_trainer/logp_diff_mean"]
+      self.assertIn("rollout_corr/logp_diff_mean", acc)
+      diff_mean_fn, diff_mean_vals = acc["rollout_corr/logp_diff_mean"]
       self.assertAlmostEqual(
           float(diff_mean_fn(diff_mean_vals)), 0.4 / 3, places=5
       )
-      self.assertIn("sampler_trainer/probs_pearson_corr", acc)
+      self.assertIn("rollout_corr/probs_pearson_corr", acc)
       # sampler_is is None -> marks agreement applied without mutating logps/weights.
       self.assertTrue(out.sampler_agreement_applied)
       self.assertIs(out.old_per_token_logps, batch.old_per_token_logps)
@@ -7146,9 +7153,9 @@ class RLProgramTest(absltest.TestCase):
       np.testing.assert_allclose(
           np.asarray(out.old_per_token_logps), trainer_logps
       )
-      self.assertIn("sampler_is/weight_mean", acc)
-      self.assertIn("sampler_is/weight_max", acc)
-      self.assertIn("sampler_is/frac_clipped_at_threshold", acc)
+      self.assertIn("rollout_corr/is_weight_mean", acc)
+      self.assertIn("rollout_corr/is_weight_max", acc)
+      self.assertIn("rollout_corr/is_clipped_frac", acc)
 
     asyncio.run(_run())
 
@@ -7197,7 +7204,7 @@ class RLProgramTest(absltest.TestCase):
       np.testing.assert_allclose(
           np.asarray(out.old_per_token_logps), trainer_logps
       )
-      self.assertIn("sampler_rs/rejected_fraction", acc)
+      self.assertIn("rollout_corr/rs_rejected_frac", acc)
 
     asyncio.run(_run())
 
@@ -7240,9 +7247,9 @@ class RLProgramTest(absltest.TestCase):
       np.testing.assert_allclose(
           np.asarray(out.old_per_token_logps), trainer_logps
       )
-      self.assertIn("sampler_trainer/seq_error_masked_frac", acc)
+      self.assertIn("rollout_corr/seq_error_masked_frac", acc)
       masked_frac_fn, masked_frac_vals = acc[
-          "sampler_trainer/seq_error_masked_frac"
+          "rollout_corr/seq_error_masked_frac"
       ]
       self.assertAlmostEqual(
           float(masked_frac_fn(masked_frac_vals)), 0.5, places=5
@@ -7363,19 +7370,19 @@ class RLProgramTest(absltest.TestCase):
         consumed_policy_version=0,
         log_step=0,
         sampler_agreement={
-            "sampler_trainer/logp_diff_mean": (np.mean, [0.2, 0.4]),
-            "sampler_trainer/logp_diff_max": (np.max, [0.5, 0.9]),
+            "rollout_corr/logp_diff_mean": (np.mean, [0.2, 0.4]),
+            "rollout_corr/logp_diff_max": (np.max, [0.5, 0.9]),
         },
     )
     logger = program.metrics_logger
     self.assertTrue(
-        logger.metric_exists("sampler_trainer", "logp_diff_mean", "train")
+        logger.metric_exists("rollout_corr", "logp_diff_mean", "train")
     )
     self.assertAlmostEqual(
-        logger.get_metric("sampler_trainer", "logp_diff_mean", "train"), 0.3
+        logger.get_metric("rollout_corr", "logp_diff_mean", "train"), 0.3
     )
     self.assertAlmostEqual(
-        logger.get_metric("sampler_trainer", "logp_diff_max", "train"), 0.9
+        logger.get_metric("rollout_corr", "logp_diff_max", "train"), 0.9
     )
 
   def test_collect_and_log_step_metrics_rejects_valid_item_without_version(
@@ -7642,7 +7649,9 @@ class RLProgramTest(absltest.TestCase):
   def test_collect_and_log_step_metrics_logs_invalid_trajectory_frac(self):
     program = self._create_program()
     items = self._masked_metrics_items()
-    _, reward_log_metrics = program._score_group(items)
+    _, reward_log_metrics = rl_program.score_group(
+        items, reward_manager=program.reward_manager, mode=program.mode
+    )
 
     program._collect_and_log_step_metrics(
         all_step_items=items,
@@ -8368,7 +8377,11 @@ class RLProgramTest(absltest.TestCase):
           ValueError,
           "Expected conversation_text to contain at least one 'user' message",
       ):
-        prog_no_user._score_group(no_user_items)
+        rl_program.score_group(
+            no_user_items,
+            reward_manager=prog_no_user.reward_manager,
+            mode=prog_no_user.mode,
+        )
       prog_no_user.close()
 
     asyncio.run(_run())
@@ -9379,6 +9392,439 @@ class RLProgramTest(absltest.TestCase):
             ).tolist(),
             [1.0, 3.0],
         )
+      finally:
+        program.close()
+
+    asyncio.run(_run())
+
+  def _make_otel_log_exporter(self):
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(exporter)
+    )
+    self.addCleanup(provider.shutdown)
+    return exporter, provider
+
+  def _make_lineage_group(
+      self,
+      prompt_id: str,
+      *,
+      policy_version: int,
+      rewards: Sequence[float],
+      valid_flags: Sequence[bool] | None = None,
+  ) -> list[datatypes.TrajectoryItem]:
+    flags = valid_flags or (True,) * len(rewards)
+    group = []
+    for idx, (rew, is_valid) in enumerate(zip(rewards, flags, strict=True)):
+      traj_id = datatypes.format_traj_id(prompt_id, idx)
+      ctx = lineage.LineageContext(
+          tracking_id=traj_id,
+          parent_tracking_ids=[prompt_id],
+          task_name="math",
+      )
+      item = distributed_rl_engine._response_to_trajectory_item(
+          _create_rollout_response(
+              f"req_{prompt_id}_{idx}",
+              prompt_id,
+              group_index=idx,
+              policy_version=policy_version,
+              reward=rew,
+          )
+      )
+      group.append(
+          dataclasses.replace(
+              item,
+              is_valid=is_valid,
+              metadata={**item.metadata, "lineage": ctx},
+          )
+      )
+    return group
+
+  def test_otel_event_logs_lifecycle_filtered_and_step_commit(self):
+    """Emits filtered, scored, dequeued, committed/invalid, and step.commit."""
+
+    async def _run():
+      exporter, provider = self._make_otel_log_exporter()
+      self.algo_config = algorithm_config.GRPOConfig(
+          num_generations=3,
+          beta=0.0,
+          drop_zero_variance_groups=True,
+      )
+      self.mock_create_trainer_payloads.return_value = [
+          self.mock_create_trainer_payloads.return_value[0]
+      ] * 3
+      stale_group = self._make_lineage_group(
+          "p_stale", policy_version=0, rewards=[1.0, 0.0, 0.5]
+      )
+      tied_group = self._make_lineage_group(
+          "p_tied", policy_version=2, rewards=[0.5, 0.5, 0.5]
+      )
+      train_group = self._make_lineage_group(
+          "p_train",
+          policy_version=2,
+          rewards=[1.0, 0.0, 0.0],
+          valid_flags=(True, True, False),
+      )
+      _set_mock_poll_batches(
+          self.mock_engine, stale_group + tied_group + train_group, []
+      )
+      program = self._create_program(
+          dataset=("p_stale", "p_tied", "p_train"),
+          max_steps=1,
+          reward_fns=[
+              lambda prompts, completions, **kwargs: list(
+                  kwargs["trajectory_rewards"]
+              )
+          ],
+          assembler=batch_assembly.SequencePackedBatchAssembler(
+              batch_size=1,
+              num_generations=3,
+              mini_batch_size=1,
+              max_packed_len=24,
+          ),
+          max_staleness=1,
+          metrics_prefix="custom_run",
+          otel_logger_provider=provider,
+      )
+      program.policy_version = 2
+      try:
+        await program.run_async(self.mock_engine)
+
+        for it in stale_group + tied_group + train_group:
+          self.assertEmpty(it.metadata["lineage"].events)
+
+        by_name: dict[str, list[Any]] = {}
+        for r in exporter.get_finished_logs():
+          by_name.setdefault(r.log_record.event_name, []).append(r.log_record)
+
+        filtered_by_reason: dict[str, list[str]] = {}
+        for rec in by_name["tunix.event.orchestrator.queue.filtered"]:
+          self.assertEqual(rec.attributes["tunix.policy_version"], 2)
+          filtered_by_reason.setdefault(
+              rec.attributes["tunix.filter_reason"], []
+          ).append(rec.attributes["tunix.tracking_id"])
+        self.assertCountEqual(
+            filtered_by_reason[otel_events.FILTER_REASON_VERSION_WINDOW],
+            [it.traj_id for it in stale_group],
+        )
+        self.assertCountEqual(
+            filtered_by_reason[otel_events.FILTER_REASON_TIED_REWARDS],
+            [it.traj_id for it in tied_group],
+        )
+
+        expected_parents = [it.traj_id for it in train_group]
+        self.assertCountEqual(
+            [
+                r.attributes["tunix.tracking_id"]
+                for r in by_name["tunix.event.orchestrator.critique.scored"]
+            ],
+            expected_parents,
+        )
+        self.assertCountEqual(
+            [
+                r.attributes["tunix.tracking_id"]
+                for r in by_name[
+                    "tunix.event.orchestrator.scored_queue.dequeued"
+                ]
+            ],
+            expected_parents,
+        )
+        self.assertCountEqual(
+            [
+                r.attributes["tunix.tracking_id"]
+                for r in by_name["tunix.event.orchestrator.step.committed"]
+            ],
+            [train_group[0].traj_id, train_group[1].traj_id],
+        )
+        self.assertEqual(
+            [
+                r.attributes["tunix.tracking_id"]
+                for r in by_name["tunix.event.orchestrator.step.invalid"]
+            ],
+            [train_group[2].traj_id],
+        )
+
+        commit = by_name[otel_events.STEP_COMMIT_EVENT_NAME][0]
+        self.assertEqual(commit.attributes["tunix.step"], 0)
+        self.assertEqual(commit.body["microbatch_ids"], ["batch_0"])
+        self.assertEqual(
+            commit.body["trained_trajectory_ids"],
+            [train_group[0].traj_id, train_group[1].traj_id],
+        )
+        self.assertEqual(
+            commit.body["invalid_trajectory_ids"], [train_group[2].traj_id]
+        )
+        self.assertCountEqual(
+            commit.body["filtered_trajectory_ids"],
+            [it.traj_id for it in stale_group + tied_group],
+        )
+        self.assertEqual(commit.body["filtered"], 6)
+        metrics = commit.body["metrics"]
+        self.assertEqual(metrics["rollout/filtered_trajectories_count"], 6.0)
+        self.assertTrue(
+            all(not k.startswith("custom_run/") for k in metrics),
+            msg=f"unstripped prefix in {sorted(metrics)}",
+        )
+        self.assertEqual(
+            metrics["rollout/tied_rewards_dropped_groups_count"], 1.0
+        )
+      finally:
+        program.close()
+
+    asyncio.run(_run())
+
+  def test_otel_event_logs_lineage_forwarding_and_inflight_version(self):
+    """Forwards batch lineage to logprobs/trainer and logs trainer version."""
+
+    async def _run():
+      exporter, provider = self._make_otel_log_exporter()
+      self.algo_config = algorithm_config.GRPOConfig(
+          num_generations=2,
+          beta=0.04,
+          use_rollout_logps=True,
+          num_iterations=2,
+      )
+      payload_with_old_logps = datatypes.RLTrainerPayload(
+          prompt_ids=np.array([1, 2], dtype=np.int32),
+          prompt_mask=np.array([1, 1], dtype=np.float32),
+          completion_ids=np.array([3, 4], dtype=np.int32),
+          completion_mask=np.array([1, 1], dtype=np.float32),
+          advantages=np.array([1.0, 1.0], dtype=np.float32),
+          old_per_token_logps=np.array([-0.5, -0.2], dtype=np.float32),
+      )
+      self.mock_create_trainer_payloads.return_value = [
+          payload_with_old_logps,
+          payload_with_old_logps,
+      ]
+      train_group = self._make_lineage_group(
+          "p_train", policy_version=2, rewards=[1.0, 0.0]
+      )
+      _set_mock_poll_batches(self.mock_engine, train_group, [])
+
+      logps_calls: list[tuple[datatypes.Role, datatypes.LogprobsRequest]] = []
+
+      async def _fake_per_token_logps(role, *, items, **kwargs):
+        del kwargs
+        logps_calls.append((role, items))
+        return datatypes.LogprobsResponse(
+            per_token_logps=np.full_like(
+                items.completion_tokens, -0.5, dtype=np.float32
+            ),
+            model_version=2,
+        )
+
+      self.mock_engine.per_token_logps = mock.AsyncMock(
+          side_effect=_fake_per_token_logps
+      )
+
+      sync_may_commit = asyncio.Event()
+      versions_at_step_end: dict[str, int] = {}
+
+      async def _sync(*, role, source_prepared, **_):
+        del role
+        source_prepared.set()
+        await sync_may_commit.wait()
+        return 3
+
+      self.mock_engine.sync_weights = mock.AsyncMock(side_effect=_sync)
+
+      def _on_step_end(step: int, result: Any) -> None:
+        del step, result
+        versions_at_step_end["rollout"] = program.policy_version
+        versions_at_step_end["trainer"] = program.trainer_policy_version
+        sync_may_commit.set()
+
+      program = self._create_program(
+          dataset=("p_train",),
+          max_steps=1,
+          assembler=batch_assembly.SequencePackedBatchAssembler(
+              batch_size=1,
+              num_generations=2,
+              mini_batch_size=1,
+              max_packed_len=24,
+          ),
+          sync_weights=True,
+          max_staleness=1,
+          otel_logger_provider=provider,
+          on_step_end=_on_step_end,
+      )
+      program.policy_version = 2
+      try:
+        await program.run_async(self.mock_engine)
+
+        self.assertEqual(versions_at_step_end, {"rollout": 2, "trainer": 3})
+        expected_parents = [it.traj_id for it in train_group]
+        self.assertEqual(
+            {role for role, _ in logps_calls},
+            {datatypes.Role.REFERENCE, datatypes.Role.ACTOR},
+        )
+        for role, req in logps_calls:
+          req_lineage = lineage.extract_lineage(req.metadata)
+          self.assertIsNotNone(req_lineage, msg=f"missing lineage on {role}")
+          assert req_lineage is not None
+          self.assertEqual(req_lineage.tracking_id, "batch_0")
+          self.assertEqual(req_lineage.parent_tracking_ids, expected_parents)
+
+        train_payload = self.mock_engine.train_step.call_args.args[0]
+        train_lineage = lineage.extract_lineage(train_payload.metadata)
+        self.assertIsNotNone(train_lineage)
+        assert train_lineage is not None
+        self.assertEqual(train_lineage.tracking_id, "batch_0")
+        self.assertEqual(train_lineage.parent_tracking_ids, expected_parents)
+
+        commits = [
+            r.log_record
+            for r in exporter.get_finished_logs()
+            if r.log_record.event_name == otel_events.STEP_COMMIT_EVENT_NAME
+        ]
+        self.assertLen(commits, 1)
+        self.assertEqual(commits[0].attributes["tunix.consumed_policy_version"], 2)
+        self.assertEqual(commits[0].attributes["tunix.policy_version"], 3)
+        self.assertEqual(
+            commits[0].body["metrics"]["orchestrator/policy_version"], 3.0
+        )
+      finally:
+        sync_may_commit.set()
+        program.close()
+
+    asyncio.run(_run())
+
+  def test_otel_event_logs_scored_queue_dropped(self):
+    """Discarding a ScoredGroup emits `orchestrator.scored_queue.dropped`."""
+
+    async def _run():
+      exporter, provider = self._make_otel_log_exporter()
+
+      program = self._create_program(otel_logger_provider=provider)
+      program.policy_version = 4
+      try:
+        items = [
+            dataclasses.replace(
+                it,
+                metadata={
+                    **it.metadata,
+                    "lineage": lineage.LineageContext(tracking_id=it.traj_id),
+                },
+            )
+            for it in _make_trajectory_group(
+                prompt_id="p_drop", num_generations=2
+            )
+        ]
+        dummy_payload = datatypes.RLTrainerPayload(
+            prompt_ids=np.array([1, 2], dtype=np.int32),
+            prompt_mask=np.array([1, 1], dtype=np.float32),
+            completion_ids=np.array([3, 4], dtype=np.int32),
+            completion_mask=np.array([1, 1], dtype=np.float32),
+            advantages=np.array([1.0, 1.0], dtype=np.float32),
+        )
+        scored = rl_program.ScoredGroup(
+            payloads=(dummy_payload, dummy_payload),
+            items=tuple(items),
+            rewards=(1.0, 0.0),
+        )
+        await program.scored_q.put(scored)
+        await program.scored_q.clear()
+
+        records = [r.log_record for r in exporter.get_finished_logs()]
+        self.assertEqual(
+            [r.event_name for r in records],
+            ["tunix.event.orchestrator.scored_queue.dropped"] * 2,
+        )
+        self.assertEqual(
+            [r.attributes["tunix.tracking_id"] for r in records],
+            [it.traj_id for it in items],
+        )
+        self.assertEqual(
+            [r.attributes["tunix.policy_version"] for r in records], [4, 4]
+        )
+        self.assertEqual(
+            [r.attributes[otel_events.MODE_ATTRIBUTE] for r in records],
+            ["train", "train"],
+        )
+      finally:
+        program.close()
+
+    asyncio.run(_run())
+
+  def test_otel_event_logs_disabled_skips_lineage_forwarding_and_thread_offload(
+      self,
+  ):
+    """When OTel event logging is disabled, lineage forwarding is skipped."""
+
+    async def _run():
+      assert otel_events.otel_logs is not None
+      noop_provider = otel_events.otel_logs.NoOpLoggerProvider()
+      self.algo_config = algorithm_config.GRPOConfig(
+          num_generations=2,
+          beta=0.04,
+          use_rollout_logps=True,
+          num_iterations=2,
+      )
+      payload_with_old_logps = datatypes.RLTrainerPayload(
+          prompt_ids=np.array([1, 2], dtype=np.int32),
+          prompt_mask=np.array([1, 1], dtype=np.float32),
+          completion_ids=np.array([3, 4], dtype=np.int32),
+          completion_mask=np.array([1, 1], dtype=np.float32),
+          advantages=np.array([1.0, 1.0], dtype=np.float32),
+          old_per_token_logps=np.array([-0.5, -0.2], dtype=np.float32),
+      )
+      self.mock_create_trainer_payloads.return_value = [
+          payload_with_old_logps,
+          payload_with_old_logps,
+      ]
+      group = [
+          dataclasses.replace(
+              it,
+              metadata={
+                  **it.metadata,
+                  "lineage": lineage.LineageContext(tracking_id=it.traj_id),
+              },
+          )
+          for it in _make_trajectory_group(prompt_id="p_off", num_generations=2)
+      ]
+      _set_mock_poll_batches(self.mock_engine, group, [])
+
+      logps_reqs: list[datatypes.LogprobsRequest] = []
+
+      async def _fake_per_token_logps(role, *, items, **kwargs):
+        del role, kwargs
+        logps_reqs.append(items)
+        return datatypes.LogprobsResponse(
+            per_token_logps=np.full_like(
+                items.completion_tokens, -0.5, dtype=np.float32
+            ),
+            model_version=0,
+        )
+
+      self.mock_engine.per_token_logps = mock.AsyncMock(
+          side_effect=_fake_per_token_logps
+      )
+      program = self._create_program(
+          dataset=("p_off",),
+          max_steps=1,
+          otel_logger_provider=noop_provider,
+      )
+      orig_to_thread = asyncio.to_thread
+      step_completion_offloaded = []
+
+      async def _spy_to_thread(func, *args, **kwargs):
+        if func == program._otel_event_logs.record_step_completion:
+          step_completion_offloaded.append(True)
+        return await orig_to_thread(func, *args, **kwargs)
+
+      try:
+        with mock.patch.object(
+            asyncio, "to_thread", side_effect=_spy_to_thread
+        ):
+          await program.run_async(self.mock_engine)
+
+        self.assertEmpty(step_completion_offloaded)
+        self.assertLen(logps_reqs, 2)
+        for req in logps_reqs:
+          self.assertNotIn("lineage", req.metadata)
+        train_payload = self.mock_engine.train_step.call_args.args[0]
+        self.assertNotIn("lineage", train_payload.metadata)
       finally:
         program.close()
 

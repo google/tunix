@@ -81,39 +81,53 @@ class OtelDashboardTest(absltest.TestCase):
         display_name="d", run_id="run_9"
     )
     by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
-
-    req_ds = by_title["tunix.worker.vllm.requests"]["xyChart"]["dataSets"][0]
-    self.assertEqual(req_ds["plotType"], "STACKED_AREA")
-    req_agg = req_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
-    self.assertEqual(req_agg["perSeriesAligner"], "ALIGN_MEAN")
-    self.assertEqual(req_agg["crossSeriesReducer"], "REDUCE_SUM")
-    self.assertEqual(req_agg["groupByFields"], ["metric.label.state"])
-
-    kv_ds = by_title["tunix.worker.kv_cache_usage_ratio"]["xyChart"][
-        "dataSets"
-    ][0]
-    self.assertEqual(kv_ds["plotType"], "LINE")
-    kv_agg = kv_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
-    self.assertEqual(kv_agg["perSeriesAligner"], "ALIGN_MAX")
-    self.assertEqual(kv_agg["crossSeriesReducer"], "REDUCE_MAX")
-
-    tok_ds = by_title["tunix.worker.decode_tokens.total"]["xyChart"][
-        "dataSets"
-    ][0]
-    self.assertEqual(tok_ds["plotType"], "LINE")
-    tok_agg = tok_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
-    self.assertEqual(tok_agg["perSeriesAligner"], "ALIGN_RATE")
-    self.assertEqual(tok_agg["crossSeriesReducer"], "REDUCE_SUM")
-
-    preempt_ds = by_title["tunix.worker.vllm.preemptions.total"]["xyChart"][
-        "dataSets"
-    ][0]
-    self.assertEqual(preempt_ds["plotType"], "LINE")
-    preempt_agg = preempt_ds["timeSeriesQuery"]["timeSeriesFilter"][
-        "aggregation"
-    ]
-    self.assertEqual(preempt_agg["perSeriesAligner"], "ALIGN_RATE")
-    self.assertEqual(preempt_agg["crossSeriesReducer"], "REDUCE_SUM")
+    for title, plot_type, aligner, reducer, group_by in (
+        (
+            "tunix.worker.vllm.requests",
+            "STACKED_AREA",
+            "ALIGN_MEAN",
+            "REDUCE_SUM",
+            ["metric.label.state"],
+        ),
+        (
+            "tunix.worker.kv_cache_usage_ratio",
+            "LINE",
+            "ALIGN_MAX",
+            "REDUCE_MAX",
+            None,
+        ),
+        (
+            "tunix.worker.decode_tokens.total",
+            "LINE",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            None,
+        ),
+        (
+            "tunix.worker.prefill_tokens.total",
+            "STACKED_AREA",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            ["metric.label.source"],
+        ),
+        (
+            "tunix.worker.vllm.preemptions.total",
+            "LINE",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            None,
+        ),
+    ):
+      with self.subTest(title=title):
+        widget = by_title[title]
+        self.assertEqual(
+            widget["xyChart"]["dataSets"][0]["plotType"], plot_type
+        )
+        agg = _queries(widget)[0]["aggregation"]
+        self.assertEqual(agg["perSeriesAligner"], aligner)
+        self.assertEqual(agg["crossSeriesReducer"], reducer)
+        if group_by is not None:
+          self.assertEqual(agg["groupByFields"], group_by)
 
   def test_otel_dashboard_has_no_direct_worker_or_jax_imports(self):
     # Hermetic AST check so OSS multi-file pytest suites (which already have

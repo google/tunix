@@ -19,6 +19,7 @@ import dataclasses
 import functools
 import hashlib
 import os
+import typing
 from unittest import mock
 
 from absl.testing import absltest
@@ -1186,6 +1187,7 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
       with self.subTest(program=name):
         self.assertIn('canon_qk_norm_rope', text)
         self.assertIn('canon_gate_up_swiglu', text)
+        self.assertIn('canon_matmul_nt_bm', text)
         self.assertNotIn('canon_swiglu_bm', text)
         self.assertNotIn('_f128', text)
         if tp_size == 1:
@@ -3655,6 +3657,21 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
               ValueError, 'requires use_fixed_order_reduce'
           ):
             mlp.block(m_in)
+
+  # `zzzz`: sorts last so absltest shard assignment is unchanged.
+  def test_zzzz_lm_head_weight_is_column_major(self):
+    fn = qwen3_canon._lm_head_weight_is_column_major  # pylint: disable=protected-access
+    self.assertTrue(fn('tied_embed', 128))
+    self.assertTrue(fn('tied_embed', 151936))
+    self.assertTrue(fn('tied_embed', 37984))
+    self.assertFalse(fn('untied_lm_head', 128))
+    self.assertFalse(fn('untied_lm_head', 151936))  # TP=1: 1187 * 128
+    self.assertTrue(fn('untied_lm_head', 75968))  # TP=2
+    self.assertTrue(fn('untied_lm_head', 37984))  # TP=4
+    self.assertTrue(fn('untied_lm_head', 18992))  # TP=8
+    for vocab_local in (128, 37984):
+      with self.assertRaisesRegex(ValueError, 'Unrecognized LM head endpoint'):
+        fn(typing.cast(typing.Any, 'tied_embedding'), vocab_local)
 
 
 def _param_grads(model, tokens: jax.Array, *, use_canon_logsoftmax: bool):

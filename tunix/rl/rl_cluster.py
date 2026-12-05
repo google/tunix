@@ -52,7 +52,6 @@ from tunix.perf.experimental import constants as perf_constants
 from tunix.perf.experimental import tracer as perf_tracer_v2
 from tunix.rl import common
 from tunix.rl import packing
-from tunix.rl import reshard
 from tunix.rl import trainer as rl_trainer
 from tunix.rl import utils as rl_utils
 from tunix.rl.inference import inference_worker
@@ -64,6 +63,7 @@ from tunix.sft import peft_trainer
 from tunix.sft import sharding_utils
 from tunix.sft import utils as sft_utils
 from tunix.utils import mesh as mesh_lib
+from tunix.utils import reshard
 
 Mode = datatypes.Mode
 Role = datatypes.Role

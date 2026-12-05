@@ -27,7 +27,7 @@ The 2-process jobs need the whole host-local stack: `tunix.utils.mesh`
 (`create_host_local_mesh`), `tunix.perf.metrics`
 (`reduce_metrics_across_processes`), `tunix.sft.sharding_utils`
 (`shard_input(..., leading_dim_factor=...)`), the per-host `RLLearner` and the
-multi-controller path of `tunix.rl.reshard`.
+multi-controller path of `tunix.utils.reshard`.
 """
 
 # pylint: disable=protected-access
@@ -361,7 +361,7 @@ def _run_reshard_child(args):
   # pylint: disable=g-import-not-at-top
   import jax
   import jax.numpy as jnp
-  from tunix.rl import reshard
+  from tunix.utils import reshard
   # pylint: enable=g-import-not-at-top
 
   named = jax.sharding.NamedSharding

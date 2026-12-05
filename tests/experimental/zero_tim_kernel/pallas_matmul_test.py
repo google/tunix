@@ -235,12 +235,152 @@ class MatmulValidationTest(parameterized.TestCase):
       ("k_not_tiled", (128, 200), (200, 256), {}),
       ("n_not_tiled", (128, 256), (256, 200), {}),
       ("non_positive_tile", (128, 256), (256, 256), {"block_m": 0}),
+      ("non_positive_k_steps", (128, 256), (256, 256), {"k_steps": 0}),
+      ("negative_k_steps", (128, 256), (256, 256), {"k_steps": -1}),
+      ("k_not_multiple_of_k_slab", (128, 512), (512, 256), {"k_steps": 4}),
   )
   def test_rejects(self, x_shape, y_shape, kwargs):
     x = jnp.zeros(x_shape, jnp.bfloat16)
     y = jnp.zeros(y_shape, jnp.bfloat16)
     with self.assertRaises(ValueError):
       pallas_matmul.matmul(x, y, interpret=True, **kwargs)
+
+  @parameterized.named_parameters(
+      # Last block holds 232 / 6 / 96 / 976 valid columns at grid index > 0:
+      # the in-bounds columns of a partial block must be read from the right
+      # offset (no clamped, shifted window), in interpret mode as on TPU.
+      ("n744_bn256", 16, 744, {}, 256),
+      ("n1542_bn256", 8, 1542, {}, 256),
+      ("lm_head_tail", 8, 6 * 256 + 96, {}, 256),
+      ("tile_policy_bn1024", 128, 2000, {}, 1024),
+      ("small_bm", 8, 744, {"block_m": 8}, 256),
+  )
+  def test_ragged_n_matches_zero_padded_bitwise(
+      self, m, n, kwargs, expected_bn
+  ):
+    rng = np.random.default_rng(n)
+    x = test_utils.random_bf16(rng, (m, 512))
+    y = test_utils.random_bf16(rng, (512, n), scale=0.05)
+    block_n = kwargs.get("block_n", pallas_matmul.BN)
+    n_pad = -(-n // block_n) * block_n
+    tiles = dict(kwargs)
+    if m < pallas_matmul.BM:
+      tiles.setdefault("block_m", m)
+    ragged, launches = _launches(
+        lambda: pallas_matmul.matmul(
+            x, y, interpret=True, ragged_n=True, **tiles
+        )
+    )
+    padded = pallas_matmul.matmul(
+        x, jnp.pad(y, ((0, 0), (0, n_pad - n))), interpret=True, **tiles
+    )
+    self.assertEqual(ragged.shape, (m, n))
+    test_utils.assert_bitwise_equal(ragged, padded[:, :n])
+    ((name, grid),) = launches
+    bn = int(name.split("_bn")[1].split("_")[0])
+    self.assertEqual(bn, expected_bn)
+    self.assertEqual(grid[1], -(-n // bn))
+    self.assertGreater(grid[1], 1)
+
+  @parameterized.named_parameters(
+      ("aligned", 128, 512, {}),
+      ("ragged_tail", 8, 6 * 256 + 96, {"ragged_n": True}),
+      ("ragged_bn1024", 128, 2000, {"ragged_n": True}),
+  )
+  def test_rhs_transposed_matches_nn_bitwise(self, m, n, kwargs):
+    rng = np.random.default_rng(m + n)
+    # Exact bf16 operands: the CPU dot behind interpret mode may order a tile's
+    # products differently for the NN and NT layouts (TPU fingerprints verify
+    # general bf16 values on hardware).
+    x = test_utils.exact_bf16(rng, (m, 512))
+    y = test_utils.exact_bf16(rng, (512, n))
+    tiles = dict(kwargs)
+    if m < pallas_matmul.BM:
+      tiles["block_m"] = m
+    nn = pallas_matmul.matmul(x, y, interpret=True, **tiles)
+    nt, launches = _launches(
+        lambda: pallas_matmul.matmul(
+            x, y.T, interpret=True, rhs_transposed=True, **tiles
+        )
+    )
+    test_utils.assert_bitwise_equal(nt, nn)
+    ((name, grid),) = launches
+    self.assertTrue(name.startswith("canon_matmul_nt_bm"), name)
+    if kwargs.get("ragged_n"):
+      self.assertGreater(grid[1], 1)
+
+  @parameterized.named_parameters(
+      ("nn_ks2", 128, 1024, 2, False, False),
+      ("nn_ks4_ragged", 8, 1100, 4, True, False),
+      ("nt_ks4_ragged", 16, 1100, 4, True, True),
+      ("nt_ks8", 256, 2048, 8, False, True),
+  )
+  def test_k_steps_matches_one_block_per_step_bitwise(
+      self, m, n, k_steps, ragged, transposed
+  ):
+    rng = np.random.default_rng(m + n + k_steps)
+    x = test_utils.random_bf16(rng, (m, 2048))
+    y = test_utils.random_bf16(rng, (2048, n), scale=0.05)
+    rhs = y.T if transposed else y
+    tiles = dict(block_m=min(m, 128), block_n=1024, block_k=256)
+    common = dict(
+        interpret=True, ragged_n=ragged, rhs_transposed=transposed, **tiles
+    )
+    base = pallas_matmul.matmul(x, rhs, **common)
+    wide, launches = _launches(
+        lambda: pallas_matmul.matmul(x, rhs, k_steps=k_steps, **common)
+    )
+    test_utils.assert_bitwise_equal(wide, base)
+    ((name, grid),) = launches
+    self.assertTrue(name.endswith(f"_ks{k_steps}"), name)
+    self.assertEqual(grid[2], 2048 // (256 * k_steps))
+
+  def test_k_steps_preserves_ascending_subblock_order(self):
+    """Canceling terms verify `k_steps` accumulates sub-blocks in order."""
+    # Sub-block 0 contributes +2^24, sub-block 1 contributes +0.5 (swamped in
+    # f32 against 2^24), and sub-block 2 contributes -2^24: ascending order
+    # gives ((2^24 + 0.5) - 2^24) == 0.0, whereas pairing sub-blocks 0 and 2
+    # first would give 0.5.
+    x = jnp.zeros((128, 1024), jnp.bfloat16)
+    y = jnp.zeros((1024, 256), jnp.bfloat16)
+    x = (
+        x.at[:, 0]
+        .set(jnp.bfloat16(4096.0))
+        .at[:, 256]
+        .set(jnp.bfloat16(0.5))
+        .at[:, 512]
+        .set(jnp.bfloat16(4096.0))
+    )
+    y = (
+        y.at[0, :]
+        .set(jnp.bfloat16(4096.0))
+        .at[256, :]
+        .set(jnp.bfloat16(1.0))
+        .at[512, :]
+        .set(jnp.bfloat16(-4096.0))
+    )
+    ks1 = pallas_matmul.matmul(
+        x, y, interpret=True, block_m=128, block_n=256, block_k=256, k_steps=1
+    )
+    ks4 = pallas_matmul.matmul(
+        x, y, interpret=True, block_m=128, block_n=256, block_k=256, k_steps=4
+    )
+    test_utils.assert_bitwise_equal(ks4, ks1)
+    np.testing.assert_array_equal(np.asarray(ks4, np.float32), 0.0)
+
+  def test_ragged_n_is_opt_in(self):
+    x = jnp.zeros((128, 256), jnp.bfloat16)
+    y = jnp.zeros((256, 200), jnp.bfloat16)
+    with self.assertRaises(ValueError):
+      pallas_matmul.matmul(x, y, interpret=True)
+    # K is never ragged.
+    with self.assertRaises(ValueError):
+      pallas_matmul.matmul(
+          jnp.zeros((128, 200), jnp.bfloat16),
+          jnp.zeros((200, 256), jnp.bfloat16),
+          interpret=True,
+          ragged_n=True,
+      )
 
   def test_rejects_non_bf16(self):
     with self.assertRaisesRegex(ValueError, "bf16"):

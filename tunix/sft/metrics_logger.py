@@ -251,12 +251,7 @@ _WEIGHTED_METRIC_FIELDS = ("unreduced_sum", "denominator", "eps", "min_denom")
 # Metric namespaces that already carry their own top-level prefix and should be
 # logged directly under that namespace rather than nested under `actor/` or
 # `metrics_prefix`.
-TOP_LEVEL_METRIC_PREFIXES = (
-    "sampler_trainer/",
-    "sampler_is/",
-    "sampler_rs/",
-    "score_centering/",
-)
+TOP_LEVEL_METRIC_PREFIXES = ("rollout_corr/",)
 
 
 def default_scalar_reducer(name: str) -> Callable[[Any], Any]:
@@ -264,7 +259,7 @@ def default_scalar_reducer(name: str) -> Callable[[Any], Any]:
 
   Args:
     name: Metric key (with or without namespace prefix, e.g.
-      ``"sampler_trainer/logp_diff_max"`` or ``"is_ratio/min"``).
+      ``"rollout_corr/logp_diff_max"`` or ``"is_ratio/min"``).
 
   Returns:
     ``np.max`` for ``_max``/``/max`` keys, ``np.min`` for ``_min``/``/min``

@@ -122,6 +122,8 @@ class TunixDiagnostics(
       "nonfinite_logp",
       "misaligned_logp_steps",
   })
+  # `compute_columns` reads these from the metadata, never from the steps.
+  METADATA_COLUMNS = frozenset({"masked_out", "prompt_id"})
 
   def compute_columns(
       self, record: trajectory_lib.TunixTrajectory

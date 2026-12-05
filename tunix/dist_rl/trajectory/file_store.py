@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import itertools
 import re
+import threading
 import types
 from typing import Any, ClassVar, Final, TypeVar
 
@@ -72,6 +73,13 @@ _NOT_FOUND_HTTP_STATUS_CODE: Final[int] = 404
 _MAX_READ_WORKERS: Final[int] = 16
 # Name prefix of the threads that read files.
 _READ_THREAD_NAME_PREFIX: Final[str] = "FileTrajectoryStoreReader"
+# Maximum number of worker threads used to persist distinct trajectories in
+# parallel within a single batch, hiding per-object RPC latency on remote object
+# stores such as GCS while keeping writes strictly ordered within each
+# trajectory.
+_MAX_WRITE_WORKERS: Final[int] = 16
+# Name prefix of the threads that write trajectory batches in parallel.
+_WRITE_THREAD_NAME_PREFIX: Final[str] = "FileTrajectoryStoreWriter"
 # Maximum number of trajectory metrics entries retained in the worker's LRU
 # cache to avoid re-reading `metrics.json` across repeated updates.
 _MAX_CACHED_METRICS: Final[int] = 1024
@@ -413,17 +421,21 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
     Args:
       batching: Optional BatchConfig governing how queued writes are coalesced.
       copy_step: If True, deep copies step objects before enqueuing.
-      exclude_step_arrays: Step array fields dropped before queueing step
-        writes (see `AsyncWriter`).
+      exclude_step_arrays: Step array fields dropped before queueing step writes
+        (see `AsyncWriter`).
     """
     super().__init__(
         batching=batching,
         copy_step=copy_step,
         exclude_step_arrays=exclude_step_arrays,
     )
+    self._write_executor: futures.ThreadPoolExecutor | None = None
+    # Protects worker caches during parallel batch writes; never held on I/O.
+    self._cache_lock = threading.Lock()
     # Worker-owned caches of persisted state used to skip redundant disk writes
     # and route step revisions to single-step JSON files.
     self._max_step_id_by_trajectory_id: dict[str, int] = {}
+    self._seeded_max_step_id_trajectories: set[str] = set()
     self._metadata_hash_by_trajectory_id: dict[str, int] = {}
     self._metrics_by_trajectory_id: collections.OrderedDict[
         str, trajectory_lib.TrajectoryMetrics
@@ -489,16 +501,32 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
         or http_code in _BATCHABLE_HTTP_STATUS_CODES
     )
 
+  def _get_write_executor(self) -> futures.ThreadPoolExecutor:
+    """Lazily creates the bounded pool for parallel per-trajectory writes."""
+    if self._write_executor is None:
+      self._write_executor = futures.ThreadPoolExecutor(
+          max_workers=_MAX_WRITE_WORKERS,
+          thread_name_prefix=_WRITE_THREAD_NAME_PREFIX,
+      )
+    return self._write_executor
+
+  def _on_worker_exit(self) -> None:
+    """Shuts down the parallel write executor when the worker thread exits."""
+    if self._write_executor is not None:
+      self._write_executor.shutdown(wait=True)
+      self._write_executor = None
+
   def _ensure_traj_dir(self, traj_id: str, traj_dir: epath.Path) -> None:
     """Creates `traj_dir` once per trajectory on local filesystems."""
     # Create directory once per trajectory on local filesystems. Remote object
     # stores use a flat object namespace where writing a file materializes the
     # prefix without a 0-byte directory marker.
-    has_dir = (
-        traj_id in self._max_step_id_by_trajectory_id
-        or traj_id in self._metadata_hash_by_trajectory_id
-        or traj_id in self._metrics_by_trajectory_id
-    )
+    with self._cache_lock:
+      has_dir = (
+          traj_id in self._max_step_id_by_trajectory_id
+          or traj_id in self._metadata_hash_by_trajectory_id
+          or traj_id in self._metrics_by_trajectory_id
+      )
     if not has_dir and _is_local_filesystem(traj_dir):
       traj_dir.mkdir(parents=True, exist_ok=True)
 
@@ -514,14 +542,18 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
 
     traj_id = step_tasks[-1].trajectory_id
     traj_dir = step_tasks[-1].traj_dir
-    if (
-        traj_id not in self._max_step_id_by_trajectory_id
-        and len(latest_step_by_id) > 1
-    ):
-      self._max_step_id_by_trajectory_id[traj_id] = _read_max_persisted_step_id(
-          traj_dir
+    with self._cache_lock:
+      max_persisted_step_id = self._max_step_id_by_trajectory_id.get(traj_id, 0)
+      needs_disk_seed = (
+          len(latest_step_by_id) > 1
+          and traj_id not in self._seeded_max_step_id_trajectories
       )
-    max_persisted_step_id = self._max_step_id_by_trajectory_id.get(traj_id, 0)
+    if needs_disk_seed:
+      disk_max_step_id = _read_max_persisted_step_id(traj_dir)
+      max_persisted_step_id = max(max_persisted_step_id, disk_max_step_id)
+      with self._cache_lock:
+        self._max_step_id_by_trajectory_id[traj_id] = max_persisted_step_id
+        self._seeded_max_step_id_trajectories.add(traj_id)
     new_step_ids: list[int] = []
     for step_id in sorted(latest_step_by_id):
       if step_id <= max_persisted_step_id:
@@ -549,7 +581,8 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
             _dump_json(latest_step_by_id[step_id]) for step_id in run
         ]
         _write_text(chunk_path, "\n".join(chunk_lines))
-      self._max_step_id_by_trajectory_id[traj_id] = last_step_id
+      with self._cache_lock:
+        self._max_step_id_by_trajectory_id[traj_id] = last_step_id
 
   def _write_metadata(self, task: _FileWriteTask | None) -> None:
     """Writes `metadata.json` when the serialized metadata has changed."""
@@ -558,16 +591,20 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
     traj_id = task.trajectory_id
     meta_json = _dump_json(task.metadata)
     meta_hash = hash(meta_json)
-    if self._metadata_hash_by_trajectory_id.get(traj_id) != meta_hash:
+    with self._cache_lock:
+      prev_hash = self._metadata_hash_by_trajectory_id.get(traj_id)
+    if prev_hash != meta_hash:
       _write_text(task.meta_path, meta_json)
-      self._metadata_hash_by_trajectory_id[traj_id] = meta_hash
+      with self._cache_lock:
+        self._metadata_hash_by_trajectory_id[traj_id] = meta_hash
 
   def _write_metrics(self, task: _FileWriteTask | None) -> None:
     """Shallow-merges and writes `metrics.json` when metrics have changed."""
     if task is None or task.metrics is None:
       return
     traj_id = task.trajectory_id
-    existing = self._metrics_by_trajectory_id.get(traj_id)
+    with self._cache_lock:
+      existing = self._metrics_by_trajectory_id.get(traj_id)
     if (
         existing is None
         and (disk_text := _read_text_or_none(task.metrics_path)) is not None
@@ -576,10 +613,11 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
     merged = _merge_metrics(existing, task.metrics)
     if merged != existing:
       _write_text(task.metrics_path, merged.model_dump_json())
-    self._metrics_by_trajectory_id[traj_id] = merged
-    self._metrics_by_trajectory_id.move_to_end(traj_id)
-    if len(self._metrics_by_trajectory_id) > _MAX_CACHED_METRICS:
-      self._metrics_by_trajectory_id.popitem(last=False)
+    with self._cache_lock:
+      self._metrics_by_trajectory_id[traj_id] = merged
+      self._metrics_by_trajectory_id.move_to_end(traj_id)
+      if len(self._metrics_by_trajectory_id) > _MAX_CACHED_METRICS:
+        self._metrics_by_trajectory_id.popitem(last=False)
 
   def _write_single_task(self, task: _FileWriteTask) -> None:
     """Writes directory, step, metadata, and metrics for a single `task`."""
@@ -609,43 +647,93 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
           had_batchable_error = True
     return had_batchable_error
 
+  def _write_trajectory_batch(
+      self,
+      batch: async_writer.TrajectoryBatch[_FileWriteTask],
+      trajectory_tasks: Sequence[_FileWriteTask],
+  ) -> bool:
+    """Persists one trajectory's coalesced batch; returns if error is batchable."""
+    traj_dir = trajectory_tasks[0].traj_dir
+    try:
+      self._ensure_traj_dir(batch.trajectory_id, traj_dir)
+      self._write_steps(batch.step_tasks)
+      self._write_metadata(batch.latest_metadata_task)
+      self._write_metrics(batch.merged_queued_metrics_task)
+      return False
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if self._should_batch_on_error(exc):
+        logging.exception(
+            "%s failed to write trajectory batch (trajectory_id=%s) to %s.",
+            self._thread_name,
+            batch.trajectory_id,
+            traj_dir,
+        )
+        return True
+      logging.warning(
+          "%s trajectory batch write failed (trajectory_id=%s) at %s;"
+          " replaying trajectory tasks individually.",
+          self._thread_name,
+          batch.trajectory_id,
+          traj_dir,
+          exc_info=True,
+      )
+      return self._replay_failed_tasks(trajectory_tasks, batch.trajectory_id)
+
+  def _execute_trajectory_batches(
+      self,
+      trajectory_batches: Sequence[
+          async_writer.TrajectoryBatch[_FileWriteTask]
+      ],
+      tasks_by_id: Mapping[str, Sequence[_FileWriteTask]],
+  ) -> bool:
+    """Persists trajectory batches serially or via the bounded write pool."""
+    if len(trajectory_batches) == 1:
+      (batch,) = trajectory_batches
+      return self._write_trajectory_batch(
+          batch, tasks_by_id[batch.trajectory_id]
+      )
+
+    executor = self._get_write_executor()
+    batch_futures: list[futures.Future[bool]] = []
+    remaining_batches: Sequence[
+        async_writer.TrajectoryBatch[_FileWriteTask]
+    ] = ()
+    for idx, batch in enumerate(trajectory_batches):
+      try:
+        batch_futures.append(
+            executor.submit(
+                self._write_trajectory_batch,
+                batch,
+                tasks_by_id[batch.trajectory_id],
+            )
+        )
+      except RuntimeError:
+        # During interpreter shutdown, ThreadPoolExecutor rejects new tasks
+        # before atexit drains live writers; finish remaining batches inline.
+        remaining_batches = trajectory_batches[idx:]
+        break
+
+    had_batchable_error = any(
+        [batch_future.result() for batch_future in batch_futures]
+    )
+    inline_results = [
+        self._write_trajectory_batch(batch, tasks_by_id[batch.trajectory_id])
+        for batch in remaining_batches
+    ]
+    return had_batchable_error or any(inline_results)
+
   def _process_batch(self, tasks: Sequence[_FileWriteTask]) -> None:
     """Writes coalesced step, metadata, and metrics files for task batches."""
     if len(tasks) <= 1:
       super()._process_batch(tasks)
       return
 
-    had_batchable_error = False
-    traj_dir_by_id = {task.trajectory_id: task.traj_dir for task in tasks}
-    for batch in async_writer.group_tasks_by_trajectory(tasks):
-      traj_dir = traj_dir_by_id[batch.trajectory_id]
-      try:
-        self._ensure_traj_dir(batch.trajectory_id, traj_dir)
-        self._write_steps(batch.step_tasks)
-        self._write_metadata(batch.latest_metadata_task)
-        self._write_metrics(batch.merged_queued_metrics_task)
-      except Exception as exc:  # pylint: disable=broad-exception-caught
-        if self._should_batch_on_error(exc):
-          logging.exception(
-              "%s failed to write trajectory batch (trajectory_id=%s) to %s.",
-              self._thread_name,
-              batch.trajectory_id,
-              traj_dir,
-          )
-          had_batchable_error = True
-          continue
-        logging.warning(
-            "%s trajectory batch write failed (trajectory_id=%s) at %s;"
-            " replaying trajectory tasks individually.",
-            self._thread_name,
-            batch.trajectory_id,
-            traj_dir,
-            exc_info=True,
-        )
-        if self._replay_failed_tasks(tasks, batch.trajectory_id):
-          had_batchable_error = True
+    trajectory_batches = async_writer.group_tasks_by_trajectory(tasks)
+    tasks_by_id: dict[str, list[_FileWriteTask]] = collections.defaultdict(list)
+    for task in tasks:
+      tasks_by_id[task.trajectory_id].append(task)
 
-    if had_batchable_error:
+    if self._execute_trajectory_batches(trajectory_batches, tasks_by_id):
       self._increase_batch_wait()
     else:
       self._decrease_batch_wait()
@@ -747,8 +835,8 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
       exclude_step_arrays: Heavy step array fields to drop before steps are
         queued and written, e.g. `("assistant_tokens", "logprobs")` for
         observability-only runs. Names must be declared in
-        `EXCLUDABLE_ARRAY_FIELDS` by the step classes of the bound metadata
-        type (checked on the first write, or at startup via a schema-bound
+        `EXCLUDABLE_ARRAY_FIELDS` by the step classes of the bound metadata type
+        (checked on the first write, or at startup via a schema-bound
         `from_config`). Defaults to keeping all arrays.
 
     Raises:

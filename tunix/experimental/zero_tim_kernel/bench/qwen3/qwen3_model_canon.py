@@ -45,8 +45,8 @@ mismatch (TIM):
    `gate_proj`, `up_proj`, and `down_proj`.
 7. `use_canon_swiglu`: Padded Pallas SwiGLU (`pallas_swiglu` +
    `canonical_vjp.swiglu`).
-8. `use_fixed_lm_head`: the `FIXED_M=256` padded/chunked output head with
-   ascending-chunk `lax.scan` VJP (`fixed_lm_head`).
+8. `use_fixed_lm_head`: single-launch wide-tile Pallas output head with
+   plain-dot VJP (`fixed_lm_head`).
 9. `use_canon_logsoftmax`: Fixed 1024-tile 2-stage log-softmax / gathered
    logprobs (`canonical_logsoftmax`).
 10. `use_fixed_order_reduce`: Rank-0-to-(TP-1) f32 TP reduction
@@ -125,7 +125,7 @@ import dataclasses
 import functools
 import math
 import os
-from typing import Any, Tuple
+from typing import Any, Literal, Tuple
 
 import flax
 from flax import nnx
@@ -245,6 +245,10 @@ CHECKPOINT_ATTN_CORE = True
 # f32 tile summaries before Stage 2, and keeps the backward residual and
 # `grad_logits` sharded as `[M, V/TP]`.
 VOCAB_PARALLEL_LOGSOFTMAX = True
+
+# TPU vector lane width: the minor-dimension tile of TPU array layouts (see
+# `_lm_head_weight_is_column_major`).
+_TPU_LANES = 128
 
 # D1: rotate the query and the key heads in ONE canonical RoPE program
 # (`apply_rope_canonical_qk`: concatenate along the head axis, one
@@ -1661,30 +1665,70 @@ def rpa_attention_cached(
   )
 
 
+_LmHeadEndpoint = Literal['tied_embed', 'untied_lm_head']
+
+
+def _lm_head_weight_is_column_major(
+    endpoint: _LmHeadEndpoint, vocab_local: int
+) -> bool:
+  """Whether XLA holds the per-rank `[D, V_local]` head weight column-major.
+
+  The tied head multiplies by `embedding.T`, a transposed view of the
+  row-major `[V, D]` table. The untied `[D, V]` parameter gets TPU's default
+  device layout, which is column-major (`{0, 1}`) when `V_local` is not a
+  multiple of the 128-lane tile (Qwen3's `151936 / TP` for `TP in {2, 4, 8}`;
+  `151936 = 1187 * 128`, so untied `TP = 1` is row-major) and row-major
+  otherwise. For a column-major weight the
+  head's NT kernel (`transpose_rhs`) reads `W.T` as a bitcast instead of
+  paying a row-major relayout copy of the shard per call; for a row-major one
+  it would add a transpose, so it is only selected here. This is a layout
+  heuristic that affects performance only: both kernel forms are bitwise
+  identical, so a wrong guess costs one transpose copy of the shard per call,
+  never different numbers.
+
+  Args:
+    endpoint: `'tied_embed'` or `'untied_lm_head'`.
+    vocab_local: `V / TP`.
+
+  Returns:
+    Whether to run the head's matmul on `W.T`.
+
+  Raises:
+    ValueError: If `endpoint` is neither `'tied_embed'` nor `'untied_lm_head'`.
+  """
+  if endpoint == 'tied_embed':
+    return True
+  if endpoint == 'untied_lm_head':
+    return vocab_local % _TPU_LANES != 0
+  raise ValueError(
+      f'Unrecognized LM head endpoint {endpoint!r}; expected'
+      " 'tied_embed' or 'untied_lm_head'."
+  )
+
+
 def _fixed_m_lm_head_2d_local(
     x_bf16: jax.Array,  # [M, D]
     w_bf16: jax.Array,  # [D, V_local]
     *,
     contract: model_contracts.ModelContract,
     interpret: bool,
+    endpoint: _LmHeadEndpoint,
 ) -> jax.Array:
-  """Local per-rank `FIXED_M=256` padded/chunked LM head."""
+  """Local per-rank single-launch wide-tile LM head."""
   hidden = int(x_bf16.shape[1])
   vocab = int(w_bf16.shape[1])
   local_matmul = fixed_lm_head.canonical_local_matmul(
-      contract, interpret=interpret
+      contract,
+      interpret=interpret,
+      transpose_rhs=_lm_head_weight_is_column_major(endpoint, vocab),
   )
-  bn = fixed_lm_head.BN if vocab >= fixed_lm_head.BN else contract.block_n
   bk = fixed_lm_head.BK if hidden >= 1024 else contract.block_k
   return fixed_lm_head.fixed_m_lm_head_local(
       x_bf16,
       w_bf16,
       local_matmul=local_matmul,
       fixed_m=fixed_lm_head.FIXED_M,
-      block_m=fixed_lm_head.BM,
-      block_n=bn,
       block_k=bk,
-      use_fast_plain_vjp=True,
   )
 
 
@@ -1694,10 +1738,9 @@ def _fixed_m_lm_head_2d(
     *,
     contract: model_contracts.ModelContract,
     interpret: bool,
-    endpoint: str,
+    endpoint: _LmHeadEndpoint,
 ) -> jax.Array:
-  """Runs the `FIXED_M=256` padded/chunked LM head on `[M, D] @ [D, V]`."""
-  del endpoint
+  """Runs the single-launch wide-tile LM head on `[M, D] @ [D, V]`."""
   x_bf16 = x_2d.astype(jnp.bfloat16)
   w_bf16 = w_dv.astype(jnp.bfloat16)
   tp_size, mesh = _active_tp_size_and_mesh('tp')
@@ -1709,7 +1752,11 @@ def _fixed_m_lm_head_2d(
       # `_column_parallel_local`).
       return _column_parallel_local(
           lambda a, weight: _fixed_m_lm_head_2d_local(
-              a, weight, contract=contract, interpret=interpret
+              a,
+              weight,
+              contract=contract,
+              interpret=interpret,
+              endpoint=endpoint,
           ),
           x_loc,
           w_loc,
@@ -1724,7 +1771,7 @@ def _fixed_m_lm_head_2d(
     )(x_bf16, w_bf16)
 
   return _fixed_m_lm_head_2d_local(
-      x_bf16, w_bf16, contract=contract, interpret=interpret
+      x_bf16, w_bf16, contract=contract, interpret=interpret, endpoint=endpoint
   )
 
 

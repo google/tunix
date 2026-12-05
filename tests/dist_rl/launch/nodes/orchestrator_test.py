@@ -21,6 +21,7 @@ import contextlib
 import dataclasses
 import importlib
 import importlib.metadata
+import os
 import pickle
 import signal
 import sys
@@ -39,6 +40,7 @@ from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import orchestrator
 from tunix.dist_rl.orchestrator import batch_assembly
+from tunix.dist_rl.orchestrator import eval_program
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import orchestrator as cluster_orchestrator
 from tunix.dist_rl.orchestrator import rl_engine_interface
@@ -869,6 +871,113 @@ class LoadPromptItemsTest(absltest.TestCase):
           )
 
 
+class EvaluationTest(absltest.TestCase):
+
+  def test_required_workers_are_the_rollout_workers_alone(self):
+    role = datatypes.Role
+    hp = _config(
+        "run_mode=eval",
+        # In training, the KL penalty needs a reference worker.
+        "agentic_grpo_config.beta=0.04",
+        "cluster_config.target=k8s",
+        "cluster_config.rollout_replicas=3",
+    )
+
+    self.assertEqual(
+        orchestrator.required_workers(hp),
+        {role.ACTOR: 0, role.ROLLOUT: 3, role.REFERENCE: 0},
+    )
+
+  def test_eval_prompt_items_are_one_pass_over_the_eval_dataset(self):
+    data_module = self.create_tempfile(
+        "task_data.py", content=_DATA_MODULE
+    ).full_path
+    hp = _config(
+        "run_mode=eval",
+        f"data_module={data_module}",
+        "task_name=gsm8k",
+        "data_config.num_records=3",
+        "eval_config.data_config.split=test",
+        "eval_config.data_config.num_records=2",
+    )
+
+    items = orchestrator.load_eval_prompt_items(hp)
+
+    self.assertEqual(
+        [_prompt(items, i) for i in range(len(items))], ["test-0", "test-1"]
+    )
+    # The training dataset keeps `data_config`.
+    self.assertEqual(_prompt(orchestrator.load_prompt_items(hp), 2), "train-2")
+
+  def _build_eval_program(self, *overrides: str) -> eval_program.EvalProgram:
+    """Builds the program of an evaluation that logs to a temporary dir."""
+    hp = _config(
+        "run_mode=eval",
+        f"cluster_config.artifact_root={self.create_tempdir().full_path}",
+        *overrides,
+    )
+    program = orchestrator.build_eval_program(
+        hp,
+        reward_fns=hp.obtain_reward_fn(),
+        prompt_items=[{"prompt": "question"}],
+        metrics_logging_options=orchestrator.build_metrics_logging_options(hp),
+    )
+    self.addCleanup(program.close)
+    return program
+
+  def test_build_eval_program_takes_its_settings_from_the_config(self):
+    program = self._build_eval_program(
+        "eval_config.attempts_per_prompt=4",
+        "eval_config.temperature=0.7",
+        "eval_config.fail_on_failed_attempts=false",
+        "agentic_grpo_config.max_concurrency=16",
+        # A local run starts one rollout replica; K8s starts several.
+        "cluster_config.target=k8s",
+        "cluster_config.rollout_replicas=2",
+        "rollout_config.total_generation_steps=128",
+    )
+
+    self.assertEqual(
+        program.config,
+        eval_program.EvalConfig(
+            attempts_per_prompt=4,
+            # `max_concurrency` attempts on each of the two rollout workers.
+            max_in_flight_attempts=32,
+            max_response_length=128,
+        ),
+    )
+    self.assertFalse(program.fail_on_failed_attempts)
+    # Without a checkpoint, the result is logged at step 0.
+    self.assertEqual(program.step, 0)
+    self.assertIsNotNone(program.trajectory_logger)
+
+  def test_build_eval_program_logs_at_the_checkpoint_step(self):
+    program = self._build_eval_program(
+        "model_config.model_source=maxtext",
+        "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+        "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+        "weight_sync_config.mode=raiden",
+        "eval_config.checkpoint_dir=/runs/1/checkpoints",
+        "eval_config.checkpoint_step=20",
+    )
+
+    self.assertEqual(program.step, 20)
+
+  def test_build_eval_program_follows_the_trajectory_logging_settings(self):
+    program = self._build_eval_program(
+        "dist_training_config.trajectory_logging=false"
+    )
+
+    self.assertIsNone(program.trajectory_logger)
+
+  def test_build_eval_program_keeps_the_signal_handlers(self):
+    handler = signal.getsignal(signal.SIGTERM)
+
+    self._build_eval_program()
+
+    self.assertIs(signal.getsignal(signal.SIGTERM), handler)
+
+
 class LoadPromptItemsContextTest(absltest.TestCase):
 
   def _data_module(self, **attrs: object) -> str:
@@ -1570,6 +1679,42 @@ rl_training_config:
         [_prompt(program.dataset, i) for i in range(4)],
         ["train-0", "train-1", "train-2", "train-0"],
     )
+
+  def test_runs_an_evaluation_on_the_rollout_workers_alone(self):
+    argv = [
+        f"override_config_file={self._recipe()}",
+        "cluster_config.run_id=run_1",
+        "run_mode=eval",
+        "eval_config.data_config.split=test",
+    ]
+    sha = resolve_config.config_fingerprint(resolve_config.initialize(argv))
+    cluster = _FakeCluster()
+    with (
+        mock.patch.object(
+            node_utils,
+            "load_hf_tokenizer",
+            return_value=_FakeTokenizer(pad_token_id=0, eos_token_id=1),
+        ),
+        mock.patch.object(orchestrator, "create_cluster", return_value=cluster),
+        mock.patch.object(otel_setup, "setup_metrics", return_value=False),
+    ):
+      # No trainer registers.
+      orchestrator.main(
+          argv,
+          _FakeProcessContext(_FakeDiscovery(["rollout"], config_sha256=sha)),
+      )
+
+    self.assertEqual(
+        cluster.calls, ["bring_up_workers", "run", "shutdown", "monitor.close"]
+    )
+    self.assertIsNone(cluster.brought_up_trainer_setup)
+    (program,) = cluster.programs
+    assert isinstance(program, eval_program.EvalProgram)
+    # Scores with the `reward_functions` module, as training does.
+    rewards = program.reward_manager(prompts=["p"], completions=["abcd"])[
+        "rewards"
+    ]
+    self.assertEqual(list(rewards), [4.0])
 
   def _run_with_wrapper(self, cluster: _FakeCluster) -> _PromptItemsWrapperSpy:
     # A dotted-module `data_module` whose `prompt_items_context` calls the spy.

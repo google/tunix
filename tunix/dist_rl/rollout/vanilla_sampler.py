@@ -46,8 +46,8 @@ import tunix.generate.beam_search as beam_search_lib
 import tunix.generate.tokenizer_adapter as tok_adapter
 from tunix.processors import audio_processor
 from tunix.processors import image_processor
-from tunix.rl import reshard
 from tunix.rl import utils as rl_utils
+from tunix.utils import reshard
 
 import sentencepiece as spm
 

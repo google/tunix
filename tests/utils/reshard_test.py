@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for `tunix.rl.reshard`."""
+"""Tests for `tunix.utils.reshard`."""
 
 import json
 import os
@@ -34,8 +34,8 @@ from jax import sharding
 from jax.experimental import multihost_utils
 import jax.numpy as jnp
 import numpy as np
-from tunix.rl import reshard
 from tunix.tests import test_common as tc
+from tunix.utils import reshard
 
 _CHILD_ENV = 'TUNIX_RESHARD_TEST_CHILD'
 _NUM_PROCESSES = 2

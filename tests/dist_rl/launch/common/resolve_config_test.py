@@ -26,6 +26,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import omegaconf
 from tunix.cli import config as cli_config
+from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.launch.common import resolve_config
@@ -1896,15 +1897,6 @@ weight_sync_config:
       resolve_config.initialize([f"{trainer}.FOO=1"])
     with self.assertRaisesRegex(TypeError, f"{trainer} must be a mapping"):
       resolve_config.initialize([f"{trainer}=null"])
-    for name, error in (
-        ("T_BATCH_SIZE", "Tunix config override"),
-        ("M_REMAT_POLICY", "MaxText config override"),
-        ("VERIFY_WEIGHTS", "weight_sync_config.verify_weights"),
-        ("WEIGHT_SYNC_PARALLEL_H2H", "weight_sync_config.raiden.auto_h2d"),
-        ("DIST_RL_WORKER_PORT", "launcher-managed"),
-    ):
-      with self.assertRaisesRegex(ValueError, f"{trainer}.*{error}"):
-        resolve_config.initialize([f"{trainer}.{name}=x"])
     with self.assertRaisesRegex(
         ValueError, "run_inference_node resolved to false"
     ):
@@ -1920,6 +1912,138 @@ weight_sync_config:
           "cluster_config.artifact_root=/artifacts/run",
           f"{trainer}.FOO=x",
       ])
+
+  def test_role_env_rejects_credentials(self):
+    trainer = "cluster_config.roles.trainer.env"
+    for name in (
+        "HF_TOKEN",
+        "WANDB_API_KEY",
+        "CUSTOM_SECRET",
+        "DB_PASSWORD",
+        "MY_CREDENTIAL",
+        "DB_CREDENTIALS",
+        "AWS_SECRET_ACCESS_KEY",
+        "SSH_PRIVATE_KEY",
+        "KAGGLE_KEY",
+        "SECRET_KEY",
+        "SERVICE_AUTH_KEY",
+        "SANDBOX_SESSION_KEY",
+        "SIGNING_KEY",
+        "VLLM_ENCRYPTION_KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "KEY",
+        "API_KEY",
+        "my_api_token",
+    ):
+      with self.subTest(name=name):
+        with self.assertRaisesRegex(
+            ValueError, f"{trainer}.*credential variable"
+        ):
+          resolve_config.initialize([f"{trainer}.{name}=x"])
+    # Non-secret W&B/HF settings and mounted GCP key-file paths stay allowed.
+    hp_allowed = resolve_config.initialize([
+        "agentic_grpo_config.beta=0.0",
+        "cluster_config.roles.orchestrator.env.WANDB_ENTITY=team",
+        "cluster_config.roles.trainer.env.HF_HOME=/dev/shm/hf",
+        (
+            "cluster_config.roles.trainer.env.GOOGLE_APPLICATION_CREDENTIALS="
+            "/var/secrets/gcp/key.json"
+        ),
+    ])
+    self.assertEqual(
+        resolve_config.role_env(hp_allowed)["trainer"][
+            "GOOGLE_APPLICATION_CREDENTIALS"
+        ],
+        "/var/secrets/gcp/key.json",
+    )
+
+  def test_role_env_rejects_launcher_vars(self):
+    trainer = "cluster_config.roles.trainer.env"
+    for name, error in (
+        ("T_BATCH_SIZE", "Tunix config override"),
+        ("M_REMAT_POLICY", "MaxText config override"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "otel_config.enable=true"),
+        ("VERIFY_WEIGHTS", "weight_sync_config.verify_weights"),
+        ("RAIDEN_USE_FFI", "weight_sync_config.raiden.use_ffi"),
+        ("USE_RAIDEN_FFI", "weight_sync_config.raiden.use_ffi"),
+        ("RAIDEN_BROADCAST_K", "weight_sync_config.raiden.broadcast_k"),
+        ("ENABLE_MULTI_NUMA", "weight_sync_config.raiden.multi_numa"),
+        (
+            "IFRT_PROXY_GRPC_LARGE_TRANSFER_OPTIMIZATION_THRESHOLD_BYTES",
+            "ifrt_proxy_large_transfer_threshold_bytes",
+        ),
+        ("WEIGHT_SYNC_PARALLEL_H2H", "weight_sync_config.raiden.auto_h2d"),
+        ("SAVE_JAX_CACHE", r"on k8s.*cluster_config\.k8s\.jax_cache"),
+        (
+            "VLLM_DISABLE_COMPILE_CACHE",
+            r"on k8s.*cluster_config\.k8s\.jax_cache",
+        ),
+        ("JAX_CACHE_SYNC_TIMEOUT_S", "not configurable on k8s"),
+        *(
+            (local_var, "accelerator/Pathways")
+            for local_var in sorted(resolve_config.LOCAL_WORKER_ENV_VARS)
+        ),
+        ("DIST_RL_WORKER_PORT", "launcher-managed"),
+    ):
+      with self.subTest(name=name):
+        with self.assertRaisesRegex(ValueError, f"{trainer}.*{error}"):
+          resolve_config.initialize([f"{trainer}.{name}=x"])
+    for name in ("JAX_COMPILATION_CACHE_DIR", "VLLM_XLA_CACHE_PATH"):
+      with self.subTest(rollout_cache_var=name):
+        with self.assertRaisesRegex(
+            ValueError,
+            r"cluster_config\.roles\.rollout\.env.*on k8s.*"
+            r"cluster_config\.k8s\.jax_cache",
+        ):
+          resolve_config.initialize([
+              "agentic_grpo_config.beta=0.0",
+              f"cluster_config.roles.rollout.env.{name}=/tmp/cache",
+          ])
+    for role in ("orchestrator", "rollout"):
+      for name, error in (
+          ("ORCHESTRATOR_ID", "sandbox run identity"),
+          ("NAMESPACE", "kubernetes_config.namespace"),
+          ("NODE_SELECTOR_KEY", "kubernetes_config.node_selector_key"),
+          ("NODE_SELECTOR_VAL", "kubernetes_config.node_selector_val"),
+      ):
+        with self.subTest(role=role, name=name):
+          with self.assertRaisesRegex(
+              ValueError, f"cluster_config.roles.{role}.env.*{error}"
+          ):
+            resolve_config.initialize([
+                "agentic_grpo_config.beta=0.0",
+                f"cluster_config.roles.{role}.env.{name}=x",
+            ])
+    # LIBTPU_INIT_ARGS and trainer-side sandbox or compilation-cache path
+    # overrides stay allowed.
+    hp_allowed = resolve_config.initialize([
+        "agentic_grpo_config.beta=0.0",
+        f"{trainer}.LIBTPU_INIT_ARGS='--xla_tpu_scoped_vmem_limit_kib=65536'",
+        f"{trainer}.ORCHESTRATOR_ID=custom-orch",
+        f"{trainer}.NAMESPACE=custom-ns",
+        f"{trainer}.NODE_SELECTOR_KEY=pool",
+        f"{trainer}.NODE_SELECTOR_VAL=tpu",
+        f"{trainer}.JAX_COMPILATION_CACHE_DIR=/tmp/trainer_jax_cache",
+        f"{trainer}.VLLM_XLA_CACHE_PATH=/tmp/trainer_xla_cache",
+    ])
+    self.assertEqual(
+        resolve_config.role_env(hp_allowed)["trainer"]["LIBTPU_INIT_ARGS"],
+        "--xla_tpu_scoped_vmem_limit_kib=65536",
+    )
+    self.assertEqual(
+        resolve_config.role_env(hp_allowed)["trainer"]["NAMESPACE"],
+        "custom-ns",
+    )
+    self.assertEqual(
+        resolve_config.role_env(hp_allowed)["trainer"][
+            "JAX_COMPILATION_CACHE_DIR"
+        ],
+        "/tmp/trainer_jax_cache",
+    )
 
   def test_render_bash_exports_evaluates_in_bash(self):
     hp = resolve_config.initialize([
@@ -3115,6 +3239,31 @@ class LauncherSettingsTest(absltest.TestCase):
                 " 'RAIDEN_BROADCAST_K' is set by the template"
             ),
         ),
+        (
+            "cluster_config.pathways.worker_env.HF_TOKEN='secret'",
+            ValueError,
+            "worker_env rejects 'HF_TOKEN'.*credential variable",
+        ),
+        (
+            "cluster_config.pathways.worker_env.SECRET='secret'",
+            ValueError,
+            "worker_env rejects 'SECRET'.*credential variable",
+        ),
+        (
+            "cluster_config.pathways.worker_env.AWS_SECRET_ACCESS_KEY='secret'",
+            ValueError,
+            "worker_env rejects 'AWS_SECRET_ACCESS_KEY'.*credential variable",
+        ),
+        (
+            "cluster_config.pathways.worker_env.KAGGLE_KEY='secret'",
+            ValueError,
+            "worker_env rejects 'KAGGLE_KEY'.*credential variable",
+        ),
+        (
+            "cluster_config.pathways.worker_env.SANDBOX_SESSION_KEY='secret'",
+            ValueError,
+            "worker_env rejects 'SANDBOX_SESSION_KEY'.*credential variable",
+        ),
     ):
       with self.subTest(override=override):
         with self.assertRaisesRegex(error, message):
@@ -3427,6 +3576,276 @@ class ChatParserReasoningEffortTest(parameterized.TestCase):
   def test_rejects_invalid_chat_parser_type(self):
     with self.assertRaisesRegex(ValueError, r"chat_parser_config\.type"):
       resolve_config.initialize(["chat_parser_config.type=bogus"])
+
+
+_MAXTEXT_TRAINING_OVERRIDES = (
+    "model_config.model_source=maxtext",
+    "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+    "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+    "rollout_engine=inprocess_vllm",
+    "weight_sync_config.mode=raiden",
+)
+_CHECKPOINT = (
+    "eval_config.checkpoint_dir=/runs/1/checkpoints",
+    "eval_config.checkpoint_step=20",
+)
+
+
+class EvalRunTest(parameterized.TestCase):
+
+  def test_training_is_the_default_run_mode(self):
+    hp = resolve_config.initialize([])
+
+    self.assertEqual(hp.config["run_mode"], "train")
+    self.assertIsNone(resolve_config.eval_checkpoint_path(hp))
+    self.assertIn(
+        "export RUN_MODE=train\n", resolve_config.render_bash_exports(hp)
+    )
+
+  def test_rejects_an_unknown_run_mode(self):
+    with self.assertRaisesRegex(ValueError, "run_mode must be one of"):
+      resolve_config.initialize(["run_mode=test"])
+
+  def test_eval_of_the_starting_weights_needs_no_trainer(self):
+    hp = resolve_config.initialize([
+        "run_mode=eval",
+        # A training config with weight sync and a reference worker.
+        "weight_sync_config.mode=fs",
+        "weight_sync_config.staging_dir=gs://bucket/ws",
+        "agentic_grpo_config.beta=0.04",
+    ])
+
+    self.assertIsNone(resolve_config.eval_checkpoint_path(hp))
+    self.assertEqual(hp.config["weight_sync_config"]["mode"], "none")
+    self.assertFalse(hp.config["cluster_config"]["run_inference_node"])
+    # The rollout loads the model itself instead of waiting for a sync.
+    self.assertFalse(resolve_config.rollout_init_with_random_weights(hp))
+    self.assertIn(
+        "export RUN_MODE=eval\n", resolve_config.render_bash_exports(hp)
+    )
+
+  def test_eval_cluster_targets_carry_no_weight_sync(self):
+    # Nodes and launchers read the sync mode from `cluster_targets`: an eval
+    # run must not preload Raiden or open weight-sync ports.
+    training = resolve_config.initialize(list(_MAXTEXT_TRAINING_OVERRIDES))
+    evaluation = resolve_config.initialize(
+        [*_MAXTEXT_TRAINING_OVERRIDES, "run_mode=eval", *_CHECKPOINT]
+    )
+
+    self.assertEqual(
+        training.cluster_targets.weight_sync_mode,
+        common_datatypes.WeightSyncMode.RAIDEN,
+    )
+    self.assertEqual(
+        evaluation.cluster_targets.weight_sync_mode,
+        common_datatypes.WeightSyncMode.NONE,
+    )
+
+  def test_eval_resets_the_raiden_only_auto_h2d(self):
+    hp = resolve_config.initialize([
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "weight_sync_config.raiden.auto_h2d=false",
+        "run_mode=eval",
+        *_CHECKPOINT,
+    ])
+
+    self.assertTrue(hp.config["weight_sync_config"]["raiden"]["auto_h2d"])
+
+  def test_eval_turns_off_training_only_rollout_settings(self):
+    overrides = [
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "vllm_config.return_routed_experts=true",
+        "agentic_grpo_config.overlong_filter=true",
+    ]
+
+    training = resolve_config.initialize(overrides)
+    evaluation = resolve_config.initialize(
+        [*overrides, "run_mode=eval", *_CHECKPOINT]
+    )
+
+    self.assertTrue(training.config["vllm_config"]["return_routed_experts"])
+    self.assertTrue(training.config["agentic_grpo_config"]["overlong_filter"])
+    self.assertFalse(evaluation.config["vllm_config"]["return_routed_experts"])
+    self.assertFalse(
+        evaluation.config["agentic_grpo_config"]["overlong_filter"]
+    )
+
+  @parameterized.named_parameters(
+      (
+          "multihost_env",
+          ["cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND=ray"],
+          "TPU_MULTIHOST_BACKEND",
+      ),
+      (
+          "ray_template",
+          [
+              "cluster_config.target=k8s",
+              "cluster_config.k8s.rollout.jobset_yaml="
+              "leaderworkerset.mcjax.ray.yaml",
+          ],
+          "Ray rollout template",
+      ),
+  )
+  def test_checkpoint_eval_rejects_a_ray_multihost_rollout(
+      self, overrides, message
+  ):
+    with self.assertRaisesRegex(
+        ValueError, f"eval_config.checkpoint_step does not support .*{message}"
+    ):
+      resolve_config.initialize([
+          *_MAXTEXT_TRAINING_OVERRIDES,
+          *overrides,
+          "run_mode=eval",
+          *_CHECKPOINT,
+      ])
+
+  def test_eval_rollouts_sample_at_the_eval_temperature(self):
+    overrides = [
+        "rollout_config.temperature=1.0",
+        "eval_config.attempts_per_prompt=4",
+        "eval_config.temperature=0.7",
+    ]
+
+    training = resolve_config.initialize(overrides)
+    evaluation = resolve_config.initialize([*overrides, "run_mode=eval"])
+
+    self.assertEqual(training.config["rollout_config"]["temperature"], 1.0)
+    self.assertEqual(evaluation.config["rollout_config"]["temperature"], 0.7)
+
+  def test_eval_is_greedy_by_default(self):
+    hp = resolve_config.initialize(
+        ["rollout_config.temperature=1.0", "run_mode=eval"]
+    )
+
+    self.assertEqual(hp.config["rollout_config"]["temperature"], 0.0)
+
+  def test_eval_config_does_not_change_a_training_run(self):
+    hp = resolve_config.initialize([
+        "weight_sync_config.mode=fs",
+        "weight_sync_config.staging_dir=gs://bucket/ws",
+        "eval_config.attempts_per_prompt=4",
+        "eval_config.temperature=0.7",
+        *_CHECKPOINT,
+    ])
+
+    self.assertEqual(hp.config["weight_sync_config"]["mode"], "fs")
+    self.assertIsNone(resolve_config.eval_checkpoint_path(hp))
+
+  def test_eval_data_config_overrides_are_kept(self):
+    hp = resolve_config.initialize(
+        ["run_mode=eval", "eval_config.data_config.split=test"]
+    )
+
+    self.assertEqual(hp.config["eval_config"]["data_config"]["split"], "test")
+
+  def test_maxtext_checkpoint_eval(self):
+    hp = resolve_config.initialize(
+        [*_MAXTEXT_TRAINING_OVERRIDES, "run_mode=eval", *_CHECKPOINT]
+    )
+
+    self.assertEqual(
+        resolve_config.eval_checkpoint_path(hp), "/runs/1/checkpoints/20"
+    )
+    self.assertEqual(hp.config["weight_sync_config"]["mode"], "none")
+    # The rollout starts from random weights; the checkpoint replaces them.
+    self.assertTrue(resolve_config.rollout_init_with_random_weights(hp))
+
+  @parameterized.named_parameters(
+      (
+          "dir_without_step",
+          ["eval_config.checkpoint_dir=/runs/1/checkpoints"],
+          "must be set together",
+      ),
+      (
+          "step_without_dir",
+          ["eval_config.checkpoint_step=20"],
+          "must be set together",
+      ),
+      (
+          "blank_dir_with_step",
+          [
+              "eval_config.checkpoint_dir=' '",
+              "eval_config.checkpoint_step=20",
+          ],
+          "must not start or end with whitespace",
+      ),
+      (
+          "padded_dir",
+          [
+              "eval_config.checkpoint_dir='/runs/1 '",
+              "eval_config.checkpoint_step=20",
+          ],
+          "must not start or end with whitespace",
+      ),
+      (
+          "negative_step",
+          [
+              "eval_config.checkpoint_dir=/runs/1/checkpoints",
+              "eval_config.checkpoint_step=-1",
+          ],
+          "checkpoint_step must be null or an int >= 0",
+      ),
+      (
+          "keyword_step",
+          [
+              "eval_config.checkpoint_dir=/runs/1/checkpoints",
+              "eval_config.checkpoint_step=latest",
+          ],
+          "checkpoint_step must be null or an int >= 0",
+      ),
+  )
+  def test_rejects_checkpoint_settings(self, overrides, message):
+    with self.assertRaisesRegex(ValueError, message):
+      resolve_config.initialize(overrides)
+
+  @parameterized.named_parameters(
+      ("tunix_trainer_checkpoint", []),
+      (
+          "vllm_rollout_engine",
+          [
+              "model_config.model_source=maxtext",
+              "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+              "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+              "rollout_engine=vllm",
+              "weight_sync_config.mode=raiden",
+          ],
+      ),
+  )
+  def test_checkpoints_these_rollouts_cannot_load_yet(self, training):
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "can only load a MaxText training checkpoint into a MaxText"
+        " inprocess_vllm rollout",
+    ):
+      resolve_config.initialize([*training, "run_mode=eval", *_CHECKPOINT])
+
+  def test_maxtext_rollout_cannot_evaluate_its_random_starting_weights(self):
+    with self.assertRaisesRegex(ValueError, "would evaluate random weights"):
+      resolve_config.initialize(
+          [*_MAXTEXT_TRAINING_OVERRIDES, "run_mode=eval"]
+      )
+
+  def test_random_starting_weights_cannot_be_evaluated(self):
+    with self.assertRaisesRegex(ValueError, "would evaluate random weights"):
+      resolve_config.initialize([
+          "run_mode=eval",
+          "weight_sync_config.mode=fs",
+          "weight_sync_config.staging_dir=gs://bucket/ws",
+          "vllm_config.init_with_random_weights=true",
+      ])
+
+  @parameterized.named_parameters(
+      ("zero_attempts", "eval_config.attempts_per_prompt=0", ValueError),
+      ("negative_temperature", "eval_config.temperature=-1", ValueError),
+      ("fail_flag", "eval_config.fail_on_failed_attempts=3", TypeError),
+  )
+  def test_rejects_eval_config(self, override, error):
+    with self.assertRaises(error):
+      resolve_config.initialize([override])
+
+  def test_repeated_attempts_need_sampling(self):
+    with self.assertRaisesRegex(ValueError, "needs eval_config.temperature"):
+      resolve_config.initialize(["eval_config.attempts_per_prompt=2"])
 
 
 if __name__ == "__main__":

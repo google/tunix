@@ -46,7 +46,7 @@ import numpy as np
 from tunix.generate import vllm_hf_manifest
 from tunix.generate import vllm_sampler
 from tunix.models import hf_mapping
-from tunix.rl import reshard
+from tunix.utils import reshard
 from tunix.utils import sharding_utils
 
 # pylint: enable=g-import-not-at-top

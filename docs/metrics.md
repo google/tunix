@@ -108,6 +108,37 @@ the first `/` segment as the category prefix and inserting `<mode>` (`train` or
 *   **`loss/<mode>/entropy`** *(PPO)*: The entropy of the policy (when
     `entropy_coef > 0`).
 
+#### Rollout Correction & Off-Policy Diagnostics (`rollout_corr/`) *(GRPO)*
+
+All sampler-vs-trainer mismatch and off-policy correction metrics are grouped
+under a single top-level `rollout_corr/<mode>/...` dashboard panel:
+
+*   **`rollout_corr/<mode>/{logp_diff_mean,logp_diff_max,prob_diff_mean,prob_diff_max,mult_prob_error_mean,mult_prob_error_max,probs_pearson_corr}`**:
+    Token-level numerical agreement between rollout and trainer
+    log-probabilities and probabilities: absolute differences
+    `|trainer_logp - rollout_logp|` (`logp_diff_*`) and
+    `|exp(trainer_logp) - exp(rollout_logp)|` (`prob_diff_*`), multiplicative
+    error `mult_prob_error = exp(min(|trainer_logp - rollout_logp|, 20))`, and
+    exact parallel Pearson correlation via Chan's formula (logged when rollout
+    log-probabilities are available, i.e. `use_rollout_logps=True`).
+*   **`rollout_corr/<mode>/{seq_kl_mean,seq_geo_ratio_mean,seq_geo_ratio_max}`**:
+    Sequence-level distribution shift diagnostics (`seq_kl_mean` =
+    `mean_seq(mean_tok(rollout_logp - trainer_logp))`, `seq_geo_ratio` =
+    `exp(mean_tok(trainer_logp - rollout_logp))`; logged when rollout
+    log-probabilities are available, i.e. `use_rollout_logps=True`).
+*   **`rollout_corr/<mode>/{is_weight_mean,is_weight_min,is_weight_max,is_clipped_frac}`**:
+    Per-token importance-sampling weight statistics and truncation rate at
+    `sampler_is_threshold`. `is_weight_mean` and `is_weight_min` are always
+    logged in `grpo_loss_fn` (1.0 when no IS/RS weights are applied);
+    `is_weight_max` and `is_clipped_frac` are logged when `sampler_is="token"`
+    (with `is_weight_max` also logged when `sampler_rs` is enabled).
+*   **`rollout_corr/<mode>/{rs_rejected_frac,seq_error_masked_frac,seq_error_masked_count}`**:
+    Conditional fraction/count of tokens or sequences rejected by rejection
+    sampling (logged when `sampler_rs` is set) or masked by sequence-level
+    divergence filtering (logged when `seq_logprob_error_threshold` is set).
+*   **`rollout_corr/<mode>/score_centering/{head_mass_q_mean,tail_ratio_rho_mean,abs_coeff_sum_mean}`**:
+    Score Centering diagnostics (logged when `score_centering=True`).
+
 #### Generation & Data
 
 *   **`completions/<mode>/mean_length`**, **`completions/<mode>/max_length`**,

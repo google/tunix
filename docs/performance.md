@@ -237,7 +237,7 @@ requirements.
 The Tunix resharding algorithm eliminates expensive all-gather collective operations
 between different meshes when needed. It resolves the OOM issue where all-gather
 replicates the model weights to each TPU device. Please see
-[this section](https://github.com/google/tunix/blob/main/tunix/rl/reshard.py#L81-L142)
+[this section](https://github.com/google/tunix/blob/main/tunix/utils/reshard.py#L81-L142)
 for more details.
 
 The following diagram illustrates how the Tunix resharding algorithm avoids OOM caused by

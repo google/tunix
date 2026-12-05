@@ -88,12 +88,21 @@ class SchemaDiagnostics(Generic[MetadataT]):
       of the run summary that are not worth printing per trajectory. They are
       still extracted, so they reach `RunStats.df` and the JSON output. Empty by
       default.
+    METADATA_COLUMNS: Columns of `COLUMN_DTYPES` whose `compute_columns` value
+      depends only on the record's metadata, never on its steps.
+      `stats.metadata_frame` computes them without loading any step, by calling
+      `compute_columns` on a trajectory with no steps: a class that lists any
+      column must accept one (the values of its other columns are discarded).
+      Commands may filter trajectories on these columns before loading their
+      steps, so listing a column that depends on the steps makes such filters
+      miss trajectories. Empty by default.
   """
 
   SCHEMA: ClassVar[type[trajectory_lib.TrajectoryMetadata]]
   NAMESPACE: ClassVar[str]
   COLUMN_DTYPES: ClassVar[Mapping[str, str]]
   HIDDEN_COLUMNS: ClassVar[frozenset[str]] = frozenset()
+  METADATA_COLUMNS: ClassVar[frozenset[str]] = frozenset()
 
   def __init_subclass__(cls, **kwargs: Any) -> None:
     """Derives `SCHEMA` and `NAMESPACE`, and validates the subclass.
@@ -106,8 +115,8 @@ class SchemaDiagnostics(Generic[MetadataT]):
         for a `TrajectoryMetadata` subclass `X`, if `X.EXTENSIONS_KEY` does not
         have the form `_<namespace>_extensions`, if the class overrides
         `extract` or `summarize`, if a column name is not an identifier or
-        its dtype is not nullable, or if `HIDDEN_COLUMNS` names a column that
-        is not in `COLUMN_DTYPES`.
+        its dtype is not nullable, or if `HIDDEN_COLUMNS` or
+        `METADATA_COLUMNS` names a column that is not in `COLUMN_DTYPES`.
       AttributeError: If the class declares no `COLUMN_DTYPES`, or `X` has no
         `EXTENSIONS_KEY`.
     """
@@ -139,6 +148,12 @@ class SchemaDiagnostics(Generic[MetadataT]):
       raise TypeError(
           f"{cls.__name__}: HIDDEN_COLUMNS {sorted(unknown_hidden)} are not"
           " columns of COLUMN_DTYPES."
+      )
+    unknown_metadata = cls.METADATA_COLUMNS.difference(cls.COLUMN_DTYPES)
+    if unknown_metadata:
+      raise TypeError(
+          f"{cls.__name__}: METADATA_COLUMNS {sorted(unknown_metadata)} are"
+          " not columns of COLUMN_DTYPES."
       )
 
   @final
