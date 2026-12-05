@@ -21,7 +21,7 @@ import numpy as np
 from tunix.models.gemma4 import mapping_vllm_jax
 
 
-def _shapes(state):
+def _shapes(state: nnx.State) -> dict[str, tuple[int, ...]]:
   return {
       '.'.join(map(str, path)): tuple(v.value.shape)
       for path, v in state.flat_state()
@@ -154,7 +154,7 @@ class PreprocessSrcStateTest(absltest.TestCase):
         },
     )
 
-  def test_gate_up_keyed_by_layer_path(self):
+  def test_gate_up_keyed_by_mlp_block_path(self):
     # Two layer stacks share index 0; keying by `keys[1]` would mix them up.
     state = nnx.State.from_flat_path([
         (('a', 0, 'mlp', 'gate_proj', 'kernel'), nnx.Param(jnp.zeros((8, 6)))),

@@ -24,6 +24,8 @@ import jax.numpy as jnp
 
 Sharding = Tuple[str | None, ...]
 MappingEntry = Tuple[str, Sharding]
+# A flat-state path: attribute names and integer (layer) indices.
+_Path = tuple[str | int, ...]
 
 
 TO_HF_MAPPINGS = {
@@ -182,13 +184,15 @@ def preprocess_src_state(src_state: Any, tp_size: int = 1) -> Any:
     )
 
   new_flat_state = []
-  layers_gate = {}
-  layers_up = {}
+  # Keyed by the MLP block's path.
+  layers_gate: dict[_Path, tuple[_Path, Any]] = {}
+  layers_up: dict[_Path, tuple[_Path, Any]] = {}
 
   for keys, param in flat:
     # Match whole path elements: a substring test would also match any leaf
     # whose name merely contains these, such as `attn.kv_einsum.w_lora_b`.
-    suffix = tuple(str(k) for k in keys[-3:])
+    # Integer elements (layer indices) never equal these names, so no str().
+    suffix = keys[-3:]
     if suffix == ('attn', 'kv_einsum', 'w'):
       val = param.value if hasattr(param, 'value') else param
       new_flat_state.append(
@@ -198,24 +202,24 @@ def preprocess_src_state(src_state: Any, tp_size: int = 1) -> Any:
           (keys[:-2] + ('v_einsum', 'w'), _wrap_like(param, val[1]))
       )
     elif suffix == ('mlp', 'gate_proj', 'kernel'):
-      # Key by the layer's whole path, not `keys[1]`, so layers under
+      # Key by the MLP block's whole path, not `keys[1]`, so layers under
       # different parents (or deeper paths) cannot collide.
-      layers_gate[keys[:-3]] = (keys, param)
+      layers_gate[keys[:-2]] = (keys, param)
     elif suffix == ('mlp', 'up_proj', 'kernel'):
-      layers_up[keys[:-3]] = (keys, param)
+      layers_up[keys[:-2]] = (keys, param)
     else:
       new_flat_state.append((keys, param))
 
   # An up kernel with no gate kernel passes through unchanged.
-  for layer_key, up_entry in layers_up.items():
-    if layer_key not in layers_gate:
+  for mlp_key, up_entry in layers_up.items():
+    if mlp_key not in layers_gate:
       new_flat_state.append(up_entry)
 
-  for layer_idx, (gate_keys, gate_param) in layers_gate.items():
-    if layer_idx not in layers_up:
+  for mlp_key, (gate_keys, gate_param) in layers_gate.items():
+    if mlp_key not in layers_up:
       new_flat_state.append((gate_keys, gate_param))
       continue
-    _, up_param = layers_up[layer_idx]
+    _, up_param = layers_up[mlp_key]
     gate_val = gate_param.value if hasattr(gate_param, 'value') else gate_param
     up_val = up_param.value if hasattr(up_param, 'value') else up_param
     if tp_size > 1:
@@ -243,7 +247,7 @@ def preprocess_src_state(src_state: Any, tp_size: int = 1) -> Any:
 _LORA_NAME = re.compile(r'(^|_)lora_[ab]$')
 
 
-def _is_lora_leaf(keys: Tuple[Any, ...], param: Any) -> bool:
+def _is_lora_leaf(keys: _Path, param: Any) -> bool:
   """Returns whether a flat-state leaf is a LoRA adapter weight."""
   return isinstance(param, nnx.LoRAParam) or bool(
       _LORA_NAME.search(str(keys[-1]))
