@@ -530,6 +530,11 @@ class RaidenHandler(weight_sync.WeightSyncHandler):
     return self._transport.registered_units
 
   @property
+  def mode(self) -> str:
+    """Transport mode label for telemetry."""
+    return weight_sync.WeightSyncMode.RAIDEN.value
+
+  @property
   def transfers_from_staged_copy(self) -> bool:
     """True when the configured transfer never reads the source's device.
 

@@ -797,6 +797,11 @@ class BasicWeightSyncHandler(weight_sync.WeightSyncHandler):
     self._units: dict[weight_sync.WorkUnitId, weight_sync.WorkUnitMetadata] = {}
     self._units_lock = threading.Lock()
 
+  @property
+  def mode(self) -> str:
+    """Transport mode label for telemetry."""
+    return weight_sync.WeightSyncMode.BASIC.value
+
   def register_work_unit(self, metadata: weight_sync.WorkUnitMetadata) -> None:
     """Registers or updates a source or destination work unit metadata."""
     with self._units_lock:

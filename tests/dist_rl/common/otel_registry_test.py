@@ -234,5 +234,47 @@ class OtelRegistryTest(absltest.TestCase):
         tot_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+  def test_weight_sync_specs_contracts(self):
+    self.assertEqual(
+        otel_registry.WEIGHT_SYNC_MODES,
+        ("raiden", "fs", "basic", "noop", "custom"),
+    )
+    self.assertEqual(
+        otel_registry.WEIGHT_SYNC_PHASES,
+        (
+            "source_prepare",
+            "register",
+            "pre",
+            "transfer",
+            "h2d",
+            "post",
+            "release",
+            "total",
+        ),
+    )
+    self.assertEqual(otel_registry.role_title("weight_sync"), "Weight Sync")
+
+    phase_spec = otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC
+    self.assertEqual(phase_spec.name, "tunix.perf.weight_sync.phase_sec")
+    self.assertEqual(phase_spec.kind, "histogram")
+    self.assertEqual(phase_spec.role, "weight_sync")
+    self.assertEqual(phase_spec.unit, "s")
+    self.assertEqual(phase_spec.group_by, ("mode", "auto_h2d", "phase"))
+    self.assertEqual(phase_spec.plot_type, "LINE")
+    self.assertEqual(
+        phase_spec.effective_aggregations,
+        (("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),),
+    )
+
+    bytes_spec = otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC
+    self.assertEqual(bytes_spec.name, "tunix.perf.weight_sync.bytes_total")
+    self.assertEqual(bytes_spec.kind, "counter")
+    self.assertEqual(bytes_spec.role, "weight_sync")
+    self.assertEqual(bytes_spec.unit, "By")
+    self.assertEqual(bytes_spec.group_by, ("mode", "auto_h2d"))
+    self.assertEqual(
+        bytes_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
+
 if __name__ == "__main__":
   absltest.main()
