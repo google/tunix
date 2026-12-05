@@ -25,11 +25,15 @@ from unittest import mock
 from absl.testing import absltest
 import jax.numpy as jnp
 import numpy as np
+from opentelemetry.sdk import _logs as sdk_logs
+from opentelemetry.sdk._logs import export as sdk_logs_export
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import lineage
 from tunix.dist_rl.common import test_utils as mocks
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import payload_builder
 from tunix.dist_rl.rollout import collector
+from tunix.dist_rl.rollout import otel_events as rollout_otel_events
 from tunix.dist_rl.rollout import sampler as sampler_lib
 from tunix.dist_rl.rollout import sampler_turn
 from tunix.dist_rl.trajectory import converter as converter_lib
@@ -2297,6 +2301,312 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "Turn-0 prompt length"):
       asyncio.run(engine.run_episode())
     self.assertEqual(sample_calls, 1)
+
+
+class RolloutCollectorOtelEventsTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    self.provider = sdk_logs.LoggerProvider()
+    self.provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(self.exporter)
+    )
+    self.addCleanup(self.provider.shutdown)
+
+  def _make_event_logger(self):
+    return rollout_otel_events.RolloutEventLogger(
+        "rollout_0", logger_provider=self.provider
+    )
+
+  def _make_single_turn_env(self):
+    return _MultiStepEnv(task={"question": "q0", "answer": "a0"}, max_steps=1)
+
+  def test_run_episode_emits_per_turn_sample_and_env_otel_events(self):
+    ctx = lineage.LineageContext(
+        tracking_id="traj_turn_test",
+        parent_tracking_ids=["p_turn"],
+    )
+    env = _MultiStepEnv(task={"question": "q0", "answer": "a0"}, max_steps=2)
+    env.final_reward_fn = lambda: 1.0
+    policy_versions = iter([3, 4])
+    engine = collector.TrajectoryCollectorEngine(
+        traj_id="traj_turn_test",
+        request=datatypes.RolloutRequest(
+            prompt="hello",
+            prompt_id="p_turn",
+            max_turns=2,
+            target_policy_version=3,
+            metadata={"lineage": ctx},
+        ),
+        sampler=_MockSampler(token_lengths=[30, 20]),
+        env_client=env,
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(),
+        policy_version_fn=lambda: next(policy_versions),
+        event_logger=self._make_event_logger(),
+    )
+    asyncio.run(engine.run_episode())
+    self.assertEmpty(ctx.events)
+    ep_recs = [
+        r.log_record
+        for r in self.exporter.get_finished_logs()
+        if r.log_record.attributes["tunix.tracking_id"] == "traj_turn_test"
+        and r.log_record.attributes["tunix.component"]
+        == "worker.rollout.episode"
+    ]
+    ops = [r.attributes["tunix.operation"] for r in ep_recs]
+    self.assertEqual(
+        ops,
+        [
+            "env_reset_start",
+            "env_reset_done",
+            "sample_start",
+            "sample_done",
+            "env_step_start",
+            "env_step_done",
+            "sample_start",
+            "sample_done",
+            "env_step_start",
+            "env_step_done",
+            "env_reward_start",
+            "env_reward_done",
+            "env_close_start",
+            "env_close_done",
+        ],
+    )
+
+    def _by_op(op: str):
+      return [r for r in ep_recs if r.attributes["tunix.operation"] == op]
+
+    for op in (
+        "sample_start",
+        "sample_done",
+        "env_step_start",
+        "env_step_done",
+    ):
+      self.assertEqual([r.attributes["tunix.turn"] for r in _by_op(op)], [0, 1])
+    self.assertEqual(
+        [r.attributes["tunix.policy_version"] for r in _by_op("sample_start")],
+        [3, 4],
+    )
+    self.assertEqual(
+        [r.attributes["tunix.policy_version"] for r in _by_op("sample_done")],
+        [3, 4],
+    )
+    self.assertEqual(
+        [
+            r.attributes["tunix.completion_tokens"]
+            for r in _by_op("sample_done")
+        ],
+        [30, 20],
+    )
+    done_recs = [
+        r for r in ep_recs if r.attributes["tunix.operation"].endswith("_done")
+    ]
+    self.assertLen(done_recs, 7)
+    for rec in done_recs:
+      self.assertIsInstance(rec.attributes["tunix.ok"], bool)
+      self.assertTrue(rec.attributes["tunix.ok"])
+      self.assertIsInstance(rec.attributes["tunix.duration_s"], float)
+      self.assertGreaterEqual(rec.attributes["tunix.duration_s"], 0.0)
+
+  def test_run_episode_marks_sample_done_not_ok_on_error_response(self):
+    class _ErrorResponseSampler(sampler_lib.Sampler):
+
+      async def sample(self, req):
+        return sampler_lib.SamplingResponse(
+            request_id=getattr(req, "request_id", ""),
+            text="",
+            token_ids=np.zeros(0, dtype=np.int32),
+            prompt_token_ids=np.array([1, 2], dtype=np.int32),
+            finish_reason="error",
+            error=datatypes.ErrorInfo(
+                error_type="EmptyOutput",
+                message="No output generated by vLLM",
+                retryable=False,
+            ),
+        )
+
+    ctx = lineage.LineageContext(
+        tracking_id="traj_err_resp",
+        parent_tracking_ids=["p_err_resp"],
+    )
+    engine = collector.TrajectoryCollectorEngine(
+        traj_id="traj_err_resp",
+        request=datatypes.RolloutRequest(
+            prompt="hello",
+            prompt_id="p_err_resp",
+            max_turns=1,
+            metadata={"lineage": ctx},
+        ),
+        sampler=_ErrorResponseSampler(),
+        env_client=self._make_single_turn_env(),
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(),
+        event_logger=self._make_event_logger(),
+    )
+    asyncio.run(engine.run_episode())
+    sample_dones = [
+        r.log_record
+        for r in self.exporter.get_finished_logs()
+        if r.log_record.attributes["tunix.tracking_id"] == "traj_err_resp"
+        and r.log_record.attributes["tunix.operation"] == "sample_done"
+    ]
+    self.assertLen(sample_dones, 1)
+    self.assertIn("tunix.ok", sample_dones[0].attributes)
+    self.assertFalse(sample_dones[0].attributes["tunix.ok"])
+
+  def test_failing_processor_does_not_abort_episode_or_mask_errors(self):
+    class _FailingProcessor(sdk_logs.LogRecordProcessor):
+
+      def __init__(self):
+        self.calls = 0
+
+      def on_emit(self, log_record):
+        del log_record
+        self.calls += 1
+        raise RuntimeError("processor boom")
+
+      def shutdown(self, timeout_millis=30000):
+        del timeout_millis
+
+      def force_flush(self, timeout_millis=30000):
+        del timeout_millis
+        return True
+
+    class _RaisingSampler(sampler_lib.Sampler):
+
+      async def sample(self, req):
+        del req
+        raise RuntimeError("real sampler error")
+
+    processor = _FailingProcessor()
+    failing_provider = sdk_logs.LoggerProvider()
+    failing_provider.add_log_record_processor(processor)
+    self.addCleanup(failing_provider.shutdown)
+    event_logger = rollout_otel_events.RolloutEventLogger(
+        "rollout_0", logger_provider=failing_provider
+    )
+    ctx = lineage.LineageContext(
+        tracking_id="traj_emit_fail",
+        parent_tracking_ids=["p_emit_fail"],
+    )
+    req = datatypes.RolloutRequest(
+        prompt="hello",
+        prompt_id="p_emit_fail",
+        max_turns=1,
+        metadata={"lineage": ctx},
+    )
+
+    # Normal episode completes cleanly even when every OTel emission raises.
+    ok_engine = collector.TrajectoryCollectorEngine(
+        traj_id="traj_emit_fail",
+        request=req,
+        sampler=_MockSampler(),
+        env_client=self._make_single_turn_env(),
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(),
+        event_logger=event_logger,
+    )
+    item = asyncio.run(ok_engine.run_episode())
+    self.assertTrue(item.is_valid)
+    self.assertGreaterEqual(processor.calls, 4)
+
+    # Env error is not masked by `env_step_done` processor failure.
+    span_fn = ok_engine._make_env_op_span(ctx)
+    self.assertIsNotNone(span_fn)
+    with self.assertRaisesRegex(RuntimeError, "real env error"):
+      with span_fn("env_step", 0):
+        raise RuntimeError("real env error")
+
+    # Sampler exception is not masked by `sample_done` processor failure.
+    failing_engine = collector.TrajectoryCollectorEngine(
+        traj_id="traj_emit_fail_exc",
+        request=req,
+        sampler=_RaisingSampler(),
+        env_client=self._make_single_turn_env(),
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(),
+        event_logger=event_logger,
+    )
+    with self.assertRaisesRegex(RuntimeError, "real sampler error"):
+      asyncio.run(failing_engine.run_episode())
+
+  def test_run_episode_marks_sample_done_not_ok_on_sampler_exception(self):
+    class _RaisingSampler(sampler_lib.Sampler):
+
+      async def sample(self, req):
+        del req
+        raise RuntimeError("sampler boom")
+
+    ctx = lineage.LineageContext(
+        tracking_id="traj_err_exc",
+        parent_tracking_ids=["p_err_exc"],
+    )
+    engine = collector.TrajectoryCollectorEngine(
+        traj_id="traj_err_exc",
+        request=datatypes.RolloutRequest(
+            prompt="hello",
+            prompt_id="p_err_exc",
+            max_turns=1,
+            metadata={"lineage": ctx},
+        ),
+        sampler=_RaisingSampler(),
+        env_client=self._make_single_turn_env(),
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(),
+        event_logger=self._make_event_logger(),
+    )
+    with self.assertRaisesRegex(RuntimeError, "sampler boom"):
+      asyncio.run(engine.run_episode())
+    sample_dones = [
+        r.log_record
+        for r in self.exporter.get_finished_logs()
+        if r.log_record.attributes["tunix.tracking_id"] == "traj_err_exc"
+        and r.log_record.attributes["tunix.operation"] == "sample_done"
+    ]
+    self.assertLen(sample_dones, 1)
+    self.assertIn("tunix.ok", sample_dones[0].attributes)
+    self.assertFalse(sample_dones[0].attributes["tunix.ok"])
+    self.assertGreaterEqual(sample_dones[0].attributes["tunix.duration_s"], 0.0)
+    self.assertLess(sample_dones[0].attributes["tunix.duration_s"], 60.0)
+    self.assertNotIn("tunix.completion_tokens", sample_dones[0].attributes)
+
+  def test_run_episode_with_default_event_logger_and_lineage_succeeds(self):
+    ctx = lineage.LineageContext(
+        tracking_id="traj_default_logger",
+        parent_tracking_ids=["p_default"],
+    )
+    engine = collector.TrajectoryCollectorEngine(
+        traj_id="traj_default_logger",
+        request=datatypes.RolloutRequest(
+            prompt="hello",
+            prompt_id="p_default",
+            max_turns=1,
+            metadata={"lineage": ctx},
+        ),
+        sampler=_MockSampler(),
+        env_client=self._make_single_turn_env(),
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(),
+    )
+    item = asyncio.run(engine.run_episode())
+    self.assertTrue(item.is_valid)
+    self.assertEmpty(ctx.events)
+    self.assertEmpty(self.exporter.get_finished_logs())
 
 
 class CollectorInflightPhaseTest(absltest.TestCase):
