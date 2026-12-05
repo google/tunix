@@ -1,5 +1,13 @@
 """Tests for `rl_learner`."""
 
+import contextlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
 from unittest import mock
 
 from absl.testing import absltest
@@ -11,6 +19,7 @@ from tunix.common import test_utils
 from tunix.rl import algorithm_config as algo_config_lib
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
+from tunix.rl.queue import data_queue as queue_lib
 
 
 class DummyModel(nnx.Module):
@@ -27,13 +36,544 @@ class DummyLearner(rl_learner.RLLearner[DummyConfig]):
     pass
 
   def _compute_trajectory_ids(self, example, steps):
-    return [''] * len(example['prompts'])
+    return [f'{steps}_{i}' for i in range(len(example['prompts']))]
 
   def _num_iterations(self):
     return 1
 
   def _num_generations(self):
     return 1
+
+
+@contextlib.contextmanager
+def _processes(process_count, process_index=0, statuses=None):
+  """Fakes JAX processes and the per-host learner's fetch-status gather.
+
+  Args:
+    process_count: The number of processes.
+    process_index: This process's index.
+    statuses: Maps this process's fetch status to the status of every process.
+      By default every process is in the same state as this one.
+
+  Yields:
+    The mocked `_allgather_fetch_status`.
+  """
+
+  def gather(status):
+    if statuses is None:
+      return np.full((process_count,), status, np.int32)
+    return np.asarray(statuses(status), np.int32)
+
+  with mock.patch.object(
+      rl_learner.jax, 'process_count', return_value=process_count
+  ), mock.patch.object(
+      rl_learner.jax, 'process_index', return_value=process_index
+  ), mock.patch.object(
+      rl_learner, '_allgather_fetch_status', side_effect=gather
+  ) as gather_mock:
+    yield gather_mock
+
+
+def _mesh(fsdp):
+  mesh = mock.MagicMock()
+  mesh.shape = {'fsdp': fsdp}
+  return mesh
+
+
+def _mock_engine(
+    actor_mesh, rollout_mesh, host_local_rollout=False, **training_config
+):
+  config = rl_engine_lib.RLTrainingConfig(**(
+      dict(
+          actor_optimizer=optax.sgd(1e-3),
+          eval_every_n_steps=1,
+          max_steps=1,
+      )
+      | training_config
+  ))
+  engine = mock.MagicMock()
+  engine.actor_trainer.model = DummyModel()
+  engine.rollout.model.return_value = DummyModel()
+  engine.cluster_config.training_config = config
+  engine.cluster_config.role_to_mesh = {
+      rl_engine_lib.Role.ACTOR: actor_mesh,
+      rl_engine_lib.Role.ROLLOUT: rollout_mesh,
+  }
+  # Separate mesh objects stand for actor and rollout on different devices.
+  engine.is_colocated.return_value = actor_mesh is rollout_mesh
+  engine.is_host_local_rollout = host_local_rollout
+  engine.actor_trainer.train_steps = 0
+  engine.actor_trainer.iter_steps = 0
+  return engine
+
+
+def _learner(engine, **algo_config):
+  return DummyLearner(
+      rl_engine=engine,
+      algo_config=DummyConfig(**algo_config),
+      reward_fns=lambda prompts, completions, **kwargs: [1.0] * len(prompts),
+  )
+
+
+def _buffered_trajectory_ids(engine):
+  return [
+      call.args[0]['trajectory_ids'][0]
+      for call in engine.buffer_metrics.call_args_list
+      if 'trajectory_ids' in call.args[0]
+  ]
+
+
+class PerHostLearnerTest(parameterized.TestCase):
+  """The per-host learner (`RLEngine.is_host_local_rollout`), mock engine."""
+
+  def test_separate_meshes_load_data_synchronously(self):
+    engine = _mock_engine(_mesh(2), _mesh(2))
+    with _processes(2):
+      learner = _learner(engine)
+    # Not colocated: asynchronous rollout is on without the per-host learner.
+    self.assertTrue(learner.can_enable_async_rollout)
+
+    def fake_submit(fn, **kwargs):
+      del fn
+      kwargs['data_queue'].put(None)  # An empty mini-batch.
+      return mock.MagicMock()
+
+    engine.actor_trainer.train_steps = 1  # Stop after one global step.
+    engine.is_host_local_rollout = True
+    with _processes(2), mock.patch.object(
+        learner.executor, 'submit', side_effect=fake_submit
+    ) as submit:
+      with self.assertLogs(level='WARNING') as logs:
+        learner.train([{'prompts': [''] * 8}])
+    self.assertFalse(learner.can_enable_async_rollout)
+    self.assertIn('asynchronous rollout is turned off', '\n'.join(logs.output))
+    submit.assert_called_once()
+    self.assertIs(submit.call_args.kwargs['async_loading'], False)
+
+  @parameterized.named_parameters(
+      # (full_batch_size, mini_batch_size) of every process.
+      ('stock', False, (8, 4)),
+      ('host_local_rollout', True, (4, 2)),
+  )
+  def test_host_local_rollout_turns_on_the_per_host_learner(
+      self, host_local_rollout, batch_sizes
+  ):
+    mesh = _mesh(2)
+    engine = _mock_engine(
+        mesh, mesh, host_local_rollout=host_local_rollout, mini_batch_size=4
+    )
+    with _processes(2) as gather:
+      learner = _learner(engine)
+      engine.actor_trainer.train_steps = 1  # Stop after one global step.
+      with mock.patch.object(learner, '_run_global_step') as run_global_step:
+        learner.train([{'prompts': [''] * 8}])
+    self.assertEqual(run_global_step.call_args.args[:2], batch_sizes)
+    self.assertEqual(learner._per_host_learner, host_local_rollout)
+    self.assertEqual(gather.called, host_local_rollout)
+    reduce_calls = engine.reduce_metrics_across_processes.call_args_list
+    self.assertEqual(
+        reduce_calls,
+        [mock.call(), mock.call(include_current=True)]
+        if host_local_rollout
+        else [],
+    )
+
+  def test_shard_batch_by_process_slices_tensor_like_columns(self):
+    values = np.arange(4, dtype=np.float32)
+    batch = {
+        'prompts': ['a', 'b', 'c', 'd'],
+        'array': values,
+        'tensor': test_utils.CustomTensor(values.reshape(4, 1)),
+        'scalar': test_utils.CustomTensor(np.array(0.5, dtype=np.float32)),
+        'tag': 'shared',
+    }
+    local = rl_learner.shard_batch_by_process(batch, 1, 2)
+    self.assertEqual(local['prompts'], ['b', 'd'])
+    np.testing.assert_array_equal(local['array'], [1.0, 3.0])
+    np.testing.assert_array_equal(local['tensor'], [[1.0], [3.0]])
+    self.assertIs(local['scalar'], batch['scalar'])  # Not batch-aligned.
+    self.assertEqual(local['tag'], 'shared')
+    # Explicit rows, e.g. a length-balanced shard.
+    local = rl_learner.shard_batch_by_process(batch, 0, 2, indices=[0, 3])
+    self.assertEqual(local['prompts'], ['a', 'd'])
+    np.testing.assert_array_equal(local['tensor'], [[0.0], [3.0]])
+
+  @parameterized.named_parameters(
+      ('none', {}, []),
+      ('reference_logps', {'beta': 0.04}, ['reference logprobs (beta=0.04)']),
+      # GRPO's trainer logprob pass is GRPOLearner's, not the base learner's.
+      ('grpo_flags', {'use_rollout_logps': False, 'sampler_is': 'token'}, []),
+  )
+  def test_trainer_side_logps_passes(self, config, want):
+    mesh = _mesh(2)
+    learner = _learner(_mock_engine(mesh, mesh), **config)
+    self.assertEqual(learner._trainer_side_logps_passes(), want)
+
+  def test_eval_batches_must_divide_the_data_axis(self):
+    # Eval batches reach the trainer's eval step with leading_dim_factor=1:
+    # the process-local rows must divide fsdp=2 by themselves.
+    mesh = _mesh(2)
+    with _processes(2):
+      learner = _learner(_mock_engine(mesh, mesh, host_local_rollout=True))
+      # 4 prompts: 2 rows per process.
+      local = learner._shard_eval_batch_for_process(
+          {'prompts': ['a', 'b', 'c', 'd']}
+      )
+      self.assertEqual(list(local['prompts']), ['a', 'c'])
+      # A last eval batch of 2 prompts: 1 row per process.
+      with self.assertRaisesRegex(ValueError, 'eval batch has 1 rows'):
+        learner._shard_eval_batch_for_process({'prompts': ['e', 'f']})
+
+  def test_logps_chunks_are_judged_by_their_global_rows(self):
+    # RLEngine globalises the logps chunks with leading_dim_factor=2: 2 local
+    # rows x 2 processes divide fsdp=4, although 2 rows alone do not.
+    mesh = _mesh(4)
+    with _processes(2):
+      learner = _learner(_mock_engine(mesh, mesh))
+      learner._check_per_host_rows(4, 'train micro-batch')
+      learner._check_per_host_rows(
+          2, 'reference/trainer logps chunk', leading_dim_factor=2
+      )
+      with self.assertRaisesRegex(
+          ValueError,
+          r'logps chunk has 1 rows; shard_input judges 2 \(local rows x 2'
+          r' processes\)',
+      ):
+        learner._check_per_host_rows(
+            1, 'reference/trainer logps chunk', leading_dim_factor=2
+        )
+      with self.assertRaisesRegex(
+          ValueError,
+          r'train micro-batch has 2 rows; shard_input judges 2'
+          r' \(process-local rows\)',
+      ):
+        learner._check_per_host_rows(2, 'train micro-batch')
+
+  def test_compound_data_axis_is_judged_by_its_size(self):
+    mesh = mock.MagicMock()
+    mesh.shape = {'dp': 2, 'fsdp': 2, 'tp': 2}
+    engine = _mock_engine(mesh, mesh, data_sharding_axis=(('dp', 'fsdp'), 'tp'))
+    with _processes(2):
+      learner = _learner(engine)
+      # The rows are sharded over ('dp', 'fsdp'): 4 shards; tp shards axis 1.
+      self.assertEqual(learner._data_axis_size(), 4)
+      learner._check_per_host_rows(4, 'train micro-batch')
+      with self.assertRaisesRegex(ValueError, 'not divisible by the data axis'):
+        learner._check_per_host_rows(2, 'train micro-batch')
+
+  def test_train_checks_eval_batches_and_unbatched_train_tails(self):
+    mesh = _mesh(2)
+    engine = _mock_engine(mesh, mesh, host_local_rollout=True)
+    with _processes(2):
+      learner = _learner(engine)
+      engine.actor_trainer.train_steps = 1  # Stop after one global step.
+      with mock.patch.object(learner, '_run_global_step') as run_global_step:
+        learner.train(
+            [{'prompts': [''] * 8}, {'prompts': [''] * 2}],
+            [{'prompts': [''] * 4}, {'prompts': [''] * 2}],
+        )
+      train_iterator, eval_ds = run_global_step.call_args.args[4:6]
+      # The configured train micro-batch (8 prompts, 4 per process) is fine,
+      # the smaller last batch is not.
+      self.assertLen(next(train_iterator)['prompts'], 4)
+      with self.assertRaisesRegex(ValueError, 'train batch has 1 rows'):
+        next(train_iterator)
+      eval_batches = iter(eval_ds)
+      self.assertLen(next(eval_batches)['prompts'], 2)
+      with self.assertRaisesRegex(ValueError, 'eval batch has 1 rows'):
+        next(eval_batches)
+
+  @parameterized.named_parameters(
+      ('divides', 4, None),
+      # 1 local prompt per chunk: 1 row x 2 processes does not divide fsdp=4.
+      ('does_not_divide', 2, 'reference/trainer logps chunk has 1 rows'),
+  )
+  def test_reference_logps_need_no_extra_switch(
+      self, compute_logps_micro_batch_size, error
+  ):
+    # With beta != 0 the reference logprobs run on the trainer side; RLEngine
+    # scores every process's own rows under host-local rollout by itself.
+    mesh = _mesh(4)
+    engine = _mock_engine(
+        mesh,
+        mesh,
+        host_local_rollout=True,
+        mini_batch_size=16,
+        train_micro_batch_size=8,
+        compute_logps_micro_batch_size=compute_logps_micro_batch_size,
+    )
+    with _processes(2):
+      learner = _learner(engine, beta=0.04)
+      engine.actor_trainer.train_steps = 1  # Stop after one global step.
+      with mock.patch.object(learner, '_run_global_step'):
+        if error:
+          with self.assertRaisesRegex(ValueError, error):
+            learner.train([{'prompts': [''] * 16}])
+        else:
+          learner.train([{'prompts': [''] * 16}])
+          self.assertEqual(learner._compute_logps_micro_batch_size, 2)
+
+  @parameterized.named_parameters(
+      ('stock', False, ['0_0', '0_1']),
+      # Every process numbers its rows from 0; the process index tells them
+      # apart.
+      ('per_host', True, ['p1-0_0', 'p1-0_1']),
+  )
+  def test_trajectory_ids(self, per_host_learner, want):
+    mesh = _mesh(2)
+    engine = _mock_engine(mesh, mesh)
+    learner = _learner(engine)
+    learner._per_host_learner = per_host_learner
+    with _processes(2, process_index=1):
+      learner._prepare_data(
+          iterator=iter([{'prompts': np.array(['a', 'b'])}]),
+          proceed_num_steps=1,
+          sample_repeat=1,
+          batch_repeat=1,
+          service_target_batch_size=2,
+          data_queue=queue_lib.SimpleDataQueue(maxsize=0),
+      )
+    self.assertEqual(_buffered_trajectory_ids(engine), want)
+
+  @parameterized.named_parameters(
+      # Every process has 3 batches: 3 global steps, as before.
+      ('equal', 3, 3),
+      # Another process has 2 batches: every process stops after 2 steps.
+      ('unequal', 2, 2),
+  )
+  def test_train_stops_when_any_process_runs_out(self, peer_batches, steps):
+    mesh = _mesh(2)
+    engine = _mock_engine(mesh, mesh, host_local_rollout=True, max_steps=100)
+    fetches = []
+
+    def statuses(status):
+      # Fetch 1 is train's look at the first batch, fetch k + 1 is batch k.
+      fetches.append(status)
+      if len(fetches) <= peer_batches + 1:
+        return [status, rl_learner._FETCHED]
+      return [status, rl_learner._EXHAUSTED]
+
+    with _processes(2, statuses=statuses):
+      _learner(engine).train([{'prompts': [''] * 4}] * 3)
+    self.assertEqual(engine.update_actor.call_count, steps)
+    self.assertEqual(
+        engine.reduce_metrics_across_processes.call_args_list,
+        [mock.call()] * steps + [mock.call(include_current=True)],
+    )
+    engine.close.assert_called_once()
+
+
+class NextOnEveryProcessTest(absltest.TestCase):
+  """`_next_on_every_process` with a fake fetch-status gather."""
+
+  def test_item_is_used_when_every_process_has_one(self):
+    with _processes(2) as gather:
+      self.assertEqual(
+          rl_learner._next_on_every_process(iter([1, 2]), 'train'), 1
+      )
+    gather.assert_called_once_with(rl_learner._FETCHED)
+
+  def test_every_process_stops_when_another_one_runs_out(self):
+    iterator = iter([1, 2])
+    with _processes(2, statuses=lambda s: [s, rl_learner._EXHAUSTED]):
+      with self.assertLogs(level='WARNING') as logs:
+        with self.assertRaises(StopIteration):
+          rl_learner._next_on_every_process(iterator, 'train')
+    self.assertIn('process(es) [1] ran out of train data', logs.output[0])
+    # This process's item was fetched, but no process uses it.
+    self.assertEqual(next(iterator), 2)
+
+  def test_running_out_here_stops_every_process(self):
+    with _processes(2, statuses=lambda s: [s, rl_learner._FETCHED]) as gather:
+      with self.assertRaises(StopIteration):
+        rl_learner._next_on_every_process(iter([]), 'train')
+    gather.assert_called_once_with(rl_learner._EXHAUSTED)
+
+  def test_a_failed_fetch_stops_every_process(self):
+    def failing():
+      raise OSError('cannot read the data')
+      yield  # pylint: disable=unreachable
+
+    # This process failed: it raises its own error.
+    with _processes(2, statuses=lambda s: [s, rl_learner._FETCHED]):
+      with self.assertRaisesRegex(OSError, 'cannot read the data'):
+        rl_learner._next_on_every_process(failing(), 'eval')
+    # Another process failed.
+    with _processes(2, statuses=lambda s: [s, rl_learner._FAILED]):
+      with self.assertRaisesRegex(
+          RuntimeError, r'loading eval data failed on process\(es\) \[1\]'
+      ):
+        rl_learner._next_on_every_process(iter([1]), 'eval')
+
+  def test_synced_iterator_stays_exhausted_without_more_collectives(self):
+    with _processes(2) as gather:
+      iterator = rl_learner._ProcessSyncedIterator(iter([1]), 'train')
+      self.assertEqual(list(iterator), [1])
+      self.assertEqual(gather.call_count, 2)  # Item 1, then exhausted.
+      with self.assertRaises(StopIteration):
+        next(iterator)
+      self.assertEqual(gather.call_count, 2)
+
+
+_SYNC_CHILD_ENV = '_RL_LEARNER_TEST_SYNC_CHILD'
+_SYNC_JOB_TIMEOUT_S = 300
+# Tags of the stand-in multi-process programs of the 2-process job.
+_TRAIN_TAG, _REDUCE_TAG, _FINAL_TAG = 1, 2, 3
+
+
+def _train_with_real_collectives(num_batches):
+  """`train` under host-local rollout on this process, real collectives.
+
+  The engine is a mock whose train step and metrics reduction are real
+  all-gathers of a tag, so a collective that the processes reach from
+  different points of the training loop shows up as a mixed gather (or a
+  hang).
+
+  Args:
+    num_batches: This process's number of global batches.
+
+  Returns:
+    The train steps, the values of every gather and the trajectory ids.
+  """
+  # pylint: disable=g-import-not-at-top
+  import jax
+  from jax.experimental import multihost_utils
+  # pylint: enable=g-import-not-at-top
+
+  gathered = []
+
+  def collective(tag):
+    with jax.transfer_guard('allow'):
+      values = multihost_utils.process_allgather(np.asarray([tag], np.int32))
+    gathered.append(np.asarray(values).reshape(-1).tolist())
+
+  mesh = jax.sharding.Mesh(np.array(jax.devices()), ('fsdp',))
+  engine = _mock_engine(mesh, mesh, host_local_rollout=True, max_steps=100)
+  engine.update_actor.side_effect = lambda *a, **k: collective(_TRAIN_TAG)
+  engine.reduce_metrics_across_processes.side_effect = (
+      lambda include_current=False: collective(
+          _FINAL_TAG if include_current else _REDUCE_TAG
+      )
+  )
+  _learner(engine).train([{'prompts': ['a', 'b', 'c', 'd']}] * num_batches)
+  return {
+      'steps': engine.update_actor.call_count,
+      'gathered': gathered,
+      'trajectory_ids': _buffered_trajectory_ids(engine),
+  }
+
+
+def _run_sync_child(args):
+  """One process of the 2-process job of `PerHostDataExhaustionTest`."""
+  import jax  # pylint: disable=g-import-not-at-top
+
+  jax.config.update('jax_cpu_collectives_implementation', 'gloo')
+  jax.distributed.initialize(
+      f"localhost:{args['port']}",
+      num_processes=2,
+      process_id=args['process_id'],
+  )
+  results = {
+      name: _train_with_real_collectives(batches[args['process_id']])
+      for name, batches in args['scenarios'].items()
+  }
+  path = os.path.join(args['out_dir'], f"process{args['process_id']}.json")
+  with open(path, 'w', encoding='utf-8') as f:
+    json.dump(results, f)
+
+
+def _free_port():
+  with socket.socket() as s:
+    s.bind(('localhost', 0))
+    return s.getsockname()[1]
+
+
+def _run_sync_job(out_dir, scenarios):
+  """Runs `_run_sync_child` on 2 CPU processes; returns their results."""
+  port = _free_port()
+  env = {
+      k: v
+      for k, v in os.environ.items()
+      if k.lower() not in ('http_proxy', 'https_proxy', 'no_proxy')
+  }
+  repo_root = os.path.dirname(
+      os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+  )
+  env.update(
+      JAX_PLATFORMS='cpu',
+      XLA_FLAGS='--xla_force_host_platform_device_count=1',
+      PYTHONPATH=os.pathsep.join([repo_root, env.get('PYTHONPATH', '')]),
+  )
+  procs, log_paths = [], []
+  try:
+    for process_id in range(2):
+      env[_SYNC_CHILD_ENV] = json.dumps({
+          'process_id': process_id,
+          'port': port,
+          'out_dir': out_dir,
+          'scenarios': scenarios,
+      })
+      log_paths.append(os.path.join(out_dir, f'process{process_id}.log'))
+      with open(log_paths[-1], 'w', encoding='utf-8') as log:
+        procs.append(
+            subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__)],
+                env=dict(env),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+        )
+    deadline = time.monotonic() + _SYNC_JOB_TIMEOUT_S
+    while time.monotonic() < deadline:
+      codes = [p.poll() for p in procs]
+      if all(code is not None for code in codes) or any(codes):
+        break  # Done, or one process failed and its peer may wait forever.
+      time.sleep(0.2)
+  finally:
+    for p in procs:
+      if p.poll() is None:
+        p.kill()
+        p.wait()
+  if any(p.returncode for p in procs):
+    tails = []
+    for process_id, path in enumerate(log_paths):
+      with open(path, encoding='utf-8', errors='replace') as f:
+        tails.append(f'--- process {process_id} ---\n{f.read()[-3000:]}')
+    raise AssertionError('2-process job failed or hung:\n' + '\n'.join(tails))
+  results = []
+  for process_id in range(2):
+    path = os.path.join(out_dir, f'process{process_id}.json')
+    with open(path, encoding='utf-8') as f:
+      results.append(json.load(f))
+  return results
+
+
+class PerHostDataExhaustionTest(absltest.TestCase):
+  """Running out of data on 2 CPU processes (gloo collectives)."""
+
+  def test_processes_stop_together(self):
+    with tempfile.TemporaryDirectory() as out_dir:
+      results = _run_sync_job(out_dir, {'equal': [3, 3], 'unequal': [3, 2]})
+    for scenario, steps in (('equal', 3), ('unequal', 2)):
+      # Every collective is reached by both processes at the same point:
+      # one train step and one metrics reduction per global step, then the
+      # final reduction.
+      want = [[_TRAIN_TAG] * 2, [_REDUCE_TAG] * 2] * steps + [[_FINAL_TAG] * 2]
+      runs = [result[scenario] for result in results]
+      for process, run in enumerate(runs):
+        self.assertEqual(run['steps'], steps, f'{scenario} p{process}')
+        self.assertEqual(run['gathered'], want, f'{scenario} p{process}')
+        self.assertTrue(
+            all(t.startswith(f'p{process}-') for t in run['trajectory_ids'])
+        )
+      # Both processes number their rows alike: only the namespace keeps
+      # their trajectory ids apart.
+      ids = [run['trajectory_ids'] for run in runs]
+      self.assertEqual(
+          [t.split('-', 1)[1] for t in ids[0]],
+          [t.split('-', 1)[1] for t in ids[1]],
+      )
+      self.assertTrue(set(ids[0]).isdisjoint(ids[1]))
 
 
 class RLLearnerTest(parameterized.TestCase):
@@ -68,6 +608,7 @@ class RLLearnerTest(parameterized.TestCase):
     actor_model = DummyModel()
     rollout_model = DummyModel()
     mock_engine = mock.MagicMock()
+    mock_engine.is_host_local_rollout = False
     mock_engine.actor_trainer.model = actor_model
     mock_engine.rollout.model.return_value = rollout_model
     mock_engine.cluster_config.training_config = config
@@ -115,6 +656,7 @@ class RLLearnerTest(parameterized.TestCase):
     actor_model = DummyModel()
     rollout_model = DummyModel()
     mock_engine = mock.MagicMock()
+    mock_engine.is_host_local_rollout = False
     mock_engine.actor_trainer.model = actor_model
     mock_engine.rollout.model.return_value = rollout_model
     mock_engine.cluster_config.training_config = config
@@ -149,6 +691,7 @@ class RLLearnerTest(parameterized.TestCase):
         max_steps=10,
     )
     mock_engine = mock.MagicMock()
+    mock_engine.is_host_local_rollout = False
     mock_engine.actor_trainer.model = DummyModel()
     mock_engine.rollout.model.return_value = DummyModel()
     mock_engine.cluster_config.training_config = config
@@ -330,4 +873,7 @@ class RLLearnerTest(parameterized.TestCase):
       )
 
 if __name__ == '__main__':
-  absltest.main()
+  if _SYNC_CHILD_ENV in os.environ:
+    _run_sync_child(json.loads(os.environ[_SYNC_CHILD_ENV]))
+  else:
+    absltest.main()

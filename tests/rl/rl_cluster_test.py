@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import functools
+import math
 import os
 import os
+import sys
+import types
 import unittest
 from unittest import mock
 
@@ -25,6 +29,7 @@ from flax import nnx
 from flax.linen import partitioning as nn_partitioning
 import jax
 from jax import numpy as jnp
+from jax.interpreters import pxla
 import numpy as np
 import optax
 from transformers import tokenization_utils_base
@@ -1667,6 +1672,20 @@ class RlEngineTokenInputTest(parameterized.TestCase):
     )
     self.assertLen(out.logprobs, 2)
 
+  def test_generate_always_enters_the_rollout_mesh(self):
+    engine = self._fake_engine()
+    mesh_cm = engine._get_mesh_and_logical_axis_rules_cm
+    engine._get_mesh_and_logical_axis_rules_cm = mock.Mock(side_effect=mesh_cm)
+    # Under host-local rollout the ROLLOUT mesh is already this process's own.
+    out = rl_engine_lib.RLEngine.generate(
+        engine, None, prompt_token_ids=[[0, 3]]
+    )
+    engine._get_mesh_and_logical_axis_rules_cm.assert_called_once_with(
+        rl_engine_lib.Role.ROLLOUT
+    )
+    self.assertEqual(engine.rollout.generate.call_count, 1)
+    self.assertLen(out.logprobs, 1)
+
   @unittest.skipIf(is_run_core, 'Skipping in run_core')
   def test_vllm_rollout_forwards_token_rows_and_returns_own_result(self):
     import threading  # pylint: disable=g-import-not-at-top
@@ -1755,6 +1774,502 @@ class RlEngineTokenInputTest(parameterized.TestCase):
         self.assertEqual(mock_sampler.call_count, 1)
         vllm_config = mock_sampler.call_args.kwargs['config']
         self.assertEqual(vllm_config.eos_tokens, [151645, 151643])
+
+
+_CREATE_HOST_LOCAL_MESH = 'tunix.utils.mesh.create_host_local_mesh'
+
+
+def _fake_create_host_local_mesh(
+    axis_shapes, axis_names, *, source_mesh, device_order
+):
+  """Stands in for `tunix.utils.mesh.create_host_local_mesh` in these tests.
+
+  Takes this process's devices of `source_mesh` in their mesh order, like the
+  real function with `device_order='preserve'`.
+
+  Args:
+    axis_shapes: The mesh shape.
+    axis_names: The mesh axis names.
+    source_mesh: The caller's rollout mesh.
+    device_order: Ignored.
+
+  Returns:
+    The host-local mesh.
+  """
+  del device_order
+  local = [
+      d
+      for d in source_mesh.devices.flat
+      if d.process_index == jax.process_index()
+  ]
+  return Mesh(
+      np.array(local[: math.prod(axis_shapes)]).reshape(axis_shapes),
+      axis_names,
+  )
+
+
+@contextlib.contextmanager
+def _fake_vllm_rollout_module(rollout_cls):
+  """Makes `from tunix.rl.rollout import vllm_rollout` return a fake module.
+
+  Works with and without vLLM installed.
+
+  Args:
+    rollout_cls: The fake `VllmRollout`.
+
+  Yields:
+    None.
+  """
+  from tunix.rl import rollout as rollout_pkg  # pylint: disable=g-import-not-at-top
+
+  fake = types.ModuleType('tunix.rl.rollout.vllm_rollout')
+  fake.VllmRollout = rollout_cls
+  with (
+      mock.patch.dict(sys.modules, {'tunix.rl.rollout.vllm_rollout': fake}),
+      mock.patch.object(rollout_pkg, 'vllm_rollout', fake, create=True),
+  ):
+    yield
+
+
+class _RecordingVllmRollout:
+  """A fake `VllmRollout` that records where RLEngine built and loaded it."""
+
+  mesh = None  # Keeps RLEngine's rollout mesh.
+
+  def __init__(
+      self,
+      model,
+      tokenizer,
+      *,
+      cache_config_or_size,
+      mesh,
+      rollout_config,
+      **kwargs,
+  ):
+    del tokenizer, cache_config_or_size
+    self._model = model
+    self.init_mesh = mesh
+    self.init_rollout_config = rollout_config
+    self.init_kwargs = kwargs
+    self.init_context_mesh = pxla.thread_resources.env.physical_mesh
+    self.update_params_context_meshes = []
+
+  def update_params(self, params, filter_types=None):
+    del params, filter_types
+    self.update_params_context_meshes.append(
+        pxla.thread_resources.env.physical_mesh
+    )
+
+  def model(self):
+    return self._model
+
+
+class HostLocalRolloutTest(parameterized.TestCase):
+  """`ClusterConfig.host_local_rollout`: one rollout engine per process."""
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    tc.safe_set_n_cpu_devices(int(os.environ.get('DEVICE_COUNTS', 4)))
+
+  def _cluster_config(
+      self,
+      *,
+      rollout_engine='vllm',
+      rollout_devices=None,
+      host_local_rollout=None,
+  ):
+    """Actor on every device; rollout on `rollout_devices` (default: all)."""
+    devices = jax.devices()
+    actor_mesh = Mesh(np.array(devices).reshape(-1, 1), ('fsdp', 'tp'))
+    rollout_mesh = Mesh(
+        np.array(rollout_devices or devices).reshape(1, -1), ('fsdp', 'tp')
+    )
+    return rl_engine_lib.ClusterConfig(
+        role_to_mesh={
+            rl_engine_lib.Role.ACTOR: actor_mesh,
+            rl_engine_lib.Role.REFERENCE: actor_mesh,
+            rl_engine_lib.Role.ROLLOUT: rollout_mesh,
+        },
+        rollout_engine=rollout_engine,
+        offload_to_cpu=False,
+        training_config=rl_engine_lib.RLTrainingConfig(
+            actor_optimizer=optax.sgd(1e-3),
+            eval_every_n_steps=1,
+            max_steps=10,
+        ),
+        rollout_config=base_rollout.RolloutConfig(
+            max_tokens_to_generate=10,
+            kv_cache_size=1024,
+            rollout_vllm_model_version='dummy_version',
+        ),
+        host_local_rollout=host_local_rollout,
+    )
+
+  def _engine(self, cluster_config):
+    vocab = tc.MockVocab()
+    model = tc.ToyTransformer(
+        config=tc.ModelConfig(vocab_size=vocab.GetPieceSize()), rngs=nnx.Rngs(0)
+    )
+    return rl_engine_lib.RLEngine(
+        actor=model, tokenizer=vocab, cluster_config=cluster_config
+    )
+
+  def test_host_local_rollout_config_is_reexported(self):
+    self.assertIs(
+        rl_engine_lib.HostLocalRolloutConfig,
+        rl_engine_lib.configs.HostLocalRolloutConfig,
+    )
+
+  def test_cluster_config_fails_fast_under_pathways(self):
+    with mock.patch(
+        'tunix.utils.env_utils.is_pathways_initialized', return_value=True
+    ) as is_pathways_initialized:
+      with self.assertRaisesRegex(ValueError, 'without Pathways'):
+        self._cluster_config(
+            host_local_rollout=rl_engine_lib.HostLocalRolloutConfig()
+        )
+      # Unchanged without host-local rollout: Pathways is not even queried.
+      is_pathways_initialized.reset_mock()
+      self._cluster_config()
+      is_pathways_initialized.assert_not_called()
+
+  def test_is_host_local_rollout_needs_the_config_and_several_processes(self):
+    engine = object.__new__(rl_engine_lib.RLEngine)
+    engine.cluster_config = types.SimpleNamespace(host_local_rollout=None)
+    with mock.patch.object(jax, 'process_count', return_value=2):
+      self.assertFalse(engine.is_host_local_rollout)
+    engine.cluster_config = types.SimpleNamespace(
+        host_local_rollout=rl_engine_lib.HostLocalRolloutConfig()
+    )
+    self.assertFalse(engine.is_host_local_rollout)  # A single process.
+    with mock.patch.object(jax, 'process_count', return_value=2):
+      self.assertTrue(engine.is_host_local_rollout)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='all_local_devices', sizes={}, want=(8, 1, 1)),
+      dict(
+          testcase_name='dp', sizes=dict(data_parallel_size=2), want=(4, 2, 1)
+      ),
+      dict(
+          testcase_name='dp_ep',
+          sizes=dict(data_parallel_size=2, expert_parallel_size=2),
+          want=(2, 2, 2),
+      ),
+      dict(
+          testcase_name='explicit_subset',
+          sizes=dict(tensor_parallel_size=4),
+          want=(4, 1, 1),
+      ),
+  )
+  def test_resolves_local_parallelism(self, sizes, want):
+    config = rl_engine_lib.HostLocalRolloutConfig(**sizes)
+    self.assertEqual(
+        rl_engine_lib._resolve_host_local_parallelism(config, 8), want
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='indivisible',
+          sizes=dict(data_parallel_size=3),
+          error='not divisible',
+      ),
+      dict(
+          testcase_name='too_many',
+          sizes=dict(tensor_parallel_size=4, data_parallel_size=4),
+          error='exceeds the 8 local rollout devices',
+      ),
+  )
+  def test_local_parallelism_must_fit(self, sizes, error):
+    config = rl_engine_lib.HostLocalRolloutConfig(**sizes)
+    with self.assertRaisesRegex(ValueError, error):
+      rl_engine_lib._resolve_host_local_parallelism(config, 8)
+
+  def test_keeps_each_host_rollout_subslice(self):
+    # Two hosts with 8 devices each. The rollout mesh holds devices 4-7 of
+    # every host (the trainer keeps 0-3), so process 1 must run its engine on
+    # its devices 4-7 only: never on the trainer's devices, never remote ones.
+    devices = [
+        types.SimpleNamespace(id=10 * process + i, process_index=process)
+        for process in range(2)
+        for i in range(8)
+    ]
+    rollout_devices = [d for d in devices if d.id % 10 >= 4]
+    source_mesh = types.SimpleNamespace(
+        devices=np.array(rollout_devices, dtype=object).reshape(2, 4)
+    )
+    engine = object.__new__(rl_engine_lib.RLEngine)
+    engine.cluster_config = types.SimpleNamespace(
+        host_local_rollout=rl_engine_lib.HostLocalRolloutConfig(
+            device_order='ici_ring'
+        )
+    )
+    engine._physical_r2m = {rl_engine_lib.Role.ROLLOUT: source_mesh}
+    engine.r2m = dict(engine._physical_r2m)
+
+    def create(axis_shapes, axis_names, *, source_mesh, device_order):
+      del axis_names, device_order
+      local = np.array(
+          [d for d in source_mesh.devices.flat if d.process_index == 1],
+          dtype=object,
+      ).reshape(axis_shapes)
+      return types.SimpleNamespace(
+          devices=local, device_ids=np.vectorize(lambda d: d.id)(local)
+      )
+
+    with (
+        mock.patch.object(jax, 'process_index', return_value=1),
+        mock.patch.object(jax, 'process_count', return_value=2),
+        mock.patch(
+            _CREATE_HOST_LOCAL_MESH, side_effect=create, create=True
+        ) as create_host_local_mesh,
+    ):
+      engine._init_host_local_rollout_mesh()
+
+    create_host_local_mesh.assert_called_once_with(
+        (1, 4),
+        ('data', 'model'),
+        source_mesh=source_mesh,
+        device_order='ici_ring',
+    )
+    rollout_mesh = engine.r2m[rl_engine_lib.Role.ROLLOUT]
+    self.assertEqual(rollout_mesh.device_ids.tolist(), [[14, 15, 16, 17]])
+    self.assertIs(
+        engine._physical_r2m[rl_engine_lib.Role.ROLLOUT], rollout_mesh
+    )
+    self.assertEqual(engine._host_local_parallelism, (4, 1, 1))
+
+  def test_process_without_rollout_devices_fails_fast(self):
+    remote = types.SimpleNamespace(id=4, process_index=1)
+    engine = object.__new__(rl_engine_lib.RLEngine)
+    engine.cluster_config = types.SimpleNamespace(
+        host_local_rollout=rl_engine_lib.HostLocalRolloutConfig()
+    )
+    source_mesh = types.SimpleNamespace(
+        devices=np.array([remote], dtype=object)
+    )
+    engine._physical_r2m = {rl_engine_lib.Role.ROLLOUT: source_mesh}
+    engine.r2m = dict(engine._physical_r2m)
+    with mock.patch(_CREATE_HOST_LOCAL_MESH, create=True) as create:
+      with self.assertRaisesRegex(ValueError, 'process 0 has no device'):
+        engine._init_host_local_rollout_mesh()
+    create.assert_not_called()
+
+  def test_derives_host_local_rollout_mesh_before_init_engine(self):
+    # A rollout mesh on the upper half of the local devices (4 of 8 on an
+    # 8-device host), next to the trainer's devices.
+    devices = jax.devices()
+    rollout_devices = devices[len(devices) // 2 :]
+    cluster_config = self._cluster_config(
+        rollout_engine=mock_rollout.MockRollout,
+        rollout_devices=rollout_devices,
+        host_local_rollout=rl_engine_lib.HostLocalRolloutConfig(
+            device_order='preserve'
+        ),
+    )
+    caller_rollout_mesh = cluster_config.role_to_mesh[
+        rl_engine_lib.Role.ROLLOUT
+    ]
+    caller_role_to_mesh = dict(cluster_config.role_to_mesh)
+    seen = {}
+
+    def init_engine(engine):
+      seen['r2m'] = engine.r2m[rl_engine_lib.Role.ROLLOUT]
+      seen['physical'] = engine._physical_r2m[rl_engine_lib.Role.ROLLOUT]
+
+    with (
+        mock.patch(
+            _CREATE_HOST_LOCAL_MESH,
+            side_effect=_fake_create_host_local_mesh,
+            create=True,
+        ) as create_host_local_mesh,
+        mock.patch.object(
+            rl_engine_lib.RLEngine,
+            '_init_engine',
+            autospec=True,
+            side_effect=init_engine,
+        ),
+    ):
+      engine = self._engine(cluster_config)
+
+    create_host_local_mesh.assert_called_once_with(
+        (1, len(rollout_devices)),
+        ('data', 'model'),
+        source_mesh=caller_rollout_mesh,
+        device_order='preserve',
+    )
+    self.assertIsNot(seen['r2m'], caller_rollout_mesh)
+    self.assertIs(seen['physical'], seen['r2m'])
+    self.assertEqual(
+        seen['r2m'].devices.flatten().tolist(), list(rollout_devices)
+    )
+    self.assertEqual(seen['r2m'].axis_names, ('data', 'model'))
+    self.assertIs(engine.r2m[rl_engine_lib.Role.ROLLOUT], seen['r2m'])
+    # The caller's (frozen) config is untouched.
+    self.assertEqual(cluster_config.role_to_mesh, caller_role_to_mesh)
+    self.assertIs(
+        cluster_config.role_to_mesh[rl_engine_lib.Role.ROLLOUT],
+        caller_rollout_mesh,
+    )
+
+  def test_custom_engine_gets_the_host_local_mesh_and_parallelism(self):
+    devices = jax.devices()
+    cluster_config = self._cluster_config(
+        rollout_engine=mock_rollout.MockRollout,
+        host_local_rollout=rl_engine_lib.HostLocalRolloutConfig(
+            data_parallel_size=2
+        ),
+    )
+    caller_role_to_mesh = dict(cluster_config.role_to_mesh)
+    with (
+        mock.patch(
+            _CREATE_HOST_LOCAL_MESH,
+            side_effect=_fake_create_host_local_mesh,
+            create=True,
+        ),
+        mock.patch.object(
+            mock_rollout.MockRollout,
+            '__init__',
+            autospec=True,
+            return_value=None,
+        ) as rollout_init,
+    ):
+      engine = self._engine(cluster_config)
+
+    kwargs = rollout_init.call_args.kwargs
+    self.assertIs(kwargs['mesh'], engine.r2m[rl_engine_lib.Role.ROLLOUT])
+    self.assertEqual(kwargs['mesh'].devices.shape, (2, len(devices) // 2))
+    self.assertEqual(kwargs['rollout_config'].data_parallel_size, 2)
+    self.assertEqual(
+        kwargs['rollout_config'].tensor_parallel_size, len(devices) // 2
+    )
+    self.assertEqual(kwargs['rollout_config'].expert_parallel_size, 1)
+    self.assertEqual(cluster_config.role_to_mesh, caller_role_to_mesh)
+
+  def test_initial_vllm_load_runs_outside_the_rollout_mesh_context(self):
+    cluster_config = self._cluster_config(
+        host_local_rollout=rl_engine_lib.HostLocalRolloutConfig(
+            device_order='ici_ring', pre_reshard_barrier=False
+        ),
+    )
+    with (
+        mock.patch(
+            _CREATE_HOST_LOCAL_MESH,
+            side_effect=_fake_create_host_local_mesh,
+            create=True,
+        ),
+        _fake_vllm_rollout_module(_RecordingVllmRollout),
+    ):
+      engine = self._engine(cluster_config)
+
+    rollout = engine.rollout
+    rollout_mesh = engine.r2m[rl_engine_lib.Role.ROLLOUT]
+    # Built inside the host-local rollout mesh context, from the local sizes.
+    self.assertIs(rollout.init_mesh, rollout_mesh)
+    self.assertIs(rollout.init_context_mesh, rollout_mesh)
+    self.assertEqual(
+        rollout.init_rollout_config.tensor_parallel_size, jax.device_count()
+    )
+    self.assertEqual(rollout.init_rollout_config.data_parallel_size, 1)
+    self.assertEqual(rollout.init_rollout_config.expert_parallel_size, 1)
+    self.assertEqual(
+        rollout.init_kwargs,
+        dict(
+            device_order='ici_ring',
+            pre_reshard_barrier=False,
+            load_initial_weights=False,
+        ),
+    )
+    # The initial weights were loaded once, outside any mesh context.
+    self.assertLen(rollout.update_params_context_meshes, 1)
+    self.assertTrue(rollout.update_params_context_meshes[0].empty)
+
+  def test_stock_vllm_rollout_is_built_and_loaded_as_before(self):
+    cluster_config = self._cluster_config()
+    with (
+        mock.patch(
+            _CREATE_HOST_LOCAL_MESH, create=True
+        ) as create_host_local_mesh,
+        _fake_vllm_rollout_module(_RecordingVllmRollout),
+    ):
+      engine = self._engine(cluster_config)
+
+    create_host_local_mesh.assert_not_called()
+    rollout = engine.rollout
+    self.assertIs(
+        rollout.init_mesh,
+        cluster_config.role_to_mesh[rl_engine_lib.Role.ROLLOUT],
+    )
+    self.assertIs(rollout.init_rollout_config, cluster_config.rollout_config)
+    self.assertEqual(rollout.init_kwargs, {})
+    # VllmRollout loads the weights itself, inside the rollout mesh context.
+    self.assertEqual(rollout.update_params_context_meshes, [])
+
+  def test_host_local_logps_chunk_the_global_batch_and_keep_local_rows(self):
+    engine = object.__new__(rl_engine_lib.RLEngine)
+    engine.cluster_config = types.SimpleNamespace(
+        host_local_rollout=rl_engine_lib.HostLocalRolloutConfig(),
+        training_config=types.SimpleNamespace(data_sharding_axis=('fsdp',)),
+    )
+    prompt_tokens = np.arange(6, dtype=np.int32).reshape(3, 2)
+    completion_tokens = np.arange(12, dtype=np.int32).reshape(3, 4)
+
+    def shard_input(x, data_sharding_axis, *, leading_dim_factor=1):
+      # The global batch of 2 processes: this process's rows, then the other's.
+      self.assertEqual(data_sharding_axis, ('fsdp',))
+      self.assertEqual(leading_dim_factor, 2)
+      return jnp.concatenate([jnp.asarray(x), jnp.asarray(x) + 100])
+
+    chunks = []
+
+    def compute(prompt_tokens, completion_tokens, segment_ids):
+      self.assertIsNone(segment_ids)
+      chunks.append(int(prompt_tokens.shape[0]))
+      return completion_tokens.astype(jnp.float32)
+
+    with (
+        mock.patch.object(jax, 'process_count', return_value=2),
+        mock.patch.object(
+            rl_engine_lib.sharding_utils, 'shard_input', side_effect=shard_input
+        ),
+        mock.patch.object(
+            rl_engine_lib,
+            '_process_local_rows',
+            side_effect=lambda x, rows_sharding, num_rows: x[:num_rows],
+        ) as process_local_rows,
+    ):
+      logps = engine._compute_chunked_logps(
+          compute,
+          2,
+          prompt_tokens=prompt_tokens,
+          completion_tokens=completion_tokens,
+          segment_ids=None,
+      )
+
+    # Micro-batches of 2 rows of every process, then the 1-row tail of each.
+    self.assertEqual(chunks, [4, 2])
+    self.assertEqual(process_local_rows.call_args.args[2], 3)
+    np.testing.assert_array_equal(logps, completion_tokens)
+
+  def test_process_local_rows_inverts_shard_input_on_device(self):
+    mesh = Mesh(np.array(jax.devices()).reshape(-1, 1), ('fsdp', 'tp'))
+    rows = np.arange(2 * jax.device_count() * 3, dtype=np.float32).reshape(
+        -1, 3
+    )
+    rows_sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec('fsdp')
+    )
+    sharded = jax.device_put(rows, rows_sharding)
+    replicated = jax.device_put(
+        rows, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    )
+    # One process holds every row; a replicated result is resharded first.
+    for x in (sharded, replicated):
+      local = rl_engine_lib._process_local_rows(x, rows_sharding, len(rows))
+      np.testing.assert_array_equal(local, rows)
+      self.assertLen(local.devices(), 1)
+    with self.assertRaisesRegex(RuntimeError, 'not its own 4 rows'):
+      rl_engine_lib._process_local_rows(sharded, rows_sharding, 4)
 
 
 class RlEngineTrajectoryStoreTest(absltest.TestCase):

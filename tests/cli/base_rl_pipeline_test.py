@@ -1229,5 +1229,87 @@ class Qwen3p5VllmRolloutConfigTest(parameterized.TestCase):
         )
 
 
+class HostLocalRolloutConfigTest(parameterized.TestCase):
+  """`host_local_rollout` in the base YAML configs and ClusterConfig."""
+
+  def _pipeline(self, yaml_name, *overrides):
+    mode = (
+        ["training_mode=agentic_dummy"]
+        if yaml_name == "base_agentic_config.yaml"
+        else []
+    )
+    with mock.patch.dict(os.environ, {"HF_TOKEN": "fake"}):
+      return DummyPipeline(
+          ["", yaml_name, *mode, *overrides],
+          merge_replace_keys=True,
+          validate_nested=True,
+      )
+
+  @parameterized.product(
+      yaml_name=("base_config.yaml", "base_agentic_config.yaml"),
+      override_and_want=(
+          (
+              "host_local_rollout={tensor_parallel_size: 4}",
+              rl_engine_lib.HostLocalRolloutConfig(tensor_parallel_size=4),
+          ),
+          (
+              (
+                  "host_local_rollout={data_parallel_size: 2, device_order:"
+                  " ici_ring, pre_reshard_barrier: false}"
+              ),
+              rl_engine_lib.HostLocalRolloutConfig(
+                  data_parallel_size=2,
+                  device_order="ici_ring",
+                  pre_reshard_barrier=False,
+              ),
+          ),
+          (
+              "host_local_rollout={prompt_sharding: length_balanced}",
+              rl_engine_lib.HostLocalRolloutConfig(
+                  prompt_sharding="length_balanced"
+              ),
+          ),
+          ("host_local_rollout={}", rl_engine_lib.HostLocalRolloutConfig()),
+          ("host_local_rollout=null", None),
+      ),
+  )
+  def test_override_builds_the_config(self, yaml_name, override_and_want):
+    override, want = override_and_want
+    pipeline = self._pipeline(yaml_name, override)
+    self.assertEqual(pipeline.create_host_local_rollout_config(), want)
+
+  @parameterized.parameters("base_config.yaml", "base_agentic_config.yaml")
+  def test_default_is_none(self, yaml_name):
+    self.assertIsNone(
+        self._pipeline(yaml_name).create_host_local_rollout_config()
+    )
+
+  def test_unknown_key_is_named(self):
+    pipeline = self._pipeline(
+        "base_config.yaml", "host_local_rollout={tensor_parallel: 4}"
+    )
+    with self.assertRaisesRegex(
+        ValueError, r"Unknown host_local_rollout keys \['tensor_parallel'\]"
+    ):
+      pipeline.create_host_local_rollout_config()
+
+  def test_cluster_config_gets_the_host_local_rollout_config(self):
+    pipeline = self._pipeline(
+        "base_config.yaml",
+        "host_local_rollout={tensor_parallel_size: 4}",
+        "rl_training_config.gradient_accumulation_steps=null",
+    )
+    with mock.patch(
+        "tunix.utils.env_utils.is_pathways_initialized", return_value=False
+    ):
+      cluster_config = pipeline.create_cluster_config(
+          role_to_mesh={}, rollout_config=mock.Mock()
+      )
+    self.assertEqual(
+        cluster_config.host_local_rollout,
+        rl_engine_lib.HostLocalRolloutConfig(tensor_parallel_size=4),
+    )
+
+
 if __name__ == "__main__":
   absltest.main()
