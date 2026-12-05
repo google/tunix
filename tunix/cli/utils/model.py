@@ -23,7 +23,7 @@ import qwix
 from tunix.generate import tokenizer_adapter as tokenizer_lib
 from tunix.models import automodel
 from tunix.models import naming
-from tunix.rl import reshard
+from tunix.utils import reshard
 
 _DEFAULT_TOKENIZER_PATH = 'meta-llama/Llama-3.1-8B'
 _GCS_DEFAULT_TOKENIZER_PATHS = {

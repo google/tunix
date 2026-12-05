@@ -31,8 +31,8 @@ import qwix
 import tenacity
 from tunix.models.gemma3 import merge_embeddings as merge_embeddings_lib
 from tunix.models.gemma3 import utils as gemma_utils
-from tunix.rl import reshard
 from tunix.utils import env_utils
+from tunix.utils import reshard
 
 import sentencepiece as spm
 

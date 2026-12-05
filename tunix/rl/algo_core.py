@@ -754,19 +754,19 @@ def grpo_loss_fn(
       "pg_loss/clipped_mean": pg_loss_2_mean,
   }
   if sampler_is_weights is not None:
-    aux["sampler_is/weight_mean"] = sft_utils.WeightedMetric(
+    aux["rollout_corr/is_weight_mean"] = sft_utils.WeightedMetric(
         jnp.sum(safe_sis), token_denom, min_denom=1.0  # pyrefly: ignore[unbound-name]
     )
-    aux["sampler_is/weight_min"] = jnp.where(
+    aux["rollout_corr/is_weight_min"] = jnp.where(
         has_valid,
         jnp.min(jnp.where(active_mask, safe_sis, jnp.inf)),  # pyrefly: ignore[unbound-name]
         0.0,
     )
   else:
-    aux["sampler_is/weight_mean"] = sft_utils.WeightedMetric(
+    aux["rollout_corr/is_weight_mean"] = sft_utils.WeightedMetric(
         token_denom, token_denom, min_denom=1.0
     )
-    aux["sampler_is/weight_min"] = jnp.float32(1.0)
+    aux["rollout_corr/is_weight_min"] = jnp.float32(1.0)
   aux.update(sc_stats)
   for metric_name, (metric_val, _) in sa_metrics.items():
     aux[metric_name] = metric_val

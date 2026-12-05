@@ -18,10 +18,10 @@ All streaming instruments are declared once in `common/otel_registry.py`
 (`deps = []`, pure Python stdlib so OSS and Blaze launchers never import JAX
 or compiled worker extensions). This module reads that registry, groups charts
 automatically by `role`, and appends a Cloud Logging `logsPanel` for
-`tunix.lineage.*` event logs. Adding a new spec to `otel_registry.py`
-automatically adds it to the dashboard and updates
-`labels["tunix_dashboard_rev"]`, so `--ensure` refreshes the shared project
-dashboard in place without editing this file.
+`tunix.lineage.*`, `tunix.event.*`, and `tunix.step.commit` event logs. Adding
+a new spec to `otel_registry.py` automatically adds it to the dashboard and
+updates `labels["tunix_dashboard_rev"]`, so `--ensure` refreshes the shared
+project dashboard in place without editing this file.
 
 Usage:
 
@@ -199,7 +199,7 @@ def section_header(title: str) -> JsonObject:
 
 
 def logs_panel_widget(*, run_id: str | None) -> JsonObject:
-  """Renders a Cloud Logging `logsPanel` widget for lineage event logs.
+  """Renders a Cloud Logging `logsPanel` widget for structured OTel event logs.
 
   When `run_id` is None (the shared `--ensure` template), Cloud Monitoring's
   `METRIC_LABEL` dashboard filter applies only to metric charts, so the panel

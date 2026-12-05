@@ -49,6 +49,40 @@ class EnvUtilsTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "Unsupported FLAG='maybe'"):
         env_utils.parse_env_bool("FLAG", strict=True)
 
+  @parameterized.named_parameters(
+      ("bare_token", "TOKEN", True),
+      ("bare_secret", "SECRET", True),
+      ("bare_password", "PASSWORD", True),
+      ("bare_credential", "CREDENTIAL", True),
+      ("bare_credentials", "CREDENTIALS", True),
+      ("bare_key", "KEY", True),
+      ("bare_api_key", "API_KEY", True),
+      ("prefixed_token", "HF_TOKEN", True),
+      ("mixed_case_api_key", "VLLM_api_key", True),
+      ("lowercase_token", "my_api_token", True),
+      ("prefixed_secret", "CUSTOM_SECRET", True),
+      ("prefixed_password", "DB_PASSWORD", True),
+      ("prefixed_credential", "MY_CREDENTIAL", True),
+      ("prefixed_credentials", "DB_CREDENTIALS", True),
+      ("access_key", "AWS_SECRET_ACCESS_KEY", True),
+      ("auth_key", "SERVICE_AUTH_KEY", True),
+      ("encryption_key", "VLLM_ENCRYPTION_KEY", True),
+      ("kaggle_key", "KAGGLE_KEY", True),
+      ("private_key", "SSH_PRIVATE_KEY", True),
+      ("secret_key", "SECRET_KEY", True),
+      ("session_key", "SANDBOX_SESSION_KEY", True),
+      ("signing_key", "SIGNING_KEY", True),
+      ("gcp_key_file_path", "GOOGLE_APPLICATION_CREDENTIALS", False),
+      ("gcp_key_file_path_lower", "google_application_credentials", False),
+      ("node_selector_key", "NODE_SELECTOR_KEY", False),
+      ("node_selector_key_lower", "node_selector_key", False),
+      ("non_credential_entity", "WANDB_ENTITY", False),
+      ("non_credential_home", "HF_HOME", False),
+      ("non_credential_vllm", "VLLM_LOGGING_LEVEL", False),
+  )
+  def test_is_credential_env_var(self, name: str, expected: bool):
+    self.assertEqual(env_utils.is_credential_env_var(name), expected)
+
 
 if __name__ == "__main__":
   absltest.main()

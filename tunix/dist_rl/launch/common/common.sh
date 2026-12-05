@@ -29,6 +29,12 @@ is_true() {
   [[ "$1" == "1" || "$1" == "true" || "$1" == "True" || "$1" == "yes" || "$1" == "YES" ]]
 }
 
+# Whether the run starts a trainer node: an evaluation (`run_mode: eval`) runs
+# the orchestrator and the rollout workers only.
+runs_trainer_node() {
+  [[ "${RUN_MODE}" != "eval" ]]
+}
+
 # Returns the number of visible local NVIDIA GPUs via `nvidia-smi` or
 # `/dev/nvidia[0-9]*` device nodes, or 0 when neither finds any.
 detect_gpu_count() {

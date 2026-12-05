@@ -224,6 +224,24 @@ class RecipesTest(launcher_testing.LauncherTestCase):
         )
     )
 
+  def test_ci_smoke_maxtext_evaluates_a_trainer_checkpoint(self):
+    run = self.dry_run(
+        _CI_SMOKE_MAXTEXT.script,
+        "run_mode=eval",
+        "rollout_engine=inprocess_vllm",
+        "eval_config.checkpoint_dir=/runs/1/maxtext/trainer-0/checkpoints",
+        "eval_config.checkpoint_step=2",
+        "eval_config.data_config.split=test[:64]",
+    )
+    self.assertNotIn("Trainer command:", run.stdout)
+    self.assertIn("Rollout command:", run.stdout)
+    config = run.resolve().config
+    self.assertEqual(config["rollout_engine"], "inprocess_vllm")
+    self.assertEqual(config["weight_sync_config"]["mode"], "none")
+    self.assertEqual(
+        config["eval_config"]["data_config"]["split"], "test[:64]"
+    )
+
   def test_benchmark_frozenlake_gemma4_e2b(self):
     _, hp = self.assert_launcher(_BENCHMARK_FROZENLAKE_GEMMA4)
     for role in ("actor_model_config", "rollout_model_config"):

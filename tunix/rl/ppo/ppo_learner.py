@@ -168,13 +168,11 @@ class PPOLearner(rl_learner.RLLearner[PPOConfig]):
         and self.algo_config.entropy_coef > 0.0
     ):
       actor_rl_metrics_to_log["loss/entropy"] = common.mean_of_means
-    self.rl_engine.actor_trainer.with_rl_metrics_to_log(
-        actor_rl_metrics_to_log  # pyrefly: ignore[bad-argument-type]
-    )
+    self.rl_engine.actor_trainer.with_rl_metrics_to_log(actor_rl_metrics_to_log)
 
     self.rl_engine.critic_trainer.with_rl_metrics_to_log({
-        "vpred_mean": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
-        "vf_clipfrac": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
+        "vpred_mean": common.mean_of_means,
+        "vf_clipfrac": common.mean_of_means,
     })
 
   def _generate_and_compute_advantage(

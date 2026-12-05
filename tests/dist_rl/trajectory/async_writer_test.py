@@ -1388,33 +1388,99 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     # Non-batchable ValueError on step 1 leaves `batch_wait_s` at 0.0.
     self.assertEqual(writer.batch_wait_s, 0.0)
 
-  def test_enqueue_when_batch_wait_is_zero_writes_single_task_immediately(
+  def test_enqueue_when_batch_wait_is_zero_writes_idle_tasks_immediately(
       self,
   ) -> None:
-    writer = self._create_writer(block_on_batch_call=1)
+    writer = self._create_writer()
     self.assertEqual(writer.batching, async_writer.DEFAULT_BATCH_CONFIG)
+    self.assertEqual(writer.batch_wait_s, 0.0)
+
+    for step_id in (1, 2, 3):
+      writer.enqueue(step_id=step_id)
+      writer.flush()
+
+    # When the queue is idle at `batch_wait_s == 0.0`, each task runs
+    # immediately as a 1-task batch with zero artificial waiting.
+    self.assertEqual(writer.batch_wait_s, 0.0)
+    self.assertEqual([len(b) for b in writer.processed_batches], [1, 1, 1])
+    self.assertEqual(
+        [t.step.step_id for t in writer.processed_tasks if t.step is not None],
+        [1, 2, 3],
+    )
+
+  def test_enqueue_when_batch_wait_is_zero_drains_backlogged_queue_up_to_max_items(
+      self,
+  ) -> None:
+    writer = self._create_writer(
+        batching=async_writer.BatchConfig(max_items=3, max_wait_s=0.25),
+        block_on_batch_call=1,
+    )
     self.assertEqual(writer.batch_wait_s, 0.0)
 
     writer.enqueue(step_id=1)
     self.assertTrue(
         writer.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
     )
-    # Enqueue 3 more tasks while task 1 is executing at `batch_wait_s == 0.0`.
-    writer.enqueue(step_id=2)
-    writer.enqueue(step_id=3)
-    writer.enqueue(step_id=4)
+    # Enqueue 5 more tasks while task 1 is executing at `batch_wait_s == 0.0`.
+    for step_id in (2, 3, 4, 5, 6):
+      writer.enqueue(step_id=step_id)
     writer.unblock_batch_event.set()
     writer.flush()
 
-    # In default single-task mode (`batch_wait_s == 0.0`), each task is
-    # processed 1-by-1 immediately without multi-item batching or waiting.
+    # Even with `batch_wait_s == 0.0`, already-queued tasks are drained via
+    # `get_nowait()` up to `max_items=3` with zero waiting: [1, 3, 2].
     self.assertEqual(writer.batch_wait_s, 0.0)
-    self.assertLen(writer.processed_batches, 4)
-    self.assertEqual([len(b) for b in writer.processed_batches], [1] * 4)
+    self.assertEqual([len(b) for b in writer.processed_batches], [1, 3, 2])
+    self.assertEqual(
+        [t.step.step_id for t in writer.processed_tasks if t.step is not None],
+        [1, 2, 3, 4, 5, 6],
+    )
+
+  def test_close_with_backlogged_tasks_at_zero_wait_coalesces_and_drains_all(
+      self,
+  ) -> None:
+    writer = self._create_writer(
+        batching=async_writer.BatchConfig(max_items=8, max_wait_s=0.25),
+        block_on_batch_call=1,
+    )
+
+    writer.enqueue(step_id=1)
+    self.assertTrue(
+        writer.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+    )
+    writer.enqueue(step_id=2)
+    writer.enqueue(step_id=3)
+    writer.enqueue(step_id=4)
+    # Signal close while tasks 2..4 are queued behind in-flight task 1; wait
+    # until `None` is queued behind task 4 so zero-wait drain must hit and
+    # re-queue `None` before flushing [2, 3, 4] and exiting.
+    sentinel_queued = threading.Event()
+    orig_put = writer._queue.put
+
+    def notify_on_sentinel(
+        item: _TestWriteTask | None, *args: object, **kwargs: object
+    ) -> None:
+      orig_put(item, *args, **kwargs)
+      if item is None:
+        sentinel_queued.set()
+
+    with mock.patch.object(
+        writer._queue, "put", side_effect=notify_on_sentinel
+    ):
+      close_thread = threading.Thread(target=writer.close)
+      close_thread.start()
+      self.assertTrue(sentinel_queued.wait(timeout=_WORKER_START_TIMEOUT_S))
+    writer.unblock_batch_event.set()
+    close_thread.join(timeout=_WORKER_START_TIMEOUT_S)
+
+    self.assertFalse(close_thread.is_alive())
+    self.assertTrue(writer.is_closed)
+    self.assertEqual([len(b) for b in writer.processed_batches], [1, 3])
     self.assertEqual(
         [t.step.step_id for t in writer.processed_tasks if t.step is not None],
         [1, 2, 3, 4],
     )
+    self.assertEqual(writer._queue.unfinished_tasks, 0)
 
   def test_enqueue_after_batchable_error_batches_tasks_and_decays_wait_to_zero(
       self,
@@ -1527,6 +1593,91 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     # Task 1 runs in batch 1; tasks 2..5 split into two 2-task batches by
     # `max_items=2`.
     self.assertEqual([len(b) for b in writer.processed_batches], [1, 2, 2])
+
+  def test_drain_queued_tasks_stops_when_deadline_expires(self) -> None:
+    writer = self._create_writer(
+        batching=async_writer.BatchConfig(max_items=4, max_wait_s=0.25)
+    )
+    task_1 = _TestWriteTask(
+        metadata=trajectory_testing.METADATA_1,
+        step=trajectory_testing.make_step(step_id=1),
+    )
+    task_2 = _TestWriteTask(
+        metadata=trajectory_testing.METADATA_1,
+        step=trajectory_testing.make_step(step_id=2),
+    )
+    task_3 = _TestWriteTask(
+        metadata=trajectory_testing.METADATA_1,
+        step=trajectory_testing.make_step(step_id=3),
+    )
+    writer._queue.put_nowait(task_2)
+    writer._queue.put_nowait(task_3)
+    collected = [task_1]
+
+    # First check pulls task_2; second sees an expired deadline and breaks
+    # instead of calling queue.get() with a negative timeout.
+    with mock.patch.object(
+        async_writer.time, "monotonic", side_effect=[10.0, 10.5]
+    ):
+      shutdown_seen = writer._drain_queued_tasks(
+          collected, max_items=4, deadline=10.25
+      )
+
+    self.assertFalse(shutdown_seen)
+    self.assertEqual(collected, [task_1, task_2])
+    self.assertIs(writer._queue.get_nowait(), task_3)
+
+  def test_drain_queued_tasks_requeues_shutdown_sentinel_and_returns_true(
+      self,
+  ) -> None:
+    writer = self._create_writer()
+    task_1 = _TestWriteTask(
+        metadata=trajectory_testing.METADATA_1,
+        step=trajectory_testing.make_step(step_id=1),
+    )
+    writer._queue.put_nowait(None)
+    collected = [task_1]
+
+    shutdown_seen = writer._drain_queued_tasks(collected, max_items=4)
+
+    self.assertTrue(shutdown_seen)
+    self.assertEqual(collected, [task_1])
+    self.assertIsNone(writer._queue.get_nowait())
+    writer._queue.task_done()
+    self.assertEqual(writer._queue.unfinished_tasks, 0)
+
+  def test_collect_next_batch_waits_for_arrivals_when_batch_wait_positive(
+      self,
+  ) -> None:
+    writer = self._create_writer(
+        batching=async_writer.BatchConfig(max_items=4, max_wait_s=5.0)
+    )
+    writer._batch_wait_s = 5.0
+    waiting_for_more = threading.Event()
+    orig_get = writer._queue.get
+
+    def notify_on_timed_get(
+        *args: object, **kwargs: object
+    ) -> _TestWriteTask | None:
+      if kwargs.get("timeout") is not None:
+        waiting_for_more.set()
+      return orig_get(*args, **kwargs)
+
+    with mock.patch.object(
+        writer._queue, "get", side_effect=notify_on_timed_get
+    ):
+      writer.enqueue(step_id=1)
+      self.assertTrue(waiting_for_more.wait(timeout=2.0))
+      writer.enqueue(step_id=2)
+      # Close sends the sentinel so [1, 2] flushes immediately without waiting
+      # out the remaining 5s window.
+      writer.close(timeout=_WORKER_START_TIMEOUT_S)
+
+    self.assertEqual([len(b) for b in writer.processed_batches], [2])
+    self.assertEqual(
+        [t.step.step_id for t in writer.processed_tasks if t.step is not None],
+        [1, 2],
+    )
 
   def test_close_during_batch_collection_flushes_partial_batch_and_exits(
       self,

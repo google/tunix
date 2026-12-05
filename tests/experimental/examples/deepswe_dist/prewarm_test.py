@@ -186,6 +186,11 @@ class PrewarmSandboxesTest(absltest.TestCase):
     ):
       prewarm.prompt_items_context(hp, self.prompt_items)
 
+  def test_prompt_items_context_rejects_eval(self):
+    hp = resolve_config.initialize(["run_mode=eval"])
+    with self.assertRaisesRegex(ValueError, "does not support run_mode=eval"):
+      prewarm.prompt_items_context(hp, self.prompt_items)
+
   def test_noop_when_agent_sandbox_disabled(self):
     del os.environ["ORCHESTRATOR_ID"]
     with self._wrap(use_agent_sandbox=False) as items:

@@ -61,6 +61,35 @@ as `BATCH_SIZE`, `MAX_STEPS`, `WEIGHT_SYNC_MODE`, or `USE_AGENT_SANDBOX`): unset
 them and pass `section.key=value` arguments instead. Keep
 `env_kwargs.max_steps` equal to `agentic_grpo_config.max_turns`.
 
+## Evaluation
+
+`run_mode=eval` evaluates without training: the launcher starts the
+orchestrator and the rollout workers only (no trainer), and the orchestrator
+runs one pass over the evaluation dataset and logs the mean reward and the
+best-of-k reward per task. It works with every launcher on this page; add it,
+and the `eval_config` settings, to the training command. `eval_config` holds
+only what differs from training (see `launch/common/base_dist_config.yaml`);
+the turn limit, the model, and the environment are the training keys.
+
+`deepswe.yaml` sets the evaluation dataset (`eval_config.data_config`):
+SWE-Bench Verified, in order. One greedy attempt per task, with the model the
+rollout workers load at startup (`model_config.model_id`) and a 30-turn limit:
+
+```bash
+bash tunix/dist_rl/examples/deepswe_dist/launcher.sh \
+  run_mode=eval agentic_grpo_config.max_turns=30 env_kwargs.max_steps=30
+```
+
+`eval_config.attempts_per_prompt=4 eval_config.temperature=0.7` samples four
+attempts per task. `eval_config.fail_on_failed_attempts=false` lets the run
+succeed when attempts end on a system error (they count as reward 0 and are
+logged as warnings either way).
+
+`eval_config.checkpoint_dir` and `eval_config.checkpoint_step` evaluate one
+training checkpoint, which the rollout workers load at startup. That needs a
+MaxText trainer's checkpoint and a MaxText `inprocess_vllm` rollout, so it
+does not apply to this recipe, which trains with the Tunix trainer.
+
 ## Kubernetes / GKE Launch
 
 Deploy the orchestrator, Pathways trainer (`tpuv5:4x4x4`, `8x8` mesh), and 16

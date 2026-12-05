@@ -43,11 +43,15 @@ Reducer = Literal[
 PlotType = Literal["LINE", "STACKED_AREA", "STACKED_BAR"]
 RolloutInflightPhase = Literal["sampling", "env", "paused"]
 VllmRequestState = Literal["running", "waiting"]
+VllmPrefillTokenSource = Literal["computed", "cached"]
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
 )
 VLLM_REQUEST_STATES: tuple[VllmRequestState, ...] = get_args(VllmRequestState)
+VLLM_PREFILL_TOKEN_SOURCES: tuple[VllmPrefillTokenSource, ...] = get_args(
+    VllmPrefillTokenSource
+)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -426,6 +430,25 @@ ROLLOUT_DECODE_TOKENS_TOTAL_SPEC = register(
             " stats are unavailable or the worker is stopped."
         ),
         y_label="tokens/s",
+    )
+)
+ROLLOUT_PREFILL_TOKENS_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.prefill_tokens.total",
+        kind="counter",
+        role="rollout",
+        unit="{token}",
+        description=(
+            "Cumulative vLLM prompt/prefill tokens by source: computed"
+            " (newly prefilled on accelerator) and cached (skipped via local"
+            " or external prefix cache), updated live across DP ranks before"
+            " trajectories finish (first-prefill only; excludes post-preemption"
+            " recomputation). Absent when vLLM prompt-token stats are"
+            " unavailable or the worker is stopped."
+        ),
+        group_by=("source",),
+        y_label="tokens/s",
+        plot_type="STACKED_AREA",
     )
 )
 ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC = register(

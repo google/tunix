@@ -23,6 +23,7 @@ picklable causal provenance DAG) and from OpenTelemetry metrics modules. Reads
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import logging
 import math
 import numbers
 import threading
@@ -30,6 +31,8 @@ import time
 from typing import Any, TYPE_CHECKING
 
 from tunix.dist_rl.common import lineage
+
+_logger = logging.getLogger(__name__)
 
 try:
   # pylint: disable=g-import-not-at-top
@@ -48,6 +51,9 @@ _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
 _UINT64_MAX = (1 << 64) - 1
 _MAX_TIMESTAMP_S = (_UINT64_MAX // 1_000_000_000) + 1
+_EMIT_ERROR_WARN_INTERVAL_S = 60.0
+_emit_error_lock = threading.Lock()
+_last_emit_error_s = -math.inf
 
 
 def _sanitize_scalar(value: Any) -> bool | int | float | str | None:
@@ -80,9 +86,6 @@ def sanitize_attr(value: Any) -> Any:
   return None
 
 
-_sanitize_attr = sanitize_attr
-
-
 def resolve_timestamp(timestamp_s: Any) -> tuple[int, float]:
   """Returns an unsigned 64-bit OTLP nanosecond timestamp and finite seconds."""
   if not isinstance(timestamp_s, bool) and isinstance(
@@ -98,30 +101,79 @@ def resolve_timestamp(timestamp_s: Any) -> tuple[int, float]:
   return fallback_ns, fallback_ns / 1_000_000_000
 
 
-_NOOP_PROVIDER_NAMES = frozenset({"NoOpLoggerProvider", "ProxyLoggerProvider"})
-_NOOP_LOGGER_NAMES = frozenset({"NoOpLogger", "ProxyLogger"})
+def _log_emit_error_throttled(event_name: str) -> None:
+  """Logs an OTel emission error at most once per warning interval."""
+  global _last_emit_error_s
+  now = time.monotonic()
+  with _emit_error_lock:
+    if now - _last_emit_error_s < _EMIT_ERROR_WARN_INTERVAL_S:
+      return
+    _last_emit_error_s = now
+  _logger.warning(
+      "Failed to emit OTel event log %s.", event_name, exc_info=True
+  )
 
 
-def _is_noop_provider(provider: Any) -> bool:
-  """Returns True when `provider` is unset or an SDK no-op/proxy placeholder."""
-  if provider is None:
-    return True
-  for attr_name in _NOOP_PROVIDER_NAMES:
-    cls = getattr(otel_logs, attr_name, None)
-    if cls is not None and isinstance(provider, cls):
-      return True
-  return type(provider).__name__ in _NOOP_PROVIDER_NAMES
+def _validate_parent_tracking_ids(parent_tracking_ids: Sequence[str]) -> None:
+  """Rejects bare `str`/`bytes` passed where a sequence of IDs is expected."""
+  if isinstance(parent_tracking_ids, (str, bytes)):
+    raise TypeError(
+        "parent_tracking_ids must be a sequence of tracking IDs, not"
+        f" {type(parent_tracking_ids).__name__}."
+    )
 
 
-def _is_noop_logger(logger: Any) -> bool:
-  """Returns True when `logger` is an SDK no-op/proxy placeholder."""
-  if logger is None:
-    return True
-  for attr_name in _NOOP_LOGGER_NAMES:
-    cls = getattr(otel_logs, attr_name, None)
-    if cls is not None and isinstance(logger, cls):
-      return True
-  return type(logger).__name__ in _NOOP_LOGGER_NAMES
+def emit_log_record(
+    logger: Logger,
+    *,
+    event_name: str,
+    component: str,
+    operation: str,
+    tracking_id: str = "",
+    parent_tracking_ids: Sequence[str] = (),
+    task_name: str = "",
+    default_attributes: Mapping[str, Any] | None = None,
+    attributes: Mapping[str, Any] | None = None,
+    timestamp_s: float | None = None,
+) -> None:
+  """Builds and emits one structured OpenTelemetry `LogRecord`."""
+  _validate_parent_tracking_ids(parent_tracking_ids)
+  if otel_logs is None:
+    return
+  # Store `event.name` in `attributes` alongside `LogRecord(event_name=...)`
+  # because the collector's `googlecloud` exporter maps `LogRecord.attributes`
+  # into Cloud Logging `labels`. Keep `timestamp_s` in `body` so Cloud Logging
+  # `jsonPayload` retains the float epoch timestamp alongside `timestamp`.
+  otel_attrs: dict[str, Any] = {
+      "event.name": event_name,
+      "tunix.tracking_id": tracking_id,
+      "tunix.task_name": task_name,
+      "tunix.parent_tracking_ids": tuple(parent_tracking_ids),
+      "tunix.component": component,
+      "tunix.operation": operation,
+  }
+  for mapping in (attributes, default_attributes):
+    if not mapping:
+      continue
+    for key, raw_value in mapping.items():
+      sanitized = sanitize_attr(raw_value)
+      if sanitized is not None:
+        otel_attrs.setdefault(f"tunix.{key}", sanitized)
+  now_ns, body_ts = resolve_timestamp(timestamp_s)
+  try:
+    logger.emit(
+        otel_logs.LogRecord(
+            timestamp=now_ns,
+            observed_timestamp=now_ns,
+            severity_number=otel_logs.SeverityNumber.INFO,
+            severity_text="INFO",
+            event_name=event_name,
+            body={"timestamp_s": body_ts},
+            attributes=otel_attrs,
+        )
+    )
+  except Exception:  # pylint: disable=broad-exception-caught
+    _log_emit_error_throttled(event_name)
 
 
 class OtelEventLogger:
@@ -132,9 +184,15 @@ class OtelEventLogger:
       scope: str,
       *,
       logger_provider: LoggerProvider | None = None,
+      default_attributes: Mapping[str, Any] | None = None,
   ):
     self._scope = scope
     self._explicit_provider = logger_provider
+    self._default_attributes: dict[str, Any] = {
+        key: sanitized
+        for key, raw_value in (default_attributes or {}).items()
+        if (sanitized := sanitize_attr(raw_value)) is not None
+    }
     self._logger_lock = threading.Lock()
     self._cached: tuple[LoggerProvider | None, Logger | None] = (None, None)
 
@@ -147,18 +205,18 @@ class OtelEventLogger:
         if self._explicit_provider is not None
         else otel_logs.get_logger_provider()
     )
-    if _is_noop_provider(provider):
+    if provider is None:
       return None
     cached_provider, cached_logger = self._cached
-    if provider is cached_provider:
-      return cached_logger
-    with self._logger_lock:
-      cached_provider, cached_logger = self._cached
-      if provider is not cached_provider:
-        resolved = provider.get_logger(self._scope)
-        cached_logger = None if _is_noop_logger(resolved) else resolved
-        self._cached = (provider, cached_logger)
-      return cached_logger
+    if provider is not cached_provider:
+      with self._logger_lock:
+        cached_provider, cached_logger = self._cached
+        if provider is not cached_provider:
+          cached_logger = provider.get_logger(self._scope)
+          self._cached = (provider, cached_logger)
+    if cached_logger is None or not cached_logger.enabled():
+      return None
+    return cached_logger
 
   @property
   def enabled(self) -> bool:
@@ -178,8 +236,9 @@ class OtelEventLogger:
       timestamp_s: float | None = None,
   ) -> None:
     """Emits one structured `tunix.event.<component>.<operation>` LogRecord."""
+    _validate_parent_tracking_ids(parent_tracking_ids)
     logger = self._get_logger()
-    if logger is None or otel_logs is None:
+    if logger is None:
       return
     if lineage_ctx is not None:
       if not tracking_id:
@@ -188,29 +247,15 @@ class OtelEventLogger:
         parent_tracking_ids = lineage_ctx.parent_tracking_ids
       if not task_name:
         task_name = lineage_ctx.task_name
-    event_name = f"{EVENT_NAME_PREFIX}.{component}.{operation}"
-    otel_attrs: dict[str, Any] = {
-        "event.name": event_name,
-        "tunix.tracking_id": tracking_id,
-        "tunix.task_name": task_name,
-        "tunix.parent_tracking_ids": tuple(parent_tracking_ids),
-        "tunix.component": component,
-        "tunix.operation": operation,
-    }
-    if attributes:
-      for key, raw_value in attributes.items():
-        sanitized = _sanitize_attr(raw_value)
-        if sanitized is not None:
-          otel_attrs.setdefault(f"tunix.{key}", sanitized)
-    now_ns, body_ts = resolve_timestamp(timestamp_s)
-    logger.emit(
-        otel_logs.LogRecord(
-            timestamp=now_ns,
-            observed_timestamp=now_ns,
-            severity_number=otel_logs.SeverityNumber.INFO,
-            severity_text="INFO",
-            event_name=event_name,
-            body={"timestamp_s": body_ts},
-            attributes=otel_attrs,
-        )
+    emit_log_record(
+        logger,
+        event_name=f"{EVENT_NAME_PREFIX}.{component}.{operation}",
+        component=component,
+        operation=operation,
+        tracking_id=tracking_id,
+        parent_tracking_ids=parent_tracking_ids,
+        task_name=task_name,
+        default_attributes=self._default_attributes,
+        attributes=attributes,
+        timestamp_s=timestamp_s,
     )

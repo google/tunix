@@ -193,7 +193,7 @@ arg_parser.add_argument("--top_k", type=int, default=0)
 # `max_num_seqs` (default 64) plus a small backlog; pushing it much higher
 # pegs the KV cache at 100% and forces chunked-prefill to interleave with
 # decode, which makes the sampler's logits diverge from the trainer's
-# recomputation (visible as a large `sampler_trainer/train/logp_diff_mean`)
+# recomputation (visible as a large `rollout_corr/train/logp_diff_mean`)
 # and noticeably degrades steady-state reward. Keep ~4x `max_num_seqs` so the
 # engine has work queued without saturating the cache.
 arg_parser.add_argument("--max_concurrency", type=int, default=256)
