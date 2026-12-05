@@ -18,6 +18,8 @@
 #
 # Usage:
 #   bash launcher.sh [--dry-run] [section.key=value ...]
+# Evaluate on the test split (`eval_config` in `gsm8k.yaml`), without training:
+#   bash launcher.sh run_mode=eval
 
 set -Eeuo pipefail
 

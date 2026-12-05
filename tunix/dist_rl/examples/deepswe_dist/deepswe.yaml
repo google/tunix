@@ -79,10 +79,17 @@ data_config:
   shuffle: true
   seed: 42
   dataset_name: "R2E-Gym/R2E-Gym-Subset"
-  # `data_config.dataset_path=<dir>` loads a `save_to_disk` copy instead. Not
-  # listed here: an empty string in this file would reach `create_dataset` as
-  # None.
+  # `data_config.dataset_path=<dir>` loads a `save_to_disk` copy instead.
   cache_dir: null
+# `run_mode=eval`: SWE-Bench Verified, in order. `dataset_path: null` keeps a
+# training copy (`data_config.dataset_path`, e.g. Borg's) from replacing it;
+# set `eval_config.data_config.dataset_path` to evaluate a local copy.
+eval_config:
+  data_config:
+    dataset_name: "R2E-Gym/SWE-Bench-Verified"
+    dataset_path: null
+    split: "test"
+    shuffle: false
 
 batch_size: 8
 rl_training_config:

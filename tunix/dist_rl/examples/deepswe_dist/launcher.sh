@@ -19,6 +19,9 @@
 #
 # Usage:
 #   bash launcher.sh [--dry-run] [section.key=value ...]
+# Evaluate on SWE-Bench Verified (`eval_config` in `deepswe.yaml`), without
+# training:
+#   bash launcher.sh run_mode=eval
 
 set -Eeuo pipefail
 
