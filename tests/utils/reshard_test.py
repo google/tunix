@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for `tunix.rl.reshard`."""
+"""Tests for `tunix.utils.reshard`."""
 
 import os
 from unittest import mock
@@ -23,8 +23,8 @@ import jax
 from jax import sharding
 import jax.numpy as jnp
 import numpy as np
-from tunix.rl import reshard
 from tunix.tests import test_common as tc
+from tunix.utils import reshard
 
 os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=4'
 
