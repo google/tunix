@@ -214,7 +214,13 @@ class OtelEventLogger:
         if provider is not cached_provider:
           cached_logger = provider.get_logger(self._scope)
           self._cached = (provider, cached_logger)
-    if cached_logger is None or not cached_logger.enabled():
+    if cached_logger is None:
+      return None
+    # `Logger.enabled()` was added in `opentelemetry-api==1.45.0`; older
+    # installations (e.g., transitive deps without the `[otel]` extra) return
+    # loggers such as `ProxyLogger` or `NoOpLogger` that lack `.enabled()`.
+    enabled_fn = getattr(cached_logger, "enabled", None)
+    if not callable(enabled_fn) or not enabled_fn():
       return None
     return cached_logger
 
