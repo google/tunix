@@ -15,6 +15,8 @@
 import functools
 import os
 import os
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -1586,6 +1588,301 @@ class RlEngineTest(parameterized.TestCase):
     )
     self.assertTrue(all(not x.is_deleted() for x in ref_leaves))
 
+  def _make_vanilla_v2_lora_engine(self, mesh):
+    """Returns an RLEngine with a LoRA actor and a mocked vanilla_v2 rollout."""
+    vocab = tc.MockVocab()
+    ref_model = tc.ToyTransformer(
+        config=tc.ModelConfig(vocab_size=vocab.GetPieceSize()), rngs=nnx.Rngs(0)
+    )
+    lora_actor = tc.get_lora_model(
+        ref_model, module_path='.*query|.*key|.*value'
+    )
+    cluster_config = rl_engine_lib.ClusterConfig(
+        role_to_mesh={
+            rl_engine_lib.Role.ACTOR: mesh,
+            rl_engine_lib.Role.REFERENCE: mesh,
+            rl_engine_lib.Role.ROLLOUT: mesh,
+        },
+        rollout_engine='vanilla_v2',
+        offload_to_cpu=False,
+        training_config=rl_engine_lib.RLTrainingConfig(
+            actor_optimizer=optax.sgd(1e-3),
+            eval_every_n_steps=1,
+            max_steps=10,
+        ),
+        rollout_config=base_rollout.RolloutConfig(
+            max_tokens_to_generate=10,
+            max_prompt_length=256,
+            kv_cache_size=1024,
+            data_type=jnp.float32,
+        ),
+    )
+    with mock.patch.object(
+        rl_engine_lib.vanilla_rollout_v2,
+        'VanillaRollout',
+        autospec=True,
+    ) as mock_vanilla_cls:
+      rollout_instance = mock_vanilla_cls.return_value
+      mock_vanilla_cls.side_effect = (
+          lambda rollout_actor, *a, **kw: setattr(
+              rollout_instance.model, 'return_value', rollout_actor
+          )
+          or rollout_instance
+      )
+      rl_engine = rl_engine_lib.RLEngine(
+          actor=lora_actor,
+          reference=ref_model,
+          tokenizer=vocab,
+          cluster_config=cluster_config,
+      )
+    return rl_engine, rollout_instance
+
+  def test_colocated_vanilla_v2_lora_on_one_device_shares_weights(self):
+    # On one device the actor's state already has the rollout shardings, so
+    # a LoRA actor shares its arrays (frozen base and LoRA) with the rollout
+    # instead of loading a second copy.
+    actor_mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ('fsdp', 'tp'))
+    rl_engine, rollout_instance = self._make_vanilla_v2_lora_engine(actor_mesh)
+
+    self.assertIs(
+        rl_engine._weight_placement, rl_engine_lib.WeightPlacement.SHARED
+    )
+    actor_leaves = jax.tree.leaves(nnx.state(rl_engine.actor_trainer.model))
+    rollout_leaves = jax.tree.leaves(
+        nnx.state(rollout_instance.model.return_value)
+    )
+    self.assertLen(rollout_leaves, len(actor_leaves))
+    for actor_leaf, rollout_leaf in zip(actor_leaves, rollout_leaves):
+      self.assertIs(actor_leaf, rollout_leaf)
+
+    # No sync_weights runs with shared weights, so the engine's cached KV
+    # (prefix cache, requests in flight) must be discarded whenever an
+    # optimizer step changes them, and only then.
+    def train(steps, error=None):
+      def fake_train(*args, **kwargs):
+        del args, kwargs
+        rl_engine.actor_trainer._train_steps += steps
+        if error is not None:
+          raise error
+
+      return fake_train
+
+    with mock.patch.object(
+        rl_engine.actor_trainer, 'train', side_effect=train(0)
+    ):
+      rl_engine.update_actor([], None, release_rollout=False)
+    rollout_instance.reinitialize_cache.assert_not_called()
+    with mock.patch.object(
+        rl_engine.actor_trainer, 'train', side_effect=train(1)
+    ):
+      rl_engine.update_actor([], None, release_rollout=False)
+    rollout_instance.reinitialize_cache.assert_called_once_with()
+    # Also when train() raises after an optimizer step.
+    with mock.patch.object(
+        rl_engine.actor_trainer,
+        'train',
+        side_effect=train(1, RuntimeError('boom')),
+    ):
+      with self.assertRaisesRegex(RuntimeError, 'boom'):
+        rl_engine.update_actor([], None, release_rollout=False)
+    self.assertEqual(rollout_instance.reinitialize_cache.call_count, 2)
+
+    # Training releases only the KV cache; the weights stay.
+    rl_engine.release_rollout_for_training()
+    rollout_instance.release_for_training.assert_called_once_with(
+        free_weights=False, src_state=None
+    )
+    ref_leaves = jax.tree.leaves(
+        nnx.state(rl_engine.inference_worker.get_model('reference'), nnx.Param)
+    )
+    self.assertTrue(all(not x.is_deleted() for x in ref_leaves))
+
+  def test_shared_vanilla_v2_lora_rollout_waits_for_training(self):
+    # A learner can generate while the actor trains (off_policy_steps > 0);
+    # with shared weights a rollout call waits until the step is done.
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ('fsdp', 'tp'))
+    rl_engine, _ = self._make_vanilla_v2_lora_engine(mesh)
+    self.assertIs(
+        rl_engine._weight_placement, rl_engine_lib.WeightPlacement.SHARED
+    )
+    entered = threading.Event()
+    in_training = threading.Event()
+    rollout_ran_during_training = []
+
+    def rollout_call():
+      with rl_engine._rollout_weights_guard():
+        rollout_ran_during_training.append(in_training.is_set())
+        entered.set()
+
+    def fake_train(*args, **kwargs):
+      del args, kwargs
+      in_training.set()
+      thread = threading.Thread(target=rollout_call)
+      thread.start()
+      self.assertFalse(entered.wait(timeout=0.2))
+      rl_engine.actor_trainer._train_steps += 1
+      in_training.clear()
+      fake_train.thread = thread
+
+    with mock.patch.object(
+        rl_engine.actor_trainer, 'train', side_effect=fake_train
+    ):
+      rl_engine.update_actor([], None, release_rollout=False)
+    fake_train.thread.join(timeout=10)
+    self.assertTrue(entered.is_set())
+    self.assertEqual(rollout_ran_during_training, [False])
+
+  def test_shared_vanilla_v2_rollout_calls_run_concurrently(self):
+    # Rollout calls hold the lock shared, so single-prompt calls from many
+    # threads (agentic server mode) are not serialized to batch 1.
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ('fsdp', 'tp'))
+    rl_engine, _ = self._make_vanilla_v2_lora_engine(mesh)
+    barrier = threading.Barrier(3, timeout=10)
+
+    def rollout_call():
+      with rl_engine._rollout_weights_guard():
+        barrier.wait()  # Breaks unless all three hold the lock together.
+
+    threads = [threading.Thread(target=rollout_call) for _ in range(3)]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join(timeout=10)
+    self.assertFalse(barrier.broken)
+
+  def test_shared_exclusive_lock_prefers_waiting_writer(self):
+    lock = rl_engine_lib._SharedExclusiveLock()
+    order = []
+    reader_in = threading.Event()
+    release_reader = threading.Event()
+
+    def first_reader():
+      with lock.shared():
+        reader_in.set()
+        release_reader.wait(timeout=10)
+        order.append('reader1')
+
+    def writer():
+      with lock.exclusive():
+        order.append('writer')
+
+    def second_reader():
+      with lock.shared():
+        order.append('reader2')
+
+    r1 = threading.Thread(target=first_reader)
+    r1.start()
+    reader_in.wait(timeout=10)
+    w = threading.Thread(target=writer)
+    w.start()
+    while not lock._exclusive_waiting:
+      time.sleep(0.01)
+    r2 = threading.Thread(target=second_reader)
+    r2.start()
+    time.sleep(0.1)
+    release_reader.set()
+    for t in (r1, w, r2):
+      t.join(timeout=10)
+    # The second reader waited behind the writer that was already waiting.
+    self.assertEqual(order, ['reader1', 'writer', 'reader2'])
+
+    # Reentrant per thread; a shared holder cannot upgrade.
+    with lock.exclusive():
+      with lock.shared(), lock.exclusive():
+        pass
+    with lock.shared():
+      with lock.shared():
+        pass
+      with self.assertRaises(RuntimeError):
+        with lock.exclusive():
+          pass
+
+  def test_shared_vanilla_v2_weight_changes_wait_for_rollout_calls(self):
+    # release_rollout_for_training, sync_weights and eval_actor change the
+    # weights or the KV cache, so they wait for rollout calls in flight.
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ('fsdp', 'tp'))
+    rl_engine, rollout_instance = self._make_vanilla_v2_lora_engine(mesh)
+    rl_engine.actor_trainer._run_eval = mock.Mock()
+    for call in (
+        rl_engine.release_rollout_for_training,
+        rl_engine.sync_weights,
+        lambda: rl_engine.eval_actor([]),
+    ):
+      in_rollout = threading.Event()
+      finish_rollout = threading.Event()
+      done = threading.Event()
+
+      def rollout_call():
+        with rl_engine._rollout_weights_guard():
+          in_rollout.set()
+          finish_rollout.wait(timeout=10)
+
+      def change(call=call):
+        call()
+        done.set()
+
+      reader = threading.Thread(target=rollout_call)
+      reader.start()
+      in_rollout.wait(timeout=10)
+      writer = threading.Thread(target=change)
+      writer.start()
+      self.assertFalse(done.wait(timeout=0.2))
+      finish_rollout.set()
+      reader.join(timeout=10)
+      writer.join(timeout=10)
+      self.assertTrue(done.is_set())
+      rl_engine.maybe_restore_rollout_for_generation()
+    rollout_instance.restore_after_training.assert_called()
+
+  def test_shared_update_actor_keeps_training_error_if_cache_reset_fails(self):
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ('fsdp', 'tp'))
+    rl_engine, rollout_instance = self._make_vanilla_v2_lora_engine(mesh)
+    rollout_instance.reinitialize_cache.side_effect = ValueError('reset')
+
+    def fake_train(*args, **kwargs):
+      del args, kwargs
+      rl_engine.actor_trainer._train_steps += 1
+      raise RuntimeError('boom')
+
+    with mock.patch.object(
+        rl_engine.actor_trainer, 'train', side_effect=fake_train
+    ):
+      with self.assertRaisesRegex(RuntimeError, 'boom'):
+        rl_engine.update_actor([], None, release_rollout=False)
+    rollout_instance.reinitialize_cache.assert_called_once_with()
+
+  def test_vanilla_v2_rollout_shardings_check_handles_non_array_leaves(self):
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ('fsdp', 'tp'))
+    rl_engine, _ = self._make_vanilla_v2_lora_engine(mesh)
+    actor = rl_engine.actor_trainer.model
+
+    class Extra(nnx.Variable):
+      pass
+
+    # An empty variable is skipped.
+    actor.empty = Extra(None)
+    self.assertTrue(rl_engine._has_vanilla_v2_rollout_shardings(actor))
+    # A value that is not an array (e.g. a sown Intermediate tuple) is not
+    # checked, so sharing is ruled out instead of crashing.
+    actor.sown = nnx.Intermediate((jnp.zeros((2,)), jnp.ones((2,))))
+    self.assertFalse(rl_engine._has_vanilla_v2_rollout_shardings(actor))
+
+  def test_vanilla_v2_rollout_shardings_check_covers_non_param_state(self):
+    # Every variable the rollout runs counts, not only nnx.Param: a non-Param
+    # array that is not on the rollout devices rules sharing out.
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ('fsdp', 'tp'))
+    rl_engine, _ = self._make_vanilla_v2_lora_engine(mesh)
+    actor = rl_engine.actor_trainer.model
+    self.assertTrue(rl_engine._has_vanilla_v2_rollout_shardings(actor))
+
+    class Counter(nnx.Variable):
+      pass
+
+    actor.counter = Counter(
+        jax.device_put(jnp.zeros((), jnp.int32), jax.devices()[1])
+    )
+    self.assertFalse(rl_engine._has_vanilla_v2_rollout_shardings(actor))
+
 
 class RlEngineTokenInputTest(parameterized.TestCase):
   """Explicit token rows through RLEngine.generate and VllmRollout.generate."""
@@ -1634,6 +1931,7 @@ class RlEngineTokenInputTest(parameterized.TestCase):
             (SimpleNamespace(devices=[]), None)
         ),
         maybe_restore_rollout_for_generation=mock.Mock(),
+        _rollout_weights_guard=contextlib.nullcontext,
         _maybe_load_model_from_cpu=mock.Mock(),
         _maybe_offload_model_to_cpu=mock.Mock(),
         _perf=trace.NoopTracer(),
