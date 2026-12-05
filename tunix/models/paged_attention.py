@@ -271,6 +271,9 @@ def _paged_attention(
     v_scale: value dequantization scale. Not supported on GPU.
   """
   backend = backend or jax.default_backend()
+  # Normalize so `jnp.float32`, `"float32"` and `np.dtype("float32")` are all
+  # accepted the same way on every backend.
+  out_dtype = queries.dtype if out_dtype is None else jnp.dtype(out_dtype)
   page_indices = jnp.maximum(page_indices, 0)
   args = (queries, keys, values, kv_cache, kv_lens, page_indices, cu_q_lens,
           distribution)
@@ -279,7 +282,7 @@ def _paged_attention(
       sm_scale=sm_scale,
       sliding_window=sliding_window,
       soft_cap=soft_cap,
-      out_dtype=out_dtype or queries.dtype,
+      out_dtype=out_dtype,
       mask_value=mask_value,
       q_scale=q_scale,
       k_scale=k_scale,
@@ -292,6 +295,13 @@ def _paged_attention(
   if backend == "tpu":
     from tokamax import ops as tokamax_ops
 
+    # Tokamax defaults `out_dtype` to the query dtype. Leave it None in that
+    # case: the op's `out_dtype` field is untyped, so on an autotuning cache
+    # miss (e.g. TPU v5e) logging the cache key fails to serialize a dtype
+    # object and raises `PydanticSerializationError`. A different dtype is
+    # passed through unchanged, so Tokamax still computes in it.
+    if out_dtype == queries.dtype:
+      common['out_dtype'] = None
     return tokamax_ops.ragged_paged_attention(
         *args,
         **common,
