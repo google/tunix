@@ -91,6 +91,12 @@ data_config:
   max_prompt_length: 4096
   tokenizer_path: "Qwen/Qwen3-0.6B"
   max_examples: 8192
+# `run_mode=eval`: 1024 examples of the same data, sampled with another seed
+# (OpenMathInstruct-2 has no test split, so they can overlap training).
+eval_config:
+  data_config:
+    seed: 1234
+    max_examples: 1024
 
 batch_size: 256
 rl_training_config:

@@ -75,6 +75,23 @@ reference inference worker, which needs chips of its own
 default, matching the reference recipe's environment construction; set
 `env_kwargs.is_slippery=true` to enable Gymnasium's slippery transitions.
 
+## Evaluation
+
+`run_mode=eval` evaluates without training: the launcher starts the rollout and
+the orchestrator only, which run one pass over the evaluation maps and log the
+mean and best-of-k reward. `frozenlake.yaml` sets the evaluation maps
+(`eval_config.data_config`): 512 maps generated from another seed than the
+training maps. Four sampled attempts per map, with the model the rollout loads
+at startup:
+
+```bash
+bash tunix/dist_rl/examples/frozenlake_dist/launcher.sh \
+  run_mode=eval eval_config.attempts_per_prompt=4 eval_config.temperature=0.7
+```
+
+`eval_config` (see `launch/common/base_dist_config.yaml`) holds only what
+differs from training; `eval_config.data_config` is merged over `data_config`.
+
 ## Gemma4 E2B
 
 `../recipes/benchmark_frozenlake_gemma4_e2b.sh` runs the Gemma4 E2B recipe of

@@ -257,6 +257,19 @@ class TaskRecordsTest(absltest.TestCase):
         [items[index] for index in range(12)],
     )
 
+  def test_orchestrator_loads_the_eval_maps_from_another_seed(self):
+    items = orchestrator.load_eval_prompt_items(_hp("run_mode=eval"))
+    # `frozenlake.yaml`'s `eval_config`: all 512 maps of seed 1234, shuffled
+    # with that seed, in one pass.
+    entries = frozenlake.generate_entries(512, 1234, shuffle_seed=1234)
+    self.assertLen(items, 512)
+    for index in (0, 511):
+      item = items[index]
+      assert item is not None  # `MapDataset.__getitem__` is typed `T | None`.
+      self.assertEqual(
+          item["metadata"], {"env_config": {"entry": entries[index]}}
+      )
+
   def test_orchestrator_rejects_bad_data_config(self):
     for override, error, regex in (
         # `data_config` values reach `create_dataset` untyped.
