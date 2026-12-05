@@ -45,6 +45,7 @@ import re
 from typing import Any, Sequence
 
 import jax
+from tunix.common import accelerator_specs
 
 _MULTI_HOST_BOUNDS = (2, 2, 1)
 # Edge families expose a 2D chip torus; fish families expose a 3D torus. The two
@@ -52,7 +53,11 @@ _MULTI_HOST_BOUNDS = (2, 2, 1)
 # derive the full supported set from them.
 _EDGE_FAMILIES = frozenset({"v5e", "v6e"})
 _FISH_FAMILIES = frozenset({"v4", "v5p", "v7x"})
-_GPU_FAMILIES = frozenset({"b200", "h200", "h100", "a100", "l4"})
+_GPU_FAMILIES = frozenset(
+    spec.family
+    for spec in accelerator_specs.SPECS_BY_FAMILY.values()
+    if spec.accelerator_kind == "gpu"
+)
 _SUPPORTED_FAMILIES = _EDGE_FAMILIES | _FISH_FAMILIES | _GPU_FAMILIES
 # Supported fish-family (v4/v5p/v7x) sub-cube chip shapes below the first full
 # cube, keyed by chip count. Each volume is unique, so a chip count maps to
@@ -318,28 +323,10 @@ def _normalize_device_kind(device_kind: str) -> str | None:
     or GPU (``"b200"``, ``"h200"``, ``"h100"``, ``"a100"``, ``"l4"``) family
     key, or None when the kind does not name a supported accelerator family.
   """
-  device_kind = device_kind.lower()
-  if "v7" in device_kind:
-    return "v7x"
-  if "v6 lite" in device_kind or "v6e" in device_kind or "v6" in device_kind:
-    return "v6e"
-  if "v5 lite" in device_kind or "v5e" in device_kind:
-    return "v5e"
-  if "v5" in device_kind:
-    return "v5p"
-  if "v4" in device_kind:
-    return "v4"
-  if "gb200" in device_kind or "b200" in device_kind:
-    return "b200"
-  if "h200" in device_kind:
-    return "h200"
-  if "h100" in device_kind:
-    return "h100"
-  if "a100" in device_kind:
-    return "a100"
-  if "l4" in device_kind:
-    return "l4"
-  return None
+  spec = accelerator_specs.find_spec_from_device_kind(device_kind)
+  if spec is None or spec.accelerator_kind == "cpu":
+    return None
+  return spec.family
 
 
 def is_gpu_family(device_kind_or_family: str | None) -> bool:
