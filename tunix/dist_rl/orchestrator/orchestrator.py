@@ -32,6 +32,7 @@ from tunix.dist_rl.orchestrator import distributed_rl_engine
 from tunix.dist_rl.orchestrator import fault_tolerance_manager as fault_tolerance_manager_lib
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import lifecycle
+from tunix.dist_rl.orchestrator import otel_cluster_metrics
 from tunix.dist_rl.orchestrator import otel_metrics
 from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
@@ -109,6 +110,9 @@ class ClusterOrchestrator:
         )
     )
     self.monitor = monitor or health_monitor.HealthMonitor(self.registry)
+    self._cluster_otel_metrics = otel_cluster_metrics.ClusterOtelMetrics(
+        self.registry
+    )
     self.engine: distributed_rl_engine.DistributedRLEngine | None = None
     self._precompiled_trainers: set[remote_execution.ActorHandle] = set()
     self._weight_sync_mode = normalized_weight_sync_mode
@@ -320,6 +324,7 @@ class ClusterOrchestrator:
       stack.callback(self._precompiled_trainers.clear)
       if self.trajectory_store is not None:
         stack.callback(self.trajectory_store.close)
+      stack.callback(self._cluster_otel_metrics.close)
       stack.callback(self.registry.close)
       if abort:
         stack.callback(self.lifecycle_driver.shutdown, abort=True)
@@ -463,6 +468,7 @@ def _teardown_cluster(
     cluster.shutdown()
   else:
     with contextlib.ExitStack() as stack:
+      stack.callback(cluster._cluster_otel_metrics.close)  # pylint: disable=protected-access
       if cluster.trajectory_store is not None:
         stack.callback(cluster.trajectory_store.close)
       stack.callback(cluster.monitor.close)

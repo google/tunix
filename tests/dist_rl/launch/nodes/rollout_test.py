@@ -39,6 +39,7 @@ from tunix.dist_rl.rollout import inprocess_vllm_sampler
 from tunix.dist_rl.rollout import vanilla_sampler
 from tunix.dist_rl.rollout import vllm_sampler
 from tunix.dist_rl.weight_sync import weight_sync as weight_sync_lib
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 from tunix.dist_rl.worker import rollout_worker
 from tunix.generate import mappings as mappings_lib
 from tunix.models import automodel
@@ -1323,9 +1324,17 @@ class LoadEvalCheckpointTest(absltest.TestCase):
     super().setUp()
     self.loader, modules = _fake_scanned_checkpoint_loader()
     self.enter_context(mock.patch.dict("sys.modules", modules))
-    self.enter_context(
+    mock_vllm_lib = self.enter_context(
         mock.patch.object(inprocess_vllm_sampler, "_get_vllm_sampler_cls")
-    )
+    ).return_value
+    mock_vllm_lib.VllmSampler.return_value.collective_rpc.return_value = [[
+        accelerator_info_lib.DeviceRecord(
+            platform="cpu",
+            device_kind="cpu",
+            device_id=0,
+            hostname="test-host",
+        ).to_wire_dict()
+    ]]
 
   def _worker(
       self, sampler: rollout.sampler_lib.Sampler

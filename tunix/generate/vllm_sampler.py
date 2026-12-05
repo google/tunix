@@ -460,6 +460,16 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
     elif self._driver is not None:
       self._driver.llm_engine.reset_prefix_cache()
 
+  def collective_rpc(self, method: str, *args: Any, **kwargs: Any) -> list[Any]:
+    """Invokes `method` across all vLLM worker processes."""
+    if self.llm is not None:
+      return self.llm.collective_rpc(method, args=args, kwargs=kwargs)
+    if self._driver is not None:
+      return self._driver.llm_engine.collective_rpc(
+          method, args=args, kwargs=kwargs
+      )
+    raise RuntimeError("vLLM engine is not initialized.")
+
   def refresh_state_leaves(self) -> None:
     """Re-reads the runner's state leaves after its params were updated."""
     runner = self._model_runner

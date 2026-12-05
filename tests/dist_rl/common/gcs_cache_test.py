@@ -364,13 +364,21 @@ class GcsCacheTest(absltest.TestCase):
 
   def test_classify_tpu_hardware(self) -> None:
     self.assertEqual(gcs_cache.classify_tpu_hardware("tpuv5e:2x4"), "v5e")
+    self.assertEqual(gcs_cache.classify_tpu_hardware("v5litepod-8"), "v5e")
     self.assertEqual(
         gcs_cache.classify_tpu_hardware("tpu-v5-lite-podslice:2x4"), "v5e"
     )
     self.assertEqual(gcs_cache.classify_tpu_hardware("tpuv5:2x2x1"), "v5p")
     self.assertEqual(gcs_cache.classify_tpu_hardware("tpuv5p:2x2x2"), "v5p")
     self.assertEqual(gcs_cache.classify_tpu_hardware("tpuv6e:2x4"), "v6e")
+    self.assertEqual(
+        gcs_cache.classify_tpu_hardware("tpu-v6ea-slice:2x4"), "v6e"
+    )
     self.assertEqual(gcs_cache.classify_tpu_hardware("tpu7x:2x2x1"), "v7x")
+    self.assertEqual(gcs_cache.classify_tpu_hardware("v4-8"), "v4")
+    self.assertEqual(
+        gcs_cache.classify_tpu_hardware("custom_hw:2x2"), "custom_hw"
+    )
 
   def test_derive_rollout_cache_uri_and_fingerprint(self) -> None:
     params_base = gcs_cache.RolloutCacheKeyParams(

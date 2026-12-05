@@ -236,6 +236,12 @@ class RolloutWorker(abstract_worker.Worker):
     if self.state == WorkerState.PENDING:
       self.initialize()
 
+  def _accelerator_metadata(self) -> dict[str, Any]:
+    info = self.sampler.accelerator_info()
+    if info is None:
+      return {}
+    return {datatypes.ACCELERATOR_INFO_METADATA_KEY: info}
+
   def initialize(self) -> datatypes.Response:
     with self._init_lock:
       trajectory_store_config = (
@@ -252,6 +258,7 @@ class RolloutWorker(abstract_worker.Worker):
             partial_rollout=self.manager.partial_rollout,
             routed_experts_shape=self.sampler.routed_experts_shape(),
             staging_max_bytes=self._staging_buffer.max_bytes,
+            **self._accelerator_metadata(),
         )
       self.state = WorkerState.INITIALIZING
       try:
@@ -262,6 +269,7 @@ class RolloutWorker(abstract_worker.Worker):
             partial_rollout=self.manager.partial_rollout,
             routed_experts_shape=self.sampler.routed_experts_shape(),
             staging_max_bytes=self._staging_buffer.max_bytes,
+            **self._accelerator_metadata(),
         )
       except Exception:
         self.state = WorkerState.ERROR
@@ -284,7 +292,7 @@ class RolloutWorker(abstract_worker.Worker):
       await self.sampler.start()
       await self.manager.bind_weight_sync()
       self._jax_cache_syncer.sync(wait=False)
-      return self._response(started=True)
+      return self._response(started=True, **self._accelerator_metadata())
     except Exception:
       self.state = WorkerState.ERROR
       raise

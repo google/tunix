@@ -43,6 +43,7 @@ from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.worker import abstract_worker
+from tunix.dist_rl.worker import accelerator_info
 from tunix.dist_rl.worker import remote_execution
 
 NodeRole = Literal["trainer", "rollout", "inference"]
@@ -390,6 +391,23 @@ def worker_id(
     return role_id
   # `rollout-<i>` matches `rollout.LOCAL_WORKER_ID = "rollout-0"`.
   return f"{role_id}-{replica}" if target == "k8s" else f"{role}-{replica}"
+
+
+def accelerator_pool_id(
+    hp: resolve_config.DistHyperParameters, worker_id_str: str
+) -> str:
+  """Returns the deterministic physical chip-pool ID for a worker process."""
+  # `jax_backend_target` is either "local" or a remote "rpc:address" target;
+  # exclude "local" so non-Pathways colocated runs key by host and device mask.
+  raw_target = str(jax.config.read("jax_backend_target") or "").strip()
+  backend_target = (
+      raw_target if raw_target and raw_target.lower() != "local" else None
+  )
+  return accelerator_info.resolve_pool_id(
+      worker_id=worker_id_str,
+      placement=hp.cluster_targets.placement,
+      backend_target=backend_target,
+  )
 
 
 def service_port(hp: resolve_config.DistHyperParameters, role: NodeRole) -> int:

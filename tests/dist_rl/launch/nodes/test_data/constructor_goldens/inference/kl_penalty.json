@@ -83,7 +83,9 @@
           "chunk_size": 1,
           "eos_id": 151645,
           "execution_context": "<tunix.dist_rl.launch.nodes.node_utils.Mesh()>",
+          "expected_accelerator": "Accelerator.TPU",
           "pad_id": 151643,
+          "pool_id": "worker:reference-inference-0",
           "worker_id": "reference-inference-0"
         }
       }
