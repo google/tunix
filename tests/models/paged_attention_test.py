@@ -591,5 +591,46 @@ class PagedAttentionShardingTest(parameterized.TestCase):
       _run(batch, mesh, True)
 
 
+class PagedAttentionTpuDispatchTest(absltest.TestCase):
+
+  def _tpu_kwargs(self, **kwargs):
+    """Returns the kwargs `paged_attention` hands to the Tokamax TPU kernel."""
+    fake_ops = mock.MagicMock()
+    fake_ops.ragged_paged_attention.side_effect = lambda *args, **kw: (
+        args[0],
+        args[3],
+    )
+    x = _inputs([4, 2], [40, 33], page_size=16, pages_per_seq=4)
+    with mock.patch.dict(
+        "sys.modules",
+        {"tokamax": mock.MagicMock(ops=fake_ops), "tokamax.ops": fake_ops},
+    ):
+      paged_attention.paged_attention(
+          **x,
+          cache_name=_CACHE,
+          mesh=_one_device_mesh(),
+          backend="tpu",
+          **kwargs,
+      )
+    return fake_ops.ragged_paged_attention.call_args.kwargs
+
+  def test_default_out_dtype_is_left_to_tokamax(self):
+    # A dtype object here breaks Tokamax's autotuning-cache-miss logging.
+    self.assertIsNone(self._tpu_kwargs()["out_dtype"])
+
+  def test_out_dtype_equal_to_queries_is_left_to_tokamax(self):
+    for out_dtype in (jnp.bfloat16, "bfloat16"):
+      with self.subTest(out_dtype=str(out_dtype)):
+        self.assertIsNone(self._tpu_kwargs(out_dtype=out_dtype)["out_dtype"])
+
+  def test_other_out_dtype_is_passed(self):
+    for out_dtype in (jnp.float32, "float32", np.dtype("float32")):
+      with self.subTest(out_dtype=str(out_dtype)):
+        self.assertEqual(
+            self._tpu_kwargs(out_dtype=out_dtype)["out_dtype"],
+            np.dtype("float32"),
+        )
+
+
 if __name__ == "__main__":
   absltest.main()
