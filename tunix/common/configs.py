@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import numbers
 from typing import Any, Optional, TYPE_CHECKING, Tuple
 
 import numpy as np
@@ -273,6 +274,17 @@ class RolloutConfig:
   # Allocated HBM fraction for the rollout engine, in (0, 1].
   rollout_vanilla_v2_hbm_utilization: float = 0.2
 
+  # If positive, the KV cache size per device in GiB, used instead of the
+  # `rollout_vanilla_v2_hbm_utilization` budget. It must still fit within that
+  # budget: startup checks, on each local device of each host, that it is at
+  # most `int(bytes_limit * rollout_vanilla_v2_hbm_utilization) - bytes_in_use`.
+  # The utilization budget subtracts the
+  # HBM in use when the engine starts, which differs a little from run to run,
+  # so the number of KV pages (a dimension of every compiled step) changes and
+  # the persistent compilation cache never hits. A fixed size keeps the shapes,
+  # and so the cache keys, the same across runs.
+  rollout_vanilla_v2_device_size_gib: float = 0.0
+
   # The maximum number of GiB of KV cache to allocate on the host.
   rollout_vanilla_v2_host_size_gib: float = 0.0
 
@@ -451,6 +463,19 @@ class RolloutConfig:
     if self.top_k is not None and self.top_k < -1:
       raise ValueError(f"top_k must be >= -1, got {self.top_k!r}.")
     _is_positive_integer(self.max_tokens_to_generate, "max_tokens_to_generate")
+    if (
+        isinstance(self.rollout_vanilla_v2_device_size_gib, bool)
+        or not isinstance(self.rollout_vanilla_v2_device_size_gib, numbers.Real)
+        or not math.isfinite(self.rollout_vanilla_v2_device_size_gib)
+        or self.rollout_vanilla_v2_device_size_gib < 0
+    ):
+      raise ValueError(
+          "rollout_vanilla_v2_device_size_gib must be a finite number >= 0, got"
+          f" {self.rollout_vanilla_v2_device_size_gib!r}."
+      )
+    self.rollout_vanilla_v2_device_size_gib = float(
+        self.rollout_vanilla_v2_device_size_gib
+    )
 
 
 @dataclasses.dataclass(slots=True, kw_only=True)
