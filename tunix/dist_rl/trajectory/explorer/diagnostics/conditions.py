@@ -12,20 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Parses the conditions that select trajectories.
+"""Parses and evaluates the conditions that select trajectories.
 
 A condition has the form `COLUMN OP VALUE`, e.g. `status=SUCCEEDED` or
 `total_reward<=0`, where COLUMN is a column of `RunStats.df` and OP is one of
 `=`, `!=`, `<`, `<=`, `>` and `>=`. `parse_conditions` checks conditions
-against the columns of `RunStats.df` before any trajectory is read.
+against the columns of `RunStats.df` before any trajectory is read, `matches`
+selects the rows of a frame that meet all of them, and `metadata_matches`
+selects trajectories on their metadata alone, before their steps load.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
+import itertools
 import math
+import operator
 import re
+import types
 from typing import Literal, TypeGuard, get_args
 
+import pandas as pd
+from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.dist_rl.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.dist_rl.trajectory.explorer.diagnostics import stats
 
@@ -39,6 +46,16 @@ ConditionValue = str | int | float | bool
 _CONDITION = re.compile(
     r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(<=|>=|!=|==|=|<|>)\s*(.*?)\s*$"
 )
+_COMPARISONS: Mapping[
+    ConditionOp, Callable[[pd.Series, ConditionValue], pd.Series]
+] = types.MappingProxyType({
+    "=": operator.eq,
+    "!=": operator.ne,
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+})
 _OPERATORS: frozenset[str] = frozenset(get_args(ConditionOp))
 _ORDERING_OPERATORS: frozenset[ConditionOp] = frozenset({"<", "<=", ">", ">="})
 _INTEGER_DTYPES = frozenset({"int64", "Int64"})
@@ -109,6 +126,67 @@ def parse_conditions(
   """
   stats.metadata_column_dtypes(diagnostics)
   return tuple(_parse_condition(text, diagnostics) for text in texts)
+
+
+def matches(df: pd.DataFrame, conditions: Sequence[Condition]) -> pd.Series:
+  """Returns which rows of `df` meet every condition.
+
+  A null never matches: a row whose value is null fails every condition on
+  that column, `!=` included. A condition on a column that `df` lacks, such as
+  a column of a schema diagnostics with no trajectory in the run, matches no
+  row.
+
+  Args:
+    df: A frame of `RunStats.df` columns.
+    conditions: The conditions that a row must all meet.
+
+  Returns:
+    A boolean Series aligned with `df.index`.
+  """
+  keep = pd.Series(True, index=df.index)
+  for condition in conditions:
+    if condition.column not in df.columns:
+      return pd.Series(False, index=df.index)
+    values = df[condition.column]
+    compared = _COMPARISONS[condition.op](values, condition.value)
+    # In a float64 column, a null is NaN, and `NaN != 0` is True. In nullable
+    # columns, comparing a null gives `<NA>`.
+    keep &= values.notna() & compared.fillna(False).astype(bool)
+  return keep
+
+
+def metadata_matches(
+    metadata: Mapping[str, trajectory_lib.TrajectoryMetadata],
+    conditions: Sequence[Condition],
+    diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
+) -> list[str]:
+  """Returns the IDs whose metadata meets the conditions on metadata columns.
+
+  Only the conditions on the columns of `stats.metadata_column_dtypes` apply;
+  the others are ignored. A trajectory that fails one of them would also fail
+  it once loaded: `stats.metadata_frame` computes its metadata columns by the
+  same code, from the same metadata. A caller can therefore load only these
+  trajectories, then apply every condition to their `RunStats.df` rows. This
+  relies on nulls never matching: a tolerant read that resets `status` or
+  `total_reward` to None could only remove a row, so an operator that matches
+  nulls must not apply here to those columns.
+
+  Args:
+    metadata: The metadata of the trajectories, by ID.
+    conditions: The parsed conditions.
+    diagnostics: The schema diagnostics the conditions were parsed with.
+
+  Returns:
+    The matching IDs, in the order of `metadata`; all of them if no condition
+    is on a metadata column.
+  """
+  metadata_columns = stats.metadata_column_dtypes(diagnostics)
+  on_metadata = [c for c in conditions if c.column in metadata_columns]
+  if not on_metadata:
+    return list(metadata)
+  frame = stats.metadata_frame(metadata.values(), diagnostics=diagnostics)
+  keep = matches(frame, on_metadata)
+  return list(itertools.compress(metadata, keep.tolist()))
 
 
 def _is_condition_op(op: str) -> TypeGuard[ConditionOp]:

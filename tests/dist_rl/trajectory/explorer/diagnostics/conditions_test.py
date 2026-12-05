@@ -18,7 +18,9 @@ from typing import ClassVar
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import pandas as pd
 from tunix.dist_rl.trajectory import trajectory as trajectory_lib
+from tunix.dist_rl.trajectory import trajectory_testing
 from tunix.dist_rl.trajectory.explorer.diagnostics import conditions
 from tunix.dist_rl.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.dist_rl.trajectory.explorer.diagnostics import tunix_diagnostics
@@ -210,6 +212,109 @@ class ParseConditionsTest(parameterized.TestCase):
     # between `tunix__prompt_id` and itself.
     with self.assertRaisesRegex(ValueError, "share 'tunix'"):
       conditions.parse_conditions(["prompt_id=p_1"], duplicated)
+
+
+class MatchesTest(parameterized.TestCase):
+
+  def setUp(self) -> None:
+    super().setUp()
+    # Three rows of `RunStats.df` columns; the second reports nothing.
+    self.df = pd.DataFrame(
+        {
+            "status": pd.array(["SUCCEEDED", None, "FAILED"], dtype="string"),
+            "total_reward": pd.array([1.0, None, 0.0], dtype="float64"),
+            "tunix__masked_out": pd.array([False, None, True], dtype="boolean"),
+            "tunix__nonfinite_logp": pd.array([0, None, 2], dtype="Int64"),
+            "tunix__logp_min": pd.array([-0.5, None, -3.0], dtype="Float64"),
+        },
+        index=[5, 7, 9],
+    )
+
+  @parameterized.named_parameters(
+      ("string", "status!=SUCCEEDED", [False, False, True]),
+      ("numpy_float", "total_reward!=0", [True, False, False]),
+      ("boolean", "masked_out!=true", [True, False, False]),
+      ("nullable_integer", "nonfinite_logp!=0", [False, False, True]),
+      ("nullable_float", "logp_min<-1", [False, False, True]),
+  )
+  def test_a_null_never_matches(self, text: str, expected: list[bool]) -> None:
+    keep = conditions.matches(self.df, _parse(text))
+
+    self.assertEqual(keep.tolist(), expected)
+    self.assertEqual(keep.index.tolist(), [5, 7, 9])
+
+  @parameterized.named_parameters(
+      ("less", "total_reward<0", [False, False, False]),
+      ("at_most", "total_reward<=0", [False, False, True]),
+      ("greater", "total_reward>0", [True, False, False]),
+      ("at_least", "total_reward>=0", [True, False, True]),
+  )
+  def test_only_an_inclusive_operator_matches_a_row_at_the_bound(
+      self, text: str, expected: list[bool]
+  ) -> None:
+    keep = conditions.matches(self.df, _parse(text))
+
+    # The first row's reward is above the bound, and the third's is at it.
+    self.assertEqual(keep.tolist(), expected)
+
+  def test_a_row_must_meet_every_condition(self) -> None:
+    keep = conditions.matches(
+        self.df, _parse("status=SUCCEEDED", "total_reward>0")
+    )
+
+    self.assertEqual(keep.tolist(), [True, False, False])
+
+  def test_no_conditions_keep_every_row(self) -> None:
+    self.assertEqual(
+        conditions.matches(self.df, ()).tolist(), [True, True, True]
+    )
+
+  def test_a_column_missing_from_the_frame_matches_no_row(self) -> None:
+    keep = conditions.matches(self.df, _parse("prompt_id=p_1"))
+
+    self.assertEqual(keep.tolist(), [False, False, False])
+
+
+class MetadataMatchesTest(absltest.TestCase):
+
+  def setUp(self) -> None:
+    super().setUp()
+    rollout = trajectory_testing.PAIRED_TUNIX_TRAJECTORY.get_metadata()
+    self.metadata: dict[str, trajectory_lib.TrajectoryMetadata] = {
+        "t1": rollout.model_copy(update={"trajectory_id": "t1"}),
+        "t2": rollout.model_copy(
+            update={
+                "trajectory_id": "t2",
+                "prompt_id": "p_2",
+                "status": "FAILED",
+            }
+        ),
+        "t3": rollout.model_copy(
+            update={"trajectory_id": "t3", "total_reward": None}
+        ),
+    }
+
+  def _matching(self, *texts: str) -> list[str]:
+    return conditions.metadata_matches(
+        self.metadata, _parse(*texts), _TUNIX_DIAGNOSTICS
+    )
+
+  def test_keeps_the_ids_whose_metadata_meets_every_condition(self) -> None:
+    # `t3` reports no reward, and a null never matches.
+    self.assertEqual(self._matching("prompt_id=p_1", "total_reward>0"), ["t1"])
+
+  def test_ignores_the_conditions_on_columns_computed_from_steps(self) -> None:
+    self.assertEqual(
+        self._matching("status=SUCCEEDED", "logp_min<-1"), ["t1", "t3"]
+    )
+    self.assertEqual(self._matching("logp_min<-1"), ["t1", "t2", "t3"])
+
+  def test_a_schema_column_matches_no_trajectory_of_another_schema(
+      self,
+  ) -> None:
+    self.metadata = {"traj_1001": trajectory_testing.METADATA_1}
+
+    self.assertEmpty(self._matching("prompt_id=p_1"))
 
 
 if __name__ == "__main__":
