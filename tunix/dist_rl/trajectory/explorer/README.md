@@ -6,7 +6,7 @@
 ## Scope
 
 - **Tunix entry point**: run as a program (`trajectory-explore`), `run_explorer.py` passes `TunixDiagnostics` (`diagnostics/tunix_diagnostics.py`), the statistics specific to Tunix RL rollouts, to the subcommands.
-- **Schema-agnostic CLI and library**: the subcommands (`commands/`), `run_explorer.launch_cli()` and the rest of `diagnostics/` (`stats.py`, `schema_diagnostics.py`, `formatting.py`, `table.py`) depend on no particular trajectory schema: statistics specific to one schema come from the schema diagnostics they are given (see *Schema Diagnostics* below). The library has no CLI dependencies. They are planned to move into a standalone trajectory library, leaving `trajectory-explore` in Tunix as a thin entry point.
+- **Schema-agnostic CLI and library**: the subcommands (`commands/`), `run_explorer.launch_cli()` and the rest of `diagnostics/` (`stats.py`, `schema_diagnostics.py`, `formatting.py`, `table.py`, `conditions.py`) depend on no particular trajectory schema: statistics specific to one schema come from the schema diagnostics they are given (see *Schema Diagnostics* below). The library has no CLI dependencies. They are planned to move into a standalone trajectory library, leaving `trajectory-explore` in Tunix as a thin entry point.
 
 ## Core Design Concepts
 
