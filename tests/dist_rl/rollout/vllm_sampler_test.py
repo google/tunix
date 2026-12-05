@@ -25,15 +25,25 @@ from unittest import mock
 from absl.testing import absltest
 import numpy as np
 from tunix.common import configs
+from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.rollout import vllm_sampler
 from tunix.dist_rl.testing import vllm_testing
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 
 vllm_testing.prepare_vllm_import()
 
 from vllm.engine.async_llm_engine import AsyncLLMEngine  # pylint: disable=g-import-not-at-top
+from vllm.v1 import serial_utils as vllm_serial_utils  # pylint: disable=g-import-not-at-top
 from vllm.v1.engine import core_client  # pylint: disable=g-import-not-at-top
+
+_FAKE_CPU_DEVICE_WIRE = [
+    accelerator_info_lib.DeviceRecord(
+        platform="cpu", device_kind="cpu", device_id=0, hostname="test-host"
+    ).to_wire_dict()
+]
 
 
 def _config(**overrides: Any) -> configs.RolloutConfig:
@@ -510,6 +520,11 @@ class VllmSamplerTest(absltest.TestCase):
 
   def test_weight_sync_starts_an_idle_engine(self):
     self.sampler._is_running = False
+    self.mock_engine.collective_rpc.side_effect = lambda method, **_kwargs: (
+        [_FAKE_CPU_DEVICE_WIRE]
+        if method == accelerator_info_lib.VLLM_DEVICE_RECORDS_RPC
+        else []
+    )
     mock_llm_cls = mock.MagicMock()
     mock_llm_cls.from_engine_args.return_value = self.mock_engine
 
@@ -1056,6 +1071,19 @@ class VllmSamplerTest(absltest.TestCase):
         mock_llm_cls = mock.MagicMock()
         mock_llm_cls.from_engine_args.return_value = self.mock_engine
 
+        self.mock_engine.collective_rpc.return_value = [_FAKE_CPU_DEVICE_WIRE]
+        self.mock_engine.engine_core.call_utility_all_async.return_value = [
+            [_FAKE_CPU_DEVICE_WIRE]
+            for _ in range(
+                max(
+                    1,
+                    pc.data_parallel_size_local
+                    if pc.local_engines_only
+                    else pc.data_parallel_size,
+                )
+            )
+        ]
+
         async def _run(s=sampler):
           await s.start()
           for i in range(4):
@@ -1075,13 +1103,33 @@ class VllmSamplerTest(absltest.TestCase):
         self.assertEqual([r for _, r in recorded], expected_ranks)
         engine_core = self.mock_engine.engine_core
         if expects_all_engines:
-          engine_core.call_utility_all_async.assert_awaited_once_with(
-              "collective_rpc", "raiden_h2d", None, (), {"uuid": 1}
+          self.assertEqual(
+              engine_core.call_utility_all_async.await_args_list,
+              [
+                  mock.call(
+                      "collective_rpc",
+                      accelerator_info_lib.VLLM_DEVICE_RECORDS_RPC,
+                      None,
+                      (),
+                      {},
+                  ),
+                  mock.call(
+                      "collective_rpc", "raiden_h2d", None, (), {"uuid": 1}
+                  ),
+              ],
           )
           self.mock_engine.collective_rpc.assert_not_awaited()
         else:
-          self.mock_engine.collective_rpc.assert_awaited_once_with(
-              "raiden_h2d", args=(), kwargs={"uuid": 1}
+          self.assertEqual(
+              self.mock_engine.collective_rpc.await_args_list,
+              [
+                  mock.call(
+                      accelerator_info_lib.VLLM_DEVICE_RECORDS_RPC,
+                      args=(),
+                      kwargs={},
+                  ),
+                  mock.call("raiden_h2d", args=(), kwargs={"uuid": 1}),
+              ],
           )
           engine_core.call_utility_all_async.assert_not_awaited()
 
@@ -1399,14 +1447,15 @@ class VllmSamplerLogStatsTest(absltest.TestCase):
     interval_patcher.start()
     self.addCleanup(interval_patcher.stop)
     self.mock_engine = mock.create_autospec(AsyncLLMEngine, instance=True)
+    self.mock_engine.collective_rpc.return_value = [_FAKE_CPU_DEVICE_WIRE]
     self.mock_engine.vllm_config = SimpleNamespace(
         parallel_config=_parallel_config(1)
     )
-    mock_engine_cls = mock.MagicMock()
-    mock_engine_cls.from_engine_args.return_value = self.mock_engine
+    self.mock_engine_cls = mock.MagicMock()
+    self.mock_engine_cls.from_engine_args.return_value = self.mock_engine
     engine_cls_patcher = mock.patch(
         "vllm.engine.async_llm_engine.AsyncLLMEngine",
-        mock_engine_cls,
+        self.mock_engine_cls,
     )
     engine_cls_patcher.start()
     self.addCleanup(engine_cls_patcher.stop)
@@ -1528,6 +1577,220 @@ class VllmSamplerLogStatsTest(absltest.TestCase):
         )
     )
     self.assertEqual(engine_moe.routed_experts_shape(), (48, 6))
+
+  def test_start_collects_and_deduplicates_tpu_accelerator_info(self):
+    self.assertIsNone(self.sampler.accelerator_info())
+    # Two workers returning overlapping 2-core TPU v7x chip coordinates.
+    chip_0 = [
+        accelerator_info_lib.DeviceRecord(
+            platform="tpu",
+            device_kind="TPU7x",
+            slice_index=0,
+            coords=(0, 0, 0),
+            core_on_chip=0,
+            device_id=0,
+            hostname="tpu-host-0",
+        ).to_wire_dict(),
+        accelerator_info_lib.DeviceRecord(
+            platform="tpu",
+            device_kind="TPU7x",
+            slice_index=0,
+            coords=(0, 0, 0),
+            core_on_chip=1,
+            device_id=1,
+            hostname="tpu-host-0",
+        ).to_wire_dict(),
+    ]
+    chip_1 = [
+        accelerator_info_lib.DeviceRecord(
+            platform="tpu",
+            device_kind="TPU7x",
+            slice_index=0,
+            coords=(1, 0, 0),
+            core_on_chip=0,
+            device_id=2,
+            hostname="tpu-host-0",
+        ).to_wire_dict(),
+        accelerator_info_lib.DeviceRecord(
+            platform="tpu",
+            device_kind="TPU7x",
+            slice_index=0,
+            coords=(1, 0, 0),
+            core_on_chip=1,
+            device_id=3,
+            hostname="tpu-host-0",
+        ).to_wire_dict(),
+    ]
+    # Round-trip through vLLM's actual MsgpackEncoder/MsgpackDecoder.
+    encoder = vllm_serial_utils.MsgpackEncoder()
+    decoder = vllm_serial_utils.MsgpackDecoder()
+    decoded_payload = decoder.decode(
+        encoder.encode([chip_0 + chip_1, chip_0 + chip_1])
+    )
+    self.mock_engine.collective_rpc.return_value = decoded_payload
+
+    async def _run():
+      await self.sampler.start()
+      info = self.sampler.accelerator_info()
+      await self.sampler.stop()
+      return info
+
+    info = asyncio.run(_run())
+    self.assertEqual(
+        info,
+        datatypes.AcceleratorInfo(
+            accelerator_kind="tpu",
+            family="v7x",
+            num_chips=2,
+            num_devices=4,
+            devices_per_chip=2,
+            pool_id="worker:vllm-rollout-0",
+        ),
+    )
+
+  def test_start_clears_engine_when_accelerator_validation_fails(self):
+    tpu_sampler = vllm_sampler.VllmSampler(
+        server_id="vllm-tpu-fail",
+        config=_config(),
+        expected_accelerator=execution_target.Accelerator.TPU,
+    )
+    self.mock_engine.collective_rpc.return_value = [_FAKE_CPU_DEVICE_WIRE]
+    with self.assertRaisesRegex(ValueError, "silent fallback to CPU"):
+      asyncio.run(tpu_sampler.start())
+    self.mock_engine.shutdown.assert_called_once_with()
+    self.assertIsNone(tpu_sampler._engine)
+    self.assertFalse(tpu_sampler._is_running)
+
+  def test_start_clears_engine_and_preserves_error_when_shutdown_raises(self):
+    tpu_sampler = vllm_sampler.VllmSampler(
+        server_id="vllm-tpu-shutdown-fail",
+        config=_config(),
+        expected_accelerator=execution_target.Accelerator.TPU,
+    )
+    self.mock_engine.collective_rpc.return_value = [_FAKE_CPU_DEVICE_WIRE]
+    self.mock_engine.shutdown.side_effect = RuntimeError("engine already dead")
+    with self.assertRaisesRegex(ValueError, "silent fallback to CPU"):
+      asyncio.run(tpu_sampler.start())
+    self.mock_engine.shutdown.assert_called_once_with()
+    self.assertIsNone(tpu_sampler._engine)
+    self.assertFalse(tpu_sampler._is_running)
+
+  def test_stop_waits_for_in_flight_start_via_lifecycle_lock(self):
+    gate = asyncio.Event()
+    rpc_entered = asyncio.Event()
+
+    async def _slow_rpc(*args, **kwargs):
+      del args, kwargs
+      rpc_entered.set()
+      await gate.wait()
+      return [_FAKE_CPU_DEVICE_WIRE]
+
+    self.mock_engine.collective_rpc.side_effect = _slow_rpc
+
+    async def _run():
+      start_task = asyncio.create_task(self.sampler.start())
+      await rpc_entered.wait()
+      stop_task = asyncio.create_task(self.sampler.stop())
+      await asyncio.sleep(0)
+      # `stop()` must block on `_lifecycle_lock` until `start()` finishes,
+      # rather than returning early while `_is_running` is still False.
+      self.assertFalse(stop_task.done())
+      gate.set()
+      await asyncio.gather(start_task, stop_task)
+
+    asyncio.run(_run())
+    self.assertIsNone(self.sampler._log_stats_task)
+    self.assertIsNone(self.sampler._engine)
+    self.assertFalse(self.sampler._is_running)
+
+  def test_start_collects_distinct_records_across_multi_dp_engines(self):
+    self.mock_engine.vllm_config.parallel_config.data_parallel_size = 2
+    self.mock_engine.vllm_config.parallel_config.local_engines_only = False
+    self.mock_engine.vllm_config.parallel_config.data_parallel_external_lb = (
+        False
+    )
+    self.mock_engine.vllm_config.parallel_config.data_parallel_rank_local = None
+    dp0_chip = [
+        accelerator_info_lib.DeviceRecord(
+            platform="tpu",
+            device_kind="TPU7x",
+            slice_index=0,
+            coords=(0, 0, 0),
+            core_on_chip=0,
+            device_id=0,
+        ).to_wire_dict(),
+        accelerator_info_lib.DeviceRecord(
+            platform="tpu",
+            device_kind="TPU7x",
+            slice_index=0,
+            coords=(0, 0, 0),
+            core_on_chip=1,
+            device_id=1,
+        ).to_wire_dict(),
+    ]
+    dp1_chip = [
+        accelerator_info_lib.DeviceRecord(
+            platform="tpu",
+            device_kind="TPU7x",
+            slice_index=0,
+            coords=(1, 0, 0),
+            core_on_chip=0,
+            device_id=2,
+        ).to_wire_dict(),
+        accelerator_info_lib.DeviceRecord(
+            platform="tpu",
+            device_kind="TPU7x",
+            slice_index=0,
+            coords=(1, 0, 0),
+            core_on_chip=1,
+            device_id=3,
+        ).to_wire_dict(),
+    ]
+    self.mock_engine.engine_core = SimpleNamespace(
+        call_utility_all_async=mock.AsyncMock(
+            return_value=[[dp0_chip], [dp1_chip]]
+        )
+    )
+
+    async def _run():
+      await self.sampler.start()
+      info = self.sampler.accelerator_info()
+      await self.sampler.stop()
+      return info
+
+    info = asyncio.run(_run())
+    self.assertEqual(
+        info,
+        datatypes.AcceleratorInfo(
+            accelerator_kind="tpu",
+            family="v7x",
+            num_chips=2,
+            num_devices=4,
+            devices_per_chip=2,
+            pool_id="worker:vllm-rollout-0",
+        ),
+    )
+
+  def test_concurrent_start_calls_serialize_engine_creation(self):
+    gate = asyncio.Event()
+
+    async def _slow_rpc(*args, **kwargs):
+      del args, kwargs
+      await gate.wait()
+      return [_FAKE_CPU_DEVICE_WIRE]
+
+    self.mock_engine.collective_rpc.side_effect = _slow_rpc
+
+    async def _run():
+      t1 = asyncio.create_task(self.sampler.start())
+      t2 = asyncio.create_task(self.sampler.start())
+      await asyncio.sleep(0)
+      gate.set()
+      await asyncio.gather(t1, t2)
+      await self.sampler.stop()
+
+    asyncio.run(_run())
+    self.mock_engine_cls.from_engine_args.assert_called_once()
 
 
 if __name__ == "__main__":

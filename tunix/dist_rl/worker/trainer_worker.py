@@ -32,8 +32,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.worker import abstract_worker
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 from tunix.dist_rl.worker import otel_metrics
 from tunix.rl import algo_core
 from tunix.rl import algorithm_config
@@ -290,6 +292,8 @@ class TrainerWorker(abstract_worker.Worker):
       execution_context: Any = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
       idle_clock: Callable[[], float] | None = None,
+      pool_id: str | None = None,
+      expected_accelerator: execution_target.Accelerator | None = None,
   ):
     """Initializes the TrainerWorker.
 
@@ -306,6 +310,10 @@ class TrainerWorker(abstract_worker.Worker):
         testing; defaults to the global MeterProvider when None.
       idle_clock: Optional monotonic clock override for device idle tracking in
         tests.
+      pool_id: Optional deterministic physical chip-pool identifier for
+        colocated deduplication; defaults to `"worker:<worker_id>"`.
+      expected_accelerator: Optional expected accelerator kind checked against
+        runtime devices.
     """
     self._execution_context = execution_context
     self._trainer_factory = trainer_factory
@@ -318,6 +326,13 @@ class TrainerWorker(abstract_worker.Worker):
     self._logps_micro_batch_size = logps_micro_batch_size
     self._is_running = False
     self._worker_id = worker_id
+    self._accelerator_info_resolver = (
+        accelerator_info_lib.AcceleratorInfoResolver(
+            worker_id,
+            pool_id=pool_id,
+            expected_accelerator=expected_accelerator,
+        )
+    )
     self._state = WorkerState.PENDING
     self._last_error: str | None = None
     # Set when `stop()` failed to close the trainer; later stops re-raise it.
@@ -354,13 +369,21 @@ class TrainerWorker(abstract_worker.Worker):
       raise RuntimeError(f"TrainerWorker is not ready: {self.state.value}.")
     return self._trainer
 
+  def _accelerator_metadata(self) -> dict[str, Any]:
+    return self._accelerator_info_resolver.metadata_from_jax(jax.devices())
+
   @abstract_worker.offload_to_thread
   def initialize(self) -> datatypes.Response:
     """Initializes the worker and the underlying trainer."""
     if self.state == WorkerState.READY:
-      return self._response(initialized=True, ready=True)
+      metadata: dict[str, Any] = {"initialized": True, "ready": True}
+      metadata.update(self._accelerator_metadata())
+      return self._response(**metadata)
     self.state = WorkerState.INITIALIZING
     try:
+      # Validate runtime devices before building the model so a silent CPU
+      # fallback fails immediately instead of after model loading.
+      accel_metadata = self._accelerator_metadata()
       if self._trainer is None:
         with self.execution_context():
           trainer = self._trainer_factory()
@@ -378,7 +401,9 @@ class TrainerWorker(abstract_worker.Worker):
           self._trainer = trainer
       self._last_error = None
       self._otel.reset_idle()
-      return self._response(initialized=True)
+      metadata = {"initialized": True}
+      metadata.update(accel_metadata)
+      return self._response(**metadata)
     except Exception as exc:
       self._last_error = str(exc)
       self.state = WorkerState.ERROR

@@ -34,10 +34,12 @@ from typing import Any, TYPE_CHECKING
 import numpy as np
 from tunix.common import configs
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 from tunix.generate import utils as generate_utils
 
 # TODO(yatlas): Clean up lazy vLLM imports so TYPE_CHECKING is not needed.
@@ -138,6 +140,9 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       config: configs.RolloutConfig,
       worker_index: int = 0,
       parallelism: int = 4,
+      *,
+      pool_id: str | None = None,
+      expected_accelerator: execution_target.Accelerator | None = None,
   ):
     """Initializes the sampler and builds its vLLM engine arguments.
 
@@ -156,6 +161,10 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         `rollout_vllm_*` fields are not used.
       worker_index: Host index within this replica.
       parallelism: Number of hosts in this replica.
+      pool_id: Optional deterministic physical chip-pool identifier for
+        colocated deduplication; defaults to `"worker:<server_id>"`.
+      expected_accelerator: Optional expected accelerator kind checked against
+        runtime devices.
     """
     self.config: configs.RolloutConfig = config
     self.server_id = server_id
@@ -183,6 +192,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         "enable_return_routed_experts": config.return_routed_experts,
         "trust_remote_code": True,
         "enable_lora": lora_config is not None,
+        "worker_extension_cls": accelerator_info_lib.VLLM_WORKER_EXTENSION_CLS,
     }
     if lora_config is not None:
       max_lora_rank = lora_config.get("max_lora_rank")
@@ -256,10 +266,18 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     self._transfer_statuses: dict[str, str] = {}
     self._tracker = weight_sync_coordinator.WorkerRoundTracker()
     self._sync_lock = asyncio.Lock()
+    self._lifecycle_lock = asyncio.Lock()
     self._policy_version: int = 0
     self._kv_cache_freed: bool = False
     self._log_stats_task: asyncio.Task[None] | None = None
     self._routed_experts_shape: tuple[int, int] | None = None
+    self._accelerator_info_resolver = (
+        accelerator_info_lib.AcceleratorInfoResolver(
+            self.server_id,
+            pool_id=pool_id,
+            expected_accelerator=expected_accelerator,
+        )
+    )
 
   def initialize(self) -> None:
     """Builds the vLLM `AsyncEngineArgs` from the rollout configuration."""
@@ -276,41 +294,63 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   async def start(self, **kwargs: Any) -> None:
     """Initializes the vLLM engine and execution environment."""
     del kwargs
-    if self._is_running:
-      logger.warning("VllmSampler is already running.")
-      return
-    self.initialize()
-    assert self.engine_args is not None
+    async with self._lifecycle_lock:
+      if self._is_running:
+        logger.warning("VllmSampler is already running.")
+        return
+      self.initialize()
+      assert self.engine_args is not None
 
-    logger.info(
-        "Initializing VllmSampler with model: %s", self.engine_args.model
-    )
-    from vllm import envs as vllm_envs  # pylint: disable=g-import-not-at-top
-    from vllm.engine.async_llm_engine import AsyncLLMEngine  # pylint: disable=g-import-not-at-top
+      logger.info(
+          "Initializing VllmSampler with model: %s", self.engine_args.model
+      )
+      from vllm import envs as vllm_envs  # pylint: disable=g-import-not-at-top
+      from vllm.engine.async_llm_engine import AsyncLLMEngine  # pylint: disable=g-import-not-at-top
 
-    log_stats_interval_s = float(vllm_envs.VLLM_LOG_STATS_INTERVAL)
-    engine = AsyncLLMEngine.from_engine_args(self.engine_args)
-    self._engine = engine
-    # Sync routable DP rank count from the live engine config: platforms such as
-    # tpu-inference rewrite data_parallel_size to 1 for single-process SPMD DP,
-    # and hybrid/external/offline modes expose fewer ranks than requested.
-    parallel_config = engine.vllm_config.parallel_config
-    if (
-        parallel_config.data_parallel_external_lb
-        or parallel_config.data_parallel_rank_local is not None
-    ):
-      routable_dp = 1
-    elif parallel_config.local_engines_only:
-      routable_dp = parallel_config.data_parallel_size_local
-    else:
-      routable_dp = parallel_config.data_parallel_size
-    self._data_parallel_size = max(1, int(routable_dp))
-    self._route_to_dp_rank.clear()
-    self._is_running = True
-    self._log_stats_task = asyncio.create_task(
-        _flush_engine_stats_periodically(engine, log_stats_interval_s)
-    )
-    logger.info("VllmSampler started successfully.")
+      log_stats_interval_s = float(vllm_envs.VLLM_LOG_STATS_INTERVAL)
+      engine = AsyncLLMEngine.from_engine_args(self.engine_args)
+      self._engine = engine
+      # Sync routable DP rank count from the live engine config: platforms such
+      # as tpu-inference rewrite data_parallel_size to 1 for single-process SPMD
+      # DP, and hybrid/external/offline modes expose fewer ranks than requested.
+      parallel_config = engine.vllm_config.parallel_config
+      if (
+          parallel_config.data_parallel_external_lb
+          or parallel_config.data_parallel_rank_local is not None
+      ):
+        routable_dp = 1
+      elif parallel_config.local_engines_only:
+        routable_dp = parallel_config.data_parallel_size_local
+      else:
+        routable_dp = parallel_config.data_parallel_size
+      self._data_parallel_size = max(1, int(routable_dp))
+      self._route_to_dp_rank.clear()
+      if not self._accelerator_info_resolver.resolved:
+        try:
+          per_worker = await self._call_worker_method(
+              accelerator_info_lib.VLLM_DEVICE_RECORDS_RPC
+          )
+          self._accelerator_info_resolver.resolve_from_rpc_results(per_worker)
+        except BaseException:
+          try:
+            shutdown = getattr(engine, "shutdown", None)
+            if callable(shutdown):
+              try:
+                shutdown()
+              except Exception:  # pylint: disable=broad-except
+                logger.warning(
+                    "Failed to shut down AsyncLLMEngine after accelerator"
+                    " verification failure.",
+                    exc_info=True,
+                )
+          finally:
+            self._engine = None
+          raise
+      self._is_running = True
+      self._log_stats_task = asyncio.create_task(
+          _flush_engine_stats_periodically(engine, log_stats_interval_s)
+      )
+      logger.info("VllmSampler started successfully.")
 
   async def _ensure_started(self) -> None:
     """Brings the engine up if nothing has needed it yet.
@@ -340,19 +380,20 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   async def stop(self, **kwargs: Any) -> None:
     """Stops the sampler and releases resources."""
     del kwargs
-    if not self._is_running:
-      return
-    logger.info("Stopping VllmSampler...")
-    self._is_paused = True
-    self._paused_generation = False
-    if self._log_stats_task is not None:
-      self._log_stats_task.cancel()
-      await asyncio.wait([self._log_stats_task])
-      self._log_stats_task = None
-    self._route_to_dp_rank.clear()
-    self._engine = None
-    self._is_running = False
-    logger.info("VllmSampler stopped.")
+    async with self._lifecycle_lock:
+      if not self._is_running:
+        return
+      logger.info("Stopping VllmSampler...")
+      self._is_paused = True
+      self._paused_generation = False
+      if self._log_stats_task is not None:
+        self._log_stats_task.cancel()
+        await asyncio.wait([self._log_stats_task])
+        self._log_stats_task = None
+      self._route_to_dp_rank.clear()
+      self._engine = None
+      self._is_running = False
+      logger.info("VllmSampler stopped.")
 
   async def pause(self, **kwargs: Any) -> None:
     """Pauses request intake and drains or freezes active batch iterations during weight updates."""
@@ -706,6 +747,10 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   # ---------------------------------------------------------------------------
   # Weight Synchronization (Integrated with TPUWorker)
   # ---------------------------------------------------------------------------
+
+  def accelerator_info(self) -> datatypes.AcceleratorInfo | None:
+    """Returns verified physical chip inventory once `start()` has launched the engine."""
+    return self._accelerator_info_resolver.info
 
   async def _call_worker_method(
       self, method_name: str, *args: Any, **kwargs: Any
