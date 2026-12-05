@@ -143,22 +143,25 @@ class FaultToleranceManager:
   ) -> dict[str, float]:
     """Returns rollout fleet gauges and cumulative fault-tolerance counters.
 
-    `ft/fleet/*` counts the rollout workers in each `AdmissionStatus` now, and
+    `ft/fleet/*` counts rollout workers in each `AdmissionStatus` now,
     `ft/fleet/rollout_active_ratio` reports `active / peak_active` (or `1.0`
     before any rollout worker has reached `ACTIVE`, indicating no capacity lost
-    yet). Every other metric is a running total since the manager was created;
-    take the per-step difference to see what happened during one step.
+    yet), and `ft/fleet/degraded_sec/*` reports elapsed seconds spent below
+    each configured capacity floor (`0.0` when healthy). Every other metric is
+    a monotonic total since the manager was created, exported live via
+    OpenTelemetry (`orchestrator.otel_metrics`).
 
     `ft/rollout/task_unrecovered_total` counts tasks lost to worker/transport
     faults (retries exhausted, or no surviving worker), not application errors
     returned by a worker (covered by `rollout/status/*_frac` or run abort). A
     non-zero value means the run is aborting because `poll_rollouts()` re-raises
-    the terminal error, so in live per-step W&B logs it normally reads 0 and
-    serves mainly as a post-mortem / log signal.
+    the terminal error; teardown detaches OTel callbacks before worker stop RPCs
+    so live export of the terminal increment is best-effort and it remains
+    primarily a log/post-mortem signal.
 
     Args:
       rollout_session: Optional rollout `TaskSession` supplying cumulative task
-        retry and unrecovered task counters.
+        retry, unrecovered task, and stale response counters.
     """
     statuses = collections.Counter(
         status
@@ -171,15 +174,33 @@ class FaultToleranceManager:
       task_session_evictions = self._task_session_evictions_total
       promoted = self._promoted_total
       peak_active = max(self._peak_active_rollout_workers, active)
+      below_min_active_since = self._below_min_active_since
+      below_staging_slots_since = self._below_staging_slots_since
     active_ratio = (
         float(active) / float(peak_active) if peak_active > 0 else 1.0
     )
+    now = 0.0
+    if (
+        below_min_active_since is not None
+        or below_staging_slots_since is not None
+    ):
+      now = _monotonic()
     return {
         **{
             f"ft/fleet/rollout_{status.value}": float(statuses[status])
             for status in worker_registry.AdmissionStatus
         },
         "ft/fleet/rollout_active_ratio": active_ratio,
+        "ft/fleet/degraded_sec/active_ratio": (
+            0.0
+            if below_min_active_since is None
+            else now - below_min_active_since
+        ),
+        "ft/fleet/degraded_sec/staging_slots": (
+            0.0
+            if below_staging_slots_since is None
+            else now - below_staging_slots_since
+        ),
         "ft/evictions_total/task_session": float(task_session_evictions),
         "ft/rollout/task_retries_total": (
             float(rollout_session.task_retries_total)
@@ -188,6 +209,11 @@ class FaultToleranceManager:
         ),
         "ft/rollout/task_unrecovered_total": (
             float(rollout_session.task_unrecovered_total)
+            if rollout_session is not None
+            else 0.0
+        ),
+        "ft/rollout/stale_responses_total": (
+            float(rollout_session.stale_responses_total)
             if rollout_session is not None
             else 0.0
         ),

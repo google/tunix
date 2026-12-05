@@ -122,6 +122,7 @@ class FaultToleranceManagerTest(absltest.TestCase):
         spec=task_session.TaskSession,
         task_retries_total=5,
         task_unrecovered_total=6,
+        stale_responses_total=7,
     )
     ftm = fault_tolerance_manager.FaultToleranceManager(
         registry,
@@ -138,9 +139,12 @@ class FaultToleranceManagerTest(absltest.TestCase):
             "ft/fleet/rollout_pending_weight_sync": 2.0,
             "ft/fleet/rollout_active": 3.0,
             "ft/fleet/rollout_active_ratio": 1.0,
+            "ft/fleet/degraded_sec/active_ratio": 0.0,
+            "ft/fleet/degraded_sec/staging_slots": 0.0,
             "ft/evictions_total/task_session": 1.0,
             "ft/rollout/task_retries_total": 5.0,
             "ft/rollout/task_unrecovered_total": 6.0,
+            "ft/rollout/stale_responses_total": 7.0,
             "ft/rejoin/promoted_total": 2.0,
             "ft/rejoin/bring_up_failures_total": 4.0,
         },
@@ -156,9 +160,12 @@ class FaultToleranceManagerTest(absltest.TestCase):
             "ft/fleet/rollout_pending_weight_sync": 0.0,
             "ft/fleet/rollout_active": 0.0,
             "ft/fleet/rollout_active_ratio": 1.0,
+            "ft/fleet/degraded_sec/active_ratio": 0.0,
+            "ft/fleet/degraded_sec/staging_slots": 0.0,
             "ft/evictions_total/task_session": 0.0,
             "ft/rollout/task_retries_total": 0.0,
             "ft/rollout/task_unrecovered_total": 0.0,
+            "ft/rollout/stale_responses_total": 0.0,
             "ft/rejoin/promoted_total": 0.0,
             "ft/rejoin/bring_up_failures_total": 0.0,
         },
@@ -233,7 +240,11 @@ class FaultToleranceManagerTest(absltest.TestCase):
       registry.unregister("r-2")
       ftm.check_rollout_capacity()
       self.assertEqual(ftm.metrics()["ft/fleet/rollout_active_ratio"], 0.25)
+      self.assertEqual(ftm.metrics()["ft/fleet/degraded_sec/active_ratio"], 0.0)
       now[0] = 109.9
+      self.assertAlmostEqual(
+          ftm.metrics()["ft/fleet/degraded_sec/active_ratio"], 9.9
+      )
       ftm.check_rollout_capacity()
       now[0] = 110.0
       with self.assertRaisesRegex(
@@ -465,6 +476,9 @@ class FaultToleranceManagerTest(absltest.TestCase):
       now[0] = 5.0
       ftm.on_worker_unreachable(h1, ConnectionError("peer died"))
       now[0] = 14.9
+      snap = ftm.metrics()
+      self.assertEqual(snap["ft/fleet/degraded_sec/active_ratio"], 0.0)
+      self.assertAlmostEqual(snap["ft/fleet/degraded_sec/staging_slots"], 9.9)
       ftm.check_rollout_capacity()
       now[0] = 15.0
       with self.assertRaisesRegex(
@@ -489,6 +503,9 @@ class FaultToleranceManagerTest(absltest.TestCase):
       )
       now[0] = 20.0
       ftm.check_rollout_capacity()
+      self.assertEqual(
+          ftm.metrics()["ft/fleet/degraded_sec/staging_slots"], 0.0
+      )
       registry.unregister("r-1")
       now[0] = 30.0
       ftm.check_rollout_capacity()  # re-armed at t=30.0, not expired
@@ -512,6 +529,65 @@ class FaultToleranceManagerTest(absltest.TestCase):
         "only 4 staging slots across 1 worker",
     ):
       no_ft_ftm.check_rollout_capacity()
+
+  def test_metrics_reports_armed_degraded_sec_until_capacity_check_clears_it(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    for idx in range(4):
+      registry.register_handle(
+          f"r-{idx}",
+          [datatypes.Role.ROLLOUT],
+          mock.MagicMock(spec=remote_execution.ActorHandle),
+      )
+      worker_registry_testing.set_status(
+          registry, f"r-{idx}", worker_registry.AdmissionStatus.ACTIVE
+      )
+    now = [10.0]
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_ratio=0.75,
+            min_active_rollout_grace_s=60.0,
+        ),
+    )
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ) as mock_monotonic:
+      ftm.check_rollout_capacity()
+      # Drop 4 -> 1 (0.25 < 0.75) and arm `_below_min_active_since` at t=10.0.
+      for idx in (1, 2, 3):
+        registry.unregister(f"r-{idx}")
+      ftm.check_rollout_capacity()
+
+      # Direct promotion back to 3/4 (0.75) without `check_rollout_capacity()`
+      # leaves the enforcement timer armed, so `degraded_sec/active_ratio`
+      # reports the true armed countdown until `check_rollout_capacity()` clears
+      # it.
+      for idx in (1, 2):
+        registry.register_handle(
+            f"r-{idx}",
+            [datatypes.Role.ROLLOUT],
+            mock.MagicMock(spec=remote_execution.ActorHandle),
+        )
+        worker_registry_testing.set_status(
+            registry, f"r-{idx}", worker_registry.AdmissionStatus.ACTIVE
+        )
+      now[0] = 30.0
+      before_check = ftm.metrics()
+      self.assertEqual(before_check["ft/fleet/rollout_active_ratio"], 0.75)
+      self.assertAlmostEqual(
+          before_check["ft/fleet/degraded_sec/active_ratio"], 20.0
+      )
+
+      ftm.check_rollout_capacity()
+      mock_monotonic.reset_mock()
+      now[0] = 99.0
+      after_check = ftm.metrics()
+      self.assertEqual(after_check["ft/fleet/rollout_active_ratio"], 0.75)
+      self.assertEqual(after_check["ft/fleet/degraded_sec/active_ratio"], 0.0)
+      mock_monotonic.assert_not_called()
 
 
 if __name__ == "__main__":

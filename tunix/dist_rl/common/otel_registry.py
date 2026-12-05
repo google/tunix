@@ -30,7 +30,7 @@ from typing import Literal, get_args
 import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
-Role = Literal["rollout", "trainer"]
+Role = Literal["rollout", "trainer", "fault_tolerance"]
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
     "REDUCE_SUM",
@@ -76,6 +76,7 @@ DEFAULT_AGGREGATIONS: Mapping[Kind, tuple[tuple[Aligner, Reducer], ...]] = {
 ROLE_TITLES: Mapping[Role, str] = {
     "rollout": "Rollout Worker",
     "trainer": "Trainer Worker",
+    "fault_tolerance": "Fault Tolerance",
 }
 
 
@@ -463,5 +464,69 @@ ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC = register(
             " vLLM stats are unavailable or the worker is stopped."
         ),
         y_label="preemptions/s",
+    )
+)
+FT_FLEET_WORKERS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.ft.fleet.workers",
+        kind="gauge",
+        role="fault_tolerance",
+        unit="{worker}",
+        description=(
+            "Live rollout workers by WorkerRegistry admission status"
+            " (registered, pending_weight_sync, active)."
+        ),
+        y_label="workers",
+        group_by=("status",),
+        plot_type="STACKED_AREA",
+        aggregations=(("ALIGN_MEAN", "REDUCE_MEAN"),),
+    )
+)
+FT_FLEET_ACTIVE_RATIO_SPEC = register(
+    InstrumentSpec(
+        name="tunix.ft.fleet.active_ratio",
+        kind="gauge",
+        role="fault_tolerance",
+        unit="1",
+        description=(
+            "Active rollout workers divided by peak active rollout workers"
+            " (1.0 before any rollout worker reaches active)."
+        ),
+        y_label="fraction",
+        aggregations=(("ALIGN_MEAN", "REDUCE_MEAN"),),
+    )
+)
+FT_FLEET_DEGRADED_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.ft.fleet.degraded_sec",
+        kind="gauge",
+        role="fault_tolerance",
+        unit="s",
+        description=(
+            "Elapsed seconds rollout capacity has remained below a configured"
+            " floor (active_ratio or staging_slots) before RolloutCapacityError"
+            " triggers; 0 when healthy or fault tolerance is disabled, and"
+            " resets on the next capacity check (poll or weight sync)."
+        ),
+        y_label="seconds",
+        group_by=("reason",),
+        plot_type="LINE",
+        aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+)
+FT_EVENTS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.ft.events.total",
+        kind="counter",
+        role="fault_tolerance",
+        unit="1",
+        description=(
+            "Cumulative fault-tolerance events across task retries, session"
+            " evictions, rejoin promotions, bring-up failures, unrecovered"
+            " tasks, evicted release skips, and stale responses."
+        ),
+        y_label="events/s",
+        group_by=("event",),
+        plot_type="STACKED_BAR",
     )
 )

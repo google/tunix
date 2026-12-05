@@ -129,6 +129,45 @@ class OtelDashboardTest(absltest.TestCase):
         if group_by is not None:
           self.assertEqual(agg["groupByFields"], group_by)
 
+  def test_fault_tolerance_charts_render_expected_aggregations(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_ft"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+
+    workers_ds = by_title["tunix.ft.fleet.workers"]["xyChart"]["dataSets"][0]
+    self.assertEqual(workers_ds["plotType"], "STACKED_AREA")
+    workers_agg = workers_ds["timeSeriesQuery"]["timeSeriesFilter"][
+        "aggregation"
+    ]
+    self.assertEqual(workers_agg["perSeriesAligner"], "ALIGN_MEAN")
+    self.assertEqual(workers_agg["crossSeriesReducer"], "REDUCE_MEAN")
+    self.assertEqual(workers_agg["groupByFields"], ["metric.label.status"])
+
+    ratio_ds = by_title["tunix.ft.fleet.active_ratio"]["xyChart"]["dataSets"][0]
+    self.assertEqual(ratio_ds["plotType"], "LINE")
+    ratio_agg = ratio_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(ratio_agg["perSeriesAligner"], "ALIGN_MEAN")
+    self.assertEqual(ratio_agg["crossSeriesReducer"], "REDUCE_MEAN")
+
+    degraded_ds = by_title["tunix.ft.fleet.degraded_sec"]["xyChart"][
+        "dataSets"
+    ][0]
+    self.assertEqual(degraded_ds["plotType"], "LINE")
+    degraded_agg = degraded_ds["timeSeriesQuery"]["timeSeriesFilter"][
+        "aggregation"
+    ]
+    self.assertEqual(degraded_agg["perSeriesAligner"], "ALIGN_MAX")
+    self.assertEqual(degraded_agg["crossSeriesReducer"], "REDUCE_MAX")
+    self.assertEqual(degraded_agg["groupByFields"], ["metric.label.reason"])
+
+    events_ds = by_title["tunix.ft.events.total"]["xyChart"]["dataSets"][0]
+    self.assertEqual(events_ds["plotType"], "STACKED_BAR")
+    events_agg = events_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(events_agg["perSeriesAligner"], "ALIGN_RATE")
+    self.assertEqual(events_agg["crossSeriesReducer"], "REDUCE_SUM")
+    self.assertEqual(events_agg["groupByFields"], ["metric.label.event"])
+
   def test_otel_dashboard_has_no_direct_worker_or_jax_imports(self):
     # Hermetic AST check so OSS multi-file pytest suites (which already have
     # `jax` / `worker` loaded in `sys.modules`) still verify `otel_dashboard`

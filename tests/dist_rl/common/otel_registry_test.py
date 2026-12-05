@@ -167,6 +167,46 @@ class OtelRegistryTest(absltest.TestCase):
         preempt_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+  def test_fault_tolerance_specs_contracts(self):
+    workers = otel_registry.FT_FLEET_WORKERS_SPEC
+    self.assertEqual(workers.name, "tunix.ft.fleet.workers")
+    self.assertEqual(workers.role, "fault_tolerance")
+    self.assertEqual(workers.kind, "gauge")
+    self.assertEqual(workers.group_by, ("status",))
+    self.assertEqual(workers.plot_type, "STACKED_AREA")
+    self.assertEqual(
+        workers.effective_aggregations, (("ALIGN_MEAN", "REDUCE_MEAN"),)
+    )
+
+    ratio = otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC
+    self.assertEqual(ratio.name, "tunix.ft.fleet.active_ratio")
+    self.assertEqual(ratio.role, "fault_tolerance")
+    self.assertEqual(ratio.kind, "gauge")
+    self.assertEqual(
+        ratio.effective_aggregations, (("ALIGN_MEAN", "REDUCE_MEAN"),)
+    )
+
+    degraded = otel_registry.FT_FLEET_DEGRADED_SEC_SPEC
+    self.assertEqual(degraded.name, "tunix.ft.fleet.degraded_sec")
+    self.assertEqual(degraded.role, "fault_tolerance")
+    self.assertEqual(degraded.kind, "gauge")
+    self.assertEqual(degraded.unit, "s")
+    self.assertEqual(degraded.group_by, ("reason",))
+    self.assertEqual(degraded.plot_type, "LINE")
+    self.assertEqual(
+        degraded.effective_aggregations, (("ALIGN_MAX", "REDUCE_MAX"),)
+    )
+
+    events = otel_registry.FT_EVENTS_SPEC
+    self.assertEqual(events.name, "tunix.ft.events.total")
+    self.assertEqual(events.role, "fault_tolerance")
+    self.assertEqual(events.kind, "counter")
+    self.assertEqual(events.group_by, ("event",))
+    self.assertEqual(events.plot_type, "STACKED_BAR")
+    self.assertEqual(
+        events.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

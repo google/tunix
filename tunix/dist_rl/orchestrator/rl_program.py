@@ -1631,9 +1631,6 @@ class StandardRLProgram(RLProgram):
         trainer_data_waits
     ).items():
       log_metric(tag, val, log_step)
-    if self.engine is not None:
-      for tag, val in self.engine.fault_tolerance_metrics().items():
-        log_metric(tag, val, log_step)
     if padding_stats:
       for tag, val in batch_assembly.summarize_padding_stats(
           padding_stats
