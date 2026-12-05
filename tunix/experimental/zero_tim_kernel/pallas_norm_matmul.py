@@ -65,8 +65,16 @@ def norm_matmul(
     block_n: int = pallas_matmul.BN,
     block_k: int = pallas_matmul.BK,
     max_group_n: int = MAX_GROUP_N,
+    group_n: int | None = None,
+    k_steps: int = 1,
+    vmem_limit_bytes: int | None = None,
 ):
   """Computes `pallas_matmul.matmul(pallas_rmsnorm.rmsnorm(x, gamma), y)` as one custom call."""
+  # `block_m`, `block_n`, `group_n` and `k_steps` only choose which output tile
+  # a program writes and how many ascending `block_k` sub-blocks one grid step
+  # accumulates; `block_k` alone fixes the per-element `f32` chain, so all of
+  # them except `block_k` are bitwise neutral (see `pallas_gate_up_swiglu`).
+  # `vmem_limit_bytes` sets the Mosaic scoped-VMEM limit (`None`: default).
   if x.ndim != 2 or y.ndim != 2 or gamma.ndim != 1:
     raise ValueError(
         "pallas_norm_matmul expects x[M,K] gamma[K] y[K,N], got "
@@ -95,17 +103,28 @@ def norm_matmul(
     )
   if min(block_m, block_n, block_k) <= 0:
     raise ValueError("pallas_norm_matmul block sizes must be positive")
-  if m % block_m or n % block_n or k % block_k or k % BF:
+  if k_steps <= 0:
+    raise ValueError(f"k_steps must be positive, got {k_steps}")
+  slab_k = block_k * k_steps
+  if m % block_m or n % block_n or k % slab_k or k % BF:
     raise ValueError(
-        "pallas_norm_matmul shape must divide BM/BN/BK/BF="
-        f"{block_m}/{block_n}/{block_k}/{BF}, got {(m, k, n)}"
+        "pallas_norm_matmul shape must divide BM/BN/BK*k_steps/BF="
+        f"{block_m}/{block_n}/{slab_k}/{BF}, got {(m, k, n)}"
     )
   if (block_n, block_k) in pallas_matmul.CONTRACT_NK_TILES:
     for candidate in pallas_matmul.BLOCK_N_CANDIDATES:
-      if n % candidate == 0:
+      if n % candidate == 0 and (
+          group_n is None or (group_n > 0 and group_n % candidate == 0)
+      ):
         block_n = candidate
         break
-  group_n = column_group_width(n, block_n, max_group_n)
+  if group_n is None:
+    group_n = column_group_width(n, block_n, max_group_n)
+  elif group_n <= 0 or group_n % block_n or n % group_n:
+    raise ValueError(
+        f"group_n={group_n} must be a multiple of block_n={block_n} dividing"
+        f" N={n}"
+    )
 
   def _kernel(x_ref, gamma_ref, y_ref, out_ref, acc_ref, normed_ref):
     q = pl.program_id(2)
@@ -123,15 +142,17 @@ def norm_matmul(
     def _init():
       acc_ref[...] = jnp.zeros_like(acc_ref)
 
-    xk = normed_ref[:, pl.ds(q * block_k, block_k)]
-    for j in range(group_n // block_n):
-      lo = j * block_n
-      acc_ref[:, lo : lo + block_n] = acc_ref[:, lo : lo + block_n] + jnp.dot(
-          xk,
-          y_ref[:, lo : lo + block_n],
-          precision=jax.lax.Precision.DEFAULT,
-          preferred_element_type=jnp.float32,
-      )
+    for s in range(k_steps):
+      xk = normed_ref[:, pl.ds((q * k_steps + s) * block_k, block_k)]
+      kk = slice(s * block_k, (s + 1) * block_k)
+      for j in range(group_n // block_n):
+        lo = j * block_n
+        acc_ref[:, lo : lo + block_n] = acc_ref[:, lo : lo + block_n] + jnp.dot(
+            xk,
+            y_ref[kk, lo : lo + block_n],
+            precision=jax.lax.Precision.DEFAULT,
+            preferred_element_type=jnp.float32,
+        )
 
     @pl.when(q == pl.num_programs(2) - 1)
     def _store():
@@ -145,10 +166,10 @@ def norm_matmul(
           in_specs=[
               pl.BlockSpec((block_m, k), lambda i, _g, _q: (i, 0)),
               pl.BlockSpec((k,), lambda _i, _g, _q: (0,)),
-              pl.BlockSpec((block_k, group_n), lambda _i, g, q: (q, g)),
+              pl.BlockSpec((slab_k, group_n), lambda _i, g, q: (q, g)),
           ],
           out_specs=pl.BlockSpec((block_m, group_n), lambda i, g, _q: (i, g)),
-          grid=(m // block_m, n // group_n, k // block_k),
+          grid=(m // block_m, n // group_n, k // slab_k),
           scratch_shapes=[
               pltpu.VMEM((block_m, group_n), jnp.float32),
               pltpu.VMEM((block_m, k), jnp.bfloat16),
@@ -160,10 +181,11 @@ def norm_matmul(
           dimension_semantics=("parallel", "parallel", "arbitrary"),
           allow_input_fusion=(False, False, False),
           shape_invariant_numerics=shape_invariant_numerics,
+          vmem_limit_bytes=vmem_limit_bytes,
       ),
       interpret=interpret,
       name=(
-          f"canon_norm_matmul_bm{block_m}_bn{block_n}_gn{group_n}_bk{block_k}"
-          f"_f{k}"
+          f"canon_norm_matmul_bm{block_m}_bn{block_n}_gn{group_n}"
+          f"_bk{block_k}{f'x{k_steps}' if k_steps > 1 else ''}_f{k}"
       ),
   )(x, gamma, y)
