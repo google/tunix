@@ -31,6 +31,7 @@ from tunix.rl import common
 from tunix.rl import function_registry
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
+from tunix.rl.rollout import base_rollout
 from tunix.utils import compat
 
 TrainingInputT = rl_learner.TrainingInputT
@@ -153,6 +154,53 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
         lambda: "kl" if self.algo_config.beta != 0.0 else None,
     ])
 
+  def _record_for_routing(
+      self,
+      mode: rl_engine_lib.Mode,
+      prompts: Sequence[str],
+      rollout_output: base_rollout.RolloutOutput,
+      max_tokens: int,
+      pad_value: int,
+  ) -> None:
+    """Records a train rollout for a routing calibration, if enabled.
+
+    With `ClusterConfig.host_local_rollout.routing.record_dir` set, appends
+    this process's prompt groups and completion lengths to its observation
+    file (see `PerHostRoutingConfig` and `per_host_routing_calibration`). Only
+    reads the rollout output on the host and never raises; training is
+    unchanged. Under the per-host learner the first call broadcasts the run id
+    of process 0.
+
+    Args:
+      mode: The rollout mode; only train rollouts are recorded.
+      prompts: Per-row prompts of the rollout.
+      rollout_output: The rollout output.
+      max_tokens: The completion token cap of the rollout.
+      pad_value: The pad id of the rollout's prompt tokens.
+    """
+    host_local_rollout = self.rl_engine.cluster_config.host_local_rollout
+    if (
+        mode != rl_engine_lib.Mode.TRAIN
+        or not isinstance(
+            host_local_rollout, rl_engine_lib.HostLocalRolloutConfig
+        )
+        or host_local_rollout.routing.record_dir is None
+    ):
+      return
+    from tunix.rl import per_host_routing_calibration  # pylint: disable=g-import-not-at-top
+
+    per_host_routing_calibration.record_rollout(
+        directory=host_local_rollout.routing.record_dir,
+        run_id=host_local_rollout.routing.run_id,
+        prompts=prompts,
+        rollout_output=rollout_output,
+        num_generations=self.algo_config.num_generations,
+        max_tokens=max_tokens,
+        pad_id=pad_value,
+        step=self.rl_engine.global_steps,
+        per_host=self._per_host_learner,
+    )
+
   def _generate_and_compute_advantage(
       self,
       training_input: TrainingInputT,
@@ -193,6 +241,13 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
             self._rollout_micro_batch_size * self.algo_config.num_generations  # pyrefly: ignore[unsupported-operation]
         ),
         trace_tags=perf_tags,
+    )
+    self._record_for_routing(
+        mode,
+        training_input["prompts"],  # pyrefly: ignore[bad-argument-type]
+        rollout_output,
+        rollout_config.max_tokens_to_generate,
+        pad_value,
     )
     padded_completion_ids = np.array([
         utils.pad_to_length(
@@ -451,6 +506,34 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
 
   def _num_generations(self) -> int:
     return self.algo_config.num_generations
+
+  def _trainer_side_logps_passes(self) -> list[str]:
+    """See base class; GRPO can also recompute old logprobs on the trainer.
+
+    Mirrors `_generate_and_compute_advantage`: besides the reference pass, the
+    trainer (actor) logprob pass runs unless score centering is on, either
+    when rollout logprobs are not used or when sampler IS/RS or the sequence
+    logprob error threshold compares them with the trainer's (assuming the
+    rollout returns logprobs).
+
+    Returns:
+      A description of each pass that runs; empty if none does.
+    """
+    passes = super()._trainer_side_logps_passes()
+    cfg = self.algo_config
+    reasons = [] if cfg.use_rollout_logps else ["use_rollout_logps=False"]
+    reasons += [
+        f"{name}={value!r}"
+        for name, value in (
+            ("sampler_is", cfg.sampler_is),
+            ("sampler_rs", cfg.sampler_rs),
+            ("seq_logprob_error_threshold", cfg.seq_logprob_error_threshold),
+        )
+        if value is not None
+    ]
+    if reasons and not cfg.score_centering:
+      passes.append(f"trainer logprobs ({', '.join(reasons)})")
+    return passes
 
   def train(  # pylint: disable=useless-parent-delegation
       self,

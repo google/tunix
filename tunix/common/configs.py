@@ -16,9 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import math
-from typing import Any, Optional, TYPE_CHECKING, Tuple
+from typing import Any, Literal, Optional, TYPE_CHECKING, Tuple
 
 import numpy as np
 from tunix.common import datatypes
@@ -720,6 +721,185 @@ class RLTrainingConfig(TrainingConfig):
       )
 
 
+_HOST_LOCAL_DEVICE_ORDERS = ("preserve", "auto", "ici_ring")
+_PROMPT_SHARDINGS = ("stride", "length_balanced", "calibrated")
+
+
+@dataclasses.dataclass(frozen=True)
+class PerHostRoutingConfig:
+  """Calibrated per-host prompt routing, and recording its calibration data.
+
+  With `HostLocalRolloutConfig.prompt_sharding="calibrated"` the per-host
+  learner places every prompt group on a process by its predicted rollout cost
+  (`tunix.rl.per_host_routing`), using a frozen calibration that is built
+  offline from recorded runs (`tunix.rl.per_host_routing_calibration`). The
+  workflow: record two or more runs with `record_dir` set (with any
+  `prompt_sharding`), build the calibration with
+  `python -m tunix.rl.per_host_routing_calibration --observations <record_dir>
+  --output <calibration.json>`, then train with `prompt_sharding="calibrated"`
+  and `calibration_path=<calibration.json>`. Every process plans the same
+  partition on its own, so set this config identically on all processes.
+
+  Attributes:
+    calibration_path: The calibration JSON that `prompt_sharding="calibrated"`
+      routes with; that setting requires it. Every process reads it once, on
+      its first batch. If it cannot be read or used, every batch gets the
+      length-balanced shard, with a warning.
+    seed: Seed of the calibrated planner's deterministic tie-breaks, an int
+      >= 0.
+    record_dir: If set, the GRPO learner appends one JSON line per prompt group
+      of every train rollout of this process to
+      `<record_dir>/routing_observations.p<process_index>.jsonl`, the input of
+      the calibration builder. Recording only reads the rollout outputs; an
+      error disables it with a warning and never stops training.
+    run_id: The run id of recorded observations. None uses
+      "<hostname>-<pid>-<start time>", fixed once per process; under the
+      per-host learner every process records the run id of process 0.
+  """
+
+  calibration_path: str | None = None
+  seed: int = 0
+  record_dir: str | None = None
+  run_id: str | None = None
+
+  def __post_init__(self):
+    for name in ("calibration_path", "record_dir", "run_id"):
+      value = getattr(self, name)
+      if value is not None and (
+          not isinstance(value, str) or not value.strip()
+      ):
+        raise ValueError(
+            f"{name} must be None or a non-empty string, got {value!r}."
+        )
+    if (
+        isinstance(self.seed, bool)
+        or not isinstance(self.seed, (int, np.integer))
+        or self.seed < 0
+    ):
+      raise ValueError(f"seed must be an int >= 0, got {self.seed!r}.")
+
+
+def _per_host_routing_config(
+    routing: Mapping[Any, Any],
+) -> PerHostRoutingConfig:
+  """`PerHostRoutingConfig(**routing)`, for a mapping of its fields.
+
+  Args:
+    routing: `PerHostRoutingConfig` field names and values.
+
+  Returns:
+    The `PerHostRoutingConfig`.
+
+  Raises:
+    ValueError: `routing` has a key that is not a `PerHostRoutingConfig` field,
+      or a value that `PerHostRoutingConfig` rejects.
+  """
+  fields = sorted(f.name for f in dataclasses.fields(PerHostRoutingConfig))
+  unknown = sorted(set(routing) - set(fields), key=str)
+  if unknown:
+    raise ValueError(
+        f"Unknown routing keys {unknown}; the allowed keys are {fields}."
+    )
+  return PerHostRoutingConfig(**routing)
+
+
+@dataclasses.dataclass(frozen=True)
+class HostLocalRolloutConfig:
+  """Enables per-host rollout engines under multi-controller JAX.
+
+  With multi-controller JAX (one process per host, `jax.distributed`, no
+  Pathways), every process runs its own rollout engine on its own devices of
+  the rollout mesh, while training and the trainer-side logprob passes keep
+  running on the global meshes. Before it builds the rollout engine,
+  `RLCluster` replaces the rollout mesh by a host-local one: this process's
+  devices of `ClusterConfig.role_to_mesh[Role.ROLLOUT]`, so that a rollout
+  mesh on a subset of each host's devices keeps that subset, shaped
+  `(data_parallel_size, tensor_parallel_size * expert_parallel_size)` with the
+  axes `("data", "model")`.
+
+  Attributes:
+    tensor_parallel_size: Tensor parallelism of each host-local engine. None
+      uses all of this process's rollout devices: their number divided by
+      `data_parallel_size * expert_parallel_size`.
+    data_parallel_size: Data parallelism of each host-local engine.
+    expert_parallel_size: Expert parallelism of each host-local engine.
+    device_order: Order of the devices in the host-local mesh, see
+      `tunix.utils.mesh.create_mesh`: "preserve" keeps the order of the rollout
+      mesh, "ici_ring" orders the devices of every data-parallel replica along
+      a closed one-hop ICI ring, and "auto" picks a topology-aware order. With
+      `data_parallel_size > 1` the vLLM TPU backend builds its own mesh and
+      does not keep this order.
+    pre_reshard_barrier: Whether all processes synchronize once before the
+      first trainer -> rollout weight publish, so that a host that starts late
+      cannot abort that first collective for everyone.
+    prompt_sharding: How the per-host learner splits every global prompt batch
+      over the processes; each process rolls out its rows on its own engine,
+      and every prompt group stays on one process. "stride" (default) gives
+      process p the rows `[p::jax.process_count()]`. "length_balanced" deals
+      the rows by prompt length (longest first, reversing the direction every
+      round), so that every process gets as many rows and nearly the same
+      total prompt length, and the per-host rollouts end closer together.
+      "calibrated" places the prompt groups by their predicted rollout cost
+      (see `PerHostRoutingConfig`; requires `routing.calibration_path`) and
+      falls back to the "length_balanced" shard for a batch it cannot plan
+      with the calibration.
+    routing: Settings of the "calibrated" prompt sharding, and recording of
+      its calibration data (see `PerHostRoutingConfig`). A mapping of its
+      fields (e.g. from a config built of nested dicts) is converted to a
+      `PerHostRoutingConfig`.
+  """
+
+  tensor_parallel_size: int | None = None
+  data_parallel_size: int = 1
+  expert_parallel_size: int = 1
+  device_order: Literal["preserve", "auto", "ici_ring"] = "auto"
+  pre_reshard_barrier: bool = True
+  prompt_sharding: Literal["stride", "length_balanced", "calibrated"] = "stride"
+  routing: PerHostRoutingConfig = dataclasses.field(
+      default_factory=PerHostRoutingConfig
+  )
+
+  def __post_init__(self):
+    _is_positive_integer(self.tensor_parallel_size, "tensor_parallel_size")
+    for name in ("data_parallel_size", "expert_parallel_size"):
+      value = getattr(self, name)
+      if value is None:
+        raise ValueError(f"{name} must be a positive integer. Got: None")
+      _is_positive_integer(value, name)
+    if self.device_order not in _HOST_LOCAL_DEVICE_ORDERS:
+      raise ValueError(
+          f"device_order must be one of {_HOST_LOCAL_DEVICE_ORDERS}, got"
+          f" {self.device_order!r}."
+      )
+    if not isinstance(self.pre_reshard_barrier, bool):
+      raise ValueError(
+          "pre_reshard_barrier must be a bool, got"
+          f" {self.pre_reshard_barrier!r}."
+      )
+    if self.prompt_sharding not in _PROMPT_SHARDINGS:
+      raise ValueError(
+          f"prompt_sharding must be one of {_PROMPT_SHARDINGS}, got"
+          f" {self.prompt_sharding!r}."
+      )
+    if isinstance(self.routing, Mapping):
+      # E.g. MaxText's train_rl passes host_local_rollout as nested dicts.
+      object.__setattr__(
+          self, "routing", _per_host_routing_config(self.routing)
+      )
+    if not isinstance(self.routing, PerHostRoutingConfig):
+      raise ValueError(
+          "routing must be a PerHostRoutingConfig or a mapping of its fields,"
+          f" got {type(self.routing).__name__}."
+      )
+    if (
+        self.prompt_sharding == "calibrated"
+        and self.routing.calibration_path is None
+    ):
+      raise ValueError(
+          'prompt_sharding="calibrated" requires routing.calibration_path.'
+      )
+
+
 @dataclasses.dataclass(kw_only=True, frozen=True)
 class ClusterConfig:
   """Cluster config.
@@ -752,6 +932,10 @@ class ClusterConfig:
       random weights instead of loading from the given path.
     rollout_vllm_tpu_backend_type: The TPU Jax backend type for vllm rollout
       engine, E.g. "jax", "torchax" or "pytorch_xla".
+    host_local_rollout: If set, every process of a multi-controller JAX job
+      runs its own rollout engine on its own devices of the rollout mesh (see
+      `HostLocalRolloutConfig`). Not supported with Pathways. None (default)
+      keeps a single rollout engine over the whole rollout mesh.
   """
 
   role_to_mesh: dict[Role, Mesh]
@@ -762,3 +946,23 @@ class ClusterConfig:
 
   training_config: RLTrainingConfig
   rollout_config: dict[Mode, RolloutConfig] | RolloutConfig
+  host_local_rollout: HostLocalRolloutConfig | None = None
+
+  def __post_init__(self):
+    if self.host_local_rollout is None:
+      return
+    if not isinstance(self.host_local_rollout, HostLocalRolloutConfig):
+      raise ValueError(
+          "host_local_rollout must be a HostLocalRolloutConfig or None, got"
+          f" {type(self.host_local_rollout).__name__}."
+      )
+    # Imported here: `env_utils` imports flax, and this module stays importable
+    # without the ML frameworks.
+    from tunix.utils import env_utils  # pylint: disable=g-import-not-at-top
+
+    if env_utils.is_pathways_initialized():
+      raise ValueError(
+          "host_local_rollout needs multi-controller JAX without Pathways:"
+          " under Pathways a single controller drives every device, so there"
+          " are no per-host processes to run host-local rollout engines."
+      )
