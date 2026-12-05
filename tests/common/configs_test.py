@@ -1,4 +1,6 @@
 import copy
+import dataclasses
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -413,6 +415,64 @@ class ReplicaSeedTest(parameterized.TestCase):
     for seed, idx in ((-1, 0), (42, -1), (None, -1), (True, 0), (42, False)):
       with self.subTest(seed=seed, idx=idx), self.assertRaises(ValueError):
         configs.replica_seed(seed, idx)
+
+
+class HostLocalRolloutConfigTest(parameterized.TestCase):
+
+  def test_defaults_and_frozen(self):
+    config = configs.HostLocalRolloutConfig()
+    self.assertIsNone(config.tensor_parallel_size)
+    self.assertEqual(config.data_parallel_size, 1)
+    self.assertEqual(config.expert_parallel_size, 1)
+    self.assertEqual(config.device_order, "auto")
+    self.assertTrue(config.pre_reshard_barrier)
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      config.data_parallel_size = 2  # pytype: disable=attribute-error
+
+  @parameterized.named_parameters(
+      ("zero_tp", dict(tensor_parallel_size=0), "tensor_parallel_size"),
+      ("bool_tp", dict(tensor_parallel_size=True), "tensor_parallel_size"),
+      ("negative_dp", dict(data_parallel_size=-1), "data_parallel_size"),
+      ("none_dp", dict(data_parallel_size=None), "data_parallel_size"),
+      ("float_ep", dict(expert_parallel_size=2.0), "expert_parallel_size"),
+      ("device_order", dict(device_order="snake"), "device_order must be"),
+      (
+          "barrier",
+          dict(pre_reshard_barrier="yes"),
+          "pre_reshard_barrier must be a bool",
+      ),
+  )
+  def test_invalid_values_fail_fast(self, kwargs, error):
+    with self.assertRaisesRegex(ValueError, error):
+      configs.HostLocalRolloutConfig(**kwargs)
+
+  def test_cluster_config_takes_only_a_host_local_rollout_config(self):
+    with mock.patch(
+        "tunix.utils.env_utils.is_pathways_initialized", return_value=False
+    ):
+      config = configs.HostLocalRolloutConfig(tensor_parallel_size=4)
+      cluster_config = configs.ClusterConfig(
+          role_to_mesh={},
+          training_config=None,
+          rollout_config=None,
+          host_local_rollout=config,
+      )
+      self.assertIs(cluster_config.host_local_rollout, config)
+      with self.assertRaisesRegex(
+          ValueError, "must be a HostLocalRolloutConfig or None, got dict"
+      ):
+        configs.ClusterConfig(
+            role_to_mesh={},
+            training_config=None,
+            rollout_config=None,
+            host_local_rollout={"tensor_parallel_size": 4},
+        )
+
+  def test_cluster_config_default_is_none(self):
+    cluster_config = configs.ClusterConfig(
+        role_to_mesh={}, training_config=None, rollout_config=None
+    )
+    self.assertIsNone(cluster_config.host_local_rollout)
 
 
 if __name__ == "__main__":
