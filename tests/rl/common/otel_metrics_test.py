@@ -825,5 +825,124 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
         noop.record_phase_time(cast(Any, "bogus_phase"), 0.1)
 
 
+def _by_role_status(
+    points: dict[str, list[tuple[dict[str, object], float]]],
+) -> dict[tuple[object, object], float]:
+  return {
+      (a["role"], a["status"]): v
+      for a, v in points[otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name]
+  }
+
+
+class ClusterOtelMetricsTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_cluster_spec_and_section_title_contract(self):
+    spec = otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC
+    self.assertEqual(spec.name, "tunix.cluster.allocated_chips")
+    self.assertEqual(spec.kind, "gauge")
+    self.assertEqual(spec.role, "cluster")
+    self.assertEqual(spec.unit, "{chip}")
+    self.assertEqual(spec.y_label, "chips")
+    self.assertEqual(spec.group_by, ("role", "status"))
+    self.assertEqual(otel_registry.ROLE_TITLES["cluster"], "Cluster Capacity")
+
+  def test_emitted_cluster_metrics_have_one_to_one_registry_parity(self):
+    observer = otel_metrics.ClusterOtelMetrics(
+        lambda: [(("actor",), "active", 8)],
+        meter_provider=self.provider,
+    )
+    self.addCleanup(observer.close)
+
+    kinds, _ = otel_testing.collect_metric_kinds_and_points(self.reader)
+    expected_specs = {
+        spec.name: spec.kind
+        for spec in otel_registry.specs_by_role()["cluster"]
+    }
+    self.assertEqual(kinds, expected_specs)
+
+  def test_aggregates_roles_deduplicates_fused_workers_and_zeros_on_evict(self):
+    workers: list[otel_metrics.WorkerChipReading] = [
+        (("actor", "inference", "weight_sync"), "active", 8),
+        (("weight_sync",), "active", 4),
+        (("rollout",), "active", 4),
+        (("rollout",), "pending_weight_sync", 4),
+        (("rollout",), "registered", 4),
+        (("rollout",), "active", None),
+    ]
+    observer = otel_metrics.ClusterOtelMetrics(
+        lambda: list(workers), meter_provider=self.provider
+    )
+    self.addCleanup(observer.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        _by_role_status(points),
+        {
+            ("trainer", "active"): 8.0,
+            ("trainer", "pending_weight_sync"): 0.0,
+            ("reference", "active"): 8.0,
+            ("reference", "pending_weight_sync"): 0.0,
+            ("rollout", "active"): 4.0,
+            ("rollout", "pending_weight_sync"): 4.0,
+            ("all", "active"): 12.0,
+            ("all", "pending_weight_sync"): 4.0,
+        },
+    )
+
+    # Evict every tracked rollout worker so zero-retention for observed roles
+    # is exercised when no rollout workers remain in any tracked status.
+    workers = [(("actor", "inference", "weight_sync"), "active", 8)]
+    _, points_after_evict = otel_testing.collect_metric_kinds_and_points(
+        self.reader
+    )
+    self.assertEqual(
+        _by_role_status(points_after_evict),
+        {
+            ("trainer", "active"): 8.0,
+            ("trainer", "pending_weight_sync"): 0.0,
+            ("reference", "active"): 8.0,
+            ("reference", "pending_weight_sync"): 0.0,
+            ("rollout", "active"): 0.0,
+            ("rollout", "pending_weight_sync"): 0.0,
+            ("all", "active"): 8.0,
+            ("all", "pending_weight_sync"): 0.0,
+        },
+    )
+
+    observer.close()
+    observer.close()  # Idempotent.
+    self.assertNotIn(
+        otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name,
+        otel_testing.collect_metric_kinds_and_points(self.reader)[1],
+    )
+
+  def test_shared_provider_replaces_closed_observer_with_next_cluster(self):
+    observer_a = otel_metrics.ClusterOtelMetrics(
+        lambda: [(("rollout",), "active", 4)], meter_provider=self.provider
+    )
+    observer_a.close()
+
+    observer_b = otel_metrics.ClusterOtelMetrics(
+        lambda: [(("rollout",), "active", 8)], meter_provider=self.provider
+    )
+    self.addCleanup(observer_b.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(_by_role_status(points)[("all", "active")], 8.0)
+
+  def test_cluster_noop_when_opentelemetry_is_unavailable(self):
+    worker_chips_fn = mock.MagicMock(return_value=[(("rollout",), "active", 8)])
+    with mock.patch.object(otel_metrics, "otel_api", None):
+      emitter = otel_metrics.ClusterOtelMetrics(worker_chips_fn)
+      emitter.close()
+    worker_chips_fn.assert_not_called()
+
+
 if __name__ == "__main__":
   absltest.main()

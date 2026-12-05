@@ -1241,7 +1241,12 @@ def _mock_cluster() -> mock.MagicMock:
   # Instance attributes are not part of the class spec, so set them explicitly.
   cluster.monitor = mock.MagicMock()
   cluster.trajectory_store = mock.MagicMock()
-  cluster._ft_otel_metrics = mock.MagicMock()  # pylint: disable=protected-access
+  cluster._ft_otel_metrics = mock.create_autospec(  # pylint: disable=protected-access
+      otel_metrics.FaultToleranceOtelMetrics, instance=True
+  )
+  cluster._cluster_otel_metrics = mock.create_autospec(  # pylint: disable=protected-access
+      otel_metrics.ClusterOtelMetrics, instance=True
+  )
   return cluster
 
 
@@ -1267,6 +1272,17 @@ class ManagedClusterTeardownTest(absltest.TestCase):
 
   def test_keep_workers_clean_exit_only_closes_local_resources(self):
     cluster = _mock_cluster()
+    order: list[str] = []
+    cluster._cluster_otel_metrics.close.side_effect = (  # pylint: disable=protected-access
+        lambda: order.append("cluster_otel")
+    )
+    cluster._ft_otel_metrics.close.side_effect = (  # pylint: disable=protected-access
+        lambda: order.append("ft_otel")
+    )
+    cluster.monitor.close.side_effect = lambda: order.append("monitor")
+    cluster.trajectory_store.close.side_effect = lambda: order.append(
+        "trajectory_store"
+    )
 
     with orchestrator.managed_cluster_teardown(
         cluster, stop_workers_on_exit=False
@@ -1274,9 +1290,9 @@ class ManagedClusterTeardownTest(absltest.TestCase):
       pass
 
     cluster.shutdown.assert_not_called()
-    cluster.monitor.close.assert_called_once_with()
-    cluster.trajectory_store.close.assert_called_once_with()
-    cluster._ft_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
+    self.assertEqual(
+        order, ["cluster_otel", "ft_otel", "monitor", "trajectory_store"]
+    )
 
   def test_keep_workers_error_closes_local_resources_and_keeps_error(self):
     cluster = _mock_cluster()
@@ -1292,6 +1308,7 @@ class ManagedClusterTeardownTest(absltest.TestCase):
     cluster.monitor.close.assert_called_once_with()
     cluster.trajectory_store.close.assert_called_once_with()
     cluster._ft_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
+    cluster._cluster_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
 
   def test_keep_workers_without_trajectory_store_only_closes_monitor(self):
     cluster = _mock_cluster()
@@ -1305,6 +1322,7 @@ class ManagedClusterTeardownTest(absltest.TestCase):
     cluster.shutdown.assert_not_called()
     cluster.monitor.close.assert_called_once_with()
     cluster._ft_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
+    cluster._cluster_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
 
   def test_sigterm_raises_system_exit_aborts_and_restores_handler(self):
     cluster = _mock_cluster()
@@ -1666,6 +1684,114 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
 
     self.assertEmpty(
         otel_testing.collect_metric_kinds_and_points(self.reader)[1]
+    )
+
+  def test_orchestrator_attaches_cluster_gauge_and_detaches_on_shutdown(self):
+    with mock.patch.object(
+        otel_api, "get_meter_provider", return_value=self.provider
+    ):
+      orch = orchestrator.ClusterOrchestrator()
+    self.addCleanup(orch.shutdown)
+
+    handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    handle.submit.return_value = datatypes.Response()
+    orch.registry.register_handle(
+        "rollout-0",
+        [datatypes.Role.ROLLOUT],
+        handle,
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 4},
+    )
+    worker_registry_testing.set_status(
+        orch.registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    by_pair = {
+        (a["role"], a["status"]): v
+        for a, v in points[otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name]
+    }
+    self.assertEqual(by_pair[("rollout", "active")], 4.0)
+    self.assertEqual(by_pair[("rollout", "pending_weight_sync")], 0.0)
+    self.assertEqual(by_pair[("all", "active")], 4.0)
+
+    self.assertEqual(orch.registry.unregister_handle(handle), "rollout-0")
+    _, points_after_evict = otel_testing.collect_metric_kinds_and_points(
+        self.reader
+    )
+    by_pair_after_evict = {
+        (a["role"], a["status"]): v
+        for a, v in points_after_evict[
+            otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name
+        ]
+    }
+    self.assertEqual(by_pair_after_evict[("rollout", "active")], 0.0)
+    self.assertEqual(
+        by_pair_after_evict[("rollout", "pending_weight_sync")], 0.0
+    )
+    self.assertEqual(by_pair_after_evict[("all", "active")], 0.0)
+
+    orch.shutdown()
+    self.assertNotIn(
+        otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name,
+        otel_testing.collect_metric_kinds_and_points(self.reader)[1],
+    )
+
+  def test_orchestrator_init_closes_ft_metrics_when_cluster_gauge_fails(self):
+    mock_ft_metrics = mock.create_autospec(
+        otel_metrics.FaultToleranceOtelMetrics, instance=True
+    )
+    with (
+        mock.patch.object(
+            orchestrator.otel_metrics,
+            "FaultToleranceOtelMetrics",
+            return_value=mock_ft_metrics,
+        ),
+        mock.patch.object(
+            orchestrator.otel_metrics,
+            "ClusterOtelMetrics",
+            side_effect=RuntimeError("gauge registration failed"),
+        ),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "gauge registration failed"):
+        orchestrator.ClusterOrchestrator()
+
+    mock_ft_metrics.close.assert_called_once_with()
+
+  def test_orchestrator_shutdown_detaches_otel_gauges_before_teardown(self):
+    with mock.patch.object(
+        otel_api, "get_meter_provider", return_value=self.provider
+    ):
+      orch = orchestrator.ClusterOrchestrator()
+    order: list[str] = []
+    with (
+        mock.patch.object(
+            orch._cluster_otel_metrics,  # pylint: disable=protected-access
+            "close",
+            side_effect=lambda: order.append("cluster_otel"),
+        ),
+        mock.patch.object(
+            orch._ft_otel_metrics,  # pylint: disable=protected-access
+            "close",
+            side_effect=lambda: order.append("ft_otel"),
+        ),
+        mock.patch.object(
+            orch.monitor, "close", side_effect=lambda: order.append("monitor")
+        ),
+        mock.patch.object(
+            orch.lifecycle_driver,
+            "shutdown",
+            side_effect=lambda: order.append("lifecycle"),
+        ),
+        mock.patch.object(
+            orch.registry,
+            "close",
+            side_effect=lambda: order.append("registry"),
+        ),
+    ):
+      orch.shutdown()
+
+    self.assertEqual(
+        order, ["cluster_otel", "ft_otel", "monitor", "lifecycle", "registry"]
     )
 
 

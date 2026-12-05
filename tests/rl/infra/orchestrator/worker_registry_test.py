@@ -1032,6 +1032,141 @@ class WorkerRegistryTest(absltest.TestCase):
     h_trainer_1.sync_close.assert_not_called()
     h_trainer_dup.sync_close.assert_called_once()
 
+  def test_register_rejects_malformed_allocated_chips(self):
+    registry = worker_registry.WorkerRegistry()
+    bad_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    with self.assertRaisesRegex(TypeError, "allocated_chips must be an int"):
+      registry.register_handle(
+          "w0",
+          [datatypes.Role.ROLLOUT],
+          bad_handle,
+          resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: "not-an-int"},
+      )
+    with self.assertRaisesRegex(TypeError, "allocated_chips must be an int"):
+      registry.register_handle(
+          "w0-none",
+          [datatypes.Role.ROLLOUT],
+          bad_handle,
+          resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: None},
+      )
+    with self.assertRaisesRegex(ValueError, "allocated_chips must be >= 0"):
+      registry.register_handle(
+          "w0-neg",
+          [datatypes.Role.ROLLOUT],
+          bad_handle,
+          resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: -1},
+      )
+    bad_meta = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 20001,
+        "worker_id": "w1",
+        datatypes.ALLOCATED_CHIPS_METADATA_KEY: True,
+    })
+    with self.assertRaisesRegex(TypeError, "allocated_chips must be an int"):
+      registry.register_from_hostname("host", 0, bad_meta)
+    none_meta = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 20001,
+        "worker_id": "w2",
+        datatypes.ALLOCATED_CHIPS_METADATA_KEY: None,
+    })
+    with self.assertRaisesRegex(TypeError, "allocated_chips must be an int"):
+      registry.register_from_hostname("host", 0, none_meta)
+    ok_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("w-upd", [datatypes.Role.ROLLOUT], ok_handle)
+    with self.assertRaisesRegex(ValueError, "allocated_chips must be >= 0"):
+      registry.update_resources(
+          "w-upd",
+          {datatypes.ALLOCATED_CHIPS_METADATA_KEY: -2},
+          expected_handle=ok_handle,
+      )
+
+  def test_register_from_hostname_stores_allocated_chips_and_warns_if_missing(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    meta_with = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 20001,
+        "worker_id": "r-disc",
+        datatypes.ALLOCATED_CHIPS_METADATA_KEY: 4,
+    })
+    meta_without = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 20002,
+        "worker_id": "r-missing",
+        "instance_id": "inst-missing",
+    })
+    meta_closed = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 20003,
+        "worker_id": "r-closed",
+    })
+    with mock.patch.object(
+        remote_execution.ActorHandle,
+        "from_address",
+        autospec=True,
+        side_effect=[
+            mock.MagicMock(spec=remote_execution.ActorHandle),
+            mock.MagicMock(spec=remote_execution.ActorHandle),
+            mock.MagicMock(spec=remote_execution.ActorHandle),
+            mock.MagicMock(spec=remote_execution.ActorHandle),
+        ],
+    ):
+      with self.assertNoLogs(level="WARNING"):
+        info_with = registry.register_from_hostname("host", 0, meta_with)
+      with self.assertLogs(level="WARNING") as logs:
+        info_without = registry.register_from_hostname("host", 0, meta_without)
+      # Duplicate retries and rejected registrations must not emit the warning.
+      with self.assertNoLogs(level="WARNING"):
+        registry.register_from_hostname("host", 0, meta_without)
+      registry.close_registration()
+      with self.assertNoLogs(level="WARNING"):
+        with self.assertRaises(discovery.RegistrationUnavailableError):
+          registry.register_from_hostname("host", 0, meta_closed)
+    self.assertEqual(
+        info_with.resources[datatypes.ALLOCATED_CHIPS_METADATA_KEY], 4
+    )
+    self.assertNotIn(
+        datatypes.ALLOCATED_CHIPS_METADATA_KEY, info_without.resources
+    )
+    self.assertTrue(
+        any("registered without metadata" in line for line in logs.output),
+        logs.output,
+    )
+
+  def test_register_handle_stores_allocated_chips(self):
+    registry = worker_registry.WorkerRegistry()
+    info_with = registry.register_handle(
+        "t0",
+        [datatypes.Role.ACTOR],
+        mock.MagicMock(spec=remote_execution.ActorHandle),
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 8},
+    )
+    info_zero = registry.register_handle(
+        "r0",
+        [datatypes.Role.ROLLOUT],
+        mock.MagicMock(spec=remote_execution.ActorHandle),
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 0},
+    )
+    info_default = registry.register_handle(
+        "r1",
+        [datatypes.Role.ROLLOUT],
+        mock.MagicMock(spec=remote_execution.ActorHandle),
+    )
+    self.assertEqual(
+        info_with.resources[datatypes.ALLOCATED_CHIPS_METADATA_KEY], 8
+    )
+    self.assertEqual(
+        registry.info("t0").resources[datatypes.ALLOCATED_CHIPS_METADATA_KEY], 8
+    )
+    self.assertEqual(
+        info_zero.resources[datatypes.ALLOCATED_CHIPS_METADATA_KEY], 0
+    )
+    self.assertNotIn(
+        datatypes.ALLOCATED_CHIPS_METADATA_KEY, info_default.resources
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
