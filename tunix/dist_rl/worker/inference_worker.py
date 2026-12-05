@@ -28,7 +28,9 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.dist_rl.common import batch_utils
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.worker import abstract_worker
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 
 WorkerState = datatypes.WorkerState
 
@@ -78,6 +80,8 @@ class InferenceWorker(abstract_worker.Worker):
       model_version: int = 0,
       chunk_size: int | None = None,
       execution_context: Any = None,
+      pool_id: str | None = None,
+      expected_accelerator: execution_target.Accelerator | None = None,
   ):
     """Initializes the worker.
 
@@ -92,6 +96,10 @@ class InferenceWorker(abstract_worker.Worker):
       execution_context: Optional context manager or zero-arg callable returning
         a context manager (e.g., a JAX Mesh) to enter during worker method
         execution.
+      pool_id: Optional deterministic physical chip-pool identifier for
+        colocated deduplication; defaults to `"worker:<worker_id>"`.
+      expected_accelerator: Optional expected accelerator kind checked against
+        runtime devices.
     """
     self._execution_context = execution_context
     self._worker_id = worker_id
@@ -100,6 +108,13 @@ class InferenceWorker(abstract_worker.Worker):
     self._eos_id = eos_id
     self._model_version = model_version
     self._chunk_size = chunk_size
+    self._accelerator_info_resolver = (
+        accelerator_info_lib.AcceleratorInfoResolver(
+            worker_id,
+            pool_id=pool_id,
+            expected_accelerator=expected_accelerator,
+        )
+    )
 
   def info(self) -> datatypes.WorkerInfo:
     return datatypes.WorkerInfo(
@@ -112,9 +127,16 @@ class InferenceWorker(abstract_worker.Worker):
   def initialize(self) -> datatypes.Response:
     self.state = WorkerState.INITIALIZING
     try:
-      return datatypes.Response()
+      metadata = self._accelerator_info_resolver.metadata_from_jax(
+          jax.devices()
+      )
+      return datatypes.Response(metadata=metadata)
+    except Exception:
+      self.state = WorkerState.ERROR
+      raise
     finally:
-      self.state = WorkerState.READY
+      if self.state == WorkerState.INITIALIZING:
+        self.state = WorkerState.READY
 
   @abstract_worker.offload_to_thread
   def compile(self, dummy_data: Any) -> datatypes.Response:

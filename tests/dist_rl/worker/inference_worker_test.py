@@ -17,9 +17,11 @@
 import threading
 from absl.testing import absltest
 import cloudpickle
+import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import rpc_utils
 from tunix.dist_rl.worker import inference_worker as inference_lib
 
@@ -484,6 +486,34 @@ class InferenceWorkerTest(absltest.TestCase):
         {"stopped": True, "already_stopped": True, "abort": True},
     )
     self.assertEqual(observed, [False, True])
+
+  def test_initialize_reports_accelerator_info_and_sets_error_on_mismatch(self):
+    worker = inference_lib.InferenceWorker(
+        _StubCore(),
+        worker_id="ref-0",
+        pad_id=0,
+        eos_id=1,
+        pool_id="colocated:host0:0",
+    )
+    resp = worker.initialize()
+    expected = datatypes.AcceleratorInfo.cpu(
+        "colocated:host0:0", num_devices=len(jax.devices())
+    )
+    self.assertEqual(
+        resp.metadata[datatypes.ACCELERATOR_INFO_METADATA_KEY], expected
+    )
+    self.assertEqual(worker.state, WorkerState.READY)
+
+    mismatched = inference_lib.InferenceWorker(
+        _StubCore(),
+        worker_id="ref-tpu",
+        pad_id=0,
+        eos_id=1,
+        expected_accelerator=execution_target.Accelerator.TPU,
+    )
+    with self.assertRaisesRegex(ValueError, "silent fallback to CPU"):
+      mismatched.initialize()
+    self.assertEqual(mismatched.state, WorkerState.ERROR)
 
 
 if __name__ == "__main__":

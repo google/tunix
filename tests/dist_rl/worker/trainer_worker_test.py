@@ -42,6 +42,7 @@ from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 import optax
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import rpc_utils
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.testing import otel_testing
@@ -194,6 +195,43 @@ class TrainerWorkerTest(absltest.TestCase):
     for key in retired_caps:
       self.assertNotIn(key, reinit_resp.metadata)
       self.assertNotIn(key, worker.info().resources)
+
+  def test_initialize_reports_accelerator_info_and_fails_before_factory_on_mismatch(
+      self,
+  ):
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: self.fake_trainer,
+        worker_id="accel_trainer",
+        pool_id="colocated:host0:0,1",
+    )
+    init_resp = worker.initialize()
+    expected = datatypes.AcceleratorInfo.cpu(
+        "colocated:host0:0,1", num_devices=len(jax.devices())
+    )
+    self.assertEqual(
+        init_resp.metadata[datatypes.ACCELERATOR_INFO_METADATA_KEY], expected
+    )
+    reinit_resp = worker.initialize()
+    self.assertEqual(
+        reinit_resp.metadata[datatypes.ACCELERATOR_INFO_METADATA_KEY], expected
+    )
+
+    factory_called = False
+
+    def _never_called():
+      nonlocal factory_called
+      factory_called = True
+      return self.fake_trainer
+
+    mismatched = trainer_worker.TrainerWorker(
+        trainer_factory=_never_called,
+        worker_id="tpu_trainer",
+        expected_accelerator=execution_target.Accelerator.TPU,
+    )
+    with self.assertRaisesRegex(ValueError, "silent fallback to CPU"):
+      mismatched.initialize()
+    self.assertFalse(factory_called)
+    self.assertEqual(mismatched.state, datatypes.WorkerState.ERROR)
 
   def test_initialize_failure_sets_error_state(self):
     def _failing_factory():

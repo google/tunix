@@ -435,6 +435,56 @@ class RolloutWorkerTest(absltest.TestCase):
         },
     )
 
+  def test_initialize_and_start_include_sampler_accelerator_info(self):
+    init_resp = self.worker.initialize()
+    self.assertEqual(
+        init_resp.metadata[datatypes.ACCELERATOR_INFO_METADATA_KEY],
+        datatypes.AcceleratorInfo.cpu("worker:mock_server"),
+    )
+
+    deferred_sampler = mocks.MockBaseSamplerImpl(
+        sampler_name="deferred_vllm", default_delay=0.0
+    )
+    tpu_info = datatypes.AcceleratorInfo(
+        accelerator_kind="tpu",
+        family="v7x",
+        num_chips=4,
+        num_devices=8,
+        devices_per_chip=2,
+        pool_id="worker:rollout-deferred",
+    )
+    started = False
+
+    def _deferred_info():
+      return tpu_info if started else None
+
+    async def _deferred_start(**kwargs):
+      del kwargs
+      nonlocal started
+      started = True
+      return True
+
+    deferred_sampler.accelerator_info = _deferred_info  # type: ignore[method-assign]
+    deferred_sampler.start = _deferred_start  # type: ignore[method-assign]
+    deferred_worker = rollout_worker.RolloutWorker(
+        config=rollout_worker.RolloutConfig(),
+        worker_id="rollout-deferred",
+        sampler=deferred_sampler,
+        env_name="mock_env",
+        agent_name="mock_agent",
+        tokenizer=self.tokenizer,
+        chat_parser=self.chat_parser,
+    )
+    deferred_init = deferred_worker.initialize()
+    self.assertNotIn(
+        datatypes.ACCELERATOR_INFO_METADATA_KEY, deferred_init.metadata
+    )
+    deferred_start = asyncio.run(deferred_worker.start())
+    self.assertEqual(
+        deferred_start.metadata[datatypes.ACCELERATOR_INFO_METADATA_KEY],
+        tpu_info,
+    )
+
 
 def _worker(config: rollout_worker.RolloutConfig | None = None):
   return rollout_worker.RolloutWorker(
