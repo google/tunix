@@ -514,7 +514,9 @@ class CacheSizingTest(parameterized.TestCase):
       ):
         utils.resolve_max_device_size_gib(0.75, mesh, fixed_size_gib=1.5)
 
-  @parameterized.parameters(-1.0, float("inf"), float("nan"))
+  @parameterized.parameters(
+      -1.0, float("inf"), float("nan"), True, False, np.True_, "4"
+  )
   def test_resolve_max_device_size_gib_invalid_fixed_size_raises(self, value):
     with self.assertRaisesRegex(
         ValueError, "rollout_vanilla_v2_device_size_gib"

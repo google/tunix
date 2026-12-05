@@ -17,6 +17,7 @@
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 import math
+import numbers
 from typing import Any
 
 from absl import logging
@@ -94,7 +95,7 @@ def resolve_max_device_size_gib(
       `(0, 1]`. Also caps `fixed_size_gib`.
     mesh: The JAX mesh whose local devices are queried.
     fixed_size_gib: If positive, the KV cache GiB per device to use instead of
-      the utilization budget. Must be finite and >= 0.
+      the utilization budget. Must be a finite real number >= 0, not a bool.
 
   Returns:
     `fixed_size_gib` if positive, else the minimum available GiB per device
@@ -102,9 +103,10 @@ def resolve_max_device_size_gib(
 
   Raises:
     ValueError: If `hbm_utilization` is out of `(0, 1]`, `fixed_size_gib` is
-      negative or not finite, no local devices are available, `memory_stats()`
-      does not report `bytes_limit` / `bytes_in_use`, `bytes_in_use` already
-      exceeds the utilization cap, or `fixed_size_gib` exceeds
+      a bool, not a real number, negative or not finite, no local devices
+      are available, `memory_stats()` does not report `bytes_limit` /
+      `bytes_in_use`, `bytes_in_use` already exceeds the utilization cap, or
+      `fixed_size_gib` exceeds
       `int(bytes_limit * hbm_utilization) - bytes_in_use` on some device.
   """
   if not 0.0 < hbm_utilization <= 1.0:
@@ -112,7 +114,14 @@ def resolve_max_device_size_gib(
         "rollout_vanilla_v2_hbm_utilization must be in (0, 1], got"
         f" {hbm_utilization}."
     )
-  if not math.isfinite(fixed_size_gib) or fixed_size_gib < 0:
+  # Same check as `RolloutConfig`: bool is an int subclass, so reject it
+  # before the numeric checks; non-real values (np.bool_, str) fail too.
+  if (
+      isinstance(fixed_size_gib, bool)
+      or not isinstance(fixed_size_gib, numbers.Real)
+      or not math.isfinite(fixed_size_gib)
+      or fixed_size_gib < 0
+  ):
     raise ValueError(
         "rollout_vanilla_v2_device_size_gib must be a finite number >= 0, got"
         f" {fixed_size_gib!r}."
