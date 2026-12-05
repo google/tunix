@@ -19,6 +19,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from jax.sharding import Mesh
+from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import inference
@@ -132,6 +133,8 @@ class InferenceMainTest(absltest.TestCase):
         eos_id=9,
         chunk_size=4,
         execution_context=self.mock_mesh,
+        pool_id="worker:reference-inference-0",
+        expected_accelerator=execution_target.Accelerator.TPU,
     )
     self.mock_serve_worker.assert_awaited_once()
     serve_kwargs = self.mock_serve_worker.call_args.kwargs

@@ -27,6 +27,7 @@ import time
 from typing import Any, Dict, Protocol, TypeAlias, TypeVar, runtime_checkable
 import uuid
 import numpy as np
+from tunix.common import accelerator_specs
 from tunix.common import configs as common_configs
 from tunix.common import datatypes as common_datatypes
 from tunix.rl.agentic.agents import agent_types
@@ -232,6 +233,153 @@ class HealthReport:
   policy_version: int = 0
   last_error: str | None = None
   heartbeat_unix_s: float = dataclasses.field(default_factory=time.time)
+
+
+ACCELERATOR_INFO_METADATA_KEY = "accelerator_info"
+UNKNOWN_ACCELERATOR_FAMILY = "unknown"
+
+
+def _require_strict_int(value: Any, name: str) -> int:
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise TypeError(
+        f"AcceleratorInfo.{name} must be an int (not bool), got"
+        f" {type(value).__name__} ({value!r})."
+    )
+  return value
+
+
+def _validate_accelerator_counts(
+    *,
+    accelerator_kind: str,
+    family: str,
+    spec: accelerator_specs.AcceleratorSpec | None,
+    num_chips: int,
+    num_devices: int,
+    devices_per_chip: int,
+) -> None:
+  """Validates `num_chips`, `num_devices`, and `devices_per_chip` consistency."""
+  if devices_per_chip < 1:
+    raise ValueError(
+        "AcceleratorInfo.devices_per_chip must be >= 1, got"
+        f" {devices_per_chip}."
+    )
+  if spec is not None:
+    if spec.fixed_devices_per_chip is not None:
+      if devices_per_chip != spec.fixed_devices_per_chip:
+        raise ValueError(
+            f"AcceleratorInfo.devices_per_chip={devices_per_chip} is invalid"
+            f" for family {family!r} (expected {spec.fixed_devices_per_chip})."
+        )
+    elif devices_per_chip not in (1, spec.tensorcores_per_chip):
+      raise ValueError(
+          f"AcceleratorInfo.devices_per_chip={devices_per_chip} is invalid for"
+          f" mode-configurable family {family!r} (expected 1 or"
+          f" {spec.tensorcores_per_chip})."
+      )
+  if accelerator_kind == "cpu":
+    if num_chips != 0 or num_devices < 1:
+      raise ValueError(
+          "CPU AcceleratorInfo requires num_chips == 0 and num_devices >= 1,"
+          f" got num_chips={num_chips}, num_devices={num_devices}."
+      )
+    return
+  if num_chips <= 0:
+    raise ValueError(
+        f"{accelerator_kind.upper()} AcceleratorInfo must have num_chips > 0,"
+        f" got {num_chips}."
+    )
+  expected_devices = num_chips * devices_per_chip
+  if num_devices != expected_devices:
+    raise ValueError(
+        f"AcceleratorInfo.num_devices ({num_devices}) must equal"
+        f" num_chips ({num_chips}) * devices_per_chip ({devices_per_chip}) ="
+        f" {expected_devices}."
+    )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AcceleratorInfo:
+  """Verified hardware accelerator inventory reported by a worker process.
+
+  Attributes:
+    accelerator_kind: Coarse hardware category (`"tpu"`, `"gpu"`, or `"cpu"`).
+    family: Canonical lowercase hardware family (e.g. `"v7x"`, `"v5p"`,
+      `"h100"`, `"cpu"`), or `"unknown"` for unlisted TPU/GPU SKUs.
+    num_chips: Physical accelerator chips held by the worker process (`0` for
+      `"cpu"`, strictly `> 0` for `"tpu"` and `"gpu"`).
+    num_devices: Logical accelerator devices visible to the worker process (must
+      equal `num_chips * devices_per_chip` for `"tpu"` and `"gpu"`).
+    devices_per_chip: Runtime logical devices exposed per physical chip (`>= 1`;
+      for example `1` in v5p megacore mode, `2` in v7x or v5p two-core mode).
+    pool_id: Non-empty deterministic shared-pool identifier (`"worker:<id>"` in
+      disaggregated placement; `"colocated:<host>:<devices>"` or
+      `"colocated:pathways:<target>"` when co-located worker processes share one
+      physical pool).
+  """
+
+  accelerator_kind: accelerator_specs.AcceleratorKind
+  family: str
+  num_chips: int
+  num_devices: int
+  devices_per_chip: int
+  pool_id: str
+
+  @classmethod
+  def cpu(cls, pool_id: str, *, num_devices: int = 1) -> "AcceleratorInfo":
+    """Builds a canonical zero-chip CPU `AcceleratorInfo`."""
+    return cls(
+        accelerator_kind="cpu",
+        family="cpu",
+        num_chips=0,
+        num_devices=num_devices,
+        devices_per_chip=1,
+        pool_id=pool_id,
+    )
+
+  def __post_init__(self) -> None:
+    if not isinstance(self.family, str):
+      raise TypeError(
+          "AcceleratorInfo.family must be str, got"
+          f" {type(self.family).__name__}."
+      )
+    spec: accelerator_specs.AcceleratorSpec | None = None
+    if self.family == UNKNOWN_ACCELERATOR_FAMILY:
+      if self.accelerator_kind not in ("tpu", "gpu"):
+        raise ValueError(
+            "AcceleratorInfo with family='unknown' requires accelerator_kind"
+            f" 'tpu' or 'gpu', got {self.accelerator_kind!r}."
+        )
+    else:
+      spec = accelerator_specs.spec_for_family(self.family)
+      if self.accelerator_kind != spec.accelerator_kind:
+        raise ValueError(
+            f"AcceleratorInfo.accelerator_kind {self.accelerator_kind!r} does"
+            f" not match family {self.family!r} (expected"
+            f" {spec.accelerator_kind!r})."
+        )
+    num_chips = _require_strict_int(self.num_chips, "num_chips")
+    num_devices = _require_strict_int(self.num_devices, "num_devices")
+    devices_per_chip = _require_strict_int(
+        self.devices_per_chip, "devices_per_chip"
+    )
+    if not isinstance(self.pool_id, str):
+      raise TypeError(
+          "AcceleratorInfo.pool_id must be str, got"
+          f" {type(self.pool_id).__name__}."
+      )
+    if not self.pool_id.strip():
+      raise ValueError(
+          "AcceleratorInfo.pool_id must be a non-empty string, got"
+          f" {self.pool_id!r}."
+      )
+    _validate_accelerator_counts(
+        accelerator_kind=self.accelerator_kind,
+        family=self.family,
+        spec=spec,
+        num_chips=num_chips,
+        num_devices=num_devices,
+        devices_per_chip=devices_per_chip,
+    )
 
 
 @dataclasses.dataclass(kw_only=True)

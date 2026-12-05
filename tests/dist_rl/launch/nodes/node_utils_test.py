@@ -1126,5 +1126,43 @@ class EnsureLocalSafetensorsTest(absltest.TestCase):
         )
 
 
+class AcceleratorPoolIdTest(absltest.TestCase):
+
+  def test_disaggregated_and_colocated_pool_ids(self):
+    disagg = resolve_config.initialize([])
+    self.assertEqual(
+        node_utils.accelerator_pool_id(disagg, "trainer-0"),
+        "worker:trainer-0",
+    )
+
+    coloc = resolve_config.initialize([
+        "execution_targets.placement=colocated",
+        "cluster_config.target=external",
+        "cluster_config.artifact_root=/artifacts/run",
+    ])
+    prev_target = jax.config.read("jax_backend_target")
+    self.addCleanup(jax.config.update, "jax_backend_target", prev_target)
+
+    jax.config.update("jax_backend_target", "")
+    with (
+        mock.patch.object(
+            node_utils.accelerator_info.socket,
+            "gethostname",
+            return_value="tpu-host-5",
+        ),
+        mock.patch.dict(os.environ, {"TPU_VISIBLE_CHIPS": "2,0"}, clear=False),
+    ):
+      self.assertEqual(
+          node_utils.accelerator_pool_id(coloc, "trainer-0"),
+          "colocated:tpu-host-5:0,2",
+      )
+
+    jax.config.update("jax_backend_target", "grpc://pw-rm:29000")
+    self.assertEqual(
+        node_utils.accelerator_pool_id(coloc, "rollout-0"),
+        "colocated:pathways:grpc://pw-rm:29000",
+    )
+
+
 if __name__ == "__main__":
   absltest.main()
