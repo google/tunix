@@ -367,6 +367,18 @@ class AbstractRLEngine(Protocol):
     """Returns live fault-tolerance metrics (`ft/*`) for OpenTelemetry export."""
     ...
 
+  def chip_telemetry_snapshot(self) -> datatypes.ChipTelemetrySnapshot:
+    """Returns an atomic snapshot of live chip counts and active chip-seconds."""
+    ...
+
+  def cluster_chip_metrics(
+      self,
+      *,
+      start_snapshot: datatypes.ChipTelemetrySnapshot,
+  ) -> Mapping[str, float]:
+    """Returns live and step-averaged cluster chip metrics (`cluster/chips/*`)."""
+    ...
+
   async def save_checkpoint(
       self,
       role: datatypes.Role = datatypes.Role.ACTOR,

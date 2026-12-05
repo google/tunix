@@ -589,6 +589,51 @@ class FaultToleranceManagerTest(absltest.TestCase):
       self.assertEqual(after_check["ft/fleet/degraded_sec/active_ratio"], 0.0)
       mock_monotonic.assert_not_called()
 
+  def test_eviction_warning_logs_lost_chips_only_when_accelerator_info_present(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    h_with_acc = mock.create_autospec(remote_execution.ActorHandle, instance=True)
+    h_no_acc = mock.create_autospec(remote_execution.ActorHandle, instance=True)
+    registry.register_handle("r-acc", [datatypes.Role.ROLLOUT], h_with_acc)
+    registry.register_handle("r-none", [datatypes.Role.ROLLOUT], h_no_acc)
+    registry.set_accelerator_info(
+        "r-acc",
+        datatypes.AcceleratorInfo(
+            accelerator_kind="tpu",
+            family="v6e",
+            num_chips=4,
+            num_devices=4,
+            devices_per_chip=1,
+            pool_id="worker:r-acc",
+        ),
+        expected_handle=h_with_acc,
+    )
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry, config=datatypes.FaultToleranceConfig(enabled=True)
+    )
+
+    with self.assertLogs(level="WARNING") as with_acc_logs:
+      ftm.on_worker_unreachable(h_with_acc, ConnectionError("tpu lost"))
+    self.assertTrue(
+        any(
+            "Evicted failed worker 'r-acc' (lost 4 v6e chip(s))" in line
+            for line in with_acc_logs.output
+        ),
+        with_acc_logs.output,
+    )
+
+    with self.assertLogs(level="WARNING") as no_acc_logs:
+      ftm.on_worker_unreachable(h_no_acc, ConnectionError("no acc"))
+    self.assertTrue(
+        any(
+            "Evicted failed worker 'r-none' from WorkerRegistry" in line
+            and "chip(s)" not in line
+            for line in no_acc_logs.output
+        ),
+        no_acc_logs.output,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

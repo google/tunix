@@ -21,10 +21,12 @@ import dataclasses
 import json
 import os
 import pickle
+import types
 from typing import Any, cast
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from etils import epath
 import numpy as np
 import portpicker
@@ -592,7 +594,7 @@ def _run_custom_loss_worker_process(
   dist.destroy_process_group()
 
 
-class TorchTitanWorkerTest(absltest.TestCase):
+class TorchTitanWorkerTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -1081,9 +1083,22 @@ class TorchTitanWorkerTest(absltest.TestCase):
       shared_result = dict(managed_result)
 
     # Verify lifecycle flags without legacy capability negotiation keys
+    expected_cpu_info = datatypes.AcceleratorInfo.cpu(
+        "worker:trainer_0", num_devices=world_size
+    )
     self.assertTrue(shared_result["init_metadata"]["initialized"])
+    self.assertEqual(
+        shared_result["init_metadata"][datatypes.ACCELERATOR_INFO_METADATA_KEY],
+        expected_cpu_info,
+    )
     self.assertTrue(shared_result["reinit_metadata"]["ready"])
     self.assertTrue(shared_result["start_metadata"]["started"])
+    self.assertEqual(
+        shared_result["start_metadata"][
+            datatypes.ACCELERATOR_INFO_METADATA_KEY
+        ],
+        expected_cpu_info,
+    )
     self.assertTrue(shared_result["configure_metadata"]["configured"])
     self.assertNotEmpty(shared_result["worker_instance_id"])
     self.assertEqual(
@@ -1677,6 +1692,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
 
   def test_stop_abort_does_not_block_on_step_lock(self):
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 0
     worker = TorchTitanTrainerWorker(engine=mock_engine)
     worker.start()
@@ -1698,6 +1714,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
 
   def test_spmd_broken_poisons_subsequent_calls_after_broadcast_failure(self):
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 1
     mock_engine.update.side_effect = RuntimeError("boom after broadcast")
     mock_pg = mock.MagicMock()
@@ -1762,6 +1779,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
 
   def test_rank0_rejects_empty_prompt_before_broadcast_without_poisoning(self):
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 1
     mock_pg = mock.MagicMock()
     mock_dp_pg = mock.MagicMock()
@@ -1802,6 +1820,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
       self,
   ):
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 1
     mock_exporter = mock.MagicMock()
     worker = TorchTitanTrainerWorker(
@@ -1816,6 +1835,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
 
   def test_prepare_weight_sync_failure_transitions_to_error(self):
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 1
     mock_engine.export_hf_state_dict.side_effect = RuntimeError("export boom")
     worker = TorchTitanTrainerWorker(engine=mock_engine)
@@ -2217,6 +2237,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
   def test_checkpoint_save_and_restore_reject_multihost_local_world_size(self):
     ckpt_dir = self.create_tempdir("multihost_ckpt").full_path
     mock_engine = mock.MagicMock()
+    mock_engine.device = torch.device("cpu")
     mock_engine.policy_version = 0
     mock_engine.train_step = 1
     mock_engine.config = TorchTitanEngineConfig(
@@ -2239,6 +2260,235 @@ class TorchTitanWorkerTest(absltest.TestCase):
       mock_bcast.assert_not_called()
       mock_engine.save_dcp_checkpoint.assert_not_called()
       mock_engine.load_dcp_checkpoint.assert_not_called()
+
+  def _make_worker_for_device(
+      self, worker_id: str, device: Any
+  ) -> TorchTitanTrainerWorker:
+    mock_engine = mock.MagicMock()
+    mock_engine.device = device
+    mock_engine.policy_version = 0
+    return TorchTitanTrainerWorker(
+        engine=mock_engine, dp_pg=mock.MagicMock(), worker_id=worker_id
+    )
+
+  def _make_tpu_worker(self, worker_id: str) -> TorchTitanTrainerWorker:
+    return self._make_worker_for_device(
+        worker_id, types.SimpleNamespace(type="tpu")
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="v7x_uses_global_world_size",
+          worker_id="tt-v7",
+          device_name="TPU v7",
+          devices_per_chip=2,
+          world_size=8,
+          lifecycle_method="initialize",
+          expected_family="v7x",
+          expected_chips=4,
+          expect_warning=False,
+      ),
+      dict(
+          testcase_name="v5p_uses_runtime_dpc",
+          worker_id="tt-v5p",
+          device_name="TPU v5p",
+          devices_per_chip=1,
+          world_size=8,
+          lifecycle_method="start",
+          expected_family="v5p",
+          expected_chips=8,
+          expect_warning=False,
+      ),
+      dict(
+          testcase_name="unlisted_tpu_unknown_with_warning",
+          worker_id="tt-v8i",
+          device_name="TPU v8i",
+          devices_per_chip=2,
+          world_size=8,
+          lifecycle_method="initialize",
+          expected_family=datatypes.UNKNOWN_ACCELERATOR_FAMILY,
+          expected_chips=4,
+          expect_warning=True,
+      ),
+  )
+  def test_accelerator_info_tpu(
+      self,
+      worker_id: str,
+      device_name: str,
+      devices_per_chip: int,
+      world_size: int,
+      lifecycle_method: str,
+      expected_family: str,
+      expected_chips: int,
+      expect_warning: bool,
+  ):
+    # Global world_size (not dp_pg size=4) drives chip count on TP+FSDP.
+    worker = self._make_tpu_worker(worker_id)
+    fake_tpu = mock.MagicMock()
+    fake_tpu.get_device_properties.return_value = types.SimpleNamespace(
+        name=device_name, devices_per_chip=devices_per_chip
+    )
+    with (
+        mock.patch.object(torch, "tpu", fake_tpu, create=True),
+        mock.patch.object(dist, "is_initialized", return_value=True),
+        mock.patch.object(
+            dist,
+            "get_world_size",
+            side_effect=lambda group=None: world_size if group is None else 4,
+        ),
+    ):
+      if expect_warning:
+        with self.assertLogs(level="WARNING") as logs:
+          resp = getattr(worker, lifecycle_method)()
+        self.assertTrue(any("Unlisted tpu" in m for m in logs.output))
+      else:
+        resp = getattr(worker, lifecycle_method)()
+    self.assertEqual(
+        resp.metadata[datatypes.ACCELERATOR_INFO_METADATA_KEY],
+        datatypes.AcceleratorInfo(
+            accelerator_kind="tpu",
+            family=expected_family,
+            num_chips=expected_chips,
+            num_devices=world_size,
+            devices_per_chip=devices_per_chip,
+            pool_id=f"worker:{worker_id}",
+        ),
+    )
+
+  def test_accelerator_info_resolved_once_across_initialize_and_start(self):
+    worker = self._make_tpu_worker("tt-cached")
+    fake_tpu = mock.MagicMock()
+    fake_tpu.get_device_properties.return_value = types.SimpleNamespace(
+        name="TPU v7", devices_per_chip=2
+    )
+    with (
+        mock.patch.object(torch, "tpu", fake_tpu, create=True),
+        mock.patch.object(dist, "is_initialized", return_value=True),
+        mock.patch.object(dist, "get_world_size", return_value=8),
+    ):
+      init_resp = worker.initialize()
+      start_resp = worker.start()
+    fake_tpu.get_device_properties.assert_called_once_with()
+    self.assertEqual(
+        init_resp.metadata[datatypes.ACCELERATOR_INFO_METADATA_KEY],
+        start_resp.metadata[datatypes.ACCELERATOR_INFO_METADATA_KEY],
+    )
+
+  def test_accelerator_info_unlisted_cuda_reports_unknown_with_warning(self):
+    gpu_worker = self._make_worker_for_device("tt-gpu", torch.device("cuda:0"))
+    with (
+        mock.patch.object(dist, "is_initialized", return_value=True),
+        mock.patch.object(dist, "get_world_size", return_value=4),
+        mock.patch.object(torch.cuda, "is_available", return_value=True),
+        mock.patch.object(
+            torch.cuda, "get_device_name", return_value="NVIDIA L40S"
+        ),
+        self.assertLogs(level="WARNING") as logs,
+    ):
+      gpu_resp = gpu_worker.initialize()
+    self.assertTrue(any("Unlisted gpu" in m for m in logs.output))
+    self.assertEqual(
+        gpu_resp.metadata[datatypes.ACCELERATOR_INFO_METADATA_KEY],
+        datatypes.AcceleratorInfo(
+            accelerator_kind="gpu",
+            family=datatypes.UNKNOWN_ACCELERATOR_FAMILY,
+            num_chips=4,
+            num_devices=4,
+            devices_per_chip=1,
+            pool_id="worker:tt-gpu",
+        ),
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="missing_torch_tpu_on_initialize",
+          worker_id="tt-missing",
+          device=types.SimpleNamespace(type="tpu"),
+          tpu_props=None,
+          world_size=None,
+          cuda_available=True,
+          lifecycle_method="initialize",
+          error_regex="torch.tpu",
+      ),
+      dict(
+          testcase_name="missing_torch_tpu_on_start",
+          worker_id="tt-missing-start",
+          device=types.SimpleNamespace(type="tpu"),
+          tpu_props=None,
+          world_size=None,
+          cuda_available=True,
+          lifecycle_method="start",
+          error_regex="torch.tpu",
+      ),
+      dict(
+          testcase_name="indivisible_world_size",
+          worker_id="tt-odd",
+          device=types.SimpleNamespace(type="tpu"),
+          tpu_props=types.SimpleNamespace(name="TPU v7", devices_per_chip=2),
+          world_size=3,
+          cuda_available=True,
+          lifecycle_method="initialize",
+          error_regex="not divisible",
+      ),
+      dict(
+          testcase_name="non_positive_dpc",
+          worker_id="tt-zero-dpc",
+          device=types.SimpleNamespace(type="tpu"),
+          tpu_props=types.SimpleNamespace(name="TPU v7", devices_per_chip=0),
+          world_size=2,
+          cuda_available=True,
+          lifecycle_method="initialize",
+          error_regex="devices_per_chip must be >= 1",
+      ),
+      dict(
+          testcase_name="cuda_unavailable",
+          worker_id="tt-no-cuda",
+          device=torch.device("cuda:0"),
+          tpu_props=None,
+          world_size=None,
+          cuda_available=False,
+          lifecycle_method="initialize",
+          error_regex="torch.cuda.is_available",
+      ),
+      dict(
+          testcase_name="unsupported_device_type",
+          worker_id="tt-mps",
+          device=types.SimpleNamespace(type="mps"),
+          tpu_props=None,
+          world_size=None,
+          cuda_available=True,
+          lifecycle_method="initialize",
+          error_regex="Unsupported TorchTitan device",
+      ),
+  )
+  def test_accelerator_info_fails_fast(
+      self,
+      worker_id: str,
+      device: Any,
+      tpu_props: Any,
+      world_size: int | None,
+      cuda_available: bool,
+      lifecycle_method: str,
+      error_regex: str,
+  ):
+    worker = self._make_worker_for_device(worker_id, device)
+    fake_tpu = None
+    if tpu_props is not None:
+      fake_tpu = mock.MagicMock()
+      fake_tpu.get_device_properties.return_value = tpu_props
+    with (
+        mock.patch.object(torch, "tpu", fake_tpu, create=True),
+        mock.patch.object(
+            dist, "is_initialized", return_value=world_size is not None
+        ),
+        mock.patch.object(dist, "get_world_size", return_value=world_size or 1),
+        mock.patch.object(
+            torch.cuda, "is_available", return_value=cuda_available
+        ),
+        self.assertRaisesRegex(ValueError, error_regex),
+    ):
+      getattr(worker, lifecycle_method)()
+    self.assertEqual(worker.state, datatypes.WorkerState.ERROR)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@
 
 """Test-only single-machine real-gRPC cluster harness for Tunix Orchestrator."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import concurrent.futures
 import contextlib
 import dataclasses
@@ -34,6 +34,28 @@ from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import rollout_worker as rollout_worker_lib
 from tunix.dist_rl.worker import trainer_worker as trainer_worker_lib
 from tunix.rl import algorithm_config
+
+
+class _FakeAcceleratorTrainerWorker(trainer_worker_lib.TrainerWorker):
+  """Test-only TrainerWorker reporting synthetic AcceleratorInfo on CPU hosts."""
+
+  def __init__(
+      self,
+      *args: Any,
+      accelerator_info: datatypes.AcceleratorInfo | None = None,
+      **kwargs: Any,
+  ) -> None:
+    super().__init__(*args, **kwargs)
+    self._override_accelerator_info = accelerator_info
+
+  def _accelerator_metadata(self) -> dict[str, Any]:
+    if self._override_accelerator_info is not None:
+      return {
+          datatypes.ACCELERATOR_INFO_METADATA_KEY: (
+              self._override_accelerator_info
+          )
+      }
+    return super()._accelerator_metadata()
 
 
 class RecordingFaultHandler(weight_sync.WeightSyncHandler):
@@ -132,6 +154,7 @@ class FakeClusterHarness:
       routed_experts_num_experts: int | None = None,
       rollout_max_prompt_length: int = 32,
       response_tokens_per_turn: int | None = None,
+      accelerator_infos: Mapping[str, datatypes.AcceleratorInfo] | None = None,
   ) -> None:
     self.num_rollout_workers = num_rollout_workers
     self.weight_sync_mode = weight_sync_mode
@@ -171,6 +194,9 @@ class FakeClusterHarness:
     self.routed_experts_num_experts = routed_experts_num_experts
     self.rollout_max_prompt_length = rollout_max_prompt_length
     self.response_tokens_per_turn = response_tokens_per_turn
+    self.accelerator_infos: dict[str, datatypes.AcceleratorInfo] = dict(
+        accelerator_infos or {}
+    )
 
     self.injector = fault_injection.FaultInjector()
     self.orchestrator = orchestrator.ClusterOrchestrator(
@@ -214,9 +240,10 @@ class FakeClusterHarness:
         routed_experts_shape_spec=self.routed_experts_shape_spec,
         num_experts=self.routed_experts_num_experts or 64,
     )
-    self.trainer_worker = trainer_worker_lib.TrainerWorker(
+    self.trainer_worker = _FakeAcceleratorTrainerWorker(
         lambda: self.fake_trainer,
         worker_id=wid,
+        accelerator_info=self.accelerator_infos.get(wid),
     )
     server = fault_injection.FaultInjectingServer(
         self.trainer_worker,
@@ -268,6 +295,7 @@ class FakeClusterHarness:
         ),
         min_turns=self.min_turns,
         config=config,
+        accelerator_info=self.accelerator_infos.get(wid),
     )
     self.samplers[wid] = sampler
     worker = rollout_worker_lib.RolloutWorker(
@@ -299,6 +327,10 @@ class FakeClusterHarness:
           override=override,
       )
     return bound_port
+
+  def add_rollout_worker(self, wid: str, *, override: bool = False) -> int:
+    """Starts and registers an additional rollout worker at runtime."""
+    return self._create_and_register_rollout_worker(wid, override=override)
 
   def register_worker_from_discovery(
       self,

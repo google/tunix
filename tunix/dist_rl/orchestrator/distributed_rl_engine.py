@@ -1529,6 +1529,55 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     )
     return metrics
 
+  def chip_telemetry_snapshot(self) -> datatypes.ChipTelemetrySnapshot:
+    """Returns an atomic snapshot of live chip counts and active chip-seconds."""
+    return self._registry.chip_telemetry_snapshot()
+
+  def cluster_chip_metrics(
+      self,
+      *,
+      start_snapshot: datatypes.ChipTelemetrySnapshot,
+  ) -> dict[str, float]:
+    """Returns live and step-averaged cluster chip metrics (`cluster/chips/*`)."""
+    end_snapshot = self._registry.chip_telemetry_snapshot()
+    dt = end_snapshot.timestamp_s - start_snapshot.timestamp_s
+    if dt <= 0.0:
+      raise ValueError(
+          "cluster_chip_metrics requires end_snapshot.timestamp_s >"
+          " start_snapshot.timestamp_s (got"
+          f" start={start_snapshot.timestamp_s},"
+          f" end={end_snapshot.timestamp_s})."
+      )
+    counts = end_snapshot.counts
+    active_label = worker_registry.AdmissionStatus.ACTIVE.value
+    pending_label = worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC.value
+    metrics: dict[str, float] = {
+        "cluster/chips/active_total": float(counts[("all", active_label)]),
+        "cluster/chips/pending_weight_sync/rollout": float(
+            counts.get(("rollout", pending_label), 0)
+        ),
+        "cluster/chips/step_avg_total": (
+            (
+                end_snapshot.chip_seconds["all"]
+                - start_snapshot.chip_seconds["all"]
+            )
+            / dt
+        ),
+    }
+    observed_roles = sorted(
+        role
+        for role, status in counts
+        if role != "all" and status == active_label
+    )
+    for role in observed_roles:
+      metrics[f"cluster/chips/active/{role}"] = float(
+          counts[(role, active_label)]
+      )
+      metrics[f"cluster/chips/step_avg/{role}"] = (
+          end_snapshot.chip_seconds[role] - start_snapshot.chip_seconds[role]
+      ) / dt
+    return metrics
+
   async def save_checkpoint(
       self,
       role: datatypes.Role = datatypes.Role.ACTOR,

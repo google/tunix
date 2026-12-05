@@ -337,5 +337,213 @@ class OtelFtMetricsTest(parameterized.TestCase):
     metrics_fn.assert_not_called()
 
 
+def _tpu_info(
+    num_chips: int, pool_id: str, family: str = "v6e"
+) -> datatypes.AcceleratorInfo:
+  return datatypes.AcceleratorInfo(
+      accelerator_kind="tpu",
+      family=family,
+      num_chips=num_chips,
+      num_devices=num_chips,
+      devices_per_chip=1,
+      pool_id=pool_id,
+  )
+
+
+def _by_role_status(
+    points: dict[str, list[tuple[dict[str, object], float]]],
+) -> dict[tuple[object, object], float]:
+  return {
+      (a["role"], a["status"]): v
+      for a, v in points[otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name]
+  }
+
+
+class ClusterOtelMetricsTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_cluster_spec_and_section_title_contract(self):
+    spec = otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC
+    self.assertEqual(spec.name, "tunix.cluster.allocated_chips")
+    self.assertEqual(spec.kind, "gauge")
+    self.assertEqual(spec.role, "cluster")
+    self.assertEqual(spec.unit, "{chip}")
+    self.assertEqual(spec.y_label, "chips")
+    self.assertEqual(spec.group_by, ("role", "status"))
+    self.assertEqual(otel_registry.ROLE_TITLES["cluster"], "Cluster Capacity")
+
+  def test_emitted_cluster_metrics_have_one_to_one_registry_parity(self):
+    registry = worker_registry.WorkerRegistry()
+    observer = otel_metrics.ClusterOtelMetrics(
+        registry.chip_counts, meter_provider=self.provider
+    )
+    self.addCleanup(observer.close)
+
+    handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("trainer-0", [datatypes.Role.ACTOR], handle)
+    registry.set_accelerator_info(
+        "trainer-0", _tpu_info(8, "worker:trainer-0"), expected_handle=handle
+    )
+    worker_registry_testing.set_status(
+        registry, "trainer-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+
+    kinds, _ = _collect(self.reader)
+    expected_specs = {
+        spec.name: spec.kind
+        for spec in otel_registry.specs_by_role()["cluster"]
+    }
+    self.assertEqual(kinds, expected_specs)
+
+  def test_exports_full_role_status_matrix_pool_dedup_and_detaches_on_close(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    observer = otel_metrics.ClusterOtelMetrics(
+        registry.chip_counts, meter_provider=self.provider
+    )
+    self.addCleanup(observer.close)
+
+    # Fused trainer+reference (8 chips) + 2 disaggregated rollouts (4 chips
+    # each, one active and one pending_weight_sync).
+    h_tr = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_r0 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_r1 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "fused-0", [datatypes.Role.ACTOR, datatypes.Role.REFERENCE], h_tr
+    )
+    registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], h_r0)
+    registry.register_handle("rollout-1", [datatypes.Role.ROLLOUT], h_r1)
+    registry.set_accelerator_info(
+        "fused-0", _tpu_info(8, "worker:fused-0"), expected_handle=h_tr
+    )
+    registry.set_accelerator_info(
+        "rollout-0", _tpu_info(4, "worker:rollout-0"), expected_handle=h_r0
+    )
+    registry.set_accelerator_info(
+        "rollout-1", _tpu_info(4, "worker:rollout-1"), expected_handle=h_r1
+    )
+    worker_registry_testing.set_status(
+        registry, "fused-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry,
+        "rollout-1",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+
+    # Assert the complete (role, status) dict including explicit 0.0 entries so
+    # dropping 0-chip emission (stale flatlines) cannot slip past this test.
+    _, points = _collect(self.reader)
+    self.assertEqual(
+        _by_role_status(points),
+        {
+            ("trainer", "active"): 8.0,
+            ("trainer", "pending_weight_sync"): 0.0,
+            ("reference", "active"): 8.0,
+            ("reference", "pending_weight_sync"): 0.0,
+            ("rollout", "active"): 4.0,
+            ("rollout", "pending_weight_sync"): 4.0,
+            ("all", "active"): 12.0,
+            ("all", "pending_weight_sync"): 4.0,
+        },
+    )
+
+    observer.close()
+    observer.close()  # Idempotent.
+    self.assertNotIn(
+        otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name,
+        _collect(self.reader)[1],
+    )
+
+  def test_shared_provider_replaces_closed_observer_with_next_cluster(self):
+    registry_a = worker_registry.WorkerRegistry()
+    observer_a = otel_metrics.ClusterOtelMetrics(
+        registry_a.chip_counts, meter_provider=self.provider
+    )
+    observer_a.close()
+
+    registry_b = worker_registry.WorkerRegistry()
+    observer_b = otel_metrics.ClusterOtelMetrics(
+        registry_b.chip_counts, meter_provider=self.provider
+    )
+    self.addCleanup(observer_b.close)
+    handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry_b.register_handle("trainer-b", [datatypes.Role.ACTOR], handle)
+    registry_b.set_accelerator_info(
+        "trainer-b", _tpu_info(8, "worker:trainer-b"), expected_handle=handle
+    )
+    worker_registry_testing.set_status(
+        registry_b, "trainer-b", worker_registry.AdmissionStatus.ACTIVE
+    )
+
+    _, points = _collect(self.reader)
+    self.assertEqual(_by_role_status(points)[("all", "active")], 8.0)
+
+  def test_orchestrator_attaches_cluster_gauge_and_detaches_on_shutdown(self):
+    with mock.patch.object(
+        otel_api, "get_meter_provider", return_value=self.provider
+    ):
+      orch = orchestrator.ClusterOrchestrator()
+    self.addCleanup(orch.shutdown)
+
+    handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    handle.submit.return_value = datatypes.Response()
+    orch.registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], handle)
+    orch.registry.set_accelerator_info(
+        "rollout-0", _tpu_info(4, "worker:rollout-0"), expected_handle=handle
+    )
+    worker_registry_testing.set_status(
+        orch.registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+
+    _, points = _collect(self.reader)
+    by_pair = _by_role_status(points)
+    self.assertEqual(by_pair[("rollout", "active")], 4.0)
+    self.assertEqual(by_pair[("all", "active")], 4.0)
+
+    orch.shutdown()
+    self.assertNotIn(
+        otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name,
+        _collect(self.reader)[1],
+    )
+
+  def test_orchestrator_init_closes_ft_metrics_when_cluster_gauge_fails(self):
+    mock_ft_metrics = mock.create_autospec(
+        otel_metrics.FaultToleranceOtelMetrics, instance=True
+    )
+    with (
+        mock.patch.object(
+            orchestrator.otel_metrics,
+            "FaultToleranceOtelMetrics",
+            return_value=mock_ft_metrics,
+        ),
+        mock.patch.object(
+            orchestrator.otel_metrics,
+            "ClusterOtelMetrics",
+            side_effect=RuntimeError("gauge registration failed"),
+        ),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "gauge registration failed"):
+        orchestrator.ClusterOrchestrator()
+
+    mock_ft_metrics.close.assert_called_once_with()
+
+  def test_cluster_noop_when_opentelemetry_is_unavailable(self):
+    chip_counts_fn = mock.MagicMock(return_value={("all", "active"): 8})
+    with mock.patch.object(otel_metrics, "otel_api", None):
+      emitter = otel_metrics.ClusterOtelMetrics(chip_counts_fn)
+      emitter.close()
+    chip_counts_fn.assert_not_called()
+
+
 if __name__ == "__main__":
   absltest.main()
