@@ -327,7 +327,7 @@ agentic_grpo_config:
   sampler_is: "token"
   sampler_is_threshold: 2.0
   # Geometric rejection-sampling band tuned for BF16/FP8 cross-framework
-  # trainer/rollout parity (`seq_geo_ratio_mean` ~0.992-1.000).
+  # trainer/rollout parity (`rollout_corr/seq_geo_ratio_mean` ~0.992-1.000).
   sampler_rs: "geometric"
   sampler_rs_min: 0.97
   sampler_rs_max: 1.03

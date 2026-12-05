@@ -14,6 +14,7 @@
 
 """Common enums and datatypes for Tunix."""
 
+from collections.abc import Callable, Sequence
 import dataclasses
 import enum
 from typing import Any, Literal, Protocol, TypeAlias, runtime_checkable
@@ -45,6 +46,9 @@ class TensorLike(Protocol):
 
 ScalarLike: TypeAlias = np.bool_ | np.number | bool | int | float | complex
 ArrayLike: TypeAlias = TensorLike | ScalarLike
+# Reduces one step's sequence of per-microbatch metric values to a loggable
+# scalar or array.
+MetricReducer: TypeAlias = Callable[[Sequence[Any]], ArrayLike]
 
 
 @dataclasses.dataclass(frozen=True)

@@ -887,6 +887,68 @@ def _create_rollout_worker(
   )
 
 
+def _load_eval_checkpoint(
+    hp: resolve_config.DistHyperParameters,
+    worker: rollout_worker.RolloutWorker,
+    checkpoint_path: str,
+) -> None:
+  """Loads the training checkpoint that an evaluation run evaluates.
+
+  Initializes `worker`'s sampler and replaces its weights with the MaxText
+  trainer checkpoint at `checkpoint_path`, restored with the MaxText config the
+  sampler's model was built from (including `vllm_config.engine_kwargs`
+  overrides). Called before the worker registers,
+  so the orchestrator only ever sees workers that serve the checkpoint,
+  including workers that restart during the run.
+
+  Args:
+    hp: Validated distributed RL configuration. `DistHyperParameters` accepts
+      an evaluation checkpoint only for a MaxText `inprocess_vllm` rollout.
+    worker: The rollout worker, not yet serving.
+    checkpoint_path: The checkpoint step directory
+      (`resolve_config.eval_checkpoint_path`).
+
+  Raises:
+    TypeError: If the rollout is not a MaxText `inprocess_vllm` rollout.
+    ValueError: If the worker runs on a Ray multi-host backend
+      (`TPU_MULTIHOST_BACKEND`).
+    FileNotFoundError: If `checkpoint_path` holds no checkpoint.
+  """
+  # pylint: disable=g-import-not-at-top
+  from maxtext.integration.vllm import scanned_checkpoint_loader
+  from tunix.dist_rl.rollout import inprocess_vllm_sampler
+  # pylint: enable=g-import-not-at-top
+
+  sampler = worker.sampler
+  not_supported = TypeError(
+      "Loading an evaluation checkpoint needs a MaxText inprocess_vllm"
+      f" rollout; got a {type(sampler).__name__} for rollout model"
+      f" {_rollout_model_family_name(hp)!r}."
+  )
+  if not isinstance(sampler, inprocess_vllm_sampler.InprocessVllmSampler):
+    raise not_supported
+  additional_config = sampler.vllm_additional_config()
+  if additional_config is None or "maxtext_config" not in additional_config:
+    raise not_supported
+  # `resolve_config` rejects the Ray backend it can see in the config; this
+  # catches one set in the worker's own environment.
+  multihost_backend = os.environ.get("TPU_MULTIHOST_BACKEND", "")
+  if multihost_backend:
+    raise ValueError(
+        "Loading an evaluation checkpoint does not support"
+        f" TPU_MULTIHOST_BACKEND={multihost_backend!r}: inprocess_vllm cannot"
+        " bind live local model weights through the external executor."
+    )
+  # Fails on a bad path before the slow sampler startup.
+  scanned_checkpoint_loader.resolve_scanned_checkpoint(checkpoint_path)
+  worker.initialize()
+  logging.info("Loading evaluation checkpoint %s...", checkpoint_path)
+  scanned_checkpoint_loader.load_scanned_checkpoint(
+      checkpoint_path, sampler, additional_config["maxtext_config"]
+  )
+  logging.info("Rollout worker serves checkpoint %s.", checkpoint_path)
+
+
 def main(
     argv: list[str], context: context_lib.ProcessContext | None = None
 ) -> None:
@@ -966,6 +1028,15 @@ def main(
         worker_service.stop()
       finally:
         await worker_service.sampler.stop()
+
+    eval_checkpoint_path = resolve_config.eval_checkpoint_path(hp)
+    if eval_checkpoint_path is not None:
+      try:
+        _load_eval_checkpoint(hp, worker_service, eval_checkpoint_path)
+      except BaseException:
+        # The vLLM engine may already run; stop it before failing.
+        await _drain()
+        raise
 
     await node_utils.serve_worker(
         worker_service,

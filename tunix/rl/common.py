@@ -15,7 +15,8 @@
 
 import functools
 import inspect
-from typing import Any, Callable, Iterable, Mapping, Sequence, TypeAlias
+import types
+from typing import Any, Iterable, Mapping, Sequence, TypeAlias
 
 from absl import logging
 import flax
@@ -29,6 +30,7 @@ from tunix.rl import packing
 from tunix.sft import utils
 
 ArrayLike: TypeAlias = datatypes.ArrayLike
+MetricReducer: TypeAlias = datatypes.MetricReducer
 make_causal_attn_mask = utils.make_causal_attn_mask
 build_positions_from_mask = utils.build_positions_from_mask
 
@@ -265,7 +267,7 @@ def compute_score_centering_correction(
   mask_f = valid_pos.astype(jnp.float32)
   denom = jnp.sum(mask_f)
   stats = {
-      f"score_centering/{name}_mean": utils.WeightedMetric(
+      f"rollout_corr/score_centering/{name}_mean": utils.WeightedMetric(
           jnp.sum(val * mask_f), denom, min_denom=1.0
       )
       for name, val in (
@@ -840,11 +842,15 @@ def make_pearson_metric(
 
 
 _AgreementMetricValue = jax.Array | utils.WeightedMetric | PearsonMetric
-_AgreementMetricEntry = tuple[
-    _AgreementMetricValue,
-    Callable[..., float | np.ndarray | jax.Array],
-]
+_AgreementMetricEntry = tuple[_AgreementMetricValue, MetricReducer]
 _AgreementMetrics = dict[str, _AgreementMetricEntry]
+
+
+def _with_reducers(
+    raw_metrics: Mapping[str, _AgreementMetricValue],
+) -> _AgreementMetrics:
+  """Pairs each `rollout_corr/*` metric value with its registry reducer."""
+  return {k: (v, ROLLOUT_CORR_METRICS[k]) for k, v in raw_metrics.items()}
 
 
 def _resolve_segment_ids(
@@ -903,7 +909,7 @@ def _token_agreement_metrics(
     safe_trainer_logps: jax.Array,
     mask: jax.Array,
 ) -> tuple[jax.Array, _AgreementMetrics]:
-  """Computes token-level `sampler_trainer/*` logp/prob diff and Pearson metrics."""
+  """Computes token-level `rollout_corr/*` logp/prob diff and Pearson metrics."""
   mask_f = mask.astype(jnp.float32)
   raw_mask_sum = mask_f.sum()
   mask_sum = jnp.maximum(raw_mask_sum, 1.0)
@@ -943,25 +949,16 @@ def _token_agreement_metrics(
       mean_y=tp_mean,
       min_denom=1e-12,
   )
-  metrics: _AgreementMetrics = {
-      "sampler_trainer/logp_diff_mean": (diff_mean, utils.weighted_metric_mean),
-      "sampler_trainer/logp_diff_max": (diff_max, np.max),
-      "sampler_trainer/mult_prob_error_mean": (
-          mult_err_mean,
-          utils.weighted_metric_mean,
-      ),
-      "sampler_trainer/mult_prob_error_max": (mult_err_max, np.max),
-      "sampler_trainer/prob_diff_mean": (
-          prob_diff_mean,
-          utils.weighted_metric_mean,
-      ),
-      "sampler_trainer/prob_diff_max": (prob_diff_max, np.max),
-      "sampler_trainer/probs_pearson_corr": (
-          pearson,
-          utils.weighted_metric_mean,
-      ),
+  raw_metrics: dict[str, _AgreementMetricValue] = {
+      "rollout_corr/logp_diff_mean": diff_mean,
+      "rollout_corr/logp_diff_max": diff_max,
+      "rollout_corr/mult_prob_error_mean": mult_err_mean,
+      "rollout_corr/mult_prob_error_max": mult_err_max,
+      "rollout_corr/prob_diff_mean": prob_diff_mean,
+      "rollout_corr/prob_diff_max": prob_diff_max,
+      "rollout_corr/probs_pearson_corr": pearson,
   }
-  return token_mult_err, metrics
+  return token_mult_err, _with_reducers(raw_metrics)
 
 
 def _apply_seq_error_threshold(
@@ -992,14 +989,13 @@ def _apply_seq_error_threshold(
 
   raw_num_active = jnp.sum(active_seq.astype(jnp.float32))
   num_masked = jnp.sum((~keep_seq & active_seq).astype(jnp.float32))
-  metrics: _AgreementMetrics = {
-      "sampler_trainer/seq_error_masked_frac": (
-          utils.WeightedMetric(num_masked, raw_num_active, min_denom=1.0),
-          utils.weighted_metric_mean,
+  raw_metrics: dict[str, _AgreementMetricValue] = {
+      "rollout_corr/seq_error_masked_frac": utils.WeightedMetric(
+          num_masked, raw_num_active, min_denom=1.0
       ),
-      "sampler_trainer/seq_error_masked_count": (num_masked, np.sum),
+      "rollout_corr/seq_error_masked_count": num_masked,
   }
-  return filtered_mask, metrics
+  return filtered_mask, _with_reducers(raw_metrics)
 
 
 def _seq_is_diagnostics(
@@ -1017,31 +1013,22 @@ def _seq_is_diagnostics(
   active_seq_f = active_seq.astype(jnp.float32)
   n_active_seq = jnp.sum(active_seq_f)
 
-  metrics: _AgreementMetrics = {
-      "sampler_is/seq_kl_mean": (
-          utils.WeightedMetric(
-              jnp.sum(seq_kl * active_seq_f), n_active_seq, min_denom=1.0
-          ),
-          utils.weighted_metric_mean,
+  raw_metrics: dict[str, _AgreementMetricValue] = {
+      "rollout_corr/seq_kl_mean": utils.WeightedMetric(
+          jnp.sum(seq_kl * active_seq_f), n_active_seq, min_denom=1.0
       ),
-      "sampler_is/seq_geo_ratio_mean": (
-          utils.WeightedMetric(
-              jnp.sum(seq_geo_ratio * active_seq_f),
-              n_active_seq,
-              min_denom=1.0,
-          ),
-          utils.weighted_metric_mean,
+      "rollout_corr/seq_geo_ratio_mean": utils.WeightedMetric(
+          jnp.sum(seq_geo_ratio * active_seq_f),
+          n_active_seq,
+          min_denom=1.0,
       ),
-      "sampler_is/seq_geo_ratio_max": (
-          jnp.where(
-              jnp.any(active_seq),
-              jnp.max(jnp.where(active_seq, seq_geo_ratio, 0.0)),
-              0.0,
-          ),
-          np.max,
+      "rollout_corr/seq_geo_ratio_max": jnp.where(
+          jnp.any(active_seq),
+          jnp.max(jnp.where(active_seq, seq_geo_ratio, 0.0)),
+          0.0,
       ),
   }
-  return seq_geo_ratio, active_seq, metrics
+  return seq_geo_ratio, active_seq, _with_reducers(raw_metrics)
 
 
 def _compute_is_rs_weights(
@@ -1071,7 +1058,7 @@ def _compute_is_rs_weights(
   asst_mask_f = asst_mask.astype(jnp.float32)
   raw_is_mask_sum = asst_mask_f.sum()
   n_active_seq = jnp.sum(active_seq.astype(jnp.float32))
-  metrics: _AgreementMetrics = {}
+  raw_metrics: dict[str, _AgreementMetricValue] = {}
 
   if sampler_is == "token":
     w_is = (
@@ -1095,13 +1082,10 @@ def _compute_is_rs_weights(
     )
     rejected_seq = (~in_band_seq) & active_seq
     rs_keep_tok = _seq_to_tokens(in_band_seq, seg_ids_jnp)
-    metrics["sampler_rs/rejected_fraction"] = (
-        utils.WeightedMetric(
-            jnp.sum(rejected_seq.astype(jnp.float32)),
-            n_active_seq,
-            min_denom=1.0,
-        ),
-        utils.weighted_metric_mean,
+    raw_metrics["rollout_corr/rs_rejected_frac"] = utils.WeightedMetric(
+        jnp.sum(rejected_seq.astype(jnp.float32)),
+        n_active_seq,
+        min_denom=1.0,
     )
   elif sampler_rs == "token":
     if sampler_rs_min is None or sampler_rs_max is None:
@@ -1115,13 +1099,10 @@ def _compute_is_rs_weights(
         & valid_tok
     )
     rejected_tok = (~rs_keep_tok) & asst_mask
-    metrics["sampler_rs/rejected_fraction"] = (
-        utils.WeightedMetric(
-            jnp.sum(rejected_tok.astype(jnp.float32)),
-            raw_is_mask_sum,
-            min_denom=1.0,
-        ),
-        utils.weighted_metric_mean,
+    raw_metrics["rollout_corr/rs_rejected_frac"] = utils.WeightedMetric(
+        jnp.sum(rejected_tok.astype(jnp.float32)),
+        raw_is_mask_sum,
+        min_denom=1.0,
     )
   else:
     rs_keep_tok = valid_tok
@@ -1129,33 +1110,26 @@ def _compute_is_rs_weights(
   sampler_is_weights = jax.lax.stop_gradient(
       jnp.where(valid_tok & rs_keep_tok, w_is, 0.0).astype(jnp.float32)
   )
-  metrics["sampler_is/weight_mean"] = (
-      utils.WeightedMetric(
-          (sampler_is_weights * asst_mask_f).sum(),
-          raw_is_mask_sum,
-          min_denom=1.0,
-      ),
-      utils.weighted_metric_mean,
+  raw_metrics["rollout_corr/is_weight_mean"] = utils.WeightedMetric(
+      (sampler_is_weights * asst_mask_f).sum(),
+      raw_is_mask_sum,
+      min_denom=1.0,
   )
-  metrics["sampler_is/weight_max"] = (
-      jnp.where(asst_mask, sampler_is_weights, 0.0).max(),
-      np.max,
-  )
+  raw_metrics["rollout_corr/is_weight_max"] = jnp.where(
+      asst_mask, sampler_is_weights, 0.0
+  ).max()
   if sampler_is == "token":
     clipped_mask = (
         (token_ratio > sampler_is_threshold) & valid_tok
         if sampler_is_threshold is not None
         else jnp.zeros_like(asst_mask)
     )
-    metrics["sampler_is/frac_clipped_at_threshold"] = (
-        utils.WeightedMetric(
-            clipped_mask.astype(jnp.float32).sum(),
-            raw_is_mask_sum,
-            min_denom=1.0,
-        ),
-        utils.weighted_metric_mean,
+    raw_metrics["rollout_corr/is_clipped_frac"] = utils.WeightedMetric(
+        clipped_mask.astype(jnp.float32).sum(),
+        raw_is_mask_sum,
+        min_denom=1.0,
     )
-  return sampler_is_weights, metrics
+  return sampler_is_weights, _with_reducers(raw_metrics)
 
 
 def compute_sampler_trainer_agreement_jax(
@@ -1335,36 +1309,40 @@ def sampler_trainer_agreement(
   }
   if scalar_metrics:
     logging.info(
-        "sampler-trainer: logp_diff=(%.5f,%.5f) mult_err=(%.5f,%.5f)"
+        "rollout_corr: logp_diff=(%.5f,%.5f) mult_prob_error=(%.5f,%.5f)"
         " prob_diff=(%.5f,%.5f) pearson=%.5f",
-        scalar_metrics["sampler_trainer/logp_diff_mean"],
-        scalar_metrics["sampler_trainer/logp_diff_max"],
-        scalar_metrics["sampler_trainer/mult_prob_error_mean"],
-        scalar_metrics["sampler_trainer/mult_prob_error_max"],
-        scalar_metrics["sampler_trainer/prob_diff_mean"],
-        scalar_metrics["sampler_trainer/prob_diff_max"],
-        scalar_metrics["sampler_trainer/probs_pearson_corr"],
+        scalar_metrics["rollout_corr/logp_diff_mean"],
+        scalar_metrics["rollout_corr/logp_diff_max"],
+        scalar_metrics["rollout_corr/mult_prob_error_mean"],
+        scalar_metrics["rollout_corr/mult_prob_error_max"],
+        scalar_metrics["rollout_corr/prob_diff_mean"],
+        scalar_metrics["rollout_corr/prob_diff_max"],
+        scalar_metrics["rollout_corr/probs_pearson_corr"],
     )
     if seq_logprob_error_threshold is not None:
-      masked_count = scalar_metrics["sampler_trainer/seq_error_masked_count"]
-      masked_frac = scalar_metrics["sampler_trainer/seq_error_masked_frac"]
+      masked_count = scalar_metrics["rollout_corr/seq_error_masked_count"]
+      masked_frac = scalar_metrics["rollout_corr/seq_error_masked_frac"]
       num_active = masked_count / masked_frac if masked_frac > 0 else 0.0
       logging.info(
-          "sampler_trainer/seq_error_masking: masked=%.0f/%.0f (%.4f) at"
-          " threshold=%.2f",
+          "rollout_corr: seq_error_masked=%.0f/%.0f (%.4f) at threshold=%.2f",
           masked_count,
           num_active,
           masked_frac,
           seq_logprob_error_threshold,
       )
     if sampler_is == "token":
+      threshold_str = (
+          "%.2f" % sampler_is_threshold
+          if sampler_is_threshold is not None
+          else "none"
+      )
       logging.info(
-          "sampler_is: weight_mean=%.4f weight_max=%.4f frac_clipped=%.4f"
-          " (threshold=%.2f)",
-          scalar_metrics["sampler_is/weight_mean"],
-          scalar_metrics["sampler_is/weight_max"],
-          scalar_metrics["sampler_is/frac_clipped_at_threshold"],
-          sampler_is_threshold,
+          "rollout_corr: is_weight_mean=%.4f is_weight_max=%.4f"
+          " is_clipped_frac=%.4f (threshold=%s)",
+          scalar_metrics["rollout_corr/is_weight_mean"],
+          scalar_metrics["rollout_corr/is_weight_max"],
+          scalar_metrics["rollout_corr/is_clipped_frac"],
+          threshold_str,
       )
   return metrics, sampler_is_weights, filtered_completion_mask
 
@@ -2021,11 +1999,34 @@ def global_weighted_mean(values: Iterable[utils.WeightedMetric]) -> float:
   return utils.weighted_metric_mean(values)
 
 
-SCORE_CENTERING_METRICS: Mapping[str, Callable[[Any], Any]] = {
-    "score_centering/head_mass_q_mean": global_weighted_mean,
-    "score_centering/tail_ratio_rho_mean": global_weighted_mean,
-    "score_centering/abs_coeff_sum_mean": global_weighted_mean,
-}
+# Single source of truth for all `rollout_corr/*` metrics and their canonical
+# cross-microbatch reducers. Consumed both when building per-microbatch metric
+# tuples in this module and when registering learner metrics to log. Note: on
+# the single-controller `LossOutput` path, non-weighted scalar reducers
+# (`np.max`/`np.min`/`np.sum`) still await the `TODO(tsbao)` in
+# `tunix/rl/trainer.py` (`_post_process_train_step`).
+ROLLOUT_CORR_METRICS: Mapping[str, MetricReducer] = types.MappingProxyType({
+    "rollout_corr/logp_diff_mean": global_weighted_mean,
+    "rollout_corr/logp_diff_max": np.max,
+    "rollout_corr/prob_diff_mean": global_weighted_mean,
+    "rollout_corr/prob_diff_max": np.max,
+    "rollout_corr/mult_prob_error_mean": global_weighted_mean,
+    "rollout_corr/mult_prob_error_max": np.max,
+    "rollout_corr/probs_pearson_corr": global_weighted_mean,
+    "rollout_corr/seq_kl_mean": global_weighted_mean,
+    "rollout_corr/seq_geo_ratio_mean": global_weighted_mean,
+    "rollout_corr/seq_geo_ratio_max": np.max,
+    "rollout_corr/is_weight_mean": global_weighted_mean,
+    "rollout_corr/is_weight_min": np.min,
+    "rollout_corr/is_weight_max": np.max,
+    "rollout_corr/is_clipped_frac": global_weighted_mean,
+    "rollout_corr/rs_rejected_frac": global_weighted_mean,
+    "rollout_corr/seq_error_masked_frac": global_weighted_mean,
+    "rollout_corr/seq_error_masked_count": np.sum,
+    "rollout_corr/score_centering/head_mass_q_mean": global_weighted_mean,
+    "rollout_corr/score_centering/tail_ratio_rho_mean": global_weighted_mean,
+    "rollout_corr/score_centering/abs_coeff_sum_mean": global_weighted_mean,
+})
 
 
 def compute_entropy_from_logits(logits: jax.Array) -> jax.Array:

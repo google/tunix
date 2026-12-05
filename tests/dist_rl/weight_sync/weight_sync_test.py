@@ -48,8 +48,8 @@ from tunix.dist_rl.worker import rollout_worker
 from tunix.dist_rl.worker import trainer_worker
 from tunix.generate import base_sampler
 from tunix.generate import utils as gen_utils
-from tunix.rl import reshard
 from tunix.tests import test_common
+from tunix.utils import reshard
 
 TrainingConfig = peft_trainer_v2.TrainingConfig
 PeftTrainer = peft_trainer_v2.PeftTrainer

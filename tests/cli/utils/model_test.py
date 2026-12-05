@@ -23,8 +23,8 @@ import qwix
 from tunix.cli.utils import model
 from tunix.generate import tokenizer_adapter
 from tunix.models import automodel
-from tunix.rl import reshard
 from tunix.tests import test_common
+from tunix.utils import reshard
 
 
 class ModelTest(parameterized.TestCase):

@@ -32,20 +32,24 @@ from collections.abc import (
 )
 import contextlib
 import dataclasses
+import functools
+import itertools
 import os
 import sys
 import threading
 import time
-from typing import Any, TypeAlias
+from typing import Any, TYPE_CHECKING, TypeAlias
 
 from absl import logging
 import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import dispatch_window
+from tunix.dist_rl.common import lineage
 from tunix.dist_rl.common import logging_utils
 from tunix.dist_rl.common import tagging
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import dataset_utils
+from tunix.dist_rl.orchestrator import otel_events
 from tunix.dist_rl.orchestrator import payload_builder
 from tunix.dist_rl.orchestrator import relay_coordinator
 from tunix.dist_rl.orchestrator import rl_engine_interface
@@ -59,6 +63,9 @@ from tunix.rl import function_registry
 from tunix.rl import reward_manager as reward_manager_lib
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.utils import trajectory_logger
+
+if TYPE_CHECKING:
+  from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 MetricsLogger = metrics_logger_lib.MetricsLogger
 MetricsLoggerOptions = metrics_logger_lib.MetricsLoggerOptions
@@ -216,7 +223,7 @@ def _generation_metrics(
 # Rollouts named per step in the `[rollout] ... slowest` log line.
 _NUM_SLOWEST_ROLLOUTS_LOGGED = 3
 
-# Trajectory metadata that `_score_group` does not forward to reward functions:
+# Trajectory metadata that `score_group` does not forward to reward functions:
 # keys it already passes explicitly, plus orchestration plumbing that the engine
 # and rollout workers attach to every trajectory (lineage telemetry, environment
 # construction config, MoE routing replay arrays, and the group size, which
@@ -424,6 +431,88 @@ class RLStepResult:
   train_result: Any = None
 
 
+def score_group(
+    group: Sequence[datatypes.TrajectoryItem],
+    *,
+    reward_manager: reward_manager_lib.AbstractRewardManager,
+    mode: Mode,
+) -> tuple[list[float], RewardLogMetrics]:
+  """Scores a trajectory group via `reward_manager`.
+
+  Shared by training (`StandardRLProgram`) and evaluation
+  (`eval_program.evaluate`), so both score a trajectory the same way.
+
+  Skips reward evaluation or extraction for failed, timed-out, or masked-out
+  trajectories (`not item.is_valid`), assigning them `0.0`: although their
+  payloads still go through trainer fwd/bwd to keep static batch shapes, their
+  advantage and completion_mask are zeroed out, so scoring them is wasted work
+  (and an aborted trajectory may lack a user turn or `trajectory_reward`).
+
+  Forwards prompt text (`datatypes.prompt_text(conversation_text)`), assistant
+  completions (`datatypes.assistant_text(conversation_text)`), environment
+  `trajectory_rewards`, and the non-plumbing `metadata` fields shared by all
+  valid items to `reward_manager`. Also returns the reward manager's
+  `log_metrics` entries that carry an aggregation function, for the caller to
+  reduce over a training step (`_collect_and_log_step_metrics`) or an
+  evaluation pass.
+
+  Args:
+    group: Sequence of `TrajectoryItem`s in the group.
+    reward_manager: The reward manager to score with.
+    mode: Passed to the reward functions as `mode`.
+
+  Returns:
+    A `(rewards, log_metrics)` tuple aligned with `group` (`0.0` for invalid
+    items).
+
+  Raises:
+    KeyError: If any valid item's `traj` is missing `"conversation_text"` or
+      `"trajectory_reward"`.
+    TypeError: If `conversation_text` or `traj` does not match the Token-mode
+      schema.
+    ValueError: If `conversation_text` contains no `"user"` message.
+  """
+  valid_items = [item for item in group if item.is_valid]
+  if not valid_items:
+    return [0.0] * len(group), {}
+  prompts = [
+      datatypes.prompt_text(item.traj["conversation_text"])
+      for item in valid_items
+  ]
+  completions = [
+      datatypes.assistant_text(item.traj["conversation_text"])
+      for item in valid_items
+  ]
+  trajectory_rewards = [_extract_reward(item) for item in valid_items]
+  metadata_keys = [
+      k
+      for k in valid_items[0].metadata
+      if k not in _NON_REWARD_METADATA_KEYS
+      and all(k in item.metadata for item in valid_items)
+  ]
+  reward_kwargs: dict[str, list[Any]] = {
+      k: [item.metadata[k] for item in valid_items] for k in metadata_keys
+  }
+  rewards_info = reward_manager(
+      prompts=prompts,
+      completions=completions,
+      trajectory_rewards=trajectory_rewards,
+      mode=str(mode),
+      **reward_kwargs,
+  )
+  log_metrics: RewardLogMetrics = {
+      name: (value, agg_fn)
+      for name, (value, agg_fn) in rewards_info["log_metrics"].items()
+      if agg_fn is not None
+  }
+  valid_rewards = iter(rewards_info["rewards"])
+  rewards = [
+      float(next(valid_rewards)) if item.is_valid else 0.0 for item in group
+  ]
+  return rewards, log_metrics
+
+
+
 class RLProgram(abc.ABC):
   """Base class for multi-stage DAG workflows."""
 
@@ -518,6 +607,7 @@ class StandardRLProgram(RLProgram):
       on_step_end: Callable[[int, Any], None] | None = None,
       use_routed_experts_relay: bool | None = None,
       staging_overcommit_factor: float = 1.0,
+      otel_logger_provider: "otel_logs_types.LoggerProvider | None" = None,
   ):
     super().__init__()
     self.engine: rl_engine_interface.AbstractRLEngine | None = None
@@ -666,6 +756,7 @@ class StandardRLProgram(RLProgram):
     # never retained in host RAM across the step.
     self._tied_dropped_groups_count = 0
     self._tied_dropped_trajectories_count = 0
+    self._tied_dropped_trajectory_ids: list[str] = []
     self._consecutive_tied_groups = 0
     self.max_staleness = max_staleness
     self.max_version_span = max_version_span
@@ -699,6 +790,10 @@ class StandardRLProgram(RLProgram):
     self._trajectory_store = trajectory_store
     self.metrics_prefix = metrics_prefix
     self.mode = mode if isinstance(mode, Mode) else Mode(mode)
+    self._otel_event_logs = otel_events.OrchestratorEventLogger(
+        mode=self.mode.value,
+        logger_provider=otel_logger_provider,
+    )
     self.group_order = (
         group_order
         if isinstance(group_order, GroupOrder)
@@ -835,17 +930,55 @@ class StandardRLProgram(RLProgram):
     return self._actor_setup(compile_dummy=dummy)
 
   def _on_scored_group_dropped(self, group: ScoredGroup) -> None:
-    """Releases staged routing refs owned by a dropped `ScoredGroup`."""
+    """Emits scored-queue drop lineage and releases staged routing refs."""
+    self._otel_event_logs.record_scored_group_dropped(
+        group.items,
+        policy_version=self.trainer_policy_version,
+    )
     if self._relay is not None:
       self._relay.release_dropped_refs(group.payloads)
 
   def _on_raw_group_filtered(
-      self, group: list[datatypes.TrajectoryItem]
+      self,
+      group: list[datatypes.TrajectoryItem],
+      *,
+      filter_reason: str = otel_events.FILTER_REASON_VERSION_WINDOW,
   ) -> None:
-    """Notifies `dispatch_window` and frees staged refs of filtered groups."""
+    """Notifies `dispatch_window`, emits drop lineage, and frees staged refs."""
     self.dispatch_window.on_group_filtered(group)
+    self._otel_event_logs.record_filtered_group(
+        group,
+        policy_version=self.trainer_policy_version,
+        filter_reason=filter_reason,
+    )
     if self._relay is not None:
       self._relay.release_dropped_refs(group)
+
+  def _lineage_metadata(
+      self, metadata: Mapping[str, Any] | None
+  ) -> dict[str, Any]:
+    """Returns `{"lineage": ctx}` only when OTel event logging is active."""
+    if not self._otel_event_logs.enabled:
+      return {}
+    lineage_ctx = lineage.extract_lineage(metadata)
+    return {"lineage": lineage_ctx} if lineage_ctx is not None else {}
+
+  async def _record_step_completion_events(
+      self,
+      *,
+      stats: otel_events.StepCommitStats,
+      step_items: Sequence[datatypes.TrajectoryItem],
+      filtered_trajectory_ids: Sequence[str],
+  ) -> None:
+    """Offloads step-completion OTel event logging when enabled."""
+    if not self._otel_event_logs.enabled:
+      return
+    await asyncio.to_thread(
+        self._otel_event_logs.record_step_completion,
+        stats=stats,
+        step_items=step_items,
+        filtered_trajectory_ids=filtered_trajectory_ids,
+    )
 
   def close(self) -> None:
     """Flushes and closes loggers, the reward manager, and program resources.
@@ -1032,78 +1165,6 @@ class StandardRLProgram(RLProgram):
       # NB: We currently assume it's safe to silently drop partial groups upon EOF.
       await self.raw_q.close()
 
-  def _score_group(
-      self,
-      group: Sequence[datatypes.TrajectoryItem],
-  ) -> tuple[list[float], RewardLogMetrics]:
-    """Scores a trajectory group via `self.reward_manager`.
-
-    Skips reward evaluation or extraction for failed, timed-out, or masked-out
-    trajectories (`not item.is_valid`), assigning them `0.0`: although their
-    payloads still go through trainer fwd/bwd to keep static batch shapes, their
-    advantage and completion_mask are zeroed out, so scoring them is wasted work
-    (and an aborted trajectory may lack a user turn or `trajectory_reward`).
-
-    Forwards prompt text (`datatypes.prompt_text(conversation_text)`), assistant
-    completions (`datatypes.assistant_text(conversation_text)`), environment
-    `trajectory_rewards`, and the non-plumbing `metadata` fields shared by all
-    valid items to `self.reward_manager`. Also returns the reward manager's
-    `log_metrics` entries that carry an aggregation function, which
-    `_collect_and_log_step_metrics` reduces once per training step.
-
-    Args:
-      group: Sequence of `TrajectoryItem`s in the group.
-
-    Returns:
-      A `(rewards, log_metrics)` tuple aligned with `group` (`0.0` for invalid
-      items).
-
-    Raises:
-      KeyError: If any valid item's `traj` is missing `"conversation_text"` or
-        `"trajectory_reward"`.
-      TypeError: If `conversation_text` or `traj` does not match the Token-mode
-        schema.
-      ValueError: If `conversation_text` contains no `"user"` message.
-    """
-    valid_items = [item for item in group if item.is_valid]
-    if not valid_items:
-      return [0.0] * len(group), {}
-    prompts = [
-        datatypes.prompt_text(item.traj["conversation_text"])
-        for item in valid_items
-    ]
-    completions = [
-        datatypes.assistant_text(item.traj["conversation_text"])
-        for item in valid_items
-    ]
-    trajectory_rewards = [_extract_reward(item) for item in valid_items]
-    metadata_keys = [
-        k
-        for k in valid_items[0].metadata
-        if k not in _NON_REWARD_METADATA_KEYS
-        and all(k in item.metadata for item in valid_items)
-    ]
-    reward_kwargs: dict[str, list[Any]] = {
-        k: [item.metadata[k] for item in valid_items] for k in metadata_keys
-    }
-    rewards_info = self.reward_manager(
-        prompts=prompts,
-        completions=completions,
-        trajectory_rewards=trajectory_rewards,
-        mode=str(self.mode),
-        **reward_kwargs,
-    )
-    log_metrics: RewardLogMetrics = {
-        name: (value, agg_fn)
-        for name, (value, agg_fn) in rewards_info["log_metrics"].items()
-        if agg_fn is not None
-    }
-    valid_rewards = iter(rewards_info["rewards"])
-    rewards = [
-        float(next(valid_rewards)) if item.is_valid else 0.0 for item in group
-    ]
-    return rewards, log_metrics
-
   def _build_scored_item(
       self,
       src_item: datatypes.TrajectoryItem,
@@ -1182,7 +1243,9 @@ class StandardRLProgram(RLProgram):
       is on and the group's rewards tie.
     """
     critique_start = time.monotonic()
-    rewards, group_reward_log_metrics = self._score_group(group)
+    rewards, group_reward_log_metrics = score_group(
+        group, reward_manager=self.reward_manager, mode=self.mode
+    )
     if (
         self.algo_config.drop_zero_variance_groups
         and advantages_lib.tied_rewards(
@@ -1204,12 +1267,14 @@ class StandardRLProgram(RLProgram):
         self._build_scored_item(src_item, payload, reward_val)
         for src_item, payload, reward_val in zip(group, payloads, rewards)
     ]
+    critique_time_s = time.monotonic() - critique_start
+    self._otel_event_logs.record_scored_group(items, rewards)
     return ScoredGroup(
         payloads=tuple(payloads),
         items=tuple(items),
         rewards=tuple(rewards),
         rollout_ready_mono=rollout_ready_mono,
-        critique_time_s=time.monotonic() - critique_start,
+        critique_time_s=critique_time_s,
         reward_log_metrics=group_reward_log_metrics,
     )
 
@@ -1230,9 +1295,15 @@ class StandardRLProgram(RLProgram):
     logging.info(
         "[pipeline] DROP reason=tied_rewards prompt_id=%s", group[0].prompt_id
     )
-    self._on_raw_group_filtered(group)
+    self._on_raw_group_filtered(
+        group, filter_reason=otel_events.FILTER_REASON_TIED_REWARDS
+    )
     self._tied_dropped_groups_count += 1
     self._tied_dropped_trajectories_count += len(group)
+    if self._otel_event_logs.enabled:
+      self._tied_dropped_trajectory_ids.extend(
+          item.traj_id for item in group if item.traj_id
+      )
     self._consecutive_tied_groups += 1
     limit = self.algo_config.max_consecutive_filtered_groups
     if limit is not None and self._consecutive_tied_groups >= limit:
@@ -1296,6 +1367,7 @@ class StandardRLProgram(RLProgram):
       step: int,
       *,
       prefix: str | None = None,
+      scalar_sink: dict[str, float] | None = None,
   ) -> None:
     """Logs a scalar metric using RLEngine-compatible '<prefix>/<mode>/<name>' layout."""
     if prefix is None:
@@ -1303,11 +1375,17 @@ class StandardRLProgram(RLProgram):
         prefix, metric_name = metric_name.split("/", maxsplit=1)
       else:
         prefix = "global"
+    bare_prefix = prefix
     if self.metrics_prefix:
       prefix = (
           f"{self.metrics_prefix}/{prefix}" if prefix else self.metrics_prefix
       )
     self.metrics_logger.log(prefix, metric_name, scalar_value, self.mode, step)
+    if scalar_sink is not None:
+      otel_value = _extract_scalar(scalar_value)
+      if otel_value is not None:
+        key = f"{bare_prefix}/{metric_name}" if bare_prefix else metric_name
+        scalar_sink[key] = otel_value
 
   async def _drain_filtered_groups(
       self,
@@ -1339,6 +1417,7 @@ class StandardRLProgram(RLProgram):
       step_times: step_telemetry.StepTimes | None = None,
       reward_log_metrics: Sequence[RewardLogMetrics] = (),
       trainer_data_waits: Sequence[tuple[float, float | None]] = (),
+      scalar_sink: dict[str, float] | None = None,
   ) -> dict[str, Any]:
     """Logs rollout, reward, trainer, and orchestrator metrics.
 
@@ -1357,6 +1436,11 @@ class StandardRLProgram(RLProgram):
     sample count), rather than forcing all worker metrics into the trainer's
     global step boundary.
     """
+    log_metric = (
+        functools.partial(self._log_metric, scalar_sink=scalar_sink)
+        if scalar_sink is not None
+        else self._log_metric
+    )
     # --- 1. Rollout metrics & Ingestion Staleness ---
     total_lengths = [
         p_len + c_len
@@ -1382,39 +1466,39 @@ class StandardRLProgram(RLProgram):
       )
 
     if prompt_lengths:
-      self._log_metric(
+      log_metric(
           "rollout/prompts/mean_length",
           float(np.mean(prompt_lengths)),
           log_step,
       )
-      self._log_metric(
+      log_metric(
           "rollout/prompts/max_length",
           float(np.max(prompt_lengths)),
           log_step,
       )
-      self._log_metric(
+      log_metric(
           "rollout/prompts/min_length",
           float(np.min(prompt_lengths)),
           log_step,
       )
     if completion_lengths:
-      self._log_metric(
+      log_metric(
           "rollout/completions/mean_length",
           float(np.mean(completion_lengths)),
           log_step,
       )
-      self._log_metric(
+      log_metric(
           "rollout/completions/max_length",
           float(np.max(completion_lengths)),
           log_step,
       )
-      self._log_metric(
+      log_metric(
           "rollout/completions/min_length",
           float(np.min(completion_lengths)),
           log_step,
       )
     if total_lengths:
-      self._log_metric(
+      log_metric(
           "rollout/total_tokens_mean",
           float(np.mean(total_lengths)),
           log_step,
@@ -1426,14 +1510,14 @@ class StandardRLProgram(RLProgram):
           "staleness_min": float(np.min(staleness_list)),
       }
       for tag, val in staleness_stats.items():
-        self._log_metric(f"rollout/{tag}", val, log_step)
+        log_metric(f"rollout/{tag}", val, log_step)
     if version_span_list:
-      self._log_metric(
+      log_metric(
           "rollout/version_span_mean",
           float(np.mean(version_span_list)),
           log_step,
       )
-      self._log_metric(
+      log_metric(
           "rollout/version_span_max",
           float(np.max(version_span_list)),
           log_step,
@@ -1444,7 +1528,7 @@ class StandardRLProgram(RLProgram):
     ]
     rollout_health = step_telemetry.rollout_health(rollout_facts)
     for tag, val in rollout_health.metrics.items():
-      self._log_metric(tag, val, log_step)
+      log_metric(tag, val, log_step)
     slowest = step_telemetry.slowest_rollouts_summary(
         rollout_facts, k=_NUM_SLOWEST_ROLLOUTS_LOGGED
     )
@@ -1456,18 +1540,18 @@ class StandardRLProgram(RLProgram):
       for tag, val in generation_metrics.items():
         if tag.startswith("generation/"):
           tag = "rollout/" + tag.removeprefix("generation/")
-        self._log_metric(tag, val, log_step)
+        log_metric(tag, val, log_step)
 
     filtered_groups_count = len(filtered_groups) + tied_dropped_groups_count
     filtered_trajectories_count = (
         sum(len(g) for g in filtered_groups) + tied_dropped_trajectories_count
     )
-    self._log_metric(
+    log_metric(
         "rollout/filtered_groups_count",
         float(filtered_groups_count),
         log_step,
     )
-    self._log_metric(
+    log_metric(
         "rollout/filtered_trajectories_count",
         float(filtered_trajectories_count),
         log_step,
@@ -1476,7 +1560,7 @@ class StandardRLProgram(RLProgram):
     # --- 2. Reward Metrics ---
     if all_step_items:
       valid_flags = [item.is_valid for item in all_step_items]
-      self._log_metric(
+      log_metric(
           "rollout/invalid_trajectory_frac",
           1.0 - float(np.mean(valid_flags)),
           log_step,
@@ -1498,7 +1582,7 @@ class StandardRLProgram(RLProgram):
         for name, (agg_fn, values) in reward_metrics_accum.items()
     }
     for name, val in step_reward_metrics.items():
-      self._log_metric(name, val, log_step)
+      log_metric(name, val, log_step)
     # A step whose groups all lack valid trajectories has no reward summary.
     reward_mean, reward_std = (
         (step_reward_metrics["rewards/mean"], step_reward_metrics["rewards/std"])
@@ -1529,38 +1613,38 @@ class StandardRLProgram(RLProgram):
           "nonzero_frac": advantage_nonzero_frac,
       }
       for tag, val in advantage_stats.items():
-        self._log_metric(f"rewards/advantage/{tag}", val, log_step)
+        log_metric(f"rewards/advantage/{tag}", val, log_step)
 
     # --- 3. Perf & Orchestrator Metrics ---
-    self._log_metric("perf/global_step_time", float(step_time_sec), log_step)
+    log_metric("perf/global_step_time", float(step_time_sec), log_step)
     orchestrator_stats = {
         "policy_version": float(self.trainer_policy_version),
         "num_rollouts": float(num_rollouts),
         "num_microbatches": float(num_microbatches),
     }
     for tag, val in orchestrator_stats.items():
-      self._log_metric(f"orchestrator/{tag}", val, log_step)
+      log_metric(f"orchestrator/{tag}", val, log_step)
     if step_times is not None:
       for tag, val in dataclasses.asdict(step_times).items():
-        self._log_metric(f"perf/{tag}", val, log_step)
+        log_metric(f"perf/{tag}", val, log_step)
     for tag, val in step_telemetry.aggregate_trainer_data_wait(
         trainer_data_waits
     ).items():
-      self._log_metric(tag, val, log_step)
+      log_metric(tag, val, log_step)
     if self.engine is not None:
       for tag, val in self.engine.fault_tolerance_metrics().items():
-        self._log_metric(tag, val, log_step)
+        log_metric(tag, val, log_step)
     if padding_stats:
       for tag, val in batch_assembly.summarize_padding_stats(
           padding_stats
       ).items():
-        self._log_metric(f"efficiency/padding/{tag}", val, log_step)
+        log_metric(f"efficiency/padding/{tag}", val, log_step)
       packing_stats = {
           "time_sec_total": float(packing_time_sec),
           "time_sec_mean": float(packing_time_sec) / len(padding_stats),
       }
       for tag, val in packing_stats.items():
-        self._log_metric(f"efficiency/packing/{tag}", val, log_step)
+        log_metric(f"efficiency/packing/{tag}", val, log_step)
 
     # --- 4. Actor Trainer Metrics ---
     loss_val = None
@@ -1619,19 +1703,19 @@ class StandardRLProgram(RLProgram):
             )
             else "actor"
         )
-        self._log_metric(clean_key, val, log_step, prefix=prefix)
+        log_metric(clean_key, val, log_step, prefix=prefix)
 
       # Loss & Perplexity
       loss_val = _pop_metric("loss", scalar_metrics, weighted_metrics)
       if loss_val is not None:
-        self._log_metric("loss", loss_val, log_step, prefix="actor")
+        log_metric("loss", loss_val, log_step, prefix="actor")
         perplexity_val = float(np.exp(loss_val))
-        self._log_metric("perplexity", perplexity_val, log_step, prefix="actor")
+        log_metric("perplexity", perplexity_val, log_step, prefix="actor")
 
       # Learning Rate & Grad Norm
       for name in ("learning_rate", "grad_norm"):
         if (val := _pop_metric(name, scalar_metrics)) is not None:
-          self._log_metric(name, val, log_step, prefix="actor")
+          log_metric(name, val, log_step, prefix="actor")
 
       # Auxiliary weighted metrics
       for k, v in weighted_metrics.items():
@@ -1648,14 +1732,14 @@ class StandardRLProgram(RLProgram):
         )
 
     # --- 5. Sampler/Trainer Agreement Metrics ---
-    # Names are already namespaced (``sampler_trainer/*``, ``sampler_is/*``,
-    # ``sampler_rs/*``) by the shared helper; reduce each metric's
-    # per-microbatch values with the aggregation fn the helper paired with it.
+    # Names are already namespaced under ``rollout_corr/*`` by the shared
+    # helper; reduce each metric's per-microbatch values with the aggregation fn
+    # the helper paired with it.
     if sampler_agreement:
       for name, (agg_fn, values) in sampler_agreement.items():
         if not values:
           continue
-        self._log_metric(name, float(agg_fn(values)), log_step)
+        log_metric(name, float(agg_fn(values)), log_step)
 
     return {
         "reward_mean": reward_mean,
@@ -1706,6 +1790,7 @@ class StandardRLProgram(RLProgram):
         # agreement / TIS check compares the sampler against the trainer's
         # actual training forward rather than a freshly re-gated one.
         routed_experts=batch.routed_experts,
+        metadata=self._lineage_metadata(batch.metadata),
     )
     trainer_logps = await self.engine.per_token_logps(
         datatypes.Role.ACTOR, items=logps_req
@@ -1996,6 +2081,7 @@ class StandardRLProgram(RLProgram):
       while self.max_steps is None or self._step < self.max_steps:
         current_step = self._step
         step_start_time = time.monotonic()
+        step_start_unix_s = time.time()
         step_times = step_telemetry.StepTimes()
         last_train_end_mono = 0.0
         # Latest rollout-ready monotonic time among the groups consumed so far:
@@ -2014,6 +2100,7 @@ class StandardRLProgram(RLProgram):
         step_prompt_lengths: list[int] = []
         step_completion_lengths: list[int] = []
         num_microbatches = 0
+        step_microbatch_ids: list[str] = []
         step_padding_stats: list[batch_assembly.PaddingStats] = []
         step_packing_time_sec = 0.0
         num_rollouts = 0
@@ -2054,6 +2141,14 @@ class StandardRLProgram(RLProgram):
         ) -> None:
           nonlocal num_microbatches
           batch = mb.payload
+          batch_lineage_meta = (
+              self._lineage_metadata(batch.metadata)
+              if isinstance(batch, datatypes.RLTrainerPayload)
+              else {}
+          )
+          batch_lineage = batch_lineage_meta.get("lineage")
+          if batch_lineage is not None and batch_lineage.tracking_id:
+            step_microbatch_ids.append(batch_lineage.tracking_id)
           if self.algo_config.requires_reference_kl:
             if not isinstance(batch, datatypes.RLTrainerPayload):
               raise TypeError(
@@ -2070,6 +2165,7 @@ class StandardRLProgram(RLProgram):
                 model_role="reference",
                 segment_ids=batch.segment_ids,
                 segment_positions=batch.segment_positions,
+                metadata=batch_lineage_meta,
             )
             ref_logps = await self.engine.per_token_logps(
                 datatypes.Role.REFERENCE,
@@ -2132,6 +2228,9 @@ class StandardRLProgram(RLProgram):
             if groups_consumed == 0 and self.on_step_begin:
               self.on_step_begin(current_step)
 
+            self._otel_event_logs.record_scored_group_dequeued(
+                scored_group.items, step=current_step
+            )
             groups_consumed += 1
             step_times.critique_time += scored_group.critique_time_s
             group_ready_mono = scored_group.rollout_ready_mono
@@ -2164,6 +2263,7 @@ class StandardRLProgram(RLProgram):
                   metadata={
                       **payload.metadata,
                       "traj_id": item.traj_id,
+                      **self._lineage_metadata(item.metadata),
                   },
               )
               payloads.append(payload)
@@ -2233,6 +2333,7 @@ class StandardRLProgram(RLProgram):
         if not all_step_items:
           self._tied_dropped_groups_count = 0
           self._tied_dropped_trajectories_count = 0
+          self._tied_dropped_trajectory_ids.clear()
           logging.info(
               "Dataset exhausted at step %d before max_steps.", current_step
           )
@@ -2274,13 +2375,24 @@ class StandardRLProgram(RLProgram):
         self.scored_q.commit(current_step, groups=uncommitted_groups)
 
         step_time_sec = time.monotonic() - step_start_time
+        step_end_unix_s = time.time()
 
         tied_dropped_groups_count = self._tied_dropped_groups_count
         tied_dropped_trajectories_count = self._tied_dropped_trajectories_count
+        tied_dropped_trajectory_ids = list(self._tied_dropped_trajectory_ids)
         self._tied_dropped_groups_count = 0
         self._tied_dropped_trajectories_count = 0
+        self._tied_dropped_trajectory_ids.clear()
+        step_scalars: dict[str, float] | None = (
+            {} if self._otel_event_logs.enabled else None
+        )
+        step_log_metric = (
+            functools.partial(self._log_metric, scalar_sink=step_scalars)
+            if step_scalars is not None
+            else self._log_metric
+        )
         if self.algo_config.drop_zero_variance_groups:
-          self._log_metric(
+          step_log_metric(
               "rollout/tied_rewards_dropped_groups_count",
               float(tied_dropped_groups_count),
               current_step,
@@ -2288,7 +2400,7 @@ class StandardRLProgram(RLProgram):
         filtered_groups = await self._drain_filtered_groups()
         if self._relay is not None:
           await self._relay.flush_releases()
-          await self._relay.log_staging_metrics(current_step, self._log_metric)
+          await self._relay.log_staging_metrics(current_step, step_log_metric)
 
         metrics_summary = self._collect_and_log_step_metrics(
             all_step_items=all_step_items,
@@ -2312,7 +2424,29 @@ class StandardRLProgram(RLProgram):
             step_times=step_times,
             reward_log_metrics=step_reward_log_metrics,
             trainer_data_waits=trainer_data_waits,
+            scalar_sink=step_scalars,
         )
+        if step_scalars is not None:
+          filtered_trajectory_ids = [
+              item.traj_id
+              for item in itertools.chain.from_iterable(filtered_groups)
+              if item.traj_id
+          ] + tied_dropped_trajectory_ids
+          await self._record_step_completion_events(
+              stats=otel_events.StepCommitStats(
+                  step=current_step,
+                  consumed_policy_version=consumed_policy_version,
+                  policy_version=self.trainer_policy_version,
+                  num_microbatches=num_microbatches,
+                  microbatch_ids=step_microbatch_ids,
+                  step_time_sec=step_time_sec,
+                  step_start_unix_s=step_start_unix_s,
+                  step_end_unix_s=step_end_unix_s,
+                  metrics=step_scalars,
+              ),
+              step_items=all_step_items,
+              filtered_trajectory_ids=filtered_trajectory_ids,
+          )
         del filtered_groups
         self._log_consumed_trajectories(
             all_step_items,
@@ -2462,6 +2596,7 @@ class StandardRLProgram(RLProgram):
         self.assembler.reset()
       self._tied_dropped_groups_count = 0
       self._tied_dropped_trajectories_count = 0
+      self._tied_dropped_trajectory_ids.clear()
       self._consecutive_tied_groups = 0
       if self._relay is not None:
         await self._relay.teardown(suppress_errors=not completed_cleanly)

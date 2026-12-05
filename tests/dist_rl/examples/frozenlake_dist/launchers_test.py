@@ -142,6 +142,25 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
         ),
     )
 
+  def test_eval_runs_the_rollout_and_the_orchestrator_only(self):
+    run = self.dry_run(
+        "frozenlake_dist/launcher.sh",
+        "run_mode=eval",
+        "eval_config.attempts_per_prompt=4",
+        "eval_config.temperature=0.7",
+    )
+    self.assertNotIn("Trainer command:", run.stdout)
+    self.assertIn("Rollout command:", run.stdout)
+    config = run.resolve().config
+    self.assertEqual(config["weight_sync_config"]["mode"], "none")
+    self.assertEqual(config["rollout_config"]["temperature"], 0.7)
+    self.assertEqual(config["eval_config"]["attempts_per_prompt"], 4)
+    # `frozenlake.yaml`'s evaluation maps: another seed, all 512 of them.
+    self.assertEqual(
+        config["eval_config"]["data_config"],
+        {"seed": 1234, "size": 512, "limit": None},
+    )
+
   def test_qwen3_8b(self):
     _, hp = self.assert_launcher(_QWEN3)
     actor = hp.config_mapping("actor_model_config")

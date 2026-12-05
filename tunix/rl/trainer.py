@@ -14,7 +14,7 @@
 
 """RL Trainer."""
 
-from typing import Any, Callable, Optional, TypeAlias
+from typing import Any, Callable, Mapping, Optional, TypeAlias
 
 from flax import nnx
 import optax
@@ -25,7 +25,7 @@ from tunix.perf import trace as perf_trace
 from tunix.perf.experimental import tracer as perf_tracer_lib
 from tunix.sft.metrics_logger import MetricsLogger  # pylint: disable=unused-import
 
-ArrayLike: TypeAlias = datatypes.ArrayLike
+MetricReducer: TypeAlias = datatypes.MetricReducer
 
 
 class Trainer(peft_trainer.PeftTrainer):
@@ -51,15 +51,16 @@ class Trainer(peft_trainer.PeftTrainer):
         perf_tracer,
         perf_tracer_v2,
     )
-    self.rl_metrics_to_log = {}  # Metric name -> key in aux.
+    # Metric name -> cross-microbatch reducer.
+    self.rl_metrics_to_log: dict[str, MetricReducer] = {}
     self.tqdm_metrics_to_display = []
     self.custom_checkpoint_metadata_fn = custom_checkpoint_metadata_fn
 
   def with_rl_metrics_to_log(
       self,
-      rl_metrics_to_log: dict[str, Callable[[ArrayLike], ArrayLike]],
+      rl_metrics_to_log: Mapping[str, MetricReducer],
   ) -> None:
-    self.rl_metrics_to_log = rl_metrics_to_log
+    self.rl_metrics_to_log = dict(rl_metrics_to_log)
 
   def with_tqdm_metrics_to_display(
       self, tqdm_metrics_to_display: list[str | Callable[[], str]]
@@ -73,6 +74,13 @@ class Trainer(peft_trainer.PeftTrainer):
   def restored_global_step(self) -> int:
     return self._restored_custom_metadata.get("global_step", 0)
 
+  # TODO(tsbao): On the `LossOutput` path, `PeftTrainer.train` and `_run_eval`
+  # pre-buffer every key in `aux.aux_metrics` with `utils.metric_reducer`
+  # (`np.mean` for scalars) before `_post_process_{train,eval}_step` runs, so
+  # registered `np.max`/`np.min`/`np.sum` reducers are dropped and values are
+  # appended twice. Let `PeftTrainer` consult an overridable reducer hook
+  # (`self.rl_metrics_to_log.get(name)`) and skip re-appending pre-buffered
+  # `LossOutput` keys.
   @override
   def _post_process_train_step(self, aux: Any) -> None:
     assert self._buffered_train_metrics is not None

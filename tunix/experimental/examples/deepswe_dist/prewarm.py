@@ -128,6 +128,16 @@ def prompt_items_context(
     prompt_items: grain.MapDataset[dict[str, object]],
 ) -> contextlib.AbstractContextManager[Iterable[dict[str, object]]]:
   """`orchestrator.PromptItemsContext` that prewarms one pool per generation."""
+  if hp.config["run_mode"] == "eval":
+    # TODO(noghabi): Size and retain the pools for an evaluation pass, which
+    # reads `eval_config.attempts_per_prompt` attempts per prompt as far ahead
+    # as the in-flight limit allows rather than in training batches.
+    raise ValueError(
+        "experimental.examples.deepswe_dist.prewarm does not support"
+        " run_mode=eval: its pools follow the training batches"
+        " (batch_size, num_generations, off_policy_steps), not an evaluation"
+        " pass."
+    )
   grpo = hp.config_mapping("agentic_grpo_config")
   if grpo["drop_zero_variance_groups"]:
     raise ValueError(

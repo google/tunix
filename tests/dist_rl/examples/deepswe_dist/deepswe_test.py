@@ -547,6 +547,31 @@ class DeepSWEDistTest(parameterized.TestCase):
     self.assertEqual(first["task_name"], "deepswe")
     self.assertEqual(first["max_turns"], 50)
 
+  def test_orchestrator_evaluates_swe_bench_verified_over_a_training_copy(self):
+    hub_source = grain.MapDataset.source(_sample_rows(2))
+    mock_create = self.enter_context(
+        mock.patch.object(
+            deepswe.deepswe_data,
+            "create_dataset",
+            autospec=True,
+            spec_set=True,
+            return_value=hub_source,
+        )
+    )
+    # A training copy on disk (as Borg's `borg.yaml` sets) does not carry
+    # over: `deepswe.yaml`'s `eval_config` resets `dataset_path`.
+    items = orchestrator.load_eval_prompt_items(
+        _hp("run_mode=eval", "data_config.dataset_path=/data/r2e_gym")
+    )
+    mock_create.assert_called_once_with(
+        dataset_name="R2E-Gym/SWE-Bench-Verified",
+        dataset_split="test",
+        cache_dir=None,
+        shuffle=False,
+        seed=42,
+    )
+    self.assertLen(items, 2)
+
 
 if __name__ == "__main__":
   absltest.main()

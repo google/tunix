@@ -1196,25 +1196,23 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
     self.assertIsNone(weights)
     np.testing.assert_array_equal(filtered_mask, mask)
     self.assertAlmostEqual(
-        float(common._metric_scalar(metrics["sampler_trainer/logp_diff_mean"][0])),
+        float(common._metric_scalar(metrics["rollout_corr/logp_diff_mean"][0])),
         0.0,
     )
-    self.assertAlmostEqual(metrics["sampler_trainer/logp_diff_max"][0], 0.0)
+    self.assertAlmostEqual(metrics["rollout_corr/logp_diff_max"][0], 0.0)
     self.assertAlmostEqual(
-        float(common._metric_scalar(metrics["sampler_trainer/prob_diff_mean"][0])),
+        float(common._metric_scalar(metrics["rollout_corr/prob_diff_mean"][0])),
         0.0,
     )
     self.assertAlmostEqual(
         float(
-            common._metric_scalar(
-                metrics["sampler_trainer/probs_pearson_corr"][0]
-            )
+            common._metric_scalar(metrics["rollout_corr/probs_pearson_corr"][0])
         ),
         1.0,
         places=4,
     )
     # No importance-sampling metrics unless sampler_is == "token".
-    self.assertNotIn("sampler_is/weight_mean", metrics)
+    self.assertNotIn("rollout_corr/is_weight_mean", metrics)
 
   def test_logp_diff_uses_only_masked_positions(self):
     rollout = jnp.array([[-0.1, -0.5, -2.0]], dtype=jnp.float32)
@@ -1223,10 +1221,10 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
     mask = jnp.array([[1, 1, 0]], dtype=jnp.int32)
     metrics, _, _ = common.sampler_trainer_agreement(rollout, trainer, mask)
     self.assertAlmostEqual(
-        float(common._metric_scalar(metrics["sampler_trainer/logp_diff_mean"][0])),
+        float(common._metric_scalar(metrics["rollout_corr/logp_diff_mean"][0])),
         0.0,
     )
-    self.assertAlmostEqual(metrics["sampler_trainer/logp_diff_max"][0], 0.0)
+    self.assertAlmostEqual(metrics["rollout_corr/logp_diff_max"][0], 0.0)
 
   def test_token_importance_sampling_weights(self):
     rollout = jnp.array([[-1.0, -1.0, -1.0]], dtype=jnp.float32)
@@ -1244,18 +1242,61 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
     np.testing.assert_allclose(
         np.asarray(weights), np.array([[1.0, 2.0, 2.0]]), rtol=1e-5
     )
-    self.assertIn("sampler_is/weight_mean", metrics)
-    self.assertAlmostEqual(metrics["sampler_is/weight_max"][0], 2.0, places=5)
+    self.assertAlmostEqual(
+        float(common._metric_scalar(metrics["rollout_corr/is_weight_mean"][0])),
+        5.0 / 3.0,
+        places=5,
+    )
+    self.assertAlmostEqual(
+        metrics["rollout_corr/is_weight_max"][0], 2.0, places=5
+    )
     # Two of three positions (3x, 10x) exceed the threshold.
     self.assertAlmostEqual(
         float(
-            common._metric_scalar(
-                metrics["sampler_is/frac_clipped_at_threshold"][0]
-            )
+            common._metric_scalar(metrics["rollout_corr/is_clipped_frac"][0])
         ),
         2.0 / 3.0,
         places=5,
     )
+
+  def test_token_importance_sampling_unclipped_threshold_none(self):
+    rollout = jnp.array([[-1.0, -1.0, -1.0, -1.0]], dtype=jnp.float32)
+    trainer = rollout + jnp.log(
+        jnp.array([[1.0, 3.0, 10.0, 50.0]], dtype=jnp.float32)
+    )
+    # Mask out the fourth token so both unclipped weights and mask exclusion
+    # in weight_mean/weight_max are exercised.
+    mask = jnp.array([[1, 1, 1, 0]], dtype=jnp.int32)
+    with self.assertLogs(level="INFO") as logs:
+      metrics, weights, filtered_mask = common.sampler_trainer_agreement(
+          rollout,
+          trainer,
+          mask,
+          sampler_is="token",
+          sampler_is_threshold=None,
+      )
+    np.testing.assert_array_equal(filtered_mask, mask)
+    np.testing.assert_allclose(
+        np.asarray(weights), np.array([[1.0, 3.0, 10.0, 0.0]]), rtol=1e-5
+    )
+    self.assertAlmostEqual(
+        float(common._metric_scalar(metrics["rollout_corr/is_weight_mean"][0])),
+        14.0 / 3.0,
+        places=5,
+    )
+    self.assertAlmostEqual(
+        metrics["rollout_corr/is_weight_max"][0], 10.0, places=5
+    )
+    self.assertAlmostEqual(
+        float(
+            common._metric_scalar(metrics["rollout_corr/is_clipped_frac"][0])
+        ),
+        0.0,
+        places=5,
+    )
+    is_logs = [line for line in logs.output if "is_weight_mean=" in line]
+    self.assertLen(is_logs, 1)
+    self.assertIn("(threshold=none)", is_logs[0])
 
   def test_seq_logprob_error_threshold_unpacked_masks_divergent_sequence(self):
     # Seq 0: |diff| = 0.1 -> exp(0.1) = 1.105 <= 2.0 (kept)
@@ -1281,14 +1322,14 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
     self.assertAlmostEqual(
         float(
             common._metric_scalar(
-                metrics["sampler_trainer/seq_error_masked_frac"][0]
+                metrics["rollout_corr/seq_error_masked_frac"][0]
             )
         ),
         0.5,
         places=5,
     )
     self.assertAlmostEqual(
-        metrics["sampler_trainer/seq_error_masked_count"][0], 1.0, places=5
+        metrics["rollout_corr/seq_error_masked_count"][0], 1.0, places=5
     )
 
   def test_seq_logprob_error_threshold_packed_masks_only_divergent_segment(self):
@@ -1313,7 +1354,7 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
     self.assertAlmostEqual(
         float(
             common._metric_scalar(
-                metrics["sampler_trainer/seq_error_masked_frac"][0]
+                metrics["rollout_corr/seq_error_masked_frac"][0]
             )
         ),
         0.5,
@@ -1341,7 +1382,7 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
     self.assertAlmostEqual(
         float(
             common._metric_scalar(
-                metrics["sampler_trainer/seq_error_masked_frac"][0]
+                metrics["rollout_corr/seq_error_masked_frac"][0]
             )
         ),
         0.0,
@@ -1360,9 +1401,7 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
     metrics, _, _ = common.sampler_trainer_agreement(logps, logps, mask)
     self.assertAlmostEqual(
         float(
-            common._metric_scalar(
-                metrics["sampler_trainer/probs_pearson_corr"][0]
-            )
+            common._metric_scalar(metrics["rollout_corr/probs_pearson_corr"][0])
         ),
         1.0,
         places=5,
@@ -1380,8 +1419,8 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
 
     m1, _, _ = common.sampler_trainer_agreement(mb1_r, mb1_t, mb1_m)
     m2, _, _ = common.sampler_trainer_agreement(mb2_r, mb2_t, mb2_m)
-    p1, op = m1["sampler_trainer/probs_pearson_corr"]
-    p2, _ = m2["sampler_trainer/probs_pearson_corr"]
+    p1, op = m1["rollout_corr/probs_pearson_corr"]
+    p2, _ = m2["rollout_corr/probs_pearson_corr"]
     # Zero-variance microbatch has std_sum=0 and should not drag the step
     # correlation down to 0.5 when reduced with weighted_metric_mean.
     self.assertAlmostEqual(op([p1, p2]), 1.0, places=5)
@@ -1474,7 +1513,7 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
     )
     global_pearson = float(
         common._metric_scalar(
-            global_metrics["sampler_trainer/probs_pearson_corr"][0]
+            global_metrics["rollout_corr/probs_pearson_corr"][0]
         )
     )
 
@@ -1486,7 +1525,7 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
     mb_jax_metrics = [
         common.compute_sampler_trainer_agreement_jax(
             jnp.asarray(r), jnp.asarray(t), jnp.asarray(m)
-        )[0]["sampler_trainer/probs_pearson_corr"][0]
+        )[0]["rollout_corr/probs_pearson_corr"][0]
         for r, t, m in microbatches
     ]
     prod_chan_pearson = utils.weighted_metric_mean(mb_jax_metrics)
@@ -1526,7 +1565,7 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
     )
     concat_pearson = float(
         common._metric_scalar(
-            concat_metrics["sampler_trainer/probs_pearson_corr"][0]
+            concat_metrics["rollout_corr/probs_pearson_corr"][0]
         )
     )
     np.testing.assert_allclose(
@@ -1542,12 +1581,12 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
             jnp.asarray(mb_easy_r),
             jnp.asarray(mb_easy_t),
             jnp.asarray(mask_4x8),
-        )[0]["sampler_trainer/probs_pearson_corr"][0],
+        )[0]["rollout_corr/probs_pearson_corr"][0],
         common.compute_sampler_trainer_agreement_jax(
             jnp.asarray(mb_hard_r),
             jnp.asarray(mb_hard_t),
             jnp.asarray(mask_4x8),
-        )[0]["sampler_trainer/probs_pearson_corr"][0],
+        )[0]["rollout_corr/probs_pearson_corr"][0],
     ])
     np.testing.assert_allclose(
         prod_two_prompt,
@@ -1591,16 +1630,16 @@ class SamplerTrainerAgreementTest(parameterized.TestCase):
     mask = np.ones((4, 8), dtype=np.int32)
     pm_easy = common.compute_sampler_trainer_agreement_jax(
         jnp.asarray(mb_easy_r), jnp.asarray(mb_easy_t), jnp.asarray(mask)
-    )[0]["sampler_trainer/probs_pearson_corr"][0]
+    )[0]["rollout_corr/probs_pearson_corr"][0]
     pm_hard = common.compute_sampler_trainer_agreement_jax(
         jnp.asarray(mb_hard_r), jnp.asarray(mb_hard_t), jnp.asarray(mask)
-    )[0]["sampler_trainer/probs_pearson_corr"][0]
+    )[0]["rollout_corr/probs_pearson_corr"][0]
     expected = float(
         common.compute_sampler_trainer_agreement_jax(
             jnp.asarray(np.concatenate([mb_easy_r, mb_hard_r], axis=0)),
             jnp.asarray(np.concatenate([mb_easy_t, mb_hard_t], axis=0)),
             jnp.asarray(np.concatenate([mask, mask], axis=0)),
-        )[0]["sampler_trainer/probs_pearson_corr"][0].compute()
+        )[0]["rollout_corr/probs_pearson_corr"][0].compute()
     )
 
     # Single-microbatch (1, 3) stacked representation matches (3,).
@@ -2213,13 +2252,13 @@ class ScoreCenteringTest(parameterized.TestCase):
     self.assertTrue(np.isfinite(value) and np.isfinite(grads).all())
 
     _, stats = run(logits, mask)
-    hm_q = stats["score_centering/head_mass_q_mean"]
+    hm_q = stats["rollout_corr/score_centering/head_mass_q_mean"]
     self.assertAlmostEqual(float(hm_q.denominator), 1.0)
     self.assertAlmostEqual(float(hm_q.compute()), 0.8, places=5)
 
     _, empty_stats = run(logits, jnp.zeros_like(mask))
     combined = common.global_weighted_mean(
-        [hm_q, empty_stats["score_centering/head_mass_q_mean"]]
+        [hm_q, empty_stats["rollout_corr/score_centering/head_mass_q_mean"]]
     )
     self.assertAlmostEqual(float(combined), 0.8, places=5)
 

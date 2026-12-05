@@ -26,7 +26,7 @@ Ops:
     with `use_fixed_lm_head` + `compute_token_logprobs` with
     `use_canon_logsoftmax`, `exact_residual_dtype=bf16` as in
     `next_token_logprobs`): per-rank `fixed_lm_head.fixed_m_lm_head_local`
-    (`FIXED_M = 256` chunked Pallas head, bf16 logits) in a `shard_map`,
+    (single-launch wide-tile Pallas head, bf16 logits) in a `shard_map`,
     then `canonical_logsoftmax.vocab_parallel_token_logprobs` (Pallas Stages
     1+2 normalizer, 1024-column halo `ppermute`, summary `all_gather`).
   - `xla`: stock math under GSPMD: bf16 `jnp.dot` -> f32
@@ -35,10 +35,6 @@ Ops:
   - `zt_head+xla_logprob` / `xla_head+zt_logprob`: the two halves swapped
     (same bf16 logits contract), splitting the `zero_tim` vs `xla` gap into
     LM-head projection and log-softmax/gather parts.
-  - (op `lm_head_logprob_prepadded_w`) `zero_tim` with every rank's `W`
-    shard stored pre-padded to the `padded_matmul` tile (`37984 -> 38144`):
-    the model keeps `W` unpadded and `padded_matmul.matmul` `jnp.pad`s the
-    shard on every call; this row prices that copy.
   - `tokamax_mosaic_tpu_vp` (TPU only): tokamax's fused Mosaic linear+CE
     kernel run per rank on its `[D, V/4]` shard. The public
     `linear_softmax_cross_entropy_loss` API has no vocab-parallel mode (it
@@ -86,11 +82,13 @@ from tokamax.ops import tpu as tokamax_tpu
 from tunix.experimental.zero_tim_kernel import canonical_logsoftmax
 from tunix.experimental.zero_tim_kernel import fixed_lm_head
 from tunix.experimental.zero_tim_kernel import model_contracts
-from tunix.experimental.zero_tim_kernel import padded_matmul
 from tunix.experimental.zero_tim_kernel.bench.qwen3.op_bench import op_bench_lib
 
 P = jax.sharding.PartitionSpec
 TP_AXIS = 'tp'
+# `qwen3_model_canon._TPU_LANES`: a `[D, V_local]` shard with `V_local % 128`
+# != 0 is column-major on TPU, so the model runs its head on `W.T`.
+_TPU_LANES = 128
 # f64 reference only where the host `[M, V]` f64 matmul stays cheap.
 REFERENCE_MAX_M = 128
 _REFERENCE_CHUNK = 8192
@@ -137,19 +135,17 @@ def _zero_tim_head_local(x: jax.Array, w: jax.Array) -> jax.Array:
   """`qwen3_model_canon._fixed_m_lm_head_2d_local`: bf16 `[M, V_local]`."""
   contract = op_bench_lib.CONTRACT
   hidden, vocab = int(w.shape[0]), int(w.shape[1])
+  local_matmul = fixed_lm_head.canonical_local_matmul(
+      contract,
+      interpret=_interpret(),
+      transpose_rhs=vocab % _TPU_LANES != 0,
+  )
   return fixed_lm_head.fixed_m_lm_head_local(
       x.astype(jnp.bfloat16),
       w.astype(jnp.bfloat16),
-      local_matmul=fixed_lm_head.canonical_local_matmul(
-          contract, interpret=_interpret()
-      ),
+      local_matmul=local_matmul,
       fixed_m=fixed_lm_head.FIXED_M,
-      block_m=fixed_lm_head.BM,
-      block_n=fixed_lm_head.BN
-      if vocab >= fixed_lm_head.BN
-      else contract.block_n,
       block_k=fixed_lm_head.BK if hidden >= 1024 else contract.block_k,
-      use_fast_plain_vjp=True,
   )
 
 
@@ -192,62 +188,6 @@ def zero_tim_token_logprobs(
       interpret=_interpret(),
       exact_residual_dtype=jnp.bfloat16,
   )
-
-
-def zero_tim_padded_vocab_local(v_local: int, hidden: int) -> int:
-  """Columns `padded_matmul` pads a `[hidden, v_local]` head shard to."""
-  contract = op_bench_lib.CONTRACT
-  _, n_pad = padded_matmul.padded_matmul_extents(
-      hidden,
-      v_local,
-      contract=contract,
-      block_k=fixed_lm_head.BK if hidden >= 1024 else contract.block_k,
-      block_n=fixed_lm_head.BN
-      if v_local >= fixed_lm_head.BN
-      else (contract.block_n),
-  )
-  return n_pad
-
-
-def zero_tim_prepadded_logprobs(
-    x: jax.Array,
-    w_padded: jax.Array,
-    labels: jax.Array,
-    *,
-    mesh: jax.sharding.Mesh,
-    v_local: int,
-) -> jax.Array:
-  """`zero_tim` with each rank's `W` shard stored pre-padded (no per-call pad).
-
-  `w_padded` is `[D, TP * n_pad]` sharded `P(None, 'tp')`; rank `r` holds its
-  `v_local` real columns followed by `n_pad - v_local` zero columns, so
-  `padded_matmul` runs the identical tiles without `jnp.pad`-copying the
-  shard; the logits are sliced back to `v_local` (as `padded_matmul` already
-  does after its own pad).
-
-  Args:
-    x: `[M, D]` replicated.
-    w_padded: Pre-padded head weight (see above).
-    labels: `[M]` replicated.
-    mesh: TP mesh.
-    v_local: Real columns per rank (`V / TP`).
-
-  Returns:
-    `[M]` f32 log-probs, bitwise equal to `zero_tim_logprobs` on the
-    unpadded weight.
-  """
-
-  def local(x_r, w_r):
-    return _zero_tim_head_local(x_r, w_r)[:, :v_local]
-
-  logits = jax.shard_map(
-      local,
-      mesh=mesh,
-      in_specs=(P(None, None), P(None, TP_AXIS)),
-      out_specs=P(None, TP_AXIS),
-      check_vma=False,
-  )(x, w_padded)
-  return zero_tim_token_logprobs(logits, labels, mesh=mesh)
 
 
 # ----------------------------------------------------------------------- xla
@@ -501,36 +441,6 @@ def _batch_invariance(fn, key, *, m, hidden, vocab, mesh):
   }
 
 
-def make_args_prepadded(key, *, m, hidden, vocab, mesh):
-  """`make_args` with each rank's `W` shard zero-padded to `padded_matmul`'s N."""
-  x, w, labels = make_args(key, m=m, hidden=hidden, vocab=vocab, mesh=None)
-  tp = int(mesh.shape[TP_AXIS])
-  v_local = vocab // tp
-  n_pad = zero_tim_padded_vocab_local(v_local, hidden)
-  w_padded = jnp.pad(
-      w.reshape(hidden, tp, v_local), ((0, 0), (0, 0), (0, n_pad - v_local))
-  ).reshape(hidden, tp * n_pad)
-  return (
-      op_bench_lib.put(x, mesh, None, None),
-      op_bench_lib.put(w_padded, mesh, None, TP_AXIS),
-      op_bench_lib.put(labels, mesh, None),
-  )
-
-
-def _matches_unpadded_zero_tim(fn, key, *, m, hidden, vocab, mesh):
-  """Pre-padded output == `zero_tim` on the unpadded `W`, bitwise."""
-  kw = dict(m=m, hidden=hidden, vocab=vocab, mesh=mesh)
-  got = jax.jit(fn)(*make_args_prepadded(key, **kw))
-  want = jax.jit(functools.partial(zero_tim_logprobs, mesh=mesh))(
-      *make_args(key, **kw)
-  )
-  return {
-      'eq_unpadded_zero_tim': op_bench_lib.bitwise_equal(
-          jax.device_get(got), jax.device_get(want)
-      )
-  }
-
-
 def cases(
     *,
     ms: Sequence[int] = op_bench_lib.M_DECODE + op_bench_lib.M_PREFILL,
@@ -539,7 +449,6 @@ def cases(
     single_device: bool = True,
     full_v_max_m: int | None = FULL_V_1DEV_MAX_M,
     invariance: bool = True,
-    prepadded_w: bool = True,
 ) -> list[op_bench_lib.OpCase]:
   """LM head + target log-prob cases (see module docstring)."""
   out = []
@@ -587,14 +496,8 @@ def cases(
               note=(
                   f'{_label(m)}: TP={dims.tp}, W [{dims.hidden}, {dims.vocab}]'
                   f' vocab-sharded ({dims.vocab // dims.tp}/rank). zero_tim'
-                  ' head = fixed_lm_head (M<256 padded to a pow2 row bucket'
-                  ' >= 8, M>256 lax.map over 256-row chunks; 256x256 N/K'
-                  ' tiles). Its cost is ~ceil(M/256) x ~1.1 ms on v5p: every'
-                  ' chunk re-streams the whole W shard through the Pallas'
-                  " matmul (~24% of MXU peak) and re-runs padded_matmul's"
-                  ' jnp.pad of W (XLA sinks it into the loop body), after a'
-                  ' once-per-call row-major copy of the column-major'
-                  ' (37984 % 128 != 0) W shard; zt_head+xla_logprob /'
+                  ' head = fixed_lm_head with ragged-N NT kernel on W.T for'
+                  ' column-major shards; zt_head+xla_logprob /'
                   ' xla_head+zt_logprob split the gap.'
                   ' tokamax_mosaic_tpu_vp = bench wrapper (public'
                   ' tokamax Op fwd with lse residual + its VJP kernel per'
@@ -602,35 +505,6 @@ def cases(
               ),
           )
       )
-      if prepadded_w:
-        v_local = dims.vocab // dims.tp
-        n_pad = zero_tim_padded_vocab_local(v_local, dims.hidden)
-        out.append(
-            op_bench_lib.OpCase(
-                op='lm_head_logprob_prepadded_w',
-                label=_label(m),
-                make_args=functools.partial(make_args_prepadded, **kw),
-                impls=(
-                    op_bench_lib.Impl(
-                        op_bench_lib.ZERO_TIM,
-                        functools.partial(
-                            zero_tim_prepadded_logprobs,
-                            mesh=mesh,
-                            v_local=v_local,
-                        ),
-                    ),
-                ),
-                grad_argnums=(0, 1),
-                mesh=mesh,
-                invariance=functools.partial(_matches_unpadded_zero_tim, **kw),
-                note=(
-                    f"{_label(m)}: zero_tim with each rank's W shard stored"
-                    ' pre-padded'
-                    f' {v_local} -> {n_pad} cols (no per-call jnp.pad in'
-                    ' padded_matmul); compare with lm_head_logprob/zero_tim'
-                ),
-            )
-        )
   if single_device:
     impls = [
         op_bench_lib.Impl(

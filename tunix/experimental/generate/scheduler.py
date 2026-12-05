@@ -80,7 +80,7 @@ class Scheduler:
   @functools.cached_property
   def chunked_prefill_length(self) -> int:
     # Chunked prefill length must be a power of two.
-    return 1 << (self._config.max_chunked_prefill_length.bit_length() - 1)
+    return self._config.chunked_prefill_length
 
   @property
   def num_active_requests(self) -> int:
