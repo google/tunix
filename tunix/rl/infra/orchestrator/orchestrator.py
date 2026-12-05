@@ -20,6 +20,7 @@ Provides supervised RL program execution (`run`).
 
 from collections.abc import Iterator, Mapping, Sequence
 import contextlib
+import functools
 import signal
 import threading
 import types
@@ -204,21 +205,13 @@ class ClusterOrchestrator:
           "ft/rollout/evicted_release_skips_total": 0.0,
       }
 
-    def _live_worker_chips() -> list[otel_metrics.WorkerChipReading]:
-      return [
-          (
-              info.roles,
-              status.value,
-              info.resources.get(datatypes.ALLOCATED_CHIPS_METADATA_KEY),
-          )
-          for info, _, status in self.registry.targets_with_status(
-              statuses=None
-          )
-      ]
-
     ft_metrics = otel_metrics.FaultToleranceOtelMetrics(_live_ft_metrics)
     try:
-      cluster_metrics = otel_metrics.ClusterOtelMetrics(_live_worker_chips)
+      cluster_metrics = otel_metrics.ClusterOtelMetrics(
+          functools.partial(
+              distributed_rl_engine.worker_chip_readings, self.registry
+          )
+      )
     except BaseException:
       ft_metrics.close()
       raise

@@ -21,7 +21,8 @@ role, so a fused worker (e.g. one serving both "trainer" and "inference") joins
 every matching role query. Role membership is snapshotted at registration time.
 """
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
+import contextlib
 import dataclasses
 import pickle
 import threading
@@ -67,6 +68,41 @@ class WorkerRegistry:
     self._condition = threading.Condition(self._lock)
     self._entries: dict[str, _WorkerEntry] = {}
     self._closed: bool = False
+    self._change_listeners: list[Callable[[], None]] = []
+
+  def add_change_listener(self, listener: Callable[[], None]) -> None:
+    """Registers a callback invoked outside the lock after registry mutations.
+
+    Listeners run synchronously on whichever thread mutates the registry
+    (discovery gRPC threads, lifecycle thread pool, or asyncio loop) and may
+    run concurrently or out of order across threads. Listeners must therefore
+    be fast, thread-safe, re-read current registry state instead of assuming
+    event ordering, and never mutate the registry. `close()` invokes registered
+    listeners once and clears them.
+
+    Args:
+      listener: Zero-argument callback invoked after each registry mutation.
+    """
+    with self._lock:
+      if listener not in self._change_listeners:
+        self._change_listeners.append(listener)
+
+  def remove_change_listener(self, listener: Callable[[], None]) -> None:
+    """Unregisters a previously added change listener (no-op if absent)."""
+    with self._lock:
+      with contextlib.suppress(ValueError):
+        self._change_listeners.remove(listener)
+
+  @staticmethod
+  def _notify_change_listeners(
+      listeners: Sequence[Callable[[], None]],
+  ) -> None:
+    """Invokes change listeners outside `self._lock`, failing open on errors."""
+    for listener in listeners:
+      try:
+        listener()
+      except Exception:  # pylint: disable=broad-exception-caught
+        logging.exception("WorkerRegistry change listener failed.")
 
   @property
   def is_closed(self) -> bool:
@@ -160,9 +196,11 @@ class WorkerRegistry:
     try:
       with self._condition:
         displaced_handle = self._insert_locked(info, handle, override=override)
+        listeners = tuple(self._change_listeners)
     except BaseException:
       handle.sync_close()
       raise
+    self._notify_change_listeners(listeners)
     if displaced_handle is not None:
       displaced_handle.sync_close()
     return info
@@ -195,6 +233,8 @@ class WorkerRegistry:
     )
     with self._condition:
       displaced_handle = self._insert_locked(info, handle, override=override)
+      listeners = tuple(self._change_listeners)
+    self._notify_change_listeners(listeners)
     if displaced_handle is not None:
       displaced_handle.sync_close()
     logging.info(
@@ -297,6 +337,7 @@ class WorkerRegistry:
     displaced_handle: remote_execution.ActorHandle | None = None
     duplicate_info: datatypes.WorkerInfo | None = None
     to_probe: tuple[remote_execution.ActorHandle, str] | None = None
+    listeners: tuple[Callable[[], None], ...] = ()
     try:
       with self._condition:
         if self._closed:
@@ -334,6 +375,7 @@ class WorkerRegistry:
             to_probe = (existing.handle, existing_addr)
         if duplicate_info is None and to_probe is None:
           displaced_handle = self._insert_locked(info, handle, override=True)
+          listeners = tuple(self._change_listeners)
       if to_probe is not None:
         existing_handle, existing_addr = to_probe
         if self._is_remote_worker_alive(existing_addr):
@@ -358,6 +400,7 @@ class WorkerRegistry:
                 f" {service_address} was registering"
             )
           displaced_handle = self._insert_locked(info, handle, override=True)
+          listeners = tuple(self._change_listeners)
     except BaseException:
       handle.sync_close()
       raise
@@ -371,6 +414,7 @@ class WorkerRegistry:
           service_address,
       )
       return duplicate_info
+    self._notify_change_listeners(listeners)
     if displaced_handle is not None:
       displaced_handle.sync_close()
     logging.info(
@@ -449,7 +493,9 @@ class WorkerRegistry:
       if entry is None or entry.handle is not expected_handle:
         return False
       entry.info.resources.update(resources)
-      return True
+      listeners = tuple(self._change_listeners)
+    self._notify_change_listeners(listeners)
+    return True
 
   def status(self, worker_id: str) -> AdmissionStatus:
     """Returns the current `AdmissionStatus` for `worker_id`."""
@@ -486,13 +532,17 @@ class WorkerRegistry:
         return False
       entry.status = status
       self._condition.notify_all()
-      return True
+      listeners = tuple(self._change_listeners)
+    self._notify_change_listeners(listeners)
+    return True
 
   def unregister(self, worker_id: str) -> None:
     """Removes a worker from the registry and closes its ActorHandle outside the lock."""
     with self._condition:
       handle = self._entries.pop(worker_id).handle
       self._condition.notify_all()
+      listeners = tuple(self._change_listeners)
+    self._notify_change_listeners(listeners)
     handle.sync_close()
 
   def unregister_handle(
@@ -514,6 +564,8 @@ class WorkerRegistry:
         return None
       self._entries.pop(worker_id)
       self._condition.notify_all()
+      listeners = tuple(self._change_listeners)
+    self._notify_change_listeners(listeners)
     handle.sync_close()
     return worker_id
 
@@ -524,6 +576,9 @@ class WorkerRegistry:
       self._entries.clear()
       self._closed = True
       self._condition.notify_all()
+      listeners = tuple(self._change_listeners)
+      self._change_listeners.clear()
+    self._notify_change_listeners(listeners)
 
     errors: list[BaseException] = []
     for handle in handles:

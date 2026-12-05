@@ -1221,5 +1221,200 @@ class ClusterOtelMetricsTest(absltest.TestCase):
     worker_chips_fn.assert_not_called()
 
 
+class ClusterChipTrackerTest(absltest.TestCase):
+
+  def test_integrates_mid_step_surge_and_computes_step_metrics(self):
+    now = [100.0]
+    workers: list[otel_metrics.WorkerChipReading] = [
+        (("actor",), "active", 8),
+        (("rollout",), "active", 16),
+        (("rollout",), "pending_weight_sync", 48),
+    ]
+    tracker = otel_metrics.ClusterChipTracker(
+        lambda: list(workers), clock=lambda: now[0]
+    )
+
+    start_snap = tracker.snapshot()
+    # 90s at 16 active rollout chips, then promote +48 -> 64 for 10s.
+    now[0] = 190.0
+    workers = [
+        (("actor",), "active", 8),
+        (("rollout",), "active", 16),
+        (("rollout",), "active", 48),
+    ]
+    tracker.on_change()
+    now[0] = 200.0
+    metrics = tracker.step_metrics(start_snapshot=start_snap)
+
+    self.assertEqual(metrics["cluster/chips/active_total"], 72.0)
+    self.assertEqual(metrics["cluster/chips/active/trainer"], 8.0)
+    self.assertEqual(metrics["cluster/chips/active/rollout"], 64.0)
+    self.assertEqual(metrics["cluster/chips/pending_weight_sync/rollout"], 0.0)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg/trainer"], 8.0)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg/rollout"], 20.8)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg_total"], 28.8)
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours/trainer"], 800.0 / 3600.0
+    )
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours/rollout"], 2080.0 / 3600.0
+    )
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours_total"], 2880.0 / 3600.0
+    )
+
+  def test_deduplicates_fused_multi_role_and_retains_zeros_on_eviction(self):
+    now = [10.0]
+    workers: list[otel_metrics.WorkerChipReading] = [
+        (("actor", "inference", "weight_sync"), "active", 4),
+        (("weight_sync",), "active", 8),
+        (("rollout",), "registered", 4),
+        (("rollout",), "active", None),
+    ]
+    tracker = otel_metrics.ClusterChipTracker(
+        lambda: list(workers), clock=lambda: now[0]
+    )
+
+    start_snap = tracker.snapshot()
+    now[0] = 20.0
+    workers = []
+    tracker.on_change()
+    now[0] = 30.0
+    end_snap = tracker.snapshot()
+
+    self.assertAlmostEqual(
+        end_snap.chip_seconds["trainer"] - start_snap.chip_seconds["trainer"],
+        40.0,
+    )
+    self.assertAlmostEqual(
+        end_snap.chip_seconds["reference"]
+        - start_snap.chip_seconds["reference"],
+        40.0,
+    )
+    self.assertAlmostEqual(
+        end_snap.chip_seconds["all"] - start_snap.chip_seconds["all"],
+        40.0,
+    )
+    self.assertEqual(end_snap.counts[("trainer", "active")], 0)
+    self.assertEqual(end_snap.counts[("reference", "active")], 0)
+    self.assertEqual(end_snap.counts[("all", "active")], 0)
+
+    metrics = tracker.step_metrics(start_snapshot=start_snap)
+    self.assertEqual(metrics["cluster/chips/active/trainer"], 0.0)
+    self.assertEqual(metrics["cluster/chips/active/reference"], 0.0)
+    self.assertEqual(metrics["cluster/chips/active_total"], 0.0)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg/trainer"], 2.0)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg/reference"], 2.0)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg_total"], 2.0)
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours/trainer"], 40.0 / 3600.0
+    )
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours/reference"], 40.0 / 3600.0
+    )
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours_total"], 40.0 / 3600.0
+    )
+
+  def test_empty_cluster_and_non_positive_dt_and_no_otel_dependency(self):
+    now = [50.0]
+    with mock.patch.object(otel_metrics, "otel_api", None):
+      tracker = otel_metrics.ClusterChipTracker(
+          lambda: [], clock=lambda: now[0]
+      )
+      start_snap = tracker.snapshot()
+      with self.assertRaisesRegex(ValueError, "end_snapshot.timestamp_s >"):
+        tracker.step_metrics(start_snapshot=start_snap)
+      future_snap = otel_metrics.ChipTelemetrySnapshot(
+          counts=start_snap.counts,
+          chip_seconds=start_snap.chip_seconds,
+          timestamp_s=start_snap.timestamp_s + 5.0,
+      )
+      with self.assertRaisesRegex(ValueError, "end_snapshot.timestamp_s >"):
+        tracker.step_metrics(start_snapshot=future_snap)
+
+      now[0] = 60.0
+      metrics = tracker.step_metrics(start_snapshot=start_snap)
+      self.assertEqual(
+          metrics,
+          {
+              "cluster/chips/active_total": 0.0,
+              "cluster/chips/pending_weight_sync/rollout": 0.0,
+              "cluster/chips/step_avg_total": 0.0,
+              "cluster/chips/step_chip_hours_total": 0.0,
+          },
+      )
+
+  def test_counts_match_cluster_otel_metrics_ssot(self):
+    reader = sdk_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+    workers: list[otel_metrics.WorkerChipReading] = [
+        (("actor", "inference", "weight_sync"), "active", 8),
+        (("rollout",), "active", 4),
+        (("rollout",), "pending_weight_sync", 4),
+    ]
+    gauge = otel_metrics.ClusterOtelMetrics(
+        lambda: list(workers), meter_provider=provider
+    )
+    self.addCleanup(gauge.close)
+    tracker = otel_metrics.ClusterChipTracker(
+        lambda: list(workers), clock=lambda: 1.0
+    )
+
+    _, points = otel_testing.collect_metric_kinds_and_points(reader)
+    otel_counts = {k: int(v) for k, v in _by_role_status(points).items()}
+    self.assertEqual(dict(tracker.snapshot().counts), otel_counts)
+
+  def test_role_first_observed_mid_step_integrates_from_activation(self):
+    now = [0.0]
+    workers: list[otel_metrics.WorkerChipReading] = []
+    tracker = otel_metrics.ClusterChipTracker(
+        lambda: list(workers), clock=lambda: now[0]
+    )
+    start_snap = tracker.snapshot()
+
+    now[0] = 5.0
+    workers = [(("actor",), "active", 8)]
+    tracker.on_change()
+    now[0] = 10.0
+    metrics = tracker.step_metrics(start_snapshot=start_snap)
+
+    self.assertEqual(metrics["cluster/chips/active/trainer"], 8.0)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg/trainer"], 4.0)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg_total"], 4.0)
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours/trainer"], 40.0 / 3600.0
+    )
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours_total"], 40.0 / 3600.0
+    )
+
+  def test_backward_clock_jump_clamps_without_subtracting_chip_seconds(self):
+    now = [10.0]
+    workers: list[otel_metrics.WorkerChipReading] = [
+        (("actor",), "active", 8),
+    ]
+    tracker = otel_metrics.ClusterChipTracker(
+        lambda: list(workers), clock=lambda: now[0]
+    )
+    now[0] = 20.0
+    snap_20 = tracker.snapshot()
+    self.assertAlmostEqual(snap_20.chip_seconds["trainer"], 80.0)
+    self.assertEqual(snap_20.timestamp_s, 20.0)
+
+    # A backward clock step must not subtract chip-seconds or rewind timestamp.
+    now[0] = 15.0
+    tracker.on_change()
+    snap_back = tracker.snapshot()
+    self.assertAlmostEqual(snap_back.chip_seconds["trainer"], 80.0)
+    self.assertEqual(snap_back.timestamp_s, 20.0)
+
+    now[0] = 30.0
+    snap_30 = tracker.snapshot()
+    self.assertAlmostEqual(snap_30.chip_seconds["trainer"], 160.0)
+    self.assertEqual(snap_30.timestamp_s, 30.0)
+
+
 if __name__ == "__main__":
   absltest.main()

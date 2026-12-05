@@ -2226,6 +2226,14 @@ class StandardRLProgram(RLProgram):
     if source_prepared is None or sync_task.done():
       await self._join_inflight_sync()
 
+  def _begin_engine_step_metrics(self) -> Callable[[], Mapping[str, float]]:
+    """Starts an engine step-metrics window when the engine exposes one."""
+    begin_fn = getattr(self.engine, "begin_step_metrics", None)
+    if begin_fn is None:
+      # Returns `{}` at step end when the engine omits step metrics.
+      return dict
+    return begin_fn()
+
   async def train_stage(self) -> None:
     """Stage 3: Streaming gradient accumulation with RLTrainerPayloads."""
     assert self.engine is not None
@@ -2289,6 +2297,7 @@ class StandardRLProgram(RLProgram):
         current_step = self._step
         step_start_time = time.monotonic()
         step_start_unix_s = time.time()
+        finish_engine_step_metrics = self._begin_engine_step_metrics()
         step_times = step_telemetry.StepTimes()
         last_train_end_mono = 0.0
         # Latest rollout-ready monotonic time among the groups consumed so far:
@@ -2584,6 +2593,7 @@ class StandardRLProgram(RLProgram):
         step_time_sec = time.monotonic() - step_start_time
         step_end_unix_s = time.time()
         self._otel_metrics.record_step_duration(step_time_sec)
+        engine_step_metrics = finish_engine_step_metrics()
 
         tied_dropped_groups_count = self._tied_dropped_groups_count
         tied_dropped_trajectories_count = self._tied_dropped_trajectories_count
@@ -2634,6 +2644,8 @@ class StandardRLProgram(RLProgram):
             trainer_data_waits=trainer_data_waits,
             scalar_sink=step_scalars,
         )
+        for tag, val in engine_step_metrics.items():
+          step_log_metric(tag, val, current_step)
         if step_scalars is not None:
           filtered_trajectory_ids = [
               item.traj_id

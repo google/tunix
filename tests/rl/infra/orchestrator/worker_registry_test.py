@@ -287,6 +287,13 @@ class WorkerRegistryTest(absltest.TestCase):
     worker_registry_testing.set_status(
         registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
     )
+    listener_events: list[tuple[worker_registry.AdmissionStatus, str]] = []
+    registry.add_change_listener(
+        lambda: listener_events.append((
+            registry.status("rollout-0"),
+            registry.info("rollout-0").resources["address"],
+        ))
+    )
 
     # 1. Existing worker at hostA:5001 is still alive -> reject hostB:6001.
     with self.assertRaisesRegex(
@@ -299,6 +306,7 @@ class WorkerRegistryTest(absltest.TestCase):
     live_probe_handle.sync_close.assert_called_once()
     rejected_new_handle.sync_close.assert_called_once()
     old_handle.sync_close.assert_not_called()
+    self.assertEmpty(listener_events)
     self.assertIs(registry.handle("rollout-0"), old_handle)
     self.assertEqual(
         registry.status("rollout-0"), worker_registry.AdmissionStatus.ACTIVE
@@ -310,6 +318,10 @@ class WorkerRegistryTest(absltest.TestCase):
     dead_probe_handle.sync_close.assert_called_once()
     old_handle.sync_close.assert_called_once()
     accepted_new_handle.sync_close.assert_not_called()
+    self.assertEqual(
+        listener_events,
+        [(worker_registry.AdmissionStatus.REGISTERED, "hostB:6001")],
+    )
     self.assertIs(registry.handle("rollout-0"), accepted_new_handle)
     self.assertEqual(
         registry.status("rollout-0"), worker_registry.AdmissionStatus.REGISTERED
@@ -1166,6 +1178,128 @@ class WorkerRegistryTest(absltest.TestCase):
     self.assertNotIn(
         datatypes.ALLOCATED_CHIPS_METADATA_KEY, info_default.resources
     )
+
+  def test_change_listener_fires_on_mutations_and_skips_noops(self):
+    registry = worker_registry.WorkerRegistry()
+    observed_snapshots: list[list[tuple[str, str]]] = []
+
+    def _on_change() -> None:
+      # Calling back into `targets_with_status` proves the listener runs outside
+      # `WorkerRegistry._lock` without deadlocking.
+      observed_snapshots.append([
+          (info.worker_id, status.value)
+          for info, _, status in registry.targets_with_status(statuses=None)
+      ])
+
+    registry.add_change_listener(_on_change)
+    registry.add_change_listener(_on_change)  # Deduplicated.
+
+    # 1. register()
+    registry.register(mock_worker.MockWorker(worker_id="w0", roles={"rollout"}))
+    # 2. register_handle() + failed duplicate does not notify.
+    h1 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("w1", [datatypes.Role.ROLLOUT], h1)
+    with self.assertRaises(ValueError):
+      registry.register_handle("w1", [datatypes.Role.ROLLOUT], h1)
+    # 3. register_from_hostname() + duplicate retry does not notify.
+    md = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 50051,
+        "worker_id": "w2",
+        "instance_id": "inst-2",
+    })
+    h2 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    with mock.patch.object(
+        remote_execution.ActorHandle,
+        "from_address",
+        autospec=True,
+        side_effect=[h2, mock.MagicMock(spec=remote_execution.ActorHandle)],
+    ):
+      registry.register_from_hostname("10.0.0.2", 0, md)
+      registry.register_from_hostname("10.0.0.2", 0, md)
+    # 4. update_resources() + mismatched handle does not notify.
+    self.assertTrue(
+        registry.update_resources("w1", {"k": "v"}, expected_handle=h1)
+    )
+    self.assertFalse(
+        registry.update_resources(
+            "w1",
+            {"k": "v2"},
+            expected_handle=mock.MagicMock(spec=remote_execution.ActorHandle),
+        )
+    )
+    # 5. set_status() + mismatched status does not notify.
+    self.assertTrue(
+        registry.set_status(
+            "w1",
+            worker_registry.AdmissionStatus.ACTIVE,
+            expected_handle=h1,
+            expected_status=worker_registry.AdmissionStatus.REGISTERED,
+        )
+    )
+    self.assertFalse(
+        registry.set_status(
+            "w1",
+            worker_registry.AdmissionStatus.ACTIVE,
+            expected_handle=h1,
+            expected_status=worker_registry.AdmissionStatus.REGISTERED,
+        )
+    )
+    # 6. unregister()
+    registry.unregister("w0")
+    # 7. unregister_handle() + unknown handle does not notify.
+    self.assertEqual(registry.unregister_handle(h1), "w1")
+    self.assertIsNone(
+        registry.unregister_handle(
+            mock.MagicMock(spec=remote_execution.ActorHandle)
+        )
+    )
+    # 8. close() notifies once and clears listeners so repeat close is silent.
+    registry.close()
+    registry.close()
+
+    self.assertEqual(
+        observed_snapshots,
+        [
+            [("w0", "registered")],
+            [("w0", "registered"), ("w1", "registered")],
+            [("w0", "registered"), ("w1", "registered"), ("w2", "registered")],
+            [("w0", "registered"), ("w1", "registered"), ("w2", "registered")],
+            [("w0", "registered"), ("w1", "active"), ("w2", "registered")],
+            [("w1", "active"), ("w2", "registered")],
+            [("w2", "registered")],
+            [],
+        ],
+    )
+
+  def test_change_listener_fails_open_and_supports_removal(self):
+    registry = worker_registry.WorkerRegistry()
+    calls: list[str] = []
+
+    def _bad_listener() -> None:
+      calls.append("bad")
+      raise RuntimeError("boom")
+
+    def _good_listener() -> None:
+      calls.append("good")
+
+    registry.add_change_listener(_bad_listener)
+    registry.add_change_listener(_good_listener)
+    h0 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    with self.assertLogs(level="ERROR") as err_logs:
+      registry.register_handle("w0", [datatypes.Role.ROLLOUT], h0)
+    self.assertEqual(calls, ["bad", "good"])
+    self.assertTrue(
+        any("change listener failed" in line for line in err_logs.output)
+    )
+    self.assertIn("w0", registry)
+
+    registry.remove_change_listener(_bad_listener)
+    registry.remove_change_listener(_bad_listener)  # Idempotent.
+    registry.remove_change_listener(_good_listener)
+    calls.clear()
+    registry.unregister("w0")
+    self.assertEmpty(calls)
 
 
 if __name__ == "__main__":

@@ -1924,6 +1924,11 @@ class DistributedRLEngineTest(absltest.TestCase):
         hasattr(rl_engine_interface.AbstractRLEngine, "fault_tolerance_metrics")
     )
 
+  def test_abstract_rl_engine_omits_begin_step_metrics(self):
+    self.assertFalse(
+        hasattr(rl_engine_interface.AbstractRLEngine, "begin_step_metrics")
+    )
+
   def test_configure_worker_default_role_is_actor(self):
     algo_cfg = algorithm_config.GRPOConfig()
     algo_cfg.temperature = 1.0
@@ -2954,6 +2959,265 @@ class DistributedRLEngineTest(absltest.TestCase):
           },
       )
       await minimal_engine.close()
+
+    asyncio.run(_run())
+
+  def test_begin_step_metrics_computes_live_avg_and_chip_hours(self):
+    now = [10.0]
+    registry = worker_registry.WorkerRegistry()
+    h_t = MockActorHandle()
+    h_r0 = MockActorHandle()
+    h_r1 = MockActorHandle()
+    registry.register_handle(
+        "trainer-0",
+        [datatypes.Role.ACTOR],
+        h_t,
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 8},
+    )
+    registry.register_handle(
+        "rollout-0",
+        [datatypes.Role.ROLLOUT],
+        h_r0,
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 16},
+    )
+    registry.register_handle(
+        "rollout-1",
+        [datatypes.Role.ROLLOUT],
+        h_r1,
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 48},
+    )
+    worker_registry_testing.set_status(
+        registry, "trainer-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry,
+        "rollout-1",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+
+    engine = distributed_rl_engine.DistributedRLEngine(
+        registry=registry, chip_clock=lambda: now[0]
+    )
+    finish_step_metrics = engine.begin_step_metrics()
+    now[0] = 100.0
+    registry.set_status(
+        "rollout-1",
+        worker_registry.AdmissionStatus.ACTIVE,
+        expected_handle=h_r1,
+        expected_status=worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    now[0] = 110.0
+    metrics = finish_step_metrics()
+    self.assertEqual(metrics["cluster/chips/active_total"], 72.0)
+    self.assertEqual(metrics["cluster/chips/active/trainer"], 8.0)
+    self.assertEqual(metrics["cluster/chips/active/rollout"], 64.0)
+    self.assertEqual(metrics["cluster/chips/pending_weight_sync/rollout"], 0.0)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg/trainer"], 8.0)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg/rollout"], 20.8)
+    self.assertAlmostEqual(metrics["cluster/chips/step_avg_total"], 28.8)
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours/trainer"], 800.0 / 3600.0
+    )
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours/rollout"], 2080.0 / 3600.0
+    )
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours_total"], 2880.0 / 3600.0
+    )
+
+  def test_chip_tracker_flushes_across_all_registry_mutations(self):
+    now = [0.0]
+    registry = worker_registry.WorkerRegistry()
+    engine = distributed_rl_engine.DistributedRLEngine(
+        registry=registry, chip_clock=lambda: now[0]
+    )
+    h_r0 = MockActorHandle()
+    h_r1 = MockActorHandle()
+    registry.register_handle(
+        "r0",
+        [datatypes.Role.ROLLOUT],
+        h_r0,
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 4},
+    )
+    registry.register_handle(
+        "r1",
+        [datatypes.Role.ROLLOUT],
+        h_r1,
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 8},
+    )
+    worker_registry_testing.set_status(
+        registry, "r0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry, "r1", worker_registry.AdmissionStatus.ACTIVE
+    )
+
+    # 1. Crash-restart displacement (override=True): 12*10 + 8*10 = 200 chip-s.
+    finish_step = engine.begin_step_metrics()
+    now[0] = 10.0
+    registry.register_handle(
+        "r0", [datatypes.Role.ROLLOUT], MockActorHandle(), override=True
+    )
+    now[0] = 20.0
+    self.assertAlmostEqual(
+        finish_step()["cluster/chips/step_chip_hours/rollout"], 200.0 / 3600.0
+    )
+
+    # 2. update_resources(): 8*10 + 12*10 = 200 chip-s.
+    finish_step = engine.begin_step_metrics()
+    now[0] = 30.0
+    self.assertTrue(
+        registry.update_resources(
+            "r1",
+            {datatypes.ALLOCATED_CHIPS_METADATA_KEY: 12},
+            expected_handle=h_r1,
+        )
+    )
+    now[0] = 40.0
+    self.assertAlmostEqual(
+        finish_step()["cluster/chips/step_chip_hours/rollout"], 200.0 / 3600.0
+    )
+
+    # 3. unregister(): 12*10 + 0*10 = 120 chip-s.
+    finish_step = engine.begin_step_metrics()
+    now[0] = 50.0
+    registry.unregister("r1")
+    now[0] = 60.0
+    self.assertAlmostEqual(
+        finish_step()["cluster/chips/step_chip_hours/rollout"], 120.0 / 3600.0
+    )
+
+    # 4. unregister_handle() eviction: 4*10 + 0*10 = 40 chip-s.
+    h_r2 = MockActorHandle()
+    registry.register_handle(
+        "r2",
+        [datatypes.Role.ROLLOUT],
+        h_r2,
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 4},
+    )
+    worker_registry_testing.set_status(
+        registry, "r2", worker_registry.AdmissionStatus.ACTIVE
+    )
+    finish_step = engine.begin_step_metrics()
+    now[0] = 70.0
+    self.assertIsNotNone(registry.unregister_handle(h_r2))
+    now[0] = 80.0
+    self.assertAlmostEqual(
+        finish_step()["cluster/chips/step_chip_hours/rollout"], 40.0 / 3600.0
+    )
+
+    # 5. close(): 4*10 + 0*10 = 40 chip-s.
+    h_r3 = MockActorHandle()
+    registry.register_handle(
+        "r3",
+        [datatypes.Role.ROLLOUT],
+        h_r3,
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 4},
+    )
+    worker_registry_testing.set_status(
+        registry, "r3", worker_registry.AdmissionStatus.ACTIVE
+    )
+    finish_step = engine.begin_step_metrics()
+    now[0] = 90.0
+    registry.close()
+    now[0] = 100.0
+    metrics = finish_step()
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours/rollout"], 40.0 / 3600.0
+    )
+    self.assertAlmostEqual(
+        metrics["cluster/chips/step_chip_hours_total"], 40.0 / 3600.0
+    )
+
+  def test_begin_step_metrics_rejects_non_positive_dt(self):
+    now = [50.0]
+    registry = worker_registry.WorkerRegistry()
+    h_t = MockActorHandle()
+    registry.register_handle(
+        "trainer-0",
+        [datatypes.Role.ACTOR],
+        h_t,
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 8},
+    )
+    worker_registry_testing.set_status(
+        registry, "trainer-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    engine = distributed_rl_engine.DistributedRLEngine(
+        registry=registry, chip_clock=lambda: now[0]
+    )
+    finish_step = engine.begin_step_metrics()
+    with self.assertRaisesRegex(ValueError, "end_snapshot.timestamp_s >"):
+      finish_step()
+    now[0] = 45.0
+    with self.assertRaisesRegex(ValueError, "end_snapshot.timestamp_s >"):
+      finish_step()
+
+  def test_engine_close_detaches_chip_listener_and_init_error_does_not_leak(
+      self,
+  ):
+    async def _run():
+      now = [10.0]
+      registry = worker_registry.WorkerRegistry()
+      h_t = MockActorHandle()
+      registry.register_handle(
+          "trainer-0",
+          [datatypes.Role.ACTOR],
+          h_t,
+          resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 8},
+      )
+      worker_registry_testing.set_status(
+          registry, "trainer-0", worker_registry.AdmissionStatus.ACTIVE
+      )
+      engine = distributed_rl_engine.DistributedRLEngine(
+          registry=registry, chip_clock=lambda: now[0]
+      )
+      finish_step = engine.begin_step_metrics()
+      await engine.close()
+      await engine.close()  # Idempotent.
+
+      # Mutating `registry` after `engine.close()` must not flush the detached
+      # tracker at t=20, so reading at t=30 still sees 8 chips across [10, 30].
+      now[0] = 20.0
+      registry.unregister("trainer-0")
+      now[0] = 30.0
+      self.assertAlmostEqual(
+          finish_step()["cluster/chips/step_avg_total"], 8.0
+      )
+
+      # Init failure during capacity check must not attach a leaked listener.
+      short_registry = worker_registry.WorkerRegistry()
+      short_registry.register_handle(
+          "r0", [datatypes.Role.ROLLOUT], MockActorHandle()
+      )
+      worker_registry_testing.set_status(
+          short_registry, "r0", worker_registry.AdmissionStatus.ACTIVE
+      )
+      ft_mgr = fault_tolerance_manager_lib.FaultToleranceManager(
+          short_registry,
+          config=datatypes.FaultToleranceConfig(
+              enabled=True,
+              min_active_rollout_ratio=None,
+              min_active_rollout_workers=2,
+              min_active_rollout_grace_s=0.0,
+          ),
+      )
+      with mock.patch.object(
+          short_registry,
+          "add_change_listener",
+          wraps=short_registry.add_change_listener,
+      ) as mock_add:
+        with self.assertRaises(
+            fault_tolerance_manager_lib.RolloutCapacityError
+        ):
+          distributed_rl_engine.DistributedRLEngine(
+              registry=short_registry,
+              fault_tolerance_manager=ft_mgr,
+              chip_clock=lambda: now[0],
+          )
+        mock_add.assert_not_called()
 
     asyncio.run(_run())
 

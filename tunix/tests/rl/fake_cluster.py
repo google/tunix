@@ -14,7 +14,7 @@
 
 """Test-only single-machine real-gRPC cluster harness for Tunix Orchestrator."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import concurrent.futures
 import contextlib
 import dataclasses
@@ -137,6 +137,7 @@ class FakeClusterHarness:
       routed_experts_num_experts: int | None = None,
       rollout_max_prompt_length: int = 32,
       response_tokens_per_turn: int | None = None,
+      allocated_chips: Mapping[str, int] | None = None,
   ) -> None:
     self.num_rollout_workers = num_rollout_workers
     self.weight_sync_mode = weight_sync_mode
@@ -176,6 +177,7 @@ class FakeClusterHarness:
     self.routed_experts_num_experts = routed_experts_num_experts
     self.rollout_max_prompt_length = rollout_max_prompt_length
     self.response_tokens_per_turn = response_tokens_per_turn
+    self.allocated_chips: dict[str, int] = dict(allocated_chips or {})
 
     self.injector = fault_injection.FaultInjector()
     self.orchestrator = orchestrator.ClusterOrchestrator(
@@ -305,6 +307,10 @@ class FakeClusterHarness:
       )
     return bound_port
 
+  def add_rollout_worker(self, wid: str, *, override: bool = False) -> int:
+    """Starts and registers an additional rollout worker at runtime."""
+    return self._create_and_register_rollout_worker(wid, override=override)
+
   def register_worker_from_discovery(
       self,
       worker_id: str,
@@ -314,18 +320,25 @@ class FakeClusterHarness:
       override: bool = False,
   ) -> datatypes.WorkerInfo:
     """Encodes discovery metadata and registers worker with WorkerRegistry."""
-    metadata = pickle.dumps({
+    chips = self.allocated_chips.get(worker_id)
+    payload: dict[str, Any] = {
         "service_type": service_type,
         "service_port": port,
         "worker_id": worker_id,
         "instance_id": instance_id,
-    })
+    }
+    if chips is not None:
+      payload[datatypes.ALLOCATED_CHIPS_METADATA_KEY] = chips
+    metadata = pickle.dumps(payload)
     if override:
       role = (
           datatypes.Role.ACTOR
           if service_type == "trainer"
           else datatypes.Role.ROLLOUT
       )
+      resources: dict[str, Any] = {"address": f"localhost:{port}"}
+      if chips is not None:
+        resources[datatypes.ALLOCATED_CHIPS_METADATA_KEY] = chips
       return self.orchestrator.registry.register_handle(
           worker_id=worker_id,
           roles=[role],
@@ -334,7 +347,7 @@ class FakeClusterHarness:
               rpc_timeout_s=self.rpc_timeout_s,
           ),
           instance_id=instance_id,
-          resources={"address": f"localhost:{port}"},
+          resources=resources,
           override=True,
       )
     return self.orchestrator.registry.register_from_hostname(

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 import contextlib
+import dataclasses
 import functools
 import logging
 import math
@@ -41,6 +42,7 @@ except ImportError:
 _InstanceT = TypeVar("_InstanceT")
 
 _CLUSTER_METER_NAME = "tunix.cluster"
+_SECONDS_PER_HOUR = 3600.0
 _TRACKED_CHIP_STATUSES: tuple[str, ...] = ("pending_weight_sync", "active")
 _CHIP_ROLE_ALIASES: Mapping[str, str] = {
     "actor": "trainer",
@@ -401,6 +403,32 @@ class FaultToleranceOtelMetrics:
     self._REGISTRY.discard(self._provider, self)
 
 
+def _aggregate_worker_chips(
+    workers: Iterable[WorkerChipReading],
+    observed_roles: set[str],
+) -> dict[tuple[str, str], int]:
+  """Sums post-bring-up worker chips by `(role, status)` and tracks roles."""
+  totals: dict[tuple[str, str], int] = {}
+  for raw_roles, status, chips in workers:
+    if chips is None or status not in _TRACKED_CHIP_STATUSES:
+      continue
+    roles = {
+        _CHIP_ROLE_ALIASES.get(r, r) for r in raw_roles if r != "weight_sync"
+    }
+    if not roles:
+      continue
+    observed_roles.update(roles)
+    totals[("all", status)] = totals.get(("all", status), 0) + chips
+    for role in roles:
+      totals[(role, status)] = totals.get((role, status), 0) + chips
+
+  counts: dict[tuple[str, str], int] = {}
+  for role in (*sorted(observed_roles), "all"):
+    for status in _TRACKED_CHIP_STATUSES:
+      counts[(role, status)] = totals.get((role, status), 0)
+  return counts
+
+
 class ClusterOtelMetrics:
   """Exports live `tunix.cluster.allocated_chips` readings via OpenTelemetry.
 
@@ -440,42 +468,144 @@ class ClusterOtelMetrics:
         ),
     )
 
-  def _aggregate_locked(
-      self, workers: Iterable[WorkerChipReading]
-  ) -> dict[tuple[str, str], int]:
-    """Sums post-bring-up worker chips by `(role, status)` and tracks roles."""
-    totals: dict[tuple[str, str], int] = {}
-    for raw_roles, status, chips in workers:
-      if chips is None or status not in _TRACKED_CHIP_STATUSES:
-        continue
-      roles = {
-          _CHIP_ROLE_ALIASES.get(r, r) for r in raw_roles if r != "weight_sync"
-      }
-      if not roles:
-        continue
-      self._observed_roles.update(roles)
-      totals[("all", status)] = totals.get(("all", status), 0) + chips
-      for role in roles:
-        totals[(role, status)] = totals.get((role, status), 0) + chips
-
-    counts: dict[tuple[str, str], int] = {}
-    for role in (*sorted(self._observed_roles), "all"):
-      for status in _TRACKED_CHIP_STATUSES:
-        counts[(role, status)] = totals.get((role, status), 0)
-    return counts
-
   def _emit_chip_counts(
       self, observation_cls: type[otel_api_types.Observation]
   ) -> Iterable[otel_api_types.Observation]:
     workers = self._worker_chips_fn()
     with self._observed_roles_lock:
-      counts = self._aggregate_locked(workers)
+      counts = _aggregate_worker_chips(workers, self._observed_roles)
     for (role, status), chips in counts.items():
       yield observation_cls(chips, attributes={"role": role, "status": status})
 
   def close(self) -> None:
     """Detaches this emitter from future `tunix.cluster.allocated_chips` polls."""
     self._REGISTRY.discard(self._provider, self)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ChipTelemetrySnapshot:
+  """Atomic snapshot of live cluster chip counts and cumulative chip-seconds.
+
+  Attributes:
+    counts: Pool-deduplicated post-bring-up chip counts keyed by `(role,
+      status)`.
+    chip_seconds: Cumulative active physical chip-seconds keyed by canonical
+      compute role plus `"all"`.
+    timestamp_s: Monotonic clock timestamp at which `chip_seconds` was flushed.
+  """
+
+  counts: Mapping[tuple[str, str], int]
+  chip_seconds: Mapping[str, float]
+  timestamp_s: float
+
+
+class ClusterChipTracker:
+  """Tracks piecewise-constant active cluster chip-seconds across mutations.
+
+  Integrates active physical chip-seconds whenever the worker set changes
+  (`on_change()`) or is read (`snapshot()`), reusing `_aggregate_worker_chips`
+  so OTel gauges and step-averaged scalars share identical role aliasing,
+  fused-worker deduplication, and status filtering.
+  """
+
+  def __init__(
+      self,
+      worker_chips_fn: Callable[[], Iterable[WorkerChipReading]],
+      *,
+      clock: Callable[[], float] = time.monotonic,
+  ) -> None:
+    self._worker_chips_fn = worker_chips_fn
+    self._clock = clock
+    self._lock = threading.Lock()
+    self._observed_roles: set[str] = set()
+    self._chip_seconds: dict[str, float] = {"all": 0.0}
+    # Holds the prior interval's counts for piecewise-constant integration so
+    # `WorkerRegistry` can invoke `on_change()` outside its lock (maintaining a
+    # single deadlock-free lock order: `ClusterChipTracker -> WorkerRegistry`).
+    # `snapshot()` always queries fresh live counts under `self._lock`.
+    workers = self._worker_chips_fn()
+    self._last_ts: float = self._clock()
+    self._last_counts: dict[tuple[str, str], int] = _aggregate_worker_chips(
+        workers, self._observed_roles
+    )
+    for role in self._observed_roles:
+      self._chip_seconds.setdefault(role, 0.0)
+
+  def _sync_locked(self) -> tuple[dict[tuple[str, str], int], float]:
+    """Flushes elapsed chip-seconds using prior counts, then refreshes counts."""
+    workers = self._worker_chips_fn()
+    now = self._clock()
+    dt = now - self._last_ts
+    if dt > 0.0:
+      for role in (*self._observed_roles, "all"):
+        self._chip_seconds[role] += (
+            self._last_counts.get((role, "active"), 0) * dt
+        )
+      self._last_ts = now
+    counts = _aggregate_worker_chips(workers, self._observed_roles)
+    for role in self._observed_roles:
+      self._chip_seconds.setdefault(role, 0.0)
+    self._last_counts = counts
+    return counts, self._last_ts
+
+  def on_change(self) -> None:
+    """Flushes elapsed active chip-seconds and refreshes cached chip counts."""
+    with self._lock:
+      self._sync_locked()
+
+  def snapshot(self) -> ChipTelemetrySnapshot:
+    """Atomically flushes and returns live counts and cumulative chip-seconds."""
+    with self._lock:
+      counts, now = self._sync_locked()
+      return ChipTelemetrySnapshot(
+          counts=dict(counts),
+          chip_seconds=dict(self._chip_seconds),
+          timestamp_s=now,
+      )
+
+  def step_metrics(
+      self,
+      *,
+      start_snapshot: ChipTelemetrySnapshot,
+  ) -> dict[str, float]:
+    """Returns live, step-averaged, and step chip-hour metrics (`cluster/chips/*`)."""
+    end_snapshot = self.snapshot()
+    dt = end_snapshot.timestamp_s - start_snapshot.timestamp_s
+    if dt <= 0.0:
+      raise ValueError(
+          "step_metrics requires end_snapshot.timestamp_s >"
+          " start_snapshot.timestamp_s (got"
+          f" start={start_snapshot.timestamp_s},"
+          f" end={end_snapshot.timestamp_s})."
+      )
+    counts = end_snapshot.counts
+    delta_all = (
+        end_snapshot.chip_seconds["all"] - start_snapshot.chip_seconds["all"]
+    )
+    metrics: dict[str, float] = {
+        "cluster/chips/active_total": float(counts[("all", "active")]),
+        "cluster/chips/pending_weight_sync/rollout": float(
+            counts.get(("rollout", "pending_weight_sync"), 0)
+        ),
+        "cluster/chips/step_avg_total": delta_all / dt,
+        "cluster/chips/step_chip_hours_total": delta_all / _SECONDS_PER_HOUR,
+    }
+    observed_roles = sorted(
+        role
+        for role, status in counts
+        if role != "all" and status == "active"
+    )
+    for role in observed_roles:
+      delta_role = (
+          end_snapshot.chip_seconds.get(role, 0.0)
+          - start_snapshot.chip_seconds.get(role, 0.0)
+      )
+      metrics[f"cluster/chips/active/{role}"] = float(counts[(role, "active")])
+      metrics[f"cluster/chips/step_avg/{role}"] = delta_role / dt
+      metrics[f"cluster/chips/step_chip_hours/{role}"] = (
+          delta_role / _SECONDS_PER_HOUR
+      )
+    return metrics
 
 
 def _validate_breakdown_entry(

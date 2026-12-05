@@ -6116,6 +6116,105 @@ class RLProgramTest(parameterized.TestCase):
         )
     )
 
+  def test_train_stage_logs_engine_step_metrics_and_forwards_to_step_commit(
+      self,
+  ):
+    async def _run():
+      exporter, provider = self._make_otel_log_exporter()
+      program = self._create_program(
+          dataset=["prompt_0", "prompt_1"],
+          batch_size=2,
+          sync_weights=False,
+          otel_logger_provider=provider,
+      )
+      self.addCleanup(program.close)
+      program.engine = self.mock_engine
+      expected_step_metrics = {
+          "cluster/chips/active_total": 16.0,
+          "cluster/chips/step_avg_total": 12.5,
+          "cluster/chips/step_chip_hours_total": 0.25,
+          "cluster/chips/active/rollout": 8.0,
+          "cluster/chips/step_avg/rollout": 4.5,
+          "cluster/chips/step_chip_hours/rollout": 0.09,
+          "cluster/chips/pending_weight_sync/rollout": 4.0,
+      }
+      events: list[str] = []
+
+      def _finish_engine_step_metrics():
+        events.append("finish_engine_step_metrics")
+        return dict(expected_step_metrics)
+
+      self.mock_engine.begin_step_metrics.return_value = (
+          _finish_engine_step_metrics
+      )
+
+      orig_drain = program._drain_filtered_groups
+
+      async def _recording_drain():
+        events.append("drain_filtered_groups")
+        return await orig_drain()
+
+      program._drain_filtered_groups = _recording_drain
+      for group_idx in (0, 1):
+        await program.scored_q.put(self._scored_item(group_idx))
+      await program.scored_q.close()
+
+      await program.train_stage()
+
+      self.mock_engine.begin_step_metrics.assert_called_once_with()
+      self.assertEqual(
+          events, ["finish_engine_step_metrics", "drain_filtered_groups"]
+      )
+      logger = program.metrics_logger
+      for full_tag, expected_val in expected_step_metrics.items():
+        prefix, metric_name = full_tag.split("/", maxsplit=1)
+        self.assertEqual(
+            logger.get_metric(prefix, metric_name, "train"),
+            expected_val,
+            msg=full_tag,
+        )
+      commit_records = [
+          r.log_record
+          for r in exporter.get_finished_logs()
+          if r.log_record.event_name == otel_events.STEP_COMMIT_EVENT_NAME
+      ]
+      self.assertLen(commit_records, 1)
+      commit_metrics = commit_records[0].body["metrics"]
+      for full_tag, expected_val in expected_step_metrics.items():
+        self.assertEqual(commit_metrics[full_tag], expected_val, msg=full_tag)
+
+    asyncio.run(_run())
+
+  def test_train_stage_skips_engine_step_metrics_without_engine_hook(self):
+    async def _run():
+      minimal_engine = mock.create_autospec(
+          rl_engine_interface.AbstractRLEngine, instance=True
+      )
+      minimal_engine.train_step = mock.AsyncMock(return_value="step_done")
+      minimal_engine.get_metrics = mock.AsyncMock(return_value=None)
+      minimal_engine.sync_weights = mock.AsyncMock(return_value=1)
+      program = self._create_program(
+          dataset=["prompt_0", "prompt_1"],
+          batch_size=2,
+          sync_weights=False,
+      )
+      self.addCleanup(program.close)
+      program.engine = minimal_engine
+      for group_idx in (0, 1):
+        await program.scored_q.put(self._scored_item(group_idx))
+      await program.scored_q.close()
+
+      await program.train_stage()
+
+      self.assertFalse(hasattr(minimal_engine, "begin_step_metrics"))
+      self.assertFalse(
+          program.metrics_logger.metric_exists(
+              "cluster", "chips/active_total", "train"
+          )
+      )
+
+    asyncio.run(_run())
+
   def test_run_logs_rollout_health_and_slowest_rollouts(self):
     async def _run():
       conversation = [

@@ -31,6 +31,7 @@ import functools
 import inspect
 import itertools
 import math
+import time
 from typing import Any
 import uuid
 
@@ -40,6 +41,7 @@ from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.common import logging_utils
+from tunix.rl.common import otel_metrics
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import fault_tolerance_manager as fault_tolerance_manager_lib
 from tunix.rl.infra.orchestrator import rl_engine_interface
@@ -413,6 +415,20 @@ def _assign_rollout_stripes(
   return target_actors, actors[best_w]
 
 
+def worker_chip_readings(
+    registry: worker_registry.WorkerRegistry,
+) -> list[otel_metrics.WorkerChipReading]:
+  """Snapshots `(roles, status, allocated_chips)` for all registered workers."""
+  return [
+      (
+          info.roles,
+          status.value,
+          info.resources.get(datatypes.ALLOCATED_CHIPS_METADATA_KEY),
+      )
+      for info, _, status in registry.targets_with_status(statuses=None)
+  ]
+
+
 class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
   """Worker-backed compute router dispatching RPCs across role pools."""
 
@@ -430,6 +446,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
           ]
           | None
       ) = None,
+      chip_clock: Callable[[], float] = time.monotonic,
   ):
     """Initializes DistributedRLEngine."""
     self._registry = registry
@@ -467,6 +484,14 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     ] = {}
     if configured_trainers is not None:
       self.record_configured_trainers(configured_trainers)
+    # Attach chip tracking last so earlier __init__ validation failures never
+    # leak a listener onto `registry`. Each `begin_step_metrics()` call
+    # snapshots live registry state before integrating the step window.
+    self._chip_tracker = otel_metrics.ClusterChipTracker(
+        functools.partial(worker_chip_readings, registry),
+        clock=chip_clock,
+    )
+    self._registry.add_change_listener(self._chip_tracker.on_change)
 
   def record_configured_trainers(
       self,
@@ -1532,6 +1557,22 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     )
     return metrics
 
+  def begin_step_metrics(self) -> Callable[[], dict[str, float]]:
+    """Captures step-start engine telemetry and returns a step-end finisher.
+
+    Generic step-window hook for engine-owned step-bounded scalar metrics
+    (currently `cluster/chips/*`). Future engine-side per-step metrics (such as
+    fault-tolerance degraded time, eviction counts, or weight-sync totals) can
+    be added here without modifying `StandardRLProgram`.
+
+    Returns:
+      Zero-argument callable returning step-bounded `tag -> float` metrics.
+    """
+    chip_start = self._chip_tracker.snapshot()
+    return functools.partial(
+        self._chip_tracker.step_metrics, start_snapshot=chip_start
+    )
+
   async def save_checkpoint(
       self,
       role: datatypes.Role = datatypes.Role.ACTOR,
@@ -1637,6 +1678,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
 
   async def close(self) -> None:
     """Closes the rollout execution session and cancels any pending polling tasks."""
+    self._registry.remove_change_listener(self._chip_tracker.on_change)
     self._inflight_fwd_bwd.clear()
     self._fault_tolerance_manager.set_staging_slot_floor(None, 0)
     await self._rollout_session.close()
