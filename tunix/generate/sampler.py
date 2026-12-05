@@ -41,7 +41,7 @@ import tunix.generate.beam_search as beam_search_lib
 import tunix.generate.tokenizer_adapter as tok_adapter
 from tunix.processors import audio_processor
 from tunix.processors import image_processor
-from tunix.rl import reshard
+from tunix.utils import reshard
 
 
 def _to_flat_dict(

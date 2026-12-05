@@ -80,26 +80,19 @@ class SpecsHeadTest(parameterized.TestCase):
   @parameterized.parameters(*_MS)
   def test_mesh_case(self, m):
     (case,) = specs_head.cases(
-        ms=(m,), dims=specs_head.TINY, single_device=False, prepadded_w=False
+        ms=(m,), dims=specs_head.TINY, single_device=False
     )
     self.assertEqual(case.op, 'lm_head_logprob')
     rows = self._check(
         case,
-        (lib.ZERO_TIM, 'xla', 'zt_head+xla_logprob', 'xla_head+zt_logprob'),
+        (
+            lib.ZERO_TIM,
+            'xla',
+            'zt_head+xla_logprob',
+            'xla_head+zt_logprob',
+        ),
     )
     self.assertEqual(rows[0].invariance, {'rows_1_and_half_vs_M': True})
-
-  @parameterized.parameters(*_MS)
-  def test_prepadded_w_case(self, m):
-    _, case = specs_head.cases(
-        ms=(m,), dims=specs_head.TINY, single_device=False
-    )
-    self.assertEqual(case.op, 'lm_head_logprob_prepadded_w')
-    _, w, _ = case.make_args(jax.random.key(0))
-    # 1100 -> 1280 columns per rank (256-column tile).
-    self.assertEqual(w.shape, (specs_head.TINY.hidden, 4 * 1280))
-    rows = self._check(case, (lib.ZERO_TIM,))
-    self.assertEqual(rows[0].invariance, {'eq_unpadded_zero_tim': True})
 
   @parameterized.parameters(*_MS)
   def test_single_device_cases(self, m):

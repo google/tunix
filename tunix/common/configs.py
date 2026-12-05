@@ -302,6 +302,13 @@ class RolloutConfig:
   # different semantics.
   rollout_vanilla_v2_num_top_logprobs: int = 0
 
+  # Whether sliding-window caches get as many device pages as global-attention
+  # caches. When False, they are capped at the device pages the active windows
+  # of `rollout_vanilla_v2_max_num_seqs` sequences need, and global-attention
+  # caches split the remaining device budget. Their device prefix cache then
+  # holds fewer pages, so fewer prefix hits reach full length.
+  rollout_vanilla_v2_use_full_kv_cache_for_sliding_window: bool = True
+
   # Trajectory execution configs.
   episode_timeout: float = 600.0
   overlong_filter: bool = False

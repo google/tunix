@@ -126,10 +126,160 @@ class OtelEventsTest(absltest.TestCase):
     self.assertFalse(noop_events.enabled)
     noop_events.emit("worker.test", "ping")
 
+    # A processor-less SDK LoggerProvider reports `logger.enabled() == False`.
+    empty_provider = sdk_logs.LoggerProvider()
+    self.addCleanup(empty_provider.shutdown)
+    empty_events = otel_events.OtelEventLogger(
+        "tunix.test", logger_provider=empty_provider
+    )
+    self.assertFalse(empty_events.enabled)
+    empty_events.emit("worker.test", "ping")
+
+    # A provider returning `NoOpLogger` is treated as disabled.
+    class _ReturnsNoOpProvider:
+
+      def get_logger(self, scope: str):
+        del scope
+        return otel_logs.NoOpLogger("")
+
+    noop_logger_events = otel_events.OtelEventLogger(
+        "tunix.test", logger_provider=_ReturnsNoOpProvider()  # type: ignore[arg-type]
+    )
+    self.assertFalse(noop_logger_events.enabled)
+    noop_logger_events.emit("worker.test", "ping")
+
     with mock.patch.object(otel_events, "otel_logs", None):
       unavailable_events = otel_events.OtelEventLogger("tunix.test")
       self.assertFalse(unavailable_events.enabled)
       unavailable_events.emit("worker.test", "ping")
+
+  def test_default_attributes_parent_str_rejection_and_emit_exception_guard(
+      self,
+  ):
+    events = otel_events.OtelEventLogger(
+        "tunix.test",
+        logger_provider=self.provider,
+        default_attributes={"worker_id": "w0", "bad": float("nan")},
+    )
+    disabled_events = otel_events.OtelEventLogger(
+        "tunix.disabled", logger_provider=otel_logs.NoOpLoggerProvider()
+    )
+    ctx = lineage.LineageContext(
+        tracking_id="traj_0", parent_tracking_ids=["p_ctx"]
+    )
+    for bad_parents in ("p0", b"p0", "", b""):
+      with self.assertRaises(TypeError):
+        events.emit(
+            "worker.test",
+            "ping",
+            lineage_ctx=ctx,
+            parent_tracking_ids=bad_parents,  # type: ignore[arg-type]
+        )
+      with self.assertRaises(TypeError):
+        disabled_events.emit(
+            "worker.test",
+            "ping",
+            lineage_ctx=ctx,
+            parent_tracking_ids=bad_parents,  # type: ignore[arg-type]
+        )
+    with mock.patch.object(otel_events, "otel_logs", None):
+      with self.assertRaises(TypeError):
+        otel_events.emit_log_record(
+            self.provider.get_logger("tunix.direct"),
+            event_name="tunix.event.worker.test.ping",
+            component="worker.test",
+            operation="ping",
+            parent_tracking_ids=b"p0",  # type: ignore[arg-type]
+        )
+    events.emit(
+        "worker.test",
+        "ping",
+        parent_tracking_ids=("p0",),
+        attributes={"step": 1},
+    )
+    events.emit(
+        "worker.test",
+        "ping",
+        parent_tracking_ids=("p0",),
+        attributes={"worker_id": "w1"},
+    )
+    records = [r.log_record for r in self.exporter.get_finished_logs()]
+    self.assertLen(records, 2)
+    attrs0 = records[0].attributes
+    attrs1 = records[1].attributes
+    assert attrs0 is not None and attrs1 is not None
+    self.assertEqual(attrs0["tunix.worker_id"], "w0")
+    self.assertEqual(attrs0["tunix.step"], 1)
+    self.assertNotIn("tunix.bad", attrs0)
+    self.assertEqual(attrs1["tunix.worker_id"], "w1")
+
+    # Direct `emit_log_record` callers also get `tunix.` prefixing,
+    # sanitization, override precedence, and core-key protection on
+    # `default_attributes`.
+    direct_logger = self.provider.get_logger("tunix.direct")
+    otel_events.emit_log_record(
+        direct_logger,
+        event_name="tunix.event.worker.test.direct",
+        component="worker.test",
+        operation="direct",
+        tracking_id="traj_direct",
+        default_attributes={
+            "worker_id": "w_default",
+            "role": "rollout",
+            "bad": float("nan"),
+            "tracking_id": "must_not_override",
+        },
+        attributes={
+            "worker_id": "w_override",
+            "role": float("nan"),
+        },
+    )
+    direct_attrs = self.exporter.get_finished_logs()[-1].log_record.attributes
+    assert direct_attrs is not None
+    self.assertEqual(direct_attrs["tunix.worker_id"], "w_override")
+    self.assertEqual(direct_attrs["tunix.role"], "rollout")
+    self.assertEqual(direct_attrs["tunix.tracking_id"], "traj_direct")
+    self.assertNotIn("worker_id", direct_attrs)
+    self.assertNotIn("role", direct_attrs)
+    self.assertNotIn("bad", direct_attrs)
+    self.assertNotIn("tunix.bad", direct_attrs)
+
+    class _FailingProcessor(sdk_logs.LogRecordProcessor):
+
+      def on_emit(self, log_record):
+        del log_record
+        raise RuntimeError("exporter down")
+
+      def shutdown(self, timeout_millis=30000):
+        del timeout_millis
+
+      def force_flush(self, timeout_millis=30000):
+        del timeout_millis
+        return True
+
+    failing_provider = sdk_logs.LoggerProvider()
+    failing_provider.add_log_record_processor(_FailingProcessor())
+    self.addCleanup(failing_provider.shutdown)
+    failing_events = otel_events.OtelEventLogger(
+        "tunix.fail", logger_provider=failing_provider
+    )
+    with (
+        mock.patch.object(otel_events, "_last_emit_error_s", float("-inf")),
+        mock.patch.object(
+            otel_events.time, "monotonic", side_effect=[100.0, 110.0, 160.0]
+        ),
+    ):
+      with self.assertLogs(otel_events.__name__, level="WARNING") as logs:
+        failing_events.emit("worker.test", "boom1")
+        failing_events.emit("worker.test", "boom2")
+        failing_events.emit("worker.test", "boom3")
+    # Second failure inside the 60s throttle window is suppressed; third logs
+    # again once the interval elapses.
+    self.assertLen(logs.output, 2)
+    self.assertIn("boom1", logs.output[0])
+    self.assertIn("exporter down", logs.output[0])
+    self.assertIn("boom3", logs.output[1])
+    self.assertIn("exporter down", logs.output[1])
 
   def test_global_provider_resolution_and_concurrent_first_call(self):
     with mock.patch.object(

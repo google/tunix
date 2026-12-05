@@ -18,7 +18,10 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.rl import algo_core
 from tunix.rl import algorithm_config
+from tunix.rl import common
 from tunix.rl import function_registry
+from tunix.sft import metrics_logger
+from tunix.sft import utils as sft_utils
 
 
 class AlgoCoreTest(absltest.TestCase):
@@ -407,7 +410,6 @@ class AlgoCoreTest(absltest.TestCase):
     # aggregation would instead give -1.875.
     from types import SimpleNamespace  # pylint: disable=g-import-not-at-top
     from flax import nnx  # pylint: disable=g-import-not-at-top
-    from tunix.rl import common  # pylint: disable=g-import-not-at-top
 
     class _SegAwareToy(nnx.Module):
       """Tiny model whose attention is confined to same-segment positions."""
@@ -504,7 +506,6 @@ class AlgoCoreTest(absltest.TestCase):
     """Fused in-loss agreement/IS/RS/masking produces identical loss, grads, and metrics to 2-pass."""
     from types import SimpleNamespace  # pylint: disable=g-import-not-at-top
     from flax import nnx  # pylint: disable=g-import-not-at-top
-    from tunix.rl import common  # pylint: disable=g-import-not-at-top
 
     class _ToyModel(nnx.Module):
 
@@ -798,10 +799,18 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
     self.assertAlmostEqual(float(out.aux_metrics['is_ratio/mean']), 1.0)
     self.assertAlmostEqual(float(out.aux_metrics['ppo_kl'].compute()), 0.0)
     self.assertGreater(
-        float(out.aux_metrics['score_centering/abs_coeff_sum_mean'].compute()),
+        float(
+            out.aux_metrics[
+                'rollout_corr/score_centering/abs_coeff_sum_mean'
+            ].compute()
+        ),
         0.0,
     )
-    for key in algo_core.common.SCORE_CENTERING_METRICS:
+    for key in (
+        'rollout_corr/score_centering/head_mass_q_mean',
+        'rollout_corr/score_centering/tail_ratio_rho_mean',
+        'rollout_corr/score_centering/abs_coeff_sum_mean',
+    ):
       self.assertIn(key, out.aux_metrics)
     self.assertAlmostEqual(
         float(out.primary_loss.compute()), float(chunked.primary_loss.compute())
@@ -892,14 +901,13 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
         float(out.primary_loss.compute()), -2.0, rtol=1e-5
     )
     np.testing.assert_allclose(
-        float(
-            out.aux_metrics['sampler_trainer/seq_error_masked_frac'].compute()
-        ),
+        float(out.aux_metrics['rollout_corr/seq_error_masked_frac'].compute()),
         0.5,
         rtol=1e-5,
     )
     self.assertEqual(
-        float(out.aux_metrics['sampler_trainer/seq_error_masked_count']), 1.0
+        float(out.aux_metrics['rollout_corr/seq_error_masked_count']),
+        1.0,
     )
 
   def test_uncapped_token_is_with_geometric_rs(self):
@@ -929,7 +937,7 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
         float(out.primary_loss.compute()), -1.5, rtol=1e-5
     )
     np.testing.assert_allclose(
-        float(out.aux_metrics['sampler_rs/rejected_fraction'].compute()),
+        float(out.aux_metrics['rollout_corr/rs_rejected_frac'].compute()),
         0.5,
         rtol=1e-5,
     )
@@ -985,7 +993,7 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
         float(out.primary_loss.compute()), -1.0, rtol=1e-5
     )
     np.testing.assert_allclose(
-        float(out.aux_metrics['sampler_rs/rejected_fraction'].compute()),
+        float(out.aux_metrics['rollout_corr/rs_rejected_frac'].compute()),
         0.5,
         rtol=1e-5,
     )
@@ -1018,7 +1026,7 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
     )
     # 1 out of 5 valid tokens was rejected -> 0.2
     np.testing.assert_allclose(
-        float(out.aux_metrics['sampler_rs/rejected_fraction'].compute()),
+        float(out.aux_metrics['rollout_corr/rs_rejected_frac'].compute()),
         0.2,
         rtol=1e-5,
     )
@@ -1037,16 +1045,16 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
     out = algo_core.grpo_loss_fn(self.model, ex, cfg, pad_id=0, eos_id=-1)
     aux = out.aux_metrics
     np.testing.assert_allclose(
-        float(aux['sampler_is/seq_kl_mean'].compute()), 0.2, rtol=1e-5
+        float(aux['rollout_corr/seq_kl_mean'].compute()), 0.2, rtol=1e-5
     )
     expected_geo_mean = 0.5 * (np.exp(-0.1) + np.exp(-0.3))
     np.testing.assert_allclose(
-        float(aux['sampler_is/seq_geo_ratio_mean'].compute()),
+        float(aux['rollout_corr/seq_geo_ratio_mean'].compute()),
         expected_geo_mean,
         rtol=1e-5,
     )
     np.testing.assert_allclose(
-        float(aux['sampler_is/seq_geo_ratio_max']),
+        float(aux['rollout_corr/seq_geo_ratio_max']),
         float(np.exp(-0.1)),
         rtol=1e-5,
     )
@@ -1088,7 +1096,8 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
 
     # 2. Under seq_logprob_error_threshold:
     # Seq 0 has a non-finite scored token and must be dropped (masked_count=1),
-    # leaving only Seq 1 (adv=4.0 -> loss=-4.0), while mult_prob_error_mean stays finite.
+    # leaving only Seq 1 (adv=4.0 -> loss=-4.0), while
+    # rollout_corr/mult_prob_error_mean stays finite.
     cfg_err = self._config(seq_logprob_error_threshold=2.0)
     out_err = algo_core.grpo_loss_fn(
         self.model, ex, cfg_err, pad_id=0, eos_id=-1
@@ -1097,22 +1106,20 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
         float(out_err.primary_loss.compute()), -4.0, rtol=1e-5
     )
     self.assertEqual(
-        float(out_err.aux_metrics['sampler_trainer/seq_error_masked_count']),
+        float(out_err.aux_metrics['rollout_corr/seq_error_masked_count']),
         1.0,
     )
     self.assertTrue(
         np.isfinite(
             float(
                 out_err.aux_metrics[
-                    'sampler_trainer/mult_prob_error_mean'
+                    'rollout_corr/mult_prob_error_mean'
                 ].compute()
             )
         )
     )
 
   def test_sampler_agreement_handles_non_finite_logps_on_masked_tokens(self):
-    from tunix.rl import common  # pylint: disable=g-import-not-at-top
-
     mask = jnp.array([[1.0, 1.0, 0.0, 0.0]], dtype=jnp.float32)
     per_token_logps = jnp.array(
         [[-1.0, -1.0, -jnp.inf, jnp.nan]], dtype=jnp.float32
@@ -1139,7 +1146,8 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
     self.assertEqual(float(weights[0, 2]), 0.0)
     self.assertEqual(float(weights[0, 3]), 0.0)
     self.assertEqual(
-        float(metrics['sampler_rs/rejected_fraction'][0].compute()), 0.0
+        float(metrics['rollout_corr/rs_rejected_frac'][0].compute()),
+        0.0,
     )
 
     # Fused agreement / IS / RS path in grpo_loss_fn with non-finite logps on
@@ -1167,6 +1175,123 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
           bool(jnp.all(jnp.isfinite(common._metric_scalar(v)))),
           msg=f'Metric {k} is non-finite',
       )
+
+  def test_rollout_corr_metrics_registry_matches_emitted_keys_and_reducers(
+      self,
+  ):
+    lp = self.trainer_logp
+    # Validate both configurations through production `AlgorithmConfig`
+    # (`score_centering` and `sampler_rs` are mutually exclusive in production).
+    is_rs_kwargs = dict(
+        sampler_is='token',
+        sampler_is_threshold=2.0,
+        sampler_rs='geometric',
+        sampler_rs_min=0.8,
+        sampler_rs_max=1.5,
+        seq_logprob_error_threshold=2.0,
+    )
+    sc_kwargs = dict(
+        sampler_is='token',
+        sampler_is_threshold=2.0,
+        score_centering=True,
+    )
+    algorithm_config.AlgorithmConfig(**is_rs_kwargs)
+    algorithm_config.AlgorithmConfig(**sc_kwargs)
+
+    # 3 drifted sequences so every filter/IS/diff/seq metric is non-degenerate:
+    # - Seq 0: |diff|=1.2 -> exp(1.2)>2.0 (masked by seq_logprob_error_threshold
+    #   so seq_error_masked_count == 1.0 and 2*count != count).
+    # - Seq 1: diff=-0.5 -> seq_geo_ratio=0.606 < 0.8 (rejected by sampler_rs).
+    # - Seq 2: token 0 ratio=exp(0.8)>2.0 (clipped), token 1 ratio=exp(-0.2),
+    #   seq_geo_ratio=exp(0.3)=1.35 in [0.8, 1.5] (kept).
+    ex_is_rs = self._example(
+        prompt_ids=jnp.array([[1, 2], [1, 2], [1, 2]], jnp.int32),
+        prompt_mask=jnp.array([[1, 1], [1, 1], [1, 1]], jnp.int32),
+        completion_ids=jnp.array([[3, 4, 5], [6, 7, 3], [4, 5, 6]], jnp.int32),
+        completion_mask=jnp.array(
+            [[1.0, 1.0, 1.0], [1.0, 1.0, 0.0], [1.0, 1.0, 0.0]], jnp.float32
+        ),
+        advantages=jnp.array([1.0, 2.0, 3.0], jnp.float32),
+        old_per_token_logps=jnp.array(
+            [
+                [lp - 1.2, lp - 1.2, lp - 1.2],
+                [lp + 0.5, lp + 0.5, lp],
+                [lp - 0.8, lp + 0.2, lp],
+            ],
+            jnp.float32,
+        ),
+    )
+    topk_ids = jnp.broadcast_to(jnp.array([1, 2], jnp.int32), (2, 3, 2))
+    topk_logps = jnp.broadcast_to(
+        jnp.log(jnp.array([0.4, 0.3], jnp.float32)), (2, 3, 2)
+    )
+    ex_sc = self._example(
+        old_per_token_logps=jnp.array(
+            [[lp - 0.4, lp + 0.2, lp - 0.1], [lp + 0.3, lp - 0.5, lp]],
+            jnp.float32,
+        ),
+        old_topk_token_ids=topk_ids,
+        old_topk_logps=topk_logps,
+    )
+
+    out_is_rs = algo_core.grpo_loss_fn(
+        self.model, ex_is_rs, self._config(**is_rs_kwargs), pad_id=0, eos_id=-1
+    )
+    out_sc = algo_core.grpo_loss_fn(
+        self.model, ex_sc, self._config(**sc_kwargs), pad_id=0, eos_id=-1
+    )
+
+    # Confirm non-degenerate count so the np.sum multi-microbatch check is real.
+    self.assertEqual(
+        float(out_is_rs.aux_metrics['rollout_corr/seq_error_masked_count']),
+        1.0,
+    )
+
+    emitted: dict[str, object] = {}
+    for out in (out_sc, out_is_rs):
+      for k, v in out.aux_metrics.items():
+        if k.startswith('rollout_corr/'):
+          emitted[k] = v
+    self.assertEqual(set(emitted), set(common.ROLLOUT_CORR_METRICS))
+
+    for key, reducer in common.ROLLOUT_CORR_METRICS.items():
+      with self.subTest(key=key):
+        self.assertTrue(
+            key.startswith(metrics_logger.TOP_LEVEL_METRIC_PREFIXES),
+            msg=f'Missing top-level prefix for {key}',
+        )
+        val = emitted[key]
+        is_weighted = sft_utils.is_weighted_metric(val)
+        self.assertEqual(
+            is_weighted,
+            reducer is common.global_weighted_mean,
+            msg=f'WeightedMetric/reducer mismatch for {key}',
+        )
+        if not is_weighted:
+          self.assertIs(
+              reducer,
+              metrics_logger.default_scalar_reducer(key),
+              msg=f'Reducer mismatch for {key}',
+          )
+        reduced_single = float(reducer([val]))
+        reduced_multi = float(reducer([val, val]))
+        self.assertTrue(
+            np.isfinite(reduced_single),
+            msg=f'Non-finite single-microbatch reduction for {key}',
+        )
+        self.assertTrue(
+            np.isfinite(reduced_multi),
+            msg=f'Non-finite multi-microbatch reduction for {key}',
+        )
+        expected_multi = (
+            2.0 * reduced_single if reducer is np.sum else reduced_single
+        )
+        self.assertAlmostEqual(
+            reduced_multi,
+            expected_multi,
+            places=5,
+            msg=f'Unexpected multi-microbatch reduction for {key}',
+        )
 
   def test_dropped_sequence_severs_backward_gradient_under_extreme_drift(self):
     from flax import nnx  # pylint: disable=g-import-not-at-top

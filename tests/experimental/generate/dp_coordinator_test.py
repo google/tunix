@@ -15,6 +15,7 @@
 from absl.testing import absltest
 import jax.numpy as jnp
 import numpy as np
+from tunix.common import datatypes
 from tunix.experimental.generate import configs
 from tunix.experimental.generate import dp_coordinator as dp_coordinator_lib
 from tunix.experimental.generate import request as request_lib
@@ -67,6 +68,40 @@ class DPCoordinatorTest(absltest.TestCase):
       make_coordinator(
           max_model_len=24, max_device_size_gib=6 * testing_utils.GIB_PER_PAGE
       )
+
+
+  def test_sliding_window_cache_only_needs_its_window(self):
+    scheduler_config = configs.SchedulerConfig(
+        max_num_batched_tokens=4, max_num_seqs=4, max_chunked_prefill_length=4
+    )
+
+    def make(max_window_pages):
+      return dp_coordinator_lib.DPCoordinator(
+          cache_config=configs.CacheConfig(
+              max_device_size_gib=2 * 64 * testing_utils.GIB_PER_PAGE,
+              page_size=testing_utils.PAGE_SIZE,
+              dtype=jnp.float32,
+              max_window_pages={4: max_window_pages},
+          ),
+          scheduler_config=scheduler_config,
+          cache_geometries={
+              'full': datatypes.CacheGeometry(num_kv_heads=1, head_dim=1),
+              'sliding': datatypes.CacheGeometry(
+                  num_kv_heads=1, head_dim=1, window_size=4
+              ),
+          },
+          mesh=testing_utils.mesh(),
+          max_model_len=24,
+          eos_token_ids=frozenset(),
+      )
+
+    # A 4-token prefill past a 4-token window spans 2 pages of 4, plus one for
+    # a window starting mid-page, well short of the 7 a full sequence needs.
+    make(max_window_pages=3)
+    with self.assertRaisesRegex(
+        ValueError, 'needs up to 3 pages of each cache with window_size=4'
+    ):
+      make(max_window_pages=2)
 
 
 class AddRequestTest(absltest.TestCase):

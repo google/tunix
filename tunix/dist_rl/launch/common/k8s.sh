@@ -126,8 +126,8 @@ CONTAINER_ARGS_STR="$(format_args "${CONTAINER_CONFIG_ARGS[@]}")"
 
 # Sandbox environment of the orchestrator and rollout processes: the
 # `kubernetes_config` placement and `ORCHESTRATOR_ID`, which keys the job-scoped
-# `SandboxFleet` they share. Placed before `ROLE_ENV_*` so role overrides take
-# precedence.
+# `SandboxFleet` they share. `resolve_config` rejects overriding these variables
+# in `cluster_config.roles.{orchestrator,rollout}.env`.
 SANDBOX_ENV_PREFIX="ORCHESTRATOR_ID=$(printf '%q' "${K8S_ORCHESTRATOR_ID}") "
 if [[ -n "${SANDBOX_NAMESPACE}" ]]; then
   SANDBOX_ENV_PREFIX+="NAMESPACE=$(printf '%q' "${SANDBOX_NAMESPACE}") "
@@ -392,8 +392,10 @@ render_rollout_yaml() {
   fi
 
   # Multi-host Ray rollouts start Ray on every host with these commands before
-  # `startup_cmd`, so the Ray actors inherit the role env from them. It comes
-  # last, as in `startup_cmd`, so it overrides the JAX cache settings above.
+  # `startup_cmd`, so the Ray actors inherit the role env from them.
+  # `resolve_config` rejects JAX cache variables in
+  # `cluster_config.roles.rollout.env`, so this cannot override the cache
+  # settings above.
   if [[ -n "${ROLE_ENV_ROLLOUT}" ]]; then
     ray_head_pre_init_cmd+=" && export ${ROLE_ENV_ROLLOUT}"
     ray_worker_pre_init_cmd+=" && export ${ROLE_ENV_ROLLOUT}"
@@ -594,7 +596,9 @@ case "${COMMAND}" in
     stop_trainer
     stop_rollout
     start_orchestrator
-    start_trainer
+    if runs_trainer_node; then
+      start_trainer
+    fi
     start_rollout
     if is_true "${OTEL_ENABLE}"; then
       ensure_otel_dashboard "${RUN_ID}"
@@ -613,6 +617,10 @@ case "${COMMAND}" in
     fi
     ;;
   trainer)
+    if ! runs_trainer_node; then
+      echo "Error: run_mode=eval starts no trainer; the 'trainer' command needs run_mode=train." >&2
+      exit 1
+    fi
     stop_trainer
     start_trainer
     ;;

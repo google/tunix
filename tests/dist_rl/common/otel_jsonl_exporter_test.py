@@ -23,7 +23,6 @@ from unittest import mock
 
 from absl.testing import absltest
 from etils import epath
-from opentelemetry import _logs as otel_logs
 from opentelemetry import metrics as otel_metrics
 from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk import metrics as sdk_metrics
@@ -34,6 +33,13 @@ from opentelemetry.util import _once
 from tunix.dist_rl.common import lineage
 from tunix.dist_rl.common import otel_jsonl_exporter as exp
 from tunix.dist_rl.common import otel_setup
+
+# pylint: disable=g-import-not-at-top
+try:
+  from opentelemetry import logs as otel_logs  # pyrefly: ignore[missing-module-attribute]
+except ImportError:
+  from opentelemetry import _logs as otel_logs
+# pylint: enable=g-import-not-at-top
 
 
 def _reset_providers() -> None:

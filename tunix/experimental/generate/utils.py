@@ -14,7 +14,7 @@
 
 """Utilities for the v2 sampler."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 import math
 from typing import Any
@@ -135,8 +135,10 @@ def resolve_max_device_size_gib(
 
 def to_cache_config(
     rollout_config: common_configs.RolloutConfig,
+    scheduler_config: configs.SchedulerConfig,
     dtype: jax.typing.DTypeLike,
     mesh: jax.sharding.Mesh,
+    cache_geometries: Mapping[str, datatypes.CacheGeometry],
 ) -> configs.CacheConfig:
   """Returns the cache config of each DP rank of `mesh`.
 
@@ -145,9 +147,34 @@ def to_cache_config(
 
   Args:
     rollout_config: The rollout configuration.
+    scheduler_config: The scheduler configuration, which bounds the pages a
+      sliding-window cache needs.
     dtype: The data type of KV cache entries.
     mesh: The mesh the KV caches are sharded over.
+    cache_geometries: The geometry of each named cache.
   """
+  page_size = rollout_config.rollout_vanilla_v2_kv_cache_page_size
+  use_full_sliding_kvcache = (
+      rollout_config.rollout_vanilla_v2_use_full_kv_cache_for_sliding_window
+  )
+
+  max_window_pages = None
+  if not use_full_sliding_kvcache:
+    # Limit the number of pages allocated to sliding-window layers to the worst
+    # case for active sequences. This decreases the prefix hit rate but frees up
+    # device pages for global-attention layers.
+    max_window_pages = {}
+    for g in cache_geometries.values():
+      if g.window_size is None:
+        continue
+
+      max_pages = max_window_pages_per_seq(
+          scheduler_config, g.window_size, page_size
+      )
+      max_window_pages[g.window_size] = (
+          scheduler_config.max_num_seqs * max_pages
+      )
+
   return configs.CacheConfig(
       max_device_size_gib=resolve_max_device_size_gib(
           rollout_config.rollout_vanilla_v2_hbm_utilization, mesh
@@ -155,9 +182,10 @@ def to_cache_config(
       max_host_size_gib=(
           rollout_config.rollout_vanilla_v2_host_size_gib / len(dp_ranks(mesh))
       ),
-      page_size=rollout_config.rollout_vanilla_v2_kv_cache_page_size,
+      page_size=page_size,
       enable_prefix_caching=rollout_config.rollout_vanilla_v2_enable_prefix_caching,
       dtype=dtype,
+      max_window_pages=max_window_pages,
   )
 
 
@@ -291,6 +319,43 @@ def verify_sampling_params(
 def cdiv(a: int, b: int) -> int:
   """Returns the ceiling of `a / b` for integers."""
   return -(-a // b)
+
+
+def max_window_pages_per_seq(
+    scheduler_config: configs.SchedulerConfig,
+    window_size: int,
+    page_size: int,
+) -> int:
+  """Returns the most device pages one sequence holds in a sliding window.
+
+  A sliding-window cache keeps the last `window_size` completed tokens, and
+  the scheduler allocates slots past them for the tokens it runs next:
+  - A decode allocates `num_scheduler_steps` slots while the previous step's
+    `num_scheduler_steps` tokens may still be in flight, so not yet completed,
+    which is `2 * num_scheduler_steps - 1` slots past the window.
+  - A full prefill of at most `chunked_prefill_length` tokens allocates
+    `num_scheduler_steps - 1` extra slots for the tokens it decodes in the same
+    engine step. Nothing is in flight before a prefill runs.
+  - A chunked prefill allocates `chunked_prefill_length` slots.
+  See `Scheduler._get_n_tokens_to_schedule` and `DPCoordinator`'s in-flight
+  accounting. The window may start mid-page, so the span can cover one more
+  page than its length requires.
+
+  Args:
+    scheduler_config: The scheduler configuration.
+    window_size: The number of tokens the sliding window attends to.
+    page_size: The number of tokens per page.
+
+  Returns:
+    The maximum number of device pages a sequence holds in the window.
+  """
+  tokens_past_window = max(
+      scheduler_config.chunked_prefill_length
+      + scheduler_config.num_scheduler_steps
+      - 1,
+      2 * scheduler_config.num_scheduler_steps - 1,
+  )
+  return cdiv(window_size + tokens_past_window, page_size) + 1
 
 
 def next_power_of_2(x: int) -> int:
@@ -534,29 +599,37 @@ def derive_cache_sharding() -> jax.sharding.NamedSharding:
 
 def compute_page_limits(
     config: configs.CacheConfig,
-    element_shapes: Sequence[tuple[int, int, int]],
+    cache_geometries: Mapping[str, datatypes.CacheGeometry],
+    element_shapes: Mapping[datatypes.CacheGeometry, tuple[int, int, int]],
     sharding: jax.sharding.NamedSharding,
-) -> tuple[int, int]:
-  """Calculates the per-cache device and host page capacities.
+) -> dict[datatypes.CacheGeometry, tuple[int, int]]:
+  """Calculates the device and host page capacities of each cache geometry.
 
-  Each cache is assigned the same number of device and host pages.
+  First, the device budget is split so every cache gets the same number of
+  device pages. Each geometry whose window size is listed in
+  `config.max_window_pages` is then capped at `min(equal_pages, cap)` (with the
+  cap rounded down to a multiple of the DP size), and only geometries without
+  an entry split the remaining device budget equally. Host pages are split
+  equally across all caches.
 
   Args:
     config: Cache capacity configuration.
-    element_shapes: The packed element shape of every cache, one entry each.
+    cache_geometries: The geometry of each named cache.
+    element_shapes: The packed element shape of each geometry's caches.
     sharding: The device sharding of every cache.
 
   Returns:
-    A `(num_device_pages, num_host_pages)` tuple giving the device and host
-    page capacities per cache.
+    The `(num_device_pages, num_host_pages)` of each cache of each geometry.
 
   Raises:
-    ValueError: If `element_shapes` is empty, or if `config.max_device_size_gib`
-      cannot hold at least one page per data-parallel replica across all caches.
+    ValueError: If `cache_geometries` is empty, or if
+      `config.max_device_size_gib` cannot hold at least one page per
+      data-parallel replica across all caches.
   """
-  if not element_shapes:
-    raise ValueError("element_shapes must not be empty.")
+  if not cache_geometries:
+    raise ValueError("cache_geometries must not be empty.")
 
+  num_caches_per_geometry = Counter(cache_geometries.values())
   dtype_bytes = jnp.dtype(config.dtype).itemsize
 
   # Pages are sharded across DP replicas, so they are allocated in groups of
@@ -565,31 +638,75 @@ def compute_page_limits(
   dp_axes = kv_cache_dp_axes(sharding.mesh)
   dp_size = math.prod(sharding.mesh.shape[axis] for axis in dp_axes)
 
-  group_shapes = [
-      sharding.shard_shape((dp_size, config.page_size, *shape))
-      for shape in element_shapes
-  ]
-  bytes_per_device_per_group = dtype_bytes * sum(
-      math.prod(shape) for shape in group_shapes
-  )
+  # The bytes each device needs for one page per replica, and the host needs
+  # for one page, of every cache of a geometry.
+  device_bytes_per_replica_page = {}
+  host_bytes_per_page = {}
+  for geometry, num_caches in num_caches_per_geometry.items():
+    element_shape = element_shapes[geometry]
+    device_shard_shape = sharding.shard_shape(
+        (dp_size, config.page_size, *element_shape)
+    )
+    device_bytes_per_replica_page[geometry] = (
+        num_caches * dtype_bytes * math.prod(device_shard_shape)
+    )
+    host_bytes_per_page[geometry] = (
+        num_caches * dtype_bytes * config.page_size * math.prod(element_shape)
+    )
+  device_budget_bytes = math.floor(config.max_device_size_gib * _GIB)
+  host_budget_bytes = math.floor(config.max_host_size_gib * _GIB)
 
-  max_device_bytes = math.floor(config.max_device_size_gib * _GIB)
-  num_groups = max_device_bytes // bytes_per_device_per_group
-  if num_groups <= 0:
+  # First, distribute bytes so each cache has an equal number of
+  # device pages.
+  equal_pages_per_replica = device_budget_bytes // sum(
+      device_bytes_per_replica_page.values()
+  )
+  if equal_pages_per_replica <= 0:
     raise ValueError(
         "Cannot allocate 0 device pages. max_device_size_gib="
-        f"{config.max_device_size_gib} ({max_device_bytes} bytes) is smaller "
-        f"than the {bytes_per_device_per_group} bytes each device needs to "
-        f"hold one page on each of {dp_size} DP replica(s)."
+        f"{config.max_device_size_gib} ({device_budget_bytes} bytes) is"
+        f" smaller than the {sum(device_bytes_per_replica_page.values())} bytes"
+        f" each device needs to hold one page on each of {dp_size} DP"
+        " replica(s)."
     )
-  num_device_pages = num_groups * dp_size
 
-  # Host pages are not sharded, so the host stores every page whole.
-  bytes_per_page = (
-      dtype_bytes
-      * config.page_size
-      * sum(math.prod(shape) for shape in element_shapes)
-  )
-  max_host_bytes = math.floor(config.max_host_size_gib * _GIB)
-  num_host_pages = max_host_bytes // bytes_per_page
-  return num_device_pages, num_host_pages
+  # Then, cap device pages for geometries with `max_window_pages`.
+  max_window_pages = config.max_window_pages or {}
+  capped_pages_per_replica = {}
+  uncapped_geometries = []
+  for geometry in num_caches_per_geometry:
+    if geometry.window_size not in max_window_pages:
+      uncapped_geometries.append(geometry)
+      continue
+
+    max_replica_pages = max_window_pages[geometry.window_size] // dp_size
+    if max_replica_pages <= 0:
+      raise ValueError(
+          f"Cannot allocate 0 device pages. max_window_pages"
+          f"[{geometry.window_size}]={max_window_pages[geometry.window_size]}"
+          f" is smaller than dp_size={dp_size}."
+      )
+    capped_pages_per_replica[geometry] = min(
+        equal_pages_per_replica, max_replica_pages
+    )
+
+  # TODO(yatlas): Distribute host pages so that the total number of pages
+  # (device + host) remains the same across geometries.
+  n_host_pages = host_budget_bytes // sum(host_bytes_per_page.values())
+  limits = {
+      geometry: (pages * dp_size, n_host_pages)
+      for geometry, pages in capped_pages_per_replica.items()
+  }
+
+  # Redistribute the remaining device bytes across uncapped geometries.
+  if uncapped_geometries:
+    remaining_device_bytes = device_budget_bytes - sum(
+        pages * device_bytes_per_replica_page[geometry]
+        for geometry, pages in capped_pages_per_replica.items()
+    )
+    uncapped_pages_per_replica = remaining_device_bytes // sum(
+        device_bytes_per_replica_page[g] for g in uncapped_geometries
+    )
+    for g in uncapped_geometries:
+      limits[g] = (uncapped_pages_per_replica * dp_size, n_host_pages)
+  return limits

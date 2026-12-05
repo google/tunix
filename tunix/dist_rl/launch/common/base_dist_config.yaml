@@ -97,6 +97,42 @@ num_train_epochs: null
 train_fraction: null
 num_test_batches: null
 
+################################## EVALUATION ##################################
+# What the run does: "train", or "eval" to evaluate without training. An
+# eval run takes the training run's config plus `run_mode=eval`. It starts
+# the orchestrator and the rollout workers only (no trainer, no reference
+# inference worker), and resolves `weight_sync_config.mode` to "none",
+# `cluster_config.run_inference_node` to false, and
+# `rollout_config.temperature` to `eval_config.temperature`.
+run_mode: "train"
+# What an evaluation does differently from training; read with
+# `run_mode: eval` only. Everything else is shared with training: the turn
+# limit, `rollout_config.total_generation_steps`, `top_p`, `top_k`, the
+# environment, the model, and the metrics and trajectory logging (the
+# attempts are logged under `<trajectory log dir>/eval`).
+eval_config:
+  # Merged over `data_config` for the evaluation dataset, e.g.
+  # `{split: "test"}`; `data_module` is shared.
+  data_config: {}
+  # Rollouts per prompt. More than one needs `temperature` above 0.
+  attempts_per_prompt: 1
+  # Sampling temperature of the evaluation rollouts; 0 is greedy.
+  temperature: 0.0
+  # The training checkpoint to evaluate, one per run: each rollout worker
+  # loads `<checkpoint_dir>/<checkpoint_step>` when it starts, and the result
+  # is logged at step `checkpoint_step`. Set both or neither. With neither,
+  # the run evaluates the weights the rollout workers start with (the base
+  # model) and logs the result at step 0. Only a MaxText `inprocess_vllm`
+  # rollout (`rollout_model_config.model_source: maxtext`) can load a
+  # checkpoint, and only a MaxText trainer's.
+  checkpoint_dir: ""
+  checkpoint_step: null
+  # Whether the run fails, after logging the result, when an attempt ended on
+  # a system error (the episode raised, the environment hung, or it was
+  # cancelled). Such attempts count as reward 0 and are logged as warnings
+  # either way.
+  fail_on_failed_attempts: true
+
 ############################### Training Config ###############################
 rl_training_config:
   max_steps: 1
@@ -476,9 +512,12 @@ cluster_config:
   #   `DIST_RL_WORKER_PORT` environment variable instead; the launcher assigns
   #   one to each worker.
   # - `env`: extra `KEY: "VALUE"` string environment variables (`local.sh` and
-  #   `k8s.sh`; rejected on `target: external`). Rejects config-backed library
-  #   vars, `T_*`/`M_*` overrides, and worker identity vars; logged in resolved
-  #   configs, so omit credentials.
+  #   `k8s.sh`, applied after launcher defaults so `LIBTPU_INIT_ARGS` replaces
+  #   `local.sh`'s chip-bounds flags; rejected on `target: external`). Rejects
+  #   credentials (`TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `CREDENTIALS`,
+  #   `KEY`, and `_*` suffixes; nodes log the resolved config), config-backed
+  #   and launcher-managed vars (library/cache/device/sandbox/`OTEL_*`), and
+  #   `T_*`/`M_*` overrides.
   # - `memory`: `request` and `limit` of the process's container, as Kubernetes
   #   quantities (e.g. "48G"); an empty value sets none. Only `k8s.sh` applies
   #   them: to the orchestrator, and to a trainer or rollout whose template is
@@ -540,7 +579,8 @@ cluster_config:
       limit: ""
     gcs_scratch_location: "gs://cloud-pathways-staging/tmp"
     # Extra `KEY: "VALUE"` environment variables of the pathways-worker
-    # containers, e.g. `LIBTPU_INIT_ARGS`.
+    # containers, e.g. `LIBTPU_INIT_ARGS`. Rejects credential variables (nodes
+    # log the resolved config and `k8s.sh` embeds them in JobSet manifests).
     worker_env: {}
     # Extra arguments of the pathways-proxy container, separated by spaces.
     proxy_extra_args: ""

@@ -20,7 +20,6 @@ import dataclasses
 import json
 import sys
 
-import pandas as pd
 import simple_parsing
 from tunix.dist_rl.trajectory import store
 from tunix.dist_rl.trajectory import trajectory as trajectory_lib
@@ -28,6 +27,7 @@ from tunix.dist_rl.trajectory.explorer.commands import base
 from tunix.dist_rl.trajectory.explorer.diagnostics import formatting
 from tunix.dist_rl.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.dist_rl.trajectory.explorer.diagnostics import stats
+from tunix.dist_rl.trajectory.explorer.diagnostics import table
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -91,23 +91,17 @@ class SummaryCommand(base.BaseCommand):
         diagnostics=diagnostics,
     )
     if output_json:
-      # `to_dict` yields native Python values (unlike `to_json`, which rounds
-      # floats to 10 significant digits); only the nulls need mapping to None.
-      records = [
-          {k: None if pd.isna(v) else v for k, v in row.items()}
-          for row in run_stats.df.to_dict(orient="records")
-      ]
       print(
           json.dumps({
               "run": run_stats.to_json_dict(),
-              "trajectories": records,
+              "trajectories": run_stats.to_json_records(),
           })
       )
     elif total_count == 0:
       print("No trajectories found.")
     else:
       if self.show_trajectory_table and run_stats.num_trajectories:
-        print(_table(run_stats, diagnostics), end="\n\n")
+        print(table.render_trajectory_table(run_stats, diagnostics), end="\n\n")
       print(*_totals(run_stats, diagnostics), sep="\n")
     return 0
 
@@ -156,57 +150,6 @@ def _select_ids(
     chosen.add(group)
     count += size
   return [trajectory_id for trajectory_id, group in keyed if group in chosen]
-
-
-def _table(
-    run_stats: stats.RunStats,
-    diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
-) -> str:
-  """Renders one row per trajectory; unreported quantities print as `-`.
-
-  Args:
-    run_stats: The run to render.
-    diagnostics: The schema diagnostics `run_stats` was computed with.
-
-  Returns:
-    The table: the base columns, then those of each active schema diagnostics.
-
-  Raises:
-    ValueError: If a schema diagnostics' column header is already in the table.
-  """
-  df = run_stats.df
-  steps = df[["steps_agent", "steps_user", "steps_system", "steps_other"]]
-  token_columns = [f"tokens_{f}" for f in stats.TokenCounts._fields]
-  tokens = [
-      formatting.format_optional(stats.TokenCounts.from_fields(*row))
-      for row in df[token_columns].itertuples(index=False)
-  ]
-  table = pd.DataFrame({
-      "trajectory": df["trajectory_id"],
-      "status": df["status"],
-      "steps": steps.sum(axis=1),
-      "agent": df["steps_agent"],
-      "env": df["steps_user"] + df["steps_system"],
-      "tokens": tokens,
-      "tool calls": df["num_tool_calls"],
-      "reward": df["total_reward"].map(
-          lambda value: format(value, formatting.FLOAT_SPEC),
-          na_action="ignore",
-      ),
-  })
-  for d in diagnostics:
-    if d.NAMESPACE not in run_stats.schema_stats:
-      continue
-    columns = d.format_summary_columns(run_stats.columns_of(d))
-    for header, column in columns.items():
-      if header in table.columns:
-        raise ValueError(
-            f"{type(d).__name__}: summary column {header!r} is"
-            " already in the table."
-        )
-      table[header] = column
-  table = table.astype("string").fillna(formatting.MISSING)
-  return table.to_string(index=False)
 
 
 def _totals(

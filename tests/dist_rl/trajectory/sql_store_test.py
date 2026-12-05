@@ -2321,6 +2321,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     store_inst.update_metrics(
         "pg_traj", trajectory_lib.TrajectoryMetrics(extra={"score": 100})
     )
+    store_inst.flush()
     store_inst.update_metrics(
         "pg_traj_null", trajectory_lib.TrajectoryMetrics(extra=None)
     )
@@ -2373,7 +2374,9 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
       store_1.update_metrics(
           "t_2", trajectory_lib.TrajectoryMetrics(extra={"loss": 0.9})
       )
+      store_1.flush()
       store_1.update_metrics("t_1", metrics_1)
+      store_1.flush()
       store_1.update_metrics("t_2", metrics_2)
       store_1.flush()
 

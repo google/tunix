@@ -21,6 +21,8 @@
 # Usage:
 #   bash k8s_launcher.sh [start|stop|orchestrator|trainer|rollout|otel|stop-otel] \
 #     [--dry-run] [section.key=value ...]
+# Evaluate on the test split (`eval_config` in `gsm8k.yaml`), without training:
+#   bash k8s_launcher.sh start run_mode=eval
 
 set -Eeuo pipefail
 

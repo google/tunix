@@ -14,6 +14,7 @@
 
 """Configuration dataclasses for the v2 continuous batching generation engine."""
 
+from collections.abc import Mapping
 import dataclasses
 
 import jax
@@ -30,6 +31,9 @@ class CacheConfig:
     enable_prefix_caching: Whether pages may be shared between requests with a
       common prefix.
     dtype: The data type of KV cache entries.
+    max_window_pages: The most device pages a cache may get, keyed by the
+      cache's sliding window size. Caches without an entry get an equal share
+      of the budget.
   """
 
   max_device_size_gib: float
@@ -37,6 +41,7 @@ class CacheConfig:
   page_size: int = 16
   enable_prefix_caching: bool = True
   dtype: jax.typing.DTypeLike
+  max_window_pages: Mapping[int, int] | None = None
 
   def __post_init__(self):
     positive_checks = {
@@ -51,6 +56,17 @@ class CacheConfig:
       raise ValueError(
           f"max_host_size_gib cannot be negative, got {self.max_host_size_gib}."
       )
+
+    for window_size, num_pages in (self.max_window_pages or {}).items():
+      if window_size <= 0:
+        raise ValueError(
+            f"max_window_pages key must be positive, got {window_size}."
+        )
+      if num_pages <= 0:
+        raise ValueError(
+            f"max_window_pages[{window_size}] must be positive, got"
+            f" {num_pages}."
+        )
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -90,6 +106,11 @@ class SchedulerConfig:
           f"max_num_batched_tokens. Got {self.max_chunked_prefill_length} "
           f"and {self.max_num_batched_tokens}."
       )
+
+  @property
+  def chunked_prefill_length(self) -> int:
+    """The prefill chunk size: the largest power of 2 within the maximum."""
+    return 1 << (self.max_chunked_prefill_length.bit_length() - 1)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

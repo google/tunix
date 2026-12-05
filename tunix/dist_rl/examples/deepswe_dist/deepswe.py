@@ -74,7 +74,7 @@ def load_deepswe_dataset(
     *,
     dataset_name: str = DEFAULT_DATASET_NAME,
     dataset_split: str = "train",
-    dataset_path: str = "",
+    dataset_path: str | None = None,
     cache_dir: str | None = None,
     shuffle: bool = True,
     seed: int = 42,
@@ -168,7 +168,7 @@ def create_dataset(
     shuffle: bool = True,
     seed: int = 42,
     dataset_name: str = DEFAULT_DATASET_NAME,
-    dataset_path: str = "",
+    dataset_path: str | None = None,
     cache_dir: str | None = None,
     limit: int | None = None,
 ) -> grain.MapDataset[dict[str, object]]:
@@ -188,6 +188,9 @@ def create_dataset(
     dataset_name: HuggingFace dataset identifier used when `dataset_path` is
       empty.
     dataset_path: Optional local HuggingFace `save_to_disk` directory path.
+      Empty or None loads `dataset_name`; `run_mode=eval` sets it to None
+      (`eval_config.data_config` in `deepswe.yaml`) so a training copy does
+      not carry over.
     cache_dir: Optional local cache directory for HuggingFace downloads. Empty
       string `""` is normalized to `None`.
     limit: Optional positive cap on the number of records returned after
@@ -208,7 +211,8 @@ def create_dataset(
     raise TypeError(f"shuffle must be a bool, got {type(shuffle).__name__}.")
   _validate_int(seed, "seed")
   _validate_str(dataset_name, "dataset_name", allow_empty=True)
-  _validate_str(dataset_path, "dataset_path", allow_empty=True)
+  if dataset_path is not None:
+    _validate_str(dataset_path, "dataset_path", allow_empty=True)
   if not dataset_path and not dataset_name:
     raise ValueError("Either dataset_path or dataset_name must be non-empty.")
   effective_cache_dir: str | None = None
