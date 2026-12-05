@@ -33,7 +33,7 @@ model_config: &base_model_config
   # Not supported yet: the resolver rejects any value but null. LoRA always
   # initializes with seed 0.
   # TODO(noghabi): Seed the LoRA init (and the model init, once the trainer
-  # loads through `tunix.cli`'s `create_model`) and rollout sampling from it.
+  # loads through `tunix.cli`'s `create_model`) from it.
   rng_seed: null
   dtype: "float32"
   load_dtype: "float32"
@@ -200,6 +200,9 @@ rollout_config:
   temperature: 1.0
   top_p: 1.0
   top_k: -1
+  # Base random seed for the rollout sampler; offset by each rollout replica's
+  # index modulo 2**32. Null leaves the sampler seed unset.
+  seed: 42
   # Comma-separated token ids or token strings that end a generation, e.g.
   # "151645,151643" for Qwen3. When empty, generation stops on the tokenizer's
   # EOS token only, and the rollout cannot tell a finished response from a

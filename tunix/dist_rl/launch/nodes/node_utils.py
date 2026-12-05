@@ -327,6 +327,45 @@ def require_discovery_context(
   )
 
 
+def rollout_replica_index(hp: resolve_config.DistHyperParameters) -> int:
+  """Returns this rollout worker's validated 0-based replica index.
+
+  Args:
+    hp: Validated distributed RL configuration.
+
+  Returns:
+    `0` when `cluster_config.rollout_replicas == 1` and `ROLLOUT_REPLICA_ENV`
+    is unset; otherwise the validated integer in `[0, rollout_replicas)`.
+
+  Raises:
+    ValueError: If `ROLLOUT_REPLICA_ENV` is unset when
+      `rollout_replicas > 1`, is not an ASCII non-negative integer, or is out
+      of `[0, rollout_replicas)`.
+  """
+  replicas = int(hp.config_mapping("cluster_config")["rollout_replicas"])
+  if replicas == 1 and ROLLOUT_REPLICA_ENV not in os.environ:
+    return 0
+  if ROLLOUT_REPLICA_ENV not in os.environ:
+    raise ValueError(
+        f"{ROLLOUT_REPLICA_ENV} must be set on each rollout replica when"
+        f" cluster_config.rollout_replicas={replicas} (k8s.sh or the external"
+        " launcher sets it)."
+    )
+  raw_replica = os.environ[ROLLOUT_REPLICA_ENV]
+  if not raw_replica.isdecimal():
+    raise ValueError(
+        f"{ROLLOUT_REPLICA_ENV} must be a non-negative integer, got"
+        f" {raw_replica!r}."
+    )
+  replica = int(raw_replica)
+  if not 0 <= replica < replicas:
+    raise ValueError(
+        f"{ROLLOUT_REPLICA_ENV}={replica} is out of range for"
+        f" cluster_config.rollout_replicas={replicas}."
+    )
+  return replica
+
+
 def worker_id(
     hp: resolve_config.DistHyperParameters,
     role: NodeRole,
@@ -365,28 +404,8 @@ def worker_id(
   )
   if role != "rollout":
     return role_id
-  replicas = int(cluster["rollout_replicas"])
-  if replicas == 1 and ROLLOUT_REPLICA_ENV not in os.environ:
-    return role_id
-  if ROLLOUT_REPLICA_ENV not in os.environ:
-    raise ValueError(
-        f"{ROLLOUT_REPLICA_ENV} must be set on each rollout replica when"
-        f" cluster_config.rollout_replicas={replicas} (k8s.sh or the external"
-        " launcher sets it)."
-    )
-  raw_replica = os.environ[ROLLOUT_REPLICA_ENV]
-  if not raw_replica.isdecimal():
-    raise ValueError(
-        f"{ROLLOUT_REPLICA_ENV} must be a non-negative integer, got"
-        f" {raw_replica!r}."
-    )
-  replica = int(raw_replica)
-  if not 0 <= replica < replicas:
-    raise ValueError(
-        f"{ROLLOUT_REPLICA_ENV}={replica} is out of range for"
-        f" cluster_config.rollout_replicas={replicas}."
-    )
-  if replicas == 1:
+  replica = rollout_replica_index(hp)
+  if int(cluster["rollout_replicas"]) == 1:
     return role_id
   # `rollout-<i>` matches `rollout.LOCAL_WORKER_ID = "rollout-0"`.
   return f"{role_id}-{replica}" if target == "k8s" else f"{role}-{replica}"
