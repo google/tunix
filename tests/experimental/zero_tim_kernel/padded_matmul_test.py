@@ -84,6 +84,54 @@ class ExtentsTest(parameterized.TestCase):
         padded_matmul.wide_n_tiles(128, 2560, 1216, (128, 128, 256))
     )
 
+  @parameterized.named_parameters(
+      ("o_proj_decode_m8", 8, 1024, 4096, (8, 1024, 256, 4, None)),
+      ("o_proj_decode_m128", 128, 1024, 4096, (128, 1024, 256, 4, None)),
+      ("o_proj_m256", 256, 1024, 4096, (256, 1024, 256, 4, None)),
+      ("o_proj_cm_block_m512", 512, 1024, 4096, (512, 1024, 256, 4, None)),
+      ("o_proj_train_m4096", 4096, 1024, 4096, (512, 1024, 256, 4, None)),
+      ("down_proj_decode_m8", 8, 3072, 4096, (8, 1024, 256, 4, None)),
+      ("down_proj_cm_block_m512", 512, 3072, 4096, (512, 1024, 256, 4, None)),
+      ("down_proj_train_m4096", 4096, 3072, 4096, (512, 1024, 256, 4, None)),
+      # K = 768 = 3 * 256: only k_steps = 1 divides kp / bk.
+      ("k768_ks1", 1024, 768, 4096, (512, 1024, 256, 1, None)),
+      # Single N tile at m = 512 keeps bm = 256 so both TensorCores have work.
+      ("megacore_m512_n1024", 512, 1024, 1024, (256, 1024, 256, 4, None)),
+  )
+  def test_matmul_tiles_qwen8b(self, m, k, n, want):
+    self.assertEqual(
+        padded_matmul.matmul_tiles(
+            m, k, n, contract=_contract("qwen8b"), interpret=True
+        ),
+        want,
+    )
+
+  @parameterized.parameters("TPU v5 lite", "TPU v6 lite", "TPU v4", "cpu")
+  def test_unvalidated_devices_keep_default_matmul_tiles(self, device_kind):
+    contract = _contract("qwen8b")
+    device = mock.Mock(device_kind=device_kind)
+    with mock.patch.object(jax, "devices", return_value=[device]):
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              4096, 3072, 4096, contract=contract, interpret=False
+          ),
+          (256, 1024, 256, 1, None),
+      )
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              8, 3072, 4096, contract=contract, interpret=False
+          ),
+          (8, 1024, 256, 1, None),
+      )
+    v5p = mock.Mock(device_kind="TPU v5p")
+    with mock.patch.object(jax, "devices", return_value=[v5p]):
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              4096, 3072, 4096, contract=contract, interpret=False
+          ),
+          (512, 1024, 256, 4, None),
+      )
+
 
 class PaddedMatmulTest(parameterized.TestCase):
 
@@ -303,6 +351,29 @@ class PaddedMatmulTest(parameterized.TestCase):
     )
     with self.assertRaises(ValueError):
       padded_matmul.matmul(x, y, contract=contract, interpret=True, k_steps=0)
+
+  @parameterized.parameters(8, 200, 512)
+  def test_matmul_tiles_is_bitwise_neutral(self, m):
+    contract = _contract("qwen8b")
+    rng = np.random.default_rng(m + 500)
+    x = test_utils.exact_bf16(rng, (m, 1024))
+    y = test_utils.exact_bf16(rng, (1024, 2048))
+    base = padded_matmul.matmul(x, y, contract=contract, interpret=True)
+    bm, bn, bk, ks, vmem = padded_matmul.matmul_tiles(
+        m, 1024, 2048, contract=contract, interpret=True
+    )
+    wide = padded_matmul.matmul(
+        x,
+        y,
+        contract=contract,
+        interpret=True,
+        block_m=bm,
+        block_n=bn,
+        block_k=bk,
+        k_steps=ks,
+        vmem_limit_bytes=vmem,
+    )
+    test_utils.assert_bitwise_equal(wide, base)
 
   def test_rejects(self):
     contract = _contract("qwen8b")

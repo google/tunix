@@ -27,8 +27,6 @@ enters the numerics and is never changed by `tile_policy`.
 
 from __future__ import annotations
 
-import os
-
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -41,7 +39,6 @@ BK = 256
 CONTRACT_TILES = frozenset({(BM, BN, BK), (128, 128, 128)})
 CONTRACT_NK_TILES = frozenset({(BN, BK), (128, 128)})
 BLOCK_N_CANDIDATES = (1024, 1280, 640, 512)
-INPUT_FUSION_ENV = "CANON_PALLAS_INPUT_FUSION"
 
 
 def adaptive_row_bucket(m: int, default_bm: int = BM) -> tuple[int, int]:
@@ -102,11 +99,6 @@ def tile_policy(
       block_n = candidate
       break
   return block_m, block_n, block_k
-
-
-def input_fusion_enabled() -> bool:
-  """Whether Pallas producer (input) fusion is requested (compile-only knob)."""
-  return os.environ.get(INPUT_FUSION_ENV, "") == "1"
 
 
 def matmul(
@@ -247,9 +239,7 @@ def matmul(
       ),
       compiler_params=pltpu.CompilerParams(
           dimension_semantics=("parallel", "parallel", "arbitrary"),
-          allow_input_fusion=(
-              (True, True) if input_fusion_enabled() else (False, False)
-          ),
+          allow_input_fusion=(False, False),
           shape_invariant_numerics=shape_invariant_numerics,
           vmem_limit_bytes=vmem_limit_bytes,
       ),

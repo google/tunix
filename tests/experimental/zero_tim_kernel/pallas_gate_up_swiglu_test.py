@@ -13,7 +13,6 @@
 # limitations under the License.
 """Tests for pallas_gate_up_swiglu (CPU, Pallas interpret mode)."""
 
-import os
 from unittest import mock
 
 from absl.testing import absltest
@@ -105,6 +104,67 @@ class GateUpSwigluTest(parameterized.TestCase):
         rtol=2e-2,
     )
 
+  @parameterized.parameters(
+      (False, 512, 1024, 3072, 2),
+      (True, 512, 512, 1536, 2),
+      (True, 8, 512, 1536, 4),
+      (False, 256, 1536, 1536, 1),
+  )
+  def test_group_n_and_k_steps_are_bitwise_neutral(
+      self, with_norm, block_m, block_n, group_n, k_steps
+  ):
+    # Exact operands (see above): the planned tiles of `fused_tiles` and the
+    # pre-P3 tiles agree bit for bit; the TPU sweep checks random operands.
+    rng = np.random.default_rng(block_m + group_n + k_steps)
+    m = max(block_m, 8)
+    x = test_utils.exact_bf16(rng, (m, 1024))
+    w_gate = test_utils.exact_bf16(rng, (1024, 3072))
+    w_up = test_utils.exact_bf16(rng, (1024, 3072))
+    gamma = jnp.ones((1024,), jnp.bfloat16) if with_norm else None
+    kwargs = dict(gamma=gamma, epsilon=_EPS, interpret=True)
+    want = pallas_gate_up_swiglu.gate_up_swiglu_with_projections(
+        x, w_gate, w_up, block_m=min(m, 128), **kwargs
+    )
+    got = pallas_gate_up_swiglu.gate_up_swiglu_with_projections(
+        x,
+        w_gate,
+        w_up,
+        block_m=block_m,
+        block_n=block_n,
+        group_n=group_n,
+        k_steps=k_steps,
+        vmem_limit_bytes=48 << 20,
+        **kwargs,
+    )
+    for g, w in zip(got, want):
+      test_utils.assert_bitwise_equal(g, w)
+
+  def test_explicit_group_n_with_default_block_n_avoids_incompatible_promotion(
+      self,
+  ):
+    rng = np.random.default_rng(17)
+    x = test_utils.exact_bf16(rng, (8, 512))
+    w_gate = test_utils.exact_bf16(rng, (512, 1536))
+    w_up = test_utils.exact_bf16(rng, (512, 1536))
+    want = pallas_gate_up_swiglu.gate_up_swiglu(
+        x, w_gate, w_up, block_m=8, interpret=True
+    )
+    for group_n, expected_bn in ((768, 256), (1536, 512)):
+      with mock.patch.object(
+          pallas_gate_up_swiglu.pl,
+          "pallas_call",
+          wraps=pallas_gate_up_swiglu.pl.pallas_call,
+      ) as spy:
+        got = pallas_gate_up_swiglu.gate_up_swiglu(
+            x, w_gate, w_up, block_m=8, group_n=group_n, interpret=True
+        )
+      self.assertLen(spy.call_args_list, 1)
+      self.assertIn(
+          f"_bn{expected_bn}_gn{group_n}_",
+          spy.call_args_list[0].kwargs["name"],
+      )
+      test_utils.assert_bitwise_equal(got, want)
+
   def test_rows_are_batch_invariant(self):
     # Exact operands: in interpret mode the CPU dot's internal order may
     # depend on `M`; the TPU kernel is `M`-invariant by construction (the
@@ -161,6 +221,74 @@ class GateUpSwigluTest(parameterized.TestCase):
     self.assertEqual(grids, [(1, 6144 // 1024, 1)])
     self.assertIn("_gn1024_", names[0])
 
+  @parameterized.parameters(False, True)
+  def test_k_steps_preserves_ascending_subblock_order(self, with_norm):
+    # Case 1 (k_steps=4, 1 slab): sub-blocks 0/1/2 = +0.5/+2^24/-2^24 catches a
+    # reversed inner loop: ascending gives ((0.5 + 2^24) - 2^24) == 0.0,
+    # descending gives ((-2^24 + 2^24) + 0.5) == 0.5.
+    # Case 2 (k_steps=2, 2 slabs): sub-blocks 0/2/3 = +0.5/+2^24/-2^24 catches
+    # a hoisted per-slab partial sum or merged slab dot: sequential accumulation
+    # into `acc` gives ((0.5 + 2^24) - 2^24) == 0.0, whereas summing slab 1
+    # first gives 0.5 + (2^24 - 2^24) == 0.5.
+    x = jnp.ones((8, 1024), jnp.bfloat16)
+    gamma = jnp.ones((1024,), jnp.bfloat16) if with_norm else None
+    kwargs = dict(
+        gamma=gamma,
+        epsilon=_EPS,
+        interpret=True,
+        block_m=8,
+        block_n=256,
+        block_k=256,
+        group_n=256,
+    )
+    for k_steps, pos_row, neg_row in ((4, 256, 512), (2, 512, 768)):
+      with self.subTest(k_steps=k_steps):
+        w = (
+            jnp.zeros((1024, 256), jnp.bfloat16)
+            .at[0, :]
+            .set(jnp.bfloat16(0.5))
+            .at[pos_row, :]
+            .set(jnp.bfloat16(16777216.0))
+            .at[neg_row, :]
+            .set(jnp.bfloat16(-16777216.0))
+        )
+        ks1 = pallas_gate_up_swiglu.gate_up_swiglu_with_projections(
+            x, w, w, k_steps=1, **kwargs
+        )
+        got_ks = pallas_gate_up_swiglu.gate_up_swiglu_with_projections(
+            x, w, w, k_steps=k_steps, **kwargs
+        )
+        for got, want in zip(got_ks, ks1):
+          test_utils.assert_bitwise_equal(got, want)
+          np.testing.assert_array_equal(np.asarray(got, np.float32), 0.0)
+
+  def test_rejects_bad_group_n_and_k_steps(self):
+    x = jnp.zeros((8, 512), jnp.bfloat16)
+    w = jnp.zeros((512, 1536), jnp.bfloat16)
+    # (group_n, k_steps) with block_n=512, F=1536, K=512, block_k=256:
+    # covers non-positive group_n, group_n % block_n != 0, F % group_n != 0,
+    # non-positive k_steps, and K % (block_k * k_steps) != 0.
+    for group_n, k_steps in (
+        (0, 1),
+        (-512, 1),
+        (768, 1),
+        (1024, 1),
+        (None, 0),
+        (None, -1),
+        (None, 4),
+    ):
+      with self.assertRaises(ValueError, msg=f"{group_n=} {k_steps=}"):
+        pallas_gate_up_swiglu.gate_up_swiglu(
+            x,
+            w,
+            w,
+            interpret=True,
+            block_m=8,
+            block_n=512,
+            group_n=group_n,
+            k_steps=k_steps,
+        )
+
   @parameterized.named_parameters(
       ("rank", (128, 256, 1), (256, 256)),
       ("k_mismatch", (128, 128), (256, 256)),
@@ -204,18 +332,12 @@ class FusedGateUpSwigluVjpTest(parameterized.TestCase):
     )
 
   @parameterized.named_parameters(
-      ("matmul_m5_plain1", False, 5, "1"),
-      ("matmul_m5_plain0", False, 5, "0"),
-      ("norm_matmul_m5_plain1", True, 5, "1"),
-      ("norm_matmul_m5_plain0", True, 5, "0"),
-      ("norm_matmul_m130_plain1", True, 130, "1"),
-      ("norm_matmul_m130_plain0", True, 130, "0"),
+      ("matmul_m5", False, 5),
+      ("norm_matmul_m5", True, 5),
+      ("norm_matmul_m130", True, 130),
   )
-  def test_forward_and_gradients_match_the_unfused_coats(
-      self, with_norm, m, plain_vjp
-  ):
-    with mock.patch.dict(os.environ, {canonical_vjp.PLAIN_VJP_ENV: plain_vjp}):
-      self._check_forward_and_gradients(with_norm, m)
+  def test_forward_and_gradients_match_the_unfused_coats(self, with_norm, m):
+    self._check_forward_and_gradients(with_norm, m)
 
   def _check_forward_and_gradients(self, with_norm, m):
     rng = np.random.default_rng(11 + m)
@@ -348,10 +470,9 @@ class FusedGateUpSwigluVjpTest(parameterized.TestCase):
     dh = (dh_g.astype(jnp.float32) + dh_u.astype(jnp.float32)).astype(h.dtype)
     want_dx, want_dg = norm_pullback(dh)
 
-    with mock.patch.dict(os.environ, {canonical_vjp.PLAIN_VJP_ENV: "1"}):
-      out, pullback = jax.vjp(fused, x, gamma, w_gate, w_up)
-      inference = fused(x, gamma, w_gate, w_up)
-      got_grads = pullback(cot)
+    out, pullback = jax.vjp(fused, x, gamma, w_gate, w_up)
+    inference = fused(x, gamma, w_gate, w_up)
+    got_grads = pullback(cot)
     test_utils.assert_bitwise_equal(out, inference)
     for got, want in zip(got_grads, (want_dx, want_dg, want_dwg, want_dwu)):
       test_utils.assert_bitwise_equal(got, want)
