@@ -23,13 +23,20 @@ class TopologyTest(absltest.TestCase):
 
   def test_normalize_device_kind_recognizes_supported_families(self):
     self.assertEqual(topology._normalize_device_kind("TPU v7"), "v7x")
+    self.assertEqual(topology._normalize_device_kind("TPU7x"), "v7x")
     self.assertEqual(topology._normalize_device_kind("TPU v6e"), "v6e")
     self.assertEqual(topology._normalize_device_kind("TPU v6 lite"), "v6e")
     self.assertEqual(topology._normalize_device_kind("TPU v5e"), "v5e")
     self.assertEqual(topology._normalize_device_kind("TPU v5 lite"), "v5e")
+    self.assertEqual(
+        topology._normalize_device_kind("tpu-v5-lite-podslice"), "v5e"
+    )
+    self.assertEqual(topology._normalize_device_kind("v5litepod-8"), "v5e")
     self.assertEqual(topology._normalize_device_kind("TPU v5p"), "v5p")
     self.assertEqual(topology._normalize_device_kind("TPU v4"), "v4")
+    self.assertIsNone(topology._normalize_device_kind("NVIDIA L40S"))
     self.assertIsNone(topology._normalize_device_kind("gpu"))
+    self.assertIsNone(topology._normalize_device_kind("cpu"))
 
   def test_best_topology_shapes_for_chip_count_returns_unique_edge_shape(self):
     self.assertEqual(

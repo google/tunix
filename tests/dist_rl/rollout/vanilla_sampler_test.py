@@ -25,6 +25,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.common import configs
+from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.rollout import vanilla_sampler
 from tunix.dist_rl.weight_sync import weight_sync
@@ -1265,6 +1267,31 @@ class VanillaSamplerTest(parameterized.TestCase):
     sync = sampler_deferred.raiden_sync_delegate._synchronizers[0]
     self.assertIs(sync._auto_h2d, False)
     self.assertIs(sync._is_destination, True)
+
+  def test_accelerator_info_reports_devices_and_validates_expected(self):
+    sampler = vanilla_sampler.VanillaSampler(
+        server_id='vanilla_accel',
+        config=configs.RolloutConfig(kv_cache_size=64),
+        transformer=self.transformer,
+        tokenizer=self.vocab,
+        pool_id='colocated:host0:0',
+    )
+    self.assertEqual(
+        sampler.accelerator_info(),
+        datatypes.AcceleratorInfo.cpu(
+            'colocated:host0:0', num_devices=len(jax.devices())
+        ),
+    )
+
+    mismatched = vanilla_sampler.VanillaSampler(
+        server_id='vanilla_mismatch',
+        config=configs.RolloutConfig(kv_cache_size=64),
+        transformer=self.transformer,
+        tokenizer=self.vocab,
+        expected_accelerator=execution_target.Accelerator.TPU,
+    )
+    with self.assertRaisesRegex(ValueError, 'silent fallback to CPU'):
+      mismatched.accelerator_info()
 
 
 class SamplerTokenInputTest(absltest.TestCase):
