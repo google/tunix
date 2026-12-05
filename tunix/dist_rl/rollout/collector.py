@@ -14,14 +14,13 @@
 
 """Trajectory Collector Engine wrapping TrajectoryCollectEngine with pause/resume/cancel control."""
 
-import asyncio
-import time
-from typing import Any, Callable, Collection, List, Mapping, Optional, Sequence, cast
+from typing import Any, Callable, Collection, List, Mapping, Optional, Sequence
 from absl import logging
 import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.rollout import sampler as sampler_lib
+from tunix.dist_rl.rollout import sampler_turn
 from tunix.dist_rl.trajectory import base_store as store
 from tunix.dist_rl.trajectory import converter as converter_lib
 from tunix.rl.agentic.agents import agent_types
@@ -114,14 +113,20 @@ class TrajectoryCollectorEngine:
     self.trajectory_store = trajectory_store
     self.config: base_rollout.RolloutConfig = config
     self.max_prompt_length: int | None = max_prompt_length
-    self.is_paused: bool = False
     self.is_cancelled: bool = False
     self.is_done: bool = False
-    self._policy_version_fn: Callable[[], int] | None = policy_version_fn
-    self._unpaused = asyncio.Event()
-    self._unpaused.set()
-    self._inflight_phase: otel_registry.RolloutInflightPhase = "env"
-    self._episode_cache_salt: str | None = None
+    self._turn_executor = sampler_turn.SamplerTurnExecutor(
+        traj_id=traj_id,
+        sampler=sampler,
+        target_policy_version=request.target_policy_version,
+        policy_version_fn=policy_version_fn,
+        partial_rollout=config.partial_rollout,
+        # Scope route_key per collector instance (matching
+        # RolloutManager.slot_key) so concurrent duplicate-traj_id episodes
+        # never share or unpin each other.
+        route_key=f"{traj_id}#{id(self):x}",
+        on_policy_version=self._update_inner_policy_version,
+    )
     self._inner_engine: Optional[rl_collect_engine.TrajectoryCollectEngine] = (
         None
     )
@@ -160,36 +165,27 @@ class TrajectoryCollectorEngine:
         )
 
   @property
+  def is_paused(self) -> bool:
+    return self._turn_executor.is_paused
+
+  @property
   def inflight_phase(self) -> otel_registry.RolloutInflightPhase:
     """Returns the collector-level phase; see `ROLLOUT_REQUESTS_INFLIGHT_SPEC`.
 
     `RolloutManager.inflight_phase_counts()` reclassifies `"sampling"` as
     `"paused"` while `partial_rollout` weight sync freezes the sampler in place.
     """
-    return self._inflight_phase
+    return self._turn_executor.inflight_phase
 
-  async def _wait_until_unpaused(self) -> None:
-    """Blocks at the turn-boundary pause gate, marking phase as `paused`."""
-    # Short-circuit when already unpaused so an off-loop scrape cannot observe
-    # a brief false `"paused"` blip before `Event.wait()` returns without yield.
-    if self._unpaused.is_set():
-      return
-    # Separate turn-boundary weight-sync pauses from `env` so dashboards and
-    # autoscalers do not misread paused collectors as stalled environments.
-    self._inflight_phase = "paused"
-    try:
-      await self._unpaused.wait()
-    finally:
-      self._inflight_phase = "env"
+  def _update_inner_policy_version(self, policy_version: int) -> None:
+    """Updates inner engine policy version before `sampler.sample()` starts."""
+    if self._inner_engine is not None:
+      self._inner_engine.policy_version = policy_version
 
   async def run_episode(self) -> agent_types.TrajectoryItem:
     """Executes multi-turn agentic rollout episode and returns TrajectoryItem."""
-    self._episode_cache_salt = None
-    sampler_time_s = 0.0
+    self._turn_executor.reset()
     is_first_model_call = True
-    # Scope route_key per collector instance (matching RolloutManager.slot_key)
-    # so concurrent duplicate-traj_id episodes never share or unpin each other.
-    route_key = f"{self.traj_id}#{id(self):x}"
 
     # Note: model_call is an async coroutine callback invoked directly by
     # TrajectoryCollectEngine on the asyncio event loop without blocking
@@ -202,51 +198,24 @@ class TrajectoryCollectorEngine:
         routed_experts_prompt_start: int = 0,
     ) -> base_rollout.RolloutOutput:
       del env
-      nonlocal sampler_time_s, is_first_model_call
+      nonlocal is_first_model_call
       is_turn0, is_first_model_call = is_first_model_call, False
-      await self._wait_until_unpaused()
       max_tokens = self.config.max_tokens_to_generate
       if max_generation_steps is not None:
         max_tokens = min(max_tokens, max_generation_steps)
-
-      req_policy_version = int(self.request.target_policy_version or 0)
-      turn_policy_version = (
-          max(req_policy_version, int(self._policy_version_fn()))
-          if self._policy_version_fn is not None
-          else req_policy_version
-      )
-      if self._inner_engine is not None:
-        self._inner_engine.policy_version = turn_policy_version
-
-      cache_salt = None
-      if self.config.partial_rollout:
-        if self._episode_cache_salt is None:
-          self._episode_cache_salt = f"policy_v{turn_policy_version}"
-        cache_salt = self._episode_cache_salt
 
       prompt_payload = (
           np.asarray(prompt_token_ids, dtype=np.int32)
           if prompt_token_ids is not None
           else _build_prompt(self.chat_parser, chat_completions)
       )
-      sampling_req = sampler_lib.SamplingRequest(
-          request_id=self.traj_id,
+      turn_result = await self._turn_executor.sample_turn(
           prompt=prompt_payload,
           max_tokens=max_tokens,
-          cache_salt=cache_salt,
           routed_experts_prompt_start=routed_experts_prompt_start,
-          route_key=route_key,
       )
-      sample_start = time.perf_counter()
-      self._inflight_phase = "sampling"
-      try:
-        res = cast(
-            sampler_lib.SamplingResponse,
-            await self.sampler.sample(sampling_req),
-        )
-      finally:
-        self._inflight_phase = "env"
-        sampler_time_s += time.perf_counter() - sample_start
+
+      res = turn_result.response
       text = res.text
       tokens = res.token_ids
       logprobs = res.logprobs
@@ -314,13 +283,11 @@ class TrajectoryCollectorEngine:
     try:
       rl_traj = await inner_engine.collect(mode="Token")
     finally:
-      # Sampler is a typing.Protocol, so duck-typed structural conformers that
-      # do not nominally subclass Sampler omit release_route.
-      release_route = getattr(self.sampler, "release_route", None)
-      if callable(release_route):
-        release_route(route_key)
+      self._turn_executor.release_route()
     self.is_done = True
-    return self._convert_to_trajectory(rl_traj, sampler_time_s=sampler_time_s)
+    return self._convert_to_trajectory(
+        rl_traj, sampler_time_s=self._turn_executor.sampler_time_s
+    )
 
   def _annotate_response_budget(
       self, rl_traj: Mapping[str, Any], metadata: dict[str, Any]
@@ -460,12 +427,10 @@ class TrajectoryCollectorEngine:
     )
 
   def pause(self) -> None:
-    self.is_paused = True
-    self._unpaused.clear()
+    self._turn_executor.pause()
 
   def resume(self) -> None:
-    self.is_paused = False
-    self._unpaused.set()
+    self._turn_executor.resume()
 
   def cancel(self) -> None:
     """Marks the episode as cancelled and persists CANCELLED metadata to the store."""

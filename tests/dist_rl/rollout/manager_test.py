@@ -1471,9 +1471,13 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
     mgr, buf = self._make_staged_manager(max_bytes=4096, max_prompt_length=128)
     gate = asyncio.Event()
     orig_sample = mgr.sampler.sample
+    seen_dup_req_ids: list[str] = []
 
     async def _gated_sample(req):
-      if req.request_id == "traj_dup_g0":
+      if req.request_id == "traj_dup_g0" or req.request_id.startswith(
+          ("traj_dup_g0#", "traj_dup_g0:")
+      ):
+        seen_dup_req_ids.append(req.request_id)
         await gate.wait()
       return await orig_sample(req)
 
@@ -1492,6 +1496,8 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
     t2 = asyncio.create_task(mgr.generate(req_dup))
     await asyncio.sleep(0.02)
     self.assertEqual(len(mgr.active_tasks), 2)
+    self.assertEqual(len(seen_dup_req_ids), 2)
+    self.assertEqual(len(set(seen_dup_req_ids)), 2)
     gate.set()
     r1, r2 = await asyncio.gather(t1, t2)
     self.assertEqual(mgr.active_tasks, ())
@@ -1598,7 +1604,9 @@ class InflightPhaseCountsTest(unittest.IsolatedAsyncioTestCase):
         self.gate_pre = False
 
       async def sample(self, req):
-        if req.request_id == "traj_dec_g0":
+        if req.request_id == "traj_dec_g0" or req.request_id.startswith(
+            ("traj_dec_g0#", "traj_dec_g0:")
+        ):
           decode_entered.set()
           await decode_release.wait()
         return await super().sample(req)

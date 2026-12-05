@@ -31,6 +31,7 @@ from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import payload_builder
 from tunix.dist_rl.rollout import collector
 from tunix.dist_rl.rollout import sampler as sampler_lib
+from tunix.dist_rl.rollout import sampler_turn
 from tunix.dist_rl.trajectory import converter as converter_lib
 from tunix.dist_rl.trajectory import file_store
 from tunix.dist_rl.trajectory import in_memory_store
@@ -293,7 +294,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
       )
       return await engine.run_episode()
 
-    with mock.patch.object(collector, "time") as mock_time:
+    with mock.patch.object(sampler_turn, "time") as mock_time:
       mock_time.perf_counter.side_effect = [10.0, 10.45, 20.0, 20.30]
       item = asyncio.run(_run())
 
@@ -333,7 +334,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
       )
       return await engine.run_episode()
 
-    with mock.patch.object(collector, "time") as mock_time:
+    with mock.patch.object(sampler_turn, "time") as mock_time:
       mock_time.perf_counter.side_effect = [1.0, 1.15, 2.0, 2.05]
       item = asyncio.run(_run())
 
@@ -439,17 +440,29 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
     asyncio.run(engine_a.run_episode())
 
     keys_a = [r.route_key for r in sampler.sampled_requests]
+    req_ids_a = [r.request_id for r in sampler.sampled_requests]
     self.assertLen(keys_a, 3)
     self.assertLen(set(keys_a), 1)
     self.assertStartsWith(keys_a[0], "traj_mt_sticky#")
+    self.assertEqual(
+        req_ids_a,
+        [f"{keys_a[0]}:t0:a0", f"{keys_a[0]}:t1:a0", f"{keys_a[0]}:t2:a0"],
+    )
     self.assertEqual(sampler.released_routes, [keys_a[0]])
 
-    # A concurrent collector sharing the same traj_id gets a distinct route_key.
+    # A concurrent collector sharing the same traj_id gets a distinct route_key
+    # and disjoint per-turn request_ids.
     sampler.sampled_requests.clear()
     sampler.released_routes.clear()
     asyncio.run(engine_b.run_episode())
     keys_b = [r.route_key for r in sampler.sampled_requests]
+    req_ids_b = [r.request_id for r in sampler.sampled_requests]
     self.assertNotEqual(keys_b[0], keys_a[0])
+    self.assertEqual(
+        req_ids_b,
+        [f"{keys_b[0]}:t0:a0", f"{keys_b[0]}:t1:a0", f"{keys_b[0]}:t2:a0"],
+    )
+    self.assertTrue(set(req_ids_a).isdisjoint(req_ids_b))
     self.assertEqual(sampler.released_routes, [keys_b[0]])
 
   def test_run_episode_releases_route_on_sampler_error(self):
@@ -2597,19 +2610,17 @@ class CollectorInflightPhaseTest(absltest.TestCase):
 
   def test_unpaused_turn_never_transitions_through_paused(self):
     observed_phases: list[str] = []
+    orig_set_phase = sampler_turn.SamplerTurnExecutor._set_inflight_phase
 
-    class _RecordingEngine(collector.TrajectoryCollectorEngine):
-
-      def __setattr__(self, name, value):
-        if name == "_inflight_phase":
-          observed_phases.append(value)
-        super().__setattr__(name, value)
+    def _recording_set_phase(executor, phase):
+      observed_phases.append(phase)
+      orig_set_phase(executor, phase)
 
     async def _run():
       sample_entered = [asyncio.Event()]
       sample_release = [asyncio.Event()]
       sample_release[0].set()
-      engine = _RecordingEngine(
+      engine = collector.TrajectoryCollectorEngine(
           traj_id="traj_no_pause_blip",
           request=datatypes.RolloutRequest(
               prompt="solve", prompt_id="p_no_blip", max_turns=1
@@ -2621,7 +2632,13 @@ class CollectorInflightPhaseTest(absltest.TestCase):
           chat_parser=_RecordingParser(),
           config=base_rollout.RolloutConfig(),
       )
-      await engine.run_episode()
+      observed_phases.append(engine.inflight_phase)
+      with mock.patch.object(
+          sampler_turn.SamplerTurnExecutor,
+          "_set_inflight_phase",
+          _recording_set_phase,
+      ):
+        await engine.run_episode()
 
     asyncio.run(_run())
     self.assertEqual(observed_phases, ["env", "sampling", "env"])
