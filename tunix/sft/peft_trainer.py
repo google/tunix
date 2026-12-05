@@ -285,6 +285,87 @@ class GradientAccumulator(nnx.Module):
     self.denom.set_value(jnp.zeros_like(self.denom[...]))
 
 
+_FROZEN_BASE = nnx.All(nnx.Param, nnx.Not(nnx.LoRAParam))
+
+
+def _frozen_base_variables(node: Any) -> list[nnx.Variable]:
+  """Returns the frozen base Variables (`nnx.Param`, not LoRA) under `node`."""
+  is_frozen = nnx.filterlib.to_predicate(_FROZEN_BASE)
+  return [
+      v
+      for path, v in nnx.graph.iter_graph(node)
+      if isinstance(v, nnx.Variable) and is_frozen(path, v)
+  ]
+
+
+def _frozen_base_input_only(step: Callable[..., Any]) -> Callable[..., Any]:
+  """Wraps a step so `nnx.jit` does not return the model's frozen base.
+
+  `nnx.jit` returns every Variable of its graph arguments, so without donating
+  the model the frozen base weights are written to new buffers on every step:
+  a second full copy of the base in HBM. The wrapped step leaves those
+  Variables empty (`None`) when it returns, so they are inputs only; the
+  caller must put the original arrays back (see `_restore_frozen_base`).
+
+  Args:
+    step: a step function taking the model first.
+
+  Returns:
+    The wrapped step.
+  """
+
+  @functools.wraps(step)
+  def wrapped(model, *args, **kwargs):
+    frozen = _frozen_base_variables(model)
+    inputs = [v.get_raw_value() for v in frozen]
+    out = step(model, *args, **kwargs)
+    for v, x in zip(frozen, inputs):
+      if v.get_raw_value() is not x:
+        raise ValueError(
+            "A LoRA train or eval step wrote a frozen base parameter"
+            f" ({type(v).__name__}); only LoRA parameters and non-Param state"
+            " may change in a step."
+        )
+      v.set_raw_value(None)
+    return out
+
+  return wrapped
+
+
+def _restore_frozen_base(
+    jitted: Callable[..., Any], model: nnx.Module, cache_nnx_graph: bool
+) -> Callable[..., Any]:
+  """Puts the frozen base arrays back after a `_frozen_base_input_only` step.
+
+  The arrays are the same objects before and after every step, so other
+  holders (a reference model, a colocated rollout) keep them.
+
+  Args:
+    jitted: the jitted step, or a partial of it.
+    model: the model whose frozen base the step leaves empty.
+    cache_nnx_graph: whether to find the frozen base Variables once (the graph
+      is cached too) instead of on every call.
+
+  Returns:
+    The step, with the `jitted_fn` attribute the train loop logs from.
+  """
+
+  cached = _frozen_base_variables(model) if cache_nnx_graph else None
+
+  @functools.wraps(jitted)
+  def call(*args, **kwargs):
+    frozen = cached if cached is not None else _frozen_base_variables(model)
+    arrays = [v.get_raw_value() for v in frozen]
+    try:
+      return jitted(*args, **kwargs)
+    finally:
+      for v, x in zip(frozen, arrays):
+        v.set_raw_value(x)
+
+  call.jitted_fn = jitted.jitted_fn
+  return call
+
+
 class PeftTrainer:
   """PEFT trainer for LoRA. Only LoRA parameters are updated.
 
@@ -674,6 +755,12 @@ class PeftTrainer:
 
     if self._jitted_train_step_fn is None:
       self._shard_optimizer(pxla.thread_resources.env.physical_mesh)
+      # For LoRA, the frozen base is an input only: it is not written to new
+      # buffers every step, and its arrays stay the same objects.
+      frozen_base_input_only = self._lora_enabled
+      if frozen_base_input_only:
+        train_step = _frozen_base_input_only(train_step)
+        eval_step = _frozen_base_input_only(eval_step)
       self._jitted_train_step_fn = nnx.jit(
           train_step, donate_argnames=("optimizer", "grad_accumulator")
       )
@@ -681,10 +768,11 @@ class PeftTrainer:
 
       def maybe_cache_and_partial(f, *args):
         if cache_nnx_graph:
-          # wrap with partial so we can access jitted_fn in a consistent way.
-          return functools.partial(nnx.cached_partial(f, *args))
-        else:
-          return functools.partial(f, *args)
+          f, args = nnx.cached_partial(f, *args), ()
+        if frozen_base_input_only:
+          f = _restore_frozen_base(f, self.model, cache_nnx_graph)
+        # wrap with partial so we can access jitted_fn in a consistent way.
+        return functools.partial(f, *args)
 
       self._jitted_train_step_fn = maybe_cache_and_partial(
           self._jitted_train_step_fn,
