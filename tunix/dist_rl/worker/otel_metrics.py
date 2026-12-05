@@ -26,11 +26,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
 import contextlib
-import functools
 import math
 import threading
 import time
-from typing import Any, Literal, TYPE_CHECKING, TypeVar
+from typing import Any, Generic, Literal, TYPE_CHECKING, TypeVar
 import weakref
 
 import numpy as np
@@ -55,11 +54,116 @@ except ImportError:
 # `TrainerWorker` OpenTelemetry metrics.
 VALID_TOKENS_METADATA_KEY = "valid_tokens"
 CAPACITY_TOKENS_METADATA_KEY = "capacity_tokens"
-MB_READY_TIME_S_METADATA_KEY = "mb_ready_time_s"
 
-# Clock seams for deterministic unit tests without patching global `time` hooks.
-now_s: Callable[[], float] = time.time
+# Clock seam for deterministic unit tests without patching global `time` hooks.
 perf_counter_s: Callable[[], float] = time.perf_counter
+
+
+def _noop_set_wait(_: Callable[[], object]) -> None:
+  """No-op readiness setter for RPCs that leave device idle state untouched."""
+
+
+_T = TypeVar("_T")
+
+
+class _ProviderInstanceRegistry(Generic[_T]):
+  """Weak per-MeterProvider instance set for SDK-deduplicated observables.
+
+  OpenTelemetry's Python SDK deduplicates observable instruments per
+  `MeterProvider` by returning the first instrument and silently dropping
+  callbacks registered by subsequent instances. Keeping a weak per-provider
+  instance set lets one callback observe all live workers in multi-worker CPU
+  harnesses without pinning providers or stopped workers in memory.
+  """
+
+  def __init__(self) -> None:
+    self._lock = threading.Lock()
+    self._by_provider: weakref.WeakKeyDictionary[Any, weakref.WeakSet[_T]] = (
+        weakref.WeakKeyDictionary()
+    )
+
+  def _register(
+      self, provider: otel_api_types.MeterProvider, instance: _T
+  ) -> weakref.WeakSet[_T] | None:
+    """Adds `instance`; returns the live WeakSet only on first registration."""
+    with self._lock:
+      instances = self._by_provider.get(provider)
+      if instances is not None:
+        instances.add(instance)
+        return None
+      instances = weakref.WeakSet([instance])
+      self._by_provider[provider] = instances
+      return instances
+
+  def discard(
+      self, provider: otel_api_types.MeterProvider | None, instance: _T
+  ) -> None:
+    """Removes `instance` from `provider`'s live observation set."""
+    if provider is None:
+      return
+    with self._lock:
+      instances = self._by_provider.get(provider)
+      if instances is not None:
+        instances.discard(instance)
+
+  def _make_observer(
+      self,
+      instances: weakref.WeakSet[_T],
+      emit_fn: Callable[
+          [_T, type[otel_api_types.Observation]],
+          Iterable[otel_api_types.Observation],
+      ],
+  ) -> Callable[
+      [otel_api_types.CallbackOptions], Iterable[otel_api_types.Observation]
+  ]:
+    """Builds an OTel callback invoking `emit_fn` on every live instance."""
+
+    def _observe(
+        options: otel_api_types.CallbackOptions,
+    ) -> Iterable[otel_api_types.Observation]:
+      del options
+      api = otel_api
+      if api is None:  # Narrows module-global Optional for Pyrefly.
+        return
+      observation_cls = api.Observation
+      with self._lock:
+        live = list(instances)
+      for inst in live:
+        yield from emit_fn(inst, observation_cls)
+
+    return _observe
+
+  def register_specs(
+      self,
+      worker_meter: WorkerMeter,
+      instance: _T,
+      spec_emitters: Iterable[
+          tuple[
+              otel_registry.InstrumentSpec,
+              Callable[
+                  [_T, type[otel_api_types.Observation]],
+                  Iterable[otel_api_types.Observation],
+              ],
+          ]
+      ],
+  ) -> None:
+    """Registers `instance` and wires observable specs once per provider."""
+    if worker_meter.provider is None or worker_meter.meter is None:
+      return
+    instances = self._register(worker_meter.provider, instance)
+    if instances is None:
+      return
+    creators = {
+        "gauge": worker_meter.meter.create_observable_gauge,
+        "counter": worker_meter.meter.create_observable_counter,
+    }
+    for spec, emit_fn in spec_emitters:
+      creators[spec.kind](
+          spec.name,
+          callbacks=[self._make_observer(instances, emit_fn)],
+          unit=spec.unit,
+          description=spec.description,
+      )
 
 
 class BoundInstrument:
@@ -223,43 +327,7 @@ def extract_payload_tokens(
   return valid_tokens, capacity_tokens - valid_tokens
 
 
-def extract_mb_ready_time_s(
-    req_metadata: Mapping[str, Any] | None,
-) -> float | None:
-  """Validates and extracts `mb_ready_time_s` from `TrainRequest.metadata`.
-
-  Args:
-    req_metadata: Optional metadata mapping on `TrainRequest`.
-
-  Returns:
-    The validated non-negative finite `mb_ready_time_s` timestamp in seconds, or
-    `None` if `req_metadata` is empty or does not contain
-    `MB_READY_TIME_S_METADATA_KEY`.
-
-  Raises:
-    TypeError: If `mb_ready_time_s` is a boolean or not a real number (`int`,
-      `float`, `np.integer`, or `np.floating`).
-    ValueError: If `mb_ready_time_s` is `NaN`, infinite, or negative.
-  """
-  if not req_metadata:
-    return None
-  raw_ready_s = req_metadata.get(MB_READY_TIME_S_METADATA_KEY)
-  if raw_ready_s is None:
-    return None
-  if isinstance(raw_ready_s, bool) or not isinstance(
-      raw_ready_s, (int, float, np.integer, np.floating)
-  ):
-    raise TypeError(
-        f"{MB_READY_TIME_S_METADATA_KEY!r} in request.metadata must be a real"
-        f" number, got {raw_ready_s!r}."
-    )
-  mb_ready_s = float(raw_ready_s)
-  if not math.isfinite(mb_ready_s) or mb_ready_s < 0.0:
-    raise ValueError(
-        f"{MB_READY_TIME_S_METADATA_KEY!r} in request.metadata must be a"
-        f" non-negative finite number, got {raw_ready_s!r}."
-    )
-  return mb_ready_s
+_IDLE_WARMUP_PHASE, _IDLE_STEADY_PHASE = otel_registry.TRAINER_IDLE_PHASES
 
 
 class TrainerWorkerOtelMetrics:
@@ -269,12 +337,16 @@ class TrainerWorkerOtelMetrics:
   dispatch duration so microbatch pipelining is not blocked by host
   synchronization, whereas `update` (`phase="optimizer_step"`, which includes
   `trainer.get_metrics()`), `prepare_weight_sync` (`direction="send"`), and
-  `per_token_logps` synchronize the device on the host. Because
-  `last_free_time_s` is anchored when each device-occupying RPC returns on the
-  host, `tunix.trainer.starvation.duration{kind="trainer_idle"}` between back-to
-  -back `fwd_bwd` microbatches measures host-side inter-RPC idle time and can
-  overstate device idle time by up to the queued device execution duration.
+  `per_token_logps` synchronize the device on the host. Monotonic device idle
+  time between computations is tracked via `DeviceIdleTracker` and exported
+  live as `tunix.trainer.idle_current_sec` and `tunix.trainer.idle_total_sec`
+  split by `phase` (`"warmup"` before the first completed `update()`,
+  `"steady"` thereafter).
   """
+
+  _idle_registry: _ProviderInstanceRegistry[TrainerWorkerOtelMetrics] = (
+      _ProviderInstanceRegistry()
+  )
 
   def __init__(
       self,
@@ -282,8 +354,10 @@ class TrainerWorkerOtelMetrics:
       meter_provider: otel_api_types.MeterProvider | None = None,
       idle_clock: Callable[[], float] = time.monotonic,
   ):
-    self.last_free_time_s: float | None = None
-    self._idle_tracker = device_idle_tracker.DeviceIdleTracker(clock=idle_clock)
+    self._worker_id = worker_id
+    self._idle_tracker = device_idle_tracker.DeviceIdleTracker(
+        clock=idle_clock, armed=False, initial_phase=_IDLE_WARMUP_PHASE
+    )
     self._meter = WorkerMeter("tunix.trainer", worker_id, meter_provider)
     self._step_duration = self._meter.from_spec(
         otel_registry.TRAINER_STEP_DURATION_SPEC
@@ -294,51 +368,60 @@ class TrainerWorkerOtelMetrics:
     self._weight_sync_duration = self._meter.from_spec(
         otel_registry.TRAINER_WEIGHT_SYNC_DURATION_SPEC
     )
-    self._starvation_duration = self._meter.from_spec(
-        otel_registry.TRAINER_STARVATION_DURATION_SPEC
+    self._idle_registry.register_specs(
+        self._meter,
+        self,
+        (
+            (
+                otel_registry.TRAINER_IDLE_CURRENT_SPEC,
+                TrainerWorkerOtelMetrics._emit_idle_current,
+            ),
+            (
+                otel_registry.TRAINER_IDLE_TOTAL_SPEC,
+                TrainerWorkerOtelMetrics._emit_idle_total,
+            ),
+        ),
     )
 
-  def idle_clock_now(self) -> float:
-    """Returns the current reading of the device idle tracker's clock."""
-    return self._idle_tracker.now()
+  def _emit_idle_current(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits live trainer idle duration for the active phase once armed."""
+    snap = self._idle_tracker.idle_snapshot()
+    if not snap.armed:
+      return
+    # Emit only the active phase so `warmup` stops cleanly once the first
+    # `update()` transitions the worker to `steady`, avoiding overlapping
+    # zero/frozen `warmup` lines alongside `steady` for the rest of the run.
+    yield observation_cls(
+        snap.current_sec,
+        attributes={"worker_id": self._worker_id, "phase": snap.phase},
+    )
 
-  def record_fwd_bwd(
-      self,
-      t_enter: float,
-      wait_until_done: Callable[[], object] | None,
-  ) -> None:
-    """Records a dispatched `fwd_bwd` computation or marks the device busy."""
-    if wait_until_done is not None:
-      self._idle_tracker.record(t_enter, wait_until_done)
-    else:
-      self._idle_tracker.mark_busy_until_now()
+  def _emit_idle_total(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits monotonic cumulative trainer idle seconds for the active phase."""
+    snap = self._idle_tracker.idle_snapshot()
+    if not snap.armed:
+      return
+    yield observation_cls(
+        snap.total_sec,
+        attributes={"worker_id": self._worker_id, "phase": snap.phase},
+    )
 
-  def flush_data_waits(self) -> tuple[float, ...]:
-    """Returns and clears per-microbatch device idle times in dispatch order."""
-    return self._idle_tracker.flush()
+  def complete_step_and_flush_waits(self) -> tuple[float, ...]:
+    """Flushes microbatch idle waits and switches idle phase to steady."""
+    return self._idle_tracker.flush(next_phase=_IDLE_STEADY_PHASE)
 
   def reset_idle(self) -> None:
-    """Clears recorded device idle times and marks the device busy until now."""
+    """Banks any open idle, arms the tracker, and clears step waits."""
     self._idle_tracker.reset()
 
   def close(self, *, wait: bool) -> None:
-    """Stops the device idle tracker's background observer thread."""
+    """Unregisters observables and stops the idle tracker observer thread."""
+    self._idle_registry.discard(self._meter.provider, self)
     self._idle_tracker.close(wait=wait)
-
-  def record_starvation(self, mb_ready_s: float | None) -> None:
-    """Records `trainer_idle` and `data_fetch_delay` before a microbatch."""
-    if not self._meter.enabled or self.last_free_time_s is None:
-      return
-    now_wall_s = now_s()
-    idle_s = max(0.0, now_wall_s - self.last_free_time_s)
-    self._starvation_duration.record(float(idle_s), kind="trainer_idle")
-    if mb_ready_s is not None:
-      fetch_delay_s = max(
-          0.0, now_wall_s - max(self.last_free_time_s, mb_ready_s)
-      )
-      self._starvation_duration.record(
-          float(fetch_delay_s), kind="data_fetch_delay"
-      )
 
   @contextlib.contextmanager
   def track_rpc(
@@ -347,39 +430,33 @@ class TrainerWorkerOtelMetrics:
       phase: str | None = None,
       weight_sync_direction: str | None = None,
       token_counts: tuple[int, int] | None = None,
-      arm: bool = False,
       refresh_free_time: bool = True,
-  ) -> Iterator[None]:
-    """Times a worker RPC, updates `last_free_time_s`, and records metrics on success.
+  ) -> Iterator[Callable[[Callable[[], object]], None]]:
+    """Times an RPC, records metrics on success, and tracks device busyness.
 
     Args:
       phase: `step.duration` phase to record the RPC under, if any.
       weight_sync_direction: `weight_sync.duration` direction to record the RPC
         under, if any.
       token_counts: `(valid, padded)` tokens to add to `tokens.processed`.
-      arm: Whether this RPC starts the busy anchor when it is still unset.
-      refresh_free_time: Whether the RPC occupied the trainer. False for an RPC
-        that can land while the trainer is idle, so the idle time before it is
-        not lost.
+      refresh_free_time: Whether this RPC occupies the trainer device. False for
+        RPCs that can run while the trainer is idle (such as
+        `release_weight_sync`) so open idle time continues uninterrupted.
+
+    Yields:
+      A setter `set_wait_until_done(fn)` for async device readiness handoff
+      (used by `fwd_bwd` when returning a `DeviceReadinessToken`).
     """
-    # Trigger: only `fwd_bwd` passes `arm=True`; `compile`,
-    # `restore_checkpoint`, and weight-sync RPCs leave `arm=False`. Before the
-    # first training microbatch arrives, startup `compile()` and initial weight
-    # sync run followed by the first rollout generation wait. Keeping
-    # `last_free_time_s` as `None` until the first `fwd_bwd` completes prevents
-    # cold-start setup and initial rollout wait from polluting steady-state
-    # `trainer_idle`, while refreshing the busy anchor on every device-occupying
-    # RPC thereafter.
+    scope = (
+        self._idle_tracker.busy_scope()
+        if refresh_free_time
+        else contextlib.nullcontext(_noop_set_wait)
+    )
     timed = phase is not None or weight_sync_direction is not None
     t0 = perf_counter_s() if timed else 0.0
-    try:
-      yield
+    with scope as set_wait:
+      yield set_wait
       elapsed_s = (perf_counter_s() - t0) if timed else 0.0
-    finally:
-      if refresh_free_time and (arm or self.last_free_time_s is not None):
-        self.last_free_time_s = now_s()
-      if refresh_free_time and not arm:
-        self._idle_tracker.mark_busy_until_now()
     if phase is not None:
       self._step_duration.record(float(elapsed_s), phase=phase)
     if weight_sync_direction is not None:
@@ -623,16 +700,9 @@ class VllmPrometheusStatsReader:
 class RolloutWorkerOtelMetrics:
   """Encapsulates OpenTelemetry instruments and recording for RolloutWorker."""
 
-  # OpenTelemetry's SDK deduplicates observable instruments per MeterProvider by
-  # returning the first instrument and silently dropping callbacks registered by
-  # subsequent calls. While production pods run one worker per process,
-  # multi-worker CPU harnesses share a single MeterProvider; keeping a weak
-  # per-provider instance set lets one callback observe all live workers without
-  # pinning providers or stopped workers in memory.
-  _inflight_lock = threading.Lock()
-  _inflight_by_provider: weakref.WeakKeyDictionary[
-      Any, weakref.WeakSet[RolloutWorkerOtelMetrics]
-  ] = weakref.WeakKeyDictionary()
+  _inflight_registry: _ProviderInstanceRegistry[RolloutWorkerOtelMetrics] = (
+      _ProviderInstanceRegistry()
+  )
 
   def __init__(
       self,
@@ -698,29 +768,36 @@ class RolloutWorkerOtelMetrics:
     self._weight_sync_duration = self._meter.from_spec(
         otel_registry.ROLLOUT_WEIGHT_SYNC_SPEC
     )
-    if self._meter.provider is not None and self._meter.meter is not None:
-      self._register_observables(self._meter.provider, self._meter.meter, self)
-
-  @classmethod
-  def _observe_workers(
-      cls,
-      instances: weakref.WeakSet[RolloutWorkerOtelMetrics],
-      emit_method: Callable[
-          [RolloutWorkerOtelMetrics, type[otel_api_types.Observation]],
-          Iterable[otel_api_types.Observation],
-      ],
-      options: otel_api_types.CallbackOptions,
-  ) -> Iterable[otel_api_types.Observation]:
-    """Iterates live `RolloutWorkerOtelMetrics` registered on a provider."""
-    del options
-    api = otel_api
-    if api is None:  # Narrows module-global Optional for Pyrefly.
-      return
-    observation_cls = api.Observation
-    with cls._inflight_lock:
-      live = list(instances)
-    for inst in live:
-      yield from emit_method(inst, observation_cls)
+    self._inflight_registry.register_specs(
+        self._meter,
+        self,
+        (
+            (
+                otel_registry.ROLLOUT_REQUESTS_INFLIGHT_SPEC,
+                RolloutWorkerOtelMetrics._emit_inflight_phases,
+            ),
+            (
+                otel_registry.ROLLOUT_VLLM_REQUESTS_SPEC,
+                RolloutWorkerOtelMetrics._emit_vllm_requests,
+            ),
+            (
+                otel_registry.ROLLOUT_KV_CACHE_USAGE_SPEC,
+                RolloutWorkerOtelMetrics._emit_vllm_kv_cache_usage,
+            ),
+            (
+                otel_registry.ROLLOUT_DECODE_TOKENS_TOTAL_SPEC,
+                RolloutWorkerOtelMetrics._emit_vllm_decode_tokens,
+            ),
+            (
+                otel_registry.ROLLOUT_PREFILL_TOKENS_TOTAL_SPEC,
+                RolloutWorkerOtelMetrics._emit_vllm_prefill_tokens,
+            ),
+            (
+                otel_registry.ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC,
+                RolloutWorkerOtelMetrics._emit_vllm_preemptions,
+            ),
+        ),
+    )
 
   def _emit_labeled(
       self,
@@ -804,68 +881,9 @@ class RolloutWorkerOtelMetrics:
         observation_cls, self._vllm_stats_reader.read_preemptions_total()
     )
 
-  @classmethod
-  def _register_observables(
-      cls,
-      provider: otel_api_types.MeterProvider,
-      meter: otel_api_types.Meter,
-      instance: RolloutWorkerOtelMetrics,
-  ) -> None:
-    """Registers `instance` for rollout observable instruments on `provider`."""
-    with cls._inflight_lock:
-      instances = cls._inflight_by_provider.get(provider)
-      if instances is not None:
-        instances.add(instance)
-        return
-      instances = weakref.WeakSet([instance])
-      cls._inflight_by_provider[provider] = instances
-
-    creators = {
-        "gauge": meter.create_observable_gauge,
-        "counter": meter.create_observable_counter,
-    }
-    for spec, emit_method in (
-        (
-            otel_registry.ROLLOUT_REQUESTS_INFLIGHT_SPEC,
-            RolloutWorkerOtelMetrics._emit_inflight_phases,
-        ),
-        (
-            otel_registry.ROLLOUT_VLLM_REQUESTS_SPEC,
-            RolloutWorkerOtelMetrics._emit_vllm_requests,
-        ),
-        (
-            otel_registry.ROLLOUT_KV_CACHE_USAGE_SPEC,
-            RolloutWorkerOtelMetrics._emit_vllm_kv_cache_usage,
-        ),
-        (
-            otel_registry.ROLLOUT_DECODE_TOKENS_TOTAL_SPEC,
-            RolloutWorkerOtelMetrics._emit_vllm_decode_tokens,
-        ),
-        (
-            otel_registry.ROLLOUT_PREFILL_TOKENS_TOTAL_SPEC,
-            RolloutWorkerOtelMetrics._emit_vllm_prefill_tokens,
-        ),
-        (
-            otel_registry.ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC,
-            RolloutWorkerOtelMetrics._emit_vllm_preemptions,
-        ),
-    ):
-      callback = functools.partial(cls._observe_workers, instances, emit_method)
-      creators[spec.kind](
-          spec.name,
-          callbacks=[callback],
-          unit=spec.unit,
-          description=spec.description,
-      )
-
   def unregister_inflight(self) -> None:
     """Detaches this worker from rollout observable instruments on `stop()`."""
-    if self._meter.provider is None:
-      return
-    with self._inflight_lock:
-      instances = self._inflight_by_provider.get(self._meter.provider)
-      if instances is not None:
-        instances.discard(self)
+    self._inflight_registry.discard(self._meter.provider, self)
 
   @staticmethod
   def resolve_task_name(metadata: Mapping[str, Any] | None) -> str:

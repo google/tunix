@@ -168,6 +168,34 @@ class OtelDashboardTest(absltest.TestCase):
     self.assertEqual(events_agg["crossSeriesReducer"], "REDUCE_SUM")
     self.assertEqual(events_agg["groupByFields"], ["metric.label.event"])
 
+  def test_trainer_idle_charts_replace_starvation_histogram(self):
+    for run_id, expected_group_by in (
+        (None, [otel_dashboard.RUN_ID_LABEL, "metric.label.phase"]),
+        ("run_7", ["metric.label.phase"]),
+    ):
+      dashboard = otel_dashboard.render_dashboard(
+          display_name="d", run_id=run_id
+      )
+      by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+      self.assertNotIn("tunix.trainer.starvation.duration (p50)", by_title)
+
+      cur_widget = by_title["tunix.trainer.idle_current_sec"]
+      cur_ds = cur_widget["xyChart"]["dataSets"][0]
+      cur_agg = cur_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+      self.assertEqual(cur_ds["plotType"], "LINE")
+      self.assertEqual(cur_agg["perSeriesAligner"], "ALIGN_MAX")
+      self.assertEqual(cur_agg["crossSeriesReducer"], "REDUCE_MAX")
+      self.assertEqual(cur_agg["groupByFields"], expected_group_by)
+      self.assertEqual(cur_widget["xyChart"]["yAxis"]["label"], "s")
+
+      tot_widget = by_title["tunix.trainer.idle_total_sec"]
+      tot_ds = tot_widget["xyChart"]["dataSets"][0]
+      tot_agg = tot_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+      self.assertEqual(tot_ds["plotType"], "LINE")
+      self.assertEqual(tot_agg["perSeriesAligner"], "ALIGN_RATE")
+      self.assertEqual(tot_agg["crossSeriesReducer"], "REDUCE_SUM")
+      self.assertEqual(tot_agg["groupByFields"], expected_group_by)
+      self.assertEqual(tot_widget["xyChart"]["yAxis"]["label"], "s/s")
   def test_otel_dashboard_has_no_direct_worker_or_jax_imports(self):
     # Hermetic AST check so OSS multi-file pytest suites (which already have
     # `jax` / `worker` loaded in `sys.modules`) still verify `otel_dashboard`

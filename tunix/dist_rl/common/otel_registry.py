@@ -44,6 +44,7 @@ PlotType = Literal["LINE", "STACKED_AREA", "STACKED_BAR"]
 RolloutInflightPhase = Literal["sampling", "env", "paused"]
 VllmRequestState = Literal["running", "waiting"]
 VllmPrefillTokenSource = Literal["computed", "cached"]
+TrainerIdlePhase = Literal["warmup", "steady"]
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
@@ -52,6 +53,7 @@ VLLM_REQUEST_STATES: tuple[VllmRequestState, ...] = get_args(VllmRequestState)
 VLLM_PREFILL_TOKEN_SOURCES: tuple[VllmPrefillTokenSource, ...] = get_args(
     VllmPrefillTokenSource
 )
+TRAINER_IDLE_PHASES: tuple[TrainerIdlePhase, ...] = get_args(TrainerIdlePhase)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -234,21 +236,41 @@ TRAINER_WEIGHT_SYNC_DURATION_SPEC = register(
         y_label="seconds",
     )
 )
-TRAINER_STARVATION_DURATION_SPEC = register(
+TRAINER_IDLE_CURRENT_SPEC = register(
     InstrumentSpec(
-        name="tunix.trainer.starvation.duration",
-        kind="histogram",
+        name="tunix.trainer.idle_current_sec",
+        kind="gauge",
         role="trainer",
         unit="s",
         description=(
-            "Host-side trainer idle time (now - last_free_time_s, anchored at"
-            " host RPC completion) and data-fetch delay (max(0, now -"
-            " max(last_free_time_s, mb_ready_time_s)), including post-assembly"
-            " prep and RPC transfer across host wall clocks) before a"
-            " microbatch."
+            "Elapsed seconds the trainer device has been sitting idle, split by"
+            " phase (`warmup` before the first completed optimizer update in"
+            " this process, including Step-0 cold start and restart"
+            " rehydration; `steady` thereafter)."
         ),
-        group_by=("kind",),
-        y_label="seconds",
+        group_by=("phase",),
+        aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+)
+# TODO(b/579110728): Export a Tunix-measured per-phase elapsed duration counter
+# (idle + busy) and render `idle_total_sec` on the dashboard via
+# `timeSeriesFilterRatio` (`ALIGN_DELTA(idle) / ALIGN_DELTA(phase_elapsed)`) so
+# partial phase-transition and exit windows use Tunix's active phase duration
+# instead of Cloud Monitoring's wall-clock `ALIGN_RATE` bucket width.
+TRAINER_IDLE_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.trainer.idle_total_sec",
+        kind="counter",
+        role="trainer",
+        unit="s",
+        description=(
+            "Cumulative seconds the trainer device sat idle waiting for work,"
+            " split by phase (`warmup` before the first completed optimizer"
+            " update in this process, `steady` thereafter so cold-start and"
+            " restart rehydration waits do not pollute steady-state rates)."
+        ),
+        group_by=("phase",),
+        y_label="s/s",
     )
 )
 

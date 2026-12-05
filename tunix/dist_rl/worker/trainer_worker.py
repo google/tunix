@@ -648,21 +648,17 @@ class TrainerWorker(abstract_worker.Worker):
     """Executes one forward/backward pass."""
     token_counts = otel_metrics.extract_payload_tokens(request.payload)
     req_metadata = dict(request.metadata) if request.metadata else {}
-    mb_ready_s = otel_metrics.extract_mb_ready_time_s(req_metadata)
     trainer = self._ensure_ready()
-    self._otel.record_starvation(mb_ready_s)
-    t_enter = self._otel.idle_clock_now()
     try:
       # TODO(b/579110728): `fwd_bwd` records host dispatch duration under JAX
       # async dispatch; queued device time surfaces in the next synchronizing
       # RPC (`update`, `prepare_weight_sync`, or `per_token_logps`).
       with self._otel.track_rpc(
-          phase="fwd_bwd", token_counts=token_counts, arm=True
-      ):
+          phase="fwd_bwd", token_counts=token_counts
+      ) as set_device_wait:
         token = trainer.fwd_bwd(request.payload)
-      self._otel.record_fwd_bwd(
-          t_enter, None if token is None else token.block_until_ready
-      )
+        if token is not None:
+          set_device_wait(token.block_until_ready)
       self._last_error = None
       resp = self._response(queued=True, **req_metadata)
       resp.request_id = request.request_id
@@ -680,7 +676,7 @@ class TrainerWorker(abstract_worker.Worker):
       with self._otel.track_rpc(phase="optimizer_step"):
         train_step = trainer.update()
         raw_metrics = trainer.get_metrics()
-      data_waits = self._otel.flush_data_waits()
+      data_waits = self._otel.complete_step_and_flush_waits()
       metrics = _as_metrics_buffer(
           raw_metrics, microbatch_data_waits=data_waits
       )
@@ -856,6 +852,9 @@ class TrainerWorker(abstract_worker.Worker):
     trainer = self._ensure_ready()
     with self._otel.track_rpc():
       restored = trainer.restore_checkpoint(step=step)
+    # TODO(b/579110728): Transition back to `warmup` when a restarted
+    # orchestrator calls `restore_checkpoint()` on a live trainer, while
+    # keeping per-phase counter totals monotonic in `DeviceIdleTracker`.
     self._otel.reset_idle()
     return restored
 

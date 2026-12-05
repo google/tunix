@@ -207,6 +207,32 @@ class OtelRegistryTest(absltest.TestCase):
         events.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+  def test_trainer_idle_specs_group_by_phase(self):
+    self.assertEqual(otel_registry.TRAINER_IDLE_PHASES, ("warmup", "steady"))
+    trainer_names = {
+        spec.name for spec in otel_registry.specs_by_role()["trainer"]
+    }
+    self.assertNotIn("tunix.trainer.starvation.duration", trainer_names)
+
+    cur_spec = otel_registry.TRAINER_IDLE_CURRENT_SPEC
+    self.assertEqual(cur_spec.name, "tunix.trainer.idle_current_sec")
+    self.assertEqual(cur_spec.kind, "gauge")
+    self.assertEqual(cur_spec.unit, "s")
+    self.assertEqual(cur_spec.group_by, ("phase",))
+    self.assertEqual(cur_spec.plot_type, "LINE")
+    self.assertEqual(
+        cur_spec.effective_aggregations, (("ALIGN_MAX", "REDUCE_MAX"),)
+    )
+
+    tot_spec = otel_registry.TRAINER_IDLE_TOTAL_SPEC
+    self.assertEqual(tot_spec.name, "tunix.trainer.idle_total_sec")
+    self.assertEqual(tot_spec.kind, "counter")
+    self.assertEqual(tot_spec.unit, "s")
+    self.assertEqual(tot_spec.group_by, ("phase",))
+    self.assertEqual(tot_spec.plot_type, "LINE")
+    self.assertEqual(
+        tot_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
 
 if __name__ == "__main__":
   absltest.main()
