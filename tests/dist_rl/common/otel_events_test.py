@@ -153,6 +153,64 @@ class OtelEventsTest(absltest.TestCase):
       self.assertFalse(unavailable_events.enabled)
       unavailable_events.emit("worker.test", "ping")
 
+  def test_noop_when_logger_lacks_enabled_method(self):
+    # Pre-1.45 `opentelemetry-api` loggers (such as `ProxyLogger` in 1.44.0)
+    # do not define `Logger.enabled()`. Both the global provider path and
+    # explicit providers must treat such loggers as disabled rather than
+    # raising `AttributeError` or `TypeError`.
+    emitted: list[object] = []
+
+    class _LegacyLogger:
+
+      def emit(self, record):
+        emitted.append(record)
+
+    class _LegacyProvider:
+
+      def get_logger(self, scope: str):
+        del scope
+        return _LegacyLogger()
+
+    with mock.patch.object(
+        otel_logs, "get_logger_provider", return_value=_LegacyProvider()
+    ):
+      global_events = otel_events.OtelEventLogger("tunix.test")
+      self.assertFalse(global_events.enabled)
+      global_events.emit("worker.test", "ping")
+
+    explicit_events = otel_events.OtelEventLogger(
+        "tunix.test", logger_provider=_LegacyProvider()  # type: ignore[arg-type]
+    )
+    self.assertFalse(explicit_events.enabled)
+    explicit_events.emit("worker.test", "ping")
+
+    class _NonCallableEnabledLogger:
+      enabled = True
+
+      def emit(self, record):
+        emitted.append(record)
+
+    class _NonCallableEnabledProvider:
+
+      def get_logger(self, scope: str):
+        del scope
+        return _NonCallableEnabledLogger()
+
+    non_callable_events = otel_events.OtelEventLogger(
+        "tunix.test",
+        logger_provider=_NonCallableEnabledProvider(),  # type: ignore[arg-type]
+    )
+    self.assertFalse(non_callable_events.enabled)
+    non_callable_events.emit("worker.test", "ping")
+
+    none_logger_events = otel_events.OtelEventLogger(
+        "tunix.test",
+        logger_provider=mock.Mock(get_logger=mock.Mock(return_value=None)),
+    )
+    self.assertFalse(none_logger_events.enabled)
+    none_logger_events.emit("worker.test", "ping")
+    self.assertEmpty(emitted)
+
   def test_default_attributes_parent_str_rejection_and_emit_exception_guard(
       self,
   ):
