@@ -26,7 +26,7 @@ import operator
 import os
 import threading
 import time
-from typing import Any, Callable, Iterator, Mapping, Sequence, cast
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence, cast
 
 from absl import logging
 import flax
@@ -122,6 +122,14 @@ def _profile_scope(
     profiler.maybe_deactivate(role_str, future_output=scope.future_output)
 
 
+class _HeldMode(threading.local):
+  """Per-thread lock mode: None, "shared" or "exclusive"."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.mode: Literal["shared", "exclusive"] | None = None
+
+
 class _SharedExclusiveLock:
   """Many shared holders or one exclusive holder.
 
@@ -136,11 +144,11 @@ class _SharedExclusiveLock:
     self._shared = 0
     self._exclusive = False
     self._exclusive_waiting = 0
-    self._held = threading.local()
+    self._held = _HeldMode()
 
   @contextlib.contextmanager
   def shared(self) -> Iterator[None]:
-    if getattr(self._held, "mode", None):
+    if self._held.mode:
       yield
       return
     with self._cond:
@@ -159,7 +167,7 @@ class _SharedExclusiveLock:
 
   @contextlib.contextmanager
   def exclusive(self) -> Iterator[None]:
-    mode = getattr(self._held, "mode", None)
+    mode = self._held.mode
     if mode == "exclusive":
       yield
       return
