@@ -79,12 +79,12 @@ their cost can be A/B'd:
   object in every mode.
 - `ROPE_FUSE_QK`: the canonical RoPE of the query and key heads as one program
   (`apply_rope_canonical_qk`) instead of two.
-- `FORWARD_TP_SUM_MODE` / `FORWARD_TP_SUM_SCATTER_MIN_M`: the collective form
-  (`fixed_order_reduce` GATHER / SCATTER / RING, identical operands in the
+- `FORWARD_TP_SUM_MODE` / `FORWARD_TP_SUM_SCATTER_MIN_M` /
+  `FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M`: the schedule (`fixed_order_reduce`
+  GATHER / SCATTER / RING or `COLLECTIVE_MATMUL`; identical operands in the
   identical association order) of the contract-parallel TP sums of `o_proj` /
-  `down_proj`: GATHER below `FORWARD_TP_SUM_SCATTER_MIN_M = 4096` rows
-  (`M = B * T` of the site: every decode step and e.g. all `B=4` benchmark
-  programs), SCATTER from there on (Step 12).
+  `down_proj` (`M = B * T` rows per site): GATHER below 128 rows (decode up to
+  `B=64`), SCATTER from 128, `COLLECTIVE_MATMUL` from 2048.
 
 `ROPE_PAD_ROWS` (the 64-row sequence padding inside the canonical RoPE body)
 is deliberately NOT one of them: without it the `T=1` decode step and the
@@ -217,11 +217,30 @@ FORWARD_TP_SUM_MODE = fixed_order_reduce.GATHER
 # suite's `B=4, T=64` workloads never reach the threshold, so the A/B test is
 # the bitwise guard of this switch: it re-asserts GATHER == SCATTER at `B=32`
 # on every TPU round.
-FORWARD_TP_SUM_SCATTER_MIN_M: int | None = 4096
+# Contract-parallel TP sum schedule (`o_proj` / `down_proj`):
+# - Below 128 rows (decode up to `B=64`): GATHER avoids the extra collective
+#   latency of SCATTER.
+# - From 128 rows: SCATTER (`all_to_all` + `all_gather`, each moving one
+#   partial) avoids GATHER's `[TP, M, N]` stack in HBM.
+# - From 2048 rows: `COLLECTIVE_MATMUL` splits rows statically into
+#   `_COLLECTIVE_MATMUL_CHUNKS` chunks and overlaps each chunk's full-bandwidth
+#   `all_to_all` + rank-ordered sum + `all_gather` with the next chunk's local
+#   matmul (bitwise identical to GATHER / SCATTER).
+FORWARD_TP_SUM_SCATTER_MIN_M: int | None = 128
+FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M: int | None = 2048
+_COLLECTIVE_MATMUL_CHUNKS = 4
+
+# Contract-parallel reducer form (besides `fixed_order_reduce.MODES`) that
+# interleaves the local matmul with the SCATTER collectives
+# (`_collective_matmul_tp_sum_forward`).
+COLLECTIVE_MATMUL = 'collective_matmul'
 
 
 def _forward_tp_sum_mode(rows: int) -> str:
   """Reducer form of a contract-parallel TP sum over `rows` (= `B * T`) rows."""
+  cm_min_m = FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M
+  if cm_min_m is not None and rows >= cm_min_m:
+    return COLLECTIVE_MATMUL
   min_m = FORWARD_TP_SUM_SCATTER_MIN_M
   if min_m is not None and rows >= min_m:
     return fixed_order_reduce.SCATTER
@@ -706,30 +725,15 @@ def _fixed_order_tp_sum_with_vjp(
   Returns:
     The replicated `[M, N]` sum.
   """
-  # `HARD_ROUNDING_TP_SUM`: every rank-step add rounds through
-  # `reduce_precision` (same operands, same association order). The library's
-  # default `add` already pins the rounding (`fixed_order_reduce.hard_bf16_add`,
-  # bitwise the same arithmetic as `_hard_add` on bf16); the bit off requests
-  # the plain `+` chain explicitly so the A/B attribution runs keep their
-  # meaning.
-  add = (
-      _hard_add if _hard(HARD_ROUNDING_TP_SUM) else fixed_order_reduce.plain_add
-  )
   is_tuple = isinstance(partial, tuple)
   first = partial[0] if is_tuple else partial
   per_rank = len(partial) if is_tuple else 1
   if axis_name is None or count == 1:
-    if axis_name is None and count != 1:
-      raise ValueError(f'axis_name is required when count={count} != 1')
-    return fixed_order_reduce.fixed_order_tp_sum(
-        partial, axis_name or '', count, mode=mode, add=add
-    )
+    return _fixed_order_tp_sum_forward(partial, axis_name, count, mode=mode)
 
   @jax.custom_vjp
   def op(p):
-    return fixed_order_reduce.fixed_order_tp_sum(
-        p, axis_name, count, mode=mode, add=add
-    )
+    return _fixed_order_tp_sum_forward(p, axis_name, count, mode=mode)
 
   def fwd(p):
     return op(p), None
@@ -744,6 +748,138 @@ def _fixed_order_tp_sum_with_vjp(
 
   op.defvjp(fwd, bwd)
   return op(partial)
+
+
+def _fixed_order_tp_sum_forward(
+    partial: jax.Array | tuple[jax.Array, ...],
+    axis_name: str | None,
+    count: int,
+    *,
+    mode: str,
+) -> jax.Array:
+  """Forward of `_fixed_order_tp_sum_with_vjp` (the slice-ordered bf16 chain).
+
+  Args:
+    partial: See `_fixed_order_tp_sum_with_vjp`.
+    axis_name: See `_fixed_order_tp_sum_with_vjp`.
+    count: See `_fixed_order_tp_sum_with_vjp`.
+    mode: See `_fixed_order_tp_sum_with_vjp`.
+
+  Returns:
+    The replicated `[M, N]` sum.
+  """
+  # `HARD_ROUNDING_TP_SUM`: every rank-step add rounds through
+  # `reduce_precision` (same operands, same association order). The library's
+  # default `add` already pins the rounding (`fixed_order_reduce.hard_bf16_add`,
+  # bitwise the same arithmetic as `_hard_add` on bf16); the bit off requests
+  # the plain `+` chain explicitly so the A/B attribution runs keep their
+  # meaning.
+  add = (
+      _hard_add if _hard(HARD_ROUNDING_TP_SUM) else fixed_order_reduce.plain_add
+  )
+  if axis_name is None and count != 1:
+    raise ValueError(f'axis_name is required when count={count} != 1')
+  return fixed_order_reduce.fixed_order_tp_sum(
+      partial, axis_name or '', count, mode=mode, add=add
+  )
+
+
+def _collective_matmul_tp_sum_forward(
+    a2: jax.Array,
+    w2: jax.Array,
+    local_mm: Callable[[jax.Array, jax.Array], jax.Array],
+    count: int,
+) -> jax.Array:
+  """`COLLECTIVE_MATMUL`: chunked static-sliced SCATTER overlapped with matmul.
+
+  Splits `[M, K_local]` statically along rows into `_COLLECTIVE_MATMUL_CHUNKS`
+  chunks and runs SCATTER (`local_mm` -> full-bandwidth `all_to_all` ->
+  rank-ordered chain `0 .. TP - 1` -> tiled `all_gather`) per chunk before
+  concatenating. Because the canonical local matmul is row-invariant, every
+  row's partial bits match the one-launch partial and the result is bitwise
+  identical to GATHER / SCATTER, while overlapping each chunk's collectives
+  with the next chunk's matmul and reducing temporary HBM. When `M` is not
+  divisible by `_COLLECTIVE_MATMUL_CHUNKS * count`, falls back to `SCATTER`
+  (which itself falls back to `GATHER` if `M % count != 0`).
+
+  Args:
+    a2: `[M, K_local]` bf16 rows of this rank.
+    w2: `[K_local, N]` bf16 weight slice of this rank.
+    local_mm: The canonical local matmul.
+    count: TP degree.
+
+  Returns:
+    The replicated `[M, N]` bf16 rank-ordered sum.
+  """
+  add = (
+      _hard_add if _hard(HARD_ROUNDING_TP_SUM) else fixed_order_reduce.plain_add
+  )
+  m = int(a2.shape[0])
+  chunks = _COLLECTIVE_MATMUL_CHUNKS
+  if m % (chunks * count):
+    return _fixed_order_tp_sum_forward(
+        local_mm(a2, w2), 'tp', count, mode=fixed_order_reduce.SCATTER
+    )
+  n = int(w2.shape[1])
+  chunk_m = m // chunks
+  sub_m = chunk_m // count
+  gathered = []
+  for c in range(chunks):
+    partial = local_mm(a2[c * chunk_m : (c + 1) * chunk_m], w2)
+    stacked = lax.all_to_all(
+        partial.reshape((count, sub_m, n)),
+        'tp',
+        split_axis=0,
+        concat_axis=0,
+        tiled=False,
+    )
+    acc = stacked[0]
+    for q in range(1, count):
+      acc = add(acc, stacked[q])
+    gathered.append(lax.all_gather(acc, 'tp', axis=0, tiled=True))
+  return jnp.concatenate(gathered, axis=0)
+
+
+def _collective_matmul_tp_sum_with_vjp(
+    a2: jax.Array,
+    w2: jax.Array,
+    local_mm: Callable[[jax.Array, jax.Array], jax.Array],
+    *,
+    count: int,
+) -> jax.Array:
+  """`COLLECTIVE_MATMUL` forward with the plain one-launch backward.
+
+  Forward runs `_collective_matmul_tp_sum_forward` (bitwise identical to the
+  GATHER / SCATTER rank-ordered chain). Backward matches
+  `_fixed_order_tp_sum_with_vjp` (hands `count * ct` to the local matmul's
+  pullback over the full operands), so gradients are unchanged.
+
+  Args:
+    a2: `[M, K_local]` bf16 rows of this rank.
+    w2: `[K_local, N]` bf16 weight slice of this rank.
+    local_mm: The canonical local matmul.
+    count: TP degree.
+
+  Returns:
+    The replicated `[M, N]` bf16 sum.
+  """
+
+  @jax.custom_vjp
+  def op(a, w):
+    return _collective_matmul_tp_sum_forward(a, w, local_mm, count)
+
+  def fwd(a, w):
+    return _collective_matmul_tp_sum_forward(a, w, local_mm, count), (a, w)
+
+  def bwd(residual, cotangent):
+    a, w = residual
+    partial_dtype = jax.eval_shape(local_mm, a, w).dtype
+    full = cotangent * jnp.asarray(count, dtype=cotangent.dtype)
+    _, pullback = jax.vjp(local_mm, a, w)
+    return pullback(full.astype(partial_dtype))
+
+  op.defvjp(fwd, bwd)
+  return op(a2, w2)
 
 
 def virtual_shards_per_rank(
@@ -817,6 +953,7 @@ def _contract_parallel_sum(
     *,
     tp_size: int,
     rows: int,
+    mode: str | None = None,
     split_units: int | None = None,
 ) -> jax.Array:
   """Fixed-order sum of a contract-parallel site (`o_proj` / `down_proj`).
@@ -831,6 +968,7 @@ def _contract_parallel_sum(
     local_mm: The canonical local matmul.
     tp_size: TP degree (`1` without a TP mesh).
     rows: `M`, selects the collective form (`_forward_tp_sum_mode`).
+    mode: Optional override of the collective form (bitwise neutral; tests).
     split_units: Optional coarse unit count for single-device default splitting.
 
   Returns:
@@ -841,16 +979,21 @@ def _contract_parallel_sum(
   )
   if per_rank == 1 and tp_size == 1:
     return local_mm(a2, w2)
-  partials = (
-      local_mm(a2, w2)
-      if per_rank == 1
-      else _virtual_partials(a2, w2, per_rank, local_mm)
-  )
+  selected_mode = _forward_tp_sum_mode(rows) if mode is None else mode
+  if per_rank == 1:
+    if selected_mode == COLLECTIVE_MATMUL:
+      return _collective_matmul_tp_sum_with_vjp(a2, w2, local_mm, count=tp_size)
+    return _fixed_order_tp_sum_with_vjp(
+        local_mm(a2, w2), 'tp', tp_size, mode=selected_mode
+    )
+  if selected_mode == COLLECTIVE_MATMUL:
+    # The virtual-shard chain has its own (gather / scatter) exchange.
+    selected_mode = fixed_order_reduce.SCATTER
   return _fixed_order_tp_sum_with_vjp(
-      partials,
+      _virtual_partials(a2, w2, per_rank, local_mm),
       'tp' if tp_size > 1 else None,
       tp_size,
-      mode=_forward_tp_sum_mode(rows),
+      mode=selected_mode,
   )
 
 
@@ -1028,6 +1171,16 @@ def _canon_matmul_2d(
   bm = contract.block_m if block_m is None else block_m
   bn = contract.block_n if block_n is None else block_n
   bk = contract.block_k if block_k is None else block_k
+  bm, bn, bk, ks, vmem = padded_matmul.matmul_tiles(
+      int(x_bf16.shape[0]),
+      int(x_bf16.shape[1]),
+      int(w_bf16.shape[1]),
+      contract=contract,
+      block_m=bm,
+      block_n=bn,
+      block_k=bk,
+      interpret=interpret,
+  )
 
   def forward(a: jax.Array, b: jax.Array) -> jax.Array:
     return padded_matmul.matmul(
@@ -1039,6 +1192,8 @@ def _canon_matmul_2d(
         block_m=bm,
         block_n=bn,
         block_k=bk,
+        k_steps=ks,
+        vmem_limit_bytes=vmem,
     )
 
   out_bf16 = canonical_vjp.matmul(
@@ -1486,10 +1641,6 @@ def _canonical_online_attention_local(
   _, s, kh, _ = key_proj.shape
   g = qh // kh
 
-  q_grouped = query_proj.reshape(b, t, kh, g, d).transpose(0, 2, 3, 1, 4)
-  k_grouped = key_proj.transpose(0, 2, 1, 3)  # [B, KH, S, D]
-  v_grouped = value_proj.transpose(0, 2, 1, 3)  # [B, KH, S, D]
-
   if attn_mask is not None:
     mask_bts = attn_mask.astype(jnp.bool_)
   else:
@@ -1504,6 +1655,23 @@ def _canonical_online_attention_local(
     seg_mask = segment_ids[:, :, None] == segment_ids[:, None, :]
     mask_bts = jnp.logical_and(mask_bts, seg_mask)
 
+  if canon_attention.packed_decode_admits(t, g):
+    # Decode-sized launch: all G * T rows of a KV head in one packed tile,
+    # K / V read in place from the cache layout (bitwise the grouped kernel's
+    # rows; see `canon_attention.flash_fwd_pallas_decode`).
+    return canon_attention.attention_decode(
+        query_proj,
+        key_proj,
+        value_proj,
+        mask_bts,
+        scale=scale,
+        kv_block_size=kv_block_size,
+        interpret=interpret,
+    )
+
+  q_grouped = query_proj.reshape(b, t, kh, g, d).transpose(0, 2, 3, 1, 4)
+  k_grouped = key_proj.transpose(0, 2, 1, 3)  # [B, KH, S, D]
+  v_grouped = value_proj.transpose(0, 2, 1, 3)  # [B, KH, S, D]
   out = canon_attention.attention_core(
       q_grouped,
       k_grouped,
@@ -2223,6 +2391,26 @@ class CanonAttention(nnx.Module):
           out_dtype=self.config.dtype,
       )
 
+    def qkv_2d(
+        a_2d: jax.Array, g: jax.Array | None, ws: Tuple[jax.Array, ...]
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+      if g is not None:
+        # One output per projection straight from the kernel (no weight
+        # concatenation or output slices on training plans; same bits).
+        q_, k_, v_ = canonical_vjp.fused_norm_matmul_split(
+            a_2d,
+            g,
+            ws,
+            norm_eps=self.config.norm_eps,
+            contract=self.contract,
+            interpret=interpret,
+            out_dtype=self.config.dtype,
+        )
+        return q_, k_, v_
+      n_q, n_k = int(ws[0].shape[1]), int(ws[1].shape[1])
+      q_, k_, v_ = jnp.split(fused_2d(a_2d, g, ws), [n_q, n_q + n_k], axis=1)
+      return q_, k_, v_
+
     if (
         mesh is not None
         and tp_size > 1
@@ -2252,7 +2440,7 @@ class CanonAttention(nnx.Module):
           # The fused coats concatenate `[W_q | W_k | W_v]` inside the forward
           # only; their VJP residuals keep the un-fused parameter views so the
           # fusion adds no persistent weight copy (see the helpers).
-          out_qkv_2d = fused_2d(
+          q_2d, k_2d, v_2d = qkv_2d(
               a_3d.reshape(b * t, d),
               g_1d,
               (
@@ -2260,9 +2448,6 @@ class CanonAttention(nnx.Module):
                   wk_3d.reshape(d, kv_dim),
                   wv_3d.reshape(d, kv_dim),
               ),
-          )
-          q_2d, k_2d, v_2d = jnp.split(
-              out_qkv_2d, [q_dim, q_dim + kv_dim], axis=1
           )
           return (
               q_2d.reshape(b, t, qh_loc, head_dim),
@@ -2294,7 +2479,7 @@ class CanonAttention(nnx.Module):
 
     q_dim = q_heads * head_dim
     kv_dim = kv_heads * head_dim
-    out_qkv_2d = fused_2d(
+    q_2d, k_2d, v_2d = qkv_2d(
         x_arr.reshape(b * t, d),
         gamma,
         (
@@ -2303,7 +2488,6 @@ class CanonAttention(nnx.Module):
             wv.reshape(d, kv_dim),
         ),
     )
-    q_2d, k_2d, v_2d = jnp.split(out_qkv_2d, [q_dim, q_dim + kv_dim], axis=1)
     return (
         q_2d.reshape(b, t, q_heads, head_dim),
         k_2d.reshape(b, t, kv_heads, head_dim),

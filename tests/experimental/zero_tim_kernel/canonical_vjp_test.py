@@ -19,6 +19,7 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax.experimental import pallas as pl
 import jax.numpy as jnp
 import numpy as np
 from tunix.experimental.zero_tim_kernel import canonical_vjp
@@ -533,6 +534,57 @@ class CoatTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(dw1, dw1_ref)
     test_utils.assert_bitwise_equal(dw2, dw2_ref)
 
+  @parameterized.product(plain=("1", "0"), m=(512, 12))
+  def test_fused_norm_matmul_split(self, plain, m):
+    # m=512 takes the training plan (`norm_matmul_parts`), m=12 the decode
+    # plan (concatenated kernel, sliced).
+    os.environ[canonical_vjp.PLAIN_VJP_ENV] = plain
+    rng = np.random.default_rng(16)
+    x = test_utils.random_bf16(rng, (m, 512))
+    w1 = test_utils.random_bf16(rng, (512, 256), scale=0.05)
+    w2 = test_utils.random_bf16(rng, (512, 128), scale=0.05)
+    cot = jnp.asarray(rng.standard_normal((m, 384)), jnp.float32)
+
+    def split(a, g, b1, b2):
+      return jnp.concatenate(
+          canonical_vjp.fused_norm_matmul_split(
+              a,
+              g,
+              (b1, b2),
+              norm_eps=_EPS,
+              contract=self.contract,
+              interpret=True,
+          ),
+          axis=1,
+      )
+
+    def fused(a, g, b1, b2):
+      return canonical_vjp.fused_norm_matmul(
+          a,
+          g,
+          (b1, b2),
+          norm_eps=_EPS,
+          contract=self.contract,
+          interpret=True,
+      )
+
+    def part_ref(a, g, b1, b2):
+      h = _norm_vjp_reference(a, g)
+      return jnp.concatenate(
+          (
+              canonical_vjp.plain_matmul(h, b1),
+              canonical_vjp.plain_matmul(h, b2),
+          ),
+          axis=1,
+      )
+
+    args = (x, self.gamma, w1, w2)
+    test_utils.assert_bitwise_equal(split(*args), fused(*args))
+    got = _grads(split, cot, *args)
+    want = _grads(part_ref if plain == "1" else fused, cot, *args)
+    for g_got, g_want in zip(got, want):
+      test_utils.assert_bitwise_equal(g_got, g_want)
+
   def test_fused_ops_validate_inputs_and_wide_n_padding(self):
     qwen4b = model_contracts.get_contract("qwen4b")
     rng = np.random.default_rng(7)
@@ -568,6 +620,151 @@ class CoatTest(parameterized.TestCase):
           contract=qwen4b,
           interpret=True,
       )
+
+  def test_fused_ops_forward_planned_tiles_and_vmem_limit(self):
+    qwen8b = model_contracts.find_contract(hidden_size=4096, tp_size=4)
+    v5p_vmem_limit = int(0.9 * (64 << 20))
+    gamma = jax.ShapeDtypeStruct((4096,), jnp.bfloat16)
+
+    def _trace(fn, *args):
+      with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+        jax.eval_shape(fn, *args)
+      self.assertLen(spy.call_args_list, 1)
+      call = spy.call_args_list[0]
+      return (
+          call.kwargs["name"],
+          tuple(call.kwargs["grid_spec"].grid),
+          call.kwargs["compiler_params"].vmem_limit_bytes,
+      )
+
+    # fused_norm_matmul train (M=4096, N=1536): BM=512, BN=512, GN=1536, KS=4.
+    w_qkv = jax.ShapeDtypeStruct((4096, 1536), jnp.bfloat16)
+    name, grid, vmem = _trace(
+        lambda a, g, w: canonical_vjp.fused_norm_matmul(
+            a, g, (w,), norm_eps=_EPS, contract=qwen8b, interpret=True
+        ),
+        jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16),
+        gamma,
+        w_qkv,
+    )
+    self.assertIn("_bm512_bn512_gn1536_bk256x4", name)
+    self.assertEqual(grid, (8, 1, 4))
+    self.assertEqual(vmem, v5p_vmem_limit)
+
+    # fused_norm_matmul decode (M=8, N=1536): 2 megacore programs, default VMEM.
+    name, grid, vmem = _trace(
+        lambda a, g, w: canonical_vjp.fused_norm_matmul(
+            a, g, (w,), norm_eps=_EPS, contract=qwen8b, interpret=True
+        ),
+        jax.ShapeDtypeStruct((8, 4096), jnp.bfloat16),
+        gamma,
+        w_qkv,
+    )
+    self.assertIn("_bm8_bn768_gn768_bk256x4", name)
+    self.assertEqual(grid, (1, 2, 4))
+    self.assertIsNone(vmem)
+
+    # fused_gate_up_swiglu primal (emit=False, with norm): GN=3072 fits VMEM.
+    x_train = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
+    w_mlp = jax.ShapeDtypeStruct((4096, 3072), jnp.bfloat16)
+    name, grid, vmem = _trace(
+        lambda a, g, wg, wu: canonical_vjp.fused_gate_up_swiglu(
+            a, wg, wu, gamma=g, norm_eps=_EPS, contract=qwen8b, interpret=True
+        ),
+        x_train,
+        gamma,
+        w_mlp,
+        w_mlp,
+    )
+    self.assertIn("_norm_bm512_bn1024_gn3072_bk256x2", name)
+    self.assertEqual(grid, (8, 1, 8))
+    self.assertEqual(vmem, v5p_vmem_limit)
+
+    # fused_gate_up_swiglu grad forward (emit=True, with norm): 3 outputs step
+    # down to GN=1536 (BN=512, 2 column groups) so it stays within v5p VMEM.
+    name, grid, vmem = _trace(
+        jax.grad(
+            lambda a, g, wg, wu: jnp.sum(
+                canonical_vjp.fused_gate_up_swiglu(
+                    a,
+                    wg,
+                    wu,
+                    gamma=g,
+                    norm_eps=_EPS,
+                    contract=qwen8b,
+                    interpret=True,
+                ).astype(jnp.float32)
+            ),
+            argnums=(0, 1, 2, 3),
+        ),
+        x_train,
+        gamma,
+        w_mlp,
+        w_mlp,
+    )
+    self.assertIn("_norm_bm512_bn512_gn1536_bk256x2", name)
+    self.assertEqual(grid, (8, 2, 8))
+    self.assertEqual(vmem, v5p_vmem_limit)
+
+    # fused_gate_up_swiglu grad forward without norm: 3 outputs fit GN=3072.
+    name, grid, vmem = _trace(
+        jax.grad(
+            lambda a, wg, wu: jnp.sum(
+                canonical_vjp.fused_gate_up_swiglu(
+                    a,
+                    wg,
+                    wu,
+                    gamma=None,
+                    norm_eps=_EPS,
+                    contract=qwen8b,
+                    interpret=True,
+                ).astype(jnp.float32)
+            ),
+            argnums=(0, 1, 2),
+        ),
+        x_train,
+        w_mlp,
+        w_mlp,
+    )
+    self.assertIn("swiglu_bm512_bn1024_gn3072_bk256x2", name)
+    self.assertEqual(grid, (8, 1, 8))
+    self.assertEqual(vmem, v5p_vmem_limit)
+
+    # Unvalidated TPU (`interpret=False` on TPU v4): `fused_tiles.plan` returns
+    # `None`, so both fused ops keep contract tiles and `vmem_limit_bytes=None`.
+    with mock.patch.object(
+        jax, "devices", return_value=[mock.Mock(device_kind="TPU v4")]
+    ):
+      name, grid, vmem = _trace(
+          lambda a, g, w: canonical_vjp.fused_norm_matmul(
+              a, g, (w,), norm_eps=_EPS, contract=qwen8b, interpret=False
+          ),
+          x_train,
+          gamma,
+          w_qkv,
+      )
+      self.assertIn("_bm128_bn512_gn1536_bk256_f4096", name)
+      self.assertEqual(grid, (32, 1, 16))
+      self.assertIsNone(vmem)
+
+      name, grid, vmem = _trace(
+          lambda a, g, wg, wu: canonical_vjp.fused_gate_up_swiglu(
+              a,
+              wg,
+              wu,
+              gamma=g,
+              norm_eps=_EPS,
+              contract=qwen8b,
+              interpret=False,
+          ),
+          x_train,
+          gamma,
+          w_mlp,
+          w_mlp,
+      )
+      self.assertIn("_norm_bm128_bn1024_gn1024_bk256_k4096", name)
+      self.assertEqual(grid, (32, 3, 16))
+      self.assertIsNone(vmem)
 
 
 if __name__ == "__main__":
