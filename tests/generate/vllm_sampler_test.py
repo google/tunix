@@ -1432,6 +1432,26 @@ class VllmSamplerTokenInputTest(absltest.TestCase):
     )
     self.assertEqual(obj.routed_experts_shape(), (40, 6))
 
+  def test_collective_rpc_llm_driver_and_uninitialized_paths(self):
+    obj = self._sampler()
+    obj.llm = None
+    obj._driver = None
+    with self.assertRaisesRegex(RuntimeError, "not initialized"):
+      obj.collective_rpc("ping")
+
+    llm_rpc = mock.Mock(return_value=["from_llm"])
+    obj.llm = types.SimpleNamespace(collective_rpc=llm_rpc)
+    self.assertEqual(obj.collective_rpc("ping", 1, flag=True), ["from_llm"])
+    llm_rpc.assert_called_once_with("ping", args=(1,), kwargs={"flag": True})
+
+    driver_rpc = mock.Mock(return_value=["from_driver"])
+    obj.llm = None
+    obj._driver = types.SimpleNamespace(
+        llm_engine=types.SimpleNamespace(collective_rpc=driver_rpc)
+    )
+    self.assertEqual(obj.collective_rpc("ping", 2, mode="a"), ["from_driver"])
+    driver_rpc.assert_called_once_with("ping", args=(2,), kwargs={"mode": "a"})
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -26,6 +26,7 @@ from etils import epath
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import orchestrator
+from tunix.dist_rl.orchestrator import otel_metrics
 from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
@@ -1230,7 +1231,12 @@ def _mock_cluster() -> mock.MagicMock:
   # Instance attributes are not part of the class spec, so set them explicitly.
   cluster.monitor = mock.MagicMock()
   cluster.trajectory_store = mock.MagicMock()
-  cluster._ft_otel_metrics = mock.MagicMock()  # pylint: disable=protected-access
+  cluster._ft_otel_metrics = mock.create_autospec(  # pylint: disable=protected-access
+      otel_metrics.FaultToleranceOtelMetrics, instance=True
+  )
+  cluster._cluster_otel_metrics = mock.create_autospec(  # pylint: disable=protected-access
+      otel_metrics.ClusterOtelMetrics, instance=True
+  )
   return cluster
 
 
@@ -1266,6 +1272,7 @@ class ManagedClusterTeardownTest(absltest.TestCase):
     cluster.monitor.close.assert_called_once_with()
     cluster.trajectory_store.close.assert_called_once_with()
     cluster._ft_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
+    cluster._cluster_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
 
   def test_keep_workers_error_closes_local_resources_and_keeps_error(self):
     cluster = _mock_cluster()
@@ -1281,6 +1288,7 @@ class ManagedClusterTeardownTest(absltest.TestCase):
     cluster.monitor.close.assert_called_once_with()
     cluster.trajectory_store.close.assert_called_once_with()
     cluster._ft_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
+    cluster._cluster_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
 
   def test_keep_workers_without_trajectory_store_only_closes_monitor(self):
     cluster = _mock_cluster()
@@ -1294,6 +1302,7 @@ class ManagedClusterTeardownTest(absltest.TestCase):
     cluster.shutdown.assert_not_called()
     cluster.monitor.close.assert_called_once_with()
     cluster._ft_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
+    cluster._cluster_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
 
   def test_sigterm_raises_system_exit_aborts_and_restores_handler(self):
     cluster = _mock_cluster()

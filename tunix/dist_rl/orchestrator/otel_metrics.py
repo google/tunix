@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 import functools
 import threading
-from typing import TYPE_CHECKING
+from typing import Generic, TYPE_CHECKING, TypeVar
 import weakref
 
 from tunix.dist_rl.common import otel_registry
@@ -36,6 +36,43 @@ except ImportError:
   otel_api = None
 
 _METER_NAME = "tunix.fault_tolerance"
+_CLUSTER_METER_NAME = "tunix.cluster"
+_T = TypeVar("_T")
+
+
+class _ProviderRegistry(Generic[_T]):
+  """Per-`MeterProvider` weak emitter registry for OTel observable callbacks."""
+
+  def __init__(self) -> None:
+    self._lock = threading.Lock()
+    self._by_provider: weakref.WeakKeyDictionary[
+        otel_api_types.MeterProvider, weakref.WeakSet[_T]
+    ] = weakref.WeakKeyDictionary()
+
+  def register(
+      self, provider: otel_api_types.MeterProvider, instance: _T
+  ) -> tuple[bool, weakref.WeakSet[_T]]:
+    """Registers `instance` and returns `(is_first_for_provider, live_set)`."""
+    with self._lock:
+      existing = self._by_provider.get(provider)
+      if existing is not None:
+        existing.add(instance)
+        return False, existing
+      live: weakref.WeakSet[_T] = weakref.WeakSet([instance])
+      self._by_provider[provider] = live
+      return True, live
+
+  def discard(
+      self, provider: otel_api_types.MeterProvider, instance: _T
+  ) -> None:
+    with self._lock:
+      instances = self._by_provider.get(provider)
+      if instances is not None:
+        instances.discard(instance)
+
+  def snapshot(self, live: weakref.WeakSet[_T]) -> list[_T]:
+    with self._lock:
+      return list(live)
 
 FT_FLEET_KEYS: tuple[tuple[str, str], ...] = (
     ("registered", "ft/fleet/rollout_registered"),
@@ -115,10 +152,7 @@ class FaultToleranceOtelMetrics:
   immediately during `ClusterOrchestrator.shutdown()`.
   """
 
-  _registry_lock = threading.Lock()
-  _instances_by_provider: weakref.WeakKeyDictionary[
-      otel_api_types.MeterProvider, weakref.WeakSet[FaultToleranceOtelMetrics]
-  ] = weakref.WeakKeyDictionary()
+  _registry: _ProviderRegistry[FaultToleranceOtelMetrics] = _ProviderRegistry()
 
   def __init__(
       self,
@@ -143,9 +177,9 @@ class FaultToleranceOtelMetrics:
   def _live_snapshots(
       cls, live_instances: weakref.WeakSet[FaultToleranceOtelMetrics]
   ) -> list[Mapping[str, float]]:
-    with cls._registry_lock:
-      live = list(live_instances)
-    return [inst._metrics_fn() for inst in live]  # pylint: disable=protected-access
+    return [
+        inst._metrics_fn() for inst in cls._registry.snapshot(live_instances)  # pylint: disable=protected-access
+    ]
 
   @classmethod
   def _register_instruments(
@@ -156,15 +190,9 @@ class FaultToleranceOtelMetrics:
       observation_cls: type[otel_api_types.Observation],
   ) -> None:
     """Registers `instance` for all fault-tolerance observables on `provider`."""
-    with cls._registry_lock:
-      existing = cls._instances_by_provider.get(provider)
-      if existing is not None:
-        existing.add(instance)
-        return
-      live_instances: weakref.WeakSet[FaultToleranceOtelMetrics] = (
-          weakref.WeakSet([instance])
-      )
-      cls._instances_by_provider[provider] = live_instances
+    is_first, live_instances = cls._registry.register(provider, instance)
+    if not is_first:
+      return
 
     for spec, entries in _INSTRUMENT_BINDINGS:
       callback = functools.partial(
@@ -184,9 +212,92 @@ class FaultToleranceOtelMetrics:
 
   def close(self) -> None:
     """Detaches this emitter from future OpenTelemetry scrapes."""
-    if self._provider is None:
+    provider = self._provider
+    self._provider = None
+    if provider is not None:
+      self._registry.discard(provider, self)
+
+
+def _observe_cluster_chips(
+    live_instances: weakref.WeakSet[ClusterOtelMetrics],
+    observation_cls: type[otel_api_types.Observation],
+    options: otel_api_types.CallbackOptions,
+) -> Iterable[otel_api_types.Observation]:
+  """Emits `tunix.cluster.allocated_chips` observations for live clusters."""
+  del options
+  for counts in ClusterOtelMetrics._live_chip_counts(live_instances):  # pylint: disable=protected-access
+    for (role, status), chips in counts.items():
+      yield observation_cls(chips, attributes={"role": role, "status": status})
+
+
+class ClusterOtelMetrics:
+  """Exports live `tunix.cluster.allocated_chips` readings via OpenTelemetry.
+
+  Uses the same per-`MeterProvider` weak registry as
+  `FaultToleranceOtelMetrics` because OpenTelemetry's SDK deduplicates
+  observable instruments by name per provider and ignores later callback
+  registrations. Construct after `otel_setup.setup_metrics()` so the registry
+  keys on the SDK `MeterProvider` rather than the pre-setup proxy. Assumes at
+  most one live `ClusterOrchestrator` per `MeterProvider`; calling `close()`
+  detaches this instance immediately during `ClusterOrchestrator.shutdown()`.
+  """
+
+  _registry: _ProviderRegistry[ClusterOtelMetrics] = _ProviderRegistry()
+
+  def __init__(
+      self,
+      chip_counts_fn: Callable[[], Mapping[tuple[str, str], int]],
+      *,
+      meter_provider: otel_api_types.MeterProvider | None = None,
+  ) -> None:
+    self._chip_counts_fn = chip_counts_fn
+    self._provider: otel_api_types.MeterProvider | None = None
+    if otel_api is None:
       return
-    with self._registry_lock:
-      instances = self._instances_by_provider.get(self._provider)
-      if instances is not None:
-        instances.discard(self)
+    provider = (
+        meter_provider
+        if meter_provider is not None
+        else otel_api.get_meter_provider()
+    )
+    self._provider = provider
+    meter = provider.get_meter(_CLUSTER_METER_NAME)
+    self._register_instruments(provider, meter, self, otel_api.Observation)
+
+  @classmethod
+  def _live_chip_counts(
+      cls, live_instances: weakref.WeakSet[ClusterOtelMetrics]
+  ) -> list[Mapping[tuple[str, str], int]]:
+    return [
+        inst._chip_counts_fn()  # pylint: disable=protected-access
+        for inst in cls._registry.snapshot(live_instances)
+    ]
+
+  @classmethod
+  def _register_instruments(
+      cls,
+      provider: otel_api_types.MeterProvider,
+      meter: otel_api_types.Meter,
+      instance: ClusterOtelMetrics,
+      observation_cls: type[otel_api_types.Observation],
+  ) -> None:
+    """Registers `instance` for `tunix.cluster.allocated_chips` on `provider`."""
+    is_first, live_instances = cls._registry.register(provider, instance)
+    if not is_first:
+      return
+    spec = otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC
+    callback = functools.partial(
+        _observe_cluster_chips, live_instances, observation_cls
+    )
+    meter.create_observable_gauge(
+        spec.name,
+        callbacks=[callback],
+        unit=spec.unit,
+        description=spec.description,
+    )
+
+  def close(self) -> None:
+    """Detaches this emitter from future `tunix.cluster.allocated_chips` polls."""
+    provider = self._provider
+    self._provider = None
+    if provider is not None:
+      self._registry.discard(provider, self)

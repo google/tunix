@@ -30,6 +30,8 @@ import subprocess
 import sys
 import threading
 
+from tunix.common import accelerator_specs
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_LOCAL_CACHE_DIR = pathlib.Path("/tmp/jax_cache")
@@ -63,16 +65,9 @@ def is_jax_cache_disabled(env: Mapping[str, str] | None = None) -> bool:
 def classify_tpu_hardware(tpu_slice: str) -> str:
   """Maps a TPU slice or accelerator identifier to its canonical hardware family."""
   raw_hw = tpu_slice.split(":", 1)[0].strip().lower()
-  # Check v5e / v5litepod before generic tpuv5 so tpuv5e does not get
-  # misclassified as v5p.
-  if raw_hw.startswith(("tpuv5e", "tpu-v5-lite", "v5litepod", "v5e")):
-    return "v5e"
-  if raw_hw.startswith(("tpuv5p", "tpuv5", "tpu-v5p", "v5p")):
-    return "v5p"
-  if raw_hw.startswith(("tpuv6e", "tpu-v6e", "v6e")):
-    return "v6e"
-  if raw_hw.startswith(("tpu7x", "tpu-v7x", "v7x")):
-    return "v7x"
+  spec = accelerator_specs.find_spec_from_device_kind(raw_hw)
+  if spec is not None and spec.accelerator_kind == "tpu":
+    return spec.family
   sanitized = re.sub(r"[^a-z0-9._-]+", "-", raw_hw).strip("-")
   return sanitized or "tpu"
 

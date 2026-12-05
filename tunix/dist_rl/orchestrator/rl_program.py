@@ -1418,6 +1418,7 @@ class StandardRLProgram(RLProgram):
       reward_log_metrics: Sequence[RewardLogMetrics] = (),
       trainer_data_waits: Sequence[tuple[float, float | None]] = (),
       scalar_sink: dict[str, float] | None = None,
+      cluster_chip_metrics: Mapping[str, float] | None = None,
   ) -> dict[str, Any]:
     """Logs rollout, reward, trainer, and orchestrator metrics.
 
@@ -1631,6 +1632,9 @@ class StandardRLProgram(RLProgram):
         trainer_data_waits
     ).items():
       log_metric(tag, val, log_step)
+    if cluster_chip_metrics:
+      for tag, val in cluster_chip_metrics.items():
+        log_metric(tag, val, log_step)
     if padding_stats:
       for tag, val in batch_assembly.summarize_padding_stats(
           padding_stats
@@ -2079,6 +2083,7 @@ class StandardRLProgram(RLProgram):
         current_step = self._step
         step_start_time = time.monotonic()
         step_start_unix_s = time.time()
+        step_chip_start = self.engine.chip_telemetry_snapshot()
         step_times = step_telemetry.StepTimes()
         last_train_end_mono = 0.0
         # Latest rollout-ready monotonic time among the groups consumed so far:
@@ -2373,6 +2378,9 @@ class StandardRLProgram(RLProgram):
 
         step_time_sec = time.monotonic() - step_start_time
         step_end_unix_s = time.time()
+        cluster_chip_metrics = self.engine.cluster_chip_metrics(
+            start_snapshot=step_chip_start
+        )
 
         tied_dropped_groups_count = self._tied_dropped_groups_count
         tied_dropped_trajectories_count = self._tied_dropped_trajectories_count
@@ -2422,6 +2430,7 @@ class StandardRLProgram(RLProgram):
             reward_log_metrics=step_reward_log_metrics,
             trainer_data_waits=trainer_data_waits,
             scalar_sink=step_scalars,
+            cluster_chip_metrics=cluster_chip_metrics,
         )
         if step_scalars is not None:
           filtered_trajectory_ids = [

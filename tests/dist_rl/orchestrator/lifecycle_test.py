@@ -894,6 +894,132 @@ class LifecycleDriverTest(absltest.TestCase):
         ["initialize"],
     )
 
+  def test_bring_up_captures_start_override_without_duplicating_into_resources(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    init_acc = datatypes.AcceleratorInfo.cpu("worker:r-vllm")
+    start_acc = datatypes.AcceleratorInfo(
+        accelerator_kind="tpu",
+        family="v7x",
+        num_chips=4,
+        num_devices=8,
+        devices_per_chip=2,
+        pool_id="worker:r-vllm",
+    )
+    handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    handle.submit.side_effect = [
+        datatypes.Response(
+            metadata={datatypes.ACCELERATOR_INFO_METADATA_KEY: init_acc}
+        ),
+        datatypes.Response(),
+        datatypes.Response(
+            metadata={datatypes.ACCELERATOR_INFO_METADATA_KEY: start_acc}
+        ),
+    ]
+    registry.register_handle("r-vllm", [datatypes.Role.ROLLOUT], handle)
+
+    seen_in_verify: list[datatypes.AcceleratorInfo | None] = []
+    seen_in_pre_compile: list[datatypes.AcceleratorInfo | None] = []
+    lifecycle.LifecycleDriver(
+        registry,
+        verify_fn=lambda infos: seen_in_verify.append(
+            infos[0].accelerator_info
+        ),
+    ).bring_up(
+        _DUMMY_DATA,
+        pre_compile_fn=lambda targets: (
+            seen_in_pre_compile.append(targets[0][0].accelerator_info) or None
+        ),
+    )
+
+    self.assertEqual(seen_in_verify, [init_acc])
+    self.assertEqual(seen_in_pre_compile, [init_acc])
+    info = registry.info("r-vllm")
+    self.assertEqual(info.accelerator_info, start_acc)
+    self.assertNotIn(datatypes.ACCELERATOR_INFO_METADATA_KEY, info.resources)
+
+  def test_bring_up_start_only_accelerator_info_does_not_warn(self):
+    registry = worker_registry.WorkerRegistry()
+    start_acc = datatypes.AcceleratorInfo(
+        accelerator_kind="tpu",
+        family="v5e",
+        num_chips=4,
+        num_devices=4,
+        devices_per_chip=1,
+        pool_id="worker:r-start-only",
+    )
+    handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    handle.submit.side_effect = [
+        datatypes.Response(),
+        datatypes.Response(),
+        datatypes.Response(
+            metadata={datatypes.ACCELERATOR_INFO_METADATA_KEY: start_acc}
+        ),
+    ]
+    registry.register_handle("r-start-only", [datatypes.Role.ROLLOUT], handle)
+
+    with self.assertNoLogs(level="WARNING"):
+      lifecycle.LifecycleDriver(registry).bring_up(_DUMMY_DATA)
+
+    self.assertEqual(registry.info("r-start-only").accelerator_info, start_acc)
+
+  def test_bring_up_warns_without_blocking_when_worker_omits_accelerator_info(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    unlisted_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    unlisted_handle.submit.return_value = datatypes.Response()
+    registry.register_handle(
+        "r-unlisted", [datatypes.Role.ROLLOUT], unlisted_handle
+    )
+
+    with self.assertLogs(level="WARNING") as logs:
+      lifecycle.LifecycleDriver(registry).bring_up(_DUMMY_DATA)
+
+    self.assertTrue(
+        any("without reporting" in line for line in logs.output),
+        logs.output,
+    )
+    self.assertEqual(
+        registry.status("r-unlisted"), worker_registry.AdmissionStatus.ACTIVE
+    )
+    self.assertIsNone(registry.info("r-unlisted").accelerator_info)
+
+  def test_bring_up_fails_fast_on_malformed_accelerator_info(self):
+    registry = worker_registry.WorkerRegistry()
+    bad_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    bad_handle.submit.return_value = datatypes.Response(
+        metadata={datatypes.ACCELERATOR_INFO_METADATA_KEY: "not-an-info"}
+    )
+    registry.register_handle("r-bad", [datatypes.Role.ROLLOUT], bad_handle)
+
+    with self.assertRaisesRegex(TypeError, "expects datatypes.AcceleratorInfo"):
+      lifecycle.LifecycleDriver(registry).bring_up(_DUMMY_DATA)
+    self.assertEqual(
+        registry.status("r-bad"), worker_registry.AdmissionStatus.REGISTERED
+    )
+
+  def test_late_bring_up_unregisters_worker_on_malformed_accelerator_info(self):
+    late_registry = worker_registry.WorkerRegistry()
+    self.addCleanup(late_registry.close)
+    driver = lifecycle.LifecycleDriver(late_registry)
+    self.addCleanup(driver.shutdown)
+    driver.enable_late_registration()
+    late_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    late_handle.submit.return_value = datatypes.Response(
+        metadata={datatypes.ACCELERATOR_INFO_METADATA_KEY: 42}
+    )
+    late_registry.register_handle(
+        "r-late-bad", [datatypes.Role.ROLLOUT], late_handle
+    )
+    self.assertTrue(
+        _wait_until(
+            lambda: driver.bring_up_failures_total == 1
+            and "r-late-bad" not in late_registry
+        )
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

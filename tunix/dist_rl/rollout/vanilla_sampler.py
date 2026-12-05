@@ -36,11 +36,14 @@ import jaxtyping
 import numpy as np
 import transformers
 from tunix.common import configs
+from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.rollout.raiden_weight_sync_mixin import (
     RaidenDestinationWeightSyncMixin,
 )
 from tunix.dist_rl.weight_sync import weight_sync
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 from tunix.generate import utils
 import tunix.generate.beam_search as beam_search_lib
 import tunix.generate.tokenizer_adapter as tok_adapter
@@ -222,6 +225,9 @@ class VanillaSampler(
       ),
       image_processor: image_processor.ImageProcessor | None = None,
       raiden_sync_delegate: Any = None,
+      *,
+      pool_id: str | None = None,
+      expected_accelerator: execution_target.Accelerator | None = None,
   ):
     """Initializes the sampler.
 
@@ -232,6 +238,10 @@ class VanillaSampler(
       tokenizer: HuggingFace or SentencePiece tokenizer for the given model.
       image_processor: The image processor.
       raiden_sync_delegate: Optional Raiden weight sync delegate.
+      pool_id: Optional deterministic physical chip-pool identifier for
+        colocated deduplication; defaults to `"worker:<server_id>"`.
+      expected_accelerator: Optional expected accelerator kind checked against
+        runtime devices.
     """
     if config.kv_cache_size <= 0:
       raise ValueError(
@@ -244,6 +254,13 @@ class VanillaSampler(
     self.image_processor = image_processor
     self.cache_size: int = self.config.kv_cache_size
     self.raiden_sync_delegate = raiden_sync_delegate
+    self._accelerator_info_resolver = (
+        accelerator_info_lib.AcceleratorInfoResolver(
+            server_id,
+            pool_id=pool_id,
+            expected_accelerator=expected_accelerator,
+        )
+    )
     self.weight_sync_mode = self.config.weight_sync_mode
     self.enable_raiden = (
         self.weight_sync_mode == weight_sync.WeightSyncMode.RAIDEN
@@ -501,6 +518,10 @@ class VanillaSampler(
     """Returns the underlying device mesh topology."""
     del kwargs
     return None
+
+  def accelerator_info(self) -> datatypes.AcceleratorInfo | None:
+    """Returns physical accelerator inventory held by this JAX worker."""
+    return self._accelerator_info_resolver.resolve_from_jax(jax.devices())
 
   # --- Internal JAX Sampling Primitives ---
   def init_sample_state(

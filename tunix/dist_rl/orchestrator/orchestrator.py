@@ -151,9 +151,19 @@ class ClusterOrchestrator:
           "ft/rollout/evicted_release_skips_total": 0.0,
       }
 
+    # Register OTel observable gauges last so an earlier __init__ failure
+    # (for example, invalid trajectory_store_config) never leaks a callback
+    # onto the global MeterProvider.
     self._ft_otel_metrics = otel_metrics.FaultToleranceOtelMetrics(
         _live_ft_metrics
     )
+    try:
+      self._cluster_otel_metrics = otel_metrics.ClusterOtelMetrics(
+          self.registry.chip_counts
+      )
+    except Exception:
+      self._ft_otel_metrics.close()
+      raise
 
   @property
   def _weight_sync_enabled(self) -> bool:
@@ -320,6 +330,7 @@ class ClusterOrchestrator:
       stack.callback(self._precompiled_trainers.clear)
       if self.trajectory_store is not None:
         stack.callback(self.trajectory_store.close)
+      stack.callback(self._cluster_otel_metrics.close)
       stack.callback(self.registry.close)
       if abort:
         stack.callback(self.lifecycle_driver.shutdown, abort=True)
@@ -463,6 +474,7 @@ def _teardown_cluster(
     cluster.shutdown()
   else:
     with contextlib.ExitStack() as stack:
+      stack.callback(cluster._cluster_otel_metrics.close)  # pylint: disable=protected-access
       if cluster.trajectory_store is not None:
         stack.callback(cluster.trajectory_store.close)
       stack.callback(cluster.monitor.close)

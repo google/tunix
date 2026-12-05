@@ -36,11 +36,90 @@ import torch.distributed as dist
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.weight_sync import basic_handler
 from tunix.dist_rl.worker import abstract_worker
+from tunix.dist_rl.worker import accelerator_info as accelerator_info_lib
 from tunix.experimental.torchtitan.engine import reject_unsupported_payload
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
 from tunix.rl import algorithm_config
 
 WorkerState = datatypes.WorkerState
+
+
+def _global_world_size() -> int:
+  """Returns global process-group world size (total ranks, not DP-only)."""
+  return int(dist.get_world_size()) if dist.is_initialized() else 1
+
+
+def _resolve_torchtitan_accelerator_info(
+    *,
+    pool_id: str,
+    device_type: str,
+    world_size: int,
+) -> datatypes.AcceleratorInfo:
+  """Derives `AcceleratorInfo` for a TorchTitan worker from runtime device APIs."""
+  if device_type == "cpu":
+    return datatypes.AcceleratorInfo.cpu(pool_id, num_devices=world_size)
+  if device_type == "cuda":
+    if not torch.cuda.is_available():
+      raise ValueError(
+          "TorchTitan CUDA worker requires torch.cuda.is_available()."
+      )
+    device_kind = str(torch.cuda.get_device_name(0)).strip()
+    records = [
+        accelerator_info_lib.DeviceRecord(
+            platform="gpu",
+            device_kind=device_kind,
+            device_id=rank,
+        )
+        for rank in range(world_size)
+    ]
+  elif device_type == "tpu":
+    # `torch.tpu` is dynamically registered by `torch_tpu` at runtime.
+    tpu_mod = getattr(torch, "tpu", None)
+    if tpu_mod is None:
+      raise ValueError(
+          "TorchTitan TPU worker requires torch.tpu (torch_tpu runtime)."
+      )
+    props = tpu_mod.get_device_properties()
+    device_kind = str(props.name).strip()
+    devices_per_chip = int(props.devices_per_chip)
+    if devices_per_chip < 1:
+      raise ValueError(
+          "torch.tpu.get_device_properties().devices_per_chip must be >= 1,"
+          f" got {devices_per_chip}."
+      )
+    # Each torchrun rank drives one PyTorch device (`world_size` = total
+    # devices). Check divisibility before synthesizing per-chip coordinates so
+    # an odd rank count reports a clear divisibility error rather than the
+    # shared helper's generic non-uniform-devices message.
+    if world_size % devices_per_chip != 0:
+      raise ValueError(
+          f"TorchTitan TPU world_size ({world_size}) is not divisible by"
+          f" devices_per_chip ({devices_per_chip}) for {device_kind!r}."
+      )
+    # Synthetic records let the shared helper resolve canonical family/spec and
+    # validate `AcceleratorInfo` invariants; physical topology validation does
+    # not apply here because divisibility is enforced above.
+    records = [
+        accelerator_info_lib.DeviceRecord(
+            platform="tpu",
+            device_kind=device_kind,
+            coords=(rank // devices_per_chip, 0, 0),
+            core_on_chip=rank % devices_per_chip,
+            device_id=rank,
+        )
+        for rank in range(world_size)
+    ]
+  else:
+    raise ValueError(f"Unsupported TorchTitan device type {device_type!r}.")
+  info = accelerator_info_lib.accelerator_info_from_device_records(
+      records, pool_id=pool_id
+  )
+  if info is None:
+    raise RuntimeError(
+        "Failed to derive AcceleratorInfo for TorchTitan"
+        f" {device_type!r} worker {pool_id!r}."
+    )
+  return info
 
 
 def slice_payload_for_rank(
@@ -227,6 +306,8 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
     self._control_pg = control_pg
     self._dp_pg = dp_pg
     self._worker_id = worker_id
+    self._pool_id = accelerator_info_lib.worker_pool_id(worker_id)
+    self._accelerator_info: datatypes.AcceleratorInfo | None = None
     self._state = WorkerState.PENDING
     self._step_lock = threading.Lock()
     self._spmd_broken = False
@@ -291,15 +372,36 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
         policy_version=self._policy_version(),
     )
 
+  def _accelerator_metadata(self) -> dict[str, Any]:
+    if self._accelerator_info is None:
+      self._accelerator_info = _resolve_torchtitan_accelerator_info(
+          pool_id=self._pool_id,
+          device_type=self._engine.device.type,
+          world_size=_global_world_size(),
+      )
+    return {datatypes.ACCELERATOR_INFO_METADATA_KEY: self._accelerator_info}
+
   @abstract_worker.offload_to_thread
   def start(self) -> datatypes.Response:
-    self._state = WorkerState.READY
-    return self._response(started=True)
+    try:
+      metadata: dict[str, Any] = {"started": True}
+      metadata.update(self._accelerator_metadata())
+      self._state = WorkerState.READY
+      return self._response(**metadata)
+    except Exception:
+      self._state = WorkerState.ERROR
+      raise
 
   @abstract_worker.offload_to_thread
   def initialize(self) -> datatypes.Response:
-    self._state = WorkerState.READY
-    return self._response(initialized=True, ready=True)
+    try:
+      metadata: dict[str, Any] = {"initialized": True, "ready": True}
+      metadata.update(self._accelerator_metadata())
+      self._state = WorkerState.READY
+      return self._response(**metadata)
+    except Exception:
+      self._state = WorkerState.ERROR
+      raise
 
   @abstract_worker.offload_to_thread
   def set_target_state(self, target_state: Any) -> datatypes.Response:

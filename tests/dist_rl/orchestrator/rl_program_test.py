@@ -6065,6 +6065,97 @@ class RLProgramTest(absltest.TestCase):
         )
     )
 
+  def test_collect_and_log_step_metrics_logs_cluster_chip_metrics(self):
+    program = self._create_program()
+    self.addCleanup(program.close)
+
+    program._collect_and_log_step_metrics(
+        all_step_items=[],
+        num_rollouts=0,
+        num_microbatches=0,
+        padding_stats=[],
+        packing_time_sec=0.0,
+        step_time_sec=1.0,
+        consumed_policy_version=0,
+        log_step=0,
+        cluster_chip_metrics={
+            "cluster/chips/active_total": 16.0,
+            "cluster/chips/step_avg_total": 12.5,
+            "cluster/chips/active/rollout": 8.0,
+            "cluster/chips/step_avg/rollout": 4.5,
+            "cluster/chips/pending_weight_sync/rollout": 4.0,
+        },
+    )
+
+    logger = program.metrics_logger
+    self.assertEqual(
+        logger.get_metric("cluster", "chips/active_total", "train"), 16.0
+    )
+    self.assertEqual(
+        logger.get_metric("cluster", "chips/step_avg_total", "train"), 12.5
+    )
+    self.assertEqual(
+        logger.get_metric("cluster", "chips/active/rollout", "train"), 8.0
+    )
+    self.assertEqual(
+        logger.get_metric("cluster", "chips/step_avg/rollout", "train"), 4.5
+    )
+    self.assertEqual(
+        logger.get_metric(
+            "cluster", "chips/pending_weight_sync/rollout", "train"
+        ),
+        4.0,
+    )
+
+  def test_train_stage_captures_cluster_chip_metrics_before_post_step_drain(
+      self,
+  ):
+    async def _run():
+      program = self._create_program(
+          dataset=["prompt_0", "prompt_1"],
+          batch_size=2,
+          sync_weights=False,
+      )
+      self.addCleanup(program.close)
+      program.engine = self.mock_engine
+      start_snap = datatypes.ChipTelemetrySnapshot(
+          counts={}, chip_seconds={"all": 0.0}, timestamp_s=10.0
+      )
+      events: list[str] = []
+      self.mock_engine.chip_telemetry_snapshot.return_value = start_snap
+
+      def _capture_chip_metrics(*, start_snapshot):
+        self.assertIs(start_snapshot, start_snap)
+        events.append("cluster_chip_metrics")
+        return {"cluster/chips/step_avg_total": 12.0}
+
+      self.mock_engine.cluster_chip_metrics.side_effect = _capture_chip_metrics
+
+      orig_drain = program._drain_filtered_groups
+
+      async def _recording_drain():
+        events.append("drain_filtered_groups")
+        return await orig_drain()
+
+      program._drain_filtered_groups = _recording_drain
+      for group_idx in (0, 1):
+        await program.scored_q.put(self._scored_item(group_idx))
+      await program.scored_q.close()
+
+      await program.train_stage()
+
+      self.assertEqual(
+          events, ["cluster_chip_metrics", "drain_filtered_groups"]
+      )
+      self.assertEqual(
+          program.metrics_logger.get_metric(
+              "cluster", "chips/step_avg_total", "train"
+          ),
+          12.0,
+      )
+
+    asyncio.run(_run())
+
   def test_run_logs_rollout_health_and_slowest_rollouts(self):
     async def _run():
       conversation = [
