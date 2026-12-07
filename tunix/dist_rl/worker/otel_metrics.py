@@ -29,12 +29,12 @@ import contextlib
 import math
 import threading
 import time
-from typing import Any, Generic, Literal, TYPE_CHECKING, TypeVar
-import weakref
+from typing import Any, Literal, TYPE_CHECKING, TypeVar
 
 import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import lineage
+from tunix.dist_rl.common import otel_metrics as common_otel_metrics
 from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.worker import device_idle_tracker
 from tunix.rl.agentic.agents import agent_types
@@ -61,109 +61,6 @@ perf_counter_s: Callable[[], float] = time.perf_counter
 
 def _noop_set_wait(_: Callable[[], object]) -> None:
   """No-op readiness setter for RPCs that leave device idle state untouched."""
-
-
-_T = TypeVar("_T")
-
-
-class _ProviderInstanceRegistry(Generic[_T]):
-  """Weak per-MeterProvider instance set for SDK-deduplicated observables.
-
-  OpenTelemetry's Python SDK deduplicates observable instruments per
-  `MeterProvider` by returning the first instrument and silently dropping
-  callbacks registered by subsequent instances. Keeping a weak per-provider
-  instance set lets one callback observe all live workers in multi-worker CPU
-  harnesses without pinning providers or stopped workers in memory.
-  """
-
-  def __init__(self) -> None:
-    self._lock = threading.Lock()
-    self._by_provider: weakref.WeakKeyDictionary[Any, weakref.WeakSet[_T]] = (
-        weakref.WeakKeyDictionary()
-    )
-
-  def _register(
-      self, provider: otel_api_types.MeterProvider, instance: _T
-  ) -> weakref.WeakSet[_T] | None:
-    """Adds `instance`; returns the live WeakSet only on first registration."""
-    with self._lock:
-      instances = self._by_provider.get(provider)
-      if instances is not None:
-        instances.add(instance)
-        return None
-      instances = weakref.WeakSet([instance])
-      self._by_provider[provider] = instances
-      return instances
-
-  def discard(
-      self, provider: otel_api_types.MeterProvider | None, instance: _T
-  ) -> None:
-    """Removes `instance` from `provider`'s live observation set."""
-    if provider is None:
-      return
-    with self._lock:
-      instances = self._by_provider.get(provider)
-      if instances is not None:
-        instances.discard(instance)
-
-  def _make_observer(
-      self,
-      instances: weakref.WeakSet[_T],
-      emit_fn: Callable[
-          [_T, type[otel_api_types.Observation]],
-          Iterable[otel_api_types.Observation],
-      ],
-  ) -> Callable[
-      [otel_api_types.CallbackOptions], Iterable[otel_api_types.Observation]
-  ]:
-    """Builds an OTel callback invoking `emit_fn` on every live instance."""
-
-    def _observe(
-        options: otel_api_types.CallbackOptions,
-    ) -> Iterable[otel_api_types.Observation]:
-      del options
-      api = otel_api
-      if api is None:  # Narrows module-global Optional for Pyrefly.
-        return
-      observation_cls = api.Observation
-      with self._lock:
-        live = list(instances)
-      for inst in live:
-        yield from emit_fn(inst, observation_cls)
-
-    return _observe
-
-  def register_specs(
-      self,
-      worker_meter: WorkerMeter,
-      instance: _T,
-      spec_emitters: Iterable[
-          tuple[
-              otel_registry.InstrumentSpec,
-              Callable[
-                  [_T, type[otel_api_types.Observation]],
-                  Iterable[otel_api_types.Observation],
-              ],
-          ]
-      ],
-  ) -> None:
-    """Registers `instance` and wires observable specs once per provider."""
-    if worker_meter.provider is None or worker_meter.meter is None:
-      return
-    instances = self._register(worker_meter.provider, instance)
-    if instances is None:
-      return
-    creators = {
-        "gauge": worker_meter.meter.create_observable_gauge,
-        "counter": worker_meter.meter.create_observable_counter,
-    }
-    for spec, emit_fn in spec_emitters:
-      creators[spec.kind](
-          spec.name,
-          callbacks=[self._make_observer(instances, emit_fn)],
-          unit=spec.unit,
-          description=spec.description,
-      )
 
 
 class BoundInstrument:
@@ -344,9 +241,9 @@ class TrainerWorkerOtelMetrics:
   `"steady"` thereafter).
   """
 
-  _idle_registry: _ProviderInstanceRegistry[TrainerWorkerOtelMetrics] = (
-      _ProviderInstanceRegistry()
-  )
+  _idle_registry: common_otel_metrics.ProviderObservableRegistry[
+      TrainerWorkerOtelMetrics
+  ] = common_otel_metrics.ProviderObservableRegistry()
 
   def __init__(
       self,
@@ -369,7 +266,8 @@ class TrainerWorkerOtelMetrics:
         otel_registry.TRAINER_WEIGHT_SYNC_DURATION_SPEC
     )
     self._idle_registry.register_specs(
-        self._meter,
+        self._meter.provider,
+        self._meter.meter,
         self,
         (
             (
@@ -700,9 +598,9 @@ class VllmPrometheusStatsReader:
 class RolloutWorkerOtelMetrics:
   """Encapsulates OpenTelemetry instruments and recording for RolloutWorker."""
 
-  _inflight_registry: _ProviderInstanceRegistry[RolloutWorkerOtelMetrics] = (
-      _ProviderInstanceRegistry()
-  )
+  _inflight_registry: common_otel_metrics.ProviderObservableRegistry[
+      RolloutWorkerOtelMetrics
+  ] = common_otel_metrics.ProviderObservableRegistry()
 
   def __init__(
       self,
@@ -769,7 +667,8 @@ class RolloutWorkerOtelMetrics:
         otel_registry.ROLLOUT_WEIGHT_SYNC_SPEC
     )
     self._inflight_registry.register_specs(
-        self._meter,
+        self._meter.provider,
+        self._meter.meter,
         self,
         (
             (
