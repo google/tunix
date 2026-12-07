@@ -22,6 +22,7 @@ import jaxtyping
 from tunix.generate import mappings
 from tunix.generate import vllm_sampler
 from tunix.rl.rollout import base_rollout
+from tunix.utils import mesh as mesh_lib
 
 
 class VllmRollout(base_rollout.BaseRollout):
@@ -35,7 +36,7 @@ class VllmRollout(base_rollout.BaseRollout):
       mesh: jax.sharding.Mesh,
       rollout_config: base_rollout.RolloutConfig,
       *,
-      device_order: str | None = None,
+      device_order: mesh_lib.DeviceOrder | None = None,
       pre_reshard_barrier: bool = True,
       load_initial_weights: bool = True,
   ):
