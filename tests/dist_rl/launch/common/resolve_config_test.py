@@ -346,11 +346,14 @@ weight_sync_config:
     self.assertEqual(
         replicas(*external, "cluster_config.rollout_replicas=16"), 16
     )
-    # `local.sh` starts one rollout.
+    # `local.sh` starts several rollouts only for an evaluation.
     with self.assertRaisesRegex(
         ValueError, "cluster_config.rollout_replicas must be 1, got 2"
     ):
       replicas("cluster_config.rollout_replicas=2")
+    self.assertEqual(
+        replicas("run_mode=eval", "cluster_config.rollout_replicas=2"), 2
+    )
     for value in ("0", "-1", "1.5", "two", "true"):
       with self.subTest(value=value):
         with self.assertRaisesRegex(
@@ -369,6 +372,27 @@ weight_sync_config:
     )
     self.assertIn("export ROLLOUT_REPLICAS=2\n", exports)
     self.assertNotIn("K8S_ROLLOUT_REPLICAS", exports)
+
+  def test_rollout_mesh_sizes_must_be_positive(self):
+    # `local.sh` sizes rollout replicas by the rollout mesh.
+    for shape in ("(0,4)", "(1,-4)"):
+      with self.subTest(shape=shape):
+        with self.assertRaisesRegex(
+            ValueError, "rollout_model_config.mesh axis .* must be an int >= 1"
+        ):
+          resolve_config.initialize([
+              f"rollout_model_config.mesh.shape={shape}",
+              "rollout_model_config.mesh.axis_names=('fsdp','tp')",
+          ])
+    exports = resolve_config.render_bash_exports(
+        resolve_config.initialize([
+            "rollout_model_config.mesh.shape=(1,2)",
+            "rollout_model_config.mesh.axis_names=('fsdp','tp')",
+            "cluster_config.min_rollout_replicas=1",
+        ])
+    )
+    self.assertIn("export ROLLOUT_MESH_DEVICES=2\n", exports)
+    self.assertIn("export MIN_ROLLOUT_REPLICAS=1\n", exports)
 
   def test_min_rollout_replicas(self):
     k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
@@ -451,7 +475,8 @@ weight_sync_config:
         ])
     )
     self.assertIn("export ROLLOUT_REPLICAS=4\n", exports)
-    self.assertNotIn("MIN_ROLLOUT_REPLICAS", exports)
+    # `local.sh` checks an evaluation's auto-detected replica count against it.
+    self.assertIn("export MIN_ROLLOUT_REPLICAS=2\n", exports)
 
   def test_output_dirs_default_under_artifact_root(self):
     def output_dirs(*overrides: str) -> tuple[object, object]:
@@ -3669,6 +3694,18 @@ class EvalRunTest(parameterized.TestCase):
     self.assertFalse(
         evaluation.config["agentic_grpo_config"]["overlong_filter"]
     )
+
+  def test_checkpoint_eval_rejects_an_expert_parallel_rollout_mesh(self):
+    with self.assertRaisesRegex(
+        NotImplementedError, r"2D \('fsdp', 'tp'\) meshes only"
+    ):
+      resolve_config.initialize([
+          *_MAXTEXT_TRAINING_OVERRIDES,
+          "rollout_model_config.mesh.shape=(1,1,4)",
+          "rollout_model_config.mesh.axis_names=('fsdp','tp','expert')",
+          "run_mode=eval",
+          *_CHECKPOINT,
+      ])
 
   @parameterized.named_parameters(
       (

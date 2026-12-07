@@ -1058,8 +1058,9 @@ def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
 
   Raises:
     ValueError: If `rollout_replicas` is not an int >= 1 (or != 1 on
-      `cluster_config.target: local`), or `min_rollout_replicas` is neither
-      null nor an int in `1..rollout_replicas`.
+      `cluster_config.target: local` outside `run_mode: eval`), or
+      `min_rollout_replicas` is neither null nor an int in
+      `1..rollout_replicas`.
   """
   cluster = hp.config_mapping("cluster_config")
   replicas = cluster["rollout_replicas"]
@@ -1072,10 +1073,18 @@ def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
         "cluster_config.rollout_replicas must be an int >= 1, got"
         f" {replicas!r}."
     )
-  if cluster["target"] == "local" and replicas != 1:
+  # TODO(noghabi): Run several local rollout replicas in training too, once
+  # local weight sync is set up for more than one rollout.
+  if (
+      cluster["target"] == "local"
+      and replicas != 1
+      and hp.config["run_mode"] != "eval"
+  ):
     raise ValueError(
-        "cluster_config.target=local runs one rollout (local.sh starts one), so"
-        f" cluster_config.rollout_replicas must be 1, got {replicas}."
+        "cluster_config.target=local runs several rollout replicas only for"
+        " run_mode=eval (training weight sync on one host serves one"
+        f" rollout), so cluster_config.rollout_replicas must be 1, got"
+        f" {replicas}."
     )
   min_replicas = cluster["min_rollout_replicas"]
   if min_replicas is None:
@@ -1772,7 +1781,15 @@ def _validate_dist_invariants(
   actor_cfg = hp.config_mapping("actor_model_config")
   actor_axes = hp.mesh_axes("actor_model_config")
   # Parses the rollout mesh, so a malformed one fails here.
-  hp.mesh_axes("rollout_model_config")
+  rollout_axes = hp.mesh_axes("rollout_model_config")
+  # `parse_mesh_config` accepts any int; the local launcher sizes rollout
+  # replicas by the mesh (`ROLLOUT_MESH_DEVICES`).
+  for axis, size in rollout_axes.items():
+    if isinstance(size, bool) or size < 1:
+      raise ValueError(
+          f"rollout_model_config.mesh axis {axis!r} must be an int >= 1, got"
+          f" {size!r}."
+      )
   if actor_cfg["model_source"] == "maxtext":
     if not actor_cfg["model_path"]:
       raise ValueError(
@@ -2585,6 +2602,15 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
       )
     # Each rollout worker loads the checkpoint into its in-process weights.
     _reject_ray_multihost_rollout(hp, "eval_config.checkpoint_step")
+    rollout_axes = hp.mesh_axes("rollout_model_config")
+    if rollout_axes["dp"] != 1 or rollout_axes["expert"] != 1:
+      # TODO(noghabi): Build N-D (expert-, data-parallel) meshes for the
+      # `inprocess_vllm` rollout (`node_utils.create_mesh`), for MoE recipes.
+      raise NotImplementedError(
+          "run_mode=eval loads the checkpoint into an inprocess_vllm rollout,"
+          " which builds 2D ('fsdp', 'tp') meshes only (dp=1, expert=1); got"
+          f" rollout_model_config.mesh axes={rollout_axes}."
+      )
     # The rollout starts from random weights, which the checkpoint replaces
     # before the worker registers.
     vllm["init_with_random_weights"] = True
@@ -3157,6 +3183,17 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
       "WEIGHT_SYNC_RAIDEN_BROADCAST_K": raiden["broadcast_k"],
       "WEIGHT_SYNC_RAIDEN_MULTI_NUMA": raiden["multi_numa"],
       "LOCAL_AUTO_DETECT_DEVICES": local["auto_detect_devices"],
+      # Devices one rollout replica's mesh spans; an evaluation's auto-detect
+      # runs as many replicas as the detected devices hold, but no fewer than
+      # `MIN_ROLLOUT_REPLICAS`.
+      "ROLLOUT_MESH_DEVICES": math.prod(
+          hp.mesh_axes("rollout_model_config").values()
+      ),
+      "MIN_ROLLOUT_REPLICAS": (
+          ""
+          if cluster["min_rollout_replicas"] is None
+          else cluster["min_rollout_replicas"]
+      ),
       "LOCAL_DOWNLOAD_MODEL_WEIGHTS": local["download_model_weights"],
       "LOCAL_TRAINER_DEVICES": local["trainer_devices"],
       "LOCAL_ROLLOUT_DEVICES": local["rollout_devices"],

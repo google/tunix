@@ -441,13 +441,39 @@ class WorkerIdAndPortTest(absltest.TestCase):
           self.assertEqual(node_utils.service_port(hp, "trainer"), 20000)
           self.assertEqual(node_utils.service_port(hp, "rollout"), 20051)
           self.assertEqual(node_utils.service_port(hp, "inference"), 20002)
-        # The port variable is only for the external target.
+        # The port variable is only for the external target and the local
+        # rollout replicas.
         with mock.patch.dict(os.environ, {port_env: "41234"}):
           with self.assertRaisesRegex(
               ValueError,
               f"{port_env} is only for cluster_config.target=external",
           ):
             node_utils.service_port(hp, "trainer")
+
+  def test_local_rollout_replicas_take_index_and_port_from_env(self):
+    # `local.sh` starts the replicas of an evaluation on one host.
+    hp = resolve_config.initialize(
+        ["run_mode=eval", "cluster_config.rollout_replicas=2"]
+    )
+    with mock.patch.dict(
+        os.environ,
+        {node_utils.ROLLOUT_REPLICA_ENV: "1", node_utils.WORKER_PORT_ENV: "41234"},
+    ):
+      self.assertEqual(
+          node_utils.worker_id(hp, "rollout", "rollout-0"), "rollout-1"
+      )
+      self.assertEqual(node_utils.service_port(hp, "rollout"), 41234)
+    env = {
+        k: v for k, v in os.environ.items() if k != node_utils.WORKER_PORT_ENV
+    }
+    with mock.patch.dict(os.environ, env, clear=True):
+      with self.assertRaisesRegex(
+          ValueError,
+          f"{node_utils.WORKER_PORT_ENV} must be set on each rollout replica",
+      ):
+        node_utils.service_port(hp, "rollout")
+      # The other roles keep their configured ports.
+      self.assertEqual(node_utils.service_port(hp, "trainer"), 20000)
 
   def test_external_service_port_reads_worker_port_env(self):
     hp = resolve_config.initialize(list(_EXTERNAL))

@@ -1601,6 +1601,210 @@ class LaunchScriptsTest(absltest.TestCase):
         res_coloc.stdout,
     )
 
+    # An evaluation starts no trainer: auto-detect runs as many rollout
+    # replicas as the four devices hold, each on its mesh's devices.
+    def run_eval(rollout_mesh_shape: str) -> subprocess.CompletedProcess[str]:
+      return self._run_launch(
+          [
+              "--dry-run",
+              "cluster_config.target=local",
+              "execution_targets.target=jax:gpu",
+              "agentic_grpo_config.beta=0.0",
+              "cluster_config.local.auto_detect_devices=true",
+              "run_mode=eval",
+              f"rollout_model_config.mesh.shape={rollout_mesh_shape}",
+              "rollout_model_config.mesh.axis_names=('fsdp','tp')",
+          ],
+          extra_env={"PATH": path_with_smi},
+      )
+
+    res_eval_one = run_eval("(1,4)")
+    self.assertEqual(res_eval_one.returncode, 0, msg=res_eval_one.stderr)
+    self.assertIn(
+        "Evaluation: 1 rollout replica(s) of 4 devices on [0,1,2,3] (4 of 4"
+        " detected).",
+        res_eval_one.stdout,
+    )
+    self.assertNotIn("stay idle", res_eval_one.stdout)
+    self.assertNotIn("cluster_config.rollout_replicas=", res_eval_one.stdout)
+
+    res_eval_two = run_eval("(1,2)")
+    self.assertEqual(res_eval_two.returncode, 0, msg=res_eval_two.stderr)
+    self.assertIn(
+        "Evaluation: 2 rollout replica(s) of 2 devices on [0,1,2,3] (4 of 4"
+        " detected).",
+        res_eval_two.stdout,
+    )
+    self.assertIn("Rollout replica 0 devices: [0,1]", res_eval_two.stdout)
+    self.assertIn("Rollout replica 1 devices: [2,3]", res_eval_two.stdout)
+    # Every node, the orchestrator included, waits for both replicas.
+    self.assertEqual(
+        res_eval_two.stdout.count("cluster_config.rollout_replicas=2"), 2
+    )
+
+    res_eval_rest = run_eval("(1,3)")
+    self.assertEqual(res_eval_rest.returncode, 0, msg=res_eval_rest.stderr)
+    self.assertIn(
+        "Evaluation: 1 rollout replica(s) of 3 devices on [0,1,2] (3 of 4"
+        " detected).",
+        res_eval_rest.stdout,
+    )
+    self.assertIn("Note: 1 detected devices stay idle", res_eval_rest.stdout)
+
+    res_eval_over = run_eval("(1,8)")
+    self.assertNotEqual(res_eval_over.returncode, 0)
+    self.assertIn(
+        "spans 8 devices; 4 were detected", res_eval_over.stderr
+    )
+
+    # An evaluation starts no trainer: a GPU rollout auto-detects GPUs even
+    # though the trainer target is a TPU.
+    res_eval_mixed = self._run_launch(
+        [
+            "--dry-run",
+            "cluster_config.target=local",
+            "execution_targets.trainer=jax:tpu",
+            "execution_targets.rollout=jax:gpu",
+            "agentic_grpo_config.beta=0.0",
+            "cluster_config.local.auto_detect_devices=true",
+            "run_mode=eval",
+            "rollout_model_config.mesh.shape=(1,2)",
+            "rollout_model_config.mesh.axis_names=('fsdp','tp')",
+        ],
+        extra_env={"PATH": path_with_smi},
+    )
+    self.assertEqual(res_eval_mixed.returncode, 0, msg=res_eval_mixed.stderr)
+    self.assertIn(
+        "Evaluation: 2 rollout replica(s) of 2 devices on [0,1,2,3]",
+        res_eval_mixed.stdout,
+    )
+
+    # Auto-detect may not run fewer replicas than `min_rollout_replicas`.
+    res_eval_min = self._run_launch(
+        [
+            "--dry-run",
+            "cluster_config.target=local",
+            "execution_targets.target=jax:gpu",
+            "agentic_grpo_config.beta=0.0",
+            "cluster_config.local.auto_detect_devices=true",
+            "run_mode=eval",
+            "rollout_model_config.mesh.shape=(1,2)",
+            "rollout_model_config.mesh.axis_names=('fsdp','tp')",
+            "cluster_config.rollout_replicas=4",
+            "cluster_config.min_rollout_replicas=3",
+        ],
+        extra_env={"PATH": path_with_smi},
+    )
+    self.assertNotEqual(res_eval_min.returncode, 0)
+    self.assertIn(
+        "fewer than cluster_config.min_rollout_replicas=3", res_eval_min.stderr
+    )
+
+  def test_local_rollout_replicas_split_the_rollout_devices(self):
+    res = self._run_launch([
+        "--dry-run",
+        "cluster_config.target=local",
+        "run_mode=eval",
+        "cluster_config.rollout_replicas=2",
+        "cluster_config.local.rollout_devices=4,5,6,7",
+    ])
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    self.assertIn("Rollout replica 0 devices: [4,5]", res.stdout)
+    self.assertIn("Rollout replica 1 devices: [6,7]", res.stdout)
+
+    uneven = self._run_launch([
+        "--dry-run",
+        "cluster_config.target=local",
+        "run_mode=eval",
+        "cluster_config.rollout_replicas=3",
+        "cluster_config.local.rollout_devices=4,5,6,7",
+    ])
+    self.assertNotEqual(uneven.returncode, 0)
+    self.assertIn("does not divide the 4 rollout devices", uneven.stderr)
+
+    # Without devices of their own, the replicas would share every device.
+    for devices, error in (
+        ("''", "needs cluster_config.local.rollout_devices"),
+        ("4,,5", "has an empty device id"),
+    ):
+      with self.subTest(devices=devices):
+        bad = self._run_launch([
+            "--dry-run",
+            "cluster_config.target=local",
+            "run_mode=eval",
+            "cluster_config.rollout_replicas=2",
+            f"cluster_config.local.rollout_devices={devices}",
+        ])
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn(error, bad.stderr)
+
+  def test_local_live_eval_starts_one_process_per_rollout_replica(self):
+    tempdir = pathlib.Path(self.create_tempdir().full_path)
+    real_py = shlex.quote(sys.executable or "python3")
+    workers_log = tempdir / "workers.log"
+    stub_py = tempdir / "stub_python.sh"
+    # Runs `resolve_config.py` for real and answers `free_port` with a fixed
+    # port; each rollout records its replica settings and serves until it is
+    # stopped.
+    stub_py.write_text(
+        "#!/bin/bash\n"
+        "set -e\n"
+        'if [[ "$1" == */resolve_config.py ]]; then\n'
+        f'  exec {real_py} "$@"\n'
+        "fi\n"
+        'if [[ "$1" == "-" ]]; then\n'
+        "  script=$(cat)\n"
+        '  if [[ "$script" == *"getsockname"* ]]; then\n'
+        "    echo 45678\n"
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$*" == *"nodes.rollout.main"* ]]; then\n'
+        '  echo "replica=${DIST_RL_ROLLOUT_REPLICA} port=${DIST_RL_WORKER_PORT}'
+        ' devices=${TPU_VISIBLE_DEVICES}" >> "$WORKERS_LOG"\n'
+        "  exec sleep 30\n"
+        "fi\n"
+        'if [[ "$*" == *"--discovery_addrs="* ]]; then\n'
+        "  exec sleep 30\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    stub_py.chmod(0o755)
+    log_root = tempdir / "logs"
+    res = self._run_launch(
+        [
+            "cluster_config.target=local",
+            f"cluster_config.artifact_root={tempdir / 'artifacts'}",
+            "cluster_config.local.download_model_weights=false",
+            "cluster_config.local.worker_shutdown_grace_secs=0",
+            "run_mode=eval",
+            "cluster_config.rollout_replicas=2",
+            "cluster_config.local.rollout_devices=4,5,6,7",
+        ],
+        extra_env={
+            "PYTHON_BIN": str(stub_py),
+            "WORKERS_LOG": str(workers_log),
+            "LOG_ROOT": str(log_root),
+        },
+    )
+
+    self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+    self.assertIn("Distributed RL pipeline finished successfully.", res.stdout)
+    workers = dict(
+        line.split(" ", 1)
+        for line in sorted(workers_log.read_text().splitlines())
+    )
+    self.assertEqual(sorted(workers), ["replica=0", "replica=1"])
+    ports = {
+        replica: settings.split()[0] for replica, settings in workers.items()
+    }
+    self.assertNotEqual(ports["replica=0"], ports["replica=1"])
+    self.assertEqual(workers["replica=0"].split()[1], "devices=4,5")
+    self.assertEqual(workers["replica=1"].split()[1], "devices=6,7")
+    for replica in (0, 1):
+      self.assertIn(f"{log_root}/rollout_{replica}.log", res.stdout)
+
   def test_configure_local_worker_env(self):
     local_sh = (LAUNCH_DIR / "local.sh").read_text()
     fn_match = re.search(
