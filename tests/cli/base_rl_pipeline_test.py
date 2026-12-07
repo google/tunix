@@ -1338,12 +1338,9 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
         "host_local_rollout={tensor_parallel_size: 4}",
         "rl_training_config.gradient_accumulation_steps=null",
     )
-    with mock.patch(
-        "tunix.utils.env_utils.is_pathways_initialized", return_value=False
-    ):
-      cluster_config = pipeline.create_cluster_config(
-          role_to_mesh={}, rollout_config=mock.Mock()
-      )
+    cluster_config = pipeline.create_cluster_config(
+        role_to_mesh={}, rollout_config=mock.Mock()
+    )
     self.assertEqual(
         cluster_config.host_local_rollout,
         rl_engine_lib.HostLocalRolloutConfig(tensor_parallel_size=4),

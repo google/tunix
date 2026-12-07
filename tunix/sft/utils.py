@@ -39,6 +39,7 @@ import numpy as np
 # drop this hook (`sft` should not depend on `dist_rl`).
 from tunix.dist_rl.train import jax_pytrees  # pylint: disable=unused-import
 from tunix.oss import utils as google_utils
+from tunix.perf import metrics_reduction
 
 
 def make_causal_attn_mask(input_mask: jax.Array) -> jax.Array:
@@ -297,6 +298,12 @@ def weighted_metric_mean(values: Iterable[Any]) -> float:
   if min_denom is not None:
     denominator = max(denominator, min_denom)
   return numerator / denominator if denominator else 0.0
+
+
+# Registered so that multi-controller jobs can reduce weighted metrics across
+# processes (`tunix.perf.metrics_reduction`).
+metrics_reduction.register_reducer("weighted_mean", weighted_metric_mean)
+metrics_reduction.register_weighted_metric_type("weighted", WeightedMetric)
 
 
 def metric_reducer(metric: Any) -> Callable[[Any], Any]:

@@ -924,12 +924,14 @@ class VllmSamplerConfigTest(absltest.TestCase):
         for name in ("NEW_MODEL_DESIGN", "TPU_MULTIPROCESS_DP")
     }
 
-  def test_host_local_dp1_keeps_new_model_design_with_global_dp(self):
+  def test_host_local_dp1_uses_the_2d_mesh_with_global_dp(self):
     # Two hosts, each running its own engine (global rollout DP 2, local DP
-    # 1). RLCluster passes the local sizes and a host-local mesh. A stale
-    # NEW_MODEL_DESIGN=0 is kept: the 2D mesh path honors device_indexes.
-    os.environ["NEW_MODEL_DESIGN"] = "0"
-    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    # 1). RLCluster passes the local sizes and a host-local mesh. Stale values
+    # lose: NEW_MODEL_DESIGN=0 because the 2D mesh path honors device_indexes,
+    # TPU_MULTIPROCESS_DP=0 because tpu-inference's multi-process DP would
+    # rewrite the TPU environment of this process.
+    os.environ["NEW_MODEL_DESIGN"] = "1"
+    os.environ["TPU_MULTIPROCESS_DP"] = "1"
     config = vllm_sampler.VllmConfig(
         mesh=self._make_engine_mesh(1, 8),
         tensor_parallel_size=8,
@@ -940,7 +942,7 @@ class VllmSamplerConfigTest(absltest.TestCase):
 
     self.assertEqual(
         self._parallelism_env(),
-        {"NEW_MODEL_DESIGN": "0", "TPU_MULTIPROCESS_DP": "1"},
+        {"NEW_MODEL_DESIGN": "0", "TPU_MULTIPROCESS_DP": "0"},
     )
     self.assertEqual(sampler.args["tensor_parallel_size"], 8)
     self.assertEqual(sampler.args["data_parallel_size"], 1)
@@ -959,7 +961,7 @@ class VllmSamplerConfigTest(absltest.TestCase):
 
     self.assertEqual(
         self._parallelism_env(),
-        {"NEW_MODEL_DESIGN": None, "TPU_MULTIPROCESS_DP": "1"},
+        {"NEW_MODEL_DESIGN": "0", "TPU_MULTIPROCESS_DP": "0"},
     )
     self.assertEqual(sampler.args["tensor_parallel_size"], 4)
     self.assertEqual(sampler.args["data_parallel_size"], 1)
@@ -1009,6 +1011,23 @@ class VllmSamplerConfigTest(absltest.TestCase):
     self.assertEqual(
         self._parallelism_env(),
         {"NEW_MODEL_DESIGN": None, "TPU_MULTIPROCESS_DP": None},
+    )
+
+  def test_single_controller_dp1_with_device_order_uses_the_2d_mesh(self):
+    # The caller ordered the devices: a stale NEW_MODEL_DESIGN=1 would make
+    # tpu-inference rebuild the mesh and drop that order.
+    os.environ["NEW_MODEL_DESIGN"] = "1"
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 8),
+        device_order="ici_ring",
+        init_with_random_weights=False,
+    )
+    self._make_sampler_in_job(config, process_count=1)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "0", "TPU_MULTIPROCESS_DP": None},
     )
 
   def test_multi_process_mesh_is_not_host_local(self):
