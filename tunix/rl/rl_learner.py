@@ -251,6 +251,34 @@ class _ProcessShardedIterable:
     return _ProcessSyncedIterator(shards, self._what)
 
 
+def _shared_data_coordinates(
+    devices: np.ndarray,
+    axis_names: Sequence[str],
+    data_axes: Sequence[str],
+) -> dict[tuple[int, ...], list[int]]:
+  """The coordinates of the data axes that devices of several processes hold.
+
+  Args:
+    devices: A mesh's devices (`Mesh.devices`).
+    axis_names: The mesh's axis names.
+    data_axes: The axes that shard the rows.
+
+  Returns:
+    For every coordinate along `data_axes` that devices of more than one
+    process hold, the sorted indices of those processes.
+  """
+  positions = [list(axis_names).index(axis) for axis in data_axes]
+  owners: dict[tuple[int, ...], set[int]] = {}
+  for index, device in np.ndenumerate(devices):
+    coordinate = tuple(index[i] for i in positions)
+    owners.setdefault(coordinate, set()).add(device.process_index)
+  return {
+      coordinate: sorted(processes)
+      for coordinate, processes in owners.items()
+      if len(processes) > 1
+  }
+
+
 class RLLearner(abc.ABC, Generic[TConfig]):
   """Base class that should be extended by specific RL algorithms."""
 
@@ -972,6 +1000,7 @@ class RLLearner(abc.ABC, Generic[TConfig]):
           " sequence packing: the number of packed chunks is data dependent,"
           " so processes would run different numbers of train steps."
       )
+    self._check_disjoint_data_coordinates()
     if self.can_enable_async_rollout:
       # Asynchronous loading runs `_prepare_data` (rollout and the per-host
       # reference/trainer logprob programs) on the executor thread while the
@@ -1163,9 +1192,8 @@ class RLLearner(abc.ABC, Generic[TConfig]):
       return [f"reference logprobs (beta={self.algo_config.beta})"]
     return []
 
-  def _data_axis_size(self) -> int:
-    """Actor-mesh size of the data sharding axis of the rows (axis 0)."""
-    mesh = self.rl_engine.cluster_config.role_to_mesh[rl_engine_lib.Role.ACTOR]
+  def _data_axis_names(self) -> tuple[str, ...]:
+    """The mesh axes that shard the rows (axis 0) of the trainer's inputs."""
     pspec = jax.sharding.PartitionSpec(
         *self._training_config.data_sharding_axis
     )
@@ -1175,7 +1203,48 @@ class RLLearner(abc.ABC, Generic[TConfig]):
           f" {self._training_config.data_sharding_axis} does not shard the"
           " rows, so shard_input would replicate process-local data."
       )
-    names = pspec[0] if isinstance(pspec[0], tuple) else (pspec[0],)
+    return pspec[0] if isinstance(pspec[0], tuple) else (pspec[0],)
+
+  def _check_disjoint_data_coordinates(self) -> None:
+    """Fails fast unless every process holds its own rows of the global meshes.
+
+    Under the per-host learner the processes' rows differ. `shard_input` (via
+    `jax.make_array_from_process_local_data`) places a process's rows on the
+    coordinates of the data sharding axes that its devices hold. Were a
+    coordinate held by devices of two processes (e.g. 2 hosts with an actor
+    mesh of `fsdp=1, tp=8`, or 4 hosts with `fsdp=2, tp=8`), their different
+    rows would be taken for replicas of the same rows, and the model would
+    silently train on a wrong batch. Checks every mesh the per-host rows reach
+    (all but the host-local rollout mesh) that has the data axes.
+
+    Raises:
+      ValueError: Devices of different processes hold the same coordinate of
+        the data sharding axes of a mesh.
+    """
+    data_axes = self._data_axis_names()
+    for role, mesh in self.rl_engine.cluster_config.role_to_mesh.items():
+      if role == rl_engine_lib.Role.ROLLOUT or any(
+          axis not in mesh.shape for axis in data_axes
+      ):
+        continue
+      shared = _shared_data_coordinates(
+          mesh.devices, mesh.axis_names, data_axes
+      )
+      if shared:
+        coordinate, processes = next(iter(shared.items()))
+        raise ValueError(
+            f"Per-host learner: processes {processes} hold the same"
+            f" coordinate {coordinate} of the data sharding axes {data_axes}"
+            f" of the {role.value} mesh {dict(mesh.shape)}, so their"
+            " different rows would be taken for replicas of the same rows."
+            " Every process must hold its own coordinates of the data axes,"
+            " e.g. with a data axis that spans the processes."
+        )
+
+  def _data_axis_size(self) -> int:
+    """Actor-mesh size of the data sharding axis of the rows (axis 0)."""
+    mesh = self.rl_engine.cluster_config.role_to_mesh[rl_engine_lib.Role.ACTOR]
+    names = self._data_axis_names()
     for name in names:
       if name not in mesh.shape:
         raise ValueError(

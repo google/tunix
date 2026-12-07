@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -74,10 +75,23 @@ def _processes(process_count, process_index=0, statuses=None):
     yield gather_mock
 
 
-def _mesh(fsdp):
+def _mesh(fsdp, process_count=2):
+  """A mock actor mesh of `fsdp` devices spread evenly over the processes."""
   mesh = mock.MagicMock()
   mesh.shape = {'fsdp': fsdp}
+  mesh.axis_names = ('fsdp',)
+  mesh.devices = _devices(
+      [i * process_count // fsdp for i in range(fsdp)], (fsdp,)
+  )
   return mesh
+
+
+def _devices(process_indices, shape):
+  """Fake mesh devices: an object array of devices of the given processes."""
+  devices = np.empty(len(process_indices), dtype=object)
+  for i, process_index in enumerate(process_indices):
+    devices[i] = types.SimpleNamespace(id=i, process_index=process_index)
+  return devices.reshape(shape)
 
 
 def _mock_engine(
@@ -361,6 +375,85 @@ class PerHostLearnerTest(parameterized.TestCase):
         [mock.call()] * steps + [mock.call(include_current=True)],
     )
     engine.close.assert_called_once()
+
+
+class SharedDataCoordinatesTest(parameterized.TestCase):
+  """`_shared_data_coordinates`: processes must own disjoint data rows."""
+
+  @parameterized.named_parameters(
+      # 2 hosts x 8 devices, fsdp spans the hosts: disjoint.
+      dict(
+          testcase_name='fsdp_spans_hosts',
+          processes=[0] * 8 + [1] * 8,
+          shape=(2, 8),
+          axis_names=('fsdp', 'tp'),
+          data_axes=('fsdp',),
+          want={},
+      ),
+      # 2 hosts, fsdp=1, tp=16: both hosts hold the single row block.
+      dict(
+          testcase_name='fsdp1_tp_spans_hosts',
+          processes=[0] * 8 + [1] * 8,
+          shape=(1, 16),
+          axis_names=('fsdp', 'tp'),
+          data_axes=('fsdp',),
+          want={(0,): [0, 1]},
+      ),
+      # 4 hosts x 8 devices, fsdp=2, tp=16: two hosts per row block.
+      dict(
+          testcase_name='fsdp2_tp16_on_4_hosts',
+          processes=[0] * 8 + [1] * 8 + [2] * 8 + [3] * 8,
+          shape=(2, 16),
+          axis_names=('fsdp', 'tp'),
+          data_axes=('fsdp',),
+          want={(0,): [0, 1], (1,): [2, 3]},
+      ),
+      # A compound data axis: (dp, fsdp) coordinates, one dp row per host.
+      dict(
+          testcase_name='compound_axes',
+          processes=[0] * 4 + [1] * 4,
+          shape=(2, 2, 2),
+          axis_names=('dp', 'fsdp', 'tp'),
+          data_axes=('dp', 'fsdp'),
+          want={},
+      ),
+  )
+  def test_shared_coordinates(
+      self, processes, shape, axis_names, data_axes, want
+  ):
+    self.assertEqual(
+        rl_learner._shared_data_coordinates(
+            _devices(processes, shape), axis_names, data_axes
+        ),
+        want,
+    )
+
+  def test_per_host_learner_fails_fast_on_shared_rows(self):
+    # 2 processes, fsdp=1: the single row block is held by both processes.
+    mesh = mock.MagicMock()
+    mesh.shape = {'fsdp': 1, 'tp': 2}
+    mesh.axis_names = ('fsdp', 'tp')
+    mesh.devices = _devices([0, 1], (1, 2))
+    engine = _mock_engine(mesh, _mesh(2), host_local_rollout=True)
+    with _processes(2):
+      learner = _learner(engine)
+      with self.assertRaisesRegex(
+          ValueError,
+          r'processes \[0, 1\] hold the same coordinate \(0,\) of the data'
+          r" sharding axes \('fsdp',\) of the actor mesh",
+      ):
+        learner.train([{'prompts': [''] * 8}])
+
+  def test_rollout_mesh_is_not_checked(self):
+    # The host-local rollout mesh is per process by design: its single fsdp
+    # coordinate held by both processes is fine.
+    rollout = mock.MagicMock()
+    rollout.shape = {'fsdp': 1, 'tp': 2}
+    rollout.axis_names = ('fsdp', 'tp')
+    rollout.devices = _devices([0, 1], (1, 2))
+    engine = _mock_engine(_mesh(2), rollout, host_local_rollout=True)
+    with _processes(2):
+      _learner(engine)._check_disjoint_data_coordinates()
 
 
 class NextOnEveryProcessTest(absltest.TestCase):
