@@ -265,7 +265,7 @@ def get_openhands_tools(
     max_timeout: int | None = None,
     workspace_mount_path_in_sandbox: str = "/openhands_setup/OpenHands",
     enable_think: bool = True,
-    enable_task_tracker: bool = True,
+    enable_task_tracker: bool = False,
 ) -> list[dict[str, Any]]:
   """Returns the OpenHands CodeActAgent tool schemas matching nv-OpenHands@0d766ad0."""
   if max_timeout is None:
@@ -679,13 +679,27 @@ When using tools that support the security_risk parameter, assess the safety ris
 </TASK_TRACKING_PERSISTENCE>"""
 
 
+_TASK_TRACKER_SECTIONS_RE = re.compile(
+    r"\n*<TASK_MANAGEMENT>.*?</TASK_MANAGEMENT>"
+    r"\n*<TASK_TRACKING_PERSISTENCE>.*?</TASK_TRACKING_PERSISTENCE>",
+    flags=re.DOTALL,
+)
+
+
 def format_qwen_tools_system_prompt(
-    system_prompt: str = OPENHANDS_CODEACT_SYSTEM_PROMPT,
+    system_prompt: str | None = None,
     tools: list[dict[str, Any]] | None = None,
 ) -> str:
   """Renders the Qwen3/Qwen3.5 native tool-calling system prompt."""
   if tools is None:
     tools = get_openhands_tools()
+  if system_prompt is None:
+    system_prompt = OPENHANDS_CODEACT_SYSTEM_PROMPT
+    has_task_tracker = any(
+        t.get("function", {}).get("name") == "task_tracker" for t in tools
+    )
+    if not has_task_tracker:
+      system_prompt = _TASK_TRACKER_SECTIONS_RE.sub("", system_prompt)
   tools_json = "\n".join(json.dumps(tool, ensure_ascii=False) for tool in tools)
   return (
       "# Tools\n\n"
@@ -723,7 +737,21 @@ def format_qwen_tools_system_prompt(
   )
 
 
-OPENHANDS_SYSTEM_PROMPT = format_qwen_tools_system_prompt()
+def format_openhands_system_prompt(
+    *,
+    enable_think: bool = True,
+    enable_task_tracker: bool = False,
+) -> str:
+  """Renders the OpenHands system prompt with optional tools toggled."""
+  return format_qwen_tools_system_prompt(
+      tools=get_openhands_tools(
+          enable_think=enable_think,
+          enable_task_tracker=enable_task_tracker,
+      ),
+  )
+
+
+OPENHANDS_SYSTEM_PROMPT = format_openhands_system_prompt()
 
 OPENHANDS_FAKE_USER_RESPONSE = (
     "Please continue working on the task on whatever approach you think is"
