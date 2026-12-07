@@ -14,14 +14,7 @@
 
 """Tests for `tunix.utils.reshard`."""
 
-import json
 import os
-import socket
-import subprocess
-import sys
-import tempfile
-import time
-import traceback
 from typing import Any
 from unittest import mock
 import weakref
@@ -34,10 +27,10 @@ from jax import sharding
 from jax.experimental import multihost_utils
 import jax.numpy as jnp
 import numpy as np
+from tunix.tests import multiprocess_test_utils
 from tunix.tests import test_common as tc
 from tunix.utils import reshard
 
-_CHILD_ENV = 'TUNIX_RESHARD_TEST_CHILD'
 _NUM_PROCESSES = 2
 
 os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=4'
@@ -572,6 +565,36 @@ class MultiControllerTransferTest(_MultiControllerTestCase):
       with self.subTest(name=name):
         self.assertTrue(x.is_deleted())
 
+  def test_donation_keeps_the_buffers_of_earlier_chunks(self):
+    # A gather may forward a leaf that is already replicated over its mesh, so
+    # a replicated target can reuse the source's own buffers. The same source
+    # read again by a later chunk must not be deleted under that output.
+    source, target, values = self.tree(('d_bias',))
+    source['f_tied'] = source['d_bias']
+    target['f_tied'] = _named(self.dst_mesh, 'tp')
+    values['f_tied'] = values['d_bias']
+
+    def forwarding_gather_fn(mesh):
+      del mesh
+      return lambda *leaves: leaves  # Already replicated: nothing to copy.
+
+    with (
+        mock.patch.object(reshard, '_mc_gather_fn', forwarding_gather_fn),
+        mock.patch.object(reshard, '_MC_CHUNK_BYTES', 1),
+    ):
+      got = reshard._multicontroller_reshard(source, target, donate=True)
+    self.assert_placed(got, target, values)
+    # The chunk-0 output holds the source's buffers, so the source stays.
+    self.assertEqual(
+        _buffers(got['d_bias']),
+        {
+            d: p
+            for d, p in _buffers(source['d_bias']).items()
+            if d in _buffers(got['d_bias'])
+        },
+    )
+    self.assertFalse(source['d_bias'].is_deleted())
+
   def test_other_leaves_move_with_device_put(self):
     source, target, values = self.tree(('a_embed', 'b_norm'))
     # Already on the target devices, and a host array.
@@ -696,15 +719,9 @@ class MultiControllerBarrierTest(absltest.TestCase):
       self.assertEqual(self.sync.call_count, 2)
 
 
-def _run_publish_child():
-  """One process of the 2-process publish job (see `_run_publish_job`)."""
-  args = json.loads(os.environ[_CHILD_ENV])
-  jax.config.update('jax_cpu_collectives_implementation', 'gloo')
-  jax.distributed.initialize(
-      f"localhost:{args['port']}",
-      num_processes=_NUM_PROCESSES,
-      process_id=args['process_id'],
-  )
+def _run_publish_child(process_id: int) -> dict[str, Any]:
+  """One process of the 2-process publish job of `TwoProcessPublishTest`."""
+  del process_id  # Both processes publish the same tree.
   devices = np.asarray(jax.devices()).reshape(_NUM_PROCESSES, -1)
   local = jax.local_devices()
   # The trainer: every device of both processes; the engine: this process's.
@@ -820,84 +837,20 @@ def _run_publish_child():
         and not copies[name].is_deleted()
     )
     results['barrier_syncs_after'] = syncs.call_count
-  with open(
-      os.path.join(args['out_dir'], f"process{args['process_id']}.json"),
-      'w',
-      encoding='utf-8',
-  ) as f:
-    json.dump(results, f)
-
-
-def _free_port() -> int:
-  with socket.socket() as s:
-    s.bind(('localhost', 0))
-    return s.getsockname()[1]
-
-
-def _run_publish_job(out_dir: str) -> list[dict[str, Any]]:
-  """Runs `_run_publish_child` on 2 processes, 4 CPU devices each (gloo)."""
-  repo_root = os.path.dirname(
-      os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-  )
-  env = {
-      k: v
-      for k, v in os.environ.items()
-      if not k.startswith('TUNIX_')
-      and k.lower() not in ('http_proxy', 'https_proxy', 'no_proxy')
-  }
-  env.update(
-      JAX_PLATFORMS='cpu',
-      XLA_FLAGS='--xla_force_host_platform_device_count=4',
-      PYTHONPATH=os.pathsep.join([repo_root, env.get('PYTHONPATH', '')]),
-  )
-  port = _free_port()
-  procs, logs = [], []
-  try:
-    for process_id in range(_NUM_PROCESSES):
-      env[_CHILD_ENV] = json.dumps(
-          {'process_id': process_id, 'port': port, 'out_dir': out_dir}
-      )
-      logs.append(os.path.join(out_dir, f'process{process_id}.log'))
-      with open(logs[-1], 'w', encoding='utf-8') as log:
-        procs.append(
-            subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__)],
-                env=dict(env),
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
-        )
-    deadline = time.monotonic() + 600
-    while any(p.poll() is None for p in procs):
-      if any(p.poll() for p in procs) or time.monotonic() > deadline:
-        break  # A failed process's peer may wait in a collective.
-      time.sleep(0.2)
-  finally:
-    for p in procs:
-      if p.poll() is None:
-        p.kill()
-        p.wait()
-  if any(p.returncode for p in procs):
-    tails = []
-    for p, path in zip(procs, logs):
-      with open(path, encoding='utf-8', errors='replace') as f:
-        tails.append(f'--- exit code {p.returncode} ---\n' + f.read()[-3000:])
-    raise AssertionError('2-process publish job failed:\n' + '\n'.join(tails))
-  results = []
-  for process_id in range(_NUM_PROCESSES):
-    with open(
-        os.path.join(out_dir, f'process{process_id}.json'), encoding='utf-8'
-    ) as f:
-      results.append(json.load(f))
   return results
 
 
+@absltest.skipIf(
+    not multiprocess_test_utils.forkserver_available(),
+    'the 2-process job requires the forkserver start method',
+)
 class TwoProcessPublishTest(absltest.TestCase):
   """The real multi-controller path: source leaves span two processes."""
 
   def test_publish_to_host_local_devices(self):
-    with tempfile.TemporaryDirectory() as out_dir:
-      results = _run_publish_job(out_dir)
+    results = multiprocess_test_utils.run_jax_processes(
+        _run_publish_child, num_processes=_NUM_PROCESSES, num_cpu_devices=4
+    )
     moved = sorted([*_LEAVES, 'sub_a_embed', 'sub_b_norm', 'b_global'])
     for process_id, result in enumerate(results):
       with self.subTest(process_id=process_id):
@@ -921,15 +874,4 @@ class TwoProcessPublishTest(absltest.TestCase):
 
 
 if __name__ == '__main__':
-  if _CHILD_ENV in os.environ:
-    exit_code = 0
-    try:
-      _run_publish_child()
-    except Exception:  # pylint: disable=broad-exception-caught
-      traceback.print_exc()
-      exit_code = 1
-    sys.stdout.flush()
-    sys.stderr.flush()
-    # Skip the distributed shutdown barrier; the peer may already be gone.
-    os._exit(exit_code)
   absltest.main()
