@@ -1,14 +1,8 @@
 """Tests for `rl_learner`."""
 
 import contextlib
-import json
-import os
-import socket
-import subprocess
-import sys
-import tempfile
-import time
 import types
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -21,6 +15,7 @@ from tunix.rl import algorithm_config as algo_config_lib
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
 from tunix.rl.queue import data_queue as queue_lib
+from tunix.tests import multiprocess_test_utils
 
 
 class DummyModel(nnx.Module):
@@ -508,8 +503,6 @@ class NextOnEveryProcessTest(absltest.TestCase):
       self.assertEqual(gather.call_count, 2)
 
 
-_SYNC_CHILD_ENV = '_RL_LEARNER_TEST_SYNC_CHILD'
-_SYNC_JOB_TIMEOUT_S = 300
 # Tags of the stand-in multi-process programs of the 2-process job.
 _TRAIN_TAG, _REDUCE_TAG, _FINAL_TAG = 1, 2, 3
 
@@ -556,97 +549,30 @@ def _train_with_real_collectives(num_batches):
   }
 
 
-def _run_sync_child(args):
+def _run_sync_child(
+    process_id: int, scenarios: dict[str, list[int]]
+) -> dict[str, Any]:
   """One process of the 2-process job of `PerHostDataExhaustionTest`."""
-  import jax  # pylint: disable=g-import-not-at-top
-
-  jax.config.update('jax_cpu_collectives_implementation', 'gloo')
-  jax.distributed.initialize(
-      f"localhost:{args['port']}",
-      num_processes=2,
-      process_id=args['process_id'],
-  )
-  results = {
-      name: _train_with_real_collectives(batches[args['process_id']])
-      for name, batches in args['scenarios'].items()
+  return {
+      name: _train_with_real_collectives(batches[process_id])
+      for name, batches in scenarios.items()
   }
-  path = os.path.join(args['out_dir'], f"process{args['process_id']}.json")
-  with open(path, 'w', encoding='utf-8') as f:
-    json.dump(results, f)
 
 
-def _free_port():
-  with socket.socket() as s:
-    s.bind(('localhost', 0))
-    return s.getsockname()[1]
-
-
-def _run_sync_job(out_dir, scenarios):
-  """Runs `_run_sync_child` on 2 CPU processes; returns their results."""
-  port = _free_port()
-  env = {
-      k: v
-      for k, v in os.environ.items()
-      if k.lower() not in ('http_proxy', 'https_proxy', 'no_proxy')
-  }
-  repo_root = os.path.dirname(
-      os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-  )
-  env.update(
-      JAX_PLATFORMS='cpu',
-      XLA_FLAGS='--xla_force_host_platform_device_count=1',
-      PYTHONPATH=os.pathsep.join([repo_root, env.get('PYTHONPATH', '')]),
-  )
-  procs, log_paths = [], []
-  try:
-    for process_id in range(2):
-      env[_SYNC_CHILD_ENV] = json.dumps({
-          'process_id': process_id,
-          'port': port,
-          'out_dir': out_dir,
-          'scenarios': scenarios,
-      })
-      log_paths.append(os.path.join(out_dir, f'process{process_id}.log'))
-      with open(log_paths[-1], 'w', encoding='utf-8') as log:
-        procs.append(
-            subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__)],
-                env=dict(env),
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
-        )
-    deadline = time.monotonic() + _SYNC_JOB_TIMEOUT_S
-    while time.monotonic() < deadline:
-      codes = [p.poll() for p in procs]
-      if all(code is not None for code in codes) or any(codes):
-        break  # Done, or one process failed and its peer may wait forever.
-      time.sleep(0.2)
-  finally:
-    for p in procs:
-      if p.poll() is None:
-        p.kill()
-        p.wait()
-  if any(p.returncode for p in procs):
-    tails = []
-    for process_id, path in enumerate(log_paths):
-      with open(path, encoding='utf-8', errors='replace') as f:
-        tails.append(f'--- process {process_id} ---\n{f.read()[-3000:]}')
-    raise AssertionError('2-process job failed or hung:\n' + '\n'.join(tails))
-  results = []
-  for process_id in range(2):
-    path = os.path.join(out_dir, f'process{process_id}.json')
-    with open(path, encoding='utf-8') as f:
-      results.append(json.load(f))
-  return results
-
-
+@absltest.skipIf(
+    not multiprocess_test_utils.forkserver_available(),
+    'the 2-process job requires the forkserver start method',
+)
 class PerHostDataExhaustionTest(absltest.TestCase):
   """Running out of data on 2 CPU processes (gloo collectives)."""
 
   def test_processes_stop_together(self):
-    with tempfile.TemporaryDirectory() as out_dir:
-      results = _run_sync_job(out_dir, {'equal': [3, 3], 'unequal': [3, 2]})
+    results = multiprocess_test_utils.run_jax_processes(
+        _run_sync_child,
+        num_processes=2,
+        num_cpu_devices=1,
+        kwargs={'scenarios': {'equal': [3, 3], 'unequal': [3, 2]}},
+    )
     for scenario, steps in (('equal', 3), ('unequal', 2)):
       # Every collective is reached by both processes at the same point:
       # one train step and one metrics reduction per global step, then the
@@ -966,7 +892,4 @@ class RLLearnerTest(parameterized.TestCase):
       )
 
 if __name__ == '__main__':
-  if _SYNC_CHILD_ENV in os.environ:
-    _run_sync_child(json.loads(os.environ[_SYNC_CHILD_ENV]))
-  else:
-    absltest.main()
+  absltest.main()

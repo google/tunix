@@ -36,14 +36,11 @@ import contextlib
 import inspect
 import json
 import os
-import socket
-import subprocess
-import sys
 import tempfile
 import threading
 import time
-import traceback
 import types
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -53,9 +50,8 @@ from tunix.rl import common
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.sft import metrics_logger
 from tunix.sft import utils as sft_utils
+from tunix.tests import multiprocess_test_utils
 
-# Tells a test process that it is one process of a 2-process job.
-_CHILD_ENV = "TUNIX_PER_HOST_METRICS_TEST_CHILD"
 _NUM_PROCESSES = 2
 _TRAIN_STEPS = 2
 _REF_LOGPS_ATOL = 1e-4
@@ -290,17 +286,9 @@ class RLEngineCrossProcessMetricsTest(absltest.TestCase):
     self.assertIn("Rollout string metric prompts (process", output)
 
 
-def _run_child():
+def _run_child(process_id: int, **args: Any) -> None:
   """One process of a 2-process per-host job (see `_run_job`)."""
-  args = json.loads(os.environ[_CHILD_ENV])
-  import jax  # pylint: disable=g-import-not-at-top
-
-  jax.config.update("jax_cpu_collectives_implementation", "gloo")
-  jax.distributed.initialize(
-      f"localhost:{args['port']}",
-      num_processes=_NUM_PROCESSES,
-      process_id=args["process_id"],
-  )
+  args["process_id"] = process_id
   if args["job"] == "reshard":
     _run_reshard_child(args)
   else:
@@ -706,12 +694,6 @@ def _run_learner_child(args):
     )
 
 
-def _free_port() -> int:
-  with socket.socket() as s:
-    s.bind(("localhost", 0))
-    return s.getsockname()[1]
-
-
 # Per-job child arguments.
 _JOBS = {
     # Global metrics: one micro-batch per global step, no reference model.
@@ -748,69 +730,18 @@ def _run_job(
     job: str = "metrics",
 ) -> list[dict]:
   """Runs a 2-process host-local job on CPU (gloo collectives)."""
-  port = _free_port()
-  env = {
-      k: v
-      for k, v in os.environ.items()
-      if k.lower() not in ("http_proxy", "https_proxy", "no_proxy")
-  }
-  repo_root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-  env.update(
-      JAX_PLATFORMS="cpu",
-      XLA_FLAGS="--xla_force_host_platform_device_count=2",
-      PYTHONPATH=os.pathsep.join(
-          [os.path.abspath(repo_root), env.get("PYTHONPATH", "")]
-      ),
-  )
-  procs, log_paths = [], []
-  timed_out = False
-  try:
-    for process_id in range(_NUM_PROCESSES):
-      env[_CHILD_ENV] = json.dumps({
-          "process_id": process_id,
-          "port": port,
+  multiprocess_test_utils.run_jax_processes(
+      _run_child,
+      num_processes=_NUM_PROCESSES,
+      num_cpu_devices=2,
+      kwargs={
           "out_dir": out_dir,
           "disable_reduction": disable_reduction,
           "job": job,
           **_JOBS[job],
-      })
-      # Output goes to a file, so a chatty child never blocks on a full pipe.
-      log_paths.append(os.path.join(out_dir, f"process{process_id}.log"))
-      with open(log_paths[-1], "w", encoding="utf-8") as log:
-        procs.append(
-            subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__)],
-                env=dict(env),
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
-        )
-    deadline = time.monotonic() + _JOB_TIMEOUT_S
-    while True:
-      codes = [p.poll() for p in procs]  # Polls every process.
-      if all(code is not None for code in codes):
-        break
-      if any(codes):
-        break  # One process failed; its peer may wait in a collective.
-      if time.monotonic() > deadline:
-        timed_out = True
-        break
-      time.sleep(0.5)
-  finally:
-    for p in procs:
-      if p.poll() is None:
-        p.kill()
-        p.wait()
-  if timed_out or any(p.returncode for p in procs):
-    tails = []
-    for process_id, (p, path) in enumerate(zip(procs, log_paths)):
-      with open(path, encoding="utf-8", errors="replace") as f:
-        tails.append(
-            f"--- process {process_id} (exit code {p.returncode}) ---\n"
-            + f.read()[-3000:]
-        )
-    reason = f"timed out after {_JOB_TIMEOUT_S}s" if timed_out else "failed"
-    raise AssertionError(f"host-local job {reason}:\n" + "\n".join(tails))
+      },
+      timeout_s=_JOB_TIMEOUT_S,
+  )
   results = []
   for process_id in range(_NUM_PROCESSES):
     with open(
@@ -858,6 +789,10 @@ def _reference(results, mode: str) -> dict[str, list[float]]:
   return ref
 
 
+@absltest.skipIf(
+    not multiprocess_test_utils.forkserver_available(),
+    "2-process jobs require the forkserver start method",
+)
 class HostLocalLearnerMetricsTest(absltest.TestCase):
 
   def test_process0_exports_global_metrics_and_training_is_unchanged(self):
@@ -916,6 +851,10 @@ class HostLocalLearnerMetricsTest(absltest.TestCase):
       np.testing.assert_array_equal(got, want)
 
 
+@absltest.skipIf(
+    not multiprocess_test_utils.forkserver_available(),
+    "2-process jobs require the forkserver start method",
+)
 class HostLocalLogpsTest(absltest.TestCase):
 
   def test_reference_logps_score_each_process_own_rows(self):
@@ -966,6 +905,10 @@ class HostLocalLogpsTest(absltest.TestCase):
     )
 
 
+@absltest.skipIf(
+    not multiprocess_test_utils.forkserver_available(),
+    "2-process jobs require the forkserver start method",
+)
 class MultiControllerPublishTest(absltest.TestCase):
 
   def test_publish_to_host_local_devices_is_bit_exact(self):
@@ -984,15 +927,4 @@ class MultiControllerPublishTest(absltest.TestCase):
 
 
 if __name__ == "__main__":
-  if _CHILD_ENV in os.environ:
-    exit_code = 0
-    try:
-      _run_child()
-    except Exception:  # pylint: disable=broad-exception-caught
-      traceback.print_exc()
-      exit_code = 1
-    sys.stdout.flush()
-    sys.stderr.flush()
-    # Skip the distributed shutdown barrier; the peer may already be gone.
-    os._exit(exit_code)
   absltest.main()
