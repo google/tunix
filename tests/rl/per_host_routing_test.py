@@ -20,11 +20,11 @@ import copy
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import random
 import string
-import subprocess
-import sys
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -189,6 +189,24 @@ def _inputs_digest(case, inputs):
       sort_keys=True,
   )
   return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _send_route_digest(calibration_json: str, sender) -> None:
+  """Sends a digest of routing decisions and `hash("tunix")` (in a process)."""
+  rng = random.Random(0)
+  out = []
+  for n in (2, 8, 32):
+    hist = {}
+    prompts = ["q%d " % i + "x" * rng.randint(400, 3600) for i in range(64)]
+    for prompt in prompts:
+      hist[routing.prompt_key(prompt)] = [3, rng.uniform(500, 6000), 0.0]
+    cal = json.loads(calibration_json)
+    cal["history"] = hist
+    for policy in routing.POLICIES:
+      out.append(routing.route_indices(prompts, n, 4, cal, 7, policy)[0])
+  digest = hashlib.sha256(json.dumps(out).encode()).hexdigest()
+  sender.send((digest, hash("tunix")))
+  sender.close()
 
 
 def _calibration(**overrides):
@@ -403,45 +421,25 @@ class PlannerInvariantsTest(parameterized.TestCase):
       self.assertEqual(a, b)
 
   def test_deterministic_across_hash_seeds(self):
-    # Loads the module file directly: it only needs the standard library.
-    code = """
-import hashlib, importlib.util, json, random, sys
-spec = importlib.util.spec_from_file_location("r", sys.argv[1])
-r = importlib.util.module_from_spec(spec)
-sys.modules["r"] = r
-spec.loader.exec_module(r)
-rng = random.Random(0)
-out = []
-for n in (2, 8, 32):
-  hist = {}
-  prompts = ["q%d " % i + "x" * rng.randint(400, 3600) for i in range(64)]
-  for p in prompts:
-    hist[r.prompt_key(p)] = [3, rng.uniform(500, 6000), 0.0]
-  cal = json.loads(sys.argv[2])
-  cal["history"] = hist
-  for policy in r.POLICIES:
-    out.append(r.route_indices(prompts, n, 4, cal, 7, policy)[0])
-print(hashlib.sha256(json.dumps(out).encode()).hexdigest())
-"""
-    digests = set()
+    # Every process gets its own fresh interpreter (spawn), started with its
+    # own PYTHONHASHSEED, so string hashing differs between them.
+    ctx = multiprocessing.get_context("spawn")
+    results = []
     for hash_seed in ("0", "1", "12345"):
-      env = dict(os.environ, PYTHONHASHSEED=hash_seed)
-      digests.add(
-          subprocess.run(
-              [
-                  sys.executable,
-                  "-c",
-                  code,
-                  routing.__file__,
-                  json.dumps(_calibration()),
-              ],
-              env=env,
-              check=True,
-              capture_output=True,
-              text=True,
-          ).stdout
-      )
-    self.assertLen(digests, 1)
+      receiver, sender = ctx.Pipe(duplex=False)
+      with mock.patch.dict(os.environ, PYTHONHASHSEED=hash_seed):
+        process = ctx.Process(
+            target=_send_route_digest,
+            args=(json.dumps(_calibration()), sender),
+        )
+        process.start()
+      sender.close()
+      results.append(receiver.recv())
+      process.join(timeout=120)
+      self.assertEqual(process.exitcode, 0)
+    digests, hashes = zip(*results)
+    self.assertGreater(len(set(hashes)), 1)  # The seeds did take effect.
+    self.assertLen(set(digests), 1)
 
   def test_calibrated_ignores_batch_order(self):
     rng = random.Random(4)
