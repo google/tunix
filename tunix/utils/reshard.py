@@ -472,7 +472,9 @@ def _multicontroller_reshard(
 
   A chunk is waited for only before the next chunk is gathered, so at most one
   chunk is replicated at a time. With `donate`, a source array is deleted once
-  every chunk that reads it is placed, unless `jax.device_put` also moves it.
+  every chunk that reads it is placed, unless `jax.device_put` also moves it
+  or a placed leaf shares its buffers (a replicated target can reuse the
+  buffers of an already replicated source leaf).
 
   Args:
     source: The pytree to reshard.
@@ -512,7 +514,11 @@ def _multicontroller_reshard(
           for x in chunk_leaves
           if free_after[id(x)] == k and moved_uses[id(x)] == uses[id(x)]
       }
-      delete_unaliased(list(freed.values()), keep=placed)
+      # Every leaf placed so far, not only this chunk's: a replicated target
+      # of an earlier chunk may alias a source array this chunk frees.
+      delete_unaliased(
+          list(freed.values()), keep=[y for y in outs if y is not None]
+      )
   return jax.tree.unflatten(treedef, outs)
 
 
