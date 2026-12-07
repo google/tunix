@@ -176,6 +176,39 @@ class ReshardTest(absltest.TestCase):
     self.assertEqual(resharded['w'].sharding, replicated)
     np.testing.assert_array_equal(np.asarray(resharded['w']), expected)
 
+  def test_pathways_tpu_v4_on_device_jit_reshard_and_plan_cache(self):
+    reshard._PATHWAYS_JIT_RESHARD_CACHE.clear()
+    mesh = sharding.Mesh(
+        np.array(jax.devices()[:4]).reshape(2, 2), ('fsdp', 'tp')
+    )
+    src = jax.device_put(
+        jnp.arange(16.0, dtype=jnp.bfloat16).reshape(4, 4),
+        sharding.NamedSharding(mesh, sharding.PartitionSpec('fsdp', None)),
+    )
+    dst_sharding = {
+        'w': sharding.NamedSharding(mesh, sharding.PartitionSpec(None, 'tp'))
+    }
+    fake_v4_dev = mock.Mock(device_kind='TPU v4')
+    with mock.patch.dict(os.environ, {'JAX_PLATFORMS': 'proxy'}, clear=False):
+      with mock.patch.object(jax, 'devices', return_value=[fake_v4_dev]):
+        self.assertTrue(reshard._use_on_device_jit_reshard())
+        fn = reshard._get_reshard_fn_pathwaysutils(
+            cache_resharding_plans=True,
+            donate=False,
+            use_experimental_pre_reshard=True,
+        )
+    out1 = fn({'w': src}, dst_sharding)
+    self.assertEqual(len(reshard._PATHWAYS_JIT_RESHARD_CACHE), 1)
+    # Rebuilding an equivalent sharding pytree must hit the same cached plan.
+    dst_sharding_2 = {
+        'w': sharding.NamedSharding(mesh, sharding.PartitionSpec(None, 'tp'))
+    }
+    out2 = fn({'w': src}, dst_sharding_2)
+    self.assertEqual(len(reshard._PATHWAYS_JIT_RESHARD_CACHE), 1)
+    self.assertEqual(out2['w'].sharding, dst_sharding['w'])
+    np.testing.assert_array_equal(np.asarray(out1['w']), np.asarray(src))
+    np.testing.assert_array_equal(np.asarray(out2['w']), np.asarray(src))
+
 
 if __name__ == '__main__':
   absltest.main()

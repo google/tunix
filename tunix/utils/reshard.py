@@ -79,22 +79,104 @@ def callback_on_ready(
 #
 
 
+_PATHWAYS_JIT_CACHE_MAXSIZE = 32
+_PATHWAYS_JIT_RESHARD_CACHE: dict[Any, Callable[[Any], Any]] = {}
+
+
+def _use_on_device_jit_reshard() -> bool:
+  """Returns True when Pathways should use cached on-device jax.jit resharding.
+
+  Pathways experimental sidechannel resharding targets TPU v5p+ primitives. On
+  Cloud TPU v4 (or when TUNIX_PATHWAYS_JIT_RESHARD=1 is set), an identity
+  jax.jit with out_shardings reshards directly across TPU HBM/ICI/DCN without
+  staging full model weights through driver host memory.
+  """
+  env_override = os.getenv('TUNIX_PATHWAYS_JIT_RESHARD', '').strip().lower()
+  if env_override in ('1', 'true', 'yes'):
+    return True
+  if env_override in ('0', 'false', 'no'):
+    return False
+  try:
+    return any(
+        'TPU v4' in getattr(dev, 'device_kind', '') for dev in jax.devices()
+    )
+  except Exception:  # pylint: disable=broad-exception-caught
+    return False
+
+
+def _make_jit_reshard_cache_key(
+    sharding: Any,
+    donate: bool,
+) -> Any:
+  """Builds a hashable cache key for a target sharding pytree."""
+  treedef = jax.tree_util.tree_structure(sharding)
+  leaves = tuple(jax.tree_util.tree_leaves(sharding))
+  return (treedef, leaves, donate)
+
+
+def _get_on_device_jit_reshard_fn(
+    *,
+    cache_resharding_plans: bool,
+    donate: bool,
+) -> Callable[[Any, Any], Any]:
+  """Returns an on-device jax.jit reshard function safe for Cloud TPU v4."""
+
+  def reshard_fn(
+      x: Any,
+      sharding: jax.sharding.Sharding | Any,
+  ):
+    fn = None
+    key = None
+    if cache_resharding_plans:
+      try:
+        key = _make_jit_reshard_cache_key(sharding, donate)
+        fn = _PATHWAYS_JIT_RESHARD_CACHE.get(key)
+      except TypeError:
+        key = None
+    if fn is None:
+      donate_argnums = (0,) if donate else ()
+      fn = jax.jit(
+          lambda s: s,
+          out_shardings=sharding,
+          donate_argnums=donate_argnums,
+      )
+      if cache_resharding_plans and key is not None:
+        if len(_PATHWAYS_JIT_RESHARD_CACHE) >= _PATHWAYS_JIT_CACHE_MAXSIZE:
+          _PATHWAYS_JIT_RESHARD_CACHE.pop(
+              next(iter(_PATHWAYS_JIT_RESHARD_CACHE))
+          )
+        _PATHWAYS_JIT_RESHARD_CACHE[key] = fn
+    return fn(x)
+
+  return reshard_fn
+
+
 def _get_reshard_fn_pathwaysutils(
     *,
     cache_resharding_plans: bool,
     donate: bool,
     use_experimental_pre_reshard: bool,
 ):
-  """Returns a reshard function using pathwaysutils.
+  """Returns a reshard function using pathwaysutils (or jax.jit on TPU v4).
 
   Args:
     cache_resharding_plans: Whether to cache resharding plans.
     donate: Whether to donate the input buffer.
-    use_experimental_pre_reshard: Ignored.
+    use_experimental_pre_reshard: Whether to use experimental pre-reshard.
 
   Returns:
     A reshard function.
   """
+  if 'proxy' in os.getenv('JAX_PLATFORMS', '') and _use_on_device_jit_reshard():
+    logging.info(
+        'Using cached on-device jax.jit Pathways resharding (Cloud TPU v4 /'
+        ' TUNIX_PATHWAYS_JIT_RESHARD).'
+    )
+    return _get_on_device_jit_reshard_fn(
+        cache_resharding_plans=cache_resharding_plans,
+        donate=donate,
+    )
+
   # This import is expected to fail sometimes internally if pathwaysutils is
   # not linked to the binary.
   try:
@@ -115,8 +197,6 @@ def _get_reshard_fn_pathwaysutils(
         x: Any,
         sharding: jax.sharding.Sharding | Any,
     ):
-
-      # TODO(b/476149699): Migrate to new API once it's verified.
       if use_experimental_pre_reshard:
         in_sharding = jax.tree_util.tree_map(
             lambda x: x.sharding,
