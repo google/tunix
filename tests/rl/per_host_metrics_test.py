@@ -24,7 +24,7 @@ process's own rows, with separate actor and rollout meshes, and that the
 multi-controller weight publish to host-local devices is bit-exact.
 
 The 2-process jobs need the whole host-local stack: `tunix.utils.mesh`
-(`create_host_local_mesh`), `tunix.perf.metrics`
+(`create_host_local_mesh`), `tunix.perf.metrics_reduction`
 (`reduce_metrics_across_processes`), `tunix.sft.sharding_utils`
 (`shard_input(..., leading_dim_factor=...)`), the per-host `RLLearner` and the
 multi-controller path of `tunix.utils.reshard`.
@@ -48,7 +48,7 @@ from unittest import mock
 
 from absl.testing import absltest
 import numpy as np
-from tunix.perf import metrics as perf_metrics
+from tunix.perf import metrics_reduction
 from tunix.rl import common
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.sft import metrics_logger
@@ -83,7 +83,7 @@ class _Opaque:
 
 
 class _GlobalMetrics(dict):
-  """Stands in for `perf_metrics.GlobalMetrics` in the unit tests."""
+  """Stands in for `metrics_reduction.GlobalMetrics` in the unit tests."""
 
 
 def _engine(host_local: bool):
@@ -104,7 +104,7 @@ def _engine(host_local: bool):
 
 @contextlib.contextmanager
 def _two_processes(remote=None, dropped=()):
-  """Fakes `perf_metrics.reduce_metrics_across_processes` for 2 processes.
+  """Fakes `metrics_reduction.reduce_metrics_across_processes` for 2 processes.
 
   This process is process 0; `remote` holds what process 1 passes. A name
   gets the values of both processes in process order, with the reducer of the
@@ -135,12 +135,11 @@ def _two_processes(remote=None, dropped=()):
       new_callable=mock.PropertyMock,
       return_value=True,
   ), mock.patch.object(
-      perf_metrics, "GlobalMetrics", _GlobalMetrics, create=True
+      metrics_reduction, "GlobalMetrics", _GlobalMetrics
   ), mock.patch.object(
-      perf_metrics,
+      metrics_reduction,
       "reduce_metrics_across_processes",
       reduce_metrics_across_processes,
-      create=True,
   ):
     yield calls
 
@@ -180,7 +179,7 @@ class RLEngineCrossProcessMetricsTest(absltest.TestCase):
     engine.buffer_metrics({"rewards/mean": (np.array([1.0, 3.0]), np.mean)})
     engine.global_steps = 1
     with mock.patch.object(
-        perf_metrics, "reduce_metrics_across_processes", create=True
+        metrics_reduction, "reduce_metrics_across_processes"
     ) as reduce_metrics_across_processes:
       engine.reduce_metrics_across_processes()
       engine.reduce_metrics_across_processes(include_current=True)
@@ -485,13 +484,15 @@ def _run_learner_child(args):
 
   # Every reduction is one collective: record the thread each one ran on.
   gather_threads = []
-  reduce_metrics_across_processes = perf_metrics.reduce_metrics_across_processes
+  reduce_metrics_across_processes = (
+      metrics_reduction.reduce_metrics_across_processes
+  )
 
   def recording_reduce(metrics):
     gather_threads.append(threading.current_thread().name)
     return reduce_metrics_across_processes(metrics)
 
-  perf_metrics.reduce_metrics_across_processes = recording_reduce
+  metrics_reduction.reduce_metrics_across_processes = recording_reduce
   if args["disable_reduction"]:
     rl_engine_lib.RLEngine.reduce_metrics_across_processes = (
         lambda self, include_current=False: None

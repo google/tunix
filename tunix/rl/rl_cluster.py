@@ -47,6 +47,7 @@ from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.experimental.rollout import vanilla_rollout as vanilla_rollout_v2
 from tunix.generate import tokenizer_adapter
 from tunix.perf import metrics as perf_metrics
+from tunix.perf import metrics_reduction
 from tunix.perf import trace as perf_trace
 from tunix.perf.experimental import constants as perf_constants
 from tunix.perf.experimental import tracer as perf_tracer_v2
@@ -185,7 +186,7 @@ def _process_local_rows(
 
 def _merge_reduced_metrics(
     metrics: MetricsT, reduced: dict[str, Any]
-) -> perf_metrics.GlobalMetrics:
+) -> metrics_reduction.GlobalMetrics:
   """One buffer's metrics, with the global values of its reducible metrics.
 
   Args:
@@ -197,7 +198,7 @@ def _merge_reduced_metrics(
     The metrics without a reducer as buffered, then the reduced metrics. A
     reducible metric missing from `reduced` is dropped (on every process).
   """
-  global_metrics = perf_metrics.GlobalMetrics()
+  global_metrics = metrics_reduction.GlobalMetrics()
   for name, entry in metrics.items():
     if entry[1] is None:
       global_metrics[name] = entry
@@ -1178,7 +1179,7 @@ class RLEngine:
     """Log metrics."""
     cross_process = self.is_host_local_rollout
     unreduced = cross_process and not isinstance(
-        metrics_buffer.metrics, perf_metrics.GlobalMetrics
+        metrics_buffer.metrics, metrics_reduction.GlobalMetrics
     )
     skipped = []
     for metric_name, (value, op) in metrics_buffer.metrics.items():
@@ -1272,7 +1273,7 @@ class RLEngine:
     pending = {}
     occurrences = collections.Counter()
     for buf in self._buffered_train_metrics + self._buffered_eval_metrics:
-      if isinstance(buf.metrics, perf_metrics.GlobalMetrics) or (
+      if isinstance(buf.metrics, metrics_reduction.GlobalMetrics) or (
           not include_current and buf.global_steps >= self.global_steps
       ):
         continue
@@ -1291,10 +1292,10 @@ class RLEngine:
     metrics, ...) of its own rows, and a buffer is only logged once its
     reducible metrics (those with a reducer) hold the values of every process.
     This reduces every buffered, not yet reduced step with one call of
-    `tunix.perf.metrics.reduce_metrics_across_processes`, which documents how
-    each reducer combines the processes' values and which metrics it drops.
-    Metrics without a reducer (prompts, completions, trajectory ids, perf
-    timings) stay host-local.
+    `tunix.perf.metrics_reduction.reduce_metrics_across_processes`, which
+    documents how each reducer combines the processes' values and which
+    metrics it drops. Metrics without a reducer (prompts, completions,
+    trajectory ids, perf timings) stay host-local.
 
     This is a collective: every process must call it at the same point, on
     the main thread, after the step's rollouts and train steps. Logging (also
@@ -1318,7 +1319,7 @@ class RLEngine:
     }
     reduced = {key: {} for key in pending}
     remote_only = set()
-    for flat_name, entry in perf_metrics.reduce_metrics_across_processes(
+    for flat_name, entry in metrics_reduction.reduce_metrics_across_processes(
         reducible
     ).items():
       mode, step, occurrence, name = flat_name.split("/", 3)
