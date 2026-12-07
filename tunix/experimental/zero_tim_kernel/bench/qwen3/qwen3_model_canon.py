@@ -1486,10 +1486,6 @@ def _canonical_online_attention_local(
   _, s, kh, _ = key_proj.shape
   g = qh // kh
 
-  q_grouped = query_proj.reshape(b, t, kh, g, d).transpose(0, 2, 3, 1, 4)
-  k_grouped = key_proj.transpose(0, 2, 1, 3)  # [B, KH, S, D]
-  v_grouped = value_proj.transpose(0, 2, 1, 3)  # [B, KH, S, D]
-
   if attn_mask is not None:
     mask_bts = attn_mask.astype(jnp.bool_)
   else:
@@ -1504,6 +1500,23 @@ def _canonical_online_attention_local(
     seg_mask = segment_ids[:, :, None] == segment_ids[:, None, :]
     mask_bts = jnp.logical_and(mask_bts, seg_mask)
 
+  if canon_attention.packed_decode_admits(t, g):
+    # Decode-sized launch: all G * T rows of a KV head in one packed tile,
+    # K / V read in place from the cache layout (bitwise the grouped kernel's
+    # rows; see `canon_attention.flash_fwd_pallas_decode`).
+    return canon_attention.attention_decode(
+        query_proj,
+        key_proj,
+        value_proj,
+        mask_bts,
+        scale=scale,
+        kv_block_size=kv_block_size,
+        interpret=interpret,
+    )
+
+  q_grouped = query_proj.reshape(b, t, kh, g, d).transpose(0, 2, 3, 1, 4)
+  k_grouped = key_proj.transpose(0, 2, 1, 3)  # [B, KH, S, D]
+  v_grouped = value_proj.transpose(0, 2, 1, 3)  # [B, KH, S, D]
   out = canon_attention.attention_core(
       q_grouped,
       k_grouped,
