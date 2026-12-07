@@ -33,6 +33,7 @@ import numpy as np
 from examples.swarm_r2orch import paper_eval
 from examples.swarm_r2orch import paper_fp32_director
 from examples.swarm_r2orch import paper_retrieval
+from examples.swarm_r2orch import paper_services
 from examples.swarm_r2orch import paper_serving
 from examples.swarm_r2orch import paper_trainer
 from tunix.dist_rl.swarm import contracts as swarm_contracts
@@ -46,7 +47,7 @@ class TpuSlicePartition:
   train_mesh: jax.sharding.Mesh
   retrieval_devices: list[Any]
   director_mesh: jax.sharding.Mesh
-  worker_mesh: jax.sharding.Mesh
+  worker_mesh: jax.sharding.Mesh | None
 
 
 def _maybe_init_pathways() -> None:
@@ -68,12 +69,23 @@ def _sort_devices_by_z_slab(devs: list[Any]) -> list[Any]:
   return devs
 
 
-def partition_tpu_devices(devices: list[Any] | None = None) -> TpuSlicePartition:
+def partition_tpu_devices(
+    devices: list[Any] | None = None,
+    *,
+    external_worker: bool = False,
+    external_retrieval: bool = False,
+) -> TpuSlicePartition:
   _maybe_init_pathways()
   raw_devs = list(devices) if devices is not None else list(jax.devices())
   devs = _sort_devices_by_z_slab(raw_devs)
   n = len(devs)
-  if n >= 256:
+  if external_worker and external_retrieval:
+    if n < 8:
+      raise ValueError(f"Driver TPU layout requires >= 8 chips, got {n}")
+    n_train = max(4, (n // 2 // 4) * 4)
+    n_ret = 0
+    n_dir = n - n_train
+  elif n >= 256:
     # Contiguous z-slabs on 4x8x8 (32 chips per z-plane): 1 + 1 + 2 + 4 = 8 planes
     n_train, n_ret, n_dir = 32, 32, 64
   elif n >= 128:
@@ -90,14 +102,17 @@ def partition_tpu_devices(devices: list[Any] | None = None) -> TpuSlicePartition
   ret_devs = devs[n_train : n_train + n_ret]
   dir_start = n_train + n_ret
   dir_devs = np.asarray(devs[dir_start : dir_start + n_dir]).reshape(n_dir, 1)
-  wrk_devs = np.asarray(devs[dir_start + n_dir :]).reshape(
-      n - dir_start - n_dir, 1
+  wrk_slice = devs[dir_start + n_dir :]
+  wrk_mesh = (
+      jax.sharding.Mesh(np.asarray(wrk_slice).reshape(len(wrk_slice), 1), ("fsdp", "tp"))
+      if wrk_slice
+      else None
   )
   return TpuSlicePartition(
       train_mesh=jax.sharding.Mesh(train_devs, ("fsdp", "tp")),
       retrieval_devices=ret_devs,
       director_mesh=jax.sharding.Mesh(dir_devs, ("fsdp", "tp")),
-      worker_mesh=jax.sharding.Mesh(wrk_devs, ("fsdp", "tp")),
+      worker_mesh=wrk_mesh,
   )
 
 
@@ -110,6 +125,10 @@ def render_paper_toml(
     rollout_workers: int,
     vllm_port: int = 18600,
     retrieval_port: int = 18610,
+    output_ceiling: int = 4096,
+    rollout_wall_time_s: float = 1800.0,
+    external_worker_urls: list[str] | None = None,
+    external_retrieval_url: str = "",
 ) -> Path:
   src_toml = upstream_root / "configs" / "r2orch.toml"
   text = src_toml.read_text(encoding="utf-8")
@@ -131,15 +150,27 @@ def render_paper_toml(
       f'seed_skills_path = "{upstream_root}/configs/skills/seed_cards.json"',
   )
   text = text.replace("rollout_workers = 120", f"rollout_workers = {int(rollout_workers)}")
-  text = text.replace("aime_rollout_wall_time_s = 360.0", "aime_rollout_wall_time_s = 1800.0")
-  text = text.replace("alfworld_rollout_wall_time_s = 360.0", "alfworld_rollout_wall_time_s = 1800.0")
-  text = text.replace("rollout_wall_time_s = 400.0", "rollout_wall_time_s = 1200.0")
+  wt = float(rollout_wall_time_s)
+  text = text.replace("aime_rollout_wall_time_s = 360.0", f"aime_rollout_wall_time_s = {wt:.1f}")
+  text = text.replace("alfworld_rollout_wall_time_s = 360.0", f"alfworld_rollout_wall_time_s = {wt:.1f}")
+  text = text.replace("rollout_wall_time_s = 400.0", f"rollout_wall_time_s = {wt:.1f}")
   text = text.replace("timeout_s = 600.0", "timeout_s = 1800.0")
   text = text.replace("timeout_s = 360.0", "timeout_s = 1800.0")
+  text = text.replace("max_tokens = 4096", f"max_tokens = {int(output_ceiling)}")
   text = text.replace("vllm_port = 18600", f"vllm_port = {int(vllm_port)}")
   text = text.replace("127.0.0.1:18600", f"127.0.0.1:{int(vllm_port)}")
   text = text.replace("retrieval_port = 18610", f"retrieval_port = {int(retrieval_port)}")
-  text = text.replace("127.0.0.1:18610", f"127.0.0.1:{int(retrieval_port)}")
+  if external_retrieval_url:
+    text = text.replace(
+        f"http://127.0.0.1:18610/retrieve", external_retrieval_url.strip()
+    )
+  else:
+    text = text.replace("127.0.0.1:18610", f"127.0.0.1:{int(retrieval_port)}")
+  if external_worker_urls:
+    shard_tables, routing_hdr = paper_services.format_external_worker_toml(
+        external_worker_urls, data_root, output_ceiling
+    )
+    text = text.replace("[runtime_routing]", shard_tables + routing_hdr, 1)
   out_path = run_root / "r2orch_tpu.toml"
   out_path.parent.mkdir(parents=True, exist_ok=True)
   out_path.write_text(text, encoding="utf-8")
@@ -147,7 +178,7 @@ def render_paper_toml(
 
 
 def configure_paper_environment(
-    data_root: Path, upstream_root: Path, *, output_ceiling: int = 12288
+    data_root: Path, upstream_root: Path, *, output_ceiling: int = 4096
 ) -> None:
   src_dir = str(upstream_root / "src")
   if src_dir not in sys.path:
@@ -202,31 +233,35 @@ def _build_worker_and_director_samplers(
     unlink_staged_safetensors: bool,
 ) -> tuple[Any, Any]:
   need_vllm_base = (
-      worker_backend == "vllm"
+      (part.worker_mesh is not None and worker_backend == "vllm")
       or director_fidelity.mode != swarm_contracts.ServingFidelityMode.FP32_NATIVE
   )
   base_bf16 = hub.merged_state_for_vllm("solver") if need_vllm_base else None
-  if worker_backend == "fp32_native":
-    worker_sampler: Any = paper_fp32_director.BatchingFp32DirectorSampler(
-        hub.base_state,
-        hf_tok,
-        list(part.worker_mesh.devices.flat),
-        eos_ids,
-        cache_size=max_model_len,
-        name="fp32-worker",
-    )
-  else:
-    worker_sampler = paper_serving.build_qwen3p5_vllm_sampler(
-        model_path,
-        hf_tok,
-        mesh=part.worker_mesh,
-        max_model_len=max_model_len,
-        hbm_utilization=hbm_utilization,
-        free_kv_cache_during_weight_sync=False,
-        return_logprobs=False,
-        eos_tokens=eos_ids,
-    )
-    worker_sampler.update_params(base_bf16)
+  fp32_cache_size = max(int(max_model_len) + 4608, 37376)
+  worker_sampler: Any = None
+  if part.worker_mesh is not None:
+    if worker_backend == "fp32_native":
+      worker_sampler = paper_fp32_director.BatchingFp32DirectorSampler(
+          hub.base_state,
+          hf_tok,
+          list(part.worker_mesh.devices.flat),
+          eos_ids,
+          cache_size=fp32_cache_size,
+          return_logprobs=False,
+          name="fp32-worker",
+      )
+    else:
+      worker_sampler = paper_serving.build_qwen3p5_vllm_sampler(
+          model_path,
+          hf_tok,
+          mesh=part.worker_mesh,
+          max_model_len=max_model_len,
+          hbm_utilization=hbm_utilization,
+          free_kv_cache_during_weight_sync=False,
+          return_logprobs=False,
+          eos_tokens=eos_ids,
+      )
+      worker_sampler.update_params(base_bf16)
   if unlink_staged_safetensors:
     for sf in model_path.glob("*.safetensors"):
       sf.unlink(missing_ok=True)
@@ -239,7 +274,7 @@ def _build_worker_and_director_samplers(
         hf_tok,
         list(part.director_mesh.devices.flat),
         eos_ids,
-        cache_size=max_model_len,
+        cache_size=fp32_cache_size,
         name="fp32-director",
     )
   else:
@@ -253,6 +288,8 @@ def _build_worker_and_director_samplers(
         eos_tokens=eos_ids,
     )
     director_sampler.update_params(base_bf16)
+  if worker_sampler is None:
+    worker_sampler = director_sampler
   return worker_sampler, director_sampler
 
 
@@ -267,6 +304,8 @@ def boot_tpu_services(
     director_fidelity: str = "fp32_native",
     worker_backend: str = "fp32_native",
     unlink_staged_safetensors: bool = False,
+    external_worker: bool = False,
+    external_retrieval: bool = False,
 ) -> dict[str, Any]:
   from transformers import AutoTokenizer  # pylint: disable=g-import-not-at-top
 
@@ -276,15 +315,19 @@ def boot_tpu_services(
   jinja_path = upstream_root / "configs" / "templates" / "director_append_only.jinja"
   dir_fidelity = _validate_r2orch_option5_ownership(model_path, director_fidelity)
 
-  part = partition_tpu_devices()
+  part = partition_tpu_devices(
+      external_worker=external_worker, external_retrieval=external_retrieval
+  )
+  wrk_n = part.worker_mesh.devices.size if part.worker_mesh is not None else 0
   print(
       f"[tpu-boot] chips={len(jax.devices())}"
       f" train={part.train_mesh.devices.size}"
       f" ret={len(part.retrieval_devices)}"
       f" director_devs={part.director_mesh.devices.size}"
-      f" worker_dp={part.worker_mesh.devices.size}"
+      f" worker_dp={wrk_n}"
       f" director_fidelity={dir_fidelity.mode.value}"
-      f" worker_backend={worker_backend}",
+      f" worker_backend={worker_backend}"
+      f" external_worker={external_worker} external_retrieval={external_retrieval}",
       flush=True,
   )
   hf_tok = AutoTokenizer.from_pretrained(str(model_path), trust_remote_code=True)
@@ -293,21 +336,23 @@ def boot_tpu_services(
   hub = paper_trainer.SharedTunixLearnerHub(model_path, mesh=part.train_mesh)
   print(f"[tpu-boot] loaded Qwen3.5-9B learner in {time.monotonic() - t0:.1f}s", flush=True)
 
-  t_ret = time.monotonic()
-  ret_server, retriever = paper_retrieval.start_tpu_retrieval_server(
-      wiki18_path,
-      e5_path,
-      port=retrieval_port,
-      tpu_devices=part.retrieval_devices,
-  )
-  print(
-      f"[tpu-boot] Wiki-18 ({retriever.total} passages) ready on :{retrieval_port}"
-      f" in {time.monotonic() - t_ret:.1f}s",
-      flush=True,
-  )
-  if unlink_staged_safetensors:
-    retriever.release_vectors_file(unlink=True)
-    print("[tpu-boot] freed staged Wiki-18 vectors (31 GiB) from tmpfs", flush=True)
+  ret_server, retriever = None, None
+  if part.retrieval_devices:
+    t_ret = time.monotonic()
+    ret_server, retriever = paper_retrieval.start_tpu_retrieval_server(
+        wiki18_path,
+        e5_path,
+        port=retrieval_port,
+        tpu_devices=part.retrieval_devices,
+    )
+    print(
+        f"[tpu-boot] Wiki-18 ({retriever.total} passages) ready on :{retrieval_port}"
+        f" in {time.monotonic() - t_ret:.1f}s",
+        flush=True,
+    )
+    if unlink_staged_safetensors:
+      retriever.release_vectors_file(unlink=True)
+      print("[tpu-boot] freed staged Wiki-18 vectors (31 GiB) from tmpfs", flush=True)
 
   t_vllm = time.monotonic()
   worker_sampler, director_sampler = _build_worker_and_director_samplers(
@@ -344,12 +389,13 @@ def boot_tpu_services(
   )
   t_warm = time.monotonic()
   warm_msgs = [{"role": "user", "content": "Reply with OK."}]
-  gw_state.handle_chat_completion({
-      "model": "r2orch-base",
-      "messages": warm_msgs,
-      "temperature": 0.3,
-      "max_tokens": 4,
-  })
+  if not external_worker:
+    gw_state.handle_chat_completion({
+        "model": "r2orch-base",
+        "messages": warm_msgs,
+        "temperature": 0.3,
+        "max_tokens": 4,
+    })
   gw_state.handle_chat_completion({
       "model": "r2orch-director",
       "messages": warm_msgs,
@@ -906,6 +952,11 @@ def _run_full_evaluations_body(
   }
   results: dict[str, Any] = {}
   if eval_base:
+    if (
+        gw_state.worker_sampler is gw_state.director_sampler
+        and hasattr(gw_state.director_sampler, "update_lora")
+    ):
+      gw_state.director_sampler.update_lora({}, 0.0)
     results["base_iid"] = paper_eval.evaluate_zero_skill_suites(
         cfg,
         tok,
@@ -1002,23 +1053,24 @@ def parse_cli() -> argparse.Namespace:
   p = argparse.ArgumentParser(description=__doc__)
   p.add_argument(
       "--mode",
-      choices=("preflight", "train", "eval", "backbone_eval"),
+      choices=("preflight", "train", "eval", "backbone_eval", "serve_worker", "serve_retrieval"),
       required=True,
   )
   p.add_argument("--data-root", type=Path, required=True)
-  p.add_argument("--upstream-root", type=Path, required=True)
-  p.add_argument("--run-root", type=Path, required=True)
+  p.add_argument("--upstream-root", type=Path, default=Path("/tmp"))
+  p.add_argument("--run-root", type=Path, default=Path("/tmp/r2orch_srv"))
   p.add_argument("--alfworld-python", default="/opt/r2orch_alfworld_venv/bin/python")
   p.add_argument("--cycles", type=int, default=200)
-  p.add_argument("--rollout-workers", type=int, default=96)
+  p.add_argument("--rollout-workers", type=int, default=120)
   p.add_argument("--eval-every", type=int, default=25)
-  p.add_argument("--eval-concurrency", type=int, default=48)
+  p.add_argument("--eval-concurrency", type=int, default=64)
   p.add_argument("--iid-runs", type=int, default=1)
   p.add_argument("--ood-runs", type=int, default=1)
   p.add_argument("--eval-base", action="store_true")
   p.add_argument("--eval-best-checkpoint", action="store_true")
   p.add_argument("--eval-limit", type=int, default=0)
-  p.add_argument("--output-ceiling", type=int, default=12288)
+  p.add_argument("--output-ceiling", type=int, default=4096)
+  p.add_argument("--rollout-wall-time-s", type=float, default=1800.0)
   p.add_argument("--async-next-cycle", action="store_true")
   p.add_argument("--skip-final-eval", action="store_true")
   p.add_argument("--hbm-utilization", type=float, default=0.56)
@@ -1034,6 +1086,12 @@ def parse_cli() -> argparse.Namespace:
   )
   p.add_argument("--pretrain-backbone-limit", type=int, default=0)
   p.add_argument("--unlink-staged-safetensors", action="store_true")
+  p.add_argument("--serve-host", default="0.0.0.0")
+  p.add_argument("--vllm-port", type=int, default=18600)
+  p.add_argument("--retrieval-port", type=int, default=18610)
+  p.add_argument("--external-worker-urls", default="")
+  p.add_argument("--external-retrieval-url", default="")
+  p.add_argument("--external-wait-timeout-s", type=float, default=1800.0)
   return p.parse_args()
 
 
@@ -1079,8 +1137,79 @@ def reconcile_resume_state(run_root: Path) -> None:
   _sanitize_incomplete_cycles_for_resume(Path(run_root), completed=done)
 
 
+def _run_train_mode(
+    args: argparse.Namespace,
+    rendered: Path,
+    hub: paper_trainer.SharedTunixLearnerHub,
+    gw_state: paper_serving.R2OrchTpuGatewayState,
+    run_r2orch_experiment: Any,
+) -> int:
+  gate_done = (args.run_root / "backbone_gate" / "backbone_gate_report.json").is_file()
+  if args.pretrain_backbone_limit > 0 and not gate_done:
+    gate_rep = run_backbone_alignment_gate(
+        rendered_toml=rendered,
+        upstream_root=args.upstream_root,
+        run_root=args.run_root,
+        gw_state=gw_state,
+        concurrency=min(args.eval_concurrency, 32),
+        max_tokens=args.output_ceiling,
+        limit_per_suite=args.pretrain_backbone_limit,
+        min_aime_acc=25.0,
+        min_math_hard_acc=55.0,
+    )
+    print("[pretrain-backbone-gate] PASS:", json.dumps(gate_rep), flush=True)
+  exp_args = build_selfplay_args(
+      rendered_toml=rendered,
+      upstream_root=args.upstream_root,
+      run_root=args.run_root,
+      cycles=args.cycles,
+      async_next_cycle=args.async_next_cycle,
+  )
+  tracker = _LiveMetricsAndHeldoutTracker(
+      run_root=args.run_root,
+      upstream_root=args.upstream_root,
+      rendered_toml=rendered,
+      eval_every=args.eval_every,
+      eval_concurrency=args.eval_concurrency,
+  )
+  rc = run_r2orch_experiment(exp_args, tracker)
+  if rc != 0 or args.skip_final_eval:
+    return rc
+  run_full_evaluations(
+      rendered_toml=rendered,
+      upstream_root=args.upstream_root,
+      run_root=args.run_root,
+      hub=hub,
+      gw_state=gw_state,
+      concurrency=args.eval_concurrency,
+      iid_runs=args.iid_runs,
+      ood_runs=args.ood_runs,
+      eval_base=args.eval_base,
+      limit_per_suite=args.eval_limit,
+      eval_best_checkpoint=args.eval_best_checkpoint,
+  )
+  return 0
+
+
 def main() -> int:
   args = parse_cli()
+  if args.mode == "serve_retrieval":
+    return paper_services.serve_retrieval_forever(
+        data_root=args.data_root,
+        host=args.serve_host,
+        port=args.retrieval_port,
+        unlink_staged_safetensors=args.unlink_staged_safetensors,
+    )
+  if args.mode == "serve_worker":
+    return paper_services.serve_worker_forever(
+        data_root=args.data_root,
+        upstream_root=args.upstream_root,
+        host=args.serve_host,
+        port=args.vllm_port,
+        unlink_staged_safetensors=args.unlink_staged_safetensors,
+    )
+  ext_workers = [u.strip() for u in args.external_worker_urls.split(",") if u.strip()]
+  ext_ret = args.external_retrieval_url.strip()
   reconcile_resume_state(args.run_root)
   configure_paper_environment(
       args.data_root, args.upstream_root, output_ceiling=args.output_ceiling
@@ -1091,15 +1220,27 @@ def main() -> int:
       run_root=args.run_root,
       alfworld_python=args.alfworld_python,
       rollout_workers=args.rollout_workers,
+      vllm_port=args.vllm_port,
+      retrieval_port=args.retrieval_port,
+      output_ceiling=args.output_ceiling,
+      rollout_wall_time_s=args.rollout_wall_time_s,
+      external_worker_urls=ext_workers or None,
+      external_retrieval_url=ext_ret,
   )
   services = boot_tpu_services(
       data_root=args.data_root,
       upstream_root=args.upstream_root,
+      vllm_port=args.vllm_port,
+      retrieval_port=args.retrieval_port,
       hbm_utilization=args.hbm_utilization,
       director_fidelity=args.director_fidelity,
       worker_backend=args.worker_backend,
       unlink_staged_safetensors=args.unlink_staged_safetensors,
+      external_worker=bool(ext_workers),
+      external_retrieval=bool(ext_ret),
   )
+  if ext_workers or ext_ret:
+    paper_services.wait_external_services(ext_workers, ext_ret, args.external_wait_timeout_s)
   hub: paper_trainer.SharedTunixLearnerHub = services["hub"]
   gw_state: paper_serving.R2OrchTpuGatewayState = services["gateway_state"]
 
@@ -1120,8 +1261,8 @@ def main() -> int:
   import r2orch.training_cycle as r2_cycle  # pylint: disable=g-import-not-at-top
 
   r2_training.TransformersGRPOTrainer = hub.factory  # type: ignore[assignment]
-  r2_cycle.R2ORCH_AIME_ROLLOUT_WALL_TIME_S = 1200.0
-  r2_cycle.R2ORCH_ALFWORLD_ROLLOUT_WALL_TIME_S = 1200.0
+  r2_cycle.R2ORCH_AIME_ROLLOUT_WALL_TIME_S = float(args.rollout_wall_time_s)
+  r2_cycle.R2ORCH_ALFWORLD_ROLLOUT_WALL_TIME_S = float(args.rollout_wall_time_s)
   run_r2orch_experiment = r2_cycle.run_r2orch_experiment
 
   if args.mode == "preflight":
@@ -1164,50 +1305,7 @@ def main() -> int:
     return 0
 
   if args.mode == "train":
-    gate_done = (args.run_root / "backbone_gate" / "backbone_gate_report.json").is_file()
-    if args.pretrain_backbone_limit > 0 and not gate_done:
-      gate_rep = run_backbone_alignment_gate(
-          rendered_toml=rendered,
-          upstream_root=args.upstream_root,
-          run_root=args.run_root,
-          gw_state=gw_state,
-          concurrency=min(args.eval_concurrency, 32),
-          max_tokens=args.output_ceiling,
-          limit_per_suite=args.pretrain_backbone_limit,
-          min_aime_acc=25.0,
-          min_math_hard_acc=55.0,
-      )
-      print("[pretrain-backbone-gate] PASS:", json.dumps(gate_rep), flush=True)
-    exp_args = build_selfplay_args(
-        rendered_toml=rendered,
-        upstream_root=args.upstream_root,
-        run_root=args.run_root,
-        cycles=args.cycles,
-        async_next_cycle=args.async_next_cycle,
-    )
-    tracker = _LiveMetricsAndHeldoutTracker(
-        run_root=args.run_root,
-        upstream_root=args.upstream_root,
-        rendered_toml=rendered,
-        eval_every=args.eval_every,
-        eval_concurrency=args.eval_concurrency,
-    )
-    rc = run_r2orch_experiment(exp_args, tracker)
-    if rc != 0 or args.skip_final_eval:
-      return rc
-    run_full_evaluations(
-        rendered_toml=rendered,
-        upstream_root=args.upstream_root,
-        run_root=args.run_root,
-        hub=hub,
-        gw_state=gw_state,
-        concurrency=args.eval_concurrency,
-        iid_runs=args.iid_runs,
-        ood_runs=args.ood_runs,
-        eval_base=args.eval_base,
-        limit_per_suite=args.eval_limit,
-        eval_best_checkpoint=args.eval_best_checkpoint,
-    )
+    return _run_train_mode(args, rendered, hub, gw_state, run_r2orch_experiment)
     return 0
 
   run_full_evaluations(

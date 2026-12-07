@@ -41,9 +41,10 @@ from tunix.dist_rl.swarm import contracts
 from tunix.generate import base_sampler
 from tunix.generate import sampler as sampler_lib
 from tunix.models.qwen3p5 import model as qwen3p5_model
+from tunix.models.qwen3p5 import params as qwen3p5_params
 
-PROMPT_BUCKETS = (4096, 16384)
-GEN_BUCKETS = (2048, 12288)
+PROMPT_BUCKETS = (4096, 16384, 32768)
+GEN_BUCKETS = (512, 2048, 4096)
 GLOBAL_JAX_LOCK = threading.RLock()
 
 
@@ -206,21 +207,24 @@ class BatchingFp32DirectorSampler:
 
   def __init__(
       self,
-      src_state: nnx.State,
+      src_state: nnx.State | None,
       hf_tok: Any,
       director_devs: list[Any],
       eos_ids: list[int],
       *,
+      model_path: str | Any | None = None,
       model_config: qwen3p5_model.ModelConfig | None = None,
-      cache_size: int = 32768,
+      cache_size: int = 37376,
       tp_size: int = 4,
       batch_window_s: float = 0.03,
+      return_logprobs: bool = True,
       name: str = "fp32-director",
   ) -> None:
     self.name = str(name)
     self.eos_ids = [int(x) for x in eos_ids]
     self.cache_size = int(cache_size)
     self._batch_window_s = float(batch_window_s)
+    self._default_return_logprobs = bool(return_logprobs)
     n_devs = len(director_devs)
     tp = min(int(tp_size), n_devs)
     while tp > 1 and n_devs % tp != 0:
@@ -250,20 +254,33 @@ class BatchingFp32DirectorSampler:
     )
     t0 = time.monotonic()
     with self.mesh:
-      abs_m = nnx.eval_shape(
-          lambda: qwen3p5_model.Qwen3p5(cfg, rngs=nnx.Rngs(0))
-      )
-      gdef, abs_st = nnx.split(abs_m)
-      self._template_state = abs_st
-      self._target_shardings = nnx.get_named_sharding(abs_st, self.mesh)
-      sharded_st = _remesh_to_sampling_specs(
-          src_state, self._template_state, self._target_shardings
-      )
-      self._base_state = jax.tree.map(lambda v: v, sharded_st)
+      if src_state is None:
+        if model_path is None:
+          raise ValueError("Either src_state or model_path must be provided")
+        mdl = qwen3p5_params.create_model_from_safe_tensors(
+            file_dir=str(model_path),
+            config=cfg,
+            mesh=self.mesh,
+            dtype=jnp.float32,
+        )
+        self._template_state = None
+        self._target_shardings = None
+        self._base_state = None
+      else:
+        abs_m = nnx.eval_shape(
+            lambda: qwen3p5_model.Qwen3p5(cfg, rngs=nnx.Rngs(0))
+        )
+        gdef, abs_st = nnx.split(abs_m)
+        self._template_state = abs_st
+        self._target_shardings = nnx.get_named_sharding(abs_st, self.mesh)
+        sharded_st = _remesh_to_sampling_specs(
+            src_state, self._template_state, self._target_shardings
+        )
+        self._base_state = jax.tree.map(lambda v: v, sharded_st)
+        mdl = nnx.merge(gdef, sharded_st)
       self._rep_sharding = jax.sharding.NamedSharding(
           self.mesh, jax.sharding.PartitionSpec()
       )
-      mdl = nnx.merge(gdef, sharded_st)
       self._sampler = MeshBoundBatchedSampler(mdl, hf_tok, cache_cfg, self.mesh)
     self._exec_lock = GLOBAL_JAX_LOCK
     self._compiled_keys: set[tuple[Any, ...]] = set()
@@ -414,7 +431,7 @@ class BatchingFp32DirectorSampler:
         "seed": first.seed,
         "eos_tokens": self.eos_ids,
         "return_logits": False,
-        "return_logprobs": True,
+        "return_logprobs": self._default_return_logprobs,
         "echo": False,
         "pad_output": False,
     }
