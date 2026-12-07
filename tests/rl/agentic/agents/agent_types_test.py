@@ -17,6 +17,7 @@
 import dataclasses
 import pickle
 from absl.testing import absltest
+from absl.testing import parameterized
 import cloudpickle
 import numpy as np
 from tunix.rl.agentic.agents import agent_types
@@ -346,6 +347,129 @@ class AgentChatCompletionsShallowSnapshotTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "cannot hold both"):
       item.metadata = {"routed_experts": inline}
     self.assertIn("routed_experts_ref=RoutedExpertsRef", repr(item))
+
+
+class TrajectoryValidityPredicatesTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("none_traj", None, True, False),
+      ("string_traj", "failed", True, False),
+      ("list_traj", [], True, False),
+      (
+          "failed_enum",
+          {
+              "status": agent_types.TrajectoryStatus.FAILED,
+              "conversation_masks": np.ones(2),
+          },
+          True,
+          False,
+      ),
+      (
+          "failed_str",
+          {"status": "failed", "conversation_masks": np.ones(2)},
+          True,
+          False,
+      ),
+      (
+          "timeout_enum",
+          {
+              "status": agent_types.TrajectoryStatus.TIMEOUT,
+              "conversation_masks": np.ones(2),
+          },
+          True,
+          False,
+      ),
+      (
+          "timeout_str",
+          {"status": "timeout", "conversation_masks": np.ones(2)},
+          True,
+          False,
+      ),
+      (
+          "env_timeout_enum",
+          {
+              "status": agent_types.TrajectoryStatus.ENV_TIMEOUT,
+              "conversation_masks": np.ones(2),
+          },
+          True,
+          False,
+      ),
+      (
+          "env_timeout_str",
+          {"status": "env_timeout", "conversation_masks": np.ones(2)},
+          True,
+          False,
+      ),
+      (
+          "cancelled_enum",
+          {
+              "status": agent_types.TrajectoryStatus.CANCELLED,
+              "conversation_masks": np.ones(2),
+          },
+          True,
+          False,
+      ),
+      (
+          "cancelled_str",
+          {"status": "cancelled", "conversation_masks": np.ones(2)},
+          True,
+          False,
+      ),
+      (
+          "succeeded_enum",
+          {"status": agent_types.TrajectoryStatus.SUCCEEDED},
+          False,
+          True,
+      ),
+      ("succeeded_str", {"status": "succeeded"}, False, True),
+      (
+          "max_steps_unmasked",
+          {"status": agent_types.TrajectoryStatus.MAX_STEPS_REACHED},
+          False,
+          True,
+      ),
+      (
+          "max_context_unmasked",
+          {"status": agent_types.TrajectoryStatus.MAX_CONTEXT_LIMIT_REACHED},
+          False,
+          True,
+      ),
+      (
+          "running",
+          {"status": agent_types.TrajectoryStatus.RUNNING},
+          False,
+          True,
+      ),
+      ("missing_status", {}, False, True),
+      (
+          "max_steps_overlong_masked",
+          {
+              "status": agent_types.TrajectoryStatus.MAX_STEPS_REACHED,
+              "conversation_masks": np.zeros(3),
+          },
+          False,
+          False,
+      ),
+      (
+          "max_context_overlong_masked",
+          {
+              "status": agent_types.TrajectoryStatus.MAX_CONTEXT_LIMIT_REACHED,
+              "conversation_masks": np.zeros(3),
+          },
+          False,
+          False,
+      ),
+  )
+  def test_status_and_validity_predicates_separate_overlong_from_invalid(
+      self, traj, want_invalid_status, want_valid
+  ):
+    self.assertEqual(
+        agent_types.has_invalid_trajectory_status(traj), want_invalid_status
+    )
+    self.assertEqual(agent_types.is_valid_trajectory_dict(traj), want_valid)
+    item = agent_types.TrajectoryItem(prompt_id="p", traj=traj)
+    self.assertEqual(item.has_invalid_status, want_invalid_status)
+    self.assertEqual(item.is_valid, want_valid)
 
 
 if __name__ == "__main__":

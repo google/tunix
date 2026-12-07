@@ -358,6 +358,10 @@ class OtelRegistryTest(absltest.TestCase):
         otel_registry.ORCHESTRATOR_QUEUES,
         ("raw_partial", "raw_ready", "scored"),
     )
+    self.assertEqual(
+        otel_registry.TOKEN_FATES,
+        ("effective", "zero_advantage", "loss_masked", "invalid", "filtered"),
+    )
     specs = {
         spec.name: spec
         for spec in otel_registry.specs_by_role()["orchestrator"]
@@ -367,6 +371,8 @@ class OtelRegistryTest(absltest.TestCase):
         {
             "tunix.orchestrator.phase.time_sec",
             "tunix.orchestrator.step.duration",
+            "tunix.goodput.tokens.total",
+            "tunix.goodput.trajectories.total",
             "tunix.orchestrator.queue.groups",
             "tunix.training.step",
         },
@@ -391,6 +397,13 @@ class OtelRegistryTest(absltest.TestCase):
     self.assertEqual(
         specs["tunix.orchestrator.queue.groups"].plot_type, "STACKED_AREA"
     )
+    for name, expected_unit in (
+        ("tunix.goodput.tokens.total", "{token}"),
+        ("tunix.goodput.trajectories.total", "{trajectory}"),
+    ):
+      self.assertEqual(specs[name].unit, expected_unit)
+      self.assertEqual(specs[name].plot_type, "STACKED_AREA")
+      self.assertEqual(specs[name].group_by, ("fate",))
 
   def test_traj_store_specs_contracts(self):
     self.assertEqual(otel_registry.TRAJ_STORE_BACKENDS, ("file", "sql"))

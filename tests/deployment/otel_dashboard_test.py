@@ -593,6 +593,18 @@ class OtelDashboardTest(absltest.TestCase):
     )
     by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
 
+    for title in (
+        "tunix.goodput.tokens.total",
+        "tunix.goodput.trajectories.total",
+    ):
+      with self.subTest(title=title):
+        fate_ds = by_title[title]["xyChart"]["dataSets"][0]
+        fate_agg = fate_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+        self.assertEqual(fate_ds["plotType"], "STACKED_AREA")
+        self.assertEqual(fate_agg["perSeriesAligner"], "ALIGN_RATE")
+        self.assertEqual(fate_agg["crossSeriesReducer"], "REDUCE_SUM")
+        self.assertEqual(fate_agg["groupByFields"], ["metric.label.fate"])
+
     phase_agg = _queries(by_title["tunix.orchestrator.phase.time_sec"])[0][
         "aggregation"
     ]

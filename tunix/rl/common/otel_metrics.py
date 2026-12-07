@@ -70,6 +70,7 @@ ORCHESTRATOR_MODE_ATTRIBUTE = "mode"
 _VALID_ORCHESTRATOR_MODES: frozenset[str] = frozenset(
     otel_registry.ORCHESTRATOR_MODES
 )
+_VALID_TOKEN_FATES: frozenset[str] = frozenset(otel_registry.TOKEN_FATES)
 _VALID_ORCHESTRATOR_PHASES: frozenset[str] = frozenset(
     otel_registry.ORCHESTRATOR_PHASES
 )
@@ -689,6 +690,8 @@ class OrchestratorOtelMetrics:
     provider, meter = _resolve_meter(_ORCHESTRATOR_METER_NAME, meter_provider)
     self._provider = provider
     self._meter = meter
+    self._token_fate_counter: otel_api_types.Counter | None = None
+    self._trajectory_fate_counter: otel_api_types.Counter | None = None
     self._phase_time_counter: otel_api_types.Counter | None = None
     self._step_duration_hist: otel_api_types.Histogram | None = None
     if provider is None or meter is None:
@@ -708,12 +711,27 @@ class OrchestratorOtelMetrics:
             ),
         ),
     )
+    self._token_fate_counter = _create_counter(
+        meter, otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC
+    )
+    self._trajectory_fate_counter = _create_counter(
+        meter, otel_registry.ORCHESTRATOR_TRAJECTORY_FATE_SPEC
+    )
     self._phase_time_counter = _create_counter(
         meter, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC
     )
     self._step_duration_hist = _create_histogram(
         meter, otel_registry.ORCHESTRATOR_STEP_DURATION_SPEC
     )
+
+    # Trigger: multi-turn step 0 can run for 20+ minutes before its first
+    # scored group, and healthy runs keep `invalid == 0` / `filtered == 0`.
+    # Seeding `add(0)` establishes a `t=0` baseline for Cloud Monitoring
+    # `ALIGN_RATE` normalization on every bounded goodput fate series.
+    for fate in otel_registry.TOKEN_FATES:
+      attrs = {**self._mode_attrs, "fate": fate}
+      self._token_fate_counter.add(0, attributes=attrs)
+      self._trajectory_fate_counter.add(0, attributes=attrs)
 
   def _emit_queue_groups(
       self, observation_cls: type[otel_api_types.Observation]
@@ -772,6 +790,60 @@ class OrchestratorOtelMetrics:
       self._step_duration_hist.record(
           max(0.0, fval), attributes=self._mode_attrs
       )
+
+  def record_goodput(
+      self,
+      token_fates: Mapping[otel_registry.TokenFate, int],
+      trajectory_fates: Mapping[otel_registry.TokenFate, int],
+  ) -> None:
+    """Streams token and trajectory fate counts to OTel goodput counters."""
+    valid_tokens = _validate_fate_counts(token_fates, "token")
+    valid_trajs = _validate_fate_counts(trajectory_fates, "trajectory")
+    for counter, label, entries in (
+        (self._token_fate_counter, "token", valid_tokens),
+        (self._trajectory_fate_counter, "trajectory", valid_trajs),
+    ):
+      if counter is None:
+        continue
+      for fate, count in entries:
+        try:
+          counter.add(count, attributes={**self._mode_attrs, "fate": fate})
+        except Exception:  # pylint: disable=broad-except
+          # Telemetry must never abort critique or dropped-group cleanup.
+          logging.warning(
+              "Failed to record %s fate %r (%d).",
+              label,
+              fate,
+              count,
+              exc_info=True,
+          )
+
+
+def _validate_fate_counts(
+    fate_counts: Mapping[otel_registry.TokenFate, int],
+    label: str,
+) -> list[tuple[otel_registry.TokenFate, int]]:
+  """Validates `(fate, count)` entries and filters out zero counts."""
+  validated: list[tuple[otel_registry.TokenFate, int]] = []
+  for fate, count in fate_counts.items():
+    if fate not in _VALID_TOKEN_FATES:
+      raise ValueError(
+          f"Unknown {label} fate {fate!r}; expected one of"
+          f" {otel_registry.TOKEN_FATES}."
+      )
+    if isinstance(count, bool) or not isinstance(count, int):
+      raise TypeError(
+          f"{label.capitalize()} count for fate {fate!r} must be a"
+          f" non-negative int, got {count!r}."
+      )
+    if count < 0:
+      raise ValueError(
+          f"{label.capitalize()} count for fate {fate!r} must be >= 0, got"
+          f" {count}."
+      )
+    if count > 0:
+      validated.append((fate, count))
+  return validated
 
 
 class TrajectoryStoreOtelMetrics:

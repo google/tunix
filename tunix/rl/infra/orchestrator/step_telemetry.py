@@ -23,11 +23,24 @@ running program.
 import collections
 from collections.abc import Hashable, Mapping, Sequence
 import dataclasses
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
+from tunix.rl.common import otel_registry
+
+FilterReason = Literal["version_window", "tied_rewards"]
+FILTER_REASON_VERSION_WINDOW: FilterReason = "version_window"
+FILTER_REASON_TIED_REWARDS: FilterReason = "tied_rewards"
+FILTER_REASONS: frozenset[str] = frozenset(
+    (FILTER_REASON_VERSION_WINDOW, FILTER_REASON_TIED_REWARDS)
+)
+
+# Shared with `rl_program._collect_and_log_step_metrics`'s
+# `advantage_nonzero_frac` threshold so `zero_advantage` token counts stay
+# consistent with W&B scalars despite float32 rounding noise around zero.
+ZERO_ADVANTAGE_ATOL = 1e-8
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -508,3 +521,179 @@ def slowest_rollouts_summary(
     fields.append(f"worker={window.worker_id}")
     described.append(" ".join(fields))
   return f"slowest {len(described)} of {len(timed)}: " + " | ".join(described)
+
+
+def sampled_tokens(item: datatypes.TrajectoryItem) -> int | None:
+  """Returns how many completion tokens `item` sampled, if recorded."""
+  if not isinstance(item.traj, Mapping):
+    return None
+  turn_lengths = item.traj.get("assistant_turn_lengths")
+  return None if turn_lengths is None else int(sum(turn_lengths))
+
+
+def _check_loss_tokens(
+    item: datatypes.TrajectoryItem,
+    loss_tokens: int,
+    sampled: int,
+    mask_name: str,
+) -> int:
+  """Raises `ValueError` when masked-in loss tokens exceed `sampled_tokens`."""
+  if loss_tokens > sampled:
+    raise ValueError(
+        f"{item.traj_id}: {mask_name} has {loss_tokens} nonzero tokens,"
+        f" exceeding sampled_tokens {sampled}."
+    )
+  return loss_tokens
+
+
+def _scored_item_loss_and_effective(
+    item: datatypes.TrajectoryItem,
+    payload: datatypes.RLTrainerPayload,
+) -> tuple[int, int]:
+  """Returns `(loss_tokens, effective_tokens)` for a valid scored item."""
+  loss_mask = np.asarray(payload.completion_mask) != 0
+  advantages = np.asarray(payload.advantages, dtype=np.float32)
+  if advantages.size == 1:
+    advantages = advantages.reshape(())
+  elif advantages.shape != loss_mask.shape:
+    raise ValueError(
+        f"{item.traj_id}: advantages shape {advantages.shape} must be scalar"
+        f" or match completion_mask shape {loss_mask.shape}."
+    )
+  loss_tokens = int(np.count_nonzero(loss_mask))
+  eff = int(
+      np.count_nonzero(loss_mask & (np.abs(advantages) > ZERO_ADVANTAGE_ATOL))
+  )
+  return loss_tokens, eff
+
+
+def _non_empty(
+    counts: Mapping[otel_registry.TokenFate, int],
+) -> dict[otel_registry.TokenFate, int]:
+  """Drops zero-count entries so fate dicts stay sparse."""
+  return {fate: count for fate, count in counts.items() if count}
+
+
+def classify_scored_goodput(
+    items: Sequence[datatypes.TrajectoryItem],
+    payloads: Sequence[datatypes.RLTrainerPayload],
+) -> tuple[
+    dict[otel_registry.TokenFate, int], dict[otel_registry.TokenFate, int]
+]:
+  """Partitions critique-time scored tokens and trajectories by fate in one pass.
+
+  Runs at critique time (or after OPD), before downstream batch-assembly
+  truncation or post-critique loss masking.
+
+  Args:
+    items: Trajectory items in the scored prompt group.
+    payloads: Corresponding trainer payloads with completion masks and
+      advantages.
+
+  Returns:
+    A `(token_fates, trajectory_fates)` tuple of non-zero counts keyed by
+    `otel_registry.TokenFate`.
+  """
+  tok_eff = tok_zero = tok_masked = tok_invalid = 0
+  trajs: dict[otel_registry.TokenFate, int] = {}
+  for item, payload in zip(items, payloads, strict=True):
+    sampled = sampled_tokens(item)
+    # Only trajectories with invalid status (`FAILED`, `TIMEOUT`,
+    # `ENV_TIMEOUT`, `CANCELLED`) count as `invalid`. Valid-status rollouts
+    # masked out by `overlong_filter=True` flow through `completion_mask` (all
+    # zeros) so their tokens and trajectory land in `loss_masked`.
+    if item.has_invalid_status:
+      trajs["invalid"] = trajs.get("invalid", 0) + 1
+      tok_invalid += sampled or 0
+      continue
+    loss_tokens, eff = _scored_item_loss_and_effective(item, payload)
+    if loss_tokens == 0:
+      traj_fate: otel_registry.TokenFate = "loss_masked"
+    elif eff == 0:
+      traj_fate = "zero_advantage"
+    else:
+      traj_fate = "effective"
+    trajs[traj_fate] = trajs.get(traj_fate, 0) + 1
+    if sampled is not None:
+      loss_tokens = _check_loss_tokens(
+          item, loss_tokens, sampled, "completion_mask"
+      )
+      tok_eff += eff
+      tok_zero += loss_tokens - eff
+      tok_masked += sampled - loss_tokens
+  return (
+      _non_empty({
+          "effective": tok_eff,
+          "zero_advantage": tok_zero,
+          "loss_masked": tok_masked,
+          "invalid": tok_invalid,
+      }),
+      trajs,
+  )
+
+
+def _tied_item_loss_tokens(item: datatypes.TrajectoryItem) -> int | None:
+  """Returns nonzero `conversation_masks` count for a tied item, or `None`."""
+  if not item.is_valid:
+    return 0
+  masks = item.traj.get("conversation_masks")
+  return (
+      None if masks is None else int(np.count_nonzero(np.asarray(masks) != 0))
+  )
+
+
+def filtered_goodput(
+    group: Sequence[datatypes.TrajectoryItem],
+    *,
+    filter_reason: FilterReason = FILTER_REASON_VERSION_WINDOW,
+) -> tuple[
+    dict[otel_registry.TokenFate, int], dict[otel_registry.TokenFate, int]
+]:
+  """Maps dropped-group tokens and trajectories to critique-time goodput fates."""
+  if filter_reason not in FILTER_REASONS:
+    raise ValueError(f"Unknown filter_reason {filter_reason!r}.")
+  if filter_reason == FILTER_REASON_VERSION_WINDOW:
+    tok_total = sum(sampled_tokens(item) or 0 for item in group)
+    return (
+        _non_empty({"filtered": tok_total}),
+        _non_empty({"filtered": len(group)}),
+    )
+  tok_invalid = tok_masked = tok_zero = 0
+  traj_invalid = traj_masked = traj_zero = 0
+  for item in group:
+    count = sampled_tokens(item)
+    if item.has_invalid_status:
+      traj_invalid += 1
+      tok_invalid += count or 0
+      continue
+    loss_tokens = _tied_item_loss_tokens(item)
+    if loss_tokens == 0:
+      # Valid-status rollouts with zeroed `conversation_masks` (e.g.
+      # `overlong_filter=True` or explicit `is_valid=True` with zero masks)
+      # are masked out rather than zero-advantage.
+      traj_masked += 1
+      tok_masked += count or 0
+      continue
+    traj_zero += 1
+    if count is None:
+      continue
+    if loss_tokens is None:
+      tok_zero += count
+    else:
+      loss_tokens = _check_loss_tokens(
+          item, loss_tokens, count, "conversation_masks"
+      )
+      tok_zero += loss_tokens
+      tok_masked += count - loss_tokens
+  return (
+      _non_empty({
+          "zero_advantage": tok_zero,
+          "loss_masked": tok_masked,
+          "invalid": tok_invalid,
+      }),
+      _non_empty({
+          "zero_advantage": traj_zero,
+          "loss_masked": traj_masked,
+          "invalid": traj_invalid,
+      }),
+  )
