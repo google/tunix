@@ -14,10 +14,14 @@
 
 """Trajectory Collector Engine wrapping TrajectoryCollectEngine with pause/resume/cancel control."""
 
+import contextlib
+import time
 from typing import Any, Callable, Collection, List, Mapping, Optional, Sequence
 from absl import logging
 import numpy as np
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import lineage
+from tunix.dist_rl.common import otel_events
 from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.rollout import sampler as sampler_lib
 from tunix.dist_rl.rollout import sampler_turn
@@ -26,6 +30,8 @@ from tunix.dist_rl.trajectory import converter as converter_lib
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.trajectory import trajectory_collect_engine as rl_collect_engine
 from tunix.rl.rollout import base_rollout
+
+EPISODE_EVENT_COMPONENT = "worker.rollout.episode"
 
 
 def _build_prompt(chat_parser: Any, chat_completions: Any) -> Any:
@@ -91,6 +97,7 @@ class TrajectoryCollectorEngine:
       policy_version_fn: Callable[[], int] | None = None,
       trajectory_store: Optional[store.TrajectoryWriter] = None,
       max_prompt_length: int | None = None,
+      event_logger: otel_events.OtelEventLogger | None = None,
   ):
     if (
         sampler is None
@@ -115,6 +122,8 @@ class TrajectoryCollectorEngine:
     self.max_prompt_length: int | None = max_prompt_length
     self.is_cancelled: bool = False
     self.is_done: bool = False
+    self._events = event_logger or otel_events.OtelEventLogger("tunix.rollout")
+    self._on_turn_policy_version: Callable[[int], None] | None = None
     self._turn_executor = sampler_turn.SamplerTurnExecutor(
         traj_id=traj_id,
         sampler=sampler,
@@ -125,7 +134,7 @@ class TrajectoryCollectorEngine:
         # RolloutManager.slot_key) so concurrent duplicate-traj_id episodes
         # never share or unpin each other.
         route_key=f"{traj_id}#{id(self):x}",
-        on_policy_version=self._update_inner_policy_version,
+        on_policy_version=self._handle_turn_policy_version,
     )
     self._inner_engine: Optional[rl_collect_engine.TrajectoryCollectEngine] = (
         None
@@ -177,15 +186,118 @@ class TrajectoryCollectorEngine:
     """
     return self._turn_executor.inflight_phase
 
-  def _update_inner_policy_version(self, policy_version: int) -> None:
-    """Updates inner engine policy version before `sampler.sample()` starts."""
+  def _handle_turn_policy_version(self, policy_version: int) -> None:
+    """Updates inner engine policy version and notifies active turn telemetry."""
     if self._inner_engine is not None:
       self._inner_engine.policy_version = policy_version
+    if self._on_turn_policy_version is not None:
+      self._on_turn_policy_version(policy_version)
+
+  def _make_env_op_span(
+      self,
+      lineage_ctx: lineage.LineageContext | None,
+  ) -> (
+      Callable[[str, int | None], contextlib.AbstractContextManager[None]]
+      | None
+  ):
+    """Builds a context manager emitting `{op}_start` and `{op}_done` events."""
+    if lineage_ctx is None or not self._events.enabled:
+      return None
+
+    @contextlib.contextmanager
+    def _span(op: str, turn: int | None):
+      base: dict[str, Any] = {} if turn is None else {"turn": int(turn)}
+      self._events.emit(
+          EPISODE_EVENT_COMPONENT,
+          f"{op}_start",
+          lineage_ctx=lineage_ctx,
+          attributes=base,
+      )
+      t0 = time.perf_counter()
+      ok = False
+      try:
+        yield
+        ok = True
+      finally:
+        self._events.emit(
+            EPISODE_EVENT_COMPONENT,
+            f"{op}_done",
+            lineage_ctx=lineage_ctx,
+            attributes={
+                **base,
+                "duration_s": round(time.perf_counter() - t0, 6),
+                "ok": ok,
+            },
+        )
+
+    return _span
+
+  async def _sample_with_events(
+      self,
+      *,
+      prompt: sampler_turn.SamplingPrompt,
+      max_tokens: int,
+      routed_experts_prompt_start: int,
+      lineage_ctx: lineage.LineageContext | None,
+      turn_idx: int,
+  ) -> sampler_lib.SamplingResponse:
+    """Executes one sampler turn and emits `sample_start`/`sample_done` events."""
+    # NOMUTANTS(LCR): Fast-path skip avoids dict/round allocs; emit() no-ops.
+    emit_events = lineage_ctx is not None and self._events.enabled
+    started_policy_version: int | None = None
+    sample_start = 0.0
+    if emit_events:
+
+      def _on_start(policy_version: int) -> None:
+        nonlocal started_policy_version, sample_start
+        started_policy_version = policy_version
+        self._events.emit(
+            EPISODE_EVENT_COMPONENT,
+            "sample_start",
+            lineage_ctx=lineage_ctx,
+            attributes={"turn": turn_idx, "policy_version": policy_version},
+        )
+        sample_start = time.perf_counter()
+
+      self._on_turn_policy_version = _on_start
+
+    turn_result: sampler_turn.SamplerTurnResult | None = None
+    try:
+      turn_result = await self._turn_executor.sample_turn(
+          prompt=prompt,
+          max_tokens=max_tokens,
+          routed_experts_prompt_start=routed_experts_prompt_start,
+      )
+      return turn_result.response
+    finally:
+      self._on_turn_policy_version = None
+      if started_policy_version is not None:
+        sample_res = turn_result.response if turn_result is not None else None
+        sample_dt = (
+            turn_result.elapsed_s
+            if turn_result is not None
+            else time.perf_counter() - sample_start
+        )
+        done_attrs: dict[str, Any] = {
+            "turn": turn_idx,
+            "policy_version": started_policy_version,
+            "duration_s": round(sample_dt, 6),
+            "ok": sample_res is not None and sample_res.error is None,
+        }
+        if sample_res is not None:
+          done_attrs["completion_tokens"] = len(sample_res.token_ids)
+        self._events.emit(
+            EPISODE_EVENT_COMPONENT,
+            "sample_done",
+            lineage_ctx=lineage_ctx,
+            attributes=done_attrs,
+        )
 
   async def run_episode(self) -> agent_types.TrajectoryItem:
     """Executes multi-turn agentic rollout episode and returns TrajectoryItem."""
     self._turn_executor.reset()
-    is_first_model_call = True
+    sample_turn = 0
+    lineage_ctx = lineage.extract_lineage(self.request.metadata)
 
     # Note: model_call is an async coroutine callback invoked directly by
     # TrajectoryCollectEngine on the asyncio event loop without blocking
@@ -198,8 +310,10 @@ class TrajectoryCollectorEngine:
         routed_experts_prompt_start: int = 0,
     ) -> base_rollout.RolloutOutput:
       del env
-      nonlocal is_first_model_call
-      is_turn0, is_first_model_call = is_first_model_call, False
+      nonlocal sample_turn
+      turn_idx = sample_turn
+      is_turn0 = turn_idx == 0
+      sample_turn += 1
       max_tokens = self.config.max_tokens_to_generate
       if max_generation_steps is not None:
         max_tokens = min(max_tokens, max_generation_steps)
@@ -209,13 +323,13 @@ class TrajectoryCollectorEngine:
           if prompt_token_ids is not None
           else _build_prompt(self.chat_parser, chat_completions)
       )
-      turn_result = await self._turn_executor.sample_turn(
+      res = await self._sample_with_events(
           prompt=prompt_payload,
           max_tokens=max_tokens,
           routed_experts_prompt_start=routed_experts_prompt_start,
+          lineage_ctx=lineage_ctx,
+          turn_idx=turn_idx,
       )
-
-      res = turn_result.response
       text = res.text
       tokens = res.token_ids
       logprobs = res.logprobs
@@ -278,6 +392,7 @@ class TrajectoryCollectorEngine:
         store_routed_experts=self.config.store_routed_experts,
         routed_experts_encode_mode=self.config.routed_experts_encode_mode,
         routed_experts_num_experts=self.config.routed_experts_num_experts,
+        env_op_span=self._make_env_op_span(lineage_ctx),
     )
     self._inner_engine = inner_engine
     try:

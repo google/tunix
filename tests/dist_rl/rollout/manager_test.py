@@ -137,6 +137,7 @@ class _NoopCollector:
       policy_version_fn=None,
       trajectory_store=None,
       max_prompt_length=None,
+      event_logger=None,
   ):
     del (
         request,
@@ -148,6 +149,7 @@ class _NoopCollector:
         policy_version_fn,
         trajectory_store,
         max_prompt_length,
+        event_logger,
     )
     self.traj_id = traj_id
     self.env = env_client

@@ -22,6 +22,7 @@ multi-pair trajectory collection.
 
 import asyncio
 from collections.abc import Sequence
+import contextlib
 import copy
 import inspect
 import json
@@ -58,6 +59,14 @@ BaseTaskEnv = base_environment.BaseTaskEnv
 ConversationAgentBase = base_agent.ConversationAgentBase
 
 _SLOW_RESET_LOG_THRESHOLD_SECONDS = 30.0
+
+
+def _noop_env_op_span(
+    op: str, turn: Optional[int] = None
+) -> contextlib.AbstractContextManager[None]:
+  del op, turn
+  return contextlib.nullcontext()
+
 
 _T = TypeVar("_T")
 
@@ -105,6 +114,9 @@ class TrajectoryCollectEngine:
       store_routed_experts: bool = False,
       routed_experts_encode_mode: packing.RoutedExpertsEncodeMode = "int16",
       routed_experts_num_experts: Optional[int] = None,
+      env_op_span: Optional[
+          Callable[[str, Optional[int]], contextlib.AbstractContextManager[Any]]
+      ] = None,
   ):
     """Initialize the trajectory collection engine.
 
@@ -166,6 +178,10 @@ class TrajectoryCollectEngine:
         routed_experts_num_experts: Optional total number of experts per MoE
           layer used to select a deterministic compact tier when
           `routed_experts_encode_mode == "auto"`.
+        env_op_span: Optional factory `(op, turn) -> ContextManager` wrapping
+          environment executor calls (`"env_reset"`, `"env_step"`,
+          `"env_reward"`, `"env_close"`), where `turn` is the step index for
+          `"env_step"` or `None` otherwise.
     """
     if not isinstance(store_routed_experts, bool):
       raise ValueError(
@@ -179,6 +195,9 @@ class TrajectoryCollectEngine:
     self.agent = agent
     self.env = env
     self.model_call = model_call
+    self._env_op_span = (
+        env_op_span if env_op_span is not None else _noop_env_op_span
+    )
     self.policy_version = policy_version
     self.trajectory_store = trajectory_store
     self.metadata = metadata
@@ -813,9 +832,10 @@ class TrajectoryCollectEngine:
     }
 
     logging.debug("%s env.reset starting", self._debug_prefix)
-    (obs, info), wall_time = await self._run_with_timing(
-        self.env.reset, timeout=self.reset_timeout
-    )
+    with self._env_op_span("env_reset", None):
+      (obs, info), wall_time = await self._run_with_timing(
+          self.env.reset, timeout=self.reset_timeout
+      )
     logging.debug(
         "%s env.reset done in %.1fs",
         self._debug_prefix,
@@ -1268,9 +1288,10 @@ class TrajectoryCollectEngine:
             perf_constants.ENVIRONMENT,
             tags=tags,
         ):
-          (obs, rew, done, info), wall_time = await self._run_with_timing(
-              self.env.step, action, timeout=remaining_time
-          )
+          with self._env_op_span("env_step", self.agent.trajectory.step_idx):
+            (obs, rew, done, info), wall_time = await self._run_with_timing(
+                self.env.step, action, timeout=remaining_time
+            )
       except asyncio.TimeoutError:
         self.agent.trajectory.status = agent_types.TrajectoryStatus.ENV_TIMEOUT
         self._log_trajectory_clip("ENV_TIMEOUT")
@@ -1394,9 +1415,10 @@ class TrajectoryCollectEngine:
           "env.final_reward_fn must be callable or None, got"
           f" {type(final_reward_fn).__name__}"
       )
-    final_reward, wall_time = await self._run_with_timing(
-        final_reward_fn, timeout=self.final_reward_timeout
-    )
+    with self._env_op_span("env_reward", None):
+      final_reward, wall_time = await self._run_with_timing(
+          final_reward_fn, timeout=self.final_reward_timeout
+      )
 
     self.reward_time["reward_latency"] += wall_time
     last_step.reward += final_reward
@@ -1444,7 +1466,10 @@ class TrajectoryCollectEngine:
     """
     logging.debug("%s Closing environment.", self._debug_prefix)
     try:
-      _, wall_time = await self._run_with_timing(self.env.close, timeout=150.0)
+      with self._env_op_span("env_close", None):
+        _, wall_time = await self._run_with_timing(
+            self.env.close, timeout=150.0
+        )
       self.env_time["close_latency"] += wall_time
     except asyncio.TimeoutError:
       logging.error(

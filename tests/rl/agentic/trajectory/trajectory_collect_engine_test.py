@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import threading
 import time
 from unittest import mock
@@ -2986,6 +2987,81 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         )
       finally:
         trajectory_collect_engine.logging.set_verbosity(orig_verbosity)
+
+  def test_env_op_span_wraps_reset_and_step_exception(self):
+    spans: list[tuple[str, int | None, bool]] = []
+    self.mock_env.step.side_effect = RuntimeError('env boom')
+
+    @contextlib.contextmanager
+    def _span(op: str, turn: int | None):
+      ok = False
+      try:
+        yield
+        ok = True
+      finally:
+        spans.append((op, turn, ok))
+
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=self.mock_agent,
+        env=self.mock_env,
+        model_call=self.mock_model_call,
+        env_op_span=_span,
+    )
+    with self.assertRaisesRegex(RuntimeError, 'env boom'):
+      asyncio.run(self._run_collect(engine, mode='Trajectory'))
+
+    self.assertEqual(
+        spans,
+        [
+            ('env_reset', None, True),
+            ('env_step', 0, False),
+            ('env_close', None, True),
+        ],
+    )
+
+  def test_env_op_span_exits_with_not_ok_on_reset_timeout(self):
+    spans: list[tuple[str, int | None, bool]] = []
+    release_reset = threading.Event()
+    unblocked = [False]
+    self.addCleanup(release_reset.set)
+
+    @contextlib.contextmanager
+    def _span(op: str, turn: int | None):
+      ok = False
+      try:
+        yield
+        ok = True
+      finally:
+        spans.append((op, turn, ok))
+
+    def _slow_reset():
+      unblocked[0] = release_reset.wait(timeout=5.0)
+      return ('initial_obs', {})
+
+    self.mock_env.reset.side_effect = _slow_reset
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=self.mock_agent,
+        env=self.mock_env,
+        model_call=self.mock_model_call,
+        reset_timeout=0.05,
+        env_op_span=_span,
+    )
+
+    async def _run_and_release():
+      try:
+        await self._run_collect(engine, mode='Trajectory')
+      finally:
+        # Unblock `_slow_reset` before `asyncio.run()` drains the default
+        # executor so the test finishes in ~0.05s instead of waiting 5s.
+        release_reset.set()
+
+    with self.assertRaises(asyncio.TimeoutError):
+      asyncio.run(_run_and_release())
+    self.assertTrue(unblocked[0])
+    self.assertEqual(
+        spans,
+        [('env_reset', None, False), ('env_close', None, True)],
+    )
 
 
 class _FreshTextTokenizer:
