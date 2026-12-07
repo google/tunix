@@ -90,11 +90,13 @@ python3 -m tunix.dist_rl.trajectory.explorer.run_explorer \
 ```
 
 ```
-trajectory    status steps agent env       tokens tool calls reward logp_mean logp_min
-        t1 SUCCEEDED     3     1   2 150 (100+50)          1      1     -0.35     -0.5
-        t2 SUCCEEDED     3     1   2 150 (100+50)          1      0     -0.35     -0.5
+trajectory    status steps agent env       tokens tool calls reward valid logp_mean logp_min
+        t1 SUCCEEDED     3     1   2 150 (100+50)          1      1  True     -0.35     -0.5
+        t2 SUCCEEDED     3     1   2 150 (100+50)          1      0  True     -0.35     -0.5
 Matched: 2 of 4 trajectories
 ```
+
+`valid`, `logp_mean` and `logp_min` are the columns that `TunixDiagnostics` shows. `valid` tells whether the rollout itself is fit for training (status, masking, trainable tokens and a finite reward). It does not show that, with any advantage estimator but `gae` (PPO's default), the trainer skips every rollout of a prompt group with fewer than 2 valid rollouts.
 
 - **Conditions** have the form `COLUMN OP VALUE`, where `OP` is one of `=`, `!=`, `<`, `<=`, `>` and `>=`; the last four need a numeric column. `--where` takes one or more conditions, one per shell argument, not separated by commas; quote each condition that contains `<` or `>`, as in `--where status=SUCCEEDED 'total_reward<=0'`. Repeat `--where` to add conditions. A trajectory must meet all of them; without `--where`, every trajectory is listed.
 - **Columns** are those of the `summary --json` records (`RunStats.df`), hidden ones included: the core columns, such as `status`, `total_reward` or `steps_agent`, and the columns of the schema diagnostics, by their own name (`prompt_id`) or their record name (`tunix__prompt_id`).
