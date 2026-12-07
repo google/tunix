@@ -14,8 +14,10 @@
 
 """Sharding utilities."""
 
+import collections
 from collections.abc import Mapping, Sequence
 import json
+import math
 from typing import Any, Tuple
 
 import jax
@@ -239,3 +241,54 @@ def gather_tensors_to_host0(
     elif _needs_multihost_gather(arr):
       multihost_utils.process_allgather(arr, tiled=True)
   return host_tensors
+
+
+def _disassembled_shard_ids(arrays: Sequence[Any]) -> set[int]:
+  """Returns object ids of child shards cached on live multi-device arrays."""
+  shard_ids: set[int] = set()
+  for array in arrays:
+    cached_shards = array.__dict__.get('addressable_shards')
+    if not cached_shards:
+      continue
+    shard_ids.update(id(shard.data) for shard in cached_shards)
+  return shard_ids
+
+
+def live_arrays_hbm_usage_bytes(
+    devices: Sequence[Any],
+) -> dict[Any, int]:
+  """Computes per-device HBM bytes in use from `jax.live_arrays()`.
+
+  Computes per-device shard bytes purely from `array.sharding` metadata without
+  touching `array.addressable_shards` (which disassembles multi-device arrays
+  into C++ `PyArray_Storage::py_arrays` handles that can pin HBM on Pathways).
+  Single-device child shards already cached in a live parent array's
+  `__dict__['addressable_shards']` are excluded to prevent double-counting.
+
+  Args:
+    devices: Devices whose HBM usage to report.
+
+  Returns:
+    Mapping from each device in `devices` to its estimated HBM usage in bytes.
+  """
+  active_arrays = [a for a in jax.live_arrays() if not a.is_deleted()]
+  for array in active_arrays:
+    assert hasattr(array, 'sharding') and hasattr(
+        array.sharding, 'device_set'
+    ), (
+        'This function must not be called within jax tracer (e.g. jit, vmap,'
+        ' grad)'
+    )
+  excluded_ids = _disassembled_shard_ids(active_arrays)
+  used: dict[Any, int] = collections.defaultdict(int)
+  for array in active_arrays:
+    if id(array) in excluded_ids:
+      continue
+    shard_elems = math.prod(array.sharding.shard_shape(array.shape))
+    total_elems = math.prod(array.shape)
+    shard_bytes = (
+        (array.nbytes * shard_elems) // total_elems if total_elems else 0
+    )
+    for device in array.sharding.addressable_devices:
+      used[device] += shard_bytes
+  return {device: used[device] for device in devices}

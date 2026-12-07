@@ -14,7 +14,6 @@
 
 """Simple utils used by SFT."""
 
-import collections
 from collections.abc import Iterable, Mapping, Sequence
 import contextlib
 import functools
@@ -39,6 +38,7 @@ import numpy as np
 # drop this hook (`sft` should not depend on `dist_rl`).
 from tunix.dist_rl.train import jax_pytrees  # pylint: disable=unused-import
 from tunix.oss import utils as google_utils
+from tunix.utils import sharding_utils
 
 
 def make_causal_attn_mask(input_mask: jax.Array) -> jax.Array:
@@ -110,35 +110,9 @@ def _pathways_hbm_usage_gb(devices: Any) -> List[Tuple[float, Optional[float]]]:
     A list of tuples, where each tuple contains the HBM usage and limit for a
     device.
   """
-  live_arrays = jax.live_arrays()
-  hbm_used = collections.defaultdict(int)
+  usage = sharding_utils.live_arrays_hbm_usage_bytes(devices)
   # TODO(lancewang): Find a way to get the accurate hbm limit on Pathways.
-  hbm_limit = None
-  # Track unique buffers to avoid double-counting when multiple Python
-  # variables reference the same underlying JAX array (e.g., a = jnp.ones(10);
-  # b = a)
-  seen_buffers = set()
-  for array in live_arrays:
-    assert hasattr(array, "sharding") and hasattr(
-        array.sharding, "device_set"
-    ), (
-        "This function must not be called within jax tracer (e.g. jit, vmap,"
-        " grad)"
-    )
-    # The array could probably be deleted between the time we get the live
-    # arrays and now. Skip them if so.
-    if array.is_deleted():
-      continue
-
-    for buffer in array.addressable_shards:
-      # Using id() on the shard data is a good way to get a unique identifier
-      # for the underlying buffer. This ensures that even if multiple
-      # `DeviceArray` objects point to the same memory, we only count it once.
-      buffer_id = id(buffer.data)
-      if buffer_id not in seen_buffers:
-        seen_buffers.add(buffer_id)
-        hbm_used[buffer.data.device] += buffer.data.nbytes
-  return [(hbm_used[device], hbm_limit) for device in devices]
+  return [(usage[device], None) for device in devices]
 
 
 def _jax_hbm_usage_gb(devices: Sequence[jax.Device]) -> list[tuple[int, int]]:

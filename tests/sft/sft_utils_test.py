@@ -98,6 +98,13 @@ class UtilsTest(absltest.TestCase):
         [(1024, 4096)],
     )
 
+  def test_pathways_hbm_usage_gb_returns_device_usage_tuples(self):
+    device = jax.devices()[0]
+    arr = jax.device_put(jnp.arange(4, dtype=jnp.float32), device)  # 16 bytes
+    with mock.patch.object(jax, "live_arrays", return_value=[arr]):
+      usage = utils._pathways_hbm_usage_gb([device])
+    self.assertEqual(usage, [(16, None)])
+
 
 class WeightedMetricTest(absltest.TestCase):
   """Isolated tests for WeightedMetric's deferred division and safeguards.

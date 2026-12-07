@@ -14,7 +14,7 @@
 
 """Utilities for the v2 sampler."""
 
-from collections import Counter, defaultdict
+import collections
 from collections.abc import Mapping, Sequence
 import math
 from typing import Any
@@ -26,6 +26,7 @@ from tunix.common import configs as common_configs
 from tunix.common import datatypes
 from tunix.experimental.generate import configs
 from tunix.experimental.generate import request as request_lib
+from tunix.utils import sharding_utils
 
 _GIB = 1 << 30
 
@@ -51,21 +52,6 @@ def _device_hbm_limit_bytes(device: Any) -> int:
   if kind.startswith("TPU8") or kind == "TPU v8i":
     return 144 * _GIB
   raise ValueError(f"Unknown TPU device_kind={kind!r} on {device}.")
-
-
-def _live_arrays_hbm_usage_bytes(devices: list[Any]) -> dict[Any, int]:
-  """Computes per-device HBM bytes in use from `jax.live_arrays()` (Pathways)."""
-  used: dict[Any, int] = defaultdict(int)
-  seen_buffers: set[int] = set()
-  for array in jax.live_arrays():
-    if array.is_deleted():
-      continue
-    for shard in array.addressable_shards:
-      buf_id = id(shard.data)
-      if buf_id not in seen_buffers:
-        seen_buffers.add(buf_id)
-        used[shard.data.device] += shard.data.nbytes
-  return {d: used[d] for d in devices}
 
 
 def resolve_max_device_size_gib(
@@ -112,7 +98,9 @@ def resolve_max_device_size_gib(
       stats = None
     if not stats or "bytes_limit" not in stats or "bytes_in_use" not in stats:
       if live_used_by_device is None:
-        live_used_by_device = _live_arrays_hbm_usage_bytes(devices)
+        live_used_by_device = sharding_utils.live_arrays_hbm_usage_bytes(
+            devices
+        )
       stats = {
           "bytes_limit": _device_hbm_limit_bytes(device),
           "bytes_in_use": live_used_by_device[device],
@@ -629,7 +617,7 @@ def compute_page_limits(
   if not cache_geometries:
     raise ValueError("cache_geometries must not be empty.")
 
-  num_caches_per_geometry = Counter(cache_geometries.values())
+  num_caches_per_geometry = collections.Counter(cache_geometries.values())
   dtype_bytes = jnp.dtype(config.dtype).itemsize
 
   # Pages are sharded across DP replicas, so they are allocated in groups of

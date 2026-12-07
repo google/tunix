@@ -523,13 +523,19 @@ class CacheSizingTest(parameterized.TestCase):
     device = _FakeDevice(
         stats=None, device_kind="TPU v6e", raise_on_stats=raise_on_stats
     )
-    fake_data = mock.Mock(device=device, nbytes=4 * _GIB)
-    fake_shard = mock.Mock(data=fake_data)
+    fake_sharding = mock.Mock(addressable_devices={device})
+    fake_sharding.shard_shape.return_value = (1, _GIB)
     fake_live_array = mock.Mock(
-        is_deleted=lambda: False, addressable_shards=[fake_shard, fake_shard]
+        is_deleted=lambda: False,
+        shape=(1, _GIB),
+        nbytes=4 * _GIB,
+        sharding=fake_sharding,
     )
     deleted_array = mock.Mock(
-        is_deleted=lambda: True, addressable_shards=[fake_shard]
+        is_deleted=lambda: True,
+        shape=(1, _GIB),
+        nbytes=4 * _GIB,
+        sharding=fake_sharding,
     )
     with (
         mock.patch.object(
@@ -539,11 +545,13 @@ class CacheSizingTest(parameterized.TestCase):
             return_value=[device],
         ),
         mock.patch.object(
-            jax, "live_arrays", return_value=[fake_live_array, deleted_array]
+            jax,
+            "live_arrays",
+            return_value=[fake_live_array, deleted_array],
         ),
     ):
       size_gib = utils.resolve_max_device_size_gib(0.5, mesh)
-    # 0.5 * 32 GiB - 4 GiB (deduplicated across shards sharing buf_id) = 12 GiB.
+    # 0.5 * 32 GiB - 4 GiB (skipping deleted array).
     self.assertEqual(size_gib, 12.0)
 
 
