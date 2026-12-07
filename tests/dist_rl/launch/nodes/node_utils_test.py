@@ -361,7 +361,9 @@ class WorkerIdAndPortTest(absltest.TestCase):
         node_utils.worker_id(hp, "rollout", "r-0")
     env = {k: v for k, v in os.environ.items() if k != replica_env}
     with mock.patch.dict(os.environ, env, clear=True):
-      with self.assertRaisesRegex(ValueError, "must be set"):
+      with self.assertRaisesRegex(
+          ValueError, "must be set.*cluster_config.rollout_replicas=2"
+      ):
         node_utils.worker_id(hp, "rollout", "r-0")
 
   def test_external_target_uses_fixed_local_worker_ids(self):
@@ -424,8 +426,85 @@ class WorkerIdAndPortTest(absltest.TestCase):
             node_utils.worker_id(hp, "rollout", "rollout-0")
     env = {k: v for k, v in os.environ.items() if k != replica_env}
     with mock.patch.dict(os.environ, env, clear=True):
-      with self.assertRaisesRegex(ValueError, f"{replica_env} must be set"):
+      with self.assertRaisesRegex(
+          ValueError,
+          f"{replica_env} must be set.*cluster_config.rollout_replicas=3",
+      ):
         node_utils.worker_id(hp, "rollout", "rollout-0")
+
+  def _allow_autoscaling(self):
+    unimplemented = {
+        k: v
+        for k, v in resolve_config._UNIMPLEMENTED_KEYS.items()
+        if k != "cluster_config.k8s.rollout.autoscaling.enabled"
+    }
+    return mock.patch.object(
+        resolve_config, "_UNIMPLEMENTED_KEYS", unimplemented
+    )
+
+  def test_k8s_autoscaling_always_appends_index_without_upper_bound(self):
+    self.enter_context(self._allow_autoscaling())
+    prefix = "cluster_config.k8s.rollout.autoscaling"
+    hp = resolve_config.initialize([
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.trainer_id=trainer-1",
+        "cluster_config.k8s.rollout_id=roll-1",
+        "cluster_config.rollout_replicas=1",
+        f"{prefix}.enabled=true",
+        f"{prefix}.min_replicas=1",
+        f"{prefix}.max_replicas=4",
+        "agentic_grpo_config.beta=0.0",
+    ])
+    replica_env = node_utils.ROLLOUT_REPLICA_ENV
+    # Index is appended even when rollout_replicas == 1.
+    with mock.patch.dict(os.environ, {replica_env: "0"}):
+      self.assertEqual(node_utils.worker_id(hp, "rollout", "r-0"), "roll-1-0")
+      self.assertEqual(
+          node_utils.worker_id(hp, "trainer", "trainer-0"), "trainer-1"
+      )
+    # Indices >= rollout_replicas (1) and >= max_replicas (4) are accepted.
+    for index in ("3", "4", "10"):
+      with self.subTest(index=index):
+        with mock.patch.dict(os.environ, {replica_env: index}):
+          self.assertEqual(
+              node_utils.worker_id(hp, "rollout", "r-0"), f"roll-1-{index}"
+          )
+    # Negative and non-integer values are still rejected.
+    for bad_replica in ("", "x", "-1", "+1"):
+      with self.subTest(bad_replica=bad_replica):
+        with mock.patch.dict(os.environ, {replica_env: bad_replica}):
+          with self.assertRaisesRegex(
+              ValueError, f"{replica_env} must be a non-negative integer"
+          ):
+            node_utils.worker_id(hp, "rollout", "r-0")
+    # Unset env var is rejected even when rollout_replicas == 1.
+    env = {k: v for k, v in os.environ.items() if k != replica_env}
+    with mock.patch.dict(os.environ, env, clear=True):
+      with self.assertRaisesRegex(
+          ValueError,
+          f"{replica_env} must be set.*"
+          r"cluster_config\.k8s\.rollout\.autoscaling\.enabled=true",
+      ):
+        node_utils.worker_id(hp, "rollout", "r-0")
+
+  def test_k8s_autoscaling_off_preserves_single_replica_id(self):
+    hp = resolve_config.initialize([
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.rollout_id=roll-1",
+        "cluster_config.rollout_replicas=1",
+        "agentic_grpo_config.beta=0.0",
+    ])
+    replica_env = node_utils.ROLLOUT_REPLICA_ENV
+    env = {k: v for k, v in os.environ.items() if k != replica_env}
+    with mock.patch.dict(os.environ, env, clear=True):
+      self.assertEqual(node_utils.worker_id(hp, "rollout", "r-0"), "roll-1")
+    with mock.patch.dict(os.environ, {replica_env: "0"}):
+      self.assertEqual(node_utils.worker_id(hp, "rollout", "r-0"), "roll-1")
+    with mock.patch.dict(os.environ, {replica_env: "1"}):
+      with self.assertRaisesRegex(
+          ValueError, "out of range for cluster_config.rollout_replicas=1"
+      ):
+        node_utils.worker_id(hp, "rollout", "r-0")
 
   def test_service_port_reads_role_port(self):
     port_env = node_utils.WORKER_PORT_ENV

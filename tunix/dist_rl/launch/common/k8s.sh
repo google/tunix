@@ -321,18 +321,22 @@ stop_rollout() {
   if (( replicas <= 0 )); then
     return 0
   fi
-  local target_ids=()
-  local i
-  for ((i = 0; i < replicas; i++)); do
-    if (( replicas > 1 )); then
-      target_ids+=("${K8S_ROLLOUT_ID}-${i}")
-    else
-      target_ids+=("${K8S_ROLLOUT_ID}")
-    fi
-  done
   local resource_kind="jobset"
   if [[ "${K8S_ROLLOUT_JOBSET_YAML}" =~ ^leaderworkerset ]]; then
     resource_kind="leaderworkerset"
+  fi
+  local target_ids=()
+  if is_true "${K8S_ROLLOUT_AUTOSCALING_ENABLED:-false}"; then
+    target_ids=("${K8S_ROLLOUT_ID}")
+  else
+    local i
+    for ((i = 0; i < replicas; i++)); do
+      if (( replicas > 1 )); then
+        target_ids+=("${K8S_ROLLOUT_ID}-${i}")
+      else
+        target_ids+=("${K8S_ROLLOUT_ID}")
+      fi
+    done
   fi
   if is_true "${DRY_RUN}"; then
     echo "kubectl delete ${resource_kind} ${target_ids[*]} -n ${K8S_NAMESPACE}"
@@ -346,7 +350,7 @@ render_rollout_yaml() {
   local replica="$2"
 
   local env_prefix=""
-  if (( ROLLOUT_REPLICAS > 1 )); then
+  if ! is_true "${K8S_ROLLOUT_AUTOSCALING_ENABLED:-false}" && (( ROLLOUT_REPLICAS > 1 )); then
     # The node appends the index to `cluster_config.k8s.rollout_id`
     # (`node_utils.worker_id`), so it registers as `target_id`.
     env_prefix+=" DIST_RL_ROLLOUT_REPLICA=${replica}"
@@ -409,6 +413,14 @@ render_rollout_yaml() {
     ray_torch_args=(--ray_torch_tpu)
   fi
 
+  local autoscaling_args=()
+  if is_true "${K8S_ROLLOUT_AUTOSCALING_ENABLED:-false}"; then
+    autoscaling_args=(
+      --replicas="${ROLLOUT_REPLICAS}"
+      --rollout_replica_env_from_lws
+    )
+  fi
+
   run_yaml_gen \
     "${YAML_DIR}/${K8S_ROLLOUT_JOBSET_YAML}" \
     --jobset_name="${target_id}" \
@@ -439,6 +451,7 @@ render_rollout_yaml() {
     --pathways_gcs_scratch_location="${K8S_GCS_SCRATCH_LOCATION}" \
     "${TPU_JOBSET_GEN_ARGS[@]}" \
     "${ray_torch_args[@]}" \
+    "${autoscaling_args[@]}" \
     --worker_container_image="${K8S_TUNIX_IMAGE}" \
     --worker_container_port="${ROLLOUT_PORT}" \
     --ray_head_pre_init_command="${ray_head_pre_init_cmd}" \
@@ -456,6 +469,11 @@ start_rollout() {
   fi
   if ! is_jax_cache_disabled && [[ -n "${K8S_JAX_CACHE_ROLLOUT_GCS_DIR}" ]]; then
     echo "[launcher] Rollout JAX cache GCS: ${K8S_JAX_CACHE_ROLLOUT_GCS_DIR} (save=${K8S_JAX_CACHE_SAVE:-true})" >&2
+  fi
+
+  if is_true "${K8S_ROLLOUT_AUTOSCALING_ENABLED:-false}"; then
+    render_rollout_yaml "${K8S_ROLLOUT_ID}" "" | apply_manifest
+    return $?
   fi
 
   local placeholder_id="__TUNIX_ROLLOUT_ID__"

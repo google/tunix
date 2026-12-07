@@ -40,6 +40,7 @@ spec:
               value: $$(LWS_WORKER_INDEX)
             - name: TPU_MULTIHOST_BACKEND
               value: ray
+            ${ROLLOUT_REPLICA_ENV}
             command:
               - bash
               - -c
