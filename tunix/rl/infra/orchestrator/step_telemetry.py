@@ -25,9 +25,16 @@ from collections.abc import Hashable, Mapping, Sequence
 import dataclasses
 from typing import Any
 
+from absl import logging
 import numpy as np
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
+from tunix.rl.common import otel_registry
+
+# Shared with `rl_program._collect_and_log_step_metrics`'s
+# `advantage_nonzero_frac` threshold so OTel `zero_advantage` counts stay
+# consistent with W&B scalars despite float32 rounding noise around zero.
+ZERO_ADVANTAGE_ATOL = 1e-8
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -508,3 +515,92 @@ def slowest_rollouts_summary(
     fields.append(f"worker={window.worker_id}")
     described.append(" ".join(fields))
   return f"slowest {len(described)} of {len(timed)}: " + " | ".join(described)
+
+
+def sampled_tokens(item: datatypes.TrajectoryItem) -> int | None:
+  """Returns how many completion tokens `item` sampled, if recorded."""
+  traj = item.traj
+  if not isinstance(traj, Mapping):
+    return None
+  turn_lengths = traj.get("assistant_turn_lengths")
+  if turn_lengths is None:
+    return None
+  if isinstance(turn_lengths, (str, bytes)) or not isinstance(
+      turn_lengths, (Sequence, np.ndarray)
+  ):
+    logging.warning(
+        "%s: ignoring malformed assistant_turn_lengths %r.",
+        item.traj_id,
+        turn_lengths,
+    )
+    return None
+  if isinstance(turn_lengths, np.ndarray) and turn_lengths.ndim != 1:
+    logging.warning(
+        "%s: ignoring non-1D assistant_turn_lengths shape %s.",
+        item.traj_id,
+        turn_lengths.shape,
+    )
+    return None
+  total = 0
+  for length in turn_lengths:
+    if (
+        isinstance(length, bool)
+        or not isinstance(length, (int, np.integer))
+        or length < 0
+    ):
+      logging.warning(
+          "%s: ignoring malformed assistant_turn_lengths entry %r.",
+          item.traj_id,
+          length,
+      )
+      return None
+    total += int(length)
+  return total
+
+
+def classify_scored_tokens(
+    items: Sequence[datatypes.TrajectoryItem],
+    payloads: Sequence[datatypes.RLTrainerPayload],
+) -> dict[otel_registry.TokenFate, int]:
+  """Partitions a scored group's sampled tokens across terminal fates."""
+  effective = zero_advantage = loss_masked = invalid = 0
+  for item, payload in zip(items, payloads, strict=True):
+    sampled = sampled_tokens(item)
+    if sampled is None:
+      continue
+    if not item.is_valid:
+      invalid += sampled
+      continue
+    loss_mask = np.asarray(payload.completion_mask) != 0
+    advantages = np.asarray(payload.advantages, dtype=np.float32)
+    if advantages.size == 1:
+      advantages = advantages.reshape(())
+    elif advantages.shape != loss_mask.shape:
+      raise ValueError(
+          f"{item.traj_id}: advantages must hold one value per rollout or per"
+          f" completion token; got shape {advantages.shape} for a"
+          f" completion_mask of shape {loss_mask.shape}."
+      )
+    loss_tokens = int(np.count_nonzero(loss_mask))
+    effective_tokens = int(
+        np.count_nonzero(loss_mask & (np.abs(advantages) > ZERO_ADVANTAGE_ATOL))
+    )
+    effective += effective_tokens
+    zero_advantage += loss_tokens - effective_tokens
+    if loss_tokens > sampled:
+      logging.log_first_n(
+          logging.WARNING,
+          "%s: completion_mask has %d trainable tokens > %d sampled tokens;"
+          " clamping loss_masked to 0.",
+          10,
+          item.traj_id,
+          loss_tokens,
+          sampled,
+      )
+    loss_masked += max(0, sampled - loss_tokens)
+  return {
+      otel_registry.FATE_EFFECTIVE: effective,
+      otel_registry.FATE_ZERO_ADVANTAGE: zero_advantage,
+      otel_registry.FATE_LOSS_MASKED: loss_masked,
+      otel_registry.FATE_INVALID: invalid,
+  }

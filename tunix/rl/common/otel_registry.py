@@ -82,6 +82,19 @@ OrchestratorPhase = Literal[
     "weight_sync",
 ]
 OrchestratorQueue = Literal["raw_partial", "raw_ready", "scored"]
+TokenFate = Literal[
+    "effective",
+    "zero_advantage",
+    "loss_masked",
+    "invalid",
+    "filtered",
+]
+
+FATE_EFFECTIVE: TokenFate = "effective"
+FATE_ZERO_ADVANTAGE: TokenFate = "zero_advantage"
+FATE_LOSS_MASKED: TokenFate = "loss_masked"
+FATE_INVALID: TokenFate = "invalid"
+FATE_FILTERED: TokenFate = "filtered"
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
@@ -96,6 +109,7 @@ WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
 ORCHESTRATOR_MODES: tuple[OrchestratorMode, ...] = get_args(OrchestratorMode)
 ORCHESTRATOR_PHASES: tuple[OrchestratorPhase, ...] = get_args(OrchestratorPhase)
 ORCHESTRATOR_QUEUES: tuple[OrchestratorQueue, ...] = get_args(OrchestratorQueue)
+TOKEN_FATES: tuple[TokenFate, ...] = get_args(TokenFate)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -672,6 +686,23 @@ ORCHESTRATOR_STEP_DURATION_SPEC = register(
             ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
             ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
         ),
+    )
+)
+ORCHESTRATOR_TOKEN_FATE_SPEC = register(
+    InstrumentSpec(
+        name="tunix.goodput.tokens.total",
+        kind="counter",
+        role="orchestrator",
+        unit="{token}",
+        description=(
+            "Sampled completion tokens by goodput ledger fate (effective,"
+            " zero_advantage, loss_masked, invalid, filtered; invalid follows"
+            " TrajectoryItem.is_valid, including overlong_filter=True rollouts"
+            " whose conversation_masks are zeroed)."
+        ),
+        y_label="tokens/s",
+        group_by=("fate",),
+        plot_type="STACKED_AREA",
     )
 )
 ORCHESTRATOR_QUEUE_GROUPS_SPEC = register(

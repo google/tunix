@@ -51,6 +51,7 @@ from tunix.rl.common import dispatch_window
 from tunix.rl.common import lineage
 from tunix.rl.common import logging_utils
 from tunix.rl.common import otel_metrics
+from tunix.rl.common import otel_registry
 from tunix.rl.common import tagging
 from tunix.rl.common import train_common as rl_common
 from tunix.rl.infra.orchestrator import batch_assembly
@@ -84,6 +85,37 @@ _StepTimesPhase: TypeAlias = Literal[
 _STEP_TIMES_PHASE_ATTRS: Mapping[_StepTimesPhase, str] = {
     phase: f"{phase}_time" for phase in get_args(_StepTimesPhase)
 }
+
+
+def _filtered_token_fates(
+    group: Sequence[datatypes.TrajectoryItem],
+    filter_reason: str,
+) -> dict[otel_registry.TokenFate, int]:
+  """Maps dropped-group sampled tokens to OTel fates and validates reason."""
+  if filter_reason not in (
+      otel_events.FILTER_REASON_VERSION_WINDOW,
+      otel_events.FILTER_REASON_TIED_REWARDS,
+  ):
+    raise ValueError(
+        f"Unknown filter_reason {filter_reason!r}; expected"
+        f" {otel_events.FILTER_REASON_VERSION_WINDOW!r} or"
+        f" {otel_events.FILTER_REASON_TIED_REWARDS!r}."
+    )
+  is_tied = filter_reason == otel_events.FILTER_REASON_TIED_REWARDS
+  fates: dict[otel_registry.TokenFate, int] = {}
+  for item in group:
+    count = step_telemetry.sampled_tokens(item)
+    if count is None:
+      continue
+    if not is_tied:
+      fate = otel_registry.FATE_FILTERED
+    elif item.is_valid:
+      fate = otel_registry.FATE_ZERO_ADVANTAGE
+    else:
+      fate = otel_registry.FATE_INVALID
+    fates[fate] = fates.get(fate, 0) + count
+  return fates
+
 
 MetricsLogger = metrics_logger_lib.MetricsLogger
 MetricsLoggerOptions = metrics_logger_lib.MetricsLoggerOptions
@@ -891,9 +923,9 @@ class StandardRLProgram(RLProgram):
           current_policy_version=lambda: self.trainer_policy_version,
           on_group_filtered=self._on_raw_group_filtered,
       )
-    # Streaming OpenTelemetry metrics for step progress, phase durations, and
-    # orchestrator queues; a no-op until `otel_setup.setup_metrics` installs a
-    # provider.
+    # Streaming OpenTelemetry metrics for step progress, orchestrator queues,
+    # token goodput, and phase durations; a no-op until
+    # `otel_setup.setup_metrics` installs a provider.
     # `otel_meter_provider` overrides the process-global provider, for tests.
     self._otel_metrics = otel_metrics.OrchestratorOtelMetrics(
         mode=self.mode.value,
@@ -977,15 +1009,22 @@ class StandardRLProgram(RLProgram):
       *,
       filter_reason: str = otel_events.FILTER_REASON_VERSION_WINDOW,
   ) -> None:
-    """Notifies `dispatch_window`, emits drop lineage, and frees staged refs."""
+    """Notifies dispatch_window, frees staged refs, and emits OTel telemetry."""
+    # Validate unconditionally before mutating dispatch_window or skipping
+    # staged relay ref cleanup, regardless of whether the OTel API imported.
+    fates = _filtered_token_fates(
+        group if self._otel_metrics.enabled else (), filter_reason
+    )
     self.dispatch_window.on_group_filtered(group)
+    if self._relay is not None:
+      self._relay.release_dropped_refs(group)
+    if fates:
+      self._otel_metrics.record_token_fates(fates)
     self._otel_event_logs.record_filtered_group(
         group,
         policy_version=self.trainer_policy_version,
         filter_reason=filter_reason,
     )
-    if self._relay is not None:
-      self._relay.release_dropped_refs(group)
 
   def _lineage_metadata(
       self, metadata: Mapping[str, Any] | None
@@ -1307,6 +1346,10 @@ class StandardRLProgram(RLProgram):
     critique_time_s = time.monotonic() - critique_start
     self._otel_metrics.record_phase_time("critique", critique_time_s)
     self._otel_event_logs.record_scored_group(items, rewards)
+    if self._otel_metrics.enabled:
+      self._otel_metrics.record_token_fates(
+          step_telemetry.classify_scored_tokens(items, payloads)
+      )
     return ScoredGroup(
         payloads=tuple(payloads),
         items=tuple(items),
@@ -1660,8 +1703,9 @@ class StandardRLProgram(RLProgram):
     advantage_abs_mean = (
         float(np.mean(np.abs(step_advantages))) if step_advantages else 0.0
     )
+    zero_atol = step_telemetry.ZERO_ADVANTAGE_ATOL
     advantage_nonzero_frac = (
-        float(np.mean(np.abs(step_advantages) > 1e-8))
+        float(np.mean(np.abs(step_advantages) > zero_atol))
         if step_advantages
         else 0.0
     )

@@ -588,6 +588,23 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
         },
     )
 
+  def test_startup_initializes_zero_baselines_for_token_fates(self):
+    emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        step_fn=lambda: 0,
+        queue_depths_fn=_queue_depths,
+        meter_provider=self.provider,
+    )
+    self.addCleanup(emitter.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    fate_points = otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC, "fate"
+    )
+    self.assertEqual(
+        fate_points, {fate: 0.0 for fate in otel_registry.TOKEN_FATES}
+    )
+
   def test_observable_instruments_report_live_state_until_closed(self):
     step_box = [0]
     emitter = otel_metrics.OrchestratorOtelMetrics(
@@ -703,7 +720,7 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
         {"train": 2.0, "eval": 5.0},
     )
 
-  def test_streaming_phase_times_and_step_duration(self):
+  def test_streaming_counters_and_histograms(self):
     emitter = otel_metrics.OrchestratorOtelMetrics(
         mode="train",
         step_fn=lambda: 0,
@@ -725,12 +742,20 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
     emitter.record_phase_time("checkpoint", float("nan"))
     emitter.record_step_duration(18.25)
     emitter.record_step_duration(float("nan"))  # Ignored.
+    emitter.record_token_fates({
+        otel_registry.FATE_FILTERED: 5,
+        otel_registry.FATE_EFFECTIVE: 2,
+        otel_registry.FATE_ZERO_ADVANTAGE: 7,
+        otel_registry.FATE_LOSS_MASKED: 1,
+        otel_registry.FATE_INVALID: 5,
+    })
 
     hists = otel_testing.collect_metrics(self.reader)
     self.assertEqual(
         hists[otel_registry.ORCHESTRATOR_STEP_DURATION_SPEC.name],
         [(18.25, 1, {otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"})],
     )
+
     _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
     phase_times = otel_testing.points_by_attr(
         points, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
@@ -739,6 +764,19 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
     self.assertAlmostEqual(phase_times["critique"], 0.4)
     self.assertAlmostEqual(phase_times["policy_training"], 1.2)
     self.assertNotIn("checkpoint", phase_times)
+    fates = otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC, "fate"
+    )
+    self.assertEqual(
+        fates,
+        {
+            "filtered": 5.0,
+            "effective": 2.0,
+            "zero_advantage": 7.0,
+            "loss_masked": 1.0,
+            "invalid": 5.0,
+        },
+    )
 
   def test_enabled_tracks_noop_proxy_and_sdk_meter_providers(self):
     noop_emitter = otel_metrics.OrchestratorOtelMetrics(
@@ -820,9 +858,75 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
       self.assertFalse(noop.enabled)
       noop.record_phase_time("packing", 0.1)
       noop.record_step_duration(1.0)
+      noop.record_token_fates({otel_registry.FATE_EFFECTIVE: 1})
       noop.close()
       with self.assertRaisesRegex(ValueError, "Unknown orchestrator phase"):
         noop.record_phase_time(cast(Any, "bogus_phase"), 0.1)
+      with self.assertRaisesRegex(ValueError, "Unknown token fate"):
+        noop.record_token_fates({cast(Any, "bogus"): 1})
+      with self.assertRaisesRegex(ValueError, "must be >= 0"):
+        noop.record_token_fates({otel_registry.FATE_EFFECTIVE: -2})
+      for bad_count in (True, float("inf"), float("nan"), 1.5):
+        with self.assertRaisesRegex(TypeError, "must be a non-negative int"):
+          noop.record_token_fates(
+              {otel_registry.FATE_EFFECTIVE: cast(Any, bad_count)}
+          )
+
+  def test_record_token_fates_commits_no_partial_metrics_on_invalid_entry(self):
+    emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        step_fn=lambda: 0,
+        queue_depths_fn=_queue_depths,
+        meter_provider=self.provider,
+    )
+    self.addCleanup(emitter.close)
+
+    with self.assertRaisesRegex(ValueError, "Unknown token fate"):
+      emitter.record_token_fates({
+          otel_registry.FATE_EFFECTIVE: 5,
+          cast(Any, "bogus"): 1,
+      })
+    with self.assertRaisesRegex(ValueError, "must be >= 0"):
+      emitter.record_token_fates({
+          otel_registry.FATE_EFFECTIVE: 5,
+          otel_registry.FATE_INVALID: -1,
+      })
+    for bad_count in (True, float("inf"), float("nan"), 1.5):
+      with self.assertRaisesRegex(TypeError, "must be a non-negative int"):
+        emitter.record_token_fates({
+            otel_registry.FATE_EFFECTIVE: 5,
+            otel_registry.FATE_INVALID: cast(Any, bad_count),
+        })
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    fate_points = otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC, "fate"
+    )
+    self.assertEqual(
+        fate_points, {fate: 0.0 for fate in otel_registry.TOKEN_FATES}
+    )
+
+  def test_record_token_fates_swallows_counter_errors(self):
+    emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        step_fn=lambda: 0,
+        queue_depths_fn=_queue_depths,
+        meter_provider=self.provider,
+    )
+    self.addCleanup(emitter.close)
+
+    with (
+        mock.patch.object(
+            emitter._token_fate_counter,
+            "add",
+            side_effect=RuntimeError("exporter down"),
+        ),
+        self.assertLogs(level="WARNING") as logs,
+    ):
+      emitter.record_token_fates({otel_registry.FATE_EFFECTIVE: 3})
+    self.assertTrue(
+        any("Failed to record token fate" in msg for msg in logs.output)
+    )
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ ORCHESTRATOR_MODE_ATTRIBUTE = "mode"
 _VALID_ORCHESTRATOR_MODES: frozenset[str] = frozenset(
     otel_registry.ORCHESTRATOR_MODES
 )
+_VALID_TOKEN_FATES: frozenset[str] = frozenset(otel_registry.TOKEN_FATES)
 _VALID_ORCHESTRATOR_PHASES: frozenset[str] = frozenset(
     otel_registry.ORCHESTRATOR_PHASES
 )
@@ -486,6 +487,7 @@ class OrchestratorOtelMetrics:
     provider, meter = _resolve_meter(_ORCHESTRATOR_METER_NAME, meter_provider)
     self._provider = provider
     self._meter = meter
+    self._token_fate_counter: otel_api_types.Counter | None = None
     self._phase_time_counter: otel_api_types.Counter | None = None
     self._step_duration_hist: otel_api_types.Histogram | None = None
     if provider is None or meter is None:
@@ -505,12 +507,24 @@ class OrchestratorOtelMetrics:
             ),
         ),
     )
+    self._token_fate_counter = _create_counter(
+        meter, otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC
+    )
     self._phase_time_counter = _create_counter(
         meter, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC
     )
     self._step_duration_hist = _create_histogram(
         meter, otel_registry.ORCHESTRATOR_STEP_DURATION_SPEC
     )
+
+    # Trigger: multi-turn step 0 can run for 20+ minutes before its first
+    # scored group, and healthy runs keep `invalid == 0` / `filtered == 0`.
+    # Seeding `add(0)` establishes a `t=0` baseline for Cloud Monitoring
+    # `ALIGN_RATE` normalization on every bounded token-fate series immediately.
+    for fate in otel_registry.TOKEN_FATES:
+      self._token_fate_counter.add(
+          0, attributes={**self._mode_attrs, "fate": fate}
+      )
 
   def _emit_queue_groups(
       self, observation_cls: type[otel_api_types.Observation]
@@ -569,3 +583,41 @@ class OrchestratorOtelMetrics:
       self._step_duration_hist.record(
           max(0.0, fval), attributes=self._mode_attrs
       )
+
+  def record_token_fates(
+      self, fate_counts: Mapping[otel_registry.TokenFate, int]
+  ) -> None:
+    """Streams token fate counts to `tunix.goodput.tokens.total`."""
+    validated: list[tuple[otel_registry.TokenFate, int]] = []
+    for fate, count in fate_counts.items():
+      if fate not in _VALID_TOKEN_FATES:
+        raise ValueError(
+            f"Unknown token fate {fate!r}; expected one of"
+            f" {otel_registry.TOKEN_FATES}."
+        )
+      if isinstance(count, bool) or not isinstance(count, int):
+        raise TypeError(
+            f"Token count for fate {fate!r} must be a non-negative int, got"
+            f" {count!r}."
+        )
+      if count < 0:
+        raise ValueError(
+            f"Token count for fate {fate!r} must be >= 0, got {count}."
+        )
+      if count > 0:
+        validated.append((fate, count))
+    if self._token_fate_counter is None:
+      return
+    for fate, count in validated:
+      try:
+        self._token_fate_counter.add(
+            count, attributes={**self._mode_attrs, "fate": fate}
+        )
+      except Exception:  # pylint: disable=broad-except
+        # Telemetry must never abort critique or dropped-group cleanup.
+        logging.warning(
+            "Failed to record token fate %r (%d).",
+            fate,
+            count,
+            exc_info=True,
+        )
