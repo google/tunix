@@ -28,6 +28,7 @@ from collections.abc import Callable, Mapping
 import dataclasses
 import functools
 import importlib
+import inspect
 import logging
 import os
 import sys
@@ -47,6 +48,7 @@ from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
 from tunix.rl.common import timeouts
 from tunix.rl.infra.worker import rollout_worker
+from tunix.rl.rollout import raiden_weight_sync_mixin
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.rl.rollout import vllm_from_hf_manifest
 from tunix.rl.weight_sync import fs_synchronizer
@@ -716,7 +718,33 @@ def _create_vanilla_sampler(
       transformer=model,
       tokenizer=tokenizer,
       config=config,
+      weight_mapping_manifest_builder=_vanilla_manifest_builder(hp, model),
   )
+
+
+def _uses_hf_mapping(hp: resolve_config.DistHyperParameters) -> bool:
+  """Whether to publish a manifest; MaxText rollouts convert on their own."""
+  return bool(hp.config_mapping("weight_sync_config")["use_hf_mapping"]) and (
+      hp.config_mapping(_ROLLOUT_KEY)["model_source"] != "maxtext"
+  )
+
+
+def _vanilla_manifest_builder(
+    hp: resolve_config.DistHyperParameters, model: Any
+) -> raiden_weight_sync_mixin.WeightMappingManifestBuilder | None:
+  """Returns the rollout family's `HF -> Tunix` manifest builder, if used."""
+  if not _uses_hf_mapping(hp):
+    return None
+  params_lib = automodel.get_model_module(
+      str(hp.config_mapping(_ROLLOUT_KEY)["model_name"]),
+      automodel.ModelModule.PARAMS,
+  )
+  build = params_lib.build_from_hf_manifest
+  if "hf_variant" in inspect.signature(build).parameters:
+    manifest = build(model.config, hf_variant=model._hf_variant)  # pylint: disable=protected-access
+  else:
+    manifest = build(model.config)
+  return lambda _: manifest
 
 
 def _create_inprocess_vllm_sampler(
@@ -749,7 +777,24 @@ def _create_inprocess_vllm_sampler(
       mesh=rollout_mesh,
       max_concurrency=max_concurrency,
       raiden_sync_delegate=sync_delegate,
+      weight_mapping_manifest_builder=_inprocess_vllm_manifest_builder(hp),
   )
+
+
+def _inprocess_vllm_manifest_builder(
+    hp: resolve_config.DistHyperParameters,
+) -> raiden_weight_sync_mixin.WeightMappingManifestBuilder | None:
+  """Returns the `HF -> vllm_jax` manifest builder, if `use_hf_mapping`."""
+  if not _uses_hf_mapping(hp):
+    return None
+  model_name = str(hp.config_mapping(_ROLLOUT_KEY)["model_name"])
+  manifest_builder = _resolve_vllm_jax_hf_manifest_builder(
+      model_name, mode=str(hp.config_mapping("weight_sync_config")["mode"])
+  )
+  model_cfg = automodel.call_model_config(model_name)
+  # Rejects unsupported variants (e.g. Qwen3 MoE) before vLLM starts.
+  manifest_builder(model_cfg, None)
+  return functools.partial(manifest_builder, model_cfg)
 
 
 def _resolve_vllm_jax_hf_manifest_builder(

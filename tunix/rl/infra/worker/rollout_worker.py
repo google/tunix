@@ -379,6 +379,16 @@ class RolloutWorker(abstract_worker.Worker):
     self._ensure_initialized()
     return await self.manager.get_weight_mesh_shapes()
 
+  def get_weight_mapping_manifest(self) -> str | None:
+    """Returns the sampler's serialized `HF -> sampler` manifest, if any."""
+    self._ensure_initialized()
+    return self.manager.get_weight_mapping_manifest()
+
+  def get_target_param_order(self) -> tuple[str, ...] | None:
+    """Returns bind-ordered canonical destination parameter keys, if any."""
+    self._ensure_initialized()
+    return self.manager.get_target_param_order()
+
   def _stamp_worker_lineage(
       self,
       metadata: dict[str, Any] | None,

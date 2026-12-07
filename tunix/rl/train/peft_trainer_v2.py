@@ -34,6 +34,7 @@ import numpy as np
 import optax
 from tunix.common import configs
 from tunix.common import datatypes as common_datatypes
+from tunix.models import hf_mapping
 from tunix.perf.experimental import constants as perf_constants
 from tunix.perf.experimental import tracer as perf_tracer_lib
 from tunix.perf import metrics as perf_metrics
@@ -41,6 +42,7 @@ from tunix.perf import trace as perf_trace
 from tunix.rl.common import datatypes
 from tunix.rl.train import abstract_trainer
 from tunix.rl.train import jax_pytrees  # pylint: disable=unused-import
+from tunix.rl.weight_sync import weight_utils
 from tunix.sft import checkpoint_manager
 from tunix.sft import hooks
 from tunix.sft import inflight_throttler
@@ -398,6 +400,44 @@ class _NativeStagingSynchronizer(SourceWeightSynchronizer, Protocol):
     ...
 
 
+def _compile_hf_manifest_converter(
+    to_hf_manifest: Mapping[str, Any],
+    from_hf_manifest: str,
+    param_order: tuple[str, ...],
+) -> Callable[[Any], weight_utils.OrderedWeights]:
+  """Builds a jitted converter emitting destination `OrderedWeights`."""
+  src = hf_mapping.parse_manifest(to_hf_manifest)
+  dst = hf_mapping.parse_manifest(from_hf_manifest)
+  expected_keys = frozenset(param_order)
+
+  @jax.jit
+  def _convert_flat(
+      weights: Mapping[str, jax.Array],
+  ) -> weight_utils.OrderedWeights:
+    converted = hf_mapping.from_hf_impl(
+        dst, hf_mapping.to_hf_impl(src, weights), mesh=None
+    )
+    # Manifests pass unmatched keys (e.g. LoRA) through unchanged; destinations
+    # only bind keys listed in `param_order`.
+    unknown = sorted(converted.keys() - expected_keys)
+    if unknown:
+      raise ValueError(
+          "Converted weights have no destination counterpart:"
+          f" {unknown[:5]!r} ({len(unknown)} total)."
+      )
+    return weight_utils.OrderedWeights(
+        (key, converted[key]) for key in param_order if key in converted
+    )
+
+  def _convert(state: Any) -> weight_utils.OrderedWeights:
+    names, arrays = weight_utils.flatten_weights(state)
+    return _convert_flat(
+        {weight_utils.param_key(n): a for n, a in zip(names, arrays)}
+    )
+
+  return _convert
+
+
 def _default_weight_sync_worker() -> SourceWeightSynchronizer:
   from tunix.rl.weight_sync import raiden_synchronizer  # pylint: disable=g-import-not-at-top
 
@@ -524,6 +564,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       ) = None,
       sampler_type: str = "inprocess_vllm",
       rollout_tp_size: int = 1,
+      to_hf_manifest: Mapping[str, Any] | None = None,
   ):
     # TODO(noghabi): Implement sequence packing for SFT and remove this check.
     if (
@@ -628,6 +669,14 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     self._target_state = None
     self._sampler_type = sampler_type
     self._rollout_tp_size = rollout_tp_size
+    # Set under `weight_sync_config.use_hf_mapping`: composed with the
+    # rollout's manifest into one jitted converter, rebuilt per destination.
+    self._to_hf_manifest = to_hf_manifest
+    self._weight_mapping_manifest: str | None = None
+    self._target_param_order: tuple[str, ...] | None = None
+    self._hf_manifest_fn: (
+        Callable[[Any], weight_utils.OrderedWeights] | None
+    ) = None
     self._weight_sync_worker: SourceWeightSynchronizer | None = None
     self._weight_sync_worker_factory: Callable[[], SourceWeightSynchronizer] = (
         weight_sync_worker_factory or _default_weight_sync_worker
@@ -656,7 +705,37 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
   def with_data_hooks(self, data_hooks: hooks.DataHooks):
     self.data_hooks = data_hooks
 
+  def set_target_metadata(
+      self, metadata: datatypes.WeightSyncTargetMetadata
+  ) -> None:
+    """Stores target metadata (`state`, `hf_manifest`, `param_order`)."""
+    if not isinstance(metadata, datatypes.WeightSyncTargetMetadata):
+      raise TypeError(
+          "Expected metadata to be a WeightSyncTargetMetadata, got"
+          f" {type(metadata).__name__}."
+      )
+    if isinstance(metadata.state, nnx.State):
+      raise TypeError(
+          "WeightSyncTargetMetadata.state must be a WeightSyncTargetState or"
+          " None, got nnx.State; nnx.State is only accepted by the deprecated"
+          " set_target_state."
+      )
+    self._target_state = _to_nnx_target_state(metadata.state)
+    self._weight_mapping_manifest = metadata.hf_manifest
+    self._target_param_order = metadata.param_order
+    self._hf_manifest_fn = None
+
   def set_target_state(self, target_state: Any) -> None:
+    """DEPRECATED: Migrate to `set_target_metadata`.
+
+    Removal planned in the next release.
+    TODO(lancewang): Remove `set_target_state` once all callers migrate to
+    `set_target_metadata`.
+
+    Args:
+      target_state: The target state pytree from the rollout worker
+        (`WeightSyncTargetState`, `nnx.State`, or `None`).
+    """
     self._target_state = _to_nnx_target_state(target_state)
 
   def clear_jit_cache(self):
@@ -1603,6 +1682,35 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
         # so trainer HBM does not pin an extra model copy during fwd/bwd.
         cast(_NativeStagingSynchronizer, worker).unbind()
 
+    if self._to_hf_manifest is not None:
+      if self._hf_manifest_fn is None:
+        if (
+            self._weight_mapping_manifest is None
+            or self._target_param_order is None
+        ):
+          raise RuntimeError(
+              "weight_sync_config.use_hf_mapping needs the rollout's"
+              " weight-mapping manifest and param_order before the first"
+              " sync; is the rollout a Tunix `vanilla` or `inprocess_vllm`?"
+          )
+        self._hf_manifest_fn = _compile_hf_manifest_converter(
+            self._to_hf_manifest,
+            self._weight_mapping_manifest,
+            self._target_param_order,
+        )
+      worker.bind(self._hf_manifest_fn(nnx.state(self.model, nnx.Param)))
+    else:
+      self._bind_mapping_config_state(worker)
+
+    worker.d2h(sync_request=sync_request)
+    if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
+      logging.info("source checksums: %s", worker.checksums())
+    return [worker.work_unit_metadata()]
+
+  def _bind_mapping_config_state(
+      self, worker: SourceWeightSynchronizer
+  ) -> None:
+    """Binds the weights converted by the per-family `MappingConfig`."""
     backend = "vllm_jax" if "vllm" in self._sampler_type else self._sampler_type
     mapping_config = getattr(self.config, "mapping_config", None)
     if (
@@ -1652,11 +1760,6 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       if self._target_state is not None:
         src_state = _cast_state_to_target_dtypes(src_state, self._target_state)
       worker.bind(src_state)
-
-    worker.d2h(sync_request=sync_request)
-    if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
-      logging.info("source checksums: %s", worker.checksums())
-    return [worker.work_unit_metadata()]
 
   @override
   def release_weight_sync(self, *, sync_request: Any = None) -> Any:

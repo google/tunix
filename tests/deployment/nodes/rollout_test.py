@@ -876,6 +876,51 @@ class SamplerTest(absltest.TestCase):
         0.8,
     )
 
+  def test_use_hf_mapping_publishes_the_rollout_manifest(self):
+    hf = "weight_sync_config.use_hf_mapping=true"
+    self.assertIsNone(rollout._inprocess_vllm_manifest_builder(_hp()))
+    self.assertIsNone(rollout._vanilla_manifest_builder(_hp(), mock.sentinel.m))
+    # MaxText converts its own weights; the knob does not apply.
+    self.assertFalse(
+        rollout._uses_hf_mapping(
+            _hp(
+                hf,
+                "weight_sync_config.mode=raiden",
+                "model_config.model_source=maxtext",
+                "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+                "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+            )
+        )
+    )
+
+    builder = mock.Mock(return_value={"rules": []})
+    with (
+        mock.patch.object(
+            rollout.automodel, "call_model_config", return_value=mock.sentinel.c
+        ),
+        mock.patch.object(
+            rollout.vllm_from_hf_manifest,
+            "resolve_vllm_jax_from_hf_manifest_builder",
+            return_value=builder,
+        ),
+    ):
+      vllm_builder = rollout._inprocess_vllm_manifest_builder(_hp(hf))
+    assert vllm_builder is not None
+    # The config is validated (e.g. Qwen3 MoE rejected) before vLLM starts.
+    builder.assert_called_once_with(mock.sentinel.c, None)
+    self.assertEqual(vllm_builder({"w": (4, 2)}), {"rules": []})
+    builder.assert_called_with(mock.sentinel.c, {"w": (4, 2)})
+
+    model = mock.Mock(spec=["config"], config=mock.sentinel.cfg)
+    params = mock.Mock(spec=["build_from_hf_manifest"])
+    params.build_from_hf_manifest = lambda cfg: {"cfg": str(cfg)}
+    with mock.patch.object(
+        rollout.automodel, "get_model_module", return_value=params
+    ):
+      vanilla_builder = rollout._vanilla_manifest_builder(_hp(hf), model)
+    assert vanilla_builder is not None
+    self.assertEqual(vanilla_builder({}), {"cfg": str(mock.sentinel.cfg)})
+
   def test_fs_sync_delegate_binds_hf_manifest_and_validates_preconditions(self):
     self.assertIsNone(
         rollout._fs_sync_delegate(

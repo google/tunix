@@ -134,7 +134,8 @@
           "config": "<tunix.rl.infra.worker.rollout_worker.RolloutConfig()>",
           "server_id": "rollout-0",
           "tokenizer": "<tokenizer>",
-          "transformer": "<tunix.models.automodel.AutoModel.from_pretrained()[0]>"
+          "transformer": "<tunix.models.automodel.AutoModel.from_pretrained()[0]>",
+          "weight_mapping_manifest_builder": null
         }
       }
     },

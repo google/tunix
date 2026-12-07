@@ -293,6 +293,14 @@ class Sampler(Protocol):
     """
     return None
 
+  def get_weight_mapping_manifest(self) -> str | None:
+    """Returns the serialized `HF -> sampler` manifest, or None if unset."""
+    return None
+
+  def get_target_param_order(self) -> tuple[str, ...] | None:
+    """Returns bind-ordered canonical parameter keys, or None if unset."""
+    return None
+
   async def get_weight_sync_metadata(self, **kwargs) -> Any:
     """Returns the sharding specs and layout metadata across devices for policy model weights."""
     ...

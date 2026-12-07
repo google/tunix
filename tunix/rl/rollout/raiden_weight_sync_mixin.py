@@ -17,14 +17,21 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
-from typing import Any, Protocol, TYPE_CHECKING, runtime_checkable
+from collections.abc import Callable, Mapping
+import json
+from typing import Any, Protocol, TYPE_CHECKING, TypeAlias, runtime_checkable
 
 from flax import nnx
 import jax.numpy as jnp
 from tunix.common import configs
+from tunix.models import hf_mapping
 from tunix.rl.common import datatypes
 from tunix.rl.rollout import sampler as base_sampler_lib
+from tunix.rl.weight_sync import weight_utils
+
+WeightMappingManifestBuilder: TypeAlias = Callable[
+    [Mapping[str, tuple[int, ...]]], Mapping[str, Any]
+]
 
 
 def _to_weight_sync_param_specs(
@@ -124,6 +131,7 @@ class DestinationWeightSyncMixin:
   enable_raiden: bool = False
   raiden_sync_delegate: Any = None
   _sync_delegate: DestinationWeightSyncDelegate | None = None
+  weight_mapping_manifest_builder: WeightMappingManifestBuilder | None = None
 
   def _get_active_delegate(self) -> DestinationWeightSyncDelegate | None:
     if self._sync_delegate is not None:
@@ -227,6 +235,25 @@ class DestinationWeightSyncMixin:
   def get_target_state(self) -> datatypes.WeightSyncTargetState:
     """Returns a framework-neutral shape/dtype tree for weight conversion."""
     return _to_weight_sync_param_specs(self.transformer_state)
+
+  def get_weight_mapping_manifest(self) -> str | None:
+    """Returns the `HF -> sampler` manifest fitted to the live state, or None."""
+    if self.weight_mapping_manifest_builder is None:
+      return None
+    shapes, float_dtype = weight_utils.bindable_param_specs(
+        self.transformer_state
+    )
+    manifest = self.weight_mapping_manifest_builder(shapes)
+    if float_dtype is not None:
+      manifest = hf_mapping.with_default_float_dtype(manifest, float_dtype)
+    return json.dumps(manifest, sort_keys=True)
+
+  def get_target_param_order(self) -> tuple[str, ...] | None:
+    """Returns bind-ordered canonical `param_key`s when HF mapping is used."""
+    if self.weight_mapping_manifest_builder is None:
+      return None
+    shapes, _ = weight_utils.bindable_param_specs(self.transformer_state)
+    return tuple(shapes)
 
   # TODO(tunix-dev): Make `pause`/`resume` abstract (or type the host sampler
   # with a Protocol) so a sampler that forgets to override them fails loudly

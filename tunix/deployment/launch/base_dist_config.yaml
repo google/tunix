@@ -432,6 +432,11 @@ weight_sync_config:
   # `rollout_engine: inprocess_vllm`. "basic" stages whole canonical HF tensors
   # in host RAM and streams them over TCP.
   mode: "none"
+  # TEMPORARY, to be removed once the two converge: a Tunix trainer converts
+  # its weights for `mode: "raiden"`/`"noop"` with the declarative HF mappings
+  # (one jitted `to_hf` -> rollout `from_hf` step) instead of `MappingConfig`.
+  # Ignored when MaxText converts the weights.
+  use_hf_mapping: false
   use_weight_converter: true
   prefuse_moe_weights: true
   # Log weight checksums on both sides of each sync, and Raiden's transfer

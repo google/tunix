@@ -36,6 +36,7 @@ import jaxtyping
 import numpy as np
 import transformers
 from tunix.common import configs
+from tunix.rl.rollout import raiden_weight_sync_mixin
 from tunix.rl.rollout import sampler as base_sampler_lib
 from tunix.rl.rollout.raiden_weight_sync_mixin import (
     RaidenDestinationWeightSyncMixin,
@@ -222,6 +223,9 @@ class VanillaSampler(
       ),
       image_processor: image_processor.ImageProcessor | None = None,
       raiden_sync_delegate: Any = None,
+      weight_mapping_manifest_builder: (
+          raiden_weight_sync_mixin.WeightMappingManifestBuilder | None
+      ) = None,
   ):
     """Initializes the sampler.
 
@@ -232,6 +236,9 @@ class VanillaSampler(
       tokenizer: HuggingFace or SentencePiece tokenizer for the given model.
       image_processor: The image processor.
       raiden_sync_delegate: Optional Raiden weight sync delegate.
+      weight_mapping_manifest_builder: Builds the `HF -> Tunix` manifest this
+        sampler publishes through `get_weight_mapping_manifest()`; None
+        publishes none.
     """
     if config.kv_cache_size <= 0:
       raise ValueError(
@@ -244,6 +251,7 @@ class VanillaSampler(
     self.image_processor = image_processor
     self.cache_size: int = self.config.kv_cache_size
     self.raiden_sync_delegate = raiden_sync_delegate
+    self.weight_mapping_manifest_builder = weight_mapping_manifest_builder
     self.weight_sync_mode = self.config.weight_sync_mode
     self.enable_raiden = (
         self.weight_sync_mode == weight_sync.WeightSyncMode.RAIDEN

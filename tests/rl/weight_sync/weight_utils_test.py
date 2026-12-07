@@ -506,6 +506,40 @@ class WeightUtilsTest(absltest.TestCase):
     meta = weight_utils.tensor_metadata("w", ffi_arr, 0, use_ffi=True)
     self.assertEqual(meta.global_shard_indices, (0, 1, 2, 3))
 
+  def test_ordered_weights_preserves_insertion_order_through_jit(self):
+    order = ("layers.2.w", "layers.10.w", "layers.1.w")
+    fn = jax.jit(
+        lambda x: weight_utils.OrderedWeights(
+            (k, x + i) for i, k in enumerate(order)
+        )
+    )
+    ordered = fn(jnp.zeros((2,), dtype=jnp.float32))
+    names, arrays = weight_utils.flatten_weights(ordered)
+    self.assertEqual([weight_utils.param_key(n) for n in names], list(order))
+    self.assertEqual([float(a[0]) for a in arrays], [0.0, 1.0, 2.0])
+
+  def test_bindable_param_specs_preserves_order_and_rejects_mixed_dtypes(self):
+    state = {
+        "model": {
+            "layers": {
+                10: {"w": jnp.ones((2, 2), jnp.bfloat16)},
+                2: {"w": jnp.ones((2, 2), jnp.bfloat16)},
+            },
+            "rotary_emb": {"cos_sin_cache": jnp.ones((4,), jnp.float32)},
+        }
+    }
+    shapes, float_dtype = weight_utils.bindable_param_specs(state)
+    self.assertEqual(list(shapes), ["layers.2.w", "layers.10.w"])
+    self.assertEqual(shapes["layers.2.w"], (2, 2))
+    self.assertEqual(float_dtype, "bfloat16")
+
+    mixed_state = {
+        "w_bf16": jnp.ones((2,), jnp.bfloat16),
+        "norm_f32": jnp.ones((2,), jnp.float32),
+    }
+    with self.assertRaisesRegex(ValueError, "uniform floating dtype"):
+      weight_utils.bindable_param_specs(mixed_state)
+
 
 if __name__ == "__main__":
   jax.config.update("jax_num_cpu_devices", 4)

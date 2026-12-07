@@ -413,6 +413,13 @@ def _assign_rollout_stripes(
   return target_actors, actors[best_w]
 
 
+def _is_missing_attribute_error(exc: BaseException) -> bool:
+  """Returns whether `exc` indicates an absent worker method."""
+  if isinstance(exc, AttributeError):
+    return True
+  return isinstance(exc, RuntimeError) and "AttributeError" in str(exc)
+
+
 class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
   """Worker-backed compute router dispatching RPCs across role pools."""
 
@@ -462,6 +469,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     self._staging_overcommit_factor: float = 1.0
     self._evicted_release_skips_total: int = 0
     self._rollout_epoch: int = 0
+    self._warned_legacy_target_state: bool = False
     self._configured_trainers: dict[
         remote_execution.ActorHandle, _TrainerConfigSnapshot
     ] = {}
@@ -511,7 +519,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       self,
       role: datatypes.Role,
   ) -> None:
-    """Seeds trainer-side weight sync with the rollout target-state skeleton."""
+    """Seeds trainer-side weight sync with rollout target metadata."""
     trainer = self._role_handle(role)
     # Match the weight sync destinations: a rejoined rollout worker still in
     # PENDING_WEIGHT_SYNC can seed the trainer before its first sync.
@@ -522,14 +530,73 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       return
 
     rollout = rollout_handles[0]
+    # When `weight_sync_config.use_hf_mapping` is enabled, the rollout
+    # publishes its `HF -> sampler` manifest and bind order; failures fail fast
+    # with no fallback to legacy `target_state` or `set_target_state`.
+    hf_manifest = await self._invoke_worker(
+        rollout, "get_weight_mapping_manifest"
+    )
+    if hf_manifest is not None:
+      param_order = await self._invoke_worker(rollout, "get_target_param_order")
+      if param_order is None:
+        raise ValueError(
+            "Rollout published an HF weight-mapping manifest without"
+            " param_order."
+        )
+      metadata = datatypes.WeightSyncTargetMetadata(
+          state=None,
+          hf_manifest=hf_manifest,
+          param_order=tuple(param_order),
+      )
+      await self._invoke_worker(
+          trainer, "set_target_metadata", metadata=metadata
+      )
+      return
+
     try:
       target_state = await self._invoke_worker(rollout, "get_target_state")
-      await self._invoke_worker(
-          trainer, "set_target_state", target_state=target_state
-      )
     except (AttributeError, RuntimeError) as exc:
-      if isinstance(exc, RuntimeError) and "AttributeError" not in str(exc):
+      if not _is_missing_attribute_error(exc):
         raise
+      return
+
+    metadata = datatypes.WeightSyncTargetMetadata(state=target_state)
+    try:
+      await self._invoke_worker(
+          trainer, "set_target_metadata", metadata=metadata
+      )
+    except remote_execution.RemoteCallError as exc:
+      # An older-release gRPC server fails to unpickle the new
+      # `WeightSyncTargetMetadata` type before resolving the method.
+      if not (
+          remote_execution.is_missing_method_error(exc, "set_target_metadata")
+          or remote_execution.is_missing_type_deserialization_error(
+              exc, datatypes.WeightSyncTargetMetadata
+          )
+      ):
+        raise
+      # TODO(lancewang): Time-boxed version-skew path for trainer workers from
+      # an older release (e.g. separately released OSS Tunix/MaxText or mixed
+      # container images) without the `set_target_metadata` RPC. Planned for
+      # removal in the next release.
+      if not self._warned_legacy_target_state:
+        self._warned_legacy_target_state = True
+        logging.warning(
+            "Trainer worker for role %s does not implement"
+            " set_target_metadata; falling back to deprecated"
+            " set_target_state. Migrate to set_target_metadata (planned"
+            " removal in the next release).",
+            role.value,
+        )
+      try:
+        await self._invoke_worker(
+            trainer, "set_target_state", target_state=target_state
+        )
+      except remote_execution.RemoteCallError as fallback_exc:
+        if not remote_execution.is_missing_method_error(
+            fallback_exc, "set_target_state"
+        ):
+          raise
 
   async def _invoke_worker(
       self,

@@ -305,6 +305,18 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
     return self._response(initialized=True, ready=True)
 
   @abstract_worker.offload_to_thread
+  def set_target_metadata(
+      self, metadata: datatypes.WeightSyncTargetMetadata
+  ) -> datatypes.Response:
+    """Accepts rollout target metadata for contract parity."""
+    if not isinstance(metadata, datatypes.WeightSyncTargetMetadata):
+      raise TypeError(
+          "Expected metadata to be a WeightSyncTargetMetadata, got"
+          f" {type(metadata).__name__}."
+      )
+    return self._response(target_metadata_configured=True)
+
+  @abstract_worker.offload_to_thread
   def set_target_state(self, target_state: Any) -> datatypes.Response:
     """Accepts rollout target-state skeleton for contract parity."""
     del target_state

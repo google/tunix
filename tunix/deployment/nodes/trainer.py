@@ -32,7 +32,7 @@ import logging
 import os
 import re
 import sys
-from typing import Final, TypeVar
+from typing import Any, Final, TypeVar
 
 from flax import nnx
 import jax
@@ -394,6 +394,11 @@ def _create_tunix_trainer_factory(
         weight_sync_worker_factory=worker_factory,
         sampler_type=sampler_type,
         rollout_tp_size=rollout_tp_size,
+        to_hf_manifest=(
+            _actor_to_hf_manifest(hp, actor_model)
+            if hp.config_mapping("weight_sync_config")["use_hf_mapping"]
+            else None
+        ),
     )
 
   return _factory, mesh
@@ -435,27 +440,32 @@ def weight_sync_worker_factory(
   mode = str(ws["mode"])
   if mode != common_datatypes.WeightSyncMode.FS:
     return None
-  model_name = str(hp.config_mapping(_ACTOR_KEY)["model_name"])
   config = fs_synchronizer.FSSynchronizerConfig(
       staging_dir=str(ws["staging_dir"]),
       wire_dtype=_fs_wire_dtype(hp),
   )
+  to_hf_manifest = _actor_to_hf_manifest(hp, actor_model)
+  return lambda: fs_synchronizer.FSSynchronizer(
+      "trainer", config, to_hf_manifest=to_hf_manifest
+  )
+
+
+def _actor_to_hf_manifest(
+    hp: resolve_config.DistHyperParameters, actor_model: nnx.Module
+) -> dict[str, Any]:
+  """Returns the actor family's `Tunix -> HF` manifest."""
   params_lib = automodel.get_model_module(
-      model_name,
+      str(hp.config_mapping(_ACTOR_KEY)["model_name"]),
       automodel.ModelModule.PARAMS,
   )
   model_cfg = actor_model.config  # pyrefly: ignore[missing-attribute]
   sig = inspect.signature(params_lib.build_to_hf_manifest)
   if "hf_variant" in sig.parameters:
-    to_hf_manifest = params_lib.build_to_hf_manifest(
+    return params_lib.build_to_hf_manifest(
         model_cfg,
         hf_variant=actor_model._hf_variant,  # pylint: disable=protected-access  # pyrefly: ignore[missing-attribute]
     )
-  else:
-    to_hf_manifest = params_lib.build_to_hf_manifest(model_cfg)
-  return lambda: fs_synchronizer.FSSynchronizer(
-      "trainer", config, to_hf_manifest=to_hf_manifest
-  )
+  return params_lib.build_to_hf_manifest(model_cfg)
 
 
 def _maxtext_adamw_options(

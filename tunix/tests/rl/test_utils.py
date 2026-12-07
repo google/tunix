@@ -281,6 +281,12 @@ class MockBaseSamplerImpl(base_sampler_lib.Sampler):
   def get_target_state(self) -> Any:
     return None
 
+  def get_weight_mapping_manifest(self) -> str | None:
+    return None
+
+  def get_target_param_order(self) -> tuple[str, ...] | None:
+    return None
+
   async def get_weight_sync_metadata(
       self, **kwargs
   ) -> list[weight_sync.WorkUnitMetadata]:

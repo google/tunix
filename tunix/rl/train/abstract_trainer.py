@@ -46,10 +46,11 @@ class AbstractTrainer(Protocol):
   Declared as a `@runtime_checkable` `typing.Protocol` whose required methods
   carry `@abc.abstractmethod`: nominal subclasses (such as `PeftTrainer`) keep
   instantiation-time completeness checks and inherit concrete no-op defaults on
-  optional hooks (`set_target_state`, `release_weight_sync`), whereas
-  non-inheriting structural engines (such as `MaxTextTrainingEngine`) conform
-  without cross-repo `abc.ABCMeta` instantiation hazards and must expose all
-  protocol members—including `set_target_state` and `release_weight_sync`—for
+  optional hooks (`set_target_metadata`, `set_target_state`,
+  `release_weight_sync`), whereas non-inheriting structural engines (such as
+  `MaxTextTrainingEngine`) conform without cross-repo `abc.ABCMeta`
+  instantiation hazards and must expose all protocol members—including
+  `set_target_metadata`, `set_target_state` and `release_weight_sync`—for
   static `Protocol` and runtime `isinstance()` checks.
   """
 
@@ -253,8 +254,28 @@ class AbstractTrainer(Protocol):
         f"{type(self).__name__} does not implement restore_checkpoint."
     )
 
+  def set_target_metadata(
+      self, metadata: datatypes.WeightSyncTargetMetadata
+  ) -> None:
+    """Stores rollout target metadata for rollout parameter conversion.
+
+    Replaces the deprecated `set_target_state`. Default implementation is a
+    no-op for trainers that do not require target metadata before weight
+    synchronization.
+
+    Args:
+      metadata: The target metadata from the rollout worker.
+    """
+    del metadata
+    return None
+
   def set_target_state(self, target_state: Any) -> None:
-    """Stores target state shape/dtype pytree for rollout parameter conversion.
+    """DEPRECATED: Migrate to `set_target_metadata`.
+
+    Stores target state shape/dtype pytree for rollout parameter conversion.
+    Planned for removal in the next release.
+    TODO(lancewang): Remove `set_target_state` after migrating remaining
+    callers to `set_target_metadata`.
 
     Default implementation is a no-op for trainers that do not require state
     conversion before weight synchronization.
