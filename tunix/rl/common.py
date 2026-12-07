@@ -26,6 +26,7 @@ from jax import numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
 from tunix.common import datatypes
+from tunix.perf import metrics_reduction
 from tunix.rl import packing
 from tunix.sft import utils
 
@@ -1997,6 +1998,13 @@ def global_weighted_mean(values: Iterable[utils.WeightedMetric]) -> float:
   covariance/variance reduction for Pearson correlation metrics.
   """
   return utils.weighted_metric_mean(values)
+
+
+# Registered so that multi-controller jobs can reduce these metrics across
+# processes (`tunix.perf.metrics_reduction`).
+metrics_reduction.register_reducer("global_weighted_mean", global_weighted_mean)
+metrics_reduction.register_reducer("mean_of_means", mean_of_means)
+metrics_reduction.register_weighted_metric_type("pearson", PearsonMetric)
 
 
 # Single source of truth for all `rollout_corr/*` metrics and their canonical

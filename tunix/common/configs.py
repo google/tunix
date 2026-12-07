@@ -855,8 +855,9 @@ class ClusterConfig:
       engine, E.g. "jax", "torchax" or "pytorch_xla".
     host_local_rollout: If set, every process of a multi-controller JAX job
       runs its own rollout engine on its own devices of the rollout mesh (see
-      `HostLocalRolloutConfig`). Not supported with Pathways. None (default)
-      keeps a single rollout engine over the whole rollout mesh.
+      `HostLocalRolloutConfig`). Not supported with Pathways (`RLCluster`
+      raises). None (default) keeps a single rollout engine over the whole
+      rollout mesh.
   """
 
   role_to_mesh: dict[Role, Mesh]
@@ -876,14 +877,4 @@ class ClusterConfig:
       raise ValueError(
           "host_local_rollout must be a HostLocalRolloutConfig or None, got"
           f" {type(self.host_local_rollout).__name__}."
-      )
-    # Imported here: `env_utils` imports flax, and this module stays importable
-    # without the ML frameworks.
-    from tunix.utils import env_utils  # pylint: disable=g-import-not-at-top
-
-    if env_utils.is_pathways_initialized():
-      raise ValueError(
-          "host_local_rollout needs multi-controller JAX without Pathways:"
-          " under Pathways a single controller drives every device, so there"
-          " are no per-host processes to run host-local rollout engines."
       )

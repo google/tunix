@@ -1921,18 +1921,18 @@ class HostLocalRolloutTest(parameterized.TestCase):
         rl_engine_lib.configs.HostLocalRolloutConfig,
     )
 
-  def test_cluster_config_fails_fast_under_pathways(self):
+  def test_rl_cluster_fails_fast_under_pathways(self):
     with mock.patch(
         'tunix.utils.env_utils.is_pathways_initialized', return_value=True
     ) as is_pathways_initialized:
-      with self.assertRaisesRegex(ValueError, 'without Pathways'):
-        self._cluster_config(
-            host_local_rollout=rl_engine_lib.HostLocalRolloutConfig()
-        )
-      # Unchanged without host-local rollout: Pathways is not even queried.
-      is_pathways_initialized.reset_mock()
-      self._cluster_config()
+      # The config is a pure dataclass: it does not query Pathways.
+      cluster_config = self._cluster_config(
+          host_local_rollout=rl_engine_lib.HostLocalRolloutConfig()
+      )
       is_pathways_initialized.assert_not_called()
+      with self.assertRaisesRegex(ValueError, 'without Pathways'):
+        self._engine(cluster_config)
+      is_pathways_initialized.assert_called_once()
 
   def test_is_host_local_rollout_needs_the_config_and_several_processes(self):
     engine = object.__new__(rl_engine_lib.RLEngine)
@@ -2251,6 +2251,78 @@ class HostLocalRolloutTest(parameterized.TestCase):
     self.assertEqual(process_local_rows.call_args.args[2], 3)
     np.testing.assert_array_equal(logps, completion_tokens)
 
+  @parameterized.named_parameters(
+      dict(testcase_name='values', method='get_values', role='CRITIC'),
+      dict(testcase_name='rewards', method='get_rewards', role='REWARD'),
+  )
+  def test_host_local_scores_keep_local_rows(self, method, role):
+    # PPO's critic and reward passes get this process's rows under host-local
+    # rollout: sharded with the rows of every process, then taken back.
+    engine = object.__new__(rl_engine_lib.RLEngine)
+    engine.cluster_config = types.SimpleNamespace(
+        host_local_rollout=rl_engine_lib.HostLocalRolloutConfig(),
+        training_config=types.SimpleNamespace(data_sharding_axis=('fsdp',)),
+    )
+    engine._inference_worker = mock.Mock()
+    worker_fn = getattr(engine.inference_worker, method)
+    worker_fn.side_effect = lambda p, c, pad_id, eos_id: c.astype(jnp.float32)
+    prompt_tokens = np.arange(6, dtype=np.int32).reshape(3, 2)
+    completion_tokens = np.arange(12, dtype=np.int32).reshape(3, 4)
+
+    def shard_input(x, data_sharding_axis, *, leading_dim_factor=1):
+      self.assertEqual(data_sharding_axis, ('fsdp',))
+      self.assertEqual(leading_dim_factor, 2)
+      return jnp.concatenate([jnp.asarray(x), jnp.asarray(x) + 100])
+
+    meshes = []
+    with (
+        mock.patch.object(jax, 'process_count', return_value=2),
+        mock.patch.object(
+            rl_engine_lib.sharding_utils, 'shard_input', side_effect=shard_input
+        ),
+        mock.patch.object(
+            rl_engine_lib,
+            '_process_local_rows',
+            side_effect=lambda x, rows_sharding, num_rows: x[:num_rows],
+        ),
+        mock.patch.object(
+            rl_engine_lib.RLEngine,
+            '_get_mesh_and_logical_axis_rules_cm',
+            side_effect=lambda _, r: meshes.append(r)
+            or contextlib.nullcontext(),
+            autospec=True,
+        ),
+    ):
+      scores = getattr(engine, method)(prompt_tokens, completion_tokens, 0, 1)
+
+    self.assertEqual(meshes, [getattr(rl_engine_lib.Role, role)])
+    # One call on the global batch: 3 rows of each of the 2 processes.
+    worker_fn.assert_called_once()
+    self.assertEqual(worker_fn.call_args.args[0].shape, (6, 2))
+    self.assertEqual(worker_fn.call_args.args[2:], (0, 1))
+    np.testing.assert_array_equal(scores, completion_tokens)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='values', method='get_values'),
+      dict(testcase_name='rewards', method='get_rewards'),
+  )
+  def test_scores_without_host_local_rollout_are_unchanged(self, method):
+    engine = object.__new__(rl_engine_lib.RLEngine)
+    engine.cluster_config = types.SimpleNamespace(host_local_rollout=None)
+    engine._inference_worker = mock.Mock()
+    prompt_tokens = np.zeros((3, 2), np.int32)
+    completion_tokens = np.ones((3, 4), np.int32)
+    with mock.patch.object(
+        rl_engine_lib.RLEngine,
+        '_get_mesh_and_logical_axis_rules_cm',
+        return_value=contextlib.nullcontext(),
+    ):
+      scores = getattr(engine, method)(prompt_tokens, completion_tokens, 0, 1)
+
+    worker_fn = getattr(engine.inference_worker, method)
+    worker_fn.assert_called_once_with(prompt_tokens, completion_tokens, 0, 1)
+    self.assertIs(scores, worker_fn.return_value)
+
   def test_process_local_rows_inverts_shard_input_on_device(self):
     mesh = Mesh(np.array(jax.devices()).reshape(-1, 1), ('fsdp', 'tp'))
     rows = np.arange(2 * jax.device_count() * 3, dtype=np.float32).reshape(
@@ -2267,7 +2339,8 @@ class HostLocalRolloutTest(parameterized.TestCase):
     for x in (sharded, replicated):
       local = rl_engine_lib._process_local_rows(x, rows_sharding, len(rows))
       np.testing.assert_array_equal(local, rows)
-      self.assertLen(local.devices(), 1)
+      # One fixed device, whichever devices the rows came from.
+      self.assertEqual(local.devices(), {jax.local_devices()[0]})
     with self.assertRaisesRegex(RuntimeError, 'not its own 4 rows'):
       rl_engine_lib._process_local_rows(sharded, rows_sharding, 4)
 

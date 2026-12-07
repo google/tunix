@@ -96,7 +96,7 @@ class VllmConfig:
   # forwards the mesh's device order as is. With data parallelism > 1
   # tpu-inference rebuilds the mesh and drops that order: a warning for
   # "ici_ring", an info log for any other order of a host-local engine.
-  device_order: Optional[str] = None
+  device_order: Optional[mesh_lib.DeviceOrder] = None
   # Default to True to ensure old weights are deleted to free up HBM memory
   delete_dst_buffers: bool = True
   reshard_chunk_size: Optional[int] = None
@@ -387,16 +387,20 @@ def _configure_parallelism_env(config: VllmConfig) -> None:
   engine is host-local when its mesh holds only this process's devices in a
   multi-process job, i.e. every process runs its own engine.
 
-  * dp > 1: `NEW_MODEL_DESIGN=1`, tpu-inference's data-parallel mesh, plus
-    `TPU_MULTIPROCESS_DP=0` (single-process DP inside the engine) when
-    host-local. That mesh is built with `mesh_utils.create_device_mesh`,
-    which reorders the devices, so the order of `config.mesh` is not
-    applied: a warning says so for `device_order="ici_ring"`, an info log
-    for any other order (or None) of a host-local engine.
-  * dp == 1 and host-local: `TPU_MULTIPROCESS_DP=1`. `NEW_MODEL_DESIGN` is
-    left alone, so tpu-inference's 2D mesh keeps the order of
-    `device_indexes`.
-  * Otherwise neither variable is touched.
+  * dp > 1: `NEW_MODEL_DESIGN=1`, tpu-inference's data-parallel mesh. That
+    mesh is built with `mesh_utils.create_device_mesh`, which reorders the
+    devices, so the order of `config.mesh` is not applied: a warning says so
+    for `device_order="ici_ring"`, an info log for any other order (or None)
+    of a host-local engine.
+  * dp == 1 and the caller ordered the devices (a host-local engine, or a
+    `device_order` hint): `NEW_MODEL_DESIGN=0`, so tpu-inference's 2D mesh
+    keeps the order of `device_indexes`.
+  * A host-local engine also gets `TPU_MULTIPROCESS_DP=0`: tpu-inference's
+    multi-process DP (one engine process per DP rank, for `vllm serve`) would
+    rewrite this process's TPU environment (`TPU_VISIBLE_CHIPS`,
+    `TPU_PROCESS_BOUNDS`, ...) for chip isolation, and each engine here runs
+    in-process on a mesh it was given.
+  * Otherwise the variables are left as they are.
 
   Args:
     config: The sampler config.
@@ -407,10 +411,10 @@ def _configure_parallelism_env(config: VllmConfig) -> None:
       and not config.mesh.is_multi_process
       and jax.process_count() > 1
   )
+  if is_host_local:
+    os.environ["TPU_MULTIPROCESS_DP"] = "0"
   if dp > 1:
     os.environ["NEW_MODEL_DESIGN"] = "1"
-    if is_host_local:
-      os.environ["TPU_MULTIPROCESS_DP"] = "0"
     if config.device_order == "ici_ring":
       logging.warning(
           "VllmConfig.device_order='ici_ring' is not applied to the vLLM"
@@ -430,8 +434,8 @@ def _configure_parallelism_env(config: VllmConfig) -> None:
           dp,
           config.device_order,
       )
-  elif is_host_local:
-    os.environ["TPU_MULTIPROCESS_DP"] = "1"
+  elif is_host_local or config.device_order is not None:
+    os.environ["NEW_MODEL_DESIGN"] = "0"
 
 
 class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
