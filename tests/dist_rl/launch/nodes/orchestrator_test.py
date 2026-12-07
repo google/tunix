@@ -1411,6 +1411,7 @@ class ProgramTest(absltest.TestCase):
     self.assertEqual(program.num_generations, 4)
     self.assertEqual(program.max_steps, 3)
     self.assertEqual(program.max_staleness, 1)
+    self.assertEqual(program.dispatch_window.max_dispatch_ahead_batches, 1)
     self.assertIsNone(program.max_version_span)
     self.assertEqual(program.group_order, rl_program.GroupOrder.PROMPT_ARRIVAL)
     self.assertTrue(program.sync_weights)
@@ -1420,12 +1421,30 @@ class ProgramTest(absltest.TestCase):
 
     hp_span = self._program_config(
         "agentic_grpo_config.off_policy_steps=1",
+        "agentic_grpo_config.max_dispatch_ahead_batches=0",
         "agentic_grpo_config.max_version_span=2",
         "agentic_grpo_config.trajectory_group_order=trajectory_completion",
     )
     program_span = self._build_program(hp_span, reward_fns=[])
     self.addCleanup(program_span.close)
     self.assertEqual(program_span.max_version_span, 2)
+    self.assertEqual(
+        program_span.dispatch_window.max_dispatch_ahead_batches, 0
+    )
+
+    hp_arrival_cap = self._program_config(
+        "agentic_grpo_config.off_policy_steps=2",
+        "agentic_grpo_config.max_dispatch_ahead_batches=1",
+        "agentic_grpo_config.trajectory_group_order=prompt_arrival",
+    )
+    program_arrival_cap = self._build_program(hp_arrival_cap, reward_fns=[])
+    self.addCleanup(program_arrival_cap.close)
+    self.assertEqual(
+        program_arrival_cap.group_order, rl_program.GroupOrder.PROMPT_ARRIVAL
+    )
+    self.assertEqual(
+        program_arrival_cap.dispatch_window.max_dispatch_ahead_batches, 1
+    )
     self.assertEqual(
         program_span.group_order, rl_program.GroupOrder.TRAJECTORY_COMPLETION
     )

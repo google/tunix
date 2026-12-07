@@ -451,6 +451,62 @@ class DispatchWindowTest(absltest.TestCase):
               "resume_skip_count": bad_skip,
           })
 
+  def test_rejects_negative_max_dispatch_ahead_batches(self):
+    with self.assertRaisesRegex(ValueError, "max_dispatch_ahead_batches"):
+      dispatch_window.DispatchWindow(
+          max_staleness=2,
+          next_batch_fn=lambda: 0,
+          max_dispatch_ahead_batches=-1,
+      )
+
+  def test_max_dispatch_ahead_batches_defaults_to_and_rejects_above_staleness(
+      self,
+  ):
+    unset = dispatch_window.DispatchWindow(
+        max_staleness=2, next_batch_fn=lambda: 0
+    )
+    self.assertEqual(unset.max_dispatch_ahead_batches, 2)
+    with self.assertRaisesRegex(
+        ValueError, "max_dispatch_ahead_batches must be <= max_staleness"
+    ):
+      dispatch_window.DispatchWindow(
+          max_staleness=2, next_batch_fn=lambda: 0, max_dispatch_ahead_batches=5
+      )
+
+  def test_max_dispatch_ahead_batches_caps_window_capacity(self):
+    async def _run():
+      step = 0
+      window = dispatch_window.DispatchWindow(
+          max_staleness=4,
+          next_batch_fn=lambda: step,
+          full_batch_size=3,
+          out_of_order_resume=True,
+          max_dispatch_ahead_batches=1,
+      )
+      admitted: list[int] = []
+
+      async def _dispatch():
+        for idx in range(9):
+          if await window.admit(f"p_{idx}"):
+            admitted.append(idx)
+
+      task = asyncio.create_task(_dispatch())
+      await asyncio.sleep(0.01)
+      # (max_dispatch_ahead_batches + 1) * full_batch_size = 6 prompts (0..5),
+      # not the (max_staleness + 1) * full_batch_size = 15 allowed without it.
+      self.assertEqual(admitted, [0, 1, 2, 3, 4, 5])
+
+      window.on_group_filtered([_FakeItem("p_0")])
+      await asyncio.sleep(0.01)
+      self.assertEqual(admitted, [0, 1, 2, 3, 4, 5, 6])
+
+      step = 1
+      window.release()
+      await asyncio.wait_for(task, timeout=1.0)
+      self.assertEqual(admitted, [0, 1, 2, 3, 4, 5, 6, 7, 8])
+
+    asyncio.run(_run())
+
 
 if __name__ == "__main__":
   absltest.main()

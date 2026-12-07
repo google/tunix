@@ -880,6 +880,25 @@ weight_sync_config:
         ValueError, "agentic_grpo_config.max_version_span must be non-negative"
     ):
       resolve_config.initialize(["agentic_grpo_config.max_version_span=-1"])
+    for bad_value in ("-1", "true", "1.5", "abc"):
+      with self.subTest(bad_value=bad_value):
+        with self.assertRaisesRegex(
+            ValueError,
+            "agentic_grpo_config.max_dispatch_ahead_batches must be null or a"
+            " non-negative int",
+        ):
+          resolve_config.initialize(
+              [f"agentic_grpo_config.max_dispatch_ahead_batches={bad_value}"]
+          )
+    with self.assertRaisesRegex(
+        ValueError,
+        "agentic_grpo_config.max_dispatch_ahead_batches must be <="
+        " agentic_grpo_config.off_policy_steps",
+    ):
+      resolve_config.initialize([
+          "agentic_grpo_config.off_policy_steps=0",
+          "agentic_grpo_config.max_dispatch_ahead_batches=1",
+      ])
     with self.assertRaisesRegex(
         ValueError, "agentic_grpo_config.max_version_span is only supported"
     ):

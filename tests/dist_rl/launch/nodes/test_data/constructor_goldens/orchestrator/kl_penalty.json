@@ -158,6 +158,7 @@
             "__type__": "grain.MapDataset"
           },
           "group_order": "GroupOrder.TRAJECTORY_COMPLETION",
+          "max_dispatch_ahead_batches": null,
           "max_staleness": 0,
           "max_steps": 1,
           "max_version_span": null,

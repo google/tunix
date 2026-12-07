@@ -41,9 +41,12 @@ def _extract_prompt_ids(
 class DispatchWindow:
   """Bounds how many prompts ahead of training the dispatcher may run.
 
-  - **Capacity bound**: `admit()` allows up to `(max_staleness + 1) *
-    full_batch_size` prompts in flight at once, parking when full until
-    `release()` wakes it.
+  - **Capacity bound**: `admit()` allows up to
+    `(max_dispatch_ahead_batches + 1) * full_batch_size` prompts in flight at
+    once, parking when full until `release()` wakes it.
+    `max_dispatch_ahead_batches` defaults to `max_staleness`; a lower value
+    bounds how many undelivered rollouts are held in flight, and values above
+    `max_staleness` raise `ValueError`.
   - **In-flight accounting**:
     `in_flight_prompts = admitted_prompts - (next_batch - start_step) *
     full_batch_size - filtered_groups`, where `start_step` is anchored to
@@ -67,6 +70,7 @@ class DispatchWindow:
       *,
       full_batch_size: int = 1,
       out_of_order_resume: bool = False,
+      max_dispatch_ahead_batches: int | None = None,
   ):
     if max_staleness < 0:
       raise ValueError(
@@ -76,7 +80,23 @@ class DispatchWindow:
       raise ValueError(
           f"full_batch_size must be positive, got {full_batch_size}."
       )
+    if max_dispatch_ahead_batches is not None:
+      if max_dispatch_ahead_batches < 0:
+        raise ValueError(
+            "max_dispatch_ahead_batches must be non-negative, got"
+            f" {max_dispatch_ahead_batches}."
+        )
+      if max_dispatch_ahead_batches > max_staleness:
+        raise ValueError(
+            "max_dispatch_ahead_batches must be <= max_staleness, got"
+            f" {max_dispatch_ahead_batches} > {max_staleness}."
+        )
     self.max_staleness = max_staleness
+    self.max_dispatch_ahead_batches = (
+        max_staleness
+        if max_dispatch_ahead_batches is None
+        else max_dispatch_ahead_batches
+    )
     self.full_batch_size = full_batch_size
     self.out_of_order_resume = out_of_order_resume
     self._next_batch_fn = next_batch_fn
@@ -130,7 +150,8 @@ class DispatchWindow:
   def can_admit(self) -> bool:
     """Whether at least one in-flight prompt slot is currently available."""
     return (
-        self.in_flight_prompts < (self.max_staleness + 1) * self.full_batch_size
+        self.in_flight_prompts
+        < (self.max_dispatch_ahead_batches + 1) * self.full_batch_size
     )
 
   @property
