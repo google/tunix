@@ -36,6 +36,7 @@
 | `ping` | Store connectivity and the number of trajectories. |
 | `summary [--limit=<N>] [--show_trajectory_table]` | Run totals: steps, tokens, status counts, the reward signs of each status, mean reward, the totals of each schema diagnostics that applies, and per-tool call counts. `--show_trajectory_table` also prints one row per trajectory above them (status, steps by source, tokens, tool calls, reward, then the columns of each schema diagnostics that applies). `--limit=<N>` loads whole groups in store order, stopping before the first group that would take the total past N trajectories, so it never splits a group, skips ahead to later smaller groups, or loads more than N (with `TunixDiagnostics`, a group is the rollouts of one `prompt_id`; a trajectory without one is a group of one); `--limit=0` or a first group larger than N loads none. Under `--json`, the rows are always included, as the records of `RunStats.df`. |
 | `show --trajectory_id=<id> [<id> ...]` | Each trajectory's header (status, reward, steps, tokens, subagents, then one line per value of each schema diagnostics that applies), every step with its message, reasoning, tool calls and observations (truncated to `--max_chars`, `0` for no truncation), and the tool-call sequence. Accepts space- or comma-separated IDs; multiple trajectories are separated by an `====` rule (`--json` emits a list when 2+ IDs are given). |
+| `find [--where <cond> [<cond> ...]]` | The rows of the `summary --show_trajectory_table` table whose trajectories meet every condition, then `Matched: <k> of <M> trajectories`. Under `--json`, `num_matched`, `num_total_trajectories` and the matching records of `RunStats.df`. See *Finding Trajectories* below. |
 
 ---
 
@@ -76,6 +77,40 @@ python3 -m tunix.dist_rl.trajectory.explorer.run_explorer \
   --json show --trajectory_id traj_1001 | jq .stats.tool_call_names
 ```
 
+### Finding Trajectories
+
+`find` lists the trajectories that meet every `--where` condition, as rows of the `summary --show_trajectory_table` table. On a run of Tunix rollouts:
+
+```bash
+python3 -m tunix.dist_rl.trajectory.explorer.run_explorer \
+  --store file \
+  --root_dir /tmp/tx_smoke \
+  --run_id grpo_run_1 \
+  find --where prompt_id=p_1
+```
+
+```
+trajectory    status steps agent env       tokens tool calls reward logp_mean logp_min
+        t1 SUCCEEDED     3     1   2 150 (100+50)          1      1     -0.35     -0.5
+        t2 SUCCEEDED     3     1   2 150 (100+50)          1      0     -0.35     -0.5
+Matched: 2 of 4 trajectories
+```
+
+- **Conditions** have the form `COLUMN OP VALUE`, where `OP` is one of `=`, `!=`, `<`, `<=`, `>` and `>=`; the last four need a numeric column. `--where` takes one or more conditions, one per shell argument, not separated by commas; quote each condition that contains `<` or `>`, as in `--where status=SUCCEEDED 'total_reward<=0'`. Repeat `--where` to add conditions. A trajectory must meet all of them; without `--where`, every trajectory is listed.
+- **Columns** are those of the `summary --json` records (`RunStats.df`), hidden ones included: the core columns, such as `status`, `total_reward` or `steps_agent`, and the columns of the schema diagnostics, by their own name (`prompt_id`) or their record name (`tunix__prompt_id`).
+- **Values** follow the column's dtype: `true` or `false` for a boolean, an integer, a finite number, or text. `status` values are upper-cased, as `summary` reports them. A value can't start with `=`, `<`, `>` or `!`, so that a mistyped operator, such as `=>` or `<>`, is an error rather than a comparison with a string. `=` and `!=` compare floats exactly, while the tables round them to 3 significant digits: to select a float, use a range, such as `'total_reward>=0.12' 'total_reward<0.13'`, or take its exact value from `--json`.
+- **Nulls never match**: a trajectory that reports no value fails every condition on that column, `!=` included. For example, `status!=SUCCEEDED` leaves out the trajectories that report no status.
+- **Speed**: the conditions on columns that metadata alone determines (`trajectory_id`, `status`, `total_reward`, and the `METADATA_COLUMNS` of the schema diagnostics, `prompt_id` and `masked_out` for Tunix) are applied before any step is read, so only the trajectories that meet them are loaded. Other columns, such as `steps_agent` or `logp_min`, need the steps: a query whose only conditions are on them reads the steps of every trajectory, as `summary` does.
+- **Output**: a run without trajectories prints `No trajectories found.`, and a run where none matches prints `No trajectories match.`; both exit with `0`. Under `--json`, which goes before `find` as for every subcommand, `find` prints `num_matched`, `num_total_trajectories` and the matching records:
+
+```bash
+python3 -m tunix.dist_rl.trajectory.explorer.run_explorer \
+  --store file \
+  --root_dir /tmp/tx_smoke \
+  --run_id grpo_run_1 \
+  --json find --where 'nonfinite_logp>0' | jq -r '.trajectories[].trajectory_id'
+```
+
 ---
 
 ## Schema Diagnostics
@@ -100,7 +135,7 @@ class AcmeEvalDiagnostics(
 
 ## How to Add a New Subcommand
 
-Adding a new subcommand requires **4 steps**. `commands/summary.py` and `commands/show.py` are complete examples; shared formatting helpers (missing-value marker, float format spec, optional values, counts) live in `diagnostics/formatting.py`, the per-trajectory table of `summary` in `diagnostics/table.py`, and `StepCounts`/`TokenCounts` render themselves via `str()`.
+Adding a new subcommand requires **4 steps**. `commands/summary.py` and `commands/show.py` are complete examples; shared formatting helpers (missing-value marker, float format spec, optional values, counts) live in `diagnostics/formatting.py`, the per-trajectory table of `summary` and `find` in `diagnostics/table.py`, and `StepCounts`/`TokenCounts` render themselves via `str()`.
 
 ### Step 1: Implement `BaseCommand` in `commands/<name>.py`
 Create a frozen dataclass inheriting from `base.BaseCommand`. Any fields declared on the dataclass automatically become subcommand-specific CLI flags via `simple_parsing`.
