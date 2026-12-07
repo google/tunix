@@ -14,7 +14,10 @@
 
 """Tests for `tunix.perf.metrics_reduction`."""
 
+import ast
 import importlib
+import importlib.util
+import inspect
 import pickle
 import sys
 import threading
@@ -26,10 +29,24 @@ import jax
 from jax.experimental import multihost_utils
 import jax.numpy as jnp
 import numpy as np
+from tunix.perf import metrics
 from tunix.perf import metrics_reduction
 from tunix.rl import common
 from tunix.sft import utils as sft_utils
 
+# ML frameworks that `tunix.perf.metrics` does not import.
+_ML_FRAMEWORKS = (
+    "jax",
+    "flax",
+    "optax",
+    "torch",
+    "jaxtyping",
+    "vllm",
+    "pathwaysutils",
+    "tpu_sync",
+)
+# The Tunix packages above `tunix.perf`. They register their own reducers.
+_TRAINER_PACKAGES = ("tunix.sft", "tunix.rl")
 # A module that registers a reducer and a weighted metric type on import.
 _REGISTERING_MODULE = """
 from tunix.perf import metrics_reduction
@@ -538,6 +555,64 @@ class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
         ("pearson", common.PearsonMetric),
     ):
       self.assertIs(metrics_reduction._WEIGHTED_TYPES[tag], cls)
+
+
+def _imports(source: str, package: str) -> tuple[set[str], list[str]]:
+  """What the module with `source` imports, anywhere in its code.
+
+  Args:
+    source: The source code of a module.
+    package: The module's package, to resolve relative imports.
+
+  Returns:
+    The imported modules, plus `module.name` for each `from module import
+    name`, and the source of every call that imports a module by name
+    (`importlib.import_module`, `__import__`).
+  """
+  imported, dynamic = set(), []
+  for node in ast.walk(ast.parse(source)):
+    if isinstance(node, ast.Import):
+      imported.update(alias.name for alias in node.names)
+    elif isinstance(node, ast.ImportFrom):
+      module = node.module or ""
+      if node.level:
+        module = importlib.util.resolve_name("." * node.level + module, package)
+      imported.add(module)
+      imported.update(f"{module}.{alias.name}" for alias in node.names)
+    elif isinstance(node, ast.Call):
+      func = node.func
+      name = getattr(func, "attr", None) or getattr(func, "id", None)
+      if name in ("import_module", "__import__"):
+        dynamic.append(ast.unparse(node))
+  return imported, dynamic
+
+
+def _within(name: str, packages: tuple[str, ...]) -> bool:
+  return any(name == p or name.startswith(f"{p}.") for p in packages)
+
+
+class LayeringTest(parameterized.TestCase):
+  """`tunix.perf.metrics` imports no ML framework and no trainer module."""
+
+  @parameterized.named_parameters(
+      ("metrics", metrics, _ML_FRAMEWORKS + _TRAINER_PACKAGES),
+      ("metrics_reduction", metrics_reduction, _TRAINER_PACKAGES),
+  )
+  def test_module_does_not_import(self, module, forbidden):
+    imported, dynamic = _imports(inspect.getsource(module), module.__package__)
+    self.assertEmpty(sorted(n for n in imported if _within(n, forbidden)))
+    self.assertEmpty(dynamic)
+
+  def test_finds_nested_relative_and_dynamic_imports(self):
+    imported, dynamic = _imports(
+        "def f():\n"
+        "  import jax\n"
+        "  from .. import rl\n"
+        "  return importlib.import_module('tunix.sft.utils')\n",
+        "tunix.perf",
+    )
+    self.assertEqual(imported, {"jax", "tunix", "tunix.rl"})
+    self.assertEqual(dynamic, ["importlib.import_module('tunix.sft.utils')"])
 
 
 if __name__ == "__main__":
