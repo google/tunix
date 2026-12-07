@@ -29,16 +29,12 @@ per-host learner trains the same with and without packing.
 # pylint: disable=protected-access
 
 import contextlib
-import json
+import logging
 import os
-import socket
-import subprocess
-import sys
 import tempfile
 import threading
-import time
-import traceback
 import types
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -50,6 +46,7 @@ import numpy as np
 from tunix.rl import algo_core
 from tunix.rl import common
 from tunix.rl import utils
+from tunix.tests import multiprocess_test_utils
 
 _PAD = 0
 _VOCAB = 32
@@ -545,6 +542,12 @@ def _mock_learner(**training_config):
 
   mesh = mock.MagicMock()
   mesh.shape = {"fsdp": 8}
+  mesh.axis_names = ("fsdp",)
+  # 4 devices on each of the 2 processes.
+  mesh.devices = np.array(
+      [types.SimpleNamespace(id=i, process_index=i // 4) for i in range(8)],
+      dtype=object,
+  )
   engine = mock.MagicMock()
   engine.actor_trainer.model = _DummyModel()
   engine.rollout.model.return_value = _DummyModel()
@@ -685,7 +688,6 @@ class PerHostLearnerPackingTest(parameterized.TestCase):
 # 2-process CPU job: the per-host learner trains the same packed and unpacked.
 # Modeled on tests/rl/per_host_metrics_test.py.
 # -----------------------------------------------------------------------------
-_CHILD_ENV = "TUNIX_PER_HOST_PACKING_TEST_CHILD"
 _NUM_PROCESSES = 2
 _TRAIN_STEPS = 2
 # Wall-clock budget of one 2-process job, shared by both processes.
@@ -699,15 +701,21 @@ _BASE_LENGTH = {
 }
 
 
-def _run_child():
+class _LogMessages(logging.Handler):
+  """Keeps the messages logged in a process of the job."""
+
+  def __init__(self):
+    super().__init__(level=logging.INFO)
+    self.messages = []
+
+  def emit(self, record):
+    self.messages.append(record.getMessage())
+
+
+def _run_child(
+    process_id: int, out_dir: str, budget: int, max_rows_per_shard: int
+) -> dict[str, Any]:
   """One process of the 2-process per-host GRPO job (see `_run_job`)."""
-  args = json.loads(os.environ[_CHILD_ENV])
-  jax.config.update("jax_cpu_collectives_implementation", "gloo")
-  jax.distributed.initialize(
-      f"localhost:{args['port']}",
-      num_processes=_NUM_PROCESSES,
-      process_id=args["process_id"],
-  )
   # pylint: disable=g-import-not-at-top
   from absl import logging as absl_logging
   from jax.experimental import multihost_utils
@@ -719,6 +727,8 @@ def _run_child():
   # pylint: enable=g-import-not-at-top
 
   absl_logging.set_verbosity(absl_logging.INFO)
+  log_messages = _LogMessages()
+  absl_logging.get_absl_logger().addHandler(log_messages)
   vocab = tc.MockVocab()
 
   class ShardRollout(base_rollout.BaseRollout):
@@ -777,7 +787,6 @@ def _run_child():
   mesh = jax.sharding.Mesh(
       np.array(jax.devices()).reshape(2, 2), ("fsdp", "tp")
   )
-  budget = args["budget"]
   cluster_config = rl_engine_lib.ClusterConfig(
       role_to_mesh={
           rl_engine_lib.Role.ACTOR: mesh,
@@ -791,7 +800,7 @@ def _run_child():
           eval_every_n_steps=1,
           max_steps=_TRAIN_STEPS,
           max_seq_tokens_per_device=budget or None,
-          per_host_pack_max_rows_per_shard=args["max_rows_per_shard"],
+          per_host_pack_max_rows_per_shard=max_rows_per_shard,
       ),
       rollout_config=base_rollout.RolloutConfig(
           max_tokens_to_generate=10, max_prompt_length=8, kv_cache_size=64
@@ -834,99 +843,31 @@ def _run_child():
           nnx.state(rl_engine.actor_trainer.model, nnx.Param)
       )
   ]
-  if args["process_id"] == 0:
-    np.savez(os.path.join(args["out_dir"], "params.npz"), *params)
-  with open(
-      os.path.join(args["out_dir"], f"process{args['process_id']}.json"),
-      "w",
-      encoding="utf-8",
-  ) as f:
-    json.dump({"trainer": trainer}, f)
-
-
-def _free_port() -> int:
-  with socket.socket() as s:
-    s.bind(("localhost", 0))
-    return s.getsockname()[1]
+  if process_id == 0:
+    np.savez(os.path.join(out_dir, "params.npz"), *params)
+  return {"trainer": trainer, "log": "\n".join(log_messages.messages)}
 
 
 def _run_job(out_dir: str, budget: int, max_rows_per_shard: int = 0):
   """Runs the 2-process per-host job; returns (results, params, logs)."""
-  port = _free_port()
-  env = {
-      k: v
-      for k, v in os.environ.items()
-      if k.lower() not in ("http_proxy", "https_proxy", "no_proxy")
-  }
-  repo_root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-  env.update(
-      JAX_PLATFORMS="cpu",
-      XLA_FLAGS="--xla_force_host_platform_device_count=2",
-      PYTHONPATH=os.pathsep.join(
-          [os.path.abspath(repo_root), env.get("PYTHONPATH", "")]
+  results = multiprocess_test_utils.run_jax_processes(
+      _run_child,
+      num_processes=_NUM_PROCESSES,
+      num_cpu_devices=2,
+      kwargs=dict(
+          out_dir=out_dir, budget=budget, max_rows_per_shard=max_rows_per_shard
       ),
+      timeout_s=_JOB_TIMEOUT_S,
   )
-  procs, log_paths = [], []
-  timed_out = False
-  try:
-    for process_id in range(_NUM_PROCESSES):
-      env[_CHILD_ENV] = json.dumps({
-          "process_id": process_id,
-          "port": port,
-          "out_dir": out_dir,
-          "budget": budget,
-          "max_rows_per_shard": max_rows_per_shard,
-      })
-      # Output goes to a file, so a chatty child never blocks on a full pipe.
-      log_paths.append(os.path.join(out_dir, f"process{process_id}.log"))
-      with open(log_paths[-1], "w", encoding="utf-8") as log:
-        procs.append(
-            subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__)],
-                env=dict(env),
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
-        )
-    deadline = time.monotonic() + _JOB_TIMEOUT_S
-    while True:
-      codes = [p.poll() for p in procs]  # Polls every process.
-      if all(code is not None for code in codes):
-        break
-      if any(codes):
-        break  # One process failed; its peer may wait in a collective.
-      if time.monotonic() > deadline:
-        timed_out = True
-        break
-      time.sleep(0.5)
-  finally:
-    for p in procs:
-      if p.poll() is None:
-        p.kill()
-        p.wait()
-  logs = []
-  for path in log_paths:
-    with open(path, encoding="utf-8", errors="replace") as f:
-      logs.append(f.read())
-  if timed_out or any(p.returncode for p in procs):
-    tails = [
-        f"--- process {process_id} (exit code {p.returncode}) ---\n"
-        + log[-3000:]
-        for process_id, (p, log) in enumerate(zip(procs, logs))
-    ]
-    reason = f"timed out after {_JOB_TIMEOUT_S}s" if timed_out else "failed"
-    raise AssertionError(f"per-host job {reason}:\n" + "\n".join(tails))
-  results = []
-  for process_id in range(_NUM_PROCESSES):
-    with open(
-        os.path.join(out_dir, f"process{process_id}.json"), encoding="utf-8"
-    ) as f:
-      results.append(json.load(f))
   with np.load(os.path.join(out_dir, "params.npz")) as f:
     params = [f[k] for k in sorted(f.files, key=lambda k: int(k[4:]))]
-  return results, params, logs
+  return results, params, [result["log"] for result in results]
 
 
+@absltest.skipIf(
+    not multiprocess_test_utils.forkserver_available(),
+    "the 2-process job requires the forkserver start method",
+)
 class PerHostPackedJobTest(absltest.TestCase):
 
   def test_packed_training_matches_unpacked(self):
@@ -966,15 +907,4 @@ class PerHostPackedJobTest(absltest.TestCase):
 
 
 if __name__ == "__main__":
-  if _CHILD_ENV in os.environ:
-    exit_code = 0
-    try:
-      _run_child()
-    except Exception:  # pylint: disable=broad-exception-caught
-      traceback.print_exc()
-      exit_code = 1
-    sys.stdout.flush()
-    sys.stderr.flush()
-    # Skip the distributed shutdown barrier; the peer may already be gone.
-    os._exit(exit_code)
   absltest.main()
