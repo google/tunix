@@ -41,6 +41,11 @@ def _build_engine(
 ) -> engine_lib.LLMEngine:
   """Returns an engine running `model` as `rollout_config` describes.
 
+  The per-device KV cache size is `rollout_vanilla_v2_device_size_gib` when
+  positive, else the `rollout_vanilla_v2_hbm_utilization` budget less the HBM
+  in use. A fixed size must fit in that budget's headroom on each local device
+  (see `utils.resolve_max_device_size_gib`).
+
   Args:
     model: The model to sample from. Its `cache_geometries` returns the
       geometry of each of its KV caches.
@@ -51,7 +56,8 @@ def _build_engine(
 
   Raises:
     ValueError: If `rollout_config.rollout_vanilla_v2_hbm_utilization` is
-      invalid or device HBM is insufficient.
+      invalid, or device HBM is insufficient for the utilization budget or
+      for `rollout_vanilla_v2_device_size_gib` within it.
   """
   eos_token_ids: set[int] = set()
   if tokenizer.eos_id() is not None:
