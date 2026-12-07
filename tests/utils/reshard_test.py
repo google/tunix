@@ -565,6 +565,36 @@ class MultiControllerTransferTest(_MultiControllerTestCase):
       with self.subTest(name=name):
         self.assertTrue(x.is_deleted())
 
+  def test_donation_keeps_the_buffers_of_earlier_chunks(self):
+    # A gather may forward a leaf that is already replicated over its mesh, so
+    # a replicated target can reuse the source's own buffers. The same source
+    # read again by a later chunk must not be deleted under that output.
+    source, target, values = self.tree(('d_bias',))
+    source['f_tied'] = source['d_bias']
+    target['f_tied'] = _named(self.dst_mesh, 'tp')
+    values['f_tied'] = values['d_bias']
+
+    def forwarding_gather_fn(mesh):
+      del mesh
+      return lambda *leaves: leaves  # Already replicated: nothing to copy.
+
+    with (
+        mock.patch.object(reshard, '_mc_gather_fn', forwarding_gather_fn),
+        mock.patch.object(reshard, '_MC_CHUNK_BYTES', 1),
+    ):
+      got = reshard._multicontroller_reshard(source, target, donate=True)
+    self.assert_placed(got, target, values)
+    # The chunk-0 output holds the source's buffers, so the source stays.
+    self.assertEqual(
+        _buffers(got['d_bias']),
+        {
+            d: p
+            for d, p in _buffers(source['d_bias']).items()
+            if d in _buffers(got['d_bias'])
+        },
+    )
+    self.assertFalse(source['d_bias'].is_deleted())
+
   def test_other_leaves_move_with_device_put(self):
     source, target, values = self.tree(('a_embed', 'b_norm'))
     # Already on the target devices, and a host array.
