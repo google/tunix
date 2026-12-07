@@ -62,6 +62,7 @@ from tunix.sft import metrics_logger
 from tunix.sft import peft_trainer
 from tunix.sft import sharding_utils
 from tunix.sft import utils as sft_utils
+from tunix.utils import env_utils
 from tunix.utils import mesh as mesh_lib
 from tunix.utils import reshard
 
@@ -151,7 +152,10 @@ def _process_local_rows(
     num_rows: The number of rows this process contributed.
 
   Returns:
-    This process's `num_rows` rows of `x`, on one of its devices.
+    This process's `num_rows` rows of `x`, on its first local device
+    (`jax.local_devices()[0]`). One fixed device, so the outputs of passes on
+    meshes over different local devices (e.g. the actor's and the reference
+    model's) can be combined.
 
   Raises:
     RuntimeError: This process's row blocks do not add up to `num_rows` rows.
@@ -174,7 +178,7 @@ def _process_local_rows(
         f" {x.shape} array with sharding {x.sharding}, not its own {num_rows}"
         " rows."
     )
-  device = next(iter(blocks[spans[0]].devices()))
+  device = jax.local_devices()[0]
   pieces = [jax.device_put(blocks[span], device) for span in spans]
   return pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces, axis=0)
 
@@ -371,12 +375,18 @@ class RLEngine:
     nothing without `cluster_config.host_local_rollout`.
 
     Raises:
-      ValueError: This process has no device of the rollout mesh, or the
-        configured sizes do not fit its devices.
+      ValueError: Pathways is initialized, this process has no device of the
+        rollout mesh, or the configured sizes do not fit its devices.
     """
     config = self.cluster_config.host_local_rollout
     if config is None:
       return
+    if env_utils.is_pathways_initialized():
+      raise ValueError(
+          "host_local_rollout needs multi-controller JAX without Pathways:"
+          " under Pathways a single controller drives every device, so there"
+          " are no per-host processes to run host-local rollout engines."
+      )
     source_mesh = self._physical_r2m[Role.ROLLOUT]
     process_index = jax.process_index()
     local_devices = [
@@ -1890,7 +1900,7 @@ class RLEngine:
       micro_batch_size: int,
       **inputs: jax.Array | None,
   ) -> jax.Array:
-    """Computes per-token logps of a batch in micro-batches of rows.
+    """Computes per-row outputs (e.g. logps) of a batch in micro-batches.
 
     Runs inside the mesh context of the role whose model `compute_fn` runs:
     every input is sharded once over the trainer's data sharding axis, the
@@ -1999,13 +2009,21 @@ class RLEngine:
       pad_id: int,
       eos_id: int,
   ) -> jax.Array:
-    with self._get_mesh_and_logical_axis_rules_cm(Role.CRITIC):
+    """Gets the critic's values of a batch.
+
+    Under host-local rollout (`is_host_local_rollout`) every process passes
+    and gets back its own rows.
+    """
+
+    def compute(
+        prompt_tokens: jax.Array, completion_tokens: jax.Array
+    ) -> jax.Array:
       return self.inference_worker.get_values(
-          prompt_tokens,
-          completion_tokens,
-          pad_id,
-          eos_id,
+          prompt_tokens, completion_tokens, pad_id, eos_id
       )
+
+    with self._get_mesh_and_logical_axis_rules_cm(Role.CRITIC):
+      return self._score_rows(compute, prompt_tokens, completion_tokens)
 
   def get_rewards(
       self,
@@ -2014,13 +2032,55 @@ class RLEngine:
       pad_id: int,
       eos_id: int,
   ) -> jax.Array:
-    with self._get_mesh_and_logical_axis_rules_cm(Role.REWARD):
+    """Gets the reward model's scores of a batch.
+
+    Under host-local rollout (`is_host_local_rollout`) every process passes
+    and gets back its own rows.
+    """
+
+    def compute(
+        prompt_tokens: jax.Array, completion_tokens: jax.Array
+    ) -> jax.Array:
       return self.inference_worker.get_rewards(
-          prompt_tokens,
-          completion_tokens,
-          pad_id,
-          eos_id,
+          prompt_tokens, completion_tokens, pad_id, eos_id
       )
+
+    with self._get_mesh_and_logical_axis_rules_cm(Role.REWARD):
+      return self._score_rows(compute, prompt_tokens, completion_tokens)
+
+  def _score_rows(
+      self,
+      compute_fn: Callable[..., jax.Array],
+      prompt_tokens: jax.Array,
+      completion_tokens: jax.Array,
+  ) -> jax.Array:
+    """Runs a scoring pass on a batch in the current role's mesh context.
+
+    On a single controller, or without host-local rollout, `compute_fn` gets
+    the batch as is. Under host-local rollout the rows differ per process, so
+    they are sharded over the data axis with the rows of every process and
+    this process's rows of the result are taken back
+    (`_compute_chunked_logps`, in one chunk).
+
+    Args:
+      compute_fn: Called with `prompt_tokens` and `completion_tokens` keyword
+        arguments; returns one score (or one score per token) per row.
+      prompt_tokens: The prompt tokens of the batch.
+      completion_tokens: The completion tokens of the batch.
+
+    Returns:
+      The scores of this process's rows.
+    """
+    if not self.is_host_local_rollout:
+      return compute_fn(
+          prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
+      )
+    return self._compute_chunked_logps(
+        compute_fn,
+        prompt_tokens.shape[0],
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
 
   def get_rollout_config(self, mode: Mode) -> base_rollout.RolloutConfig:
     """Returns the rollout config for the given mode."""

@@ -1,5 +1,7 @@
+import ast
 import copy
 import dataclasses
+import inspect
 from unittest import mock
 
 from absl.testing import absltest
@@ -447,25 +449,52 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
       configs.HostLocalRolloutConfig(**kwargs)
 
   def test_cluster_config_takes_only_a_host_local_rollout_config(self):
-    with mock.patch(
-        "tunix.utils.env_utils.is_pathways_initialized", return_value=False
+    config = configs.HostLocalRolloutConfig(tensor_parallel_size=4)
+    cluster_config = configs.ClusterConfig(
+        role_to_mesh={},
+        training_config=None,
+        rollout_config=None,
+        host_local_rollout=config,
+    )
+    self.assertIs(cluster_config.host_local_rollout, config)
+    with self.assertRaisesRegex(
+        ValueError, "must be a HostLocalRolloutConfig or None, got dict"
     ):
-      config = configs.HostLocalRolloutConfig(tensor_parallel_size=4)
-      cluster_config = configs.ClusterConfig(
+      configs.ClusterConfig(
           role_to_mesh={},
           training_config=None,
           rollout_config=None,
-          host_local_rollout=config,
+          host_local_rollout={"tensor_parallel_size": 4},
       )
-      self.assertIs(cluster_config.host_local_rollout, config)
-      with self.assertRaisesRegex(
-          ValueError, "must be a HostLocalRolloutConfig or None, got dict"
-      ):
-        configs.ClusterConfig(
-            role_to_mesh={},
-            training_config=None,
-            rollout_config=None,
-            host_local_rollout={"tensor_parallel_size": 4},
+
+  def test_module_does_not_import_ml_frameworks(self):
+    # `tunix.common.configs` stays a light config module (type-checking-only
+    # imports aside); `RLCluster` does the checks that need JAX, e.g.
+    # host-local rollout without Pathways.
+    imported = set()
+
+    def collect(nodes):
+      for node in nodes:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "TYPE_CHECKING"
+        ):
+          collect(node.orelse)
+          continue
+        if isinstance(node, ast.Import):
+          imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+          imported.add(node.module)
+          imported.update(f"{node.module}.{a.name}" for a in node.names)
+        collect(ast.iter_child_nodes(node))
+
+    collect(ast.parse(inspect.getsource(configs)).body)
+    for name in sorted(imported):
+      for forbidden in ("jax", "flax", "tunix.utils.env_utils"):
+        self.assertFalse(
+            name == forbidden or name.startswith(forbidden + "."),
+            f"tunix.common.configs imports {name} at runtime",
         )
 
   def test_cluster_config_default_is_none(self):
