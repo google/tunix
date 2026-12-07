@@ -43,21 +43,6 @@ COPY . /app
 RUN uv pip install --no-cache --no-deps --no-build-isolation -e .
 
 # Build-time smoke check on CPU verifying exact pinned versions, C++ extensions, and Zero-TIM Opt1 edits.
-RUN JAX_PLATFORMS=cpu python3 - << 'PYEOF'
-import jax, flax, gymnasium, tokamax, tunix
-from tunix.rl import _packing_ext
-from tunix.experimental.zero_tim_kernel.bench.qwen3 import qwen3_model_canon
-from tunix.rl import common as rl_common
-
-assert jax.__version__ == "0.11.0", f"Unexpected jax version: {jax.__version__}"
-assert flax.__version__ == "0.12.8", f"Unexpected flax version: {flax.__version__}"
-src_q = open(qwen3_model_canon.__file__).read()
-src_c = open(rl_common.__file__).read()
-assert "is_outer_remat" in src_q, "Missing Opt1-A (is_outer_remat)"
-assert "block_bwd = 256" in src_q, "Missing Opt1-C (Splash 512/256)"
-assert "defer_lm_head" in src_c, "Missing Opt1-B (defer_lm_head)"
-print("Zero-TIM FrozenLake image check PASSED:",
-      f"jax={jax.__version__}, flax={flax.__version__}, tunix={tunix.__file__}")
-PYEOF
+RUN JAX_PLATFORMS=cpu python3 examples/frozenlake/zero_tim_gke/image_check.py
 
 CMD ["bash"]

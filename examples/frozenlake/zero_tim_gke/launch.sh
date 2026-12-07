@@ -110,6 +110,7 @@ options:
 timeout: 3600s
 steps:
 - name: gcr.io/cloud-builders/docker
+  env: ['DOCKER_BUILDKIT=1']
   args: [build, -f, examples/frozenlake/zero_tim_gke/Dockerfile, -t, "${IMAGE}", .]
 images:
 - "${IMAGE}"
