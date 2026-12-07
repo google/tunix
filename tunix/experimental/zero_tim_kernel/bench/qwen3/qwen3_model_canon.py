@@ -79,12 +79,12 @@ their cost can be A/B'd:
   object in every mode.
 - `ROPE_FUSE_QK`: the canonical RoPE of the query and key heads as one program
   (`apply_rope_canonical_qk`) instead of two.
-- `FORWARD_TP_SUM_MODE` / `FORWARD_TP_SUM_SCATTER_MIN_M`: the collective form
-  (`fixed_order_reduce` GATHER / SCATTER / RING, identical operands in the
+- `FORWARD_TP_SUM_MODE` / `FORWARD_TP_SUM_SCATTER_MIN_M` /
+  `FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M`: the schedule (`fixed_order_reduce`
+  GATHER / SCATTER / RING or `COLLECTIVE_MATMUL`; identical operands in the
   identical association order) of the contract-parallel TP sums of `o_proj` /
-  `down_proj`: GATHER below `FORWARD_TP_SUM_SCATTER_MIN_M = 4096` rows
-  (`M = B * T` of the site: every decode step and e.g. all `B=4` benchmark
-  programs), SCATTER from there on (Step 12).
+  `down_proj` (`M = B * T` rows per site): GATHER below 128 rows (decode up to
+  `B=64`), SCATTER from 128, `COLLECTIVE_MATMUL` from 2048.
 
 `ROPE_PAD_ROWS` (the 64-row sequence padding inside the canonical RoPE body)
 is deliberately NOT one of them: without it the `T=1` decode step and the
@@ -174,54 +174,35 @@ DEFAULT_ATTENTION_KV_BLOCK_SIZE = (
     canon_attention.DEFAULT_ATTENTION_KV_BLOCK_SIZE
 )
 
-# Forward reducer for the contract-parallel TP sums of `o_proj` / `down_proj`.
-#
-# All `fixed_order_reduce` modes add the identical operands in the identical
-# association order `((p0 + p1) + p2) + p3` and are bitwise equal
-# (`fixed_order_reduce_test.test_modes_are_bitwise_equal_on_random_operands`),
-# so the choice is a pure latency / HBM knob and never touches program
-# identity (Zero-TIM). GATHER = one `all_gather` of the bf16 `[M, N]` partial +
-# rank-ordered adds on every rank. SCATTER (`all_to_all` + rank-ordered adds of
-# one `M/TP` row block + tiled `all_gather`) moves 2x fewer ICI bytes, but a
-# same-process A/B on 4x v5p (TP=4, B=4; SCATTER for `M >= 256` vs GATHER
-# everywhere, interleaved, 2 repeats) measured:
-#   * latency: prefill `M=1024` `-0.3 ms` (`5.45` vs `5.75`, -5%); every other
-#     shape (decode, `M=256/896` prefill, Fwd+Bwd) within the `±0.2 ms` noise;
-#   * Temp HBM: Sample `L=8, T=256` `+9.5 MB` (`126.89` vs `117.36`, the
-#     `M=896` prefill phase), prefill `L=8, M=256` `+2.0 MB` (`31.87` vs
-#     `29.90`); XLA keeps more buffers live around the two collectives than
-#     around the single gather, which outweighs the smaller stack.
-# A `-5%` prefill gain that costs `+8%` Sample HBM is not worth it on the
-# rollout path, so the small sites keep GATHER; the `M >= 2048` re-evaluation
-# (Step 12) made SCATTER the default from `FORWARD_TP_SUM_SCATTER_MIN_M` rows
-# on, see below.
+# Contract-parallel TP sum schedule (`o_proj` / `down_proj`): all forms reduce
+# the exact same rank-ordered bf16 chain `((p0 + p1) + p2) + p3`, so the choice
+# is bitwise neutral (rows that TP does not divide fall back to GATHER inside
+# `fixed_order_reduce`, and rows not divisible by `_COLLECTIVE_MATMUL_CHUNKS *
+# TP` fall back to SCATTER; setting a threshold to `None` disables that tier):
+# - Below 128 rows (decode up to `B=64`): GATHER avoids the extra collective
+#   latency of SCATTER.
+# - From 128 rows: SCATTER (`all_to_all` + `all_gather`, each moving one
+#   partial) avoids GATHER's `[TP, M, N]` stack in HBM.
+# - From 2048 rows: `COLLECTIVE_MATMUL` splits rows statically into
+#   `_COLLECTIVE_MATMUL_CHUNKS` chunks and overlaps each chunk's full-bandwidth
+#   `all_to_all` + rank-ordered sum + `all_gather` with the next chunk's local
+#   matmul (bitwise identical to GATHER / SCATTER).
 FORWARD_TP_SUM_MODE = fixed_order_reduce.GATHER
+FORWARD_TP_SUM_SCATTER_MIN_M: int | None = 128
+FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M: int | None = 2048
+_COLLECTIVE_MATMUL_CHUNKS = 4
 
-# Step 12: the `M >= 2048` re-evaluation of SCATTER. Contract-parallel TP sums
-# over at least this many rows (`M = B * T` of the site) use SCATTER instead of
-# `FORWARD_TP_SUM_MODE`; smaller sites (every decode step, every `B=4`
-# benchmark program) are unchanged. The GATHER form moves `(TP-1) * M * N * 2`
-# bytes into every rank per site, i.e. `48 MB` at `M=8192, N=1024, TP=4` for
-# each of the 16 `o_proj` / `down_proj` sites of an 8-layer forward; SCATTER
-# moves `2(TP-1)/TP` of one partial. Rows the TP degree does not divide fall
-# back to GATHER inside `fixed_order_reduce` (static shape decision, program
-# identity unchanged). `None` = never (the Step-11 program; the forced-GATHER
-# arm of the A/B test).
-# Measured on 4x v5p (Step 12, `test_forward_tp_sum_scatter_tpu_ab`, `L=8,
-# B=32, T=256`, same process): `4096` vs `None` = Sample `43.94 -> 41.82 ms`,
-# Prefill `14.38 -> 11.73`, Fwd+Bwd `31.64 -> 29.16`; prefill and Fwd+Bwd
-# logprobs bitwise EQUAL on TPU; Code smaller in all three programs; Arena
-# `+0.03 / +0.02 / +4.00 MB` (the Fwd+Bwd `+4.00` is exactly one `[M/TP, N]`
-# bf16 shard). Accepted as the default with that `+4 MB` as the known cost;
-# at `M=4096` (`B=16`) the Prefill arena is `7.9 MB` smaller. The Zero-TIM
-# suite's `B=4, T=64` workloads never reach the threshold, so the A/B test is
-# the bitwise guard of this switch: it re-asserts GATHER == SCATTER at `B=32`
-# on every TPU round.
-FORWARD_TP_SUM_SCATTER_MIN_M: int | None = 4096
+# Contract-parallel reducer form (besides `fixed_order_reduce.MODES`) that
+# interleaves the local matmul with the SCATTER collectives
+# (`_collective_matmul_tp_sum_forward`).
+COLLECTIVE_MATMUL = 'collective_matmul'
 
 
 def _forward_tp_sum_mode(rows: int) -> str:
   """Reducer form of a contract-parallel TP sum over `rows` (= `B * T`) rows."""
+  cm_min_m = FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M
+  if cm_min_m is not None and rows >= cm_min_m:
+    return COLLECTIVE_MATMUL
   min_m = FORWARD_TP_SUM_SCATTER_MIN_M
   if min_m is not None and rows >= min_m:
     return fixed_order_reduce.SCATTER
@@ -706,30 +687,15 @@ def _fixed_order_tp_sum_with_vjp(
   Returns:
     The replicated `[M, N]` sum.
   """
-  # `HARD_ROUNDING_TP_SUM`: every rank-step add rounds through
-  # `reduce_precision` (same operands, same association order). The library's
-  # default `add` already pins the rounding (`fixed_order_reduce.hard_bf16_add`,
-  # bitwise the same arithmetic as `_hard_add` on bf16); the bit off requests
-  # the plain `+` chain explicitly so the A/B attribution runs keep their
-  # meaning.
-  add = (
-      _hard_add if _hard(HARD_ROUNDING_TP_SUM) else fixed_order_reduce.plain_add
-  )
   is_tuple = isinstance(partial, tuple)
   first = partial[0] if is_tuple else partial
   per_rank = len(partial) if is_tuple else 1
   if axis_name is None or count == 1:
-    if axis_name is None and count != 1:
-      raise ValueError(f'axis_name is required when count={count} != 1')
-    return fixed_order_reduce.fixed_order_tp_sum(
-        partial, axis_name or '', count, mode=mode, add=add
-    )
+    return _fixed_order_tp_sum_forward(partial, axis_name, count, mode=mode)
 
   @jax.custom_vjp
   def op(p):
-    return fixed_order_reduce.fixed_order_tp_sum(
-        p, axis_name, count, mode=mode, add=add
-    )
+    return _fixed_order_tp_sum_forward(p, axis_name, count, mode=mode)
 
   def fwd(p):
     return op(p), None
@@ -744,6 +710,129 @@ def _fixed_order_tp_sum_with_vjp(
 
   op.defvjp(fwd, bwd)
   return op(partial)
+
+
+def _fixed_order_tp_sum_forward(
+    partial: jax.Array | tuple[jax.Array, ...],
+    axis_name: str | None,
+    count: int,
+    *,
+    mode: str,
+) -> jax.Array:
+  """Forward of `_fixed_order_tp_sum_with_vjp` (the slice-ordered bf16 chain).
+
+  Args:
+    partial: See `_fixed_order_tp_sum_with_vjp`.
+    axis_name: See `_fixed_order_tp_sum_with_vjp`.
+    count: See `_fixed_order_tp_sum_with_vjp`.
+    mode: See `_fixed_order_tp_sum_with_vjp`.
+
+  Returns:
+    The replicated `[M, N]` sum.
+  """
+  # `HARD_ROUNDING_TP_SUM`: every rank-step add rounds through
+  # `reduce_precision` (same operands, same association order). The library's
+  # default `add` already pins the rounding (`fixed_order_reduce.hard_bf16_add`,
+  # bitwise the same arithmetic as `_hard_add` on bf16); the bit off requests
+  # the plain `+` chain explicitly so the A/B attribution runs keep their
+  # meaning.
+  add = (
+      _hard_add if _hard(HARD_ROUNDING_TP_SUM) else fixed_order_reduce.plain_add
+  )
+  if axis_name is None and count != 1:
+    raise ValueError(f'axis_name is required when count={count} != 1')
+  return fixed_order_reduce.fixed_order_tp_sum(
+      partial, axis_name or '', count, mode=mode, add=add
+  )
+
+
+def _collective_matmul_tp_sum_forward(
+    a2: jax.Array,
+    w2: jax.Array,
+    local_mm: Callable[[jax.Array, jax.Array], jax.Array],
+    count: int,
+) -> jax.Array:
+  """`COLLECTIVE_MATMUL`: chunked static-sliced SCATTER overlapped with matmul.
+
+  Splits `[M, K_local]` statically along rows into `_COLLECTIVE_MATMUL_CHUNKS`
+  chunks and runs SCATTER (`local_mm` -> full-bandwidth `all_to_all` ->
+  rank-ordered chain `0 .. TP - 1` -> tiled `all_gather`) per chunk before
+  concatenating. Because the canonical local matmul is row-invariant, every
+  row's partial bits match the one-launch partial and the result is bitwise
+  identical to GATHER / SCATTER, while overlapping each chunk's collectives
+  with the next chunk's matmul and reducing temporary HBM. When `M` is not
+  divisible by `_COLLECTIVE_MATMUL_CHUNKS * count`, falls back to `SCATTER`
+  (which itself falls back to `GATHER` if `M % count != 0`).
+
+  Args:
+    a2: `[M, K_local]` bf16 rows of this rank.
+    w2: `[K_local, N]` bf16 weight slice of this rank.
+    local_mm: The canonical local matmul.
+    count: TP degree.
+
+  Returns:
+    The replicated `[M, N]` bf16 rank-ordered sum.
+  """
+  m = int(a2.shape[0])
+  chunks = _COLLECTIVE_MATMUL_CHUNKS
+  if m % (chunks * count):
+    return _fixed_order_tp_sum_forward(
+        local_mm(a2, w2), 'tp', count, mode=fixed_order_reduce.SCATTER
+    )
+  chunk_m = m // chunks
+  return jnp.concatenate(
+      [
+          _fixed_order_tp_sum_forward(
+              local_mm(a2[c * chunk_m : (c + 1) * chunk_m], w2),
+              'tp',
+              count,
+              mode=fixed_order_reduce.SCATTER,
+          )
+          for c in range(chunks)
+      ],
+      axis=0,
+  )
+
+
+def _collective_matmul_tp_sum_with_vjp(
+    a2: jax.Array,
+    w2: jax.Array,
+    local_mm: Callable[[jax.Array, jax.Array], jax.Array],
+    *,
+    count: int,
+) -> jax.Array:
+  """`COLLECTIVE_MATMUL` forward with the plain one-launch backward.
+
+  Forward runs `_collective_matmul_tp_sum_forward` (bitwise identical to the
+  GATHER / SCATTER rank-ordered chain). Backward matches
+  `_fixed_order_tp_sum_with_vjp` (hands `count * ct` to the local matmul's
+  pullback over the full operands), so gradients are unchanged.
+
+  Args:
+    a2: `[M, K_local]` bf16 rows of this rank.
+    w2: `[K_local, N]` bf16 weight slice of this rank.
+    local_mm: The canonical local matmul.
+    count: TP degree.
+
+  Returns:
+    The replicated `[M, N]` bf16 sum.
+  """
+
+  @jax.custom_vjp
+  def op(a, w):
+    return _collective_matmul_tp_sum_forward(a, w, local_mm, count)
+
+  def fwd(a, w):
+    return _collective_matmul_tp_sum_forward(a, w, local_mm, count), (a, w)
+
+  def bwd(residual, cotangent):
+    a, w = residual
+    full = cotangent * jnp.asarray(count, dtype=cotangent.dtype)
+    partial, pullback = jax.vjp(local_mm, a, w)
+    return pullback(full.astype(partial.dtype))
+
+  op.defvjp(fwd, bwd)
+  return op(a2, w2)
 
 
 def virtual_shards_per_rank(
@@ -817,6 +906,7 @@ def _contract_parallel_sum(
     *,
     tp_size: int,
     rows: int,
+    mode: str | None = None,
     split_units: int | None = None,
 ) -> jax.Array:
   """Fixed-order sum of a contract-parallel site (`o_proj` / `down_proj`).
@@ -831,6 +921,7 @@ def _contract_parallel_sum(
     local_mm: The canonical local matmul.
     tp_size: TP degree (`1` without a TP mesh).
     rows: `M`, selects the collective form (`_forward_tp_sum_mode`).
+    mode: Optional override of the collective form (bitwise neutral; tests).
     split_units: Optional coarse unit count for single-device default splitting.
 
   Returns:
@@ -841,16 +932,21 @@ def _contract_parallel_sum(
   )
   if per_rank == 1 and tp_size == 1:
     return local_mm(a2, w2)
-  partials = (
-      local_mm(a2, w2)
-      if per_rank == 1
-      else _virtual_partials(a2, w2, per_rank, local_mm)
-  )
+  selected_mode = _forward_tp_sum_mode(rows) if mode is None else mode
+  if per_rank == 1:
+    if selected_mode == COLLECTIVE_MATMUL:
+      return _collective_matmul_tp_sum_with_vjp(a2, w2, local_mm, count=tp_size)
+    return _fixed_order_tp_sum_with_vjp(
+        local_mm(a2, w2), 'tp', tp_size, mode=selected_mode
+    )
+  if selected_mode == COLLECTIVE_MATMUL:
+    # The virtual-shard chain has its own (gather / scatter) exchange.
+    selected_mode = fixed_order_reduce.SCATTER
   return _fixed_order_tp_sum_with_vjp(
-      partials,
+      _virtual_partials(a2, w2, per_rank, local_mm),
       'tp' if tp_size > 1 else None,
       tp_size,
-      mode=_forward_tp_sum_mode(rows),
+      mode=selected_mode,
   )
 
 

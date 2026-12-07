@@ -38,7 +38,8 @@ sharded on K (`P(None, 'tp')`), weights on rows (`P('tp', None)`), replicated
 
 * `zero_tim`: `_contract_parallel_sum` with the canonical local matmul inside
   a `check_vma=False` shard_map, exactly as `CanonEinsum` / `CanonMLP` do; the
-  reducer form (`_forward_tp_sum_mode`: GATHER / SCATTER) is in the case note.
+  reducer form (`_forward_tp_sum_mode`: GATHER / SCATTER / COLLECTIVE_MATMUL)
+  is in the case note.
   Only the forward is Zero-TIM-specific: the backward is the transpose of one
   plain bf16 dot (`canonical_vjp.plain_matmul_pullback`, the default
   `CANON_MATMUL_VJP_PLAIN=1`) and the TP sum's VJP broadcasts the cotangent,
