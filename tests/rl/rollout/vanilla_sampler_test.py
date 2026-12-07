@@ -445,6 +445,133 @@ class VanillaSamplerTest(parameterized.TestCase):
       self.assertNotEmpty(resp.logprobs)
       self.assertLen(resp.logprobs, resp.token_ids.shape[0])
 
+  @parameterized.named_parameters(
+      dict(testcase_name='top_k_only', temperature=1.0, top_p=1.0, top_k=3),
+      dict(testcase_name='top_p_only', temperature=1.0, top_p=0.6, top_k=None),
+      dict(
+          testcase_name='top_k_1_deterministic',
+          temperature=1.0,
+          top_p=1.0,
+          top_k=1,
+      ),
+      dict(
+          testcase_name='temperature_and_top_k_top_p',
+          temperature=0.5,
+          top_p=0.8,
+          top_k=3,
+      ),
+  )
+  def test_sample_top_p_logprobs_filtered(
+      self,
+      temperature: float,
+      top_p: float,
+      top_k: int | None,
+  ):
+    logits = jnp.array(
+        [
+            [[2.0, 1.5, 1.0, 0.5, 0.0, -1.0]],
+            [[0.2, 2.5, -0.5, 1.8, 1.1, 0.9]],
+        ],
+        dtype=jnp.float32,
+    )
+    scaled_logits = logits[:, -1].astype(jnp.float32) / temperature
+    k = scaled_logits.shape[-1] if top_k is None or top_k <= 0 else top_k
+    logits_sorted, indices = jax.lax.top_k(scaled_logits, k=k)
+    probs_sorted = jax.nn.softmax(logits_sorted, axis=-1)
+    mask = jnp.cumsum(probs_sorted, axis=-1) - probs_sorted > top_p
+    filtered_sorted_logprobs = jax.nn.log_softmax(
+        jnp.where(mask, -jnp.inf, logits_sorted), axis=-1
+    )
+    filtered_vocab_logprobs = jnp.full_like(scaled_logits, -jnp.inf)
+    batch_idx = jnp.arange(scaled_logits.shape[0])[:, None]
+    filtered_vocab_logprobs = filtered_vocab_logprobs.at[
+        batch_idx, indices
+    ].set(filtered_sorted_logprobs)
+
+    for seed in range(8):
+      next_token, logp_sampled = vanilla_sampler.sample_top_p(
+          logits,
+          key=jax.random.PRNGKey(seed),
+          temperature=temperature,
+          top_p=top_p,
+          top_k=top_k,
+          return_logprobs=True,
+      )
+      self.assertIsNotNone(logp_sampled)
+      expected_logp = filtered_vocab_logprobs[
+          jnp.arange(scaled_logits.shape[0]), next_token
+      ]
+      np.testing.assert_allclose(
+          np.asarray(logp_sampled),
+          np.asarray(expected_logp),
+          rtol=1e-6,
+          atol=1e-6,
+      )
+      if top_k == 1:
+        np.testing.assert_allclose(
+            np.asarray(logp_sampled),
+            np.zeros((2,), dtype=np.float32),
+            atol=1e-6,
+        )
+
+  def test_sample_top_p_rejects_non_positive_temperature(self):
+    logits = jnp.zeros((1, 1, 4), dtype=jnp.float32)
+    for bad_temp in (0.0, -0.5):
+      with self.assertRaisesRegex(
+          ValueError, 'Temperature must be strictly positive'
+      ):
+        vanilla_sampler.sample_top_p(
+            logits,
+            key=jax.random.PRNGKey(0),
+            temperature=bad_temp,
+            top_p=0.9,
+            top_k=2,
+            return_logprobs=True,
+        )
+
+  def test_end_to_end_filtered_logprobs_match_step_logits_bf16(self):
+    vocab = tc.MockVocab()
+    transformer = tc.ToyTransformer(
+        config=tc.ModelConfig(
+            vocab_size=vocab.GetPieceSize(), dtype=jnp.dtype(jnp.bfloat16)
+        ),
+        rngs=nnx.Rngs(42),
+    )
+    temperature = 0.8
+    top_p = 0.85
+    top_k = 4
+    sampler = self._make_sampler(
+        transformer=transformer,
+        tokenizer=vocab,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        seed=42,
+        return_logits=True,
+        return_logprobs=True,
+    )
+    reqs = _make_requests(['input string', 'hello world'], max_tokens=5)
+    responses = asyncio.run(sampler.sample(reqs))
+    self.assertLen(responses, 2)
+    for resp in responses:
+      self.assertIsNotNone(resp.logprobs)
+      self.assertIsNotNone(resp.logits)
+      self.assertLen(resp.logprobs, resp.token_ids.shape[0])
+      self.assertEqual(resp.logits.shape[0], resp.token_ids.shape[0])
+      for tok, lp, raw_logits in zip(
+          resp.token_ids, resp.logprobs, resp.logits
+      ):
+        scaled = jnp.asarray(raw_logits, dtype=jnp.float32) / temperature
+        logits_sorted, indices = jax.lax.top_k(scaled, k=top_k)
+        probs_sorted = jax.nn.softmax(logits_sorted, axis=-1)
+        mask = jnp.cumsum(probs_sorted, axis=-1) - probs_sorted > top_p
+        filtered = jnp.where(mask, -jnp.inf, logits_sorted)
+        filtered_lp = jax.nn.log_softmax(filtered, axis=-1)
+        pos = int(np.where(np.asarray(indices) == int(tok))[0][0])
+        np.testing.assert_allclose(
+            float(lp), float(filtered_lp[pos]), rtol=1e-5, atol=1e-5
+        )
+
   def test_prompt_padding_bucketization(self):
     vocab = tc.MockVocab()
     transformer = tc.ToyTransformer(

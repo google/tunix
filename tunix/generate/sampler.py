@@ -135,20 +135,32 @@ def sample_top_p(
     top_k: int | None,
     return_logprobs: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray | None]:
-  """Sample a token using top-p sampling."""
+  """Sample a token using top-p sampling and optional post-filter logprobs.
+
+  When `return_logprobs=True`, returns the post-filter (post-temperature and
+  post-`top_k`/`top_p`) behavior-policy log-probability
+  `log mu(a) = log pi_old(a) - log Z_trunc`, matching full-vocab `log pi_old(a)`
+  when `top_p >= 1.0` and `top_k` covers the full vocabulary.
+  """
   if temperature <= 0.0:
     raise ValueError(
-        f'Temperature must be strictly positive in sample_top_p, got'
+        'Temperature must be strictly positive in sample_top_p, got'
         f' {temperature}'
     )
   # Upcast to float32 for numerical stability of softmax and subsequent cumsum.
   next_token_logits = logits[:, -1].astype(jnp.float32) / temperature
 
   # top_k=0 or None both mean "no top-k filtering" — use full vocabulary.
-  k = next_token_logits.shape[-1] if top_k is None or top_k <= 0 else top_k
+  vocab_size = next_token_logits.shape[-1]
+  k = vocab_size if top_k is None or top_k <= 0 else min(top_k, vocab_size)
   # Skip softmax and sorting if top_p is 1.0 and top_k is full vocab.
-  if top_p >= 1.0 and k == next_token_logits.shape[-1]:
+  if top_p >= 1.0 and k == vocab_size:
     next_token = jax.random.categorical(key, logits=next_token_logits)
+    logp_sampled = (
+        _compute_sampled_logprobs(next_token_logits, next_token)
+        if return_logprobs
+        else None
+    )
   else:
     logits_sorted, indices = jax.lax.top_k(next_token_logits, k=k)
     probs_sorted = jax.nn.softmax(logits_sorted, axis=-1)
@@ -157,14 +169,16 @@ def sample_top_p(
     logits_sorted = jnp.where(mask, -jnp.inf, logits_sorted)
 
     next_token_idx = jax.random.categorical(key, logits=logits_sorted)
-    next_token = jnp.take_along_axis(indices, next_token_idx[..., None], axis=-1)
+    next_token = jnp.take_along_axis(
+        indices, next_token_idx[..., None], axis=-1
+    )
     next_token = jnp.squeeze(next_token, axis=-1)
+    logp_sampled = (
+        _compute_sampled_logprobs(logits_sorted, next_token_idx)
+        if return_logprobs
+        else None
+    )
 
-  logp_sampled = (
-      _compute_sampled_logprobs(next_token_logits, next_token)
-      if return_logprobs
-      else None
-  )
   return next_token, logp_sampled
 
 

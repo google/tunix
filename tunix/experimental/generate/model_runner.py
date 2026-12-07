@@ -305,12 +305,16 @@ def sample(
   Returns:
     A tuple of
     - `next_tokens`: The `[num_rows]` sampled tokens.
-    - `logprobs`: The `[num_rows]` logprobs, or None if `return_logprobs` is
-      False.
+    - `logprobs`: The `[num_rows]` sampled logprobs, or None if
+      `return_logprobs` is False. Stochastic rows return post-filter
+      behavior-policy `log mu(a)` over the `top_k`/`top_p`-filtered
+      distribution; greedy (`temperature <= 0`) rows return full-vocab unscaled
+      logprobs.
     - `top_token_ids`: The `[num_rows, num_top_logprobs]` most likely tokens,
       most likely first, or None if `num_top_logprobs` is 0.
-    - `top_logprobs`: The `[num_rows, num_top_logprobs]` logprobs of
-      `top_token_ids`, or None if `num_top_logprobs` is 0.
+    - `top_logprobs`: The `[num_rows, num_top_logprobs]` full-vocab
+      temperature-scaled logprobs of `top_token_ids` (unscaled for greedy
+      rows), or None if `num_top_logprobs` is 0.
 
   Raises:
     ValueError: If `num_top_logprobs` is set without `return_logprobs`, or is
@@ -374,17 +378,31 @@ def sample(
   if not return_logprobs:
     return next_tokens, None, None, None
 
-  # Upscale logits before computing logprobs to preserve precision.
-  scaled_full_logits = logits.astype(jnp.float32) / temperature[:, None]
-
-  logp = jax.nn.log_softmax(scaled_full_logits, axis=-1)
-  logp_sampled = logp[jnp.arange(logp.shape[0]), next_tokens]
+  # Greedy rows report full-vocab unscaled logprobs (matching sample_best);
+  # stochastic rows report post-filter logprobs over the sampled distribution.
+  filtered_logp = jax.nn.log_softmax(scaled_logits, axis=-1)
+  sampled_logp = jnp.take_along_axis(filtered_logp, sampled[:, None], axis=-1)[
+      :, 0
+  ]
+  rows = jnp.arange(logits.shape[0])
   if not num_top_logprobs:
-    return next_tokens, logp_sampled, None, None
+    full_logp = jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1)
+    greedy_logp = full_logp[rows, candidate_tokens[:, 0]]
+    return next_tokens, jnp.where(is_greedy, greedy_logp, sampled_logp), None, None
 
+  # `temperature` is already 1.0 on greedy rows, so `full_logp` is exact
+  # unscaled on greedy rows and temperature-scaled on stochastic rows.
+  scaled_full_logits = logits.astype(jnp.float32) / temperature[:, None]
+  full_logp = jax.nn.log_softmax(scaled_full_logits, axis=-1)
+  greedy_logp = full_logp[rows, candidate_tokens[:, 0]]
   top_token_ids = top_tokens[:, :num_top_logprobs]
-  top_logprobs = jnp.take_along_axis(logp, top_token_ids, axis=-1)
-  return next_tokens, logp_sampled, top_token_ids, top_logprobs
+  top_logprobs = jnp.take_along_axis(full_logp, top_token_ids, axis=-1)
+  return (
+      next_tokens,
+      jnp.where(is_greedy, greedy_logp, sampled_logp),
+      top_token_ids,
+      top_logprobs,
+  )
 
 
 Cache = dict[str, jax.Array]

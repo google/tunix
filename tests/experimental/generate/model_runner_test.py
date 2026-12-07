@@ -213,7 +213,9 @@ class TopLogprobsTest(parameterized.TestCase):
         jnp.log(probs)[None], metadata, 3
     )
 
-    np.testing.assert_allclose(logp, np.log([0.5]), rtol=1e-6)
+    # Sampled logprob is post-filter (top_k=1 -> deterministic -> log(1)=0.0),
+    # while top_logprobs remains full-vocab temperature-scaled log pi_old.
+    np.testing.assert_allclose(logp, [0.0], atol=1e-6)
     np.testing.assert_array_equal(top_token_ids[0], [0, 1, 2])
     np.testing.assert_allclose(
         top_logprobs, jnp.log(probs)[top_token_ids], rtol=1e-6
@@ -286,11 +288,21 @@ class TopLogprobsTest(parameterized.TestCase):
         rtol=1e-5,
         atol=1e-5,
     )
+    if 'top_k' in row_kwargs:
+      top_k_logits, top_k_ids = jax.lax.top_k(logits[0] / 0.7, row_kwargs['top_k'])
+      top_k_logp = jax.nn.log_softmax(top_k_logits)
+      pos0 = int(np.where(np.asarray(top_k_ids) == int(tokens[0]))[0][0])
+      expected_logp = np.array([
+          float(top_k_logp[pos0]),
+          float(expected[1, int(tokens[1])]),
+      ])
+    else:
+      expected_logp = np.take_along_axis(
+          expected, np.asarray(tokens)[:, None], axis=-1
+      )[:, 0]
     np.testing.assert_allclose(
         logp,
-        np.take_along_axis(expected, np.asarray(tokens)[:, None], axis=-1)[
-            :, 0
-        ],
+        expected_logp,
         rtol=1e-5,
         atol=1e-5,
     )
@@ -406,9 +418,10 @@ class SampleTest(absltest.TestCase):
     )
 
     self.assertEqual(self._sampled_set(tokens), {0, 1})
-    # The logprob is taken over the unfiltered distribution.
+    # The logprob is taken over the filtered (top-p) distribution.
+    filtered_probs = np.array([0.4, 0.35]) / (0.4 + 0.35)
     np.testing.assert_allclose(
-        logp, np.log([0.4, 0.35])[np.asarray(tokens)], rtol=1e-5
+        logp, np.log(filtered_probs)[np.asarray(tokens)], rtol=1e-5
     )
 
   def test_unset_top_k_is_capped_at_max_top_k(self):
@@ -459,15 +472,37 @@ class SampleTest(absltest.TestCase):
     self.assertEqual(self._sampled_set(high_temp), {0, 1})
 
   def test_logprobs_use_the_row_temperature(self):
-    logits = _logits([0.0, 2.0, 1.0], num_rows=8)
+    logits = _logits([0.0, 2.0, 1.0], num_rows=64)
 
     tokens, logp = self._sample(
-        logits, _metadata(*[_params(temperature=2.0, top_k=1)] * 8)
+        logits, _metadata(*[_params(temperature=2.0, top_k=0)] * 64)
     )
 
-    np.testing.assert_array_equal(tokens, [1] * 8)
-    expected = jax.nn.log_softmax(jnp.array([0.0, 1.0, 0.5]))[1]
-    np.testing.assert_allclose(logp, [expected] * 8, rtol=1e-6)
+    expected = jax.nn.log_softmax(jnp.array([0.0, 1.0, 0.5]))[
+        np.asarray(tokens)
+    ]
+    np.testing.assert_allclose(logp, expected, rtol=1e-6)
+
+  def test_top_k_one_and_mixed_greedy_logprobs(self):
+    logits = jnp.array([[0.0, 2.0, 1.0], [0.0, 2.0, 1.0], [0.0, 2.0, 1.0]])
+    metadata = _metadata(
+        _params(temperature=0.0),
+        _params(temperature=2.0, top_k=1),
+        _params(temperature=1.0, top_k=2, top_p=1.0),
+    )
+
+    tokens, logp = self._sample(logits, metadata)
+
+    # Row 0 (greedy): full-vocab unscaled logprob of argmax token 1.
+    expected_greedy = float(jax.nn.log_softmax(jnp.array([0.0, 2.0, 1.0]))[1])
+    np.testing.assert_allclose(float(logp[0]), expected_greedy, rtol=1e-6)
+    # Row 1 (top_k=1): deterministic over filtered support -> log(1.0) = 0.0.
+    self.assertEqual(int(tokens[1]), 1)
+    np.testing.assert_allclose(float(logp[1]), 0.0, atol=1e-6)
+    # Row 2 (top_k=2): renormalized over top-2 logits [2.0, 1.0] (tokens 1, 2).
+    top2_logp = jax.nn.log_softmax(jnp.array([2.0, 1.0]))
+    expected_row2 = float(top2_logp[0 if int(tokens[2]) == 1 else 1])
+    np.testing.assert_allclose(float(logp[2]), expected_row2, rtol=1e-6)
 
   def test_rows_sample_independently_under_one_key(self):
     logits = _logits([0.0, 0.0, 0.0, 0.0], num_rows=64)
@@ -1271,34 +1306,38 @@ class SplitRowsTest(absltest.TestCase):
             distribution=np.array([[1, 2, 3], [1, 1, 2]], dtype=np.int32),
         ),
         sampling_params=(
-            _params(temperature=1.0, top_k=1),
-            _params(temperature=2.0, top_k=1),
-            _params(temperature=4.0, top_k=1),
-            _params(temperature=5.0, top_k=1),
-            _params(temperature=10.0, top_k=1),
+            _params(temperature=0.5, top_k=2),
+            _params(temperature=0.6, top_k=2),
+            _params(temperature=0.7, top_k=2),
+            _params(temperature=0.8, top_k=2),
+            _params(temperature=0.9, top_k=2),
         ),
     )
     cache = runner.kv_caches
     tokens, logp = output.sampled_tokens, output.logprobs
 
     # Surviving rows (0, 2 in group 0; 4, 5 in group 1) return to their
-    # scheduled row positions after compacting within each group.
-    np.testing.assert_array_equal(tokens[0], [5, 6])
-    np.testing.assert_array_equal(tokens[2], [9, 10])
-    np.testing.assert_array_equal(tokens[4], [3, 4])
-    np.testing.assert_array_equal(tokens[5], [12, 13])
+    # scheduled row positions after compacting within each group, and keep
+    # their own temperature across both steps.
     # Decode step 2 positions: group 0 survivors at [6, 2], group 1 at [4, 2].
     np.testing.assert_array_equal(cache['positions'][:2], [6, 2])
     np.testing.assert_array_equal(cache['positions'][4:6], [4, 2])
-    # Each surviving row keeps its own temperature across both steps.
     assert logp is not None
-    for row, temp in ((0, 1.0), (2, 4.0), (4, 5.0), (5, 10.0)):
-      expected = float(
-          jax.nn.log_softmax(jnp.array([10.0, 5.0] + [0.0] * 14) / temp)[0]
-      )
-      np.testing.assert_allclose(
-          logp[row], [expected, expected], rtol=1e-5, atol=1e-6
-      )
+    for row, start_tok, temp in (
+        (0, 4, 0.5),
+        (2, 8, 0.7),
+        (4, 2, 0.8),
+        (5, 11, 0.9),
+    ):
+      top2_logp = jax.nn.log_softmax(jnp.array([10.0, 5.0]) / temp)
+      prev = start_tok
+      expected_logps = []
+      for tok in np.asarray(tokens[row]).tolist():
+        candidates = ((prev + 1) % _VOCAB_SIZE, (prev + 2) % _VOCAB_SIZE)
+        self.assertIn(tok, candidates)
+        expected_logps.append(float(top2_logp[candidates.index(tok)]))
+        prev = tok
+      np.testing.assert_allclose(logp[row], expected_logps, rtol=1e-5, atol=1e-6)
     self.assertTrue(
         tokens.sharding.is_equivalent_to(
             jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('dp')),

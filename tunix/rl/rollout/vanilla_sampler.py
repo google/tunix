@@ -36,6 +36,7 @@ import jaxtyping
 import numpy as np
 import transformers
 from tunix.common import configs
+from tunix.generate import sampler as generate_sampler_lib
 from tunix.generate import utils
 import tunix.generate.beam_search as beam_search_lib
 import tunix.generate.tokenizer_adapter as tok_adapter
@@ -102,64 +103,8 @@ class _SamplingState:
   ) = None
 
 
-def _compute_sampled_logprobs(
-    logits: jnp.ndarray, next_token: jnp.ndarray
-) -> jnp.ndarray:
-  """Computes the log-probability of each sampled `next_token` from `logits`."""
-  logp = jax.nn.log_softmax(logits, axis=-1)
-  logp_sampled = jnp.take_along_axis(logp, next_token[..., None], axis=-1)
-  return jnp.squeeze(logp_sampled, axis=-1)
-
-
-def sample_top_p(
-    logits: jnp.ndarray,
-    key: jax.Array,
-    temperature: float,
-    top_p: float,
-    top_k: int | None,
-    return_logprobs: bool = False,
-) -> tuple[jnp.ndarray, jnp.ndarray | None]:
-  """Sample a token using top-p sampling."""
-  # Upcast to float32 for numerical stability of softmax and subsequent cumsum.
-  next_token_logits = logits[:, -1].astype(jnp.float32) / temperature
-
-  # top_k=0 or None both mean "no top-k filtering" — use full vocabulary.
-  k = next_token_logits.shape[-1] if top_k is None or top_k <= 0 else top_k
-  # Skip softmax and sorting if top_p is 1.0 and top_k is full vocab.
-  if top_p >= 1.0 and k == next_token_logits.shape[-1]:
-    next_token = jax.random.categorical(key, logits=next_token_logits)
-  else:
-    logits_sorted, indices = jax.lax.top_k(next_token_logits, k=k)
-    probs_sorted = jax.nn.softmax(logits_sorted, axis=-1)
-    cumsum_probs = jnp.cumsum(probs_sorted, axis=-1)
-    mask = cumsum_probs - probs_sorted > top_p
-    logits_sorted = jnp.where(mask, -jnp.inf, logits_sorted)
-
-    next_token_idx = jax.random.categorical(key, logits=logits_sorted)
-    next_token = jnp.take_along_axis(indices, next_token_idx[..., None], axis=-1)
-    next_token = jnp.squeeze(next_token, axis=-1)
-
-  logp_sampled = (
-      _compute_sampled_logprobs(next_token_logits, next_token)
-      if return_logprobs
-      else None
-  )
-  return next_token, logp_sampled
-
-
-def sample_best(
-    logits: jnp.ndarray, return_logprobs: bool = False
-) -> tuple[jnp.ndarray, jnp.ndarray | None]:
-  next_token_logits = logits[:, -1]
-  next_token = jnp.argmax(next_token_logits, axis=-1)
-  logp_sampled = (
-      _compute_sampled_logprobs(
-          next_token_logits.astype(jnp.float32), next_token
-      )
-      if return_logprobs
-      else None
-  )
-  return next_token, logp_sampled
+sample_top_p = generate_sampler_lib.sample_top_p
+sample_best = generate_sampler_lib.sample_best
 
 
 def _init_cache(
