@@ -27,6 +27,7 @@ from typing import Generic, TYPE_CHECKING, TypeVar
 import weakref
 
 from tunix.rl.common import otel_registry
+from tunix.trajectory import telemetry as trajectory_telemetry
 
 if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
@@ -57,6 +58,10 @@ _VALID_ORCHESTRATOR_PHASES: frozenset[str] = frozenset(
 )
 _VALID_ORCHESTRATOR_QUEUES: frozenset[str] = frozenset(
     otel_registry.ORCHESTRATOR_QUEUES
+)
+_TRAJ_STORE_METER_NAME = "tunix.traj_store"
+_VALID_TRAJ_STORE_BACKENDS: frozenset[str] = frozenset(
+    otel_registry.TRAJ_STORE_BACKENDS
 )
 
 FT_FLEET_KEYS: tuple[tuple[str, str], ...] = (
@@ -204,6 +209,34 @@ class ProviderObservableRegistry(Generic[_InstanceT]):
               observation_cls,
           ),
       )
+
+  def register_aggregate_spec(
+      self,
+      provider: otel_api_types.MeterProvider | None,
+      meter: otel_api_types.Meter | None,
+      instance: _InstanceT,
+      spec: otel_registry.InstrumentSpec,
+      emit_fn: Callable[
+          [list[_InstanceT], type[otel_api_types.Observation]],
+          Iterable[otel_api_types.Observation],
+      ],
+  ) -> None:
+    """Registers `instance` and wires one provider-wide aggregated observable."""
+    if provider is None or meter is None or otel_api is None:
+      return
+    live_instances = self._register(provider, instance)
+    if live_instances is None:
+      return
+    observation_cls = otel_api.Observation
+
+    def _observe(
+        options: otel_api_types.CallbackOptions,
+    ) -> Iterable[otel_api_types.Observation]:
+      del options
+      if instances := self._snapshot(live_instances):
+        yield from emit_fn(instances, observation_cls)
+
+    _create_observable(meter, spec, _observe)
 
 
 def _resolve_meter(
@@ -569,3 +602,157 @@ class OrchestratorOtelMetrics:
       self._step_duration_hist.record(
           max(0.0, fval), attributes=self._mode_attrs
       )
+
+
+class TrajectoryStoreOtelMetrics:
+  """Exports TrajectoryStore stalls, write latency, queue, drops, and bytes.
+
+  Construct after `otel_setup.setup_metrics()` so the per-`MeterProvider` weak
+  registry keys on the SDK `MeterProvider` rather than the pre-setup proxy.
+  When OTel is unconfigured, every method is an O(1) no-op.
+  `tunix.traj_store.queue_depth` sums live writer queue depths per backend on
+  each scrape so multiple writers in one process never collide.
+  """
+
+  _QUEUE_REGISTRY: ProviderObservableRegistry[TrajectoryStoreOtelMetrics] = (
+      ProviderObservableRegistry()
+  )
+
+  def __init__(
+      self,
+      backend: otel_registry.TrajStoreBackend,
+      queue_depth_fn: Callable[[], int],
+      *,
+      meter_provider: otel_api_types.MeterProvider | None = None,
+  ) -> None:
+    if backend not in _VALID_TRAJ_STORE_BACKENDS:
+      raise ValueError(
+          f"Unknown traj_store backend {backend!r}; expected one of"
+          f" {otel_registry.TRAJ_STORE_BACKENDS}."
+      )
+    self._backend = backend
+    self._queue_depth_fn = queue_depth_fn
+    self._provider: otel_api_types.MeterProvider | None = None
+    self._caller_stall: otel_api_types.Histogram | None = None
+    self._write_sec: otel_api_types.Histogram | None = None
+    self._lost_tasks: otel_api_types.Counter | None = None
+    self._tasks_written: otel_api_types.Counter | None = None
+    self._bytes_written: otel_api_types.Counter | None = None
+    provider, meter = _resolve_meter(_TRAJ_STORE_METER_NAME, meter_provider)
+    if provider is None or meter is None or not _is_active_meter(meter):
+      return
+    self._provider = provider
+    self._caller_stall = _create_histogram(
+        meter, otel_registry.TRAJ_STORE_CALLER_STALL_SEC_SPEC
+    )
+    self._write_sec = _create_histogram(
+        meter, otel_registry.TRAJ_STORE_WRITE_SEC_SPEC
+    )
+    self._lost_tasks = _create_counter(
+        meter, otel_registry.TRAJ_STORE_LOST_TASKS_TOTAL_SPEC
+    )
+    self._tasks_written = _create_counter(
+        meter, otel_registry.TRAJ_STORE_TASKS_WRITTEN_TOTAL_SPEC
+    )
+    self._bytes_written = _create_counter(
+        meter, otel_registry.TRAJ_STORE_BYTES_WRITTEN_TOTAL_SPEC
+    )
+    for reason in otel_registry.TRAJ_STORE_LOST_REASONS:
+      self._lost_tasks.add(0, attributes={"backend": backend, "reason": reason})
+    self._tasks_written.add(0, attributes={"backend": backend})
+    self._QUEUE_REGISTRY.register_aggregate_spec(
+        provider,
+        meter,
+        self,
+        otel_registry.TRAJ_STORE_QUEUE_DEPTH_SPEC,
+        self._emit_queue_depths,
+    )
+
+  @staticmethod
+  def _emit_queue_depths(
+      instances: list[TrajectoryStoreOtelMetrics],
+      observation_cls: type[otel_api_types.Observation],
+  ) -> Iterable[otel_api_types.Observation]:
+    """Sums queued task counts per backend across all live writers."""
+    totals: dict[otel_registry.TrajStoreBackend, int] = {}
+    for inst in instances:
+      # pylint: disable=protected-access
+      totals[inst._backend] = (
+          totals.get(inst._backend, 0) + inst._queue_depth_fn()
+      )
+      # pylint: enable=protected-access
+    for backend, depth in totals.items():
+      yield observation_cls(depth, attributes={"backend": backend})
+
+  @contextlib.contextmanager
+  def track_caller_stall(self, op: str) -> Iterator[None]:
+    """Times a caller-thread store operation and records `caller_stall_sec`."""
+    if self._caller_stall is None:
+      yield
+      return
+    start_s = time.perf_counter()
+    try:
+      yield
+    finally:
+      self._caller_stall.record(
+          time.perf_counter() - start_s,
+          attributes={"backend": self._backend, "op": op},
+      )
+
+  @contextlib.contextmanager
+  def track_write(self) -> Iterator[None]:
+    """Times a background batch write and records `write_sec`."""
+    if self._write_sec is None:
+      yield
+      return
+    start_s = time.perf_counter()
+    try:
+      yield
+    finally:
+      self._write_sec.record(
+          time.perf_counter() - start_s, attributes={"backend": self._backend}
+      )
+
+  def record_lost_tasks(self, reason: str, count: int = 1) -> None:
+    """Increments dropped/failed write task count for `reason`."""
+    if self._lost_tasks is not None and count > 0:
+      self._lost_tasks.add(
+          count, attributes={"backend": self._backend, "reason": reason}
+      )
+
+  def record_tasks_written(self, count: int = 1) -> None:
+    """Increments successfully persisted write task count."""
+    if self._tasks_written is not None and count > 0:
+      self._tasks_written.add(count, attributes={"backend": self._backend})
+
+  def record_bytes_written(self, record_type: str, num_bytes: int) -> None:
+    """Adds serialized payload bytes written for `record_type`."""
+    if self._bytes_written is not None and num_bytes > 0:
+      self._bytes_written.add(
+          num_bytes,
+          attributes={"backend": self._backend, "record_type": record_type},
+      )
+
+  def close(self) -> None:
+    """Detaches this emitter from future `queue_depth` scrapes."""
+    self._QUEUE_REGISTRY.discard(self._provider, self)
+
+
+def register_trajectory_store_telemetry(
+    meter_provider: otel_api_types.MeterProvider | None = None,
+) -> None:
+  """Registers `TrajectoryStoreOtelMetrics` as the `trajectory` factory."""
+
+  def _factory(
+      backend: str,
+      queue_depth_fn: Callable[[], int],
+  ) -> trajectory_telemetry.StoreTelemetry:
+    if backend not in _VALID_TRAJ_STORE_BACKENDS:
+      return trajectory_telemetry.NOOP_TELEMETRY
+    return TrajectoryStoreOtelMetrics(
+        backend,  # type: ignore[arg-type]
+        queue_depth_fn,
+        meter_provider=meter_provider,
+    )
+
+  trajectory_telemetry.set_telemetry_factory(_factory)

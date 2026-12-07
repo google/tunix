@@ -12,6 +12,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
 from tunix.trajectory import async_writer
+from tunix.trajectory import telemetry as telemetry_lib
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 
@@ -45,6 +46,8 @@ class _TestAsyncWriter(async_writer.AsyncWriter[_TestWriteTask]):
       ),
       copy_step: bool = False,
       exclude_step_arrays: Sequence[str] = (),
+      backend: str | None = None,
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ):
     super().__init__(
         thread_name=thread_name,
@@ -52,6 +55,8 @@ class _TestAsyncWriter(async_writer.AsyncWriter[_TestWriteTask]):
         batching=batching,
         copy_step=copy_step,
         exclude_step_arrays=exclude_step_arrays,
+        backend=backend,
+        telemetry=telemetry,
     )
     self.processed_tasks: list[_TestWriteTask] = []
     self.processed_batches: list[tuple[_TestWriteTask, ...]] = []
@@ -1816,6 +1821,260 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
         [t.step.step_id for t in writer.processed_tasks if t.step is not None],
         [1, 2, 4],
     )
+
+  def test_telemetry_tracks_queue_full_and_close_timeout(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    # All 3 queue_full branches (step limit=2, metrics limit=2, max cap=3)
+    # plus close_timeout while worker thread is blocked on batch 1.
+    stalled = _TestAsyncWriter(
+        max_queue_size=3,
+        block_on_batch_call=1,
+        telemetry=telemetry,
+    )
+    self.addCleanup(stalled.close)
+    self.addCleanup(stalled.unblock_batch_event.set)
+    lock_free_on_queue_full: list[bool] = []
+    orig_record_lost = telemetry.record_lost_tasks
+
+    def _record_lost_and_check_lock(reason: str, count: int = 1) -> None:
+      if reason == "queue_full":
+        acquired = stalled._lock.acquire(blocking=False)
+        if acquired:
+          stalled._lock.release()
+        lock_free_on_queue_full.append(acquired)
+      orig_record_lost(reason, count)
+
+    telemetry.record_lost_tasks = _record_lost_and_check_lock
+    stalled.enqueue(step_id=1)
+    self.assertTrue(
+        stalled.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+    )
+    stalled.enqueue(step_id=2)  # Queued (qsize=1).
+    stalled.enqueue(step_id=3)  # Queued (qsize=2 == step_queue_limit).
+    stalled.enqueue(step_id=4)  # Dropped: step limit.
+    stalled.enqueue(
+        metrics=trajectory_lib.TrajectoryMetrics(extra={"k": 1})
+    )  # Dropped: metrics limit (qsize=2 >= metrics_queue_limit=2).
+    stalled.enqueue(metadata=trajectory_testing.METADATA_1)  # Queued (qsize=3).
+    stalled.enqueue(
+        metadata=trajectory_testing.METADATA_1
+    )  # Dropped: max_queue_size cap (qsize=3 >= 3).
+    stalled.close(timeout=_CLOSE_TIMEOUT_S)
+    stalled.unblock_batch_event.set()
+    stalled.close(timeout=_WORKER_START_TIMEOUT_S)
+
+    self.assertEqual(lock_free_on_queue_full, [True, True, True])
+    self.assertEqual(telemetry.lost_tasks["queue_full"], 3)
+    self.assertEqual(telemetry.lost_tasks["close_timeout"], 3)
+    self.assertEqual(telemetry.lost_tasks["write_error"], 0)
+    self.assertEqual(telemetry.tasks_written, 1)
+    self.assertGreater(telemetry.bytes_written["step"], 0)
+    self.assertGreaterEqual(telemetry.caller_ops["close"], 1)
+
+  def test_telemetry_tracks_per_task_write_error(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    failing = _TestAsyncWriter(fail_on_step_id=2, telemetry=telemetry)
+    self.addCleanup(failing.close)
+    failing.enqueue(step_id=1)
+    failing.enqueue(step_id=2)
+    failing.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 1)
+    self.assertEqual(telemetry.tasks_written, 1)
+    self.assertGreater(telemetry.bytes_written["step"], 0)
+
+  def test_telemetry_tracks_whole_batch_write_error(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    batch_failing = _TestAsyncWriter(
+        batch_error_on_call=2,
+        block_on_batch_call=1,
+        telemetry=telemetry,
+    )
+    self.addCleanup(batch_failing.close)
+    self.addCleanup(batch_failing.unblock_batch_event.set)
+    batch_failing.enqueue(step_id=1)
+    self.assertTrue(
+        batch_failing.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+    )
+    batch_failing.enqueue(step_id=2)
+    batch_failing.enqueue(step_id=3)
+    batch_failing.enqueue(step_id=4)
+    batch_failing.unblock_batch_event.set()
+    batch_failing.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 3)
+    self.assertEqual(telemetry.tasks_written, 1)
+
+  def test_telemetry_does_not_double_count_partial_then_batch_write_error(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    writer = _TestAsyncWriter(block_on_batch_call=1, telemetry=telemetry)
+    self.addCleanup(writer.close)
+    self.addCleanup(writer.unblock_batch_event.set)
+    orig_process_batch = writer._process_batch
+    call_count = 0
+
+    def _partial_then_raise(tasks):
+      nonlocal call_count
+      call_count += 1
+      if call_count == 2:
+        writer._record_batch_write_errors([tasks[0]])
+        raise RuntimeError("batch boom after partial failure")
+      orig_process_batch(tasks)
+
+    with mock.patch.object(
+        writer, "_process_batch", side_effect=_partial_then_raise
+    ):
+      writer.enqueue(step_id=1)
+      self.assertTrue(
+          writer.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+      )
+      writer.enqueue(step_id=2)
+      writer.enqueue(step_id=3)
+      writer.enqueue(step_id=4)
+      writer.unblock_batch_event.set()
+      writer.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 3)
+    self.assertEqual(telemetry.tasks_written, 1)
+
+  def test_telemetry_tracks_atif_projection_error_without_write_sec(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    proj_failing = _TestAsyncWriter(telemetry=telemetry)
+    self.addCleanup(proj_failing.close)
+    bad_task = _TestWriteTask(
+        metadata=trajectory_testing.METADATA_1,
+        step=trajectory_testing.make_step(step_id=1),
+    )
+    with mock.patch.object(
+        _TestWriteTask, "to_atif", side_effect=ValueError("bad atif")
+    ):
+      proj_failing._enqueue(bad_task)
+      proj_failing.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 1)
+    self.assertEqual(telemetry.tasks_written, 0)
+    self.assertEqual(telemetry.write_count, 0)
+
+  def test_telemetry_adapter_error_in_success_callback_does_not_misreport_loss(
+      self,
+  ):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    writer = _TestAsyncWriter(telemetry=telemetry)
+    self.addCleanup(writer.close)
+    with mock.patch.object(
+        telemetry,
+        "record_tasks_written",
+        side_effect=RuntimeError("telemetry boom"),
+    ):
+      writer.enqueue(step_id=1)
+      writer.flush()
+    writer.enqueue(step_id=2)
+    writer.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 0)
+    self.assertEqual(writer.batch_wait_s, 0.0)
+    self.assertEqual(telemetry.tasks_written, 1)
+    self.assertLen(writer.processed_tasks, 2)
+
+  def test_telemetry_counts_step_array_bytes_after_atif_projection_flush(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    writer = _TestAsyncWriter(telemetry=telemetry)
+    self.addCleanup(writer.close)
+    arr = np.zeros(32, dtype=np.int32)
+    step = trajectory_lib.TunixAgentStep(
+        step_id=1,
+        source=trajectory_lib.Source.AGENT,
+        message="hello",
+        reasoning_content="think",
+        assistant_tokens=arr,
+    )
+    writer._enqueue(
+        _TestWriteTask(metadata=trajectory_testing.METADATA_1, step=step)
+    )
+    writer.flush()
+
+    self.assertLen(writer.processed_tasks, 1)
+    self.assertIs(type(writer.processed_tasks[0].step), trajectory_lib.Step)
+    self.assertEqual(
+        telemetry.bytes_written["step"],
+        async_writer._BASE_TASK_OVERHEAD_BYTES + 5 + 5 + arr.nbytes,
+    )
+    self.assertEqual(telemetry.tasks_written, 1)
+    self.assertEqual(telemetry.write_count, 1)
+
+  def test_estimate_task_bytes_counts_text_and_excludable_arrays(self):
+    meta_task = _TestWriteTask(metadata=trajectory_testing.METADATA_1)
+    self.assertEqual(
+        async_writer._estimate_task_bytes(meta_task),
+        async_writer._BASE_TASK_OVERHEAD_BYTES,
+    )
+    arr = np.zeros(32, dtype=np.int32)
+    step = trajectory_lib.TunixAgentStep(
+        step_id=1,
+        source=trajectory_lib.Source.AGENT,
+        message="hello",
+        reasoning_content="think",
+        assistant_tokens=arr,
+    )
+    step_task = _TestWriteTask(
+        metadata=trajectory_testing.METADATA_1, step=step
+    )
+    self.assertEqual(
+        async_writer._estimate_task_bytes(step_task),
+        async_writer._BASE_TASK_OVERHEAD_BYTES + 5 + 5 + arr.nbytes,
+    )
+
+  def test_telemetry_close_guard_handles_exited_repeat_and_timed_out_workers(
+      self,
+  ):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    # 1. First close after the started worker already exited still records once.
+    exited = _TestAsyncWriter(telemetry=telemetry)
+    self.addCleanup(exited.close)
+    exited.enqueue(step_id=1)
+    exited.flush()
+    exited_worker = exited._worker_thread
+    if exited_worker is None:
+      self.fail("Expected exited writer worker thread to start.")
+    exited._queue.put(None)
+    exited_worker.join(timeout=_WORKER_START_TIMEOUT_S)
+    self.assertFalse(exited_worker.is_alive())
+    exited.close()
+    self.assertEqual(telemetry.caller_ops["close"], 1)
+
+    # 2. Repeat close on an already-exited worker does not double-count.
+    exited.close()
+    self.assertEqual(telemetry.caller_ops["close"], 1)
+
+    # 3. Follow-up close after a timed-out close still joins the live worker.
+    blocked = _TestAsyncWriter(block_on_batch_call=1, telemetry=telemetry)
+    self.addCleanup(blocked.close)
+    self.addCleanup(blocked.unblock_batch_event.set)
+    blocked.enqueue(step_id=1)
+    self.assertTrue(
+        blocked.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+    )
+    blocked.close(timeout=_CLOSE_TIMEOUT_S)
+    blocked_worker = blocked._worker_thread
+    if blocked_worker is None:
+      self.fail("Expected blocked writer worker thread to start.")
+    self.assertTrue(blocked_worker.is_alive())
+    self.assertEqual(telemetry.caller_ops["close"], 2)
+
+    orig_join = blocked_worker.join
+
+    def unblock_and_join(timeout: float | None = None) -> None:
+      blocked.unblock_batch_event.set()
+      orig_join(timeout=timeout)
+
+    with mock.patch.object(
+        blocked_worker, "join", side_effect=unblock_and_join
+    ):
+      blocked.close(timeout=_WORKER_START_TIMEOUT_S)
+    self.assertFalse(blocked_worker.is_alive())
+    self.assertEqual(telemetry.caller_ops["close"], 3)
 
 
 if __name__ == "__main__":

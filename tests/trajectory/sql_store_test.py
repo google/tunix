@@ -22,6 +22,7 @@ from tunix.trajectory import schema_testing
 from tunix.trajectory import sql_store
 from tunix.trajectory import store
 from tunix.trajectory import store_testing
+from tunix.trajectory import telemetry as telemetry_lib
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 
@@ -38,10 +39,12 @@ class _TestAsyncSqlWriter(sql_store._AsyncSqlWriter):
       bulk_transaction_error: Exception | None = None,
       error_by_step_id: dict[int, Exception] | None = None,
       batch_mode: bool = False,
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ) -> None:
     super().__init__(
         engine=engine,
         max_cached_trajectories=max_cached_trajectories,
+        telemetry=telemetry,
     )
     self.bulk_transaction_error = bulk_transaction_error
     self.error_by_step_id: dict[int, Exception] = (
@@ -2688,6 +2691,76 @@ class SqlTrajectoryStoreConfigTest(store_testing.TrajectoryStoreConfigTestCase):
         AssertionError, "step should not be deep copied"
     ):
       copy_store.add_step(step, trajectory_testing.METADATA_1)
+
+  def test_telemetry_records_caller_stalls_and_write_latency(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    sql_s = sql_store.SqlTrajectoryStore(
+        run_id="run_otel",
+        db_url="sqlite:///:memory:",
+        telemetry=telemetry,
+    )
+    self.addCleanup(sql_s.close)
+
+    sql_s.add_step(trajectory_testing.STEP_1_1, trajectory_testing.METADATA_1)
+    sql_s.update_metadata(trajectory_testing.METADATA_1)
+    sql_s.update_metrics(
+        trajectory_testing.TRAJECTORY_ID_1,
+        trajectory_lib.TrajectoryMetrics(extra={"score": 1.0}),
+    )
+    sql_s.flush()
+    sql_s.get_trajectories_metadata([trajectory_testing.TRAJECTORY_ID_1])
+    sql_s.get_trajectories([trajectory_testing.TRAJECTORY_ID_1])
+    sql_s.get_trajectories_metrics([trajectory_testing.TRAJECTORY_ID_1])
+    sql_s.close()
+
+    self.assertEqual(telemetry.caller_ops["enqueue"], 3)
+    self.assertEqual(telemetry.caller_ops["flush"], 1)
+    self.assertEqual(telemetry.caller_ops["read"], 3)
+    self.assertEqual(telemetry.caller_ops["close"], 1)
+    self.assertGreaterEqual(telemetry.write_count, 1)
+    self.assertEqual(telemetry.tasks_written, 3)
+    self.assertGreater(telemetry.bytes_written["step"], 0)
+    self.assertGreater(telemetry.bytes_written["metadata"], 0)
+    self.assertGreater(telemetry.bytes_written["metrics"], 0)
+
+  def test_telemetry_lost_tasks_counts_sql_batch_operational_error_once(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    engine = db_engine.create_trajectory_engine(
+        db_engine.EngineConfig(url="sqlite:///:memory:")
+    )
+    schema.METADATA.create_all(engine)
+    self.addCleanup(engine.dispose)
+    writer = _TestAsyncSqlWriter(
+        engine=engine,
+        batch_mode=True,
+        telemetry=telemetry,
+    )
+    self.addCleanup(writer.close)
+
+    err = sa.exc.OperationalError("INSERT", {}, Exception("database is locked"))
+    with mock.patch.object(engine, "begin", side_effect=err):
+      with writer.hold_batch():
+        writer.enqueue_write(
+            run_id="r1",
+            metadata=trajectory_testing.METADATA_1,
+            step=trajectory_testing.STEP_1_1,
+        )
+        writer.enqueue_write(
+            run_id="r1",
+            metadata=trajectory_testing.METADATA_1,
+            step=trajectory_testing.make_step(step_id=2),
+        )
+        writer.enqueue_metrics_write(
+            run_id="r1",
+            trajectory_id=trajectory_testing.TRAJECTORY_ID_1,
+            metrics=trajectory_lib.TrajectoryMetrics(extra={"score": 1.0}),
+        )
+      writer.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 3)
+    self.assertEqual(telemetry.tasks_written, 0)
 
 
 if __name__ == "__main__":
