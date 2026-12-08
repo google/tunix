@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import abc
+from collections.abc import Sized
 from concurrent import futures
 import itertools
 import math
@@ -140,7 +141,12 @@ def balanced_shard_indices(
 
   Returns:
     For every process, its sorted row indices.
+
+  Raises:
+    ValueError: If `process_count` is not positive.
   """
+  if process_count <= 0:
+    raise ValueError(f"process_count must be positive, got {process_count}.")
   order = sorted(range(len(lengths)), key=lambda i: (-lengths[i], i))
   bins = [[] for _ in range(process_count)]
   for round_index, start in enumerate(range(0, len(order), process_count)):
@@ -150,6 +156,21 @@ def balanced_shard_indices(
     for host, row in zip(hosts, order[start : start + process_count]):
       bins[host].append(row)
   return [sorted(b) for b in bins]
+
+
+def _prompt_lengths(prompts: Iterable[Any]) -> list[int]:
+  """The length of every prompt, 0 for a prompt without one.
+
+  The lengths that "length_balanced" prompt sharding balances
+  (`balanced_shard_indices`).
+
+  Args:
+    prompts: The prompts of a global batch.
+
+  Returns:
+    One length per prompt.
+  """
+  return [len(prompt) if isinstance(prompt, Sized) else 0 for prompt in prompts]
 
 
 # Status of one process's data fetch, gathered by `_next_on_every_process`.
@@ -1168,12 +1189,9 @@ class RLLearner(abc.ABC, Generic[TConfig]):
         and isinstance(batch, dict)
         and "prompts" in batch
     ):
-      lengths = []
-      for prompt in batch["prompts"]:  # pyrefly: ignore[not-iterable]
-        try:
-          lengths.append(len(prompt))
-        except TypeError:
-          lengths.append(0)
+      lengths = _prompt_lengths(
+          batch["prompts"]  # pyrefly: ignore[bad-argument-type]
+      )
       indices = balanced_shard_indices(lengths, jax.process_count())[
           jax.process_index()
       ]
