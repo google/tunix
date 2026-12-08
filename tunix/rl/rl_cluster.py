@@ -101,7 +101,7 @@ class WeightPlacement(enum.Enum):
   SEPARATE = "separate"
 
 
-def _resolve_host_local_parallelism(
+def resolve_host_local_parallelism(
     config: configs.HostLocalRolloutConfig, num_local_devices: int
 ) -> tuple[int, int, int]:
   """Resolves the parallelism of one host-local rollout engine.
@@ -398,7 +398,7 @@ class RLEngine:
           f"host_local_rollout: process {process_index} has no device of the"
           " rollout mesh; every process needs rollout devices of its own."
       )
-    tp, dp, ep = _resolve_host_local_parallelism(config, len(local_devices))
+    tp, dp, ep = resolve_host_local_parallelism(config, len(local_devices))
     mesh = mesh_lib.create_host_local_mesh(
         (dp, tp * ep),
         ("data", "model"),
