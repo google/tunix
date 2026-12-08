@@ -23,6 +23,7 @@ picklable causal provenance DAG) and from OpenTelemetry metrics modules. Reads
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import importlib
 import logging
 import math
 import numbers
@@ -45,6 +46,32 @@ if TYPE_CHECKING:
   # pylint: disable=g-import-not-at-top,g-importing-member
   from opentelemetry._logs import Logger, LoggerProvider
   # pylint: enable=g-import-not-at-top,g-importing-member
+
+
+def _collect_noop_logger_types() -> tuple[type[Any], ...]:
+  """Collects OTel NoOp/Proxy logger classes across API versions."""
+  if otel_logs is None:
+    return ()
+  types: list[type[Any]] = []
+  modules: list[Any] = [otel_logs, getattr(otel_logs, "_internal", None)]
+  for mod_name in (
+      "opentelemetry.logs",
+      "opentelemetry.logs._internal",
+      "opentelemetry._logs._internal",
+  ):
+    try:
+      modules.append(importlib.import_module(mod_name))
+    except ImportError:
+      pass
+  for mod in modules:
+    for name in ("NoOpLogger", "ProxyLogger"):
+      cls = getattr(mod, name, None)
+      if isinstance(cls, type) and cls not in types:
+        types.append(cls)
+  return tuple(types)
+
+
+_NOOP_LOGGERS: tuple[type[Any], ...] = _collect_noop_logger_types()
 
 EVENT_NAME_PREFIX = "tunix.event"
 _INT64_MIN = -(1 << 63)
@@ -214,7 +241,12 @@ class OtelEventLogger:
         if provider is not cached_provider:
           cached_logger = provider.get_logger(self._scope)
           self._cached = (provider, cached_logger)
-    if cached_logger is None or not cached_logger.enabled():
+    # Guard against `NoOpLogger`/`ProxyLogger` before calling `.enabled()`
+    # because `opentelemetry-api <= 1.44.0` does not define `Logger.enabled()`.
+    if cached_logger is None or isinstance(cached_logger, _NOOP_LOGGERS):
+      return None
+    enabled_fn = getattr(cached_logger, "enabled", None)
+    if callable(enabled_fn) and not enabled_fn():
       return None
     return cached_logger
 

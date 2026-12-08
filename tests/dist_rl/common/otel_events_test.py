@@ -149,9 +149,61 @@ class OtelEventsTest(absltest.TestCase):
     noop_logger_events.emit("worker.test", "ping")
 
     with mock.patch.object(otel_events, "otel_logs", None):
+      self.assertEqual(otel_events._collect_noop_logger_types(), ())
       unavailable_events = otel_events.OtelEventLogger("tunix.test")
       self.assertFalse(unavailable_events.enabled)
       unavailable_events.emit("worker.test", "ping")
+
+  def test_legacy_otel_api_without_logger_enabled_method(self):
+    # Verify real ProxyLogger (from opentelemetry._logs._internal) and
+    # NoOpLogger are both captured in `_NOOP_LOGGERS`.
+    default_logger = otel_logs.get_logger_provider().get_logger("tunix.test")
+    self.assertIsInstance(default_logger, otel_events._NOOP_LOGGERS)
+    self.assertIsInstance(otel_logs.NoOpLogger(""), otel_events._NOOP_LOGGERS)
+
+    # opentelemetry-api <= 1.44.0 ProxyLogger / NoOpLogger lack `.enabled()`.
+    proxy_emitted: list[object] = []
+
+    class _LegacyProxyLogger:
+
+      def emit(self, record):
+        proxy_emitted.append(record)
+
+    class _LegacyProxyProvider:
+
+      def get_logger(self, scope: str):
+        del scope
+        return _LegacyProxyLogger()
+
+    with mock.patch.object(otel_events, "_NOOP_LOGGERS", (_LegacyProxyLogger,)):
+      legacy_proxy_events = otel_events.OtelEventLogger(
+          "tunix.test", logger_provider=_LegacyProxyProvider()  # type: ignore[arg-type]
+      )
+      self.assertFalse(legacy_proxy_events.enabled)
+      legacy_proxy_events.emit("worker.test", "ping")
+    self.assertEmpty(proxy_emitted)
+
+    # A real SDK logger on opentelemetry-api <= 1.44.0 without `.enabled()`
+    # must stay enabled and still emit records.
+    emitted: list[object] = []
+
+    class _LegacySdkLogger:
+
+      def emit(self, record):
+        emitted.append(record)
+
+    class _LegacySdkProvider:
+
+      def get_logger(self, scope: str):
+        del scope
+        return _LegacySdkLogger()
+
+    legacy_sdk_events = otel_events.OtelEventLogger(
+        "tunix.test", logger_provider=_LegacySdkProvider()  # type: ignore[arg-type]
+    )
+    self.assertTrue(legacy_sdk_events.enabled)
+    legacy_sdk_events.emit("worker.test", "ping")
+    self.assertLen(emitted, 1)
 
   def test_default_attributes_parent_str_rejection_and_emit_exception_guard(
       self,
