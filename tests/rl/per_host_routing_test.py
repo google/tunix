@@ -539,6 +539,8 @@ class FallbackTest(absltest.TestCase):
         _calibration(d_reliable="yes"),
         _calibration(kappa=10**400),
         _calibration(x_range=[100, 10**400]),
+        _calibration(tokens_per_char=0.0),
+        _calibration(tokens_per_char=-0.25),
         {k: v for k, v in self.cal.items() if k != "kappa_prefill"},
     ):
       self.assert_fallback(

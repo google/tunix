@@ -432,6 +432,9 @@ class BuildCalibrationTest(absltest.TestCase):
     sizeless = [dataclasses.replace(o, prompt_chars=0) for o in obs]
     with self.assertRaisesRegex(ValueError, "prompt_chars"):
       calib.build_calibration(sizeless)
+    tokenless = [dataclasses.replace(o, prompt_tokens=0) for o in obs]
+    with self.assertRaisesRegex(ValueError, "tokens_per_char"):
+      calib.build_calibration(tokenless)
 
   def test_parse_observation(self):
     _, obs = _observations(num_runs=1)

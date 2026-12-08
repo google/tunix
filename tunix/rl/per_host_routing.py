@@ -226,8 +226,8 @@ _VALUE_CHECKS = (
     ),
     (
         "tokens_per_char",
-        lambda v: v is None or (_is_number(v) and v >= 0),
-        ">= 0 or null",
+        lambda v: v is None or (_is_number(v) and v > 0),
+        "> 0 or null",
     ),
     ("d_reliable", lambda v: isinstance(v, bool), "a bool"),
     ("scale", lambda v: isinstance(v, Mapping), "a mapping"),
@@ -454,8 +454,9 @@ def _group_features(
     raise PlanError(f"G={group.g} differs from calibrated G={cal['G']}")
   # Prompt tokens, else prompt chars * calibrated tokens per char.
   x = group.prompt_tokens
-  if x is None and group.prompt_chars is not None and cal["tokens_per_char"]:
-    x = int(round(group.prompt_chars * float(cal["tokens_per_char"])))
+  tpc = cal["tokens_per_char"]  # > 0 or None, see `_check_structure`.
+  if x is None and group.prompt_chars is not None and tpc is not None:
+    x = int(round(group.prompt_chars * float(tpc)))
   if x is None:
     raise PlanError(f"no prompt size for {group.group_id}")
   lo, hi = cal["x_range"]

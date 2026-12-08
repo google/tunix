@@ -305,6 +305,11 @@ def _size_estimate(
   if not ratios:
     raise ValueError("no observation has prompt_chars > 0")
   tpc = float(np.median(ratios))
+  if tpc <= 0:
+    raise ValueError(
+        "the median prompt_tokens / prompt_chars is 0, so tokens_per_char"
+        " cannot convert prompt chars to tokens"
+    )
   return tpc, {k: int(round(size[k][0] * tpc)) for k in keys}
 
 
