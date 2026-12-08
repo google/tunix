@@ -575,6 +575,17 @@ class StandardRLProgram(RLProgram):
   than `max_response_length`). When worker fault tolerance is enabled, any
   staged refs whose rollout worker was evicted or restarted before fetch are
   masked in place (`completion_mask=0`, `advantages=0`, `routed_experts=None`).
+
+  While a weight sync round is in flight the trainer is one version ahead of
+  the rollouts, and by default the dispatcher holds back the batch the last
+  step freed until the round commits. With `dispatch_during_weight_sync=True`
+  those slots are refilled right away, so rollout capacity is not left idle
+  during the round. The rollouts dispatched then start on the version the
+  round is replacing; a group that completes before the round commits may be
+  consumed `max_staleness + 1` versions behind the trainer. It requires
+  `GroupOrder.TRAJECTORY_COMPLETION` and `max_staleness > 0`, and rollout
+  workers that keep serving in-flight episodes across a round (otherwise each
+  round first waits for the episodes just dispatched to finish).
   """
 
   def __init__(
@@ -608,6 +619,7 @@ class StandardRLProgram(RLProgram):
       use_routed_experts_relay: bool | None = None,
       staging_overcommit_factor: float = 1.0,
       otel_logger_provider: "otel_logs_types.LoggerProvider | None" = None,
+      dispatch_during_weight_sync: bool = False,
   ):
     super().__init__()
     self.engine: rl_engine_interface.AbstractRLEngine | None = None
@@ -615,6 +627,11 @@ class StandardRLProgram(RLProgram):
       raise ValueError("max_staleness must be non-negative.")
     if max_version_span is not None and max_version_span < 0:
       raise ValueError("max_version_span must be non-negative.")
+    if dispatch_during_weight_sync and max_staleness == 0:
+      raise ValueError(
+          "dispatch_during_weight_sync requires max_staleness > 0: an"
+          " on-policy step waits for its weight sync round to commit."
+      )
     self.dataset = dataset
     self.max_steps = max_steps
     self.algo_config = algo_config
@@ -760,6 +777,7 @@ class StandardRLProgram(RLProgram):
     self._consecutive_tied_groups = 0
     self.max_staleness = max_staleness
     self.max_version_span = max_version_span
+    self.dispatch_during_weight_sync = dispatch_during_weight_sync
     self.sync_weights = sync_weights
     self.precompile_trainer = precompile_trainer
     self.loss_fn = loss_fn
@@ -813,9 +831,11 @@ class StandardRLProgram(RLProgram):
     # The weight sync round the trainer is no longer waiting on, if any. It is
     # the one fact both lags below are derived from: while it is set the
     # trainer is a version ahead of the rollouts (`trainer_policy_version`),
-    # and the dispatch cursor is a batch behind the trained one. The lag keeps
-    # every batch within `max_staleness` when it is consumed: a batch admitted
-    # now is stamped with the rollouts' version, not the trainer's.
+    # and the dispatch cursor is a batch behind the trained one
+    # (`_dispatch_lag`). The lag keeps every batch within `max_staleness` when
+    # it is consumed: a batch admitted now is stamped with the rollouts'
+    # version, not the trainer's. `dispatch_during_weight_sync` gives up the
+    # dispatch lag, and with it one version of that bound.
     self._inflight_sync: asyncio.Task[int] | None = None
     self._dispatch_done = asyncio.Event()
     self._assembler_lock = threading.Lock()
@@ -828,6 +848,12 @@ class StandardRLProgram(RLProgram):
         raise ValueError(
             "max_version_span is only supported with"
             " GroupOrder.TRAJECTORY_COMPLETION."
+        )
+      if dispatch_during_weight_sync:
+        raise ValueError(
+            "dispatch_during_weight_sync requires"
+            " GroupOrder.TRAJECTORY_COMPLETION: prompt-arrival order bounds"
+            " staleness with the dispatch window alone."
         )
       ordered_q: BatchOrderedGroupQueue[ScoredGroup] = (
           BatchOrderedGroupQueue.create(
@@ -845,9 +871,7 @@ class StandardRLProgram(RLProgram):
       )
       self.dispatch_window = dispatch_window.DispatchWindow(
           max_staleness=max_staleness,
-          next_batch_fn=lambda: (
-              ordered_q.next_batch_idx - int(self._inflight_sync is not None)
-          ),
+          next_batch_fn=lambda: ordered_q.next_batch_idx - self._dispatch_lag,
           full_batch_size=self.full_batch_size,
       )
     else:
@@ -859,9 +883,7 @@ class StandardRLProgram(RLProgram):
       )
       self.dispatch_window = dispatch_window.DispatchWindow(
           max_staleness=max_staleness,
-          next_batch_fn=lambda: (
-              self._step - int(self._inflight_sync is not None)
-          ),
+          next_batch_fn=lambda: self._step - self._dispatch_lag,
           full_batch_size=self.full_batch_size,
           out_of_order_resume=True,
       )
@@ -1949,6 +1971,27 @@ class StandardRLProgram(RLProgram):
     """
     return self.policy_version + int(self._inflight_sync is not None)
 
+  @property
+  def _dispatch_lag(self) -> int:
+    """Batches the dispatch cursor is held behind the last trained one.
+
+    One while a weight sync round is in flight, unless
+    `dispatch_during_weight_sync` lets the dispatcher refill the freed slots
+    before the round commits.
+    """
+    if self.dispatch_during_weight_sync:
+      return 0
+    return int(self._inflight_sync is not None)
+
+  @property
+  def _max_consumed_staleness(self) -> int:
+    """Most policy versions a consumed group may trail the trainer by.
+
+    One more than `max_staleness` with `dispatch_during_weight_sync`: a group
+    dispatched during a round starts on the version that round replaces.
+    """
+    return self.max_staleness + int(self.dispatch_during_weight_sync)
+
   def _commit_completed_sync(self, sync_task: asyncio.Task[int]) -> None:
     """Publishes a committed round: rollout version, then dispatch capacity.
 
@@ -1992,7 +2035,7 @@ class StandardRLProgram(RLProgram):
     if self._relay is not None:
       min_retained = relay_coordinator.min_retained_policy_version(
           self.policy_version + 1,
-          max_staleness=self.max_staleness,
+          max_staleness=self._max_consumed_staleness,
           max_version_span=self.max_version_span,
       )
     sync_task = asyncio.create_task(
@@ -2358,8 +2401,7 @@ class StandardRLProgram(RLProgram):
             " rollout_versions=%s groups=%s",
             current_step,
             # The trained batch: the cursor lags it while a round is in flight.
-            self.dispatch_window.next_batch
-            + int(self._inflight_sync is not None),
+            self.dispatch_window.next_batch + self._dispatch_lag,
             consumed_policy_version,
             [_group_latest_policy_version(g) for g in uncommitted_groups if g],
             [

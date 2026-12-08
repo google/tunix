@@ -3467,6 +3467,61 @@ class LauncherSettingsTest(absltest.TestCase):
               "weight_sync_config.raiden.auto_h2d=false",
           ])
 
+  def test_dispatch_during_sync_requirements(self):
+    self.assertIs(
+        resolve_config.initialize([]).config_mapping("weight_sync_config")[
+            "dispatch_during_sync"
+        ],
+        False,
+    )
+    enabled = "weight_sync_config.dispatch_during_sync=true"
+    sync_on = "weight_sync_config.mode=in_memory"
+    in_flight = "weight_sync_config.in_flight_weight_updates=true"
+    off_policy = "agentic_grpo_config.off_policy_steps=1"
+    hp = resolve_config.initialize([enabled, sync_on, in_flight, off_policy])
+    self.assertIs(
+        hp.config_mapping("weight_sync_config")["dispatch_during_sync"], True
+    )
+    # With weight sync off there is no round to dispatch during, so the
+    # in-flight update requirement does not apply.
+    resolve_config.initialize([enabled, off_policy])
+
+    for overrides, error, message in (
+        (
+            [enabled, sync_on, in_flight],
+            ValueError,
+            "dispatch_during_sync=true requires"
+            " agentic_grpo_config.off_policy_steps > 0",
+        ),
+        (
+            [
+                enabled,
+                sync_on,
+                in_flight,
+                off_policy,
+                "agentic_grpo_config.trajectory_group_order=prompt_arrival",
+            ],
+            ValueError,
+            "dispatch_during_sync=true requires"
+            " agentic_grpo_config.trajectory_group_order="
+            "'trajectory_completion'",
+        ),
+        (
+            [enabled, sync_on, off_policy],
+            ValueError,
+            "dispatch_during_sync=true requires"
+            " weight_sync_config.in_flight_weight_updates=true",
+        ),
+        (
+            ["weight_sync_config.dispatch_during_sync=1"],
+            TypeError,
+            "weight_sync_config.dispatch_during_sync must be a bool",
+        ),
+    ):
+      with self.subTest(overrides=overrides):
+        with self.assertRaisesRegex(error, message):
+          resolve_config.initialize(overrides)
+
 
 _TASK_OVERRIDES = (
     "data_module=my_task.data",

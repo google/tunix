@@ -385,6 +385,17 @@ weight_sync_config:
   # metrics. The trainer and rollout nodes set `VERIFY_WEIGHTS` from it.
   verify_weights: false
   in_flight_weight_updates: false
+  # Whether the orchestrator refills the prompt slots a step frees while that
+  # step's weight sync round is still in flight (true), or holds them back
+  # until the round commits (false, default). true keeps rollout capacity busy
+  # during the round, e.g. during the transfer with `raiden.auto_h2d: false`.
+  # Those rollouts start on the version the round replaces, so a group that
+  # completes before the round commits can be trained
+  # `agentic_grpo_config.off_policy_steps + 1` versions behind the trainer.
+  # true requires `agentic_grpo_config.off_policy_steps` > 0 and
+  # `agentic_grpo_config.trajectory_group_order: "trajectory_completion"`,
+  # and, unless `mode` is "none", `in_flight_weight_updates: true`.
+  dispatch_during_sync: false
   # Settings of `mode: "raiden"`.
   raiden:
     # Whether the k8s trainer syncs through Raiden's FFI path

@@ -706,10 +706,21 @@ class RLProgramTest(absltest.TestCase):
     return dispatched_batches
 
   def _assert_trainer_overlaps_in_flight_weight_sync(
-      self, group_order: rl_program.GroupOrder
+      self,
+      group_order: rl_program.GroupOrder,
+      *,
+      dispatch_during_weight_sync: bool = False,
   ) -> None:
     async def _run():
       dispatched_batches = self._serve_dispatched_rollouts()
+      dispatched_versions: list[int] = []
+      serve_dispatch = self.mock_engine.dispatch_rollouts.side_effect
+
+      async def _dispatch(prompts, *, policy_version: int = 0, **kwargs):
+        dispatched_versions.extend([policy_version] * len(prompts))
+        await serve_dispatch(prompts, policy_version=policy_version, **kwargs)
+
+      self.mock_engine.dispatch_rollouts.side_effect = _dispatch
       sync_may_commit = asyncio.Event()
       events: list[str] = []
       seen_at_second_train: dict[str, Any] = {}
@@ -730,6 +741,9 @@ class RLProgramTest(absltest.TestCase):
         events.append("train")
         if events.count("train") == 2:
           seen_at_second_train["dispatched"] = list(dispatched_batches)
+          seen_at_second_train["dispatched_versions"] = list(
+              dispatched_versions
+          )
           seen_at_second_train["rollout_version"] = program.policy_version
           seen_at_second_train["trainer_version"] = (
               program.trainer_policy_version
@@ -760,6 +774,7 @@ class RLProgramTest(absltest.TestCase):
           sync_weights=True,
           max_staleness=1,
           group_order=group_order,
+          dispatch_during_weight_sync=dispatch_during_weight_sync,
           on_step_end=lambda step, result: step_result_versions.append(
               program.last_step_result.policy_version
           ),
@@ -787,12 +802,24 @@ class RLProgramTest(absltest.TestCase):
               "sync_committed",
           ],
       )
-      # While that round is open the rollouts still serve version 0, so the
-      # dispatcher must not admit batch 2: it would be sampled at version 0
-      # and consumed at version 2, past `max_staleness=1`.
+      if dispatch_during_weight_sync:
+        # The slot step 0 freed is refilled while its round is still open. The
+        # rollouts still serve version 0, which is what batch 2 is stamped
+        # with.
+        expected_dispatched = [0, 1, 2]
+      else:
+        # While that round is open the rollouts still serve version 0, so the
+        # dispatcher must not admit batch 2: it would be sampled at version 0
+        # and consumed at version 2, past `max_staleness=1`.
+        expected_dispatched = [0, 1]
       self.assertEqual(
           seen_at_second_train,
-          {"dispatched": [0, 1], "rollout_version": 0, "trainer_version": 1},
+          {
+              "dispatched": expected_dispatched,
+              "dispatched_versions": [0] * len(expected_dispatched),
+              "rollout_version": 0,
+              "trainer_version": 1,
+          },
       )
       self.assertEqual(program.policy_version, 2)
       self.assertEqual(program.trainer_policy_version, 2)
@@ -814,6 +841,71 @@ class RLProgramTest(absltest.TestCase):
     self._assert_trainer_overlaps_in_flight_weight_sync(
         rl_program.GroupOrder.PROMPT_ARRIVAL
     )
+
+  def test_dispatch_during_weight_sync_refills_freed_slots_before_commit(self):
+    self._assert_trainer_overlaps_in_flight_weight_sync(
+        rl_program.GroupOrder.TRAJECTORY_COMPLETION,
+        dispatch_during_weight_sync=True,
+    )
+
+  def test_dispatch_during_weight_sync_requirements(self):
+    for kwargs, message in (
+        (
+            {
+                "max_staleness": 1,
+                "group_order": rl_program.GroupOrder.PROMPT_ARRIVAL,
+            },
+            "requires GroupOrder.TRAJECTORY_COMPLETION",
+        ),
+        ({"max_staleness": 0}, "requires max_staleness > 0"),
+    ):
+      with self.subTest(kwargs=kwargs):
+        self.algo_config.temperature = None
+        with self.assertRaisesRegex(ValueError, message):
+          rl_program.StandardRLProgram(
+              algo_config=self.algo_config,
+              rollout_temperature=0.9,
+              rollout_returns_routed_experts=False,
+              batch_config=self.batch_config,
+              dataset=["p0"],
+              reward_fns=[
+                  lambda prompts, completions, **_: [1.0] * len(prompts)
+              ],
+              dispatch_during_weight_sync=True,
+              **kwargs,
+          )
+
+  def test_dispatch_during_weight_sync_retains_one_more_staged_version(self):
+    async def _run():
+      self.algo_config.routed_experts_encode_mode = "uint8"
+      program = self._create_program(
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              train_micro_batch_size=1,
+              max_seq_token_per_tpu=16,
+              max_prompt_length=8,
+              max_response_length=8,
+          ),
+          rollout_returns_routed_experts=True,
+          max_staleness=2,
+          max_version_span=1,
+          dispatch_during_weight_sync=True,
+      )
+      program.engine = self.mock_engine
+      try:
+        await program._start_weight_sync()
+        # A consumed group may trail the trainer by `max_staleness + 1`
+        # versions, so with V_new = 1: 1 - (2 * 3 + 1 + 2) = -8 (-6 without
+        # `dispatch_during_weight_sync`).
+        self.mock_engine.sync_weights.assert_awaited_once_with(
+            role=datatypes.Role.ACTOR,
+            min_retained_policy_version=-8,
+            source_prepared=mock.ANY,
+        )
+      finally:
+        program.close()
+
+    asyncio.run(_run())
 
   def test_on_policy_step_waits_for_weight_sync_to_commit(self):
     async def _run():
