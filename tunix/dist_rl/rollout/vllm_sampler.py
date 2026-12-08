@@ -258,8 +258,18 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     self._sync_lock = asyncio.Lock()
     self._policy_version: int = 0
     self._kv_cache_freed: bool = False
+    self._uncommitted_mutation: bool = False
+    self._serving_corrupted: bool = False
     self._log_stats_task: asyncio.Task[None] | None = None
     self._routed_experts_shape: tuple[int, int] | None = None
+
+  @property
+  def serving_corrupted(self) -> bool:
+    return self._serving_corrupted
+
+  @property
+  def has_uncommitted_mutation(self) -> bool:
+    return self._uncommitted_mutation
 
   def initialize(self) -> None:
     """Builds the vLLM `AsyncEngineArgs` from the rollout configuration."""
@@ -887,11 +897,20 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     serving stale KV activations computed under old weights while avoiding the
     per-step latency overhead of deallocating (`delete_kv_cache`) and
     reallocating (`reinitialize_kv_cache`) the HBM KV buffer pool.
+
+    Raises:
+      RuntimeError: If live serving weights were previously corrupted by a
+        failed or aborted in-place weight install.
     """
     del kwargs
     if not self.enable_raiden:
       return True
     async with self._sync_lock:
+      if self._serving_corrupted:
+        raise RuntimeError(
+            "Serving weights are corrupted from a previous failed or aborted"
+            " weight install; cannot admit pre_weight_sync."
+        )
       if not self._tracker.admit(sync_request, "prepared"):
         return True
 
@@ -940,21 +959,34 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
           f" (weight_sync_mode={self.config.weight_sync_mode})."
       )
     async with self._sync_lock:
+      if self._serving_corrupted:
+        raise RuntimeError(
+            "Serving weights are corrupted from a previous failed or aborted"
+            " weight install; cannot admit weight_sync."
+        )
       if not self._tracker.admit(sync_request, "h2d_done"):
         return None
 
-      logger.info("Executing weight_sync barrier on Raiden synchronizers...")
-      checksums = await self.raiden_h2d(
-          uuid=raiden_weight_sync_delegate.round_uuid(sync_request)
-      )
-      if checksums:
-        logger.info("Destination weights checksums: %s", checksums)
+      # Validate the round key before latching `_uncommitted_mutation` so a
+      # bad request never poisons healthy serving weights before H2D starts.
+      uuid = raiden_weight_sync_delegate.round_uuid(sync_request)
+      # Raiden H2D mutates live TPU weight buffers in place, so any failure or
+      # subsequent abort before commit leaves serving weights corrupted.
+      self._uncommitted_mutation = True
+      try:
+        logger.info("Executing weight_sync barrier on Raiden synchronizers...")
+        checksums = await self.raiden_h2d(uuid=uuid)
+        if checksums:
+          logger.info("Destination weights checksums: %s", checksums)
 
-      # Never silently skip this: the sampler's runner dispatches through a
-      # `state_leaves` view derived from `state` at load time, so without the
-      # refresh it keeps serving pre-sync weights and the only symptom is
-      # garbage completions.
-      await self.refresh_model_state_leaves()
+        # Never silently skip this: the sampler's runner dispatches through a
+        # `state_leaves` view derived from `state` at load time, so without the
+        # refresh it keeps serving pre-sync weights and the only symptom is
+        # garbage completions.
+        await self.refresh_model_state_leaves()
+      except BaseException:
+        self._serving_corrupted = True
+        raise
 
       self._tracker.complete(sync_request, "h2d_done")
       return None
@@ -969,6 +1001,11 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     if not self.enable_raiden:
       return True
     async with self._sync_lock:
+      if self._serving_corrupted:
+        raise RuntimeError(
+            "Serving weights are corrupted from a previous failed or aborted"
+            " weight install; cannot commit round."
+        )
       if not self._tracker.admit(sync_request, "committed"):
         return True
 
@@ -983,11 +1020,15 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       await self.resume()
 
       self._policy_version = sync_request.policy_version
+      self._uncommitted_mutation = False
+      # Mark committed before any optional post-commit RPC (`raiden_metrics`)
+      # so a failure there cannot leave the tracker in `h2d_done` and permit a
+      # false rollback after new weights are already being served.
+      self._tracker.complete(sync_request, "committed")
 
       if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
         logger.info("Raiden transfer metrics: %s", await self.raiden_metrics())
 
-      self._tracker.complete(sync_request, "committed")
       return self._policy_version
 
   async def abort_weight_sync(
@@ -1000,8 +1041,19 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     if not self.enable_raiden:
       return True
     async with self._sync_lock:
+      if self._serving_corrupted:
+        raise RuntimeError(
+            "Cannot abort weight sync after partial weight install failure;"
+            " serving weights are corrupted."
+        )
       if not self._tracker.admit(sync_request, "aborted"):
         return False
+      if self._uncommitted_mutation:
+        self._serving_corrupted = True
+        raise RuntimeError(
+            "Cannot roll back uncommitted in-place weight update when aborting"
+            " round; serving weights may be partially overwritten."
+        )
 
       logger.warning(
           "Aborting weight sync round: rolling back to policy_version=%d",

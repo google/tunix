@@ -370,6 +370,7 @@ class WireSerializationTest(absltest.TestCase):
     cfg = datatypes.FaultToleranceConfig()
     self.assertTrue(cfg.enabled)
     self.assertEqual(cfg.max_task_retries, 1)
+    self.assertEqual(cfg.max_weight_sync_retries, 1)
     self.assertIsNone(cfg.poll_retry_budget_s)
     self.assertEqual(cfg.min_active_rollout_ratio, 0.5)
     self.assertEqual(cfg.min_active_rollout_grace_s, 900.0)
@@ -405,17 +406,38 @@ class WireSerializationTest(absltest.TestCase):
     )
 
     disabled_cfg = datatypes.FaultToleranceConfig(
-        enabled=False, max_task_retries=5, poll_retry_budget_s=15.0
+        enabled=False,
+        max_task_retries=5,
+        max_weight_sync_retries=4,
+        poll_retry_budget_s=15.0,
     )
     self.assertFalse(disabled_cfg.enabled)
+    self.assertEqual(disabled_cfg.max_weight_sync_retries, 4)
     self.assertEqual(disabled_cfg.effective_max_task_retries, 0)
     self.assertEqual(disabled_cfg.effective_poll_retry_budget_s, 15.0)
+
+    zero_ws_cfg = datatypes.FaultToleranceConfig(max_weight_sync_retries=0)
+    self.assertEqual(zero_ws_cfg.max_weight_sync_retries, 0)
 
     zero_budget_cfg = datatypes.FaultToleranceConfig(poll_retry_budget_s=0.0)
     self.assertEqual(zero_budget_cfg.effective_poll_retry_budget_s, 0.0)
 
     with self.assertRaisesRegex(ValueError, "max_task_retries must be >= 0"):
       datatypes.FaultToleranceConfig(max_task_retries=-1)
+
+    with self.assertRaisesRegex(
+        ValueError, "max_weight_sync_retries must be >= 0"
+    ):
+      datatypes.FaultToleranceConfig(max_weight_sync_retries=-1)
+
+    for bad_ws_retries in (True, False, 1.5, "1"):
+      with self.subTest(bad_ws_retries=bad_ws_retries):
+        with self.assertRaisesRegex(
+            TypeError, "max_weight_sync_retries must be an int"
+        ):
+          datatypes.FaultToleranceConfig(
+              max_weight_sync_retries=bad_ws_retries  # pyrefly: ignore[bad-argument-type]
+          )
 
     with self.assertRaisesRegex(ValueError, "poll_retry_budget_s must be >= 0"):
       datatypes.FaultToleranceConfig(poll_retry_budget_s=-5.0)
