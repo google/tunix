@@ -985,6 +985,43 @@ class VllmSamplerConfigTest(absltest.TestCase):
     self.assertEqual(sampler.args["tensor_parallel_size"], 4)
     self.assertEqual(sampler.args["data_parallel_size"], 2)
 
+  def test_host_local_expert_parallelism_keeps_new_model_design(self):
+    # A host-local MoE engine with dp == 1 but ep > 1: tpu-inference's 2D mesh
+    # has no expert axis, so NEW_MODEL_DESIGN=1 wins over a stale value.
+    os.environ["NEW_MODEL_DESIGN"] = "0"
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 8),
+        tensor_parallel_size=4,
+        data_parallel_size=1,
+        expert_parallel_size=2,
+        init_with_random_weights=False,
+    )
+    self._make_sampler_in_job(config, process_count=2)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "1", "TPU_MULTIPROCESS_DP": "0"},
+    )
+
+  def test_host_local_attention_dp_keeps_new_model_design(self):
+    # tpu-inference rejects attention DP without NEW_MODEL_DESIGN.
+    os.environ["NEW_MODEL_DESIGN"] = "0"
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 8),
+        tensor_parallel_size=8,
+        data_parallel_size=1,
+        enable_dp_attention=True,
+        init_with_random_weights=False,
+    )
+    self._make_sampler_in_job(config, process_count=2)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "1", "TPU_MULTIPROCESS_DP": "0"},
+    )
+
   def test_single_controller_dp2_sets_only_new_model_design(self):
     os.environ.pop("NEW_MODEL_DESIGN", None)
     os.environ.pop("TPU_MULTIPROCESS_DP", None)

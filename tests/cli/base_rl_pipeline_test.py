@@ -26,6 +26,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import numpy as np
 import omegaconf
 from tunix.cli import base_rl_pipeline
 from tunix.rl import algorithm_config as algo_config_lib
@@ -1044,6 +1045,42 @@ class Qwen3p5VllmRolloutConfigTest(parameterized.TestCase):
     }
     with self.assertRaisesRegex(exc_type, expected_regex):
       pipeline.create_rollout_config(role_to_mesh=role_to_mesh)
+
+  @parameterized.named_parameters(
+      # 2 processes, 1 rollout device each: the global inference (tp=2)
+      # would fail, but every engine runs with tp=1.
+      ("local_tp_1", (1, 2), [0, 1], "host_local_rollout: {}\n", None),
+      # A host-local tp of 2 is rejected, as on a single controller.
+      (
+          "local_tp_2",
+          (1, 4),
+          [0, 0, 1, 1],
+          "host_local_rollout:\n  tensor_parallel_size: 2\n",
+          "got tensor_parallel_size=2",
+      ),
+  )
+  def test_qwen3p5_vllm_rollout_checks_the_host_local_tp(
+      self, mesh_shape, process_indices, host_local_yaml, expected_regex
+  ):
+    pipeline = _make_pipeline_with_cli_args(
+        "vllm_config:\n  hbm_utilization: 0.4\n  tensor_parallel_size: -1\n"
+        "  data_parallel_size: -1\n"
+        + host_local_yaml,
+        [
+            "rollout_engine=vllm",
+            "actor_model_config.model_id=Qwen/Qwen3.5-0.8B",
+        ],
+    )
+    devices = np.array(
+        [types.SimpleNamespace(process_index=p) for p in process_indices],
+        dtype=object,
+    ).reshape(mesh_shape)
+    role_to_mesh = {rl_engine_lib.Role.ROLLOUT: mock.Mock(devices=devices)}
+    if expected_regex is None:
+      pipeline.create_rollout_config(role_to_mesh=role_to_mesh)
+    else:
+      with self.assertRaisesRegex(NotImplementedError, expected_regex):
+        pipeline.create_rollout_config(role_to_mesh=role_to_mesh)
 
   @parameterized.named_parameters(
       (

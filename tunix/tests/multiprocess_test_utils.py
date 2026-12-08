@@ -45,6 +45,8 @@ import io
 import json
 import multiprocessing
 from multiprocessing import connection
+from multiprocessing import process as mp_process
+from multiprocessing import set_start_method
 import os
 import pickle
 import socket
@@ -59,11 +61,23 @@ from typing import Any
 _PROXY_ENV_VARS = ("grpc_proxy", "http_proxy", "https_proxy", "no_proxy")
 # How much of the end of every process's output a failure shows.
 _LOG_TAIL_CHARS = 5000
+# Attempts of a job whose coordinator port was taken between `_free_port` and
+# the coordinator's bind, e.g. by another test under pytest-xdist.
+_PORT_ATTEMPTS = 3
+_PORT_IN_USE_ERRORS = ("Address already in use", "Failed to bind")
+
+
+class _CoordinatorPortInUse(AssertionError):
+  """The coordinator of a job could not bind its port."""
 
 
 def forkserver_available() -> bool:
   """Whether `run_jax_processes` can start processes on this platform."""
-  return "forkserver" in multiprocessing.get_all_start_methods()
+  try:
+    multiprocessing.get_context("forkserver")
+  except ValueError:
+    return False
+  return True
 
 
 def run_jax_processes(
@@ -106,6 +120,18 @@ def run_jax_processes(
   # Pickled here, so that a target that cannot be pickled fails in the test
   # rather than in every process.
   payload = pickle.dumps((target, dict(kwargs or {})))
+  for _ in range(_PORT_ATTEMPTS - 1):
+    try:
+      return _run_job(payload, num_processes, num_cpu_devices, timeout_s)
+    except _CoordinatorPortInUse:
+      pass  # Another process took the port: retry on a new one.
+  return _run_job(payload, num_processes, num_cpu_devices, timeout_s)
+
+
+def _run_job(
+    payload: bytes, num_processes: int, num_cpu_devices: int, timeout_s: float
+) -> list[Any]:
+  """One attempt of `run_jax_processes`, on a new coordinator port."""
   ctx = multiprocessing.get_context("forkserver")
   port = _free_port()
   with tempfile.TemporaryDirectory() as work_dir:
@@ -136,12 +162,18 @@ def run_jax_processes(
         process.join()
     if timed_out or any(process.exitcode for process in processes):
       reason = f"timed out after {timeout_s:g}s" if timed_out else "failed"
+      tails = [_log_tail(work_dir, i) for i in range(len(processes))]
       logs = [
           f"--- process {process_id} (exit code {process.exitcode}) ---\n"
-          + _log_tail(work_dir, process_id)
-          for process_id, process in enumerate(processes)
+          + tail
+          for process_id, (process, tail) in enumerate(zip(processes, tails))
       ]
-      raise AssertionError(
+      error = (
+          _CoordinatorPortInUse
+          if not timed_out and any(e in tails[0] for e in _PORT_IN_USE_ERRORS)
+          else AssertionError
+      )
+      raise error(
           f"{num_processes}-process JAX job {reason}:\n" + "\n".join(logs)
       )
     results = []
@@ -152,7 +184,7 @@ def run_jax_processes(
 
 
 def _wait(
-    processes: Sequence[multiprocessing.process.BaseProcess], timeout_s: float
+    processes: Sequence[mp_process.BaseProcess], timeout_s: float
 ) -> bool:
   """Waits until every process exited or one failed; False on a timeout."""
   deadline = time.monotonic() + timeout_s
@@ -183,7 +215,7 @@ def _process_main(
     _redirect_output(_log_path(work_dir, process_id))
     # As in a fresh interpreter, code that uses the default start method gets
     # the platform default rather than "forkserver".
-    multiprocessing.set_start_method(None, force=True)
+    set_start_method(None, force=True)
     for name in list(os.environ):
       if name.lower() in _PROXY_ENV_VARS:
         del os.environ[name]
