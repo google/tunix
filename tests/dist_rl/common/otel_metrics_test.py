@@ -246,6 +246,9 @@ class FaultToleranceOtelMetricsTest(absltest.TestCase):
         "ft/fleet/degraded_sec/staging_slots": 4.0,
         "ft/rollout/task_retries_total": 5.0,
         "ft/rollout/stale_responses_total": 6.0,
+        "ft/evictions_total/weight_sync": 7.0,
+        "ft/weight_sync/retries_total": 8.0,
+        "ft/weight_sync/pending_excluded_total": 9.0,
     })
     emitter = otel_metrics.FaultToleranceOtelMetrics(
         lambda: snapshot, meter_provider=self.provider
@@ -273,6 +276,9 @@ class FaultToleranceOtelMetricsTest(absltest.TestCase):
     )
     self.assertEqual(events["task_retry"], 5.0)
     self.assertEqual(events["stale_response"], 6.0)
+    self.assertEqual(events["weight_sync_eviction"], 7.0)
+    self.assertEqual(events["weight_sync_retry"], 8.0)
+    self.assertEqual(events["weight_sync_pending_excluded"], 9.0)
 
     emitter.close()
     emitter.close()  # Idempotent.

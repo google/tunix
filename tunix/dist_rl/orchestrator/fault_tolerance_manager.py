@@ -24,6 +24,7 @@ from absl import logging
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import lifecycle
 from tunix.dist_rl.orchestrator import worker_registry
+from tunix.dist_rl.weight_sync import weight_sync_coordinator as weight_sync_coordinator_lib
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
 
@@ -56,13 +57,13 @@ class RolloutCapacityError(RuntimeError):
 
 
 class FaultToleranceManager:
-  """Applies `FaultToleranceConfig` to worker eviction and task retries.
+  """Applies `FaultToleranceConfig` to worker eviction and retries.
 
-  Derives the `TaskSession` fault-tolerance config, evicts unreachable worker
-  handles from `WorkerRegistry`, enforces the rollout capacity floor, and
-  aggregates `ft/*` fleet gauges and cumulative fault-tolerance counters. Holds
-  no task ledger; worker bring-up, admission, and shutdown belong to
-  `LifecycleDriver`.
+  Derives the `TaskSession` and `WeightSyncCoordinator` fault-tolerance
+  configs, evicts unreachable worker handles from `WorkerRegistry`, enforces
+  the rollout capacity floor, and aggregates `ft/*` fleet gauges and cumulative
+  fault-tolerance counters. Holds no task ledger; worker bring-up, admission,
+  and shutdown belong to `LifecycleDriver`.
   """
 
   def __init__(
@@ -87,6 +88,7 @@ class FaultToleranceManager:
     self._lifecycle_driver = lifecycle_driver
     self._lock = threading.Lock()
     self._task_session_evictions_total = 0
+    self._weight_sync_evictions_total = 0
     self._promoted_total = 0
     self._peak_active_rollout_workers = 0
     self._below_min_active_since: float | None = None
@@ -140,6 +142,9 @@ class FaultToleranceManager:
       self,
       *,
       rollout_session: task_session.TaskSession | None = None,
+      weight_sync_coordinator: (
+          weight_sync_coordinator_lib.WeightSyncCoordinator | None
+      ) = None,
   ) -> dict[str, float]:
     """Returns rollout fleet gauges and cumulative fault-tolerance counters.
 
@@ -159,9 +164,19 @@ class FaultToleranceManager:
     so live export of the terminal increment is best-effort and it remains
     primarily a log/post-mortem signal.
 
+    `ft/weight_sync/pending_excluded_total` counts weight-sync retries that
+    excluded `PENDING_WEIGHT_SYNC` workers after an unattributed `ABORTED`
+    round. The failure names no culprit, so excluded workers are not evicted
+    (that would also drop healthy newcomers in the same round); they stay
+    pending and rejoin the next sync. Sustained per-step growth therefore
+    indicates a newcomer whose data-plane transfer keeps failing while its
+    control-plane RPCs succeed.
+
     Args:
       rollout_session: Optional rollout `TaskSession` supplying cumulative task
         retry, unrecovered task, and stale response counters.
+      weight_sync_coordinator: Optional `WeightSyncCoordinator` supplying
+        cumulative weight-sync retry and pending-excluded counters.
     """
     statuses = collections.Counter(
         status
@@ -172,6 +187,7 @@ class FaultToleranceManager:
     active = statuses[worker_registry.AdmissionStatus.ACTIVE]
     with self._lock:
       task_session_evictions = self._task_session_evictions_total
+      weight_sync_evictions = self._weight_sync_evictions_total
       promoted = self._promoted_total
       peak_active = max(self._peak_active_rollout_workers, active)
       below_min_active_since = self._below_min_active_since
@@ -202,6 +218,7 @@ class FaultToleranceManager:
             else now - below_staging_slots_since
         ),
         "ft/evictions_total/task_session": float(task_session_evictions),
+        "ft/evictions_total/weight_sync": float(weight_sync_evictions),
         "ft/rollout/task_retries_total": (
             float(rollout_session.task_retries_total)
             if rollout_session is not None
@@ -215,6 +232,16 @@ class FaultToleranceManager:
         "ft/rollout/stale_responses_total": (
             float(rollout_session.stale_responses_total)
             if rollout_session is not None
+            else 0.0
+        ),
+        "ft/weight_sync/retries_total": (
+            float(weight_sync_coordinator.retries_total)
+            if weight_sync_coordinator is not None
+            else 0.0
+        ),
+        "ft/weight_sync/pending_excluded_total": (
+            float(weight_sync_coordinator.pending_excluded_total)
+            if weight_sync_coordinator is not None
             else 0.0
         ),
         "ft/rejoin/promoted_total": float(promoted),
@@ -415,23 +442,64 @@ class FaultToleranceManager:
         ),
     )
 
+  def weight_sync_fault_tolerance_config(
+      self,
+  ) -> weight_sync_coordinator_lib.WeightSyncFaultToleranceConfig:
+    """Derives the `WeightSyncFaultToleranceConfig` for `WeightSyncCoordinator`."""
+    # Unpromoted PENDING_WEIGHT_SYNC destinations serve no traffic, so they are
+    # always evictable. ACTIVE destinations are evictable only when
+    # FaultToleranceConfig.enabled=True; otherwise an ACTIVE failure fails the
+    # round as before.
+    evictable_statuses = (
+        None
+        if self._config.enabled
+        else frozenset({worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC})
+    )
+    return weight_sync_coordinator_lib.WeightSyncFaultToleranceConfig(
+        on_destination_failed=self.on_weight_sync_destination_failed,
+        max_retries=self._config.max_weight_sync_retries,
+        evictable_statuses=evictable_statuses,
+    )
+
+  def _unregister_failed_handle(
+      self,
+      handle: remote_execution.ActorHandle,
+      exc: Exception,
+      *,
+      source: str,
+  ) -> bool:
+    """Unregisters `handle`, arms capacity grace timers, and returns True if evicted."""
+    worker_id = self._registry.unregister_handle(handle)
+    if worker_id is None:
+      return False
+    logging.warning(
+        "Evicted failed worker %r from WorkerRegistry (%s): %s",
+        worker_id,
+        source,
+        exc,
+    )
+    # Arm capacity grace timers at eviction time without raising inside the
+    # eviction callback; check_rollout_capacity() raises on the next poll or
+    # weight-sync boundary once the grace window elapses.
+    self._update_rollout_capacity_state()
+    return True
+
   def on_worker_unreachable(
       self,
       handle: remote_execution.ActorHandle,
       exc: Exception,
   ) -> None:
     """Evicts a worker handle that `TaskSession` found unreachable."""
-    worker_id = self._registry.unregister_handle(handle)
-    if worker_id is None:
-      return
-    logging.warning(
-        "Evicted failed worker %r from WorkerRegistry (task_session): %s",
-        worker_id,
-        exc,
-    )
-    # Arm the capacity grace timer at eviction time without raising inside
-    # TaskSession's callback; check_rollout_capacity() raises on the next poll
-    # or weight-sync boundary once the grace window elapses.
-    self._update_rollout_capacity_state()
-    with self._lock:
-      self._task_session_evictions_total += 1
+    if self._unregister_failed_handle(handle, exc, source="task_session"):
+      with self._lock:
+        self._task_session_evictions_total += 1
+
+  def on_weight_sync_destination_failed(
+      self,
+      handle: remote_execution.ActorHandle,
+      exc: Exception,
+  ) -> None:
+    """Evicts a destination handle that failed a weight sync round."""
+    if self._unregister_failed_handle(handle, exc, source="weight_sync"):
+      with self._lock:
+        self._weight_sync_evictions_total += 1

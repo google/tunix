@@ -352,11 +352,13 @@ class TransferResult:
 class TransferOutcomeUnknownError(RuntimeError):
   """The transfer RPC's outcome is unknown, NOT known-failed.
 
-  Raised after a controller future has been created when driving that future,
-  waiting for another driver, or reading its final status fails. At that point
-  the controller may still be executing the transfer, with workers still
-  writing into destination staging. Callers must treat this like a transfer
-  deadline -- no rollback, no source release -- never like a failed transfer.
+  Raised after a controller future has been created when driving or waiting on
+  that future fails without a controller-confirmed safe failure, when reading
+  its final status fails, or when a failed transfer may have partially mutated
+  live destination weights in place. At that point the controller may still be
+  executing the transfer or destinations may hold partially overwritten live
+  weights. Callers must treat this like a transfer deadline -- no rollback, no
+  source release -- never like a safely failed transfer.
   """
 
 

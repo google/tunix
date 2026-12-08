@@ -20,6 +20,7 @@ from tunix.dist_rl.orchestrator import fault_tolerance_manager
 from tunix.dist_rl.orchestrator import lifecycle
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.testing import worker_registry_testing
+from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
 
@@ -70,12 +71,51 @@ class FaultToleranceManagerTest(absltest.TestCase):
         ),
     )
 
+  def test_weight_sync_fault_tolerance_config_derivation(self):
+    registry = worker_registry.WorkerRegistry()
+    disabled_ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=False, max_weight_sync_retries=3
+        ),
+    )
+    self.assertEqual(
+        disabled_ftm.weight_sync_fault_tolerance_config(),
+        weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            on_destination_failed=(
+                disabled_ftm.on_weight_sync_destination_failed
+            ),
+            max_retries=3,
+            evictable_statuses=frozenset(
+                {worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC}
+            ),
+        ),
+    )
+
+    enabled_ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True, max_weight_sync_retries=3
+        ),
+    )
+    self.assertEqual(
+        enabled_ftm.weight_sync_fault_tolerance_config(),
+        weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            on_destination_failed=enabled_ftm.on_weight_sync_destination_failed,
+            max_retries=3,
+            evictable_statuses=None,
+        ),
+    )
+
   def test_on_worker_unreachable_evicts_registered_handle(self):
     registry = worker_registry.WorkerRegistry()
     h0 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h1 = mock.MagicMock(spec=remote_execution.ActorHandle)
     registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], h0)
+    registry.register_handle("rollout-1", [datatypes.Role.ROLLOUT], h1)
     ftm = fault_tolerance_manager.FaultToleranceManager(registry)
     self.assertEqual(ftm.metrics()["ft/evictions_total/task_session"], 0.0)
+    self.assertEqual(ftm.metrics()["ft/evictions_total/weight_sync"], 0.0)
 
     ftm.on_worker_unreachable(h0, ConnectionError("peer reset connection"))
 
@@ -85,6 +125,49 @@ class FaultToleranceManagerTest(absltest.TestCase):
     ftm.on_worker_unreachable(h0, ConnectionError("duplicate"))
     h0.sync_close.assert_called_once()
     self.assertEqual(ftm.metrics()["ft/evictions_total/task_session"], 1.0)
+    self.assertEqual(ftm.metrics()["ft/evictions_total/weight_sync"], 0.0)
+
+    # Cross-source eviction of an already-evicted handle does not double-count.
+    ftm.on_weight_sync_destination_failed(h0, RuntimeError("already gone"))
+    self.assertEqual(ftm.metrics()["ft/evictions_total/weight_sync"], 0.0)
+
+    ftm.on_weight_sync_destination_failed(h1, RuntimeError("bind failed"))
+    self.assertNotIn("rollout-1", registry)
+    h1.sync_close.assert_called_once()
+    ftm.on_weight_sync_destination_failed(h1, RuntimeError("duplicate"))
+    h1.sync_close.assert_called_once()
+    self.assertEqual(ftm.metrics()["ft/evictions_total/task_session"], 1.0)
+    self.assertEqual(ftm.metrics()["ft/evictions_total/weight_sync"], 1.0)
+
+  def test_weight_sync_eviction_arms_capacity_grace_timer(self):
+    registry = worker_registry.WorkerRegistry()
+    h0 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h1 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], h0)
+    registry.register_handle("rollout-1", [datatypes.Role.ROLLOUT], h1)
+    worker_registry_testing.set_status(
+        registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry, "rollout-1", worker_registry.AdmissionStatus.ACTIVE
+    )
+    now = [100.0]
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      ftm = fault_tolerance_manager.FaultToleranceManager(
+          registry,
+          config=datatypes.FaultToleranceConfig(
+              enabled=True,
+              min_active_rollout_ratio=0.75,
+              min_active_rollout_grace_s=10.0,
+          ),
+      )
+      ftm.check_rollout_capacity()
+      ftm.on_weight_sync_destination_failed(h1, ConnectionError("gone"))
+      now[0] = 110.0
+      with self.assertRaises(fault_tolerance_manager.RolloutCapacityError):
+        ftm.check_rollout_capacity()
 
   def test_metrics_aggregates_fleet_gauges_and_counters(self):
     registry = worker_registry.WorkerRegistry()
@@ -113,6 +196,8 @@ class FaultToleranceManagerTest(absltest.TestCase):
     )
     h_evict = mock.MagicMock(spec=remote_execution.ActorHandle)
     registry.register_handle("evict-0", [datatypes.Role.ROLLOUT], h_evict)
+    h_ws_evict = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("ws-evict-0", [datatypes.Role.ROLLOUT], h_ws_evict)
 
     mock_lifecycle = mock.MagicMock(
         spec=lifecycle.LifecycleDriver,
@@ -124,16 +209,27 @@ class FaultToleranceManagerTest(absltest.TestCase):
         task_unrecovered_total=6,
         stale_responses_total=7,
     )
+    mock_coordinator = mock.MagicMock(
+        spec=weight_sync_coordinator.WeightSyncCoordinator,
+        retries_total=8,
+        pending_excluded_total=3,
+    )
     ftm = fault_tolerance_manager.FaultToleranceManager(
         registry,
         lifecycle_driver=mock_lifecycle,
     )
     ftm.on_worker_unreachable(h_evict, ConnectionError("evicted"))
+    ftm.on_weight_sync_destination_failed(
+        h_ws_evict, RuntimeError("pre failed")
+    )
     ftm.record_rejoin_promoted()
     ftm.record_rejoin_promoted()
 
     self.assertEqual(
-        ftm.metrics(rollout_session=mock_session),
+        ftm.metrics(
+            rollout_session=mock_session,
+            weight_sync_coordinator=mock_coordinator,
+        ),
         {
             "ft/fleet/rollout_registered": 1.0,
             "ft/fleet/rollout_pending_weight_sync": 2.0,
@@ -142,9 +238,12 @@ class FaultToleranceManagerTest(absltest.TestCase):
             "ft/fleet/degraded_sec/active_ratio": 0.0,
             "ft/fleet/degraded_sec/staging_slots": 0.0,
             "ft/evictions_total/task_session": 1.0,
+            "ft/evictions_total/weight_sync": 1.0,
             "ft/rollout/task_retries_total": 5.0,
             "ft/rollout/task_unrecovered_total": 6.0,
             "ft/rollout/stale_responses_total": 7.0,
+            "ft/weight_sync/retries_total": 8.0,
+            "ft/weight_sync/pending_excluded_total": 3.0,
             "ft/rejoin/promoted_total": 2.0,
             "ft/rejoin/bring_up_failures_total": 4.0,
         },
@@ -163,9 +262,12 @@ class FaultToleranceManagerTest(absltest.TestCase):
             "ft/fleet/degraded_sec/active_ratio": 0.0,
             "ft/fleet/degraded_sec/staging_slots": 0.0,
             "ft/evictions_total/task_session": 0.0,
+            "ft/evictions_total/weight_sync": 0.0,
             "ft/rollout/task_retries_total": 0.0,
             "ft/rollout/task_unrecovered_total": 0.0,
             "ft/rollout/stale_responses_total": 0.0,
+            "ft/weight_sync/retries_total": 0.0,
+            "ft/weight_sync/pending_excluded_total": 0.0,
             "ft/rejoin/promoted_total": 0.0,
             "ft/rejoin/bring_up_failures_total": 0.0,
         },

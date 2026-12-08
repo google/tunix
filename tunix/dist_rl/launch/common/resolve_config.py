@@ -1177,9 +1177,10 @@ def _validate_fault_tolerance(hp: cli_config.HyperParameters) -> None:
     hp: Loaded configuration.
 
   Raises:
-    TypeError: If `enabled` is not a bool, `max_task_retries` is not an int, or
-      `poll_retry_budget_s`, `min_active_rollout_ratio`, or
-      `min_active_rollout_grace_s` is not a number (the first two may be null).
+    TypeError: If `enabled` is not a bool, `max_task_retries` or
+      `max_weight_sync_retries` is not an int, or `poll_retry_budget_s`,
+      `min_active_rollout_ratio`, or `min_active_rollout_grace_s` is not a
+      number (the first two may be null).
     ValueError: If a setting is non-finite or out of range.
   """
   ft = hp.config_mapping("cluster_config")["fault_tolerance"]
@@ -1192,6 +1193,7 @@ def _validate_fault_tolerance(hp: cli_config.HyperParameters) -> None:
   nullable_number = (int, float, type(None))
   for key, allowed, type_desc in (
       ("max_task_retries", int, "an int"),
+      ("max_weight_sync_retries", int, "an int"),
       ("poll_retry_budget_s", nullable_number, "a number or null"),
       ("min_active_rollout_ratio", nullable_number, "a number or null"),
       ("min_active_rollout_grace_s", (int, float), "a number"),
@@ -1202,12 +1204,13 @@ def _validate_fault_tolerance(hp: cli_config.HyperParameters) -> None:
           f"cluster_config.fault_tolerance.{key} must be {type_desc}, got"
           f" {value!r}."
       )
-  retries = ft["max_task_retries"]
-  if retries < 0:
-    raise ValueError(
-        "cluster_config.fault_tolerance.max_task_retries must be >= 0, got"
-        f" {retries}."
-    )
+  for retry_key in ("max_task_retries", "max_weight_sync_retries"):
+    retries = ft[retry_key]
+    if retries < 0:
+      raise ValueError(
+          f"cluster_config.fault_tolerance.{retry_key} must be >= 0, got"
+          f" {retries}."
+      )
   budget = ft["poll_retry_budget_s"]
   if budget is not None and not (0.0 <= budget < math.inf):
     raise ValueError(

@@ -569,8 +569,10 @@ FT_EVENTS_SPEC = register(
         unit="1",
         description=(
             "Cumulative fault-tolerance events across task retries, session"
-            " evictions, rejoin promotions, bring-up failures, unrecovered"
-            " tasks, evicted release skips, and stale responses."
+            " evictions, weight-sync evictions, weight-sync retries,"
+            " weight-sync pending exclusions, rejoin promotions, bring-up"
+            " failures, unrecovered tasks, evicted release skips, and stale"
+            " responses."
         ),
         y_label="events/s",
         group_by=("event",),

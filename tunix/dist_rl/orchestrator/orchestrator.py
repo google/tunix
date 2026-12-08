@@ -140,7 +140,7 @@ class ClusterOrchestrator:
       # Invoked from OTel's `PeriodicExportingMetricReader` daemon thread
       # concurrently with the orchestrator asyncio event loop.
       # `FaultToleranceManager` and `LifecycleDriver` guard multi-writer
-      # counters with locks; `TaskSession` counters and
+      # counters with locks; `TaskSession`, `WeightSyncCoordinator`, and
       # `DistributedRLEngine._evicted_release_skips_total` have a single
       # asyncio-thread writer and rely on atomic `int` attribute reads under
       # CPython's GIL.
@@ -355,6 +355,9 @@ class ClusterOrchestrator:
           controller_id="auto-coordinator",
           timeouts=self._weight_sync_timeouts,
           auto_h2d=self._weight_sync_auto_h2d,
+          fault_tolerance_config=(
+              self.fault_tolerance_manager.weight_sync_fault_tolerance_config()
+          ),
       )
 
     return distributed_rl_engine.DistributedRLEngine(
