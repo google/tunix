@@ -834,6 +834,29 @@ class VanillaSampler(
       )
     return updated_sampler_state
 
+  def _validate_request_capabilities(
+      self, requests: Sequence[base_sampler_lib.SamplingRequest]
+  ) -> None:
+    """Fails fast on per-request overrides not supported by VanillaSampler."""
+    for req in requests:
+      if req.stop:
+        raise NotImplementedError(
+            f'VanillaSampler [{self.server_id}] does not support per-request'
+            f' stop strings (got stop={req.stop!r}).'
+        )
+      if req.temperature is not None:
+        raise NotImplementedError(
+            f'VanillaSampler [{self.server_id}] does not support per-request'
+            f' temperature overrides (got temperature={req.temperature!r});'
+            ' configure RolloutConfig.temperature instead.'
+        )
+      if req.top_p is not None:
+        raise NotImplementedError(
+            f'VanillaSampler [{self.server_id}] does not support per-request'
+            f' top_p overrides (got top_p={req.top_p!r}); configure'
+            ' RolloutConfig.top_p instead.'
+        )
+
   # --- Inference ---
   async def sample(
       self,
@@ -900,6 +923,7 @@ class VanillaSampler(
     requests: Sequence[base_sampler_lib.SamplingRequest] = (
         sampling_requests if is_sequence else [sampling_requests]
     )
+    self._validate_request_capabilities(requests)
 
     prompts: list[str] = []
     prompt_token_ids_batch: list[Sequence[int] | np.ndarray] = []
@@ -1163,7 +1187,22 @@ class VanillaSampler(
       return responses
     return responses[0]
 
-  # --- Weight Synchronization & Load Info ---
+  # --- Declared Capabilities & Weight Synchronization ---
+  @property
+  def supports_stop_strings(self) -> bool:
+    """Returns False; VanillaSampler does not support string stop criteria."""
+    return False
+
+  @property
+  def supports_sampling_overrides(self) -> bool:
+    """Returns False; VanillaSampler rejects `temperature`/`top_p` overrides."""
+    return False
+
+  @property
+  def routed_experts_excludes_last_token(self) -> bool:
+    """Returns False; VanillaSampler does not capture MoE routed experts."""
+    return False
+
   def routed_experts_shape(self) -> tuple[int, int] | None:
     """Returns None; VanillaSampler does not capture MoE routed experts."""
     return None
