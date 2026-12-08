@@ -93,7 +93,7 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 | **Layer** | **Op 8** | Pre-MLP Residual Add (`x + attn_out`) | Upstream `f32` accumulator fused into residual add in `Fwd` vs `Fwd+Bwd` (`R3`) | `fixed_order_reduce.py` (`hard_upcast`, `hard_round`), `_residual_add` | `fixed_order_reduce_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Layer** | **Op 9** | `post_attention_layernorm` (Post-Attention RMSNorm) | Same as **Op 1** (feature-axis reduction & fusion drift) | `pallas_rmsnorm.py`, `pallas_norm_matmul.py`, `pallas_gate_up_swiglu.py`, `canonical_vjp.py` | `pallas_rmsnorm_test.py`, `pallas_norm_matmul_test.py`, `pallas_gate_up_swiglu_test.py` | Complete |
 | **Layer** | **Op 10A** | Dense `MLP`: `gate_proj`/`up_proj` $\to$ `SwiGLU` $\to$ `down_proj` | Matmul `M`-dependent tiling, `silu(gate) * up` epilogue/prologue fusion, TP sum (`R1`) | `pallas_gate_up_swiglu.py`, `padded_matmul.py`, `pallas_swiglu.py`, `fixed_order_reduce.py` | `pallas_gate_up_swiglu_test.py`, `pallas_swiglu_test.py`, `padded_matmul_test.py` | Complete (TP) |
-| **Layer** | **Op 10B** | `MoELayer` (Router `top_k` + `megablox.gmm`) | Discrete router `top_k` flips & batch-dependent `gmm` group tiling | Falls back to stock `MoELayer` (dense layers only) | N/A | Follow-up |
+| **Layer** | **Op 10B** | `MoELayer` (Router `top_k` + `megablox.gmm`) | Discrete router `top_k` flips & batch-dependent `gmm` group tiling | `moe/` (`moe_block`: router, dispatch, expert FFN, combine, backward; full-K dots via `full_k_dot.py`) | `moe/moe_block_test.py` | Complete (EP) |
 | **Layer** | **Op 11** | Post-MLP Residual Add (`residual + mlp_out`) | Same as **Op 8** (`f32` fusion across layer boundary, `R3`) | `fixed_order_reduce.py` (`hard_upcast`, `hard_round`), `_residual_add` | `fixed_order_reduce_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Tail** | **Op T1** | `final_norm` (Final Layer RMSNorm) | Fusion drift between final residual add (**Op 11**) and LM head (**Op T2**) | `pallas_rmsnorm.py`, `CanonRMSNorm` | `pallas_rmsnorm_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Tail** | **Op T2** | `compute_final_logits` (Tied `embedder.decode` / Untied `lm_head`) | `M` spans `1..256` (decode) vs `1024..4096` (trainer); non-256 `V/TP` tail | `fixed_lm_head.py` (single-launch adaptive `BM` + wide `N`/`K` tiles, `bf16` output) | `fixed_lm_head_test.py`, `qwen3_model_canon_test.py` | Complete (TP) |
@@ -315,11 +315,19 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     `fixed_order_reduce_test.py`.
 
 #### Op 10B — Mixture-of-Experts (`MoELayer`)
-*   **Scope**: This package targets dense Transformer layers; when
-    `config.num_experts is not None`, `CanonDecoderLayer` currently falls back to
-    stock `qwen3_stock.MoELayer`. Canonical MoE support (router `padded_matmul` +
-    routed-expert ID replay + fixed-tile grouped matmul + `fixed_order_reduce`
-    expert combine) is tracked for `v2`.
+
+*   **MoE block (`moe/`)**: `moe_block(x_mid, h2, params, top_k=...)` takes the
+    `f32` post-attention residual and the `bf16` post-norm rows and runs a
+    Pallas router (full-K `f32` logits, top-k with the lowest index on ties,
+    renormalised weights), a dropless per-expert SwiGLU FFN, and a combine in
+    top-k rank order with one `bf16` rounding at the residual add. Every row's
+    arithmetic is independent of the other rows, of the row tiles, and of the
+    device that owns the expert, so decode, prefill, training forward and
+    expert parallelism agree bit for bit (`moe/moe_block_test.py`).
+*   **Different dot contract**: unlike the `block_k`-tiled `pallas_matmul` /
+    `padded_matmul` used by the other ops, the MoE kernels use one full-K
+    `f32`-accumulated dot per row (`full_k_dot.wdot`). The two contracts give
+    different bits; a model must use the same one on its sampler and trainer.
 
 ---
 
@@ -486,6 +494,12 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     multi-sequence ragged adapter (`make_diff_rpa_chunked_ragged`).
 *   `rpa_diff.py`: Prefill-only differentiable RPA v3 wrapper with zero KV-cache
     cotangent.
+*   `full_k_dot.py`: Full-K `f32`-accumulated dot (`wdot`) shared by the MoE
+    kernels.
+*   `mesh.py`: `active_mesh`, the device mesh a kernel call runs under.
+*   `moe/`: Mixture-of-experts block (`moe_block`, `MoeParams`): `router.py`,
+    `dispatch.py` (expert-parallel row exchange), `expert_ffn.py`,
+    `moe_decode.py` (decode-sized steps), `combine.py`, `moe_bwd.py`.
 *   `test_utils.py`: Shared CPU test helpers (`exact_bf16`, `cosine_similarity`).
 *   `bench/qwen3/`:
     *   `qwen3_model_canon.py`: `Qwen3Canon`, a drop-in counterpart of
