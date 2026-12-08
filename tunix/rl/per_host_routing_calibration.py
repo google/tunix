@@ -90,6 +90,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from collections.abc import Sized
 import dataclasses
 import functools
 import glob
@@ -629,10 +630,7 @@ def group_observations(
     for row in range(start + 1, start + num_generations):
       if str(prompts[row]) != text:
         raise ValueError(f"row {row} is not in the prompt group of row {start}")
-    try:
-      prompt_chars = len(prompt)
-    except TypeError:
-      prompt_chars = 0
+    prompt_chars = len(prompt) if isinstance(prompt, Sized) else 0
     records.append({
         "run": run,
         "step": int(step),

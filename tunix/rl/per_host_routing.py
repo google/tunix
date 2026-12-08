@@ -66,7 +66,7 @@ where the evaluated planner coerced such values.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Sized
 import dataclasses
 import hashlib
 import json
@@ -731,10 +731,7 @@ def route_indices(
     key = prompt_key(prompt)
     k = occurrences.get(key, 0)
     occurrences[key] = k + 1
-    try:
-      chars = len(prompt)
-    except TypeError:
-      chars = 0
+    chars = len(prompt) if isinstance(prompt, Sized) else 0
     metadata.append({
         "group_id": key if k == 0 else f"{key}#{k}",
         "history_key": key,
