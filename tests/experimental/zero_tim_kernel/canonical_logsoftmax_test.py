@@ -270,6 +270,7 @@ class LogSoftmaxTest(parameterized.TestCase):
       ("v4096_f32", 4096, jnp.float32),
       ("v8192_f32", 8192, jnp.float32),
       ("v5000_partial_tail_f32", 5000, jnp.float32),
+      ("v9000_multistep_f32", 9000, jnp.float32),
       ("v4096_bf16", 4096, jnp.bfloat16),
       ("v5000_partial_tail_bf16", 5000, jnp.bfloat16),
   )
@@ -306,8 +307,8 @@ class LogSoftmaxTest(parameterized.TestCase):
     self.assertFalse(np.any(np.isnan(lp_np)))
     self.assertEqual(grad_lsm.dtype, dtype)
     self.assertEqual(grad_lp.dtype, dtype)
-    self.assertFalse(np.any(np.isnan(np.asarray(grad_lsm, dtype=np.float32))))
-    self.assertFalse(np.any(np.isnan(np.asarray(grad_lp, dtype=np.float32))))
+    self.assertTrue(np.all(np.isfinite(np.asarray(grad_lsm, dtype=np.float32))))
+    self.assertTrue(np.all(np.isfinite(np.asarray(grad_lp, dtype=np.float32))))
 
     lg_f64 = np.asarray(lg, dtype=np.float64)
     want_r0 = -float(np.log(np.exp(lg_f64[0, :20] - lg_f64[0, 19]).sum()))
@@ -335,15 +336,12 @@ class LogSoftmaxTest(parameterized.TestCase):
 
 class GatheredLogprobsTest(parameterized.TestCase):
 
-  def _materialize_then_gather(self, logits, tokens):
-    return _materialize_then_gather(logits, tokens)
-
   @parameterized.parameters(1000, 9000)
   def test_matches_materialize_then_gather_bitwise(self, vocab):
     logits = _logits(vocab + 1, 7, vocab)
     tokens = _tokens(vocab + 1, 7, vocab)
     got = canonical_logsoftmax.gathered_logprobs(logits, tokens, interpret=True)
-    want = self._materialize_then_gather(logits, tokens)
+    want = _materialize_then_gather(logits, tokens)
     self.assertLen(got, 4)
     for value, expected in zip(got, want):
       test_utils.assert_bitwise_equal(value, expected)
@@ -363,7 +361,7 @@ class GatheredLogprobsTest(parameterized.TestCase):
     self.assertEqual(int(rank[0]), 2)
     self.assertEqual(int(rank[1]), 2)
     test_utils.assert_bitwise_equal(token_logprob[:2], top_value[:2])
-    want = self._materialize_then_gather(logits, tokens)
+    want = _materialize_then_gather(logits, tokens)
     for value, expected in zip(
         (token_logprob, top_value, top_index, rank), want
     ):
@@ -581,7 +579,9 @@ class VocabParallelLogSoftmaxTest(parameterized.TestCase):
         np.asarray(vp_grad_lp, dtype=np.float32),
         np.asarray(ref_grad_lp, dtype=np.float32),
     )
-    self.assertFalse(np.any(np.isnan(np.asarray(vp_grad_ls, dtype=np.float32))))
+    self.assertTrue(
+        np.all(np.isfinite(np.asarray(vp_grad_ls, dtype=np.float32)))
+    )
     np.testing.assert_allclose(
         np.asarray(vp_grad_ls, dtype=np.float32),
         np.asarray(ref_grad_ls, dtype=np.float32),

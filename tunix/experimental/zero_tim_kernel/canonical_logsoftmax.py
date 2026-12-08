@@ -551,8 +551,6 @@ def gathered_logprobs(
     rank_part = jnp.sum(ge_token, axis=-1).astype(jnp.int32)
     tile_max = jnp.max(flat, axis=-1)
     at_max = flat == tile_max[:, None]
-    if in_vocab is not None:
-      at_max = at_max & in_vocab
     local_index = jnp.min(jnp.where(at_max, lane, group_width), axis=-1).astype(
         jnp.int32
     )
