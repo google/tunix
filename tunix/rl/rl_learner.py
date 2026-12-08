@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import abc
+from collections.abc import Sized
 from concurrent import futures
 import hashlib
 import itertools
@@ -143,7 +144,12 @@ def balanced_shard_indices(
 
   Returns:
     For every process, its sorted row indices.
+
+  Raises:
+    ValueError: If `process_count` is not positive.
   """
+  if process_count <= 0:
+    raise ValueError(f"process_count must be positive, got {process_count}.")
   order = sorted(range(len(lengths)), key=lambda i: (-lengths[i], i))
   bins = [[] for _ in range(process_count)]
   for round_index, start in enumerate(range(0, len(order), process_count)):
@@ -167,13 +173,7 @@ def _prompt_lengths(prompts: Iterable[Any]) -> list[int]:
   Returns:
     One length per prompt.
   """
-  lengths = []
-  for prompt in prompts:
-    try:
-      lengths.append(len(prompt))
-    except TypeError:
-      lengths.append(0)
-  return lengths
+  return [len(prompt) if isinstance(prompt, Sized) else 0 for prompt in prompts]
 
 
 def _load_routing_calibration(path: str) -> dict[str, Any] | None:

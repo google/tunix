@@ -114,6 +114,11 @@ class BalancedShardIndicesTest(parameterized.TestCase):
         [[1, 5], [2, 3], [0, 4]],
     )
 
+  @parameterized.parameters(0, -1)
+  def test_non_positive_process_count_raises(self, process_count):
+    with self.assertRaisesRegex(ValueError, "process_count must be positive"):
+      rl_learner.balanced_shard_indices([3, 1, 2, 2], process_count)
+
   def test_snake_deal_reverses_every_round(self):
     lengths = list(range(1, 13))  # Longest first: rows 11, 10, ..., 0.
     shards = rl_learner.balanced_shard_indices(lengths, 4)
