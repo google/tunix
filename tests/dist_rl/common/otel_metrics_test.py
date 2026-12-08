@@ -310,5 +310,233 @@ class FaultToleranceOtelMetricsTest(absltest.TestCase):
     metrics_fn.assert_not_called()
 
 
+class WeightSyncOtelMetricsTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_emitter_matches_otel_registry_for_weight_sync_role(self):
+    created: dict[str, str] = {}
+
+    class _RecordingMeter:
+
+      def create_counter(self, name, **_kwargs):
+        created[name] = "counter"
+        return mock.MagicMock()
+
+      def create_histogram(self, name, **_kwargs):
+        created[name] = "histogram"
+        return mock.MagicMock()
+
+    class _RecordingProvider(otel_api.MeterProvider):
+
+      def get_meter(self, name, version=None, schema_url=None, attributes=None):
+        del name, version, schema_url, attributes
+        return _RecordingMeter()
+
+    otel_metrics.WeightSyncOtelMetrics(
+        mode="raiden",
+        auto_h2d=True,
+        meter_provider=_RecordingProvider(),
+    )
+    by_role = otel_registry.specs_by_role()
+    self.assertEqual(
+        created,
+        {spec.name: spec.kind for spec in by_role["weight_sync"]},
+    )
+
+  def test_track_phase_and_record_bytes_use_clock_and_bounded_labels(self):
+    ticks = iter([10.0, 10.25, 20.0, 22.5])
+    emitter = otel_metrics.WeightSyncOtelMetrics(
+        mode="raiden",
+        auto_h2d=False,
+        meter_provider=self.provider,
+        clock=lambda: next(ticks),
+    )
+
+    with emitter.track_phase("source_prepare"):
+      pass
+    with emitter.track_phase("transfer"):
+      pass
+    emitter.record_bytes(0)
+    self.assertNotIn(
+        otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name,
+        otel_testing.collect_metrics(self.reader),
+    )
+    emitter.record_bytes(4096)
+
+    collected = otel_testing.collect_metrics(self.reader)
+    self.assertCountEqual(
+        collected[otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name],
+        [
+            (
+                0.25,
+                1,
+                {
+                    "mode": "raiden",
+                    "auto_h2d": "false",
+                    "phase": "source_prepare",
+                },
+            ),
+            (
+                2.5,
+                1,
+                {"mode": "raiden", "auto_h2d": "false", "phase": "transfer"},
+            ),
+        ],
+    )
+    self.assertEqual(
+        collected[otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name],
+        [(4096, None, {"mode": "raiden", "auto_h2d": "false"})],
+    )
+
+  def test_track_phase_records_duration_when_body_raises(self):
+    ticks = iter([5.0, 6.75])
+    emitter = otel_metrics.WeightSyncOtelMetrics(
+        mode="fs",
+        auto_h2d=True,
+        meter_provider=self.provider,
+        clock=lambda: next(ticks),
+    )
+
+    with self.assertRaisesRegex(RuntimeError, "boom"):
+      with emitter.track_phase("pre"):
+        raise RuntimeError("boom")
+
+    collected = otel_testing.collect_metrics(self.reader)
+    self.assertEqual(
+        collected[otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name],
+        [(1.75, 1, {"mode": "fs", "auto_h2d": "true", "phase": "pre"})],
+    )
+
+  def test_falls_back_to_global_provider_when_none_is_injected(self):
+    with mock.patch.object(
+        otel_api,
+        "get_meter_provider",
+        autospec=True,
+        return_value=self.provider,
+    ):
+      emitter = otel_metrics.WeightSyncOtelMetrics(mode="basic", auto_h2d=False)
+    emitter.record_bytes(128)
+
+    collected = otel_testing.collect_metrics(self.reader)
+    self.assertEqual(
+        collected[otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name],
+        [(128, None, {"mode": "basic", "auto_h2d": "false"})],
+    )
+
+  def test_records_nothing_when_opentelemetry_is_not_installed(self):
+    with mock.patch.object(otel_metrics, "otel_api", None):
+      emitter = otel_metrics.WeightSyncOtelMetrics(
+          mode="raiden", auto_h2d=True, meter_provider=self.provider
+      )
+    with self.assertNoLogs(level="WARNING"):
+      with emitter.track_phase("total"):
+        pass
+      emitter.record_bytes(1024)
+    self.assertEmpty(otel_testing.collect_metrics(self.reader))
+
+  def test_rejects_invalid_constructor_and_recording_arguments(self):
+    for bad_mode in ("  ", " raiden ", "dynamic_handler_1", "custom", 123):
+      with self.subTest(bad_mode=bad_mode):
+        with self.assertRaisesRegex(ValueError, "Invalid weight sync mode"):
+          otel_metrics.WeightSyncOtelMetrics(
+              mode=bad_mode,  # pyrefly: ignore[bad-argument-type]
+              auto_h2d=True,
+              meter_provider=self.provider,
+          )
+    with self.assertRaisesRegex(TypeError, "auto_h2d must be a bool"):
+      otel_metrics.WeightSyncOtelMetrics(
+          mode="raiden",
+          auto_h2d=1,  # pyrefly: ignore[bad-argument-type]
+          meter_provider=self.provider,
+      )
+
+    emitter = otel_metrics.WeightSyncOtelMetrics(
+        mode="raiden", auto_h2d=True, meter_provider=self.provider
+    )
+    with self.assertRaisesRegex(ValueError, "Invalid weight sync phase"):
+      with emitter.track_phase("bogus"):  # pyrefly: ignore[bad-argument-type]
+        pass
+    with self.assertRaisesRegex(TypeError, "non-negative int"):
+      emitter.record_bytes(True)
+    with self.assertRaisesRegex(ValueError, "non-negative"):
+      emitter.record_bytes(-1)
+
+  def test_track_phase_isolates_clock_and_record_failures(self):
+    def _broken_clock():
+      raise RuntimeError("clock broken")
+
+    emitter = otel_metrics.WeightSyncOtelMetrics(
+        mode="raiden",
+        auto_h2d=True,
+        meter_provider=self.provider,
+        clock=_broken_clock,
+    )
+    ran = False
+    with self.assertLogs(level="WARNING") as logs:
+      with emitter.track_phase("pre"):
+        ran = True
+    self.assertTrue(ran)
+    self.assertTrue(any("Failed to read clock" in m for m in logs.output))
+
+    normal_emitter = otel_metrics.WeightSyncOtelMetrics(
+        mode="raiden",
+        auto_h2d=True,
+        meter_provider=self.provider,
+    )
+    with mock.patch.object(
+        normal_emitter._phase_sec,  # pylint: disable=protected-access
+        "record",
+        autospec=True,
+        side_effect=RuntimeError("exporter crashed"),
+    ):
+      with self.assertLogs(level="WARNING") as ok_logs:
+        with normal_emitter.track_phase("post"):
+          pass
+      self.assertTrue(
+          any(
+              "Failed to record weight-sync OTel phase" in m
+              for m in ok_logs.output
+          )
+      )
+
+      # Recording failure in finally must never mask TimeoutError from body.
+      with self.assertLogs(level="WARNING") as err_logs:
+        with self.assertRaisesRegex(TimeoutError, "transfer timed out"):
+          with normal_emitter.track_phase("transfer"):
+            raise TimeoutError("transfer timed out")
+      self.assertTrue(
+          any(
+              "Failed to record weight-sync OTel phase" in m
+              for m in err_logs.output
+          )
+      )
+
+    with mock.patch.object(
+        normal_emitter._bytes_total,  # pylint: disable=protected-access
+        "add",
+        autospec=True,
+        side_effect=RuntimeError("bytes exporter crashed"),
+    ):
+      with self.assertLogs(level="WARNING") as bytes_logs:
+        normal_emitter.record_bytes(256)
+      self.assertTrue(
+          any(
+              "Failed to record weight-sync OTel bytes" in m
+              for m in bytes_logs.output
+          )
+      )
+    normal_emitter.record_bytes(512)
+    collected = otel_testing.collect_metrics(self.reader)
+    self.assertEqual(
+        collected[otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name],
+        [(512, None, {"mode": "raiden", "auto_h2d": "true"})],
+    )
+
+
 if __name__ == "__main__":
   absltest.main()

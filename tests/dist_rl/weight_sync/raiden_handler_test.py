@@ -152,6 +152,9 @@ class RaidenHandlerTest(absltest.TestCase):
 
   # ------------------------------------------------------------- addresses
 
+  def test_mode_reports_raiden(self):
+    self.assertIs(self.handler.mode, weight_sync.WeightSyncMode.RAIDEN)
+
   def test_loopback_address_uses_ipv6(self):
     # 127.0.0.1 would be wrong even though nothing dials this: the listener
     # can come up IPv6-only (its IPV6_V6ONLY setsockopt is wrapped in a

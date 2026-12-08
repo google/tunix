@@ -117,7 +117,7 @@ class TensorMetadataTest(absltest.TestCase):
   def test_rejects_an_empty_name_or_invalid_shape(self):
     with self.assertRaisesRegex(ValueError, "name"):
       _tensor(name="")
-    for shape in ((), (8, 0), (-1, 4)):
+    for shape in ((), (8, 0), (-1, 4), (True, 4)):
       with self.subTest(shape=shape):
         with self.assertRaisesRegex(ValueError, "invalid shape"):
           _tensor(shape=shape)
@@ -131,8 +131,10 @@ class TensorMetadataTest(absltest.TestCase):
       _tensor(layout=(0,))
 
   def test_rejects_invalid_item_size_or_layer_index(self):
-    with self.assertRaisesRegex(ValueError, "item_size"):
-      _tensor(item_size=0)
+    for bad_item_size in (0, -2, True, False):
+      with self.subTest(item_size=bad_item_size):
+        with self.assertRaisesRegex(ValueError, "item_size"):
+          _tensor(item_size=bad_item_size)
     with self.assertRaisesRegex(ValueError, "layer_idx"):
       _tensor(layer_idx=-1)
 
@@ -237,6 +239,57 @@ class NeutralContractTest(absltest.TestCase):
         with self.assertRaisesRegex(TypeError, "auto_h2d"):
           weight_sync.dict_to_metadata(
               {"unit": {"job_name": "rollout"}, "auto_h2d": bad_value}
+          )
+
+  def test_work_unit_metadata_validates_global_shape_and_item_size(self):
+    for bad_shape in ((), (-4,), (4, 0), (True,), (2.0,)):
+      with self.subTest(global_shape=bad_shape):
+        with self.assertRaisesRegex(ValueError, "global_shape"):
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("trainer"),
+              global_shape=bad_shape,
+          )
+        with self.assertRaisesRegex(ValueError, "global_shape"):
+          weight_sync.dict_to_metadata(
+              {"unit": {"job_name": "trainer"}, "global_shape": list(bad_shape)}
+          )
+
+    for bad_item_size in (0, -4, True, False, 2.5, "4"):
+      with self.subTest(item_size=bad_item_size):
+        with self.assertRaisesRegex(ValueError, "item_size"):
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("trainer"),
+              item_size=bad_item_size,
+          )
+        with self.assertRaisesRegex(ValueError, "item_size"):
+          weight_sync.dict_to_metadata(
+              {"unit": {"job_name": "trainer"}, "item_size": bad_item_size}
+          )
+        with self.assertRaisesRegex(ValueError, "item_size"):
+          weight_sync.dict_to_metadata({
+              "unit": {"job_name": "trainer"},
+              "variables": [{
+                  "name": "layer0",
+                  "shape": [4, 4],
+                  "mesh_shape": [1, 1],
+                  "layout": [1, 0],
+                  "item_size": bad_item_size,
+              }],
+          })
+        fake_var = type(
+            "_FakeVar",
+            (),
+            {
+                "name": "layer0",
+                "shape": (4, 4),
+                "mesh_shape": (1, 1),
+                "layout": (1, 0),
+                "item_size": bad_item_size,
+            },
+        )()
+        with self.assertRaisesRegex(ValueError, "item_size"):
+          weight_sync.dict_to_metadata(
+              {"unit": {"job_name": "trainer"}, "variables": [fake_var]}
           )
 
 

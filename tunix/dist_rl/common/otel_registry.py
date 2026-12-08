@@ -30,7 +30,7 @@ from typing import Literal, get_args
 import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
-Role = Literal["rollout", "trainer", "fault_tolerance"]
+Role = Literal["rollout", "trainer", "fault_tolerance", "weight_sync"]
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
     "REDUCE_SUM",
@@ -45,6 +45,28 @@ RolloutInflightPhase = Literal["sampling", "env", "paused"]
 VllmRequestState = Literal["running", "waiting"]
 VllmPrefillTokenSource = Literal["computed", "cached"]
 TrainerIdlePhase = Literal["warmup", "steady"]
+# Mirrors `tunix.common.datatypes.WeightSyncMode`; kept stdlib-only so
+# `otel_registry` and `otel_metrics` avoid pulling in NumPy. Parity is verified
+# in `weight_sync_coordinator_test.test_handler_mode_properties`.
+WeightSyncMode = Literal[
+    "none",
+    "noop",
+    "raiden",
+    "in_memory",
+    "fs",
+    "nccl",
+    "basic",
+]
+WeightSyncPhase = Literal[
+    "source_prepare",
+    "register",
+    "pre",
+    "transfer",
+    "h2d",
+    "post",
+    "release",
+    "total",
+]
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
@@ -54,6 +76,8 @@ VLLM_PREFILL_TOKEN_SOURCES: tuple[VllmPrefillTokenSource, ...] = get_args(
     VllmPrefillTokenSource
 )
 TRAINER_IDLE_PHASES: tuple[TrainerIdlePhase, ...] = get_args(TrainerIdlePhase)
+WEIGHT_SYNC_MODES: tuple[WeightSyncMode, ...] = get_args(WeightSyncMode)
+WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -79,6 +103,7 @@ ROLE_TITLES: Mapping[Role, str] = {
     "rollout": "Rollout Worker",
     "trainer": "Trainer Worker",
     "fault_tolerance": "Fault Tolerance",
+    "weight_sync": "Weight Sync",
 }
 
 
@@ -550,5 +575,47 @@ FT_EVENTS_SPEC = register(
         y_label="events/s",
         group_by=("event",),
         plot_type="STACKED_BAR",
+    )
+)
+
+WEIGHT_SYNC_PHASE_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.perf.weight_sync.phase_sec",
+        kind="histogram",
+        role="weight_sync",
+        unit="s",
+        description=(
+            "Single-clock WeightSyncCoordinator wall-clock duration per phase"
+            " (source_prepare, register, pre, transfer, h2d, post, release,"
+            " total; register = destination bind + metadata fetch +"
+            " manifest/auto_h2d preflight + handler work-unit registration)."
+            " When auto_h2d='true', transfer overlaps H2H with pipelined"
+            " streaming H2D while h2d awaits completion and applies weights;"
+            " when auto_h2d='false', transfer runs background H2H into"
+            " destination host DRAM while rollout keeps serving and h2d runs"
+            " bulk H2D."
+        ),
+        group_by=("mode", "auto_h2d", "phase"),
+        y_label="seconds",
+    )
+)
+WEIGHT_SYNC_BYTES_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.perf.weight_sync.bytes_total",
+        kind="counter",
+        role="weight_sync",
+        unit="By",
+        description=(
+            "Cumulative single-copy logical model weight bytes across"
+            " completed coordinator transfers (deduplicated across source hosts"
+            " from WorkUnitMetadata, not multiplied by destination replica"
+            " count; omitted for protocol-only noop transfers; for mode='fs',"
+            " counts finalized staged checkpoint payloads verified by transfer"
+            " and read by workers during h2d). Divide per-round bytes by"
+            " transfer duration (or transfer + h2d when auto_h2d='true' or"
+            " mode='fs') for effective goodput in bytes/s."
+        ),
+        group_by=("mode", "auto_h2d"),
+        y_label="bytes/s",
     )
 )

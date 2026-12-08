@@ -133,10 +133,12 @@ weight sync begins once workers are up and serving.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
+import contextlib
 import dataclasses
 import enum
 import functools
+import math
 import os
 import threading
 import time
@@ -144,12 +146,14 @@ from typing import Any, Optional, Sequence, TYPE_CHECKING
 
 from absl import logging
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import otel_metrics
 from tunix.dist_rl.common import timeouts as timeouts_lib
 from tunix.dist_rl.weight_sync import basic_handler
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.worker import remote_execution
 
 if TYPE_CHECKING:
+  from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
   # Type-only: rollout workers import this module and must not import the
   # orchestrator at runtime (packaged `tunix.dist_rl.worker` would cycle).
   from tunix.dist_rl.orchestrator import worker_registry  # pylint: disable=g-bad-import-order,g-import-not-at-top
@@ -160,6 +164,11 @@ _SOURCE_RELEASE_RETRY_BACKOFF_S = 0.05
 
 class NullHandler(weight_sync.WeightSyncHandler):
   """Runs every phase without moving bytes."""
+
+  @property
+  def mode(self) -> weight_sync.WeightSyncMode:
+    """Transport mode reported for coordinator telemetry."""
+    return weight_sync.WeightSyncMode.NOOP
 
   def register_work_unit(self, metadata: Any) -> None:
     del metadata
@@ -304,16 +313,36 @@ def _manifest_entries(
   return entries
 
 
+def _manifest_payload_bytes(
+    entries: Mapping[str, tuple[Optional[tuple[int, ...]], Optional[int]]],
+) -> int:
+  """Returns total logical weight bytes across deduplicated manifest entries."""
+  return sum(
+      math.prod(shape) * item_size
+      for shape, item_size in entries.values()
+      if shape is not None and item_size is not None
+  )
+
+
 def _manifest_mismatches(
     src_metadata: Sequence[weight_sync.WorkUnitMetadata],
     dst_metadata: Sequence[weight_sync.WorkUnitMetadata],
-) -> list[str]:
-  """Name/shape/item_size preflight across the two sides.
+) -> tuple[list[str], int]:
+  """Name/shape/item_size preflight across the two sides plus payload bytes.
 
   The controller pairs variables by EXACT name and silently skips
   mismatches -- a typo'd wire name loses a tensor while the round still
   reports success. This check runs before any destination is quiesced, so
   a mismatch costs nothing but the round attempt.
+
+  Args:
+    src_metadata: Source work-unit metadata collected from trainer hosts.
+    dst_metadata: Destination work-unit metadata collected from rollout hosts.
+
+  Returns:
+    A `(problems, payload_bytes)` tuple where `problems` lists any manifest
+    discrepancies and `payload_bytes` is the deduplicated logical source model
+    size in bytes.
   """
   problems: list[str] = []
   src = _manifest_entries(src_metadata, "source", problems)
@@ -339,7 +368,7 @@ def _manifest_mismatches(
           f"preflight: {name!r} item_size differs: source {src_item},"
           f" destination {dst_item}"
       )
-  return problems
+  return problems, _manifest_payload_bytes(src)
 
 
 def _auto_h2d_mismatches(
@@ -657,6 +686,7 @@ class _RoundState:
   )
   quiesce_attempted: bool = False
   release_source: bool = True
+  payload_bytes: int = 0
   # True exactly while the blocking transfer may be running in its executor
   # thread. Cancellation cannot reach that thread, so a cancel landing in this
   # window gets the timeout treatment, not the rollback treatment.
@@ -725,6 +755,7 @@ class WeightSyncCoordinator:
       first_uuid: int = 1,
       timeouts: Optional[PhaseTimeouts] = None,
       auto_h2d: bool = True,
+      meter_provider: otel_api_types.MeterProvider | None = None,
   ):
     if not isinstance(auto_h2d, bool):
       raise TypeError(f"auto_h2d must be a bool, got {auto_h2d!r}")
@@ -745,6 +776,11 @@ class WeightSyncCoordinator:
     self._req_id_prefix = req_id_prefix
     self._timeouts = timeouts or PhaseTimeouts()
     self._auto_h2d = auto_h2d
+    self._otel = otel_metrics.WeightSyncOtelMetrics(
+        mode=handler.mode.value,
+        auto_h2d=auto_h2d,
+        meter_provider=meter_provider,
+    )
 
     self._round_index = 0
     self._next_uuid = first_uuid
@@ -1000,13 +1036,14 @@ class WeightSyncCoordinator:
     self._in_flight = True
     start_time = time.monotonic()
     try:
-      return await self._run_round(
-          policy_version,
-          extra_config,
-          destination_statuses=destination_statuses,
-          min_retained_policy_version=min_retained_policy_version,
-          source_prepared=source_prepared,
-      )
+      with self._otel.track_phase("total"):
+        return await self._run_round(
+            policy_version,
+            extra_config,
+            destination_statuses=destination_statuses,
+            min_retained_policy_version=min_retained_policy_version,
+            source_prepared=source_prepared,
+        )
     finally:
       elapsed_time = time.monotonic() - start_time
       logging.info("Weight sync finished in %.2f seconds.", elapsed_time)
@@ -1063,9 +1100,10 @@ class WeightSyncCoordinator:
     """Quiesces destinations before weight overwrite; rolls back on failure."""
     # --- downtime starts here ---
     ctx.quiesce_attempted = True
-    pre_failures = await self._phase_on_all(
-        destinations, "pre_weight_sync", prepared_request, self._timeouts.pre
-    )
+    with self._otel.track_phase("pre"):
+      pre_failures = await self._phase_on_all(
+          destinations, "pre_weight_sync", prepared_request, self._timeouts.pre
+      )
     if pre_failures:
       ctx.failures += pre_failures
       ctx.state = await self._rollback(
@@ -1089,19 +1127,20 @@ class WeightSyncCoordinator:
     ctx.state = RoundState.TRANSFERRING
     ctx.transfer_in_flight = True
     try:
-      ctx.transfer = await asyncio.wait_for(
-          loop.run_in_executor(
-              None,
-              functools.partial(
-                  self._handler.transfer,
-                  src_units=list(ctx.source_units),
-                  dst_units=list(ctx.destination_units),
-                  req_id=ctx.req_id,
-                  generation=ctx.uuid,
-              ),
-          ),
-          self._timeouts.transfer,
-      )
+      with self._otel.track_phase("transfer"):
+        ctx.transfer = await asyncio.wait_for(
+            loop.run_in_executor(
+                None,
+                functools.partial(
+                    self._handler.transfer,
+                    src_units=list(ctx.source_units),
+                    dst_units=list(ctx.destination_units),
+                    req_id=ctx.req_id,
+                    generation=ctx.uuid,
+                ),
+            ),
+            self._timeouts.transfer,
+        )
       ctx.transfer_in_flight = False
     except (
         asyncio.TimeoutError,
@@ -1163,6 +1202,10 @@ class WeightSyncCoordinator:
         ctx.state = RoundState.ABORTED
       raise ctx.to_error("transfer failed")
 
+    # Protocol-only noop handlers move zero bytes even when metadata has shapes.
+    if self._handler.mode != weight_sync.WeightSyncMode.NOOP:
+      self._otel.record_bytes(ctx.payload_bytes)
+
   async def _run_round(
       self,
       policy_version: int,
@@ -1197,6 +1240,13 @@ class WeightSyncCoordinator:
         **extra_config,
     )
     prepared_request: Optional[datatypes.WeightSyncRequest] = None
+    # Tracks the `register` phase (destination bind + metadata fetch +
+    # manifest/auto_h2d preflights + handler registration) once `source_prepare`
+    # succeeds. Using ExitStack avoids re-indenting ~200 lines across the
+    # pre-quiesce try/except; close() is idempotent, so closing after
+    # registration and at the top of `finally:` guarantees exact-once recording
+    # on failures/cancellations without including `release` latency.
+    register_span = contextlib.ExitStack()
 
     try:
       # Everything up to `pre` runs while the destinations are still serving:
@@ -1207,20 +1257,22 @@ class WeightSyncCoordinator:
         # Metadata is collected exactly once and the same objects flow to both
         # registration and the request. Collecting twice would hand the
         # controller endpoints from a different rebind than the one staged.
-        src_meta_lists = await asyncio.gather(*[
-            asyncio.wait_for(
-                handle.asubmit("prepare_weight_sync", request),
-                self._timeouts.source_prepare,
-            )
-            for _, handle in sources
-        ])
-        src_metadata = [
-            weight_sync.dict_to_metadata(m)
-            for per_source in src_meta_lists
-            for m in per_source
-        ]
+        with self._otel.track_phase("source_prepare"):
+          src_meta_lists = await asyncio.gather(*[
+              asyncio.wait_for(
+                  handle.asubmit("prepare_weight_sync", request),
+                  self._timeouts.source_prepare,
+              )
+              for _, handle in sources
+          ])
+          src_metadata = [
+              weight_sync.dict_to_metadata(m)
+              for per_source in src_meta_lists
+              for m in per_source
+          ]
         if src_metadata and source_prepared is not None:
           source_prepared.set()
+        register_span.enter_context(self._otel.track_phase("register"))
         await asyncio.gather(*[
             asyncio.wait_for(
                 handle.asubmit("bind_weight_sync"), self._timeouts.bind
@@ -1290,7 +1342,9 @@ class WeightSyncCoordinator:
       # the controller pairs variables by exact name and silently skips
       # mismatches, so a bad wire name or shape must stop the round HERE --
       # afterwards it degrades into a lost tensor under a green round.
-      preflight_problems = _manifest_mismatches(src_metadata, dst_metadata)
+      preflight_problems, ctx.payload_bytes = _manifest_mismatches(
+          src_metadata, dst_metadata
+      )
       if preflight_problems:
         ctx.failures.extend(preflight_problems)
         src_names = []
@@ -1402,6 +1456,7 @@ class WeightSyncCoordinator:
             "work-unit registration failed before any destination was"
             " quiesced; no rollback needed"
         )
+      register_span.close()
 
       prepared_request = self.build_request(
           policy_version,
@@ -1428,9 +1483,10 @@ class WeightSyncCoordinator:
         )
 
       ctx.state = RoundState.H2D_IN_PROGRESS
-      h2d_failures = await self._phase_on_all(
-          destinations, "weight_sync", prepared_request, self._timeouts.h2d
-      )
+      with self._otel.track_phase("h2d"):
+        h2d_failures = await self._phase_on_all(
+            destinations, "weight_sync", prepared_request, self._timeouts.h2d
+        )
       if h2d_failures:
         # Staging-only H2D means the serving copy is untouched everywhere,
         # so rolling all destinations back is safe even though some finished.
@@ -1445,12 +1501,13 @@ class WeightSyncCoordinator:
         raise ctx.to_error("weight_sync (H2D) failed")
 
       ctx.state = RoundState.PENDING_COMMIT
-      post_results = await self._phase_results(
-          destinations,
-          "post_weight_sync",
-          prepared_request,
-          self._timeouts.post,
-      )
+      with self._otel.track_phase("post"):
+        post_results = await self._phase_results(
+            destinations,
+            "post_weight_sync",
+            prepared_request,
+            self._timeouts.post,
+        )
       failed_posts = [(d, e) for d, e in post_results if e is not None]
       if failed_posts:
         ctx.state = await self._resolve_post_failures(
@@ -1636,6 +1693,7 @@ class WeightSyncCoordinator:
             ctx.state = RoundState.ABORTED
       raise
     finally:
+      register_span.close()
       if ctx.release_source:
         release_request = prepared_request or request
 
@@ -1677,24 +1735,25 @@ class WeightSyncCoordinator:
         # typically bounded to one `timeouts.release` deadline (or up to
         # `_SOURCE_RELEASE_MAX_ATTEMPTS * timeouts.release` plus backoff if
         # every attempt fails late with a non-timeout transport error).
-        release_gather = asyncio.gather(
-            *[_release_one_source(wid, handle) for wid, handle in sources],
-            return_exceptions=True,
-        )
-        try:
-          release_errors = await asyncio.shield(release_gather)
-        except asyncio.CancelledError:
-          release_errors = await release_gather
-          for (wid, _), error in zip(sources, release_errors):
-            if isinstance(error, BaseException):
-              logging.warning(
-                  "source %s failed to release round %d staging during a"
-                  " cancellation: %r",
-                  wid,
-                  round_index,
-                  error,
-              )
-          raise
+        with self._otel.track_phase("release"):
+          release_gather = asyncio.gather(
+              *[_release_one_source(wid, handle) for wid, handle in sources],
+              return_exceptions=True,
+          )
+          try:
+            release_errors = await asyncio.shield(release_gather)
+          except asyncio.CancelledError:
+            release_errors = await release_gather
+            for (wid, _), error in zip(sources, release_errors):
+              if isinstance(error, BaseException):
+                logging.warning(
+                    "source %s failed to release round %d staging during a"
+                    " cancellation: %r",
+                    wid,
+                    round_index,
+                    error,
+                )
+            raise
         for (wid, _), error in zip(sources, release_errors):
           if isinstance(error, BaseException):
             logging.warning(

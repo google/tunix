@@ -194,6 +194,9 @@ class BasicTransportSyncTest(absltest.TestCase):
     self.receiver.close()
     super().tearDown()
 
+  def test_mode_reports_basic(self):
+    self.assertIs(self.handler.mode, weight_sync.WeightSyncMode.BASIC)
+
   def test_multi_round_sync_success(self):
     # Round 1
     t1 = np.arange(10, dtype=np.uint16)

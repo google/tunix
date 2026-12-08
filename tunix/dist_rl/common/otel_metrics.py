@@ -16,9 +16,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+import contextlib
 import functools
+import logging
 import threading
+import time
 from typing import Generic, TYPE_CHECKING, TypeVar
 import weakref
 
@@ -35,6 +38,13 @@ except ImportError:
 _InstanceT = TypeVar("_InstanceT")
 
 _FT_METER_NAME = "tunix.fault_tolerance"
+_WEIGHT_SYNC_METER_NAME = "tunix.weight_sync"
+_WEIGHT_SYNC_VALID_MODES: frozenset[str] = frozenset(
+    otel_registry.WEIGHT_SYNC_MODES
+)
+_WEIGHT_SYNC_VALID_PHASES: frozenset[str] = frozenset(
+    otel_registry.WEIGHT_SYNC_PHASES
+)
 
 FT_FLEET_KEYS: tuple[tuple[str, str], ...] = (
     ("registered", "ft/fleet/rollout_registered"),
@@ -270,3 +280,114 @@ class FaultToleranceOtelMetrics:
   def close(self) -> None:
     """Detaches this emitter from future OpenTelemetry scrapes."""
     self._REGISTRY.discard(self._provider, self)
+
+
+class WeightSyncOtelMetrics:
+  """Records coordinator-level weight-sync phase durations and payload bytes.
+
+  Stamps bounded `mode` and `auto_h2d` attributes on every point so dashboards
+  distinguish streaming (`auto_h2d="true"`, where `transfer` overlaps H2H with
+  pipelined H2D) from deferred H2D (`auto_h2d="false"`, where `transfer` is
+  background H2H into destination host DRAM while rollout keeps serving).
+  """
+
+  def __init__(
+      self,
+      *,
+      mode: str,
+      auto_h2d: bool,
+      meter_provider: otel_api_types.MeterProvider | None = None,
+      clock: Callable[[], float] = time.perf_counter,
+  ) -> None:
+    if not isinstance(mode, str) or mode not in _WEIGHT_SYNC_VALID_MODES:
+      raise ValueError(
+          f"Invalid weight sync mode {mode!r}; expected one of"
+          f" {otel_registry.WEIGHT_SYNC_MODES}."
+      )
+    if not isinstance(auto_h2d, bool):
+      raise TypeError(f"auto_h2d must be a bool, got {auto_h2d!r}.")
+    self._clock = clock
+    self._base_attrs: dict[str, str] = {
+        "mode": mode,
+        "auto_h2d": "true" if auto_h2d else "false",
+    }
+    self._phase_sec: otel_api_types.Histogram | None = None
+    self._bytes_total: otel_api_types.Counter | None = None
+    if otel_api is not None:
+      provider = (
+          meter_provider
+          if meter_provider is not None
+          else otel_api.get_meter_provider()
+      )
+      meter = provider.get_meter(_WEIGHT_SYNC_METER_NAME)
+      phase_spec = otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC
+      self._phase_sec = meter.create_histogram(
+          phase_spec.name,
+          unit=phase_spec.unit,
+          description=phase_spec.description,
+      )
+      bytes_spec = otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC
+      self._bytes_total = meter.create_counter(
+          bytes_spec.name,
+          unit=bytes_spec.unit,
+          description=bytes_spec.description,
+      )
+
+  @contextlib.contextmanager
+  def track_phase(self, phase: otel_registry.WeightSyncPhase) -> Iterator[None]:
+    """Times one coordinator phase and records its duration even on failure."""
+    if phase not in _WEIGHT_SYNC_VALID_PHASES:
+      raise ValueError(
+          f"Invalid weight sync phase {phase!r}; expected one of"
+          f" {otel_registry.WEIGHT_SYNC_PHASES}."
+      )
+    if self._phase_sec is None:
+      yield
+      return
+    try:
+      t0: float | None = self._clock()
+    except Exception:  # pylint: disable=broad-except
+      # Telemetry must never disrupt a live weight-sync round or alter
+      # coordinator exception handling (for example masking TimeoutError).
+      logging.warning(
+          "Failed to read clock before weight-sync OTel phase %r.",
+          phase,
+          exc_info=True,
+      )
+      t0 = None
+    try:
+      yield
+    finally:
+      if t0 is not None:
+        try:
+          self._phase_sec.record(
+              float(self._clock() - t0),
+              attributes={**self._base_attrs, "phase": phase},
+          )
+        except Exception:  # pylint: disable=broad-except
+          logging.warning(
+              "Failed to record weight-sync OTel phase %r.",
+              phase,
+              exc_info=True,
+          )
+
+  def record_bytes(self, num_bytes: int) -> None:
+    """Adds `num_bytes` of delivered logical weight payload to `bytes_total`."""
+    if isinstance(num_bytes, bool) or not isinstance(num_bytes, int):
+      raise TypeError(
+          f"num_bytes must be a non-negative int, got {num_bytes!r}."
+      )
+    if num_bytes < 0:
+      raise ValueError(f"num_bytes must be non-negative, got {num_bytes}.")
+    if num_bytes == 0 or self._bytes_total is None:
+      return
+    try:
+      self._bytes_total.add(num_bytes, attributes=self._base_attrs)
+    except Exception:  # pylint: disable=broad-except
+      # Telemetry must never abort a live weight-sync round or strand quiesced
+      # destinations.
+      logging.warning(
+          "Failed to record weight-sync OTel bytes (%d).",
+          num_bytes,
+          exc_info=True,
+      )
