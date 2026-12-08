@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Sequence
 import contextlib
 import dataclasses
+from http import client as http_client
 import importlib
 import importlib.metadata
 import os
@@ -32,6 +33,7 @@ from unittest import mock
 from absl.testing import absltest
 import grain
 import jax
+import portpicker
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.common import timeouts
@@ -39,6 +41,7 @@ from tunix.dist_rl.distributed.runtime import context as runtime_context
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import orchestrator
+from tunix.dist_rl.launch.nodes import probe_server
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import eval_program
 from tunix.dist_rl.orchestrator import health_monitor
@@ -2033,6 +2036,164 @@ rl_training_config:
     )
     self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
     self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
+
+  def test_resolve_probe_port_parses_disabled_valid_and_invalid_values(self):
+    env_key = orchestrator.ORCHESTRATOR_PROBE_PORT_ENV
+    for raw in (None, "", "   ", "0"):
+      env = {} if raw is None else {env_key: raw}
+      with mock.patch.dict(os.environ, env, clear=True):
+        self.assertIsNone(orchestrator.resolve_probe_port())
+
+    with mock.patch.dict(os.environ, {env_key: "18080"}, clear=True):
+      self.assertEqual(orchestrator.resolve_probe_port(), 18080)
+
+    for bad in ("abc", "-1", "65536"):
+      with mock.patch.dict(os.environ, {env_key: bad}, clear=True):
+        with self.assertRaises(ValueError):
+          orchestrator.resolve_probe_port()
+
+  def test_main_starts_and_closes_probe_server_only_when_env_set(self):
+    argv = [
+        f"override_config_file={self._recipe()}",
+        "cluster_config.run_id=run_1",
+    ]
+    sha = resolve_config.config_fingerprint(resolve_config.initialize(argv))
+    env_key = orchestrator.ORCHESTRATOR_PROBE_PORT_ENV
+
+    # Unset -> ProbeServer is never constructed.
+    cluster_disabled = _FakeCluster()
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(
+            node_utils,
+            "load_hf_tokenizer",
+            return_value=_FakeTokenizer(pad_token_id=0, eos_token_id=1),
+        ),
+        mock.patch.object(
+            orchestrator, "create_cluster", return_value=cluster_disabled
+        ),
+        mock.patch.object(otel_setup, "setup_metrics", return_value=False),
+        mock.patch.object(
+            probe_server, "ProbeServer", autospec=True
+        ) as mock_probe_cls,
+    ):
+      orchestrator.main(
+          argv,
+          _FakeProcessContext(
+              _FakeDiscovery(["trainer", "rollout"], config_sha256=sha)
+          ),
+      )
+    mock_probe_cls.assert_not_called()
+
+    # Set -> real ProbeServer serves full worker lifecycle across roles and
+    # closes cleanly on main() exit.
+    port = portpicker.pick_unused_port()
+    observed: list[tuple[str, int]] = []
+
+    def _get(path: str) -> int:
+      conn = http_client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+      try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
+      finally:
+        conn.close()
+
+    def _exercise_full_probe_lifecycle() -> None:
+      reg = cluster_enabled.registry
+      # 1. Unregistered worker -> /readyz 503, /livez 200.
+      observed.append(("unreg_readyz", _get("/readyz/unknown-0")))
+      observed.append(("unreg_livez", _get("/livez/unknown-0")))
+
+      # 2. Registered (REGISTERED, PENDING_WEIGHT_SYNC) -> /readyz 503,
+      # /livez 200. `_FakeDiscovery(["trainer", "rollout"])` registered
+      # `trainer-0` and `rollout-1`.
+      observed.append(("reg_rollout_readyz", _get("/readyz/rollout-1")))
+      observed.append(("reg_rollout_livez", _get("/livez/rollout-1")))
+      reg.set_status(
+          "rollout-1",
+          worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+          expected_handle=reg.handle("rollout-1"),
+          expected_status=worker_registry.AdmissionStatus.REGISTERED,
+      )
+      observed.append(("pending_rollout_readyz", _get("/readyz/rollout-1")))
+      observed.append(("pending_rollout_livez", _get("/livez/rollout-1")))
+
+      # 3. Promoted ACTIVE (Rollout and Actor/Trainer) -> /readyz 200,
+      # /livez 200.
+      reg.set_status(
+          "rollout-1",
+          worker_registry.AdmissionStatus.ACTIVE,
+          expected_handle=reg.handle("rollout-1"),
+          expected_status=worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+      )
+      reg.set_status(
+          "trainer-0",
+          worker_registry.AdmissionStatus.ACTIVE,
+          expected_handle=reg.handle("trainer-0"),
+          expected_status=worker_registry.AdmissionStatus.REGISTERED,
+      )
+      observed.append(("active_rollout_readyz", _get("/readyz/rollout-1")))
+      observed.append(("active_rollout_livez", _get("/livez/rollout-1")))
+      observed.append(("active_trainer_readyz", _get("/readyz/trainer-0")))
+      observed.append(("active_trainer_livez", _get("/livez/trainer-0")))
+
+      # 4. Evicted/unregistered -> /readyz 503, /livez 503.
+      reg.unregister("rollout-1")
+      observed.append(("evicted_rollout_readyz", _get("/readyz/rollout-1")))
+      observed.append(("evicted_rollout_livez", _get("/livez/rollout-1")))
+
+      # 5. Re-registered -> /livez 200 again, /readyz 503 until promoted.
+      reg.register_handle(
+          "rollout-1",
+          [datatypes.Role.ROLLOUT],
+          mock.MagicMock(spec=remote_execution.ActorHandle),
+      )
+      observed.append(("rereg_rollout_readyz", _get("/readyz/rollout-1")))
+      observed.append(("rereg_rollout_livez", _get("/livez/rollout-1")))
+
+    cluster_enabled = _FakeCluster(on_run=_exercise_full_probe_lifecycle)
+    with (
+        mock.patch.dict(os.environ, {env_key: str(port)}, clear=True),
+        mock.patch.object(
+            node_utils,
+            "load_hf_tokenizer",
+            return_value=_FakeTokenizer(pad_token_id=0, eos_token_id=1),
+        ),
+        mock.patch.object(
+            orchestrator, "create_cluster", return_value=cluster_enabled
+        ),
+        mock.patch.object(otel_setup, "setup_metrics", return_value=False),
+    ):
+      orchestrator.main(
+          argv,
+          _FakeProcessContext(
+              _FakeDiscovery(["trainer", "rollout"], config_sha256=sha)
+          ),
+      )
+
+    self.assertEqual(
+        observed,
+        [
+            ("unreg_readyz", 503),
+            ("unreg_livez", 200),
+            ("reg_rollout_readyz", 503),
+            ("reg_rollout_livez", 200),
+            ("pending_rollout_readyz", 503),
+            ("pending_rollout_livez", 200),
+            ("active_rollout_readyz", 200),
+            ("active_rollout_livez", 200),
+            ("active_trainer_readyz", 200),
+            ("active_trainer_livez", 200),
+            ("evicted_rollout_readyz", 503),
+            ("evicted_rollout_livez", 503),
+            ("rereg_rollout_readyz", 503),
+            ("rereg_rollout_livez", 200),
+        ],
+    )
+    with self.assertRaises(OSError):
+      _get("/livez/rollout-1")
 
 
 if __name__ == "__main__":

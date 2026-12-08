@@ -69,10 +69,12 @@ from tunix.dist_rl.common import timeouts
 from tunix.dist_rl.distributed.runtime import context as runtime_context
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
+from tunix.dist_rl.launch.nodes import probe_server
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import eval_program
 from tunix.dist_rl.orchestrator import orchestrator as cluster_orchestrator
 from tunix.dist_rl.orchestrator import rl_program
+from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.trajectory import store as trajectory_store_lib
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
@@ -83,6 +85,11 @@ from tunix.sft import metrics_logger as metrics_logger_lib
 # Lower bound for the worker RPC deadline derived from the weight-sync phase
 # timeouts when `cluster_config.rpc_timeout_s` is null.
 MIN_DERIVED_RPC_TIMEOUT_S = 1800.0
+
+# Optional TCP port for the read-only HTTP readiness/liveness probe server
+# (`GET /readyz/<worker_id>`, `GET /livez/<worker_id>`). Unset, empty, or "0"
+# disables the server.
+ORCHESTRATOR_PROBE_PORT_ENV = "TUNIX_ORCHESTRATOR_PROBE_PORT"
 
 # Keys a `data_module` record may hold (see `load_prompt_items`).
 _RECORD_KEYS = frozenset({"prompt", "metadata", "task_name"})
@@ -898,6 +905,37 @@ def _pin_control_plane_to_cpu() -> None:
     jax.config.update("jax_platforms", "cpu")
 
 
+def resolve_probe_port() -> int | None:
+  """Parses `TUNIX_ORCHESTRATOR_PROBE_PORT`, returning None when disabled."""
+  raw = os.environ.get(ORCHESTRATOR_PROBE_PORT_ENV, "").strip()
+  if not raw:
+    return None
+  try:
+    port = int(raw)
+  except ValueError as exc:
+    raise ValueError(
+        f"{ORCHESTRATOR_PROBE_PORT_ENV} must be an integer (0 to disable, or"
+        f" 1..65535), got {raw!r}."
+    ) from exc
+  if port == 0:
+    return None
+  if not (1 <= port <= 65535):
+    raise ValueError(
+        f"{ORCHESTRATOR_PROBE_PORT_ENV} must be 0 (disabled) or in [1, 65535],"
+        f" got {port}."
+    )
+  return port
+
+
+def _maybe_probe_server(
+    registry: worker_registry.WorkerRegistry, port: int | None
+) -> contextlib.AbstractContextManager[probe_server.ProbeServer | None]:
+  """Returns a `ProbeServer` context manager when `port` is set, else a no-op."""
+  if port is None:
+    return contextlib.nullcontext(None)
+  return probe_server.ProbeServer(registry, port=port)
+
+
 def main(
     argv: list[str], context: runtime_context.ProcessContext | None = None
 ) -> None:
@@ -925,6 +963,7 @@ def main(
   # Everything that can fail on the config runs before waiting for the
   # workers: the checks that need no download first, then the dataset, its
   # context and the tokenizer, then the program itself.
+  probe_port = resolve_probe_port()
   weight_sync_timeouts, rpc_timeout_s = resolve_weight_sync_timeouts(hp)
   evaluating = hp.config["run_mode"] == "eval"
   algo_config = build_grpo_config(hp)
@@ -941,8 +980,11 @@ def main(
   stop_workers_on_exit = bool(
       hp.config_mapping("cluster_config")["stop_workers_on_exit"]
   )
-  with cluster_orchestrator.managed_cluster_teardown(
-      cluster, stop_workers_on_exit=stop_workers_on_exit
+  with (
+      cluster_orchestrator.managed_cluster_teardown(
+          cluster, stop_workers_on_exit=stop_workers_on_exit
+      ),
+      _maybe_probe_server(cluster.registry, probe_port),
   ):
     # Exits after `run_program` closes the program, before the teardown.
     with (
