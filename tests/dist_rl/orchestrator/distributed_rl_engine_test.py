@@ -136,11 +136,19 @@ class _FakeSyncResult:
 class _FakeWeightSyncCoordinator:
   """Records sync calls and echoes (or forces) the resulting policy version."""
 
-  def __init__(self, forced_version: int | None = None, workers=()):
+  def __init__(
+      self,
+      forced_version: int | None = None,
+      workers=(),
+      retries_total: int = 0,
+      pending_excluded_total: int = 0,
+  ):
     self.calls: list[int] = []
     self.kwargs_history: list[dict[str, object]] = []
     self._forced_version = forced_version
     self._workers = tuple(workers)
+    self.retries_total = retries_total
+    self.pending_excluded_total = pending_excluded_total
 
   async def sync(self, policy_version: int = 0, **kwargs):
     self.calls.append(policy_version)
@@ -2829,6 +2837,14 @@ class DistributedRLEngineTest(absltest.TestCase):
           registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
       )
 
+      ws_evicted_handles = []
+      for idx in range(2):
+        ws_handle = MockActorHandle()
+        registry.register_handle(
+            f"rollout-ws-evicted-{idx}", [datatypes.Role.ROLLOUT], ws_handle
+        )
+        ws_evicted_handles.append(ws_handle)
+
       promoted_reports = []
       for idx in range(4):
         h_promote = MockActorHandle()
@@ -2843,7 +2859,11 @@ class DistributedRLEngineTest(absltest.TestCase):
             )
         )
 
-      coordinator = _FakeWeightSyncCoordinator(workers=promoted_reports)
+      coordinator = _FakeWeightSyncCoordinator(
+          workers=promoted_reports,
+          retries_total=9,
+          pending_excluded_total=10,
+      )
       mock_lifecycle = mock.MagicMock(
           spec=lifecycle.LifecycleDriver,
           bring_up_failures_total=6,
@@ -2876,6 +2896,10 @@ class DistributedRLEngineTest(absltest.TestCase):
       )
 
       await engine.sync_weights(policy_version=1)
+      for ws_handle in ws_evicted_handles:
+        ftm.on_weight_sync_destination_failed(
+            ws_handle, RuntimeError("pre failed")
+        )
 
       for idx in range(7):
         wid = f"rollout-pending-{idx}"
@@ -2899,6 +2923,9 @@ class DistributedRLEngineTest(absltest.TestCase):
               "ft/rollout/task_retries_total": 2.0,
               "ft/rollout/stale_responses_total": 0.0,
               "ft/evictions_total/task_session": 3.0,
+              "ft/evictions_total/weight_sync": 2.0,
+              "ft/weight_sync/retries_total": 9.0,
+              "ft/weight_sync/pending_excluded_total": 10.0,
               "ft/rollout/evicted_release_skips_total": 0.0,
               "ft/rejoin/promoted_total": 4.0,
               "ft/fleet/rollout_active": 5.0,
@@ -2925,10 +2952,13 @@ class DistributedRLEngineTest(absltest.TestCase):
               "ft/fleet/degraded_sec/active_ratio": 0.0,
               "ft/fleet/degraded_sec/staging_slots": 0.0,
               "ft/evictions_total/task_session": 0.0,
+              "ft/evictions_total/weight_sync": 0.0,
               "ft/rollout/evicted_release_skips_total": 0.0,
               "ft/rollout/task_retries_total": 0.0,
               "ft/rollout/task_unrecovered_total": 0.0,
               "ft/rollout/stale_responses_total": 0.0,
+              "ft/weight_sync/retries_total": 0.0,
+              "ft/weight_sync/pending_excluded_total": 0.0,
               "ft/rejoin/promoted_total": 0.0,
               "ft/rejoin/bring_up_failures_total": 0.0,
           },

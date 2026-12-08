@@ -1522,7 +1522,8 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
   def fault_tolerance_metrics(self) -> dict[str, float]:
     """Returns rollout fleet gauges and cumulative fault-tolerance counters."""
     metrics = self._fault_tolerance_manager.metrics(
-        rollout_session=self._rollout_session
+        rollout_session=self._rollout_session,
+        weight_sync_coordinator=self._weight_sync_coordinator,
     )
     metrics["ft/rollout/evicted_release_skips_total"] = float(
         self._evicted_release_skips_total

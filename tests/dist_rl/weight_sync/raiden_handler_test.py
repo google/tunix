@@ -863,8 +863,136 @@ class RaidenHandlerTest(absltest.TestCase):
           src_units=[SRC], dst_units=[DST], expected_block_count=4
       )
 
-  def test_failed_status_is_known_failure(self):
-    self._register_both()
+  def _register_host_staged_both(self):
+    self.handler.register_work_unit(make_metadata(SRC))
+    self.handler.register_work_unit(make_metadata(DST, auto_h2d=False))
+
+  def test_failed_status_is_known_failure_for_host_staged_destination(self):
+    self._register_host_staged_both()
+    self.controller.get_transfer_status.return_value = (
+        raiden_handler.controller_service_pb2.GetTransferStatusResponse.STATUS_FAILED
+    )
+
+    result = self.handler.transfer(
+        src_units=[SRC], dst_units=[DST], expected_block_count=4
+    )
+
+    self.assertFalse(result.success)
+    self.assertEqual(result.message, "transfer reported STATUS_FAILED")
+
+  def test_failed_status_with_in_place_destination_is_outcome_unknown(self):
+    for auto_h2d in (True, None):
+      with self.subTest(auto_h2d=auto_h2d):
+        self.handler.register_work_unit(make_metadata(SRC))
+        self.handler.register_work_unit(make_metadata(DST, auto_h2d=auto_h2d))
+        self.controller.get_transfer_status.return_value = (
+            raiden_handler.controller_service_pb2.GetTransferStatusResponse.STATUS_FAILED
+        )
+
+        with self.assertRaisesRegex(
+            weight_sync.TransferOutcomeUnknownError, "sampler"
+        ) as ctx:
+          self.handler.transfer(
+              src_units=[SRC], dst_units=[DST], expected_block_count=4
+          )
+        self.assertIsNone(ctx.exception.__cause__)
+
+  def test_exception_with_status_failed_and_in_place_destination_is_outcome_unknown(
+      self,
+  ):
+    for auto_h2d in (True, None):
+      with self.subTest(auto_h2d=auto_h2d):
+        self.handler.register_work_unit(make_metadata(SRC))
+        self.handler.register_work_unit(make_metadata(DST, auto_h2d=auto_h2d))
+        wait_exc = RuntimeError("mid-stream peer reset")
+        self.controller.start_transfer.side_effect = None
+        self.controller.start_transfer.return_value = _FakeFuture(exc=wait_exc)
+        self.controller.get_transfer_status.return_value = (
+            raiden_handler.controller_service_pb2.GetTransferStatusResponse.STATUS_FAILED
+        )
+
+        with self.assertRaisesRegex(
+            weight_sync.TransferOutcomeUnknownError, "sampler"
+        ) as ctx:
+          self.handler.transfer(
+              src_units=[SRC], dst_units=[DST], expected_block_count=4
+          )
+        self.assertIs(ctx.exception.__cause__, wait_exc)
+
+  def test_status_failed_with_mixed_host_staged_and_in_place_dsts_is_outcome_unknown(
+      self,
+  ):
+    dst_in_place = WorkUnitId(
+        job_name="sampler-in-place",
+        job_replica_id="0",
+        data_name="weights",
+        data_replica_idx=5,
+    )
+    self._register_host_staged_both()
+    self.handler.register_work_unit(make_metadata(dst_in_place, auto_h2d=True))
+    self.controller.get_transfer_status.return_value = (
+        raiden_handler.controller_service_pb2.GetTransferStatusResponse.STATUS_FAILED
+    )
+
+    with self.assertRaisesRegex(
+        weight_sync.TransferOutcomeUnknownError, "sampler-in-place"
+    ):
+      self.handler.transfer(
+          src_units=[SRC],
+          dst_units=[DST, dst_in_place],
+          expected_block_count=4,
+      )
+
+  def test_exception_driving_future_with_status_failed_is_known_failure(self):
+    self._register_host_staged_both()
+    wait_exc = RuntimeError("destination peer reset")
+    future = _FakeFuture(exc=wait_exc)
+    self.controller.start_transfer.side_effect = None
+    self.controller.start_transfer.return_value = future
+    self.controller.get_transfer_status.return_value = (
+        raiden_handler.controller_service_pb2.GetTransferStatusResponse.STATUS_FAILED
+    )
+
+    with mock.patch.object(raiden_handler.logging, "warning") as mock_warn:
+      result = self.handler.transfer(
+          src_units=[SRC], dst_units=[DST], expected_block_count=4
+      )
+
+    self.assertFalse(result.success)
+    self.assertIn("STATUS_FAILED", result.message)
+    self.assertIn("destination peer reset", result.message)
+    mock_warn.assert_called_once()
+    self.assertIs(mock_warn.call_args.kwargs["exc_info"], wait_exc)
+
+  def test_exception_driving_future_empty_message_with_status_failed_uses_repr(
+      self,
+  ):
+    self._register_host_staged_both()
+    future = _FakeFuture(exc=RuntimeError())
+    self.controller.start_transfer.side_effect = None
+    self.controller.start_transfer.return_value = future
+    self.controller.get_transfer_status.return_value = (
+        raiden_handler.controller_service_pb2.GetTransferStatusResponse.STATUS_FAILED
+    )
+
+    result = self.handler.transfer(
+        src_units=[SRC], dst_units=[DST], expected_block_count=4
+    )
+
+    self.assertFalse(result.success)
+    self.assertEqual(
+        result.message, "transfer reported STATUS_FAILED: RuntimeError()"
+    )
+
+  def test_exception_waiting_on_another_driver_with_status_failed_is_known_failure(
+      self,
+  ):
+    self._register_host_staged_both()
+    future = _FakeFuture(
+        already_started=True, exc=RuntimeError("peer crashed mid-transfer")
+    )
+    self.controller.start_transfer.side_effect = None
+    self.controller.start_transfer.return_value = future
     self.controller.get_transfer_status.return_value = (
         raiden_handler.controller_service_pb2.GetTransferStatusResponse.STATUS_FAILED
     )
@@ -875,6 +1003,73 @@ class RaidenHandlerTest(absltest.TestCase):
 
     self.assertFalse(result.success)
     self.assertIn("STATUS_FAILED", result.message)
+    self.assertIn("peer crashed mid-transfer", result.message)
+
+  def test_exception_driving_future_with_non_failed_status_is_outcome_unknown(
+      self,
+  ):
+    status_pb = raiden_handler.controller_service_pb2.GetTransferStatusResponse
+    for status in (
+        status_pb.STATUS_COMPLETED,
+        status_pb.STATUS_IN_PROGRESS,
+        status_pb.STATUS_NOT_STARTED,
+    ):
+      with self.subTest(status=status):
+        self._register_host_staged_both()
+        wait_exc = RuntimeError("waiter lost RPC")
+        self.controller.start_transfer.side_effect = None
+        self.controller.start_transfer.return_value = _FakeFuture(exc=wait_exc)
+        self.controller.get_transfer_status.return_value = status
+
+        with self.assertRaises(weight_sync.TransferOutcomeUnknownError) as ctx:
+          self.handler.transfer(
+              src_units=[SRC], dst_units=[DST], expected_block_count=4
+          )
+        self.assertIs(ctx.exception.__cause__, wait_exc)
+
+  def test_exception_driving_future_and_status_query_failure_is_outcome_unknown(
+      self,
+  ):
+    self._register_host_staged_both()
+    future = _FakeFuture(exc=RuntimeError("wait boom"))
+    status_exc = ConnectionError("status channel reset")
+    self.controller.start_transfer.side_effect = None
+    self.controller.start_transfer.return_value = future
+    self.controller.get_transfer_status.side_effect = status_exc
+
+    with self.assertRaises(weight_sync.TransferOutcomeUnknownError) as ctx:
+      self.handler.transfer(
+          src_units=[SRC], dst_units=[DST], expected_block_count=4
+      )
+    self.assertIs(ctx.exception.__cause__, status_exc)
+    self.assertIn("wait boom", str(ctx.exception))
+
+  def test_shutdown_signals_while_waiting_are_not_swallowed(self):
+    for exc_type in (KeyboardInterrupt, SystemExit):
+      with self.subTest(exc_type=exc_type.__name__):
+        self._register_host_staged_both()
+        self.controller.get_transfer_status.reset_mock()
+        self.controller.start_transfer.side_effect = None
+        self.controller.start_transfer.return_value = _FakeFuture(
+            exc=exc_type()
+        )
+
+        with self.assertRaises(exc_type):
+          self.handler.transfer(
+              src_units=[SRC], dst_units=[DST], expected_block_count=4
+          )
+        self.controller.get_transfer_status.assert_not_called()
+
+  def test_shutdown_signals_on_status_query_are_not_swallowed(self):
+    for exc_type in (KeyboardInterrupt, SystemExit):
+      with self.subTest(exc_type=exc_type.__name__):
+        self._register_host_staged_both()
+        self.controller.get_transfer_status.side_effect = exc_type()
+
+        with self.assertRaises(exc_type):
+          self.handler.transfer(
+              src_units=[SRC], dst_units=[DST], expected_block_count=4
+          )
 
 
 if __name__ == "__main__":

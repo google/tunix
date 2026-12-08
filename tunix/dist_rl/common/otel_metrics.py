@@ -59,6 +59,9 @@ FT_DEGRADED_KEYS: tuple[tuple[str, str], ...] = (
 FT_EVENT_KEYS: tuple[tuple[str, str], ...] = (
     ("task_retry", "ft/rollout/task_retries_total"),
     ("session_eviction", "ft/evictions_total/task_session"),
+    ("weight_sync_eviction", "ft/evictions_total/weight_sync"),
+    ("weight_sync_retry", "ft/weight_sync/retries_total"),
+    ("weight_sync_pending_excluded", "ft/weight_sync/pending_excluded_total"),
     ("rejoin_promoted", "ft/rejoin/promoted_total"),
     ("bring_up_failure", "ft/rejoin/bring_up_failures_total"),
     ("task_unrecovered", "ft/rollout/task_unrecovered_total"),

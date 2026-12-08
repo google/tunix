@@ -358,6 +358,60 @@ class VllmSamplerTest(absltest.TestCase):
     self.assertTrue(res_abort)
     status_2 = asyncio.run(self.sampler.get_weight_sync_status())
     self.assertEqual(status_2.get("phase"), "aborted")
+    self.assertFalse(self.sampler.serving_corrupted)
+    self.assertFalse(self.sampler.has_uncommitted_mutation)
+
+  def test_abort_after_weight_sync_latches_serving_corrupted_without_resume(
+      self,
+  ):
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # start_weight_update
+        [{"tensor": 1.0}],  # raiden_h2d
+        [],  # refresh_model_state_leaves
+    ]
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=1, extra_config={"req_id": "r1", "uuid": 1}
+    )
+    asyncio.run(self.sampler.pre_weight_sync(sync_req))
+    asyncio.run(self.sampler.weight_sync(sync_req))
+    self.assertTrue(self.sampler.has_uncommitted_mutation)
+    self.assertFalse(self.sampler.serving_corrupted)
+
+    self.mock_engine.resume_generation.reset_mock()
+    with self.assertRaisesRegex(RuntimeError, "uncommitted in-place"):
+      asyncio.run(self.sampler.abort_weight_sync(sync_req))
+
+    self.assertTrue(self.sampler.serving_corrupted)
+    self.mock_engine.resume_generation.assert_not_called()
+    next_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=2, extra_config={"req_id": "r2", "uuid": 2}
+    )
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      asyncio.run(self.sampler.pre_weight_sync(next_req))
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      asyncio.run(self.sampler.weight_sync(next_req))
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      asyncio.run(self.sampler.post_weight_sync(next_req))
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      asyncio.run(self.sampler.abort_weight_sync(next_req))
+
+  def test_weight_sync_failure_latches_serving_corrupted(self):
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # start_weight_update
+        RuntimeError("H2D transfer interrupted"),  # raiden_h2d
+    ]
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=1, extra_config={"req_id": "r1", "uuid": 1}
+    )
+    asyncio.run(self.sampler.pre_weight_sync(sync_req))
+    with self.assertRaisesRegex(RuntimeError, "H2D transfer interrupted"):
+      asyncio.run(self.sampler.weight_sync(sync_req))
+
+    self.assertTrue(self.sampler.serving_corrupted)
+    self.mock_engine.resume_generation.reset_mock()
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      asyncio.run(self.sampler.abort_weight_sync(sync_req))
+    self.mock_engine.resume_generation.assert_not_called()
 
   def test_get_load_info(self):
     self.mock_engine.engine = SimpleNamespace(

@@ -670,6 +670,10 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
         orch_aligned.engine._weight_sync_coordinator._timeouts,  # pylint: disable=protected-access
         aligned_timeouts,
     )
+    self.assertEqual(
+        orch_aligned.engine._weight_sync_coordinator._fault_tolerance_config,  # pylint: disable=protected-access
+        orch_aligned.fault_tolerance_manager.weight_sync_fault_tolerance_config(),
+    )
     orch_aligned.shutdown()
 
   def test_bring_up_workers_skips_drain_check_for_partial_rollout(self):
@@ -1457,6 +1461,13 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
         task_unrecovered_total=1,
         stale_responses_total=4,
     )
+    mock_coordinator = mock.MagicMock(
+        spec=weight_sync_coordinator.WeightSyncCoordinator,
+        retries_total=5,
+        pending_excluded_total=2,
+    )
+    h_ws_evict = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("ws-evict-0", [datatypes.Role.ROLLOUT], h_ws_evict)
     ftm = fault_tolerance_manager.FaultToleranceManager(
         registry,
         config=datatypes.FaultToleranceConfig(
@@ -1465,10 +1476,16 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
             min_active_rollout_grace_s=60.0,
         ),
     )
+    ftm.on_weight_sync_destination_failed(
+        h_ws_evict, RuntimeError("weight sync failed")
+    )
     ftm.set_staging_slot_floor(lambda targets: len(targets) * 10, 20)
     emitter = otel_metrics.FaultToleranceOtelMetrics(
         lambda: {
-            **ftm.metrics(rollout_session=mock_session),
+            **ftm.metrics(
+                rollout_session=mock_session,
+                weight_sync_coordinator=mock_coordinator,
+            ),
             "ft/rollout/evicted_release_skips_total": 2.0,
         },
         meter_provider=self.provider,
@@ -1502,6 +1519,9 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
       self.assertEqual(events["task_unrecovered"], 1.0)
       self.assertEqual(events["stale_response"], 4.0)
       self.assertEqual(events["evicted_release_skip"], 2.0)
+      self.assertEqual(events["weight_sync_eviction"], 1.0)
+      self.assertEqual(events["weight_sync_retry"], 5.0)
+      self.assertEqual(events["weight_sync_pending_excluded"], 2.0)
 
       # Dropping active-1 breaches both ratio (0.5 < 0.75) and slots (10 < 20).
       registry.unregister("active-1")

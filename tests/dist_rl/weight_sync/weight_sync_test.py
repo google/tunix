@@ -402,6 +402,9 @@ def _trainer_process_fn(
         conn.send(("ok", res))
       except Exception as e:  # pylint: disable=broad-exception-caught
         conn.send(("error", str(e)))
+    elif cmd == "get_params":
+      flat = _to_flat_dict(nnx.state(trainer.model))
+      conn.send(("ok", {k: np.asarray(v.value) for k, v in flat.items()}))
     elif cmd == "stop":
       break
     else:
@@ -413,9 +416,16 @@ def _rollout_process_fn(
     model_config_kwargs: dict[str, Any],
     sampler_type: str,
     adapter_config_kwargs: dict[str, Any],
+    server_id: str | None = None,
+    auto_h2d: bool = True,
 ):
   model_config = test_common.ModelConfig(**model_config_kwargs)
-  delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate()
+  delegate_kwargs: dict[str, Any] = {"auto_h2d": auto_h2d}
+  if server_id is not None:
+    delegate_kwargs["server_id"] = server_id
+  delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+      **delegate_kwargs
+  )
   adapter_config = RolloutConfig(**adapter_config_kwargs)
 
   if sampler_type == "vanilla":
@@ -424,7 +434,7 @@ def _rollout_process_fn(
         jnp.zeros((1, 4), dtype=jnp.int32), jnp.zeros((1, 4), dtype=jnp.int32)
     )
     adapter = vanilla_sampler.VanillaSampler(
-        server_id="vanilla_sampler_coord_0",
+        server_id=server_id or "vanilla_sampler_coord_0",
         transformer=vanilla_model,
         tokenizer=test_common.MockVocab(),
         config=adapter_config,
@@ -433,7 +443,7 @@ def _rollout_process_fn(
   else:
     mock_vllm_sampler = MockVllmSampler(model_config, rngs=nnx.Rngs(1))
     adapter = inprocess_vllm_sampler.InprocessVllmSampler(
-        server_id="vllm_sampler_coord_0",
+        server_id=server_id or "vllm_sampler_coord_0",
         tokenizer=test_common.MockVocab(),
         config=adapter_config,
         raiden_sync_delegate=delegate,
@@ -492,6 +502,9 @@ def _rollout_process_fn(
         conn.send(("error", str(e)))
     elif cmd == "is_bounded":
       conn.send(("ok", delegate.is_bounded()))
+    elif cmd == "get_params":
+      flat = _to_flat_dict(adapter.transformer_state)
+      conn.send(("ok", {k: np.asarray(v.value) for k, v in flat.items()}))
     elif cmd == "stop":
       break
     else:
@@ -521,10 +534,10 @@ class _WorkerProcess:
     non-daemon children without a timeout.
 
   Requests block the calling thread, including the event loop when the async
-  proxies below issue them. That suits these tests, whose coordinator drives
-  one source and one destination through one phase at a time, but it also
-  means the coordinator's own asyncio phase deadlines cannot fire while a
-  request is pending; the reply deadline is what bounds it.
+  proxies below issue them. That suits these tests, where the coordinator
+  drives small toy worker processes one phase at a time, but it also means the
+  coordinator's own asyncio phase deadlines cannot fire while a request is
+  pending; the reply deadline is what bounds it.
   """
 
   def __init__(
@@ -966,6 +979,146 @@ class WeightSyncE2ETest(absltest.TestCase):
       self.assertEqual(coordinator.last_committed_version, 1)
     except weight_sync_coordinator.WeightSyncError as e:
       self.fail(f"WeightSync failed with issues: {e.result.failures}")
+
+  @absltest.skipIf(
+      raiden_synchronizer._ws_lib is None,
+      "Requires TPU Raiden C++ extension (_ws_lib)",
+  )
+  def test_raiden_mode_multiprocess_transfer_failure_evicts_and_retries(self):
+    """Kills a rollout process before Raiden transfer and verifies recovery."""
+    model_config_dict = dataclasses.asdict(self.model_config)
+    sampler_type = "vanilla"
+    adapter_config = RolloutConfig(
+        kv_cache_size=64,
+        weight_sync_mode=WeightSyncMode.RAIDEN,
+    )
+    adapter_config_dict = dataclasses.asdict(adapter_config)
+
+    rollout_proc_0 = _WorkerProcess(
+        "rollout_proc_0",
+        _rollout_process_fn,
+        model_config_dict,
+        sampler_type,
+        adapter_config_dict,
+        "vanilla_sampler_ft_0",
+        False,  # auto_h2d
+    )
+    self.addCleanup(rollout_proc_0.shutdown)
+    rollout_proc_1 = _WorkerProcess(
+        "rollout_proc_1",
+        _rollout_process_fn,
+        model_config_dict,
+        sampler_type,
+        adapter_config_dict,
+        "vanilla_sampler_ft_1",
+        False,  # auto_h2d
+    )
+    self.addCleanup(rollout_proc_1.shutdown)
+
+    target_state = rollout_proc_0.request("get_target_state")
+    trainer_proc = _WorkerProcess(
+        "trainer_proc_0",
+        _trainer_process_fn,
+        model_config_dict,
+        sampler_type,
+        target_state,
+    )
+    self.addCleanup(trainer_proc.shutdown)
+
+    trainer_proxy = RemoteTrainerWorker(trainer_proc)
+    rollout_proxy_0 = RemoteRolloutWorker(rollout_proc_0)
+    rollout_proxy_1 = RemoteRolloutWorker(rollout_proc_1)
+
+    prepare_calls = 0
+    release_calls = 0
+    orig_prepare = trainer_proxy.prepare_weight_sync
+    orig_release = trainer_proxy.release_weight_sync
+
+    async def spy_prepare(*args, **kwargs):
+      nonlocal prepare_calls
+      prepare_calls += 1
+      return await orig_prepare(*args, **kwargs)
+
+    async def spy_release(*args, **kwargs):
+      nonlocal release_calls
+      release_calls += 1
+      return await orig_release(*args, **kwargs)
+
+    trainer_proxy.prepare_weight_sync = spy_prepare
+    trainer_proxy.release_weight_sync = spy_release
+
+    registry = worker_registry.WorkerRegistry()
+    self.addCleanup(registry.close)
+    registry.register(trainer_proxy)
+    registry.register(rollout_proxy_0)
+    registry.register(rollout_proxy_1)
+    for wid in registry.worker_ids():
+      worker_registry_testing.set_status(
+          registry, wid, worker_registry.AdmissionStatus.ACTIVE
+      )
+
+    handler = raiden_handler.RaidenHandler(port=0)
+    self.addCleanup(handler.close)
+
+    transfer_results: list[weight_sync.TransferResult] = []
+    orig_transfer = handler.transfer
+
+    def kill_worker_1_before_first_transfer(*args, **kwargs):
+      if not transfer_results:
+        rollout_proc_1.process.kill()
+        rollout_proc_1.process.join(_WORKER_STOP_GRACE_SECS)
+      res = orig_transfer(*args, **kwargs)
+      transfer_results.append(res)
+      return res
+
+    handler.transfer = kill_worker_1_before_first_transfer
+
+    evicted: list[str] = []
+
+    def evict(handle, exc):
+      del exc
+      wid = registry.unregister_handle(handle)
+      if wid is not None:
+        evicted.append(wid)
+
+    coordinator = weight_sync_coordinator.WeightSyncCoordinator(
+        registry=registry,
+        handler=handler,
+        auto_h2d=False,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=evict,
+        ),
+    )
+
+    trainer_params = trainer_proc.request("get_params")
+    initial_rollout_params = rollout_proc_0.request("get_params")
+    self.assertEqual(set(initial_rollout_params), set(trainer_params))
+    self.assertGreater(len(trainer_params), 1)
+    self.assertTrue(
+        any(
+            not np.array_equal(initial_rollout_params[k], trainer_params[k])
+            for k in trainer_params
+        )
+    )
+    result = asyncio.run(coordinator.sync(policy_version=1))
+    self.assertIs(result.state, weight_sync_coordinator.RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(coordinator.last_committed_version, 1)
+    self.assertIsNone(coordinator.poisoned)
+    self.assertEqual(evicted, ["rollout_proc_1"])
+    self.assertIn("rollout_proc_0", registry)
+    self.assertNotIn("rollout_proc_1", registry)
+    self.assertLen(transfer_results, 2)
+    self.assertFalse(transfer_results[0].success)
+    self.assertRegex(transfer_results[0].message, r"STATUS_FAILED: \S")
+    self.assertTrue(transfer_results[1].success)
+    self.assertEqual(prepare_calls, 1)
+    self.assertEqual(release_calls, 1)
+    synced_rollout_params = rollout_proc_0.request("get_params")
+    self.assertEqual(set(synced_rollout_params), set(trainer_params))
+    for name, expected in trainer_params.items():
+      np.testing.assert_array_equal(synced_rollout_params[name], expected)
 
   @absltest.skipIf(
       raiden_synchronizer._ws_lib is None,

@@ -281,14 +281,19 @@ class FaultToleranceConfig:
       `min_active_rollout_ratio` is ignored). Known limitations when `True`:
       weight_sync: `TaskSession` detects failures only on workers holding
         in-flight tasks, so a rollout worker that dies with none (after its last
-        delivery and before or during the next weight-sync round) is noticed
-        only by the next weight-sync round, which fails and aborts the program,
-        as with `enabled=False`. If the worker restarts and re-registers through
-        discovery before that round starts, it re-enters `REGISTERED` ->
-        `PENDING_WEIGHT_SYNC` and rejoins without failing the round (provided at
-        least one rollout worker is `ACTIVE` or `PENDING_WEIGHT_SYNC` when the
-        round starts). TODO(b/577214994): Add weight-sync fault tolerance after
-        the weight-sync redesign.
+        delivery and before or during the next weight-sync round) is noticed by
+        `WeightSyncCoordinator` during pre-quiesce setup, mid-round phases
+        (`pre_weight_sync`, transfer, H2D `weight_sync`, `post_weight_sync`), or
+        the post-transfer liveness probe (`auto_h2d=False`), evicted, and
+        retried up to `max_weight_sync_retries` times (or fast-forwarded if all
+        surviving participants already committed). Under `WeightSyncMode.RAIDEN`
+        with `auto_h2d=True`, a failed transfer after `pre_weight_sync` parks in
+        `UNKNOWN_TRANSFER_STATE` (refusing rollback and keeping the coordinator
+        poisoned because streaming chunks may have mutated live HBM before
+        `weight_sync`); during `weight_sync` (H2D), in-place destinations
+        (`RaidenWeightSyncDelegate` and `VllmSampler`) latch uncommitted HBM
+        mutations and reject `abort_weight_sync`, so healthy siblings cannot
+        roll back cleanly and still require restart.
       sampler_errors: Detects worker failures only via transport errors (e.g.
         process exit or unreachability). If the worker process stays up, a hung
         generation never returns (the first turn has no episode timeout) and
@@ -307,6 +312,14 @@ class FaultToleranceConfig:
       a task is re-dispatched only after its worker is evicted,
       `max_task_retries` also bounds the number of workers a single request can
       evict; defaults to `1`.
+    max_weight_sync_retries: Maximum number of times a failed weight-sync round
+      is retried after evicting failed destinations (or excluding unpromoted
+      `PENDING_WEIGHT_SYNC` destinations after an unattributed `ABORTED` round);
+      defaults to `1`. Applies regardless of `enabled`: when `enabled=False`,
+      only unpromoted `PENDING_WEIGHT_SYNC` destinations are evictable so a
+      broken newcomer cannot block `ACTIVE` workers, while any `ACTIVE` failure
+      still aborts the round. Failed evictable destinations are still evicted
+      even when `max_weight_sync_retries=0` or the retry budget is exhausted.
     poll_retry_budget_s: Optional override for the maximum wall-clock duration
       in seconds to retry transient `poll_responses` errors (and cap in-place
       `dispatch_task` retry backoff when `enabled=True`) on a rollout worker
@@ -342,6 +355,7 @@ class FaultToleranceConfig:
 
   enabled: bool = True
   max_task_retries: int = 1
+  max_weight_sync_retries: int = 1
   poll_retry_budget_s: float | None = None
   min_active_rollout_ratio: float | None = 0.5
   min_active_rollout_grace_s: float = 900.0
@@ -350,6 +364,18 @@ class FaultToleranceConfig:
     if self.max_task_retries < 0:
       raise ValueError(
           f"max_task_retries must be >= 0, got {self.max_task_retries}"
+      )
+    if isinstance(self.max_weight_sync_retries, bool) or not isinstance(
+        self.max_weight_sync_retries, int
+    ):
+      raise TypeError(
+          "max_weight_sync_retries must be an int, got"
+          f" {self.max_weight_sync_retries!r}"
+      )
+    if self.max_weight_sync_retries < 0:
+      raise ValueError(
+          "max_weight_sync_retries must be >= 0, got"
+          f" {self.max_weight_sync_retries}"
       )
     if self.poll_retry_budget_s is not None and self.poll_retry_budget_s < 0.0:
       raise ValueError(
