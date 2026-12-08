@@ -32,6 +32,15 @@ Usage:
   # Or render static JSON to a file:
   python -m tunix.dist_rl.distributed.deployment.otel_dashboard \
       --run_id=run_20260101_000000 --output=/tmp/dashboard.json
+
+External environment extension recipe:
+
+  1. Define external `otel_registry.InstrumentSpec(role="env", ...)` entries.
+  2. Call `ensure_dashboard` with a distinct `display_name`, `project`, and
+     `specs=(*otel_registry.registered_specs(), *extra_specs)` so the default
+     Tunix template is preserved.
+  3. Pass the returned `dashboard_id` and `project` via
+     `otel_config.dashboard_id` and `otel_config.dashboard_project`.
 """
 
 from __future__ import annotations
@@ -470,7 +479,17 @@ def ensure_dashboard(
   Returns:
     `(dashboard_id, resolved_project, action)` where `action` is `"created"`,
     `"reused"`, or `"updated"`.
+
+  Raises:
+    ValueError: If `specs` is provided while `display_name` is
+      `DEFAULT_DISPLAY_NAME`, which would overwrite the shared default template.
   """
+  if specs is not None and display_name == DEFAULT_DISPLAY_NAME:
+    raise ValueError(
+        "Custom `specs` require a distinct `display_name` (got"
+        f" {DEFAULT_DISPLAY_NAME!r}) to avoid overwriting the shared default"
+        " dashboard template."
+    )
   resolved_project = _resolve_project(project, run_cmd=run_cmd)
   desired = render_dashboard(
       display_name=display_name,
