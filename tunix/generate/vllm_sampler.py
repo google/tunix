@@ -382,17 +382,18 @@ def _engine_parallelism_sizes(config: VllmConfig) -> Tuple[int, int, int]:
 def _configure_parallelism_env(config: VllmConfig) -> None:
   """Sets tpu-inference's `NEW_MODEL_DESIGN` and `TPU_MULTIPROCESS_DP`.
 
-  Both follow the engine's resolved data parallelism (not a global one) and
-  are set explicitly, so a stale value in the environment cannot win. The
-  engine is host-local when its mesh holds only this process's devices in a
+  Both follow the engine's resolved parallelism (not a global one) and are set
+  explicitly, so a stale value in the environment cannot win. The engine is
+  host-local when its mesh holds only this process's devices in a
   multi-process job, i.e. every process runs its own engine.
 
-  * dp > 1: `NEW_MODEL_DESIGN=1`, tpu-inference's data-parallel mesh. That
-    mesh is built with `mesh_utils.create_device_mesh`, which reorders the
-    devices, so the order of `config.mesh` is not applied: a warning says so
-    for `device_order="ici_ring"`, an info log for any other order (or None)
-    of a host-local engine.
-  * dp == 1 and the caller ordered the devices (a host-local engine, or a
+  * dp > 1, ep > 1 or attention DP: `NEW_MODEL_DESIGN=1`. tpu-inference needs
+    it for all three: its 2D mesh (`NEW_MODEL_DESIGN=0`) has dp x tp devices
+    and no expert or attention-DP axis. tpu-inference then builds its own
+    mesh, so the order of `config.mesh` is not applied: a warning says so for
+    `device_order="ici_ring"`, an info log for any other order (or None) of a
+    host-local engine.
+  * Otherwise, when the caller ordered the devices (a host-local engine, or a
     `device_order` hint): `NEW_MODEL_DESIGN=0`, so tpu-inference's 2D mesh
     keeps the order of `device_indexes`.
   * A host-local engine also gets `TPU_MULTIPROCESS_DP=0`: tpu-inference's
@@ -405,7 +406,8 @@ def _configure_parallelism_env(config: VllmConfig) -> None:
   Args:
     config: The sampler config.
   """
-  _, dp, _ = _engine_parallelism_sizes(config)
+
+  _, dp, ep = _engine_parallelism_sizes(config)
   is_host_local = (
       config.mesh is not None
       and not config.mesh.is_multi_process
@@ -413,25 +415,28 @@ def _configure_parallelism_env(config: VllmConfig) -> None:
   )
   if is_host_local:
     os.environ["TPU_MULTIPROCESS_DP"] = "0"
-  if dp > 1:
+  if dp > 1 or ep > 1 or config.enable_dp_attention:
     os.environ["NEW_MODEL_DESIGN"] = "1"
+    sizes = (
+        f"data_parallel_size={dp}, expert_parallel_size={ep},"
+        f" enable_dp_attention={config.enable_dp_attention}"
+    )
     if config.device_order == "ici_ring":
       logging.warning(
           "VllmConfig.device_order='ici_ring' is not applied to the vLLM"
-          " engine: with data_parallel_size=%d, tpu-inference runs"
-          " NEW_MODEL_DESIGN=1 and rebuilds its mesh with"
+          " engine: with %s, tpu-inference runs NEW_MODEL_DESIGN=1 and"
+          " builds its own mesh with"
           " jax.experimental.mesh_utils.create_device_mesh, which reorders"
           " the devices.",
-          dp,
+          sizes,
       )
     elif is_host_local:
       logging.info(
           "tpu-inference builds its own mesh for this host-local vLLM"
-          " engine: with data_parallel_size=%d it runs NEW_MODEL_DESIGN=1"
-          " and calls jax.experimental.mesh_utils.create_device_mesh, so"
-          " the device order of VllmConfig.mesh (device_order=%r) is not"
-          " applied.",
-          dp,
+          " engine: with %s it runs NEW_MODEL_DESIGN=1 and calls"
+          " jax.experimental.mesh_utils.create_device_mesh, so the device"
+          " order of VllmConfig.mesh (device_order=%r) is not applied.",
+          sizes,
           config.device_order,
       )
   elif is_host_local or config.device_order is not None:
