@@ -659,6 +659,169 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
           ["rollout_0"],
       )
 
+  def test_pre_quiesce_bind_failure_with_ft_enabled_evicts_and_retries_on_survivor(
+      self,
+  ) -> None:
+    with fake_cluster.FakeClusterHarness(
+        num_rollout_workers=2,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            max_task_retries=1,
+            max_weight_sync_retries=1,
+            poll_retry_budget_s=0.25,
+        ),
+    ) as harness:
+      harness.orchestrator.bring_up_workers()
+      gate = fault_injection.FaultGate()
+      harness.injector.on(
+          "rollout_1",
+          "bind_weight_sync",
+          fault_injection.Block(gate),
+          times=1,
+      )
+      program = harness.build_program(
+          num_prompts=2,
+          max_steps=1,
+          num_generations=2,
+          mini_batch_size=2,
+          sync_weights=True,
+          precompile_trainer=False,
+      )
+      future = harness.start_program(program, bring_up=False)
+      self.assertTrue(gate.entered.wait(timeout=30.0))
+      harness.stop_worker_server("rollout_1", grace=0.0)
+      gate.release()
+      future.result(timeout=60.0)
+
+      self.assertEqual(harness.fake_trainer.step_count, 1)
+      registry = harness.orchestrator.registry
+      self.assertNotIn("rollout_1", registry)
+      self.assertEqual(
+          [info.worker_id for info in registry.infos(datatypes.Role.ROLLOUT)],
+          ["rollout_0"],
+      )
+      self.assertEqual(harness.samplers["rollout_0"].policy_version, 1)
+      self.assertEqual(
+          harness.rollout_workers["rollout_0"].state,
+          datatypes.WorkerState.READY,
+      )
+
+  def test_pending_weight_sync_rejoin_failure_during_sync_evicts_newcomer_and_completes_step(
+      self,
+  ) -> None:
+    with fake_cluster.FakeClusterHarness(
+        num_rollout_workers=2,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=False),
+    ) as harness:
+      self.assertFalse(harness.fault_tolerance_config.enabled)
+      harness.orchestrator.bring_up_workers()
+      registry = harness.orchestrator.registry
+
+      # Stage rollout_1 as a rejoined PENDING_WEIGHT_SYNC newcomer, then crash
+      # it mid-quiesce (`pre_weight_sync`). Even with enabled=False, the
+      # coordinator rolls back rollout_0, evicts the failed newcomer, and
+      # retries weight sync on surviving rollout_0.
+      harness.restart_worker(
+          "rollout_1", same_port=False, override=False, re_register=True
+      )
+      _wait_until(
+          lambda: (
+              registry.status("rollout_1")
+              == worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC
+          ),
+          desc="rejoined rollout_1 to reach PENDING_WEIGHT_SYNC",
+      )
+
+      pre_gate = fault_injection.FaultGate()
+      harness.injector.on(
+          "rollout_1",
+          "pre_weight_sync",
+          fault_injection.Block(pre_gate),
+          times=1,
+      )
+      program = harness.build_program(
+          num_prompts=2,
+          max_steps=1,
+          num_generations=2,
+          mini_batch_size=2,
+          sync_weights=True,
+          precompile_trainer=False,
+      )
+      future = harness.start_program(program, bring_up=False)
+      self.assertTrue(pre_gate.entered.wait(timeout=30.0))
+      harness.stop_worker_server("rollout_1", grace=0.0)
+      pre_gate.release()
+
+      future.result(timeout=60.0)
+
+      self.assertEqual(harness.fake_trainer.step_count, 1)
+      self.assertNotIn("rollout_1", registry)
+      self.assertEqual(
+          [info.worker_id for info in registry.infos(datatypes.Role.ROLLOUT)],
+          ["rollout_0"],
+      )
+      self.assertEqual(harness.samplers["rollout_0"].policy_version, 1)
+      self.assertEqual(
+          harness.rollout_workers["rollout_0"].state,
+          datatypes.WorkerState.READY,
+      )
+
+  def test_active_rollout_crash_mid_post_weight_sync_evicts_and_fast_forwards_survivor(
+      self,
+  ) -> None:
+    with fake_cluster.FakeClusterHarness(
+        num_rollout_workers=2,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            max_task_retries=1,
+            max_weight_sync_retries=0,
+            poll_retry_budget_s=0.25,
+        ),
+    ) as harness:
+      harness.orchestrator.bring_up_workers()
+      post_gate = fault_injection.FaultGate()
+      harness.injector.on(
+          "rollout_1",
+          "post_weight_sync",
+          fault_injection.Block(post_gate),
+          times=1,
+      )
+      program = harness.build_program(
+          num_prompts=2,
+          max_steps=1,
+          num_generations=2,
+          mini_batch_size=2,
+          sync_weights=True,
+          precompile_trainer=False,
+      )
+      future = harness.start_program(program, bring_up=False)
+      self.assertTrue(post_gate.entered.wait(timeout=30.0))
+      # Wait until rollout_0 commits while rollout_1 is blocked in post.
+      _wait_until(
+          lambda: (
+              harness.rollout_workers["rollout_0"].state
+              == datatypes.WorkerState.READY
+          ),
+          desc="rollout_0 to commit while rollout_1 is blocked in post",
+      )
+      harness.stop_worker_server("rollout_1", grace=0.0)
+      post_gate.release()
+
+      future.result(timeout=60.0)
+
+      self.assertEqual(harness.fake_trainer.step_count, 1)
+      registry = harness.orchestrator.registry
+      self.assertNotIn("rollout_1", registry)
+      self.assertEqual(
+          [info.worker_id for info in registry.infos(datatypes.Role.ROLLOUT)],
+          ["rollout_0"],
+      )
+      self.assertEqual(harness.samplers["rollout_0"].policy_version, 1)
+      self.assertEqual(
+          harness.rollout_workers["rollout_0"].state,
+          datatypes.WorkerState.READY,
+      )
+
   def test_rollout_capacity_floor_aborts_program_after_sustained_eviction(
       self,
   ) -> None:
@@ -851,7 +1014,10 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
   def test_pre_weight_sync_failure_aborts_all_destinations_and_stops_program(
       self,
   ) -> None:
-    with fake_cluster.FakeClusterHarness(num_rollout_workers=2) as harness:
+    with fake_cluster.FakeClusterHarness(
+        num_rollout_workers=2,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=False),
+    ) as harness:
       harness.injector.on(
           "rollout_1",
           "pre_weight_sync",
@@ -883,7 +1049,10 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
   def test_post_weight_sync_unreachable_poisons_coordinator_as_needs_restart(
       self,
   ) -> None:
-    with fake_cluster.FakeClusterHarness(num_rollout_workers=2) as harness:
+    with fake_cluster.FakeClusterHarness(
+        num_rollout_workers=2,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=False),
+    ) as harness:
       harness.injector.on(
           "rollout_1",
           "post_weight_sync",
@@ -911,7 +1080,10 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
         asyncio.run(program.engine.sync_weights())
 
   def test_post_weight_sync_partial_commit_poisons_coordinator(self) -> None:
-    with fake_cluster.FakeClusterHarness(num_rollout_workers=2) as harness:
+    with fake_cluster.FakeClusterHarness(
+        num_rollout_workers=2,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=False),
+    ) as harness:
       harness.injector.on(
           "rollout_1",
           "post_weight_sync",

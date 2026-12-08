@@ -355,6 +355,9 @@ class ClusterOrchestrator:
           controller_id="auto-coordinator",
           timeouts=self._weight_sync_timeouts,
           auto_h2d=self._weight_sync_auto_h2d,
+          fault_tolerance_config=(
+              self.fault_tolerance_manager.weight_sync_fault_tolerance_config()
+          ),
       )
 
     return distributed_rl_engine.DistributedRLEngine(

@@ -37,6 +37,7 @@ import unittest
 from unittest import mock
 
 from absl.testing import absltest
+import numpy as np
 from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk._logs import export as sdk_logs_export
@@ -438,6 +439,9 @@ class CoordinatorTestBase(absltest.TestCase):
       handler: weight_sync.WeightSyncHandler | None = None,
       meter_provider: sdk_metrics.MeterProvider | None = None,
       otel_logger_provider=None,
+      fault_tolerance_config: (
+          weight_sync_coordinator.WeightSyncFaultToleranceConfig | None
+      ) = None,
   ):
     self.log: list[str] = []
     self.wire = Wire()
@@ -474,6 +478,7 @@ class CoordinatorTestBase(absltest.TestCase):
         auto_h2d=auto_h2d,
         meter_provider=meter_provider,
         otel_logger_provider=otel_logger_provider,
+        fault_tolerance_config=fault_tolerance_config,
     )
     return self.coordinator
 
@@ -746,6 +751,11 @@ class ManifestPreflightTest(CoordinatorTestBase):
     self.assertNotIn("pre", self.phases("sampler"))
     self.assertNotIn("abort", self.phases("sampler"))
     self.assertIsNone(self.coordinator.poisoned)
+    # The mismatch is attributed to the destination that caused it.
+    [report] = ctx.exception.result.workers
+    self.assertEqual(report.worker_id, "sampler")
+    self.assertEqual(report.phase, "preparing")
+    self.assertIn("manifest preflight", report.error)
 
   def test_failure_log_shows_both_manifests(self):
     """Verifies failure logs sample both manifests on mismatch.
@@ -3004,38 +3014,59 @@ class OtelEventLogsTest(CoordinatorTestBase):
 
   def test_call_phase_reconcile_event_ok_flag(self):
     for name, status_reply, expected_ok in (
-        ("cancelled", asyncio.CancelledError(), False),
+        ("cancelled", "cancel_task", False),
+        ("transport_cancelled", "transport_cancel", False),
         ("accepted", {"req_id": "req-1", "uuid": 1, "phase": "prepared"}, True),
     ):
       with self.subTest(name=name):
         exporter, provider = self._make_provider()
         self.make(FakeDestination("s1", []), otel_logger_provider=provider)
-
-        class _StubHandle:
-
-          def __init__(self, reply):
-            self._reply = reply
-
-          async def asubmit(self, method_name, *args):
-            del args
-            if method_name != "get_weight_sync_status":
-              raise RuntimeError("lost reply")
-            if isinstance(self._reply, BaseException):
-              raise self._reply
-            return self._reply
-
         req = datatypes.WeightSyncRequest(
             policy_version=2,
             extra_config={"req_id": "req-1", "uuid": 1, "round_index": 1},
         )
-        coro = self.coordinator._call_phase(  # pylint: disable=protected-access
-            ("s1", _StubHandle(status_reply)), "pre_weight_sync", req, 1.0
-        )
-        if expected_ok:
-          self.assertIsNone(asyncio.run(coro))
-        else:
-          with self.assertRaises(asyncio.CancelledError):
-            asyncio.run(coro)
+
+        async def _run(reply, request=req):
+          entered = asyncio.Event()
+
+          class _StubHandle:
+
+            async def asubmit(self, method_name, *args):
+              del args
+              if method_name != "get_weight_sync_status":
+                raise RuntimeError("lost reply")
+              if reply == "cancel_task":
+                entered.set()
+                await asyncio.Future()
+              if reply == "transport_cancel":
+                fut = asyncio.get_running_loop().create_future()
+                fut.cancel()
+                return await fut
+              return reply
+
+          if reply == "cancel_task":
+            task = asyncio.create_task(
+                self.coordinator._call_phase(  # pylint: disable=protected-access
+                    ("s1", _StubHandle()), "pre_weight_sync", request, 1.0
+                )
+            )
+            await entered.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+              await task
+          elif reply == "transport_cancel":
+            err = await self.coordinator._call_phase(  # pylint: disable=protected-access
+                ("s1", _StubHandle()), "pre_weight_sync", request, 1.0
+            )
+            self.assertIsInstance(err, RuntimeError)
+          else:
+            self.assertIsNone(
+                await self.coordinator._call_phase(  # pylint: disable=protected-access
+                    ("s1", _StubHandle()), "pre_weight_sync", request, 1.0
+                )
+            )
+
+        asyncio.run(_run(status_reply))
         records = [r.log_record for r in exporter.get_finished_logs()]
         pre_done = next(
             r for r in records if r.attributes["tunix.operation"] == "pre_done"
@@ -3067,6 +3098,2437 @@ class OtelEventLogsTest(CoordinatorTestBase):
       result = self.sync(policy_version=1)
     self.assertIs(result.state, RoundState.COMMITTED)
     mock_span.assert_not_called()
+
+
+class PreQuiesceFaultToleranceTest(CoordinatorTestBase):
+
+  def _make_evict_callback(self, evicted: list[str]):
+    def _evict(handle, exc):
+      del exc
+      worker_id = self.registry.unregister_handle(handle)
+      if worker_id is not None:
+        evicted.append(worker_id)
+
+    return _evict
+
+  def test_weight_sync_fault_tolerance_config_validation(self):
+    for bad in (True, False, 1.5, "1"):
+      with self.subTest(bad=bad):
+        with self.assertRaisesRegex(TypeError, "max_retries must be an int"):
+          weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+              max_retries=bad,  # pyrefly: ignore[bad-argument-type]
+              on_destination_failed=lambda h, exc: None,
+          )
+    with self.assertRaisesRegex(ValueError, "max_retries must be >= 0"):
+      weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+          max_retries=-1,
+          on_destination_failed=lambda h, exc: None,
+      )
+    with self.assertRaisesRegex(
+        ValueError, "max_retries > 0 requires on_destination_failed"
+    ):
+      weight_sync_coordinator.WeightSyncFaultToleranceConfig(max_retries=1)
+    for bad_statuses in (
+        "active",
+        b"active",
+        ("pending_weight_sync",),
+        (worker_registry.AdmissionStatus.ACTIVE, "pending_weight_sync"),
+    ):
+      with self.subTest(bad_statuses=bad_statuses):
+        with self.assertRaisesRegex(
+            TypeError, "evictable_statuses must be a collection"
+        ):
+          weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+              evictable_statuses=bad_statuses  # pyrefly: ignore[bad-argument-type]
+          )
+
+  def test_pre_quiesce_bind_failure_attributes_destination(self):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+
+    async def broken_bind():
+      raise ConnectionError("s2 unreachable on bind")
+
+    d2.bind_weight_sync = broken_bind
+    self.make(d1, d2)
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync()
+    reports = {w.worker_id: w for w in ctx.exception.result.workers}
+    self.assertEqual(set(reports), {"s2"})
+    self.assertEqual(reports["s2"].phase, "preparing")
+    self.assertIn("s2 unreachable on bind", reports["s2"].error)
+    self.assertFalse(reports["s2"].needs_restart)
+
+  def test_pre_quiesce_metadata_failure_attributes_destination(self):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+
+    async def broken_metadata():
+      raise ConnectionError("s2 unreachable on metadata")
+
+    d2.get_weight_sync_metadata = broken_metadata
+    self.make(d1, d2)
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync()
+    reports = {w.worker_id: w for w in ctx.exception.result.workers}
+    self.assertEqual(set(reports), {"s2"})
+    self.assertIn("s2 unreachable on metadata", reports["s2"].error)
+
+  def test_pre_quiesce_empty_metadata_attributes_destination(self):
+    d1, d3 = FakeDestination("s1", []), FakeDestination("s3", [])
+
+    async def empty_metadata():
+      return []
+
+    d3.get_weight_sync_metadata = empty_metadata
+    self.make(d1, d3)
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync()
+    reports = {w.worker_id: w for w in ctx.exception.result.workers}
+    self.assertEqual(set(reports), {"s3"})
+    self.assertIn("empty destination metadata", reports["s3"].error)
+
+  def test_pre_quiesce_auto_h2d_mismatch_attributes_destination(self):
+    d1 = FakeDestination("s1", [], auto_h2d=False)
+    d2 = FakeDestination("s2", [], auto_h2d=True)
+    self.make(d1, d2, auto_h2d=False)
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync()
+    reports = {w.worker_id: w for w in ctx.exception.result.workers}
+    self.assertEqual(set(reports), {"s2"})
+    self.assertIn("auto_h2d preflight", reports["s2"].error)
+
+  def test_pre_quiesce_register_work_unit_failure_attributes_destination(self):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    self.make(d1, d2)
+    orig_register = self.handler.register_work_unit
+
+    def fail_on_s2(metadata):
+      if metadata.unit.job_name == "s2":
+        raise RuntimeError("s2 control plane port unreachable")
+      return orig_register(metadata)
+
+    self.handler.register_work_unit = fail_on_s2
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync()
+    reports = {w.worker_id: w for w in ctx.exception.result.workers}
+    self.assertEqual(set(reports), {"s2"})
+    self.assertIn("s2 control plane port unreachable", reports["s2"].error)
+
+  def test_pre_quiesce_combined_manifest_and_auto_h2d_mismatches_evict_both_in_one_retry(
+      self,
+  ):
+    d_good = FakeDestination("s1", [], auto_h2d=False)
+    d_bad_shape = FakeDestination("s2", [], global_shape=(8,), auto_h2d=False)
+    d_bad_h2d = FakeDestination("s3", [], auto_h2d=True)
+    evicted: list[str] = []
+    self.make(
+        d_good,
+        d_bad_shape,
+        d_bad_h2d,
+        auto_h2d=False,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    result = self.sync(policy_version=1)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertCountEqual(evicted, ["s2", "s3"])
+    self.assertEqual(d_good.serving, expected_pattern(1))
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_source_manifest_mismatch_leaves_destination_reports_empty(self):
+    # Two source shards disagreeing on global_shape must not blame any
+    # destination even when only one destination is registered.
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    orig_prepare = self.sources[0].prepare_weight_sync
+
+    async def conflicting_source(sync_request=None, **kwargs):
+      metas = await orig_prepare(sync_request=sync_request, **kwargs)
+      bad_copy = dataclasses.replace(
+          metas[0],
+          unit=dataclasses.replace(metas[0].unit, job_replica_id="1"),
+          global_shape=(999,),
+      )
+      return [metas[0], bad_copy]
+
+    self.sources[0].prepare_weight_sync = conflicting_source
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEmpty(ctx.exception.result.workers)
+    self.assertEmpty(evicted)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_empty_source_metadata_aborts_before_bind_without_blaming_destinations(
+      self,
+  ):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    bind_calls: list[str] = []
+
+    async def failing_bind():
+      bind_calls.append("s2")
+      raise ConnectionError("s2 down")
+
+    d2.bind_weight_sync = failing_bind
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    prepare_calls = 0
+
+    async def empty_source(sync_request=None, **kwargs):
+      del sync_request, kwargs
+      nonlocal prepare_calls
+      prepare_calls += 1
+      return []
+
+    self.sources[0].prepare_weight_sync = empty_source
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEqual(prepare_calls, 1)
+    self.assertEmpty(bind_calls)
+    self.assertEmpty(ctx.exception.result.workers)
+    self.assertEmpty(evicted)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_pre_quiesce_retry_reuses_single_staged_source_and_preserves_otel(
+      self,
+  ):
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    meter_provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(meter_provider.shutdown)
+    log_exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    logger_provider = sdk_logs.LoggerProvider()
+    logger_provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(log_exporter)
+    )
+    self.addCleanup(logger_provider.shutdown)
+
+    d1 = FakeDestination("s1", [], auto_h2d=False)
+    d2 = FakeDestination("s2", [], auto_h2d=False)
+
+    async def dead_bind():
+      raise ConnectionError("s2 scaled in before bind")
+
+    d2.bind_weight_sync = dead_bind
+
+    prepare_calls: list[str] = []
+    release_calls: list[str] = []
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        auto_h2d=False,
+        meter_provider=meter_provider,
+        otel_logger_provider=logger_provider,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    src = self.sources[0]
+    orig_prepare = src.prepare_weight_sync
+    orig_release = src.release_weight_sync
+
+    async def spy_prepare(sync_request=None, **kwargs):
+      prepare_calls.append(sync_request.extra_config["req_id"])
+      return await orig_prepare(sync_request=sync_request, **kwargs)
+
+    async def spy_release(sync_request=None, **kwargs):
+      release_calls.append(sync_request.extra_config["req_id"])
+      return await orig_release(sync_request=sync_request, **kwargs)
+
+    src.prepare_weight_sync = spy_prepare
+    src.release_weight_sync = spy_release
+
+    async def _run():
+      source_prepared = asyncio.Event()
+      res = await self.coordinator.sync(
+          3,
+          min_retained_policy_version=2,
+          source_prepared=source_prepared,
+      )
+      return res, source_prepared.is_set()
+
+    result, prepared_set = asyncio.run(_run())
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertTrue(prepared_set)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(evicted, ["s2"])
+    self.assertIn("s1", self.registry)
+    self.assertNotIn("s2", self.registry)
+    self.assertEqual(d1.serving, expected_pattern(3))
+    self.assertEqual(d1.last_request.min_retained_policy_version, 2)
+    # Source weights were staged ONCE on attempt 0 and released ONCE after
+    # attempt 1 committed using attempt 0's staged req_id.
+    self.assertEqual(prepare_calls, ["wsync-v3-r0"])
+    self.assertEqual(release_calls, ["wsync-v3-r0"])
+
+    collected = otel_testing.collect_metrics(reader)
+    phase_counts = {
+        attrs["phase"]: count
+        for _, count, attrs in collected[
+            otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name
+        ]
+    }
+    self.assertEqual(phase_counts["total"], 1)
+    self.assertEqual(phase_counts["source_prepare"], 1)
+    self.assertEqual(phase_counts["release"], 1)
+    self.assertEqual(phase_counts["register"], 2)
+    self.assertEqual(phase_counts["transfer"], 1)
+    self.assertEqual(phase_counts["pre"], 1)
+    self.assertEqual(phase_counts["h2d"], 1)
+    self.assertEqual(phase_counts["post"], 1)
+
+    records = [r.log_record for r in log_exporter.get_finished_logs()]
+    round_dones = [
+        r for r in records if r.attributes["tunix.operation"] == "round_done"
+    ]
+    self.assertLen(round_dones, 2)
+    self.assertEqual(round_dones[0].attributes["tunix.state"], "preparing")
+    self.assertFalse(round_dones[0].attributes["tunix.ok"])
+    self.assertEqual(round_dones[1].attributes["tunix.state"], "committed")
+    self.assertTrue(round_dones[1].attributes["tunix.ok"])
+    self.assertEqual(records[-1].attributes["tunix.operation"], "round_done")
+
+  def test_fs_handler_re_registers_cached_source_on_pre_quiesce_retry(self):
+    handler = fs_handler.FSHandler()
+    d1 = FakeDestination("s1", [])
+    d2 = FakeDestination("s2", [])
+
+    async def dead_bind():
+      raise ConnectionError("s2 gone before bind")
+
+    d2.bind_weight_sync = dead_bind
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        handler=handler,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    src = self.sources[0]
+    orig_prepare = src.prepare_weight_sync
+
+    async def prepare_with_artifact(sync_request=None, **kwargs):
+      metas = await orig_prepare(sync_request=sync_request, **kwargs)
+      return [
+          dataclasses.replace(m, artifact_uri="/tmp/fake-ckpt-v1")
+          for m in metas
+      ]
+
+    seen_artifact_uris: list[str | None] = []
+    orig_d1_ws = d1.weight_sync
+
+    async def fs_weight_sync(sync_request=None, **kwargs):
+      seen_artifact_uris.append(sync_request.source_metadata[0].artifact_uri)
+      d1.host_staging = expected_pattern(sync_request.policy_version)
+      return await orig_d1_ws(sync_request=sync_request, **kwargs)
+
+    d1.weight_sync = fs_weight_sync
+    src.prepare_weight_sync = prepare_with_artifact
+    with mock.patch.object(
+        fs_handler, "_check_finalized_artifact", return_value=(True, "")
+    ):
+      result = self.sync(policy_version=1)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(evicted, ["s2"])
+    self.assertEqual(seen_artifact_uris, ["/tmp/fake-ckpt-v1"])
+    self.assertEqual(d1.serving, expected_pattern(1))
+
+  def test_basic_handler_reuses_staged_source_on_pre_quiesce_retry(self):
+    exporter = basic_handler.BasicSourceExporter(
+        job_name="trainer_basic", bind_port=0, advertised_host="127.0.0.1"
+    )
+    self.addCleanup(exporter.close)
+    receiver = basic_handler.BasicReceiverServer(
+        bind_port=0, advertised_host="127.0.0.1"
+    )
+    self.addCleanup(receiver.close)
+    handler = basic_handler.BasicWeightSyncHandler()
+    self.addCleanup(handler.close)
+
+    payload = np.arange(8, dtype=np.float32).reshape(2, 4)
+    d1 = FakeDestination("s1", [])
+    d2 = FakeDestination("s2", [])
+
+    async def dead_bind():
+      raise ConnectionError("s2 gone before bind")
+
+    d2.bind_weight_sync = dead_bind
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        handler=handler,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+
+    prepare_req_ids: list[str] = []
+    release_req_ids: list[str] = []
+
+    async def basic_prepare(sync_request=None, **kwargs):
+      del kwargs
+      prepare_req_ids.append(sync_request.extra_config["req_id"])
+      return exporter.prepare_weight_sync(
+          sync_request,
+          {
+              "w": basic_handler.RawTensorPayload(
+                  buffer=payload, shape=(2, 4), dtype="float32"
+              )
+          },
+      )
+
+    async def basic_release(sync_request=None, **kwargs):
+      del kwargs
+      release_req_ids.append(sync_request.extra_config["req_id"])
+      exporter.release_weight_sync(sync_request)
+
+    async def basic_d1_metadata():
+      return [
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId(job_name="s1", data_replica_idx=0),
+              control_plane_rpc_address=receiver.address,
+              variables=(
+                  weight_sync.TensorMetadata(
+                      name="w",
+                      shape=(2, 4),
+                      mesh_shape=(1, 1),
+                      layout=(1, 0),
+                      item_size=4,
+                  ),
+              ),
+              transport_mode="basic",
+              use_ffi=False,
+              artifact_uri=receiver.auth_uri,
+          )
+      ]
+
+    received_tensors: list[np.ndarray] = []
+    orig_d1_ws = d1.weight_sync
+
+    async def basic_d1_ws(sync_request=None, **kwargs):
+      staged = receiver.pop_round(
+          sync_request.extra_config["req_id"],
+          sync_request.extra_config["uuid"],
+      )
+      received_tensors.append(staged["w"].buffer.copy())
+      d1.host_staging = expected_pattern(sync_request.policy_version)
+      return await orig_d1_ws(sync_request=sync_request, **kwargs)
+
+    self.sources[0].prepare_weight_sync = basic_prepare
+    self.sources[0].release_weight_sync = basic_release
+    d1.get_weight_sync_metadata = basic_d1_metadata
+    d1.weight_sync = basic_d1_ws
+
+    result = self.sync(policy_version=1)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(result.req_id, "wsync-v1-r1")
+    self.assertEqual(evicted, ["s2"])
+    self.assertEqual(prepare_req_ids, ["wsync-v1-r0"])
+    self.assertEqual(release_req_ids, ["wsync-v1-r0"])
+    self.assertLen(received_tensors, 1)
+    np.testing.assert_array_equal(received_tensors[0], payload)
+
+  def test_evictable_statuses_evicts_pending_manifest_mismatch_and_commits_survivors(
+      self,
+  ):
+    all_statuses = (
+        worker_registry.AdmissionStatus.ACTIVE,
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    d_active = FakeDestination("s1", [])
+    d_good = FakeDestination("s-good", [])
+    d_bad = FakeDestination("s-bad", [], global_shape=(8,))
+    evicted: list[str] = []
+    self.make(
+        d_active,
+        d_good,
+        d_bad,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+            evictable_statuses=(
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        ),
+    )
+    for wid in ("s-good", "s-bad"):
+      worker_registry_testing.set_status(
+          self.registry,
+          wid,
+          worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+      )
+    result = asyncio.run(
+        self.coordinator.sync(1, destination_statuses=all_statuses)
+    )
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(evicted, ["s-bad"])
+    self.assertCountEqual(
+        [w.worker_id for w in result.workers], ["s1", "s-good"]
+    )
+    self.assertEqual(d_good.serving, expected_pattern(1))
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_evictable_statuses_evicts_pending_malformed_metadata_and_commits_survivor(
+      self,
+  ):
+    all_statuses = (
+        worker_registry.AdmissionStatus.ACTIVE,
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    d_active = FakeDestination("s1", [])
+    d_bad = FakeDestination("s-bad", [])
+
+    async def malformed_metadata():
+      return ["not-a-dict"]
+
+    d_bad.get_weight_sync_metadata = malformed_metadata
+    evicted: list[str] = []
+    evict_reasons: list[str] = []
+    evict = self._make_evict_callback(evicted)
+
+    def track_evict(handle, exc):
+      evict_reasons.append(str(exc))
+      evict(handle, exc)
+
+    self.make(
+        d_active,
+        d_bad,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=track_evict,
+            evictable_statuses=(
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        ),
+    )
+    worker_registry_testing.set_status(
+        self.registry,
+        "s-bad",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    result = asyncio.run(
+        self.coordinator.sync(2, destination_statuses=all_statuses)
+    )
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(evicted, ["s-bad"])
+    self.assertLen(evict_reasons, 1)
+    self.assertIn("invalid destination metadata", evict_reasons[0])
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_evictable_statuses_aborts_on_active_failure_without_evicting(self):
+    all_statuses = (
+        worker_registry.AdmissionStatus.ACTIVE,
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    d_active_bad = FakeDestination("s1", [])
+    d_pending_ok = FakeDestination("s-pending", [])
+
+    async def broken_active_bind():
+      raise ConnectionError("s1 dead")
+
+    d_active_bad.bind_weight_sync = broken_active_bind
+    evicted: list[str] = []
+    self.make(
+        d_active_bad,
+        d_pending_ok,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=2,
+            on_destination_failed=self._make_evict_callback(evicted),
+            evictable_statuses=(
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        ),
+    )
+    worker_registry_testing.set_status(
+        self.registry,
+        "s-pending",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      asyncio.run(self.coordinator.sync(3, destination_statuses=all_statuses))
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertEmpty(evicted)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_evictable_statuses_aborts_on_mixed_pending_and_active_failure_without_evicting(
+      self,
+  ):
+    all_statuses = (
+        worker_registry.AdmissionStatus.ACTIVE,
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    d_active_ok = FakeDestination("s0", [])
+    d_active_bad = FakeDestination("s1", [])
+    d_pending_bad = FakeDestination("s-pending", [])
+
+    async def broken_bind():
+      raise ConnectionError("bind failed")
+
+    d_active_bad.bind_weight_sync = broken_bind
+    d_pending_bad.bind_weight_sync = broken_bind
+    evicted: list[str] = []
+    self.make(
+        d_active_ok,
+        d_active_bad,
+        d_pending_bad,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=2,
+            on_destination_failed=self._make_evict_callback(evicted),
+            evictable_statuses=(
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        ),
+    )
+    worker_registry_testing.set_status(
+        self.registry,
+        "s-pending",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      asyncio.run(self.coordinator.sync(1, destination_statuses=all_statuses))
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertEmpty(evicted)
+    self.assertIn("s1", self.registry)
+    self.assertIn("s-pending", self.registry)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_systemic_all_destination_bind_failure_does_not_evict(self):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+
+    async def fail_bind():
+      raise ConnectionError("all down")
+
+    d1.bind_weight_sync = fail_bind
+    d2.bind_weight_sync = fail_bind
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertEmpty(evicted)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_source_prepare_failure_does_not_evict_or_signal_source_prepared(
+      self,
+  ):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=2,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+
+    async def broken_prepare(sync_request=None):
+      del sync_request
+      raise RuntimeError("trainer prepare failed")
+
+    self.sources[0].prepare_weight_sync = broken_prepare
+    signal = asyncio.Event()
+    with self.assertRaises(WeightSyncError) as ctx:
+      asyncio.run(self.coordinator.sync(1, source_prepared=signal))
+    self.assertFalse(signal.is_set())
+    self.assertEmpty(ctx.exception.result.workers)
+    self.assertEmpty(evicted)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_source_and_destination_registration_co_failure_does_not_evict(self):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=2,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    orig_register = self.handler.register_work_unit
+
+    def fail_src_and_dst(metadata):
+      if metadata.unit.job_name in (self.sources[0].unit.job_name, "s2"):
+        raise RuntimeError(f"controller rejected {metadata.unit.job_name}")
+      return orig_register(metadata)
+
+    self.handler.register_work_unit = fail_src_and_dst
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEmpty(ctx.exception.result.workers)
+    self.assertEmpty(evicted)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_unremoved_failed_destination_aborts_without_retrying(self):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+
+    async def fail_bind():
+      raise ConnectionError("s2 down")
+
+    d2.bind_weight_sync = fail_bind
+    calls: list[Any] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=2,
+            on_destination_failed=lambda h, exc: calls.append(h),
+        ),
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertLen(calls, 1)
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_max_retries_zero_evicts_and_raises_without_retrying(self):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+
+    async def fail_bind():
+      raise ConnectionError("s2 down")
+
+    d2.bind_weight_sync = fail_bind
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=0,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertEqual(evicted, ["s2"])
+    self.assertNotIn("s2", self.registry)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_retry_budget_exhaustion_evicts_across_attempts_with_single_stage_and_release(
+      self,
+  ):
+    d1 = FakeDestination("s1", [])
+    d2 = FakeDestination("s2", [])
+    d3 = FakeDestination("s3", [])
+
+    async def fail_s2():
+      raise ConnectionError("s2 down on attempt 0")
+
+    s3_calls = 0
+
+    async def fail_s3_on_retry():
+      nonlocal s3_calls
+      s3_calls += 1
+      if s3_calls >= 2:
+        raise ConnectionError("s3 down on attempt 1")
+
+    d2.bind_weight_sync = fail_s2
+    d3.bind_weight_sync = fail_s3_on_retry
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        d3,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    prepare_calls = 0
+    orig_prepare = self.sources[0].prepare_weight_sync
+
+    async def spy_prepare(sync_request=None, **kwargs):
+      nonlocal prepare_calls
+      prepare_calls += 1
+      return await orig_prepare(sync_request=sync_request, **kwargs)
+
+    self.sources[0].prepare_weight_sync = spy_prepare
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEqual(ctx.exception.result.round_index, 1)
+    self.assertEqual(evicted, ["s2", "s3"])
+    self.assertIn("s1", self.registry)
+    self.assertNotIn("s2", self.registry)
+    self.assertNotIn("s3", self.registry)
+    self.assertEqual(prepare_calls, 1)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_mid_retry_newcomer_is_excluded_from_retry_attempt(self):
+    all_statuses = (
+        worker_registry.AdmissionStatus.ACTIVE,
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    d_late = FakeDestination("s-late", [])
+    late_bind_called = False
+
+    async def broken_late_bind():
+      nonlocal late_bind_called
+      late_bind_called = True
+      raise ConnectionError("broken latecomer")
+
+    d_late.bind_weight_sync = broken_late_bind
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+
+    async def s2_fails_and_registers_latecomer():
+      self.handler.attach(d_late)
+      self.registry.register(d_late)
+      worker_registry_testing.set_status(
+          self.registry,
+          "s-late",
+          worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+      )
+      raise ConnectionError("s2 dead")
+
+    d2.bind_weight_sync = s2_fails_and_registers_latecomer
+    result = asyncio.run(
+        self.coordinator.sync(1, destination_statuses=all_statuses)
+    )
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(evicted, ["s2"])
+    self.assertFalse(late_bind_called)
+    self.assertIn("s-late", self.registry)
+    self.assertEqual([w.worker_id for w in result.workers], ["s1"])
+
+  def test_transport_initiated_cancelled_bind_attributes_and_recovers(self):
+    async def _raise_transport_cancel(*args, **kwargs):
+      del args, kwargs
+      fut = asyncio.get_running_loop().create_future()
+      fut.cancel()
+      return await fut
+
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    d2.bind_weight_sync = _raise_transport_cancel
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    result = self.sync(policy_version=1)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(evicted, ["s2"])
+    self.assertIn("s1", self.registry)
+    self.assertNotIn("s2", self.registry)
+    self.assertEqual(d1.serving, expected_pattern(1))
+
+  def test_caller_cancel_during_pre_quiesce_does_not_evict_and_releases_once(
+      self,
+  ):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    prepare_calls = 0
+    orig_prepare = self.sources[0].prepare_weight_sync
+
+    async def spy_prepare(sync_request=None, **kwargs):
+      nonlocal prepare_calls
+      prepare_calls += 1
+      return await orig_prepare(sync_request=sync_request, **kwargs)
+
+    self.sources[0].prepare_weight_sync = spy_prepare
+
+    async def _run():
+      entered = asyncio.Event()
+
+      async def blocked_bind():
+        entered.set()
+        await asyncio.Future()
+
+      d2.bind_weight_sync = blocked_bind
+      task = asyncio.create_task(self.coordinator.sync(1))
+      await entered.wait()
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+
+    asyncio.run(_run())
+    self.assertEmpty(evicted)
+    self.assertEqual(prepare_calls, 1)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_caller_cancel_during_retry_attempt_releases_deferred_staged_source_once(
+      self,
+  ):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+
+    async def fail_s2_bind():
+      raise ConnectionError("s2 dead on attempt 0")
+
+    d2.bind_weight_sync = fail_s2_bind
+    prepare_calls = 0
+    orig_prepare = self.sources[0].prepare_weight_sync
+
+    async def spy_prepare(sync_request=None, **kwargs):
+      nonlocal prepare_calls
+      prepare_calls += 1
+      return await orig_prepare(sync_request=sync_request, **kwargs)
+
+    self.sources[0].prepare_weight_sync = spy_prepare
+
+    async def _run():
+      retry_entered = asyncio.Event()
+      s1_binds = 0
+
+      async def s1_block_on_retry():
+        nonlocal s1_binds
+        s1_binds += 1
+        if s1_binds == 2:
+          retry_entered.set()
+          await asyncio.Future()
+
+      d1.bind_weight_sync = s1_block_on_retry
+      task = asyncio.create_task(self.coordinator.sync(1))
+      await retry_entered.wait()
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+
+    asyncio.run(_run())
+    self.assertEqual(evicted, ["s2"])
+    self.assertEqual(prepare_calls, 1)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_caller_cancel_during_source_prepare_propagates_cancelled_error(
+      self,
+  ):
+    # Pins `_call_worker`'s `curr_task.cancelling() > 0` check inside plain
+    # `asyncio.gather` (without `return_exceptions=True`): removing the check
+    # would convert caller cancellation into `ConnectionError` ->
+    # `WeightSyncError`.
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+
+    async def _run():
+      entered = asyncio.Event()
+      source_prepared = asyncio.Event()
+
+      async def blocked_prepare(sync_request=None, **kwargs):
+        del sync_request, kwargs
+        entered.set()
+        await asyncio.Future()
+
+      self.sources[0].prepare_weight_sync = blocked_prepare
+      task = asyncio.create_task(
+          self.coordinator.sync(1, source_prepared=source_prepared)
+      )
+      await entered.wait()
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+      return source_prepared.is_set()
+
+    prepared_set = asyncio.run(_run())
+    self.assertFalse(prepared_set)
+    self.assertEmpty(evicted)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_colliding_destination_work_unit_id_attributes_failing_worker_only(
+      self,
+  ):
+    d_broken = FakeDestination("s-broken", [])
+    d_healthy = FakeDestination("s-healthy", [])
+    colliding_unit = d_healthy.unit
+
+    orig_broken_meta = d_broken.get_weight_sync_metadata
+
+    async def colliding_meta():
+      metas = await orig_broken_meta()
+      return [
+          dataclasses.replace(
+              m, unit=colliding_unit, control_plane_rpc_address="bad://broken"
+          )
+          for m in metas
+      ]
+
+    d_broken.get_weight_sync_metadata = colliding_meta
+    evicted: list[str] = []
+    self.make(
+        d_broken,
+        d_healthy,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    orig_register = self.handler.register_work_unit
+
+    def reject_bad_address(metadata):
+      if metadata.control_plane_rpc_address == "bad://broken":
+        raise RuntimeError("broken destination endpoint rejected")
+      return orig_register(metadata)
+
+    self.handler.register_work_unit = reject_bad_address
+    result = self.sync(policy_version=1)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(evicted, ["s-broken"])
+    self.assertIn("s-healthy", self.registry)
+    self.assertNotIn("s-broken", self.registry)
+    self.assertEqual(d_healthy.serving, expected_pattern(1))
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_colliding_source_and_destination_work_unit_id_aborts_on_source_failure(
+      self,
+  ):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    src_unit = WorkUnitId(
+        job_name=self.sources[0].info().worker_id, job_replica_id="0"
+    )
+    orig_d2_meta = d2.get_weight_sync_metadata
+
+    async def colliding_dst_meta():
+      metas = await orig_d2_meta()
+      return [
+          dataclasses.replace(
+              m, unit=src_unit, control_plane_rpc_address="dst://ok"
+          )
+          for m in metas
+      ]
+
+    d2.get_weight_sync_metadata = colliding_dst_meta
+    orig_register = self.handler.register_work_unit
+
+    def reject_source_only(metadata):
+      if (
+          metadata.unit == src_unit
+          and metadata.control_plane_rpc_address != "dst://ok"
+      ):
+        raise RuntimeError("source registration rejected")
+      return orig_register(metadata)
+
+    self.handler.register_work_unit = reject_source_only
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEmpty(ctx.exception.result.workers)
+    self.assertEmpty(evicted)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_empty_next_participants_after_concurrent_unregister_does_not_retry(
+      self,
+  ):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+
+    async def dead_bind():
+      raise ConnectionError("s2 down on bind")
+
+    d2.bind_weight_sync = dead_bind
+    evicted: list[str] = []
+    evict = self._make_evict_callback(evicted)
+
+    def evict_and_drop_survivor(handle, exc):
+      evict(handle, exc)
+      self.registry.unregister("s1")
+
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=evict_and_drop_survivor,
+        ),
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertEqual(evicted, ["s2"])
+    self.assertIsNone(self.coordinator.last_committed_version)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+
+class MidRoundFaultToleranceTest(CoordinatorTestBase):
+  """Tests for mid-round attribution, rollback certification, and recovery."""
+
+  def _make_evict_callback(self, evicted: list[str]):
+    def _evict(handle, exc):
+      del exc
+      worker_id = self.registry.unregister_handle(handle)
+      if worker_id is not None:
+        evicted.append(worker_id)
+
+    return _evict
+
+  def test_pre_failure_preserves_per_worker_error_in_report(self):
+    d1 = FakeDestination("s1", [])
+    d2 = FakeDestination("s2", [], fail_on="pre", fail_persistently=True)
+    self.make(d1, d2)
+
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    reports = {w.worker_id: w for w in ctx.exception.result.workers}
+    self.assertEqual(reports["s1"].error, "")
+    self.assertIn("s2 failed at pre", reports["s2"].error)
+
+  def test_h2d_failure_preserves_per_worker_error_in_report(self):
+    d1 = FakeDestination("s1", [])
+    d2 = FakeDestination(
+        "s2", [], fail_on="weight_sync", fail_persistently=True
+    )
+    self.make(d1, d2)
+
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    reports = {w.worker_id: w for w in ctx.exception.result.workers}
+    self.assertEqual(reports["s1"].error, "")
+    self.assertIn("s2 failed at weight_sync", reports["s2"].error)
+
+  def test_rollback_over_late_commit_updates_worker_reports(self):
+    key = {"req_id": "wsync-v1-r0", "uuid": 1, "policy_version": 1}
+    dest_a = FakeDestination(
+        "sampler-a",
+        [],
+        fail_on="post",
+        fail_persistently=True,
+        round_report_sequence=[
+            dict(key, phase="h2d_done"),
+            dict(key, phase="h2d_done"),
+            dict(key, phase="h2d_done"),
+            dict(key, phase="h2d_done"),
+            dict(key, phase="committed"),
+        ],
+    )
+    dest_b = FakeDestination(
+        "sampler-b", [], fail_on="post", fail_persistently=True
+    )
+    self.make(dest_a, dest_b)
+
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    result = ctx.exception.result
+    self.assertIs(result.state, RoundState.PARTIALLY_COMMITTED)
+    reports = {w.worker_id: w for w in result.workers}
+    self.assertEqual(reports["sampler-a"].phase, "committed")
+    self.assertEqual(reports["sampler-a"].error, "")
+    self.assertFalse(reports["sampler-a"].needs_restart)
+    self.assertEqual(reports["sampler-b"].phase, "aborted")
+    self.assertNotEqual(reports["sampler-b"].error, "")
+    self.assertFalse(reports["sampler-b"].needs_restart)
+
+  def test_abort_failure_marks_only_failed_worker_needs_restart(self):
+    d1 = FakeDestination("s1", [])
+    d2 = FakeDestination("s2", [], fail_on="abort", fail_persistently=True)
+    self.make(d1, d2)
+    self.handler.result_success = False
+
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    result = ctx.exception.result
+    self.assertIs(result.state, RoundState.FAILED_NEEDS_RESTART)
+    reports = {w.worker_id: w for w in result.workers}
+    self.assertEqual(reports["s1"].phase, "aborted")
+    self.assertEqual(reports["s1"].error, "")
+    self.assertFalse(reports["s1"].needs_restart)
+    self.assertEqual(reports["s2"].phase, "prepared")
+    self.assertEqual(reports["s2"].error, "transfer failed")
+    self.assertTrue(reports["s2"].needs_restart)
+
+  def test_pre_failure_evicts_and_retries_reusing_single_staged_source(self):
+    d1 = FakeDestination("s1", [])
+    d2 = FakeDestination("s2", [], fail_on="pre", fail_persistently=True)
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    prepare_calls = 0
+    orig_prepare = self.sources[0].prepare_weight_sync
+
+    async def spy_prepare(sync_request=None, **kwargs):
+      nonlocal prepare_calls
+      prepare_calls += 1
+      return await orig_prepare(sync_request=sync_request, **kwargs)
+
+    self.sources[0].prepare_weight_sync = spy_prepare
+    result = self.sync(policy_version=3, min_retained_policy_version=2)
+
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(self.coordinator.last_committed_version, 3)
+    self.assertEqual(evicted, ["s2"])
+    self.assertIn("s1", self.registry)
+    self.assertNotIn("s2", self.registry)
+    self.assertEqual(d1.serving, expected_pattern(3))
+    self.assertEqual(d1.last_request.min_retained_policy_version, 2)
+    self.assertEqual(prepare_calls, 1)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_h2d_failure_evicts_and_retries_on_survivor(self):
+    d1 = FakeDestination("s1", [])
+    d2 = FakeDestination(
+        "s2", [], fail_on="weight_sync", fail_persistently=True
+    )
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    result = self.sync(policy_version=2)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(evicted, ["s2"])
+    self.assertEqual(d1.serving, expected_pattern(2))
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_post_commit_failure_fast_forwards_and_releases_once(self):
+    for max_retries in (0, 1):
+      with self.subTest(max_retries=max_retries):
+        d1 = FakeDestination("s1", [])
+        d2 = FakeDestination("s2", [], fail_on="post", fail_persistently=True)
+        evicted: list[str] = []
+        self.make(
+            d1,
+            d2,
+            fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+                max_retries=max_retries,
+                on_destination_failed=self._make_evict_callback(evicted),
+            ),
+        )
+        result = self.sync(policy_version=4, min_retained_policy_version=3)
+
+        self.assertIs(result.state, RoundState.COMMITTED)
+        self.assertEqual(self.coordinator.last_committed_version, 4)
+        self.assertIsNone(self.coordinator.poisoned)
+        self.assertEqual(evicted, ["s2"])
+        self.assertEmpty(result.failures)
+        self.assertEqual([w.worker_id for w in result.workers], ["s1"])
+        self.assertEqual(result.round_index, 0)
+        self.assertEqual(d1.serving, expected_pattern(4))
+        self.assertEqual(d1.last_request.min_retained_policy_version, 3)
+        self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_fast_forward_ignores_destination_that_turned_pending_mid_round(self):
+    d1 = FakeDestination("s1", [])
+    d2 = FakeDestination("s2", [], fail_on="post", fail_persistently=True)
+    newcomer = FakeDestination("s-new", [])
+    evicted: list[str] = []
+    evict = self._make_evict_callback(evicted)
+
+    def evict_while_newcomer_turns_pending(handle, exc):
+      info = self.registry.register(newcomer)
+      worker_registry_testing.set_status(
+          self.registry,
+          info.worker_id,
+          worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+      )
+      evict(handle, exc)
+
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=0,
+            on_destination_failed=evict_while_newcomer_turns_pending,
+        ),
+    )
+    result = asyncio.run(
+        self.coordinator.sync(
+            4,
+            destination_statuses=(
+                worker_registry.AdmissionStatus.ACTIVE,
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        )
+    )
+
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 0)
+    self.assertEqual(evicted, ["s2"])
+    self.assertEqual([w.worker_id for w in result.workers], ["s1"])
+    self.assertIn("s-new", self.registry)
+    self.assertEqual(d1.serving, expected_pattern(4))
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_evictable_statuses_isolates_pending_mid_round_failures(self):
+    all_statuses = (
+        worker_registry.AdmissionStatus.ACTIVE,
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    d_active = FakeDestination("s1", [])
+    d_pending = FakeDestination(
+        "s-pending", [], fail_on="pre", fail_persistently=True
+    )
+    evicted: list[str] = []
+    self.make(
+        d_active,
+        d_pending,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+            evictable_statuses=(
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        ),
+    )
+    worker_registry_testing.set_status(
+        self.registry,
+        "s-pending",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    result = asyncio.run(
+        self.coordinator.sync(1, destination_statuses=all_statuses)
+    )
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(evicted, ["s-pending"])
+    self.assertEqual(d_active.serving, expected_pattern(1))
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_evictable_statuses_aborts_and_preserves_poison_on_active_post_failure(
+      self,
+  ):
+    all_statuses = (
+        worker_registry.AdmissionStatus.ACTIVE,
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    d_active_fail = FakeDestination(
+        "s1", [], fail_on="post", fail_persistently=True
+    )
+    d_pending_ok = FakeDestination("s-pending", [])
+    evicted: list[str] = []
+    self.make(
+        d_active_fail,
+        d_pending_ok,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=2,
+            on_destination_failed=self._make_evict_callback(evicted),
+            evictable_statuses=(
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        ),
+    )
+    worker_registry_testing.set_status(
+        self.registry,
+        "s-pending",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      asyncio.run(self.coordinator.sync(3, destination_statuses=all_statuses))
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertEmpty(evicted)
+    self.assertIsNotNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_unknown_transfer_state_never_evicts_retries_or_releases(self):
+    d1, d2 = FakeDestination("s1", []), FakeDestination("s2", [])
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=2,
+            on_destination_failed=lambda h, exc: evicted.append(repr(h)),
+        ),
+    )
+    self.handler.raise_on_transfer = weight_sync.TransferOutcomeUnknownError(
+        "transfer timed out"
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    self.assertIs(ctx.exception.result.state, RoundState.UNKNOWN_TRANSFER_STATE)
+    self.assertIsNotNone(self.coordinator.poisoned)
+    self.assertEmpty(evicted)
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertEqual(self.sources[0].release_calls, 0)
+
+  def test_hard_crash_with_max_retries_zero_evicts_and_clears_poison(self):
+    d1 = FakeDestination("s1", [])
+    d2 = FakeDestination(
+        "s2", [], fail_on="pre", fail_persistently=True, status_unreachable=True
+    )
+
+    async def broken_abort(sync_request=None, **kwargs):
+      del sync_request, kwargs
+      raise ConnectionError("s2 dead during abort")
+
+    d2.abort_weight_sync = broken_abort
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=0,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    self.assertIs(ctx.exception.result.state, RoundState.FAILED_NEEDS_RESTART)
+    self.assertEqual(evicted, ["s2"])
+    self.assertIn("s1", self.registry)
+    self.assertNotIn("s2", self.registry)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+    # Subsequent round succeeds without manual reset_after_recovery().
+    res_next = self.sync(policy_version=1)
+    self.assertIs(res_next.state, RoundState.COMMITTED)
+
+  def test_unblamed_transfer_failure_excludes_pending_and_retries_active(self):
+    for auto_h2d in (True, False):
+      with self.subTest(auto_h2d=auto_h2d):
+        d_active = FakeDestination("s1", [], auto_h2d=auto_h2d)
+        d_pending = FakeDestination("s-pending", [], auto_h2d=auto_h2d)
+        evicted: list[str] = []
+        self.make(
+            d_active,
+            d_pending,
+            auto_h2d=auto_h2d,
+            fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+                max_retries=1,
+                on_destination_failed=self._make_evict_callback(evicted),
+                evictable_statuses=(
+                    worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+                ),
+            ),
+        )
+        worker_registry_testing.set_status(
+            self.registry,
+            "s-pending",
+            worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+        )
+        transfer = self.handler.transfer
+
+        def transfer_failing_into_pending(
+            src_units,
+            dst_units,
+            orig=transfer,
+            pending_unit=d_pending.unit,
+            **kwargs,
+        ):
+          if pending_unit in dst_units:
+            raise RuntimeError("newcomer transfer path is down")
+          return orig(src_units, dst_units, **kwargs)
+
+        self.handler.transfer = transfer_failing_into_pending
+        result = asyncio.run(
+            self.coordinator.sync(
+                1,
+                destination_statuses=(
+                    worker_registry.AdmissionStatus.ACTIVE,
+                    worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+                ),
+            )
+        )
+        self.assertIs(result.state, RoundState.COMMITTED)
+        self.assertEqual(result.round_index, 1)
+        self.assertEqual([w.worker_id for w in result.workers], ["s1"])
+        self.assertEmpty(evicted)
+        self.assertIn("s-pending", self.registry)
+        self.assertEqual(d_active.serving, expected_pattern(1))
+        self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_auto_h2d_false_dead_active_during_transfer_probed_evicted_and_retried(
+      self,
+  ):
+    for failure_mode in ("result_false", "exception"):
+      with self.subTest(failure_mode=failure_mode):
+        d1 = FakeDestination("s1", [], auto_h2d=False)
+        d2 = FakeDestination("s2", [], auto_h2d=False)
+        evicted: list[str] = []
+        self.make(
+            d1,
+            d2,
+            auto_h2d=False,
+            fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+                max_retries=1,
+                on_destination_failed=self._make_evict_callback(evicted),
+            ),
+        )
+        prepare_calls = 0
+        orig_prepare = self.sources[0].prepare_weight_sync
+
+        async def spy_prepare(sync_request=None, orig=orig_prepare, **kwargs):
+          nonlocal prepare_calls
+          prepare_calls += 1
+          return await orig(sync_request=sync_request, **kwargs)
+
+        self.sources[0].prepare_weight_sync = spy_prepare
+        orig_transfer = self.handler.transfer
+
+        def transfer_while_s2_dies(
+            src_units,
+            dst_units,
+            orig=orig_transfer,
+            dead=d2,
+            mode=failure_mode,
+            **kwargs,
+        ):
+          if dead.unit in dst_units:
+
+            async def dead_status():
+              raise ConnectionResetError("s2 dead after transfer")
+
+            dead.get_weight_sync_status = dead_status
+            if mode == "exception":
+              raise ConnectionError("s2 died mid-H2H transfer")
+            return weight_sync.TransferResult(
+                req_id=kwargs.get("req_id", ""),
+                success=False,
+                message="s2 peer reset during H2H transfer",
+            )
+          return orig(src_units, dst_units, **kwargs)
+
+        self.handler.transfer = transfer_while_s2_dies
+        result = self.sync(policy_version=2)
+
+        self.assertIs(result.state, RoundState.COMMITTED)
+        self.assertEqual(result.round_index, 1)
+        self.assertEqual(evicted, ["s2"])
+        self.assertIn("s1", self.registry)
+        self.assertNotIn("s2", self.registry)
+        self.assertEqual(d1.serving, expected_pattern(2))
+        self.assertEqual(prepare_calls, 1)
+        self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_auto_h2d_false_all_destinations_dead_during_transfer_is_systemic(
+      self,
+  ):
+    d1 = FakeDestination("s1", [], auto_h2d=False)
+    d2 = FakeDestination("s2", [], auto_h2d=False)
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        auto_h2d=False,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+
+    def transfer_all_dead(src_units, dst_units, **kwargs):
+      del src_units, dst_units
+
+      async def dead_status():
+        raise ConnectionResetError("destination unreachable")
+
+      d1.get_weight_sync_status = dead_status
+      d2.get_weight_sync_status = dead_status
+      return weight_sync.TransferResult(
+          req_id=kwargs.get("req_id", ""),
+          success=False,
+          message="all destinations unreachable",
+      )
+
+    self.handler.transfer = transfer_all_dead
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertEmpty(evicted)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_auto_h2d_false_caller_cancel_during_liveness_probe_releases_once(
+      self,
+  ):
+    d1 = FakeDestination("s1", [], auto_h2d=False)
+    d2 = FakeDestination("s2", [], auto_h2d=False)
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        auto_h2d=False,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    self.handler.result_success = False
+    self.handler.result_message = "link down"
+
+    async def _run():
+      probe_entered = asyncio.Event()
+
+      async def blocked_status():
+        probe_entered.set()
+        await asyncio.Future()
+
+      d2.get_weight_sync_status = blocked_status
+      task = asyncio.create_task(self.coordinator.sync(1))
+      await probe_entered.wait()
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+
+    asyncio.run(_run())
+    self.assertEmpty(evicted)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_in_place_h2d_corrupted_sibling_abort_does_not_evict_systemic(self):
+    # Models in-place H2D (`RaidenWeightSyncDelegate` / `VllmSampler`): s1
+    # fails during `weight_sync` (H2D) while healthy sibling s2 already mutated
+    # live HBM in place and rejects `abort_weight_sync` (`_serving_corrupted`).
+    # Both destinations become `needs_restart=True`, so the systemic guard
+    # refuses eviction and keeps the coordinator poisoned.
+    d1 = FakeDestination(
+        "s1", [], fail_on="weight_sync", fail_persistently=True, auto_h2d=False
+    )
+    d2 = FakeDestination(
+        "s2", [], fail_on="abort", fail_persistently=True, auto_h2d=False
+    )
+
+    abort_called = False
+
+    async def d1_corrupted_abort(sync_request=None, **kwargs):
+      nonlocal abort_called
+      del sync_request, kwargs
+      abort_called = True
+      raise RuntimeError("s1 serving weights corrupted during H2D")
+
+    d1.abort_weight_sync = d1_corrupted_abort
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        auto_h2d=False,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    with mock.patch.object(
+        type(self.handler),
+        "mode",
+        new_callable=mock.PropertyMock,
+        return_value=weight_sync.WeightSyncMode.RAIDEN,
+    ):
+      with self.assertRaises(WeightSyncError) as ctx:
+        self.sync(policy_version=1)
+    self.assertIs(ctx.exception.result.state, RoundState.FAILED_NEEDS_RESTART)
+    self.assertIsNotNone(self.coordinator.poisoned)
+    self.assertTrue(abort_called)
+    self.assertIn("s2:abort", self.log)
+    self.assertEmpty(evicted)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_auto_h2d_true_raiden_transfer_failure_parks_in_unknown_state(self):
+    # Under `WeightSyncMode.RAIDEN` with `auto_h2d=True`, chunks stream into
+    # live TPU HBM during `transfer()` before destinations latch uncommitted
+    # HBM mutation. Refusing rollback parks in `UNKNOWN_TRANSFER_STATE` so
+    # healthy destinations never resume serving partially overwritten weights.
+    for failure_mode in ("result_false", "exception"):
+      with self.subTest(failure_mode=failure_mode):
+        d1 = FakeDestination("s1", [], auto_h2d=True)
+        d2 = FakeDestination("s2", [], auto_h2d=True)
+        evicted: list[str] = []
+        self.make(
+            d1,
+            d2,
+            auto_h2d=True,
+            fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+                max_retries=1,
+                on_destination_failed=self._make_evict_callback(evicted),
+            ),
+        )
+        with mock.patch.object(
+            type(self.handler),
+            "mode",
+            new_callable=mock.PropertyMock,
+            return_value=weight_sync.WeightSyncMode.RAIDEN,
+        ):
+          if failure_mode == "exception":
+            self.handler.raise_on_transfer = RuntimeError("stream reset")
+          else:
+            self.handler.result_success = False
+            self.handler.result_message = "stream failed"
+          with self.assertRaises(WeightSyncError) as ctx:
+            self.sync(policy_version=1)
+        self.assertIs(
+            ctx.exception.result.state, RoundState.UNKNOWN_TRANSFER_STATE
+        )
+        self.assertIsNotNone(self.coordinator.poisoned)
+        self.assertEmpty(evicted)
+        self.assertNotIn("s1:abort", self.log)
+        self.assertNotIn("s2:abort", self.log)
+        self.assertCountEqual(
+            [w.worker_id for w in ctx.exception.result.workers], ["s1", "s2"]
+        )
+        self.assertTrue(
+            all(w.needs_restart for w in ctx.exception.result.workers)
+        )
+        self.assertEqual(self.sources[0].release_calls, 0)
+
+  def test_auto_h2d_true_raiden_pre_failure_still_rolls_back_and_retries(self):
+    d1 = FakeDestination("s1", [], auto_h2d=True)
+    d2 = FakeDestination(
+        "s2", [], fail_on="pre", fail_persistently=True, auto_h2d=True
+    )
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        auto_h2d=True,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    with mock.patch.object(
+        type(self.handler),
+        "mode",
+        new_callable=mock.PropertyMock,
+        return_value=weight_sync.WeightSyncMode.RAIDEN,
+    ):
+      result = self.sync(policy_version=1)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(evicted, ["s2"])
+    self.assertIn("s1:abort", self.log)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(d1.serving, expected_pattern(1))
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_auto_h2d_true_raiden_h2d_pre_entry_failure_does_not_abort_and_poisons(
+      self,
+  ):
+    d1 = FakeDestination("s1", [], auto_h2d=True)
+    d2 = FakeDestination("s2", [], auto_h2d=True)
+
+    async def fail_h2d_before_entry(sync_request=None, **kwargs):
+      del sync_request, kwargs
+      raise ConnectionError("s2 weight_sync RPC dropped before worker body")
+
+    d2.weight_sync = fail_h2d_before_entry
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        auto_h2d=True,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    with mock.patch.object(
+        type(self.handler),
+        "mode",
+        new_callable=mock.PropertyMock,
+        return_value=weight_sync.WeightSyncMode.RAIDEN,
+    ):
+      with self.assertRaises(WeightSyncError) as ctx:
+        self.sync(policy_version=1)
+    self.assertIs(ctx.exception.result.state, RoundState.FAILED_NEEDS_RESTART)
+    self.assertIsNotNone(self.coordinator.poisoned)
+    self.assertEmpty(evicted)
+    self.assertNotIn("s1:abort", self.log)
+    self.assertNotIn("s2:abort", self.log)
+    self.assertCountEqual(
+        [w.worker_id for w in ctx.exception.result.workers], ["s1", "s2"]
+    )
+    self.assertTrue(all(w.needs_restart for w in ctx.exception.result.workers))
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_auto_h2d_true_raiden_post_transfer_cancel_does_not_abort_and_poisons(
+      self,
+  ):
+    d1 = FakeDestination("s1", [], auto_h2d=True)
+    d2 = FakeDestination("s2", [], auto_h2d=True)
+    self.make(d1, d2, auto_h2d=True)
+
+    async def _run():
+      h2d_entered = asyncio.Event()
+
+      async def block_h2d(sync_request=None, **kwargs):
+        del sync_request, kwargs
+        h2d_entered.set()
+        await asyncio.Future()
+
+      d1.weight_sync = block_h2d
+      with mock.patch.object(
+          type(self.handler),
+          "mode",
+          new_callable=mock.PropertyMock,
+          return_value=weight_sync.WeightSyncMode.RAIDEN,
+      ):
+        task = asyncio.create_task(self.coordinator.sync(1))
+        await h2d_entered.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+          await task
+
+    asyncio.run(_run())
+    self.assertIsNotNone(self.coordinator.poisoned)
+    self.assertNotIn("s1:abort", self.log)
+    self.assertNotIn("s2:abort", self.log)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_auto_h2d_true_raiden_h2d_failure_cancel_during_record_workers_does_not_abort(
+      self,
+  ):
+    d1 = FakeDestination("s1", [], auto_h2d=True)
+    d2 = FakeDestination("s2", [], auto_h2d=True)
+
+    async def fail_h2d(sync_request=None, **kwargs):
+      del sync_request, kwargs
+      raise ConnectionError("s2 weight_sync RPC dropped")
+
+    d2.weight_sync = fail_h2d
+    self.make(d1, d2, auto_h2d=True)
+
+    async def _run():
+      status_entered = asyncio.Event()
+
+      async def block_status():
+        status_entered.set()
+        await asyncio.Future()
+
+      d1.get_weight_sync_status = block_status
+      with mock.patch.object(
+          type(self.handler),
+          "mode",
+          new_callable=mock.PropertyMock,
+          return_value=weight_sync.WeightSyncMode.RAIDEN,
+      ):
+        task = asyncio.create_task(self.coordinator.sync(1))
+        await status_entered.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+          await task
+
+    asyncio.run(_run())
+    self.assertIsNotNone(self.coordinator.poisoned)
+    self.assertNotIn("s1:abort", self.log)
+    self.assertNotIn("s2:abort", self.log)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_auto_h2d_false_raiden_h2d_cancel_still_aborts(self):
+    d1 = FakeDestination("s1", [], auto_h2d=False)
+    d2 = FakeDestination("s2", [], auto_h2d=False)
+    self.make(d1, d2, auto_h2d=False)
+
+    async def _run():
+      h2d_entered = asyncio.Event()
+
+      async def block_h2d(sync_request=None, **kwargs):
+        del sync_request, kwargs
+        h2d_entered.set()
+        await asyncio.Future()
+
+      d1.weight_sync = block_h2d
+      with mock.patch.object(
+          type(self.handler),
+          "mode",
+          new_callable=mock.PropertyMock,
+          return_value=weight_sync.WeightSyncMode.RAIDEN,
+      ):
+        task = asyncio.create_task(self.coordinator.sync(1))
+        await h2d_entered.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+          await task
+
+    asyncio.run(_run())
+    self.assertIn("s1:abort", self.log)
+    self.assertIn("s2:abort", self.log)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_transport_cancelled_pre_and_post_recover_via_eviction_and_fast_forward(
+      self,
+  ):
+    async def _raise_transport_cancel(*args, **kwargs):
+      del args, kwargs
+      fut = asyncio.get_running_loop().create_future()
+      fut.cancel()
+      return await fut
+
+    # Transport cancel during pre_weight_sync (+ status poll) -> evict + retry.
+    d1_pre, d2_pre = FakeDestination("s1", []), FakeDestination("s2", [])
+    d2_pre.pre_weight_sync = _raise_transport_cancel
+    d2_pre.get_weight_sync_status = _raise_transport_cancel
+    evicted: list[str] = []
+    self.make(
+        d1_pre,
+        d2_pre,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    res_pre = self.sync(policy_version=2)
+    self.assertIs(res_pre.state, RoundState.COMMITTED)
+    self.assertEqual(evicted, ["s2"])
+    self.assertEqual(d1_pre.serving, expected_pattern(2))
+
+    # Transport cancel during post_weight_sync (+ status poll) -> fast-forward.
+    d1_post, d2_post = FakeDestination("s1", []), FakeDestination("s2", [])
+    d2_post.post_weight_sync = _raise_transport_cancel
+    d2_post.get_weight_sync_status = _raise_transport_cancel
+    evicted.clear()
+    self.make(
+        d1_post,
+        d2_post,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    res_post = self.sync(policy_version=3)
+    self.assertIs(res_post.state, RoundState.COMMITTED)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(evicted, ["s2"])
+    self.assertEqual([w.worker_id for w in res_post.workers], ["s1"])
+    self.assertEqual(res_post.round_index, 0)
+    self.assertEqual(d1_post.serving, expected_pattern(3))
+
+  def test_partial_abort_failure_does_not_re_poll_cleanly_aborted_peer(self):
+    d1 = FakeDestination(
+        "s1",
+        [],
+        round_report_override={
+            "req_id": "stale-round",
+            "uuid": 0,
+            "phase": "committed",
+            "policy_version": 0,
+        },
+    )
+    d2 = FakeDestination(
+        "s2",
+        [],
+        fail_on="pre",
+        fail_persistently=True,
+        status_unreachable=True,
+    )
+
+    async def broken_abort(sync_request=None, **kwargs):
+      del sync_request, kwargs
+      raise ConnectionError("s2 dead during abort")
+
+    d2.abort_weight_sync = broken_abort
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    result = self.sync(policy_version=1)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(evicted, ["s2"])
+    self.assertEqual(d1.status_calls, 0)
+    self.assertEqual(d1.serving, expected_pattern(1))
+
+  def test_partial_abort_failure_after_transfer_evicts_only_unaborted_peer(
+      self,
+  ):
+    d1 = FakeDestination("s1", [], status_unreachable=True)
+    d2 = FakeDestination("s2", [], status_unreachable=True)
+
+    async def broken_abort(sync_request=None, **kwargs):
+      del sync_request, kwargs
+      raise ConnectionError("s2 dead during abort")
+
+    d2.abort_weight_sync = broken_abort
+    evicted: list[str] = []
+    evict_reasons: list[str] = []
+    evict = self._make_evict_callback(evicted)
+
+    def track_evict(handle, exc):
+      evict_reasons.append(str(exc))
+      evict(handle, exc)
+
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=track_evict,
+        ),
+    )
+    orig_transfer = self.handler.transfer
+    calls = 0
+
+    def fail_first_transfer(*args, **kwargs):
+      nonlocal calls
+      calls += 1
+      if calls == 1:
+        return weight_sync.TransferResult(
+            req_id=kwargs.get("req_id", ""),
+            success=False,
+            message="transient tx",
+        )
+      return orig_transfer(*args, **kwargs)
+
+    self.handler.transfer = fail_first_transfer
+    result = self.sync(policy_version=2)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(evicted, ["s2"])
+    self.assertEqual(evict_reasons, ["transfer failed"])
+    self.assertEqual(d1.serving, expected_pattern(2))
+
+  def test_aborted_peer_with_lost_abort_reply_is_not_blamed(self):
+    s1 = FakeDestination(
+        "s1", [], fail_on="weight_sync", fail_persistently=True
+    )
+    s2 = FakeDestination("s2", [])
+    orig_abort = s2.abort_weight_sync
+    orig_status = s2.get_weight_sync_status
+    status_attempts = 0
+
+    async def abort_with_lost_reply(sync_request=None, **kwargs):
+      await orig_abort(sync_request=sync_request, **kwargs)
+      raise ConnectionResetError("abort reply lost")
+
+    async def status_flaking_once():
+      nonlocal status_attempts
+      status_attempts += 1
+      if status_attempts == 1:
+        raise ConnectionResetError("reconcile status blip")
+      return await orig_status()
+
+    s2.abort_weight_sync = abort_with_lost_reply
+    s2.get_weight_sync_status = status_flaking_once
+    evicted: list[str] = []
+    self.make(
+        s1,
+        s2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    result = self.sync(policy_version=1)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(evicted, ["s1"])
+    self.assertEqual(s2.serving, expected_pattern(1))
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def _assert_unattributed_all_active_not_retried(self, *, auto_h2d: bool):
+    d1 = FakeDestination("s1", [], auto_h2d=auto_h2d)
+    d2 = FakeDestination("s2", [], auto_h2d=auto_h2d)
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        auto_h2d=auto_h2d,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    self.handler.result_success = False
+    self.handler.result_message = "unattributed link error"
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertIs(ctx.exception.result.state, RoundState.ABORTED)
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertEmpty(evicted)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+    self.assertLen(self.handler.transfers, 1)
+
+  def test_unattributed_all_active_transfer_failure_auto_h2d_true_not_retried(
+      self,
+  ):
+    self._assert_unattributed_all_active_not_retried(auto_h2d=True)
+
+  def test_unattributed_all_active_transfer_failure_auto_h2d_false_not_retried(
+      self,
+  ):
+    self._assert_unattributed_all_active_not_retried(auto_h2d=False)
+
+  def test_auto_h2d_false_dead_active_not_evicted_when_only_pending_evictable(
+      self,
+  ):
+    all_statuses = (
+        worker_registry.AdmissionStatus.ACTIVE,
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    d1 = FakeDestination("s1", [], auto_h2d=False)
+    d2 = FakeDestination("s2", [], auto_h2d=False)
+    d_pending = FakeDestination("s-pending", [], auto_h2d=False)
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        d_pending,
+        auto_h2d=False,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+            evictable_statuses=(
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        ),
+    )
+    worker_registry_testing.set_status(
+        self.registry,
+        "s-pending",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+
+    def transfer_while_active_s2_dies(src_units, dst_units, **kwargs):
+      del src_units, dst_units
+
+      async def dead_status():
+        raise ConnectionResetError("active s2 dead after transfer")
+
+      d2.get_weight_sync_status = dead_status
+      return weight_sync.TransferResult(
+          req_id=kwargs.get("req_id", ""),
+          success=False,
+          message="active s2 unreachable",
+      )
+
+    self.handler.transfer = transfer_while_active_s2_dies
+    with self.assertRaises(WeightSyncError) as ctx:
+      asyncio.run(self.coordinator.sync(1, destination_statuses=all_statuses))
+
+    result = ctx.exception.result
+    self.assertIs(result.state, RoundState.ABORTED)
+    self.assertEqual(result.round_index, 0)
+    self.assertEmpty(evicted)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+    reports = {w.worker_id: w for w in result.workers}
+    self.assertIn("post-transfer liveness probe", reports["s2"].error)
+
+  def test_auto_h2d_false_dead_pending_evicted_when_only_pending_evictable(
+      self,
+  ):
+    all_statuses = (
+        worker_registry.AdmissionStatus.ACTIVE,
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    d_active = FakeDestination("s1", [], auto_h2d=False)
+    d_pending = FakeDestination("s-pending", [], auto_h2d=False)
+    evicted: list[str] = []
+    self.make(
+        d_active,
+        d_pending,
+        auto_h2d=False,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+            evictable_statuses=(
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        ),
+    )
+    worker_registry_testing.set_status(
+        self.registry,
+        "s-pending",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    orig_transfer = self.handler.transfer
+
+    def transfer_while_pending_dies(src_units, dst_units, **kwargs):
+      if d_pending.unit in dst_units:
+
+        async def dead_status():
+          raise ConnectionResetError("pending worker dead after transfer")
+
+        d_pending.get_weight_sync_status = dead_status
+        return weight_sync.TransferResult(
+            req_id=kwargs.get("req_id", ""),
+            success=False,
+            message="pending worker unreachable",
+        )
+      return orig_transfer(src_units, dst_units, **kwargs)
+
+    self.handler.transfer = transfer_while_pending_dies
+    result = asyncio.run(
+        self.coordinator.sync(2, destination_statuses=all_statuses)
+    )
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(result.round_index, 1)
+    self.assertEqual(evicted, ["s-pending"])
+    self.assertIn("s1", self.registry)
+    self.assertNotIn("s-pending", self.registry)
+    self.assertEqual(d_active.serving, expected_pattern(2))
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_unattributed_transfer_lost_abort_reply_downgrades_to_aborted(self):
+    s1 = FakeDestination("s1", [])
+    s2 = FakeDestination("s2", [])
+    orig_abort = s2.abort_weight_sync
+    orig_status = s2.get_weight_sync_status
+    status_attempts = 0
+
+    async def abort_with_lost_reply(sync_request=None, **kwargs):
+      await orig_abort(sync_request=sync_request, **kwargs)
+      raise ConnectionResetError("abort reply lost")
+
+    async def status_flaking_once():
+      nonlocal status_attempts
+      status_attempts += 1
+      if status_attempts == 1:
+        raise ConnectionResetError("reconcile status blip")
+      return await orig_status()
+
+    s2.abort_weight_sync = abort_with_lost_reply
+    s2.get_weight_sync_status = status_flaking_once
+    self.make(s1, s2)
+    self.handler.result_success = False
+    self.handler.result_message = "transient tx failure"
+
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    self.assertIs(ctx.exception.result.state, RoundState.ABORTED)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_post_rollback_does_not_re_poll_workers_serially(self):
+    key = {"req_id": "wsync-v1-r0", "uuid": 1, "policy_version": 1}
+    dest_a = FakeDestination(
+        "sampler-a",
+        [],
+        fail_on="post",
+        fail_persistently=True,
+        round_report_sequence=[
+            dict(key, phase="h2d_done"),  # _call_phase reconcile, 1st post
+            dict(key, phase="h2d_done"),  # classification -> retryable
+            dict(key, phase="h2d_done"),  # _call_phase reconcile, retry
+            dict(key, phase="h2d_done"),  # retry classify -> still_failed
+            dict(key, phase="committed"),  # _rollback concurrent poll
+            {"req_id": "stale", "uuid": 0, "phase": "prepared"},  # if re-polled
+        ],
+    )
+    dest_b = FakeDestination(
+        "sampler-b", [], fail_on="post", fail_persistently=True
+    )
+    self.make(dest_a, dest_b)
+
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    self.assertIs(ctx.exception.result.state, RoundState.PARTIALLY_COMMITTED)
+    reports = {w.worker_id: w for w in ctx.exception.result.workers}
+    self.assertEqual(reports["sampler-a"].phase, "committed")
+    self.assertEqual(reports["sampler-a"].error, "")
+    self.assertFalse(reports["sampler-a"].needs_restart)
+    self.assertEqual(dest_a.status_calls, 5)
+    self.assertEqual(reports["sampler-b"].phase, "aborted")
+    self.assertNotEqual(reports["sampler-b"].error, "")
+
+  def test_source_preparing_failure_does_not_exclude_pending_and_retry(self):
+    all_statuses = (
+        worker_registry.AdmissionStatus.ACTIVE,
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    d_active = FakeDestination("s1", [])
+    d_pending = FakeDestination("s-pending", [])
+    evicted: list[str] = []
+    self.make(
+        d_active,
+        d_pending,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    worker_registry_testing.set_status(
+        self.registry,
+        "s-pending",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+
+    async def broken_prepare(sync_request=None, **kwargs):
+      del sync_request, kwargs
+      raise RuntimeError("trainer prepare broken")
+
+    self.sources[0].prepare_weight_sync = broken_prepare
+    with self.assertRaises(WeightSyncError) as ctx:
+      asyncio.run(self.coordinator.sync(1, destination_statuses=all_statuses))
+
+    self.assertIs(ctx.exception.result.state, RoundState.PREPARING)
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertEmpty(evicted)
+    self.assertIn("s-pending", self.registry)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_unremoved_poisoned_mid_round_destination_preserves_poison(self):
+    d1 = FakeDestination("s1", [])
+    d2 = FakeDestination(
+        "s2", [], fail_on="pre", fail_persistently=True, status_unreachable=True
+    )
+
+    async def broken_abort(sync_request=None, **kwargs):
+      del sync_request, kwargs
+      raise ConnectionError("s2 dead during abort")
+
+    d2.abort_weight_sync = broken_abort
+    callback_calls: list[Any] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=lambda h, exc: callback_calls.append(h),
+        ),
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    self.assertIs(ctx.exception.result.state, RoundState.FAILED_NEEDS_RESTART)
+    self.assertEqual(ctx.exception.result.round_index, 0)
+    self.assertLen(callback_calls, 1)
+    self.assertIn("s2", self.registry)
+    self.assertIsNotNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_cancelled_round_with_retries_releases_source_before_round_done(self):
+    log_exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    logger_provider = sdk_logs.LoggerProvider()
+    logger_provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(log_exporter)
+    )
+    self.addCleanup(logger_provider.shutdown)
+
+    d1 = FakeDestination("s1", [])
+    evicted: list[str] = []
+    self.make(
+        d1,
+        otel_logger_provider=logger_provider,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=1,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+
+    async def _run():
+      pre_entered = asyncio.Event()
+
+      async def block_pre(sync_request=None, **kwargs):
+        del sync_request, kwargs
+        pre_entered.set()
+        await asyncio.Future()
+
+      d1.pre_weight_sync = block_pre
+      task = asyncio.create_task(self.coordinator.sync(1))
+      await pre_entered.wait()
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+
+    asyncio.run(_run())
+    ops = [
+        r.log_record.attributes["tunix.operation"]
+        for r in log_exporter.get_finished_logs()
+    ]
+    self.assertIn("release_done", ops)
+    self.assertEqual(ops[-1], "round_done")
+    self.assertEqual(self.sources[0].release_calls, 1)
+
+  def test_post_failure_committed_survivor_not_re_polled_for_status(self):
+    d1 = FakeDestination("s1", [], status_unreachable=True)
+    d2 = FakeDestination(
+        "s2",
+        [],
+        fail_on="post",
+        fail_persistently=True,
+        status_unreachable=True,
+    )
+    evicted: list[str] = []
+    self.make(
+        d1,
+        d2,
+        fault_tolerance_config=weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            max_retries=0,
+            on_destination_failed=self._make_evict_callback(evicted),
+        ),
+    )
+    result = self.sync(policy_version=1)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertEqual(evicted, ["s2"])
+    self.assertEqual(d1.status_calls, 0)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(d1.serving, expected_pattern(1))
 
 
 if __name__ == "__main__":

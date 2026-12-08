@@ -396,7 +396,10 @@ class BasicTransportSyncTest(absltest.TestCase):
     )
     self.handler.register_work_unit(dst_unit)
 
-    # Transfer with un-staged req_id
+    # Release the staged round so the source exporter no longer holds it.
+    self.exporter.release_weight_sync(req)
+
+    # Transfer with released staged weights fails cleanly.
     res = self.handler.transfer(
         src_units=[src_units[0].unit],
         dst_units=[dst_unit.unit],
@@ -405,6 +408,80 @@ class BasicTransportSyncTest(absltest.TestCase):
     )
     self.assertFalse(res.success)
     self.assertIn("Source exporter has no staged weights", res.message)
+
+  def test_retry_transfer_with_fresh_req_id_pulls_staged_source_and_pushes_round_req_id(
+      self,
+  ):
+    t1 = np.arange(12, dtype=np.float32).reshape(3, 4)
+    req_r0 = datatypes.WeightSyncRequest(
+        extra_config={"req_id": "wsync-v1-r0", "uuid": 1}
+    )
+    src_units = self.exporter.prepare_weight_sync(
+        req_r0,
+        {
+            "w": basic_handler.RawTensorPayload(
+                buffer=t1, shape=(3, 4), dtype="float32"
+            )
+        },
+    )
+    self.handler.register_work_unit(src_units[0])
+
+    dst_unit = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId(job_name="rollout", data_replica_idx=0),
+        control_plane_rpc_address=self.receiver.address,
+        variables=src_units[0].variables,
+        transport_mode="basic",
+        use_ffi=False,
+        artifact_uri=self.receiver.auth_uri,
+    )
+    self.handler.register_work_unit(dst_unit)
+
+    # Retry round carries a fresh req_id and generation while pulling from the
+    # source weights staged under attempt 0's req_id.
+    res = self.handler.transfer(
+        src_units=[src_units[0].unit],
+        dst_units=[dst_unit.unit],
+        req_id="wsync-v1-r1",
+        generation=2,
+    )
+    self.assertTrue(res.success, msg=res.message)
+    self.assertEqual(res.req_id, "wsync-v1-r1")
+    received = self.receiver.pop_round("wsync-v1-r1", 2)
+    np.testing.assert_array_equal(received["w"].buffer, t1)
+    with self.assertRaises(RuntimeError):
+      self.receiver.pop_round("wsync-v1-r0", 1)
+    self.exporter.release_weight_sync(req_r0)
+
+  def test_parse_auth_uri_validation_and_special_char_round_trip(self):
+    # Special characters in req_id round-trip cleanly through percent-encoding.
+    special_req_id = "wsync/a?b&c%20d"
+    t1 = np.ones(4, dtype=np.float32)
+    src_units = self.exporter.prepare_weight_sync(
+        datatypes.WeightSyncRequest(
+            extra_config={"req_id": special_req_id, "uuid": 1}
+        ),
+        {
+            "w": basic_handler.RawTensorPayload(
+                buffer=t1, shape=(4,), dtype="float32"
+            )
+        },
+    )
+    token, parsed_req_id = basic_handler._parse_auth_uri(  # pylint: disable=protected-access
+        src_units[0].artifact_uri
+    )
+    self.assertNotEmpty(token)
+    self.assertEqual(parsed_req_id, special_req_id)
+
+    for bad_uri in (
+        "basic-token:abc?foo=bar",
+        "basic-token:abc?req_id=",
+        "basic-token:?req_id=r0",
+        "basic-token:abc?req_id=r0&extra=1",
+        "basic-token:abc?req_id=r0&req_id=r1",
+    ):
+      with self.subTest(bad_uri=bad_uri):
+        with self.assertRaises(ValueError):
+          basic_handler._parse_auth_uri(bad_uri)  # pylint: disable=protected-access
 
   def test_discard_before_receive_prevents_late_stage_leak(self):
     t1 = np.ones(10, dtype=np.uint16)

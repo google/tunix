@@ -537,6 +537,7 @@ def create_cluster(
       fault_tolerance_config=datatypes.FaultToleranceConfig(
           enabled=bool(ft["enabled"]),
           max_task_retries=int(ft["max_task_retries"]),
+          max_weight_sync_retries=int(ft["max_weight_sync_retries"]),
           poll_retry_budget_s=None if budget is None else float(budget),
           min_active_rollout_ratio=None if ratio is None else float(ratio),
           min_active_rollout_grace_s=float(ft["min_active_rollout_grace_s"]),
