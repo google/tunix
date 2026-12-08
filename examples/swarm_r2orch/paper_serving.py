@@ -280,8 +280,13 @@ class R2OrchTpuGatewayState:
         for t in self.hf_tokenizer.encode(rendered, add_special_tokens=False)
     ]
 
-  def _sync_director_adapter(self, lora_name: str, lora_path: str) -> None:
-    self.hub.snapshot_adapter(lora_name, "solver", lora_path=lora_path)
+  def _sync_director_adapter(
+      self, lora_name: str, lora_path: str, *, from_path: bool = False
+  ) -> None:
+    if from_path:
+      self.hub.snapshot_adapter_from_path(lora_name, lora_path)
+    else:
+      self.hub.snapshot_adapter(lora_name, "solver", lora_path=lora_path)
     if hasattr(self.director_sampler, "update_lora"):
       lora_np, scale = self.hub.lora_numpy_for_serving(
           "solver", served_name=lora_name
@@ -312,12 +317,20 @@ class R2OrchTpuGatewayState:
       if drv is not None and hasattr(drv, "resume"):
         drv.resume()
 
-  def load_adapter(self, lora_name: str, lora_path: str) -> None:
+  def load_adapter(
+      self, lora_name: str, lora_path: str, *, from_path: bool = False
+  ) -> None:
+    """Serves an adapter; `from_path` loads the Director checkpoint from disk.
+
+    By default a Director adapter snapshots the live learner whenever its role
+    exists (the training loop publishes the weights it just updated). Evaluating
+    an earlier or external checkpoint must pass `from_path=True`.
+    """
     with self._lock:
       if "proposer" in lora_name:
         self.hub.snapshot_adapter(lora_name, "proposer", lora_path=lora_path)
       elif "director" in lora_name:
-        self._sync_director_adapter(lora_name, lora_path)
+        self._sync_director_adapter(lora_name, lora_path, from_path=from_path)
       if len(self.hub.served_snapshots) > 4:
         for old_key in list(self.hub.served_snapshots.keys())[:-4]:
           self.hub.served_snapshots.pop(old_key, None)

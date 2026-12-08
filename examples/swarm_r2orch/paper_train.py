@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import gc
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -884,6 +885,21 @@ def run_backbone_alignment_gate(
   return report
 
 
+def eval_suite_groups(upstream_root: Path) -> dict[str, dict[str, Path]]:
+  """Maps `heldout` / `iid` / `ood` to their `{suite: jsonl}` task files."""
+  data_dir = upstream_root / "data" / "r2orch"
+  ood_dir = data_dir / "test" / "ood"
+  return {
+      "heldout": {p.stem: p for p in sorted((data_dir / "heldout").glob("*.jsonl"))},
+      "iid": {p.stem: p for p in sorted((data_dir / "test" / "iid").glob("*.jsonl"))},
+      "ood": {
+          name: ood_dir / f"{name}.jsonl"
+          for name in ("triviaqa", "musique", "math_hard")
+          if (ood_dir / f"{name}.jsonl").is_file()
+      },
+  }
+
+
 def run_full_evaluations(
     *,
     rendered_toml: Path,
@@ -942,14 +958,8 @@ def _run_full_evaluations_body(
 
   cfg = load_adaptive_config(rendered_toml)
   tok = HuggingFaceTokenizer(cfg.proposer_model.base_model_path)
-  iid_dir = upstream_root / "data/r2orch/test/iid"
-  ood_dir = upstream_root / "data/r2orch/test/ood"
-  iid_suites = {p.stem: p for p in sorted(iid_dir.glob("*.jsonl"))}
-  ood_suites = {
-      name: ood_dir / f"{name}.jsonl"
-      for name in ("triviaqa", "musique", "math_hard")
-      if (ood_dir / f"{name}.jsonl").is_file()
-  }
+  suite_groups = eval_suite_groups(upstream_root)
+  iid_suites, ood_suites = suite_groups["iid"], suite_groups["ood"]
   results: dict[str, Any] = {}
   if eval_base:
     if (
@@ -1017,7 +1027,8 @@ def _run_full_evaluations_body(
     )
     if best_ckpt is not None and best_ckpt != dir_ckpt:
       best_name = f"r2orch-director-best-c{best_cycle:04d}"
-      gw_state.load_adapter(best_name, str(best_ckpt))
+      # The live solver role holds the final weights, so read this checkpoint.
+      gw_state.load_adapter(best_name, str(best_ckpt), from_path=True)
       results["best_heldout_meta"] = {
           "cycle": best_cycle,
           "heldout_mean_acc": best_acc,
@@ -1049,6 +1060,121 @@ def _run_full_evaluations_body(
   return results
 
 
+def parse_eval_plan(spec: str, default_ceiling: int) -> list[tuple[str, str, int]]:
+  """Parses `NAME:GROUP[@CEILING],...` into `(name, group, ceiling)` items."""
+  items: list[tuple[str, str, int]] = []
+  for raw in (part.strip() for part in spec.split(",")):
+    if not raw:
+      continue
+    head, _, ceiling = raw.partition("@")
+    name, _, group = head.partition(":")
+    if not name or group not in ("heldout", "iid", "ood"):
+      raise ValueError(
+          f"Bad eval plan item {raw!r}; expected NAME:heldout|iid|ood[@CEILING]"
+      )
+    items.append((name, group, int(ceiling) if ceiling else int(default_ceiling)))
+  return items
+
+
+def materialize_lora_dir(src: str, name: str, *, wait_s: float = 6 * 3600.0) -> Path:
+  """Returns a local checkpoint dir; a `gs://` source is awaited, then fetched."""
+  if not src.startswith("gs://"):
+    return Path(src)
+  import fsspec  # pylint: disable=g-import-not-at-top
+
+  fs = fsspec.filesystem("gs")
+  root = src.rstrip("/")
+  deadline = time.monotonic() + wait_s
+  # `trainer_meta.json` is written last, so it marks a complete checkpoint.
+  while not fs.exists(f"{root}/trainer_meta.json"):
+    if time.monotonic() > deadline:
+      raise TimeoutError(f"LoRA checkpoint never appeared: {root}")
+    print(f"[ckpt-eval] waiting for {root}", flush=True)
+    time.sleep(60)
+    fs.invalidate_cache()
+  dst = Path("/tmp/r2orch_eval_loras") / name
+  dst.mkdir(parents=True, exist_ok=True)
+  for fname in ("lora_weights.npz", "trainer_meta.json"):
+    fs.get(f"{root}/{fname}", str(dst / fname))
+  return dst
+
+
+def _sha256_file(path: Path) -> str:
+  digest = hashlib.sha256()
+  with path.open("rb") as f:
+    for block in iter(lambda: f.read(1 << 24), b""):
+      digest.update(block)
+  return digest.hexdigest()
+
+
+def run_checkpoint_eval_plan(
+    *,
+    rendered_toml: Path,
+    upstream_root: Path,
+    run_root: Path,
+    gw_state: paper_serving.R2OrchTpuGatewayState,
+    concurrency: int,
+    lora_sources: dict[str, str],
+    plan: list[tuple[str, str, int]],
+    limit_per_suite: int = 0,
+) -> dict[str, Any]:
+  """Evaluates named Director checkpoints item by item at zero skills.
+
+  Each `(name, group, ceiling)` item writes `ckpt_evals/<name>_<group>_c<ceiling>`.
+  An item that already has an `eval_summary.json` is reused, so a restarted job
+  resumes at the first unfinished item.
+  """
+  from r2orch.application import load_adaptive_config  # pylint: disable=g-import-not-at-top
+  from r2orch.selfplay_runtime import HuggingFaceTokenizer  # pylint: disable=g-import-not-at-top
+
+  cfg = load_adaptive_config(rendered_toml)
+  tok = HuggingFaceTokenizer(cfg.proposer_model.base_model_path)
+  groups = eval_suite_groups(upstream_root)
+  out_root = run_root / "ckpt_evals"
+  report: dict[str, Any] = {}
+  digests: dict[str, str] = {}
+  active = ""
+  for name, group, ceiling in plan:
+    item_dir = out_root / f"{name}_{group}_c{ceiling}"
+    summary_p = item_dir / "eval_summary.json"
+    if not summary_p.is_file():
+      served = f"r2orch-director-{name}"
+      if active != name:
+        lora_dir = materialize_lora_dir(lora_sources[name], name)
+        digests[name] = _sha256_file(lora_dir / "lora_weights.npz")
+        gw_state.load_adapter(served, str(lora_dir), from_path=True)
+        active = name
+        print(f"[ckpt-eval] serving {served} sha256={digests[name]}", flush=True)
+      shutil.rmtree(item_dir, ignore_errors=True)  # drops a partial earlier attempt
+      item_dir.mkdir(parents=True, exist_ok=True)
+      item_meta = {
+          "checkpoint": name,
+          "suite_group": group,
+          "output_ceiling": ceiling,
+          "lora_source": lora_sources[name],
+          "lora_sha256": digests[name],
+      }
+      (item_dir / "eval_meta.json").write_text(
+          json.dumps(item_meta, indent=2) + "\n", encoding="utf-8"
+      )
+      os.environ["R2ORCH_OUTPUT_CEILING"] = str(ceiling)
+      paper_eval.evaluate_zero_skill_suites(
+          cfg,
+          tok,
+          groups[group],
+          output_dir=item_dir,
+          served_director=served,
+          concurrency=concurrency,
+          runs=1,
+          limit_per_suite=limit_per_suite,
+      )
+    report[item_dir.name] = json.loads(summary_p.read_text(encoding="utf-8"))
+    (out_root / "report.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+  return report
+
+
 def parse_cli() -> argparse.Namespace:
   p = argparse.ArgumentParser(description=__doc__)
   p.add_argument(
@@ -1069,6 +1195,18 @@ def parse_cli() -> argparse.Namespace:
   p.add_argument("--eval-base", action="store_true")
   p.add_argument("--eval-best-checkpoint", action="store_true")
   p.add_argument("--eval-limit", type=int, default=0)
+  p.add_argument(
+      "--eval-lora",
+      action="append",
+      default=[],
+      metavar="NAME=DIR",
+      help="Director LoRA checkpoint dir (local or gs://) for --eval-plan.",
+  )
+  p.add_argument(
+      "--eval-plan",
+      default="",
+      help="Comma-separated NAME:heldout|iid|ood[@CEILING] items for --mode eval.",
+  )
   p.add_argument("--output-ceiling", type=int, default=4096)
   p.add_argument("--rollout-wall-time-s", type=float, default=1800.0)
   p.add_argument("--async-next-cycle", action="store_true")
@@ -1255,6 +1393,21 @@ def main() -> int:
         limit_per_suite=args.eval_limit,
     )
     print("[backbone_eval] COMPLETE:", json.dumps(rep), flush=True)
+    return 0
+
+  if args.mode == "eval" and args.eval_plan:
+    plan_rep = run_checkpoint_eval_plan(
+        rendered_toml=rendered,
+        upstream_root=args.upstream_root,
+        run_root=args.run_root,
+        gw_state=gw_state,
+        concurrency=args.eval_concurrency,
+        lora_sources=dict(item.split("=", 1) for item in args.eval_lora),
+        plan=parse_eval_plan(args.eval_plan, args.output_ceiling),
+        limit_per_suite=args.eval_limit,
+    )
+    plan_accs = {key: val["mean_acc"] for key, val in plan_rep.items()}
+    print("[ckpt-eval] COMPLETE:", json.dumps(plan_accs), flush=True)
     return 0
 
   import r2orch.training as r2_training  # pylint: disable=g-import-not-at-top

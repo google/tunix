@@ -273,6 +273,22 @@ class SharedTunixLearnerHub:
         scale = float(meta.get("lora_scale", 1.0))
         self.served_snapshots[served_name] = (loaded_p, scale)
 
+  def snapshot_adapter_from_path(self, served_name: str, lora_path: str) -> None:
+    """Serves the checkpoint stored at `lora_path`, ignoring any live role.
+
+    `snapshot_adapter` copies the live learner whenever its role exists, so it
+    cannot serve an earlier or external checkpoint once a role is restored.
+    Raises if `lora_path` holds no `lora_weights.npz`.
+    """
+    loaded_p, _, meta = paper_lora.load_lora_weights(
+        Path(lora_path), mesh=self.mesh
+    )
+    with self._lock:
+      self.served_snapshots[served_name] = (
+          loaded_p,
+          float(meta.get("lora_scale", 1.0)),
+      )
+
   def lora_numpy_for_serving(
       self,
       role: str = "solver",

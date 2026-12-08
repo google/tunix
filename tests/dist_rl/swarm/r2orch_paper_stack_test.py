@@ -17,6 +17,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from dataclasses import field
+import hashlib
+import json
+import os
+import pathlib
 import tempfile
 from typing import Any
 from unittest import mock
@@ -36,6 +40,7 @@ from examples.swarm_r2orch import paper_kernels
 from examples.swarm_r2orch import paper_lora
 from examples.swarm_r2orch import paper_retrieval
 from examples.swarm_r2orch import paper_serving
+from examples.swarm_r2orch import paper_train
 from examples.swarm_r2orch import paper_trainer
 
 
@@ -450,6 +455,130 @@ class R2OrchPaperStackTest(absltest.TestCase):
       self.assertEqual(len(deadlines_set), 1)
       self.assertEqual(deadlines_set[0]["total_timeout_s"], 2700.0)
       self.assertEqual(closed_count[0], 1)
+
+  def test_load_adapter_from_path_serves_checkpoint_not_live_role(self):
+    model = _make_tiny_qwen3p5()
+    hub = paper_trainer.SharedTunixLearnerHub(None, preloaded_model=model)
+    dummy_dir = _DummyVllmSampler()
+    with tempfile.TemporaryDirectory() as tmp:
+      live = hub.ensure_role("solver", _StubPolicyConfig(checkpoint_root=tmp), seed=1)
+      saved = {
+          key: {"lora_a": pair["lora_a"] + 1.0, "lora_b": pair["lora_b"] + 2.0}
+          for key, pair in live.lora_params.items()
+      }
+      ckpt_dir = paper_lora.save_lora_checkpoint(
+          f"{tmp}/ckpts",
+          step=7,
+          lora_params=saved,
+          opt_arrays={},
+          metadata={"lora_scale": 0.5},
+          publish_latest=False,
+      )
+      gw = paper_serving.R2OrchTpuGatewayState(
+          hf_tokenizer=_TinyDummyTokenizer(),
+          director_jinja="",
+          hub=hub,
+          worker_sampler=dummy_dir,
+          director_sampler=dummy_dir,
+          max_model_len=512,
+      )
+      gw.load_adapter("r2orch-director-live", str(ckpt_dir))
+      gw.load_adapter("r2orch-director-ckpt", str(ckpt_dir), from_path=True)
+      key = next(iter(saved))
+      live_snap, live_scale = hub.served_snapshots["r2orch-director-live"]
+      ckpt_snap, ckpt_scale = hub.served_snapshots["r2orch-director-ckpt"]
+      # Without `from_path` the gateway publishes the live learner, not the path.
+      np.testing.assert_array_equal(
+          np.asarray(live_snap[key]["lora_b"]),
+          np.asarray(live.lora_params[key]["lora_b"]),
+      )
+      np.testing.assert_array_equal(
+          np.asarray(ckpt_snap[key]["lora_b"]), np.asarray(saved[key]["lora_b"])
+      )
+      self.assertEqual(live_scale, live.lora_scale)
+      self.assertEqual(ckpt_scale, 0.5)
+      self.assertEqual(dummy_dir.updated, 2)
+      with self.assertRaises(FileNotFoundError):
+        gw.load_adapter("r2orch-director-missing", f"{tmp}/absent", from_path=True)
+
+  def test_checkpoint_eval_plan_resumes_and_sets_ceiling(self):
+    self.assertEqual(
+        paper_train.parse_eval_plan("c74:iid, official:heldout@12288,", 4096),
+        [("c74", "iid", 4096), ("official", "heldout", 12288)],
+    )
+    with self.assertRaises(ValueError):
+      paper_train.parse_eval_plan("c74:test", 4096)
+
+    loads: list[tuple[str, bool]] = []
+    ceilings: list[str] = []
+
+    class _FakeGateway:
+
+      def load_adapter(self, name: str, path: str, *, from_path: bool = False) -> None:
+        del path
+        loads.append((name, from_path))
+
+    def _fake_eval(cfg, tok, suites, *, output_dir, served_director, **kwargs):
+      del cfg, tok, suites, kwargs
+      ceilings.append(os.environ["R2ORCH_OUTPUT_CEILING"])
+      report = {"served_director": served_director, "mean_acc": 50.0}
+      (output_dir / "eval_summary.json").write_text(json.dumps(report), encoding="utf-8")
+      return report
+
+    fake_modules = {
+        "r2orch": mock.MagicMock(),
+        "r2orch.application": mock.MagicMock(),
+        "r2orch.selfplay_runtime": mock.MagicMock(),
+    }
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.dict("sys.modules", fake_modules),
+        mock.patch.object(paper_eval, "evaluate_zero_skill_suites", _fake_eval),
+        mock.patch.dict(os.environ, {"R2ORCH_OUTPUT_CEILING": "4096"}),
+    ):
+      root = pathlib.Path(tmp)
+      for name in ("c74", "official"):
+        (root / name).mkdir()
+        (root / name / "lora_weights.npz").write_bytes(name.encode())
+      common = dict(
+          rendered_toml=root / "cfg.toml",
+          upstream_root=root,
+          run_root=root / "run",
+          gw_state=_FakeGateway(),
+          concurrency=2,
+          lora_sources={name: str(root / name) for name in ("c74", "official")},
+      )
+      plan = [
+          ("c74", "iid", 4096),
+          ("official", "heldout", 4096),
+          ("official", "heldout", 12288),
+      ]
+      first = paper_train.run_checkpoint_eval_plan(plan=plan[:2], **common)
+      again = paper_train.run_checkpoint_eval_plan(plan=plan, **common)
+      out_root = root / "run" / "ckpt_evals"
+      meta = json.loads(
+          (out_root / "official_heldout_c12288" / "eval_meta.json").read_text()
+      )
+      saved_report = json.loads((out_root / "report.json").read_text())
+
+    self.assertEqual(list(first), ["c74_iid_c4096", "official_heldout_c4096"])
+    self.assertEqual(
+        list(again),
+        ["c74_iid_c4096", "official_heldout_c4096", "official_heldout_c12288"],
+    )
+    self.assertEqual(saved_report, again)
+    # The second call reuses both finished items and only serves the last one.
+    self.assertEqual(
+        loads,
+        [
+            ("r2orch-director-c74", True),
+            ("r2orch-director-official", True),
+            ("r2orch-director-official", True),
+        ],
+    )
+    self.assertEqual(ceilings, ["4096", "4096", "12288"])
+    self.assertEqual(meta["lora_sha256"], hashlib.sha256(b"official").hexdigest())
+    self.assertEqual(meta["output_ceiling"], 12288)
 
 
 if __name__ == "__main__":
