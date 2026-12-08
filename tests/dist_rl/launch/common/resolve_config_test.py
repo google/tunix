@@ -1458,6 +1458,7 @@ weight_sync_config:
         {
             "enabled": True,
             "max_task_retries": 1,
+            "max_weight_sync_retries": 1,
             "poll_retry_budget_s": None,
             "min_active_rollout_ratio": 0.5,
             "min_active_rollout_grace_s": 900.0,
@@ -1467,6 +1468,7 @@ weight_sync_config:
         ft_values(
             "cluster_config.fault_tolerance.enabled=false",
             "cluster_config.fault_tolerance.max_task_retries=3",
+            "cluster_config.fault_tolerance.max_weight_sync_retries=4",
             "cluster_config.fault_tolerance.poll_retry_budget_s=45.5",
             "cluster_config.fault_tolerance.min_active_rollout_ratio=null",
             "cluster_config.fault_tolerance.min_active_rollout_grace_s=0",
@@ -1474,6 +1476,7 @@ weight_sync_config:
         {
             "enabled": False,
             "max_task_retries": 3,
+            "max_weight_sync_retries": 4,
             "poll_retry_budget_s": 45.5,
             "min_active_rollout_ratio": None,
             "min_active_rollout_grace_s": 0,
@@ -1482,12 +1485,14 @@ weight_sync_config:
     self.assertEqual(
         ft_values(
             "cluster_config.fault_tolerance.max_task_retries=0",
+            "cluster_config.fault_tolerance.max_weight_sync_retries=0",
             "cluster_config.fault_tolerance.poll_retry_budget_s=0",
             "cluster_config.fault_tolerance.min_active_rollout_ratio=1",
         ),
         {
             "enabled": True,
             "max_task_retries": 0,
+            "max_weight_sync_retries": 0,
             "poll_retry_budget_s": 0,
             "min_active_rollout_ratio": 1,
             "min_active_rollout_grace_s": 900.0,
@@ -1499,6 +1504,11 @@ weight_sync_config:
         "cluster_config.fault_tolerance.max_task_retries=1.5",
         "cluster_config.fault_tolerance.max_task_retries=null",
         "cluster_config.fault_tolerance.max_task_retries=abc",
+        "cluster_config.fault_tolerance.max_weight_sync_retries=true",
+        "cluster_config.fault_tolerance.max_weight_sync_retries=false",
+        "cluster_config.fault_tolerance.max_weight_sync_retries=1.5",
+        "cluster_config.fault_tolerance.max_weight_sync_retries=null",
+        "cluster_config.fault_tolerance.max_weight_sync_retries=abc",
         "cluster_config.fault_tolerance.poll_retry_budget_s=true",
         "cluster_config.fault_tolerance.poll_retry_budget_s=abc",
         "cluster_config.fault_tolerance.min_active_rollout_ratio=false",
@@ -1514,6 +1524,7 @@ weight_sync_config:
 
     for arg in (
         "cluster_config.fault_tolerance.max_task_retries=-1",
+        "cluster_config.fault_tolerance.max_weight_sync_retries=-1",
         "cluster_config.fault_tolerance.poll_retry_budget_s=-0.1",
         "cluster_config.fault_tolerance.poll_retry_budget_s=.inf",
         "cluster_config.fault_tolerance.poll_retry_budget_s=-.inf",
