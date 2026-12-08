@@ -21,13 +21,31 @@ import subprocess
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from tunix.deployment import otel_dashboard
 from tunix.rl.common import otel_registry
+
+
+_ENV_SPEC = otel_registry.InstrumentSpec(
+    name="ext.env.acquire_sec",
+    kind="histogram",
+    role="env",
+    unit="s",
+    description="External env acquire latency.",
+)
 
 
 def _xy_widgets(dashboard: dict[str, object]) -> list[dict[str, object]]:
   tiles = dashboard["mosaicLayout"]["tiles"]
   return [tile["widget"] for tile in tiles if "xyChart" in tile["widget"]]
+
+
+def _section_headers(dashboard: dict[str, object]) -> list[str]:
+  return [
+      tile["widget"]["text"]["content"]
+      for tile in dashboard["mosaicLayout"]["tiles"]
+      if "text" in tile["widget"]
+  ]
 
 
 def _queries(widget: dict[str, object]) -> list[dict[str, object]]:
@@ -37,7 +55,7 @@ def _queries(widget: dict[str, object]) -> list[dict[str, object]]:
   ]
 
 
-class OtelDashboardTest(absltest.TestCase):
+class OtelDashboardTest(parameterized.TestCase):
 
   def test_auto_discovers_all_registered_metrics_by_role(self):
     sections = dict(otel_dashboard.charts_by_role())
@@ -173,43 +191,34 @@ class OtelDashboardTest(absltest.TestCase):
         display_name="d", run_id="run_ts"
     )
     by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+    for title, group_by in (
+        (
+            "tunix.traj_store.caller_stall_sec (p50, p99)",
+            [
+                "metric.label.tunix_role",
+                "metric.label.backend",
+                "metric.label.op",
+            ],
+        ),
+        (
+            "tunix.traj_store.write_sec (p50, p99)",
+            ["metric.label.backend"],
+        ),
+    ):
+      with self.subTest(title=title):
+        datasets = by_title[title]["xyChart"]["dataSets"]
+        self.assertEqual([ds["plotType"] for ds in datasets], ["LINE", "LINE"])
+        aggs = [q["aggregation"] for q in _queries(by_title[title])]
+        self.assertEqual(
+            [(a["perSeriesAligner"], a["crossSeriesReducer"]) for a in aggs],
+            [
+                ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+                ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+            ],
+        )
+        self.assertEqual([a["groupByFields"] for a in aggs], [group_by] * 2)
+
     for title, plot_type, aligner, reducer, group_by in (
-        (
-            "tunix.traj_store.caller_stall_sec (p50)",
-            "LINE",
-            "ALIGN_DELTA",
-            "REDUCE_PERCENTILE_50",
-            [
-                "metric.label.tunix_role",
-                "metric.label.backend",
-                "metric.label.op",
-            ],
-        ),
-        (
-            "tunix.traj_store.caller_stall_sec (p99)",
-            "LINE",
-            "ALIGN_DELTA",
-            "REDUCE_PERCENTILE_99",
-            [
-                "metric.label.tunix_role",
-                "metric.label.backend",
-                "metric.label.op",
-            ],
-        ),
-        (
-            "tunix.traj_store.write_sec (p50)",
-            "LINE",
-            "ALIGN_DELTA",
-            "REDUCE_PERCENTILE_50",
-            ["metric.label.backend"],
-        ),
-        (
-            "tunix.traj_store.write_sec (p99)",
-            "LINE",
-            "ALIGN_DELTA",
-            "REDUCE_PERCENTILE_99",
-            ["metric.label.backend"],
-        ),
         (
             "tunix.traj_store.queue_depth",
             "LINE",
@@ -342,8 +351,13 @@ class OtelDashboardTest(absltest.TestCase):
     self.assertEqual(phase_agg["crossSeriesReducer"], "REDUCE_SUM")
     self.assertEqual(phase_agg["groupByFields"], ["metric.label.phase"])
 
-    self.assertIn("tunix.orchestrator.step.duration (p50)", by_title)
-    self.assertIn("tunix.orchestrator.step.duration (p99)", by_title)
+    self.assertIn("tunix.orchestrator.step.duration (p50, p99)", by_title)
+    self.assertLen(
+        by_title["tunix.orchestrator.step.duration (p50, p99)"]["xyChart"][
+            "dataSets"
+        ],
+        2,
+    )
     queue_ds = by_title["tunix.orchestrator.queue.groups"]["xyChart"][
         "dataSets"
     ][0]
@@ -648,6 +662,198 @@ class OtelDashboardTest(absltest.TestCase):
       otel_dashboard.ensure_dashboard(
           project="proj-a", run_cmd=stdout_only_error
       )
+
+  def test_default_dashboard_omits_env_section_and_matches_registered_specs(
+      self,
+  ):
+    default_dash = otel_dashboard.render_dashboard()
+    explicit_dash = otel_dashboard.render_dashboard(
+        specs=otel_registry.registered_specs()
+    )
+    self.assertEqual(default_dash, explicit_dash)
+    self.assertNotIn("### Environment", _section_headers(default_dash))
+
+  def test_external_env_specs_place_environment_section_before_event_logs(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="Custom Tunix + Env",
+        specs=(*otel_registry.registered_specs(), _ENV_SPEC),
+    )
+    self.assertEqual(
+        _section_headers(dashboard)[-2:], ["### Environment", "### Event Logs"]
+    )
+
+  @parameterized.named_parameters(
+      ("empty_specs", ()),
+      ("non_empty_specs", (_ENV_SPEC,)),
+  )
+  def test_ensure_dashboard_rejects_custom_specs_with_default_display_name(
+      self, custom_specs
+  ):
+    called = False
+
+    def fail_if_called(cmd, **_kwargs):
+      nonlocal called
+      called = True
+      raise AssertionError(f"Should not invoke gcloud: {cmd}")
+
+    with self.assertRaisesRegex(ValueError, "distinct `display_name`"):
+      otel_dashboard.ensure_dashboard(
+          project="proj-a",
+          specs=custom_specs,
+          run_cmd=fail_if_called,
+      )
+    self.assertFalse(called)
+
+  def test_ensure_dashboard_allows_custom_specs_with_distinct_display_name(
+      self,
+  ):
+    captured_payload: dict[str, object] = {}
+
+    def fake_run(cmd, **_kwargs):
+      if cmd[1:4] == ["monitoring", "dashboards", "list"]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+      if cmd[1:4] == ["monitoring", "dashboards", "create"]:
+        cfg_arg = next(a for a in cmd if a.startswith("--config-from-file="))
+        with open(cfg_arg.split("=", 1)[1]) as f:
+          captured_payload.update(json.load(f))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"name": "projects/1/dashboards/env-id"}),
+            stderr="",
+        )
+      raise AssertionError(f"Unexpected command: {cmd}")
+
+    dash_id, project, action = otel_dashboard.ensure_dashboard(
+        display_name="Tunix RL + custom env",
+        project="proj-a",
+        specs=(*otel_registry.registered_specs(), _ENV_SPEC),
+        run_cmd=fake_run,
+    )
+    self.assertEqual(
+        (dash_id, project, action), ("env-id", "proj-a", "created")
+    )
+    self.assertEqual(
+        captured_payload["displayName"], "Tunix RL + custom env"
+    )
+    self.assertEqual(
+        _section_headers(captured_payload)[-2:],
+        ["### Environment", "### Event Logs"],
+    )
+
+  def test_multi_aggregation_overlays_datasets_with_legend_template(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_11"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+    self.assertNotIn("tunix.worker.execution_sec (p50)", by_title)
+    self.assertNotIn("tunix.worker.execution_sec (p99)", by_title)
+    exec_datasets = by_title["tunix.worker.execution_sec (p50, p99)"][
+        "xyChart"
+    ]["dataSets"]
+    self.assertLen(exec_datasets, 2)
+    self.assertEqual(
+        [
+            ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"][
+                "crossSeriesReducer"
+            ]
+            for ds in exec_datasets
+        ],
+        ["REDUCE_PERCENTILE_50", "REDUCE_PERCENTILE_99"],
+    )
+    self.assertEqual(
+        [ds["legendTemplate"] for ds in exec_datasets],
+        ["p50 (${metric.labels.status})", "p99 (${metric.labels.status})"],
+    )
+    # Single-aggregation charts omit legendTemplate.
+    self.assertNotIn(
+        "legendTemplate",
+        by_title["tunix.perf.weight_sync.bytes_total"]["xyChart"]["dataSets"][
+            0
+        ],
+    )
+
+  def test_overlaid_percentiles_legend_includes_run_id_when_unfiltered(self):
+    dashboard = otel_dashboard.render_dashboard(display_name="d")
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+    exec_datasets = by_title["tunix.worker.execution_sec (p50, p99)"][
+        "xyChart"
+    ]["dataSets"]
+    self.assertEqual(
+        [ds["legendTemplate"] for ds in exec_datasets],
+        [
+            "p50 (${metric.labels.tunix_run_id}, ${metric.labels.status})",
+            "p99 (${metric.labels.tunix_run_id}, ${metric.labels.status})",
+        ],
+    )
+
+  def test_overlaid_percentiles_without_group_by_uses_bare_suffix_and_one_tile(
+      self,
+  ):
+    spec = otel_registry.InstrumentSpec(
+        name="tunix.worker.custom_sec",
+        kind="histogram",
+        role="rollout",
+        unit="s",
+        description="Custom ungrouped latency.",
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", specs=(spec,), run_id="r"
+    )
+    widgets = _xy_widgets(dashboard)
+    self.assertLen(widgets, 1)
+    self.assertEqual(widgets[0]["title"], "tunix.worker.custom_sec (p50, p99)")
+    datasets = widgets[0]["xyChart"]["dataSets"]
+    self.assertLen(datasets, 2)
+    self.assertEqual(
+        [ds["legendTemplate"] for ds in datasets], ["p50", "p99"]
+    )
+    for ds in datasets:
+      agg = ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+      self.assertNotIn("groupByFields", agg)
+
+  def test_multi_aggregation_routes_distinct_aligners_per_dataset(self):
+    spec = otel_registry.InstrumentSpec(
+        name="tunix.worker.queue_depth",
+        kind="gauge",
+        role="rollout",
+        unit="{request}",
+        description="Gauge with distinct per-dataset aligners.",
+        aggregations=(
+            ("ALIGN_MEAN", "REDUCE_MEAN"),
+            ("ALIGN_MAX", "REDUCE_MAX"),
+        ),
+    )
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", specs=(spec,), run_id="r"
+    )
+    widgets = _xy_widgets(dashboard)
+    self.assertLen(widgets, 1)
+    self.assertEqual(
+        widgets[0]["title"], "tunix.worker.queue_depth (mean, max)"
+    )
+    datasets = widgets[0]["xyChart"]["dataSets"]
+    self.assertEqual(
+        [
+            (
+                ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"][
+                    "perSeriesAligner"
+                ],
+                ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"][
+                    "crossSeriesReducer"
+                ],
+            )
+            for ds in datasets
+        ],
+        [("ALIGN_MEAN", "REDUCE_MEAN"), ("ALIGN_MAX", "REDUCE_MAX")],
+    )
+    self.assertEqual(
+        [ds["legendTemplate"] for ds in datasets], ["mean", "max"]
+    )
 
 
 if __name__ == "__main__":

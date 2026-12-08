@@ -38,6 +38,7 @@ Role = Literal[
     "weight_sync",
     "orchestrator",
     "traj_store",
+    "env",
 ]
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
@@ -155,6 +156,8 @@ DEFAULT_AGGREGATIONS: Mapping[Kind, tuple[tuple[Aligner, Reducer], ...]] = {
     "gauge": (("ALIGN_MEAN", "REDUCE_MEAN"),),
 }
 
+# External environment backends supply `role="env"` specs via `specs=`;
+# Tunix registers none by default, and `specs_by_role()` omits empty roles.
 ROLE_TITLES: Mapping[Role, str] = {
     "cluster": "Cluster Capacity",
     "rollout": "Rollout Worker",
@@ -163,6 +166,7 @@ ROLE_TITLES: Mapping[Role, str] = {
     "weight_sync": "Weight Sync",
     "orchestrator": "Orchestrator",
     "traj_store": "Trajectory Store",
+    "env": "Environment",
 }
 
 
@@ -202,8 +206,10 @@ class InstrumentSpec:
     y_label: Optional chart y-axis label; defaults to `unit`.
     plot_type: Cloud Monitoring plot type (`"LINE"`, `"STACKED_AREA"`, or
       `"STACKED_BAR"`).
-    aggregations: Sequence of `(aligner, reducer)` pairs to render as charts;
-      empty tuple uses `DEFAULT_AGGREGATIONS[kind]`.
+    aggregations: Sequence of `(aligner, reducer)` pairs to render on the chart;
+      empty tuple uses `DEFAULT_AGGREGATIONS[kind]`. Multiple pairs overlay as
+      datasets on one chart and require `plot_type="LINE"` (otherwise
+      `__post_init__` raises `ValueError`).
   """
 
   name: str
@@ -231,6 +237,11 @@ class InstrumentSpec:
             f"{self.name}: aggregation {agg} is invalid for {self.kind!r};"
             f" expected one of {sorted(valid)}."
         )
+    if len(self.effective_aggregations) > 1 and self.plot_type != "LINE":
+      raise ValueError(
+          f"{self.name}: multi-aggregation overlays require plot_type='LINE',"
+          f" got {self.plot_type!r}."
+      )
 
   @property
   def effective_y_label(self) -> str:
@@ -256,6 +267,11 @@ def register(spec: InstrumentSpec) -> InstrumentSpec:
   return spec
 
 
+def registered_specs() -> tuple[InstrumentSpec, ...]:
+  """Returns all globally registered specs in registration order."""
+  return tuple(_REGISTRY.values())
+
+
 def role_title(role: Role) -> str:
   """Returns the display header for `role`."""
   return ROLE_TITLES[role]
@@ -265,7 +281,7 @@ def specs_by_role(
     specs: Sequence[InstrumentSpec] | None = None,
 ) -> dict[Role, tuple[InstrumentSpec, ...]]:
   """Groups `specs` (defaulting to the global registry) by `role`."""
-  items = tuple(_REGISTRY.values()) if specs is None else tuple(specs)
+  items = registered_specs() if specs is None else tuple(specs)
   grouped: dict[Role, list[InstrumentSpec]] = {}
   for spec in items:
     grouped.setdefault(spec.role, []).append(spec)
