@@ -1,7 +1,8 @@
 """Agentic FrozenLake GRPO recipe for the Zero-TIM three-party check.
 
-Qwen3-0.6B on a few chips of one TPU host (actor, reference and rollout share
-one pure tensor-parallel mesh), the continuous batching engine
+Supports both dense (`--model_preset qwen3_0p6b`, pure TP) and MoE
+(`--model_preset qwen3_30b_a3b`, TP attention + full-mesh EP experts over
+`(fsdp, tp)`) models using the continuous batching engine
 (``rollout_engine='vanilla_v2'``) in Zero-TIM mode and the Zero-TIM model
 ``Qwen3Canon`` (batch-invariant, fixed-reduction-order kernels on both the
 sampler and the learner). The run measures whether three log-probabilities of
@@ -61,6 +62,7 @@ import pandas as pd
 import transformers
 from tunix.cli.utils import data as data_lib
 from tunix.experimental.zero_tim_kernel.bench.qwen3 import qwen3_model_canon as qwen3_canon
+from tunix.experimental.zero_tim_kernel.moe import dispatch as moe_dispatch
 from tunix.models import safetensors_loader
 from tunix.models.qwen3 import model as model_lib
 from tunix.models.qwen3 import params as params_lib
@@ -80,6 +82,12 @@ try:
 except Exception:  # pylint: disable=broad-exception-caught
   pass
 
+if "proxy" in os.getenv("JAX_PLATFORMS", ""):
+  import pathwaysutils  # pylint: disable=g-import-not-at-top
+
+  pathwaysutils.initialize()
+  print("pathwaysutils.initialize() succeeded.")
+
 print("jax devices: ", jax.devices())
 
 
@@ -95,8 +103,25 @@ def _str2bool(value: str) -> bool:
 
 arg_parser = argparse.ArgumentParser(
     description=(
-        "FrozenLake GRPO on Qwen3-0.6B: Zero-TIM three-party logprob check."
+        "FrozenLake GRPO on Qwen3 (dense or MoE): Zero-TIM three-party"
+        " logprob check."
     )
+)
+arg_parser.add_argument(
+    "--model_preset",
+    type=str,
+    default="qwen3_0p6b",
+    choices=["qwen3_0p6b", "qwen3_30b_a3b"],
+    help="Model architecture preset ('qwen3_0p6b' dense or 'qwen3_30b_a3b' MoE).",
+)
+arg_parser.add_argument(
+    "--moe_recv_capacity_factor",
+    type=float,
+    default=4.0,
+    help=(
+        "Expert-parallel receive capacity headroom factor for MoE dispatch"
+        " (<= 0 uses worst-case capacity)."
+    ),
 )
 arg_parser.add_argument(
     "--model",
@@ -263,14 +288,42 @@ MAX_TO_KEEP = 1
 # ====== Rollout ======
 ROLLOUT_ENGINE = os.getenv("ROLLOUT_ENGINE", "vanilla_v2")
 
-# ====== Paths ======
-MODEL_VERSION = "Qwen/Qwen3-0.6B"
-MODEL_DOWNLOAD_DIR = os.getenv("FROZENLAKE_MODEL_DIR", "/tmp/models/Qwen3-0.6B")
+# ====== Paths & Model Preset ======
+_MODEL_PRESETS = {
+    "qwen3_0p6b": (
+        "Qwen/Qwen3-0.6B",
+        "/tmp/models/Qwen3-0.6B",
+        model_lib.ModelConfig.qwen3_0p6b,
+    ),
+    "qwen3_30b_a3b": (
+        "Qwen/Qwen3-30B-A3B-Instruct-2507",
+        "/tmp/models/Qwen3-30B-A3B-Instruct-2507",
+        model_lib.ModelConfig.qwen3_30b_a3b,
+    ),
+}
+MODEL_VERSION, _DEFAULT_MODEL_DIR, _CONFIG_FACTORY = _MODEL_PRESETS[
+    args.model_preset
+]
+IS_MOE = args.model_preset == "qwen3_30b_a3b"
+MODEL_DOWNLOAD_DIR = os.getenv("FROZENLAKE_MODEL_DIR", _DEFAULT_MODEL_DIR)
+TOKENIZER_DIR = os.getenv("FROZENLAKE_TOKENIZER_DIR", "")
 DATA_DIR = os.getenv("FROZENLAKE_DATA_DIR", "/tmp/data/frozenlake")
 OUTPUT_DIR = os.getenv(
-    "FROZENLAKE_OUTPUT_DIR", f"/tmp/tunix-frozenlake-zero-tim/{MODEL_KIND}"
+    "FROZENLAKE_OUTPUT_DIR",
+    f"/tmp/tunix-frozenlake-zero-tim/{args.model_preset}_{MODEL_KIND}",
 )
 os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+if IS_MOE and ZERO_TIM:
+  moe_dispatch.RECV_CAPACITY_FACTOR = (
+      None
+      if args.moe_recv_capacity_factor <= 0
+      else args.moe_recv_capacity_factor
+  )
+  absl_logging.info(
+      "MoE Zero-TIM: RECV_CAPACITY_FACTOR=%s",
+      moe_dispatch.RECV_CAPACITY_FACTOR,
+  )
 
 CKPT_DIR = None
 TB_LOG_DIR = os.path.join(OUTPUT_DIR, "tb")
@@ -367,7 +420,21 @@ def create_datasets(
   return train_ds, test_ds
 
 
-tokenizer = AutoTokenizer.from_pretrained(MODEL_VERSION)
+_tokenizer_src = (
+    TOKENIZER_DIR
+    if TOKENIZER_DIR
+    else (
+        MODEL_DOWNLOAD_DIR
+        if (
+            not MODEL_DOWNLOAD_DIR.startswith("gs://")
+            and os.path.isfile(
+                os.path.join(MODEL_DOWNLOAD_DIR, "tokenizer_config.json")
+            )
+        )
+        else MODEL_VERSION
+    )
+)
+tokenizer = AutoTokenizer.from_pretrained(_tokenizer_src)
 # Disable Qwen3 thinking mode: the agent prompt already asks for step-by-step
 # reasoning, and thinking exhausts the response budget before an action.
 chat_parser = parser.QwenChatTemplateParser(tokenizer, enable_thinking=False)
@@ -394,13 +461,27 @@ show_hbm_usage = sft_utils.show_hbm_usage
 show_hbm_usage("Done with loading datasets")
 
 # ====== Download + load model ======
-if not os.path.isdir(MODEL_DOWNLOAD_DIR) or not any(
-    f.endswith(".safetensors") for f in os.listdir(MODEL_DOWNLOAD_DIR)
+if not MODEL_DOWNLOAD_DIR.startswith("gs://") and (
+    not os.path.isdir(MODEL_DOWNLOAD_DIR)
+    or not any(
+        f.endswith(".safetensors") for f in os.listdir(MODEL_DOWNLOAD_DIR)
+    )
 ):
   os.makedirs(MODEL_DOWNLOAD_DIR, exist_ok=True)
   oss_utils.hf_pipeline(MODEL_VERSION, MODEL_DOWNLOAD_DIR)
 
-config = model_lib.ModelConfig.qwen3_0p6b()
+config = _CONFIG_FACTORY()
+_hf_config_path = os.path.join(MODEL_DOWNLOAD_DIR, "config.json")
+try:
+  with fsspec.open(_hf_config_path, "r") as _cfg_f:
+    _hf_cfg = json.load(_cfg_f)
+  if "rope_theta" in _hf_cfg:
+    config.rope_theta = int(_hf_cfg["rope_theta"])
+    absl_logging.info(
+        "Loaded rope_theta=%d from %s", config.rope_theta, _hf_config_path
+    )
+except FileNotFoundError:
+  pass
 if ENABLE_REMAT:
   config.remat_config = model_lib.RematConfig.DECODER
 if ENABLE_FLASH_ATTENTION:
@@ -408,35 +489,68 @@ if ENABLE_FLASH_ATTENTION:
   config.flash_attention_block_size = 256
 config.dtype = jnp.bfloat16
 if ZERO_TIM:
-  # The bench's pure-TP sharding: TP-sharded weights and head / feature
-  # activations, replicated residual stream (what the kernels' shard_maps
-  # expect).
-  config.shd_config = qwen3_canon.get_tp_sharding_config()
+  if IS_MOE:
+    config.shd_config = qwen3_canon.get_tp_ep_sharding_config(
+        tp_axis="tp",
+        ep_axes=("fsdp", "tp"),
+        data_axis="fsdp",
+    )
+  else:
+    # The bench's pure-TP sharding: TP-sharded weights and head / feature
+    # activations, replicated residual stream (what the kernels' shard_maps
+    # expect).
+    config.shd_config = qwen3_canon.get_tp_sharding_config()
+
+
+def _cast_model_params_on_device(
+    model: nnx.Module, target_dtype: jnp.dtype
+) -> nnx.Module:
+  """Casts all nnx.Param arrays on device while preserving sharding."""
+  graph_def, params, rest = nnx.split(model, nnx.Param, ...)
+  out_shardings = jax.tree.map(lambda x: x.sharding, params)
+  casted = jax.jit(
+      lambda s: jax.tree.map(
+          lambda x: x.astype(target_dtype) if x.dtype != target_dtype else x,
+          s,
+      ),
+      out_shardings=out_shardings,
+  )(params)
+  jax.block_until_ready(casted)
+  return nnx.merge(graph_def, casted, rest)
 
 
 def load_model(dtype: jnp.dtype) -> nnx.Module:
   """Loads the HF safetensors into the recipe's model class on the mesh."""
+  # For large MoE checkpoints stored in bf16, load native checkpoint dtype onto
+  # TPU HBM and upcast to fp32 on device (IEEE-754 bf16->fp32 zero-extension is
+  # bit-identical and halves host RAM and Pathways transfer bandwidth).
+  load_dtype = None if (IS_MOE and dtype == jnp.float32) else dtype
   if not ZERO_TIM:
-    return params_lib.create_model_from_safe_tensors(
-        MODEL_DOWNLOAD_DIR, config, shared_mesh, dtype=dtype
+    model = params_lib.create_model_from_safe_tensors(
+        MODEL_DOWNLOAD_DIR, config, shared_mesh, dtype=load_dtype
     )
-  # `Qwen3Canon` derives its kernel tile contract from the active physical
-  # mesh (TP=4 here), so it must be built under `with jax.set_mesh(shared_mesh):`.
-  with jax.set_mesh(shared_mesh):
-    return safetensors_loader.load_and_create_model(
-        file_dir=MODEL_DOWNLOAD_DIR,
-        model_class=qwen3_canon.Qwen3Canon,
-        config=config,
-        manifest=params_lib.build_from_hf_manifest(config),
-        mesh=shared_mesh,
-        dtype=dtype,
-        model_class_kwargs=dict(
-            canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
-            # The learner's padded [B, T] batches run the sampler's ragged
-            # program (same kernels, same call-site controls).
-            ragged_learner_bridge=True,
-        ),
-    )
+  else:
+    # `Qwen3Canon` derives its kernel tile contract from the active physical
+    # mesh, so it must be built under `with jax.set_mesh(shared_mesh):`.
+    with jax.set_mesh(shared_mesh):
+      model = safetensors_loader.load_and_create_model(
+          file_dir=MODEL_DOWNLOAD_DIR,
+          model_class=qwen3_canon.Qwen3Canon,
+          config=config,
+          manifest=params_lib.build_from_hf_manifest(config),
+          mesh=shared_mesh,
+          dtype=load_dtype,
+          model_class_kwargs=dict(
+              canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
+              # The learner's padded [B, T] batches run the sampler's ragged
+              # program (same kernels, same call-site controls).
+              ragged_learner_bridge=True,
+          ),
+      )
+  if load_dtype is None and dtype is not None:
+    with jax.set_mesh(shared_mesh):
+      model = _cast_model_params_on_device(model, dtype)
+  return model
 
 
 # Actor storage is fp32: at LR=1e-6 bf16 storage would round every Adam update
@@ -458,6 +572,18 @@ if ZERO_TIM:
 # The reference is only read when the KL term is on.
 qwen_ref = load_model(MODEL_DTYPE) if BETA != 0.0 else None
 show_hbm_usage("after loading qwen_ref")
+if (
+    os.getenv("FROZENLAKE_DELETE_MODEL_DIR_AFTER_LOAD", "0") == "1"
+    and not MODEL_DOWNLOAD_DIR.startswith("gs://")
+    and os.path.isdir(MODEL_DOWNLOAD_DIR)
+):
+  for _fn in os.listdir(MODEL_DOWNLOAD_DIR):
+    if _fn.endswith(".safetensors"):
+      os.remove(os.path.join(MODEL_DOWNLOAD_DIR, _fn))
+  absl_logging.info(
+      "Removed local safetensors shards from %s after model load.",
+      MODEL_DOWNLOAD_DIR,
+  )
 
 # ====== Checkpoint + metrics + optimizer ======
 checkpointing_options = None
