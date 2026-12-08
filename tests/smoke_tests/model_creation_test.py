@@ -12,22 +12,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 import atexit
+import os
 import tempfile
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import numpy as np
 from tunix.cli.utils import model
 
-atexit.register(lambda: os._exit(0))
 
+class _RunCounts:
+  """Counts of the tests in this module started and passed in this process."""
+
+  started: int = 0
+  passed: int = 0
+
+
+def _exit_now_if_all_passed() -> None:
+  """Skips interpreter teardown, but only when every test that started passed.
+
+  Interpreter teardown after these tests broke the GitHub CI job, so a passing
+  run exits right away with status 0. After a failure, or when no test ran, the
+  process exits normally and keeps the test runner's non-zero status.
+  """
+  if _RunCounts.started and _RunCounts.passed == _RunCounts.started:
+    os._exit(0)  # pylint: disable=protected-access
+
+
+atexit.register(_exit_now_if_all_passed)
 
 
 class ModelIntegrationTest(parameterized.TestCase):
 
   def setUp(self):
+    _RunCounts.started += 1
     super().setUp()
     self.temp_dir = tempfile.TemporaryDirectory()
     self.download_dir = self.temp_dir.name
@@ -87,7 +107,9 @@ class ModelIntegrationTest(parameterized.TestCase):
         "model_id": model_id,
         "model_path": model_path,
         "model_download_path": self.download_dir,
-        "intermediate_ckpt_dir": os.path.join(self.download_dir, "intermediate_ckpt"),
+        "intermediate_ckpt_dir": os.path.join(
+            self.download_dir, "intermediate_ckpt"
+        ),
         "lora_config": None,
         "model_display": False,
     }
@@ -110,6 +132,7 @@ class ModelIntegrationTest(parameterized.TestCase):
     self.assertIsNotNone(model_obj)
 
     self.assertRegex(tokenizer_path, expected_tokenizer_path)
+    _RunCounts.passed += 1
 
 
 if __name__ == "__main__":

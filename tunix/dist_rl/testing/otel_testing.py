@@ -94,7 +94,7 @@ def points_by_attr(
 
 
 def full_ft_snapshot(**overrides: float) -> dict[str, float]:
-  """Returns a complete 13-key fault-tolerance snapshot with optional edits."""
+  """Returns a complete fault-tolerance snapshot with optional edits."""
   keys = (
       [key for _, key in otel_metrics.FT_FLEET_KEYS]
       + [otel_metrics.FT_ACTIVE_RATIO_KEY]
