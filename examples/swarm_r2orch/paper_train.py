@@ -1060,19 +1060,30 @@ def _run_full_evaluations_body(
   return results
 
 
-def parse_eval_plan(spec: str, default_ceiling: int) -> list[tuple[str, str, int]]:
-  """Parses `NAME:GROUP[@CEILING],...` into `(name, group, ceiling)` items."""
-  items: list[tuple[str, str, int]] = []
+EvalPlanItem = tuple[str, str, int, tuple[str, ...]]
+
+
+def parse_eval_plan(spec: str, default_ceiling: int) -> list[EvalPlanItem]:
+  """Parses `NAME:GROUP[/SUITE+SUITE][@CEILING],...` plan items.
+
+  Returns `(name, group, ceiling, suites)`; empty `suites` means the whole group.
+  """
+  items: list[EvalPlanItem] = []
   for raw in (part.strip() for part in spec.split(",")):
     if not raw:
       continue
     head, _, ceiling = raw.partition("@")
-    name, _, group = head.partition(":")
+    name, _, target = head.partition(":")
+    group, _, suite_spec = target.partition("/")
     if not name or group not in ("heldout", "iid", "ood"):
       raise ValueError(
-          f"Bad eval plan item {raw!r}; expected NAME:heldout|iid|ood[@CEILING]"
+          f"Bad eval plan item {raw!r}; expected"
+          " NAME:heldout|iid|ood[/SUITE+SUITE][@CEILING]"
       )
-    items.append((name, group, int(ceiling) if ceiling else int(default_ceiling)))
+    suites = tuple(sorted(s for s in suite_spec.split("+") if s))
+    items.append(
+        (name, group, int(ceiling) if ceiling else int(default_ceiling), suites)
+    )
   return items
 
 
@@ -1115,14 +1126,15 @@ def run_checkpoint_eval_plan(
     gw_state: paper_serving.R2OrchTpuGatewayState,
     concurrency: int,
     lora_sources: dict[str, str],
-    plan: list[tuple[str, str, int]],
+    plan: list[EvalPlanItem],
     limit_per_suite: int = 0,
 ) -> dict[str, Any]:
   """Evaluates named Director checkpoints item by item at zero skills.
 
-  Each `(name, group, ceiling)` item writes `ckpt_evals/<name>_<group>_c<ceiling>`.
-  An item that already has an `eval_summary.json` is reused, so a restarted job
-  resumes at the first unfinished item.
+  Each `(name, group, ceiling, suites)` item writes
+  `ckpt_evals/<name>_<group>_c<ceiling>[_<suite>+<suite>]`. An item that already
+  has an `eval_summary.json` is reused, so a restarted job resumes at the first
+  unfinished item.
   """
   from r2orch.application import load_adaptive_config  # pylint: disable=g-import-not-at-top
   from r2orch.selfplay_runtime import HuggingFaceTokenizer  # pylint: disable=g-import-not-at-top
@@ -1134,8 +1146,11 @@ def run_checkpoint_eval_plan(
   report: dict[str, Any] = {}
   digests: dict[str, str] = {}
   active = ""
-  for name, group, ceiling in plan:
-    item_dir = out_root / f"{name}_{group}_c{ceiling}"
+  for name, group, ceiling, only in plan:
+    suites = {key: path for key, path in groups[group].items() if not only or key in only}
+    item_dir = out_root / "_".join(filter(None, (name, group, f"c{ceiling}", "+".join(only))))
+    if not suites:
+      raise ValueError(f"Eval plan item {item_dir.name} selects no suite")
     summary_p = item_dir / "eval_summary.json"
     if not summary_p.is_file():
       served = f"r2orch-director-{name}"
@@ -1150,6 +1165,7 @@ def run_checkpoint_eval_plan(
       item_meta = {
           "checkpoint": name,
           "suite_group": group,
+          "suites": sorted(suites),
           "output_ceiling": ceiling,
           "lora_source": lora_sources[name],
           "lora_sha256": digests[name],
@@ -1161,7 +1177,7 @@ def run_checkpoint_eval_plan(
       paper_eval.evaluate_zero_skill_suites(
           cfg,
           tok,
-          groups[group],
+          suites,
           output_dir=item_dir,
           served_director=served,
           concurrency=concurrency,
@@ -1205,7 +1221,10 @@ def parse_cli() -> argparse.Namespace:
   p.add_argument(
       "--eval-plan",
       default="",
-      help="Comma-separated NAME:heldout|iid|ood[@CEILING] items for --mode eval.",
+      help=(
+          "Comma-separated NAME:heldout|iid|ood[/SUITE+SUITE][@CEILING] items"
+          " for --mode eval."
+      ),
   )
   p.add_argument("--output-ceiling", type=int, default=4096)
   p.add_argument("--rollout-wall-time-s", type=float, default=1800.0)

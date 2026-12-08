@@ -505,14 +505,14 @@ class R2OrchPaperStackTest(absltest.TestCase):
 
   def test_checkpoint_eval_plan_resumes_and_sets_ceiling(self):
     self.assertEqual(
-        paper_train.parse_eval_plan("c74:iid, official:heldout@12288,", 4096),
-        [("c74", "iid", 4096), ("official", "heldout", 12288)],
+        paper_train.parse_eval_plan("c74:iid, official:heldout/mbppplus+aime@12288,", 4096),
+        [("c74", "iid", 4096, ()), ("official", "heldout", 12288, ("aime", "mbppplus"))],
     )
     with self.assertRaises(ValueError):
       paper_train.parse_eval_plan("c74:test", 4096)
 
     loads: list[tuple[str, bool]] = []
-    ceilings: list[str] = []
+    evaluated: list[tuple[str, list[str]]] = []
 
     class _FakeGateway:
 
@@ -521,8 +521,8 @@ class R2OrchPaperStackTest(absltest.TestCase):
         loads.append((name, from_path))
 
     def _fake_eval(cfg, tok, suites, *, output_dir, served_director, **kwargs):
-      del cfg, tok, suites, kwargs
-      ceilings.append(os.environ["R2ORCH_OUTPUT_CEILING"])
+      del cfg, tok, kwargs
+      evaluated.append((os.environ["R2ORCH_OUTPUT_CEILING"], sorted(suites)))
       report = {"served_director": served_director, "mean_acc": 50.0}
       (output_dir / "eval_summary.json").write_text(json.dumps(report), encoding="utf-8")
       return report
@@ -542,6 +542,10 @@ class R2OrchPaperStackTest(absltest.TestCase):
       for name in ("c74", "official"):
         (root / name).mkdir()
         (root / name / "lora_weights.npz").write_bytes(name.encode())
+      for rel in ("heldout/aime", "heldout/hotpotqa", "test/iid/aime"):
+        suite_file = root / "data" / "r2orch" / f"{rel}.jsonl"
+        suite_file.parent.mkdir(parents=True, exist_ok=True)
+        suite_file.write_text("", encoding="utf-8")
       common = dict(
           rendered_toml=root / "cfg.toml",
           upstream_root=root,
@@ -551,22 +555,26 @@ class R2OrchPaperStackTest(absltest.TestCase):
           lora_sources={name: str(root / name) for name in ("c74", "official")},
       )
       plan = [
-          ("c74", "iid", 4096),
-          ("official", "heldout", 4096),
-          ("official", "heldout", 12288),
+          ("c74", "iid", 4096, ()),
+          ("official", "heldout", 4096, ()),
+          ("official", "heldout", 12288, ("aime",)),
       ]
       first = paper_train.run_checkpoint_eval_plan(plan=plan[:2], **common)
       again = paper_train.run_checkpoint_eval_plan(plan=plan, **common)
+      with self.assertRaises(ValueError):
+        paper_train.run_checkpoint_eval_plan(
+            plan=[("c74", "iid", 4096, ("hotpotqa",))], **common
+        )
       out_root = root / "run" / "ckpt_evals"
       meta = json.loads(
-          (out_root / "official_heldout_c12288" / "eval_meta.json").read_text()
+          (out_root / "official_heldout_c12288_aime" / "eval_meta.json").read_text()
       )
       saved_report = json.loads((out_root / "report.json").read_text())
 
     self.assertEqual(list(first), ["c74_iid_c4096", "official_heldout_c4096"])
     self.assertEqual(
         list(again),
-        ["c74_iid_c4096", "official_heldout_c4096", "official_heldout_c12288"],
+        ["c74_iid_c4096", "official_heldout_c4096", "official_heldout_c12288_aime"],
     )
     self.assertEqual(saved_report, again)
     # The second call reuses both finished items and only serves the last one.
@@ -578,9 +586,13 @@ class R2OrchPaperStackTest(absltest.TestCase):
             ("r2orch-director-official", True),
         ],
     )
-    self.assertEqual(ceilings, ["4096", "4096", "12288"])
+    self.assertEqual(
+        evaluated,
+        [("4096", ["aime"]), ("4096", ["aime", "hotpotqa"]), ("12288", ["aime"])],
+    )
     self.assertEqual(meta["lora_sha256"], hashlib.sha256(b"official").hexdigest())
     self.assertEqual(meta["output_ceiling"], 12288)
+    self.assertEqual(meta["suites"], ["aime"])
 
   def test_generation_bucket_covers_the_12288_free_text_ceiling(self):
     choose = paper_fp32_director.BatchingFp32DirectorSampler._choose_bucket  # pylint: disable=protected-access
