@@ -22,6 +22,7 @@ import json
 import os
 import pathlib
 import tempfile
+import types
 from typing import Any
 from unittest import mock
 
@@ -36,6 +37,7 @@ from tunix.models.qwen3p5 import mapping_vllm_jax
 from tunix.models.qwen3p5 import model as qwen3p5_model
 
 from examples.swarm_r2orch import paper_eval
+from examples.swarm_r2orch import paper_fp32_director
 from examples.swarm_r2orch import paper_kernels
 from examples.swarm_r2orch import paper_lora
 from examples.swarm_r2orch import paper_retrieval
@@ -579,6 +581,15 @@ class R2OrchPaperStackTest(absltest.TestCase):
     self.assertEqual(ceilings, ["4096", "4096", "12288"])
     self.assertEqual(meta["lora_sha256"], hashlib.sha256(b"official").hexdigest())
     self.assertEqual(meta["output_ceiling"], 12288)
+
+  def test_generation_bucket_covers_the_12288_free_text_ceiling(self):
+    choose = paper_fp32_director.BatchingFp32DirectorSampler._choose_bucket  # pylint: disable=protected-access
+    sampler = types.SimpleNamespace(cache_size=37376)
+    self.assertEqual(choose(sampler, 3000, 4096), (4096, 4096))
+    self.assertEqual(choose(sampler, 3000, 12288), (4096, 12288))
+    self.assertEqual(choose(sampler, 9000, 12288), (16384, 12288))
+    # A 32K prompt bucket leaves 4607 cache slots, which caps the generation.
+    self.assertEqual(choose(sampler, 30000, 12288), (32768, 4607))
 
 
 if __name__ == "__main__":

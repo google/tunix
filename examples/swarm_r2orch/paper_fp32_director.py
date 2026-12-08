@@ -44,7 +44,8 @@ from tunix.models.qwen3p5 import model as qwen3p5_model
 from tunix.models.qwen3p5 import params as qwen3p5_params
 
 PROMPT_BUCKETS = (4096, 16384, 32768)
-GEN_BUCKETS = (512, 2048, 4096)
+# Upstream caps free-text Worker output at 4096 in training and 12288 otherwise.
+GEN_BUCKETS = (512, 2048, 4096, 12288)
 GLOBAL_JAX_LOCK = threading.RLock()
 
 
