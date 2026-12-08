@@ -203,34 +203,12 @@ class TrajectoryCollectorEngine:
     """Builds a context manager emitting `{op}_start` and `{op}_done` events."""
     if lineage_ctx is None or not self._events.enabled:
       return None
-
-    @contextlib.contextmanager
-    def _span(op: str, turn: int | None):
-      base: dict[str, Any] = {} if turn is None else {"turn": int(turn)}
-      self._events.emit(
-          EPISODE_EVENT_COMPONENT,
-          f"{op}_start",
-          lineage_ctx=lineage_ctx,
-          attributes=base,
-      )
-      t0 = time.perf_counter()
-      ok = False
-      try:
-        yield
-        ok = True
-      finally:
-        self._events.emit(
-            EPISODE_EVENT_COMPONENT,
-            f"{op}_done",
-            lineage_ctx=lineage_ctx,
-            attributes={
-                **base,
-                "duration_s": round(time.perf_counter() - t0, 6),
-                "ok": ok,
-            },
-        )
-
-    return _span
+    return lambda op, turn: self._events.span(
+        EPISODE_EVENT_COMPONENT,
+        op,
+        lineage_ctx=lineage_ctx,
+        attributes=None if turn is None else {"turn": int(turn)},
+    )
 
   async def _sample_with_events(
       self,
@@ -243,24 +221,29 @@ class TrajectoryCollectorEngine:
   ) -> sampler_lib.SamplingResponse:
     """Executes one sampler turn and emits `sample_start`/`sample_done` events."""
     # NOMUTANTS(LCR): Fast-path skip avoids dict/round allocs; emit() no-ops.
-    emit_events = lineage_ctx is not None and self._events.enabled
+    if lineage_ctx is None or not self._events.enabled:
+      turn_result = await self._turn_executor.sample_turn(
+          prompt=prompt,
+          max_tokens=max_tokens,
+          routed_experts_prompt_start=routed_experts_prompt_start,
+      )
+      return turn_result.response
+
     started_policy_version: int | None = None
     sample_start = 0.0
-    if emit_events:
 
-      def _on_start(policy_version: int) -> None:
-        nonlocal started_policy_version, sample_start
-        started_policy_version = policy_version
-        self._events.emit(
-            EPISODE_EVENT_COMPONENT,
-            "sample_start",
-            lineage_ctx=lineage_ctx,
-            attributes={"turn": turn_idx, "policy_version": policy_version},
-        )
-        sample_start = time.perf_counter()
+    def _on_start(policy_version: int) -> None:
+      nonlocal started_policy_version, sample_start
+      started_policy_version = policy_version
+      self._events.emit(
+          EPISODE_EVENT_COMPONENT,
+          "sample_start",
+          lineage_ctx=lineage_ctx,
+          attributes={"turn": turn_idx, "policy_version": policy_version},
+      )
+      sample_start = time.perf_counter()
 
-      self._on_turn_policy_version = _on_start
-
+    self._on_turn_policy_version = _on_start
     turn_result: sampler_turn.SamplerTurnResult | None = None
     try:
       turn_result = await self._turn_executor.sample_turn(

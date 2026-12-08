@@ -22,7 +22,8 @@ picklable causal provenance DAG) and from OpenTelemetry metrics modules. Reads
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+import contextlib
 import importlib
 import logging
 import math
@@ -291,3 +292,61 @@ class OtelEventLogger:
         attributes=attributes,
         timestamp_s=timestamp_s,
     )
+
+  @contextlib.contextmanager
+  def span(
+      self,
+      component: str,
+      operation: str,
+      *,
+      lineage_ctx: lineage.LineageContext | None = None,
+      tracking_id: str = "",
+      parent_tracking_ids: Sequence[str] = (),
+      task_name: str = "",
+      attributes: Mapping[str, Any] | None = None,
+      done_attributes: Mapping[str, Any] | None = None,
+  ) -> Iterator[None]:
+    """Emits paired `<operation>_start` and `<operation>_done` event logs.
+
+    Skips timing and attribute allocations when export is disabled. On exit,
+    attaches monotonic `duration_s` (rounded to 6 decimals) and `ok` (`True` on
+    normal completion, `False` on exception). On normal exit only, merges any
+    caller-populated `done_attributes` last so callers can add post-operation
+    fields or override `ok` without masking raised exceptions.
+    """
+    _validate_parent_tracking_ids(parent_tracking_ids)
+    if not self.enabled:
+      yield
+      return
+    base_attrs = dict(attributes) if attributes else {}
+    self.emit(
+        component,
+        f"{operation}_start",
+        lineage_ctx=lineage_ctx,
+        tracking_id=tracking_id,
+        parent_tracking_ids=parent_tracking_ids,
+        task_name=task_name,
+        attributes=base_attrs,
+    )
+    t0 = time.perf_counter()
+    ok = False
+    try:
+      yield
+      ok = True
+    finally:
+      final_attrs: dict[str, Any] = {
+          **base_attrs,
+          "duration_s": round(time.perf_counter() - t0, 6),
+          "ok": ok,
+      }
+      if ok and done_attributes:
+        final_attrs.update(done_attributes)
+      self.emit(
+          component,
+          f"{operation}_done",
+          lineage_ctx=lineage_ctx,
+          tracking_id=tracking_id,
+          parent_tracking_ids=parent_tracking_ids,
+          task_name=task_name,
+          attributes=final_attrs,
+      )
