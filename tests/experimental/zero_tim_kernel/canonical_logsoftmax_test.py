@@ -44,6 +44,35 @@ def _log_softmax_f64(logits) -> np.ndarray:
   return shifted - np.log(np.exp(shifted).sum(axis=-1, keepdims=True))
 
 
+def _materialize_then_gather(logits, tokens):
+  full = np.asarray(canonical_logsoftmax.log_softmax(logits, interpret=True))
+  rows = np.arange(full.shape[0])
+  token_logprob = full[rows, np.asarray(tokens)]
+  return (
+      token_logprob,
+      full.max(axis=-1),
+      full.argmax(axis=-1).astype(np.int32),
+      (full >= token_logprob[:, None]).sum(axis=-1).astype(np.int32),
+  )
+
+
+def _neginf_masked_logits(vocab: int, dtype) -> jax.Array:
+  """Builds 4 rows covering top-k, finite, sparse top-p, and all-masked."""
+  rng = np.random.default_rng(7801 + vocab)
+  full = rng.standard_normal((4, vocab)).astype(np.float32) * 3.0
+  masked = np.full((4, vocab), -np.inf, dtype=np.float32)
+  # Row 0: top-20 concentrated in tile 0 (tiles 1..end are all -inf).
+  masked[0, :20] = np.linspace(1.0, 5.0, 20, dtype=np.float32)
+  # Row 1: unmasked finite row (must stay 0-ULP bit-identical vs alone).
+  masked[1, :] = full[1, :]
+  # Row 2: top-p style sparse mask across non-contiguous tiles.
+  top_p_idx = np.array([10, 2500, vocab - 1], dtype=np.int32)
+  top_p_vals = np.array([2.0, 4.5, -1.0], dtype=np.float32)
+  masked[2, top_p_idx] = top_p_vals
+  # Row 3: all-masked row (every vocab column is -inf).
+  return jnp.asarray(masked, dtype=dtype)
+
+
 class TilesPerStepTest(parameterized.TestCase):
 
   @parameterized.parameters(
@@ -237,19 +266,77 @@ class LogSoftmaxTest(parameterized.TestCase):
     (opt_grad,) = opt_vjp(cotangent)
     test_utils.assert_bitwise_equal(opt_grad, ref_grad)
 
+  @parameterized.named_parameters(
+      ("v4096_f32", 4096, jnp.float32),
+      ("v8192_f32", 8192, jnp.float32),
+      ("v5000_partial_tail_f32", 5000, jnp.float32),
+      ("v4096_bf16", 4096, jnp.bfloat16),
+      ("v5000_partial_tail_bf16", 5000, jnp.bfloat16),
+  )
+  def test_neginf_topk_topp_and_all_masked_rows(self, vocab: int, dtype):
+    lg = _neginf_masked_logits(vocab, dtype)
+    tokens = jnp.asarray([19, 100, 2500, 0], dtype=jnp.int32)
+    masked_tokens = jnp.asarray([500, 100, 2500, 0], dtype=jnp.int32)
+    cot_1d = _logits(vocab + 71, 4, 1, scale=1.0)[:, 0]
+    cot_2d = _logits(vocab + 72, 4, vocab, scale=1.0)
+
+    norm = canonical_logsoftmax._pallas_normalizer(lg, interpret=True)
+    self.assertEqual(float(norm[3]), 0.0)
+
+    lsm, lsm_vjp = jax.vjp(
+        lambda x: canonical_logsoftmax.log_softmax(x, interpret=True), lg
+    )
+    (grad_lsm,) = lsm_vjp(cot_2d)
+    lsm_jit = jax.jit(
+        lambda x: canonical_logsoftmax.log_softmax(x, interpret=True)
+    )(lg)
+    test_utils.assert_bitwise_equal(lsm_jit, lsm)
+
+    lp, lp_vjp = jax.vjp(
+        lambda x: canonical_logsoftmax.token_logprobs(
+            x, tokens, interpret=True
+        ),
+        lg,
+    )
+    (grad_lp,) = lp_vjp(cot_1d)
+
+    lsm_np = np.asarray(lsm, dtype=np.float32)
+    lp_np = np.asarray(lp, dtype=np.float32)
+    self.assertFalse(np.any(np.isnan(lsm_np)))
+    self.assertFalse(np.any(np.isnan(lp_np)))
+    self.assertEqual(grad_lsm.dtype, dtype)
+    self.assertEqual(grad_lp.dtype, dtype)
+    self.assertFalse(np.any(np.isnan(np.asarray(grad_lsm, dtype=np.float32))))
+    self.assertFalse(np.any(np.isnan(np.asarray(grad_lp, dtype=np.float32))))
+
+    lg_f64 = np.asarray(lg, dtype=np.float64)
+    want_r0 = -float(np.log(np.exp(lg_f64[0, :20] - lg_f64[0, 19]).sum()))
+    top_p_vals = lg_f64[2, [10, 2500, vocab - 1]]
+    want_r2 = -float(np.log(np.exp(top_p_vals - top_p_vals.max()).sum()))
+    np.testing.assert_allclose(lp_np[0], want_r0, rtol=0, atol=3e-6)
+    np.testing.assert_allclose(lp_np[2], want_r2, rtol=0, atol=3e-6)
+    self.assertTrue(np.isneginf(lp_np[3]))
+    self.assertTrue(np.all(np.isneginf(lsm_np[3])))
+    self.assertTrue(np.all(np.isneginf(lsm_np[0, 20:])))
+
+    # Unmasked finite row is 0-ULP bit-identical vs running alone.
+    solo = canonical_logsoftmax.log_softmax(lg[1:2], interpret=True)
+    test_utils.assert_bitwise_equal(lsm[1:2], solo)
+
+    # gathered_logprobs matches _materialize_then_gather (no OOB index/rank).
+    for tok_case in (tokens, masked_tokens):
+      got = canonical_logsoftmax.gathered_logprobs(lg, tok_case, interpret=True)
+      want = _materialize_then_gather(lg, tok_case)
+      for value, expected in zip(got, want):
+        test_utils.assert_bitwise_equal(value, expected)
+      self.assertTrue(np.all(np.asarray(got[2]) < vocab))
+      self.assertTrue(np.all(np.asarray(got[3]) <= vocab))
+
 
 class GatheredLogprobsTest(parameterized.TestCase):
 
   def _materialize_then_gather(self, logits, tokens):
-    full = np.asarray(canonical_logsoftmax.log_softmax(logits, interpret=True))
-    rows = np.arange(full.shape[0])
-    token_logprob = full[rows, np.asarray(tokens)]
-    return (
-        token_logprob,
-        full.max(axis=-1),
-        full.argmax(axis=-1).astype(np.int32),
-        (full >= token_logprob[:, None]).sum(axis=-1).astype(np.int32),
-    )
+    return _materialize_then_gather(logits, tokens)
 
   @parameterized.parameters(1000, 9000)
   def test_matches_materialize_then_gather_bitwise(self, vocab):
@@ -425,6 +512,82 @@ class VocabParallelLogSoftmaxTest(parameterized.TestCase):
             num_shards=1,
             interpret=True,
         )
+
+  @parameterized.named_parameters(
+      ("aligned_4096_tp4_f32", 4096, 4, jnp.float32),
+      ("unpadded_8192_tp4_f32", 8192, 4, jnp.float32),
+      ("partial_tail_5000_tp4_bf16", 5000, 4, jnp.bfloat16),
+  )
+  def test_vocab_parallel_neginf_matches_unsharded_bitwise(
+      self, vocab: int, tp_size: int, dtype
+  ):
+    mesh = test_utils.cpu_mesh((tp_size,), ("tp",))
+    lg = _neginf_masked_logits(vocab, dtype)
+    tokens = jnp.asarray([19, 100, 2500, 0], dtype=jnp.int32)
+    cot_1d = _logits(vocab + 81, 4, 1, scale=1.0)[:, 0]
+    cot_2d = _logits(vocab + 82, 4, vocab, scale=1.0)
+
+    ref_norm = canonical_logsoftmax._pallas_normalizer(lg, interpret=True)
+    ref_ls, ref_ls_vjp = jax.vjp(
+        lambda x: canonical_logsoftmax.log_softmax(x, interpret=True), lg
+    )
+    (ref_grad_ls,) = ref_ls_vjp(cot_2d)
+    ref_lp, ref_lp_vjp = jax.vjp(
+        lambda x: canonical_logsoftmax.token_logprobs(
+            x, tokens, interpret=True
+        ),
+        lg,
+    )
+    (ref_grad_lp,) = ref_lp_vjp(cot_1d)
+
+    with mesh:
+      vp_norm = jax.shard_map(
+          lambda x: canonical_logsoftmax.vocab_parallel_normalizer(
+              x, tp_axis="tp", tp_size=tp_size, interpret=True
+          ),
+          mesh=mesh,
+          in_specs=(jax.sharding.PartitionSpec(None, "tp"),),
+          out_specs=jax.sharding.PartitionSpec(None),
+          check_vma=False,
+      )(lg)
+      vp_ls, vp_ls_vjp = jax.vjp(
+          lambda x: canonical_logsoftmax.vocab_parallel_log_softmax(
+              x, mesh=mesh, tp_axis="tp", tp_size=tp_size, interpret=True
+          ),
+          lg,
+      )
+      (vp_grad_ls,) = vp_ls_vjp(cot_2d)
+      vp_lp, vp_lp_vjp = jax.vjp(
+          lambda x: canonical_logsoftmax.vocab_parallel_token_logprobs(
+              x,
+              tokens,
+              mesh=mesh,
+              tp_axis="tp",
+              tp_size=tp_size,
+              interpret=True,
+          ),
+          lg,
+      )
+      (vp_grad_lp,) = vp_lp_vjp(cot_1d)
+
+    self.assertEqual(float(vp_norm[3]), 0.0)
+    test_utils.assert_bitwise_equal(vp_norm, ref_norm)
+    test_utils.assert_bitwise_equal(vp_ls, ref_ls)
+    test_utils.assert_bitwise_equal(vp_lp, ref_lp)
+    # Exact 0-ULP equality (allowing -0.0 == +0.0 on masked non-owning shard
+    # col 0 where `.at[rows, 0].add(+0.0)` turns -0.0 into +0.0).
+    self.assertEqual(vp_grad_lp.dtype, ref_grad_lp.dtype)
+    np.testing.assert_array_equal(
+        np.asarray(vp_grad_lp, dtype=np.float32),
+        np.asarray(ref_grad_lp, dtype=np.float32),
+    )
+    self.assertFalse(np.any(np.isnan(np.asarray(vp_grad_ls, dtype=np.float32))))
+    np.testing.assert_allclose(
+        np.asarray(vp_grad_ls, dtype=np.float32),
+        np.asarray(ref_grad_ls, dtype=np.float32),
+        rtol=1e-5,
+        atol=1e-5,
+    )
 
 
 if __name__ == "__main__":

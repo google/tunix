@@ -107,7 +107,11 @@ def _combine_rows(l_max: jax.Array, l_sum: jax.Array) -> jax.Array:
       axis=-1,
       dtype=jnp.float32,
   )
-  return global_max + jnp.log(global_sum)
+  # All-masked (-inf) rows have global_sum == 0.0; return finite 0.0 so
+  # logits - normalizer stays -inf rather than NaN.
+  is_empty = global_sum == jnp.float32(0.0)
+  safe_sum = jnp.where(is_empty, jnp.float32(1.0), global_sum)
+  return jnp.where(is_empty, jnp.float32(0.0), global_max + jnp.log(safe_sum))
 
 
 def _tiles_per_step(tiles: int) -> int:
@@ -139,8 +143,8 @@ def _tiles_per_step(tiles: int) -> int:
 def _summary_width(tiles: int) -> int:
   """Summary columns: ``tiles`` padded to a multiple of ``TILES_PER_GROUP``.
 
-  Padding columns hold ``(finfo(float32).min, VOCAB_TILE)``: the summary of a
-  fully masked tile, which contributes ``VOCAB_TILE * exp(min - max) == 0``.
+  Padding columns hold ``(finfo(float32).min, 0.0)``: the summary of a
+  fully masked tile, which contributes ``0.0`` to ``global_sum``.
 
   Args:
     tiles: Number of real 1024-column tiles.
@@ -192,7 +196,7 @@ def _tile_stage(
     block_rows: Rows per Stage 2 slice (8 on TPU, 1 in interpret mode).
     tiles: Number of real 1024-column tiles.
     vocab_limit: Columns ``>= vocab_limit`` (in global coordinates) are masked
-      to ``finfo(float32).min``; ``None`` if no column needs masking.
+      to ``-inf``; ``None`` if no column needs masking.
     col_start: Optional traced global column of ``logits_2d[:, 0]`` (halo
       aligned TP shards); ``None`` means column 0.
     finalize: Whether to fuse Stage 2 and return the normalizer tile.
@@ -226,7 +230,7 @@ def _tile_stage(
     @pl.when(j == 0)
     def _init():
       max_sc[...] = jnp.full(max_sc.shape, f32_min, jnp.float32)
-      sum_sc[...] = jnp.full(sum_sc.shape, float(VOCAB_TILE), jnp.float32)
+      sum_sc[...] = jnp.full(sum_sc.shape, jnp.float32(0.0), jnp.float32)
 
     lane = jax.lax.broadcasted_iota(jnp.int32, (rows_per_step, width), 1)
     cur_max = max_sc[...]
@@ -239,8 +243,9 @@ def _tile_stage(
             + (j * tiles_per_step + k) * VOCAB_TILE
             + jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
         )
-        x = jnp.where(global_cols < vocab_limit, x, f32_min)
-      tile_max = jnp.max(x, axis=-1)
+        x = jnp.where(global_cols < vocab_limit, x, jnp.float32(-jnp.inf))
+      raw_max = jnp.max(x, axis=-1)
+      tile_max = jnp.where(jnp.isneginf(raw_max), f32_min, raw_max)
       tile_sum = jnp.sum(
           jnp.exp(x - tile_max[:, None]), axis=-1, dtype=jnp.float32
       )
@@ -332,7 +337,7 @@ def _run_combine_stage(
     all_sum = jnp.pad(
         all_sum,
         ((0, 0), (0, padded_tiles - total_tiles)),
-        constant_values=jnp.float32(VOCAB_TILE),
+        constant_values=jnp.float32(0.0),
     )
 
   def combine_kernel(max_ref, sum_ref, norm_ref):
@@ -534,14 +539,20 @@ def gathered_logprobs(
     x = x_ref[...].astype(jnp.float32)
     lane = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
     global_col = group * group_width + lane
-    if padded_vocab != vocab:
-      x = jnp.where(global_col < vocab, x, jnp.finfo(jnp.float32).min)
+    in_vocab = global_col < vocab if padded_vocab != vocab else None
+    if in_vocab is not None:
+      x = jnp.where(in_vocab, x, jnp.float32(-jnp.inf))
     norm_val = norm_ref[:, 0].astype(jnp.float32)
     flat = x - norm_val[:, None]
     token_value = token_ref[:, 0].astype(jnp.float32)
-    rank_part = jnp.sum(flat >= token_value[:, None], axis=-1).astype(jnp.int32)
+    ge_token = flat >= token_value[:, None]
+    if in_vocab is not None:
+      ge_token = ge_token & in_vocab
+    rank_part = jnp.sum(ge_token, axis=-1).astype(jnp.int32)
     tile_max = jnp.max(flat, axis=-1)
     at_max = flat == tile_max[:, None]
+    if in_vocab is not None:
+      at_max = at_max & in_vocab
     local_index = jnp.min(jnp.where(at_max, lane, group_width), axis=-1).astype(
         jnp.int32
     )
@@ -663,7 +674,7 @@ def vocab_parallel_normalizer(
     ``r`` needs at most the first 1024 columns of rank ``r + 1``
     (``lax.ppermute`` of ``[mp, 1024]`` — 2 KB/row in ``bf16``) to assemble its
     exact global 1024-column tiles before running Stage 1, and columns past
-    ``vocab`` on the final rank are masked to ``finfo(float32).min`` in-kernel.
+    ``vocab`` on the final rank are masked to ``-inf`` in-kernel.
 
   Args:
     logits_local: Local ``[m, v_local]`` logits slice (``bf16`` or ``f32``).
