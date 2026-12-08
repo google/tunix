@@ -140,6 +140,7 @@ class FaultToleranceManagerTest(absltest.TestCase):
             "ft/fleet/rollout_active": 3.0,
             "ft/fleet/rollout_active_ratio": 1.0,
             "ft/fleet/degraded_sec/active_ratio": 0.0,
+            "ft/fleet/degraded_sec/min_workers": 0.0,
             "ft/fleet/degraded_sec/staging_slots": 0.0,
             "ft/evictions_total/task_session": 1.0,
             "ft/rollout/task_retries_total": 5.0,
@@ -161,6 +162,7 @@ class FaultToleranceManagerTest(absltest.TestCase):
             "ft/fleet/rollout_active": 0.0,
             "ft/fleet/rollout_active_ratio": 1.0,
             "ft/fleet/degraded_sec/active_ratio": 0.0,
+            "ft/fleet/degraded_sec/min_workers": 0.0,
             "ft/fleet/degraded_sec/staging_slots": 0.0,
             "ft/evictions_total/task_session": 0.0,
             "ft/rollout/task_retries_total": 0.0,
@@ -530,6 +532,14 @@ class FaultToleranceManagerTest(absltest.TestCase):
     ):
       no_ft_ftm.check_rollout_capacity()
 
+    # Sampling errors (ValueError / RuntimeError) propagate unchanged.
+    no_ft_ftm.set_staging_slot_floor(
+        mock.Mock(side_effect=ValueError("missing staging metadata")),
+        required_slots=6,
+    )
+    with self.assertRaisesRegex(ValueError, "missing staging metadata"):
+      no_ft_ftm.check_rollout_capacity()
+
   def test_metrics_reports_armed_degraded_sec_until_capacity_check_clears_it(
       self,
   ):
@@ -588,6 +598,219 @@ class FaultToleranceManagerTest(absltest.TestCase):
       self.assertEqual(after_check["ft/fleet/rollout_active_ratio"], 0.75)
       self.assertEqual(after_check["ft/fleet/degraded_sec/active_ratio"], 0.0)
       mock_monotonic.assert_not_called()
+
+  def _register_rollout(
+      self,
+      registry: worker_registry.WorkerRegistry,
+      worker_id: str,
+      status: worker_registry.AdmissionStatus = (
+          worker_registry.AdmissionStatus.ACTIVE
+      ),
+  ) -> remote_execution.ActorHandle:
+    handle = mock.create_autospec(remote_execution.ActorHandle, instance=True)
+    registry.register_handle(worker_id, [datatypes.Role.ROLLOUT], handle)
+    worker_registry_testing.set_status(registry, worker_id, status)
+    return handle
+
+  def test_min_workers_floor_not_armed_before_first_active_worker(self):
+    registry = worker_registry.WorkerRegistry()
+    self._register_rollout(
+        registry,
+        "pending-0",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_ratio=None,
+            min_active_rollout_workers=2,
+            min_active_rollout_grace_s=0.0,
+        ),
+    )
+    ftm.check_rollout_capacity()
+    self.assertEqual(ftm.metrics()["ft/fleet/degraded_sec/min_workers"], 0.0)
+
+    # Once the first worker becomes ACTIVE (peak 0 -> 1 < 2), the count floor
+    # arms immediately and aborts once grace (0.0s) elapses.
+    worker_registry_testing.set_status(
+        registry, "pending-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    with self.assertRaisesRegex(
+        fault_tolerance_manager.RolloutCapacityError,
+        r"\(grace 0\.0s\): 1 < 2 active",
+    ):
+      ftm.check_rollout_capacity()
+
+  def test_min_workers_floor_elastic_scale_in_preserves_peak_and_enforces_floor(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    for idx in range(2):
+      self._register_rollout(registry, f"r-{idx}")
+    now = [0.0]
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_ratio=None,
+            min_active_rollout_workers=1,
+            min_active_rollout_grace_s=10.0,
+        ),
+    )
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ) as mock_monotonic:
+      ftm.check_rollout_capacity()
+      self.assertEqual(ftm.peak_active_rollout_workers, 2)
+
+      # Scale out 2 -> 4 raises peak to 4.
+      for idx in (2, 3):
+        self._register_rollout(registry, f"r-{idx}")
+      ftm.check_rollout_capacity()
+      self.assertEqual(ftm.peak_active_rollout_workers, 4)
+
+      # Planned scale-in 4 -> 1 (ratio 0.25 < 0.5) keeps peak at 4 and stays
+      # healthy because active == min_active_rollout_workers (1 >= 1).
+      for idx in (1, 2, 3):
+        registry.unregister(f"r-{idx}")
+      now[0] = 100.0
+      ftm.check_rollout_capacity()
+      self.assertEqual(ftm.peak_active_rollout_workers, 4)
+      snap = ftm.metrics()
+      self.assertEqual(snap["ft/fleet/rollout_active_ratio"], 0.25)
+      self.assertEqual(snap["ft/fleet/degraded_sec/active_ratio"], 0.0)
+      self.assertEqual(snap["ft/fleet/degraded_sec/min_workers"], 0.0)
+      mock_monotonic.assert_not_called()
+
+      # Dropping strictly below floor (0 < 1) arms degraded_sec/min_workers at
+      # t=100.0, holds through t=109.9, and raises at t=110.0.
+      registry.unregister("r-0")
+      ftm.check_rollout_capacity()
+      self.assertEqual(ftm.metrics()["ft/fleet/degraded_sec/min_workers"], 0.0)
+      now[0] = 109.9
+      self.assertAlmostEqual(
+          ftm.metrics()["ft/fleet/degraded_sec/min_workers"], 9.9
+      )
+      ftm.check_rollout_capacity()
+      now[0] = 110.0
+      with self.assertRaisesRegex(
+          fault_tolerance_manager.RolloutCapacityError,
+          r"below minimum count for 10\.0s \(grace 10\.0s\): 0 < 1 active",
+      ):
+        ftm.check_rollout_capacity()
+
+      # Recovery to 1 active worker resets the min_workers grace timer.
+      self._register_rollout(registry, "r-0")
+      now[0] = 120.0
+      ftm.check_rollout_capacity()
+      mock_monotonic.reset_mock()
+      self.assertEqual(ftm.metrics()["ft/fleet/degraded_sec/min_workers"], 0.0)
+      mock_monotonic.assert_not_called()
+
+  def test_min_workers_floor_arms_on_eviction_without_raising(self):
+    registry = worker_registry.WorkerRegistry()
+    handles = [self._register_rollout(registry, f"r-{idx}") for idx in range(2)]
+    now = [5.0]
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_ratio=None,
+            min_active_rollout_workers=2,
+            min_active_rollout_grace_s=10.0,
+        ),
+    )
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      ftm.check_rollout_capacity()
+      now[0] = 7.0
+      # Eviction arms the min_workers timer immediately without raising.
+      ftm.on_worker_unreachable(handles[1], ConnectionError("lost"))
+      now[0] = 12.0
+      self.assertAlmostEqual(
+          ftm.metrics()["ft/fleet/degraded_sec/min_workers"], 5.0
+      )
+      now[0] = 17.0
+      with self.assertRaisesRegex(
+          fault_tolerance_manager.RolloutCapacityError,
+          r"below minimum count for 10\.0s \(grace 10\.0s\): 1 < 2 active",
+      ):
+        ftm.check_rollout_capacity()
+
+  def test_min_workers_floor_ignored_when_disabled(self):
+    registry = worker_registry.WorkerRegistry()
+    self._register_rollout(registry, "r-0")
+    disabled_ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=False,
+            min_active_rollout_ratio=None,
+            min_active_rollout_workers=4,
+            min_active_rollout_grace_s=0.0,
+        ),
+    )
+    disabled_ftm.check_rollout_capacity()
+    self.assertEqual(
+        disabled_ftm.metrics()["ft/fleet/degraded_sec/min_workers"], 0.0
+    )
+
+  def test_min_workers_and_staging_floors_track_independently(self):
+    registry = worker_registry.WorkerRegistry()
+    for idx in range(3):
+      self._register_rollout(registry, f"r-{idx}")
+    now = [0.0]
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_ratio=None,
+            min_active_rollout_workers=2,
+            min_active_rollout_grace_s=10.0,
+        ),
+    )
+    ftm.set_staging_slot_floor(lambda targets: len(targets) * 10, 30)
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      ftm.check_rollout_capacity()
+
+      # Drop 3 -> 2: breaches staging_slots (20 < 30) at t=0, meets
+      # min_workers (2 >= 2).
+      registry.unregister("r-2")
+      ftm.check_rollout_capacity()
+      now[0] = 4.0
+      snap = ftm.metrics()
+      self.assertEqual(snap["ft/fleet/degraded_sec/min_workers"], 0.0)
+      self.assertAlmostEqual(snap["ft/fleet/degraded_sec/staging_slots"], 4.0)
+
+      # Drop 2 -> 1 at t=4.0: min_workers timer starts at t=4.0 while
+      # staging_slots stays anchored at t=0.0.
+      registry.unregister("r-1")
+      ftm.check_rollout_capacity()
+      now[0] = 15.0
+      with self.assertRaisesRegex(
+          fault_tolerance_manager.RolloutCapacityError,
+          r"below minimum count for 11\.0s \(grace 10\.0s\): 1 < 2 active",
+      ):
+        ftm.check_rollout_capacity()
+      snap = ftm.metrics()
+      self.assertAlmostEqual(snap["ft/fleet/degraded_sec/min_workers"], 11.0)
+      self.assertAlmostEqual(snap["ft/fleet/degraded_sec/staging_slots"], 15.0)
+
+      # Recover 1 -> 2 at t=16.0: clears min_workers while staging_slots
+      # remains expired.
+      self._register_rollout(registry, "r-1")
+      now[0] = 16.0
+      with self.assertRaisesRegex(
+          fault_tolerance_manager.RolloutCapacityError,
+          r"staging slots remained below required bound for 16\.0s",
+      ):
+        ftm.check_rollout_capacity()
+      snap = ftm.metrics()
+      self.assertEqual(snap["ft/fleet/degraded_sec/min_workers"], 0.0)
+      self.assertAlmostEqual(snap["ft/fleet/degraded_sec/staging_slots"], 16.0)
 
 
 if __name__ == "__main__":

@@ -2904,6 +2904,7 @@ class DistributedRLEngineTest(absltest.TestCase):
               "ft/fleet/rollout_active": 5.0,
               "ft/fleet/rollout_active_ratio": 1.0,
               "ft/fleet/degraded_sec/active_ratio": 0.0,
+              "ft/fleet/degraded_sec/min_workers": 0.0,
               "ft/fleet/degraded_sec/staging_slots": 0.0,
               "ft/rejoin/bring_up_failures_total": 6.0,
               "ft/fleet/rollout_pending_weight_sync": 7.0,
@@ -2923,6 +2924,7 @@ class DistributedRLEngineTest(absltest.TestCase):
               "ft/fleet/rollout_active": 0.0,
               "ft/fleet/rollout_active_ratio": 1.0,
               "ft/fleet/degraded_sec/active_ratio": 0.0,
+              "ft/fleet/degraded_sec/min_workers": 0.0,
               "ft/fleet/degraded_sec/staging_slots": 0.0,
               "ft/evictions_total/task_session": 0.0,
               "ft/rollout/evicted_release_skips_total": 0.0,
@@ -3625,6 +3627,45 @@ class DistributedRLEngineTest(absltest.TestCase):
               for m in cm.output
           )
       )
+
+      # Verify k_min under min_active_rollout_workers (capped at n_workers=2)
+      # and ratio=1.0: (None, 2) and (None, 5) -> k_min=2 (8 slots, no warning),
+      # (None, 1) -> k_min=1 (4 slots, warns), (1.0, None) -> k_min=2.
+      for ratio, min_workers, expect_warning in (
+          (None, 2, False),
+          (None, 5, False),
+          (None, 1, True),
+          (1.0, None, False),
+      ):
+        min_workers_engine = _make_engine(
+            registry=registry,
+            fault_tolerance_config=datatypes.FaultToleranceConfig(
+                enabled=True,
+                min_active_rollout_ratio=ratio,
+                min_active_rollout_workers=min_workers,
+                min_active_rollout_grace_s=30.0,
+            ),
+        )
+        min_workers_engine.routed_experts_spec(encode_mode="uint8")
+        if expect_warning:
+          with self.assertLogs(level="WARNING") as min_cm:
+            min_workers_engine.configure_staging_liveness(
+                worst_case_bytes=100,
+                required_slots=6,
+            )
+          self.assertTrue(
+              any(
+                  "provides at most 4 worst-case staging slots" in m
+                  for m in min_cm.output
+              )
+          )
+        else:
+          with self.assertNoLogs(level="WARNING"):
+            min_workers_engine.configure_staging_liveness(
+                worst_case_bytes=100,
+                required_slots=6,
+            )
+        await min_workers_engine.close()
 
       # Blocking standalone `generate()` must keep `stage_routed_experts=False`.
       w0.generate.return_value = [

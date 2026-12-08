@@ -243,6 +243,7 @@ class FaultToleranceOtelMetricsTest(absltest.TestCase):
         "ft/fleet/rollout_active": 3.0,
         "ft/fleet/rollout_active_ratio": 0.75,
         "ft/fleet/degraded_sec/active_ratio": 12.5,
+        "ft/fleet/degraded_sec/min_workers": 7.5,
         "ft/fleet/degraded_sec/staging_slots": 4.0,
         "ft/rollout/task_retries_total": 5.0,
         "ft/rollout/stale_responses_total": 6.0,
@@ -266,7 +267,7 @@ class FaultToleranceOtelMetricsTest(absltest.TestCase):
         otel_testing.points_by_attr(
             points, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
         ),
-        {"active_ratio": 12.5, "staging_slots": 4.0},
+        {"active_ratio": 12.5, "min_workers": 7.5, "staging_slots": 4.0},
     )
     events = otel_testing.points_by_attr(
         points, otel_registry.FT_EVENTS_SPEC, "event"
