@@ -141,7 +141,8 @@ class TrajectoryCollectEngine:
           use before forced termination.
         timeout (float): Maximum episode duration in seconds before timeout
           termination. Model calls after the first turn are cut off, and no
-          model call or env.step starts, once it is spent.
+          model call or env.step starts, once it is spent. Time between
+          `pause_budget()` and `resume_budget()` does not count.
         reset_timeout (Optional[float]): Deadline in seconds for `env.reset`; if
           it passes, `collect()` raises `asyncio.TimeoutError` and closes the
           env while `env.reset` may still run in its executor thread. Defaults
@@ -238,6 +239,15 @@ class TrajectoryCollectEngine:
         tokenizer is not None and chat_parser is not None
     )
     self._start_ts: float = 0.0
+    # Pause accounting for the `timeout` budget; see `pause_budget()`.
+    # `_paused_since` is the `perf_counter()` time the current pause began (or
+    # None when not paused), and `_paused_total_s` sums finished pauses since
+    # the budget started.
+    self._paused_since: Optional[float] = None
+    self._paused_total_s: float = 0.0
+    # The model-call deadline currently enforcing the budget, rescheduled by
+    # `pause_budget()` / `resume_budget()`.
+    self._budget_deadline: Optional[asyncio.Timeout] = None
     self._logged_clip_reasons: Set[str] = set()
     self.filter_statuses: Set[agent_types.TrajectoryStatus] = (
         set(filter_statuses)
@@ -851,6 +861,11 @@ class TrajectoryCollectEngine:
 
     self.env_time["reset_latency"] += wall_time
     self._start_ts = time.perf_counter()
+    # Only pause time after the budget starts counts against it: a pause that
+    # began earlier is clipped to the start.
+    self._paused_total_s = 0.0
+    if self._paused_since is not None:
+      self._paused_since = self._start_ts
     self.agent.update_from_env(
         observation=obs,
         reward=0.0,
@@ -961,7 +976,41 @@ class TrajectoryCollectEngine:
 
   def _remaining_time(self) -> float:
     """Returns the seconds left of the episode's `timeout` budget."""
-    return self.timeout - (time.perf_counter() - self._start_ts)
+    now = time.perf_counter()
+    paused_s = self._paused_total_s
+    if self._paused_since is not None:
+      paused_s += now - self._paused_since
+    return self.timeout - (now - self._start_ts - paused_s)
+
+  def pause_budget(self) -> None:
+    """Stops the episode `timeout` clock until `resume_budget()`.
+
+    For pauses imposed on the episode from outside, such as a rollout worker
+    pausing generation for a weight sync. An in-flight model-call deadline is
+    suspended and re-armed with the unspent budget on resume. Idempotent. Must
+    be called on the event loop thread running `collect()`.
+    """
+    if self._paused_since is not None:
+      return
+    self._paused_since = time.perf_counter()
+    deadline = self._budget_deadline
+    if deadline is not None and not deadline.expired():
+      deadline.reschedule(None)
+
+  def resume_budget(self) -> None:
+    """Restarts the episode `timeout` clock stopped by `pause_budget()`.
+
+    Idempotent. Must be called on the event loop thread running `collect()`.
+    """
+    if self._paused_since is None:
+      return
+    self._paused_total_s += time.perf_counter() - self._paused_since
+    self._paused_since = None
+    deadline = self._budget_deadline
+    if deadline is not None and not deadline.expired():
+      deadline.reschedule(
+          asyncio.get_running_loop().time() + max(0.0, self._remaining_time())
+      )
 
   def _mark_timeout(self) -> None:
     """Marks the trajectory `TIMEOUT` once the `timeout` budget is spent."""
@@ -1000,7 +1049,14 @@ class TrajectoryCollectEngine:
     deadline = asyncio.timeout(remaining)
     try:
       async with deadline:
-        action, cur_step = await self._on_model_interact()
+        if remaining is not None:
+          self._budget_deadline = deadline
+          if self._paused_since is not None:
+            deadline.reschedule(None)  # Re-armed by `resume_budget()`.
+        try:
+          action, cur_step = await self._on_model_interact()
+        finally:
+          self._budget_deadline = None
     except asyncio.TimeoutError:
       if not deadline.expired():
         raise  # Raised by model_call itself, not by the episode budget.

@@ -378,6 +378,10 @@ class TrajectoryCollectorEngine:
         env_op_span=self._make_env_op_span(lineage_ctx),
     )
     self._inner_engine = inner_engine
+    if self.is_paused:
+      # Paused before the inner engine existed (e.g. admitted just before a
+      # weight sync); carry the pause into its timeout budget.
+      inner_engine.pause_budget()
     try:
       rl_traj = await inner_engine.collect(mode="Token")
     finally:
@@ -525,10 +529,21 @@ class TrajectoryCollectorEngine:
     )
 
   def pause(self) -> None:
+    """Pauses the episode and stops its `episode_timeout` clock.
+
+    New turns wait at the turn-boundary gate until `resume()`. The paused time
+    does not count against `episode_timeout`, so a weight sync does not push
+    in-flight episodes into `TIMEOUT`.
+    """
     self._turn_executor.pause()
+    if self._inner_engine is not None and not self.is_done:
+      self._inner_engine.pause_budget()
 
   def resume(self) -> None:
+    """Reopens the turn-boundary gate and restarts the timeout clock."""
     self._turn_executor.resume()
+    if self._inner_engine is not None and not self.is_done:
+      self._inner_engine.resume_budget()
 
   def cancel(self) -> None:
     """Marks the episode as cancelled and persists CANCELLED metadata to the store."""

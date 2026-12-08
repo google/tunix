@@ -873,6 +873,334 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     self.assertLen(result_traj.steps, 1)
     self.assertFalse(result_traj.steps[-1].done)
 
+  def test_pause_during_model_call_extends_episode_deadline(self):
+    async def run():
+      second_call_started = asyncio.Event()
+      release = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          second_call_started.set()
+          await release.wait()
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      engine.resume_budget()  # Resuming an unpaused budget is a no-op.
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await second_call_started.wait()
+      engine.pause_budget()
+      await asyncio.sleep(0.5)
+      # A repeated pause must not restart the paused interval.
+      engine.pause_budget()
+      await asyncio.sleep(0.5)  # 1.0 s paused in total: twice the budget.
+      engine.resume_budget()
+      await asyncio.sleep(0.1)  # The re-armed deadline must not fire.
+      release.set()
+      return await collect_task
+
+    result_traj = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.SUCCEEDED)
+    self.assertLen(result_traj.steps, 2)
+
+  def test_episode_deadline_still_applies_after_resume(self):
+    async def run():
+      second_call_started = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          second_call_started.set()
+          await asyncio.sleep(10)
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=1.0,
+      )
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await second_call_started.wait()
+      await asyncio.sleep(0.6)  # Spend most of the budget before pausing.
+      engine.pause_budget()
+      await asyncio.sleep(0.8)
+      self.assertFalse(collect_task.done())
+      engine.resume_budget()
+      resumed_at = time.perf_counter()
+      result = await collect_task
+      return result, time.perf_counter() - resumed_at
+
+    result_traj, after_resume_s = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    self.assertLen(result_traj.steps, 1)
+    self.assertFalse(result_traj.steps[-1].done)
+    # Only the unspent ~0.4 s of the 1.0 s budget runs after the pause, not a
+    # fresh full budget.
+    self.assertGreater(after_resume_s, 0.2)
+    self.assertLess(after_resume_s, 0.75)
+
+  def test_paused_time_accumulates_across_pauses(self):
+    async def run():
+      second_call_started = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          second_call_started.set()
+          await asyncio.sleep(10)
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await second_call_started.wait()
+      for _ in range(2):  # Two weight syncs, 0.8 s paused in total.
+        engine.pause_budget()
+        await asyncio.sleep(0.4)
+        engine.resume_budget()
+        await asyncio.sleep(0.02)
+      self.assertFalse(collect_task.done())
+      resumed_at = time.perf_counter()
+      result = await collect_task
+      return result, time.perf_counter() - resumed_at
+
+    result_traj, after_resume_s = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    # Both pauses are excluded, so most of the 0.5 s budget is still left.
+    self.assertGreater(after_resume_s, 0.3)
+
+  def test_turn_completing_while_paused_keeps_budget_for_env_step(self):
+    async def run():
+      second_call_started = asyncio.Event()
+      release = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          second_call_started.set()
+          await release.wait()
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await second_call_started.wait()
+      engine.pause_budget()
+      await asyncio.sleep(1.0)
+      # As in `RolloutManager.post_weight_sync`, the turn finishes and reaches
+      # env.step before the budget is resumed.
+      release.set()
+      result = await collect_task
+      engine.resume_budget()
+      return result
+
+    result_traj = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.SUCCEEDED)
+    self.assertLen(result_traj.steps, 2)
+    self.assertEqual(self.mock_env.step.call_count, 2)
+
+  def test_turn_zero_stays_exempt_after_pause_and_resume(self):
+    async def run():
+      first_call_started = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if not self.trajectory.steps:
+          first_call_started.set()
+          await asyncio.sleep(0.7)  # Outlasts the budget after resume.
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.3,
+      )
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await first_call_started.wait()
+      engine.pause_budget()
+      await asyncio.sleep(0.1)
+      engine.resume_budget()
+      return await collect_task
+
+    result_traj = asyncio.run(run())
+
+    # Turn 0 is never cut, even though resume re-arms budgets, so the
+    # trajectory keeps its first step; the spent budget then skips env.step.
+    self.assertLen(result_traj.steps, 1)
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    self.assertTrue(result_traj.steps[-1].done)
+    self.mock_env.step.assert_not_called()
+
+  def test_pause_before_episode_start_is_not_counted(self):
+    async def run():
+      first_call_started = asyncio.Event()
+      release = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if not self.trajectory.steps:
+          first_call_started.set()
+          await release.wait()
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      engine.pause_budget()
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await first_call_started.wait()
+      await asyncio.sleep(1.0)
+      engine.resume_budget()
+      release.set()
+      return await collect_task
+
+    result_traj = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.SUCCEEDED)
+    self.assertLen(result_traj.steps, 2)
+
+  def test_turn_entered_while_paused_waits_for_resume(self):
+    async def run():
+      loop = asyncio.get_running_loop()
+      second_call_started = asyncio.Event()
+      release = asyncio.Event()
+      engine = None
+
+      def env_step(action):
+        del action
+        if len(self.trajectory.steps) == 1:
+          # Pause lands mid-env.step, so the next turn starts while paused.
+          loop.call_soon_threadsafe(engine.pause_budget)
+          return ('obs1', 1.0, False, {})
+        return ('obs2', 2.0, True, {})
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          second_call_started.set()
+          await release.wait()
+        return self.mock_model_call(*args, **kwargs)
+
+      self.mock_env.step.side_effect = env_step
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await second_call_started.wait()
+      self.assertIsNotNone(engine._paused_since)
+      await asyncio.sleep(1.0)  # Twice the budget, all of it paused.
+      self.assertFalse(collect_task.done())
+      engine.resume_budget()
+      release.set()
+      return await collect_task
+
+    result_traj = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.SUCCEEDED)
+    self.assertLen(result_traj.steps, 2)
+
+  def test_pause_before_budget_start_is_clipped_to_start(self):
+    def slow_reset():
+      time.sleep(0.6)  # Paused the whole time, before the budget starts.
+      return ('initial_obs', {})
+
+    self.mock_env.reset.side_effect = slow_reset
+
+    async def run():
+      first_call_started = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          await asyncio.sleep(10)
+        else:
+          first_call_started.set()
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      engine.pause_budget()
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await first_call_started.wait()
+      engine.resume_budget()
+      resumed_at = time.perf_counter()
+      result = await collect_task
+      return result, time.perf_counter() - resumed_at
+
+    result_traj, after_resume_s = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    # The hanging second turn gets the 0.5 s budget, not 0.5 s plus the 0.6 s
+    # paused during env.reset.
+    self.assertGreater(after_resume_s, 0.3)
+    self.assertLess(after_resume_s, 0.9)
+
+  def test_pause_and_resume_during_reset_do_not_extend_budget(self):
+    loop_ref = []
+    engine_ref = []
+
+    def slow_reset():
+      # A whole weight sync lands during env.reset, before the budget starts.
+      loop_ref[0].call_soon_threadsafe(engine_ref[0].pause_budget)
+      time.sleep(0.6)
+      loop_ref[0].call_soon_threadsafe(engine_ref[0].resume_budget)
+      time.sleep(0.05)
+      return ('initial_obs', {})
+
+    self.mock_env.reset.side_effect = slow_reset
+
+    async def run():
+      first_call_started = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          await asyncio.sleep(10)
+        else:
+          first_call_started.set()
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      loop_ref.append(asyncio.get_running_loop())
+      engine_ref.append(engine)
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await first_call_started.wait()
+      started_at = time.perf_counter()
+      result = await collect_task
+      return result, time.perf_counter() - started_at
+
+    result_traj, after_start_s = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    # The pre-start pause is not credited to the budget: ~0.5 s, not ~1.1 s.
+    self.assertGreater(after_start_s, 0.3)
+    self.assertLess(after_start_s, 0.9)
+
   def test_reset_timeout_raises(self):
     self.mock_env.reset.side_effect = lambda: time.sleep(0.5)
     default_engine = trajectory_collect_engine.TrajectoryCollectEngine(

@@ -346,6 +346,82 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
     self.assertEqual(item.traj["assistant_turn_lengths"], [10])
     self.assertAlmostEqual(item.traj["sampler_time_s"], 0.20)
 
+  def _make_two_turn_collector(
+      self, sampler: sampler_lib.Sampler
+  ) -> collector.TrajectoryCollectorEngine:
+    return collector.TrajectoryCollectorEngine(
+        traj_id="t_paused",
+        request=datatypes.RolloutRequest(
+            prompt_id="p1",
+            prompt="What is 2+2?",
+            max_response_length=50,
+        ),
+        sampler=sampler,
+        env_client=_MultiStepEnv(
+            task={"question": "2+2", "answer": "4"}, max_steps=2
+        ),
+        agent=model_agent.ModelAgent("test_agent"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(episode_timeout=0.25),
+    )
+
+  def test_weight_sync_pause_does_not_count_against_episode_timeout(self):
+    class _GatedSecondTurnSampler(_MockSampler):
+
+      def __init__(self, started: asyncio.Event, release: asyncio.Event):
+        super().__init__(token_lengths=[10, 10])
+        self.started = started
+        self.release = release
+
+      async def sample(self, req):
+        if self._call_count == 1:
+          self.started.set()
+          await self.release.wait()
+        return await super().sample(req)
+
+    async def _run():
+      started = asyncio.Event()
+      release = asyncio.Event()
+      engine = self._make_two_turn_collector(
+          _GatedSecondTurnSampler(started, release)
+      )
+      task = asyncio.create_task(engine.run_episode())
+      await started.wait()
+      # As `RolloutManager.pre_weight_sync` does while the sampler is frozen
+      # mid-turn (`partial_rollout`).
+      engine.pause()
+      await asyncio.sleep(0.6)
+      engine.resume()
+      release.set()
+      return await task
+
+    item = asyncio.run(_run())
+
+    self.assertEqual(item.traj["status"], "MAX_STEPS_REACHED")
+    self.assertEqual(item.traj["assistant_turn_lengths"], [10, 10])
+
+  def test_pause_before_run_episode_does_not_count_against_episode_timeout(
+      self,
+  ):
+    async def _run():
+      engine = self._make_two_turn_collector(
+          _MockSampler(token_lengths=[10, 10])
+      )
+      # Paused before the inner engine exists; the first turn then waits at
+      # the turn-boundary pause gate.
+      engine.pause()
+      task = asyncio.create_task(engine.run_episode())
+      await asyncio.sleep(0.6)
+      self.assertFalse(task.done())
+      engine.resume()
+      return await task
+
+    item = asyncio.run(_run())
+
+    self.assertEqual(item.traj["status"], "MAX_STEPS_REACHED")
+    self.assertEqual(item.traj["assistant_turn_lengths"], [10, 10])
+
   def test_run_episode_carries_sampler_topk_into_trajectory(self):
     class _TopKSampler(_MockSampler):
 

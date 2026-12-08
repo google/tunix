@@ -942,6 +942,8 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
 
     sampler.sample = _sample_fn
 
+    budget_events: list[str] = []
+
     class _FakeInnerCollectEngine:
 
       def __init__(self, *, model_call, policy_version=0, **kwargs):
@@ -949,6 +951,12 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
         self._model_call = model_call
         self.policy_version = policy_version
         self._policy_versions = []
+
+      def pause_budget(self) -> None:
+        budget_events.append("pause")
+
+      def resume_budget(self) -> None:
+        budget_events.append("resume")
 
       async def collect(self, mode="Token"):
         del mode
@@ -1015,6 +1023,8 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(turn2_called_sampler.is_set())
     self.assertEqual(turn_versions_seen, [0, 1])
     self.assertEqual(traj.policy_versions, [0, 1])
+    # The weight-sync pause stops the episode timeout clock until resume.
+    self.assertEqual(budget_events, ["pause", "resume"])
 
   async def test_fr1_synthetic_straggler_ab_benchmark(self):
 
