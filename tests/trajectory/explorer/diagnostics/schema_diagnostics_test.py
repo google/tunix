@@ -89,6 +89,26 @@ def _summarizing(
   return Summarizing()
 
 
+def _grouping(
+    group_summary: Mapping[str, schema_diagnostics.JsonValue],
+) -> schema_diagnostics.SchemaDiagnostics[_EvalMetadata]:
+  """Returns diagnostics whose `compute_group_summary` returns `group_summary`."""
+
+  class Grouping(schema_diagnostics.SchemaDiagnostics[_EvalMetadata]):
+    COLUMN_DTYPES = {"verdict": "string"}
+
+    def compute_group_summary(
+        self,
+        group: pd.DataFrame,
+        row: int,
+        metrics: trajectory_lib.TrajectoryMetrics | None,
+    ) -> Mapping[str, schema_diagnostics.JsonValue]:
+      del group, row, metrics  # Unused.
+      return group_summary
+
+  return Grouping()
+
+
 class DefinitionTest(parameterized.TestCase):
 
   def test_schema_and_namespace_are_derived(self) -> None:
@@ -206,6 +226,22 @@ class DefinitionTest(parameterized.TestCase):
             self, df: pd.DataFrame
         ) -> Mapping[str, schema_diagnostics.JsonValue]:
           return {"num_trajectories": len(df)}
+
+  def test_summarize_group_cannot_be_overridden(self) -> None:
+    with self.assertRaisesRegex(TypeError, "override compute_group_summary"):
+
+      class Diagnostics(schema_diagnostics.SchemaDiagnostics[_EvalMetadata]):  # pylint: disable=unused-variable
+        COLUMN_DTYPES = {"verdict": "string"}
+
+        # pyrefly: ignore[bad-override]
+        def summarize_group(  # pylint: disable=overridden-final-method
+            self,
+            group: pd.DataFrame,
+            row: int,
+            metrics: trajectory_lib.TrajectoryMetrics | None,
+        ) -> Mapping[str, schema_diagnostics.JsonValue]:
+          del metrics  # Unused.
+          return {"verdict": group.loc[row, "verdict"]}
 
 
 class ComputeColumnsTest(absltest.TestCase):
@@ -350,6 +386,34 @@ class SummarizeTest(parameterized.TestCase):
       _summarizing(run_summary).summarize(pd.DataFrame())
 
 
+class SummarizeGroupTest(parameterized.TestCase):
+
+  def test_returns_the_computed_group_summary(self) -> None:
+    group_summary: dict[str, schema_diagnostics.JsonValue] = {
+        "rank": 1,
+        "share": 0.5,
+        "peers": ["t2", None],
+    }
+
+    self.assertEqual(
+        _grouping(group_summary).summarize_group(pd.DataFrame(), 0, None),
+        group_summary,
+    )
+
+  @parameterized.named_parameters(
+      # E.g. an advantage that an estimator computes in float32.
+      ("numpy_float", {"share": np.float32(0.5)}, TypeError),
+      ("nan", {"share": float("nan")}, ValueError),
+  )
+  def test_a_group_summary_that_is_not_standard_json_is_rejected(
+      self,
+      group_summary: Mapping[str, schema_diagnostics.JsonValue],
+      error: type[Exception],
+  ) -> None:
+    with self.assertRaisesRegex(error, r"^Grouping\.compute_group_summary\(\)"):
+      _grouping(group_summary).summarize_group(pd.DataFrame(), 0, None)
+
+
 class DefaultHooksTest(absltest.TestCase):
 
   def setUp(self) -> None:
@@ -416,6 +480,12 @@ class DefaultHooksTest(absltest.TestCase):
 
   def test_group_key_is_none(self) -> None:
     self.assertIsNone(self.diagnostics.group_key(_metadata(verdict="pass")))
+
+  def test_group_summary_and_its_lines_are_empty(self) -> None:
+    self.assertEqual(
+        self.diagnostics.summarize_group(pd.DataFrame(), 0, None), {}
+    )
+    self.assertEmpty(self.diagnostics.format_show_group({}))
 
 
 if __name__ == "__main__":

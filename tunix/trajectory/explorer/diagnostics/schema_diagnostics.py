@@ -65,8 +65,9 @@ class SchemaDiagnostics(Generic[MetadataT]):
 
   A subclass passes its schema as the generic parameter, declares its columns in
   `COLUMN_DTYPES`, and may override `compute_columns`, `compute_run_summary`,
-  `group_key` and the `format_*` hooks, which all have defaults. `extract` and
-  `summarize` are final. Instances hold no state.
+  `group_key`, `compute_group_summary` and the `format_*` hooks, which all have
+  defaults. `extract`, `summarize` and `summarize_group` are final. Instances
+  hold no state.
 
   `compute_columns` and `format_show_header` are called only for trajectories
   that are instances of the schema, and `compute_run_summary` and
@@ -114,8 +115,8 @@ class SchemaDiagnostics(Generic[MetadataT]):
       TypeError: If the class does not subclass `SchemaDiagnostics[X]` directly
         for a `TrajectoryMetadata` subclass `X`, if `X.EXTENSIONS_KEY` does not
         have the form `_<namespace>_extensions`, if the class overrides
-        `extract` or `summarize`, if a column name is not an identifier or
-        its dtype is not nullable, or if `HIDDEN_COLUMNS` or
+        `extract`, `summarize` or `summarize_group`, if a column name is not an
+        identifier or its dtype is not nullable, or if `HIDDEN_COLUMNS` or
         `METADATA_COLUMNS` names a column that is not in `COLUMN_DTYPES`.
       AttributeError: If the class declares no `COLUMN_DTYPES`, or `X` has no
         `EXTENSIONS_KEY`.
@@ -132,6 +133,11 @@ class SchemaDiagnostics(Generic[MetadataT]):
       raise TypeError(
           f"{cls.__name__} overrides summarize(); override"
           " compute_run_summary() instead."
+      )
+    if "summarize_group" in vars(cls):
+      raise TypeError(
+          f"{cls.__name__} overrides summarize_group(); override"
+          " compute_group_summary() instead."
       )
     for column, dtype in cls.COLUMN_DTYPES.items():
       if not column.isidentifier():
@@ -222,18 +228,7 @@ class SchemaDiagnostics(Generic[MetadataT]):
         inf), which standard JSON cannot represent.
     """
     run_summary = self.compute_run_summary(df)
-    try:
-      json.dumps(dict(run_summary), allow_nan=False)
-    except TypeError as e:
-      raise TypeError(
-          f"{type(self).__name__}.compute_run_summary() returned a value that"
-          f" is not JSON serializable: {e}"
-      ) from e
-    except ValueError as e:
-      raise ValueError(
-          f"{type(self).__name__}.compute_run_summary() returned a value that"
-          f" is not standard JSON: {e}"
-      ) from e
+    _check_json(f"{type(self).__name__}.compute_run_summary()", run_summary)
     return run_summary
 
   def compute_run_summary(self, df: pd.DataFrame) -> Mapping[str, JsonValue]:
@@ -255,8 +250,10 @@ class SchemaDiagnostics(Generic[MetadataT]):
     """Returns the key of the group that a listed trajectory belongs to.
 
     `summary --limit` loads whole groups, so that it never splits a group. It
-    calls this on the metadata it lists, before any steps load. The default
-    returns None.
+    calls this on the metadata it lists, before any steps load. `show
+    --show_group` calls it too, to find the group of each trajectory it shows,
+    and `stats.group_summaries` to find the diagnostics that summarize the
+    group (see `compute_group_summary`). The default returns None.
 
     Args:
       metadata: The listed metadata of a trajectory of any schema.
@@ -267,6 +264,63 @@ class SchemaDiagnostics(Generic[MetadataT]):
     """
     del metadata  # Unused.
     return None
+
+  @final
+  def summarize_group(
+      self,
+      group: pd.DataFrame,
+      row: int,
+      metrics: trajectory_lib.TrajectoryMetrics | None,
+  ) -> Mapping[str, JsonValue]:
+    """Returns this class's summary of the group of one trajectory.
+
+    The summary is that of `compute_group_summary(group, row, metrics)`,
+    checked to be standard JSON serializable.
+
+    Args:
+      group: The trajectories of the group, as `compute_group_summary` gets
+        them.
+      row: The label of the trajectory's row in `group`.
+      metrics: The trajectory's recorded metrics, or None if it has none.
+
+    Raises:
+      TypeError: If `compute_group_summary` returns a value that is not JSON
+        serializable, such as a numpy float32.
+      ValueError: If `compute_group_summary` returns a non-finite float (NaN,
+        inf), which standard JSON cannot represent.
+    """
+    group_summary = self.compute_group_summary(group, row, metrics)
+    _check_json(f"{type(self).__name__}.compute_group_summary()", group_summary)
+    return group_summary
+
+  def compute_group_summary(
+      self,
+      group: pd.DataFrame,
+      row: int,
+      metrics: trajectory_lib.TrajectoryMetrics | None,
+  ) -> Mapping[str, JsonValue]:
+    """Returns the summary of the group of one trajectory of this class's schema.
+
+    `summarize_group` checks and returns the result. Through it,
+    `stats.group_summaries` calls this only for a trajectory whose group this
+    class defines: one to which `group_key` gives the key of its group, the
+    first key that the schema diagnostics give it (see `stats.group_key`). The
+    summary may, e.g., compare the trajectory with the others of `group`. The
+    default returns an empty mapping.
+
+    Args:
+      group: The trajectories that this class groups with the trajectory, itself
+        included, i.e. those of its group that are of the schema and to which
+        `group_key` gives the same key, in order. They come as the run-level
+        hooks receive a run: the core columns of `RunStats.df`, then this
+        class's columns under their own names.
+      row: The label of the trajectory's row in `group`.
+      metrics: The trajectory's metrics (see
+        `TrajectoryReader.get_trajectories_metrics`), such as what a trainer
+        recorded about it, or None if the store has none for it.
+    """
+    del group, row, metrics  # Unused.
+    return {}
 
   # Presentation hooks, used only by the explorer's CLI commands.
 
@@ -291,6 +345,21 @@ class SchemaDiagnostics(Generic[MetadataT]):
           f"{column}: {formatting.format_optional(values[column], spec)}"
       )
     return lines
+
+  def format_show_group(
+      self, group_summary: Mapping[str, JsonValue]
+  ) -> Sequence[str]:
+    """Returns the lines this class adds to a header in `show --show_group`.
+
+    They follow the lines of `format_show_header`. The default returns no
+    lines.
+
+    Args:
+      group_summary: This class's `summarize_group()` result for the shown
+        trajectory.
+    """
+    del group_summary  # Unused.
+    return ()
 
   def format_summary_columns(
       self, df: pd.DataFrame
@@ -374,3 +443,29 @@ def _fits_dtype(value: object, dtype: str) -> bool:
   if isinstance(value, bool):
     return dtype == "boolean"
   return isinstance(value, _NULLABLE_DTYPES[dtype])
+
+
+def _check_json(source: str, value: Mapping[str, JsonValue]) -> None:
+  """Checks that `value` is standard JSON, as `json.dumps` writes it.
+
+  Args:
+    source: The hook that returned `value`, for error messages, e.g.
+      "AcmeEvalDiagnostics.compute_run_summary()".
+    value: The value to check.
+
+  Raises:
+    TypeError: If `value` holds a value that is not JSON serializable, such as
+      a numpy integer.
+    ValueError: If `value` holds a non-finite float (NaN, inf), which standard
+      JSON cannot represent.
+  """
+  try:
+    json.dumps(dict(value), allow_nan=False)
+  except TypeError as e:
+    raise TypeError(
+        f"{source} returned a value that is not JSON serializable: {e}"
+    ) from e
+  except ValueError as e:
+    raise ValueError(
+        f"{source} returned a value that is not standard JSON: {e}"
+    ) from e
