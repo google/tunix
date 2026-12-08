@@ -523,6 +523,10 @@ def load_and_create_model_orig(
           jax.device_get([tensor for _, tensor in matches]),
           [shardings[i] for i, _ in matches],
       )
+      if env_utils.is_pathways_initialized():
+        # Wait for the IFRT proxy to finish transferring this shard so host
+        # buffers do not accumulate across shards on large (30B+ MoE) models.
+        jax.block_until_ready(placed)
       for (i, _), arr in zip(matches, placed, strict=True):
         params[i] = arr
       del placed

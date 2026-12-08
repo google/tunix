@@ -16,6 +16,7 @@ import dataclasses
 import math
 import os
 import re
+import threading
 from unittest import mock
 
 from absl.testing import absltest
@@ -556,6 +557,13 @@ class ModelRunnerTest(absltest.TestCase):
         new_state,
         jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x')),
     )
+    # Multi-axis tuple entries where all axes have size 1 also match.
+    runner.transformer_state = jax.device_put(
+        new_state,
+        jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec(('x',), None)
+        ),
+    )
     with self.assertRaisesRegex(ValueError, 'same shape, dtype and sharding'):
       runner.transformer_state = jax.device_put(
           new_state,
@@ -954,6 +962,68 @@ class SplitRowsTest(absltest.TestCase):
             2,
         )
     )
+
+  def test_execute_step_sets_mesh_context_during_tracing(self):
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:2]), ('tp',))
+    seen_meshes: list[jax.sharding.AbstractMesh] = []
+
+    class _MeshRecordingTransformer(nnx.Module):
+
+      def __init__(self):
+        self.bias = nnx.Param(jnp.zeros((4,), dtype=jnp.float32))
+
+      def __call__(self, tokens, positions, cache, metadata, mesh, logits_idxs):
+        del tokens, positions, metadata, mesh
+        seen_meshes.append(jax.sharding.get_abstract_mesh())
+        num_rows = logits_idxs.size
+        logits = jnp.broadcast_to(self.bias[...], (num_rows, 4))
+        return logits, cache
+
+    runner = _runner(
+        _MeshRecordingTransformer(),
+        mesh=mesh,
+        max_top_k=4,
+        num_scheduler_steps=2,
+    )
+    metadata = paged_attention.PagedAttnMetadata(
+        page_indices={'layer_0': np.arange(4, dtype=np.int32).reshape(2, 2)},
+        kv_lens=np.array([2, 2], dtype=np.int32),
+        query_lens=np.array([1, 1], dtype=np.int32),
+        distribution=np.array([[2, 2, 2]], dtype=np.int32),
+    )
+    sampling_params = (_params(temperature=0.0), _params(temperature=0.0))
+
+    # Run on a fresh thread (matching server_mode) with no active mesh context.
+    before_mesh: jax.sharding.AbstractMesh | None = None
+    after_mesh: jax.sharding.AbstractMesh | None = None
+    worker_exc: BaseException | None = None
+
+    def _run():
+      nonlocal before_mesh, after_mesh, worker_exc
+      try:
+        before_mesh = jax.sharding.get_abstract_mesh()
+        runner.execute_step(
+            cache={},
+            tokens=jnp.zeros((1, 2), dtype=jnp.int32),
+            metadata=metadata,
+            sampling_params=sampling_params,
+        )
+        after_mesh = jax.sharding.get_abstract_mesh()
+      except BaseException as exc:  # pylint: disable=broad-exception-caught
+        worker_exc = exc
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    worker.join(timeout=60)
+    self.assertFalse(worker.is_alive())
+    if worker_exc is not None:
+      raise worker_exc
+
+    assert before_mesh is not None and after_mesh is not None
+    self.assertTrue(before_mesh.empty)
+    self.assertTrue(after_mesh.empty)
+    # Both _compiled_model_step_fn and _compiled_decode_loop_fn trace with mesh.
+    self.assertEqual(seen_meshes, [mesh.abstract_mesh, mesh.abstract_mesh])
 
   def test_multi_group_mixed_rows_pack_and_compact_within_each_group(self):
     mesh = self._mesh_2x2()

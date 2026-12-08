@@ -116,6 +116,8 @@ from tunix.experimental.zero_tim_kernel import pallas_swiglu
 from tunix.experimental.zero_tim_kernel import rpa_canonical
 from tunix.experimental.zero_tim_kernel.bench.qwen3 import canon_attention
 from tunix.experimental.zero_tim_kernel.bench.qwen3 import rpa_backend
+from tunix.experimental.zero_tim_kernel.moe import moe_block
+from tunix.experimental.zero_tim_kernel.moe import moe_params
 from tunix.generate.mappings import BackendMappingMixin
 from tunix.models import paged_attention
 from tunix.models.qwen3 import model as qwen3_stock
@@ -1878,13 +1880,27 @@ def _fixed_m_lm_head_2d(
   """Runs the `FIXED_M=256` padded/chunked LM head on `[M, D] @ [D, V]`."""
   x_bf16 = x_2d.astype(jnp.bfloat16)
   w_bf16 = w_dv.astype(jnp.bfloat16)
-  tp_size, mesh = _active_tp_size_and_mesh('tp')
-  if mesh is not None and tp_size > 1 and int(w_bf16.shape[1]) % tp_size == 0:
+  tp_size, _ = _active_tp_size_and_mesh('tp')
+  mesh = _active_mesh()
+  data_axes, num_shards = _data_axes(mesh)
+  use_tp = (
+      mesh is not None and tp_size > 1 and int(w_bf16.shape[1]) % tp_size == 0
+  )
+  if mesh is not None and (use_tp or data_axes):
+    vocab_spec = 'tp' if use_tp else None
+    m = int(x_bf16.shape[0])
+    mp = model_contracts.round_up(m, num_shards) if data_axes else m
+    x_in = (
+        jnp.pad(x_bf16, ((0, mp - m), (0, 0)))
+        if mp != m
+        else x_bf16
+    )
+    row_spec = data_axes if data_axes else None
 
     def local_head(x_loc: jax.Array, w_loc: jax.Array) -> jax.Array:
-      # Vocab-parallel head: `x` replicated, `W` column-sharded. `dx` is the
-      # column-parallel psum supplied by JAX's transpose (see
-      # `_column_parallel_local`).
+      # Vocab-parallel head: `x` data-sharded / TP-replicated, `W`
+      # column-sharded on TP and replicated on data axes. JAX's transpose
+      # supplies the TP `psum` on `dx` and data-axis `psum` on `dw`.
       return _column_parallel_local(
           lambda a, weight: _fixed_m_lm_head_2d_local(
               a,
@@ -1897,13 +1913,14 @@ def _fixed_m_lm_head_2d(
           w_loc,
       )
 
-    return jax.shard_map(
+    out = jax.shard_map(
         local_head,
         mesh=mesh,
-        in_specs=(P(None, None), P(None, 'tp')),
-        out_specs=P(None, 'tp'),
+        in_specs=(P(row_spec, None), P(None, vocab_spec)),
+        out_specs=P(row_spec, vocab_spec),
         check_vma=False,
-    )(x_bf16, w_bf16)
+    )(x_in, w_bf16)
+    return out[:m] if mp != m else out
 
   return _fixed_m_lm_head_2d_local(
       x_bf16, w_bf16, contract=contract, interpret=interpret, endpoint=endpoint
@@ -3296,6 +3313,176 @@ class CanonMLP(nnx.Module):
     return self.block(x, norm_weight=norm_weight)  # pyrefly: ignore[bad-argument-type]
 
 
+class CanonMoELayer(nnx.Module):
+  """Canonical MoE layer backed by `zero_tim_kernel.moe.moe_block`.
+
+  Shares the exact `nnx.Param` tree of `qwen3_stock.MoELayer` (`router.kernel`,
+  `gate_proj`, `up_proj`, `down_proj`) so `qwen3.params.build_from_hf_manifest`
+  and `safetensors_loader` load HF Qwen3 MoE checkpoints unchanged.
+  """
+
+  def __init__(
+      self,
+      config: ModelConfig,
+      *,
+      rngs: nnx.Rngs,
+      canon_config: CanonKernelConfig,
+  ):
+    if config.num_experts is None or config.num_experts_per_tok is None:
+      raise ValueError(
+          'CanonMoELayer requires num_experts and num_experts_per_tok.'
+      )
+    self.config = config
+    self.shd_config = config.shd_config
+    self.canon_config = canon_config
+    self.experts_per_tok = int(config.num_experts_per_tok)
+    self.num_experts = int(config.num_experts)
+    self.dtype = config.dtype
+    self.router = nnx.Linear(
+        in_features=config.embed_dim,
+        out_features=self.num_experts,
+        use_bias=False,
+        rngs=rngs,
+        kernel_init=nnx.with_partitioning(
+            nnx.initializers.lecun_normal(),
+            (None, None),
+        ),
+        dtype=config.dtype,
+        param_dtype=config.param_dtype,
+    )
+    self.gate_proj = nnx.Param(
+        nnx.initializers.normal(dtype=config.param_dtype)(
+            rngs.params(),
+            (self.num_experts, config.embed_dim, config.hidden_dim),
+        ),
+        sharding=self.shd_config.exp_weight_edf,
+    )
+    self.up_proj = nnx.Param(
+        nnx.initializers.normal(dtype=config.param_dtype)(
+            rngs.params(),
+            (self.num_experts, config.embed_dim, config.hidden_dim),
+        ),
+        sharding=self.shd_config.exp_weight_edf,
+    )
+    self.down_proj = nnx.Param(
+        nnx.initializers.normal(dtype=config.param_dtype)(
+            rngs.params(),
+            (self.num_experts, config.hidden_dim, config.embed_dim),
+        ),
+        sharding=self.shd_config.exp_weight_efd,
+    )
+
+  def block(
+      self,
+      x_mid: jaxtyping.Array,
+      h2: jaxtyping.Array,
+      *,
+      row_mask: jax.Array | None = None,
+  ) -> jaxtyping.Array:
+    """Computes `bf16(x_mid + MoE(h2))` with router + expert FFN + combine."""
+    cc = self.canon_config
+    interpret = cc.resolve_interpret()
+    params = moe_params.MoeParams(
+        w_router=self.router.kernel.value,
+        w_gate=self.gate_proj.value,
+        w_up=self.up_proj.value,
+        w_down=self.down_proj.value,
+    )
+    x_mid_f32 = fixed_order_reduce.hard_upcast(x_mid)
+    h2_bf16 = jnp.astype(h2, self.dtype)
+    if cc.use_canon_mlp_proj:
+      out = moe_block.moe_block(
+          x_mid_f32,
+          h2_bf16,
+          params,
+          top_k=self.experts_per_tok,
+          interpret=interpret,
+          row_mask=row_mask,
+      )
+    else:
+      out = moe_block.moe_block_reference(
+          x_mid_f32,
+          h2_bf16,
+          params,
+          top_k=self.experts_per_tok,
+      )
+      if row_mask is not None:
+        out = jnp.where(
+            row_mask[:, :, None], out, x_mid_f32.astype(self.dtype)
+        )
+    out = jnp.astype(out, self.dtype)
+    return shard(out, self.shd_config.act_btd)  # pyrefly: ignore[bad-argument-type]
+
+  @jax.named_scope('feed_forward')
+  def __call__(
+      self,
+      x_mid: jaxtyping.Array,
+      h2: jaxtyping.Array,
+      *,
+      row_mask: jax.Array | None = None,
+  ) -> jaxtyping.Array:
+    if _remat_is(self.config, RematConfig.BLOCK):
+      graphdef, state = nnx.split(self)
+
+      def _checkpointed_block(state, xm, hh, rm):
+        module = nnx.merge(graphdef, state)
+        return module.block(xm, hh, row_mask=rm)
+
+      return jax.checkpoint(_checkpointed_block)(state, x_mid, h2, row_mask)
+    return self.block(x_mid, h2, row_mask=row_mask)
+
+
+def _run_attn_half_local(
+    input_layernorm: CanonRMSNorm,
+    attn: CanonAttention,
+    post_attention_layernorm: CanonRMSNorm,
+    x: jaxtyping.Array,
+    segment_pos: jaxtyping.Array,
+    cache: LayerCache | None,
+    attn_mask: jaxtyping.Array | None,
+    segment_ids: jaxtyping.Array | None,
+    ragged: RaggedSpec | None,
+    *,
+    canon_config: CanonKernelConfig,
+    contract: model_contracts.ModelContract,
+) -> tuple[LayerCache | jax.Array | None, jax.Array, jax.Array]:
+  """Runs input_layernorm -> attn -> residual_add -> post_attention_layernorm."""
+  cc = canon_config
+  interpret = cc.resolve_interpret()
+  fuse_norm = (
+      cc.use_canon_norm_matmul
+      and cc.use_canon_rmsnorm
+      and canonical_vjp.norm_matmul_admits(int(x.shape[-1]), contract)
+  )
+  fuse_attn_norm = fuse_norm and cc.use_canon_qkv_proj
+  if fuse_attn_norm:
+    inputs_normalized = x
+    attn_norm_weight = input_layernorm.w.value
+  else:
+    with op_scope(OP_INPUT_NORM):
+      inputs_normalized = input_layernorm(
+          x, use_canon=cc.use_canon_rmsnorm, interpret=interpret
+      )
+    attn_norm_weight = None
+  new_cache, attn_output = attn(
+      inputs_normalized,
+      segment_pos,
+      cache,
+      attn_mask,
+      segment_ids=segment_ids,
+      norm_weight=attn_norm_weight,
+      ragged=ragged,
+  )
+  hard_residual = cc.any_enabled()
+  with op_scope(OP_RESIDUAL):
+    residual = _residual_add(attn_output, x, hard_residual)
+  with op_scope(OP_POST_NORM):
+    h2 = post_attention_layernorm(
+        residual, use_canon=cc.use_canon_rmsnorm, interpret=interpret
+    )
+  return new_cache, residual, h2
+
+
 class CanonDecoderLayer(nnx.Module):
   """DecoderLayer with Zero-TIM kernel switches."""
 
@@ -3340,10 +3527,123 @@ class CanonDecoderLayer(nnx.Module):
           contract=contract,
       )
     else:
-      self.mlp = qwen3_stock.MoELayer(
+      self.mlp = CanonMoELayer(
           config=config,
           rngs=rngs,
+          canon_config=canon_config,
       )
+
+  def _attn_half_moe(
+      self,
+      x: jaxtyping.Array,
+      segment_pos: jaxtyping.Array,
+      cache: LayerCache | None,
+      attn_mask: jaxtyping.Array | None,
+      segment_ids: jaxtyping.Array | None,
+      ragged: RaggedSpec | None,
+  ) -> tuple[LayerCache | jax.Array | None, jax.Array, jax.Array]:
+    """Attention half for MoE layers: data-parallel over `data_axes`, TP inside."""
+    mesh = _active_mesh()
+    data_axes, shards = _data_axes(mesh)
+    if data_axes and int(x.shape[0]) % shards == 0:
+      assert mesh is not None
+      attn_modules = (
+          self.input_layernorm,
+          self.attn,
+          self.post_attention_layernorm,
+      )
+      graphdef, params, rest = nnx.split(attn_modules, nnx.Param, ...)
+      copies = jax.tree.map(
+          lambda p: jnp.broadcast_to(p[None], (shards, *p.shape)), params
+      )
+      rows_spec = P(data_axes)
+      kv_cache = None if ragged is None else ragged.kv_cache
+      meta = None if ragged is None else ragged.metadata
+      kv_spec = (
+          P(data_axes, None, None, None, None) if kv_cache is not None else None
+      )
+      meta_spec = (
+          jax.tree.map(lambda _: rows_spec, meta) if meta is not None else None
+      )
+      cache_spec = rows_spec if cache is not None else None
+      mask_spec = rows_spec if attn_mask is not None else None
+      seg_spec = rows_spec if segment_ids is not None else None
+      if ragged is not None:
+        out_cache_spec = (
+            None if ragged.use_splash else P(data_axes, None, None, None, None)
+        )
+      else:
+        out_cache_spec = cache_spec
+
+      def _attn_shard(
+          param_copies,
+          x_loc,
+          pos_loc,
+          c_loc,
+          m_loc,
+          s_loc,
+          kv_loc,
+          meta_loc,
+      ):
+        local_params = jax.tree.map(lambda p: p[0], param_copies)
+        in_norm, attn_mod, post_norm = nnx.merge(graphdef, local_params, rest)
+        ctx_mesh = _manual_context_mesh()
+        local_ragged = (
+            None
+            if ragged is None
+            else dataclasses.replace(
+                ragged, kv_cache=kv_loc, metadata=meta_loc, mesh=ctx_mesh
+            )
+        )
+        return _run_attn_half_local(
+            in_norm,
+            attn_mod,
+            post_norm,
+            x_loc,
+            pos_loc,
+            c_loc,
+            m_loc,
+            s_loc,
+            local_ragged,
+            canon_config=self.canon_config,
+            contract=self.contract,
+        )
+
+      return jax.shard_map(
+          _attn_shard,
+          mesh=mesh,
+          in_specs=(
+              rows_spec,
+              P(data_axes, None, None),
+              P(data_axes, None),
+              cache_spec,
+              mask_spec,
+              seg_spec,
+              kv_spec,
+              meta_spec,
+          ),
+          out_specs=(
+              out_cache_spec,
+              P(data_axes, None, None),
+              P(data_axes, None, None),
+          ),
+          axis_names=frozenset(data_axes),
+          check_vma=False,
+      )(copies, x, segment_pos, cache, attn_mask, segment_ids, kv_cache, meta)
+
+    return _run_attn_half_local(
+        self.input_layernorm,
+        self.attn,
+        self.post_attention_layernorm,
+        x,
+        segment_pos,
+        cache,
+        attn_mask,
+        segment_ids,
+        ragged,
+        canon_config=self.canon_config,
+        contract=self.contract,
+    )
 
   def block(
       self,
@@ -3353,7 +3653,16 @@ class CanonDecoderLayer(nnx.Module):
       attn_mask: jaxtyping.Array | None,
       segment_ids: jaxtyping.Array | None = None,
       ragged: RaggedSpec | None = None,
+      row_mask: jax.Array | None = None,
   ) -> tuple[LayerCache | jax.Array | None, jaxtyping.Array]:
+    mlp = self.mlp
+    if isinstance(mlp, CanonMoELayer):
+      new_cache, residual, h2 = self._attn_half_moe(
+          x, segment_pos, cache, attn_mask, segment_ids, ragged
+      )
+      outputs = mlp(residual, h2, row_mask=row_mask)
+      return new_cache, outputs
+
     cc = self.canon_config
     interpret = cc.resolve_interpret()
     # pallas_norm_matmul RMSNorm-prologue fusion (`use_canon_norm_matmul`): a
@@ -3370,7 +3679,6 @@ class CanonDecoderLayer(nnx.Module):
         and canonical_vjp.norm_matmul_admits(int(x.shape[-1]), self.contract)
     )
     fuse_attn_norm = fuse_norm and cc.use_canon_qkv_proj
-    mlp = self.mlp
     fuse_mlp_norm = fuse_norm and cc.use_canon_mlp_proj
 
     if fuse_attn_norm:
@@ -3419,6 +3727,7 @@ class CanonDecoderLayer(nnx.Module):
       attn_mask: jaxtyping.Array | None,
       segment_ids: jaxtyping.Array | None = None,
       ragged: RaggedSpec | None = None,
+      row_mask: jax.Array | None = None,
   ) -> tuple[LayerCache | jax.Array | None, jaxtyping.Array]:
     if _remat_is(self.config, RematConfig.DECODER):
       graphdef, state = nnx.split(self)
@@ -3435,6 +3744,7 @@ class CanonDecoderLayer(nnx.Module):
           attn_mask,
           segment_ids=segment_ids,
           ragged=ragged,
+          row_mask=row_mask,
       )
     return self.block(
         x,
@@ -3443,6 +3753,7 @@ class CanonDecoderLayer(nnx.Module):
         attn_mask,
         segment_ids=segment_ids,
         ragged=ragged,
+        row_mask=row_mask,
     )
 
 
@@ -3507,13 +3818,17 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
           param_dtype=config.param_dtype,
       )
 
+  def _is_moe(self) -> bool:
+    """Whether this model uses MoE decoder layers (`CanonMoELayer`)."""
+    return self.config.num_experts is not None
+
   def set_canon_config(self, canon_config: CanonKernelConfig) -> None:
     """Updates `canon_config` across the model and all decoder layers in-place."""
     self.canon_config = canon_config
     for layer in self.layers:
       layer.canon_config = canon_config
       layer.attn.canon_config = canon_config
-      if isinstance(layer.mlp, CanonMLP):
+      if isinstance(layer.mlp, (CanonMLP, CanonMoELayer)):
         layer.mlp.canon_config = canon_config
 
   def init_cache(
@@ -3581,6 +3896,11 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
     dense_cache = typing.cast(Cache | None, cache)
     new_cache: Cache | None = None if dense_cache is None else {}
     cc = self.canon_config
+    row_mask = (
+        jnp.asarray(segment_ids) != 0
+        if self._is_moe() and segment_ids is not None
+        else None
+    )
     with op_scope(OP_EMBED):
       x = self.embedder.encode(input_tokens, use_canon=cc.any_enabled())
 
@@ -3593,6 +3913,7 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
           layer_cache,
           attention_mask,
           segment_ids=segment_ids,
+          row_mask=row_mask,
       )
       if new_cache is not None and layer_cache is not None:
         new_cache[layer_name] = typing.cast(LayerCache, layer_cache)
@@ -3636,6 +3957,7 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
       max_q_len: int | None = None,
       kv_compute_size: int = 128,
       use_splash: bool = False,
+      row_mask: jax.Array | None = None,
   ) -> tuple[jaxtyping.Array, PagedCache | None]:
     """Embedding, decoder layers and final norm of the ragged or Splash form."""
     self._check_ragged_mesh(mesh)
@@ -3656,7 +3978,9 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
             kv_compute_size=kv_compute_size,
             use_splash=use_splash,
         )
-        layer_cache, x = layer(x, positions, None, None, ragged=spec)
+        layer_cache, x = layer(
+            x, positions, None, None, ragged=spec, row_mask=row_mask
+        )
         if new_cache is not None:
           new_cache[cache_name] = typing.cast(jax.Array, layer_cache)
       with op_scope(OP_FINAL_NORM):
@@ -3682,7 +4006,7 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
       )
     num_groups = int(tokens.shape[0])
     data_axes, shards = _data_axes(mesh)
-    if data_axes and num_groups == shards:
+    if data_axes and num_groups == shards and not self._is_moe():
       assert mesh is not None
       graphdef, state = nnx.split(self)
       rows_spec = P(data_axes)
@@ -3724,8 +4048,23 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
       assert new_cache is not None
       return logits.reshape(-1, logits.shape[-1]), new_cache
 
+    row_mask = None
+    if self._is_moe():
+      group_q_lens = jnp.asarray(metadata.query_lens, jnp.int32).reshape(
+          num_groups, -1
+      )
+      live = jnp.sum(group_q_lens, axis=-1)
+      row_mask = (
+          jnp.arange(int(tokens.shape[1]), dtype=jnp.int32)[None, :]
+          < live[:, None]
+      )
     x, new_cache = self._ragged_backbone(
-        tokens, positions, dict(cache), metadata, mesh
+        tokens,
+        positions,
+        dict(cache),
+        metadata,
+        mesh,
+        row_mask=row_mask,
     )
     if logits_idxs is not None:
       x = jnp.take_along_axis(x, logits_idxs[..., None], axis=1)
@@ -3775,7 +4114,12 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
           return x, model.compute_final_logits(x)
 
     data_axes, shards = _data_axes(mesh)
-    if LEARNER_DATA_PARALLEL and data_axes and b % shards == 0:
+    if (
+        LEARNER_DATA_PARALLEL
+        and data_axes
+        and b % shards == 0
+        and not self._is_moe()
+    ):
       assert mesh is not None
       graphdef, params, rest = nnx.split(self, nnx.Param, ...)
       copies = jax.tree.map(
@@ -3827,6 +4171,18 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
           .at[row_ids, dest_col]
           .set(positions, mode='drop')
       )
+      row_mask = None
+      b_pad = b
+      if self._is_moe():
+        lens = jnp.sum(valid, axis=1).astype(jnp.int32)
+        row_mask = jnp.arange(s, dtype=jnp.int32)[None, :] < lens[:, None]
+        _, shards = _data_axes(mesh)
+        if shards > 1 and b % shards != 0:
+          b_pad = model_contracts.round_up(b, shards)
+          pad_b = b_pad - b
+          aligned_tokens = jnp.pad(aligned_tokens, ((0, pad_b), (0, 0)))
+          aligned_positions = jnp.pad(aligned_positions, ((0, pad_b), (0, 0)))
+          row_mask = jnp.pad(row_mask, ((0, pad_b), (0, 0)))
       x, _ = self._ragged_backbone(
           aligned_tokens,
           aligned_positions,
@@ -3835,7 +4191,10 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
           mesh,
           kv_compute_size=128,
           use_splash=True,
+          row_mask=row_mask,
       )
+      if b_pad != b:
+        x = x[:b]
       gather_col = jnp.where(valid, rank, 0)
       return jnp.where(
           valid[:, :, None], x[row_ids, gather_col], jnp.zeros((), x.dtype)
@@ -3873,6 +4232,10 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
         self.config.head_dim,
         self.config.dtype,
     )
+    row_mask = None
+    if self._is_moe():
+      total_live = jnp.sum(lens)
+      row_mask = (jnp.arange(rows, dtype=jnp.int32) < total_live)[None, :]
     x, _ = self._ragged_backbone(
         flat_tokens[None],
         flat_positions[None],
@@ -3882,6 +4245,7 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
         fresh_cache_shape=fresh_cache_shape,
         max_q_len=t,
         kv_compute_size=128,
+        row_mask=row_mask,
     )
     gather = jnp.where(valid, dest, 0)
     return jnp.where(valid[:, :, None], x[0][gather], jnp.zeros((), x.dtype))
@@ -4342,6 +4706,30 @@ def get_tp_sharding_config(tp_axis: str = 'tp') -> ShardingConfig:
   )
 
 
+def get_tp_ep_sharding_config(
+    tp_axis: str = 'tp',
+    ep_axes: str | tuple[str, ...] = ('fsdp', 'tp'),
+    data_axis: str | None = 'fsdp',
+) -> ShardingConfig:
+  """Returns TP attention / full-mesh EP expert sharding with replicated D."""
+  return ShardingConfig(
+      emb_vd=P(tp_axis, None),  # pyrefly: ignore[bad-argument-type]
+      emb_dv=P(None, tp_axis),  # pyrefly: ignore[bad-argument-type]
+      q_weight_dnh=P(None, tp_axis, None),  # pyrefly: ignore[bad-argument-type]
+      kv_weight_dnh=P(None, tp_axis, None),  # pyrefly: ignore[bad-argument-type]
+      o_weight_nhd=P(tp_axis, None, None),  # pyrefly: ignore[bad-argument-type]
+      ffw_weight_df=P(None, tp_axis),  # pyrefly: ignore[bad-argument-type]
+      ffw_weight_fd=P(tp_axis, None),  # pyrefly: ignore[bad-argument-type]
+      rms_norm_weight=P(None),  # pyrefly: ignore[bad-argument-type]
+      act_btd=P(data_axis, None, None),  # pyrefly: ignore[bad-argument-type]
+      act_btf=P(data_axis, None, tp_axis),  # pyrefly: ignore[bad-argument-type]
+      act_btnh=P(data_axis, None, tp_axis, None),  # pyrefly: ignore[bad-argument-type]
+      score_weight_d1=P(None, None),  # pyrefly: ignore[bad-argument-type]
+      exp_weight_edf=P(ep_axes, None, None),  # pyrefly: ignore[bad-argument-type]
+      exp_weight_efd=P(ep_axes, None, None),  # pyrefly: ignore[bad-argument-type]
+  )
+
+
 def init_non_zero_mlp_weights(
     model: qwen3_stock.Qwen3 | Qwen3Canon,
     *,
@@ -4361,11 +4749,11 @@ def init_non_zero_mlp_weights(
     model: A `Qwen3` or `Qwen3Canon` instance to initialize in-place.
     seed: PRNG seed.
   """
-  tp_size, mesh = _active_tp_size_and_mesh('tp')
+  mesh = _active_mesh()
   shd_cfg = model.config.shd_config
 
   def _place(arr: jax.Array, spec) -> jax.Array:
-    if mesh is None or tp_size <= 1:
+    if mesh is None or mesh.size <= 1:
       return arr
     pspec = spec if isinstance(spec, P) else P(*spec)
     return jax.device_put(arr, jax.sharding.NamedSharding(mesh, pspec))
@@ -4468,6 +4856,42 @@ def init_non_zero_mlp_weights(
               * scale_down
           ).astype(down_w.dtype),
           shd_cfg.ffw_weight_fd,
+      )
+    elif isinstance(layer.mlp, (CanonMoELayer, qwen3_stock.MoELayer)):
+      moe_mlp = layer.mlp
+      k0, k1, k2, k3, key = jax.random.split(key, 5)
+      router_w = moe_mlp.router.kernel.value
+      gate_w = moe_mlp.gate_proj.value
+      up_w = moe_mlp.up_proj.value
+      down_w = moe_mlp.down_proj.value
+      scale_r = float(router_w.shape[0]) ** -0.5
+      scale_in = (float(gate_w.shape[1]) ** -0.5) * 0.8
+      scale_down = (float(down_w.shape[1]) ** -0.5) * 0.8
+      moe_mlp.router.kernel.value = _place(
+          (
+              jax.random.normal(k0, router_w.shape, dtype=jnp.float32)
+              * scale_r
+          ).astype(router_w.dtype),
+          P(None, None),
+      )
+      moe_mlp.gate_proj.value = _place(
+          (
+              jax.random.normal(k1, gate_w.shape, dtype=jnp.float32) * scale_in
+          ).astype(gate_w.dtype),
+          shd_cfg.exp_weight_edf,
+      )
+      moe_mlp.up_proj.value = _place(
+          (
+              jax.random.normal(k2, up_w.shape, dtype=jnp.float32) * scale_in
+          ).astype(up_w.dtype),
+          shd_cfg.exp_weight_edf,
+      )
+      moe_mlp.down_proj.value = _place(
+          (
+              jax.random.normal(k3, down_w.shape, dtype=jnp.float32)
+              * scale_down
+          ).astype(down_w.dtype),
+          shd_cfg.exp_weight_efd,
       )
 
 

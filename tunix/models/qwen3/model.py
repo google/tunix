@@ -27,7 +27,6 @@ from jax.experimental.pallas.ops.tpu import megablox
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel as splash
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask as mask_lib
 from jax.experimental.shard_map import shard_map
-from jax.interpreters import pxla
 import jax.sharding as shd
 from jax.sharding import PartitionSpec as P
 import jaxtyping
@@ -363,7 +362,7 @@ class ModelConfig:
 
 def _activation_spec_on_mesh(
     s: Tuple[str | None, ...] | shd.PartitionSpec,
-    mesh: shd.Mesh,
+    mesh: shd.Mesh | shd.AbstractMesh,
 ) -> shd.PartitionSpec:
   if (
       not mesh.empty
@@ -375,7 +374,7 @@ def _activation_spec_on_mesh(
 
 
 def shard(x: jnp.ndarray, s: Tuple[str | None, ...] | shd.PartitionSpec):
-  mesh = pxla.thread_resources.env.physical_mesh
+  mesh = sharding_utils.get_active_mesh()
   return sharding_utils.shard(x, _activation_spec_on_mesh(s, mesh))
 
 
@@ -984,7 +983,7 @@ class MoELayer(nnx.Module):
 
     # TODO(tsbao): Incorporate input mask to filter out tokens that shouldn't be dispatched
 
-    mesh = pxla.thread_resources.env.physical_mesh
+    mesh = sharding_utils.get_active_mesh()
 
     # -------------------------------------------------------------
     # Fallback to Vanilla dense routing if CPU or un-meshed environment

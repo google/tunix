@@ -158,16 +158,19 @@ class RLEngine:
 
     self._default_memory_kind = jax.devices()[0].default_memory().kind
     self.train_actor = self._load_model(actor, self.r2m[Role.ACTOR])
+    if self.cluster_config.rollout_engine == "vanilla_v2":
+      # The engine runs each DP rank on its own slice of the rollout devices,
+      # with weights replicated across ranks (unless the actor uses multi-axis
+      # EP sharding over the physical mesh, in which case preserving the
+      # physical mesh avoids replicating MoE expert weights across DP ranks).
+      self.r2m[Role.ROLLOUT] = self._create_vanilla_v2_sharding_mesh(
+          self.train_actor
+      )
     self._weight_placement: WeightPlacement = self._get_weight_placement(
         self.train_actor
     )
     self._init_backbone_sharing_map(actor, reference)
     self._anchor_policy_state = None
-
-    if self.cluster_config.rollout_engine == "vanilla_v2":
-      # The engine runs each DP rank on its own slice of the rollout devices,
-      # with weights replicated across ranks.
-      self.r2m[Role.ROLLOUT] = self._create_vanilla_v2_sharding_mesh()
 
     if self._weight_placement is not WeightPlacement.SEPARATE:
       self.rollout_actor = self.train_actor
@@ -257,8 +260,29 @@ class RLEngine:
 
     self._propagate_backbone_sharing_map()
 
-  def _create_vanilla_v2_sharding_mesh(self) -> Mesh:
-    """Creates the `('dp', 'tp')` rollout sharding mesh from the physical rollout mesh and `RolloutConfig`."""
+  @staticmethod
+  def _has_full_mesh_ep_sharding(actor: nnx.Module, mesh: Mesh) -> bool:
+    """Whether `actor` shards any parameter across a multi-axis tuple on `mesh`."""
+    if mesh.empty or len(mesh.axis_names) < 2:
+      return False
+    mesh_axes = frozenset(mesh.axis_names)
+    for leaf in jax.tree.leaves(nnx.state(actor, nnx.Param)):
+      sharding = getattr(leaf, "sharding", None)
+      if not isinstance(sharding, jax.sharding.NamedSharding):
+        continue
+      for dim in sharding.spec:
+        if (
+            isinstance(dim, tuple)
+            and len(dim) > 1
+            and all(axis in mesh_axes for axis in dim)
+        ):
+          return True
+    return False
+
+  def _create_vanilla_v2_sharding_mesh(
+      self, actor: nnx.Module | None = None
+  ) -> Mesh:
+    """Creates the rollout sharding mesh from the physical rollout mesh and `RolloutConfig`."""
     physical_mesh = self._physical_r2m[Role.ROLLOUT]
     if physical_mesh.empty:
       return physical_mesh
@@ -279,6 +303,13 @@ class RLEngine:
           f"data_parallel_size ({dp_size}) * tensor_parallel_size ({tp_size})"
           f" must equal the number of rollout devices ({num_devices})."
       )
+    if (
+        actor is not None
+        and physical_mesh == self._physical_r2m[Role.ACTOR]
+        and physical_mesh.devices.shape == (dp_size, tp_size)
+        and self._has_full_mesh_ep_sharding(actor, physical_mesh)
+    ):
+      return physical_mesh
     return Mesh(
         physical_mesh.devices.reshape(dp_size, tp_size),
         ("dp", "tp"),
@@ -341,6 +372,11 @@ class RLEngine:
           or sft_utils.is_lora_enabled(actor)
       ):
         return WeightPlacement.SEPARATE
+      if (
+          self.r2m[Role.ROLLOUT] == self.r2m[Role.ACTOR]
+          and self._has_full_mesh_ep_sharding(actor, self.r2m[Role.ACTOR])
+      ):
+        return WeightPlacement.SHARED
       return WeightPlacement.SWAPPED
     return (
         WeightPlacement.SHARED
@@ -408,7 +444,11 @@ class RLEngine:
     if self._weight_placement is WeightPlacement.SWAPPED:
       self._restore_resharded_rollout_weights()
       return
-    if (
+    if self._weight_placement is WeightPlacement.SHARED:
+      self._anchor_policy_state = rl_utils.put_params_on_memory_kind(
+          nnx.state(self.actor_trainer.model), "pinned_host"
+      )
+    elif (
         self._weight_placement is WeightPlacement.SEPARATE
         and not self.cluster_config.offload_to_cpu
     ):

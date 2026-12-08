@@ -1586,6 +1586,89 @@ class RlEngineTest(parameterized.TestCase):
     )
     self.assertTrue(all(not x.is_deleted() for x in ref_leaves))
 
+  def test_colocated_vanilla_v2_full_mesh_ep_uses_shared_placement_and_refreshes_anchor(
+      self,
+  ):
+    if self.device_count < 4:
+      self.skipTest('Requires at least 4 devices.')
+    devices = np.array(jax.devices()[:4]).reshape(2, 2)
+    actor_mesh = Mesh(devices, ('fsdp', 'tp'))
+    vocab = tc.MockVocab()
+
+    class _EpModel(nnx.Module):
+
+      def __init__(self, mesh):
+        self.config = tc.ModelConfig(vocab_size=vocab.GetPieceSize())
+        ep_sharding = jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec(('fsdp', 'tp'), None)
+        )
+        self.experts = nnx.Param(
+            jax.device_put(jnp.ones((4, 8), dtype=jnp.float32), ep_sharding)
+        )
+
+    model = _EpModel(actor_mesh)
+    cluster_config = rl_engine_lib.ClusterConfig(
+        role_to_mesh={
+            rl_engine_lib.Role.ACTOR: actor_mesh,
+            rl_engine_lib.Role.REFERENCE: actor_mesh,
+            rl_engine_lib.Role.ROLLOUT: actor_mesh,
+        },
+        rollout_engine='vanilla_v2',
+        offload_to_cpu=False,
+        training_config=rl_engine_lib.RLTrainingConfig(
+            actor_optimizer=optax.sgd(1e-3),
+            eval_every_n_steps=1,
+            max_steps=10,
+        ),
+        rollout_config=base_rollout.RolloutConfig(
+            max_tokens_to_generate=10,
+            max_prompt_length=256,
+            kv_cache_size=1024,
+            data_type=jnp.float32,
+        ),
+    )
+    with mock.patch.object(
+        rl_engine_lib.vanilla_rollout_v2,
+        'VanillaRollout',
+        autospec=True,
+    ) as mock_vanilla_cls:
+      rollout_instance = mock_vanilla_cls.return_value
+      mock_vanilla_cls.side_effect = (
+          lambda rollout_actor, *a, **kw: setattr(
+              rollout_instance.model, 'return_value', rollout_actor
+          )
+          or rollout_instance
+      )
+      rl_engine = rl_engine_lib.RLEngine(
+          actor=model,
+          reference=None,
+          tokenizer=vocab,
+          cluster_config=cluster_config,
+      )
+
+    self.assertIs(
+        rl_engine._weight_placement, rl_engine_lib.WeightPlacement.SHARED
+    )
+    self.assertEqual(rl_engine.r2m[rl_engine_lib.Role.ROLLOUT], actor_mesh)
+    np.testing.assert_allclose(
+        np.asarray(rl_engine._anchor_policy_state['experts'].value), 1.0
+    )
+
+    # Simulate one training step mutating the shared actor weights in place,
+    # then restoring rollout for the next step's generation.
+    rl_engine.release_rollout_for_training()
+    updated = jax.device_put(
+        jnp.full((4, 8), 3.0, dtype=jnp.float32),
+        rl_engine.actor_trainer.model.experts.value.sharding,
+    )
+    rl_engine.actor_trainer.model.experts.value = updated
+    rl_engine.maybe_restore_rollout_for_generation()
+
+    np.testing.assert_allclose(
+        np.asarray(rl_engine._anchor_policy_state['experts'].value), 3.0
+    )
+    rollout_instance.restore_after_training.assert_called_once()
+
 
 class RlEngineTokenInputTest(parameterized.TestCase):
   """Explicit token rows through RLEngine.generate and VllmRollout.generate."""
