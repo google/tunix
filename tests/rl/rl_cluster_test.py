@@ -1965,7 +1965,7 @@ class HostLocalRolloutTest(parameterized.TestCase):
   def test_resolves_local_parallelism(self, sizes, want):
     config = rl_engine_lib.HostLocalRolloutConfig(**sizes)
     self.assertEqual(
-        rl_engine_lib._resolve_host_local_parallelism(config, 8), want
+        rl_engine_lib.resolve_host_local_parallelism(config, 8), want
     )
 
   @parameterized.named_parameters(
@@ -1983,7 +1983,7 @@ class HostLocalRolloutTest(parameterized.TestCase):
   def test_local_parallelism_must_fit(self, sizes, error):
     config = rl_engine_lib.HostLocalRolloutConfig(**sizes)
     with self.assertRaisesRegex(ValueError, error):
-      rl_engine_lib._resolve_host_local_parallelism(config, 8)
+      rl_engine_lib.resolve_host_local_parallelism(config, 8)
 
   def test_keeps_each_host_rollout_subslice(self):
     # Two hosts with 8 devices each. The rollout mesh holds devices 4-7 of
