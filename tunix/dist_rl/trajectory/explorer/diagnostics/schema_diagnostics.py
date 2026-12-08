@@ -298,7 +298,10 @@ class SchemaDiagnostics(Generic[MetadataT]):
     """Returns the columns this class adds to the `summary` table, by header.
 
     The default returns each column that is not in `HIDDEN_COLUMNS` under its
-    own name, with Float64 values formatted to 3 significant digits.
+    own name, with Float64 values formatted to 3 significant digits. A header
+    must not already be in the table, as a base header (e.g. `reward`) or a
+    header of another schema diagnostics: `table.render_trajectory_table`
+    raises ValueError rather than overwrite that column.
 
     Args:
       df: The run's core columns, then this class's columns, one row per

@@ -50,8 +50,10 @@ class FindCommand(base.BaseCommand):
           " meet, one per shell argument (no commas), e.g. `--where"
           " status=SUCCEEDED 'total_reward<=0'`. OP is one of =, !=, <, <=, >,"
           " >=; quote conditions that contain < or >. COLUMN is a field of the"
-          " `summary --json` records, by its own or its record name (prompt_id"
-          " or tunix__prompt_id). A null never matches. Repeat --where to add"
+          " `--json summary` records, by its own or its record name (prompt_id"
+          " or tunix__prompt_id). A null never matches. Floats compare exactly"
+          " but print rounded to 3 significant digits: to select a printed"
+          " float, use a range rather than =. Repeat --where to add"
           " conditions; without it, every trajectory is listed."
       ),
   )
