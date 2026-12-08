@@ -1,5 +1,7 @@
-# Lightweight standalone TPU image for Zero-TIM FrozenLake (`vanilla_v2`, pure JAX).
-# Does not require vLLM, PyTorch, MaxText, Pathways, or Raiden.
+# Lightweight standalone TPU image for Zero-TIM FrozenLake (`vanilla_v2`).
+# Supports both single-host pure JAX (Qwen3-0.6B on 4x v5p) and multi-host
+# Pathways on Cloud (Qwen3-30B-A3B MoE on 16x v5p). Does not require vLLM,
+# PyTorch, MaxText, or Raiden.
 #
 # Build from the repository root:
 #   docker build -f examples/frozenlake/zero_tim_gke/Dockerfile -t <IMAGE> .
@@ -36,13 +38,13 @@ RUN uv pip install --no-cache \
       "flax==${FLAX_VERSION}" \
       "gymnasium==${GYMNASIUM_VERSION}" \
       "numpy==2.3.5" \
-      pandas pyarrow wandb gcsfs google-cloud-storage nanobind scikit-build-core
+      pandas pyarrow wandb gcsfs google-cloud-storage pathwaysutils nanobind scikit-build-core
 
 # Copy repository source and install Tunix in editable mode (compiles nanobind C++ extensions).
 COPY . /app
 RUN uv pip install --no-cache --no-deps --no-build-isolation -e .
 
-# Build-time smoke check on CPU verifying exact pinned versions, C++ extensions, and Zero-TIM Opt1 edits.
+# Build-time smoke check on CPU verifying exact pinned versions, C++ extensions, Opt1, MoE kernels, and pathwaysutils.
 RUN JAX_PLATFORMS=cpu python3 examples/frozenlake/zero_tim_gke/image_check.py
 
 CMD ["bash"]
