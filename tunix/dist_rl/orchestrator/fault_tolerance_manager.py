@@ -24,6 +24,7 @@ from absl import logging
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import lifecycle
 from tunix.dist_rl.orchestrator import worker_registry
+from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
 
@@ -415,23 +416,62 @@ class FaultToleranceManager:
         ),
     )
 
+  def weight_sync_fault_tolerance_config(
+      self,
+  ) -> weight_sync_coordinator.WeightSyncFaultToleranceConfig:
+    """Derives the `WeightSyncFaultToleranceConfig` for `WeightSyncCoordinator`."""
+    # Unpromoted PENDING_WEIGHT_SYNC destinations serve no traffic, so they are
+    # always evictable. ACTIVE destinations are evictable only when
+    # FaultToleranceConfig.enabled=True; otherwise an ACTIVE failure fails the
+    # round as before.
+    evictable_statuses = (
+        None
+        if self._config.enabled
+        else frozenset({worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC})
+    )
+    return weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+        on_destination_failed=self.on_weight_sync_destination_failed,
+        max_retries=self._config.max_weight_sync_retries,
+        evictable_statuses=evictable_statuses,
+    )
+
+  def _unregister_failed_handle(
+      self,
+      handle: remote_execution.ActorHandle,
+      exc: Exception,
+      *,
+      source: str,
+  ) -> bool:
+    """Unregisters `handle`, arms capacity grace timers, and returns True if evicted."""
+    worker_id = self._registry.unregister_handle(handle)
+    if worker_id is None:
+      return False
+    logging.warning(
+        "Evicted failed worker %r from WorkerRegistry (%s): %s",
+        worker_id,
+        source,
+        exc,
+    )
+    # Arm capacity grace timers at eviction time without raising inside the
+    # eviction callback; check_rollout_capacity() raises on the next poll or
+    # weight-sync boundary once the grace window elapses.
+    self._update_rollout_capacity_state()
+    return True
+
   def on_worker_unreachable(
       self,
       handle: remote_execution.ActorHandle,
       exc: Exception,
   ) -> None:
     """Evicts a worker handle that `TaskSession` found unreachable."""
-    worker_id = self._registry.unregister_handle(handle)
-    if worker_id is None:
-      return
-    logging.warning(
-        "Evicted failed worker %r from WorkerRegistry (task_session): %s",
-        worker_id,
-        exc,
-    )
-    # Arm the capacity grace timer at eviction time without raising inside
-    # TaskSession's callback; check_rollout_capacity() raises on the next poll
-    # or weight-sync boundary once the grace window elapses.
-    self._update_rollout_capacity_state()
-    with self._lock:
-      self._task_session_evictions_total += 1
+    if self._unregister_failed_handle(handle, exc, source="task_session"):
+      with self._lock:
+        self._task_session_evictions_total += 1
+
+  def on_weight_sync_destination_failed(
+      self,
+      handle: remote_execution.ActorHandle,
+      exc: Exception,
+  ) -> None:
+    """Evicts a destination handle that failed a weight sync round."""
+    self._unregister_failed_handle(handle, exc, source="weight_sync")

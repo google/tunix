@@ -173,7 +173,10 @@ class _RaidenTransport:
         parallelism=transfer_parallelism
     )
     self._transfer_uuid = transfer_uuid
-    self._registered: set[weight_sync.WorkUnitId] = set()
+    # Maps each registered work unit to its declared `auto_h2d` flag so
+    # transfer failures know whether destinations staged to host DRAM
+    # (`auto_h2d is False`) or may have mutated live HBM in place.
+    self._registered: dict[weight_sync.WorkUnitId, Optional[bool]] = {}
     self._registered_lock = threading.Lock()
     self._request_lock = threading.Lock()
     self._request_uuids: dict[str, int] = {}
@@ -259,7 +262,7 @@ class _RaidenTransport:
         ),
     )
     with self._registered_lock:
-      self._registered.add(metadata.unit)
+      self._registered[metadata.unit] = metadata.auto_h2d
 
   @staticmethod
   def _validate_metadata(metadata: weight_sync.WorkUnitMetadata) -> None:
@@ -341,6 +344,14 @@ class _RaidenTransport:
           for unit in (*src_units, *dst_units)
           if unit not in self._registered
       ]
+      if missing:
+        in_place_dsts = ()
+      else:
+        in_place_dsts = tuple(
+            unit
+            for unit in dst_units
+            if self._registered[unit] is None or self._registered[unit]
+        )
     if missing:
       raise ValueError(f"transfer requested for unregistered units: {missing}")
 
@@ -430,38 +441,116 @@ class _RaidenTransport:
               req_id=req_id, success=False, message=str(error)
           )
 
-      try:
-        if future.try_start():
-          loop.run_until_complete(future.wait())
-        else:
-          future.wait_threadsafe()
-        status = self._controller.get_transfer_status(req_id)
-      except BaseException as error:
-        if isinstance(error, (KeyboardInterrupt, SystemExit)):
-          raise
-        raise weight_sync.TransferOutcomeUnknownError(
-            f"transfer {req_id}: the controller future or final status could"
-            " not be observed; the transfer may still be running"
-        ) from error
+      return self._resolve_transfer_result(loop, future, req_id, in_place_dsts)
+    finally:
+      loop.close()
 
-      completed = (
-          controller_service_pb2.GetTransferStatusResponse.STATUS_COMPLETED
+  def _drive_future(
+      self,
+      loop: asyncio.AbstractEventLoop,
+      future: raiden_controller.RaidenFuture,
+  ) -> Optional[BaseException]:
+    """Drives or awaits a transfer future, returning any non-shutdown error."""
+    try:
+      if future.try_start():
+        loop.run_until_complete(future.wait())
+      else:
+        future.wait_threadsafe()
+    except (KeyboardInterrupt, SystemExit):
+      raise
+    except BaseException as error:  # pylint: disable=broad-exception-caught
+      return error
+    return None
+
+  def _resolve_transfer_result(
+      self,
+      loop: asyncio.AbstractEventLoop,
+      future: raiden_controller.RaidenFuture,
+      req_id: str,
+      in_place_dsts: tuple[weight_sync.WorkUnitId, ...],
+  ) -> weight_sync.TransferResult:
+    """Drives a transfer future and maps terminal status to a neutral result.
+
+    `RaidenFuture.wait()` records `Exception` failures on the future (causing
+    `get_transfer_status(req_id)` to report `STATUS_FAILED`) and then re-raises
+    them; `wait_threadsafe()` blocks until the driver finishes (any exception
+    from a non-driver waiter is handled defensively). Querying
+    `get_transfer_status(req_id)` even when driving raises lets host-staged
+    transfers (`auto_h2d=False` on every destination) report a known failure,
+    while destinations that may have mutated live HBM in place (`auto_h2d` is
+    `True` or `None`) fail closed with `TransferOutcomeUnknownError`.
+
+    Args:
+      loop: Private event loop used to drive `future.wait()` when this caller
+        wins `future.try_start()`.
+      future: Controller transfer future returned by `start_transfer()`.
+      req_id: Transfer request ID used to query `get_transfer_status()`.
+      in_place_dsts: Destination units whose registered `auto_h2d` is not
+        `False`.
+
+    Returns:
+      `TransferResult(success=True)` on `STATUS_COMPLETED` or
+      `TransferResult(success=False)` on controller-confirmed `STATUS_FAILED`
+      when every destination registered `auto_h2d=False`.
+
+    Raises:
+      TransferOutcomeUnknownError: If the final status cannot be observed, is
+        non-terminal, disagrees with an exception raised while driving the
+        future, or confirms `STATUS_FAILED` for any non-host-staged destination.
+    """
+    wait_error = self._drive_future(loop, future)
+    try:
+      status = self._controller.get_transfer_status(req_id)
+    except (KeyboardInterrupt, SystemExit):
+      raise
+    except BaseException as error:  # pylint: disable=broad-exception-caught
+      detail = (
+          f" (wait error: {wait_error!r})" if wait_error is not None else ""
       )
-      failed = controller_service_pb2.GetTransferStatusResponse.STATUS_FAILED
-      if status == completed:
-        return weight_sync.TransferResult(req_id=req_id, success=True)
-      if status == failed:
+      raise weight_sync.TransferOutcomeUnknownError(
+          f"transfer {req_id}: the controller future or final status could"
+          f" not be observed{detail}; the transfer may still be running"
+      ) from error
+
+    completed = (
+        controller_service_pb2.GetTransferStatusResponse.STATUS_COMPLETED
+    )
+    failed = controller_service_pb2.GetTransferStatusResponse.STATUS_FAILED
+    if status == failed:
+      if in_place_dsts:
+        raise weight_sync.TransferOutcomeUnknownError(
+            f"transfer {req_id}: controller reported STATUS_FAILED with"
+            f" non-host-staged destination(s) {list(in_place_dsts)}; live"
+            " serving weights may be partially overwritten"
+        ) from wait_error
+      if wait_error is None:
         return weight_sync.TransferResult(
             req_id=req_id,
             success=False,
             message="transfer reported STATUS_FAILED",
         )
-      raise weight_sync.TransferOutcomeUnknownError(
-          f"transfer {req_id}: controller reported non-terminal status"
-          f" {status} after its future resolved"
+      logging.warning("transfer %s: STATUS_FAILED", req_id, exc_info=wait_error)
+      detail = str(wait_error) or repr(wait_error)
+      return weight_sync.TransferResult(
+          req_id=req_id,
+          success=False,
+          message=f"transfer reported STATUS_FAILED: {detail}",
       )
-    finally:
-      loop.close()
+    if wait_error is not None:
+      # A non-Exception BaseException (such as asyncio.CancelledError) is not
+      # recorded on RaidenFuture, so status can read STATUS_COMPLETED (or
+      # STATUS_NOT_STARTED / STATUS_IN_PROGRESS if pruned/replaced). Failing
+      # closed as outcome-unknown is safer than reporting success.
+      raise weight_sync.TransferOutcomeUnknownError(
+          f"transfer {req_id}: the controller future raised while status was"
+          f" {status}; the transfer may still be running"
+      ) from wait_error
+    if status == completed:
+      return weight_sync.TransferResult(req_id=req_id, success=True)
+    raise weight_sync.TransferOutcomeUnknownError(
+        f"transfer {req_id}: controller reported non-terminal status"
+        f" {status} after its future resolved"
+    )
 
   def close(self) -> None:
     self._server.stop()

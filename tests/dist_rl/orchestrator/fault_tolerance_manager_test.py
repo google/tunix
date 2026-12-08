@@ -20,6 +20,7 @@ from tunix.dist_rl.orchestrator import fault_tolerance_manager
 from tunix.dist_rl.orchestrator import lifecycle
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.testing import worker_registry_testing
+from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
 
@@ -70,10 +71,48 @@ class FaultToleranceManagerTest(absltest.TestCase):
         ),
     )
 
+  def test_weight_sync_fault_tolerance_config_derivation(self):
+    registry = worker_registry.WorkerRegistry()
+    disabled_ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=False, max_weight_sync_retries=3
+        ),
+    )
+    self.assertEqual(
+        disabled_ftm.weight_sync_fault_tolerance_config(),
+        weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            on_destination_failed=(
+                disabled_ftm.on_weight_sync_destination_failed
+            ),
+            max_retries=3,
+            evictable_statuses=frozenset(
+                {worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC}
+            ),
+        ),
+    )
+
+    enabled_ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True, max_weight_sync_retries=3
+        ),
+    )
+    self.assertEqual(
+        enabled_ftm.weight_sync_fault_tolerance_config(),
+        weight_sync_coordinator.WeightSyncFaultToleranceConfig(
+            on_destination_failed=enabled_ftm.on_weight_sync_destination_failed,
+            max_retries=3,
+            evictable_statuses=None,
+        ),
+    )
+
   def test_on_worker_unreachable_evicts_registered_handle(self):
     registry = worker_registry.WorkerRegistry()
     h0 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h1 = mock.MagicMock(spec=remote_execution.ActorHandle)
     registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], h0)
+    registry.register_handle("rollout-1", [datatypes.Role.ROLLOUT], h1)
     ftm = fault_tolerance_manager.FaultToleranceManager(registry)
     self.assertEqual(ftm.metrics()["ft/evictions_total/task_session"], 0.0)
 
@@ -85,6 +124,43 @@ class FaultToleranceManagerTest(absltest.TestCase):
     ftm.on_worker_unreachable(h0, ConnectionError("duplicate"))
     h0.sync_close.assert_called_once()
     self.assertEqual(ftm.metrics()["ft/evictions_total/task_session"], 1.0)
+
+    ftm.on_weight_sync_destination_failed(h1, RuntimeError("bind failed"))
+    self.assertNotIn("rollout-1", registry)
+    h1.sync_close.assert_called_once()
+    ftm.on_weight_sync_destination_failed(h1, RuntimeError("duplicate"))
+    h1.sync_close.assert_called_once()
+    self.assertEqual(ftm.metrics()["ft/evictions_total/task_session"], 1.0)
+
+  def test_weight_sync_eviction_arms_capacity_grace_timer(self):
+    registry = worker_registry.WorkerRegistry()
+    h0 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h1 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], h0)
+    registry.register_handle("rollout-1", [datatypes.Role.ROLLOUT], h1)
+    worker_registry_testing.set_status(
+        registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry, "rollout-1", worker_registry.AdmissionStatus.ACTIVE
+    )
+    now = [100.0]
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      ftm = fault_tolerance_manager.FaultToleranceManager(
+          registry,
+          config=datatypes.FaultToleranceConfig(
+              enabled=True,
+              min_active_rollout_ratio=0.75,
+              min_active_rollout_grace_s=10.0,
+          ),
+      )
+      ftm.check_rollout_capacity()
+      ftm.on_weight_sync_destination_failed(h1, ConnectionError("gone"))
+      now[0] = 110.0
+      with self.assertRaises(fault_tolerance_manager.RolloutCapacityError):
+        ftm.check_rollout_capacity()
 
   def test_metrics_aggregates_fleet_gauges_and_counters(self):
     registry = worker_registry.WorkerRegistry()

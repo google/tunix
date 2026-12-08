@@ -18,6 +18,7 @@
 
 import asyncio
 import collections
+import os
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -358,6 +359,135 @@ class VllmSamplerTest(absltest.TestCase):
     self.assertTrue(res_abort)
     status_2 = asyncio.run(self.sampler.get_weight_sync_status())
     self.assertEqual(status_2.get("phase"), "aborted")
+    self.assertFalse(self.sampler.serving_corrupted)
+    self.assertFalse(self.sampler.has_uncommitted_mutation)
+
+  def test_abort_after_weight_sync_latches_serving_corrupted_without_resume(
+      self,
+  ):
+    sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_slice_01",
+        config=_config(
+            temperature=0.7,
+            return_logprobs=True,
+            weight_sync_mode="raiden",
+            partial_rollout=True,
+        ),
+    )
+    sampler._engine = self.mock_engine
+    sampler._is_running = True
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # start_weight_update
+        [{"tensor": 1.0}],  # raiden_h2d
+        [],  # refresh_model_state_leaves
+    ]
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=1, extra_config={"req_id": "r1", "uuid": 1}
+    )
+    asyncio.run(sampler.pre_weight_sync(sync_req))
+    asyncio.run(sampler.weight_sync(sync_req))
+    self.assertTrue(sampler.has_uncommitted_mutation)
+    self.assertFalse(sampler.serving_corrupted)
+
+    self.mock_engine.resume_generation.reset_mock()
+    self.mock_engine.collective_rpc.reset_mock()
+    with self.assertRaisesRegex(RuntimeError, "uncommitted in-place"):
+      asyncio.run(sampler.abort_weight_sync(sync_req))
+
+    self.assertTrue(sampler.serving_corrupted)
+    self.assertTrue(sampler._is_paused)
+    self.mock_engine.resume_generation.assert_not_awaited()
+    self.assertNotIn(
+        "finish_weight_update",
+        [c.args[0] for c in self.mock_engine.collective_rpc.call_args_list],
+    )
+    next_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=2, extra_config={"req_id": "r2", "uuid": 2}
+    )
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      asyncio.run(sampler.pre_weight_sync(next_req))
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      asyncio.run(sampler.weight_sync(next_req))
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      asyncio.run(sampler.post_weight_sync(next_req))
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      asyncio.run(sampler.abort_weight_sync(next_req))
+
+  def test_weight_sync_failure_latches_serving_corrupted(self):
+    sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_slice_01",
+        config=_config(
+            temperature=0.7,
+            return_logprobs=True,
+            weight_sync_mode="raiden",
+            partial_rollout=True,
+        ),
+    )
+    sampler._engine = self.mock_engine
+    sampler._is_running = True
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # start_weight_update
+        RuntimeError("H2D transfer interrupted"),  # raiden_h2d
+    ]
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=1, extra_config={"req_id": "r1", "uuid": 1}
+    )
+    asyncio.run(sampler.pre_weight_sync(sync_req))
+    with self.assertRaisesRegex(RuntimeError, "H2D transfer interrupted"):
+      asyncio.run(sampler.weight_sync(sync_req))
+
+    self.assertTrue(sampler.serving_corrupted)
+    self.mock_engine.resume_generation.reset_mock()
+    self.mock_engine.collective_rpc.reset_mock()
+    with self.assertRaisesRegex(RuntimeError, "corrupted"):
+      asyncio.run(sampler.abort_weight_sync(sync_req))
+    self.assertTrue(sampler._is_paused)
+    self.mock_engine.resume_generation.assert_not_awaited()
+    self.assertNotIn(
+        "finish_weight_update",
+        [c.args[0] for c in self.mock_engine.collective_rpc.call_args_list],
+    )
+
+  def test_weight_sync_invalid_uuid_does_not_latch_serving_corrupted(self):
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=1, extra_config={"req_id": "r0", "uuid": 0}
+    )
+    asyncio.run(self.sampler.pre_weight_sync(sync_req))
+    with self.assertRaises(ValueError):
+      asyncio.run(self.sampler.weight_sync(sync_req))
+    self.assertFalse(self.sampler.has_uncommitted_mutation)
+    self.assertFalse(self.sampler.serving_corrupted)
+
+  def test_post_weight_sync_completes_committed_before_verify_weights_metrics(
+      self,
+  ):
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # start_weight_update
+        [{"tensor": 1.0}],  # raiden_h2d
+        [],  # refresh_model_state_leaves
+        [],  # finish_weight_update
+        RuntimeError("raiden_metrics rpc failed"),  # raiden_metrics
+    ]
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=1, extra_config={"req_id": "r1", "uuid": 1}
+    )
+    asyncio.run(self.sampler.pre_weight_sync(sync_req))
+    asyncio.run(self.sampler.weight_sync(sync_req))
+    with mock.patch.dict(os.environ, {"VERIFY_WEIGHTS": "true"}):
+      with self.assertRaisesRegex(RuntimeError, "raiden_metrics rpc failed"):
+        asyncio.run(self.sampler.post_weight_sync(sync_req))
+
+    self.assertFalse(self.sampler.has_uncommitted_mutation)
+    self.assertEqual(
+        asyncio.run(self.sampler.get_weight_sync_status()).get("phase"),
+        "committed",
+    )
+    # A late abort after commit must be a no-op and keep phase committed.
+    self.assertFalse(asyncio.run(self.sampler.abort_weight_sync(sync_req)))
+    self.assertEqual(
+        asyncio.run(self.sampler.get_weight_sync_status()).get("phase"),
+        "committed",
+    )
 
   def test_get_load_info(self):
     self.mock_engine.engine = SimpleNamespace(

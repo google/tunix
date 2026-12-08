@@ -1095,6 +1095,7 @@ class ClusterTest(absltest.TestCase):
         _config(
             "cluster_config.fault_tolerance.enabled=false",
             "cluster_config.fault_tolerance.max_task_retries=3",
+            "cluster_config.fault_tolerance.max_weight_sync_retries=0",
             "cluster_config.fault_tolerance.poll_retry_budget_s=42.5",
             "cluster_config.fault_tolerance.min_active_rollout_ratio=0.75",
             "cluster_config.fault_tolerance.min_active_rollout_grace_s=120",
@@ -1105,6 +1106,7 @@ class ClusterTest(absltest.TestCase):
         datatypes.FaultToleranceConfig(
             enabled=False,
             max_task_retries=3,
+            max_weight_sync_retries=0,
             poll_retry_budget_s=42.5,
             min_active_rollout_ratio=0.75,
             min_active_rollout_grace_s=120.0,

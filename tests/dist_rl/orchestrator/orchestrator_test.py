@@ -670,6 +670,10 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
         orch_aligned.engine._weight_sync_coordinator._timeouts,  # pylint: disable=protected-access
         aligned_timeouts,
     )
+    self.assertEqual(
+        orch_aligned.engine._weight_sync_coordinator._fault_tolerance_config,  # pylint: disable=protected-access
+        orch_aligned.fault_tolerance_manager.weight_sync_fault_tolerance_config(),
+    )
     orch_aligned.shutdown()
 
   def test_bring_up_workers_skips_drain_check_for_partial_rollout(self):
