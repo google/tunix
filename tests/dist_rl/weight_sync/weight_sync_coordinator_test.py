@@ -37,7 +37,9 @@ import unittest
 from unittest import mock
 
 from absl.testing import absltest
+from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk import metrics as sdk_metrics
+from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import otel_registry
@@ -435,6 +437,7 @@ class CoordinatorTestBase(absltest.TestCase):
       first_uuid: int = 1,
       handler: weight_sync.WeightSyncHandler | None = None,
       meter_provider: sdk_metrics.MeterProvider | None = None,
+      otel_logger_provider=None,
   ):
     self.log: list[str] = []
     self.wire = Wire()
@@ -470,6 +473,7 @@ class CoordinatorTestBase(absltest.TestCase):
         timeouts=timeouts or FAST_TIMEOUTS,
         auto_h2d=auto_h2d,
         meter_provider=meter_provider,
+        otel_logger_provider=otel_logger_provider,
     )
     return self.coordinator
 
@@ -2881,6 +2885,188 @@ class CoordinatorOtelMetricsTest(CoordinatorTestBase):
     self.assertIsNone(self.coordinator.poisoned)
     self.assertTrue(dst.admitting)
     self.assertEmpty(self.handler.transfers)
+
+
+class OtelEventLogsTest(CoordinatorTestBase):
+
+  def _make_provider(self):
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(exporter)
+    )
+    self.addCleanup(provider.shutdown)
+    return exporter, provider
+
+  def test_emits_single_clock_round_and_phase_events_for_both_auto_h2d_modes(
+      self,
+  ):
+    for auto_h2d, expected_order in (
+        (
+            True,
+            [
+                "round_start",
+                "prepare_start",
+                "prepare_done",
+                "pre_start",
+                "pre_done",
+                "transfer_start",
+                "transfer_done",
+                "install_start",
+                "install_done",
+                "post_start",
+                "post_done",
+                "release_start",
+                "release_done",
+                "round_done",
+            ],
+        ),
+        (
+            False,
+            [
+                "round_start",
+                "prepare_start",
+                "prepare_done",
+                "transfer_start",
+                "transfer_done",
+                "pre_start",
+                "pre_done",
+                "install_start",
+                "install_done",
+                "post_start",
+                "post_done",
+                "release_start",
+                "release_done",
+                "round_done",
+            ],
+        ),
+    ):
+      with self.subTest(auto_h2d=auto_h2d):
+        exporter, provider = self._make_provider()
+        d1 = FakeDestination("s1", [], auto_h2d=auto_h2d)
+        self.make(d1, auto_h2d=auto_h2d, otel_logger_provider=provider)
+        result = self.sync(policy_version=3)
+        self.assertIs(result.state, RoundState.COMMITTED)
+
+        records = [r.log_record for r in exporter.get_finished_logs()]
+        ops = [r.attributes["tunix.operation"] for r in records]
+        self.assertEqual(ops, expected_order)
+        for rec in records:
+          self.assertEqual(rec.attributes["tunix.component"], "weight_sync")
+          self.assertEqual(rec.attributes["tunix.auto_h2d"], auto_h2d)
+          self.assertEqual(rec.attributes["tunix.policy_version"], 3)
+          if str(rec.attributes["tunix.operation"]).endswith("_done"):
+            self.assertTrue(rec.attributes["tunix.ok"])
+            self.assertGreaterEqual(rec.attributes["tunix.duration_s"], 0.0)
+        self.assertEqual(records[-1].attributes["tunix.state"], "committed")
+        req_id = records[0].attributes["tunix.req_id"]
+        round_track = f"weight_sync:{req_id}"
+        self.assertEqual(
+            records[0].attributes["tunix.tracking_id"], round_track
+        )
+        self.assertEqual(
+            records[0].attributes["tunix.parent_tracking_ids"], ("weight_sync",)
+        )
+        self.assertEqual(records[0].attributes["tunix.num_sources"], 1)
+        self.assertEqual(records[0].attributes["tunix.num_destinations"], 1)
+        pre_done = next(
+            r for r in records if r.attributes["tunix.operation"] == "pre_done"
+        )
+        self.assertEqual(pre_done.attributes["tunix.tracking_id"], "rollout:s1")
+        self.assertEqual(
+            pre_done.attributes["tunix.parent_tracking_ids"], (round_track,)
+        )
+        self.assertEqual(pre_done.attributes["tunix.worker_id"], "s1")
+        self.assertEqual(pre_done.attributes["tunix.worker_role"], "rollout")
+
+  def test_transfer_failure_emits_transfer_not_ok_abort_and_aborted_round(self):
+    exporter, provider = self._make_provider()
+    d1 = FakeDestination("s1", [], auto_h2d=True)
+    self.make(d1, auto_h2d=True, otel_logger_provider=provider)
+    self.handler.result_success = False
+    self.handler.result_message = "transport link down"
+
+    with self.assertRaises(WeightSyncError):
+      self.sync(policy_version=2)
+
+    records = [r.log_record for r in exporter.get_finished_logs()]
+    ops = [r.attributes["tunix.operation"] for r in records]
+    self.assertIn("transfer_done", ops)
+    self.assertIn("abort_done", ops)
+    self.assertLess(ops.index("transfer_done"), ops.index("abort_start"))
+    transfer_done = next(
+        r for r in records if r.attributes["tunix.operation"] == "transfer_done"
+    )
+    self.assertFalse(transfer_done.attributes["tunix.ok"])
+    self.assertEqual(records[-1].attributes["tunix.operation"], "round_done")
+    self.assertEqual(records[-1].attributes["tunix.state"], "aborted")
+    self.assertFalse(records[-1].attributes["tunix.ok"])
+
+  def test_call_phase_reconcile_event_ok_flag(self):
+    for name, status_reply, expected_ok in (
+        ("cancelled", asyncio.CancelledError(), False),
+        ("accepted", {"req_id": "req-1", "uuid": 1, "phase": "prepared"}, True),
+    ):
+      with self.subTest(name=name):
+        exporter, provider = self._make_provider()
+        self.make(FakeDestination("s1", []), otel_logger_provider=provider)
+
+        class _StubHandle:
+
+          def __init__(self, reply):
+            self._reply = reply
+
+          async def asubmit(self, method_name, *args):
+            del args
+            if method_name != "get_weight_sync_status":
+              raise RuntimeError("lost reply")
+            if isinstance(self._reply, BaseException):
+              raise self._reply
+            return self._reply
+
+        req = datatypes.WeightSyncRequest(
+            policy_version=2,
+            extra_config={"req_id": "req-1", "uuid": 1, "round_index": 1},
+        )
+        coro = self.coordinator._call_phase(  # pylint: disable=protected-access
+            ("s1", _StubHandle(status_reply)), "pre_weight_sync", req, 1.0
+        )
+        if expected_ok:
+          self.assertIsNone(asyncio.run(coro))
+        else:
+          with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(coro)
+        records = [r.log_record for r in exporter.get_finished_logs()]
+        pre_done = next(
+            r for r in records if r.attributes["tunix.operation"] == "pre_done"
+        )
+        self.assertIs(pre_done.attributes["tunix.ok"], expected_ok)
+
+  def test_destination_phase_failure_emits_phase_not_ok(self):
+    exporter, provider = self._make_provider()
+    d1 = FakeDestination("s1", [], fail_on="pre", fail_persistently=True)
+    self.make(d1, otel_logger_provider=provider)
+
+    with self.assertRaises(WeightSyncError):
+      self.sync(policy_version=2)
+
+    records = [r.log_record for r in exporter.get_finished_logs()]
+    pre_done = next(
+        r for r in records if r.attributes["tunix.operation"] == "pre_done"
+    )
+    self.assertFalse(pre_done.attributes["tunix.ok"])
+    self.assertEqual(records[-1].attributes["tunix.operation"], "round_done")
+    self.assertFalse(records[-1].attributes["tunix.ok"])
+
+  def test_no_provider_configured_emits_no_events(self):
+    self.make(FakeDestination("s1", []))
+    self.assertFalse(self.coordinator._events.enabled)  # pylint: disable=protected-access
+    with mock.patch.object(
+        self.coordinator._events, "span"  # pylint: disable=protected-access
+    ) as mock_span:
+      result = self.sync(policy_version=1)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    mock_span.assert_not_called()
 
 
 if __name__ == "__main__":
