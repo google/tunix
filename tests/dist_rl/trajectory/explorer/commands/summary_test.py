@@ -270,6 +270,7 @@ class SummaryTest(absltest.TestCase):
             "tokens_completion": None,
             "tokens_cached": None,
             "num_tool_calls": 0,
+            "num_repeat_tool_calls": 0,
         },
     )
     self.assertEqual(data["trajectories"][1]["tokens_prompt"], 100)

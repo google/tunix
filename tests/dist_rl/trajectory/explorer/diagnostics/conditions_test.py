@@ -168,7 +168,8 @@ class ParseConditionsTest(parameterized.TestCase):
     with self.assertRaisesRegex(
         conditions.ConditionError,
         "invalid condition 'reward<=0': unknown column 'reward'; available"
-        " columns: trajectory_id, .*, num_tool_calls, masked_out, prompt_id,",
+        " columns: trajectory_id, .*, num_repeat_tool_calls, masked_out,"
+        " prompt_id,",
     ) as raised:
       conditions.parse_conditions(["reward<=0"], diagnostics)
     # Listed once, although both diagnostics have a `prompt_id` column.
