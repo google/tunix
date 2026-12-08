@@ -1032,6 +1032,57 @@ class WorkerRegistryTest(absltest.TestCase):
     h_trainer_1.sync_close.assert_not_called()
     h_trainer_dup.sync_close.assert_called_once()
 
+  def test_is_active_and_evicted_tracking(self):
+    registry = worker_registry.WorkerRegistry()
+    self.assertFalse(registry.is_active("r0"))
+    self.assertFalse(registry.is_evicted("r0"))
+
+    h1 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("r0", [datatypes.Role.ROLLOUT], h1)
+    self.assertFalse(registry.is_active("r0"))
+    self.assertFalse(registry.is_evicted("r0"))
+
+    worker_registry_testing.set_status(
+        registry, "r0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    self.assertTrue(registry.is_active("r0"))
+
+    h_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("t0", [datatypes.Role.ACTOR], h_actor)
+    worker_registry_testing.set_status(
+        registry, "t0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    self.assertTrue(registry.is_active("t0"))
+
+    registry.unregister_handle(h1)
+    self.assertFalse(registry.is_active("r0"))
+    self.assertTrue(registry.is_evicted("r0"))
+
+    # Re-registering clears the evicted marker immediately.
+    h2 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("r0", [datatypes.Role.ROLLOUT], h2)
+    self.assertFalse(registry.is_evicted("r0"))
+
+    registry.unregister("r0")
+    self.assertTrue(registry.is_evicted("r0"))
+
+    registry.close()
+    self.assertFalse(registry.is_evicted("r0"))
+
+  def test_evicted_history_is_bounded_fifo(self):
+    registry = worker_registry.WorkerRegistry()
+    with mock.patch.object(worker_registry, "_MAX_EVICTED_HISTORY", 3):
+      for i in range(5):
+        h = mock.MagicMock(spec=remote_execution.ActorHandle)
+        registry.register_handle(f"w-{i}", [datatypes.Role.ROLLOUT], h)
+        registry.unregister(f"w-{i}")
+
+    self.assertFalse(registry.is_evicted("w-0"))
+    self.assertFalse(registry.is_evicted("w-1"))
+    self.assertTrue(registry.is_evicted("w-2"))
+    self.assertTrue(registry.is_evicted("w-3"))
+    self.assertTrue(registry.is_evicted("w-4"))
+
 
 if __name__ == "__main__":
   absltest.main()

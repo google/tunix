@@ -21,6 +21,7 @@ role, so a fused worker (e.g. one serving both "trainer" and "inference") joins
 every matching role query. Role membership is snapshotted at registration time.
 """
 
+import collections
 from collections.abc import Collection, Mapping, Sequence
 import dataclasses
 import pickle
@@ -36,6 +37,12 @@ from tunix.dist_rl.worker import remote_execution
 # TODO(b/577214994): Make the liveness probe timeout configurable through the
 # cluster or fault-tolerance config.
 _LIVENESS_PROBE_TIMEOUT_S = 5.0
+
+# Bounded FIFO cap on remembered evicted worker IDs. Built-in launchers use
+# stable IDs (`rollout-<index>` / `<k8s.rollout_id>-<index>`) and never hit
+# this cap, but custom launchers that mint a fresh `worker_id` per Pod restart
+# could otherwise grow `_evicted_worker_ids` without bound over long runs.
+_MAX_EVICTED_HISTORY = 4096
 
 AdmissionStatus = datatypes.AdmissionStatus
 
@@ -66,6 +73,9 @@ class WorkerRegistry:
     self._lock = threading.Lock()
     self._condition = threading.Condition(self._lock)
     self._entries: dict[str, _WorkerEntry] = {}
+    self._evicted_worker_ids: collections.OrderedDict[str, None] = (
+        collections.OrderedDict()
+    )
     self._closed: bool = False
 
   @property
@@ -128,6 +138,7 @@ class WorkerRegistry:
         else None
     )
     self._entries[worker_id] = _WorkerEntry(info=info, handle=handle)
+    self._evicted_worker_ids.pop(worker_id, None)
     self._condition.notify_all()
     return displaced_handle
 
@@ -467,10 +478,17 @@ class WorkerRegistry:
       self._condition.notify_all()
       return True
 
+  def _record_evicted_locked(self, worker_id: str) -> None:
+    """Marks `worker_id` evicted under `self._lock`, enforcing the FIFO cap."""
+    self._evicted_worker_ids[worker_id] = None
+    while len(self._evicted_worker_ids) > _MAX_EVICTED_HISTORY:
+      self._evicted_worker_ids.popitem(last=False)
+
   def unregister(self, worker_id: str) -> None:
     """Removes a worker from the registry and closes its ActorHandle outside the lock."""
     with self._condition:
       handle = self._entries.pop(worker_id).handle
+      self._record_evicted_locked(worker_id)
       self._condition.notify_all()
     handle.sync_close()
 
@@ -492,6 +510,7 @@ class WorkerRegistry:
       if worker_id is None:
         return None
       self._entries.pop(worker_id)
+      self._record_evicted_locked(worker_id)
       self._condition.notify_all()
     handle.sync_close()
     return worker_id
@@ -501,6 +520,7 @@ class WorkerRegistry:
     with self._condition:
       handles = [self._entries[wid].handle for wid in sorted(self._entries)]
       self._entries.clear()
+      self._evicted_worker_ids.clear()
       self._closed = True
       self._condition.notify_all()
 
@@ -614,6 +634,17 @@ class WorkerRegistry:
   def worker_ids(self) -> list[str]:
     with self._lock:
       return sorted(self._entries)
+
+  def is_active(self, worker_id: str) -> bool:
+    """Returns True iff `worker_id` is currently registered with `ACTIVE` status."""
+    with self._lock:
+      entry = self._entries.get(worker_id)
+      return entry is not None and entry.status is AdmissionStatus.ACTIVE
+
+  def is_evicted(self, worker_id: str) -> bool:
+    """Returns True if `worker_id` is in the bounded eviction history and not re-registered."""
+    with self._lock:
+      return worker_id in self._evicted_worker_ids
 
   def __len__(self) -> int:
     with self._lock:
