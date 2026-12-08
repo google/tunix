@@ -16,8 +16,10 @@
 
 import os
 import pickle
+import socket
 import time
 from typing import Any
+from unittest import mock
 
 from absl.testing import absltest
 import jax
@@ -100,9 +102,40 @@ class RunJaxProcessesTest(absltest.TestCase):
       multiprocess_test_utils.run_jax_processes(_sleep, timeout_s=3)
     self.assertLess(time.monotonic() - start, 60)
 
+  def test_retries_on_a_new_port_when_the_coordinator_port_is_taken(self):
+    # The port `_free_port` returns can be taken before the coordinator binds
+    # it, e.g. by another test under pytest-xdist.
+    with socket.socket() as holder:
+      holder.bind(("127.0.0.1", 0))
+      holder.listen()
+      free_port = multiprocess_test_utils._free_port
+      ports = [holder.getsockname()[1]]
+      with mock.patch.object(
+          multiprocess_test_utils,
+          "_free_port",
+          side_effect=lambda: ports.pop() if ports else free_port(),
+      ) as get_port:
+        results = multiprocess_test_utils.run_jax_processes(
+            _describe, kwargs={"scale": 1}
+        )
+    self.assertEqual(get_port.call_count, 2)
+    self.assertEqual([r["gathered"] for r in results], [[0, 1], [0, 1]])
+
   def test_target_must_be_picklable_by_reference(self):
     with self.assertRaises((pickle.PicklingError, AttributeError)):
       multiprocess_test_utils.run_jax_processes(lambda process_id: None)
+
+
+class ForkserverAvailableTest(absltest.TestCase):
+
+  def test_asks_for_the_forkserver_context_only(self):
+    with mock.patch.object(
+        multiprocess_test_utils.multiprocessing,
+        "get_context",
+        side_effect=ValueError("cannot find context for 'forkserver'"),
+    ) as get_context:
+      self.assertFalse(multiprocess_test_utils.forkserver_available())
+    get_context.assert_called_once_with("forkserver")
 
 
 if __name__ == "__main__":
