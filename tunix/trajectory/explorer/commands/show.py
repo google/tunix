@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shows the steps of one or more trajectories."""
+"""Shows the steps of one or more trajectories.
 
-from collections.abc import Sequence
+With `--show_group`, the header also summarizes the group of each
+trajectory (see `SchemaDiagnostics.compute_group_summary`).
+"""
+
+from collections.abc import Mapping, Sequence
 import dataclasses
 import json
 import sys
@@ -28,6 +32,9 @@ from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.trajectory.explorer.diagnostics import stats
 
 _TRAJECTORY_DELIMITER = f"\n\n{'=' * 80}\n\n"
+
+# The summaries of the group of a trajectory, by schema diagnostics `NAMESPACE`.
+_GroupSummaries = Mapping[str, Mapping[str, schema_diagnostics.JsonValue]]
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -46,6 +53,16 @@ class ShowCommand(base.BaseCommand):
       help=(
           "Cut messages, reasoning, tool arguments and observations to this"
           " many characters each; 0 (or a negative value) shows them in full."
+      ),
+  )
+  show_group: bool = simple_parsing.field(
+      default=False,
+      action="store_true",
+      help=(
+          "Also print the statistics of each trajectory's group, such as the"
+          " advantage of a Tunix rollout among the rollouts of its prompt."
+          " Reads the metadata of every trajectory in the run, then the steps"
+          " of the groups and the metrics of the trajectories shown."
       ),
   )
 
@@ -69,7 +86,7 @@ class ShowCommand(base.BaseCommand):
       reader: The trajectory store reader backend.
       output_json: Whether to format output as machine-readable JSON.
       diagnostics: Schema diagnostics to compute and render for each trajectory
-        of their schema.
+        of their schema, and that define its group.
 
     Returns:
       Process exit code: 0 on success, 1 if any trajectory does not exist, and
@@ -82,7 +99,7 @@ class ShowCommand(base.BaseCommand):
       )
       return 2
     try:
-      trajectories = reader.get_trajectories(self.trajectory_id).values()
+      trajectories = reader.get_trajectories(self.trajectory_id)
     except store.TrajectoryNotFoundError as error:
       print(
           "trajectory-explore: error: trajectory not found:"
@@ -90,45 +107,146 @@ class ShowCommand(base.BaseCommand):
           file=sys.stderr,
       )
       return 1
+    group_summaries = (
+        _group_summaries(reader, trajectories, diagnostics)
+        if self.show_group
+        else None
+    )
     entries = [
         (
             trajectory,
             stats.TrajectoryStats.from_trajectory(
                 trajectory, diagnostics=diagnostics
             ),
+            None if group_summaries is None else group_summaries[trajectory_id],
         )
-        for trajectory in trajectories
+        for trajectory_id, trajectory in trajectories.items()
     ]
     if output_json:
       payloads = [
-          {
-              "trajectory": trajectory.to_json_dict(),
-              "stats": trajectory_stats.to_json_dict(),
-          }
-          for trajectory, trajectory_stats in entries
+          _json_payload(trajectory, trajectory_stats, group)
+          for trajectory, trajectory_stats, group in entries
       ]
       print(json.dumps(payloads[0] if len(payloads) == 1 else payloads))
       return 0
     print(
         _TRAJECTORY_DELIMITER.join(
             _render_trajectory(
-                trajectory, trajectory_stats, diagnostics, self.max_chars
+                trajectory, trajectory_stats, group, diagnostics, self.max_chars
             )
-            for trajectory, trajectory_stats in entries
+            for trajectory, trajectory_stats, group in entries
         )
     )
     return 0
 
 
+def _group_summaries(
+    reader: store.TrajectoryReader,
+    trajectories: Mapping[str, trajectory_lib.Trajectory[trajectory_lib.Step]],
+    diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
+) -> dict[str, _GroupSummaries]:
+  """Returns the summaries of the group of each trajectory to show.
+
+  Only if a trajectory is in a group (see `stats.group_key`), it lists the
+  run's metadata, once, to find the members of the groups, then loads the
+  members that are not shown, with the same strict read as `summary`, and the
+  metrics of each shown trajectory in a group.
+
+  Args:
+    reader: The trajectory store reader backend.
+    trajectories: The trajectories to show, by ID.
+    diagnostics: The schema diagnostics, which define the groups and summarize
+      them.
+
+  Returns:
+    For each trajectory to show, by ID, the summaries of its group by the
+    diagnostics that define it, by `NAMESPACE` (see `stats.group_summaries`).
+    Empty for a trajectory in no group.
+  """
+  keys = {
+      trajectory_id: stats.group_key(trajectory, diagnostics)
+      for trajectory_id, trajectory in trajectories.items()
+  }
+  # The IDs of the members of each group of a trajectory to show, in store
+  # order.
+  members: dict[str, list[str]] = {
+      key: [] for key in keys.values() if key is not None
+  }
+  if members:
+    for metadata in reader.get_trajectories_metadata().values():
+      key = stats.group_key(metadata, diagnostics)
+      if key in members and metadata.trajectory_id is not None:
+        members[key].append(metadata.trajectory_id)
+  unloaded: list[str] = []
+  for member_ids in members.values():
+    unloaded.extend(m for m in member_ids if m not in trajectories)
+  loaded = dict(trajectories)
+  if unloaded:
+    loaded.update(reader.get_trajectories(unloaded))
+  summaries: dict[str, _GroupSummaries] = {
+      trajectory_id: {} for trajectory_id in trajectories
+  }
+  for key, member_ids in members.items():
+    summaries.update(
+        stats.group_summaries(
+            [loaded[member] for member in member_ids],
+            {
+                trajectory_id: _metrics(reader, trajectory_id)
+                for trajectory_id in trajectories
+                if keys[trajectory_id] == key
+            },
+            diagnostics=diagnostics,
+        )
+    )
+  return summaries
+
+
+def _metrics(
+    reader: store.TrajectoryReader, trajectory_id: str
+) -> trajectory_lib.TrajectoryMetrics | None:
+  """Returns the metrics of a trajectory, or None if the store has none."""
+  try:
+    return reader.get_trajectories_metrics([trajectory_id])[trajectory_id]
+  except store.TrajectoryMetricsNotFoundError:
+    return None
+
+
+def _json_payload(
+    trajectory: trajectory_lib.Trajectory[trajectory_lib.Step],
+    trajectory_stats: stats.TrajectoryStats,
+    group_summaries: _GroupSummaries | None,
+) -> dict[str, object]:
+  """Returns the `--json` payload of one trajectory.
+
+  Args:
+    trajectory: The trajectory to show.
+    trajectory_stats: Its statistics.
+    group_summaries: The summaries of its group, or None without `--show_group`.
+  """
+  payload: dict[str, object] = {
+      "trajectory": trajectory.to_json_dict(),
+      "stats": trajectory_stats.to_json_dict(),
+  }
+  if group_summaries is not None:
+    payload["group"] = {
+        namespace: dict(group_summary)
+        for namespace, group_summary in group_summaries.items()
+    }
+  return payload
+
+
 def _render_trajectory(
     trajectory: trajectory_lib.Trajectory[trajectory_lib.Step],
     trajectory_stats: stats.TrajectoryStats,
+    group_summaries: _GroupSummaries | None,
     diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
     max_chars: int,
 ) -> str:
   """Renders a single trajectory's header, steps, and tool sequence."""
   blocks = [
-      _render_header(trajectory, trajectory_stats, diagnostics),
+      _render_header(
+          trajectory, trajectory_stats, group_summaries, diagnostics
+      ),
       *(_render_step(step, max_chars) for step in trajectory.steps),
   ]
   if trajectory_stats.tool_call_names:
@@ -141,15 +259,15 @@ def _render_trajectory(
 def _render_header(
     trajectory: trajectory_lib.Trajectory[trajectory_lib.Step],
     trajectory_stats: stats.TrajectoryStats,
+    group_summaries: _GroupSummaries | None,
     diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
 ) -> str:
-  """Renders the trajectory's identity and headline figures."""
+  """Renders the trajectory's identity, headline figures and group lines."""
   reward = formatting.format_optional(
       trajectory_stats.total_reward, formatting.FLOAT_SPEC
   )
   lines = [
       f"Trajectory {trajectory.trajectory_id}",
-      f"Session: {formatting.format_optional(trajectory.session_id)}",
       f"Agent: {trajectory.agent.name} {trajectory.agent.version}",
       f"Status: {formatting.format_optional(trajectory_stats.status)}",
       f"Reward: {reward}",
@@ -160,6 +278,10 @@ def _render_header(
     if d.NAMESPACE in trajectory_stats.schema_stats:
       values = trajectory_stats.schema_stats[d.NAMESPACE]
       lines.extend(d.format_show_header(values))
+  if group_summaries is not None:
+    for d in diagnostics:
+      if d.NAMESPACE in group_summaries:
+        lines.extend(d.format_show_group(group_summaries[d.NAMESPACE]))
   return "\n".join(lines)
 
 

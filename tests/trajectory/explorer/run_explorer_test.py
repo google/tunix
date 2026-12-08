@@ -45,14 +45,28 @@ def _parse_cmd(cmd: str = "") -> run_explorer.ExplorerConfig:
   return run_explorer.parse_args(argv)
 
 
-def _write_run(root_dir: str, trajectory: trajectory_lib.Trajectory) -> None:
-  """Writes `trajectory` to the file store run `my_run` under `root_dir`."""
+def _write_run(
+    root_dir: str,
+    *trajectories: trajectory_lib.Trajectory,
+    metrics: dict[str, trajectory_lib.TrajectoryMetrics] | None = None,
+) -> None:
+  """Writes `trajectories` and `metrics` to the file store run `my_run`.
+
+  Args:
+    root_dir: The root directory of the file store.
+    *trajectories: The trajectories to write.
+    metrics: The metrics to write, by trajectory ID.
+  """
   writer = store.TrajectoryStore.from_config(
       {"backend": "file", "root_dir": root_dir, "run_id": "my_run"}
   )
   assert writer is not None
-  for step in trajectory.steps:
-    writer.add_step(step, trajectory.get_metadata())
+  for trajectory in trajectories:
+    for step in trajectory.steps:
+      writer.add_step(step, trajectory.get_metadata())
+  if metrics is not None:
+    for trajectory_id, trajectory_metrics in metrics.items():
+      writer.update_metrics(trajectory_id, trajectory_metrics)
   writer.close()
 
 
@@ -99,6 +113,12 @@ class ParseArgsTest(absltest.TestCase):
     config = _parse_cmd("show --trajectory_id t1 --max_chars 0")
     self.assertEqual(
         config.cmd, show.ShowCommand(trajectory_id=["t1"], max_chars=0)
+    )
+
+  def test_subcommand_show_with_the_group(self) -> None:
+    config = _parse_cmd("show --trajectory_id t1 --show_group")
+    self.assertEqual(
+        config.cmd, show.ShowCommand(trajectory_id=["t1"], show_group=True)
     )
 
   def test_subcommand_show_with_multiple_trajectory_ids(self) -> None:
@@ -280,6 +300,47 @@ class RunCliTest(absltest.TestCase):
 
     self.assertEqual(exit_code, 0)
     self.assertEqual(json.loads(stdout.getvalue())["num_matched"], 1)
+
+  def test_show_group_reads_the_metrics_of_a_file_store(self) -> None:
+    # `traj_p1_g0` has recorded metrics, and `traj_p1_g1` none: the file store
+    # raises `TrajectoryMetricsNotFoundError` for it.
+    root_dir = self.create_tempdir().full_path
+    _write_run(
+        root_dir,
+        *trajectory_testing.make_prompt_group([1.0, 0.0, 1.0]),
+        metrics={
+            "traj_p1_g0": trajectory_lib.TrajectoryMetrics(
+                extra={"advantage": 0.5}
+            )
+        },
+    )
+
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+      exit_code = run_explorer.run_cli(
+          [
+              "--store",
+              "file",
+              "--root_dir",
+              root_dir,
+              "--run_id",
+              "my_run",
+              "--json",
+              "show",
+              "--trajectory_id",
+              "traj_p1_g0,traj_p1_g1",
+              "--show_group",
+          ],
+          diagnostics=(tunix_diagnostics.TunixDiagnostics(),),
+      )
+
+    self.assertEqual(exit_code, 0)
+    groups = [p["group"]["tunix"] for p in json.loads(stdout.getvalue())]
+    self.assertEqual(
+        [(g["rollouts"], g["advantage_source"]) for g in groups],
+        [(3, "recorded"), (3, "grpo_preview")],
+    )
+    self.assertEqual(groups[0]["advantage"], 0.5)
 
 
 class MainTest(absltest.TestCase):
