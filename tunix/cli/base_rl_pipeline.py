@@ -70,6 +70,14 @@ def _resolve_effective_tp_size(
   return total_devices // (effective_dp * ep_size)
 
 
+def _num_local_devices(mesh: Any) -> int:
+  """The number of this process's devices of `mesh`."""
+  return sum(
+      device.process_index == jax.process_index()
+      for device in np.asarray(mesh.devices).flat
+  )
+
+
 def _validate_and_prepare_qwen3p5_vllm(
     *,
     model_name: str,
@@ -485,9 +493,20 @@ class BasePipeline(abc.ABC, config.HyperParameters):
       if actor_cfg.get(
           "model_source"
       ) != "maxtext" and vllm_model_config.is_qwen3p5_model(actor_model_name):
-        effective_tp_size = _resolve_effective_tp_size(
-            rollout_shape, int(tp_size), int(dp_size), int(ep_size)
-        )
+        host_local_rollout = self.create_host_local_rollout_config()
+        if host_local_rollout is None:
+          effective_tp_size = _resolve_effective_tp_size(
+              rollout_shape, int(tp_size), int(dp_size), int(ep_size)
+          )
+        else:
+          # Every process runs its own engine on its devices of the rollout
+          # mesh, with the host-local sizes (see `RLCluster`).
+          effective_tp_size, _, _ = (
+              rl_engine_lib.resolve_host_local_parallelism(
+                  host_local_rollout,
+                  _num_local_devices(role_to_mesh[rl_engine_lib.Role.ROLLOUT]),
+              )
+          )
         raw_random_init = rollout_cfg.get(
             "rollout_vllm_init_with_random_weights"
         )
