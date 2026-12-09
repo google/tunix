@@ -30,7 +30,9 @@ from typing import Literal, get_args
 import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
-Role = Literal["rollout", "trainer", "fault_tolerance", "weight_sync"]
+Role = Literal[
+    "rollout", "trainer", "fault_tolerance", "weight_sync", "orchestrator"
+]
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
     "REDUCE_SUM",
@@ -67,6 +69,41 @@ WeightSyncPhase = Literal[
     "release",
     "total",
 ]
+OrchestratorPhase = Literal[
+    "exposed_generation",
+    "critique",
+    "packing",
+    "routed_experts_fetch",
+    "reference_logps",
+    "sampler_agreement",
+    "policy_training",
+    "checkpoint",
+    "weight_sync",
+]
+TokenFate = Literal[
+    "effective",
+    "zero_advantage",
+    "loss_masked",
+    "invalid",
+    "filtered",
+]
+RolloutDurationSegment = Literal[
+    "e2e",
+    "dispatch_delay",
+    "queue_wait",
+    "group_straggler",
+]
+
+FATE_EFFECTIVE: TokenFate = "effective"
+FATE_ZERO_ADVANTAGE: TokenFate = "zero_advantage"
+FATE_LOSS_MASKED: TokenFate = "loss_masked"
+FATE_INVALID: TokenFate = "invalid"
+FATE_FILTERED: TokenFate = "filtered"
+
+SEGMENT_E2E: RolloutDurationSegment = "e2e"
+SEGMENT_DISPATCH_DELAY: RolloutDurationSegment = "dispatch_delay"
+SEGMENT_QUEUE_WAIT: RolloutDurationSegment = "queue_wait"
+SEGMENT_GROUP_STRAGGLER: RolloutDurationSegment = "group_straggler"
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
@@ -78,6 +115,11 @@ VLLM_PREFILL_TOKEN_SOURCES: tuple[VllmPrefillTokenSource, ...] = get_args(
 TRAINER_IDLE_PHASES: tuple[TrainerIdlePhase, ...] = get_args(TrainerIdlePhase)
 WEIGHT_SYNC_MODES: tuple[WeightSyncMode, ...] = get_args(WeightSyncMode)
 WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
+ORCHESTRATOR_PHASES: tuple[OrchestratorPhase, ...] = get_args(OrchestratorPhase)
+TOKEN_FATES: tuple[TokenFate, ...] = get_args(TokenFate)
+ROLLOUT_DURATION_SEGMENTS: tuple[RolloutDurationSegment, ...] = get_args(
+    RolloutDurationSegment
+)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -104,6 +146,7 @@ ROLE_TITLES: Mapping[Role, str] = {
     "trainer": "Trainer Worker",
     "fault_tolerance": "Fault Tolerance",
     "weight_sync": "Weight Sync",
+    "orchestrator": "Orchestrator",
 }
 
 
@@ -618,5 +661,126 @@ WEIGHT_SYNC_BYTES_TOTAL_SPEC = register(
         ),
         group_by=("mode", "auto_h2d"),
         y_label="bytes/s",
+    )
+)
+ORCHESTRATOR_PHASE_TIME_SPEC = register(
+    InstrumentSpec(
+        name="tunix.orchestrator.phase.time_sec",
+        kind="counter",
+        role="orchestrator",
+        unit="s",
+        description=(
+            "Cumulative wall-clock seconds spent in each orchestrator phase"
+            " (exposed_generation, critique, packing, routed_experts_fetch,"
+            " reference_logps, sampler_agreement, policy_training, checkpoint,"
+            " weight_sync; weight_sync measures trainer-blocking wait up to"
+            " staged or commit). ALIGN_RATE gives per-phase time share."
+        ),
+        y_label="time fraction (s/s)",
+        group_by=("phase",),
+    )
+)
+ORCHESTRATOR_STEP_DURATION_SPEC = register(
+    InstrumentSpec(
+        name="tunix.orchestrator.step.duration",
+        kind="histogram",
+        role="orchestrator",
+        unit="s",
+        description="End-to-end global training step wall-clock duration.",
+        y_label="seconds",
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+)
+ORCHESTRATOR_TOKEN_FATE_SPEC = register(
+    InstrumentSpec(
+        name="tunix.goodput.tokens.total",
+        kind="counter",
+        role="orchestrator",
+        unit="{token}",
+        description="Sampled completion tokens by goodput ledger fate.",
+        y_label="tokens/s",
+        group_by=("fate",),
+        plot_type="STACKED_AREA",
+    )
+)
+ORCHESTRATOR_QUEUE_GROUPS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.orchestrator.queue.groups",
+        kind="gauge",
+        role="orchestrator",
+        unit="{group}",
+        description=(
+            "Live prompt groups buffered in active orchestrator pipeline queues"
+            " (raw_partial, raw_ready, scored)."
+        ),
+        y_label="groups",
+        group_by=("queue",),
+        plot_type="STACKED_AREA",
+        aggregations=(("ALIGN_MEAN", "REDUCE_MEAN"),),
+    )
+)
+ORCHESTRATOR_DISPATCH_BLOCKED_CURRENT_SPEC = register(
+    InstrumentSpec(
+        name="tunix.orchestrator.dispatch.blocked_current_sec",
+        kind="gauge",
+        role="orchestrator",
+        unit="s",
+        description=(
+            "Elapsed seconds the rollout dispatcher is currently blocked on"
+            " DispatchWindow.admit with zero in-flight rollouts."
+        ),
+        y_label="seconds",
+        aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+)
+ORCHESTRATOR_DISPATCH_BLOCKED_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.orchestrator.dispatch.blocked_total_sec",
+        kind="counter",
+        role="orchestrator",
+        unit="s",
+        description=(
+            "Cumulative seconds rollout dispatch waited on"
+            " DispatchWindow.admit with zero in-flight rollouts, sampled"
+            " continuously (banked + active) so ALIGN_RATE stays in [0, 1]."
+        ),
+        y_label="blocked fraction (s/s)",
+    )
+)
+ORCHESTRATOR_ROLLOUT_DURATION_SPEC = register(
+    InstrumentSpec(
+        name="tunix.orchestrator.rollout.duration",
+        kind="histogram",
+        role="orchestrator",
+        unit="s",
+        description=(
+            "Orchestrator rollout durations across e2e, queue_wait,"
+            " dispatch_delay, and group_straggler segments."
+        ),
+        y_label="seconds",
+        group_by=("segment",),
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+)
+ORCHESTRATOR_STEP_SPEC = register(
+    InstrumentSpec(
+        name="tunix.training.step",
+        kind="gauge",
+        role="orchestrator",
+        unit="{step}",
+        description=(
+            "Completed global training steps (StandardRLProgram.step, sampled"
+            " continuously from initialization; reports 0 during worker"
+            " bring-up until checkpoint restoration applies the resumed step or"
+            " step 1 commits)."
+        ),
+        y_label="step",
+        aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
     )
 )

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from absl.testing import absltest
+import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import lineage
 from tunix.dist_rl.orchestrator import step_telemetry
@@ -535,6 +536,141 @@ class AggregateTrainerDataWaitTest(absltest.TestCase):
             "perf/trainer_data_wait_max": 2.0,
         },
     )
+
+
+def _payload(mask, advantages) -> datatypes.RLTrainerPayload:
+  mask_arr = np.asarray(mask, dtype=np.float32)
+  return datatypes.RLTrainerPayload(
+      prompt_ids=np.array([1], dtype=np.int32),
+      prompt_mask=np.array([1.0], dtype=np.float32),
+      completion_ids=np.arange(mask_arr.size, dtype=np.int32),
+      completion_mask=mask_arr,
+      advantages=np.asarray(advantages, dtype=np.float32),
+  )
+
+
+class OrchestratorOtelExtractionTest(absltest.TestCase):
+
+  def test_sampled_tokens_handles_missing_and_present_turn_lengths(self):
+    self.assertIsNone(
+        step_telemetry.sampled_tokens(
+            datatypes.TrajectoryItem(prompt_id="p0", group_index=0, traj=None)
+        )
+    )
+    self.assertIsNone(
+        step_telemetry.sampled_tokens(_health_item(0, turn_lengths=None))
+    )
+    self.assertEqual(
+        step_telemetry.sampled_tokens(_health_item(0, turn_lengths=[3, 2])), 5
+    )
+
+  def test_classify_scored_tokens_partitions_fates_and_validates_shapes(self):
+    valid_per_tok = datatypes.TrajectoryItem(
+        prompt_id="p0",
+        group_index=0,
+        is_valid=True,
+        traj={
+            "status": datatypes.TrajectoryStatus.SUCCEEDED,
+            "assistant_turn_lengths": (4,),
+        },
+    )
+    valid_scalar = datatypes.TrajectoryItem(
+        prompt_id="p0",
+        group_index=1,
+        is_valid=True,
+        traj={
+            "status": datatypes.TrajectoryStatus.SUCCEEDED,
+            "assistant_turn_lengths": (3,),
+        },
+    )
+    invalid_item = datatypes.TrajectoryItem(
+        prompt_id="p0",
+        group_index=2,
+        is_valid=False,
+        traj={
+            "status": datatypes.TrajectoryStatus.SUCCEEDED,
+            "assistant_turn_lengths": (2,),
+        },
+    )
+    no_lengths = datatypes.TrajectoryItem(
+        prompt_id="p0",
+        group_index=3,
+        is_valid=True,
+        traj={"status": datatypes.TrajectoryStatus.SUCCEEDED},
+    )
+    fates = step_telemetry.classify_scored_tokens(
+        [valid_per_tok, valid_scalar, invalid_item, no_lengths],
+        [
+            _payload([1, 1, 1, 0], [0.5, 0.5, 1e-9, 0.0]),
+            _payload([1, 1, 0], [0.25]),
+            _payload([0, 0], [0.0, 0.0]),
+            _payload([1], [1.0]),
+        ],
+    )
+    self.assertEqual(
+        fates,
+        {
+            "effective": 4,
+            "zero_advantage": 1,
+            "loss_masked": 2,
+            "invalid": 2,
+        },
+    )
+    self.assertEqual(
+        step_telemetry.classify_scored_tokens([], []),
+        {"effective": 0, "zero_advantage": 0, "loss_masked": 0, "invalid": 0},
+    )
+
+    with self.assertRaisesRegex(ValueError, "advantages must hold one value"):
+      step_telemetry.classify_scored_tokens(
+          [valid_per_tok],
+          [_payload([1, 1, 1], [0.5, 0.5])],
+      )
+
+  def test_rollout_duration_segments_clamps_ntp_skew_and_computes_straggler(
+      self,
+  ):
+    i0 = _health_item(
+        0,
+        window=(10.0, 15.0),
+        received_time_s=9.9,  # -0.1s NTP skew clamped to 0.0.
+        execution_time_s=4.0,
+    )
+    i1 = _health_item(
+        1,
+        window=(10.0, 18.5),
+        received_time_s=10.5,
+        execution_time_s=6.0,
+    )
+    segments = step_telemetry.rollout_duration_segments(_facts(i0, i1))
+    by_seg: dict[str, list[float]] = {}
+    for seg, dur in segments:
+      by_seg.setdefault(seg, []).append(dur)
+    self.assertEqual(by_seg["e2e"], [5.0, 8.5])
+    self.assertEqual(by_seg["dispatch_delay"], [0.0, 0.5])
+    self.assertAlmostEqual(by_seg["queue_wait"][0], 1.1)
+    self.assertAlmostEqual(by_seg["queue_wait"][1], 2.0)
+    self.assertEqual(by_seg["group_straggler"], [3.5])
+
+    # Single valid rollout omits group_straggler.
+    solo = _health_item(0, window=(10.0, 12.0))
+    self.assertEqual(
+        step_telemetry.rollout_duration_segments(_facts(solo)),
+        [("e2e", 2.0)],
+    )
+
+    # Negative e2e duration caused by cross-host clock skew clamps to 0.0.
+    skewed = _health_item(0, window=(10.0, 9.5))
+    self.assertEqual(
+        step_telemetry.rollout_duration_segments(_facts(skewed)),
+        [("e2e", 0.0)],
+    )
+
+    # Malformed non-LineageContext metadata fails loudly via extract_lineage.
+    malformed = _health_item(0, window=(10.0, 12.0))
+    malformed.metadata["lineage"] = "ignored"
+    with self.assertRaises(TypeError):
+      step_telemetry.RolloutFacts.of(malformed)
 
 
 if __name__ == "__main__":

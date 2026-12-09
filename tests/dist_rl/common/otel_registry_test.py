@@ -276,5 +276,73 @@ class OtelRegistryTest(absltest.TestCase):
         bytes_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+  def test_orchestrator_specs_contracts(self):
+    self.assertEqual(
+        otel_registry.ORCHESTRATOR_PHASES,
+        (
+            "exposed_generation",
+            "critique",
+            "packing",
+            "routed_experts_fetch",
+            "reference_logps",
+            "sampler_agreement",
+            "policy_training",
+            "checkpoint",
+            "weight_sync",
+        ),
+    )
+    specs = {
+        spec.name: spec
+        for spec in otel_registry.specs_by_role()["orchestrator"]
+    }
+    self.assertEqual(
+        set(specs),
+        {
+            "tunix.orchestrator.phase.time_sec",
+            "tunix.orchestrator.step.duration",
+            "tunix.goodput.tokens.total",
+            "tunix.orchestrator.queue.groups",
+            "tunix.orchestrator.dispatch.blocked_current_sec",
+            "tunix.orchestrator.dispatch.blocked_total_sec",
+            "tunix.orchestrator.rollout.duration",
+            "tunix.training.step",
+        },
+    )
+    self.assertEqual(specs["tunix.orchestrator.phase.time_sec"].kind, "counter")
+    self.assertEqual(specs["tunix.orchestrator.phase.time_sec"].unit, "s")
+    self.assertEqual(
+        specs["tunix.orchestrator.phase.time_sec"].group_by, ("phase",)
+    )
+    self.assertEqual(specs["tunix.orchestrator.step.duration"].unit, "s")
+    self.assertEqual(
+        specs["tunix.orchestrator.step.duration"].effective_aggregations,
+        (
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+    self.assertEqual(
+        specs["tunix.training.step"].effective_aggregations,
+        (("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+    self.assertEqual(
+        specs["tunix.orchestrator.rollout.duration"].effective_aggregations,
+        (
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+    self.assertEqual(
+        specs["tunix.orchestrator.queue.groups"].plot_type, "STACKED_AREA"
+    )
+    self.assertEqual(
+        specs["tunix.goodput.tokens.total"].plot_type, "STACKED_AREA"
+    )
+    self.assertEqual(specs["tunix.goodput.tokens.total"].group_by, ("fate",))
+    self.assertEqual(
+        specs["tunix.orchestrator.rollout.duration"].group_by, ("segment",)
+    )
+
+
 if __name__ == "__main__":
   absltest.main()
