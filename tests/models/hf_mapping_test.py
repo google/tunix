@@ -16,6 +16,7 @@
 
 import dataclasses
 import enum
+import functools
 import json
 import os
 from typing import Any, cast
@@ -2420,6 +2421,125 @@ class HfMappingTest(absltest.TestCase):
     )
     self.assertEqual(list(out), ["hf.embed"])
     np.testing.assert_array_equal(out["hf.embed"], tensors["embed"])
+
+  def test_normalize_float_dtype(self):
+    self.assertEqual(hf_mapping.normalize_float_dtype(" bfloat16 "), "bfloat16")
+    self.assertEqual(hf_mapping.normalize_float_dtype(jnp.bfloat16), "bfloat16")
+    self.assertEqual(
+        hf_mapping.normalize_float_dtype(np.dtype(np.float16)), "float16"
+    )
+    self.assertEqual(
+        hf_mapping.normalize_float_dtype("float8_e4m3fn"), "float8_e4m3fn"
+    )
+    for bad in ("", "   ", "auto", "int32", "bool", "float64", np.int32):
+      with self.assertRaises(ValueError):
+        hf_mapping.normalize_float_dtype(bad)
+
+  def test_default_float_dtype_host_and_jax_eval_shape(self):
+    base_manifest = hf_mapping.parse_manifest({
+        "rules": [
+            {
+                "source_keys": ["w_fp32"],
+                "target_keys": ["hf.w_fp32"],
+                "ops": [{"transpose": {"axes": [1, 0]}}],
+            },
+            {
+                "source_keys": ["w_bf16"],
+                "target_keys": ["hf.w_bf16"],
+                "ops": [],
+            },
+            {
+                "source_keys": ["w_explicit"],
+                "target_keys": ["hf.w_explicit"],
+                "ops": [
+                    {"cast": {"src_dtype": "float32", "dst_dtype": "float16"}},
+                    {"transpose": {"axes": [1, 0]}},
+                ],
+            },
+        ],
+    })
+    host_inputs = {
+        "w_fp32": np.ones((2, 3), dtype=np.float32),
+        "w_bf16": np.ones((2,), dtype=jnp.bfloat16),
+        "w_explicit": np.ones((2, 3), dtype=np.float32),
+        "pass_fp32": np.ones((4,), dtype=np.float32),
+        "pass_int": np.array([1, 2], dtype=np.int32),
+        "pass_bool": np.array([True, False], dtype=np.bool_),
+    }
+
+    # default_float_dtype=None preserves input dtypes.
+    unchanged = hf_mapping.with_default_float_dtype(base_manifest, None)
+    assert unchanged is not None
+    self.assertIsNone(unchanged.get("default_float_dtype"))
+    out_none = hf_mapping.apply_host_manifest(
+        unchanged, host_inputs, drop_tied_targets=True
+    )
+    self.assertEqual(out_none["hf.w_fp32"].dtype, np.float32)
+    self.assertEqual(out_none["hf.w_bf16"].dtype, np.dtype(jnp.bfloat16))
+    self.assertEqual(out_none["hf.w_explicit"].dtype, np.float16)
+    self.assertEqual(out_none["pass_fp32"].dtype, np.float32)
+    self.assertEqual(out_none["pass_int"].dtype, np.int32)
+    self.assertEqual(out_none["pass_bool"].dtype, np.bool_)
+
+    # default_float_dtype="bfloat16" casts floating rules without explicit cast
+    # and floating passthrough keys; explicit [cast, transpose] and non-floating
+    # keys stay untouched.
+    bf16_manifest = hf_mapping.with_default_float_dtype(
+        base_manifest, "bfloat16"
+    )
+    assert bf16_manifest is not None
+    self.assertEqual(bf16_manifest["default_float_dtype"], "bfloat16")
+    out_host = hf_mapping.apply_host_manifest(
+        bf16_manifest, host_inputs, drop_tied_targets=True
+    )
+    self.assertEqual(out_host["hf.w_fp32"].dtype, np.dtype(jnp.bfloat16))
+    self.assertEqual(out_host["hf.w_bf16"].dtype, np.dtype(jnp.bfloat16))
+    self.assertEqual(out_host["hf.w_explicit"].dtype, np.float16)
+    self.assertEqual(out_host["hf.w_explicit"].shape, (3, 2))
+    self.assertEqual(out_host["pass_fp32"].dtype, np.dtype(jnp.bfloat16))
+    self.assertEqual(out_host["pass_int"].dtype, np.int32)
+    self.assertEqual(out_host["pass_bool"].dtype, np.bool_)
+
+    # JAX path: both `to_hf_impl` and `jax.eval_shape` match host dtypes.
+    jax_inputs = {k: jnp.asarray(v) for k, v in host_inputs.items()}
+    out_jax = hf_mapping.to_hf_impl(bf16_manifest, jax_inputs)
+    abstract = {
+        k: jax.ShapeDtypeStruct(v.shape, v.dtype) for k, v in jax_inputs.items()
+    }
+    out_shape = jax.eval_shape(
+        functools.partial(hf_mapping.to_hf_impl, bf16_manifest), abstract
+    )
+    for key in out_host:
+      self.assertEqual(out_jax[key].dtype, out_host[key].dtype)
+      self.assertEqual(out_shape[key].dtype, out_host[key].dtype)
+      self.assertEqual(out_shape[key].shape, out_host[key].shape)
+
+    # Passthrough-only manifest via with_default_float_dtype(None, "bfloat16").
+    passthrough = hf_mapping.with_default_float_dtype(None, "bfloat16")
+    assert passthrough is not None
+    self.assertEqual(passthrough["rules"], [])
+    self.assertEqual(passthrough["default_float_dtype"], "bfloat16")
+    out_pass = hf_mapping.apply_host_manifest(
+        passthrough,
+        {
+            "p_fp32": np.ones((2,), dtype=np.float32),
+            "p_int": np.array([1], dtype=np.int32),
+        },
+        drop_tied_targets=True,
+    )
+    self.assertEqual(out_pass["p_fp32"].dtype, np.dtype(jnp.bfloat16))
+    self.assertEqual(out_pass["p_int"].dtype, np.int32)
+
+    # invert_manifest drops default_float_dtype; WeightMappingSpec preserves it.
+    inverted = hf_mapping.invert_manifest(bf16_manifest)
+    self.assertNotIn("default_float_dtype", inverted)
+    spec = hf_mapping.WeightMappingSpec.from_dict(bf16_manifest)
+    self.assertEqual(spec.default_float_dtype, "bfloat16")
+    self.assertEqual(
+        hf_mapping.WeightMappingSpec.from_json(spec.to_json()), spec
+    )
+    with self.assertRaisesRegex(ValueError, "default_float_dtype"):
+      hf_mapping.parse_manifest({"rules": [], "default_float_dtype": "int32"})
 
 
 if __name__ == "__main__":

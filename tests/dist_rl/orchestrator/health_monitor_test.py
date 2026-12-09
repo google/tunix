@@ -15,6 +15,7 @@
 """Unit tests for concurrent heartbeat polling and executor lifecycle."""
 
 import concurrent.futures
+import threading
 from unittest import mock
 from absl.testing import absltest
 from tunix.dist_rl.common import datatypes
@@ -220,6 +221,96 @@ class HealthMonitorTest(absltest.TestCase):
     self.assertEqual(
         monitor._executor.submit(lambda: "clean").result(), "clean"
     )
+
+  def test_default_max_workers_polls_above_32_concurrently(self):
+    fleet_size = 40
+    barrier = threading.Barrier(fleet_size, timeout=5.0)
+    registry = worker_registry.WorkerRegistry()
+
+    def _heartbeat(method_name):
+      del method_name
+      barrier.wait()
+      return datatypes.HealthReport(state=WorkerState.READY)
+
+    for i in range(fleet_size):
+      handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+      handle.submit.side_effect = _heartbeat
+      registry.register_handle(f"w{i}", [datatypes.Role.ROLLOUT], handle)
+
+    with health_monitor.HealthMonitor(registry) as monitor:
+      reports = monitor.poll()
+
+    self.assertLen(reports, fleet_size)
+
+  def test_invalid_max_workers_raises(self):
+    registry = worker_registry.WorkerRegistry()
+    for bad_value in (0, -1):
+      with self.assertRaisesRegex(ValueError, "max_workers must be >= 1"):
+        health_monitor.HealthMonitor(registry, max_workers=bad_value)
+    for bad_type in (True, "4", 1.5):
+      with self.assertRaisesRegex(TypeError, "max_workers must be an int"):
+        health_monitor.HealthMonitor(
+            registry, max_workers=bad_type  # pytype: disable=wrong-arg-types
+        )
+
+  def _register_ready_workers(
+      self, registry: worker_registry.WorkerRegistry, count: int
+  ) -> None:
+    for i in range(count):
+      handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+      handle.submit.return_value = datatypes.HealthReport(
+          state=WorkerState.READY
+      )
+      registry.register_handle(f"w{i}", [datatypes.Role.ROLLOUT], handle)
+
+  def test_poll_warns_when_fleet_exceeds_max_workers(self):
+    registry = worker_registry.WorkerRegistry()
+    self._register_ready_workers(registry, 3)
+    interval_s = health_monitor._OVER_CAP_WARNING_INTERVAL_S
+
+    with mock.patch.object(
+        health_monitor.time, "monotonic", autospec=True
+    ) as monotonic:
+      with health_monitor.HealthMonitor(registry, max_workers=2) as monitor:
+        monotonic.return_value = 1000.0
+        with self.assertLogs(level="WARNING") as logs:
+          reports = monitor.poll()
+        # Rate-limited: a poll inside the interval does not warn again.
+        monotonic.return_value = 1000.0 + interval_s - 1.0
+        with self.assertNoLogs(level="WARNING"):
+          monitor.poll()
+        # Once the interval has passed, the next poll warns again.
+        monotonic.return_value = 1000.0 + interval_s
+        with self.assertLogs(level="WARNING") as rearmed_logs:
+          monitor.poll()
+
+    self.assertLen(reports, 3)
+    self.assertIn("3 workers exceed max_workers=2", logs.output[0])
+    self.assertIn("in 2 waves", logs.output[0])
+    self.assertIn("3 workers exceed max_workers=2", rearmed_logs.output[0])
+
+  def test_poll_does_not_warn_when_fleet_equals_max_workers(self):
+    registry = worker_registry.WorkerRegistry()
+    self._register_ready_workers(registry, 2)
+
+    with health_monitor.HealthMonitor(registry, max_workers=2) as monitor:
+      with self.assertNoLogs(level="WARNING"):
+        reports = monitor.poll()
+
+    self.assertLen(reports, 2)
+
+  def test_poll_does_not_warn_with_injected_executor(self):
+    registry = worker_registry.WorkerRegistry()
+    self._register_ready_workers(registry, 3)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+      monitor = health_monitor.HealthMonitor(
+          registry, max_workers=2, executor=executor
+      )
+      with self.assertNoLogs(level="WARNING"):
+        reports = monitor.poll()
+
+    self.assertLen(reports, 3)
 
 
 if __name__ == "__main__":

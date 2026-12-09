@@ -125,8 +125,8 @@ it with `@register_policy_loss_fn`.
 ```python
 from flax import nnx
 import jax.numpy as jnp
-from tunix.rl import common
-from tunix.rl.function_registry import register_policy_loss_fn
+from tunix.rl.algo.function_registry import register_policy_loss_fn
+from tunix.rl.common import train_common as common
 from tunix.sft import utils as sft_utils
 
 
@@ -194,8 +194,8 @@ performs custom weighted aggregation over a 2D `(num_prompts, num_reward_fns)`
 ```python
 from typing import Any, Dict, List
 import numpy as np
-from tunix.rl import function_registry
-from tunix.rl import reward_manager
+from tunix.rl.algo import function_registry
+from tunix.rl.algo import reward_manager
 
 
 @function_registry.register_reward_manager("my_custom_manager")

@@ -20,16 +20,20 @@
 #   1. A locally built wheel in $RAIDEN_WHEEL_DIR (see build_raiden_wheel.sh).
 #   2. The wheel pinned below.
 #
-# The pin lives here rather than in requirements/ because pip cannot install it:
-# the bucket enforces public access prevention, so the fetch needs Google Cloud
-# credentials that pip has no way to present. A requirements file would look
-# installable and fail with a bare 403.
+# Pinning an immutable direct URL with a SHA-256 checksum (rather than a package
+# name in requirements/) is deliberate. A package named `tpu-raiden-jax` exists
+# on public PyPI and is malicious: a dependency confusion implant that
+# exfiltrates environment variables on import. Resolving by name with
+# `--extra-index-url` lets pip prefer that copy whenever it advertises a higher
+# version. A direct URL with SHA-256 verification never consults a package index
+# at all.
 #
-# Pinning a URL rather than a package name is also deliberate. A package named
-# `tpu-raiden-jax` exists on public PyPI and is malicious: a dependency
-# confusion implant that exfiltrates environment variables on import. Resolving
-# by name with `--extra-index-url` lets pip prefer that copy whenever it
-# advertises a higher version. A direct URL never consults an index at all.
+# Going forward, pin wheels published to public PyPI
+# (https://pypi.org/project/tpu-sync-jax/) via their immutable
+# files.pythonhosted.org URL and matching SHA-256 so external contributors and
+# CI can install without private GCS credentials. Overriding RAIDEN_WHEEL_URL
+# with a GCS URL (`https://storage.googleapis.com/...` or `gs://...`) remains
+# supported for internal or pre-release wheels.
 #
 # Upstream renamed the project: the wheel is `tpu_sync_jax` (imported as
 # `tpu_sync`), formerly `tpu_raiden_jax`. See https://github.com/google/tpu-sync
@@ -37,7 +41,7 @@
 
 set -euo pipefail
 
-RAIDEN_WHEEL_URL=${RAIDEN_WHEEL_URL:-"https://storage.googleapis.com/tunix-ci-artifacts/raiden/tpu_sync_jax-0.0.1.dev20261020082529-0112-cp312-cp312-manylinux_2_31_x86_64.whl"}
+RAIDEN_WHEEL_URL=${RAIDEN_WHEEL_URL:-"https://files.pythonhosted.org/packages/49/44/f6a030ea27380d96528ca54b3d1e9f8dfd644dabdcdbeb113c7667a35613/tpu_sync_jax-0.0.1.dev20261020082529-0112-cp312-cp312-manylinux_2_31_x86_64.whl"}
 RAIDEN_WHEEL_SHA256=${RAIDEN_WHEEL_SHA256:-"ed62a4ff7830b8fd773f697642c3e41c8142598c4447c6b4012fa6bd4a93a40c"}
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -60,13 +64,17 @@ verify_install() {
 }
 
 compile_protos() {
-  echo "Compiling distributed runtime gRPC protobuf definitions..."
-  "${PIP[@]}" grpcio-tools
-
   local proto_dir="${ROOT_DIR}/tunix/dist_rl/distributed"
   if [[ ! -d "${proto_dir}" ]]; then
     proto_dir="${ROOT_DIR}/../tunix/dist_rl/distributed"
   fi
+  if [[ ! -d "${proto_dir}" ]]; then
+    echo "Skipping distributed protobuf compilation (source directory not present yet)."
+    return 0
+  fi
+
+  echo "Compiling distributed runtime gRPC protobuf definitions..."
+  "${PIP[@]}" grpcio-tools
   local base_dir
   base_dir=$(cd "${proto_dir}/../../.." && pwd)
 
@@ -90,7 +98,7 @@ if compgen -G "${RAIDEN_WHEEL_DIR}/*.whl" >/dev/null; then
   exit 0
 fi
 
-WHEEL_NAME=$(basename "${RAIDEN_WHEEL_URL}")
+WHEEL_NAME=$(basename "${RAIDEN_WHEEL_URL%%[?#]*}")
 DEST_DIR=$(mktemp -d)
 trap 'rm -rf "${DEST_DIR}"' EXIT
 DEST="${DEST_DIR}/${WHEEL_NAME}"
@@ -99,8 +107,22 @@ echo "Installing pinned Raiden wheel:"
 echo "  wheel:  ${WHEEL_NAME}"
 echo "  sha256: ${RAIDEN_WHEEL_SHA256}"
 
+is_gcs_url() {
+  [[ "${1}" == gs://* || "${1}" == https://storage.googleapis.com/* ]]
+}
+
 fetch_wheel() {
-  local gcs_uri="gs://${RAIDEN_WHEEL_URL#https://storage.googleapis.com/}"
+  if ! is_gcs_url "${RAIDEN_WHEEL_URL}"; then
+    echo "Fetching wheel from ${RAIDEN_WHEEL_URL}..."
+    curl -fsSL --proto '=https' --proto-redir '=https' -o "${DEST}" -- "${RAIDEN_WHEEL_URL}"
+    return $?
+  fi
+
+  local gcs_uri="${RAIDEN_WHEEL_URL}"
+  if [[ "${gcs_uri}" == https://storage.googleapis.com/* ]]; then
+    gcs_uri="gs://${gcs_uri#https://storage.googleapis.com/}"
+  fi
+  local https_url="https://storage.googleapis.com/${gcs_uri#gs://}"
 
   if command -v gcloud >/dev/null 2>&1; then
     echo "Fetching with gcloud from ${gcs_uri}..."
@@ -124,15 +146,16 @@ fetch_wheel() {
 
   if [[ -n "${token}" ]]; then
     echo "Fetching with an ambient GCE service-account token (${sa_email})..."
-    curl -fsSL -H "Authorization: Bearer ${token}" "${RAIDEN_WHEEL_URL}" -o "${DEST}" && return 0
+    curl -fsSL --proto '=https' --proto-redir '=https' -H "Authorization: Bearer ${token}" -o "${DEST}" -- "${https_url}" && return 0
   fi
 
   echo "Fetching unauthenticated..."
-  curl -fsSL "${RAIDEN_WHEEL_URL}" -o "${DEST}"
+  curl -fsSL --proto '=https' --proto-redir '=https' -o "${DEST}" -- "${https_url}"
 }
 
 if ! fetch_wheel; then
-  cat >&2 <<EOF
+  if is_gcs_url "${RAIDEN_WHEEL_URL}"; then
+    cat >&2 <<EOF
 
 Error: could not download the pinned Raiden wheel.
   ${RAIDEN_WHEEL_URL}
@@ -145,6 +168,17 @@ Cloud credentials with read access to it. Either:
   * build the wheel from source and drop it in ${RAIDEN_WHEEL_DIR}:
         bash scripts/build_raiden_wheel.sh
 EOF
+  else
+    cat >&2 <<EOF
+
+Error: could not download the pinned Raiden wheel.
+  ${RAIDEN_WHEEL_URL}
+
+Check network connectivity and the URL, or build the wheel from source and
+drop it in ${RAIDEN_WHEEL_DIR}:
+  bash scripts/build_raiden_wheel.sh
+EOF
+  fi
   exit 1
 fi
 

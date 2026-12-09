@@ -25,7 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 from unittest import mock
 from tunix.generate import utils
-from tunix.rl import reshard
+from tunix.utils import reshard
 
 
 PartitionSpec = sharding.PartitionSpec

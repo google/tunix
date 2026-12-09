@@ -21,7 +21,7 @@ from flax import nnx
 import jax
 import jaxtyping
 from tunix.generate import sampler
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.rl.rollout import base_rollout
 
 

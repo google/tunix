@@ -28,7 +28,6 @@ from typing import Any, Optional
 
 from absl.testing import absltest
 from flax import nnx
-import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -49,8 +48,8 @@ from tunix.dist_rl.worker import rollout_worker
 from tunix.dist_rl.worker import trainer_worker
 from tunix.generate import base_sampler
 from tunix.generate import utils as gen_utils
-from tunix.rl import reshard
 from tunix.tests import test_common
+from tunix.utils import reshard
 
 TrainingConfig = peft_trainer_v2.TrainingConfig
 PeftTrainer = peft_trainer_v2.PeftTrainer
@@ -118,7 +117,7 @@ class TensorMetadataTest(absltest.TestCase):
   def test_rejects_an_empty_name_or_invalid_shape(self):
     with self.assertRaisesRegex(ValueError, "name"):
       _tensor(name="")
-    for shape in ((), (8, 0), (-1, 4)):
+    for shape in ((), (8, 0), (-1, 4), (True, 4)):
       with self.subTest(shape=shape):
         with self.assertRaisesRegex(ValueError, "invalid shape"):
           _tensor(shape=shape)
@@ -132,8 +131,10 @@ class TensorMetadataTest(absltest.TestCase):
       _tensor(layout=(0,))
 
   def test_rejects_invalid_item_size_or_layer_index(self):
-    with self.assertRaisesRegex(ValueError, "item_size"):
-      _tensor(item_size=0)
+    for bad_item_size in (0, -2, True, False):
+      with self.subTest(item_size=bad_item_size):
+        with self.assertRaisesRegex(ValueError, "item_size"):
+          _tensor(item_size=bad_item_size)
     with self.assertRaisesRegex(ValueError, "layer_idx"):
       _tensor(layer_idx=-1)
 
@@ -193,8 +194,8 @@ class NeutralContractTest(absltest.TestCase):
     self.assertFalse(hasattr(weight_sync, "raiden_controller"))
     self.assertFalse(hasattr(weight_sync, "create_weight_synchronizer"))
 
-  def test_gcs_mode_and_artifact_metadata_roundtrip(self):
-    self.assertEqual(weight_sync.WeightSyncMode.GCS.value, "gcs")
+  def test_fs_mode_and_artifact_metadata_roundtrip(self):
+    self.assertEqual(weight_sync.WeightSyncMode.FS.value, "fs")
     with self.assertRaisesRegex(ValueError, "artifact_uri"):
       weight_sync.WorkUnitMetadata(
           unit=weight_sync.WorkUnitId("trainer"), artifact_uri="   "
@@ -212,6 +213,84 @@ class NeutralContractTest(absltest.TestCase):
     without_checksums = dataclasses.replace(meta, checksums=None)
     self.assertEqual(hash(meta), hash(without_checksums))
     self.assertNotEqual(meta, without_checksums)
+
+  def test_work_unit_metadata_auto_h2d_roundtrip_and_validation(self):
+    default_meta = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId("rollout")
+    )
+    self.assertIsNone(default_meta.auto_h2d)
+
+    for value in (None, False, True):
+      with self.subTest(auto_h2d=value):
+        raw = {"unit": {"job_name": "rollout"}}
+        if value is not None:
+          raw["auto_h2d"] = value
+        meta = weight_sync.dict_to_metadata(raw)
+        self.assertIs(meta.auto_h2d, value)
+        self.assertIsInstance(hash(meta), int)
+
+    for bad_value in ("false", 0, 1):
+      with self.subTest(bad_value=bad_value):
+        with self.assertRaisesRegex(TypeError, "auto_h2d"):
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("rollout"),
+              auto_h2d=bad_value,
+          )
+        with self.assertRaisesRegex(TypeError, "auto_h2d"):
+          weight_sync.dict_to_metadata(
+              {"unit": {"job_name": "rollout"}, "auto_h2d": bad_value}
+          )
+
+  def test_work_unit_metadata_validates_global_shape_and_item_size(self):
+    for bad_shape in ((), (-4,), (4, 0), (True,), (2.0,)):
+      with self.subTest(global_shape=bad_shape):
+        with self.assertRaisesRegex(ValueError, "global_shape"):
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("trainer"),
+              global_shape=bad_shape,
+          )
+        with self.assertRaisesRegex(ValueError, "global_shape"):
+          weight_sync.dict_to_metadata(
+              {"unit": {"job_name": "trainer"}, "global_shape": list(bad_shape)}
+          )
+
+    for bad_item_size in (0, -4, True, False, 2.5, "4"):
+      with self.subTest(item_size=bad_item_size):
+        with self.assertRaisesRegex(ValueError, "item_size"):
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("trainer"),
+              item_size=bad_item_size,
+          )
+        with self.assertRaisesRegex(ValueError, "item_size"):
+          weight_sync.dict_to_metadata(
+              {"unit": {"job_name": "trainer"}, "item_size": bad_item_size}
+          )
+        with self.assertRaisesRegex(ValueError, "item_size"):
+          weight_sync.dict_to_metadata({
+              "unit": {"job_name": "trainer"},
+              "variables": [{
+                  "name": "layer0",
+                  "shape": [4, 4],
+                  "mesh_shape": [1, 1],
+                  "layout": [1, 0],
+                  "item_size": bad_item_size,
+              }],
+          })
+        fake_var = type(
+            "_FakeVar",
+            (),
+            {
+                "name": "layer0",
+                "shape": (4, 4),
+                "mesh_shape": (1, 1),
+                "layout": (1, 0),
+                "item_size": bad_item_size,
+            },
+        )()
+        with self.assertRaisesRegex(ValueError, "item_size"):
+          weight_sync.dict_to_metadata(
+              {"unit": {"job_name": "trainer"}, "variables": [fake_var]}
+          )
 
 
 class MockVllmSampler(base_sampler.BaseSampler):
@@ -263,13 +342,6 @@ class MockVllmSampler(base_sampler.BaseSampler):
     del input_string
     return np.array([1, 2], dtype=np.int32)
 
-  def get_target_state(self) -> Any:
-    return jax.tree.map(
-        lambda x: nnx.Param(jax.ShapeDtypeStruct(shape=x.shape, dtype=x.dtype)),
-        self._transformer_state,
-        is_leaf=lambda x: isinstance(x, nnx.Variable),
-    )
-
   def pause(self, mode: str = "keep", *, clear_cache: bool = False) -> None:
     del mode, clear_cache
 
@@ -282,7 +354,9 @@ class MockVllmSampler(base_sampler.BaseSampler):
 
 def _to_flat_dict(state: Any) -> dict[str, Any]:
   if hasattr(state, "flat_state"):
-    return {".".join(str(p) for p in path): var for path, var in state.flat_state()}
+    return {
+        ".".join(str(p) for p in path): var for path, var in state.flat_state()
+    }
   return dict(state)
 
 
@@ -293,9 +367,7 @@ def _trainer_process_fn(
     target_state: Any,
 ):
   model_config = test_common.ModelConfig(**model_config_kwargs)
-  toy_trainer_model = test_common.ToyTransformer(
-      model_config, rngs=nnx.Rngs(0)
-  )
+  toy_trainer_model = test_common.ToyTransformer(model_config, rngs=nnx.Rngs(0))
   # Initialize any lazy module parameters
   toy_trainer_model(
       jnp.zeros((1, 4), dtype=jnp.int32), jnp.zeros((1, 4), dtype=jnp.int32)
@@ -769,7 +841,9 @@ class WeightSyncE2ETest(absltest.TestCase):
     )
 
     # Mutate trainer model weights
-    new_embedding = jnp.ones_like(self.toy_trainer_model.emb.embedding.value) * 99.0
+    new_embedding = (
+        jnp.ones_like(self.toy_trainer_model.emb.embedding.value) * 99.0
+    )
     self.toy_trainer_model.emb.embedding.value = new_embedding
 
     # Execute weight sync in IN_MEMORY mode
@@ -810,7 +884,9 @@ class WeightSyncE2ETest(absltest.TestCase):
     )
 
     # Mutate trainer model weights
-    new_embedding = jnp.ones_like(self.toy_trainer_model.emb.embedding.value) * 42.0
+    new_embedding = (
+        jnp.ones_like(self.toy_trainer_model.emb.embedding.value) * 42.0
+    )
     self.toy_trainer_model.emb.embedding.value = new_embedding
 
     # Execute weight sync in IN_MEMORY mode

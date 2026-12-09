@@ -27,14 +27,14 @@ import jax
 import numpy as np
 from tunix.common import datatypes
 from tunix.perf.experimental import constants as perf_constants
-from tunix.rl import algorithm_config as algo_config_lib
-from tunix.rl import common
-from tunix.rl import function_registry
 from tunix.rl import packing
-from tunix.rl import reward_manager
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import utils as rl_utils
-from tunix.rl.queue import data_queue as queue_lib
+from tunix.rl.algo import algorithm_config as algo_config_lib
+from tunix.rl.algo import function_registry
+from tunix.rl.algo import reward_manager
+from tunix.rl.common import train_common as common
+from tunix.rl.infra.queue import data_queue as queue_lib
 from tunix.sft import utils as sft_utils
 from tunix.utils import compat
 
@@ -119,6 +119,21 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     )
 
     self._training_config = self.rl_engine.cluster_config.training_config
+    if isinstance(self._training_config, rl_engine_lib.RLTrainingConfig):
+      if self._training_config.train_trajectory_micro_batch_size is not None:
+        raise ValueError(
+            "`train_trajectory_micro_batch_size` is only supported by"
+            " `AgenticRLLearner`."
+        )
+      if (
+          self._training_config.num_generations is not None
+          and self._training_config.num_generations != self._num_generations()
+      ):
+        raise ValueError(
+            "RLTrainingConfig num_generations"
+            f" ({self._training_config.num_generations}) must match the"
+            f" algorithm config ({self._num_generations()})."
+        )
     self._packing_enabled = rl_engine_lib.configs.is_sequence_packing_enabled(
         self._training_config
     )

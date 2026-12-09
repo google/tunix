@@ -1089,6 +1089,30 @@ def _write_file_in_chunks(
   return True
 
 
+def _sandbox_infra_error_types() -> tuple[type[BaseException], ...]:
+  """Returns infrastructure error types that must propagate out of grading."""
+  error_types: list[type[BaseException]] = []
+  try:
+    from agent_sandbox_rl import SandboxLostError  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+
+    if isinstance(SandboxLostError, type) and issubclass(
+        SandboxLostError, BaseException
+    ):
+      error_types.append(SandboxLostError)
+  except ImportError:
+    pass
+  try:
+    from kubernetes.client.exceptions import ApiException  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+
+    if isinstance(ApiException, type) and issubclass(
+        ApiException, BaseException
+    ):
+      error_types.append(ApiException)
+  except ImportError:
+    pass
+  return tuple(error_types)
+
+
 def evaluate_patch_in_fresh_container(
     eval_env: Any,
     patch: str,
@@ -1110,12 +1134,18 @@ def evaluate_patch_in_fresh_container(
   runtime_obj = getattr(eval_env, "runtime", None) or eval_env
   if runtime_obj is not None:
     original_container = getattr(
-        runtime_obj, "_target_container", sandbox_utils.RUNTIME_CONTAINER_NAME
+        runtime_obj,
+        "_target_container",
+        getattr(
+            runtime_obj, "_container", sandbox_utils.RUNTIME_CONTAINER_NAME
+        ),
     )
 
-  sandbox_utils.set_runtime_container(
-      eval_env, sandbox_utils.EVAL_CONTAINER_NAME
-  )
+  switched_container = original_container != sandbox_utils.EVAL_CONTAINER_NAME
+  if switched_container:
+    sandbox_utils.set_runtime_container(
+        eval_env, sandbox_utils.EVAL_CONTAINER_NAME
+    )
   try:
     runtime = getattr(eval_env, "runtime", None)
     if runtime is None or not hasattr(runtime, "run"):
@@ -1189,12 +1219,16 @@ def evaluate_patch_in_fresh_container(
     )
     return reward
   except Exception as e:  # pylint: disable=broad-exception-caught
+    infra_errors = _sandbox_infra_error_types()
+    if infra_errors and isinstance(e, infra_errors):
+      raise
     logging.warning(
         "[SWEEnv] Exception during fresh container evaluation: %s", e
     )
     return 0.0
   finally:
-    sandbox_utils.set_runtime_container(eval_env, original_container)
+    if switched_container:
+      sandbox_utils.set_runtime_container(eval_env, original_container)
 
 
 def _command_timed_out(result: Any, timeout: float, elapsed: float) -> bool:

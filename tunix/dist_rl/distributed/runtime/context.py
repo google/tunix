@@ -21,6 +21,7 @@ import sys
 from typing import Any
 
 from tunix.common import datatypes as common_datatypes
+from tunix.dist_rl.common import datatypes as dist_rl_datatypes
 from tunix.dist_rl.common import env_utils
 from tunix.dist_rl.common import execution_target
 
@@ -34,7 +35,9 @@ _TARGET_ENV_DEFAULTS: dict[
         ("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.85"),
     ),
     execution_target.TORCH_TPU: (
-        ("JAX_PLATFORMS", "cpu"),
+        # Do not force `JAX_PLATFORMS=cpu`: `vllm-torchtpu` traces Pallas TPU
+        # kernels via `pltpu.get_tpu_info()`, which fails when JAX is forced to
+        # CPU (`initialize_runtime(TORCH_TPU)` already skips JAX runtime init).
         ("PJRT_DEVICE", "TPU"),
     ),
 }
@@ -132,6 +135,20 @@ class ProcessContext:
           else importlib.import_module(mod_name)
       )
       preload.import_raiden()
+
+  def allocated_chips(self) -> int | None:
+    """Returns allocated physical chip count from `TUNIX_ALLOCATED_CHIPS`."""
+    raw = os.environ.get(dist_rl_datatypes.ALLOCATED_CHIPS_ENV, "").strip()
+    if not raw:
+      return None
+    try:
+      chips = int(raw, 10)
+    except ValueError as exc:
+      raise ValueError(
+          f"Invalid {dist_rl_datatypes.ALLOCATED_CHIPS_ENV}={raw!r}: expected"
+          " a non-negative integer."
+      ) from exc
+    return dist_rl_datatypes.validate_allocated_chips(chips)
 
   def initialize_runtime(
       self, target: execution_target.ExecutionTarget

@@ -32,7 +32,7 @@ from unittest import mock
 from absl.testing import absltest
 import jax
 import numpy as np
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 
 try:
   from flax import nnx

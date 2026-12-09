@@ -82,14 +82,27 @@ class DPCoordinator:
         max_model_len + self._scheduler_config.num_scheduler_steps,
         self._kv_cache_manager.page_size,
     )
-    if self._max_pages_per_seq > self._kv_cache_manager.num_device_pages:
-      raise ValueError(
-          f'A sequence of max_model_len={max_model_len} with'
-          f' num_scheduler_steps={self._scheduler_config.num_scheduler_steps} and'
-          f' page_size={self._kv_cache_manager.page_size} needs up to'
-          f' {self._max_pages_per_seq} pages, but the KV cache only has'
-          f' {self._kv_cache_manager.num_device_pages} device pages.'
-      )
+    device_pages_by_window = self._kv_cache_manager.device_pages_by_window
+    for window_size, num_device_pages in device_pages_by_window.items():
+      max_pages_per_seq = self._max_pages_per_seq
+      if window_size is not None:
+        max_pages_per_seq = min(
+            max_pages_per_seq,
+            utils.max_window_pages_per_seq(
+                self._scheduler_config,
+                window_size,
+                self._kv_cache_manager.page_size,
+            ),
+        )
+      if max_pages_per_seq > num_device_pages:
+        raise ValueError(
+            f'A sequence of max_model_len={max_model_len} with'
+            f' num_scheduler_steps={self._scheduler_config.num_scheduler_steps}'
+            f' and page_size={self._kv_cache_manager.page_size} needs up to'
+            f' {max_pages_per_seq} pages of each cache with'
+            f' window_size={window_size}, but they only have'
+            f' {num_device_pages} device pages.'
+        )
 
     # Requests submitted since the last step, in submission order.
     self._queued_requests: list[request_lib.RequestState] = []
@@ -183,6 +196,8 @@ class DPCoordinator:
       generated_tokens: np.ndarray,
       logits: np.ndarray | None = None,
       logprobs: np.ndarray | None = None,
+      top_token_ids: np.ndarray | None = None,
+      top_logprobs: np.ndarray | None = None,
   ) -> list[request_lib.RequestState]:
     """Updates request state based on a sampler output and returns completed requests."""
     i, j, k = distribution
@@ -199,6 +214,8 @@ class DPCoordinator:
           generated_tokens[row],
           logits[row] if logits is not None else None,
           logprobs[row] if logprobs is not None else None,
+          top_token_ids[row] if top_token_ids is not None else None,
+          top_logprobs[row] if top_logprobs is not None else None,
       )
 
       if req.is_done:
@@ -215,6 +232,8 @@ class DPCoordinator:
       generated_tokens: np.ndarray,
       logits: np.ndarray | None = None,
       logprobs: np.ndarray | None = None,
+      top_token_ids: np.ndarray | None = None,
+      top_logprobs: np.ndarray | None = None,
   ) -> None:
     """Updates request state based on a sampler output."""
     num_steps = self._scheduler_config.num_scheduler_steps
@@ -258,8 +277,14 @@ class DPCoordinator:
     req.token_ids.extend(new_tokens)
     if logprobs is not None:
       req.logprobs.extend(logprobs[:num_added])
+    # Copy the kept rows so the views appended below do not keep the whole
+    # step's host buffer alive.
+    if top_token_ids is not None:
+      req.top_token_ids.extend(top_token_ids[:num_added].copy())
+    if top_logprobs is not None:
+      req.top_logprobs.extend(top_logprobs[:num_added].copy())
     if logits is not None:
-      req.logits.extend(logits[:num_added])
+      req.logits.extend(logits[:num_added].copy())
 
     if req.is_done:
       req.num_in_flight_tokens = 0

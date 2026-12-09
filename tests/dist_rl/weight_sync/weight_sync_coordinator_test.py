@@ -34,15 +34,24 @@ import threading
 import time
 from typing import Any, Mapping, Optional, Sequence
 import unittest
+from unittest import mock
 
 from absl.testing import absltest
+from opentelemetry.sdk import _logs as sdk_logs
+from opentelemetry.sdk import metrics as sdk_metrics
+from opentelemetry.sdk._logs import export as sdk_logs_export
+from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.orchestrator import worker_registry
+from tunix.dist_rl.testing import otel_testing
 from tunix.dist_rl.testing import worker_registry_testing
+from tunix.dist_rl.weight_sync import basic_handler
 
 try:
-  from tunix.dist_rl.weight_sync import weight_sync
-  from tunix.dist_rl.weight_sync import weight_sync_coordinator
+  from tunix.dist_rl.weight_sync import fs_handler  # pylint: disable=g-import-not-at-top
+  from tunix.dist_rl.weight_sync import weight_sync  # pylint: disable=g-import-not-at-top
+  from tunix.dist_rl.weight_sync import weight_sync_coordinator  # pylint: disable=g-import-not-at-top
 except ImportError:
   raise unittest.SkipTest("tpu_raiden is required")
 
@@ -169,6 +178,7 @@ class FakeDestination:
       raise_after_complete_once: Optional[str] = None,
       status_unreachable: bool = False,
       transport_mode: Optional[str] = None,
+      auto_h2d: Optional[bool] = None,
   ):
     self._info = datatypes.WorkerInfo(
         worker_id=worker_id, roles=frozenset({datatypes.Role.ROLLOUT.value})
@@ -178,6 +188,7 @@ class FakeDestination:
     self._global_shape = global_shape
     self._item_size = item_size
     self._transport_mode = transport_mode
+    self._auto_h2d = auto_h2d
     self._fail_on = fail_on
     self._fail_persistently = fail_persistently
     self._failed_once: set[str] = set()
@@ -200,10 +211,12 @@ class FakeDestination:
     self.staging: Optional[list[float]] = None
     self.host_staging: Optional[list[float]] = None
     self.admitting = True
+    self.admitting_at_transfer: Optional[bool] = None
     self.kv_cache = True
     self.bound = False
     self.port = 0
     self.bind_calls = 0
+    self.status_calls = 0
     self._port_base = 30000
     self.tracker = weight_sync_coordinator.WorkerRoundTracker()
 
@@ -220,6 +233,7 @@ class FakeDestination:
 
   def receive(self, pattern: list[float]) -> None:
     """Called by the fake handler: bytes landing in host staging."""
+    self.admitting_at_transfer = self.admitting
     self.host_staging = list(pattern)
 
   def _maybe_fail(self, phase: str) -> None:
@@ -259,6 +273,7 @@ class FakeDestination:
               control_plane_rpc_address=f"10.0.0.2:{self.port + 500}",
               variables=self._variables,
               transport_mode=self._transport_mode,
+              auto_h2d=self._auto_h2d,
           )
       ]
     return [
@@ -271,6 +286,7 @@ class FakeDestination:
             layout=(0,),
             item_size=self._item_size,
             transport_mode=self._transport_mode,
+            auto_h2d=self._auto_h2d,
         )
     ]
 
@@ -338,6 +354,7 @@ class FakeDestination:
     self.tracker.complete(sync_request, "aborted")
 
   async def get_weight_sync_status(self):
+    self.status_calls += 1
     if self._status_unreachable:
       raise ConnectionResetError(f"{self._info.worker_id}: status unreachable")
     if self._round_report_sequence:
@@ -353,6 +370,10 @@ class FakeHandler(weight_sync.WeightSyncHandler):
   """Records registrations and transfers; moves the wire pattern on transfer."""
 
   transfers_from_staged_copy = True
+
+  @property
+  def mode(self) -> weight_sync.WeightSyncMode:
+    return weight_sync.WeightSyncMode.IN_MEMORY
 
   def __init__(self, wire: Wire, log: list[str]):
     self._wire = wire
@@ -412,11 +433,19 @@ class CoordinatorTestBase(absltest.TestCase):
       *destinations: FakeDestination,
       sources=None,
       timeouts=None,
+      auto_h2d: bool = True,
+      first_uuid: int = 1,
+      handler: weight_sync.WeightSyncHandler | None = None,
+      meter_provider: sdk_metrics.MeterProvider | None = None,
+      otel_logger_provider=None,
   ):
     self.log: list[str] = []
     self.wire = Wire()
-    self.handler = FakeHandler(self.wire, self.log)
-    self.handler.attach(*destinations)
+    if handler is None:
+      self.handler = FakeHandler(self.wire, self.log)
+      self.handler.attach(*destinations)
+    else:
+      self.handler = handler
     self.registry = worker_registry.WorkerRegistry()
     if sources is None:
       sources = [FakeSource("trainer", self.wire, self.log)]
@@ -440,7 +469,11 @@ class CoordinatorTestBase(absltest.TestCase):
         registry=self.registry,
         handler=self.handler,
         controller_id="test-controller",
+        first_uuid=first_uuid,
         timeouts=timeouts or FAST_TIMEOUTS,
+        auto_h2d=auto_h2d,
+        meter_provider=meter_provider,
+        otel_logger_provider=otel_logger_provider,
     )
     return self.coordinator
 
@@ -754,8 +787,8 @@ class ManifestPreflightTest(CoordinatorTestBase):
     # Source staging is still released on this exit path.
     self.assertEqual(self.sources[0].release_calls, 1)
 
-  def test_asymmetric_transport_mode_ffi_to_tcp_succeeds(self):
-    dest = FakeDestination("sampler", [], transport_mode="tcp")
+  def test_asymmetric_transport_mode_ffi_to_basic_succeeds(self):
+    dest = FakeDestination("sampler", [], transport_mode="basic")
     source = FakeSource("trainer", Wire(), [], transport_mode="ffi")
     self.make(dest, sources=[source])
 
@@ -2083,6 +2116,19 @@ class DestinationStatusFilterTest(CoordinatorTestBase):
         },
     )
 
+  def test_create_default_handler_returns_basic_handler_for_basic_mode(self):
+    for mode in (
+        weight_sync.WeightSyncMode.BASIC,
+        "basic",
+        "BASIC",
+    ):
+      with self.subTest(mode=mode):
+        handler = weight_sync_coordinator.create_default_handler(mode)
+        self.assertIsInstance(
+            handler,
+            basic_handler.BasicWeightSyncHandler,
+        )
+
   def test_create_default_handler_returns_null_handler_for_none_and_rejects_invalid_modes(
       self,
   ):
@@ -2100,8 +2146,16 @@ class DestinationStatusFilterTest(CoordinatorTestBase):
             weight_sync_coordinator.NullHandler,
         )
     for mode in (
-        weight_sync.WeightSyncMode.IN_MEMORY,
         weight_sync.WeightSyncMode.FS,
+        "fs",
+    ):
+      with self.subTest(mode=mode):
+        self.assertIsInstance(
+            weight_sync_coordinator.create_default_handler(mode),
+            fs_handler.FSHandler,
+        )
+    for mode in (
+        weight_sync.WeightSyncMode.IN_MEMORY,
         weight_sync.WeightSyncMode.NCCL,
     ):
       with self.subTest(mode=mode.value):
@@ -2111,6 +2165,908 @@ class DestinationStatusFilterTest(CoordinatorTestBase):
       with self.subTest(invalid_mode=invalid_mode):
         with self.assertRaisesRegex(ValueError, "Unknown weight sync mode"):
           weight_sync_coordinator.create_default_handler(invalid_mode)
+
+
+class DeferredH2dCoordinatorTest(CoordinatorTestBase):
+  """Tests for auto_h2d=False (transfer before pre_weight_sync)."""
+
+  def test_init_validates_auto_h2d_and_first_uuid(self):
+    dest = FakeDestination("s1", [], auto_h2d=False)
+    self.make(dest, auto_h2d=False)
+    self.assertFalse(self.coordinator.auto_h2d)
+
+    for bad_flag in (1, 0, "false", None):
+      with self.subTest(auto_h2d=bad_flag):
+        with self.assertRaisesRegex(TypeError, "auto_h2d must be a bool"):
+          weight_sync_coordinator.WeightSyncCoordinator(
+              registry=self.registry,
+              handler=self.handler,
+              auto_h2d=bad_flag,
+          )
+
+    for bad_uuid in (0, -1, True, 1.5, "1"):
+      with self.subTest(first_uuid=bad_uuid):
+        with self.assertRaisesRegex(
+            ValueError, "auto_h2d=False requires an integer first_uuid > 0"
+        ):
+          weight_sync_coordinator.WeightSyncCoordinator(
+              registry=self.registry,
+              handler=self.handler,
+              first_uuid=bad_uuid,
+              auto_h2d=False,
+          )
+
+  def test_transfer_runs_before_pre_while_destinations_admit_then_commits(self):
+    d1 = FakeDestination("s1", [], auto_h2d=False)
+    d2 = FakeDestination("s2", [], auto_h2d=False)
+    self.make(d1, d2, auto_h2d=False)
+
+    result = self.sync(policy_version=2)
+
+    self.assertTrue(result.success)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    for d in (d1, d2):
+      self.assertEqual(d.serving, expected_pattern(2))
+      self.assertTrue(d.admitting)
+      self.assertTrue(d.kv_cache)
+      self.assertIs(d.admitting_at_transfer, True)
+
+    transfer_idx = self.log.index("transfer")
+    for wid in ("s1", "s2"):
+      pre_idx = self.log.index(f"{wid}:pre")
+      sync_idx = self.log.index(f"{wid}:sync")
+      post_idx = self.log.index(f"{wid}:post")
+      self.assertLess(transfer_idx, pre_idx)
+      self.assertLess(pre_idx, sync_idx)
+      self.assertLess(sync_idx, post_idx)
+
+  def test_transfer_failure_before_pre_aborts_without_downtime(self):
+    for mode in ("result_false", "exception"):
+      with self.subTest(mode=mode):
+        d1 = FakeDestination("s1", [], auto_h2d=False)
+        d2 = FakeDestination("s2", [], auto_h2d=False)
+        self.make(d1, d2, auto_h2d=False)
+        if mode == "result_false":
+          self.handler.result_success = False
+          self.handler.result_message = "link down"
+        else:
+          self.handler.raise_on_transfer = RuntimeError("transport error")
+
+        with self.assertRaises(WeightSyncError) as ctx:
+          self.sync(policy_version=1)
+
+        self.assertIs(ctx.exception.result.state, RoundState.ABORTED)
+        self.assertIsNone(self.coordinator.poisoned)
+        self.assertEqual(self.sources[0].release_calls, 1)
+        self.assertEmpty(ctx.exception.result.workers)
+        for d in (d1, d2):
+          self.assertTrue(d.admitting)
+          self.assertTrue(d.kv_cache)
+          self.assertEqual(d.serving, [0.0] * 4)
+          self.assertEqual(d.status_calls, 0)
+          self.assertNotIn("pre", self.phases(d.info().worker_id))
+          self.assertNotIn("abort", self.phases(d.info().worker_id))
+
+  def test_transfer_timeout_and_unknown_outcome_before_pre_poisons(self):
+    for mode in ("timeout", "unknown_error"):
+      with self.subTest(mode=mode):
+        dest = FakeDestination("s1", [], auto_h2d=False)
+        timeouts = (
+            dataclasses.replace(FAST_TIMEOUTS, transfer=0.05)
+            if mode == "timeout"
+            else FAST_TIMEOUTS
+        )
+        self.make(dest, timeouts=timeouts, auto_h2d=False)
+        if mode == "timeout":
+          self.handler.transfer_delay = 0.2
+        else:
+          self.handler.raise_on_transfer = (
+              weight_sync.TransferOutcomeUnknownError("reply lost")
+          )
+
+        with self.assertRaises(WeightSyncError) as ctx:
+          self.sync(policy_version=1)
+
+        self.assertIs(
+            ctx.exception.result.state, RoundState.UNKNOWN_TRANSFER_STATE
+        )
+        self.assertIsNotNone(self.coordinator.poisoned)
+        self.assertEqual(self.sources[0].release_calls, 0)
+        self.assertTrue(dest.admitting)
+        self.assertEqual(dest.status_calls, 0)
+        self.assertNotIn("pre", self.phases("s1"))
+        self.assertNotIn("abort", self.phases("s1"))
+        self.assertLen(ctx.exception.result.workers, 1)
+        report = ctx.exception.result.workers[0]
+        self.assertEqual(report.worker_id, "s1")
+        self.assertEqual(report.phase, "unknown")
+        self.assertEqual(report.error, "transfer timed out")
+        self.assertTrue(report.needs_restart)
+
+  def test_cancellation_during_transfer_before_pre_poisons_and_keeps_source(
+      self,
+  ):
+    dest = FakeDestination("s1", [], auto_h2d=False)
+    self.make(dest, auto_h2d=False)
+    transfer_entered = threading.Event()
+    transfer_release = threading.Event()
+    original_transfer = self.handler.transfer
+
+    def _blocking_transfer(*args, **kwargs):
+      transfer_entered.set()
+      transfer_release.wait(timeout=5.0)
+      return original_transfer(*args, **kwargs)
+
+    self.handler.transfer = _blocking_transfer
+
+    async def _run():
+      task = asyncio.create_task(self.coordinator.sync(1))
+      await asyncio.to_thread(transfer_entered.wait, 5.0)
+      task.cancel()
+      try:
+        with self.assertRaises(asyncio.CancelledError):
+          await task
+      finally:
+        transfer_release.set()
+
+    asyncio.run(_run())
+    self.assertIsNotNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 0)
+    self.assertNotIn("pre", self.phases("s1"))
+    self.assertNotIn("abort", self.phases("s1"))
+
+  def test_cancellation_during_pre_after_transfer_aborts_cleanly(self):
+    async def _run():
+      pre_gate = asyncio.Event()
+      pre_await = asyncio.Event()
+      d1 = FakeDestination(
+          "s1", [], auto_h2d=False, pre_gate=pre_gate, pre_await=pre_await
+      )
+      d2 = FakeDestination("s2", [], auto_h2d=False)
+      self.make(d1, d2, auto_h2d=False)
+
+      task = asyncio.create_task(self.coordinator.sync(1))
+      await asyncio.wait_for(pre_gate.wait(), timeout=5.0)
+      await asyncio.sleep(0)
+      self.assertIn("transfer", self.log)
+      self.assertFalse(d1.admitting)
+
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+      return d1, d2
+
+    d1, d2 = asyncio.run(_run())
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+    for d in (d1, d2):
+      self.assertTrue(d.admitting)
+      self.assertTrue(d.kv_cache)
+      self.assertEqual(d.serving, [0.0] * 4)
+      self.assertIn("abort", self.phases(d.info().worker_id))
+
+    # Clear the test-only pause hooks and verify a follow-up round commits.
+    d1._pre_gate = None  # pylint: disable=protected-access
+    d1._pre_await = None  # pylint: disable=protected-access
+    result = self.sync(policy_version=2)
+    self.assertTrue(result.success)
+    self.assertEqual(d1.serving, expected_pattern(2))
+    self.assertEqual(d2.serving, expected_pattern(2))
+
+  def test_pre_failure_after_transfer_rolls_back_and_allows_retry(self):
+    d1 = FakeDestination("s1", [], auto_h2d=False, fail_on="pre")
+    d2 = FakeDestination("s2", [], auto_h2d=False)
+    self.make(d1, d2, auto_h2d=False)
+
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    self.assertIs(ctx.exception.result.state, RoundState.ABORTED)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual(self.sources[0].release_calls, 1)
+    self.assertIn("transfer", self.log)
+    for d in (d1, d2):
+      self.assertTrue(d.admitting)
+      self.assertTrue(d.kv_cache)
+      self.assertEqual(d.serving, [0.0] * 4)
+      self.assertIn("abort", self.phases(d.info().worker_id))
+
+    result = self.sync(policy_version=2)
+    self.assertTrue(result.success)
+    self.assertEqual(d1.serving, expected_pattern(2))
+    self.assertEqual(d2.serving, expected_pattern(2))
+
+  def test_preflight_rejects_unconfirmed_auto_h2d_before_registration(self):
+    cases = (
+        ("auto_h2d_true", [FakeDestination("s1", [], auto_h2d=True)]),
+        ("auto_h2d_none", [FakeDestination("s1", [], auto_h2d=None)]),
+        (
+            "mixed_fleet",
+            [
+                FakeDestination("s1", [], auto_h2d=False),
+                FakeDestination("s2", [], auto_h2d=True),
+            ],
+        ),
+    )
+    for name, dests in cases:
+      with self.subTest(case=name):
+        self.make(*dests, auto_h2d=False)
+        with self.assertRaises(WeightSyncError) as ctx:
+          self.sync(policy_version=1)
+
+        result = ctx.exception.result
+        self.assertIs(result.state, RoundState.PREPARING)
+        self.assertIsNone(self.coordinator.poisoned)
+        self.assertEmpty(self.handler.registered)
+        self.assertEmpty(self.handler.transfers)
+        self.assertEqual(self.sources[0].release_calls, 1)
+        self.assertTrue(any("auto_h2d" in f for f in result.failures))
+        for d in dests:
+          self.assertTrue(d.admitting)
+          self.assertNotIn("pre", self.phases(d.info().worker_id))
+          self.assertNotIn("abort", self.phases(d.info().worker_id))
+
+
+class CoordinatorOtelMetricsTest(CoordinatorTestBase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_metrics_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_handler_mode_properties(self):
+    self.assertIs(
+        weight_sync_coordinator.NullHandler().mode,
+        weight_sync.WeightSyncMode.NOOP,
+    )
+    self.assertIs(
+        FakeHandler(Wire(), []).mode,
+        weight_sync.WeightSyncMode.IN_MEMORY,
+    )
+    self.assertEqual(
+        otel_registry.WEIGHT_SYNC_MODES,
+        tuple(mode.value for mode in weight_sync.WeightSyncMode),
+    )
+
+    class _MissingModeHandler(weight_sync.WeightSyncHandler):
+
+      def register_work_unit(self, metadata):
+        del metadata
+
+      def transfer(self, src_units, dst_units, req_id=None, generation=None):
+        del src_units, dst_units, req_id, generation
+        return weight_sync.TransferResult(req_id="", success=True)
+
+    with self.assertRaisesRegex(TypeError, "mode"):
+      _MissingModeHandler()
+
+  def test_committed_round_emits_all_phases_and_deduplicated_bytes(self):
+    variables = (
+        weight_sync.TensorMetadata(
+            name="layer0.w",
+            shape=(4, 8),
+            mesh_shape=(1, 1),
+            layout=(1, 0),
+            item_size=2,
+        ),
+        weight_sync.TensorMetadata(
+            name="layer1.w",
+            shape=(16,),
+            mesh_shape=(1,),
+            layout=(0,),
+            item_size=4,
+        ),
+    )
+    expected_bytes = 4 * 8 * 2 + 16 * 4  # 128 bytes across 2 hosts (not 256)
+    for auto_h2d in (True, False):
+      with self.subTest(auto_h2d=auto_h2d):
+        reader = sdk_metrics_export.InMemoryMetricReader()
+        provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+        self.addCleanup(provider.shutdown)
+        src = FakeSource("trainer", Wire(), [], hosts=2, variables=variables)
+        dst = FakeDestination(
+            "sampler", [], variables=variables, auto_h2d=auto_h2d
+        )
+        self.make(
+            dst, sources=[src], auto_h2d=auto_h2d, meter_provider=provider
+        )
+
+        result = self.sync(policy_version=1)
+        self.assertTrue(result.success)
+
+        collected = otel_testing.collect_metrics(reader)
+        auto_str = "true" if auto_h2d else "false"
+        phase_points = collected[otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name]
+        recorded_phases = {attrs["phase"] for _, _, attrs in phase_points}
+        self.assertEqual(recorded_phases, set(otel_registry.WEIGHT_SYNC_PHASES))
+        for val, cnt, attrs in phase_points:
+          self.assertEqual(attrs["mode"], "in_memory")
+          self.assertEqual(attrs["auto_h2d"], auto_str)
+          self.assertEqual(cnt, 1)
+          self.assertGreaterEqual(val, 0.0)
+
+        self.assertEqual(
+            collected[otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name],
+            [(
+                expected_bytes,
+                None,
+                {"mode": "in_memory", "auto_h2d": auto_str},
+            )],
+        )
+
+  def test_noop_handlers_record_noop_phases_without_bytes(self):
+    variables = (
+        weight_sync.TensorMetadata(
+            name="layer0.w",
+            shape=(8, 8),
+            mesh_shape=(1, 1),
+            layout=(1, 0),
+            item_size=2,
+        ),
+    )
+
+    class _CustomNoopHandler(weight_sync.WeightSyncHandler):
+
+      @property
+      def mode(self) -> weight_sync.WeightSyncMode:
+        return weight_sync.WeightSyncMode.NOOP
+
+      def register_work_unit(self, metadata):
+        del metadata
+
+      def transfer(self, src_units, dst_units, req_id=None, generation=None):
+        del src_units, dst_units, generation
+        return weight_sync.TransferResult(req_id=req_id or "", success=True)
+
+    for label, handler_factory in (
+        ("null_handler", weight_sync_coordinator.NullHandler),
+        ("custom_noop_handler", _CustomNoopHandler),
+    ):
+      with self.subTest(handler=label):
+        reader = sdk_metrics_export.InMemoryMetricReader()
+        provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+        self.addCleanup(provider.shutdown)
+        src = FakeSource("trainer", Wire(), [], variables=variables)
+        dst = FakeDestination(
+            "sampler", [], variables=variables, auto_h2d=False
+        )
+        # Noop handlers move no bytes; pre-stage so FakeDestination.weight_sync
+        # completes the protocol without failing its staging assertion.
+        dst.host_staging = [0.0]
+        self.make(
+            dst,
+            sources=[src],
+            auto_h2d=False,
+            handler=handler_factory(),
+            meter_provider=provider,
+        )
+
+        result = self.sync(policy_version=1)
+        self.assertTrue(result.success)
+
+        collected = otel_testing.collect_metrics(reader)
+        phase_points = collected[otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name]
+        self.assertEqual(
+            {attrs["phase"] for _, _, attrs in phase_points},
+            set(otel_registry.WEIGHT_SYNC_PHASES),
+        )
+        for _, _, attrs in phase_points:
+          self.assertEqual(attrs["mode"], "noop")
+          self.assertEqual(attrs["auto_h2d"], "false")
+        self.assertNotIn(
+            otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name, collected
+        )
+
+  def test_failed_transfer_records_transfer_phase_and_omits_bytes(self):
+    dst = FakeDestination("sampler", [])
+    self.make(dst, meter_provider=self.provider)
+    self.handler.result_success = False
+    self.handler.result_message = "link down"
+
+    with self.assertRaises(WeightSyncError):
+      self.sync(policy_version=1)
+
+    collected = otel_testing.collect_metrics(self.reader)
+    phases = {
+        attrs["phase"]
+        for _, _, attrs in collected[
+            otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name
+        ]
+    }
+    self.assertEqual(
+        phases,
+        {"source_prepare", "register", "pre", "transfer", "release", "total"},
+    )
+    self.assertNotIn(otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name, collected)
+
+  def test_timed_out_transfer_omits_release_and_bytes(self):
+    dst = FakeDestination("sampler", [])
+    timeouts = dataclasses.replace(FAST_TIMEOUTS, transfer=0.05)
+    self.make(dst, timeouts=timeouts, meter_provider=self.provider)
+    self.handler.transfer_delay = 0.4
+
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertIs(ctx.exception.result.state, RoundState.UNKNOWN_TRANSFER_STATE)
+
+    collected = otel_testing.collect_metrics(self.reader)
+    phases = {
+        attrs["phase"]
+        for _, _, attrs in collected[
+            otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name
+        ]
+    }
+    self.assertEqual(
+        phases, {"source_prepare", "register", "pre", "transfer", "total"}
+    )
+    self.assertNotIn("release", phases)
+    self.assertNotIn(otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name, collected)
+
+  def test_source_prepare_failure_skips_register_phase(self):
+    dst = FakeDestination("sampler", [])
+    self.make(dst, meter_provider=self.provider)
+
+    async def _fail_prepare(sync_request=None, **kwargs):
+      del sync_request, kwargs
+      raise RuntimeError("d2h failed")
+
+    self.sources[0].prepare_weight_sync = _fail_prepare
+    with self.assertRaises(WeightSyncError):
+      self.sync(policy_version=1)
+
+    collected = otel_testing.collect_metrics(self.reader)
+    phases = {
+        attrs["phase"]
+        for _, _, attrs in collected[
+            otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name
+        ]
+    }
+    self.assertEqual(phases, {"source_prepare", "release", "total"})
+    self.assertNotIn(otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name, collected)
+
+  def test_preflight_failure_records_register_without_transfer_or_bytes(self):
+    src_vars = (
+        weight_sync.TensorMetadata(
+            name="layer0.w",
+            shape=(4, 8),
+            mesh_shape=(1, 1),
+            layout=(1, 0),
+            item_size=2,
+        ),
+    )
+    dst_vars = (
+        weight_sync.TensorMetadata(
+            name="layer0.w",
+            shape=(4, 16),
+            mesh_shape=(1, 1),
+            layout=(1, 0),
+            item_size=2,
+        ),
+    )
+    src = FakeSource("trainer", Wire(), [], variables=src_vars)
+    dst = FakeDestination("sampler", [], variables=dst_vars)
+    self.make(dst, sources=[src], meter_provider=self.provider)
+    phases_at_release: set[str] = set()
+    orig_release = src.release_weight_sync
+
+    async def _release_and_snapshot(sync_request=None, **kwargs):
+      collected_now = otel_testing.collect_metrics(self.reader)
+      phases_at_release.update(
+          attrs["phase"]
+          for _, _, attrs in collected_now[
+              otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name
+          ]
+      )
+      return await orig_release(sync_request=sync_request, **kwargs)
+
+    src.release_weight_sync = _release_and_snapshot
+
+    with self.assertRaises(WeightSyncError):
+      self.sync(policy_version=1)
+
+    # `register` must close in `finally:` before source release runs so
+    # release RPC latency never leaks into the `register` phase histogram.
+    self.assertEqual(phases_at_release, {"source_prepare", "register"})
+    collected = otel_testing.collect_metrics(self.reader)
+    phases = {
+        attrs["phase"]
+        for _, _, attrs in collected[
+            otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name
+        ]
+    }
+    self.assertEqual(phases, {"source_prepare", "register", "release", "total"})
+    self.assertNotIn(otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name, collected)
+
+  def test_h2d_failure_records_h2d_phase_and_keeps_transfer_bytes(self):
+    variables = (
+        weight_sync.TensorMetadata(
+            name="layer0.w",
+            shape=(4, 8),
+            mesh_shape=(1, 1),
+            layout=(1, 0),
+            item_size=2,
+        ),
+    )
+    src = FakeSource("trainer", Wire(), [], variables=variables)
+    dst = FakeDestination(
+        "sampler", [], variables=variables, fail_on="weight_sync"
+    )
+    self.make(dst, sources=[src], meter_provider=self.provider)
+
+    with self.assertRaises(WeightSyncError):
+      self.sync(policy_version=1)
+
+    collected = otel_testing.collect_metrics(self.reader)
+    phases = {
+        attrs["phase"]
+        for _, _, attrs in collected[
+            otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name
+        ]
+    }
+    self.assertEqual(
+        phases,
+        {
+            "source_prepare",
+            "register",
+            "pre",
+            "transfer",
+            "h2d",
+            "release",
+            "total",
+        },
+    )
+    self.assertEqual(
+        collected[otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name],
+        [(64, None, {"mode": "in_memory", "auto_h2d": "true"})],
+    )
+
+  def test_deferred_h2d_transfer_failure_omits_pre_and_bytes(self):
+    dst = FakeDestination("sampler", [], auto_h2d=False)
+    self.make(dst, auto_h2d=False, meter_provider=self.provider)
+    self.handler.result_success = False
+    self.handler.result_message = "h2h failed"
+
+    with self.assertRaises(WeightSyncError):
+      self.sync(policy_version=1)
+
+    collected = otel_testing.collect_metrics(self.reader)
+    phases = {
+        attrs["phase"]
+        for _, _, attrs in collected[
+            otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name
+        ]
+    }
+    self.assertEqual(
+        phases, {"source_prepare", "register", "transfer", "release", "total"}
+    )
+    self.assertNotIn("pre", phases)
+    self.assertNotIn(otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name, collected)
+
+  def test_telemetry_exceptions_during_transfer_and_h2d_do_not_abort_round(
+      self,
+  ):
+    dst = FakeDestination("sampler", [])
+    self.make(dst, meter_provider=self.provider)
+    otel_emitter = self.coordinator._otel  # pylint: disable=protected-access
+    orig_record = otel_emitter._phase_sec.record  # pylint: disable=protected-access
+
+    def _fail_on_h2d(amount, attributes=None, context=None):
+      if attributes and attributes.get("phase") == "h2d":
+        raise RuntimeError("h2d histogram exporter failed")
+      return orig_record(amount, attributes=attributes, context=context)
+
+    with (
+        mock.patch.object(
+            otel_emitter._bytes_total,  # pylint: disable=protected-access
+            "add",
+            autospec=True,
+            side_effect=RuntimeError("bytes exporter failed"),
+        ),
+        mock.patch.object(
+            otel_emitter._phase_sec,  # pylint: disable=protected-access
+            "record",
+            autospec=True,
+            side_effect=_fail_on_h2d,
+        ),
+    ):
+      with self.assertLogs(level="WARNING") as logs:
+        result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertTrue(dst.admitting)
+    self.assertEqual(dst.serving, expected_pattern(1))
+    self.assertTrue(
+        any("Failed to record weight-sync OTel bytes" in m for m in logs.output)
+    )
+    self.assertTrue(
+        any(
+            "Failed to record weight-sync OTel phase 'h2d'" in m
+            for m in logs.output
+        )
+    )
+
+  def test_register_phase_closes_before_pre_phase(self):
+    dst = FakeDestination("sampler", [])
+    self.make(dst, meter_provider=self.provider)
+    otel_emitter = self.coordinator._otel  # pylint: disable=protected-access
+    orig_record = otel_emitter._phase_sec.record  # pylint: disable=protected-access
+
+    def _log_phase(amount, attributes=None, context=None):
+      if attributes and "phase" in attributes:
+        self.log.append(f"otel:{attributes['phase']}")
+      return orig_record(amount, attributes=attributes, context=context)
+
+    with mock.patch.object(
+        otel_emitter._phase_sec,  # pylint: disable=protected-access
+        "record",
+        autospec=True,
+        side_effect=_log_phase,
+    ):
+      result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    self.assertLess(
+        self.log.index("otel:source_prepare"),
+        self.log.index("otel:register"),
+    )
+    self.assertLess(
+        self.log.index("otel:register"),
+        self.log.index("sampler:pre"),
+    )
+    self.assertLess(
+        self.log.index("otel:post"),
+        self.log.index("otel:release"),
+    )
+    self.assertLess(
+        self.log.index("otel:release"),
+        self.log.index("otel:total"),
+    )
+
+  def test_omits_bytes_when_metadata_has_no_shape_or_item_size(self):
+    dst = FakeDestination("sampler", [])
+    self.make(dst, meter_provider=self.provider)
+    src = self.sources[0]
+
+    async def _prepare_without_shape(sync_request=None, **kwargs):
+      del kwargs
+      self.wire.pattern = expected_pattern(sync_request.policy_version)
+      return [weight_sync.WorkUnitMetadata(unit=WorkUnitId("trainer"))]
+
+    async def _dst_meta_without_shape():
+      return [weight_sync.WorkUnitMetadata(unit=dst.unit)]
+
+    src.prepare_weight_sync = _prepare_without_shape
+    dst.get_weight_sync_metadata = _dst_meta_without_shape
+
+    result = self.sync(policy_version=1)
+    self.assertTrue(result.success)
+    collected = otel_testing.collect_metrics(self.reader)
+    self.assertEqual(
+        {
+            attrs["phase"]
+            for _, _, attrs in collected[
+                otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name
+            ]
+        },
+        set(otel_registry.WEIGHT_SYNC_PHASES),
+    )
+    self.assertNotIn(otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name, collected)
+
+  def test_rejects_invalid_metadata_dimensions_before_quiesce(self):
+    # Exercises `_is_positive_int` metadata validation in this fast hermetic
+    # suite (`weight_sync_test` is large/local-only).
+    for bad_shape in ((), (0,), (-4,), (True,), (False,), (2.5,), ("4",)):
+      with self.subTest(global_shape=bad_shape):
+        with self.assertRaisesRegex(ValueError, "global_shape"):
+          weight_sync.dict_to_metadata({
+              "unit": {"job_name": "trainer"},
+              "global_shape": list(bad_shape),
+          })
+    for bad_item_size in (0, -4, True, False, 2.5, "4"):
+      with self.subTest(item_size=bad_item_size):
+        with self.assertRaisesRegex(ValueError, "item_size"):
+          weight_sync.dict_to_metadata({
+              "unit": {"job_name": "trainer"},
+              "item_size": bad_item_size,
+          })
+
+    dst = FakeDestination("sampler", [])
+    self.make(dst, meter_provider=self.provider)
+
+    async def _prepare_bad_meta(sync_request=None, **kwargs):
+      del sync_request, kwargs
+      return [{"unit": {"job_name": "trainer"}, "item_size": True}]
+
+    self.sources[0].prepare_weight_sync = _prepare_bad_meta
+    with self.assertRaises(WeightSyncError):
+      self.sync(policy_version=1)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertTrue(dst.admitting)
+    self.assertEmpty(self.handler.transfers)
+
+
+class OtelEventLogsTest(CoordinatorTestBase):
+
+  def _make_provider(self):
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(exporter)
+    )
+    self.addCleanup(provider.shutdown)
+    return exporter, provider
+
+  def test_emits_single_clock_round_and_phase_events_for_both_auto_h2d_modes(
+      self,
+  ):
+    for auto_h2d, expected_order in (
+        (
+            True,
+            [
+                "round_start",
+                "prepare_start",
+                "prepare_done",
+                "pre_start",
+                "pre_done",
+                "transfer_start",
+                "transfer_done",
+                "install_start",
+                "install_done",
+                "post_start",
+                "post_done",
+                "release_start",
+                "release_done",
+                "round_done",
+            ],
+        ),
+        (
+            False,
+            [
+                "round_start",
+                "prepare_start",
+                "prepare_done",
+                "transfer_start",
+                "transfer_done",
+                "pre_start",
+                "pre_done",
+                "install_start",
+                "install_done",
+                "post_start",
+                "post_done",
+                "release_start",
+                "release_done",
+                "round_done",
+            ],
+        ),
+    ):
+      with self.subTest(auto_h2d=auto_h2d):
+        exporter, provider = self._make_provider()
+        d1 = FakeDestination("s1", [], auto_h2d=auto_h2d)
+        self.make(d1, auto_h2d=auto_h2d, otel_logger_provider=provider)
+        result = self.sync(policy_version=3)
+        self.assertIs(result.state, RoundState.COMMITTED)
+
+        records = [r.log_record for r in exporter.get_finished_logs()]
+        ops = [r.attributes["tunix.operation"] for r in records]
+        self.assertEqual(ops, expected_order)
+        for rec in records:
+          self.assertEqual(rec.attributes["tunix.component"], "weight_sync")
+          self.assertEqual(rec.attributes["tunix.auto_h2d"], auto_h2d)
+          self.assertEqual(rec.attributes["tunix.policy_version"], 3)
+          if str(rec.attributes["tunix.operation"]).endswith("_done"):
+            self.assertTrue(rec.attributes["tunix.ok"])
+            self.assertGreaterEqual(rec.attributes["tunix.duration_s"], 0.0)
+        self.assertEqual(records[-1].attributes["tunix.state"], "committed")
+        req_id = records[0].attributes["tunix.req_id"]
+        round_track = f"weight_sync:{req_id}"
+        self.assertEqual(
+            records[0].attributes["tunix.tracking_id"], round_track
+        )
+        self.assertEqual(
+            records[0].attributes["tunix.parent_tracking_ids"], ("weight_sync",)
+        )
+        self.assertEqual(records[0].attributes["tunix.num_sources"], 1)
+        self.assertEqual(records[0].attributes["tunix.num_destinations"], 1)
+        pre_done = next(
+            r for r in records if r.attributes["tunix.operation"] == "pre_done"
+        )
+        self.assertEqual(pre_done.attributes["tunix.tracking_id"], "rollout:s1")
+        self.assertEqual(
+            pre_done.attributes["tunix.parent_tracking_ids"], (round_track,)
+        )
+        self.assertEqual(pre_done.attributes["tunix.worker_id"], "s1")
+        self.assertEqual(pre_done.attributes["tunix.worker_role"], "rollout")
+
+  def test_transfer_failure_emits_transfer_not_ok_abort_and_aborted_round(self):
+    exporter, provider = self._make_provider()
+    d1 = FakeDestination("s1", [], auto_h2d=True)
+    self.make(d1, auto_h2d=True, otel_logger_provider=provider)
+    self.handler.result_success = False
+    self.handler.result_message = "transport link down"
+
+    with self.assertRaises(WeightSyncError):
+      self.sync(policy_version=2)
+
+    records = [r.log_record for r in exporter.get_finished_logs()]
+    ops = [r.attributes["tunix.operation"] for r in records]
+    self.assertIn("transfer_done", ops)
+    self.assertIn("abort_done", ops)
+    self.assertLess(ops.index("transfer_done"), ops.index("abort_start"))
+    transfer_done = next(
+        r for r in records if r.attributes["tunix.operation"] == "transfer_done"
+    )
+    self.assertFalse(transfer_done.attributes["tunix.ok"])
+    self.assertEqual(records[-1].attributes["tunix.operation"], "round_done")
+    self.assertEqual(records[-1].attributes["tunix.state"], "aborted")
+    self.assertFalse(records[-1].attributes["tunix.ok"])
+
+  def test_call_phase_reconcile_event_ok_flag(self):
+    for name, status_reply, expected_ok in (
+        ("cancelled", asyncio.CancelledError(), False),
+        ("accepted", {"req_id": "req-1", "uuid": 1, "phase": "prepared"}, True),
+    ):
+      with self.subTest(name=name):
+        exporter, provider = self._make_provider()
+        self.make(FakeDestination("s1", []), otel_logger_provider=provider)
+
+        class _StubHandle:
+
+          def __init__(self, reply):
+            self._reply = reply
+
+          async def asubmit(self, method_name, *args):
+            del args
+            if method_name != "get_weight_sync_status":
+              raise RuntimeError("lost reply")
+            if isinstance(self._reply, BaseException):
+              raise self._reply
+            return self._reply
+
+        req = datatypes.WeightSyncRequest(
+            policy_version=2,
+            extra_config={"req_id": "req-1", "uuid": 1, "round_index": 1},
+        )
+        coro = self.coordinator._call_phase(  # pylint: disable=protected-access
+            ("s1", _StubHandle(status_reply)), "pre_weight_sync", req, 1.0
+        )
+        if expected_ok:
+          self.assertIsNone(asyncio.run(coro))
+        else:
+          with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(coro)
+        records = [r.log_record for r in exporter.get_finished_logs()]
+        pre_done = next(
+            r for r in records if r.attributes["tunix.operation"] == "pre_done"
+        )
+        self.assertIs(pre_done.attributes["tunix.ok"], expected_ok)
+
+  def test_destination_phase_failure_emits_phase_not_ok(self):
+    exporter, provider = self._make_provider()
+    d1 = FakeDestination("s1", [], fail_on="pre", fail_persistently=True)
+    self.make(d1, otel_logger_provider=provider)
+
+    with self.assertRaises(WeightSyncError):
+      self.sync(policy_version=2)
+
+    records = [r.log_record for r in exporter.get_finished_logs()]
+    pre_done = next(
+        r for r in records if r.attributes["tunix.operation"] == "pre_done"
+    )
+    self.assertFalse(pre_done.attributes["tunix.ok"])
+    self.assertEqual(records[-1].attributes["tunix.operation"], "round_done")
+    self.assertFalse(records[-1].attributes["tunix.ok"])
+
+  def test_no_provider_configured_emits_no_events(self):
+    self.make(FakeDestination("s1", []))
+    self.assertFalse(self.coordinator._events.enabled)  # pylint: disable=protected-access
+    with mock.patch.object(
+        self.coordinator._events, "span"  # pylint: disable=protected-access
+    ) as mock_span:
+      result = self.sync(policy_version=1)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    mock_span.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -8,9 +8,9 @@ from flax import nnx
 import numpy as np
 import optax
 from tunix.common import test_utils
-from tunix.rl import algorithm_config as algo_config_lib
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
+from tunix.rl.algo import algorithm_config as algo_config_lib
 
 
 class DummyModel(nnx.Module):
@@ -285,6 +285,49 @@ class RLLearnerTest(parameterized.TestCase):
     np.testing.assert_array_equal(scalar_out[0]['step'], [3, 4])
     self.assertEqual(scalar_out[0]['step'].dtype, np.int32)
 
+  def test_rejects_train_trajectory_micro_batch_size(self):
+    config = rl_engine_lib.RLTrainingConfig(
+        actor_optimizer=optax.sgd(1e-3),
+        mini_batch_size=4,
+        num_generations=2,
+        train_trajectory_micro_batch_size=4,
+        eval_every_n_steps=1,
+        max_steps=1,
+    )
+    mock_engine = mock.MagicMock()
+    mock_engine.cluster_config.training_config = config
+    with self.assertRaisesRegex(
+        ValueError,
+        '`train_trajectory_micro_batch_size` is only supported by'
+        ' `AgenticRLLearner`',
+    ):
+      DummyLearner(
+          rl_engine=mock_engine,
+          algo_config=DummyConfig(),
+          reward_fns=lambda prompts, completions, **kwargs: [1.0]
+          * len(prompts),
+      )
+
+  def test_rejects_mismatched_num_generations(self):
+    config = rl_engine_lib.RLTrainingConfig(
+        actor_optimizer=optax.sgd(1e-3),
+        num_generations=4,
+        eval_every_n_steps=1,
+        max_steps=1,
+    )
+    mock_engine = mock.MagicMock()
+    mock_engine.cluster_config.training_config = config
+    with self.assertRaisesRegex(
+        ValueError,
+        r'RLTrainingConfig num_generations \(4\) must match the algorithm'
+        r' config \(1\)',
+    ):
+      DummyLearner(
+          rl_engine=mock_engine,
+          algo_config=DummyConfig(),
+          reward_fns=lambda prompts, completions, **kwargs: [1.0]
+          * len(prompts),
+      )
 
 if __name__ == '__main__':
   absltest.main()

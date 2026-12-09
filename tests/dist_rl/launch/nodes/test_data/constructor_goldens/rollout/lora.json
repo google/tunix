@@ -56,16 +56,19 @@
           "max_prompt_length": 1024,
           "max_response_length": 1024,
           "max_tokens_to_generate": 1024,
+          "num_logprobs": 1,
           "overlong_filter": false,
           "partial_rollout": false,
           "return_logprobs": true,
           "return_routed_experts": false,
           "routed_experts_encode_mode": "auto",
           "routed_experts_num_experts": null,
+          "seed": 42,
           "temperature": 1.0,
           "top_k": -1,
           "top_p": 1.0,
           "trajectory_store_config": null,
+          "weight_sync_auto_h2d": true,
           "weight_sync_mode": "WeightSyncMode.NONE"
         }
       }
@@ -102,9 +105,11 @@
           "rollout_vanilla_v2_max_num_batched_tokens": 2048,
           "rollout_vanilla_v2_max_num_seqs": 32,
           "rollout_vanilla_v2_num_scheduler_steps": 1,
+          "rollout_vanilla_v2_num_top_logprobs": 0,
           "rollout_vanilla_v2_server_mode": false,
           "rollout_vanilla_v2_server_mode_submission_threshold": 0,
           "rollout_vanilla_v2_server_mode_submission_timeout_s": 0.0,
+          "rollout_vanilla_v2_use_full_kv_cache_for_sliding_window": true,
           "rollout_vllm_additional_config": null,
           "rollout_vllm_async_scheduling": false,
           "rollout_vllm_delete_dst_buffers": true,
@@ -137,7 +142,7 @@
           "rollout_vllm_tpu_backend_type": "jax",
           "routed_experts_encode_mode": "auto",
           "routed_experts_num_experts": null,
-          "seed": null,
+          "seed": 42,
           "staging_max_bytes": null,
           "store_routed_experts": false,
           "temperature": 1.0,
@@ -145,6 +150,7 @@
           "top_k": -1,
           "top_p": 1.0,
           "trajectory_store_config": null,
+          "weight_sync_auto_h2d": true,
           "weight_sync_mode": "WeightSyncMode.NONE"
         }
       }
@@ -225,6 +231,7 @@
           "max_num_batched_tokens": null,
           "max_num_seqs": null,
           "model": "Qwen/Qwen3-1.7B",
+          "seed": 42,
           "tensor_parallel_size": 4,
           "tokenizer": "/models/tokenizer",
           "trust_remote_code": true

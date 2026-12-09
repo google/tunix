@@ -14,26 +14,40 @@
 
 """Unit tests for ClusterOrchestrator."""
 
+import asyncio
 import signal
 import tempfile
 import threading
 import time
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from etils import epath
+from opentelemetry import metrics as otel_api
+from opentelemetry.sdk import metrics as sdk_metrics
+from opentelemetry.sdk.metrics import export as sdk_export
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import otel_metrics
+from tunix.dist_rl.common import otel_registry
+from tunix.dist_rl.orchestrator import distributed_rl_engine
+from tunix.dist_rl.orchestrator import fault_tolerance_manager
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import orchestrator
+from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
+from tunix.dist_rl.testing import otel_testing
 from tunix.dist_rl.testing import worker_registry_testing
-from tunix.dist_rl.trajectory import file_store
-from tunix.dist_rl.trajectory import trajectory as trajectory_lib
-from tunix.dist_rl.trajectory import trajectory_testing
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import remote_execution
+from tunix.dist_rl.worker import task_session
+from tunix.rl.algo import algorithm_config
+from tunix.trajectory import file_store
+from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_testing
 
 
 class ClusterOrchestratorTest(absltest.TestCase):
@@ -281,8 +295,49 @@ class ClusterOrchestratorTest(absltest.TestCase):
     self.assertIsNone(engine._rollout_session._on_worker_unreachable)
     self.assertEqual(engine._rollout_session._poll_retry_budget_s, 45.0)
 
+  def test_create_engine_forwards_weight_sync_auto_h2d(self):
+    default_orch = orchestrator.ClusterOrchestrator(
+        registry=worker_registry.WorkerRegistry(),
+        weight_sync_handler=weight_sync_coordinator.NullHandler(),
+    )
+    self.addCleanup(default_orch.monitor.close)
+    default_coord = default_orch._create_engine()._weight_sync_coordinator
+    self.assertIsNotNone(default_coord)
+    self.assertTrue(default_coord.auto_h2d)
+
+    deferred_orch = orchestrator.ClusterOrchestrator(
+        registry=worker_registry.WorkerRegistry(),
+        weight_sync_handler=weight_sync_coordinator.NullHandler(),
+        weight_sync_auto_h2d=False,
+    )
+    self.addCleanup(deferred_orch.monitor.close)
+    deferred_coord = deferred_orch._create_engine()._weight_sync_coordinator
+    self.assertIsNotNone(deferred_coord)
+    self.assertFalse(deferred_coord.auto_h2d)
+
+  def test_weight_sync_mode_normalization(self):
+    for raw_mode, expected in (
+        (weight_sync_coordinator.weight_sync.WeightSyncMode.RAIDEN, "raiden"),
+        ("RAIDEN", "raiden"),
+        (None, None),
+    ):
+      orch = orchestrator.ClusterOrchestrator(
+          registry=worker_registry.WorkerRegistry(),
+          monitor=mock.MagicMock(),
+          weight_sync_mode=raw_mode,
+      )
+      self.assertEqual(orch._weight_sync_mode, expected)
+    bad_mode: Any = 123
+    with self.assertRaisesRegex(TypeError, "weight_sync_mode must be a str"):
+      orchestrator.ClusterOrchestrator(
+          registry=worker_registry.WorkerRegistry(),
+          monitor=mock.MagicMock(),
+          weight_sync_mode=bad_mode,
+      )
+
   def test_run_with_bring_up(self):
     mock_program = mock.MagicMock(spec=rl_program.RLProgram)
+    mock_program.trainer_setup.return_value = None
     mock_engine = mock.MagicMock()
 
     with mock.patch.object(
@@ -667,6 +722,343 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
     self.assertNotIn("secret_password", str(ctx.exception))
     orch.shutdown()
 
+  def test_bring_up_workers_with_standard_program_configures_and_precompiles(
+      self,
+  ):
+    for precompile_trainer in (True, False):
+      with self.subTest(precompile_trainer=precompile_trainer):
+        registry = worker_registry.WorkerRegistry()
+        mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_actor.submit.return_value = datatypes.Response()
+        mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_rollout.submit.return_value = datatypes.Response()
+        registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+        registry.register_handle(
+            "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+        )
+
+        orch = orchestrator.ClusterOrchestrator(
+            registry=registry,
+            monitor=mock.MagicMock(),
+            weight_sync_mode="none",
+        )
+        self.addCleanup(orch.shutdown)
+        program = rl_program.StandardRLProgram(
+            algo_config=algorithm_config.GRPOConfig(
+                beta=0.0, reward_mode="env"
+            ),
+            rollout_temperature=1.0,
+            rollout_returns_routed_experts=False,
+            precompile_trainer=precompile_trainer,
+            sync_weights=False,
+        )
+
+        orch.bring_up_workers(
+            dummy_data=None,
+            trainer_setup=program.trainer_setup(),
+        )
+
+        actor_calls = mock_actor.submit.call_args_list
+        methods = [c.args[0] for c in actor_calls]
+        self.assertEqual(
+            methods, ["initialize", "configure", "compile", "start"]
+        )
+        compile_arg = actor_calls[2].args[1]
+        if precompile_trainer:
+          self.assertIsInstance(compile_arg, datatypes.RLTrainerPayload)
+        else:
+          self.assertIsNone(compile_arg)
+        mock_rollout.submit.assert_any_call("compile", None)
+
+        # Calling configure_worker afterwards with identical setup skips RPC.
+        assert orch.engine is not None
+        orch.engine.configure_worker(
+            role=datatypes.Role.ACTOR,
+            algo_config=program.algo_config,
+            assembler=program.assembler,
+            pad_id=program.pad_id,
+            eos_id=program.eos_id,
+        )
+        self.assertEqual(
+            [c.args[0] for c in mock_actor.submit.call_args_list].count(
+                "configure"
+            ),
+            1,
+        )
+
+  def test_bring_up_workers_with_explicit_trainer_setup(self):
+    actor_cfg = algorithm_config.GRPOConfig(beta=0.0, reward_mode="env")
+    actor_cfg.temperature = 1.0
+    actor_dummy = mock.MagicMock(spec=datatypes.RLTrainerPayload)
+
+    registry = worker_registry.WorkerRegistry()
+    mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_actor.submit.return_value = datatypes.Response()
+    mock_critic = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_critic.submit.return_value = datatypes.Response()
+    mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_rollout.submit.return_value = datatypes.Response()
+    registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+    registry.register_handle("critic-0", [datatypes.Role.CRITIC], mock_critic)
+    registry.register_handle(
+        "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+    )
+
+    orch = orchestrator.ClusterOrchestrator(
+        registry=registry,
+        monitor=mock.MagicMock(),
+        weight_sync_mode="none",
+    )
+    self.addCleanup(orch.shutdown)
+
+    orch.bring_up_workers(
+        dummy_data=None,
+        trainer_setup=rl_engine_interface.TrainerSetup(
+            algo_config=actor_cfg,
+            pad_id=0,
+            eos_id=1,
+            compile_dummy=actor_dummy,
+        ),
+    )
+
+    self.assertEqual(
+        [c.args[0] for c in mock_actor.submit.call_args_list],
+        ["initialize", "configure", "compile", "start"],
+    )
+    self.assertIs(mock_actor.submit.call_args_list[2].args[1], actor_dummy)
+    self.assertEqual(
+        [c.args[0] for c in mock_critic.submit.call_args_list],
+        ["initialize", "compile", "start"],
+    )
+    mock_critic.submit.assert_any_call("compile", None)
+    self.assertEqual(
+        [c.args[0] for c in mock_rollout.submit.call_args_list],
+        ["initialize", "compile", "start"],
+    )
+    mock_rollout.submit.assert_any_call("compile", None)
+
+    assert orch.engine is not None
+    mock_assembler = mock.MagicMock()
+    mock_assembler.pad_id = 0
+    orch.engine.configure_worker(
+        role=datatypes.Role.ACTOR,
+        algo_config=actor_cfg,
+        assembler=mock_assembler,
+        pad_id=0,
+        eos_id=1,
+    )
+    self.assertEqual(
+        [c.args[0] for c in mock_actor.submit.call_args_list].count(
+            "configure"
+        ),
+        1,
+    )
+
+  def test_run_with_bring_up_forwards_trainer_setup(self):
+    registry = worker_registry.WorkerRegistry()
+    mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_actor.submit.return_value = datatypes.Response()
+    mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_rollout.submit.return_value = datatypes.Response()
+    registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+    registry.register_handle(
+        "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+    )
+
+    orch = orchestrator.ClusterOrchestrator(
+        registry=registry,
+        monitor=mock.MagicMock(),
+        weight_sync_mode="none",
+    )
+    self.addCleanup(orch.shutdown)
+    program = rl_program.StandardRLProgram(
+        algo_config=algorithm_config.GRPOConfig(beta=0.0, reward_mode="env"),
+        rollout_temperature=1.0,
+        rollout_returns_routed_experts=False,
+        precompile_trainer=True,
+        sync_weights=False,
+    )
+    with mock.patch.object(program, "run"):
+      orch.run(program, bring_up=True)
+
+    actor_calls = mock_actor.submit.call_args_list
+    self.assertEqual(
+        [c.args[0] for c in actor_calls],
+        ["initialize", "configure", "compile", "start"],
+    )
+    self.assertIsInstance(actor_calls[2].args[1], datatypes.RLTrainerPayload)
+
+  def test_bring_up_workers_trainer_setup_overrides_dummy_data(self):
+    actor_cfg = algorithm_config.GRPOConfig(beta=0.0, reward_mode="env")
+    actor_cfg.temperature = 1.0
+    actor_dummy = mock.MagicMock(spec=datatypes.RLTrainerPayload)
+
+    for compile_dummy in (actor_dummy, None):
+      with self.subTest(compile_dummy=compile_dummy):
+        registry = worker_registry.WorkerRegistry()
+        mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_actor.submit.return_value = datatypes.Response()
+        mock_critic = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_critic.submit.return_value = datatypes.Response()
+        mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_rollout.submit.return_value = datatypes.Response()
+        registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+        registry.register_handle(
+            "critic-0", [datatypes.Role.CRITIC], mock_critic
+        )
+        registry.register_handle(
+            "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+        )
+
+        orch = orchestrator.ClusterOrchestrator(
+            registry=registry,
+            monitor=mock.MagicMock(),
+            weight_sync_mode="none",
+        )
+        self.addCleanup(orch.shutdown)
+        orch.bring_up_workers(
+            dummy_data="cluster_dummy",
+            trainer_setup=rl_engine_interface.TrainerSetup(
+                algo_config=actor_cfg,
+                compile_dummy=compile_dummy,
+            ),
+        )
+        mock_actor.submit.assert_any_call("compile", compile_dummy)
+        mock_critic.submit.assert_any_call("compile", "cluster_dummy")
+        mock_rollout.submit.assert_any_call("compile", "cluster_dummy")
+
+  def test_repeated_bring_up_preserves_engine_and_configured_trainers(self):
+    registry = worker_registry.WorkerRegistry()
+    mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_actor.submit.return_value = datatypes.Response()
+    mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_rollout.submit.return_value = datatypes.Response()
+    registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+    registry.register_handle(
+        "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+    )
+
+    orch = orchestrator.ClusterOrchestrator(
+        registry=registry,
+        monitor=mock.MagicMock(),
+        weight_sync_mode="none",
+    )
+    self.addCleanup(orch.shutdown)
+    program = rl_program.StandardRLProgram(
+        algo_config=algorithm_config.GRPOConfig(beta=0.0, reward_mode="env"),
+        rollout_temperature=1.0,
+        rollout_returns_routed_experts=False,
+        precompile_trainer=True,
+        sync_weights=False,
+    )
+    orch.bring_up_workers(trainer_setup=program.trainer_setup())
+    first_engine = orch.engine
+    self.assertIsNotNone(first_engine)
+
+    def _run_side_effect(*, engine, **kwargs):
+      del kwargs
+      engine.configure_worker(
+          role=datatypes.Role.ACTOR,
+          algo_config=program.algo_config,
+          assembler=program.assembler,
+          pad_id=program.pad_id,
+          eos_id=program.eos_id,
+      )
+
+    with mock.patch.object(program, "run", side_effect=_run_side_effect):
+      orch.run(program, bring_up=True)
+
+    self.assertIs(orch.engine, first_engine)
+    self.assertEqual(
+        [c.args[0] for c in mock_actor.submit.call_args_list].count(
+            "configure"
+        ),
+        1,
+    )
+
+  def test_bring_up_workers_skips_actor_configure_when_rollout_verify_fails(
+      self,
+  ):
+    actor_cfg = algorithm_config.GRPOConfig(beta=0.0, reward_mode="env")
+    actor_cfg.temperature = 1.0
+    registry = worker_registry.WorkerRegistry()
+    mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_actor.submit.return_value = datatypes.Response()
+    mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_rollout.submit.return_value = datatypes.Response()
+    registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+    registry.register_handle(
+        "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+    )
+
+    orch = orchestrator.ClusterOrchestrator(
+        registry=registry,
+        monitor=mock.MagicMock(),
+        weight_sync_handler=weight_sync_coordinator.NullHandler(),
+    )
+    self.addCleanup(orch.shutdown)
+    with self.assertRaisesRegex(ValueError, "missing required resource key"):
+      orch.bring_up_workers(
+          trainer_setup=rl_engine_interface.TrainerSetup(
+              algo_config=actor_cfg
+          )
+      )
+    self.assertEqual(
+        [c.args[0] for c in mock_actor.submit.call_args_list],
+        ["initialize"],
+    )
+
+  def test_run_warns_when_precompile_requested_after_plain_bring_up(self):
+    for use_context_manager, bring_up in (
+        (True, True),
+        (False, False),
+    ):
+      with self.subTest(
+          use_context_manager=use_context_manager, bring_up=bring_up
+      ):
+        registry = worker_registry.WorkerRegistry()
+        mock_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_actor.submit.return_value = datatypes.Response()
+        mock_rollout = mock.MagicMock(spec=remote_execution.ActorHandle)
+        mock_rollout.submit.return_value = datatypes.Response()
+        registry.register_handle("actor-0", [datatypes.Role.ACTOR], mock_actor)
+        registry.register_handle(
+            "rollout-0", [datatypes.Role.ROLLOUT], mock_rollout
+        )
+
+        orch = orchestrator.ClusterOrchestrator(
+            registry=registry,
+            monitor=mock.MagicMock(),
+            weight_sync_mode="none",
+        )
+        program = rl_program.StandardRLProgram(
+            algo_config=algorithm_config.GRPOConfig(
+                beta=0.0, reward_mode="env"
+            ),
+            rollout_temperature=1.0,
+            rollout_returns_routed_experts=False,
+            precompile_trainer=True,
+            sync_weights=False,
+        )
+        with mock.patch.object(program, "run"):
+          if use_context_manager:
+            with orch:
+              with self.assertLogs(level="WARNING") as logs:
+                orch.run(program, bring_up=bring_up)
+          else:
+            self.addCleanup(orch.shutdown)
+            orch.bring_up_workers()
+            with self.assertLogs(level="WARNING") as logs:
+              orch.run(program, bring_up=bring_up)
+
+        self.assertTrue(
+            any(
+                "requested trainer precompilation" in msg
+                for msg in logs.output
+            ),
+            logs.output,
+        )
+
   def test_bring_up_workers_filters_non_rollout_workers_in_verify(self):
     tmp_dir = epath.Path(self.enter_context(tempfile.TemporaryDirectory()))
     cfg = {
@@ -849,6 +1241,7 @@ def _mock_cluster() -> mock.MagicMock:
   # Instance attributes are not part of the class spec, so set them explicitly.
   cluster.monitor = mock.MagicMock()
   cluster.trajectory_store = mock.MagicMock()
+  cluster._ft_otel_metrics = mock.MagicMock()  # pylint: disable=protected-access
   return cluster
 
 
@@ -883,6 +1276,7 @@ class ManagedClusterTeardownTest(absltest.TestCase):
     cluster.shutdown.assert_not_called()
     cluster.monitor.close.assert_called_once_with()
     cluster.trajectory_store.close.assert_called_once_with()
+    cluster._ft_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
 
   def test_keep_workers_error_closes_local_resources_and_keeps_error(self):
     cluster = _mock_cluster()
@@ -897,6 +1291,7 @@ class ManagedClusterTeardownTest(absltest.TestCase):
     cluster.shutdown.assert_not_called()
     cluster.monitor.close.assert_called_once_with()
     cluster.trajectory_store.close.assert_called_once_with()
+    cluster._ft_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
 
   def test_keep_workers_without_trajectory_store_only_closes_monitor(self):
     cluster = _mock_cluster()
@@ -909,6 +1304,7 @@ class ManagedClusterTeardownTest(absltest.TestCase):
 
     cluster.shutdown.assert_not_called()
     cluster.monitor.close.assert_called_once_with()
+    cluster._ft_otel_metrics.close.assert_called_once_with()  # pylint: disable=protected-access
 
   def test_sigterm_raises_system_exit_aborts_and_restores_handler(self):
     cluster = _mock_cluster()
@@ -987,6 +1383,290 @@ class ManagedClusterTeardownTest(absltest.TestCase):
     self.assertEmpty(errors)
     mock_signal.assert_not_called()
     cluster.shutdown.assert_called_once_with()
+
+
+def _register_rollout_for_otel(
+    registry: worker_registry.WorkerRegistry,
+    worker_id: str,
+    status: worker_registry.AdmissionStatus | None = None,
+) -> None:
+  registry.register_handle(
+      worker_id,
+      [datatypes.Role.ROLLOUT],
+      mock.MagicMock(spec=remote_execution.ActorHandle),
+  )
+  if status is not None:
+    worker_registry_testing.set_status(registry, worker_id, status)
+
+
+class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_emitter_matches_registry_and_engine_keys_one_to_one(self):
+    registry = worker_registry.WorkerRegistry()
+    engine = distributed_rl_engine.DistributedRLEngine(registry=registry)
+    self.addCleanup(lambda: asyncio.run(engine.close()))
+    emitter = otel_metrics.FaultToleranceOtelMetrics(
+        engine.fault_tolerance_metrics, meter_provider=self.provider
+    )
+    self.addCleanup(emitter.close)
+
+    kinds, _ = otel_testing.collect_metric_kinds_and_points(self.reader)
+    expected_specs = {
+        spec.name: spec.kind
+        for spec in otel_registry.specs_by_role()["fault_tolerance"]
+    }
+    self.assertEqual(kinds, expected_specs)
+
+    mapped_keys = (
+        {key for _, key in otel_metrics.FT_FLEET_KEYS}
+        | {otel_metrics.FT_ACTIVE_RATIO_KEY}
+        | {key for _, key in otel_metrics.FT_DEGRADED_KEYS}
+        | {key for _, key in otel_metrics.FT_EVENT_KEYS}
+    )
+    self.assertEqual(set(engine.fault_tolerance_metrics()), mapped_keys)
+    self.assertEqual(
+        {label for label, _ in otel_metrics.FT_FLEET_KEYS},
+        {status.value for status in worker_registry.AdmissionStatus},
+    )
+
+  def test_emits_live_fleet_degraded_and_event_metrics_until_closed(self):
+    registry = worker_registry.WorkerRegistry()
+    _register_rollout_for_otel(
+        registry, "active-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    _register_rollout_for_otel(
+        registry, "active-1", worker_registry.AdmissionStatus.ACTIVE
+    )
+    _register_rollout_for_otel(
+        registry,
+        "pending-0",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    _register_rollout_for_otel(registry, "reg-0")
+
+    now = [100.0]
+    mock_session = mock.MagicMock(
+        spec=task_session.TaskSession,
+        task_retries_total=3,
+        task_unrecovered_total=1,
+        stale_responses_total=4,
+    )
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_ratio=0.75,
+            min_active_rollout_grace_s=60.0,
+        ),
+    )
+    ftm.set_staging_slot_floor(lambda targets: len(targets) * 10, 20)
+    emitter = otel_metrics.FaultToleranceOtelMetrics(
+        lambda: {
+            **ftm.metrics(rollout_session=mock_session),
+            "ft/rollout/evicted_release_skips_total": 2.0,
+        },
+        meter_provider=self.provider,
+    )
+    self.addCleanup(emitter.close)
+
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      ftm.check_rollout_capacity()
+      _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+      self.assertEqual(
+          otel_testing.points_by_attr(
+              points, otel_registry.FT_FLEET_WORKERS_SPEC, "status"
+          ),
+          {"registered": 1.0, "pending_weight_sync": 1.0, "active": 2.0},
+      )
+      self.assertEqual(
+          points[otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC.name], [({}, 1.0)]
+      )
+      self.assertEqual(
+          otel_testing.points_by_attr(
+              points, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
+          ),
+          {"active_ratio": 0.0, "min_workers": 0.0, "staging_slots": 0.0},
+      )
+      events = otel_testing.points_by_attr(
+          points, otel_registry.FT_EVENTS_SPEC, "event"
+      )
+      self.assertEqual(events["task_retry"], 3.0)
+      self.assertEqual(events["task_unrecovered"], 1.0)
+      self.assertEqual(events["stale_response"], 4.0)
+      self.assertEqual(events["evicted_release_skip"], 2.0)
+
+      # Dropping active-1 breaches ratio (0.5 < 0.75) and slots (10 < 20).
+      registry.unregister("active-1")
+      ftm.check_rollout_capacity()
+      now[0] = 117.5
+      _, degraded = otel_testing.collect_metric_kinds_and_points(self.reader)
+      self.assertEqual(
+          degraded[otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC.name], [({}, 0.5)]
+      )
+      self.assertEqual(
+          otel_testing.points_by_attr(
+              degraded, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
+          ),
+          {"active_ratio": 17.5, "min_workers": 0.0, "staging_slots": 17.5},
+      )
+
+      # Promoting pending-0 restores capacity and resets all degraded timers.
+      worker_registry_testing.set_status(
+          registry, "pending-0", worker_registry.AdmissionStatus.ACTIVE
+      )
+      ftm.check_rollout_capacity()
+      _, recovered = otel_testing.collect_metric_kinds_and_points(self.reader)
+      self.assertEqual(
+          otel_testing.points_by_attr(
+              recovered, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
+          ),
+          {"active_ratio": 0.0, "min_workers": 0.0, "staging_slots": 0.0},
+      )
+
+    emitter.close()
+    emitter.close()  # Idempotent.
+    self.assertEmpty(
+        otel_testing.collect_metric_kinds_and_points(self.reader)[1]
+    )
+
+    # Verify reason="min_workers" emission when min_active_rollout_workers is
+    # configured (mutually exclusive with min_active_rollout_ratio).
+    min_workers_ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_ratio=None,
+            min_active_rollout_workers=2,
+            min_active_rollout_grace_s=60.0,
+        ),
+    )
+    min_workers_emitter = otel_metrics.FaultToleranceOtelMetrics(
+        lambda: {
+            **min_workers_ftm.metrics(rollout_session=mock_session),
+            "ft/rollout/evicted_release_skips_total": 0.0,
+        },
+        meter_provider=self.provider,
+    )
+    self.addCleanup(min_workers_emitter.close)
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      now[0] = 200.0
+      min_workers_ftm.check_rollout_capacity()  # 2 active >= 2
+      registry.unregister("pending-0")
+      min_workers_ftm.check_rollout_capacity()  # 1 active < 2 at t=200
+      now[0] = 212.5
+      _, mw_degraded = otel_testing.collect_metric_kinds_and_points(self.reader)
+      self.assertEqual(
+          otel_testing.points_by_attr(
+              mw_degraded, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
+          ),
+          {"active_ratio": 0.0, "min_workers": 12.5, "staging_slots": 0.0},
+      )
+    min_workers_emitter.close()
+
+  @parameterized.named_parameters(
+      dict(testcase_name="shutdown_stops_workers", stop_workers=True),
+      dict(testcase_name="local_teardown_only", stop_workers=False),
+  )
+  def test_cluster_orchestrator_emits_pre_and_post_engine_and_detaches(
+      self, stop_workers: bool
+  ):
+    registry = worker_registry.WorkerRegistry()
+    _register_rollout_for_otel(registry, "r0")
+
+    with mock.patch.object(
+        otel_api, "get_meter_provider", return_value=self.provider
+    ):
+      cluster = orchestrator.ClusterOrchestrator(registry=registry)
+      self.addCleanup(cluster.shutdown)
+
+    _, pre_points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            pre_points, otel_registry.FT_FLEET_WORKERS_SPEC, "status"
+        ),
+        {"registered": 1.0, "pending_weight_sync": 0.0, "active": 0.0},
+    )
+    self.assertEqual(
+        pre_points[otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC.name], [({}, 1.0)]
+    )
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            pre_points, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
+        ),
+        {"active_ratio": 0.0, "min_workers": 0.0, "staging_slots": 0.0},
+    )
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            pre_points, otel_registry.FT_EVENTS_SPEC, "event"
+        ),
+        {label: 0.0 for label, _ in otel_metrics.FT_EVENT_KEYS},
+    )
+
+    observed_during_run: dict[object, float] = {}
+
+    def _run_program(engine, **kwargs):
+      del kwargs
+      self.assertIs(cluster.engine, engine)
+      with mock.patch.object(
+          engine,
+          "fault_tolerance_metrics",
+          return_value=otel_testing.full_ft_snapshot(
+              **{"ft/rollout/evicted_release_skips_total": 5.0}
+          ),
+      ):
+        _, post_points = otel_testing.collect_metric_kinds_and_points(
+            self.reader
+        )
+        observed_during_run.update(
+            otel_testing.points_by_attr(
+                post_points, otel_registry.FT_EVENTS_SPEC, "event"
+            )
+        )
+
+    program = mock.MagicMock(spec=rl_program.RLProgram)
+    program.trainer_setup.return_value = None
+    program.run.side_effect = _run_program
+    cluster.run(program, bring_up=False)
+    self.assertIsNotNone(cluster.engine)
+    engine = cluster.engine
+    self.addCleanup(lambda: asyncio.run(engine.close()))
+    self.assertEqual(observed_during_run["evicted_release_skip"], 5.0)
+
+    orchestrator._teardown_cluster(  # pylint: disable=protected-access
+        cluster, stop_workers=stop_workers, abort=False
+    )
+    self.assertEmpty(
+        otel_testing.collect_metric_kinds_and_points(self.reader)[1]
+    )
+
+  def test_cluster_orchestrator_init_failure_does_not_register_emitter(self):
+    registry = worker_registry.WorkerRegistry()
+    with (
+        mock.patch.object(
+            otel_api, "get_meter_provider", return_value=self.provider
+        ),
+        mock.patch.object(
+            orchestrator.trajectory_store_lib.TunixTrajectoryStore,
+            "from_config",
+            side_effect=RuntimeError("bad trajectory store config"),
+        ),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "bad trajectory store config"):
+        orchestrator.ClusterOrchestrator(registry=registry)
+
+    self.assertEmpty(
+        otel_testing.collect_metric_kinds_and_points(self.reader)[1]
+    )
 
 
 if __name__ == "__main__":

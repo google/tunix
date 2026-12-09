@@ -21,7 +21,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.sft.dpo import dpo_trainer as dpo_lib
 from tunix.tests import test_common as tc
 

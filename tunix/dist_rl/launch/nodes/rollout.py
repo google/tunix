@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 import dataclasses
+import functools
 import importlib
 import logging
 import os
@@ -33,6 +34,7 @@ import sys
 import types
 from typing import Any, cast
 
+from tunix.common import configs as common_configs
 from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import gcs_cache
@@ -41,10 +43,14 @@ from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.rollout import sampler as sampler_lib
+from tunix.dist_rl.rollout import vllm_from_hf_manifest
+from tunix.dist_rl.weight_sync import fs_synchronizer
+from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
 from tunix.dist_rl.weight_sync import weight_sync as weight_sync_lib
 from tunix.dist_rl.worker import rollout_worker
 from tunix.generate import vllm_model_config
 from tunix.models import automodel
+from tunix.models import naming
 from tunix.rl.agentic.parser.chat_template_parser import parser as chat_parser_lib
 from tunix.utils import maxtext_utils
 
@@ -93,6 +99,7 @@ _FORBIDDEN_ROLLOUT_KWARGS = frozenset({
     "logprobs_mode",
     "trust_remote_code",
     "server_mode",
+    "seed",
 })
 
 # Keep in sync with config-owned keys and rollout invariants in
@@ -127,8 +134,7 @@ def _rollout_model_family_name(hp: resolve_config.DistHyperParameters) -> str:
   Args:
     hp: Validated distributed RL configuration.
   """
-  rollout_model = hp.config_mapping(_ROLLOUT_KEY)
-  return str(rollout_model["model_id"] or rollout_model["model_name"])
+  return resolve_config.rollout_model_family_name(hp)
 
 
 def _maxtext_model_name(hp: resolve_config.DistHyperParameters) -> str:
@@ -234,9 +240,9 @@ def _vllm_engine_kwargs(
         "vllm_config.engine_kwargs.load_format has no effect with"
         " rollout_engine: inprocess_vllm while vllm_config."
         "init_with_random_weights is true (the default with"
-        " weight_sync_config.mode: raiden): the rollout starts from random"
-        " weights. Set vllm_config.init_with_random_weights: false to load the"
-        " checkpoint instead."
+        " weight_sync_config.mode: raiden or fs): the rollout starts from"
+        " random weights. Set vllm_config.init_with_random_weights: false to"
+        " load the checkpoint instead."
     )
   if "additional_config" in engine_kwargs:
     additional = engine_kwargs["additional_config"]
@@ -267,8 +273,24 @@ def _vllm_engine_kwargs(
   return dict(engine_kwargs)
 
 
+def _is_torch_tpu_vllm_rollout(hp: resolve_config.DistHyperParameters) -> bool:
+  """Returns whether the rollout uses out-of-process vllm-torchtpu (`torch:tpu`)."""
+  return (
+      hp.cluster_targets.rollout == execution_target.TORCH_TPU
+      and str(hp.config["rollout_engine"]) == "vllm"
+  )
+
+
 def _validate_vllm_model_config(hp: resolve_config.DistHyperParameters) -> None:
   """Validates model-family vLLM rollout constraints for `hp`."""
+  if (
+      _is_torch_tpu_vllm_rollout(hp)
+      and hp.config_mapping("actor_model_config")["model_source"] == "maxtext"
+  ):
+    # MaxText actor -> `vllm-torchtpu` rollout converts weights on the trainer
+    # side (enforced by `resolve_config._validate_maxtext_pairing`), bypassing
+    # Tunix-trainer `MappingConfig` weight sync.
+    return
   vllm_model_config.validate_vllm_rollout_config(
       _rollout_model_family_name(hp),
       sampler_type=str(hp.config["rollout_engine"]),
@@ -294,6 +316,8 @@ def _validate_rollout_config(hp: resolve_config.DistHyperParameters) -> None:
       vLLM sampler combination, or a setting the configured `rollout_engine`
       would silently ignore. The typed `vllm_config` routed-experts and
       detokenize settings are validated by `DistHyperParameters`.
+    TypeError: If `chat_parser_config.reasoning_effort` is neither a string nor
+      None.
     NotImplementedError: On model-family or tensor-parallel rollout weight-sync
       combinations that are not yet implemented.
   """
@@ -323,6 +347,7 @@ def _chat_parser_for(
     mode: str,
     *,
     enable_thinking: bool,
+    reasoning_effort: str | None = None,
 ) -> ChatParser:
   """Selects the chat parser: `raw` text, or the model family's template.
 
@@ -335,28 +360,26 @@ def _chat_parser_for(
     tokenizer: Tokenizer handed to the parser.
     mode: Either `auto` (model family's template) or `raw` (no template).
     enable_thinking: Whether the template parser opens a thinking block.
+    reasoning_effort: Optional reasoning effort for `Qwen38ChatTemplateParser`
+      ("xhigh", "medium", or "low"). None keeps the parser default.
 
   Returns:
     The chat parser to use for this rollout worker.
   """
-  if mode == "raw":
-    return chat_parser_lib.RawTextParser(tokenizer)
-  parser_cls = chat_parser_lib.resolve_chat_parser_cls(
-      model_id, parsers=CHAT_PARSERS
+  return resolve_config.build_chat_parser_for(
+      model_id,
+      tokenizer,
+      mode,
+      enable_thinking=enable_thinking,
+      reasoning_effort=reasoning_effort,
+      parsers=CHAT_PARSERS,
   )
-  return parser_cls(tokenizer, enable_thinking=enable_thinking)
 
 
 def _create_chat_parser(
     hp: resolve_config.DistHyperParameters, tokenizer: Tokenizer
 ) -> ChatParser:
-  chat_cfg = hp.config_mapping("chat_parser_config")
-  return _chat_parser_for(
-      _rollout_model_family_name(hp),
-      tokenizer,
-      str(chat_cfg["type"]),
-      enable_thinking=bool(chat_cfg["enable_thinking"]),
-  )
+  return resolve_config.build_chat_parser(hp, tokenizer, parsers=CHAT_PARSERS)
 
 
 def _vllm_hf_overrides(
@@ -478,8 +501,12 @@ def _rollout_config(
   max_prompt_length = int(rollout["max_prompt_length"])
   max_tokens_to_generate = int(rollout["total_generation_steps"])
   episode_timeout_secs = _episode_timeout_secs(hp)
+  seed = common_configs.replica_seed(
+      int(rollout["seed"]), node_utils.rollout_replica_index(hp)
+  )
   config = rollout_worker.RolloutConfig(
       weight_sync_mode=weight_sync_lib.WeightSyncMode(str(ws["mode"])),
+      weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
       max_prompt_length=max_prompt_length,
       max_tokens_to_generate=max_tokens_to_generate,
       max_response_length=max_tokens_to_generate,
@@ -492,7 +519,9 @@ def _rollout_config(
       episode_timeout=episode_timeout_secs,
       # Only compute rollout logprobs when the trainer consumes them.
       return_logprobs=bool(grpo["use_rollout_logps"]),
+      num_logprobs=int(rollout["num_logprobs"]),
       eos_tokens=_eos_token_ids(hp, tokenizer),
+      seed=seed,
       partial_rollout=bool(ws["in_flight_weight_updates"]),
       drain_timeout_s=timeouts.drain_timeout_for(episode_timeout_secs),
       trajectory_store_config=node_utils.trajectory_store_config(hp),
@@ -546,7 +575,10 @@ def _with_vllm_settings(
   if sampler_type == "vllm":
     sampling_kwargs["detokenize"] = bool(vllm["detokenize"])
   mapping_config = None
-  if sampler_type == "inprocess_vllm":
+  if (
+      sampler_type == "inprocess_vllm"
+      and str(ws["mode"]) != common_datatypes.WeightSyncMode.FS
+  ):
     mapping_config = vllm_model_config.vllm_mapping_config_for_model(
         family_name,
         maxtext_model_name=_maxtext_model_name(hp),
@@ -635,6 +667,11 @@ def _vllm_passthrough_kwargs(
     # in `_FORBIDDEN_ROLLOUT_KWARGS`.
     kwargs["kv_cache_metrics"] = True
     kwargs["disable_log_stats"] = False
+  if bool(hp.config_mapping("otel_config")["enable"]):
+    # Enable vLLM V1 Prometheus stats when OTel export is active so
+    # `RolloutWorkerOtelMetrics` can export live queue, KV cache, and decode
+    # token metrics; explicit `vllm_config.engine_kwargs` can still opt out.
+    kwargs["disable_log_stats"] = False
   kwargs.update(_vllm_engine_kwargs(hp))
   return kwargs
 
@@ -685,6 +722,7 @@ def _create_inprocess_vllm_sampler(
 ) -> sampler_lib.Sampler:
   """Creates the in-process vLLM sampler."""
   _validate_vllm_model_config(hp)
+  sync_delegate = _fs_sync_delegate(hp, worker_id, config)
   _import_vllm_sampler()
   from tunix.dist_rl.rollout import (  # pylint: disable=g-import-not-at-top
       inprocess_vllm_sampler,
@@ -705,6 +743,87 @@ def _create_inprocess_vllm_sampler(
       config=config,
       mesh=rollout_mesh,
       max_concurrency=max_concurrency,
+      raiden_sync_delegate=sync_delegate,
+  )
+
+
+def _resolve_vllm_jax_hf_manifest_builder(
+    model_name: str, *, mode: str
+) -> vllm_from_hf_manifest.VllmJaxManifestBuilder:
+  """Returns the `HF -> vllm_jax` manifest builder for `model_name`."""
+  model_family = naming.ModelNaming(model_name=model_name).model_config_category
+  if not model_family:
+    raise ValueError(
+        f"weight_sync_config.mode={mode!r} cannot resolve model family for"
+        f" {model_name!r}."
+    )
+  try:
+    return vllm_from_hf_manifest.resolve_vllm_jax_from_hf_manifest_builder(
+        model_family
+    )
+  except ValueError as exc:
+    raise ValueError(
+        f"weight_sync_config.mode={mode!r} does not support {model_name!r}:"
+        f" {exc}"
+    ) from exc
+
+
+def _fs_sync_delegate(
+    hp: resolve_config.DistHyperParameters,
+    worker_id: str,
+    config: rollout_worker.RolloutConfig,
+) -> raiden_weight_sync_delegate.RaidenWeightSyncDelegate | None:
+  """Returns the FS destination delegate, or None for other modes.
+
+  The rollout reads canonical HF safetensors directly through the rollout
+  family's declarative `HF -> vllm_jax` manifest, fitted to the live vLLM state
+  shapes at first bind.
+
+  Args:
+    hp: Validated distributed RL configuration.
+    worker_id: Rollout worker id, used as the synchronizer job name.
+    config: Resolved rollout config.
+
+  Raises:
+    ValueError: If mode is "fs" but preconditions are not met (Ray
+      multihost backend, non-JAX vLLM backend, or a model family/variant
+      without `HF -> vllm_jax` manifest support).
+  """
+  ws = hp.config_mapping("weight_sync_config")
+  mode = str(ws["mode"])
+  if mode != common_datatypes.WeightSyncMode.FS:
+    return None
+  multihost_backend = os.environ.get("TPU_MULTIHOST_BACKEND", "")
+  if multihost_backend:
+    raise ValueError(
+        f"weight_sync_config.mode={mode!r} does not support"
+        f" TPU_MULTIHOST_BACKEND={multihost_backend!r}: inprocess_vllm cannot"
+        " bind live local model weights through the external executor."
+    )
+  if config.rollout_vllm_tpu_backend_type != "jax":
+    raise ValueError(
+        f"weight_sync_config.mode={mode!r} requires"
+        " vllm_config.tpu_backend_type='jax', got"
+        f" {config.rollout_vllm_tpu_backend_type!r}."
+    )
+  model_name = str(hp.config_mapping(_ROLLOUT_KEY)["model_name"])
+  manifest_builder = _resolve_vllm_jax_hf_manifest_builder(
+      model_name, mode=mode
+  )
+  model_cfg = automodel.call_model_config(model_name)
+  # Validate config compatibility (e.g. rejecting unsupported MoE variants)
+  # before spinning up the vLLM engine.
+  manifest_builder(model_cfg, None)
+  fs_config = fs_synchronizer.FSSynchronizerConfig(
+      staging_dir=str(ws["staging_dir"])
+  )
+  return raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+      server_id=worker_id,
+      synchronizer=fs_synchronizer.FSSynchronizer(
+          worker_id,
+          fs_config,
+          from_hf_manifest=functools.partial(manifest_builder, model_cfg),
+      ),
   )
 
 
@@ -772,6 +891,68 @@ def _create_rollout_worker(
           hp.config_mapping("agentic_grpo_config")["max_concurrency"]
       ),
   )
+
+
+def _load_eval_checkpoint(
+    hp: resolve_config.DistHyperParameters,
+    worker: rollout_worker.RolloutWorker,
+    checkpoint_path: str,
+) -> None:
+  """Loads the training checkpoint that an evaluation run evaluates.
+
+  Initializes `worker`'s sampler and replaces its weights with the MaxText
+  trainer checkpoint at `checkpoint_path`, restored with the MaxText config the
+  sampler's model was built from (including `vllm_config.engine_kwargs`
+  overrides). Called before the worker registers,
+  so the orchestrator only ever sees workers that serve the checkpoint,
+  including workers that restart during the run.
+
+  Args:
+    hp: Validated distributed RL configuration. `DistHyperParameters` accepts
+      an evaluation checkpoint only for a MaxText `inprocess_vllm` rollout.
+    worker: The rollout worker, not yet serving.
+    checkpoint_path: The checkpoint step directory
+      (`resolve_config.eval_checkpoint_path`).
+
+  Raises:
+    TypeError: If the rollout is not a MaxText `inprocess_vllm` rollout.
+    ValueError: If the worker runs on a Ray multi-host backend
+      (`TPU_MULTIHOST_BACKEND`).
+    FileNotFoundError: If `checkpoint_path` holds no checkpoint.
+  """
+  # pylint: disable=g-import-not-at-top
+  from maxtext.integration.vllm import scanned_checkpoint_loader
+  from tunix.dist_rl.rollout import inprocess_vllm_sampler
+  # pylint: enable=g-import-not-at-top
+
+  sampler = worker.sampler
+  not_supported = TypeError(
+      "Loading an evaluation checkpoint needs a MaxText inprocess_vllm"
+      f" rollout; got a {type(sampler).__name__} for rollout model"
+      f" {_rollout_model_family_name(hp)!r}."
+  )
+  if not isinstance(sampler, inprocess_vllm_sampler.InprocessVllmSampler):
+    raise not_supported
+  additional_config = sampler.vllm_additional_config()
+  if additional_config is None or "maxtext_config" not in additional_config:
+    raise not_supported
+  # `resolve_config` rejects the Ray backend it can see in the config; this
+  # catches one set in the worker's own environment.
+  multihost_backend = os.environ.get("TPU_MULTIHOST_BACKEND", "")
+  if multihost_backend:
+    raise ValueError(
+        "Loading an evaluation checkpoint does not support"
+        f" TPU_MULTIHOST_BACKEND={multihost_backend!r}: inprocess_vllm cannot"
+        " bind live local model weights through the external executor."
+    )
+  # Fails on a bad path before the slow sampler startup.
+  scanned_checkpoint_loader.resolve_scanned_checkpoint(checkpoint_path)
+  worker.initialize()
+  logging.info("Loading evaluation checkpoint %s...", checkpoint_path)
+  scanned_checkpoint_loader.load_scanned_checkpoint(
+      checkpoint_path, sampler, additional_config["maxtext_config"]
+  )
+  logging.info("Rollout worker serves checkpoint %s.", checkpoint_path)
 
 
 def main(
@@ -853,6 +1034,15 @@ def main(
         worker_service.stop()
       finally:
         await worker_service.sampler.stop()
+
+    eval_checkpoint_path = resolve_config.eval_checkpoint_path(hp)
+    if eval_checkpoint_path is not None:
+      try:
+        _load_eval_checkpoint(hp, worker_service, eval_checkpoint_path)
+      except BaseException:
+        # The vLLM engine may already run; stop it before failing.
+        await _drain()
+        raise
 
     await node_utils.serve_worker(
         worker_service,

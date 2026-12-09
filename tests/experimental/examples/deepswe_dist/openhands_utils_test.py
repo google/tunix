@@ -20,6 +20,8 @@ import base64
 import dataclasses
 import re
 import shlex
+import types
+from unittest import mock
 
 from absl.testing import absltest
 from tunix.experimental.examples.deepswe_dist import openhands_utils
@@ -190,6 +192,33 @@ class OpenhandsUtilsTest(absltest.TestCase):
     self.assertEqual(runtime.setup_env_calls, 1)
     self.assertEmpty(runtime.applied_patches)
     self.assertFalse(any("git apply" in cmd for _, cmd in runtime.commands))
+
+  def test_evaluate_patch_reraises_sandbox_lost_error(self):
+    class FakeSandboxLostError(RuntimeError):
+      pass
+
+    fake_sdk = types.ModuleType("agent_sandbox_rl")
+    setattr(fake_sdk, "SandboxLostError", FakeSandboxLostError)
+
+    runtime = _FakeRuntime()
+    env = _FakeEvalEnv(runtime)
+    patch = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+
+    def _boom():
+      raise FakeSandboxLostError("pod preempted")
+
+    with mock.patch.dict("sys.modules", {"agent_sandbox_rl": fake_sdk}):
+      with self.assertRaisesRegex(FakeSandboxLostError, "pod preempted"):
+        openhands_utils.evaluate_patch_in_fresh_container(
+            env, patch, orig_compute_reward=_boom
+        )
 
 
 if __name__ == "__main__":

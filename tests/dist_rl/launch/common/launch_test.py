@@ -46,6 +46,8 @@ _ENV_PASSTHROUGH = frozenset({
     "HF_TOKEN",
     "LOG_ROOT",
     "ORCHESTRATOR_ID",
+    "OTEL_DASHBOARD",
+    "OTEL_DASHBOARD_BIN",
     "PYTHON",
     "PYTHONPATH",
     "PYTHON_BIN",
@@ -200,6 +202,25 @@ class LaunchScriptsTest(absltest.TestCase):
     # The reference worker registers through discovery; every node, including
     # the orchestrator, gets the same config arguments.
     self.assertNotIn("inference_addr", res.stdout)
+
+  def test_local_eval_starts_the_rollout_and_the_orchestrator_only(self):
+    res = self._run_launch(
+        [
+            "--dry-run",
+            "cluster_config.target=local",
+            "run_mode=eval",
+            # In training, the KL penalty starts a reference worker.
+            "agentic_grpo_config.beta=0.04",
+            "cluster_config.local.inference_devices=4,5",
+        ],
+    )
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    self.assertNotIn("Trainer command:", res.stdout)
+    self.assertNotIn("Inference command:", res.stdout)
+    self.assertIn("Rollout command:", res.stdout)
+    self.assertIn("Orchestrator command:", res.stdout)
+    # Every node resolves the evaluation from the same arguments.
+    self.assertEqual(res.stdout.count("run_mode=eval"), 2)
 
   def test_local_dry_run_flag_does_not_launch(self):
     res = self._run_launch([
@@ -590,6 +611,53 @@ class LaunchScriptsTest(absltest.TestCase):
     self.assertIn("ENABLE_PATHWAYS_PERSISTENCE=1", res_persistence.stdout)
     self.assertNotIn("ENABLE_PATHWAYS_PERSISTENCE=true", res_persistence.stdout)
 
+  def test_k8s_eval_starts_no_trainer(self):
+    eval_args = [
+        "--dry-run",
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=test-image",
+        "run_mode=eval",
+        # In training, the KL penalty needs a reference worker, which k8s.sh
+        # does not deploy.
+        "agentic_grpo_config.beta=0.04",
+    ]
+    res = self._run_launch(["start", *eval_args])
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    # A trainer left over from the training run is still deleted.
+    self.assertIn("kubectl delete jobset testuser-train -n default", res.stdout)
+    self.assertCountEqual(_dry_run_jobsets(res.stdout), ["testuser-orch"])
+    self.assertNotIn("nodes.trainer.main", res.stdout)
+    self.assertIn("nodes.rollout.main", res.stdout)
+
+    res = self._run_launch(["trainer", *eval_args])
+    self.assertNotEqual(res.returncode, 0)
+    self.assertIn("run_mode=eval starts no trainer", res.stderr)
+    self.assertNotIn("apiVersion:", res.stdout)
+
+  def test_k8s_rollout_pathways_persistence(self):
+    args = [
+        "rollout",
+        "--dry-run",
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=test-image",
+        "agentic_grpo_config.beta=0.0",
+        "cluster_config.k8s.rollout.tpu_slice=tpu7x:2x2x1",
+    ]
+    pathways = ["cluster_config.k8s.rollout.jobset_yaml=jobset.pathways.yaml"]
+    persistence = ["cluster_config.pathways.rollout.persistence=true"]
+    for overrides, expected in (
+        (pathways, False),
+        (pathways + persistence, True),
+        # Persistence is a Pathways setting; other templates ignore it.
+        (persistence, False),
+    ):
+      with self.subTest(overrides=overrides):
+        res = self._run_launch(args + overrides)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(
+            "ENABLE_PATHWAYS_PERSISTENCE=1" in res.stdout, expected
+        )
+
   def test_k8s_requires_tunix_image(self):
     res = self._run_launch([
         "--dry-run",
@@ -730,6 +798,17 @@ class LaunchScriptsTest(absltest.TestCase):
       self.assertIn(f"DIST_RL_ROLLOUT_REPLICA={i}", yaml.safe_dump(doc))
 
   def test_k8s_rollout_compilation_cache_comes_from_the_config(self):
+    k8s_sh = (LAUNCH_DIR / "k8s.sh").read_text()
+    cache_loop = re.search(
+        r"for cache_var in (.*?); do", k8s_sh, flags=re.DOTALL
+    )
+    self.assertIsNotNone(cache_loop)
+    assert cache_loop is not None
+    k8s_cache_vars = set(
+        cache_loop.group(1).replace("\\\n", " ").split()
+    )
+    self.assertEqual(k8s_cache_vars, resolve_config.JAX_CACHE_ENV_VARS)
+
     args = [
         "start",
         "--dry-run",
@@ -1199,6 +1278,93 @@ class LaunchScriptsTest(absltest.TestCase):
     self.assertNotEqual(res.returncode, 0)
     self.assertIn("OTEL_PORT", res.stderr)
 
+  def test_k8s_ensures_and_logs_otel_dashboard_url(self):
+    bin_dir = pathlib.Path(self.create_tempdir().full_path)
+    kubectl_log = bin_dir / "kubectl_manifests.log"
+
+    fake_kubectl = bin_dir / "kubectl"
+    fake_kubectl.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$1" == "get" ]]; then exit 1; fi\n'
+        f'if [[ "$1" == "apply" ]]; then cat >> "{kubectl_log}"; fi\n'
+        "exit 0\n"
+    )
+    fake_kubectl.chmod(0o755)
+
+    fake_gcloud = bin_dir / "gcloud"
+    fake_gcloud.write_text(
+        "#!/bin/bash\n"
+        'if [[ "${FAKE_GCLOUD_FAIL:-0}" == "1" ]]; then\n'
+        '  echo "auth err" >&2; exit 1\n'
+        "fi\n"
+        'if [[ "$1 $2 $3" == "monitoring dashboards list" ]]; then\n'
+        "  echo '[]'\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1 $2 $3" == "monitoring dashboards create" ]]; then\n'
+        '  echo \'{"name":"projects/1/dashboards/shared-42"}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n"
+    )
+    fake_gcloud.chmod(0o755)
+
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "ENTER_KUBE_CONTEXT": "/dev/null",
+        "GOOGLE_CLOUD_PROJECT": "proj-auto",
+    }
+
+    # 1. `launch.sh otel` ensures the shared template dashboard.
+    res = self._run_launch(
+        ["otel", "cluster_config.target=k8s"], extra_env=base_env
+    )
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    self.assertIn(
+        "[launcher] OTel dashboard:"
+        " https://console.cloud.google.com/monitoring/dashboards/builder/shared-42"
+        "?project=proj-auto",
+        res.stderr,
+    )
+
+    # 2. `launch.sh start` logs the run-filtered URL without altering pod args.
+    start_args = [
+        "start",
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=test-image",
+        "cluster_config.run_id=run_auto_1",
+        "agentic_grpo_config.beta=0.0",
+        "otel_config.enable=true",
+    ]
+    res = self._run_launch(start_args, extra_env=base_env)
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    self.assertIn(
+        "[launcher] OTel dashboard:"
+        " https://console.cloud.google.com/monitoring/dashboards/builder/shared-42"
+        ";filters=type:mlabel,key:tunix_run_id,val:run_auto_1?project=proj-auto",
+        res.stderr,
+    )
+    self.assertNotIn("otel_config.dashboard_id=", kubectl_log.read_text())
+
+    # 3. A failing gcloud call warns without blocking job launch.
+    fail_env = {**base_env, "FAKE_GCLOUD_FAIL": "1"}
+    res = self._run_launch(start_args, extra_env=fail_env)
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    self.assertIn("could not ensure Cloud Monitoring dashboard", res.stderr)
+
+    # 4. Explicit dashboard_id skips launcher ensure (orchestrator logs it).
+    res = self._run_launch(
+        [
+            *start_args,
+            "otel_config.dashboard_id=dash-manual",
+            "otel_config.dashboard_project=proj-manual",
+        ],
+        extra_env=fail_env,
+    )
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    self.assertNotIn("could not ensure Cloud Monitoring dashboard", res.stderr)
+    self.assertNotIn("[launcher] OTel dashboard:", res.stderr)
+
   def test_role_env_and_sandbox_settings_render_into_processes(self):
     role_args = [
         "agentic_grpo_config.beta=0.0",
@@ -1479,6 +1645,18 @@ class LaunchScriptsTest(absltest.TestCase):
         "TRAINER_PATHWAYS_LOCAL_INIT",
         "ALLOW_MULTIPLE_LIBTPU_LOAD",
     )
+    managed_vars: set[str] = set()
+    for line in fn_src.splitlines():
+      stripped = line.strip()
+      if stripped.startswith("export "):
+        managed_vars.add(stripped.removeprefix("export ").split("=", 1)[0])
+      elif stripped.startswith("unset "):
+        managed_vars.update(stripped.removeprefix("unset ").split())
+    self.assertEqual(
+        managed_vars,
+        resolve_config.LOCAL_WORKER_ENV_VARS | {"LIBTPU_INIT_ARGS"},
+    )
+    self.assertEqual(set(tracked_keys), managed_vars)
 
     def run_worker_env(
         framework: str, accelerator: str, devices: str, use_pathways: str
@@ -1557,6 +1735,78 @@ class LaunchScriptsTest(absltest.TestCase):
         "LIBTPU_INIT_ARGS",
     ):
       self.assertIsNone(pathways_tpu_env[tpu_key], msg=tpu_key)
+
+  def test_k8s_tpu_orchestrator_and_torch_tpu_ray_rollout_dry_run(self):
+    res = self._run_launch([
+        "start",
+        "--dry-run",
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=test-image",
+        "cluster_config.run_id=run_v7x_orch_test",
+        "agentic_grpo_config.beta=0.0",
+        "execution_targets.trainer=jax:tpu",
+        "execution_targets.rollout=torch:tpu",
+        "weight_sync_config.mode=raiden",
+        "cluster_config.k8s.use_dynamic_slicing=true",
+        "cluster_config.k8s.head_nodepool=cpu-highmem-np",
+        "cluster_config.k8s.tpu_reservation=v7x-res-1",
+        "cluster_config.k8s.fail_fast=true",
+        "cluster_config.k8s.teardown_gang_on_exit=true",
+        (
+            "cluster_config.k8s.orchestrator.jobset_yaml="
+            "jobset.tpu.orchestrator.yaml"
+        ),
+        "cluster_config.k8s.orchestrator.tpu_slice=tpu7x:2x2x1",
+        "cluster_config.k8s.trainer.jobset_yaml=jobset.pathways.yaml",
+        "cluster_config.k8s.trainer.tpu_slice=tpu7x:4x8x16",
+        "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+        "cluster_config.k8s.rollout.tpu_slice=tpu7x:4x4x2",
+    ])
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    jobsets = _dry_run_jobsets(res.stdout)
+    self.assertCountEqual(
+        jobsets, ["testuser-orch", "testuser-train", "testuser-roll"]
+    )
+
+    # Verify k8s.sh wires TPU orchestrator placement, reservation, dynamic
+    # slicing, and gang teardown (without fail-fast guard).
+    orch_pod_tpl = jobsets["testuser-orch"]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]
+    self.assertEqual(
+        orch_pod_tpl["metadata"]["annotations"][
+            "cloud.google.com/gke-tpu-slice-topology"
+        ],
+        "2x2x1",
+    )
+    orch_pod = orch_pod_tpl["spec"]
+    self.assertEqual(
+        orch_pod["nodeSelector"],
+        {
+            "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+            "cloud.google.com/reservation-name": "v7x-res-1",
+        },
+    )
+    (orch_container,) = orch_pod["containers"]
+    orch_env = {
+        e["name"]: e["value"] for e in orch_container["env"] if "value" in e
+    }
+    self.assertEqual(orch_env["JAX_PLATFORMS"], "cpu")
+    self.assertIn(
+        '-l "scheduling.x-k8s.io/gang-id=run_v7x_orch_test"',
+        orch_container["command"][2],
+    )
+    self.assertNotIn("forcing exit code 1", orch_container["command"][2])
+
+    # Verify k8s.sh passes `--ray_torch_tpu` for torch:tpu Ray rollouts.
+    roll_cmd = jobsets["testuser-roll"]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]["spec"]["containers"][0]["command"][2]
+    self.assertIn("unset TPU_VISIBLE_CHIPS", roll_cmd)
+    self.assertIn('--resources=\'{"TPU": 8}\'', roll_cmd)
+    self.assertIn('--labels="ray.io/tpu-worker-id=${POD_INDEX}"', roll_cmd)
+    self.assertIn('grep -E -q "/64(\\.0)? TPU"', roll_cmd)
+
 
 if __name__ == "__main__":
   absltest.main()

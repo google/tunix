@@ -59,16 +59,19 @@
           "max_prompt_length": 1024,
           "max_response_length": 1024,
           "max_tokens_to_generate": 1024,
+          "num_logprobs": 1,
           "overlong_filter": false,
           "partial_rollout": false,
           "return_logprobs": true,
           "return_routed_experts": false,
           "routed_experts_encode_mode": "auto",
           "routed_experts_num_experts": null,
+          "seed": 42,
           "temperature": 1.0,
           "top_k": -1,
           "top_p": 1.0,
           "trajectory_store_config": null,
+          "weight_sync_auto_h2d": true,
           "weight_sync_mode": "WeightSyncMode.NONE"
         }
       }

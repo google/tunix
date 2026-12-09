@@ -200,7 +200,7 @@ class YamlGeneratorTest(parameterized.TestCase):
           (
               "invalid_num_chips",
               "tpu7x:1x2",
-              AssertionError,
+              ValueError,
           ),
       )
   )
@@ -642,6 +642,7 @@ class YamlGeneratorTest(parameterized.TestCase):
 
   @parameterized.parameters(
       "jobset.cpu.yaml",
+      "jobset.tpu.orchestrator.yaml",
       "jobset.pathways.yaml",
       "jobset.tpu.yaml",
       "jobset.mcjax.yaml",
@@ -655,7 +656,7 @@ class YamlGeneratorTest(parameterized.TestCase):
         "yaml_generator.py",
         template_file,
         "--jobset_name=test-job",
-        "--tpu_slice=tpuv5e:4x4",
+        "--tpu_slice=tpuv5e:2x2",
         "--cpu_machine=n2-standard-64",
     ]
     with mock.patch.object(sys, "argv", argv):
@@ -2113,6 +2114,248 @@ class YamlGeneratorTest(parameterized.TestCase):
     self.assertIn("logs", doc["service"]["pipelines"])
     for exporter in doc["service"]["pipelines"]["logs"]["exporters"]:
       self.assertIn(exporter, doc["exporters"])
+
+  def test_generate_tpu_orchestrator_yaml_dynamic_slicing_and_teardown(self):
+    doc = self._render_yaml(
+        _get_template_path("jobset.tpu.orchestrator.yaml"),
+        "--jobset_name=test-tpu-orch",
+        "--namespace=priority-dev",
+        "--queue_name=preemptible-queue",
+        "--tpu_slice=tpu7x:2x2x1",
+        "--use_dynamic_slicing",
+        "--tpu_reservation=my-v7x-res",
+        "--gang_id=run-2p4t-1",
+        "--teardown_gang_on_exit",
+        "--cpu_memory=512Gi",
+        "--cpu_memory_limit=800Gi",
+        "--worker_container_image=orch-img:v1",
+        "--worker_container_port=20000",
+        "--worker_startup_command=echo orch-start",
+    )
+    self.assertEqual(doc["metadata"]["name"], "test-tpu-orch")
+    self.assertEqual(doc["metadata"]["namespace"], "priority-dev")
+    self.assertEqual(
+        doc["metadata"]["labels"],
+        {
+            "kueue.x-k8s.io/queue-name": "preemptible-queue",
+            "scheduling.x-k8s.io/gang-id": "run-2p4t-1",
+        },
+    )
+    self.assertEqual(doc["spec"]["failurePolicy"]["maxRestarts"], 0)
+    (rjob,) = doc["spec"]["replicatedJobs"]
+    job_spec = rjob["template"]["spec"]
+    self.assertEqual(job_spec["backoffLimit"], 0)
+    self.assertEqual(job_spec["completions"], 1)
+    self.assertEqual(job_spec["parallelism"], 1)
+    pod_tpl = job_spec["template"]
+    self.assertEqual(
+        pod_tpl["metadata"]["annotations"],
+        {
+            "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+            "cloud.google.com/gke-tpu-slice-topology": "2x2x1",
+            "cloud.google.com/skip-tpu-webhook-check": "true",
+        },
+    )
+    pod_spec = pod_tpl["spec"]
+    self.assertEqual(pod_spec["restartPolicy"], "Never")
+    self.assertEqual(pod_spec["terminationGracePeriodSeconds"], 300)
+    self.assertEqual(
+        pod_spec["nodeSelector"],
+        {
+            "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+            "cloud.google.com/reservation-name": "my-v7x-res",
+        },
+    )
+    self.assertNotIn("affinity", pod_spec)
+    (container,) = pod_spec["containers"]
+    self.assertEqual(
+        container["resources"],
+        {
+            "limits": {"google.com/tpu": "4", "memory": "800Gi"},
+            "requests": {"google.com/tpu": "4", "memory": "512Gi"},
+        },
+    )
+    env_map = {e["name"]: e["value"] for e in container["env"] if "value" in e}
+    self.assertEqual(env_map["JAX_PLATFORMS"], "cpu")
+    script = container["command"][2]
+    self.assertIn("echo orch-start", script)
+    self.assertIn("kubectl delete jobsets.jobset.x-k8s.io", script)
+    self.assertIn('--field-selector="metadata.name!=test-tpu-orch"', script)
+    self.assertNotIn("Worker exited with code 0 unexpectedly", script)
+    self.assertIn(
+        {"name": "dshm", "emptyDir": {"medium": "Memory"}},
+        pod_spec["volumes"],
+    )
+    self.assertIn(
+        {"name": "dshm", "mountPath": "/dev/shm"},
+        container["volumeMounts"],
+    )
+
+  def test_tpu_orchestrator_static_slice_and_empty_memory(self):
+    doc = self._render_yaml(
+        _get_template_path("jobset.tpu.orchestrator.yaml"),
+        "--jobset_name=test-static-orch",
+        "--tpu_slice=tpu7x:2x2x1",
+    )
+    pod_tpl = doc["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+    pod_spec = pod_tpl["spec"]
+    self.assertEqual(
+        pod_spec["nodeSelector"],
+        {
+            "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+            "cloud.google.com/gke-tpu-topology": "2x2x1",
+        },
+    )
+    (container,) = pod_spec["containers"]
+    self.assertEqual(
+        container["resources"],
+        {
+            "limits": {"google.com/tpu": "4"},
+            "requests": {"google.com/tpu": "4"},
+        },
+    )
+    self.assertNotIn("kubectl delete", container["command"][2])
+
+  @parameterized.named_parameters(
+      ("missing_slice", [], ValueError, "requires a single-host 4-chip"),
+      (
+          "multihost_slice",
+          ["--tpu_slice=tpu7x:2x2x2"],
+          ValueError,
+          "requires a single-host 4-chip",
+      ),
+      (
+          "fail_fast_unsupported",
+          ["--tpu_slice=tpu7x:2x2x1", "--fail_fast"],
+          ValueError,
+          "--fail_fast is not supported by template",
+      ),
+  )
+  def test_tpu_orchestrator_validation_errors(
+      self, extra_argv, exc_type, error_regex
+  ):
+    with self.assertRaisesRegex(exc_type, error_regex):
+      self._render_yaml(
+          _get_template_path("jobset.tpu.orchestrator.yaml"),
+          "--jobset_name=test-bad-orch",
+          *extra_argv,
+      )
+
+  def test_generate_mcjax_ray_yaml_torch_tpu(self):
+    # Single render for dual-core v7x (32 chips -> 8 TPU/host, 64 total),
+    # verifying both worker command and head script execution under bash.
+    ray_template = _get_template_path("jobset.mcjax.ray.yaml")
+    doc = self._render_yaml(
+        ray_template,
+        "--jobset_name=roll",
+        "--tpu_slice=tpu7x:4x4x2",
+        "--ray_torch_tpu",
+        (
+            '--ray_head_pre_init_command=ray() { if [ "$1" = "start" ]; then '
+            'echo "ARGS=$* VISIBLE=${TPU_VISIBLE_CHIPS:-UNSET}'
+            ' NOSET=${RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS:-UNSET}";'
+            ' return 0; fi; echo "0.0/64.0 TPU"; return 0; }'
+        ),
+        "--worker_startup_command=echo READY",
+    )
+    head_script = doc["spec"]["replicatedJobs"][0]["template"]["spec"][
+        "template"
+    ]["spec"]["containers"][0]["command"][2]
+    self.assertIn(
+        'ray start --address=${RAY_HEAD}:6379 --resources=\'{"TPU": 8}\''
+        ' --labels="ray.io/tpu-worker-id=${POD_INDEX}" --block',
+        head_script,
+    )
+    for noset_in, noset_expected in ((None, "1"), ("0", "0")):
+      with self.subTest(noset_in=noset_in):
+        env = dict(
+            os.environ,
+            JOBSET_NAME="roll",
+            REPLICATED_JOB_NAME="proc",
+            JOB_INDEX="0",
+            POD_INDEX="0",
+            TPU_VISIBLE_CHIPS="0,1,2,3",
+        )
+        if noset_in is None:
+          env.pop("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS", None)
+        else:
+          env["RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"] = noset_in
+        res = subprocess.run(
+            ["bash", "-c", head_script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn(
+            'ARGS=start --head --port=6379 --resources={"TPU": 8}'
+            " --labels=ray.io/tpu-worker-id=0 VISIBLE=UNSET"
+            f" NOSET={noset_expected}",
+            res.stdout,
+        )
+        self.assertIn("READY", res.stdout)
+
+    # Single-core TPU (cores_per_chip=1): 4 TPU/host, 8 total for tpuv5e:2x4.
+    v5e_doc = self._render_yaml(
+        ray_template,
+        "--jobset_name=roll-v5e",
+        "--tpu_slice=tpuv5e:2x4",
+        "--ray_torch_tpu",
+    )
+    v5e_script = v5e_doc["spec"]["replicatedJobs"][0]["template"]["spec"][
+        "template"
+    ]["spec"]["containers"][0]["command"][2]
+    self.assertIn('--resources=\'{"TPU": 4}\'', v5e_script)
+    self.assertIn('grep -E -q "/8(\\.0)? TPU"', v5e_script)
+
+    # `--ray_torch_tpu` fails fast when `--tpu_slice` is missing or template
+    # does not support it.
+    with self.assertRaisesRegex(
+        ValueError, "--ray_torch_tpu requires --tpu_slice"
+    ):
+      self._render_yaml(ray_template, "--jobset_name=roll", "--ray_torch_tpu")
+    with self.assertRaisesRegex(
+        ValueError, "--ray_torch_tpu is not supported by template"
+    ):
+      self._render_yaml(
+          _get_template_path("jobset.tpu.yaml"),
+          "--jobset_name=test-tpu",
+          "--tpu_slice=tpu7x:2x2x1",
+          "--ray_torch_tpu",
+      )
+
+  @parameterized.parameters(
+      ("jobset.tpu.yaml", "tpu7x:2x2x1", "4"),
+      ("jobset.mcjax.yaml", "tpuv5p:2x2x2", "8"),
+      ("jobset.pathways.yaml", "tpu7x:2x2x2", "8"),
+      ("jobset.mcjax.ray.yaml", "tpuv6e:2x4", "8"),
+      ("jobset.mcjax.ray.yaml", "tpuv6ea:2x4", "8"),
+      ("leaderworkerset.mcjax.ray.yaml", "tpuv5e:4x4", "16"),
+  )
+  def test_tpu_templates_inject_allocated_chips_env(
+      self, template_name, tpu_slice, expected_value
+  ):
+    rendered = self._render_yaml(
+        _get_template_path(template_name),
+        "--jobset_name=test-worker",
+        f"--tpu_slice={tpu_slice}",
+    )
+    if rendered["kind"] == "LeaderWorkerSet":
+      containers = rendered["spec"]["leaderWorkerTemplate"]["workerTemplate"][
+          "spec"
+      ]["containers"]
+    else:
+      containers = rendered["spec"]["replicatedJobs"][0]["template"]["spec"][
+          "template"
+      ]["spec"]["containers"]
+    env = {
+        item["name"]: item.get("value")
+        for item in containers[0]["env"]
+        if "name" in item
+    }
+    self.assertEqual(env["TUNIX_ALLOCATED_CHIPS"], expected_value)
 
 
 if __name__ == "__main__":

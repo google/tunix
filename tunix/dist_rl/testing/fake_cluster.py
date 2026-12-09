@@ -33,7 +33,7 @@ from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import rollout_worker as rollout_worker_lib
 from tunix.dist_rl.worker import trainer_worker as trainer_worker_lib
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 
 class RecordingFaultHandler(weight_sync.WeightSyncHandler):
@@ -51,6 +51,11 @@ class RecordingFaultHandler(weight_sync.WeightSyncHandler):
     ] = []
     self.transfer_gate: fault_injection.FaultGate | None = None
     self.fail_on_transfer: Exception | None = None
+
+  @property
+  def mode(self) -> weight_sync.WeightSyncMode:
+    """Transport mode reported for coordinator telemetry."""
+    return weight_sync.WeightSyncMode.IN_MEMORY
 
   def register_work_unit(self, metadata: weight_sync.WorkUnitMetadata) -> None:
     """Registers a single work unit as called by WeightSyncCoordinator."""

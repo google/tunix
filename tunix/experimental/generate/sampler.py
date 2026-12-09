@@ -16,6 +16,7 @@
 
 import asyncio
 from collections.abc import Sequence
+import dataclasses
 import itertools
 import threading
 from typing import Any
@@ -27,6 +28,7 @@ import jax
 import jax.numpy as jnp
 import jaxtyping
 import numpy as np
+from tunix.common import configs as common_configs
 from tunix.dist_rl.rollout import sampler as sampler_lib
 from tunix.experimental.generate import driver as driver_lib
 from tunix.experimental.generate import engine as engine_lib
@@ -34,6 +36,49 @@ from tunix.experimental.generate import request as request_lib
 from tunix.generate import base_sampler
 from tunix.generate import tokenizer_adapter
 from tunix.generate import utils
+
+
+def _build_engine(
+    transformer: nnx.Module,
+    tokenizer: tokenizer_adapter.TokenizerAdapter,
+    rollout_config: common_configs.RolloutConfig,
+    mesh: jax.sharding.Mesh,
+    max_model_len: int | None,
+) -> engine_lib.LLMEngine:
+  """Returns an engine running `transformer` as `rollout_config` describes.
+
+  Args:
+    transformer: The model to sample from. Its `cache_geometries` returns the
+      geometry of each of its KV caches.
+    tokenizer: The tokenizer for text prompts.
+    rollout_config: The engine's settings.
+    mesh: The mesh the model runs on.
+    max_model_len: The maximum number of tokens a sequence may hold. Defaults to
+      `rollout_config.max_prompt_length + rollout_config.max_tokens_to_generate`.
+
+  Raises:
+    ValueError: If `rollout_config.rollout_vanilla_v2_hbm_utilization` is
+      invalid or device HBM is insufficient.
+  """
+  eos_token_ids: set[int] = set()
+  if tokenizer.eos_id() is not None:
+    eos_token_ids.add(tokenizer.eos_id())
+  if rollout_config.eos_tokens:
+    eos_token_ids.update(rollout_config.eos_tokens)
+  engine_rollout_config = dataclasses.replace(
+      rollout_config, eos_tokens=list(eos_token_ids)
+  )
+  if max_model_len is None:
+    max_model_len = (
+        rollout_config.max_prompt_length
+        + rollout_config.max_tokens_to_generate
+    )
+  return engine_lib.LLMEngine(
+      transformer,
+      rollout_config=engine_rollout_config,
+      mesh=mesh,
+      max_model_len=max_model_len,
+  )
 
 
 class Sampler(base_sampler.BaseSampler):
@@ -47,43 +92,48 @@ class Sampler(base_sampler.BaseSampler):
 
   def __init__(
       self,
-      engine: engine_lib.LLMEngine,
-      tokenizer: tokenizer_adapter.TokenizerAdapter,
+      transformer: nnx.Module,
+      tokenizer: Any,
+      rollout_config: common_configs.RolloutConfig,
+      mesh: jax.sharding.Mesh,
+      max_model_len: int | None = None,
       *,
-      server_mode: bool = False,
       server_poll_interval_s: float = 0.004,
-      server_submission_threshold: int = 0,
-      server_submission_timeout_s: float = 0.0,
   ):
-    """Initializes the sampler, starting the engine loop in server mode.
+    """Initializes the sampler, building its `LLMEngine` and optional driver.
 
     Args:
-      engine: The engine to sample from. The sampler owns it once constructed.
-      tokenizer: The tokenizer for text prompts.
-      server_mode: Whether to run the engine on a `VanillaInProcessDriver`.
+      transformer: The model to sample from. Must have a `config` with a `dtype`
+        and implement `cache_geometries()`.
+      tokenizer: A `TokenizerAdapter`, or a raw tokenizer to wrap in one.
+      rollout_config: The engine and server-mode settings. Its `eos_tokens` are
+        merged with `tokenizer.eos_id()`, and its `rollout_vanilla_v2_*` fields
+        configure KV cache sizing, continuous batching, and server mode.
+      mesh: The mesh the model runs on.
+      max_model_len: The maximum number of tokens a sequence may hold (prompt +
+        generated). Defaults to `rollout_config.max_prompt_length +
+        rollout_config.max_tokens_to_generate`.
       server_poll_interval_s: How long the background loop waits for new work
-        before looking again, in seconds. Only used when `server_mode` is True.
-      server_submission_threshold: Only hand queued requests to the engine once
-        this many have accumulated. 0 submits them as soon as they arrive. Only
-        used when `server_mode` is True.
-      server_submission_timeout_s: Submit a partial batch anyway once this many
-        seconds have elapsed since the first request of the current window
-        arrived. 0 disables the timeout, so a partial batch waits until the
-        threshold is reached. Only used when `server_mode` is True.
+        before looking again, in seconds. Only used when
+        `rollout_config.rollout_vanilla_v2_server_mode` is True.
     """
-    self._engine = engine
+    if not isinstance(tokenizer, tokenizer_adapter.TokenizerAdapter):
+      tokenizer = tokenizer_adapter.TokenizerAdapter(tokenizer)
     self._tokenizer = tokenizer
+    self._engine = _build_engine(
+        transformer, tokenizer, rollout_config, mesh, max_model_len
+    )
     # Serializes offline calls and weight changes. In server mode, the driver
     # serializes them instead.
     self._engine_lock = threading.Lock()
     self._request_counter = itertools.count()
     self._driver: driver_lib.VanillaInProcessDriver | None = None
-    if server_mode:
+    if rollout_config.rollout_vanilla_v2_server_mode:
       self._driver = driver_lib.VanillaInProcessDriver(
-          engine,
+          self._engine,
           poll_interval_s=server_poll_interval_s,
-          submission_threshold=server_submission_threshold,
-          submission_timeout_s=server_submission_timeout_s,
+          submission_threshold=rollout_config.rollout_vanilla_v2_server_mode_submission_threshold,
+          submission_timeout_s=rollout_config.rollout_vanilla_v2_server_mode_submission_timeout_s,
       )
       self._driver.start()
 
@@ -256,6 +306,16 @@ class Sampler(base_sampler.BaseSampler):
           )
         logprobs.append(output.logprobs)
 
+    top_token_ids: list[np.ndarray] | None = None
+    top_logprobs: list[np.ndarray] | None = None
+    if return_logprobs and outputs and outputs[0].top_token_ids is not None:
+      top_token_ids, top_logprobs = [], []
+      for output in outputs:
+        if output.top_token_ids is None or output.top_logprobs is None:
+          raise ValueError('Not all outputs have top logprobs.')
+        top_token_ids.append(output.top_token_ids)
+        top_logprobs.append(output.top_logprobs)
+
     if pad_output:
       target_len = (
           padded_prompt_len + max_generation_steps
@@ -291,6 +351,8 @@ class Sampler(base_sampler.BaseSampler):
             if logits is not None
             else None
         ),
+        topk_token_ids=top_token_ids,
+        topk_logprobs=top_logprobs,
     )
 
   def generate(
@@ -398,6 +460,8 @@ class Sampler(base_sampler.BaseSampler):
         prompt_token_ids=output.prompt_token_ids,
         token_ids=output.token_ids,
         logprobs=output.logprobs,
+        topk_token_ids=output.top_token_ids,
+        topk_logprobs=output.top_logprobs,
         logits=output.logits,
         finish_reason=output.finish_reason,
     )
@@ -413,7 +477,7 @@ class Sampler(base_sampler.BaseSampler):
     """The weights the engine runs, which every step reads in place.
 
     Mutating this state in place requires no concurrent requests in flight
-    (prefer `update_params` in `server_mode=True`).
+    (prefer `update_params` in server mode).
     """
     return self._engine.transformer_state
 
@@ -433,7 +497,7 @@ class Sampler(base_sampler.BaseSampler):
     """Discards the engine's KV caches after `transformer_state` changes in place.
 
     Mutating `transformer_state` in place requires no concurrent requests in
-    flight (prefer `update_params` in `server_mode=True`).
+    flight (prefer `update_params` in server mode).
     """
     if self._driver is not None:
       self._driver.reset_kv_caches()

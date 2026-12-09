@@ -803,6 +803,165 @@ class LifecycleDriverTest(absltest.TestCase):
     self.assertEqual(info.resources["routed_experts_shape"], (61, 8))
     self.assertEqual(info.resources["staging_max_bytes"], 16 * 1024 * 1024)
 
+  def test_bring_up_runs_pre_compile_fn_after_verify_and_overrides_dummy_data(
+      self,
+  ):
+    for actor_dummy in ("actor-dummy", None):
+      with self.subTest(actor_dummy=actor_dummy):
+        registry = worker_registry.WorkerRegistry()
+        events: list[str] = []
+
+        def _make_handle(wid: str) -> mock.MagicMock:
+          handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+
+          def _submit(method_name, *args, **kwargs):
+            del args, kwargs
+            events.append(f"{wid}:{method_name}")
+            return datatypes.Response()
+
+          handle.submit.side_effect = _submit
+          return handle
+
+        actor_handle = _make_handle("actor-0")
+        rollout_handle = _make_handle("rollout-0")
+        registry.register_handle("actor-0", [datatypes.Role.ACTOR], actor_handle)
+        registry.register_handle(
+            "rollout-0", [datatypes.Role.ROLLOUT], rollout_handle
+        )
+
+        def _verify(infos):
+          del infos
+          events.append("verify")
+
+        def _pre_compile(targets):
+          events.append("pre_compile")
+          return {
+              info.worker_id: actor_dummy
+              for info, _ in targets
+              if datatypes.Role.ACTOR.value in info.roles
+          }
+
+        lifecycle.LifecycleDriver(registry, verify_fn=_verify).bring_up(
+            "default-dummy", pre_compile_fn=_pre_compile
+        )
+
+        verify_idx = events.index("verify")
+        pre_compile_idx = events.index("pre_compile")
+        init_indices = [
+            i for i, e in enumerate(events) if e.endswith(":initialize")
+        ]
+        compile_indices = [
+            i for i, e in enumerate(events) if e.endswith(":compile")
+        ]
+        start_indices = [
+            i for i, e in enumerate(events) if e.endswith(":start")
+        ]
+        self.assertLess(max(init_indices), verify_idx)
+        self.assertLess(verify_idx, pre_compile_idx)
+        self.assertLess(pre_compile_idx, min(compile_indices))
+        self.assertLess(max(compile_indices), min(start_indices))
+        actor_handle.submit.assert_any_call("compile", actor_dummy)
+        rollout_handle.submit.assert_any_call("compile", "default-dummy")
+
+    registry = worker_registry.WorkerRegistry()
+    r_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    r_handle.submit.return_value = datatypes.Response()
+    registry.register_handle("r0", [datatypes.Role.ROLLOUT], r_handle)
+    lifecycle.LifecycleDriver(registry).bring_up(
+        "default-dummy", pre_compile_fn=lambda targets: None
+    )
+    r_handle.submit.assert_any_call("compile", "default-dummy")
+
+  def test_bring_up_skips_pre_compile_fn_when_verify_fn_raises(self):
+    registry = worker_registry.WorkerRegistry()
+    actor_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    actor_handle.submit.return_value = datatypes.Response()
+    registry.register_handle("actor-0", [datatypes.Role.ACTOR], actor_handle)
+    pre_compile_fn = mock.MagicMock()
+
+    def _failing_verify(infos):
+      del infos
+      raise ValueError("verify failed")
+
+    with self.assertRaisesRegex(ValueError, "verify failed"):
+      lifecycle.LifecycleDriver(
+          registry, verify_fn=_failing_verify
+      ).bring_up("default-dummy", pre_compile_fn=pre_compile_fn)
+
+    pre_compile_fn.assert_not_called()
+    self.assertEqual(
+        [c.args[0] for c in actor_handle.submit.call_args_list],
+        ["initialize"],
+    )
+
+  def test_default_max_workers_fans_out_above_32_in_single_wave(self):
+    fleet_size = 40
+    start_barrier = threading.Barrier(fleet_size, timeout=5.0)
+    stop_barrier = threading.Barrier(fleet_size, timeout=5.0)
+
+    class _BarrierWorker(mock_worker.MockWorker):
+
+      def start(self) -> datatypes.Response:
+        start_barrier.wait()
+        return super().start()
+
+      def stop(self) -> datatypes.Response:
+        stop_barrier.wait()
+        return super().stop()
+
+    registry = worker_registry.WorkerRegistry()
+    for i in range(fleet_size):
+      registry.register(_BarrierWorker(f"r{i}", roles={"rollout"}))
+
+    driver = lifecycle.LifecycleDriver(registry)
+    driver.bring_up(_DUMMY_DATA)
+    self.assertLen(
+        registry.targets(statuses=(worker_registry.AdmissionStatus.ACTIVE,)),
+        fleet_size,
+    )
+    driver.shutdown()
+
+  def test_invalid_max_workers_raises(self):
+    registry = worker_registry.WorkerRegistry()
+    for bad_value in (0, -1):
+      with self.assertRaisesRegex(ValueError, "max_workers must be >= 1"):
+        lifecycle.LifecycleDriver(registry, max_workers=bad_value)
+    for bad_type in (True, "4", 1.5):
+      with self.assertRaisesRegex(TypeError, "max_workers must be an int"):
+        lifecycle.LifecycleDriver(
+            registry, max_workers=bad_type  # pytype: disable=wrong-arg-types
+        )
+
+  def test_warns_when_fleet_exceeds_max_workers(self):
+    registry = worker_registry.WorkerRegistry()
+    for i in range(3):
+      registry.register(mock_worker.MockWorker(f"r{i}", roles={"rollout"}))
+    driver = lifecycle.LifecycleDriver(registry, max_workers=2)
+
+    with self.assertLogs(level="WARNING") as bring_up_logs:
+      driver.bring_up(_DUMMY_DATA)
+    self.assertIn(
+        "bring-up: 3 workers exceed max_workers=2", bring_up_logs.output[0]
+    )
+    self.assertIn("in 2 waves", bring_up_logs.output[0])
+
+    with self.assertLogs(level="WARNING") as shutdown_logs:
+      driver.shutdown()
+    self.assertIn(
+        "shutdown: 3 workers exceed max_workers=2", shutdown_logs.output[0]
+    )
+    self.assertIn("in 2 waves", shutdown_logs.output[0])
+
+  def test_does_not_warn_when_fleet_fits_max_workers(self):
+    registry = worker_registry.WorkerRegistry()
+    for i in range(2):
+      registry.register(mock_worker.MockWorker(f"r{i}", roles={"rollout"}))
+    driver = lifecycle.LifecycleDriver(registry, max_workers=2)
+
+    with self.assertNoLogs(level="WARNING"):
+      driver.bring_up(_DUMMY_DATA)
+      driver.shutdown()
+
 
 if __name__ == "__main__":
   absltest.main()

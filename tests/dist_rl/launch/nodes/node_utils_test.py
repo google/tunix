@@ -265,7 +265,6 @@ class ApplyLibraryEnvTest(absltest.TestCase):
         {
             "VERIFY_WEIGHTS": "false",
             "TPU_RAIDEN_DATA_NICS": "eth0",
-            "JAX_PLATFORMS": "cpu",
             "PJRT_DEVICE": "TPU",
         },
     )
@@ -428,6 +427,24 @@ class WorkerIdAndPortTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, f"{replica_env} must be set"):
         node_utils.worker_id(hp, "rollout", "rollout-0")
 
+  def test_rollout_replica_index_reads_and_validates_env(self):
+    single_hp = resolve_config.initialize([
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.rollout_id=exp-v2-9",
+        "agentic_grpo_config.beta=0.0",
+    ])
+    replica_env = node_utils.ROLLOUT_REPLICA_ENV
+    env = {k: v for k, v in os.environ.items() if k != replica_env}
+    with mock.patch.dict(os.environ, env, clear=True):
+      # Numeric suffix in a single-replica k8s rollout_id does not shift index.
+      self.assertEqual(node_utils.rollout_replica_index(single_hp), 0)
+
+    multi_hp = resolve_config.initialize(
+        [*_EXTERNAL, "cluster_config.rollout_replicas=4"]
+    )
+    with mock.patch.dict(os.environ, {replica_env: "3"}):
+      self.assertEqual(node_utils.rollout_replica_index(multi_hp), 3)
+
   def test_service_port_reads_role_port(self):
     port_env = node_utils.WORKER_PORT_ENV
     env = {k: v for k, v in os.environ.items() if k != port_env}
@@ -499,6 +516,8 @@ class SetupOtelMetricsTest(absltest.TestCase):
                     "tunix.run_id": "run_1",
                     "tunix.worker_id": "rollout-0",
                 },
+                export_dir="",
+                jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
             ),
             # The orchestrator registers no worker id.
             mock.call(
@@ -510,6 +529,8 @@ class SetupOtelMetricsTest(absltest.TestCase):
                     "tunix.role": "orchestrator",
                     "tunix.run_id": "run_1",
                 },
+                export_dir="",
+                jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
             ),
         ],
     )
@@ -563,6 +584,25 @@ class SetupOtelMetricsTest(absltest.TestCase):
                 node_utils.setup_otel_metrics(hp, role, worker_id_str=None),
                 installed,
             )
+
+  def test_passes_colocated_trajectory_store_export_dir(self):
+    hp = resolve_config.initialize([
+        "cluster_config.run_id=run_coloc",
+        "trajectory_store_config.enable=true",
+        "trajectory_store_config.backend=file",
+        "trajectory_store_config.dir=gs://test-bucket/trajs",
+        "otel_config.enable=true",
+        "otel_config.jsonl_flush_interval_ms=15000",
+    ])
+    with mock.patch.object(
+        otel_setup, "setup_metrics", return_value=True
+    ) as sm:
+      self.assertTrue(node_utils.setup_otel_metrics(hp, "orchestrator", None))
+    self.assertEqual(
+        sm.call_args.kwargs["export_dir"],
+        "gs://test-bucket/trajs/run_coloc/otel",
+    )
+    self.assertEqual(sm.call_args.kwargs["jsonl_flush_interval_ms"], 15000)
 
 
 class OptionalBoolTest(absltest.TestCase):
@@ -624,6 +664,7 @@ class ServeWorkerTest(absltest.TestCase):
   def setUp(self):
     super().setUp()
     self.context = mock.MagicMock()
+    self.context.allocated_chips.return_value = None
     self.worker = _StubWorker()
     self.server = mock.MagicMock(
         spec=remote_execution.GrpcRemoteExecutionServer
@@ -637,6 +678,19 @@ class ServeWorkerTest(absltest.TestCase):
             return_value=self.server,
         )
     )
+
+  def test_registers_allocated_chips_when_present(self):
+    self.context.allocated_chips.return_value = 4
+    self._serve()
+    raw = self.context.ipc.discovery.register.call_args.kwargs["metadata"]
+    metadata = pickle.loads(raw)  # pylint: disable=g-unsafe-pickle-load
+    self.assertEqual(metadata[datatypes.ALLOCATED_CHIPS_METADATA_KEY], 4)
+
+  def test_omits_allocated_chips_when_none(self):
+    self._serve()
+    raw = self.context.ipc.discovery.register.call_args.kwargs["metadata"]
+    metadata = pickle.loads(raw)  # pylint: disable=g-unsafe-pickle-load
+    self.assertNotIn(datatypes.ALLOCATED_CHIPS_METADATA_KEY, metadata)
 
   def _serve(
       self,
@@ -778,11 +832,22 @@ class ServeWorkerTest(absltest.TestCase):
     self._serve(signal_to_send=None)
     self.server.stop_serving.assert_called_once()
 
-  def test_stops_server_when_drain_fails(self):
-    drain = mock.Mock(side_effect=RuntimeError("drain failed"))
-    self._serve(drain_fn=drain)
-    drain.assert_called_once_with()
-    self.server.stop_serving.assert_called_once()
+  def test_close_runs_after_sync_drain_failure(self):
+    calls: list[str] = []
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
+
+    def _failing_drain() -> None:
+      calls.append("drain")
+      raise RuntimeError("drain failed")
+
+    self._serve(
+        drain_fn=_failing_drain,
+        close_fn=lambda: calls.append("close"),
+    )
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+    self.assertIsNone(self.worker.on_stop_callbacks[-1])
 
   def test_stops_server_and_raises_when_registration_fails(self):
     self.context.ipc.discovery.register.side_effect = RuntimeError(
@@ -797,7 +862,7 @@ class ServeWorkerTest(absltest.TestCase):
     close.assert_called_once_with()
     self.assertIsNone(self.worker.on_stop_callbacks[-1])
 
-  def test_drains_then_stops_serving_then_closes(self):
+  def test_stops_serving_then_drains_then_closes(self):
     calls: list[str] = []
 
     def _drain() -> None:
@@ -812,7 +877,81 @@ class ServeWorkerTest(absltest.TestCase):
 
     self.server.stop_serving.side_effect = _stop_serving
     self._serve(drain_fn=_drain, close_fn=_close)
-    self.assertEqual(calls, ["drain", "stop_serving", "close"])
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+
+  def test_sigterm_stops_serving_before_async_drain_cancels_worker(self):
+    calls: list[str] = []
+
+    async def _stop_serving(grace: float) -> None:
+      del grace  # Unused.
+      # Worker must not have been stopped/cancelled yet while gRPC is open.
+      self.assertNotEqual(self.worker.state, datatypes.WorkerState.STOPPED)
+      calls.append("stop_serving")
+
+    async def _drain() -> None:
+      calls.append("worker_stop")
+      self.worker.stop()
+      calls.append("sampler_stop")
+
+    self.server.stop_serving.side_effect = _stop_serving
+    self._serve(drain_fn=_drain, signal_to_send=signal.SIGTERM)
+    self.assertEqual(calls, ["stop_serving", "worker_stop", "sampler_stop"])
+    self.assertEqual(self.worker.state, datatypes.WorkerState.STOPPED)
+    self.assertIsNone(self.worker.on_stop_callbacks[-1])
+
+  def test_sigint_and_cancel_stop_serving_before_drain(self):
+    for sig in (signal.SIGINT, None):
+      with self.subTest(sig=sig):
+        calls: list[str] = []
+        worker = _StubWorker()
+        self.server.stop_serving.side_effect = (
+            lambda calls=calls, **_: calls.append("stop_serving")
+        )
+        self._serve(
+            worker=worker,
+            drain_fn=lambda calls=calls: calls.append("drain"),
+            close_fn=lambda calls=calls: calls.append("close"),
+            signal_to_send=sig,
+        )
+        self.assertEqual(calls, ["stop_serving", "drain", "close"])
+
+  def test_drains_and_closes_and_raises_when_stop_serving_fails(self):
+    calls: list[str] = []
+
+    async def _failing_stop_serving(grace: float) -> None:
+      del grace  # Unused.
+      calls.append("stop_serving")
+      raise RuntimeError("stop failed")
+
+    self.server.stop_serving.side_effect = _failing_stop_serving
+
+    async def _drain() -> None:
+      calls.append("drain")
+
+    def _close() -> None:
+      calls.append("close")
+
+    with self.assertRaisesRegex(RuntimeError, "stop failed"):
+      self._serve(drain_fn=_drain, close_fn=_close)
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+    self.assertIsNone(self.worker.on_stop_callbacks[-1])
+
+  def test_close_runs_after_async_drain_failure(self):
+    calls: list[str] = []
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
+
+    async def _failing_drain() -> None:
+      calls.append("drain")
+      raise RuntimeError("async drain failed")
+
+    self._serve(
+        drain_fn=_failing_drain,
+        close_fn=lambda: calls.append("close"),
+    )
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+    self.assertIsNone(self.worker.on_stop_callbacks[-1])
 
   def test_closes_and_raises_when_stop_serving_fails(self):
     self.server.stop_serving.side_effect = RuntimeError("stop failed")
@@ -833,7 +972,7 @@ class ServeWorkerTest(absltest.TestCase):
   def test_clean_remote_stop_wakes_drains_closes_and_returns_cleanly(self):
     calls: list[str] = []
     self._serve_until_remote_stop(abort=False, calls=calls)
-    self.assertEqual(calls, ["drain", "stop_serving", "close"])
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
     self.assertEqual(self.worker.state, datatypes.WorkerState.STOPPED)
     self.assertLen(self.worker.on_stop_callbacks, 2)
     self.assertIsNone(self.worker.on_stop_callbacks[-1])
@@ -843,7 +982,7 @@ class ServeWorkerTest(absltest.TestCase):
     with self.assertRaises(SystemExit) as cm:
       self._serve_until_remote_stop(abort=True, calls=calls)
     self.assertEqual(cm.exception.code, 1)
-    self.assertEqual(calls, ["drain", "stop_serving", "close"])
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
     self.assertEqual(self.worker.state, datatypes.WorkerState.STOPPED)
     self.assertLen(self.worker.on_stop_callbacks, 2)
     self.assertIsNone(self.worker.on_stop_callbacks[-1])
@@ -866,7 +1005,7 @@ class ServeWorkerTest(absltest.TestCase):
           close_fn=lambda: calls.append("close"),
       )
     self.assertEqual(cm.exception.code, 1)
-    self.assertEqual(calls, ["drain", "stop_serving", "close"])
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
     self.assertIsNone(failing_worker.on_stop_callbacks[-1])
 
   def test_stops_serving_with_a_grace_period_for_the_stop_rpc(self):
@@ -875,8 +1014,11 @@ class ServeWorkerTest(absltest.TestCase):
         grace=node_utils._STOP_SERVING_GRACE_S  # pylint: disable=protected-access
     )
 
-  def test_removes_its_signal_handlers_before_draining(self):
+  def test_removes_its_signal_handlers_before_stopping_and_draining(self):
     calls: list[str] = []
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
 
     async def _run() -> None:
       loop = asyncio.get_running_loop()
@@ -905,7 +1047,9 @@ class ServeWorkerTest(absltest.TestCase):
         )
 
     asyncio.run(_run())
-    self.assertEqual(calls, ["remove:SIGINT", "remove:SIGTERM", "drain"])
+    self.assertEqual(
+        calls, ["remove:SIGINT", "remove:SIGTERM", "stop_serving", "drain"]
+    )
 
   def test_close_failure_after_a_failed_stop_exits_nonzero(self):
     # The trainer node stops its worker in `close_fn`. A failed stop escalates

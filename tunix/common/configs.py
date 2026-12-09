@@ -85,6 +85,32 @@ def validate_routed_experts_encode_config(
     )
 
 
+def validate_rollout_weight_sync_config(
+    weight_sync_mode: str,
+    weight_sync_auto_h2d: bool,
+) -> None:
+  """Validates `weight_sync_mode` and `weight_sync_auto_h2d`."""
+  if weight_sync_mode not in _VALID_WEIGHT_SYNC_MODES:
+    raise ValueError(
+        f"weight_sync_mode must be one of {_VALID_WEIGHT_SYNC_MODES}, got"
+        f" {weight_sync_mode!r}."
+    )
+  if not isinstance(weight_sync_auto_h2d, bool):
+    raise TypeError(
+        "weight_sync_auto_h2d must be a bool, got"
+        f" {weight_sync_auto_h2d!r}."
+    )
+  if (
+      not weight_sync_auto_h2d
+      and weight_sync_mode != datatypes.WeightSyncMode.RAIDEN.value
+  ):
+    raise ValueError(
+        "weight_sync_auto_h2d=False requires weight_sync_mode="
+        f"{datatypes.WeightSyncMode.RAIDEN.value!r}, got"
+        f" {weight_sync_mode!r}."
+    )
+
+
 def resolve_seq_tokens_budget(
     per_device: int | None,
     per_tpu: int | None,
@@ -124,7 +150,13 @@ def replica_seed(seed: int | None, replica_index: int) -> int | None:
     return None
   if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
     raise ValueError(f"seed must be a non-negative int or None, got {seed!r}.")
-  return (seed + replica_index) % (2**32)
+  if replica_index == 0:
+    return seed % (2**32)
+  return int(
+      np.random.SeedSequence(seed, spawn_key=(replica_index,)).generate_state(
+          1, dtype=np.uint32
+      )[0]
+  )
 
 
 CacheConfig = datatypes.CacheConfig
@@ -269,6 +301,20 @@ class RolloutConfig:
   # The number of model forward passes per engine step.
   rollout_vanilla_v2_num_scheduler_steps: int = 1
 
+  # How many of the most likely tokens to return logprobs for at each position,
+  # besides the sampled token, when `return_logprobs` is set. -1 returns every
+  # token.
+  # TODO(yatlas): Merge with `num_logprobs`, which the vLLM rollout reads with
+  # different semantics.
+  rollout_vanilla_v2_num_top_logprobs: int = 0
+
+  # Whether sliding-window caches get as many device pages as global-attention
+  # caches. When False, they are capped at the device pages the active windows
+  # of `rollout_vanilla_v2_max_num_seqs` sequences need, and global-attention
+  # caches split the remaining device budget. Their device prefix cache then
+  # holds fewer pages, so fewer prefix hits reach full length.
+  rollout_vanilla_v2_use_full_kv_cache_for_sliding_window: bool = True
+
   # Trajectory execution configs.
   episode_timeout: float = 600.0
   overlong_filter: bool = False
@@ -369,6 +415,13 @@ class RolloutConfig:
   # Distributed rollout worker & sampler orchestration configs.
   weight_sync_mode: str = "none"
 
+  # Whether Raiden destinations pipeline H2D into live device HBM as chunks
+  # arrive (`True`, default) or stage them in host DRAM for an explicit
+  # deferred H2D after `pre_weight_sync` (`False`, allowing H2H transfer to
+  # overlap with rollout generation). `False` is only valid with
+  # `weight_sync_mode="raiden"`.
+  weight_sync_auto_h2d: bool = True
+
   def __post_init__(self):
     _is_positive_integer(self.max_response_length, "max_response_length")
     validate_routed_experts_encode_config(
@@ -385,13 +438,16 @@ class RolloutConfig:
           f" {self.episode_timeout!r}."
       )
     self.episode_timeout = float(self.episode_timeout)
-    if self.weight_sync_mode not in _VALID_WEIGHT_SYNC_MODES:
-      raise ValueError(
-          f"weight_sync_mode must be one of {_VALID_WEIGHT_SYNC_MODES}, got"
-          f" {self.weight_sync_mode!r}."
-      )
+    validate_rollout_weight_sync_config(
+        self.weight_sync_mode, self.weight_sync_auto_h2d
+    )
     if self.num_logprobs < 1:
       raise ValueError(f"num_logprobs must be >= 1, got {self.num_logprobs}.")
+    if self.rollout_vanilla_v2_num_top_logprobs < -1:
+      raise ValueError(
+          "rollout_vanilla_v2_num_top_logprobs must be >= -1, got"
+          f" {self.rollout_vanilla_v2_num_top_logprobs}."
+      )
     if not math.isfinite(self.temperature) or self.temperature < 0:
       raise ValueError(
           f"temperature must be a finite number >= 0, got {self.temperature!r}."
@@ -500,6 +556,11 @@ class TrainingConfig:
   # very large budgets; ``pack_sequences`` raises if a pack exceeds it.
   max_segments_per_packed_row: int | None = None
 
+  # Guard against NaN/Inf gradients poisoning model weights and optimizer
+  # state. When True, updates are skipped if the gradient norm is non-finite.
+  # Note: enabling this syncs the `step_skipped` flag to host on each update.
+  skip_step_on_nan: bool = False
+
   def __post_init__(self):
     resolved = resolve_seq_tokens_budget(
         self.max_seq_tokens_per_device,
@@ -507,6 +568,10 @@ class TrainingConfig:
     )
     self.max_seq_tokens_per_device = resolved
     self.max_seq_token_per_tpu = resolved
+    if not isinstance(self.skip_step_on_nan, bool):
+      raise TypeError(
+          f"skip_step_on_nan must be a bool, got {self.skip_step_on_nan!r}."
+      )
 
   @property
   def sequence_packing_enabled(self) -> bool:
@@ -554,6 +619,13 @@ class RLTrainingConfig(TrainingConfig):
       a `compute_final_logits` method.
     rl_profiler_config: Configuration for targeted Reinforcement Learning
       profiling.
+    num_generations: Trajectories per prompt (agentic RL); required by
+      `train_trajectory_micro_batch_size`.
+    train_trajectory_micro_batch_size: Optional agentic training micro-batch
+      size in trajectories instead of prompt groups, so that a prompt group can
+      span several micro-batches. Must divide `train_micro_batch_size *
+      num_generations` (or `mini_batch_size * num_generations` if
+      `train_micro_batch_size` is `None`). Not supported with sequence packing.
   """
 
   actor_optimizer: optax.GradientTransformation
@@ -564,6 +636,8 @@ class RLTrainingConfig(TrainingConfig):
   compute_logps_micro_batch_size: int | None = None
   compute_logps_chunk_size: int = 0
   rl_profiler_config: Optional[RLProfileConfig] = None
+  num_generations: int | None = None
+  train_trajectory_micro_batch_size: int | None = None
 
   def __post_init__(self):
     """Validates the configuration after initialization."""
@@ -586,6 +660,8 @@ class RLTrainingConfig(TrainingConfig):
         "train_micro_batch_size",
         "rollout_micro_batch_size",
         "compute_logps_micro_batch_size",
+        "num_generations",
+        "train_trajectory_micro_batch_size",
         "max_segments_per_packed_row",
     ]:
       _is_positive_integer(getattr(self, name, None), name)
@@ -597,6 +673,10 @@ class RLTrainingConfig(TrainingConfig):
           "`mini_batch_size // train_micro_batch_size`."
       )
 
+    self._init_gradient_accumulation()
+
+  def _init_gradient_accumulation(self) -> None:
+    """Validates micro-batch sizes and derives `gradient_accumulation_steps`."""
     if (
         self.train_micro_batch_size is not None
         and not self.sequence_packing_enabled
@@ -612,6 +692,44 @@ class RLTrainingConfig(TrainingConfig):
           f"{self.train_micro_batch_size=}",
           f"{self.mini_batch_size=}",
       )
+
+    if self.train_trajectory_micro_batch_size is not None:
+      if self.num_generations is None or self.mini_batch_size is None:
+        raise ValueError(
+            "`train_trajectory_micro_batch_size` requires `num_generations`"
+            " and `mini_batch_size`."
+        )
+      if self.sequence_packing_enabled:
+        raise ValueError(
+            "`train_trajectory_micro_batch_size` is not supported with"
+            " sequence packing."
+        )
+      # Also divides `mini_batch_size * num_generations`, since a streamed
+      # micro-batch divides the mini-batch (checked above).
+      stream_field = (
+          "train_micro_batch_size"
+          if self.train_micro_batch_size is not None
+          else "mini_batch_size"
+      )
+      stream_trajectories = (
+          self.train_micro_batch_size or self.mini_batch_size
+      ) * self.num_generations
+      _check_divisibility(
+          self.train_trajectory_micro_batch_size,
+          stream_trajectories,
+          f"{self.train_trajectory_micro_batch_size=}",
+          f"{stream_field} * num_generations={stream_trajectories}",
+      )
+      self.gradient_accumulation_steps = (
+          self.mini_batch_size
+          * self.num_generations
+          // self.train_trajectory_micro_batch_size
+      )
+    elif (
+        self.train_micro_batch_size is not None
+        and not self.sequence_packing_enabled
+    ):
+      assert self.mini_batch_size is not None
       self.gradient_accumulation_steps = (
           self.mini_batch_size // self.train_micro_batch_size
       )

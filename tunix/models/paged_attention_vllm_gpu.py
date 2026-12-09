@@ -15,8 +15,9 @@
 """GPU paged attention with vLLM's Triton kernels.
 
 vLLM's Triton `reshape_and_cache` and unified attention kernels (vendored
-verbatim under `tunix/kernels/triton`), launched with `jax_triton`. Needs
-`triton` and `jax_triton`. See `tunix/models/paged_attention.py`.
+verbatim under `tunix/experimental/kernels/triton`), launched with
+`jax_triton`. Needs `triton` and `jax_triton`. See
+`tunix/models/paged_attention.py`.
 
 Unlike the TPU kernel, vLLM's unified attention only reads the cache, so the
 new K/V are first written with `reshape_and_cache`, as vLLM's `triton_attn`
@@ -32,8 +33,8 @@ from jax import numpy as jnp
 import jax_triton as jt
 import triton
 import triton.language as tl
-from tunix.kernels.triton import triton_reshape_and_cache_flash as vllm_cache
-from tunix.kernels.triton import triton_unified_attention as vllm_attn
+from tunix.experimental.kernels.triton import triton_reshape_and_cache_flash as vllm_cache
+from tunix.experimental.kernels.triton import triton_unified_attention as vllm_attn
 
 # From vLLM's `triton_attn.py` backend.
 _NUM_SEGMENTS = 16

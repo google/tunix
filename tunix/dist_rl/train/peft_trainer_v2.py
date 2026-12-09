@@ -20,7 +20,7 @@ import dataclasses
 import functools
 import os
 import time
-from typing import Any, Callable, Concatenate, Dict, List, ParamSpec, Tuple, TypeAlias
+from typing import Any, Callable, Concatenate, Dict, List, ParamSpec, Protocol, Tuple, TypeAlias, cast
 
 from absl import logging
 import flax
@@ -57,6 +57,17 @@ _ModelInputT = dict[str, ArrayLike]
 P = ParamSpec("P")
 MetricsLogger = sft_metrics_logger.MetricsLogger
 MetricsLoggerOptions = sft_metrics_logger.MetricsLoggerOptions
+
+
+def _addressable_scalar(value: Any) -> Any:
+  """Returns a host-fetchable view of a replicated scalar metric."""
+  if isinstance(value, jax.Array) and not getattr(
+      value, "is_fully_addressable", True
+  ):
+    shards = value.addressable_shards
+    if shards and shards[0].data.shape == value.shape:
+      return shards[0].data
+  return value
 
 
 TrainingConfig = configs.TrainingConfig
@@ -335,10 +346,14 @@ class GradientAccumulator(nnx.Module):
     gradients.
     """
     if self.persistent:
+
       def _zero_in_place(v):
-        # `x * 0` rather than `jnp.zeros_like(x)`, to preserve the buffer's
-        # sharding.
-        v.set_value(v[...] * 0)
+        # `jnp.where(False, x, 0)` rather than `jnp.zeros_like(x)` to preserve
+        # the buffer's sharding, and rather than `x * 0` because `NaN * 0` and
+        # `Inf * 0` evaluate to `NaN`.
+        v.set_value(
+            jnp.where(False, v[...], jnp.asarray(0, dtype=v[...].dtype))
+        )
       jax.tree_util.tree_map(
           _zero_in_place,
           self.grads,
@@ -349,7 +364,41 @@ class GradientAccumulator(nnx.Module):
     self.denom.set_value(jnp.zeros_like(self.denom[...]))
 
 
-def _default_weight_sync_worker() -> Any:
+class SourceWeightSynchronizer(Protocol):
+  """Structural contract for trainer-side weight sync workers."""
+
+  stages_native_weights: bool
+
+  def bind(self, state: Any) -> None:
+    ...
+
+  def d2h(self, sync_request: Any = None) -> None:
+    ...
+
+  def work_unit_metadata(self) -> Any:
+    ...
+
+  def checksums(self) -> Mapping[str, float | int]:
+    ...
+
+  def metrics(self) -> Mapping[str, Any]:
+    ...
+
+  def release(self, sync_request: Any = None) -> None:
+    ...
+
+  def close(self) -> None:
+    ...
+
+
+class _NativeStagingSynchronizer(SourceWeightSynchronizer, Protocol):
+  """Source synchronizer that stages native weights and supports `unbind()`."""
+
+  def unbind(self) -> None:
+    ...
+
+
+def _default_weight_sync_worker() -> SourceWeightSynchronizer:
   from tunix.dist_rl.weight_sync import raiden_synchronizer  # pylint: disable=g-import-not-at-top
 
   return raiden_synchronizer.RaidenSynchronizer("trainer")
@@ -406,6 +455,35 @@ def _cast_state_to_target_dtypes(
   return jax.tree_util.tree_unflatten(src_treedef, converted_leaves)
 
 
+def _to_nnx_target_state(
+    target_state: datatypes.WeightSyncTargetState | nnx.State | None,
+) -> nnx.State | None:
+  """Converts a `WeightSyncParamSpec` mapping tree into `nnx.State`."""
+  if target_state is None or isinstance(target_state, nnx.State):
+    return target_state
+  if not isinstance(target_state, Mapping):
+    raise TypeError(
+        "Expected target_state to be None, nnx.State, or a Mapping of"
+        f" WeightSyncParamSpec, got {type(target_state).__name__}."
+    )
+
+  def _convert(node: Any) -> Any:
+    if isinstance(node, datatypes.WeightSyncParamSpec):
+      return nnx.Param(
+          jax.ShapeDtypeStruct(
+              shape=node.shape, dtype=jnp.dtype(node.dtype)
+          )
+      )
+    if isinstance(node, Mapping):
+      return nnx.State({k: _convert(v) for k, v in node.items()})
+    raise TypeError(
+        "Expected WeightSyncParamSpec or Mapping inside target_state,"
+        f" got {type(node).__name__}."
+    )
+
+  return _convert(target_state)
+
+
 class PeftTrainer(abstract_trainer.AbstractTrainer):
   """PEFT trainer for LoRA. Only LoRA parameters are updated.
 
@@ -431,6 +509,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
   """
 
   supports_sequence_packing = True
+  _MAX_CONSECUTIVE_SKIPPED_STEPS = 10
 
   def __init__(
       self,
@@ -440,7 +519,9 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       metrics_logger: MetricsLogger | None = None,
       perf_tracer: perf_trace.Tracer | None = None,
       perf_tracer_v2: perf_tracer_lib.Tracer | None = None,
-      weight_sync_worker_factory: Callable[[], Any] | None = None,
+      weight_sync_worker_factory: (
+          Callable[[], SourceWeightSynchronizer] | None
+      ) = None,
       sampler_type: str = "inprocess_vllm",
       rollout_tp_size: int = 1,
   ):
@@ -500,6 +581,8 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     self._last_fwd_bwd_loss: jax.Array | None = None
     self._last_eval_loss: jax.Array | float = 0.0
     self._last_update_grad_norm: jax.Array | None = None
+    self._consecutive_skipped_steps = 0
+    self._max_consecutive_skipped_steps = self._MAX_CONSECUTIVE_SKIPPED_STEPS
     self._restored_custom_metadata: Mapping[str, Any] = {}
     if self.config.get_with_default("resume_from_checkpoint_on_init", True):
       self._train_steps, self._restored_custom_metadata = (
@@ -509,6 +592,10 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
               restore_only_lora_params=self._lora_enabled,
           )
       )
+    self._metric_steps = self._train_steps
+    self._last_saved_checkpoint_step: int | None = (
+        self._train_steps if self._train_steps > 0 else None
+    )
 
     self._jitted_fwd_bwd_step_fn = None
     self._jitted_update_step_fn = None
@@ -541,7 +628,10 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     self._target_state = None
     self._sampler_type = sampler_type
     self._rollout_tp_size = rollout_tp_size
-    self._weight_sync_worker: Any = None
+    self._weight_sync_worker: SourceWeightSynchronizer | None = None
+    self._weight_sync_worker_factory: Callable[[], SourceWeightSynchronizer] = (
+        weight_sync_worker_factory or _default_weight_sync_worker
+    )
 
   def _sync_step_derived_state(self) -> None:
     """Recomputes everything derived from `_train_steps`"""
@@ -567,7 +657,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     self.data_hooks = data_hooks
 
   def set_target_state(self, target_state: Any) -> None:
-    self._target_state = target_state
+    self._target_state = _to_nnx_target_state(target_state)
 
   def clear_jit_cache(self):
     """Clears the JIT cache of the train and eval step functions.
@@ -678,7 +768,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       model: nnx.Module,
       optimizer: nnx.Optimizer,
       grad_accumulator: GradientAccumulator,
-  ) -> jax.Array:
+  ) -> Tuple[jax.Array, jax.Array]:
     """Updates the model weights.
 
     Args:
@@ -687,7 +777,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       grad_accumulator: The gradient accumulator to use.
 
     Returns:
-      The gradient norm.
+      A tuple of (gradient norm, step_skipped).
     """
     acc_grads = grad_accumulator.get()
     # Compute the norm in float32. For production-size models the sum-of-squares
@@ -696,11 +786,44 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     norm = optax.global_norm(
         jax.tree_util.tree_map(lambda x: x.astype(jnp.float32), acc_grads)
     )
-    opt_state_dtypes = _opt_state_dtypes(optimizer)
-    optimizer.update(model, acc_grads)
-    _restore_opt_state_float_dtypes(optimizer, opt_state_dtypes)
+
+    def _apply_updates(
+        m: nnx.Module,
+        opt: nnx.Optimizer,
+        grads: Any,
+    ) -> None:
+      opt_state_dtypes = _opt_state_dtypes(opt)
+      opt.update(m, grads)
+      _restore_opt_state_float_dtypes(opt, opt_state_dtypes)
+
+    def _skip_updates(
+        m: nnx.Module,
+        opt: nnx.Optimizer,
+        grads: Any,
+    ) -> None:
+      del m, opt, grads
+
+    if self.config.skip_step_on_nan:
+      is_ok = jnp.isfinite(norm)
+      mesh = pxla.thread_resources.env.physical_mesh
+      if not mesh.empty:
+        is_ok = jax.lax.with_sharding_constraint(
+            is_ok, shd.PartitionSpec()
+        )
+      nnx.cond(
+          is_ok,
+          _apply_updates,
+          _skip_updates,
+          model,
+          optimizer,
+          acc_grads,
+      )
+      step_skipped = jnp.logical_not(is_ok)
+    else:
+      _apply_updates(model, optimizer, acc_grads)
+      step_skipped = jnp.asarray(False)
     grad_accumulator.reset()
-    return norm
+    return norm, step_skipped
 
   def _train_step(
       self,
@@ -708,7 +831,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       optimizer: nnx.Optimizer,
       grad_accumulator: GradientAccumulator,
       inputs: Any,
-  ) -> Tuple[jax.Array, Any | None, jax.Array]:
+  ) -> Tuple[jax.Array, Any | None, jax.Array, jax.Array]:
     """`_fwd_bwd_step` followed by `_update_step`, in one traced function.
 
     Only valid when `_is_single_microstep()`: there is exactly one micro-batch
@@ -729,10 +852,13 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
 
     Returns:
       A tuple containing the loss, auxiliary data (or None if has_aux is False),
-      and the gradient norm.
+      the gradient norm, and whether the update was skipped.
     """
     loss, aux = self._fwd_bwd_step(model, grad_accumulator, inputs)
-    return loss, aux, self._update_step(model, optimizer, grad_accumulator)
+    grad_norm, step_skipped = self._update_step(
+        model, optimizer, grad_accumulator
+    )
+    return loss, aux, grad_norm, step_skipped
 
   def _eval_step(
       self, model: nnx.Module, inputs: Any
@@ -755,13 +881,13 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
 
   def create_update_step_fn(
       self,
-  ) -> Callable[..., jax.Array]:
+  ) -> Callable[..., Tuple[jax.Array, jax.Array]]:
     """Creates the update step function."""
     return self._update_step
 
   def create_train_step_fn(
       self,
-  ) -> Callable[..., Tuple[jax.Array, Any | None, jax.Array]]:
+  ) -> Callable[..., Tuple[jax.Array, Any | None, jax.Array, jax.Array]]:
     """Creates the fused forward/backward/update step function."""
     return self._train_step
 
@@ -907,43 +1033,31 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     """Override this function for additional input preparation."""
     return input_data
 
-  def _post_process_train_step(self, aux: Any) -> None:
-    """Override this function for post processing aux data from train step."""
-    if not isinstance(aux, Mapping) or self._buffered_train_metrics is None:
+  def _buffer_aux_metrics(
+      self, metrics_buffer: MetricsBuffer | None, aux: Any
+  ) -> None:
+    """Appends auxiliary metrics to `metrics_buffer` with canonical reducers."""
+    if not isinstance(aux, Mapping) or metrics_buffer is None:
       return
-    metrics = self._buffered_train_metrics.additional_metrics
+    metrics = metrics_buffer.additional_metrics
     for k, v in aux.items():
       if k not in metrics:
-        if k.endswith(("_max", "/max")):
-          op = np.max
-        elif k.endswith(("_min", "/min")):
-          op = np.min
-        elif k.endswith(("_count", "/count")):
-          op = np.sum
-        else:
-          op = utils.metric_reducer(v)
+        op = (
+            utils.weighted_metric_mean
+            if utils.is_weighted_metric(v)
+            else sft_metrics_logger.default_scalar_reducer(k)
+        )
         metrics[k] = ([v], op)
       else:
         metrics[k][0].append(v)
 
+  def _post_process_train_step(self, aux: Any) -> None:
+    """Override this function for post processing aux data from train step."""
+    self._buffer_aux_metrics(self._buffered_train_metrics, aux)
+
   def _post_process_eval_step(self, aux: Any) -> None:
     """Override this function for post processing aux data from eval step."""
-    if not isinstance(aux, Mapping) or self._buffered_eval_metrics is None:
-      return
-    metrics = self._buffered_eval_metrics.additional_metrics
-    for k, v in aux.items():
-      if k not in metrics:
-        if k.endswith(("_max", "/max")):
-          op = np.max
-        elif k.endswith(("_min", "/min")):
-          op = np.min
-        elif k.endswith(("_count", "/count")):
-          op = np.sum
-        else:
-          op = utils.metric_reducer(v)
-        metrics[k] = ([v], op)
-      else:
-        metrics[k][0].append(v)
+    self._buffer_aux_metrics(self._buffered_eval_metrics, aux)
 
   def _try_get_learning_rate(self) -> float | jax.Array | None:
     """Returns the learning rate from the optimizer state if available."""
@@ -979,7 +1093,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
           perplexity,
       )
     for k, v in (additional_metrics or {}).items():
-      if k.startswith(("sampler_trainer/", "sampler_is/", "sampler_rs/")):
+      if k.startswith(sft_metrics_logger.TOP_LEVEL_METRIC_PREFIXES):
         prefix, metric_name = k.split("/", maxsplit=1)
         self.metrics_logger.log(prefix, metric_name, v, self._mode, step)  # pyrefly: ignore[missing-attribute]
       else:
@@ -1028,9 +1142,8 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       self._prev_buffered_train_metrics = self._buffered_train_metrics
       self._buffered_train_metrics = None
       return
-    # increment the step by one for logging purpose, because train_step is not
-    # incremented until the next model update.
-    self._prev_buffered_train_metrics.step += 1
+    self._metric_steps += 1
+    self._prev_buffered_train_metrics.step = self._metric_steps
     self._write_metrics(self._prev_buffered_train_metrics)
     self._may_update_pbar(
         self._tqdm_train_metrics,
@@ -1131,15 +1244,46 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     )
     self._post_process_train_step(post_process_aux)
 
-  def _record_update(self, grad_norm: jax.Array) -> int:
+  def _record_update(
+      self, grad_norm: jax.Array, step_skipped: jax.Array | bool = False
+  ) -> int:
     """Bookkeeping for one optimizer update, independent of how it ran."""
     self._last_update_grad_norm = grad_norm
+    skipped = (
+        bool(np.asarray(_addressable_scalar(step_skipped)).item())
+        if self.config.skip_step_on_nan
+        else False
+    )
     if self._buffered_train_metrics is not None:
       metrics = self._buffered_train_metrics.additional_metrics
       if "grad_norm" not in metrics:
         metrics["grad_norm"] = ([grad_norm], np.mean)
       else:
         metrics["grad_norm"][0].append(grad_norm)
+      if self.config.skip_step_on_nan:
+        if "step_skipped" not in metrics:
+          metrics["step_skipped"] = ([float(skipped)], np.mean)
+        else:
+          metrics["step_skipped"][0].append(float(skipped))
+    if skipped:
+      self._consecutive_skipped_steps += 1
+      logging.warning(
+          "Skipped optimizer update at train step %d due to non-finite"
+          " gradient norm (%s). Consecutive skipped steps: %d/%d.",
+          self._train_steps,
+          _addressable_scalar(grad_norm),
+          self._consecutive_skipped_steps,
+          self._max_consecutive_skipped_steps,
+      )
+      self._write_train_metrics()
+      if self._consecutive_skipped_steps >= self._max_consecutive_skipped_steps:
+        raise RuntimeError(
+            f"Aborted training after {self._consecutive_skipped_steps}"
+            " consecutive skipped optimizer updates due to non-finite"
+            " gradients."
+        )
+      return self._train_steps
+    self._consecutive_skipped_steps = 0
     self._train_steps += 1
     self._write_train_metrics()
     return self._train_steps
@@ -1194,7 +1338,8 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     _, update_step, _ = self.jit_fwd_bwd_update_and_eval_step(
         skip_jit, cache_nnx_graph
     )
-    return self._record_update(update_step())
+    grad_norm, step_skipped = update_step()
+    return self._record_update(grad_norm, step_skipped)
 
   def train_step(
       self,
@@ -1218,16 +1363,14 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
           " fwd_bwd() followed by update() when gradient_accumulation_steps > 1"
           " or sequence packing is enabled."
       )
-    train_loss, aux, grad_norm = self._jitted_train_step_fn(
+    train_loss, aux, grad_norm, step_skipped = self._jitted_train_step_fn(
         self._prepare_payload(payload)
     )
     self._record_fwd_bwd(train_loss, aux)
-    return self._record_update(grad_norm)
+    return self._record_update(grad_norm, step_skipped)
 
   @override
-  def compile(
-      self, dummy_data: datatypes.TrainerPayload | None = None
-  ) -> None:
+  def compile(self, dummy_data: datatypes.TrainerPayload | None = None) -> None:
     """Pre-compiles jitted trainer step executables ahead of time."""
     if dummy_data is None:
       return
@@ -1273,7 +1416,8 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     mode is set to EVAL and buffered metrics are written on exit.
     """
     _, _, eval_step_fn = self.jit_fwd_bwd_update_and_eval_step(
-        skip_jit=skip_jit, cache_nnx_graph=cache_nnx_graph,
+        skip_jit=skip_jit,
+        cache_nnx_graph=cache_nnx_graph,
     )
     loss, aux = eval_step_fn(self._prepare_payload(payload))
     loss = jax.lax.stop_gradient(loss)
@@ -1386,16 +1530,25 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       metadata = self.custom_checkpoint_metadata()
     if step is None:
       step = metadata.get("step", self._train_steps)
+    if not force and (
+        step <= 0
+        or (
+            self._last_saved_checkpoint_step is not None
+            and step <= self._last_saved_checkpoint_step
+        )
+    ):
+      return
     if save_only_lora_params is None:
       save_only_lora_params = self._lora_enabled
-    self.checkpoint_manager.save(
+    if self.checkpoint_manager.save(
         step,
         self.model,
         self.optimizer,
         save_only_lora_params=save_only_lora_params,
         force=force,
         custom_metadata=metadata,
-    )
+    ):
+      self._last_saved_checkpoint_step = step
 
   @override
   def restore_checkpoint(self, *, step: int | None = None) -> Any:
@@ -1415,6 +1568,13 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
             restore_only_lora_params=self._lora_enabled,
         )
     )
+    self._metric_steps = self._train_steps
+    latest_step = self.checkpoint_manager.latest_step()
+    self._last_saved_checkpoint_step = (
+        latest_step
+        if isinstance(latest_step, int)
+        else (self._train_steps if self._train_steps > 0 else None)
+    )
     self._sync_step_derived_state()
     metadata = dict(self._restored_custom_metadata or {})
     metadata["step"] = self._train_steps
@@ -1427,12 +1587,21 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
 
   @override
   def prepare_weight_sync(self, *, sync_request: Any = None) -> Any:
-    """Stages this round's weights on the raiden transport, returns metadata."""
-    del sync_request
+    """Stages this round's weights on the sync transport, returns metadata."""
     worker = self._weight_sync_worker
     if worker is None:
-      worker = _default_weight_sync_worker()
+      worker = self._weight_sync_worker_factory()
       self._weight_sync_worker = worker
+
+    if worker.stages_native_weights:
+      worker.bind(nnx.state(self.model))
+      try:
+        worker.d2h(sync_request=sync_request)
+        return [worker.work_unit_metadata()]
+      finally:
+        # Release the bound weight references before the next training step
+        # so trainer HBM does not pin an extra model copy during fwd/bwd.
+        cast(_NativeStagingSynchronizer, worker).unbind()
 
     backend = "vllm_jax" if "vllm" in self._sampler_type else self._sampler_type
     mapping_config = getattr(self.config, "mapping_config", None)
@@ -1462,9 +1631,14 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
         src_state = mapping_config.preprocess_src_state(
             src_state, tp_size=self._rollout_tp_size
         )
+      # `transfer_state_with_mappings` assigns the converted arrays into
+      # `dst_state`'s Variables in place. Give it fresh Variable containers
+      # each round so `_target_state` stays a spec and does not keep the
+      # converted copy alive after `release_weight_sync()`.
+      round_dst_state = jax.tree.map(lambda leaf: leaf, self._target_state)
       converted_state = gen_utils.transfer_state_with_mappings(
           src_state=src_state,
-          dst_state=self._target_state,
+          dst_state=round_dst_state,
           key_mappings=mapping_config.to_hf_mappings,
           key_mapping_hook_fns=mapping_config.to_hf_hook_fns,
           transpose_keys=mapping_config.to_hf_transpose_keys,
@@ -1479,7 +1653,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
         src_state = _cast_state_to_target_dtypes(src_state, self._target_state)
       worker.bind(src_state)
 
-    worker.d2h()
+    worker.d2h(sync_request=sync_request)
     if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
       logging.info("source checksums: %s", worker.checksums())
     return [worker.work_unit_metadata()]
@@ -1487,10 +1661,10 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
   @override
   def release_weight_sync(self, *, sync_request: Any = None) -> Any:
     """Ends this round's staging hold."""
-    del sync_request
     worker = self._weight_sync_worker
-    if worker is not None and worker.bound:
-      logging.vlog(1, "raiden metrics: %s", worker.metrics())
+    if worker is not None:
+      logging.vlog(1, "weight sync metrics: %s", worker.metrics())
+      worker.release(sync_request=sync_request)
     return True
 
   @override
@@ -1638,6 +1812,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
               == 0
           )
 
+        prev_train_steps = self._train_steps
         with self._perf_tracer.span(
             "peft_train_step",
             pxla.thread_resources.env.physical_mesh.devices,
@@ -1673,7 +1848,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
 
         assert computation_to_track is not None
         self._throttler.add_computation(computation_to_track)
-        if is_update_step_val:
+        if is_update_step_val and self._train_steps > prev_train_steps:
           self.save_checkpoint()
           if (
               eval_ds
@@ -1723,11 +1898,14 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     """Closes the trainer and its associated resources.
 
     This includes writing any buffered metrics, saving the last checkpoint,
-    and closing the checkpoint manager and metrics logger.
+    and closing the checkpoint manager, weight-sync worker, and metrics logger.
     """
     self._write_train_metrics()
     self._save_last_checkpoint()
     self.checkpoint_manager.close()
+    if self._weight_sync_worker is not None:
+      self._weight_sync_worker.close()
+      self._weight_sync_worker = None
     self.metrics_logger.close()  # pyrefly: ignore[missing-attribute]
     if self._pbar is not None:
       self._pbar.close()

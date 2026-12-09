@@ -100,6 +100,9 @@ class ClusterTargets:
   Validates cross-role placement and transport invariants at construction time:
   - `Placement.COLOCATED`: Requires identical `ExecutionTarget` (`framework` and
     `accelerator`) across `trainer`, `rollout`, and `inference`.
+  - `WeightSyncMode.RAIDEN`: TPU RMA/TCP transport (`raiden`) requiring TPU
+    accelerators on both `trainer` and `rollout` (e.g. `jax:tpu` trainer with
+    `jax:tpu` or `torch:tpu` rollout).
   - `WeightSyncMode.FS`: File/object-store staged transport (`fs`) valid for any
     disaggregated `(trainer, rollout)` pair; orthogonal to checkpoint
     serialization format (`orbax` vs `safetensors`) and storage backend (`gcs`,
@@ -143,10 +146,11 @@ class ClusterTargets:
             f" rollout='{self.rollout}'.",
         ),
         common_datatypes.WeightSyncMode.RAIDEN: (
-            self.trainer == JAX_TPU and self.rollout == JAX_TPU,
-            "weight_sync_mode='raiden' requires both trainer and rollout"
-            f" execution targets to be '{JAX_TPU}', got"
-            f" trainer='{self.trainer}' and rollout='{self.rollout}'.",
+            self.trainer.accelerator == Accelerator.TPU
+            and self.rollout.accelerator == Accelerator.TPU,
+            "weight_sync_mode='raiden' requires TPU accelerators on both"
+            f" trainer and rollout, got trainer='{self.trainer}' and"
+            f" rollout='{self.rollout}'.",
         ),
         common_datatypes.WeightSyncMode.NCCL: (
             self.trainer.accelerator == Accelerator.GPU

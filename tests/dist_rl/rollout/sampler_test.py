@@ -19,6 +19,7 @@ import sys
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import cloudpickle
 import numpy as np
 
@@ -43,6 +44,10 @@ def _sampling_request() -> base_sampler_lib.SamplingRequest:
       prompt="Solve 2+2",
       request_id="req-sample-42",
       max_tokens=64,
+      route_key="traj_prompt_42_g0",
+      stop=("</function>", "STOP"),
+      temperature=0.25,
+      top_p=0.9,
       metadata={"priority": "high"},
   )
 
@@ -68,7 +73,7 @@ def _load_info() -> base_sampler_lib.LoadInfo:
   )
 
 
-class SamplerTest(absltest.TestCase):
+class SamplerTest(parameterized.TestCase):
 
   def test_weight_sync_request_round_trips_through_cloudpickle(self):
     original = _weight_sync_request()
@@ -89,6 +94,10 @@ class SamplerTest(absltest.TestCase):
     self.assertEqual(restored.prompt, original.prompt)
     self.assertEqual(restored.metadata, original.metadata)
     self.assertEqual(restored.max_tokens, original.max_tokens)
+    self.assertEqual(restored.route_key, original.route_key)
+    self.assertEqual(restored.stop, original.stop)
+    self.assertEqual(restored.temperature, original.temperature)
+    self.assertEqual(restored.top_p, original.top_p)
 
   def test_sampling_response_round_trips_through_cloudpickle(self):
     original = _sample_response()
@@ -182,6 +191,390 @@ class SamplerTest(absltest.TestCase):
         restored.kv_cache_usage_perc, original.kv_cache_usage_perc
     )
     self.assertEqual(restored.metadata, original.metadata)
+
+  def test_sampling_request_optional_override_defaults(self):
+    req = base_sampler_lib.SamplingRequest(prompt="hi")
+    self.assertIsNone(req.stop)
+    self.assertIsNone(req.temperature)
+    self.assertIsNone(req.top_p)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="all_none",
+          stop=None,
+          temperature=None,
+          top_p=None,
+          expected_stop=None,
+          expected_temperature=None,
+          expected_top_p=None,
+      ),
+      dict(
+          testcase_name="empty_stop_tuple",
+          stop=(),
+          temperature=None,
+          top_p=None,
+          expected_stop=(),
+          expected_temperature=None,
+          expected_top_p=None,
+      ),
+      dict(
+          testcase_name="multiple_stop_strings",
+          stop=("</function>", "STOP"),
+          temperature=None,
+          top_p=None,
+          expected_stop=("</function>", "STOP"),
+          expected_temperature=None,
+          expected_top_p=None,
+      ),
+      dict(
+          testcase_name="int_zero_temperature_and_int_one_top_p",
+          stop=None,
+          temperature=0,
+          top_p=1,
+          expected_stop=None,
+          expected_temperature=0.0,
+          expected_top_p=1.0,
+      ),
+      dict(
+          testcase_name="negative_zero_temperature_normalized",
+          stop=None,
+          temperature=-0.0,
+          top_p=0.5,
+          expected_stop=None,
+          expected_temperature=0.0,
+          expected_top_p=0.5,
+      ),
+      dict(
+          testcase_name="numpy_scalar_coercion",
+          stop=("END",),
+          temperature=np.float32(0.5),
+          top_p=np.float64(0.75),
+          expected_stop=("END",),
+          expected_temperature=0.5,
+          expected_top_p=0.75,
+      ),
+      dict(
+          testcase_name="numpy_int_temperature",
+          stop=None,
+          temperature=np.int64(2),
+          top_p=None,
+          expected_stop=None,
+          expected_temperature=2.0,
+          expected_top_p=None,
+      ),
+  )
+  def test_sampling_request_valid_overrides(
+      self,
+      stop,
+      temperature,
+      top_p,
+      expected_stop,
+      expected_temperature,
+      expected_top_p,
+  ):
+    req = base_sampler_lib.SamplingRequest(
+        prompt="hi",
+        stop=stop,
+        temperature=temperature,
+        top_p=top_p,
+    )
+    self.assertEqual(req.stop, expected_stop)
+    self.assertEqual(req.temperature, expected_temperature)
+    self.assertEqual(req.top_p, expected_top_p)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="python_int", temperature=0, top_p=1),
+      dict(
+          testcase_name="numpy_float",
+          temperature=np.float32(0.5),
+          top_p=np.float64(0.75),
+      ),
+      dict(
+          testcase_name="numpy_int",
+          temperature=np.int64(2),
+          top_p=np.int64(1),
+      ),
+  )
+  def test_sampling_request_coerces_overrides_to_python_float(
+      self, temperature, top_p
+  ):
+    req = base_sampler_lib.SamplingRequest(
+        prompt="hi", temperature=temperature, top_p=top_p
+    )
+    self.assertIs(type(req.temperature), float)
+    self.assertIs(type(req.top_p), float)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="negative_zero_float", temperature=-0.0),
+      dict(testcase_name="python_int_zero", temperature=0),
+  )
+  def test_sampling_request_normalizes_zero_temperature_sign(
+      self, temperature
+  ):
+    req = base_sampler_lib.SamplingRequest(prompt="hi", temperature=temperature)
+    # `repr` tells `0.0` apart from `-0.0`, which compare equal.
+    self.assertEqual(repr(req.temperature), "0.0")
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bare_str",
+          bad_stop="END",
+          exc_type=TypeError,
+          regex="tuple of non-empty strings",
+      ),
+      dict(
+          testcase_name="list_of_str",
+          bad_stop=["END"],
+          exc_type=TypeError,
+          regex="tuple of non-empty strings",
+      ),
+      dict(
+          testcase_name="set_of_str",
+          bad_stop={"END"},
+          exc_type=TypeError,
+          regex="tuple of non-empty strings",
+      ),
+      dict(
+          testcase_name="int_not_tuple",
+          bad_stop=123,
+          exc_type=TypeError,
+          regex="tuple of non-empty strings",
+      ),
+      dict(
+          testcase_name="int_element",
+          bad_stop=("END", 42),
+          exc_type=TypeError,
+          regex=r"stop\[1\] must be a str",
+      ),
+      dict(
+          testcase_name="none_element",
+          bad_stop=(None,),
+          exc_type=TypeError,
+          regex=r"stop\[0\] must be a str",
+      ),
+      dict(
+          testcase_name="bytes_element",
+          bad_stop=(b"END",),
+          exc_type=TypeError,
+          regex=r"stop\[0\] must be a str",
+      ),
+      dict(
+          testcase_name="empty_string_only",
+          bad_stop=("",),
+          exc_type=ValueError,
+          regex=r"stop\[0\] must be a non-empty str",
+      ),
+      dict(
+          testcase_name="empty_string_second",
+          bad_stop=("END", ""),
+          exc_type=ValueError,
+          regex=r"stop\[1\] must be a non-empty str",
+      ),
+  )
+  def test_sampling_request_rejects_invalid_stop(
+      self, bad_stop, exc_type, regex
+  ):
+    with self.assertRaisesRegex(exc_type, regex):
+      base_sampler_lib.SamplingRequest(prompt="hi", stop=bad_stop)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bool_true",
+          bad_temp=True,
+          exc_type=TypeError,
+          regex="temperature must be a real number",
+      ),
+      dict(
+          testcase_name="bool_false",
+          bad_temp=False,
+          exc_type=TypeError,
+          regex="temperature must be a real number",
+      ),
+      dict(
+          testcase_name="numpy_bool",
+          bad_temp=np.bool_(True),
+          exc_type=TypeError,
+          regex="temperature must be a real number",
+      ),
+      dict(
+          testcase_name="str_value",
+          bad_temp="0.5",
+          exc_type=TypeError,
+          regex="temperature must be a real number",
+      ),
+      dict(
+          testcase_name="negative",
+          bad_temp=-0.01,
+          exc_type=ValueError,
+          regex="temperature must be >= 0.0",
+      ),
+      dict(
+          testcase_name="nan",
+          bad_temp=float("nan"),
+          exc_type=ValueError,
+          regex="temperature must be finite",
+      ),
+      dict(
+          testcase_name="pos_inf",
+          bad_temp=float("inf"),
+          exc_type=ValueError,
+          regex="temperature must be finite",
+      ),
+      dict(
+          testcase_name="neg_inf",
+          bad_temp=float("-inf"),
+          exc_type=ValueError,
+          regex="temperature must be finite",
+      ),
+      dict(
+          testcase_name="numpy_nan",
+          bad_temp=np.float32("nan"),
+          exc_type=ValueError,
+          regex="temperature must be finite",
+      ),
+  )
+  def test_sampling_request_rejects_invalid_temperature(
+      self, bad_temp, exc_type, regex
+  ):
+    with self.assertRaisesRegex(exc_type, regex):
+      base_sampler_lib.SamplingRequest(prompt="hi", temperature=bad_temp)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bool_true",
+          bad_top_p=True,
+          exc_type=TypeError,
+          regex="top_p must be a real number",
+      ),
+      dict(
+          testcase_name="bool_false",
+          bad_top_p=False,
+          exc_type=TypeError,
+          regex="top_p must be a real number",
+      ),
+      dict(
+          testcase_name="numpy_bool",
+          bad_top_p=np.bool_(False),
+          exc_type=TypeError,
+          regex="top_p must be a real number",
+      ),
+      dict(
+          testcase_name="str_value",
+          bad_top_p="0.9",
+          exc_type=TypeError,
+          regex="top_p must be a real number",
+      ),
+      dict(
+          testcase_name="zero",
+          bad_top_p=0.0,
+          exc_type=ValueError,
+          regex=r"top_p must be in \(0\.0, 1\.0\]",
+      ),
+      dict(
+          testcase_name="negative",
+          bad_top_p=-0.2,
+          exc_type=ValueError,
+          regex=r"top_p must be in \(0\.0, 1\.0\]",
+      ),
+      dict(
+          testcase_name="above_one",
+          bad_top_p=1.01,
+          exc_type=ValueError,
+          regex=r"top_p must be in \(0\.0, 1\.0\]",
+      ),
+      dict(
+          testcase_name="nan",
+          bad_top_p=float("nan"),
+          exc_type=ValueError,
+          regex="top_p must be finite",
+      ),
+      dict(
+          testcase_name="pos_inf",
+          bad_top_p=float("inf"),
+          exc_type=ValueError,
+          regex="top_p must be finite",
+      ),
+      dict(
+          testcase_name="neg_inf",
+          bad_top_p=float("-inf"),
+          exc_type=ValueError,
+          regex="top_p must be finite",
+      ),
+  )
+  def test_sampling_request_rejects_invalid_top_p(
+      self, bad_top_p, exc_type, regex
+  ):
+    with self.assertRaisesRegex(exc_type, regex):
+      base_sampler_lib.SamplingRequest(prompt="hi", top_p=bad_top_p)
+
+  def test_sampler_protocol_capability_defaults(self):
+    class _MinimalSampler(base_sampler_lib.Sampler):
+
+      def initialize(self) -> None:
+        pass
+
+      async def start(self, **kwargs):
+        del kwargs
+
+      async def stop(self, **kwargs):
+        del kwargs
+
+      async def pause(self, **kwargs):
+        del kwargs
+
+      async def resume(self, **kwargs):
+        del kwargs
+
+      async def get_mesh(self, **kwargs):
+        del kwargs
+
+      def routed_experts_shape(self) -> tuple[int, int] | None:
+        return None
+
+      async def sample(self, sampling_requests):
+        del sampling_requests
+        return base_sampler_lib.SamplingResponse()
+
+      def get_target_state(self):
+        return None
+
+      async def get_weight_sync_metadata(self, **kwargs):
+        del kwargs
+
+      async def bind_weight_sync(self, sync_request=None, **kwargs):
+        del sync_request, kwargs
+
+      async def pre_weight_sync(self, sync_request, **kwargs):
+        del sync_request, kwargs
+
+      async def weight_sync(self, sync_request, **kwargs):
+        del sync_request, kwargs
+
+      async def post_weight_sync(self, sync_request, **kwargs):
+        del sync_request, kwargs
+
+      async def abort_weight_sync(self, sync_request, **kwargs):
+        del sync_request, kwargs
+
+      async def get_transfer_status(self, req_id, **kwargs):
+        del req_id, kwargs
+        return "SUCCESS"
+
+      async def migrate_kv_cache(
+          self, source_server_id, target_server_id, token_ids, **kwargs
+      ) -> bool:
+        del source_server_id, target_server_id, token_ids, kwargs
+        return True
+
+      async def get_load_info(self, **kwargs) -> base_sampler_lib.LoadInfo:
+        del kwargs
+        return base_sampler_lib.LoadInfo()
+
+    sampler = _MinimalSampler()
+    self.assertIsInstance(sampler, base_sampler_lib.Sampler)
+    self.assertIs(sampler.supports_stop_strings, False)
+    self.assertIs(sampler.supports_sampling_overrides, False)
+    self.assertIs(sampler.routed_experts_excludes_last_token, False)
 
 
 if __name__ == "__main__":

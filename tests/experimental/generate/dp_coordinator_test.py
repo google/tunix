@@ -15,6 +15,7 @@
 from absl.testing import absltest
 import jax.numpy as jnp
 import numpy as np
+from tunix.common import datatypes
 from tunix.experimental.generate import configs
 from tunix.experimental.generate import dp_coordinator as dp_coordinator_lib
 from tunix.experimental.generate import request as request_lib
@@ -67,6 +68,40 @@ class DPCoordinatorTest(absltest.TestCase):
       make_coordinator(
           max_model_len=24, max_device_size_gib=6 * testing_utils.GIB_PER_PAGE
       )
+
+
+  def test_sliding_window_cache_only_needs_its_window(self):
+    scheduler_config = configs.SchedulerConfig(
+        max_num_batched_tokens=4, max_num_seqs=4, max_chunked_prefill_length=4
+    )
+
+    def make(max_window_pages):
+      return dp_coordinator_lib.DPCoordinator(
+          cache_config=configs.CacheConfig(
+              max_device_size_gib=2 * 64 * testing_utils.GIB_PER_PAGE,
+              page_size=testing_utils.PAGE_SIZE,
+              dtype=jnp.float32,
+              max_window_pages={4: max_window_pages},
+          ),
+          scheduler_config=scheduler_config,
+          cache_geometries={
+              'full': datatypes.CacheGeometry(num_kv_heads=1, head_dim=1),
+              'sliding': datatypes.CacheGeometry(
+                  num_kv_heads=1, head_dim=1, window_size=4
+              ),
+          },
+          mesh=testing_utils.mesh(),
+          max_model_len=24,
+          eos_token_ids=frozenset(),
+      )
+
+    # A 4-token prefill past a 4-token window spans 2 pages of 4, plus one for
+    # a window starting mid-page, well short of the 7 a full sequence needs.
+    make(max_window_pages=3)
+    with self.assertRaisesRegex(
+        ValueError, 'needs up to 3 pages of each cache with window_size=4'
+    ):
+      make(max_window_pages=2)
 
 
 class AddRequestTest(absltest.TestCase):
@@ -298,6 +333,50 @@ class StepTest(absltest.TestCase):
     self.assertEqual(req.token_ids, [1, 2, 3, 4])
     self.assertLen(req.logits, 1)
     self.assertEqual(req.logprobs, [np.float32(-0.5)])
+
+  def test_records_the_top_logprobs_of_kept_tokens(self):
+    coordinator = make_coordinator(num_scheduler_steps=2)
+    for request_id, prompt, max_tokens in (
+        ('0', [1, 2, 3], 1),
+        ('1', [4, 5], 2),
+    ):
+      coordinator.add_request(
+          testing_utils.make_request(
+              request_id, prompt, max_tokens=max_tokens, return_logprobs=True
+          )
+      )
+    scheduled, distribution = coordinator.schedule_step()
+    coordinator.prepare_batch(scheduled)
+    top_token_ids = np.zeros((4, 2, 2), dtype=np.int32)
+    top_token_ids[0] = [[4, 7], [5, 6]]
+    top_token_ids[1] = [[8, 2], [9, 3]]
+    top_logprobs = np.zeros((4, 2, 2), dtype=np.float32)
+    top_logprobs[0] = [[-0.5, -1.5], [-0.25, -2.0]]
+    top_logprobs[1] = [[-0.125, -3.0], [-0.375, -4.0]]
+
+    finished = coordinator.update_from_output(
+        scheduled,
+        distribution,
+        np.array([[4, 5], [8, 9], [0, 0], [0, 0]], dtype=np.int32),
+        logprobs=np.zeros((4, 2), dtype=np.float32),
+        top_token_ids=top_token_ids,
+        top_logprobs=top_logprobs,
+    )
+
+    reqs = {req.request_id: req for req in finished}
+    # Only the first step's token fits in request 0's `max_tokens`.
+    self.assertEqual(reqs['0'].token_ids, [1, 2, 3, 4])
+    np.testing.assert_array_equal(reqs['0'].top_token_ids, [[4, 7]])
+    np.testing.assert_array_equal(reqs['0'].top_logprobs, [[-0.5, -1.5]])
+    self.assertEqual(reqs['1'].token_ids, [4, 5, 8, 9])
+    np.testing.assert_array_equal(reqs['1'].top_token_ids, [[8, 2], [9, 3]])
+    np.testing.assert_array_equal(
+        reqs['1'].top_logprobs, [[-0.125, -3.0], [-0.375, -4.0]]
+    )
+    # The kept rows do not keep the step's buffers alive.
+    for req in reqs.values():
+      self.assertFalse(np.shares_memory(req.top_token_ids[0], top_token_ids))
+      self.assertFalse(np.shares_memory(req.top_logprobs[0], top_logprobs))
 
   def test_aborted_request_is_not_unfinished(self):
     coordinator = make_coordinator()

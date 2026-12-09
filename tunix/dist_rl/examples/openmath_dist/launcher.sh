@@ -18,6 +18,10 @@
 #
 # Usage:
 #   bash launcher.sh [--dry-run] [section.key=value ...]
+# Evaluate a MaxText trainer checkpoint (`eval_config` in `openmath.yaml`),
+# without training:
+#   bash launcher.sh run_mode=eval rollout_engine=inprocess_vllm \
+#     eval_config.checkpoint_dir=<dir> eval_config.checkpoint_step=<step>
 
 set -Eeuo pipefail
 

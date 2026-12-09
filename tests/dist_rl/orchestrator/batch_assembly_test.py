@@ -1116,7 +1116,7 @@ class SequencePackedBatchAssemblerTest(absltest.TestCase):
     self.assertAlmostEqual(stats.row_imbalance, 2.0)
     self.assertEqual(res[0].payload.metadata["valid_tokens"], 10)
     self.assertEqual(res[0].payload.metadata["capacity_tokens"], 32)
-    self.assertGreater(res[0].payload.metadata["mb_ready_time_s"], 0.0)
+    self.assertNotIn("mb_ready_time_s", res[0].payload.metadata)
 
   def test_padding_stats_with_one_segment_per_row(self):
     assembler = batch_assembly.SequencePackedBatchAssembler(
@@ -1232,17 +1232,13 @@ class PaddingStatsTest(absltest.TestCase):
     self.assertAlmostEqual(stats.padding_ratio, 0.6)
     np.testing.assert_allclose(stats.row_fill, [0.8, 0.2, 0.0, 0.6])
     self.assertAlmostEqual(stats.row_imbalance, 2.0)
-    with mock.patch.object(
-        batch_assembly.otel_metrics, "now_s", return_value=123.5
-    ):
-      self.assertEqual(
-          stats.telemetry_metadata(),
-          {
-              "valid_tokens": 16,
-              "capacity_tokens": 40,
-              "mb_ready_time_s": 123.5,
-          },
-      )
+    self.assertEqual(
+        stats.telemetry_metadata(),
+        {
+            "valid_tokens": 16,
+            "capacity_tokens": 40,
+        },
+    )
 
   def test_rejects_invalid_inputs(self):
     for valid, nseq, cap in (
@@ -1348,7 +1344,7 @@ class PaddedBatchAssemblerTest(absltest.TestCase):
     self.assertAlmostEqual(stats.row_imbalance, 9 / 7)
     self.assertEqual(res[0].payload.metadata["valid_tokens"], 14)
     self.assertEqual(res[0].payload.metadata["capacity_tokens"], 18)
-    self.assertGreater(res[0].payload.metadata["mb_ready_time_s"], 0.0)
+    self.assertNotIn("mb_ready_time_s", res[0].payload.metadata)
 
   def test_padding_stats_mark_filler_rows_in_remainder(self):
     res = list(
@@ -1414,6 +1410,44 @@ class PaddedBatchAssemblerTest(absltest.TestCase):
     payload = self._assembler().pack([item])[0]
 
     np.testing.assert_array_equal(payload.completion_mask[0], [1, 0, 1, 0, 0])
+
+  def _assert_attention_mask_marks_real_tokens_by_length(self):
+    # `pad_id` is 0. Row 0 holds real zero-valued tokens (such as an EOS when
+    # `pad_id == eos_id`) and a tool observation, row 1 is truncated to the
+    # response budget, and row 2 is a filler row.
+    items = [
+        dataclasses.replace(
+            _make_payload(
+                2, 4, completion_mask=np.array([1, 0, 1, 1], dtype=np.float32)
+            ),
+            completion_ids=np.array([7, 0, 8, 0], dtype=np.int32),
+        ),
+        _make_payload(1, 6),
+    ]
+    payload = self._assembler(batch_size=3).pack(items)[0]
+
+    self.assertEqual(payload.completion_attention_mask.dtype, np.bool_)
+    np.testing.assert_array_equal(
+        payload.completion_attention_mask,
+        [[1, 1, 1, 1, 0], [1, 1, 1, 1, 1], [0, 0, 0, 0, 0]],
+    )
+    # The loss mask still excludes the tool observation.
+    np.testing.assert_array_equal(payload.completion_mask[0], [1, 0, 1, 1, 0])
+    np.testing.assert_array_equal(
+        batch_assembly.batch_token_mask(payload),
+        [
+            [0, 0, 1, 1, 1, 1, 1, 1, 0],
+            [0, 0, 0, 1, 1, 1, 1, 1, 1],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ],
+    )
+
+  def test_attention_mask_marks_real_tokens_by_length(self):
+    self._assert_attention_mask_marks_real_tokens_by_length()
+
+  def test_attention_mask_marks_real_tokens_by_length_without_extension(self):
+    with mock.patch.object(packing, "_packing_ext", None):
+      self._assert_attention_mask_marks_real_tokens_by_length()
 
   def test_completion_aligned_logps_do_not_crash_on_length_mismatch(self):
     # Regression: ref logps are [C] while token_ids are [P + C]; a single
@@ -3538,6 +3572,12 @@ class BuildDummyPayloadTest(parameterized.TestCase):
         self.assertEqual(dummy.sampler_is_weights is not None, with_is_weights)
         self.assertEqual(dummy.sampler_agreement_applied, agreement_applied)
         self.assertIsNone(dummy.routed_experts)
+        # Padded microbatches carry explicit token validity; packed ones bound
+        # each sequence with `segment_ids` instead.
+        self.assertEqual(
+            batch_assembly.batch_token_mask(real) is None,
+            assembler_cls is batch_assembly.SequencePackedBatchAssembler,
+        )
 
   def test_padded_with_routed_experts_builds_placeholder(self):
     assembler = batch_assembly.create_batch_assembler(
@@ -3923,6 +3963,7 @@ class TwoPhaseRelayBatchAssemblerGoldenTest(parameterized.TestCase):
       p_mask = np.zeros((batch_size, max_prompt_len), dtype=np.float32)
       c_ids = np.full((batch_size, max_response_len), pad_id, dtype=np.int32)
       c_mask = np.zeros((batch_size, max_response_len), dtype=np.float32)
+      c_valid = np.zeros((batch_size, max_response_len), dtype=np.bool_)
       advs = np.zeros((batch_size, max_response_len), dtype=np.float32)
       old_lp = np.zeros((batch_size, max_response_len), dtype=np.float32)
       routed = packing.alloc_batched_routed_experts(
@@ -3942,7 +3983,7 @@ class TwoPhaseRelayBatchAssemblerGoldenTest(parameterized.TestCase):
         p_ids[r_idx], p_mask[r_idx] = batch_assembly._left_pad(
             pf, max_prompt_len, pad_id=pad_id
         )
-        c_ids[r_idx], _ = batch_assembly._right_pad(
+        c_ids[r_idx], c_valid[r_idx] = batch_assembly._right_pad(
             c_trunc, max_response_len, pad_value=pad_id, dtype=np.int32
         )
         c_mask[r_idx] = batch_assembly._completion_aligned(
@@ -3988,6 +4029,7 @@ class TwoPhaseRelayBatchAssemblerGoldenTest(parameterized.TestCase):
               completion_ids=c_ids,
               completion_mask=c_mask,
               advantages=advs,
+              completion_attention_mask=c_valid,
               old_per_token_logps=old_lp,
               routed_experts=routed,
               metadata={
@@ -4118,24 +4160,17 @@ class TwoPhaseRelayBatchAssemblerGoldenTest(parameterized.TestCase):
           act.padding_stats.row_num_sequences,
           exp.padding_stats.row_num_sequences,
       )
-      ts_key = batch_assembly.otel_metrics.MB_READY_TIME_S_METADATA_KEY
-      self.assertIn(ts_key, act.payload.metadata)
-      act_payload = dataclasses.replace(
-          act.payload,
-          metadata={k: v for k, v in act.payload.metadata.items() if k != ts_key},
-      )
-      exp_payload = dataclasses.replace(
-          exp.payload,
-          metadata={k: v for k, v in exp.payload.metadata.items() if k != ts_key},
-      )
+      self.assertNotIn("mb_ready_time_s", act.payload.metadata)
+      self.assertEqual(act.payload.metadata, exp.payload.metadata)
       self.assertEqual(
-          jax.tree.structure(act_payload), jax.tree.structure(exp_payload)
+          jax.tree.structure(act.payload), jax.tree.structure(exp.payload)
       )
       for field in (
           "prompt_ids",
           "prompt_mask",
           "completion_ids",
           "completion_mask",
+          "completion_attention_mask",
           "advantages",
           "segment_ids",
           "segment_positions",
@@ -4756,6 +4791,72 @@ class TwoPhaseRelayBatchAssemblerGoldenTest(parameterized.TestCase):
         np.count_nonzero(pad_all_fail_mb.payload.completion_mask), 0
     )
     self.assertEqual(np.count_nonzero(pad_all_fail_mb.payload.advantages), 0)
+
+
+def _with_topk(
+    payload: datatypes.RLTrainerPayload, fill: int
+) -> datatypes.RLTrainerPayload:
+  ids = np.full((len(payload.completion_ids), 2), fill, dtype=np.int32)
+  return dataclasses.replace(
+      payload, old_topk_token_ids=ids, old_topk_logps=-ids.astype(np.float32)
+  )
+
+
+class ScoreCenteringTopKTest(absltest.TestCase):
+
+  def test_padded_assembler_pads_truncates_and_matches_dummy(self):
+    make_asm = lambda: batch_assembly.PaddedBatchAssembler(
+        batch_size=3,
+        max_prompt_length=4,
+        max_response_length=3,
+        pad_id=0,
+        num_generations=2,
+        mini_batch_size=1,
+    )
+    old_lp = np.full(2, -0.5, dtype=np.float32)
+    (batch,) = list(
+        make_asm().feed([
+            _with_topk(_make_payload(2, 2, old_logps=old_lp), 5),
+            _with_topk(
+                _make_payload(2, 4, old_logps=np.full(4, -0.5, np.float32)), 6
+            ),
+        ])
+    )
+    ids, logps = batch.payload.old_topk_token_ids, batch.payload.old_topk_logps
+    np.testing.assert_array_equal(ids[0], [[5, 5], [5, 5], [0, 0]])
+    np.testing.assert_array_equal(ids[1], np.full((3, 2), 6))
+    np.testing.assert_array_equal(ids[2], 0)
+    np.testing.assert_array_equal(
+        logps[0], [[-5.0, -5.0], [-5.0, -5.0], [-np.inf, -np.inf]]
+    )
+    np.testing.assert_array_equal(logps[2], -np.inf)
+
+    dummy = make_asm().build_dummy_payload(
+        with_old_per_token_logps=True,
+        with_ref_per_token_logps=False,
+        score_centering_top_k=2,
+    )
+    BuildDummyPayloadTest()._assert_same_jit_signature(dummy, batch.payload)
+
+    with self.assertRaisesRegex(ValueError, "top-k logprobs"):
+      list(
+          make_asm().feed(
+              [_with_topk(_make_payload(2, 2), 5), _make_payload(2, 2)]
+          )
+      )
+
+  def test_sequence_packing_rejects_topk(self):
+    asm = batch_assembly.SequencePackedBatchAssembler(
+        batch_size=1, num_generations=2, mini_batch_size=1, max_packed_len=16
+    )
+    with self.assertRaisesRegex(ValueError, "sequence packing"):
+      asm.feed([_with_topk(_make_payload(2, 2), 5)])
+    with self.assertRaisesRegex(ValueError, "sequence packing"):
+      asm.build_dummy_payload(
+          with_old_per_token_logps=True,
+          with_ref_per_token_logps=False,
+          score_centering_top_k=2,
+      )
 
 
 if __name__ == "__main__":

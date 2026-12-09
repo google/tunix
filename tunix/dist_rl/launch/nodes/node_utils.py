@@ -32,12 +32,14 @@ import pickle
 import signal
 import sys
 from typing import Final, Literal, TypeAlias, TypedDict, cast
-import urllib.parse
 
 import jax
 from jax.experimental import mesh_utils
 from jax.sharding import Mesh
 import transformers
+from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import env_utils
+from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
@@ -100,16 +102,6 @@ _LOGGED_ENV_PREFIXES = (
     "TUNIX_",
     "VLLM_",
     "XLA_",
-)
-# Credentials can live under those prefixes (e.g. vLLM's `VLLM_API_KEY`); the
-# suffixes are matched in any case.
-_CREDENTIAL_ENV_SUFFIXES = (
-    "_CREDENTIAL",
-    "_CREDENTIALS",
-    "_KEY",
-    "_PASSWORD",
-    "_SECRET",
-    "_TOKEN",
 )
 
 # Axis names of the 2D device mesh the tunix trainer, the vanilla/in-process
@@ -217,18 +209,13 @@ class ResolvedConfigRecord(TypedDict):
   config: dict[str, object]
 
 
-def is_credential_env_var(name: str) -> bool:
-  """Returns whether environment variable `name` may hold a credential."""
-  return name.upper().endswith(_CREDENTIAL_ENV_SUFFIXES)
-
-
 def _logged_env() -> dict[str, str]:
   """Returns the runtime environment variables to record, without credentials."""
   return {
       name: value
       for name, value in sorted(os.environ.items())
       if (name in _LOGGED_ENV_VARS or name.startswith(_LOGGED_ENV_PREFIXES))
-      and not is_credential_env_var(name)
+      and not env_utils.is_credential_env_var(name)
   }
 
 
@@ -341,6 +328,45 @@ def require_discovery_context(
   )
 
 
+def rollout_replica_index(hp: resolve_config.DistHyperParameters) -> int:
+  """Returns this rollout worker's validated 0-based replica index.
+
+  Args:
+    hp: Validated distributed RL configuration.
+
+  Returns:
+    `0` when `cluster_config.rollout_replicas == 1` and `ROLLOUT_REPLICA_ENV`
+    is unset; otherwise the validated integer in `[0, rollout_replicas)`.
+
+  Raises:
+    ValueError: If `ROLLOUT_REPLICA_ENV` is unset when
+      `rollout_replicas > 1`, is not an ASCII non-negative integer, or is out
+      of `[0, rollout_replicas)`.
+  """
+  replicas = int(hp.config_mapping("cluster_config")["rollout_replicas"])
+  if replicas == 1 and ROLLOUT_REPLICA_ENV not in os.environ:
+    return 0
+  if ROLLOUT_REPLICA_ENV not in os.environ:
+    raise ValueError(
+        f"{ROLLOUT_REPLICA_ENV} must be set on each rollout replica when"
+        f" cluster_config.rollout_replicas={replicas} (k8s.sh or the external"
+        " launcher sets it)."
+    )
+  raw_replica = os.environ[ROLLOUT_REPLICA_ENV]
+  if not raw_replica.isdecimal():
+    raise ValueError(
+        f"{ROLLOUT_REPLICA_ENV} must be a non-negative integer, got"
+        f" {raw_replica!r}."
+    )
+  replica = int(raw_replica)
+  if not 0 <= replica < replicas:
+    raise ValueError(
+        f"{ROLLOUT_REPLICA_ENV}={replica} is out of range for"
+        f" cluster_config.rollout_replicas={replicas}."
+    )
+  return replica
+
+
 def worker_id(
     hp: resolve_config.DistHyperParameters,
     role: NodeRole,
@@ -379,28 +405,8 @@ def worker_id(
   )
   if role != "rollout":
     return role_id
-  replicas = int(cluster["rollout_replicas"])
-  if replicas == 1 and ROLLOUT_REPLICA_ENV not in os.environ:
-    return role_id
-  if ROLLOUT_REPLICA_ENV not in os.environ:
-    raise ValueError(
-        f"{ROLLOUT_REPLICA_ENV} must be set on each rollout replica when"
-        f" cluster_config.rollout_replicas={replicas} (k8s.sh or the external"
-        " launcher sets it)."
-    )
-  raw_replica = os.environ[ROLLOUT_REPLICA_ENV]
-  if not raw_replica.isdecimal():
-    raise ValueError(
-        f"{ROLLOUT_REPLICA_ENV} must be a non-negative integer, got"
-        f" {raw_replica!r}."
-    )
-  replica = int(raw_replica)
-  if not 0 <= replica < replicas:
-    raise ValueError(
-        f"{ROLLOUT_REPLICA_ENV}={replica} is out of range for"
-        f" cluster_config.rollout_replicas={replicas}."
-    )
-  if replicas == 1:
+  replica = rollout_replica_index(hp)
+  if int(cluster["rollout_replicas"]) == 1:
     return role_id
   # `rollout-<i>` matches `rollout.LOCAL_WORKER_ID = "rollout-0"`.
   return f"{role_id}-{replica}" if target == "k8s" else f"{role}-{replica}"
@@ -448,24 +454,6 @@ def service_port(hp: resolve_config.DistHyperParameters, role: NodeRole) -> int:
   return int(port)
 
 
-def _dashboard_url(
-    *,
-    dashboard_id: str,
-    project: str,
-    run_id: str,
-) -> str:
-  """Builds a Cloud Monitoring dashboard URL filtered to `run_id`."""
-  escaped = run_id.replace("\\", "\\\\").replace(",", "\\,").replace("+", "\\+")
-  encoded_run = urllib.parse.quote(escaped, safe="-._~")
-  return (
-      "https://console.cloud.google.com/monitoring/dashboards/builder/"
-      + urllib.parse.quote(dashboard_id, safe="")
-      + f";filters=type:mlabel,key:tunix_run_id,val:{encoded_run}"
-      + "?project="
-      + urllib.parse.quote(project, safe="")
-  )
-
-
 def setup_otel_metrics(
     hp: resolve_config.DistHyperParameters,
     role: ProcessRole,
@@ -500,12 +488,14 @@ def setup_otel_metrics(
       export_interval_ms=int(otel["export_interval_ms"]),
       export_timeout_s=float(otel["export_timeout_s"]),
       resource_attributes=attributes,
+      export_dir=str(otel["export_dir"]),
+      jsonl_flush_interval_ms=int(otel["jsonl_flush_interval_ms"]),
   )
   if installed and role == "orchestrator" and otel["dashboard_id"]:
     logging.info(
         "[otel] Dashboard URL (run_id=%s): %s",
         run_id,
-        _dashboard_url(
+        otel_registry.dashboard_url(
             dashboard_id=str(otel["dashboard_id"]),
             project=str(otel["dashboard_project"]),
             run_id=run_id,
@@ -551,7 +541,11 @@ async def serve_worker(
 
   Wakes on SIGINT/SIGTERM, cancellation, or when `worker_service` invokes its
   `set_on_stop` callback (from an incoming `stop(abort=...)` RPC), then shuts
-  down in this order: `drain_fn`, `server.stop_serving()`, then `close_fn`.
+  down in this order: `server.stop_serving()`, `drain_fn`, then `close_fn`.
+  Stopping the server first means no request can reach the worker while
+  `drain_fn` stops it and its engine: the orchestrator sees the disconnect and
+  retries unfinished requests, instead of receiving errors (recorded as
+  `FAILED` trajectories) from requests that ran against the stopping engine.
 
   Args:
     worker_service: Worker RPC service exposed by `GrpcRemoteExecutionServer`.
@@ -563,13 +557,16 @@ async def serve_worker(
       returns it), sent with the registration so that the orchestrator can
       reject a worker that resolved a different config.
     extra_metadata: Optional extra fields merged into the discovery metadata.
-    drain_fn: Optional sync or async callback run before `stop_serving`, e.g. to
-      cancel long-running work so in-flight RPCs return.
-    close_fn: Optional sync callback run after `stop_serving` has cancelled the
-      queued RPCs and waited for the running one, e.g. to release resources
-      those RPCs use. Runs even if `stop_serving` fails. Its own failure
-      propagates, unless the worker was stopped with an abort: it is then
-      logged and the process exits 1.
+    drain_fn: Optional sync or async callback run after `stop_serving` has
+      already cancelled in-flight RPCs and dispatched tasks (runs even if
+      `stop_serving` fails), e.g. to stop the worker and shut down its engine.
+      Failures are logged without aborting teardown.
+    close_fn: Optional sync callback run last, after `stop_serving` has
+      cancelled the queued RPCs and waited for the running one, and after
+      `drain_fn`, e.g. to release resources those RPCs use. Runs even if
+      `stop_serving` or `drain_fn` fails. Its own failure propagates, unless
+      the worker was stopped with an abort: it is then logged and the process
+      exits 1.
 
   Raises:
     SystemExit: With code 1 when stopped with abort=True (or when worker stop
@@ -592,7 +589,7 @@ async def serve_worker(
     raise
   logging.info("Serving %s worker on port %d.", role, port)
   # Everything after `start_serving_async` is inside the `try`, so the server is
-  # always drained, stopped, and closed, even if discovery registration fails.
+  # always stopped, drained, and closed, even if discovery registration fails.
   try:
     metadata: dict[str, object] = {
         "service_type": role,
@@ -603,6 +600,9 @@ async def serve_worker(
     }
     if extra_metadata:
       metadata.update(extra_metadata)
+    allocated_chips = process_context.allocated_chips()
+    if allocated_chips is not None:
+      metadata[datatypes.ALLOCATED_CHIPS_METADATA_KEY] = allocated_chips
     assert process_context.ipc is not None
     assert process_context.ipc.discovery is not None
     process_context.ipc.discovery.register(metadata=pickle.dumps(metadata))
@@ -624,23 +624,27 @@ async def serve_worker(
         loop.remove_signal_handler(sig)
   finally:
     await asyncio.sleep(0)
-    # TODO(noghabi): Let `drain_fn` failures propagate too, once `stop_serving`
-    # and `close_fn` have run (check the rollout's drain first).
-    if drain_fn is not None:
-      logging.info("Draining %s worker...", role)
-      try:
-        result = drain_fn()
-        if result is not None:
-          await result
-        logging.info("%s worker drained.", role.capitalize())
-      except Exception:  # pylint: disable=broad-exception-caught
-        logging.exception("Failed to drain %s worker cleanly.", role)
     try:
-      # The grace lets the `stop` RPC that woke this loop return its response
-      # to the orchestrator before the server goes away.
+      # `stop_serving` rejects new RPCs immediately, gives already-open RPCs
+      # (the `stop` RPC reply, or a rollout that finishes in time) up to the
+      # grace period on every wakeup, then cancels them and their dispatched
+      # tasks. Keeping one grace for all wakeups avoids tracking the wakeup
+      # source and costs at most 5 s on SIGTERM.
       await server.stop_serving(grace=_STOP_SERVING_GRACE_S)
     finally:
       try:
+        # TODO(noghabi): Let `drain_fn` failures propagate too, once
+        # `stop_serving` and `close_fn` have run (check the rollout's drain
+        # first).
+        if drain_fn is not None:
+          logging.info("Draining %s worker...", role)
+          try:
+            result = drain_fn()
+            if result is not None:
+              await result
+            logging.info("%s worker drained.", role.capitalize())
+          except Exception:  # pylint: disable=broad-exception-caught
+            logging.exception("Failed to drain %s worker cleanly.", role)
         if close_fn is not None:
           logging.info("Closing %s worker...", role)
           close_fn()

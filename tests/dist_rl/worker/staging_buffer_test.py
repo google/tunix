@@ -308,6 +308,30 @@ class RolloutStagingBufferTest(absltest.TestCase):
       self.assertIsNone(sb_lib._read_cgroup_memory_limit())
       self.assertGreater(sb_lib.default_staging_max_bytes(), 0)
 
+  def test_default_staging_max_bytes_clamps_quarter_ram_to_128_gib(self):
+    gib = 1024**3
+    mib = 1024**2
+    sysconf_960g = {
+        "SC_PAGE_SIZE": 4096,
+        "SC_PHYS_PAGES": (960 * gib) // 4096,
+    }
+    cases = (
+        (None, 128 * gib),
+        (512 * gib, 128 * gib),
+        (256 * gib, 64 * gib),
+        (128 * gib, 32 * gib),
+        (512 * mib, 256 * mib),
+    )
+    with absltest.mock.patch.object(
+        sb_lib.os, "sysconf", side_effect=sysconf_960g.__getitem__
+    ):
+      for cgroup_limit, expected in cases:
+        with self.subTest(cgroup_limit=cgroup_limit):
+          with absltest.mock.patch.object(
+              sb_lib, "_read_cgroup_memory_limit", return_value=cgroup_limit
+          ):
+            self.assertEqual(sb_lib.default_staging_max_bytes(), expected)
+
   def test_close_wakes_waiters_and_stage_trajectory_item_cleans_metadata(self):
     buf = sb_lib.RolloutStagingBuffer("rollout-0", "inst-0", max_bytes=128)
 

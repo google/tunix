@@ -283,19 +283,29 @@ class TaskSession:
 
   @property
   def task_retries_total(self) -> int:
-    """Number of times a task was re-dispatched (in place or across workers)."""
+    """Number of times a task was re-dispatched (in place or across workers).
+
+    Written only on the asyncio event-loop thread; read concurrently by live
+    OTel scrapes via atomic `int` attribute reads under CPython's GIL.
+    """
     return self._task_retries_total
 
   @property
   def task_unrecovered_total(self) -> int:
-    """Tasks lost to a worker/transport fault or empty pool, not retried."""
+    """Tasks lost to a worker/transport fault or empty pool, not retried.
+
+    Written only on the asyncio event-loop thread; read concurrently by live
+    OTel scrapes via atomic `int` attribute reads under CPython's GIL.
+    """
     return self._task_unrecovered_total
 
   @property
   def stale_responses_total(self) -> int:
-    """Responses dropped because their task was no longer pending."""
-    # TODO(b/577214994): Export as `ft/rollout/stale_responses_total` in
-    # `FaultToleranceManager.metrics()`.
+    """Responses dropped because their task was no longer pending.
+
+    Written only on the asyncio event-loop thread; read concurrently by live
+    OTel scrapes via atomic `int` attribute reads under CPython's GIL.
+    """
     return self._stale_responses_total
 
   def _notify_if_zero_flight(self) -> None:

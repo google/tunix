@@ -15,10 +15,47 @@
 """Sampler abstractions for Distributed-RL."""
 
 import dataclasses
+import math
 from typing import Any, Protocol, Sequence, runtime_checkable
 import numpy as np
 
 from tunix.dist_rl.common import datatypes
+
+
+def _validate_stop_strings(stop: Any) -> None:
+  """Validates that `stop` is a tuple of non-empty strings."""
+  if not isinstance(stop, tuple):
+    raise TypeError(
+        "SamplingRequest.stop must be a tuple of non-empty strings or None,"
+        f" got {type(stop).__name__}."
+    )
+  for idx, stop_str in enumerate(stop):
+    if not isinstance(stop_str, str):
+      raise TypeError(
+          f"SamplingRequest.stop[{idx}] must be a str, got"
+          f" {type(stop_str).__name__}."
+      )
+    if not stop_str:
+      raise ValueError(
+          f"SamplingRequest.stop[{idx}] must be a non-empty str."
+      )
+
+
+def _coerce_finite_float(value: Any, *, field_name: str) -> float:
+  """Validates and coerces a non-bool real scalar to a finite Python `float`."""
+  if isinstance(value, (bool, np.bool_)) or not isinstance(
+      value, (int, float, np.integer, np.floating)
+  ):
+    raise TypeError(
+        f"SamplingRequest.{field_name} must be a real number or None, got"
+        f" {type(value).__name__}."
+    )
+  coerced = float(value)
+  if not math.isfinite(coerced):
+    raise ValueError(
+        f"SamplingRequest.{field_name} must be finite, got {value!r}."
+    )
+  return coerced
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -36,6 +73,26 @@ class SamplingRequest(datatypes.Request):
       returning routing data. In multi-turn rollouts, set to the cumulative
       length of previously processed tokens to return only newly prefilled
       environment tokens and completion.
+    route_key: Optional sticky routing affinity key (e.g. `traj_id` across
+      multi-turn episodes), assumed unique among concurrently active episodes.
+      When set on a multi-DP sampler, turns sharing `route_key` pin to the same
+      DP engine rank until released via `Sampler.release_route(route_key)`.
+    stop: Optional tuple of non-empty per-request stop strings. `None` inherits
+      the sampler's configured stop strings and an empty tuple clears them.
+      Honored only by samplers where `Sampler.supports_stop_strings` is True.
+      For a non-empty `stop`, vLLM samplers force
+      `include_stop_str_in_output=True`, so the matched stop string stays in
+      `SamplingResponse.text` and `token_ids`. OpenAI-compatible callers must
+      strip it.
+    temperature: Optional per-request sampling temperature override (finite
+      `>= 0.0`), intended for evaluation. Honored only by samplers where
+      `Sampler.supports_sampling_overrides` is True, which apply it
+      unconditionally. RL training callers must leave it `None` so that
+      `RolloutConfig.temperature` stays authoritative.
+    top_p: Optional per-request nucleus sampling threshold override (finite
+      `0.0 < top_p <= 1.0`), intended for evaluation. Follows the same caller
+      contract as `temperature`, with `RolloutConfig.top_p` as the training
+      value.
     images: Optional image input(s) associated with this prompt.
     audios: Optional audio waveform input(s) associated with this prompt.
   """
@@ -44,8 +101,31 @@ class SamplingRequest(datatypes.Request):
   max_tokens: int | None = None
   cache_salt: str | None = None
   routed_experts_prompt_start: int = 0
+  route_key: str | None = None
+  stop: tuple[str, ...] | None = None
+  temperature: float | None = None
+  top_p: float | None = None
   images: Any = None
   audios: Any = None
+
+  def __post_init__(self) -> None:
+    if self.stop is not None:
+      _validate_stop_strings(self.stop)
+    if self.temperature is not None:
+      temp = _coerce_finite_float(self.temperature, field_name="temperature")
+      if temp < 0.0:
+        raise ValueError(
+            "SamplingRequest.temperature must be >= 0.0, got"
+            f" {self.temperature!r}."
+        )
+      self.temperature = 0.0 if temp == 0.0 else temp
+    if self.top_p is not None:
+      top_p = _coerce_finite_float(self.top_p, field_name="top_p")
+      if not 0.0 < top_p <= 1.0:
+        raise ValueError(
+            f"SamplingRequest.top_p must be in (0.0, 1.0], got {self.top_p!r}."
+        )
+      self.top_p = top_p
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -60,6 +140,8 @@ class SamplingResponse(datatypes.Response):
       pad_output=True).
     logprobs: Array of per-token log-probabilities under the sampling policy
       (required for RL), or None if not requested.
+    topk_token_ids: Optional `[len(token_ids), k]` top-k candidate token IDs.
+    topk_logprobs: Optional `[len(token_ids), k]` log probs (`-inf` padded).
     logits: Array of per-token output logits when return_logits=True, else None.
     finish_reason: Reason generation terminated (e.g., "stop", "length",
       "cancelled", "error").
@@ -79,6 +161,8 @@ class SamplingResponse(datatypes.Response):
       default_factory=lambda: np.zeros(0, dtype=np.int32)
   )
   logprobs: np.ndarray | None = None
+  topk_token_ids: np.ndarray | None = None
+  topk_logprobs: np.ndarray | None = None
   logits: np.ndarray | None = None
   finish_reason: str = "stop"
   routed_experts: np.ndarray | None = None
@@ -92,6 +176,12 @@ class SamplingResponse(datatypes.Response):
           f"logprobs shape {self.logprobs.shape} != token_ids shape"
           f" {self.token_ids.shape}"
       )
+    for name in ("topk_token_ids", "topk_logprobs"):
+      topk = getattr(self, name)
+      if topk is not None and len(topk) != len(self.token_ids):
+        raise ValueError(
+            f"{name} has {len(topk)} rows for {len(self.token_ids)} token_ids"
+        )
 
 
 # Alias canonical DTO from datatypes module for backwards compatibility.
@@ -139,6 +229,26 @@ class Sampler(Protocol):
     """Returns `(num_layers, top_k)` when MoE routing capture is enabled, else None."""
     ...
 
+  # --- Declared Capabilities ---
+  @property
+  def supports_stop_strings(self) -> bool:
+    """Whether `sample()` honors per-request `SamplingRequest.stop` strings."""
+    return False
+
+  @property
+  def supports_sampling_overrides(self) -> bool:
+    """Whether `sample()` honors `SamplingRequest.temperature` and `top_p`."""
+    return False
+
+  @property
+  def routed_experts_excludes_last_token(self) -> bool:
+    """Whether captured `routed_experts` omit the final generated token.
+
+    When True (e.g., vLLM backends), each turn captures `P + max(0, G - 1)`
+    routing rows rather than `P + G`.
+    """
+    return False
+
   # --- Inference ---
   async def sample(
       self,
@@ -146,6 +256,19 @@ class Sampler(Protocol):
   ) -> SamplingResponse | Sequence[SamplingResponse]:
     """Generates completions for a batch of prompt conversations concurrently."""
     ...
+
+  def release_route(self, route_key: str) -> None:
+    """Releases any sticky routing affinity associated with `route_key`.
+
+    Default no-op for samplers without stateful multi-turn routing. Multi-DP
+    samplers override this to release per-episode rank pins once an episode
+    completes or aborts.
+
+    Args:
+      route_key: Sticky routing affinity key previously passed on a
+        `SamplingRequest`.
+    """
+    del route_key
 
   # --- Weight Synchronization ---
   def get_target_state(self) -> Any:

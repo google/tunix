@@ -1,9 +1,10 @@
 <!-- DO NOT REMOVE! Placeholder for TOC. -->
 
 # Metrics
+
 Tunix provides a comprehensive observability stack for training LLMs,
 encompassing everything from basic training metrics to detailed execution
-traces. This section is composed of three main pillars:
+traces. This section is composed of four main pillars:
 
 *   **[Collected Metrics](#collected-metrics)**: Describes a rich
     set of system, model, and RL-specific performance metrics out of the box.
@@ -14,6 +15,10 @@ traces. This section is composed of three main pillars:
 *   **[Performance Metric Tracing](#performance-metric-tracing)**: Describes a
     built-in, lightweight tracing system that generates detailed execution
     timelines for deep performance analysis and visualization in Perfetto.
+*   **[Distributed RL OpenTelemetry Event Logs and Perfetto Traces](#distributed-rl-opentelemetry-event-logs-and-perfetto-traces)**:
+    Describes how to convert multi-node `dist_rl` OpenTelemetry event logs (SDK
+    JSONL chunks, OTel Collector files, or Cloud Logging exports) into offline
+    Perfetto traces for visual or programmatic analysis.
 
 ## Collected Metrics
 
@@ -107,6 +112,37 @@ the first `/` segment as the category prefix and inserting `<mode>` (`train` or
     Critic value clipping fraction and mean predicted value.
 *   **`loss/<mode>/entropy`** *(PPO)*: The entropy of the policy (when
     `entropy_coef > 0`).
+
+#### Rollout Correction & Off-Policy Diagnostics (`rollout_corr/`) *(GRPO)*
+
+All sampler-vs-trainer mismatch and off-policy correction metrics are grouped
+under a single top-level `rollout_corr/<mode>/...` dashboard panel:
+
+*   **`rollout_corr/<mode>/{logp_diff_mean,logp_diff_max,prob_diff_mean,prob_diff_max,mult_prob_error_mean,mult_prob_error_max,probs_pearson_corr}`**:
+    Token-level numerical agreement between rollout and trainer
+    log-probabilities and probabilities: absolute differences
+    `|trainer_logp - rollout_logp|` (`logp_diff_*`) and
+    `|exp(trainer_logp) - exp(rollout_logp)|` (`prob_diff_*`), multiplicative
+    error `mult_prob_error = exp(min(|trainer_logp - rollout_logp|, 20))`, and
+    exact parallel Pearson correlation via Chan's formula (logged when rollout
+    log-probabilities are available, i.e. `use_rollout_logps=True`).
+*   **`rollout_corr/<mode>/{seq_kl_mean,seq_geo_ratio_mean,seq_geo_ratio_max}`**:
+    Sequence-level distribution shift diagnostics (`seq_kl_mean` =
+    `mean_seq(mean_tok(rollout_logp - trainer_logp))`, `seq_geo_ratio` =
+    `exp(mean_tok(trainer_logp - rollout_logp))`; logged when rollout
+    log-probabilities are available, i.e. `use_rollout_logps=True`).
+*   **`rollout_corr/<mode>/{is_weight_mean,is_weight_min,is_weight_max,is_clipped_frac}`**:
+    Per-token importance-sampling weight statistics and truncation rate at
+    `sampler_is_threshold`. `is_weight_mean` and `is_weight_min` are always
+    logged in `grpo_loss_fn` (1.0 when no IS/RS weights are applied);
+    `is_weight_max` and `is_clipped_frac` are logged when `sampler_is="token"`
+    (with `is_weight_max` also logged when `sampler_rs` is enabled).
+*   **`rollout_corr/<mode>/{rs_rejected_frac,seq_error_masked_frac,seq_error_masked_count}`**:
+    Conditional fraction/count of tokens or sequences rejected by rejection
+    sampling (logged when `sampler_rs` is set) or masked by sequence-level
+    divergence filtering (logged when `seq_logprob_error_threshold` is set).
+*   **`rollout_corr/<mode>/score_centering/{head_mass_q_mean,tail_ratio_rho_mean,abs_coeff_sum_mean}`**:
+    Score Centering diagnostics (logged when `score_centering=True`).
 
 #### Generation & Data
 
@@ -574,3 +610,96 @@ machine and drag-and-drop it into the
 interactively zoom, pan, and query the execution trace, as shown below:
 
 ![Perf Metrics Perfetto](images/perf_metrics_perfetto.png)
+
+## Distributed RL OpenTelemetry Event Logs and Perfetto Traces
+
+For disaggregated distributed RL runs (`tunix.dist_rl`), orchestrator, rollout,
+trainer, and weight-sync processes emit structured OpenTelemetry event logs
+(`tunix.lineage.*`, `tunix.event.*`, `tunix.step.commit`). Use the offline
+converter `tunix.dist_rl.common.lineage_perfetto` to turn one
+run's event logs into Chrome Trace Event JSON for
+[Perfetto UI](https://ui.perfetto.dev/) or programmatic analysis.
+
+Slice names and categories are derived directly from each record's
+`tunix.component` and `tunix.operation` fields with no hardcoded event-to-label
+mapping:
+
+*   **One track per `tracking_id` with DAG flow arrows**: Every entity keeps its
+    own track (shared multi-parent entities such as packed microbatches render
+    once under `shared` instead of duplicating onto each parent prompt track).
+    Process groups are resolved generically by walking `parent_tracking_ids` to
+    external roots, and Perfetto flow arrows (`ph="s"` -> `ph="f"`, `bp="e"`)
+    connect every `parent_tracking_ids` edge and cross-track `tracking_id`
+    reference (`batch_id`, `microbatch_ids`).
+*   **Paired `*_start` / `*_done` events** become execution slices named
+    `<operation>` with `cat=<component>` and merged start/done attributes
+    (`duration_s`, `ok`, `auto_h2d`, etc.).
+*   **Single-point milestones** outside paired intervals span to the next event
+    until a terminal operation (`committed`, `filtered`, `dropped`, `invalid`),
+    named `<component>.<operation>`. Every raw record is also kept as an instant
+    marker (`ph="i"`).
+*   **`tunix.step.commit` records** render on the top `train steps` track using
+    `step_clock` (falling back to `step_time_sec`) with per-step metrics and ID
+    lists in `args`.
+
+### Step 1: Collect Event Logs (3 Supported Input Formats)
+
+1.  **Direct SDK JSONL directory (`otel_config.export_dir`)**: Each process
+    writes immutable `events_<role>_<worker_id>_*.jsonl` chunks via
+    `ChunkedJsonlLogExporter`. Pass the local directory directly to `--input`
+    (`metrics_*.jsonl` files are skipped automatically). If `export_dir` is a
+    remote `gs://` URI, copy it locally first (for example
+    `gcloud storage cp -r gs://<BUCKET>/<PREFIX>/otel /tmp/otel_export_dir`).
+2.  **OTel Collector `file/events` JSONL**: Pass `/tmp/tunix-otel-events.jsonl`
+    (local collector) or copy `/tmp/otelcol-storage/tunix-otel-events.jsonl`
+    from the GKE collector pod (`kubectl cp`).
+3.  **Cloud Logging JSON export**:
+
+    ```bash
+    gcloud logging read \
+      'logName="projects/<PROJECT>/logs/tunix-dist-rl-events" AND labels."tunix.run_id"="<RUN_ID>"' \
+      --project=<PROJECT> --order=asc --freshness=7d --limit=100000 \
+      --format=json > /tmp/events.json
+    ```
+
+    Pass `--order=asc` so chronological and equal-timestamp order is preserved
+    instead of Cloud Logging's default newest-first truncation, and adjust
+    `--freshness` (or add a `timestamp>="..."` filter) and `--limit` to cover
+    older or larger runs.
+
+### Step 2: Convert Event Logs to Perfetto Trace JSON
+
+```bash
+python -m tunix.dist_rl.common.lineage_perfetto \
+    --input=/tmp/otel_export_dir \
+    --run_id=<RUN_ID> \
+    --output=/tmp/lineage_trace.json
+```
+
+`--run_id` may be omitted when the input contains only one run.
+
+### Step 3: Inspect or Programmatically Analyze the Trace
+
+*   **Interactive visualization**: Open `/tmp/lineage_trace.json` in
+    [ui.perfetto.dev](https://ui.perfetto.dev/). When uploading to GCS for
+    browser download, set `Content-Disposition: attachment` so clicking Download
+    saves the file instead of opening raw JSON in a browser tab:
+
+    ```bash
+    gcloud storage cp \
+      --content-disposition='attachment; filename="tunix-lineage-perfetto-trace.json"' \
+      /tmp/lineage_trace.json gs://<BUCKET>/<PREFIX>/tunix-lineage-perfetto-trace.json
+    ```
+
+*   **Programmatic and agent analysis**: Import `parse_path` and `build_trace`
+    from `tunix.dist_rl.common.lineage_perfetto` (or inspect the
+    output JSON's `traceEvents` list where `ph == "X"` are slices with
+    `ts`/`dur` in microseconds and `ph == "i"` are raw instant events) to rank
+    straggler trajectories, measure `weight_sync` / `trainer_workers` phase
+    durations, or detect idle gaps and `ok == False` operations.
+
+*   **Clock skew note**: Cross-machine slices (for example
+    `engine.dispatch.rollout` on the orchestrator to `worker.received.generate`
+    on a rollout worker) include host clock offset. Same-process slices (rollout
+    episode turns, trainer ops, and coordinator-owned `weight_sync` rounds) use
+    a single clock.

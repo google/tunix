@@ -22,7 +22,23 @@ import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.worker import remote_execution
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class TrainerSetup:
+  """Trainer loss configuration and optional compile dummy for worker setup."""
+
+  # TODO(yangmu): Move pad_id and eos_id onto RLTrainerPayload (as static
+  # fields, matching LogprobsScoringPayload) so TrainerSetup only carries
+  # algorithm/loss configuration and optional compile dummy.
+  algo_config: algorithm_config.AlgorithmConfig
+  loss_fn: str | algorithm_config.PolicyLossFn | None = None
+  pad_id: int = 0
+  eos_id: int = 0
+  compile_dummy: datatypes.RLTrainerPayload | None = dataclasses.field(
+      default=None, compare=False
+  )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -345,10 +361,6 @@ class AbstractRLEngine(Protocol):
 
   async def clear_all_staged_routed_experts(self) -> None:
     """Abandons in-flight rollouts and clears staged routing on workers."""
-    ...
-
-  def fault_tolerance_metrics(self) -> Mapping[str, float]:
-    """Returns fault-tolerance metrics (`ft/*`) to log with each train step."""
     ...
 
   async def save_checkpoint(

@@ -31,7 +31,7 @@ import jax.sharding as shd
 import numpy as np
 import optax
 from safetensors import numpy as safe_np
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.sft import checkpoint_manager
 from tunix.sft import checkpoint_options
 from tunix.sft import hooks
@@ -701,6 +701,17 @@ class PeftTrainerTest(parameterized.TestCase):
         ValueError,
         'resume_from_checkpoint_on_init=False is not supported in SFT'
         ' PeftTrainer',
+    ):
+      peft_trainer.PeftTrainer(model, optax.sgd(1e-3), config)
+
+  def test_skip_step_on_nan_raises_value_error(self):
+    model = tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    config = peft_trainer.TrainingConfig(
+        eval_every_n_steps=2, max_steps=100, skip_step_on_nan=True
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        "skip_step_on_nan is not supported in SFT PeftTrainer",
     ):
       peft_trainer.PeftTrainer(model, optax.sgd(1e-3), config)
 

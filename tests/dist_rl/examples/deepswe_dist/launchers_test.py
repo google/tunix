@@ -72,7 +72,11 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
     self.assertFalse(config["cluster_config"]["run_inference_node"])
     self.assertEqual(
         config["chat_parser_config"],
-        {"type": "auto", "enable_thinking": False},
+        {
+            "type": "auto",
+            "enable_thinking": False,
+            "reasoning_effort": None,
+        },
     )
     self.assertEqual(config["rollout_config"]["eos_tokens"], "151645")
     self.assertEqual(config["env_class_path"], "deepswe_env")
@@ -131,6 +135,42 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
         config["cluster_config"]["local"]["worker_shutdown_grace_secs"], 60
     )
     self.assertTrue(resolve_config.rollout_init_with_random_weights(hp))
+
+  def test_local_eval_of_the_starting_model(self):
+    # The evaluation command in README.md.
+    run = self.dry_run(
+        "deepswe_dist/launcher.sh",
+        "run_mode=eval",
+        "agentic_grpo_config.max_turns=30",
+        "env_kwargs.max_steps=30",
+    )
+    self.assertNotIn("Trainer command:", run.stdout)
+    self.assertIn("Rollout command:", run.stdout)
+    config = run.resolve().config
+    self.assertEqual(config["weight_sync_config"]["mode"], "none")
+    # `deepswe.yaml`'s evaluation dataset.
+    self.assertEqual(
+        config["eval_config"]["data_config"],
+        {
+            "dataset_name": "R2E-Gym/SWE-Bench-Verified",
+            "dataset_path": None,
+            "split": "test",
+            "shuffle": False,
+        },
+    )
+    # Training keeps its dataset.
+    self.assertEqual(config["data_config"]["split"], "train")
+
+  def test_k8s_eval_starts_no_trainer(self):
+    # The evaluation command in `k8s_launcher.sh`'s usage.
+    run = self.dry_run(
+        "deepswe_dist/k8s_launcher.sh", "start", _K8S_IMAGE, "run_mode=eval"
+    )
+    self.assertNotIn("nodes.trainer.main", run.stdout)
+    self.assertIn("nodes.rollout.main", run.stdout)
+    self.assertEqual(
+        run.resolve().config["weight_sync_config"]["mode"], "none"
+    )
 
   def test_k8s(self):
     run, hp = self.assert_launcher(_K8S)

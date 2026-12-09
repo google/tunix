@@ -44,7 +44,7 @@ class JaxPytreesTest(absltest.TestCase):
     leaves, treedef = jax.tree_util.tree_flatten(payload)
     for leaf in leaves:
       self.assertIsInstance(leaf, np.ndarray)
-    # 5 required arrays; the 8 optional arrays are None (empty subtrees).
+    # 5 required arrays; the 11 optional arrays are None (empty subtrees).
     self.assertLen(leaves, 5)
 
     restored = jax.tree_util.tree_unflatten(treedef, leaves)

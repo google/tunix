@@ -16,11 +16,13 @@
 
 import asyncio
 import collections
+from collections.abc import Mapping
 import dataclasses
 import functools
 import os
+import re
 import time
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, TypeVar, Union
 import unittest
 import zlib
 import numpy as np
@@ -29,13 +31,13 @@ from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import registry
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.train import abstract_trainer
-from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
+from tunix.trajectory import trajectory as trajectory_lib
 
 
 class MockEnvironment(base_environment.BaseTaskEnv):
@@ -121,6 +123,51 @@ class MockChatParser:
 
 _MOCK_ROUTED_SLAB_ROWS = 4096
 _MAX_TURN_COUNTER_ENTRIES = 4096
+_TURN_ATTEMPT_SUFFIX_RE = re.compile(r":t\d+:a\d+$")
+_INSTANCE_ROUTE_SUFFIX_RE = re.compile(r"#[0-9a-f]+$")
+_T = TypeVar("_T")
+
+
+def _sampling_episode_key(req: base_sampler_lib.SamplingRequest) -> str:
+  """Returns the per-episode key shared across turns for mock turn counting."""
+  if req.route_key:
+    return req.route_key
+  return _TURN_ATTEMPT_SUFFIX_RE.sub("", req.request_id)
+
+
+def _sampling_lookup_keys(
+    req: base_sampler_lib.SamplingRequest,
+) -> tuple[str, ...]:
+  """Returns override lookup keys ordered from most specific to base traj_id."""
+  base_req_id = _TURN_ATTEMPT_SUFFIX_RE.sub("", req.request_id)
+  candidates = (
+      req.request_id,
+      req.route_key,
+      base_req_id,
+      (
+          _INSTANCE_ROUTE_SUFFIX_RE.sub("", req.route_key)
+          if req.route_key
+          else None
+      ),
+      _INSTANCE_ROUTE_SUFFIX_RE.sub("", base_req_id),
+  )
+  keys: list[str] = []
+  for candidate in candidates:
+    if candidate is not None and candidate not in keys:
+      keys.append(candidate)
+  return tuple(keys)
+
+
+def _lookup_request_override(
+    overrides: Mapping[str, _T],
+    lookup_keys: Sequence[str],
+    default: _T,
+) -> _T:
+  """Returns the first matching override value in `lookup_keys` order."""
+  for key in lookup_keys:
+    if key in overrides:
+      return overrides[key]
+  return default
 
 
 class TokenizerLike(Protocol):
@@ -345,17 +392,20 @@ class MockBaseSamplerImpl(base_sampler_lib.Sampler):
   ) -> base_sampler_lib.SamplingResponse:
     """Builds a single `SamplingResponse` for `req`."""
     req_id_str = req.request_id
-    if req_id_str in self.fail_request_ids:
+    lookup_keys = _sampling_lookup_keys(req)
+    if any(key in self.fail_request_ids for key in lookup_keys):
       raise RuntimeError(f"Simulated failure for request_id={req_id_str}")
 
     prompt_ids = self._resolve_prompt_ids(req)
     self.sample_calls += 1
-    turn = self._turn_counters.pop(req_id_str, 0)
-    is_final = turn >= self.min_turns_by_request_id.get(
-        req_id_str, self.min_turns
+    episode_key = _sampling_episode_key(req)
+    turn = self._turn_counters.pop(episode_key, 0)
+    min_turns = _lookup_request_override(
+        self.min_turns_by_request_id, lookup_keys, self.min_turns
     )
+    is_final = turn >= min_turns
     if not is_final:
-      self._turn_counters[req_id_str] = turn + 1
+      self._turn_counters[episode_key] = turn + 1
       if len(self._turn_counters) > _MAX_TURN_COUNTER_ENTRIES:
         self._turn_counters.popitem(last=False)
     ans = f"result_for_{req_id_str}"
@@ -400,7 +450,11 @@ class MockBaseSamplerImpl(base_sampler_lib.Sampler):
     requests = [sampling_requests] if is_single else list(sampling_requests)
     delay = max(
         (
-            self.delay_by_request_id.get(req.request_id, self.default_delay)
+            _lookup_request_override(
+                self.delay_by_request_id,
+                _sampling_lookup_keys(req),
+                self.default_delay,
+            )
             for req in requests
         ),
         default=0.0,
@@ -826,6 +880,23 @@ class MockGlobalOrchestrator:
     if self.trainer_handle:
       return await self.trainer_handle.asubmit("train_step", valid_trajs)
     return 1
+
+
+async def wait_until(
+    predicate: Callable[[], bool],
+    *,
+    timeout_s: float = 5.0,
+    poll_interval_s: float = 0.005,
+    message: str | None = None,
+) -> None:
+  """Polls `predicate` asynchronously until it becomes true or times out."""
+  deadline = time.monotonic() + timeout_s
+  while not predicate():
+    if time.monotonic() >= deadline:
+      raise AssertionError(
+          message or f"Timed out after {timeout_s}s waiting for condition."
+      )
+    await asyncio.sleep(poll_interval_s)
 
 
 def is_tpu_available() -> bool:
