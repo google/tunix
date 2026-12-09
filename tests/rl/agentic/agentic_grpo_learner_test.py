@@ -51,7 +51,7 @@ from tunix.rl.agentic.environments.base_environment import BaseTaskEnv, EnvStepR
 from tunix.rl.algo import algo_core
 from tunix.rl.algo import function_registry
 from tunix.rl.common import train_common as rl_common
-from tunix.rl.queue import data_queue as queue_lib
+from tunix.rl.infra.queue import data_queue as queue_lib
 from tunix.rl.rollout import base_rollout
 from tunix.sft import metrics_logger
 from tunix.tests import test_common

@@ -18,6 +18,7 @@ from collections.abc import Callable, Hashable, Sequence
 from concurrent import futures
 import copy
 import dataclasses
+import io
 import itertools
 import pickle
 import threading
@@ -36,6 +37,20 @@ _T = TypeVar("_T")
 # A global step's snapshots are append-only deltas keyed by
 # global_step * KEY_BASE + a save counter.
 KEY_BASE = 1_000_000
+
+
+# Pre-move module path written into snapshots saved before this module moved
+# under `tunix.rl.infra.orchestrator`.
+_LEGACY_MODULE_PATH = "tunix.rl.sub_batch_checkpoint"
+
+
+class _CompatUnpickler(pickle.Unpickler):  # pylint: disable=g-unsafe-pickle-load
+  """Remaps pre-move `tunix.rl.sub_batch_checkpoint` pickles to this module."""
+
+  def find_class(self, module: str, name: str) -> Any:
+    if module == _LEGACY_MODULE_PATH:
+      module = __name__
+    return super().find_class(module, name)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -301,9 +316,9 @@ class SubBatchCheckpointManager:
 
   def _load(self, key: int) -> _Ledger:
     payload = self._checkpointer.load_checkpointables(key)["ledger"]["payload"]
-    return pickle.loads(  # pylint: disable=g-unsafe-pickle-load
-        np.asarray(payload, dtype=np.uint8).tobytes()
-    )
+    return _CompatUnpickler(
+        io.BytesIO(np.asarray(payload, dtype=np.uint8).tobytes())
+    ).load()
 
   def close(self) -> None:
     """Saves the recorded groups, then releases the checkpointer."""

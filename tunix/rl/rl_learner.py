@@ -34,7 +34,7 @@ from tunix.rl.algo import algorithm_config as algo_config_lib
 from tunix.rl.algo import function_registry
 from tunix.rl.algo import reward_manager
 from tunix.rl.common import train_common as common
-from tunix.rl.queue import data_queue as queue_lib
+from tunix.rl.infra.queue import data_queue as queue_lib
 from tunix.sft import utils as sft_utils
 from tunix.utils import compat
 
