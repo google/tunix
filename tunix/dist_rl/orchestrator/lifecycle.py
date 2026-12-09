@@ -23,11 +23,11 @@ bring-up, unregisters late-joining workers still in `REGISTERED`, and runs
 best-effort `stop()` across every remaining worker.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import concurrent.futures
 import threading
 import time
-from typing import Any
+from typing import Any, TypeAlias
 
 from absl import logging
 from tunix.dist_rl.common import datatypes
@@ -41,6 +41,17 @@ _INIT_METADATA_KEYS = (
     "routed_experts_shape",
     "staging_max_bytes",
 )
+# Default cap on concurrent lifecycle RPCs. `ThreadPoolExecutor` starts threads
+# only as tasks arrive, so a pool sized to this cap still runs one thread per
+# target worker up to the cap; the cap only bounds pathological fleet sizes.
+_DEFAULT_MAX_WORKERS: int = 512
+
+WorkerTarget: TypeAlias = tuple[
+    datatypes.WorkerInfo, remote_execution.ActorHandle
+]
+PreCompileFn: TypeAlias = Callable[
+    [Sequence[WorkerTarget]], Mapping[str, Any] | None
+]
 
 
 class LifecycleError(RuntimeError):
@@ -59,17 +70,31 @@ class LifecycleDriver:
   def __init__(
       self,
       registry: worker_registry.WorkerRegistry,
-      max_workers: int = 32,
+      max_workers: int = _DEFAULT_MAX_WORKERS,
       verify_fn: Callable[[Sequence[datatypes.WorkerInfo]], None] | None = None,
   ):
     """Initializes the driver.
 
     Args:
       registry: Registry whose workers are brought up and shut down.
-      max_workers: Maximum number of concurrent lifecycle RPCs.
+      max_workers: Maximum number of concurrent lifecycle RPCs per phase, so
+        fleets up to this size run each bring-up and shutdown phase in a single
+        wave. Also caps how many late rollout workers are brought up at once;
+        each of those holds two threads (one in the late pool, one running its
+        RPCs).
       verify_fn: Optional check run on the brought-up workers' `WorkerInfo`s
         after `initialize` and before `compile`; raises to abort bring-up.
+
+    Raises:
+      TypeError: If `max_workers` is not an `int`.
+      ValueError: If `max_workers` is `< 1`.
     """
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int):
+      raise TypeError(
+          f"max_workers must be an int, got {type(max_workers).__name__}."
+      )
+    if max_workers < 1:
+      raise ValueError(f"max_workers must be >= 1, got {max_workers}.")
     self._registry = registry
     self._max_workers = max_workers
     self._verify_fn = verify_fn
@@ -84,18 +109,30 @@ class LifecycleDriver:
     with self._late_lock:
       return self._bring_up_failures_total
 
+  def _warn_if_exceeds_max_workers(self, phase: str, num_workers: int) -> None:
+    """Warns that `num_workers` RPCs will run in more than one wave."""
+    if num_workers <= self._max_workers:
+      return
+    logging.warning(
+        "Lifecycle %s: %d workers exceed max_workers=%d, so RPCs run in %d"
+        " waves and the extra workers wait for a free slot. Pass a larger"
+        " LifecycleDriver(max_workers=...) to run them in one wave.",
+        phase,
+        num_workers,
+        self._max_workers,
+        -(-num_workers // self._max_workers),
+    )
+
   def _run_bring_up_phases(
       self,
-      resolved_targets: Sequence[
-          tuple[datatypes.WorkerInfo, remote_execution.ActorHandle]
-      ],
+      resolved_targets: Sequence[WorkerTarget],
       dummy_data: Any = None,
+      *,
+      pre_compile_fn: PreCompileFn | None = None,
   ) -> None:
-    """Runs initialize -> verify -> compile -> start, phase by phase."""
+    """Runs initialize -> verify -> pre_compile_fn -> compile -> start."""
 
-    def _init_worker(
-        target: tuple[datatypes.WorkerInfo, remote_execution.ActorHandle],
-    ) -> None:
+    def _init_worker(target: WorkerTarget) -> None:
       info, handle = target
       t0 = time.monotonic()
       resp = handle.submit("initialize")
@@ -116,6 +153,7 @@ class LifecycleDriver:
       )
 
     worker_ids = [info.worker_id for info, _ in resolved_targets]
+    self._warn_if_exceeds_max_workers("bring-up", len(resolved_targets))
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=self._max_workers
     ) as pool:
@@ -129,15 +167,25 @@ class LifecycleDriver:
       list(pool.map(_init_worker, resolved_targets))
       if self._verify_fn is not None:
         self._verify_fn([info for info, _ in resolved_targets])
+      per_worker_dummy: Mapping[str, Any] = {}
+      if pre_compile_fn is not None:
+        resolved_dummies = pre_compile_fn(resolved_targets)
+        if resolved_dummies is not None:
+          per_worker_dummy = resolved_dummies
+
+      def _compile_worker(target: WorkerTarget) -> None:
+        info, handle = target
+        worker_dummy = (
+            per_worker_dummy[info.worker_id]
+            if info.worker_id in per_worker_dummy
+            else dummy_data
+        )
+        handle.submit("compile", worker_dummy)
+
       t_compile = time.monotonic()
       if worker_ids:
         logging.info("Lifecycle bring-up: starting compile for %s.", worker_ids)
-      list(
-          pool.map(
-              lambda target: target[1].submit("compile", dummy_data),
-              resolved_targets,
-          )
-      )
+      list(pool.map(_compile_worker, resolved_targets))
       if worker_ids:
         logging.info(
             "Lifecycle bring-up: finished compile for %s in %.2fs.",
@@ -163,27 +211,35 @@ class LifecycleDriver:
   def bring_up(
       self,
       dummy_data: Any = None,
+      *,
+      pre_compile_fn: PreCompileFn | None = None,
   ) -> None:
-    """Runs initialize -> verify -> compile -> start across workers, phase by phase.
+    """Runs initialize -> verify -> pre_compile_fn -> compile -> start.
 
     Brings up all currently `REGISTERED` workers and promotes them to `ACTIVE`
     on completion. Each phase runs across all target workers before the next
     phase begins. If any worker raises an exception during a phase, the
-    exception is re-raised after all workers have attempted the phase,
-    preventing subsequent phases from running.
+    exception is re-raised after all workers have attempted the phase, preventing
+    subsequent phases from running.
 
     Args:
-      dummy_data: Dummy data each worker uses to synthesize warmup dummies.
+      dummy_data: Default dummy data each worker uses during `compile`.
+      pre_compile_fn: Optional hook called after `initialize` and `verify_fn`
+        with the brought-up `(WorkerInfo, ActorHandle)` targets; may return a
+        `{worker_id: dummy}` mapping overriding `dummy_data` for `compile`
+        (including explicit `None` entries).
 
     Raises:
       RuntimeError: If a target worker was unregistered or re-registered with a
         different handle during bring-up.
     """
-    targets = self._registry.targets(
+    resolved_targets = self._registry.targets(
         statuses=(worker_registry.AdmissionStatus.REGISTERED,)
     )
-    self._run_bring_up_phases(targets, dummy_data)
-    for info, handle in targets:
+    self._run_bring_up_phases(
+        resolved_targets, dummy_data, pre_compile_fn=pre_compile_fn
+    )
+    for info, handle in resolved_targets:
       if not self._registry.set_status(
           info.worker_id,
           worker_registry.AdmissionStatus.ACTIVE,
@@ -363,6 +419,7 @@ class LifecycleDriver:
         return
       handle.submit("stop", **stop_kwargs)
 
+    self._warn_if_exceeds_max_workers("shutdown", len(targets))
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=self._max_workers
     ) as pool:

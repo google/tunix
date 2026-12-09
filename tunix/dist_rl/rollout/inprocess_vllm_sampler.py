@@ -17,22 +17,25 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from concurrent import futures
 import functools
 import os
-from typing import Any, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, TypeVar
 
 from absl import logging
 import jax
+import jax.numpy as jnp
 import jaxtyping
 import numpy as np
 import transformers
 from tunix.common import configs
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.rollout.raiden_weight_sync_mixin import (
-    RaidenDestinationWeightSyncMixin,
+    DestinationWeightSyncMixin,
 )
+from tunix.dist_rl.weight_sync import basic_delegate
+from tunix.dist_rl.weight_sync import basic_handler
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.generate import mappings
@@ -46,9 +49,27 @@ if TYPE_CHECKING:
   from tunix.generate import vllm_sampler as generate_vllm_lib  # pylint: disable=g-import-not-at-top
 
 Sampler = base_sampler_lib.Sampler
+_T = TypeVar("_T")
 # TODO(yatlas): Remove default hbm_utilization once colocated hbm fixes are
 # landed.
 _DEFAULT_HBM_UTILIZATION = 0.5
+
+
+def _resolve_uniform_batch_value(
+    values: Sequence[_T],
+    *,
+    field_name: str,
+    server_id: str,
+) -> _T:
+  """Returns the unique value shared across a non-empty batch, or raises."""
+  unique = set(values)
+  if len(unique) > 1:
+    ordered = sorted(unique, key=lambda v: (v is None, repr(v)))
+    raise ValueError(
+        f"InprocessVllmSampler [{server_id}] cannot mix distinct"
+        f" {field_name} values within a single batch: {ordered!r}."
+    )
+  return next(iter(unique))
 
 
 def _get_vllm_sampler_cls():
@@ -58,7 +79,7 @@ def _get_vllm_sampler_cls():
   return generate_vllm_lib
 
 
-class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
+class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
   """Rollout sampler that runs the vLLM engine inside the rollout process.
 
   This is the default rollout sampler for RL training with the Tunix trainer.
@@ -98,8 +119,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
         itself (the Ray multi-host executor).
       max_concurrency: Number of threads that submit `sample()` calls to the
         engine.
-      raiden_sync_delegate: Raiden delegate to use instead of building one when
-        `config.weight_sync_mode` is RAIDEN.
+      raiden_sync_delegate: Destination delegate to use instead of building a
+        Raiden one; required when `config.weight_sync_mode` is FS.
     """
     self.server_id = server_id
     self.tokenizer = tok_adapter.TokenizerAdapter(tokenizer)
@@ -114,19 +135,45 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     self.weight_sync_mode = weight_sync.WeightSyncMode(
         self.config.weight_sync_mode
     )
+    # Raiden and FS both sync through the destination delegate; the FS one is
+    # model-family specific, so the caller injects it.
+    is_fs_mode = self.weight_sync_mode == weight_sync.WeightSyncMode.FS
     self.enable_raiden = (
         self.weight_sync_mode == weight_sync.WeightSyncMode.RAIDEN
+        or is_fs_mode
     )
+    self.raiden_sync_delegate = None
+    self._sync_delegate = None
 
-    if self.enable_raiden and raiden_sync_delegate is None:
+    if is_fs_mode and raiden_sync_delegate is None:
+      raise ValueError(
+          f"weight_sync_mode={self.weight_sync_mode.value!r} requires an"
+          " injected raiden_sync_delegate that reads the family's canonical"
+          " HF safetensors."
+      )
+    if self.enable_raiden:
+      if raiden_sync_delegate is None:
+        logging.info(
+            "InprocessVllmSampler [%s] weight_sync: initializing %s delegate",
+            self.server_id,
+            self.weight_sync_mode.value,
+        )
+        raiden_sync_delegate = (
+            raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+                server_id=self.server_id,
+                auto_h2d=self.config.weight_sync_auto_h2d,
+            )
+        )
+      self.raiden_sync_delegate = raiden_sync_delegate
+      self._sync_delegate = self.raiden_sync_delegate
+    elif self.weight_sync_mode == weight_sync.WeightSyncMode.BASIC:
       logging.info(
-          "InprocessVllmSampler [%s] weight_sync: initializing Raiden delegate",
+          "InprocessVllmSampler [%s] weight_sync: initializing basic delegate",
           self.server_id,
       )
-      raiden_sync_delegate = (
-          raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
-              server_id=self.server_id,
-          )
+      self._sync_delegate = basic_delegate.BasicDestinationDelegate(
+          server_id=self.server_id,
+          partial_rollout=self.config.partial_rollout,
       )
 
     if not self.enable_raiden and raiden_sync_delegate is not None:
@@ -135,7 +182,20 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
           " enable_raiden is False.",
           self.server_id,
       )
-    self.raiden_sync_delegate = raiden_sync_delegate
+      self.raiden_sync_delegate = raiden_sync_delegate
+
+  def vllm_additional_config(self) -> dict[str, Any] | None:
+    """Returns the vLLM `additional_config` the engine is built with.
+
+    `config.rollout_vllm_additional_config` with the `additional_config` of
+    `config.rollout_vllm_kwargs` merged over it. A MaxText rollout model reads
+    its MaxText config from the `maxtext_config` entry.
+    """
+    kwargs = self.config.rollout_vllm_kwargs
+    return generate_utils.merge_additional_config(
+        self.config.rollout_vllm_additional_config,
+        kwargs["additional_config"] if "additional_config" in kwargs else None,
+    )
 
   def initialize(self) -> None:
     """Builds the vLLM engine from `config` on the first call."""
@@ -173,10 +233,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     extra_kwargs = dict(config.rollout_vllm_kwargs)
     extra_kwargs.pop("server_mode", None)
     gpu_memory_utilization = extra_kwargs.pop("gpu_memory_utilization", None)
-    additional_config = generate_utils.merge_additional_config(
-        config.rollout_vllm_additional_config,
-        extra_kwargs.pop("additional_config", None),
-    )
+    additional_config = self.vllm_additional_config()
+    extra_kwargs.pop("additional_config", None)
     # TODO(tunix-dev): Share this engine-kwargs construction with
     # `VllmSampler.__init__` in one helper so the two samplers can't drift.
     engine_kwargs: dict[str, Any] = {
@@ -186,8 +244,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
         "max_num_batched_tokens": config.rollout_vllm_max_num_batched_tokens,
         "max_num_seqs": config.rollout_vllm_max_num_seqs,
         "hf_config_path": config.rollout_vllm_hf_config_path,
-        # Only the logprob of each sampled token is needed.
-        "max_logprobs": 1,
+        # The sampled token's logprob, plus the top-k Score Centering uses.
+        "max_logprobs": config.num_logprobs,
         "logprobs_mode": config.rollout_vllm_logprobs_mode,
         "trust_remote_code": True,
     }
@@ -222,6 +280,7 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
             config.rollout_mapping_config or mappings.MappingConfig()
         ),
         return_logprobs=config.return_logprobs,
+        num_logprobs=config.num_logprobs,
         return_routed_experts=config.return_routed_experts,
         eos_tokens=config.eos_tokens,
         init_with_random_weights=config.rollout_vllm_init_with_random_weights,
@@ -261,6 +320,11 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     """The underlying vLLM sampler's transformer state."""
     return self._require_vllm_sampler().transformer_state
 
+  @property
+  def model_runner(self) -> Any:
+    """The underlying vLLM sampler's model runner."""
+    return self._require_vllm_sampler().model_runner
+
   def update_params(
       self,
       updated_weights: jaxtyping.PyTree,
@@ -269,6 +333,65 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     """Updates model parameters on the underlying vLLM sampler."""
     self._require_vllm_sampler().update_params(
         updated_weights, filter_types=filter_types
+    )
+
+  def from_hf_manifest(self) -> dict[str, Any]:
+    """Returns the declarative HF-to-vLLM-JAX weight-mapping manifest."""
+    return self._require_vllm_sampler().from_hf_manifest()
+
+  def expected_hf_variables(self) -> tuple[weight_sync.TensorMetadata, ...]:
+    """Returns canonical HF TensorMetadata expected by the underlying sampler."""
+    hf_shapes = self._require_vllm_sampler().expected_hf_shapes()
+    return tuple(
+        weight_sync.TensorMetadata(
+            name=hf_key,
+            shape=tuple(struct.shape),
+            mesh_shape=(1,) * len(struct.shape),
+            layout=tuple(range(len(struct.shape) - 1, -1, -1)),
+            item_size=int(np.dtype(struct.dtype).itemsize),
+        )
+        for hf_key, struct in sorted(hf_shapes.items())
+    )
+
+  def update_params_from_hf(
+      self,
+      hf_weights: Mapping[
+          str, basic_handler.RawTensorPayload | jax.Array | np.ndarray
+      ],
+      *,
+      preserve_active_kv_cache: bool | None = None,
+  ) -> None:
+    """Updates model parameters on the underlying sampler from HF weights."""
+    unpacked: dict[str, jax.Array | np.ndarray] = {}
+    cpu_device = None
+
+    def _unpack_one(
+        value: basic_handler.RawTensorPayload | jax.Array | np.ndarray,
+    ) -> jax.Array | np.ndarray:
+      nonlocal cpu_device
+      if isinstance(value, basic_handler.RawTensorPayload):
+        if cpu_device is None:
+          local_cpus = jax.local_devices(backend="cpu")
+          cpu_device = local_cpus[0] if local_cpus else jax.devices("cpu")[0]
+        with jax.default_device(cpu_device):
+          if value.dtype in ("bf16", "bfloat16"):
+            return jax.lax.bitcast_convert_type(
+                jnp.asarray(value.buffer), jnp.bfloat16
+            )
+          return jnp.asarray(value.buffer)
+      return value
+
+    if isinstance(hf_weights, MutableMapping):
+      while hf_weights:
+        name, value = hf_weights.popitem()
+        unpacked[name] = _unpack_one(value)
+        del value
+    else:
+      for name, value in hf_weights.items():
+        unpacked[name] = _unpack_one(value)
+    self._require_vllm_sampler().update_params_from_hf(
+        unpacked,
+        preserve_active_kv_cache=preserve_active_kv_cache,
     )
 
   def delete_cache(self) -> None:
@@ -325,6 +448,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     del kwargs
     if self._executor is not None:
       self._executor.shutdown(wait=False, cancel_futures=True)
+    if self._sync_delegate is not None:
+      await asyncio.to_thread(self._sync_delegate.close)
     if self.vllm_sampler is not None:
       self.vllm_sampler.stop()
     return True
@@ -358,11 +483,107 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
       return self.vllm_sampler.mesh
     return None
 
+  @property
+  def supports_stop_strings(self) -> bool:
+    """Returns True; `InprocessVllmSampler` forwards `SamplingRequest.stop`.
+
+    `SamplingResponse.text` is decoded from the full `token_ids`. When a stop
+    string ends mid-token, the text therefore keeps the characters after it,
+    whereas `VllmSampler` returns text truncated right after the stop string.
+    """
+    return True
+
+  @property
+  def supports_sampling_overrides(self) -> bool:
+    """Returns True for batch-uniform `temperature` and `top_p` overrides."""
+    return True
+
+  @property
+  def routed_experts_excludes_last_token(self) -> bool:
+    """Returns True; vLLM emits routing for `P + max(0, G - 1)` tokens."""
+    return True
+
   def routed_experts_shape(self) -> tuple[int, int] | None:
     """Returns `(num_layers, top_k)` when MoE routing capture is enabled, else None."""
     if not self.config.return_routed_experts or self.vllm_sampler is None:
       return None
     return self.vllm_sampler.routed_experts_shape()
+
+  def _resolve_batch_sampling_overrides(
+      self,
+      requests: Sequence[base_sampler_lib.SamplingRequest],
+  ) -> dict[str, Any]:
+    """Resolves batch-wide `temperature`, `top_p`, and `stop` kwargs.
+
+    Unlike `VllmSampler`, values must be uniform across the batch, and a
+    request `temperature` or `top_p` raises instead of taking precedence when
+    `rollout_vllm_sampling_kwargs` sets the same key. The underlying generate
+    sampler assigns the resolved values onto an already-built vLLM
+    `SamplingParams`, so vLLM does not re-validate or normalize them (e.g.
+    `temperature=0.0` keeps the configured `top_p`).
+
+    Args:
+      requests: Non-empty batch of sampling requests.
+
+    Returns:
+      Keyword arguments to forward to the underlying generate sampler.
+
+    Raises:
+      ValueError: If the batch mixes distinct `temperature`, `top_p`, or `stop`
+        values, or a request sets `temperature` or `top_p` while
+        `rollout_vllm_sampling_kwargs` also sets that key.
+    """
+    # TODO(tunix-dev): Remove these limitations once the generate
+    # `VllmSampler.__call__` gives call arguments precedence over its
+    # configured sampling kwargs and rebuilds `SamplingParams` so that vLLM
+    # validates and normalizes the final values, matching `VllmSampler` here.
+    sampling_kwargs = self.config.rollout_vllm_sampling_kwargs
+    if "temperature" in sampling_kwargs and any(
+        req.temperature is not None for req in requests
+    ):
+      raise ValueError(
+          f"InprocessVllmSampler [{self.server_id}] cannot apply per-request"
+          " temperature override when config.rollout_vllm_sampling_kwargs also"
+          " sets 'temperature'."
+      )
+    if "top_p" in sampling_kwargs and any(
+        req.top_p is not None for req in requests
+    ):
+      raise ValueError(
+          f"InprocessVllmSampler [{self.server_id}] cannot apply per-request"
+          " top_p override when config.rollout_vllm_sampling_kwargs also sets"
+          " 'top_p'."
+      )
+    overrides: dict[str, Any] = {
+        "temperature": _resolve_uniform_batch_value(
+            [
+                self.config.temperature
+                if req.temperature is None
+                else req.temperature
+                for req in requests
+            ],
+            field_name="temperature",
+            server_id=self.server_id,
+        ),
+        "top_p": _resolve_uniform_batch_value(
+            [
+                self.config.top_p if req.top_p is None else req.top_p
+                for req in requests
+            ],
+            field_name="top_p",
+            server_id=self.server_id,
+        ),
+    }
+    effective_stop = _resolve_uniform_batch_value(
+        [req.stop for req in requests],
+        field_name="stop",
+        server_id=self.server_id,
+    )
+    if effective_stop is not None:
+      overrides["stop"] = list(effective_stop)
+      if effective_stop:
+        overrides["include_stop_str_in_output"] = True
+    return overrides
 
   # --- Inference ---
   async def sample(
@@ -391,6 +612,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
       if not requests:
         return []
 
+    override_kwargs = self._resolve_batch_sampling_overrides(requests)
+
     prompts = []
     prompt_token_ids_batch = []
     has_token_prompts = False
@@ -416,15 +639,13 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
       routed_experts_prompt_start_list.append(req.routed_experts_prompt_start)
       cache_salt_list.append(req.cache_salt)
 
-
     loop = asyncio.get_running_loop()
     sampler_call_kwargs: dict[str, Any] = dict(
         max_generation_steps=max(max_gen_steps_list),
-        temperature=self.config.temperature,
-        top_p=self.config.top_p,
         top_k=self.config.top_k if self.config.top_k is not None else -1,
         return_logprobs=self.config.return_logprobs,
         routed_experts_prompt_start=routed_experts_prompt_start_list,
+        **override_kwargs,
     )
     if any(s is not None for s in cache_salt_list):
       sampler_call_kwargs["cache_salt"] = (
@@ -475,6 +696,11 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
           req, sampler_output.padded_prompt_tokens[i], prompt_length=prompt_len
       )
       log_ps = np.array(lps, dtype=np.float32) if lps is not None else None
+      topk_ids = topk_logps = None
+      if sampler_output.topk_token_ids is not None:
+        topk_ids = sampler_output.topk_token_ids[i]
+      if sampler_output.topk_logprobs is not None:
+        topk_logps = sampler_output.topk_logprobs[i]
 
       responses.append(
           base_sampler_lib.SamplingResponse(
@@ -483,6 +709,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
               prompt_token_ids=prompt_token_ids,
               token_ids=tok_ids,
               logprobs=log_ps,
+              topk_token_ids=topk_ids,
+              topk_logprobs=topk_logps,
               routed_experts=routed,
               finish_reason="stop",
           )

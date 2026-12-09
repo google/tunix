@@ -50,7 +50,17 @@ _LOAD_DTYPE = "float32"
 _HBM_UTILIZATION = 0.2
 
 
+def _validated_seed(seed):
+  """Validates that `seed` is a non-negative integer and returns it."""
+  if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+    raise ValueError(
+        f"FrozenLake seed must be a non-negative int, got {seed!r}."
+    )
+  return seed
+
+
 def validate(workload):
+  """Validates FrozenLake workload counts, seed, and dataset size."""
   counts = (
       "turns",
       "dataset_size",
@@ -60,6 +70,7 @@ def validate(workload):
   )
   if any(workload[key] <= 0 for key in counts):
     raise ValueError("FrozenLake workload counts must be positive.")
+  _validated_seed(workload["seed"])
   if workload["steps"] * workload["batch"] > workload["dataset_size"]:
     raise ValueError("Require at least steps * batch dataset rows.")
 
@@ -97,6 +108,7 @@ def dist_launch(workload, output, model_dir):
       "rl_training_config.max_steps": w["steps"],
       "data_config.size": w["dataset_size"],
       "data_config.seed": w["seed"],
+      "rollout_config.seed": w["seed"],
       # One epoch.
       "data_config.limit": w["steps"] * w["batch"],
       "agentic_grpo_config.max_turns": w["turns"],
@@ -149,6 +161,7 @@ def agentic_config(workload, model_dir):
     The config overrides.
   """
   w = workload
+  seed = _validated_seed(w["seed"])
   mesh = {"shape": "(2,1)", "axis_names": "('fsdp','tp')"}
   return {
       "training_mode": "agentic_grpo",
@@ -246,6 +259,7 @@ def agentic_config(workload, model_dir):
               "disable_log_stats": False,
               "enable_prefix_caching": False,
               "dtype": "bfloat16",
+              "seed": seed % (2**32),
               "hf_overrides": {
                   "final_logit_softcapping": 30.0,
                   "text_config": {"final_logit_softcapping": 30.0},

@@ -372,6 +372,7 @@ class WireSerializationTest(absltest.TestCase):
     self.assertEqual(cfg.max_task_retries, 1)
     self.assertIsNone(cfg.poll_retry_budget_s)
     self.assertEqual(cfg.min_active_rollout_ratio, 0.5)
+    self.assertIsNone(cfg.min_active_rollout_workers)
     self.assertEqual(cfg.min_active_rollout_grace_s, 900.0)
     self.assertEqual(cfg.effective_max_task_retries, 1)
     self.assertEqual(cfg.effective_poll_retry_budget_s, 60.0)
@@ -385,6 +386,7 @@ class WireSerializationTest(absltest.TestCase):
     self.assertEqual(custom_enabled_cfg.effective_max_task_retries, 1)
     self.assertEqual(custom_enabled_cfg.effective_poll_retry_budget_s, 60.0)
     self.assertEqual(custom_enabled_cfg.min_active_rollout_ratio, 0.75)
+    self.assertIsNone(custom_enabled_cfg.min_active_rollout_workers)
     self.assertEqual(custom_enabled_cfg.min_active_rollout_grace_s, 0.0)
 
     no_guardrail_cfg = datatypes.FaultToleranceConfig(
@@ -396,6 +398,13 @@ class WireSerializationTest(absltest.TestCase):
         min_active_rollout_ratio=1.0
     )
     self.assertEqual(full_ratio_cfg.min_active_rollout_ratio, 1.0)
+
+    elastic_workers_cfg = datatypes.FaultToleranceConfig(
+        min_active_rollout_ratio=None,
+        min_active_rollout_workers=1,
+    )
+    self.assertIsNone(elastic_workers_cfg.min_active_rollout_ratio)
+    self.assertEqual(elastic_workers_cfg.min_active_rollout_workers, 1)
 
     disabled_default_budget = dataclasses.replace(cfg, enabled=False)
     self.assertFalse(disabled_default_budget.enabled)
@@ -426,6 +435,41 @@ class WireSerializationTest(absltest.TestCase):
             ValueError, r"min_active_rollout_ratio must be in \(0\.0, 1\.0\]"
         ):
           datatypes.FaultToleranceConfig(min_active_rollout_ratio=bad_ratio)
+
+    for bad_workers in (True, False, 1.5, "2"):
+      with self.subTest(bad_workers=bad_workers):
+        with self.assertRaisesRegex(
+            TypeError, "min_active_rollout_workers must be an int or None"
+        ):
+          datatypes.FaultToleranceConfig(
+              min_active_rollout_ratio=None,
+              min_active_rollout_workers=bad_workers,  # pyrefly: ignore[bad-argument-type]
+          )
+
+    for bad_workers in (0, -1, -10):
+      with self.subTest(bad_workers=bad_workers):
+        with self.assertRaisesRegex(
+            ValueError, "min_active_rollout_workers must be >= 1"
+        ):
+          datatypes.FaultToleranceConfig(
+              min_active_rollout_ratio=None,
+              min_active_rollout_workers=bad_workers,
+          )
+
+    with self.assertRaisesRegex(
+        ValueError,
+        "mutually exclusive.*min_active_rollout_ratio=None",
+    ):
+      datatypes.FaultToleranceConfig(min_active_rollout_workers=1)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        "mutually exclusive.*min_active_rollout_ratio=None",
+    ):
+      datatypes.FaultToleranceConfig(
+          min_active_rollout_ratio=0.5,
+          min_active_rollout_workers=2,
+      )
 
     for bad_grace in (-0.1, float("-inf"), float("nan")):
       with self.subTest(bad_grace=bad_grace):
@@ -659,6 +703,23 @@ class IsValidTrajectoryTest(absltest.TestCase):
       datatypes.WeightSyncRequest(policy_version=True)  # pyrefly: ignore[bad-argument-type]
     with self.assertRaises(TypeError):
       datatypes.WeightSyncRequest(min_retained_policy_version=True)  # pyrefly: ignore[bad-argument-type]
+
+  def test_weight_sync_mode_basic(self):
+    self.assertEqual(common_datatypes.WeightSyncMode.BASIC, "basic")
+    self.assertEqual(common_datatypes.WeightSyncMode.BASIC.value, "basic")
+
+
+class AllocatedChipsTest(absltest.TestCase):
+
+  def test_validate_allocated_chips(self):
+    self.assertEqual(datatypes.validate_allocated_chips(0), 0)
+    self.assertEqual(datatypes.validate_allocated_chips(8), 8)
+    with self.assertRaises(ValueError):
+      datatypes.validate_allocated_chips(-1)
+    for bad in (True, False, 4.0, "4", None):
+      with self.subTest(bad=bad):
+        with self.assertRaises(TypeError):
+          datatypes.validate_allocated_chips(bad)
 
 
 if __name__ == "__main__":

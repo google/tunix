@@ -41,28 +41,28 @@ import numpy as np
 import optax
 from tunix.common import configs
 from tunix.common import datatypes
-from tunix.dist_rl.trajectory import base_store
-from tunix.dist_rl.trajectory import file_store
-from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.experimental.rollout import vanilla_rollout as vanilla_rollout_v2
 from tunix.generate import tokenizer_adapter
 from tunix.perf import metrics as perf_metrics
 from tunix.perf import trace as perf_trace
 from tunix.perf.experimental import constants as perf_constants
 from tunix.perf.experimental import tracer as perf_tracer_v2
-from tunix.rl import common
 from tunix.rl import packing
-from tunix.rl import reshard
 from tunix.rl import trainer as rl_trainer
 from tunix.rl import utils as rl_utils
+from tunix.rl.common import train_common as common
 from tunix.rl.inference import inference_worker
-from tunix.rl.profiler import profiler as profiler_lib
+from tunix.rl.infra.profiler import profiler as profiler_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import vanilla_rollout
 from tunix.sft import metrics_logger
 from tunix.sft import peft_trainer
 from tunix.sft import sharding_utils
 from tunix.sft import utils as sft_utils
+from tunix.trajectory import base_store
+from tunix.trajectory import file_store
+from tunix.trajectory import trajectory as trajectory_lib
+from tunix.utils import reshard
 
 Mode = datatypes.Mode
 Role = datatypes.Role
@@ -1302,6 +1302,15 @@ class RLEngine:
           [cast(np.ndarray, out.prompt_lengths) for out in outputs]
       )
 
+    topk_token_ids = topk_logprobs = None
+    if outputs[0].topk_token_ids is not None:
+      topk_token_ids = list(
+          itertools.chain.from_iterable(out.topk_token_ids for out in outputs)  # pyrefly: ignore[bad-argument-type]
+      )
+      topk_logprobs = list(
+          itertools.chain.from_iterable(out.topk_logprobs for out in outputs)  # pyrefly: ignore[bad-argument-type]
+      )
+
     return base_rollout.RolloutOutput(
         text=texts,
         logits=logits,
@@ -1313,6 +1322,8 @@ class RLEngine:
         ),
         logprobs=logprobs,
         prompt_lengths=prompt_lengths,
+        topk_token_ids=topk_token_ids,
+        topk_logprobs=topk_logprobs,
     )
 
   def per_token_logps(

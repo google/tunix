@@ -253,6 +253,102 @@ class MockBaseSamplerImplTest(absltest.TestCase):
     self.assertEqual(resp.prompt_token_ids.shape, (5,))
     self.assertEqual(np.asarray(resp.routed_experts).shape, (5 + 4, 2, 4))
 
+  def test_per_turn_request_ids_advance_turns_and_match_base_traj_overrides(
+      self,
+  ):
+    sampler = test_utils.MockBaseSamplerImpl(default_delay=0.0, min_turns=1)
+    sampler.fail_request_ids.add("traj_fail_g0")
+    sampler.min_turns_by_request_id["traj_dup_g0"] = 1
+    sampler.min_turns_by_request_id["traj_dup_g0#222:t0:a0"] = 0
+    sampler.delay_by_request_id["traj_slow_g0"] = 0.02
+
+    # Base traj_id matches per-turn-attempt request IDs without matching
+    # sibling trajectories sharing a numeric prefix.
+    with self.assertRaisesRegex(RuntimeError, "traj_fail_g0#1a:t0:a0"):
+      asyncio.run(
+          sampler.sample(
+              sampler_lib.SamplingRequest(
+                  request_id="traj_fail_g0#1a:t0:a0",
+                  route_key="traj_fail_g0#1a",
+                  prompt="p",
+              )
+          )
+      )
+    sibling_resp = asyncio.run(
+        sampler.sample(
+            sampler_lib.SamplingRequest(
+                request_id="traj_fail_g00#1a:t0:a0",
+                route_key="traj_fail_g00#1a",
+                prompt="p",
+            )
+        )
+    )
+    self.assertEqual(sibling_resp.request_id, "traj_fail_g00#1a:t0:a0")
+
+    # Concurrent episodes sharing traj_id track turn state independently via
+    # route_key, and exact request_id overrides beat base traj_id overrides.
+    ep1_t0 = asyncio.run(
+        sampler.sample(
+            sampler_lib.SamplingRequest(
+                request_id="traj_dup_g0#111:t0:a0",
+                route_key="traj_dup_g0#111",
+                prompt="p",
+            )
+        )
+    )
+    ep2_t0 = asyncio.run(
+        sampler.sample(
+            sampler_lib.SamplingRequest(
+                request_id="traj_dup_g0#222:t0:a0",
+                route_key="traj_dup_g0#222",
+                prompt="p",
+            )
+        )
+    )
+    ep1_t1 = asyncio.run(
+        sampler.sample(
+            sampler_lib.SamplingRequest(
+                request_id="traj_dup_g0#111:t1:a0",
+                route_key="traj_dup_g0#111",
+                prompt="p",
+            )
+        )
+    )
+    self.assertStartsWith(ep1_t0.text, "TOOL_CALL:")
+    self.assertStartsWith(ep2_t0.text, "FINAL_ANSWER:")
+    self.assertStartsWith(ep1_t1.text, "FINAL_ANSWER:")
+
+    # Without route_key, turn counters group by base ID stripped of :tN:aM.
+    no_route_t0 = asyncio.run(
+        sampler.sample(
+            sampler_lib.SamplingRequest(
+                request_id="traj_noroute:t0:a0", prompt="p"
+            )
+        )
+    )
+    no_route_t1 = asyncio.run(
+        sampler.sample(
+            sampler_lib.SamplingRequest(
+                request_id="traj_noroute:t1:a0", prompt="p"
+            )
+        )
+    )
+    self.assertStartsWith(no_route_t0.text, "TOOL_CALL:")
+    self.assertStartsWith(no_route_t1.text, "FINAL_ANSWER:")
+
+    # Base traj_id delay override applies to suffixed request_id.
+    t0 = time.monotonic()
+    asyncio.run(
+        sampler.sample(
+            sampler_lib.SamplingRequest(
+                request_id="traj_slow_g0#aa:t0:a0",
+                route_key="traj_slow_g0#aa",
+                prompt="p",
+            )
+        )
+    )
+    self.assertGreaterEqual(time.monotonic() - t0, 0.015)
+
 
 class FakeTrainerTest(absltest.TestCase):
 
@@ -386,6 +482,31 @@ class FakeTrainerTest(absltest.TestCase):
     callback_trainer = test_utils.FakeTrainer()
     with self.assertRaisesRegex(ValueError, "with_fwd_only_fn"):
       callback_trainer.fwd_only(scoring_payload)
+
+
+class WaitUntilTest(absltest.TestCase):
+
+  def test_wait_until_succeeds_when_predicate_becomes_true(self):
+    checks = 0
+
+    def _ready() -> bool:
+      nonlocal checks
+      checks += 1
+      return checks >= 3
+
+    asyncio.run(test_utils.wait_until(_ready, timeout_s=1.0, poll_interval_s=0))
+    self.assertEqual(checks, 3)
+
+  def test_wait_until_raises_assertion_error_on_timeout(self):
+    with self.assertRaisesRegex(AssertionError, "custom wait failure"):
+      asyncio.run(
+          test_utils.wait_until(
+              lambda: False,
+              timeout_s=0.01,
+              poll_interval_s=0.002,
+              message="custom wait failure",
+          )
+      )
 
 
 if __name__ == "__main__":

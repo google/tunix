@@ -154,8 +154,10 @@ export_sandbox_env() {
 }
 
 if is_true "${DRY_RUN}"; then
-  print_env "Trainer" "${ROLE_ENV_TRAINER}"
-  print_command "Trainer command" "${TRAINER_CMD[@]}"
+  if runs_trainer_node; then
+    print_env "Trainer" "${ROLE_ENV_TRAINER}"
+    print_command "Trainer command" "${TRAINER_CMD[@]}"
+  fi
   print_env "Rollout" "${ROLE_ENV_ROLLOUT}"
   print_command "Rollout command" "${ROLLOUT_CMD[@]}"
   if is_true "${RUN_INFERENCE_NODE}"; then
@@ -458,7 +460,10 @@ if is_true "${LOCAL_DOWNLOAD_MODEL_WEIGHTS}"; then
   if [[ "${ROLLOUT_MODEL_DIR}" != "${ACTOR_MODEL_DIR}" ]]; then
     ensure_model_dir_for "${ROLLOUT_MODEL_ID}" "${ROLLOUT_MODEL_DIR}"
   fi
-  convert_maxtext_ckpt
+  # The converted MaxText checkpoint is the trainer's starting point.
+  if runs_trainer_node; then
+    convert_maxtext_ckpt
+  fi
 fi
 
 mkdir -p "$LOG_ROOT" "$ARTIFACT_ROOT"
@@ -511,17 +516,19 @@ configure_local_worker_env() {
   fi
 }
 
-echo "Launching trainer node (${TRAINER_FRAMEWORK}:${TRAINER_ACCELERATOR}) on devices ${LOCAL_TRAINER_DEVICES}..."
-(
-  configure_local_worker_env "${TRAINER_FRAMEWORK}" "${TRAINER_ACCELERATOR}" "${LOCAL_TRAINER_DEVICES}" "${LOCAL_TRAINER_PATHWAYS}"
-  export PYTHONUNBUFFERED=1
-  export_env "${ROLE_ENV_TRAINER}"
-  print_env "Trainer" "${ROLE_ENV_TRAINER}"
-  print_command "Trainer command" "${TRAINER_CMD[@]}"
-  exec "${TRAINER_CMD[@]}" > "$TRAINER_LOG" 2>&1
-) &
-TRAINER_PID=$!
-echo "Trainer pid=$TRAINER_PID log=$TRAINER_LOG"
+if runs_trainer_node; then
+  echo "Launching trainer node (${TRAINER_FRAMEWORK}:${TRAINER_ACCELERATOR}) on devices ${LOCAL_TRAINER_DEVICES}..."
+  (
+    configure_local_worker_env "${TRAINER_FRAMEWORK}" "${TRAINER_ACCELERATOR}" "${LOCAL_TRAINER_DEVICES}" "${LOCAL_TRAINER_PATHWAYS}"
+    export PYTHONUNBUFFERED=1
+    export_env "${ROLE_ENV_TRAINER}"
+    print_env "Trainer" "${ROLE_ENV_TRAINER}"
+    print_command "Trainer command" "${TRAINER_CMD[@]}"
+    exec "${TRAINER_CMD[@]}" > "$TRAINER_LOG" 2>&1
+  ) &
+  TRAINER_PID=$!
+  echo "Trainer pid=$TRAINER_PID log=$TRAINER_LOG"
+fi
 
 echo "Launching rollout node (${ROLLOUT_FRAMEWORK}:${ROLLOUT_ACCELERATOR}) on devices ${LOCAL_ROLLOUT_DEVICES}..."
 (
@@ -551,7 +558,9 @@ if is_true "${RUN_INFERENCE_NODE}"; then
 fi
 
 echo "Waiting for gRPC servers to bind..."
-wait_for_port "trainer" "$TRAINER_PORT" "$TRAINER_PID" "$TRAINER_LOG"
+if runs_trainer_node; then
+  wait_for_port "trainer" "$TRAINER_PORT" "$TRAINER_PID" "$TRAINER_LOG"
+fi
 wait_for_port "rollout" "$ROLLOUT_PORT" "$ROLLOUT_PID" "$ROLLOUT_LOG"
 if is_true "${RUN_INFERENCE_NODE}"; then
   wait_for_port "inference" "$INFERENCE_PORT" "$INFERENCE_PID" "$INFERENCE_LOG"
@@ -569,7 +578,9 @@ echo "Launching CPU orchestrator..."
 )
 
 echo "Distributed RL pipeline finished successfully."
-echo "Trainer log:      $TRAINER_LOG"
+if runs_trainer_node; then
+  echo "Trainer log:      $TRAINER_LOG"
+fi
 echo "Rollout log:      $ROLLOUT_LOG"
 if is_true "${RUN_INFERENCE_NODE}"; then
   echo "Inference log:    $INFERENCE_LOG"

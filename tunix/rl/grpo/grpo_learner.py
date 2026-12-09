@@ -25,12 +25,12 @@ import numpy as np
 
 from tunix.generate import utils
 from tunix.perf.experimental import constants as perf_constants
-from tunix.rl import algo_core  # pylint: disable=unused-import
-from tunix.rl import algorithm_config as algo_config_lib
-from tunix.rl import common
-from tunix.rl import function_registry
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
+from tunix.rl.algo import algo_core  # pylint: disable=unused-import
+from tunix.rl.algo import algorithm_config as algo_config_lib
+from tunix.rl.algo import function_registry
+from tunix.rl.common import train_common as common
 from tunix.utils import compat
 
 TrainingInputT = rl_learner.TrainingInputT
@@ -147,24 +147,7 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
     self.rl_engine.actor_trainer.with_rl_metrics_to_log({
         "kl": np.mean,
         "pg_clipfrac": np.mean,
-        "sampler_is/weight_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_is/weight_min": np.min,
-        "sampler_is/weight_max": np.max,
-        "sampler_is/frac_clipped_at_threshold": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_is/seq_kl_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_is/seq_geo_ratio_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_is/seq_geo_ratio_max": np.max,
-        "sampler_rs/rejected_fraction": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/logp_diff_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/logp_diff_max": np.max,
-        "sampler_trainer/mult_prob_error_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/mult_prob_error_max": np.max,
-        "sampler_trainer/prob_diff_mean": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/prob_diff_max": np.max,
-        "sampler_trainer/probs_pearson_corr": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/seq_error_masked_frac": common.global_weighted_mean,  # pyrefly: ignore[bad-assignment]
-        "sampler_trainer/seq_error_masked_count": np.sum,
-        **common.SCORE_CENTERING_METRICS,
+        **common.ROLLOUT_CORR_METRICS,
     })
     self.rl_engine.actor_trainer.with_tqdm_metrics_to_display([  # pyrefly: ignore[bad-argument-type]
         lambda: "kl" if self.algo_config.beta != 0.0 else None,

@@ -20,11 +20,19 @@ Concurrently polls each worker's `heartbeat()` across the WorkerRegistry.
 from collections.abc import Collection
 import concurrent.futures
 import threading
+import time
 
 from absl import logging
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.worker import remote_execution
+
+# Default cap on concurrent heartbeat RPCs. `ThreadPoolExecutor` starts threads
+# only as tasks arrive, so the owned pool grows to one thread per polled worker
+# up to this cap; the cap only bounds pathological fleet sizes.
+_DEFAULT_MAX_WORKERS: int = 512
+# Minimum seconds between repeated over-cap warnings from `poll()`.
+_OVER_CAP_WARNING_INTERVAL_S: float = 600.0
 
 
 class HealthMonitor:
@@ -34,9 +42,27 @@ class HealthMonitor:
       self,
       registry: worker_registry.WorkerRegistry,
       *,
-      max_workers: int = 32,
+      max_workers: int = _DEFAULT_MAX_WORKERS,
       executor: concurrent.futures.ThreadPoolExecutor | None = None,
   ):
+    """Initializes the monitor.
+
+    Args:
+      registry: Registry whose workers are polled.
+      max_workers: Maximum number of concurrent heartbeat RPCs for the owned
+        executor. Ignored when `executor` is provided.
+      executor: Optional caller-owned executor; not shut down by `close()`.
+
+    Raises:
+      TypeError: If `max_workers` is not an `int`.
+      ValueError: If `max_workers` is `< 1`.
+    """
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int):
+      raise TypeError(
+          f"max_workers must be an int, got {type(max_workers).__name__}."
+      )
+    if max_workers < 1:
+      raise ValueError(f"max_workers must be >= 1, got {max_workers}.")
     self._registry = registry
     self._max_workers = max_workers
     if executor is not None:
@@ -47,11 +73,31 @@ class HealthMonitor:
           max_workers=self._max_workers
       )
       self._owns_executor = True
+    # Monotonic time of the last over-cap warning, or None if never warned.
+    self._last_over_cap_warning_s: float | None = None
 
   def close(self) -> None:
     """Shuts down the thread pool executor if owned by this monitor."""
     if self._owns_executor:
       self._executor.shutdown(wait=True)
+
+  def _warn_exceeds_max_workers(self, num_workers: int) -> None:
+    """Warns that heartbeats run in waves, at most once per interval."""
+    now = time.monotonic()
+    if (
+        self._last_over_cap_warning_s is not None
+        and now - self._last_over_cap_warning_s < _OVER_CAP_WARNING_INTERVAL_S
+    ):
+      return
+    self._last_over_cap_warning_s = now
+    logging.warning(
+        "HealthMonitor: %d workers exceed max_workers=%d, so heartbeats run in"
+        " %d waves. Pass a larger HealthMonitor(max_workers=...) to poll them"
+        " in one wave.",
+        num_workers,
+        self._max_workers,
+        -(-num_workers // self._max_workers),
+    )
 
   def __enter__(self):
     return self
@@ -118,6 +164,8 @@ class HealthMonitor:
     """
     reports: dict[str, datatypes.HealthReport] = {}
     targets = self._registry.targets(statuses=statuses)
+    if self._owns_executor and len(targets) > self._max_workers:
+      self._warn_exceeds_max_workers(len(targets))
     abort_event = threading.Event()
     futures = [
         self._executor.submit(self._poll_worker, info, handle, abort_event)

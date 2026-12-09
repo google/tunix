@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import contextlib
 import dataclasses
 import enum
@@ -32,13 +32,20 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import lineage
 from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.worker import abstract_worker
+from tunix.dist_rl.worker import otel_events as worker_otel_events
 from tunix.dist_rl.worker import otel_metrics
-from tunix.rl import common as rl_common
 from tunix.rl import packing
+from tunix.rl.algo import algo_core
+from tunix.rl.algo import algorithm_config
+from tunix.rl.algo import function_registry
+from tunix.rl.common import train_common as rl_common
+from tunix.sft import utils as sft_utils
 
 if TYPE_CHECKING:
+  from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 WorkerState = datatypes.WorkerState
@@ -61,6 +68,162 @@ def _as_metrics_buffer(
       mode=str(mode),
       microbatch_data_waits=microbatch_data_waits,
   )
+
+
+def _validate_policy_loss_fn(
+    loss_fn: algorithm_config.PolicyLossFn,
+    algo_config: algorithm_config.AlgorithmConfig,
+) -> None:
+  """Runs a minimal CPU dry-run verifying a custom `PolicyLossFn` contract."""
+  with jax.default_device(jax.devices("cpu")[0]):
+    dummy_logps = jnp.full((2, 4), -0.5, dtype=jnp.float32)
+    dummy_inputs = algorithm_config.PolicyLossInputs(
+        per_token_logps=dummy_logps,
+        completion_mask=jnp.ones((2, 4), dtype=jnp.float32),
+        advantages=jnp.array([1.0, -1.0], dtype=jnp.float32),
+        old_per_token_logps=(
+            dummy_logps if algo_config.use_rollout_logps else None
+        ),
+        ref_per_token_logps=(
+            dummy_logps if algo_config.requires_reference_kl else None
+        ),
+    )
+    out = loss_fn(dummy_inputs, algo_config)
+  if not isinstance(out, algorithm_config.PolicyLossOutput):
+    raise TypeError(
+        "Custom PolicyLossFn must return algorithm_config.PolicyLossOutput,"
+        f" got {type(out).__name__}."
+    )
+  if not isinstance(out.loss_sum, jax.Array):
+    raise TypeError(
+        "PolicyLossOutput.loss_sum must be a jax.Array, got"
+        f" {type(out.loss_sum).__name__}."
+    )
+  if not isinstance(out.denominator, jax.Array):
+    raise TypeError(
+        "PolicyLossOutput.denominator must be a jax.Array, got"
+        f" {type(out.denominator).__name__}."
+    )
+  if out.token_denom is not None and not isinstance(out.token_denom, jax.Array):
+    raise TypeError(
+        "PolicyLossOutput.token_denom must be a jax.Array or None, got"
+        f" {type(out.token_denom).__name__}."
+    )
+  for metric_name, metric_val in out.metrics.items():
+    if not isinstance(metric_val, jax.Array):
+      raise TypeError(
+          f"PolicyLossOutput.metrics[{metric_name!r}] must be a jax.Array, got"
+          f" {type(metric_val).__name__}."
+      )
+
+
+def _wrap_policy_loss_fn(
+    loss_fn: algorithm_config.PolicyLossFn,
+) -> Callable[..., sft_utils.LossOutput]:
+  """Adapts a custom `PolicyLossFn` to trainer `LossOutput`."""
+
+  def _adapted_loss_fn(
+      model: nnx.Module,
+      train_example: rl_common.TrainExample,
+      algo_config: algorithm_config.AlgorithmConfig,
+      pad_id: int,
+      eos_id: int,
+      **kwargs: Any,
+  ) -> sft_utils.LossOutput:
+    graphdef, state = nnx.split(model)
+    temperature = (
+        1.0
+        if algo_config.temperature is None
+        else float(algo_config.temperature)
+    )
+    per_token_logps, token_entropy = cast(
+        tuple[jax.Array, jax.Array],
+        rl_common.compute_per_token_logps(
+            graphdef,
+            state,
+            prompt_tokens=train_example.prompt_ids,
+            completion_tokens=train_example.completion_ids,
+            pad_id=pad_id,
+            eos_id=eos_id,
+            stop_gradient=False,
+            return_entropy=True,
+            segment_ids=train_example.segment_ids,
+            segment_positions=train_example.segment_positions,
+            temperature=temperature,
+            chunk_size=kwargs.get("compute_logps_chunk_size", 0),
+            routed_experts=train_example.routed_experts,
+            token_mask=algo_core.explicit_token_mask(train_example),
+        ),
+    )
+    per_token_logps = jnp.astype(per_token_logps, jnp.float32)
+    completion_mask = jnp.asarray(train_example.completion_mask)
+    advantages = jnp.astype(train_example.advantages, jnp.float32)
+    segment_ids = (
+        None
+        if train_example.segment_ids is None
+        else jnp.asarray(train_example.segment_ids)
+    )
+    old_per_token_logps = (
+        None
+        if train_example.old_per_token_logps is None
+        else jnp.asarray(train_example.old_per_token_logps)
+    )
+    ref_per_token_logps = (
+        None
+        if train_example.ref_per_token_logps is None
+        else jnp.asarray(train_example.ref_per_token_logps)
+    )
+    sampler_is_weights = (
+        None
+        if train_example.sampler_is_weights is None
+        else jnp.asarray(train_example.sampler_is_weights)
+    )
+    out = loss_fn(
+        algorithm_config.PolicyLossInputs(
+            per_token_logps=per_token_logps,
+            completion_mask=completion_mask,
+            advantages=advantages,
+            old_per_token_logps=old_per_token_logps,
+            ref_per_token_logps=ref_per_token_logps,
+            sampler_is_weights=sampler_is_weights,
+            segment_ids=segment_ids,
+            num_segments=train_example.num_segments,
+            sampler_agreement_applied=bool(
+                train_example.sampler_agreement_applied
+            ),
+        ),
+        algo_config,
+    )
+    token_denom = (
+        out.token_denom
+        if out.token_denom is not None
+        else jnp.sum(completion_mask)
+    )
+    loss_agg_mode = (
+        algo_config.loss_agg_mode
+        if isinstance(algo_config, algorithm_config.GRPOConfig)
+        else "sequence-mean-token-mean"
+    )
+    entropy = rl_common.aggregate_loss(
+        jnp.where(completion_mask > 0, token_entropy, 0.0),
+        completion_mask,
+        loss_agg_mode,
+        segment_ids=segment_ids,
+        num_segments=train_example.num_segments,
+    )
+    aux_metrics: dict[str, jax.Array | sft_utils.WeightedMetric] = {
+        k: sft_utils.WeightedMetric(v, token_denom, min_denom=1.0)
+        for k, v in out.metrics.items()
+    }
+    aux_metrics.setdefault("entropy", entropy)
+    return sft_utils.LossOutput(
+        primary_loss=sft_utils.WeightedMetric(
+            out.loss_sum, out.denominator, min_denom=1.0
+        ),
+        aux_metrics=aux_metrics,
+    )
+
+  return _adapted_loss_fn
 
 
 def _compute_per_token_logps(
@@ -109,6 +272,11 @@ def _compute_per_token_logps(
           if payload.routed_experts is None
           else jnp.asarray(payload.routed_experts)
       ),
+      token_mask=(
+          None
+          if payload.token_mask is None
+          else jnp.asarray(payload.token_mask)
+      ),
   )
   return cast(jax.Array, logps)
 
@@ -130,6 +298,7 @@ class TrainerWorker(abstract_worker.Worker):
       logps_micro_batch_size: int | None = None,
       execution_context: Any = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
+      otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
       idle_clock: Callable[[], float] | None = None,
   ):
     """Initializes the TrainerWorker.
@@ -145,6 +314,8 @@ class TrainerWorker(abstract_worker.Worker):
         the whole request is scored in one forward.
       otel_meter_provider: Optional OpenTelemetry MeterProvider override for
         testing; defaults to the global MeterProvider when None.
+      otel_logger_provider: Optional OpenTelemetry LoggerProvider override for
+        testing; defaults to the global LoggerProvider when None.
       idle_clock: Optional monotonic clock override for device idle tracking in
         tests.
     """
@@ -167,6 +338,11 @@ class TrainerWorker(abstract_worker.Worker):
         worker_id=worker_id,
         meter_provider=otel_meter_provider,
         **(dict(idle_clock=idle_clock) if idle_clock is not None else {}),
+    )
+    self._events = worker_otel_events.TrainerEventLogger(
+        worker_id=worker_id,
+        idle_tracker=self._otel.idle_tracker,
+        logger_provider=otel_logger_provider,
     )
     # Keeps `release_weight_sync`, which runs on its own thread, apart from
     # the trainer calls that own the same staging: prepare and close.
@@ -340,6 +516,110 @@ class TrainerWorker(abstract_worker.Worker):
         last_error=self._last_error,
     )
 
+  def _install_loss_fn(
+      self,
+      loss_fn: Callable[..., Any],
+      *,
+      has_aux: bool,
+      gen_model_input_fn: Callable[[Any], dict[str, Any]] | None = None,
+  ) -> None:
+    """Applies chunking and installs the resolved loss (and optional adapter)."""
+    if self._logps_chunk_size and self._logps_chunk_size > 0:
+      loss_fn = functools.partial(
+          loss_fn, compute_logps_chunk_size=self._logps_chunk_size
+      )
+    if self._trainer is None:
+      self._pending_loss_fn = (loss_fn, has_aux)
+      if gen_model_input_fn is not None:
+        self._pending_gen_model_input_fn = gen_model_input_fn
+    else:
+      self._trainer.with_loss_fn(loss_fn, has_aux)
+      if gen_model_input_fn is not None:
+        self._trainer.with_gen_model_input_fn(gen_model_input_fn)
+
+  @abstract_worker.offload_to_thread
+  def configure(
+      self,
+      algo_config: algorithm_config.AlgorithmConfig,
+      *,
+      loss_fn: str | Callable[..., Any] | None = None,
+      role: datatypes.Role = datatypes.Role.ACTOR,
+      pad_id: int = 0,
+      eos_id: int = 0,
+  ) -> datatypes.Response:
+    """Configures RL algorithm loss and model-input adapter from `algo_config`.
+
+    Resolves built-in registered loss names and constructs the matching
+    `gen_model_input_fn` locally on the trainer worker, or validates a custom
+    `PolicyLossFn` via a minimal CPU dry-run before installing it.
+
+    Args:
+      algo_config: Algorithm configuration for loss resolution and input
+        adaptation.
+      loss_fn: Registered loss name (`str`), `PolicyLossFn`, or `None`
+        to use `algo_config.policy_loss_fn` (or `value_loss_fn` for `CRITIC`).
+      role: Trainer role (`Role.ACTOR` or `Role.CRITIC`).
+      pad_id: Pad token ID forwarded to the model-input builder.
+      eos_id: End-of-sequence token ID forwarded to the model-input builder.
+
+    Returns:
+      A response confirming the trainer worker was configured.
+    """
+    # TODO(yangmu): Move pad_id and eos_id onto RLTrainerPayload (as static
+    # fields, matching LogprobsScoringPayload) so configure() only carries
+    # algorithm/loss configuration and payloads stay self-describing.
+    if not isinstance(algo_config, algorithm_config.AlgorithmConfig):
+      raise TypeError(
+          "TrainerWorker.configure requires AlgorithmConfig, got"
+          f" {type(algo_config).__name__}."
+      )
+
+    if role == datatypes.Role.CRITIC:
+      if not isinstance(algo_config, algorithm_config.PPOConfig):
+        raise ValueError(
+            "Configuring a CRITIC trainer worker requires a PPOConfig"
+            f" (with value_loss_fn), got {type(algo_config).__name__}."
+        )
+      effective_loss_fn = (
+          algo_config.value_loss_fn if loss_fn is None else loss_fn
+      )
+      if isinstance(effective_loss_fn, str):
+        resolved_fn = function_registry.get_value_loss_fn(effective_loss_fn)
+      elif callable(effective_loss_fn):
+        resolved_fn = effective_loss_fn
+      else:
+        raise TypeError(
+            "CRITIC loss_fn must be a str or callable, got"
+            f" {type(effective_loss_fn).__name__}."
+        )
+      gen_fn = algo_core.build_critic_model_input_fn(
+          algo_config, pad_id=pad_id, eos_id=eos_id
+      )
+    elif role == datatypes.Role.ACTOR:
+      effective_loss_fn = (
+          algo_config.policy_loss_fn if loss_fn is None else loss_fn
+      )
+      if isinstance(effective_loss_fn, str):
+        resolved_fn = function_registry.get_policy_loss_fn(effective_loss_fn)
+      elif callable(effective_loss_fn):
+        if isinstance(effective_loss_fn, algorithm_config.PolicyLossPlugin):
+          effective_loss_fn.validate(algo_config)
+        _validate_policy_loss_fn(effective_loss_fn, algo_config)
+        resolved_fn = _wrap_policy_loss_fn(effective_loss_fn)
+      else:
+        raise TypeError(
+            "ACTOR loss_fn must be a str or PolicyLossFn callable, got"
+            f" {type(effective_loss_fn).__name__}."
+        )
+      gen_fn = algo_core.build_gen_model_input_fn(
+          algo_config, pad_id=pad_id, eos_id=eos_id
+      )
+    else:
+      raise ValueError(f"Unsupported role for configure: {role!r}")
+
+    self._install_loss_fn(resolved_fn, has_aux=True, gen_model_input_fn=gen_fn)
+    return self._response(configured=True)
+
   @abstract_worker.offload_to_thread
   def with_loss_fn(
       self, loss_fn: Callable[..., Any], has_aux: bool = False
@@ -360,14 +640,7 @@ class TrainerWorker(abstract_worker.Worker):
     Returns:
       A response confirming the loss function was configured.
     """
-    if self._logps_chunk_size and self._logps_chunk_size > 0:
-      loss_fn = functools.partial(
-          loss_fn, compute_logps_chunk_size=self._logps_chunk_size
-      )
-    if self._trainer is None:
-      self._pending_loss_fn = (loss_fn, has_aux)
-    else:
-      self._trainer.with_loss_fn(loss_fn, has_aux)
+    self._install_loss_fn(loss_fn, has_aux=has_aux)
     return self._response(loss_fn_configured=True)
 
   @abstract_worker.offload_to_thread
@@ -392,21 +665,30 @@ class TrainerWorker(abstract_worker.Worker):
     """Executes one forward/backward pass."""
     token_counts = otel_metrics.extract_payload_tokens(request.payload)
     req_metadata = dict(request.metadata) if request.metadata else {}
-    mb_ready_s = otel_metrics.extract_mb_ready_time_s(req_metadata)
+    lineage_ctx = lineage.extract_lineage(req_metadata)
     trainer = self._ensure_ready()
-    self._otel.record_starvation(mb_ready_s)
-    t_enter = self._otel.idle_clock_now()
     try:
-      # TODO(b/579110728): `fwd_bwd` records host dispatch duration under JAX
-      # async dispatch; queued device time surfaces in the next synchronizing
-      # RPC (`update`, `prepare_weight_sync`, or `per_token_logps`).
-      with self._otel.track_rpc(
-          phase="fwd_bwd", token_counts=token_counts, arm=True
+      # TODO(b/579110728): `self._otel.track_rpc(phase="fwd_bwd")` records host
+      # dispatch duration under JAX async dispatch; `self._events.track_async`
+      # attaches device completion callbacks onto `DeviceIdleTracker`'s single
+      # FIFO observer thread.
+      with (
+          self._events.track_async(
+              "fwd_bwd",
+              lineage_ctx=lineage_ctx,
+              attributes=(
+                  {"request_id": request.request_id}
+                  if self._events.enabled
+                  else None
+              ),
+          ) as track_device,
+          self._otel.track_rpc(
+              phase="fwd_bwd", token_counts=token_counts
+          ) as set_device_wait,
       ):
         token = trainer.fwd_bwd(request.payload)
-      self._otel.record_fwd_bwd(
-          t_enter, None if token is None else token.block_until_ready
-      )
+        if token is not None:
+          track_device(set_device_wait, token.block_until_ready)
       self._last_error = None
       resp = self._response(queued=True, **req_metadata)
       resp.request_id = request.request_id
@@ -420,11 +702,18 @@ class TrainerWorker(abstract_worker.Worker):
   def update(self) -> tuple[int, datatypes.MetricsBuffer]:
     """Applies the accumulated (mean) gradients and returns `(train_step, metrics)`."""
     trainer = self._ensure_ready()
+    done_attrs: dict[str, Any] | None = {} if self._events.enabled else None
     try:
-      with self._otel.track_rpc(phase="optimizer_step"):
-        train_step = trainer.update()
-        raw_metrics = trainer.get_metrics()
-      data_waits = self._otel.flush_data_waits()
+      with self._events.track("optimizer_step", done_attrs=done_attrs):
+        with self._otel.track_rpc(phase="optimizer_step"):
+          train_step = trainer.update()
+          if done_attrs is not None:
+            done_attrs["train_step"] = int(train_step)
+          raw_metrics = trainer.get_metrics()
+        # Keep `complete_step_and_flush_waits()` outside `track_rpc()` so RPC
+        # metrics stay unpolluted, but inside `self._events.track()` so
+        # `sync_window()` reuses this single observer flush barrier.
+        data_waits = self._otel.complete_step_and_flush_waits()
       metrics = _as_metrics_buffer(
           raw_metrics, microbatch_data_waits=data_waits
       )
@@ -491,6 +780,18 @@ class TrainerWorker(abstract_worker.Worker):
       self.state = WorkerState.ERROR
       raise
 
+  def _logps_event_attrs(
+      self, items: datatypes.LogprobsRequest, batch_size: int
+  ) -> dict[str, Any] | None:
+    """Builds `per_token_logps` event attributes only when logging is active."""
+    if not self._events.enabled:
+      return None
+    return {
+        "request_id": items.request_id,
+        "model_role": items.model_role,
+        "batch_size": int(batch_size),
+    }
+
   @abstract_worker.offload_to_thread
   def per_token_logps(
       self, items: datatypes.LogprobsRequest, **kwargs: Any
@@ -517,6 +818,7 @@ class TrainerWorker(abstract_worker.Worker):
           "TrainerWorker.per_token_logps requires pad_id and eos_id to be set "
           "on the LogprobsRequest; the actor scoring path must compose them."
       )
+    lineage_ctx = lineage.extract_lineage(items.metadata)
     try:
       prompt = np.asarray(items.prompt_tokens, dtype=np.int32)
       completion = np.asarray(items.completion_tokens, dtype=np.int32)
@@ -546,7 +848,28 @@ class TrainerWorker(abstract_worker.Worker):
             if routed_enc in ("uint8", "uint10")
             else np.asarray(routed_raw, dtype=np.int16)
         )
-      with self._otel.track_rpc(phase="per_token_logps"):
+      if items.token_mask is None:
+        token_mask = None
+      else:
+        if seg_ids is not None or seg_pos is not None:
+          raise ValueError(
+              "Use packed segment metadata or token_mask, not both."
+          )
+        token_mask = np.asarray(items.token_mask, dtype=np.bool_)
+        expected_shape = (batch_size, prompt.shape[1] + completion.shape[1])
+        if token_mask.shape != expected_shape:
+          raise ValueError(
+              f"token_mask shape {token_mask.shape} does not match expected"
+              f" shape {expected_shape}."
+          )
+      with (
+          self._events.track(
+              "per_token_logps",
+              lineage_ctx=lineage_ctx,
+              attributes=self._logps_event_attrs(items, batch_size),
+          ),
+          self._otel.track_rpc(phase="per_token_logps"),
+      ):
         micro_batch_size = self._logps_micro_batch_size or batch_size
         outs = []
         for start in range(0, batch_size, micro_batch_size):
@@ -560,6 +883,7 @@ class TrainerWorker(abstract_worker.Worker):
               segment_ids=None if seg_ids is None else seg_ids[sl],
               segment_positions=None if seg_pos is None else seg_pos[sl],
               routed_experts=None if routed is None else routed[sl],
+              token_mask=None if token_mask is None else token_mask[sl],
           )
           outs.append(trainer.fwd_only(payload))
         result = np.asarray(jnp.concatenate(outs, axis=0), dtype=np.float32)
@@ -584,8 +908,22 @@ class TrainerWorker(abstract_worker.Worker):
   ) -> datatypes.Response:
     """Force the trainer to serialize its state (model + optimizer)."""
     trainer = self._ensure_ready()
+    ckpt_attrs: dict[str, int] | None = None
+    if self._events.enabled:
+      resolved_step = (
+          metadata.get("step")
+          if step is None and isinstance(metadata, Mapping)
+          else step
+      )
+      if isinstance(resolved_step, (int, np.integer)) and not isinstance(
+          resolved_step, bool
+      ):
+        ckpt_attrs = {"step": int(resolved_step)}
     try:
-      with self._otel.track_rpc(phase="checkpoint_save"):
+      with (
+          self._events.track("checkpoint_save", attributes=ckpt_attrs),
+          self._otel.track_rpc(phase="checkpoint_save"),
+      ):
         trainer.save_checkpoint(metadata, step=step, force=force)
       self._last_error = None
       return self._response(checkpoint_saved=True)
@@ -598,10 +936,12 @@ class TrainerWorker(abstract_worker.Worker):
   def restore_checkpoint(self, step: int | None = None) -> Any:
     """Restore state from a checkpoint and return the metadata pytree."""
     trainer = self._ensure_ready()
+    # Flip to `warmup` before loading the checkpoint so restart restore work
+    # matches Step-0 cold start (tradeoff: a failed restore still enters
+    # `warmup` until the next completed step).
+    self._otel.reset_idle(enter_warmup=True)
     with self._otel.track_rpc():
-      restored = trainer.restore_checkpoint(step=step)
-    self._otel.reset_idle()
-    return restored
+      return trainer.restore_checkpoint(step=step)
 
   @abstract_worker.offload_to_thread
   def prepare_weight_sync(self, sync_request: Any = None) -> Any:

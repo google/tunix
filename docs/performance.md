@@ -68,7 +68,7 @@ then the effective global batch size will be 1024. For algorithms that don't
 require group generation (e.g. PPO), global batch size equals dataloader's batch
 size. **Note**: you don't directly tune the global batch size in Tunix, but
 instead this is derived from the dataloader batch size and
-[num_generations](https://github.com/google/tunix/blob/main/tunix/rl/algorithm_config.py#L307)
+[num_generations](https://github.com/google/tunix/blob/main/tunix/rl/algo/algorithm_config.py)
 configurations.
 
 ![global batch flow](./images/global_batch_flow.png)
@@ -237,7 +237,7 @@ requirements.
 The Tunix resharding algorithm eliminates expensive all-gather collective operations
 between different meshes when needed. It resolves the OOM issue where all-gather
 replicates the model weights to each TPU device. Please see
-[this section](https://github.com/google/tunix/blob/main/tunix/rl/reshard.py#L81-L142)
+[this section](https://github.com/google/tunix/blob/main/tunix/utils/reshard.py#L81-L142)
 for more details.
 
 The following diagram illustrates how the Tunix resharding algorithm avoids OOM caused by

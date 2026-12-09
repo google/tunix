@@ -429,6 +429,9 @@ class RaidenSynchronizer:
   metadata carries no shard addresses, so the handler refuses registration.
   """
 
+  stages_native_weights: bool = False
+  h2d_mutates_in_place: bool = True
+
   def __init__(
       self,
       job_name: str,
@@ -436,9 +439,16 @@ class RaidenSynchronizer:
       *,
       worker_index: int = 0,
       auto_h2d: bool = False,
+      is_destination: Optional[bool] = None,
       parallelism: int = 4,
       bind_ip: Optional[str] = None,
   ):
+    if not isinstance(auto_h2d, bool):
+      raise TypeError(f"auto_h2d must be a bool, got {auto_h2d!r}")
+    if is_destination is not None and not isinstance(is_destination, bool):
+      raise TypeError(
+          f"is_destination must be a bool or None, got {is_destination!r}"
+      )
     is_proxy = _use_ffi_transport()
     self.job_name = job_name
     self.worker_index = worker_index
@@ -446,6 +456,12 @@ class RaidenSynchronizer:
     self.arrays: List[Any] = []
     self.ip = bind_ip or local_ip()
     self._auto_h2d = auto_h2d
+    # FFI (Pathways/proxy) initializes destination listeners at bind() and
+    # source listeners at d2h(). Keep destination role separate from `auto_h2d`
+    # so deferred-H2D destinations (`auto_h2d=False`) still initialize at bind.
+    self._is_destination = (
+        auto_h2d if is_destination is None else is_destination
+    )
     self._is_proxy = is_proxy
     self._parallelism = parallelism
     self._sync: Any = None
@@ -615,7 +631,7 @@ class RaidenSynchronizer:
       self._ips = []
       self._control_addr = ""
       self._ffi_devices = None
-      if self._auto_h2d:
+      if self._is_destination:
         self._init_ffi_transport(is_d2h=False)
         logging.info(
             "%s FFI destination transport ready: shards=%s control=%s",
@@ -721,16 +737,48 @@ class RaidenSynchronizer:
     # (`bool(self.arrays)`) already blocks `d2h()`/`h2d()` until `bind()` runs.
     return count
 
-  def h2d(self, sync_request: Any = None) -> None:
+  def h2d(
+      self,
+      sync_request: Any = None,
+      *,
+      uuid: Optional[int] = None,
+  ) -> None:
+    """Copies staged host weights to device memory and blocks until ready.
+
+    Args:
+      sync_request: Accepted for compatibility with legacy callers and ignored.
+      uuid: Optional positive Raiden transfer generation. Required for deferred
+        H2D destinations (`is_destination=True, auto_h2d=False`) on the TCP
+        transport so host staging completes for this exact round before `h2d()`
+        reads host buffers.
+
+    Raises:
+      RuntimeError: If `bind()` has not been called.
+      ValueError: If `uuid` is invalid or missing on a deferred-H2D destination.
+    """
     del sync_request
     if not self.bound:
       raise RuntimeError(f"{self.job_name}: bind() must run before h2d()")
+    if uuid is not None and (
+        isinstance(uuid, bool) or not isinstance(uuid, int) or uuid <= 0
+    ):
+      raise ValueError(
+          f"{self.job_name}: transfer uuid must be a positive int, got {uuid!r}"
+      )
     if self._is_proxy:
       self._ffi_h2d()
       return
-    if self._sync is not None:
-      self._sync.h2d()
-      jax.block_until_ready(self.arrays)
+    if self._is_destination and not self._auto_h2d and uuid is None:
+      raise ValueError(
+          f"{self.job_name}: h2d() with auto_h2d=False requires a positive"
+          " transfer uuid"
+      )
+    if self._sync is None:
+      return
+    if uuid is not None:
+      self._sync.wait_for_transfer_completion(uuid)
+    self._sync.h2d()
+    jax.block_until_ready(self.arrays)
 
   # Deliberately not routed through `weight_utils.apply_to_runner`: that helper
   # mutates `nnx.Variable`s and flat dicts in place and rejects dtype
@@ -840,8 +888,32 @@ class RaidenSynchronizer:
     del sampler
 
   def release(self, sync_request: Any = None) -> None:
-    """No-op per-round source release for Raiden's persistent staging."""
+    """Drops the source's staged device arrays once the round is transferred.
+
+    The coordinator calls this after the round's transfer completes. Without
+    it the bound arrays, on the trainer a converted or dtype-cast copy of the
+    model, stay alive until the next `bind()` and pin that copy in HBM across
+    the training steps in between. On the TCP (McJAX) transport, host staging
+    buffers and listener endpoints persist and the next round's `bind()`
+    rebinds the same transport; on FFI (Pathways), `bind()` resets transport
+    metadata and the next `d2h()` re-initializes the FFI transport.
+
+    On FFI (Pathways), `release()` drops the staged JAX array references,
+    freeing the HBM copy when no native direct-buffer hold is active; under
+    `RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER=1` (the Pathways default), the
+    zero-copy native handler can retain raw-buffer references until the next
+    `d2h()`. On the TCP (McJAX) transport the native synchronizer still holds
+    the raw buffers until the next `bind_weights()`, so only the Python
+    references are dropped there.
+
+    Args:
+      sync_request: The round's request. Unused.
+    """
     del sync_request
+    # TODO(b/594146886): Wire tpu_raiden's `unbind_weights()` on TCP once the
+    # pinned OSS wheel in `install_raiden.sh` includes it, so release frees the
+    # HBM copy on McJAX too.
+    self.release_buffers()
 
   def abort(self, sync_request: Any = None) -> None:
     """No-op per-round destination abort for Raiden."""
@@ -957,6 +1029,7 @@ class RaidenSynchronizer:
         mesh_axes=mesh_axes or None,
         transport_mode="ffi" if self._is_proxy else "tcp",
         use_ffi=self._is_proxy,
+        auto_h2d=False if self._is_proxy else self._auto_h2d,
     )
 
 

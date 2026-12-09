@@ -24,7 +24,7 @@ import dataclasses
 import enum
 import math
 import time
-from typing import Any, Dict, Protocol, TypeVar, runtime_checkable
+from typing import Any, Dict, Protocol, TypeAlias, TypeVar, runtime_checkable
 import uuid
 import numpy as np
 from tunix.common import configs as common_configs
@@ -234,6 +234,22 @@ class HealthReport:
   heartbeat_unix_s: float = dataclasses.field(default_factory=time.time)
 
 
+ALLOCATED_CHIPS_METADATA_KEY = "allocated_chips"
+ALLOCATED_CHIPS_ENV = "TUNIX_ALLOCATED_CHIPS"
+
+
+def validate_allocated_chips(value: Any) -> int:
+  """Validates a physical allocated chip count (strict int >= 0)."""
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise TypeError(
+        "allocated_chips must be an int (not bool), got"
+        f" {type(value).__name__} ({value!r})."
+    )
+  if value < 0:
+    raise ValueError(f"allocated_chips must be >= 0, got {value}.")
+  return value
+
+
 @dataclasses.dataclass(kw_only=True)
 class WorkerInfo:
   """Static metadata describing a worker's identity and capabilities.
@@ -278,7 +294,8 @@ class FaultToleranceConfig:
       in-flight tasks (`ft/rollout/task_retries_total` counts both cross-worker
       re-dispatches and in-place retry probes/resends). When `False`, fault
       tolerance is disabled (`effective_max_task_retries` is `0` and
-      `min_active_rollout_ratio` is ignored). Known limitations when `True`:
+      `min_active_rollout_ratio` / `min_active_rollout_workers` are ignored).
+      Known limitations when `True`:
       weight_sync: `TaskSession` detects failures only on workers holding
         in-flight tasks, so a rollout worker that dies with none (after its last
         delivery and before or during the next weight-sync round) is noticed
@@ -298,7 +315,7 @@ class FaultToleranceConfig:
       live_evicted_workers: Rollout workers register with discovery only once at
         startup, so a live worker evicted after exhausting its retry budget does
         not rejoin (sustained pool shrink is bounded by
-        `min_active_rollout_ratio`).
+        `min_active_rollout_ratio` and `min_active_rollout_workers`).
       poison_prompts: A prompt that deterministically crashes workers evicts up
         to `max_task_retries + 1` workers before surfacing the terminal error
         and aborting the program (as with `enabled=False`).
@@ -324,26 +341,43 @@ class FaultToleranceConfig:
       `0.5` do not trigger) continuously for at least
       `min_active_rollout_grace_s` seconds after the first rollout worker has
       reached `ACTIVE`. Ignored when `enabled=False`.
+    min_active_rollout_workers: Minimum absolute number of currently `ACTIVE`
+      rollout workers (`>= 1`), or `None` (default) to disable the absolute
+      worker-count guardrail. Mutually exclusive with
+      `min_active_rollout_ratio`: callers must set
+      `min_active_rollout_ratio=None` when configuring
+      `min_active_rollout_workers`. Intended for elastic/autoscaled rollout
+      pools where planned scale-in below `peak * ratio` is expected, while still
+      aborting if active rollout capacity drops below the configured minimum
+      replica count. When `enabled=True` and set, `FaultToleranceManager` raises
+      `RolloutCapacityError` once `active < min_active_rollout_workers`
+      (strictly below; e.g. `1` at `1` does not trigger) continuously for at
+      least `min_active_rollout_grace_s` seconds after the first rollout worker
+      has reached `ACTIVE`. During bring-up the countdown starts at the first
+      `ACTIVE` worker, so `min_active_rollout_workers` workers must reach
+      `ACTIVE` within `min_active_rollout_grace_s`. Ignored when
+      `enabled=False`.
     min_active_rollout_grace_s: Wall-clock grace period in seconds (`>= 0.0`,
       default `900.0`) that active rollout capacity may remain below its floor
       before `RolloutCapacityError` is raised, allowing crashed workers time to
-      restart and rejoin. When `enabled=True`, this grace applies both to
-      `min_active_rollout_ratio` and to any Relay staging-slot floor installed
-      via `DistributedRLEngine.configure_staging_liveness` (during a staging
+      restart and rejoin. When `enabled=True`, this grace applies to
+      `min_active_rollout_ratio`, `min_active_rollout_workers`, and any Relay
+      staging-slot floor installed via
+      `DistributedRLEngine.configure_staging_liveness` (during a staging
       shortfall, surviving rollout workers may block in
-      `RolloutStagingBuffer.reserve()` until capacity recovers or grace
-      elapses; when `enabled=False`, staging-slot shortfalls fail fast). Both
-      timers start immediately on worker eviction and are checked at
-      `DistributedRLEngine` construction, after each `poll_rollouts()`, and
-      after `sync_weights()` promotion, so `RolloutCapacityError` surfaces on
-      the first poll or weight-sync boundary once `min_active_rollout_grace_s`
-      has elapsed.
+      `RolloutStagingBuffer.reserve()` until capacity recovers or grace elapses;
+      when `enabled=False`, staging-slot shortfalls fail fast). All timers start
+      immediately on worker eviction and are checked at `DistributedRLEngine`
+      construction, after each `poll_rollouts()`, and after `sync_weights()`
+      promotion, so `RolloutCapacityError` surfaces on the first poll or
+      weight-sync boundary once `min_active_rollout_grace_s` has elapsed.
   """
 
   enabled: bool = True
   max_task_retries: int = 1
   poll_retry_budget_s: float | None = None
   min_active_rollout_ratio: float | None = 0.5
+  min_active_rollout_workers: int | None = None
   min_active_rollout_grace_s: float = 900.0
 
   def __post_init__(self) -> None:
@@ -362,6 +396,25 @@ class FaultToleranceConfig:
           "min_active_rollout_ratio must be in (0.0, 1.0], got"
           f" {self.min_active_rollout_ratio}"
       )
+    if self.min_active_rollout_workers is not None:
+      if isinstance(self.min_active_rollout_workers, bool) or not isinstance(
+          self.min_active_rollout_workers, int
+      ):
+        raise TypeError(
+            "min_active_rollout_workers must be an int or None, got"
+            f" {self.min_active_rollout_workers!r}"
+        )
+      if self.min_active_rollout_workers < 1:
+        raise ValueError(
+            "min_active_rollout_workers must be >= 1, got"
+            f" {self.min_active_rollout_workers}"
+        )
+      if self.min_active_rollout_ratio is not None:
+        raise ValueError(
+            "min_active_rollout_ratio and min_active_rollout_workers are"
+            " mutually exclusive; set min_active_rollout_ratio=None when"
+            " configuring min_active_rollout_workers."
+        )
     if (
         math.isnan(self.min_active_rollout_grace_s)
         or self.min_active_rollout_grace_s < 0.0
@@ -503,6 +556,24 @@ class RolloutResponse(Response):
 ##### Weight Sync DTOs #####
 
 
+@dataclasses.dataclass(frozen=True)
+class WeightSyncParamSpec:
+  """Framework-neutral shape and dtype leaf descriptor for weight-sync target state.
+
+  Attributes:
+    shape: Dimension sizes of the rollout parameter tensor.
+    dtype: Canonical dtype name (for example `"bfloat16"` or `"float32"`).
+  """
+
+  shape: tuple[int, ...]
+  dtype: str
+
+
+WeightSyncTargetState: TypeAlias = Mapping[
+    Any, "WeightSyncParamSpec | WeightSyncTargetState"
+]
+
+
 @dataclasses.dataclass(kw_only=True)
 class WeightSyncRequest(Request):
   """Configuration and routing metadata for synchronizing policy model weights.
@@ -602,12 +673,21 @@ class RLTrainerPayload(TrainerPayload):
     completion_ids: Optional completion token ids. Unbatched payloads may carry
       1D unpadded rows; batch assembly pads them to [B, C].
     completion_mask: Optional [B, C] completion/action mask.
+    completion_attention_mask: [B, C] boolean valid completion positions of a
+      padded microbatch, set by `PaddedBatchAssembler` from each row's length.
+      Unlike completion_mask, includes tool observations and real tokens equal
+      to pad_id/eos_id. None on unbatched payloads and on sequence-packed
+      microbatches, whose segment_ids already bound each sequence by length.
     segment_ids: Optional [B, T] or [B, C] packing segment ids.
     segment_positions: Optional [B, T] or [B, C] position indices within each
       segment.
     ref_per_token_logps: Optional [B, C] reference model log-probabilities.
     old_per_token_logps: Optional [B, C] behavior policy log-probabilities.
     sampler_is_weights: Optional [B, C] importance sampling weights.
+    old_topk_token_ids: Optional [B, C, k] (unbatched [C, k]) `int32` sampler
+      top-k token IDs for Score Centering (`0`-padded).
+    old_topk_logps: Optional `float32` log probs of `old_topk_token_ids` (`-inf`
+      padded).
     routed_experts: Optional MoE expert ids captured during rollout. May be
       encoded in one of three wire representations: (1) raw `int16` of shape
       `[T, num_layers, top_k]` (unbatched) or `[B, T, num_layers, top_k]`
@@ -638,11 +718,14 @@ class RLTrainerPayload(TrainerPayload):
   completion_ids: np.ndarray
   completion_mask: np.ndarray
   advantages: np.ndarray
+  completion_attention_mask: np.ndarray | None = None
   segment_ids: np.ndarray | None = None
   segment_positions: np.ndarray | None = None
   ref_per_token_logps: np.ndarray | None = None
   old_per_token_logps: np.ndarray | None = None
   sampler_is_weights: np.ndarray | None = None
+  old_topk_token_ids: np.ndarray | None = None
+  old_topk_logps: np.ndarray | None = None
   routed_experts: np.ndarray | None = None
   routed_experts_ref: RoutedExpertsRef | None = dataclasses.field(
       default=None, metadata=STATIC_FIELD_METADATA
@@ -689,6 +772,9 @@ class LogprobsScoringPayload(TrainerPayload):
     segment_ids: Optional [B, T] packing segment ids.
     segment_positions: Optional [B, T] position indices within each segment.
     routed_experts: Optional MoE expert ids captured during rollout.
+    token_mask: Optional [B, P + C] boolean attention mask over real tokens.
+      When set, it overrides pad-ID inference so real pad/EOS tokens keep their
+      attention context.
   """
 
   prompt_ids: np.ndarray
@@ -699,6 +785,7 @@ class LogprobsScoringPayload(TrainerPayload):
   segment_ids: np.ndarray | None = None
   segment_positions: np.ndarray | None = None
   routed_experts: np.ndarray | None = None
+  token_mask: np.ndarray | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -849,6 +936,9 @@ class LogprobsRequest(Request):
       `common.decode_routed_experts_jax`). When set, the scorer replays this
       routing so its log-probs match the training forward pass; trainer path
       only.
+    token_mask: Optional [B, P + C] valid attention positions for padded
+      scoring, independent of the action/loss mask and token-ID values. Use
+      packed segment metadata instead for packed sequences.
   """
 
   prompt_tokens: np.ndarray
@@ -860,6 +950,7 @@ class LogprobsRequest(Request):
   segment_ids: np.ndarray | None = None
   segment_positions: np.ndarray | None = None
   routed_experts: np.ndarray | None = None
+  token_mask: np.ndarray | None = None
 
 
 ##### Inference DTOs #####

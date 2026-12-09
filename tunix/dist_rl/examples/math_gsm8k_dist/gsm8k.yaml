@@ -61,6 +61,11 @@ data_config:
   shuffle: true
   seed: 42
   # No `data_dir`: TFDS uses `TFDS_DATA_DIR`, or `~/tensorflow_datasets`.
+# `run_mode=eval`: the GSM8K test split, in order.
+eval_config:
+  data_config:
+    split: "test"
+    shuffle: false
 
 batch_size: 4
 rl_training_config:

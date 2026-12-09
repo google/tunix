@@ -1935,6 +1935,417 @@ class V1ParityTest(parameterized.TestCase):
     self.assertEqual(prepared[0].metadata['keep_key'], 42)
     self.assertIn('routed_experts_encode_fn', dummy.metadata)
 
+  def test_buffer_aux_metrics_dispatches_weighted_before_scalar_suffixes(self):
+    model = tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    trainer = self._make_trainer_v2(model, accum_steps=2)
+    buf = peft_trainer_v2.MetricsBuffer(step=0, losses=[])
+    wm = sft_utils.WeightedMetric(
+        unreduced_sum=jnp.array(1.0), denominator=jnp.array(2.0)
+    )
+
+    trainer._buffer_aux_metrics(
+        buf,
+        {
+            'logp_diff_max': 1.5,
+            'weight_min': 0.2,
+            'masked_count': 3.0,
+            'loss_aux': 4.0,
+            'weighted_max': wm,
+            'weighted/count': wm,
+        },
+    )
+
+    self.assertIs(buf.additional_metrics['logp_diff_max'][1], np.max)
+    self.assertIs(buf.additional_metrics['weight_min'][1], np.min)
+    self.assertIs(buf.additional_metrics['masked_count'][1], np.sum)
+    self.assertIs(buf.additional_metrics['loss_aux'][1], np.mean)
+    self.assertIs(
+        buf.additional_metrics['weighted_max'][1],
+        sft_utils.weighted_metric_mean,
+    )
+    self.assertIs(
+        buf.additional_metrics['weighted/count'][1],
+        sft_utils.weighted_metric_mean,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='nan',
+          grad_fill=jnp.nan,
+          expect_nan=True,
+      ),
+      dict(
+          testcase_name='inf',
+          grad_fill=jnp.inf,
+          expect_nan=False,
+      ),
+  )
+  def test_bad_gradient_skipped_and_state_preserved(
+      self,
+      grad_fill,
+      expect_nan,
+  ):
+    model, _ = self._two_identical_models()
+    config = peft_trainer_v2.TrainingConfig(
+        eval_every_n_steps=1,
+        max_steps=4,
+        gradient_accumulation_steps=2,
+        skip_step_on_nan=True,
+    )
+    trainer = peft_trainer_v2.PeftTrainer(
+        model, optax.adamw(TEST_LEARNING_RATE), config
+    ).with_gen_model_input_fn(dummy_gen_model_input_fn)
+
+    # Run one finite step first so AdamW moments (mu/nu) are non-zero before
+    # testing state preservation on a skipped update.
+    batch = dummy_datasets(batch_size=4)[0]
+    trainer.fwd_bwd(batch)
+    trainer.update()
+    self.assertEqual(trainer.train_steps, 1)
+
+    weights_before_skip = jax.tree.map(jnp.copy, nnx.state(model, nnx.Param))
+    opt_state_before_skip = jax.tree.map(
+        jnp.copy, nnx.state(trainer.optimizer)
+    )
+    step_before_skip = int(trainer.optimizer.step[...])
+
+    bad_grads = jax.tree.map(
+        lambda p: jnp.full_like(p, grad_fill), nnx.state(model, nnx.Param)
+    )
+    trainer.grad_accumulator.add(bad_grads)
+    trainer.fwd_bwd(batch)
+    trainer.update()
+
+    self.assertIsNotNone(trainer._last_update_grad_norm)
+    norm_val = float(np.asarray(trainer._last_update_grad_norm).item())
+    if expect_nan:
+      self.assertTrue(np.isnan(norm_val))
+    else:
+      self.assertTrue(np.isinf(norm_val))
+
+    self.assertEqual(int(trainer.optimizer.step[...]), step_before_skip)
+    self.assertEqual(trainer.train_steps, 1)
+    self.assertEqual(trainer._consecutive_skipped_steps, 1)
+    self.assertIsNotNone(trainer._prev_buffered_train_metrics)
+    self.assertEqual(
+        trainer._prev_buffered_train_metrics.additional_metrics['step_skipped'][
+            0
+        ],
+        [1.0],
+    )
+    for i, c in zip(
+        jax.tree_util.tree_leaves(jax.device_get(weights_before_skip)),
+        jax.tree_util.tree_leaves(jax.device_get(nnx.state(model, nnx.Param))),
+    ):
+      np.testing.assert_allclose(np.asarray(i), np.asarray(c))
+    for i, c in zip(
+        jax.tree_util.tree_leaves(jax.device_get(opt_state_before_skip)),
+        jax.tree_util.tree_leaves(jax.device_get(nnx.state(trainer.optimizer))),
+    ):
+      np.testing.assert_allclose(np.asarray(i), np.asarray(c))
+
+    # A subsequent finite step still succeeds and advances optimizer state.
+    trainer.fwd_bwd(batch)
+    trainer.update()
+    self.assertEqual(int(trainer.optimizer.step[...]), step_before_skip + 1)
+    self.assertEqual(trainer.train_steps, 2)
+    self.assertEqual(trainer._consecutive_skipped_steps, 0)
+    self.assertEqual(
+        trainer._prev_buffered_train_metrics.additional_metrics['step_skipped'][
+            0
+        ],
+        [0.0],
+    )
+    for leaf in jax.tree_util.tree_leaves(
+        jax.device_get(nnx.state(model, nnx.Param))
+    ):
+      self.assertTrue(np.all(np.isfinite(np.asarray(leaf))))
+
+  def test_fused_train_step_skips_nan_then_recovers(self):
+    model, _ = self._two_identical_models()
+    config = peft_trainer_v2.TrainingConfig(
+        eval_every_n_steps=1,
+        max_steps=2,
+        gradient_accumulation_steps=1,
+        skip_step_on_nan=True,
+    )
+
+    def _nan_then_finite_loss(
+        m: nnx.Module,
+        input_tokens: jax.Array,
+        input_mask: jax.Array,
+        positions: jax.Array,
+        attention_mask: jax.Array,
+    ) -> jax.Array:
+      del input_mask
+      logits, _ = m(
+          input_tokens, positions=positions, attention_mask=attention_mask
+      )
+      loss = jnp.mean(logits**2)
+      # Use input_tokens[0, 0] == 0 to trigger NaN on the first batch only.
+      return jax.lax.cond(
+          input_tokens[0, 0] == 0, lambda l: l * jnp.nan, lambda l: l, loss
+      )
+
+    trainer = (
+        peft_trainer_v2.PeftTrainer(
+            model, optax.adamw(TEST_LEARNING_RATE), config
+        )
+        .with_gen_model_input_fn(dummy_gen_model_input_fn)
+        .with_loss_fn(_nan_then_finite_loss)
+    )
+
+    initial_weights = jax.tree.map(jnp.copy, nnx.state(model, nnx.Param))
+    initial_opt_state = jax.tree.map(jnp.copy, nnx.state(trainer.optimizer))
+    initial_step = int(trainer.optimizer.step[...])
+
+    batches = dummy_datasets(batch_size=4)[:2]
+    trainer.train_step(batches[0])
+    self.assertEqual(int(trainer.optimizer.step[...]), initial_step)
+    self.assertEqual(trainer.train_steps, 0)
+    for i, c in zip(
+        jax.tree_util.tree_leaves(jax.device_get(initial_weights)),
+        jax.tree_util.tree_leaves(jax.device_get(nnx.state(model, nnx.Param))),
+    ):
+      np.testing.assert_allclose(np.asarray(i), np.asarray(c))
+    for i, c in zip(
+        jax.tree_util.tree_leaves(jax.device_get(initial_opt_state)),
+        jax.tree_util.tree_leaves(jax.device_get(nnx.state(trainer.optimizer))),
+    ):
+      np.testing.assert_allclose(np.asarray(i), np.asarray(c))
+
+    trainer.train_step(batches[1])
+    self.assertEqual(int(trainer.optimizer.step[...]), initial_step + 1)
+    self.assertEqual(trainer.train_steps, 1)
+    for leaf in jax.tree_util.tree_leaves(
+        jax.device_get(nnx.state(model, nnx.Param))
+    ):
+      self.assertTrue(np.all(np.isfinite(np.asarray(leaf))))
+
+  def test_sharded_lora_mixed_microbatch_nan_skip_and_hyperparams_preserved(
+      self,
+  ):
+    tc.safe_set_n_cpu_devices(4)
+    total_devices = jax.device_count()
+    mesh = shd.Mesh(
+        devices=np.array(jax.devices()).reshape(2, total_devices // 2),
+        axis_names=('fsdp', 'tp'),
+    )
+    with mesh:
+      model = tc.get_lora_model(
+          tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0)),
+          mesh=mesh,
+      )
+      config = peft_trainer_v2.TrainingConfig(
+          eval_every_n_steps=1,
+          max_steps=4,
+          gradient_accumulation_steps=2,
+          data_sharding_axis=('fsdp',),
+          skip_step_on_nan=True,
+      )
+      optimizer = optax.inject_hyperparams(optax.adamw)(
+          learning_rate=optax.linear_schedule(1e-3, 1e-4, 4)
+      )
+      trigger_nan = [False]
+
+      def _conditional_nan_loss(
+          m: nnx.Module,
+          input_tokens: jax.Array,
+          input_mask: jax.Array,
+          positions: jax.Array,
+          attention_mask: jax.Array,
+      ) -> jax.Array:
+        del input_mask
+        logits, _ = m(
+            input_tokens, positions=positions, attention_mask=attention_mask
+        )
+        loss = jnp.mean(logits**2)
+        if trigger_nan[0]:
+          return loss * jnp.nan
+        return loss
+
+      trainer = (
+          peft_trainer_v2.PeftTrainer(model, optimizer, config)
+          .with_gen_model_input_fn(dummy_gen_model_input_fn)
+          .with_loss_fn(_conditional_nan_loss)
+      )
+      batches = dummy_datasets(batch_size=4)[:2]
+
+      # Step 1: finite accumulation step so AdamW moments and schedule advance.
+      trainer.fwd_bwd(batches[0])
+      trainer.fwd_bwd(batches[1])
+      trainer.update()
+      self.assertEqual(trainer.train_steps, 1)
+      self.assertEqual(int(trainer.optimizer.step[...]), 1)
+
+      lora_before = jax.tree.map(jnp.copy, nnx.state(model, nnx.LoRAParam))
+      opt_before = jax.tree.map(jnp.copy, nnx.state(trainer.optimizer))
+
+      # Step 2: one finite micro-batch + one NaN micro-batch -> skip & reset.
+      trainer.fwd_bwd(batches[0])
+      trigger_nan[0] = True
+      trainer.clear_jit_cache()
+      trainer.fwd_bwd(batches[1])
+      trainer.update()
+
+      self.assertEqual(trainer.train_steps, 1)
+      self.assertEqual(int(trainer.optimizer.step[...]), 1)
+      for i, c in zip(
+          jax.tree_util.tree_leaves(jax.device_get(lora_before)),
+          jax.tree_util.tree_leaves(
+              jax.device_get(nnx.state(model, nnx.LoRAParam))
+          ),
+      ):
+        np.testing.assert_allclose(np.asarray(i), np.asarray(c))
+      for i, c in zip(
+          jax.tree_util.tree_leaves(jax.device_get(opt_before)),
+          jax.tree_util.tree_leaves(jax.device_get(nnx.state(trainer.optimizer))),
+      ):
+        np.testing.assert_allclose(np.asarray(i), np.asarray(c))
+
+      # Step 3: finite accumulation step recovers cleanly under sharding.
+      trigger_nan[0] = False
+      trainer.clear_jit_cache()
+      trainer.fwd_bwd(batches[0])
+      trainer.fwd_bwd(batches[1])
+      trainer.update()
+
+      self.assertEqual(trainer.train_steps, 2)
+      self.assertEqual(int(trainer.optimizer.step[...]), 2)
+      for leaf in jax.tree_util.tree_leaves(
+          jax.device_get(nnx.state(model, nnx.LoRAParam))
+      ):
+        self.assertTrue(np.all(np.isfinite(np.asarray(leaf))))
+
+  def test_consecutive_nan_skips_abort(self):
+    model, _ = self._two_identical_models()
+    config = peft_trainer_v2.TrainingConfig(
+        eval_every_n_steps=1,
+        max_steps=10,
+        gradient_accumulation_steps=1,
+        skip_step_on_nan=True,
+    )
+    trainer = peft_trainer_v2.PeftTrainer(
+        model, optax.adamw(TEST_LEARNING_RATE), config
+    ).with_gen_model_input_fn(dummy_gen_model_input_fn)
+    trainer._max_consecutive_skipped_steps = 3
+
+    bad_grads = jax.tree.map(
+        lambda p: jnp.full_like(p, jnp.nan), nnx.state(model, nnx.Param)
+    )
+    trainer._ensure_persistent_grad_accumulator()
+    trainer.grad_accumulator.add(bad_grads)
+    trainer.update()
+    trainer.grad_accumulator.add(bad_grads)
+    trainer.update()
+    self.assertEqual(trainer._consecutive_skipped_steps, 2)
+
+    # A finite step resets the consecutive skip counter.
+    batch = dummy_datasets(batch_size=4)[0]
+    trainer.fwd_bwd(batch)
+    trainer.update()
+    self.assertEqual(trainer._consecutive_skipped_steps, 0)
+
+    # Three consecutive skips raise RuntimeError.
+    for _ in range(2):
+      trainer.grad_accumulator.add(bad_grads)
+      trainer.update()
+    trainer.grad_accumulator.add(bad_grads)
+    with self.assertRaisesRegex(
+        RuntimeError, 'Aborted training after 3 consecutive skipped'
+    ):
+      trainer.update()
+
+  def test_skipped_step_metric_ids_monotonic_and_save_checkpoint_idempotent(
+      self,
+  ):
+    model, _ = self._two_identical_models()
+    with tempfile.TemporaryDirectory() as ckpt_dir:
+      config = peft_trainer_v2.TrainingConfig(
+          eval_every_n_steps=1,
+          max_steps=10,
+          gradient_accumulation_steps=1,
+          skip_step_on_nan=True,
+          checkpoint_root_directory=ckpt_dir,
+          checkpointing_options=ocp.CheckpointManagerOptions(
+              save_interval_steps=1,
+              max_to_keep=2,
+          ),
+          resume_from_checkpoint_on_init=False,
+      )
+      trainer = peft_trainer_v2.PeftTrainer(
+          model, optax.adamw(TEST_LEARNING_RATE), config
+      ).with_gen_model_input_fn(dummy_gen_model_input_fn)
+      batch = dummy_datasets(batch_size=4)[0]
+      bad_grads = jax.tree.map(
+          lambda p: jnp.full_like(p, jnp.nan), nnx.state(model, nnx.Param)
+      )
+
+      # Step 0 (skipped): save_checkpoint(force=False) at step 0 is a no-op.
+      trainer.fwd_bwd(batch)
+      trainer.grad_accumulator.add(bad_grads)
+      trainer.update()
+      self.assertEqual(trainer.train_steps, 0)
+      trainer.save_checkpoint()
+      self.assertIsNone(trainer.checkpoint_manager.latest_step())
+      m0 = trainer.get_metrics()
+      self.assertEqual(m0.id, 1)
+      self.assertEqual(float(m0.scalar_metrics['step_skipped']), 1.0)
+
+      # Step 1 (finite): saves checkpoint at step 1, metric id 2.
+      trainer.fwd_bwd(batch)
+      trainer.update()
+      trainer.save_checkpoint()
+      m1 = trainer.get_metrics()
+      self.assertEqual(m1.id, 2)
+      self.assertEqual(float(m1.scalar_metrics['step_skipped']), 0.0)
+
+      # Step 2 (skipped): train_steps stays 1; save_checkpoint is a safe no-op,
+      # and metric id advances monotonically to 3.
+      trainer.grad_accumulator.add(bad_grads)
+      trainer.fwd_bwd(batch)
+      trainer.update()
+      self.assertEqual(trainer.train_steps, 1)
+      trainer.save_checkpoint()
+      m2 = trainer.get_metrics()
+      self.assertEqual(m2.id, 3)
+      self.assertEqual(float(m2.scalar_metrics['step_skipped']), 1.0)
+
+      # Step 3 (finite): saves checkpoint at step 2, metric id 4.
+      trainer.fwd_bwd(batch)
+      trainer.update()
+      self.assertEqual(trainer.train_steps, 2)
+      trainer.save_checkpoint()
+      m3 = trainer.get_metrics()
+      self.assertEqual(m3.id, 4)
+      self.assertEqual(float(m3.scalar_metrics['step_skipped']), 0.0)
+
+  def test_record_update_handles_non_fully_addressable_replicated_scalars(
+      self,
+  ):
+    model, _ = self._two_identical_models()
+    config = peft_trainer_v2.TrainingConfig(
+        eval_every_n_steps=1,
+        max_steps=4,
+        gradient_accumulation_steps=1,
+        skip_step_on_nan=True,
+    )
+    trainer = peft_trainer_v2.PeftTrainer(
+        model, optax.adamw(TEST_LEARNING_RATE), config
+    )
+    local_nan = jnp.asarray(jnp.nan, dtype=jnp.float32)
+    local_skip = jnp.asarray(True)
+    remote_nan = mock.MagicMock(spec=jax.Array)
+    remote_nan.is_fully_addressable = False
+    remote_nan.shape = ()
+    remote_nan.addressable_shards = [mock.MagicMock(data=local_nan)]
+    remote_skip = mock.MagicMock(spec=jax.Array)
+    remote_skip.is_fully_addressable = False
+    remote_skip.shape = ()
+    remote_skip.addressable_shards = [mock.MagicMock(data=local_skip)]
+
+    self.assertEqual(trainer._record_update(remote_nan, remote_skip), 0)
+    self.assertEqual(trainer._consecutive_skipped_steps, 1)
 
 class GradientAccumulatorTest(parameterized.TestCase):
 

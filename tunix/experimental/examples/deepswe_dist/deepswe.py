@@ -227,7 +227,7 @@ class DeepSWEEnv(swe_env.SWEEnv):
       job_id = os.environ["ORCHESTRATOR_ID"]
       logging.info(
           "Attaching DeepSWE SandboxFleet in rollout worker (job_id=%s,"
-          " num_generations=%d, warm_on_init=False, teardown_on_exit=False).",
+          " num_generations=%d, warm_on_init=False, teardown_on_exit=True).",
           job_id,
           num_generations,
       )
@@ -238,7 +238,7 @@ class DeepSWEEnv(swe_env.SWEEnv):
           scaffold=scaffold,
           job_id=job_id,
           warm_on_init=False,
-          teardown_on_exit=False,
+          teardown_on_exit=True,
       )
 
     super_kwargs = dict(kwargs)
@@ -310,76 +310,134 @@ class DeepSWEEnv(swe_env.SWEEnv):
           time.sleep(5 * (attempt + 1))
         else:
           raise
-    is_openhands = self.scaffold in openhands_template.OPENHANDS_SCAFFOLDS
-    if is_openhands:
-      from agent_sandbox_rl.adapters.openhands import make_handle_workspace  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]  # pytype: disable=import-error
-
-      ws_kwargs: dict[str, Any] = {}
-      if os.getenv("SANDBOX_SESSION_KEY"):
-        ws_kwargs["api_key"] = os.getenv("SANDBOX_SESSION_KEY")
-      if os.getenv("ROUTER_URL"):
-        ws_kwargs["router_url"] = os.getenv("ROUTER_URL")
-      if os.getenv("ROUTER_AUTH_TOKEN"):
-        ws_kwargs["router_auth_token"] = os.getenv("ROUTER_AUTH_TOKEN")
-      ws_kwargs["working_dir"] = os.getenv("OPENHANDS_WORKING_DIR", "/testbed")
-      self.workspace = make_handle_workspace(self.handle, **ws_kwargs)
-
-    cmd_files = None
-    if not is_openhands:
-      try:
-        cmd_files = r2egym_command_files()
-      except Exception:  # pylint: disable=broad-exception-caught
-        cmd_files = None
-    if is_openhands and self.handle is not None:
-      self.handle._target_container = sandbox_utils.EVAL_CONTAINER_NAME  # pylint: disable=protected-access
-      self.handle._defer_setup_env = True  # pylint: disable=protected-access
     try:
-      self.env = make_fleet_repo_env(
-          self.handle,
-          command_files=cmd_files,
-          step_timeout=self.step_timeout,
-          reward_timeout=self.reward_timeout,
-          verbose=self.verbose,
+      is_openhands = self.scaffold in openhands_template.OPENHANDS_SCAFFOLDS
+      if is_openhands:
+        from agent_sandbox_rl.adapters.openhands import make_handle_workspace  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]  # pytype: disable=import-error
+
+        ws_kwargs: dict[str, Any] = {}
+        if os.getenv("SANDBOX_SESSION_KEY"):
+          ws_kwargs["api_key"] = os.getenv("SANDBOX_SESSION_KEY")
+        if os.getenv("ROUTER_URL"):
+          ws_kwargs["router_url"] = os.getenv("ROUTER_URL")
+        if os.getenv("ROUTER_AUTH_TOKEN"):
+          ws_kwargs["router_auth_token"] = os.getenv("ROUTER_AUTH_TOKEN")
+        ws_kwargs["working_dir"] = os.getenv(
+            "OPENHANDS_WORKING_DIR", "/testbed"
+        )
+        self.workspace = make_handle_workspace(self.handle, **ws_kwargs)
+
+      cmd_files = None
+      if not is_openhands:
+        try:
+          cmd_files = r2egym_command_files()
+        except Exception:  # pylint: disable=broad-exception-caught
+          cmd_files = None
+      env_container = (
+          sandbox_utils.EVAL_CONTAINER_NAME
+          if is_openhands
+          else sandbox_utils.RUNTIME_CONTAINER_NAME
       )
-    finally:
       if is_openhands and self.handle is not None:
-        self.handle._target_container = sandbox_utils.RUNTIME_CONTAINER_NAME  # pylint: disable=protected-access
+        self.handle._defer_setup_env = True  # pylint: disable=protected-access
+      try:
+        self.env = make_fleet_repo_env(
+            self.handle,
+            command_files=cmd_files,
+            step_timeout=self.step_timeout,
+            reward_timeout=self.reward_timeout,
+            verbose=self.verbose,
+            container=env_container,
+        )
+      finally:
+        if is_openhands and self.handle is not None:
+          self.handle._defer_setup_env = False  # pylint: disable=protected-access
+      if is_openhands:
+        openhands_utils.setup_openhands_workspace(self.workspace, self.entry)
+      elif self.env is not None:
+        openhands_utils.hide_r2e_tests_for_rollout(self.env, self.entry)
+
+      if self.env is not None and hasattr(self.env, "compute_reward"):
+        orig_compute_reward = self.env.compute_reward
+        self.env.compute_reward = (
+            lambda *a, **kw: self._grade_in_fresh_container(
+                make_fleet_repo_env,
+                orig_compute_reward,
+                is_openhands,
+                *a,
+                **kw,
+            )
+        )
+    except BaseException:
+      self._rollback_acquired_handle(fleet)
+      raise
+
+  def _rollback_acquired_handle(self, fleet: Any) -> None:
+    """Releases `self.handle` and closes `self.env`/`self.workspace` on error."""
+    handle, self.handle = self.handle, None
+    if self.workspace is not None:
+      try:
+        self.workspace.close()
+      except Exception as close_err:  # pylint: disable=broad-exception-caught
+        logging.warning("[SWEEnv] Rollback workspace close note: %s", close_err)
+      self.workspace = None
+    if self.env is not None:
+      try:
+        self.env.close()
+      except Exception as env_err:  # pylint: disable=broad-exception-caught
+        logging.warning("[SWEEnv] Rollback env close note: %s", env_err)
+      self.env = None
+    if handle is not None:
+      try:
+        fleet.release(handle)
+      except Exception as release_err:  # pylint: disable=broad-exception-caught
+        logging.warning(
+            "[SWEEnv] Failed to release handle after init error: %s",
+            release_err,
+        )
+
+  def _grade_in_fresh_container(
+      self,
+      make_fleet_repo_env: Any,
+      orig_compute_reward: Any,
+      is_openhands: bool,
+      *args: Any,
+      **kwargs: Any,
+  ) -> float:
+    """Extracts the rollout patch and grades it in the fresh `eval` sidecar."""
+    rollout_target = self.workspace or self.env
+    base_commit = openhands_utils.resolve_base_commit(self.entry)
+    workspace_path = os.getenv("OPENHANDS_WORKING_DIR", "/testbed")
+    patch = openhands_utils.extract_agent_patch(
+        rollout_target,
+        base_commit=base_commit,
+        workspace_path=workspace_path,
+        timeout=float(self.reward_timeout),
+    )
+    openhands_utils.cleanup_rollout_container_processes(rollout_target)
+    if not patch or not patch.strip():
+      logging.info("[SWEEnv] Empty git patch extracted; returning reward 0.0.")
+      return 0.0
+    if is_openhands or self.handle is None:
+      eval_env = self.env
+      eval_compute_reward = orig_compute_reward
+    else:
+      self.handle._defer_setup_env = True  # pylint: disable=protected-access
+      try:
+        eval_env = make_fleet_repo_env(
+            self.handle,
+            command_files=None,
+            step_timeout=self.step_timeout,
+            reward_timeout=self.reward_timeout,
+            verbose=self.verbose,
+            container=sandbox_utils.EVAL_CONTAINER_NAME,
+        )
+      finally:
         self.handle._defer_setup_env = False  # pylint: disable=protected-access
-    if is_openhands:
-      sandbox_utils.set_runtime_container(
-          self.env, sandbox_utils.EVAL_CONTAINER_NAME
-      )
-      openhands_utils.setup_openhands_workspace(self.workspace, self.entry)
-    elif self.env is not None:
-      openhands_utils.hide_r2e_tests_for_rollout(self.env, self.entry)
-
-    if self.env is not None and hasattr(self.env, "compute_reward"):
-      orig_compute_reward = self.env.compute_reward
-
-      def _compute_reward_in_fresh_container(*args, **kwargs):
-        rollout_target = self.workspace or self.env
-        if self.workspace is None and self.env is not None:
-          sandbox_utils.set_runtime_container(
-              self.env, sandbox_utils.RUNTIME_CONTAINER_NAME
-          )
-        base_commit = openhands_utils.resolve_base_commit(self.entry)
-        workspace_path = os.getenv("OPENHANDS_WORKING_DIR", "/testbed")
-        patch = openhands_utils.extract_agent_patch(
-            rollout_target,
-            base_commit=base_commit,
-            workspace_path=workspace_path,
-            timeout=float(self.reward_timeout),
-        )
-        openhands_utils.cleanup_rollout_container_processes(rollout_target)
-        return openhands_utils.evaluate_patch_in_fresh_container(
-            self.env,
-            patch,
-            orig_compute_reward,
-            *args,
-            **kwargs,
-        )
-
-      self.env.compute_reward = _compute_reward_in_fresh_container
+      eval_compute_reward = eval_env.compute_reward
+    return openhands_utils.evaluate_patch_in_fresh_container(
+        eval_env, patch, eval_compute_reward, *args, **kwargs
+    )
 
   def _initial_observation(self) -> Any:
     if not self.env and not self.workspace:
@@ -490,6 +548,8 @@ class DeepSWEAgent(swe_agent.SWEAgent):
       use_fn_calling: bool = False,
       format_model_response: bool = False,
       scaffold: str = "r2egym",
+      enable_think: bool = True,
+      enable_task_tracker: bool = False,
   ):
     assert scaffold in (
         "r2egym",
@@ -498,7 +558,10 @@ class DeepSWEAgent(swe_agent.SWEAgent):
     ), f"Invalid scaffold: {scaffold}"
     is_openhands = scaffold in openhands_template.OPENHANDS_SCAFFOLDS
     if is_openhands and system_prompt is None:
-      system_prompt = openhands_template.OPENHANDS_SYSTEM_PROMPT
+      system_prompt = openhands_template.format_openhands_system_prompt(
+          enable_think=enable_think,
+          enable_task_tracker=enable_task_tracker,
+      )
     super().__init__(
         system_prompt=system_prompt,
         use_fn_calling=use_fn_calling,
@@ -627,10 +690,14 @@ class CodeActAgent(DeepSWEAgent):
       use_fn_calling: bool = False,
       format_model_response: bool = False,
       scaffold: str = "openhands",
+      enable_think: bool = True,
+      enable_task_tracker: bool = False,
   ):
     super().__init__(
         system_prompt=system_prompt,
         use_fn_calling=use_fn_calling,
         format_model_response=format_model_response,
         scaffold=scaffold,
+        enable_think=enable_think,
+        enable_task_tracker=enable_task_tracker,
     )

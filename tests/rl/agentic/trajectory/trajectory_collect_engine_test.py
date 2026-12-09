@@ -13,15 +13,15 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import threading
 import time
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax.numpy as jnp
 import numpy as np
-from tunix.dist_rl.trajectory import converter as converter_lib
-from tunix.dist_rl.trajectory import in_memory_store
 from tunix.perf.experimental import constants as perf_constants
 from tunix.perf.experimental import tracer as perf_tracer_v2
 from tunix.rl import packing
@@ -29,8 +29,11 @@ from tunix.rl.agentic import utils
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
+from tunix.rl.agentic.trajectory import router_replay_assembler
 from tunix.rl.agentic.trajectory import trajectory_collect_engine
 from tunix.rl.rollout import base_rollout
+from tunix.trajectory import converter as converter_lib
+from tunix.trajectory import in_memory_store
 
 RolloutOutput = base_rollout.RolloutOutput
 
@@ -308,7 +311,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_collect_with_tokenization(self, mock_convert):
     mock_convert.side_effect = [
-        ([301, 302], [1, 1]),  # env tokens 1
+        ([301, 302], [0, 0]),  # env tokens 1
     ]
     engine = trajectory_collect_engine.TrajectoryCollectEngine(
         agent=self.mock_agent,
@@ -330,7 +333,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         'prompt_tokens': np.array([101]),
         'prompt_length': 1,
         'conversation_tokens': np.array([201, 202, 301, 302, 203, 204]),
-        'conversation_masks': np.array([1, 1, 1, 1, 1, 1]),
+        'conversation_masks': np.array([1, 1, 0, 0, 1, 1]),
         'trajectory_reward': (
             3.5
         ),  # 1.0 + 2.0 + 0.5 (final reward from final_reward_fn)
@@ -523,7 +526,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
   def test_status_max_context_limit_reached(self, mock_convert):
     # 100 assistant + 100 env = 200 > 150. Should stop after 1 step.
     mock_convert.side_effect = [
-        ([1] * 100, [1] * 100),  # env tokens 1
+        ([1] * 100, [0] * 100),  # env tokens 1
     ]
     # Setup specific for this test
     self.mock_model_call.side_effect = [
@@ -870,6 +873,334 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     self.assertLen(result_traj.steps, 1)
     self.assertFalse(result_traj.steps[-1].done)
 
+  def test_pause_during_model_call_extends_episode_deadline(self):
+    async def run():
+      second_call_started = asyncio.Event()
+      release = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          second_call_started.set()
+          await release.wait()
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      engine.resume_budget()  # Resuming an unpaused budget is a no-op.
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await second_call_started.wait()
+      engine.pause_budget()
+      await asyncio.sleep(0.5)
+      # A repeated pause must not restart the paused interval.
+      engine.pause_budget()
+      await asyncio.sleep(0.5)  # 1.0 s paused in total: twice the budget.
+      engine.resume_budget()
+      await asyncio.sleep(0.1)  # The re-armed deadline must not fire.
+      release.set()
+      return await collect_task
+
+    result_traj = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.SUCCEEDED)
+    self.assertLen(result_traj.steps, 2)
+
+  def test_episode_deadline_still_applies_after_resume(self):
+    async def run():
+      second_call_started = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          second_call_started.set()
+          await asyncio.sleep(10)
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=1.0,
+      )
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await second_call_started.wait()
+      await asyncio.sleep(0.6)  # Spend most of the budget before pausing.
+      engine.pause_budget()
+      await asyncio.sleep(0.8)
+      self.assertFalse(collect_task.done())
+      engine.resume_budget()
+      resumed_at = time.perf_counter()
+      result = await collect_task
+      return result, time.perf_counter() - resumed_at
+
+    result_traj, after_resume_s = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    self.assertLen(result_traj.steps, 1)
+    self.assertFalse(result_traj.steps[-1].done)
+    # Only the unspent ~0.4 s of the 1.0 s budget runs after the pause, not a
+    # fresh full budget.
+    self.assertGreater(after_resume_s, 0.2)
+    self.assertLess(after_resume_s, 0.75)
+
+  def test_paused_time_accumulates_across_pauses(self):
+    async def run():
+      second_call_started = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          second_call_started.set()
+          await asyncio.sleep(10)
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await second_call_started.wait()
+      for _ in range(2):  # Two weight syncs, 0.8 s paused in total.
+        engine.pause_budget()
+        await asyncio.sleep(0.4)
+        engine.resume_budget()
+        await asyncio.sleep(0.02)
+      self.assertFalse(collect_task.done())
+      resumed_at = time.perf_counter()
+      result = await collect_task
+      return result, time.perf_counter() - resumed_at
+
+    result_traj, after_resume_s = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    # Both pauses are excluded, so most of the 0.5 s budget is still left.
+    self.assertGreater(after_resume_s, 0.3)
+
+  def test_turn_completing_while_paused_keeps_budget_for_env_step(self):
+    async def run():
+      second_call_started = asyncio.Event()
+      release = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          second_call_started.set()
+          await release.wait()
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await second_call_started.wait()
+      engine.pause_budget()
+      await asyncio.sleep(1.0)
+      # As in `RolloutManager.post_weight_sync`, the turn finishes and reaches
+      # env.step before the budget is resumed.
+      release.set()
+      result = await collect_task
+      engine.resume_budget()
+      return result
+
+    result_traj = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.SUCCEEDED)
+    self.assertLen(result_traj.steps, 2)
+    self.assertEqual(self.mock_env.step.call_count, 2)
+
+  def test_turn_zero_stays_exempt_after_pause_and_resume(self):
+    async def run():
+      first_call_started = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if not self.trajectory.steps:
+          first_call_started.set()
+          await asyncio.sleep(0.7)  # Outlasts the budget after resume.
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.3,
+      )
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await first_call_started.wait()
+      engine.pause_budget()
+      await asyncio.sleep(0.1)
+      engine.resume_budget()
+      return await collect_task
+
+    result_traj = asyncio.run(run())
+
+    # Turn 0 is never cut, even though resume re-arms budgets, so the
+    # trajectory keeps its first step; the spent budget then skips env.step.
+    self.assertLen(result_traj.steps, 1)
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    self.assertTrue(result_traj.steps[-1].done)
+    self.mock_env.step.assert_not_called()
+
+  def test_pause_before_episode_start_is_not_counted(self):
+    async def run():
+      first_call_started = asyncio.Event()
+      release = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if not self.trajectory.steps:
+          first_call_started.set()
+          await release.wait()
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      engine.pause_budget()
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await first_call_started.wait()
+      await asyncio.sleep(1.0)
+      engine.resume_budget()
+      release.set()
+      return await collect_task
+
+    result_traj = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.SUCCEEDED)
+    self.assertLen(result_traj.steps, 2)
+
+  def test_turn_entered_while_paused_waits_for_resume(self):
+    async def run():
+      loop = asyncio.get_running_loop()
+      second_call_started = asyncio.Event()
+      release = asyncio.Event()
+      engine = None
+
+      def env_step(action):
+        del action
+        if len(self.trajectory.steps) == 1:
+          # Pause lands mid-env.step, so the next turn starts while paused.
+          loop.call_soon_threadsafe(engine.pause_budget)
+          return ('obs1', 1.0, False, {})
+        return ('obs2', 2.0, True, {})
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          second_call_started.set()
+          await release.wait()
+        return self.mock_model_call(*args, **kwargs)
+
+      self.mock_env.step.side_effect = env_step
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await second_call_started.wait()
+      self.assertIsNotNone(engine._paused_since)
+      await asyncio.sleep(1.0)  # Twice the budget, all of it paused.
+      self.assertFalse(collect_task.done())
+      engine.resume_budget()
+      release.set()
+      return await collect_task
+
+    result_traj = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.SUCCEEDED)
+    self.assertLen(result_traj.steps, 2)
+
+  def test_pause_before_budget_start_is_clipped_to_start(self):
+    def slow_reset():
+      time.sleep(0.6)  # Paused the whole time, before the budget starts.
+      return ('initial_obs', {})
+
+    self.mock_env.reset.side_effect = slow_reset
+
+    async def run():
+      first_call_started = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          await asyncio.sleep(10)
+        else:
+          first_call_started.set()
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      engine.pause_budget()
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await first_call_started.wait()
+      engine.resume_budget()
+      resumed_at = time.perf_counter()
+      result = await collect_task
+      return result, time.perf_counter() - resumed_at
+
+    result_traj, after_resume_s = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    # The hanging second turn gets the 0.5 s budget, not 0.5 s plus the 0.6 s
+    # paused during env.reset.
+    self.assertGreater(after_resume_s, 0.3)
+    self.assertLess(after_resume_s, 0.9)
+
+  def test_pause_and_resume_during_reset_do_not_extend_budget(self):
+    loop_ref = []
+    engine_ref = []
+
+    def slow_reset():
+      # A whole weight sync lands during env.reset, before the budget starts.
+      loop_ref[0].call_soon_threadsafe(engine_ref[0].pause_budget)
+      time.sleep(0.6)
+      loop_ref[0].call_soon_threadsafe(engine_ref[0].resume_budget)
+      time.sleep(0.05)
+      return ('initial_obs', {})
+
+    self.mock_env.reset.side_effect = slow_reset
+
+    async def run():
+      first_call_started = asyncio.Event()
+
+      async def model_call(*args, **kwargs):
+        if self.trajectory.steps:
+          await asyncio.sleep(10)
+        else:
+          first_call_started.set()
+        return self.mock_model_call(*args, **kwargs)
+
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=model_call,
+          timeout=0.5,
+      )
+      loop_ref.append(asyncio.get_running_loop())
+      engine_ref.append(engine)
+      collect_task = asyncio.create_task(self._run_collect(engine))
+      await first_call_started.wait()
+      started_at = time.perf_counter()
+      result = await collect_task
+      return result, time.perf_counter() - started_at
+
+    result_traj, after_start_s = asyncio.run(run())
+
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    # The pre-start pause is not credited to the budget: ~0.5 s, not ~1.1 s.
+    self.assertGreater(after_start_s, 0.3)
+    self.assertLess(after_start_s, 0.9)
+
   def test_reset_timeout_raises(self):
     self.mock_env.reset.side_effect = lambda: time.sleep(0.5)
     default_engine = trajectory_collect_engine.TrajectoryCollectEngine(
@@ -925,7 +1256,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         ('obs1', 1.0, False, {}),  # Not done, so it hits max_steps
     ]
     mock_convert.side_effect = [
-        ([301], [1]),  # env tokens 1
+        ([301], [0]),  # env tokens 1
     ]
 
     engine = trajectory_collect_engine.TrajectoryCollectEngine(
@@ -965,7 +1296,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         ('obs1', 1.0, False, {}),
     ]
     mock_convert.side_effect = [
-        ([301], [1]),  # env tokens 1
+        ([301], [0]),  # env tokens 1
     ]
 
     engine = trajectory_collect_engine.TrajectoryCollectEngine(
@@ -983,8 +1314,8 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     self.mock_final_reward_fn.assert_called_once()
     self.assertFalse(self.mock_agent.trajectory.masked_out)
 
-    # Verify masks are NOT zeroed out
-    expected_masks = np.array([1, 1, 1])
+    # Verify masks are NOT zeroed out (assistant=1, env=0).
+    expected_masks = np.array([1, 1, 0])
     np.testing.assert_array_equal(
         token_data['conversation_masks'], expected_masks
     )
@@ -1040,7 +1371,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_token_mode_with_routed_experts(self, mock_convert):
     mock_convert.side_effect = [
-        ([301, 302, 303], [1, 1, 1]),  # env tokens 1
+        ([301, 302, 303], [0, 0, 0]),  # env tokens 1
     ]
     num_layers, top_k = 4, 2
     prompt_tokens = np.array([101, 102], dtype=np.int32)
@@ -1129,7 +1460,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_steps_mode_with_routed_experts(self, mock_convert):
     mock_convert.side_effect = [
-        ([301, 302, 303], [1, 1, 1]),  # env tokens 1
+        ([301, 302, 303], [0, 0, 0]),  # env tokens 1
     ]
     num_layers, top_k = 4, 2
     prompt_tokens = np.array([101, 102], dtype=np.int32)
@@ -1334,7 +1665,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_env_routed_experts_length_mismatch_raises_error(self, mock_convert):
     mock_convert.side_effect = [
-        ([301, 302, 303], [1, 1, 1]),  # env tokens len 3
+        ([301, 302, 303], [0, 0, 0]),  # env tokens len 3
     ]
     num_layers, top_k = 2, 2
     prompt_tokens = np.array([101, 102], dtype=np.int32)
@@ -1388,7 +1719,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
       self, mock_convert
   ):
     mock_convert.side_effect = [
-        ([301, 302, 303], [1, 1, 1]),  # env tokens (len 3)
+        ([301, 302, 303], [0, 0, 0]),  # env tokens (len 3)
     ]
     num_layers, top_k = 4, 2
     prompt_tokens = np.array([101, 102], dtype=np.int32)
@@ -1525,7 +1856,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
           store_routed_experts='yes',  # pyrefly: ignore[bad-argument-type]
       )
     mock_convert.side_effect = [
-        ([301, 302, 303], [1, 1, 1]),  # env tokens (len 3)
+        ([301, 302, 303], [0, 0, 0]),  # env tokens (len 3)
     ]
     outputs, _, _ = self._two_turn_routed_outputs()
     self.mock_model_call.side_effect = outputs
@@ -1562,7 +1893,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
       self, mock_convert
   ):
     mock_convert.side_effect = [
-        ([301, 302, 303], [1, 1, 1]),  # env tokens (len 3)
+        ([301, 302, 303], [0, 0, 0]),  # env tokens (len 3)
     ]
     outputs, turn0, turn1 = self._two_turn_routed_outputs()
     self.mock_model_call.side_effect = outputs
@@ -1693,7 +2024,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         )
         self.setUp()
         mock_convert.side_effect = [
-            ([301, 302, 303], [1, 1, 1]),
+            ([301, 302, 303], [0, 0, 0]),
         ]
         self.mock_model_call.side_effect = self._make_routed_model_call(
             [101, 102],
@@ -1855,7 +2186,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     base = np.array([[[0, 5, 255, 511]]], dtype=np.int16)
     for dt in (np.int32, np.int64, np.uint16):
       encoded, ep_enc, _, _ = (
-          trajectory_collect_engine.encode_turn_routed_experts(
+          router_replay_assembler.encode_turn_routed_experts(
               base.astype(dt), 'auto', None, None, None, ()
           )
       )
@@ -1867,7 +2198,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     base_k10 = np.array(
         [[[0, 5, 128, 255, 300, 400, 450, 500, 510, 511]]], dtype=np.int16
     )
-    encoded_k10, _, _, _ = trajectory_collect_engine.encode_turn_routed_experts(
+    encoded_k10, _, _, _ = router_replay_assembler.encode_turn_routed_experts(
         base_k10, 'auto', None, None, None, ()
     )
     self.assertEqual(encoded_k10.shape, (1, 1, 1, 13))
@@ -1893,7 +2224,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         ),
     ):
       with self.assertRaisesRegex(ValueError, err_regex):
-        trajectory_collect_engine.encode_turn_routed_experts(
+        router_replay_assembler.encode_turn_routed_experts(
             bad_arr, 'auto', None, None, None, ()
         )
 
@@ -1969,9 +2300,9 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
             ('obs3', 1.0, True, {}),
         ]
         mock_convert.side_effect = [
-            ([301, 302], [1, 1]),
-            ([303, 304], [1, 1]),
-            ([305, 306], [1, 1]),
+            ([301, 302], [0, 0]),
+            ([303, 304], [0, 0]),
+            ([305, 306], [0, 0]),
         ]
         self.mock_model_call.side_effect = self._make_routed_model_call(
             [101, 102],
@@ -2272,7 +2603,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_missing_routed_experts_after_routed_turn_raises(self, mock_convert):
     mock_convert.side_effect = [
-        ([301, 302, 303], [1, 1, 1]),
+        ([301, 302, 303], [0, 0, 0]),
     ]
     outputs, _, _ = self._two_turn_routed_outputs(second_routed=False)
     self.mock_model_call.side_effect = outputs
@@ -2408,7 +2739,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_trajectory_store_writes(self, mock_convert):
     mock_convert.side_effect = [
-        ([301, 302], [1, 1]),  # env tokens 1
+        ([301, 302], [0, 0]),  # env tokens 1
     ]
     self.mock_env.final_reward_fn = lambda: 0.5
     store = in_memory_store.InMemoryTrajectoryStore()
@@ -2520,7 +2851,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
       self, mock_convert
   ):
     mock_convert.side_effect = [
-        ([301, 302], [1, 1]),  # env tokens 1
+        ([301, 302], [0, 0]),  # env tokens 1
     ]
     store = in_memory_store.InMemoryTrajectoryStore()
     metadata = converter_lib.create_trajectory_metadata(
@@ -2591,7 +2922,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
   def test_collect_token_mode_uses_engine_policy_version_when_task_lacks_it(
       self, mock_convert
   ):
-    mock_convert.return_value = ([101], [1])
+    mock_convert.return_value = ([101], [0])
     self.mock_env.max_steps = 1
     self.mock_env.task = {'question': 'no_version_in_task'}
     engine = trajectory_collect_engine.TrajectoryCollectEngine(
@@ -2608,7 +2939,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
 
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_trajectory_store_masked_out_skips_final_reward(self, mock_convert):
-    mock_convert.return_value = ([101], [1])
+    mock_convert.return_value = ([101], [0])
     self.mock_env.max_steps = 1
     store = in_memory_store.InMemoryTrajectoryStore()
     metadata = converter_lib.create_trajectory_metadata(
@@ -2646,7 +2977,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_trajectory_store_writes_fallback_step_zero(self, mock_convert):
     mock_convert.side_effect = [
-        ([301, 302], [1, 1]),
+        ([301, 302], [0, 0]),
     ]
     store = in_memory_store.InMemoryTrajectoryStore()
     metadata = converter_lib.create_trajectory_metadata(
@@ -2672,7 +3003,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
 
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_close_called_when_one_step_raises_exception(self, mock_convert):
-    mock_convert.return_value = ([101], [1])
+    mock_convert.return_value = ([101], [0])
     store = in_memory_store.InMemoryTrajectoryStore()
     metadata = converter_lib.create_trajectory_metadata(
         traj_id='traj_err_close',
@@ -2701,7 +3032,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
   def test_close_called_when_collect_cancelled_sets_cancelled_status(
       self, mock_convert
   ):
-    mock_convert.return_value = ([101], [1])
+    mock_convert.return_value = ([101], [0])
     store = in_memory_store.InMemoryTrajectoryStore()
     metadata = converter_lib.create_trajectory_metadata(
         traj_id='traj_cancel_close',
@@ -2737,7 +3068,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_trajectory_store_errors_do_not_terminate_collect(self, mock_convert):
     mock_convert.side_effect = [
-        ([301, 302], [1, 1]),
+        ([301, 302], [0, 0]),
     ]
     store = in_memory_store.InMemoryTrajectoryStore()
     metadata = converter_lib.create_trajectory_metadata(
@@ -2846,9 +3177,9 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     self.assertEqual(null_info, {'truncated': True})
 
     mock_convert.side_effect = [
-        ([101], [1]),
+        ([101], [0]),
         ([301], [0]),
-        ([101], [1]),
+        ([101], [0]),
         ([302], [0]),
     ]
     truncated_grader = mock.Mock(return_value=1.0)
@@ -2984,6 +3315,81 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         )
       finally:
         trajectory_collect_engine.logging.set_verbosity(orig_verbosity)
+
+  def test_env_op_span_wraps_reset_and_step_exception(self):
+    spans: list[tuple[str, int | None, bool]] = []
+    self.mock_env.step.side_effect = RuntimeError('env boom')
+
+    @contextlib.contextmanager
+    def _span(op: str, turn: int | None):
+      ok = False
+      try:
+        yield
+        ok = True
+      finally:
+        spans.append((op, turn, ok))
+
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=self.mock_agent,
+        env=self.mock_env,
+        model_call=self.mock_model_call,
+        env_op_span=_span,
+    )
+    with self.assertRaisesRegex(RuntimeError, 'env boom'):
+      asyncio.run(self._run_collect(engine, mode='Trajectory'))
+
+    self.assertEqual(
+        spans,
+        [
+            ('env_reset', None, True),
+            ('env_step', 0, False),
+            ('env_close', None, True),
+        ],
+    )
+
+  def test_env_op_span_exits_with_not_ok_on_reset_timeout(self):
+    spans: list[tuple[str, int | None, bool]] = []
+    release_reset = threading.Event()
+    unblocked = [False]
+    self.addCleanup(release_reset.set)
+
+    @contextlib.contextmanager
+    def _span(op: str, turn: int | None):
+      ok = False
+      try:
+        yield
+        ok = True
+      finally:
+        spans.append((op, turn, ok))
+
+    def _slow_reset():
+      unblocked[0] = release_reset.wait(timeout=5.0)
+      return ('initial_obs', {})
+
+    self.mock_env.reset.side_effect = _slow_reset
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=self.mock_agent,
+        env=self.mock_env,
+        model_call=self.mock_model_call,
+        reset_timeout=0.05,
+        env_op_span=_span,
+    )
+
+    async def _run_and_release():
+      try:
+        await self._run_collect(engine, mode='Trajectory')
+      finally:
+        # Unblock `_slow_reset` before `asyncio.run()` drains the default
+        # executor so the test finishes in ~0.05s instead of waiting 5s.
+        release_reset.set()
+
+    with self.assertRaises(asyncio.TimeoutError):
+      asyncio.run(_run_and_release())
+    self.assertTrue(unblocked[0])
+    self.assertEqual(
+        spans,
+        [('env_reset', None, False), ('env_close', None, True)],
+    )
 
 
 class _FreshTextTokenizer:
@@ -3425,6 +3831,508 @@ class ExactTokenContinuityCollectTest(absltest.TestCase):
     # Total routed_experts length must be 3 + 11 = 14.
     self.assertEqual(result['routed_experts'].shape, (14, 2, 2))
     np.testing.assert_array_equal(result['routed_experts'][:3], init_routed[:3])
+
+
+class _FakeTokenizer:
+  """Minimal deterministic tokenizer fake for engine integration tests."""
+
+  def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+    del add_special_tokens
+    return [30 + idx for idx, _ in enumerate(text.split())] or [30]
+
+  def dedup_bos_ids(self, token_ids: list[int]) -> list[int]:
+    return list(token_ids)
+
+
+class _FakeChatParser:
+  """Minimal deterministic chat parser fake for engine integration tests."""
+
+  def parse(
+      self,
+      messages: list[dict[str, str]],
+      add_generation_prompt: bool = False,
+      is_first_msg: bool = False,
+  ) -> str:
+    del add_generation_prompt, is_first_msg
+    return ' '.join(m['content'] for m in messages)
+
+  def update_assistant_end_tokens(
+      self, tokens: np.ndarray
+  ) -> tuple[np.ndarray, int]:
+    return packing.as_token_ids(tokens), 0
+
+
+class _FakeDeviceArray:
+  """Non-NumPy array-like object whose `__array__` tracks host copies."""
+
+  def __init__(self, shape: tuple[int, ...]) -> None:
+    self.shape = shape
+    self.host_copy_calls = 0
+
+  def __array__(self, dtype=None) -> np.ndarray:
+    self.host_copy_calls += 1
+    return np.ones(self.shape, dtype=dtype or np.int16)
+
+
+class TrajectoryCollectEngineTitoIntegrationTest(parameterized.TestCase):
+  """Regression tests for `TrajectoryCollectEngine` <-> TITO/R3 components."""
+
+  def _make_agent_and_env(self):
+    agent = mock.create_autospec(
+        base_agent.ConversationAgentBase, instance=True
+    )
+    env = mock.create_autospec(base_environment.BaseTaskEnv, instance=True)
+    traj = agent_types.Trajectory(task={'q': 'test'})
+    history: list[dict[str, str]] = []
+    agent.trajectory = traj
+    agent.chat_completions = history
+
+    def _update_from_model(resp: str):
+      step = agent_types.Step(
+          model_response=resp, action=agent_types.Action(action=['act'])
+      )
+      traj.steps.append(step)
+      history.append({'role': 'assistant', 'content': resp})
+      return step
+
+    def _update_from_env(observation, reward, done, info):
+      if traj.steps:
+        traj.steps[-1].observation = observation
+        traj.steps[-1].reward = reward
+        traj.steps[-1].done = done
+        traj.steps[-1].info = info
+      history.append({'role': 'user', 'content': str(observation)})
+
+    def _reset():
+      traj.steps.clear()
+      history.clear()
+
+    agent.update_from_model.side_effect = _update_from_model
+    agent.update_from_env.side_effect = _update_from_env
+    agent.reset.side_effect = _reset
+    agent.get_current_step.side_effect = (
+        lambda: traj.steps[-1] if traj.steps else None
+    )
+
+    env.max_steps = 3
+    env.task = {'q': 'test'}
+    env.extra_kwargs = {}
+    env.final_reward_fn = None
+    env.reset.return_value = ('init_obs', {})
+    env.step.side_effect = [
+        ('obs1', 1.0, False, {}),
+        ('obs2', 2.0, True, {}),
+    ]
+    return agent, env, traj
+
+  def test_untracked_token_mode_preserves_assistant_turn_lengths(self):
+    agent, env, _ = self._make_agent_and_env()
+    outputs = [
+        RolloutOutput(
+            text=['r0'],
+            logits=None,
+            tokens=[np.array([10, 11], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array([[1]], dtype=np.int32),
+            logprobs=None,
+        ),
+        RolloutOutput(
+            text=['r1'],
+            logits=None,
+            tokens=[np.array([20, 21, 22], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array([[1]], dtype=np.int32),
+            logprobs=None,
+        ),
+    ]
+    output_iter = iter(outputs)
+
+    def _model_call(chat, env_arg=None, **kwargs):
+      del chat, env_arg, kwargs
+      return next(output_iter)
+
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=agent,
+        env=env,
+        model_call=_model_call,
+        tokenizer=None,
+        chat_parser=None,
+    )
+    result = asyncio.run(engine.collect(mode='Token'))
+    self.assertEqual(result['assistant_turn_lengths'], [2, 3])
+    self.assertEqual(engine._response_token_count, 5)
+
+  def test_untracked_engine_preserves_routed_experts_steps_and_prefill_store(
+      self,
+  ):
+    agent, env, _ = self._make_agent_and_env()
+    r0 = np.full((3, 2, 2), 4, dtype=np.int16)
+    r1 = np.full((2, 2, 2), 9, dtype=np.int16)
+    outputs = [
+        RolloutOutput(
+            text=['r0'],
+            logits=None,
+            tokens=[np.array([10, 11], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array([[1]], dtype=np.int32),
+            logprobs=None,
+            routed_experts=[r0],
+        ),
+        RolloutOutput(
+            text=['r1'],
+            logits=None,
+            tokens=[np.array([20], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array([[1]], dtype=np.int32),
+            logprobs=None,
+            routed_experts=[r1],
+        ),
+    ]
+    seen_prompt_starts: list[int | None] = []
+    output_iter = iter(outputs)
+
+    def _model_call(chat, env_arg=None, **kwargs):
+      del chat, env_arg
+      seen_prompt_starts.append(kwargs.get('routed_experts_prompt_start'))
+      return next(output_iter)
+
+    store = in_memory_store.InMemoryTrajectoryStore()
+    meta = converter_lib.create_trajectory_metadata(
+        traj_id='untracked_r3',
+        extra={'group_id': 'g1'},
+    )
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=agent,
+        env=env,
+        model_call=_model_call,
+        tokenizer=None,
+        chat_parser=None,
+        trajectory_store=store,
+        metadata=meta,
+        store_routed_experts=True,
+    )
+    steps = asyncio.run(engine.collect(mode='Steps'))
+    self.assertEqual(seen_prompt_starts, [None, 3])
+    self.assertLen(steps, 2)
+    np.testing.assert_array_equal(steps[0]['assistant_routed_experts'], r0)
+    np.testing.assert_array_equal(steps[1]['assistant_routed_experts'], r1)
+    stored = store.get_trajectories(['untracked_r3'])['untracked_r3']
+    self.assertEqual(stored.steps[1].prefill_start, 0)
+    self.assertEqual(stored.steps[3].prefill_start, 3)
+
+  def test_untracked_engine_rejects_inconsistent_routed_experts(self):
+    agent, env, _ = self._make_agent_and_env()
+    outputs = iter([
+        RolloutOutput(
+            text=['r0'],
+            logits=None,
+            tokens=[np.array([10], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array([[1]], dtype=np.int32),
+            logprobs=None,
+            routed_experts=[np.ones((2, 2, 2), dtype=np.int16)],
+        ),
+        RolloutOutput(
+            text=['r1'],
+            logits=None,
+            tokens=[np.array([20], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array([[1]], dtype=np.int32),
+            logprobs=None,
+            routed_experts=None,
+        ),
+    ])
+
+    def _model_call(chat, env_arg=None, **kwargs):
+      del chat, env_arg, kwargs
+      return next(outputs)
+
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=agent,
+        env=env,
+        model_call=_model_call,
+        tokenizer=None,
+        chat_parser=None,
+    )
+    with self.assertRaisesRegex(ValueError, 'no routed_experts at turn 1'):
+      asyncio.run(engine.collect(mode='Steps'))
+
+  @parameterized.named_parameters(
+      ('tracked_zero', 0, True),
+      ('tracked_negative', -3, True),
+      ('untracked_zero', 0, False),
+  )
+  def test_engine_tolerates_non_positive_max_response_length(
+      self, max_response_length: int, tracked: bool
+  ):
+    agent, env, _ = self._make_agent_and_env()
+    called = False
+
+    def _model_call(chat, env_arg=None, **kwargs):
+      nonlocal called
+      del chat, env_arg, kwargs
+      called = True
+      raise AssertionError('model_call must not run when budget <= 0')
+
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=agent,
+        env=env,
+        model_call=_model_call,
+        max_response_length=max_response_length,
+        tokenizer=_FakeTokenizer() if tracked else None,
+        chat_parser=_FakeChatParser() if tracked else None,
+    )
+    result = asyncio.run(engine.collect(mode='Token'))
+    self.assertFalse(called)
+    self.assertEqual(result['status'], 'MAX_CONTEXT_LIMIT_REACHED')
+    self.assertEqual(result['assistant_turn_lengths'], [])
+
+  @parameterized.named_parameters(
+      ('echo_mismatch', [1, 10, 11, 999], 2, 'differs from recorded history'),
+      ('missing_routed', [1, 10, 11, 30], None, 'no routed_experts at turn 1'),
+      (
+          'bad_routed_len',
+          [1, 10, 11, 30],
+          0,
+          'Mismatch between captured env_routed_experts length',
+      ),
+  )
+  def test_echo_and_routing_errors_do_not_mutate_agent_or_encode(
+      self,
+      turn1_echo: list[int],
+      turn1_routed_len: int | None,
+      err_regex: str,
+  ):
+    r0 = np.ones((3, 2, 2), dtype=np.int16)
+    turn1_routed = (
+        None
+        if turn1_routed_len is None
+        else np.ones((turn1_routed_len, 2, 2), dtype=np.int16)
+    )
+    agent, env, traj = self._make_agent_and_env()
+    outputs = iter([
+        RolloutOutput(
+            text=['r0'],
+            logits=None,
+            tokens=[np.array([10, 11], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array([[1]], dtype=np.int32),
+            prompt_lengths=np.array([1], dtype=np.int32),
+            logprobs=[np.ones(2, dtype=np.float32)],
+            routed_experts=[r0],
+        ),
+        RolloutOutput(
+            text=['r1'],
+            logits=None,
+            tokens=[np.array([20], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array([turn1_echo], dtype=np.int32),
+            prompt_lengths=np.array([len(turn1_echo)], dtype=np.int32),
+            logprobs=[np.ones(1, dtype=np.float32)],
+            routed_experts=(
+                None if turn1_routed is None else [turn1_routed]
+            ),
+        ),
+    ])
+
+    def _model_call(chat, env_arg=None, **kwargs):
+      del chat, env_arg, kwargs
+      return next(outputs)
+
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=agent,
+        env=env,
+        model_call=_model_call,
+        tokenizer=_FakeTokenizer(),
+        chat_parser=_FakeChatParser(),
+    )
+    with mock.patch.object(
+        router_replay_assembler.RouterReplayAssembler,
+        'encode_pure',
+        wraps=router_replay_assembler.RouterReplayAssembler.encode_pure,
+        autospec=True,
+    ) as spy_encode:
+      with self.assertRaisesRegex(ValueError, err_regex):
+        asyncio.run(engine.collect(mode='Token'))
+
+    self.assertEqual(spy_encode.call_count, 1)
+    self.assertEqual(agent.update_from_model.call_count, 1)
+    self.assertLen(traj.steps, 1)
+    self.assertLen(agent.chat_completions, 3)
+
+  def test_commit_turn_validation_error_does_not_mutate_agent(self):
+    agent, env, traj = self._make_agent_and_env()
+    outputs = iter([
+        RolloutOutput(
+            text=['r0'],
+            logits=None,
+            tokens=[np.array([10, 11], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array([[1]], dtype=np.int32),
+            prompt_lengths=np.array([1], dtype=np.int32),
+            logprobs=[np.ones(2, dtype=np.float32)],
+        ),
+        RolloutOutput(
+            text=['r1'],
+            logits=None,
+            tokens=[np.array([20, 21], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array(
+                [[1, 10, 11, 30]], dtype=np.int32
+            ),
+            prompt_lengths=np.array([4], dtype=np.int32),
+            logprobs=[np.ones(1, dtype=np.float32)],  # shape (1,) != (2,)
+        ),
+    ])
+
+    def _model_call(chat, env_arg=None, **kwargs):
+      del chat, env_arg, kwargs
+      return next(outputs)
+
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=agent,
+        env=env,
+        model_call=_model_call,
+        tokenizer=_FakeTokenizer(),
+        chat_parser=_FakeChatParser(),
+    )
+    with self.assertRaisesRegex(ValueError, 'sampled_logprobs shape'):
+      asyncio.run(engine.collect(mode='Token'))
+
+    self.assertEqual(agent.update_from_model.call_count, 1)
+    self.assertLen(traj.steps, 1)
+    self.assertLen(agent.chat_completions, 3)
+
+  @parameterized.named_parameters(
+      (
+          'zero_copy_device_array',
+          (0, 2, 2),
+          'Mismatch between captured env_routed_experts length',
+      ),
+      ('zero_dim_rejected', (), 'at least 1 dimension'),
+  )
+  def test_tracked_routing_bounds_check_avoids_event_loop_copy(
+      self, turn1_shape: tuple[int, ...], err_regex: str
+  ):
+    r0 = np.ones((3, 2, 2), dtype=np.int16)
+    device_arr = _FakeDeviceArray(turn1_shape)
+    agent, env, _ = self._make_agent_and_env()
+    outputs = iter([
+        RolloutOutput(
+            text=['r0'],
+            logits=None,
+            tokens=[np.array([10, 11], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array([[1]], dtype=np.int32),
+            prompt_lengths=np.array([1], dtype=np.int32),
+            logprobs=[np.ones(2, dtype=np.float32)],
+            routed_experts=[r0],
+        ),
+        RolloutOutput(
+            text=['r1'],
+            logits=None,
+            tokens=[np.array([20], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array(
+                [[1, 10, 11, 30]], dtype=np.int32
+            ),
+            prompt_lengths=np.array([4], dtype=np.int32),
+            logprobs=[np.ones(1, dtype=np.float32)],
+            routed_experts=[device_arr],  # pyrefly: ignore[bad-argument-type]
+        ),
+    ])
+
+    def _model_call(chat, env_arg=None, **kwargs):
+      del chat, env_arg, kwargs
+      return next(outputs)
+
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=agent,
+        env=env,
+        model_call=_model_call,
+        tokenizer=_FakeTokenizer(),
+        chat_parser=_FakeChatParser(),
+    )
+    with self.assertRaisesRegex(ValueError, err_regex):
+      asyncio.run(engine.collect(mode='Token'))
+    self.assertEqual(device_arr.host_copy_calls, 0)
+
+  def test_init_defers_suffix_probe_and_validates_max_response_length(self):
+    agent, env, _ = self._make_agent_and_env()
+    parser = mock.Mock(spec=_FakeChatParser)
+    parser.update_assistant_end_tokens.side_effect = lambda toks: (
+        packing.as_token_ids(toks),
+        0,
+    )
+    trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=agent,
+        env=env,
+        model_call=lambda *a, **kw: None,  # pyrefly: ignore[bad-argument-type]
+        tokenizer=_FakeTokenizer(),
+        chat_parser=parser,
+    )
+    parser.update_assistant_end_tokens.assert_not_called()
+
+    for bad_max_len in (True, False, 1.5, -1.5, '10'):
+      with self.assertRaisesRegex(ValueError, 'max_response_length'):
+        trajectory_collect_engine.TrajectoryCollectEngine(
+            agent=agent,
+            env=env,
+            model_call=lambda *a, **kw: None,  # pyrefly: ignore[bad-argument-type]
+            max_response_length=bad_max_len,  # pyrefly: ignore[bad-argument-type]
+        )
+
+  def test_tracked_turn_closes_suffix_even_when_assistant_msg_missing(self):
+    agent, env, traj = self._make_agent_and_env()
+
+    def _update_without_chat_append(resp: str):
+      step = agent_types.Step(
+          model_response=resp, action=agent_types.Action(action=['act'])
+      )
+      traj.steps.append(step)
+      return step
+
+    agent.update_from_model.side_effect = _update_without_chat_append
+    env.step.side_effect = [('obs1', 1.0, False, {}), ('obs2', 2.0, True, {})]
+
+    class _SuffixParser(_FakeChatParser):
+
+      def update_assistant_end_tokens(
+          self, tokens: np.ndarray
+      ) -> tuple[np.ndarray, int]:
+        arr = packing.as_token_ids(tokens)
+        return np.concatenate([arr, np.array([99], dtype=np.int32)]), 1
+
+    seen_prompts: list[np.ndarray | None] = []
+    outputs = iter([
+        RolloutOutput(
+            text=['r0'],
+            logits=None,
+            tokens=[np.array([10, 11], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array([[1]], dtype=np.int32),
+            prompt_lengths=np.array([1], dtype=np.int32),
+            logprobs=[np.ones(2, dtype=np.float32)],
+        ),
+        RolloutOutput(
+            text=['r1'],
+            logits=None,
+            tokens=[np.array([20], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array(
+                [[1, 10, 11, 99, 30, 30]], dtype=np.int32
+            ),
+            prompt_lengths=np.array([6], dtype=np.int32),
+            logprobs=[np.ones(1, dtype=np.float32)],
+        ),
+    ])
+
+    def _model_call(chat, env_arg=None, **kwargs):
+      del chat, env_arg
+      seen_prompts.append(kwargs.get('prompt_token_ids'))
+      return next(outputs)
+
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=agent,
+        env=env,
+        model_call=_model_call,
+        tokenizer=_FakeTokenizer(),
+        chat_parser=_SuffixParser(),
+    )
+    result = asyncio.run(engine.collect(mode='Token'))
+    np.testing.assert_array_equal(seen_prompts[1], [1, 10, 11, 99, 30, 30])
+    np.testing.assert_array_equal(
+        result['conversation_tokens'], [10, 11, 99, 30, 30, 20, 99]
+    )
+    np.testing.assert_array_equal(
+        result['conversation_masks'], [1, 1, 0, 0, 0, 1, 0]
+    )
 
 
 if __name__ == '__main__':

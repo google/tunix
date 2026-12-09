@@ -17,7 +17,9 @@
 The TPU worker nodes in this directory (trainer, rollout, and the optional
 reference inference node) host the models. This process registers them with
 `ClusterOrchestrator` and runs `StandardRLProgram`, built from the same resolved
-config (`resolve_config.DistHyperParameters`) as the workers.
+config (`resolve_config.DistHyperParameters`) as the workers. With
+`run_mode: eval` it runs `EvalProgram` on the rollout workers instead, which
+evaluates the weights they serve and needs no trainer.
 
 There is no per-task code here. A task is selected by config keys shared with
 the agentic `tunix.cli` path:
@@ -45,18 +47,19 @@ Run via the distributed runtime, e.g.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
 import importlib
 import logging
+import os
 import pickle
 import signal
 import symtable
 import threading
 import time
 import tokenize
-from typing import TypeAlias
+from typing import Any, TypeAlias
 
 import grain
 import jax
@@ -67,14 +70,15 @@ from tunix.dist_rl.distributed.runtime import context as runtime_context
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.orchestrator import batch_assembly
+from tunix.dist_rl.orchestrator import eval_program
 from tunix.dist_rl.orchestrator import orchestrator as cluster_orchestrator
 from tunix.dist_rl.orchestrator import rl_program
-from tunix.dist_rl.trajectory import store as trajectory_store_lib
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
-from tunix.rl import algorithm_config
-from tunix.rl import reward_manager
+from tunix.rl.algo import algorithm_config
+from tunix.rl.algo import reward_manager
 from tunix.sft import metrics_logger as metrics_logger_lib
+from tunix.trajectory import store as trajectory_store_lib
 
 # Lower bound for the worker RPC deadline derived from the weight-sync phase
 # timeouts when `cluster_config.rpc_timeout_s` is null.
@@ -179,10 +183,11 @@ def build_metrics_logging_options(
     hp: Resolved distributed RL configuration.
 
   Returns:
-    The metrics logger options, with the resolved config logged to W&B; None
-    when `rl_training_config.metrics_logging_options` is null, so the program
-    creates no metrics backends and logs no trajectories unless
-    `dist_training_config.trajectory_log_dir` is set.
+    The metrics logger options, with the resolved config attached as
+    `run_config` (preserving all `backend_kwargs` entries, including `None`
+    disable signals); None when `rl_training_config.metrics_logging_options`
+    is null, so the program creates no metrics backends and logs no
+    trajectories unless `dist_training_config.trajectory_log_dir` is set.
   """
   options = hp.obtain_training_config_dict("rl_training_config")[
       "metrics_logging_options"
@@ -194,9 +199,15 @@ def build_metrics_logging_options(
         "rl_training_config.metrics_logging_options must be a mapping or"
         f" null, got {options!r}."
     )
+  backend_kwargs = metrics_logger_lib.validate_backend_kwargs(
+      options.backend_kwargs,
+      key_prefix="rl_training_config.metrics_logging_options.backend_kwargs",
+      null_label="null",
+  )
   return dataclasses.replace(
       options,
-      backend_kwargs={"wandb": {"config": resolve_config.plain_config(hp)}},
+      backend_kwargs=backend_kwargs,
+      run_config=resolve_config.plain_config(hp),
   )
 
 
@@ -262,10 +273,11 @@ def resolve_weight_sync_timeouts(
   return phase_timeouts, rpc_timeout_s
 
 
-def load_prompt_items(
+def load_task_records(
     hp: resolve_config.DistHyperParameters,
+    data_config: Mapping[str, Any],
 ) -> grain.MapDataset[dict[str, object]]:
-  """Loads the task records from `data_module` as endless rollout prompt items.
+  """Loads the task records from `data_module` as rollout prompt items.
 
   `data_module` provides `create_dataset(**data_config) -> grain.MapDataset`, as
   in the agentic `tunix.cli` path. Each record is a mapping with a `prompt`, an
@@ -276,17 +288,16 @@ def load_prompt_items(
   Environments build the model's first turn from `metadata.env_config`, so
   `prompt` only fills `RolloutRequest.prompt` (`""` is fine).
 
-  The dataset repeats indefinitely, and an upstream `shuffle` reshuffles each
-  epoch. `StandardRLProgram` stops dispatching after `max_steps` and stamps each
-  item's `prompt_id` and `max_response_length`. The dataset and its first record
-  are checked here, so a missing module or a malformed dataset fails before the
-  orchestrator waits for workers.
+  The dataset and its first record are checked here, so a missing module or a
+  malformed dataset fails before the orchestrator waits for workers.
 
   Args:
     hp: Resolved distributed RL configuration.
+    data_config: Keyword arguments of `create_dataset`, a config section
+      (`HyperParameters.config_mapping`).
 
   Returns:
-    The prompt items, repeated indefinitely.
+    The prompt items, one per task record.
 
   Raises:
     ValueError: If `data_module` is empty, `task_name` is whitespace-only or
@@ -304,9 +315,7 @@ def load_prompt_items(
   default_task_name = str(hp.config["task_name"])
   if default_task_name and not default_task_name.strip():
     raise ValueError("task_name must be non-empty.")
-  dataset = data_lib.get_dataset_from_module(
-      data_module, **hp.config_mapping("data_config")
-  )
+  dataset = data_lib.get_dataset_from_module(data_module, **data_config)
   if not isinstance(dataset, grain.MapDataset):
     raise TypeError(
         f"data_module {data_module!r} returned a {type(dataset).__name__};"
@@ -376,7 +385,47 @@ def load_prompt_items(
 
   prompt_items = dataset.map(to_prompt_item)
   _ = prompt_items[0]  # Checks the record format before the run starts.
-  return prompt_items.repeat()
+  return prompt_items
+
+
+def load_prompt_items(
+    hp: resolve_config.DistHyperParameters,
+) -> grain.MapDataset[dict[str, object]]:
+  """Loads the training prompt items: the task records, repeated endlessly.
+
+  An upstream `shuffle` reshuffles each epoch. `StandardRLProgram` stops
+  dispatching after `max_steps` and stamps each item's `prompt_id` and
+  `max_response_length`.
+
+  Args:
+    hp: Resolved distributed RL configuration.
+
+  Returns:
+    The prompt items of `data_config` (see `load_task_records`), repeated
+    indefinitely.
+  """
+  return load_task_records(hp, hp.config_mapping("data_config")).repeat()
+
+
+def load_eval_prompt_items(
+    hp: resolve_config.DistHyperParameters,
+) -> grain.MapDataset[dict[str, object]]:
+  """Loads the evaluation prompt items: one pass over the evaluation dataset.
+
+  Args:
+    hp: Resolved distributed RL configuration.
+
+  Returns:
+    The prompt items of `data_config` with `eval_config.data_config` merged
+    over it (see `load_task_records`).
+  """
+  return load_task_records(
+      hp,
+      {
+          **hp.config_mapping("data_config"),
+          **hp.config_mapping("eval_config")["data_config"],
+      },
+  )
 
 
 # Optional `prompt_items_context(hp, prompt_items)` that a task's dotted-module
@@ -444,7 +493,8 @@ def required_workers(
   `cluster_config.rollout_replicas` otherwise (one on `target: local`). Any
   remaining rollout replicas register in the background after startup begins.
   The reference inference worker is only needed for a KL penalty
-  (`agentic_grpo_config.beta != 0`).
+  (`agentic_grpo_config.beta != 0`). An evaluation (`run_mode: eval`) needs
+  rollout workers only.
 
   Args:
     hp: Resolved distributed RL configuration.
@@ -456,12 +506,17 @@ def required_workers(
   num_rollouts = int(cluster["rollout_replicas"])
   min_rollouts = cluster["min_rollout_replicas"]
   beta = float(hp.config_mapping("agentic_grpo_config")["beta"])
+  if hp.config["run_mode"] == "eval":
+    num_actors = num_references = 0
+  else:
+    num_actors = 1
+    num_references = 1 if beta != 0.0 else 0
   return {
-      datatypes.Role.ACTOR: 1,
+      datatypes.Role.ACTOR: num_actors,
       datatypes.Role.ROLLOUT: (
           int(min_rollouts) if min_rollouts is not None else num_rollouts
       ),
-      datatypes.Role.REFERENCE: 1 if beta != 0.0 else 0,
+      datatypes.Role.REFERENCE: num_references,
   }
 
 
@@ -472,6 +527,7 @@ def create_cluster(
 ) -> cluster_orchestrator.ClusterOrchestrator:
   """Creates the `ClusterOrchestrator`; the workers register in `run_program`."""
   ft = hp.config_mapping("cluster_config")["fault_tolerance"]
+  ws = hp.config_mapping("weight_sync_config")
   budget = ft["poll_retry_budget_s"]
   ratio = ft["min_active_rollout_ratio"]
   return cluster_orchestrator.ClusterOrchestrator(
@@ -485,6 +541,7 @@ def create_cluster(
           min_active_rollout_ratio=None if ratio is None else float(ratio),
           min_active_rollout_grace_s=float(ft["min_active_rollout_grace_s"]),
       ),
+      weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
   )
 
 
@@ -529,8 +586,9 @@ def wait_for_workers(
     *,
     rpc_timeout_s: float,
     config_sha256: str,
+    min_workers: Mapping[datatypes.Role | str, int] | None = None,
 ) -> None:
-  """Registers the workers announced through `discovery` until `required_workers(hp)` are up.
+  """Registers workers through `discovery` until `min_workers` are up.
 
   A worker whose config fingerprint differs from `config_sha256` is rejected:
   its registration fails, and while this waits, so does the wait. A worker
@@ -543,10 +601,11 @@ def wait_for_workers(
     rpc_timeout_s: Deadline for worker RPCs.
     config_sha256: The orchestrator's config fingerprint
       (`node_utils.log_resolved_config`); every worker must match it.
+    min_workers: Workers per role to wait for; `required_workers(hp)` if None.
 
   Raises:
     ValueError: If a worker resolved a different config.
-    TimeoutError: If `required_workers(hp)` do not register within
+    TimeoutError: If `min_workers` do not register within
       `cluster_config.init_timeout_s`.
   """
   rejected: list[ValueError] = []
@@ -567,7 +626,8 @@ def wait_for_workers(
     )
 
   discovery.on_register(register)
-  min_workers = required_workers(hp)
+  if min_workers is None:
+    min_workers = required_workers(hp)
   init_timeout_s = hp.config_mapping("cluster_config")["init_timeout_s"]
   deadline = (
       None
@@ -603,6 +663,31 @@ def wait_for_workers(
   logging.info("Registered workers: %s", cluster.registry.infos())
 
 
+@contextlib.contextmanager
+def _keeping_signal_handlers() -> Iterator[None]:
+  """Restores the SIGINT, SIGTERM and SIGHUP handlers on exit.
+
+  The programs create an `AsyncTrajectoryLogger`, whose `__init__` installs its
+  own `SIG_DFL`+`os.kill` handlers for those signals on the main thread. The
+  active handlers must stay: `managed_cluster_teardown` owns SIGTERM, and
+  `run_program` flushes `program.close()` on unwind.
+
+  Yields:
+    None.
+  """
+  signals = (
+      (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+      if threading.current_thread() is threading.main_thread()
+      else ()
+  )
+  saved_handlers = [(sig, signal.getsignal(sig)) for sig in signals]
+  try:
+    yield
+  finally:
+    for sig, handler in saved_handlers:
+      signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
+
 def build_program(
     hp: resolve_config.DistHyperParameters,
     *,
@@ -635,17 +720,7 @@ def build_program(
   grpo = hp.config_mapping("agentic_grpo_config")
   raw_max_span = grpo["max_version_span"]
   max_version_span = int(raw_max_span) if raw_max_span is not None else None
-  # `StandardRLProgram` creates `AsyncTrajectoryLogger`, whose `__init__`
-  # installs its own `SIG_DFL`+`os.kill` handlers for SIGINT/SIGTERM/SIGHUP on
-  # the main thread. Restore the active handlers (`managed_cluster_teardown`
-  # owns SIGTERM; `run_program` flushes `program.close()` on unwind).
-  signals = (
-      (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-      if threading.current_thread() is threading.main_thread()
-      else ()
-  )
-  saved_handlers = [(sig, signal.getsignal(sig)) for sig in signals]
-  try:
+  with _keeping_signal_handlers():
     return rl_program.StandardRLProgram(
         algo_config=algo_config,
         dataset=prompt_items,
@@ -670,15 +745,91 @@ def build_program(
             hp.config_mapping("dist_training_config")["precompile_trainer"]
         ),
     )
-  finally:
-    for sig, handler in saved_handlers:
-      signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
+
+def _eval_trajectory_log_dir(
+    hp: resolve_config.DistHyperParameters,
+    metrics_logging_options: metrics_logger_lib.MetricsLoggerOptions | None,
+) -> str:
+  """Returns where an evaluation logs its attempts, or "" for nowhere.
+
+  The `eval` subdirectory of the directory training logs its trajectories to
+  (see `_trajectory_log_dir`), so the two never mix.
+
+  Args:
+    hp: Resolved distributed RL configuration.
+    metrics_logging_options: Metrics logging, or None when no metrics are
+      logged.
+  """
+  log_dir = _trajectory_log_dir(hp)
+  if log_dir is None:
+    if metrics_logging_options is None or not metrics_logging_options.log_dir:
+      return ""
+    log_dir = os.path.join(metrics_logging_options.log_dir, "trajectories")
+  return os.path.join(log_dir, "eval") if log_dir else ""
+
+
+def build_eval_program(
+    hp: resolve_config.DistHyperParameters,
+    *,
+    reward_fns: Sequence[reward_manager.RewardFn],
+    prompt_items: Iterable[dict[str, object]],
+    metrics_logging_options: metrics_logger_lib.MetricsLoggerOptions | None,
+) -> eval_program.EvalProgram:
+  """Builds the `EvalProgram` from the configuration.
+
+  Evaluation shares the training settings except those in `eval_config`. As
+  in training, `agentic_grpo_config.max_concurrency` limits each rollout
+  worker, so that many attempts per worker are in flight at a time. The
+  result is logged at `eval_config.checkpoint_step`, the step of the
+  checkpoint the rollout workers loaded, or at step 0 without a checkpoint.
+
+  Args:
+    hp: Resolved distributed RL configuration.
+    reward_fns: Orchestrator-side reward functions (`reward_functions`).
+    prompt_items: The evaluation prompt items (see `load_eval_prompt_items`
+      and `PromptItemsContext`).
+    metrics_logging_options: Metrics logging (see
+      `build_metrics_logging_options`), or None to log no metrics.
+
+  Returns:
+    The evaluation program.
+  """
+  eval_config = hp.config_mapping("eval_config")
+  grpo = hp.config_mapping("agentic_grpo_config")
+  attempts = int(eval_config["attempts_per_prompt"])
+  checkpoint_step = eval_config["checkpoint_step"]
+  with _keeping_signal_handlers():
+    return eval_program.EvalProgram(
+        prompt_items=prompt_items,
+        config=eval_program.EvalConfig(
+            attempts_per_prompt=attempts,
+            max_in_flight_attempts=int(grpo["max_concurrency"])
+            * int(hp.config_mapping("cluster_config")["rollout_replicas"]),
+            max_response_length=int(
+                hp.config_mapping("rollout_config")["total_generation_steps"]
+            ),
+        ),
+        # Only the reward mode applies to an evaluation; the GRPO settings
+        # (and `GRPOConfig`'s group size of at least 2) do not.
+        algo_config=algorithm_config.AlgorithmConfig(
+            reward_mode=str(grpo["reward_mode"]),
+            num_generations=attempts,
+        ),
+        reward_fns=reward_fns,
+        step=0 if checkpoint_step is None else int(checkpoint_step),
+        fail_on_failed_attempts=bool(eval_config["fail_on_failed_attempts"]),
+        metrics_logging_options=metrics_logging_options,
+        trajectory_log_dir=_eval_trajectory_log_dir(
+            hp, metrics_logging_options
+        ),
+    )
 
 
 def run_program(
     hp: resolve_config.DistHyperParameters,
     cluster: cluster_orchestrator.ClusterOrchestrator,
-    program: rl_program.StandardRLProgram,
+    program: rl_program.RLProgram,
     *,
     discovery: runtime_context.DiscoveryContext,
     rpc_timeout_s: float,
@@ -692,7 +843,7 @@ def run_program(
   Args:
     hp: Resolved distributed RL configuration.
     cluster: Cluster orchestrator to run on.
-    program: The RL program to run.
+    program: The program to run: training or evaluation.
     discovery: Discovery API the workers register through.
     rpc_timeout_s: Deadline for worker RPCs.
     config_sha256: The orchestrator's config fingerprint (see
@@ -710,13 +861,17 @@ def run_program(
         config_sha256=config_sha256,
     )
     logging.info("Bringing up remote workers...")
-    cluster.bring_up_workers(dummy_data=None)
-    logging.info(
-        "Workers ready: %s. Running StandardRLProgram...",
-        [info.worker_id for info in cluster.registry.infos()],
+    cluster.bring_up_workers(
+        dummy_data=None,
+        trainer_setup=program.trainer_setup(),
     )
-    # `StandardRLProgram` stops after its own `max_steps`; `run` takes no step
-    # count.
+    logging.info(
+        "Workers ready: %s. Running %s...",
+        [info.worker_id for info in cluster.registry.infos()],
+        type(program).__name__,
+    )
+    # The program stops by itself (`StandardRLProgram` after its `max_steps`);
+    # `run` takes no step count.
     cluster.run(program=program, bring_up=False)
   except BaseException:
     logging.exception("The orchestrator run failed.")
@@ -730,9 +885,9 @@ def _pin_control_plane_to_cpu() -> None:
   """Defaults the control-plane JAX platform to CPU.
 
   The orchestrator's imports still load JAX transitively (e.g. through
-  `tunix.rl.algo_core`). On `cluster_config.target: local` it shares the host
-  with the trainer and rollout nodes, so an unpinned JAX would claim the TPUs
-  those nodes own.
+  `tunix.rl.algo.algo_core`). On `cluster_config.target: local` it shares the
+  host with the trainer and rollout nodes, so an unpinned JAX would claim the
+  TPUs those nodes own.
 
   JAX reads `JAX_PLATFORMS` when it is imported, so an explicitly set value is
   already in `jax.config` and is kept. Must run before any JAX backend use.
@@ -746,7 +901,7 @@ def _pin_control_plane_to_cpu() -> None:
 def main(
     argv: list[str], context: runtime_context.ProcessContext | None = None
 ) -> None:
-  """Runs the distributed GRPO orchestrator for the configured task.
+  """Runs the orchestrator for the configured task: training or evaluation.
 
   Args:
     argv: `override_config_file=...` and `section.key=value` overrides.
@@ -771,11 +926,14 @@ def main(
   # workers: the checks that need no download first, then the dataset, its
   # context and the tokenizer, then the program itself.
   weight_sync_timeouts, rpc_timeout_s = resolve_weight_sync_timeouts(hp)
+  evaluating = hp.config["run_mode"] == "eval"
   algo_config = build_grpo_config(hp)
   reward_fns = hp.obtain_reward_fn()
   node_utils.setup_otel_metrics(hp, "orchestrator", worker_id_str=None)
   metrics_logging_options = build_metrics_logging_options(hp)
-  prompt_items = load_prompt_items(hp)
+  prompt_items = (
+      load_eval_prompt_items(hp) if evaluating else load_prompt_items(hp)
+  )
   prompt_items_context = load_prompt_items_context(hp)
   pad_id, eos_id = node_utils.pad_and_eos_ids(node_utils.load_hf_tokenizer(hp))
 
@@ -792,15 +950,24 @@ def main(
         if prompt_items_context is None
         else prompt_items_context(hp, prompt_items)
     ) as items:
-      program = build_program(
-          hp,
-          algo_config=algo_config,
-          reward_fns=reward_fns,
-          pad_id=pad_id,
-          eos_id=eos_id,
-          prompt_items=items,
-          trajectory_store=cluster.trajectory_store,
-          metrics_logging_options=metrics_logging_options,
+      program = (
+          build_eval_program(
+              hp,
+              reward_fns=reward_fns,
+              prompt_items=items,
+              metrics_logging_options=metrics_logging_options,
+          )
+          if evaluating
+          else build_program(
+              hp,
+              algo_config=algo_config,
+              reward_fns=reward_fns,
+              pad_id=pad_id,
+              eos_id=eos_id,
+              prompt_items=items,
+              trajectory_store=cluster.trajectory_store,
+              metrics_logging_options=metrics_logging_options,
+          )
       )
       result = run_program(
           hp,
@@ -811,6 +978,9 @@ def main(
           config_sha256=config_sha256,
       )
 
+  if evaluating:
+    # `EvalProgram` logged its result.
+    return
   if result is None:
     logging.info("=== GRPO run finished without a completed step ===")
     return

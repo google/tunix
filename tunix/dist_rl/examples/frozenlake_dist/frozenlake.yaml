@@ -91,6 +91,12 @@ data_config:
   # overriding `batch_size`, also set `limit` to 150 x `batch_size`.
   limit: 9600
   grid_size_range: [2, 9]
+# `run_mode=eval`: 512 maps generated from another seed than the training maps.
+eval_config:
+  data_config:
+    seed: 1234
+    size: 512
+    limit: null
 
 batch_size: 64
 rl_training_config:

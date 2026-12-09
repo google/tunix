@@ -33,7 +33,7 @@ model_config: &base_model_config
   # Not supported yet: the resolver rejects any value but null. LoRA always
   # initializes with seed 0.
   # TODO(noghabi): Seed the LoRA init (and the model init, once the trainer
-  # loads through `tunix.cli`'s `create_model`) and rollout sampling from it.
+  # loads through `tunix.cli`'s `create_model`) from it.
   rng_seed: null
   dtype: "float32"
   load_dtype: "float32"
@@ -97,6 +97,42 @@ num_train_epochs: null
 train_fraction: null
 num_test_batches: null
 
+################################## EVALUATION ##################################
+# What the run does: "train", or "eval" to evaluate without training. An
+# eval run takes the training run's config plus `run_mode=eval`. It starts
+# the orchestrator and the rollout workers only (no trainer, no reference
+# inference worker), and resolves `weight_sync_config.mode` to "none",
+# `cluster_config.run_inference_node` to false, and
+# `rollout_config.temperature` to `eval_config.temperature`.
+run_mode: "train"
+# What an evaluation does differently from training; read with
+# `run_mode: eval` only. Everything else is shared with training: the turn
+# limit, `rollout_config.total_generation_steps`, `top_p`, `top_k`, the
+# environment, the model, and the metrics and trajectory logging (the
+# attempts are logged under `<trajectory log dir>/eval`).
+eval_config:
+  # Merged over `data_config` for the evaluation dataset, e.g.
+  # `{split: "test"}`; `data_module` is shared.
+  data_config: {}
+  # Rollouts per prompt. More than one needs `temperature` above 0.
+  attempts_per_prompt: 1
+  # Sampling temperature of the evaluation rollouts; 0 is greedy.
+  temperature: 0.0
+  # The training checkpoint to evaluate, one per run: each rollout worker
+  # loads `<checkpoint_dir>/<checkpoint_step>` when it starts, and the result
+  # is logged at step `checkpoint_step`. Set both or neither. With neither,
+  # the run evaluates the weights the rollout workers start with (the base
+  # model) and logs the result at step 0. Only a MaxText `inprocess_vllm`
+  # rollout (`rollout_model_config.model_source: maxtext`) can load a
+  # checkpoint, and only a MaxText trainer's.
+  checkpoint_dir: ""
+  checkpoint_step: null
+  # Whether the run fails, after logging the result, when an attempt ended on
+  # a system error (the episode raised, the environment hung, or it was
+  # cancelled). Such attempts count as reward 0 and are logged as warnings
+  # either way.
+  fail_on_failed_attempts: true
+
 ############################### Training Config ###############################
 rl_training_config:
   max_steps: 1
@@ -121,6 +157,7 @@ rl_training_config:
     # is set or `dist_training_config.trajectory_logging` is false.
     log_dir: ""
     flush_every_n_steps: 1
+    backend_kwargs: {}
   profiler_options:
     log_dir: "/tmp/profiling"
     skip_first_n_steps: 1
@@ -130,6 +167,7 @@ rl_training_config:
   # max_seq_tokens_per_device.
   max_seq_token_per_tpu: null
   max_segments_per_packed_row: null
+  skip_step_on_nan: false
   # Defaults to `batch_size` when null.
   mini_batch_size: null
   train_micro_batch_size: 1
@@ -163,11 +201,16 @@ rollout_config:
   temperature: 1.0
   top_p: 1.0
   top_k: -1
+  # Base random seed (non-negative integer) for the rollout sampler; each
+  # rollout replica derives an independent 32-bit seed via
+  # `tunix.common.configs.replica_seed` (`seed % 2**32` for replica 0).
+  seed: 42
   # Comma-separated token ids or token strings that end a generation, e.g.
   # "151645,151643" for Qwen3. When empty, generation stops on the tokenizer's
   # EOS token only, and the rollout cannot tell a finished response from a
   # truncated one. Each task YAML sets it for its model.
   eos_tokens: ""
+  num_logprobs: 1
 
 ############################### Other RL Config ###############################
 rollout_engine: "inprocess_vllm"
@@ -176,13 +219,14 @@ vllm_config:
   # (`gpu_memory_utilization` is not set); `inprocess_vllm` uses 0.5.
   hbm_utilization: null
   tpu_backend_type: "jax"
-  # Start the rollout from random weights instead of loading the checkpoint.
-  # Null means true exactly when `weight_sync_config.mode` is "raiden", whose
-  # bootstrap sync loads the trainer's weights before step 0; otherwise a
-  # non-MaxText rollout loads the checkpoint. An explicit true requires
-  # "raiden"; only `rollout_engine: inprocess_vllm` reads it. A MaxText rollout
-  # (`rollout_model_config.model_source: maxtext`) never loads the checkpoint,
-  # so it always needs "raiden".
+  # Start the rollout from random weights instead of loading the checkpoint
+  # (`rollout_engine: inprocess_vllm` only). Null resolves to true when
+  # `weight_sync_config.mode` is "raiden", "fs", or "basic" (whose bootstrap
+  # sync loads the trainer's weights before step 0); otherwise a non-MaxText
+  # rollout loads the checkpoint. An explicit true requires "raiden", "fs", or
+  # "basic". A MaxText rollout (`rollout_model_config.model_source: maxtext`)
+  # needs "raiden", "none" with `maxtext_config.load_parameters_path`, or
+  # `run_mode: eval` with a checkpoint.
   init_with_random_weights: null
   enable_prefix_caching: false
   async_scheduling: false
@@ -220,6 +264,10 @@ vllm_config:
 chat_parser_config:
   type: "raw"
   enable_thinking: false
+  # Optional reasoning effort forwarded to `Qwen38ChatTemplateParser`
+  # ("xhigh", "medium", or "low"; null keeps the parser default). Requires
+  # `type: "auto"`, `enable_thinking: true`, and a Qwen3.8 model parser.
+  reasoning_effort: null
 
 # Registered names of the task's agent and environment (see `registry_module`).
 # Each task YAML sets them.
@@ -277,6 +325,9 @@ agentic_grpo_config:
   max_turns: 8
   overlong_filter: false
   use_rollout_logps: true
+  score_centering: false
+  score_centering_top_k: 128
+  score_centering_eps: 1.0e-6
 
 ############################# Reward Fns #############################
 verl_compatible: false
@@ -328,9 +379,10 @@ dist_training_config:
 
 weight_sync_config:
   # Weight synchronization transport mode ("none", "in_memory", "raiden", "fs",
-  # or "nccl"). "fs" selects disaggregated file/object-store staged weight sync,
-  # orthogonal to checkpoint serialization format ("orbax" vs "safetensors") and
-  # storage backend ("gcs" gs://, "GOOGLE_INTERNAL_STOAGE_PATH" /GOOGLE_INTERNAL_STOAGE_PATH/, or "local" POSIX paths via epath).
+  # "basic", or "nccl"). "fs" stages checkpoint weights through a shared
+  # `staging_dir` (gs:// or filesystem path) and needs
+  # `rollout_engine: inprocess_vllm`. "basic" stages whole canonical HF tensors
+  # in host RAM and streams them over TCP.
   mode: "none"
   use_weight_converter: true
   prefuse_moe_weights: true
@@ -356,6 +408,15 @@ weight_sync_config:
     # applies them.
     broadcast_k: 64
     multi_numa: false
+    # Whether Raiden destinations pipeline incoming transfers directly to device
+    # HBM (`true`, default) or buffer in host staging DRAM (`false`) so H2H
+    # transfer overlaps with rollout generation and H2D is deferred until after
+    # pre_weight_sync. Setting `false` requires `weight_sync_config.mode:
+    # "raiden"`.
+    auto_h2d: true
+  # Staging directory (gs:// or filesystem path) the trainer writes each round's
+  # safetensors to when `mode` is "fs"; must be empty for other modes.
+  staging_dir: ""
 
 trajectory_store_config:
   enable: false
@@ -374,10 +435,20 @@ otel_config:
   # Empty with `enable: true`: the collector that `launch.sh otel` deploys on
   # k8s (`http://<cluster_config.k8s.otel_id>:<cluster_config.ports.otel>`), or
   # `http://localhost:<cluster_config.ports.otel>` on local.
-  # `cluster_config.target: external` requires an explicit value.
+  # `cluster_config.target: external` requires an explicit value (or
+  # `export_dir`).
   endpoint: ""
-  # Keep in sync with `otel_setup.DEFAULT_EXPORT_INTERVAL_MS` / `_TIMEOUT_S`.
+  # Set `false` to opt out of rotated JSONL export (including the colocated
+  # `<trajectory_store_config.dir>/<run_id>/otel` default).
+  export_jsonl: true
+  # GCS URI (`gs://...`) or local directory for rotated immutable JSONL chunks
+  # (`events_*.jsonl`, `metrics_*.jsonl`). Empty with `enable: true`,
+  # `export_jsonl: true`, and a file-backed `trajectory_store_config` defaults
+  # to `<trajectory_store_config.dir>/<run_id>/otel`.
+  export_dir: ""
+  # Keep in sync with `otel_setup.DEFAULT_EXPORT_INTERVAL_MS` / `_JSONL_FLUSH_INTERVAL_MS` / `_TIMEOUT_S`.
   export_interval_ms: 10000
+  jsonl_flush_interval_ms: 60000
   export_timeout_s: 5.0
   # Cloud Monitoring dashboard the orchestrator links to at startup, filtered
   # to `cluster_config.run_id`. Set both or neither.
@@ -447,9 +518,12 @@ cluster_config:
   #   `DIST_RL_WORKER_PORT` environment variable instead; the launcher assigns
   #   one to each worker.
   # - `env`: extra `KEY: "VALUE"` string environment variables (`local.sh` and
-  #   `k8s.sh`; rejected on `target: external`). Rejects config-backed library
-  #   vars, `T_*`/`M_*` overrides, and worker identity vars; logged in resolved
-  #   configs, so omit credentials.
+  #   `k8s.sh`, applied after launcher defaults so `LIBTPU_INIT_ARGS` replaces
+  #   `local.sh`'s chip-bounds flags; rejected on `target: external`). Rejects
+  #   credentials (`TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `CREDENTIALS`,
+  #   `KEY`, and `_*` suffixes; nodes log the resolved config), config-backed
+  #   and launcher-managed vars (library/cache/device/sandbox/`OTEL_*`), and
+  #   `T_*`/`M_*` overrides.
   # - `memory`: `request` and `limit` of the process's container, as Kubernetes
   #   quantities (e.g. "48G"); an empty value sets none. Only `k8s.sh` applies
   #   them: to the orchestrator, and to a trainer or rollout whose template is
@@ -489,8 +563,8 @@ cluster_config:
     # deploys on k8s.
     otel: 4317
   # Pathways deployment of a trainer or rollout. Only `k8s.sh` applies these,
-  # to the roles whose template is `jobset.pathways.yaml`; `trainer` applies to
-  # the trainer only.
+  # to the roles whose template is `jobset.pathways.yaml`; `trainer` and
+  # `rollout` apply to that role only.
   pathways:
     server_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server:latest"
     proxy_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/proxy_server:latest"
@@ -511,7 +585,8 @@ cluster_config:
       limit: ""
     gcs_scratch_location: "gs://cloud-pathways-staging/tmp"
     # Extra `KEY: "VALUE"` environment variables of the pathways-worker
-    # containers, e.g. `LIBTPU_INIT_ARGS`.
+    # containers, e.g. `LIBTPU_INIT_ARGS`. Rejects credential variables (nodes
+    # log the resolved config and `k8s.sh` embeds them in JobSet manifests).
     worker_env: {}
     # Extra arguments of the pathways-proxy container, separated by spaces.
     proxy_extra_args: ""
@@ -541,6 +616,13 @@ cluster_config:
         bucket: ""
         mount_path: "/gcs/ckpt"
         mount_options: "implicit-dirs,metadata-cache:negative-ttl-secs:0"
+    # Settings `k8s.sh` applies to the rollout's Pathways template alone.
+    rollout:
+      # Sets `ENABLE_PATHWAYS_PERSISTENCE` on the rollout, so the TPU workers
+      # read a plain Zarr v2 scanned checkpoint (e.g.
+      # `eval_config.checkpoint_dir` / `checkpoint_step`) directly instead of
+      # staging it through the rollout container's memory.
+      persistence: false
   local:
     auto_detect_devices: false
     download_model_weights: true
@@ -581,14 +663,15 @@ cluster_config:
     # lineage event logs to it, set `otel_config.enable=true` when launching.
     otel_id: ""
     cpu_machine: "n2-standard-64"
-    # Orchestrator node pool. Empty selects the node by `cpu_machine`.
+    # Orchestrator node pool (only for `orchestrator.jobset_yaml: jobset.cpu.yaml`).
+    # Empty selects the node by `cpu_machine`.
     cpu_nodepool: ""
     # Container image for the trainer/rollout pods; required for target=k8s
     # (`k8s.sh` fails fast when empty). Example launchers set it.
     tunix_image: ""
-    # Compute Engine reservation the TPU pods of a `jobset.*.yaml` trainer or
-    # rollout must run on; empty sets none. A `leaderworkerset.*.yaml` rollout
-    # does not take it.
+    # Compute Engine reservation the TPU pods of a `jobset.*.yaml` orchestrator,
+    # trainer, or rollout must run on; empty sets none. A
+    # `leaderworkerset.*.yaml` rollout does not take it.
     tpu_reservation: ""
     # Fail-fast restarts for the trainer and rollout JobSets: a failed pod fails
     # its Job instead of restarting in place, and JobSet recreates the whole
@@ -605,9 +688,10 @@ cluster_config:
     # worker templates (`leaderworkerset.*.yaml` is not deleted by gang
     # teardown).
     teardown_gang_on_exit: false
-    # tpu7x dynamic slicing for the trainer and rollout JobSets (needs
-    # `jobset.*.yaml` worker templates). `head_nodepool` (requires
-    # `use_dynamic_slicing`) pins the Pathways head pod to a node pool.
+    # tpu7x dynamic slicing for the TPU orchestrator, trainer, and rollout
+    # JobSets (needs `jobset.*.yaml` worker templates). `head_nodepool`
+    # (requires `use_dynamic_slicing`) pins the Pathways head pod to a node
+    # pool.
     use_dynamic_slicing: false
     head_nodepool: ""
     # Without `use_dynamic_slicing`, the Pathways head pod runs on a pw-node
@@ -629,6 +713,16 @@ cluster_config:
       rollout_gcs_dir: ""
       bucket: ""
       save: true
+    orchestrator:
+      # "jobset.cpu.yaml" (CPU node selected by `cpu_nodepool`/`cpu_machine`) or
+      # "jobset.tpu.orchestrator.yaml" (single-host 4-chip TPU node such as
+      # `tpu7x:2x2x1` running CPU-only with `JAX_PLATFORMS=cpu` for high RAM and
+      # high-bandwidth NICs).
+      jobset_yaml: "jobset.cpu.yaml"
+      # Single-host 4-chip TPU slice when `jobset_yaml` is
+      # `jobset.tpu.orchestrator.yaml` (e.g. "tpu7x:2x2x1"); must be empty with
+      # `jobset.cpu.yaml`.
+      tpu_slice: ""
     trainer:
       jobset_yaml: "jobset.pathways.yaml"
       tpu_slice: "tpuv5e:4x4"

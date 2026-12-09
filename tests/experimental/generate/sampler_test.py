@@ -21,9 +21,11 @@ from absl.testing import absltest
 from flax import nnx
 import jax.numpy as jnp
 import numpy as np
+from tunix.common import configs as common_configs
 from tunix.experimental.generate import request as request_lib
 from tunix.experimental.generate import sampler as sampler_lib
 from tunix.experimental.generate import testing_utils
+from tunix.experimental.generate import utils
 from tunix.generate import tokenizer_adapter
 
 
@@ -35,7 +37,8 @@ def run_on_engine(
 ) -> request_lib.EngineResponse:
   """Returns the output a fresh engine produces for `prompt`."""
   engine = testing_utils.make_engine(
-      testing_utils.PagedSumTransformer(offset=offset)
+      testing_utils.PagedSumTransformer(offset=offset),
+      eos_token_ids=frozenset({testing_utils.WhitespaceTokenizer().eos_id()}),
   )
   prompt_token_ids = (
       [int(t) for t in prompt.split()]
@@ -51,23 +54,84 @@ def run_on_engine(
   return outputs[0]
 
 
+class _NoEosTokenizer:
+  """Whitespace tokenizer with no EOS token id."""
+
+  def __init__(self):
+    self._base = testing_utils.WhitespaceTokenizer()
+
+  def encode(self, text: str) -> list[int]:
+    return self._base.encode(text)
+
+  def decode(self, ids: list[int]) -> str:
+    return self._base.decode(ids)
+
+  def bos_id(self) -> int | None:
+    return self._base.bos_id()
+
+  def eos_id(self) -> int | None:
+    return None
+
+  def pad_id(self) -> int:
+    return self._base.pad_id()
+
+
 class _SamplerTests(absltest.TestCase):
   """Tests shared by both modes. Subclasses set `server_mode`."""
 
   server_mode: bool
 
   def make_sampler(
-      self, engine=None, tokenizer=None, **kwargs
+      self,
+      transformer: nnx.Module | None = None,
+      *,
+      tokenizer=None,
+      max_model_len: int | None = 24,
+      max_prompt_length: int = 16,
+      max_tokens_to_generate: int = 8,
+      max_top_k: int = 4,
+      return_logprobs: bool = False,
+      return_logits: bool = False,
+      num_top_logprobs: int = 0,
+      eos_tokens: list[int] | None = None,
+      server_submission_threshold: int = 0,
+      server_submission_timeout_s: float = 0.0,
+      mesh=None,
   ) -> sampler_lib.Sampler:
-    sampler = sampler_lib.Sampler(
-        engine or testing_utils.make_engine(),
-        tokenizer
-        or tokenizer_adapter.TokenizerAdapter(
-            testing_utils.WhitespaceTokenizer()
-        ),
-        server_mode=self.server_mode,
-        **kwargs,
+    device_mesh = mesh if mesh is not None else testing_utils.mesh()
+    rollout_config = common_configs.RolloutConfig(
+        max_prompt_length=max_prompt_length,
+        max_tokens_to_generate=max_tokens_to_generate,
+        top_k=max_top_k,
+        eos_tokens=eos_tokens,
+        return_logprobs=return_logprobs,
+        return_logits=return_logits,
+        rollout_vanilla_v2_server_mode=self.server_mode,
+        rollout_vanilla_v2_server_mode_submission_threshold=server_submission_threshold,
+        rollout_vanilla_v2_server_mode_submission_timeout_s=server_submission_timeout_s,
+        rollout_vanilla_v2_num_top_logprobs=num_top_logprobs,
+        rollout_vanilla_v2_kv_cache_page_size=testing_utils.PAGE_SIZE,
+        rollout_vanilla_v2_max_num_seqs=4,
+        rollout_vanilla_v2_max_num_batched_tokens=32,
+        rollout_vanilla_v2_chunked_prefill_length=32,
     )
+    with mock.patch.object(
+        utils,
+        'resolve_max_device_size_gib',
+        return_value=64 * testing_utils.GIB_PER_PAGE,
+        autospec=True,
+    ):
+      sampler = sampler_lib.Sampler(
+          transformer
+          if transformer is not None
+          else testing_utils.PagedSumTransformer(),
+          tokenizer
+          if tokenizer is not None
+          else testing_utils.WhitespaceTokenizer(),
+          rollout_config=rollout_config,
+          mesh=device_mesh,
+          max_model_len=max_model_len,
+      )
     self.addCleanup(sampler.stop)
     return sampler
 
@@ -139,8 +203,7 @@ class _SamplerTests(absltest.TestCase):
 
   def test_pad_output_right_pads_generated_tokens(self):
     # EOS=6 stops generation early ('1 5' -> [6], '1 2' -> [3, 6]).
-    engine = testing_utils.make_engine(eos_token_ids=frozenset({6}))
-    sampler = self.make_sampler(engine)
+    sampler = self.make_sampler(eos_tokens=[6])
 
     output = sampler(['1 5', '1 2'], max_generation_steps=4, pad_output=True)
 
@@ -150,10 +213,9 @@ class _SamplerTests(absltest.TestCase):
     )
 
   def test_return_logits_and_logprobs(self):
-    engine = testing_utils.make_engine(
-        eos_token_ids=frozenset({6}), return_logits=True, return_logprobs=True
+    sampler = self.make_sampler(
+        eos_tokens=[6], return_logits=True, return_logprobs=True
     )
-    sampler = self.make_sampler(engine)
 
     unpadded = sampler(
         ['1 5', '1 2'],
@@ -205,6 +267,69 @@ class _SamplerTests(absltest.TestCase):
     )
     self.assertEqual(responses[0].logprobs.shape, (1,))
 
+  def test_returns_the_engine_top_logprobs(self):
+    sampler = self.make_sampler(
+        eos_tokens=[6], return_logprobs=True, num_top_logprobs=2
+    )
+
+    output = sampler(
+        ['1 5', '1 2'],
+        max_generation_steps=4,
+        pad_output=True,
+        return_logprobs=True,
+    )
+
+    assert output.topk_token_ids is not None
+    assert output.topk_logprobs is not None
+    self.assertEqual(
+        [ids.shape for ids in output.topk_token_ids], [(1, 2), (2, 2)]
+    )
+    self.assertEqual(
+        [logps.shape for logps in output.topk_logprobs], [(1, 2), (2, 2)]
+    )
+    # The greedy sampled token is the most likely one.
+    assert output.logprobs is not None
+    for tokens, logprobs, ids, logps in zip(
+        output.tokens,
+        output.logprobs,
+        output.topk_token_ids,
+        output.topk_logprobs,
+    ):
+      num_tokens = ids.shape[0]
+      np.testing.assert_array_equal(ids[:, 0], tokens[:num_tokens])
+      np.testing.assert_allclose(logps[:, 0], logprobs[:num_tokens], rtol=1e-5)
+
+  def test_generate_returns_the_engine_top_logprobs(self):
+    sampler = self.make_sampler(return_logprobs=True, num_top_logprobs=2)
+
+    (response,) = sampler.generate([
+        testing_utils.make_request(
+            'a', [1, 5], max_tokens=2, return_logprobs=True
+        )
+    ])
+
+    num_tokens = len(response.token_ids)
+    assert response.topk_token_ids is not None
+    assert response.topk_logprobs is not None
+    assert response.logprobs is not None
+    self.assertEqual(response.topk_token_ids.shape, (num_tokens, 2))
+    self.assertEqual(response.topk_logprobs.shape, (num_tokens, 2))
+    # The greedy sampled token is the most likely one.
+    np.testing.assert_array_equal(
+        response.topk_token_ids[:, 0], response.token_ids
+    )
+    np.testing.assert_allclose(
+        response.topk_logprobs[:, 0], response.logprobs, rtol=1e-5
+    )
+
+  def test_no_num_top_logprobs_returns_no_top_logprobs(self):
+    sampler = self.make_sampler(return_logprobs=True)
+
+    output = sampler('1 2', max_generation_steps=2, return_logprobs=True)
+
+    self.assertIsNone(output.topk_token_ids)
+    self.assertIsNone(output.topk_logprobs)
+
   def test_concurrent_calls_all_resolve(self):
     sampler = self.make_sampler()
     prompts = [f'{i + 1} {i + 2}' for i in range(4)]
@@ -222,9 +347,9 @@ class _SamplerTests(absltest.TestCase):
       self.assertEqual(output.tokens[0].tolist(), expected.token_ids.tolist())
 
   def test_mesh_is_the_engine_mesh(self):
-    engine = testing_utils.make_engine()
+    mesh = testing_utils.mesh()
 
-    self.assertEqual(self.make_sampler(engine).mesh, engine.mesh)
+    self.assertEqual(self.make_sampler(mesh=mesh).mesh, mesh)
 
   def test_update_params_installs_the_new_weights(self):
     sampler = self.make_sampler()
@@ -302,9 +427,9 @@ class _SamplerTests(absltest.TestCase):
 
   def test_unseeded_calls_on_the_same_prompt_sample_independently(self):
     sampler = self.make_sampler(
-        testing_utils.make_engine(
-            testing_utils.UniformTransformer(), max_top_k=-1
-        )
+        testing_utils.UniformTransformer(),
+        tokenizer=_NoEosTokenizer(),
+        max_top_k=-1,
     )
 
     def sample(_):
@@ -332,7 +457,7 @@ class _SamplerTests(absltest.TestCase):
 
   def test_exposes_transformer_and_state(self):
     transformer = testing_utils.PagedSumTransformer(offset=2.5)
-    sampler = self.make_sampler(testing_utils.make_engine(transformer))
+    sampler = self.make_sampler(transformer)
 
     np.testing.assert_array_equal(
         nnx.state(sampler.transformer)['offset'].value, 2.5
@@ -380,6 +505,35 @@ class _SamplerTests(absltest.TestCase):
     )
 
 
+  def test_default_max_model_len_uses_rollout_config_sum(self):
+    sampler = self.make_sampler(
+        max_model_len=None, max_prompt_length=10, max_tokens_to_generate=6
+    )
+
+    output = sampler('1 2 3 4 5', max_generation_steps=11)
+
+    self.assertEqual(
+        output.tokens[0].tolist(),
+        run_on_engine('1 2 3 4 5', max_tokens=11).token_ids.tolist(),
+    )
+    # Prompt + generation exceeding max_prompt_length + max_tokens_to_generate
+    # (16) is rejected by the engine.
+    with self.assertRaisesRegex(ValueError, 'max_model_len=16'):
+      sampler('1 2 3 4 5', max_generation_steps=12)
+
+  def test_stops_on_tokenizer_eos_id_alone_and_with_config_eos_tokens(self):
+    # Prompt '1' generates [1], which matches WhitespaceTokenizer().eos_id().
+    sampler_default_eos = self.make_sampler()
+    output_default = sampler_default_eos('1', max_generation_steps=4)
+    self.assertEqual(output_default.tokens[0].tolist(), [1])
+
+    # Combined with rollout_config.eos_tokens=[6]: '1' stops on [1] and '1 5'
+    # stops on [6].
+    sampler_merged_eos = self.make_sampler(eos_tokens=[6])
+    output_merged = sampler_merged_eos(['1', '1 5'], max_generation_steps=4)
+    self.assertEqual([t.tolist() for t in output_merged.tokens], [[1], [6]])
+
+
 class OfflineSamplerTest(_SamplerTests):
 
   server_mode = False
@@ -399,6 +553,23 @@ class OfflineSamplerTest(_SamplerTests):
 class ServerModeSamplerTest(_SamplerTests):
 
   server_mode = True
+
+  def test_submission_timeout_flushes_partial_batch_in_server_mode(self):
+    sampler = self.make_sampler(
+        server_submission_threshold=4,
+        server_submission_timeout_s=0.05,
+    )
+    self.assertIsNotNone(sampler._driver)
+    assert sampler._driver is not None
+    self.assertEqual(sampler._driver._submission_threshold, 4)  # pylint: disable=protected-access
+    self.assertEqual(sampler._driver._submission_timeout_s, 0.05)  # pylint: disable=protected-access
+
+    output = sampler('1 2 3', max_generation_steps=4)
+
+    self.assertEqual(
+        output.tokens[0].tolist(),
+        run_on_engine('1 2 3', max_tokens=4).token_ids.tolist(),
+    )
 
   def test_cancelling_sample_withdraws_requests_from_driver(self):
     sampler = self.make_sampler(server_submission_threshold=2)

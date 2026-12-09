@@ -79,7 +79,7 @@ class RaidenTransferOptions:
 def make_host_staged_transfer_options(
     parallelism: int = 16,
     group_size: int = 128,
-    max_layers: int = 2048,
+    max_layers: int = 4096,
 ) -> RaidenTransferOptions:
   """Transfer options for host-staged (CPU) weight sources.
 
@@ -94,13 +94,23 @@ def make_host_staged_transfer_options(
   Args:
     parallelism: Number of concurrent transfer streams.
     group_size: Number of tensors the controller moves per group.
-    max_layers: Upper bound for the skip_tiling map. The receiver drops indices
-      past its own layer count, so a generous value is safe.
+    max_layers: Upper bound for the skip_tiling map. Defaults to 4096 so deeper
+      FP8 MoE models whose per-tensor layer indices exceed 2048 are still
+      covered on Raiden planners that require explicit map entries; receivers
+      drop indices past their own layer count.
 
   Returns:
     Options matching the validated e2e run and the pathways benchmark
     client.
+
+  Raises:
+    TypeError: If `max_layers` is a bool or not an `int`.
+    ValueError: If `max_layers` is not positive.
   """
+  if isinstance(max_layers, bool) or not isinstance(max_layers, int):
+    raise TypeError(f"max_layers must be an int, got {max_layers!r}.")
+  if max_layers <= 0:
+    raise ValueError(f"max_layers must be a positive int, got {max_layers}.")
   return RaidenTransferOptions(
       parallelism=parallelism,
       group_size=group_size,
@@ -518,6 +528,11 @@ class RaidenHandler(weight_sync.WeightSyncHandler):
   def registered_units(self) -> frozenset[weight_sync.WorkUnitId]:
     """Neutral work-unit ids currently registered with the controller."""
     return self._transport.registered_units
+
+  @property
+  def mode(self) -> weight_sync.WeightSyncMode:
+    """Transport mode reported for coordinator telemetry."""
+    return weight_sync.WeightSyncMode.RAIDEN
 
   @property
   def transfers_from_staged_copy(self) -> bool:

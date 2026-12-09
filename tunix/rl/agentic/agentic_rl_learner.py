@@ -24,6 +24,7 @@ import contextlib
 import copy
 import dataclasses
 import itertools
+import math
 import os
 import queue
 import threading
@@ -36,15 +37,11 @@ import jax.numpy as jnp
 import numpy as np
 from orbax.checkpoint import v1 as ocp
 from tunix.common import datatypes as common_datatypes
-from tunix.rl import algorithm_config as algo_config_lib
-from tunix.rl import common
+from tunix.rl.algo import algorithm_config as algo_config_lib
+from tunix.rl.common import train_common as common
 from tunix.perf.experimental import constants as perf_constants
-from tunix.rl import function_registry
 from tunix.rl import packing
-from tunix.rl import reward_manager  # pylint: disable=unused-import
 from tunix.rl import rl_cluster as rl_engine_lib
-from tunix.rl import sub_batch_checkpoint
-from tunix.rl.rollout import base_rollout
 from tunix.rl import utils as rl_utils
 from tunix.rl.agentic import utils as agentic_utils
 from tunix.rl.agentic.agents import agent_types
@@ -52,11 +49,15 @@ from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.agents import model_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.agentic.environments import task_environment
+from tunix.rl.algo import function_registry
+from tunix.rl.algo import reward_manager  # pylint: disable=unused-import
+from tunix.rl.infra.orchestrator import sub_batch_checkpoint
+from tunix.rl.rollout import base_rollout
 from tunix.utils import compat
 from tunix.rl.agentic.pipeline import rollout_orchestrator
 from tunix.rl.agentic.rewards import reward  # pylint: disable=unused-import
 from tunix.rl.agentic.trajectory import trajectory_collect_engine
-from tunix.rl.queue import data_queue as queue_lib
+from tunix.rl.infra.queue import data_queue as queue_lib
 from tunix.sft import checkpoint_options
 from tunix.sft import utils as sft_utils
 
@@ -192,6 +193,7 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
         self._training_config
     )
     self._validate_rollout_config()
+    self._validate_training_config()
     reward_manager_fn = function_registry.get_reward_manager(
         algo_config.reward_mode
     )
@@ -413,6 +415,45 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
             "True for AgenticRLLearner if using vLLM engine. Please set this "
             "before initializing RLEngine."
         )
+
+  def _validate_training_config(self) -> None:
+    """Validates `RLTrainingConfig` invariants known before rollout starts."""
+    if not isinstance(self._training_config, rl_engine_lib.RLTrainingConfig):
+      return
+    if (
+        self._training_config.num_generations is not None
+        and self._training_config.num_generations != self._num_generations()
+    ):
+      raise ValueError(
+          "RLTrainingConfig num_generations"
+          f" ({self._training_config.num_generations}) must match the"
+          f" algorithm config ({self._num_generations()})."
+      )
+    traj_mbs = self._training_config.train_trajectory_micro_batch_size
+    if traj_mbs is None or self._packing_enabled:
+      return
+    actor_mesh = self.rl_engine.cluster_config.role_to_mesh[
+        rl_engine_lib.Role.ACTOR
+    ]
+    if not isinstance(actor_mesh, jax.sharding.Mesh) or actor_mesh.empty:
+      return
+    pspec = jax.sharding.PartitionSpec(
+        *self._training_config.data_sharding_axis
+    )
+    if not pspec or pspec[0] is None:
+      return
+    batch_axes = pspec[0] if isinstance(pspec[0], tuple) else (pspec[0],)
+    if any(axis not in actor_mesh.shape for axis in batch_axes if axis):
+      return
+    actor_data_shards = math.prod(
+        actor_mesh.shape[axis] for axis in batch_axes if axis
+    )
+    rl_utils.check_divisibility(
+        actor_data_shards,
+        traj_mbs,
+        f"actor data_sharding_axis shards={actor_data_shards}",
+        f"{self._training_config.train_trajectory_micro_batch_size=}",
+    )
 
   def _compute_rewards(
       self,
@@ -1136,7 +1177,6 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
         )
         prompt_queue.put(None)
         break
-      self._iter_steps += 1
 
       # TODO(tsbao): Re-enable this once off-policy filtering is needed.
       # Filter out examples that are too old (off-policy).
@@ -1253,7 +1293,8 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
       if not is_packed:
         assert train_micro_batch_size is not None
         seqs_per_chunk = (
-            train_micro_batch_size * self.algo_config.num_generations
+            self._training_config.train_trajectory_micro_batch_size
+            or train_micro_batch_size * self.algo_config.num_generations
         )
         n_total = merged_train_micro_batch.completion_ids.shape[0]
         if n_total > seqs_per_chunk:
@@ -1275,6 +1316,7 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
       else:
         chunked_train_micro_batch = [merged_train_micro_batch]
 
+      self._iter_steps += len(chunked_train_micro_batch)
       full_batch_chunks.extend(chunked_train_micro_batch)
 
       # --- First iteration Training Step (Parallelized with Rollout) ---
@@ -1304,7 +1346,7 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
         # Mirror `peft_trainer._train_step`'s derivation:
         # `is_update_step` flips True every `grad_acc_steps` micro-batches.
         assert grad_acc_steps is not None
-        unpacked_micro_step_counter += 1
+        unpacked_micro_step_counter += len(chunked_train_micro_batch)
         is_update = unpacked_micro_step_counter % grad_acc_steps == 0
 
       if is_update:

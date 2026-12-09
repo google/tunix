@@ -18,55 +18,16 @@ Selected with `rollout_engine='vanilla_v2'`, it is the successor to
 `tunix.rl.rollout.vanilla_rollout`.
 """
 
-import dataclasses
 from typing import Any
 
 from flax import nnx
 import jax
 import jaxtyping
-from tunix.experimental.generate import engine as engine_lib
 from tunix.experimental.generate import sampler as sampler_lib
 from tunix.generate import tokenizer_adapter
 from tunix.generate import utils
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.rl.rollout import base_rollout
-
-
-def _build_engine(
-    model: nnx.Module,
-    tokenizer: tokenizer_adapter.TokenizerAdapter,
-    rollout_config: base_rollout.RolloutConfig,
-    mesh: jax.sharding.Mesh,
-    max_model_len: int,
-) -> engine_lib.LLMEngine:
-  """Returns an engine running `model` as `rollout_config` describes.
-
-  Args:
-    model: The model to sample from. Its `cache_geometries` returns the
-      geometry of each of its KV caches.
-    tokenizer: The tokenizer for text prompts.
-    rollout_config: The engine's settings.
-    mesh: The mesh the model runs on.
-    max_model_len: The maximum number of tokens a sequence may hold.
-
-  Raises:
-    ValueError: If `rollout_config.rollout_vanilla_v2_hbm_utilization` is
-      invalid or device HBM is insufficient.
-  """
-  eos_token_ids: set[int] = set()
-  if tokenizer.eos_id() is not None:
-    eos_token_ids.add(tokenizer.eos_id())
-  if rollout_config.eos_tokens:
-    eos_token_ids.update(rollout_config.eos_tokens)
-  rollout_config = dataclasses.replace(
-      rollout_config, eos_tokens=list(eos_token_ids)
-  )
-  return engine_lib.LLMEngine(
-      model,
-      rollout_config=rollout_config,
-      mesh=mesh,
-      max_model_len=max_model_len,
-  )
 
 
 class VanillaRollout(base_rollout.BaseRollout):
@@ -100,11 +61,11 @@ class VanillaRollout(base_rollout.BaseRollout):
     self._tokenizer = tokenizer
     self._graphdef = nnx.graphdef(model)
     self._sampler = sampler_lib.Sampler(
-        _build_engine(model, tokenizer, rollout_config, mesh, max_model_len),
-        tokenizer=tokenizer,
-        server_mode=rollout_config.rollout_vanilla_v2_server_mode,
-        server_submission_threshold=rollout_config.rollout_vanilla_v2_server_mode_submission_threshold,
-        server_submission_timeout_s=rollout_config.rollout_vanilla_v2_server_mode_submission_timeout_s,
+        model,
+        tokenizer,
+        rollout_config=rollout_config,
+        mesh=mesh,
+        max_model_len=max_model_len,
     )
 
   def generate(
@@ -151,6 +112,8 @@ class VanillaRollout(base_rollout.BaseRollout):
         tokens=output.tokens,  # pyrefly: ignore[bad-argument-type]
         left_padded_prompt_tokens=output.padded_prompt_tokens,
         logprobs=output.logprobs,  # pyrefly: ignore[bad-argument-type]
+        topk_token_ids=output.topk_token_ids,
+        topk_logprobs=output.topk_logprobs,
         prompt_lengths=output.prompt_lengths,
     )
 

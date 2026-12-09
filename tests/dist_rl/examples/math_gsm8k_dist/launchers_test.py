@@ -87,6 +87,30 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
     # TFDS uses its default data directory.
     self.assertNotIn("data_dir", config["data_config"])
 
+  def test_local_eval_runs_the_rollout_and_the_orchestrator_only(self):
+    # The command in `launcher.sh`'s usage.
+    run = self.dry_run("math_gsm8k_dist/launcher.sh", "run_mode=eval")
+    self.assertNotIn("Trainer command:", run.stdout)
+    self.assertIn("Rollout command:", run.stdout)
+    self.assertIn("Orchestrator command:", run.stdout)
+    config = run.resolve().config
+    self.assertEqual(config["run_mode"], "eval")
+    # `gsm8k.yaml`'s evaluation dataset.
+    self.assertEqual(
+        config["eval_config"]["data_config"],
+        {"split": "test", "shuffle": False},
+    )
+    self.assertEqual(config["weight_sync_config"]["mode"], "none")
+    self.assertEqual(config["rollout_config"]["temperature"], 0.0)
+
+  def test_k8s_eval_starts_no_trainer(self):
+    # The command in `k8s_launcher.sh`'s usage.
+    run = self.dry_run(
+        "math_gsm8k_dist/k8s_launcher.sh", "start", _K8S_IMAGE, "run_mode=eval"
+    )
+    self.assertNotIn("nodes.trainer.main", run.stdout)
+    self.assertIn("nodes.rollout.main", run.stdout)
+
   def test_k8s(self):
     _, hp = self.assert_launcher(_K8S)
     config = hp.config

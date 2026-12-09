@@ -53,6 +53,7 @@ def _create_cache_config(
     num_kv_heads: int = 2,
     head_dim: int = 16,
     enable_prefix_caching: bool = True,
+    max_window_pages: dict[int, int] | None = None,
 ) -> configs.CacheConfig:
   bytes_per_cache_page = page_size * (2 * num_kv_heads) * head_dim * 4
   total_bytes_per_page = bytes_per_cache_page * num_caches
@@ -62,6 +63,7 @@ def _create_cache_config(
       page_size=page_size,
       enable_prefix_caching=enable_prefix_caching,
       dtype=jnp.float32,
+      max_window_pages=max_window_pages,
   )
 
 
@@ -322,6 +324,26 @@ class KVCacheManagerInitTest(parameterized.TestCase):
             config=cfg,
             cache_geometries=_create_cache_geometries(num_caches=1),
         )
+
+
+  def test_init_device_pages_by_window(self):
+    # The equal split is 10 pages each. Capping the sliding cache at 4 leaves
+    # the global cache 16 device pages.
+    for max_window_pages, expected in (
+        (None, {None: 10, 8: 10}),
+        ({8: 4}, {None: 16, 8: 4}),
+    ):
+      with self.subTest(max_window_pages=max_window_pages):
+        mgr = _create_manager(
+            cache_to_window_size={"global": None, "sliding": 8},
+            num_device_pages=10,
+            max_window_pages=max_window_pages,
+        )
+
+        self.assertEqual(mgr.device_pages_by_window, expected)
+        pages = mgr.get_physical_pages()
+        self.assertEqual(pages["global"].shape[0], expected[None])
+        self.assertEqual(pages["sliding"].shape[0], expected[8])
 
 
 class SyncRequestStateTest(parameterized.TestCase):

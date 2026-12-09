@@ -86,6 +86,27 @@ class CacheConfigTest(parameterized.TestCase):
       )
 
 
+  def test_non_positive_max_window_pages_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, r"max_window_pages\[8\] must be positive"
+    ):
+      configs.CacheConfig(
+          page_size=16,
+          max_device_size_gib=1.0,
+          dtype=jnp.float32,
+          max_window_pages={8: 0},
+      )
+    with self.assertRaisesRegex(
+        ValueError, r"max_window_pages key must be positive"
+    ):
+      configs.CacheConfig(
+          page_size=16,
+          max_device_size_gib=1.0,
+          dtype=jnp.float32,
+          max_window_pages={0: 4},
+      )
+
+
 class SchedulerConfigTest(parameterized.TestCase):
 
   def test_valid_config(self):
@@ -160,6 +181,13 @@ class SchedulerConfigTest(parameterized.TestCase):
       )
 
 
+  def test_chunked_prefill_length_rounds_down_to_a_power_of_2(self):
+    config = configs.SchedulerConfig(
+        max_num_batched_tokens=64, max_num_seqs=4, max_chunked_prefill_length=24
+    )
+    self.assertEqual(config.chunked_prefill_length, 16)
+
+
 class ModelRunnerConfigTest(absltest.TestCase):
 
   def test_non_positive_max_top_k_sets_no_limit(self):
@@ -174,6 +202,31 @@ class ModelRunnerConfigTest(absltest.TestCase):
       configs.ModelRunnerConfig(
           max_top_k=1, mesh=_create_mesh(), num_scheduler_steps=0
       )
+
+  def test_negative_num_top_logprobs_raises(self):
+    with self.assertRaisesRegex(ValueError, "num_top_logprobs"):
+      configs.ModelRunnerConfig(
+          max_top_k=1,
+          mesh=_create_mesh(),
+          num_top_logprobs=-1,
+          return_logprobs=True,
+      )
+
+  def test_num_top_logprobs_without_return_logprobs_raises(self):
+    with self.assertRaisesRegex(ValueError, "return_logprobs"):
+      configs.ModelRunnerConfig(
+          max_top_k=1, mesh=_create_mesh(), num_top_logprobs=2
+      )
+
+  def test_num_top_logprobs_with_return_logprobs(self):
+    config = configs.ModelRunnerConfig(
+        max_top_k=1,
+        mesh=_create_mesh(),
+        num_top_logprobs=2,
+        return_logprobs=True,
+    )
+
+    self.assertEqual(config.num_top_logprobs, 2)
 
 
 if __name__ == "__main__":

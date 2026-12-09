@@ -57,12 +57,15 @@ VALID_OP_SIGNATURES: Final[frozenset[tuple[str, frozenset[str]]]] = frozenset({
     ("unrepeat", frozenset({"axis", "times"})),
 })
 
-SUPPORTED_DTYPES: Final[frozenset[str]] = frozenset({
+FLOATING_DTYPES: Final[frozenset[str]] = frozenset({
     "float32",
     "bfloat16",
     "float16",
     "float8_e4m3fn",
     "float8_e5m2",
+})
+
+SUPPORTED_DTYPES: Final[frozenset[str]] = FLOATING_DTYPES | frozenset({
     "int32",
     "int8",
     "uint8",
@@ -97,6 +100,7 @@ class WeightMappingManifest(TypedDict, total=False):
   rules: list[ConversionRuleDict]
   tied_keys: list[list[str]]
   dropped_keys: list[str]
+  default_float_dtype: str | None
 
 
 class ModelTemplateRule(TypedDict, total=False):
@@ -156,6 +160,7 @@ class WeightMappingSpec:
   dropped_keys: tuple[str, ...] = ()
   schema_version: str = SCHEMA_VERSION
   model_type: str = ""
+  default_float_dtype: str | None = None
 
   def __post_init__(self) -> None:
     if self.schema_version != SCHEMA_VERSION:
@@ -168,6 +173,14 @@ class WeightMappingSpec:
         _is_str_seq(p) and len(p) == 2 for p in self.tied_keys
     ):
       raise ValueError(f"Invalid tied_keys: {self.tied_keys!r}")
+    if self.default_float_dtype is not None and (
+        not isinstance(self.default_float_dtype, str)
+        or self.default_float_dtype not in FLOATING_DTYPES
+    ):
+      raise ValueError(
+          f"Invalid default_float_dtype: {self.default_float_dtype!r}; expected"
+          f" one of {sorted(FLOATING_DTYPES)}."
+      )
 
   def to_dict(self) -> dict[str, Any]:
     """Serializes the manifest specification into a dictionary."""
@@ -179,6 +192,8 @@ class WeightMappingSpec:
     }
     if self.model_type:
       out["model_type"] = self.model_type
+    if self.default_float_dtype is not None:
+      out["default_float_dtype"] = self.default_float_dtype
     return out
 
   def to_json(self) -> str:
@@ -196,6 +211,11 @@ class WeightMappingSpec:
         dropped_keys=tuple(str(k) for k in spec["dropped_keys"]),
         schema_version=str(spec["schema_version"]),
         model_type=str(model_type),
+        default_float_dtype=(
+            spec["default_float_dtype"]
+            if "default_float_dtype" in spec
+            else None
+        ),
     )
 
   @classmethod
@@ -357,6 +377,9 @@ def parse_manifest(manifest: RuleSpec) -> dict[str, Any]:
       dropped_keys=spec["dropped_keys"],
       schema_version=spec["schema_version"],
       model_type=spec["model_type"] if "model_type" in spec else "",
+      default_float_dtype=(
+          spec["default_float_dtype"] if "default_float_dtype" in spec else None
+      ),
   )
   if not _is_seq(spec["rules"]):
     raise ValueError(
@@ -399,12 +422,14 @@ def invert_manifest(manifest: RuleSpec) -> dict[str, Any]:
         "ops": inv_ops,
     })
   tied_dst = [dst for _, dst in spec["tied_keys"]]
-  return {
+  out = {
       **spec,
       "rules": inv_rules,
       "tied_keys": [],
       "dropped_keys": [*spec["dropped_keys"], *tied_dst],
   }
+  out.pop("default_float_dtype", None)
+  return out
 
 
 def render_json_templates(
@@ -573,6 +598,68 @@ _NP_DTYPES: Final[Mapping[str, Any]] = {
     "int8": np.int8,
     "uint8": np.uint8,
 }
+
+_NP_TO_CANONICAL_FLOAT_DTYPE: Final[Mapping[np.dtype[Any], str]] = {
+    np.dtype(_NP_DTYPES[name]): name for name in FLOATING_DTYPES
+}
+
+
+def normalize_float_dtype(
+    dtype: str | np.dtype[Any] | jax_typing.DTypeLike,
+) -> str:
+  """Validates and normalizes a floating dtype to its canonical manifest name."""
+  if isinstance(dtype, str):
+    cleaned = dtype.strip()
+    if not cleaned:
+      raise ValueError("Floating dtype must not be empty.")
+    try:
+      np_dt = np.dtype(jnp.dtype(cleaned))
+    except (TypeError, ValueError) as exc:
+      raise ValueError(f"Unsupported floating dtype {dtype!r}.") from exc
+  else:
+    try:
+      np_dt = np.dtype(dtype)
+    except (TypeError, ValueError) as exc:
+      raise ValueError(f"Unsupported floating dtype {dtype!r}.") from exc
+  canonical = _NP_TO_CANONICAL_FLOAT_DTYPE.get(np_dt)
+  if canonical is None:
+    raise ValueError(
+        f"Unsupported floating dtype {dtype!r} ({np_dt}); expected one of"
+        f" {sorted(FLOATING_DTYPES)}."
+    )
+  return canonical
+
+
+def with_default_float_dtype(
+    manifest: Mapping[str, Any] | None,
+    dtype: str | np.dtype[Any] | jax_typing.DTypeLike | None,
+) -> dict[str, Any] | None:
+  """Returns a manifest copy with `default_float_dtype` set, or unchanged."""
+  if dtype is None:
+    return dict(manifest) if manifest is not None else None
+  normalized = normalize_float_dtype(dtype)
+  if manifest is None:
+    return parse_manifest({"rules": [], "default_float_dtype": normalized})
+  return parse_manifest({**manifest, "default_float_dtype": normalized})
+
+
+def _cast_floating(t: Any, dst_dtype: str, *, use_numpy: bool) -> Any:
+  """Casts `t` to `dst_dtype` if floating, avoiding copies when already cast."""
+  if not jnp.issubdtype(t.dtype, jnp.floating):
+    return t
+  if use_numpy:
+    target_np = _NP_DTYPES[dst_dtype]
+    return (
+        t
+        if np.dtype(t.dtype) == np.dtype(target_np)
+        else np.asarray(t, dtype=target_np)
+    )
+  target_jax = _JAX_DTYPES[dst_dtype]
+  return (
+      t
+      if jnp.dtype(t.dtype) == jnp.dtype(target_jax)
+      else jax.lax.convert_element_type(t, target_jax)
+  )
 
 
 def _slice_axis(
@@ -771,13 +858,27 @@ def _execute_manifest(
       | tied_dst
   )
   asarray = np.asarray if use_numpy else jnp.asarray
-  out: dict[str, Any] = {
-      k: asarray(src_weights[k]) for k in src_weights.keys() - consumed
-  }
+  default_float_dtype: str | None = (
+      spec["default_float_dtype"] if "default_float_dtype" in spec else None
+  )
+  out: dict[str, Any] = {}
+  for k in src_weights.keys() - consumed:
+    val = asarray(src_weights[k])
+    if default_float_dtype is not None:
+      val = _cast_floating(val, default_float_dtype, use_numpy=use_numpy)
+    out[k] = val
   for rule in rules:
     if dropped.intersection((*rule["source_keys"], *rule["target_keys"])):
       continue
-    out.update(_apply_rule(rule, src_weights, mesh=mesh, use_numpy=use_numpy))
+    rule_out = _apply_rule(rule, src_weights, mesh=mesh, use_numpy=use_numpy)
+    if default_float_dtype is not None and not any(
+        "cast" in step for step in rule["ops"]
+    ):
+      for k, v in rule_out.items():
+        rule_out[k] = _cast_floating(
+            v, default_float_dtype, use_numpy=use_numpy
+        )
+    out.update(rule_out)
   return out | {
       dst: out[src]
       for src, dst in spec["tied_keys"]

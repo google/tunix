@@ -204,6 +204,62 @@ class ConfigsTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "num_logprobs must be >= 1"):
       configs.RolloutConfig(num_logprobs=0)
 
+  def test_train_trajectory_micro_batch_size(self):
+    mk = lambda **kw: configs.RLTrainingConfig(
+        eval_every_n_steps=1, actor_optimizer=self.actor_optimizer, **kw
+    )
+    self.assertEqual(
+        mk(
+            mini_batch_size=16,
+            train_micro_batch_size=8,
+            num_generations=16,
+            train_trajectory_micro_batch_size=8,
+        ).gradient_accumulation_steps,
+        32,
+    )
+    self.assertEqual(
+        mk(
+            mini_batch_size=4,
+            num_generations=2,
+            train_trajectory_micro_batch_size=4,
+        ).gradient_accumulation_steps,
+        2,
+    )
+    for kw, msg in (
+        (dict(mini_batch_size=4), "requires `num_generations`"),
+        (
+            dict(
+                mini_batch_size=4,
+                num_generations=3,
+                max_seq_tokens_per_device=64,
+            ),
+            "not supported with sequence",
+        ),
+        (
+            dict(
+                mini_batch_size=4,
+                train_micro_batch_size=2,
+                num_generations=3,
+            ),
+            r"train_micro_batch_size \* num_generations=6",
+        ),
+        (
+            dict(mini_batch_size=4, num_generations=3),
+            r"mini_batch_size \* num_generations=12",
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, msg):
+        mk(**kw, train_trajectory_micro_batch_size=5)
+
+  def test_rollout_config_vanilla_v2_num_top_logprobs_validation(self):
+    self.assertEqual(
+        configs.RolloutConfig().rollout_vanilla_v2_num_top_logprobs, 0
+    )
+    with self.assertRaisesRegex(
+        ValueError, "rollout_vanilla_v2_num_top_logprobs must be >= -1"
+    ):
+      configs.RolloutConfig(rollout_vanilla_v2_num_top_logprobs=-2)
+
   def test_rl_profile_config_defaults_and_validation(self):
     cfg = configs.RLProfileConfig()
     self.assertEqual(cfg.start_invocation, 2)
@@ -273,17 +329,54 @@ class ConfigsTest(absltest.TestCase):
         "in_memory",
         "fs",
         "nccl",
+        "basic",
     ):
       self.assertEqual(
           configs.RolloutConfig(weight_sync_mode=valid_mode).weight_sync_mode,
           valid_mode,
       )
+    self.assertEqual(datatypes.WeightSyncMode.BASIC, "basic")
 
     for bad_mode in ("fallback", "raden", "RAIDEN", "invalid", ""):
       with self.assertRaisesRegex(
           ValueError, "weight_sync_mode must be one of"
       ):
         configs.RolloutConfig(weight_sync_mode=bad_mode)
+
+  def test_rollout_config_auto_h2d_validation(self):
+    self.assertTrue(configs.RolloutConfig().weight_sync_auto_h2d)
+    self.assertFalse(
+        configs.RolloutConfig(
+            weight_sync_mode="raiden",
+            weight_sync_auto_h2d=False,
+        ).weight_sync_auto_h2d
+    )
+    self.assertFalse(
+        configs.RolloutConfig(
+            weight_sync_mode=datatypes.WeightSyncMode.RAIDEN,
+            weight_sync_auto_h2d=False,
+        ).weight_sync_auto_h2d
+    )
+
+    for bad_flag in (1, 0, "false", None):
+      with self.subTest(bad_flag=bad_flag):
+        with self.assertRaisesRegex(
+            TypeError, "weight_sync_auto_h2d must be a bool"
+        ):
+          configs.RolloutConfig(
+              weight_sync_mode="raiden",
+              weight_sync_auto_h2d=bad_flag,
+          )
+
+    for non_raiden_mode in ("none", "noop", "in_memory", "fs", "nccl"):
+      with self.subTest(mode=non_raiden_mode):
+        with self.assertRaisesRegex(
+            ValueError, "weight_sync_auto_h2d=False requires"
+        ):
+          configs.RolloutConfig(
+              weight_sync_mode=non_raiden_mode,
+              weight_sync_auto_h2d=False,
+          )
 
   def test_rollout_config_validates_sampling_settings(self):
     configs.RolloutConfig(temperature=0.0, top_p=None, top_k=-1)
@@ -310,16 +403,50 @@ class ReplicaSeedTest(parameterized.TestCase):
       (None, 7, None),
       (0, 0, 0),
       (42, 0, 42),
-      (42, 15, 57),
-      (2**32 - 2, 5, 3),
+      (2**32 + 5, 0, 5),
   )
-  def test_replica_seed(self, seed, replica_index, expected):
+  def test_replica_seed_unseeded_and_replica_zero(
+      self, seed, replica_index, expected
+  ):
     self.assertEqual(configs.replica_seed(seed, replica_index), expected)
+
+  def test_replica_seed_mixes_across_replicas_and_consecutive_base_seeds(self):
+    # Multi-seed sweeps over consecutive base seeds produce disjoint 32-bit
+    # streams across all replicas.
+    derived = []
+    for base_seed in (0, 1, 2):
+      for replica_index in range(8):
+        derived.append(configs.replica_seed(base_seed, replica_index))
+    for s in derived:
+      self.assertIsInstance(s, int)
+      self.assertGreaterEqual(s, 0)
+      self.assertLess(s, 2**32)
+    self.assertLen(set(derived), len(derived))
+    # Deterministic across repeated calls, including large base seeds.
+    self.assertEqual(
+        configs.replica_seed(2**32 - 2, 5), configs.replica_seed(2**32 - 2, 5)
+    )
 
   def test_replica_seed_rejects_invalid_inputs(self):
     for seed, idx in ((-1, 0), (42, -1), (None, -1), (True, 0), (42, False)):
       with self.subTest(seed=seed, idx=idx), self.assertRaises(ValueError):
         configs.replica_seed(seed, idx)
+
+  def test_training_config_validates_skip_step_on_nan(self):
+    self.assertFalse(configs.TrainingConfig(eval_every_n_steps=1).skip_step_on_nan)
+    self.assertTrue(
+        configs.TrainingConfig(
+            eval_every_n_steps=1, skip_step_on_nan=True
+        ).skip_step_on_nan
+    )
+    for bad_flag in (1, 0, "false", None):
+      with self.subTest(bad_flag=bad_flag):
+        with self.assertRaisesRegex(
+            TypeError, "skip_step_on_nan must be a bool"
+        ):
+          configs.TrainingConfig(
+              eval_every_n_steps=1, skip_step_on_nan=bad_flag
+          )
 
 
 if __name__ == "__main__":

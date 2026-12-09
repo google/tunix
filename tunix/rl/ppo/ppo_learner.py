@@ -24,12 +24,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.generate import utils
-from tunix.rl import algo_core as ppo_helpers
-from tunix.rl import algorithm_config as algo_config_lib
-from tunix.rl import common
-from tunix.rl import function_registry
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
+from tunix.rl.algo import algo_core as ppo_helpers
+from tunix.rl.algo import algorithm_config as algo_config_lib
+from tunix.rl.algo import function_registry
+from tunix.rl.common import train_common as common
 from tunix.utils import compat
 
 TrainingInputT = rl_learner.TrainingInputT
@@ -168,13 +168,11 @@ class PPOLearner(rl_learner.RLLearner[PPOConfig]):
         and self.algo_config.entropy_coef > 0.0
     ):
       actor_rl_metrics_to_log["loss/entropy"] = common.mean_of_means
-    self.rl_engine.actor_trainer.with_rl_metrics_to_log(
-        actor_rl_metrics_to_log  # pyrefly: ignore[bad-argument-type]
-    )
+    self.rl_engine.actor_trainer.with_rl_metrics_to_log(actor_rl_metrics_to_log)
 
     self.rl_engine.critic_trainer.with_rl_metrics_to_log({
-        "vpred_mean": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
-        "vf_clipfrac": common.mean_of_means,  # pyrefly: ignore[bad-assignment]
+        "vpred_mean": common.mean_of_means,
+        "vf_clipfrac": common.mean_of_means,
     })
 
   def _generate_and_compute_advantage(

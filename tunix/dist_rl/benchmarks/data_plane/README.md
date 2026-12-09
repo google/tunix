@@ -40,6 +40,48 @@ bash tunix/dist_rl/benchmarks/data_plane/k8s_launcher.sh start \
   agentic_grpo_config.off_policy_steps=2
 ```
 
+## Qwen3.8-2.4T-A95B (92-Layer, TPU v7x Orchestrator) Stage 1C Preset
+
+`qwen3p8_2p4t_benchmark.yaml` + `qwen3p8_2p4t_k8s_launcher.sh` model
+Qwen3.8-2.4T-A95B router-replay traffic (**92 layers, top-10, 512 experts**;
+1,150 B/tok unpadded, `uint10` `(1, 13)` = **1,196 B/tok** on the wire, or
+74.75 MiB per 64k trajectory and 149.50 MiB per 128k trajectory) with the
+**Orchestrator placed CPU-only on a single-host `tpu7x:2x2x1` node**
+(`jobset.tpu.orchestrator.yaml`, `JAX_PLATFORMS=cpu`, 224 vCPU / 960 GiB RAM /
+2×200G NICs):
+
+```bash
+# 64k default (16 mock rollout replicas)
+bash tunix/dist_rl/benchmarks/data_plane/qwen3p8_2p4t_k8s_launcher.sh start \
+  cluster_config.k8s.tunix_image=<IMAGE> \
+  cluster_config.run_id=dp_2p4t_64k
+
+# 128k context sweep (32 or 64 mock rollout replicas, off_policy_steps=1..2)
+bash tunix/dist_rl/benchmarks/data_plane/qwen3p8_2p4t_k8s_launcher.sh start \
+  cluster_config.k8s.tunix_image=<IMAGE> \
+  cluster_config.run_id=dp_2p4t_128k \
+  rollout_config.total_generation_steps=122880 \
+  rl_training_config.max_seq_tokens_per_device=131072 \
+  cluster_config.rollout_replicas=32 \
+  agentic_grpo_config.off_policy_steps=2
+```
+
+For a quick local single-host CPU smoke run with the 92-layer preset:
+
+```bash
+bash tunix/dist_rl/launch/common/launch.sh \
+  override_config_file=tunix/dist_rl/benchmarks/data_plane/qwen3p8_2p4t_benchmark.yaml \
+  batch_size=2 \
+  rl_training_config.max_steps=2 \
+  rl_training_config.max_seq_tokens_per_device=2048 \
+  rollout_config.max_prompt_length=256 \
+  rollout_config.total_generation_steps=512 \
+  data_config.prompt_tokens=64 \
+  agentic_grpo_config.num_generations=2 \
+  model_config.kwargs.mock_decode_sleep_s=0.0 \
+  model_config.kwargs.mock_fwd_bwd_sleep_s=0.0
+```
+
 ## Telemetry & A/B Comparison
 
 Inspect pod logs for `[DataPlaneBench]` markers:

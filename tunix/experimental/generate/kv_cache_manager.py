@@ -49,7 +49,10 @@ Page = single_type_kv_cache_manager.Page
 def _create_kv_cache_group_managers(
     config: configs.CacheConfig,
     cache_geometries: Mapping[str, datatypes.CacheGeometry],
-) -> tuple[Sequence[single_type_kv_cache_manager.SingleTypeKVCacheManager], int]:
+) -> tuple[
+    Sequence[single_type_kv_cache_manager.SingleTypeKVCacheManager],
+    dict[int | None, int],
+]:
   """Creates one `SingleTypeKVCacheManager` per unique cache geometry."""
   if not cache_geometries:
     raise ValueError("At least one cache must be configured.")
@@ -67,14 +70,13 @@ def _create_kv_cache_group_managers(
       for geometry in caches_by_geometry
   }
   sharding = utils.derive_cache_sharding()
-  num_device_pages, num_host_pages = utils.compute_page_limits(
-      config=config,
-      element_shapes=[kv_shapes[g] for g in cache_geometries.values()],
-      sharding=sharding,
+  page_limits = utils.compute_page_limits(
+      config, cache_geometries, kv_shapes, sharding
   )
 
   managers: list[single_type_kv_cache_manager.SingleTypeKVCacheManager] = []
   for geometry, caches in caches_by_geometry.items():
+    num_device_pages, num_host_pages = page_limits[geometry]
     page_pool_config = page_pool_lib.TieredPagePoolConfig(
         page_size=config.page_size,
         element_shape=kv_shapes[geometry],
@@ -90,7 +92,11 @@ def _create_kv_cache_group_managers(
             window_size=geometry.window_size,
         )
     )
-  return managers, num_device_pages
+  device_pages_by_window = {
+      geometry.window_size: num_device_pages
+      for geometry, (num_device_pages, _) in page_limits.items()
+  }
+  return managers, device_pages_by_window
 
 
 class KVCacheManager:
@@ -112,7 +118,7 @@ class KVCacheManager:
     self._page_size = config.page_size
     self._enable_prefix_caching = config.enable_prefix_caching
     self._request_to_prefix_hashes: dict[str, list[int]] = {}
-    self._kv_cache_group_managers, self._num_device_pages = (
+    self._kv_cache_group_managers, self._device_pages_by_window = (
         _create_kv_cache_group_managers(config, cache_geometries)
     )
 
@@ -121,9 +127,12 @@ class KVCacheManager:
     return self._page_size
 
   @property
-  def num_device_pages(self) -> int:
-    """The number of device pages per cache."""
-    return self._num_device_pages
+  def device_pages_by_window(self) -> Mapping[int | None, int]:
+    """The device pages of each cache, keyed by its sliding window size.
+
+    Global-attention caches are keyed by None.
+    """
+    return self._device_pages_by_window
 
   @property
   def cache_names(self) -> tuple[str, ...]:
