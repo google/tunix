@@ -31,8 +31,8 @@ from absl.testing import parameterized
 import jax
 import numpy as np
 from tunix.common import configs
-from tunix.rl import algorithm_config as algo_config_lib
 from tunix.rl import rl_learner
+from tunix.rl.algo import algorithm_config as algo_config_lib
 
 # (name, per-row lengths, process count).
 _PARTITIONS = (

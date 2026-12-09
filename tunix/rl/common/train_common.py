@@ -1444,6 +1444,7 @@ def compute_score(
     stop_gradient: bool = True,
     segment_ids: jax.Array | None = None,
     segment_positions: jax.Array | None = None,
+    token_mask: jax.Array | None = None,
 ):
   """Computes reward using the provided model."""
   (
@@ -1458,6 +1459,7 @@ def compute_score(
       eos_id,
       segment_ids,
       segment_positions,
+      token_mask,
   )
 
   has_segment_ids = model_call_contains(model, "segment_ids")

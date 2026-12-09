@@ -36,9 +36,9 @@ import jax
 from jax.experimental import multihost_utils
 import numpy as np
 from tunix.common import configs
-from tunix.rl import algorithm_config as algo_config_lib
 from tunix.rl import per_host_routing
 from tunix.rl import rl_learner
+from tunix.rl.algo import algorithm_config as algo_config_lib
 
 # Prompts of different lengths (in characters).
 _TEXT = ["p%d " % i + "x" * k for i, k in enumerate((5, 1, 9, 3, 7, 2, 8, 4))]

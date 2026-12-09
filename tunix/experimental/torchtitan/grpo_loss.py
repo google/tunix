@@ -23,7 +23,7 @@ from typing import Any, TypeAlias, TypeVar, overload
 
 import numpy as np
 import torch
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 AnyLossPluginT = TypeVar("AnyLossPluginT")
 
@@ -325,7 +325,7 @@ def compute_grpo_loss(
 ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
   """Computes unreduced GRPO loss sum and denominators without scalar unpacks.
 
-  Matches `tunix.rl.algo_core.grpo_loss_fn` and
+  Matches `tunix.rl.algo.algo_core.grpo_loss_fn` and
   `tunix.rl.common.aggregate_loss`.
 
   Args:

@@ -25,11 +25,11 @@ import numpy as np
 
 from tunix.generate import utils
 from tunix.perf.experimental import constants as perf_constants
-from tunix.rl import algo_core  # pylint: disable=unused-import
-from tunix.rl import algorithm_config as algo_config_lib
-from tunix.rl import function_registry
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
+from tunix.rl.algo import algo_core  # pylint: disable=unused-import
+from tunix.rl.algo import algorithm_config as algo_config_lib
+from tunix.rl.algo import function_registry
 from tunix.rl.common import train_common as common
 from tunix.rl.rollout import base_rollout
 from tunix.utils import compat
