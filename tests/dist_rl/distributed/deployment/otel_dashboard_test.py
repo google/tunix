@@ -227,6 +227,81 @@ class OtelDashboardTest(absltest.TestCase):
         ["metric.label.mode", "metric.label.auto_h2d"],
     )
 
+  def test_multi_aggregation_overlays_datasets_with_legend_template(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_11"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+    self.assertNotIn("tunix.worker.execution_sec (p50)", by_title)
+    self.assertNotIn("tunix.worker.execution_sec (p99)", by_title)
+    exec_datasets = by_title["tunix.worker.execution_sec (p50, p99)"][
+        "xyChart"
+    ]["dataSets"]
+    self.assertLen(exec_datasets, 2)
+    self.assertEqual(
+        [
+            ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"][
+                "crossSeriesReducer"
+            ]
+            for ds in exec_datasets
+        ],
+        ["REDUCE_PERCENTILE_50", "REDUCE_PERCENTILE_99"],
+    )
+    self.assertEqual(
+        [ds["legendTemplate"] for ds in exec_datasets],
+        ["p50 (${metric.labels.status})", "p99 (${metric.labels.status})"],
+    )
+    # Single-aggregation charts omit legendTemplate.
+    self.assertNotIn(
+        "legendTemplate",
+        by_title["tunix.perf.weight_sync.bytes_total"]["xyChart"]["dataSets"][
+            0
+        ],
+    )
+
+  def test_overlaid_percentiles_legend_includes_run_id_when_unfiltered(self):
+    dashboard = otel_dashboard.render_dashboard(display_name="d")
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+    exec_datasets = by_title["tunix.worker.execution_sec (p50, p99)"][
+        "xyChart"
+    ]["dataSets"]
+    self.assertEqual(
+        [ds["legendTemplate"] for ds in exec_datasets],
+        [
+            "p50 (${metric.labels.tunix_run_id}, ${metric.labels.status})",
+            "p99 (${metric.labels.tunix_run_id}, ${metric.labels.status})",
+        ],
+    )
+
+  def test_overlaid_percentiles_without_group_by_uses_bare_suffix_and_one_tile(
+      self,
+  ):
+    spec = otel_registry.InstrumentSpec(
+        name="tunix.worker.custom_sec",
+        kind="histogram",
+        role="rollout",
+        unit="s",
+        description="Custom ungrouped latency.",
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", specs=(spec,), run_id="r"
+    )
+    widgets = _xy_widgets(dashboard)
+    self.assertLen(widgets, 1)
+    self.assertEqual(widgets[0]["title"], "tunix.worker.custom_sec (p50, p99)")
+    datasets = widgets[0]["xyChart"]["dataSets"]
+    self.assertLen(datasets, 2)
+    self.assertEqual(
+        [ds["legendTemplate"] for ds in datasets], ["p50", "p99"]
+    )
+    for ds in datasets:
+      agg = ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+      self.assertNotIn("groupByFields", agg)
+
   def test_otel_dashboard_has_no_direct_worker_or_jax_imports(self):
     # Hermetic AST check so OSS multi-file pytest suites (which already have
     # `jax` / `worker` loaded in `sys.modules`) still verify `otel_dashboard`

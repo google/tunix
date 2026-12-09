@@ -87,13 +87,12 @@ EnsureAction = Literal["created", "reused", "updated"]
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Chart:
-  """One aggregated Cloud Monitoring chart."""
+  """One aggregated Cloud Monitoring chart (one or more overlaid datasets)."""
 
   title: str
   kind: Kind
   metric: str
-  aligner: Aligner
-  reducer: Reducer
+  aggregations: tuple[tuple[Aligner, Reducer], ...]
   group_by: tuple[str, ...] = ()
   y_label: str
   plot_type: PlotType = "LINE"
@@ -103,28 +102,33 @@ def _metric_label(field: str) -> str:
   return field if field.startswith("metric.label.") else f"metric.label.{field}"
 
 
-def charts_from_spec(spec: otel_registry.InstrumentSpec) -> tuple[Chart, ...]:
-  """Builds one or more `Chart` definitions automatically from `spec`."""
+def chart_from_spec(spec: otel_registry.InstrumentSpec) -> Chart:
+  """Builds a `Chart` definition automatically from `spec`.
+
+  Multiple aggregations on the same spec (for example `p50` and `p99` on a
+  latency histogram) are overlaid as multiple datasets on a single `xyChart`.
+
+  Args:
+    spec: Registered OpenTelemetry instrument specification.
+
+  Returns:
+    The rendered `Chart` for `spec`.
+  """
   aggs = spec.effective_aggregations
   group_by = tuple(_metric_label(field) for field in spec.group_by)
-  charts: list[Chart] = []
-  for aligner, reducer in aggs:
-    title = spec.name
-    if spec.kind == "histogram" or len(aggs) > 1:
-      title = f"{title} ({_REDUCER_SUFFIX[reducer]})"
-    charts.append(
-        Chart(
-            title=title,
-            kind=spec.kind,
-            metric=spec.name,
-            aligner=aligner,
-            reducer=reducer,
-            group_by=group_by,
-            y_label=spec.effective_y_label,
-            plot_type=spec.plot_type,
-        )
-    )
-  return tuple(charts)
+  title = spec.name
+  if spec.kind == "histogram" or len(aggs) > 1:
+    suffixes = ", ".join(_REDUCER_SUFFIX[reducer] for _, reducer in aggs)
+    title = f"{title} ({suffixes})"
+  return Chart(
+      title=title,
+      kind=spec.kind,
+      metric=spec.name,
+      aggregations=aggs,
+      group_by=group_by,
+      y_label=spec.effective_y_label,
+      plot_type=spec.plot_type,
+  )
 
 
 def charts_by_role(
@@ -133,10 +137,8 @@ def charts_by_role(
   """Builds `(section_title, charts)` sections automatically by role."""
   sections: list[tuple[str, tuple[Chart, ...]]] = []
   for role, role_specs in otel_registry.specs_by_role(specs).items():
-    role_charts: list[Chart] = []
-    for spec in role_specs:
-      role_charts.extend(charts_from_spec(spec))
-    sections.append((otel_registry.role_title(role), tuple(role_charts)))
+    role_charts = tuple(chart_from_spec(spec) for spec in role_specs)
+    sections.append((otel_registry.role_title(role), role_charts))
   return tuple(sections)
 
 
@@ -150,8 +152,26 @@ def label_value(raw: str) -> str:
   return cleaned[:_LABEL_VALUE_MAX_LEN] or "unknown"
 
 
-def _dataset(chart: Chart, *, run_id: str | None) -> JsonObject:
-  """Builds the `xyChart.dataSets` entry for `chart`."""
+def _legend_template(reducer: Reducer, group_by: Sequence[str]) -> str:
+  """Builds a Cloud Monitoring `legendTemplate` for overlaid aggregations."""
+  suffix = _REDUCER_SUFFIX[reducer]
+  if not group_by:
+    return suffix
+  labels = ", ".join(
+      f"${{metric.labels.{field.removeprefix('metric.label.')}}}"
+      for field in group_by
+  )
+  return f"{suffix} ({labels})"
+
+
+def _dataset(
+    chart: Chart,
+    *,
+    aligner: Aligner,
+    reducer: Reducer,
+    run_id: str | None,
+) -> JsonObject:
+  """Builds one `xyChart.dataSets` entry for `chart`."""
   metric_type = f"{METRIC_PREFIX}/{chart.metric}"
   clauses = [f"metric.type={_quote(metric_type)}"]
   if run_id:
@@ -161,12 +181,12 @@ def _dataset(chart: Chart, *, run_id: str | None) -> JsonObject:
     group_by = [RUN_ID_LABEL, *group_by]
   aggregation: JsonObject = {
       "alignmentPeriod": ALIGNMENT_PERIOD,
-      "perSeriesAligner": chart.aligner,
-      "crossSeriesReducer": chart.reducer,
+      "perSeriesAligner": aligner,
+      "crossSeriesReducer": reducer,
   }
   if group_by:
     aggregation["groupByFields"] = group_by
-  return {
+  dataset: JsonObject = {
       "plotType": chart.plot_type,
       "timeSeriesQuery": {
           "timeSeriesFilter": {
@@ -175,14 +195,26 @@ def _dataset(chart: Chart, *, run_id: str | None) -> JsonObject:
           }
       },
   }
+  if len(chart.aggregations) > 1:
+    dataset["legendTemplate"] = _legend_template(reducer, group_by)
+  return dataset
 
 
 def xy_chart_widget(chart: Chart, *, run_id: str | None) -> JsonObject:
   """Renders `chart` as a Cloud Monitoring `Widget` dict."""
+  datasets = [
+      _dataset(
+          chart,
+          aligner=aligner,
+          reducer=reducer,
+          run_id=run_id,
+      )
+      for aligner, reducer in chart.aggregations
+  ]
   return {
       "title": chart.title,
       "xyChart": {
-          "dataSets": [_dataset(chart, run_id=run_id)],
+          "dataSets": datasets,
           "yAxis": {"label": chart.y_label, "scale": "LINEAR"},
       },
   }

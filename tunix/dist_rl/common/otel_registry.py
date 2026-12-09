@@ -172,6 +172,11 @@ class InstrumentSpec:
             f"{self.name}: aggregation {agg} is invalid for {self.kind!r};"
             f" expected one of {sorted(valid)}."
         )
+    if len(self.effective_aggregations) > 1 and self.plot_type != "LINE":
+      raise ValueError(
+          f"{self.name}: multi-aggregation overlays require plot_type='LINE',"
+          f" got {self.plot_type!r}."
+      )
 
   @property
   def effective_y_label(self) -> str:
