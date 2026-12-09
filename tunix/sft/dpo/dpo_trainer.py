@@ -29,7 +29,7 @@ import optax
 
 # TODO(abheesht): We should move TokenizerAdapter outside `generate`.
 from tunix.generate import tokenizer_adapter
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.sft import peft_trainer
 from tunix.sft import utils as sft_utils
 from typing_extensions import override

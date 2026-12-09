@@ -314,11 +314,14 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
       return created
 
     by_role = otel_registry.specs_by_role()
-    trainer_created = _created_instruments(
-        lambda mp: otel_metrics.TrainerWorkerOtelMetrics(
-            worker_id="trainer_0", meter_provider=mp
-        )
-    )
+
+    def _build_trainer(mp):
+      rec = otel_metrics.TrainerWorkerOtelMetrics(
+          worker_id="trainer_0", meter_provider=mp
+      )
+      self.addCleanup(rec.close, wait=True)
+
+    trainer_created = _created_instruments(_build_trainer)
     self.assertEqual(
         trainer_created,
         {spec.name: spec.kind for spec in by_role["trainer"]},

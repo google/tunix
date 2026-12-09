@@ -46,8 +46,8 @@ from tunix.dist_rl.worker import inference_worker as exp_inference_worker
 from tunix.dist_rl.worker import remote_execution
 from tunix.rl import algo_core
 from tunix.rl import algorithm_config
-from tunix.rl import common as rl_common
 from tunix.rl import function_registry
+from tunix.rl.common import train_common as rl_common
 from tunix.rl.inference import inference_worker as rl_inference_worker
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.sft import utils as sft_utils
@@ -6029,7 +6029,9 @@ class RLProgramTest(absltest.TestCase):
       )
     program.close()
 
-  def test_collect_and_log_step_metrics_logs_fault_tolerance_metrics(self):
+  def test_collect_and_log_step_metrics_does_not_log_fault_tolerance_metrics(
+      self,
+  ):
     program = self._create_program()
     self.addCleanup(program.close)
     program.engine = mock.MagicMock(
@@ -6051,12 +6053,16 @@ class RLProgramTest(absltest.TestCase):
         log_step=0,
     )
 
-    logger = program.metrics_logger
-    self.assertEqual(
-        logger.get_metric("ft", "fleet/rollout_active", "train"), 3.0
+    program.engine.fault_tolerance_metrics.assert_not_called()
+    self.assertFalse(
+        program.metrics_logger.metric_exists(
+            "ft", "fleet/rollout_active", "train"
+        )
     )
-    self.assertEqual(
-        logger.get_metric("ft", "evictions_total/task_session", "train"), 1.0
+    self.assertFalse(
+        program.metrics_logger.metric_exists(
+            "ft", "evictions_total/task_session", "train"
+        )
     )
 
   def test_run_logs_rollout_health_and_slowest_rollouts(self):

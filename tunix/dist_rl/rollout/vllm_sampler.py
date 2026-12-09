@@ -117,6 +117,24 @@ def _resolve_weight_sync_mode(
   return mode
 
 
+def _apply_request_sampling_overrides(
+    vllm_kwargs: dict[str, Any],
+    req: base_sampler_lib.SamplingRequest,
+) -> None:
+  """Applies per-request sampling overrides onto `vllm_kwargs` in place."""
+  if req.max_tokens is not None:
+    vllm_kwargs["max_tokens"] = req.max_tokens
+  if req.stop is not None:
+    vllm_kwargs["stop"] = list(req.stop)
+    if req.stop:
+      vllm_kwargs["detokenize"] = True
+      vllm_kwargs["include_stop_str_in_output"] = True
+  if req.temperature is not None:
+    vllm_kwargs["temperature"] = req.temperature
+  if req.top_p is not None:
+    vllm_kwargs["top_p"] = req.top_p
+
+
 class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   """Rollout sampler backed by vLLM's asynchronous engine (`AsyncLLMEngine`).
 
@@ -389,6 +407,21 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     del kwargs
     return self._mesh
 
+  @property
+  def supports_stop_strings(self) -> bool:
+    """Returns True; `VllmSampler` forwards `SamplingRequest.stop` to vLLM."""
+    return True
+
+  @property
+  def supports_sampling_overrides(self) -> bool:
+    """Returns True; request `temperature` and `top_p` override the config."""
+    return True
+
+  @property
+  def routed_experts_excludes_last_token(self) -> bool:
+    """Returns True; vLLM emits routing for `P + max(0, G - 1)` tokens."""
+    return True
+
   def routed_experts_shape(self) -> tuple[int, int] | None:
     """Returns `(num_layers, top_k)` when MoE routing capture is enabled, else None."""
     if not self.config.return_routed_experts:
@@ -446,8 +479,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         ),
     )
     vllm_kwargs.update(self.config.rollout_vllm_sampling_kwargs)
-    if req.max_tokens is not None:
-      vllm_kwargs["max_tokens"] = req.max_tokens
+    _apply_request_sampling_overrides(vllm_kwargs, req)
     struct_fields = getattr(vllm_sampling_params_cls, "__struct_fields__", ())
     if req.cache_salt is not None and "cache_salt" in struct_fields:
       vllm_kwargs["cache_salt"] = req.cache_salt

@@ -16,6 +16,7 @@
 
 Distributed RL coordinates timeouts across four layers:
   1. Per-episode budget (`episode_timeout_s`) inside `TrajectoryCollectEngine`.
+     Time an episode spends paused for a weight sync does not count against it.
   2. Rollout soft drain window (`drain_timeout_s` = `episode_timeout_s` +
      `DRAIN_SLACK_S`) inside `RolloutManager.pre_weight_sync` before remaining
      stragglers are paused.

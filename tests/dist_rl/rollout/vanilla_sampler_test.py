@@ -1147,6 +1147,92 @@ class VanillaSamplerTest(parameterized.TestCase):
     self.assertGreater(responses[0].prompt_token_ids.size, 0)
     self.assertGreater(responses[1].prompt_token_ids.size, 0)
 
+  def test_declared_capabilities(self):
+    self.assertIsInstance(self.vanilla_sampler, base_sampler_lib.Sampler)
+    self.assertIs(self.vanilla_sampler.supports_stop_strings, False)
+    self.assertIs(self.vanilla_sampler.supports_sampling_overrides, False)
+    self.assertIs(
+        self.vanilla_sampler.routed_experts_excludes_last_token, False
+    )
+
+  def test_empty_stop_tuple_succeeds(self):
+    req = base_sampler_lib.SamplingRequest(
+        request_id='req_empty_stop',
+        prompt='input string',
+        max_tokens=4,
+        stop=(),
+    )
+    response = asyncio.run(self.vanilla_sampler.sample(req))
+    self.assertEqual(response.request_id, 'req_empty_stop')
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='stop',
+          req_overrides=dict(stop=('END',)),
+          regex='does not support per-request stop strings',
+      ),
+      dict(
+          testcase_name='temperature',
+          req_overrides=dict(temperature=0.5),
+          regex='does not support per-request temperature overrides',
+      ),
+      dict(
+          testcase_name='temperature_matching_config',
+          req_overrides=dict(temperature=0.0),
+          regex='does not support per-request temperature overrides',
+      ),
+      dict(
+          testcase_name='top_p',
+          req_overrides=dict(top_p=0.9),
+          regex='does not support per-request top_p overrides',
+      ),
+  )
+  def test_unsupported_per_request_override_fails_fast(
+      self, req_overrides, regex
+  ):
+    bad_req = base_sampler_lib.SamplingRequest(
+        request_id='req_bad',
+        prompt='input string',
+        max_tokens=4,
+        **req_overrides,
+    )
+    with self.assertRaisesRegex(NotImplementedError, regex):
+      asyncio.run(self.vanilla_sampler.sample(bad_req))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='stop',
+          req_overrides=dict(stop=('</function>',)),
+          regex='does not support per-request stop strings',
+      ),
+      dict(
+          testcase_name='temperature',
+          req_overrides=dict(temperature=0.8),
+          regex='does not support per-request temperature overrides',
+      ),
+      dict(
+          testcase_name='top_p',
+          req_overrides=dict(top_p=0.9),
+          regex='does not support per-request top_p overrides',
+      ),
+  )
+  def test_unsupported_per_request_override_in_batch_fails_fast(
+      self, req_overrides, regex
+  ):
+    requests = [
+        base_sampler_lib.SamplingRequest(
+            request_id='req_ok', prompt='hello world', max_tokens=4
+        ),
+        base_sampler_lib.SamplingRequest(
+            request_id='req_bad',
+            prompt='input string',
+            max_tokens=4,
+            **req_overrides,
+        ),
+    ]
+    with self.assertRaisesRegex(NotImplementedError, regex):
+      asyncio.run(self.vanilla_sampler.sample(requests))
+
   def test_weight_sync_without_raiden_delegate(self):
     self.assertIsNone(asyncio.run(self.vanilla_sampler.bind_weight_sync()))
     self.assertTrue(

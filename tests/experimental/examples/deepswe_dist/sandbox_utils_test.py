@@ -1545,5 +1545,62 @@ class SetRuntimeContainerTest(absltest.TestCase):
     sandbox_utils.set_runtime_container(None, "eval")
 
 
+class OpenhandsOptionalToolsTest(absltest.TestCase):
+
+  def test_format_system_prompt_prunes_disabled_tools(self):
+    default_prompt = openhands_template.OPENHANDS_SYSTEM_PROMPT
+    self.assertIn('"name": "think"', default_prompt)
+    self.assertNotIn('"name": "task_tracker"', default_prompt)
+    self.assertNotIn("<TASK_MANAGEMENT>", default_prompt)
+    self.assertNotIn("<TASK_TRACKING_PERSISTENCE>", default_prompt)
+    self.assertEqual(
+        default_prompt,
+        openhands_template.format_qwen_tools_system_prompt(),
+    )
+
+    no_think_prompt = openhands_template.format_openhands_system_prompt(
+        enable_think=False
+    )
+    self.assertNotIn('"name": "think"', no_think_prompt)
+    self.assertNotIn('"name": "task_tracker"', no_think_prompt)
+
+    tracker_prompt = openhands_template.format_openhands_system_prompt(
+        enable_task_tracker=True
+    )
+    self.assertIn('"name": "task_tracker"', tracker_prompt)
+    self.assertIn("<TASK_MANAGEMENT>", tracker_prompt)
+    self.assertIn("<TASK_TRACKING_PERSISTENCE>", tracker_prompt)
+
+    custom_body = (
+        "CUSTOM\n<TASK_MANAGEMENT>keep</TASK_MANAGEMENT>\n"
+        "<TASK_TRACKING_PERSISTENCE>keep</TASK_TRACKING_PERSISTENCE>"
+    )
+    custom_prompt = openhands_template.format_qwen_tools_system_prompt(
+        system_prompt=custom_body,
+    )
+    self.assertIn(custom_body, custom_prompt)
+
+  @absltest.skipIf(deepswe is None, "r2egym is not installed")
+  def test_default_disables_task_tracker_and_allows_think_toggle(self):
+    default_agent = deepswe.CodeActAgent()
+    default_prompt = default_agent.chat_completions[0]["content"]
+    self.assertIn('"name": "think"', default_prompt)
+    self.assertNotIn('"name": "task_tracker"', default_prompt)
+    self.assertNotIn("<TASK_MANAGEMENT>", default_prompt)
+    self.assertNotIn("<TASK_TRACKING_PERSISTENCE>", default_prompt)
+    self.assertEqual(default_prompt, openhands_template.OPENHANDS_SYSTEM_PROMPT)
+
+    no_think_agent = deepswe.CodeActAgent(enable_think=False)
+    no_think_prompt = no_think_agent.chat_completions[0]["content"]
+    self.assertNotIn('"name": "think"', no_think_prompt)
+    self.assertNotIn('"name": "task_tracker"', no_think_prompt)
+
+    tracker_agent = deepswe.CodeActAgent(enable_task_tracker=True)
+    tracker_prompt = tracker_agent.chat_completions[0]["content"]
+    self.assertIn('"name": "task_tracker"', tracker_prompt)
+    self.assertIn("<TASK_MANAGEMENT>", tracker_prompt)
+    self.assertIn("<TASK_TRACKING_PERSISTENCE>", tracker_prompt)
+
+
 if __name__ == "__main__":
   absltest.main()

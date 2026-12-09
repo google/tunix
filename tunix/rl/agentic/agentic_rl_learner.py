@@ -38,7 +38,7 @@ import numpy as np
 from orbax.checkpoint import v1 as ocp
 from tunix.common import datatypes as common_datatypes
 from tunix.rl import algorithm_config as algo_config_lib
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.perf.experimental import constants as perf_constants
 from tunix.rl import function_registry
 from tunix.rl import packing

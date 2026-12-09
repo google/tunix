@@ -387,13 +387,13 @@ class SummaryTest(absltest.TestCase):
     self.assertEqual(exit_code, 0)
     lines = out.splitlines()
     # Schema columns come after the base columns; `masked_out` is hidden.
-    self.assertRegex(lines[0], r"\s+reward\s+logp_mean\s+logp_min$")
+    self.assertRegex(lines[0], r"\s+reward\s+valid\s+logp_mean\s+logp_min$")
     self.assertRegex(
         lines[1],
-        rf"\s+{_SUCCEEDED_TRAJECTORY.total_reward}\s+-0\.35\s+-0\.5$",
+        rf"\s+{_SUCCEEDED_TRAJECTORY.total_reward}\s+True\s+-0\.35\s+-0\.5$",
     )
-    # The rollout reports no reward and no logprobs.
-    self.assertRegex(lines[2], r"\s+-\s+-\s+-$")
+    # The rollout reports no status, reward or logprobs, so it is not valid.
+    self.assertRegex(lines[2], r"\s+-\s+False\s+-\s+-$")
     # Schema totals come before the tool calls.
     self.assertIn(
         "Mean reward: 3.5 reported by 1/2\n"

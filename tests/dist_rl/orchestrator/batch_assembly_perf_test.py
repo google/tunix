@@ -43,7 +43,7 @@ from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.rl import packing
 from tunix.rl.agentic.agents import agent_types
-from tunix.rl.agentic.trajectory import trajectory_collect_engine
+from tunix.rl.agentic.trajectory import router_replay_assembler
 
 _FULL_SCALE = flags.DEFINE_bool(
     "batch_assembly_full_scale",
@@ -560,7 +560,7 @@ class BatchAssemblyPerfTest(absltest.TestCase):
       steps: list[agent_types.Step] = []
       for t_idx, raw_t in enumerate(ep_turns):
         encoded_t, ep_enc, new_prompt, promoted = await asyncio.to_thread(
-            trajectory_collect_engine.encode_turn_routed_experts,
+            router_replay_assembler.encode_turn_routed_experts,
             raw_t,
             "auto",
             num_experts,

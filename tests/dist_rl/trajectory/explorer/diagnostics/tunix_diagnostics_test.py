@@ -121,12 +121,12 @@ class TunixDiagnosticsTest(parameterized.TestCase):
         },
     )
 
-  def test_show_header_prints_only_the_logprobs(self) -> None:
+  def test_show_header_prints_the_validity_and_the_logprobs(self) -> None:
     values = self.diagnostics.extract(_VALID_TRAJECTORY)
 
     self.assertEqual(
         list(self.diagnostics.format_show_header(values)),
-        ["logp_mean: -0.35", "logp_min: -0.5"],
+        ["valid: True", "logp_mean: -0.35", "logp_min: -0.5"],
     )
 
   @parameterized.named_parameters(

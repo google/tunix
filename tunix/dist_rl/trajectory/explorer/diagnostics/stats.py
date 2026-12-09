@@ -772,15 +772,22 @@ class RunStats:
         },
     )
 
-  def to_json_records(self) -> list[dict[str, schema_diagnostics.JsonScalar]]:
+  def to_json_records(
+      self, *, rows: pd.Series | None = None
+  ) -> list[dict[str, schema_diagnostics.JsonScalar]]:
     """Returns the rows of `df` as JSON-serializable records, nulls as None.
 
     `to_dict` yields native Python values (unlike `to_json`, which rounds floats
     to 10 significant digits); only the nulls need mapping to None.
+
+    Args:
+      rows: A boolean mask aligned with `df` that selects the rows to return, or
+        None to return every row.
     """
+    df = self.df if rows is None else self.df[rows]
     return [
         {k: None if pd.isna(v) else v for k, v in row.items()}
-        for row in self.df.to_dict(orient="records")
+        for row in df.to_dict(orient="records")
     ]
 
 

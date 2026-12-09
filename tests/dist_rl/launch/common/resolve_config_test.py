@@ -32,7 +32,7 @@ from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.launch.common import resolve_config
 
 
-class ResolveConfigTest(absltest.TestCase):
+class ResolveConfigTest(parameterized.TestCase):
 
   def test_rejects_program_name_or_base_yaml(self):
     for argv in (
@@ -660,7 +660,8 @@ weight_sync_config:
         "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
     ]
     for rollout_engine in ("inprocess_vllm", "vllm"):
-      # vLLM's `MaxTextForCausalLM` never loads the checkpoint itself.
+      # Without a checkpoint path, `MaxTextForCausalLM` starts from random
+      # weights.
       for mode in ("none", "in_memory"):
         with self.subTest(rollout_engine=rollout_engine, mode=mode):
           with self.assertRaisesRegex(
@@ -682,6 +683,155 @@ weight_sync_config:
         self.assertEqual(
             hp.config["rollout_model_config"]["model_source"], "maxtext"
         )
+
+  _MAXTEXT_NONE = (
+      "model_config.model_source=maxtext",
+      "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+      "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+      "weight_sync_config.mode=none",
+  )
+  _UNSCANNED_CKPT = (
+      "vllm_config.engine_kwargs={'additional_config': {'maxtext_config':"
+      " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+  )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unscanned",
+          overrides=(*_MAXTEXT_NONE, _UNSCANNED_CKPT),
+          expected_random_init=False,
+      ),
+      dict(
+          testcase_name="unscanned_vllm",
+          overrides=(*_MAXTEXT_NONE, "rollout_engine=vllm", _UNSCANNED_CKPT),
+          expected_random_init=False,
+      ),
+      dict(
+          testcase_name="raiden_with_empty_load_parameters_path",
+          overrides=(
+              *_MAXTEXT_NONE,
+              "weight_sync_config.mode=raiden",
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config': {'load_parameters_path': ''}}}"
+              ),
+          ),
+          expected_random_init=True,
+      ),
+  )
+  def test_maxtext_rollout_checkpoint_accepts(
+      self,
+      overrides: tuple[str, ...],
+      expected_random_init: bool,
+  ):
+    hp = resolve_config.initialize(list(overrides))
+    self.assertIs(
+        resolve_config.rollout_init_with_random_weights(hp),
+        expected_random_init,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unscanned_with_raiden",
+          overrides=(
+              *_MAXTEXT_NONE,
+              "weight_sync_config.mode=raiden",
+              _UNSCANNED_CKPT,
+          ),
+          exc_type=ValueError,
+          error="load_parameters_path has no effect",
+      ),
+      dict(
+          testcase_name="unscanned_with_raiden_vllm",
+          overrides=(
+              *_MAXTEXT_NONE,
+              "rollout_engine=vllm",
+              "weight_sync_config.mode=raiden",
+              _UNSCANNED_CKPT,
+          ),
+          exc_type=ValueError,
+          error="load_parameters_path has no effect",
+      ),
+      dict(
+          testcase_name="unscanned_with_non_none_mode",
+          overrides=(
+              *_MAXTEXT_NONE,
+              "weight_sync_config.mode=in_memory",
+              _UNSCANNED_CKPT,
+          ),
+          exc_type=ValueError,
+          error="needs weight_sync_config.mode=raiden",
+      ),
+      dict(
+          testcase_name="unscanned_empty_is_unset",
+          overrides=(
+              *_MAXTEXT_NONE,
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config': {'load_parameters_path': ''}}}"
+              ),
+          ),
+          exc_type=ValueError,
+          error="needs weight_sync_config.mode=raiden",
+      ),
+      dict(
+          testcase_name="null_load_parameters_path",
+          overrides=(
+              *_MAXTEXT_NONE,
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config': {'load_parameters_path': null}}}"
+              ),
+          ),
+          exc_type=ValueError,
+          error="load_parameters_path cannot be null.*remove the key instead",
+      ),
+      dict(
+          testcase_name="whitespace_load_parameters_path",
+          overrides=(
+              *_MAXTEXT_NONE,
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config': {'load_parameters_path': '   '}}}"
+              ),
+          ),
+          exc_type=ValueError,
+          error="must not start or end with whitespace",
+      ),
+      dict(
+          testcase_name="padded_load_parameters_path",
+          overrides=(
+              *_MAXTEXT_NONE,
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config':"
+                  " {'load_parameters_path': ' /ckpt/unscanned/0/items '}}}"
+              ),
+          ),
+          exc_type=ValueError,
+          error="must not start or end with whitespace",
+      ),
+      dict(
+          testcase_name="non_string_load_parameters_path",
+          overrides=(
+              *_MAXTEXT_NONE,
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config': {'load_parameters_path': false}}}"
+              ),
+          ),
+          exc_type=TypeError,
+          error="load_parameters_path must be a str, got",
+      ),
+  )
+  def test_maxtext_rollout_checkpoint_rejects(
+      self,
+      overrides: tuple[str, ...],
+      exc_type: type[Exception],
+      error: str,
+  ):
+    with self.assertRaisesRegex(exc_type, error):
+      resolve_config.initialize(list(overrides))
 
   def test_k8s_target_resolves_reference_worker(self):
     # `k8s.sh` rejects the reference worker only for the commands that start
@@ -3069,6 +3219,7 @@ class LauncherSettingsTest(absltest.TestCase):
             "implicit-dirs,metadata-cache:negative-ttl-secs:0"
         ),
         "export K8S_ENABLE_PATHWAYS_PERSISTENCE=false",
+        "export K8S_ROLLOUT_ENABLE_PATHWAYS_PERSISTENCE=false",
         "export K8S_PATHWAYS_PROXY_MEMORY=16G",
         "export K8S_PATHWAYS_PROXY_MEMORY_LIMIT=190G",
         "export K8S_PATHWAYS_RM_MEMORY=4G",
@@ -3109,6 +3260,7 @@ class LauncherSettingsTest(absltest.TestCase):
             "only-dir=a"
         ),
         "cluster_config.pathways.trainer.persistence=true",
+        "cluster_config.pathways.rollout.persistence=true",
         "cluster_config.pathways.rm_memory.limit=''",
         "cluster_config.pathways.server_memory.limit=120G",
     )
@@ -3130,6 +3282,7 @@ class LauncherSettingsTest(absltest.TestCase):
         "export K8S_PATHWAYS_CKPT_GCSFUSE_MOUNT_PATH=/mnt/ckpt",
         "export K8S_PATHWAYS_CKPT_GCSFUSE_MOUNT_OPTIONS=only-dir=a",
         "export K8S_ENABLE_PATHWAYS_PERSISTENCE=true",
+        "export K8S_ROLLOUT_ENABLE_PATHWAYS_PERSISTENCE=true",
         "export K8S_PATHWAYS_RM_MEMORY_LIMIT=''",
         "export K8S_PATHWAYS_SERVER_MEMORY_LIMIT=120G",
     ):
@@ -3174,6 +3327,11 @@ class LauncherSettingsTest(absltest.TestCase):
             "cluster_config.pathways.trainer.persistence=1",
             TypeError,
             "pathways.trainer.persistence must be a bool",
+        ),
+        (
+            "cluster_config.pathways.rollout.persistence=1",
+            TypeError,
+            "pathways.rollout.persistence must be a bool",
         ),
         (
             "cluster_config.pathways.sidecar.shm=1",
@@ -3656,6 +3814,7 @@ class EvalRunTest(parameterized.TestCase):
         *_MAXTEXT_TRAINING_OVERRIDES,
         "vllm_config.return_routed_experts=true",
         "agentic_grpo_config.overlong_filter=true",
+        "weight_sync_config.in_flight_weight_updates=true",
     ]
 
     training = resolve_config.initialize(overrides)
@@ -3665,9 +3824,15 @@ class EvalRunTest(parameterized.TestCase):
 
     self.assertTrue(training.config["vllm_config"]["return_routed_experts"])
     self.assertTrue(training.config["agentic_grpo_config"]["overlong_filter"])
+    self.assertTrue(
+        training.config["weight_sync_config"]["in_flight_weight_updates"]
+    )
     self.assertFalse(evaluation.config["vllm_config"]["return_routed_experts"])
     self.assertFalse(
         evaluation.config["agentic_grpo_config"]["overlong_filter"]
+    )
+    self.assertFalse(
+        evaluation.config["weight_sync_config"]["in_flight_weight_updates"]
     )
 
   @parameterized.named_parameters(
@@ -3749,6 +3914,58 @@ class EvalRunTest(parameterized.TestCase):
     self.assertEqual(hp.config["weight_sync_config"]["mode"], "none")
     # The rollout starts from random weights; the checkpoint replaces them.
     self.assertTrue(resolve_config.rollout_init_with_random_weights(hp))
+
+  @parameterized.named_parameters(
+      ("inprocess_vllm", "inprocess_vllm"),
+      ("vllm", "vllm"),
+  )
+  def test_maxtext_unscanned_checkpoint_eval(self, rollout_engine):
+    hp = resolve_config.initialize([
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        f"rollout_engine={rollout_engine}",
+        "run_mode=eval",
+        (
+            "vllm_config.engine_kwargs={'additional_config': {'maxtext_config':"
+            " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+        ),
+    ])
+
+    self.assertIsNone(resolve_config.eval_checkpoint_path(hp))
+    self.assertEqual(hp.config["weight_sync_config"]["mode"], "none")
+    self.assertFalse(resolve_config.rollout_init_with_random_weights(hp))
+
+  @parameterized.named_parameters(
+      ("inprocess_vllm", "inprocess_vllm"),
+      ("vllm", "vllm"),
+  )
+  def test_eval_rejects_both_eval_checkpoint_and_load_parameters_path(
+      self, rollout_engine
+  ):
+    with self.assertRaisesRegex(ValueError, "set only one checkpoint source"):
+      resolve_config.initialize([
+          *_MAXTEXT_TRAINING_OVERRIDES,
+          f"rollout_engine={rollout_engine}",
+          "run_mode=eval",
+          *_CHECKPOINT,
+          (
+              "vllm_config.engine_kwargs={'additional_config':"
+              " {'maxtext_config':"
+              " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+          ),
+      ])
+
+  def test_eval_rejects_unscanned_checkpoint_with_random_init(self):
+    with self.assertRaisesRegex(ValueError, "would evaluate random weights"):
+      resolve_config.initialize([
+          *_MAXTEXT_TRAINING_OVERRIDES,
+          "run_mode=eval",
+          "vllm_config.init_with_random_weights=true",
+          (
+              "vllm_config.engine_kwargs={'additional_config':"
+              " {'maxtext_config':"
+              " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+          ),
+      ])
 
   @parameterized.named_parameters(
       (

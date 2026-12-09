@@ -139,7 +139,7 @@ class TrainerMainTest(absltest.TestCase):
         serve_kwargs["config_sha256"],
         resolve_config.config_fingerprint(_hp(*argv)),
     )
-    # The worker is stopped after the gRPC server, not drained before it.
+    # The worker is stopped via close_fn with no drain_fn.
     self.assertNotIn("drain_fn", serve_kwargs)
     self.assertIsNone(serve_kwargs["close_fn"]())
     self.mock_worker_service.stop.assert_called_once_with()

@@ -521,7 +521,11 @@ async def serve_worker(
 
   Wakes on SIGINT/SIGTERM, cancellation, or when `worker_service` invokes its
   `set_on_stop` callback (from an incoming `stop(abort=...)` RPC), then shuts
-  down in this order: `drain_fn`, `server.stop_serving()`, then `close_fn`.
+  down in this order: `server.stop_serving()`, `drain_fn`, then `close_fn`.
+  Stopping the server first means no request can reach the worker while
+  `drain_fn` stops it and its engine: the orchestrator sees the disconnect and
+  retries unfinished requests, instead of receiving errors (recorded as
+  `FAILED` trajectories) from requests that ran against the stopping engine.
 
   Args:
     worker_service: Worker RPC service exposed by `GrpcRemoteExecutionServer`.
@@ -533,13 +537,16 @@ async def serve_worker(
       returns it), sent with the registration so that the orchestrator can
       reject a worker that resolved a different config.
     extra_metadata: Optional extra fields merged into the discovery metadata.
-    drain_fn: Optional sync or async callback run before `stop_serving`, e.g. to
-      cancel long-running work so in-flight RPCs return.
-    close_fn: Optional sync callback run after `stop_serving` has cancelled the
-      queued RPCs and waited for the running one, e.g. to release resources
-      those RPCs use. Runs even if `stop_serving` fails. Its own failure
-      propagates, unless the worker was stopped with an abort: it is then
-      logged and the process exits 1.
+    drain_fn: Optional sync or async callback run after `stop_serving` has
+      already cancelled in-flight RPCs and dispatched tasks (runs even if
+      `stop_serving` fails), e.g. to stop the worker and shut down its engine.
+      Failures are logged without aborting teardown.
+    close_fn: Optional sync callback run last, after `stop_serving` has
+      cancelled the queued RPCs and waited for the running one, and after
+      `drain_fn`, e.g. to release resources those RPCs use. Runs even if
+      `stop_serving` or `drain_fn` fails. Its own failure propagates, unless
+      the worker was stopped with an abort: it is then logged and the process
+      exits 1.
 
   Raises:
     SystemExit: With code 1 when stopped with abort=True (or when worker stop
@@ -562,7 +569,7 @@ async def serve_worker(
     raise
   logging.info("Serving %s worker on port %d.", role, port)
   # Everything after `start_serving_async` is inside the `try`, so the server is
-  # always drained, stopped, and closed, even if discovery registration fails.
+  # always stopped, drained, and closed, even if discovery registration fails.
   try:
     metadata: dict[str, object] = {
         "service_type": role,
@@ -594,23 +601,27 @@ async def serve_worker(
         loop.remove_signal_handler(sig)
   finally:
     await asyncio.sleep(0)
-    # TODO(noghabi): Let `drain_fn` failures propagate too, once `stop_serving`
-    # and `close_fn` have run (check the rollout's drain first).
-    if drain_fn is not None:
-      logging.info("Draining %s worker...", role)
-      try:
-        result = drain_fn()
-        if result is not None:
-          await result
-        logging.info("%s worker drained.", role.capitalize())
-      except Exception:  # pylint: disable=broad-exception-caught
-        logging.exception("Failed to drain %s worker cleanly.", role)
     try:
-      # The grace lets the `stop` RPC that woke this loop return its response
-      # to the orchestrator before the server goes away.
+      # `stop_serving` rejects new RPCs immediately, gives already-open RPCs
+      # (the `stop` RPC reply, or a rollout that finishes in time) up to the
+      # grace period on every wakeup, then cancels them and their dispatched
+      # tasks. Keeping one grace for all wakeups avoids tracking the wakeup
+      # source and costs at most 5 s on SIGTERM.
       await server.stop_serving(grace=_STOP_SERVING_GRACE_S)
     finally:
       try:
+        # TODO(noghabi): Let `drain_fn` failures propagate too, once
+        # `stop_serving` and `close_fn` have run (check the rollout's drain
+        # first).
+        if drain_fn is not None:
+          logging.info("Draining %s worker...", role)
+          try:
+            result = drain_fn()
+            if result is not None:
+              await result
+            logging.info("%s worker drained.", role.capitalize())
+          except Exception:  # pylint: disable=broad-exception-caught
+            logging.exception("Failed to drain %s worker cleanly.", role)
         if close_fn is not None:
           logging.info("Closing %s worker...", role)
           close_fn()

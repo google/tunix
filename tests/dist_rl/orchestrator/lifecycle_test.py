@@ -894,6 +894,74 @@ class LifecycleDriverTest(absltest.TestCase):
         ["initialize"],
     )
 
+  def test_default_max_workers_fans_out_above_32_in_single_wave(self):
+    fleet_size = 40
+    start_barrier = threading.Barrier(fleet_size, timeout=5.0)
+    stop_barrier = threading.Barrier(fleet_size, timeout=5.0)
+
+    class _BarrierWorker(mock_worker.MockWorker):
+
+      def start(self) -> datatypes.Response:
+        start_barrier.wait()
+        return super().start()
+
+      def stop(self) -> datatypes.Response:
+        stop_barrier.wait()
+        return super().stop()
+
+    registry = worker_registry.WorkerRegistry()
+    for i in range(fleet_size):
+      registry.register(_BarrierWorker(f"r{i}", roles={"rollout"}))
+
+    driver = lifecycle.LifecycleDriver(registry)
+    driver.bring_up(_DUMMY_DATA)
+    self.assertLen(
+        registry.targets(statuses=(worker_registry.AdmissionStatus.ACTIVE,)),
+        fleet_size,
+    )
+    driver.shutdown()
+
+  def test_invalid_max_workers_raises(self):
+    registry = worker_registry.WorkerRegistry()
+    for bad_value in (0, -1):
+      with self.assertRaisesRegex(ValueError, "max_workers must be >= 1"):
+        lifecycle.LifecycleDriver(registry, max_workers=bad_value)
+    for bad_type in (True, "4", 1.5):
+      with self.assertRaisesRegex(TypeError, "max_workers must be an int"):
+        lifecycle.LifecycleDriver(
+            registry, max_workers=bad_type  # pytype: disable=wrong-arg-types
+        )
+
+  def test_warns_when_fleet_exceeds_max_workers(self):
+    registry = worker_registry.WorkerRegistry()
+    for i in range(3):
+      registry.register(mock_worker.MockWorker(f"r{i}", roles={"rollout"}))
+    driver = lifecycle.LifecycleDriver(registry, max_workers=2)
+
+    with self.assertLogs(level="WARNING") as bring_up_logs:
+      driver.bring_up(_DUMMY_DATA)
+    self.assertIn(
+        "bring-up: 3 workers exceed max_workers=2", bring_up_logs.output[0]
+    )
+    self.assertIn("in 2 waves", bring_up_logs.output[0])
+
+    with self.assertLogs(level="WARNING") as shutdown_logs:
+      driver.shutdown()
+    self.assertIn(
+        "shutdown: 3 workers exceed max_workers=2", shutdown_logs.output[0]
+    )
+    self.assertIn("in 2 waves", shutdown_logs.output[0])
+
+  def test_does_not_warn_when_fleet_fits_max_workers(self):
+    registry = worker_registry.WorkerRegistry()
+    for i in range(2):
+      registry.register(mock_worker.MockWorker(f"r{i}", roles={"rollout"}))
+    driver = lifecycle.LifecycleDriver(registry, max_workers=2)
+
+    with self.assertNoLogs(level="WARNING"):
+      driver.bring_up(_DUMMY_DATA)
+      driver.shutdown()
+
 
 if __name__ == "__main__":
   absltest.main()
