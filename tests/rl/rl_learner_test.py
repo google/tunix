@@ -11,9 +11,9 @@ from flax import nnx
 import numpy as np
 import optax
 from tunix.common import test_utils
-from tunix.rl import algorithm_config as algo_config_lib
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
+from tunix.rl.algo import algorithm_config as algo_config_lib
 from tunix.rl.queue import data_queue as queue_lib
 from tunix.tests import multiprocess_test_utils
 

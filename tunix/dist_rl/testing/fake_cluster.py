@@ -33,7 +33,7 @@ from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import rollout_worker as rollout_worker_lib
 from tunix.dist_rl.worker import trainer_worker as trainer_worker_lib
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 
 class RecordingFaultHandler(weight_sync.WeightSyncHandler):

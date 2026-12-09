@@ -23,8 +23,8 @@ import pandas as pd
 from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.dist_rl.trajectory.explorer.diagnostics import formatting
 from tunix.dist_rl.trajectory.explorer.diagnostics import schema_diagnostics
-from tunix.rl import advantages
 from tunix.rl.agentic.agents import agent_types
+from tunix.rl.algo import advantages
 
 _RUNNING_STATUS = agent_types.TrajectoryStatus.RUNNING.name
 # The statuses, stripped and upper-cased, of the rollouts that are not valid

@@ -37,15 +37,12 @@ import jax.numpy as jnp
 import numpy as np
 from orbax.checkpoint import v1 as ocp
 from tunix.common import datatypes as common_datatypes
-from tunix.rl import algorithm_config as algo_config_lib
+from tunix.rl.algo import algorithm_config as algo_config_lib
 from tunix.rl.common import train_common as common
 from tunix.perf.experimental import constants as perf_constants
-from tunix.rl import function_registry
 from tunix.rl import packing
-from tunix.rl import reward_manager  # pylint: disable=unused-import
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import sub_batch_checkpoint
-from tunix.rl.rollout import base_rollout
 from tunix.rl import utils as rl_utils
 from tunix.rl.agentic import utils as agentic_utils
 from tunix.rl.agentic.agents import agent_types
@@ -53,6 +50,9 @@ from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.agents import model_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.agentic.environments import task_environment
+from tunix.rl.algo import function_registry
+from tunix.rl.algo import reward_manager  # pylint: disable=unused-import
+from tunix.rl.rollout import base_rollout
 from tunix.utils import compat
 from tunix.rl.agentic.pipeline import rollout_orchestrator
 from tunix.rl.agentic.rewards import reward  # pylint: disable=unused-import

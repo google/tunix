@@ -19,8 +19,8 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from tunix.rl import algo_core  # pylint: disable=unused-import
-from tunix.rl import function_registry as fr
+from tunix.rl.algo import algo_core  # pylint: disable=unused-import
+from tunix.rl.algo import function_registry as fr
 from tunix.rl.grpo import drgrpo_learner as drgrpo_lib
 from tunix.rl.grpo import grpo_learner as grpo_lib
 from tunix.tests import test_common as tc
