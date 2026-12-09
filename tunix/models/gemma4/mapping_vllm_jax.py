@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Tuple
 
 from flax import nnx
@@ -23,6 +24,8 @@ import jax.numpy as jnp
 
 Sharding = Tuple[str | None, ...]
 MappingEntry = Tuple[str, Sharding]
+# A flat-state path: attribute names and integer (layer) indices.
+_Path = tuple[str | int, ...]
 
 
 TO_HF_MAPPINGS = {
@@ -160,17 +163,37 @@ def preprocess_src_state(src_state: Any, tp_size: int = 1) -> Any:
   * `mlp.gate_proj.kernel` and `mlp.up_proj.kernel` are concatenated into
     `mlp.gate_up_proj.kernel` in vLLM's TP-interleaved `[gate_0, up_0, ...]`
     layout (matching `tpu_inference`'s `JaxMergedColumnParallelLinear`).
+  * Gemma 4 has no vLLM LoRA mapping yet, so a state with any LoRA leaf
+    (`nnx.LoRAParam`, or a name ending in `lora_a` / `lora_b`) raises instead
+    of having its adapters dropped silently.
+
+  Raises:
+    NotImplementedError: If `src_state` holds any LoRA leaf.
   """
   if not hasattr(src_state, 'flat_state'):
     return src_state
 
-  new_flat_state = []
-  layers_gate = {}
-  layers_up = {}
+  flat = list(src_state.flat_state())
+  lora_keys = [keys for keys, param in flat if _is_lora_leaf(keys, param)]
+  if lora_keys:
+    raise NotImplementedError(
+        'Gemma 4 has no vLLM LoRA mapping yet, so a state with LoRA leaves'
+        f' cannot be synced to vLLM ({len(lora_keys)} LoRA leaves, e.g.'
+        f" {'.'.join(map(str, lora_keys[0]))}). Merge the adapters into the"
+        ' base weights before syncing, or see google/tunix#2883.'
+    )
 
-  for keys, param in src_state.flat_state():
-    src_key = '.'.join(str(k) for k in keys)
-    if 'attn.kv_einsum.w' in src_key:
+  new_flat_state = []
+  # Keyed by the MLP block's path.
+  layers_gate: dict[_Path, tuple[_Path, Any]] = {}
+  layers_up: dict[_Path, tuple[_Path, Any]] = {}
+
+  for keys, param in flat:
+    # Match whole path elements: a substring test would also match any leaf
+    # whose name merely contains these, such as `attn.kv_einsum.w_lora_b`.
+    # Integer elements (layer indices) never equal these names, so no str().
+    suffix = keys[-3:]
+    if suffix == ('attn', 'kv_einsum', 'w'):
       val = param.value if hasattr(param, 'value') else param
       new_flat_state.append(
           (keys[:-2] + ('k_einsum', 'w'), _wrap_like(param, val[0]))
@@ -178,18 +201,25 @@ def preprocess_src_state(src_state: Any, tp_size: int = 1) -> Any:
       new_flat_state.append(
           (keys[:-2] + ('v_einsum', 'w'), _wrap_like(param, val[1]))
       )
-    elif 'mlp.gate_proj.kernel' in src_key:
-      layers_gate[keys[1]] = (keys, param)
-    elif 'mlp.up_proj.kernel' in src_key:
-      layers_up[keys[1]] = (keys, param)
+    elif suffix == ('mlp', 'gate_proj', 'kernel'):
+      # Key by the MLP block's whole path, not `keys[1]`, so layers under
+      # different parents (or deeper paths) cannot collide.
+      layers_gate[keys[:-2]] = (keys, param)
+    elif suffix == ('mlp', 'up_proj', 'kernel'):
+      layers_up[keys[:-2]] = (keys, param)
     else:
       new_flat_state.append((keys, param))
 
-  for layer_idx, (gate_keys, gate_param) in layers_gate.items():
-    if layer_idx not in layers_up:
+  # An up kernel with no gate kernel passes through unchanged.
+  for mlp_key, up_entry in layers_up.items():
+    if mlp_key not in layers_gate:
+      new_flat_state.append(up_entry)
+
+  for mlp_key, (gate_keys, gate_param) in layers_gate.items():
+    if mlp_key not in layers_up:
       new_flat_state.append((gate_keys, gate_param))
       continue
-    _, up_param = layers_up[layer_idx]
+    _, up_param = layers_up[mlp_key]
     gate_val = gate_param.value if hasattr(gate_param, 'value') else gate_param
     up_val = up_param.value if hasattr(up_param, 'value') else up_param
     if tp_size > 1:
@@ -212,6 +242,16 @@ def preprocess_src_state(src_state: Any, tp_size: int = 1) -> Any:
     ))
 
   return src_state.from_flat_path(new_flat_state)
+
+
+_LORA_NAME = re.compile(r'(^|_)lora_[ab]$')
+
+
+def _is_lora_leaf(keys: _Path, param: Any) -> bool:
+  """Returns whether a flat-state leaf is a LoRA adapter weight."""
+  return isinstance(param, nnx.LoRAParam) or bool(
+      _LORA_NAME.search(str(keys[-1]))
+  )
 
 
 def _wrap_like(param: Any, val: Any) -> Any:
