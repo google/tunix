@@ -55,7 +55,7 @@ Python):
 Tunix ensures fault tolerance primarily through its checkpointing mechanism,
 allowing training to resume after interruptions such as machine restarts or
 pre-emptions. For long-running RL steps,
-[`SubBatchCheckpointManager`](https://github.com/google/tunix/blob/main/tunix/rl/sub_batch_checkpoint.py#L147)
+[`SubBatchCheckpointManager`](https://github.com/google/tunix/blob/main/tunix/rl/infra/orchestrator/sub_batch_checkpoint.py)
 persists rollouts mid-step so interrupted global steps do not need to regenerate
 completed sub-batches. In disaggregated distributed RL (`tunix.dist_rl`),
 [`FaultToleranceManager`](https://github.com/google/tunix/blob/main/tunix/dist_rl/orchestrator/fault_tolerance_manager.py#L37)

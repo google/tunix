@@ -36,7 +36,7 @@ from tunix.perf import trace as trace_lib
 from tunix.perf.experimental import tracer as perf_tracer_v2
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl.grpo import grpo_learner as grpo_lib
-from tunix.rl.queue import data_queue as queue_lib
+from tunix.rl.infra.queue import data_queue as queue_lib
 from tunix.rl.rollout import base_rollout
 from tunix.sft import profiler
 from tunix.tests import test_common as tc

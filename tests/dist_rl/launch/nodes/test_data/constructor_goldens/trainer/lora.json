@@ -107,7 +107,8 @@
           "gradient_accumulation_steps": 32,
           "metrics_prefix": "actor",
           "pbar_description": "Actor Training",
-          "resume_from_checkpoint_on_init": false
+          "resume_from_checkpoint_on_init": false,
+          "skip_step_on_nan": false
         }
       }
     },

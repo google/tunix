@@ -35,12 +35,12 @@ from tunix.dist_rl.common import registry
 from tunix.dist_rl.common import timeouts
 from tunix.dist_rl.rollout import manager as manager_lib
 from tunix.dist_rl.rollout import sampler as sampler_lib
-from tunix.dist_rl.trajectory import store as trajectory_store_lib
-from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import otel_metrics
 from tunix.dist_rl.worker import staging_buffer as staging_buffer_lib
 from tunix.rl.rollout import base_rollout
+from tunix.trajectory import store as trajectory_store_lib
+from tunix.trajectory import trajectory as trajectory_lib
 
 if TYPE_CHECKING:
   from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top

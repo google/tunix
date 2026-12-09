@@ -13,26 +13,16 @@
 # limitations under the License.
 """Helper functions for GRPO Trainer."""
 
-import dataclasses
-import jax
 from tunix.rl import rl_learner
-from tunix.rl.algo import algo_core
-from tunix.rl.algo import function_registry
+from tunix.rl.algo import algorithm_config as algo_config_lib
 from tunix.rl.grpo import grpo_learner as grpo_learner_lib
 
 TrainingInputT = rl_learner.TrainingInputT
 RewardFn = rl_learner.RewardFn
 MetricFn = rl_learner.MetricFn
 
-
-@dataclasses.dataclass(kw_only=True)
-class DrGRPOConfig(grpo_learner_lib.GRPOConfig):
-  """Configuration for DrGRPO."""
-
-  # https://arxiv.org/abs/2503.20783
-  algo_variant: str = dataclasses.field(default="drgrpo", init=False)
-  advantage_estimator: str = dataclasses.field(default="drgrpo", init=False)
-  loss_agg_mode: str = dataclasses.field(default="sequence-mean-token-scale")
+# Re-export canonical DrGRPOConfig for backward compatibility.
+DrGRPOConfig = algo_config_lib.DrGRPOConfig
 
 
 class DrGRPOLearner(grpo_learner_lib.GrpoLearner[DrGRPOConfig]):
