@@ -134,10 +134,16 @@ _LAZY_EXPORTS: Final[Mapping[str, tuple[str, str]]] = {
 
 __all__ = tuple(_LAZY_EXPORTS)
 
+# Subpackages that `tunix.<name>` imports on first read, so code that only ran
+# `import tunix` can reach the deprecated `tunix.rl.<name>` aliases.
+_LAZY_SUBPACKAGES: Final[frozenset[str]] = frozenset({"rl"})
+
 
 if not TYPE_CHECKING:
 
   def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
+    if name in _LAZY_SUBPACKAGES:
+      return importlib.import_module(f"{__name__}.{name}")
     if name not in _LAZY_EXPORTS:
       raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module_name, attr_name = _LAZY_EXPORTS[name]

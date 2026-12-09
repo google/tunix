@@ -45,6 +45,7 @@ class ReferenceScoringCore(Protocol):
       temperature: float = 1.0,
       segment_ids: jax.Array | None = None,
       segment_positions: jax.Array | None = None,
+      token_mask: jax.Array | None = None,
   ) -> jax.Array:
     ...
 
@@ -184,37 +185,50 @@ class InferenceWorker(abstract_worker.Worker):
             "LogprobsRequest must specify both segment_ids and"
             " segment_positions or neither."
         )
+      if segment_ids is not None and req.token_mask is not None:
+        raise ValueError("Use packed segment metadata or token_mask, not both.")
+      side_inputs: dict[str, np.ndarray] = {}
+      if segment_ids is not None:
+        assert segment_positions is not None
+        side_inputs["segment_ids"] = segment_ids
+        side_inputs["segment_positions"] = segment_positions
+      if req.token_mask is not None:
+        token_mask = np.asarray(req.token_mask, dtype=np.bool_)
+        expected_shape = (
+            prompt_tokens.shape[0],
+            prompt_tokens.shape[1] + completion_tokens.shape[1],
+        )
+        if token_mask.shape != expected_shape:
+          raise ValueError(
+              f"token_mask shape {token_mask.shape} does not match expected"
+              f" shape {expected_shape}."
+          )
+        side_inputs["token_mask"] = token_mask
 
       def _score(
           prompt_chunk: np.ndarray,
           completion_chunk: np.ndarray,
-          segment_ids_chunk: np.ndarray | None = None,
-          segment_positions_chunk: np.ndarray | None = None,
+          *side_chunks: np.ndarray,
       ) -> jax.Array:
-        segment_kwargs: dict[str, jax.Array] = {}
-        if (
-            segment_ids_chunk is not None
-            and segment_positions_chunk is not None
-        ):
-          segment_kwargs = {
-              "segment_ids": jnp.asarray(segment_ids_chunk, dtype=jnp.int32),
-              "segment_positions": jnp.asarray(
-                  segment_positions_chunk, dtype=jnp.int32
-              ),
-          }
         return self._core.get_ref_per_token_logps(
             prompt_tokens=jnp.asarray(prompt_chunk, dtype=jnp.int32),
             completion_tokens=jnp.asarray(completion_chunk, dtype=jnp.int32),
             pad_id=self._pad_id,
             eos_id=self._eos_id,
             temperature=temperature,
-            **segment_kwargs,
+            **{
+                name: jnp.asarray(chunk)
+                for name, chunk in zip(side_inputs, side_chunks, strict=True)
+            },
         )
 
-      chunk_inputs = [prompt_tokens, completion_tokens]
-      if segment_ids is not None and segment_positions is not None:
-        chunk_inputs.extend([segment_ids, segment_positions])
-      logps = batch_utils.apply_chunked(_score, self._chunk_size, *chunk_inputs)
+      logps = batch_utils.apply_chunked(
+          _score,
+          self._chunk_size,
+          prompt_tokens,
+          completion_tokens,
+          *side_inputs.values(),
+      )
       return datatypes.LogprobsResponse(
           request_id=req.request_id,
           per_token_logps=np.asarray(logps, dtype=np.float32),

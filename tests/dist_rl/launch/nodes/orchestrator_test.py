@@ -48,7 +48,7 @@ from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import remote_execution
-from tunix.rl import reward_manager
+from tunix.rl.algo import reward_manager
 from tunix.sft import metrics_logger as metrics_logger_lib
 
 # A task `data_module`: `create_dataset` takes the base `data_config` keys

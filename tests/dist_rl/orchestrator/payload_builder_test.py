@@ -20,10 +20,10 @@ from absl.testing import absltest
 import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import payload_builder
-from tunix.rl import advantages as rl_advantages
-from tunix.rl import algorithm_config
-from tunix.rl import function_registry
 from tunix.rl import packing
+from tunix.rl.algo import advantages as rl_advantages
+from tunix.rl.algo import algorithm_config
+from tunix.rl.algo import function_registry
 
 _ROUTING_LAYERS = 2
 _ROUTING_TOP_K = 2

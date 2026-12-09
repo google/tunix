@@ -45,7 +45,7 @@ from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 _summarize_list = logging_utils.summarize_list
 # Maximum number of contiguous trajectories per prompt stripe.

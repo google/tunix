@@ -8,7 +8,7 @@
       }
     },
     {
-      "tunix.rl.algorithm_config.GRPOConfig": {
+      "tunix.rl.algo.algorithm_config.GRPOConfig": {
         "kwargs": {
           "advantage_estimator": "grpo",
           "beta": 0.0,
@@ -143,7 +143,7 @@
     {
       "tunix.dist_rl.orchestrator.rl_program.StandardRLProgram": {
         "kwargs": {
-          "algo_config": "<tunix.rl.algorithm_config.GRPOConfig()>",
+          "algo_config": "<tunix.rl.algo.algorithm_config.GRPOConfig()>",
           "batch_config": "<tunix.dist_rl.orchestrator.batch_assembly.BatchConfig()>",
           "batch_size": 4,
           "dataset": {

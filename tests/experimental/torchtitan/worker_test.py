@@ -50,7 +50,7 @@ from tunix.experimental.torchtitan.engine import TorchTitanEngineConfig
 from tunix.experimental.torchtitan.worker import run_follower_loop
 from tunix.experimental.torchtitan.worker import slice_payload_for_rank
 from tunix.experimental.torchtitan.worker import TorchTitanTrainerWorker
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 import multiprocessing
 
@@ -223,7 +223,7 @@ def _run_worker_process(
     )
     logp_resp = worker.per_token_logps(logp_req)
     ref_logps = ref_engine.per_token_logps(
-        test_p, test_c, pad_id=0, temperature=1.0
+        test_p, test_c, pad_id=0, temperature=1.0, prompt_mask=test_p != 0
     )
 
     # Test non-divisible batch size (B=3 on world_size=2)
@@ -242,7 +242,7 @@ def _run_worker_process(
     )
     logp_resp_3 = worker.per_token_logps(logp_req_3)
     ref_logps_3 = ref_engine.per_token_logps(
-        test_p_3, test_c_3, pad_id=0, temperature=1.0
+        test_p_3, test_c_3, pad_id=0, temperature=1.0, prompt_mask=test_p_3 != 0
     )
 
     # Weight sync
@@ -623,6 +623,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
     old_topk_logps = np.linspace(-1.0, -0.1, 24, dtype=np.float32).reshape(
         4, 3, 2
     )
+    completion_attention_mask = np.arange(12).reshape(4, 3) % 2 == 0
 
     payload = datatypes.RLTrainerPayload(
         prompt_ids=p_ids,
@@ -630,6 +631,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
         completion_ids=c_ids,
         completion_mask=c_mask,
         advantages=adv,
+        completion_attention_mask=completion_attention_mask,
         old_topk_token_ids=old_topk_token_ids,
         old_topk_logps=old_topk_logps,
     )
@@ -641,6 +643,12 @@ class TorchTitanWorkerTest(absltest.TestCase):
     self.assertEqual(sliced_1.prompt_ids.shape, (2, 2))
     np.testing.assert_array_equal(sliced_0.advantages, [1.0, 2.0])
     np.testing.assert_array_equal(sliced_1.advantages, [3.0, 4.0])
+    np.testing.assert_array_equal(
+        sliced_0.completion_attention_mask, completion_attention_mask[:2]
+    )
+    np.testing.assert_array_equal(
+        sliced_1.completion_attention_mask, completion_attention_mask[2:]
+    )
     self.assertIsNotNone(sliced_0.old_topk_token_ids)
     self.assertIsNotNone(sliced_1.old_topk_token_ids)
     self.assertIsNotNone(sliced_0.old_topk_logps)
@@ -1004,6 +1012,12 @@ class TorchTitanWorkerTest(absltest.TestCase):
                 routed_experts=np.zeros((2, 7, 1, 1), dtype=np.int16),
             ),
         ),
+        (
+            "token_mask",
+            dataclasses.replace(
+                logps_base, token_mask=np.ones((2, 3), dtype=np.bool_)
+            ),
+        ),
     ):
       with self.assertRaisesRegex(ValueError, field_name):
         worker.per_token_logps(bad_req)
@@ -1211,10 +1225,18 @@ class TorchTitanWorkerTest(absltest.TestCase):
     )
 
     logps_unbucketed = engine_unbucketed.per_token_logps(
-        prompt_ids, completion_ids, pad_id=0, temperature=1.0
+        prompt_ids,
+        completion_ids,
+        pad_id=0,
+        temperature=1.0,
+        prompt_mask=prompt_mask > 0,
     )
     logps_bucketed = engine_bucketed.per_token_logps(
-        prompt_ids, completion_ids, pad_id=0, temperature=1.0
+        prompt_ids,
+        completion_ids,
+        pad_id=0,
+        temperature=1.0,
+        prompt_mask=prompt_mask > 0,
     )
     self.assertEqual(logps_unbucketed.shape, (2, 7))
     self.assertEqual(logps_bucketed.shape, (2, 7))
@@ -1797,6 +1819,59 @@ class TorchTitanWorkerTest(absltest.TestCase):
       mock_bcast.assert_not_called()
     self.assertFalse(worker._spmd_broken)
     self.assertEqual(worker.state, datatypes.WorkerState.READY)
+
+  def test_per_token_logps_takes_prompt_validity_from_token_mask(self):
+    mock_engine = mock.MagicMock()
+    mock_engine.policy_version = 1
+    mock_engine.per_token_logps.return_value = np.zeros(
+        (2, 2), dtype=np.float32
+    )
+    worker = TorchTitanTrainerWorker(
+        engine=mock_engine, control_pg=mock.MagicMock(), dp_pg=mock.MagicMock()
+    )
+    worker.start()
+    # `pad_id` is 0. Rows 0 and 2 hold a real prompt token equal to it, which
+    # only `token_mask` keeps in context.
+    request = datatypes.LogprobsRequest(
+        prompt_tokens=np.array(
+            [[0, 10, 0, 11], [12, 13, 14, 15], [0, 0, 0, 16]], dtype=np.int32
+        ),
+        completion_tokens=np.array([[20, 2], [21, 2], [22, 2]], dtype=np.int32),
+        temperature=1.0,
+        pad_id=0,
+        eos_id=2,
+        token_mask=np.array(
+            [[0, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1], [0, 0, 1, 1, 1, 0]],
+            dtype=np.bool_,
+        ),
+    )
+
+    def _gather(local_logps, gathered, **kwargs):
+      del kwargs
+      gathered[:] = [local_logps, local_logps]
+
+    with (
+        mock.patch.object(dist, "get_world_size", return_value=2),
+        mock.patch.object(dist, "broadcast_object_list") as broadcast,
+        mock.patch.object(dist, "gather_object", side_effect=_gather),
+    ):
+      worker.per_token_logps(request)
+      # The batch of 3 is padded with a copy of row 0 and split over 2 ranks.
+      command = broadcast.call_args.args[0][0]
+      self.assertEqual(command[0], "per_token_logps")
+      np.testing.assert_array_equal(command[2][0], [[0, 1, 1, 1], [1, 1, 1, 1]])
+      np.testing.assert_array_equal(command[2][1], [[0, 0, 1, 1], [0, 1, 1, 1]])
+      np.testing.assert_array_equal(
+          mock_engine.per_token_logps.call_args.kwargs["prompt_mask"],
+          command[2][0],
+      )
+
+      # Without `token_mask`, prompt validity is inferred from the pad ID.
+      worker.per_token_logps(dataclasses.replace(request, token_mask=None))
+      np.testing.assert_array_equal(
+          mock_engine.per_token_logps.call_args.kwargs["prompt_mask"],
+          [[0, 1, 0, 1], [1, 1, 1, 1]],
+      )
 
   def test_release_weight_sync_none_handles_exporter_and_transitions_ready(
       self,

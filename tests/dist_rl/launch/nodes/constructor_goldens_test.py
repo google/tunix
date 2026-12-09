@@ -100,8 +100,8 @@ from tunix.generate import tokenizer_adapter
 from tunix.models import automodel
 from tunix.models.gemma4 import mapping_vllm_jax as gemma4_mapping
 from tunix.models.qwen3 import mapping_vllm_jax as qwen3_mapping
-from tunix.rl import algorithm_config
 from tunix.rl.agentic.parser.chat_template_parser import parser as chat_parser_lib
+from tunix.rl.algo import algorithm_config
 from tunix.rl.inference import inference_worker as rl_inference_worker
 from tunix.sft import checkpoint_options
 from tunix.sft import metrics_logger

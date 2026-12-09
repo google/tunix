@@ -56,10 +56,10 @@ from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import step_telemetry
 from tunix.dist_rl.queue_manager import trajectory_queue_manager
 from tunix.dist_rl.trajectory import store as trajectory_store_lib
-from tunix.rl import advantages as advantages_lib
-from tunix.rl import algorithm_config
-from tunix.rl import function_registry
-from tunix.rl import reward_manager as reward_manager_lib
+from tunix.rl.algo import advantages as advantages_lib
+from tunix.rl.algo import algorithm_config
+from tunix.rl.algo import function_registry
+from tunix.rl.algo import reward_manager as reward_manager_lib
 from tunix.rl.common import train_common as rl_common
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.utils import trajectory_logger
@@ -1788,6 +1788,7 @@ class StandardRLProgram(RLProgram):
         # actual training forward rather than a freshly re-gated one.
         routed_experts=batch.routed_experts,
         metadata=self._lineage_metadata(batch.metadata),
+        token_mask=batch_assembly.batch_token_mask(batch),
     )
     trainer_logps = await self.engine.per_token_logps(
         datatypes.Role.ACTOR, items=logps_req
@@ -2163,6 +2164,7 @@ class StandardRLProgram(RLProgram):
                 segment_ids=batch.segment_ids,
                 segment_positions=batch.segment_positions,
                 metadata=batch_lineage_meta,
+                token_mask=batch_assembly.batch_token_mask(batch),
             )
             ref_logps = await self.engine.per_token_logps(
                 datatypes.Role.REFERENCE,
