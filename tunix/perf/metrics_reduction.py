@@ -24,8 +24,9 @@ pickled.
 
 The NumPy reducers are built in. Modules that define other reducers or
 weighted metric types register them when they are imported: `tunix.sft.utils`
-registers `weighted_mean` and `WeightedMetric`, and `tunix.rl.common` registers
-`global_weighted_mean`, `mean_of_means` and `PearsonMetric`.
+registers `weighted_mean` and `WeightedMetric`, and
+`tunix.rl.common.train_common` registers `global_weighted_mean`,
+`mean_of_means` and `PearsonMetric`.
 
 Unlike `tunix.perf.metrics`, this module depends on JAX.
 """
@@ -108,7 +109,8 @@ def register_reducer(name: str, reducer: Callable[..., Any]) -> None:
   Built in: `mean`, `sum`, `min`, `max`, `std` and their NaN-aware NumPy
   variants (`nanmean`, ...). `tunix.sft.utils` registers `weighted_mean`
   (`weighted_metric_mean`, which also reduces `PearsonMetric`), and
-  `tunix.rl.common` registers `global_weighted_mean` and `mean_of_means`.
+  `tunix.rl.common.train_common` registers `global_weighted_mean` and
+  `mean_of_means`.
 
   Args:
     name: The reducer's name.
@@ -161,7 +163,7 @@ def register_weighted_metric_type(tag: str, cls: type[Any]) -> None:
   imported again.
 
   `tunix.sft.utils` registers `weighted` (`WeightedMetric`), and
-  `tunix.rl.common` registers `pearson` (`PearsonMetric`).
+  `tunix.rl.common.train_common` registers `pearson` (`PearsonMetric`).
 
   Args:
     tag: The type's tag in the payloads that processes exchange.

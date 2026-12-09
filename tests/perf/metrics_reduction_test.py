@@ -31,7 +31,7 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.perf import metrics
 from tunix.perf import metrics_reduction
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.sft import utils as sft_utils
 
 # ML frameworks that `tunix.perf.metrics` does not import.
