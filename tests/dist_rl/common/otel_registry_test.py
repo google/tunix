@@ -276,5 +276,35 @@ class OtelRegistryTest(absltest.TestCase):
         bytes_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+  def test_trainer_mfu_specs_and_ratio_chart(self):
+    self.assertEqual(
+        otel_registry.TRAINER_FLOPS_OPS, ("fwd_bwd", "per_token_logps")
+    )
+    self.assertEqual(otel_registry.TRAINER_MFU_SCOPES, ("wall", "active"))
+    flops = otel_registry.TRAINER_FLOPS_TOTAL_SPEC
+    self.assertEqual(flops.name, "tunix.trainer.flops.total")
+    self.assertEqual(flops.kind, "counter")
+    self.assertEqual(flops.unit, "TFLOP")
+    self.assertTrue(flops.show_on_dashboard)
+
+    peak = otel_registry.TRAINER_PEAK_TFLOPS_SEC_SPEC
+    self.assertEqual(peak.name, "tunix.trainer.peak_tflops_sec")
+    self.assertEqual(peak.kind, "counter")
+    self.assertFalse(peak.show_on_dashboard)
+
+    mfu_chart = otel_registry.TRAINER_MFU_RATIO_CHART
+    self.assertEqual(mfu_chart.title, "tunix.trainer.mfu")
+    self.assertEqual(mfu_chart.role, "trainer")
+    self.assertEqual(
+        [s.legend_template for s in mfu_chart.series], ["wall", "active"]
+    )
+    self.assertIn(mfu_chart, otel_registry.ratio_charts_by_role()["trainer"])
+
+    with self.assertRaisesRegex(ValueError, "high-cardinality"):
+      otel_registry.RatioSeriesSpec(
+          numerator_metric="tunix.trainer.flops.total",
+          denominator_metric="tunix.trainer.peak_tflops_sec",
+          group_by=("worker_id",),
+      )
 if __name__ == "__main__":
   absltest.main()

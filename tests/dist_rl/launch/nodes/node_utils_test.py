@@ -646,6 +646,7 @@ class ServeWorkerTest(absltest.TestCase):
   def setUp(self):
     super().setUp()
     self.context = mock.MagicMock()
+    self.context.allocated_chips.return_value = None
     self.worker = _StubWorker()
     self.server = mock.MagicMock(
         spec=remote_execution.GrpcRemoteExecutionServer
@@ -659,6 +660,17 @@ class ServeWorkerTest(absltest.TestCase):
             return_value=self.server,
         )
     )
+
+  def test_registers_allocated_chips_when_present(self):
+    self.context.allocated_chips.return_value = 4
+    self._serve()
+    raw = self.context.ipc.discovery.register.call_args.kwargs["metadata"]
+    self.assertEqual(pickle.loads(raw)[datatypes.ALLOCATED_CHIPS_METADATA_KEY], 4)
+
+  def test_omits_allocated_chips_when_none(self):
+    self._serve()
+    raw = self.context.ipc.discovery.register.call_args.kwargs["metadata"]
+    self.assertNotIn(datatypes.ALLOCATED_CHIPS_METADATA_KEY, pickle.loads(raw))
 
   def _serve(
       self,

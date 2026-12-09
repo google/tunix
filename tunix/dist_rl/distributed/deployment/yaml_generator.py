@@ -1333,6 +1333,7 @@ def build_substitutions(
       "TPU_TYPE": tpu_type,
       "TPU_TOPOLOGY": tpu_topology,
       "NUM_CHIPS": num_chips,
+      "ALLOCATED_CHIPS": str(num_chips) if num_chips else "",
       "PW_INSTANCE_TYPE": pw_instance_type,
       "REPLICAS": 1,
       "COMPLETIONS": num_chips // 4 if num_chips else None,

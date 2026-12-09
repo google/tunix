@@ -272,6 +272,10 @@ class TrainerWorkerOtelMetrics:
     self._weight_sync_duration = self._meter.from_spec(
         otel_registry.TRAINER_WEIGHT_SYNC_DURATION_SPEC
     )
+    self._flops_total = self._meter.from_spec(
+        otel_registry.TRAINER_FLOPS_TOTAL_SPEC
+    )
+    self._peak_bf16_tflops: float | None = None
     self._idle_registry.register_specs(
         self._meter.provider,
         self._meter.meter,
@@ -285,7 +289,47 @@ class TrainerWorkerOtelMetrics:
                 otel_registry.TRAINER_IDLE_TOTAL_SPEC,
                 TrainerWorkerOtelMetrics._emit_idle_total,
             ),
+            (
+                otel_registry.TRAINER_PEAK_TFLOPS_SEC_SPEC,
+                TrainerWorkerOtelMetrics._emit_peak_tflops_sec,
+            ),
         ),
+    )
+
+  def set_peak_bf16_tflops(self, peak_tflops: float | None) -> None:
+    """Sets aggregate hardware peak bf16 TFLOP/s for MFU denominator export."""
+    if peak_tflops is not None and (
+        not math.isfinite(peak_tflops) or peak_tflops <= 0.0
+    ):
+      raise ValueError(
+          f"peak_tflops must be finite and positive, got {peak_tflops!r}."
+      )
+    self._peak_bf16_tflops = peak_tflops
+
+  def record_flops(
+      self, tflops: float, *, op: otel_registry.TrainerFlopsOp
+  ) -> None:
+    """Adds useful algorithmic TFLOPs for a completed trainer operation."""
+    if math.isfinite(tflops) and tflops > 0.0:
+      self._flops_total.add(float(tflops), op=op)
+
+  def _emit_peak_tflops_sec(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits cumulative peak bf16 TFLOP capacity by `wall` and `active`."""
+    peak_tflops = self._peak_bf16_tflops
+    if peak_tflops is None:
+      return
+    snap = self._idle_tracker.elapsed_snapshot()
+    if not snap.armed:
+      return
+    yield observation_cls(
+        snap.wall_elapsed_sec * peak_tflops,
+        attributes={"worker_id": self._worker_id, "scope": "wall"},
+    )
+    yield observation_cls(
+        snap.active_busy_sec * peak_tflops,
+        attributes={"worker_id": self._worker_id, "scope": "active"},
     )
 
   def _emit_idle_current(

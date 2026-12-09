@@ -768,6 +768,7 @@ def main(
       logps_chunk_size=int(rl_train["compute_logps_chunk_size"]),
       logps_micro_batch_size=int(rl_train["compute_logps_micro_batch_size"]),
       execution_context=mesh,
+      allocated_chips=process_context.allocated_chips(),
   )
 
   # On SIGTERM/SIGINT, stop the gRPC server first: `stop_serving` cancels the

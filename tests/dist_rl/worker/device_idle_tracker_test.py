@@ -744,6 +744,64 @@ class DeviceIdleTrackerTest(absltest.TestCase):
         closed_events, [("closed_start", 4.0), ("closed_done", True, False)]
     )
 
+  def test_elapsed_snapshot_monotonic_across_busy_idle_phase_and_close(
+      self,
+  ) -> None:
+    self.clock.set(10.0)
+    tracker = device_idle_tracker.DeviceIdleTracker(
+        clock=self.clock, armed=False, initial_phase="warmup"
+    )
+    self.addCleanup(lambda: tracker.close(wait=False))
+    self.assertEqual(
+        tracker.elapsed_snapshot(),
+        device_idle_tracker.ElapsedSnapshot(
+            armed=False, wall_elapsed_sec=0.0, active_busy_sec=0.0
+        ),
+    )
+
+    # Arm at t=20.0.
+    self.clock.set(20.0)
+    tracker.reset()
+    # Idle [20 -> 25]: wall=5, active=0.
+    self.clock.set(25.0)
+    self.assertEqual(
+        tracker.elapsed_snapshot(),
+        device_idle_tracker.ElapsedSnapshot(
+            armed=True, wall_elapsed_sec=5.0, active_busy_sec=0.0
+        ),
+    )
+    # Busy [25 -> 35]: wall=15, active=10.
+    with tracker.busy_scope():
+      self.clock.set(30.0)
+      self.assertEqual(
+          tracker.elapsed_snapshot(),
+          device_idle_tracker.ElapsedSnapshot(
+              armed=True, wall_elapsed_sec=10.0, active_busy_sec=5.0
+          ),
+      )
+      self.clock.set(35.0)
+    # Idle [35 -> 38], then transition warmup -> steady at t=38.
+    self.clock.set(38.0)
+    tracker.flush(next_phase="steady")
+    self.assertEqual(
+        tracker.elapsed_snapshot(),
+        device_idle_tracker.ElapsedSnapshot(
+            armed=True, wall_elapsed_sec=18.0, active_busy_sec=10.0
+        ),
+    )
+    # Busy [38 -> 42], then close at t=45 (3s more idle).
+    with tracker.busy_scope():
+      self.clock.set(42.0)
+    self.clock.set(45.0)
+    tracker.close(wait=True)
+    # Frozen after close even as clock advances.
+    self.clock.set(100.0)
+    self.assertEqual(
+        tracker.elapsed_snapshot(),
+        device_idle_tracker.ElapsedSnapshot(
+            armed=True, wall_elapsed_sec=25.0, active_busy_sec=14.0
+        ),
+    )
 
 if __name__ == "__main__":
   absltest.main()

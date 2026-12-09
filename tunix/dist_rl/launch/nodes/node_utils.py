@@ -37,6 +37,7 @@ import jax
 from jax.experimental import mesh_utils
 from jax.sharding import Mesh
 import transformers
+from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import env_utils
 from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.common import otel_setup
@@ -580,6 +581,9 @@ async def serve_worker(
     }
     if extra_metadata:
       metadata.update(extra_metadata)
+    allocated_chips = process_context.allocated_chips()
+    if allocated_chips is not None:
+      metadata[datatypes.ALLOCATED_CHIPS_METADATA_KEY] = allocated_chips
     assert process_context.ipc is not None
     assert process_context.ipc.discovery is not None
     process_context.ipc.discovery.register(metadata=pickle.dumps(metadata))
