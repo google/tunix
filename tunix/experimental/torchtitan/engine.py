@@ -43,7 +43,7 @@ from torchtitan.models.common.decoder import Decoder
 from tunix.dist_rl.common import datatypes
 from tunix.experimental.torchtitan import grpo_loss
 from tunix.experimental.torchtitan import model_registry
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 
 def round_up_to_bucket(length: int, bucket_size: int) -> int:

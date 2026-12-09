@@ -22,7 +22,7 @@ import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.worker import remote_execution
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

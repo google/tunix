@@ -18,10 +18,10 @@ from collections.abc import Sequence
 
 import numpy as np
 from tunix.dist_rl.common import datatypes
-from tunix.rl import advantages as rl_advantages
-from tunix.rl import algorithm_config
-from tunix.rl import function_registry
 from tunix.rl import packing
+from tunix.rl.algo import advantages as rl_advantages
+from tunix.rl.algo import algorithm_config
+from tunix.rl.algo import function_registry
 
 
 def _extract_tokens_and_masks(

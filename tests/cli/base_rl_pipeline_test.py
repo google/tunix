@@ -28,9 +28,9 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import omegaconf
 from tunix.cli import base_rl_pipeline
-from tunix.rl import algorithm_config as algo_config_lib
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl.agentic.parser.chat_template_parser import parser as chat_parser_lib
+from tunix.rl.algo import algorithm_config as algo_config_lib
 
 # ---------------------------------------------------------------------------
 # Helpers

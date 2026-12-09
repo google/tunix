@@ -38,7 +38,7 @@ from tunix.dist_rl.weight_sync import basic_handler
 from tunix.dist_rl.worker import abstract_worker
 from tunix.experimental.torchtitan.engine import reject_unsupported_payload
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 WorkerState = datatypes.WorkerState
 

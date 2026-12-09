@@ -50,7 +50,7 @@ from tunix.experimental.torchtitan.engine import TorchTitanEngineConfig
 from tunix.experimental.torchtitan.worker import run_follower_loop
 from tunix.experimental.torchtitan.worker import slice_payload_for_rank
 from tunix.experimental.torchtitan.worker import TorchTitanTrainerWorker
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 import multiprocessing
 

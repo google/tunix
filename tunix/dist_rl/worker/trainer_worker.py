@@ -35,10 +35,10 @@ from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import otel_metrics
-from tunix.rl import algo_core
-from tunix.rl import algorithm_config
-from tunix.rl import function_registry
 from tunix.rl import packing
+from tunix.rl.algo import algo_core
+from tunix.rl.algo import algorithm_config
+from tunix.rl.algo import function_registry
 from tunix.rl.common import train_common as rl_common
 from tunix.sft import utils as sft_utils
 
