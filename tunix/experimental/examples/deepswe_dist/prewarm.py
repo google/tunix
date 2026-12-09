@@ -26,13 +26,13 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping
 import contextlib
 import itertools
-import math
 import os
 import typing
 
 import grain
 from tunix.dist_rl.examples.deepswe_dist import deepswe
 from tunix.dist_rl.launch.common import resolve_config
+from tunix.dist_rl.orchestrator import dataset_utils
 from tunix.experimental.examples.deepswe_dist import sandbox_utils
 
 # The records are the DeepSWE task records (`data_config`).
@@ -52,7 +52,7 @@ def prewarm_sandboxes(
     env_kwargs: Mapping[str, object],
     max_concurrency: int,
     max_warmpool_replicas: int,
-) -> Iterator[Iterable[dict[str, object]]]:
+) -> Iterator[dataset_utils.PromptItemsScope[dict[str, object]]]:
   """Warms job-scoped `SandboxFleet` pools ahead of dispatch when enabled."""
   if isinstance(batch_size, bool) or batch_size <= 0:
     raise ValueError(f"batch_size must be positive, got {batch_size!r}.")
@@ -63,7 +63,7 @@ def prewarm_sandboxes(
         f" {type(use_agent_sandbox).__name__}."
     )
   if not use_agent_sandbox:
-    yield prompt_items
+    yield dataset_utils.PromptItemsScope(items=prompt_items)
     return
 
   scaffold = env_kwargs["scaffold"]
@@ -83,26 +83,18 @@ def prewarm_sandboxes(
       teardown_on_exit=False,
   )
   try:
-    # Derive both startup lookahead and previous-batch retention from
-    # `DispatchWindow` capacity (`max_staleness + 1` batches) plus
-    # `iter_dataset_async` read-ahead (`prefetch_size=batch_size`, i.e. 1 full
-    # batch, plus up to 2 items parked in `admit()` / the dataset executor):
-    #   - Startup lookahead: `max_staleness + 1` batches behind Batch 0, warming
-    #     batches `0..max_staleness+1` concurrently (all startup batches plus
-    #     one prefetch batch; trades batch-0 priority for parallel pool spinup).
-    #   - Retained previous batches: with `trajectory_completion`, up to
-    #     `2 * max_staleness` batches can advance past an in-flight straggler,
-    #     plus `1` prefetched batch and `ceil(2 / batch_size)` parked items.
-    # Wrap with `itertools.islice` so `iter_dataset_async` hitting EOF does not
-    # call `prewarm.close()` while final batches are still rolling out;
-    # `closing()` tears pools down when the run ends.
+    # Startup lookahead warms batches `0..max_staleness+1` concurrently in a
+    # single batched `LookaheadWarmer` reconcile. Each prompt's warm pool stays
+    # live until `StandardRLProgram` notifies `on_prompt_finished(prompt_idx)`,
+    # supporting both standard and `drop_zero_variance_groups=True` runs without
+    # fixed batch-read retention heuristics. Wrap with `itertools.islice` so
+    # `iter_dataset_async` hitting EOF does not call `prewarm.close()` while
+    # final batches are still rolling out; `closing()` tears pools down when the
+    # run ends.
     # TODO(atwigg): Apply checkpoint-resume `skip_count` to `prompt_items`
-    # before constructing `PrewarmDatasetIterator` so resumed runs do not
-    # warm and unwarm skipped batches.
+    # before constructing `PrewarmDatasetIterator` so resumed runs do not warm
+    # and then unwarm skipped or non-admitted prompts before the first dispatch.
     initial_lookahead_steps = max_staleness + 1
-    retained_previous_batches = (
-        2 * max_staleness + 1 + math.ceil(2 / batch_size)
-    )
     with contextlib.closing(
         sandbox_utils.PrewarmDatasetIterator(
             prompt_items,
@@ -111,13 +103,15 @@ def prewarm_sandboxes(
             batch_size=batch_size,
             max_warmpool_replicas=max_warmpool_replicas,
             initial_lookahead_steps=initial_lookahead_steps,
-            retained_previous_batches=retained_previous_batches,
             unwarm_on_exhaustion=False,
             scaffold=scaffold,
         )
     ) as prewarm:
-      yield typing.cast(
-          Iterable[dict[str, object]], itertools.islice(prewarm, None)
+      yield dataset_utils.PromptItemsScope(
+          items=typing.cast(
+              Iterable[dict[str, object]], itertools.islice(prewarm, None)
+          ),
+          on_prompt_finished=prewarm.finish_item,
       )
   finally:
     sandbox_utils.teardown_global_fleet(reap_run=True)
@@ -126,7 +120,9 @@ def prewarm_sandboxes(
 def prompt_items_context(
     hp: resolve_config.DistHyperParameters,
     prompt_items: grain.MapDataset[dict[str, object]],
-) -> contextlib.AbstractContextManager[Iterable[dict[str, object]]]:
+) -> contextlib.AbstractContextManager[
+    dataset_utils.PromptItemsScope[dict[str, object]]
+]:
   """`orchestrator.PromptItemsContext` that prewarms one pool per generation."""
   if hp.config["run_mode"] == "eval":
     # TODO(noghabi): Size and retain the pools for an evaluation pass, which
@@ -139,14 +135,6 @@ def prompt_items_context(
         " pass."
     )
   grpo = hp.config_mapping("agentic_grpo_config")
-  if grpo["drop_zero_variance_groups"]:
-    raise ValueError(
-        "experimental.examples.deepswe_dist.prewarm does not support"
-        " agentic_grpo_config.drop_zero_variance_groups=True: tied-group"
-        " replacements advance PrewarmDatasetIterator past its fixed"
-        " max_staleness retention window while straggler sandboxes are still"
-        " active."
-    )
   num_generations = int(grpo["num_generations"])
   return prewarm_sandboxes(
       prompt_items,

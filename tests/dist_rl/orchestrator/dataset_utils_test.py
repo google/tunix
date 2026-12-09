@@ -149,6 +149,36 @@ class DatasetUtilsTest(absltest.TestCase):
     asyncio.run(_run())
     self.assertTrue(closed)
 
+  def test_iter_dataset_async_on_skip_notifies_skipped_indices(self):
+    async def _run():
+      list_skipped: list[int] = []
+      list_items = [
+          item
+          async for item in dataset_utils.iter_dataset_async(
+              ["p0", "p1", "p2", "p3"],
+              skip_count=2,
+              prefetch_size=2,
+              on_skip=list_skipped.append,
+          )
+      ]
+      self.assertEqual(list_items, [(2, "p2"), (3, "p3")])
+      self.assertEqual(list_skipped, [0, 1])
+
+      gen_skipped: list[int] = []
+      gen_items = [
+          item
+          async for item in dataset_utils.iter_dataset_async(
+              (f"g{i}" for i in range(4)),
+              skip_count=3,
+              prefetch_size=2,
+              on_skip=gen_skipped.append,
+          )
+      ]
+      self.assertEqual(gen_items, [(3, "g3")])
+      self.assertEqual(gen_skipped, [0, 1, 2])
+
+    asyncio.run(_run())
+
   def test_total_prompt_groups(self):
     self.assertEqual(
         dataset_utils.total_prompt_groups(

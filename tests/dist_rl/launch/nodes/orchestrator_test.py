@@ -40,6 +40,7 @@ from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import orchestrator
 from tunix.dist_rl.orchestrator import batch_assembly
+from tunix.dist_rl.orchestrator import dataset_utils
 from tunix.dist_rl.orchestrator import eval_program
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import orchestrator as cluster_orchestrator
@@ -265,24 +266,39 @@ def _close_keeping_workers(
 class _PromptItemsWrapperSpy:
   """`PromptItemsContext` test spy recording calls and context lifecycle."""
 
-  def __init__(self, log: list[str]) -> None:
+  def __init__(
+      self,
+      log: list[str],
+      *,
+      on_prompt_finished: Callable[[int], None] | None = None,
+  ) -> None:
     self.log = log
     self.calls: list[dict[str, object]] = []
     self.items: list[dict[str, object]] = [{"prompt": "wrapped"}]
+    self.on_prompt_finished = on_prompt_finished
 
   @contextlib.contextmanager
   def __call__(
       self,
       hp: resolve_config.DistHyperParameters,
       prompt_items: grain.MapDataset[dict[str, object]],
-  ) -> Iterator[Iterable[dict[str, object]]]:
+  ) -> Iterator[
+      Iterable[dict[str, object]]
+      | dataset_utils.PromptItemsScope[dict[str, object]]
+  ]:
     self.calls.append({
         "prompt_items": prompt_items,
         "batch_size": hp.config["batch_size"],
     })
     self.log.append("wrapper.enter")
     try:
-      yield self.items
+      if self.on_prompt_finished is not None:
+        yield dataset_utils.PromptItemsScope(
+            items=self.items,
+            on_prompt_finished=self.on_prompt_finished,
+        )
+      else:
+        yield self.items
     finally:
       self.log.append("wrapper.exit")
 
@@ -1716,7 +1732,13 @@ rl_training_config:
     ]
     self.assertEqual(list(rewards), [4.0])
 
-  def _run_with_wrapper(self, cluster: _FakeCluster) -> _PromptItemsWrapperSpy:
+  def _run_with_wrapper(
+      self,
+      cluster: _FakeCluster,
+      *,
+      on_prompt_finished: Callable[[int], None] | None = None,
+      extra_argv: Sequence[str] = (),
+  ) -> _PromptItemsWrapperSpy:
     # A dotted-module `data_module` whose `prompt_items_context` calls the spy.
     tmp_dir = self.create_tempdir()
     tmp_dir.create_file(
@@ -1734,9 +1756,12 @@ rl_training_config:
         "data_module=context_task_data",
         "cluster_config.run_id=run_1",
         "batch_size=2",
+        *extra_argv,
     ]
     sha = resolve_config.config_fingerprint(resolve_config.initialize(argv))
-    wrapper = _PromptItemsWrapperSpy(cluster.calls)
+    wrapper = _PromptItemsWrapperSpy(
+        cluster.calls, on_prompt_finished=on_prompt_finished
+    )
     # `main` imports the same module, so it sees the spy.
     importlib.import_module("context_task_data").__dict__["spy"] = wrapper
     orig_close = rl_program.StandardRLProgram.close
@@ -1811,6 +1836,26 @@ rl_training_config:
         ],
     )
     self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
+
+    finished_cb = lambda idx: None
+    scope_cluster = _FakeCluster()
+    scope_wrapper = self._run_with_wrapper(
+        scope_cluster, on_prompt_finished=finished_cb
+    )
+    scope_program = scope_cluster.programs[0]
+    assert isinstance(scope_program, rl_program.StandardRLProgram)
+    self.assertIs(scope_program.dataset, scope_wrapper.items)
+    self.assertIs(scope_program.on_prompt_finished, finished_cb)
+
+    eval_cluster = _FakeCluster()
+    with self.assertRaisesRegex(
+        ValueError, "on_prompt_finished.*not supported in run_mode=eval"
+    ):
+      self._run_with_wrapper(
+          eval_cluster,
+          on_prompt_finished=finished_cb,
+          extra_argv=("run_mode=eval",),
+      )
 
   def test_config_errors_fail_before_the_tokenizer_and_the_cluster(self):
     flat_records = self.create_tempfile(

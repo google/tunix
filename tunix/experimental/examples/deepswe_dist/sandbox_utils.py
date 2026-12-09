@@ -805,13 +805,14 @@ def teardown_global_fleet(*, reap_run: bool = False) -> None:
     _GLOBAL_FLEET_IN_CLUSTER = False
 
 
+_DEMAND_BATCH_ID = "demand"
+
+
 @dataclasses.dataclass
 class _LookaheadBatch:
-  items: collections.deque[tuple[object, dict[str, int], int]] = (
-      dataclasses.field(default_factory=collections.deque)
+  items: collections.deque[tuple[object, int]] = dataclasses.field(
+      default_factory=collections.deque
   )
-  counts: dict[str, int] = dataclasses.field(default_factory=dict)
-  batch_id: int | None = None
 
 
 class PrewarmDatasetIterator:
@@ -822,9 +823,10 @@ class PrewarmDatasetIterator:
     - _lookahead: upcoming batches (`initial_lookahead_steps` warmed upfront at
       startup, defaulting to `lookahead_steps`, then topped up to
       `lookahead_steps` on each batch transition).
-    - `LookaheadWarmer` retention of up to `retained_previous_batches` in-flight
-      previous batches whose warm pools stay alive while workers claim
-      sandboxes.
+    - Active per-item demand: each buffered prompt's image demand stays live
+      until `finish_item(item_idx)` retires it, and demand diffs are reconciled
+      concurrently off the event loop via a single `"demand"` entry in
+      `LookaheadWarmer(keep_finished=0)`.
   Cleans up all warm pools upon iteration completion or close().
   If a fleet operation fails during `__next__()`, the iterator is marked closed
   and unusable for further iteration (call `close()` to clean up remaining
@@ -840,7 +842,6 @@ class PrewarmDatasetIterator:
       lookahead_steps: int = 1,
       initial_lookahead_steps: int | None = None,
       max_warmpool_replicas: int | None = None,
-      retained_previous_batches: int = 1,
       unwarm_on_exhaustion: bool = False,
       scaffold: str = "r2egym",
       image_rewrite: Callable[[str], str] | None = None,
@@ -854,11 +855,6 @@ class PrewarmDatasetIterator:
           "initial_lookahead_steps must be positive when set, got"
           f" {initial_lookahead_steps}."
       )
-    if retained_previous_batches <= 0:
-      raise ValueError(
-          "retained_previous_batches must be positive, got"
-          f" {retained_previous_batches}."
-      )
     from agent_sandbox_rl import LookaheadWarmer  # pyrefly: ignore[missing-import]
 
     self.scaffold = scaffold
@@ -869,7 +865,6 @@ class PrewarmDatasetIterator:
     self.num_generations = num_generations
     self.batch_size = max(1, batch_size)
     self.max_warmpool_replicas = max_warmpool_replicas
-    self.retained_previous_batches = retained_previous_batches
     self.lookahead_batches = lookahead_steps
     self.initial_lookahead_batches = max(
         self.lookahead_batches,
@@ -878,54 +873,94 @@ class PrewarmDatasetIterator:
         else initial_lookahead_steps,
     )
     self.unwarm_on_exhaustion = unwarm_on_exhaustion
-    self._lifecycle_lock = threading.RLock()
+    self._state_lock = threading.Lock()
+    self._warmer_lock = threading.Lock()
+    self._reconcile_event = threading.Event()
+    self._reconciler_thread: threading.Thread | None = None
     self._closed = False
     self.image_rewrite = get_image_rewrite_fn(
         image_rewrite or _GLOBAL_IMAGE_REWRITE_FN
     )
 
-    self.current_batch: collections.deque[
-        tuple[object, dict[str, int], int]
-    ] = collections.deque()
+    self.current_batch: collections.deque[tuple[object, int]] = (
+        collections.deque()
+    )
     self._lookahead: collections.deque[_LookaheadBatch] = collections.deque()
-    self._current_batch_counts: dict[str, int] = {}
+    self._active_items: dict[int, dict[str, int]] = {}
+    self._demand_version = 0
+    self._reconciled_version = 0
     self.unwarm_calls: list[str] = []
     self._exhausted = False
     self._warmer: Any = LookaheadWarmer(
         self.fleet,
         cap=self.max_warmpool_replicas,
-        keep_finished=self.retained_previous_batches,
+        keep_finished=0,
         register_images=False,
     )
-    self._batch_seq = 0
-    self._current_batch_id: int | None = None
+    self._next_item_idx = 0
 
-    self._fill_batch(self.current_batch, self._current_batch_counts)
+    self._fill_batch(self.current_batch)
     self._refill_lookahead(self.initial_lookahead_batches)
     try:
-      if self._current_batch_counts:
-        self._current_batch_id = self._register_warmer_batch(
-            self._current_batch_counts
-        )
-      for batch in self._lookahead:
-        if batch.counts:
-          batch.batch_id = self._register_warmer_batch(batch.counts)
+      self._reconcile_demand()
     except BaseException:
       self.close()
       raise
+    self._reconciler_thread = threading.Thread(
+        target=self._reconciler_loop,
+        name="tunix-prewarm-reconcile",
+        daemon=True,
+    )
+    self._reconciler_thread.start()
 
-  def _register_warmer_batch(self, batch_counts: dict[str, int]) -> int:
-    """Adds a batch to `LookaheadWarmer` and records any unwarmed images."""
-    batch_id = self._batch_seq
-    self._batch_seq += 1
-    scaled = {
+  def _scale_counts(self, counts: dict[str, int]) -> dict[str, int]:
+    return {
         img: cnt * self.num_generations
-        for img, cnt in batch_counts.items()
+        for img, cnt in counts.items()
         if cnt > 0
     }
-    report = self._warmer.add(batch_id, scaled)
-    self.unwarm_calls.extend(report.removed)
-    return batch_id
+
+  def _snapshot_demand(self) -> tuple[int, dict[str, int]]:
+    with self._state_lock:
+      if self._closed:
+        return -1, {}
+      total: dict[str, int] = {}
+      for counts in self._active_items.values():
+        for img, cnt in counts.items():
+          total[img] = total.get(img, 0) + cnt
+      return self._demand_version, total
+
+  def _reconcile_demand(self) -> None:
+    """Reconciles aggregate active-item demand with `LookaheadWarmer`."""
+    with self._warmer_lock:
+      version, demand = self._snapshot_demand()
+      if version < 0 or version == self._reconciled_version:
+        return
+      report = self._warmer.add(_DEMAND_BATCH_ID, demand)
+      self.unwarm_calls.extend(report.removed)
+      self._reconciled_version = version
+
+  def _reconciler_loop(self) -> None:
+    """Background worker that reconciles demand changes off the event loop."""
+    while True:
+      self._reconcile_event.wait()
+      self._reconcile_event.clear()
+      with self._state_lock:
+        if self._closed:
+          return
+      try:
+        self._reconcile_demand()
+      except Exception:  # pylint: disable=broad-exception-caught
+        logging.exception("[Prewarm] Background demand reconcile failed")
+
+  def finish_item(self, item_idx: int) -> None:
+    """Retires warm-pool demand for 0-based `item_idx` without blocking."""
+    with self._state_lock:
+      if self._closed or item_idx not in self._active_items:
+        return
+      del self._active_items[item_idx]
+      self._demand_version += 1
+    self._reconcile_event.set()
 
   def _extract_item_image_counts(self, item: object) -> dict[str, int]:
     """Extracts a dict mapping docker_image -> count for a dataset item."""
@@ -963,20 +998,25 @@ class PrewarmDatasetIterator:
 
   def _fill_batch(
       self,
-      queue: collections.deque[tuple[object, dict[str, int], int]],
-      counts_dict: dict[str, int],
+      queue: collections.deque[tuple[object, int]],
   ) -> int:
     """Consumes from dataset and adds item(s) to queue until samples >= batch_size."""
-    current_samples = sum(s_cnt for _, _, s_cnt in queue)
+    current_samples = sum(s_cnt for _, s_cnt in queue)
     new_items: list[object] = []
+    new_active: list[tuple[int, dict[str, int]]] = []
     while current_samples < self.batch_size and not self._exhausted:
       try:
         item = next(self.dataset_iter)
       except StopIteration:
         self._exhausted = True
         break
+      item_idx = self._next_item_idx
+      self._next_item_idx += 1
       new_items.append(item)
       item_counts = self._extract_item_image_counts(item)
+      scaled = self._scale_counts(item_counts)
+      if scaled:
+        new_active.append((item_idx, scaled))
       img_count_sum = sum(item_counts.values())
       if img_count_sum > 0:
         sample_count = img_count_sum
@@ -984,9 +1024,7 @@ class PrewarmDatasetIterator:
         sample_count = max(1, len(item))
       else:
         sample_count = 1
-      queue.append((item, item_counts, sample_count))
-      for img, count in item_counts.items():
-        counts_dict[img] = counts_dict.get(img, 0) + count
+      queue.append((item, sample_count))
       current_samples += sample_count
     if new_items:
       flat_items: list[object] = []
@@ -1001,65 +1039,68 @@ class PrewarmDatasetIterator:
           scaffold=self.scaffold,
           image_rewrite=self.image_rewrite,
       )
+    if new_active:
+      with self._state_lock:
+        for item_idx, scaled in new_active:
+          self._active_items[item_idx] = scaled
+        self._demand_version += 1
     return current_samples
 
-  def _refill_lookahead(self, target_batches: int) -> list[_LookaheadBatch]:
+  def _refill_lookahead(self, target_batches: int) -> None:
     """Fills `_lookahead` up to `target_batches` upcoming batches."""
-    added: list[_LookaheadBatch] = []
     while len(self._lookahead) < target_batches and not self._exhausted:
       batch = _LookaheadBatch()
-      if self._fill_batch(batch.items, batch.counts) <= 0:
+      if self._fill_batch(batch.items) <= 0:
         break
       self._lookahead.append(batch)
-      added.append(batch)
-    return added
 
   def __iter__(self) -> PrewarmDatasetIterator:
     return self
 
   def _advance_batch(self) -> None:
     """Shifts head of `_lookahead` to `current_batch`, refills, and reconciles."""
-    finished_batch_id = self._current_batch_id
     next_ready = self._lookahead.popleft()
     self.current_batch = next_ready.items
-    self._current_batch_counts = next_ready.counts
-    self._current_batch_id = next_ready.batch_id
-
-    added_batches = self._refill_lookahead(self.lookahead_batches)
+    self._refill_lookahead(self.lookahead_batches)
     try:
-      for batch in added_batches:
-        if batch.counts:
-          batch.batch_id = self._register_warmer_batch(batch.counts)
-      if finished_batch_id is not None:
-        report = self._warmer.finish(finished_batch_id)
-        self.unwarm_calls.extend(report.removed)
+      self._reconcile_demand()
     except BaseException:
-      self._closed = True
+      with self._state_lock:
+        self._closed = True
+      self._reconcile_event.set()
       raise
 
   def __next__(self) -> object:
-    with self._lifecycle_lock:
+    with self._state_lock:
       if self._closed:
         raise StopIteration
-      if not self.current_batch:
-        if not self._lookahead:
-          if self.unwarm_on_exhaustion:
-            self.close()
-          raise StopIteration
-        self._advance_batch()
+    if not self.current_batch:
+      if not self._lookahead:
+        if self.unwarm_on_exhaustion:
+          self.close()
+        raise StopIteration
+      self._advance_batch()
 
-      item, _, _ = self.current_batch.popleft()
-      return item
+    item, _ = self.current_batch.popleft()
+    return item
 
   def close(self) -> None:
     """Explicitly tears down active warm pools managed by this iterator."""
-    with self._lifecycle_lock:
+    with self._state_lock:
       self._closed = True
+    self._reconcile_event.set()
+    if (
+        self._reconciler_thread is not None
+        and self._reconciler_thread.is_alive()
+        and threading.current_thread() is not self._reconciler_thread
+    ):
+      self._reconciler_thread.join(timeout=30.0)
+    with self._warmer_lock:
       try:
         report = self._warmer.close()
         self.unwarm_calls.extend(report.removed)
       finally:
-        self._current_batch_id = None
-        self._current_batch_counts.clear()
+        with self._state_lock:
+          self._active_items.clear()
         self.current_batch.clear()
         self._lookahead.clear()

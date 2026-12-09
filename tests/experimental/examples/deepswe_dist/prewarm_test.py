@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import collections
-import math
 import os
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -95,7 +95,7 @@ class PrewarmSandboxesTest(absltest.TestCase):
         self._fleet = fleet
         self._live: dict[object, dict[str, int]] = {}
         self._finished: collections.deque[dict[str, int]] = collections.deque(
-            maxlen=max(0, int(keep_finished)) or None
+            maxlen=max(0, int(keep_finished))
         )
         self._active: set[str] = set()
 
@@ -175,35 +175,63 @@ class PrewarmSandboxesTest(absltest.TestCase):
         max_warmpool_replicas=8,
     )
 
-  def test_prompt_items_context_rejects_drop_zero_variance_groups(self):
+  def test_prompt_items_context_supports_drop_zero_variance_groups(self):
     hp = resolve_config.initialize([
         "batch_size=16",
         "agentic_grpo_config.num_generations=8",
         "agentic_grpo_config.drop_zero_variance_groups=true",
     ])
-    with self.assertRaisesRegex(
-        ValueError, "does not support.*drop_zero_variance_groups=True"
-    ):
-      prewarm.prompt_items_context(hp, self.prompt_items)
+    with mock.patch.object(
+        prewarm, "prewarm_sandboxes", autospec=True
+    ) as prewarm_fn:
+      self.assertIs(
+          prewarm.prompt_items_context(hp, self.prompt_items),
+          prewarm_fn.return_value,
+      )
+    prewarm_fn.assert_called_once_with(
+        self.prompt_items,
+        batch_size=16,
+        num_generations=8,
+        max_staleness=0,
+        env_kwargs=hp.config_mapping("env_kwargs"),
+        max_concurrency=1024,
+        max_warmpool_replicas=8,
+    )
 
   def test_prompt_items_context_rejects_eval(self):
     hp = resolve_config.initialize(["run_mode=eval"])
     with self.assertRaisesRegex(ValueError, "does not support run_mode=eval"):
       prewarm.prompt_items_context(hp, self.prompt_items)
 
+  def _wait_for_unwarmed(
+      self, fleet: mock.MagicMock, expected: set[str], timeout_s: float = 5.0
+  ) -> set[str]:
+    deadline = time.monotonic() + timeout_s
+    while True:
+      unwarmed = {c.args[0] for c in fleet.unwarm_image.call_args_list}
+      if expected.issubset(unwarmed) or time.monotonic() >= deadline:
+        return unwarmed
+      time.sleep(0.01)
+
   def test_noop_when_agent_sandbox_disabled(self):
     del os.environ["ORCHESTRATOR_ID"]
-    with self._wrap(use_agent_sandbox=False) as items:
-      self.assertIs(items, self.prompt_items)
+    with self._wrap(use_agent_sandbox=False) as scope:
+      self.assertIsInstance(scope, dataset_utils.PromptItemsScope)
+      self.assertIs(scope.items, self.prompt_items)
+      self.assertIsNone(scope.on_prompt_finished)
     self.init_fleet.assert_not_called()
 
   def test_lifecycle_and_error_unwinding(self):
     self.iter_cls.return_value.__iter__.return_value = iter(
         [{"prompt": "p0"}]
     )
-    with self._wrap() as items:
-      self.assertFalse(hasattr(items, "close"))
-      self.assertEqual(list(items), [{"prompt": "p0"}])
+    with self._wrap() as scope:
+      self.assertIsInstance(scope, dataset_utils.PromptItemsScope)
+      self.assertFalse(hasattr(scope.items, "close"))
+      self.assertEqual(
+          scope.on_prompt_finished, self.iter_cls.return_value.finish_item
+      )
+      self.assertEqual(list(scope.items), [{"prompt": "p0"}])
       self.assertEqual(self.cleanup_calls, [])
 
     self.init_fleet.assert_called_once_with(
@@ -224,7 +252,6 @@ class PrewarmSandboxesTest(absltest.TestCase):
         batch_size=16,
         max_warmpool_replicas=4,
         initial_lookahead_steps=2,
-        retained_previous_batches=4,
         unwarm_on_exhaustion=False,
         scaffold="openhands",
     )
@@ -246,15 +273,14 @@ class PrewarmSandboxesTest(absltest.TestCase):
     with self.assertRaisesRegex(KeyError, "ORCHESTRATOR_ID"), self._wrap():
       pass
 
-  def test_retains_in_flight_batches_until_close(self):
+  def test_retains_in_flight_items_until_on_prompt_finished_or_close(self):
     self.iter_cls.side_effect = _REAL_PREWARM_ITER
-    for batch_size, max_staleness in ((1, 0), (1, 1), (2, 1), (16, 1)):
+    for batch_size, max_staleness in ((1, 0), (1, 1), (2, 1)):
       fleet = mock.create_autospec(
           sandbox_utils.SandboxFleetLike, instance=True, tasks=[], plan_=None
       )
       self.init_fleet.return_value = fleet
-      retained = 2 * max_staleness + math.ceil(2 / batch_size)
-      num_batches = retained + 4
+      num_batches = max_staleness + 6
       items: grain.MapDataset[dict[str, object]] = grain.MapDataset.source([
           {
               "prompt": f"p{i}",
@@ -274,7 +300,9 @@ class PrewarmSandboxesTest(absltest.TestCase):
           env_kwargs={"use_agent_sandbox": True, "scaffold": "r2egym"},
           max_concurrency=64,
           max_warmpool_replicas=4,
-      ) as prewarm_items:
+      ) as scope:
+        self.assertIsInstance(scope, dataset_utils.PromptItemsScope)
+        assert scope.on_prompt_finished is not None
         # Startup warms strictly batches 0..max_staleness+1 upfront.
         warmed_at_startup = {
             c.args[0] for c in fleet.warm_image.call_args_list
@@ -284,24 +312,16 @@ class PrewarmSandboxesTest(absltest.TestCase):
             {f"img_{b}" for b in range(max_staleness + 2)},
         )
 
-        it = iter(prewarm_items)
-        # With `trajectory_completion`, `StandardRLProgram` can read
-        # `2 * max_staleness + 1` batches plus 2 items past batch 0 while
-        # batch 0 is still rolling out.
-        in_flight_reads = (2 * max_staleness + 2) * batch_size + 2
-        for _ in range(in_flight_reads):
-          next(it)
-        unwarmed = {c.args[0] for c in fleet.unwarm_image.call_args_list}
-        self.assertNotIn("img_0", unwarmed)
-        evicting_reads = (retained + 2) * batch_size + 1
-        for _ in range(evicting_reads - in_flight_reads):
-          next(it)
-        unwarmed = {c.args[0] for c in fleet.unwarm_image.call_args_list}
-        self.assertIn("img_0", unwarmed)
+        # Reading all items ahead (e.g. under dynamic ZVF resampling) keeps
+        # straggler batch 0 warm until its items explicitly finish.
+        self.assertLen(list(scope.items), num_batches * batch_size)
+        fleet.unwarm_image.assert_not_called()
 
+        for idx in range(batch_size):
+          scope.on_prompt_finished(idx)
+        unwarmed = self._wait_for_unwarmed(fleet, {"img_0"})
+        self.assertIn("img_0", unwarmed)
         last_image = f"img_{num_batches - 1}"
-        self.assertLen(list(it), num_batches * batch_size - evicting_reads)
-        unwarmed = {c.args[0] for c in fleet.unwarm_image.call_args_list}
         self.assertNotIn(last_image, unwarmed)
       unwarmed = {c.args[0] for c in fleet.unwarm_image.call_args_list}
       self.assertIn(last_image, unwarmed)
@@ -333,8 +353,9 @@ class PrewarmSandboxesTest(absltest.TestCase):
         env_kwargs={"use_agent_sandbox": True, "scaffold": "r2egym"},
         max_concurrency=16,
         max_warmpool_replicas=4,
-    ) as prewarm_items:
-      consumed = asyncio.run(_consume_all(prewarm_items))
+    ) as scope:
+      self.assertIsInstance(scope, dataset_utils.PromptItemsScope)
+      consumed = asyncio.run(_consume_all(scope.items))
       self.assertEqual(consumed, ["p0", "p1"])
       # `iter_dataset_async` hit EOF, yet final-batch pools stay warm while
       # in-flight rollouts complete.
@@ -352,10 +373,10 @@ class PrewarmSandboxesTest(absltest.TestCase):
         {"prompt": f"p{i}", "docker_image": f"img_{i}"} for i in range(5)
     ])
 
-    async def _consume_after_skip(dataset):
+    async def _consume_after_skip(dataset, on_skip):
       out = []
       async for idx, record in dataset_utils.iter_dataset_async(
-          dataset, skip_count=2, prefetch_size=1
+          dataset, skip_count=2, prefetch_size=1, on_skip=on_skip
       ):
         out.append((idx, record["prompt"]))
       return out
@@ -368,9 +389,14 @@ class PrewarmSandboxesTest(absltest.TestCase):
         env_kwargs={"use_agent_sandbox": True, "scaffold": "r2egym"},
         max_concurrency=16,
         max_warmpool_replicas=4,
-    ) as prewarm_items:
-      consumed = asyncio.run(_consume_after_skip(prewarm_items))
+    ) as scope:
+      self.assertIsInstance(scope, dataset_utils.PromptItemsScope)
+      consumed = asyncio.run(
+          _consume_after_skip(scope.items, scope.on_prompt_finished)
+      )
       self.assertEqual(consumed, [(2, "p2"), (3, "p3"), (4, "p4")])
+      unwarmed_during = self._wait_for_unwarmed(fleet, {"img_0", "img_1"})
+      self.assertEqual(unwarmed_during, {"img_0", "img_1"})
     unwarmed = {c.args[0] for c in fleet.unwarm_image.call_args_list}
     self.assertIn("img_4", unwarmed)
 
@@ -412,8 +438,9 @@ class PrewarmSandboxesTest(absltest.TestCase):
         env_kwargs={"use_agent_sandbox": True, "scaffold": "r2egym"},
         max_concurrency=16,
         max_warmpool_replicas=4,
-    ) as prewarm_items:
-      asyncio.run(_consume_until_blocked(prewarm_items))
+    ) as scope:
+      self.assertIsInstance(scope, dataset_utils.PromptItemsScope)
+      asyncio.run(_consume_until_blocked(scope.items))
       # Exiting the context now invokes close() while __next__() is still
       # blocked inside warm_image("img_3"); the timer unblocks it mid-close.
       release_timer.start()

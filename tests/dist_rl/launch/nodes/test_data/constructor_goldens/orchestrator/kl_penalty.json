@@ -162,6 +162,7 @@
           "max_steps": 1,
           "max_version_span": null,
           "metrics_logging_options": "<tunix.sft.metrics_logger.MetricsLoggerOptions()#2>",
+          "on_prompt_finished": null,
           "precompile_trainer": true,
           "reward_fns": [],
           "rollout_returns_routed_experts": false,
