@@ -4272,6 +4272,167 @@ class DistributedRLEngineTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_multi_rollout_pools_routes_generate_by_pool(self):
+    async def _run():
+      registry = worker_registry.WorkerRegistry()
+      actor_rollout = MockActorHandle()
+      judge_rollout = MockActorHandle()
+
+      registry.register_handle(
+          "rollout-0",
+          [datatypes.Role.ROLLOUT],
+          actor_rollout,
+      )
+      registry.register_handle(
+          "rollout-judge-0",
+          ["rollout:judge"],
+          judge_rollout,
+      )
+      for wid in ("rollout-0", "rollout-judge-0"):
+        worker_registry_testing.set_status(
+            registry, wid, worker_registry.AdmissionStatus.ACTIVE
+        )
+
+      engine = distributed_rl_engine.DistributedRLEngine(registry=registry)
+      # Unknown pool fails without caching a session.
+      with self.assertRaisesRegex(ValueError, "no registered rollout workers"):
+        await engine.poll_rollouts(pool="missing")
+      self.assertNotIn("rollout:missing", engine._rollout_sessions)
+
+      # stage_routed_experts=True is rejected before caching a session.
+      staged_req = datatypes.RolloutRequest(
+          request_id="j2",
+          prompt="judge me",
+          prompt_id="jp2",
+          stage_routed_experts=True,
+      )
+      with self.assertRaisesRegex(ValueError, "stage_routed_experts=True"):
+        await engine.dispatch_rollout_requests([staged_req], pool="judge")
+      self.assertNotIn("rollout:judge", engine._rollout_sessions)
+
+      judge_resp = datatypes.RolloutResponse(
+          request_id="j1",
+          status="COMPLETED",
+          payload=datatypes.TrajectoryItem(
+              prompt_id="jp1", group_index=0, traj={"trajectory_reward": 1.0}
+          ),
+      )
+      judge_rollout.generate.return_value = [judge_resp]
+      req = datatypes.RolloutRequest(
+          request_id="j1", prompt="judge me", prompt_id="jp1"
+      )
+      out = await engine.generate([req], pool="judge")
+      self.assertEqual(out, [judge_resp.payload])
+      judge_rollout.generate.assert_called_once()
+      actor_rollout.generate.assert_not_called()
+
+      # dispatch_rollout_requests + poll_rollouts route through the aux session.
+      async_req = datatypes.RolloutRequest(
+          request_id="j_async", prompt="judge async", prompt_id="jp_async"
+      )
+      async_resp = datatypes.RolloutResponse(
+          request_id="j_async",
+          status="COMPLETED",
+          payload=datatypes.TrajectoryItem(
+              prompt_id="jp_async",
+              group_index=0,
+              traj={"trajectory_reward": 0.5},
+          ),
+      )
+      judge_rollout.poll_responses.return_value = [async_resp]
+      dispatched = await engine.dispatch_rollout_requests(
+          [async_req], pool="judge"
+      )
+      self.assertEqual(dispatched, ["j_async"])
+      polled = await engine.poll_rollouts(pool="judge")
+      self.assertEqual(polled, [async_resp.payload])
+
+      # fault_tolerance_metrics aggregates counters across auxiliary sessions.
+      judge_session = engine._rollout_sessions["rollout:judge"]
+      session_cls = type(judge_session)
+      with (
+          mock.patch.object(
+              session_cls,
+              "task_retries_total",
+              property(lambda s: 2 if s is judge_session else 0),
+          ),
+          mock.patch.object(
+              session_cls,
+              "task_unrecovered_total",
+              property(lambda s: 1 if s is judge_session else 0),
+          ),
+          mock.patch.object(
+              session_cls,
+              "stale_responses_total",
+              property(lambda s: 3 if s is judge_session else 0),
+          ),
+      ):
+        ft_metrics = engine.fault_tolerance_metrics()
+      self.assertEqual(ft_metrics["ft/rollout/task_retries_total"], 2.0)
+      self.assertEqual(ft_metrics["ft/rollout/task_unrecovered_total"], 1.0)
+      self.assertEqual(ft_metrics["ft/rollout/stale_responses_total"], 3.0)
+
+      # dispatch_rollouts happy-path forwards `pool` to the aux session.
+      dispatch_resp = datatypes.RolloutResponse(
+          request_id="req_jp_dispatch_g0_v0",
+          status="COMPLETED",
+          payload=datatypes.TrajectoryItem(
+              prompt_id="jp_dispatch",
+              group_index=0,
+              traj={"trajectory_reward": 0.75},
+          ),
+      )
+      judge_rollout.generate.reset_mock()
+      actor_rollout.generate.reset_mock()
+      judge_rollout.poll_responses.return_value = [dispatch_resp]
+      dispatched_ids = await engine.dispatch_rollouts(
+          [{"prompt": "judge dispatch", "prompt_id": "jp_dispatch"}],
+          pool="judge",
+      )
+      self.assertEqual(dispatched_ids, ["req_jp_dispatch_g0_v0"])
+      judge_rollout.generate.assert_called_once()
+      actor_rollout.generate.assert_not_called()
+      polled_dispatch = await engine.poll_rollouts(pool="judge")
+      self.assertEqual(polled_dispatch, [dispatch_resp.payload])
+
+      # Empty or rejected generate() on a fresh pool does not cache a session.
+      other_handle = MockActorHandle()
+      registry.register_handle(
+          "rollout-other-0", ["rollout:other"], other_handle
+      )
+      worker_registry_testing.set_status(
+          registry, "rollout-other-0", worker_registry.AdmissionStatus.ACTIVE
+      )
+      self.assertEqual(await engine.generate([], pool="other"), [])
+      self.assertNotIn("rollout:other", engine._rollout_sessions)
+      with self.assertRaisesRegex(ValueError, "stage_routed_experts=True"):
+        await engine.generate([staged_req], pool="other")
+      self.assertNotIn("rollout:other", engine._rollout_sessions)
+
+      with self.assertRaisesRegex(ValueError, "stage_routed_experts=True"):
+        await engine.dispatch_rollouts(
+            [{"prompt": "judge me", "prompt_id": "jp2"}],
+            stage_routed_experts=True,
+            pool="judge",
+        )
+      with self.assertRaisesRegex(ValueError, "stage_routed_experts=True"):
+        await engine.generate([staged_req], pool="judge")
+
+      with mock.patch.object(
+          judge_session, "close", wraps=judge_session.close
+      ) as close_spy:
+        await engine.close()
+        close_spy.assert_awaited_once()
+
+      with self.assertRaisesRegex(RuntimeError, "closed"):
+        await engine.generate([req], pool="judge")
+      with self.assertRaisesRegex(RuntimeError, "closed"):
+        await engine.generate([], pool="judge")
+      with self.assertRaisesRegex(RuntimeError, "closed"):
+        await engine.poll_rollouts(pool="other")
+
+    asyncio.run(_run())
+
 
 if __name__ == "__main__":
   absltest.main()

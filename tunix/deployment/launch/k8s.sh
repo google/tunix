@@ -128,36 +128,42 @@ CONTAINER_ARGS_STR="$(format_args "${CONTAINER_CONFIG_ARGS[@]}")"
 # `kubernetes_config` placement and `ORCHESTRATOR_ID`, which keys the job-scoped
 # `SandboxFleet` they share. `resolve_config` rejects overriding these variables
 # in `cluster_config.roles.{orchestrator,rollout}.env`.
-SANDBOX_ENV_PREFIX="ORCHESTRATOR_ID=$(printf '%q' "${K8S_ORCHESTRATOR_ID}") "
-if [[ -n "${SANDBOX_NAMESPACE}" ]]; then
-  SANDBOX_ENV_PREFIX+="NAMESPACE=$(printf '%q' "${SANDBOX_NAMESPACE}") "
-  if [[ -n "${SANDBOX_NODE_SELECTOR_KEY}" && -n "${SANDBOX_NODE_SELECTOR_VAL}" ]]; then
-    SANDBOX_ENV_PREFIX+="NODE_SELECTOR_KEY=$(printf '%q' "${SANDBOX_NODE_SELECTOR_KEY}") NODE_SELECTOR_VAL=$(printf '%q' "${SANDBOX_NODE_SELECTOR_VAL}") "
+_refresh_sandbox_env_prefix() {
+  SANDBOX_ENV_PREFIX="ORCHESTRATOR_ID=$(printf '%q' "${K8S_ORCHESTRATOR_ID}") "
+  if [[ -n "${SANDBOX_NAMESPACE}" ]]; then
+    SANDBOX_ENV_PREFIX+="NAMESPACE=$(printf '%q' "${SANDBOX_NAMESPACE}") "
+    if [[ -n "${SANDBOX_NODE_SELECTOR_KEY}" && -n "${SANDBOX_NODE_SELECTOR_VAL}" ]]; then
+      SANDBOX_ENV_PREFIX+="NODE_SELECTOR_KEY=$(printf '%q' "${SANDBOX_NODE_SELECTOR_KEY}") NODE_SELECTOR_VAL=$(printf '%q' "${SANDBOX_NODE_SELECTOR_VAL}") "
+    fi
   fi
-fi
+}
+_refresh_sandbox_env_prefix
 
 # Manifest generator flags shared by the trainer and rollout JobSets: the
 # Raiden variables of the TPU containers, the TPU reservation, and the Pathways
 # worker, proxy and sidecar settings (`weight_sync_config.raiden`,
 # `cluster_config.k8s.tpu_reservation`, `cluster_config.pathways`).
-TPU_JOBSET_GEN_ARGS=(
-  "--raiden_data_nics=${WEIGHT_SYNC_RAIDEN_DATA_NICS}"
-  "--raiden_broadcast_k=${WEIGHT_SYNC_RAIDEN_BROADCAST_K}"
-  "--tpu_reservation=${K8S_TPU_RESERVATION}"
-  "--pathways_worker_env_json=${K8S_PATHWAYS_WORKER_ENV_JSON}"
-  "--pathways_proxy_extra_args=${K8S_PATHWAYS_PROXY_EXTRA_ARGS}"
-  "--colocated_python_sidecar_image=${K8S_PATHWAYS_SIDECAR_IMAGE}"
-  "--colocated_python_sidecar_memory=${K8S_PATHWAYS_SIDECAR_MEMORY}"
-  "--colocated_python_sidecar_memory_limit=${K8S_PATHWAYS_SIDECAR_MEMORY_LIMIT}"
-)
-if is_true "${WEIGHT_SYNC_RAIDEN_MULTI_NUMA}"; then
-  TPU_JOBSET_GEN_ARGS+=(--enable_multi_numa)
-fi
-if is_true "${K8S_PATHWAYS_SIDECAR_SHM}"; then
-  TPU_JOBSET_GEN_ARGS+=(--colocated_python_sidecar_shm)
-else
-  TPU_JOBSET_GEN_ARGS+=(--no-colocated_python_sidecar_shm)
-fi
+_refresh_tpu_jobset_gen_args() {
+  TPU_JOBSET_GEN_ARGS=(
+    "--raiden_data_nics=${WEIGHT_SYNC_RAIDEN_DATA_NICS}"
+    "--raiden_broadcast_k=${WEIGHT_SYNC_RAIDEN_BROADCAST_K}"
+    "--tpu_reservation=${K8S_TPU_RESERVATION}"
+    "--pathways_worker_env_json=${K8S_PATHWAYS_WORKER_ENV_JSON}"
+    "--pathways_proxy_extra_args=${K8S_PATHWAYS_PROXY_EXTRA_ARGS}"
+    "--colocated_python_sidecar_image=${K8S_PATHWAYS_SIDECAR_IMAGE}"
+    "--colocated_python_sidecar_memory=${K8S_PATHWAYS_SIDECAR_MEMORY}"
+    "--colocated_python_sidecar_memory_limit=${K8S_PATHWAYS_SIDECAR_MEMORY_LIMIT}"
+  )
+  if is_true "${WEIGHT_SYNC_RAIDEN_MULTI_NUMA}"; then
+    TPU_JOBSET_GEN_ARGS+=(--enable_multi_numa)
+  fi
+  if is_true "${K8S_PATHWAYS_SIDECAR_SHM}"; then
+    TPU_JOBSET_GEN_ARGS+=(--colocated_python_sidecar_shm)
+  else
+    TPU_JOBSET_GEN_ARGS+=(--no-colocated_python_sidecar_shm)
+  fi
+}
+_refresh_tpu_jobset_gen_args
 
 is_jax_cache_disabled() {
   is_true "${K8S_JAX_CACHE_DISABLE:-false}"
@@ -316,7 +322,21 @@ start_trainer() {
     | apply_manifest
 }
 
-stop_rollout() {
+_for_each_aux_rollout_pool() {
+  local fn="$1" pool
+  for pool in ${AUX_ROLLOUT_POOLS:-}; do
+    (
+      local root_dry_run="${DRY_RUN}"
+      resolve_config_or_die --pool="${pool}" "${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}" "cluster_config.run_id=${RUN_ID}"
+      DRY_RUN="${root_dry_run}"
+      _refresh_sandbox_env_prefix
+      _refresh_tpu_jobset_gen_args
+      TUNIX_POOL_NAME="${pool}" "${fn}"
+    )
+  done
+}
+
+_stop_rollout_pool() {
   local replicas=${ROLLOUT_REPLICAS:-1}
   if (( replicas <= 0 )); then
     return 0
@@ -341,11 +361,19 @@ stop_rollout() {
   fi
 }
 
+stop_rollout() {
+  _stop_rollout_pool
+  _for_each_aux_rollout_pool _stop_rollout_pool
+}
+
 render_rollout_yaml() {
   local target_id="$1"
   local replica="$2"
 
   local env_prefix=""
+  if [[ -n "${TUNIX_POOL_NAME:-}" ]]; then
+    env_prefix+=" TUNIX_POOL_NAME=$(printf '%q' "${TUNIX_POOL_NAME}")"
+  fi
   if (( ROLLOUT_REPLICAS > 1 )); then
     # The node appends the index to `cluster_config.k8s.rollout_id`
     # (`node_utils.worker_id`), so it registers as `target_id`.
@@ -354,7 +382,7 @@ render_rollout_yaml() {
   if [[ -n "${HF_TOKEN:-}" ]]; then
     env_prefix="HF_TOKEN=$(printf '%q' "${HF_TOKEN}") ${env_prefix}"
   fi
-  if [[ "${WEIGHT_SYNC_MODE}" == "raiden" ]]; then
+  if [[ "${WEIGHT_SYNC_MODE}" == "raiden" && -z "${TUNIX_POOL_NAME:-}" ]]; then
     env_prefix+=" RAIDEN_USE_FFI=0"
   fi
   if [[ "${K8S_ROLLOUT_JOBSET_YAML}" == "jobset.pathways.yaml" ]] \
@@ -450,7 +478,7 @@ render_rollout_yaml() {
     --worker_startup_command="${startup_cmd}"
 }
 
-start_rollout() {
+_start_rollout_pool() {
   local replicas=${ROLLOUT_REPLICAS:-1}
   if (( replicas <= 0 )); then
     return 0
@@ -479,6 +507,11 @@ start_rollout() {
     local rendered="${manifest_template//${placeholder_id}/${target_id}}"
     printf '%s\n' "${rendered//${placeholder_replica}/${i}}"
   done | apply_manifest
+}
+
+start_rollout() {
+  _start_rollout_pool
+  _for_each_aux_rollout_pool _start_rollout_pool
 }
 
 stop_otel() {

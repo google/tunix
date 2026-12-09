@@ -27,7 +27,8 @@ Provides:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Mapping, MutableMapping, MutableSet, Sequence
+import copy
 import dataclasses
 import datetime
 import getpass
@@ -40,6 +41,7 @@ import pathlib
 import re
 import shlex
 import sys
+import tempfile
 import types
 from typing import Any, Final, Literal, cast, get_args
 
@@ -319,9 +321,11 @@ def finalize_dist_config(
   if (
       cluster["target"] == "local"
       and cluster_targets.placement == execution_target.Placement.COLOCATED
+      and not (isinstance(hp, DistHyperParameters) and hp.is_pool_view)
   ):
     local["rollout_devices"] = local["trainer_devices"]
     local["inference_devices"] = local["trainer_devices"]
+  _validate_rollout_pools(hp)
   return cluster_targets
 
 
@@ -335,8 +339,12 @@ class DistHyperParameters(cli_config.HyperParameters):
   """
 
   cluster_targets: execution_target.ClusterTargets
+  is_pool_view: bool
 
-  def __init__(self, overrides: Sequence[str]) -> None:
+  def __init__(
+      self, overrides: Sequence[str], *, _is_pool_view: bool = False
+  ) -> None:
+    self.is_pool_view = _is_pool_view
     try:
       super().__init__(
           _dist_argv(overrides), merge_replace_keys=True, validate_nested=True
@@ -1425,6 +1433,7 @@ _FORBIDDEN_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
     ),
     "TUNIX_WORKER_PORT": "launcher-managed worker identity",
     "TUNIX_ROLLOUT_REPLICA": "launcher-managed worker identity",
+    "TUNIX_POOL_NAME": "launcher-managed worker identity",
 })
 _SANDBOX_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
     "ORCHESTRATOR_ID": (
@@ -3031,6 +3040,586 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   _mutable_section(hp, "cluster_config")["run_inference_node"] = False
 
 
+_K8S_RFC1123_LABEL_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z"
+)
+_K8S_TEMPLATE_FILENAME_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*\.yaml\Z"
+)
+
+
+def _raw_rollout_pools(hp: cli_config.HyperParameters) -> Mapping[str, Any]:
+  raw = hp.config["rollout_pools"]
+  if raw is None:
+    return {}
+  if not isinstance(raw, Mapping):
+    raise TypeError(
+        f"rollout_pools must be a mapping, got {type(raw).__name__}."
+    )
+  return raw
+
+
+def rollout_pool_names(hp: cli_config.HyperParameters) -> tuple[str, ...]:
+  """Validates and returns configured auxiliary rollout pool names."""
+  names: list[str] = []
+  for name in _raw_rollout_pools(hp):
+    if not isinstance(name, str) or not rl_datatypes.ROLLOUT_POOL_NAME_RE.match(
+        name
+    ):
+      raise ValueError(
+          f"Invalid rollout_pools name {name!r}: must match"
+          f" {rl_datatypes.ROLLOUT_POOL_NAME_RE.pattern!r}."
+      )
+    if name == rl_datatypes.Role.ROLLOUT.value:
+      raise ValueError(
+          "rollout_pools cannot reserve 'rollout'; configure the primary"
+          " rollout pool via top-level rollout_* settings."
+      )
+    names.append(name)
+  return tuple(names)
+
+
+def _pool_overrides(
+    hp: cli_config.HyperParameters, pool_name: str
+) -> list[str]:
+  raw = _raw_rollout_pools(hp)[pool_name]
+  if raw is None:
+    return []
+  if (
+      isinstance(raw, (str, bytes))
+      or not isinstance(raw, Sequence)
+      or not all(isinstance(item, str) for item in raw)
+  ):
+    raise TypeError(
+        f"rollout_pools.{pool_name} must be a list of override strings, got"
+        f" {raw!r}."
+    )
+  return list(raw)
+
+
+def _k8s_pool_resource_ids(base_id: str, replicas: int) -> set[str]:
+  return {
+      base_id,
+      *({f"{base_id}-{i}" for i in range(replicas)} if replicas > 1 else ()),
+  }
+
+
+_MISSING: Final[object] = object()
+_POOL_OPEN_MAPPING_RESETS: Final[
+    tuple[
+        tuple[
+            tuple[str, ...],
+            tuple[tuple[tuple[str, ...], tuple[str, ...]], ...],
+        ],
+        ...,
+    ]
+] = (
+    (("env_kwargs",), ((("env_class_path",), ("env_class_path",)),)),
+    (("agent_kwargs",), ((("agent_class_path",), ("agent_class_path",)),)),
+    (
+        ("vllm_config", "engine_kwargs"),
+        (
+            (("rollout_engine",), ("rollout_engine",)),
+            (
+                ("rollout_model_config", "model_source"),
+                ("rollout_model_config", "model_source"),
+            ),
+            (
+                ("model_config", "model_source"),
+                ("rollout_model_config", "model_source"),
+            ),
+        ),
+    ),
+)
+
+
+def _nested_value(
+    mapping: Mapping[str, object], path: tuple[str, ...]
+) -> object:
+  cur: object = mapping
+  for key in path:
+    if not isinstance(cur, Mapping) or key not in cur:
+      return _MISSING
+    cur = cur[key]
+  return cur
+
+
+_MESH_PAIR_KEYS: Final[tuple[str, str]] = ("shape", "axis_names")
+
+
+def _to_plain_unresolved(value: object) -> object:
+  """Recursively converts `Mapping` keys to `str` without resolving interpolations."""
+  if isinstance(value, Mapping):
+    return {str(k): _to_plain_unresolved(v) for k, v in value.items()}
+  if isinstance(value, list):
+    return [_to_plain_unresolved(item) for item in value]
+  return value
+
+
+def _collect_mapping_override_paths(
+    tree: Mapping[str, object],
+    *,
+    prefix: str,
+    assigned: set[str],
+) -> None:
+  """Records leaf and empty-mapping dotted paths from an override mapping."""
+  for key, value in tree.items():
+    path = f"{prefix}.{key}" if prefix else str(key)
+    if isinstance(value, Mapping) and value:
+      _collect_mapping_override_paths(
+          cast(Mapping[str, object], value), prefix=path, assigned=assigned
+      )
+    else:
+      assigned.add(path)
+
+
+def _collect_mapping_subtree_paths(
+    tree: Mapping[str, object],
+    *,
+    prefix: tuple[str, ...],
+    paths: MutableSet[tuple[str, ...]],
+) -> None:
+  """Records `prefix` and every nested `Mapping` path under `tree`."""
+  paths.add(prefix)
+  for key, value in tree.items():
+    if isinstance(value, Mapping):
+      _collect_mapping_subtree_paths(
+          cast(Mapping[str, object], value),
+          prefix=(*prefix, str(key)),
+          paths=paths,
+      )
+
+
+def _parse_pool_overrides(
+    overrides: Sequence[str],
+) -> tuple[
+    list[Mapping[str, object]],
+    frozenset[tuple[str, ...]],
+    dict[str, object],
+    frozenset[str],
+    frozenset[str],
+]:
+  """Loads and merges pool overrides once with `resolve=False`."""
+  override_files: list[Mapping[str, object]] = []
+  cli_entries: list[str] = []
+  for entry in overrides:
+    if entry.startswith("override_config_file="):
+      override_path = entry.split("=", 1)[1]
+      if override_path and os.path.isfile(override_path):
+        loaded = omegaconf.OmegaConf.to_container(
+            omegaconf.OmegaConf.load(override_path), resolve=False
+        )
+        if isinstance(loaded, Mapping):
+          override_files.append(
+              cast(Mapping[str, object], _to_plain_unresolved(loaded))
+          )
+    elif "=" in entry:
+      cli_entries.append(entry)
+  if not override_files and not cli_entries:
+    return [], frozenset(), {}, frozenset(), frozenset()
+  cli_cfg = omegaconf.OmegaConf.from_cli(cli_entries)
+  merged = omegaconf.OmegaConf.merge(
+      *(omegaconf.OmegaConf.create(dict(cfg)) for cfg in override_files),
+      cli_cfg,
+  )
+  merged_container = omegaconf.OmegaConf.to_container(merged, resolve=False)
+  merged_dict = (
+      cast(dict[str, object], _to_plain_unresolved(merged_container))
+      if isinstance(merged_container, Mapping)
+      else {}
+  )
+  cli_mapping_paths: set[tuple[str, ...]] = set()
+  cli_lhs: set[str] = set()
+  for entry in cli_entries:
+    lhs = entry.split("=", 1)[0].strip()
+    cli_lhs.add(lhs)
+    entry_cfg = omegaconf.OmegaConf.to_container(
+        omegaconf.OmegaConf.from_cli([entry]), resolve=False
+    )
+    if isinstance(entry_cfg, Mapping):
+      entry_plain = cast(Mapping[str, object], _to_plain_unresolved(entry_cfg))
+      lhs_parts = tuple(part for part in lhs.split(".") if part)
+      override_value = _nested_value(entry_plain, lhs_parts)
+      if lhs_parts and isinstance(override_value, Mapping):
+        _collect_mapping_subtree_paths(
+            cast(Mapping[str, object], override_value),
+            prefix=lhs_parts,
+            paths=cli_mapping_paths,
+        )
+  assigned_set: set[str] = set(cli_lhs)
+  for cfg in override_files:
+    _collect_mapping_override_paths(cfg, prefix="", assigned=assigned_set)
+  cli_tree = omegaconf.OmegaConf.to_container(cli_cfg, resolve=False)
+  if isinstance(cli_tree, Mapping):
+    _collect_mapping_override_paths(
+        cast(Mapping[str, object], _to_plain_unresolved(cli_tree)),
+        prefix="",
+        assigned=assigned_set,
+    )
+  touched_set: set[str] = set()
+  for path in assigned_set:
+    parts = path.split(".")
+    touched_set.update(".".join(parts[:i]) for i in range(1, len(parts) + 1))
+  return (
+      override_files,
+      frozenset(cli_mapping_paths),
+      merged_dict,
+      frozenset(assigned_set),
+      frozenset(touched_set),
+  )
+
+
+def _clear_replaced_pool_mappings(
+    base_cfg: dict[str, Any],
+    override_files: Sequence[Mapping[str, object]],
+    cli_mapping_paths: frozenset[tuple[str, ...]],
+    merged_overrides: Mapping[str, object],
+) -> None:
+  """Clears inherited open mappings when replaced whole or paired class changes."""
+  for mapping_path, paired_paths in _POOL_OPEN_MAPPING_RESETS:
+    should_clear = mapping_path in cli_mapping_paths or any(
+        _nested_value(file_cfg, mapping_path) is not _MISSING
+        for file_cfg in override_files
+    )
+    if not should_clear:
+      for override_path, base_path in paired_paths:
+        val = _nested_value(merged_overrides, override_path)
+        if val is not _MISSING and val != _nested_value(base_cfg, base_path):
+          should_clear = True
+          break
+    if should_clear:
+      parent: Any = base_cfg
+      for key in mapping_path[:-1]:
+        parent = parent[key]
+      parent[mapping_path[-1]] = {}
+
+
+def _propagate_model_config_mapping(
+    target: MutableMapping[str, Any],
+    override_mc: Mapping[str, object],
+    *,
+    base_mc: Mapping[str, object] | None,
+    role_prefix: str,
+    assigned: frozenset[str],
+    touched: frozenset[str],
+) -> None:
+  """Recursively merges `override_mc` onto `target` unless overridden."""
+  is_mesh = role_prefix == "rollout_model_config.mesh"
+  rollout_touched_mesh_pair = is_mesh and any(
+      f"{role_prefix}.{k}" in touched for k in _MESH_PAIR_KEYS
+  )
+  mc_overrode_mesh_pair = is_mesh and any(
+      k in override_mc for k in _MESH_PAIR_KEYS
+  )
+  if is_mesh and mc_overrode_mesh_pair and not rollout_touched_mesh_pair:
+    for pair_key in _MESH_PAIR_KEYS:
+      if pair_key in override_mc:
+        target[pair_key] = copy.deepcopy(override_mc[pair_key])
+      elif base_mc is not None and pair_key in base_mc:
+        target[pair_key] = copy.deepcopy(base_mc[pair_key])
+  for key, value in override_mc.items():
+    if is_mesh and key in _MESH_PAIR_KEYS:
+      continue
+    role_path = f"{role_prefix}.{key}"
+    if role_path in assigned:
+      continue
+    base_sub = base_mc.get(key) if base_mc is not None else None
+    if isinstance(value, Mapping) and isinstance(
+        target.get(key), MutableMapping
+    ):
+      if value:
+        _propagate_model_config_mapping(
+            target[key],
+            cast(Mapping[str, object], value),
+            base_mc=(
+                cast(Mapping[str, object], base_sub)
+                if isinstance(base_sub, Mapping)
+                else None
+            ),
+            role_prefix=role_path,
+            assigned=assigned,
+            touched=touched,
+        )
+    elif role_path not in touched:
+      target[key] = copy.deepcopy(value)
+
+
+def _propagate_pool_model_config_overrides(
+    base_cfg: dict[str, Any],
+    merged_overrides: Mapping[str, object],
+    assigned: frozenset[str],
+    touched: frozenset[str],
+) -> None:
+  """Propagates pool `model_config` overrides onto `rollout_model_config`.
+
+  Because `pool_view` supplies `base_cfg` ahead of `*overrides` via
+  `override_config_file`, `HyperParameters._merge_model_config_into_roles` sees
+  `rollout_model_config` as explicitly assigned by that base snapshot and would
+  otherwise ignore pool-level `model_config.*` overrides.
+
+  Args:
+    base_cfg: Mutable root config snapshot updated before `DistHyperParameters`.
+    merged_overrides: Unresolved merged mapping of the pool's overrides.
+    assigned: Dotted paths explicitly assigned in the pool's overrides.
+    touched: `assigned` plus all dotted prefixes of those paths.
+  """
+  if merged_overrides.get("rollout_model_config", _MISSING) is None:
+    return
+  pool_mc = merged_overrides.get("model_config")
+  if not isinstance(pool_mc, Mapping):
+    return
+  target_rollout = base_cfg.get("rollout_model_config")
+  base_mc = base_cfg.get("model_config")
+  if isinstance(target_rollout, MutableMapping):
+    _propagate_model_config_mapping(
+        target_rollout,
+        cast(Mapping[str, object], pool_mc),
+        base_mc=(
+            cast(Mapping[str, object], base_mc)
+            if isinstance(base_mc, Mapping)
+            else None
+        ),
+        role_prefix="rollout_model_config",
+        assigned=assigned,
+        touched=touched,
+    )
+
+
+def pool_view(
+    hp: cli_config.HyperParameters, pool_name: str
+) -> DistHyperParameters:
+  """Resolves `DistHyperParameters` for auxiliary `pool_name` via override stacking."""
+  names = rollout_pool_names(hp)
+  if pool_name not in names:
+    raise ValueError(
+        f"Unknown rollout pool {pool_name!r}; configured rollout_pools are"
+        f" {sorted(names)}."
+    )
+  pool_idx = names.index(pool_name)
+  base_cfg: dict[str, Any] = plain_config(hp)
+  base_cfg["rollout_pools"] = {}
+  base_cluster = base_cfg["cluster_config"]
+  base_cluster["rollout_replicas"] = 1
+  base_cluster["startup_min_rollout_replicas"] = None
+  base_cluster["fault_tolerance"]["min_active_rollout_workers"] = None
+  base_cluster["roles"]["rollout"]["env"] = {}
+  base_cluster["roles"]["inference"]["env"] = {}
+  base_cluster["roles"]["rollout"]["port"] = (
+      int(base_cluster["roles"]["rollout"]["port"]) + 10 + pool_idx
+  )
+  base_cluster["k8s"][
+      "rollout_id"
+  ] = f"{base_cluster['k8s']['rollout_id']}-{pool_name.replace('_', '-')}"
+  base_cluster["local"]["rollout_devices"] = ""
+  base_ws = base_cfg["weight_sync_config"]
+  base_ws["mode"] = common_datatypes.WeightSyncMode.NONE.value
+  base_ws["in_flight_weight_updates"] = False
+  base_ws["staging_dir"] = ""
+  base_raiden = base_ws["raiden"]
+  base_raiden["auto_h2d"] = True
+  base_raiden["align_trainer_sharding_to_rollout"] = False
+  base_raiden["delta"]["full_round_interval"] = None
+  base_raiden["delta"]["bf16_capacity_fraction"] = 0.0
+  base_eval = base_cfg["eval_config"]
+  base_eval["checkpoint_dir"] = ""
+  base_eval["checkpoint_step"] = None
+  base_cfg["opd_config"]["enabled"] = False
+  base_cfg["vllm_config"]["init_with_random_weights"] = False
+  base_cfg["vllm_config"]["return_routed_experts"] = False
+  base_grpo = base_cfg["agentic_grpo_config"]
+  if base_grpo["score_centering"] is True:
+    top_k = base_grpo["score_centering_top_k"]
+    if _is_int(top_k) and base_cfg["rollout_config"]["num_logprobs"] == max(
+        2, int(top_k)
+    ):
+      base_cfg["rollout_config"]["num_logprobs"] = 1
+  base_grpo["score_centering"] = False
+  base_grpo["overlong_filter"] = False
+  overrides = _pool_overrides(hp, pool_name)
+  try:
+    override_files, cli_mapping_paths, merged_overrides, assigned, touched = (
+        _parse_pool_overrides(overrides)
+    )
+    _clear_replaced_pool_mappings(
+        base_cfg, override_files, cli_mapping_paths, merged_overrides
+    )
+    _propagate_pool_model_config_overrides(
+        base_cfg, merged_overrides, assigned, touched
+    )
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as tmp:
+      json.dump(base_cfg, tmp)
+      tmp.flush()
+      view = DistHyperParameters(
+          (f"override_config_file={tmp.name}", *overrides),
+          _is_pool_view=True,
+      )
+  except (TypeError, ValueError) as exc:
+    err_cls = TypeError if isinstance(exc, TypeError) else ValueError
+    raise err_cls(f"rollout_pools.{pool_name}: {exc}") from exc
+
+  ws = view.config_mapping("weight_sync_config")
+  if (
+      ws["mode"] != common_datatypes.WeightSyncMode.NONE.value
+      or ws["in_flight_weight_updates"]
+  ):
+    raise ValueError(
+        f"rollout_pools.{pool_name} must remain frozen"
+        " (weight_sync_config.mode='none', in_flight_weight_updates=false)."
+    )
+  if view.config_mapping("vllm_config")["init_with_random_weights"]:
+    raise ValueError(
+        f"rollout_pools.{pool_name}.vllm_config.init_with_random_weights=true"
+        " is invalid for frozen auxiliary rollout pools."
+    )
+  if view.config_mapping("opd_config")["enabled"]:
+    raise ValueError(
+        f"rollout_pools.{pool_name}.opd_config.enabled=true"
+        " is invalid for frozen auxiliary rollout pools."
+    )
+  eval_cfg = view.config_mapping("eval_config")
+  if eval_cfg["checkpoint_dir"] or eval_cfg["checkpoint_step"] is not None:
+    raise ValueError(
+        f"rollout_pools.{pool_name} must not set"
+        " eval_config.checkpoint_dir or eval_config.checkpoint_step;"
+        " frozen auxiliary rollout pools do not load eval checkpoints."
+    )
+
+  vc = _mutable_section(view, "cluster_config")
+  root_model = hp.config_mapping("rollout_model_config")
+  vm = _mutable_section(view, "rollout_model_config")
+  if vm["model_download_path"] == root_model["model_download_path"] and (
+      vm["model_name"] != root_model["model_name"]
+      or vm["model_id"] != root_model["model_id"]
+  ):
+    subdir = (
+        str(vm["model_name"])
+        if vm["model_name"] != root_model["model_name"]
+        else f"pool_{pool_name}"
+    )
+    vm["model_download_path"] = str(
+        pathlib.Path(str(vc["artifact_root"])) / "models" / subdir
+    )
+  if (
+      vm["model_id"]
+      and vm["model_id"] != root_model["model_id"]
+      and view.config_mapping("tokenizer_config")["tokenizer_path"]
+      == hp.config_mapping("tokenizer_config")["tokenizer_path"]
+  ):
+    _mutable_section(view, "tokenizer_config")["tokenizer_path"] = str(
+        vm["model_id"]
+    )
+  if (
+      vc["target"] == "local"
+      and view.cluster_targets.placement == execution_target.Placement.COLOCATED
+      and not vc["local"]["rollout_devices"]
+      and not vc["local"]["auto_detect_devices"]
+  ):
+    vc["local"]["rollout_devices"] = str(vc["local"]["trainer_devices"])
+  return view
+
+
+def _validate_rollout_pools(
+    hp: cli_config.HyperParameters,
+) -> None:
+  """Validates auxiliary rollout pools via `pool_view` plus cross-pool checks."""
+  if isinstance(hp, DistHyperParameters) and hp.is_pool_view:
+    if _raw_rollout_pools(hp):
+      raise ValueError("Nested rollout_pools entries are not supported.")
+    return
+  names = rollout_pool_names(hp)
+  if not names:
+    return
+  cluster = hp.config_mapping("cluster_config")
+  root_traj_store = hp.config["trajectory_store_config"]
+  k8s = cluster["k8s"]
+  used_ports = {int(cluster["roles"][r]["port"]) for r in PROCESS_ROLES}
+  used_k8s_ids = {
+      str(k8s[k])
+      for k in ("orchestrator_id", "trainer_id", "inference_id", "otel_id")
+      if k8s[k]
+  }
+  if k8s["rollout_id"]:
+    used_k8s_ids.update(
+        _k8s_pool_resource_ids(
+            str(k8s["rollout_id"]), int(cluster["rollout_replicas"])
+        )
+    )
+  for name in names:
+    view = pool_view(hp, name)
+    vc = view.config_mapping("cluster_config")
+    if view.config["trajectory_store_config"] != root_traj_store:
+      raise ValueError(
+          f"rollout_pools.{name} must not override trajectory_store_config;"
+          " all rollout pools share the orchestrator's trajectory store."
+      )
+    for shared_key in ("target", "run_id", "dry_run"):
+      if vc[shared_key] != cluster[shared_key]:
+        raise ValueError(
+            f"rollout_pools.{name} must not override"
+            f" cluster_config.{shared_key}; all rollout pools share the root"
+            f" value {cluster[shared_key]!r}."
+        )
+    if (
+        vc["roles"]["orchestrator"]["port"]
+        != cluster["roles"]["orchestrator"]["port"]
+    ):
+      raise ValueError(
+          f"rollout_pools.{name} must not override"
+          " cluster_config.roles.orchestrator.port; all rollout pools share"
+          f" the root value {cluster['roles']['orchestrator']['port']!r}."
+      )
+    for k8s_key in ("orchestrator_id", "namespace"):
+      if vc["k8s"][k8s_key] != k8s[k8s_key]:
+        raise ValueError(
+            f"rollout_pools.{name} must not override"
+            f" cluster_config.k8s.{k8s_key}; all rollout pools share the root"
+            f" value {k8s[k8s_key]!r}."
+        )
+    port = vc["roles"]["rollout"]["port"]
+    if not _is_int(port) or not 1 <= int(port) <= 65535:
+      raise ValueError(
+          f"rollout_pools.{name} port must be an int in 1..65535, got {port!r}."
+      )
+    if cluster["target"] == "local":
+      if int(port) in used_ports:
+        raise ValueError(
+            f"rollout_pools.{name} port {port} collides with another local node"
+            " port."
+        )
+      if (
+          view.cluster_targets.placement != execution_target.Placement.COLOCATED
+          and not vc["local"]["rollout_devices"]
+      ):
+        raise ValueError(
+            f"rollout_pools.{name} must set"
+            " cluster_config.local.rollout_devices when"
+            " cluster_config.target=local with disaggregated placement."
+        )
+    used_ports.add(int(port))
+    jobset_yaml = str(vc["k8s"]["rollout"]["jobset_yaml"])
+    if ".." in jobset_yaml or not _K8S_TEMPLATE_FILENAME_RE.match(jobset_yaml):
+      raise ValueError(
+          f"rollout_pools.{name} cluster_config.k8s.rollout.jobset_yaml must be"
+          f" a plain .yaml filename, got {jobset_yaml!r}."
+      )
+    pool_k8s_id = str(vc["k8s"]["rollout_id"])
+    default_k8s_id = f"{k8s['rollout_id']}-{name.replace('_', '-')}"
+    claimed = _k8s_pool_resource_ids(pool_k8s_id, int(vc["rollout_replicas"]))
+    if cluster["target"] == "k8s" or pool_k8s_id != default_k8s_id:
+      for candidate_id in sorted(claimed):
+        if not _K8S_RFC1123_LABEL_RE.match(candidate_id):
+          raise ValueError(
+              f"rollout_pools.{name} produces invalid RFC-1123 k8s id"
+              f" {candidate_id!r}."
+          )
+    if collisions := sorted(claimed & used_k8s_ids):
+      raise ValueError(
+          f"rollout_pools.{name} k8s id {pool_k8s_id!r} collides with existing"
+          f" k8s resource id(s): {collisions}."
+      )
+    used_k8s_ids.update(claimed)
+
+
 def _finalize_eval_config(hp: cli_config.HyperParameters) -> None:
   """Checks `run_mode` and `eval_config`, and resolves an evaluation run.
 
@@ -3110,7 +3699,9 @@ def _finalize_eval_config(hp: cli_config.HyperParameters) -> None:
         f" set together or not at all; got checkpoint_dir={checkpoint_dir!r},"
         f" checkpoint_step={checkpoint_step!r}."
     )
-  if run_mode == "eval":
+  if run_mode == "eval" and not (
+      isinstance(hp, DistHyperParameters) and hp.is_pool_view
+  ):
     _resolve_eval_run(hp)
 
 
@@ -3852,6 +4443,7 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
           if "node_selector_val" in sandbox_k8s
           else ""
       ),
+      "AUX_ROLLOUT_POOLS": " ".join(rollout_pool_names(hp)),
   }
 
   lines = [f"export {k}={_bash_quote(v)}" for k, v in exports.items()]
@@ -3877,7 +4469,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     raise ValueError(
         f"argv must start with the program name, got {list(args)!r}."
     )
-  hp = initialize(args[1:])
+  rest = list(args[1:])
+  pool_name: str | None = None
+  if rest and rest[0].startswith("--pool="):
+    pool_name = rest.pop(0).removeprefix("--pool=")
+  hp = initialize(rest)
+  if pool_name is not None:
+    hp = pool_view(hp, pool_name)
   sys.stdout.write(render_bash_exports(hp))
   return 0
 

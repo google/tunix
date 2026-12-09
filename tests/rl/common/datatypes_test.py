@@ -689,6 +689,57 @@ class IsValidTrajectoryTest(absltest.TestCase):
     self.assertEqual(common_datatypes.WeightSyncMode.BASIC, "basic")
     self.assertEqual(common_datatypes.WeightSyncMode.BASIC.value, "basic")
 
+  def test_is_rollout_role_validates_canonical_pool_names(self):
+    self.assertTrue(datatypes.is_rollout_role("rollout"))
+    self.assertTrue(datatypes.is_rollout_role("rollout:judge"))
+    self.assertTrue(datatypes.is_rollout_role("rollout:ref_v2-a"))
+    self.assertFalse(datatypes.is_rollout_role("rollout:"))
+    self.assertFalse(datatypes.is_rollout_role("rollout:rollout"))
+    self.assertFalse(datatypes.is_rollout_role("rollout:Judge"))
+    self.assertFalse(datatypes.is_rollout_role("rollout:bad name!"))
+    self.assertFalse(datatypes.is_rollout_role("reference"))
+    self.assertTrue(
+        datatypes.worker_syncs_weights(
+            datatypes.WorkerInfo(worker_id="w0", roles=frozenset({"rollout"}))
+        )
+    )
+    self.assertFalse(
+        datatypes.worker_syncs_weights(
+            datatypes.WorkerInfo(
+                worker_id="w1",
+                roles=frozenset({"rollout:judge"}),
+                resources={"sync_weights": True},
+            )
+        )
+    )
+
+  def test_rollout_pool_role_rejects_reserved_and_invalid_names(self):
+    self.assertEqual(datatypes.rollout_pool_role(None), "rollout")
+    self.assertEqual(datatypes.rollout_pool_role(""), "rollout")
+    self.assertEqual(datatypes.rollout_pool_role("rollout"), "rollout")
+    self.assertEqual(
+        datatypes.rollout_pool_role(datatypes.Role.ROLLOUT), "rollout"
+    )
+    self.assertEqual(datatypes.rollout_pool_role("judge"), "rollout:judge")
+    self.assertEqual(
+        datatypes.rollout_pool_role("rollout:judge"), "rollout:judge"
+    )
+
+    for bad in (
+        "rollout:rollout",
+        "rollout:",
+        "rollout:Judge",
+        "rollout:bad name!",
+        "Judge",
+        "judge\n",
+        "rollout:judge\n",
+        datatypes.Role.ACTOR,
+        datatypes.Role.REFERENCE,
+    ):
+      with self.subTest(bad=bad):
+        with self.assertRaises(ValueError):
+          datatypes.rollout_pool_role(bad)
+
 
 class AllocatedChipsTest(absltest.TestCase):
 

@@ -1209,6 +1209,49 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
       orch.bring_up_workers()
       orch.shutdown()
 
+  def test_verify_rollout_workers_checks_store_for_all_pools_and_timeouts_for_primary(
+      self,
+  ):
+    tmp_dir = epath.Path(self.enter_context(tempfile.TemporaryDirectory()))
+    cfg = {
+        "backend": "file",
+        "root_dir": str(tmp_dir),
+        "run_id": "shared_run",
+    }
+    orch = orchestrator.ClusterOrchestrator(
+        registry=worker_registry.WorkerRegistry(),
+        monitor=mock.MagicMock(),
+        weight_sync_mode="raiden",
+        trajectory_store_config=cfg,
+    )
+    self.addCleanup(orch.shutdown)
+
+    primary = datatypes.WorkerInfo(
+        worker_id="rollout-0",
+        roles=frozenset({"rollout"}),
+        resources={
+            "trajectory_store_config": cfg,
+            "partial_rollout": False,
+            "drain_timeout_s": 10.0,
+        },
+    )
+    # Auxiliary frozen pool omits weight-sync timeout keys and has matching store.
+    judge_ok = datatypes.WorkerInfo(
+        worker_id="rollout-judge-0",
+        roles=frozenset({"rollout:judge"}),
+        resources={"trajectory_store_config": cfg},
+    )
+    orch._verify_rollout_workers([primary, judge_ok])
+
+    # Auxiliary frozen pool with a mismatched trajectory_store_config is rejected.
+    judge_bad_store = datatypes.WorkerInfo(
+        worker_id="rollout-judge-1",
+        roles=frozenset({"rollout:judge"}),
+        resources={"trajectory_store_config": {**cfg, "run_id": "other"}},
+    )
+    with self.assertRaisesRegex(ValueError, "trajectory_store_config"):
+      orch._verify_rollout_workers([primary, judge_bad_store])
+
   def test_rollout_worker_registering_during_bring_up_is_brought_up_late(self):
     orch = orchestrator.ClusterOrchestrator(
         registry=worker_registry.WorkerRegistry(),

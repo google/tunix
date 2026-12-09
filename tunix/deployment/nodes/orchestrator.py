@@ -571,11 +571,19 @@ def required_workers(
   else:
     num_actors = 1
     num_references = 1 if beta != 0.0 else 0
-  return {
+  required: dict[datatypes.Role | str, int] = {
       datatypes.Role.ACTOR: num_actors,
       datatypes.Role.ROLLOUT: resolve_config.startup_rollout_replicas(cluster),
       datatypes.Role.REFERENCE: num_references,
   }
+  for pool_name in resolve_config.rollout_pool_names(hp):
+    pool_cluster = resolve_config.pool_view(hp, pool_name).config_mapping(
+        "cluster_config"
+    )
+    required[datatypes.rollout_pool_role(pool_name)] = (
+        resolve_config.startup_rollout_replicas(pool_cluster)
+    )
+  return required
 
 
 def create_cluster(

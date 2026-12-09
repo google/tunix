@@ -89,11 +89,14 @@ TrajectoryOrError = Union[
 
 WorkerState = datatypes.WorkerState
 
+
 class RolloutWorker(abstract_worker.Worker):
   """Worker wrapper for rollout collection.
 
   Encapsulates RolloutManager and executes concurrent episode loops
-  locally on its remote CPU host.
+  locally on its remote CPU host. Serves either the primary actor-synced
+  rollout pool (`pool_name=None`) or a frozen named auxiliary pool (e.g.
+  `pool_name="judge"`).
   """
 
   def __init__(
@@ -111,6 +114,8 @@ class RolloutWorker(abstract_worker.Worker):
       jax_cache_config: Optional[gcs_cache.JaxCacheConfig] = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
       otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
+      *,
+      pool_name: str | None = None,
   ):
     """Initializes the RolloutWorker.
 
@@ -132,10 +137,16 @@ class RolloutWorker(abstract_worker.Worker):
         testing; defaults to the global MeterProvider when None.
       otel_logger_provider: Optional OpenTelemetry LoggerProvider override for
         testing; defaults to the global LoggerProvider when None.
+      pool_name: Optional logical rollout pool name (e.g. `"judge"`). `None`
+        joins the primary actor-synced `"rollout"` pool; named pools are frozen
+        and do not participate in policy weight sync.
     """
     super().__init__()
     self.worker_id = worker_id
     self.config: RolloutConfig = config
+    self._pool_role: str = datatypes.rollout_pool_role(pool_name)
+    self._sync_weights: bool = self._pool_role == datatypes.Role.ROLLOUT.value
+    self._roles: frozenset[str] = frozenset({self._pool_role})
     self._policy_version = 0
     self._state = datatypes.WorkerState.PENDING
     # Set when `stop()` failed to clean up; later stops re-raise it.
@@ -217,7 +228,7 @@ class RolloutWorker(abstract_worker.Worker):
     return datatypes.WorkerInfo(
         worker_id=self.worker_id,
         instance_id=self.instance_id,
-        roles=frozenset({"rollout"}),
+        roles=self._roles,
         resources={
             "sampler": type(self.sampler).__name__,
             "policy_version": self._policy_version,
@@ -506,12 +517,20 @@ class RolloutWorker(abstract_worker.Worker):
     self._jax_cache_syncer.sync_after_first_completed(resp.status)
     return resp
 
+  def _require_sync_weights(self, method_name: str) -> None:
+    if not self._sync_weights:
+      raise RuntimeError(
+          f"RolloutWorker {self.worker_id!r} (pool={self._pool_role!r}) is a"
+          f" frozen auxiliary pool and does not accept {method_name}()."
+      )
+
   async def pre_weight_sync(
       self,
       sync_request: sampler_lib.WeightSyncRequest,
       **kwargs,
   ) -> Any:
     """Quiesces the worker; it stays SYNCING until post or abort."""
+    self._require_sync_weights("pre_weight_sync")
     self._ensure_initialized()
     # TODO(b/577214994): Serialize weight-sync phases and make
     # RolloutManager.pre_weight_sync() drain() interruptible so a concurrent
@@ -583,6 +602,7 @@ class RolloutWorker(abstract_worker.Worker):
       **kwargs,
   ) -> Any:
     """Materializes the received weights; the worker stays SYNCING."""
+    self._require_sync_weights("weight_sync")
     self._ensure_initialized()
     self.state = WorkerState.SYNCING
     t0 = otel_metrics.perf_counter_s()
@@ -597,6 +617,7 @@ class RolloutWorker(abstract_worker.Worker):
       **kwargs,
   ) -> Any:
     """Publishes the new weights and resumes serving."""
+    self._require_sync_weights("post_weight_sync")
     t0 = otel_metrics.perf_counter_s()
     result = await self.manager.post_weight_sync(sync_request, **kwargs)
     mgr_version = self.manager._policy_version  # pylint: disable=protected-access
@@ -660,6 +681,7 @@ class RolloutWorker(abstract_worker.Worker):
       **kwargs: Any,
   ) -> Any:
     """Binds the destination-side transport via the manager."""
+    self._require_sync_weights("bind_weight_sync")
     self._ensure_initialized()
     if delta_layers is not None:
       kwargs["delta_layers"] = delta_layers
@@ -667,6 +689,7 @@ class RolloutWorker(abstract_worker.Worker):
 
   async def get_weight_sync_metadata(self, **kwargs) -> Any:
     """Returns the sampler's transport metadata via the manager."""
+    self._require_sync_weights("get_weight_sync_metadata")
     self._ensure_initialized()
     return await self.manager.get_weight_sync_metadata(**kwargs)
 
@@ -676,6 +699,7 @@ class RolloutWorker(abstract_worker.Worker):
       **kwargs,
   ) -> Any:
     """Discards the round and resumes serving the previous weights."""
+    self._require_sync_weights("abort_weight_sync")
     res = await self.manager.abort_weight_sync(sync_request, **kwargs)
     self.state = WorkerState.READY
     self._record_round(sync_request, "aborted")

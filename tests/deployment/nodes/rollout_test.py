@@ -32,6 +32,7 @@ from tunix.deployment.nodes import rollout
 from tunix.generate import mappings as mappings_lib
 from tunix.models import automodel
 from tunix.rl.agentic.parser.chat_template_parser import parser
+from tunix.rl.common import datatypes
 from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
 from tunix.rl.common import otel_setup
@@ -1918,6 +1919,113 @@ class TorchTpuVllmRolloutTest(absltest.TestCase):
         NotImplementedError, "Qwen3.8 vLLM rollout weight sync without MaxText"
     ):
       rollout._validate_rollout_config(hp)
+
+  def test_main_serves_auxiliary_pool_with_shared_config_fingerprint(self):
+    recipe = self.create_tempfile(
+        "aux_judge_pool.yaml",
+        content="""
+run_mode: eval
+cluster_config:
+  target: k8s
+  run_id: run_aux_judge
+  k8s:
+    tunix_image: test-img
+    rollout_id: user-roll
+    rollout:
+      jobset_yaml: jobset.mcjax.yaml
+model_config:
+  model_source: maxtext
+  model_path: /ckpt/qwen3-1.7b/0/items
+  kwargs:
+    maxtext_model_name: qwen3-1.7b
+eval_config:
+  checkpoint_dir: /runs/1/checkpoints
+  checkpoint_step: 20
+registry_module: fake_pkg.registry
+data_module: fake_pkg.data
+env_class_path: fake_env
+agent_class_path: fake_agent
+rollout_pools:
+  judge:
+    - cluster_config.rollout_replicas=2
+    - cluster_config.roles.rollout.port=20015
+    - model_config.model_source=huggingface
+    - model_config.model_name=Qwen3-1.7B
+    - model_config.model_id=Qwen/Qwen3-1.7B
+    - registry_module=fake_pkg.judge_registry
+    - env_class_path=judge_env
+    - agent_class_path=judge_agent
+""",
+    )
+    argv = [f"override_config_file={recipe.full_path}"]
+    expected_sha = resolve_config.config_fingerprint(
+        resolve_config.initialize(argv)
+    )
+    worker_service = mock.MagicMock(trajectory_store=None)
+    worker_service.info.return_value = datatypes.WorkerInfo(
+        worker_id="user-roll-judge-1",
+        roles=frozenset({"rollout:judge"}),
+    )
+    with contextlib.ExitStack() as stack:
+      stack.enter_context(
+          mock.patch.dict(
+              os.environ,
+              {
+                  node_utils.POOL_NAME_ENV: "judge",
+                  node_utils.ROLLOUT_REPLICA_ENV: "1",
+              },
+          )
+      )
+      mock_import = stack.enter_context(
+          mock.patch.object(rollout.importlib, "import_module")
+      )
+      stack.enter_context(mock.patch.object(gcs_cache, "restore_jax_cache"))
+      stack.enter_context(mock.patch.object(node_utils, "load_hf_tokenizer"))
+      create_worker = stack.enter_context(
+          mock.patch.object(
+              rollout, "_create_rollout_worker", return_value=worker_service
+          )
+      )
+      log_resolved = stack.enter_context(
+          mock.patch.object(
+              node_utils,
+              "log_resolved_config",
+              wraps=node_utils.log_resolved_config,
+          )
+      )
+      serve_worker = stack.enter_context(
+          mock.patch.object(
+              node_utils, "serve_worker", new_callable=mock.AsyncMock
+          )
+      )
+      stack.enter_context(
+          mock.patch.object(otel_setup, "setup_metrics", return_value=False)
+      )
+      rollout.main(argv, context=mock.Mock())
+
+    mock_import.assert_called_once_with("fake_pkg.judge_registry")
+    log_resolved.assert_called_once()
+    logged_hp = log_resolved.call_args.args[0]
+    fingerprint_hp = log_resolved.call_args.kwargs["fingerprint_hp"]
+    self.assertEqual(logged_hp.config["env_class_path"], "judge_env")
+    self.assertEqual(
+        logged_hp.config["registry_module"], "fake_pkg.judge_registry"
+    )
+    self.assertEqual(fingerprint_hp.config["env_class_path"], "fake_env")
+    self.assertEqual(create_worker.call_args.kwargs["pool_name"], "judge")
+    self.assertEqual(
+        resolve_config.eval_checkpoint_path(fingerprint_hp),
+        "/runs/1/checkpoints/20",
+    )
+    self.assertIsNone(resolve_config.eval_checkpoint_path(logged_hp))
+    assert serve_worker.await_args is not None
+    serve_kwargs = serve_worker.await_args.kwargs
+    self.assertEqual(serve_kwargs["worker_id_str"], "user-roll-judge-1")
+    self.assertEqual(serve_kwargs["port"], 20015)
+    self.assertEqual(serve_kwargs["config_sha256"], expected_sha)
+    self.assertEqual(serve_kwargs["extra_metadata"]["roles"], ["rollout:judge"])
+    self.assertNotIn("pool_name", serve_kwargs["extra_metadata"])
+    self.assertNotIn("sync_weights", serve_kwargs["extra_metadata"])
 
 
 if __name__ == "__main__":
