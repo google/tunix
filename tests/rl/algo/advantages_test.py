@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure-NumPy unit tests for `tunix.rl.advantages`."""
+"""Pure-NumPy unit tests for `tunix.rl.algo.advantages`."""
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
-from tunix.rl import advantages
-from tunix.rl import function_registry
+from tunix.rl.algo import advantages
+from tunix.rl.algo import function_registry
 
 
 class AdvantagesTest(parameterized.TestCase):

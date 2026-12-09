@@ -21,7 +21,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from flax import nnx
 import jax.numpy as jnp
-from tunix.rl import function_registry as fr
+from tunix.rl.algo import function_registry as fr
 from tunix.rl.grpo import dapo_learner as dapo_lib
 from tunix.rl.grpo import grpo_learner as grpo_lib
 from tunix.tests import test_common as tc
