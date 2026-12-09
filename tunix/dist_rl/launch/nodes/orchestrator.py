@@ -76,8 +76,8 @@ from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.trajectory import store as trajectory_store_lib
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
-from tunix.rl import algorithm_config
-from tunix.rl import reward_manager
+from tunix.rl.algo import algorithm_config
+from tunix.rl.algo import reward_manager
 from tunix.sft import metrics_logger as metrics_logger_lib
 
 # Lower bound for the worker RPC deadline derived from the weight-sync phase
@@ -885,9 +885,9 @@ def _pin_control_plane_to_cpu() -> None:
   """Defaults the control-plane JAX platform to CPU.
 
   The orchestrator's imports still load JAX transitively (e.g. through
-  `tunix.rl.algo_core`). On `cluster_config.target: local` it shares the host
-  with the trainer and rollout nodes, so an unpinned JAX would claim the TPUs
-  those nodes own.
+  `tunix.rl.algo.algo_core`). On `cluster_config.target: local` it shares the
+  host with the trainer and rollout nodes, so an unpinned JAX would claim the
+  TPUs those nodes own.
 
   JAX reads `JAX_PLATFORMS` when it is imported, so an explicitly set value is
   already in `jax.config` and is kept. Must run before any JAX backend use.

@@ -515,9 +515,9 @@ class BatchAssembler(Generic[T], Protocol):
     num_generations: Number of rollout trajectories / generations generated per
       prompt group (G). Must be a positive integer.
     mini_batch_size: Number of prompt groups per optimizer update.
-    pad_id: Token ID the assembler pads with. The trainer loss derives attention
-      masks and positions from it, so it must match the `BatchConfig.pad_id` the
-      program hands to the trainer.
+    pad_id: Token ID the assembler pads with. Must match `BatchConfig.pad_id`
+      handed to the trainer (used as a fallback when no explicit attention mask
+      or segment metadata is attached).
   """
 
   num_generations: int
@@ -931,6 +931,30 @@ def with_ref_per_token_logps(
         f"got {ref_logps_arr.shape}, expected {completion_shape}."
     )
   return dataclasses.replace(batch, ref_per_token_logps=ref_logps_arr)
+
+
+def batch_token_mask(batch: datatypes.RLTrainerPayload) -> np.ndarray | None:
+  """Returns the `[B, P + C]` length-based token validity of a padded batch.
+
+  Scoring requests carry it as `token_mask` so real tokens equal to the pad ID
+  keep their attention context.
+
+  Args:
+    batch: An assembled microbatch.
+
+  Returns:
+    The boolean mask, or None for a sequence-packed batch, whose `segment_ids`
+    already bound each sequence by length.
+  """
+  if batch.completion_attention_mask is None:
+    return None
+  return np.concatenate(
+      [
+          np.asarray(batch.prompt_mask, dtype=np.bool_),
+          np.asarray(batch.completion_attention_mask, dtype=np.bool_),
+      ],
+      axis=1,
+  )
 
 
 def _as_1d(values: Any, dtype: Any) -> np.ndarray:
@@ -1703,6 +1727,7 @@ class PaddedBatchAssembler:
         completion_ids=np.zeros(completion_shape, dtype=np.int32),
         completion_mask=np.zeros(completion_shape, dtype=np.float32),
         advantages=np.zeros(completion_shape, dtype=np.float32),
+        completion_attention_mask=np.zeros(completion_shape, dtype=np.bool_),
         old_per_token_logps=_zeros_or_none(
             with_old_per_token_logps, completion_shape
         ),
@@ -2006,6 +2031,17 @@ class PaddedBatchAssembler:
     old_topk_token_ids, old_topk_logps = _padded_topk(
         chunk, self.batch_size, self.max_response_length
     )
+    # Validity by length rather than by token ID, so real tokens equal to
+    # `pad_id` (such as an EOS when `pad_id == eos_id`) and tool observations
+    # stay in the attention context. Filler rows are all False.
+    completion_lengths = np.zeros(self.batch_size, dtype=np.int64)
+    completion_lengths[: len(chunk)] = [
+        min(np.size(item.completion_ids), self.max_response_length)
+        for item in chunk
+    ]
+    completion_attention_mask = (
+        np.arange(self.max_response_length) < completion_lengths[:, None]
+    )
 
     batch_tracking_id = f"{_BATCH_ID_PREFIX}_{self._batch_counter}"
     merged_lineage = _merge_batch_lineage(
@@ -2036,6 +2072,7 @@ class PaddedBatchAssembler:
         prompt_mask=batched_prompt_mask,
         completion_ids=batched_completion_ids,
         completion_mask=batched_completion_mask,
+        completion_attention_mask=completion_attention_mask,
         ref_per_token_logps=(
             stacked_optional["ref_per_token_logps"]
             if "ref_per_token_logps" in stacked_optional

@@ -44,9 +44,9 @@ from tunix.dist_rl.testing import worker_registry_testing
 from tunix.dist_rl.trajectory import in_memory_store
 from tunix.dist_rl.worker import inference_worker as exp_inference_worker
 from tunix.dist_rl.worker import remote_execution
-from tunix.rl import algo_core
-from tunix.rl import algorithm_config
-from tunix.rl import function_registry
+from tunix.rl.algo import algo_core
+from tunix.rl.algo import algorithm_config
+from tunix.rl.algo import function_registry
 from tunix.rl.common import train_common as rl_common
 from tunix.rl.inference import inference_worker as rl_inference_worker
 from tunix.sft import metrics_logger as metrics_logger_lib
@@ -4272,6 +4272,7 @@ class RLProgramTest(absltest.TestCase):
           completion_ids=np.array([[3, 4]], dtype=np.int32),
           completion_mask=np.ones((1, 2), dtype=np.float32),
           advantages=np.ones((1, 2), dtype=np.float32),
+          completion_attention_mask=np.array([[True, False]]),
           ref_per_token_logps=None,
           old_per_token_logps=None,
           routed_experts=np.ones((1, 4, 2, 2), dtype=np.int16),
@@ -4307,6 +4308,10 @@ class RLProgramTest(absltest.TestCase):
       )
       np.testing.assert_array_equal(
           sent_req.completion_tokens, mock_payload.completion_ids
+      )
+      # Length-based validity reaches the reference scorer.
+      np.testing.assert_array_equal(
+          sent_req.token_mask, [[True, True, True, False]]
       )
       self.assertIsNone(sent_req.routed_experts)
       self.assertEqual(program.step, 1)
@@ -7024,6 +7029,7 @@ class RLProgramTest(absltest.TestCase):
           completion_ids=np.array([[3, 4, 5]], dtype=np.int32),
           completion_mask=np.array([[1, 1, 1]], dtype=np.float32),
           advantages=np.array([[1.0, 1.0, 1.0]], dtype=np.float32),
+          completion_attention_mask=np.array([[True, True, False]]),
           old_per_token_logps=np.array([[-0.4, -1.2, -0.1]], dtype=np.float32),
       )
       acc: dict[str, Any] = {}
@@ -7036,6 +7042,10 @@ class RLProgramTest(absltest.TestCase):
       self.assertIsInstance(req, datatypes.LogprobsRequest)
       self.assertEqual(req.model_role, "actor")
       self.assertEqual(req.pad_id, program.batch_config.pad_id)
+      # Length-based validity reaches the actor re-scoring request.
+      np.testing.assert_array_equal(
+          req.token_mask, [[True, True, True, True, False]]
+      )
       # BatchConfig leaves eos_id unset here, so it must resolve to pad_id
       # rather than None (TrainerWorker rejects a None eos_id).
       self.assertIsNone(program.batch_config.eos_id)
