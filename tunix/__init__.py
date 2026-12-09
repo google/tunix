@@ -66,9 +66,12 @@ if TYPE_CHECKING:
   from tunix.sft.dpo.dpo_trainer import OrpoTrainer
   from tunix.sft.dpo.dpo_trainer import ORPOTrainingConfig
   from tunix.sft.dpo.dpo_trainer import OrpoTrainingConfig
+  from tunix.sft.hooks import TrainingHooks
   from tunix.sft.metrics_logger import MetricsLogger
   from tunix.sft.metrics_logger import MetricsLoggerOptions
   from tunix.sft.peft_trainer import PeftTrainer
+  from tunix.sft.utils import LossOutput
+  from tunix.sft.utils import WeightedMetric
   # pylint: enable=g-multiple-import, g-importing-member, g-import-not-at-top
 
 _LAZY_EXPORTS: Final[Mapping[str, tuple[str, str]]] = {
@@ -124,12 +127,15 @@ _LAZY_EXPORTS: Final[Mapping[str, tuple[str, str]]] = {
     "OrpoTrainer": ("tunix.sft.dpo.dpo_trainer", "OrpoTrainer"),
     "ORPOTrainingConfig": ("tunix.sft.dpo.dpo_trainer", "ORPOTrainingConfig"),
     "OrpoTrainingConfig": ("tunix.sft.dpo.dpo_trainer", "OrpoTrainingConfig"),
+    "TrainingHooks": ("tunix.sft.hooks", "TrainingHooks"),
     "MetricsLogger": ("tunix.sft.metrics_logger", "MetricsLogger"),
     "MetricsLoggerOptions": (
         "tunix.sft.metrics_logger",
         "MetricsLoggerOptions",
     ),
     "PeftTrainer": ("tunix.sft.peft_trainer", "PeftTrainer"),
+    "LossOutput": ("tunix.sft.utils", "LossOutput"),
+    "WeightedMetric": ("tunix.sft.utils", "WeightedMetric"),
 }
 
 __all__ = tuple(_LAZY_EXPORTS)
