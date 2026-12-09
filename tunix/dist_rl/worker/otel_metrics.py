@@ -59,8 +59,15 @@ CAPACITY_TOKENS_METADATA_KEY = "capacity_tokens"
 perf_counter_s: Callable[[], float] = time.perf_counter
 
 
-def _noop_set_wait(_: Callable[[], object]) -> None:
+def _noop_set_wait(
+    wait_until_done: Callable[[], object],
+    /,
+    *,
+    on_start: Callable[[float], None] | None = None,
+    on_done: Callable[[device_idle_tracker.DeviceWindow], None] | None = None,
+) -> None:
   """No-op readiness setter for RPCs that leave device idle state untouched."""
+  del wait_until_done, on_start, on_done
 
 
 class BoundInstrument:
@@ -237,8 +244,8 @@ class TrainerWorkerOtelMetrics:
   `per_token_logps` synchronize the device on the host. Monotonic device idle
   time between computations is tracked via `DeviceIdleTracker` and exported
   live as `tunix.trainer.idle_current_sec` and `tunix.trainer.idle_total_sec`
-  split by `phase` (`"warmup"` before the first completed `update()`,
-  `"steady"` thereafter).
+  split by `phase` (`"warmup"` before the first completed `update()` after cold
+  start or checkpoint restore, `"steady"` thereafter).
   """
 
   _idle_registry: common_otel_metrics.ProviderObservableRegistry[
@@ -312,9 +319,22 @@ class TrainerWorkerOtelMetrics:
     """Flushes microbatch idle waits and switches idle phase to steady."""
     return self._idle_tracker.flush(next_phase=_IDLE_STEADY_PHASE)
 
-  def reset_idle(self) -> None:
-    """Banks any open idle, arms the tracker, and clears step waits."""
-    self._idle_tracker.reset()
+  def reset_idle(self, *, enter_warmup: bool = False) -> None:
+    """Banks open idle, arms the tracker, and clears step waits.
+
+    Args:
+      enter_warmup: When True and the tracker is not already in `warmup` (e.g.,
+        a restarted orchestrator restoring a checkpoint on a live trainer),
+        switches back to `warmup` while keeping per-phase totals monotonic.
+    """
+    self._idle_tracker.reset(
+        next_phase=_IDLE_WARMUP_PHASE if enter_warmup else None
+    )
+
+  @property
+  def idle_tracker(self) -> device_idle_tracker.DeviceIdleTracker:
+    """Returns the shared `DeviceIdleTracker` owned by this worker."""
+    return self._idle_tracker
 
   def close(self, *, wait: bool) -> None:
     """Unregisters observables and stops the idle tracker observer thread."""
@@ -329,7 +349,7 @@ class TrainerWorkerOtelMetrics:
       weight_sync_direction: str | None = None,
       token_counts: tuple[int, int] | None = None,
       refresh_free_time: bool = True,
-  ) -> Iterator[Callable[[Callable[[], object]], None]]:
+  ) -> Iterator[device_idle_tracker.WaitSetter]:
     """Times an RPC, records metrics on success, and tracks device busyness.
 
     Args:

@@ -25,11 +25,11 @@ from tunix.dist_rl.common import otel_events
 from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.rollout import sampler as sampler_lib
 from tunix.dist_rl.rollout import sampler_turn
-from tunix.dist_rl.trajectory import base_store as store
-from tunix.dist_rl.trajectory import converter as converter_lib
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.trajectory import trajectory_collect_engine as rl_collect_engine
 from tunix.rl.rollout import base_rollout
+from tunix.trajectory import base_store as store
+from tunix.trajectory import converter as converter_lib
 
 EPISODE_EVENT_COMPONENT = "worker.rollout.episode"
 

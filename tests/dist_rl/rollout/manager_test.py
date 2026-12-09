@@ -27,9 +27,9 @@ from tunix.dist_rl.common import test_utils
 from tunix.dist_rl.rollout import collector as collector_lib
 from tunix.dist_rl.rollout import manager as manager_lib
 from tunix.dist_rl.rollout import sampler as sampler_lib
-from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.dist_rl.worker import rollout_worker
 from tunix.dist_rl.worker import staging_buffer as sb_lib
+from tunix.trajectory import trajectory as trajectory_lib
 
 
 def _sync_req(policy_version: int = 0) -> sampler_lib.WeightSyncRequest:

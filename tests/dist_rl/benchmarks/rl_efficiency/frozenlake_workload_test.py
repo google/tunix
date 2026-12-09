@@ -297,6 +297,23 @@ class FrozenLakeBenchmarkTest(unittest.TestCase):
     self.assertEqual(rollout["top_k"], 0)
     # Both stacks shuffle the same generated maps with the run seed.
     self.assertIs(settings["data_config.shuffle"], True)
+    # Distributed derives replica 0's 32-bit engine seed from
+    # rollout_config.seed; agentic forwards the same seed via
+    # vllm_config.kwargs (not rollout_config.seed, which VllmRollout.generate
+    # passes per-request).
+    self.assertNotIn("seed", rollout)
+    self.assertEqual(
+        vllm["kwargs"]["seed"],
+        int(settings["rollout_config.seed"]) % (2**32),
+    )
+    wrapped = {**self.w, "seed": 2**32 + 7}
+    wrapped_cmd, _ = workload.dist_launch(wrapped, self.path, self.path)
+    wrapped_overrides = parse_overrides(wrapped_cmd[2:])
+    wrapped_agentic = workload.agentic_config(wrapped, self.path)
+    self.assertEqual(
+        wrapped_agentic["vllm_config"]["kwargs"]["seed"],
+        int(wrapped_overrides["rollout_config.seed"]) % (2**32),
+    )
     self.assertEqual(
         rollout["kv_cache_size"], self.w["prompt"] + self.w["response"] + 256
     )
@@ -414,6 +431,12 @@ class FrozenLakeBenchmarkTest(unittest.TestCase):
       workload.validate({**self.w, "dataset_size": rows})
     with self.assertRaisesRegex(ValueError, "positive"):
       workload.validate({**self.w, "turns": 0})
+    for bad_seed in (-1, True, False):
+      with self.subTest(bad_seed=bad_seed):
+        with self.assertRaisesRegex(ValueError, "non-negative int"):
+          workload.validate({**self.w, "seed": bad_seed})
+        with self.assertRaisesRegex(ValueError, "non-negative int"):
+          workload.agentic_config({**self.w, "seed": bad_seed}, self.path)
 
 
 if __name__ == "__main__":

@@ -224,8 +224,8 @@ _UNIMPLEMENTED_KEYS: Final[Mapping[str, tuple[int | None, str]]] = (
             f"{section}.rng_seed": (
                 None,
                 (
-                    "LoRA always initializes with seed 0, and rollout sampling"
-                    " is not seeded"
+                    "LoRA always initializes with seed 0; use"
+                    " rollout_config.seed for rollout sampling"
                 ),
             )
             for section in _MODEL_SECTIONS
@@ -1793,6 +1793,7 @@ def _validate_dist_invariants(
             f" ({actor_axes['fsdp']}) when model_source='maxtext'."
         )
 
+  _validate_rollout_seed(hp)
   _validate_typed_vllm_settings(hp)
 
   for role_key in (
@@ -1863,6 +1864,7 @@ def _validate_dist_invariants(
   _validate_maxtext_model_names(hp)
   _validate_maxtext_extra_config(hp)
   _validate_maxtext_skip_step_kwargs(hp)
+  _validate_tunix_skip_step_on_nan(hp)
   _validate_freeze_router(hp)
   _validate_fs_weight_sync(hp)
   _validate_rollout_weights(hp)
@@ -2247,6 +2249,19 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
     )
 
 
+def _validate_rollout_seed(hp: cli_config.HyperParameters) -> None:
+  """Validates `rollout_config.seed` (non-negative `int`)."""
+  seed = hp.config_mapping("rollout_config")["seed"]
+  if isinstance(seed, bool) or not isinstance(seed, int):
+    raise TypeError(
+        f"rollout_config.seed must be a non-negative int, got {seed!r}."
+    )
+  if seed < 0:
+    raise ValueError(
+        f"rollout_config.seed must be non-negative, got {seed}."
+    )
+
+
 def _validate_typed_vllm_settings(hp: cli_config.HyperParameters) -> None:
   """Validates the typed `vllm_config` rollout settings."""
   vllm = hp.config_mapping("vllm_config")
@@ -2550,6 +2565,25 @@ def _validate_maxtext_extra_config(hp: cli_config.HyperParameters) -> None:
         " that the trainer builds from the config: "
         + ", ".join(from_config)
         + "."
+    )
+
+
+def _validate_tunix_skip_step_on_nan(hp: cli_config.HyperParameters) -> None:
+  """Validates `rl_training_config.skip_step_on_nan` type and backend."""
+  skip_step_on_nan = hp.config_mapping("rl_training_config")[
+      "skip_step_on_nan"
+  ]
+  if not isinstance(skip_step_on_nan, bool):
+    raise ValueError(
+        "rl_training_config.skip_step_on_nan must be a bool, got"
+        f" {skip_step_on_nan!r}."
+    )
+  actor = hp.config_mapping("actor_model_config")
+  if skip_step_on_nan and actor["model_source"] == "maxtext":
+    raise ValueError(
+        "rl_training_config.skip_step_on_nan=True is not supported when"
+        " actor_model_config.model_source='maxtext'; use"
+        " actor_model_config.kwargs.skip_step_on_nan instead."
     )
 
 

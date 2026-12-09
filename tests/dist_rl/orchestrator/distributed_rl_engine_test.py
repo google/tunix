@@ -1906,6 +1906,11 @@ class DistributedRLEngineTest(absltest.TestCase):
   def test_distributed_rl_engine_implements_protocol(self):
     self.assertIsInstance(self.engine, rl_engine_interface.AbstractRLEngine)
 
+  def test_abstract_rl_engine_omits_fault_tolerance_metrics(self):
+    self.assertFalse(
+        hasattr(rl_engine_interface.AbstractRLEngine, "fault_tolerance_metrics")
+    )
+
   def test_configure_worker_default_role_is_actor(self):
     algo_cfg = algorithm_config.GRPOConfig()
     algo_cfg.temperature = 1.0

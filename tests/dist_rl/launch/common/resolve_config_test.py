@@ -1419,6 +1419,33 @@ weight_sync_config:
           "actor_model_config.kwargs.skip_step_scaling_factor=-1.0",
       ])
 
+  def test_tunix_skip_step_on_nan_validation(self):
+    hp = resolve_config.initialize(["rl_training_config.skip_step_on_nan=true"])
+    self.assertTrue(
+        hp.config_mapping("rl_training_config")["skip_step_on_nan"]
+    )
+    for bad_override in (
+        'rl_training_config.skip_step_on_nan="false"',
+        "rl_training_config.skip_step_on_nan=1",
+        "rl_training_config.skip_step_on_nan=null",
+    ):
+      with self.subTest(override=bad_override):
+        with self.assertRaisesRegex(ValueError, "must be a bool"):
+          resolve_config.initialize([bad_override])
+    with self.assertRaisesRegex(
+        ValueError,
+        "not supported when actor_model_config.model_source='maxtext'",
+    ):
+      resolve_config.initialize([
+          "actor_model_config.model_source=maxtext",
+          "actor_model_config.model_path=/ckpt/qwen3-0.6b/0/items",
+          "actor_model_config.kwargs.maxtext_model_name=qwen3-0.6b",
+          "rollout_model_config.model_source=maxtext",
+          "rollout_model_config.kwargs.maxtext_model_name=qwen3-0.6b",
+          "weight_sync_config.mode=raiden",
+          "rl_training_config.skip_step_on_nan=true",
+      ])
+
   def test_rollout_fault_tolerance_settings_and_validation(self):
     def ft_values(*overrides: str) -> dict[str, object]:
       cluster = resolve_config.initialize(list(overrides)).config_mapping(
@@ -1880,6 +1907,40 @@ weight_sync_config:
     self.assertTrue(
         resolve_config.rollout_cache_params(hp).enable_prefix_caching
     )
+
+  def test_rollout_seed_defaults_to_42_and_validates_type(self):
+    default_hp = resolve_config.initialize(["agentic_grpo_config.beta=0.0"])
+    self.assertEqual(default_hp.config["rollout_config"]["seed"], 42)
+
+    zero_hp = resolve_config.initialize(
+        ["agentic_grpo_config.beta=0.0", "rollout_config.seed=0"]
+    )
+    self.assertEqual(zero_hp.config["rollout_config"]["seed"], 0)
+    # Changing the rollout seed does not split the JAX compilation cache key.
+    self.assertEqual(
+        resolve_config.rollout_cache_params(default_hp),
+        resolve_config.rollout_cache_params(zero_hp),
+    )
+
+    for bad_seed in ("null", "true", "false", "1.5", "'abc'"):
+      with self.subTest(bad_seed=bad_seed):
+        with self.assertRaisesRegex(
+            TypeError, r"rollout_config\.seed must be a non-negative int"
+        ):
+          resolve_config.initialize([
+              "agentic_grpo_config.beta=0.0",
+              f"rollout_config.seed={bad_seed}",
+          ])
+
+    for neg_seed in ("-1", "-42"):
+      with self.subTest(neg_seed=neg_seed):
+        with self.assertRaisesRegex(
+            ValueError, r"rollout_config\.seed must be non-negative"
+        ):
+          resolve_config.initialize([
+              "agentic_grpo_config.beta=0.0",
+              f"rollout_config.seed={neg_seed}",
+          ])
 
   def test_rollout_cache_settings_fail_loud(self):
     # `k8s.sh` and the URI derivation must read `disable` the same way.

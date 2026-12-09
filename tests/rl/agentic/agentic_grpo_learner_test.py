@@ -39,9 +39,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import orbax.checkpoint as ocp
-from tunix.dist_rl.trajectory import file_store
-from tunix.dist_rl.trajectory import in_memory_store
-from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.generate import tokenizer_adapter
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl.agentic import agentic_grpo_learner
@@ -51,10 +48,13 @@ from tunix.rl.agentic.environments.base_environment import BaseTaskEnv, EnvStepR
 from tunix.rl.algo import algo_core
 from tunix.rl.algo import function_registry
 from tunix.rl.common import train_common as rl_common
-from tunix.rl.queue import data_queue as queue_lib
+from tunix.rl.infra.queue import data_queue as queue_lib
 from tunix.rl.rollout import base_rollout
 from tunix.sft import metrics_logger
 from tunix.tests import test_common
+from tunix.trajectory import file_store
+from tunix.trajectory import in_memory_store
+from tunix.trajectory import trajectory as trajectory_lib
 from typing_extensions import override
 
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"

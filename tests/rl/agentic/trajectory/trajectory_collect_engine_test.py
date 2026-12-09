@@ -22,8 +22,6 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax.numpy as jnp
 import numpy as np
-from tunix.dist_rl.trajectory import converter as converter_lib
-from tunix.dist_rl.trajectory import in_memory_store
 from tunix.perf.experimental import constants as perf_constants
 from tunix.perf.experimental import tracer as perf_tracer_v2
 from tunix.rl import packing
@@ -34,6 +32,8 @@ from tunix.rl.agentic.environments import base_environment
 from tunix.rl.agentic.trajectory import router_replay_assembler
 from tunix.rl.agentic.trajectory import trajectory_collect_engine
 from tunix.rl.rollout import base_rollout
+from tunix.trajectory import converter as converter_lib
+from tunix.trajectory import in_memory_store
 
 RolloutOutput = base_rollout.RolloutOutput
 

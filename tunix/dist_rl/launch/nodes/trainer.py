@@ -217,6 +217,7 @@ def _tunix_training_config(
       # explicitly and realigns its step/policy_version from the returned
       # metadata.
       resume_from_checkpoint_on_init=False,
+      skip_step_on_nan=hp.config_mapping(_RL_TRAINING_KEY)["skip_step_on_nan"],
   )
 
 

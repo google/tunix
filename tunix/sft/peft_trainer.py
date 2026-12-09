@@ -366,6 +366,13 @@ class PeftTrainer:
           " (tunix.dist_rl.train.peft_trainer_v2)."
       )
 
+    if training_config.get_with_default("skip_step_on_nan", False):
+      raise ValueError(
+          "skip_step_on_nan is not supported in SFT PeftTrainer (v1). Gradient"
+          " NaN skipping is only supported in distributed RL PeftTrainer v2"
+          " (tunix.dist_rl.train.peft_trainer_v2)."
+      )
+
     self.model = model
     self.config = training_config
     self._lora_enabled = utils.is_lora_enabled(self.model)

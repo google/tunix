@@ -40,6 +40,8 @@ spec:
               value: $$(LWS_WORKER_INDEX)
             - name: TPU_MULTIHOST_BACKEND
               value: ray
+            - name: TUNIX_ALLOCATED_CHIPS
+              value: "${NUM_CHIPS}"
             command:
               - bash
               - -c

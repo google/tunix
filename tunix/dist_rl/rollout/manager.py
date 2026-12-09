@@ -29,13 +29,13 @@ from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.common import timeouts as timeouts_lib
 from tunix.dist_rl.rollout import collector as collector_lib
 from tunix.dist_rl.rollout import sampler as sampler_lib
-from tunix.dist_rl.trajectory import base_store as store
-from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.dist_rl.worker import staging_buffer as staging_buffer_lib
 from tunix.dist_rl.worker import traffic_controller as traffic_controller_lib
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.rollout import base_rollout
+from tunix.trajectory import base_store as store
+from tunix.trajectory import trajectory as trajectory_lib
 
 TrajectoryOrError = Union[
     datatypes.TrajectoryItem,
