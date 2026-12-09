@@ -43,8 +43,8 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from tunix.rl import algo_core
 from tunix.rl import utils
+from tunix.rl.algo import algo_core
 from tunix.rl.common import train_common as common
 from tunix.tests import multiprocess_test_utils
 
@@ -521,9 +521,9 @@ def _mock_learner(**training_config):
   # child program, which starts jax.distributed before loading them.
   # pylint: disable=g-import-not-at-top
   import optax
-  from tunix.rl import algorithm_config
   from tunix.rl import rl_cluster as rl_engine_lib
   from tunix.rl import rl_learner
+  from tunix.rl.algo import algorithm_config
   # pylint: enable=g-import-not-at-top
 
   class Learner(rl_learner.RLLearner):
