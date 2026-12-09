@@ -11,9 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Helper functions for GRPO Trainer."""
+"""DAPO learner and re-exported DAPO configuration helpers."""
 
-from typing import Any, Dict, List, Sequence
+from collections.abc import Sequence
+from typing import List
 from absl import logging
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
@@ -25,36 +26,10 @@ TrainingInputT = rl_learner.TrainingInputT
 RewardFn = rl_learner.RewardFn
 MetricFn = rl_learner.MetricFn
 
-# Re-export the canonical `DAPOConfig` for backward compatibility.
+# Re-export canonical DAPOConfig and reward_shaping from algorithm_config for
+# backward compatibility while keeping algorithm_config JAX-free for dist_rl.
 DAPOConfig = algo_config_lib.DAPOConfig
-
-
-def reward_shaping(
-    prompts: List[str],
-    completions: List[str],
-    mode: rl_engine_lib.Mode,
-    overlong_buffer: Dict[str, Any] | None = None,
-    **kwargs,
-) -> List[float]:
-  """Reward shaping function for DAPO."""
-  del prompts, mode, kwargs
-  if overlong_buffer is None:
-    raise ValueError("reward_shaping is called but with empty overlong_buffer.")
-
-  overlong_buffer_length = overlong_buffer["overlong_buffer_length"]
-  overlong_buffer_penalty = overlong_buffer["overlong_buffer_penalty"]
-  max_response_length = overlong_buffer["max_response_length"]
-
-  expected_response_length = max_response_length - overlong_buffer_length
-  scores = []
-  for completion in completions:
-    output_length = len(completion)
-    exceed_length = output_length - expected_response_length
-    overlong_reward = min(
-        -exceed_length / overlong_buffer_length * overlong_buffer_penalty, 0
-    )
-    scores.append(overlong_reward)
-  return scores
+reward_shaping = algo_config_lib.reward_shaping
 
 
 class DAPOLearner(grpo_learner_lib.GrpoLearner[DAPOConfig]):
@@ -78,11 +53,6 @@ class DAPOLearner(grpo_learner_lib.GrpoLearner[DAPOConfig]):
           " non-distributed DAPOLearner and will have no effect; use"
           " distributed StandardRLProgram to drop zero-variance groups."
       )
-    reward_fns = (
-        [reward_fns] if not isinstance(reward_fns, Sequence) else reward_fns
-    )
-    if algo_config.overlong_buffer and algo_config.overlong_buffer["enable"]:
-      reward_fns.append(reward_shaping)
     super().__init__(
         rl_engine=rl_engine,
         algo_config=algo_config,

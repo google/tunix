@@ -87,6 +87,7 @@ class _FakeEngine:
       }
     else:
       traj = {
+          "conversation_tokens": np.array([3, 4], dtype=np.int32),
           "conversation_masks": np.ones(2, dtype=np.float32),
           "conversation_text": [
               {"role": "user", "content": f"question {prompt_id}"},

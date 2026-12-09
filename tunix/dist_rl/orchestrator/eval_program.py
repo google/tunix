@@ -302,7 +302,7 @@ async def evaluate(
       group = _take_completed_group(pending, item, attempts)
       if group is None:
         continue
-      rewards, log_metrics = await asyncio.to_thread(
+      rewards, _, log_metrics = await asyncio.to_thread(
           rl_program.score_group,
           group,
           reward_manager=reward_manager,
