@@ -38,10 +38,13 @@ import jax
 import jax.numpy as jnp
 import jax.sharding as shd
 import numpy as np
+from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk import metrics as sdk_metrics
+from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 import optax
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import lineage
 from tunix.dist_rl.common import rpc_utils
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.testing import otel_testing
@@ -2095,6 +2098,121 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         ({("trainer_a", "steady"): 5.0}, {("trainer_a", "steady"): 5.0}),
     )
 
+  def test_restore_checkpoint_reenters_warmup_before_load_and_keeps_monotonic(
+      self,
+  ):
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+
+    clock = [10.0]
+    fake_trainer = FakeTrainer()
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: fake_trainer,
+        worker_id="trainer_restart",
+        otel_meter_provider=provider,
+        idle_clock=lambda: clock[0],
+    )
+    self.addCleanup(worker.stop)
+
+    def _read_idle() -> (
+        tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]
+    ):
+      m = otel_testing.collect_metrics(reader)
+      cur = {
+          (attrs["worker_id"], attrs["phase"]): val
+          for val, _, attrs in m.get("tunix.trainer.idle_current_sec", ())
+      }
+      tot = {
+          (attrs["worker_id"], attrs["phase"]): val
+          for val, _, attrs in m.get("tunix.trainer.idle_total_sec", ())
+      }
+      return cur, tot
+
+    # Cold start in warmup, idle 4.0s, then complete first update -> steady.
+    worker.initialize()
+    clock[0] = 14.0
+    self.assertEqual(
+        _read_idle(),
+        (
+            {("trainer_restart", "warmup"): 4.0},
+            {("trainer_restart", "warmup"): 4.0},
+        ),
+    )
+    worker.update()
+    clock[0] = 20.0
+    self.assertEqual(
+        _read_idle(),
+        (
+            {("trainer_restart", "steady"): 6.0},
+            {("trainer_restart", "steady"): 6.0},
+        ),
+    )
+
+    # Orchestrator restart calls restore_checkpoint() on the live steady worker:
+    # phase switches to warmup BEFORE checkpoint load so load counts under
+    # warmup, current_sec resets to 0.0, and warmup total resumes from 4.0.
+    mid_restore_snapshots: list[
+        tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]
+    ] = []
+
+    def _slow_restore(step=None):
+      clock[0] = 25.0
+      mid_restore_snapshots.append(_read_idle())
+      clock[0] = 30.0
+      return {"step": step}
+
+    with mock.patch.object(
+        fake_trainer, "restore_checkpoint", side_effect=_slow_restore
+    ):
+      worker.restore_checkpoint(step=7)
+    self.assertEqual(
+        mid_restore_snapshots,
+        [(
+            {("trainer_restart", "warmup"): 0.0},
+            {("trainer_restart", "warmup"): 4.0},
+        )],
+    )
+
+    clock[0] = 35.0
+    self.assertEqual(
+        _read_idle(),
+        (
+            {("trainer_restart", "warmup"): 5.0},
+            {("trainer_restart", "warmup"): 9.0},
+        ),
+    )
+
+    # Post-restart update() returns to steady, resetting current_sec to 0.0 and
+    # continuing steady total monotonically from 6.0.
+    worker.update()
+    clock[0] = 38.0
+    self.assertEqual(
+        _read_idle(),
+        (
+            {("trainer_restart", "steady"): 3.0},
+            {("trainer_restart", "steady"): 9.0},
+        ),
+    )
+
+    # Failed restore_checkpoint() still transitions to warmup (documented
+    # tradeoff) and releases busy state cleanly.
+    with mock.patch.object(
+        fake_trainer,
+        "restore_checkpoint",
+        side_effect=RuntimeError("corrupt ckpt"),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "corrupt ckpt"):
+        worker.restore_checkpoint(step=8)
+    clock[0] = 40.0
+    self.assertEqual(
+        _read_idle(),
+        (
+            {("trainer_restart", "warmup"): 2.0},
+            {("trainer_restart", "warmup"): 11.0},
+        ),
+    )
+
 
 @flax.struct.dataclass
 class _StructuralMetricsBuffer:
@@ -2306,6 +2424,278 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
     _, metrics = self.worker.update()
     self.assertLen(metrics.microbatch_data_waits, 1)
     self.assertAlmostEqual(metrics.microbatch_data_waits[0], 0.35)
+
+  def test_trainer_rpcs_emit_batch_and_worker_otel_events(self):
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(exporter)
+    )
+    self.addCleanup(provider.shutdown)
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=self.worker._trainer_factory,
+        worker_id="trainer_otel_ev_0",
+        otel_logger_provider=provider,
+    )
+    worker.initialize()
+    self.addCleanup(worker.stop)
+    batch_ctx = lineage.LineageContext(
+        tracking_id="batch_0",
+        parent_tracking_ids=["traj_p0_0", "traj_p0_1"],
+    )
+    req = datatypes.TrainRequest(
+        request_id="req-lin",
+        payload=datatypes.RLTrainerPayload(
+            prompt_ids=np.array([[1, 2]], dtype=np.int32),
+            prompt_mask=np.array([[1.0, 1.0]], dtype=np.float32),
+            completion_ids=np.array([[3, 4]], dtype=np.int32),
+            completion_mask=np.array([[1.0, 1.0]], dtype=np.float32),
+            advantages=np.zeros((1, 2), dtype=np.float32),
+            metadata={"lineage": batch_ctx},
+        ),
+        metadata={"lineage": batch_ctx},
+    )
+    worker.per_token_logps(
+        items=datatypes.LogprobsRequest(
+            request_id="actor-lin",
+            prompt_tokens=np.zeros((1, 0), dtype=np.int32),
+            completion_tokens=np.array([[3, 4]], dtype=np.int32),
+            temperature=1.0,
+            pad_id=0,
+            eos_id=1,
+            model_role="actor",
+            metadata={"lineage": batch_ctx},
+        )
+    )
+    worker.fwd_bwd(request=req)
+    worker.update()
+    worker.save_checkpoint(metadata={"step": 1})
+
+    self.assertEmpty(batch_ctx.events)
+    records = [r.log_record for r in exporter.get_finished_logs()]
+    # Single-track emission: all trainer records emit on `trainer:<worker_id>`
+    # and link to `batch_0` via `tunix.batch_id` (no duplicate `batch_0` logs).
+    self.assertEmpty(
+        [r for r in records if r.attributes["tunix.tracking_id"] == "batch_0"]
+    )
+    worker_recs = [
+        r
+        for r in records
+        if r.attributes["tunix.tracking_id"] == "trainer:trainer_otel_ev_0"
+        and r.attributes["tunix.parent_tracking_ids"] == ("trainer_workers",)
+        and r.attributes["tunix.component"] == "worker.trainer"
+    ]
+    self.assertLen(worker_recs, len(records))
+    self.assertEqual(
+        [r.attributes["tunix.operation"] for r in worker_recs],
+        [
+            "per_token_logps_start",
+            "per_token_logps_done",
+            "fwd_bwd_start",
+            "fwd_bwd_done",
+            "optimizer_step_start",
+            "optimizer_step_done",
+            "checkpoint_save_start",
+            "checkpoint_save_done",
+        ],
+    )
+    done_by_op = {
+        r.attributes["tunix.operation"]: r.attributes
+        for r in worker_recs
+        if r.attributes["tunix.operation"].endswith("_done")
+    }
+    self.assertContainsSubset(
+        {
+            "tunix.worker_id": "trainer_otel_ev_0",
+            "tunix.batch_id": "batch_0",
+            "tunix.request_id": "actor-lin",
+            "tunix.model_role": "actor",
+            "tunix.batch_size": 1,
+            "tunix.ok": True,
+        }.items(),
+        done_by_op["per_token_logps_done"].items(),
+    )
+    self.assertContainsSubset(
+        {
+            "tunix.worker_id": "trainer_otel_ev_0",
+            "tunix.batch_id": "batch_0",
+            "tunix.request_id": "req-lin",
+            "tunix.device_tracked": True,
+            "tunix.ok": True,
+        }.items(),
+        done_by_op["fwd_bwd_done"].items(),
+    )
+    self.assertContainsSubset(
+        {
+            "tunix.worker_id": "trainer_otel_ev_0",
+            "tunix.train_step": 11,
+            "tunix.ok": True,
+        }.items(),
+        done_by_op["optimizer_step_done"].items(),
+    )
+    self.assertContainsSubset(
+        {
+            "tunix.worker_id": "trainer_otel_ev_0",
+            "tunix.step": 1,
+            "tunix.ok": True,
+        }.items(),
+        done_by_op["checkpoint_save_done"].items(),
+    )
+
+    exporter.clear()
+    worker.save_checkpoint(metadata={"step": 1}, step=5)
+    worker.save_checkpoint(metadata={"step": np.int64(7)})
+    for ignored_step in (True, np.bool_(True), 1.5, "bad"):
+      worker.save_checkpoint(metadata={"step": ignored_step})
+    ckpt_steps = [
+        r.log_record.attributes.get("tunix.step")
+        for r in exporter.get_finished_logs()
+        if r.log_record.attributes["tunix.operation"] == "checkpoint_save_done"
+    ]
+    self.assertEqual(ckpt_steps, [5, 7, None, None, None, None])
+
+    exporter.clear()
+    with mock.patch.object(
+        self.fake_trainer,
+        "fwd_bwd",
+        autospec=True,
+        side_effect=RuntimeError("fwd boom"),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "fwd boom"):
+        worker.fwd_bwd(request=self._train_req("req-fail"))
+    failed_fwd = [
+        r.log_record.attributes
+        for r in exporter.get_finished_logs()
+        if r.log_record.attributes["tunix.tracking_id"]
+        == "trainer:trainer_otel_ev_0"
+        and r.log_record.attributes["tunix.operation"] == "fwd_bwd_done"
+    ]
+    self.assertLen(failed_fwd, 1)
+    self.assertContainsSubset(
+        {
+            "tunix.request_id": "req-fail",
+            "tunix.device_tracked": False,
+            "tunix.ok": False,
+        }.items(),
+        failed_fwd[0].items(),
+    )
+
+  def test_fwd_bwd_rejects_malformed_lineage_before_trainer_mutation(self):
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(exporter)
+    )
+    self.addCleanup(provider.shutdown)
+    fake = FakeTrainer()
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: fake,
+        worker_id="trainer_bad_lineage",
+        otel_logger_provider=provider,
+    )
+    worker.initialize()
+    self.addCleanup(worker.stop)
+
+    req = datatypes.TrainRequest(
+        request_id="req-bad",
+        payload=datatypes.RLTrainerPayload(
+            prompt_ids=np.array([[1, 2]], dtype=np.int32),
+            prompt_mask=np.array([[1.0, 1.0]], dtype=np.float32),
+            completion_ids=np.array([[3, 4]], dtype=np.int32),
+            completion_mask=np.array([[1.0, 1.0]], dtype=np.float32),
+            advantages=np.zeros((1, 2), dtype=np.float32),
+        ),
+        metadata={"lineage": "malformed-not-lineage-context"},
+    )
+    with self.assertRaises(TypeError):
+      worker.fwd_bwd(request=req)
+    self.assertEqual(worker.state, datatypes.WorkerState.READY)
+    self.assertEmpty(fake.fwd_bwd_calls)
+
+  def test_per_token_logps_rejects_malformed_lineage_without_poisoning_worker(
+      self,
+  ):
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(exporter)
+    )
+    self.addCleanup(provider.shutdown)
+    fake = FakeTrainer()
+    fake.with_fwd_only_fn(
+        lambda model, payload: jnp.zeros_like(
+            payload.completion_ids, dtype=jnp.float32
+        )
+    )
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: fake,
+        worker_id="trainer_logps_bad_lineage",
+        otel_logger_provider=provider,
+    )
+    worker.initialize()
+    self.addCleanup(worker.stop)
+
+    req = datatypes.LogprobsRequest(
+        request_id="req-logps-bad",
+        prompt_tokens=np.zeros((1, 0), dtype=np.int32),
+        completion_tokens=np.array([[3, 4]], dtype=np.int32),
+        temperature=1.0,
+        pad_id=0,
+        eos_id=1,
+        model_role="actor",
+        metadata={"lineage": "malformed-not-lineage-context"},
+    )
+    with self.assertRaises(TypeError):
+      worker.per_token_logps(items=req)
+    self.assertEqual(worker.state, datatypes.WorkerState.READY)
+    self.assertEmpty(fake.fwd_only_calls)
+
+  def test_stop_abort_does_not_wait_for_wedged_event_observer(self):
+    entered = threading.Event()
+    release = threading.Event()
+    wait_threads: list[str] = []
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(
+            sdk_logs_export.InMemoryLogRecordExporter()
+        )
+    )
+    self.addCleanup(provider.shutdown)
+
+    class _WedgedToken:
+
+      def block_until_ready(self) -> None:
+        wait_threads.append(threading.current_thread().name)
+        entered.set()
+        release.wait(timeout=10.0)
+
+    fake = FakeTrainer()
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: fake,
+        worker_id="trainer_abort_stop",
+        otel_logger_provider=provider,
+    )
+    worker.initialize()
+    self.addCleanup(worker.stop)
+    self.addCleanup(worker._otel.close, wait=True)  # pylint: disable=protected-access
+    self.assertTrue(worker._events.enabled)  # pylint: disable=protected-access
+    stop_thread = threading.Thread(
+        target=lambda: worker.stop(abort=True), daemon=True
+    )
+    self.addCleanup(lambda: stop_thread.is_alive() and stop_thread.join(5.0))
+    self.addCleanup(release.set)
+    with mock.patch.object(
+        fake, "fwd_bwd", autospec=True, return_value=_WedgedToken()
+    ):
+      worker.fwd_bwd(request=self._train_req("req-wedged"))
+    self.assertTrue(entered.wait(timeout=5.0))
+    observer = worker._otel._idle_tracker._thread  # pylint: disable=protected-access
+    self.assertIsNotNone(observer)
+    self.assertTrue(observer.is_alive())
+    self.assertEqual(wait_threads, ["device_idle_tracker"])
+    stop_thread.start()
+    stop_thread.join(timeout=2.0)
+    self.assertFalse(stop_thread.is_alive())
 
 
 if __name__ == "__main__":

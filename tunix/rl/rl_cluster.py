@@ -56,7 +56,7 @@ from tunix.rl import trainer as rl_trainer
 from tunix.rl import utils as rl_utils
 from tunix.rl.common import train_common as common
 from tunix.rl.inference import inference_worker
-from tunix.rl.profiler import profiler as profiler_lib
+from tunix.rl.infra.profiler import profiler as profiler_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import vanilla_rollout
 from tunix.sft import metrics_logger

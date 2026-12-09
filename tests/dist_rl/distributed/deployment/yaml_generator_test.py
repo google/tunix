@@ -2326,6 +2326,37 @@ class YamlGeneratorTest(parameterized.TestCase):
           "--ray_torch_tpu",
       )
 
+  @parameterized.parameters(
+      ("jobset.tpu.yaml", "tpu7x:2x2x1", "4"),
+      ("jobset.mcjax.yaml", "tpuv5p:2x2x2", "8"),
+      ("jobset.pathways.yaml", "tpu7x:2x2x2", "8"),
+      ("jobset.mcjax.ray.yaml", "tpuv6e:2x4", "8"),
+      ("jobset.mcjax.ray.yaml", "tpuv6ea:2x4", "8"),
+      ("leaderworkerset.mcjax.ray.yaml", "tpuv5e:4x4", "16"),
+  )
+  def test_tpu_templates_inject_allocated_chips_env(
+      self, template_name, tpu_slice, expected_value
+  ):
+    rendered = self._render_yaml(
+        _get_template_path(template_name),
+        "--jobset_name=test-worker",
+        f"--tpu_slice={tpu_slice}",
+    )
+    if rendered["kind"] == "LeaderWorkerSet":
+      containers = rendered["spec"]["leaderWorkerTemplate"]["workerTemplate"][
+          "spec"
+      ]["containers"]
+    else:
+      containers = rendered["spec"]["replicatedJobs"][0]["template"]["spec"][
+          "template"
+      ]["spec"]["containers"]
+    env = {
+        item["name"]: item.get("value")
+        for item in containers[0]["env"]
+        if "name" in item
+    }
+    self.assertEqual(env["TUNIX_ALLOCATED_CHIPS"], expected_value)
+
 
 if __name__ == "__main__":
   absltest.main()

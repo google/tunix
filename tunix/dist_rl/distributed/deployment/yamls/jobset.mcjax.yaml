@@ -107,6 +107,8 @@ spec:
                   echo "EXIT_CODE=$$EXIT_CODE"
                   exit $$EXIT_CODE
               env:
+              - name: TUNIX_ALLOCATED_CHIPS
+                value: "${NUM_CHIPS}"
               # Injects the JobSet Name
               - name: JOBSET_NAME
                 valueFrom:

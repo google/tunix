@@ -42,7 +42,6 @@ from tunix.rl.common import train_common as common
 from tunix.perf.experimental import constants as perf_constants
 from tunix.rl import packing
 from tunix.rl import rl_cluster as rl_engine_lib
-from tunix.rl import sub_batch_checkpoint
 from tunix.rl import utils as rl_utils
 from tunix.rl.agentic import utils as agentic_utils
 from tunix.rl.agentic.agents import agent_types
@@ -52,12 +51,13 @@ from tunix.rl.agentic.environments import base_environment
 from tunix.rl.agentic.environments import task_environment
 from tunix.rl.algo import function_registry
 from tunix.rl.algo import reward_manager  # pylint: disable=unused-import
+from tunix.rl.infra.orchestrator import sub_batch_checkpoint
 from tunix.rl.rollout import base_rollout
 from tunix.utils import compat
 from tunix.rl.agentic.pipeline import rollout_orchestrator
 from tunix.rl.agentic.rewards import reward  # pylint: disable=unused-import
 from tunix.rl.agentic.trajectory import trajectory_collect_engine
-from tunix.rl.queue import data_queue as queue_lib
+from tunix.rl.infra.queue import data_queue as queue_lib
 from tunix.sft import checkpoint_options
 from tunix.sft import utils as sft_utils
 

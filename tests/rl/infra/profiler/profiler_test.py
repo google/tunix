@@ -19,7 +19,7 @@ from unittest import mock
 from absl.testing import absltest
 from tunix.common import configs
 from tunix.common.datatypes import Role
-from tunix.rl.profiler import profiler
+from tunix.rl.infra.profiler import profiler
 
 
 def _join_stop_thread(p: profiler.RLProfiler) -> None:

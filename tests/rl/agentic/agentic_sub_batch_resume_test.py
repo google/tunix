@@ -32,11 +32,11 @@ import numpy as np
 import optax
 from orbax.checkpoint import v1 as ocp
 from tunix.rl import rl_cluster as rl_engine_lib
-from tunix.rl import sub_batch_checkpoint
 from tunix.rl.agentic import agentic_rl_learner
 from tunix.rl.agentic import utils as agentic_utils
 from tunix.rl.agentic.agents import agent_types
-from tunix.rl.queue import data_queue as queue_lib
+from tunix.rl.infra.orchestrator import sub_batch_checkpoint
+from tunix.rl.infra.queue import data_queue as queue_lib
 from tunix.sft import checkpoint_options
 
 

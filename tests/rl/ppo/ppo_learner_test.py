@@ -27,7 +27,7 @@ import optax
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import utils
 from tunix.rl.ppo import ppo_learner as ppo_lib
-# from tunix.rl.queue import data_queue as queue_lib
+# from tunix.rl.infra.queue import data_queue as queue_lib
 from tunix.rl.rollout import base_rollout
 from tunix.tests import test_common as tc
 

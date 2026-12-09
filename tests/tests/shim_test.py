@@ -145,6 +145,11 @@ _SHIMS: tuple[_Shim, ...] = (
         new='tunix.rl.algo.reward_manager',
         attr='SequenceRewardManager',
     ),
+    _Shim(
+        old='tunix.rl.queue.data_queue',
+        new='tunix.rl.infra.queue.data_queue',
+        attr='SimpleDataQueue',
+    ),
 )
 
 

@@ -150,7 +150,13 @@ def replica_seed(seed: int | None, replica_index: int) -> int | None:
     return None
   if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
     raise ValueError(f"seed must be a non-negative int or None, got {seed!r}.")
-  return (seed + replica_index) % (2**32)
+  if replica_index == 0:
+    return seed % (2**32)
+  return int(
+      np.random.SeedSequence(seed, spawn_key=(replica_index,)).generate_state(
+          1, dtype=np.uint32
+      )[0]
+  )
 
 
 CacheConfig = datatypes.CacheConfig

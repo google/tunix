@@ -39,11 +39,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import os
+from typing import NotRequired, TypedDict
 
 from absl import logging
 import jax
 from jax import lax
 import jax.numpy as jnp
+from tunix.experimental.zero_tim_kernel import fused_tiles
 from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import padded_matmul
 from tunix.experimental.zero_tim_kernel import pallas_gate_up_swiglu
@@ -178,6 +180,29 @@ def _rmsnorm_for_vjp(
 ) -> Callable[[jax.Array, jax.Array], jax.Array]:
   """The RMSNorm function whose transpose is the coats' norm pullback."""
   return lambda a, w: plain_rmsnorm(a, w, epsilon=epsilon)
+
+
+class _TileKwargs(TypedDict):
+  block_m: int
+  block_n: int
+  group_n: NotRequired[int]
+  k_steps: NotRequired[int]
+  vmem_limit_bytes: NotRequired[int | None]
+
+
+def _tile_kwargs(
+    tiles: fused_tiles.FusedTiles | None, block_m: int, block_n: int
+) -> _TileKwargs:
+  """Kernel tile kwargs: the planned tiles, or fallback `(block_m, block_n)`."""
+  if tiles is None:
+    return {"block_m": block_m, "block_n": block_n}
+  return {
+      "block_m": tiles.block_m,
+      "block_n": tiles.block_n,
+      "group_n": tiles.group_n,
+      "k_steps": tiles.k_steps,
+      "vmem_limit_bytes": tiles.vmem_limit_bytes,
+  }
 
 
 def _require_contract(contract, what: str) -> model_contracts.ModelContract:
@@ -470,6 +495,17 @@ def fused_norm_matmul(
   )
   if wide is not None:
     n_padded, block_n = wide
+  tiles = fused_tiles.plan(
+      m_padded=m_padded,
+      block_m=block_m,
+      k=k,
+      n=n_padded,
+      block_k=block_k,
+      n_weights=1,
+      n_outputs=1,
+      norm=True,
+      interpret=interpret,
+  )
 
   def forward(a: jax.Array, g: jax.Array, b: jax.Array) -> jax.Array:
     if m_padded != m:
@@ -483,9 +519,8 @@ def fused_norm_matmul(
         epsilon=norm_eps,
         interpret=interpret,
         shape_invariant_numerics=True,
-        block_m=block_m,
-        block_n=block_n,
         block_k=block_k,
+        **_tile_kwargs(tiles, block_m, block_n),
     )
     return out[:m, :n_total]
 
@@ -601,20 +636,33 @@ def fused_gate_up_swiglu(
       wu = jnp.pad(wu, pad, constant_values=0)
     return a, wg, wu
 
-  def _kwargs(g):
-    return dict(
+  def _plan_tiles(g, *, emit: bool) -> _TileKwargs:
+    tiles = fused_tiles.plan(
+        m_padded=m_padded,
+        block_m=block_m,
+        k=kp,
+        n=f_padded,
+        block_k=block_k,
+        n_weights=2,
+        n_outputs=3 if emit else 1,
+        norm=g is not None,
+        interpret=interpret,
+    )
+    return _tile_kwargs(tiles, block_m, block_n)
+
+  def run(a, g, wg, wu) -> jax.Array:
+    a, wg, wu = _pad_operands(a, wg, wu)
+    out = pallas_gate_up_swiglu.gate_up_swiglu(
+        a,
+        wg,
+        wu,
         gamma=g,
         epsilon=norm_eps,
         interpret=interpret,
         shape_invariant_numerics=True,
-        block_m=block_m,
-        block_n=block_n,
         block_k=block_k,
+        **_plan_tiles(g, emit=False),
     )
-
-  def run(a, g, wg, wu) -> jax.Array:
-    a, wg, wu = _pad_operands(a, wg, wu)
-    out = pallas_gate_up_swiglu.gate_up_swiglu(a, wg, wu, **_kwargs(g))
     return out[:m, :f]
 
   def run_with_projections(
@@ -622,7 +670,15 @@ def fused_gate_up_swiglu(
   ) -> tuple[jax.Array, jax.Array, jax.Array]:
     a, wg, wu = _pad_operands(a, wg, wu)
     act, gate, up = pallas_gate_up_swiglu.gate_up_swiglu_with_projections(
-        a, wg, wu, **_kwargs(g)
+        a,
+        wg,
+        wu,
+        gamma=g,
+        epsilon=norm_eps,
+        interpret=interpret,
+        shape_invariant_numerics=True,
+        block_k=block_k,
+        **_plan_tiles(g, emit=True),
     )
     return act[:m, :f], gate[:m, :f], up[:m, :f]
 

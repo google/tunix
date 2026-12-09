@@ -13,14 +13,15 @@
 # limitations under the License.
 
 import dataclasses
+import sys
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax.numpy as jnp
 import numpy as np
-from tunix.rl import sub_batch_checkpoint
 from tunix.rl.agentic.agents import agent_types
+from tunix.rl.infra.orchestrator import sub_batch_checkpoint
 
 KEY_BASE = sub_batch_checkpoint.KEY_BASE
 GEOMETRY = sub_batch_checkpoint.BatchGeometry(
@@ -277,6 +278,40 @@ class SubBatchCheckpointManagerTest(parameterized.TestCase):
     self.assertEqual(GEOMETRY.updates_per_step, 2)
     self.assertEqual(
         dataclasses.replace(GEOMETRY, num_iterations=3).updates_per_step, 6
+    )
+
+  def test_restore_loads_legacy_module_path_pickle(self):
+    legacy_mod = "tunix.rl.sub_batch_checkpoint"
+    # Save a real snapshot whose pickled bytes reference the pre-move module
+    # path, then restore without that alias present in `sys.modules`.
+    with (
+        mock.patch.object(
+            sub_batch_checkpoint._Ledger, "__module__", legacy_mod
+        ),
+        mock.patch.object(
+            sub_batch_checkpoint.BatchGeometry, "__module__", legacy_mod
+        ),
+        mock.patch.dict(sys.modules, {legacy_mod: sub_batch_checkpoint}),
+    ):
+      self._write(global_step=3, prompt_ids=[7, 8])
+
+    self.assertNotIn(legacy_mod, sys.modules)
+    manager = self._manager()
+    raw = np.asarray(
+        manager._checkpointer.load_checkpointables(3 * KEY_BASE)["ledger"][
+            "payload"
+        ],
+        dtype=np.uint8,
+    ).tobytes()
+    self.assertIn(legacy_mod.encode(), raw)
+    self.assertNotIn(sub_batch_checkpoint.__name__.encode(), raw)
+
+    state = manager.restore(global_step=3)
+    self.assertIsNotNone(state)
+    assert state is not None
+    self.assertEqual(state.geometry, GEOMETRY)
+    self.assertEqual(
+        [group[0].prompt_id for group in state.active_groups], [7, 8]
     )
 
 

@@ -186,16 +186,392 @@ class PrewarmSandboxesTest(absltest.TestCase):
     ):
       prewarm.prompt_items_context(hp, self.prompt_items)
 
-  def test_prompt_items_context_rejects_eval(self):
-    hp = resolve_config.initialize(["run_mode=eval"])
-    with self.assertRaisesRegex(ValueError, "does not support run_mode=eval"):
-      prewarm.prompt_items_context(hp, self.prompt_items)
+  def test_prompt_items_context_eval_config_sizing(self):
+    cases = [
+        # Large k8s eval: M=4096, a=4 -> B=1024, chunked to b=32 so
+        # `2 * b * a = 256 <= 1024` keeps fleet concurrency at 1024.
+        (
+            [
+                "run_mode=eval",
+                "cluster_config.target=k8s",
+                "cluster_config.rollout_replicas=16",
+                "agentic_grpo_config.max_concurrency=256",
+                "eval_config.attempts_per_prompt=4",
+                "eval_config.temperature=0.7",
+            ],
+            32,
+            4,
+            32,
+            64,
+        ),
+        # Greedy k8s eval: M=4096, a=1 -> B=4096, chunked to b=128.
+        (
+            [
+                "run_mode=eval",
+                "cluster_config.target=k8s",
+                "cluster_config.rollout_replicas=16",
+                "agentic_grpo_config.max_concurrency=256",
+                "eval_config.attempts_per_prompt=1",
+            ],
+            128,
+            1,
+            32,
+            64,
+        ),
+        # Non-divisible M // a: M=10, a=4 -> B=2, b=2, L0=1, R=2.
+        (
+            [
+                "run_mode=eval",
+                "cluster_config.target=k8s",
+                "cluster_config.rollout_replicas=2",
+                "agentic_grpo_config.max_concurrency=5",
+                "eval_config.attempts_per_prompt=4",
+                "eval_config.temperature=0.7",
+            ],
+            2,
+            4,
+            1,
+            2,
+        ),
+        # Non-divisible B / b: M=320, a=64 -> B=5, b=2, L0=3, R=5.
+        (
+            [
+                "run_mode=eval",
+                "agentic_grpo_config.max_concurrency=320",
+                "eval_config.attempts_per_prompt=64",
+                "eval_config.temperature=0.7",
+            ],
+            2,
+            64,
+            3,
+            5,
+        ),
+        # attempts > max_in_flight_attempts: M=2, a=4 -> B=1, b=1, L0=1, R=2.
+        (
+            [
+                "run_mode=eval",
+                "agentic_grpo_config.max_concurrency=2",
+                "eval_config.attempts_per_prompt=4",
+                "eval_config.temperature=0.7",
+            ],
+            1,
+            4,
+            1,
+            2,
+        ),
+    ]
+    for overrides, expected_b, expected_a, expected_l0, expected_r in cases:
+      with self.subTest(
+          batch_size=expected_b,
+          attempts=expected_a,
+          lookahead=expected_l0,
+          retain=expected_r,
+      ):
+        hp = resolve_config.initialize(overrides)
+        with mock.patch.object(
+            prewarm, "prewarm_sandboxes", autospec=True
+        ) as prewarm_fn:
+          self.assertIs(
+              prewarm.prompt_items_context(hp, self.prompt_items),
+              prewarm_fn.return_value,
+          )
+        prewarm_fn.assert_called_once_with(
+            self.prompt_items,
+            batch_size=expected_b,
+            num_generations=expected_a,
+            env_kwargs=hp.config_mapping("env_kwargs"),
+            max_concurrency=1024,
+            max_warmpool_replicas=expected_a,
+            initial_lookahead_steps=expected_l0,
+            retained_previous_batches=expected_r,
+        )
+
+  def test_prompt_items_context_eval_allows_drop_zero_variance_groups(self):
+    hp = resolve_config.initialize([
+        "run_mode=eval",
+        "agentic_grpo_config.drop_zero_variance_groups=true",
+        "agentic_grpo_config.max_concurrency=8",
+        "eval_config.attempts_per_prompt=4",
+        "eval_config.temperature=0.7",
+    ])
+    with mock.patch.object(
+        prewarm, "prewarm_sandboxes", autospec=True
+    ) as prewarm_fn:
+      self.assertIs(
+          prewarm.prompt_items_context(hp, self.prompt_items),
+          prewarm_fn.return_value,
+      )
+    prewarm_fn.assert_called_once_with(
+        self.prompt_items,
+        batch_size=2,
+        num_generations=4,
+        env_kwargs=hp.config_mapping("env_kwargs"),
+        max_concurrency=1024,
+        max_warmpool_replicas=4,
+        initial_lookahead_steps=1,
+        retained_previous_batches=2,
+    )
+
+  def test_prompt_items_context_eval_noop_when_agent_sandbox_disabled(self):
+    del os.environ["ORCHESTRATOR_ID"]
+    hp = resolve_config.initialize([
+        "run_mode=eval",
+        "env_kwargs.use_agent_sandbox=false",
+        "agentic_grpo_config.max_concurrency=8",
+        "eval_config.attempts_per_prompt=4",
+        "eval_config.temperature=0.7",
+    ])
+    with prewarm.prompt_items_context(hp, self.prompt_items) as items:
+      self.assertIs(items, self.prompt_items)
+    self.init_fleet.assert_not_called()
+
+  def test_eval_sliding_window_warm_set_and_dispatch_eviction(self):
+    self.iter_cls.side_effect = _REAL_PREWARM_ITER
+    # Cases covering `b < B` (divisible and non-divisible), `b == B`, and `B=1`.
+    cases = [
+        (384, 64, 6, 2, 3, 6),
+        (320, 64, 5, 2, 3, 5),
+        (8, 4, 2, 2, 1, 2),
+        (2, 4, 1, 1, 1, 2),
+    ]
+    for max_conc, attempts, wave_b, chunk_b, lookahead_l0, retain_r in cases:
+      with self.subTest(
+          max_conc=max_conc,
+          attempts=attempts,
+          wave_b=wave_b,
+          chunk_b=chunk_b,
+          lookahead_l0=lookahead_l0,
+          retain_r=retain_r,
+      ):
+        active_pools: set[str] = set()
+        fleet = mock.create_autospec(
+            sandbox_utils.SandboxFleetLike, instance=True, tasks=[], plan_=None
+        )
+        fleet.warm_image.side_effect = (
+            lambda img, *, replicas_override=None, wait=True, s=active_pools: (
+                s.add(img)
+            )
+        )
+        fleet.unwarm_image.side_effect = (
+            lambda img, s=active_pools: s.discard(img)
+        )
+        self.init_fleet.reset_mock()
+        self.init_fleet.return_value = fleet
+        self.teardown_fleet.reset_mock()
+
+        num_batches = retain_r + 6
+        items: grain.MapDataset[dict[str, object]] = grain.MapDataset.source([
+            {
+                "prompt": f"p{i}",
+                "metadata": {
+                    "env_config": {
+                        "entry": {"docker_image": f"img_{i // chunk_b}"}
+                    }
+                },
+            }
+            for i in range(num_batches * chunk_b)
+        ])
+        hp = resolve_config.initialize([
+            "run_mode=eval",
+            "env_kwargs.use_agent_sandbox=true",
+            "env_kwargs.scaffold=r2egym",
+            f"agentic_grpo_config.max_concurrency={max_conc}",
+            f"eval_config.attempts_per_prompt={attempts}",
+            "eval_config.temperature=0.7",
+        ])
+
+        with prewarm.prompt_items_context(hp, items) as prewarm_items:
+          # Startup (`p = 0`): strictly batches `0..L0` warmed.
+          self.assertEqual(
+              active_pools, {f"img_{k}" for k in range(lookahead_l0 + 1)}
+          )
+
+          it = iter(prewarm_items)
+          reads = 0
+
+          def _read_to(target: int, iterator=it) -> None:
+            nonlocal reads
+            while reads < target:
+              next(iterator)
+              reads += 1
+
+          # After Wave 0 reads (`p = B`): active set matches `0..max(L0, k+1)`.
+          _read_to(wave_b)
+          k_at_b = (wave_b - 1) // chunk_b
+          self.assertEqual(
+              active_pools,
+              {f"img_{m}" for m in range(max(lookahead_l0, k_at_b + 1) + 1)},
+          )
+
+          # After Wave 0 + `iter_dataset_async(prefetch_size=B)` + 1 parked
+          # producer item (`p = 2 * B + 1`): bounded to `<= R + 2` batches and
+          # retains every batch covering Wave 0 (`0..ceil(B/b)-1`).
+          _read_to(2 * wave_b + 1)
+          k_at_2b1 = (2 * wave_b) // chunk_b
+          expected_warm_lo = max(0, k_at_2b1 - retain_r)
+          expected_warm_hi = max(lookahead_l0, k_at_2b1 + 1)
+          self.assertEqual(
+              active_pools,
+              {
+                  f"img_{m}"
+                  for m in range(expected_warm_lo, expected_warm_hi + 1)
+              },
+          )
+          self.assertLessEqual(len(active_pools), retain_r + 2)
+          for wave0_batch in range(math.ceil(wave_b / chunk_b)):
+            self.assertIn(f"img_{wave0_batch}", active_pools)
+
+          # Dispatch-relative eviction invariant for both `j = 0` and `j = 1`:
+          # Batch `j` stays warm through `p = (j + R + 1) * b` and is unwarmed
+          # on `p = (j + R + 1) * b + 1`, which requires `c >= (j + 1) * b + B`.
+          for j in (0, 1):
+            before_evict = (j + retain_r + 1) * chunk_b
+            _read_to(before_evict)
+            self.assertIn(f"img_{j}", active_pools)
+            _read_to(before_evict + 1)
+            self.assertNotIn(f"img_{j}", active_pools)
+            self.assertIn(f"img_{j + 1}", active_pools)
+
+          # Draining to EOF keeps final batch warm until context exit.
+          remaining = list(it)
+          self.assertLen(remaining, num_batches * chunk_b - reads)
+          self.assertIn(f"img_{num_batches - 1}", active_pools)
+
+        self.assertEmpty(active_pools)
+        self.init_fleet.assert_called_once_with(
+            tasks=None,
+            max_concurrency=1024,
+            num_generations=attempts,
+            batch_size=chunk_b,
+            max_warmpool_replicas=attempts,
+            scaffold="r2egym",
+            job_id=_JOB_ID,
+            warm_on_init=False,
+            teardown_on_exit=False,
+        )
+        self.teardown_fleet.assert_called_once_with(reap_run=True)
+
+  def test_eval_iter_dataset_async_finite_dataset_and_error_unwinding(self):
+    self.iter_cls.side_effect = _REAL_PREWARM_ITER
+
+    async def _consume_all(dataset, prefetch_size):
+      out = []
+      async for idx, record in dataset_utils.iter_dataset_async(
+          dataset, prefetch_size=prefetch_size
+      ):
+        out.append((idx, record["prompt"]))
+      return out
+
+    # Case 1: finite dataset smaller than a single wave (`len <= B`).
+    active_small: set[str] = set()
+    fleet_small = mock.create_autospec(
+        sandbox_utils.SandboxFleetLike, instance=True, tasks=[], plan_=None
+    )
+
+    def _warm_small(img, *, replicas_override=None, wait=True):
+      del replicas_override, wait
+      active_small.add(img)
+
+    fleet_small.warm_image.side_effect = _warm_small
+    fleet_small.unwarm_image.side_effect = active_small.discard
+    self.init_fleet.return_value = fleet_small
+    small_items: grain.MapDataset[dict[str, object]] = grain.MapDataset.source([
+        {"prompt": f"p{i}", "docker_image": f"img_{i}"} for i in range(3)
+    ])
+    hp_small = resolve_config.initialize([
+        "run_mode=eval",
+        "env_kwargs.use_agent_sandbox=true",
+        "env_kwargs.scaffold=r2egym",
+        "agentic_grpo_config.max_concurrency=24",
+        "eval_config.attempts_per_prompt=4",
+        "eval_config.temperature=0.7",
+    ])
+    with prewarm.prompt_items_context(hp_small, small_items) as prewarm_items:
+      self.assertEqual(active_small, {"img_0", "img_1", "img_2"})
+      consumed = asyncio.run(_consume_all(prewarm_items, prefetch_size=6))
+      self.assertEqual(consumed, [(0, "p0"), (1, "p1"), (2, "p2")])
+      # EOF does not unwarm final pools until context exit.
+      self.assertEqual(active_small, {"img_0", "img_1", "img_2"})
+    self.assertEmpty(active_small)
+
+    # Case 2: multi-wave finite dataset + exception unwinding.
+    active_multi: set[str] = set()
+    fleet_multi = mock.create_autospec(
+        sandbox_utils.SandboxFleetLike, instance=True, tasks=[], plan_=None
+    )
+
+    def _warm_multi(img, *, replicas_override=None, wait=True):
+      del replicas_override, wait
+      active_multi.add(img)
+
+    fleet_multi.warm_image.side_effect = _warm_multi
+    fleet_multi.unwarm_image.side_effect = active_multi.discard
+    self.init_fleet.return_value = fleet_multi
+    self.teardown_fleet.reset_mock()
+    multi_items: grain.MapDataset[dict[str, object]] = grain.MapDataset.source([
+        {"prompt": f"p{i}", "docker_image": f"img_{i // 4}"} for i in range(15)
+    ])
+    hp_multi = resolve_config.initialize([
+        "run_mode=eval",
+        "env_kwargs.use_agent_sandbox=true",
+        "env_kwargs.scaffold=r2egym",
+        "agentic_grpo_config.max_concurrency=16",
+        "eval_config.attempts_per_prompt=4",
+        "eval_config.temperature=0.7",
+    ])
+    consumed_multi: list[tuple[int, object]] = []
+    warm_at_eof: set[str] = set()
+    with self.assertRaisesRegex(RuntimeError, "eval failed"):
+      with prewarm.prompt_items_context(hp_multi, multi_items) as prewarm_items:
+        consumed_multi = asyncio.run(
+            _consume_all(prewarm_items, prefetch_size=4)
+        )
+        warm_at_eof = set(active_multi)
+        raise RuntimeError("eval failed")
+    self.assertEqual(consumed_multi, [(i, f"p{i}") for i in range(15)])
+    # Batch 0 slid out during multi-wave consumption, while the final batch
+    # stayed warm at EOF until context exit unwound on the error.
+    self.assertNotIn("img_0", warm_at_eof)
+    self.assertIn("img_3", warm_at_eof)
+    self.assertEmpty(active_multi)
+    self.teardown_fleet.assert_called_once_with(reap_run=True)
 
   def test_noop_when_agent_sandbox_disabled(self):
     del os.environ["ORCHESTRATOR_ID"]
     with self._wrap(use_agent_sandbox=False) as items:
       self.assertIs(items, self.prompt_items)
     self.init_fleet.assert_not_called()
+
+  def test_prewarm_sandboxes_rejects_invalid_window_bounds(self):
+    for use_agent_sandbox in (True, False):
+      for field in ("initial_lookahead_steps", "retained_previous_batches"):
+        for invalid in (True, False, 0, -1):
+          with self.subTest(
+              use_agent_sandbox=use_agent_sandbox, field=field, invalid=invalid
+          ):
+            self.init_fleet.reset_mock()
+            with self.assertRaisesRegex(
+                ValueError, f"{field} must be positive when set"
+            ):
+              with prewarm.prewarm_sandboxes(
+                  self.prompt_items,
+                  batch_size=16,
+                  num_generations=8,
+                  env_kwargs={
+                      "use_agent_sandbox": use_agent_sandbox,
+                      "scaffold": "openhands",
+                  },
+                  max_concurrency=1024,
+                  max_warmpool_replicas=4,
+                  initial_lookahead_steps=(
+                      invalid if field == "initial_lookahead_steps" else None
+                  ),
+                  retained_previous_batches=(
+                      invalid if field == "retained_previous_batches" else None
+                  ),
+              ):
+                pass
+            self.init_fleet.assert_not_called()
 
   def test_lifecycle_and_error_unwinding(self):
     self.iter_cls.return_value.__iter__.return_value = iter(
