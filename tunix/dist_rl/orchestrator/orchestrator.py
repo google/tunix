@@ -36,10 +36,10 @@ from tunix.dist_rl.orchestrator import lifecycle
 from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.trajectory import store as trajectory_store_lib
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import remote_execution
+from tunix.trajectory import store as trajectory_store_lib
 
 
 class ClusterOrchestrator:

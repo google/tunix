@@ -40,10 +40,10 @@ from absl.testing import absltest
 import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.rl import packing
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.trajectory import router_replay_assembler
+from tunix.trajectory import trajectory as trajectory_lib
 
 _FULL_SCALE = flags.DEFINE_bool(
     "batch_assembly_full_scale",

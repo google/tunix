@@ -31,13 +31,13 @@ from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import registry
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.train import abstract_trainer
-from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
+from tunix.trajectory import trajectory as trajectory_lib
 
 
 class MockEnvironment(base_environment.BaseTaskEnv):
