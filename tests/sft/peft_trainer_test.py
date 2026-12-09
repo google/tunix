@@ -506,6 +506,205 @@ class PeftTrainerTest(parameterized.TestCase):
         TEST_LEARNING_RATE,
     )
 
+  @parameterized.parameters(True, False)
+  def test_lora_training_keeps_frozen_base_arrays(self, cache_nnx_graph):
+    # The jitted LoRA step takes the frozen base as input only: no copy of it
+    # is written, and a colocated rollout holding the arrays keeps them.
+    def train(frozen_base_as_input):
+      config = peft_trainer.TrainingConfig(eval_every_n_steps=2, max_steps=10)
+      model = tc.get_lora_model(
+          tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+      )
+      frozen = nnx.All(nnx.Param, nnx.Not(nnx.LoRAParam))
+      base_before = jax.tree.leaves(nnx.state(model, frozen))
+      trainer = peft_trainer.PeftTrainer(model, optax.sgd(1e-3), config)
+      trainer = trainer.with_gen_model_input_fn(dummy_gen_model_input_fn)
+      with contextlib.ExitStack() as stack:
+        if not frozen_base_as_input:  # Plain `nnx.jit` over the whole model.
+          stack.enter_context(
+              mock.patch.object(
+                  peft_trainer, '_frozen_base_input_only', lambda f: f
+              )
+          )
+          stack.enter_context(
+              mock.patch.object(
+                  peft_trainer, '_restore_frozen_base', lambda f, *_: f
+              )
+          )
+        trainer.train(
+            self.train_ds, self.eval_ds, cache_nnx_graph=cache_nnx_graph
+        )
+      return model, frozen, base_before
+
+    model, frozen, base_before = train(frozen_base_as_input=True)
+    base_after = jax.tree.leaves(nnx.state(model, frozen))
+    self.assertLen(base_after, len(base_before))
+    for before, after in zip(base_before, base_after):
+      self.assertIs(before, after)
+      self.assertFalse(after.is_deleted())
+
+    # Same LoRA weights as `nnx.jit` over the whole module.
+    reference, _, _ = train(frozen_base_as_input=False)
+    jax.tree.map_with_path(
+        tc.assert_close,
+        nnx.state(model, nnx.LoRAParam),
+        nnx.state(reference, nnx.LoRAParam),
+    )
+
+  def test_lora_steps_keep_shared_state_and_write_back_mutations(self):
+    class Count(nnx.Variable):
+      pass
+
+    def counting_loss_fn(
+        model, input_tokens, input_mask, positions, attention_mask
+    ):
+      # A non-Param state change, and an intermediate sown during the step.
+      model.count[...] += 1
+      model.sow(nnx.Intermediate, 'logits', input_tokens.sum())
+      logits, _ = model(input_tokens, positions, None, attention_mask)
+      one_hot = jax.nn.one_hot(input_tokens[:, 1:], logits.shape[-1])
+      return optax.softmax_cross_entropy(logits[:, :-1, :], one_hot).mean()
+
+    model = tc.get_lora_model(
+        tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    )
+    model.count = Count(jnp.zeros((), jnp.int32))
+    # Another model (e.g. a reference built from the actor's state) holds the
+    # non-frozen arrays; they must not be donated.
+    shared = jax.tree.leaves(nnx.state(model, nnx.Not(nnx.Param)))
+    shared += jax.tree.leaves(nnx.state(model, nnx.LoRAParam))
+    trainer = peft_trainer.PeftTrainer(
+        model,
+        optax.sgd(1e-3),
+        peft_trainer.TrainingConfig(eval_every_n_steps=2, max_steps=4),
+    )
+    trainer = trainer.with_gen_model_input_fn(
+        dummy_gen_model_input_fn
+    ).with_loss_fn(counting_loss_fn)
+    train_step, eval_step = trainer.jit_train_and_eval_step()
+    batch = trainer._prepare_inputs(self.train_ds[0])
+
+    train_step(batch, jnp.asarray(True))
+    self.assertEqual(int(model.count[...]), 1)
+    eval_step(batch)  # Eval state changes are written back too.
+    self.assertEqual(int(model.count[...]), 2)
+    train_step(batch, jnp.asarray(True))
+    self.assertEqual(int(model.count[...]), 3)
+    self.assertFalse(any(x.is_deleted() for x in shared))
+
+  def _lora_steps(self, model, loss_fn, cache_nnx_graph=True):
+    trainer = peft_trainer.PeftTrainer(
+        model,
+        optax.sgd(1e-3),
+        peft_trainer.TrainingConfig(eval_every_n_steps=2, max_steps=4),
+    )
+    trainer = trainer.with_gen_model_input_fn(
+        dummy_gen_model_input_fn
+    ).with_loss_fn(loss_fn)
+    train_step, eval_step = trainer.jit_train_and_eval_step(
+        cache_nnx_graph=cache_nnx_graph
+    )
+    return train_step, eval_step, trainer._prepare_inputs(self.train_ds[0])
+
+  @staticmethod
+  def _ce_loss(model, input_tokens, positions, attention_mask):
+    logits, _ = model(input_tokens, positions, None, attention_mask)
+    one_hot = jax.nn.one_hot(input_tokens[:, 1:], logits.shape[-1])
+    return optax.softmax_cross_entropy(logits[:, :-1, :], one_hot).mean()
+
+  @parameterized.parameters(True, False)
+  def test_lora_steps_with_intermediate_tuple_before_training(
+      self, cache_nnx_graph
+  ):
+    model = tc.get_lora_model(
+        tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    )
+    model.sown = nnx.Intermediate((jnp.zeros((2,)), jnp.ones((3,))))
+
+    def loss_fn(model, input_tokens, input_mask, positions, attention_mask):
+      del input_mask
+      return self._ce_loss(model, input_tokens, positions, attention_mask)
+
+    train_step, eval_step, batch = self._lora_steps(
+        model, loss_fn, cache_nnx_graph
+    )
+    train_step(batch, jnp.asarray(True))
+    eval_step(batch)
+    train_step(batch, jnp.asarray(True))
+    np.testing.assert_array_equal(model.sown[1], jnp.ones((3,)))
+
+  def test_lora_steps_pop_intermediates_in_loss(self):
+    # As in distillation: the loss sows, then pops the intermediates. Removing
+    # a variable changes the graph, which `nnx.cached_partial` rejects with or
+    # without this change, so only `cache_nnx_graph=False` is tested.
+    cache_nnx_graph = False
+    model = tc.get_lora_model(
+        tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    )
+    model.sow(nnx.Intermediate, 'before', jnp.zeros(()))
+
+    def loss_fn(model, input_tokens, input_mask, positions, attention_mask):
+      del input_mask
+      model.sow(nnx.Intermediate, 'tokens', input_tokens.sum())
+      popped = nnx.pop(model, nnx.Intermediate)
+      self.assertNotEmpty(jax.tree.leaves(popped))
+      return self._ce_loss(model, input_tokens, positions, attention_mask)
+
+    train_step, eval_step, batch = self._lora_steps(
+        model, loss_fn, cache_nnx_graph
+    )
+    train_step(batch, jnp.asarray(True))
+    # Removed from the model, as with `nnx.jit`.
+    self.assertEmpty(jax.tree.leaves(nnx.state(model, nnx.Intermediate)))
+    eval_step(batch)
+    train_step(batch, jnp.asarray(True))
+    self.assertEmpty(jax.tree.leaves(nnx.state(model, nnx.Intermediate)))
+
+  def test_lora_steps_keep_lazily_created_variable(self):
+    class Count(nnx.Variable):
+      pass
+
+    model = tc.get_lora_model(
+        tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    )
+
+    def loss_fn(model, input_tokens, input_mask, positions, attention_mask):
+      del input_mask
+      if not hasattr(model, 'lazy_count'):
+        model.lazy_count = Count(jnp.zeros((), jnp.int32))
+      model.lazy_count[...] += 1
+      return self._ce_loss(model, input_tokens, positions, attention_mask)
+
+    train_step, eval_step, batch = self._lora_steps(
+        model, loss_fn, cache_nnx_graph=False
+    )
+    train_step(batch, jnp.asarray(True))
+    self.assertEqual(int(model.lazy_count[...]), 1)
+    eval_step(batch)
+    train_step(batch, jnp.asarray(True))
+    self.assertEqual(int(model.lazy_count[...]), 3)
+
+  def test_lora_step_writing_frozen_base_raises(self):
+    model = tc.get_lora_model(
+        tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    )
+    frozen = nnx.All(nnx.Param, nnx.Not(nnx.LoRAParam))
+    base_before = jax.tree.leaves(nnx.state(model, frozen))
+
+    def loss_fn(model, input_tokens, input_mask, positions, attention_mask):
+      del input_mask
+      model.emb.embedding[...] *= 2.0
+      return self._ce_loss(model, input_tokens, positions, attention_mask)
+
+    train_step, _, batch = self._lora_steps(model, loss_fn)
+    with self.assertRaisesRegex(ValueError, 'frozen base parameter'):
+      train_step(batch, jnp.asarray(True))
+    # The base arrays are put back even when the step fails.
+    for before, after in zip(
+        base_before, jax.tree.leaves(nnx.state(model, frozen))
+    ):
+      self.assertIs(before, after)
+
   @parameterized.named_parameters(
       ('scalar', TEST_LEARNING_RATE),
       ('constant_schedule', optax.constant_schedule(TEST_LEARNING_RATE)),
