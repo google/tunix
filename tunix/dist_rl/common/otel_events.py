@@ -22,7 +22,9 @@ picklable causal provenance DAG) and from OpenTelemetry metrics modules. Reads
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+import contextlib
+import importlib
 import logging
 import math
 import numbers
@@ -45,6 +47,32 @@ if TYPE_CHECKING:
   # pylint: disable=g-import-not-at-top,g-importing-member
   from opentelemetry._logs import Logger, LoggerProvider
   # pylint: enable=g-import-not-at-top,g-importing-member
+
+
+def _collect_noop_logger_types() -> tuple[type[Any], ...]:
+  """Collects OTel NoOp/Proxy logger classes across API versions."""
+  if otel_logs is None:
+    return ()
+  types: list[type[Any]] = []
+  modules: list[Any] = [otel_logs, getattr(otel_logs, "_internal", None)]
+  for mod_name in (
+      "opentelemetry.logs",
+      "opentelemetry.logs._internal",
+      "opentelemetry._logs._internal",
+  ):
+    try:
+      modules.append(importlib.import_module(mod_name))
+    except ImportError:
+      pass
+  for mod in modules:
+    for name in ("NoOpLogger", "ProxyLogger"):
+      cls = getattr(mod, name, None)
+      if isinstance(cls, type) and cls not in types:
+        types.append(cls)
+  return tuple(types)
+
+
+_NOOP_LOGGERS: tuple[type[Any], ...] = _collect_noop_logger_types()
 
 EVENT_NAME_PREFIX = "tunix.event"
 _INT64_MIN = -(1 << 63)
@@ -214,7 +242,12 @@ class OtelEventLogger:
         if provider is not cached_provider:
           cached_logger = provider.get_logger(self._scope)
           self._cached = (provider, cached_logger)
-    if cached_logger is None or not cached_logger.enabled():
+    # Guard against `NoOpLogger`/`ProxyLogger` before calling `.enabled()`
+    # because `opentelemetry-api <= 1.44.0` does not define `Logger.enabled()`.
+    if cached_logger is None or isinstance(cached_logger, _NOOP_LOGGERS):
+      return None
+    enabled_fn = getattr(cached_logger, "enabled", None)
+    if callable(enabled_fn) and not enabled_fn():
       return None
     return cached_logger
 
@@ -259,3 +292,61 @@ class OtelEventLogger:
         attributes=attributes,
         timestamp_s=timestamp_s,
     )
+
+  @contextlib.contextmanager
+  def span(
+      self,
+      component: str,
+      operation: str,
+      *,
+      lineage_ctx: lineage.LineageContext | None = None,
+      tracking_id: str = "",
+      parent_tracking_ids: Sequence[str] = (),
+      task_name: str = "",
+      attributes: Mapping[str, Any] | None = None,
+      done_attributes: Mapping[str, Any] | None = None,
+  ) -> Iterator[None]:
+    """Emits paired `<operation>_start` and `<operation>_done` event logs.
+
+    Skips timing and attribute allocations when export is disabled. On exit,
+    attaches monotonic `duration_s` (rounded to 6 decimals) and `ok` (`True` on
+    normal completion, `False` on exception). On normal exit only, merges any
+    caller-populated `done_attributes` last so callers can add post-operation
+    fields or override `ok` without masking raised exceptions.
+    """
+    _validate_parent_tracking_ids(parent_tracking_ids)
+    if not self.enabled:
+      yield
+      return
+    base_attrs = dict(attributes) if attributes else {}
+    self.emit(
+        component,
+        f"{operation}_start",
+        lineage_ctx=lineage_ctx,
+        tracking_id=tracking_id,
+        parent_tracking_ids=parent_tracking_ids,
+        task_name=task_name,
+        attributes=base_attrs,
+    )
+    t0 = time.perf_counter()
+    ok = False
+    try:
+      yield
+      ok = True
+    finally:
+      final_attrs: dict[str, Any] = {
+          **base_attrs,
+          "duration_s": round(time.perf_counter() - t0, 6),
+          "ok": ok,
+      }
+      if ok and done_attributes:
+        final_attrs.update(done_attributes)
+      self.emit(
+          component,
+          f"{operation}_done",
+          lineage_ctx=lineage_ctx,
+          tracking_id=tracking_id,
+          parent_tracking_ids=parent_tracking_ids,
+          task_name=task_name,
+          attributes=final_attrs,
+      )

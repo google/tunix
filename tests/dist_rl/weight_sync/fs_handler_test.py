@@ -64,6 +64,9 @@ class FSHandlerTest(absltest.TestCase):
     handler.register_work_unit(src_meta)
     return handler
 
+  def test_mode_reports_fs(self):
+    self.assertIs(fs_handler.FSHandler().mode, weight_sync.WeightSyncMode.FS)
+
   def test_transfer_validates_registered_units(self):
     handler = self._handler(
         weight_sync.WorkUnitMetadata(unit=_SRC, artifact_uri="/tmp/x")

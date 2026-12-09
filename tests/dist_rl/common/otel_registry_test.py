@@ -167,6 +167,114 @@ class OtelRegistryTest(absltest.TestCase):
         preempt_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+  def test_fault_tolerance_specs_contracts(self):
+    workers = otel_registry.FT_FLEET_WORKERS_SPEC
+    self.assertEqual(workers.name, "tunix.ft.fleet.workers")
+    self.assertEqual(workers.role, "fault_tolerance")
+    self.assertEqual(workers.kind, "gauge")
+    self.assertEqual(workers.group_by, ("status",))
+    self.assertEqual(workers.plot_type, "STACKED_AREA")
+    self.assertEqual(
+        workers.effective_aggregations, (("ALIGN_MEAN", "REDUCE_MEAN"),)
+    )
+
+    ratio = otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC
+    self.assertEqual(ratio.name, "tunix.ft.fleet.active_ratio")
+    self.assertEqual(ratio.role, "fault_tolerance")
+    self.assertEqual(ratio.kind, "gauge")
+    self.assertEqual(
+        ratio.effective_aggregations, (("ALIGN_MEAN", "REDUCE_MEAN"),)
+    )
+
+    degraded = otel_registry.FT_FLEET_DEGRADED_SEC_SPEC
+    self.assertEqual(degraded.name, "tunix.ft.fleet.degraded_sec")
+    self.assertEqual(degraded.role, "fault_tolerance")
+    self.assertEqual(degraded.kind, "gauge")
+    self.assertEqual(degraded.unit, "s")
+    self.assertEqual(degraded.group_by, ("reason",))
+    self.assertEqual(degraded.plot_type, "LINE")
+    self.assertEqual(
+        degraded.effective_aggregations, (("ALIGN_MAX", "REDUCE_MAX"),)
+    )
+
+    events = otel_registry.FT_EVENTS_SPEC
+    self.assertEqual(events.name, "tunix.ft.events.total")
+    self.assertEqual(events.role, "fault_tolerance")
+    self.assertEqual(events.kind, "counter")
+    self.assertEqual(events.group_by, ("event",))
+    self.assertEqual(events.plot_type, "STACKED_BAR")
+    self.assertEqual(
+        events.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
+
+  def test_trainer_idle_specs_group_by_phase(self):
+    self.assertEqual(otel_registry.TRAINER_IDLE_PHASES, ("warmup", "steady"))
+    trainer_names = {
+        spec.name for spec in otel_registry.specs_by_role()["trainer"]
+    }
+    self.assertNotIn("tunix.trainer.starvation.duration", trainer_names)
+
+    cur_spec = otel_registry.TRAINER_IDLE_CURRENT_SPEC
+    self.assertEqual(cur_spec.name, "tunix.trainer.idle_current_sec")
+    self.assertEqual(cur_spec.kind, "gauge")
+    self.assertEqual(cur_spec.unit, "s")
+    self.assertEqual(cur_spec.group_by, ("phase",))
+    self.assertEqual(cur_spec.plot_type, "LINE")
+    self.assertEqual(
+        cur_spec.effective_aggregations, (("ALIGN_MAX", "REDUCE_MAX"),)
+    )
+
+    tot_spec = otel_registry.TRAINER_IDLE_TOTAL_SPEC
+    self.assertEqual(tot_spec.name, "tunix.trainer.idle_total_sec")
+    self.assertEqual(tot_spec.kind, "counter")
+    self.assertEqual(tot_spec.unit, "s")
+    self.assertEqual(tot_spec.group_by, ("phase",))
+    self.assertEqual(tot_spec.plot_type, "LINE")
+    self.assertEqual(
+        tot_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
+
+  def test_weight_sync_specs_contracts(self):
+    self.assertEqual(
+        otel_registry.WEIGHT_SYNC_MODES,
+        ("none", "noop", "raiden", "in_memory", "fs", "nccl", "basic"),
+    )
+    self.assertEqual(
+        otel_registry.WEIGHT_SYNC_PHASES,
+        (
+            "source_prepare",
+            "register",
+            "pre",
+            "transfer",
+            "h2d",
+            "post",
+            "release",
+            "total",
+        ),
+    )
+    self.assertEqual(otel_registry.role_title("weight_sync"), "Weight Sync")
+
+    phase_spec = otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC
+    self.assertEqual(phase_spec.name, "tunix.perf.weight_sync.phase_sec")
+    self.assertEqual(phase_spec.kind, "histogram")
+    self.assertEqual(phase_spec.role, "weight_sync")
+    self.assertEqual(phase_spec.unit, "s")
+    self.assertEqual(phase_spec.group_by, ("mode", "auto_h2d", "phase"))
+    self.assertEqual(phase_spec.plot_type, "LINE")
+    self.assertEqual(
+        phase_spec.effective_aggregations,
+        (("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),),
+    )
+
+    bytes_spec = otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC
+    self.assertEqual(bytes_spec.name, "tunix.perf.weight_sync.bytes_total")
+    self.assertEqual(bytes_spec.kind, "counter")
+    self.assertEqual(bytes_spec.role, "weight_sync")
+    self.assertEqual(bytes_spec.unit, "By")
+    self.assertEqual(bytes_spec.group_by, ("mode", "auto_h2d"))
+    self.assertEqual(
+        bytes_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
 
 if __name__ == "__main__":
   absltest.main()

@@ -22,7 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.models.gemma4 import model as model_lib
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 
 _MOE_SHAPE = (2, 8, 2, 2)  # (batch, seq, layers, top_k)
 

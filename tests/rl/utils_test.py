@@ -23,8 +23,8 @@ import jax
 from jax import sharding
 import jax.numpy as jnp
 import numpy as np
-from tunix.rl import common
 from tunix.rl import utils
+from tunix.rl.common import train_common as common
 from tunix.tests import test_common as tc
 
 os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=4'

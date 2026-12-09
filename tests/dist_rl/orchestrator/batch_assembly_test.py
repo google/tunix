@@ -1116,7 +1116,7 @@ class SequencePackedBatchAssemblerTest(absltest.TestCase):
     self.assertAlmostEqual(stats.row_imbalance, 2.0)
     self.assertEqual(res[0].payload.metadata["valid_tokens"], 10)
     self.assertEqual(res[0].payload.metadata["capacity_tokens"], 32)
-    self.assertGreater(res[0].payload.metadata["mb_ready_time_s"], 0.0)
+    self.assertNotIn("mb_ready_time_s", res[0].payload.metadata)
 
   def test_padding_stats_with_one_segment_per_row(self):
     assembler = batch_assembly.SequencePackedBatchAssembler(
@@ -1232,17 +1232,13 @@ class PaddingStatsTest(absltest.TestCase):
     self.assertAlmostEqual(stats.padding_ratio, 0.6)
     np.testing.assert_allclose(stats.row_fill, [0.8, 0.2, 0.0, 0.6])
     self.assertAlmostEqual(stats.row_imbalance, 2.0)
-    with mock.patch.object(
-        batch_assembly.otel_metrics, "now_s", return_value=123.5
-    ):
-      self.assertEqual(
-          stats.telemetry_metadata(),
-          {
-              "valid_tokens": 16,
-              "capacity_tokens": 40,
-              "mb_ready_time_s": 123.5,
-          },
-      )
+    self.assertEqual(
+        stats.telemetry_metadata(),
+        {
+            "valid_tokens": 16,
+            "capacity_tokens": 40,
+        },
+    )
 
   def test_rejects_invalid_inputs(self):
     for valid, nseq, cap in (
@@ -1348,7 +1344,7 @@ class PaddedBatchAssemblerTest(absltest.TestCase):
     self.assertAlmostEqual(stats.row_imbalance, 9 / 7)
     self.assertEqual(res[0].payload.metadata["valid_tokens"], 14)
     self.assertEqual(res[0].payload.metadata["capacity_tokens"], 18)
-    self.assertGreater(res[0].payload.metadata["mb_ready_time_s"], 0.0)
+    self.assertNotIn("mb_ready_time_s", res[0].payload.metadata)
 
   def test_padding_stats_mark_filler_rows_in_remainder(self):
     res = list(
@@ -4118,18 +4114,10 @@ class TwoPhaseRelayBatchAssemblerGoldenTest(parameterized.TestCase):
           act.padding_stats.row_num_sequences,
           exp.padding_stats.row_num_sequences,
       )
-      ts_key = batch_assembly.otel_metrics.MB_READY_TIME_S_METADATA_KEY
-      self.assertIn(ts_key, act.payload.metadata)
-      act_payload = dataclasses.replace(
-          act.payload,
-          metadata={k: v for k, v in act.payload.metadata.items() if k != ts_key},
-      )
-      exp_payload = dataclasses.replace(
-          exp.payload,
-          metadata={k: v for k, v in exp.payload.metadata.items() if k != ts_key},
-      )
+      self.assertNotIn("mb_ready_time_s", act.payload.metadata)
+      self.assertEqual(act.payload.metadata, exp.payload.metadata)
       self.assertEqual(
-          jax.tree.structure(act_payload), jax.tree.structure(exp_payload)
+          jax.tree.structure(act.payload), jax.tree.structure(exp.payload)
       )
       for field in (
           "prompt_ids",

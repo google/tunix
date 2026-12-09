@@ -16,7 +16,7 @@
 
 from flax import nnx
 import jax
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 
 
 class InferenceWorker:

@@ -800,11 +800,22 @@ class ServeWorkerTest(absltest.TestCase):
     self._serve(signal_to_send=None)
     self.server.stop_serving.assert_called_once()
 
-  def test_stops_server_when_drain_fails(self):
-    drain = mock.Mock(side_effect=RuntimeError("drain failed"))
-    self._serve(drain_fn=drain)
-    drain.assert_called_once_with()
-    self.server.stop_serving.assert_called_once()
+  def test_close_runs_after_sync_drain_failure(self):
+    calls: list[str] = []
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
+
+    def _failing_drain() -> None:
+      calls.append("drain")
+      raise RuntimeError("drain failed")
+
+    self._serve(
+        drain_fn=_failing_drain,
+        close_fn=lambda: calls.append("close"),
+    )
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+    self.assertIsNone(self.worker.on_stop_callbacks[-1])
 
   def test_stops_server_and_raises_when_registration_fails(self):
     self.context.ipc.discovery.register.side_effect = RuntimeError(
@@ -819,7 +830,7 @@ class ServeWorkerTest(absltest.TestCase):
     close.assert_called_once_with()
     self.assertIsNone(self.worker.on_stop_callbacks[-1])
 
-  def test_drains_then_stops_serving_then_closes(self):
+  def test_stops_serving_then_drains_then_closes(self):
     calls: list[str] = []
 
     def _drain() -> None:
@@ -834,7 +845,81 @@ class ServeWorkerTest(absltest.TestCase):
 
     self.server.stop_serving.side_effect = _stop_serving
     self._serve(drain_fn=_drain, close_fn=_close)
-    self.assertEqual(calls, ["drain", "stop_serving", "close"])
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+
+  def test_sigterm_stops_serving_before_async_drain_cancels_worker(self):
+    calls: list[str] = []
+
+    async def _stop_serving(grace: float) -> None:
+      del grace  # Unused.
+      # Worker must not have been stopped/cancelled yet while gRPC is open.
+      self.assertNotEqual(self.worker.state, datatypes.WorkerState.STOPPED)
+      calls.append("stop_serving")
+
+    async def _drain() -> None:
+      calls.append("worker_stop")
+      self.worker.stop()
+      calls.append("sampler_stop")
+
+    self.server.stop_serving.side_effect = _stop_serving
+    self._serve(drain_fn=_drain, signal_to_send=signal.SIGTERM)
+    self.assertEqual(calls, ["stop_serving", "worker_stop", "sampler_stop"])
+    self.assertEqual(self.worker.state, datatypes.WorkerState.STOPPED)
+    self.assertIsNone(self.worker.on_stop_callbacks[-1])
+
+  def test_sigint_and_cancel_stop_serving_before_drain(self):
+    for sig in (signal.SIGINT, None):
+      with self.subTest(sig=sig):
+        calls: list[str] = []
+        worker = _StubWorker()
+        self.server.stop_serving.side_effect = (
+            lambda calls=calls, **_: calls.append("stop_serving")
+        )
+        self._serve(
+            worker=worker,
+            drain_fn=lambda calls=calls: calls.append("drain"),
+            close_fn=lambda calls=calls: calls.append("close"),
+            signal_to_send=sig,
+        )
+        self.assertEqual(calls, ["stop_serving", "drain", "close"])
+
+  def test_drains_and_closes_and_raises_when_stop_serving_fails(self):
+    calls: list[str] = []
+
+    async def _failing_stop_serving(grace: float) -> None:
+      del grace  # Unused.
+      calls.append("stop_serving")
+      raise RuntimeError("stop failed")
+
+    self.server.stop_serving.side_effect = _failing_stop_serving
+
+    async def _drain() -> None:
+      calls.append("drain")
+
+    def _close() -> None:
+      calls.append("close")
+
+    with self.assertRaisesRegex(RuntimeError, "stop failed"):
+      self._serve(drain_fn=_drain, close_fn=_close)
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+    self.assertIsNone(self.worker.on_stop_callbacks[-1])
+
+  def test_close_runs_after_async_drain_failure(self):
+    calls: list[str] = []
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
+
+    async def _failing_drain() -> None:
+      calls.append("drain")
+      raise RuntimeError("async drain failed")
+
+    self._serve(
+        drain_fn=_failing_drain,
+        close_fn=lambda: calls.append("close"),
+    )
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+    self.assertIsNone(self.worker.on_stop_callbacks[-1])
 
   def test_closes_and_raises_when_stop_serving_fails(self):
     self.server.stop_serving.side_effect = RuntimeError("stop failed")
@@ -855,7 +940,7 @@ class ServeWorkerTest(absltest.TestCase):
   def test_clean_remote_stop_wakes_drains_closes_and_returns_cleanly(self):
     calls: list[str] = []
     self._serve_until_remote_stop(abort=False, calls=calls)
-    self.assertEqual(calls, ["drain", "stop_serving", "close"])
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
     self.assertEqual(self.worker.state, datatypes.WorkerState.STOPPED)
     self.assertLen(self.worker.on_stop_callbacks, 2)
     self.assertIsNone(self.worker.on_stop_callbacks[-1])
@@ -865,7 +950,7 @@ class ServeWorkerTest(absltest.TestCase):
     with self.assertRaises(SystemExit) as cm:
       self._serve_until_remote_stop(abort=True, calls=calls)
     self.assertEqual(cm.exception.code, 1)
-    self.assertEqual(calls, ["drain", "stop_serving", "close"])
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
     self.assertEqual(self.worker.state, datatypes.WorkerState.STOPPED)
     self.assertLen(self.worker.on_stop_callbacks, 2)
     self.assertIsNone(self.worker.on_stop_callbacks[-1])
@@ -888,7 +973,7 @@ class ServeWorkerTest(absltest.TestCase):
           close_fn=lambda: calls.append("close"),
       )
     self.assertEqual(cm.exception.code, 1)
-    self.assertEqual(calls, ["drain", "stop_serving", "close"])
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
     self.assertIsNone(failing_worker.on_stop_callbacks[-1])
 
   def test_stops_serving_with_a_grace_period_for_the_stop_rpc(self):
@@ -897,8 +982,11 @@ class ServeWorkerTest(absltest.TestCase):
         grace=node_utils._STOP_SERVING_GRACE_S  # pylint: disable=protected-access
     )
 
-  def test_removes_its_signal_handlers_before_draining(self):
+  def test_removes_its_signal_handlers_before_stopping_and_draining(self):
     calls: list[str] = []
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
 
     async def _run() -> None:
       loop = asyncio.get_running_loop()
@@ -927,7 +1015,9 @@ class ServeWorkerTest(absltest.TestCase):
         )
 
     asyncio.run(_run())
-    self.assertEqual(calls, ["remove:SIGINT", "remove:SIGTERM", "drain"])
+    self.assertEqual(
+        calls, ["remove:SIGINT", "remove:SIGTERM", "stop_serving", "drain"]
+    )
 
   def test_close_failure_after_a_failed_stop_exits_nonzero(self):
     # The trainer node stops its worker in `close_fn`. A failed stop escalates

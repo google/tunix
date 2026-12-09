@@ -18,8 +18,8 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.rl import algo_core
 from tunix.rl import algorithm_config
-from tunix.rl import common
 from tunix.rl import function_registry
+from tunix.rl.common import train_common as common
 from tunix.sft import metrics_logger
 from tunix.sft import utils as sft_utils
 

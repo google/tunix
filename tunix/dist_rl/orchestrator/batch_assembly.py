@@ -119,12 +119,11 @@ class PaddingStats:
     """Max-over-mean of per-row valid tokens; 1.0 means perfectly balanced."""
     return float(self.row_valid_tokens.max() / self.row_valid_tokens.mean())
 
-  def telemetry_metadata(self) -> dict[str, int | float]:
-    """Returns token counts and readiness timestamp for TrainerWorker OTel."""
+  def telemetry_metadata(self) -> dict[str, int]:
+    """Returns token counts for TrainerWorker OTel."""
     return {
         otel_metrics.VALID_TOKENS_METADATA_KEY: self.valid_tokens,
         otel_metrics.CAPACITY_TOKENS_METADATA_KEY: self.capacity_tokens,
-        otel_metrics.MB_READY_TIME_S_METADATA_KEY: otel_metrics.now_s(),
     }
 
 

@@ -205,6 +205,71 @@ class _SamplerTests(absltest.TestCase):
     )
     self.assertEqual(responses[0].logprobs.shape, (1,))
 
+  def test_returns_the_engine_top_logprobs(self):
+    engine = testing_utils.make_engine(
+        eos_token_ids=frozenset({6}), return_logprobs=True, num_top_logprobs=2
+    )
+    sampler = self.make_sampler(engine)
+
+    output = sampler(
+        ['1 5', '1 2'],
+        max_generation_steps=4,
+        pad_output=True,
+        return_logprobs=True,
+    )
+
+    assert output.topk_token_ids is not None
+    assert output.topk_logprobs is not None
+    self.assertEqual(
+        [ids.shape for ids in output.topk_token_ids], [(1, 2), (2, 2)]
+    )
+    self.assertEqual(
+        [logps.shape for logps in output.topk_logprobs], [(1, 2), (2, 2)]
+    )
+    # The greedy sampled token is the most likely one.
+    assert output.logprobs is not None
+    for tokens, logprobs, ids, logps in zip(
+        output.tokens,
+        output.logprobs,
+        output.topk_token_ids,
+        output.topk_logprobs,
+    ):
+      num_tokens = ids.shape[0]
+      np.testing.assert_array_equal(ids[:, 0], tokens[:num_tokens])
+      np.testing.assert_allclose(logps[:, 0], logprobs[:num_tokens], rtol=1e-5)
+
+  def test_generate_returns_the_engine_top_logprobs(self):
+    engine = testing_utils.make_engine(return_logprobs=True, num_top_logprobs=2)
+    sampler = self.make_sampler(engine)
+
+    (response,) = sampler.generate([
+        testing_utils.make_request(
+            'a', [1, 5], max_tokens=2, return_logprobs=True
+        )
+    ])
+
+    num_tokens = len(response.token_ids)
+    assert response.topk_token_ids is not None
+    assert response.topk_logprobs is not None
+    assert response.logprobs is not None
+    self.assertEqual(response.topk_token_ids.shape, (num_tokens, 2))
+    self.assertEqual(response.topk_logprobs.shape, (num_tokens, 2))
+    # The greedy sampled token is the most likely one.
+    np.testing.assert_array_equal(
+        response.topk_token_ids[:, 0], response.token_ids
+    )
+    np.testing.assert_allclose(
+        response.topk_logprobs[:, 0], response.logprobs, rtol=1e-5
+    )
+
+  def test_no_num_top_logprobs_returns_no_top_logprobs(self):
+    sampler = self.make_sampler(testing_utils.make_engine(return_logprobs=True))
+
+    output = sampler('1 2', max_generation_steps=2, return_logprobs=True)
+
+    self.assertIsNone(output.topk_token_ids)
+    self.assertIsNone(output.topk_logprobs)
+
   def test_concurrent_calls_all_resolve(self):
     sampler = self.make_sampler()
     prompts = [f'{i + 1} {i + 2}' for i in range(4)]

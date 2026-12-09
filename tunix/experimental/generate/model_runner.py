@@ -996,38 +996,39 @@ class ModelRunner:
         ),
     ))
 
-    output, cache, self._rng = self._compiled_model_step_fn(
-        self._flattened_transformer_state,
-        cache,
-        tokens,
-        device_metadata,
-        sampling_metadata,
-        self._rng,
-    )
-    num_steps = config.num_scheduler_steps
-
-    # Chunked prefills drop out, but the rest of the batch carries on.
-    # Each DP group's distribution is [i, j, k]:
-    # i: num decodes
-    # j: i + num chunked prefills
-    # k: j + num full prefills
-    # num_surviving: num decodes + num full prefills = i + k - j
-    num_surviving = int(
-        np.sum(distribution[:, 0] + distribution[:, 2] - distribution[:, 1])
-    )
-
-    num_decode_steps = num_steps - 1 if num_surviving else 0
-
-    decode_output = None
-    if num_decode_steps:
-      decode_output, cache, self._rng = self._compiled_decode_loop_fn(
+    with jax.set_mesh(config.mesh):
+      output, cache, self._rng = self._compiled_model_step_fn(
           self._flattened_transformer_state,
           cache,
-          output.sampled_tokens,
-          dataclasses.replace(device_metadata, decode_only=True),
+          tokens,
+          device_metadata,
           sampling_metadata,
           self._rng,
-          num_steps=num_decode_steps,
       )
+      num_steps = config.num_scheduler_steps
+
+      # Chunked prefills drop out, but the rest of the batch carries on.
+      # Each DP group's distribution is [i, j, k]:
+      # i: num decodes
+      # j: i + num chunked prefills
+      # k: j + num full prefills
+      # num_surviving: num decodes + num full prefills = i + k - j
+      num_surviving = int(
+          np.sum(distribution[:, 0] + distribution[:, 2] - distribution[:, 1])
+      )
+
+      num_decode_steps = num_steps - 1 if num_surviving else 0
+
+      decode_output = None
+      if num_decode_steps:
+        decode_output, cache, self._rng = self._compiled_decode_loop_fn(
+            self._flattened_transformer_state,
+            cache,
+            output.sampled_tokens,
+            dataclasses.replace(device_metadata, decode_only=True),
+            sampling_metadata,
+            self._rng,
+            num_steps=num_decode_steps,
+        )
 
     return _stack_steps(output, decode_output, num_steps=num_steps), cache

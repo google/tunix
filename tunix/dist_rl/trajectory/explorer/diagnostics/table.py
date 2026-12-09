@@ -25,12 +25,16 @@ from tunix.dist_rl.trajectory.explorer.diagnostics import stats
 def render_trajectory_table(
     run_stats: stats.RunStats,
     diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
+    *,
+    rows: pd.Series | None = None,
 ) -> str:
   """Renders one row per trajectory; unreported quantities print as `-`.
 
   Args:
     run_stats: The run to render.
     diagnostics: The schema diagnostics `run_stats` was computed with.
+    rows: A boolean mask aligned with `run_stats.df` that selects the rows to
+      render, or None to render every row.
 
   Returns:
     The table: the base columns, then those of each active schema diagnostics.
@@ -72,6 +76,8 @@ def render_trajectory_table(
             " already in the table."
         )
       table[header] = column
+  if rows is not None:
+    table = table[rows]
   if table.empty:
     raise ValueError("There is no trajectory to render.")
   table = table.astype("string").fillna(formatting.MISSING)

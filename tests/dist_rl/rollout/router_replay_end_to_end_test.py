@@ -395,7 +395,7 @@ class SamplerToPayloadTest(absltest.TestCase):
     gen1_ids = list(range(40, 40 + GEN_LEN))
 
     mock_tokenize_masks.side_effect = [
-        (env_ids, [1] * env_len),
+        (env_ids, [0] * env_len),
     ]
 
     # Turn 0: vLLM routes P_0 + G_0 - 1 tokens (4 prompt + 3 generated = 7 tokens)

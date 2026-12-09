@@ -18,7 +18,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.sft import utils
 from tunix.tests import test_common as tc
 
