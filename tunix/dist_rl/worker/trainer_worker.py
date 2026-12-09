@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import contextlib
 import dataclasses
 import enum
@@ -32,8 +32,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import lineage
 from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.worker import abstract_worker
+from tunix.dist_rl.worker import otel_events as worker_otel_events
 from tunix.dist_rl.worker import otel_metrics
 from tunix.rl import packing
 from tunix.rl.algo import algo_core
@@ -43,6 +45,7 @@ from tunix.rl.common import train_common as rl_common
 from tunix.sft import utils as sft_utils
 
 if TYPE_CHECKING:
+  from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 WorkerState = datatypes.WorkerState
@@ -295,6 +298,7 @@ class TrainerWorker(abstract_worker.Worker):
       logps_micro_batch_size: int | None = None,
       execution_context: Any = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
+      otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
       idle_clock: Callable[[], float] | None = None,
   ):
     """Initializes the TrainerWorker.
@@ -310,6 +314,8 @@ class TrainerWorker(abstract_worker.Worker):
         the whole request is scored in one forward.
       otel_meter_provider: Optional OpenTelemetry MeterProvider override for
         testing; defaults to the global MeterProvider when None.
+      otel_logger_provider: Optional OpenTelemetry LoggerProvider override for
+        testing; defaults to the global LoggerProvider when None.
       idle_clock: Optional monotonic clock override for device idle tracking in
         tests.
     """
@@ -332,6 +338,11 @@ class TrainerWorker(abstract_worker.Worker):
         worker_id=worker_id,
         meter_provider=otel_meter_provider,
         **(dict(idle_clock=idle_clock) if idle_clock is not None else {}),
+    )
+    self._events = worker_otel_events.TrainerEventLogger(
+        worker_id=worker_id,
+        idle_tracker=self._otel.idle_tracker,
+        logger_provider=otel_logger_provider,
     )
     # Keeps `release_weight_sync`, which runs on its own thread, apart from
     # the trainer calls that own the same staging: prepare and close.
@@ -654,17 +665,30 @@ class TrainerWorker(abstract_worker.Worker):
     """Executes one forward/backward pass."""
     token_counts = otel_metrics.extract_payload_tokens(request.payload)
     req_metadata = dict(request.metadata) if request.metadata else {}
+    lineage_ctx = lineage.extract_lineage(req_metadata)
     trainer = self._ensure_ready()
     try:
-      # TODO(b/579110728): `fwd_bwd` records host dispatch duration under JAX
-      # async dispatch; queued device time surfaces in the next synchronizing
-      # RPC (`update`, `prepare_weight_sync`, or `per_token_logps`).
-      with self._otel.track_rpc(
-          phase="fwd_bwd", token_counts=token_counts
-      ) as set_device_wait:
+      # TODO(b/579110728): `self._otel.track_rpc(phase="fwd_bwd")` records host
+      # dispatch duration under JAX async dispatch; `self._events.track_async`
+      # attaches device completion callbacks onto `DeviceIdleTracker`'s single
+      # FIFO observer thread.
+      with (
+          self._events.track_async(
+              "fwd_bwd",
+              lineage_ctx=lineage_ctx,
+              attributes=(
+                  {"request_id": request.request_id}
+                  if self._events.enabled
+                  else None
+              ),
+          ) as track_device,
+          self._otel.track_rpc(
+              phase="fwd_bwd", token_counts=token_counts
+          ) as set_device_wait,
+      ):
         token = trainer.fwd_bwd(request.payload)
         if token is not None:
-          set_device_wait(token.block_until_ready)
+          track_device(set_device_wait, token.block_until_ready)
       self._last_error = None
       resp = self._response(queued=True, **req_metadata)
       resp.request_id = request.request_id
@@ -678,11 +702,18 @@ class TrainerWorker(abstract_worker.Worker):
   def update(self) -> tuple[int, datatypes.MetricsBuffer]:
     """Applies the accumulated (mean) gradients and returns `(train_step, metrics)`."""
     trainer = self._ensure_ready()
+    done_attrs: dict[str, Any] | None = {} if self._events.enabled else None
     try:
-      with self._otel.track_rpc(phase="optimizer_step"):
-        train_step = trainer.update()
-        raw_metrics = trainer.get_metrics()
-      data_waits = self._otel.complete_step_and_flush_waits()
+      with self._events.track("optimizer_step", done_attrs=done_attrs):
+        with self._otel.track_rpc(phase="optimizer_step"):
+          train_step = trainer.update()
+          if done_attrs is not None:
+            done_attrs["train_step"] = int(train_step)
+          raw_metrics = trainer.get_metrics()
+        # Keep `complete_step_and_flush_waits()` outside `track_rpc()` so RPC
+        # metrics stay unpolluted, but inside `self._events.track()` so
+        # `sync_window()` reuses this single observer flush barrier.
+        data_waits = self._otel.complete_step_and_flush_waits()
       metrics = _as_metrics_buffer(
           raw_metrics, microbatch_data_waits=data_waits
       )
@@ -749,6 +780,18 @@ class TrainerWorker(abstract_worker.Worker):
       self.state = WorkerState.ERROR
       raise
 
+  def _logps_event_attrs(
+      self, items: datatypes.LogprobsRequest, batch_size: int
+  ) -> dict[str, Any] | None:
+    """Builds `per_token_logps` event attributes only when logging is active."""
+    if not self._events.enabled:
+      return None
+    return {
+        "request_id": items.request_id,
+        "model_role": items.model_role,
+        "batch_size": int(batch_size),
+    }
+
   @abstract_worker.offload_to_thread
   def per_token_logps(
       self, items: datatypes.LogprobsRequest, **kwargs: Any
@@ -775,6 +818,7 @@ class TrainerWorker(abstract_worker.Worker):
           "TrainerWorker.per_token_logps requires pad_id and eos_id to be set "
           "on the LogprobsRequest; the actor scoring path must compose them."
       )
+    lineage_ctx = lineage.extract_lineage(items.metadata)
     try:
       prompt = np.asarray(items.prompt_tokens, dtype=np.int32)
       completion = np.asarray(items.completion_tokens, dtype=np.int32)
@@ -818,7 +862,14 @@ class TrainerWorker(abstract_worker.Worker):
               f"token_mask shape {token_mask.shape} does not match expected"
               f" shape {expected_shape}."
           )
-      with self._otel.track_rpc(phase="per_token_logps"):
+      with (
+          self._events.track(
+              "per_token_logps",
+              lineage_ctx=lineage_ctx,
+              attributes=self._logps_event_attrs(items, batch_size),
+          ),
+          self._otel.track_rpc(phase="per_token_logps"),
+      ):
         micro_batch_size = self._logps_micro_batch_size or batch_size
         outs = []
         for start in range(0, batch_size, micro_batch_size):
@@ -857,8 +908,22 @@ class TrainerWorker(abstract_worker.Worker):
   ) -> datatypes.Response:
     """Force the trainer to serialize its state (model + optimizer)."""
     trainer = self._ensure_ready()
+    ckpt_attrs: dict[str, int] | None = None
+    if self._events.enabled:
+      resolved_step = (
+          metadata.get("step")
+          if step is None and isinstance(metadata, Mapping)
+          else step
+      )
+      if isinstance(resolved_step, (int, np.integer)) and not isinstance(
+          resolved_step, bool
+      ):
+        ckpt_attrs = {"step": int(resolved_step)}
     try:
-      with self._otel.track_rpc(phase="checkpoint_save"):
+      with (
+          self._events.track("checkpoint_save", attributes=ckpt_attrs),
+          self._otel.track_rpc(phase="checkpoint_save"),
+      ):
         trainer.save_checkpoint(metadata, step=step, force=force)
       self._last_error = None
       return self._response(checkpoint_saved=True)

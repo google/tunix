@@ -605,6 +605,145 @@ class DeviceIdleTrackerTest(absltest.TestCase):
     self.clock.set(12.0)
     self.assertEqual(tracker.idle_snapshot(), frozen)
 
+  def test_async_hooks_wait_for_pending_and_error_isolation(self) -> None:
+    self.clock.set(1.0)
+    self.tracker.reset()
+
+    events: list[tuple[str, object]] = []
+    tok_0 = _ControlledToken(1.5, self.clock, block=True)
+    self.addCleanup(tok_0.release.set)
+
+    def _on_mb0_done(win: device_idle_tracker.DeviceWindow) -> None:
+      events.append(("mb0_done", win))
+      # Simulate slow OTel export I/O advancing clock during `on_done`:
+      # `_free_at` must stay anchored at `1.5`, not `1.7`.
+      self.clock.advance_to(1.7)
+
+    with self.tracker.busy_scope() as set_wait:
+      set_wait(
+          tok_0.block_until_ready,
+          on_start=lambda t: events.append(("mb0_start", t)),
+          on_done=_on_mb0_done,
+      )
+    self.assertTrue(tok_0.entered_wait.wait(timeout=5.0))
+
+    # Callback exceptions must not break `_async_in_flight` or latch `_error`.
+    def _boom_callback(arg: object = None) -> None:
+      del arg
+      raise ValueError("callback boom")
+
+    tok_1 = _ControlledToken(1.8, self.clock)
+    with self.tracker.busy_scope() as set_wait:
+      set_wait(
+          tok_1.block_until_ready,
+          on_start=_boom_callback,
+          on_done=_boom_callback,
+      )
+
+    sync_events: list[tuple[str, object]] = []
+    with self.assertLogs(device_idle_tracker.__name__, level="WARNING"):
+      with self.tracker.sync_window(
+          on_start=lambda t: sync_events.append(("sync_start", t)),
+          on_done=lambda w: sync_events.append(("sync_done", w)),
+      ):
+        # Deferred sync_window must not emit `on_start` while async is running.
+        self.assertEmpty(sync_events)
+        tok_0.release.set()
+    self.assertEqual(
+        events,
+        [
+            ("mb0_start", 1.0),
+            (
+                "mb0_done",
+                device_idle_tracker.DeviceWindow(
+                    enter_s=1.0,
+                    start_s=1.0,
+                    done_s=1.5,
+                    ok=True,
+                    device_tracked=True,
+                ),
+            ),
+        ],
+    )
+    self.assertLen(sync_events, 2)
+    self.assertEqual(sync_events[0], ("sync_start", 1.8))
+    # `sync_window()` draining must leave `_idle_times` intact for `flush()`.
+    self.assertLen(self.tracker.flush(), 2)
+
+    # Verify `_free_at` is unaffected by `on_done` latency on a fresh idle gap.
+    self.clock.set(2.0)
+    self.tracker.reset()
+    tok_io = _ControlledToken(2.5, self.clock)
+    with self.tracker.busy_scope() as set_wait:
+      set_wait(
+          tok_io.block_until_ready,
+          on_done=lambda w: self.clock.advance_to(2.9),
+      )
+    with self.tracker.sync_window():
+      pass
+    self.clock.set(3.0)
+    self.assertAlmostEqual(self.tracker.idle_snapshot().current_sec, 0.5)
+    self.tracker.flush()
+
+    # Device error triggers `DeviceWindow(ok=False, device_tracked=True)` and
+    # short-circuits queued ops with `device_tracked=False` without awaiting.
+    err_events: list[tuple[str, bool | None, bool | None]] = []
+    bad_tok = _ControlledToken(
+        3.2, self.clock, error=RuntimeError("device fault")
+    )
+    never_tok = _ControlledToken(9.0, self.clock, block=True)
+    self.addCleanup(never_tok.release.set)
+    with self.tracker.busy_scope() as set_wait:
+      set_wait(
+          bad_tok.block_until_ready,
+          on_start=lambda t: err_events.append(("bad_start", None, None)),
+          on_done=lambda w: err_events.append(
+              ("bad_done", w.ok, w.device_tracked)
+          ),
+      )
+    with self.tracker.busy_scope() as set_wait:
+      set_wait(
+          never_tok.block_until_ready,
+          on_start=lambda t: err_events.append(("skip_start", None, None)),
+          on_done=lambda w: err_events.append(
+              ("skip_done", w.ok, w.device_tracked)
+          ),
+      )
+
+    with self.tracker.sync_window():
+      pass
+    self.assertFalse(never_tok.entered_wait.is_set())
+    self.assertEqual(
+        err_events,
+        [
+            ("bad_start", None, None),
+            ("bad_done", False, True),
+            ("skip_start", None, None),
+            ("skip_done", False, False),
+        ],
+    )
+    # Latched device error still surfaces on `flush()`.
+    with self.assertRaisesWithLiteralMatch(RuntimeError, "device fault"):
+      self.tracker.flush()
+
+    # After `close()`, `busy_scope()` invokes `on_start`/`on_done` directly
+    # with `device_tracked=False` instead of silently dropping callbacks.
+    self.tracker.close(wait=True)
+    closed_events: list[tuple[str, object]] = []
+    self.clock.set(4.0)
+    with self.tracker.busy_scope() as set_wait:
+      set_wait(
+          lambda: None,
+          on_start=lambda t: closed_events.append(("closed_start", t)),
+          on_done=lambda w: closed_events.append(
+              ("closed_done", w.ok, w.device_tracked)
+          ),
+      )
+      self.clock.set(4.05)
+    self.assertEqual(
+        closed_events, [("closed_start", 4.0), ("closed_done", True, False)]
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
