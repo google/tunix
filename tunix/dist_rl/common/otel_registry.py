@@ -30,7 +30,7 @@ from typing import Literal, get_args
 import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
-Role = Literal["rollout", "trainer", "fault_tolerance", "weight_sync"]
+Role = Literal["rollout", "trainer", "fault_tolerance", "weight_sync", "env"]
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
     "REDUCE_SUM",
@@ -99,11 +99,14 @@ DEFAULT_AGGREGATIONS: Mapping[Kind, tuple[tuple[Aligner, Reducer], ...]] = {
     "gauge": (("ALIGN_MEAN", "REDUCE_MEAN"),),
 }
 
+# External environment backends supply `role="env"` specs via `specs=`;
+# Tunix registers none by default, and `specs_by_role()` omits empty roles.
 ROLE_TITLES: Mapping[Role, str] = {
     "rollout": "Rollout Worker",
     "trainer": "Trainer Worker",
     "fault_tolerance": "Fault Tolerance",
     "weight_sync": "Weight Sync",
+    "env": "Environment",
 }
 
 
@@ -197,6 +200,11 @@ def register(spec: InstrumentSpec) -> InstrumentSpec:
   return spec
 
 
+def registered_specs() -> tuple[InstrumentSpec, ...]:
+  """Returns all globally registered specs in registration order."""
+  return tuple(_REGISTRY.values())
+
+
 def role_title(role: Role) -> str:
   """Returns the display header for `role`."""
   return ROLE_TITLES[role]
@@ -206,7 +214,7 @@ def specs_by_role(
     specs: Sequence[InstrumentSpec] | None = None,
 ) -> dict[Role, tuple[InstrumentSpec, ...]]:
   """Groups `specs` (defaulting to the global registry) by `role`."""
-  items = tuple(_REGISTRY.values()) if specs is None else tuple(specs)
+  items = registered_specs() if specs is None else tuple(specs)
   grouped: dict[Role, list[InstrumentSpec]] = {}
   for spec in items:
     grouped.setdefault(spec.role, []).append(spec)

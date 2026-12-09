@@ -276,5 +276,24 @@ class OtelRegistryTest(absltest.TestCase):
         bytes_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+  def test_env_role_is_empty_by_default_and_ordered_last(self):
+    self.assertEqual(otel_registry.role_title("env"), "Environment")
+    default_specs = otel_registry.registered_specs()
+    self.assertTrue(default_specs)
+    self.assertFalse(any(spec.role == "env" for spec in default_specs))
+    self.assertNotIn("env", otel_registry.specs_by_role())
+
+    env_spec = otel_registry.InstrumentSpec(
+        name="ext.env.acquire_sec",
+        kind="histogram",
+        role="env",
+        unit="s",
+        description="External env acquire latency.",
+    )
+    grouped = otel_registry.specs_by_role((*default_specs, env_spec))
+    self.assertEqual(list(grouped)[-1], "env")
+    self.assertEqual(grouped["env"], (env_spec,))
+
+
 if __name__ == "__main__":
   absltest.main()

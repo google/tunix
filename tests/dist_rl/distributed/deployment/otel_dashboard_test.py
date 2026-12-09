@@ -521,6 +521,111 @@ class OtelDashboardTest(absltest.TestCase):
           project="proj-a", run_cmd=stdout_only_error
       )
 
+  def test_default_dashboard_omits_env_section_and_matches_registered_specs(
+      self,
+  ):
+    default_dash = otel_dashboard.render_dashboard()
+    explicit_dash = otel_dashboard.render_dashboard(
+        specs=otel_registry.registered_specs()
+    )
+    self.assertEqual(default_dash, explicit_dash)
+    headers = [
+        tile["widget"]["text"]["content"]
+        for tile in default_dash["mosaicLayout"]["tiles"]
+        if "text" in tile["widget"]
+    ]
+    self.assertNotIn("### Environment", headers)
+
+  def test_external_env_specs_place_environment_section_before_event_logs(self):
+    env_spec = otel_registry.InstrumentSpec(
+        name="ext.env.acquire_sec",
+        kind="histogram",
+        role="env",
+        unit="s",
+        description="External env acquire latency.",
+    )
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="Custom Tunix + Env",
+        specs=(*otel_registry.registered_specs(), env_spec),
+    )
+    headers = [
+        tile["widget"]["text"]["content"]
+        for tile in dashboard["mosaicLayout"]["tiles"]
+        if "text" in tile["widget"]
+    ]
+    self.assertEqual(headers[-2:], ["### Environment", "### Event Logs"])
+
+  def test_ensure_dashboard_rejects_custom_specs_with_default_display_name(
+      self,
+  ):
+    env_spec = otel_registry.InstrumentSpec(
+        name="ext.env.acquire_sec",
+        kind="histogram",
+        role="env",
+        unit="s",
+        description="External env acquire latency.",
+    )
+    called = False
+
+    def fail_if_called(cmd, **_kwargs):
+      nonlocal called
+      called = True
+      raise AssertionError(f"Should not invoke gcloud: {cmd}")
+
+    with self.assertRaisesRegex(ValueError, "distinct `display_name`"):
+      otel_dashboard.ensure_dashboard(
+          project="proj-a",
+          specs=(*otel_registry.registered_specs(), env_spec),
+          run_cmd=fail_if_called,
+      )
+    self.assertFalse(called)
+
+  def test_ensure_dashboard_allows_custom_specs_with_distinct_display_name(
+      self,
+  ):
+    env_spec = otel_registry.InstrumentSpec(
+        name="ext.env.acquire_sec",
+        kind="histogram",
+        role="env",
+        unit="s",
+        description="External env acquire latency.",
+    )
+    captured_payload: dict[str, object] = {}
+
+    def fake_run(cmd, **_kwargs):
+      if cmd[1:4] == ["monitoring", "dashboards", "list"]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+      if cmd[1:4] == ["monitoring", "dashboards", "create"]:
+        cfg_arg = next(a for a in cmd if a.startswith("--config-from-file="))
+        with open(cfg_arg.split("=", 1)[1]) as f:
+          captured_payload.update(json.load(f))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"name": "projects/1/dashboards/env-id"}),
+            stderr="",
+        )
+      raise AssertionError(f"Unexpected command: {cmd}")
+
+    dash_id, project, action = otel_dashboard.ensure_dashboard(
+        display_name="Tunix dist_rl + custom env",
+        project="proj-a",
+        specs=(*otel_registry.registered_specs(), env_spec),
+        run_cmd=fake_run,
+    )
+    self.assertEqual(
+        (dash_id, project, action), ("env-id", "proj-a", "created")
+    )
+    self.assertEqual(
+        captured_payload["displayName"], "Tunix dist_rl + custom env"
+    )
+    headers = [
+        tile["widget"]["text"]["content"]
+        for tile in captured_payload["mosaicLayout"]["tiles"]
+        if "text" in tile["widget"]
+    ]
+    self.assertEqual(headers[-2:], ["### Environment", "### Event Logs"])
+
 
 if __name__ == "__main__":
   absltest.main()
