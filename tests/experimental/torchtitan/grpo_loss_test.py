@@ -30,7 +30,7 @@ import torch
 from tunix.experimental.torchtitan import grpo_loss
 from tunix.rl import algo_core
 from tunix.rl import algorithm_config
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 
 
 class GRPOLossParityTest(parameterized.TestCase):

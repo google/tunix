@@ -58,9 +58,9 @@ from tunix.dist_rl.queue_manager import trajectory_queue_manager
 from tunix.dist_rl.trajectory import store as trajectory_store_lib
 from tunix.rl import advantages as advantages_lib
 from tunix.rl import algorithm_config
-from tunix.rl import common as rl_common
 from tunix.rl import function_registry
 from tunix.rl import reward_manager as reward_manager_lib
+from tunix.rl.common import train_common as rl_common
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.utils import trajectory_logger
 

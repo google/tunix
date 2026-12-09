@@ -28,7 +28,7 @@ from tunix.experimental.generate import engine as engine_lib
 from tunix.experimental.generate import sampler as sampler_lib
 from tunix.generate import tokenizer_adapter
 from tunix.generate import utils
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.rl.rollout import base_rollout
 
 

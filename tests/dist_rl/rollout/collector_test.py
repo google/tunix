@@ -41,10 +41,10 @@ from tunix.dist_rl.trajectory import file_store
 from tunix.dist_rl.trajectory import in_memory_store
 from tunix.dist_rl.trajectory import sql_store
 from tunix.rl import algorithm_config
-from tunix.rl import common as rl_common
 from tunix.rl import packing
 from tunix.rl.agentic.agents import model_agent
 from tunix.rl.agentic.environments import base_environment
+from tunix.rl.common import train_common as rl_common
 from tunix.rl.rollout import base_rollout
 
 

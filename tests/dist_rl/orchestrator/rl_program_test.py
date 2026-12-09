@@ -46,8 +46,8 @@ from tunix.dist_rl.worker import inference_worker as exp_inference_worker
 from tunix.dist_rl.worker import remote_execution
 from tunix.rl import algo_core
 from tunix.rl import algorithm_config
-from tunix.rl import common as rl_common
 from tunix.rl import function_registry
+from tunix.rl.common import train_common as rl_common
 from tunix.rl.inference import inference_worker as rl_inference_worker
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.sft import utils as sft_utils
