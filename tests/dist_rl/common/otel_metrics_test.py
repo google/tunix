@@ -15,10 +15,12 @@
 from __future__ import annotations
 
 import gc
+from typing import Any, cast
 from unittest import mock
 import weakref
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from opentelemetry import metrics as otel_api
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk.metrics import export as sdk_export
@@ -537,6 +539,380 @@ class WeightSyncOtelMetricsTest(absltest.TestCase):
         collected[otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name],
         [(512, None, {"mode": "raiden", "auto_h2d": "true"})],
     )
+
+
+class OrchestratorOtelMetricsTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_emitter_matches_registry_specs_one_to_one(self):
+    emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        queue_depths_fn=lambda: {"scored": 1},
+        dispatch_blocked_current_fn=lambda: 0.5,
+        dispatch_blocked_total_fn=lambda: 1.5,
+        step_fn=lambda: 1,
+        meter_provider=self.provider,
+    )
+    self.addCleanup(emitter.close)
+    self.assertTrue(emitter.enabled)
+    emitter.record_phase_time("packing", 0.1)
+    emitter.record_step_duration(12.5)
+    emitter.record_rollout_durations([("e2e", 1.5)])
+
+    orchestrator_specs = otel_registry.specs_by_role()["orchestrator"]
+    kinds, _ = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        kinds, {spec.name: spec.kind for spec in orchestrator_specs}
+    )
+    metadata = {
+        metric.name: (metric.unit, metric.description)
+        for metric in otel_testing.iter_metrics(self.reader)
+    }
+    self.assertEqual(
+        metadata,
+        {
+            spec.name: (spec.unit, spec.description)
+            for spec in orchestrator_specs
+        },
+    )
+
+  def test_startup_initializes_zero_baselines_for_token_fates(self):
+    emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train", meter_provider=self.provider
+    )
+    self.addCleanup(emitter.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    fate_points = otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC, "fate"
+    )
+    self.assertEqual(
+        fate_points, {fate: 0.0 for fate in otel_registry.TOKEN_FATES}
+    )
+
+  def test_observable_instruments_report_live_state_until_closed(self):
+    step_box = [0]
+    emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        queue_depths_fn=lambda: {
+            "raw_partial": 1,
+            "raw_ready": 2,
+            "scored": 3,
+        },
+        dispatch_blocked_current_fn=lambda: 4.5,
+        dispatch_blocked_total_fn=lambda: 14.5,
+        step_fn=lambda: step_box[0],
+        meter_provider=self.provider,
+    )
+    self.addCleanup(emitter.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            points, otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC, "queue"
+        ),
+        {
+            "raw_partial": 1.0,
+            "raw_ready": 2.0,
+            "scored": 3.0,
+        },
+    )
+    self.assertEqual(
+        points[otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_CURRENT_SPEC.name],
+        [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 4.5)],
+    )
+    self.assertEqual(
+        points[otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_TOTAL_SPEC.name],
+        [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 14.5)],
+    )
+    self.assertEqual(
+        points[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
+        [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 0.0)],
+    )
+
+    step_box[0] = 3
+    _, updated = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        updated[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
+        [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 3.0)],
+    )
+
+    emitter.close()
+    emitter.close()  # Idempotent.
+    _, after_close = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertNotIn(
+        otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC.name, after_close
+    )
+    self.assertNotIn(
+        otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_CURRENT_SPEC.name,
+        after_close,
+    )
+    self.assertNotIn(
+        otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_TOTAL_SPEC.name,
+        after_close,
+    )
+    self.assertNotIn(otel_registry.ORCHESTRATOR_STEP_SPEC.name, after_close)
+
+  def test_second_instance_on_same_provider_emits_after_first_closes(self):
+    first = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        queue_depths_fn=lambda: {"scored": 1},
+        dispatch_blocked_current_fn=lambda: 0.5,
+        dispatch_blocked_total_fn=lambda: 1.0,
+        step_fn=lambda: 1,
+        meter_provider=self.provider,
+    )
+    first.close()
+
+    second = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        queue_depths_fn=lambda: {"scored": 7},
+        dispatch_blocked_current_fn=lambda: 2.25,
+        dispatch_blocked_total_fn=lambda: 5.5,
+        step_fn=lambda: 4,
+        meter_provider=self.provider,
+    )
+    self.addCleanup(second.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        points[otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC.name],
+        [(
+            {
+                otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train",
+                "queue": "scored",
+            },
+            7.0,
+        )],
+    )
+    self.assertEqual(
+        points[otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_CURRENT_SPEC.name],
+        [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 2.25)],
+    )
+    self.assertEqual(
+        points[otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_TOTAL_SPEC.name],
+        [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 5.5)],
+    )
+    self.assertEqual(
+        points[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
+        [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 4.0)],
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="negative_current_nan_total",
+          current_val=-3.5,
+          total_val=float("nan"),
+          expected_current=[
+              ({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 0.0)
+          ],
+          expected_total=[],
+      ),
+      dict(
+          testcase_name="pos_inf_current_negative_total",
+          current_val=float("inf"),
+          total_val=-1.25,
+          expected_current=[],
+          expected_total=[
+              ({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 0.0)
+          ],
+      ),
+      dict(
+          testcase_name="neg_inf_current_negative_total",
+          current_val=float("-inf"),
+          total_val=-1.25,
+          expected_current=[],
+          expected_total=[
+              ({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 0.0)
+          ],
+      ),
+  )
+  def test_dispatch_blocked_clamps_negative_skips_nonfinite_and_none_callbacks(
+      self,
+      current_val: float,
+      total_val: float,
+      expected_current: list[tuple[dict[str, str], float]],
+      expected_total: list[tuple[dict[str, str], float]],
+  ):
+    empty_emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="eval", meter_provider=self.provider
+    )
+    self.addCleanup(empty_emitter.close)
+    active_emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        dispatch_blocked_current_fn=lambda: current_val,
+        dispatch_blocked_total_fn=lambda: total_val,
+        meter_provider=self.provider,
+    )
+    self.addCleanup(active_emitter.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        points.get(
+            otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_CURRENT_SPEC.name, []
+        ),
+        expected_current,
+    )
+    self.assertEqual(
+        points.get(
+            otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_TOTAL_SPEC.name, []
+        ),
+        expected_total,
+    )
+
+  def test_concurrent_open_instances_emit_per_mode_observables(self):
+    train_emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        queue_depths_fn=lambda: {"scored": 2},
+        dispatch_blocked_current_fn=lambda: 1.5,
+        dispatch_blocked_total_fn=lambda: 4.5,
+        step_fn=lambda: 2,
+        meter_provider=self.provider,
+    )
+    self.addCleanup(train_emitter.close)
+    eval_emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="eval",
+        queue_depths_fn=lambda: {"scored": 5},
+        dispatch_blocked_current_fn=lambda: 3.25,
+        dispatch_blocked_total_fn=lambda: 9.75,
+        step_fn=lambda: 5,
+        meter_provider=self.provider,
+    )
+    self.addCleanup(eval_emitter.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    queues = {
+        (a[otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE], a["queue"]): v
+        for a, v in points[otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC.name]
+    }
+    self.assertEqual(
+        queues, {("train", "scored"): 2.0, ("eval", "scored"): 5.0}
+    )
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            points,
+            otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_CURRENT_SPEC,
+            otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE,
+        ),
+        {"train": 1.5, "eval": 3.25},
+    )
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            points,
+            otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_TOTAL_SPEC,
+            otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE,
+        ),
+        {"train": 4.5, "eval": 9.75},
+    )
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            points,
+            otel_registry.ORCHESTRATOR_STEP_SPEC,
+            otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE,
+        ),
+        {"train": 2.0, "eval": 5.0},
+    )
+
+  def test_streaming_counters_and_histograms(self):
+    emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train", meter_provider=self.provider
+    )
+    self.addCleanup(emitter.close)
+
+    emitter.record_rollout_durations([
+        ("e2e", 5.0),
+        ("e2e", 8.5),
+        ("dispatch_delay", -0.1),  # Clamped to 0.0.
+        ("dispatch_delay", 0.5),
+        ("queue_wait", 1.1),
+        ("group_straggler", 3.5),
+        ("e2e", float("nan")),  # Ignored.
+    ])
+    emitter.record_phase_time("packing", 0.05)
+    emitter.record_phase_time("packing", 0.15)
+    emitter.record_phase_time("critique", 0.4)
+    emitter.record_phase_time("policy_training", 1.2)
+    emitter.record_phase_time("packing", 0.0)  # Ignored.
+    emitter.record_phase_time("packing", float("inf"))  # Ignored.
+    # Unrecorded phase verifies zero/non-finite inputs emit no phantom series.
+    emitter.record_phase_time("checkpoint", 0.0)
+    emitter.record_phase_time("checkpoint", -0.5)
+    emitter.record_phase_time("checkpoint", float("inf"))
+    emitter.record_phase_time("checkpoint", float("nan"))
+    emitter.record_step_duration(18.25)
+    emitter.record_step_duration(float("nan"))  # Ignored.
+    emitter.record_token_fates({
+        otel_registry.FATE_FILTERED: 5,
+        otel_registry.FATE_EFFECTIVE: 2,
+        otel_registry.FATE_ZERO_ADVANTAGE: 7,
+        otel_registry.FATE_LOSS_MASKED: 1,
+        otel_registry.FATE_INVALID: 5,
+    })
+
+    hists = otel_testing.collect_metrics(self.reader)
+    dur_by_seg = {
+        a["segment"]: (cnt, float(total))
+        for total, cnt, a in hists[
+            otel_registry.ORCHESTRATOR_ROLLOUT_DURATION_SPEC.name
+        ]
+    }
+    self.assertEqual(dur_by_seg["e2e"], (2, 13.5))
+    self.assertEqual(dur_by_seg["dispatch_delay"], (2, 0.5))
+    self.assertEqual(dur_by_seg["queue_wait"], (1, 1.1))
+    self.assertEqual(dur_by_seg["group_straggler"], (1, 3.5))
+    with self.assertRaisesRegex(ValueError, "Unknown rollout duration segment"):
+      emitter.record_rollout_durations([(cast(Any, "bogus_segment"), 1.0)])
+    self.assertEqual(
+        hists[otel_registry.ORCHESTRATOR_STEP_DURATION_SPEC.name],
+        [(18.25, 1, {otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"})],
+    )
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    phase_times = otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
+    )
+    self.assertAlmostEqual(phase_times["packing"], 0.2)
+    self.assertAlmostEqual(phase_times["critique"], 0.4)
+    self.assertAlmostEqual(phase_times["policy_training"], 1.2)
+    self.assertNotIn("checkpoint", phase_times)
+    fates = otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC, "fate"
+    )
+    self.assertEqual(
+        fates,
+        {
+            "filtered": 5.0,
+            "effective": 2.0,
+            "zero_advantage": 7.0,
+            "loss_masked": 1.0,
+            "invalid": 5.0,
+        },
+    )
+
+  def test_noop_when_opentelemetry_unavailable_and_boundary_validation(self):
+    with mock.patch.object(otel_metrics, "otel_api", None):
+      noop = otel_metrics.OrchestratorOtelMetrics(mode="train")
+      self.assertFalse(noop.enabled)
+      noop.record_phase_time("packing", 0.1)
+      noop.record_step_duration(1.0)
+      noop.record_rollout_durations([("e2e", 1.0)])
+      noop.record_token_fates({otel_registry.FATE_EFFECTIVE: 1})
+      noop.close()
+      with self.assertRaisesRegex(ValueError, "Unknown orchestrator phase"):
+        noop.record_phase_time(cast(Any, "bogus_phase"), 0.1)
+      with self.assertRaisesRegex(ValueError, "Unknown token fate"):
+        noop.record_token_fates({cast(Any, "bogus"): 1})
+      with self.assertRaisesRegex(ValueError, "must be >= 0"):
+        noop.record_token_fates({otel_registry.FATE_EFFECTIVE: -2})
+      with self.assertRaisesRegex(
+          ValueError, "Unknown rollout duration segment"
+      ):
+        noop.record_rollout_durations([(cast(Any, "bogus_segment"), 1.0)])
 
 
 if __name__ == "__main__":

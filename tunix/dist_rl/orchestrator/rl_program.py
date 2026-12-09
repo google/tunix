@@ -38,7 +38,7 @@ import os
 import sys
 import threading
 import time
-from typing import Any, TYPE_CHECKING, TypeAlias
+from typing import Any, Literal, TYPE_CHECKING, TypeAlias, get_args
 
 from absl import logging
 import numpy as np
@@ -46,6 +46,8 @@ from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import dispatch_window
 from tunix.dist_rl.common import lineage
 from tunix.dist_rl.common import logging_utils
+from tunix.dist_rl.common import otel_metrics
+from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.common import tagging
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import dataset_utils
@@ -66,6 +68,58 @@ from tunix.utils import trajectory_logger
 
 if TYPE_CHECKING:
   from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
+  from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
+
+# Isolated clock seam for dispatch-blocked timing so tests can advance it
+# without freezing `asyncio`'s event-loop clock (`time.monotonic`).
+_monotonic = time.monotonic
+
+# `train_stage` phases accumulated into both `StepTimes` and OTel (`critique`
+# streams in `critique_stage` before `StepTimes` exists; `packing` is tracked
+# separately in `step_packing_time_sec`).
+_StepTimesPhase: TypeAlias = Literal[
+    "exposed_generation",
+    "policy_training",
+    "reference_logps",
+    "sampler_agreement",
+    "checkpoint",
+    "weight_sync",
+    "routed_experts_fetch",
+]
+_STEP_TIMES_PHASE_ATTRS: Mapping[_StepTimesPhase, str] = {
+    phase: f"{phase}_time" for phase in get_args(_StepTimesPhase)
+}
+
+
+def _filtered_token_fates(
+    group: Sequence[datatypes.TrajectoryItem],
+    filter_reason: str,
+) -> dict[otel_registry.TokenFate, int]:
+  """Maps dropped-group sampled tokens to OTel fates and validates reason."""
+  if filter_reason not in (
+      otel_events.FILTER_REASON_VERSION_WINDOW,
+      otel_events.FILTER_REASON_TIED_REWARDS,
+  ):
+    raise ValueError(
+        f"Unknown filter_reason {filter_reason!r}; expected"
+        f" {otel_events.FILTER_REASON_VERSION_WINDOW!r} or"
+        f" {otel_events.FILTER_REASON_TIED_REWARDS!r}."
+    )
+  is_tied = filter_reason == otel_events.FILTER_REASON_TIED_REWARDS
+  fates: dict[otel_registry.TokenFate, int] = {}
+  for item in group:
+    count = step_telemetry.sampled_tokens(item)
+    if count is None:
+      continue
+    if not is_tied:
+      fate = otel_registry.FATE_FILTERED
+    elif item.is_valid:
+      fate = otel_registry.FATE_ZERO_ADVANTAGE
+    else:
+      fate = otel_registry.FATE_INVALID
+    fates[fate] = fates.get(fate, 0) + count
+  return fates
+
 
 MetricsLogger = metrics_logger_lib.MetricsLogger
 MetricsLoggerOptions = metrics_logger_lib.MetricsLoggerOptions
@@ -608,6 +662,7 @@ class StandardRLProgram(RLProgram):
       use_routed_experts_relay: bool | None = None,
       staging_overcommit_factor: float = 1.0,
       otel_logger_provider: "otel_logs_types.LoggerProvider | None" = None,
+      otel_meter_provider: "otel_api_types.MeterProvider | None" = None,
   ):
     super().__init__()
     self.engine: rl_engine_interface.AbstractRLEngine | None = None
@@ -810,6 +865,14 @@ class StandardRLProgram(RLProgram):
     self.on_step_begin = on_step_begin
     self.on_step_end = on_step_end
     self._in_flight_rollouts = 0
+    # True while `rollout_dispatch_stage` is parked in `DispatchWindow.admit`
+    # waiting for a slot. All reads/writes of `_dispatch_blocked_state` paired
+    # with `_monotonic()` hold `_dispatch_blocked_lock` (O(1), never held across
+    # `await`) so background OTel scrapes read a monotonic (non-decreasing)
+    # total.
+    self._dispatch_waiting = False
+    self._dispatch_blocked_lock = threading.Lock()
+    self._dispatch_blocked_state: tuple[float, float | None] = (0.0, None)
     # The weight sync round the trainer is no longer waiting on, if any. It is
     # the one fact both lags below are derived from: while it is set the
     # trainer is a version ahead of the rollouts (`trainer_policy_version`),
@@ -872,6 +935,42 @@ class StandardRLProgram(RLProgram):
           current_policy_version=lambda: self.trainer_policy_version,
           on_group_filtered=self._on_raw_group_filtered,
       )
+    # Streaming OpenTelemetry metrics for orchestrator queues, dispatch
+    # backpressure, token goodput, rollout segments, and phase durations; a
+    # no-op until `otel_setup.setup_metrics` installs a provider.
+    # `otel_meter_provider` overrides the process-global provider, for tests.
+    self._otel_metrics = otel_metrics.OrchestratorOtelMetrics(
+        mode=self.mode.value,
+        queue_depths_fn=self._live_queue_depths,
+        dispatch_blocked_current_fn=self._current_dispatch_blocked_sec,
+        dispatch_blocked_total_fn=self._total_dispatch_blocked_sec,
+        step_fn=lambda: self._step,
+        meter_provider=otel_meter_provider,
+    )
+
+  def _live_queue_depths(self) -> dict[str, int]:
+    """Returns live active queue counts (`O(1)` FIFO, `O(batches)` ordered)."""
+    return {
+        "raw_partial": self.raw_q.incomplete_buckets_count,
+        "raw_ready": self.raw_q.ready_groups_count,
+        "scored": self.scored_q.pending_groups_count,
+    }
+
+  def _current_dispatch_blocked_sec(self) -> float:
+    """Returns elapsed seconds in an active zero-inflight `admit` wait."""
+    with self._dispatch_blocked_lock:
+      _, blocked_since = self._dispatch_blocked_state
+      if blocked_since is None:
+        return 0.0
+      return max(0.0, _monotonic() - blocked_since)
+
+  def _total_dispatch_blocked_sec(self) -> float:
+    """Returns cumulative zero-inflight `admit` wait seconds."""
+    with self._dispatch_blocked_lock:
+      banked, blocked_since = self._dispatch_blocked_state
+      if blocked_since is None:
+        return banked
+      return banked + max(0.0, _monotonic() - blocked_since)
 
   @property
   def trajectory_store(self) -> trajectory_store_lib.TrajectoryStore | None:
@@ -944,8 +1043,15 @@ class StandardRLProgram(RLProgram):
       *,
       filter_reason: str = otel_events.FILTER_REASON_VERSION_WINDOW,
   ) -> None:
-    """Notifies `dispatch_window`, emits drop lineage, and frees staged refs."""
+    """Notifies dispatch_window, emits OTel telemetry, and frees staged refs."""
+    # Validate unconditionally before mutating dispatch_window or skipping
+    # staged relay ref cleanup, regardless of whether the OTel API imported.
+    fates = _filtered_token_fates(
+        group if self._otel_metrics.enabled else (), filter_reason
+    )
     self.dispatch_window.on_group_filtered(group)
+    if fates:
+      self._otel_metrics.record_token_fates(fates)
     self._otel_event_logs.record_filtered_group(
         group,
         policy_version=self.trainer_policy_version,
@@ -993,6 +1099,7 @@ class StandardRLProgram(RLProgram):
       if self.metrics_logger is not None:
         self.metrics_logger.close()
     finally:
+      self._otel_metrics.close()
       self.reward_manager.close()
 
   async def _resume_from_checkpoint(self) -> None:
@@ -1094,6 +1201,34 @@ class StandardRLProgram(RLProgram):
           policy_version=batch_version,
       )
 
+  def _maybe_start_dispatch_blocked_timer(self) -> None:
+    """Starts the zero-inflight dispatch-wait clock if not already running."""
+    if self._in_flight_rollouts <= 0 and self._dispatch_waiting:
+      with self._dispatch_blocked_lock:
+        banked, since = self._dispatch_blocked_state
+        if since is None:
+          self._dispatch_blocked_state = (banked, _monotonic())
+
+  async def _admit_prompt(self, prompt_id: Hashable) -> bool:
+    """Admits `prompt_id` while timing zero-inflight `DispatchWindow` stalls."""
+    # Trigger: only tick dispatch-blocked timers when `admit()` actually parks
+    # AND zero rollouts are in flight (otherwise rollout workers are still busy
+    # and sawtooth backpressure is normal).
+    if not self.dispatch_window.can_admit:
+      self._dispatch_waiting = True
+      self._maybe_start_dispatch_blocked_timer()
+    try:
+      return await self.dispatch_window.admit(prompt_id)
+    finally:
+      self._dispatch_waiting = False
+      with self._dispatch_blocked_lock:
+        banked, since = self._dispatch_blocked_state
+        if since is not None:
+          self._dispatch_blocked_state = (
+              banked + max(0.0, _monotonic() - since),
+              None,
+          )
+
   async def rollout_dispatch_stage(self) -> None:
     """Stage 1A: Dispatches rollout requests across workers asynchronously.
 
@@ -1127,7 +1262,7 @@ class StandardRLProgram(RLProgram):
         if pending and not self.dispatch_window.can_admit:
           await self._dispatch_wave(pending)
           pending = []
-        if await self.dispatch_window.admit(prompt_id):
+        if await self._admit_prompt(prompt_id):
           coordinates = tagging.prompt_coordinates(
               prompt_idx, self.full_batch_size
           )
@@ -1159,6 +1294,7 @@ class StandardRLProgram(RLProgram):
         completed = await self.engine.poll_rollouts()
         if isinstance(completed, list) and completed:
           self._in_flight_rollouts -= len(completed)
+          self._maybe_start_dispatch_blocked_timer()
           for item in completed:
             await self.raw_q.put(item)
     finally:
@@ -1252,6 +1388,9 @@ class StandardRLProgram(RLProgram):
             rewards, [item.is_valid for item in group]
         )
     ):
+      self._otel_metrics.record_phase_time(
+          "critique", time.monotonic() - critique_start
+      )
       return None
     payloads = payload_builder.create_trainer_payloads(
         group,
@@ -1268,7 +1407,9 @@ class StandardRLProgram(RLProgram):
         for src_item, payload, reward_val in zip(group, payloads, rewards)
     ]
     critique_time_s = time.monotonic() - critique_start
+    self._otel_metrics.record_phase_time("critique", critique_time_s)
     self._otel_event_logs.record_scored_group(items, rewards)
+    self._record_scored_group_otel_metrics(items, payloads)
     return ScoredGroup(
         payloads=tuple(payloads),
         items=tuple(items),
@@ -1277,6 +1418,46 @@ class StandardRLProgram(RLProgram):
         critique_time_s=critique_time_s,
         reward_log_metrics=group_reward_log_metrics,
     )
+
+  def _record_scored_group_otel_metrics(
+      self,
+      items: Sequence[datatypes.TrajectoryItem],
+      payloads: Sequence[datatypes.RLTrainerPayload],
+  ) -> None:
+    """Streams token fates and rollout duration segments on group critique."""
+    if not self._otel_metrics.enabled:
+      return
+    self._otel_metrics.record_token_fates(
+        step_telemetry.classify_scored_tokens(items, payloads)
+    )
+    facts = [step_telemetry.RolloutFacts.of(item) for item in items]
+    self._otel_metrics.record_rollout_durations(
+        step_telemetry.rollout_duration_segments(facts)
+    )
+
+  def _record_phase_time(
+      self,
+      step_times: step_telemetry.StepTimes,
+      phase: _StepTimesPhase,
+      duration_sec: float,
+  ) -> None:
+    """Accumulates a `train_stage` phase into both `StepTimes` and OTel."""
+    attr = _STEP_TIMES_PHASE_ATTRS[phase]
+    setattr(step_times, attr, getattr(step_times, attr) + duration_sec)
+    self._otel_metrics.record_phase_time(phase, duration_sec)
+
+  @contextlib.contextmanager
+  def _time_phase(
+      self,
+      step_times: step_telemetry.StepTimes,
+      phase: _StepTimesPhase,
+  ) -> Iterator[None]:
+    """Times a `train_stage` phase on normal exit and records it."""
+    # Validate `phase` before entering the timed block so typos fail early.
+    _ = _STEP_TIMES_PHASE_ATTRS[phase]
+    start = time.monotonic()
+    yield
+    self._record_phase_time(step_times, phase, time.monotonic() - start)
 
   def _drop_tied_group(self, group: list[datatypes.TrajectoryItem]) -> None:
     """Drops a tied-reward group so a replacement prompt can be dispatched.
@@ -1598,8 +1779,9 @@ class StandardRLProgram(RLProgram):
     advantage_abs_mean = (
         float(np.mean(np.abs(step_advantages))) if step_advantages else 0.0
     )
+    zero_atol = step_telemetry.ZERO_ADVANTAGE_ATOL
     advantage_nonzero_frac = (
-        float(np.mean(np.abs(step_advantages) > 1e-8))
+        float(np.mean(np.abs(step_advantages) > zero_atol))
         if step_advantages
         else 0.0
     )
@@ -1907,15 +2089,13 @@ class StandardRLProgram(RLProgram):
   async def _iter_group_microbatches(
       self,
       payloads: list[datatypes.RLTrainerPayload] | None,
-      step_times: step_telemetry.StepTimes,
-  ) -> AsyncIterator[tuple[batch_assembly.AssembledBatch, float]]:
-    """Yields `(microbatch, pack_dt)` without retaining suspended frame refs."""
+  ) -> AsyncIterator[tuple[batch_assembly.AssembledBatch, float, float]]:
+    """Yields `(microbatch, pack_dt, fetch_dt)` without retaining frame refs."""
     if self._relay is not None:
       async for item in self._relay.iter_planned_microbatches(
           assembler=self.assembler,
           lock=self._assembler_lock,
           payloads=payloads,
-          step_times=step_times,
       ):
         yield item
       return
@@ -1939,7 +2119,7 @@ class StandardRLProgram(RLProgram):
         break
       ready = [mb]
       del mb
-      yield ready.pop(), pack_dt
+      yield ready.pop(), pack_dt, 0.0
 
   @property
   def trainer_policy_version(self) -> int:
@@ -2068,7 +2248,8 @@ class StandardRLProgram(RLProgram):
       task = pending_trains.popleft()
       step_result, start_mono, end_mono = await task
       effective_start = max(start_mono, last_train_end_mono)
-      step_times.policy_training_time += max(0.0, end_mono - effective_start)
+      train_dt = max(0.0, end_mono - effective_start)
+      self._record_phase_time(step_times, "policy_training", train_dt)
       last_train_end_mono = max(last_train_end_mono, end_mono)
 
     async def _drain_pending_trains() -> None:
@@ -2116,21 +2297,20 @@ class StandardRLProgram(RLProgram):
               and step_result.get("train_step") is not None
           ):
             optimizer_step = int(step_result["train_step"])
-          checkpoint_start = time.monotonic()
-          await self.engine.save_checkpoint(
-              role=datatypes.Role.ACTOR,
-              metadata={
-                  "step": optimizer_step,
-                  "global_step": self.step + 1,
-                  "policy_version": self.trainer_policy_version + 1,
-                  "num_rollouts": num_rollouts,
-                  "num_microbatches": num_microbatches,
-                  **self.dispatch_window.checkpoint_metadata(
-                      uncommitted_groups
-                  ),
-              },
-          )
-          step_times.checkpoint_time += time.monotonic() - checkpoint_start
+          with self._time_phase(step_times, "checkpoint"):
+            await self.engine.save_checkpoint(
+                role=datatypes.Role.ACTOR,
+                metadata={
+                    "step": optimizer_step,
+                    "global_step": self.step + 1,
+                    "policy_version": self.trainer_policy_version + 1,
+                    "num_rollouts": num_rollouts,
+                    "num_microbatches": num_microbatches,
+                    **self.dispatch_window.checkpoint_metadata(
+                        uncommitted_groups
+                    ),
+                },
+            )
           checkpoint_saved = True
 
         async def _prepare_and_enqueue_train(
@@ -2154,26 +2334,23 @@ class StandardRLProgram(RLProgram):
                   "datatypes.RLTrainerPayload microbatches; got "
                   f"{type(batch).__name__}."
               )
-            reference_start = time.monotonic()
-            ref_req = datatypes.LogprobsRequest(
-                request_id="reference_logps",
-                prompt_tokens=batch.prompt_ids,
-                completion_tokens=batch.completion_ids,
-                temperature=self._rollout_temperature,
-                model_role="reference",
-                segment_ids=batch.segment_ids,
-                segment_positions=batch.segment_positions,
-                metadata=batch_lineage_meta,
-                token_mask=batch_assembly.batch_token_mask(batch),
-            )
-            ref_logps = await self.engine.per_token_logps(
-                datatypes.Role.REFERENCE,
-                items=ref_req,
-            )
-            del ref_req
-            step_times.reference_logps_time += (
-                time.monotonic() - reference_start
-            )
+            with self._time_phase(step_times, "reference_logps"):
+              ref_req = datatypes.LogprobsRequest(
+                  request_id="reference_logps",
+                  prompt_tokens=batch.prompt_ids,
+                  completion_tokens=batch.completion_ids,
+                  temperature=self._rollout_temperature,
+                  model_role="reference",
+                  segment_ids=batch.segment_ids,
+                  segment_positions=batch.segment_positions,
+                  metadata=batch_lineage_meta,
+                  token_mask=batch_assembly.batch_token_mask(batch),
+              )
+              ref_logps = await self.engine.per_token_logps(
+                  datatypes.Role.REFERENCE,
+                  items=ref_req,
+              )
+              del ref_req
             batch = batch_assembly.with_ref_per_token_logps(batch, ref_logps)
           if (
               isinstance(batch, datatypes.RLTrainerPayload)
@@ -2182,13 +2359,10 @@ class StandardRLProgram(RLProgram):
               and not self.can_fuse_agreement_in_loss
           ):
             await _drain_pending_trains()
-            agreement_start = time.monotonic()
-            batch = await self._apply_sampler_trainer_agreement(
-                batch, step_sampler_agreement
-            )
-            step_times.sampler_agreement_time += (
-                time.monotonic() - agreement_start
-            )
+            with self._time_phase(step_times, "sampler_agreement"):
+              batch = await self._apply_sampler_trainer_agreement(
+                  batch, step_sampler_agreement
+              )
 
           num_microbatches += 1
           step_padding_stats.append(mb.padding_stats)
@@ -2218,9 +2392,8 @@ class StandardRLProgram(RLProgram):
           )
 
         while groups_consumed < self.full_batch_size:
-          wait_start = time.monotonic()
-          scored_group = await _next_scored_group()
-          step_times.exposed_generation_time += time.monotonic() - wait_start
+          with self._time_phase(step_times, "exposed_generation"):
+            scored_group = await _next_scored_group()
           had_scored_items = scored_group is not None
           payloads: list[datatypes.RLTrainerPayload] | None = None
           if scored_group is not None:
@@ -2273,10 +2446,14 @@ class StandardRLProgram(RLProgram):
             num_rollouts += len(group_items)
             del group_items
 
-          mb_iter = self._iter_group_microbatches(payloads, step_times)
+          mb_iter = self._iter_group_microbatches(payloads)
           payloads = None
-          async for mb, pack_dt in mb_iter:
+          async for mb, pack_dt, fetch_dt in mb_iter:
             step_packing_time_sec += pack_dt
+            self._otel_metrics.record_phase_time("packing", pack_dt)
+            self._record_phase_time(
+                step_times, "routed_experts_fetch", fetch_dt
+            )
             await _drain_pending_prep()
             is_final_batch = mb.is_final_batch
             if is_final_batch:
@@ -2348,10 +2525,9 @@ class StandardRLProgram(RLProgram):
           # Charged here is only the time the trainer is held: the previous
           # round still closing (at most one is in flight) plus this round up
           # to its weights being staged, or to its commit when on-policy.
-          sync_start = time.monotonic()
-          await self._join_inflight_sync()
-          await self._start_weight_sync()
-          step_times.weight_sync_time += time.monotonic() - sync_start
+          with self._time_phase(step_times, "weight_sync"):
+            await self._join_inflight_sync()
+            await self._start_weight_sync()
 
         # Before `commit()`, which will eventually take ownership of the groups.
         generation_metrics = _generation_metrics(uncommitted_groups)
@@ -2375,6 +2551,7 @@ class StandardRLProgram(RLProgram):
 
         step_time_sec = time.monotonic() - step_start_time
         step_end_unix_s = time.time()
+        self._otel_metrics.record_step_duration(step_time_sec)
 
         tied_dropped_groups_count = self._tied_dropped_groups_count
         tied_dropped_trajectories_count = self._tied_dropped_trajectories_count

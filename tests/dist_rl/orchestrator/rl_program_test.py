@@ -24,13 +24,18 @@ from unittest import mock
 import weakref
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from flax import nnx
 import metrax.logging as metrax_logging
 import numpy as np
 from opentelemetry.sdk import _logs as sdk_logs
+from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk._logs import export as sdk_logs_export
+from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import lineage
+from tunix.dist_rl.common import otel_metrics
+from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import distributed_rl_engine
 from tunix.dist_rl.orchestrator import otel_events
@@ -40,6 +45,7 @@ from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import step_telemetry
 from tunix.dist_rl.orchestrator import worker_registry
+from tunix.dist_rl.testing import otel_testing
 from tunix.dist_rl.testing import worker_registry_testing
 from tunix.dist_rl.trajectory import in_memory_store
 from tunix.dist_rl.worker import inference_worker as exp_inference_worker
@@ -282,7 +288,7 @@ def _dispatched_prompts(mock_engine: Any) -> list[Any]:
   )
 
 
-class RLProgramTest(absltest.TestCase):
+class RLProgramTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -8243,7 +8249,7 @@ class RLProgramTest(absltest.TestCase):
                   "num_generations": 999,
                   "routed_experts": "ignored",
                   "env_config": {"id": 1},
-                  "lineage": "ignored",
+                  "lineage": lineage.LineageContext(tracking_id="ignored"),
                   "trajectory_rewards": [999.0],
                   "only_on_first": "dropped",
               },
@@ -8272,7 +8278,7 @@ class RLProgramTest(absltest.TestCase):
                   "num_generations": 999,
                   "routed_experts": "ignored",
                   "env_config": {"id": 1},
-                  "lineage": "ignored",
+                  "lineage": lineage.LineageContext(tracking_id="ignored"),
                   "trajectory_rewards": [999.0],
               },
           ),
@@ -8589,6 +8595,9 @@ class RLProgramTest(absltest.TestCase):
           mini_batch_size=1,
           max_packed_len=16,
       )
+      reader = sdk_metrics_export.InMemoryMetricReader()
+      provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+      self.addCleanup(provider.shutdown)
       program = self._create_program(
           dataset=["prompt_data_0"],
           max_steps=1,
@@ -8600,6 +8609,7 @@ class RLProgramTest(absltest.TestCase):
           rollout_returns_routed_experts=True,
           max_staleness=2,
           max_version_span=1,
+          otel_meter_provider=provider,
       )
       try:
         await program.run_async(self.mock_engine)
@@ -8644,6 +8654,18 @@ class RLProgramTest(absltest.TestCase):
             program.metrics_logger.metric_exists(
                 "perf", "routed_experts_fetch_time", "train"
             )
+        )
+        _, collected = otel_testing.collect_metric_kinds_and_points(reader)
+        phases = otel_testing.points_by_attr(
+            collected, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
+        )
+        self.assertIn("routed_experts_fetch", phases)
+        self.assertGreater(phases["routed_experts_fetch"], 0.0)
+        self.assertAlmostEqual(
+            phases["routed_experts_fetch"],
+            program.metrics_logger.get_metric(
+                "perf", "routed_experts_fetch_time", "train"
+            ),
         )
       finally:
         program.close()
@@ -9000,7 +9022,6 @@ class RLProgramTest(absltest.TestCase):
           )
       )
       lock = threading.Lock()
-      step_times = step_telemetry.StepTimes()
 
       def _item(ref: datatypes.RoutedExpertsRef) -> datatypes.RLTrainerPayload:
         return datatypes.RLTrainerPayload(
@@ -9015,11 +9036,10 @@ class RLProgramTest(absltest.TestCase):
       # Partial group (`2 < 4` rollouts per update) holds back streaming tail.
       emitted = [
           mb
-          async for mb, _ in relay.iter_planned_microbatches(
+          async for mb, _, _ in relay.iter_planned_microbatches(
               assembler=asm,
               lock=lock,
               payloads=[_item(ref0), _item(ref1)],
-              step_times=step_times,
           )
       ]
       self.assertEmpty(emitted)
@@ -9028,11 +9048,10 @@ class RLProgramTest(absltest.TestCase):
       # `_rollouts_since_update` so a subsequent group starts cleanly at 0.
       flushed = [
           mb
-          async for mb, _ in relay.iter_planned_microbatches(
+          async for mb, _, _ in relay.iter_planned_microbatches(
               assembler=asm,
               lock=lock,
               payloads=None,
-              step_times=step_times,
           )
       ]
       self.assertLen(flushed, 1)
@@ -9092,7 +9111,6 @@ class RLProgramTest(absltest.TestCase):
             assembler=asm,
             lock=threading.Lock(),
             payloads=[_item(ref0), _item(ref1)],
-            step_times=step_telemetry.StepTimes(),
         ):
           pass
       await relay.flush_releases()
@@ -9150,11 +9168,10 @@ class RLProgramTest(absltest.TestCase):
 
       emitted = [
           mb
-          async for mb, _ in relay.iter_planned_microbatches(
+          async for mb, _, _ in relay.iter_planned_microbatches(
               assembler=asm,
               lock=threading.Lock(),
               payloads=[_item(ref0), _item(ref1)],
-              step_times=step_telemetry.StepTimes(),
           )
       ]
       self.assertLen(emitted, 1)
@@ -9845,6 +9862,809 @@ class RLProgramTest(absltest.TestCase):
         program.close()
 
     asyncio.run(_run())
+
+  def test_train_stage_exports_otel_step_metrics(self):
+    """Exports step, queue, phase, token-fate, and rollout-duration metrics."""
+
+    async def _run():
+      self.mock_create_trainer_payloads.side_effect = (
+          self._orig_create_trainer_payloads
+      )
+      reader = sdk_metrics_export.InMemoryMetricReader()
+      provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+      self.addCleanup(provider.shutdown)
+      program = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=3,
+              use_rollout_logps=False,
+              beta=0.0,
+              reward_mode="env",
+          ),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          dataset=[],
+          max_steps=2,
+          reward_fns=[],
+          assembler=batch_assembly.SequencePackedBatchAssembler(
+              batch_size=1,
+              num_generations=3,
+              mini_batch_size=1,
+              max_packed_len=32,
+          ),
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              train_micro_batch_size=1,
+              max_seq_token_per_tpu=32,
+              max_response_length=1024,
+          ),
+          otel_meter_provider=provider,
+      )
+      self.addCleanup(program.close)
+      program.engine = self.mock_engine
+
+      def _rollout(prompt_id, group_index, reward, *, is_valid=True):
+        # Two assistant turns of two sampled tokens around one environment
+        # token; the last sampled token is outside the loss mask, so a valid
+        # rollout has 3 loss tokens of 4 sampled.
+        return datatypes.TrajectoryItem(
+            prompt_id=prompt_id,
+            group_index=group_index,
+            is_valid=is_valid,
+            metadata={
+                "lineage": lineage.LineageContext(
+                    tracking_id=f"{prompt_id}-{group_index}",
+                    events=[
+                        lineage.LineageEvent(
+                            component="engine.dispatch",
+                            operation="rollout",
+                            timestamp_s=10.0,
+                        ),
+                        lineage.LineageEvent(
+                            component="worker.received",
+                            operation="generate",
+                            timestamp_s=10.5,
+                            attributes={"worker_id": "rollout-0"},
+                        ),
+                        lineage.LineageEvent(
+                            component="worker.rollout",
+                            operation="generate",
+                            timestamp_s=12.0 + group_index,
+                            attributes={
+                                "worker_id": "rollout-0",
+                                "execution_time_s": 1.0,
+                            },
+                        ),
+                    ],
+                )
+            },
+            traj={
+                "policy_versions": [0],
+                "trajectory_reward": reward,
+                "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                "conversation_text": [
+                    {"role": "user", "content": "task"},
+                    {"role": "assistant", "content": "answer"},
+                ],
+                "prompt_tokens": np.array([1, 2], dtype=np.int32),
+                "conversation_tokens": np.array(
+                    [3, 4, 5, 6, 7], dtype=np.int32
+                ),
+                "conversation_masks": np.array(
+                    [1, 1, 0, 1, 0], dtype=np.float32
+                ),
+                "assistant_turn_lengths": [2, 2],
+            },
+        )
+
+      # Trigger a live staleness drop through `raw_q.put()` BEFORE `train_stage`
+      # runs, verifying immediate streaming emission with zero step-end wait.
+      program.policy_version = 1
+      for g_idx in range(3):
+        await program.raw_q.put(_rollout("p_stale", g_idx, 1.0))
+      program.policy_version = 0
+
+      _, pre_step_points = otel_testing.collect_metric_kinds_and_points(reader)
+      self.assertEqual(
+          {
+              a["fate"]: v
+              for a, v in pre_step_points[
+                  otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC.name
+              ]
+          }["filtered"],
+          12,
+      )
+      self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 0.0, "raw_ready": 0.0, "scored": 0.0},
+      )
+      self.assertEqual(
+          pre_step_points[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
+          [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 0.0)],
+      )
+
+      for item in (
+          _rollout("p0", 0, 1.0),
+          _rollout("p0", 1, 1.0),
+          _rollout("p0", 2, 1.0, is_valid=False),
+          _rollout("p1", 0, 1.0),
+          _rollout("p1", 1, 0.0),
+          _rollout("p1", 2, 1.0),
+      ):
+        await program.raw_q.put(item)
+      await program.raw_q.close()
+      await program.critique_stage()
+      await program.train_stage()
+
+      # Read observable metrics before `close()` detaches live callbacks.
+      _, collected = otel_testing.collect_metric_kinds_and_points(reader)
+      raw_metrics = otel_testing.collect_metrics(reader)
+      program.close()
+      _, after_close = otel_testing.collect_metric_kinds_and_points(reader)
+      self.assertNotIn(otel_registry.ORCHESTRATOR_STEP_SPEC.name, after_close)
+
+      fates = {
+          a["fate"]: v
+          for a, v in collected[otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC.name]
+      }
+      self.assertEqual(
+          fates,
+          {
+              "zero_advantage": 6,
+              "effective": 9,
+              "loss_masked": 5,
+              "invalid": 4,
+              "filtered": 12,
+          },
+      )
+      self.assertEqual(
+          collected[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
+          [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 2.0)],
+      )
+      phase_names = set(
+          otel_testing.points_by_attr(
+              collected, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
+          )
+      )
+      self.assertContainsSubset(
+          {
+              "exposed_generation",
+              "critique",
+              "packing",
+              "policy_training",
+              "checkpoint",
+              "weight_sync",
+          },
+          phase_names,
+      )
+      self.assertNotIn("routed_experts_fetch", phase_names)
+      step_dur = raw_metrics[otel_registry.ORCHESTRATOR_STEP_DURATION_SPEC.name]
+      self.assertLen(step_dur, 1)
+      self.assertEqual(step_dur[0][1], 2)
+      rollout_dur = {
+          a["segment"]: (cnt, float(total))
+          for total, cnt, a in raw_metrics[
+              otel_registry.ORCHESTRATOR_ROLLOUT_DURATION_SPEC.name
+          ]
+      }
+      self.assertEqual(
+          rollout_dur,
+          {
+              otel_registry.SEGMENT_E2E: (6, 18.0),
+              otel_registry.SEGMENT_DISPATCH_DELAY: (6, 3.0),
+              otel_registry.SEGMENT_QUEUE_WAIT: (6, 9.0),
+              otel_registry.SEGMENT_GROUP_STRAGGLER: (2, 4.0),
+          },
+      )
+      self.assertNotIn("tunix.rewards.mean", collected)
+      self.assertNotIn("tunix.actor.loss", collected)
+
+    asyncio.run(_run())
+
+  def _read_queue_groups(
+      self, reader: sdk_metrics_export.InMemoryMetricReader
+  ) -> dict[str, float]:
+    _, points = otel_testing.collect_metric_kinds_and_points(reader)
+    raw_pts = points[otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC.name]
+    self.assertLen(raw_pts, 3)
+    return otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC, "queue"
+    )
+
+  def test_tied_reward_drop_splits_invalid_tokens_from_zero_advantage(self):
+    """Tied-reward drops classify invalid tokens as `invalid`."""
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+    program = rl_program.StandardRLProgram(
+        algo_config=algorithm_config.GRPOConfig(
+            num_generations=3,
+            use_rollout_logps=False,
+            beta=0.0,
+            reward_mode="env",
+            drop_zero_variance_groups=True,
+        ),
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
+        dataset=[],
+        max_steps=1,
+        reward_fns=[],
+        assembler=batch_assembly.SequencePackedBatchAssembler(
+            batch_size=1,
+            num_generations=3,
+            mini_batch_size=1,
+            max_packed_len=32,
+        ),
+        batch_config=batch_assembly.BatchConfig(
+            mini_batch_size=1,
+            train_micro_batch_size=1,
+            max_seq_token_per_tpu=32,
+            max_response_length=1024,
+        ),
+        otel_meter_provider=provider,
+    )
+    self.addCleanup(program.close)
+    tied_group = [
+        datatypes.TrajectoryItem(
+            prompt_id="p_tied",
+            group_index=0,
+            is_valid=True,
+            traj={"assistant_turn_lengths": [4]},
+        ),
+        datatypes.TrajectoryItem(
+            prompt_id="p_tied",
+            group_index=1,
+            is_valid=True,
+            traj={"assistant_turn_lengths": [5]},
+        ),
+        datatypes.TrajectoryItem(
+            prompt_id="p_tied",
+            group_index=2,
+            is_valid=False,
+            traj={"assistant_turn_lengths": [3]},
+        ),
+    ]
+    program._drop_tied_group(tied_group)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(reader)
+    fates = otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC, "fate"
+    )
+    self.assertEqual(fates["zero_advantage"], 9.0)
+    self.assertEqual(fates["invalid"], 3.0)
+    self.assertEqual(fates["filtered"], 0.0)
+
+  def test_filtered_token_fates_and_unknown_reason_fails_early(self):
+    """Maps both drop reasons and raises before mutating state on unknown."""
+    group = [
+        datatypes.TrajectoryItem(
+            prompt_id="p0",
+            group_index=0,
+            is_valid=True,
+            traj={"assistant_turn_lengths": [4, 1]},
+        ),
+        datatypes.TrajectoryItem(
+            prompt_id="p0",
+            group_index=1,
+            is_valid=False,
+            traj={"assistant_turn_lengths": [3]},
+        ),
+        datatypes.TrajectoryItem(prompt_id="p0", group_index=2, traj={}),
+    ]
+    self.assertEqual(
+        rl_program._filtered_token_fates(
+            group, otel_events.FILTER_REASON_VERSION_WINDOW
+        ),
+        {otel_registry.FATE_FILTERED: 8},
+    )
+    self.assertEqual(
+        rl_program._filtered_token_fates(
+            group, otel_events.FILTER_REASON_TIED_REWARDS
+        ),
+        {otel_registry.FATE_ZERO_ADVANTAGE: 5, otel_registry.FATE_INVALID: 3},
+    )
+    with mock.patch.object(otel_metrics, "otel_api", None):
+      program = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=3,
+              use_rollout_logps=False,
+              beta=0.0,
+              reward_mode="env",
+          ),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          dataset=[],
+          max_steps=1,
+          reward_fns=[],
+          assembler=batch_assembly.SequencePackedBatchAssembler(
+              batch_size=1,
+              num_generations=3,
+              mini_batch_size=1,
+              max_packed_len=32,
+          ),
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              train_micro_batch_size=1,
+              max_seq_token_per_tpu=32,
+              max_response_length=1024,
+          ),
+      )
+      self.addCleanup(program.close)
+      program.dispatch_window = mock.create_autospec(
+          program.dispatch_window, instance=True
+      )
+      program._relay = mock.create_autospec(
+          relay_coordinator.RelayCoordinator, instance=True
+      )
+      with self.assertRaisesRegex(ValueError, "Unknown filter_reason"):
+        program._on_raw_group_filtered(group, filter_reason="bogus_reason")
+      program.dispatch_window.on_group_filtered.assert_not_called()
+      program._relay.release_dropped_refs.assert_not_called()
+
+  def _read_dispatch_blocked(
+      self, reader: sdk_metrics_export.InMemoryMetricReader
+  ) -> tuple[float, float]:
+    _, points = otel_testing.collect_metric_kinds_and_points(reader)
+    cur_pts = points[
+        otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_CURRENT_SPEC.name
+    ]
+    tot_pts = points[
+        otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_TOTAL_SPEC.name
+    ]
+    self.assertLen(cur_pts, 1)
+    self.assertLen(tot_pts, 1)
+    return float(cur_pts[0][1]), float(tot_pts[0][1])
+
+  async def _wait_until(self, pred, *, max_ticks: int = 50) -> None:
+    for _ in range(max_ticks):
+      if pred():
+        return
+      await asyncio.sleep(0)
+    self.fail("Condition did not become true within bounded event ticks.")
+
+  def test_dispatch_blocked_otel_only_ticks_when_zero_inflight_rollouts(self):
+    """Blocked timers stay 0 while rollouts run and tick once empty."""
+
+    async def _run():
+      now_s = [100.0]
+      reader = sdk_metrics_export.InMemoryMetricReader()
+      provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+      self.addCleanup(provider.shutdown)
+      program = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=2,
+              use_rollout_logps=False,
+              beta=0.0,
+              reward_mode="env",
+          ),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          dataset=[
+              {"prompt_id": "p0", "prompt": "a"},
+              {"prompt_id": "p1", "prompt": "b"},
+          ],
+          max_steps=2,
+          max_staleness=0,
+          reward_fns=[],
+          assembler=batch_assembly.SequencePackedBatchAssembler(
+              batch_size=1,
+              num_generations=2,
+              mini_batch_size=1,
+              max_packed_len=32,
+          ),
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              train_micro_batch_size=1,
+              max_seq_token_per_tpu=32,
+              max_response_length=1024,
+          ),
+          otel_meter_provider=provider,
+      )
+      dispatched: list[int] = []
+      wave0_sent = asyncio.Event()
+      wave1_sent = asyncio.Event()
+      release_p0 = asyncio.Event()
+      release_p1 = asyncio.Event()
+
+      async def _dispatch_rollouts(prompts, **_kwargs):
+        dispatched.append(len(prompts))
+        if len(dispatched) == 1:
+          wave0_sent.set()
+        else:
+          wave1_sent.set()
+
+      poll_calls = [0]
+
+      async def _poll_rollouts():
+        poll_calls[0] += 1
+        if poll_calls[0] == 1:
+          await release_p0.wait()
+          return [
+              datatypes.TrajectoryItem(
+                  prompt_id="p0",
+                  group_index=g,
+                  traj={"policy_versions": [0]},
+              )
+              for g in range(2)
+          ]
+        await release_p1.wait()
+        return [
+            datatypes.TrajectoryItem(
+                prompt_id="p1",
+                group_index=g,
+                traj={"policy_versions": [1]},
+            )
+            for g in range(2)
+        ]
+
+      self.mock_engine.dispatch_rollouts = mock.AsyncMock(
+          side_effect=_dispatch_rollouts
+      )
+      self.mock_engine.poll_rollouts = mock.AsyncMock(
+          side_effect=_poll_rollouts
+      )
+      program.engine = self.mock_engine
+
+      with mock.patch.object(
+          rl_program, "_monotonic", side_effect=lambda: now_s[0]
+      ):
+        dispatch_task = asyncio.create_task(program.rollout_dispatch_stage())
+        poll_task = asyncio.create_task(program.polling_stage())
+        await wave0_sent.wait()
+        await self._wait_until(lambda: program._dispatch_waiting)
+        self.assertEqual(program._in_flight_rollouts, 2)
+
+        # 20s elapse while p0 is still running on workers -> blocked stays 0.
+        now_s[0] = 120.0
+        self.assertEqual(self._read_dispatch_blocked(reader), (0.0, 0.0))
+
+        # p0 completes at t=120s -> in_flight drops to 0 while admit() is still
+        # parked; timer starts ticking at t=120s (not t=100s).
+        release_p0.set()
+        await self._wait_until(lambda: program._in_flight_rollouts == 0)
+
+        # Mid-stall at t=135s: both current and observable total tick live to
+        # 15s (keeping ALIGN_RATE bounded in [0, 1] during long stalls).
+        now_s[0] = 135.0
+        self.assertEqual(self._read_dispatch_blocked(reader), (15.0, 15.0))
+
+        # Releasing the dispatch window banks 15s monotonically and resets cur.
+        program._step += 1
+        program.dispatch_window.release()
+        await wave1_sent.wait()
+        self.assertEqual(self._read_dispatch_blocked(reader), (0.0, 15.0))
+
+        release_p1.set()
+        await asyncio.gather(dispatch_task, poll_task)
+        now_s[0] = 150.0
+        self.assertEqual(self._read_dispatch_blocked(reader), (0.0, 15.0))
+      program.close()
+
+    asyncio.run(_run())
+
+  def test_dispatch_blocked_ticks_from_admit_entry_when_already_zero_inflight(
+      self,
+  ):
+    """Admit-entry branch ticks when window is full and in-flight is 0."""
+
+    async def _run():
+      now_s = [200.0]
+      reader = sdk_metrics_export.InMemoryMetricReader()
+      provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+      self.addCleanup(provider.shutdown)
+      program = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=2,
+              use_rollout_logps=False,
+              beta=0.0,
+              reward_mode="env",
+          ),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          dataset=[],
+          max_steps=2,
+          max_staleness=0,
+          reward_fns=[],
+          assembler=batch_assembly.SequencePackedBatchAssembler(
+              batch_size=1,
+              num_generations=2,
+              mini_batch_size=1,
+              max_packed_len=32,
+          ),
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              train_micro_batch_size=1,
+              max_seq_token_per_tpu=32,
+              max_response_length=1024,
+          ),
+          otel_meter_provider=provider,
+      )
+      self.addCleanup(program.close)
+      program.engine = self.mock_engine
+
+      with mock.patch.object(
+          rl_program, "_monotonic", side_effect=lambda: now_s[0]
+      ):
+        # Claim the single slot so `can_admit` is False while in-flight is 0.
+        self.assertTrue(await program._admit_prompt("p0"))
+        self.assertEqual(program._in_flight_rollouts, 0)
+        self.assertEqual(self._read_dispatch_blocked(reader), (0.0, 0.0))
+
+        admit_task = asyncio.create_task(program._admit_prompt("p1"))
+        await self._wait_until(lambda: program._dispatch_waiting)
+
+        now_s[0] = 212.5
+        self.assertEqual(self._read_dispatch_blocked(reader), (12.5, 12.5))
+
+        program._step += 1
+        program.dispatch_window.release()
+        self.assertTrue(await admit_task)
+        self.assertFalse(program._dispatch_waiting)
+        self.assertEqual(self._read_dispatch_blocked(reader), (0.0, 12.5))
+
+        # Second stall accumulates monotonically on top of banked 12.5s.
+        admit_task_2 = asyncio.create_task(program._admit_prompt("p2"))
+        await self._wait_until(lambda: program._dispatch_waiting)
+        now_s[0] = 220.0
+        self.assertEqual(self._read_dispatch_blocked(reader), (7.5, 20.0))
+        program._step += 1
+        program.dispatch_window.release()
+        self.assertTrue(await admit_task_2)
+        self.assertEqual(self._read_dispatch_blocked(reader), (0.0, 20.0))
+
+    asyncio.run(_run())
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="trajectory_completion",
+          group_order=rl_program.GroupOrder.TRAJECTORY_COMPLETION,
+      ),
+      dict(
+          testcase_name="prompt_arrival",
+          group_order=rl_program.GroupOrder.PROMPT_ARRIVAL,
+      ),
+  )
+  def test_queue_groups_otel_reports_nonzero_depths(
+      self, group_order: rl_program.GroupOrder
+  ):
+    """Queue gauge tracks live raw_partial, raw_ready, and scored counts."""
+
+    async def _run():
+      def _create_payloads(group, rewards=None, **kwargs):
+        del group, kwargs
+        return [
+            datatypes.RLTrainerPayload(
+                prompt_ids=np.array([idx, idx], dtype=np.int32),
+                prompt_mask=np.array([1, 1], dtype=np.int32),
+                completion_ids=np.array([3, 4], dtype=np.int32),
+                completion_mask=np.array([1, 1], dtype=np.int32),
+                advantages=np.array([r, r], dtype=np.float32),
+            )
+            for idx, r in enumerate(rewards)
+        ]
+
+      self.mock_create_trainer_payloads.side_effect = _create_payloads
+      reader = sdk_metrics_export.InMemoryMetricReader()
+      provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+      self.addCleanup(provider.shutdown)
+      self.algo_config.num_generations = 2
+      self.algo_config.reward_mode = "env"
+      self.algo_config.temperature = None
+      program = rl_program.StandardRLProgram(
+          algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          batch_config=self.batch_config,
+          dataset=["p0", "p1"],
+          batch_size=1,
+          reward_fns=[],
+          group_order=group_order,
+          otel_meter_provider=provider,
+      )
+      self.addCleanup(program.close)
+      program.engine = self.mock_engine
+
+      def _raw_item(pid, batch_idx, g_idx, reward):
+        return datatypes.TrajectoryItem(
+            prompt_id=pid,
+            group_index=g_idx,
+            start_step=0,
+            traj={
+                **_scored_traj(reward),
+                "conversation_text": [
+                    {"role": "user", "content": pid},
+                    {"role": "assistant", "content": "answer"},
+                ],
+            },
+            metadata={"batch_idx": batch_idx},
+        )
+
+      self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 0.0, "raw_ready": 0.0, "scored": 0.0},
+      )
+      await program.raw_q.put(_raw_item("p0", 0, 0, 1.0))
+      self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 1.0, "raw_ready": 0.0, "scored": 0.0},
+      )
+      await program.raw_q.put(_raw_item("p0", 0, 1, 2.0))
+      await program.raw_q.put(_raw_item("p1", 1, 0, 1.0))
+      self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 1.0, "raw_ready": 1.0, "scored": 0.0},
+      )
+      await program.raw_q.put(_raw_item("p1", 1, 1, 2.0))
+      self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 0.0, "raw_ready": 2.0, "scored": 0.0},
+      )
+      await program.raw_q.close()
+      await program.critique_stage()
+      self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 0.0, "raw_ready": 0.0, "scored": 2.0},
+      )
+
+    asyncio.run(_run())
+
+  def test_dispatch_blocked_total_is_monotonic_across_concurrent_scrape(self):
+    """Concurrent exporter scrape holds lock across clock read without drop."""
+
+    async def _run():
+      reader = sdk_metrics_export.InMemoryMetricReader()
+      provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+      self.addCleanup(provider.shutdown)
+      program = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=2,
+              use_rollout_logps=False,
+              beta=0.0,
+              reward_mode="env",
+          ),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          dataset=[],
+          max_steps=2,
+          max_staleness=0,
+          reward_fns=[],
+          assembler=batch_assembly.SequencePackedBatchAssembler(
+              batch_size=1,
+              num_generations=2,
+              mini_batch_size=1,
+              max_packed_len=32,
+          ),
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              train_micro_batch_size=1,
+              max_seq_token_per_tpu=32,
+              max_response_length=1024,
+          ),
+          otel_meter_provider=provider,
+      )
+      self.addCleanup(program.close)
+      program.engine = self.mock_engine
+
+      clock_lock = threading.Lock()
+      ticks = itertools.chain(
+          (100.0, 100.0, 100.0), itertools.count(105.0, 1.0)
+      )
+      lock_states: list[bool] = []
+      reader_in_clock = threading.Event()
+      allow_reader = threading.Event()
+      reader_tid: list[int] = []
+      reader_total: list[float] = []
+      reader_errors: list[BaseException] = []
+
+      def _clock() -> float:
+        lock_states.append(program._dispatch_blocked_lock.locked())
+        if reader_tid and threading.get_ident() == reader_tid[0]:
+          reader_in_clock.set()
+          allow_reader.wait(timeout=0.05)
+        with clock_lock:
+          return float(next(ticks))
+
+      def _scrape() -> None:
+        try:
+          reader_tid.append(threading.get_ident())
+          reader_total.append(program._total_dispatch_blocked_sec())
+        except BaseException as exc:  # pylint: disable=broad-exception-caught
+          reader_errors.append(exc)
+
+      with mock.patch.object(rl_program, "_monotonic", side_effect=_clock):
+        self.assertTrue(await program._admit_prompt("p0"))
+        admit_task = asyncio.create_task(program._admit_prompt("p1"))
+        await self._wait_until(lambda: program._dispatch_waiting)
+        self.assertEqual(self._read_dispatch_blocked(reader), (0.0, 0.0))
+
+        thread = threading.Thread(target=_scrape)
+        thread.start()
+        self.assertTrue(reader_in_clock.wait(timeout=5.0))
+        program._step += 1
+        program.dispatch_window.release()
+        try:
+          self.assertTrue(await admit_task)
+        finally:
+          allow_reader.set()
+          thread.join(timeout=5.0)
+
+        self.assertFalse(thread.is_alive())
+        if reader_errors:
+          raise reader_errors[0]
+        cur_after, total_after = self._read_dispatch_blocked(reader)
+        self.assertEqual(cur_after, 0.0)
+        self.assertLen(reader_total, 1)
+        self.assertGreaterEqual(total_after, reader_total[0])
+        self.assertEqual(lock_states, [True] * 5)
+
+    asyncio.run(_run())
+
+  def test_time_phase_records_normal_exit_skips_exceptions_and_fails_early(
+      self,
+  ):
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+    program = self._create_program(otel_meter_provider=provider)
+    self.addCleanup(program.close)
+    step_times = step_telemetry.StepTimes()
+
+    expected_phases = set(otel_registry.ORCHESTRATOR_PHASES) - {
+        "critique",
+        "packing",
+    }
+
+    # Every phase maps to a StepTimes field and accumulates into both sinks.
+    ticks = iter(
+        [float(i) for i in range(2 * len(expected_phases))] + [20.0, 22.5]
+    )
+    with mock.patch.object(rl_program.time, "monotonic", side_effect=ticks):
+      for phase in sorted(expected_phases):
+        with program._time_phase(step_times, phase):  # type: ignore[arg-type]
+          pass
+      # Record a second time via `_time_phase` to verify `+=` accumulation.
+      with program._time_phase(step_times, "weight_sync"):
+        pass
+    # Also verify direct `_record_phase_time` accumulation across both sinks.
+    program._record_phase_time(step_times, "policy_training", 2.5)
+
+    expected_totals = {phase: 1.0 for phase in expected_phases}
+    expected_totals["weight_sync"] = 3.5
+    expected_totals["policy_training"] = 3.5
+    for phase, expected in expected_totals.items():
+      self.assertAlmostEqual(
+          getattr(step_times, f"{phase}_time"), expected, msg=phase
+      )
+    _, collected = otel_testing.collect_metric_kinds_and_points(reader)
+    phases = otel_testing.points_by_attr(
+        collected, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
+    )
+    self.assertEqual(set(phases), expected_phases)
+    for phase, expected in expected_totals.items():
+      self.assertAlmostEqual(phases[phase], expected, msg=phase)
+
+    # Normal-exit only: an exception inside the block records neither sink.
+    with mock.patch.object(
+        rl_program.time, "monotonic", side_effect=[100.0, 150.0]
+    ):
+      with self.assertRaisesRegex(RuntimeError, "boom"):
+        with program._time_phase(step_times, "checkpoint"):
+          raise RuntimeError("boom")
+    self.assertAlmostEqual(step_times.checkpoint_time, 1.0)
+    _, after_err = otel_testing.collect_metric_kinds_and_points(reader)
+    self.assertAlmostEqual(
+        otel_testing.points_by_attr(
+            after_err, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
+        )["checkpoint"],
+        1.0,
+    )
+
+    # Unsupported phases (`critique` / `packing`) fail early before entering.
+    body_entered = False
+    for bad_phase in ("critique", "packing"):
+      with self.assertRaises(KeyError):
+        with program._time_phase(step_times, bad_phase):  # type: ignore[arg-type]
+          body_entered = True
+    self.assertFalse(body_entered)
 
 
 def _traj_item(tokens, clipped=None, raw_length=None):

@@ -227,6 +227,62 @@ class OtelDashboardTest(absltest.TestCase):
         ["metric.label.mode", "metric.label.auto_h2d"],
     )
 
+  def test_orchestrator_charts_render_expected_aggregations(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_1"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+
+    fate_ds = by_title["tunix.goodput.tokens.total"]["xyChart"]["dataSets"][0]
+    fate_agg = fate_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(fate_ds["plotType"], "STACKED_AREA")
+    self.assertEqual(fate_agg["perSeriesAligner"], "ALIGN_RATE")
+    self.assertEqual(fate_agg["crossSeriesReducer"], "REDUCE_SUM")
+    self.assertEqual(fate_agg["groupByFields"], ["metric.label.fate"])
+
+    phase_agg = _queries(by_title["tunix.orchestrator.phase.time_sec"])[0][
+        "aggregation"
+    ]
+    self.assertEqual(phase_agg["perSeriesAligner"], "ALIGN_RATE")
+    self.assertEqual(phase_agg["crossSeriesReducer"], "REDUCE_SUM")
+    self.assertEqual(phase_agg["groupByFields"], ["metric.label.phase"])
+
+    self.assertIn("tunix.orchestrator.step.duration (p50)", by_title)
+    self.assertIn("tunix.orchestrator.step.duration (p99)", by_title)
+    for title in (
+        "tunix.orchestrator.rollout.duration (p50)",
+        "tunix.orchestrator.rollout.duration (p99)",
+    ):
+      rollout_agg = _queries(by_title[title])[0]["aggregation"]
+      self.assertEqual(rollout_agg["groupByFields"], ["metric.label.segment"])
+    queue_ds = by_title["tunix.orchestrator.queue.groups"]["xyChart"][
+        "dataSets"
+    ][0]
+    queue_agg = queue_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(queue_ds["plotType"], "STACKED_AREA")
+    self.assertEqual(queue_agg["perSeriesAligner"], "ALIGN_MEAN")
+    self.assertEqual(queue_agg["crossSeriesReducer"], "REDUCE_MEAN")
+    self.assertEqual(queue_agg["groupByFields"], ["metric.label.queue"])
+
+    cur_ds = by_title["tunix.orchestrator.dispatch.blocked_current_sec"][
+        "xyChart"
+    ]["dataSets"][0]
+    cur_agg = cur_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(cur_ds["plotType"], "LINE")
+    self.assertEqual(cur_agg["perSeriesAligner"], "ALIGN_MAX")
+    self.assertEqual(cur_agg["crossSeriesReducer"], "REDUCE_MAX")
+
+    tot_ds = by_title["tunix.orchestrator.dispatch.blocked_total_sec"][
+        "xyChart"
+    ]["dataSets"][0]
+    tot_agg = tot_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(tot_ds["plotType"], "LINE")
+    self.assertEqual(tot_agg["perSeriesAligner"], "ALIGN_RATE")
+    self.assertEqual(tot_agg["crossSeriesReducer"], "REDUCE_SUM")
+    step_agg = _queries(by_title["tunix.training.step"])[0]["aggregation"]
+    self.assertEqual(step_agg["perSeriesAligner"], "ALIGN_MAX")
+    self.assertEqual(step_agg["crossSeriesReducer"], "REDUCE_MAX")
+
   def test_otel_dashboard_has_no_direct_worker_or_jax_imports(self):
     # Hermetic AST check so OSS multi-file pytest suites (which already have
     # `jax` / `worker` loaded in `sys.modules`) still verify `otel_dashboard`

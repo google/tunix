@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 import contextlib
 import functools
 import logging
+import math
 import threading
 import time
 from typing import Generic, TYPE_CHECKING, TypeVar
@@ -44,6 +45,17 @@ _WEIGHT_SYNC_VALID_MODES: frozenset[str] = frozenset(
 )
 _WEIGHT_SYNC_VALID_PHASES: frozenset[str] = frozenset(
     otel_registry.WEIGHT_SYNC_PHASES
+)
+_ORCHESTRATOR_METER_NAME = "tunix.orchestrator"
+
+ORCHESTRATOR_MODE_ATTRIBUTE = "tunix.training.mode"
+
+_VALID_TOKEN_FATES: frozenset[str] = frozenset(otel_registry.TOKEN_FATES)
+_VALID_ROLLOUT_DURATION_SEGMENTS: frozenset[str] = frozenset(
+    otel_registry.ROLLOUT_DURATION_SEGMENTS
+)
+_VALID_ORCHESTRATOR_PHASES: frozenset[str] = frozenset(
+    otel_registry.ORCHESTRATOR_PHASES
 )
 
 FT_FLEET_KEYS: tuple[tuple[str, str], ...] = (
@@ -392,3 +404,223 @@ class WeightSyncOtelMetrics:
           num_bytes,
           exc_info=True,
       )
+
+
+class OrchestratorOtelMetrics:
+  """Streaming zero-JAX OpenTelemetry instruments for the dist_rl Orchestrator.
+
+  Construct after `otel_setup.setup_metrics()` so the per-`MeterProvider` weak
+  registry keys on the SDK `MeterProvider` rather than the pre-setup proxy.
+  Accepts only primitive scalars and live-reader callbacks so this module stays
+  free of JAX, NumPy, and `orchestrator` imports. Calling `close()` detaches
+  observable callbacks immediately when a `StandardRLProgram` closes.
+  """
+
+  _REGISTRY: ProviderObservableRegistry[OrchestratorOtelMetrics] = (
+      ProviderObservableRegistry()
+  )
+
+  def __init__(
+      self,
+      *,
+      mode: str,
+      queue_depths_fn: Callable[[], Mapping[str, int]] | None = None,
+      dispatch_blocked_current_fn: Callable[[], float] | None = None,
+      dispatch_blocked_total_fn: Callable[[], float] | None = None,
+      step_fn: Callable[[], int] | None = None,
+      meter_provider: otel_api_types.MeterProvider | None = None,
+  ) -> None:
+    self._mode_attrs: Mapping[str, str] = {ORCHESTRATOR_MODE_ATTRIBUTE: mode}
+    self._queue_depths_fn = queue_depths_fn
+    self._dispatch_blocked_current_fn = dispatch_blocked_current_fn
+    self._dispatch_blocked_total_fn = dispatch_blocked_total_fn
+    self._step_fn = step_fn
+    self._provider: otel_api_types.MeterProvider | None = None
+    self._meter: otel_api_types.Meter | None = None
+    self._token_fate_counter: otel_api_types.Counter | None = None
+    self._phase_time_counter: otel_api_types.Counter | None = None
+    self._step_duration_hist: otel_api_types.Histogram | None = None
+    self._rollout_duration_hist: otel_api_types.Histogram | None = None
+
+    if otel_api is None:
+      return
+    provider = (
+        meter_provider
+        if meter_provider is not None
+        else otel_api.get_meter_provider()
+    )
+    self._provider = provider
+    meter = provider.get_meter(_ORCHESTRATOR_METER_NAME)
+    self._meter = meter
+    emit_float = OrchestratorOtelMetrics._emit_nonnegative_float
+    self._REGISTRY.register_specs(
+        provider,
+        meter,
+        self,
+        (
+            (
+                otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC,
+                OrchestratorOtelMetrics._emit_queue_groups,
+            ),
+            (
+                otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_CURRENT_SPEC,
+                functools.partial(
+                    emit_float, reader_attr="_dispatch_blocked_current_fn"
+                ),
+            ),
+            (
+                otel_registry.ORCHESTRATOR_DISPATCH_BLOCKED_TOTAL_SPEC,
+                functools.partial(
+                    emit_float, reader_attr="_dispatch_blocked_total_fn"
+                ),
+            ),
+            (
+                otel_registry.ORCHESTRATOR_STEP_SPEC,
+                OrchestratorOtelMetrics._emit_step,
+            ),
+        ),
+    )
+
+    fate_spec = otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC
+    self._token_fate_counter = meter.create_counter(
+        fate_spec.name,
+        unit=fate_spec.unit,
+        description=fate_spec.description,
+    )
+    phase_spec = otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC
+    self._phase_time_counter = meter.create_counter(
+        phase_spec.name,
+        unit=phase_spec.unit,
+        description=phase_spec.description,
+    )
+    step_dur_spec = otel_registry.ORCHESTRATOR_STEP_DURATION_SPEC
+    self._step_duration_hist = meter.create_histogram(
+        step_dur_spec.name,
+        unit=step_dur_spec.unit,
+        description=step_dur_spec.description,
+    )
+    rollout_dur_spec = otel_registry.ORCHESTRATOR_ROLLOUT_DURATION_SPEC
+    self._rollout_duration_hist = meter.create_histogram(
+        rollout_dur_spec.name,
+        unit=rollout_dur_spec.unit,
+        description=rollout_dur_spec.description,
+    )
+
+    # Trigger: multi-turn step 0 can run for 20+ minutes before its first
+    # scored group, and healthy runs keep `invalid == 0` / `filtered == 0`.
+    # Seeding `add(0)` establishes a `t=0` baseline for Cloud Monitoring
+    # `ALIGN_RATE` normalization on every bounded token-fate series immediately.
+    for fate in otel_registry.TOKEN_FATES:
+      self._token_fate_counter.add(
+          0, attributes={**self._mode_attrs, "fate": fate}
+      )
+
+  def _emit_queue_groups(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits live orchestrator queue group depths for an open program."""
+    if self._queue_depths_fn is None:
+      return
+    for queue_name, depth in self._queue_depths_fn().items():
+      yield observation_cls(
+          int(depth), attributes={**self._mode_attrs, "queue": queue_name}
+      )
+
+  def _emit_nonnegative_float(
+      self,
+      observation_cls: type[otel_api_types.Observation],
+      *,
+      reader_attr: str,
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits a non-negative finite float reading from a live callback attr."""
+    # Look up by attribute name because one callback is registered per provider
+    # across all live instances; capturing the bound callable would pin the
+    # first instance's reader for every subsequent instance.
+    fn = getattr(self, reader_attr)
+    if fn is None:
+      return
+    val = float(fn())
+    if math.isfinite(val):
+      yield observation_cls(max(0.0, val), attributes=self._mode_attrs)
+
+  def _emit_step(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits live completed global training step for an open program."""
+    if self._step_fn is not None:
+      yield observation_cls(int(self._step_fn()), attributes=self._mode_attrs)
+
+  @property
+  def enabled(self) -> bool:
+    """Returns True when OpenTelemetry API instruments were initialized."""
+    return self._meter is not None
+
+  def close(self) -> None:
+    """Detaches observable callbacks so closed programs can be collected."""
+    self._REGISTRY.discard(self._provider, self)
+
+  def record_phase_time(
+      self, phase: otel_registry.OrchestratorPhase, duration_sec: float
+  ) -> None:
+    """Adds elapsed seconds for one completed orchestrator sub-phase."""
+    if phase not in _VALID_ORCHESTRATOR_PHASES:
+      raise ValueError(
+          f"Unknown orchestrator phase {phase!r}; expected one of"
+          f" {otel_registry.ORCHESTRATOR_PHASES}."
+      )
+    fval = float(duration_sec)
+    if not math.isfinite(fval) or fval <= 0.0:
+      return
+    if self._phase_time_counter is not None:
+      self._phase_time_counter.add(
+          fval, attributes={**self._mode_attrs, "phase": phase}
+      )
+
+  def record_step_duration(self, duration_sec: float) -> None:
+    """Records one end-to-end global training step duration."""
+    fval = float(duration_sec)
+    if not math.isfinite(fval):
+      return
+    if self._step_duration_hist is not None:
+      self._step_duration_hist.record(
+          max(0.0, fval), attributes=self._mode_attrs
+      )
+
+  def record_token_fates(
+      self, fate_counts: Mapping[otel_registry.TokenFate, int]
+  ) -> None:
+    """Streams token fate counts to `tunix.goodput.tokens.total`."""
+    for fate, count in fate_counts.items():
+      if fate not in _VALID_TOKEN_FATES:
+        raise ValueError(
+            f"Unknown token fate {fate!r}; expected one of"
+            f" {otel_registry.TOKEN_FATES}."
+        )
+      if count < 0:
+        raise ValueError(
+            f"Token count for fate {fate!r} must be >= 0, got {count}."
+        )
+      if count > 0 and self._token_fate_counter is not None:
+        self._token_fate_counter.add(
+            int(count), attributes={**self._mode_attrs, "fate": fate}
+        )
+
+  def record_rollout_durations(
+      self,
+      segments: Iterable[tuple[otel_registry.RolloutDurationSegment, float]],
+  ) -> None:
+    """Streams `(segment, duration_sec)` samples to `rollout.duration`."""
+    for segment, duration_sec in segments:
+      if segment not in _VALID_ROLLOUT_DURATION_SEGMENTS:
+        raise ValueError(
+            f"Unknown rollout duration segment {segment!r}; expected one of"
+            f" {otel_registry.ROLLOUT_DURATION_SEGMENTS}."
+        )
+      fval = float(duration_sec)
+      if not math.isfinite(fval):
+        continue
+      if self._rollout_duration_hist is not None:
+        self._rollout_duration_hist.record(
+            max(0.0, fval),
+            attributes={**self._mode_attrs, "segment": segment},
+        )

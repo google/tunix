@@ -28,6 +28,12 @@ from typing import Any
 import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import lineage
+from tunix.dist_rl.common import otel_registry
+
+# Shared with `rl_program._collect_and_log_step_metrics`'s
+# `advantage_nonzero_frac` threshold so OTel `zero_advantage` counts stay
+# consistent with W&B scalars despite float32 rounding noise around zero.
+ZERO_ADVANTAGE_ATOL = 1e-8
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -146,6 +152,22 @@ class RolloutWindow:
     """Seconds from dispatch to finish, including cross-host clock skew."""
     return self.finish_time_s - self.dispatch_time_s
 
+  @property
+  def dispatch_delay_s(self) -> float | None:
+    """Seconds from dispatch to winning-worker receipt, clamped at 0.0."""
+    if self.received_time_s is None:
+      return None
+    return max(0.0, self.received_time_s - self.dispatch_time_s)
+
+  @property
+  def worker_queue_wait_s(self) -> float | None:
+    """Worker-side queue wait (`worker_wall - execution`), clamped at 0.0."""
+    if self.received_time_s is None or self.execution_time_s is None:
+      return None
+    return max(
+        0.0, (self.finish_time_s - self.received_time_s) - self.execution_time_s
+    )
+
 
 def _rollout_window(item: datatypes.TrajectoryItem) -> RolloutWindow | None:
   """Reads a rollout's dispatch, received, and finish times from its lineage.
@@ -166,7 +188,7 @@ def _rollout_window(item: datatypes.TrajectoryItem) -> RolloutWindow | None:
     The rollout's window, or None when it carries no lineage or either
     `engine.dispatch` or `worker.rollout` is missing.
   """
-  lineage_ctx: lineage.LineageContext | None = item.metadata.get("lineage")
+  lineage_ctx = lineage.extract_lineage(item.metadata)
   if lineage_ctx is None:
     return None
   dispatched = [
@@ -283,12 +305,8 @@ class RolloutFacts:
         sets.
     """
     traj = item.traj
-    lineage_ctx = item.metadata.get("lineage")
-    task_name = (
-        lineage_ctx.task_name
-        if isinstance(lineage_ctx, lineage.LineageContext)
-        else ""
-    )
+    lineage_ctx = lineage.extract_lineage(item.metadata)
+    task_name = lineage_ctx.task_name if lineage_ctx is not None else ""
     return cls(
         traj_id=item.traj_id,
         prompt_id=item.prompt_id,
@@ -444,9 +462,9 @@ def rollout_health(facts: Sequence[RolloutFacts]) -> RolloutHealth:
         include_mean=True,
     )
     dispatch_delays = [
-        max(0.0, window.received_time_s - window.dispatch_time_s)
+        delay
         for window in windows
-        if window.received_time_s is not None
+        if (delay := window.dispatch_delay_s) is not None
     ]
     _add_percentiles(metrics, "rollout/dispatch_delay_sec", dispatch_delays)
     exec_durations = [
@@ -456,14 +474,9 @@ def rollout_health(facts: Sequence[RolloutFacts]) -> RolloutHealth:
     ]
     _add_percentiles(metrics, "rollout/execution_sec", exec_durations)
     worker_queue_waits = [
-        max(
-            0.0,
-            (window.finish_time_s - window.received_time_s)
-            - window.execution_time_s,
-        )
+        wait
         for window in windows
-        if window.received_time_s is not None
-        and window.execution_time_s is not None
+        if (wait := window.worker_queue_wait_s) is not None
     ]
     _add_percentiles(
         metrics, "rollout/worker_queue_wait_sec", worker_queue_waits
@@ -508,3 +521,82 @@ def slowest_rollouts_summary(
     fields.append(f"worker={window.worker_id}")
     described.append(" ".join(fields))
   return f"slowest {len(described)} of {len(timed)}: " + " | ".join(described)
+
+
+def sampled_tokens(item: datatypes.TrajectoryItem) -> int | None:
+  """Returns how many completion tokens `item` sampled, if recorded."""
+  traj = item.traj
+  if not isinstance(traj, Mapping):
+    return None
+  turn_lengths = traj.get("assistant_turn_lengths")
+  if turn_lengths is None:
+    return None
+  return sum(int(n) for n in turn_lengths)
+
+
+def classify_scored_tokens(
+    items: Sequence[datatypes.TrajectoryItem],
+    payloads: Sequence[datatypes.RLTrainerPayload],
+) -> dict[otel_registry.TokenFate, int]:
+  """Partitions a scored group's sampled tokens across terminal fates."""
+  effective = zero_advantage = loss_masked = invalid = 0
+  for item, payload in zip(items, payloads, strict=True):
+    sampled = sampled_tokens(item)
+    if sampled is None:
+      continue
+    if not item.is_valid:
+      invalid += sampled
+      continue
+    loss_mask = np.asarray(payload.completion_mask) != 0
+    advantages = np.asarray(payload.advantages, dtype=np.float32)
+    if advantages.size == 1:
+      advantages = advantages.reshape(())
+    elif advantages.shape != loss_mask.shape:
+      raise ValueError(
+          f"{item.traj_id}: advantages must hold one value per rollout or per"
+          f" completion token; got shape {advantages.shape} for a"
+          f" completion_mask of shape {loss_mask.shape}."
+      )
+    loss_tokens = int(np.count_nonzero(loss_mask))
+    effective_tokens = int(
+        np.count_nonzero(loss_mask & (np.abs(advantages) > ZERO_ADVANTAGE_ATOL))
+    )
+    effective += effective_tokens
+    zero_advantage += loss_tokens - effective_tokens
+    loss_masked += max(0, sampled - loss_tokens)
+  return {
+      otel_registry.FATE_EFFECTIVE: effective,
+      otel_registry.FATE_ZERO_ADVANTAGE: zero_advantage,
+      otel_registry.FATE_LOSS_MASKED: loss_masked,
+      otel_registry.FATE_INVALID: invalid,
+  }
+
+
+def rollout_duration_segments(
+    facts: Sequence[RolloutFacts],
+) -> list[tuple[otel_registry.RolloutDurationSegment, float]]:
+  """Extracts `(segment, duration_sec)` samples for one scored prompt group."""
+  segments: list[tuple[otel_registry.RolloutDurationSegment, float]] = []
+  finish_times: list[float] = []
+  for fact in facts:
+    window = fact.window
+    if window is None:
+      continue
+    finish_times.append(window.finish_time_s)
+    # Trigger: `dispatch_time_s` (Orchestrator host) and `received_time_s` /
+    # `finish_time_s` (RolloutWorker host) come from distinct wall clocks;
+    # clamping at 0.0 prevents small NTP skew from tripping OTel's negative
+    # histogram guard while preserving true positive latencies.
+    segments.append((otel_registry.SEGMENT_E2E, max(0.0, window.duration_s)))
+    dispatch_delay = window.dispatch_delay_s
+    if dispatch_delay is not None:
+      segments.append((otel_registry.SEGMENT_DISPATCH_DELAY, dispatch_delay))
+    queue_wait = window.worker_queue_wait_s
+    if queue_wait is not None:
+      segments.append((otel_registry.SEGMENT_QUEUE_WAIT, queue_wait))
+  if len(finish_times) >= 2:
+    segments.append((
+        otel_registry.SEGMENT_GROUP_STRAGGLER,
+        max(finish_times) - min(finish_times),
+    ))
+  return segments
