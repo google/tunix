@@ -25,9 +25,26 @@ from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.distributed.deployment import otel_dashboard
 
 
+_ENV_SPEC = otel_registry.InstrumentSpec(
+    name="ext.env.acquire_sec",
+    kind="histogram",
+    role="env",
+    unit="s",
+    description="External env acquire latency.",
+)
+
+
 def _xy_widgets(dashboard: dict[str, object]) -> list[dict[str, object]]:
   tiles = dashboard["mosaicLayout"]["tiles"]
   return [tile["widget"] for tile in tiles if "xyChart" in tile["widget"]]
+
+
+def _section_headers(dashboard: dict[str, object]) -> list[str]:
+  return [
+      tile["widget"]["text"]["content"]
+      for tile in dashboard["mosaicLayout"]["tiles"]
+      if "text" in tile["widget"]
+  ]
 
 
 def _queries(widget: dict[str, object]) -> list[dict[str, object]]:
@@ -520,6 +537,85 @@ class OtelDashboardTest(absltest.TestCase):
       otel_dashboard.ensure_dashboard(
           project="proj-a", run_cmd=stdout_only_error
       )
+
+  def test_default_dashboard_omits_env_section_and_matches_registered_specs(
+      self,
+  ):
+    default_dash = otel_dashboard.render_dashboard()
+    explicit_dash = otel_dashboard.render_dashboard(
+        specs=otel_registry.registered_specs()
+    )
+    self.assertEqual(default_dash, explicit_dash)
+    self.assertNotIn("### Environment", _section_headers(default_dash))
+
+  def test_external_env_specs_place_environment_section_before_event_logs(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="Custom Tunix + Env",
+        specs=(*otel_registry.registered_specs(), _ENV_SPEC),
+    )
+    self.assertEqual(
+        _section_headers(dashboard)[-2:], ["### Environment", "### Event Logs"]
+    )
+
+  def test_ensure_dashboard_rejects_custom_specs_with_default_display_name(
+      self,
+  ):
+    called = False
+
+    def fail_if_called(cmd, **_kwargs):
+      nonlocal called
+      called = True
+      raise AssertionError(f"Should not invoke gcloud: {cmd}")
+
+    for custom_specs in (
+        (),
+        (*otel_registry.registered_specs(), _ENV_SPEC),
+    ):
+      with self.subTest(num_specs=len(custom_specs)):
+        with self.assertRaisesRegex(ValueError, "distinct `display_name`"):
+          otel_dashboard.ensure_dashboard(
+              project="proj-a",
+              specs=custom_specs,
+              run_cmd=fail_if_called,
+          )
+    self.assertFalse(called)
+
+  def test_ensure_dashboard_allows_custom_specs_with_distinct_display_name(
+      self,
+  ):
+    captured_payload: dict[str, object] = {}
+
+    def fake_run(cmd, **_kwargs):
+      if cmd[1:4] == ["monitoring", "dashboards", "list"]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+      if cmd[1:4] == ["monitoring", "dashboards", "create"]:
+        cfg_arg = next(a for a in cmd if a.startswith("--config-from-file="))
+        with open(cfg_arg.split("=", 1)[1]) as f:
+          captured_payload.update(json.load(f))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"name": "projects/1/dashboards/env-id"}),
+            stderr="",
+        )
+      raise AssertionError(f"Unexpected command: {cmd}")
+
+    dash_id, project, action = otel_dashboard.ensure_dashboard(
+        display_name="Tunix dist_rl + custom env",
+        project="proj-a",
+        specs=(*otel_registry.registered_specs(), _ENV_SPEC),
+        run_cmd=fake_run,
+    )
+    self.assertEqual(
+        (dash_id, project, action), ("env-id", "proj-a", "created")
+    )
+    self.assertEqual(
+        captured_payload["displayName"], "Tunix dist_rl + custom env"
+    )
+    self.assertEqual(
+        _section_headers(captured_payload)[-2:],
+        ["### Environment", "### Event Logs"],
+    )
 
 
 if __name__ == "__main__":
