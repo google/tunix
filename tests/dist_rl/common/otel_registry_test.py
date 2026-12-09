@@ -276,5 +276,24 @@ class OtelRegistryTest(absltest.TestCase):
         bytes_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+  def test_multi_aggregation_rejects_stacked_plot_type(self):
+    for plot_type in ("STACKED_AREA", "STACKED_BAR"):
+      with self.subTest(plot_type=plot_type):
+        with self.assertRaisesRegex(
+            ValueError, "multi-aggregation overlays require plot_type='LINE'"
+        ):
+          otel_registry.InstrumentSpec(
+              name="tunix.worker.bad_overlay_sec",
+              kind="histogram",
+              role="rollout",
+              unit="s",
+              description="Bad stacked overlay.",
+              plot_type=plot_type,
+              aggregations=(
+                  ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+                  ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+              ),
+          )
+
 if __name__ == "__main__":
   absltest.main()
