@@ -571,6 +571,9 @@ class TorchTitanEngine:
     prompt_ids = local_payload.prompt_ids
     prompt_mask = local_payload.prompt_mask
     completion_ids = local_payload.completion_ids
+    # `completion_attention_mask` needs no handling: completion tokens are
+    # placed by position after the prompt, so real tokens equal to `pad_id`
+    # stay in context and causal attention never reaches the right padding.
     completion_mask = local_payload.completion_mask
     advantages = local_payload.advantages
     old_logps = local_payload.old_per_token_logps
@@ -737,11 +740,24 @@ class TorchTitanEngine:
       completion_tokens: np.ndarray,
       pad_id: int,
       temperature: float = 1.0,
+      *,
+      prompt_mask: np.ndarray,
   ) -> np.ndarray:
-    """Computes per-token log-probabilities under current weights."""
+    """Computes per-token log-probabilities under current weights.
+
+    Args:
+      prompt_tokens: `[B, P]` left-padded prompt token IDs.
+      completion_tokens: `[B, C]` right-padded completion token IDs.
+      pad_id: Pad token ID used to fill the compacted sequence.
+      temperature: Sampling temperature the logits are divided by.
+      prompt_mask: `[B, P]` boolean validity of `prompt_tokens`. Completion
+        tokens need no mask: they are placed by position after the prompt.
+
+    Returns:
+      `[B, C]` log-probabilities of the completion tokens.
+    """
     self.model.eval()
     with torch.no_grad():
-      p_mask = prompt_tokens != pad_id
       orig_c_width = completion_tokens.shape[1]
       c_ids = completion_tokens
       c_pad, total_length = self._bucket_lengths(
@@ -751,7 +767,7 @@ class TorchTitanEngine:
         c_ids = np.pad(c_ids, ((0, 0), (0, c_pad)), constant_values=pad_id)
       logps = self._compute_completion_logps(
           prompt_ids=prompt_tokens,
-          prompt_mask=p_mask,
+          prompt_mask=prompt_mask,
           completion_ids=c_ids,
           pad_id=pad_id,
           temperature=temperature,

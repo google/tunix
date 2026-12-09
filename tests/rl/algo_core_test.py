@@ -1409,6 +1409,96 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
     self.assertTrue(bool(jnp.isfinite(out.aux_metrics['vf_loss'].compute())))
     self.assertTrue(bool(jnp.isfinite(out.aux_metrics['vpred_mean'].compute())))
 
+  def _assert_policy_loss_uses_completion_attention_mask(self, loss_fn):
+    import types  # pylint: disable=g-import-not-at-top
+    from flax import nnx  # pylint: disable=g-import-not-at-top
+
+    class _PositionLogitModel(nnx.Module):
+      """Predicts each token's own position, so logps depend on positions."""
+
+      def __init__(self):
+        self.scale = nnx.Param(jnp.array(4.0, dtype=jnp.float32))
+
+      def __call__(self, x, positions=None, cache=None, attention_mask=None):
+        del x, attention_mask
+        return self.scale[...] * jax.nn.one_hot(positions, 8), cache
+
+    # `pad_id` is 0: the second completion token is a real 0 and the last one
+    # is padding. Only `completion_attention_mask` tells them apart.
+    fields = dict(
+        prompt_ids=jnp.array([[1, 2]], jnp.int32),
+        prompt_mask=jnp.array([[1.0, 1.0]], jnp.float32),
+        completion_ids=jnp.array([[3, 0, 3, 0]], jnp.int32),
+        completion_mask=jnp.array([[1.0, 1.0, 1.0, 0.0]], jnp.float32),
+        advantages=jnp.array([1.0], jnp.float32),
+        old_per_token_logps=jnp.full((1, 4), -1.0, jnp.float32),
+        ref_per_token_logps=None,
+        sampler_is_weights=None,
+        sampler_agreement_applied=False,
+    )
+    masked = types.SimpleNamespace(
+        completion_attention_mask=jnp.array([[True, True, True, False]]),
+        **fields,
+    )
+    unmasked = types.SimpleNamespace(**fields)
+    model = _PositionLogitModel()
+    config = self._config()
+
+    def loss(example, pad_id):
+      out = loss_fn(model, example, config, pad_id=pad_id, eos_id=-1)
+      return float(out.primary_loss.compute())
+
+    # Under a pad ID that no token equals, token IDs alone give the right
+    # validity, so that loss is the expected one.
+    self.assertAlmostEqual(loss(masked, 0), loss(unmasked, -1), places=5)
+    self.assertNotAlmostEqual(loss(masked, 0), loss(unmasked, 0), places=2)
+
+  def test_grpo_loss_keeps_real_pad_valued_tokens_in_context(self):
+    self._assert_policy_loss_uses_completion_attention_mask(
+        algo_core.grpo_loss_fn
+    )
+
+  def test_ppo_policy_loss_keeps_real_pad_valued_tokens_in_context(self):
+    self._assert_policy_loss_uses_completion_attention_mask(
+        algo_core.ppo_policy_loss_fn
+    )
+
+  def test_ppo_value_loss_keeps_real_pad_valued_tokens_in_context(self):
+    import types  # pylint: disable=g-import-not-at-top
+    from flax import nnx  # pylint: disable=g-import-not-at-top
+
+    class _PositionCritic(nnx.Module):
+      """Scores each token with its own position."""
+
+      def __call__(self, x, positions=None, cache=None, attention_mask=None):
+        del x, cache, attention_mask
+        return positions[..., None].astype(jnp.float32)
+
+    # `pad_id` is 0: the second completion token is a real 0 and the last one
+    # is padding. A value is predicted from the previous position, which is 1,
+    # 2 and 3 for the three real completion tokens.
+    fields = dict(
+        prompt_ids=jnp.array([[1, 2]], jnp.int32),
+        prompt_mask=jnp.array([[1.0, 1.0]], jnp.float32),
+        completion_ids=jnp.array([[3, 0, 3, 0]], jnp.int32),
+        completion_mask=jnp.array([[1.0, 1.0, 1.0, 0.0]], jnp.float32),
+        old_values=jnp.array([[1.0, 2.0, 3.0, 0.0]], jnp.float32),
+        returns=jnp.array([[1.0, 2.0, 3.0, 0.0]], jnp.float32),
+    )
+
+    def loss(example):
+      out = algo_core.ppo_value_loss_fn(
+          _PositionCritic(), example, clip_range_value=None, pad_id=0, eos_id=-1
+      )
+      return float(out.primary_loss.compute())
+
+    masked = types.SimpleNamespace(
+        completion_attention_mask=jnp.array([[True, True, True, False]]),
+        **fields,
+    )
+    self.assertEqual(loss(masked), 0.0)
+    self.assertGreater(loss(types.SimpleNamespace(**fields)), 0.0)
+
   def test_masked_mean_and_var_stability(self):
     x = jnp.array([1.0, 2.0, jnp.nan, -jnp.inf], dtype=jnp.float32)
     mask = jnp.array([1.0, 1.0, 0.0, 0.0], dtype=jnp.float32)

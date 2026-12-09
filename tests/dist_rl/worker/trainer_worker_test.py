@@ -514,6 +514,50 @@ class TrainerWorkerTest(absltest.TestCase):
     )
     self.assertTrue(packed_in.sampler_agreement_applied)
 
+  def test_configure_policy_loss_forwards_completion_attention_mask(self):
+    cfg = algorithm_config.GRPOConfig(beta=0.0)
+    cfg.temperature = 1.0
+
+    def _policy_loss(
+        inputs: algorithm_config.PolicyLossInputs[jax.Array],
+        config: algorithm_config.AlgorithmConfig,
+    ) -> algorithm_config.PolicyLossOutput[jax.Array]:
+      del config
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-jnp.sum(inputs.per_token_logps * inputs.completion_mask),
+          denominator=jnp.sum(inputs.completion_mask),
+      )
+
+    self.worker.configure(
+        cfg,
+        loss_fn=_policy_loss,
+        role=datatypes.Role.ACTOR,
+        pad_id=0,
+        eos_id=0,
+    )
+    # `pad_id` is 0: the second completion token is a real 0 and the last one
+    # is padding.
+    payload = datatypes.RLTrainerPayload(
+        prompt_ids=np.array([[0, 1, 2]], dtype=np.int32),
+        prompt_mask=np.array([[0, 1, 1]], dtype=np.float32),
+        completion_ids=np.array([[3, 0, 4, 0]], dtype=np.int32),
+        completion_mask=np.array([[1, 1, 1, 0]], dtype=np.float32),
+        advantages=np.ones((1, 4), dtype=np.float32),
+        completion_attention_mask=np.array([[True, True, True, False]]),
+        old_per_token_logps=np.full((1, 4), -0.5, dtype=np.float32),
+    )
+    model_kwargs = self.fake_trainer.gen_model_input_fn(payload)
+    with mock.patch.object(
+        rl_common,
+        "compute_per_token_logps",
+        wraps=rl_common.compute_per_token_logps,
+    ) as compute:
+      self.fake_trainer.loss_fn(self.fake_trainer.model, **model_kwargs)
+    self.assertEqual(compute.call_args.kwargs["token_mask"].dtype, jnp.bool_)
+    np.testing.assert_array_equal(
+        compute.call_args.kwargs["token_mask"], [[0, 1, 1, 1, 1, 1, 0]]
+    )
+
   def test_compile_forwards_dummy_data_to_trainer(self):
     dummy = {"dummy": 1}
     with self.assertLogs(level="INFO") as logs:
@@ -994,6 +1038,7 @@ class TrainerWorkerTest(absltest.TestCase):
     self.worker.per_token_logps(items=self._unpacked_request())
     payload = self.fake_trainer.fwd_only_calls[0]
     self.assertIsNone(payload.routed_experts)
+    self.assertIsNone(payload.token_mask)
 
   def test_per_token_logps_payload_uses_scoring_payload_without_rl_masks(self):
     request = self._unpacked_request(temperature=0.7)
@@ -1010,6 +1055,65 @@ class TrainerWorkerTest(absltest.TestCase):
     self.assertFalse(hasattr(payload, "prompt_mask"))
     self.assertFalse(hasattr(payload, "completion_mask"))
     self.assertFalse(hasattr(payload, "advantages"))
+
+  def test_per_token_logps_forwards_token_mask_per_micro_batch(self):
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: self.fake_trainer,
+        logps_micro_batch_size=2,
+    )
+    worker.initialize()
+    # Explicit validity for left-padded prompts and right-padded completions.
+    token_mask = np.array(
+        [[0, 1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 1, 1, 1], [0, 0, 1, 1, 1, 0, 0]],
+        dtype=np.int32,
+    )
+    request = dataclasses.replace(
+        self._unpacked_request(), token_mask=token_mask
+    )
+    with mock.patch.object(
+        rl_common,
+        "compute_per_token_logps",
+        wraps=rl_common.compute_per_token_logps,
+    ) as compute:
+      worker.per_token_logps(items=request)
+    scored = [call.kwargs["token_mask"] for call in compute.call_args_list]
+    self.assertLen(scored, 2)
+    for chunk in scored:
+      self.assertEqual(chunk.dtype, jnp.bool_)
+    np.testing.assert_array_equal(scored[0], token_mask[:2].astype(np.bool_))
+    np.testing.assert_array_equal(scored[1], token_mask[2:].astype(np.bool_))
+
+  def test_per_token_logps_rejects_mismatched_token_mask_shape(self):
+    for bad_shape in ((4, 7), (2, 7), (3, 6)):
+      with self.subTest(bad_shape=bad_shape):
+        worker = trainer_worker.TrainerWorker(
+            trainer_factory=lambda: self.fake_trainer,
+            logps_micro_batch_size=2,
+        )
+        worker.initialize()
+        request = dataclasses.replace(
+            self._unpacked_request(),
+            token_mask=np.ones(bad_shape, dtype=np.bool_),
+        )
+        with self.assertRaisesRegex(ValueError, "token_mask shape"):
+          worker.per_token_logps(items=request)
+        self.assertEmpty(self.fake_trainer.fwd_only_calls)
+
+  def test_per_token_logps_rejects_segment_metadata_with_token_mask(self):
+    request = datatypes.LogprobsRequest(
+        request_id="packed_with_mask",
+        prompt_tokens=np.zeros((2, 0), dtype=np.int32),
+        completion_tokens=np.ones((2, 4), dtype=np.int32),
+        temperature=1.0,
+        pad_id=0,
+        eos_id=1,
+        segment_ids=np.ones((2, 4), dtype=np.int32),
+        segment_positions=np.zeros((2, 4), dtype=np.int32),
+        token_mask=np.ones((2, 4), dtype=np.bool_),
+    )
+    with self.assertRaisesRegex(ValueError, "not both"):
+      self.worker.per_token_logps(items=request)
+    self.assertEmpty(self.fake_trainer.fwd_only_calls)
 
   def test_per_token_logps_forwards_routed_experts_per_micro_batch(self):
     worker = trainer_worker.TrainerWorker(

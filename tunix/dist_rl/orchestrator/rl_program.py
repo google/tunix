@@ -1788,6 +1788,7 @@ class StandardRLProgram(RLProgram):
         # actual training forward rather than a freshly re-gated one.
         routed_experts=batch.routed_experts,
         metadata=self._lineage_metadata(batch.metadata),
+        token_mask=batch_assembly.batch_token_mask(batch),
     )
     trainer_logps = await self.engine.per_token_logps(
         datatypes.Role.ACTOR, items=logps_req
@@ -2163,6 +2164,7 @@ class StandardRLProgram(RLProgram):
                 segment_ids=batch.segment_ids,
                 segment_positions=batch.segment_positions,
                 metadata=batch_lineage_meta,
+                token_mask=batch_assembly.batch_token_mask(batch),
             )
             ref_logps = await self.engine.per_token_logps(
                 datatypes.Role.REFERENCE,

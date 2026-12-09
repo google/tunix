@@ -149,6 +149,7 @@ def _wrap_policy_loss_fn(
             temperature=temperature,
             chunk_size=kwargs.get("compute_logps_chunk_size", 0),
             routed_experts=train_example.routed_experts,
+            token_mask=algo_core.explicit_token_mask(train_example),
         ),
     )
     per_token_logps = jnp.astype(per_token_logps, jnp.float32)
@@ -267,6 +268,11 @@ def _compute_per_token_logps(
           None
           if payload.routed_experts is None
           else jnp.asarray(payload.routed_experts)
+      ),
+      token_mask=(
+          None
+          if payload.token_mask is None
+          else jnp.asarray(payload.token_mask)
       ),
   )
   return cast(jax.Array, logps)
@@ -798,6 +804,20 @@ class TrainerWorker(abstract_worker.Worker):
             if routed_enc in ("uint8", "uint10")
             else np.asarray(routed_raw, dtype=np.int16)
         )
+      if items.token_mask is None:
+        token_mask = None
+      else:
+        if seg_ids is not None or seg_pos is not None:
+          raise ValueError(
+              "Use packed segment metadata or token_mask, not both."
+          )
+        token_mask = np.asarray(items.token_mask, dtype=np.bool_)
+        expected_shape = (batch_size, prompt.shape[1] + completion.shape[1])
+        if token_mask.shape != expected_shape:
+          raise ValueError(
+              f"token_mask shape {token_mask.shape} does not match expected"
+              f" shape {expected_shape}."
+          )
       with self._otel.track_rpc(phase="per_token_logps"):
         micro_batch_size = self._logps_micro_batch_size or batch_size
         outs = []
@@ -812,6 +832,7 @@ class TrainerWorker(abstract_worker.Worker):
               segment_ids=None if seg_ids is None else seg_ids[sl],
               segment_positions=None if seg_pos is None else seg_pos[sl],
               routed_experts=None if routed is None else routed[sl],
+              token_mask=None if token_mask is None else token_mask[sl],
           )
           outs.append(trainer.fwd_only(payload))
         result = np.asarray(jnp.concatenate(outs, axis=0), dtype=np.float32)

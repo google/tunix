@@ -165,6 +165,33 @@ def masked_var(
   return variance * bessel_corr
 
 
+def explicit_token_mask(train_example) -> jax.Array | None:
+  """Returns `[B, P + C]` length-based token validity when the batch has it.
+
+  Padded batches that carry `completion_attention_mask` keep real tokens equal
+  to the pad ID (and tool observations) in the attention context. Without it,
+  scoring infers validity from token IDs.
+
+  Args:
+    train_example: The training batch.
+
+  Returns:
+    The prompt mask concatenated with the completion attention mask, or None.
+  """
+  completion_attention_mask = getattr(
+      train_example, "completion_attention_mask", None
+  )
+  if not isinstance(completion_attention_mask, (jax.Array, np.ndarray)):
+    return None
+  return jnp.concatenate(
+      [
+          jnp.asarray(train_example.prompt_mask, dtype=jnp.bool_),
+          jnp.asarray(completion_attention_mask, dtype=jnp.bool_),
+      ],
+      axis=1,
+  )
+
+
 # ==============================================================================
 # PPO Core
 # ==============================================================================
@@ -202,6 +229,7 @@ def ppo_policy_loss_fn(
       segment_ids=getattr(train_example, "segment_ids", None),
       segment_positions=getattr(train_example, "segment_positions", None),
       chunk_size=kwargs.get("compute_logps_chunk_size", 0),
+      token_mask=explicit_token_mask(train_example),
   )
   if return_entropy:
     per_token_logps, token_entropy = outputs
@@ -340,6 +368,7 @@ def ppo_value_loss_fn(
       stop_gradient=False,
       segment_ids=segment_ids,
       segment_positions=getattr(train_example, "segment_positions", None),
+      token_mask=explicit_token_mask(train_example),
   )
   vpreds = vpreds[:, -logits_to_keep - 1 : -1]
 
@@ -481,14 +510,7 @@ def grpo_loss_fn(
 
   # TODO(tsbao): split can be avoided with updated peft_trainer model handling.
   graphdef, state = nnx.split(model)
-  completion_attention_mask = getattr(
-      train_example, "completion_attention_mask", None
-  )
-  token_mask = None
-  if isinstance(completion_attention_mask, (jax.Array, np.ndarray)):
-    token_mask = jnp.concatenate(
-        [train_example.prompt_mask, completion_attention_mask], axis=1
-    )
+  token_mask = explicit_token_mask(train_example)
   use_score_centering = algo_config.score_centering
   sampler_is_weights = train_example.sampler_is_weights
   should_fuse_sampler_agreement = (

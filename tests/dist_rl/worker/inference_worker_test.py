@@ -225,6 +225,57 @@ class InferenceWorkerTest(absltest.TestCase):
     self.assertEqual(result.error.error_type, "ValueError")
     self.assertIn("segment_ids and segment_positions", result.error.message)
 
+  def test_compute_logps_forwards_token_mask_per_chunk(self):
+    mask_chunks = []
+
+    class _MaskedCore(_StubCore):
+
+      def get_ref_per_token_logps(self, *args, token_mask=None, **kwargs):
+        mask_chunks.append(np.asarray(token_mask))
+        return super().get_ref_per_token_logps(*args, **kwargs)
+
+    # Real tokens equal to pad_id=0 stay valid; only padding columns are not.
+    token_mask = np.array([[0, 1, 1, 1, 0], [1, 1, 1, 0, 0]], dtype=np.int32)
+    req = _logprobs_request(batch=2, token_mask=token_mask)
+
+    result = _worker(_MaskedCore(), chunk_size=1).compute_logps(req)
+
+    self.assertIsNone(result.error)
+    self.assertLen(mask_chunks, 2)
+    for chunk in mask_chunks:
+      self.assertEqual(chunk.dtype, np.bool_)
+    np.testing.assert_array_equal(
+        np.concatenate(mask_chunks), token_mask.astype(np.bool_)
+    )
+
+  def test_compute_logps_rejects_mismatched_token_mask_shape(self):
+    core = _StubCore()
+    for bad_shape in ((3, 5), (2, 4), (2, 6)):
+      with self.subTest(bad_shape=bad_shape):
+        req = _logprobs_request(
+            batch=2, token_mask=np.ones(bad_shape, dtype=np.bool_)
+        )
+        result = _worker(core, chunk_size=1).compute_logps(req)
+        self.assertIsNotNone(result.error)
+        self.assertEqual(result.error.error_type, "ValueError")
+        self.assertIn("token_mask shape", result.error.message)
+    self.assertEqual(core.calls, 0)
+
+  def test_compute_logps_rejects_segment_metadata_with_token_mask(self):
+    core = _StubCore()
+    req = _logprobs_request(
+        batch=2,
+        prompt_tokens=np.zeros((2, 0), dtype=np.int32),
+        segment_ids=np.ones((2, 3), dtype=np.int32),
+        segment_positions=np.zeros((2, 3), dtype=np.int32),
+        token_mask=np.ones((2, 3), dtype=np.bool_),
+    )
+    result = _worker(core, chunk_size=1).compute_logps(req)
+    self.assertIsNotNone(result.error)
+    self.assertEqual(result.error.error_type, "ValueError")
+    self.assertIn("not both", result.error.message)
+    self.assertEqual(core.calls, 0)
+
   def test_per_token_logps_rejects_unpadded_trajectory_items(self):
     item = datatypes.TrajectoryItem(
         group_index=0,

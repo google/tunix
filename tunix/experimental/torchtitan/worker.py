@@ -73,6 +73,9 @@ def slice_payload_for_rank(
       completion_ids=_slice_required(payload.completion_ids),
       completion_mask=_slice_required(payload.completion_mask),
       advantages=_slice_required(payload.advantages),
+      completion_attention_mask=_slice_optional(
+          payload.completion_attention_mask
+      ),
       segment_ids=_slice_optional(payload.segment_ids),
       segment_positions=_slice_optional(payload.segment_positions),
       ref_per_token_logps=_slice_optional(payload.ref_per_token_logps),
@@ -463,7 +466,20 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
       )
 
     pad_id = int(items.pad_id)
-    if np.any((prompt != pad_id).sum(axis=1) <= 0):
+    if items.token_mask is None:
+      prompt_mask = prompt != pad_id
+    else:
+      token_mask = np.asarray(items.token_mask, dtype=np.bool_)
+      expected_shape = (batch_size, prompt.shape[1] + completion.shape[1])
+      if token_mask.shape != expected_shape:
+        raise ValueError(
+            f"token_mask shape {token_mask.shape} does not match expected"
+            f" shape {expected_shape}."
+        )
+      # Keeps real prompt tokens equal to `pad_id`. The completion part is not
+      # needed: the engine places completion tokens by position.
+      prompt_mask = token_mask[:, : prompt.shape[1]]
+    if np.any(prompt_mask.sum(axis=1) <= 0):
       raise ValueError(
           "Every RL prompt must have >= 1 valid token; found row with"
           " prompt_len <= 0."
@@ -484,15 +500,22 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
         if padded_bs > batch_size:
           pad_count = padded_bs - batch_size
           dummy_p = np.tile(prompt[:1], (pad_count, 1))
+          dummy_m = np.tile(prompt_mask[:1], (pad_count, 1))
           dummy_c = np.tile(completion[:1], (pad_count, 1))
           padded_p = np.concatenate([prompt, dummy_p], axis=0)
+          padded_m = np.concatenate([prompt_mask, dummy_m], axis=0)
           padded_c = np.concatenate([completion, dummy_c], axis=0)
         else:
           padded_p = prompt
+          padded_m = prompt_mask
           padded_c = completion
 
         slices_p = [
             padded_p[r * per_rank : (r + 1) * per_rank]
+            for r in range(world_size)
+        ]
+        slices_m = [
+            padded_m[r * per_rank : (r + 1) * per_rank]
             for r in range(world_size)
         ]
         slices_c = [
@@ -502,7 +525,14 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
 
         with self._spmd_collective():
           dist.broadcast_object_list(
-              [["per_token_logps", slices_p, slices_c, pad_id, temperature]],
+              [[
+                  "per_token_logps",
+                  slices_p,
+                  slices_m,
+                  slices_c,
+                  pad_id,
+                  temperature,
+              ]],
               src=0,
               group=self._control_pg,
           )
@@ -511,6 +541,7 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
               completion_tokens=slices_c[0],
               pad_id=pad_id,
               temperature=temperature,
+              prompt_mask=slices_m[0],
           )
           gathered: list[Any] = [None] * world_size
           dist.gather_object(
@@ -529,6 +560,7 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
             completion_tokens=completion,
             pad_id=pad_id,
             temperature=temperature,
+            prompt_mask=prompt_mask,
         )
       return datatypes.LogprobsResponse(
           request_id=items.request_id,
@@ -843,12 +875,13 @@ def run_follower_loop(
     elif cmd == "update":
       engine.update(dp_group=dp_pg)
     elif cmd == "per_token_logps":
-      slices_p, slices_c, pad_id, temperature = cmd_data[1:]
+      slices_p, slices_m, slices_c, pad_id, temperature = cmd_data[1:]
       local_logps = engine.per_token_logps(
           prompt_tokens=slices_p[rank],
           completion_tokens=slices_c[rank],
           pad_id=pad_id,
           temperature=temperature,
+          prompt_mask=slices_m[rank],
       )
       dist.gather_object(local_logps, None, dst=0, group=control_pg)
     elif cmd == "prepare_weight_sync":
