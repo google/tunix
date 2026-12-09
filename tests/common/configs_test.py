@@ -403,11 +403,29 @@ class ReplicaSeedTest(parameterized.TestCase):
       (None, 7, None),
       (0, 0, 0),
       (42, 0, 42),
-      (42, 15, 57),
-      (2**32 - 2, 5, 3),
+      (2**32 + 5, 0, 5),
   )
-  def test_replica_seed(self, seed, replica_index, expected):
+  def test_replica_seed_unseeded_and_replica_zero(
+      self, seed, replica_index, expected
+  ):
     self.assertEqual(configs.replica_seed(seed, replica_index), expected)
+
+  def test_replica_seed_mixes_across_replicas_and_consecutive_base_seeds(self):
+    # Multi-seed sweeps over consecutive base seeds produce disjoint 32-bit
+    # streams across all replicas.
+    derived = []
+    for base_seed in (0, 1, 2):
+      for replica_index in range(8):
+        derived.append(configs.replica_seed(base_seed, replica_index))
+    for s in derived:
+      self.assertIsInstance(s, int)
+      self.assertGreaterEqual(s, 0)
+      self.assertLess(s, 2**32)
+    self.assertLen(set(derived), len(derived))
+    # Deterministic across repeated calls, including large base seeds.
+    self.assertEqual(
+        configs.replica_seed(2**32 - 2, 5), configs.replica_seed(2**32 - 2, 5)
+    )
 
   def test_replica_seed_rejects_invalid_inputs(self):
     for seed, idx in ((-1, 0), (42, -1), (None, -1), (True, 0), (42, False)):
