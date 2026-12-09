@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 import contextlib
 import dataclasses
 import enum
@@ -900,6 +900,52 @@ class TrainerWorker(abstract_worker.Worker):
       self.state = WorkerState.ERROR
       raise
 
+  @staticmethod
+  def _checkpoint_step_attrs(
+      *,
+      step: int | np.integer | None = None,
+      metadata: Any = None,
+  ) -> dict[str, int] | None:
+    """Extracts a validated integer `step` event attribute, or None."""
+    resolved_step = (
+        metadata.get("step")
+        if step is None and isinstance(metadata, Mapping)
+        else step
+    )
+    if isinstance(resolved_step, (int, np.integer)) and not isinstance(
+        resolved_step, bool
+    ):
+      return {"step": int(resolved_step)}
+    return None
+
+  @contextlib.contextmanager
+  def _track_checkpoint(
+      self,
+      phase: str,
+      *,
+      step: int | None = None,
+      metadata: Any = None,
+  ) -> Iterator[Callable[[Any], Any]]:
+    """Tracks checkpoint RPC latency and OTel events with step attributes."""
+    done_attrs: dict[str, int] = {}
+
+    def _record_restored(restored: Any) -> Any:
+      if attrs := self._checkpoint_step_attrs(metadata=restored):
+        done_attrs.update(attrs)
+      return restored
+
+    with (
+        self._events.track(
+            phase,
+            attributes=self._checkpoint_step_attrs(
+                step=step, metadata=metadata
+            ),
+            done_attrs=done_attrs,
+        ),
+        self._otel.track_rpc(phase=phase),
+    ):
+      yield _record_restored
+
   @abstract_worker.offload_to_thread
   def save_checkpoint(
       self,
@@ -910,21 +956,9 @@ class TrainerWorker(abstract_worker.Worker):
   ) -> datatypes.Response:
     """Force the trainer to serialize its state (model + optimizer)."""
     trainer = self._ensure_ready()
-    ckpt_attrs: dict[str, int] | None = None
-    if self._events.enabled:
-      resolved_step = (
-          metadata.get("step")
-          if step is None and isinstance(metadata, Mapping)
-          else step
-      )
-      if isinstance(resolved_step, (int, np.integer)) and not isinstance(
-          resolved_step, bool
-      ):
-        ckpt_attrs = {"step": int(resolved_step)}
     try:
-      with (
-          self._events.track("checkpoint_save", attributes=ckpt_attrs),
-          self._otel.track_rpc(phase="checkpoint_save"),
+      with self._track_checkpoint(
+          "checkpoint_save", step=step, metadata=metadata
       ):
         trainer.save_checkpoint(metadata, step=step, force=force)
       self._last_error = None
@@ -942,8 +976,8 @@ class TrainerWorker(abstract_worker.Worker):
     # matches Step-0 cold start (tradeoff: a failed restore still enters
     # `warmup` until the next completed step).
     self._otel.reset_idle(enter_warmup=True)
-    with self._otel.track_rpc():
-      return trainer.restore_checkpoint(step=step)
+    with self._track_checkpoint("checkpoint_restore", step=step) as record:
+      return record(trainer.restore_checkpoint(step=step))
 
   @abstract_worker.offload_to_thread
   def prepare_weight_sync(self, sync_request: Any = None) -> Any:
