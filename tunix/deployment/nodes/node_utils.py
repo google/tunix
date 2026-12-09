@@ -55,6 +55,10 @@ ProcessRole = resolve_config.ProcessRole
 # (0-based) when `cluster_config.rollout_replicas > 1`, instead of giving each
 # replica its own config.
 ROLLOUT_REPLICA_ENV = "DIST_RL_ROLLOUT_REPLICA"
+# Environment variable naming the auxiliary rollout pool (`rollout_pools.<name>`)
+# that a rollout node process serves; unset or empty serves the primary
+# `"rollout"` pool.
+POOL_NAME_ENV = "DIST_RL_POOL_NAME"
 # Environment variable holding the worker's gRPC port on
 # `cluster_config.target: external`, where the launcher assigns each process
 # its own port (e.g. one a job scheduler allocates), instead of giving each
@@ -73,6 +77,7 @@ CONFIG_SHA256_METADATA_KEY = "config_sha256"
 # nodes set; the prefixes are whole namespaces.
 _LOGGED_ENV_VARS = frozenset({
     ROLLOUT_REPLICA_ENV,
+    POOL_NAME_ENV,
     WORKER_PORT_ENV,
     "ALLOW_MULTIPLE_LIBTPU_LOAD",
     "DISABLE_JAX_CACHE",
@@ -392,6 +397,8 @@ def worker_id(
     hp: resolve_config.DistHyperParameters,
     role: NodeRole,
     local_worker_id: str,
+    *,
+    pool_name: str | None = None,
 ) -> str:
   """Returns the worker id this node registers with.
 
@@ -430,7 +437,11 @@ def worker_id(
   if int(cluster["rollout_replicas"]) == 1:
     return role_id
   # `rollout-<i>` matches `rollout.LOCAL_WORKER_ID = "rollout-0"`.
-  return f"{role_id}-{replica}" if target == "k8s" else f"{role}-{replica}"
+  if target == "k8s":
+    return f"{role_id}-{replica}"
+  if pool_name:
+    return f"{role}-{pool_name}-{replica}"
+  return f"{role}-{replica}"
 
 
 def service_port(hp: resolve_config.DistHyperParameters, role: NodeRole) -> int:

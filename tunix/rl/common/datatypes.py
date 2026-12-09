@@ -23,6 +23,7 @@ from collections.abc import Callable, Mapping
 import dataclasses
 import enum
 import math
+import re
 import time
 from typing import Any, Dict, Protocol, TypeAlias, TypeVar, runtime_checkable
 import uuid
@@ -55,6 +56,63 @@ routed_experts_bytes_per_token = common_datatypes.routed_experts_bytes_per_token
 # Marks a router-replay slot the trainer must not replay, so the model falls
 # back to its own gate there. Matches what MaxText's replay path expects.
 UNSET_ROUTED_EXPERT = -1
+
+ROLLOUT_POOL_ROLE_PREFIX = f"{Role.ROLLOUT.value}:"
+ROLLOUT_POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def rollout_pool_role(pool: Role | str | None = None) -> str:
+  """Normalizes a rollout pool name or role to its canonical registry role.
+
+  The default actor-synced rollout pool maps to `"rollout"`. Named auxiliary
+  pools (e.g. `"judge"` or `"rollout:judge"`) map to `"rollout:<name>"`.
+  """
+  if pool is None:
+    return Role.ROLLOUT.value
+  raw = pool.value if isinstance(pool, Role) else str(pool)
+  if not raw or raw == Role.ROLLOUT.value:
+    return Role.ROLLOUT.value
+  name = raw.removeprefix(ROLLOUT_POOL_ROLE_PREFIX)
+  if not ROLLOUT_POOL_NAME_RE.match(name):
+    raise ValueError(
+        f"Invalid rollout pool name {pool!r}; must match"
+        f" {ROLLOUT_POOL_NAME_RE.pattern!r}."
+    )
+  if name == Role.ROLLOUT.value:
+    return Role.ROLLOUT.value
+  return f"{ROLLOUT_POOL_ROLE_PREFIX}{name}"
+
+
+def rollout_pool_name(role: Role | str) -> str:
+  """Returns the short pool name (`"rollout"` or `<name>`) for a rollout role."""
+  return rollout_pool_role(role).removeprefix(ROLLOUT_POOL_ROLE_PREFIX)
+
+
+def is_rollout_role(role: Role | str) -> bool:
+  """Returns True when `role` is a canonical default or named rollout role."""
+  raw = role.value if isinstance(role, Role) else str(role)
+  if raw == Role.ROLLOUT.value:
+    return True
+  if not raw.startswith(ROLLOUT_POOL_ROLE_PREFIX):
+    return False
+  suffix = raw.removeprefix(ROLLOUT_POOL_ROLE_PREFIX)
+  return suffix != Role.ROLLOUT.value and bool(
+      ROLLOUT_POOL_NAME_RE.match(suffix)
+  )
+
+
+def is_rollout_worker_roles(roles: frozenset[str] | set[str]) -> bool:
+  """Returns True when a worker's role set represents a rollout pool worker."""
+  return any(is_rollout_role(r) for r in roles) and not (
+      Role.ACTOR.value in roles or Role.CRITIC.value in roles
+  )
+
+
+def worker_syncs_weights(info: "WorkerInfo") -> bool:
+  """Returns whether a rollout worker participates in actor weight sync."""
+  if "sync_weights" in info.resources:
+    return bool(info.resources["sync_weights"])
+  return Role.ROLLOUT.value in info.roles
 
 
 # Re-export assistant_text and prompt_text from canonical agent_types module.

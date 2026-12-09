@@ -252,11 +252,14 @@ class ClusterOrchestrator:
       self, infos: Sequence[datatypes.WorkerInfo]
   ) -> None:
     """Verifies rollout workers' trajectory store and weight sync timeout configs."""
-    rollout_infos = [
-        info for info in infos if datatypes.Role.ROLLOUT.value in info.roles
+    all_rollout_infos = [
+        info for info in infos if datatypes.is_rollout_worker_roles(info.roles)
     ]
-    self._verify_rollout_trajectory_store_configs(rollout_infos)
-    self._verify_rollout_weight_sync_timeouts(rollout_infos)
+    self._verify_rollout_trajectory_store_configs(all_rollout_infos)
+    synced_rollout_infos = [
+        info for info in all_rollout_infos if datatypes.worker_syncs_weights(info)
+    ]
+    self._verify_rollout_weight_sync_timeouts(synced_rollout_infos)
 
   def _verify_rollout_trajectory_store_configs(
       self, infos: Sequence[datatypes.WorkerInfo]

@@ -261,6 +261,12 @@ vllm_config:
   # `maxtext_config`) is deep-merged onto what the rollout node builds.
   engine_kwargs: {}
 
+# Optional frozen named auxiliary rollout worker pools (for example an agentic
+# LLM-as-judge pool). Maps each pool name (serving role `"rollout:<name>"`) to
+# a list of standard override strings (`override_config_file=...` or
+# `section.key=value`) merged on top of the root config with weight sync off.
+rollout_pools: {}
+
 chat_parser_config:
   type: "raw"
   enable_thinking: false

@@ -68,6 +68,8 @@ class AbstractRLEngine(Protocol):
   async def dispatch_rollout_requests(
       self,
       requests: Sequence[datatypes.RolloutRequest],
+      *,
+      pool: datatypes.Role | str = datatypes.Role.ROLLOUT,
   ) -> list[str]:
     """Low-level primitive: Dispatches pre-formed RolloutRequests using prefix routing.
 
@@ -91,6 +93,7 @@ class AbstractRLEngine(Protocol):
       route_metadata: Mapping[str, Any] | None = None,
       stage_routed_experts: bool = False,
       max_response_length: int | None = None,
+      pool: datatypes.Role | str = datatypes.Role.ROLLOUT,
   ) -> list[str]:
     """High-level convenience: Expands prompts by num_generations and dispatches rollouts.
 
@@ -130,7 +133,10 @@ class AbstractRLEngine(Protocol):
     ...
 
   async def poll_rollouts(
-      self, timeout_s: float = remote_execution.LONG_POLL_TIMEOUT_S
+      self,
+      timeout_s: float = remote_execution.LONG_POLL_TIMEOUT_S,
+      *,
+      pool: datatypes.Role | str = datatypes.Role.ROLLOUT,
   ) -> list[datatypes.TrajectoryItem]:
     """Retrieves completed rollout responses from workers via long-polling."""
     ...
@@ -139,6 +145,8 @@ class AbstractRLEngine(Protocol):
       self,
       prompts: Sequence[Any],
       route_metadata: Mapping[str, Any] | None = None,
+      *,
+      pool: datatypes.Role | str = datatypes.Role.ROLLOUT,
   ) -> list[datatypes.TrajectoryItem]:
     """Synchronous batched rollout generation over rollout workers."""
     ...

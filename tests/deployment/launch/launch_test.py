@@ -1889,6 +1889,234 @@ class LaunchScriptsTest(absltest.TestCase):
     self.assertIn('--labels="ray.io/tpu-worker-id=${POD_INDEX}"', roll_cmd)
     self.assertIn('grep -E -q "/64(\\.0)? TPU"', roll_cmd)
 
+  def test_k8s_and_local_dry_run_deploy_auxiliary_rollout_pools_with_sandbox_env(
+      self,
+  ):
+    recipe = self.create_tempfile(
+        "k8s_multi_pool.yaml",
+        content="""
+cluster_config:
+  target: k8s
+  run_id: run_aux_pools
+  k8s:
+    tunix_image: test-image
+    orchestrator_id: custom-orch
+    trainer_id: custom-train
+    rollout_id: custom-roll
+    teardown_gang_on_exit: true
+    rollout:
+      jobset_yaml: jobset.mcjax.ray.yaml
+      tpu_slice: tpuv5e:2x4
+weight_sync_config:
+  mode: raiden
+kubernetes_config:
+  namespace: swe-ns
+  node_selector_key: cloud.google.com/gke-nodepool
+  node_selector_val: swe-pool
+rollout_pools:
+  critic:
+    - cluster_config.rollout_replicas=1
+    - cluster_config.k8s.rollout.tpu_slice=tpuv5e:2x2
+  judge:
+    - cluster_config.rollout_replicas=2
+    - cluster_config.k8s.rollout.tpu_slice=tpuv5e:4x4
+""",
+    )
+    k8s_res = self._run_launch([
+        "start",
+        "--dry-run",
+        f"override_config_file={recipe.full_path}",
+    ])
+    self.assertEqual(k8s_res.returncode, 0, msg=k8s_res.stderr)
+    jobsets = _dry_run_jobsets(k8s_res.stdout)
+    self.assertCountEqual(
+        jobsets,
+        [
+            "custom-orch",
+            "custom-train",
+            "custom-roll",
+            "custom-roll-critic",
+            "custom-roll-judge-0",
+            "custom-roll-judge-1",
+        ],
+    )
+    # Judge pods carry DIST_RL_POOL_NAME=judge, replica index, AND the shared
+    # ORCHESTRATOR_ID + kubernetes_config env for warmpooled sandboxing, while
+    # omitting RAIDEN_USE_FFI since auxiliary pools are frozen.
+    for idx in (0, 1):
+      judge_cmd = jobsets[f"custom-roll-judge-{idx}"]["spec"]["replicatedJobs"][
+          0
+      ]["template"]["spec"]["template"]["spec"]["containers"][0]["command"][2]
+      self.assertIn("DIST_RL_POOL_NAME=judge", judge_cmd)
+      self.assertIn(f"DIST_RL_ROLLOUT_REPLICA={idx}", judge_cmd)
+      self.assertIn("ORCHESTRATOR_ID=custom-orch", judge_cmd)
+      self.assertIn("NAMESPACE=swe-ns", judge_cmd)
+      self.assertIn(
+          "NODE_SELECTOR_KEY=cloud.google.com/gke-nodepool", judge_cmd
+      )
+      self.assertIn("NODE_SELECTOR_VAL=swe-pool", judge_cmd)
+      self.assertNotIn("RAIDEN_USE_FFI", judge_cmd)
+
+    # Critic pool carries DIST_RL_POOL_NAME=critic and gang label.
+    critic_js = jobsets["custom-roll-critic"]
+    self.assertEqual(
+        critic_js["metadata"]["labels"]["scheduling.x-k8s.io/gang-id"],
+        "run_aux_pools",
+    )
+    critic_cmd = critic_js["spec"]["replicatedJobs"][0]["template"]["spec"][
+        "template"
+    ]["spec"]["containers"][0]["command"][2]
+    self.assertIn("DIST_RL_POOL_NAME=critic", critic_cmd)
+    self.assertNotIn("RAIDEN_USE_FFI", critic_cmd)
+
+    # `stop --dry-run` deletes auxiliary rollout pool JobSets too.
+    stop_res = self._run_launch([
+        "stop",
+        "--dry-run",
+        f"override_config_file={recipe.full_path}",
+    ])
+    self.assertEqual(stop_res.returncode, 0, msg=stop_res.stderr)
+    self.assertIn("kubectl delete jobset custom-roll-critic", stop_res.stdout)
+    self.assertIn(
+        "kubectl delete jobset custom-roll-judge-0 custom-roll-judge-1",
+        stop_res.stdout,
+    )
+
+    # Local dry-run prints auxiliary rollout pool commands as well.
+    local_recipe = self.create_tempfile(
+        "local_multi_pool.yaml",
+        content="""
+cluster_config:
+  target: local
+  run_id: run_local_pools
+rollout_pools:
+  critic:
+    - cluster_config.local.rollout_devices=4,5
+  judge:
+    - cluster_config.local.rollout_devices=6,7
+""",
+    )
+    local_res = self._run_launch([
+        "--dry-run",
+        f"override_config_file={local_recipe.full_path}",
+    ])
+    self.assertEqual(local_res.returncode, 0, msg=local_res.stderr)
+    self.assertIn(
+        "Rollout pool 'critic' environment: DIST_RL_POOL_NAME=critic",
+        local_res.stdout,
+    )
+    self.assertIn(
+        "Rollout pool 'judge' environment: DIST_RL_POOL_NAME=judge",
+        local_res.stdout,
+    )
+
+  def test_k8s_aux_rollout_pool_isolates_empty_env_and_preserves_newlines(self):
+    recipe = self.create_tempfile(
+        "k8s_aux_env_isolation.yaml",
+        content="""
+cluster_config:
+  target: k8s
+  run_id: run_aux_iso
+  roles:
+    rollout:
+      env:
+        PRIMARY_ONLY_FLAG: "from_primary"
+  k8s:
+    tunix_image: test-image
+    rollout_id: iso-roll
+    rollout:
+      jobset_yaml: jobset.mcjax.ray.yaml
+rollout_pools:
+  emptyenv: []
+  multiline:
+    - 'cluster_config.roles.rollout.env={"MULTILINE_NOTE": "first_line\\nsecond_line"}'
+""",
+    )
+    res = self._run_launch([
+        "--dry-run",
+        f"override_config_file={recipe.full_path}",
+    ])
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    docs = [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
+    by_name = {
+        d["metadata"]["name"]: d
+        for d in docs
+        if d.get("kind") == "JobSet"
+    }
+    self.assertIn("iso-roll", by_name)
+    self.assertIn("iso-roll-emptyenv", by_name)
+    self.assertIn("iso-roll-multiline", by_name)
+    primary_cmd = by_name["iso-roll"]["spec"]["replicatedJobs"][0]["template"][
+        "spec"
+    ]["template"]["spec"]["containers"][0]["command"][2]
+    empty_cmd = by_name["iso-roll-emptyenv"]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]["spec"]["containers"][0]["command"][2]
+    multiline_cmd = by_name["iso-roll-multiline"]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]["spec"]["containers"][0]["command"][2]
+    self.assertIn("PRIMARY_ONLY_FLAG=from_primary", primary_cmd)
+    self.assertNotIn("PRIMARY_ONLY_FLAG", empty_cmd)
+    self.assertIn("MULTILINE_NOTE=", multiline_cmd)
+    self.assertIn("first_line", multiline_cmd)
+    self.assertIn("second_line", multiline_cmd)
+
+  def test_aux_rollout_pool_applies_local_main_and_k8s_tpu_reservation_overrides(
+      self,
+  ):
+    local_recipe = self.create_tempfile(
+        "local_aux_main_override.yaml",
+        content="""
+cluster_config:
+  target: local
+  run_id: run_aux_main
+rollout_pools:
+  judge:
+    - cluster_config.local.rollout_devices=6,7
+    - cluster_config.roles.rollout.main=custom.judge_node.main
+""",
+    )
+    local_res = self._run_launch([
+        "--dry-run",
+        f"override_config_file={local_recipe.full_path}",
+    ])
+    self.assertEqual(local_res.returncode, 0, msg=local_res.stderr)
+    self.assertIn("--process_main=custom.judge_node.main", local_res.stdout)
+
+    k8s_recipe = self.create_tempfile(
+        "k8s_aux_reservation_override.yaml",
+        content="""
+cluster_config:
+  target: k8s
+  run_id: run_aux_resv
+  k8s:
+    tunix_image: test-image
+    rollout_id: resv-roll
+    tpu_reservation: primary-resv
+    rollout:
+      jobset_yaml: jobset.mcjax.ray.yaml
+rollout_pools:
+  judge:
+    - cluster_config.k8s.tpu_reservation=judge-resv
+""",
+    )
+    k8s_res = self._run_launch([
+        "--dry-run",
+        f"override_config_file={k8s_recipe.full_path}",
+    ])
+    self.assertEqual(k8s_res.returncode, 0, msg=k8s_res.stderr)
+    docs = [
+        d for d in yaml.safe_load_all(k8s_res.stdout) if isinstance(d, dict)
+    ]
+    by_name = {
+        d["metadata"]["name"]: yaml.safe_dump(d)
+        for d in docs
+        if d.get("kind") == "JobSet"
+    }
+    self.assertIn("primary-resv", by_name["resv-roll"])
+    self.assertIn("judge-resv", by_name["resv-roll-judge"])
+    self.assertNotIn("primary-resv", by_name["resv-roll-judge"])
+
 
 if __name__ == "__main__":
   absltest.main()
