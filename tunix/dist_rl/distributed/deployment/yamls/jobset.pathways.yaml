@@ -234,6 +234,8 @@ spec:
                     fieldPath: metadata.labels['batch.kubernetes.io/job-completion-index']
               - name: JAX_PLATFORMS
                 value: "proxy,cpu"
+              - name: TUNIX_ALLOCATED_CHIPS
+                value: "${NUM_CHIPS}"
               - name: JAX_BACKEND_TARGET
                 value: "grpc://localhost:29000"
               - name: VLLM_ENABLE_V1_MULTIPROCESSING

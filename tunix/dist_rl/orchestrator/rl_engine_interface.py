@@ -363,10 +363,6 @@ class AbstractRLEngine(Protocol):
     """Abandons in-flight rollouts and clears staged routing on workers."""
     ...
 
-  def fault_tolerance_metrics(self) -> Mapping[str, float]:
-    """Returns live fault-tolerance metrics (`ft/*`) for OpenTelemetry export."""
-    ...
-
   async def save_checkpoint(
       self,
       role: datatypes.Role = datatypes.Role.ACTOR,

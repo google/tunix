@@ -19,14 +19,59 @@ from concurrent import futures
 import contextlib
 import dataclasses
 import functools
+import logging
 import queue
 import threading
 import time
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
+_logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 # A call to run on the observer thread, and the future awaiting its result.
 _Task = tuple[Callable[[], Any], futures.Future[Any] | None]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class DeviceWindow:
+  """Monotonic execution window of one device computation."""
+
+  enter_s: float
+  start_s: float
+  done_s: float
+  ok: bool
+  device_tracked: bool
+
+  @property
+  def duration_s(self) -> float:
+    return max(0.0, self.done_s - self.start_s)
+
+  @property
+  def queue_wait_s(self) -> float:
+    return max(0.0, self.start_s - self.enter_s)
+
+
+class WaitSetter(Protocol):
+  """Setter yielded by `busy_scope()` for async device readiness handoff."""
+
+  def __call__(
+      self,
+      wait_until_done: Callable[[], object],
+      /,
+      *,
+      on_start: Callable[[float], None] | None = None,
+      on_done: Callable[[DeviceWindow], None] | None = None,
+  ) -> None:
+    ...
+
+
+def _run_callback(fn: Callable[..., None], *args: Any) -> None:
+  """Invokes an optional observer hook without propagating hook failures."""
+  try:
+    fn(*args)
+  except Exception:  # pylint: disable=broad-exception-caught
+    _logger.warning(
+        "DeviceIdleTracker observer callback failed.", exc_info=True
+    )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -54,7 +99,7 @@ class DeviceIdleTracker:
   Threading contract: `busy_scope()`, `flush()`, `reset()`, and `close()` are
   driven sequentially by the owning worker thread; `idle_snapshot()` is safe to
   call from any thread. State ownership: `_free_at`, `_armed`, `_phase`,
-  `_sync_busy`, `_async_in_flight`, `_banked_idle_s`, `_error`,
+  `_sync_busy`, `_async_in_flight`, `_banked_idle_by_phase`, `_error`,
   `_closed`, and `_thread` are guarded by `_lock`; `_idle_times` is confined to
   the observer thread.
   """
@@ -68,17 +113,31 @@ class DeviceIdleTracker:
   ) -> None:
     self._clock = clock
     self._free_at: float = clock()
+    self._last_device_done_s: float = float("-inf")
     self._armed: bool = armed
     self._phase: str = initial_phase
     self._sync_busy: int = 0
     self._async_in_flight: int = 0
-    self._banked_idle_s: float = 0.0
+    self._banked_idle_by_phase: dict[str, float] = {}
     self._idle_times: list[float] = []
     self._error: Exception | None = None
     self._lock = threading.Lock()
     self._closed: bool = False
     self._tasks: queue.SimpleQueue[_Task | None] = queue.SimpleQueue()
     self._thread: threading.Thread | None = None
+
+  def _switch_phase_locked(
+      self, next_phase: str | None, now: float | None = None
+  ) -> None:
+    """Banks open idle and transitions into `next_phase`; caller holds lock."""
+    if self._closed or next_phase is None or next_phase == self._phase:
+      return
+    t = self._clock() if now is None else now
+    # Bank any open idle into the leaving phase before switching so re-entering
+    # that phase later can never regress below a previously scraped total.
+    self._bank_open_idle_locked(t)
+    self._phase = next_phase
+    self._free_at = max(self._free_at, t)
 
   def idle_snapshot(self) -> IdleSnapshot:
     """Returns a point-in-time `IdleSnapshot` in `O(1)` time.
@@ -90,6 +149,7 @@ class DeviceIdleTracker:
     value.
     """
     with self._lock:
+      banked = self._banked_idle_by_phase.get(self._phase, 0.0)
       if (
           not self._armed
           or self._closed
@@ -100,14 +160,14 @@ class DeviceIdleTracker:
             armed=self._armed,
             phase=self._phase,
             current_sec=0.0,
-            total_sec=self._banked_idle_s,
+            total_sec=banked,
         )
       open_idle_s = max(0.0, self._clock() - self._free_at)
       return IdleSnapshot(
           armed=True,
           phase=self._phase,
           current_sec=open_idle_s,
-          total_sec=self._banked_idle_s + open_idle_s,
+          total_sec=banked + open_idle_s,
       )
 
   def _bank_open_idle_locked(self, t: float) -> float:
@@ -116,12 +176,14 @@ class DeviceIdleTracker:
       return 0.0
     idle_s = max(0.0, t - self._free_at)
     if self._armed and not self._closed:
-      self._banked_idle_s += idle_s
+      self._banked_idle_by_phase[self._phase] = (
+          self._banked_idle_by_phase.get(self._phase, 0.0) + idle_s
+      )
     self._free_at = max(self._free_at, t)
     return idle_s
 
   @contextlib.contextmanager
-  def busy_scope(self) -> Iterator[Callable[[Callable[[], object]], None]]:
+  def busy_scope(self) -> Iterator[WaitSetter]:
     """Marks the device busy across a host call; optionally hands off a token.
 
     Entering takes `self._lock`, reads the clock, and banks any open idle
@@ -133,44 +195,221 @@ class DeviceIdleTracker:
     otherwise the device is marked free on scope exit.
 
     Yields:
-      A setter `set_wait_until_done(fn)` for async device completion handoff.
+      A `WaitSetter` accepting `wait_until_done` plus optional observer hooks
+      `on_start(start_mono_s)` and `on_done(DeviceWindow)` invoked on the
+      observer thread before/after awaiting `wait_until_done` (with `t_done`
+      sampled before `on_done` and `_async_in_flight` decremented after
+      `on_done`). If `close()` prevents handoff on scope exit, `busy_scope()`
+      invokes `on_start`/`on_done` directly with `device_tracked=False`.
     """
     with self._lock:
-      idle_s = self._bank_open_idle_locked(self._clock())
+      t_enter = self._clock()
+      idle_s = self._bank_open_idle_locked(t_enter)
       self._sync_busy += 1
 
     wait_fn: Callable[[], object] | None = None
+    on_start_fn: Callable[[float], None] | None = None
+    on_done_fn: Callable[[DeviceWindow], None] | None = None
 
-    def _set_wait(fn: Callable[[], object]) -> None:
-      nonlocal wait_fn
-      wait_fn = fn
+    def _set_wait(
+        wait_until_done: Callable[[], object],
+        /,
+        *,
+        on_start: Callable[[float], None] | None = None,
+        on_done: Callable[[DeviceWindow], None] | None = None,
+    ) -> None:
+      nonlocal wait_fn, on_start_fn, on_done_fn
+      wait_fn = wait_until_done
+      on_start_fn = on_start
+      on_done_fn = on_done
 
+    body_ok = False
     try:
       yield _set_wait
+      body_ok = True
     finally:
       handed_off = False
       if wait_fn is not None:
         handed_off = self._handoff_from_scope(
             idle_s=idle_s,
+            t_enter=t_enter,
             wait_until_done=wait_fn,
+            on_start=on_start_fn,
+            on_done=on_done_fn,
         )
       if not handed_off:
-        with self._lock:
-          self._sync_busy -= 1
-          self._free_at = max(self._free_at, self._clock())
+        if wait_fn is not None:
+          self._finish_rejected_handoff(
+              t_enter=t_enter,
+              body_ok=body_ok,
+              on_start=on_start_fn,
+              on_done=on_done_fn,
+          )
+        else:
+          with self._lock:
+            self._sync_busy -= 1
+            self._free_at = max(self._free_at, self._clock())
 
-  def reset(self) -> None:
-    """Banks any open idle, arms the tracker, and clears step waits/errors."""
-    self._call(self._reset)
+  @property
+  def clock(self) -> Callable[[], float]:
+    """Returns the monotonic clock driving this tracker."""
+    return self._clock
+
+  def _wait_for_pending(self) -> None:
+    """Waits for previously queued observer work without mutating idle state."""
+    with self._lock:
+      if (
+          self._thread is None
+          or self._closed
+          or self._async_in_flight == 0
+      ):
+        return
+    try:
+      self._call(lambda: None)
+    except RuntimeError:
+      # Tracker closed concurrently before the barrier ran.
+      pass
+
+  def _finish_rejected_handoff(
+      self,
+      *,
+      t_enter: float,
+      body_ok: bool,
+      on_start: Callable[[float], None] | None,
+      on_done: Callable[[DeviceWindow], None] | None,
+  ) -> None:
+    """Completes an async handoff rejected on `close()` as a host fallback."""
+    with self._lock:
+      self._sync_busy -= 1
+      t_done = self._clock()
+      self._free_at = max(self._free_at, t_done)
+      t_start = max(t_enter, self._last_device_done_s) if body_ok else t_enter
+      t_win_done = max(t_start, t_done)
+      if body_ok:
+        self._last_device_done_s = max(self._last_device_done_s, t_win_done)
+    if on_start is not None:
+      _run_callback(on_start, t_start)
+    if on_done is not None:
+      _run_callback(
+          on_done,
+          DeviceWindow(
+              enter_s=t_enter,
+              start_s=t_start,
+              done_s=t_win_done,
+              ok=body_ok,
+              device_tracked=False,
+          ),
+      )
+
+  def _complete_sync_window(
+      self,
+      *,
+      enter_s: float,
+      start_s: float | None,
+      ok: bool,
+      on_start: Callable[[float], None] | None,
+      on_done: Callable[[DeviceWindow], None] | None,
+  ) -> None:
+    """Resolves a synchronous `DeviceWindow` and fires deferred callbacks."""
+    if start_s is None and ok:
+      self._wait_for_pending()
+    with self._lock:
+      if start_s is not None:
+        resolved_start = start_s
+      elif ok:
+        resolved_start = max(enter_s, self._last_device_done_s)
+      else:
+        resolved_start = enter_s
+      done_s = max(resolved_start, self._clock())
+      if ok:
+        self._last_device_done_s = max(self._last_device_done_s, done_s)
+    if start_s is None and on_start is not None:
+      _run_callback(on_start, resolved_start)
+    if on_done is not None:
+      _run_callback(
+          on_done,
+          DeviceWindow(
+              enter_s=enter_s,
+              start_s=resolved_start,
+              done_s=done_s,
+              ok=ok,
+              device_tracked=False,
+          ),
+      )
+
+  @contextlib.contextmanager
+  def sync_window(
+      self,
+      *,
+      on_start: Callable[[float], None] | None = None,
+      on_done: Callable[[DeviceWindow], None] | None = None,
+      defer_start: bool = False,
+  ) -> Iterator[Callable[[], None]]:
+    """Brackets a synchronous op with a non-overlapping monotonic `DeviceWindow`.
+
+    When no async work is in flight and `defer_start` is False, invokes
+    `on_start(start_s)` immediately on entry. Otherwise defers `on_start` until
+    exit, draining pending observer work on normal completion without mutating
+    idle state (`_idle_times`, `_phase`, or `_error`).
+
+    Args:
+      on_start: Optional callback receiving monotonic `start_s`.
+      on_done: Optional callback receiving the resolved `DeviceWindow`
+        (`device_tracked=False`).
+      defer_start: Always defer `on_start` until exit (used by async-capable
+        ops that may cancel the sync fallback via the yielded callable).
+
+    Yields:
+      A zero-arg `cancel()` callable that suppresses fallback emission on exit
+      when async handoff takes over via `busy_scope()`.
+    """
+    with self._lock:
+      enter_s = self._clock()
+      defer = defer_start or self._async_in_flight > 0
+      start_s = None if defer else max(enter_s, self._last_device_done_s)
+    if start_s is not None and on_start is not None:
+      _run_callback(on_start, start_s)
+
+    cancelled = False
+
+    def _cancel() -> None:
+      nonlocal cancelled
+      cancelled = True
+
+    ok = False
+    try:
+      yield _cancel
+      ok = True
+    finally:
+      if not cancelled:
+        self._complete_sync_window(
+            enter_s=enter_s,
+            start_s=start_s,
+            ok=ok,
+            on_start=on_start,
+            on_done=on_done,
+        )
+
+  def reset(self, *, next_phase: str | None = None) -> None:
+    """Banks open idle, arms the tracker, clears waits, and optionally flips.
+
+    When `next_phase` differs from the current phase (for example, re-entering
+    `"warmup"` on a checkpoint restore after `"steady"`), switches to
+    `next_phase` while keeping per-phase cumulative totals monotonic and
+    resetting live `current_sec` to `0.0`.
+
+    Args:
+      next_phase: Optional phase label to transition into on reset.
+    """
+    self._call(functools.partial(self._reset, next_phase))
 
   def flush(self, *, next_phase: str | None = None) -> tuple[float, ...]:
     """Returns and clears idle times in seconds in dispatch order.
 
     Waits for every recorded computation to finish first. When `next_phase` is
-    provided and no queued computation errored, switches subsequent idle
-    accumulation to `next_phase`, resetting the active phase total to `0.0` and
-    advancing `_free_at` to now so earlier phase idle never leaks into
-    `next_phase`.
+    provided and no queued computation errored, banks open idle into the
+    leaving phase and switches to `next_phase`, keeping per-phase cumulative
+    totals monotonic while resetting live `current_sec` to `0.0`.
 
     Args:
       next_phase: Optional phase to transition into once all queued waits have
@@ -211,7 +450,10 @@ class DeviceIdleTracker:
       self,
       *,
       idle_s: float,
+      t_enter: float,
       wait_until_done: Callable[[], object],
+      on_start: Callable[[float], None] | None = None,
+      on_done: Callable[[DeviceWindow], None] | None = None,
   ) -> bool:
     """Transfers busy count from `_sync_busy` to `_async_in_flight`."""
     with self._lock:
@@ -225,8 +467,11 @@ class DeviceIdleTracker:
           functools.partial(
               self._observe,
               idle_s,
+              t_enter,
               t_dispatch,
               wait_until_done,
+              on_start,
+              on_done,
           ),
           None,
       ))
@@ -277,42 +522,89 @@ class DeviceIdleTracker:
       # Do not keep a finished computation alive while idle.
       del task, fn, future
 
-  def _reset(self) -> None:
+  def _reset(self, next_phase: str | None) -> None:
     with self._lock:
       t = self._clock()
       self._bank_open_idle_locked(t)
       self._armed = True
       self._free_at = max(self._free_at, t)
+      self._switch_phase_locked(next_phase, t)
       self._error = None
     self._idle_times.clear()
 
   def _observe(
       self,
       idle_s: float,
+      t_enter: float,
       t_dispatch: float,
       wait_until_done: Callable[[], object],
+      on_start: Callable[[float], None] | None = None,
+      on_done: Callable[[DeviceWindow], None] | None = None,
   ) -> None:
     decremented = False
     try:
       with self._lock:
-        if self._error is not None:
+        short_circuited = self._error is not None
+        t_start = max(t_enter, self._last_device_done_s)
+      if short_circuited:
+        # Short-circuited microbatches never ran `wait_until_done()`, so report
+        # `device_tracked=False` and run callbacks before decrementing
+        # `_async_in_flight` so `wait_for_pending()` observes all emissions.
+        t_done = max(t_start, t_dispatch)
+        if on_start is not None:
+          _run_callback(on_start, t_start)
+        if on_done is not None:
+          _run_callback(
+              on_done,
+              DeviceWindow(
+                  enter_s=t_enter,
+                  start_s=t_start,
+                  done_s=t_done,
+                  ok=False,
+                  device_tracked=False,
+              ),
+          )
+        with self._lock:
           self._free_at = max(self._free_at, t_dispatch)
+          self._last_device_done_s = max(self._last_device_done_s, t_done)
           self._async_in_flight -= 1
           decremented = True
-          return
+        return
       self._idle_times.append(idle_s)
+      if on_start is not None:
+        _run_callback(on_start, t_start)
       caught: Exception | None = None
       try:
         wait_until_done()
       except Exception as exc:  # pylint: disable=broad-exception-caught
         caught = exc
+      # Sample `t_done` and advance `_free_at` BEFORE invoking `on_done` so
+      # callback I/O cannot shift idle tracking, while keeping
+      # `_async_in_flight` elevated until `on_done` finishes so
+      # `wait_for_pending()` never returns before event emission completes.
       with self._lock:
         if caught is not None:
           self._error = caught
-        t_done = self._clock()
+        t_done = max(t_start, self._clock())
         self._free_at = max(self._free_at, t_dispatch, t_done)
-        self._async_in_flight -= 1
-        decremented = True
+        self._last_device_done_s = max(self._last_device_done_s, t_done)
+        if on_done is None:
+          self._async_in_flight -= 1
+          decremented = True
+      if on_done is not None:
+        _run_callback(
+            on_done,
+            DeviceWindow(
+                enter_s=t_enter,
+                start_s=t_start,
+                done_s=t_done,
+                ok=caught is None,
+                device_tracked=True,
+            ),
+        )
+        with self._lock:
+          self._async_in_flight -= 1
+          decremented = True
     finally:
       if not decremented:
         with self._lock:
@@ -322,15 +614,8 @@ class DeviceIdleTracker:
     """Drains per-microbatch idle waits and applies `next_phase` on success."""
     with self._lock:
       error, self._error = self._error, None
-      if (
-          error is None
-          and not self._closed
-          and next_phase is not None
-          and next_phase != self._phase
-      ):
-        self._phase = next_phase
-        self._banked_idle_s = 0.0
-        self._free_at = max(self._free_at, self._clock())
+      if error is None:
+        self._switch_phase_locked(next_phase)
     idle_times = tuple(self._idle_times)
     self._idle_times.clear()
     if error is not None:

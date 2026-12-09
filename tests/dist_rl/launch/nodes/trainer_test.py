@@ -538,6 +538,7 @@ class TrainerFactoryTest(absltest.TestCase):
         training_config.checkpoint_root_directory, "/checkpoints/test"
     )
     self.assertFalse(training_config.resume_from_checkpoint_on_init)
+    self.assertFalse(training_config.skip_step_on_nan)
     self.assertIsNone(training_config.max_seq_tokens_per_device)
     self.assertIsNone(training_config.max_seq_token_per_tpu)
     self.assertIsNone(training_config.metrics_logging_options)
@@ -562,6 +563,11 @@ class TrainerFactoryTest(absltest.TestCase):
     if not isinstance(ckpt, checkpoint_options.TunixCheckpointingOptions):
       self.fail(f"Unexpected checkpointing_options {ckpt!r}.")
     self.assertIsNone(ckpt.device_host_concurrent_gb)
+
+  def test_tunix_training_config_forwards_skip_step_on_nan(self):
+    hp = _hp("rl_training_config.skip_step_on_nan=true")
+    cfg = trainer._tunix_training_config(hp, gradient_accumulation_steps=1)
+    self.assertTrue(cfg.skip_step_on_nan)
 
   def test_tunix_trainer_factory_ignores_max_seq_tokens_per_device(self):
     # The field is for MaxText's max_target_length. Under the orchestrator the

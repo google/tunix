@@ -152,6 +152,30 @@ class ContextTest(parameterized.TestCase):
       proc_ctx.initialize_runtime(target)
     mock_jax_init.assert_called_once_with()
 
+  def test_allocated_chips_reads_and_validates_env(self):
+    proc_ctx = context.ProcessContext()
+    with mock.patch.dict(os.environ, {}, clear=True):
+      self.assertIsNone(proc_ctx.allocated_chips())
+    with mock.patch.dict(
+        os.environ, {"TUNIX_ALLOCATED_CHIPS": "   "}, clear=True
+    ):
+      self.assertIsNone(proc_ctx.allocated_chips())
+    with mock.patch.dict(
+        os.environ, {"TUNIX_ALLOCATED_CHIPS": "0"}, clear=True
+    ):
+      self.assertEqual(proc_ctx.allocated_chips(), 0)
+    with mock.patch.dict(
+        os.environ, {"TUNIX_ALLOCATED_CHIPS": "4"}, clear=True
+    ):
+      self.assertEqual(proc_ctx.allocated_chips(), 4)
+    for bad in ("-1", "bad-value"):
+      with self.subTest(bad=bad):
+        with mock.patch.dict(
+            os.environ, {"TUNIX_ALLOCATED_CHIPS": bad}, clear=True
+        ):
+          with self.assertRaises(ValueError):
+            proc_ctx.allocated_chips()
+
   def test_initialize_runtime_torch_tpu_imports_torch(self):
     proc_ctx = context.ProcessContext()
     with (
