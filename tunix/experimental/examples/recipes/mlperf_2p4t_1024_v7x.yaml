@@ -30,7 +30,8 @@
 #   replica, 128 DP ranks total, `torch:tpu`, `jobset.mcjax.ray.yaml`,
 #   `vllm-torchtpu` ATTN_HEAD=8 / ATTN_DP=8 / EP=64 via `mesh=(8,8)`,
 #   `max_num_batched_tokens=4096`, FP8 MoE, `tpu_moe_topk_weights_float32`).
-# - Weight sync: Raiden cross-framework JAX (Pathways FFI) -> TorchTPU FP8 MoE.
+# - Weight sync: Raiden cross-framework JAX (Pathways FFI) -> TorchTPU FP8 MoE,
+#   with deferred H2D (`weight_sync_config.raiden.auto_h2d: false`).
 # - Sandboxes: OpenHands CodeAct on Kubernetes Agent Sandbox warm pools.
 # - Scaling: override `cluster_config.rollout_replicas=24|32|64`, `batch_size`,
 #   `agentic_grpo_config.max_concurrency`, and
@@ -174,6 +175,12 @@ weight_sync_config:
   raiden:
     data_nics: "eth0"
     multi_numa: false
+    # Deferred H2D: stage each round in rollout host DRAM while the replica keeps
+    # generating, then pause only for H2D + publish. With `true`, every replica
+    # pauses for the whole fleet-wide H2H transfer (~4 min warm, ~17 min when
+    # the destination set changes, at 48 replicas). Costs one host copy of the
+    # rollout weights (~46 GiB per rank, ~367 GiB per 8-rank host of 960 GiB).
+    auto_h2d: false
 
 # The orchestrator loads the DeepSWE task records (`data_config.dataset_path`,
 # set on the command line) with `prewarm.create_dataset(**data_config)` and

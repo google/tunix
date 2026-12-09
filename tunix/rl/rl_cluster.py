@@ -51,10 +51,10 @@ from tunix.perf import metrics_reduction
 from tunix.perf import trace as perf_trace
 from tunix.perf.experimental import constants as perf_constants
 from tunix.perf.experimental import tracer as perf_tracer_v2
-from tunix.rl import common
 from tunix.rl import packing
 from tunix.rl import trainer as rl_trainer
 from tunix.rl import utils as rl_utils
+from tunix.rl.common import train_common as common
 from tunix.rl.inference import inference_worker
 from tunix.rl.profiler import profiler as profiler_lib
 from tunix.rl.rollout import base_rollout

@@ -38,6 +38,11 @@ COPY requirements/ requirements/
 
 RUN bash scripts/install_tunix_vllm_requirement.sh
 
+# Freeze core runtime versions installed by tpu-inference so downstream
+# unpinned installs cannot silently upgrade them.
+RUN python -c 'import importlib.metadata as m; lines = [f"{p}=={m.version(p)}" for p in ("numpy", "numba", "jax", "jaxlib", "libtpu")]; open("/opt/venv/constraints.txt", "w").write("\n".join(lines) + "\n")'
+ENV UV_CONSTRAINT=/opt/venv/constraints.txt PIP_CONSTRAINT=/opt/venv/constraints.txt
+
 # Copy pyproject.toml, README.md, and CMakeLists.txt to install dependencies first
 COPY pyproject.toml README.md CMakeLists.txt /app/
 RUN mkdir /app/tunix && touch /app/tunix/__init__.py
@@ -102,9 +107,6 @@ RUN if [ "$INSTALL_RAIDEN" = "true" ]; then \
       RAIDEN_WHEEL_DIR="$RAIDEN_WHEEL_DIR" bash /app/scripts/install_raiden.sh; \
     fi
 
-# Force install numpy version to avoid version conflicts.
-RUN uv pip install numpy==2.3.5
-
 # Copy the rest of the project files
 COPY . .
 
@@ -114,6 +116,9 @@ RUN cd /app && find tunix/dist_rl/distributed -name "*.proto" -exec python -m gr
 
 # Install Tunix in editable mode
 RUN uv pip install --no-deps -e .
+
+# Verify core runtime versions remain unchanged after all installs.
+RUN python -c 'import importlib.metadata as m; bad = [(p, v, m.version(p)) for p, v in (l.strip().split("==") for l in open("/opt/venv/constraints.txt")) if m.version(p) != v]; assert not bad, bad'
 
 
 

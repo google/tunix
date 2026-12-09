@@ -129,6 +129,104 @@ class OtelDashboardTest(absltest.TestCase):
         if group_by is not None:
           self.assertEqual(agg["groupByFields"], group_by)
 
+  def test_fault_tolerance_charts_render_expected_aggregations(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_ft"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+
+    workers_ds = by_title["tunix.ft.fleet.workers"]["xyChart"]["dataSets"][0]
+    self.assertEqual(workers_ds["plotType"], "STACKED_AREA")
+    workers_agg = workers_ds["timeSeriesQuery"]["timeSeriesFilter"][
+        "aggregation"
+    ]
+    self.assertEqual(workers_agg["perSeriesAligner"], "ALIGN_MEAN")
+    self.assertEqual(workers_agg["crossSeriesReducer"], "REDUCE_MEAN")
+    self.assertEqual(workers_agg["groupByFields"], ["metric.label.status"])
+
+    ratio_ds = by_title["tunix.ft.fleet.active_ratio"]["xyChart"]["dataSets"][0]
+    self.assertEqual(ratio_ds["plotType"], "LINE")
+    ratio_agg = ratio_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(ratio_agg["perSeriesAligner"], "ALIGN_MEAN")
+    self.assertEqual(ratio_agg["crossSeriesReducer"], "REDUCE_MEAN")
+
+    degraded_ds = by_title["tunix.ft.fleet.degraded_sec"]["xyChart"][
+        "dataSets"
+    ][0]
+    self.assertEqual(degraded_ds["plotType"], "LINE")
+    degraded_agg = degraded_ds["timeSeriesQuery"]["timeSeriesFilter"][
+        "aggregation"
+    ]
+    self.assertEqual(degraded_agg["perSeriesAligner"], "ALIGN_MAX")
+    self.assertEqual(degraded_agg["crossSeriesReducer"], "REDUCE_MAX")
+    self.assertEqual(degraded_agg["groupByFields"], ["metric.label.reason"])
+
+    events_ds = by_title["tunix.ft.events.total"]["xyChart"]["dataSets"][0]
+    self.assertEqual(events_ds["plotType"], "STACKED_BAR")
+    events_agg = events_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(events_agg["perSeriesAligner"], "ALIGN_RATE")
+    self.assertEqual(events_agg["crossSeriesReducer"], "REDUCE_SUM")
+    self.assertEqual(events_agg["groupByFields"], ["metric.label.event"])
+
+  def test_trainer_idle_charts_replace_starvation_histogram(self):
+    for run_id, expected_group_by in (
+        (None, [otel_dashboard.RUN_ID_LABEL, "metric.label.phase"]),
+        ("run_7", ["metric.label.phase"]),
+    ):
+      dashboard = otel_dashboard.render_dashboard(
+          display_name="d", run_id=run_id
+      )
+      by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+      self.assertNotIn("tunix.trainer.starvation.duration (p50)", by_title)
+
+      cur_widget = by_title["tunix.trainer.idle_current_sec"]
+      cur_ds = cur_widget["xyChart"]["dataSets"][0]
+      cur_agg = cur_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+      self.assertEqual(cur_ds["plotType"], "LINE")
+      self.assertEqual(cur_agg["perSeriesAligner"], "ALIGN_MAX")
+      self.assertEqual(cur_agg["crossSeriesReducer"], "REDUCE_MAX")
+      self.assertEqual(cur_agg["groupByFields"], expected_group_by)
+      self.assertEqual(cur_widget["xyChart"]["yAxis"]["label"], "s")
+
+      tot_widget = by_title["tunix.trainer.idle_total_sec"]
+      tot_ds = tot_widget["xyChart"]["dataSets"][0]
+      tot_agg = tot_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+      self.assertEqual(tot_ds["plotType"], "LINE")
+      self.assertEqual(tot_agg["perSeriesAligner"], "ALIGN_RATE")
+      self.assertEqual(tot_agg["crossSeriesReducer"], "REDUCE_SUM")
+      self.assertEqual(tot_agg["groupByFields"], expected_group_by)
+      self.assertEqual(tot_widget["xyChart"]["yAxis"]["label"], "s/s")
+
+  def test_weight_sync_charts_render_expected_aggregations(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_11"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+
+    phase_ds = by_title["tunix.perf.weight_sync.phase_sec (p50)"]["xyChart"][
+        "dataSets"
+    ][0]
+    self.assertEqual(phase_ds["plotType"], "LINE")
+    phase_agg = phase_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(phase_agg["perSeriesAligner"], "ALIGN_DELTA")
+    self.assertEqual(phase_agg["crossSeriesReducer"], "REDUCE_PERCENTILE_50")
+    self.assertEqual(
+        phase_agg["groupByFields"],
+        ["metric.label.mode", "metric.label.auto_h2d", "metric.label.phase"],
+    )
+
+    bytes_ds = by_title["tunix.perf.weight_sync.bytes_total"]["xyChart"][
+        "dataSets"
+    ][0]
+    self.assertEqual(bytes_ds["plotType"], "LINE")
+    bytes_agg = bytes_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(bytes_agg["perSeriesAligner"], "ALIGN_RATE")
+    self.assertEqual(bytes_agg["crossSeriesReducer"], "REDUCE_SUM")
+    self.assertEqual(
+        bytes_agg["groupByFields"],
+        ["metric.label.mode", "metric.label.auto_h2d"],
+    )
+
   def test_otel_dashboard_has_no_direct_worker_or_jax_imports(self):
     # Hermetic AST check so OSS multi-file pytest suites (which already have
     # `jax` / `worker` loaded in `sys.modules`) still verify `otel_dashboard`

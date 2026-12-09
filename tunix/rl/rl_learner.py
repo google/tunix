@@ -29,12 +29,12 @@ import numpy as np
 from tunix.common import datatypes
 from tunix.perf.experimental import constants as perf_constants
 from tunix.rl import algorithm_config as algo_config_lib
-from tunix.rl import common
 from tunix.rl import function_registry
 from tunix.rl import packing
 from tunix.rl import reward_manager
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import utils as rl_utils
+from tunix.rl.common import train_common as common
 from tunix.rl.queue import data_queue as queue_lib
 from tunix.sft import sharding_utils
 from tunix.sft import utils as sft_utils

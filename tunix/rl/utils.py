@@ -30,8 +30,8 @@ from jax import tree_util
 import jax.numpy as jnp
 import jaxtyping
 import numpy as np
-from tunix.rl import common
 from tunix.rl import packing
+from tunix.rl.common import train_common as common
 
 Mesh = jax.sharding.Mesh
 NamedSharding = jax.sharding.NamedSharding

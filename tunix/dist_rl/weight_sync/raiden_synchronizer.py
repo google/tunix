@@ -888,8 +888,32 @@ class RaidenSynchronizer:
     del sampler
 
   def release(self, sync_request: Any = None) -> None:
-    """No-op per-round source release for Raiden's persistent staging."""
+    """Drops the source's staged device arrays once the round is transferred.
+
+    The coordinator calls this after the round's transfer completes. Without
+    it the bound arrays, on the trainer a converted or dtype-cast copy of the
+    model, stay alive until the next `bind()` and pin that copy in HBM across
+    the training steps in between. On the TCP (McJAX) transport, host staging
+    buffers and listener endpoints persist and the next round's `bind()`
+    rebinds the same transport; on FFI (Pathways), `bind()` resets transport
+    metadata and the next `d2h()` re-initializes the FFI transport.
+
+    On FFI (Pathways), `release()` drops the staged JAX array references,
+    freeing the HBM copy when no native direct-buffer hold is active; under
+    `RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER=1` (the Pathways default), the
+    zero-copy native handler can retain raw-buffer references until the next
+    `d2h()`. On the TCP (McJAX) transport the native synchronizer still holds
+    the raw buffers until the next `bind_weights()`, so only the Python
+    references are dropped there.
+
+    Args:
+      sync_request: The round's request. Unused.
+    """
     del sync_request
+    # TODO(b/594146886): Wire tpu_raiden's `unbind_weights()` on TCP once the
+    # pinned OSS wheel in `install_raiden.sh` includes it, so release frees the
+    # HBM copy on McJAX too.
+    self.release_buffers()
 
   def abort(self, sync_request: Any = None) -> None:
     """No-op per-round destination abort for Raiden."""
