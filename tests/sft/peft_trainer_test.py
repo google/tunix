@@ -31,7 +31,7 @@ import jax.sharding as shd
 import numpy as np
 import optax
 from safetensors import numpy as safe_np
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.sft import checkpoint_manager
 from tunix.sft import checkpoint_options
 from tunix.sft import hooks

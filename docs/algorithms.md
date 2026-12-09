@@ -125,7 +125,7 @@ it with `@register_policy_loss_fn`.
 ```python
 from flax import nnx
 import jax.numpy as jnp
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.rl.function_registry import register_policy_loss_fn
 from tunix.sft import utils as sft_utils
 

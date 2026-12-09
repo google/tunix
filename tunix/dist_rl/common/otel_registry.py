@@ -30,7 +30,7 @@ from typing import Literal, get_args
 import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
-Role = Literal["rollout", "trainer"]
+Role = Literal["rollout", "trainer", "fault_tolerance", "weight_sync"]
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
     "REDUCE_SUM",
@@ -44,6 +44,29 @@ PlotType = Literal["LINE", "STACKED_AREA", "STACKED_BAR"]
 RolloutInflightPhase = Literal["sampling", "env", "paused"]
 VllmRequestState = Literal["running", "waiting"]
 VllmPrefillTokenSource = Literal["computed", "cached"]
+TrainerIdlePhase = Literal["warmup", "steady"]
+# Mirrors `tunix.common.datatypes.WeightSyncMode`; kept stdlib-only so
+# `otel_registry` and `otel_metrics` avoid pulling in NumPy. Parity is verified
+# in `weight_sync_coordinator_test.test_handler_mode_properties`.
+WeightSyncMode = Literal[
+    "none",
+    "noop",
+    "raiden",
+    "in_memory",
+    "fs",
+    "nccl",
+    "basic",
+]
+WeightSyncPhase = Literal[
+    "source_prepare",
+    "register",
+    "pre",
+    "transfer",
+    "h2d",
+    "post",
+    "release",
+    "total",
+]
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
@@ -52,6 +75,9 @@ VLLM_REQUEST_STATES: tuple[VllmRequestState, ...] = get_args(VllmRequestState)
 VLLM_PREFILL_TOKEN_SOURCES: tuple[VllmPrefillTokenSource, ...] = get_args(
     VllmPrefillTokenSource
 )
+TRAINER_IDLE_PHASES: tuple[TrainerIdlePhase, ...] = get_args(TrainerIdlePhase)
+WEIGHT_SYNC_MODES: tuple[WeightSyncMode, ...] = get_args(WeightSyncMode)
+WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -76,6 +102,8 @@ DEFAULT_AGGREGATIONS: Mapping[Kind, tuple[tuple[Aligner, Reducer], ...]] = {
 ROLE_TITLES: Mapping[Role, str] = {
     "rollout": "Rollout Worker",
     "trainer": "Trainer Worker",
+    "fault_tolerance": "Fault Tolerance",
+    "weight_sync": "Weight Sync",
 }
 
 
@@ -233,21 +261,41 @@ TRAINER_WEIGHT_SYNC_DURATION_SPEC = register(
         y_label="seconds",
     )
 )
-TRAINER_STARVATION_DURATION_SPEC = register(
+TRAINER_IDLE_CURRENT_SPEC = register(
     InstrumentSpec(
-        name="tunix.trainer.starvation.duration",
-        kind="histogram",
+        name="tunix.trainer.idle_current_sec",
+        kind="gauge",
         role="trainer",
         unit="s",
         description=(
-            "Host-side trainer idle time (now - last_free_time_s, anchored at"
-            " host RPC completion) and data-fetch delay (max(0, now -"
-            " max(last_free_time_s, mb_ready_time_s)), including post-assembly"
-            " prep and RPC transfer across host wall clocks) before a"
-            " microbatch."
+            "Elapsed seconds the trainer device has been sitting idle, split by"
+            " phase (`warmup` before the first completed optimizer update in"
+            " this process, including Step-0 cold start and restart"
+            " rehydration; `steady` thereafter)."
         ),
-        group_by=("kind",),
-        y_label="seconds",
+        group_by=("phase",),
+        aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+)
+# TODO(b/579110728): Export a Tunix-measured per-phase elapsed duration counter
+# (idle + busy) and render `idle_total_sec` on the dashboard via
+# `timeSeriesFilterRatio` (`ALIGN_DELTA(idle) / ALIGN_DELTA(phase_elapsed)`) so
+# partial phase-transition and exit windows use Tunix's active phase duration
+# instead of Cloud Monitoring's wall-clock `ALIGN_RATE` bucket width.
+TRAINER_IDLE_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.trainer.idle_total_sec",
+        kind="counter",
+        role="trainer",
+        unit="s",
+        description=(
+            "Cumulative seconds the trainer device sat idle waiting for work,"
+            " split by phase (`warmup` before the first completed optimizer"
+            " update in this process, `steady` thereafter so cold-start and"
+            " restart rehydration waits do not pollute steady-state rates)."
+        ),
+        group_by=("phase",),
+        y_label="s/s",
     )
 )
 
@@ -463,5 +511,112 @@ ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC = register(
             " vLLM stats are unavailable or the worker is stopped."
         ),
         y_label="preemptions/s",
+    )
+)
+FT_FLEET_WORKERS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.ft.fleet.workers",
+        kind="gauge",
+        role="fault_tolerance",
+        unit="{worker}",
+        description=(
+            "Live rollout workers by WorkerRegistry admission status"
+            " (registered, pending_weight_sync, active)."
+        ),
+        y_label="workers",
+        group_by=("status",),
+        plot_type="STACKED_AREA",
+        aggregations=(("ALIGN_MEAN", "REDUCE_MEAN"),),
+    )
+)
+FT_FLEET_ACTIVE_RATIO_SPEC = register(
+    InstrumentSpec(
+        name="tunix.ft.fleet.active_ratio",
+        kind="gauge",
+        role="fault_tolerance",
+        unit="1",
+        description=(
+            "Active rollout workers divided by peak active rollout workers"
+            " (1.0 before any rollout worker reaches active)."
+        ),
+        y_label="fraction",
+        aggregations=(("ALIGN_MEAN", "REDUCE_MEAN"),),
+    )
+)
+FT_FLEET_DEGRADED_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.ft.fleet.degraded_sec",
+        kind="gauge",
+        role="fault_tolerance",
+        unit="s",
+        description=(
+            "Elapsed seconds rollout capacity has remained below a configured"
+            " floor (active_ratio, min_workers, or staging_slots) before"
+            " RolloutCapacityError triggers; 0 when healthy or fault tolerance"
+            " is disabled, and resets on the next capacity check (poll or"
+            " weight sync)."
+        ),
+        y_label="seconds",
+        group_by=("reason",),
+        plot_type="LINE",
+        aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+)
+FT_EVENTS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.ft.events.total",
+        kind="counter",
+        role="fault_tolerance",
+        unit="1",
+        description=(
+            "Cumulative fault-tolerance events across task retries, session"
+            " evictions, rejoin promotions, bring-up failures, unrecovered"
+            " tasks, evicted release skips, and stale responses."
+        ),
+        y_label="events/s",
+        group_by=("event",),
+        plot_type="STACKED_BAR",
+    )
+)
+
+WEIGHT_SYNC_PHASE_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.perf.weight_sync.phase_sec",
+        kind="histogram",
+        role="weight_sync",
+        unit="s",
+        description=(
+            "Single-clock WeightSyncCoordinator wall-clock duration per phase"
+            " (source_prepare, register, pre, transfer, h2d, post, release,"
+            " total; register = destination bind + metadata fetch +"
+            " manifest/auto_h2d preflight + handler work-unit registration)."
+            " When auto_h2d='true', transfer overlaps H2H with pipelined"
+            " streaming H2D while h2d awaits completion and applies weights;"
+            " when auto_h2d='false', transfer runs background H2H into"
+            " destination host DRAM while rollout keeps serving and h2d runs"
+            " bulk H2D."
+        ),
+        group_by=("mode", "auto_h2d", "phase"),
+        y_label="seconds",
+    )
+)
+WEIGHT_SYNC_BYTES_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.perf.weight_sync.bytes_total",
+        kind="counter",
+        role="weight_sync",
+        unit="By",
+        description=(
+            "Cumulative single-copy logical model weight bytes across"
+            " completed coordinator transfers (deduplicated across source hosts"
+            " from WorkUnitMetadata, not multiplied by destination replica"
+            " count; omitted for protocol-only noop transfers; for mode='fs',"
+            " counts finalized staged checkpoint payloads verified by transfer"
+            " and read by workers during h2d). Divide per-round bytes by"
+            " transfer duration (or transfer + h2d when auto_h2d='true' or"
+            " mode='fs') for effective goodput in bytes/s."
+        ),
+        group_by=("mode", "auto_h2d"),
+        y_label="bytes/s",
     )
 )

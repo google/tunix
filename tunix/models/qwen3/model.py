@@ -356,8 +356,22 @@ class ModelConfig:
     )
 
 
+def _get_active_mesh() -> shd.Mesh | shd.AbstractMesh:
+  try:
+    mesh: shd.Mesh | shd.AbstractMesh = shd.get_mesh()
+  except ValueError:
+    mesh = shd.get_abstract_mesh()
+  if mesh.empty:
+    mesh = shd.get_abstract_mesh()
+  if mesh.empty:
+    # TODO(tunix-dev): Remove deprecated physical_mesh fallback once callers
+    # migrate to jax.set_mesh and shd.get_abstract_mesh().
+    mesh = pxla.thread_resources.env.physical_mesh
+  return mesh
+
+
 def shard(x: jnp.ndarray, s: Tuple[str, ...]):
-  mesh = pxla.thread_resources.env.physical_mesh
+  mesh = _get_active_mesh()
   if mesh.empty or jax.devices()[0].platform == 'cpu':
     return x
   return jax.lax.with_sharding_constraint(
@@ -887,7 +901,7 @@ class MoELayer(nnx.Module):
 
     # TODO(tsbao): Incorporate input mask to filter out tokens that shouldn't be dispatched
 
-    mesh = pxla.thread_resources.env.physical_mesh
+    mesh = _get_active_mesh()
 
     # -------------------------------------------------------------
     # Fallback to Vanilla dense routing if CPU or un-meshed environment

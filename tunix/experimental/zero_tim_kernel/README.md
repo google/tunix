@@ -375,7 +375,7 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     *   **Two-stage compact Pallas normalizer + flag-proof subtraction**:
         1.  `_tile_stage` (Stage 1): partitions the vocabulary into fixed
             `VOCAB_TILE = 1024` tiles (padding tail columns beyond `V` with
-            `jnp.finfo(jnp.float32).min` in-kernel) and accumulates compact
+            `-inf` in-kernel) and accumulates compact
             `[rows, total_tiles]` per-tile `(tile_max, tile_sum)` summaries in
             `f32` VMEM scratch;
         2.  `_combine_rows` (Stage 2): combines all compact tile summaries

@@ -295,7 +295,9 @@ class EngineDPTest(parameterized.TestCase):
     ]
 
     def _outputs(engine):
-      for request_id, prompt, route_key in requests:
+      for i, (request_id, prompt, route_key) in enumerate(requests):
+        # `top_k=1` keeps sampling deterministic, while a distinct temperature
+        # gives each request distinct logprobs.
         engine.add_request(
             testing_utils.make_request(
                 request_id,
@@ -303,6 +305,8 @@ class EngineDPTest(parameterized.TestCase):
                 route_key=route_key,
                 return_logprobs=True,
                 return_logits=True,
+                top_k=1,
+                temperature=0.5 + 0.25 * i,
             )
         )
       outputs = {}
@@ -315,12 +319,18 @@ class EngineDPTest(parameterized.TestCase):
 
     expected = _outputs(
         testing_utils.make_engine(
-            return_logprobs=True, return_logits=True, max_num_seqs=8
+            return_logprobs=True,
+            return_logits=True,
+            num_top_logprobs=3,
+            max_num_seqs=8,
         )
     )
     outputs = _outputs(
         testing_utils.make_engine(
-            dp_mesh=_dp_mesh(), return_logprobs=True, return_logits=True
+            dp_mesh=_dp_mesh(),
+            return_logprobs=True,
+            return_logits=True,
+            num_top_logprobs=3,
         )
     )
 
@@ -330,9 +340,19 @@ class EngineDPTest(parameterized.TestCase):
           output.token_ids, expected[request_id].token_ids
       )
       np.testing.assert_allclose(
-          output.logprobs, expected[request_id].logprobs
+          output.logprobs, expected[request_id].logprobs, rtol=1e-6, atol=1e-6
       )
       np.testing.assert_allclose(output.logits, expected[request_id].logits)
+      top_token_ids = output.top_token_ids
+      expected_top_token_ids = expected[request_id].top_token_ids
+      assert top_token_ids is not None and expected_top_token_ids is not None
+      np.testing.assert_array_equal(top_token_ids, expected_top_token_ids)
+      top_logprobs = output.top_logprobs
+      expected_top_logprobs = expected[request_id].top_logprobs
+      assert top_logprobs is not None and expected_top_logprobs is not None
+      np.testing.assert_allclose(
+          top_logprobs, expected_top_logprobs, rtol=1e-6, atol=1e-6
+      )
 
 
 if __name__ == "__main__":

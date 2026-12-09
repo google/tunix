@@ -19,13 +19,43 @@ name the same module object as the new one (see `tunix/rl/reshard.py`). To
 cover a new shim, add one entry to `_SHIMS`; every test below then checks it.
 """
 
+import ast
 import importlib
+import inspect
+import os
+import subprocess
+import sys
 import types
 from typing import NamedTuple
 from unittest import mock
 
-from absl.testing import absltest
-from absl.testing import parameterized
+# Run in a fresh interpreter: importing `tunix.rl.common` loads neither
+# `train_common` nor JAX/Flax, `dir()` still lists the exports, and a cold
+# `tunix.rl.common.train_common` read returns the real submodule.
+_LAZY_COMMON_CHECK = """
+import sys
+import tunix.rl.common as common_pkg
+
+assert 'aggregate_loss' in dir(common_pkg), dir(common_pkg)
+# `dir()` lists the public exports only, not forwarded private names.
+assert '_metric_scalar' not in dir(common_pkg), dir(common_pkg)
+loaded = [
+    m for m in sys.modules
+    if m == 'tunix.rl.common.train_common'
+    or m.split('.')[0] in ('jax', 'flax')
+]
+assert not loaded, f'unexpected eager imports: {loaded}'
+assert (
+    common_pkg.train_common is sys.modules['tunix.rl.common.train_common']
+)
+"""
+
+if os.environ.get('_TUNIX_SHIM_LAZY_COMMON_SUBPROCESS') == '1':
+  exec(_LAZY_COMMON_CHECK)  # pylint: disable=exec-used
+  sys.exit(0)
+
+from absl.testing import absltest  # pylint: disable=g-import-not-at-top
+from absl.testing import parameterized  # pylint: disable=g-import-not-at-top
 
 
 class _Shim(NamedTuple):
@@ -90,6 +120,136 @@ class ShimTest(parameterized.TestCase):
     new_module = _import(shim.new)
     with mock.patch(f'{shim.old}.{shim.attr}') as patched:
       self.assertIs(getattr(new_module, shim.attr), patched)
+
+  def test_rl_common_package_shim_resolves_attributes(self):
+    common_pkg = _import('tunix.rl.common')
+    train_common = _import('tunix.rl.common.train_common')
+    for attr in ('TrainExample', 'compute_per_token_logps', 'aggregate_loss'):
+      self.assertIs(getattr(common_pkg, attr), getattr(train_common, attr))
+      self.assertIs(
+          getattr(_from_import('tunix.rl.common', attr), attr),
+          getattr(train_common, attr),
+      )
+    # A private name that code outside Tunix reads.
+    self.assertIs(common_pkg._metric_scalar, train_common._metric_scalar)  # pylint: disable=protected-access
+    with self.assertRaisesRegex(AttributeError, 'has no attribute'):
+      _ = getattr(common_pkg, '_definitely_missing_rl_common_attr')
+
+  def test_rl_common_package_shim_does_not_forward_imported_modules(self):
+    common_pkg = _import('tunix.rl.common')
+    train_common = _import('tunix.rl.common.train_common')
+    # `train_common` imports these modules; the package must not expose them,
+    # so a future sibling module of `train_common` can use any of the names.
+    for name in ('utils', 'datatypes', 'packing', 'jax', 'np'):
+      self.assertTrue(hasattr(train_common, name), name)
+      with self.assertRaisesRegex(AttributeError, 'has no attribute'):
+        _ = getattr(common_pkg, name)
+
+  def test_rl_common_exports_match_train_common(self):
+    common_pkg = _import('tunix.rl.common')
+    train_common = _import('tunix.rl.common.train_common')
+    defined: set[str] = set()
+    for node in ast.parse(inspect.getsource(train_common)).body:
+      if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+        defined.add(node.name)
+      elif isinstance(node, ast.Assign):
+        defined.update(t.id for t in node.targets if isinstance(t, ast.Name))
+      elif isinstance(node, ast.AnnAssign) and isinstance(
+          node.target, ast.Name
+      ):
+        defined.add(node.target.id)
+    public = {name for name in defined if not name.startswith('_')}
+    self.assertEqual(common_pkg._FORWARDED, defined)  # pylint: disable=protected-access
+    self.assertEqual(common_pkg._EXPORTS, public)  # pylint: disable=protected-access
+    self.assertEqual(set(common_pkg.__all__), public)
+
+    type_checking_names: set[str] = set()
+    for node in ast.parse(inspect.getsource(common_pkg)).body:
+      if (
+          isinstance(node, ast.If)
+          and isinstance(node.test, ast.Name)
+          and node.test.id == 'TYPE_CHECKING'
+      ):
+        for stmt in node.body:
+          if isinstance(stmt, ast.ImportFrom):
+            type_checking_names.update(a.asname or a.name for a in stmt.names)
+    self.assertEqual(type_checking_names, public | {'train_common'})
+
+  def test_rl_common_patching_reaches_train_common(self):
+    common_pkg = _import('tunix.rl.common')
+    train_common = _import('tunix.rl.common.train_common')
+    original = train_common.aggregate_loss
+    with mock.patch('tunix.rl.common.aggregate_loss') as patched:
+      self.assertIs(train_common.aggregate_loss, patched)
+    self.assertIs(train_common.aggregate_loss, original)
+    with mock.patch.object(common_pkg, 'aggregate_loss') as patched:
+      self.assertIs(train_common.aggregate_loss, patched)
+    self.assertIs(train_common.aggregate_loss, original)
+    self.assertNotIn('aggregate_loss', vars(common_pkg))
+
+  def test_rl_common_assignment_reaches_train_common(self):
+    common_pkg = _import('tunix.rl.common')
+    train_common = _import('tunix.rl.common.train_common')
+    original = train_common.make_causal_attn_mask
+
+    def replacement(input_mask):
+      return original(input_mask)
+
+    # `common_pkg = ...; common_pkg.<name> = ...` as callers write it.
+    setattr(common_pkg, 'make_causal_attn_mask', replacement)
+    try:
+      self.assertIs(train_common.make_causal_attn_mask, replacement)
+      self.assertNotIn('make_causal_attn_mask', vars(common_pkg))
+    finally:
+      setattr(common_pkg, 'make_causal_attn_mask', original)
+    self.assertIs(train_common.make_causal_attn_mask, original)
+
+  def test_rl_common_patching_private_forwarded_name_reaches_train_common(
+      self,
+  ):
+    common_pkg = _import('tunix.rl.common')
+    train_common = _import('tunix.rl.common.train_common')
+    original = train_common._metric_scalar  # pylint: disable=protected-access
+    with mock.patch('tunix.rl.common._metric_scalar') as patched:
+      self.assertIs(train_common._metric_scalar, patched)  # pylint: disable=protected-access
+    self.assertIs(train_common._metric_scalar, original)  # pylint: disable=protected-access
+    self.assertNotIn('_metric_scalar', vars(common_pkg))
+
+  def test_rl_common_non_forwarded_names_stay_on_package(self):
+    common_pkg = _import('tunix.rl.common')
+    train_common = _import('tunix.rl.common.train_common')
+    # `utils` is a module `train_common` imports, so it is not forwarded.
+    original_utils = train_common.utils
+    marker = object()
+    setattr(common_pkg, 'utils', marker)
+    try:
+      self.assertIs(vars(common_pkg)['utils'], marker)
+      self.assertIs(train_common.utils, original_utils)
+    finally:
+      delattr(common_pkg, 'utils')
+    self.assertNotIn('utils', vars(common_pkg))
+    self.assertIs(train_common.utils, original_utils)
+
+  def test_rl_common_package_shim_is_lazy(self):
+    if sys.executable:
+      code = f'import sys; sys.path[:] = {sys.path!r}\n{_LAZY_COMMON_CHECK}'
+      cmd = [sys.executable, '-c', code]
+      env = os.environ
+    else:
+      cmd = [sys.argv[0]]
+      env = {**os.environ, '_TUNIX_SHIM_LAZY_COMMON_SUBPROCESS': '1'}
+    proc = subprocess.run(
+        cmd,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    self.assertEqual(
+        proc.returncode,
+        0,
+        msg=f'stdout={proc.stdout}\nstderr={proc.stderr}',
+    )
 
 
 if __name__ == '__main__':

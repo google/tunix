@@ -324,7 +324,10 @@ class OrchestratorRelayIntegrationTest(parameterized.TestCase):
               sampling_requests=None, orig_fn=orig_sample, **kwargs
           ):
             req_id = getattr(sampling_requests, "request_id", "")
-            if req_id == slow_traj_id and not rollout_gate.is_set():
+            if (
+                req_id == slow_traj_id
+                or req_id.startswith((f"{slow_traj_id}#", f"{slow_traj_id}:"))
+            ) and not rollout_gate.is_set():
               if not await asyncio.to_thread(rollout_gate.wait, 20.0):
                 raise TimeoutError("Timed out waiting for rollout_gate")
             return await orig_fn(sampling_requests, **kwargs)

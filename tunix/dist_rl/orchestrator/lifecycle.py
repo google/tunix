@@ -41,6 +41,10 @@ _INIT_METADATA_KEYS = (
     "routed_experts_shape",
     "staging_max_bytes",
 )
+# Default cap on concurrent lifecycle RPCs. `ThreadPoolExecutor` starts threads
+# only as tasks arrive, so a pool sized to this cap still runs one thread per
+# target worker up to the cap; the cap only bounds pathological fleet sizes.
+_DEFAULT_MAX_WORKERS: int = 512
 
 WorkerTarget: TypeAlias = tuple[
     datatypes.WorkerInfo, remote_execution.ActorHandle
@@ -66,17 +70,31 @@ class LifecycleDriver:
   def __init__(
       self,
       registry: worker_registry.WorkerRegistry,
-      max_workers: int = 32,
+      max_workers: int = _DEFAULT_MAX_WORKERS,
       verify_fn: Callable[[Sequence[datatypes.WorkerInfo]], None] | None = None,
   ):
     """Initializes the driver.
 
     Args:
       registry: Registry whose workers are brought up and shut down.
-      max_workers: Maximum number of concurrent lifecycle RPCs.
+      max_workers: Maximum number of concurrent lifecycle RPCs per phase, so
+        fleets up to this size run each bring-up and shutdown phase in a single
+        wave. Also caps how many late rollout workers are brought up at once;
+        each of those holds two threads (one in the late pool, one running its
+        RPCs).
       verify_fn: Optional check run on the brought-up workers' `WorkerInfo`s
         after `initialize` and before `compile`; raises to abort bring-up.
+
+    Raises:
+      TypeError: If `max_workers` is not an `int`.
+      ValueError: If `max_workers` is `< 1`.
     """
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int):
+      raise TypeError(
+          f"max_workers must be an int, got {type(max_workers).__name__}."
+      )
+    if max_workers < 1:
+      raise ValueError(f"max_workers must be >= 1, got {max_workers}.")
     self._registry = registry
     self._max_workers = max_workers
     self._verify_fn = verify_fn
@@ -90,6 +108,20 @@ class LifecycleDriver:
     """Number of late or rejoined rollout workers that failed bring-up."""
     with self._late_lock:
       return self._bring_up_failures_total
+
+  def _warn_if_exceeds_max_workers(self, phase: str, num_workers: int) -> None:
+    """Warns that `num_workers` RPCs will run in more than one wave."""
+    if num_workers <= self._max_workers:
+      return
+    logging.warning(
+        "Lifecycle %s: %d workers exceed max_workers=%d, so RPCs run in %d"
+        " waves and the extra workers wait for a free slot. Pass a larger"
+        " LifecycleDriver(max_workers=...) to run them in one wave.",
+        phase,
+        num_workers,
+        self._max_workers,
+        -(-num_workers // self._max_workers),
+    )
 
   def _run_bring_up_phases(
       self,
@@ -121,6 +153,7 @@ class LifecycleDriver:
       )
 
     worker_ids = [info.worker_id for info, _ in resolved_targets]
+    self._warn_if_exceeds_max_workers("bring-up", len(resolved_targets))
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=self._max_workers
     ) as pool:
@@ -386,6 +419,7 @@ class LifecycleDriver:
         return
       handle.submit("stop", **stop_kwargs)
 
+    self._warn_if_exceeds_max_workers("shutdown", len(targets))
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=self._max_workers
     ) as pool:

@@ -23,6 +23,8 @@ import time
 import types
 from typing import Any, Callable, Dict, Optional, Sequence, Union
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import lineage
+from tunix.dist_rl.common import otel_events
 from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.common import timeouts as timeouts_lib
 from tunix.dist_rl.rollout import collector as collector_lib
@@ -62,6 +64,7 @@ class RolloutManager:
       drain_timeout_s: float = timeouts_lib.DEFAULT_DRAIN_TIMEOUT_S,
       trajectory_store: Optional[store.TrajectoryWriter] = None,
       staging_buffer: Optional[staging_buffer_lib.RolloutStagingBuffer] = None,
+      event_logger: otel_events.OtelEventLogger | None = None,
   ):
     """Initializes the RolloutManager.
 
@@ -84,6 +87,7 @@ class RolloutManager:
       trajectory_store: Optional TrajectoryWriter for persisting rollout steps
         and episode metadata.
       staging_buffer: Optional bounded staging buffer for MoE `routed_experts`.
+      event_logger: Optional OtelEventLogger for emitting episode OTel logs.
     """
     self._drain_timeout_s = timeouts_lib.validate_positive_finite(
         drain_timeout_s, "drain_timeout_s"
@@ -107,6 +111,7 @@ class RolloutManager:
     self.tokenizer = tokenizer
     self.chat_parser = chat_parser
     self.trajectory_store = trajectory_store
+    self._events = event_logger or otel_events.OtelEventLogger("tunix.rollout")
 
     # All mutations to `_active_collectors` run on the event-loop thread;
     # holding `_collectors_lock` around every mutation and around cross-thread
@@ -288,6 +293,7 @@ class RolloutManager:
         max_prompt_length=(
             self.config.max_prompt_length if request.stage_routed_experts else None
         ),
+        event_logger=self._events,
     )
 
   async def _generate_one(
@@ -312,6 +318,15 @@ class RolloutManager:
             "rollout staging buffer is clearing or reservation was revoked"
         )
       self._stamp_target_policy_version(request)
+      if self._events.enabled:
+        lineage_ctx = lineage.extract_lineage(request.metadata)
+        if lineage_ctx is not None:
+          self._events.emit(
+              collector_lib.EPISODE_EVENT_COMPONENT,
+              "start",
+              lineage_ctx=lineage_ctx,
+              attributes={"policy_version": int(request.target_policy_version)},
+          )
       loop = asyncio.get_running_loop()
       future: asyncio.Future[TrajectoryOrError] = loop.create_future()
 

@@ -488,7 +488,7 @@ def install(mode):
     )
     _install_trajectory_hooks(recorder, response_reserve)
 
-  from tunix.rl import common as rl_common
+  from tunix.rl.common import train_common as rl_common
 
   recorder.wrap(
       rl_common,

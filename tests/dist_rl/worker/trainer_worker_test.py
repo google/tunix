@@ -51,7 +51,7 @@ from tunix.dist_rl.worker import otel_metrics
 from tunix.dist_rl.worker import trainer_worker
 from tunix.rl import algo_core
 from tunix.rl import algorithm_config
-from tunix.rl import common as rl_common
+from tunix.rl.common import train_common as rl_common
 from tunix.sft import utils as sft_utils
 from tunix.tests import test_common as tc
 
@@ -1311,6 +1311,7 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         worker_id="trainer_otel_0",
         otel_meter_provider=self.meter_provider,
     )
+    self.addCleanup(self.worker.stop)
     self.worker.initialize()
 
   def test_emits_step_duration_tokens_processed_and_weight_sync_duration(self):
@@ -1335,7 +1336,6 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
     )
     # 2. Sequence-packed RLTrainerPayload with BatchAssembler-stamped token
     # counts: total=6, valid=4, padded=2.
-    # Also pass `mb_ready_time_s` to verify `data_fetch_delay` starvation.
     packed_rl_req = datatypes.TrainRequest(
         request_id="req-packed",
         payload=datatypes.RLTrainerPayload(
@@ -1350,7 +1350,6 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
             segment_positions=np.array([[0, 1, 0, 1, 0, 0]], dtype=np.int32),
             metadata={"valid_tokens": 4, "capacity_tokens": 6},
         ),
-        metadata={"mb_ready_time_s": 0.0},
     )
     # 3. SFTTrainerPayload without BatchAssembler token metadata: records
     # step.duration without emitting token counts.
@@ -1479,21 +1478,16 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
     self.assertEqual(ws_by_dir["release"][1], 1)
     for _, _, ws_attrs in ws_by_dir.values():
       self.assertEqual(ws_attrs["worker_id"], "trainer_otel_0")
-
-    # Verify starvation.duration (`trainer_idle` on microbatches 2 & 3,
-    # `data_fetch_delay` on microbatch 2 with `mb_ready_time_s`).
-    starv_by_kind = {
-        attrs["kind"]: (val, cnt, attrs)
-        for val, cnt, attrs in metrics["tunix.trainer.starvation.duration"]
-    }
     self.assertCountEqual(
-        starv_by_kind.keys(), ["trainer_idle", "data_fetch_delay"]
+        metrics,
+        [
+            "tunix.trainer.step.duration",
+            "tunix.trainer.tokens.processed",
+            "tunix.trainer.weight_sync.duration",
+            "tunix.trainer.idle_current_sec",
+            "tunix.trainer.idle_total_sec",
+        ],
     )
-    self.assertEqual(starv_by_kind["trainer_idle"][1], 2)
-    self.assertEqual(starv_by_kind["data_fetch_delay"][1], 1)
-    for st_val, _, st_attrs in starv_by_kind.values():
-      self.assertGreaterEqual(st_val, 0.0)
-      self.assertEqual(st_attrs["worker_id"], "trainer_otel_0")
 
   def test_token_metadata_validation_and_failed_fwd_bwd_edge_cases(self):
     # 1. Multi-turn RLTrainerPayload with loss-masked observation tokens
@@ -1522,32 +1516,19 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
             metadata={"valid_tokens": 4, "capacity_tokens": 5},
         ),
     )
-    # Mock wall clock via `otel_metrics.now_s`:
-    # - Call 1 (`first_rl_req`): `finally` arms free_time = 10.0
-    # - Call 2 (failing `fwd_bwd`): `record_starvation` reads 12.0 (idle=2.0),
-    #   then raises `RuntimeError`, and `finally` sets free_time = 15.0
-    # - Call 3 (`second_rl_req` after resetting `_state = WorkerState.READY`
-    #   since `ERROR` is terminal): `record_starvation` reads 15.5
-    #   (idle = 15.5 - 15.0 = 0.5, proving the failed call's `finally` updated
-    #   free_time to 15.0), and `finally` sets 16.0.
+    self.worker.fwd_bwd(request=first_rl_req)
     with mock.patch.object(
-        otel_metrics,
-        "now_s",
-        side_effect=[10.0, 12.0, 15.0, 15.5, 16.0],
+        self.fake_trainer,
+        "fwd_bwd",
+        autospec=True,
+        side_effect=RuntimeError("nan loss"),
     ):
-      self.worker.fwd_bwd(request=first_rl_req)
-      with mock.patch.object(
-          self.fake_trainer,
-          "fwd_bwd",
-          autospec=True,
-          side_effect=RuntimeError("nan loss"),
-      ):
-        with self.assertRaisesRegex(RuntimeError, "nan loss"):
-          self.worker.fwd_bwd(request=first_rl_req)
-      # `WorkerState.ERROR` has no public transition back to `INITIALIZING` or
-      # `READY` (`WorkerState.can_transition_to`).
-      self.worker._state = datatypes.WorkerState.READY
-      self.worker.fwd_bwd(request=second_rl_req)
+      with self.assertRaisesRegex(RuntimeError, "nan loss"):
+        self.worker.fwd_bwd(request=first_rl_req)
+    # `WorkerState.ERROR` has no public transition back to `INITIALIZING` or
+    # `READY` (`WorkerState.can_transition_to`).
+    self.worker._state = datatypes.WorkerState.READY
+    self.worker.fwd_bwd(request=second_rl_req)
 
     # The worker stays READY across a round, so a failing
     # `release_weight_sync` leaves it READY; it must still record no
@@ -1582,71 +1563,39 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         for _, cnt, attrs in metrics["tunix.trainer.weight_sync.duration"]
     }
     self.assertEqual(ws_by_dir, {"send": 1})
-    starv_by_kind = {
-        attrs["kind"]: (val, cnt)
-        for val, cnt, attrs in metrics["tunix.trainer.starvation.duration"]
-    }
-    # Total idle = 2.0 (before failed call) + 0.5 (after failed call at 15.0)
-    self.assertAlmostEqual(starv_by_kind["trainer_idle"][0], 2.5, places=5)
-    self.assertEqual(starv_by_kind["trainer_idle"][1], 2)
 
   @parameterized.named_parameters(
-      ("only_valid_tokens", {"valid_tokens": 3}, None, ValueError),
-      ("only_capacity_tokens", {"capacity_tokens": 4}, None, ValueError),
+      ("only_valid_tokens", {"valid_tokens": 3}, ValueError),
+      ("only_capacity_tokens", {"capacity_tokens": 4}, ValueError),
       (
           "negative_valid_tokens",
           {"valid_tokens": -1, "capacity_tokens": 4},
-          None,
           ValueError,
       ),
       (
           "valid_exceeds_capacity",
           {"valid_tokens": 6, "capacity_tokens": 5},
-          None,
           ValueError,
       ),
       (
           "bool_valid_tokens",
           {"valid_tokens": True, "capacity_tokens": 4},
-          None,
           TypeError,
       ),
       (
           "float_valid_tokens",
           {"valid_tokens": 3.5, "capacity_tokens": 4},
-          None,
           TypeError,
       ),
       (
           "str_capacity_tokens",
           {"valid_tokens": 3, "capacity_tokens": "4"},
-          None,
           TypeError,
       ),
-      ("non_mapping_metadata", None, None, TypeError),
-      ("bool_mb_ready_time_s", {}, {"mb_ready_time_s": True}, TypeError),
-      (
-          "str_mb_ready_time_s",
-          {},
-          {"mb_ready_time_s": "not-a-float"},
-          TypeError,
-      ),
-      (
-          "nan_mb_ready_time_s",
-          {},
-          {"mb_ready_time_s": float("nan")},
-          ValueError,
-      ),
-      (
-          "inf_mb_ready_time_s",
-          {},
-          {"mb_ready_time_s": float("inf")},
-          ValueError,
-      ),
-      ("negative_mb_ready_time_s", {}, {"mb_ready_time_s": -0.5}, ValueError),
+      ("non_mapping_metadata", None, TypeError),
   )
   def test_extract_payload_tokens_validation_edge_cases(
-      self, bad_payload_metadata, bad_req_metadata, expected_exc
+      self, bad_payload_metadata, expected_exc
   ):
     bad_req = datatypes.TrainRequest(
         request_id="req-bad",
@@ -1658,11 +1607,9 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
             advantages=np.zeros((1, 1), dtype=np.float32),
             metadata=bad_payload_metadata,
         ),
-        metadata=bad_req_metadata,
     )
-    # 1. On a PENDING worker, fail-early validation (for both payload tokens
-    # and `mb_ready_time_s`) runs before `_ensure_ready` so lazy `initialize()`
-    # is never triggered.
+    # 1. On a PENDING worker, fail-early validation runs before `_ensure_ready`
+    # so lazy `initialize()` is never triggered.
     factory_calls = []
     pending_worker = trainer_worker.TrainerWorker(
         trainer_factory=lambda: (factory_calls.append(1) or self.fake_trainer),
@@ -1674,16 +1621,25 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
     self.assertEmpty(factory_calls)
     self.assertEqual(pending_worker.state, datatypes.WorkerState.PENDING)
 
-    # 2. On an already READY (and armed) worker, fail-early validation leaves
-    # `state == READY`, does not invoke `trainer.fwd_bwd`, and emits no
-    # partial `trainer_idle` starvation metric.
-    self.worker._otel.last_free_time_s = 10.0
+    # 2. On an already READY worker, fail-early validation leaves
+    # `state == READY`, does not invoke `trainer.fwd_bwd`, and records no push
+    # metrics; only the always-on idle observables are exported.
     with self.assertRaises(expected_exc):
       self.worker.fwd_bwd(request=bad_req)
     self.assertEmpty(self.fake_trainer.fwd_bwd_calls)
     self.assertEqual(self.worker.state, datatypes.WorkerState.READY)
-    self.assertEqual(self.worker._otel.last_free_time_s, 10.0)
-    self.assertEmpty(otel_testing.collect_metrics(self.reader))
+    collected = otel_testing.collect_metrics(self.reader)
+    self.assertCountEqual(
+        collected,
+        [
+            "tunix.trainer.idle_current_sec",
+            "tunix.trainer.idle_total_sec",
+        ],
+    )
+    for series in collected.values():
+      self.assertEqual(
+          [attrs["worker_id"] for _, _, attrs in series], ["trainer_otel_0"]
+      )
 
   def test_token_metadata_boundary_back_compat_and_uninitialized_release(self):
     # 1. Uninitialized worker: `release_weight_sync` is a no-op and must not
@@ -1758,13 +1714,9 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
           otel_meter_provider=self.meter_provider,
       )
       disabled_worker.initialize()
+      self.addCleanup(disabled_worker.stop)
       self.assertFalse(disabled_worker._otel._meter.enabled)
       disabled_worker.fwd_bwd(request=full_req)
-      disabled_worker.fwd_bwd(
-          request=dataclasses.replace(
-              full_req, metadata={"mb_ready_time_s": 1.0}
-          )
-      )
       disabled_worker.update()
       disabled_worker.eval_step(request=legacy_rl_req)
       disabled_worker.per_token_logps(
@@ -1825,6 +1777,7 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
     (packed_mb,) = list(packed_asm.feed([unbatched_1, unbatched_2]))
 
     for idx, mb in enumerate((padded_mb, packed_mb)):
+      self.assertNotIn("mb_ready_time_s", mb.payload.metadata)
       # Mirror `DistributedRLEngine.train_step` wrapping `mb.payload` and
       # copying `mb.payload.metadata` into `TrainRequest.metadata`.
       req = datatypes.TrainRequest(
@@ -1859,198 +1812,184 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         tokens_by_type,
         {"valid": expected_valid, "padded": expected_padded},
     )
-    starv_by_kind = {
-        attrs["kind"]: cnt
-        for _, cnt, attrs in metrics["tunix.trainer.starvation.duration"]
-    }
-    # Second microbatch records both `trainer_idle` and `data_fetch_delay`
-    # using the `mb_ready_time_s` stamped by `BatchAssembler`.
-    self.assertEqual(
-        starv_by_kind,
-        {"trainer_idle": 1, "data_fetch_delay": 1},
-    )
 
-  def test_starvation_values_and_non_train_rpc_busy_anchor(self):
-    sft_req = datatypes.TrainRequest(
-        request_id="req-sft",
-        payload=datatypes.SFTTrainerPayload(
-            token_ids=np.array([[1, 2]], dtype=np.int32),
-            token_mask=np.array([[1.0, 1.0]], dtype=np.float32),
-        ),
+  def test_run_eval_records_per_batch_step_duration_and_native_hook(self):
+    sft_payload = datatypes.SFTTrainerPayload(
+        token_ids=np.array([[1, 2]], dtype=np.int32),
+        token_mask=np.array([[1.0, 1.0]], dtype=np.float32),
     )
-    # Startup `compile` and initial weight sync before the first `fwd_bwd` must
-    # NOT arm `last_free_time_s`, so MB1 emits zero cold-start starvation.
-    self.worker.compile({"dummy": 1})
-    self.worker.prepare_weight_sync()
-    asyncio.run(self.worker.release_weight_sync())
-    self.assertIsNone(self.worker._otel.last_free_time_s)
-
-    # Wall-clock sequence via `otel_metrics.now_s`:
-    # 1. MB1 `fwd_bwd`: cold start (no starvation), `finally` arms -> 10.0
-    # 2. MB2 (`mb_ready=8.0 < last_free=10.0`): start=10.5 -> idle=0.5,
-    #    fetch_delay = 10.5 - max(10.0, 8.0) = 0.5; `finally` -> 11.0
-    # 3. MB3 (`mb_ready=13.0 > last_free=11.0`): start=13.5 -> idle=2.5,
-    #    fetch_delay = 13.5 - max(11.0, 13.0) = 0.5; `finally` -> 14.0
-    # 4. MB4 (`mb_ready=20.0 > start=16.0`, future clock skew): start=16.0 ->
-    #    idle=2.0, fetch_delay = max(0.0, 16.0 - 20.0) = 0.0; `finally` -> 17.0
-    # 5. `per_token_logps`: `finally` updates armed free_time -> 21.0
-    # 6. `compile` (post-arming): `finally` updates armed free_time -> 23.0
-    # 7. `restore_checkpoint` (post-arming): `finally` updates free_time -> 25.0
-    # 8. MB5 (after `per_token_logps`, `compile`, and `restore_checkpoint`, no
-    #    `mb_ready_time_s`): start=25.25 -> idle = 25.25 - 25.0 = 0.25
-    #    (excludes [17.0, 25.0] non-train RPC windows); `finally` -> 26.0
-    # 9. `run_eval` over 2 batches: updates free_time after each batch -> 28.0,
-    #    30.0
+    self.worker.run_eval(eval_ds=[sft_payload, sft_payload])
     with mock.patch.object(
-        otel_metrics,
-        "now_s",
-        side_effect=[
-            10.0,
-            10.5,
-            11.0,
-            13.5,
-            14.0,
-            16.0,
-            17.0,
-            21.0,
-            23.0,
-            25.0,
-            25.25,
-            26.0,
-            28.0,
-            30.0,
-        ],
-    ):
-      self.worker.fwd_bwd(request=sft_req)
-      self.worker.fwd_bwd(
-          request=dataclasses.replace(
-              sft_req, metadata={"mb_ready_time_s": 8.0}
-          )
-      )
-      self.worker.fwd_bwd(
-          request=dataclasses.replace(
-              sft_req, metadata={"mb_ready_time_s": 13.0}
-          )
-      )
-      self.worker.fwd_bwd(
-          request=dataclasses.replace(
-              sft_req, metadata={"mb_ready_time_s": 20.0}
-          )
-      )
-      self.worker.per_token_logps(
-          items=datatypes.LogprobsRequest(
-              prompt_tokens=np.zeros((1, 0), dtype=np.int32),
-              completion_tokens=np.array([[3, 4]], dtype=np.int32),
-              temperature=1.0,
-              pad_id=0,
-              eos_id=1,
-          )
-      )
-      self.worker.compile({"dummy": 2})
-      self.worker.restore_checkpoint(step=5)
-      self.worker.fwd_bwd(request=sft_req)
-      self.worker.run_eval(eval_ds=[sft_req.payload, sft_req.payload])
-    self.assertEqual(self.worker._otel.last_free_time_s, 30.0)
+        self.fake_trainer, "run_eval", create=True
+    ) as native_eval:
+      self.worker.run_eval(eval_ds=[sft_payload])
+      native_eval.assert_called_once_with([sft_payload])
 
     metrics = otel_testing.collect_metrics(self.reader)
-    starv_by_kind = {
-        attrs["kind"]: (val, cnt)
-        for val, cnt, attrs in metrics["tunix.trainer.starvation.duration"]
-    }
-    # trainer_idle sum = 0.5 + 2.5 + 2.0 + 0.25 = 5.25 across 4 microbatches.
-    self.assertAlmostEqual(starv_by_kind["trainer_idle"][0], 5.25, places=5)
-    self.assertEqual(starv_by_kind["trainer_idle"][1], 4)
-    # data_fetch_delay sum = 0.5 + 0.5 + 0.0 = 1.0 across 3 valid samples.
-    self.assertAlmostEqual(starv_by_kind["data_fetch_delay"][0], 1.0, places=5)
-    self.assertEqual(starv_by_kind["data_fetch_delay"][1], 3)
-
     step_by_phase = {
         attrs["phase"]: cnt
         for _, cnt, attrs in metrics["tunix.trainer.step.duration"]
     }
-    self.assertEqual(step_by_phase["eval_step"], 2)
+    self.assertEqual(step_by_phase, {"eval_step": 2})
 
-  @parameterized.named_parameters(
-      ("fwd_bwd", "fwd_bwd"),
-      ("update", "update"),
-      ("eval_step", "eval_step"),
-      ("run_eval", "run_eval"),
-      ("run_eval_native", "run_eval_native"),
-      ("per_token_logps", "per_token_logps"),
-      ("save_checkpoint", "save_checkpoint"),
-      ("restore_checkpoint", "restore_checkpoint"),
-      ("compile", "compile"),
-      ("prepare_and_release_weight_sync", "prepare_and_release_weight_sync"),
-      ("failed_update", "failed_update"),
-  )
-  def test_post_arming_busy_anchor_refresh_across_all_rpcs(self, rpc_case):
+  def test_live_idle_observables_across_cold_start_sync_rpcs_and_multi_worker(
+      self,
+  ):
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+
+    clock_a = [0.0]
+    clock_b = [100.0]
+    trainer_a = FakeTrainer()
+    trainer_b = FakeTrainer()
+    worker_a = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: trainer_a,
+        worker_id="trainer_a",
+        otel_meter_provider=provider,
+        idle_clock=lambda: clock_a[0],
+    )
+    worker_b = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: trainer_b,
+        worker_id="trainer_b",
+        otel_meter_provider=provider,
+        idle_clock=lambda: clock_b[0],
+    )
+    self.addCleanup(worker_a.stop)
+    self.addCleanup(worker_b.stop)
+
+    def _read_idle() -> (
+        tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]
+    ):
+      m = otel_testing.collect_metrics(reader)
+      cur = {
+          (attrs["worker_id"], attrs["phase"]): val
+          for val, _, attrs in m.get("tunix.trainer.idle_current_sec", ())
+      }
+      tot = {
+          (attrs["worker_id"], attrs["phase"]): val
+          for val, _, attrs in m.get("tunix.trainer.idle_total_sec", ())
+      }
+      return cur, tot
+
+    # 1. Cold-start before initialize(): neither PENDING worker emits series.
+    clock_a[0] = 5.0
+    self.assertEqual(_read_idle(), ({}, {}))
+
+    # 2. Initialize worker_a at t=10.0, sit idle 2.0s, then scrape mid-compile:
+    # only phase="warmup" is emitted before the first completed update().
+    clock_a[0] = 10.0
+    worker_a.initialize()
+    clock_a[0] = 12.0
+    self.assertEqual(
+        _read_idle(),
+        ({("trainer_a", "warmup"): 2.0}, {("trainer_a", "warmup"): 2.0}),
+    )
+
+    mid_compile_snapshot: list[
+        tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]
+    ] = []
+
+    def _compile_hook(_):
+      clock_a[0] = 25.0
+      mid_compile_snapshot.append(_read_idle())
+      clock_a[0] = 30.0
+
+    with mock.patch.object(trainer_a, "compile", side_effect=_compile_hook):
+      clock_a[0] = 12.0
+      worker_a.compile({"dummy": 1})
+    self.assertEqual(
+        mid_compile_snapshot,
+        [({("trainer_a", "warmup"): 0.0}, {("trainer_a", "warmup"): 2.0})],
+    )
+
+    # 3. Open warmup wait [30.0 -> 42.0] (covering Step-0 cold start and
+    # restart rehydration) ticks live without any fwd_bwd, release_weight_sync
+    # (refresh_free_time=False) preserves open idle, and a failed update()
+    # keeps phase="warmup".
+    clock_a[0] = 42.0
+    self.assertEqual(
+        _read_idle(),
+        ({("trainer_a", "warmup"): 12.0}, {("trainer_a", "warmup"): 14.0}),
+    )
+    clock_a[0] = 45.0
+    asyncio.run(worker_a.release_weight_sync())
+    self.assertEqual(
+        _read_idle(),
+        ({("trainer_a", "warmup"): 15.0}, {("trainer_a", "warmup"): 17.0}),
+    )
+    with mock.patch.object(
+        trainer_a, "update", side_effect=RuntimeError("transient")
+    ):
+      with self.assertRaisesRegex(RuntimeError, "transient"):
+        worker_a.update()
+    worker_a._state = datatypes.WorkerState.READY
+    self.assertEqual(
+        _read_idle(),
+        ({("trainer_a", "warmup"): 0.0}, {("trainer_a", "warmup"): 17.0}),
+    )
+
+    # 4. Async fwd_bwd blocking on device token reports 0.0 current idle
+    # mid-execution without blocking OTel scrapes; once the first update()
+    # finishes, warmup stops emitting and steady starts cleanly at 0.0.
+    entered = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+    self.addCleanup(release.set)
+
+    class _BlockingToken:
+
+      def block_until_ready(self):
+        entered.set()
+        release.wait()
+        clock_a[0] = 60.0
+        done.set()
+        return self
+
     sft_req = datatypes.TrainRequest(
-        request_id="req-sft",
+        request_id="req-live",
         payload=datatypes.SFTTrainerPayload(
             token_ids=np.array([[1, 2]], dtype=np.int32),
             token_mask=np.array([[1.0, 1.0]], dtype=np.float32),
         ),
     )
-    self.worker._otel.last_free_time_s = 10.0
-    if rpc_case == "fwd_bwd":
-      with mock.patch.object(otel_metrics, "now_s", side_effect=[11.0, 42.0]):
-        self.worker.fwd_bwd(request=sft_req)
-      self.assertEqual(self.worker._otel.last_free_time_s, 42.0)
-      return
-    if rpc_case == "prepare_and_release_weight_sync":
-      with mock.patch.object(otel_metrics, "now_s", side_effect=[35.0, 42.0]):
-        self.worker.prepare_weight_sync()
-        self.assertEqual(self.worker._otel.last_free_time_s, 35.0)
-        # The round may close while the trainer already waits for rollouts, so
-        # the release keeps the anchor that staging set.
-        asyncio.run(self.worker.release_weight_sync())
-      self.assertEqual(self.worker._otel.last_free_time_s, 35.0)
-      return
-    if rpc_case == "failed_update":
-      with (
-          mock.patch.object(otel_metrics, "now_s", return_value=42.0),
-          mock.patch.object(
-              self.fake_trainer,
-              "update",
-              autospec=True,
-              side_effect=RuntimeError("update failed"),
-          ),
-      ):
-        with self.assertRaisesRegex(RuntimeError, "update failed"):
-          self.worker.update()
-      self.assertEqual(self.worker._otel.last_free_time_s, 42.0)
-      return
+    clock_a[0] = 50.0
+    with mock.patch.object(trainer_a, "fwd_bwd", return_value=_BlockingToken()):
+      worker_a.fwd_bwd(request=sft_req)
+    self.assertTrue(entered.wait(timeout=5.0))
+    self.assertEqual(
+        _read_idle(),
+        ({("trainer_a", "warmup"): 0.0}, {("trainer_a", "warmup"): 22.0}),
+    )
+    release.set()
+    self.assertTrue(done.wait(timeout=5.0))
+    _, upd_metrics = worker_a.update()
+    self.assertEqual(upd_metrics.microbatch_data_waits, (5.0,))
+    self.assertEqual(
+        _read_idle(),
+        ({("trainer_a", "steady"): 0.0}, {("trainer_a", "steady"): 0.0}),
+    )
 
-    with mock.patch.object(otel_metrics, "now_s", return_value=42.0):
-      if rpc_case == "update":
-        self.worker.update()
-      elif rpc_case == "eval_step":
-        self.worker.eval_step(request=sft_req)
-      elif rpc_case == "run_eval":
-        self.worker.run_eval(eval_ds=[sft_req.payload])
-      elif rpc_case == "run_eval_native":
-        with mock.patch.object(
-            self.fake_trainer, "run_eval", create=True
-        ) as native_eval:
-          self.worker.run_eval(eval_ds=[sft_req.payload])
-          native_eval.assert_called_once_with([sft_req.payload])
-      elif rpc_case == "per_token_logps":
-        self.worker.per_token_logps(
-            items=datatypes.LogprobsRequest(
-                prompt_tokens=np.zeros((1, 0), dtype=np.int32),
-                completion_tokens=np.array([[3, 4]], dtype=np.int32),
-                temperature=1.0,
-                pad_id=0,
-                eos_id=1,
-            )
-        )
-      elif rpc_case == "save_checkpoint":
-        self.worker.save_checkpoint(metadata={"step": 1}, step=1)
-      elif rpc_case == "restore_checkpoint":
-        self.worker.restore_checkpoint(step=1)
-      elif rpc_case == "compile":
-        self.worker.compile({"dummy": 1})
-    self.assertEqual(self.worker._otel.last_free_time_s, 42.0)
+    # 5. Multi-worker sharing one MeterProvider (worker_a in steady, worker_b
+    # in warmup after restore_checkpoint) + clean unregister on stop().
+    clock_b[0] = 100.0
+    worker_b.initialize()
+    worker_b.restore_checkpoint(step=42)
+    clock_a[0] = 63.0
+    clock_b[0] = 104.0
+    self.assertEqual(
+        _read_idle(),
+        (
+            {("trainer_a", "steady"): 3.0, ("trainer_b", "warmup"): 4.0},
+            {("trainer_a", "steady"): 3.0, ("trainer_b", "warmup"): 4.0},
+        ),
+    )
+    worker_b.stop()
+    clock_a[0] = 65.0
+    self.assertEqual(
+        _read_idle(),
+        ({("trainer_a", "steady"): 5.0}, {("trainer_a", "steady"): 5.0}),
+    )
 
 
 @flax.struct.dataclass
@@ -2068,7 +2007,7 @@ class _StructuralMetricsBuffer:
   mode: str | enum.Enum = flax.struct.field(default="train", pytree_node=False)
 
 
-class TrainerWorkerDataWaitTelemetryTest(absltest.TestCase):
+class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -2217,6 +2156,52 @@ class TrainerWorkerDataWaitTelemetryTest(absltest.TestCase):
     self.assertAlmostEqual(float(metrics.scalar_metrics["grad_norm"]), 1.25)
     self.assertLen(metrics.microbatch_data_waits, 1)
     self.assertAlmostEqual(metrics.microbatch_data_waits[0], 0.3)
+
+  @parameterized.named_parameters(
+      ("update", "update"),
+      ("eval_step", "eval_step"),
+      ("run_eval", "run_eval"),
+      ("run_eval_native", "run_eval_native"),
+      ("compile", "compile"),
+      ("restore_checkpoint", "restore_checkpoint"),
+      ("failed_update", "failed_update"),
+  )
+  def test_occupying_rpcs_advance_device_idle_anchor(self, rpc_case: str):
+    req = self._train_req("req-occupy")
+    self._now = 5.0
+    if rpc_case == "update":
+      self.worker.update()
+    elif rpc_case == "eval_step":
+      self.worker.eval_step(req)
+    elif rpc_case == "run_eval":
+      self.worker.run_eval(eval_ds=[req.payload])
+    elif rpc_case == "run_eval_native":
+      with mock.patch.object(
+          self.fake_trainer, "run_eval", create=True
+      ) as native_eval:
+        self.worker.run_eval(eval_ds=[req.payload])
+        native_eval.assert_called_once_with([req.payload])
+    elif rpc_case == "compile":
+      self.worker.compile({"dummy": 1})
+    elif rpc_case == "restore_checkpoint":
+      self.worker.restore_checkpoint(step=1)
+    elif rpc_case == "failed_update":
+      with mock.patch.object(
+          self.fake_trainer,
+          "update",
+          autospec=True,
+          side_effect=RuntimeError("update failed"),
+      ):
+        with self.assertRaisesRegex(RuntimeError, "update failed"):
+          self.worker.update()
+      self.worker._state = datatypes.WorkerState.READY
+
+    self._now = 5.35
+    self.worker.fwd_bwd(self._train_req("req-after-occupy"))
+    self._now = 5.50
+    _, metrics = self.worker.update()
+    self.assertLen(metrics.microbatch_data_waits, 1)
+    self.assertAlmostEqual(metrics.microbatch_data_waits[0], 0.35)
 
 
 if __name__ == "__main__":

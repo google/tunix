@@ -17,11 +17,13 @@
 import os
 import types
 from unittest import mock
+import weakref
 
 from absl.testing import absltest
 from flax import nnx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.train import peft_trainer_v2
 from tunix.dist_rl.weight_sync import fs_synchronizer
@@ -64,6 +66,64 @@ class _FakeSynchronizer:
 
   def checksums(self):
     return {}
+
+
+class _FakeNativeSync:
+  """Raiden's native TCP synchronizer, minus its hold on the bound buffers.
+
+  The real one keeps raw buffer references until the next `bind_weights()`
+  (b/594146886), so tests built on this fake check only the Python references.
+  """
+
+  listener_port = 0
+  local_port = 0
+  num_shards = 1
+
+  def __init__(self):
+    self.bind_weights_calls = 0
+    self.d2h_calls = 0
+
+  def bind_weights(self, arrays):
+    del arrays
+    self.bind_weights_calls += 1
+
+  def d2h(self):
+    self.d2h_calls += 1
+
+  def get_local_endpoints(self):
+    return []
+
+  def get_metrics(self):
+    return {}
+
+
+class _FakeWsLib:
+  """Stands in for Raiden's native module, building `_FakeNativeSync`s."""
+
+  def WeightSynchronizer(self, arrays, **kwargs):  # pylint: disable=invalid-name
+    del arrays, kwargs
+    return _FakeNativeSync()
+
+
+class _FakeRaidenFfi:
+  """Stands in for Raiden's FFI module, recording each transport init."""
+
+  ENDPOINTS_API_VERSION = 1
+
+  def __init__(self):
+    self.started_dtypes = []
+
+  def start_weight_synchronizer(self, arrays, mesh, **kwargs):
+    del mesh, kwargs
+    # Records dtypes only, so the staged arrays stay collectable.
+    self.started_dtypes.append([a.dtype for a in arrays])
+    return types.SimpleNamespace(
+        hosts=(object(),),
+        single_unit_registration=lambda: (
+            ["10.0.0.1:8000"],
+            "10.128.0.1:9000",
+        ),
+    )
 
 
 class _TinyModel(nnx.Module):
@@ -259,6 +319,102 @@ class WeightSyncStagingTest(absltest.TestCase):
         peft_trainer_v2.PeftTrainer.release_weight_sync(fake, sync_request=req)
     )
     self.assertIs(worker.released, req)
+
+  def _stage_then_release(self, fake):
+    """Runs one round; returns the worker and a weakref to the staged array."""
+    peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+    worker = fake._weight_sync_worker
+    (staged,) = worker.arrays
+    self.assertEqual(staged.dtype, jnp.bfloat16)
+    staged_ref = weakref.ref(staged)
+    del staged
+    peft_trainer_v2.PeftTrainer.release_weight_sync(fake)
+    self.assertFalse(worker.bound)
+    return worker, staged_ref
+
+  def test_release_drops_the_cast_copy_reference_on_tcp(self):
+    fake = self._fake_trainer()
+    fake._sampler_type = "vanilla"
+    # A bfloat16 rollout makes the bound state a cast copy of the model.
+    peft_trainer_v2.PeftTrainer.set_target_state(
+        fake,
+        {"w": datatypes.WeightSyncParamSpec(shape=(2, 2), dtype="bfloat16")},
+    )
+    with mock.patch.object(
+        raiden_synchronizer, "_ws_lib", _FakeWsLib(), create=True
+    ), mock.patch.object(
+        raiden_synchronizer, "_use_ffi_transport", return_value=False
+    ):
+      worker, staged_ref = self._stage_then_release(fake)
+
+      self.assertIsNone(staged_ref())
+      self.assertEqual(fake.model.w.get_value().dtype, jnp.float32)
+      # The next round rebinds the same native transport.
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+      self.assertTrue(worker.bound)
+      self.assertEqual(worker._sync.bind_weights_calls, 1)
+      self.assertEqual(worker._sync.d2h_calls, 2)
+
+  def test_release_drops_the_mapped_copy_and_target_state_stays_a_spec(self):
+    fake = self._fake_trainer()
+    fake.config = types.SimpleNamespace(
+        mapping_config=mappings_lib.MappingConfig(
+            to_hf_mappings={"w": ("vllm_model.w", (None, None))}
+        )
+    )
+    peft_trainer_v2.PeftTrainer.set_target_state(
+        fake,
+        {
+            "vllm_model.w": datatypes.WeightSyncParamSpec(
+                shape=(2, 2), dtype="bfloat16"
+            )
+        },
+    )
+    with mock.patch.object(
+        raiden_synchronizer, "_ws_lib", _FakeWsLib(), create=True
+    ), mock.patch.object(
+        raiden_synchronizer, "_use_ffi_transport", return_value=False
+    ):
+      _, staged_ref = self._stage_then_release(fake)
+
+    self.assertIsNone(staged_ref())
+    self.assertEqual(
+        fake._target_state["vllm_model.w"].get_value(),
+        jax.ShapeDtypeStruct((2, 2), jnp.bfloat16),
+    )
+
+  def test_ffi_release_drops_the_cast_copy_and_reinits_next_round(self):
+    fake = self._fake_trainer()
+    fake._sampler_type = "vanilla"
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+    fake.model.w.set_value(
+        jax.device_put(
+            jnp.ones((2, 2), jnp.float32),
+            jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
+        )
+    )
+    peft_trainer_v2.PeftTrainer.set_target_state(
+        fake,
+        {"w": datatypes.WeightSyncParamSpec(shape=(2, 2), dtype="bfloat16")},
+    )
+    ffi = _FakeRaidenFfi()
+    with mock.patch.object(
+        raiden_synchronizer, "_raiden_ffi", ffi, create=True
+    ), mock.patch.object(
+        raiden_synchronizer, "_use_ffi_transport", return_value=True
+    ):
+      worker, staged_ref = self._stage_then_release(fake)
+
+      # release() drops the staged JAX array references (under
+      # RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER=1, the Pathways default, the
+      # zero-copy native handler can still retain raw-buffer refs until the
+      # next D2H).
+      self.assertIsNone(staged_ref())
+      # The next round binds the fresh weights and re-enters FFI init.
+      md = peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+    self.assertTrue(worker.bound)
+    self.assertEqual(ffi.started_dtypes, [[jnp.bfloat16], [jnp.bfloat16]])
+    self.assertEqual(md[0].shards, ("10.0.0.1:8000",))
 
   def test_release_without_prepare_is_a_no_op(self):
     fake = self._fake_trainer()
