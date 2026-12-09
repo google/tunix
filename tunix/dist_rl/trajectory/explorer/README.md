@@ -120,8 +120,10 @@ log-probability of the tokens that the policy sampled.
 A condition has the form `COLUMN OP VALUE`:
 
 -   **`COLUMN`** is a field of the records that `--json summary` prints, such
-    as `status`, `total_reward`, `steps_agent` or `num_tool_calls`. Fields with
-    a prefix, such as `tunix__prompt_id`, also work without it: `prompt_id`.
+    as `status`, `total_reward`, `steps_agent`, `num_tool_calls` or
+    `num_repeat_tool_calls` (calls identical to the one just before them).
+    Fields with a prefix, such as `tunix__prompt_id`, also work without it:
+    `prompt_id`.
 -   **`OP`** is `=`, `!=`, `<`, `<=`, `>` or `>=`.
 -   **`VALUE`** is a number, `true` or `false`, or text, depending on the column.
 
