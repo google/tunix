@@ -1419,6 +1419,33 @@ weight_sync_config:
           "actor_model_config.kwargs.skip_step_scaling_factor=-1.0",
       ])
 
+  def test_tunix_skip_step_on_nan_validation(self):
+    hp = resolve_config.initialize(["rl_training_config.skip_step_on_nan=true"])
+    self.assertTrue(
+        hp.config_mapping("rl_training_config")["skip_step_on_nan"]
+    )
+    for bad_override in (
+        'rl_training_config.skip_step_on_nan="false"',
+        "rl_training_config.skip_step_on_nan=1",
+        "rl_training_config.skip_step_on_nan=null",
+    ):
+      with self.subTest(override=bad_override):
+        with self.assertRaisesRegex(ValueError, "must be a bool"):
+          resolve_config.initialize([bad_override])
+    with self.assertRaisesRegex(
+        ValueError,
+        "not supported when actor_model_config.model_source='maxtext'",
+    ):
+      resolve_config.initialize([
+          "actor_model_config.model_source=maxtext",
+          "actor_model_config.model_path=/ckpt/qwen3-0.6b/0/items",
+          "actor_model_config.kwargs.maxtext_model_name=qwen3-0.6b",
+          "rollout_model_config.model_source=maxtext",
+          "rollout_model_config.kwargs.maxtext_model_name=qwen3-0.6b",
+          "weight_sync_config.mode=raiden",
+          "rl_training_config.skip_step_on_nan=true",
+      ])
+
   def test_rollout_fault_tolerance_settings_and_validation(self):
     def ft_values(*overrides: str) -> dict[str, object]:
       cluster = resolve_config.initialize(list(overrides)).config_mapping(

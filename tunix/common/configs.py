@@ -556,6 +556,11 @@ class TrainingConfig:
   # very large budgets; ``pack_sequences`` raises if a pack exceeds it.
   max_segments_per_packed_row: int | None = None
 
+  # Guard against NaN/Inf gradients poisoning model weights and optimizer
+  # state. When True, updates are skipped if the gradient norm is non-finite.
+  # Note: enabling this syncs the `step_skipped` flag to host on each update.
+  skip_step_on_nan: bool = False
+
   def __post_init__(self):
     resolved = resolve_seq_tokens_budget(
         self.max_seq_tokens_per_device,
@@ -563,6 +568,10 @@ class TrainingConfig:
     )
     self.max_seq_tokens_per_device = resolved
     self.max_seq_token_per_tpu = resolved
+    if not isinstance(self.skip_step_on_nan, bool):
+      raise TypeError(
+          f"skip_step_on_nan must be a bool, got {self.skip_step_on_nan!r}."
+      )
 
   @property
   def sequence_packing_enabled(self) -> bool:

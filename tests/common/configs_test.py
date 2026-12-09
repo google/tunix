@@ -432,6 +432,22 @@ class ReplicaSeedTest(parameterized.TestCase):
       with self.subTest(seed=seed, idx=idx), self.assertRaises(ValueError):
         configs.replica_seed(seed, idx)
 
+  def test_training_config_validates_skip_step_on_nan(self):
+    self.assertFalse(configs.TrainingConfig(eval_every_n_steps=1).skip_step_on_nan)
+    self.assertTrue(
+        configs.TrainingConfig(
+            eval_every_n_steps=1, skip_step_on_nan=True
+        ).skip_step_on_nan
+    )
+    for bad_flag in (1, 0, "false", None):
+      with self.subTest(bad_flag=bad_flag):
+        with self.assertRaisesRegex(
+            TypeError, "skip_step_on_nan must be a bool"
+        ):
+          configs.TrainingConfig(
+              eval_every_n_steps=1, skip_step_on_nan=bad_flag
+          )
+
 
 if __name__ == "__main__":
   absltest.main()

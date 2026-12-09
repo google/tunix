@@ -1864,6 +1864,7 @@ def _validate_dist_invariants(
   _validate_maxtext_model_names(hp)
   _validate_maxtext_extra_config(hp)
   _validate_maxtext_skip_step_kwargs(hp)
+  _validate_tunix_skip_step_on_nan(hp)
   _validate_freeze_router(hp)
   _validate_fs_weight_sync(hp)
   _validate_rollout_weights(hp)
@@ -2564,6 +2565,25 @@ def _validate_maxtext_extra_config(hp: cli_config.HyperParameters) -> None:
         " that the trainer builds from the config: "
         + ", ".join(from_config)
         + "."
+    )
+
+
+def _validate_tunix_skip_step_on_nan(hp: cli_config.HyperParameters) -> None:
+  """Validates `rl_training_config.skip_step_on_nan` type and backend."""
+  skip_step_on_nan = hp.config_mapping("rl_training_config")[
+      "skip_step_on_nan"
+  ]
+  if not isinstance(skip_step_on_nan, bool):
+    raise ValueError(
+        "rl_training_config.skip_step_on_nan must be a bool, got"
+        f" {skip_step_on_nan!r}."
+    )
+  actor = hp.config_mapping("actor_model_config")
+  if skip_step_on_nan and actor["model_source"] == "maxtext":
+    raise ValueError(
+        "rl_training_config.skip_step_on_nan=True is not supported when"
+        " actor_model_config.model_source='maxtext'; use"
+        " actor_model_config.kwargs.skip_step_on_nan instead."
     )
 
 
