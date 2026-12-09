@@ -247,9 +247,10 @@ class ShowTest(absltest.TestCase):
     header = out.split("\n\n", maxsplit=1)[0].splitlines()
     # `masked_out` is a hidden column.
     self.assertEqual(
-        header[-3:],
+        header[-4:],
         [
             "Tokens: 150 (100+50)",
+            "valid: True",
             "logp_mean: -0.35",
             "logp_min: -0.5",
         ],

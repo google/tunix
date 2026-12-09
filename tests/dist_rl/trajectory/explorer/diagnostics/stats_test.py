@@ -780,6 +780,16 @@ class JsonDictTest(absltest.TestCase):
     self.assertIsNone(records[1]["total_reward"])
     self.assertEqual(json.loads(json.dumps(records)), records)
 
+  def test_run_records_only_of_the_selected_rows(self) -> None:
+    run = stats_lib.RunStats.from_trajectories([
+        _tunix_trajectory(total_reward=1 / 3),
+        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY,
+    ])
+
+    records = run.to_json_records(rows=run.df["trajectory_id"] == "t_rollout")
+
+    self.assertEqual(records, run.to_json_records()[1:])
+
 
 class SchemaDiagnosticsTest(parameterized.TestCase):
   """Tests for the schema diagnostics passed as `diagnostics=`."""

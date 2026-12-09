@@ -28,7 +28,7 @@ from tunix.experimental.generate import engine as engine_lib
 from tunix.experimental.generate import sampler as sampler_lib
 from tunix.generate import tokenizer_adapter
 from tunix.generate import utils
-from tunix.rl import common
+from tunix.rl.common import train_common as common
 from tunix.rl.rollout import base_rollout
 
 
@@ -151,6 +151,8 @@ class VanillaRollout(base_rollout.BaseRollout):
         tokens=output.tokens,  # pyrefly: ignore[bad-argument-type]
         left_padded_prompt_tokens=output.padded_prompt_tokens,
         logprobs=output.logprobs,  # pyrefly: ignore[bad-argument-type]
+        topk_token_ids=output.topk_token_ids,
+        topk_logprobs=output.topk_logprobs,
         prompt_lengths=output.prompt_lengths,
     )
 

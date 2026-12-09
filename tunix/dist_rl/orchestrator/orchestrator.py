@@ -27,6 +27,7 @@ from typing import Any
 
 from absl import logging
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.common import otel_metrics
 from tunix.dist_rl.common import timeouts
 from tunix.dist_rl.orchestrator import distributed_rl_engine
 from tunix.dist_rl.orchestrator import fault_tolerance_manager as fault_tolerance_manager_lib
@@ -135,6 +136,24 @@ class ClusterOrchestrator:
           "[trajectory-store] orchestrator built %s",
           self.trajectory_store.to_redacted_config(),
       )
+    def _live_ft_metrics() -> Mapping[str, float]:
+      # Invoked from OTel's `PeriodicExportingMetricReader` daemon thread
+      # concurrently with the orchestrator asyncio event loop.
+      # `FaultToleranceManager` and `LifecycleDriver` guard multi-writer
+      # counters with locks; `TaskSession` counters and
+      # `DistributedRLEngine._evicted_release_skips_total` have a single
+      # asyncio-thread writer and rely on atomic `int` attribute reads under
+      # CPython's GIL.
+      if self.engine is not None:
+        return self.engine.fault_tolerance_metrics()
+      return {
+          **self.fault_tolerance_manager.metrics(),
+          "ft/rollout/evicted_release_skips_total": 0.0,
+      }
+
+    self._ft_otel_metrics = otel_metrics.FaultToleranceOtelMetrics(
+        _live_ft_metrics
+    )
 
   @property
   def _weight_sync_enabled(self) -> bool:
@@ -307,6 +326,7 @@ class ClusterOrchestrator:
       else:
         stack.callback(self.lifecycle_driver.shutdown)
       stack.callback(self.monitor.close)
+      stack.callback(self._ft_otel_metrics.close)
     logging.info("Shutdown complete.")
 
   def _create_engine(
@@ -387,10 +407,11 @@ class ClusterOrchestrator:
             len(unprecompiled_actors),
         )
     logging.info("Executing program %s...", type(program).__name__)
-    engine = self.engine or self._create_engine()
+    if self.engine is None:
+      self.engine = self._create_engine()
 
     program.run(
-        engine=engine,
+        engine=self.engine,
         **kwargs,
     )
     logging.info("Program %s finished.", type(program).__name__)
@@ -445,6 +466,7 @@ def _teardown_cluster(
       if cluster.trajectory_store is not None:
         stack.callback(cluster.trajectory_store.close)
       stack.callback(cluster.monitor.close)
+      stack.callback(cluster._ft_otel_metrics.close)  # pylint: disable=protected-access
 
 
 @contextlib.contextmanager

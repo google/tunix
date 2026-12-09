@@ -1232,9 +1232,12 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
             _worker_staging_slots(info, worst_case_bytes, factor)
             for info, _ in targets
         )
-        ratio = self._fault_tolerance_manager.config.min_active_rollout_ratio
+        cfg = self._fault_tolerance_manager.config
+        ratio = cfg.min_active_rollout_ratio
         n_workers = len(slot_counts)
-        if ratio is None:
+        if cfg.min_active_rollout_workers is not None:
+          k_min = min(cfg.min_active_rollout_workers, n_workers)
+        elif ratio is None:
           k_min = 1
         else:
           k_min = next(

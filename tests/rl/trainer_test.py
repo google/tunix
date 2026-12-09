@@ -18,8 +18,8 @@ from absl.testing import absltest
 from flax import nnx
 import numpy as np
 import optax
-from tunix.rl import common
 from tunix.rl import trainer as rl_trainer
+from tunix.rl.common import train_common as common
 from tunix.sft import peft_trainer
 
 

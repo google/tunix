@@ -18,6 +18,7 @@ import socket
 import struct
 import types
 from unittest import mock
+import weakref
 
 from absl.testing import absltest
 import jax
@@ -1467,11 +1468,63 @@ class RaidenSynchronizerTest(absltest.TestCase):
     arrays = list(sync.arrays)
     sync.h2d(sync_request={"round_id": 1})
     sync.apply_to_sampler(None)
-    sync.release(sync_request={"round_id": 1})
     sync.abort(sync_request={"round_id": 1})
     sync.close()
     self.assertTrue(sync.bound)
     self.assertEqual(sync.arrays, arrays)
+
+  def test_release_drops_staged_arrays_and_keeps_the_transport(self):
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer", self._state())
+    ws = self.ws_lib.instances[0]
+    sync.d2h()
+    sync.release(sync_request={"round_id": 1})
+    self.assertFalse(sync.bound)
+    self.assertEmpty(sync.arrays)
+    self.assertEmpty(sync.names)
+
+    sync.bind(self._state())
+    sync.d2h()
+    self.assertLen(self.ws_lib.instances, 1)
+    self.assertLen(ws.bound_with, 2)
+    self.assertEqual(ws.d2h_calls, 2)
+
+  def test_ffi_release_drops_staged_arrays_and_reinits_next_round(self):
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    started = []
+
+    def _start(arrays, array_mesh, **kwargs):
+      del array_mesh, kwargs
+      # Keeps shapes only, so the staged arrays stay collectable.
+      started.append([a.shape for a in arrays])
+      return mock.Mock(
+          hosts=(object(),),
+          single_unit_registration=lambda: (["10.0.0.1:8000"], "10.0.0.1:9"),
+      )
+
+    ffi = types.SimpleNamespace(
+        ENDPOINTS_API_VERSION=1, start_weight_synchronizer=_start
+    )
+    with mock.patch.object(
+        raiden_synchronizer, "_use_ffi_transport", return_value=True
+    ), mock.patch.object(raiden_synchronizer, "_raiden_ffi", ffi, create=True):
+      sync = raiden_synchronizer.RaidenSynchronizer("trainer")
+      staged = jax.device_put(jnp.ones((2, 4), jnp.float32), sharding)
+      sync.bind({"w": staged})
+      sync.d2h()
+      staged_ref = weakref.ref(staged)
+      del staged
+
+      sync.release(sync_request={"round_id": 1})
+
+      self.assertFalse(sync.bound)
+      self.assertIsNone(staged_ref())
+      with self.assertRaisesRegex(RuntimeError, r"bind\(\) must run"):
+        sync.d2h()
+      sync.bind({"w": jax.device_put(jnp.ones((3, 4), jnp.float32), sharding)})
+      sync.d2h()
+    self.assertEqual(started, [[(2, 4)], [(3, 4)]])
+    self.assertEqual(sync.work_unit_metadata().shards, ("10.0.0.1:8000",))
 
   def test_global_shard_indices_proxy_shards_use_mesh_devices(self):
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:4]), ("data",))

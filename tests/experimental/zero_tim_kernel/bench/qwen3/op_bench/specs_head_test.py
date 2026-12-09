@@ -108,7 +108,7 @@ class SpecsHeadTest(parameterized.TestCase):
         [f'lm_head_logprob_1dev_v{v // 4}', f'lm_head_logprob_1dev_v{v}'],
     )
     for case in cases:
-      self._check(case, (lib.ZERO_TIM, 'xla', 'tokamax_chunked_xla'))
+      self._check(case, (lib.ZERO_TIM, 'xla', 'tokamax_xla'))
 
   def test_full_v_single_device_capped(self):
     ops = [

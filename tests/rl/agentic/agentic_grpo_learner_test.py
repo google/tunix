@@ -44,13 +44,13 @@ from tunix.dist_rl.trajectory import in_memory_store
 from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.generate import tokenizer_adapter
 from tunix.rl import algo_core
-from tunix.rl import common as rl_common
 from tunix.rl import function_registry
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl.agentic import agentic_grpo_learner
 from tunix.rl.agentic.agents.agent_types import Action, Step
 from tunix.rl.agentic.agents.base_agent import ConversationAgentBase
 from tunix.rl.agentic.environments.base_environment import BaseTaskEnv, EnvStepResult
+from tunix.rl.common import train_common as rl_common
 from tunix.rl.queue import data_queue as queue_lib
 from tunix.rl.rollout import base_rollout
 from tunix.sft import metrics_logger
@@ -2944,7 +2944,7 @@ class ExactTokenContinuityBatchTest(absltest.TestCase):
       )
 
   def test_actor_ref_and_loss_consume_token_mask(self):
-    from tunix.rl import common  # pylint: disable=g-import-not-at-top
+    from tunix.rl.common import train_common as common  # pylint: disable=g-import-not-at-top,reimported
     from tunix.rl import rl_cluster as rl_cluster_lib  # pylint: disable=g-import-not-at-top
 
     class PositionModel(nnx.Module):

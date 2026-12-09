@@ -181,6 +181,11 @@ class FSHandler(weight_sync.WeightSyncHandler):
     self._units: dict[weight_sync.WorkUnitId, weight_sync.WorkUnitMetadata] = {}
     self._fresh_sources: set[weight_sync.WorkUnitId] = set()
 
+  @property
+  def mode(self) -> weight_sync.WeightSyncMode:
+    """Transport mode reported for coordinator telemetry."""
+    return weight_sync.WeightSyncMode.FS
+
   def register_work_unit(self, metadata: weight_sync.WorkUnitMetadata) -> None:
     """Registers or replaces `metadata` for `metadata.unit`."""
     with self._lock:

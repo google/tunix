@@ -1528,9 +1528,14 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
         src_state = mapping_config.preprocess_src_state(
             src_state, tp_size=self._rollout_tp_size
         )
+      # `transfer_state_with_mappings` assigns the converted arrays into
+      # `dst_state`'s Variables in place. Give it fresh Variable containers
+      # each round so `_target_state` stays a spec and does not keep the
+      # converted copy alive after `release_weight_sync()`.
+      round_dst_state = jax.tree.map(lambda leaf: leaf, self._target_state)
       converted_state = gen_utils.transfer_state_with_mappings(
           src_state=src_state,
-          dst_state=self._target_state,
+          dst_state=round_dst_state,
           key_mappings=mapping_config.to_hf_mappings,
           key_mapping_hook_fns=mapping_config.to_hf_hook_fns,
           transpose_keys=mapping_config.to_hf_transpose_keys,

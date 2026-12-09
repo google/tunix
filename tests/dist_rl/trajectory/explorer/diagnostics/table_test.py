@@ -40,6 +40,28 @@ class RenderTrajectoryTableTest(absltest.TestCase):
         [["traj_1001", "-"], ["traj_1002", "-"]],
     )
 
+  def test_rows_select_the_trajectories_to_render(self) -> None:
+    run_stats = stats.RunStats.from_trajectories(
+        [trajectory_testing.TRAJECTORY_1, trajectory_testing.TRAJECTORY_2]
+    )
+
+    out = table.render_trajectory_table(
+        run_stats, (), rows=run_stats.df["trajectory_id"] == "traj_1002"
+    )
+
+    rendered_ids = [line.split()[0] for line in out.splitlines()[1:]]
+    self.assertEqual(rendered_ids, ["traj_1002"])
+
+  def test_rows_that_select_no_trajectory_raise(self) -> None:
+    run_stats = stats.RunStats.from_trajectories(
+        [trajectory_testing.TRAJECTORY_1]
+    )
+
+    with self.assertRaisesRegex(ValueError, "no trajectory to render"):
+      table.render_trajectory_table(
+          run_stats, (), rows=run_stats.df["trajectory_id"] == "traj_1002"
+      )
+
   def test_a_run_without_trajectories_raises(self) -> None:
     run_stats = stats.RunStats.from_trajectories([])
 

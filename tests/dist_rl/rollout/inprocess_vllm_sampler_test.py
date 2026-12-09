@@ -19,6 +19,7 @@ import types
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -35,7 +36,7 @@ from tunix.generate import base_sampler
 from tunix.generate import mappings
 
 
-class InprocessVllmSamplerTest(absltest.TestCase):
+class InprocessVllmSamplerTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -84,6 +85,239 @@ class InprocessVllmSamplerTest(absltest.TestCase):
 
   def test_implements_sampler_protocol(self):
     self.assertIsInstance(self.sampler, base_sampler_lib.Sampler)
+    self.assertIs(self.sampler.supports_stop_strings, True)
+    self.assertIs(self.sampler.supports_sampling_overrides, True)
+    self.assertIs(self.sampler.routed_experts_excludes_last_token, True)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="single_stop_and_eval_overrides",
+          req_kwargs_list=[
+              dict(stop=("</function>", "STOP"), temperature=0.0, top_p=0.8)
+          ],
+          expected_override_kwargs=dict(
+              temperature=0.0,
+              top_p=0.8,
+              stop=["</function>", "STOP"],
+              include_stop_str_in_output=True,
+          ),
+      ),
+      dict(
+          testcase_name="single_empty_stop_tuple",
+          req_kwargs_list=[dict(stop=())],
+          expected_override_kwargs=dict(temperature=0.7, top_p=0.9, stop=[]),
+      ),
+      dict(
+          testcase_name="homogeneous_batch_overrides",
+          req_kwargs_list=[
+              dict(stop=("END",), temperature=0.3, top_p=0.75),
+              dict(stop=("END",), temperature=0.3, top_p=0.75),
+          ],
+          expected_override_kwargs=dict(
+              temperature=0.3,
+              top_p=0.75,
+              stop=["END"],
+              include_stop_str_in_output=True,
+          ),
+      ),
+      dict(
+          testcase_name="override_matching_config_default_in_batch",
+          req_kwargs_list=[
+              dict(temperature=0.7, top_p=0.9),
+              dict(),
+          ],
+          expected_override_kwargs=dict(temperature=0.7, top_p=0.9),
+      ),
+  )
+  def test_per_request_sampling_overrides_forwarded(
+      self, req_kwargs_list, expected_override_kwargs
+  ):
+    n = len(req_kwargs_list)
+    self.mock_vllm_sampler.return_value = base_sampler.SamplerOutput(
+        text=[f"c{i}" for i in range(n)],
+        logits=None,
+        tokens=[np.array([10, 20], dtype=np.int32) for _ in range(n)],
+        padded_prompt_tokens=np.tile(
+            np.array([1, 2], dtype=np.int32), (n, 1)
+        ),
+        logprobs=None,
+    )
+    reqs = [
+        base_sampler_lib.SamplingRequest(
+            request_id=f"req_{i}", prompt=f"p{i}", **kw
+        )
+        for i, kw in enumerate(req_kwargs_list)
+    ]
+    sample_arg = reqs[0] if n == 1 else reqs
+    asyncio.run(self.sampler.sample(sample_arg))
+    call_kwargs = self.mock_vllm_sampler.call_args.kwargs
+    override_keys = (
+        "temperature",
+        "top_p",
+        "stop",
+        "include_stop_str_in_output",
+    )
+    self.assertEqual(
+        {k: call_kwargs[k] for k in override_keys if k in call_kwargs},
+        expected_override_kwargs,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="temperature_collision_single",
+          sampling_kwargs={"temperature": 0.5},
+          req_kwargs_list=[dict(temperature=0.0)],
+          regex="cannot apply per-request temperature override",
+      ),
+      dict(
+          testcase_name="temperature_collision_in_batch",
+          sampling_kwargs={"temperature": 0.5},
+          req_kwargs_list=[dict(), dict(temperature=0.7)],
+          regex="cannot apply per-request temperature override",
+      ),
+      dict(
+          testcase_name="top_p_collision_single",
+          sampling_kwargs={"top_p": 0.8},
+          req_kwargs_list=[dict(top_p=0.95)],
+          regex="cannot apply per-request top_p override",
+      ),
+      dict(
+          testcase_name="top_p_collision_in_batch",
+          sampling_kwargs={"top_p": 0.8},
+          req_kwargs_list=[dict(), dict(top_p=0.9)],
+          regex="cannot apply per-request top_p override",
+      ),
+  )
+  def test_sampling_kwargs_collision_fails_fast(
+      self, sampling_kwargs, req_kwargs_list, regex
+  ):
+    sampler = inprocess_vllm_sampler.InprocessVllmSampler(
+        server_id="vllm_sampling_kwargs_collision",
+        tokenizer=self.mock_tokenizer,
+        config=configs.RolloutConfig(
+            weight_sync_mode=weight_sync.WeightSyncMode.IN_MEMORY,
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            temperature=0.7,
+            top_p=0.9,
+            rollout_vllm_sampling_kwargs=sampling_kwargs,
+        ),
+    )
+    sampler.initialize()
+    self.mock_vllm_sampler.reset_mock()
+    reqs = [
+        base_sampler_lib.SamplingRequest(
+            request_id=f"req_{i}", prompt=f"p{i}", **kw
+        )
+        for i, kw in enumerate(req_kwargs_list)
+    ]
+    sample_arg = reqs[0] if len(reqs) == 1 else reqs
+    with self.assertRaisesRegex(ValueError, regex):
+      asyncio.run(sampler.sample(sample_arg))
+    self.mock_vllm_sampler.assert_not_called()
+
+  def test_sampling_kwargs_without_per_request_override_succeeds(self):
+    sampler = inprocess_vllm_sampler.InprocessVllmSampler(
+        server_id="vllm_sampling_kwargs_ok",
+        tokenizer=self.mock_tokenizer,
+        config=configs.RolloutConfig(
+            weight_sync_mode=weight_sync.WeightSyncMode.IN_MEMORY,
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            temperature=0.7,
+            top_p=0.9,
+            rollout_vllm_sampling_kwargs={
+                "temperature": 0.5,
+                "top_p": 0.8,
+                "include_stop_str_in_output": False,
+            },
+        ),
+    )
+    sampler.initialize()
+    self.mock_vllm_sampler.reset_mock()
+    req = base_sampler_lib.SamplingRequest(
+        request_id="req_stop_only", prompt="p0", stop=("</function>",)
+    )
+    asyncio.run(sampler.sample(req))
+    call_kwargs = self.mock_vllm_sampler.call_args.kwargs
+    self.assertEqual(call_kwargs["stop"], ["</function>"])
+    self.assertIs(call_kwargs["include_stop_str_in_output"], True)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="mixed_temperatures",
+          config_top_p=0.9,
+          req_kwargs_list=[dict(temperature=0.2), dict(temperature=0.8)],
+          regex="cannot mix distinct temperature values",
+      ),
+      dict(
+          testcase_name="temperature_override_vs_config_default",
+          config_top_p=0.9,
+          req_kwargs_list=[dict(temperature=0.0), dict()],
+          regex="cannot mix distinct temperature values",
+      ),
+      dict(
+          testcase_name="mixed_top_p",
+          config_top_p=0.9,
+          req_kwargs_list=[dict(top_p=0.5), dict(top_p=0.8)],
+          regex="cannot mix distinct top_p values",
+      ),
+      dict(
+          testcase_name="top_p_override_vs_config_default",
+          config_top_p=0.9,
+          req_kwargs_list=[dict(top_p=0.5), dict()],
+          regex="cannot mix distinct top_p values",
+      ),
+      dict(
+          testcase_name="top_p_override_vs_none_config_default",
+          config_top_p=None,
+          req_kwargs_list=[dict(top_p=0.5), dict()],
+          regex="cannot mix distinct top_p values",
+      ),
+      dict(
+          testcase_name="mixed_stop_strings",
+          config_top_p=0.9,
+          req_kwargs_list=[dict(stop=("A",)), dict(stop=("B",))],
+          regex="cannot mix distinct stop values",
+      ),
+      dict(
+          testcase_name="stop_override_vs_none",
+          config_top_p=0.9,
+          req_kwargs_list=[dict(stop=("A",)), dict()],
+          regex="cannot mix distinct stop values",
+      ),
+      dict(
+          testcase_name="empty_stop_vs_none",
+          config_top_p=0.9,
+          req_kwargs_list=[dict(stop=()), dict()],
+          regex="cannot mix distinct stop values",
+      ),
+  )
+  def test_conflicting_batch_overrides_fail_fast(
+      self, config_top_p, req_kwargs_list, regex
+  ):
+    sampler = inprocess_vllm_sampler.InprocessVllmSampler(
+        server_id="vllm_conflict",
+        tokenizer=self.mock_tokenizer,
+        config=configs.RolloutConfig(
+            weight_sync_mode=weight_sync.WeightSyncMode.IN_MEMORY,
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            temperature=0.7,
+            top_p=config_top_p,
+        ),
+    )
+    sampler.initialize()
+    self.mock_vllm_sampler.reset_mock()
+    reqs = [
+        base_sampler_lib.SamplingRequest(
+            request_id=f"req_{i}", prompt=f"p{i}", **kw
+        )
+        for i, kw in enumerate(req_kwargs_list)
+    ]
+    with self.assertRaisesRegex(ValueError, regex):
+      asyncio.run(sampler.sample(reqs))
+    self.mock_vllm_sampler.assert_not_called()
 
   def test_missing_tokenizer_raises(self):
     with self.assertRaises(TypeError):
