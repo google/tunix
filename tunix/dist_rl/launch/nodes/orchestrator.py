@@ -73,12 +73,12 @@ from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import eval_program
 from tunix.dist_rl.orchestrator import orchestrator as cluster_orchestrator
 from tunix.dist_rl.orchestrator import rl_program
-from tunix.dist_rl.trajectory import store as trajectory_store_lib
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import reward_manager
 from tunix.sft import metrics_logger as metrics_logger_lib
+from tunix.trajectory import store as trajectory_store_lib
 
 # Lower bound for the worker RPC deadline derived from the weight-sync phase
 # timeouts when `cluster_config.rpc_timeout_s` is null.

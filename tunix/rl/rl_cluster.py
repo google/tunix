@@ -41,9 +41,6 @@ import numpy as np
 import optax
 from tunix.common import configs
 from tunix.common import datatypes
-from tunix.dist_rl.trajectory import base_store
-from tunix.dist_rl.trajectory import file_store
-from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.experimental.rollout import vanilla_rollout as vanilla_rollout_v2
 from tunix.generate import tokenizer_adapter
 from tunix.perf import metrics as perf_metrics
@@ -63,6 +60,9 @@ from tunix.sft import metrics_logger
 from tunix.sft import peft_trainer
 from tunix.sft import sharding_utils
 from tunix.sft import utils as sft_utils
+from tunix.trajectory import base_store
+from tunix.trajectory import file_store
+from tunix.trajectory import trajectory as trajectory_lib
 from tunix.utils import env_utils
 from tunix.utils import mesh as mesh_lib
 from tunix.utils import reshard

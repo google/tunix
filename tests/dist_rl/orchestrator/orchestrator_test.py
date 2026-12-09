@@ -40,14 +40,14 @@ from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.testing import otel_testing
 from tunix.dist_rl.testing import worker_registry_testing
-from tunix.dist_rl.trajectory import file_store
-from tunix.dist_rl.trajectory import trajectory as trajectory_lib
-from tunix.dist_rl.trajectory import trajectory_testing
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
 from tunix.rl.algo import algorithm_config
+from tunix.trajectory import file_store
+from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_testing
 
 
 class ClusterOrchestratorTest(absltest.TestCase):

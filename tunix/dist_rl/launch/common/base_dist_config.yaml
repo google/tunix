@@ -167,6 +167,7 @@ rl_training_config:
   # max_seq_tokens_per_device.
   max_seq_token_per_tpu: null
   max_segments_per_packed_row: null
+  skip_step_on_nan: false
   # Defaults to `batch_size` when null.
   mini_batch_size: null
   train_micro_batch_size: 1
