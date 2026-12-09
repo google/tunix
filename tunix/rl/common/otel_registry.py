@@ -55,6 +55,7 @@ VllmRequestState = Literal["running", "waiting"]
 VllmPrefillTokenSource = Literal["computed", "cached"]
 VllmMemoryDirection = Literal["read", "write"]
 TrainerIdlePhase = Literal["warmup", "steady"]
+TrainerFlopsOp = Literal["fwd_bwd", "per_token_logps"]
 # Mirrors `tunix.common.datatypes.WeightSyncMode`; kept stdlib-only so
 # `otel_registry` and `otel_metrics` avoid pulling in NumPy. Parity is verified
 # in `weight_sync_coordinator_test.test_handler_mode_properties`.
@@ -118,6 +119,7 @@ VLLM_MEMORY_DIRECTIONS: tuple[VllmMemoryDirection, ...] = get_args(
     VllmMemoryDirection
 )
 TRAINER_IDLE_PHASES: tuple[TrainerIdlePhase, ...] = get_args(TrainerIdlePhase)
+TRAINER_FLOPS_OPS: tuple[TrainerFlopsOp, ...] = get_args(TrainerFlopsOp)
 WEIGHT_SYNC_MODES: tuple[WeightSyncMode, ...] = get_args(WeightSyncMode)
 WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
 WEIGHT_SYNC_ROUND_MODES: tuple[WeightSyncRoundMode, ...] = get_args(
@@ -235,6 +237,8 @@ class InstrumentSpec:
       `"STACKED_BAR"`).
     aggregations: Sequence of `(aligner, reducer)` pairs to render as charts;
       empty tuple uses `DEFAULT_AGGREGATIONS[kind]`.
+    show_on_dashboard: Whether to render a standalone chart for this spec on
+      the auto-generated dashboard (False for ratio denominator-only counters).
   """
 
   name: str
@@ -246,6 +250,7 @@ class InstrumentSpec:
   y_label: str = ""
   plot_type: PlotType = "LINE"
   aggregations: tuple[tuple[Aligner, Reducer], ...] = ()
+  show_on_dashboard: bool = True
 
   def __post_init__(self) -> None:
     for label in self.group_by:
@@ -390,6 +395,38 @@ TRAINER_IDLE_TOTAL_SPEC = register(
         ),
         group_by=("phase",),
         y_label="s/s",
+    )
+)
+TRAINER_FLOPS_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.trainer.flops.total",
+        kind="counter",
+        role="trainer",
+        unit="TFLOP",
+        description=(
+            "Cumulative useful algorithmic TFLOPs executed by the trainer"
+            " across non-pad tokens, split by op (`fwd_bwd` and"
+            " `per_token_logps`) and accounting for MoE active parameters."
+        ),
+        group_by=("op",),
+        y_label="TFLOP/s",
+        plot_type="STACKED_AREA",
+    )
+)
+TRAINER_PEAK_TFLOPS_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.trainer.peak_tflops_sec",
+        kind="counter",
+        role="trainer",
+        unit="TFLOP",
+        description=(
+            "Cumulative hardware peak bf16 TFLOP capacity (`num_chips *"
+            " peak_bf16_tflops * elapsed_s`) by scope (`wall` for total armed"
+            " elapsed time, `active` for device-busy time), used as the"
+            " denominator for trainer MFU ratio charts."
+        ),
+        group_by=("scope",),
+        show_on_dashboard=False,
     )
 )
 

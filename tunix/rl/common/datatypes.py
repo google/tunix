@@ -657,6 +657,7 @@ class SFTTrainerPayload(TrainerPayload):
 # `TrainerWorker` OpenTelemetry metrics.
 VALID_TOKENS_METADATA_KEY = "valid_tokens"
 CAPACITY_TOKENS_METADATA_KEY = "capacity_tokens"
+NUM_SEQUENCES_METADATA_KEY = "num_sequences"
 
 
 # TODO(tunix-dev): Introduce PPOTrainerPayload to replace generic
