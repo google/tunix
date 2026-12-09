@@ -44,8 +44,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.rl import algo_core
-from tunix.rl import common
 from tunix.rl import utils
+from tunix.rl.common import train_common as common
 from tunix.tests import multiprocess_test_utils
 
 _PAD = 0
