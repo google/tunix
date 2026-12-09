@@ -167,6 +167,29 @@ class OtelRegistryTest(absltest.TestCase):
         preempt_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+    flops_spec = otel_registry.ROLLOUT_VLLM_FLOPS_PER_CHIP_TOTAL_SPEC
+    self.assertEqual(flops_spec.name, "tunix.worker.vllm.flops_per_chip.total")
+    self.assertEqual(flops_spec.kind, "counter")
+    self.assertEqual(flops_spec.unit, "{flop}")
+    self.assertEqual(flops_spec.y_label, "FLOPs/s")
+    self.assertEqual(
+        flops_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_MEAN"),)
+    )
+
+    self.assertEqual(otel_registry.VLLM_MEMORY_DIRECTIONS, ("read", "write"))
+    mem_spec = otel_registry.ROLLOUT_VLLM_MEMORY_BYTES_PER_CHIP_TOTAL_SPEC
+    self.assertEqual(
+        mem_spec.name, "tunix.worker.vllm.memory_bytes_per_chip.total"
+    )
+    self.assertEqual(mem_spec.kind, "counter")
+    self.assertEqual(mem_spec.unit, "By")
+    self.assertEqual(mem_spec.group_by, ("direction",))
+    self.assertEqual(mem_spec.plot_type, "STACKED_AREA")
+    self.assertEqual(mem_spec.y_label, "bytes/s")
+    self.assertEqual(
+        mem_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_MEAN"),)
+    )
+
   def test_fault_tolerance_specs_contracts(self):
     workers = otel_registry.FT_FLEET_WORKERS_SPEC
     self.assertEqual(workers.name, "tunix.ft.fleet.workers")

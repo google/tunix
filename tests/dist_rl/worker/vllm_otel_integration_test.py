@@ -26,6 +26,7 @@ from tunix.dist_rl.worker import otel_metrics
 vllm_testing.prepare_vllm_import()
 
 from vllm.v1.metrics import loggers as vllm_loggers  # pylint: disable=g-import-not-at-top
+from vllm.v1.metrics import perf as vllm_perf  # pylint: disable=g-import-not-at-top
 from vllm.v1.metrics import prometheus as vllm_prometheus  # pylint: disable=g-import-not-at-top
 from vllm.v1.metrics import stats as vllm_stats  # pylint: disable=g-import-not-at-top
 
@@ -46,6 +47,8 @@ class VllmOtelIntegrationTest(absltest.TestCase):
             show_hidden_metrics=False,
             kv_cache_metrics=False,
             custom_histogram_buckets=None,
+            # PrometheusStatLogger.record() records any
+            # SchedulerStats.perf_stats; only the Scheduler gates on this flag.
             enable_mfu_metrics=False,
         ),
         speculative_config=None,
@@ -70,6 +73,8 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     self.assertIsNone(reader.read_decode_tokens_total())
     self.assertIsNone(reader.read_prefill_tokens())
     self.assertIsNone(reader.read_preemptions_total())
+    self.assertIsNone(reader.read_flops_per_chip_total())
+    self.assertIsNone(reader.read_memory_bytes_per_chip())
 
     manager = vllm_loggers.StatLoggerManager(
         vllm_config=vllm_cfg,  # type: ignore[arg-type]
@@ -82,6 +87,10 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     self.assertEqual(reader.read_decode_tokens_total(), 0)
     self.assertEqual(reader.read_prefill_tokens(), {"computed": 0, "cached": 0})
     self.assertEqual(reader.read_preemptions_total(), 0)
+    # PerfMetricsProm initializes to 0.0 even when enable_mfu_metrics=False;
+    # stay Absent until non-zero perf_stats arrive.
+    self.assertIsNone(reader.read_flops_per_chip_total())
+    self.assertIsNone(reader.read_memory_bytes_per_chip())
 
     iter0 = vllm_stats.IterationStats()
     iter0.num_generation_tokens = 1100
@@ -97,6 +106,11 @@ class VllmOtelIntegrationTest(absltest.TestCase):
             num_waiting_reqs=3,
             num_skipped_waiting_reqs=1,
             kv_cache_usage=0.84,
+            perf_stats=vllm_perf.PerfStats(
+                num_flops_per_gpu=600_000_000_000,
+                num_read_bytes_per_gpu=80_000_000_000,
+                num_write_bytes_per_gpu=400_000_000,
+            ),
         ),
         iteration_stats=iter0,
         engine_idx=0,
@@ -114,6 +128,11 @@ class VllmOtelIntegrationTest(absltest.TestCase):
             num_waiting_reqs=3,
             num_skipped_waiting_reqs=0,
             kv_cache_usage=0.61,
+            perf_stats=vllm_perf.PerfStats(
+                num_flops_per_gpu=400_000_000_000,
+                num_read_bytes_per_gpu=40_000_000_000,
+                num_write_bytes_per_gpu=200_000_000,
+            ),
         ),
         iteration_stats=iter1,
         engine_idx=1,
@@ -125,9 +144,14 @@ class VllmOtelIntegrationTest(absltest.TestCase):
         reader.read_prefill_tokens(), {"computed": 1300, "cached": 450}
     )
     self.assertEqual(reader.read_preemptions_total(), 3)
+    self.assertEqual(reader.read_flops_per_chip_total(), 500_000_000_000.0)
+    self.assertEqual(
+        reader.read_memory_bytes_per_chip(),
+        {"read": 60_000_000_000.0, "write": 300_000_000.0},
+    )
 
     # Verify default `RolloutWorkerOtelMetrics` wiring (without passing
-    # `vllm_stats_reader`) emits all five vLLM OTel instruments end to end from
+    # `vllm_stats_reader`) emits all seven vLLM OTel instruments end to end from
     # the live Prometheus registry populated by `StatLoggerManager`.
     otel_reader = sdk_metrics_export.InMemoryMetricReader()
     provider = sdk_metrics.MeterProvider(metric_readers=[otel_reader])
@@ -169,6 +193,19 @@ class VllmOtelIntegrationTest(absltest.TestCase):
         collected["tunix.worker.vllm.preemptions.total"],
         [(3, None, {"worker_id": "rollout-vllm"})],
     )
+    self.assertEqual(
+        collected["tunix.worker.vllm.flops_per_chip.total"],
+        [(500_000_000_000.0, None, {"worker_id": "rollout-vllm"})],
+    )
+    self.assertEqual(
+        {
+            attrs["direction"]: val
+            for val, _, attrs in collected[
+                "tunix.worker.vllm.memory_bytes_per_chip.total"
+            ]
+        },
+        {"read": 60_000_000_000.0, "write": 300_000_000.0},
+    )
 
     # Restarting StatLoggerManager unregisters and resets Prometheus counters to
     # 0, while VllmPrometheusStatsReader keeps all counters monotonic.
@@ -191,6 +228,11 @@ class VllmOtelIntegrationTest(absltest.TestCase):
             num_waiting_reqs=0,
             num_skipped_waiting_reqs=0,
             kv_cache_usage=0.12,
+            perf_stats=vllm_perf.PerfStats(
+                num_flops_per_gpu=200_000_000_000,
+                num_read_bytes_per_gpu=20_000_000_000,
+                num_write_bytes_per_gpu=100_000_000,
+            ),
         ),
         iteration_stats=iter_post,
         engine_idx=0,
@@ -202,6 +244,13 @@ class VllmOtelIntegrationTest(absltest.TestCase):
         reader.read_prefill_tokens(), {"computed": 1550, "cached": 570}
     )
     self.assertEqual(reader.read_preemptions_total(), 4)
+    # Engine 0 recorded 200e9 FLOPs, engine 1 is 0 -> mean is 100e9, added to
+    # pre-restart 500e9 offset.
+    self.assertEqual(reader.read_flops_per_chip_total(), 600_000_000_000.0)
+    self.assertEqual(
+        reader.read_memory_bytes_per_chip(),
+        {"read": 70_000_000_000.0, "write": 350_000_000.0},
+    )
 
 
 if __name__ == "__main__":

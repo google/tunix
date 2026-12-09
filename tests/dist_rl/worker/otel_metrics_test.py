@@ -866,6 +866,152 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
     self.assertFalse(overlap_detected)
     self.assertEqual(results, [100, 200])
 
+  @staticmethod
+  def _perf_families(
+      flops: tuple[float, ...] | None = None,
+      read_bytes: tuple[float, ...] | None = None,
+      write_bytes: tuple[float, ...] | None = None,
+  ) -> list[_Family]:
+    fams: list[_Family] = []
+    for base, values in (
+        ("vllm:estimated_flops_per_gpu", flops),
+        ("vllm:estimated_read_bytes_per_gpu", read_bytes),
+        ("vllm:estimated_write_bytes_per_gpu", write_bytes),
+    ):
+      if values is not None:
+        fams.append(
+            _Family(
+                base,
+                tuple(
+                    _Sample(f"{base}_total", val, {"engine": str(i)})
+                    for i, val in enumerate(values)
+                ),
+            )
+        )
+    return fams
+
+  def test_vllm_prometheus_reader_perf_metrics_absent_gate_and_single_rank(
+      self,
+  ):
+    registry = _FakeRegistry([])
+    reader = otel_metrics.VllmPrometheusStatsReader(registry=registry)
+    self.assertIsNone(reader.read_flops_per_chip_total())
+    self.assertIsNone(reader.read_memory_bytes_per_chip())
+
+    # Initial zero counters (enable_mfu_metrics=False) stay Absent.
+    registry.families[:] = self._perf_families(
+        flops=(0.0,), read_bytes=(0.0,), write_bytes=(0.0,)
+    )
+    self.assertIsNone(reader.read_flops_per_chip_total())
+    self.assertIsNone(reader.read_memory_bytes_per_chip())
+
+    # Independent gates and single-rank (K=1) mean: non-zero read with zero
+    # write activates both memory directions while flops stays Absent.
+    registry.families[:] = self._perf_families(
+        flops=(0.0,), read_bytes=(5.0,), write_bytes=(0.0,)
+    )
+    self.assertIsNone(reader.read_flops_per_chip_total())
+    self.assertEqual(
+        reader.read_memory_bytes_per_chip(), {"read": 5.0, "write": 0.0}
+    )
+    # Re-check flops after memory activates to verify independent gates.
+    self.assertIsNone(reader.read_flops_per_chip_total())
+
+    registry.families[:] = self._perf_families(
+        flops=(3.0,), read_bytes=(5.0,), write_bytes=(1.0,)
+    )
+    self.assertEqual(reader.read_flops_per_chip_total(), 3.0)
+    self.assertEqual(
+        reader.read_memory_bytes_per_chip(), {"read": 5.0, "write": 1.0}
+    )
+
+  def test_vllm_prometheus_reader_perf_metrics_dp_mean_and_float_above_int64(
+      self,
+  ):
+    huge = 1.0e20
+    registry = _FakeRegistry(
+        self._perf_families(
+            flops=(huge, huge * 3.0),
+            read_bytes=(1.0e12, 3.0e12),
+            write_bytes=(2.0e10, 6.0e10),
+        )
+    )
+    reader = otel_metrics.VllmPrometheusStatsReader(registry=registry)
+    flops = reader.read_flops_per_chip_total()
+    self.assertIsInstance(flops, float)
+    self.assertEqual(flops, 2.0e20)
+    self.assertEqual(
+        reader.read_memory_bytes_per_chip(),
+        {"read": 2.0e12, "write": 4.0e10},
+    )
+
+  def test_vllm_prometheus_reader_perf_metrics_restart_and_invalid_scrapes(
+      self,
+  ):
+    registry = _FakeRegistry(
+        self._perf_families(
+            flops=(1.0e20, 3.0e20),
+            read_bytes=(1.0e12, 3.0e12),
+            write_bytes=(2.0e10, 6.0e10),
+        )
+    )
+    reader = otel_metrics.VllmPrometheusStatsReader(registry=registry)
+    self.assertEqual(reader.read_flops_per_chip_total(), 2.0e20)
+    self.assertEqual(
+        reader.read_memory_bytes_per_chip(),
+        {"read": 2.0e12, "write": 4.0e10},
+    )
+
+    # Partial/invalid scrapes degrade to Absent without mutating offsets.
+    for case, fams, read_fn in (
+        (
+            "nan_flops",
+            self._perf_families(
+                flops=(float("nan"),), read_bytes=(1.0,), write_bytes=(1.0,)
+            ),
+            reader.read_flops_per_chip_total,
+        ),
+        (
+            "neg_read",
+            self._perf_families(
+                flops=(1.0,), read_bytes=(-1.0,), write_bytes=(1.0,)
+            ),
+            reader.read_memory_bytes_per_chip,
+        ),
+        (
+            "missing_write",
+            self._perf_families(
+                flops=(1.0,), read_bytes=(1.0,), write_bytes=None
+            ),
+            reader.read_memory_bytes_per_chip,
+        ),
+    ):
+      with self.subTest(case=case):
+        registry.families[:] = fams
+        self.assertIsNone(read_fn())
+
+    # Engine restart resets counters to 0.0, then increments again: reader stays
+    # active (not Absent) and preserves monotonicity.
+    registry.families[:] = self._perf_families(
+        flops=(0.0, 0.0), read_bytes=(0.0, 0.0), write_bytes=(0.0, 0.0)
+    )
+    self.assertEqual(reader.read_flops_per_chip_total(), 2.0e20)
+    self.assertEqual(
+        reader.read_memory_bytes_per_chip(),
+        {"read": 2.0e12, "write": 4.0e10},
+    )
+
+    registry.families[:] = self._perf_families(
+        flops=(5.0e19, 5.0e19),
+        read_bytes=(5.0e11, 5.0e11),
+        write_bytes=(1.0e10, 1.0e10),
+    )
+    self.assertEqual(reader.read_flops_per_chip_total(), 2.5e20)
+    self.assertEqual(
+        reader.read_memory_bytes_per_chip(),
+        {"read": 2.5e12, "write": 5.0e10},
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

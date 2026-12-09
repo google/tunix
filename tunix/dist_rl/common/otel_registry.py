@@ -44,6 +44,7 @@ PlotType = Literal["LINE", "STACKED_AREA", "STACKED_BAR"]
 RolloutInflightPhase = Literal["sampling", "env", "paused"]
 VllmRequestState = Literal["running", "waiting"]
 VllmPrefillTokenSource = Literal["computed", "cached"]
+VllmMemoryDirection = Literal["read", "write"]
 TrainerIdlePhase = Literal["warmup", "steady"]
 # Mirrors `tunix.common.datatypes.WeightSyncMode`; kept stdlib-only so
 # `otel_registry` and `otel_metrics` avoid pulling in NumPy. Parity is verified
@@ -75,12 +76,21 @@ VLLM_REQUEST_STATES: tuple[VllmRequestState, ...] = get_args(VllmRequestState)
 VLLM_PREFILL_TOKEN_SOURCES: tuple[VllmPrefillTokenSource, ...] = get_args(
     VllmPrefillTokenSource
 )
+VLLM_MEMORY_DIRECTIONS: tuple[VllmMemoryDirection, ...] = get_args(
+    VllmMemoryDirection
+)
 TRAINER_IDLE_PHASES: tuple[TrainerIdlePhase, ...] = get_args(TrainerIdlePhase)
 WEIGHT_SYNC_MODES: tuple[WeightSyncMode, ...] = get_args(WeightSyncMode)
 WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
-    "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
+    # REDUCE_MEAN is only for per-unit normalized counters (such as per-chip
+    # FLOPs or bytes); fleet-additive counters (tokens, preemptions) must keep
+    # REDUCE_SUM.
+    "counter": frozenset({
+        ("ALIGN_RATE", "REDUCE_SUM"),
+        ("ALIGN_RATE", "REDUCE_MEAN"),
+    }),
     "histogram": frozenset({
         ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
         ("ALIGN_DELTA", "REDUCE_PERCENTILE_90"),
@@ -511,6 +521,43 @@ ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC = register(
             " vLLM stats are unavailable or the worker is stopped."
         ),
         y_label="preemptions/s",
+    )
+)
+ROLLOUT_VLLM_FLOPS_PER_CHIP_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.vllm.flops_per_chip.total",
+        kind="counter",
+        role="rollout",
+        unit="{flop}",
+        description=(
+            "Cumulative estimated floating-point operations per accelerator"
+            " chip reported by vLLM PerfMetricsProm (enable_mfu_metrics=True),"
+            " averaged across DP ranks on this worker; divide rate by chip peak"
+            " FLOPs/s for Sampler MFU. Absent until non-zero vLLM perf stats"
+            " are observed or when the worker is stopped."
+        ),
+        y_label="FLOPs/s",
+        aggregations=(("ALIGN_RATE", "REDUCE_MEAN"),),
+    )
+)
+ROLLOUT_VLLM_MEMORY_BYTES_PER_CHIP_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.vllm.memory_bytes_per_chip.total",
+        kind="counter",
+        role="rollout",
+        unit="By",
+        description=(
+            "Cumulative estimated HBM bytes transferred per accelerator chip by"
+            " direction (read, write) reported by vLLM PerfMetricsProm"
+            " (enable_mfu_metrics=True), averaged across DP ranks on this"
+            " worker; divide total rate (read + write) by chip HBM bandwidth"
+            " for Sampler MBU. Absent until non-zero vLLM perf stats are"
+            " observed or when the worker is stopped."
+        ),
+        group_by=("direction",),
+        y_label="bytes/s",
+        plot_type="STACKED_AREA",
+        aggregations=(("ALIGN_RATE", "REDUCE_MEAN"),),
     )
 )
 FT_FLEET_WORKERS_SPEC = register(
