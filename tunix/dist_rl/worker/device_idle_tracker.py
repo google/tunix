@@ -84,6 +84,15 @@ class IdleSnapshot:
   total_sec: float
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class ElapsedSnapshot:
+  """Point-in-time O(1) snapshot of monotonic wall and active busy seconds."""
+
+  armed: bool
+  wall_elapsed_sec: float
+  active_busy_sec: float
+
+
 class DeviceIdleTracker:
   """Records per-computation and real-time monotonic idle time of a device.
 
@@ -115,10 +124,13 @@ class DeviceIdleTracker:
     self._free_at: float = clock()
     self._last_device_done_s: float = float("-inf")
     self._armed: bool = armed
+    self._armed_at: float | None = self._free_at if armed else None
+    self._closed_at: float | None = None
     self._phase: str = initial_phase
     self._sync_busy: int = 0
     self._async_in_flight: int = 0
     self._banked_idle_s: float = 0.0
+    self._total_banked_idle_s: float = 0.0
     self._idle_times: list[float] = []
     self._error: Exception | None = None
     self._lock = threading.Lock()
@@ -156,6 +168,37 @@ class DeviceIdleTracker:
           total_sec=self._banked_idle_s + open_idle_s,
       )
 
+  def elapsed_snapshot(self) -> ElapsedSnapshot:
+    """Returns monotonic `(wall_elapsed_sec, active_busy_sec)` in `O(1)` time.
+
+    Monotonic from first arm until `close()` across phase transitions, with
+    `wall_elapsed_sec >= active_busy_sec >= 0.0`. Frozen once closed.
+    """
+    with self._lock:
+      if not self._armed or self._armed_at is None:
+        return ElapsedSnapshot(
+            armed=False, wall_elapsed_sec=0.0, active_busy_sec=0.0
+        )
+      now = (
+          self._closed_at
+          if self._closed and self._closed_at is not None
+          else self._clock()
+      )
+      wall_elapsed_s = max(0.0, now - self._armed_at)
+      is_idle = (
+          not self._closed
+          and self._sync_busy == 0
+          and self._async_in_flight == 0
+      )
+      open_idle_s = max(0.0, now - self._free_at) if is_idle else 0.0
+      total_idle_s = self._total_banked_idle_s + open_idle_s
+      active_busy_s = max(0.0, wall_elapsed_s - total_idle_s)
+      return ElapsedSnapshot(
+          armed=True,
+          wall_elapsed_sec=wall_elapsed_s,
+          active_busy_sec=active_busy_s,
+      )
+
   def _bank_open_idle_locked(self, t: float) -> float:
     """Banks open idle up to `t` if idle; caller must hold `self._lock`."""
     if self._sync_busy > 0 or self._async_in_flight > 0:
@@ -163,6 +206,7 @@ class DeviceIdleTracker:
     idle_s = max(0.0, t - self._free_at)
     if self._armed and not self._closed:
       self._banked_idle_s += idle_s
+      self._total_banked_idle_s += idle_s
     self._free_at = max(self._free_at, t)
     return idle_s
 
@@ -406,7 +450,9 @@ class DeviceIdleTracker:
     with self._lock:
       thread = self._thread
       if not self._closed:
-        self._bank_open_idle_locked(self._clock())
+        t = self._clock()
+        self._bank_open_idle_locked(t)
+        self._closed_at = t
         self._closed = True
         if thread is not None:
           if not wait:
@@ -502,6 +548,8 @@ class DeviceIdleTracker:
     with self._lock:
       t = self._clock()
       self._bank_open_idle_locked(t)
+      if self._armed_at is None:
+        self._armed_at = t
       self._armed = True
       self._free_at = max(self._free_at, t)
       self._error = None
@@ -595,9 +643,11 @@ class DeviceIdleTracker:
           and next_phase is not None
           and next_phase != self._phase
       ):
+        t = self._clock()
+        self._bank_open_idle_locked(t)
         self._phase = next_phase
         self._banked_idle_s = 0.0
-        self._free_at = max(self._free_at, self._clock())
+        self._free_at = max(self._free_at, t)
     idle_times = tuple(self._idle_times)
     self._idle_times.clear()
     if error is not None:

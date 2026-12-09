@@ -67,6 +67,8 @@ WeightSyncPhase = Literal[
     "release",
     "total",
 ]
+TrainerFlopsOp = Literal["fwd_bwd", "per_token_logps"]
+TrainerMfuScope = Literal["wall", "active"]
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
@@ -78,6 +80,8 @@ VLLM_PREFILL_TOKEN_SOURCES: tuple[VllmPrefillTokenSource, ...] = get_args(
 TRAINER_IDLE_PHASES: tuple[TrainerIdlePhase, ...] = get_args(TrainerIdlePhase)
 WEIGHT_SYNC_MODES: tuple[WeightSyncMode, ...] = get_args(WeightSyncMode)
 WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
+TRAINER_FLOPS_OPS: tuple[TrainerFlopsOp, ...] = get_args(TrainerFlopsOp)
+TRAINER_MFU_SCOPES: tuple[TrainerMfuScope, ...] = get_args(TrainerMfuScope)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -145,6 +149,8 @@ class InstrumentSpec:
       `"STACKED_BAR"`).
     aggregations: Sequence of `(aligner, reducer)` pairs to render as charts;
       empty tuple uses `DEFAULT_AGGREGATIONS[kind]`.
+    show_on_dashboard: Whether to render a standalone chart for this spec on
+      the auto-generated dashboard (False for ratio denominator-only counters).
   """
 
   name: str
@@ -156,6 +162,7 @@ class InstrumentSpec:
   y_label: str = ""
   plot_type: PlotType = "LINE"
   aggregations: tuple[tuple[Aligner, Reducer], ...] = ()
+  show_on_dashboard: bool = True
 
   def __post_init__(self) -> None:
     for label in self.group_by:
@@ -184,7 +191,43 @@ class InstrumentSpec:
     return self.aggregations or DEFAULT_AGGREGATIONS[self.kind]
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class RatioSeriesSpec:
+  """One numerator/denominator ratio series in a `RatioChartSpec`."""
+
+  numerator_metric: str
+  denominator_metric: str
+  denominator_filter: str = ""
+  legend_template: str = ""
+  group_by: tuple[str, ...] = ()
+
+  def __post_init__(self) -> None:
+    for label in self.group_by:
+      clean = label.removeprefix("metric.label.")
+      if clean in ("worker_id", "tunix_worker_id"):
+        raise ValueError(
+            f"{self.numerator_metric}/{self.denominator_metric}: group_by must"
+            f" not contain high-cardinality {label!r}."
+        )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class RatioChartSpec:
+  """Derived Cloud Monitoring `timeSeriesFilterRatio` chart."""
+
+  title: str
+  role: Role
+  y_label: str
+  series: tuple[RatioSeriesSpec, ...]
+  plot_type: PlotType = "LINE"
+
+  def __post_init__(self) -> None:
+    if not self.series:
+      raise ValueError(f"{self.title}: RatioChartSpec requires >= 1 series.")
+
+
 _REGISTRY: dict[str, InstrumentSpec] = {}
+_RATIO_REGISTRY: dict[str, RatioChartSpec] = {}
 
 
 def register(spec: InstrumentSpec) -> InstrumentSpec:
@@ -194,6 +237,24 @@ def register(spec: InstrumentSpec) -> InstrumentSpec:
         f"Duplicate InstrumentSpec registration for {spec.name!r}."
     )
   _REGISTRY[spec.name] = spec
+  return spec
+
+
+def register_ratio_chart(spec: RatioChartSpec) -> RatioChartSpec:
+  """Registers a derived ratio chart whose inputs are registered counters."""
+  if spec.title in _RATIO_REGISTRY:
+    raise ValueError(
+        f"Duplicate RatioChartSpec registration for {spec.title!r}."
+    )
+  for series in spec.series:
+    for metric_name in (series.numerator_metric, series.denominator_metric):
+      reg = _REGISTRY.get(metric_name)
+      if reg is None or reg.kind != "counter":
+        raise ValueError(
+            f"{spec.title}: ratio input {metric_name!r} must be a registered"
+            " 'counter' InstrumentSpec."
+        )
+  _RATIO_REGISTRY[spec.title] = spec
   return spec
 
 
@@ -210,6 +271,17 @@ def specs_by_role(
   grouped: dict[Role, list[InstrumentSpec]] = {}
   for spec in items:
     grouped.setdefault(spec.role, []).append(spec)
+  return {role: tuple(grouped[role]) for role in ROLE_TITLES if role in grouped}
+
+
+def ratio_charts_by_role(
+    charts: Sequence[RatioChartSpec] | None = None,
+) -> dict[Role, tuple[RatioChartSpec, ...]]:
+  """Groups derived `RatioChartSpec` definitions by `role`."""
+  items = tuple(_RATIO_REGISTRY.values()) if charts is None else tuple(charts)
+  grouped: dict[Role, list[RatioChartSpec]] = {}
+  for chart in items:
+    grouped.setdefault(chart.role, []).append(chart)
   return {role: tuple(grouped[role]) for role in ROLE_TITLES if role in grouped}
 
 
@@ -296,6 +368,59 @@ TRAINER_IDLE_TOTAL_SPEC = register(
         ),
         group_by=("phase",),
         y_label="s/s",
+    )
+)
+TRAINER_FLOPS_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.trainer.flops.total",
+        kind="counter",
+        role="trainer",
+        unit="TFLOP",
+        description=(
+            "Cumulative useful algorithmic TFLOPs executed by the trainer"
+            " across non-pad tokens, split by op (`fwd_bwd` and"
+            " `per_token_logps`) and accounting for MoE active parameters."
+        ),
+        group_by=("op",),
+        y_label="TFLOP/s",
+        plot_type="STACKED_AREA",
+    )
+)
+TRAINER_PEAK_TFLOPS_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.trainer.peak_tflops_sec",
+        kind="counter",
+        role="trainer",
+        unit="TFLOP",
+        description=(
+            "Cumulative hardware peak bf16 TFLOP capacity (`num_chips *"
+            " peak_bf16_tflops * elapsed_s`) by scope (`wall` for total armed"
+            " elapsed time, `active` for device-busy time), used as the"
+            " denominator for trainer MFU ratio charts."
+        ),
+        group_by=("scope",),
+        show_on_dashboard=False,
+    )
+)
+TRAINER_MFU_RATIO_CHART = register_ratio_chart(
+    RatioChartSpec(
+        title="tunix.trainer.mfu",
+        role="trainer",
+        y_label="MFU (ratio)",
+        series=(
+            RatioSeriesSpec(
+                numerator_metric=TRAINER_FLOPS_TOTAL_SPEC.name,
+                denominator_metric=TRAINER_PEAK_TFLOPS_SEC_SPEC.name,
+                denominator_filter='metric.label.scope="wall"',
+                legend_template="wall",
+            ),
+            RatioSeriesSpec(
+                numerator_metric=TRAINER_FLOPS_TOTAL_SPEC.name,
+                denominator_metric=TRAINER_PEAK_TFLOPS_SEC_SPEC.name,
+                denominator_filter='metric.label.scope="active"',
+                legend_template="active",
+            ),
+        ),
     )
 )
 

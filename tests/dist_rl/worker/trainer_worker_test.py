@@ -1593,8 +1593,16 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
             "tunix.trainer.weight_sync.duration",
             "tunix.trainer.idle_current_sec",
             "tunix.trainer.idle_total_sec",
+            "tunix.trainer.flops.total",
         ],
     )
+    flops_by_op = {
+        attrs["op"]: val
+        for val, _, attrs in metrics["tunix.trainer.flops.total"]
+    }
+    self.assertCountEqual(flops_by_op.keys(), ["fwd_bwd", "per_token_logps"])
+    self.assertGreater(flops_by_op["fwd_bwd"], 0.0)
+    self.assertGreater(flops_by_op["per_token_logps"], 0.0)
 
   def test_token_metadata_validation_and_failed_fwd_bwd_edge_cases(self):
     # 1. Multi-turn RLTrainerPayload with loss-masked observation tokens

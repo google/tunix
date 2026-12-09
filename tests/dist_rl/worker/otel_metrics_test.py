@@ -866,6 +866,55 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
     self.assertFalse(overlap_detected)
     self.assertEqual(results, [100, 200])
 
+  def test_trainer_otel_flops_and_peak_tflops_sec_emitter_parity(self):
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+    now = [100.0]
+    metrics_obj = otel_metrics.TrainerWorkerOtelMetrics(
+        worker_id="trainer_0",
+        meter_provider=provider,
+        idle_clock=lambda: now[0],
+    )
+    self.addCleanup(lambda: metrics_obj.close(wait=True))
+
+    # Armed at t=100; peak=1000 TFLOP/s.
+    metrics_obj.set_peak_bf16_tflops(1000.0)
+    metrics_obj.reset_idle()
+
+    # Idle [100 -> 104] (4s idle), then busy [104 -> 110] (6s busy).
+    now[0] = 104.0
+    with metrics_obj.track_rpc(phase="fwd_bwd"):
+      now[0] = 110.0
+    metrics_obj.record_flops(3000.0, op="fwd_bwd")
+    metrics_obj.record_flops(500.0, op="per_token_logps")
+    # Also record step/weight_sync/tokens so every trainer spec is populated.
+    with metrics_obj.track_rpc(
+        phase="fwd_bwd", token_counts=(10, 2), weight_sync_direction="send"
+    ):
+      pass
+
+    collected = otel_testing.collect_metrics(reader)
+    # 1:1 emitter-registry parity check for role="trainer".
+    expected_trainer_names = {
+        spec.name for spec in otel_registry.specs_by_role()["trainer"]
+    }
+    self.assertEqual(set(collected), expected_trainer_names)
+    self.assertCountEqual(
+        collected["tunix.trainer.flops.total"],
+        [
+            (3000.0, None, {"worker_id": "trainer_0", "op": "fwd_bwd"}),
+            (500.0, None, {"worker_id": "trainer_0", "op": "per_token_logps"}),
+        ],
+    )
+    self.assertCountEqual(
+        collected["tunix.trainer.peak_tflops_sec"],
+        [
+            (10000.0, None, {"worker_id": "trainer_0", "scope": "wall"}),
+            (6000.0, None, {"worker_id": "trainer_0", "scope": "active"}),
+        ],
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

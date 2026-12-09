@@ -709,5 +709,29 @@ class IsValidTrajectoryTest(absltest.TestCase):
     self.assertEqual(common_datatypes.WeightSyncMode.BASIC.value, "basic")
 
 
+class AllocatedChipsTest(absltest.TestCase):
+
+  def test_parse_allocated_chips_env_valid(self):
+    for raw, expected in (("0", 0), ("4", 4), ("  16  ", 16)):
+      with self.subTest(raw=raw):
+        self.assertEqual(datatypes.parse_allocated_chips_env(raw), expected)
+
+  def test_parse_allocated_chips_env_rejects_invalid(self):
+    for raw in ("", "   ", "-1", "+4", "1_0", "4.0", "four", "tpu:v7x:4", "²"):
+      with self.subTest(raw=raw):
+        with self.assertRaises(ValueError):
+          datatypes.parse_allocated_chips_env(raw)
+
+  def test_validate_allocated_chips(self):
+    self.assertEqual(datatypes.validate_allocated_chips(0), 0)
+    self.assertEqual(datatypes.validate_allocated_chips(8), 8)
+    with self.assertRaises(ValueError):
+      datatypes.validate_allocated_chips(-1)
+    for bad in (True, False, 4.0, "4", None):
+      with self.subTest(bad=bad):
+        with self.assertRaises(TypeError):
+          datatypes.validate_allocated_chips(bad)
+
+
 if __name__ == "__main__":
   absltest.main()

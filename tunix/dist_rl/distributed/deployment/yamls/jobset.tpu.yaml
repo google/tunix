@@ -104,6 +104,8 @@ spec:
               env:
               - name: ENABLE_MULTI_NUMA
                 value: "${ENABLE_MULTI_NUMA}"
+              - name: TUNIX_ALLOCATED_CHIPS
+                value: "${ALLOCATED_CHIPS}"
               ${TPU_RAIDEN_DATA_NICS_ENV}
               # Injects the JobSet Name
               - name: JOBSET_NAME

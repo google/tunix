@@ -141,16 +141,59 @@ class ContextTest(parameterized.TestCase):
       proc_ctx.prepare_env(execution_target.TORCH_GPU)
 
   @parameterized.named_parameters(
-      ("jax_tpu", execution_target.JAX_TPU),
-      ("jax_gpu", execution_target.JAX_GPU),
+      ("jax_tpu", execution_target.JAX_TPU, "tpu"),
+      ("jax_gpu_cuda", execution_target.JAX_GPU, "cuda"),
+      ("jax_gpu", execution_target.JAX_GPU, "gpu"),
   )
   def test_initialize_runtime_jax_targets_call_jax_initialize(
-      self, target: execution_target.ExecutionTarget
+      self, target: execution_target.ExecutionTarget, platform: str
   ):
     proc_ctx = context.ProcessContext()
-    with mock.patch.object(context.JaxContext, "initialize") as mock_jax_init:
+    fake_jax = types.SimpleNamespace(
+        local_devices=lambda: [types.SimpleNamespace(platform=platform)]
+    )
+    with (
+        mock.patch.object(context.JaxContext, "initialize") as mock_jax_init,
+        mock.patch.object(importlib, "import_module", return_value=fake_jax),
+    ):
       proc_ctx.initialize_runtime(target)
     mock_jax_init.assert_called_once_with()
+
+  @parameterized.named_parameters(
+      ("tpu_fallback_to_cpu", execution_target.JAX_TPU, ["cpu"]),
+      ("gpu_fallback_to_cpu", execution_target.JAX_GPU, ["cpu"]),
+      ("tpu_empty_devices", execution_target.JAX_TPU, []),
+      ("tpu_wrong_accelerator", execution_target.JAX_TPU, ["cuda"]),
+  )
+  def test_initialize_runtime_jax_rejects_mismatched_platform(
+      self, target: execution_target.ExecutionTarget, platforms: list[str]
+  ):
+    proc_ctx = context.ProcessContext()
+    fake_jax = types.SimpleNamespace(
+        local_devices=lambda: [types.SimpleNamespace(platform=p) for p in platforms]
+    )
+    with (
+        mock.patch.object(context.JaxContext, "initialize"),
+        mock.patch.object(importlib, "import_module", return_value=fake_jax),
+        self.assertRaisesRegex(RuntimeError, "Expected JAX runtime accelerator"),
+    ):
+      proc_ctx.initialize_runtime(target)
+
+  def test_allocated_chips_reads_and_validates_env(self):
+    proc_ctx = context.ProcessContext()
+    with mock.patch.dict(os.environ, {}, clear=True):
+      self.assertIsNone(proc_ctx.allocated_chips())
+    with mock.patch.dict(os.environ, {"TUNIX_ALLOCATED_CHIPS": "   "}, clear=True):
+      self.assertIsNone(proc_ctx.allocated_chips())
+    with mock.patch.dict(os.environ, {"TUNIX_ALLOCATED_CHIPS": "0"}, clear=True):
+      self.assertEqual(proc_ctx.allocated_chips(), 0)
+    with mock.patch.dict(os.environ, {"TUNIX_ALLOCATED_CHIPS": "4"}, clear=True):
+      self.assertEqual(proc_ctx.allocated_chips(), 4)
+    with mock.patch.dict(
+        os.environ, {"TUNIX_ALLOCATED_CHIPS": "bad-value"}, clear=True
+    ):
+      with self.assertRaisesRegex(ValueError, "TUNIX_ALLOCATED_CHIPS"):
+        proc_ctx.allocated_chips()
 
   def test_initialize_runtime_torch_tpu_imports_torch(self):
     proc_ctx = context.ProcessContext()

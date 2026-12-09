@@ -97,6 +97,7 @@ class Chart:
   group_by: tuple[str, ...] = ()
   y_label: str
   plot_type: PlotType = "LINE"
+  ratio_series: tuple[otel_registry.RatioSeriesSpec, ...] = ()
 
 
 def _metric_label(field: str) -> str:
@@ -105,6 +106,8 @@ def _metric_label(field: str) -> str:
 
 def charts_from_spec(spec: otel_registry.InstrumentSpec) -> tuple[Chart, ...]:
   """Builds one or more `Chart` definitions automatically from `spec`."""
+  if not spec.show_on_dashboard:
+    return ()
   aggs = spec.effective_aggregations
   group_by = tuple(_metric_label(field) for field in spec.group_by)
   charts: list[Chart] = []
@@ -127,16 +130,39 @@ def charts_from_spec(spec: otel_registry.InstrumentSpec) -> tuple[Chart, ...]:
   return tuple(charts)
 
 
+def chart_from_ratio_spec(spec: otel_registry.RatioChartSpec) -> Chart:
+  """Builds one `Chart` definition for a derived `RatioChartSpec`."""
+  return Chart(
+      title=spec.title,
+      kind="counter",
+      metric=spec.series[0].numerator_metric,
+      aligner="ALIGN_DELTA",
+      reducer="REDUCE_SUM",
+      y_label=spec.y_label,
+      plot_type=spec.plot_type,
+      ratio_series=spec.series,
+  )
+
+
 def charts_by_role(
     specs: Sequence[otel_registry.InstrumentSpec] | None = None,
+    ratio_specs: Sequence[otel_registry.RatioChartSpec] | None = None,
 ) -> tuple[tuple[str, tuple[Chart, ...]], ...]:
   """Builds `(section_title, charts)` sections automatically by role."""
   sections: list[tuple[str, tuple[Chart, ...]]] = []
+  ratio_by_role = (
+      otel_registry.ratio_charts_by_role(ratio_specs)
+      if specs is None or ratio_specs is not None
+      else {}
+  )
   for role, role_specs in otel_registry.specs_by_role(specs).items():
     role_charts: list[Chart] = []
     for spec in role_specs:
       role_charts.extend(charts_from_spec(spec))
-    sections.append((otel_registry.role_title(role), tuple(role_charts)))
+    for ratio_spec in ratio_by_role.get(role, ()):
+      role_charts.append(chart_from_ratio_spec(ratio_spec))
+    if role_charts:
+      sections.append((otel_registry.role_title(role), tuple(role_charts)))
   return tuple(sections)
 
 
@@ -177,12 +203,60 @@ def _dataset(chart: Chart, *, run_id: str | None) -> JsonObject:
   }
 
 
+def _ratio_dataset(
+    chart: Chart,
+    series: otel_registry.RatioSeriesSpec,
+    *,
+    run_id: str | None,
+) -> JsonObject:
+  """Builds one `timeSeriesFilterRatio` dataset entry for `chart`."""
+  group_by = [_metric_label(f) for f in series.group_by]
+  if not run_id and RUN_ID_LABEL not in group_by:
+    group_by = [RUN_ID_LABEL, *group_by]
+
+  def _part(metric_name: str, extra_filter: str = "") -> JsonObject:
+    clauses = [f"metric.type={_quote(f'{METRIC_PREFIX}/{metric_name}')}"]
+    if extra_filter:
+      clauses.append(extra_filter)
+    if run_id:
+      clauses.append(f"{RUN_ID_LABEL}={_quote(run_id)}")
+    agg: JsonObject = {
+        "alignmentPeriod": ALIGNMENT_PERIOD,
+        "perSeriesAligner": "ALIGN_DELTA",
+        "crossSeriesReducer": "REDUCE_SUM",
+    }
+    if group_by:
+      agg["groupByFields"] = list(group_by)
+    return {"filter": " AND ".join(clauses), "aggregation": agg}
+
+  entry: JsonObject = {
+      "plotType": chart.plot_type,
+      "timeSeriesQuery": {
+          "timeSeriesFilterRatio": {
+              "numerator": _part(series.numerator_metric),
+              "denominator": _part(
+                  series.denominator_metric, series.denominator_filter
+              ),
+          }
+      },
+  }
+  if series.legend_template:
+    entry["legendTemplate"] = series.legend_template
+  return entry
+
+
 def xy_chart_widget(chart: Chart, *, run_id: str | None) -> JsonObject:
   """Renders `chart` as a Cloud Monitoring `Widget` dict."""
+  if chart.ratio_series:
+    datasets = [
+        _ratio_dataset(chart, s, run_id=run_id) for s in chart.ratio_series
+    ]
+  else:
+    datasets = [_dataset(chart, run_id=run_id)]
   return {
       "title": chart.title,
       "xyChart": {
-          "dataSets": [_dataset(chart, run_id=run_id)],
+          "dataSets": datasets,
           "yAxis": {"label": chart.y_label, "scale": "LINEAR"},
       },
   }

@@ -33,10 +33,12 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import lineage
+from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import otel_events as worker_otel_events
 from tunix.dist_rl.worker import otel_metrics
+from tunix.dist_rl.worker import trainer_mfu
 from tunix.rl import packing
 from tunix.rl.algo import algo_core
 from tunix.rl.algo import algorithm_config
@@ -300,6 +302,8 @@ class TrainerWorker(abstract_worker.Worker):
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
       otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
       idle_clock: Callable[[], float] | None = None,
+      allocated_chips: int | None = None,
+      flops_model: trainer_mfu.TrainerFlopsModel | None = None,
   ):
     """Initializes the TrainerWorker.
 
@@ -330,6 +334,8 @@ class TrainerWorker(abstract_worker.Worker):
     self._logps_micro_batch_size = logps_micro_batch_size
     self._is_running = False
     self._worker_id = worker_id
+    self._allocated_chips = allocated_chips
+    self._flops_model = flops_model
     self._state = WorkerState.PENDING
     self._last_error: str | None = None
     # Set when `stop()` failed to close the trainer; later stops re-raise it.
@@ -393,6 +399,13 @@ class TrainerWorker(abstract_worker.Worker):
             trainer.with_gen_model_input_fn(self._pending_gen_model_input_fn)
             self._pending_gen_model_input_fn = None
           self._trainer = trainer
+      if self._flops_model is None and self._trainer is not None:
+        self._flops_model = trainer_mfu.flops_model_from_trainer(self._trainer)
+      self._otel.set_peak_bf16_tflops(
+          trainer_mfu.resolve_peak_bf16_tflops(
+              jax.devices(), allocated_chips=self._allocated_chips
+          )
+      )
       self._last_error = None
       self._otel.reset_idle()
       return self._response(initialized=True)
@@ -689,6 +702,12 @@ class TrainerWorker(abstract_worker.Worker):
         token = trainer.fwd_bwd(request.payload)
         if token is not None:
           track_device(set_device_wait, token.block_until_ready)
+      if token_counts is not None:
+        self._record_flops(
+            valid_tokens=token_counts[0],
+            num_sequences=self._payload_num_sequences(request.payload),
+            op="fwd_bwd",
+        )
       self._last_error = None
       resp = self._response(queued=True, **req_metadata)
       resp.request_id = request.request_id
@@ -887,6 +906,14 @@ class TrainerWorker(abstract_worker.Worker):
           )
           outs.append(trainer.fwd_only(payload))
         result = np.asarray(jnp.concatenate(outs, axis=0), dtype=np.float32)
+      self._record_flops(
+          valid_tokens=int(
+              np.count_nonzero(prompt != items.pad_id)
+              + np.count_nonzero(completion != items.pad_id)
+          ),
+          num_sequences=batch_size,
+          op="per_token_logps",
+      )
       self._last_error = None
       return datatypes.LogprobsResponse(
           request_id=items.request_id,
@@ -991,6 +1018,33 @@ class TrainerWorker(abstract_worker.Worker):
           weight_sync_direction="release", refresh_free_time=False
       ):
         return self._trainer.release_weight_sync(sync_request=sync_request)
+
+  def _record_flops(
+      self,
+      *,
+      valid_tokens: int,
+      num_sequences: int,
+      op: otel_registry.TrainerFlopsOp,
+  ) -> None:
+    """Records useful algorithmic TFLOPs when a FLOPs model is available."""
+    if self._flops_model is None:
+      return
+    tflops = self._flops_model.tflops_for_batch(
+        valid_tokens=valid_tokens,
+        num_sequences=num_sequences,
+        fwd_only=(op == "per_token_logps"),
+    )
+    self._otel.record_flops(tflops, op=op)
+
+  @staticmethod
+  def _payload_num_sequences(payload: datatypes.TrainerPayload) -> int:
+    """Returns O(1) sequence count for a trainer microbatch payload."""
+    if isinstance(payload, datatypes.RLTrainerPayload):
+      if payload.num_segments is not None and payload.num_segments > 0:
+        return int(payload.num_segments)
+      if hasattr(payload.prompt_ids, "shape") and payload.prompt_ids.shape:
+        return int(payload.prompt_ids.shape[0])
+    return 1
 
   @abstract_worker.offload_to_thread
   def get_metrics(self) -> datatypes.MetricsBuffer:

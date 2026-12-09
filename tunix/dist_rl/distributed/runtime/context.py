@@ -21,8 +21,14 @@ import sys
 from typing import Any
 
 from tunix.common import datatypes as common_datatypes
+from tunix.dist_rl.common import datatypes as dist_rl_datatypes
 from tunix.dist_rl.common import env_utils
 from tunix.dist_rl.common import execution_target
+
+_EXPECTED_JAX_PLATFORMS: dict[execution_target.Accelerator, frozenset[str]] = {
+    execution_target.Accelerator.TPU: frozenset({"tpu"}),
+    execution_target.Accelerator.GPU: frozenset({"gpu", "cuda"}),
+}
 
 _TARGET_ENV_DEFAULTS: dict[
     execution_target.ExecutionTarget, tuple[tuple[str, str], ...]
@@ -135,6 +141,38 @@ class ProcessContext:
       )
       preload.import_raiden()
 
+  def allocated_chips(self) -> int | None:
+    """Returns allocated physical chip count from the platform env.
+
+    Reads `TUNIX_ALLOCATED_CHIPS` (a non-negative base-10 integer, e.g. `"4"`),
+    populated by the platform launcher (GKE YAML templates, Borg job builders,
+    or local/custom callers). Returns `None` when unset or whitespace-only;
+    subclasses may override to query native scheduler metadata.
+
+    Raises:
+      ValueError: If `TUNIX_ALLOCATED_CHIPS` is set but malformed.
+    """
+    raw = os.environ.get(dist_rl_datatypes.ALLOCATED_CHIPS_ENV, "").strip()
+    if not raw:
+      return None
+    return dist_rl_datatypes.parse_allocated_chips_env(raw)
+
+  def _verify_jax_accelerator(
+      self, expected: execution_target.Accelerator
+  ) -> None:
+    """Fails fast if JAX silently initialized onto a mismatched backend."""
+    # Dynamic import keeps `:context` free of static ML runtime dependencies.
+    jax_mod = importlib.import_module("jax")
+    devices = jax_mod.local_devices()
+    allowed = _EXPECTED_JAX_PLATFORMS[expected]
+    observed = sorted({str(d.platform).lower() for d in devices})
+    if not any(platform in allowed for platform in observed):
+      raise RuntimeError(
+          f"Expected JAX runtime accelerator {expected.value!r}, but"
+          f" jax.local_devices() reported platforms {observed!r} (possible"
+          " silent fallback to CPU)."
+      )
+
   def initialize_runtime(
       self, target: execution_target.ExecutionTarget
   ) -> None:
@@ -146,5 +184,6 @@ class ProcessContext:
       )
     if target.framework == execution_target.Framework.JAX:
       self.jax.initialize()
+      self._verify_jax_accelerator(target.accelerator)
       return
     importlib.import_module("torch")

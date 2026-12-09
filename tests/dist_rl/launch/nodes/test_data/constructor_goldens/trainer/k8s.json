@@ -143,6 +143,7 @@
     {
       "tunix.dist_rl.worker.trainer_worker.TrainerWorker": {
         "kwargs": {
+          "allocated_chips": null,
           "execution_context": "<tunix.dist_rl.launch.nodes.node_utils.Mesh()>",
           "logps_chunk_size": 0,
           "logps_micro_batch_size": 1,

@@ -31,10 +31,16 @@ def _xy_widgets(dashboard: dict[str, object]) -> list[dict[str, object]]:
 
 
 def _queries(widget: dict[str, object]) -> list[dict[str, object]]:
-  return [
-      ds["timeSeriesQuery"]["timeSeriesFilter"]
-      for ds in widget["xyChart"]["dataSets"]
-  ]
+  parts: list[dict[str, object]] = []
+  for ds in widget["xyChart"]["dataSets"]:
+    query = ds["timeSeriesQuery"]
+    if "timeSeriesFilter" in query:
+      parts.append(query["timeSeriesFilter"])
+    elif "timeSeriesFilterRatio" in query:
+      ratio = query["timeSeriesFilterRatio"]
+      parts.append(ratio["numerator"])
+      parts.append(ratio["denominator"])
+  return parts
 
 
 class OtelDashboardTest(absltest.TestCase):
@@ -49,12 +55,46 @@ class OtelDashboardTest(absltest.TestCase):
     for role, specs in by_role.items():
       charts = sections[otel_registry.role_title(role)]
       self.assertEqual(
-          {chart.metric for chart in charts},
-          {spec.name for spec in specs},
+          {chart.metric for chart in charts if not chart.ratio_series},
+          {spec.name for spec in specs if spec.show_on_dashboard},
       )
       for chart in charts:
         if chart.kind == "histogram":
           self.assertEqual(chart.plot_type, "LINE", msg=chart.title)
+
+  def test_trainer_mfu_ratio_chart_renders_wall_and_active_series(self):
+    for run_id, expected_group_by in (
+        (None, [otel_dashboard.RUN_ID_LABEL]),
+        ("run_mfu", None),
+    ):
+      dashboard = otel_dashboard.render_dashboard(
+          display_name="d", run_id=run_id
+      )
+      by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+      self.assertNotIn("tunix.trainer.peak_tflops_sec", by_title)
+      self.assertIn("tunix.trainer.flops.total", by_title)
+      mfu_widget = by_title["tunix.trainer.mfu"]
+      datasets = mfu_widget["xyChart"]["dataSets"]
+      self.assertEqual(
+          [ds["legendTemplate"] for ds in datasets], ["wall", "active"]
+      )
+      for ds, scope in zip(datasets, ("wall", "active")):
+        ratio = ds["timeSeriesQuery"]["timeSeriesFilterRatio"]
+        self.assertIn("tunix.trainer.flops.total", ratio["numerator"]["filter"])
+        self.assertIn(
+            "tunix.trainer.peak_tflops_sec", ratio["denominator"]["filter"]
+        )
+        self.assertIn(
+            f'metric.label.scope="{scope}"', ratio["denominator"]["filter"]
+        )
+        for part in (ratio["numerator"], ratio["denominator"]):
+          agg = part["aggregation"]
+          self.assertEqual(agg["perSeriesAligner"], "ALIGN_DELTA")
+          self.assertEqual(agg["crossSeriesReducer"], "REDUCE_SUM")
+          if expected_group_by is None:
+            self.assertNotIn("groupByFields", agg)
+          else:
+            self.assertEqual(agg["groupByFields"], expected_group_by)
 
   def test_rollout_requests_inflight_chart_stacks_by_phase(self):
     for run_id, expected_group_by in (

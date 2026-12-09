@@ -234,6 +234,33 @@ class HealthReport:
   heartbeat_unix_s: float = dataclasses.field(default_factory=time.time)
 
 
+ALLOCATED_CHIPS_METADATA_KEY = "allocated_chips"
+ALLOCATED_CHIPS_ENV = "TUNIX_ALLOCATED_CHIPS"
+
+
+def validate_allocated_chips(value: Any) -> int:
+  """Validates a physical allocated chip count (strict int >= 0)."""
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise TypeError(
+        "allocated_chips must be an int (not bool), got"
+        f" {type(value).__name__} ({value!r})."
+    )
+  if value < 0:
+    raise ValueError(f"allocated_chips must be >= 0, got {value}.")
+  return value
+
+
+def parse_allocated_chips_env(raw: str) -> int:
+  """Parses `TUNIX_ALLOCATED_CHIPS` as a non-negative base-10 integer."""
+  stripped = raw.strip()
+  if not stripped.isascii() or not stripped.isdigit():
+    raise ValueError(
+        f"Invalid {ALLOCATED_CHIPS_ENV} value {raw!r}: expected a non-negative"
+        " base-10 integer (e.g. '4', '0')."
+    )
+  return int(stripped, 10)
+
+
 @dataclasses.dataclass(kw_only=True)
 class WorkerInfo:
   """Static metadata describing a worker's identity and capabilities.
