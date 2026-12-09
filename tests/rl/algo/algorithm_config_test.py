@@ -14,8 +14,8 @@
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from tunix.rl import algorithm_config
-from tunix.rl import function_registry
+from tunix.rl.algo import algorithm_config
+from tunix.rl.algo import function_registry
 
 
 class AlgorithmConfigTest(parameterized.TestCase):

@@ -38,8 +38,6 @@ from flax import nnx
 import jax.numpy as jnp
 import numpy as np
 from tunix.perf.experimental import constants as perf_constants
-from tunix.rl import algo_core  # pylint: disable=unused-import
-from tunix.rl import function_registry
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import utils as rl_utils
 from tunix.rl.agentic import agentic_rl_learner
@@ -48,6 +46,8 @@ from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.agents import model_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.agentic.environments import task_environment
+from tunix.rl.algo import algo_core  # pylint: disable=unused-import
+from tunix.rl.algo import function_registry
 from tunix.rl.common import train_common as common
 from tunix.utils import compat
 

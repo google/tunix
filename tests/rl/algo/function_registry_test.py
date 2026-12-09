@@ -14,7 +14,7 @@
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from tunix.rl import function_registry
+from tunix.rl.algo import function_registry
 
 # from my_module import function_registry # Or include class def above
 

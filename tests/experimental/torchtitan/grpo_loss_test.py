@@ -28,8 +28,8 @@ import jax.numpy as jnp
 import numpy as np
 import torch
 from tunix.experimental.torchtitan import grpo_loss
-from tunix.rl import algo_core
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algo_core
+from tunix.rl.algo import algorithm_config
 from tunix.rl.common import train_common as common
 
 

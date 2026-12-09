@@ -28,8 +28,8 @@ from tunix.models.qwen3 import model as qwen3_model
 from tunix.oss import utils as oss_utils
 from examples.frozenlake import agent as frozenlake_agent
 from examples.frozenlake import env as frozenlake_env
-from tunix.rl import algo_core
 from tunix.rl.agentic import agentic_grpo_learner
+from tunix.rl.algo import algo_core
 from tunix.rl.common import train_common as rl_common
 from tunix.sft import utils as sft_utils
 from tunix.utils import topology

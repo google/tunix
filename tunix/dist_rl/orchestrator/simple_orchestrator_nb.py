@@ -22,7 +22,7 @@ from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import orchestrator
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.worker import abstract_worker
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 
 class SimulatedRolloutWorker(abstract_worker.Worker):

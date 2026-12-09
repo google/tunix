@@ -47,7 +47,7 @@ from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 
 class ClusterOrchestratorTest(absltest.TestCase):

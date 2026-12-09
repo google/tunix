@@ -50,9 +50,51 @@ assert (
 )
 """
 
-if os.environ.get('_TUNIX_SHIM_LAZY_COMMON_SUBPROCESS') == '1':
-  exec(_LAZY_COMMON_CHECK)  # pylint: disable=exec-used
-  sys.exit(0)
+# Run in a fresh interpreter, where no `tunix.rl.<name>` shim is bound yet: after
+# only `import tunix`, `tunix.rl.<name>` imports each shim on first read and
+# returns its new module.
+_LAZY_RL_CHECK = """
+import sys
+import tunix
+
+# `tunix.rl` itself loads lazily and imports nothing heavy.
+rl_pkg = tunix.rl
+loaded = [m for m in sys.modules if m.split('.')[0] in ('jax', 'flax')]
+assert not loaded, f'unexpected eager imports: {loaded}'
+
+# Ordered so that no read binds a later name as a side effect: reading
+# `algo_core` imports `tunix.rl.common.train_common`, which binds `common`.
+new_modules = {
+    'common': 'tunix.rl.common',
+    'reshard': 'tunix.utils.reshard',
+    'function_registry': 'tunix.rl.algo.function_registry',
+    'advantages': 'tunix.rl.algo.advantages',
+    'algorithm_config': 'tunix.rl.algo.algorithm_config',
+    'reward_manager': 'tunix.rl.algo.reward_manager',
+    'algo_core': 'tunix.rl.algo.algo_core',
+}
+assert set(new_modules) == rl_pkg._SHIMMED_SUBMODULES, rl_pkg._SHIMMED_SUBMODULES
+for name, new_module in new_modules.items():
+  # Not yet bound, so this read goes through `tunix.rl.__getattr__`.
+  assert name not in vars(rl_pkg), f'{name} bound before its first read'
+  assert getattr(rl_pkg, name) is sys.modules[new_module], name
+try:
+  getattr(rl_pkg, '_definitely_missing_rl_attr')
+except AttributeError:
+  pass
+else:
+  raise AssertionError('missing tunix.rl attribute did not raise')
+"""
+
+_SUBPROCESS_CHECKS = {
+    '_TUNIX_SHIM_LAZY_COMMON_SUBPROCESS': _LAZY_COMMON_CHECK,
+    '_TUNIX_SHIM_LAZY_RL_SUBPROCESS': _LAZY_RL_CHECK,
+}
+
+for _env_flag, _check in _SUBPROCESS_CHECKS.items():
+  if os.environ.get(_env_flag) == '1':
+    exec(_check)  # pylint: disable=exec-used
+    sys.exit(0)
 
 from absl.testing import absltest  # pylint: disable=g-import-not-at-top
 from absl.testing import parameterized  # pylint: disable=g-import-not-at-top
@@ -77,6 +119,31 @@ _SHIMS: tuple[_Shim, ...] = (
         old='tunix.rl.reshard',
         new='tunix.utils.reshard',
         attr='reshard_pytree',
+    ),
+    _Shim(
+        old='tunix.rl.advantages',
+        new='tunix.rl.algo.advantages',
+        attr='compute_rloo_advantages',
+    ),
+    _Shim(
+        old='tunix.rl.algorithm_config',
+        new='tunix.rl.algo.algorithm_config',
+        attr='AlgorithmConfig',
+    ),
+    _Shim(
+        old='tunix.rl.algo_core',
+        new='tunix.rl.algo.algo_core',
+        attr='ppo_policy_loss_fn',
+    ),
+    _Shim(
+        old='tunix.rl.function_registry',
+        new='tunix.rl.algo.function_registry',
+        attr='FunctionRegistry',
+    ),
+    _Shim(
+        old='tunix.rl.reward_manager',
+        new='tunix.rl.algo.reward_manager',
+        attr='SequenceRewardManager',
     ),
 )
 
@@ -120,6 +187,9 @@ class ShimTest(parameterized.TestCase):
     new_module = _import(shim.new)
     with mock.patch(f'{shim.old}.{shim.attr}') as patched:
       self.assertIs(getattr(new_module, shim.attr), patched)
+
+  def test_rl_package_resolves_shims_on_first_read(self):
+    self._run_in_fresh_interpreter('_TUNIX_SHIM_LAZY_RL_SUBPROCESS')
 
   def test_rl_common_package_shim_resolves_attributes(self):
     common_pkg = _import('tunix.rl.common')
@@ -231,13 +301,17 @@ class ShimTest(parameterized.TestCase):
     self.assertIs(train_common.utils, original_utils)
 
   def test_rl_common_package_shim_is_lazy(self):
+    self._run_in_fresh_interpreter('_TUNIX_SHIM_LAZY_COMMON_SUBPROCESS')
+
+  def _run_in_fresh_interpreter(self, env_flag: str) -> None:
+    """Runs `_SUBPROCESS_CHECKS[env_flag]` in a new Python process."""
     if sys.executable:
-      code = f'import sys; sys.path[:] = {sys.path!r}\n{_LAZY_COMMON_CHECK}'
-      cmd = [sys.executable, '-c', code]
+      code = f'import sys; sys.path[:] = {sys.path!r}\n'
+      cmd = [sys.executable, '-c', code + _SUBPROCESS_CHECKS[env_flag]]
       env = os.environ
     else:
       cmd = [sys.argv[0]]
-      env = {**os.environ, '_TUNIX_SHIM_LAZY_COMMON_SUBPROCESS': '1'}
+      env = {**os.environ, env_flag: '1'}
     proc = subprocess.run(
         cmd,
         env=env,

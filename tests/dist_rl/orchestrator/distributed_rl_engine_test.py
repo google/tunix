@@ -34,7 +34,7 @@ from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.testing import worker_registry_testing
 from tunix.dist_rl.weight_sync import weight_sync_coordinator as weight_sync_coordinator_lib
 from tunix.dist_rl.worker import remote_execution
-from tunix.rl import algorithm_config
+from tunix.rl.algo import algorithm_config
 
 
 class MockActorHandle(mock.MagicMock):
