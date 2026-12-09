@@ -936,13 +936,12 @@ class TrainerWorker(abstract_worker.Worker):
   def restore_checkpoint(self, step: int | None = None) -> Any:
     """Restore state from a checkpoint and return the metadata pytree."""
     trainer = self._ensure_ready()
+    # Flip to `warmup` before loading the checkpoint so restart restore work
+    # matches Step-0 cold start (tradeoff: a failed restore still enters
+    # `warmup` until the next completed step).
+    self._otel.reset_idle(enter_warmup=True)
     with self._otel.track_rpc():
-      restored = trainer.restore_checkpoint(step=step)
-    # TODO(b/579110728): Transition back to `warmup` when a restarted
-    # orchestrator calls `restore_checkpoint()` on a live trainer, while
-    # keeping per-phase counter totals monotonic in `DeviceIdleTracker`.
-    self._otel.reset_idle()
-    return restored
+      return trainer.restore_checkpoint(step=step)
 
   @abstract_worker.offload_to_thread
   def prepare_weight_sync(self, sync_request: Any = None) -> Any:

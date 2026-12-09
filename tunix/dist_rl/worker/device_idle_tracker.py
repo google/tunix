@@ -99,7 +99,7 @@ class DeviceIdleTracker:
   Threading contract: `busy_scope()`, `flush()`, `reset()`, and `close()` are
   driven sequentially by the owning worker thread; `idle_snapshot()` is safe to
   call from any thread. State ownership: `_free_at`, `_armed`, `_phase`,
-  `_sync_busy`, `_async_in_flight`, `_banked_idle_s`, `_error`,
+  `_sync_busy`, `_async_in_flight`, `_banked_idle_by_phase`, `_error`,
   `_closed`, and `_thread` are guarded by `_lock`; `_idle_times` is confined to
   the observer thread.
   """
@@ -118,13 +118,26 @@ class DeviceIdleTracker:
     self._phase: str = initial_phase
     self._sync_busy: int = 0
     self._async_in_flight: int = 0
-    self._banked_idle_s: float = 0.0
+    self._banked_idle_by_phase: dict[str, float] = {}
     self._idle_times: list[float] = []
     self._error: Exception | None = None
     self._lock = threading.Lock()
     self._closed: bool = False
     self._tasks: queue.SimpleQueue[_Task | None] = queue.SimpleQueue()
     self._thread: threading.Thread | None = None
+
+  def _switch_phase_locked(
+      self, next_phase: str | None, now: float | None = None
+  ) -> None:
+    """Banks open idle and transitions into `next_phase`; caller holds lock."""
+    if self._closed or next_phase is None or next_phase == self._phase:
+      return
+    t = self._clock() if now is None else now
+    # Bank any open idle into the leaving phase before switching so re-entering
+    # that phase later can never regress below a previously scraped total.
+    self._bank_open_idle_locked(t)
+    self._phase = next_phase
+    self._free_at = max(self._free_at, t)
 
   def idle_snapshot(self) -> IdleSnapshot:
     """Returns a point-in-time `IdleSnapshot` in `O(1)` time.
@@ -136,6 +149,7 @@ class DeviceIdleTracker:
     value.
     """
     with self._lock:
+      banked = self._banked_idle_by_phase.get(self._phase, 0.0)
       if (
           not self._armed
           or self._closed
@@ -146,14 +160,14 @@ class DeviceIdleTracker:
             armed=self._armed,
             phase=self._phase,
             current_sec=0.0,
-            total_sec=self._banked_idle_s,
+            total_sec=banked,
         )
       open_idle_s = max(0.0, self._clock() - self._free_at)
       return IdleSnapshot(
           armed=True,
           phase=self._phase,
           current_sec=open_idle_s,
-          total_sec=self._banked_idle_s + open_idle_s,
+          total_sec=banked + open_idle_s,
       )
 
   def _bank_open_idle_locked(self, t: float) -> float:
@@ -162,7 +176,9 @@ class DeviceIdleTracker:
       return 0.0
     idle_s = max(0.0, t - self._free_at)
     if self._armed and not self._closed:
-      self._banked_idle_s += idle_s
+      self._banked_idle_by_phase[self._phase] = (
+          self._banked_idle_by_phase.get(self._phase, 0.0) + idle_s
+      )
     self._free_at = max(self._free_at, t)
     return idle_s
 
@@ -374,18 +390,26 @@ class DeviceIdleTracker:
             on_done=on_done,
         )
 
-  def reset(self) -> None:
-    """Banks any open idle, arms the tracker, and clears step waits/errors."""
-    self._call(self._reset)
+  def reset(self, *, next_phase: str | None = None) -> None:
+    """Banks open idle, arms the tracker, clears waits, and optionally flips.
+
+    When `next_phase` differs from the current phase (for example, re-entering
+    `"warmup"` on a checkpoint restore after `"steady"`), switches to
+    `next_phase` while keeping per-phase cumulative totals monotonic and
+    resetting live `current_sec` to `0.0`.
+
+    Args:
+      next_phase: Optional phase label to transition into on reset.
+    """
+    self._call(functools.partial(self._reset, next_phase))
 
   def flush(self, *, next_phase: str | None = None) -> tuple[float, ...]:
     """Returns and clears idle times in seconds in dispatch order.
 
     Waits for every recorded computation to finish first. When `next_phase` is
-    provided and no queued computation errored, switches subsequent idle
-    accumulation to `next_phase`, resetting the active phase total to `0.0` and
-    advancing `_free_at` to now so earlier phase idle never leaks into
-    `next_phase`.
+    provided and no queued computation errored, banks open idle into the
+    leaving phase and switches to `next_phase`, keeping per-phase cumulative
+    totals monotonic while resetting live `current_sec` to `0.0`.
 
     Args:
       next_phase: Optional phase to transition into once all queued waits have
@@ -498,12 +522,13 @@ class DeviceIdleTracker:
       # Do not keep a finished computation alive while idle.
       del task, fn, future
 
-  def _reset(self) -> None:
+  def _reset(self, next_phase: str | None) -> None:
     with self._lock:
       t = self._clock()
       self._bank_open_idle_locked(t)
       self._armed = True
       self._free_at = max(self._free_at, t)
+      self._switch_phase_locked(next_phase, t)
       self._error = None
     self._idle_times.clear()
 
@@ -589,15 +614,8 @@ class DeviceIdleTracker:
     """Drains per-microbatch idle waits and applies `next_phase` on success."""
     with self._lock:
       error, self._error = self._error, None
-      if (
-          error is None
-          and not self._closed
-          and next_phase is not None
-          and next_phase != self._phase
-      ):
-        self._phase = next_phase
-        self._banked_idle_s = 0.0
-        self._free_at = max(self._free_at, self._clock())
+      if error is None:
+        self._switch_phase_locked(next_phase)
     idle_times = tuple(self._idle_times)
     self._idle_times.clear()
     if error is not None:

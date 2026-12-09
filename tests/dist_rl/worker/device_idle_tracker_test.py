@@ -464,6 +464,84 @@ class DeviceIdleTrackerTest(absltest.TestCase):
         ),
     )
 
+  def test_phase_reentry_preserves_monotonic_totals_and_resets_current_idle(
+      self,
+  ) -> None:
+    self.clock.set(10.0)
+    tracker = device_idle_tracker.DeviceIdleTracker(
+        clock=self.clock, armed=False, initial_phase="warmup"
+    )
+    self.addCleanup(lambda: tracker.close(wait=False))
+
+    # Arm in warmup, accumulate 5s idle + 2s open idle before flushing to steady
+    # so the open idle must be banked into warmup prior to switching.
+    tracker.reset()
+    self.clock.set(15.0)
+    with tracker.busy_scope():
+      self.clock.set(18.0)
+    self.clock.set(20.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True, phase="warmup", current_sec=2.0, total_sec=7.0
+        ),
+    )
+    tracker.flush(next_phase="steady")
+
+    # Steady starts at 0.0 and accumulates 4s idle before restart re-entry.
+    self.clock.set(24.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True, phase="steady", current_sec=4.0, total_sec=4.0
+        ),
+    )
+
+    # Restart re-enters warmup: current_sec resets to 0.0 while warmup total_sec
+    # continues monotonically from 7.0 without regressing.
+    tracker.reset(next_phase="warmup")
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True, phase="warmup", current_sec=0.0, total_sec=7.0
+        ),
+    )
+    self.clock.set(27.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True, phase="warmup", current_sec=3.0, total_sec=10.0
+        ),
+    )
+
+    # Repeated reset(next_phase="warmup") while already in warmup keeps
+    # cumulative total monotonic and resets current_sec.
+    tracker.reset(next_phase="warmup")
+    self.clock.set(29.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True, phase="warmup", current_sec=2.0, total_sec=12.0
+        ),
+    )
+
+    # Returning to steady resets current_sec to 0.0 and resumes steady total
+    # monotonically from 4.0.
+    tracker.flush(next_phase="steady")
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True, phase="steady", current_sec=0.0, total_sec=4.0
+        ),
+    )
+    self.clock.set(34.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True, phase="steady", current_sec=5.0, total_sec=9.0
+        ),
+    )
+
   def test_phase_transition_credits_pipelined_waits_and_holds_on_error(
       self,
   ) -> None:
@@ -556,7 +634,11 @@ class DeviceIdleTrackerTest(absltest.TestCase):
     scraper_thread.start()
     try:
       for i in range(200):
-        if i == 100:
+        if i == 60:
+          tracker.flush(next_phase="steady")
+        elif i == 120:
+          tracker.reset(next_phase="warmup")
+        elif i == 160:
           tracker.flush(next_phase="steady")
         if i % 2 == 0:
           with tracker.busy_scope():

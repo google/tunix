@@ -244,8 +244,8 @@ class TrainerWorkerOtelMetrics:
   `per_token_logps` synchronize the device on the host. Monotonic device idle
   time between computations is tracked via `DeviceIdleTracker` and exported
   live as `tunix.trainer.idle_current_sec` and `tunix.trainer.idle_total_sec`
-  split by `phase` (`"warmup"` before the first completed `update()`,
-  `"steady"` thereafter).
+  split by `phase` (`"warmup"` before the first completed `update()` after cold
+  start or checkpoint restore, `"steady"` thereafter).
   """
 
   _idle_registry: common_otel_metrics.ProviderObservableRegistry[
@@ -319,9 +319,17 @@ class TrainerWorkerOtelMetrics:
     """Flushes microbatch idle waits and switches idle phase to steady."""
     return self._idle_tracker.flush(next_phase=_IDLE_STEADY_PHASE)
 
-  def reset_idle(self) -> None:
-    """Banks any open idle, arms the tracker, and clears step waits."""
-    self._idle_tracker.reset()
+  def reset_idle(self, *, enter_warmup: bool = False) -> None:
+    """Banks open idle, arms the tracker, and clears step waits.
+
+    Args:
+      enter_warmup: When True and the tracker is not already in `warmup` (e.g.,
+        a restarted orchestrator restoring a checkpoint on a live trainer),
+        switches back to `warmup` while keeping per-phase totals monotonic.
+    """
+    self._idle_tracker.reset(
+        next_phase=_IDLE_WARMUP_PHASE if enter_warmup else None
+    )
 
   @property
   def idle_tracker(self) -> device_idle_tracker.DeviceIdleTracker:

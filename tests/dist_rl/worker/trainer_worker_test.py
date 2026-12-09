@@ -2098,6 +2098,121 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         ({("trainer_a", "steady"): 5.0}, {("trainer_a", "steady"): 5.0}),
     )
 
+  def test_restore_checkpoint_reenters_warmup_before_load_and_keeps_monotonic(
+      self,
+  ):
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+
+    clock = [10.0]
+    fake_trainer = FakeTrainer()
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: fake_trainer,
+        worker_id="trainer_restart",
+        otel_meter_provider=provider,
+        idle_clock=lambda: clock[0],
+    )
+    self.addCleanup(worker.stop)
+
+    def _read_idle() -> (
+        tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]
+    ):
+      m = otel_testing.collect_metrics(reader)
+      cur = {
+          (attrs["worker_id"], attrs["phase"]): val
+          for val, _, attrs in m.get("tunix.trainer.idle_current_sec", ())
+      }
+      tot = {
+          (attrs["worker_id"], attrs["phase"]): val
+          for val, _, attrs in m.get("tunix.trainer.idle_total_sec", ())
+      }
+      return cur, tot
+
+    # Cold start in warmup, idle 4.0s, then complete first update -> steady.
+    worker.initialize()
+    clock[0] = 14.0
+    self.assertEqual(
+        _read_idle(),
+        (
+            {("trainer_restart", "warmup"): 4.0},
+            {("trainer_restart", "warmup"): 4.0},
+        ),
+    )
+    worker.update()
+    clock[0] = 20.0
+    self.assertEqual(
+        _read_idle(),
+        (
+            {("trainer_restart", "steady"): 6.0},
+            {("trainer_restart", "steady"): 6.0},
+        ),
+    )
+
+    # Orchestrator restart calls restore_checkpoint() on the live steady worker:
+    # phase switches to warmup BEFORE checkpoint load so load counts under
+    # warmup, current_sec resets to 0.0, and warmup total resumes from 4.0.
+    mid_restore_snapshots: list[
+        tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]
+    ] = []
+
+    def _slow_restore(step=None):
+      clock[0] = 25.0
+      mid_restore_snapshots.append(_read_idle())
+      clock[0] = 30.0
+      return {"step": step}
+
+    with mock.patch.object(
+        fake_trainer, "restore_checkpoint", side_effect=_slow_restore
+    ):
+      worker.restore_checkpoint(step=7)
+    self.assertEqual(
+        mid_restore_snapshots,
+        [(
+            {("trainer_restart", "warmup"): 0.0},
+            {("trainer_restart", "warmup"): 4.0},
+        )],
+    )
+
+    clock[0] = 35.0
+    self.assertEqual(
+        _read_idle(),
+        (
+            {("trainer_restart", "warmup"): 5.0},
+            {("trainer_restart", "warmup"): 9.0},
+        ),
+    )
+
+    # Post-restart update() returns to steady, resetting current_sec to 0.0 and
+    # continuing steady total monotonically from 6.0.
+    worker.update()
+    clock[0] = 38.0
+    self.assertEqual(
+        _read_idle(),
+        (
+            {("trainer_restart", "steady"): 3.0},
+            {("trainer_restart", "steady"): 9.0},
+        ),
+    )
+
+    # Failed restore_checkpoint() still transitions to warmup (documented
+    # tradeoff) and releases busy state cleanly.
+    with mock.patch.object(
+        fake_trainer,
+        "restore_checkpoint",
+        side_effect=RuntimeError("corrupt ckpt"),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "corrupt ckpt"):
+        worker.restore_checkpoint(step=8)
+    clock[0] = 40.0
+    self.assertEqual(
+        _read_idle(),
+        (
+            {("trainer_restart", "warmup"): 2.0},
+            {("trainer_restart", "warmup"): 11.0},
+        ),
+    )
+
 
 @flax.struct.dataclass
 class _StructuralMetricsBuffer:
