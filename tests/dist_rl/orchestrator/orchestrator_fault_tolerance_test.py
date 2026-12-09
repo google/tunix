@@ -703,9 +703,11 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
       # Wait until TaskSession evicts rollout_1 (arming the capacity grace
       # timer inside on_worker_unreachable while rollout_0 still holds both
       # trajectories before any poll_rollouts() return).
+      engine = harness.orchestrator.engine
+      assert engine is not None
       _wait_until(
           lambda: (
-              program.engine.fault_tolerance_metrics()[
+              engine.fault_tolerance_metrics()[
                   "ft/evictions_total/task_session"
               ]
               == 1.0
@@ -748,8 +750,10 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
 
       def _on_step_end(step: int, unused_res: Any) -> None:
         if step == 0:
+          engine = harness.orchestrator.engine
+          assert engine is not None
           step0_ratio_seen.append(
-              program.engine.fault_tolerance_metrics()[
+              engine.fault_tolerance_metrics()[
                   "ft/fleet/rollout_active_ratio"
               ]
           )
@@ -781,7 +785,9 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
       future.result(timeout=60.0)
       self.assertEqual(harness.fake_trainer.step_count, 2)
       self.assertEqual(step0_ratio_seen, [0.5])
-      metrics = program.engine.fault_tolerance_metrics()
+      engine = harness.orchestrator.engine
+      assert engine is not None
+      metrics = engine.fault_tolerance_metrics()
       self.assertEqual(metrics["ft/fleet/rollout_active"], 2.0)
       self.assertEqual(metrics["ft/fleet/rollout_active_ratio"], 1.0)
       self.assertEqual(metrics["ft/rejoin/promoted_total"], 1.0)
