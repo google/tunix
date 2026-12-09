@@ -37,6 +37,7 @@ if TYPE_CHECKING:
   from tunix.common.datatypes import Role
   from tunix.distillation.distillation_trainer import DistillationTrainer
   from tunix.distillation.distillation_trainer import TrainingConfig as DistillationTrainingConfig
+  from tunix.experimental.generate.sampler import Sampler as SamplerV2
   from tunix.generate.sampler import Sampler
   from tunix.generate.tokenizer_adapter import Tokenizer
   from tunix.generate.tokenizer_adapter import TokenizerAdapter
@@ -86,6 +87,7 @@ _LAZY_EXPORTS: Final[Mapping[str, tuple[str, str]]] = {
         "tunix.distillation.distillation_trainer",
         "TrainingConfig",
     ),
+    "SamplerV2": ("tunix.experimental.generate.sampler", "Sampler"),
     "Sampler": ("tunix.generate.sampler", "Sampler"),
     "Tokenizer": ("tunix.generate.tokenizer_adapter", "Tokenizer"),
     "TokenizerAdapter": (
