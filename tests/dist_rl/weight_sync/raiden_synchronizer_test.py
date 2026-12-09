@@ -597,6 +597,53 @@ class RaidenSynchronizerTest(absltest.TestCase):
     self.assertEqual(sums["__grand_total__"], 8.0)
     self.assertEqual(sums["__element_count__"], 5)
 
+  def test_packed_4bit_views_are_ready_before_binding(self):
+    # The native layer may read the device buffers without waiting for
+    # pending JAX work (unsafe_skip_buffer_lock=True), so the packed views
+    # must be computed before WeightSynchronizer receives them.
+    log = []
+    real_ready = raiden_synchronizer.jax.block_until_ready
+    real_ws = self.ws_lib.WeightSynchronizer
+
+    def ready(x):
+      log.append(("ready", list(x) if isinstance(x, (list, tuple)) else [x]))
+      return real_ready(x)
+
+    def weight_synchronizer(arrays, **kwargs):
+      log.append(("bind", list(arrays)))
+      return real_ws(arrays, **kwargs)
+
+    for name, state in (("4bit", self._fp4_state()), ("plain", self._state())):
+      log.clear()
+      with (
+          self.subTest(state=name),
+          mock.patch.object(
+              raiden_synchronizer.jax, "block_until_ready", side_effect=ready
+          ),
+          mock.patch.object(
+              self.ws_lib, "WeightSynchronizer", side_effect=weight_synchronizer
+          ),
+      ):
+        sync = raiden_synchronizer.RaidenSynchronizer("trainer", state)
+        events = [event for event, _ in log]
+        self.assertEqual(events.count("bind"), 1)
+        bound = log[events.index("bind")][1]
+        self.assertTrue(all(a is b for a, b in zip(bound, sync.arrays)))
+        readies = [arrays for event, arrays in log if event == "ready"]
+        # filter_bindable syncs every leaf once, before packing.
+        self.assertTrue(events.index("ready") < events.index("bind"))
+        if name == "plain":
+          self.assertEmpty(sync._packed_4bit)
+          self.assertLen(readies, 1)
+          continue
+        views = [sync.arrays[i] for i in sync._packed_4bit]
+        self.assertNotEmpty(views)
+        self.assertLen(readies, 2)
+        # The second sync covers exactly the packed views, before binding.
+        self.assertLen(readies[1], len(views))
+        self.assertTrue(all(a is b for a, b in zip(readies[1], views)))
+        self.assertEqual(events, ["ready", "ready", "bind"])
+
   def test_4bit_byte_round_trip_through_nan_float8_bytes(self):
     # 6 is 0x7, -6 is 0xF and -0 is 0x8 in float4_e2m1fn, first element in
     # the low nibble. float8_e4m3fnuz reads only 0x80 as NaN; 0xFF (-240) is
@@ -662,11 +709,13 @@ class RaidenSynchronizerTest(absltest.TestCase):
     reshape = jax.jit(lambda x: x.reshape(-1))
     drop_first = jax.jit(lambda x: x[..., 1:])
     for shape in ((16, 32), (64, 512)):
-      # Every row of bytes starts at 0xFF.
+      # Descending bytes rotated by 2, so 0xFF, 0x7F and 0x80 sit away from
+      # column 0 and survive the slice below in both shapes.
       want = np.resize(
-          np.arange(255, -1, -1, dtype=np.uint8),
+          np.roll(np.arange(255, -1, -1, dtype=np.uint8), 2),
           shape[:-1] + (shape[-1] // 2,),
       )
+      self.assertTrue(np.isin([0xFF, 0x7F, 0x80], want[..., 1:]).all())
       nibbles = np.stack([want & 0xF, want >> 4], -1).reshape(shape)
       packed = raiden_synchronizer._pack_4bit(_fp4_from_nibbles(nibbles))
       twice = jnp.concatenate([packed, packed], axis=-1)
