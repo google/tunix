@@ -548,6 +548,8 @@ class DeepSWEAgent(swe_agent.SWEAgent):
       use_fn_calling: bool = False,
       format_model_response: bool = False,
       scaffold: str = "r2egym",
+      enable_think: bool = True,
+      enable_task_tracker: bool = False,
   ):
     assert scaffold in (
         "r2egym",
@@ -556,7 +558,10 @@ class DeepSWEAgent(swe_agent.SWEAgent):
     ), f"Invalid scaffold: {scaffold}"
     is_openhands = scaffold in openhands_template.OPENHANDS_SCAFFOLDS
     if is_openhands and system_prompt is None:
-      system_prompt = openhands_template.OPENHANDS_SYSTEM_PROMPT
+      system_prompt = openhands_template.format_openhands_system_prompt(
+          enable_think=enable_think,
+          enable_task_tracker=enable_task_tracker,
+      )
     super().__init__(
         system_prompt=system_prompt,
         use_fn_calling=use_fn_calling,
@@ -685,10 +690,14 @@ class CodeActAgent(DeepSWEAgent):
       use_fn_calling: bool = False,
       format_model_response: bool = False,
       scaffold: str = "openhands",
+      enable_think: bool = True,
+      enable_task_tracker: bool = False,
   ):
     super().__init__(
         system_prompt=system_prompt,
         use_fn_calling=use_fn_calling,
         format_model_response=format_model_response,
         scaffold=scaffold,
+        enable_think=enable_think,
+        enable_task_tracker=enable_task_tracker,
     )

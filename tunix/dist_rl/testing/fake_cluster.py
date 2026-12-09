@@ -52,6 +52,11 @@ class RecordingFaultHandler(weight_sync.WeightSyncHandler):
     self.transfer_gate: fault_injection.FaultGate | None = None
     self.fail_on_transfer: Exception | None = None
 
+  @property
+  def mode(self) -> weight_sync.WeightSyncMode:
+    """Transport mode reported for coordinator telemetry."""
+    return weight_sync.WeightSyncMode.IN_MEMORY
+
   def register_work_unit(self, metadata: weight_sync.WorkUnitMetadata) -> None:
     """Registers a single work unit as called by WeightSyncCoordinator."""
     with self._lock:

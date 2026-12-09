@@ -22,8 +22,8 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.rl import advantages as rl_advantages
 from tunix.rl import algorithm_config
-from tunix.rl import common
 from tunix.rl import function_registry
+from tunix.rl.common import train_common as common
 from tunix.sft import utils as sft_utils
 
 registry = function_registry.default_registry

@@ -46,11 +46,11 @@ from unittest import mock
 from absl.testing import absltest
 import numpy as np
 from tunix.perf import metrics_reduction
-from tunix.rl import common
 from tunix.rl import per_host_routing
 from tunix.rl import per_host_routing_calibration
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
+from tunix.rl.common import train_common as common
 from tunix.sft import metrics_logger
 from tunix.sft import utils as sft_utils
 from tunix.tests import multiprocess_test_utils

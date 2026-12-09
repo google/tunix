@@ -21,7 +21,7 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from concurrent import futures
 import functools
 import os
-from typing import Any, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, TypeVar
 
 from absl import logging
 import jax
@@ -49,9 +49,27 @@ if TYPE_CHECKING:
   from tunix.generate import vllm_sampler as generate_vllm_lib  # pylint: disable=g-import-not-at-top
 
 Sampler = base_sampler_lib.Sampler
+_T = TypeVar("_T")
 # TODO(yatlas): Remove default hbm_utilization once colocated hbm fixes are
 # landed.
 _DEFAULT_HBM_UTILIZATION = 0.5
+
+
+def _resolve_uniform_batch_value(
+    values: Sequence[_T],
+    *,
+    field_name: str,
+    server_id: str,
+) -> _T:
+  """Returns the unique value shared across a non-empty batch, or raises."""
+  unique = set(values)
+  if len(unique) > 1:
+    ordered = sorted(unique, key=lambda v: (v is None, repr(v)))
+    raise ValueError(
+        f"InprocessVllmSampler [{server_id}] cannot mix distinct"
+        f" {field_name} values within a single batch: {ordered!r}."
+    )
+  return next(iter(unique))
 
 
 def _get_vllm_sampler_cls():
@@ -465,11 +483,107 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
       return self.vllm_sampler.mesh
     return None
 
+  @property
+  def supports_stop_strings(self) -> bool:
+    """Returns True; `InprocessVllmSampler` forwards `SamplingRequest.stop`.
+
+    `SamplingResponse.text` is decoded from the full `token_ids`. When a stop
+    string ends mid-token, the text therefore keeps the characters after it,
+    whereas `VllmSampler` returns text truncated right after the stop string.
+    """
+    return True
+
+  @property
+  def supports_sampling_overrides(self) -> bool:
+    """Returns True for batch-uniform `temperature` and `top_p` overrides."""
+    return True
+
+  @property
+  def routed_experts_excludes_last_token(self) -> bool:
+    """Returns True; vLLM emits routing for `P + max(0, G - 1)` tokens."""
+    return True
+
   def routed_experts_shape(self) -> tuple[int, int] | None:
     """Returns `(num_layers, top_k)` when MoE routing capture is enabled, else None."""
     if not self.config.return_routed_experts or self.vllm_sampler is None:
       return None
     return self.vllm_sampler.routed_experts_shape()
+
+  def _resolve_batch_sampling_overrides(
+      self,
+      requests: Sequence[base_sampler_lib.SamplingRequest],
+  ) -> dict[str, Any]:
+    """Resolves batch-wide `temperature`, `top_p`, and `stop` kwargs.
+
+    Unlike `VllmSampler`, values must be uniform across the batch, and a
+    request `temperature` or `top_p` raises instead of taking precedence when
+    `rollout_vllm_sampling_kwargs` sets the same key. The underlying generate
+    sampler assigns the resolved values onto an already-built vLLM
+    `SamplingParams`, so vLLM does not re-validate or normalize them (e.g.
+    `temperature=0.0` keeps the configured `top_p`).
+
+    Args:
+      requests: Non-empty batch of sampling requests.
+
+    Returns:
+      Keyword arguments to forward to the underlying generate sampler.
+
+    Raises:
+      ValueError: If the batch mixes distinct `temperature`, `top_p`, or `stop`
+        values, or a request sets `temperature` or `top_p` while
+        `rollout_vllm_sampling_kwargs` also sets that key.
+    """
+    # TODO(tunix-dev): Remove these limitations once the generate
+    # `VllmSampler.__call__` gives call arguments precedence over its
+    # configured sampling kwargs and rebuilds `SamplingParams` so that vLLM
+    # validates and normalizes the final values, matching `VllmSampler` here.
+    sampling_kwargs = self.config.rollout_vllm_sampling_kwargs
+    if "temperature" in sampling_kwargs and any(
+        req.temperature is not None for req in requests
+    ):
+      raise ValueError(
+          f"InprocessVllmSampler [{self.server_id}] cannot apply per-request"
+          " temperature override when config.rollout_vllm_sampling_kwargs also"
+          " sets 'temperature'."
+      )
+    if "top_p" in sampling_kwargs and any(
+        req.top_p is not None for req in requests
+    ):
+      raise ValueError(
+          f"InprocessVllmSampler [{self.server_id}] cannot apply per-request"
+          " top_p override when config.rollout_vllm_sampling_kwargs also sets"
+          " 'top_p'."
+      )
+    overrides: dict[str, Any] = {
+        "temperature": _resolve_uniform_batch_value(
+            [
+                self.config.temperature
+                if req.temperature is None
+                else req.temperature
+                for req in requests
+            ],
+            field_name="temperature",
+            server_id=self.server_id,
+        ),
+        "top_p": _resolve_uniform_batch_value(
+            [
+                self.config.top_p if req.top_p is None else req.top_p
+                for req in requests
+            ],
+            field_name="top_p",
+            server_id=self.server_id,
+        ),
+    }
+    effective_stop = _resolve_uniform_batch_value(
+        [req.stop for req in requests],
+        field_name="stop",
+        server_id=self.server_id,
+    )
+    if effective_stop is not None:
+      overrides["stop"] = list(effective_stop)
+      if effective_stop:
+        overrides["include_stop_str_in_output"] = True
+    return overrides
 
   # --- Inference ---
   async def sample(
@@ -498,6 +612,8 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
       if not requests:
         return []
 
+    override_kwargs = self._resolve_batch_sampling_overrides(requests)
+
     prompts = []
     prompt_token_ids_batch = []
     has_token_prompts = False
@@ -523,15 +639,13 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
       routed_experts_prompt_start_list.append(req.routed_experts_prompt_start)
       cache_salt_list.append(req.cache_salt)
 
-
     loop = asyncio.get_running_loop()
     sampler_call_kwargs: dict[str, Any] = dict(
         max_generation_steps=max(max_gen_steps_list),
-        temperature=self.config.temperature,
-        top_p=self.config.top_p,
         top_k=self.config.top_k if self.config.top_k is not None else -1,
         return_logprobs=self.config.return_logprobs,
         routed_experts_prompt_start=routed_experts_prompt_start_list,
+        **override_kwargs,
     )
     if any(s is not None for s in cache_salt_list):
       sampler_call_kwargs["cache_salt"] = (

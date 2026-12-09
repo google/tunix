@@ -137,6 +137,7 @@ class _NoopCollector:
       policy_version_fn=None,
       trajectory_store=None,
       max_prompt_length=None,
+      event_logger=None,
   ):
     del (
         request,
@@ -148,6 +149,7 @@ class _NoopCollector:
         policy_version_fn,
         trajectory_store,
         max_prompt_length,
+        event_logger,
     )
     self.traj_id = traj_id
     self.env = env_client
@@ -940,6 +942,8 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
 
     sampler.sample = _sample_fn
 
+    budget_events: list[str] = []
+
     class _FakeInnerCollectEngine:
 
       def __init__(self, *, model_call, policy_version=0, **kwargs):
@@ -947,6 +951,12 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
         self._model_call = model_call
         self.policy_version = policy_version
         self._policy_versions = []
+
+      def pause_budget(self) -> None:
+        budget_events.append("pause")
+
+      def resume_budget(self) -> None:
+        budget_events.append("resume")
 
       async def collect(self, mode="Token"):
         del mode
@@ -1013,6 +1023,8 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(turn2_called_sampler.is_set())
     self.assertEqual(turn_versions_seen, [0, 1])
     self.assertEqual(traj.policy_versions, [0, 1])
+    # The weight-sync pause stops the episode timeout clock until resume.
+    self.assertEqual(budget_events, ["pause", "resume"])
 
   async def test_fr1_synthetic_straggler_ab_benchmark(self):
 
@@ -1471,9 +1483,13 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
     mgr, buf = self._make_staged_manager(max_bytes=4096, max_prompt_length=128)
     gate = asyncio.Event()
     orig_sample = mgr.sampler.sample
+    seen_dup_req_ids: list[str] = []
 
     async def _gated_sample(req):
-      if req.request_id == "traj_dup_g0":
+      if req.request_id == "traj_dup_g0" or req.request_id.startswith(
+          ("traj_dup_g0#", "traj_dup_g0:")
+      ):
+        seen_dup_req_ids.append(req.request_id)
         await gate.wait()
       return await orig_sample(req)
 
@@ -1492,6 +1508,8 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
     t2 = asyncio.create_task(mgr.generate(req_dup))
     await asyncio.sleep(0.02)
     self.assertEqual(len(mgr.active_tasks), 2)
+    self.assertEqual(len(seen_dup_req_ids), 2)
+    self.assertEqual(len(set(seen_dup_req_ids)), 2)
     gate.set()
     r1, r2 = await asyncio.gather(t1, t2)
     self.assertEqual(mgr.active_tasks, ())
@@ -1598,7 +1616,9 @@ class InflightPhaseCountsTest(unittest.IsolatedAsyncioTestCase):
         self.gate_pre = False
 
       async def sample(self, req):
-        if req.request_id == "traj_dec_g0":
+        if req.request_id == "traj_dec_g0" or req.request_id.startswith(
+            ("traj_dec_g0#", "traj_dec_g0:")
+        ):
           decode_entered.set()
           await decode_release.wait()
         return await super().sample(req)

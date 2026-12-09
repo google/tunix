@@ -364,7 +364,7 @@ class AbstractRLEngine(Protocol):
     ...
 
   def fault_tolerance_metrics(self) -> Mapping[str, float]:
-    """Returns fault-tolerance metrics (`ft/*`) to log with each train step."""
+    """Returns live fault-tolerance metrics (`ft/*`) for OpenTelemetry export."""
     ...
 
   async def save_checkpoint(

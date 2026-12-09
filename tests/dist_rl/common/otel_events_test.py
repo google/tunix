@@ -149,9 +149,61 @@ class OtelEventsTest(absltest.TestCase):
     noop_logger_events.emit("worker.test", "ping")
 
     with mock.patch.object(otel_events, "otel_logs", None):
+      self.assertEqual(otel_events._collect_noop_logger_types(), ())
       unavailable_events = otel_events.OtelEventLogger("tunix.test")
       self.assertFalse(unavailable_events.enabled)
       unavailable_events.emit("worker.test", "ping")
+
+  def test_legacy_otel_api_without_logger_enabled_method(self):
+    # Verify real ProxyLogger (from opentelemetry._logs._internal) and
+    # NoOpLogger are both captured in `_NOOP_LOGGERS`.
+    default_logger = otel_logs.get_logger_provider().get_logger("tunix.test")
+    self.assertIsInstance(default_logger, otel_events._NOOP_LOGGERS)
+    self.assertIsInstance(otel_logs.NoOpLogger(""), otel_events._NOOP_LOGGERS)
+
+    # opentelemetry-api <= 1.44.0 ProxyLogger / NoOpLogger lack `.enabled()`.
+    proxy_emitted: list[object] = []
+
+    class _LegacyProxyLogger:
+
+      def emit(self, record):
+        proxy_emitted.append(record)
+
+    class _LegacyProxyProvider:
+
+      def get_logger(self, scope: str):
+        del scope
+        return _LegacyProxyLogger()
+
+    with mock.patch.object(otel_events, "_NOOP_LOGGERS", (_LegacyProxyLogger,)):
+      legacy_proxy_events = otel_events.OtelEventLogger(
+          "tunix.test", logger_provider=_LegacyProxyProvider()  # type: ignore[arg-type]
+      )
+      self.assertFalse(legacy_proxy_events.enabled)
+      legacy_proxy_events.emit("worker.test", "ping")
+    self.assertEmpty(proxy_emitted)
+
+    # A real SDK logger on opentelemetry-api <= 1.44.0 without `.enabled()`
+    # must stay enabled and still emit records.
+    emitted: list[object] = []
+
+    class _LegacySdkLogger:
+
+      def emit(self, record):
+        emitted.append(record)
+
+    class _LegacySdkProvider:
+
+      def get_logger(self, scope: str):
+        del scope
+        return _LegacySdkLogger()
+
+    legacy_sdk_events = otel_events.OtelEventLogger(
+        "tunix.test", logger_provider=_LegacySdkProvider()  # type: ignore[arg-type]
+    )
+    self.assertTrue(legacy_sdk_events.enabled)
+    legacy_sdk_events.emit("worker.test", "ping")
+    self.assertLen(emitted, 1)
 
   def test_default_attributes_parent_str_rejection_and_emit_exception_guard(
       self,
@@ -310,6 +362,121 @@ class OtelEventsTest(absltest.TestCase):
     self.assertCountEqual(
         [r.attributes["tunix.idx"] for r in records], list(range(8))
     )
+
+  def test_span_emits_paired_start_and_done_on_success_and_error(self):
+    ctx = lineage.LineageContext(
+        tracking_id="traj_span",
+        task_name="coding",
+        parent_tracking_ids=["p_span"],
+    )
+    events = otel_events.OtelEventLogger(
+        "tunix.test",
+        logger_provider=self.provider,
+        default_attributes={"worker_id": "w0"},
+    )
+    base_attrs = {"turn": 2}
+    done_attrs: dict[str, object] = {}
+    with mock.patch.object(
+        otel_events.time, "perf_counter", side_effect=[10.0, 10.1234567]
+    ):
+      with events.span(
+          "worker.rollout.episode",
+          "env_step",
+          lineage_ctx=ctx,
+          attributes=base_attrs,
+          done_attributes=done_attrs,
+      ):
+        # Mutating caller's input dict must not leak into `_done`; populating
+        # `done_attrs` inside the block attaches extra fields on `_done`.
+        base_attrs["turn"] = 99
+        done_attrs["extra"] = "kept"
+
+    self.assertEmpty(ctx.events)
+    records = [r.log_record for r in self.exporter.get_finished_logs()]
+    self.assertLen(records, 2)
+    start_rec, done_rec = records
+    self.assertEqual(
+        start_rec.event_name,
+        "tunix.event.worker.rollout.episode.env_step_start",
+    )
+    self.assertEqual(
+        done_rec.event_name, "tunix.event.worker.rollout.episode.env_step_done"
+    )
+    for rec in (start_rec, done_rec):
+      self.assertEqual(rec.attributes["tunix.tracking_id"], "traj_span")
+      self.assertEqual(rec.attributes["tunix.parent_tracking_ids"], ("p_span",))
+      self.assertEqual(rec.attributes["tunix.task_name"], "coding")
+    self.assertEqual(start_rec.attributes["tunix.worker_id"], "w0")
+    self.assertEqual(start_rec.attributes["tunix.turn"], 2)
+    self.assertNotIn("tunix.ok", start_rec.attributes)
+    self.assertEqual(done_rec.attributes["tunix.turn"], 2)
+    self.assertEqual(done_rec.attributes["tunix.extra"], "kept")
+    self.assertEqual(done_rec.attributes["tunix.duration_s"], 0.123457)
+    self.assertTrue(done_rec.attributes["tunix.ok"])
+
+    # Exception path sets ok=False, ignores done_attributes, and re-raises.
+    self.exporter.clear()
+    err_done: dict[str, object] = {}
+    with mock.patch.object(
+        otel_events.time, "perf_counter", side_effect=[20.0, 20.5]
+    ):
+      with self.assertRaisesRegex(RuntimeError, "step boom"):
+        with events.span(
+            "worker.rollout.episode",
+            "env_step",
+            lineage_ctx=ctx,
+            done_attributes=err_done,
+        ):
+          err_done["ok"] = True
+          err_done["duration_s"] = 0.0
+          err_done["state"] = "committed"
+          raise RuntimeError("step boom")
+    err_records = [r.log_record for r in self.exporter.get_finished_logs()]
+    self.assertLen(err_records, 2)
+    self.assertFalse(err_records[1].attributes["tunix.ok"])
+    self.assertEqual(err_records[1].attributes["tunix.duration_s"], 0.5)
+    self.assertNotIn("tunix.state", err_records[1].attributes)
+
+    # Explicit identity fields forward to both records, and caller
+    # done_attributes can explicitly override ok=False on normal return.
+    self.exporter.clear()
+    override_done: dict[str, object] = {}
+    with events.span(
+        "weight_sync",
+        "round",
+        tracking_id="ws:1",
+        parent_tracking_ids=("weight_sync",),
+        task_name="sync_task",
+        done_attributes=override_done,
+    ):
+      override_done["ok"] = False
+      override_done["state"] = "aborted"
+    ov_records = [r.log_record for r in self.exporter.get_finished_logs()]
+    self.assertLen(ov_records, 2)
+    ov_start, ov_done = ov_records
+    for rec in (ov_start, ov_done):
+      self.assertEqual(rec.attributes["tunix.tracking_id"], "ws:1")
+      self.assertEqual(
+          rec.attributes["tunix.parent_tracking_ids"], ("weight_sync",)
+      )
+      self.assertEqual(rec.attributes["tunix.task_name"], "sync_task")
+    self.assertFalse(ov_done.attributes["tunix.ok"])
+    self.assertEqual(ov_done.attributes["tunix.state"], "aborted")
+
+  def test_span_noop_when_disabled_and_validates_parent_ids(self):
+    disabled = otel_events.OtelEventLogger(
+        "tunix.test", logger_provider=otel_logs.NoOpLoggerProvider()
+    )
+    with self.assertRaisesRegex(TypeError, "parent_tracking_ids"):
+      with disabled.span("worker.test", "op", parent_tracking_ids="bad"):
+        pass
+    ran = False
+    with mock.patch.object(
+        otel_events.time, "perf_counter", side_effect=AssertionError("called")
+    ):
+      with disabled.span("worker.test", "op"):
+        ran = True
+    self.assertTrue(ran)
 
 
 if __name__ == "__main__":

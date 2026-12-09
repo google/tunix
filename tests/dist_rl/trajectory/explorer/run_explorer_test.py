@@ -22,8 +22,10 @@ from etils import epath
 from tunix.dist_rl.trajectory import file_store
 from tunix.dist_rl.trajectory import in_memory_store
 from tunix.dist_rl.trajectory import store
+from tunix.dist_rl.trajectory import trajectory as trajectory_lib
 from tunix.dist_rl.trajectory import trajectory_testing
 from tunix.dist_rl.trajectory.explorer import run_explorer
+from tunix.dist_rl.trajectory.explorer.commands import find
 from tunix.dist_rl.trajectory.explorer.commands import ping
 from tunix.dist_rl.trajectory.explorer.commands import show
 from tunix.dist_rl.trajectory.explorer.commands import summary
@@ -41,6 +43,17 @@ def _parse_cmd(cmd: str = "") -> run_explorer.ExplorerConfig:
   """
   argv = cmd.split(" ") if cmd else []
   return run_explorer.parse_args(argv)
+
+
+def _write_run(root_dir: str, trajectory: trajectory_lib.Trajectory) -> None:
+  """Writes `trajectory` to the file store run `my_run` under `root_dir`."""
+  writer = store.TrajectoryStore.from_config(
+      {"backend": "file", "root_dir": root_dir, "run_id": "my_run"}
+  )
+  assert writer is not None
+  for step in trajectory.steps:
+    writer.add_step(step, trajectory.get_metadata())
+  writer.close()
 
 
 class ParseArgsTest(absltest.TestCase):
@@ -116,6 +129,26 @@ class ParseArgsTest(absltest.TestCase):
     with self.assertRaises(SystemExit) as cm:
       with contextlib.redirect_stderr(io.StringIO()):
         _parse_cmd("show --trajectory_id")
+    self.assertEqual(cm.exception.code, 2)
+
+  def test_subcommand_find_lists_every_trajectory_by_default(self) -> None:
+    config = _parse_cmd("find")
+    self.assertEqual(config.cmd, find.FindCommand(where=[]))
+
+  def test_subcommand_find_with_repeated_where_flags(self) -> None:
+    for raw_cmd in (
+        "find --where a=1 b=2",
+        "find --where a=1 --where b=2",
+        "find --where=a=1 --where b=2",
+    ):
+      with self.subTest(raw_cmd=raw_cmd):
+        config = _parse_cmd(raw_cmd)
+        self.assertEqual(config.cmd, find.FindCommand(where=["a=1", "b=2"]))
+
+  def test_subcommand_find_rejects_empty_where_flag(self) -> None:
+    with self.assertRaises(SystemExit) as cm:
+      with contextlib.redirect_stderr(io.StringIO()):
+        _parse_cmd("find --where")
     self.assertEqual(cm.exception.code, 2)
 
   def test_global_flags_compose_with_a_subcommand(self) -> None:
@@ -195,13 +228,7 @@ class RunCliTest(absltest.TestCase):
     # trajectory, or its diagnostics would not apply.
     root_dir = self.create_tempdir().full_path
     trajectory = trajectory_testing.PAIRED_TUNIX_TRAJECTORY
-    writer = store.TrajectoryStore.from_config(
-        {"backend": "file", "root_dir": root_dir, "run_id": "my_run"}
-    )
-    assert writer is not None
-    for step in trajectory.steps:
-      writer.add_step(step, trajectory.get_metadata())
-    writer.close()
+    _write_run(root_dir, trajectory)
 
     stdout = io.StringIO()
     with contextlib.redirect_stdout(stdout):
@@ -226,6 +253,33 @@ class RunCliTest(absltest.TestCase):
         json.loads(stdout.getvalue())["stats"]["schema_stats"],
         {"tunix": tunix_diagnostics.TunixDiagnostics().extract(trajectory)},
     )
+
+  def test_find_filters_a_file_store_on_schema_metadata(self) -> None:
+    # `find` filters on `prompt_id` before loading steps, which needs the
+    # metadata read back from the file store to be Tunix metadata too.
+    root_dir = self.create_tempdir().full_path
+    _write_run(root_dir, trajectory_testing.PAIRED_TUNIX_TRAJECTORY)
+
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+      exit_code = run_explorer.run_cli(
+          [
+              "--store",
+              "file",
+              "--root_dir",
+              root_dir,
+              "--run_id",
+              "my_run",
+              "--json",
+              "find",
+              "--where",
+              "prompt_id=p_1",
+          ],
+          diagnostics=(tunix_diagnostics.TunixDiagnostics(),),
+      )
+
+    self.assertEqual(exit_code, 0)
+    self.assertEqual(json.loads(stdout.getvalue())["num_matched"], 1)
 
 
 class MainTest(absltest.TestCase):

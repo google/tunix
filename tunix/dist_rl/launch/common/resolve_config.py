@@ -1308,7 +1308,7 @@ _FORBIDDEN_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
         for k in LOCAL_WORKER_ENV_VARS
     },
     "ENABLE_PATHWAYS_PERSISTENCE": (
-        "set cluster_config.pathways.trainer.persistence instead"
+        "set cluster_config.pathways.<trainer|rollout>.persistence instead"
     ),
     "IFRT_PROXY_GRPC_LARGE_TRANSFER_OPTIMIZATION_THRESHOLD_BYTES": (
         "set cluster_config.pathways.trainer."
@@ -1554,6 +1554,11 @@ def _validate_launcher_settings(hp: cli_config.HyperParameters) -> None:
       (
           "cluster_config.pathways.trainer.persistence",
           pathways_trainer["persistence"],
+          bool,
+      ),
+      (
+          "cluster_config.pathways.rollout.persistence",
+          pathways["rollout"]["persistence"],
           bool,
       ),
       (
@@ -2124,42 +2129,106 @@ def _validate_fs_weight_sync(hp: cli_config.HyperParameters) -> None:
   _validate_fs_rollout_deployment(hp, str(mode))
 
 
-def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
-  """Rejects a vLLM rollout that would never get real weights.
+def _rollout_maxtext_load_parameters_path(
+    hp: cli_config.HyperParameters,
+) -> str:
+  """Returns the unscanned checkpoint a MaxText vLLM rollout loads, or "".
 
-  Without Raiden, FS, or basic weight sync, the rollout keeps the weights it
-  starts from for the whole run. vLLM's `MaxTextForCausalLM` always starts
-  from random weights: it loads weights only from
-  `maxtext_config.load_parameters_path`, which the rollout does not set
-  (`maxtext_utils.build_vllm_maxtext_additional_config`).
+  That is `vllm_config.engine_kwargs.additional_config.maxtext_config.
+  load_parameters_path`; `engine_kwargs` is free-form, so any level may be
+  missing. Rejects explicit `null`, non-string values, and leading or trailing
+  whitespace.
 
   Args:
     hp: Loaded configuration.
 
   Raises:
-    TypeError: If `vllm_config.init_with_random_weights` is not a bool or null.
-    ValueError: If a vLLM `rollout_engine` serves
-      `rollout_model_config.model_source: maxtext` without `raiden`, or if
-      `rollout_engine` is `"inprocess_vllm"` with
-      `vllm_config.init_with_random_weights` true and `weight_sync_config.mode`
-      is not one of `"raiden"`, `"fs"`, or `"basic"`.
+    TypeError: If `load_parameters_path` is not a str.
+    ValueError: If `load_parameters_path` is null or starts/ends with
+      whitespace.
   """
+  node = hp.config_mapping("vllm_config")["engine_kwargs"]
+  for key in ("additional_config", "maxtext_config", "load_parameters_path"):
+    if not isinstance(node, Mapping) or key not in node:
+      return ""
+    node = node[key]
+  field = (
+      "vllm_config.engine_kwargs.additional_config.maxtext_config"
+      ".load_parameters_path"
+  )
+  if node is None:
+    raise ValueError(
+        f"{field} cannot be null (MaxText expects a string); remove the key"
+        " instead."
+    )
+  if not isinstance(node, str):
+    raise TypeError(f"{field} must be a str, got {node!r}.")
+  if node != node.strip():
+    raise ValueError(
+        f"{field} must not start or end with whitespace, got {node!r}."
+    )
+  return node
+
+
+def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
+  """Rejects a vLLM rollout that would never get real weights.
+
+  Without Raiden, FS, or basic weight sync, the rollout keeps the weights it
+  starts from for the whole run. vLLM's `MaxTextForCausalLM` starts from random
+  weights unless `maxtext_config.load_parameters_path` names an unscanned
+  checkpoint (with `weight_sync_config.mode: none`, or `run_mode: eval`).
+
+  Args:
+    hp: Loaded configuration.
+
+  Raises:
+    TypeError: If `vllm_config.init_with_random_weights` is not a bool or null,
+      or `maxtext_config.load_parameters_path` is not a str.
+    ValueError: If `maxtext_config.load_parameters_path` is null or padded with
+      whitespace, `maxtext_config.load_parameters_path` is paired with Raiden
+      in training, a vLLM `rollout_engine` serves
+      `rollout_model_config.model_source: maxtext` without `raiden` or
+      `mode: none` + `load_parameters_path`, or `rollout_engine` is
+      `"inprocess_vllm"` with `vllm_config.init_with_random_weights` true and
+      `weight_sync_config.mode` is not one of `"raiden"`, `"fs"`, or `"basic"`.
+  """
+  load_parameters_path = _rollout_maxtext_load_parameters_path(hp)
   random_init = rollout_init_with_random_weights(hp)
   mode = hp.config_mapping("weight_sync_config")["mode"]
-  if mode == common_datatypes.WeightSyncMode.RAIDEN.value:
-    return
   rollout_engine = hp.config["rollout_engine"]
   rollout_source = hp.config_mapping("rollout_model_config")["model_source"]
-  if rollout_source == "maxtext" and rollout_engine != "vanilla":
+  is_eval = hp.config["run_mode"] == "eval"
+  if mode == common_datatypes.WeightSyncMode.RAIDEN.value:
+    if load_parameters_path and rollout_engine != "vanilla" and not is_eval:
+      raise ValueError(
+          "vllm_config.engine_kwargs.additional_config.maxtext_config."
+          "load_parameters_path has no effect with"
+          " weight_sync_config.mode=raiden (dummy initialization skips it and"
+          " Raiden replaces the rollout's weights from the trainer); use"
+          " weight_sync_config.mode=none or remove load_parameters_path."
+      )
+    return
+  if (
+      rollout_source == "maxtext"
+      and rollout_engine != "vanilla"
+      and not (
+          mode == common_datatypes.WeightSyncMode.NONE.value
+          and load_parameters_path
+      )
+  ):
     raise ValueError(
         f"A MaxText {rollout_engine} rollout"
         " (rollout_model_config.model_source='maxtext') needs"
-        f" weight_sync_config.mode=raiden, got {mode!r}. vLLM's"
-        " MaxTextForCausalLM loads weights only from"
-        " maxtext_config.load_parameters_path, which the rollout does not set,"
-        " so the rollout would sample from random weights for the whole run."
-        " Use weight_sync_config.mode=raiden with a MaxText trainer"
-        " (model_config.model_source=maxtext sets both roles)."
+        f" weight_sync_config.mode=raiden, got {mode!r}, or"
+        " weight_sync_config.mode=none with a checkpoint to load. vLLM's"
+        " MaxTextForCausalLM starts from random weights, so the rollout would"
+        " sample from them for the whole run. Use"
+        " weight_sync_config.mode=raiden with a MaxText trainer"
+        " (model_config.model_source=maxtext sets both roles), or set"
+        " weight_sync_config.mode=none (with"
+        " rollout_model_config.model_source=maxtext) and"
+        " vllm_config.engine_kwargs.additional_config.maxtext_config."
+        "load_parameters_path."
     )
   if mode in (
       common_datatypes.WeightSyncMode.FS.value,
@@ -2541,10 +2610,12 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
 
   An evaluation runs the orchestrator and the rollout workers only, so the
   settings that need a trainer or a reference worker are resolved away: weight
-  sync is off, no reference inference worker runs, and the training-only
-  rollout settings (router replay, the overlong filter) are off. The rollout
-  workers sample at `eval_config.temperature`, and serve the checkpoint they
-  load at startup or the weights they start with.
+  sync is off (including `in_flight_weight_updates`), no reference inference
+  worker runs, and the training-only rollout settings (router replay, the
+  overlong filter) are off. The rollout workers sample at
+  `eval_config.temperature`, and serve the checkpoint they load at startup
+  (`eval_config.checkpoint_dir`/`checkpoint_step` or unscanned
+  `maxtext_config.load_parameters_path`) or the weights they start with.
 
   Args:
     hp: Configuration that passed the training checks; updated in place.
@@ -2552,14 +2623,24 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   Raises:
     NotImplementedError: If the run evaluates a checkpoint that its rollout
       workers cannot load.
-    ValueError: If the rollout workers would evaluate random weights.
+    ValueError: If both `eval_config.checkpoint_step` and
+      `maxtext_config.load_parameters_path` are set, or if the rollout workers
+      would evaluate random weights.
   """
   eval_config = hp.config_mapping("eval_config")
   rollout_model = hp.config_mapping("rollout_model_config")
   rollout_engine = hp.config["rollout_engine"]
   maxtext_rollout = rollout_model["model_source"] == "maxtext"
+  load_parameters_path = _rollout_maxtext_load_parameters_path(hp)
   vllm = _mutable_section(hp, "vllm_config")
   if eval_config["checkpoint_step"] is not None:
+    if load_parameters_path:
+      raise ValueError(
+          "run_mode=eval cannot set both eval_config.checkpoint_dir /"
+          " eval_config.checkpoint_step and"
+          " vllm_config.engine_kwargs.additional_config.maxtext_config."
+          "load_parameters_path; set only one checkpoint source."
+      )
     # TODO(noghabi): Load checkpoints into the other rollouts:
     # - `rollout_engine: vllm`, which the MaxText recipes train with. Its
     #   weights live in the vLLM engine process, so the TPU worker there has
@@ -2588,11 +2669,17 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
     # The rollout starts from random weights, which the checkpoint replaces
     # before the worker registers.
     vllm["init_with_random_weights"] = True
-  elif maxtext_rollout and rollout_engine != "vanilla":
+  elif (
+      maxtext_rollout
+      and rollout_engine != "vanilla"
+      and not load_parameters_path
+  ):
     raise ValueError(
         "run_mode=eval without a checkpoint would evaluate random weights: a"
         " MaxText vLLM rollout loads none by itself. Set"
-        " eval_config.checkpoint_dir and eval_config.checkpoint_step."
+        " eval_config.checkpoint_dir and eval_config.checkpoint_step, or"
+        " vllm_config.engine_kwargs.additional_config.maxtext_config."
+        "load_parameters_path."
     )
   elif vllm["init_with_random_weights"]:
     raise ValueError(
@@ -2609,6 +2696,9 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   _mutable_section(hp, "agentic_grpo_config")["overlong_filter"] = False
   weight_sync = _mutable_section(hp, "weight_sync_config")
   weight_sync["mode"] = common_datatypes.WeightSyncMode.NONE.value
+  # No weight updates run in eval; keep `partial_rollout` off so eval checkpoint
+  # loads reallocate the KV cache.
+  weight_sync["in_flight_weight_updates"] = False
   # `auto_h2d=false` is a Raiden setting, which `RolloutConfig` rejects
   # without Raiden.
   weight_sync["raiden"]["auto_h2d"] = True
@@ -3071,6 +3161,7 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
   pathways = cli_config.to_str_dict(cluster["pathways"])
   sidecar = cli_config.to_str_dict(pathways["sidecar"])
   pathways_trainer = cli_config.to_str_dict(pathways["trainer"])
+  pathways_rollout = cli_config.to_str_dict(pathways["rollout"])
   proxy_memory = cli_config.to_str_dict(pathways["proxy_memory"])
   rm_memory = cli_config.to_str_dict(pathways["rm_memory"])
   server_memory = cli_config.to_str_dict(pathways["server_memory"])
@@ -3186,6 +3277,9 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
       "K8S_CPU_MEMORY_LIMIT": memory["orchestrator"]["limit"],
       "K8S_GCS_SCRATCH_LOCATION": pathways["gcs_scratch_location"],
       "K8S_ENABLE_PATHWAYS_PERSISTENCE": pathways_trainer["persistence"],
+      "K8S_ROLLOUT_ENABLE_PATHWAYS_PERSISTENCE": pathways_rollout[
+          "persistence"
+      ],
       "K8S_TUNIX_IMAGE": k8s["tunix_image"],
       "K8S_TPU_RESERVATION": k8s["tpu_reservation"],
       "K8S_PATHWAYS_SERVER_IMAGE": pathways["server_image"],

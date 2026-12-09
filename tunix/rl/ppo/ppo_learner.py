@@ -26,10 +26,10 @@ import numpy as np
 from tunix.generate import utils
 from tunix.rl import algo_core as ppo_helpers
 from tunix.rl import algorithm_config as algo_config_lib
-from tunix.rl import common
 from tunix.rl import function_registry
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
+from tunix.rl.common import train_common as common
 from tunix.utils import compat
 
 TrainingInputT = rl_learner.TrainingInputT

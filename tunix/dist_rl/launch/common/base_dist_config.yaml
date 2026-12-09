@@ -214,13 +214,14 @@ vllm_config:
   # (`gpu_memory_utilization` is not set); `inprocess_vllm` uses 0.5.
   hbm_utilization: null
   tpu_backend_type: "jax"
-  # Start the rollout from random weights instead of loading the checkpoint.
-  # Null means true when `weight_sync_config.mode` is "raiden", "fs", or
-  # "basic", whose bootstrap sync loads the trainer's weights before step 0;
-  # otherwise a non-MaxText rollout loads the checkpoint. An explicit true
-  # requires "raiden", "fs", or "basic"; only `rollout_engine: inprocess_vllm`
-  # reads it. A MaxText rollout (`rollout_model_config.model_source: maxtext`)
-  # never loads the checkpoint, so it always needs "raiden".
+  # Start the rollout from random weights instead of loading the checkpoint
+  # (`rollout_engine: inprocess_vllm` only). Null resolves to true when
+  # `weight_sync_config.mode` is "raiden", "fs", or "basic" (whose bootstrap
+  # sync loads the trainer's weights before step 0); otherwise a non-MaxText
+  # rollout loads the checkpoint. An explicit true requires "raiden", "fs", or
+  # "basic". A MaxText rollout (`rollout_model_config.model_source: maxtext`)
+  # needs "raiden", "none" with `maxtext_config.load_parameters_path`, or
+  # `run_mode: eval` with a checkpoint.
   init_with_random_weights: null
   enable_prefix_caching: false
   async_scheduling: false
@@ -557,8 +558,8 @@ cluster_config:
     # deploys on k8s.
     otel: 4317
   # Pathways deployment of a trainer or rollout. Only `k8s.sh` applies these,
-  # to the roles whose template is `jobset.pathways.yaml`; `trainer` applies to
-  # the trainer only.
+  # to the roles whose template is `jobset.pathways.yaml`; `trainer` and
+  # `rollout` apply to that role only.
   pathways:
     server_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server:latest"
     proxy_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/proxy_server:latest"
@@ -610,6 +611,13 @@ cluster_config:
         bucket: ""
         mount_path: "/gcs/ckpt"
         mount_options: "implicit-dirs,metadata-cache:negative-ttl-secs:0"
+    # Settings `k8s.sh` applies to the rollout's Pathways template alone.
+    rollout:
+      # Sets `ENABLE_PATHWAYS_PERSISTENCE` on the rollout, so the TPU workers
+      # read a plain Zarr v2 scanned checkpoint (e.g.
+      # `eval_config.checkpoint_dir` / `checkpoint_step`) directly instead of
+      # staging it through the rollout container's memory.
+      persistence: false
   local:
     auto_detect_devices: false
     download_model_weights: true

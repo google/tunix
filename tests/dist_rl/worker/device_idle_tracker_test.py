@@ -93,27 +93,36 @@ class DeviceIdleTrackerTest(absltest.TestCase):
   def setUp(self) -> None:
     super().setUp()
     self.clock = _FakeClock(initial=0.5)
-    self.tracker = device_idle_tracker.DeviceIdleTracker(clock=self.clock)
+    self.tracker = device_idle_tracker.DeviceIdleTracker(
+        clock=self.clock, armed=True, initial_phase="default"
+    )
     self.addCleanup(lambda: self.tracker.close(wait=False))
+
+  def _dispatch(
+      self,
+      wait_until_done,
+      *,
+      dispatch_at: float | None = None,
+  ) -> None:
+    with self.tracker.busy_scope() as set_wait:
+      if dispatch_at is not None:
+        self.clock.set(dispatch_at)
+      set_wait(wait_until_done)
 
   def test_async_overlap_reports_zero_intra_step_starvation(self) -> None:
     self.clock.set(0.8)
     self.tracker.reset()
 
     self.clock.set(1.0)
-    t_enter_0 = self.tracker.now()
-    self.clock.set(1.002)
     tok_0 = _ControlledToken(1.500, self.clock, block=True)
     self.addCleanup(tok_0.release.set)
-    self.tracker.record(t_enter_0, tok_0.block_until_ready)
+    self._dispatch(tok_0.block_until_ready, dispatch_at=1.002)
     self.assertTrue(tok_0.entered_wait.wait(timeout=5.0))
 
     # mb_1 arrives at t=1.120 while device is still executing mb_0 until 1.500.
     self.clock.set(1.120)
-    t_enter_1 = self.tracker.now()
-    self.clock.set(1.123)
     tok_1 = _ControlledToken(1.800, self.clock)
-    self.tracker.record(t_enter_1, tok_1.block_until_ready)
+    self._dispatch(tok_1.block_until_ready, dispatch_at=1.123)
 
     tok_0.release.set()
     waits = self.tracker.flush()
@@ -128,19 +137,15 @@ class DeviceIdleTrackerTest(absltest.TestCase):
 
     reads_before = self.clock.observer_reads()
     self.clock.set(1.100)
-    t_enter_0 = self.tracker.now()
-    self.clock.set(1.102)
-    self.tracker.record(
-        t_enter_0,
+    self._dispatch(
         _ControlledToken(1.500, self.clock).block_until_ready,
+        dispatch_at=1.102,
     )
     self.clock.wait_for_observer_reads(reads_before + 1)
 
     tok_1_done = _ControlledToken(2.100, self.clock)
     self.clock.set(1.850)
-    t_enter_1 = self.tracker.now()
-    self.clock.set(1.853)
-    self.tracker.record(t_enter_1, tok_1_done.block_until_ready)
+    self._dispatch(tok_1_done.block_until_ready, dispatch_at=1.853)
 
     waits = self.tracker.flush()
     self.assertLen(waits, 2)
@@ -152,11 +157,9 @@ class DeviceIdleTrackerTest(absltest.TestCase):
     self.tracker.reset()
 
     self.clock.set(2.25)
-    t_enter_0 = self.tracker.now()
-    self.clock.set(2.26)
-    self.tracker.record(
-        t_enter_0,
+    self._dispatch(
         _ControlledToken(2.60, self.clock).block_until_ready,
+        dispatch_at=2.26,
     )
 
     step1 = self.tracker.flush()
@@ -166,20 +169,31 @@ class DeviceIdleTrackerTest(absltest.TestCase):
     # Empty flush right after step 1 returns ().
     self.assertEqual(self.tracker.flush(), ())
 
-    # Step 2 starts from boundary at 3.0 and does not include step 1's waits.
-    self.clock.set(3.0)
-    self.tracker.mark_busy_until_now()
+    # Step 2 starts after a synchronous RPC [2.8, 3.0] and neither includes
+    # step 1's waits nor regresses cumulative idle seconds ([0.5, 2.0] +
+    # [2.0, 2.25] + [2.6, 2.8] = 1.95s).
+    self.clock.set(2.8)
+    snap = self.tracker.idle_snapshot()
+    self.assertAlmostEqual(snap.current_sec, 0.2)
+    self.assertAlmostEqual(snap.total_sec, 1.95)
+    with self.tracker.busy_scope():
+      snap = self.tracker.idle_snapshot()
+      self.assertEqual(snap.current_sec, 0.0)
+      self.assertAlmostEqual(snap.total_sec, 1.95)
+      self.clock.set(3.0)
+    snap = self.tracker.idle_snapshot()
+    self.assertEqual(snap.current_sec, 0.0)
+    self.assertAlmostEqual(snap.total_sec, 1.95)
     self.clock.set(3.05)
-    t_enter_s2 = self.tracker.now()
-    self.clock.set(3.06)
-    self.tracker.record(
-        t_enter_s2,
+    self._dispatch(
         _ControlledToken(3.40, self.clock).block_until_ready,
+        dispatch_at=3.06,
     )
 
     step2 = self.tracker.flush()
     self.assertLen(step2, 1)
     self.assertAlmostEqual(step2[0], 0.05)
+    self.assertAlmostEqual(self.tracker.idle_snapshot().total_sec, 2.00)
 
   def test_reset_queued_behind_unresolved_token_clears_idle_times(
       self,
@@ -188,10 +202,9 @@ class DeviceIdleTrackerTest(absltest.TestCase):
     self.tracker.reset()
 
     self.clock.set(1.3)
-    t_enter_0 = self.tracker.now()
     tok_0 = _ControlledToken(1.8, self.clock, block=True)
     self.addCleanup(tok_0.release.set)
-    self.tracker.record(t_enter_0, tok_0.block_until_ready)
+    self._dispatch(tok_0.block_until_ready)
     self.assertTrue(tok_0.entered_wait.wait(timeout=5.0))
 
     reset_done = threading.Event()
@@ -214,47 +227,74 @@ class DeviceIdleTrackerTest(absltest.TestCase):
     self.clock.set(1.0)
     self.tracker.reset()
 
-    t_enter_0 = self.tracker.now()
     bad_tok = _ControlledToken(
         1.2, self.clock, error=RuntimeError("device poison")
     )
-    self.tracker.record(t_enter_0, bad_tok.block_until_ready)
+    self._dispatch(bad_tok.block_until_ready)
 
     # Subsequent microbatch in the broken step is short-circuited without
     # hanging even if its token would block.
     never_tok = _ControlledToken(9.9, self.clock, block=True)
     self.addCleanup(never_tok.release.set)
-    self.tracker.record(self.tracker.now(), never_tok.block_until_ready)
+    self._dispatch(never_tok.block_until_ready)
 
     with self.assertRaisesWithLiteralMatch(RuntimeError, "device poison"):
       self.tracker.flush()
     self.assertFalse(never_tok.entered_wait.is_set())
 
+    # Advancing the clock verifies the short-circuited errored path decremented
+    # `_async_in_flight` back to 0 so live `current_sec` resumes ticking.
+    self.clock.set(2.2)
+    self.assertAlmostEqual(self.tracker.idle_snapshot().current_sec, 1.0)
+
     # Tracker recovers cleanly after reset().
     self.clock.set(3.0)
     self.tracker.reset()
     self.clock.set(3.1)
-    t_enter_ok = self.tracker.now()
-    self.tracker.record(
-        t_enter_ok,
-        _ControlledToken(3.5, self.clock).block_until_ready,
-    )
+    self._dispatch(_ControlledToken(3.5, self.clock).block_until_ready)
     waits = self.tracker.flush()
     self.assertLen(waits, 1)
     self.assertAlmostEqual(waits[0], 0.1)
 
   def test_close_with_wait_joins_observer_thread(self) -> None:
-    tok = _ControlledToken(1.5, self.clock)
-    self.tracker.record(self.tracker.now(), tok.block_until_ready)
-    self.tracker.close(wait=True)
-    self.assertTrue(tok.completed.is_set())
+    self.clock.set(1.0)
+    tok_0 = _ControlledToken(1.5, self.clock, block=True)
+    self.addCleanup(tok_0.release.set)
+    self._dispatch(tok_0.block_until_ready)
+    self.assertTrue(tok_0.entered_wait.wait(timeout=5.0))
+
+    # Queue a second token while tok_0 is blocked, then call close(wait=True):
+    # cumulative idle total stays frozen at its pre-close value (0.5s).
+    self.clock.set(2.0)
+    tok_1 = _ControlledToken(2.5, self.clock)
+    self._dispatch(tok_1.block_until_ready)
+    before_close = self.tracker.idle_snapshot()
+    self.assertEqual(
+        (before_close.current_sec, before_close.total_sec),
+        (0.0, 0.5),
+    )
+
+    close_thread = threading.Thread(
+        target=lambda: self.tracker.close(wait=True)
+    )
+    close_thread.start()
+    tok_0.release.set()
+    close_thread.join(timeout=5.0)
+    self.assertTrue(tok_0.completed.is_set())
+    self.assertTrue(tok_1.completed.is_set())
     self.assertIsNotNone(self.tracker._thread)
     self.assertFalse(self.tracker._thread.is_alive())
+    self.clock.set(10.0)
+    after_close = self.tracker.idle_snapshot()
+    self.assertEqual(
+        (after_close.current_sec, after_close.total_sec),
+        (0.0, 0.5),
+    )
 
   def test_close_without_wait_returns_immediately_and_fails_calls(self) -> None:
     wedged_tok = _ControlledToken(5.0, self.clock, block=True)
     self.addCleanup(wedged_tok.release.set)
-    self.tracker.record(self.tracker.now(), wedged_tok.block_until_ready)
+    self._dispatch(wedged_tok.block_until_ready)
     self.assertTrue(wedged_tok.entered_wait.wait(timeout=5.0))
 
     flush_errors = []
@@ -286,6 +326,284 @@ class DeviceIdleTrackerTest(absltest.TestCase):
         RuntimeError, "DeviceIdleTracker is closed."
     ):
       self.tracker.reset()
+
+  def test_idle_snapshot_unarmed_busy_scope_monotonicity_and_nonblocking(
+      self,
+  ) -> None:
+    tracker = device_idle_tracker.DeviceIdleTracker(
+        clock=self.clock, armed=False, initial_phase="warmup"
+    )
+    self.addCleanup(lambda: tracker.close(wait=False))
+
+    # 1. Cold-start before arming emits armed=False and 0.0 current/total.
+    self.clock.set(5.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=False,
+            phase="warmup",
+            current_sec=0.0,
+            total_sec=0.0,
+        ),
+    )
+
+    # 2. reset() arms the tracker at t=10.0; open idle ticks live under warmup.
+    self.clock.set(10.0)
+    tracker.reset()
+    self.clock.set(15.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True,
+            phase="warmup",
+            current_sec=5.0,
+            total_sec=5.0,
+        ),
+    )
+
+    # 3. Sync busy_scope [20.0 -> 50.0] banks [10.0, 20.0]=10.0 on entry and
+    # reports 0.0 current idle mid-RPC without counter regression.
+    self.clock.set(20.0)
+    with tracker.busy_scope():
+      self.clock.set(35.0)
+      self.assertEqual(
+          tracker.idle_snapshot(),
+          device_idle_tracker.IdleSnapshot(
+              armed=True,
+              phase="warmup",
+              current_sec=0.0,
+              total_sec=10.0,
+          ),
+      )
+      self.clock.set(50.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True,
+            phase="warmup",
+            current_sec=0.0,
+            total_sec=10.0,
+        ),
+    )
+
+    # 4. Async token handoff from busy_scope stays non-blocking while observer
+    # thread blocks inside `block_until_ready()`.
+    self.clock.set(52.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True,
+            phase="warmup",
+            current_sec=2.0,
+            total_sec=12.0,
+        ),
+    )
+    self.clock.set(55.0)
+    wedged_tok = _ControlledToken(60.0, self.clock, block=True)
+    self.addCleanup(wedged_tok.release.set)
+    with tracker.busy_scope() as set_wait:
+      self.clock.set(55.1)
+      set_wait(wedged_tok.block_until_ready)
+    self.assertTrue(wedged_tok.entered_wait.wait(timeout=5.0))
+
+    snap = tracker.idle_snapshot()
+    self.assertEqual(snap.current_sec, 0.0)
+    self.assertAlmostEqual(snap.total_sec, 15.0)
+
+    reads_before = self.clock.observer_reads()
+    wedged_tok.release.set()
+    self.clock.wait_for_observer_reads(reads_before + 1)
+    # Advance the clock before flush(next_phase="steady") so the phase flip
+    # advances `_free_at` past the open [60.0, 62.0]=2.0s warmup interval
+    # instead of leaking it into "steady".
+    self.clock.set(62.0)
+    self.assertEqual(tracker.flush(next_phase="steady"), (5.0,))
+
+    # 5. After flush(next_phase="steady"), steady starts cleanly at 0.0 from
+    # t=62.0; reset()/close() never regress totals.
+    self.clock.set(64.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True,
+            phase="steady",
+            current_sec=2.0,
+            total_sec=2.0,
+        ),
+    )
+    self.clock.set(65.0)
+    tracker.reset()
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True,
+            phase="steady",
+            current_sec=0.0,
+            total_sec=3.0,
+        ),
+    )
+    self.clock.set(68.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True,
+            phase="steady",
+            current_sec=3.0,
+            total_sec=6.0,
+        ),
+    )
+    tracker.close(wait=True)
+    self.clock.set(99.0)
+    self.assertEqual(
+        tracker.idle_snapshot(),
+        device_idle_tracker.IdleSnapshot(
+            armed=True,
+            phase="steady",
+            current_sec=0.0,
+            total_sec=6.0,
+        ),
+    )
+
+  def test_phase_transition_credits_pipelined_waits_and_holds_on_error(
+      self,
+  ) -> None:
+    tracker = device_idle_tracker.DeviceIdleTracker(
+        clock=self.clock, armed=False, initial_phase="warmup"
+    )
+    self.addCleanup(lambda: tracker.close(wait=False))
+
+    # Failed async computation before flush(next_phase="steady") must NOT flip
+    # the phase out of "warmup".
+    self.clock.set(1.0)
+    tracker.reset()
+    self.clock.set(2.0)
+    bad_tok = _ControlledToken(
+        2.5, self.clock, error=RuntimeError("warmup boom")
+    )
+    with tracker.busy_scope() as set_wait:
+      set_wait(bad_tok.block_until_ready)
+    with self.assertRaisesWithLiteralMatch(RuntimeError, "warmup boom"):
+      tracker.flush(next_phase="steady")
+    snap_after_err = tracker.idle_snapshot()
+    self.assertEqual(snap_after_err.phase, "warmup")
+    self.assertAlmostEqual(snap_after_err.total_sec, 1.0)
+
+    # Multi-microbatch warmup step (including a real gap + pipelined overlap)
+    # drains every queued token under "warmup" before flipping to "steady".
+    self.clock.set(3.0)
+    tracker.reset()
+    reads_before = self.clock.observer_reads()
+    self.clock.set(4.0)
+    tok_0 = _ControlledToken(4.5, self.clock)
+    with tracker.busy_scope() as set_wait:
+      set_wait(tok_0.block_until_ready)
+    self.clock.wait_for_observer_reads(reads_before + 1)
+
+    # Gap [4.5, 4.75] = 0.25s before tok_1, then tok_2 pipelines behind tok_1
+    # while tok_1 is still blocked on device.
+    self.clock.set(4.75)
+    tok_1 = _ControlledToken(5.0, self.clock, block=True)
+    self.addCleanup(tok_1.release.set)
+    with tracker.busy_scope() as set_wait:
+      set_wait(tok_1.block_until_ready)
+    self.assertTrue(tok_1.entered_wait.wait(timeout=5.0))
+
+    self.clock.set(4.85)
+    tok_2 = _ControlledToken(5.2, self.clock)
+    with tracker.busy_scope() as set_wait:
+      set_wait(tok_2.block_until_ready)
+
+    tok_1.release.set()
+    waits = tracker.flush(next_phase="steady")
+    self.assertLen(waits, 3)
+    self.assertAlmostEqual(waits[0], 1.0)
+    self.assertAlmostEqual(waits[1], 0.25)
+    self.assertAlmostEqual(waits[2], 0.0)
+
+    # Steady starts cleanly at 0.0 at t=5.2.
+    self.clock.set(6.7)
+    snap = tracker.idle_snapshot()
+    self.assertEqual(snap.phase, "steady")
+    self.assertAlmostEqual(snap.current_sec, 1.5)
+    self.assertAlmostEqual(snap.total_sec, 1.5)
+
+  def test_concurrent_scrapes_and_busy_scopes_never_regress_total(self) -> None:
+    tick_lock = threading.Lock()
+    now = [0.0]
+
+    def _tick_clock() -> float:
+      with tick_lock:
+        now[0] += 0.01
+        return now[0]
+
+    tracker = device_idle_tracker.DeviceIdleTracker(
+        clock=_tick_clock, armed=True, initial_phase="warmup"
+    )
+    self.addCleanup(lambda: tracker.close(wait=False))
+
+    stop = threading.Event()
+    regressions: list[tuple[str, float, float]] = []
+
+    def _scraper() -> None:
+      prev: dict[str, float] = {}
+      while not stop.is_set():
+        snap = tracker.idle_snapshot()
+        if snap.total_sec < prev.get(snap.phase, 0.0):
+          regressions.append((snap.phase, prev[snap.phase], snap.total_sec))
+        prev[snap.phase] = snap.total_sec
+
+    scraper_thread = threading.Thread(target=_scraper)
+    scraper_thread.start()
+    try:
+      for i in range(200):
+        if i == 100:
+          tracker.flush(next_phase="steady")
+        if i % 2 == 0:
+          with tracker.busy_scope():
+            pass
+        else:
+          with tracker.busy_scope() as set_wait:
+            set_wait(lambda: None)
+      tracker.flush(next_phase="steady")
+      tracker.reset()
+    finally:
+      stop.set()
+      scraper_thread.join(timeout=5.0)
+
+    self.assertEmpty(regressions)
+    tracker.close(wait=True)
+
+  def test_busy_scope_handoff_after_close_is_ignored_without_starting_thread(
+      self,
+  ) -> None:
+    self.clock.set(2.0)
+    tracker = device_idle_tracker.DeviceIdleTracker(
+        clock=self.clock, armed=True, initial_phase="warmup"
+    )
+    self.clock.set(5.0)
+    tracker.close(wait=True)
+    self.assertIsNone(tracker._thread)
+    frozen = tracker.idle_snapshot()
+    self.assertEqual(
+        frozen,
+        device_idle_tracker.IdleSnapshot(
+            armed=True,
+            phase="warmup",
+            current_sec=0.0,
+            total_sec=3.0,
+        ),
+    )
+
+    tok = _ControlledToken(9.0, self.clock, block=True)
+    self.addCleanup(tok.release.set)
+    self.clock.set(7.0)
+    with tracker.busy_scope() as set_wait:
+      set_wait(tok.block_until_ready)
+
+    self.assertFalse(tok.entered_wait.is_set())
+    self.assertIsNone(tracker._thread)
+    self.clock.set(12.0)
+    self.assertEqual(tracker.idle_snapshot(), frozen)
 
 
 if __name__ == "__main__":

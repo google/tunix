@@ -23,6 +23,7 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import numpy as np
 from tunix.common import configs
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
@@ -68,7 +69,7 @@ def _parallel_config(
   )
 
 
-class VllmSamplerTest(absltest.TestCase):
+class VllmSamplerTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -797,6 +798,174 @@ class VllmSamplerTest(absltest.TestCase):
     req = base_sampler_lib.SamplingRequest(prompt="test", max_tokens=32)
     vllm_params = sampler._build_vllm_params(req)
     self.assertEqual(vllm_params.max_tokens, 32)
+
+  def test_declared_capabilities(self):
+    self.assertIsInstance(self.sampler, base_sampler_lib.Sampler)
+    self.assertIs(self.sampler.supports_stop_strings, True)
+    self.assertIs(self.sampler.supports_sampling_overrides, True)
+    self.assertIs(self.sampler.routed_experts_excludes_last_token, True)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="stop_strings_passthrough",
+          config_overrides=dict(temperature=0.7, top_p=0.9),
+          req_overrides=dict(stop=("</function>", "STOP")),
+          expected_stop=["</function>", "STOP"],
+          expected_temperature=0.7,
+          expected_top_p=0.9,
+          expected_detokenize=True,
+          expected_include_stop=True,
+      ),
+      dict(
+          testcase_name="stop_strings_enable_detokenize_and_keep_include_stop",
+          config_overrides=dict(
+              temperature=0.7,
+              top_p=0.9,
+              rollout_vllm_sampling_kwargs={
+                  "stop": ["OLD"],
+                  "detokenize": False,
+                  "include_stop_str_in_output": False,
+              },
+          ),
+          req_overrides=dict(stop=("</function>",)),
+          expected_stop=["</function>"],
+          expected_temperature=0.7,
+          expected_top_p=0.9,
+          expected_detokenize=True,
+          expected_include_stop=True,
+      ),
+      dict(
+          testcase_name="empty_stop_tuple_clears_config_stop",
+          config_overrides=dict(
+              temperature=0.7,
+              top_p=0.9,
+              rollout_vllm_sampling_kwargs={
+                  "stop": ["OLD"],
+                  "detokenize": False,
+                  "include_stop_str_in_output": False,
+              },
+          ),
+          req_overrides=dict(stop=()),
+          expected_stop=[],
+          expected_temperature=0.7,
+          expected_top_p=0.9,
+          expected_detokenize=False,
+          expected_include_stop=False,
+      ),
+      dict(
+          testcase_name="temperature_override_takes_precedence",
+          config_overrides=dict(
+              temperature=0.7,
+              top_p=0.9,
+              rollout_vllm_sampling_kwargs={"temperature": 0.6},
+          ),
+          req_overrides=dict(temperature=0.3),
+          expected_stop=[],
+          expected_temperature=0.3,
+          expected_top_p=0.9,
+          expected_detokenize=True,
+          expected_include_stop=True,
+      ),
+      dict(
+          testcase_name="temperature_zero_greedy_override",
+          config_overrides=dict(temperature=0.7, top_p=0.9),
+          req_overrides=dict(temperature=0.0),
+          expected_stop=[],
+          expected_temperature=0.0,
+          expected_top_p=1.0,
+          expected_detokenize=True,
+          expected_include_stop=True,
+      ),
+      dict(
+          testcase_name="top_p_override_takes_precedence",
+          config_overrides=dict(
+              temperature=0.7,
+              top_p=0.95,
+              rollout_vllm_sampling_kwargs={"top_p": 0.9},
+          ),
+          req_overrides=dict(top_p=0.6),
+          expected_stop=[],
+          expected_temperature=0.7,
+          expected_top_p=0.6,
+          expected_detokenize=True,
+          expected_include_stop=True,
+      ),
+      dict(
+          testcase_name="combined_eval_overrides",
+          config_overrides=dict(temperature=0.9, top_p=0.95),
+          req_overrides=dict(stop=("END",), temperature=0.4, top_p=0.85),
+          expected_stop=["END"],
+          expected_temperature=0.4,
+          expected_top_p=0.85,
+          expected_detokenize=True,
+          expected_include_stop=True,
+      ),
+  )
+  def test_build_vllm_params_per_request_overrides(
+      self,
+      config_overrides,
+      req_overrides,
+      expected_stop,
+      expected_temperature,
+      expected_top_p,
+      expected_detokenize,
+      expected_include_stop,
+  ):
+    sampler = vllm_sampler.VllmSampler(
+        server_id="req_overrides",
+        config=_config(**config_overrides),
+    )
+    req = base_sampler_lib.SamplingRequest(prompt="test", **req_overrides)
+    vllm_params = sampler._build_vllm_params(req)
+    self.assertEqual(vllm_params.stop, expected_stop)
+    self.assertAlmostEqual(vllm_params.temperature, expected_temperature)
+    self.assertAlmostEqual(vllm_params.top_p, expected_top_p)
+    self.assertIs(vllm_params.detokenize, expected_detokenize)
+    self.assertIs(vllm_params.include_stop_str_in_output, expected_include_stop)
+
+  def test_sample_forwards_heterogeneous_per_request_overrides(self):
+    captured_params = {}
+
+    async def mock_generate_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, data_parallel_rank
+      captured_params[request_id] = sampling_params
+      yield SimpleNamespace(
+          outputs=[
+              SimpleNamespace(
+                  text="ok",
+                  token_ids=[1],
+                  finish_reason="stop",
+                  logprobs=None,
+              )
+          ]
+      )
+
+    self.mock_engine.generate.side_effect = mock_generate_stream
+    reqs = [
+        base_sampler_lib.SamplingRequest(
+            request_id="eval_greedy",
+            prompt="p1",
+            stop=("END",),
+            temperature=0.0,
+        ),
+        base_sampler_lib.SamplingRequest(
+            request_id="eval_sampled",
+            prompt="p2",
+            stop=("</tool>", "STOP"),
+            temperature=0.4,
+            top_p=0.8,
+        ),
+    ]
+    asyncio.run(self.sampler.sample(reqs))
+    self.assertEqual(captured_params["eval_greedy"].stop, ["END"])
+    self.assertEqual(captured_params["eval_greedy"].temperature, 0.0)
+    self.assertTrue(captured_params["eval_greedy"].include_stop_str_in_output)
+    self.assertEqual(captured_params["eval_sampled"].stop, ["</tool>", "STOP"])
+    self.assertAlmostEqual(captured_params["eval_sampled"].temperature, 0.4)
+    self.assertAlmostEqual(captured_params["eval_sampled"].top_p, 0.8)
+    self.assertTrue(captured_params["eval_sampled"].include_stop_str_in_output)
 
   def test_pre_weight_sync_forwards_free_kv_cache_and_tracks_transfer_status(
       self,

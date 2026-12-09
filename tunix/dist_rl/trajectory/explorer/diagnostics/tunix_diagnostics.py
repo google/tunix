@@ -67,7 +67,7 @@ class TunixDiagnostics(
 ):
   """Diagnostics for Tunix RL trajectories (`TunixTrajectory`).
 
-  Columns (all but `logp_mean` and `logp_min` are hidden):
+  Columns (all but `valid`, `logp_mean` and `logp_min` are hidden):
     masked_out: Whether the overlong filter zeroed the trajectory's training
       masks; null until the episode is post-processed.
     prompt_id: The prompt the rollout answered; the rollouts of a prompt form
@@ -87,7 +87,12 @@ class TunixDiagnostics(
       trainable tokens (unless `trainable_tokens` is null), and its reward is
       set and finite. The checks mirror the trainer's
       `agent_types.is_valid_trajectory_dict` and finite-reward mask in
-      `payload_builder.create_trainer_payloads`. Never null.
+      `payload_builder.create_trainer_payloads`. Never null. It judges the
+      rollout alone, so it does not show that the trainer's loss leaves out
+      the tokens whose logprobs are not finite, nor that, with any advantage
+      estimator but `gae` (PPO's default), the trainer trains on no rollout of
+      a prompt group with fewer than
+      `advantages.MIN_VALID_TRAJECTORIES_FOR_ADVANTAGE` (2) valid rollouts.
     logp_mean: The mean of the rollout's finite logprobs at mask 1: those of
       the agent steps that report logprobs, every token of a step without
       masks; null if there is none.
@@ -117,7 +122,6 @@ class TunixDiagnostics(
       "masked_out",
       "prompt_id",
       "trainable_tokens",
-      "valid",
       "logp_tokens",
       "nonfinite_logp",
       "misaligned_logp_steps",

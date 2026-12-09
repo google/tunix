@@ -375,6 +375,11 @@ class LLMEngine:
     sampled_tokens = np.asarray(output.sampled_tokens)
     logits = None if output.logits is None else np.asarray(output.logits)
     logprobs = None if output.logprobs is None else np.asarray(output.logprobs)
+    top_token_ids, top_logprobs = output.top_token_ids, output.top_logprobs
+    if top_token_ids is not None:
+      top_token_ids = np.asarray(top_token_ids)
+    if top_logprobs is not None:
+      top_logprobs = np.asarray(top_logprobs)
 
     completed_reqs: list[request_lib.RequestState] = []
     for r, (coordinator, (scheduled, distribution)) in enumerate(
@@ -387,6 +392,8 @@ class LLMEngine:
           sampled_tokens[row_slice],
           None if logits is None else logits[row_slice],
           None if logprobs is None else logprobs[row_slice],
+          None if top_token_ids is None else top_token_ids[row_slice],
+          None if top_logprobs is None else top_logprobs[row_slice],
       )
       completed_reqs.extend(finished)
 
