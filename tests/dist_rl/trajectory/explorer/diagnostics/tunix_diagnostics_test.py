@@ -95,6 +95,7 @@ class TunixDiagnosticsTest(parameterized.TestCase):
         {
             "masked_out": False,
             "prompt_id": "p_1",
+            "group_index": 2,
             "trainable_tokens": 2,
             "valid": True,
             "logp_mean": -0.35,
@@ -111,6 +112,7 @@ class TunixDiagnosticsTest(parameterized.TestCase):
         {
             "masked_out": None,
             "prompt_id": None,
+            "group_index": 0,
             "trainable_tokens": None,
             "valid": False,
             "logp_mean": None,
@@ -121,13 +123,68 @@ class TunixDiagnosticsTest(parameterized.TestCase):
         },
     )
 
-  def test_show_header_prints_the_validity_and_the_logprobs(self) -> None:
+  def test_show_header_prints_the_group_validity_and_logprobs(self) -> None:
     values = self.diagnostics.extract(_VALID_TRAJECTORY)
 
     self.assertEqual(
         list(self.diagnostics.format_show_header(values)),
-        ["valid: True", "logp_mean: -0.35", "logp_min: -0.5"],
+        [
+            "prompt_id: p_1",
+            "group_index: 2",
+            "valid: True",
+            "logp_mean: -0.35",
+            "logp_min: -0.5",
+            "logp_finite: 2/2",
+        ],
     )
+
+  def test_show_header_of_a_rollout_without_logprobs(self) -> None:
+    values = self.diagnostics.extract(
+        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY
+    )
+
+    self.assertEqual(
+        list(self.diagnostics.format_show_header(values)),
+        [
+            "prompt_id: -",
+            "group_index: 0",
+            "valid: False",
+            "logp_mean: -",
+            "logp_min: -",
+            "logp_finite: -",
+        ],
+    )
+
+  @parameterized.named_parameters(
+      (
+          "non_finite_logprobs",
+          [([1, 1, 1], [-1.0, float("nan"), float("-inf")])],
+          "logp_finite: 1/3",
+      ),
+      (
+          "a_misaligned_step",
+          [([1, 1], [-1.0]), ([1], [-2.0])],
+          "logp_finite: 1/1 (1 misaligned step)",
+      ),
+      (
+          "misaligned_steps",
+          [([1, 1], [-1.0]), ([1], [-2.0, -1.0])],
+          "logp_finite: 0/0 (2 misaligned steps)",
+      ),
+  )
+  def test_show_header_counts_the_finite_logprobs(
+      self,
+      steps: list[tuple[list[int], list[float]]],
+      line: str,
+  ) -> None:
+    trajectory = _VALID_TRAJECTORY.model_copy(
+        update={"steps": [_agent_step(masks, lps) for masks, lps in steps]}
+    )
+
+    header = self.diagnostics.format_show_header(
+        self.diagnostics.extract(trajectory)
+    )
+    self.assertEqual(header[-1], line)
 
   @parameterized.named_parameters(
       ("succeeded", _VALID_TRAJECTORY),

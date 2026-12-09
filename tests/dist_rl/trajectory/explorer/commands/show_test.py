@@ -67,7 +67,6 @@ class ShowTest(absltest.TestCase):
     self.assertEqual(exit_code, 0)
     expected = textwrap.dedent("""\
         Trajectory traj_1002
-        Session: -
         Agent: agent_v2 2.0
         Status: -
         Reward: -
@@ -247,12 +246,15 @@ class ShowTest(absltest.TestCase):
     header = out.split("\n\n", maxsplit=1)[0].splitlines()
     # `masked_out` is a hidden column.
     self.assertEqual(
-        header[-4:],
+        header[-7:],
         [
             "Tokens: 150 (100+50)",
+            "prompt_id: p_1",
+            "group_index: 2",
             "valid: True",
             "logp_mean: -0.35",
             "logp_min: -0.5",
+            "logp_finite: 2/2",
         ],
     )
 

@@ -86,10 +86,10 @@ trajectory-explore --store file --root_dir /tmp/tx_smoke --run_id run_95d297b1 \
   show --trajectory_id t_atif t_atif_2
 ```
 
-For each trajectory, `show` prints a header (session, agent, status, reward,
-steps and tokens, plus `valid`, `logp_mean` and `logp_min` for Tunix rollouts),
-then every step with its message, reasoning, tool calls and observations, and
-finally the sequence of tool calls.
+For each trajectory, `show` prints a header (agent, status, reward, steps and
+tokens, plus `prompt_id`, `group_index`, `valid`, `logp_mean`, `logp_min` and
+`logp_finite` for Tunix rollouts), then every step with its message, reasoning,
+tool calls and observations, and finally the sequence of tool calls.
 
 -   `--trajectory_id` takes one or more IDs, separated by spaces or commas.
 -   `--max_chars` (default 200) cuts long texts to that many characters; `0`
@@ -120,8 +120,10 @@ log-probability of the tokens that the policy sampled.
 A condition has the form `COLUMN OP VALUE`:
 
 -   **`COLUMN`** is a field of the records that `--json summary` prints, such
-    as `status`, `total_reward`, `steps_agent` or `num_tool_calls`. Fields with
-    a prefix, such as `tunix__prompt_id`, also work without it: `prompt_id`.
+    as `status`, `total_reward`, `steps_agent`, `num_tool_calls` or
+    `num_repeat_tool_calls` (calls identical to the one just before them).
+    Fields with a prefix, such as `tunix__prompt_id`, also work without it:
+    `prompt_id`.
 -   **`OP`** is `=`, `!=`, `<`, `<=`, `>` or `>=`.
 -   **`VALUE`** is a number, `true` or `false`, or text, depending on the column.
 

@@ -14,7 +14,7 @@
 
 """Unit tests for trajectory statistics derivation."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
 from typing import Any, ClassVar
 
@@ -264,7 +264,27 @@ class TokenCountsTest(parameterized.TestCase):
     )
 
 
-class ToolCallsTest(absltest.TestCase):
+def _tool_calling_trajectory(
+    calls_per_step: Sequence[Sequence[tuple[str, Mapping[str, int]]]],
+) -> trajectory_lib.Trajectory[trajectory_lib.Step]:
+  """Builds a trajectory of agent steps making the given `(name, args)` calls."""
+  steps = []
+  for step_id, calls in enumerate(calls_per_step, start=1):
+    tool_calls = [
+        trajectory_lib.ToolCall(
+            tool_call_id=f"{step_id}_{i}",
+            function_name=name,
+            arguments=dict(arguments),
+        )
+        for i, (name, arguments) in enumerate(calls)
+    ]
+    steps.append(
+        _step(step_id, trajectory_lib.Source.AGENT, tool_calls=tool_calls)
+    )
+  return _trajectory(steps)
+
+
+class ToolCallsTest(parameterized.TestCase):
 
   def test_sequence_follows_invocation_order(self) -> None:
     trajectory = _trajectory([
@@ -290,6 +310,31 @@ class ToolCallsTest(absltest.TestCase):
     ).tool_call_names
 
     self.assertEqual(names, ("b", "a", "b"))
+
+  @parameterized.named_parameters(
+      ("no_calls", [], 0),
+      ("different_arguments", [[("a", {"x": 1}), ("a", {"x": 2})]], 0),
+      ("different_functions", [[("a", {"x": 1}), ("b", {"x": 1})]], 0),
+      ("same_call_twice_in_one_step", [[("a", {"x": 1}), ("a", {"x": 1})]], 1),
+      (
+          "same_call_in_consecutive_steps",
+          [[("a", {"x": 1})], [("a", {"x": 1})]],
+          1,
+      ),
+      ("same_call_three_times", [[("a", {}), ("a", {}), ("a", {})]], 2),
+      ("interrupted_run", [[("a", {}), ("a", {}), ("b", {}), ("a", {})]], 1),
+  )
+  def test_repeats_are_calls_identical_to_the_previous_call(
+      self,
+      calls_per_step: Sequence[Sequence[tuple[str, Mapping[str, int]]]],
+      expected: int,
+  ) -> None:
+    trajectory = _tool_calling_trajectory(calls_per_step)
+
+    stats = stats_lib.TrajectoryStats.from_trajectory(trajectory)
+
+    self.assertEqual(stats.num_repeat_tool_calls, expected)
+    self.assertEqual(stats.to_row()["num_repeat_tool_calls"], expected)
 
 
 class OutcomeTest(parameterized.TestCase):
@@ -430,6 +475,7 @@ class RunStatsTest(parameterized.TestCase):
     self.assertEqual(reported["tokens_prompt"].item(), 5)
     self.assertEqual(reported["tokens_completion"].item(), 2)
     self.assertEqual(reported["num_tool_calls"].item(), 2)
+    self.assertEqual(reported["num_repeat_tool_calls"].item(), 0)
 
     # Unreported quantities are nulls, not zeros; counts are always reported.
     unreported = run.df.loc[run.df.trajectory_id == "traj_2"]
@@ -697,6 +743,7 @@ class JsonDictTest(absltest.TestCase):
             },
             "tokens": None,
             "tool_call_names": [],
+            "num_repeat_tool_calls": 0,
             "schema_stats": {},
         },
     )
@@ -759,6 +806,7 @@ class JsonDictTest(absltest.TestCase):
                 "total": 610,
             },
             "tool_call_names": ["find_files"],
+            "num_repeat_tool_calls": 0,
             "schema_stats": {},
         },
     )
@@ -1108,16 +1156,19 @@ class MetadataFrameTest(absltest.TestCase):
             "total_reward",
             "tunix__masked_out",
             "tunix__prompt_id",
+            "tunix__group_index",
         ],
     )
     self.assertEqual(
-        frame.dtypes.astype(str).tolist()[3:], ["boolean", "string"]
+        frame.dtypes.astype(str).tolist()[3:], ["boolean", "string", "Int64"]
     )
     self.assertTrue(frame["tunix__masked_out"].iloc[0])
     self.assertEqual(frame["tunix__prompt_id"].iloc[0], "p_1")
+    self.assertEqual(frame["tunix__group_index"].iloc[0], 0)
     # The base ATIF trajectory is not a Tunix one: its Tunix columns are null.
     self.assertEqual(frame["tunix__masked_out"].isna().tolist(), [False, True])
     self.assertEqual(frame["tunix__prompt_id"].isna().tolist(), [False, True])
+    self.assertEqual(frame["tunix__group_index"].isna().tolist(), [False, True])
 
   def test_no_records_give_an_empty_frame_with_the_columns(self) -> None:
     diagnostics = (_TUNIX_DIAGNOSTICS,)
