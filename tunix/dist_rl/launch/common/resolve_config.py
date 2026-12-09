@@ -1852,6 +1852,38 @@ def _validate_dist_invariants(
         f"{common_datatypes.WeightSyncMode.RAIDEN.value!r}, got"
         f" {ws['mode']!r}."
     )
+  dispatch_during_sync = ws["dispatch_during_sync"]
+  if not isinstance(dispatch_during_sync, bool):
+    raise TypeError(
+        "weight_sync_config.dispatch_during_sync must be a bool, got"
+        f" {dispatch_during_sync!r}."
+    )
+  if dispatch_during_sync:
+    if int(grpo["off_policy_steps"]) <= 0:
+      raise ValueError(
+          "weight_sync_config.dispatch_during_sync=true requires"
+          " agentic_grpo_config.off_policy_steps > 0: an on-policy step waits"
+          " for its weight sync round to commit."
+      )
+    completion_order = (
+        dist_rl_datatypes.GroupOrder.TRAJECTORY_COMPLETION.value
+    )
+    if grpo["trajectory_group_order"] != completion_order:
+      raise ValueError(
+          "weight_sync_config.dispatch_during_sync=true requires"
+          " agentic_grpo_config.trajectory_group_order="
+          f"{completion_order!r}, got {grpo['trajectory_group_order']!r}."
+      )
+    # Without in-flight updates every round first drains the rollouts in
+    # flight, including the ones just dispatched during it.
+    if (
+        ws["mode"] != common_datatypes.WeightSyncMode.NONE.value
+        and not ws["in_flight_weight_updates"]
+    ):
+      raise ValueError(
+          "weight_sync_config.dispatch_during_sync=true requires"
+          " weight_sync_config.in_flight_weight_updates=true."
+      )
   if ws["mode"] == common_datatypes.WeightSyncMode.BASIC.value:
     rollout_engine = hp.config["rollout_engine"]
     if rollout_engine != "inprocess_vllm":

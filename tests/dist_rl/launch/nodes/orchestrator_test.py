@@ -1414,6 +1414,7 @@ class ProgramTest(absltest.TestCase):
     self.assertIsNone(program.max_version_span)
     self.assertEqual(program.group_order, rl_program.GroupOrder.PROMPT_ARRIVAL)
     self.assertTrue(program.sync_weights)
+    self.assertFalse(program.dispatch_during_weight_sync)
     self.assertFalse(program.precompile_trainer)
     self.assertTrue(program._rollout_returns_routed_experts)
     self.assertEqual(program.algo_config.temperature, 0.5)
@@ -1422,6 +1423,9 @@ class ProgramTest(absltest.TestCase):
         "agentic_grpo_config.off_policy_steps=1",
         "agentic_grpo_config.max_version_span=2",
         "agentic_grpo_config.trajectory_group_order=trajectory_completion",
+        "weight_sync_config.mode=in_memory",
+        "weight_sync_config.in_flight_weight_updates=true",
+        "weight_sync_config.dispatch_during_sync=true",
     )
     program_span = self._build_program(hp_span, reward_fns=[])
     self.addCleanup(program_span.close)
@@ -1429,6 +1433,7 @@ class ProgramTest(absltest.TestCase):
     self.assertEqual(
         program_span.group_order, rl_program.GroupOrder.TRAJECTORY_COMPLETION
     )
+    self.assertTrue(program_span.dispatch_during_weight_sync)
 
   def test_trajectory_logs_follow_the_metrics_logging_options(self):
     artifact_root = self.create_tempdir().full_path
