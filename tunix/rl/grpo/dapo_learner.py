@@ -13,14 +13,11 @@
 # limitations under the License.
 """Helper functions for GRPO Trainer."""
 
-import dataclasses
-import functools
-import typing
-from typing import Any, Dict, List, Optional, Sequence
-import warnings
+from typing import Any, Dict, List, Sequence
 from absl import logging
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import rl_learner
+from tunix.rl.algo import algorithm_config as algo_config_lib
 from tunix.rl.grpo import grpo_learner as grpo_learner_lib
 from tunix.utils import compat
 
@@ -28,142 +25,8 @@ TrainingInputT = rl_learner.TrainingInputT
 RewardFn = rl_learner.RewardFn
 MetricFn = rl_learner.MetricFn
 
-
-@dataclasses.dataclass(kw_only=True)
-class DAPOConfig(grpo_learner_lib.GRPOConfig):
-  """Configuration for DAPO.
-
-  Attributes:
-   algo_variant: The algorithm variant to use.
-   advantage_estimator: The advantage estimator to use.
-   policy_loss_fn: The policy loss function to use.
-   loss_agg_mode: The aggregation mode for the loss function.
-   loss_algo: The loss algorithm to use. To be deprecated.
-   num_generations: The number of times the policy generates multiple responses
-     for a given prompt within a single training step. This corresponds to 'G'
-     in Algorithm 1 in the paper. A higher value means more samples are used to
-     compute relative advantages.
-   num_iterations: The number of iterations per batch (𝜇 in GRPO algo 1).
-   beta: The coefficient for the KL divergence penalty (𝛽) in the GRPO loss
-     function. This term prevents policy updates from deviating too far from the
-     reference model. A value of 0.0 means no KL penalty is applied. Always 0.0
-     for DAPO.
-   epsilon: Epsilon value for clipping (𝜀 in GRPO loss in paper). Similar to
-     PPO, it ensures stable updates.
-   epsilon_high: Epsilon value for upper bound clipping.
-   drop_zero_variance_groups: Whether to drop prompt groups whose rewards tie
-     and sample replacement prompts (DAPO's dynamic sampling). On by default for
-     DAPO. Applied by the distributed `StandardRLProgram`; `DAPOLearner` does
-     not apply it yet.
-   max_consecutive_filtered_groups: Raise `RuntimeError` after this many
-     consecutive groups are dropped by `drop_zero_variance_groups`. `None`
-     disables the guard.
-   overlong_buffer: The overlong buffer to use for overlong reward shaping.
-   References: - DAPO:
-     https://arxiv.org/pdf/2503.14476
-  """
-
-  algo_variant: str = "dapo"
-  advantage_estimator: str = "grpo"
-  policy_loss_fn: str = "grpo"
-  loss_agg_mode: str = "token-mean"
-  reward_mode: str = "reward_fn"
-  num_generations: int = 2
-  num_iterations: int = 1
-  beta: float = 0.0  # No KL term.
-  epsilon: float = 0.2
-  epsilon_high: float = 0.28  # Clip higher
-  # TODO(sizhi): Drop zero-variance groups in `DAPOLearner` too.
-  drop_zero_variance_groups: bool = True
-  max_consecutive_filtered_groups: int | None = None
-  overlong_buffer: Optional[Dict[str, Any]] = dataclasses.field(
-      default_factory=lambda: {
-          "enable": True,
-          "overlong_buffer_length": 4096,  # Threshold before penalties apply.
-          "overlong_buffer_penalty": 1.0,
-          "max_response_length": 20480,  # Hard maximum generation length.
-      }
-  )
-
-  if typing.TYPE_CHECKING:
-    # Type-checker-only alias so legacy `DAPOConfig(dynamic_sampling=...)` and
-    # `cfg.dynamic_sampling` type-check without adding a runtime dataclass field
-    # or `InitVar` (which breaks `dataclasses.replace`).
-    dynamic_sampling: bool = True
-  else:
-
-    @property
-    def dynamic_sampling(self) -> bool:
-      """Deprecated alias for `drop_zero_variance_groups`."""
-      warnings.warn(
-          "DAPOConfig.dynamic_sampling is deprecated; use"
-          " drop_zero_variance_groups instead.",
-          DeprecationWarning,
-          stacklevel=2,
-      )
-      return self.drop_zero_variance_groups
-
-  def __post_init__(self):
-    if self.beta != 0.0:
-      raise ValueError(
-          "DAPO does not use a KL penalty, so beta must be 0.0. Received:"
-          f" {self.beta}"
-      )
-    if self.epsilon_high < self.epsilon:
-      raise ValueError("epsilon_high must be greater than or equal to epsilon.")
-
-    if self.overlong_buffer is not None and self.overlong_buffer.get("enable"):
-      buffer = self.overlong_buffer
-      required = [
-          "overlong_buffer_length",
-          "overlong_buffer_penalty",
-          "max_response_length",
-      ]
-
-      missing = [k for k in required if buffer.get(k) is None]
-      if missing:
-        raise ValueError(f"overlong_buffer is enabled but missing: {missing}")
-
-      if buffer["overlong_buffer_penalty"] < 0:
-        raise ValueError("overlong_buffer_penalty must be non-negative.")
-
-      if buffer["overlong_buffer_length"] <= 0:
-        raise ValueError("overlong_buffer_length must be positive.")
-
-      if buffer["max_response_length"] <= 0:
-        raise ValueError("max_response_length must be positive.")
-
-    super().__post_init__()
-
-
-def _alias_dynamic_sampling_init(init_fn):
-  """Preserves deprecated `dynamic_sampling` keyword on `DAPOConfig`."""
-
-  @functools.wraps(init_fn)
-  def _wrapped(self, *args, **kwargs):
-    if "dynamic_sampling" in kwargs:
-      if "drop_zero_variance_groups" in kwargs:
-        raise ValueError(
-            "Cannot specify both 'drop_zero_variance_groups' and"
-            " 'dynamic_sampling'. Please use 'drop_zero_variance_groups' only."
-        )
-      warnings.warn(
-          "DAPOConfig(dynamic_sampling=...) is deprecated; use"
-          " drop_zero_variance_groups instead.",
-          DeprecationWarning,
-          stacklevel=2,
-      )
-      kwargs["drop_zero_variance_groups"] = kwargs.pop("dynamic_sampling")
-    return init_fn(self, *args, **kwargs)
-
-  return _wrapped
-
-
-setattr(
-    DAPOConfig,
-    "__init__",
-    _alias_dynamic_sampling_init(DAPOConfig.__init__),
-)
+# Re-export the canonical `DAPOConfig` for backward compatibility.
+DAPOConfig = algo_config_lib.DAPOConfig
 
 
 def reward_shaping(

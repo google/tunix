@@ -471,5 +471,23 @@ class AlgorithmConfigTest(parameterized.TestCase):
     self.assertEqual(out.metrics, {"clipfrac": 0.25})
     self.assertAlmostEqual(out.token_denom, 2.0)
 
+  def test_dapo_config_defaults_and_validation(self):
+    cfg = algorithm_config.DAPOConfig()
+    self.assertEqual(cfg.algo_variant, "dapo")
+    self.assertEqual(cfg.loss_agg_mode, "token-mean")
+    self.assertEqual(cfg.beta, 0.0)
+    self.assertTrue(cfg.drop_zero_variance_groups)
+    with self.assertRaisesRegex(ValueError, "beta must be 0.0"):
+      algorithm_config.DAPOConfig(beta=0.1)
+
+  def test_drgrpo_config_defaults(self):
+    cfg = algorithm_config.DrGRPOConfig(num_generations=4, beta=0.05)
+    self.assertEqual(cfg.algo_variant, "drgrpo")
+    self.assertEqual(cfg.advantage_estimator, "drgrpo")
+    self.assertEqual(cfg.loss_agg_mode, "sequence-mean-token-scale")
+    self.assertEqual(cfg.num_generations, 4)
+    self.assertEqual(cfg.beta, 0.05)
+
+
 if __name__ == "__main__":
   absltest.main()
