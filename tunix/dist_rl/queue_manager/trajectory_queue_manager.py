@@ -39,7 +39,7 @@ import time
 from typing import Any, Deque, Dict, Generic, Optional, Tuple, TypeVar
 
 from tunix.dist_rl.common import datatypes
-from tunix.rl.agentic.queue_manager import group_queue_manager
+from tunix.rl.infra.queue import group_queue_manager
 
 _T = TypeVar("_T")
 TrajectoryItem = datatypes.TrajectoryItem

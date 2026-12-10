@@ -22,12 +22,12 @@ from typing import Sequence
 
 from transformers import AutoConfig  # pylint: disable=g-importing-member
 from transformers import AutoTokenizer  # pylint: disable=g-importing-member
-from tunix.dist_rl.common import test_utils as mocks
 from tunix.dist_rl.distributed.runtime.context import ProcessContext  # pylint: disable=g-importing-member
 from tunix.dist_rl.rollout import inprocess_vllm_sampler as inprocess_sampler_lib
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import rollout_worker
+from tunix.tests.rl import test_utils as mocks
 
 
 def main(argv: Sequence[str], context: ProcessContext | None) -> None:

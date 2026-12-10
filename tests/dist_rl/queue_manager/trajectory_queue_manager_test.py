@@ -20,7 +20,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.queue_manager import trajectory_queue_manager
-from tunix.rl.agentic.queue_manager import group_queue_manager
+from tunix.rl.infra.queue import group_queue_manager
 
 
 def _token_traj(

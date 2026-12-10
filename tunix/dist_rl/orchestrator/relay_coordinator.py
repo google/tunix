@@ -31,7 +31,6 @@ import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import rl_engine_interface
-from tunix.dist_rl.orchestrator import step_telemetry
 
 
 def validate_batch_config(batch_config: batch_assembly.BatchConfig) -> None:
@@ -226,19 +225,19 @@ class RelayCoordinator:
       assembler: batch_assembly.BatchAssembler[datatypes.RLTrainerPayload],
       lock: threading.Lock,
       payloads: list[datatypes.RLTrainerPayload] | None,
-      step_times: step_telemetry.StepTimes,
-  ) -> AsyncIterator[tuple[batch_assembly.AssembledBatch, float]]:
+  ) -> AsyncIterator[tuple[batch_assembly.AssembledBatch, float, float]]:
     """Runs two-phase `ingest -> plan -> fetch -> pack -> release` per chunk.
 
     Args:
       assembler: Two-phase `BatchAssembler` configured with `RoutedExpertsSpec`.
       lock: Mutex serializing `assembler` access across background threads.
       payloads: One group's payloads (or `None` to flush buffered tails).
-      step_times: Step telemetry accumulator for `routed_experts_fetch_time`.
 
     Yields:
-      `(mb, pack_dt)` where `mb` is the packed `AssembledBatch` and `pack_dt`
-      is CPU planning + packing time in seconds.
+      `(mb, pack_dt, fetch_dt)` where `mb` is the packed `AssembledBatch`,
+      `pack_dt` is CPU planning + packing time in seconds, and `fetch_dt` is
+      MoE routed-experts fetch time in seconds (`0.0` when `plan.refs` is
+      empty).
     """
     assert self._engine is not None
     is_tail_flush = payloads is None
@@ -267,11 +266,12 @@ class RelayCoordinator:
         break
       fetched: dict[datatypes.RoutedExpertsRef, np.ndarray] = {}
       failed_refs: frozenset[datatypes.RoutedExpertsRef] = frozenset()
+      fetch_dt = 0.0
       try:
         if plan.refs:
           fetch_start = time.monotonic()
           fetch_result = await self._engine.fetch_routed_experts(plan.refs)
-          step_times.routed_experts_fetch_time += time.monotonic() - fetch_start
+          fetch_dt = time.monotonic() - fetch_start
           fetched = fetch_result.fetched
           failed_refs = fetch_result.failed_refs
           if failed_refs:
@@ -302,7 +302,7 @@ class RelayCoordinator:
         if plan.refs:
           self.enqueue_release(plan.refs)
       del plan
-      yield ready.pop(), pack_dt
+      yield ready.pop(), pack_dt, fetch_dt
 
   async def log_staging_metrics(
       self,

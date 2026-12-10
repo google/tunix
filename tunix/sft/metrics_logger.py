@@ -241,7 +241,7 @@ class Mode(str, enum.Enum):
 
 def _calculate_geometric_mean(x: np.ndarray) -> np.ndarray:
   """Calculates geometric mean of a batch of values."""
-  return np.exp(np.mean(np.log(x)))
+  return np.exp(np.mean(np.log(x)))  # pyrefly: ignore[bad-return]
 
 
 # Mirrors `tunix.sft.utils._WEIGHTED_METRIC_FIELDS` / `WeightedMetricLike`

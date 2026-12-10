@@ -21,6 +21,7 @@ import jax
 from jax.experimental import pallas as pl
 import jax.numpy as jnp
 import numpy as np
+from tunix.experimental.zero_tim_kernel import fused_tiles
 from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import padded_matmul
 from tunix.experimental.zero_tim_kernel import pallas_matmul
@@ -83,6 +84,115 @@ class ExtentsTest(parameterized.TestCase):
     self.assertIsNone(
         padded_matmul.wide_n_tiles(128, 2560, 1216, (128, 128, 256))
     )
+
+  @parameterized.named_parameters(
+      ("o_proj_decode_m8", 8, 1024, 4096, (8, 1024, 256, 4)),
+      ("o_proj_decode_m128", 128, 1024, 4096, (128, 1024, 256, 4)),
+      ("o_proj_m256", 256, 1024, 4096, (256, 1024, 256, 4)),
+      # m = 400 rounds up to mp = 512 (mp % 512 == 0) with no extra padding.
+      ("o_proj_m400_mp512", 400, 1024, 4096, (512, 1024, 256, 4)),
+      ("o_proj_cm_block_m512", 512, 1024, 4096, (512, 1024, 256, 4)),
+      # m = 768 (mp = 768 % 512 != 0) keeps bm = 256 to avoid over-padding.
+      ("o_proj_m768_keeps_bm256", 768, 1024, 4096, (256, 1024, 256, 4)),
+      ("o_proj_train_m4096", 4096, 1024, 4096, (512, 1024, 256, 4)),
+      ("down_proj_decode_m8", 8, 3072, 4096, (8, 1024, 256, 4)),
+      ("down_proj_cm_block_m512", 512, 3072, 4096, (512, 1024, 256, 4)),
+      ("down_proj_train_m4096", 4096, 3072, 4096, (512, 1024, 256, 4)),
+      # K = 512 = 2 * 256 halves k_steps to 2; K = 768 = 3 * 256 halves to 1.
+      ("k512_ks2", 1024, 512, 4096, (512, 1024, 256, 2)),
+      ("k768_ks1", 1024, 768, 4096, (512, 1024, 256, 1)),
+      # Single N tile at m = 512 keeps bm = 256 so both TensorCores have work;
+      # at m = 1024 two row blocks keep both TensorCores busy with bm = 512.
+      ("megacore_m512_n1024", 512, 1024, 1024, (256, 1024, 256, 4)),
+      ("megacore_m1024_n1024", 1024, 1024, 1024, (512, 1024, 256, 4)),
+  )
+  def test_matmul_tiles_qwen8b(self, m, k, n, want):
+    self.assertEqual(
+        padded_matmul.matmul_tiles(
+            m, k, n, contract=_contract("qwen8b"), interpret=True
+        ),
+        want,
+    )
+
+  def test_matmul_tiles_wide_n_override_and_device_spec(self):
+    # wide_n_tiles shape (qwen4b, n=2432 -> np=2560, bn=1280).
+    self.assertEqual(
+        padded_matmul.matmul_tiles(
+            1024, 2560, 2432, contract=_contract("qwen4b"), interpret=True
+        ),
+        (512, 1280, 128, 4),
+    )
+    # m = 384 (mp % 256 != 0) keeps bm = 128 rather than over-padding to 512.
+    self.assertEqual(
+        padded_matmul.matmul_tiles(
+            384, 2560, 2432, contract=_contract("qwen4b"), interpret=True
+        ),
+        (128, 1280, 128, 4),
+    )
+    # Non-contract tile override (block_n=512) skips tile promotion.
+    self.assertEqual(
+        padded_matmul.matmul_tiles(
+            4096,
+            3072,
+            4096,
+            contract=_contract("qwen8b"),
+            block_n=512,
+            interpret=True,
+        ),
+        (128, 512, 256, 1),
+    )
+    # Tight VMEM capacity falls back to default policy tiles and ks=1.
+    tiny = fused_tiles.DeviceSpec(vmem_bytes=1 << 20, num_cores=2)
+    with mock.patch.object(fused_tiles, "device_spec", return_value=tiny):
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              4096, 3072, 4096, contract=_contract("qwen8b"), interpret=True
+          ),
+          (256, 1024, 256, 1),
+      )
+    # Plans exceeding the default 16 MiB scoped-VMEM budget stay on defaults.
+    with mock.patch.object(padded_matmul, "WIDE_K_STEPS", 8):
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              4096, 2048, 4096, contract=_contract("qwen8b"), interpret=True
+          ),
+          (256, 1024, 256, 1),
+      )
+    # Single-TensorCore spec allows bm=512 even with a single N tile.
+    single_tc = fused_tiles.DeviceSpec(vmem_bytes=64 << 20, num_cores=1)
+    with mock.patch.object(fused_tiles, "device_spec", return_value=single_tc):
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              512, 1024, 1024, contract=_contract("qwen8b"), interpret=True
+          ),
+          (512, 1024, 256, 4),
+      )
+
+  @parameterized.parameters("TPU v5 lite", "TPU v6 lite", "TPU v4", "cpu")
+  def test_unvalidated_devices_keep_default_matmul_tiles(self, device_kind):
+    contract = _contract("qwen8b")
+    device = mock.Mock(device_kind=device_kind)
+    with mock.patch.object(jax, "devices", return_value=[device]):
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              4096, 3072, 4096, contract=contract, interpret=False
+          ),
+          (256, 1024, 256, 1),
+      )
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              8, 3072, 4096, contract=contract, interpret=False
+          ),
+          (8, 1024, 256, 1),
+      )
+    v5p = mock.Mock(device_kind="TPU v5p")
+    with mock.patch.object(jax, "devices", return_value=[v5p]):
+      self.assertEqual(
+          padded_matmul.matmul_tiles(
+              4096, 3072, 4096, contract=contract, interpret=False
+          ),
+          (512, 1024, 256, 4),
+      )
 
 
 class PaddedMatmulTest(parameterized.TestCase):
@@ -303,6 +413,28 @@ class PaddedMatmulTest(parameterized.TestCase):
     )
     with self.assertRaises(ValueError):
       padded_matmul.matmul(x, y, contract=contract, interpret=True, k_steps=0)
+
+  @parameterized.parameters(8, 200, 512)
+  def test_matmul_tiles_is_bitwise_neutral(self, m):
+    contract = _contract("qwen8b")
+    rng = np.random.default_rng(m + 500)
+    x = test_utils.exact_bf16(rng, (m, 1024))
+    y = test_utils.exact_bf16(rng, (1024, 2048))
+    base = padded_matmul.matmul(x, y, contract=contract, interpret=True)
+    bm, bn, bk, ks = padded_matmul.matmul_tiles(
+        m, 1024, 2048, contract=contract, interpret=True
+    )
+    wide = padded_matmul.matmul(
+        x,
+        y,
+        contract=contract,
+        interpret=True,
+        block_m=bm,
+        block_n=bn,
+        block_k=bk,
+        k_steps=ks,
+    )
+    test_utils.assert_bitwise_equal(wide, base)
 
   def test_rejects(self):
     contract = _contract("qwen8b")

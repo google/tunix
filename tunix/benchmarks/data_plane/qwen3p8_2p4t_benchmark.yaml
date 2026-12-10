@@ -1,0 +1,134 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Stage 1C multi-worker mock data-plane benchmark preset for Qwen3.8-2.4T-A95B
+# layered on `tunix/dist_rl/launch/common/base_dist_config.yaml`.
+#
+# Models Qwen3.8-2.4T-A95B MoE router-replay volume (92 layers, top-10, 512
+# experts -> 1,150 B/tok unpadded; `uint10` packs per `(token, layer)` into
+# `(1, 13)` uint8 = 1,196 B/tok on the wire, i.e., 74.75 MiB per 64k trajectory
+# and 149.50 MiB per 128k trajectory) with zero weight loading or XLA compile.
+#
+# Defaults to 64k context (`max_prompt_length=8192`,
+# `total_generation_steps=57344`, `max_seq_tokens_per_device=65536`). For 128k
+# stress testing, override:
+#   rollout_config.total_generation_steps=122880
+#   rl_training_config.max_seq_tokens_per_device=131072
+
+model_config:
+  model_name: "mock-moe-92l-top10"
+  model_source: "huggingface"
+  model_id: "tunix/benchmarks/data_plane/tokenizer"
+  dtype: "bfloat16"
+  load_dtype: "bfloat16"
+  mesh:
+    shape: "(4,1)"
+    axis_names: "('fsdp','tp')"
+  kwargs:
+    mock_num_layers: 92
+    mock_top_k: 10
+    mock_decode_sleep_s: 0.05
+    mock_fwd_bwd_sleep_s: 0.10
+
+tokenizer_config:
+  tokenizer_path: "tunix/benchmarks/data_plane/tokenizer"
+  tokenizer_type: "huggingface"
+
+data_module: "tunix.benchmarks.data_plane.data_plane_benchmark"
+registry_module: "tunix.benchmarks.data_plane.data_plane_benchmark"
+task_name: "data_plane_benchmark"
+data_config:
+  split: "train"
+  shuffle: false
+  seed: 42
+  num_records: 512
+  prompt_tokens: 4096
+
+batch_size: 16
+
+rl_training_config:
+  max_steps: 4
+  # Null follows `batch_size` automatically when scaling to 32 or 64.
+  mini_batch_size: null
+  train_micro_batch_size: 64
+  max_seq_tokens_per_device: 65536
+  max_segments_per_packed_row: 16
+  checkpointing_options:
+    save_interval_steps: 0
+  metrics_logging_options: null
+
+rollout_config:
+  max_prompt_length: 8192
+  total_generation_steps: 57344
+  temperature: 1.0
+  top_p: 1.0
+  top_k: -1
+  eos_tokens: "1"
+
+# `inprocess_vllm` satisfies `resolve_config`'s check that
+# `return_routed_experts: true` uses a vLLM `rollout_engine`; the mock rollout
+# worker constructs `MockBaseSamplerImpl` directly and never imports vLLM.
+rollout_engine: "inprocess_vllm"
+vllm_config:
+  init_with_random_weights: false
+  return_routed_experts: true
+  routed_experts_encode_mode: "uint10"
+  routed_experts_num_experts: 512
+
+chat_parser_config:
+  type: "raw"
+  enable_thinking: false
+
+agent_class_path: "mock_agent"
+agent_kwargs:
+  system_prompt: ""
+env_class_path: "mock_data_plane_env"
+
+agentic_grpo_config:
+  num_generations: 16
+  beta: 0.0
+  off_policy_steps: 1
+  trajectory_group_order: "trajectory_completion"
+  reward_mode: "env"
+  episode_timeout: 1800
+  max_turns: 1
+  overlong_filter: false
+  use_rollout_logps: true
+  max_concurrency: 256
+
+reward_functions:
+  - "tunix.benchmarks.data_plane.benchmark_rewards"
+
+dist_training_config:
+  segment_alignment_boundary: 64
+  # `FakeTrainer` has no XLA compilation; disabling dummy precompile avoids
+  # clamping Trainer `VmHWM` above the live micro-batch footprint before Step 0.
+  precompile_trainer: false
+
+weight_sync_config:
+  mode: "noop"
+
+cluster_config:
+  target: "local"
+  rpc_timeout_s: 3600
+  roles:
+    orchestrator:
+      main: "tunix.dist_rl.launch.nodes.orchestrator.main"
+    trainer:
+      main: "tunix.benchmarks.data_plane.mock_trainer.trainer_main"
+    rollout:
+      main: "tunix.benchmarks.data_plane.mock_rollout.rollout_main"
+  artifact_root: "artifacts/data_plane_benchmark_qwen3p8_2p4t"
+  local:
+    download_model_weights: false

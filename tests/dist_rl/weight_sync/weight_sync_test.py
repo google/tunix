@@ -36,7 +36,6 @@ from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.rollout import inprocess_vllm_sampler
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.rollout import vanilla_sampler
-from tunix.dist_rl.testing import worker_registry_testing
 from tunix.dist_rl.train import peft_trainer_v2
 from tunix.dist_rl.weight_sync import raiden_handler
 from tunix.dist_rl.weight_sync import raiden_synchronizer
@@ -49,6 +48,7 @@ from tunix.dist_rl.worker import trainer_worker
 from tunix.generate import base_sampler
 from tunix.generate import utils as gen_utils
 from tunix.tests import test_common
+from tunix.tests.rl import worker_registry_testing
 from tunix.utils import reshard
 
 TrainingConfig = peft_trainer_v2.TrainingConfig

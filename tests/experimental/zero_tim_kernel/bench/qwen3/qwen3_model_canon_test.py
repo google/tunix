@@ -3673,6 +3673,100 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, 'Unrecognized LM head endpoint'):
         fn(typing.cast(typing.Any, 'tied_embedding'), vocab_local)
 
+  # `zzzzzz`: sorts after existing cases (shard assignment unchanged).
+  def test_zzzzzz_wide_matmul_tiles_is_bitwise_tp4(self):
+    """`padded_matmul.matmul_tiles` never changes forward or grad bits."""
+    # With contract tiles (128, 128, 128) and tp_size=4: k_local=512 (ks=4),
+    # np // bn = 256 // 128 = 2, and m = 2048 (multiple of 512), so both
+    # GATHER and SCATTER promote `_canon_matmul_2d` to bm=512, ks=4.
+    tp_size, m, k, n = 4, 2048, 2048, 256
+    cfg = _make_test_config(tp_size=tp_size)
+    contract = qwen3_canon.resolve_or_build_contract(cfg, tp_size)
+    rng = np.random.default_rng(31)
+    a2 = test_utils.exact_bf16(rng, (m, k))
+    w2 = test_utils.exact_bf16(rng, (k, n))
+    cot = jnp.asarray(rng.standard_normal((m, n)), jnp.float32)
+    mesh = _tp_mesh(tp_size)
+
+    def run(scatter_min_m: int | None):
+      def local_mm(a, w):
+        return qwen3_canon._canon_matmul_2d(  # pylint: disable=protected-access
+            a,
+            w,
+            contract=contract,
+            interpret=_interpret(),
+            out_dtype=jnp.bfloat16,
+        )
+
+      def site(a, w):
+        return qwen3_canon._contract_parallel_sum(  # pylint: disable=protected-access
+            a,
+            w,
+            local_mm,
+            tp_size=tp_size,
+            rows=m,
+        )
+
+      def f(a, w):
+        return jax.shard_map(
+            site,
+            mesh=mesh,
+            in_specs=(P(None, 'tp'), P('tp', None)),
+            out_specs=P(None, None),
+            check_vma=False,
+        )(a, w)
+
+      with (
+          mesh,
+          mock.patch.object(
+              qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', scatter_min_m
+          ),
+          mock.patch.object(pl, 'pallas_call', wraps=pl.pallas_call) as spy,
+      ):
+        jax.clear_caches()
+        out = jax.jit(f)(a2, w2)
+        grads = jax.jit(
+            jax.grad(
+                lambda a, w: jnp.sum(f(a, w).astype(jnp.float32) * cot),
+                argnums=(0, 1),
+            )
+        )(a2, w2)
+      names = [call.kwargs['name'] for call in spy.call_args_list]
+      return out, grads, names
+
+    try:
+      with mock.patch.object(
+          qwen3_canon.padded_matmul,
+          'matmul_tiles',
+          return_value=(
+              contract.block_m,
+              contract.block_n,
+              contract.block_k,
+              1,
+          ),
+      ):
+        ref_out, ref_grads, ref_names = run(0)
+      self.assertNotEmpty(ref_names)
+      self.assertTrue(
+          all(
+              '_bm512_' not in name and '_ks4' not in name for name in ref_names
+          ),
+          ref_names,
+      )
+      for label, scatter_min_m in (('gather', None), ('scatter', 0)):
+        with self.subTest(mode=label):
+          out, grads, names = run(scatter_min_m)
+          self.assertNotEmpty(names)
+          self.assertTrue(
+              all('_bm512_' in name and '_ks4' in name for name in names),
+              names,
+          )
+          test_utils.assert_bitwise_equal(out, ref_out)
+          for g, r in zip(grads, ref_grads):
+            test_utils.assert_bitwise_equal(g, r)
+    finally:
+      jax.clear_caches()
+
 
 def _param_grads(model, tokens: jax.Array, *, use_canon_logsoftmax: bool):
   """Returns `d(-mean token logprob) / d params` for a cacheless prefill."""
