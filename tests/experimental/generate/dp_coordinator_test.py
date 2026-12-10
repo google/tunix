@@ -12,14 +12,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from absl.testing import absltest
+import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.common import datatypes
 from tunix.experimental.generate import configs
 from tunix.experimental.generate import dp_coordinator as dp_coordinator_lib
+from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import request as request_lib
 from tunix.experimental.generate import testing_utils
+from tunix.experimental.generate import utils
+
+
+def _mock_model_runner(
+    cache_config: configs.CacheConfig,
+    cache_geometries: dict[str, datatypes.CacheGeometry],
+    mesh: jax.sharding.Mesh,
+) -> model_runner_lib.ModelRunner:
+  runner = mock.create_autospec(model_runner_lib.ModelRunner, instance=True)
+  runner.config = mock.MagicMock(mesh=mesh)
+  with jax.set_mesh(mesh):
+    sharding = utils.derive_cache_sharding()
+    kv_shapes = {
+        geometry: utils.derive_kv_geometry(
+            cache_config, geometry.num_kv_heads, geometry.head_dim
+        )
+        for geometry in set(cache_geometries.values())
+    }
+    runner.page_limits = utils.compute_page_limits(
+        cache_config, cache_geometries, kv_shapes, sharding
+    )
+  return runner
 
 
 def make_coordinator(
@@ -46,13 +72,16 @@ def make_coordinator(
       max_chunked_prefill_length=chunked_prefill_length,
       num_scheduler_steps=num_scheduler_steps,
   )
+  mesh = testing_utils.mesh()
   return dp_coordinator_lib.DPCoordinator(
       cache_config=cache_config,
       scheduler_config=scheduler_config,
       cache_geometries=testing_utils.GEOMETRIES,
-      mesh=testing_utils.mesh(),
       max_model_len=max_model_len,
       eos_token_ids=eos_token_ids,
+      model_runner=_mock_model_runner(
+          cache_config, testing_utils.GEOMETRIES, mesh
+      ),
   )
 
 
@@ -76,23 +105,26 @@ class DPCoordinatorTest(absltest.TestCase):
     )
 
     def make(max_window_pages):
-      return dp_coordinator_lib.DPCoordinator(
-          cache_config=configs.CacheConfig(
-              max_device_size_gib=2 * 64 * testing_utils.GIB_PER_PAGE,
-              page_size=testing_utils.PAGE_SIZE,
-              dtype=jnp.float32,
-              max_window_pages={4: max_window_pages},
+      cache_config = configs.CacheConfig(
+          max_device_size_gib=2 * 64 * testing_utils.GIB_PER_PAGE,
+          page_size=testing_utils.PAGE_SIZE,
+          dtype=jnp.float32,
+          max_window_pages={4: max_window_pages},
+      )
+      geometries = {
+          'full': datatypes.CacheGeometry(num_kv_heads=1, head_dim=1),
+          'sliding': datatypes.CacheGeometry(
+              num_kv_heads=1, head_dim=1, window_size=4
           ),
+      }
+      mesh = testing_utils.mesh()
+      return dp_coordinator_lib.DPCoordinator(
+          cache_config=cache_config,
           scheduler_config=scheduler_config,
-          cache_geometries={
-              'full': datatypes.CacheGeometry(num_kv_heads=1, head_dim=1),
-              'sliding': datatypes.CacheGeometry(
-                  num_kv_heads=1, head_dim=1, window_size=4
-              ),
-          },
-          mesh=testing_utils.mesh(),
+          cache_geometries=geometries,
           max_model_len=24,
           eos_token_ids=frozenset(),
+          model_runner=_mock_model_runner(cache_config, geometries, mesh),
       )
 
     # A 4-token prefill past a 4-token window spans 2 pages of 4, plus one for
@@ -403,19 +435,6 @@ class ResetKVCachesTest(absltest.TestCase):
 
     self.assertEqual(req.num_computed_tokens, 0)
     self.assertTrue(coordinator.has_unfinished_requests())
-
-  def test_delete_kv_caches_and_reallocate_on_reset(self):
-    coordinator = make_coordinator()
-    coordinator.add_request(testing_utils.make_request('0', [1, 2, 3, 4, 5]))
-    coordinator.schedule_step()
-
-    coordinator.delete_kv_caches()
-    for arr in coordinator.get_physical_pages().values():
-      self.assertTrue(arr.is_deleted())
-
-    coordinator.reset_kv_caches()
-    for arr in coordinator.get_physical_pages().values():
-      self.assertFalse(arr.is_deleted())
 
 
 if __name__ == '__main__':
