@@ -201,6 +201,7 @@ jobs:
           # TODO(tunix-dev): add back raiden tests after tpu_sync lib is ready.
           python -m pytest tests/dist_rl/ tests/trajectory/ tests/tests/rl/ tests/benchmarks/ -n auto --dist loadscope -v --tb=short \
             --ignore-glob='*/raiden_*.py' \
+            --ignore=tests/dist_rl/rollout/openai_renderer_vllm_test.py \
             --ignore=tests/dist_rl/rollout/vllm_sampler_test.py \
             --ignore=tests/dist_rl/worker/vllm_otel_integration_test.py \
             --ignore=tests/dist_rl/weight_sync/weight_sync_test.py
@@ -281,7 +282,7 @@ jobs:
 
       - name: Run vllm rollout experimental tests
         run: |
-          python3 -m pytest tests/dist_rl/rollout/vllm_sampler_test.py tests/dist_rl/worker/vllm_otel_integration_test.py -v --tb=short
+          python3 -m pytest tests/dist_rl/rollout/openai_renderer_vllm_test.py tests/dist_rl/rollout/vllm_sampler_test.py tests/dist_rl/worker/vllm_otel_integration_test.py -v --tb=short
 
       - name: Run vllm sampler and rl_cluster unit tests
         run: |
