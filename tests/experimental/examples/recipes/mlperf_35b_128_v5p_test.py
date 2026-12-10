@@ -56,6 +56,14 @@ class Mlperf35bRecipeTest(launcher_testing.LauncherTestCase):
         cfg["cluster_config"]["roles"]["trainer"]["env"]["LIBTPU_INIT_ARGS"],
     )
     self.assertIn("ORCHESTRATOR_ID=testuser-orch", run.stdout)
+    # The Tunix image's embedded sidecars write the trainer's checkpoints.
+    self.assertEqual(
+        resolve_config.effective_trainer_checkpoint_backend(run.resolve()),
+        "colocated_python",
+    )
+    self.assertNotIn("ENABLE_PATHWAYS_PERSISTENCE=1", run.stdout)
+    self.assertIn("/usr/local/bin/pathways-colocated-sidecar", run.stdout)
+    self.assertIn("cloud-pathways/server:20261209-jax_0.11.2", run.stdout)
 
     jobsets = {}
     for section in run.stdout.split("\n---\n")[1:]:
@@ -95,6 +103,13 @@ class Mlperf35bRecipeTest(launcher_testing.LauncherTestCase):
         if c["name"] == "pathways-proxy"
     ]
     self.assertIn("--xla_tpu_scoped_vmem_limit_kib=65536", proxy["args"])
+    self.assertEqual(
+        [a for a in proxy["args"] if "temporary_flags_for_debugging" in a][-1],
+        "--temporary_flags_for_debugging="
+        "temporary_flag_for_debugging_test_only_hold_death_ref=false;;;"
+        "temporary_flag_for_debugging_pipe_unreachable_timeout=60s;;;"
+        "temporary_flag_for_debugging_executable_verify_input_devices=false",
+    )
     # Only the `--xla_*` flags go to the proxy.
     self.assertNotIn(
         "--DANGEROUS_tpu_runtime_abi_verification_disabled=true", proxy["args"]

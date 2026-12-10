@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import shlex
 import string
 import types
 from typing import Any
@@ -754,6 +755,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
       ),
   )
   parser.add_argument(
+      "--colocated_python_sidecar_command",
+      default="",
+      help=(
+          "Command of the colocated Python sidecar, split like a shell"
+          " command; empty keeps the image's entrypoint"
+      ),
+  )
+  parser.add_argument(
       "--colocated_python_sidecar_memory",
       default="16Gi",
       help="Memory request of the colocated Python sidecar; empty sets none",
@@ -1159,12 +1168,19 @@ def build_substitutions(
         "    name: shared-tmp"
     )
   if sidecar_image:
+    sidecar_command = "".join(
+        f"  - {json.dumps(token)}\n"
+        for token in shlex.split(args.colocated_python_sidecar_command)
+    )
+    if sidecar_command:
+      sidecar_command = "  command:\n" + sidecar_command
     colocated_python_sidecar_block = (
         f"{worker_shm_mount}"
         "initContainers:\n"
         "- name: colocated-python-sidecar\n"
         f"  image: {sidecar_image}\n"
         "  imagePullPolicy: Always\n"
+        f"{sidecar_command}"
         "  env:\n"
         "  - name: GRPC_SERVER_ADDRESS\n"
         f'    value: "0.0.0.0:50051"{sidecar_shm_env}\n'

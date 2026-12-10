@@ -88,10 +88,9 @@ chat_parser_config:
 
 # Pass a plain Zarr2 (`use_ocdbt=False, use_zarr3=False`) 512c checkpoint via
 # `actor_model_config.model_path` (e.g.
-# `gs://<bucket>/qwen3.8-2.4t-a95b-512c-zarr2/0/items`), which restores 4.84 TB
-# across 128 Pathways hosts via `CloudPathwaysArrayHandler` under
-# `ENABLE_PATHWAYS_PERSISTENCE=1`. OCDBT/Zarr3 triggers controller-side
-# `ArrayHandler` fallback and OOMKills the head pod.
+# `gs://<bucket>/qwen3.8-2.4t-a95b-512c-zarr2/0/items`). The 128 Pathways hosts
+# must restore its 4.84 TB themselves: a restore through the controller
+# OOMKills the head pod. This load has run under `pathways_persistence` only.
 actor_model_config:
   model_source: "maxtext"
   mesh:
@@ -228,7 +227,6 @@ rl_training_config:
 dist_training_config:
   precompile_trainer: true
   segment_alignment_boundary: 64
-  ckpt_d2h_concurrent_gb: 32
   trajectory_logging: false
   maxtext_extra_config:
     custom_mesh_and_rule: cp-as-ep-dense-no-cp
@@ -299,12 +297,6 @@ dist_training_config:
     mu_dtype: float32
     grad_dtype: float32
     checkpoint_storage_concurrent_gb: 96
-    # Pathways persistence (`ENABLE_PATHWAYS_PERSISTENCE=1`) requires plain
-    # Zarr2 (`use_ocdbt=False, use_zarr3=False`) for both distributed pretrained
-    # restore via `CloudPathwaysArrayHandler` and training saves; OCDBT/Zarr3
-    # falls back to controller-side restore and OOMKills the head pod.
-    checkpoint_storage_use_ocdbt: false
-    checkpoint_storage_use_zarr3: false
     packing: true
     optimizer_memory_host_offload: true
     float32_gate_logits: true
@@ -412,6 +404,9 @@ cluster_config:
       # `2x4x4` (not `4x4x2`).
       tpu_slice: "tpu7x:2x4x4"
   pathways:
+    # The tag of the sidecar that `build_docker.sh --maxtext` embeds.
+    server_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server:20261209-jax_0.11.2"
+    proxy_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/proxy_server:20261209-jax_0.11.2"
     proxy_memory:
       request: "16G"
       limit: "256G"
@@ -423,8 +418,14 @@ cluster_config:
     server_memory:
       request: "320G"
       limit: ""
+    # The sidecars stage a save's arrays in host memory, so no limit is set.
+    sidecar:
+      memory:
+        request: "64Gi"
+        limit: ""
     trainer:
-      persistence: true
+      # The Tunix image's embedded sidecars write OCDBT checkpoints.
+      checkpoint_backend: "colocated_python"
       # Routes host buffers of 16 MiB or more through shared memory.
       ifrt_proxy_large_transfer_threshold_bytes: 16777216
     # `mlperf_2p4t_1024_v7x.sh` adds `LIBTPU_INIT_ARGS` and sets

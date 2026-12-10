@@ -147,6 +147,19 @@ class Mlperf397bRecipeTest(launcher_testing.LauncherTestCase):
         if c["name"] == "pathways-proxy"
     ]
     self.assertIn("--xla_tpu_scoped_vmem_limit_kib=65472", proxy["args"])
+    self.assertIn("--sidecar_name=external", proxy["args"])
+    # The proxy takes the last `--temporary_flags_for_debugging`, so the
+    # script's flag repeats the template's settings.
+    debug_flags = [
+        a for a in proxy["args"] if a.startswith("--temporary_flags_for_debugging=")
+    ]
+    self.assertEqual(
+        debug_flags[-1].split("=", 1)[1].split(";;;"),
+        [
+            *debug_flags[0].split("=", 1)[1].split(";;;"),
+            "temporary_flag_for_debugging_executable_verify_input_devices=false",
+        ],
+    )
     self.assertNotIn(
         "--DANGEROUS_tpu_runtime_abi_verification_disabled=true", proxy["args"]
     )
@@ -158,10 +171,41 @@ class Mlperf397bRecipeTest(launcher_testing.LauncherTestCase):
         main["env"],
     )
 
+    # Colocated Python checkpointing: the Tunix image's embedded sidecar
+    # exchanges arrays with the worker through shared memory, so the server
+    # and proxy images carry the embedded sidecar's tag.
+    self.assertEqual(
+        cfg["cluster_config"]["pathways"]["trainer"]["checkpoint_backend"],
+        "colocated_python",
+    )
+    self.assertIsNone(cfg["dist_training_config"]["ckpt_d2h_concurrent_gb"])
+    self.assertNotIn("checkpoint_storage_use_ocdbt", maxtext_extra)
+    self.assertNotIn("ENABLE_PATHWAYS_PERSISTENCE=1", run.stdout)
+    (sidecar,) = [
+        c
+        for c in trainer["pw-node"]["initContainers"]
+        if c["name"] == "colocated-python-sidecar"
+    ]
+    self.assertEqual(sidecar["image"], "test-image")
+    self.assertEqual(
+        sidecar["command"], ["/usr/local/bin/pathways-colocated-sidecar"]
+    )
+    self.assertIn(
+        {"name": "CLOUD_PATHWAYS_SIDECAR_SHM_DIRECTORY", "value": "/tmp/sidecar"},
+        sidecar["env"],
+    )
+    self.assertEqual(sidecar["resources"], {"requests": {"cpu": "4", "memory": "64Gi"}})
+    self.assertEndsWith(proxy["image"], "/proxy_server:20261209-jax_0.11.2")
+    self.assertEqual(trainer["pw-node"]["terminationGracePeriodSeconds"], 120)
+
     (pw_worker,) = [
         c for c in trainer["pw-node"]["containers"]
         if c["name"] == "pathways-worker"
     ]
+    self.assertEndsWith(pw_worker["image"], "/server:20261209-jax_0.11.2")
+    self.assertIn(
+        "--cloud_pathways_sidecar_shm_directory=/tmp/sidecar", pw_worker["args"]
+    )
     pw_env = {e["name"]: e["value"] for e in pw_worker["env"] if "value" in e}
     self.assertEqual(pw_env["SKIP_MEGASCALE_PJRT_CLIENT"], "true")
     self.assertEqual(pw_env["RAIDEN_PARALLELISM"], "16")

@@ -194,7 +194,11 @@ _RETIRED_KEYS: Final[Mapping[str, str]] = types.MappingProxyType({
         "moved to cluster_config.pathways.gcs_scratch_location"
     ),
     "cluster_config.k8s.enable_pathways_persistence": (
-        "moved to cluster_config.pathways.trainer.persistence"
+        "moved to cluster_config.pathways.trainer.checkpoint_backend"
+    ),
+    "cluster_config.pathways.trainer.persistence": (
+        "moved to cluster_config.pathways.trainer.checkpoint_backend"
+        ' ("pathways_persistence" for true)'
     ),
     "weight_sync_config.raiden_use_ffi": (
         "moved to weight_sync_config.raiden.use_ffi"
@@ -1324,7 +1328,9 @@ _FORBIDDEN_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
         for k in LOCAL_WORKER_ENV_VARS
     },
     "ENABLE_PATHWAYS_PERSISTENCE": (
-        "set cluster_config.pathways.<trainer|rollout>.persistence instead"
+        "set cluster_config.pathways.trainer.checkpoint_backend="
+        '"pathways_persistence" or cluster_config.pathways.rollout.persistence'
+        " instead"
     ),
     "IFRT_PROXY_GRPC_LARGE_TRANSFER_OPTIMIZATION_THRESHOLD_BYTES": (
         "set cluster_config.pathways.trainer."
@@ -1568,11 +1574,6 @@ def _validate_launcher_settings(hp: cli_config.HyperParameters) -> None:
           for name in ("bucket", "mount_path", "mount_options")
       ),
       (
-          "cluster_config.pathways.trainer.persistence",
-          pathways_trainer["persistence"],
-          bool,
-      ),
-      (
           "cluster_config.pathways.rollout.persistence",
           pathways["rollout"]["persistence"],
           bool,
@@ -1600,6 +1601,11 @@ def _validate_launcher_settings(hp: cli_config.HyperParameters) -> None:
       raise TypeError(
           f"{key} must be a {expected.__name__}, got {value!r}."
       )
+  _check_choice(
+      "cluster_config.pathways.trainer.checkpoint_backend",
+      pathways_trainer["checkpoint_backend"],
+      ("none", "pathways_persistence", "colocated_python"),
+  )
   for key, memory in (
       ("proxy_memory", pathways["proxy_memory"]),
       ("rm_memory", pathways["rm_memory"]),
@@ -1879,6 +1885,7 @@ def _validate_dist_invariants(
   _validate_maxtext_pairing(hp, cluster_targets)
   _validate_maxtext_model_names(hp)
   _validate_maxtext_extra_config(hp)
+  _validate_trainer_checkpoint_backend(hp)
   _validate_maxtext_skip_step_kwargs(hp)
   _validate_tunix_skip_step_on_nan(hp)
   _validate_freeze_router(hp)
@@ -2441,6 +2448,9 @@ _MAXTEXT_KEYS_FROM_CONFIG: Final[Mapping[str, str]] = {
     "checkpoint_storage_device_host_concurrent_gb": (
         "dist_training_config.ckpt_d2h_concurrent_gb"
     ),
+    "colocated_python_checkpointing": (
+        "cluster_config.pathways.trainer.checkpoint_backend"
+    ),
     "use_weight_converter": "weight_sync_config.use_weight_converter",
     "profiler": "rl_training_config.profiler_options",
     "profiler_steps": "rl_training_config.profiler_options",
@@ -2600,6 +2610,84 @@ def _validate_maxtext_extra_config(hp: cli_config.HyperParameters) -> None:
         " that the trainer builds from the config: "
         + ", ".join(from_config)
         + "."
+    )
+
+
+def effective_trainer_checkpoint_backend(
+    hp: cli_config.HyperParameters,
+) -> Literal["colocated_python", "pathways_persistence"] | None:
+  """Returns the checkpoint backend of the trainer's Pathways job, if any.
+
+  `cluster_config.pathways.trainer.checkpoint_backend` only takes effect for a
+  training run whose trainer is a k8s `jobset.pathways.yaml` job.
+
+  Args:
+    hp: Loaded configuration.
+
+  Returns:
+    The backend, or None when the setting is "none" or does not apply.
+
+  Raises:
+    ValueError: If "colocated_python" is set for a Tunix trainer.
+  """
+  cluster = hp.config_mapping("cluster_config")
+  backend = cluster["pathways"]["trainer"]["checkpoint_backend"]
+  if (
+      backend == "none"
+      or hp.config["run_mode"] == "eval"
+      or cluster["target"] != "k8s"
+      or cluster["k8s"]["trainer"]["jobset_yaml"] != "jobset.pathways.yaml"
+  ):
+    return None
+  actor_source = hp.config_mapping("actor_model_config")["model_source"]
+  if backend == "colocated_python" and actor_source != "maxtext":
+    raise ValueError(
+        "cluster_config.pathways.trainer.checkpoint_backend='colocated_python'"
+        " needs the MaxText trainer (actor_model_config.model_source="
+        f"'maxtext'), got {actor_source!r}."
+    )
+  return backend
+
+
+def _validate_trainer_checkpoint_backend(
+    hp: cli_config.HyperParameters,
+) -> None:
+  """Rejects `maxtext_extra_config` entries the checkpoint backend cannot run.
+
+  Args:
+    hp: Loaded configuration.
+
+  Raises:
+    ValueError: If the backend is invalid for the trainer, colocated Python
+      runs with `enable_single_controller` off, or Pathways persistence runs
+      with OCDBT or Zarr3 on.
+  """
+  backend = effective_trainer_checkpoint_backend(hp)
+  extra = hp.config_mapping("dist_training_config")["maxtext_extra_config"]
+  prefix = "dist_training_config.maxtext_extra_config."
+  if (
+      backend == "colocated_python"
+      and "enable_single_controller" in extra
+      and extra["enable_single_controller"] is not True
+  ):
+    raise ValueError(
+        f"{prefix}enable_single_controller must stay true with"
+        " cluster_config.pathways.trainer.checkpoint_backend="
+        "'colocated_python'."
+    )
+  unsupported = [
+      key
+      for key in ("checkpoint_storage_use_ocdbt", "checkpoint_storage_use_zarr3")
+      if backend == "pathways_persistence"
+      and key in extra
+      and extra[key] is not False
+  ]
+  if unsupported:
+    raise ValueError(
+        "cluster_config.pathways.trainer.checkpoint_backend="
+        "'pathways_persistence' writes plain Zarr2 only; drop or set false "
+        + ", ".join(prefix + key for key in unsupported)
+        + ", or set checkpoint_backend='colocated_python'."
     )
 
 
@@ -3251,6 +3339,7 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
       else {}
   )
   trainer_backend = "maxtext" if actor["model_source"] == "maxtext" else "tunix"
+  checkpoint_backend = effective_trainer_checkpoint_backend(hp)
   cluster_targets = hp.cluster_targets
   # The rollout pods' GCS compilation-cache URI, from the config alone and never
   # the launcher's environment: `gcs_cache` reads the settings from this
@@ -3350,7 +3439,14 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
       "K8S_CPU_MEMORY": memory["orchestrator"]["request"],
       "K8S_CPU_MEMORY_LIMIT": memory["orchestrator"]["limit"],
       "K8S_GCS_SCRATCH_LOCATION": pathways["gcs_scratch_location"],
-      "K8S_ENABLE_PATHWAYS_PERSISTENCE": pathways_trainer["persistence"],
+      "K8S_ENABLE_PATHWAYS_PERSISTENCE": (
+          checkpoint_backend == "pathways_persistence"
+      ),
+      # The trainer's sidecars run the Tunix image's embedded sidecar.
+      "K8S_TRAINER_USE_EMBEDDED_SIDECAR": (
+          checkpoint_backend == "colocated_python"
+          and not sidecar["image"]
+      ),
       "K8S_ROLLOUT_ENABLE_PATHWAYS_PERSISTENCE": pathways_rollout[
           "persistence"
       ],

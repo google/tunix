@@ -46,6 +46,8 @@ for flag in "${trainer_libtpu_flags[@]}"; do
     xla_flags+="${flag} "
   fi
 done
+# TODO(b/573199194): remove once Tunix upgrades to jax>=0.12.0.
+proxy_extra_args="${xla_flags% } --temporary_flags_for_debugging=temporary_flag_for_debugging_test_only_hold_death_ref=false;;;temporary_flag_for_debugging_pipe_unreachable_timeout=60s;;;temporary_flag_for_debugging_executable_verify_input_devices=false"
 
 # The libtpu flags go to the trainer process, the Pathways workers and (the
 # `--xla_*` ones) the Pathways proxy. `mlperf_35b_128_v5p.yaml` holds the other
@@ -54,5 +56,5 @@ exec "${DIR}/../../../dist_rl/launch/common/launch.sh" \
   "override_config_file=${DIR}/mlperf_35b_128_v5p.yaml" \
   "cluster_config.roles.trainer.env.LIBTPU_INIT_ARGS=${trainer_libtpu_args}" \
   "cluster_config.pathways.worker_env.LIBTPU_INIT_ARGS=${trainer_libtpu_args} --megascale_port=-1 --xprof_compress_jftrace=true" \
-  "cluster_config.pathways.proxy_extra_args=${xla_flags% }" \
+  "cluster_config.pathways.proxy_extra_args=${proxy_extra_args}" \
   "$@"

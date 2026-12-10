@@ -21,7 +21,7 @@ import dataclasses
 import logging
 import os
 import types
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclasses.dataclass(frozen=True)
@@ -259,6 +259,9 @@ def build_maxtext_config(
     weight_dtype: str = DEFAULT_TRAINER_WEIGHT_DTYPE,
     attention: str = "",
     device_host_concurrent_gb: int | None = None,
+    checkpoint_backend: (
+        Literal["colocated_python", "pathways_persistence"] | None
+    ) = None,
     extra_flags: Sequence[str] = (),
     skip_step_on_spikes: bool = False,
     skip_step_on_nan: bool | None = None,
@@ -273,7 +276,10 @@ def build_maxtext_config(
       token order rather than MaxText's grain `DUAL_CHUNK_SWAP` order.
     device_host_concurrent_gb: Caps the GB that checkpoint saves copy from
       device to host at once (`checkpoint_storage_device_host_concurrent_gb`);
-      None keeps MaxText's default.
+      None keeps MaxText's default, or lifts the cap under
+      `checkpoint_backend="colocated_python"` so saves stay asynchronous.
+    checkpoint_backend: "colocated_python" has the colocated Python sidecars
+      write OCDBT checkpoints; other values leave MaxText's settings alone.
     extra_flags: Extra MaxText config arguments, each `key=value` (a
       ValueError otherwise), appended last so they override the ones built
       here. Passing `rollout_backend=vllm_torch` also stops `rollout_mesh_tp`
@@ -681,6 +687,20 @@ def build_maxtext_config(
         "checkpoint_storage_use_ocdbt=false",
         "checkpoint_storage_use_zarr3=false",
     ])
+  if checkpoint_backend == "colocated_python":
+    if not _pyconfig_supports_field(pyconfig, "colocated_python_checkpointing"):
+      raise ValueError(
+          "checkpoint_backend='colocated_python' requires a MaxText version"
+          " that defines 'colocated_python_checkpointing' on MaxTextConfig."
+      )
+    argv.extend([
+        "enable_single_controller=true",
+        "colocated_python_checkpointing=true",
+        "checkpoint_storage_use_ocdbt=true",
+        "checkpoint_storage_use_zarr3=false",
+    ])
+    if device_host_concurrent_gb is None:
+      argv.append("checkpoint_storage_device_host_concurrent_gb=None")
 
   argv.extend(_d2h_concurrent_gb_argv(device_host_concurrent_gb))
 
