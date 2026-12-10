@@ -29,7 +29,7 @@ import contextlib
 import math
 import threading
 import time
-from typing import Any, Literal, TYPE_CHECKING, TypeVar
+from typing import Any, Generic, Literal, TYPE_CHECKING, TypeVar
 
 import numpy as np
 from tunix.dist_rl.common import datatypes
@@ -423,6 +423,7 @@ def validate_trajectory_dict(traj: Any) -> tuple[Mapping[str, Any], str]:
 
 
 _LabelT = TypeVar("_LabelT", bound=str)
+_NumT = TypeVar("_NumT", int, float)
 
 _VLLM_PROM_RUNNING_SAMPLE = "vllm:num_requests_running"
 _VLLM_PROM_WAITING_SAMPLE = "vllm:num_requests_waiting"
@@ -431,18 +432,23 @@ _VLLM_PROM_GEN_TOKENS_SAMPLE = "vllm:generation_tokens_total"
 _VLLM_PROM_PREEMPTIONS_SAMPLE = "vllm:num_preemptions_total"
 _VLLM_PROM_PROMPT_BY_SOURCE_SAMPLE = "vllm:prompt_tokens_by_source_total"
 _VLLM_PROM_PROMPT_CACHED_SAMPLE = "vllm:prompt_tokens_cached_total"
+_VLLM_PROM_FLOPS_PER_GPU_SAMPLE = "vllm:estimated_flops_per_gpu_total"
+_VLLM_PROM_READ_BYTES_PER_GPU_SAMPLE = "vllm:estimated_read_bytes_per_gpu_total"
+_VLLM_PROM_WRITE_BYTES_PER_GPU_SAMPLE = (
+    "vllm:estimated_write_bytes_per_gpu_total"
+)
 
 
-class _MonotonicOffset:
+class _MonotonicOffset(Generic[_NumT]):
   """Keeps a Prometheus counter monotonically non-decreasing across restarts."""
 
-  def __init__(self) -> None:
-    self._offset = 0
-    self._last_raw = 0
+  def __init__(self, zero: _NumT) -> None:
+    self._offset: _NumT = zero
+    self._last_raw: _NumT = zero
 
-  def update(self, raw: int) -> int:
+  def update(self, raw: _NumT) -> _NumT:
     if raw < self._last_raw:
-      self._offset += self._last_raw
+      self._offset = self._offset + self._last_raw
     self._last_raw = raw
     return self._offset + raw
 
@@ -462,7 +468,7 @@ def _aggregate_prometheus_samples(
     samples: Iterable[prom_samples.Sample],
     *,
     sample_name: str,
-    agg: Literal["sum", "max"],
+    agg: Literal["sum", "max", "mean"],
     max_value: float | None = None,
     label_match: tuple[str, str] | None = None,
 ) -> float | None:
@@ -484,7 +490,11 @@ def _aggregate_prometheus_samples(
     values.append(val)
   if not values:
     return None
-  return sum(values) if agg == "sum" else max(values)
+  if agg == "sum":
+    return sum(values)
+  if agg == "mean":
+    return sum(values) / len(values)
+  return max(values)
 
 
 class VllmPrometheusStatsReader:
@@ -509,10 +519,16 @@ class VllmPrometheusStatsReader:
   ) -> None:
     self._registry = registry
     self._counter_lock = threading.Lock()
-    self._decode_tokens = _MonotonicOffset()
-    self._preemptions = _MonotonicOffset()
-    self._prefill_computed = _MonotonicOffset()
-    self._prefill_cached = _MonotonicOffset()
+    self._decode_tokens: _MonotonicOffset[int] = _MonotonicOffset(0)
+    self._preemptions: _MonotonicOffset[int] = _MonotonicOffset(0)
+    self._prefill_computed: _MonotonicOffset[int] = _MonotonicOffset(0)
+    self._prefill_cached: _MonotonicOffset[int] = _MonotonicOffset(0)
+    # Float offsets prevent OTLP int64 overflow (>9.22e18 FLOPs in ~12h on TPU).
+    self._flops_per_chip: _MonotonicOffset[float] = _MonotonicOffset(0.0)
+    self._read_bytes_per_chip: _MonotonicOffset[float] = _MonotonicOffset(0.0)
+    self._write_bytes_per_chip: _MonotonicOffset[float] = _MonotonicOffset(0.0)
+    self._seen_nonzero_flops = False
+    self._seen_nonzero_memory_bytes = False
 
   def _collect_samples(
       self, sample_names: tuple[str, ...]
@@ -530,7 +546,7 @@ class VllmPrometheusStatsReader:
 
   def _read_monotonic_counter(
       self,
-      offset: _MonotonicOffset,
+      offset: _MonotonicOffset[int],
       sample_name: str,
   ) -> int | None:
     """Reads one counter sample under `_counter_lock` preserving monotonicity."""
@@ -612,6 +628,52 @@ class VllmPrometheusStatsReader:
       return {
           "computed": self._prefill_computed.update(int(raw_computed)),
           "cached": self._prefill_cached.update(int(raw_cached)),
+      }
+
+  def read_flops_per_chip_total(self) -> float | None:
+    """Returns monotonic DP-averaged cumulative FLOPs per chip, or None."""
+    # vLLM `PerfMetricsProm` unconditionally registers `0.0` counters even when
+    # `enable_mfu_metrics=False`; stay Absent until at least one non-zero step
+    # is observed so disabled runs do not emit misleading flat 0.0 series.
+    with self._counter_lock:
+      samples = self._collect_samples((_VLLM_PROM_FLOPS_PER_GPU_SAMPLE,))
+      raw = _aggregate_prometheus_samples(
+          samples, sample_name=_VLLM_PROM_FLOPS_PER_GPU_SAMPLE, agg="mean"
+      )
+      if raw is None:
+        return None
+      if not self._seen_nonzero_flops:
+        if raw == 0.0:
+          return None
+        self._seen_nonzero_flops = True
+      return self._flops_per_chip.update(raw)
+
+  def read_memory_bytes_per_chip(
+      self,
+  ) -> dict[otel_registry.VllmMemoryDirection, float] | None:
+    """Returns monotonic DP-averaged HBM read/write bytes per chip."""
+    # Same Absent-until-non-zero gate as FLOPs; either non-zero direction
+    # activates both so read and write series stay paired.
+    with self._counter_lock:
+      samples = self._collect_samples((
+          _VLLM_PROM_READ_BYTES_PER_GPU_SAMPLE,
+          _VLLM_PROM_WRITE_BYTES_PER_GPU_SAMPLE,
+      ))
+      raw_read = _aggregate_prometheus_samples(
+          samples, sample_name=_VLLM_PROM_READ_BYTES_PER_GPU_SAMPLE, agg="mean"
+      )
+      raw_write = _aggregate_prometheus_samples(
+          samples, sample_name=_VLLM_PROM_WRITE_BYTES_PER_GPU_SAMPLE, agg="mean"
+      )
+      if raw_read is None or raw_write is None:
+        return None
+      if not self._seen_nonzero_memory_bytes:
+        if raw_read == 0.0 and raw_write == 0.0:
+          return None
+        self._seen_nonzero_memory_bytes = True
+      return {
+          "read": self._read_bytes_per_chip.update(raw_read),
+          "write": self._write_bytes_per_chip.update(raw_write),
       }
 
 
@@ -715,6 +777,14 @@ class RolloutWorkerOtelMetrics:
                 otel_registry.ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC,
                 RolloutWorkerOtelMetrics._emit_vllm_preemptions,
             ),
+            (
+                otel_registry.ROLLOUT_VLLM_FLOPS_PER_CHIP_TOTAL_SPEC,
+                RolloutWorkerOtelMetrics._emit_vllm_flops_per_chip,
+            ),
+            (
+                otel_registry.ROLLOUT_VLLM_MEMORY_BYTES_PER_CHIP_TOTAL_SPEC,
+                RolloutWorkerOtelMetrics._emit_vllm_memory_bytes_per_chip,
+            ),
         ),
     )
 
@@ -723,7 +793,7 @@ class RolloutWorkerOtelMetrics:
       observation_cls: type[otel_api_types.Observation],
       label_key: str,
       labels: tuple[_LabelT, ...],
-      counts: Mapping[_LabelT, int] | None,
+      counts: Mapping[_LabelT, int | float] | None,
   ) -> Iterable[otel_api_types.Observation]:
     """Emits one series per canonical label when `counts` is available."""
     if counts is None:
@@ -798,6 +868,25 @@ class RolloutWorkerOtelMetrics:
     """Emits cumulative vLLM preemptions when vLLM stats are active."""
     return self._emit_scalar(
         observation_cls, self._vllm_stats_reader.read_preemptions_total()
+    )
+
+  def _emit_vllm_flops_per_chip(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits cumulative per-chip vLLM FLOPs when perf stats are active."""
+    return self._emit_scalar(
+        observation_cls, self._vllm_stats_reader.read_flops_per_chip_total()
+    )
+
+  def _emit_vllm_memory_bytes_per_chip(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits cumulative per-chip vLLM HBM read/write bytes when active."""
+    return self._emit_labeled(
+        observation_cls,
+        "direction",
+        otel_registry.VLLM_MEMORY_DIRECTIONS,
+        self._vllm_stats_reader.read_memory_bytes_per_chip(),
     )
 
   def unregister_inflight(self) -> None:
