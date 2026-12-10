@@ -30,12 +30,17 @@ import types
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import grain
 import jax
+from opentelemetry import _logs as otel_logs
+from opentelemetry.sdk import _logs as sdk_logs
+from opentelemetry.sdk._logs import export as sdk_logs_export
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
 from tunix.deployment.nodes import orchestrator
 from tunix.deployment.runtime import context as runtime_context
+from tunix.rl import rl_program
 from tunix.rl.algo import reward_manager
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_setup
@@ -44,10 +49,10 @@ from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import eval_program
 from tunix.rl.infra.orchestrator import health_monitor
 from tunix.rl.infra.orchestrator import orchestrator as cluster_orchestrator
+from tunix.rl.infra.orchestrator import otel_events
 from tunix.rl.infra.orchestrator import rl_engine_interface
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
-from tunix.rl import rl_program
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.sft import metrics_logger as metrics_logger_lib
 
@@ -204,6 +209,7 @@ class _FakeCluster(cluster_orchestrator.ClusterOrchestrator):
       *,
       trajectory_store_config: dict[str, object] | None = None,
       on_run: Callable[[], None] | None = None,
+      step_result: rl_program.RLStepResult | None = None,
   ) -> None:
     self.calls: list[str] = []
     registry = worker_registry.WorkerRegistry()
@@ -219,6 +225,7 @@ class _FakeCluster(cluster_orchestrator.ClusterOrchestrator):
     self.run_kwargs: dict[str, object] = {}
     self._run_error = run_error
     self._on_run = on_run
+    self._step_result = step_result
 
   def bring_up_workers(
       self,
@@ -241,6 +248,8 @@ class _FakeCluster(cluster_orchestrator.ClusterOrchestrator):
     self.calls.append("run")
     self.programs.append(program)
     self.run_kwargs = {"bring_up": bring_up, **kwargs}
+    if self._step_result is not None:
+      program.last_step_result = self._step_result
     if self._on_run is not None:
       self._on_run()
     if self._run_error is not None:
@@ -1557,7 +1566,7 @@ class ProgramTest(absltest.TestCase):
     self.assertEqual(cluster.calls, ["bring_up_workers", "run"])
 
 
-class MainTest(absltest.TestCase):
+class MainTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -2033,6 +2042,211 @@ rl_training_config:
     )
     self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
     self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="train_success",
+          extra_argv=(),
+          roles=("trainer", "rollout"),
+          expected_mode="train",
+          create_cluster_side_effect=None,
+          run_error=None,
+          sigterm_during_run=False,
+          expected_exc=None,
+          expected_end=("finished", 0, 5, None),
+      ),
+      dict(
+          testcase_name="eval_success",
+          extra_argv=("run_mode=eval", "eval_config.data_config.split=test"),
+          roles=("rollout",),
+          expected_mode="eval",
+          create_cluster_side_effect=None,
+          run_error=None,
+          sigterm_during_run=False,
+          expected_exc=None,
+          expected_end=("finished", 0, None, None),
+      ),
+      dict(
+          testcase_name="runtime_error",
+          extra_argv=(),
+          roles=("trainer", "rollout"),
+          expected_mode="train",
+          create_cluster_side_effect=None,
+          run_error=RuntimeError("boom"),
+          sigterm_during_run=False,
+          expected_exc=RuntimeError,
+          expected_end=("failed", 1, 5, "RuntimeError"),
+      ),
+      dict(
+          testcase_name="startup_failure",
+          extra_argv=(),
+          roles=("trainer", "rollout"),
+          expected_mode="train",
+          create_cluster_side_effect=RuntimeError("cluster init boom"),
+          run_error=None,
+          sigterm_during_run=False,
+          expected_exc=RuntimeError,
+          expected_end=("failed", 1, None, "RuntimeError"),
+      ),
+      dict(
+          testcase_name="sigterm_during_run",
+          extra_argv=(),
+          roles=("trainer", "rollout"),
+          expected_mode="train",
+          create_cluster_side_effect=None,
+          run_error=None,
+          sigterm_during_run=True,
+          expected_exc=SystemExit,
+          expected_end=("failed", 128 + signal.SIGTERM, None, "SystemExit"),
+      ),
+      dict(
+          testcase_name="sigterm_during_startup",
+          extra_argv=(),
+          roles=("trainer", "rollout"),
+          expected_mode="train",
+          create_cluster_side_effect=lambda *_, **__: signal.raise_signal(
+              signal.SIGTERM
+          ),
+          run_error=None,
+          sigterm_during_run=False,
+          expected_exc=SystemExit,
+          expected_end=("failed", 128 + signal.SIGTERM, None, "SystemExit"),
+      ),
+  )
+  def test_emits_otel_run_start_and_end_events(
+      self,
+      extra_argv: tuple[str, ...],
+      roles: tuple[str, ...],
+      expected_mode: str,
+      create_cluster_side_effect: object,
+      run_error: Exception | None,
+      sigterm_during_run: bool,
+      expected_exc: type[BaseException] | None,
+      expected_end: tuple[str, int, int | None, str | None],
+  ):
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    argv = [
+        f"override_config_file={self._recipe()}",
+        "cluster_config.run_id=run_otel_1",
+        "task_name=gsm8k",
+        *extra_argv,
+    ]
+    sha = resolve_config.config_fingerprint(resolve_config.initialize(argv))
+    step_result = rl_program.RLStepResult(
+        step=5,
+        policy_version=2,
+        num_rollouts=8,
+        num_microbatches=2,
+        reward_mean=0.75,
+        reward_std=0.1,
+    )
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.BatchLogRecordProcessor(
+            exporter, schedule_delay_millis=60_000
+        )
+    )
+    self.addCleanup(provider.shutdown)
+    start_seen_during_run: list[str | None] = []
+
+    def _on_run() -> None:
+      start_seen_during_run.extend(
+          r.log_record.event_name for r in exporter.get_finished_logs()
+      )
+      if sigterm_during_run:
+        signal.raise_signal(signal.SIGTERM)
+
+    cluster = _FakeCluster(
+        run_error=run_error,
+        on_run=_on_run,
+        step_result=(
+            step_result
+            if expected_mode == "train" and not sigterm_during_run
+            else None
+        ),
+    )
+    if create_cluster_side_effect is not None:
+      create_cluster_patch = mock.patch.object(
+          orchestrator,
+          "create_cluster",
+          side_effect=create_cluster_side_effect,
+          autospec=True,
+      )
+    else:
+      create_cluster_patch = mock.patch.object(
+          orchestrator,
+          "create_cluster",
+          return_value=cluster,
+          autospec=True,
+      )
+    exc_ctx = (
+        contextlib.nullcontext()
+        if expected_exc is None
+        else self.assertRaises(expected_exc)
+    )
+    with (
+        mock.patch.object(
+            node_utils,
+            "load_hf_tokenizer",
+            return_value=_FakeTokenizer(pad_token_id=0, eos_token_id=1),
+            autospec=True,
+        ),
+        create_cluster_patch,
+        mock.patch.object(
+            otel_setup, "setup_metrics", return_value=False, autospec=True
+        ),
+        mock.patch.object(
+            otel_logs,
+            "get_logger_provider",
+            return_value=provider,
+            autospec=True,
+        ),
+        exc_ctx,
+    ):
+      orchestrator.main(
+          argv,
+          _FakeProcessContext(_FakeDiscovery(list(roles), config_sha256=sha)),
+      )
+
+    self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
+    if create_cluster_side_effect is None:
+      self.assertEqual(
+          start_seen_during_run, [otel_events.RUN_START_EVENT_NAME]
+      )
+    lifecycle = [
+        r.log_record
+        for r in exporter.get_finished_logs()
+        if r.log_record.event_name in (
+            otel_events.RUN_START_EVENT_NAME,
+            otel_events.RUN_END_EVENT_NAME,
+        )
+    ]
+    self.assertEqual(
+        [r.event_name for r in lifecycle],
+        [otel_events.RUN_START_EVENT_NAME, otel_events.RUN_END_EVENT_NAME],
+    )
+    start_body, end_body = lifecycle[0].body, lifecycle[1].body
+    end_attrs = lifecycle[1].attributes
+    if not isinstance(start_body, dict) or not isinstance(end_body, dict):
+      self.fail(f"Expected dict bodies, got {start_body!r} and {end_body!r}")
+    if end_attrs is None:
+      self.fail("Expected non-None attributes on run.end record.")
+    self.assertEqual(
+        (start_body["mode"], start_body["run_id"], start_body["tags"]),
+        (expected_mode, "run_otel_1", ["gsm8k"]),
+    )
+    self.assertEqual(
+        (
+            end_body["mode"],
+            end_body["status"],
+            end_body["exit_code"],
+            end_body.get("final_step"),
+            end_body.get("error_type"),
+        ),
+        (expected_mode, *expected_end),
+    )
+    self.assertEqual(end_attrs.get("tunix.error_type"), expected_end[3])
 
 
 if __name__ == "__main__":

@@ -426,7 +426,7 @@ def _raise_system_exit_on_signal(
 
 
 @contextlib.contextmanager
-def _sigterm_raises_system_exit() -> Iterator[None]:
+def sigterm_raises_system_exit() -> Iterator[None]:
   """Makes SIGTERM raise `SystemExit` within the scope on the main thread.
 
   Elsewhere this is a no-op, since Python only lets the main thread install
@@ -495,7 +495,7 @@ def managed_cluster_teardown(
     None.
   """
   try:
-    with _sigterm_raises_system_exit():
+    with sigterm_raises_system_exit():
       yield
   except BaseException:
     try:

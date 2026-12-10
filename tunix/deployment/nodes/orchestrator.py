@@ -67,6 +67,7 @@ from tunix.cli.utils import data as data_lib
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
 from tunix.deployment.runtime import context as runtime_context
+from tunix.rl import rl_program
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import reward_manager
 from tunix.rl.common import datatypes
@@ -74,7 +75,7 @@ from tunix.rl.common import timeouts
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import eval_program
 from tunix.rl.infra.orchestrator import orchestrator as cluster_orchestrator
-from tunix.rl import rl_program
+from tunix.rl.infra.orchestrator import otel_events
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.sft import metrics_logger as metrics_logger_lib
@@ -881,6 +882,12 @@ def run_program(
   return program.last_step_result
 
 
+def _last_step(program: rl_program.RLProgram | None) -> int | None:
+  if program is None or program.last_step_result is None:
+    return None
+  return program.last_step_result.step
+
+
 def _pin_control_plane_to_cpu() -> None:
   """Defaults the control-plane JAX platform to CPU.
 
@@ -930,35 +937,51 @@ def main(
   algo_config = build_grpo_config(hp)
   reward_fns = hp.obtain_reward_fn()
   node_utils.setup_otel_metrics(hp, "orchestrator", worker_id_str=None)
-  metrics_logging_options = build_metrics_logging_options(hp)
-  prompt_items = (
-      load_eval_prompt_items(hp) if evaluating else load_prompt_items(hp)
-  )
-  prompt_items_context = load_prompt_items_context(hp)
-  pad_id, eos_id = node_utils.pad_and_eos_ids(node_utils.load_hf_tokenizer(hp))
-
-  cluster = create_cluster(hp, weight_sync_timeouts=weight_sync_timeouts)
-  stop_workers_on_exit = bool(
-      hp.config_mapping("cluster_config")["stop_workers_on_exit"]
-  )
-  with cluster_orchestrator.managed_cluster_teardown(
-      cluster, stop_workers_on_exit=stop_workers_on_exit
+  run_id = str(hp.config_mapping("cluster_config")["run_id"]).strip()
+  task_name = str(hp.config["task_name"]).strip()
+  program: rl_program.RLProgram | None = None
+  result: rl_program.RLStepResult | None = None
+  with (
+      otel_events.OrchestratorEventLogger(
+          mode="eval" if evaluating else "train"
+      ).track_run(
+          run_id=run_id,
+          task_name=task_name,
+          final_step_fn=lambda: _last_step(program),
+      ),
+      cluster_orchestrator.sigterm_raises_system_exit(),
   ):
-    # Exits after `run_program` closes the program, before the teardown.
-    with (
-        contextlib.nullcontext(prompt_items)
-        if prompt_items_context is None
-        else prompt_items_context(hp, prompt_items)
-    ) as items:
-      program = (
-          build_eval_program(
+    metrics_logging_options = build_metrics_logging_options(hp)
+    prompt_items = (
+        load_eval_prompt_items(hp) if evaluating else load_prompt_items(hp)
+    )
+    prompt_items_context = load_prompt_items_context(hp)
+    pad_id, eos_id = node_utils.pad_and_eos_ids(
+        node_utils.load_hf_tokenizer(hp)
+    )
+
+    cluster = create_cluster(hp, weight_sync_timeouts=weight_sync_timeouts)
+    stop_workers_on_exit = bool(
+        hp.config_mapping("cluster_config")["stop_workers_on_exit"]
+    )
+    with cluster_orchestrator.managed_cluster_teardown(
+        cluster, stop_workers_on_exit=stop_workers_on_exit
+    ):
+      # Exits after `run_program` closes the program, before the teardown.
+      with (
+          contextlib.nullcontext(prompt_items)
+          if prompt_items_context is None
+          else prompt_items_context(hp, prompt_items)
+      ) as items:
+        if evaluating:
+          program = build_eval_program(
               hp,
               reward_fns=reward_fns,
               prompt_items=items,
               metrics_logging_options=metrics_logging_options,
           )
-          if evaluating
-          else build_program(
+        else:
+          program = build_program(
               hp,
               algo_config=algo_config,
               reward_fns=reward_fns,
@@ -968,15 +991,14 @@ def main(
               trajectory_store=cluster.trajectory_store,
               metrics_logging_options=metrics_logging_options,
           )
-      )
-      result = run_program(
-          hp,
-          cluster,
-          program,
-          discovery=discovery,
-          rpc_timeout_s=rpc_timeout_s,
-          config_sha256=config_sha256,
-      )
+        result = run_program(
+            hp,
+            cluster,
+            program,
+            discovery=discovery,
+            rpc_timeout_s=rpc_timeout_s,
+            config_sha256=config_sha256,
+        )
 
   if evaluating:
     # `EvalProgram` logged its result.
