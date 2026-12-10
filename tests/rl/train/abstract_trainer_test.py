@@ -211,6 +211,11 @@ class _StructuralEngine:
   def restore_checkpoint(self, *, step: int | None = None) -> Any:
     return {"step": step or 0}
 
+  def set_target_metadata(
+      self, metadata: datatypes.WeightSyncTargetMetadata
+  ) -> None:
+    del metadata
+
   def set_target_state(self, target_state: Any) -> None:
     del target_state
 
@@ -354,6 +359,11 @@ class AbstractTrainerTest(absltest.TestCase):
     self.assertIs(_accept_trainer(trainer), trainer)
     self.assertIsInstance(trainer, abstract_trainer.AbstractTrainer)
     self.assertIsNone(trainer.set_target_state({"w": 1}))
+    self.assertIsNone(
+        trainer.set_target_metadata(
+            datatypes.WeightSyncTargetMetadata(state=None)
+        )
+    )
     self.assertIsNone(trainer.release_weight_sync(sync_request="req-1"))
     self.assertIsNone(trainer.close())
 
@@ -391,6 +401,25 @@ class AbstractTrainerTest(absltest.TestCase):
       fwd_only = _StructuralEngine.fwd_only
       save_checkpoint = _StructuralEngine.save_checkpoint
       restore_checkpoint = _StructuralEngine.restore_checkpoint
+      set_target_metadata = _StructuralEngine.set_target_metadata
+      prepare_weight_sync = _StructuralEngine.prepare_weight_sync
+      release_weight_sync = _StructuralEngine.release_weight_sync
+      get_metrics = _StructuralEngine.get_metrics
+      close = _StructuralEngine.close
+
+    class _StructuralWithoutSetTargetMetadata:
+      model = _FakeModel(config=_MoeCfg())
+      with_loss_fn = _StructuralEngine.with_loss_fn
+      with_gen_model_input_fn = _StructuralEngine.with_gen_model_input_fn
+      compile = _StructuralEngine.compile
+      fwd_bwd = _StructuralEngine.fwd_bwd
+      update = _StructuralEngine.update
+      eval_step = _StructuralEngine.eval_step
+      with_fwd_only_fn = _StructuralEngine.with_fwd_only_fn
+      fwd_only = _StructuralEngine.fwd_only
+      save_checkpoint = _StructuralEngine.save_checkpoint
+      restore_checkpoint = _StructuralEngine.restore_checkpoint
+      set_target_state = _StructuralEngine.set_target_state
       prepare_weight_sync = _StructuralEngine.prepare_weight_sync
       release_weight_sync = _StructuralEngine.release_weight_sync
       get_metrics = _StructuralEngine.get_metrics
@@ -408,6 +437,7 @@ class AbstractTrainerTest(absltest.TestCase):
       fwd_only = _StructuralEngine.fwd_only
       save_checkpoint = _StructuralEngine.save_checkpoint
       restore_checkpoint = _StructuralEngine.restore_checkpoint
+      set_target_metadata = _StructuralEngine.set_target_metadata
       set_target_state = _StructuralEngine.set_target_state
       prepare_weight_sync = _StructuralEngine.prepare_weight_sync
       get_metrics = _StructuralEngine.get_metrics
@@ -415,6 +445,9 @@ class AbstractTrainerTest(absltest.TestCase):
 
     self.assertNotIsInstance(
         _StructuralWithoutSetTargetState(), abstract_trainer.AbstractTrainer
+    )
+    self.assertNotIsInstance(
+        _StructuralWithoutSetTargetMetadata(), abstract_trainer.AbstractTrainer
     )
     self.assertNotIsInstance(
         _StructuralWithoutReleaseWeightSync(), abstract_trainer.AbstractTrainer
@@ -537,6 +570,7 @@ class AbstractTrainerTest(absltest.TestCase):
       fwd_only = _StructuralEngine.fwd_only
       save_checkpoint = _StructuralEngine.save_checkpoint
       restore_checkpoint = _StructuralEngine.restore_checkpoint
+      set_target_metadata = _StructuralEngine.set_target_metadata
       set_target_state = _StructuralEngine.set_target_state
       prepare_weight_sync = _StructuralEngine.prepare_weight_sync
       release_weight_sync = _StructuralEngine.release_weight_sync

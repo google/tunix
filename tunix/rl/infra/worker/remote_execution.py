@@ -119,6 +119,27 @@ class RemoteCallError(RuntimeError):
   """Raised when a remote worker method raises an application exception."""
 
 
+def _method_not_found_message(method_name: str) -> str:
+  return f"Method '{method_name}' not found on bound instance."
+
+
+def is_missing_method_error(exc: BaseException, method_name: str) -> bool:
+  """Returns whether `exc` reports that the bound instance lacks `method_name`.
+
+  Missing-method responses never carry a remote traceback, whereas errors
+  raised inside an existing method always append `Remote traceback:`, so the
+  whole message is matched exactly.
+
+  Args:
+    exc: Exception raised by `ActorHandle.submit` or `ActorHandle.asubmit`.
+    method_name: Worker RPC name that was invoked.
+  """
+  return isinstance(exc, RemoteCallError) and str(exc) == (
+      "RemoteExecutionError [AttributeError]:"
+      f" {_method_not_found_message(method_name)}"
+  )
+
+
 def is_transport_error(
     exc: BaseException,
     *,
@@ -590,7 +611,7 @@ class RemoteExecutionServer(abc.ABC):
     method = getattr(self._instance, target_name, None)
     if method is None or not callable(method):
       return ExecutionResponse(
-          error_message=f"Method '{target_name}' not found on bound instance.",
+          error_message=_method_not_found_message(target_name),
           error_type="AttributeError",
           request_id=request.request_id,
       )
@@ -652,7 +673,7 @@ class RemoteExecutionServer(abc.ABC):
     method = getattr(self._instance, target_name, None)
     if method is None or not callable(method):
       return ExecutionResponse(
-          error_message=f"Method '{target_name}' not found on bound instance.",
+          error_message=_method_not_found_message(target_name),
           error_type="AttributeError",
           request_id=request.request_id,
       )

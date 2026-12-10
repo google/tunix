@@ -668,8 +668,28 @@ class TrainerWorker(abstract_worker.Worker):
     return self._response(gen_model_input_fn_configured=True)
 
   @abstract_worker.offload_to_thread
+  def set_target_metadata(
+      self, metadata: datatypes.WeightSyncTargetMetadata
+  ) -> datatypes.Response:
+    """Stores rollout target metadata for trainer-side weight conversion."""
+    if not isinstance(metadata, datatypes.WeightSyncTargetMetadata):
+      raise TypeError(
+          "Expected metadata to be a WeightSyncTargetMetadata, got"
+          f" {type(metadata).__name__}."
+      )
+    trainer = self._ensure_ready()
+    trainer.set_target_metadata(metadata)
+    return self._response(target_metadata_configured=True)
+
+  @abstract_worker.offload_to_thread
   def set_target_state(self, target_state: Any) -> datatypes.Response:
-    """Stores rollout target_state so trainer-side weight sync can convert."""
+    """DEPRECATED: Migrate to `set_target_metadata`.
+
+    Stores rollout target_state so trainer-side weight sync can convert.
+    Planned for removal in the next release.
+    TODO(lancewang): Remove `set_target_state` after migrating remaining
+    callers to `set_target_metadata`.
+    """
     self._ensure_ready().set_target_state(target_state)
     return self._response(target_state_configured=True)
 

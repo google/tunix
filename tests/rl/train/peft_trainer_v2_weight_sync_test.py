@@ -577,6 +577,52 @@ class WeightSyncStagingTest(absltest.TestCase):
       with self.assertRaises(TypeError):
         peft_trainer_v2.PeftTrainer.set_target_state(fake, bad_target)
 
+  def test_set_target_metadata_round_trips(self):
+    fake = self._fake_trainer()
+    serialized = {
+        "w": datatypes.WeightSyncParamSpec(shape=(2, 2), dtype="bfloat16"),
+    }
+    peft_trainer_v2.PeftTrainer.set_target_metadata(
+        fake, datatypes.WeightSyncTargetMetadata(state=serialized)
+    )
+    self.assertIsInstance(fake._target_state, nnx.State)
+    self.assertEqual(
+        fake._target_state["w"].value,
+        jax.ShapeDtypeStruct((2, 2), jnp.bfloat16),
+    )
+
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+    self.assertEqual(
+        fake._weight_sync_worker.bound_state["w"].value.dtype, jnp.bfloat16
+    )
+
+    peft_trainer_v2.PeftTrainer.set_target_metadata(
+        fake, datatypes.WeightSyncTargetMetadata(state=None)
+    )
+    self.assertIsNone(fake._target_state)
+
+    direct_state = nnx.State(
+        {"w": nnx.Param(jax.ShapeDtypeStruct((2, 2), jnp.bfloat16))}
+    )
+    with self.assertRaisesRegex(TypeError, "deprecated set_target_state"):
+      peft_trainer_v2.PeftTrainer.set_target_metadata(
+          fake, datatypes.WeightSyncTargetMetadata(state=direct_state)  # pyrefly: ignore[bad-argument-type]
+      )
+    self.assertIsNone(fake._target_state)
+
+    with self.assertRaisesRegex(
+        TypeError, "Expected metadata to be a WeightSyncTargetMetadata"
+    ):
+      peft_trainer_v2.PeftTrainer.set_target_metadata(fake, {"w": 1})  # pyrefly: ignore[bad-argument-type]
+
+    with self.assertRaises(TypeError):
+      peft_trainer_v2.PeftTrainer.set_target_metadata(
+          fake, datatypes.WeightSyncTargetMetadata(state=[1, 2])  # pyrefly: ignore[bad-argument-type]
+      )
+
 
 if __name__ == "__main__":
   absltest.main()
