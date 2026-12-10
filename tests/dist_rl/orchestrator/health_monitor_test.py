@@ -21,9 +21,9 @@ from absl.testing import absltest
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import health_monitor
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.testing import worker_registry_testing
 from tunix.dist_rl.worker import mock_worker
 from tunix.dist_rl.worker import remote_execution
+from tunix.tests.rl import worker_registry_testing
 
 WorkerState = datatypes.WorkerState
 

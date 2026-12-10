@@ -23,9 +23,9 @@ from absl.testing import absltest
 import numpy as np
 from tunix.common import configs
 from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import test_utils
 from tunix.dist_rl.rollout import sampler as sampler_lib
 from tunix.dist_rl.train import abstract_trainer
+from tunix.tests.rl import test_utils
 
 
 class MockBaseSamplerImplTest(absltest.TestCase):

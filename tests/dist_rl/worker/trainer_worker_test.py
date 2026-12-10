@@ -47,7 +47,6 @@ from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import lineage
 from tunix.dist_rl.common import rpc_utils
 from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.testing import otel_testing
 from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.train import peft_trainer_v2
 from tunix.dist_rl.worker import otel_metrics
@@ -57,6 +56,7 @@ from tunix.rl.algo import algorithm_config
 from tunix.rl.common import train_common as rl_common
 from tunix.sft import utils as sft_utils
 from tunix.tests import test_common as tc
+from tunix.tests.rl import otel_testing
 
 # CPU environment setup to simulate multi device env. Use 4 devices so pytest
 # collection does not downgrade XLA_FLAGS below what sibling dist_rl tests need.

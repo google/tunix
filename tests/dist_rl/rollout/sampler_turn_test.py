@@ -27,9 +27,9 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
 from tunix.dist_rl.common import otel_registry
-from tunix.dist_rl.common import test_utils
 from tunix.dist_rl.rollout import sampler as sampler_lib
 from tunix.dist_rl.rollout import sampler_turn
+from tunix.tests.rl import test_utils
 
 
 class _FakeSampler(test_utils.MockBaseSamplerImpl):

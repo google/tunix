@@ -25,7 +25,6 @@ from typing import cast
 import jax
 from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.benchmarks.data_plane import data_plane_benchmark
-from tunix.dist_rl.common import test_utils
 from tunix.dist_rl.common import timeouts
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
@@ -35,6 +34,7 @@ from tunix.generate import tokenizer_adapter as tokenizer_adapter_lib
 from tunix.rl.agentic.parser.chat_template_parser import (
     parser as chat_parser_lib,
 )
+from tunix.tests.rl import test_utils
 
 LOCAL_ROLLOUT_WORKER_ID = "rollout-0"
 _ENV_OBS_RESERVE_PER_TURN = 8

@@ -23,17 +23,17 @@ import threading
 from typing import Any
 
 from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import test_utils
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import orchestrator
 from tunix.dist_rl.orchestrator import rl_program
-from tunix.dist_rl.testing import fault_injection
 from tunix.dist_rl.weight_sync import weight_sync
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import rollout_worker as rollout_worker_lib
 from tunix.dist_rl.worker import trainer_worker as trainer_worker_lib
 from tunix.rl.algo import algorithm_config
+from tunix.tests.rl import fault_injection
+from tunix.tests.rl import test_utils
 
 
 class RecordingFaultHandler(weight_sync.WeightSyncHandler):

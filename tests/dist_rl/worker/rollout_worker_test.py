@@ -37,11 +37,11 @@ from tunix.dist_rl.common import lineage
 from tunix.dist_rl.common import lineage_otel
 from tunix.dist_rl.common import otel_jsonl_exporter
 from tunix.dist_rl.common import registry
-from tunix.dist_rl.common import test_utils as mocks
-from tunix.dist_rl.testing import otel_testing
 from tunix.dist_rl.worker import otel_metrics
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import rollout_worker
+from tunix.tests.rl import otel_testing
+from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import file_store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing

@@ -16,7 +16,7 @@
 
 import threading
 from absl.testing import absltest
-from tunix.dist_rl.testing import fake_cluster
+from tunix.tests.rl import fake_cluster
 
 
 class FakeClusterTest(absltest.TestCase):

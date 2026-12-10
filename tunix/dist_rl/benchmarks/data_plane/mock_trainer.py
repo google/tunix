@@ -23,11 +23,11 @@ from typing import cast
 
 import jax
 from tunix.dist_rl.benchmarks.data_plane import data_plane_benchmark
-from tunix.dist_rl.common import test_utils
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.worker import trainer_worker
+from tunix.tests.rl import test_utils
 
 LOCAL_TRAINER_WORKER_ID = "trainer-0"
 

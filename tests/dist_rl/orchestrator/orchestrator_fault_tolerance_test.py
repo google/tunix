@@ -33,11 +33,11 @@ from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import fault_tolerance_manager
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.testing import fake_cluster
-from tunix.dist_rl.testing import fault_injection
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
+from tunix.tests.rl import fake_cluster
+from tunix.tests.rl import fault_injection
 
 
 def _wait_until(

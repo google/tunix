@@ -33,7 +33,7 @@ from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import orchestrator
-from tunix.dist_rl.testing import fault_injection
+from tunix.tests.rl import fault_injection
 
 _BENCH_DIR = pathlib.Path(data_plane_benchmark.__file__).parent
 _YAML_PATH = _BENCH_DIR / "data_plane_benchmark.yaml"

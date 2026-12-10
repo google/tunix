@@ -26,8 +26,8 @@ from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import otel_registry
-from tunix.dist_rl.testing import otel_testing
 from tunix.dist_rl.worker import otel_metrics
+from tunix.tests.rl import otel_testing
 
 
 @dataclasses.dataclass(frozen=True)
