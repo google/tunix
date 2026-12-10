@@ -1554,6 +1554,7 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         step_by_phase.keys(),
         [
             "fwd_bwd",
+            "fwd_bwd_device",
             "optimizer_step",
             "eval_step",
             "per_token_logps",
@@ -1562,6 +1563,8 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
     )
     self.assertAlmostEqual(step_by_phase["fwd_bwd"][0], 0.6, places=5)
     self.assertEqual(step_by_phase["fwd_bwd"][1], 3)
+    self.assertEqual(step_by_phase["fwd_bwd_device"][1], 3)
+    self.assertGreaterEqual(step_by_phase["fwd_bwd_device"][0], 0.0)
     self.assertAlmostEqual(step_by_phase["optimizer_step"][0], 0.25, places=5)
     self.assertEqual(step_by_phase["optimizer_step"][1], 1)
     self.assertAlmostEqual(step_by_phase["eval_step"][0], 0.15, places=5)
@@ -1652,6 +1655,8 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         asyncio.run(self.worker.release_weight_sync())
     self.assertEqual(self.worker.state, datatypes.WorkerState.READY)
 
+    with self.worker._otel.idle_tracker.sync_window():  # pylint: disable=protected-access
+      pass
     metrics = otel_testing.collect_metrics(self.reader)
     tokens_by_type = {
         attrs["token_type"]: val
@@ -1664,7 +1669,7 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         attrs["phase"]: cnt
         for _, cnt, attrs in metrics["tunix.trainer.step.duration"]
     }
-    self.assertEqual(step_by_phase, {"fwd_bwd": 2})
+    self.assertEqual(step_by_phase, {"fwd_bwd": 2, "fwd_bwd_device": 2})
     ws_by_dir = {
         attrs["direction"]: cnt
         for _, cnt, attrs in metrics["tunix.trainer.weight_sync.duration"]
@@ -2432,9 +2437,13 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
         sdk_logs_export.SimpleLogRecordProcessor(exporter)
     )
     self.addCleanup(provider.shutdown)
+    metric_reader = sdk_metrics_export.InMemoryMetricReader()
+    meter_provider = sdk_metrics.MeterProvider(metric_readers=[metric_reader])
+    self.addCleanup(meter_provider.shutdown)
     worker = trainer_worker.TrainerWorker(
         trainer_factory=self.worker._trainer_factory,
         worker_id="trainer_otel_ev_0",
+        otel_meter_provider=meter_provider,
         otel_logger_provider=provider,
     )
     worker.initialize()
@@ -2525,6 +2534,13 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
         }.items(),
         done_by_op["fwd_bwd_done"].items(),
     )
+    step_counts = {
+        attrs["phase"]: cnt
+        for _, cnt, attrs in otel_testing.collect_metrics(metric_reader)[
+            "tunix.trainer.step.duration"
+        ]
+    }
+    self.assertEqual(step_counts["fwd_bwd_device"], 1)
     self.assertContainsSubset(
         {
             "tunix.worker_id": "trainer_otel_ev_0",

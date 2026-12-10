@@ -668,10 +668,12 @@ class TrainerWorker(abstract_worker.Worker):
     lineage_ctx = lineage.extract_lineage(req_metadata)
     trainer = self._ensure_ready()
     try:
-      # TODO(b/579110728): `self._otel.track_rpc(phase="fwd_bwd")` records host
-      # dispatch duration under JAX async dispatch; `self._events.track_async`
-      # attaches device completion callbacks onto `DeviceIdleTracker`'s single
-      # FIFO observer thread.
+      # `self._otel.track_rpc(phase="fwd_bwd")` records host dispatch duration
+      # under `phase="fwd_bwd"` and asynchronously records the `DeviceWindow`
+      # duration (from `max(RPC entry, previous device completion)` to
+      # readiness, including host dispatch/compile when the device was idle)
+      # under `phase="fwd_bwd_device"` on `DeviceIdleTracker`'s FIFO observer
+      # thread alongside `self._events.track_async`.
       with (
           self._events.track_async(
               "fwd_bwd",

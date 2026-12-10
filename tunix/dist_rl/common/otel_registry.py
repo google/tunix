@@ -242,8 +242,12 @@ TRAINER_STEP_DURATION_SPEC = register(
         role="trainer",
         unit="s",
         description=(
-            "Host-side execution or dispatch duration of trainer worker"
-            " operations by phase."
+            "Execution or dispatch duration of trainer worker operations by"
+            " phase (for async phases such as fwd_bwd_device, measured from"
+            " max(RPC entry, previous device completion) to readiness, which"
+            " includes host dispatch/compile when the device was idle; host"
+            " phases such as optimizer_step still record host wall-clock"
+            " duration including queued fwd_bwd drain time)."
         ),
         group_by=("phase",),
         y_label="seconds",
