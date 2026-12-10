@@ -97,6 +97,10 @@ test = [
 cli = [
   "tensorflow",
 ]
+gcs = [
+  "gcsfs",  # GCS directory listing via etils.epath/fsspec without TensorFlow
+  "pyarrow>=14.0.1",  # Optional GIL-free GCS streaming I/O for FileTrajectoryStore
+]
 otel = [
   # OpenTelemetry metrics and event-log export for dist_rl.
   "etils[epath]",

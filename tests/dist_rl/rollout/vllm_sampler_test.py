@@ -28,8 +28,8 @@ import numpy as np
 from tunix.common import configs
 from tunix.dist_rl.rollout import sampler as base_sampler_lib
 from tunix.dist_rl.rollout import vllm_sampler
-from tunix.dist_rl.testing import vllm_testing
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
+from tunix.tests.rl import vllm_testing
 
 vllm_testing.prepare_vllm_import()
 

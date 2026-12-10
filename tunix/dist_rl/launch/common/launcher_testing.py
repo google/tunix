@@ -65,9 +65,24 @@ FAKE_HF_TOKEN = "test_token"
 # wherever the OSS export puts the test code.
 _COMMON_DIR = pathlib.Path(resolve_config.__file__).parent
 _DIST_RL_DIR = _COMMON_DIR.parents[1]
-# Example and benchmark launchers live under `dist_rl/<root>/`.
+_TUNIX_DIR = _DIST_RL_DIR.parent
+# Example launchers live under `dist_rl/examples/`; benchmark launchers live
+# under top-level `benchmarks/`.
 EXAMPLES_DIR = _DIST_RL_DIR / "examples"
+BENCHMARKS_DIR = _TUNIX_DIR / "benchmarks"
 LauncherRoot = Literal["examples", "benchmarks"]
+_ROOT_DIRS: dict[LauncherRoot, pathlib.Path] = {
+    "examples": EXAMPLES_DIR,
+    "benchmarks": BENCHMARKS_DIR,
+}
+_ROOT_MODULE_PREFIXES: dict[LauncherRoot, str] = {
+    "examples": "tunix.dist_rl.examples",
+    "benchmarks": "tunix.benchmarks",
+}
+_ROOT_PATH_PREFIXES: dict[LauncherRoot, str] = {
+    "examples": "tunix/dist_rl/examples",
+    "benchmarks": "tunix/benchmarks",
+}
 _RESOLVE_CONFIG_BIN = _COMMON_DIR / "resolve_config"
 _YAML_GEN_BIN = _DIST_RL_DIR / "distributed" / "deployment" / "yaml_generator"
 _OTEL_DASHBOARD_BIN = (
@@ -245,12 +260,12 @@ class Expected:
 
   Attributes:
     name: Test case name.
-    script: Launcher script path relative to `dist_rl/<root>/` (where `<root>`
-      is `LauncherTestCase.root`).
-    example: Package directory (`<root>/<example>`) the script launches.
-    module: Entry module (`<root>/<example>/<module>.py`), named by both
+    script: Launcher script path relative to `LauncherTestCase.base_dir`
+      (`dist_rl/examples/` or top-level `benchmarks/`).
+    example: Package directory (`<base_dir>/<example>`) the script launches.
+    module: Entry module (`<base_dir>/<example>/<module>.py`), named by both
       `data_module` and `registry_module`; the script layers its
-      config `<root>/<example>/<module>.yaml`.
+      config `<base_dir>/<example>/<module>.yaml`.
     target: Expected `cluster_config.target`.
     batch_size: Expected `batch_size`.
     mini_batch_size: Expected `rl_training_config.mini_batch_size`.
@@ -285,8 +300,8 @@ class LauncherTestCase(parameterized.TestCase):
 
   @property
   def base_dir(self) -> pathlib.Path:
-    """Directory `dist_rl/<self.root>` containing the launcher scripts."""
-    return _DIST_RL_DIR / self.root
+    """Directory containing the launcher scripts for `self.root`."""
+    return _ROOT_DIRS[self.root]
 
   def run_launcher(self, script: str, *args: str) -> DryRun:
     """Dry-runs `self.base_dir / script` without checking exit."""
@@ -307,8 +322,8 @@ class LauncherTestCase(parameterized.TestCase):
   ) -> tuple[DryRun, resolve_config.DistHyperParameters]:
     """Dry-runs `expected.script` and checks the shared launcher contract.
 
-    The config `<example>/<module>.yaml` under `dist_rl/<self.root>/` must be
-    the only YAML layered on the shared base, user arguments (`"$@"`) must come
+    The config `<example>/<module>.yaml` under `self.base_dir` must be the
+    only YAML layered on the shared base, user arguments (`"$@"`) must come
     last, and the resolved entry points, module, batch geometry, meshes, and
     model (whose hub id is also the tokenizer path) must match `expected`.
 
@@ -343,7 +358,8 @@ class LauncherTestCase(parameterized.TestCase):
         cluster["roles"]["orchestrator"]["main"], ORCHESTRATOR_MAIN
     )
     module = (
-        f"tunix.dist_rl.{self.root}.{expected.example}.{expected.module}"
+        f"{_ROOT_MODULE_PREFIXES[self.root]}.{expected.example}"
+        f".{expected.module}"
     )
     self.assertEqual(config["data_module"], module)
     self.assertEqual(config["registry_module"], module)
@@ -380,7 +396,7 @@ class LauncherTestCase(parameterized.TestCase):
       self.assertIn("kubectl delete jobset testuser-orch", run.stdout)
       # The container commands resolve the repo-relative example config.
       self.assertIn(
-          f"override_config_file=tunix/dist_rl/{self.root}/{config_file}",
+          f"override_config_file={_ROOT_PATH_PREFIXES[self.root]}/{config_file}",
           run.stdout,
       )
       yaml_sections = run.stdout.split("\n---\n")[1:]

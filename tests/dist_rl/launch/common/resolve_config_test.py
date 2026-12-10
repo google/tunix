@@ -3977,6 +3977,110 @@ class EvalRunTest(parameterized.TestCase):
     self.assertTrue(resolve_config.rollout_init_with_random_weights(hp))
 
   @parameterized.named_parameters(
+      ("step_20", 20, []),
+      ("step_0", 0, []),
+      (
+          "re_resolved_random_init_true",
+          20,
+          ["vllm_config.init_with_random_weights=true"],
+      ),
+  )
+  def test_eval_accepts_scanned_checkpoint_with_mode_none_rollout_only_maxtext(
+      self, step, extra_overrides
+  ):
+    hp = resolve_config.initialize([
+        "run_mode=eval",
+        "weight_sync_config.mode=none",
+        "rollout_engine=inprocess_vllm",
+        "rollout_model_config.model_source=maxtext",
+        "rollout_model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+        "eval_config.checkpoint_dir=/runs/1/checkpoints",
+        f"eval_config.checkpoint_step={step}",
+        *extra_overrides,
+    ])
+
+    self.assertEqual(
+        resolve_config.eval_checkpoint_path(hp), f"/runs/1/checkpoints/{step}"
+    )
+    self.assertEqual(hp.config["weight_sync_config"]["mode"], "none")
+    self.assertEqual(
+        hp.config["actor_model_config"]["model_source"], "huggingface"
+    )
+    self.assertEqual(hp.config["actor_model_config"]["model_path"], "")
+    self.assertTrue(resolve_config.rollout_init_with_random_weights(hp))
+
+  @parameterized.named_parameters(
+      (
+          "train_mode_with_eval_checkpoint",
+          ["run_mode=train", *_CHECKPOINT],
+          ValueError,
+          r"eval_config\.checkpoint_dir and eval_config\.checkpoint_step",
+      ),
+      (
+          "eval_mode_without_checkpoint",
+          ["run_mode=eval"],
+          ValueError,
+          r"eval_config\.checkpoint_dir and eval_config\.checkpoint_step",
+      ),
+      (
+          "eval_mode_step_without_dir",
+          ["run_mode=eval", "eval_config.checkpoint_step=20"],
+          ValueError,
+          "must be set together",
+      ),
+      (
+          "eval_mode_vllm_engine",
+          ["run_mode=eval", "rollout_engine=vllm", *_CHECKPOINT],
+          NotImplementedError,
+          "inprocess_vllm",
+      ),
+      (
+          "eval_mode_noop_weight_sync",
+          ["run_mode=eval", "weight_sync_config.mode=noop", *_CHECKPOINT],
+          ValueError,
+          r"eval_config\.checkpoint_dir and eval_config\.checkpoint_step",
+      ),
+      (
+          "eval_mode_random_init_unscanned_checkpoint",
+          [
+              "run_mode=eval",
+              "vllm_config.init_with_random_weights=true",
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config':"
+                  " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+              ),
+          ],
+          ValueError,
+          "mode='none' never loads",
+      ),
+      (
+          "train_mode_random_init_unscanned_checkpoint",
+          [
+              "run_mode=train",
+              "vllm_config.init_with_random_weights=true",
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config':"
+                  " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+              ),
+          ],
+          ValueError,
+          "mode='none' never loads",
+      ),
+  )
+  def test_mode_none_rollout_only_maxtext_checkpoint_rejects(
+      self, overrides, exc_type, error
+  ):
+    with self.assertRaisesRegex(exc_type, error):
+      resolve_config.initialize([
+          "weight_sync_config.mode=none",
+          "rollout_model_config.model_source=maxtext",
+          "rollout_model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+          *overrides,
+      ])
+
+  @parameterized.named_parameters(
       ("inprocess_vllm", "inprocess_vllm"),
       ("vllm", "vllm"),
   )

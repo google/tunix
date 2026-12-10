@@ -1028,6 +1028,16 @@ def _canon_matmul_2d(
   bm = contract.block_m if block_m is None else block_m
   bn = contract.block_n if block_n is None else block_n
   bk = contract.block_k if block_k is None else block_k
+  bm, bn, bk, ks = padded_matmul.matmul_tiles(
+      int(x_bf16.shape[0]),
+      int(x_bf16.shape[1]),
+      int(w_bf16.shape[1]),
+      contract=contract,
+      block_m=bm,
+      block_n=bn,
+      block_k=bk,
+      interpret=interpret,
+  )
 
   def forward(a: jax.Array, b: jax.Array) -> jax.Array:
     return padded_matmul.matmul(
@@ -1039,6 +1049,7 @@ def _canon_matmul_2d(
         block_m=bm,
         block_n=bn,
         block_k=bk,
+        k_steps=ks,
     )
 
   out_bf16 = canonical_vjp.matmul(

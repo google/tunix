@@ -299,8 +299,9 @@ def finalize_dist_config(
   _validate_dist_invariants(hp, cluster_targets)
   _finalize_eval_config(hp)
   if hp.config["run_mode"] == "eval":
-    # The training config passed the checks above; the evaluation run turned
-    # weight sync off, which the targets carry.
+    # The checks above passed (with `_validate_rollout_weights` allowing
+    # eval-only checkpoint exemptions); the evaluation run turned weight sync
+    # off, which the targets carry.
     cluster_targets = resolve_cluster_targets(hp)
   cluster = _mutable_section(hp, "cluster_config")
   local = cluster["local"]
@@ -2178,7 +2179,9 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
   Without Raiden, FS, or basic weight sync, the rollout keeps the weights it
   starts from for the whole run. vLLM's `MaxTextForCausalLM` starts from random
   weights unless `maxtext_config.load_parameters_path` names an unscanned
-  checkpoint (with `weight_sync_config.mode: none`, or `run_mode: eval`).
+  checkpoint (with `weight_sync_config.mode: none`, or `run_mode: eval`) or
+  `run_mode: eval` loads a scanned checkpoint (`eval_config.checkpoint_dir` and
+  `eval_config.checkpoint_step`).
 
   Args:
     hp: Loaded configuration.
@@ -2189,10 +2192,14 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
     ValueError: If `maxtext_config.load_parameters_path` is null or padded with
       whitespace, `maxtext_config.load_parameters_path` is paired with Raiden
       in training, a vLLM `rollout_engine` serves
-      `rollout_model_config.model_source: maxtext` without `raiden` or
-      `mode: none` + `load_parameters_path`, or `rollout_engine` is
-      `"inprocess_vllm"` with `vllm_config.init_with_random_weights` true and
-      `weight_sync_config.mode` is not one of `"raiden"`, `"fs"`, or `"basic"`.
+      `rollout_model_config.model_source: maxtext` without `raiden`,
+      `mode: none` + `load_parameters_path`, or `run_mode: eval` + `mode: none`
+      + `eval_config.checkpoint_step`, or `rollout_engine` is `"inprocess_vllm"`
+      with `vllm_config.init_with_random_weights` true and
+      `weight_sync_config.mode` is not one of `"raiden"`, `"fs"`, or `"basic"`
+      (except `run_mode: eval` + `mode: none` + MaxText
+      `eval_config.checkpoint_step`, which replaces the random weights at
+      startup).
   """
   load_parameters_path = _rollout_maxtext_load_parameters_path(hp)
   random_init = rollout_init_with_random_weights(hp)
@@ -2200,6 +2207,10 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
   rollout_engine = hp.config["rollout_engine"]
   rollout_source = hp.config_mapping("rollout_model_config")["model_source"]
   is_eval = hp.config["run_mode"] == "eval"
+  has_eval_checkpoint = (
+      is_eval
+      and hp.config_mapping("eval_config")["checkpoint_step"] is not None
+  )
   if mode == common_datatypes.WeightSyncMode.RAIDEN.value:
     if load_parameters_path and rollout_engine != "vanilla" and not is_eval:
       raise ValueError(
@@ -2215,7 +2226,7 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
       and rollout_engine != "vanilla"
       and not (
           mode == common_datatypes.WeightSyncMode.NONE.value
-          and load_parameters_path
+          and (load_parameters_path or has_eval_checkpoint)
       )
   ):
     raise ValueError(
@@ -2228,16 +2239,25 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
         " weight_sync_config.mode=raiden with a MaxText trainer"
         " (model_config.model_source=maxtext sets both roles), or set"
         " weight_sync_config.mode=none (with"
-        " rollout_model_config.model_source=maxtext) and"
+        " rollout_model_config.model_source=maxtext) and either"
         " vllm_config.engine_kwargs.additional_config.maxtext_config."
-        "load_parameters_path."
+        "load_parameters_path or (with run_mode=eval)"
+        " eval_config.checkpoint_dir and eval_config.checkpoint_step."
     )
   if mode in (
       common_datatypes.WeightSyncMode.FS.value,
       common_datatypes.WeightSyncMode.BASIC.value,
   ):
     return
-  if random_init and rollout_engine == "inprocess_vllm":
+  if (
+      random_init
+      and rollout_engine == "inprocess_vllm"
+      and not (
+          has_eval_checkpoint
+          and rollout_source == "maxtext"
+          and mode == common_datatypes.WeightSyncMode.NONE.value
+      )
+  ):
     raise ValueError(
         "vllm_config.init_with_random_weights=true starts the inprocess_vllm"
         f" rollout from random weights, and weight_sync_config.mode={mode!r}"
@@ -2743,7 +2763,10 @@ def _finalize_eval_config(hp: cli_config.HyperParameters) -> None:
   """Checks `run_mode` and `eval_config`, and resolves an evaluation run.
 
   Runs after the training checks: an evaluation run takes the training run's
-  config plus `run_mode=eval`, so that config must be valid for training too.
+  config plus `run_mode=eval`, so that config must be valid for training too,
+  except where `_validate_rollout_weights` accepts eval-only checkpoint configs
+  (`mode: none` with `eval_config.checkpoint_step`, or `mode: raiden` with
+  `maxtext_config.load_parameters_path`).
 
   Args:
     hp: Loaded configuration; updated in place.

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Mapping, Sequence
+import functools
 import math
 import re
 from typing import Any, Protocol
@@ -575,10 +576,53 @@ def apply_to_sampler(
   )
 
 
+def unpack_4bit(packed: jax.Array, dtype: jax.typing.DTypeLike) -> jax.Array:
+  """Reads a float8 byte view of a 4-bit array back in its 4-bit `dtype`.
+
+  Each byte holds two 4-bit values, so the last dimension doubles.
+
+  Args:
+    packed: The 1-byte view, shaped like the 4-bit array with half its last
+      dimension.
+    dtype: The 4-bit dtype the bytes hold.
+
+  Returns:
+    The 4-bit array the view was made from.
+  """
+  unpacked = jax.lax.bitcast_convert_type(packed, dtype)
+  return unpacked.reshape(packed.shape[:-1] + (packed.shape[-1] * 2,))
+
+
+def _l1_sum(arr: jax.Array) -> jax.Array:
+  # Widen before abs(): in a narrow signed integer type abs() wraps at the
+  # minimum (int4 -8 stays -8). For floats the cast and abs are exact, so the
+  # sums are unchanged.
+  return jnp.sum(jnp.abs(arr.astype(jnp.float32)))
+
+
 @jax.jit
 def _fused_l1_sum(arr: jax.Array) -> jax.Array:
   """float32 L1 sum fused into one kernel, so no full-size temporary exists."""
-  return jnp.sum(jnp.abs(arr), dtype=jnp.float32)
+  return _l1_sum(arr)
+
+
+@functools.partial(jax.jit, static_argnames="dtype")
+def _fused_unpacked_l1_sum(
+    packed: jax.Array, dtype: jax.typing.DTypeLike
+) -> jax.Array:
+  """`_fused_l1_sum` of `unpack_4bit(packed, dtype)`, in one kernel.
+
+  Unpacking inside the jitted reduction keeps the 4-bit copy transient, so
+  checksumming many packed leaves never holds their unpacked forms at once.
+
+  Args:
+    packed: A float8 byte view of a 4-bit array.
+    dtype: The 4-bit dtype the bytes hold.
+
+  Returns:
+    The float32 L1 sum of the 4-bit values.
+  """
+  return _l1_sum(unpack_4bit(packed, dtype))
 
 
 def compute_checksums(
@@ -587,20 +631,40 @@ def compute_checksums(
     *,
     sample: int | None = 3,
     canonical_keys: bool = False,
+    packed_4bit: Mapping[int, jax.typing.DTypeLike] | None = None,
 ) -> dict[str, float | int]:
-  """Computes per-tensor float32 abs-sums and exact aggregate counts."""
+  """Computes per-tensor float32 abs-sums and exact aggregate counts.
+
+  Args:
+    names: One name per array.
+    arrays: The tensors to checksum.
+    sample: How many tensors (canonical key order) to report individually, or
+      None for all.
+    canonical_keys: Report sampled tensors by canonical key, not raw name.
+    packed_4bit: Index into `arrays` -> 4-bit dtype, for each array that is a
+      float8 byte view of a 4-bit array (see `unpack_4bit`). Those are summed
+      and counted as their 4-bit values, one leaf at a time.
+
+  Returns:
+    The sampled per-tensor sums plus `__grand_total__`, `__tensor_count__`,
+    and `__element_count__`.
+  """
   if not arrays:
     return {
         "__grand_total__": 0.0,
         "__tensor_count__": 0,
         "__element_count__": 0,
     }
+  packed_4bit = packed_4bit or {}
   per_tensor = [0.0] * len(arrays)
   jax_groups: dict[jax.sharding.Sharding, list[tuple[int, jax.Array]]] = (
       collections.defaultdict(list)
   )
   for idx, arr in enumerate(arrays):
-    if isinstance(arr, jax.Array):
+    if idx in packed_4bit:
+      scalar = _fused_unpacked_l1_sum(arr, packed_4bit[idx])
+      jax_groups[scalar.sharding].append((idx, scalar))
+    elif isinstance(arr, jax.Array):
       scalar = _fused_l1_sum(arr)
       jax_groups[scalar.sharding].append((idx, scalar))
     else:
@@ -629,7 +693,13 @@ def compute_checksums(
   }
   out["__grand_total__"] = float(math.fsum(per_tensor))
   out["__tensor_count__"] = len(arrays)
-  out["__element_count__"] = int(sum(int(a.size) for a in arrays))
+  # A byte view holds two 4-bit values per element.
+  out["__element_count__"] = int(
+      sum(
+          int(a.size) * (2 if idx in packed_4bit else 1)
+          for idx, a in enumerate(arrays)
+      )
+  )
   return out
 
 
