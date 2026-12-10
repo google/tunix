@@ -293,7 +293,7 @@ def _install_trajectory_hooks(recorder, response_reserve):
     response_reserve: Response tokens withheld from generation for environment
       output after the last model call.
   """
-  from tunix.rl.agentic.trajectory import trajectory_collect_engine
+  from tunix.rl.rollout import trajectory_collect_engine
 
   engine_cls = trajectory_collect_engine.TrajectoryCollectEngine
   original_timed_call = engine_cls._run_with_timing

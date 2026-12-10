@@ -475,7 +475,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
       )
 
       with mock.patch(
-          "tunix.rl.agentic.trajectory.trajectory_collect_engine.TrajectoryCollectEngine"
+          "tunix.rl.rollout.trajectory_collect_engine.TrajectoryCollectEngine"
       ) as mock_engine_cls:
         mock_instance = mock.AsyncMock()
         mock_instance.collect.return_value = {}
@@ -1475,7 +1475,7 @@ class ResponseBudgetAnnotationTest(absltest.TestCase):
           config=base_rollout.RolloutConfig(),
       )
       with mock.patch(
-          "tunix.rl.agentic.trajectory.trajectory_collect_engine.TrajectoryCollectEngine"
+          "tunix.rl.rollout.trajectory_collect_engine.TrajectoryCollectEngine"
       ) as mock_engine_cls:
         mock_instance = mock.AsyncMock()
         mock_instance.collect.return_value = {}

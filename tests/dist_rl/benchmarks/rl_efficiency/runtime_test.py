@@ -27,7 +27,7 @@ import jax
 import jax.numpy as jnp
 from tunix.dist_rl.benchmarks.rl_efficiency import runtime
 from tunix.rl.agentic.agents import agent_types
-from tunix.rl.agentic.trajectory import trajectory_collect_engine
+from tunix.rl.rollout import trajectory_collect_engine
 
 
 class RuntimeTest(unittest.TestCase):

@@ -121,7 +121,7 @@ generating trajectories with stale parameters.
 ### Trajectory Batching and Grouping
 
 Tunix supports batching of agentic trajectories through `GroupQueueManager`
-(`tunix.rl.agentic.queue_manager.group_queue_manager.GroupQueueManager`). Used
+(`tunix.rl.infra.queue.group_queue_manager.GroupQueueManager`). Used
 within `RolloutOrchestrator`, it collects `TrajectoryItem` instances into
 buckets using a configurable `key_fn` (defaulting in `RolloutOrchestrator` to
 `item.prompt_id`) or a custom `group_fn(buckets, item)`. In

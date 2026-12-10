@@ -56,8 +56,8 @@ from tunix.rl.rollout import base_rollout
 from tunix.utils import compat
 from tunix.rl.agentic.pipeline import rollout_orchestrator
 from tunix.rl.agentic.rewards import reward  # pylint: disable=unused-import
-from tunix.rl.agentic.trajectory import trajectory_collect_engine
 from tunix.rl.infra.queue import data_queue as queue_lib
+from tunix.rl.rollout import trajectory_collect_engine
 from tunix.sft import checkpoint_options
 from tunix.sft import utils as sft_utils
 

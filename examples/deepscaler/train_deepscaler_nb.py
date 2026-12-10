@@ -63,7 +63,7 @@ with cm:
   from tunix.rl.agentic.agentic_grpo_learner import GRPOConfig, GRPOLearner
   from tunix.rl.agentic.agents import model_agent
   from tunix.rl.agentic.environments import task_environment
-  from tunix.rl.agentic.trajectory import trajectory_collect_engine
+  from tunix.rl.rollout import trajectory_collect_engine
   from tunix.rl.agentic.parser.chat_template_parser import parser
   from tunix.rl import rl_cluster as rl_engine_lib
   from tunix.rl.rollout import base_rollout

@@ -263,7 +263,7 @@ def _extract_reward(item: Any) -> float:
 
   The orchestrator consumes only "Token"-mode trajectories, which are plain
   dicts carrying `trajectory_reward` (see
-  `tunix.rl.agentic.trajectory.trajectory_collect_engine`). Anything else is
+  `tunix.rl.rollout.trajectory_collect_engine`). Anything else is
   rejected rather than coerced.
 
   There is deliberately no default to avoid a silent failure.

@@ -329,9 +329,11 @@ class AgenticRLLearnerTest(parameterized.TestCase):
     self.assertEqual(scalar_out[0]["step"].dtype, np.int32)
 
   def test_trajectory_micro_batch_requires_divisible_actor_shards(self):
-    devices = np.asarray(jax.devices()[:4])
+    # Uses only two devices: other test modules sharing this pytest process
+    # (e.g. agentic_grpo_learner_test) may initialize JAX with two CPU devices.
+    devices = np.asarray(jax.devices()[:2])
     with mock.patch.object(rl_utils, "is_sharing_weights", return_value=False):
-      for mesh_shape, should_fail in (((4, 1), True), ((2, 2), False)):
+      for mesh_shape, should_fail in (((2, 1), True), ((1, 2), False)):
         with self.subTest(mesh_shape=mesh_shape):
           actor_mesh = jax.sharding.Mesh(
               devices.reshape(mesh_shape), ("fsdp", "tp")
@@ -348,7 +350,7 @@ class AgenticRLLearnerTest(parameterized.TestCase):
                   mini_batch_size=2,
                   train_micro_batch_size=1,
                   num_generations=4,
-                  train_trajectory_micro_batch_size=2,
+                  train_trajectory_micro_batch_size=1,
               )
           )
           rl_engine.cluster_config.rollout_config = base_rollout.RolloutConfig(
@@ -361,8 +363,8 @@ class AgenticRLLearnerTest(parameterized.TestCase):
           if should_fail:
             with self.assertRaisesRegex(
                 ValueError,
-                r"train_trajectory_micro_batch_size=2 must be a multiple of"
-                r" actor data_sharding_axis shards=4",
+                r"train_trajectory_micro_batch_size=1 must be a multiple of"
+                r" actor data_sharding_axis shards=2",
             ):
               DummyLearner(
                   rl_engine=rl_engine,

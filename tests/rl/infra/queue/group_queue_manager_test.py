@@ -18,7 +18,7 @@ import asyncio
 
 from absl.testing import absltest
 from tunix.rl.agentic.agents import agent_types
-from tunix.rl.agentic.queue_manager import group_queue_manager
+from tunix.rl.infra.queue import group_queue_manager
 
 
 def _create_item(

@@ -30,8 +30,8 @@ from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.agentic.trajectory import router_replay_assembler
-from tunix.rl.agentic.trajectory import trajectory_collect_engine
 from tunix.rl.rollout import base_rollout
+from tunix.rl.rollout import trajectory_collect_engine
 from tunix.trajectory import converter as converter_lib
 from tunix.trajectory import in_memory_store
 
@@ -3284,7 +3284,11 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
           10.0 + threshold,
           10.0 + threshold,
       ]
-      orig_verbosity = trajectory_collect_engine.logging.get_verbosity()
+      # Restore the raw absl logger level: round-tripping through
+      # get_verbosity()/set_verbosity() would pin an inherited (NOTSET) level to
+      # the effective one and leak into later tests in the same process.
+      absl_logger = trajectory_collect_engine.logging.get_absl_logger()
+      orig_level = absl_logger.level
       try:
         trajectory_collect_engine.logging.set_verbosity(
             trajectory_collect_engine.logging.DEBUG
@@ -3314,7 +3318,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
             info_cm.output,
         )
       finally:
-        trajectory_collect_engine.logging.set_verbosity(orig_verbosity)
+        absl_logger.setLevel(orig_level)
 
   def test_env_op_span_wraps_reset_and_step_exception(self):
     spans: list[tuple[str, int | None, bool]] = []
