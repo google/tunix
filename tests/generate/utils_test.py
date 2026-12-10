@@ -3791,9 +3791,7 @@ class FlatLogprobsTest(parameterized.TestCase):
           [-0.5, -1.5],
       )
     self.assertTrue(utils._FAST_LOGPROBS_STATE["off"])
-    with mock.patch.object(
-        utils, "_flat_logprobs_fast", wraps=read
-    ) as reader:
+    with mock.patch.object(utils, "_flat_logprobs_fast", wraps=read) as reader:
       self.assertEqual(
           utils.get_logprobs_from_vllm_output([5, 9], flat, fast=True),
           [-0.5, -1.5],
