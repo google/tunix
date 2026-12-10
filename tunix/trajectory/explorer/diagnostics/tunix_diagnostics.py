@@ -67,7 +67,8 @@ class TunixDiagnostics(
 ):
   """Diagnostics for Tunix RL trajectories (`TunixTrajectory`).
 
-  Columns (all but `valid`, `logp_mean` and `logp_min` are hidden):
+  Columns (all but `valid`, `logp_mean` and `logp_min` are hidden from the
+  `summary` table; `show` prints its own selection, see `format_show_header`):
     masked_out: Whether the overlong filter zeroed the trajectory's training
       masks; null until the episode is post-processed.
     prompt_id: The prompt the rollout answered; the rollouts of a prompt form
@@ -76,6 +77,8 @@ class TunixDiagnostics(
       trainer's `trajectory_queue_manager.default_key_fn`. It is the rollout's
       `group_key`, so `summary --limit` and the prompt groups agree on what a
       group is.
+    group_index: The index of the rollout among the samples of its prompt;
+      null if `prompt_id` is null (the rollout is ungrouped).
     trainable_tokens: The number of tokens the policy sampled (mask 1), the
       sum of the agent steps' `assistant_masks`: 0 if the rollout has no agent
       step, and null if it has some but none reports masks. The overlong
@@ -110,6 +113,7 @@ class TunixDiagnostics(
   COLUMN_DTYPES = types.MappingProxyType({
       "masked_out": "boolean",
       "prompt_id": "string",
+      "group_index": "Int64",
       "trainable_tokens": "Int64",
       "valid": "boolean",
       "logp_mean": "Float64",
@@ -121,22 +125,25 @@ class TunixDiagnostics(
   HIDDEN_COLUMNS = frozenset({
       "masked_out",
       "prompt_id",
+      "group_index",
       "trainable_tokens",
       "logp_tokens",
       "nonfinite_logp",
       "misaligned_logp_steps",
   })
   # `compute_columns` reads these from the metadata, never from the steps.
-  METADATA_COLUMNS = frozenset({"masked_out", "prompt_id"})
+  METADATA_COLUMNS = frozenset({"masked_out", "prompt_id", "group_index"})
 
   def compute_columns(
       self, record: trajectory_lib.TunixTrajectory
   ) -> Mapping[str, schema_diagnostics.JsonScalar]:
     """Returns the record's value of each column."""
+    prompt_id = self.group_key(record)
     trainable_tokens = _trainable_tokens(record)
     return {
         "masked_out": record.masked_out,
-        "prompt_id": self.group_key(record),
+        "prompt_id": prompt_id,
+        "group_index": None if prompt_id is None else record.group_index,
         "trainable_tokens": trainable_tokens,
         "valid": _is_valid(record, trainable_tokens),
         **_logprob_columns(record),
@@ -177,6 +184,33 @@ class TunixDiagnostics(
     if not isinstance(metadata, trajectory_lib.TunixTrajectoryMetadata):
       return None
     return metadata.prompt_id or None
+
+  def format_show_header(
+      self, values: Mapping[str, schema_diagnostics.JsonScalar]
+  ) -> Sequence[str]:
+    """Returns the header lines of a rollout in `show`.
+
+    They give its prompt, its index among the prompt's samples, its validity
+    and its logprobs at mask 1: their mean, their minimum, and `logp_finite`,
+    the number of finite ones out of all of them (see `_format_logp_finite`).
+
+    Args:
+      values: The rollout's `extract()` values.
+    """
+    float_spec = formatting.FLOAT_SPEC
+    return [
+        *(
+            f"{column}: {formatting.format_optional(values[column], spec)}"
+            for column, spec in (
+                ("prompt_id", ""),
+                ("group_index", ""),
+                ("valid", ""),
+                ("logp_mean", float_spec),
+                ("logp_min", float_spec),
+            )
+        ),
+        f"logp_finite: {_format_logp_finite(values)}",
+    ]
 
   def format_summary_totals(
       self,
@@ -493,6 +527,30 @@ def _format_logprobs(logprobs: schema_diagnostics.JsonValue) -> list[str]:
   ]
 
 
+def _format_logp_finite(
+    values: Mapping[str, schema_diagnostics.JsonScalar],
+) -> str:
+  """Returns the `logp_finite` value of a rollout's header in `show`.
+
+  Args:
+    values: The rollout's `extract()` values.
+
+  Returns:
+    The number of finite logprobs at mask 1 out of all of them, e.g. `47/48`,
+    then the number of misaligned steps, whose logprobs are not counted, if
+    any; `-` if no agent step reports logprobs.
+  """
+  if values["logp_tokens"] is None:
+    return formatting.MISSING
+  num_finite = _as_int(values["logp_tokens"])
+  num_logprobs = num_finite + _as_int(values["nonfinite_logp"])
+  num_misaligned = _as_int(values["misaligned_logp_steps"])
+  if not num_misaligned:
+    return f"{num_finite}/{num_logprobs}"
+  steps = "step" if num_misaligned == 1 else "steps"
+  return f"{num_finite}/{num_logprobs} ({num_misaligned} misaligned {steps})"
+
+
 def _format_prompt_groups(
     groups: Mapping[str, schema_diagnostics.JsonValue],
 ) -> list[str]:
@@ -593,7 +651,7 @@ def _as_list(
 
 
 def _as_int(value: schema_diagnostics.JsonValue) -> int:
-  """Returns `value`, a count of the run summary, or raises TypeError."""
+  """Returns `value`, a count, or raises TypeError."""
   if not isinstance(value, int):
-    raise TypeError(f"Expected an int in the run summary, got {value!r}.")
+    raise TypeError(f"Expected an int count, got {value!r}.")
   return value
