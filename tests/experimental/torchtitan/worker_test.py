@@ -301,6 +301,93 @@ def _run_worker_process(
   dist.destroy_process_group()
 
 
+def _run_step_metric_accumulator_reduce_process(
+    rank: int,
+    world_size: int,
+    master_port: int,
+    shared_result: dict[str, Any],
+):
+  os.environ["MASTER_ADDR"] = "127.0.0.1"
+  os.environ["MASTER_PORT"] = str(master_port)
+  os.environ["RANK"] = str(rank)
+  os.environ["WORLD_SIZE"] = str(world_size)
+  dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+  try:
+    pg = dist.new_group(ranks=list(range(world_size)), backend="gloo")
+    acc = grpo_loss.StepMetricAccumulator()
+    if rank == 0:
+      out = algorithm_config.PolicyLossOutput(
+          loss_sum=torch.tensor(4.0),
+          denominator=torch.tensor(2.0),
+          metrics={"pg_clipfrac": torch.tensor(1.0)},
+          token_denom=torch.tensor(5.0),
+      )
+      aux = grpo_loss._AuxMetricStats(
+          valid_token_count=torch.tensor(4.0),
+          valid_token_sums={"rollout_corr/logp_diff_mean": torch.tensor(2.0)},
+          active_seq_count=torch.tensor(2.0),
+          active_seq_sums={"rollout_corr/seq_kl_mean": torch.tensor(0.6)},
+          max_metrics={"rollout_corr/is_weight_max": torch.tensor(2.5)},
+          min_metrics={
+              "rollout_corr/is_weight_min": torch.tensor(0.45),
+              "empty_min": torch.tensor(float("inf")),
+          },
+          pearson_blocks={
+              "rollout_corr/probs_pearson_corr": torch.tensor(
+                  (3.0, 0.999001, 0.999002, 1.2e-11, 2.0e-11, 1.8e-11),
+                  dtype=torch.float64,
+              )
+          },
+      )
+      acc.add(
+          out,
+          entropy_sum=torch.tensor(3.0),
+          entropy_denom=torch.tensor(2.0),
+          aux_stats=aux,
+      )
+    else:
+      out = algorithm_config.PolicyLossOutput(
+          loss_sum=torch.tensor(6.0),
+          denominator=torch.tensor(3.0),
+          metrics={"pg_clipfrac": torch.tensor(3.0)},
+          token_denom=torch.tensor(3.0),
+      )
+      aux = grpo_loss._AuxMetricStats(
+          valid_token_count=torch.tensor(6.0),
+          valid_token_sums={"rollout_corr/logp_diff_mean": torch.tensor(8.0)},
+          active_seq_count=torch.tensor(3.0),
+          active_seq_sums={"rollout_corr/seq_kl_mean": torch.tensor(1.4)},
+          max_metrics={"rollout_corr/is_weight_max": torch.tensor(1.5)},
+          min_metrics={
+              "rollout_corr/is_weight_min": torch.tensor(float("inf")),
+              "empty_min": torch.tensor(float("inf")),
+          },
+          pearson_blocks={
+              "rollout_corr/probs_pearson_corr": torch.tensor(
+                  (5.0, 0.999004, 0.999005, -0.5e-11, 3.0e-11, 2.5e-11),
+                  dtype=torch.float64,
+              )
+          },
+      )
+      acc.add(
+          out,
+          entropy_sum=torch.tensor(7.0),
+          entropy_denom=torch.tensor(3.0),
+          aux_stats=aux,
+      )
+
+    loss_sum, denom, metrics = acc.reduce(
+        device=torch.device("cpu"), dp_group=cast(dist.ProcessGroup, pg)
+    )
+    shared_result[f"rank_{rank}"] = {
+        "loss_sum": loss_sum,
+        "denom": denom,
+        "metrics": metrics,
+    }
+  finally:
+    dist.destroy_process_group()
+
+
 def _run_checkpoint_worker_process(
     rank: int,
     world_size: int,
@@ -1135,12 +1222,15 @@ class TorchTitanWorkerTest(absltest.TestCase):
     self.assertIn("grad_norm", metrics)
     self.assertIn("learning_rate", metrics)
 
+    self.assertIn("entropy", metrics)
+
     # Parity with 1-rank reference
     ref_metrics = shared_result["ref_metrics"]
     self.assertAlmostEqual(metrics["loss"], ref_metrics["loss"], places=4)
     self.assertAlmostEqual(
         metrics["grad_norm"], ref_metrics["grad_norm"], places=4
     )
+    self.assertAlmostEqual(metrics["entropy"], ref_metrics["entropy"], places=3)
 
     # 2-rank FSDP2 MixedPrecisionPolicy casts embeddings/RMSNorm to bf16 while
     # 1-rank torch.autocast keeps them fp32 (~1.2e-4 logp delta on bf16).
@@ -2371,6 +2461,547 @@ class TorchTitanWorkerTest(absltest.TestCase):
       mock_bcast.assert_not_called()
       mock_engine.save_dcp_checkpoint.assert_not_called()
       mock_engine.load_dcp_checkpoint.assert_not_called()
+
+  def test_failed_tombstone_row_parity_engine_and_per_token_logps(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine_with_tomb = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    engine_clean = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    algo_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+        beta=0.1,
+        kl_loss_mode="kl",
+        use_rollout_logps=False,
+    )
+    engine_with_tomb.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+    engine_clean.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+
+    payload_with_tomb = datatypes.RLTrainerPayload(
+        prompt_ids=np.array(
+            [[0, 10, 11, 12], [0, 0, 0, 0], [13, 14, 15, 16]], dtype=np.int32
+        ),
+        prompt_mask=np.array(
+            [[0, 1, 1, 1], [0, 0, 0, 0], [1, 1, 1, 1]], dtype=np.int32
+        ),
+        completion_ids=np.array(
+            [[20, 21, 2], [0, 0, 0], [22, 2, 0]], dtype=np.int32
+        ),
+        completion_mask=np.array(
+            [[1, 1, 1], [0, 0, 0], [1, 1, 0]], dtype=np.int32
+        ),
+        advantages=np.array([1.25, 0.0, -0.75], dtype=np.float32),
+        old_per_token_logps=np.array(
+            [
+                [-4.2, -4.8, -3.7],
+                [-float("inf"), float("nan"), 0.0],
+                [-4.0, -4.5, -9.0],
+            ],
+            dtype=np.float32,
+        ),
+        ref_per_token_logps=np.full((3, 3), -4.4, dtype=np.float32),
+    )
+    keep_idx = np.array([0, 2])
+    assert payload_with_tomb.old_per_token_logps is not None
+    assert payload_with_tomb.ref_per_token_logps is not None
+    payload_clean = datatypes.RLTrainerPayload(
+        prompt_ids=payload_with_tomb.prompt_ids[keep_idx],
+        prompt_mask=payload_with_tomb.prompt_mask[keep_idx],
+        completion_ids=payload_with_tomb.completion_ids[keep_idx],
+        completion_mask=payload_with_tomb.completion_mask[keep_idx],
+        advantages=payload_with_tomb.advantages[keep_idx],
+        old_per_token_logps=payload_with_tomb.old_per_token_logps[keep_idx],
+        ref_per_token_logps=payload_with_tomb.ref_per_token_logps[keep_idx],
+    )
+
+    logps_tomb = engine_with_tomb.per_token_logps(
+        payload_with_tomb.prompt_ids,
+        payload_with_tomb.completion_ids,
+        pad_id=0,
+        temperature=1.0,
+        prompt_mask=payload_with_tomb.prompt_mask > 0,
+    )
+    logps_clean = engine_clean.per_token_logps(
+        payload_clean.prompt_ids,
+        payload_clean.completion_ids,
+        pad_id=0,
+        temperature=1.0,
+        prompt_mask=payload_clean.prompt_mask > 0,
+    )
+    np.testing.assert_allclose(logps_tomb[keep_idx], logps_clean, atol=1e-5)
+
+    engine_with_tomb.fwd_bwd(payload_with_tomb)
+    engine_clean.fwd_bwd(payload_clean)
+    for (n_t, p_t), (n_c, p_c) in zip(
+        engine_with_tomb.model.named_parameters(),
+        engine_clean.model.named_parameters(),
+    ):
+      self.assertEqual(n_t, n_c)
+      if p_t.grad is not None or p_c.grad is not None:
+        assert p_t.grad is not None and p_c.grad is not None
+        torch.testing.assert_close(p_t.grad, p_c.grad, atol=1e-5, rtol=1e-5)
+
+    _, metrics_tomb = engine_with_tomb.update()
+    _, metrics_clean = engine_clean.update()
+    self.assertEqual(set(metrics_tomb.keys()), set(metrics_clean.keys()))
+    for k in metrics_clean:
+      self.assertAlmostEqual(
+          metrics_tomb[k], metrics_clean[k], places=5, msg=f"metric={k}"
+      )
+
+  def test_worker_prebroadcast_tombstone_passes_and_active_empty_prompt_rejects(
+      self,
+  ):
+    mock_engine = mock.MagicMock(spec=TorchTitanEngine)
+    mock_engine.policy_version = 1
+    mock_engine.algo_config = algorithm_config.GRPOConfig(
+        loss_algo="grpo", loss_agg_mode="token-mean"
+    )
+    mock_pg = mock.MagicMock(spec=dist.ProcessGroup)
+    mock_dp_pg = mock.MagicMock(spec=dist.ProcessGroup)
+    worker = TorchTitanTrainerWorker(
+        engine=mock_engine, control_pg=mock_pg, dp_pg=mock_dp_pg
+    )
+    worker.start()
+
+    # Pure tombstone row: empty prompt + all-zero completion_mask/completion.
+    tomb_payload = datatypes.RLTrainerPayload(
+        prompt_ids=np.array([[10, 11], [0, 0]], dtype=np.int32),
+        prompt_mask=np.array([[1, 1], [0, 0]], dtype=np.int32),
+        completion_ids=np.array([[20, 2], [0, 0]], dtype=np.int32),
+        completion_mask=np.array([[1, 1], [0, 0]], dtype=np.int32),
+        advantages=np.array([1.0, 0.0], dtype=np.float32),
+    )
+    tomb_logps_req = datatypes.LogprobsRequest(
+        request_id="lp_tomb",
+        prompt_tokens=np.array([[10, 11], [0, 0], [12, 13]], dtype=np.int32),
+        completion_tokens=np.array(
+            [[20, 2], [0, 0], [21, 2]], dtype=np.int32
+        ),
+        temperature=1.0,
+        pad_id=7,
+        eos_id=2,
+        token_mask=np.array(
+            [
+                [True, True, True, False],
+                [False, False, False, False],
+                [True, True, True, True],
+            ],
+            dtype=np.bool_,
+        ),
+    )
+    # Illegal row: empty prompt + non-zero completion.
+    bad_payload = dataclasses.replace(
+        tomb_payload,
+        completion_mask=np.array([[1, 1], [1, 0]], dtype=np.int32),
+    )
+    bad_logps_req = dataclasses.replace(
+        tomb_logps_req,
+        prompt_tokens=tomb_logps_req.prompt_tokens[:2],
+        completion_tokens=np.array([[20, 2], [21, 0]], dtype=np.int32),
+        pad_id=0,
+        token_mask=None,
+    )
+
+    def _gather(local_logps, gathered, **kwargs):
+      del kwargs
+      gathered[:] = [local_logps, local_logps]
+
+    with (
+        mock.patch.object(
+            dist, "get_world_size", autospec=True, return_value=2
+        ),
+        mock.patch.object(
+            dist, "broadcast_object_list", autospec=True
+        ) as mock_bcast,
+        mock.patch.object(
+            dist, "gather_object", autospec=True, side_effect=_gather
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "prompt_len <= 0"):
+        worker.fwd_bwd(datatypes.TrainRequest(payload=bad_payload))
+      with self.assertRaisesRegex(ValueError, "prompt_len <= 0"):
+        worker.per_token_logps(bad_logps_req)
+      mock_bcast.assert_not_called()
+      self.assertFalse(worker._spmd_broken)
+      self.assertEqual(worker.state, datatypes.WorkerState.READY)
+
+      # Tombstone row succeeds and odd batch (3 rows over 2 ranks) pads
+      # `completion_mask` consistently across ranks.
+      worker.fwd_bwd(datatypes.TrainRequest(payload=tomb_payload))
+      self.assertEqual(mock_bcast.call_count, 1)
+      mock_engine.per_token_logps.return_value = np.zeros(
+          (2, 2), dtype=np.float32
+      )
+      resp = worker.per_token_logps(tomb_logps_req)
+      self.assertEqual(resp.per_token_logps.shape, (3, 2))
+      self.assertEqual(mock_bcast.call_count, 2)
+      bcast_cmd = mock_bcast.call_args_list[1].args[0][0]
+      self.assertEqual(bcast_cmd[0], "per_token_logps")
+      self.assertLen(bcast_cmd, 7)
+      np.testing.assert_array_equal(
+          bcast_cmd[4][0], [[True, False], [False, False]]
+      )
+      np.testing.assert_array_equal(
+          bcast_cmd[4][1], [[True, True], [True, False]]
+      )
+      np.testing.assert_array_equal(
+          mock_engine.per_token_logps.call_args.kwargs["completion_mask"],
+          bcast_cmd[4][0],
+      )
+
+  def test_worker_per_token_logps_tombstone_with_nonzero_pad_id(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+        seq_bucket_size=16,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    self.assertEqual(engine._bucket_lengths(0, 3), (13, 32))
+    worker = TorchTitanTrainerWorker(
+        engine=engine, control_pg=None, dp_pg=None
+    )
+    worker.start()
+
+    prompt_tokens = np.array([[10, 11, 12], [0, 0, 0]], dtype=np.int32)
+    completion_tokens = np.array([[20, 21, 7], [0, 0, 0]], dtype=np.int32)
+    token_mask = np.array(
+        [[True, True, True, True, True, False], [False] * 6],
+        dtype=np.bool_,
+    )
+    batched_req = datatypes.LogprobsRequest(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        token_mask=token_mask,
+        temperature=1.0,
+        pad_id=7,
+        eos_id=2,
+    )
+    resp = worker.per_token_logps(batched_req)
+    self.assertEqual(resp.per_token_logps.shape, (2, 3))
+    self.assertTrue(np.all(np.isfinite(resp.per_token_logps)))
+
+    # Empty prompt with active completion token in `token_mask` must fail even
+    # when `completion_tokens` contains non-zero pad_id-like zeros.
+    bad_token_mask = token_mask.copy()
+    bad_token_mask[1, 3] = True
+    with self.assertRaisesRegex(ValueError, "prompt_len <= 0"):
+      worker.per_token_logps(
+          dataclasses.replace(batched_req, token_mask=bad_token_mask)
+      )
+
+    # Follower rank receives `slices_cm[rank]` through `run_follower_loop`.
+    follower_cmds = iter([
+        [
+            "per_token_logps",
+            [prompt_tokens[:1], prompt_tokens[1:]],
+            [token_mask[:1, :3], token_mask[1:, :3]],
+            [completion_tokens[:1], completion_tokens[1:]],
+            [token_mask[:1, 3:], token_mask[1:, 3:]],
+            7,
+            1.0,
+        ],
+        ["stop"],
+    ])
+    gathered_rank1: list[np.ndarray] = []
+
+    def _follower_bcast(msg, **_kwargs):
+      msg[0] = next(follower_cmds)
+
+    def _follower_gather(local_logps, *_args, **_kwargs):
+      gathered_rank1.append(local_logps)
+
+    with (
+        mock.patch.object(
+            dist,
+            "broadcast_object_list",
+            autospec=True,
+            side_effect=_follower_bcast,
+        ),
+        mock.patch.object(
+            dist,
+            "gather_object",
+            autospec=True,
+            side_effect=_follower_gather,
+        ),
+    ):
+      mock_pg = mock.MagicMock(spec=dist.ProcessGroup)
+      run_follower_loop(engine, mock_pg, mock_pg, 1)
+    self.assertLen(gathered_rank1, 1)
+    self.assertEqual(gathered_rank1[0].shape, (1, 3))
+    self.assertTrue(np.all(np.isfinite(gathered_rank1[0])))
+    np.testing.assert_allclose(
+        gathered_rank1[0], resp.per_token_logps[1:], atol=1e-5
+    )
+
+    single_req = datatypes.LogprobsRequest(
+        prompt_tokens=prompt_tokens[:1],
+        completion_tokens=completion_tokens[:1],
+        token_mask=token_mask[:1],
+        temperature=1.0,
+        pad_id=7,
+        eos_id=2,
+    )
+    single_resp = worker.per_token_logps(single_req)
+    np.testing.assert_allclose(
+        resp.per_token_logps[:1], single_resp.per_token_logps, atol=1e-5
+    )
+
+    with self.assertRaisesRegex(ValueError, "completion_mask shape"):
+      engine.per_token_logps(
+          prompt_tokens=prompt_tokens,
+          completion_tokens=completion_tokens,
+          pad_id=7,
+          temperature=1.0,
+          prompt_mask=token_mask[:, :3],
+          completion_mask=np.ones((2, 1), dtype=np.bool_),
+      )
+
+  def test_custom_policy_loss_scalar_metrics_and_non_scalar_rejection(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    algo_cfg = algorithm_config.AlgorithmConfig(
+        beta=0.0, use_rollout_logps=False
+    )
+
+    def _non_scalar_metric_loss(
+        inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+        algo_cfg_arg: algorithm_config.AlgorithmConfig,
+    ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+      del algo_cfg_arg
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-torch.sum(inputs.per_token_logps),
+          denominator=torch.tensor(1.0),
+          metrics={
+              "rollout_corr/probs_pearson_corr": torch.zeros(
+                  (6,), dtype=torch.float32
+              ),
+          },
+      )
+
+    with self.assertRaisesRegex(ValueError, "0D scalar"):
+      engine.configure(algo_cfg, loss_fn=_non_scalar_metric_loss)
+
+    for bad_field in ("loss_sum", "denominator", "token_denom"):
+      with self.subTest(bad_field=bad_field):
+
+        def _non_scalar_field_loss(
+            inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+            algo_cfg_arg: algorithm_config.AlgorithmConfig,
+            field_name: str = bad_field,
+        ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+          del algo_cfg_arg
+          base_loss = -torch.sum(inputs.per_token_logps)
+          loss_sum = (
+              base_loss.unsqueeze(0) if field_name == "loss_sum" else base_loss
+          )
+          denom = (
+              torch.ones((1,))
+              if field_name == "denominator"
+              else torch.tensor(1.0)
+          )
+          tok_d = torch.ones((1,)) if field_name == "token_denom" else None
+          return algorithm_config.PolicyLossOutput(
+              loss_sum=loss_sum, denominator=denom, token_denom=tok_d
+          )
+
+        with self.assertRaisesRegex(ValueError, "0D scalar"):
+          engine.configure(algo_cfg, loss_fn=_non_scalar_field_loss)
+
+    def _custom_scalar_metrics_loss(
+        inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+        algo_cfg_arg: algorithm_config.AlgorithmConfig,
+    ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+      del algo_cfg_arg
+      mask = inputs.completion_mask.to(torch.float32)
+      token_denom = torch.sum(mask)
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-torch.sum(inputs.per_token_logps * mask),
+          denominator=token_denom.clamp(min=1.0),
+          metrics={
+              "rollout_corr/logp_diff_mean": (token_denom * 0.5).detach(),
+              "rollout_corr/probs_pearson_corr": (
+                  (token_denom * 0.25).detach()
+              ),
+              "rollout_corr/is_weight_max": (token_denom * 2.0).detach(),
+          },
+          token_denom=token_denom,
+      )
+
+    engine.configure(algo_cfg, loss_fn=_custom_scalar_metrics_loss, pad_id=0)
+    engine.fwd_bwd(_make_payload(1))
+    _, metrics = engine.update()
+    self.assertAlmostEqual(metrics["rollout_corr/logp_diff_mean"], 0.5)
+    self.assertAlmostEqual(metrics["rollout_corr/probs_pearson_corr"], 0.25)
+    self.assertAlmostEqual(metrics["rollout_corr/is_weight_max"], 2.0)
+
+  def test_custom_policy_loss_drgrpo_and_token_mean_entropy(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+
+    # Amplify output logits so unequal-length completion tokens have distinct
+    # entropies (setUp initializes RMSNorm and lm_head weights with std=0.02).
+    with torch.no_grad():
+      for name, param in engine.model.named_parameters():
+        if name.endswith("norm.weight"):
+          param.fill_(1.0)
+        elif name.endswith("lm_head.weight"):
+          param.mul_(10.0)
+
+    def _custom_loss(
+        inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+        algo_cfg: algorithm_config.AlgorithmConfig,
+    ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+      del algo_cfg
+      mask = inputs.completion_mask.to(torch.float32)
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-torch.sum(inputs.per_token_logps * mask),
+          denominator=torch.sum(mask).clamp(min=1.0),
+      )
+
+    # Unequal-length completions distinguish token-mean from
+    # sequence-mean-token-mean entropy.
+    unequal_payload = datatypes.RLTrainerPayload(
+        prompt_ids=np.array([[10, 11, 12], [13, 14, 15]], dtype=np.int32),
+        prompt_mask=np.ones((2, 3), dtype=np.int32),
+        completion_ids=np.array(
+            [[20, 21, 22, 23], [24, 0, 0, 0]], dtype=np.int32
+        ),
+        completion_mask=np.array(
+            [[1, 1, 1, 1], [1, 0, 0, 0]], dtype=np.int32
+        ),
+        advantages=np.array([1.0, -1.0], dtype=np.float32),
+    )
+
+    def _expected_entropies() -> tuple[float, float]:
+      with torch.no_grad():
+        _, token_ent = engine._compute_completion_logps(
+            prompt_ids=unequal_payload.prompt_ids,
+            prompt_mask=unequal_payload.prompt_mask,
+            completion_ids=unequal_payload.completion_ids,
+            pad_id=0,
+            temperature=1.0,
+            total_length=None,
+            completion_mask=unequal_payload.completion_mask,
+            compute_entropy=True,
+        )
+      assert token_ent is not None
+      mask_t = torch.tensor(
+          unequal_payload.completion_mask, dtype=torch.float32
+      )
+      expected_tok = float(
+          (torch.sum(token_ent * mask_t) / torch.sum(mask_t)).item()
+      )
+      seq_means = torch.sum(token_ent * mask_t, dim=-1) / torch.sum(
+          mask_t, dim=-1
+      )
+      expected_seq = float(torch.mean(seq_means).item())
+      return expected_tok, expected_seq
+
+    expected_tok_mean, expected_seq_mean = _expected_entropies()
+    self.assertGreater(abs(expected_tok_mean - expected_seq_mean), 1e-4)
+
+    dr_cfg = algorithm_config.DrGRPOConfig()
+    engine.configure(dr_cfg, loss_fn=_custom_loss, pad_id=0)
+    engine.fwd_bwd(unequal_payload)
+    _, dr_metrics = engine.update()
+    self.assertAlmostEqual(dr_metrics["entropy"], expected_seq_mean, places=5)
+
+    expected_tok_mean_2, expected_seq_mean_2 = _expected_entropies()
+    self.assertGreater(abs(expected_tok_mean_2 - expected_seq_mean_2), 1e-4)
+
+    tok_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo", loss_agg_mode="token-mean"
+    )
+    engine.configure(tok_cfg, loss_fn="grpo", pad_id=0)
+    engine.fwd_bwd(unequal_payload)
+    _, tok_metrics = engine.update()
+    self.assertAlmostEqual(
+        tok_metrics["entropy"], expected_tok_mean_2, places=5
+    )
+
+  def test_multiprocess_step_metric_accumulator_reduce_parity(self):
+    world_size = 2
+    master_port = portpicker.pick_unused_port()
+    with mp.Manager() as manager:  # pyrefly: ignore[missing-attribute]
+      managed_result = manager.dict()
+      mp.spawn(
+          _run_step_metric_accumulator_reduce_process,
+          args=(world_size, master_port, managed_result),
+          nprocs=world_size,
+          join=True,
+      )
+      res0 = dict(managed_result["rank_0"])
+      res1 = dict(managed_result["rank_1"])
+
+    for res in (res0, res1):
+      self.assertAlmostEqual(res["loss_sum"], 10.0)
+      self.assertAlmostEqual(res["denom"], 5.0)
+      m = res["metrics"]
+      self.assertAlmostEqual(m["pg_clipfrac"], 4.0 / 8.0)
+      self.assertAlmostEqual(m["rollout_corr/logp_diff_mean"], 10.0 / 10.0)
+      self.assertAlmostEqual(m["rollout_corr/seq_kl_mean"], 2.0 / 5.0)
+      self.assertAlmostEqual(m["rollout_corr/is_weight_max"], 2.5)
+      self.assertAlmostEqual(m["rollout_corr/is_weight_min"], 0.45)
+      self.assertEqual(m["empty_min"], 0.0)
+      self.assertAlmostEqual(m["entropy"], 10.0 / 5.0)
+      expected_pearson = grpo_loss._finalize_pearson_from_block(
+          grpo_loss._merge_pearson_blocks(
+              np.array(
+                  [
+                      (3.0, 0.999001, 0.999002, 1.2e-11, 2.0e-11, 1.8e-11),
+                      (5.0, 0.999004, 0.999005, -0.5e-11, 3.0e-11, 2.5e-11),
+                  ],
+                  dtype=np.float64,
+              )
+          )
+      )
+      self.assertAlmostEqual(
+          m["rollout_corr/probs_pearson_corr"], expected_pearson, places=10
+      )
 
 
 if __name__ == "__main__":

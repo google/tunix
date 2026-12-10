@@ -127,23 +127,42 @@ def _validate_custom_torch_policy_loss_fn(
         "PolicyLossOutput.loss_sum must retain the autograd graph"
         " (requires_grad=True) with respect to per_token_logps."
     )
+  if out.loss_sum.ndim != 0:
+    raise ValueError(
+        "PolicyLossOutput.loss_sum must be a 0D scalar torch.Tensor, got shape"
+        f" {tuple(out.loss_sum.shape)}."
+    )
   if not isinstance(out.denominator, torch.Tensor):
     raise TypeError(
         "PolicyLossOutput.denominator must be a torch.Tensor, got"
         f" {type(out.denominator).__name__}."
     )
-  if out.token_denom is not None and not isinstance(
-      out.token_denom, torch.Tensor
-  ):
-    raise TypeError(
-        "PolicyLossOutput.token_denom must be a torch.Tensor or None, got"
-        f" {type(out.token_denom).__name__}."
+  if out.denominator.ndim != 0:
+    raise ValueError(
+        "PolicyLossOutput.denominator must be a 0D scalar torch.Tensor, got"
+        f" shape {tuple(out.denominator.shape)}."
     )
+  if out.token_denom is not None:
+    if not isinstance(out.token_denom, torch.Tensor):
+      raise TypeError(
+          "PolicyLossOutput.token_denom must be a torch.Tensor or None, got"
+          f" {type(out.token_denom).__name__}."
+      )
+    if out.token_denom.ndim != 0:
+      raise ValueError(
+          "PolicyLossOutput.token_denom must be a 0D scalar torch.Tensor, got"
+          f" shape {tuple(out.token_denom.shape)}."
+      )
   for metric_name, metric_val in out.metrics.items():
     if not isinstance(metric_val, torch.Tensor):
       raise TypeError(
           f"PolicyLossOutput.metrics[{metric_name!r}] must be a torch.Tensor,"
           f" got {type(metric_val).__name__}."
+      )
+    if metric_val.ndim != 0:
+      raise ValueError(
+          f"PolicyLossOutput.metrics[{metric_name!r}] must be a 0D scalar"
+          f" torch.Tensor, got shape {tuple(metric_val.shape)}."
       )
 
 
@@ -233,10 +252,7 @@ class TorchTitanEngine:
     ) = None
     self.pad_id = 0
 
-    self._accum_loss_sum: torch.Tensor | None = None
-    self._accum_denom: torch.Tensor | None = None
-    self._accum_token_denom: torch.Tensor | None = None
-    self._accum_metric_sums: dict[str, torch.Tensor] = {}
+    self._metrics = grpo_loss.StepMetricAccumulator()
     self.train_step = 0
     self.policy_version = 0
 
@@ -517,7 +533,7 @@ class TorchTitanEngine:
     bucket_size = self.config.seq_bucket_size
     if bucket_size <= 0:
       return 0, None
-    p_bucket = round_up_to_bucket(prompt_len, bucket_size)
+    p_bucket = round_up_to_bucket(max(prompt_len, 1), bucket_size)
     c_bucket = round_up_to_bucket(completion_len, bucket_size)
     return c_bucket - completion_len, p_bucket + c_bucket
 
@@ -530,7 +546,9 @@ class TorchTitanEngine:
       pad_id: int,
       temperature: float,
       total_length: int | None,
-  ) -> torch.Tensor:
+      completion_mask: np.ndarray | None = None,
+      compute_entropy: bool = False,
+  ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compacts a batch, runs model forward, and returns `[B, R]` log-probs."""
     compact_tokens_np, positions_np, prompt_lens_np = (
         grpo_loss.compact_left_padded_batch_np(
@@ -539,6 +557,7 @@ class TorchTitanEngine:
             completion_ids=completion_ids,
             pad_id=pad_id,
             total_length=total_length,
+            completion_mask=completion_mask,
         )
     )
     batch_size = compact_tokens_np.shape[0]
@@ -560,11 +579,18 @@ class TorchTitanEngine:
         prompt_lens=prompt_lens,
         completion_width=completion_ids.shape[1],
     )
-    return grpo_loss.compute_selective_log_softmax(
+    if compute_entropy:
+      return grpo_loss.compute_selective_log_softmax_and_entropy(
+          logits=extracted_logits,
+          target_ids=completion_ids_t,
+          temperature=temperature,
+      )
+    logps = grpo_loss.compute_selective_log_softmax(
         logits=extracted_logits,
         target_ids=completion_ids_t,
         temperature=temperature,
     )
+    return logps, None
 
   def fwd_bwd(
       self,
@@ -620,13 +646,15 @@ class TorchTitanEngine:
         if self.algo_config.temperature is None
         else float(self.algo_config.temperature)
     )
-    per_token_logps = self._compute_completion_logps(
+    per_token_logps, token_entropy = self._compute_completion_logps(
         prompt_ids=prompt_ids,
         prompt_mask=prompt_mask,
         completion_ids=completion_ids,
         pad_id=pad_id,
         temperature=temperature,
         total_length=total_length,
+        completion_mask=completion_mask,
+        compute_entropy=True,
     )
     completion_mask_t = torch.from_numpy(completion_mask).to(self.device)
     advantages_t = torch.from_numpy(advantages).to(self.device)
@@ -655,6 +683,29 @@ class TorchTitanEngine:
         self.algo_config,
     )
 
+    token_denom = (
+        loss_out.token_denom
+        if loss_out.token_denom is not None
+        else torch.sum(completion_mask_t.to(torch.float32))
+    )
+    entropy_sum: torch.Tensor | None = None
+    entropy_denom: torch.Tensor | None = None
+    if token_entropy is not None:
+      if (
+          isinstance(self.algo_config, algorithm_config.GRPOConfig)
+          and self.algo_config.loss_agg_mode == "token-mean"
+      ):
+        loss_agg_mode = "token-mean"
+      else:
+        loss_agg_mode = "sequence-mean-token-mean"
+      entropy_mask = (completion_mask_t > 0) & torch.isfinite(token_entropy)
+      entropy_sum, entropy_denom = grpo_loss.aggregate_per_token_metric(
+          token_entropy,
+          completion_mask_t,
+          loss_agg_mode,
+          active_mask=entropy_mask,
+      )
+
     if self.device.type == "tpu":
       try:
         from torch_tpu._internal.sync import synchronize  # pylint: disable=g-import-not-at-top
@@ -665,55 +716,24 @@ class TorchTitanEngine:
 
     loss_out.loss_sum.backward()
 
-    loss_sum = loss_out.loss_sum.detach()
-    local_denom = loss_out.denominator.detach()
-    token_denom = (
-        loss_out.token_denom
-        if loss_out.token_denom is not None
-        else torch.sum(completion_mask_t.to(torch.float32))
-    ).detach()
-
-    if self._accum_loss_sum is None:
-      self._accum_loss_sum = torch.zeros_like(loss_sum)
-      self._accum_denom = torch.zeros_like(local_denom)
-      self._accum_token_denom = torch.zeros_like(token_denom)
-    self._accum_loss_sum += loss_sum
-    self._accum_denom += local_denom
-    self._accum_token_denom += token_denom
-
-    for k, v in loss_out.metrics.items():
-      v_det = v.detach()
-      if k not in self._accum_metric_sums:
-        self._accum_metric_sums[k] = torch.zeros_like(v_det)
-      self._accum_metric_sums[k] += v_det
+    self._metrics.add(
+        loss_out,
+        token_denom=token_denom,
+        entropy_sum=entropy_sum,
+        entropy_denom=entropy_denom,
+    )
 
   def update(
       self,
       dp_group: dist.ProcessGroup | None = None,
   ) -> tuple[int, dict[str, float]]:
     """Applies accumulated gradients, steps optimizer, and returns step metrics."""
-    if self._accum_loss_sum is None:
+    if self._metrics.is_empty:
       return self.train_step, {}
 
-    metric_keys = sorted(self._accum_metric_sums.keys())
-    stats_tensors = [
-        self._accum_loss_sum,
-        self._accum_denom,
-        self._accum_token_denom,
-        *[self._accum_metric_sums[k] for k in metric_keys],
-    ]
-    stats = torch.stack(stats_tensors).to(
-        dtype=torch.float32, device=self.device
+    global_loss_sum, global_denom, aux_metrics = self._metrics.reduce(
+        device=self.device, dp_group=dp_group
     )
-
-    if dp_group is not None and dist.get_world_size(dp_group) > 1:
-      dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=dp_group)
-
-    stats_list = stats.tolist()
-    global_loss_sum = stats_list[0]
-    global_denom = stats_list[1]
-    global_token_denom = stats_list[2]
-    global_metric_sums = {k: val for k, val in zip(metric_keys, stats_list[3:])}
 
     eff_denom = max(global_denom, 1.0)
     for p in self.model.parameters():
@@ -728,20 +748,16 @@ class TorchTitanEngine:
     self.lr_scheduler.step()
     self.optimizer.zero_grad()
 
-    token_d = max(global_token_denom, 1.0)
-    metrics_buffer = {
+    metrics_buffer: dict[str, float] = {
         "loss": global_loss_sum / eff_denom,
         "learning_rate": current_lr,
         "grad_norm": float(
             grad_norm.item() if hasattr(grad_norm, "item") else grad_norm
         ),
-        **{k: val / token_d for k, val in global_metric_sums.items()},
     }
+    metrics_buffer.update(aux_metrics)
 
-    self._accum_loss_sum = None
-    self._accum_denom = None
-    self._accum_token_denom = None
-    self._accum_metric_sums.clear()
+    self._metrics.reset()
 
     self.train_step += 1
     return self.train_step, metrics_buffer
@@ -754,6 +770,7 @@ class TorchTitanEngine:
       temperature: float = 1.0,
       *,
       prompt_mask: np.ndarray,
+      completion_mask: np.ndarray | None = None,
   ) -> np.ndarray:
     """Computes per-token log-probabilities under current weights.
 
@@ -762,8 +779,9 @@ class TorchTitanEngine:
       completion_tokens: `[B, C]` right-padded completion token IDs.
       pad_id: Pad token ID used to fill the compacted sequence.
       temperature: Sampling temperature the logits are divided by.
-      prompt_mask: `[B, P]` boolean validity of `prompt_tokens`. Completion
-        tokens need no mask: they are placed by position after the prompt.
+      prompt_mask: `[B, P]` boolean validity of `prompt_tokens`.
+      completion_mask: Optional `[B, C]` boolean validity of
+        `completion_tokens`; defaults to `completion_tokens != pad_id`.
 
     Returns:
       `[B, C]` log-probabilities of the completion tokens.
@@ -772,18 +790,30 @@ class TorchTitanEngine:
     with torch.no_grad():
       orig_c_width = completion_tokens.shape[1]
       c_ids = completion_tokens
+      if completion_mask is not None:
+        c_mask = np.asarray(completion_mask, dtype=np.bool_)
+        if c_mask.shape != c_ids.shape:
+          raise ValueError(
+              f"completion_mask shape {c_mask.shape} does not match"
+              f" completion_tokens shape {c_ids.shape}."
+          )
+      else:
+        c_mask = c_ids != pad_id
       c_pad, total_length = self._bucket_lengths(
           prompt_tokens.shape[1], c_ids.shape[1]
       )
       if c_pad > 0:
         c_ids = np.pad(c_ids, ((0, 0), (0, c_pad)), constant_values=pad_id)
-      logps = self._compute_completion_logps(
+        c_mask = np.pad(c_mask, ((0, 0), (0, c_pad)), constant_values=False)
+      logps, _ = self._compute_completion_logps(
           prompt_ids=prompt_tokens,
           prompt_mask=prompt_mask,
           completion_ids=c_ids,
           pad_id=pad_id,
           temperature=temperature,
           total_length=total_length,
+          completion_mask=c_mask,
+          compute_entropy=False,
       )
       return logps.cpu().numpy()[:, :orig_c_width]
 
