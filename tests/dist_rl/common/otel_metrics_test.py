@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import gc
+from typing import Any, cast
 from unittest import mock
 import weakref
 
@@ -537,6 +538,191 @@ class WeightSyncOtelMetricsTest(absltest.TestCase):
         collected[otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name],
         [(512, None, {"mode": "raiden", "auto_h2d": "true"})],
     )
+
+
+class OrchestratorOtelMetricsTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_emitter_matches_registry_specs_one_to_one(self):
+    emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        step_fn=lambda: 1,
+        meter_provider=self.provider,
+    )
+    self.addCleanup(emitter.close)
+    self.assertEqual(otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE, "mode")
+    self.assertTrue(emitter.enabled)
+    emitter.record_phase_time("packing", 0.1)
+    emitter.record_step_duration(12.5)
+
+    orchestrator_specs = otel_registry.specs_by_role()["orchestrator"]
+    kinds, _ = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        kinds, {spec.name: spec.kind for spec in orchestrator_specs}
+    )
+    metadata = {
+        metric.name: (metric.unit, metric.description)
+        for metric in otel_testing.iter_metrics(self.reader)
+    }
+    self.assertEqual(
+        metadata,
+        {
+            spec.name: (spec.unit, spec.description)
+            for spec in orchestrator_specs
+        },
+    )
+
+  def test_observable_step_reports_live_state_until_closed(self):
+    step_box = [0]
+    emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        step_fn=lambda: step_box[0],
+        meter_provider=self.provider,
+    )
+    self.addCleanup(emitter.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        points[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
+        [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 0.0)],
+    )
+
+    step_box[0] = 3
+    _, updated = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        updated[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
+        [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 3.0)],
+    )
+
+    emitter.close()
+    emitter.close()  # Idempotent.
+    _, after_close = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertNotIn(otel_registry.ORCHESTRATOR_STEP_SPEC.name, after_close)
+
+  def test_second_instance_on_same_provider_emits_after_first_closes(self):
+    first = otel_metrics.OrchestratorOtelMetrics(
+        mode="train", step_fn=lambda: 1, meter_provider=self.provider
+    )
+    first.close()
+
+    second = otel_metrics.OrchestratorOtelMetrics(
+        mode="train", step_fn=lambda: 4, meter_provider=self.provider
+    )
+    self.addCleanup(second.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        points[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
+        [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 4.0)],
+    )
+
+  def test_concurrent_open_instances_emit_per_mode_step(self):
+    train_emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train", step_fn=lambda: 2, meter_provider=self.provider
+    )
+    self.addCleanup(train_emitter.close)
+    eval_emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="eval", step_fn=lambda: 5, meter_provider=self.provider
+    )
+    self.addCleanup(eval_emitter.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    steps = {
+        a[otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE]: v
+        for a, v in points[otel_registry.ORCHESTRATOR_STEP_SPEC.name]
+    }
+    self.assertEqual(steps, {"train": 2.0, "eval": 5.0})
+
+  def test_streaming_phase_times_and_step_duration(self):
+    emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train", step_fn=lambda: 0, meter_provider=self.provider
+    )
+    self.addCleanup(emitter.close)
+
+    emitter.record_phase_time("packing", 0.05)
+    emitter.record_phase_time("packing", 0.15)
+    emitter.record_phase_time("critique", 0.4)
+    emitter.record_phase_time("policy_training", 1.2)
+    emitter.record_phase_time("packing", 0.0)  # Ignored.
+    emitter.record_phase_time("packing", float("inf"))  # Ignored.
+    # Unrecorded phase verifies zero/non-finite inputs emit no phantom series.
+    emitter.record_phase_time("checkpoint", 0.0)
+    emitter.record_phase_time("checkpoint", -0.5)
+    emitter.record_phase_time("checkpoint", float("inf"))
+    emitter.record_phase_time("checkpoint", float("nan"))
+    emitter.record_step_duration(18.25)
+    emitter.record_step_duration(float("nan"))  # Ignored.
+
+    hists = otel_testing.collect_metrics(self.reader)
+    self.assertEqual(
+        hists[otel_registry.ORCHESTRATOR_STEP_DURATION_SPEC.name],
+        [(18.25, 1, {otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"})],
+    )
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    phase_times = otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
+    )
+    self.assertAlmostEqual(phase_times["packing"], 0.2)
+    self.assertAlmostEqual(phase_times["critique"], 0.4)
+    self.assertAlmostEqual(phase_times["policy_training"], 1.2)
+    self.assertNotIn("checkpoint", phase_times)
+
+  def test_enabled_tracks_noop_proxy_and_sdk_meter_providers(self):
+    noop_emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        step_fn=lambda: 0,
+        meter_provider=otel_api.NoOpMeterProvider(),
+    )
+    self.addCleanup(noop_emitter.close)
+    self.assertFalse(noop_emitter.enabled)
+
+    proxy_provider = otel_api._internal._ProxyMeterProvider()  # pylint: disable=protected-access
+    proxy_emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train", step_fn=lambda: 0, meter_provider=proxy_provider
+    )
+    self.addCleanup(proxy_emitter.close)
+    self.assertFalse(proxy_emitter.enabled)
+    proxy_provider.on_set_meter_provider(self.provider)
+    self.assertTrue(proxy_emitter.enabled)
+
+    noop_proxy_provider = otel_api._internal._ProxyMeterProvider()  # pylint: disable=protected-access
+    noop_proxy_emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train", step_fn=lambda: 0, meter_provider=noop_proxy_provider
+    )
+    self.addCleanup(noop_proxy_emitter.close)
+    noop_proxy_provider.on_set_meter_provider(otel_api.NoOpMeterProvider())
+    self.assertFalse(noop_proxy_emitter.enabled)
+
+    sdk_emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train", step_fn=lambda: 0, meter_provider=self.provider
+    )
+    self.addCleanup(sdk_emitter.close)
+    self.assertTrue(sdk_emitter.enabled)
+
+  def test_noop_when_opentelemetry_unavailable_and_boundary_validation(self):
+    for bad_mode in ("  ", " train ", "test", 123):
+      with self.subTest(bad_mode=bad_mode):
+        with self.assertRaisesRegex(ValueError, "Invalid orchestrator mode"):
+          otel_metrics.OrchestratorOtelMetrics(
+              mode=cast(Any, bad_mode),
+              step_fn=lambda: 0,
+              meter_provider=self.provider,
+          )
+    with mock.patch.object(otel_metrics, "otel_api", None):
+      noop = otel_metrics.OrchestratorOtelMetrics(
+          mode="train", step_fn=lambda: 0
+      )
+      self.assertFalse(noop.enabled)
+      noop.record_phase_time("packing", 0.1)
+      noop.record_step_duration(1.0)
+      noop.close()
+      with self.assertRaisesRegex(ValueError, "Unknown orchestrator phase"):
+        noop.record_phase_time(cast(Any, "bogus_phase"), 0.1)
 
 
 if __name__ == "__main__":

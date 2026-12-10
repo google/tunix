@@ -227,6 +227,25 @@ class OtelDashboardTest(absltest.TestCase):
         ["metric.label.mode", "metric.label.auto_h2d"],
     )
 
+  def test_orchestrator_charts_render_expected_aggregations(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_1"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+
+    phase_agg = _queries(by_title["tunix.orchestrator.phase.time_sec"])[0][
+        "aggregation"
+    ]
+    self.assertEqual(phase_agg["perSeriesAligner"], "ALIGN_RATE")
+    self.assertEqual(phase_agg["crossSeriesReducer"], "REDUCE_SUM")
+    self.assertEqual(phase_agg["groupByFields"], ["metric.label.phase"])
+
+    self.assertIn("tunix.orchestrator.step.duration (p50)", by_title)
+    self.assertIn("tunix.orchestrator.step.duration (p99)", by_title)
+    step_agg = _queries(by_title["tunix.training.step"])[0]["aggregation"]
+    self.assertEqual(step_agg["perSeriesAligner"], "ALIGN_MAX")
+    self.assertEqual(step_agg["crossSeriesReducer"], "REDUCE_MAX")
+
   def test_otel_dashboard_has_no_direct_worker_or_jax_imports(self):
     # Hermetic AST check so OSS multi-file pytest suites (which already have
     # `jax` / `worker` loaded in `sys.modules`) still verify `otel_dashboard`
