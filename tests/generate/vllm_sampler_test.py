@@ -904,36 +904,15 @@ class VllmSamplerConfigTest(absltest.TestCase):
     )
     self.assertFalse(override_sampler.args["language_model_only"])
 
-  def test_env_flag_has_one_parsing_rule(self):
-    name = "TUNIX_TEST_ENV_FLAG"
-    os.environ.pop(name, None)  # setUp restores the environment afterwards.
-    self.assertFalse(vllm_sampler._env_flag(name))
-    self.assertTrue(vllm_sampler._env_flag(name, default="1"))
-    for raw, want in (
-        ("", False),
-        (" ", False),
-        ("1", True),
-        ("TRUE", True),
-        (" true ", True),
-        ("0", False),
-        ("False", False),
-    ):
-      with self.subTest(raw=raw), mock.patch.dict(os.environ, {name: raw}):
-        self.assertIs(vllm_sampler._env_flag(name), want)
-    with mock.patch.dict(os.environ, {name: ""}):
-      self.assertTrue(vllm_sampler._env_flag(name, default="1"))
-    for raw in ("yes", "2", "on"):
-      with self.subTest(raw=raw), mock.patch.dict(os.environ, {name: raw}):
-        with self.assertRaisesRegex(ValueError, f"{name}='{raw}'"):
-          vllm_sampler._env_flag(name)
-
   def test_fast_logprobs_check_counter_is_locked(self):
     for checks in (1, 3):
-      with self.subTest(checks=checks), mock.patch.dict(
-          os.environ, {"TUNIX_FAST_LOGPROBS_CHECK": str(checks)}
-      ):
+      with self.subTest(checks=checks):
         sampler = self._make_sampler(
-            vllm_sampler.VllmConfig(init_with_random_weights=False)
+            vllm_sampler.VllmConfig(
+                init_with_random_weights=False,
+                fast_logprobs=True,
+                fast_logprobs_checks=checks,
+            )
         )
         barrier = threading.Barrier(8)
         decisions = []
@@ -960,24 +939,27 @@ class VllmSamplerConfigTest(absltest.TestCase):
 
   def test_fast_logprobs_calls_without_logprobs_use_no_check(self):
     sampler = self._make_sampler(
-        vllm_sampler.VllmConfig(init_with_random_weights=False)
+        vllm_sampler.VllmConfig(
+            init_with_random_weights=False, fast_logprobs=True
+        )
     )
-    with mock.patch.dict(os.environ, {"TUNIX_FAST_LOGPROBS_CHECK": "1"}):
-      params = vllm_sampler.SamplingParams()
-      self.assertFalse(sampler._request_flat_logprobs(params, False))
-      self.assertEqual(sampler._fast_logprobs_calls, 0)
-      if hasattr(params, "flat_logprobs"):
-        self.assertTrue(params.flat_logprobs)  # Still requested.
-      decisions = [
-          sampler._request_flat_logprobs(vllm_sampler.SamplingParams(), True)
-          for _ in range(2)
-      ]
+    params = vllm_sampler.SamplingParams()
+    self.assertFalse(sampler._request_flat_logprobs(params, False))
+    self.assertEqual(sampler._fast_logprobs_calls, 0)
+    if hasattr(params, "flat_logprobs"):
+      self.assertTrue(params.flat_logprobs)  # Still requested.
+    decisions = [
+        sampler._request_flat_logprobs(vllm_sampler.SamplingParams(), True)
+        for _ in range(2)
+    ]
     self.assertEqual(decisions, [True, False])
     self.assertEqual(sampler._fast_logprobs_calls, 2)
 
   def test_fast_logprobs_check_reaches_the_postprocess_pool(self):
     sampler = self._make_sampler(
-        vllm_sampler.VllmConfig(init_with_random_weights=False)
+        vllm_sampler.VllmConfig(
+            init_with_random_weights=False, fast_logprobs=True
+        )
     )
     sampler.tokenizer = mock.MagicMock()
     sampler.llm.request_counter = itertools.count()
@@ -992,7 +974,7 @@ class VllmSamplerConfigTest(absltest.TestCase):
     engine.has_unfinished_requests.side_effect = [True, False]
     engine.step.return_value = [out]
     with mock.patch.object(
-        vllm_sampler.utils, "get_logprobs_from_vllm_output", return_value=[]
+        sampler, "_sampled_logprobs", return_value=[]
     ) as extract:
       sampler._generate_offline(
           [{"prompt_token_ids": [1]}],
@@ -1001,6 +983,51 @@ class VllmSamplerConfigTest(absltest.TestCase):
       )
     # Decoded in a pool thread, with the decision passed as an argument.
     self.assertTrue(extract.call_args.kwargs["check"])
+
+  def test_fast_logprobs_mismatch_turns_off_only_that_sampler(self):
+    config = vllm_sampler.VllmConfig(
+        init_with_random_weights=False, fast_logprobs=True
+    )
+    first, second = self._make_sampler(config), self._make_sampler(config)
+    dicts = [
+        {5: types.SimpleNamespace(logprob=-0.5)},
+        {9: types.SimpleNamespace(logprob=-1.5)},
+    ]
+    with mock.patch.object(
+        vllm_sampler.utils,
+        "get_logprobs_from_flat_logprobs",
+        return_value=[-1.5, -2.5],
+    ):
+      # Unchecked calls return what the fast reader returns.
+      self.assertEqual(
+          first._sampled_logprobs([5, 9], dicts, check=False), [-1.5, -2.5]
+      )
+      # A checked call compares, returns the loop's values and turns the
+      # fast path off for this sampler only.
+      self.assertEqual(
+          first._sampled_logprobs([5, 9], dicts, check=True), [-0.5, -1.5]
+      )
+      self.assertEqual(
+          first._sampled_logprobs([5, 9], dicts, check=False), [-0.5, -1.5]
+      )
+      self.assertEqual(
+          second._sampled_logprobs([5, 9], dicts, check=False), [-1.5, -2.5]
+      )
+    self.assertTrue(first._fast_logprobs_off)
+    self.assertFalse(second._fast_logprobs_off)
+
+  def test_fast_logprobs_off_never_calls_the_fast_reader(self):
+    sampler = self._make_sampler(
+        vllm_sampler.VllmConfig(init_with_random_weights=False)
+    )
+    dicts = [{5: types.SimpleNamespace(logprob=-0.5)}]
+    with mock.patch.object(
+        vllm_sampler.utils, "get_logprobs_from_flat_logprobs"
+    ) as reader:
+      self.assertEqual(
+          sampler._sampled_logprobs([5], dicts, check=True), [-0.5]
+      )
+    reader.assert_not_called()
 
 
 class VllmSamplerTokenInputTest(absltest.TestCase):
@@ -1043,6 +1070,7 @@ class VllmSamplerTokenInputTest(absltest.TestCase):
     obj._postprocessed = None  # set by __init__ upstream; fixture bypasses it
     obj._fast_logprobs_lock = threading.Lock()
     obj._fast_logprobs_calls = 0
+    obj._fast_logprobs_off = False
     obj.config = SimpleNamespace(
         return_logprobs=True,
         return_routed_experts=False,
@@ -1050,6 +1078,8 @@ class VllmSamplerTokenInputTest(absltest.TestCase):
         sampling_kwargs={},
         overlap_postprocessing=False,  # upstream 323946941 added this field
         num_logprobs=1,
+        fast_logprobs=False,
+        fast_logprobs_checks=1,
     )
     obj._driver = None
     obj._request_counter = itertools.count()
@@ -1311,46 +1341,39 @@ class VllmSamplerTokenInputTest(absltest.TestCase):
 
   def test_fast_logprobs_check_is_decided_once_per_call(self):
     obj = self._sampler()
+    obj.config.fast_logprobs = True
     seen = []
-    extract = vllm_sampler.utils.get_logprobs_from_vllm_output
+    sampled_logprobs = obj._sampled_logprobs
 
-    def spy(token_ids, logprobs, **kwargs):
-      seen.append(kwargs)
-      return extract(token_ids, logprobs, **kwargs)
+    def spy(token_ids, logprobs, *, check):
+      seen.append(check)
+      return sampled_logprobs(token_ids, logprobs, check=check)
 
-    env = {"TUNIX_FAST_LOGPROBS": "1", "TUNIX_FAST_LOGPROBS_CHECK": "1"}
-    with mock.patch.dict(os.environ, env), mock.patch.object(
-        vllm_sampler.utils, "get_logprobs_from_vllm_output", side_effect=spy
-    ):
+    with mock.patch.object(obj, "_sampled_logprobs", side_effect=spy):
       first = obj(None, 4, prompt_token_ids=[[1, 1], [2, 2]])
       obj(None, 4, prompt_token_ids=[[3, 3]])
     # Every output of the first call is checked, none of the second.
-    self.assertEqual(
-        seen,
-        [{"fast": True, "check": True}] * 2 + [{"fast": True, "check": False}],
-    )
+    self.assertEqual(seen, [True, True, False])
     self.assertEqual(obj._fast_logprobs_calls, 2)
     np.testing.assert_allclose(first.logprobs[0], [-0.25, -0.75])
 
   def test_fast_logprobs_check_goes_to_the_first_call_with_logprobs(self):
     obj = self._sampler()
+    obj.config.fast_logprobs = True
     seen = []
-    extract = vllm_sampler.utils.get_logprobs_from_vllm_output
+    sampled_logprobs = obj._sampled_logprobs
 
-    def spy(token_ids, logprobs, **kwargs):
-      seen.append(kwargs)
-      return extract(token_ids, logprobs, **kwargs)
+    def spy(token_ids, logprobs, *, check):
+      seen.append(check)
+      return sampled_logprobs(token_ids, logprobs, check=check)
 
-    env = {"TUNIX_FAST_LOGPROBS": "1", "TUNIX_FAST_LOGPROBS_CHECK": "1"}
-    with mock.patch.dict(os.environ, env), mock.patch.object(
-        vllm_sampler.utils, "get_logprobs_from_vllm_output", side_effect=spy
-    ):
+    with mock.patch.object(obj, "_sampled_logprobs", side_effect=spy):
       without = obj(None, 4, prompt_token_ids=[[1, 1]], return_logprobs=False)
       checked = obj(None, 4, prompt_token_ids=[[2, 2]], return_logprobs=True)
     # The first call extracts no logprobs, so it leaves the check to the
     # second call.
     self.assertIsNone(without.logprobs)
-    self.assertEqual(seen, [{"fast": True, "check": True}])
+    self.assertEqual(seen, [True])
     self.assertEqual(obj._fast_logprobs_calls, 1)
     np.testing.assert_allclose(checked.logprobs[0], [-0.25, -0.75])
 

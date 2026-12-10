@@ -342,42 +342,15 @@ def check_sampling_mode_conflict(
     original_sampling_mode[0] = new_sampling_mode
 
 
-# TUNIX_FAST_LOGPROBS: set when a checked fast extraction disagreed.
-_FAST_LOGPROBS_STATE = {'off': False}
-
-
-def _same_floats(a: Sequence[Any], b: Sequence[Any]) -> bool:
-  """Equal length, element types and values; floats compared bitwise."""
-  if len(a) != len(b) or list(map(type, a)) != list(map(type, b)):
-    return False
-  try:
-    x, y = np.array(a, np.float64), np.array(b, np.float64)
-  except (TypeError, ValueError):
-    return list(a) == list(b)
-  return bool(np.array_equal(x.view(np.int64), y.view(np.int64)))
-
-
-def _flat_logprobs_fast(
+def _sampled_logprobs_from_lists(
     token_ids: Sequence[int], logprobs: Any
 ) -> Optional[List[float]]:
-  """Sampled-token logprobs straight from vLLM `FlatLogprobs` lists.
+  """Sampled-token logprobs from `FlatLogprobs` lists (before vLLM #60542).
 
-  Same values as the per-position dict lookup of
-  `get_logprobs_from_vllm_output` (when a position lists a token twice the
-  last entry wins, as in the dict). Returns None for any irregular layout,
-  so the caller falls back to the stock loop.
-
-  Args:
-    token_ids: Sampled token ids.
-    logprobs: Per-position logprobs from vLLM. Only a `FlatLogprobs` (start
-      and end indices plus flat lists) is read; for a list of dicts or None
-      the result is None.
-
-  Returns:
-    The logprobs, or None.
+  `logprobs` holds start and end indices per position and flat lists of token
+  ids and logprobs. A token listed twice at a position keeps its last entry,
+  as in the per-position dict. Returns None for any irregular layout.
   """
-  if logprobs is None or isinstance(logprobs, list):
-    return None
   starts = logprobs.start_indices
   ends = logprobs.end_indices
   ids = logprobs.token_ids
@@ -412,40 +385,35 @@ def _flat_logprobs_fast(
   return [values[i] for i in last.tolist()]
 
 
-def get_logprobs_from_vllm_output(
-    token_ids: List[int],
-    logprobs: List[Optional[Dict[int, Any]]],
-    *,
-    fast: bool = False,
-    check: bool = False,
-) -> List[float]:
-  """Extracts the log probs from the vLLM output.
+def get_logprobs_from_flat_logprobs(
+    token_ids: Sequence[int], logprobs: Any
+) -> Optional[List[float]]:
+  """Sampled-token logprobs read straight from a vLLM `FlatLogprobs`.
+
+  Same values as `get_logprobs_from_vllm_output` (when a position lists a
+  token twice the last entry wins, as in its per-position dict), without
+  building a dict per position. Returns None for anything it does not read
+  directly; callers then use `get_logprobs_from_vllm_output`.
 
   Args:
     token_ids: Sampled token ids.
-    logprobs: Per-position logprobs from vLLM.
-    fast: Read vLLM `FlatLogprobs` directly (TUNIX_FAST_LOGPROBS); irregular
-      inputs use the loop below.
-    check: Also run the loop below and compare bitwise; a mismatch returns the
-      loop's values and turns the fast path off for the process.
+    logprobs: Per-position logprobs from vLLM. Read when it is a
+      `FlatLogprobs` with uniform positions (start and end indices plus flat
+      lists). A list of dicts or None gives None.
 
   Returns:
-    The sampled tokens' logprobs.
+    The logprobs, or None.
   """
-  if fast and not _FAST_LOGPROBS_STATE['off']:
-    extracted = _flat_logprobs_fast(token_ids, logprobs)
-    if extracted is not None:
-      if not check:
-        return extracted
-      reference = get_logprobs_from_vllm_output(token_ids, logprobs)
-      if _same_floats(extracted, reference):
-        return extracted
-      _FAST_LOGPROBS_STATE['off'] = True
-      logging.error(
-          'TUNIX_FAST_LOGPROBS: fast extraction differs from the reference;'
-          ' fast path off.'
-      )
-      return reference
+  if logprobs is None or isinstance(logprobs, list):
+    return None
+  return _sampled_logprobs_from_lists(token_ids, logprobs)
+
+
+def get_logprobs_from_vllm_output(
+    token_ids: List[int],
+    logprobs: List[Optional[Dict[int, Any]]],
+) -> List[float]:
+  """Extracts the log probs from the vLLM output."""
   if not logprobs or logprobs[0] is None:
     logging.debug('Logprobs are missing')
     return []
