@@ -147,12 +147,49 @@ def list_torch_policy_losses() -> list[str]:
     return sorted(_TORCH_POLICY_LOSS_REGISTRY)
 
 
+def validate_active_prompts(
+    prompt_mask: np.ndarray,
+    completion_mask: np.ndarray | None = None,
+) -> np.ndarray:
+  """Validates prompt lengths and returns effective prompt lengths for compaction.
+
+  When `completion_mask` is provided, all-zero `FAILED` tombstone rows
+  (`prompt_len <= 0` and no non-zero completion tokens) are tolerated and given
+  effective length `1` so slot `0` stays padded during static gather.
+
+  Args:
+    prompt_mask: `[B, P]` mask with > 0 for valid prompt tokens.
+    completion_mask: Optional `[B, R]` mask with > 0 for valid completion
+      tokens.
+
+  Returns:
+    `[B]` int64 array of effective prompt lengths (`>= 1`).
+  """
+  prompt_lens = (prompt_mask > 0).sum(axis=1).astype(np.int64)
+  if completion_mask is None:
+    if np.any(prompt_lens <= 0):
+      raise ValueError(
+          "Every RL prompt must have >= 1 valid token; found row with"
+          " prompt_len <= 0."
+      )
+    return prompt_lens
+
+  has_completion = (completion_mask > 0).any(axis=1)
+  if np.any((prompt_lens <= 0) & has_completion):
+    raise ValueError(
+        "Every active RL prompt must have >= 1 valid token; found row with"
+        " prompt_len <= 0 and non-zero completion_mask."
+    )
+  return np.maximum(prompt_lens, 1)
+
+
 def compact_left_padded_batch_np(
     prompt_ids: np.ndarray,
     prompt_mask: np.ndarray,
     completion_ids: np.ndarray,
     pad_id: int,
     total_length: int | None = None,
+    completion_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
   """Compacts left-padded prompt + right-padded completion into right-padded stream.
 
@@ -164,26 +201,28 @@ def compact_left_padded_batch_np(
     completion_ids: [B, R] completion token IDs.
     pad_id: Pad token identifier.
     total_length: Optional total padded sequence length.
+    completion_mask: Optional [B, R] mask used to tolerate FAILED tombstones.
 
   Returns:
     compact_tokens: [B, L] right-padded concatenated sequence tokens.
     positions: [B, L] causal sequential positions.
-    prompt_lens: [B] valid prompt length P_i per row.
+    prompt_lens: [B] valid prompt length P_i per row (1 for tombstones).
   """
   batch_size, prompt_width = prompt_ids.shape
   _, completion_width = completion_ids.shape
   eff_total = (
       total_length
       if total_length is not None
-      else (prompt_width + completion_width)
+      else (max(prompt_width, 1) + completion_width)
   )
 
   valid_prompt_mask = prompt_mask > 0
-  prompt_lens = valid_prompt_mask.sum(axis=1).astype(np.int64)
-  if np.any(prompt_lens <= 0):
+  prompt_lens = validate_active_prompts(prompt_mask, completion_mask)
+  if np.any(prompt_lens + completion_width > eff_total):
     raise ValueError(
-        "Every RL prompt must have >= 1 valid token; found row with prompt_len"
-        " <= 0."
+        f"Compacted sequence length exceeds total_length={eff_total}:"
+        f" max_prompt_len={int(prompt_lens.max())},"
+        f" completion_width={completion_width}."
     )
 
   compact_tokens = np.full(

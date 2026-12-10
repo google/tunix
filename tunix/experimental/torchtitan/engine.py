@@ -517,7 +517,7 @@ class TorchTitanEngine:
     bucket_size = self.config.seq_bucket_size
     if bucket_size <= 0:
       return 0, None
-    p_bucket = round_up_to_bucket(prompt_len, bucket_size)
+    p_bucket = round_up_to_bucket(max(prompt_len, 1), bucket_size)
     c_bucket = round_up_to_bucket(completion_len, bucket_size)
     return c_bucket - completion_len, p_bucket + c_bucket
 
@@ -530,6 +530,7 @@ class TorchTitanEngine:
       pad_id: int,
       temperature: float,
       total_length: int | None,
+      completion_mask: np.ndarray | None = None,
   ) -> torch.Tensor:
     """Compacts a batch, runs model forward, and returns `[B, R]` log-probs."""
     compact_tokens_np, positions_np, prompt_lens_np = (
@@ -539,6 +540,7 @@ class TorchTitanEngine:
             completion_ids=completion_ids,
             pad_id=pad_id,
             total_length=total_length,
+            completion_mask=completion_mask,
         )
     )
     batch_size = compact_tokens_np.shape[0]
@@ -627,6 +629,7 @@ class TorchTitanEngine:
         pad_id=pad_id,
         temperature=temperature,
         total_length=total_length,
+        completion_mask=completion_mask,
     )
     completion_mask_t = torch.from_numpy(completion_mask).to(self.device)
     advantages_t = torch.from_numpy(advantages).to(self.device)
@@ -754,6 +757,7 @@ class TorchTitanEngine:
       temperature: float = 1.0,
       *,
       prompt_mask: np.ndarray,
+      completion_mask: np.ndarray | None = None,
   ) -> np.ndarray:
     """Computes per-token log-probabilities under current weights.
 
@@ -762,8 +766,9 @@ class TorchTitanEngine:
       completion_tokens: `[B, C]` right-padded completion token IDs.
       pad_id: Pad token ID used to fill the compacted sequence.
       temperature: Sampling temperature the logits are divided by.
-      prompt_mask: `[B, P]` boolean validity of `prompt_tokens`. Completion
-        tokens need no mask: they are placed by position after the prompt.
+      prompt_mask: `[B, P]` boolean validity of `prompt_tokens`.
+      completion_mask: Optional `[B, C]` boolean validity of
+        `completion_tokens`; defaults to `completion_tokens != pad_id`.
 
     Returns:
       `[B, C]` log-probabilities of the completion tokens.
@@ -772,11 +777,21 @@ class TorchTitanEngine:
     with torch.no_grad():
       orig_c_width = completion_tokens.shape[1]
       c_ids = completion_tokens
+      if completion_mask is not None:
+        c_mask = np.asarray(completion_mask, dtype=np.bool_)
+        if c_mask.shape != c_ids.shape:
+          raise ValueError(
+              f"completion_mask shape {c_mask.shape} does not match"
+              f" completion_tokens shape {c_ids.shape}."
+          )
+      else:
+        c_mask = c_ids != pad_id
       c_pad, total_length = self._bucket_lengths(
           prompt_tokens.shape[1], c_ids.shape[1]
       )
       if c_pad > 0:
         c_ids = np.pad(c_ids, ((0, 0), (0, c_pad)), constant_values=pad_id)
+        c_mask = np.pad(c_mask, ((0, 0), (0, c_pad)), constant_values=False)
       logps = self._compute_completion_logps(
           prompt_ids=prompt_tokens,
           prompt_mask=prompt_mask,
@@ -784,6 +799,7 @@ class TorchTitanEngine:
           pad_id=pad_id,
           temperature=temperature,
           total_length=total_length,
+          completion_mask=c_mask,
       )
       return logps.cpu().numpy()[:, :orig_c_width]
 

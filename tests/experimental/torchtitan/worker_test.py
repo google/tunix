@@ -2372,6 +2372,322 @@ class TorchTitanWorkerTest(absltest.TestCase):
       mock_engine.save_dcp_checkpoint.assert_not_called()
       mock_engine.load_dcp_checkpoint.assert_not_called()
 
+  def test_failed_tombstone_row_parity_engine_and_per_token_logps(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine_with_tomb = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    engine_clean = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    algo_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+        beta=0.1,
+        kl_loss_mode="kl",
+        use_rollout_logps=False,
+    )
+    engine_with_tomb.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+    engine_clean.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+
+    payload_with_tomb = datatypes.RLTrainerPayload(
+        prompt_ids=np.array(
+            [[0, 10, 11, 12], [0, 0, 0, 0], [13, 14, 15, 16]], dtype=np.int32
+        ),
+        prompt_mask=np.array(
+            [[0, 1, 1, 1], [0, 0, 0, 0], [1, 1, 1, 1]], dtype=np.int32
+        ),
+        completion_ids=np.array(
+            [[20, 21, 2], [0, 0, 0], [22, 2, 0]], dtype=np.int32
+        ),
+        completion_mask=np.array(
+            [[1, 1, 1], [0, 0, 0], [1, 1, 0]], dtype=np.int32
+        ),
+        advantages=np.array([1.25, 0.0, -0.75], dtype=np.float32),
+        old_per_token_logps=np.array(
+            [
+                [-4.2, -4.8, -3.7],
+                [-float("inf"), float("nan"), 0.0],
+                [-4.0, -4.5, -9.0],
+            ],
+            dtype=np.float32,
+        ),
+        ref_per_token_logps=np.full((3, 3), -4.4, dtype=np.float32),
+    )
+    keep_idx = np.array([0, 2])
+    assert payload_with_tomb.old_per_token_logps is not None
+    assert payload_with_tomb.ref_per_token_logps is not None
+    payload_clean = datatypes.RLTrainerPayload(
+        prompt_ids=payload_with_tomb.prompt_ids[keep_idx],
+        prompt_mask=payload_with_tomb.prompt_mask[keep_idx],
+        completion_ids=payload_with_tomb.completion_ids[keep_idx],
+        completion_mask=payload_with_tomb.completion_mask[keep_idx],
+        advantages=payload_with_tomb.advantages[keep_idx],
+        old_per_token_logps=payload_with_tomb.old_per_token_logps[keep_idx],
+        ref_per_token_logps=payload_with_tomb.ref_per_token_logps[keep_idx],
+    )
+
+    logps_tomb = engine_with_tomb.per_token_logps(
+        payload_with_tomb.prompt_ids,
+        payload_with_tomb.completion_ids,
+        pad_id=0,
+        temperature=1.0,
+        prompt_mask=payload_with_tomb.prompt_mask > 0,
+    )
+    logps_clean = engine_clean.per_token_logps(
+        payload_clean.prompt_ids,
+        payload_clean.completion_ids,
+        pad_id=0,
+        temperature=1.0,
+        prompt_mask=payload_clean.prompt_mask > 0,
+    )
+    np.testing.assert_allclose(logps_tomb[keep_idx], logps_clean, atol=1e-5)
+
+    engine_with_tomb.fwd_bwd(payload_with_tomb)
+    engine_clean.fwd_bwd(payload_clean)
+    for (n_t, p_t), (n_c, p_c) in zip(
+        engine_with_tomb.model.named_parameters(),
+        engine_clean.model.named_parameters(),
+    ):
+      self.assertEqual(n_t, n_c)
+      if p_t.grad is not None or p_c.grad is not None:
+        assert p_t.grad is not None and p_c.grad is not None
+        torch.testing.assert_close(p_t.grad, p_c.grad, atol=1e-5, rtol=1e-5)
+
+    _, metrics_tomb = engine_with_tomb.update()
+    _, metrics_clean = engine_clean.update()
+    self.assertEqual(set(metrics_tomb.keys()), set(metrics_clean.keys()))
+    for k in metrics_clean:
+      self.assertAlmostEqual(
+          metrics_tomb[k], metrics_clean[k], places=5, msg=f"metric={k}"
+      )
+
+  def test_worker_prebroadcast_tombstone_passes_and_active_empty_prompt_rejects(
+      self,
+  ):
+    mock_engine = mock.MagicMock(spec=TorchTitanEngine)
+    mock_engine.policy_version = 1
+    mock_engine.algo_config = algorithm_config.GRPOConfig(
+        loss_algo="grpo", loss_agg_mode="token-mean"
+    )
+    mock_pg = mock.MagicMock(spec=dist.ProcessGroup)
+    mock_dp_pg = mock.MagicMock(spec=dist.ProcessGroup)
+    worker = TorchTitanTrainerWorker(
+        engine=mock_engine, control_pg=mock_pg, dp_pg=mock_dp_pg
+    )
+    worker.start()
+
+    # Pure tombstone row: empty prompt + all-zero completion_mask/completion.
+    tomb_payload = datatypes.RLTrainerPayload(
+        prompt_ids=np.array([[10, 11], [0, 0]], dtype=np.int32),
+        prompt_mask=np.array([[1, 1], [0, 0]], dtype=np.int32),
+        completion_ids=np.array([[20, 2], [0, 0]], dtype=np.int32),
+        completion_mask=np.array([[1, 1], [0, 0]], dtype=np.int32),
+        advantages=np.array([1.0, 0.0], dtype=np.float32),
+    )
+    tomb_logps_req = datatypes.LogprobsRequest(
+        request_id="lp_tomb",
+        prompt_tokens=np.array([[10, 11], [0, 0], [12, 13]], dtype=np.int32),
+        completion_tokens=np.array(
+            [[20, 2], [0, 0], [21, 2]], dtype=np.int32
+        ),
+        temperature=1.0,
+        pad_id=7,
+        eos_id=2,
+        token_mask=np.array(
+            [
+                [True, True, True, False],
+                [False, False, False, False],
+                [True, True, True, True],
+            ],
+            dtype=np.bool_,
+        ),
+    )
+    # Illegal row: empty prompt + non-zero completion.
+    bad_payload = dataclasses.replace(
+        tomb_payload,
+        completion_mask=np.array([[1, 1], [1, 0]], dtype=np.int32),
+    )
+    bad_logps_req = dataclasses.replace(
+        tomb_logps_req,
+        prompt_tokens=tomb_logps_req.prompt_tokens[:2],
+        completion_tokens=np.array([[20, 2], [21, 0]], dtype=np.int32),
+        pad_id=0,
+        token_mask=None,
+    )
+
+    def _gather(local_logps, gathered, **kwargs):
+      del kwargs
+      gathered[:] = [local_logps, local_logps]
+
+    with (
+        mock.patch.object(
+            dist, "get_world_size", autospec=True, return_value=2
+        ),
+        mock.patch.object(
+            dist, "broadcast_object_list", autospec=True
+        ) as mock_bcast,
+        mock.patch.object(
+            dist, "gather_object", autospec=True, side_effect=_gather
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "prompt_len <= 0"):
+        worker.fwd_bwd(datatypes.TrainRequest(payload=bad_payload))
+      with self.assertRaisesRegex(ValueError, "prompt_len <= 0"):
+        worker.per_token_logps(bad_logps_req)
+      mock_bcast.assert_not_called()
+      self.assertFalse(worker._spmd_broken)
+      self.assertEqual(worker.state, datatypes.WorkerState.READY)
+
+      # Tombstone row succeeds and odd batch (3 rows over 2 ranks) pads
+      # `completion_mask` consistently across ranks.
+      worker.fwd_bwd(datatypes.TrainRequest(payload=tomb_payload))
+      self.assertEqual(mock_bcast.call_count, 1)
+      mock_engine.per_token_logps.return_value = np.zeros(
+          (2, 2), dtype=np.float32
+      )
+      resp = worker.per_token_logps(tomb_logps_req)
+      self.assertEqual(resp.per_token_logps.shape, (3, 2))
+      self.assertEqual(mock_bcast.call_count, 2)
+      bcast_cmd = mock_bcast.call_args_list[1].args[0][0]
+      self.assertEqual(bcast_cmd[0], "per_token_logps")
+      self.assertLen(bcast_cmd, 7)
+      np.testing.assert_array_equal(
+          bcast_cmd[4][0], [[True, False], [False, False]]
+      )
+      np.testing.assert_array_equal(
+          bcast_cmd[4][1], [[True, True], [True, False]]
+      )
+      np.testing.assert_array_equal(
+          mock_engine.per_token_logps.call_args.kwargs["completion_mask"],
+          bcast_cmd[4][0],
+      )
+
+  def test_worker_per_token_logps_tombstone_with_nonzero_pad_id(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+        seq_bucket_size=16,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    self.assertEqual(engine._bucket_lengths(0, 3), (13, 32))
+    worker = TorchTitanTrainerWorker(
+        engine=engine, control_pg=None, dp_pg=None
+    )
+    worker.start()
+
+    prompt_tokens = np.array([[10, 11, 12], [0, 0, 0]], dtype=np.int32)
+    completion_tokens = np.array([[20, 21, 7], [0, 0, 0]], dtype=np.int32)
+    token_mask = np.array(
+        [[True, True, True, True, True, False], [False] * 6],
+        dtype=np.bool_,
+    )
+    batched_req = datatypes.LogprobsRequest(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        token_mask=token_mask,
+        temperature=1.0,
+        pad_id=7,
+        eos_id=2,
+    )
+    resp = worker.per_token_logps(batched_req)
+    self.assertEqual(resp.per_token_logps.shape, (2, 3))
+    self.assertTrue(np.all(np.isfinite(resp.per_token_logps)))
+
+    # Empty prompt with active completion token in `token_mask` must fail even
+    # when `completion_tokens` contains non-zero pad_id-like zeros.
+    bad_token_mask = token_mask.copy()
+    bad_token_mask[1, 3] = True
+    with self.assertRaisesRegex(ValueError, "prompt_len <= 0"):
+      worker.per_token_logps(
+          dataclasses.replace(batched_req, token_mask=bad_token_mask)
+      )
+
+    # Follower rank receives `slices_cm[rank]` through `run_follower_loop`.
+    follower_cmds = iter([
+        [
+            "per_token_logps",
+            [prompt_tokens[:1], prompt_tokens[1:]],
+            [token_mask[:1, :3], token_mask[1:, :3]],
+            [completion_tokens[:1], completion_tokens[1:]],
+            [token_mask[:1, 3:], token_mask[1:, 3:]],
+            7,
+            1.0,
+        ],
+        ["stop"],
+    ])
+    gathered_rank1: list[np.ndarray] = []
+
+    def _follower_bcast(msg, **_kwargs):
+      msg[0] = next(follower_cmds)
+
+    def _follower_gather(local_logps, *_args, **_kwargs):
+      gathered_rank1.append(local_logps)
+
+    with (
+        mock.patch.object(
+            dist,
+            "broadcast_object_list",
+            autospec=True,
+            side_effect=_follower_bcast,
+        ),
+        mock.patch.object(
+            dist,
+            "gather_object",
+            autospec=True,
+            side_effect=_follower_gather,
+        ),
+    ):
+      mock_pg = mock.MagicMock(spec=dist.ProcessGroup)
+      run_follower_loop(engine, mock_pg, mock_pg, 1)
+    self.assertLen(gathered_rank1, 1)
+    self.assertEqual(gathered_rank1[0].shape, (1, 3))
+    self.assertTrue(np.all(np.isfinite(gathered_rank1[0])))
+    np.testing.assert_allclose(
+        gathered_rank1[0], resp.per_token_logps[1:], atol=1e-5
+    )
+
+    single_req = datatypes.LogprobsRequest(
+        prompt_tokens=prompt_tokens[:1],
+        completion_tokens=completion_tokens[:1],
+        token_mask=token_mask[:1],
+        temperature=1.0,
+        pad_id=7,
+        eos_id=2,
+    )
+    single_resp = worker.per_token_logps(single_req)
+    np.testing.assert_allclose(
+        resp.per_token_logps[:1], single_resp.per_token_logps, atol=1e-5
+    )
+
+    with self.assertRaisesRegex(ValueError, "completion_mask shape"):
+      engine.per_token_logps(
+          prompt_tokens=prompt_tokens,
+          completion_tokens=completion_tokens,
+          pad_id=7,
+          temperature=1.0,
+          prompt_mask=token_mask[:, :3],
+          completion_mask=np.ones((2, 1), dtype=np.bool_),
+      )
+
 
 if __name__ == "__main__":
   absltest.main()
