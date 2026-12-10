@@ -1,5 +1,6 @@
 """Testing utilities and fixtures for trajectory tests."""
 
+from collections.abc import Collection, Sequence
 import dataclasses
 import datetime
 from typing import Final
@@ -321,6 +322,42 @@ def make_step(
       message=message,
       timestamp=timestamp,
   )
+
+
+def make_prompt_group(
+    rewards: Sequence[float | None], *, masked_out: Collection[int] = ()
+) -> list[trajectory_lib.TunixTrajectory]:
+  """Factory creating the rollouts of one prompt from `PAIRED_TUNIX_TRAJECTORY`.
+
+  Args:
+    rewards: The `total_reward` of each rollout, in order.
+    masked_out: The positions of the rollouts that the overlong filter masked
+      out.
+
+  Returns:
+    One succeeded rollout of prompt `p_1` per reward: rollout i has the ID
+    `traj_p1_g<i>` and the `group_index` i.
+  """
+  return [
+      PAIRED_TUNIX_TRAJECTORY.model_copy(
+          update={
+              "trajectory_id": f"traj_p1_g{index}",
+              "group_index": index,
+              "total_reward": reward,
+              "masked_out": index in masked_out,
+          }
+      )
+      for index, reward in enumerate(rewards)
+  ]
+
+
+# A finished prompt group of 8 rollouts: 7 valid ones with rewards 1, 1, 0, 0,
+# 1, 0 and 0, then one that the overlong filter masked out. The valid rewards
+# have a mean of 0.429 and a sample standard deviation of 0.535, so the `grpo`
+# advantage is 1.07 for a reward of 1 and -0.802 for a reward of 0.
+TUNIX_PROMPT_GROUP: Final[tuple[trajectory_lib.TunixTrajectory, ...]] = tuple(
+    make_prompt_group([1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], masked_out={7})
+)
 
 
 class TrajectoryTestCase(parameterized.TestCase):
