@@ -792,11 +792,11 @@ class ResetKVCachesTest(absltest.TestCase):
     outputs = engine.delete_kv_caches()
     self.assertEmpty(outputs)
     self.assertIsNone(engine._in_flight_step)  # pylint: disable=protected-access
-    for arr in engine._dp_coordinators[0].get_physical_pages().values():  # pylint: disable=protected-access
+    for arr in engine._model_runner.kv_caches.values():  # pylint: disable=protected-access
       self.assertTrue(arr.is_deleted())
 
     engine.reset_kv_caches()
-    for arr in engine._dp_coordinators[0].get_physical_pages().values():  # pylint: disable=protected-access
+    for arr in engine._model_runner.kv_caches.values():  # pylint: disable=protected-access
       self.assertFalse(arr.is_deleted())
 
     finished = drive(engine)
@@ -819,6 +819,36 @@ class ResetKVCachesTest(absltest.TestCase):
         outputs[0].token_ids.tolist(), reference_generate(prompt, 2)
     )
     self.assertFalse(engine.has_unfinished_requests())
+
+  def test_multihost_output_replicates_non_addressable_leaves(self):
+    engine = testing_utils.make_engine()
+    engine.add_request(testing_utils.make_request('0', [1, 2, 3], max_tokens=2))
+
+    # Simulate non-fully-addressable sharded output leaves (multi-controller JAX).
+    sharded_tokens = mock.MagicMock()
+    sharded_tokens.is_fully_addressable = False
+    sharded_tokens.is_fully_replicated = False
+    replicated_tokens = mock.MagicMock()
+    replicated_tokens.is_fully_addressable = False
+    replicated_tokens.is_fully_replicated = True
+
+    with (
+        mock.patch.object(
+            engine._model_runner, 'execute_step', return_value=(sharded_tokens,)  # pylint: disable=protected-access
+        ),
+        mock.patch.object(
+            engine,
+            '_replicate_to_mesh',
+            return_value=replicated_tokens,
+        ) as replicate_mock,
+    ):
+      batch = engine._schedule_step()  # pylint: disable=protected-access
+      tokens, target_idxs, metadata = engine._prepare_batch(batch)  # pylint: disable=protected-access
+      in_flight = engine._execute_batch(batch, tokens, target_idxs, metadata)  # pylint: disable=protected-access
+
+    replicate_mock.assert_called_once_with(sharded_tokens)
+    replicated_tokens.copy_to_host_async.assert_called_once()
+    self.assertEqual(in_flight.output, (replicated_tokens,))
 
 
 if __name__ == '__main__':

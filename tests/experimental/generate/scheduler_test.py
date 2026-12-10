@@ -26,8 +26,10 @@ import numpy as np
 from tunix.common import datatypes
 from tunix.experimental.generate import configs
 from tunix.experimental.generate import kv_cache_manager
+from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import request as request_lib
 from tunix.experimental.generate import scheduler
+from tunix.experimental.generate import utils
 
 
 def _create_cache_config(
@@ -57,19 +59,32 @@ def _create_kv_cache_manager(
     num_host_pages: int = 20,
 ) -> kv_cache_manager.KVCacheManager:
   mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("tp",))
+  config = _create_cache_config(
+      page_size=page_size,
+      num_device_pages=num_device_pages,
+      num_host_pages=num_host_pages,
+  )
+  cache_geometries = {
+      "cache_0": datatypes.CacheGeometry(num_kv_heads=2, head_dim=16)
+  }
+  runner = mock.create_autospec(model_runner_lib.ModelRunner, instance=True)
+  runner.config = mock.MagicMock(mesh=mesh)
   with jax.set_mesh(mesh):
-    return kv_cache_manager.KVCacheManager(
-        config=_create_cache_config(
-            page_size=page_size,
-            num_device_pages=num_device_pages,
-            num_host_pages=num_host_pages,
-        ),
-        cache_geometries={
-            "cache_0": datatypes.CacheGeometry(
-                num_kv_heads=2, head_dim=16
-            )
-        },
+    sharding = utils.derive_cache_sharding()
+    kv_shapes = {
+        geometry: utils.derive_kv_geometry(
+            config, geometry.num_kv_heads, geometry.head_dim
+        )
+        for geometry in set(cache_geometries.values())
+    }
+    runner.page_limits = utils.compute_page_limits(
+        config, cache_geometries, kv_shapes, sharding
     )
+  return kv_cache_manager.KVCacheManager(
+      config=config,
+      cache_geometries=cache_geometries,
+      model_runner=runner,
+  )
 
 
 def _create_scheduler_config(**overrides) -> configs.SchedulerConfig:
