@@ -23,7 +23,7 @@ from absl.testing import parameterized
 from tunix.dist_rl.launch.common import launcher_testing
 import yaml
 
-_MODEL_ID = "tunix/dist_rl/benchmarks/data_plane/tokenizer"
+_MODEL_ID = "tunix/benchmarks/data_plane/tokenizer"
 _K8S_IMAGE = "cluster_config.k8s.tunix_image=test-image"
 
 _LOCAL = launcher_testing.Expected(
@@ -123,7 +123,7 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
     config = hp.config
     self.assertEqual(
         config["data_module"],
-        "tunix.dist_rl.benchmarks.data_plane.data_plane_benchmark",
+        "tunix.benchmarks.data_plane.data_plane_benchmark",
     )
     self.assertEqual(config["batch_size"], 16)
     self.assertEqual(config["rl_training_config"]["mini_batch_size"], 16)

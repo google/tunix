@@ -23,8 +23,8 @@ file by path, so the module level imports only the standard library.
 import functools
 from pathlib import Path
 
-MODULE = "tunix.dist_rl.benchmarks.rl_efficiency.frozenlake_workload"
-_RUNTIME = "tunix.dist_rl.benchmarks.rl_efficiency.runtime"
+MODULE = "tunix.benchmarks.rl_efficiency.frozenlake_workload"
+_RUNTIME = "tunix.benchmarks.rl_efficiency.runtime"
 MODEL_ID = "google/gemma-4-E2B-it"
 # Room for the final FrozenLake observation and chat-template boundary.
 RESPONSE_RESERVE = 512
@@ -137,6 +137,7 @@ def dist_launch(workload, output, model_dir):
       "bash",
       str(
           Path(__file__).parents[2]
+          / "dist_rl"
           / "examples"
           / "recipes"
           / "benchmark_frozenlake_gemma4_e2b.sh"
@@ -291,7 +292,7 @@ def agentic_config(workload, model_dir):
 def create_dataset(size, seed, limit=None, **unused_kwargs):
   """Agentic data_module: the same ordered maps as the distributed run."""
   import grain
-  from tunix.dist_rl.benchmarks.rl_efficiency import runtime
+  from tunix.benchmarks.rl_efficiency import runtime
   from tunix.dist_rl.examples.frozenlake_dist import frozenlake
 
   rows = frozenlake.generate_entries(
@@ -303,7 +304,7 @@ def create_dataset(size, seed, limit=None, **unused_kwargs):
 
 def dist_main(*args, **kwargs):
   """Distributed orchestrator entry point with benchmark hooks."""
-  from tunix.dist_rl.benchmarks.rl_efficiency import runtime
+  from tunix.benchmarks.rl_efficiency import runtime
   from tunix.dist_rl.examples.frozenlake_dist import frozenlake
   from tunix.dist_rl.launch.nodes import orchestrator  # pylint: disable=g-import-not-at-top
 
@@ -326,7 +327,7 @@ def agentic_main():
   """Agentic entry point with benchmark hooks."""
   from absl import app
   from tunix.cli import grpo_main
-  from tunix.dist_rl.benchmarks.rl_efficiency import runtime
+  from tunix.benchmarks.rl_efficiency import runtime
 
   runtime.install("agentic")
   app.run(grpo_main.main)

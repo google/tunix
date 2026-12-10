@@ -30,7 +30,7 @@ import subprocess
 import sys
 import time
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(__file__).resolve().parents[3]
 WORKLOAD = Path(__file__).resolve().with_name("frozenlake_workload.py")
 COMPLETED_STATUSES = (
     "SUCCEEDED",

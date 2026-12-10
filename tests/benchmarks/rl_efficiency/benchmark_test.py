@@ -15,7 +15,7 @@
 """CPU-only benchmark regression tests; runnable without TPU/JAX/pytest.
 
 Run directly from the repository root:
-python3 -m unittest tests/dist_rl/benchmarks/rl_efficiency/benchmark_test.py
+python3 -m unittest tests/benchmarks/rl_efficiency/benchmark_test.py
 """
 
 import argparse
@@ -36,7 +36,7 @@ from tests import test_utils
 
 
 _BENCHMARK_DIR = (
-    test_utils.tunix_package_dir() / "dist_rl/benchmarks/rl_efficiency"
+    test_utils.tunix_package_dir() / "benchmarks/rl_efficiency"
 )
 benchmark = test_utils.load_module_from_path(_BENCHMARK_DIR / "benchmark.py")
 runtime = test_utils.load_module_from_path(_BENCHMARK_DIR / "runtime.py")

@@ -25,7 +25,7 @@ from unittest import mock
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from tunix.dist_rl.benchmarks.rl_efficiency import runtime
+from tunix.benchmarks.rl_efficiency import runtime
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.rollout import trajectory_collect_engine
 

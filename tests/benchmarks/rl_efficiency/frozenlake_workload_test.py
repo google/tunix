@@ -15,7 +15,7 @@
 """CPU-only tests of the FrozenLake benchmark workload; no TPU/JAX/pytest.
 
 They read the YAML configs with PyYAML. Run directly from the repository root:
-python3 -m unittest tests/dist_rl/benchmarks/rl_efficiency/frozenlake_workload_test.py
+python3 -m unittest tests/benchmarks/rl_efficiency/frozenlake_workload_test.py
 """
 
 import argparse
@@ -35,7 +35,7 @@ from tests import test_utils
 
 ROOT = test_utils.tunix_package_dir().parent
 benchmark = test_utils.load_module_from_path(
-    ROOT / "tunix/dist_rl/benchmarks/rl_efficiency/benchmark.py"
+    ROOT / "tunix/benchmarks/rl_efficiency/benchmark.py"
 )
 workload = benchmark.load_workload()
 EXAMPLE = ROOT / "tunix/dist_rl/examples/frozenlake_dist"

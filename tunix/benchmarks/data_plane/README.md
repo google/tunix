@@ -20,7 +20,7 @@ tensors (`routed_experts`) without model weight loading or XLA compilation.
 ## Local Single-Host Run
 
 ```bash
-bash tunix/dist_rl/benchmarks/data_plane/launcher.sh \
+bash tunix/benchmarks/data_plane/launcher.sh \
   batch_size=2 \
   rl_training_config.mini_batch_size=2 \
   rl_training_config.max_seq_tokens_per_device=4096 \
@@ -33,7 +33,7 @@ Build and push a container image from a commit containing this package, then
 launch with `cluster_config.k8s.tunix_image=<IMAGE>`:
 
 ```bash
-bash tunix/dist_rl/benchmarks/data_plane/k8s_launcher.sh start \
+bash tunix/benchmarks/data_plane/k8s_launcher.sh start \
   cluster_config.k8s.tunix_image=<IMAGE> \
   cluster_config.run_id=dp_bench_s2 \
   cluster_config.rollout_replicas=4 \
@@ -52,12 +52,12 @@ Qwen3.8-2.4T-A95B router-replay traffic (**92 layers, top-10, 512 experts**;
 
 ```bash
 # 64k default (16 mock rollout replicas)
-bash tunix/dist_rl/benchmarks/data_plane/qwen3p8_2p4t_k8s_launcher.sh start \
+bash tunix/benchmarks/data_plane/qwen3p8_2p4t_k8s_launcher.sh start \
   cluster_config.k8s.tunix_image=<IMAGE> \
   cluster_config.run_id=dp_2p4t_64k
 
 # 128k context sweep (32 or 64 mock rollout replicas, off_policy_steps=1..2)
-bash tunix/dist_rl/benchmarks/data_plane/qwen3p8_2p4t_k8s_launcher.sh start \
+bash tunix/benchmarks/data_plane/qwen3p8_2p4t_k8s_launcher.sh start \
   cluster_config.k8s.tunix_image=<IMAGE> \
   cluster_config.run_id=dp_2p4t_128k \
   rollout_config.total_generation_steps=122880 \
@@ -70,7 +70,7 @@ For a quick local single-host CPU smoke run with the 92-layer preset:
 
 ```bash
 bash tunix/dist_rl/launch/common/launch.sh \
-  override_config_file=tunix/dist_rl/benchmarks/data_plane/qwen3p8_2p4t_benchmark.yaml \
+  override_config_file=tunix/benchmarks/data_plane/qwen3p8_2p4t_benchmark.yaml \
   batch_size=2 \
   rl_training_config.max_steps=2 \
   rl_training_config.max_seq_tokens_per_device=2048 \

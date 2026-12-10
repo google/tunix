@@ -25,10 +25,10 @@ import pickle
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
-from tunix.dist_rl.benchmarks.data_plane import benchmark_rewards
-from tunix.dist_rl.benchmarks.data_plane import data_plane_benchmark
-from tunix.dist_rl.benchmarks.data_plane import mock_rollout
-from tunix.dist_rl.benchmarks.data_plane import mock_trainer
+from tunix.benchmarks.data_plane import benchmark_rewards
+from tunix.benchmarks.data_plane import data_plane_benchmark
+from tunix.benchmarks.data_plane import mock_rollout
+from tunix.benchmarks.data_plane import mock_trainer
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils

@@ -29,7 +29,7 @@
 model_config:
   model_name: "mock-moe-92l-top10"
   model_source: "huggingface"
-  model_id: "tunix/dist_rl/benchmarks/data_plane/tokenizer"
+  model_id: "tunix/benchmarks/data_plane/tokenizer"
   dtype: "bfloat16"
   load_dtype: "bfloat16"
   mesh:
@@ -42,11 +42,11 @@ model_config:
     mock_fwd_bwd_sleep_s: 0.10
 
 tokenizer_config:
-  tokenizer_path: "tunix/dist_rl/benchmarks/data_plane/tokenizer"
+  tokenizer_path: "tunix/benchmarks/data_plane/tokenizer"
   tokenizer_type: "huggingface"
 
-data_module: "tunix.dist_rl.benchmarks.data_plane.data_plane_benchmark"
-registry_module: "tunix.dist_rl.benchmarks.data_plane.data_plane_benchmark"
+data_module: "tunix.benchmarks.data_plane.data_plane_benchmark"
+registry_module: "tunix.benchmarks.data_plane.data_plane_benchmark"
 task_name: "data_plane_benchmark"
 data_config:
   split: "train"
@@ -108,7 +108,7 @@ agentic_grpo_config:
   max_concurrency: 256
 
 reward_functions:
-  - "tunix.dist_rl.benchmarks.data_plane.benchmark_rewards"
+  - "tunix.benchmarks.data_plane.benchmark_rewards"
 
 dist_training_config:
   segment_alignment_boundary: 64
@@ -126,9 +126,9 @@ cluster_config:
     orchestrator:
       main: "tunix.dist_rl.launch.nodes.orchestrator.main"
     trainer:
-      main: "tunix.dist_rl.benchmarks.data_plane.mock_trainer.trainer_main"
+      main: "tunix.benchmarks.data_plane.mock_trainer.trainer_main"
     rollout:
-      main: "tunix.dist_rl.benchmarks.data_plane.mock_rollout.rollout_main"
+      main: "tunix.benchmarks.data_plane.mock_rollout.rollout_main"
   artifact_root: "artifacts/data_plane_benchmark_qwen3p8_2p4t"
   local:
     download_model_weights: false

@@ -143,6 +143,6 @@ from `frozenlake.yaml`.
 
 ## Distributed vs. agentic benchmark
 
-`../../benchmarks/rl_efficiency/` runs this recipe on the distributed stack
+`../../../benchmarks/rl_efficiency/` runs this recipe on the distributed stack
 and the matching `tunix.cli.grpo_main` config on the agentic stack, and
 compares their recorded timings; see its `README.md`.

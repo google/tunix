@@ -23,8 +23,8 @@ import logging
 from typing import cast
 
 import jax
+from tunix.benchmarks.data_plane import data_plane_benchmark
 from tunix.common import datatypes as common_datatypes
-from tunix.dist_rl.benchmarks.data_plane import data_plane_benchmark
 from tunix.dist_rl.common import timeouts
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config

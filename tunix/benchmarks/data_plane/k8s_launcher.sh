@@ -25,13 +25,13 @@ set -Eeuo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Placeholder image rewritten by Copybara on OSS export. Live GKE runs MUST pass
 # `cluster_config.k8s.tunix_image=<IMAGE>` built from a commit that includes
-# `tunix.dist_rl.benchmarks.data_plane`.
+# `tunix.benchmarks.data_plane`.
 TUNIX_IMAGE=${TUNIX_IMAGE:-}
 
 # `actor_model_config.mesh.shape="(64,1,1)"` emulates a 64-way FSDP trainer's
 # packed-row geometry (`BatchAssembler` row divisibility and micro-batch shapes)
 # while `FakeTrainer` runs on CPU inside a single-host `tpuv5:2x2x1` pod.
-exec "${DIR}/../../launch/common/launch.sh" \
+exec "${DIR}/../../dist_rl/launch/common/launch.sh" \
   "override_config_file=${DIR}/data_plane_benchmark.yaml" \
   actor_model_config.mesh.shape="(64,1,1)" \
   actor_model_config.mesh.axis_names="('fsdp','tp','expert')" \

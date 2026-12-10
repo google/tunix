@@ -39,8 +39,8 @@ def _load_workload() -> types.ModuleType:
   # Located through `launcher_testing` (not `__file__`), so the path holds
   # wherever the OSS export puts the test code.
   path = (
-      launcher_testing.EXAMPLES_DIR.parent
-      / "benchmarks/rl_efficiency/frozenlake_workload.py"
+      launcher_testing.BENCHMARKS_DIR
+      / "rl_efficiency/frozenlake_workload.py"
   )
   spec = importlib.util.spec_from_file_location("frozenlake_workload", path)
   assert spec is not None and spec.loader is not None
@@ -68,7 +68,7 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
     self.assertEqual(
         roles["orchestrator"]["main"], f"{workload.MODULE}.dist_main"
     )
-    runtime = "tunix.dist_rl.benchmarks.rl_efficiency.runtime"
+    runtime = "tunix.benchmarks.rl_efficiency.runtime"
     self.assertEqual(roles["trainer"]["main"], f"{runtime}.trainer_main")
     self.assertEqual(roles["rollout"]["main"], f"{runtime}.rollout_main")
     self.assertEqual(

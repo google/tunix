@@ -199,7 +199,7 @@ jobs:
         if: ${{ matrix.shard == 'dist_rl' }}
         run: |
           # TODO(tunix-dev): add back raiden tests after tpu_sync lib is ready.
-          python -m pytest tests/dist_rl/ tests/trajectory/ tests/tests/rl/ -n auto --dist loadscope -v --tb=short \
+          python -m pytest tests/dist_rl/ tests/trajectory/ tests/tests/rl/ tests/benchmarks/ -n auto --dist loadscope -v --tb=short \
             --ignore-glob='*/raiden_*.py' \
             --ignore=tests/dist_rl/rollout/vllm_sampler_test.py \
             --ignore=tests/dist_rl/worker/vllm_otel_integration_test.py \

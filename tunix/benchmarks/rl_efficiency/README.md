@@ -13,18 +13,19 @@ compares their recorded timings.
   install.
 - `frozenlake_workload.py`: the workload, the Gemma4 E2B FrozenLake recipe. For
   the distributed stack, it runs
-  `../../examples/recipes/benchmark_frozenlake_gemma4_e2b.sh` with
+  `../../dist_rl/examples/recipes/benchmark_frozenlake_gemma4_e2b.sh` with
   `section.key=value` overrides, including the benchmark's own vLLM limits
   (`max_num_seqs=32`, `max_num_batched_tokens=8192`); for the agentic stack, it
   builds the matching `grpo_main` config. `frozenlake_workload_test.py` checks
-  them against `examples/frozenlake_dist/frozenlake.yaml` and the recipe.
+  them against `../../dist_rl/examples/frozenlake_dist/frozenlake.yaml` and the
+  recipe.
 
 Both stacks use BF16 compute, FP32 loading, exact token continuity, separate
 two-chip actor and rollout meshes, and one prompt group (8 trajectories) per
 microbatch. The benchmark injects timing hooks through
 `cluster_config.roles.trainer.main`, `cluster_config.roles.rollout.main`, and
 `cluster_config.roles.orchestrator.main`, which wrap the node mains in
-`launch/nodes/`.
+`../../dist_rl/launch/nodes/`.
 
 ## Running
 
@@ -33,7 +34,7 @@ dependencies, and flags fixed across the runs you compare, and use a new
 `--output` for every run. Without `--execute`, `run` only writes the plan.
 
 ```bash
-BENCH=(python3 tunix/dist_rl/benchmarks/rl_efficiency/benchmark.py)
+BENCH=(python3 tunix/benchmarks/rl_efficiency/benchmark.py)
 TIMING=stages  # Module timings; use pipeline for end-to-end step time.
 runs=()
 for repeat in 1 2 3; do

@@ -20,7 +20,7 @@ import atexit
 from collections.abc import Sequence
 import logging
 
-from tunix.dist_rl.benchmarks.data_plane import data_plane_benchmark
+from tunix.benchmarks.data_plane import data_plane_benchmark
 
 _ATEXIT_REGISTERED = False
 

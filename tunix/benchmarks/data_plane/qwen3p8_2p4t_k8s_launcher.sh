@@ -37,10 +37,10 @@ set -Eeuo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Live GKE runs MUST pass `cluster_config.k8s.tunix_image=<IMAGE>` built from a
-# commit that includes `tunix.dist_rl.benchmarks.data_plane`.
+# commit that includes `tunix.benchmarks.data_plane`.
 TUNIX_IMAGE=${TUNIX_IMAGE:-}
 
-exec "${DIR}/../../launch/common/launch.sh" \
+exec "${DIR}/../../dist_rl/launch/common/launch.sh" \
   "override_config_file=${DIR}/qwen3p8_2p4t_benchmark.yaml" \
   actor_model_config.mesh.shape="(32,1,2)" \
   actor_model_config.mesh.axis_names="('fsdp','tp','expert')" \

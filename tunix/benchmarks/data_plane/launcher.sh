@@ -21,9 +21,9 @@
 set -Eeuo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${DIR}/../../../.." && pwd)"
+REPO_ROOT="$(cd "${DIR}/../../.." && pwd)"
 
 cd "${REPO_ROOT}"
-exec "${DIR}/../../launch/common/launch.sh" \
+exec "${DIR}/../../dist_rl/launch/common/launch.sh" \
   "override_config_file=${DIR}/data_plane_benchmark.yaml" \
   "$@"
