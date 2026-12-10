@@ -44,9 +44,9 @@ from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.testing import otel_testing
-from tunix.dist_rl.testing import worker_registry_testing
 from tunix.dist_rl.weight_sync import basic_handler
+from tunix.tests.rl import otel_testing
+from tunix.tests.rl import worker_registry_testing
 
 try:
   from tunix.dist_rl.weight_sync import fs_handler  # pylint: disable=g-import-not-at-top

@@ -96,7 +96,7 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 | **Layer** | **Op 10B** | `MoELayer` (Router `top_k` + `megablox.gmm`) | Discrete router `top_k` flips & batch-dependent `gmm` group tiling | Falls back to stock `MoELayer` （dense layers only) | N/A | Follow-up |
 | **Layer** | **Op 11** | Post-MLP Residual Add (`residual + mlp_out`) | Same as **Op 8** (`f32` fusion across layer boundary, `R3`) | `fixed_order_reduce.py` (`hard_upcast`, `hard_round`), `_residual_add` | `fixed_order_reduce_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Tail** | **Op T1** | `final_norm` (Final Layer RMSNorm) | Fusion drift between final residual add (**Op 11**) and LM head (**Op T2**) | `pallas_rmsnorm.py`, `CanonRMSNorm` | `pallas_rmsnorm_test.py`, `qwen3_model_canon_test.py` | Complete |
-| **Tail** | **Op T2** | `compute_final_logits` (Tied `embedder.decode` / Untied `lm_head`) | `M` spans `1..256` (decode) vs `1024..4096` (trainer); non-256 `V/TP` tail | `fixed_lm_head.py` (single wide-tile launch over all rows: adaptive `BM in {8..256}` for `M <= 256`, `BM = 512` for `M > 256`, `BN = 1024`, `k_steps = 4`, `bf16` output) | `fixed_lm_head_test.py`, `qwen3_model_canon_test.py` | Complete (TP) |
+| **Tail** | **Op T2** | `compute_final_logits` (Tied `embedder.decode` / Untied `lm_head`) | `M` spans `1..256` (decode) vs `1024..4096` (trainer); non-256 `V/TP` tail | `fixed_lm_head.py` (single wide-tile launch over all rows: adaptive `BM in {8..256}` and `BN = 1024` for `M <= 256`, `BM = 512` and `BN = 1152` for `M > 256`, `k_steps = 16`, `bf16` output) | `fixed_lm_head_test.py`, `qwen3_model_canon_test.py` | Complete (TP) |
 | **Tail** | **Op T3** | `log_softmax` & `token_logprobs` (`R5`) | `V = 151,936` reduction tree varies with `M` & TP sharding | `canonical_logsoftmax.py` (2-stage `VOCAB_TILE = 1024` normalizer + halo-aligned vocab-parallel TP) | `canonical_logsoftmax_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Tail** | **Op T4** | Token Sampling & Temperature Contract | Inconsistent `bf16`/`f32` cast or temperature division before `log_softmax` | `_forward_sample` & `next_token_logprobs` (`bench/qwen3/qwen3_model_canon.py`) | `qwen3_model_canon_test.py` | Complete |
 
@@ -349,12 +349,13 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 *   **Implementation (`fixed_lm_head.py`)**:
     *   Runs ONE `pallas_matmul.matmul` launch over `[mp, K] @ [K, V / TP]`
         with `BK = 256` (the only tile in the numerics), wide bitwise-neutral
-        tiles (`block_n = 1024`, `k_steps = 4` `BK` sub-blocks per grid step
-        added in ascending order, `block_m = 512` for `M > 256`), a partial
-        last column block for the non-multiple `V / TP` tail (no per-call
-        weight pad), the NT form on `W.T` when the weight shard is column-major
-        for XLA (tied embedding, or `V / TP % 128 != 0`; no per-call relayout
-        copy), and adaptive row buckets:
+        tiles (the whole `K` per grid step as `k_steps = 16` `BK` sub-blocks
+        added in ascending order, `block_m = 512` and `block_n = 1152` for
+        `M > 256`, `block_n = 1024` for decode buckets), a partial last column
+        block for the non-multiple `V / TP` tail (no per-call weight pad), the
+        NT form on `W.T` when the weight shard is column-major for XLA (tied
+        embedding, or `V / TP % 128 != 0`; no per-call relayout copy), and
+        adaptive row buckets:
         *   **Small `M <= 256` (decode / scoring buckets)**: pads `M` to its
             smallest adaptive row bucket in `{8, 16, 32, 64, 128}` (for
             `M <= 128`) or `FIXED_M = 256` (for `128 < M <= 256`), runs the

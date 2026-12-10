@@ -88,7 +88,10 @@ logged as warnings either way).
 `eval_config.checkpoint_dir` and `eval_config.checkpoint_step` evaluate one
 training checkpoint, which the rollout workers load at startup. That needs a
 MaxText trainer's checkpoint and a MaxText `inprocess_vllm` rollout, so it
-does not apply to this recipe, which trains with the Tunix trainer.
+does not apply to this recipe, which trains with the Tunix trainer. For
+evaluating a MaxText Qwen3.5-397B-A17B scanned or unscanned checkpoint on TPU
+v7x under Pathways (with `cluster_config.pathways.rollout.persistence=true`),
+see `tunix/dist_rl/examples/recipes/eval_deepswe_qwen3p5_397b_v7x.sh`.
 
 ## Kubernetes / GKE Launch
 

@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 import contextlib
 import functools
 import logging
+import math
 import threading
 import time
 from typing import Generic, TYPE_CHECKING, TypeVar
@@ -44,6 +45,15 @@ _WEIGHT_SYNC_VALID_MODES: frozenset[str] = frozenset(
 )
 _WEIGHT_SYNC_VALID_PHASES: frozenset[str] = frozenset(
     otel_registry.WEIGHT_SYNC_PHASES
+)
+_ORCHESTRATOR_METER_NAME = "tunix.orchestrator"
+
+ORCHESTRATOR_MODE_ATTRIBUTE = "mode"
+_VALID_ORCHESTRATOR_MODES: frozenset[str] = frozenset(
+    otel_registry.ORCHESTRATOR_MODES
+)
+_VALID_ORCHESTRATOR_PHASES: frozenset[str] = frozenset(
+    otel_registry.ORCHESTRATOR_PHASES
 )
 
 FT_FLEET_KEYS: tuple[tuple[str, str], ...] = (
@@ -193,6 +203,68 @@ class ProviderObservableRegistry(Generic[_InstanceT]):
       )
 
 
+def _resolve_meter(
+    meter_name: str,
+    meter_provider: otel_api_types.MeterProvider | None,
+) -> tuple[otel_api_types.MeterProvider | None, otel_api_types.Meter | None]:
+  """Resolves `(provider, meter)` for `meter_name`, or `(None, None)`."""
+  if otel_api is None:
+    return None, None
+  provider = (
+      meter_provider
+      if meter_provider is not None
+      else otel_api.get_meter_provider()
+  )
+  return provider, provider.get_meter(meter_name)
+
+
+def _is_active_meter(meter: otel_api_types.Meter | None) -> bool:
+  """Returns True when `meter` is backed by a real (non-NoOp, bound) Meter."""
+  if meter is None or otel_api is None:
+    return False
+  noop_cls = getattr(otel_api, "NoOpMeter", None)
+  if isinstance(noop_cls, type) and isinstance(meter, noop_cls):
+    return False
+  # Unbound `_ProxyMeter` holds `_real_meter = None` until a real SDK
+  # `MeterProvider` is installed via `set_meter_provider()`.
+  proxy_cls = getattr(getattr(otel_api, "_internal", None), "_ProxyMeter", None)
+  if (isinstance(proxy_cls, type) and isinstance(meter, proxy_cls)) or type(
+      meter
+  ).__name__ == "_ProxyMeter":
+    return _is_active_meter(getattr(meter, "_real_meter", None))
+  return True
+
+
+def _create_counter(
+    meter: otel_api_types.Meter,
+    spec: otel_registry.InstrumentSpec,
+) -> otel_api_types.Counter:
+  """Creates a synchronous counter on `meter` from `spec`."""
+  if spec.kind != "counter":
+    raise ValueError(
+        "_create_counter requires a counter spec, got"
+        f" {spec.kind!r} for {spec.name!r}."
+    )
+  return meter.create_counter(
+      spec.name, unit=spec.unit, description=spec.description
+  )
+
+
+def _create_histogram(
+    meter: otel_api_types.Meter,
+    spec: otel_registry.InstrumentSpec,
+) -> otel_api_types.Histogram:
+  """Creates a synchronous histogram on `meter` from `spec`."""
+  if spec.kind != "histogram":
+    raise ValueError(
+        "_create_histogram requires a histogram spec, got"
+        f" {spec.kind!r} for {spec.name!r}."
+    )
+  return meter.create_histogram(
+      spec.name, unit=spec.unit, description=spec.description
+  )
+
+
 def _create_observable(
     meter: otel_api_types.Meter,
     spec: otel_registry.InstrumentSpec,
@@ -250,23 +322,16 @@ class FaultToleranceOtelMetrics:
       meter_provider: otel_api_types.MeterProvider | None = None,
   ) -> None:
     self._metrics_fn = metrics_fn
-    self._provider: otel_api_types.MeterProvider | None = None
-    if otel_api is None:
-      return
-    provider = (
-        meter_provider
-        if meter_provider is not None
-        else otel_api.get_meter_provider()
-    )
+    provider, meter = _resolve_meter(_FT_METER_NAME, meter_provider)
     self._provider = provider
+    if provider is None or meter is None:
+      return
     emit_fn = FaultToleranceOtelMetrics._emit_entries
     emitters = (
         (spec, functools.partial(emit_fn, entries=entries))
         for spec, entries in _FT_INSTRUMENT_BINDINGS
     )
-    self._REGISTRY.register_specs(
-        provider, provider.get_meter(_FT_METER_NAME), self, emitters
-    )
+    self._REGISTRY.register_specs(provider, meter, self, emitters)
 
   def _emit_entries(
       self,
@@ -314,24 +379,13 @@ class WeightSyncOtelMetrics:
     }
     self._phase_sec: otel_api_types.Histogram | None = None
     self._bytes_total: otel_api_types.Counter | None = None
-    if otel_api is not None:
-      provider = (
-          meter_provider
-          if meter_provider is not None
-          else otel_api.get_meter_provider()
+    _, meter = _resolve_meter(_WEIGHT_SYNC_METER_NAME, meter_provider)
+    if meter is not None:
+      self._phase_sec = _create_histogram(
+          meter, otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC
       )
-      meter = provider.get_meter(_WEIGHT_SYNC_METER_NAME)
-      phase_spec = otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC
-      self._phase_sec = meter.create_histogram(
-          phase_spec.name,
-          unit=phase_spec.unit,
-          description=phase_spec.description,
-      )
-      bytes_spec = otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC
-      self._bytes_total = meter.create_counter(
-          bytes_spec.name,
-          unit=bytes_spec.unit,
-          description=bytes_spec.description,
+      self._bytes_total = _create_counter(
+          meter, otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC
       )
 
   @contextlib.contextmanager
@@ -391,4 +445,100 @@ class WeightSyncOtelMetrics:
           "Failed to record weight-sync OTel bytes (%d).",
           num_bytes,
           exc_info=True,
+      )
+
+
+class OrchestratorOtelMetrics:
+  """Streaming zero-JAX OpenTelemetry instruments for the dist_rl Orchestrator.
+
+  Construct after `otel_setup.setup_metrics()` so the per-`MeterProvider` weak
+  registry keys on the SDK `MeterProvider` rather than the pre-setup proxy.
+  Accepts only primitive scalars and live-reader callbacks so this module stays
+  free of JAX, NumPy, and `orchestrator` imports. Calling `close()` detaches
+  observable callbacks immediately when a `StandardRLProgram` closes.
+  """
+
+  _REGISTRY: ProviderObservableRegistry[OrchestratorOtelMetrics] = (
+      ProviderObservableRegistry()
+  )
+
+  def __init__(
+      self,
+      *,
+      mode: str,
+      step_fn: Callable[[], int],
+      meter_provider: otel_api_types.MeterProvider | None = None,
+  ) -> None:
+    if not isinstance(mode, str) or mode not in _VALID_ORCHESTRATOR_MODES:
+      raise ValueError(
+          f"Invalid orchestrator mode {mode!r}; expected one of"
+          f" {otel_registry.ORCHESTRATOR_MODES}."
+      )
+    self._mode_attrs: Mapping[str, str] = {ORCHESTRATOR_MODE_ATTRIBUTE: mode}
+    self._step_fn = step_fn
+    provider, meter = _resolve_meter(_ORCHESTRATOR_METER_NAME, meter_provider)
+    self._provider = provider
+    self._meter = meter
+    self._phase_time_counter: otel_api_types.Counter | None = None
+    self._step_duration_hist: otel_api_types.Histogram | None = None
+    if provider is None or meter is None:
+      return
+    self._REGISTRY.register_specs(
+        provider,
+        meter,
+        self,
+        (
+            (
+                otel_registry.ORCHESTRATOR_STEP_SPEC,
+                OrchestratorOtelMetrics._emit_step,
+            ),
+        ),
+    )
+    self._phase_time_counter = _create_counter(
+        meter, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC
+    )
+    self._step_duration_hist = _create_histogram(
+        meter, otel_registry.ORCHESTRATOR_STEP_DURATION_SPEC
+    )
+
+  def _emit_step(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits live completed global training step for an open program."""
+    yield observation_cls(int(self._step_fn()), attributes=self._mode_attrs)
+
+  @property
+  def enabled(self) -> bool:
+    """Returns True when backed by an active (non-NoOp, bound) OTel Meter."""
+    return _is_active_meter(self._meter)
+
+  def close(self) -> None:
+    """Detaches observable callbacks so closed programs can be collected."""
+    self._REGISTRY.discard(self._provider, self)
+
+  def record_phase_time(
+      self, phase: otel_registry.OrchestratorPhase, duration_sec: float
+  ) -> None:
+    """Adds elapsed seconds for one completed orchestrator sub-phase."""
+    if phase not in _VALID_ORCHESTRATOR_PHASES:
+      raise ValueError(
+          f"Unknown orchestrator phase {phase!r}; expected one of"
+          f" {otel_registry.ORCHESTRATOR_PHASES}."
+      )
+    fval = float(duration_sec)
+    if not math.isfinite(fval) or fval <= 0.0:
+      return
+    if self._phase_time_counter is not None:
+      self._phase_time_counter.add(
+          fval, attributes={**self._mode_attrs, "phase": phase}
+      )
+
+  def record_step_duration(self, duration_sec: float) -> None:
+    """Records one end-to-end global training step duration."""
+    fval = float(duration_sec)
+    if not math.isfinite(fval):
+      return
+    if self._step_duration_hist is not None:
+      self._step_duration_hist.record(
+          max(0.0, fval), attributes=self._mode_attrs
       )

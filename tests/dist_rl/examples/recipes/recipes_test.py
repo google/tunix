@@ -19,6 +19,8 @@ from __future__ import annotations
 from absl.testing import absltest
 from absl.testing import parameterized
 from tunix.dist_rl.launch.common import launcher_testing
+from tunix.dist_rl.launch.common import resolve_config
+import yaml
 
 _CI_SMOKE = launcher_testing.Expected(
     name="ci_smoke_gsm8k_qwen3_0p6b",
@@ -474,6 +476,129 @@ class RecipesTest(launcher_testing.LauncherTestCase):
     self.assertEqual(config["rl_training_config"]["max_steps"], 7)
     self.assertEqual(config["cluster_config"]["rollout_replicas"], 3)
     self.assertIn("testuser-roll-2", run.stdout)
+
+  def test_eval_deepswe_qwen3p5_397b_v7x_scanned_checkpoint(self):
+    run = self.dry_run(
+        "recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "start",
+        _K8S_IMAGE,
+        "eval_config.checkpoint_dir=gs://test-bucket/checkpoints",
+        "eval_config.checkpoint_step=10",
+    )
+    self.assertIn("kubectl delete jobset testuser-train -n default", run.stdout)
+    self.assertNotIn("nodes.trainer.main", run.stdout)
+
+    jobset_commands: dict[str, str] = {}
+    for section in run.stdout.split("\n---\n")[1:]:
+      for doc in yaml.safe_load_all(section):
+        if doc and doc["kind"] == "JobSet":
+          commands = []
+          for job in doc["spec"]["replicatedJobs"]:
+            containers = job["template"]["spec"]["template"]["spec"][
+                "containers"
+            ]
+            for container in containers:
+              if "command" in container:
+                commands.append(" ".join(container["command"]))
+          jobset_commands[doc["metadata"]["name"]] = "\n".join(commands)
+    expected_jobsets = [
+        "testuser-orch",
+        *(f"testuser-roll-{i}" for i in range(8)),
+    ]
+    self.assertCountEqual(jobset_commands, expected_jobsets)
+    self.assertIn("nodes.orchestrator.main", jobset_commands["testuser-orch"])
+    for index in range(8):
+      rollout_cmd = jobset_commands[f"testuser-roll-{index}"]
+      self.assertIn("nodes.rollout.main", rollout_cmd)
+      self.assertIn("ENABLE_PATHWAYS_PERSISTENCE=1", rollout_cmd)
+      self.assertIn("VLLM_TPU_USING_PATHWAYS=1", rollout_cmd)
+
+    hp = run.resolve()
+    config = hp.config
+    self.assertEqual(config["run_mode"], "eval")
+    self.assertEqual(config["weight_sync_config"]["mode"], "none")
+    self.assertFalse(config["weight_sync_config"]["in_flight_weight_updates"])
+    self.assertEqual(config["rollout_engine"], "inprocess_vllm")
+    self.assertEqual(config["actor_model_config"]["model_path"], "")
+    self.assertEqual(
+        resolve_config.eval_checkpoint_path(hp),
+        "gs://test-bucket/checkpoints/10",
+    )
+    self.assertTrue(resolve_config.rollout_init_with_random_weights(hp))
+    self.assertEqual(config["eval_config"]["attempts_per_prompt"], 4)
+    self.assertEqual(config["eval_config"]["temperature"], 0.1)
+    self.assertEqual(config["rollout_config"]["temperature"], 0.1)
+    self.assertTrue(config["env_kwargs"]["use_agent_sandbox"])
+    self.assertEqual(config["cluster_config"]["rollout_replicas"], 8)
+    self.assertTrue(
+        config["cluster_config"]["pathways"]["rollout"]["persistence"]
+    )
+    self.assertEqual(
+        config["cluster_config"]["k8s"]["rollout"]["jobset_yaml"],
+        "jobset.pathways.yaml",
+    )
+    self.assertEqual(
+        config["cluster_config"]["k8s"]["rollout"]["tpu_slice"],
+        "tpu7x:2x2x2",
+    )
+    self.assertEqual(
+        hp.mesh_axes("rollout_model_config"),
+        {"fsdp": 1, "tp": 16, "expert": 1, "dp": 1},
+    )
+
+  def test_eval_deepswe_qwen3p5_397b_v7x_unscanned_checkpoint(self):
+    ckpt_path = "gs://test-bucket/unscanned/0/items"
+    run = self.dry_run(
+        "recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "start",
+        _K8S_IMAGE,
+        "vllm_config.engine_kwargs.additional_config.maxtext_config."
+        f"load_parameters_path={ckpt_path}",
+    )
+    hp = run.resolve()
+    config = hp.config
+    self.assertIsNone(resolve_config.eval_checkpoint_path(hp))
+    self.assertFalse(resolve_config.rollout_init_with_random_weights(hp))
+    self.assertEqual(config["weight_sync_config"]["mode"], "none")
+    engine_kwargs = config["vllm_config"]["engine_kwargs"]
+    self.assertEqual(engine_kwargs["mamba_cache_mode"], "align")
+    self.assertEqual(engine_kwargs["block_size"], 256)
+    additional = engine_kwargs["additional_config"]
+    self.assertEqual(additional["custom_mamba_cache_multiplier"], 16)
+    self.assertEqual(
+        additional["sharding"]["sharding_strategy"]["expert_parallelism"], 16
+    )
+    maxtext_cfg = additional["maxtext_config"]
+    self.assertEqual(maxtext_cfg["checkpoint_storage_concurrent_gb"], 64)
+    self.assertEqual(maxtext_cfg["load_parameters_path"], ckpt_path)
+
+  def test_eval_deepswe_qwen3p5_397b_v7x_stop(self):
+    run = self.dry_run(
+        "recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "stop",
+        _K8S_IMAGE,
+        "eval_config.checkpoint_dir=gs://test-bucket/checkpoints",
+        "eval_config.checkpoint_step=10",
+    )
+    self.assertIn("kubectl delete jobset testuser-orch -n default", run.stdout)
+    self.assertIn("kubectl delete jobset testuser-train -n default", run.stdout)
+    expected_rollouts = " ".join(f"testuser-roll-{i}" for i in range(8))
+    self.assertIn(
+        f"kubectl delete jobset {expected_rollouts} -n default", run.stdout
+    )
+    self.assertNotIn("apiVersion:", run.stdout)
+
+  def test_eval_deepswe_qwen3p5_397b_v7x_rejects_trainer(self):
+    run = self.run_launcher(
+        "recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "trainer",
+        _K8S_IMAGE,
+        "eval_config.checkpoint_dir=gs://test-bucket/checkpoints",
+        "eval_config.checkpoint_step=10",
+    )
+    self.assertNotEqual(run.returncode, 0)
+    self.assertIn("run_mode=eval starts no trainer", run.stderr)
+    self.assertNotIn("apiVersion:", run.stdout)
 
 
 if __name__ == "__main__":

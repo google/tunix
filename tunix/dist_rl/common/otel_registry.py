@@ -30,7 +30,9 @@ from typing import Literal, get_args
 import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
-Role = Literal["rollout", "trainer", "fault_tolerance", "weight_sync"]
+Role = Literal[
+    "rollout", "trainer", "fault_tolerance", "weight_sync", "orchestrator"
+]
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
     "REDUCE_SUM",
@@ -67,6 +69,18 @@ WeightSyncPhase = Literal[
     "release",
     "total",
 ]
+OrchestratorMode = Literal["train", "eval"]
+OrchestratorPhase = Literal[
+    "exposed_generation",
+    "critique",
+    "packing",
+    "routed_experts_fetch",
+    "reference_logps",
+    "sampler_agreement",
+    "policy_training",
+    "checkpoint",
+    "weight_sync",
+]
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
@@ -78,6 +92,8 @@ VLLM_PREFILL_TOKEN_SOURCES: tuple[VllmPrefillTokenSource, ...] = get_args(
 TRAINER_IDLE_PHASES: tuple[TrainerIdlePhase, ...] = get_args(TrainerIdlePhase)
 WEIGHT_SYNC_MODES: tuple[WeightSyncMode, ...] = get_args(WeightSyncMode)
 WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
+ORCHESTRATOR_MODES: tuple[OrchestratorMode, ...] = get_args(OrchestratorMode)
+ORCHESTRATOR_PHASES: tuple[OrchestratorPhase, ...] = get_args(OrchestratorPhase)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -104,6 +120,7 @@ ROLE_TITLES: Mapping[Role, str] = {
     "trainer": "Trainer Worker",
     "fault_tolerance": "Fault Tolerance",
     "weight_sync": "Weight Sync",
+    "orchestrator": "Orchestrator",
 }
 
 
@@ -618,5 +635,52 @@ WEIGHT_SYNC_BYTES_TOTAL_SPEC = register(
         ),
         group_by=("mode", "auto_h2d"),
         y_label="bytes/s",
+    )
+)
+ORCHESTRATOR_PHASE_TIME_SPEC = register(
+    InstrumentSpec(
+        name="tunix.orchestrator.phase.time_sec",
+        kind="counter",
+        role="orchestrator",
+        unit="s",
+        description=(
+            "Cumulative wall-clock seconds spent in each orchestrator phase"
+            " (exposed_generation, critique, packing, routed_experts_fetch,"
+            " reference_logps, sampler_agreement, policy_training, checkpoint,"
+            " weight_sync; weight_sync measures trainer-blocking wait up to"
+            " staged or commit). ALIGN_RATE gives per-phase time share."
+        ),
+        y_label="time fraction (s/s)",
+        group_by=("phase",),
+    )
+)
+ORCHESTRATOR_STEP_DURATION_SPEC = register(
+    InstrumentSpec(
+        name="tunix.orchestrator.step.duration",
+        kind="histogram",
+        role="orchestrator",
+        unit="s",
+        description="End-to-end global training step wall-clock duration.",
+        y_label="seconds",
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+)
+ORCHESTRATOR_STEP_SPEC = register(
+    InstrumentSpec(
+        name="tunix.training.step",
+        kind="gauge",
+        role="orchestrator",
+        unit="{step}",
+        description=(
+            "Completed global training steps (StandardRLProgram.step, sampled"
+            " continuously from initialization; reports 0 during worker"
+            " bring-up until checkpoint restoration applies the resumed step or"
+            " step 1 commits)."
+        ),
+        y_label="step",
+        aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
     )
 )
