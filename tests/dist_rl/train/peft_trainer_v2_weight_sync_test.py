@@ -25,6 +25,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.train import peft_trainer_v2
 from tunix.dist_rl.weight_sync import fs_synchronizer
 from tunix.dist_rl.weight_sync import raiden_synchronizer
@@ -576,6 +577,56 @@ class WeightSyncStagingTest(absltest.TestCase):
     ):
       with self.assertRaises(TypeError):
         peft_trainer_v2.PeftTrainer.set_target_state(fake, bad_target)
+
+  def test_set_target_metadata_conforms_and_round_trips(self):
+    spec_trainer = mock.create_autospec(
+        peft_trainer_v2.PeftTrainer, instance=True
+    )
+    self.assertIsInstance(spec_trainer, abstract_trainer.TargetMetadataTrainer)
+
+    fake = self._fake_trainer()
+    serialized = {
+        "w": datatypes.WeightSyncParamSpec(shape=(2, 2), dtype="bfloat16"),
+    }
+    peft_trainer_v2.PeftTrainer.set_target_metadata(
+        fake, datatypes.TargetMetadata(state=serialized)
+    )
+    self.assertIsInstance(fake._target_state, nnx.State)
+    self.assertEqual(
+        fake._target_state["w"].value,
+        jax.ShapeDtypeStruct((2, 2), jnp.bfloat16),
+    )
+
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+    self.assertEqual(
+        fake._weight_sync_worker.bound_state["w"].value.dtype, jnp.bfloat16
+    )
+
+    peft_trainer_v2.PeftTrainer.set_target_metadata(
+        fake, datatypes.TargetMetadata(state=None)
+    )
+    self.assertIsNone(fake._target_state)
+
+    direct_state = nnx.State(
+        {"w": nnx.Param(jax.ShapeDtypeStruct((2, 2), jnp.bfloat16))}
+    )
+    peft_trainer_v2.PeftTrainer.set_target_metadata(
+        fake, datatypes.TargetMetadata(state=direct_state)
+    )
+    self.assertIs(fake._target_state, direct_state)
+
+    with self.assertRaisesRegex(
+        TypeError, "Expected metadata to be a TargetMetadata"
+    ):
+      peft_trainer_v2.PeftTrainer.set_target_metadata(fake, {"w": 1})  # pyrefly: ignore[bad-argument-type]
+
+    with self.assertRaises(TypeError):
+      peft_trainer_v2.PeftTrainer.set_target_metadata(
+          fake, datatypes.TargetMetadata(state=[1, 2])
+      )
 
 
 if __name__ == "__main__":

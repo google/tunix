@@ -51,6 +51,10 @@ class AbstractTrainer(Protocol):
   without cross-repo `abc.ABCMeta` instantiation hazards and must expose all
   protocol members—including `set_target_state` and `release_weight_sync`—for
   static `Protocol` and runtime `isinstance()` checks.
+
+  New or updated trainers should also implement `TargetMetadataTrainer`
+  (`set_target_metadata(metadata: datatypes.TargetMetadata)`), which replaces
+  the deprecated `set_target_state` hook.
   """
 
   # Non-data descriptor (no `__set__`): covariant read-only in Pyrefly while
@@ -254,7 +258,12 @@ class AbstractTrainer(Protocol):
     )
 
   def set_target_state(self, target_state: Any) -> None:
-    """Stores target state shape/dtype pytree for rollout parameter conversion.
+    """DEPRECATED: Migrate to `TargetMetadataTrainer.set_target_metadata`.
+
+    Stores target state shape/dtype pytree for rollout parameter conversion.
+    Planned for removal in the next release.
+    TODO(lancewang): Remove `set_target_state` after migrating remaining
+    engines (including MaxText) to `set_target_metadata`.
 
     Default implementation is a no-op for trainers that do not require state
     conversion before weight synchronization.
@@ -312,6 +321,19 @@ class AbstractTrainer(Protocol):
     raise NotImplementedError(
         f"{type(self).__name__} does not implement close."
     )
+
+
+@runtime_checkable
+class TargetMetadataTrainer(Protocol):
+  """Runtime-checkable protocol for trainers accepting `TargetMetadata`.
+
+  Replaces the deprecated `AbstractTrainer.set_target_state` hook. Trainers
+  that consume rollout target metadata implement
+  `set_target_metadata(metadata)` with `datatypes.TargetMetadata`.
+  """
+
+  def set_target_metadata(self, metadata: datatypes.TargetMetadata) -> None:
+    ...
 
 
 def resolve_dummy_routed_experts(

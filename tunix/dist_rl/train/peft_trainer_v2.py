@@ -656,8 +656,28 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
   def with_data_hooks(self, data_hooks: hooks.DataHooks):
     self.data_hooks = data_hooks
 
+  def set_target_metadata(self, metadata: datatypes.TargetMetadata) -> None:
+    """Stores target metadata (shape/dtype pytree) for weight conversion."""
+    if not isinstance(metadata, datatypes.TargetMetadata):
+      raise TypeError(
+          "Expected metadata to be a TargetMetadata, got"
+          f" {type(metadata).__name__}."
+      )
+    self._target_state = _to_nnx_target_state(metadata.state)
+
   def set_target_state(self, target_state: Any) -> None:
-    self._target_state = _to_nnx_target_state(target_state)
+    """DEPRECATED: Migrate to `set_target_metadata`.
+
+    Removal planned in the next release.
+    TODO(lancewang): Remove `set_target_state` once all callers migrate to
+    `set_target_metadata`.
+
+    Args:
+      target_state: The target state pytree from the rollout worker.
+    """
+    PeftTrainer.set_target_metadata(
+        self, datatypes.TargetMetadata(state=target_state)
+    )
 
   def clear_jit_cache(self):
     """Clears the JIT cache of the train and eval step functions.

@@ -28,6 +28,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
 import portpicker
+from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.worker import network as network_lib
 from tunix.dist_rl.worker import remote_execution as remote_lib
 from tunix.dist_rl.worker import task_session
@@ -409,6 +410,36 @@ class RemoteExecutionTest(parameterized.TestCase):
         ):
           server.start_serving(port)
 
+        await handle.close()
+      finally:
+        await server.stop_serving()
+
+    asyncio.run(_run_test())
+
+  def test_target_metadata_dataclass_round_trips_over_grpc(self):
+    async def _run_test():
+      with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("localhost", 0))
+        port = s.getsockname()[1]
+
+      engine = StubWorkerEngine("grpc_target_metadata_worker")
+      server = remote_lib.GrpcRemoteExecutionServer(engine)
+      await server.start_serving_async(port=port)
+
+      try:
+        handle = remote_lib.ActorHandle.from_address(f"grpc://localhost:{port}")
+        for payload in (
+            datatypes.TargetMetadata(state=None),
+            datatypes.TargetMetadata(
+                state={
+                    "w": datatypes.WeightSyncParamSpec(
+                        shape=(2, 2), dtype="bfloat16"
+                    )
+                }
+            ),
+        ):
+          restored = await handle.asubmit("echo", payload=payload)
+          self.assertEqual(restored, payload)
         await handle.close()
       finally:
         await server.stop_serving()

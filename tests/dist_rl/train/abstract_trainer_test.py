@@ -357,6 +357,34 @@ class AbstractTrainerTest(absltest.TestCase):
     self.assertIsNone(trainer.release_weight_sync(sync_request="req-1"))
     self.assertIsNone(trainer.close())
 
+  def test_target_metadata_trainer_protocol(self):
+    nominal = _NominalTrainer()
+    structural = _StructuralEngine(_FakeModel(config=_MoeCfg()))
+    self.assertIsInstance(nominal, abstract_trainer.AbstractTrainer)
+    self.assertNotIsInstance(nominal, abstract_trainer.TargetMetadataTrainer)
+    self.assertIsInstance(structural, abstract_trainer.AbstractTrainer)
+    self.assertNotIsInstance(
+        structural, abstract_trainer.TargetMetadataTrainer
+    )
+
+    class _MetadataTrainer(_NominalTrainer):
+
+      def __init__(self):
+        super().__init__()
+        self.received: datatypes.TargetMetadata | None = None
+
+      def set_target_metadata(self, metadata: datatypes.TargetMetadata) -> None:
+        self.received = metadata
+
+    modern = _MetadataTrainer()
+    self.assertIsInstance(modern, abstract_trainer.AbstractTrainer)
+    self.assertIsInstance(modern, abstract_trainer.TargetMetadataTrainer)
+    md = datatypes.TargetMetadata(
+        state={"w": datatypes.WeightSyncParamSpec((2, 2), "bfloat16")}
+    )
+    modern.set_target_metadata(md)
+    self.assertEqual(modern.received, md)
+
   def test_structural_non_inheriting_engine_conforms(self):
     engine = _StructuralEngine(_FakeModel(config=_MoeCfg()))
     self.assertIsNone(_StructuralEngine.model.fset)

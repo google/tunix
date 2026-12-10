@@ -88,6 +88,7 @@ class MockActorHandle(mock.MagicMock):
     self.restore_checkpoint = mock.AsyncMock()
     self.get_metrics = mock.AsyncMock(return_value={})
     self.get_target_state = mock.AsyncMock(return_value={"params": 1})
+    self.set_target_metadata = mock.AsyncMock()
     self.set_target_state = mock.AsyncMock()
     self.fetch_staged = mock.AsyncMock(return_value={})
     self.release_staged = mock.AsyncMock(return_value=0)
@@ -747,9 +748,10 @@ class DistributedRLEngineTest(absltest.TestCase):
 
       self.assertEqual(version, 0)
       self.mock_rollout_1.get_target_state.assert_called_once_with()
-      self.mock_actor.set_target_state.assert_called_once_with(
-          target_state={"params": 1}
+      self.mock_actor.set_target_metadata.assert_called_once_with(
+          metadata=datatypes.TargetMetadata(state={"params": 1})
       )
+      self.mock_actor.set_target_state.assert_not_called()
       self.assertEqual(coordinator.calls, [0])
 
     asyncio.run(_run())
@@ -793,9 +795,69 @@ class DistributedRLEngineTest(absltest.TestCase):
       await engine._maybe_configure_trainer_target_state(datatypes.Role.ACTOR)
 
       self.mock_rollout_1.get_target_state.assert_called_once_with()
-      self.mock_actor.set_target_state.assert_called_once_with(
-          target_state={"params": 1}
+      self.mock_actor.set_target_metadata.assert_called_once_with(
+          metadata=datatypes.TargetMetadata(state={"params": 1})
       )
+      self.mock_actor.set_target_state.assert_not_called()
+
+    asyncio.run(_run())
+
+  def test_maybe_configure_trainer_target_state_compat_fallback_warns_once(
+      self,
+  ):
+    async def _run():
+      self.mock_actor.set_target_metadata.side_effect = (
+          remote_execution.RemoteCallError(
+              "RemoteExecutionError [NotImplementedError]: MaxTextTrainingEngine"
+              " does not implement set_target_metadata."
+          )
+      )
+      with self.assertLogs(level="WARNING") as logs:
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+      self.assertLen(logs.output, 1)
+      self.assertIn("deprecated set_target_state", logs.output[0])
+      self.assertEqual(
+          self.mock_actor.set_target_state.await_args_list,
+          [
+              mock.call(target_state={"params": 1}),
+              mock.call(target_state={"params": 1}),
+          ],
+      )
+
+      # Legacy worker without set_target_metadata RPC (e.g. TorchTitan) also
+      # falls back without re-logging the one-time deprecation warning.
+      self.mock_actor.set_target_metadata.side_effect = (
+          remote_execution.RemoteCallError(
+              "RemoteExecutionError [AttributeError]: Method"
+              " 'set_target_metadata' not found on bound instance."
+          )
+      )
+      self.mock_rollout_1.get_target_state.return_value = None
+      with self.assertNoLogs(level="WARNING"):
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+      self.mock_actor.set_target_state.assert_called_with(target_state=None)
+
+    asyncio.run(_run())
+
+  def test_maybe_configure_trainer_target_state_propagates_set_target_metadata_error(
+      self,
+  ):
+    async def _run():
+      self.mock_actor.set_target_metadata.side_effect = RuntimeError(
+          "Trainer connection timed out"
+      )
+      with self.assertRaisesRegex(RuntimeError, "Trainer connection timed out"):
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+      self.mock_actor.set_target_state.assert_not_called()
 
     asyncio.run(_run())
 
@@ -2050,7 +2112,10 @@ class DistributedRLEngineTest(absltest.TestCase):
 
     asyncio.run(engine.prepare_rollout_policy(sync_weights=False))
     mock_rollout.get_target_state.assert_called_once()
-    actor_active.set_target_state.assert_called_once()
+    actor_active.set_target_metadata.assert_called_once_with(
+        metadata=datatypes.TargetMetadata(state={"params": 1})
+    )
+    actor_active.set_target_state.assert_not_called()
 
   def test_poll_rollouts_does_not_block_on_slow_or_idle_worker(self):
     async def _run():
