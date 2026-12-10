@@ -24,10 +24,25 @@ from absl.testing import absltest
 import jax
 import jax.numpy as jnp
 import numpy as np
-
 from tunix.dist_rl.weight_sync import raiden_synchronizer
+from tunix.dist_rl.weight_sync import weight_utils
 
 jax.config.update("jax_num_cpu_devices", 8)
+
+
+def _fp4_from_nibbles(nibbles):
+  """A float4_e2m1fn array holding exactly these 4-bit codes."""
+  return jnp.asarray(
+      np.asarray(nibbles, np.uint8).view(jnp.dtype(jnp.float4_e2m1fn))
+  )
+
+
+def _host_bytes(arr):
+  """Raw bytes (4-bit codes for float4) of `arr`, read on the host."""
+  raw = np.asarray(arr).view(np.uint8)
+  if jnp.dtype(arr.dtype) == jnp.dtype(jnp.float4_e2m1fn):
+    return raw & 0xF
+  return raw
 
 
 class _FakeWeightSynchronizer:
@@ -364,6 +379,46 @@ class RaidenSynchronizerTest(absltest.TestCase):
     self.assertEqual(sums["__tensor_count__"], 2)
     self.assertEqual(sums["__element_count__"], 3)
 
+  def test_patched_checksums_unpack_destination_4bit_views(self):
+    # The layout tpu-inference#4060's RaidenWorkerSync binds: a float8 view
+    # per 4-bit leaf, listed as (index, write_back, dtype, shape).
+    # (+0, -0) packs to 0x80, the carrier's NaN.
+    w4 = jnp.array([[6.0, -6.0], [0.0, -0.0]], jnp.float32).astype(
+        jnp.float4_e2m1fn
+    )
+    packed = raiden_synchronizer._pack_4bit(w4)
+    self.assertTrue(np.isnan(np.asarray(packed, np.float32)).any())
+
+    class _FakeRaidenWorkerSync:
+      _patched_by_tunix = False
+
+      def __init__(self):
+        self._sync = None
+        self.names = ["a", "w4"]
+        self.arrays = [jnp.array([-2.0, 3.0], dtype=jnp.float32), packed]
+        self._packed_4bit = [(1, lambda arr: None, w4.dtype, w4.shape)]
+
+    fake_mod = mock.MagicMock(RaidenWorkerSync=_FakeRaidenWorkerSync)
+    with (
+        mock.patch.dict("os.environ", {"JAX_PLATFORMS": "tpu"}),
+        mock.patch.object(
+            raiden_synchronizer, "_lazy_import_module", return_value=fake_mod
+        ),
+    ):
+      raiden_synchronizer.patch_raiden_worker_sync()
+
+    sums = _FakeRaidenWorkerSync().checksums()
+    self.assertEqual(sums["w4"], 12.0)
+    self.assertEqual(sums["__grand_total__"], 17.0)
+    self.assertEqual(sums["__element_count__"], 2 + 4)
+    # Same totals as the source publishing the same leaves.
+    source = raiden_synchronizer.RaidenSynchronizer(
+        "trainer", {"a": jnp.array([-2.0, 3.0], jnp.float32), "w4": w4}
+    )
+    source_sums = source.checksums()
+    for key in ("__grand_total__", "__tensor_count__", "__element_count__"):
+      self.assertEqual(sums[key], source_sums[key])
+
   def test_work_unit_metadata_shards_and_addresses(self):
     sync = raiden_synchronizer.RaidenSynchronizer(
         "rollout", self._state(), bind_ip="1.2.3.4"
@@ -430,6 +485,315 @@ class RaidenSynchronizerTest(absltest.TestCase):
     sync.bind({"w1": jnp.zeros((2, 2))})
     self.assertLen(self.ws_lib.instances, 1)
     self.assertLen(ws.bound_with, 1)
+
+  def _fp4_state(self):
+    values = jnp.array(
+        [[0.5, -1.0, 1.5, 2.0], [-3.0, 4.0, -6.0, 0.0]], jnp.float32
+    )
+    return {
+        "w": jnp.arange(3, dtype=jnp.float32),
+        "w4": values.astype(jnp.float4_e2m1fn),
+    }
+
+  def test_source_publishes_4bit_leaves_as_float8_views(self):
+    state = self._fp4_state()
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer", state)
+    by_name = dict(zip(sync.names, sync.arrays))
+    packed = by_name["['w4']"]
+    self.assertEqual(packed.dtype, jnp.float8_e4m3fnuz)
+    self.assertEqual(packed.shape, (2, 2))
+    # Same bytes: unpacking restores the 4-bit leaf exactly.
+    np.testing.assert_array_equal(
+        np.asarray(
+            weight_utils.unpack_4bit(packed, jnp.float4_e2m1fn),
+            np.float32,
+        ),
+        np.asarray(state["w4"], np.float32),
+    )
+    # Other leaves are untouched, and the native synchronizer binds the views.
+    self.assertEqual(by_name["['w']"].dtype, jnp.float32)
+    self.assertEqual(self.ws_lib.instances[0].arrays, sync.arrays)
+
+  def test_source_metadata_reports_the_packed_layout(self):
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer", self._fp4_state())
+    variables = {v.name: v for v in sync.work_unit_metadata().variables}
+    self.assertEqual(variables["w4"].shape, (2, 2))
+    self.assertEqual(variables["w4"].item_size, 1)
+    self.assertEqual(variables["w"].shape, (3,))
+
+  def test_source_checksums_use_logical_4bit_values(self):
+    state = self._fp4_state()
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer", state)
+    sums = sync.checksums()
+    expected = 3.0 + float(np.abs(np.asarray(state["w4"], np.float32)).sum())
+    self.assertEqual(sums["__grand_total__"], expected)
+    self.assertEqual(sums["__element_count__"], 3 + 8)
+
+  def test_rebind_repacks_4bit_leaves(self):
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer", self._fp4_state())
+    sync.bind({"w4": jnp.ones((4, 2), jnp.float4_e2m1fn)})
+    self.assertEqual(sync.arrays[0].dtype, jnp.float8_e4m3fnuz)
+    self.assertEqual(sync.arrays[0].shape, (4, 1))
+    self.assertEqual(sync.checksums()["__grand_total__"], 8.0)
+
+  def test_release_buffers_clears_4bit_views(self):
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer", self._fp4_state())
+    self.assertEqual(sync.release_buffers(), 2)
+    self.assertEmpty(sync._packed_4bit)
+    self.assertEqual(
+        sync.checksums(),
+        {
+            "__grand_total__": 0.0,
+            "__tensor_count__": 0,
+            "__element_count__": 0,
+        },
+    )
+    sync.bind({"w": jnp.ones((2,), jnp.float32)})
+    self.assertEqual(sync.checksums()["__grand_total__"], 2.0)
+
+  def test_failed_rebind_drops_stale_4bit_views(self):
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer", self._fp4_state())
+    with mock.patch.object(
+        raiden_synchronizer, "_filter_bindable", side_effect=ValueError("bad")
+    ):
+      with self.assertRaises(ValueError):
+        sync.bind(self._fp4_state())
+    self.assertFalse(sync.bound)
+    self.assertEmpty(sync._packed_4bit)
+    self.assertEqual(sync.checksums()["__tensor_count__"], 0)
+
+  def test_failed_pack_leaves_the_synchronizer_unbound(self):
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer", self._fp4_state())
+    state = {
+        "a4": jnp.ones((2, 2), jnp.float4_e2m1fn),
+        "b4": jnp.ones((2, 2), jnp.float4_e2m1fn),
+    }
+    first = raiden_synchronizer._pack_4bit(state["a4"])
+    with mock.patch.object(
+        raiden_synchronizer,
+        "_pack_4bit",
+        side_effect=[first, RuntimeError("pack failed")],
+    ):
+      with self.assertRaisesRegex(RuntimeError, "pack failed"):
+        sync.bind(state)
+    self.assertFalse(sync.bound)
+    self.assertEmpty(sync.names)
+    self.assertEmpty(sync._packed_4bit)
+    self.assertEqual(sync.checksums()["__tensor_count__"], 0)
+    sync.bind(state)
+    self.assertEqual(sync.checksums()["__grand_total__"], 8.0)
+
+  def test_rebind_without_4bit_leaves_drops_the_packed_indexes(self):
+    # `_fp4_state` has the 4-bit leaf at index 1; the new state's index 1 is a
+    # plain float32 leaf that must not be read as a byte view.
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer", self._fp4_state())
+    self.assertEqual(list(sync._packed_4bit), [1])
+    sync.bind({
+        "a": jnp.ones((2,), jnp.float32),
+        "b": jnp.full((3,), -2.0, jnp.float32),
+    })
+    self.assertEmpty(sync._packed_4bit)
+    sums = sync.checksums()
+    self.assertEqual(sums["__grand_total__"], 8.0)
+    self.assertEqual(sums["__element_count__"], 5)
+
+  def test_packed_4bit_views_are_ready_before_binding(self):
+    # The native layer may read the device buffers without waiting for
+    # pending JAX work (unsafe_skip_buffer_lock=True), so the packed views
+    # must be computed before WeightSynchronizer receives them.
+    log = []
+    real_ready = raiden_synchronizer.jax.block_until_ready
+    real_ws = self.ws_lib.WeightSynchronizer
+
+    def ready(x):
+      log.append(("ready", list(x) if isinstance(x, (list, tuple)) else [x]))
+      return real_ready(x)
+
+    def weight_synchronizer(arrays, **kwargs):
+      log.append(("bind", list(arrays)))
+      return real_ws(arrays, **kwargs)
+
+    for name, state in (("4bit", self._fp4_state()), ("plain", self._state())):
+      log.clear()
+      with (
+          self.subTest(state=name),
+          mock.patch.object(
+              raiden_synchronizer.jax, "block_until_ready", side_effect=ready
+          ),
+          mock.patch.object(
+              self.ws_lib, "WeightSynchronizer", side_effect=weight_synchronizer
+          ),
+      ):
+        sync = raiden_synchronizer.RaidenSynchronizer("trainer", state)
+        events = [event for event, _ in log]
+        self.assertEqual(events.count("bind"), 1)
+        bound = log[events.index("bind")][1]
+        self.assertTrue(all(a is b for a, b in zip(bound, sync.arrays)))
+        readies = [arrays for event, arrays in log if event == "ready"]
+        # filter_bindable syncs every leaf once, before packing.
+        self.assertTrue(events.index("ready") < events.index("bind"))
+        if name == "plain":
+          self.assertEmpty(sync._packed_4bit)
+          self.assertLen(readies, 1)
+          continue
+        views = [sync.arrays[i] for i in sync._packed_4bit]
+        self.assertNotEmpty(views)
+        self.assertLen(readies, 2)
+        # The second sync covers exactly the packed views, before binding.
+        self.assertLen(readies[1], len(views))
+        self.assertTrue(all(a is b for a, b in zip(readies[1], views)))
+        self.assertEqual(events, ["ready", "ready", "bind"])
+
+  def test_4bit_byte_round_trip_through_nan_float8_bytes(self):
+    # 6 is 0x7, -6 is 0xF and -0 is 0x8 in float4_e2m1fn, first element in
+    # the low nibble. float8_e4m3fnuz reads only 0x80 as NaN; 0xFF (-240) is
+    # the float8_e4m3fn NaN that TPU relayouts canonicalized to 0x7F.
+    w4 = jnp.array(
+        [[6.0, -6.0], [-6.0, 6.0], [-6.0, -6.0], [0.0, -0.0]], jnp.float32
+    ).astype(jnp.float4_e2m1fn)
+    packed = raiden_synchronizer._pack_4bit(w4)
+    np.testing.assert_array_equal(
+        _host_bytes(packed).ravel(), np.array([0xF7, 0x7F, 0xFF, 0x80])
+    )
+    self.assertEqual(np.isnan(np.asarray(packed, np.float32)).sum(), 1)
+    np.testing.assert_array_equal(
+        _host_bytes(weight_utils.unpack_4bit(packed, w4.dtype)),
+        _host_bytes(w4),
+    )
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer", {"w4": w4})
+    self.assertEqual(sync.checksums()["__grand_total__"], 36.0)
+
+  def test_pack_unpack_is_bit_exact_for_every_byte(self):
+    # Compared as raw bytes on the host: values and abs-sums cannot see a
+    # sign flip such as 0xFF -> 0x7F. (16, 32) and (128, 2048) needed a
+    # relayout when packed on TPU v7x, which turned float8_e4m3fn's 0xFF into
+    # 0x7F; (2, 4, 8) flipped on v6e.
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("x",))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    carrier = raiden_synchronizer._FOUR_BIT_CARRIER_DTYPE
+    for shape in ((2, 4, 8), (16, 32), (128, 2048)):
+      # Descending, so even the smallest shape holds 0xFF; the larger ones
+      # hold all 256 bytes.
+      want = np.resize(
+          np.arange(255, -1, -1, dtype=np.uint8),
+          shape[:-1] + (shape[-1] // 2,),
+      )
+      nibbles = np.stack([want & 0xF, want >> 4], -1).reshape(shape)
+      w4 = _fp4_from_nibbles(nibbles)
+      for path, arr in (
+          ("single", w4),
+          ("named", jax.device_put(w4, replicated)),
+      ):
+        with self.subTest(shape=shape, path=path):
+          packed = raiden_synchronizer._pack_4bit(arr)
+          self.assertEqual(packed.dtype, carrier)
+          np.testing.assert_array_equal(_host_bytes(packed), want)
+          np.testing.assert_array_equal(
+              _host_bytes(weight_utils.unpack_4bit(packed, w4.dtype)),
+              nibbles,
+          )
+      with self.subTest(shape=shape, path="unpack"):
+        landed = jnp.asarray(want.view(jnp.dtype(carrier)))
+        np.testing.assert_array_equal(
+            _host_bytes(weight_utils.unpack_4bit(landed, w4.dtype)), nibbles
+        )
+        self.assertEqual(
+            float(weight_utils._fused_unpacked_l1_sum(landed, w4.dtype)),
+            float(np.abs(np.asarray(w4, np.float32)).sum()),
+        )
+
+  def test_packed_bytes_survive_layout_changing_copies(self):
+    # Packing alone may or may not need a relayout, depending on the chip,
+    # shape and jit; these ops do on TPU v7x, where they turned
+    # float8_e4m3fn's NaN byte 0xFF into 0x7F. Compared on the host.
+    reshape = jax.jit(lambda x: x.reshape(-1))
+    drop_first = jax.jit(lambda x: x[..., 1:])
+    for shape in ((16, 32), (64, 512)):
+      # Descending bytes rotated by 2, so 0xFF, 0x7F and 0x80 sit away from
+      # column 0 and survive the slice below in both shapes.
+      want = np.resize(
+          np.roll(np.arange(255, -1, -1, dtype=np.uint8), 2),
+          shape[:-1] + (shape[-1] // 2,),
+      )
+      self.assertTrue(np.isin([0xFF, 0x7F, 0x80], want[..., 1:]).all())
+      nibbles = np.stack([want & 0xF, want >> 4], -1).reshape(shape)
+      packed = raiden_synchronizer._pack_4bit(_fp4_from_nibbles(nibbles))
+      twice = jnp.concatenate([packed, packed], axis=-1)
+      for op, got, expected in (
+          ("jit reshape", reshape(packed), want.reshape(-1)),
+          ("jit slice", drop_first(packed), want[..., 1:]),
+          ("concatenate", twice, np.concatenate([want, want], -1)),
+      ):
+        with self.subTest(shape=shape, op=op):
+          np.testing.assert_array_equal(_host_bytes(got), expected)
+      with self.subTest(shape=shape, op="unpack after concatenate"):
+        np.testing.assert_array_equal(
+            _host_bytes(weight_utils.unpack_4bit(twice, jnp.float4_e2m1fn)),
+            np.concatenate([nibbles, nibbles], -1),
+        )
+
+  def test_4bit_packing_checks_the_local_shard_width(self):
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:8]), ("x",))
+    sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec(None, "x")
+    )
+    values = jnp.tile(
+        jnp.array([0.5, -1.0, 1.5, -2.0, 3.0, -4.0, 6.0, 0.0], jnp.float32),
+        (2, 2),
+    )
+    # Global width 8 is even, but each of the 8 shards is 1 wide.
+    narrow = jax.device_put(values[:, :8].astype(jnp.float4_e2m1fn), sharding)
+    self.assertFalse(raiden_synchronizer._is_packable_4bit(narrow))
+    # Width 16 gives each shard one byte pair.
+    wide = jax.device_put(values.astype(jnp.float4_e2m1fn), sharding)
+    self.assertTrue(raiden_synchronizer._is_packable_4bit(wide))
+
+    sync = raiden_synchronizer.RaidenSynchronizer(
+        "trainer", {"narrow": narrow, "wide": wide}
+    )
+    by_name = dict(zip(sync.names, sync.arrays))
+    self.assertEqual(by_name["['narrow']"].dtype, jnp.float4_e2m1fn)
+    packed = by_name["['wide']"]
+    self.assertEqual(packed.dtype, jnp.float8_e4m3fnuz)
+    self.assertEqual(packed.shape, (2, 8))
+    self.assertEqual(packed.sharding, sharding)
+    # Every device keeps the bytes of the shard it owned.
+    for shard, orig in zip(packed.addressable_shards, wide.addressable_shards):
+      self.assertEqual(shard.device, orig.device)
+      np.testing.assert_array_equal(
+          weight_utils.unpack_4bit(shard.data, wide.dtype), orig.data
+      )
+    np.testing.assert_array_equal(
+        weight_utils.unpack_4bit(packed, wide.dtype), wide
+    )
+    self.assertEqual(
+        sync.checksums(sample=None),
+        weight_utils.compute_checksums(sync.names, [narrow, wide], sample=None),
+    )
+
+  def test_destination_keeps_4bit_leaves(self):
+    sync = raiden_synchronizer.RaidenSynchronizer(
+        "rollout", self._fp4_state(), is_destination=True
+    )
+    by_name = dict(zip(sync.names, sync.arrays))
+    self.assertEqual(by_name["['w4']"].dtype, jnp.float4_e2m1fn)
+    self.assertEqual(by_name["['w4']"].shape, (2, 4))
+
+  def test_odd_last_dim_4bit_leaf_is_not_packed(self):
+    sync = raiden_synchronizer.RaidenSynchronizer(
+        "trainer", {"w4": jnp.ones((2, 3), jnp.float4_e2m1fn)}
+    )
+    self.assertEqual(sync.arrays[0].dtype, jnp.float4_e2m1fn)
+
+  def test_pack_4bit_keeps_named_sharding(self):
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+    sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec("data")
+    )
+    arr = jax.device_put(jnp.ones((2, 4), jnp.float4_e2m1fn), sharding)
+    packed = raiden_synchronizer._pack_4bit(arr)
+    self.assertEqual(packed.sharding, sharding)
+    self.assertEqual(packed.shape, (2, 2))
 
   def test_deferred_bind(self):
     sync = raiden_synchronizer.RaidenSynchronizer("trainer")

@@ -5,8 +5,11 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from concurrent import futures
 import contextlib
 import dataclasses
+import datetime
 import functools
+import importlib
 import itertools
+import os
 import re
 import threading
 import types
@@ -14,6 +17,8 @@ from typing import Any, ClassVar, Final, TypeVar
 
 from absl import logging
 from etils import epath
+from etils.epath import backend as epath_backend
+from etils.epath import gpath as epath_gpath
 import pydantic
 from tunix.trajectory import async_writer
 from tunix.trajectory import base_store as store
@@ -58,6 +63,17 @@ _BATCHABLE_HTTP_STATUS_CODES: Final[frozenset[int]] = frozenset({
     429,  # Too Many Requests.
     503,  # Service Unavailable.
 })
+# Status code prefix emitted by `pyarrow.fs.GcsFileSystem`
+# (`google-cloud-cpp`), e.g. `google::cloud::Status(UNAVAILABLE: ...)`.
+_GCS_STATUS_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"google::cloud::Status\(([A-Z_]+):"
+)
+# `google-cloud-cpp` status names indicating GCS throttling or contention.
+_BATCHABLE_GCS_STATUS_NAMES: Final[frozenset[str]] = frozenset({
+    "ABORTED",
+    "RESOURCE_EXHAUSTED",
+    "UNAVAILABLE",
+})
 # Canonical `grpc.StatusCode.NOT_FOUND` (5) and HTTP 404 status codes raised by
 # cloud storage backends (`gfile.GOSError`, `tf.errors.NotFoundError`,
 # `GoogleAPICallError`) when an object or prefix does not exist.
@@ -83,6 +99,33 @@ _WRITE_THREAD_NAME_PREFIX: Final[str] = "FileTrajectoryStoreWriter"
 # Maximum number of trajectory metrics entries retained in the worker's LRU
 # cache to avoid re-reading `metrics.json` across repeated updates.
 _MAX_CACHED_METRICS: Final[int] = 1024
+# Bounded retry limit for PyArrow `GcsFileSystem` (defaults to 15 minutes).
+_STREAMING_FS_RETRY_TIME_LIMIT: Final[datetime.timedelta] = datetime.timedelta(
+    seconds=60
+)
+# Read buffer size for PyArrow `open_input_stream` calls on cloud object stores.
+_STREAMING_FS_READ_BUFFER_BYTES: Final[int] = 4 * 1024 * 1024
+# URI schemes routed to `pyarrow.fs.GcsFileSystem` with
+# `_STREAMING_FS_RETRY_TIME_LIMIT`.
+_GCS_SCHEMES: Final[frozenset[str]] = frozenset({"gs", "gcs"})
+# Serializes cold-start initialization of the optional PyArrow GCS client.
+# Replaced in forked children via `os.register_at_fork` so a child never
+# inherits a held lock or parent C++ connection pool.
+_streaming_fs_lock = threading.Lock()
+# 1-element tuple box so a cached `None` (pyarrow unavailable) is distinct from
+# an uninitialized cache (`None`) without needing a second flag.
+_streaming_fs_cache: tuple[tuple[Any, object] | None] | None = None
+
+
+def _reset_streaming_fs_cache() -> None:
+  """Resets the streaming GCS client cache and lock (e.g. after fork)."""
+  global _streaming_fs_lock, _streaming_fs_cache
+  _streaming_fs_lock = threading.Lock()
+  _streaming_fs_cache = None
+
+
+if hasattr(os, "register_at_fork"):  # POSIX only.
+  os.register_at_fork(after_in_child=_reset_streaming_fs_cache)
 
 
 def _validate_trajectory_id(trajectory_id: str | None) -> str:
@@ -281,8 +324,112 @@ def _is_local_filesystem(path: epath.Path) -> bool:
   return not path.is_absolute() or path.as_uri().startswith("file://")
 
 
+def _extract_gcs_status_code(exc: BaseException) -> str | None:
+  """Extracts the canonical `google::cloud::Status` name from `exc`."""
+  match = _GCS_STATUS_CODE_PATTERN.search(str(exc))
+  return match.group(1) if match is not None else None
+
+
+def _load_streaming_fs() -> tuple[Any, object] | None:
+  """Loads PyArrow's C++ `GcsFileSystem` for GIL-free GCS I/O, or None."""
+  global _streaming_fs_cache
+  if (cached := _streaming_fs_cache) is not None:
+    (loaded,) = cached
+    return loaded
+  with _streaming_fs_lock:
+    if (cached := _streaming_fs_cache) is not None:
+      (loaded,) = cached
+      return loaded
+    try:
+      # Lazy import keeps `pyarrow` optional when another native backend runs.
+      pafs = importlib.import_module("pyarrow.fs")
+      fs = pafs.GcsFileSystem(retry_time_limit=_STREAMING_FS_RETRY_TIME_LIMIT)
+      loaded: tuple[Any, object] | None = (fs, pafs.FileType.NotFound)
+    except ImportError:
+      loaded = None
+    except (
+        AttributeError,
+        NotImplementedError,
+        OSError,
+        ValueError,
+    ) as exc:
+      logging.warning(
+          "Failed to initialize streaming GCS filesystem; falling back to"
+          " epath: %s",
+          exc,
+      )
+      loaded = None
+    _streaming_fs_cache = (loaded,)
+    return loaded
+
+
+def _resolve_streaming_target(
+    path: epath.Path,
+) -> tuple[Any, str, object] | None:
+  """Resolves `(fs, object_path, not_found_type)` for GIL-free GCS I/O."""
+  # Route `fsspec` GCS reads and writes to PyArrow's C++ `GcsFileSystem` so
+  # network transfers release the GIL instead of holding it in `gcsfs`.
+  # `etils.epath` has no public backend API. Check `_GPath._backend` directly so
+  # native C++ GCS backends (GFile, TensorFlow) stay on `epath`.
+  # pylint: disable=protected-access
+  if isinstance(path, epath_gpath._GPath) and isinstance(
+      path._backend, epath_backend._FileSystemSpecBackend
+  ):
+    # pylint: enable=protected-access
+    scheme, sep, rest = path.as_uri().partition("://")
+    object_path = rest.rstrip("/")
+    bucket, _, _ = object_path.partition("/")
+    if (
+        sep
+        and scheme in _GCS_SCHEMES
+        and bucket
+        and (loaded := _load_streaming_fs()) is not None
+    ):
+      fs, not_found_type = loaded
+      return (fs, object_path, not_found_type)
+  return None
+
+
+def _read_streaming_bytes(
+    fs: Any, object_path: str, not_found_type: object
+) -> bytes:
+  """Reads `object_path` via PyArrow's C++ GCS client to avoid GIL holds."""
+  try:
+    with fs.open_input_stream(
+        object_path,
+        compression=None,
+        buffer_size=_STREAMING_FS_READ_BUFFER_BYTES,
+    ) as stream:
+      return stream.read()
+  except OSError as exc:
+    # PyArrow's GcsFileSystem can surface missing objects as a generic OSError
+    # instead of FileNotFoundError. Probe get_file_info only when no
+    # non-NOT_FOUND GCS status code is present, so timeouts, permission errors,
+    # and 5xx outages fail fast without a second retry loop.
+    gcs_status = _extract_gcs_status_code(exc)
+    if (
+        not _is_not_found_error(exc)
+        and not isinstance(exc, PermissionError)
+        and (gcs_status is None or gcs_status == "NOT_FOUND")
+    ):
+      try:
+        file_info = fs.get_file_info(object_path)
+      except Exception:  # pylint: disable=broad-exception-caught
+        file_info = None
+      if file_info is not None and file_info.type == not_found_type:
+        raise FileNotFoundError(object_path) from exc
+    raise
+
+
 def _write_text(path: epath.Path, content: str) -> None:
   """Writes `content` to `path`, using atomic temp-file replacement locally."""
+  if (target := _resolve_streaming_target(path)) is not None:
+    fs, object_path, _ = target
+    # Stream via PyArrow's C++ GCS client to release the GIL during I/O.
+    with fs.open_output_stream(object_path, compression=None) as stream:
+      stream.write(content.encode("utf-8"))
+    return
+
   if not _is_local_filesystem(path):
     path.write_text(content)
     return
@@ -313,6 +460,14 @@ def _is_not_found_error(exc: BaseException) -> bool:
   )
 
 
+def _read_bytes(path: epath.Path) -> bytes:
+  """Reads raw bytes from `path`, releasing the GIL on GCS `fsspec` paths."""
+  if (target := _resolve_streaming_target(path)) is not None:
+    fs, object_path, not_found_type = target
+    return _read_streaming_bytes(fs, object_path, not_found_type)
+  return path.read_bytes()
+
+
 def _read_text_or_none(path: epath.Path) -> str | None:
   """Returns the contents of the file at `path`, or None if it is missing.
 
@@ -323,12 +478,18 @@ def _read_text_or_none(path: epath.Path) -> str | None:
   Args:
     path: The path of the file to read.
   """
+  target = _resolve_streaming_target(path)
   try:
+    if target is not None:
+      fs, object_path, not_found_type = target
+      return _read_streaming_bytes(fs, object_path, not_found_type).decode(
+          "utf-8"
+      )
     return path.read_text()
   except Exception as exc:  # pylint: disable=broad-exception-caught
     if _is_not_found_error(exc):
       return None
-    if isinstance(exc, OSError) and not path.exists():
+    if isinstance(exc, OSError) and target is None and not path.exists():
       return None
     raise
 
@@ -496,10 +657,12 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
         exc, "error_code", None
     )
     http_code = getattr(exc, "code", None)
-    return (
-        status_code in _BATCHABLE_STATUS_CODES
-        or http_code in _BATCHABLE_HTTP_STATUS_CODES
-    )
+    if status_code is not None or http_code is not None:
+      return (
+          status_code in _BATCHABLE_STATUS_CODES
+          or http_code in _BATCHABLE_HTTP_STATUS_CODES
+      )
+    return _extract_gcs_status_code(exc) in _BATCHABLE_GCS_STATUS_NAMES
 
   def _get_write_executor(self) -> futures.ThreadPoolExecutor:
     """Lazily creates the bounded pool for parallel per-trajectory writes."""
@@ -1317,7 +1480,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         matched_entries.append((sort_key, entry))
     matched_entries.sort()
     return collections.deque(
-        (entry.name, executor.submit(entry.read_bytes))
+        (entry.name, executor.submit(_read_bytes, entry))
         for _, entry in matched_entries
     )
 

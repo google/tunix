@@ -509,6 +509,12 @@ class RolloutWorker(abstract_worker.Worker):
   ) -> Any:
     """Quiesces the worker; it stays SYNCING until post or abort."""
     self._ensure_initialized()
+    # TODO(b/577214994): Serialize weight-sync phases and make
+    # RolloutManager.pre_weight_sync() drain() interruptible so a concurrent
+    # abort_weight_sync() cannot reopen admission before a resuming pre pauses
+    # collectors or the sampler.
+    if await self._pre_already_handled(sync_request):
+      return True
     self.state = WorkerState.SYNCING
     t0 = self._otel.record_pre_weight_sync_start()
     self._record_round(sync_request, "idle")
@@ -516,6 +522,56 @@ class RolloutWorker(abstract_worker.Worker):
     self._otel.record_weight_sync_phase("pre", t0)
     self._record_round(sync_request, "prepared")
     return result
+
+  async def _pre_already_handled(
+      self,
+      sync_request: sampler_lib.WeightSyncRequest,
+  ) -> bool:
+    """Checks a pre against the sampler's round tracker before quiescing.
+
+    The tracker rejects a stale pre and ignores a duplicate one, but only once
+    `RolloutManager.pre_weight_sync` reaches the sampler, after it has already
+    closed admission and paused collectors. A late pre would then leave the
+    worker SYNCING with admission closed until the next round's post.
+
+    Args:
+      sync_request: The pre's weight sync request.
+
+    Returns:
+      True if this round already passed pre, so the call is a no-op.
+
+    Raises:
+      RuntimeError: The pre belongs to an older round than the tracker's,
+        reuses the tracker's uuid under a different req_id, or targets a round
+        already aborted on this worker.
+    """
+    extra = sync_request.extra_config or {}
+    req_id = extra.get("req_id")
+    if req_id is None:
+      return False
+    report = await self._sampler_round_report()
+    if report is None:
+      return False
+    uuid = int(extra.get("uuid", 0))
+    if uuid < report["uuid"]:
+      raise RuntimeError(
+          f"stale pre_weight_sync for round (req_id={req_id!r}, uuid={uuid}):"
+          f" this worker is on round (req_id={report['req_id']!r},"
+          f" uuid={report['uuid']})"
+      )
+    if uuid == report["uuid"] and req_id != report["req_id"]:
+      raise RuntimeError(
+          f"pre_weight_sync reused uuid {uuid} under req_id={req_id!r}:"
+          f" this worker's round {uuid} is req_id={report['req_id']!r}"
+      )
+    if uuid == report["uuid"] and report["phase"] == "aborted":
+      raise RuntimeError(
+          f"pre_weight_sync for already aborted round (req_id={req_id!r},"
+          f" uuid={uuid})"
+      )
+    # Same-round "idle" means the tracker admitted pre before a crash or error
+    # prior to complete(), so pre must still run.
+    return uuid == report["uuid"] and report["phase"] != "idle"
 
   async def weight_sync(
       self,
@@ -621,15 +677,23 @@ class RolloutWorker(abstract_worker.Worker):
     del kwargs
     # A sampler with an opened WorkerRoundTracker round is authoritative: it
     # knows when an abort was refused because the round had already committed.
+    report = await self._sampler_round_report()
+    if report is not None:
+      return dict(report, policy_version=self._policy_version)
+    return dict(self._sync_round, policy_version=self._policy_version)
+
+  async def _sampler_round_report(self) -> Mapping[str, Any] | None:
+    """Returns the sampler's round-tracker report once it has opened a round."""
     sampler = getattr(self.manager, "sampler", None)
     get_status = getattr(sampler, "get_weight_sync_status", None)
-    if get_status is not None:
-      report = get_status()
-      if inspect.isawaitable(report):
-        report = await report
-      if report and report.get("req_id") is not None:
-        return dict(report, policy_version=self._policy_version)
-    return dict(self._sync_round, policy_version=self._policy_version)
+    if get_status is None:
+      return None
+    report = get_status()
+    if inspect.isawaitable(report):
+      report = await report
+    if report and report.get("req_id") is not None:
+      return report
+    return None
 
   def _record_round(
       self,

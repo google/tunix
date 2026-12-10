@@ -36,7 +36,6 @@ from torchtitan.models.common.rope import CosSinRoPE
 from torchtitan.models.qwen3.state_dict_adapter import Qwen3StateDictAdapter
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.testing import worker_registry_testing
 from tunix.dist_rl.weight_sync import basic_delegate
 from tunix.dist_rl.weight_sync import basic_handler
 from tunix.dist_rl.weight_sync import weight_sync
@@ -49,6 +48,7 @@ from tunix.experimental.torchtitan.worker import TorchTitanTrainerWorker
 from tunix.generate import vllm_hf_manifest
 from tunix.generate.vllm_hf_manifests import qwen3 as qwen3_manifest
 from tunix.models import hf_mapping
+from tunix.tests.rl import worker_registry_testing
 
 
 @dataclasses.dataclass

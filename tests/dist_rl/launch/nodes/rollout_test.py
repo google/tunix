@@ -31,7 +31,6 @@ from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.common import otel_setup
-from tunix.dist_rl.common import test_utils as mocks
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import rollout
@@ -43,6 +42,7 @@ from tunix.dist_rl.worker import rollout_worker
 from tunix.generate import mappings as mappings_lib
 from tunix.models import automodel
 from tunix.rl.agentic.parser.chat_template_parser import parser
+from tunix.tests.rl import test_utils as mocks
 from tunix.utils import maxtext_utils
 
 # A MaxText rollout gets real weights only from a MaxText trainer over Raiden.

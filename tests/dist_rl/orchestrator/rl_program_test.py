@@ -28,9 +28,13 @@ from flax import nnx
 import metrax.logging as metrax_logging
 import numpy as np
 from opentelemetry.sdk import _logs as sdk_logs
+from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk._logs import export as sdk_logs_export
+from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import lineage
+from tunix.dist_rl.common import otel_metrics
+from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import distributed_rl_engine
 from tunix.dist_rl.orchestrator import otel_events
@@ -40,7 +44,6 @@ from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import step_telemetry
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.testing import worker_registry_testing
 from tunix.dist_rl.worker import inference_worker as exp_inference_worker
 from tunix.dist_rl.worker import remote_execution
 from tunix.rl.algo import algo_core
@@ -51,6 +54,8 @@ from tunix.rl.inference import inference_worker as rl_inference_worker
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.sft import utils as sft_utils
 from tunix.tests import test_common
+from tunix.tests.rl import otel_testing
+from tunix.tests.rl import worker_registry_testing
 from tunix.trajectory import in_memory_store
 
 
@@ -8589,6 +8594,9 @@ class RLProgramTest(absltest.TestCase):
           mini_batch_size=1,
           max_packed_len=16,
       )
+      reader = sdk_metrics_export.InMemoryMetricReader()
+      provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+      self.addCleanup(provider.shutdown)
       program = self._create_program(
           dataset=["prompt_data_0"],
           max_steps=1,
@@ -8600,6 +8608,7 @@ class RLProgramTest(absltest.TestCase):
           rollout_returns_routed_experts=True,
           max_staleness=2,
           max_version_span=1,
+          otel_meter_provider=provider,
       )
       try:
         await program.run_async(self.mock_engine)
@@ -8644,6 +8653,18 @@ class RLProgramTest(absltest.TestCase):
             program.metrics_logger.metric_exists(
                 "perf", "routed_experts_fetch_time", "train"
             )
+        )
+        _, collected = otel_testing.collect_metric_kinds_and_points(reader)
+        phases = otel_testing.points_by_attr(
+            collected, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
+        )
+        self.assertIn("routed_experts_fetch", phases)
+        self.assertGreater(phases["routed_experts_fetch"], 0.0)
+        self.assertAlmostEqual(
+            phases["routed_experts_fetch"],
+            program.metrics_logger.get_metric(
+                "perf", "routed_experts_fetch_time", "train"
+            ),
         )
       finally:
         program.close()
@@ -9000,7 +9021,6 @@ class RLProgramTest(absltest.TestCase):
           )
       )
       lock = threading.Lock()
-      step_times = step_telemetry.StepTimes()
 
       def _item(ref: datatypes.RoutedExpertsRef) -> datatypes.RLTrainerPayload:
         return datatypes.RLTrainerPayload(
@@ -9015,11 +9035,10 @@ class RLProgramTest(absltest.TestCase):
       # Partial group (`2 < 4` rollouts per update) holds back streaming tail.
       emitted = [
           mb
-          async for mb, _ in relay.iter_planned_microbatches(
+          async for mb, _, _ in relay.iter_planned_microbatches(
               assembler=asm,
               lock=lock,
               payloads=[_item(ref0), _item(ref1)],
-              step_times=step_times,
           )
       ]
       self.assertEmpty(emitted)
@@ -9028,11 +9047,10 @@ class RLProgramTest(absltest.TestCase):
       # `_rollouts_since_update` so a subsequent group starts cleanly at 0.
       flushed = [
           mb
-          async for mb, _ in relay.iter_planned_microbatches(
+          async for mb, _, _ in relay.iter_planned_microbatches(
               assembler=asm,
               lock=lock,
               payloads=None,
-              step_times=step_times,
           )
       ]
       self.assertLen(flushed, 1)
@@ -9092,7 +9110,6 @@ class RLProgramTest(absltest.TestCase):
             assembler=asm,
             lock=threading.Lock(),
             payloads=[_item(ref0), _item(ref1)],
-            step_times=step_telemetry.StepTimes(),
         ):
           pass
       await relay.flush_releases()
@@ -9150,11 +9167,10 @@ class RLProgramTest(absltest.TestCase):
 
       emitted = [
           mb
-          async for mb, _ in relay.iter_planned_microbatches(
+          async for mb, _, _ in relay.iter_planned_microbatches(
               assembler=asm,
               lock=threading.Lock(),
               payloads=[_item(ref0), _item(ref1)],
-              step_times=step_telemetry.StepTimes(),
           )
       ]
       self.assertLen(emitted, 1)
@@ -9845,6 +9861,192 @@ class RLProgramTest(absltest.TestCase):
         program.close()
 
     asyncio.run(_run())
+
+  def test_train_stage_exports_otel_step_metrics(self):
+    """Exports live training step, phase times, and step duration via OTel."""
+
+    async def _run():
+      self.mock_create_trainer_payloads.side_effect = (
+          self._orig_create_trainer_payloads
+      )
+      reader = sdk_metrics_export.InMemoryMetricReader()
+      provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+      self.addCleanup(provider.shutdown)
+      program = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=3,
+              use_rollout_logps=False,
+              beta=0.0,
+              reward_mode="env",
+          ),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          dataset=[],
+          max_steps=2,
+          reward_fns=[],
+          assembler=batch_assembly.SequencePackedBatchAssembler(
+              batch_size=1,
+              num_generations=3,
+              mini_batch_size=1,
+              max_packed_len=32,
+          ),
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              train_micro_batch_size=1,
+              max_seq_token_per_tpu=32,
+              max_response_length=1024,
+          ),
+          otel_meter_provider=provider,
+      )
+      self.addCleanup(program.close)
+      program.engine = self.mock_engine
+
+      def _rollout(prompt_id, group_index, reward, *, is_valid=True):
+        return datatypes.TrajectoryItem(
+            prompt_id=prompt_id,
+            group_index=group_index,
+            is_valid=is_valid,
+            traj={
+                "policy_versions": [0],
+                "trajectory_reward": reward,
+                "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                "conversation_text": [
+                    {"role": "user", "content": "task"},
+                    {"role": "assistant", "content": "answer"},
+                ],
+                "prompt_tokens": np.array([1, 2], dtype=np.int32),
+                "conversation_tokens": np.array(
+                    [3, 4, 5, 6, 7], dtype=np.int32
+                ),
+                "conversation_masks": np.array(
+                    [1, 1, 0, 1, 0], dtype=np.float32
+                ),
+                "assistant_turn_lengths": [2, 2],
+            },
+        )
+
+      _, pre_step_points = otel_testing.collect_metric_kinds_and_points(reader)
+      self.assertEqual(
+          pre_step_points[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
+          [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 0.0)],
+      )
+
+      for item in (
+          _rollout("p0", 0, 1.0),
+          _rollout("p0", 1, 1.0),
+          _rollout("p0", 2, 1.0, is_valid=False),
+          _rollout("p1", 0, 1.0),
+          _rollout("p1", 1, 0.0),
+          _rollout("p1", 2, 1.0),
+      ):
+        await program.raw_q.put(item)
+      await program.raw_q.close()
+      await program.critique_stage()
+      await program.train_stage()
+
+      # Read observable metrics before `close()` detaches live callbacks.
+      _, collected = otel_testing.collect_metric_kinds_and_points(reader)
+      raw_metrics = otel_testing.collect_metrics(reader)
+      program.close()
+      _, after_close = otel_testing.collect_metric_kinds_and_points(reader)
+      self.assertNotIn(otel_registry.ORCHESTRATOR_STEP_SPEC.name, after_close)
+
+      self.assertEqual(
+          collected[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
+          [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 2.0)],
+      )
+      phase_names = set(
+          otel_testing.points_by_attr(
+              collected, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
+          )
+      )
+      self.assertContainsSubset(
+          {
+              "exposed_generation",
+              "critique",
+              "packing",
+              "policy_training",
+              "checkpoint",
+              "weight_sync",
+          },
+          phase_names,
+      )
+      self.assertNotIn("routed_experts_fetch", phase_names)
+      step_dur = raw_metrics[otel_registry.ORCHESTRATOR_STEP_DURATION_SPEC.name]
+      self.assertLen(step_dur, 1)
+      self.assertEqual(step_dur[0][1], 2)
+      self.assertNotIn("tunix.rewards.mean", collected)
+      self.assertNotIn("tunix.actor.loss", collected)
+
+    asyncio.run(_run())
+
+  def test_time_phase_records_normal_exit_skips_exceptions_and_fails_early(
+      self,
+  ):
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+    program = self._create_program(otel_meter_provider=provider)
+    self.addCleanup(program.close)
+    step_times = step_telemetry.StepTimes()
+
+    expected_phases = set(otel_registry.ORCHESTRATOR_PHASES) - {
+        "critique",
+        "packing",
+    }
+
+    # Every phase maps to a StepTimes field and accumulates into both sinks.
+    ticks = iter(
+        [float(i) for i in range(2 * len(expected_phases))] + [20.0, 22.5]
+    )
+    with mock.patch.object(rl_program.time, "monotonic", side_effect=ticks):
+      for phase in sorted(expected_phases):
+        with program._time_phase(step_times, phase):  # type: ignore[arg-type]
+          pass
+      # Record a second time via `_time_phase` to verify `+=` accumulation.
+      with program._time_phase(step_times, "weight_sync"):
+        pass
+    # Also verify direct `_record_phase_time` accumulation across both sinks.
+    program._record_phase_time(step_times, "policy_training", 2.5)
+
+    expected_totals = {phase: 1.0 for phase in expected_phases}
+    expected_totals["weight_sync"] = 3.5
+    expected_totals["policy_training"] = 3.5
+    for phase, expected in expected_totals.items():
+      self.assertAlmostEqual(
+          getattr(step_times, f"{phase}_time"), expected, msg=phase
+      )
+    _, collected = otel_testing.collect_metric_kinds_and_points(reader)
+    phases = otel_testing.points_by_attr(
+        collected, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
+    )
+    self.assertEqual(set(phases), expected_phases)
+    for phase, expected in expected_totals.items():
+      self.assertAlmostEqual(phases[phase], expected, msg=phase)
+
+    # Normal-exit only: an exception inside the block records neither sink.
+    with mock.patch.object(
+        rl_program.time, "monotonic", side_effect=[100.0, 150.0]
+    ):
+      with self.assertRaisesRegex(RuntimeError, "boom"):
+        with program._time_phase(step_times, "checkpoint"):
+          raise RuntimeError("boom")
+    self.assertAlmostEqual(step_times.checkpoint_time, 1.0)
+    _, after_err = otel_testing.collect_metric_kinds_and_points(reader)
+    self.assertAlmostEqual(
+        otel_testing.points_by_attr(
+            after_err, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
+        )["checkpoint"],
+        1.0,
+    )
+
+    # Unsupported phases (`critique` / `packing`) fail early before entering.
+    body_entered = False
+    for bad_phase in ("critique", "packing"):
+      with self.assertRaises(KeyError):
+        with program._time_phase(step_times, bad_phase):  # type: ignore[arg-type]
+          body_entered = True
+    self.assertFalse(body_entered)
 
 
 def _traj_item(tokens, clipped=None, raw_length=None):

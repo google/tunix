@@ -208,7 +208,7 @@ def _add_bidirectional_mask(
   if len(attn_shape) == 4:
     bidir_cond = jnp.expand_dims(bidir_cond, axis=1)
 
-  attn_mask = attn_mask | bidir_cond
+  attn_mask = attn_mask | bidir_cond  # pyrefly: ignore[unsupported-operation]
   return attn_mask
 
 
