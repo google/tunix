@@ -85,6 +85,7 @@ class FakeTrainer(abstract_trainer.AbstractTrainer):
     self.policy_version = 3
     self.step_count = 10
     self.target_state = None
+    self.target_metadata = None
     self.gen_model_input_fn = None
 
   def compile(self, dummy_data=None):
@@ -131,6 +132,10 @@ class FakeTrainer(abstract_trainer.AbstractTrainer):
 
   def prepare_weight_sync(self, *, sync_request=None):
     pass
+
+  def set_target_metadata(self, metadata: datatypes.TargetMetadata) -> None:
+    self.target_metadata = metadata
+    self.target_state = metadata.state
 
   def set_target_state(self, target_state: Any) -> None:
     self.target_state = target_state
@@ -851,6 +856,50 @@ class TrainerWorkerTest(absltest.TestCase):
         metrics,
         datatypes.MetricsBuffer(id=11, scalar_metrics={"loss": 0.25}),
     )
+
+  def test_set_target_metadata_configures_trainer(self):
+    metadata = datatypes.TargetMetadata(
+        state={"params": datatypes.WeightSyncParamSpec((4, 4), "bfloat16")}
+    )
+    resp = self.worker.set_target_metadata(metadata=metadata)
+
+    self.assertIsInstance(resp, datatypes.Response)
+    self.assertTrue(resp.metadata["target_metadata_configured"])
+    self.assertEqual(self.fake_trainer.target_metadata, metadata)
+    self.assertEqual(self.fake_trainer.target_state, metadata.state)
+
+  def test_set_target_metadata_rejects_invalid_type_and_legacy_trainer(self):
+    with self.assertRaisesRegex(
+        TypeError, "Expected metadata to be a TargetMetadata"
+    ):
+      self.worker.set_target_metadata(metadata={"params": 1})  # pyrefly: ignore[bad-argument-type]
+
+    class _LegacyFakeTrainer:
+
+      def __init__(self):
+        self.target_state = None
+
+      def with_fwd_only_fn(self, fn):
+        del fn
+        return self
+
+      def set_target_state(self, target_state):
+        self.target_state = target_state
+
+    legacy_trainer = _LegacyFakeTrainer()
+    legacy_worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: legacy_trainer,  # pyrefly: ignore[bad-return-type]
+        worker_id="legacy_trainer",
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError, "does not implement set_target_metadata"
+    ):
+      legacy_worker.set_target_metadata(
+          metadata=datatypes.TargetMetadata(state={"params": 1})
+      )
+    resp = legacy_worker.set_target_state(target_state={"params": 1})
+    self.assertTrue(resp.metadata["target_state_configured"])
+    self.assertEqual(legacy_trainer.target_state, {"params": 1})
 
   def test_set_target_state_configures_trainer(self):
     target_state = {"params": np.zeros((4, 4))}

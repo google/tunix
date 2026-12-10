@@ -574,6 +574,19 @@ WeightSyncTargetState: TypeAlias = Mapping[
 ]
 
 
+@dataclasses.dataclass(frozen=True)
+class TargetMetadata:
+  """Target metadata relayed from rollout to trainer before weight sync.
+
+  Attributes:
+    state: Target-state shape/dtype pytree (`WeightSyncTargetState`, a
+      framework `ShapeDtypeStruct` pytree in local tests, or `None` for
+      out-of-process engines).
+  """
+
+  state: Any = None
+
+
 @dataclasses.dataclass(kw_only=True)
 class WeightSyncRequest(Request):
   """Configuration and routing metadata for synchronizing policy model weights.

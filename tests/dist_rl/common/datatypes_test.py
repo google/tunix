@@ -708,6 +708,28 @@ class IsValidTrajectoryTest(absltest.TestCase):
     self.assertEqual(common_datatypes.WeightSyncMode.BASIC, "basic")
     self.assertEqual(common_datatypes.WeightSyncMode.BASIC.value, "basic")
 
+  def test_target_metadata_defaults_frozen_and_round_trips(self):
+    default_md = datatypes.TargetMetadata()
+    self.assertIsNone(default_md.state)
+    rpc_utils.validate_wire_safe(default_md)
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      setattr(default_md, "state", {"w": 1})
+
+    target_state = {
+        "w": datatypes.WeightSyncParamSpec(shape=(2, 2), dtype="bfloat16"),
+        "nested": {
+            "b": datatypes.WeightSyncParamSpec(shape=(2,), dtype="float32"),
+        },
+    }
+    metadata = datatypes.TargetMetadata(state=target_state)
+    rpc_utils.validate_wire_safe(metadata)
+
+    restored = cloudpickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        cloudpickle.dumps(metadata)
+    )
+    rpc_utils.validate_wire_safe(restored)
+    self.assertEqual(restored, metadata)
+
 
 class AllocatedChipsTest(absltest.TestCase):
 

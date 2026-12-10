@@ -413,6 +413,22 @@ def _assign_rollout_stripes(
   return target_actors, actors[best_w]
 
 
+def _is_missing_attribute_error(exc: BaseException) -> bool:
+  """Returns whether `exc` indicates an absent worker method."""
+  if isinstance(exc, AttributeError):
+    return True
+  return isinstance(exc, RuntimeError) and "AttributeError" in str(exc)
+
+
+def _is_unsupported_target_metadata_error(exc: BaseException) -> bool:
+  """Returns whether `exc` indicates `set_target_metadata` is unimplemented."""
+  if isinstance(exc, (AttributeError, NotImplementedError)):
+    return True
+  return isinstance(exc, RuntimeError) and (
+      "AttributeError" in str(exc) or "NotImplementedError" in str(exc)
+  )
+
+
 class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
   """Worker-backed compute router dispatching RPCs across role pools."""
 
@@ -462,6 +478,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     self._staging_overcommit_factor: float = 1.0
     self._evicted_release_skips_total: int = 0
     self._rollout_epoch: int = 0
+    self._warned_legacy_target_state: bool = False
     self._configured_trainers: dict[
         remote_execution.ActorHandle, _TrainerConfigSnapshot
     ] = {}
@@ -511,7 +528,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       self,
       role: datatypes.Role,
   ) -> None:
-    """Seeds trainer-side weight sync with the rollout target-state skeleton."""
+    """Seeds trainer-side weight sync with rollout target metadata."""
     trainer = self._role_handle(role)
     # Match the weight sync destinations: a rejoined rollout worker still in
     # PENDING_WEIGHT_SYNC can seed the trainer before its first sync.
@@ -524,12 +541,38 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     rollout = rollout_handles[0]
     try:
       target_state = await self._invoke_worker(rollout, "get_target_state")
-      await self._invoke_worker(
-          trainer, "set_target_state", target_state=target_state
-      )
     except (AttributeError, RuntimeError) as exc:
-      if isinstance(exc, RuntimeError) and "AttributeError" not in str(exc):
+      if not _is_missing_attribute_error(exc):
         raise
+      return
+
+    metadata = datatypes.TargetMetadata(state=target_state)
+    try:
+      await self._invoke_worker(
+          trainer, "set_target_metadata", metadata=metadata
+      )
+    except (AttributeError, NotImplementedError, RuntimeError) as exc:
+      if not _is_unsupported_target_metadata_error(exc):
+        raise
+      # TODO(lancewang): Time-boxed compat path for trainers/workers that only
+      # implement deprecated `set_target_state` (including MaxText). Planned
+      # for removal in the next release.
+      if not self._warned_legacy_target_state:
+        self._warned_legacy_target_state = True
+        logging.warning(
+            "Trainer for role %s does not implement set_target_metadata;"
+            " falling back to deprecated set_target_state. Migrate to"
+            " TargetMetadataTrainer.set_target_metadata (planned removal in"
+            " the next release).",
+            role.value,
+        )
+      try:
+        await self._invoke_worker(
+            trainer, "set_target_state", target_state=target_state
+        )
+      except (AttributeError, RuntimeError) as fallback_exc:
+        if not _is_missing_attribute_error(fallback_exc):
+          raise
 
   async def _invoke_worker(
       self,
