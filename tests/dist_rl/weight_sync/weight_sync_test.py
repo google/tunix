@@ -241,6 +241,130 @@ class NeutralContractTest(absltest.TestCase):
               {"unit": {"job_name": "rollout"}, "auto_h2d": bad_value}
           )
 
+  def test_work_unit_metadata_delta_device_statuses_roundtrip_and_validation(
+      self,
+  ):
+    default_meta = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId("trainer")
+    )
+    self.assertEqual(default_meta.delta_device_statuses, ())
+    self.assertIsInstance(hash(default_meta), int)
+    self.assertEqual(
+        weight_sync.WorkUnitMetadata.from_dict(
+            dataclasses.asdict(default_meta)
+        ),
+        default_meta,
+    )
+
+    for raw_statuses, expected in (
+        (None, ()),
+        ([], ()),
+        (["ok", "overflow"], ("ok", "overflow")),
+        (("no_base",), ("no_base",)),
+    ):
+      with self.subTest(raw_statuses=raw_statuses):
+        raw = {"unit": {"job_name": "trainer"}}
+        if raw_statuses is not None:
+          raw["delta_device_statuses"] = raw_statuses
+        meta = weight_sync.dict_to_metadata(raw)
+        self.assertEqual(meta.delta_device_statuses, expected)
+        self.assertIsInstance(hash(meta), int)
+        self.assertEqual(
+            weight_sync.WorkUnitMetadata.from_dict(dataclasses.asdict(meta)),
+            meta,
+        )
+
+    explicit_none = weight_sync.dict_to_metadata(
+        {"unit": {"job_name": "trainer"}, "delta_device_statuses": None}
+    )
+    self.assertEqual(explicit_none.delta_device_statuses, ())
+
+    for bad_direct in (["ok"], "ok", (1,), (None,)):
+      with self.subTest(bad_direct=bad_direct):
+        with self.assertRaisesRegex(TypeError, "delta_device_statuses"):
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("trainer"),
+              delta_device_statuses=bad_direct,
+          )
+
+    for bad_dict_val in (
+        "",
+        "ok",
+        b"",
+        b"ok",
+        bytearray(b""),
+        bytearray(b"ok"),
+        1,
+        {"ok": True},
+        [1],
+    ):
+      with self.subTest(bad_dict_val=bad_dict_val):
+        with self.assertRaisesRegex(TypeError, "delta_device_statuses"):
+          weight_sync.dict_to_metadata({
+              "unit": {"job_name": "trainer"},
+              "delta_device_statuses": bad_dict_val,
+          })
+
+    for empty_entry in (("",), ("  ",)):
+      with self.subTest(empty_entry=empty_entry):
+        with self.assertRaisesRegex(ValueError, "delta_device_statuses"):
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("trainer"),
+              delta_device_statuses=empty_entry,
+          )
+
+  def test_tensor_metadata_patch_capacity_roundtrip_and_validation(self):
+    default_var = weight_sync.TensorMetadata(
+        name="w",
+        shape=(4, 8),
+        mesh_shape=(2, 2),
+        layout=(1, 0),
+        item_size=2,
+    )
+    self.assertIsNone(default_var.patch_capacity)
+    self.assertIsInstance(hash(default_var), int)
+
+    patch_var = weight_sync.TensorMetadata(
+        name="w" + weight_sync.PATCH_NAME_SUFFIX,
+        shape=(2, 2, 128),
+        mesh_shape=(2, 2, 1),
+        layout=(2, 1, 0),
+        item_size=4,
+        layer_idx=1,
+        patch_capacity=64,
+    )
+    meta = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId("trainer"),
+        variables=(default_var, patch_var),
+    )
+    self.assertEqual(
+        weight_sync.WorkUnitMetadata.from_dict(dataclasses.asdict(meta)),
+        meta,
+    )
+    self.assertIsInstance(hash(meta), int)
+
+    with self.assertRaisesRegex(ValueError, "patch_capacity"):
+      weight_sync.TensorMetadata(
+          name="w",
+          shape=(4, 8),
+          mesh_shape=(2, 2),
+          layout=(1, 0),
+          item_size=2,
+          patch_capacity=64,
+      )
+
+    for bad_cap in (0, -1, True, False, 1.5, "64"):
+      with self.subTest(bad_cap=bad_cap):
+        with self.assertRaisesRegex(ValueError, "patch_capacity"):
+          weight_sync.TensorMetadata(
+              name="w#delta_patch",
+              shape=(2, 2, 128),
+              mesh_shape=(2, 2, 1),
+              layout=(2, 1, 0),
+              item_size=4,
+              patch_capacity=bad_cap,
+          )
+
   def test_work_unit_metadata_validates_global_shape_and_item_size(self):
     for bad_shape in ((), (-4,), (4, 0), (True,), (2.0,)):
       with self.subTest(global_shape=bad_shape):

@@ -62,6 +62,26 @@ class WeightUtilsTest(absltest.TestCase):
     )
     self.assertEqual(weight_utils.param_key("base"), "")
 
+  def test_param_key_preserves_delta_patch_suffix_without_dot(self):
+    self.assertEqual(
+        weight_utils.param_key(
+            "['base']['decoder']['layers_0']['moe_block']['wi']#delta_patch"
+        ),
+        "decoder.layers.0.moe_block.wi#delta_patch",
+    )
+    self.assertEqual(
+        weight_utils.param_key(
+            "['base']['layers_0']['w']['value']#delta_patch"
+        ),
+        "layers.0.w#delta_patch",
+    )
+    self.assertEqual(
+        weight_utils.param_key("decoder.layers.0.moe_block.wi#delta_patch"),
+        "decoder.layers.0.moe_block.wi#delta_patch",
+    )
+    self.assertEqual(weight_utils.param_key("#delta_patch"), "")
+    self.assertEqual(weight_utils.param_key("['base']#delta_patch"), "")
+
   def test_is_inference_only_buffer_matches_exact_segments(self):
     cases = (
         ("['base']['decoder']['layers']['attention']['cache']['k']", True),

@@ -15,10 +15,13 @@
 """Tests for the FULL/DELTA weight-sync round policy."""
 
 from collections.abc import Iterable, Sequence
+import dataclasses
+import types
 
 from absl.testing import absltest
 from absl.testing import parameterized
 from tunix.dist_rl.weight_sync import delta_round_policy
+from tunix.dist_rl.weight_sync import weight_sync
 
 _FULL = delta_round_policy.RoundKind.FULL
 _DELTA = delta_round_policy.RoundKind.DELTA
@@ -654,6 +657,332 @@ class MisuseTest(parameterized.TestCase):
       policy.choose_round_kind(reports)
 
     self.assertTrue(policy.round_open)
+
+
+def _weight_var(name: str, layer_idx: int) -> weight_sync.TensorMetadata:
+  return weight_sync.TensorMetadata(
+      name=name,
+      shape=(4, 8),
+      mesh_shape=(2, 2),
+      layout=(1, 0),
+      item_size=2,
+      layer_idx=layer_idx,
+  )
+
+
+def _patch_var(
+    weight_name: str, layer_idx: int, patch_capacity: int | None = 64
+) -> weight_sync.TensorMetadata:
+  return weight_sync.TensorMetadata(
+      name=weight_name + weight_sync.PATCH_NAME_SUFFIX,
+      shape=(2, 2, 128),
+      mesh_shape=(2, 2, 1),
+      layout=(2, 1, 0),
+      item_size=4,
+      layer_idx=layer_idx,
+      patch_capacity=patch_capacity,
+  )
+
+
+def _work_unit(
+    *variables: weight_sync.TensorMetadata,
+    replica_id: str = "",
+    delta_device_statuses: tuple[str, ...] = (),
+) -> weight_sync.WorkUnitMetadata:
+  return weight_sync.WorkUnitMetadata(
+      unit=weight_sync.WorkUnitId("trainer", replica_id),
+      shards=("10.0.0.1:8000",),
+      control_plane_rpc_address="10.0.0.1:9000",
+      mesh_shape=(2, 2),
+      mesh_axes=("fsdp", "tp"),
+      transport_mode="ffi",
+      use_ffi=True,
+      variables=variables,
+      delta_device_statuses=delta_device_statuses,
+  )
+
+
+class SenderStatusesTest(parameterized.TestCase):
+
+  def test_collects_statuses_across_source_units_in_order(self):
+    units = (
+        _work_unit(replica_id="0", delta_device_statuses=("ok", "ok")),
+        _work_unit(replica_id="1", delta_device_statuses=("overflow", "ok")),
+    )
+
+    self.assertEqual(
+        delta_round_policy.sender_statuses_from_metadata(units),
+        (_OK, _OK, _OVERFLOW, _OK),
+    )
+
+  def test_returns_empty_when_all_units_are_silent(self):
+    self.assertEqual(
+        delta_round_policy.sender_statuses_from_metadata((
+            _work_unit(replica_id="0"),
+            _work_unit(replica_id="1"),
+        )),
+        (),
+    )
+
+  def test_rejects_mixed_reporting_and_silent_sibling_units(self):
+    units = (
+        _work_unit(replica_id="0", delta_device_statuses=("ok",)),
+        _work_unit(replica_id="1", delta_device_statuses=()),
+    )
+
+    with self.assertRaisesRegex(ValueError, "inconsistent"):
+      delta_round_policy.sender_statuses_from_metadata(units)
+
+  def test_rejects_unknown_status_string(self):
+    with self.assertRaises(ValueError):
+      delta_round_policy.sender_statuses_from_metadata((
+          _work_unit(delta_device_statuses=("bogus",)),
+      ))
+
+  def test_from_dict_roundtrip_flows_into_sender_statuses(self):
+    meta = weight_sync.WorkUnitMetadata.from_dict({
+        "unit": {"job_name": "trainer"},
+        "delta_device_statuses": ["ok", "no_base"],
+    })
+    self.assertEqual(
+        delta_round_policy.sender_statuses_from_metadata((meta,)),
+        (_OK, _NO_BASE),
+    )
+    self.assertEqual(
+        weight_sync.WorkUnitMetadata.from_dict(dataclasses.asdict(meta)), meta
+    )
+    self.assertEqual(
+        weight_sync.WorkUnitMetadata.from_dict(
+            {"unit": {"job_name": "trainer"}, "delta_device_statuses": None}
+        ).delta_device_statuses,
+        (),
+    )
+
+  @parameterized.named_parameters(
+      ("empty_str", ""),
+      ("non_empty_str", "ok"),
+      ("empty_bytes", b""),
+      ("empty_bytearray", bytearray(b"")),
+      ("int", 1),
+  )
+  def test_from_dict_rejects_invalid_delta_device_statuses(self, bad_value):
+    with self.assertRaisesRegex(TypeError, "delta_device_statuses"):
+      weight_sync.WorkUnitMetadata.from_dict(
+          {"unit": {"job_name": "trainer"}, "delta_device_statuses": bad_value}
+      )
+
+
+class ForRoundTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.unit = _work_unit(
+        _weight_var("moe/wi", 0),
+        _weight_var("embedding", 1),
+        _weight_var("moe/wo", 2),
+        _patch_var("moe/wi", 3, patch_capacity=64),
+        _patch_var("moe/wo", 4, patch_capacity=128),
+        delta_device_statuses=("ok",),
+    )
+
+  @parameterized.named_parameters(
+      ("full", _FULL, [(0, "moe/wi"), (1, "embedding"), (2, "moe/wo")]),
+      (
+          "delta",
+          _DELTA,
+          [
+              (1, "embedding"),
+              (3, "moe/wi#delta_patch"),
+              (4, "moe/wo#delta_patch"),
+          ],
+      ),
+  )
+  def test_filters_round_preserving_indices_and_metadata_fields(
+      self, kind, expected
+  ):
+    filtered = delta_round_policy.for_round(self.unit, kind)
+
+    self.assertEqual(
+        [(v.layer_idx, v.name) for v in filtered.variables], expected
+    )
+    self.assertEqual(
+        dataclasses.replace(filtered, variables=self.unit.variables), self.unit
+    )
+
+  def test_handles_unsorted_variables_without_dropping_fields(self):
+    unsorted = dataclasses.replace(
+        self.unit,
+        variables=(
+            self.unit.variables[4],
+            self.unit.variables[1],
+            self.unit.variables[0],
+            self.unit.variables[3],
+            self.unit.variables[2],
+        ),
+    )
+
+    filtered = delta_round_policy.for_round(unsorted, _DELTA)
+
+    self.assertEqual(
+        [(v.layer_idx, v.name) for v in filtered.variables],
+        [
+            (4, "moe/wo#delta_patch"),
+            (1, "embedding"),
+            (3, "moe/wi#delta_patch"),
+        ],
+    )
+    self.assertEqual(filtered.shards, self.unit.shards)
+    self.assertEqual(filtered.delta_device_statuses, ("ok",))
+
+  @parameterized.named_parameters(("full", _FULL), ("delta", _DELTA))
+  def test_unit_without_patches_is_unchanged(self, kind):
+    unit = _work_unit(_weight_var("a", 0), _weight_var("b", 1))
+
+    self.assertEqual(delta_round_policy.for_round(unit, kind), unit)
+
+  @parameterized.named_parameters(("string", "full"), ("none", None))
+  def test_rejects_non_round_kind(self, bad_kind):
+    with self.assertRaisesRegex(TypeError, "RoundKind"):
+      delta_round_policy.for_round(self.unit, bad_kind)  # type: ignore[arg-type]
+
+  @parameterized.named_parameters(
+      (
+          "duplicate_name_full",
+          (_weight_var("a", 0), _weight_var("a", 1)),
+          _FULL,
+          "duplicate variable name",
+      ),
+      (
+          "duplicate_name_delta",
+          (_weight_var("a", 0), _weight_var("a", 1)),
+          _DELTA,
+          "duplicate variable name",
+      ),
+      (
+          "non_contiguous_idx_full",
+          (_weight_var("a", 0), _weight_var("b", 2)),
+          _FULL,
+          "contiguous",
+      ),
+      (
+          "duplicate_idx_delta",
+          (_weight_var("a", 0), _weight_var("b", 0)),
+          _DELTA,
+          "contiguous",
+      ),
+      (
+          "orphan_patch_full",
+          (_weight_var("a", 0), _patch_var("missing", 1)),
+          _FULL,
+          "has no weight variable",
+      ),
+      (
+          "orphan_patch_delta",
+          (_weight_var("a", 0), _patch_var("missing", 1)),
+          _DELTA,
+          "has no weight variable",
+      ),
+      (
+          "bare_suffix_patch",
+          (_weight_var("a", 0), _patch_var("", 1)),
+          _DELTA,
+          "has no weight variable",
+      ),
+      (
+          "patch_of_patch",
+          (
+              _weight_var("a", 0),
+              _patch_var("a", 1),
+              _patch_var("a" + weight_sync.PATCH_NAME_SUFFIX, 2),
+          ),
+          _DELTA,
+          "patches another patch",
+      ),
+  )
+  def test_rejects_malformed_superset_variables(self, variables, kind, pattern):
+    unit = _work_unit(*variables)
+
+    with self.assertRaisesRegex(ValueError, pattern):
+      delta_round_policy.for_round(unit, kind)
+
+
+class DeltaMetadataContractTest(parameterized.TestCase):
+
+  def test_patch_capacity_defaults_roundtrips_and_stays_hashable(self):
+    weight = _weight_var("moe/wi", 0)
+    patch = _patch_var("moe/wi", 1, patch_capacity=64)
+    self.assertIsNone(weight.patch_capacity)
+    self.assertEqual(patch.patch_capacity, 64)
+    self.assertIsInstance(hash(weight), int)
+    self.assertIsInstance(hash(patch), int)
+
+    unit = _work_unit(weight, patch)
+    restored = weight_sync.WorkUnitMetadata.from_dict(dataclasses.asdict(unit))
+    self.assertEqual(restored, unit)
+    self.assertIsInstance(hash(restored), int)
+
+    # Legacy/destination dict without `patch_capacity` defaults to None.
+    legacy = weight_sync.WorkUnitMetadata.from_dict({
+        "unit": {"job_name": "rollout"},
+        "variables": [{
+            "name": "moe/wi#delta_patch",
+            "shape": [2, 2, 128],
+            "mesh_shape": [2, 2, 1],
+            "layout": [2, 1, 0],
+            "item_size": 4,
+            "layer_idx": 1,
+        }],
+    })
+    self.assertIsNone(legacy.variables[0].patch_capacity)
+
+    # Attribute-based variable entries preserve `patch_capacity` and default it
+    # to None when omitted.
+    ns_meta = weight_sync.WorkUnitMetadata.from_dict({
+        "unit": {"job_name": "rollout"},
+        "variables": [
+            types.SimpleNamespace(
+                name="moe/wi",
+                shape=(4, 8),
+                mesh_shape=(2, 2),
+                layout=(1, 0),
+                item_size=2,
+            ),
+            types.SimpleNamespace(
+                name="moe/wi#delta_patch",
+                shape=(2, 2, 128),
+                mesh_shape=(2, 2, 1),
+                layout=(2, 1, 0),
+                item_size=4,
+                layer_idx=1,
+                patch_capacity=64,
+            ),
+        ],
+    })
+    self.assertIsNone(ns_meta.variables[0].patch_capacity)
+    self.assertEqual(ns_meta.variables[1].patch_capacity, 64)
+
+  def test_rejects_patch_capacity_on_non_patch_variable(self):
+    with self.assertRaisesRegex(ValueError, "patch_capacity"):
+      weight_sync.TensorMetadata(
+          name="moe/wi",
+          shape=(4, 8),
+          mesh_shape=(2, 2),
+          layout=(1, 0),
+          item_size=2,
+          patch_capacity=64,
+      )
+
+  @parameterized.named_parameters(
+      ("zero", 0),
+      ("negative", -5),
+      ("bool_true", True),
+      ("bool_false", False),
+      ("float", 4.0),
+      ("string", "64"),
+  )
+  def test_rejects_invalid_patch_capacity(self, bad_capacity):
+    with self.assertRaisesRegex(ValueError, "patch_capacity"):
+      _patch_var("moe/wi", 1, patch_capacity=bad_capacity)
 
 
 if __name__ == "__main__":

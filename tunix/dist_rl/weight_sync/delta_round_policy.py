@@ -32,9 +32,11 @@ This module has no transport or JAX dependencies.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 import dataclasses
 import enum
+
+from tunix.dist_rl.weight_sync import weight_sync
 
 # Transfer generations are positive signed 64-bit integers `[1, 2**63)`,
 # matching the `int64 uuid` wire field in Raiden control-plane protos and
@@ -453,3 +455,107 @@ class DeltaRoundPolicy:
     if self._open is None:
       raise RuntimeError(f"{method} called with no round open")
     return self._open
+
+
+def sender_statuses_from_metadata(
+    metadata: Sequence[weight_sync.WorkUnitMetadata],
+) -> tuple[SenderStatus, ...]:
+  """Returns the device statuses reported across one source worker's units.
+
+  Args:
+    metadata: Work-unit metadata emitted by one source worker.
+
+  Returns:
+    Every device's `SenderStatus`, in unit and device order, or `()` when no
+    unit reported delta statuses.
+
+  Raises:
+    ValueError: If some units report statuses while sibling units report none,
+      or if any status string is not a valid `SenderStatus` value.
+  """
+  statuses: list[SenderStatus] = []
+  silent_units: list[weight_sync.WorkUnitId] = []
+  for unit in metadata:
+    if not unit.delta_device_statuses:
+      silent_units.append(unit.unit)
+      continue
+    for status in unit.delta_device_statuses:
+      statuses.append(SenderStatus(status))
+  if statuses and silent_units:
+    raise ValueError(
+        "inconsistent delta_device_statuses across source units; silent"
+        f" units: {silent_units}"
+    )
+  return tuple(statuses)
+
+
+def _validate_round_variables(
+    metadata: weight_sync.WorkUnitMetadata,
+) -> frozenset[str]:
+  """Validates superset variable invariants and returns patched weight names."""
+  variables = metadata.variables
+  suffix = weight_sync.PATCH_NAME_SUFFIX
+  names: set[str] = set()
+  indices: set[int] = set()
+  for v in variables:
+    if v.name in names:
+      raise ValueError(
+          f"unit {metadata.unit}: duplicate variable name {v.name!r}"
+      )
+    names.add(v.name)
+    indices.add(v.layer_idx)
+  if indices != set(range(len(variables))):
+    raise ValueError(
+        f"unit {metadata.unit}: variable layer_idx values must be contiguous"
+        f" 0..{len(variables) - 1}"
+    )
+  patched_weights: set[str] = set()
+  for v in variables:
+    if not v.name.endswith(suffix):
+      continue
+    weight_name = v.name[: -len(suffix)]
+    if weight_name.endswith(suffix):
+      raise ValueError(
+          f"unit {metadata.unit}: patch variable {v.name!r} patches another"
+          " patch variable"
+      )
+    if weight_name not in names:
+      raise ValueError(
+          f"unit {metadata.unit}: patch variable {v.name!r} has no weight"
+          f" variable {weight_name!r}"
+      )
+    patched_weights.add(weight_name)
+  return frozenset(patched_weights)
+
+
+def for_round(
+    metadata: weight_sync.WorkUnitMetadata,
+    kind: RoundKind,
+) -> weight_sync.WorkUnitMetadata:
+  """Returns `metadata` filtered to the variables sent in a round of `kind`.
+
+  Retained variables keep their original `layer_idx`. A FULL round publishes
+  every weight variable; a DELTA round publishes every patch variable plus
+  every unpatched weight variable.
+
+  Args:
+    metadata: Work-unit metadata publishing the full variable superset.
+    kind: Round kind (`RoundKind.FULL` or `RoundKind.DELTA`).
+
+  Returns:
+    A copy of `metadata` containing only the variables published for `kind`.
+
+  Raises:
+    TypeError: If `kind` is not a `RoundKind`.
+    ValueError: If variable names duplicate, layer indices are not contiguous
+      `0..n-1`, or any patch variable patches another patch or lacks its weight.
+  """
+  if not isinstance(kind, RoundKind):
+    raise TypeError(f"expected RoundKind, got {kind!r}")
+  patched_weights = _validate_round_variables(metadata)
+  suffix = weight_sync.PATCH_NAME_SUFFIX
+  if kind is RoundKind.FULL:
+    kept = tuple(v for v in metadata.variables if not v.name.endswith(suffix))
+  else:
+    kept = tuple(v for v in metadata.variables if v.name not in patched_weights)
+  return dataclasses.replace(metadata, variables=kept)

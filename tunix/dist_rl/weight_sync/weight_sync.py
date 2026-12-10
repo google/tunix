@@ -34,6 +34,13 @@ from tunix.common import datatypes as common_datatypes
 WeightSyncMode = common_datatypes.WeightSyncMode
 DEFAULT_WEIGHT_SYNC_MODE = common_datatypes.DEFAULT_WEIGHT_SYNC_MODE
 
+# Suffix appended to a weight's canonical name to form its delta patch name.
+PATCH_NAME_SUFFIX = "#delta_patch"
+
+# Key in `WeightSyncRequest.extra_config` carrying the base generation to diff
+# against, or None when the round must be FULL.
+BASE_GENERATION_KEY = "delta_base_generation"
+
 
 @dataclasses.dataclass(frozen=True)
 class WorkUnitId:
@@ -60,6 +67,22 @@ class WorkUnitId:
 def _is_positive_int(value: Any) -> bool:
   """Returns True when `value` is a positive `int` (excluding `bool`)."""
   return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _validate_patch_capacity(name: str, patch_capacity: Optional[int]) -> None:
+  """Raises ValueError if `patch_capacity` is invalid or set on a weight."""
+  if patch_capacity is None:
+    return
+  if not name.endswith(PATCH_NAME_SUFFIX):
+    raise ValueError(
+        f"variable {name!r}: patch_capacity may only be set on"
+        f" {PATCH_NAME_SUFFIX!r} variables, got {patch_capacity!r}"
+    )
+  if not _is_positive_int(patch_capacity):
+    raise ValueError(
+        f"variable {name!r}: patch_capacity must be a positive int when set,"
+        f" got {patch_capacity!r}"
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -94,6 +117,9 @@ class TensorMetadata:
       published from, in shard order. Lets a transport pair source and
       destination shards explicitly instead of inferring them from mesh
       geometry, which expert parallelism breaks. Empty means unreported.
+    patch_capacity: Optional per-shard changed-element capacity advertised by a
+      source delta-patch variable. `None` for regular weight variables and
+      destination patch variables.
   """
 
   name: str
@@ -104,6 +130,7 @@ class TensorMetadata:
   layer_idx: int = 0
   sharding_spec: tuple[str, ...] = ()
   global_shard_indices: tuple[int, ...] = ()
+  patch_capacity: Optional[int] = None
 
   def __post_init__(self) -> None:
     rank = len(self.shape)
@@ -150,6 +177,7 @@ class TensorMetadata:
           f"variable {self.name!r}: a mesh axis may not shard two tensor"
           f" dimensions: {self.sharding_spec}"
       )
+    _validate_patch_capacity(self.name, self.patch_capacity)
 
 
 def _parse_tensor_metadata(variables_raw: Any) -> tuple[TensorMetadata, ...]:
@@ -169,6 +197,7 @@ def _parse_tensor_metadata(variables_raw: Any) -> tuple[TensorMetadata, ...]:
               layer_idx=int(v.get("layer_idx", 0)),
               sharding_spec=tuple(v.get("sharding_spec", ())),
               global_shard_indices=tuple(v.get("global_shard_indices", ())),
+              patch_capacity=v.get("patch_capacity"),
           )
       )
     elif hasattr(v, "name"):
@@ -184,9 +213,22 @@ def _parse_tensor_metadata(variables_raw: Any) -> tuple[TensorMetadata, ...]:
               global_shard_indices=tuple(
                   getattr(v, "global_shard_indices", ())
               ),
+              patch_capacity=getattr(v, "patch_capacity", None),
           )
       )
   return tuple(variables)
+
+
+def _parse_delta_device_statuses(raw: Any) -> tuple[str, ...]:
+  """Normalizes raw `delta_device_statuses` into a tuple of strings."""
+  if raw is None:
+    return ()
+  if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence):
+    raise TypeError(
+        "WorkUnitMetadata.delta_device_statuses must be a sequence of"
+        f" strings or None, got {raw!r}"
+    )
+  return tuple(raw)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -227,9 +269,9 @@ class WorkUnitMetadata:
       mesh dimension each name is. Both sides are needed before the a transport
       can map device coordinates without guessing axes from equal dimension
       sizes.
-    transport_mode: Transport this unit is bound on, e.g. "ffi", "tcp", or
-      "fs". None means unreported, not a default. Source and destination need
-      not match.
+    transport_mode: Transport this unit is bound on, e.g. "ffi", "tcp", or "fs".
+      None means unreported, not a default. Source and destination need not
+      match.
     use_ffi: `transport_mode == "ffi"` as a bool, for consumers that would
       otherwise compare strings. None when unreported.
     artifact_uri: Optional URI or directory path of a prepared checkpoint
@@ -240,6 +282,10 @@ class WorkUnitMetadata:
       chunks directly into device HBM during `transfer()` (`True`) or stages
       them into host memory for an explicit deferred H2D (`False`). `None` when
       unreported.
+    delta_device_statuses: Set only by a source that delta-encodes its weights:
+      what each of this unit's devices reported after encoding this round's
+      patches, as `delta_round_policy.SenderStatus` values ("ok", "overflow",
+      "no_base"). Empty for every other unit.
   """
 
   unit: WorkUnitId
@@ -261,6 +307,7 @@ class WorkUnitMetadata:
       default=None, hash=False
   )
   auto_h2d: Optional[bool] = None
+  delta_device_statuses: tuple[str, ...] = ()
 
   def __post_init__(self) -> None:
     if self.global_shape is not None and (
@@ -285,6 +332,18 @@ class WorkUnitMetadata:
       raise TypeError(
           "WorkUnitMetadata.auto_h2d must be a bool or None, got"
           f" {self.auto_h2d!r}"
+      )
+    if not isinstance(self.delta_device_statuses, tuple) or any(
+        not isinstance(status, str) for status in self.delta_device_statuses
+    ):
+      raise TypeError(
+          "WorkUnitMetadata.delta_device_statuses must be a tuple of strings,"
+          f" got {self.delta_device_statuses!r}"
+      )
+    if any(not status.strip() for status in self.delta_device_statuses):
+      raise ValueError(
+          "WorkUnitMetadata.delta_device_statuses entries must be non-empty,"
+          f" got {self.delta_device_statuses!r}"
       )
 
   @classmethod
@@ -332,6 +391,9 @@ class WorkUnitMetadata:
             dict(d["checksums"]) if d.get("checksums") is not None else None
         ),
         auto_h2d=d.get("auto_h2d"),
+        delta_device_statuses=_parse_delta_device_statuses(
+            d.get("delta_device_statuses")
+        ),
     )
 
 

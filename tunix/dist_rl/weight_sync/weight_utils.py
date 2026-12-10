@@ -73,8 +73,12 @@ def flatten_weights(state: Any) -> tuple[list[str], list[Any]]:
 
 def param_key(name: str) -> str:
   """Canonical dotted key for pairing a bound name with a runner tree path."""
+  has_patch_suffix = name.endswith(weight_sync.PATCH_NAME_SUFFIX)
+  base_name = (
+      name[: -len(weight_sync.PATCH_NAME_SUFFIX)] if has_patch_suffix else name
+  )
   segments: list[str] = []
-  for bracketed, dotted in _PATH_COMPONENT_RE.findall(name):
+  for bracketed, dotted in _PATH_COMPONENT_RE.findall(base_name):
     component = (bracketed or dotted).strip("'\"")
     if not component:
       continue
@@ -84,7 +88,10 @@ def param_key(name: str) -> str:
     segments.pop(0)
   if segments and segments[-1] == "value":
     segments.pop()
-  return ".".join(segments)
+  key = ".".join(segments)
+  if not key:
+    return ""
+  return key + weight_sync.PATCH_NAME_SUFFIX if has_patch_suffix else key
 
 
 def is_inference_only_buffer(name: str) -> bool:
