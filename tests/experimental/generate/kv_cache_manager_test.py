@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import hashlib
 import math
 import os
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -28,8 +30,10 @@ import numpy as np
 from tunix.common import datatypes
 from tunix.experimental.generate import configs
 from tunix.experimental.generate import kv_cache_manager
+from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import request as request_lib
 from tunix.experimental.generate import single_type_kv_cache_manager
+from tunix.experimental.generate import utils
 
 # Sharding tests need up to 4 devices.
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
@@ -86,6 +90,30 @@ def _create_cache_geometries(
   }
 
 
+def _mock_model_runner(
+    config: configs.CacheConfig,
+    cache_geometries: dict[str, datatypes.CacheGeometry],
+    mesh: jax.sharding.Mesh,
+) -> model_runner_lib.ModelRunner:
+  runner = mock.create_autospec(model_runner_lib.ModelRunner, instance=True)
+  runner.config = mock.MagicMock(mesh=mesh)
+  if cache_geometries:
+    with jax.set_mesh(mesh):
+      sharding = utils.derive_cache_sharding()
+      kv_shapes = {
+          geometry: utils.derive_kv_geometry(
+              config, geometry.num_kv_heads, geometry.head_dim
+          )
+          for geometry in set(cache_geometries.values())
+      }
+      runner.page_limits = utils.compute_page_limits(
+          config, cache_geometries, kv_shapes, sharding
+      )
+  else:
+    runner.page_limits = {}
+  return runner
+
+
 def _create_manager(
     num_caches: int = 1,
     cache_to_window_size: dict[str, int | None] | None = None,
@@ -97,15 +125,15 @@ def _create_manager(
   config = _create_cache_config(
       num_caches=len(cache_geometries), **config_kwargs
   )
-  if jax.sharding.get_mesh().empty:
-    with jax.set_mesh(_create_mesh((1,), ("tp",))):
-      return kv_cache_manager.KVCacheManager(
-          config=config,
-          cache_geometries=cache_geometries,
-      )
+  mesh = (
+      _create_mesh((1,), ("tp",))
+      if jax.sharding.get_mesh().empty
+      else jax.sharding.get_mesh()
+  )
   return kv_cache_manager.KVCacheManager(
       config=config,
       cache_geometries=cache_geometries,
+      model_runner=_mock_model_runner(config, cache_geometries, mesh),
   )
 
 
@@ -244,7 +272,7 @@ class KVCacheManagerInitTest(parameterized.TestCase):
         dtype=jnp.float32,
     )
     with jax.set_mesh(_create_mesh((1,), ("tp",))):
-      mgr = kv_cache_manager.KVCacheManager(
+      pages = utils.allocate_kv_caches(
           config=cfg,
           cache_geometries={
               "cache_0": datatypes.CacheGeometry(
@@ -256,7 +284,6 @@ class KVCacheManagerInitTest(parameterized.TestCase):
           },
       )
 
-    pages = mgr.get_physical_pages()
     # (num_pages, page_size, *element_shape); element_shape is
     # (2 * num_kv_heads // kv_packing, kv_packing, head_dim), and float32
     # packs 1 element per word.
@@ -264,17 +291,24 @@ class KVCacheManagerInitTest(parameterized.TestCase):
     self.assertEqual(pages["cache_1"].shape[2:], (2, 1, 16))
 
   def test_init_no_caches_raises(self):
+    mesh = _create_mesh((1,), ("tp",))
+    cfg = _create_cache_config()
     with self.assertRaisesRegex(ValueError, r"(?i)at least one cache"):
       kv_cache_manager.KVCacheManager(
-          config=_create_cache_config(), cache_geometries={}
+          config=cfg,
+          cache_geometries={},
+          model_runner=_mock_model_runner(cfg, {}, mesh),
       )
 
-  def test_init_sharding(self):
+  def test_allocate_kv_caches_sharding(self):
     mesh = _create_mesh()
     with jax.set_mesh(mesh):
-      mgr = _create_manager(num_caches=1)
+      pages = utils.allocate_kv_caches(
+          config=_create_cache_config(num_caches=1),
+          cache_geometries=_create_cache_geometries(num_caches=1),
+      )
 
-    arr = mgr.get_physical_pages()["cache_0"]
+    arr = pages["cache_0"]
     assert isinstance(arr, jax.Array)
     self.assertEqual(
         arr.sharding,
@@ -283,7 +317,7 @@ class KVCacheManagerInitTest(parameterized.TestCase):
         ),
     )
 
-  def test_init_sharding_pads_mixed_kv_heads_to_tp_size(self):
+  def test_allocate_kv_caches_pads_mixed_kv_heads_to_tp_size(self):
     mesh = _create_mesh()
     cfg = configs.CacheConfig(
         max_device_size_gib=1e-3,
@@ -291,7 +325,7 @@ class KVCacheManagerInitTest(parameterized.TestCase):
         dtype=jnp.bfloat16,
     )
     with jax.set_mesh(mesh):
-      mgr = kv_cache_manager.KVCacheManager(
+      pages = utils.allocate_kv_caches(
           config=cfg,
           cache_geometries={
               "local": datatypes.CacheGeometry(
@@ -303,7 +337,6 @@ class KVCacheManagerInitTest(parameterized.TestCase):
           },
       )
 
-    pages = mgr.get_physical_pages()
     expected_sharding = jax.sharding.NamedSharding(
         mesh, jax.sharding.PartitionSpec("dp", None, "tp", None, None)
     )
@@ -320,7 +353,7 @@ class KVCacheManagerInitTest(parameterized.TestCase):
     )
     with jax.set_mesh(_create_mesh((1,), ("tp",))):
       with self.assertRaisesRegex(ValueError, r"Cannot allocate 0 device pages"):
-        kv_cache_manager.KVCacheManager(
+        utils.allocate_kv_caches(
             config=cfg,
             cache_geometries=_create_cache_geometries(num_caches=1),
         )
@@ -341,9 +374,6 @@ class KVCacheManagerInitTest(parameterized.TestCase):
         )
 
         self.assertEqual(mgr.device_pages_by_window, expected)
-        pages = mgr.get_physical_pages()
-        self.assertEqual(pages["global"].shape[0], expected[None])
-        self.assertEqual(pages["sliding"].shape[0], expected[8])
 
 
 class SyncRequestStateTest(parameterized.TestCase):
@@ -352,6 +382,21 @@ class SyncRequestStateTest(parameterized.TestCase):
     mgr = _create_manager()
     hashes = mgr._chunk_and_hash(list(range(10)))
     self.assertLen(hashes, 2)  # 10 tokens -> 2 full pages of 4.
+    expected_0 = int.from_bytes(
+        hashlib.sha256(
+            (0).to_bytes(32, "big")
+            + np.asarray([0, 1, 2, 3], dtype="<i8").tobytes()
+        ).digest(),
+        "big",
+    )
+    expected_1 = int.from_bytes(
+        hashlib.sha256(
+            expected_0.to_bytes(32, "big")
+            + np.asarray([4, 5, 6, 7], dtype="<i8").tobytes()
+        ).digest(),
+        "big",
+    )
+    self.assertEqual(hashes, [expected_0, expected_1])
 
   def test_sync_request_state_withholds_last_token(self):
     mgr = _create_manager()
@@ -817,40 +862,30 @@ class InspectionTest(parameterized.TestCase):
         },
     )
 
-  def test_get_physical_pages(self):
-    mgr, _, _ = _create_two_group_manager()
-    phys = mgr.get_physical_pages()
-    self.assertEqual(
-        set(phys.keys()), {"cache_0", "cache_1", "cache_2", "cache_3"}
+  def test_dp_manager_tracks_per_rank_page_count(self):
+    mesh = _create_mesh(shape=(2, 2), axis_names=("dp", "tp"))
+    geometries = {
+        "cache_0": datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=16, window_size=None
+        ),
+    }
+    config = _create_cache_config(
+        page_size=4,
+        num_device_pages=6,
+        num_host_pages=0,
+        num_caches=1,
+        num_kv_heads=2,
+        head_dim=16,
     )
-    for cache_name in ("cache_0", "cache_1", "cache_2", "cache_3"):
-      self.assertIsInstance(phys[cache_name], jax.Array)
+    with jax.set_mesh(mesh):
+      physical_pages = utils.allocate_kv_caches(config, geometries)
+      mgr = kv_cache_manager.KVCacheManager(
+          config, geometries, _mock_model_runner(config, geometries, mesh)
+      )
 
-  def test_update_device_pool(self):
-    mgr, _, _ = _create_two_group_manager()
-    old_pages = mgr.get_physical_pages()
-    new_pages: dict[str, jax.Array] = {
-        k: jnp.ones_like(v) * 99.0 for k, v in old_pages.items()
-    }
-    mgr.update_device_pool(new_pages)
-    updated_pages = mgr.get_physical_pages()
-    for k in ("cache_0", "cache_1", "cache_2", "cache_3"):
-      np.testing.assert_array_equal(updated_pages[k], new_pages[k])
-
-  def test_update_device_pool_unknown_cache_raises(self):
-    mgr, _, _ = _create_two_group_manager()
-    old_pages = mgr.get_physical_pages()
-    new_pages: dict[str, jax.Array] = {
-        "cache_0": jnp.ones_like(old_pages["cache_0"]),
-        "cache_9": jnp.ones_like(old_pages["cache_0"]),
-    }
-
-    with self.assertRaisesRegex(ValueError, r"Unknown caches: \['cache_9'\]"):
-      mgr.update_device_pool(new_pages)
-
-    # Nothing is written, not even the known cache.
-    np.testing.assert_array_equal(
-        mgr.get_physical_pages()["cache_0"], old_pages["cache_0"]
+    self.assertEqual(
+        physical_pages["cache_0"].shape[0],
+        2 * mgr.device_pages_by_window[None],
     )
 
 
