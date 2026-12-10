@@ -3578,6 +3578,47 @@ class _FlatLogprobs:
       yield self[position]
 
 
+class _RowsFlatLogprobs:
+  """Test double of vLLM's numpy-column `FlatLogprobs` (vLLM #60542 and later).
+
+  Uniform positions (the sampled token, then the top-k) are kept as `[n, S]`
+  int32 token ids and float32 logprobs, which `rows()` returns, or None when
+  `irregular` (vLLM does so for mixed widths, irregular ranks or widened
+  columns). Indexing rebuilds a position's dict from those values, so a token
+  listed twice keeps its later entry.
+  """
+
+  def __init__(self, positions=(), irregular=False):
+    shape = (len(positions), len(positions[0]) if positions else 0)
+    self._ids = np.array(
+        [[t for t, _ in p] for p in positions], np.int32
+    ).reshape(shape)
+    self._logprobs = np.array(
+        [[lp for _, lp in p] for p in positions], np.float32
+    ).reshape(shape)
+    self._irregular = irregular
+
+  def rows(self):
+    if self._irregular:
+      return None
+    return self._ids, self._logprobs, np.ones(len(self._ids), np.int64)
+
+  def __len__(self):
+    return len(self._ids)
+
+  def __getitem__(self, position):
+    return {
+        t: Logprob(lp)
+        for t, lp in zip(
+            self._ids[position].tolist(), self._logprobs[position].tolist()
+        )
+    }
+
+  def __iter__(self):
+    for position in range(len(self)):
+      yield self[position]
+
+
 def _dict_logprobs(positions):
   """The per-position dicts vLLM builds when flat_logprobs is off."""
   return [{t: Logprob(lp) for t, lp in entries} for entries in positions]
@@ -3593,12 +3634,14 @@ class FlatLogprobsTest(parameterized.TestCase):
     flat = _FlatLogprobs(positions, offset)
     # The loop reads the same container through its per-position dicts.
     self.assertEqual(utils.get_logprobs_from_vllm_output(tokens, flat), want)
-    got = utils.get_logprobs_from_flat_logprobs(tokens, flat)
-    self.assertIsNotNone(got)  # Read directly, not left to the loop.
-    np.testing.assert_array_equal(
-        np.asarray(got, np.float64).view(np.int64),
-        np.asarray(want, np.float64).view(np.int64),
-    )
+    for container in (flat, _RowsFlatLogprobs(positions)):
+      got = utils.get_logprobs_from_flat_logprobs(tokens, container)
+      self.assertIsNotNone(got)  # Read directly, not left to the loop.
+      loop = utils.get_logprobs_from_vllm_output(tokens, container)
+      np.testing.assert_array_equal(
+          np.asarray(got, np.float64).view(np.int64),
+          np.asarray(loop, np.float64).view(np.int64),
+      )
     return want
 
   def test_width_1(self):
@@ -3685,6 +3728,8 @@ class FlatLogprobsTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("no_tokens", [], _FlatLogprobs()),
       ("no_positions", [7], _FlatLogprobs()),
+      ("rows_no_positions", [7], _RowsFlatLogprobs()),
+      ("rows_irregular", [5], _RowsFlatLogprobs([[(5, -0.5)]], True)),
       ("none", [7], None),
       ("dicts", [5], [{5: Logprob(-0.5)}]),
   )
@@ -3697,10 +3742,12 @@ class FlatLogprobsTest(parameterized.TestCase):
         [(5, -0.5), (5, -0.5)][:width],
         [(4, -0.25), (6, -1.0)][:width],
     ]
-    flat = _FlatLogprobs(positions)
-    self.assertIsNone(utils.get_logprobs_from_flat_logprobs([5, 9], flat))
-    with self.assertRaises(ValueError):
-      utils.get_logprobs_from_vllm_output([5, 9], flat)
+    for container in (_FlatLogprobs(positions), _RowsFlatLogprobs(positions)):
+      self.assertIsNone(
+          utils.get_logprobs_from_flat_logprobs([5, 9], container)
+      )
+      with self.assertRaises(ValueError):
+        utils.get_logprobs_from_vllm_output([5, 9], container)
 
   def test_irregular_layouts_are_left_to_the_loop(self):
     two_by_two = [[(1, -0.5), (2, -1.0)], [(3, -0.25), (4, -2.0)]]
@@ -3724,6 +3771,10 @@ class FlatLogprobsTest(parameterized.TestCase):
         "short_logprobs": ([2, 4], short),
         "more_positions_than_tokens": ([1], _FlatLogprobs(two_by_two)),
         "tuple_fields": ([1, 3], tuples),
+        "rows_more_positions_than_tokens": (
+            [1],
+            _RowsFlatLogprobs(two_by_two),
+        ),
     }
     for name, (tokens, container) in layouts.items():
       with self.subTest(name):

@@ -1029,6 +1029,41 @@ class VllmSamplerConfigTest(absltest.TestCase):
       )
     reader.assert_not_called()
 
+  def test_fast_reader_matches_the_loop_on_vllm_flat_logprobs(self):
+    # The installed vLLM's own container, filled by its own function.
+    from vllm import logprobs as vllm_logprobs  # pylint: disable=g-import-not-at-top
+
+    rng = np.random.default_rng(0)
+    for num_logprobs in range(4):
+      container = vllm_logprobs.create_sample_logprobs(True)
+      tokens = []
+      for _ in range(16):
+        values = np.log(rng.dirichlet(np.ones(8))).astype(np.float32)
+        order = np.argsort(-values, kind="stable").tolist()
+        token = int(rng.integers(8))
+        ids = [token, *order[:num_logprobs]]
+        vllm_logprobs.append_logprobs_for_next_position(
+            container,
+            ids,
+            [float(values[i]) for i in ids],
+            [None] * len(ids),
+            order.index(token) + 1,
+            num_logprobs,
+        )
+        tokens.append(token)
+      with self.subTest(num_logprobs=num_logprobs):
+        got = vllm_sampler.utils.get_logprobs_from_flat_logprobs(
+            tokens, container
+        )
+        self.assertIsNotNone(got)  # Read directly, not left to the loop.
+        want = vllm_sampler.utils.get_logprobs_from_vllm_output(
+            tokens, container
+        )
+        np.testing.assert_array_equal(
+            np.asarray(got, np.float64).view(np.int64),
+            np.asarray(want, np.float64).view(np.int64),
+        )
+
 
 class VllmSamplerTokenInputTest(absltest.TestCase):
   """Explicit token-ID prompts through the real sampler with a fake engine."""
