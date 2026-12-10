@@ -1841,6 +1841,7 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
           )
       )
       disabled_worker.save_checkpoint(metadata={"step": 1}, step=1)
+      disabled_worker.restore_checkpoint(step=1)
       disabled_worker.prepare_weight_sync()
       asyncio.run(disabled_worker.release_weight_sync())
 
@@ -2218,6 +2219,36 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         ),
     )
 
+  def test_restore_checkpoint_records_step_duration_and_skips_on_error(self):
+    with mock.patch.object(
+        otel_metrics,
+        "perf_counter_s",
+        side_effect=[10.0, 10.65, 11.0],
+    ):
+      self.assertEqual(self.worker.restore_checkpoint(step=12), {})
+      with mock.patch.object(
+          self.fake_trainer,
+          "restore_checkpoint",
+          autospec=True,
+          side_effect=RuntimeError("corrupt ckpt"),
+      ):
+        with self.assertRaisesRegex(RuntimeError, "corrupt ckpt"):
+          self.worker.restore_checkpoint(step=13)
+
+    metrics = otel_testing.collect_metrics(self.reader)
+    step_by_phase = {
+        attrs["phase"]: (val, cnt, attrs)
+        for val, cnt, attrs in metrics["tunix.trainer.step.duration"]
+    }
+    self.assertCountEqual(step_by_phase.keys(), ["checkpoint_restore"])
+    self.assertAlmostEqual(
+        step_by_phase["checkpoint_restore"][0], 0.65, places=5
+    )
+    self.assertEqual(step_by_phase["checkpoint_restore"][1], 1)
+    self.assertEqual(
+        step_by_phase["checkpoint_restore"][2]["worker_id"], "trainer_otel_0"
+    )
+
 
 @flax.struct.dataclass
 class _StructuralMetricsBuffer:
@@ -2560,6 +2591,7 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
 
     exporter.clear()
     worker.save_checkpoint(metadata={"step": 1}, step=5)
+    worker.save_checkpoint(metadata={"step": 1}, step=0)
     worker.save_checkpoint(metadata={"step": np.int64(7)})
     for ignored_step in (True, np.bool_(True), 1.5, "bad"):
       worker.save_checkpoint(metadata={"step": ignored_step})
@@ -2568,7 +2600,7 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
         for r in exporter.get_finished_logs()
         if r.log_record.attributes["tunix.operation"] == "checkpoint_save_done"
     ]
-    self.assertEqual(ckpt_steps, [5, 7, None, None, None, None])
+    self.assertEqual(ckpt_steps, [5, 0, 7, None, None, None, None])
 
     exporter.clear()
     with mock.patch.object(
@@ -2712,6 +2744,148 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
     stop_thread.start()
     stop_thread.join(timeout=2.0)
     self.assertFalse(stop_thread.is_alive())
+
+  def test_restore_checkpoint_emits_otel_events_and_error_path(self):
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(exporter)
+    )
+    self.addCleanup(provider.shutdown)
+    fake = FakeTrainer()
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: fake,
+        worker_id="trainer_ckpt_restore",
+        otel_logger_provider=provider,
+    )
+    worker.initialize()
+    self.addCleanup(worker.stop)
+
+    # 1. `step=None` restores latest checkpoint and records resolved step on
+    # `_done` while omitting `step` from `_start`.
+    with mock.patch.object(
+        fake,
+        "restore_checkpoint",
+        autospec=True,
+        return_value={"step": 42, "custom": "ok"},
+    ):
+      self.assertEqual(
+          worker.restore_checkpoint(), {"step": 42, "custom": "ok"}
+      )
+    recs = [r.log_record for r in exporter.get_finished_logs()]
+    self.assertEqual(
+        [r.attributes["tunix.operation"] for r in recs],
+        ["checkpoint_restore_start", "checkpoint_restore_done"],
+    )
+    for r in recs:
+      self.assertEqual(
+          r.attributes["tunix.tracking_id"], "trainer:trainer_ckpt_restore"
+      )
+      self.assertEqual(
+          r.attributes["tunix.parent_tracking_ids"], ("trainer_workers",)
+      )
+      self.assertEqual(r.attributes["tunix.component"], "worker.trainer")
+    self.assertNotIn("tunix.step", recs[0].attributes)
+    self.assertContainsSubset(
+        {
+            "tunix.worker_id": "trainer_ckpt_restore",
+            "tunix.step": 42,
+            "tunix.ok": True,
+        }.items(),
+        recs[1].attributes.items(),
+    )
+    self.assertGreaterEqual(recs[1].attributes["tunix.duration_s"], 0.0)
+
+    # 2. Explicit `step=5` with empty return preserves `step=5` on both events.
+    exporter.clear()
+    self.assertEqual(worker.restore_checkpoint(step=5), {})
+    recs = [r.log_record.attributes for r in exporter.get_finished_logs()]
+    self.assertEqual(recs[0]["tunix.step"], 5)
+    self.assertEqual(recs[1]["tunix.step"], 5)
+    self.assertTrue(recs[1]["tunix.ok"])
+
+    # 3. Explicit `step=9` with actual restored `np.int64(7)` records requested
+    # step on `_start` and actual restored step on `_done`.
+    exporter.clear()
+    with mock.patch.object(
+        fake,
+        "restore_checkpoint",
+        autospec=True,
+        return_value={"step": np.int64(7)},
+    ):
+      worker.restore_checkpoint(step=9)
+    recs = [r.log_record.attributes for r in exporter.get_finished_logs()]
+    self.assertEqual(recs[0]["tunix.step"], 9)
+    self.assertEqual(recs[1]["tunix.step"], 7)
+
+    # 3b. Falsy `step=0` is preserved both on explicit request and fresh-start
+    # `{"step": 0}` return.
+    exporter.clear()
+    self.assertEqual(worker.restore_checkpoint(step=0), {})
+    recs = [r.log_record.attributes for r in exporter.get_finished_logs()]
+    self.assertEqual(recs[0]["tunix.step"], 0)
+    self.assertEqual(recs[1]["tunix.step"], 0)
+
+    exporter.clear()
+    with mock.patch.object(
+        fake,
+        "restore_checkpoint",
+        autospec=True,
+        return_value={"step": 0},
+    ):
+      self.assertEqual(worker.restore_checkpoint(), {"step": 0})
+    recs = [r.log_record.attributes for r in exporter.get_finished_logs()]
+    self.assertNotIn("tunix.step", recs[0])
+    self.assertEqual(recs[1]["tunix.step"], 0)
+
+    # 4. Non-integer / bool step values and non-mapping returns are ignored.
+    exporter.clear()
+    for bad_return in (
+        {"step": True},
+        {"step": np.bool_(True)},
+        {"step": 1.5},
+        {"step": "bad"},
+        None,
+    ):
+      with mock.patch.object(
+          fake,
+          "restore_checkpoint",
+          autospec=True,
+          return_value=bad_return,
+      ):
+        worker.restore_checkpoint()
+    done_steps = [
+        r.log_record.attributes.get("tunix.step")
+        for r in exporter.get_finished_logs()
+        if r.log_record.attributes["tunix.operation"]
+        == "checkpoint_restore_done"
+    ]
+    self.assertEqual(done_steps, [None, None, None, None, None])
+
+    # 5. Error path emits `_start` + `_done` with `ok=False`.
+    exporter.clear()
+    with mock.patch.object(
+        fake,
+        "restore_checkpoint",
+        autospec=True,
+        side_effect=RuntimeError("restore boom"),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "restore boom"):
+        worker.restore_checkpoint(step=11)
+    recs = [r.log_record.attributes for r in exporter.get_finished_logs()]
+    self.assertEqual(
+        [r["tunix.operation"] for r in recs],
+        ["checkpoint_restore_start", "checkpoint_restore_done"],
+    )
+    self.assertEqual(recs[0]["tunix.step"], 11)
+    self.assertContainsSubset(
+        {
+            "tunix.worker_id": "trainer_ckpt_restore",
+            "tunix.step": 11,
+            "tunix.ok": False,
+        }.items(),
+        recs[1].items(),
+    )
 
 
 if __name__ == "__main__":
