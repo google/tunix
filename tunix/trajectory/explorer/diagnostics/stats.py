@@ -25,6 +25,9 @@ values that only one trajectory schema reports. See `schema_diagnostics.py`.
 
 `metadata_frame` computes, without loading any step, the columns of
 `RunStats.df` that metadata alone determines.
+
+`group_key` gives the key of the group of a trajectory, and `group_summaries`
+the summaries of a group by the schema diagnostics that define it.
 """
 
 from __future__ import annotations
@@ -84,6 +87,7 @@ class TrajectoryStatsJson(TypedDict):
   steps: StepCountsJson
   tokens: TokenCountsJson | None
   tool_call_names: list[str]
+  num_repeat_tool_calls: int
   # Each active schema diagnostics' `extract()` result, by `NAMESPACE`.
   schema_stats: dict[str, dict[str, schema_diagnostics.JsonScalar]]
 
@@ -336,6 +340,9 @@ class TrajectoryStats:
     tokens: Token counts, or None if the trajectory reports none.
     tool_call_names: Function name of every tool call, in invocation order, with
       repeats kept.
+    num_repeat_tool_calls: Number of tool calls that repeat the call just before
+      them, in invocation order: the same function name and arguments, as a
+      stuck agent issues them.
     schema_stats: The `extract()` result of each passed schema diagnostics that
       applies to the trajectory (it is an instance of its `SCHEMA`), by
       `NAMESPACE`, in the order passed.
@@ -347,6 +354,7 @@ class TrajectoryStats:
   steps: StepCounts
   tokens: TokenCounts | None
   tool_call_names: tuple[str, ...]
+  num_repeat_tool_calls: int
   schema_stats: Mapping[str, Mapping[str, schema_diagnostics.JsonScalar]]
 
   @classmethod
@@ -382,9 +390,14 @@ class TrajectoryStats:
     if total_reward is not None and not math.isfinite(total_reward):
       total_reward = None
     tool_call_names = []
+    num_repeat_tool_calls = 0
+    previous_call: trajectory_lib.ToolCall | None = None
     for step in trajectory.steps:
       for call in step.tool_calls or ():
         tool_call_names.append(call.function_name)
+        if _repeats(call, previous_call):
+          num_repeat_tool_calls += 1
+        previous_call = call
     return cls(
         trajectory_id=trajectory.trajectory_id,
         status=status,
@@ -392,6 +405,7 @@ class TrajectoryStats:
         steps=StepCounts.from_steps(trajectory.steps),
         tokens=TokenCounts.from_trajectory(trajectory),
         tool_call_names=tuple(tool_call_names),
+        num_repeat_tool_calls=num_repeat_tool_calls,
         schema_stats=types.MappingProxyType({
             d.NAMESPACE: d.extract(trajectory)
             for d in diagnostics
@@ -408,6 +422,7 @@ class TrajectoryStats:
         steps=self.steps.to_json_dict(),
         tokens=self.tokens.to_json_dict() if self.tokens is not None else None,
         tool_call_names=list(self.tool_call_names),
+        num_repeat_tool_calls=self.num_repeat_tool_calls,
         schema_stats={
             namespace: dict(values)
             for namespace, values in self.schema_stats.items()
@@ -429,11 +444,48 @@ class TrajectoryStats:
         **_prefixed("steps", self.steps, StepCounts._fields),
         **_prefixed("tokens", self.tokens, TokenCounts._fields),
         "num_tool_calls": len(self.tool_call_names),
+        "num_repeat_tool_calls": self.num_repeat_tool_calls,
     }
     for namespace, values in self.schema_stats.items():
       for column, value in values.items():
         row[schema_column(namespace, column)] = value
     return row
+
+
+def _repeats(
+    call: trajectory_lib.ToolCall, previous: trajectory_lib.ToolCall | None
+) -> bool:
+  """Returns whether `call` repeats `previous`: same function and arguments.
+
+  Args:
+    call: A tool call.
+    previous: The tool call just before it in invocation order, or None if
+      `call` is the first.
+  """
+  return (
+      previous is not None
+      and call.function_name == previous.function_name
+      and _same_value(call.arguments, previous.arguments)
+  )
+
+
+def _same_value(left: object, right: object) -> bool:
+  """Returns whether `left` and `right` have the same type and value.
+
+  Unlike `==`, distinguishes `True` from `1` and `1.0` from `1`, recursively
+  through dicts, lists, and tuples.
+  """
+  if type(left) is not type(right):
+    return False
+  if isinstance(left, dict) and isinstance(right, dict):
+    return left.keys() == right.keys() and all(
+        _same_value(left[k], right[k]) for k in left
+    )
+  if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+    return len(left) == len(right) and all(
+        _same_value(a, b) for a, b in zip(left, right)
+    )
+  return left == right
 
 
 def _prefixed(
@@ -523,7 +575,59 @@ COLUMN_DTYPES: Mapping[str, str] = types.MappingProxyType({
     # may be unreported.
     **{f"tokens_{field}": "Int64" for field in TokenCounts._fields},
     "num_tool_calls": "int64",
+    "num_repeat_tool_calls": "int64",
 })
+
+
+def _run_frame(
+    trajectories: Iterable[_Trajectory],
+    diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
+) -> tuple[pd.DataFrame, collections.Counter[str], dict[str, pd.Index]]:
+  """Returns the per-trajectory frame of a run, before any run-level hook runs.
+
+  Args:
+    trajectories: The trajectories of the run, iterated once.
+    diagnostics: The schema diagnostics to compute.
+
+  Returns:
+    The frame, as `RunStats.df`; the number of calls of each tool across the
+    run, in first-seen order; and the labels of the rows of the frame whose
+    trajectories are instances of the `SCHEMA` of each active diagnostics, by
+    `NAMESPACE`, in the order of `diagnostics`.
+
+  Raises:
+    ValueError: If two `diagnostics` share a `NAMESPACE`, a diagnostics has a
+      column named like a core column, or a diagnostics' `compute_columns()`
+      does not return exactly the columns of its `COLUMN_DTYPES`.
+    TypeError: If a diagnostics' `compute_columns()` returns a value that does
+      not fit its column's dtype.
+  """
+  _check_diagnostics(diagnostics)
+  rows = []
+  tool_counts = collections.Counter[str]()
+  # The positions of the trajectories of each schema, by `NAMESPACE`; they
+  # are also the labels of their rows in `df`.
+  schema_rows = collections.defaultdict[str, list[int]](list)
+  for position, trajectory in enumerate(trajectories):
+    stats = TrajectoryStats.from_trajectory(trajectory, diagnostics=diagnostics)
+    tool_counts.update(stats.tool_call_names)
+    for namespace in stats.schema_stats:
+      schema_rows[namespace].append(position)
+    rows.append(stats.to_row())
+  active = tuple(d for d in diagnostics if d.NAMESPACE in schema_rows)
+  column_dtypes = dict(COLUMN_DTYPES)
+  for d in active:
+    for column, dtype in d.COLUMN_DTYPES.items():
+      column_dtypes[schema_column(d.NAMESPACE, column)] = dtype
+  # Built as `object` so that values reach their dtype unchanged: inference
+  # would first turn an integer column with a null into float64.
+  df = pd.DataFrame(rows, columns=list(column_dtypes), dtype=object).astype(
+      column_dtypes
+  )
+  active_rows = {
+      d.NAMESPACE: pd.Index(schema_rows[d.NAMESPACE]) for d in active
+  }
+  return df, tool_counts, active_rows
 
 
 @dataclasses.dataclass(frozen=True)
@@ -586,33 +690,7 @@ class RunStats:
         not fit its column's dtype, or its `compute_run_summary()` returns a
         value that is not JSON serializable.
     """
-    _check_diagnostics(diagnostics)
-    rows = []
-    tool_counts = collections.Counter[str]()
-    # The positions of the trajectories of each schema, by `NAMESPACE`; they
-    # are also the labels of their rows in `df`.
-    schema_rows = collections.defaultdict[str, list[int]](list)
-    for position, trajectory in enumerate(trajectories):
-      stats = TrajectoryStats.from_trajectory(
-          trajectory, diagnostics=diagnostics
-      )
-      tool_counts.update(stats.tool_call_names)
-      for namespace in stats.schema_stats:
-        schema_rows[namespace].append(position)
-      rows.append(stats.to_row())
-    active = tuple(d for d in diagnostics if d.NAMESPACE in schema_rows)
-    column_dtypes = dict(COLUMN_DTYPES)
-    for d in active:
-      for column, dtype in d.COLUMN_DTYPES.items():
-        column_dtypes[schema_column(d.NAMESPACE, column)] = dtype
-    # Built as `object` so that values reach their dtype unchanged: inference
-    # would first turn an integer column with a null into float64.
-    df = pd.DataFrame(rows, columns=list(column_dtypes), dtype=object).astype(
-        column_dtypes
-    )
-    active_rows = {
-        d.NAMESPACE: pd.Index(schema_rows[d.NAMESPACE]) for d in active
-    }
+    df, tool_counts, active_rows = _run_frame(trajectories, diagnostics)
     return cls(
         df=df,
         tool_counts=types.MappingProxyType(tool_counts),
@@ -620,7 +698,8 @@ class RunStats:
             d.NAMESPACE: d.summarize(
                 _columns_of(df, d, active_rows[d.NAMESPACE])
             )
-            for d in active
+            for d in diagnostics
+            if d.NAMESPACE in active_rows
         }),
         num_total_trajectories=(
             num_total_trajectories
@@ -866,3 +945,116 @@ def metadata_frame(
   return pd.DataFrame(rows, columns=list(dtypes), dtype=object).astype(
       dict(dtypes)
   )
+
+
+def group_key(
+    metadata: trajectory_lib.TrajectoryMetadata,
+    diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
+) -> str | None:
+  """Returns the key of the group of a trajectory, given its metadata.
+
+  Args:
+    metadata: The listed metadata of a trajectory of any schema, or the
+      trajectory itself.
+    diagnostics: The schema diagnostics that define groups (see
+      `SchemaDiagnostics.group_key`).
+
+  Returns:
+    The first group key that `diagnostics` give the trajectory, in the order
+    passed, or None if none does: the trajectory is then a group of one.
+  """
+  for d in diagnostics:
+    key = d.group_key(metadata)
+    if key is not None:
+      return key
+  return None
+
+
+def group_summaries(
+    group: Sequence[_Trajectory],
+    metrics: Mapping[str, trajectory_lib.TrajectoryMetrics | None],
+    *,
+    diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
+) -> dict[str, dict[str, Mapping[str, schema_diagnostics.JsonValue]]]:
+  """Returns the summaries of the group of some of its trajectories.
+
+  A trajectory's group is summarized by each of `diagnostics` that defines it:
+  each diagnostics of the trajectory's schema whose `group_key` gives it the
+  key of its group (the first key that `diagnostics` give it, see `group_key`).
+  Its `summarize_group` receives the trajectories of the group that it gives
+  that key, in order, as its run-level hooks receive a run (see
+  `RunStats.columns_of`), with rows labeled by their position in `group`.
+
+  Args:
+    group: The trajectories of one group, e.g. in store order: all those to
+      which `group_key` gives one key. No two of them may have the same ID.
+    metrics: The metrics of each trajectory of `group` to summarize, by
+      trajectory ID, or None for one that the store has no metrics for. A
+      trajectory without an ID cannot be summarized.
+    diagnostics: The schema diagnostics, which define the groups and summarize
+      them.
+
+  Returns:
+    For each trajectory ID of `metrics`, in order, the `summarize_group()`
+    result of each diagnostics that defines its group, by `NAMESPACE`.
+
+  Raises:
+    ValueError: If `group_key` does not give all the trajectories of `group`
+      one key, two of them have the same ID, or `metrics` has a key that is not
+      the ID of a trajectory of `group`.
+  """
+  keys = {group_key(trajectory, diagnostics) for trajectory in group}
+  if len(keys) != 1 or None in keys:
+    raise ValueError(
+        "The trajectories of a group must all have the same group key, not"
+        f" None; got {sorted(keys, key=repr)}."
+    )
+  (key,) = keys
+  # A trajectory without an ID is in the group, but `metrics` cannot name it.
+  id_counts = collections.Counter(
+      trajectory.trajectory_id
+      for trajectory in group
+      if trajectory.trajectory_id is not None
+  )
+  duplicates = [
+      trajectory_id for trajectory_id, count in id_counts.items() if count > 1
+  ]
+  if duplicates:
+    raise ValueError(
+        "The trajectories of a group must have distinct IDs; got"
+        f" {duplicates} more than once in the group {key!r}."
+    )
+  rows: dict[str, int] = {
+      trajectory.trajectory_id: row
+      for row, trajectory in enumerate(group)
+      if trajectory.trajectory_id is not None
+  }
+  unknown = [
+      trajectory_id for trajectory_id in metrics if trajectory_id not in rows
+  ]
+  if unknown:
+    raise ValueError(f"Trajectories {unknown} are not in the group {key!r}.")
+  df, _, schema_rows = _run_frame(group, diagnostics)
+  # The frame of the group that each active diagnostics summarizes, built once:
+  # the rows of its schema that it gives the key, labeled by their position in
+  # `group`.
+  frames: list[tuple[schema_diagnostics.SchemaDiagnostics, pd.DataFrame]] = []
+  for d in diagnostics:
+    if d.NAMESPACE in schema_rows:
+      keyed = [
+          row
+          for row in schema_rows[d.NAMESPACE]
+          if d.group_key(group[row]) == key
+      ]
+      frames.append((d, _columns_of(df, d, pd.Index(keyed))))
+  return {
+      trajectory_id: {
+          # A copy for each call, as a hook may change the frame it gets.
+          d.NAMESPACE: d.summarize_group(
+              frame.copy(), rows[trajectory_id], trajectory_metrics
+          )
+          for d, frame in frames
+          if rows[trajectory_id] in frame.index
+      }
+      for trajectory_id, trajectory_metrics in metrics.items()
+  }
