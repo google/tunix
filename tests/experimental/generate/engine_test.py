@@ -792,11 +792,11 @@ class ResetKVCachesTest(absltest.TestCase):
     outputs = engine.delete_kv_caches()
     self.assertEmpty(outputs)
     self.assertIsNone(engine._in_flight_step)  # pylint: disable=protected-access
-    for arr in engine._dp_coordinators[0].get_physical_pages().values():  # pylint: disable=protected-access
+    for arr in engine._model_runner.kv_caches.values():  # pylint: disable=protected-access
       self.assertTrue(arr.is_deleted())
 
     engine.reset_kv_caches()
-    for arr in engine._dp_coordinators[0].get_physical_pages().values():  # pylint: disable=protected-access
+    for arr in engine._model_runner.kv_caches.values():  # pylint: disable=protected-access
       self.assertFalse(arr.is_deleted())
 
     finished = drive(engine)
