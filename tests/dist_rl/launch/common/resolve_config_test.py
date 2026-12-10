@@ -867,8 +867,11 @@ weight_sync_config:
     ):
       resolve_config.initialize([*k8s, "cluster_config.k8s.preemptible=1"])
     for str_override in (
+        "kueue_queue_name=123",
         "priority_class=123",
         "service_account=true",
+        "otel_service_account=true",
+        "otel_kueue_queue_name=123",
         "cpu_nodepool=123",
         "head_nodepool=true",
     ):
@@ -883,6 +886,55 @@ weight_sync_config:
               "cluster_config.k8s.use_dynamic_slicing=true",
               f"cluster_config.k8s.{str_override}",
           ])
+    for bad_sa in (
+        "'bad sa'",
+        "'--kubeconfig=/tmp/evil'",
+        "BadSA",
+        "'[a]'",
+        "'sa\nfoo'",
+        "'.sa'",
+        "'sa.'",
+        "'a..b'",
+        "'a.-b'",
+        "a" * 254,
+    ):
+      with self.subTest(bad_sa=bad_sa):
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Invalid cluster_config\.k8s\.otel_service_account",
+        ):
+          resolve_config.initialize(
+              [*k8s, f"cluster_config.k8s.otel_service_account={bad_sa}"]
+          )
+    for queue_key in ("kueue_queue_name", "otel_kueue_queue_name"):
+      for bad_q in (
+          "'   '",
+          "'--flag'",
+          "'[a]'",
+          "'q\nfoo'",
+          "a" * 64,
+      ):
+        with self.subTest(queue_key=queue_key, bad_q=bad_q):
+          with self.assertRaisesRegex(
+              ValueError,
+              rf"Invalid cluster_config\.k8s\.{queue_key}",
+          ):
+            resolve_config.initialize(
+                [*k8s, f"cluster_config.k8s.{queue_key}={bad_q}"]
+            )
+    # Valid dotted DNS subdomain and boundary-length values (253 / 63) succeed.
+    resolve_config.initialize([
+        *k8s,
+        "cluster_config.k8s.otel_service_account=otel.collector",
+        "cluster_config.k8s.kueue_queue_name=queue.1_a",
+        "cluster_config.k8s.otel_kueue_queue_name=queue.1_a",
+    ])
+    resolve_config.initialize([
+        *k8s,
+        f"cluster_config.k8s.otel_service_account={'a' * 253}",
+        f"cluster_config.k8s.kueue_queue_name={'a' * 63}",
+        f"cluster_config.k8s.otel_kueue_queue_name={'a' * 63}",
+    ])
     with self.assertRaisesRegex(
         ValueError, "startup_retries must be an int >= 0"
     ):
@@ -994,17 +1046,23 @@ weight_sync_config:
     self.assertIn("export K8S_USE_DYNAMIC_SLICING=true\n", exports)
     self.assertIn("export K8S_HEAD_NODEPOOL=head-np\n", exports)
     self.assertIn("export K8S_HEAD_EXCLUDED_NODEPOOLS=''\n", exports)
+    self.assertIn("export K8S_OTEL_SERVICE_ACCOUNT=''\n", exports)
+    self.assertIn("export K8S_OTEL_KUEUE_QUEUE_NAME=''\n", exports)
     # `k8s.sh` omits the flag, so each template keeps its own default.
     self.assertIn("export K8S_TERMINATION_GRACE_SECONDS=''\n", exports)
     exports = resolve_config.render_bash_exports(
         resolve_config.initialize([
             *k8s,
             "cluster_config.k8s.head_excluded_nodepools=[cpu-np,sandbox-pool]",
+            "cluster_config.k8s.otel_service_account=otel-collector",
+            "cluster_config.k8s.otel_kueue_queue_name=default",
         ])
     )
     self.assertIn(
         "export K8S_HEAD_EXCLUDED_NODEPOOLS=cpu-np,sandbox-pool\n", exports
     )
+    self.assertIn("export K8S_OTEL_SERVICE_ACCOUNT=otel-collector\n", exports)
+    self.assertIn("export K8S_OTEL_KUEUE_QUEUE_NAME=default\n", exports)
 
   def test_orchestrator_choices_fail_loud(self):
     hp = resolve_config.initialize([

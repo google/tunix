@@ -501,6 +501,7 @@ start_otel() {
   if is_true "${OTEL_GOOGLECLOUD}"; then
     otel_gc_flag="--otel_googlecloud"
   fi
+  local otel_sa="${K8S_OTEL_SERVICE_ACCOUNT:-${K8S_SERVICE_ACCOUNT}}"
   if is_true "${DRY_RUN}"; then
     echo "kubectl create configmap ${K8S_OTEL_ID}-config -n ${K8S_NAMESPACE} --from-file=otel-collector.yaml=${YAML_DIR}/otel-collector.yaml"
   else
@@ -512,7 +513,8 @@ start_otel() {
     "${YAML_DIR}/jobset.otel.yaml" \
     --jobset_name="${K8S_OTEL_ID}" \
     --namespace="${K8S_NAMESPACE}" \
-    ${K8S_SERVICE_ACCOUNT:+--service_account="${K8S_SERVICE_ACCOUNT}"} \
+    ${otel_sa:+--service_account="${otel_sa}"} \
+    ${K8S_OTEL_KUEUE_QUEUE_NAME:+--queue_name="${K8S_OTEL_KUEUE_QUEUE_NAME}"} \
     --worker_container_port="${OTEL_PORT}" \
     "${otel_gc_flag}" \
     | apply_manifest

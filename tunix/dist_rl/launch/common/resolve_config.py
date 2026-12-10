@@ -855,8 +855,11 @@ _K8S_BOOL_KEYS: Final[tuple[str, ...]] = (
     "use_dynamic_slicing",
 )
 _K8S_STR_KEYS: Final[tuple[str, ...]] = (
+    "kueue_queue_name",
     "priority_class",
     "service_account",
+    "otel_service_account",
+    "otel_kueue_queue_name",
     "cpu_nodepool",
     "head_nodepool",
 )
@@ -887,6 +890,18 @@ def _validate_k8s_scalars(hp: cli_config.HyperParameters) -> None:
           f"cluster_config.k8s.{key} must be a {expected_type.__name__}, got"
           f" {k8s[key]!r}."
       )
+  yaml_generator.validate_k8s_dns_subdomain(
+      k8s["otel_service_account"],
+      field_name="cluster_config.k8s.otel_service_account",
+  )
+  yaml_generator.validate_k8s_label_value(
+      k8s["kueue_queue_name"],
+      field_name="cluster_config.k8s.kueue_queue_name",
+  )
+  yaml_generator.validate_k8s_label_value(
+      k8s["otel_kueue_queue_name"],
+      field_name="cluster_config.k8s.otel_kueue_queue_name",
+  )
   retries = k8s["startup_retries"]
   if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
     raise ValueError(
@@ -3328,6 +3343,8 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
       "K8S_ROLLOUT_ID": k8s["rollout_id"],
       "K8S_INFERENCE_ID": k8s["inference_id"],
       "K8S_OTEL_ID": k8s["otel_id"],
+      "K8S_OTEL_SERVICE_ACCOUNT": k8s["otel_service_account"],
+      "K8S_OTEL_KUEUE_QUEUE_NAME": k8s["otel_kueue_queue_name"],
       "K8S_CPU_MACHINE": k8s["cpu_machine"],
       "K8S_CPU_NODEPOOL": k8s["cpu_nodepool"],
       "K8S_CPU_MEMORY": memory["orchestrator"]["request"],
