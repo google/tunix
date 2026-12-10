@@ -31,11 +31,11 @@ Responsibilities:
 from __future__ import annotations
 
 import collections
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 import dataclasses
 from typing import Any
 
-import jax
+from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import utils
 import tunix.experimental.generate.tiered_page_pool as page_pool_lib
 
@@ -65,17 +65,19 @@ class SingleTypeKVCacheManager:
   def __init__(
       self,
       page_pool_config: page_pool_lib.TieredPagePoolConfig,
+      model_runner: model_runner_lib.ModelRunner,
       window_size: int | None = None,
   ):
     """Initializes the KV cache manager.
 
     Args:
       page_pool_config: The configuration for the KV caches' page pool.
+      model_runner: The model runner that owns the physical KV cache buffers.
       window_size: The size of the sliding window, or `None` for global
         attention.
     """
 
-    self._page_manager = page_pool_config.create_manager()
+    self._page_manager = page_pool_config.create_manager(model_runner)
     self._cache_names = page_pool_config.partition_keys
     self._request_to_pages: dict[str, list[Page | None]] = {}
 
@@ -99,10 +101,6 @@ class SingleTypeKVCacheManager:
   @property
   def window_size(self) -> int | None:
     return self._window_size
-
-  def get_physical_pages(self) -> dict[str, jax.Array]:
-    """Returns a mapping of cache ID to physical page arrays."""
-    return self._page_manager.physical_device_pages
 
   def get_page_idxs(self, request_id: str) -> list[int]:
     """Returns the physical device page indices for the given request.
@@ -144,10 +142,6 @@ class SingleTypeKVCacheManager:
 
     return result
 
-  def update_device_pool(self, new_pages: Mapping[str, jax.Array]) -> None:
-    """Updates the device pool in the page manager with new pages."""
-    self._page_manager.update_device_pool(new_pages)
-
   def reset_kv_caches(self) -> None:
     """Releases all requests and frees all cached device and host pages.
 
@@ -160,15 +154,6 @@ class SingleTypeKVCacheManager:
 
     self._free_pages(list(self._unreferenced_device_pages.keys()))
     self._free_pages(list(self._unreferenced_host_pages.keys()))
-
-  def delete_device_pool(self) -> None:
-    """Releases all cached pages and deletes physical device page buffers."""
-    self.reset_kv_caches()
-    self._page_manager.delete_device_pool()
-
-  def reallocate_device_pool(self) -> None:
-    """Reallocates physical device page buffers if they were deleted."""
-    self._page_manager.reallocate_device_pool()
 
   def _touch_page(self, page: Page | None) -> None:
     """Increments a page's reference count."""
