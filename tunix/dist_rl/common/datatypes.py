@@ -279,6 +279,23 @@ _FT_OFF_DEFAULT_POLL_RETRY_BUDGET_S = 300.0
 _FT_ON_DEFAULT_POLL_RETRY_BUDGET_S = 60.0
 
 
+def _validate_strict_int(
+    name: str,
+    value: Any,
+    *,
+    min_value: int,
+    allow_none: bool = False,
+) -> None:
+  """Validates that `value` is a non-bool int meeting `min_value`."""
+  if allow_none and value is None:
+    return
+  if isinstance(value, bool) or not isinstance(value, int):
+    expected = "an int or None" if allow_none else "an int"
+    raise TypeError(f"{name} must be {expected}, got {value!r}")
+  if value < min_value:
+    raise ValueError(f"{name} must be >= {min_value}, got {value}")
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class FaultToleranceConfig:
   """Configuration for worker fault tolerance.
@@ -298,14 +315,12 @@ class FaultToleranceConfig:
       Known limitations when `True`:
       weight_sync: `TaskSession` detects failures only on workers holding
         in-flight tasks, so a rollout worker that dies with none (after its last
-        delivery and before or during the next weight-sync round) is noticed
-        only by the next weight-sync round, which fails and aborts the program,
-        as with `enabled=False`. If the worker restarts and re-registers through
-        discovery before that round starts, it re-enters `REGISTERED` ->
-        `PENDING_WEIGHT_SYNC` and rejoins without failing the round (provided at
-        least one rollout worker is `ACTIVE` or `PENDING_WEIGHT_SYNC` when the
-        round starts). TODO(b/577214994): Add weight-sync fault tolerance after
-        the weight-sync redesign.
+        delivery and before the next weight-sync round) is noticed by
+        `WeightSyncCoordinator` during pre-quiesce setup, evicted, and retried
+        up to `max_weight_sync_retries` times. Mid-round failures during
+        `pre_weight_sync`, transfer, H2D, or `post_weight_sync` still fail the
+        round until mid-round recovery lands. TODO(b/577214994): Extend
+        weight-sync fault tolerance to mid-round phases and transfer failures.
       sampler_errors: Detects worker failures only via transport errors (e.g.
         process exit or unreachability). If the worker process stays up, a hung
         generation never returns (the first turn has no episode timeout) and
@@ -324,6 +339,13 @@ class FaultToleranceConfig:
       a task is re-dispatched only after its worker is evicted,
       `max_task_retries` also bounds the number of workers a single request can
       evict; defaults to `1`.
+    max_weight_sync_retries: Maximum number of times a pre-quiesce weight-sync
+      failure is retried after evicting failed destinations; defaults to `1`.
+      Applies regardless of `enabled`: when `enabled=False`, only unpromoted
+      `PENDING_WEIGHT_SYNC` destinations are evictable so a broken newcomer
+      cannot block `ACTIVE` workers, while any `ACTIVE` failure still aborts the
+      round. Failed evictable destinations are still evicted even when
+      `max_weight_sync_retries=0` or the retry budget is exhausted.
     poll_retry_budget_s: Optional override for the maximum wall-clock duration
       in seconds to retry transient `poll_responses` errors (and cap in-place
       `dispatch_task` retry backoff when `enabled=True`) on a rollout worker
@@ -375,6 +397,7 @@ class FaultToleranceConfig:
 
   enabled: bool = True
   max_task_retries: int = 1
+  max_weight_sync_retries: int = 1
   poll_retry_budget_s: float | None = None
   min_active_rollout_ratio: float | None = 0.5
   min_active_rollout_workers: int | None = None
@@ -385,6 +408,9 @@ class FaultToleranceConfig:
       raise ValueError(
           f"max_task_retries must be >= 0, got {self.max_task_retries}"
       )
+    _validate_strict_int(
+        "max_weight_sync_retries", self.max_weight_sync_retries, min_value=0
+    )
     if self.poll_retry_budget_s is not None and self.poll_retry_budget_s < 0.0:
       raise ValueError(
           f"poll_retry_budget_s must be >= 0, got {self.poll_retry_budget_s}"
@@ -396,25 +422,21 @@ class FaultToleranceConfig:
           "min_active_rollout_ratio must be in (0.0, 1.0], got"
           f" {self.min_active_rollout_ratio}"
       )
-    if self.min_active_rollout_workers is not None:
-      if isinstance(self.min_active_rollout_workers, bool) or not isinstance(
-          self.min_active_rollout_workers, int
-      ):
-        raise TypeError(
-            "min_active_rollout_workers must be an int or None, got"
-            f" {self.min_active_rollout_workers!r}"
-        )
-      if self.min_active_rollout_workers < 1:
-        raise ValueError(
-            "min_active_rollout_workers must be >= 1, got"
-            f" {self.min_active_rollout_workers}"
-        )
-      if self.min_active_rollout_ratio is not None:
-        raise ValueError(
-            "min_active_rollout_ratio and min_active_rollout_workers are"
-            " mutually exclusive; set min_active_rollout_ratio=None when"
-            " configuring min_active_rollout_workers."
-        )
+    _validate_strict_int(
+        "min_active_rollout_workers",
+        self.min_active_rollout_workers,
+        min_value=1,
+        allow_none=True,
+    )
+    if (
+        self.min_active_rollout_workers is not None
+        and self.min_active_rollout_ratio is not None
+    ):
+      raise ValueError(
+          "min_active_rollout_ratio and min_active_rollout_workers are"
+          " mutually exclusive; set min_active_rollout_ratio=None when"
+          " configuring min_active_rollout_workers."
+      )
     if (
         math.isnan(self.min_active_rollout_grace_s)
         or self.min_active_rollout_grace_s < 0.0

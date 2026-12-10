@@ -488,10 +488,13 @@ cluster_config:
   # Rollout worker fault tolerance (`FaultToleranceConfig`). When `enabled` is
   # false, `max_task_retries` resolves to 0, `min_active_rollout_ratio` is
   # ignored, and a null `poll_retry_budget_s` resolves to 300.0 s instead of
-  # 60.0 s.
+  # 60.0 s. `max_weight_sync_retries` applies regardless of `enabled`: when
+  # `enabled` is false, only unpromoted `PENDING_WEIGHT_SYNC` destinations are
+  # evictable while any `ACTIVE` failure still aborts the round.
   fault_tolerance:
     enabled: true
     max_task_retries: 1
+    max_weight_sync_retries: 1
     poll_retry_budget_s: null
     min_active_rollout_ratio: 0.5
     min_active_rollout_grace_s: 900.0

@@ -37,6 +37,7 @@ import struct
 import threading
 import time
 from typing import Any, Mapping, Sequence, TypedDict
+from urllib import parse as urllib_parse
 
 import numpy as np
 from tunix.dist_rl.common import datatypes
@@ -171,8 +172,8 @@ def _listener_ipv6_only(sock: socket.socket) -> bool:
     return True
 
 
-def _extract_auth_token(artifact_uri: str | None) -> str:
-  """Extracts and validates a basic weight sync capability token from `artifact_uri`."""
+def _parse_auth_uri(artifact_uri: str | None) -> tuple[str, str | None]:
+  """Extracts the auth token and optional staged `req_id` from `artifact_uri`."""
   if not isinstance(artifact_uri, str) or not artifact_uri.startswith(
       _AUTH_URI_PREFIX
   ):
@@ -180,9 +181,35 @@ def _extract_auth_token(artifact_uri: str | None) -> str:
         "WorkUnitMetadata.artifact_uri must start with"
         f" {_AUTH_URI_PREFIX!r}, got {artifact_uri!r}"
     )
-  token = artifact_uri[len(_AUTH_URI_PREFIX) :]
+  body = artifact_uri[len(_AUTH_URI_PREFIX) :]
+  staged_req_id: str | None = None
+  if "?" in body:
+    token, query = body.split("?", 1)
+    try:
+      params = urllib_parse.parse_qs(
+          query, keep_blank_values=True, strict_parsing=True
+      )
+    except ValueError as exc:
+      raise ValueError(
+          f"WorkUnitMetadata.artifact_uri has invalid query string: {query!r}"
+      ) from exc
+    if set(params) != {"req_id"} or len(params["req_id"]) != 1:
+      raise ValueError(
+          f"WorkUnitMetadata.artifact_uri has invalid query string: {query!r}"
+      )
+    staged_req_id = params["req_id"][0]
+    if not staged_req_id:
+      raise ValueError("WorkUnitMetadata.artifact_uri has empty staged req_id")
+  else:
+    token = body
   if not token:
     raise ValueError("WorkUnitMetadata.artifact_uri has empty auth token")
+  return token, staged_req_id
+
+
+def _extract_auth_token(artifact_uri: str | None) -> str:
+  """Extracts and validates a basic weight sync capability token from `artifact_uri`."""
+  token, _ = _parse_auth_uri(artifact_uri)
   return token
 
 
@@ -625,6 +652,10 @@ class BasicSourceExporter(_AuthenticatedTcpServer):
         job_name=self._job_name,
         data_replica_idx=0,
     )
+    # Carry the staging `req_id` in the source capability URI so retry rounds
+    # with a fresh coordinator `req_id` pull from this staged copy while
+    # pushing the retry round's `req_id` and generation to destinations.
+    staged_uri = f"{self.auth_uri}?req_id={urllib_parse.quote(req_id, safe='')}"
     return [
         weight_sync.WorkUnitMetadata(
             unit=unit,
@@ -632,7 +663,7 @@ class BasicSourceExporter(_AuthenticatedTcpServer):
             variables=tuple(variables),
             transport_mode="basic",
             use_ffi=False,
-            artifact_uri=self.auth_uri,
+            artifact_uri=staged_uri,
         )
     ]
 
@@ -860,7 +891,10 @@ class BasicWeightSyncHandler(weight_sync.WeightSyncHandler):
         )
 
       try:
-        src_token = _extract_auth_token(src_meta.artifact_uri)
+        src_token, staged_req_id = _parse_auth_uri(src_meta.artifact_uri)
+        # Sources without a staging key in `artifact_uri` (e.g. legacy callers
+        # passing bare `auth_uri`) stage under the transfer's `req_id`.
+        pull_req_id = staged_req_id or effective_req_id
         dst_targets: list[tuple[str, str]] = []
         for dst_id in dst_units:
           if dst_id not in self._units:
@@ -912,7 +946,7 @@ class BasicWeightSyncHandler(weight_sync.WeightSyncHandler):
           io_stack.callback(_shutdown_socket, src_sock)
           src_sock.settimeout(_SOCKET_IO_TIMEOUT_S)
           query_bytes = json.dumps(
-              {"req_id": effective_req_id, "auth_token": src_token}
+              {"req_id": pull_req_id, "auth_token": src_token}
           ).encode("utf-8")
           src_sock.sendall(struct.pack(">Q", len(query_bytes)))
           src_sock.sendall(query_bytes)
@@ -933,7 +967,7 @@ class BasicWeightSyncHandler(weight_sync.WeightSyncHandler):
                 success=False,
                 message=(
                     "Source exporter has no staged weights for req_id="
-                    f"{effective_req_id!r}"
+                    f"{pull_req_id!r}"
                 ),
             )
 
