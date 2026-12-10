@@ -146,7 +146,7 @@ def _add_bidirectional_mask(
   """Adds bidirectional mask to the attention mask."""
   q_block_indices = _make_block_mask_indices(bidirectional_mask)
   kv_block_indices = q_block_indices
-  attn_mask = attn_mask | (
+  attn_mask = attn_mask | (  # pyrefly: ignore[unsupported-operation]
       (kv_block_indices[:, None, :] == q_block_indices[..., None])  # pyrefly: ignore[bad-index]
       & (q_block_indices[..., None] > 0)  # pyrefly: ignore[bad-index]
   )
