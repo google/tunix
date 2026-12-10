@@ -209,6 +209,35 @@ class VanillaRolloutTest(parameterized.TestCase):
         _expected_tokens(list(range(1, 10)), offset=1.0),
     )
 
+  @parameterized.parameters(False, True)
+  def test_shared_model_updated_by_its_owner_after_cache_reset(
+      self, server_mode
+  ):
+    # The rollout runs the caller's module (RLEngine's SHARED placement): an
+    # optimizer step that updates that module (nnx.update) reaches the
+    # rollout, and after reinitialize_cache it generates from the new weights
+    # only.
+    model = testing_utils.PagedSumTransformer()
+    rollout = self.make_rollout(server_mode, transformer=model)
+    prompt = [' '.join(str(i) for i in range(1, 10))]
+    before = rollout.generate(prompt, _rollout_config())
+    self.assertEqual(
+        before.tokens[0].tolist(), _expected_tokens(list(range(1, 10)))
+    )
+
+    nnx.update(
+        model,
+        nnx.variables(testing_utils.PagedSumTransformer(offset=1.0), nnx.Param),
+    )
+    self.assertEqual(rollout.model().offset.value, jnp.float32(1.0))
+    rollout.reinitialize_cache()
+    fresh = rollout.generate(prompt, _rollout_config())
+
+    self.assertEqual(
+        fresh.tokens[0].tolist(),
+        _expected_tokens(list(range(1, 10)), offset=1.0),
+    )
+
   @parameterized.parameters(0.0, -0.1, 1.5)
   def test_invalid_rollout_hbm_utilization_raises(self, hbm_utilization):
     with self.assertRaisesRegex(

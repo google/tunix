@@ -24,8 +24,9 @@ import gc
 import itertools
 import operator
 import os
+import threading
 import time
-from typing import Any, Callable, Mapping, Sequence, cast
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence, cast
 
 from absl import logging
 import flax
@@ -121,6 +122,76 @@ def _profile_scope(
     profiler.maybe_deactivate(role_str, future_output=scope.future_output)
 
 
+class _HeldMode(threading.local):
+  """Per-thread lock mode: None, "shared" or "exclusive"."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.mode: Literal["shared", "exclusive"] | None = None
+
+
+class _SharedExclusiveLock:
+  """Many shared holders or one exclusive holder.
+
+  A thread waiting for exclusive access blocks new shared holders, so a
+  steady stream of rollout calls cannot starve training. Reentrant per thread:
+  a thread that already holds the lock in either mode passes through nested
+  acquisitions, except that a shared holder cannot upgrade to exclusive.
+  """
+
+  def __init__(self):
+    self._cond = threading.Condition()
+    self._shared = 0
+    self._exclusive = False
+    self._exclusive_waiting = 0
+    self._held = _HeldMode()
+
+  @contextlib.contextmanager
+  def shared(self) -> Iterator[None]:
+    if self._held.mode:
+      yield
+      return
+    with self._cond:
+      while self._exclusive or self._exclusive_waiting:
+        self._cond.wait()
+      self._shared += 1
+    self._held.mode = "shared"
+    try:
+      yield
+    finally:
+      self._held.mode = None
+      with self._cond:
+        self._shared -= 1
+        if not self._shared:
+          self._cond.notify_all()
+
+  @contextlib.contextmanager
+  def exclusive(self) -> Iterator[None]:
+    mode = self._held.mode
+    if mode == "exclusive":
+      yield
+      return
+    if mode == "shared":
+      raise RuntimeError("Cannot take the rollout lock exclusively while"
+                         " holding it shared.")
+    with self._cond:
+      self._exclusive_waiting += 1
+      try:
+        while self._exclusive or self._shared:
+          self._cond.wait()
+      finally:
+        self._exclusive_waiting -= 1
+      self._exclusive = True
+    self._held.mode = "exclusive"
+    try:
+      yield
+    finally:
+      self._held.mode = None
+      with self._cond:
+        self._exclusive = False
+        self._cond.notify_all()
+
+
 class RLEngine:
   """RLEngine."""
 
@@ -161,6 +232,12 @@ class RLEngine:
     self._weight_placement: WeightPlacement = self._get_weight_placement(
         self.train_actor
     )
+    # Rollout calls share it; training and weight changes take it
+    # exclusively. Only used with `WeightPlacement.SHARED`.
+    self._shared_weights_lock = _SharedExclusiveLock()
+    # Serializes `maybe_restore_rollout_for_generation` across rollout calls
+    # that hold the shared lock together.
+    self._restore_lock = threading.Lock()
     self._init_backbone_sharing_map(actor, reference)
     self._anchor_policy_state = None
 
@@ -305,7 +382,8 @@ class RLEngine:
     rollout shards weights differently from the actor (replicated over `'dp'`,
     sharded over `'tp'`), so it swaps a single copy with the actor, or keeps
     its own copy when weights are offloaded to the host or LoRA shares frozen
-    base weights with the reference model.
+    base weights with the reference model. A LoRA actor whose weights already
+    have the rollout shardings shares them with the rollout instead.
 
     Args:
       actor: The actor model.
@@ -335,17 +413,58 @@ class RLEngine:
               == set(rollout_mesh.devices.flatten().tolist())
           )
       )
-      if (
-          not same_devices
-          or self.cluster_config.offload_to_cpu
-          or sft_utils.is_lora_enabled(actor)
-      ):
+      if not same_devices or self.cluster_config.offload_to_cpu:
+        return WeightPlacement.SEPARATE
+      if sft_utils.is_lora_enabled(actor):
+        # Swapping would donate the frozen base the reference shares. When
+        # the actor's weights already have the rollout's shardings (e.g. one
+        # device, or a rollout mesh matching the actor's), the rollout runs
+        # the actor's own arrays, LoRA applied in the forward pass.
+        if self._has_vanilla_v2_rollout_shardings(actor):
+          return WeightPlacement.SHARED
         return WeightPlacement.SEPARATE
       return WeightPlacement.SWAPPED
     return (
         WeightPlacement.SHARED
         if actor_mesh == rollout_mesh
         else WeightPlacement.SEPARATE
+    )
+
+  def _has_vanilla_v2_rollout_shardings(self, actor: nnx.Module) -> bool:
+    """Returns whether all actor state has the rollout mesh shardings.
+
+    The rollout runs the whole module, so every variable counts, not only
+    `nnx.Param` (e.g. RNG keys and other non-parameter state). A variable whose
+    value is neither an array nor None makes this return False. Shardings are
+    compared with `is_equivalent_to`, which also requires the same device
+    order, so the actor's arrays (on the actor mesh) can be passed to the
+    engine's jitted steps next to arrays on the rollout mesh.
+
+    Args:
+      actor: The actor model.
+    """
+    rollout_mesh = self._create_vanilla_v2_sharding_mesh()
+    if rollout_mesh.empty:
+      return False
+    arrays = []
+    for path, variable in nnx.state(actor).flat_state():
+      value = variable.value if hasattr(variable, "value") else variable
+      if value is None:
+        continue
+      if not isinstance(value, jax.Array):
+        # E.g. an `nnx.Intermediate` tuple or a quantized array: not checked,
+        # so keep the rollout's own copy.
+        return False
+      arrays.append((path, variable))
+    state = nnx.State.from_flat_path(arrays)
+    rollout_shardings = reshard.get_shardings_on_mesh(
+        state, rollout_mesh, self._default_memory_kind
+    )
+    return all(
+        x.sharding.is_equivalent_to(sharding, x.ndim)
+        for x, sharding in zip(
+            jax.tree.leaves(state), jax.tree.leaves(rollout_shardings)
+        )
     )
 
   def _restore_resharded_rollout_weights(self) -> None:
@@ -365,6 +484,10 @@ class RLEngine:
 
   def release_rollout_for_training(self) -> None:
     """Releases colocated rollout HBM (KV cache and unshared weights) before training."""
+    with self._rollout_weights_guard(exclusive=True):
+      self._release_rollout_for_training()
+
+  def _release_rollout_for_training(self) -> None:
     if self._rollout_released_for_training:
       return
     if not self.is_colocated(Role.ACTOR, Role.ROLLOUT):
@@ -403,6 +526,12 @@ class RLEngine:
 
   def maybe_restore_rollout_for_generation(self) -> None:
     """Restores rollout KV cache (and weights if needed) if released for training."""
+    # Rollout calls holding the shared lock together may all get here; the
+    # first restores and the others see the flag cleared.
+    with self._rollout_weights_guard(), self._restore_lock:
+      self._maybe_restore_rollout_for_generation()
+
+  def _maybe_restore_rollout_for_generation(self) -> None:
     if not self._rollout_released_for_training:
       return
     if self._weight_placement is WeightPlacement.SWAPPED:
@@ -1109,23 +1238,84 @@ class RLEngine:
       release_rollout: bool = True,
   ):
     """Runs a training update step for the actor model."""
-    if release_rollout:
-      self.release_rollout_for_training()
+    with self._rollout_weights_guard(exclusive=True):
+      if release_rollout:
+        self.release_rollout_for_training()
+      train_steps_before = self.actor_trainer.train_steps
+      try:
+        with _profile_scope(
+            self, Role.ACTOR, future_output=self.actor_trainer.model
+        ):
+          with self._get_mesh_and_logical_axis_rules_cm(Role.ACTOR):
+            self._maybe_load_model_from_cpu(
+                self.actor_trainer.model, Role.ACTOR
+            )
+            with self._perf.span_group("actor_training"):
+              self.actor_trainer.train(train_ds, eval_ds, skip_jit)
+            self._maybe_offload_model_to_cpu(
+                self.actor_trainer.model, Role.ACTOR
+            )
+      except BaseException:
+        # train() may have raised after some optimizer steps. Do not let a
+        # failing cache reset mask the training error.
+        if self.actor_trainer.train_steps != train_steps_before:
+          try:
+            self._on_actor_weights_changed()
+          except Exception:  # pylint: disable=broad-exception-caught
+            logging.exception(
+                "Resetting the rollout KV cache after a failed actor update"
+                " also failed; re-raising the training error."
+            )
+        raise
+      if self.actor_trainer.train_steps != train_steps_before:
+        self._on_actor_weights_changed()
 
-    with _profile_scope(
-        self, Role.ACTOR, future_output=self.actor_trainer.model
+  @contextlib.contextmanager
+  def _rollout_weights_guard(self, exclusive: bool = False) -> Iterator[None]:
+    """Holds the shared-weights lock when the rollout runs the actor's arrays.
+
+    With `WeightPlacement.SHARED` an optimizer step changes the arrays the
+    rollout reads, and the step ends by resetting the rollout's KV cache. A
+    learner may generate while the actor trains (the agentic learner with
+    `off_policy_steps > 0`), so rollout calls hold the lock shared (they run
+    together) and training and other weight or KV changes hold it exclusively
+    (they wait for rollout calls in flight, and new ones wait for them).
+    Other placements do nothing.
+
+    Args:
+      exclusive: Whether to hold the lock exclusively.
+    """
+    if self._weight_placement is not WeightPlacement.SHARED:
+      yield
+      return
+    lock = self._shared_weights_lock
+    with lock.exclusive() if exclusive else lock.shared():
+      yield
+
+  def _on_actor_weights_changed(self) -> None:
+    """Discards rollout KV computed with weights the optimizer just replaced.
+
+    With `WeightPlacement.SHARED` the rollout runs the actor's own arrays, so
+    there is no `sync_weights` (learners skip it when the models share
+    weights) and nothing else tells the engine its weights changed: cached
+    prefixes (and the KV of any request in flight) would still hold keys and
+    values from the previous policy. Requests in flight re-prefill.
+    """
+    if (
+        self._weight_placement is WeightPlacement.SHARED
+        and not self._rollout_released_for_training
     ):
-      with self._get_mesh_and_logical_axis_rules_cm(Role.ACTOR):
-        self._maybe_load_model_from_cpu(self.actor_trainer.model, Role.ACTOR)
-        with self._perf.span_group("actor_training"):
-          self.actor_trainer.train(train_ds, eval_ds, skip_jit)
-        self._maybe_offload_model_to_cpu(self.actor_trainer.model, Role.ACTOR)
+      self.rollout.reinitialize_cache()
 
   def eval_actor(self, eval_ds: Any) -> Any:
     """Runs an explicit actor evaluation phase."""
     if eval_ds is None:
       return None
 
+    with self._rollout_weights_guard(exclusive=True):
+      return self._eval_actor(eval_ds)
+
+  def _eval_actor(self, eval_ds: Any) -> Any:
     self.release_rollout_for_training()
     with _profile_scope(
         self, Role.ACTOR, future_output=self.actor_trainer.model
@@ -1219,7 +1409,10 @@ class RLEngine:
       raise ValueError("Cannot generate from an empty list of prompts.")
     micro_batch_size = micro_batch_size or len(prompt_rows)
 
-    with self._get_mesh_and_logical_axis_rules_cm(Role.ROLLOUT) as (mesh, _):
+    with (
+        self._rollout_weights_guard(),
+        self._get_mesh_and_logical_axis_rules_cm(Role.ROLLOUT) as (mesh, _),
+    ):
       self.maybe_restore_rollout_for_generation()
       model = self.rollout.model()
       self._maybe_load_model_from_cpu(model, Role.ROLLOUT)
@@ -1464,7 +1657,10 @@ class RLEngine:
       raise ValueError("Cannot get old log probabilities from an empty batch.")
     micro_batch_size = micro_batch_size or batch_size
 
-    with self._get_mesh_and_logical_axis_rules_cm(Role.ROLLOUT):
+    with (
+        self._rollout_weights_guard(),
+        self._get_mesh_and_logical_axis_rules_cm(Role.ROLLOUT),
+    ):
       self.maybe_restore_rollout_for_generation()
       model = self.rollout.model()
       self._maybe_load_model_from_cpu(model, Role.ROLLOUT)
@@ -1626,6 +1822,10 @@ class RLEngine:
     Args:
       increment_global_steps: Whether this sync ends a global step.
     """
+    with self._rollout_weights_guard(exclusive=True):
+      self._sync_weights(increment_global_steps=increment_global_steps)
+
+  def _sync_weights(self, *, increment_global_steps: bool) -> None:
     if (
         jax.devices()
         and jax.default_backend() not in ["tpu", "gpu"]

@@ -1501,7 +1501,11 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
             self._rollout_sync_lock.release_weight_sync()
             logging.info("Sync lock released.")
         else:
+          # The rollout shares the actor's weights, so it already runs the
+          # updated policy; still bump the version so off-policy staleness
+          # filtering sees it.
           self.rl_engine.maybe_restore_rollout_for_generation()
+          self.policy_version += 1
           self.rl_engine.global_steps += 1
           try:
             with self.rl_engine.perf_v2.span(
