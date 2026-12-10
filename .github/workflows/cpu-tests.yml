@@ -149,6 +149,11 @@ jobs:
         run: |
           python -m pytest tests/cli/utils/ -v --tb=short
 
+      - name: Run GitHub review state tests
+        if: ${{ matrix.shard == 'agentic_and_utils' }}
+        run: |
+          python3 .github/scripts/gemini_review_state_test.py
+
       - name: Run shared mesh, topology, and OSS utility tests
         if: ${{ matrix.shard == 'agentic_and_utils' }}
         run: |
