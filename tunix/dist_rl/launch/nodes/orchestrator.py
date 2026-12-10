@@ -489,8 +489,8 @@ def required_workers(
 ) -> dict[datatypes.Role | str, int]:
   """Returns the minimum number of workers per role to wait for at startup.
 
-  The rollout count is `cluster_config.min_rollout_replicas` when set, or
-  `cluster_config.rollout_replicas` otherwise (one on `target: local`). Any
+  The rollout count is `cluster_config.startup_min_rollout_replicas` when set,
+  or `cluster_config.rollout_replicas` otherwise (one on `target: local`). Any
   remaining rollout replicas register in the background after startup begins.
   The reference inference worker is only needed for a KL penalty
   (`agentic_grpo_config.beta != 0`). An evaluation (`run_mode: eval`) needs
@@ -503,8 +503,6 @@ def required_workers(
     The minimum worker count per role.
   """
   cluster = hp.config_mapping("cluster_config")
-  num_rollouts = int(cluster["rollout_replicas"])
-  min_rollouts = cluster["min_rollout_replicas"]
   beta = float(hp.config_mapping("agentic_grpo_config")["beta"])
   if hp.config["run_mode"] == "eval":
     num_actors = num_references = 0
@@ -513,11 +511,27 @@ def required_workers(
     num_references = 1 if beta != 0.0 else 0
   return {
       datatypes.Role.ACTOR: num_actors,
-      datatypes.Role.ROLLOUT: (
-          int(min_rollouts) if min_rollouts is not None else num_rollouts
-      ),
+      datatypes.Role.ROLLOUT: resolve_config.startup_rollout_quorum(cluster),
       datatypes.Role.REFERENCE: num_references,
   }
+
+
+def fault_tolerance_config(
+    hp: resolve_config.DistHyperParameters,
+) -> datatypes.FaultToleranceConfig:
+  """Builds `FaultToleranceConfig` from a resolved `DistHyperParameters`."""
+  ft = hp.config_mapping("cluster_config")["fault_tolerance"]
+  budget = ft["poll_retry_budget_s"]
+  min_workers = ft["min_active_rollout_workers"]
+  return datatypes.FaultToleranceConfig(
+      enabled=bool(ft["enabled"]),
+      max_task_retries=int(ft["max_task_retries"]),
+      poll_retry_budget_s=None if budget is None else float(budget),
+      min_active_rollout_workers=(
+          None if min_workers == 0 else int(min_workers)
+      ),
+      min_active_rollout_grace_s=float(ft["min_active_rollout_grace_s"]),
+  )
 
 
 def create_cluster(
@@ -526,21 +540,12 @@ def create_cluster(
     weight_sync_timeouts: weight_sync_coordinator.PhaseTimeouts,
 ) -> cluster_orchestrator.ClusterOrchestrator:
   """Creates the `ClusterOrchestrator`; the workers register in `run_program`."""
-  ft = hp.config_mapping("cluster_config")["fault_tolerance"]
   ws = hp.config_mapping("weight_sync_config")
-  budget = ft["poll_retry_budget_s"]
-  ratio = ft["min_active_rollout_ratio"]
   return cluster_orchestrator.ClusterOrchestrator(
       weight_sync_mode=_weight_sync_mode(hp).value,
       trajectory_store_config=node_utils.trajectory_store_config(hp),
       weight_sync_timeouts=weight_sync_timeouts,
-      fault_tolerance_config=datatypes.FaultToleranceConfig(
-          enabled=bool(ft["enabled"]),
-          max_task_retries=int(ft["max_task_retries"]),
-          poll_retry_budget_s=None if budget is None else float(budget),
-          min_active_rollout_ratio=None if ratio is None else float(ratio),
-          min_active_rollout_grace_s=float(ft["min_active_rollout_grace_s"]),
-      ),
+      fault_tolerance_config=fault_tolerance_config(hp),
       weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
   )
 

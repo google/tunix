@@ -294,8 +294,7 @@ class FaultToleranceConfig:
       in-flight tasks (`ft/rollout/task_retries_total` counts both cross-worker
       re-dispatches and in-place retry probes/resends). When `False`, fault
       tolerance is disabled (`effective_max_task_retries` is `0` and
-      `min_active_rollout_ratio` / `min_active_rollout_workers` are ignored).
-      Known limitations when `True`:
+      `min_active_rollout_workers` is ignored). Known limitations when `True`:
       weight_sync: `TaskSession` detects failures only on workers holding
         in-flight tasks, so a rollout worker that dies with none (after its last
         delivery and before or during the next weight-sync round) is noticed
@@ -315,7 +314,7 @@ class FaultToleranceConfig:
       live_evicted_workers: Rollout workers register with discovery only once at
         startup, so a live worker evicted after exhausting its retry budget does
         not rejoin (sustained pool shrink is bounded by
-        `min_active_rollout_ratio` and `min_active_rollout_workers`).
+        `min_active_rollout_workers`).
       poison_prompts: A prompt that deterministically crashes workers evicts up
         to `max_task_retries + 1` workers before surfacing the terminal error
         and aborting the program (as with `enabled=False`).
@@ -332,24 +331,11 @@ class FaultToleranceConfig:
       resolves to `60.0` when `enabled=True` (gRPC keepalive ~30s plus margin;
       bounds step stall when a pod is rescheduled to a new IP) and `300.0` when
       `enabled=False` (matching `TaskSession`'s standalone default budget).
-    min_active_rollout_ratio: Minimum ratio of currently `ACTIVE` rollout
-      workers to the peak `ACTIVE` rollout worker count observed since startup,
-      in `(0.0, 1.0]`, or `None` to disable the capacity-floor guardrail;
-      defaults to `0.5`. When `enabled=True` and set, `FaultToleranceManager`
-      raises `RolloutCapacityError` once `active / peak_active <
-      min_active_rollout_ratio` (strictly below; e.g. `1 / 2` and `2 / 4` at
-      `0.5` do not trigger) continuously for at least
-      `min_active_rollout_grace_s` seconds after the first rollout worker has
-      reached `ACTIVE`. Ignored when `enabled=False`.
     min_active_rollout_workers: Minimum absolute number of currently `ACTIVE`
       rollout workers (`>= 1`), or `None` (default) to disable the absolute
-      worker-count guardrail. Mutually exclusive with
-      `min_active_rollout_ratio`: callers must set
-      `min_active_rollout_ratio=None` when configuring
-      `min_active_rollout_workers`. Intended for elastic/autoscaled rollout
-      pools where planned scale-in below `peak * ratio` is expected, while still
-      aborting if active rollout capacity drops below the configured minimum
-      replica count. When `enabled=True` and set, `FaultToleranceManager` raises
+      worker-count guardrail (the launcher derives a default from
+      `rollout_replicas` and `startup_min_rollout_replicas`). When
+      `enabled=True` and set, `FaultToleranceManager` raises
       `RolloutCapacityError` once `active < min_active_rollout_workers`
       (strictly below; e.g. `1` at `1` does not trigger) continuously for at
       least `min_active_rollout_grace_s` seconds after the first rollout worker
@@ -361,22 +347,21 @@ class FaultToleranceConfig:
       default `900.0`) that active rollout capacity may remain below its floor
       before `RolloutCapacityError` is raised, allowing crashed workers time to
       restart and rejoin. When `enabled=True`, this grace applies to
-      `min_active_rollout_ratio`, `min_active_rollout_workers`, and any Relay
-      staging-slot floor installed via
-      `DistributedRLEngine.configure_staging_liveness` (during a staging
+      `min_active_rollout_workers` and any Relay staging-slot floor installed
+      via `DistributedRLEngine.configure_staging_liveness` (during a staging
       shortfall, surviving rollout workers may block in
       `RolloutStagingBuffer.reserve()` until capacity recovers or grace elapses;
-      when `enabled=False`, staging-slot shortfalls fail fast). All timers start
-      immediately on worker eviction and are checked at `DistributedRLEngine`
-      construction, after each `poll_rollouts()`, and after `sync_weights()`
-      promotion, so `RolloutCapacityError` surfaces on the first poll or
-      weight-sync boundary once `min_active_rollout_grace_s` has elapsed.
+      when `enabled=False`, staging-slot shortfalls fail fast). Both timers
+      start immediately on worker eviction and are checked at
+      `DistributedRLEngine` construction, after each `poll_rollouts()`, and
+      after `sync_weights()` promotion, so `RolloutCapacityError` surfaces on
+      the first poll or weight-sync boundary once `min_active_rollout_grace_s`
+      has elapsed.
   """
 
   enabled: bool = True
   max_task_retries: int = 1
   poll_retry_budget_s: float | None = None
-  min_active_rollout_ratio: float | None = 0.5
   min_active_rollout_workers: int | None = None
   min_active_rollout_grace_s: float = 900.0
 
@@ -388,13 +373,6 @@ class FaultToleranceConfig:
     if self.poll_retry_budget_s is not None and self.poll_retry_budget_s < 0.0:
       raise ValueError(
           f"poll_retry_budget_s must be >= 0, got {self.poll_retry_budget_s}"
-      )
-    if self.min_active_rollout_ratio is not None and not (
-        0.0 < self.min_active_rollout_ratio <= 1.0
-    ):
-      raise ValueError(
-          "min_active_rollout_ratio must be in (0.0, 1.0], got"
-          f" {self.min_active_rollout_ratio}"
       )
     if self.min_active_rollout_workers is not None:
       if isinstance(self.min_active_rollout_workers, bool) or not isinstance(
@@ -408,12 +386,6 @@ class FaultToleranceConfig:
         raise ValueError(
             "min_active_rollout_workers must be >= 1, got"
             f" {self.min_active_rollout_workers}"
-        )
-      if self.min_active_rollout_ratio is not None:
-        raise ValueError(
-            "min_active_rollout_ratio and min_active_rollout_workers are"
-            " mutually exclusive; set min_active_rollout_ratio=None when"
-            " configuring min_active_rollout_workers."
         )
     if (
         math.isnan(self.min_active_rollout_grace_s)

@@ -371,7 +371,6 @@ class WireSerializationTest(absltest.TestCase):
     self.assertTrue(cfg.enabled)
     self.assertEqual(cfg.max_task_retries, 1)
     self.assertIsNone(cfg.poll_retry_budget_s)
-    self.assertEqual(cfg.min_active_rollout_ratio, 0.5)
     self.assertIsNone(cfg.min_active_rollout_workers)
     self.assertEqual(cfg.min_active_rollout_grace_s, 900.0)
     self.assertEqual(cfg.effective_max_task_retries, 1)
@@ -379,31 +378,18 @@ class WireSerializationTest(absltest.TestCase):
 
     custom_enabled_cfg = datatypes.FaultToleranceConfig(
         enabled=True,
-        min_active_rollout_ratio=0.75,
+        min_active_rollout_workers=2,
         min_active_rollout_grace_s=0.0,
     )
     self.assertTrue(custom_enabled_cfg.enabled)
     self.assertEqual(custom_enabled_cfg.effective_max_task_retries, 1)
     self.assertEqual(custom_enabled_cfg.effective_poll_retry_budget_s, 60.0)
-    self.assertEqual(custom_enabled_cfg.min_active_rollout_ratio, 0.75)
-    self.assertIsNone(custom_enabled_cfg.min_active_rollout_workers)
+    self.assertEqual(custom_enabled_cfg.min_active_rollout_workers, 2)
     self.assertEqual(custom_enabled_cfg.min_active_rollout_grace_s, 0.0)
 
-    no_guardrail_cfg = datatypes.FaultToleranceConfig(
-        min_active_rollout_ratio=None
-    )
-    self.assertIsNone(no_guardrail_cfg.min_active_rollout_ratio)
-
-    full_ratio_cfg = datatypes.FaultToleranceConfig(
-        min_active_rollout_ratio=1.0
-    )
-    self.assertEqual(full_ratio_cfg.min_active_rollout_ratio, 1.0)
-
     elastic_workers_cfg = datatypes.FaultToleranceConfig(
-        min_active_rollout_ratio=None,
         min_active_rollout_workers=1,
     )
-    self.assertIsNone(elastic_workers_cfg.min_active_rollout_ratio)
     self.assertEqual(elastic_workers_cfg.min_active_rollout_workers, 1)
 
     disabled_default_budget = dataclasses.replace(cfg, enabled=False)
@@ -429,20 +415,12 @@ class WireSerializationTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "poll_retry_budget_s must be >= 0"):
       datatypes.FaultToleranceConfig(poll_retry_budget_s=-5.0)
 
-    for bad_ratio in (0.0, -0.1, 1.01, float("nan"), float("inf")):
-      with self.subTest(bad_ratio=bad_ratio):
-        with self.assertRaisesRegex(
-            ValueError, r"min_active_rollout_ratio must be in \(0\.0, 1\.0\]"
-        ):
-          datatypes.FaultToleranceConfig(min_active_rollout_ratio=bad_ratio)
-
     for bad_workers in (True, False, 1.5, "2"):
       with self.subTest(bad_workers=bad_workers):
         with self.assertRaisesRegex(
             TypeError, "min_active_rollout_workers must be an int or None"
         ):
           datatypes.FaultToleranceConfig(
-              min_active_rollout_ratio=None,
               min_active_rollout_workers=bad_workers,  # pyrefly: ignore[bad-argument-type]
           )
 
@@ -452,24 +430,8 @@ class WireSerializationTest(absltest.TestCase):
             ValueError, "min_active_rollout_workers must be >= 1"
         ):
           datatypes.FaultToleranceConfig(
-              min_active_rollout_ratio=None,
               min_active_rollout_workers=bad_workers,
           )
-
-    with self.assertRaisesRegex(
-        ValueError,
-        "mutually exclusive.*min_active_rollout_ratio=None",
-    ):
-      datatypes.FaultToleranceConfig(min_active_rollout_workers=1)
-
-    with self.assertRaisesRegex(
-        ValueError,
-        "mutually exclusive.*min_active_rollout_ratio=None",
-    ):
-      datatypes.FaultToleranceConfig(
-          min_active_rollout_ratio=0.5,
-          min_active_rollout_workers=2,
-      )
 
     for bad_grace in (-0.1, float("-inf"), float("nan")):
       with self.subTest(bad_grace=bad_grace):

@@ -520,7 +520,7 @@ class OrchestratorRelayIntegrationTest(parameterized.TestCase):
         response_tokens_per_turn=8,
         fault_tolerance_config=datatypes.FaultToleranceConfig(
             enabled=True,
-            min_active_rollout_ratio=0.5,
+            min_active_rollout_workers=1,
             min_active_rollout_grace_s=30.0,
             max_task_retries=1,
             poll_retry_budget_s=0.0,
@@ -610,7 +610,7 @@ class OrchestratorRelayIntegrationTest(parameterized.TestCase):
         response_tokens_per_turn=8,
         fault_tolerance_config=datatypes.FaultToleranceConfig(
             enabled=True,
-            min_active_rollout_ratio=0.5,
+            min_active_rollout_workers=1,
             min_active_rollout_grace_s=30.0,
             max_task_retries=1,
         ),
@@ -744,7 +744,7 @@ class OrchestratorRelayIntegrationTest(parameterized.TestCase):
         response_tokens_per_turn=8,
         fault_tolerance_config=datatypes.FaultToleranceConfig(
             enabled=True,
-            min_active_rollout_ratio=0.5,
+            min_active_rollout_workers=1,
             min_active_rollout_grace_s=30.0,
             max_task_retries=1,
         ),

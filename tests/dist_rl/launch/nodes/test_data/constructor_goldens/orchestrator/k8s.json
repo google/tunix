@@ -108,7 +108,7 @@
           "enabled": true,
           "max_task_retries": 1,
           "min_active_rollout_grace_s": 900.0,
-          "min_active_rollout_ratio": 0.5,
+          "min_active_rollout_workers": 1,
           "poll_retry_budget_s": null
         }
       }

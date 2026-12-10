@@ -103,16 +103,17 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
   def test_elastic_min_rollout_startup_promotes_late_initial_replica(
       self,
   ) -> None:
-    # Starts training once `M=1` rollout replica is up (`min_rollout_replicas=1`
-    # out of `N=2`) with strict `min_active_rollout_ratio=1.0` and zero grace:
-    # `peak_active` starts at 1 (no false capacity abort before replica 2 joins)
-    # and ratchets up to 2 once replica 2 finishes background bring-up and
+    # Starts training once `M=1` rollout replica is up
+    # (`startup_min_rollout_replicas=1` out of `N=2`) with
+    # `min_active_rollout_workers=1` (matching the startup quorum, so no false
+    # capacity abort fires before replica 2 joins) and zero grace; `peak_active`
+    # ratchets from 1 to 2 once replica 2 finishes background bring-up and
     # receives step 1's weight sync.
     with fake_cluster.FakeClusterHarness(
         num_rollout_workers=1,
         fault_tolerance_config=datatypes.FaultToleranceConfig(
             enabled=True,
-            min_active_rollout_ratio=1.0,
+            min_active_rollout_workers=1,
             min_active_rollout_grace_s=0.0,
         ),
     ) as harness:
@@ -668,7 +669,7 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
             enabled=True,
             max_task_retries=1,
             poll_retry_budget_s=0.05,
-            min_active_rollout_ratio=1.0,
+            min_active_rollout_workers=2,
             min_active_rollout_grace_s=0.2,
         ),
     ) as harness:
@@ -719,7 +720,7 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
 
       with self.assertRaisesRegex(
           fault_tolerance_manager.RolloutCapacityError,
-          r"1/2 active \(0\.500 < 1\.000\)",
+          r"1 < 2 active",
       ):
         future.result(timeout=30.0)
       self.assertTrue(future.done())
@@ -734,7 +735,7 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
             enabled=True,
             max_task_retries=1,
             poll_retry_budget_s=0.05,
-            min_active_rollout_ratio=1.0,
+            min_active_rollout_workers=2,
             min_active_rollout_grace_s=15.0,
         ),
     ) as harness:

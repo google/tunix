@@ -1461,7 +1461,7 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
         registry,
         config=datatypes.FaultToleranceConfig(
             enabled=True,
-            min_active_rollout_ratio=0.75,
+            min_active_rollout_workers=2,
             min_active_rollout_grace_s=60.0,
         ),
     )
@@ -1493,7 +1493,7 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
           otel_testing.points_by_attr(
               points, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
           ),
-          {"active_ratio": 0.0, "min_workers": 0.0, "staging_slots": 0.0},
+          {"min_workers": 0.0, "staging_slots": 0.0},
       )
       events = otel_testing.points_by_attr(
           points, otel_registry.FT_EVENTS_SPEC, "event"
@@ -1503,7 +1503,7 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
       self.assertEqual(events["stale_response"], 4.0)
       self.assertEqual(events["evicted_release_skip"], 2.0)
 
-      # Dropping active-1 breaches ratio (0.5 < 0.75) and slots (10 < 20).
+      # Dropping active-1 breaches min_workers (1 < 2) and slots (10 < 20).
       registry.unregister("active-1")
       ftm.check_rollout_capacity()
       now[0] = 117.5
@@ -1515,7 +1515,7 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
           otel_testing.points_by_attr(
               degraded, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
           ),
-          {"active_ratio": 17.5, "min_workers": 0.0, "staging_slots": 17.5},
+          {"min_workers": 17.5, "staging_slots": 17.5},
       )
 
       # Promoting pending-0 restores capacity and resets all degraded timers.
@@ -1528,7 +1528,7 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
           otel_testing.points_by_attr(
               recovered, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
           ),
-          {"active_ratio": 0.0, "min_workers": 0.0, "staging_slots": 0.0},
+          {"min_workers": 0.0, "staging_slots": 0.0},
       )
 
     emitter.close()
@@ -1536,42 +1536,6 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
     self.assertEmpty(
         otel_testing.collect_metric_kinds_and_points(self.reader)[1]
     )
-
-    # Verify reason="min_workers" emission when min_active_rollout_workers is
-    # configured (mutually exclusive with min_active_rollout_ratio).
-    min_workers_ftm = fault_tolerance_manager.FaultToleranceManager(
-        registry,
-        config=datatypes.FaultToleranceConfig(
-            enabled=True,
-            min_active_rollout_ratio=None,
-            min_active_rollout_workers=2,
-            min_active_rollout_grace_s=60.0,
-        ),
-    )
-    min_workers_emitter = otel_metrics.FaultToleranceOtelMetrics(
-        lambda: {
-            **min_workers_ftm.metrics(rollout_session=mock_session),
-            "ft/rollout/evicted_release_skips_total": 0.0,
-        },
-        meter_provider=self.provider,
-    )
-    self.addCleanup(min_workers_emitter.close)
-    with mock.patch.object(
-        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
-    ):
-      now[0] = 200.0
-      min_workers_ftm.check_rollout_capacity()  # 2 active >= 2
-      registry.unregister("pending-0")
-      min_workers_ftm.check_rollout_capacity()  # 1 active < 2 at t=200
-      now[0] = 212.5
-      _, mw_degraded = otel_testing.collect_metric_kinds_and_points(self.reader)
-      self.assertEqual(
-          otel_testing.points_by_attr(
-              mw_degraded, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
-          ),
-          {"active_ratio": 0.0, "min_workers": 12.5, "staging_slots": 0.0},
-      )
-    min_workers_emitter.close()
 
   @parameterized.named_parameters(
       dict(testcase_name="shutdown_stops_workers", stop_workers=True),
@@ -1603,7 +1567,7 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
         otel_testing.points_by_attr(
             pre_points, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
         ),
-        {"active_ratio": 0.0, "min_workers": 0.0, "staging_slots": 0.0},
+        {"min_workers": 0.0, "staging_slots": 0.0},
     )
     self.assertEqual(
         otel_testing.points_by_attr(

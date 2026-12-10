@@ -63,7 +63,6 @@ FT_FLEET_KEYS: tuple[tuple[str, str], ...] = (
 )
 FT_ACTIVE_RATIO_KEY = "ft/fleet/rollout_active_ratio"
 FT_DEGRADED_KEYS: tuple[tuple[str, str], ...] = (
-    ("active_ratio", "ft/fleet/degraded_sec/active_ratio"),
     ("min_workers", "ft/fleet/degraded_sec/min_workers"),
     ("staging_slots", "ft/fleet/degraded_sec/staging_slots"),
 )
