@@ -24,6 +24,7 @@ import types
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from etils import epath
 import numpy as np
 from opentelemetry.sdk import _logs as sdk_logs
@@ -37,17 +38,18 @@ from tunix.dist_rl.common import lineage
 from tunix.dist_rl.common import lineage_otel
 from tunix.dist_rl.common import otel_jsonl_exporter
 from tunix.dist_rl.common import registry
-from tunix.dist_rl.common import test_utils as mocks
-from tunix.dist_rl.testing import otel_testing
+from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import otel_metrics
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import rollout_worker
+from tunix.tests.rl import otel_testing
+from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import file_store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 
 
-class RolloutWorkerTest(absltest.TestCase):
+class RolloutWorkerTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -440,6 +442,259 @@ class RolloutWorkerTest(absltest.TestCase):
             "policy_version": 0,
         },
     )
+
+  def _tracker_report_at(
+      self,
+      phase: str | None,
+      *,
+      req_id: str = "wsync-v1-r0",
+      uuid: int = 1,
+      policy_version: int = 1,
+  ) -> dict[str, object]:
+    """Builds a real `WorkerRoundTracker.report()` at `phase` (or unopened)."""
+    tracker = weight_sync_coordinator.WorkerRoundTracker()
+    if phase is None:
+      return tracker.report()
+    req = datatypes.WeightSyncRequest(
+        controller_id="c",
+        policy_version=policy_version,
+        extra_config={"req_id": req_id, "uuid": uuid},
+    )
+    if phase == "aborted":
+      # Exercises the abort-before-pre opening path on a fresh tracker.
+      tracker.admit(req, "aborted")
+      tracker.complete(req, "aborted")
+    else:
+      tracker.admit(req, "prepared")
+      if phase != "idle":
+        for step in ("prepared", "h2d_done", "committed"):
+          tracker.admit(req, step)
+          tracker.complete(req, step)
+          if step == phase:
+            break
+    return tracker.report()
+
+  def _pre_with_round_tracker_on(self, tracker_report, request):
+    """Runs pre on a fresh worker whose sampler reports `tracker_report`.
+
+    Args:
+      tracker_report: The report the sampler's round tracker returns.
+      request: The pre's weight sync request.
+
+    Returns:
+      `(outcome, worker, manager_pre, otel_pre_start, admission_open)`: what
+      pre returned or raised, the fresh worker, spies on
+      `RolloutManager.pre_weight_sync` and OTel pre start recording, and
+      whether admission is open after pre.
+    """
+    worker = _worker()
+
+    async def _run():
+      await worker.bind_weight_sync()
+      traffic = worker.manager._traffic  # pylint: disable=protected-access
+      with (
+          mock.patch.object(
+              worker.manager.sampler,
+              "get_weight_sync_status",
+              new=mock.AsyncMock(return_value=tracker_report),
+              create=True,
+          ),
+          mock.patch.object(
+              worker.manager,
+              "pre_weight_sync",
+              wraps=worker.manager.pre_weight_sync,
+          ) as manager_pre,
+          mock.patch.object(
+              worker._otel,  # pylint: disable=protected-access
+              "record_pre_weight_sync_start",
+              wraps=worker._otel.record_pre_weight_sync_start,  # pylint: disable=protected-access
+          ) as otel_pre_start,
+      ):
+        try:
+          outcome = await worker.pre_weight_sync(request)
+        except RuntimeError as e:
+          outcome = e
+      return (
+          outcome,
+          worker,
+          manager_pre,
+          otel_pre_start,
+          traffic.is_admission_open(),
+      )
+
+    return asyncio.run(_run())
+
+  @parameterized.named_parameters(
+      (
+          "older_round_far",
+          "committed",
+          {"req_id": "wsync-v1-r0", "uuid": 1},
+          "stale",
+      ),
+      (
+          "older_round_boundary",
+          "committed",
+          {"req_id": "wsync-v19-r0", "uuid": 19},
+          "stale",
+      ),
+      (
+          "reused_uuid",
+          "committed",
+          {"req_id": "wsync-v20-r9", "uuid": 20},
+          "reused uuid",
+      ),
+      (
+          "aborted_same_round",
+          "aborted",
+          {"req_id": "wsync-v20-r0", "uuid": 20},
+          "aborted",
+      ),
+  )
+  def test_stale_pre_is_rejected_before_quiescing(
+      self, tracker_phase, extra, expected_msg
+  ):
+    tracker_report = self._tracker_report_at(
+        tracker_phase, req_id="wsync-v20-r0", uuid=20, policy_version=20
+    )
+    request = datatypes.WeightSyncRequest(
+        controller_id="c", policy_version=1, extra_config=extra
+    )
+    outcome, worker, manager_pre, otel_pre_start, admission_open = (
+        self._pre_with_round_tracker_on(tracker_report, request)
+    )
+    self.assertIsInstance(outcome, RuntimeError)
+    self.assertIn("pre_weight_sync", str(outcome))
+    self.assertIn(expected_msg, str(outcome))
+    manager_pre.assert_not_called()
+    otel_pre_start.assert_not_called()
+    self.assertTrue(admission_open)
+    self.assertEqual(worker.state, datatypes.WorkerState.READY)
+
+  @parameterized.named_parameters(
+      ("prepared", "prepared"),
+      ("h2d_done", "h2d_done"),
+      ("committed", "committed"),
+  )
+  def test_duplicate_pre_for_started_round_is_noop(self, phase):
+    request = datatypes.WeightSyncRequest(
+        controller_id="c",
+        policy_version=1,
+        extra_config={"req_id": "wsync-v1-r0", "uuid": 1},
+    )
+    tracker_report = self._tracker_report_at(
+        phase, req_id="wsync-v1-r0", uuid=1, policy_version=1
+    )
+    outcome, worker, manager_pre, otel_pre_start, admission_open = (
+        self._pre_with_round_tracker_on(tracker_report, request)
+    )
+    self.assertIs(outcome, True)
+    manager_pre.assert_not_called()
+    otel_pre_start.assert_not_called()
+    self.assertTrue(admission_open)
+    self.assertEqual(worker.state, datatypes.WorkerState.READY)
+
+  @parameterized.named_parameters(
+      (
+          "newer_round",
+          "committed",
+          "wsync-v1-r0",
+          1,
+          1,
+          {"req_id": "wsync-v2-r0", "uuid": 2},
+      ),
+      (
+          "newer_round_after_aborted",
+          "aborted",
+          "wsync-v1-r0",
+          1,
+          1,
+          {"req_id": "wsync-v2-r0", "uuid": 2},
+      ),
+      (
+          "same_round_still_idle",
+          "idle",
+          "wsync-v1-r0",
+          1,
+          1,
+          {"req_id": "wsync-v1-r0", "uuid": 1},
+      ),
+      (
+          "unopened_tracker",
+          None,
+          "wsync-v1-r0",
+          1,
+          1,
+          {"req_id": "wsync-v1-r0", "uuid": 1},
+      ),
+      (
+          "unkeyed_request",
+          "committed",
+          "wsync-v5-r0",
+          5,
+          5,
+          {},
+      ),
+      (
+          "extra_config_none",
+          "committed",
+          "wsync-v5-r0",
+          5,
+          5,
+          None,
+      ),
+  )
+  def test_pre_quiesces_for_newer_idle_unopened_or_unkeyed_rounds(
+      self,
+      tracker_phase,
+      tracker_req_id,
+      tracker_uuid,
+      tracker_version,
+      extra,
+  ):
+    tracker_report = self._tracker_report_at(
+        tracker_phase,
+        req_id=tracker_req_id,
+        uuid=tracker_uuid,
+        policy_version=tracker_version,
+    )
+    request = datatypes.WeightSyncRequest(
+        controller_id="c", policy_version=2, extra_config=extra
+    )
+    outcome, worker, manager_pre, otel_pre_start, admission_open = (
+        self._pre_with_round_tracker_on(tracker_report, request)
+    )
+    self.assertEqual(outcome, 2)
+    manager_pre.assert_called_once()
+    otel_pre_start.assert_called_once()
+    self.assertFalse(admission_open)
+    self.assertEqual(worker.state, datatypes.WorkerState.SYNCING)
+
+  def test_none_sampler_status_report_falls_back_in_pre_and_status(self):
+    request = datatypes.WeightSyncRequest(
+        controller_id="c",
+        policy_version=2,
+        extra_config={"req_id": "wsync-v2-r0", "uuid": 2},
+    )
+    worker = _worker()
+
+    async def _run():
+      await worker.bind_weight_sync()
+      with mock.patch.object(
+          worker.manager.sampler,
+          "get_weight_sync_status",
+          new=mock.AsyncMock(return_value=None),
+          create=True,
+      ):
+        outcome = await worker.pre_weight_sync(request)
+        status = await worker.get_weight_sync_status()
+      return outcome, status
+
+    outcome, status = asyncio.run(_run())
+    self.assertEqual(outcome, 2)
+    self.assertEqual(worker.state, datatypes.WorkerState.SYNCING)
+    self.assertEqual(status["req_id"], "wsync-v2-r0")
+    self.assertEqual(status["uuid"], 2)
+    self.assertEqual(status["phase"], "prepared")
 
 
 def _worker(config: rollout_worker.RolloutConfig | None = None):

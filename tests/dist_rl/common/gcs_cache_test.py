@@ -28,8 +28,8 @@ from absl.testing import absltest
 from google.api_core import exceptions as google_exceptions
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import gcs_cache
-from tunix.dist_rl.common import test_utils as mocks
 from tunix.dist_rl.worker import rollout_worker
+from tunix.tests.rl import test_utils as mocks
 
 
 def _blob(name: str) -> mock.Mock:

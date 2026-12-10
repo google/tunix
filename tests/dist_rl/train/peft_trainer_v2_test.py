@@ -2260,7 +2260,10 @@ class V1ParityTest(parameterized.TestCase):
       self,
   ):
     model, _ = self._two_identical_models()
-    with tempfile.TemporaryDirectory() as ckpt_dir:
+    with (
+        tempfile.TemporaryDirectory() as ckpt_dir,
+        contextlib.ExitStack() as stack,
+    ):
       config = peft_trainer_v2.TrainingConfig(
           eval_every_n_steps=1,
           max_steps=10,
@@ -2276,6 +2279,7 @@ class V1ParityTest(parameterized.TestCase):
       trainer = peft_trainer_v2.PeftTrainer(
           model, optax.adamw(TEST_LEARNING_RATE), config
       ).with_gen_model_input_fn(dummy_gen_model_input_fn)
+      stack.callback(trainer.close)
       batch = dummy_datasets(batch_size=4)[0]
       bad_grads = jax.tree.map(
           lambda p: jnp.full_like(p, jnp.nan), nnx.state(model, nnx.Param)

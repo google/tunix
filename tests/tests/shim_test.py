@@ -150,6 +150,11 @@ _SHIMS: tuple[_Shim, ...] = (
         new='tunix.rl.infra.queue.data_queue',
         attr='SimpleDataQueue',
     ),
+    _Shim(
+        old='tunix.rl.agentic.trajectory.trajectory_collect_engine',
+        new='tunix.rl.rollout.trajectory_collect_engine',
+        attr='TrajectoryCollectEngine',
+    ),
 )
 
 

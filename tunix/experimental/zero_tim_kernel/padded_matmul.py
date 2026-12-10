@@ -34,12 +34,18 @@ Why zero-padding and adaptive `block_m` preserve Zero-TIM bitwise invariance:
 from __future__ import annotations
 
 import jax.numpy as jnp
+from tunix.experimental.zero_tim_kernel import fused_tiles
 from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import pallas_matmul
 
 BM = pallas_matmul.BM
 WIDE_N_CANDIDATES = (1280, 640, 512)
 WIDE_N_MAX_PADDING_NUM, WIDE_N_MAX_PADDING_DEN = 11, 10  # np <= 1.1 * n
+# Wider row block (`m_padded % 512 == 0`) and multi-`block_k` grid steps
+# (`k_steps <= 4`, i.e. up to a 1024-element K slab per step) for
+# `matmul_tiles` on validated TPU chips (`fused_tiles.device_spec`).
+WIDE_BLOCK_M: int = 512
+WIDE_K_STEPS: int = 4
 
 
 def _admits_contract_tiles(tiles: tuple[int, int, int]) -> bool:
@@ -108,6 +114,92 @@ def padded_matmul_extents(
   if wide is not None:
     np, _ = wide
   return kp, np
+
+
+def matmul_tiles(
+    m: int,
+    k: int,
+    n: int,
+    *,
+    contract: model_contracts.ModelContract | None = None,
+    block_m: int = BM,
+    block_n: int | None = None,
+    block_k: int | None = None,
+    interpret: bool = False,
+) -> tuple[int, int, int, int]:
+  """Bitwise-neutral `(block_m, block_n, block_k, k_steps)`.
+
+  On validated TPU generations (`fused_tiles.device_spec`: TPU v5p) and in
+  Pallas interpret mode on CPU (same tiles as the TPU v5p program), promotes
+  contract-tile matmuls to `WIDE_BLOCK_M = 512` when `m_padded % 512 == 0` and
+  at least `spec.num_cores` parallel output tiles remain across the chip's
+  TensorCores, and accumulates up to `WIDE_K_STEPS = 4` ascending `block_k`
+  sub-blocks per grid step (`k_steps` divides `kp / block_k`, so `kp` is not
+  re-padded) when the VMEM estimate fits inside the default scoped-VMEM budget
+  (`min(spec.vmem_bytes, fused_tiles.DEFAULT_SCOPED_VMEM_BYTES)`). Every other
+  device kind keeps the default tiles (`k_steps = 1`). `block_k` is never
+  changed.
+
+  Args:
+    m: Rows of the left operand (`> 0`).
+    k: Contraction width (`> 0`).
+    n: Output columns (`> 0`).
+    contract: Optional contract providing default `(block_k, block_n)`.
+    block_m: Caller row tile (default `BM = 128`).
+    block_n: Optional column tile override.
+    block_k: Optional contraction tile override (never changed).
+    interpret: Pallas interpret mode.
+
+  Returns:
+    `(block_m, block_n, block_k, k_steps)` for `matmul`.
+  """
+  default_bk = pallas_matmul.BK if contract is None else contract.block_k
+  default_bn = pallas_matmul.BN if contract is None else contract.block_n
+  bm = int(block_m)
+  bk = int(default_bk if block_k is None else block_k)
+  bn = int(default_bn if block_n is None else block_n)
+  kp, np = padded_matmul_extents(
+      k, n, contract=contract, block_k=bk, block_n=bn
+  )
+  mp, bm = pallas_matmul.adaptive_row_bucket(m, bm)
+  admits_policy = _admits_contract_tiles((bm, bn, bk))
+  wide = wide_n_tiles(mp, kp, n, (bm, bn, bk))
+  if wide is not None:
+    np, bn = wide
+    if bm == BM and mp % 256 == 0:
+      bm = 256
+  elif admits_policy:
+    bm, bn, bk = pallas_matmul.tile_policy(mp, kp, np, (bm, bn, bk))
+  else:
+    return bm, bn, bk, 1
+
+  spec = fused_tiles.device_spec(interpret=interpret)
+  if spec is None:
+    return bm, bn, bk, 1
+  scoped_cap = min(spec.vmem_bytes, fused_tiles.DEFAULT_SCOPED_VMEM_BYTES)
+
+  ks = max(1, int(WIDE_K_STEPS))
+  while ks > 1 and kp % (bk * ks):
+    ks //= 2
+  wide_bm = bm
+  if (
+      bm == 256
+      and mp % WIDE_BLOCK_M == 0
+      and (mp // WIDE_BLOCK_M) * (np // bn) >= spec.num_cores
+  ):
+    wide_bm = WIDE_BLOCK_M
+  need = fused_tiles.estimate_vmem_bytes(
+      block_m=wide_bm,
+      group_n=bn,
+      slab_k=bk * ks,
+      k=kp,
+      n_weights=1,
+      n_outputs=1,
+      norm=False,
+  )
+  if need > int(fused_tiles.VMEM_BUDGET_FRACTION * scoped_cap):
+    return bm, bn, bk, 1
+  return wide_bm, bn, bk, ks
 
 
 def matmul(

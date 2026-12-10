@@ -20,11 +20,11 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import test_utils as mocks
 from tunix.dist_rl.rollout import collector
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import rollout_worker as worker
 from tunix.dist_rl.worker import task_session
+from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import in_memory_store
 from tunix.trajectory import store as trajectory_store_lib
 

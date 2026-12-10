@@ -27,8 +27,8 @@ import numpy as np
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import distributed_rl_engine
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.testing import fake_cluster
-from tunix.dist_rl.testing import fault_injection
+from tunix.tests.rl import fake_cluster
+from tunix.tests.rl import fault_injection
 
 
 def _assert_zero_rollout_staging(

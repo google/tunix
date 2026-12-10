@@ -32,8 +32,8 @@ from tunix.rl.agentic import utils
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
-from tunix.rl.agentic.queue_manager import group_queue_manager
-from tunix.rl.agentic.trajectory import trajectory_collect_engine
+from tunix.rl.infra.queue import group_queue_manager
+from tunix.rl.rollout import trajectory_collect_engine
 
 
 Trajectory = agent_types.Trajectory

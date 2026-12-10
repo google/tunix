@@ -78,8 +78,8 @@ from tunix.rl.agentic import utils as agentic_utils
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.parser.chat_template_parser import parser
 from tunix.rl.agentic.pipeline.rollout_orchestrator import RolloutOrchestrator
-from tunix.rl.agentic.trajectory import trajectory_collect_engine
 from tunix.rl.rollout import base_rollout
+from tunix.rl.rollout import trajectory_collect_engine
 from tunix.sft import utils as sft_utils
 
 Counter = collections.Counter
