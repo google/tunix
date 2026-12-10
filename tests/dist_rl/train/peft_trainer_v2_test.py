@@ -2319,6 +2319,8 @@ class V1ParityTest(parameterized.TestCase):
       m3 = trainer.get_metrics()
       self.assertEqual(m3.id, 4)
       self.assertEqual(float(m3.scalar_metrics['step_skipped']), 0.0)
+      # Finish the async checkpoint writes before ckpt_dir is removed.
+      trainer.close()
 
   def test_record_update_handles_non_fully_addressable_replicated_scalars(
       self,
