@@ -14,7 +14,7 @@
 
 """Unit tests for trajectory statistics derivation."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
 from typing import Any, ClassVar
 
@@ -264,7 +264,27 @@ class TokenCountsTest(parameterized.TestCase):
     )
 
 
-class ToolCallsTest(absltest.TestCase):
+def _tool_calling_trajectory(
+    calls_per_step: Sequence[Sequence[tuple[str, Mapping[str, object]]]],
+) -> trajectory_lib.Trajectory[trajectory_lib.Step]:
+  """Builds a trajectory of agent steps making the given `(name, args)` calls."""
+  steps = []
+  for step_id, calls in enumerate(calls_per_step, start=1):
+    tool_calls = [
+        trajectory_lib.ToolCall(
+            tool_call_id=f"{step_id}_{i}",
+            function_name=name,
+            arguments=dict(arguments),
+        )
+        for i, (name, arguments) in enumerate(calls)
+    ]
+    steps.append(
+        _step(step_id, trajectory_lib.Source.AGENT, tool_calls=tool_calls)
+    )
+  return _trajectory(steps)
+
+
+class ToolCallsTest(parameterized.TestCase):
 
   def test_sequence_follows_invocation_order(self) -> None:
     trajectory = _trajectory([
@@ -290,6 +310,58 @@ class ToolCallsTest(absltest.TestCase):
     ).tool_call_names
 
     self.assertEqual(names, ("b", "a", "b"))
+
+  @parameterized.named_parameters(
+      ("no_calls", [], 0),
+      ("different_arguments", [[("a", {"x": 1}), ("a", {"x": 2})]], 0),
+      ("different_functions", [[("a", {"x": 1}), ("b", {"x": 1})]], 0),
+      ("int_then_bool", [[("a", {"flag": 1}), ("a", {"flag": True})]], 0),
+      ("int_then_float", [[("a", {"x": 1}), ("a", {"x": 1.0})]], 0),
+      (
+          "nested_dict_type_change",
+          [[("a", {"opts": {"flag": 0}}), ("a", {"opts": {"flag": False}})]],
+          0,
+      ),
+      (
+          "nested_list_type_change",
+          [[("a", {"items": [1]}), ("a", {"items": [1.0]})]],
+          0,
+      ),
+      ("extra_argument_key", [[("a", {"x": 1, "y": 2}), ("a", {"x": 1})]], 0),
+      (
+          "different_list_length",
+          [[("a", {"items": [1]}), ("a", {"items": [1, 2]})]],
+          0,
+      ),
+      ("same_call_twice_in_one_step", [[("a", {"x": 1}), ("a", {"x": 1})]], 1),
+      (
+          "same_nested_arguments_different_key_order",
+          [[
+              ("a", {"x": 1, "y": [True, {"z": 1.0}]}),
+              ("a", {"y": [True, {"z": 1.0}], "x": 1}),
+          ]],
+          1,
+      ),
+      (
+          "same_call_in_consecutive_steps",
+          [[("a", {"x": 1})], [("a", {"x": 1})]],
+          1,
+      ),
+      ("same_call_three_times", [[("a", {}), ("a", {}), ("a", {})]], 2),
+      ("interrupted_run", [[("a", {}), ("a", {}), ("b", {}), ("a", {})]], 1),
+  )
+  def test_repeats_are_calls_identical_to_the_previous_call(
+      self,
+      calls_per_step: Sequence[Sequence[tuple[str, Mapping[str, object]]]],
+      expected: int,
+  ) -> None:
+    trajectory = _tool_calling_trajectory(calls_per_step)
+
+    stats = stats_lib.TrajectoryStats.from_trajectory(trajectory)
+
+    self.assertEqual(stats.num_repeat_tool_calls, expected)
+    self.assertEqual(stats.to_row()["num_repeat_tool_calls"], expected)
+    self.assertEqual(stats.to_json_dict()["num_repeat_tool_calls"], expected)
 
 
 class OutcomeTest(parameterized.TestCase):
@@ -430,6 +502,7 @@ class RunStatsTest(parameterized.TestCase):
     self.assertEqual(reported["tokens_prompt"].item(), 5)
     self.assertEqual(reported["tokens_completion"].item(), 2)
     self.assertEqual(reported["num_tool_calls"].item(), 2)
+    self.assertEqual(reported["num_repeat_tool_calls"].item(), 0)
 
     # Unreported quantities are nulls, not zeros; counts are always reported.
     unreported = run.df.loc[run.df.trajectory_id == "traj_2"]
@@ -697,6 +770,7 @@ class JsonDictTest(absltest.TestCase):
             },
             "tokens": None,
             "tool_call_names": [],
+            "num_repeat_tool_calls": 0,
             "schema_stats": {},
         },
     )
@@ -759,6 +833,7 @@ class JsonDictTest(absltest.TestCase):
                 "total": 610,
             },
             "tool_call_names": ["find_files"],
+            "num_repeat_tool_calls": 0,
             "schema_stats": {},
         },
     )
@@ -1093,7 +1168,7 @@ class MetadataFrameTest(absltest.TestCase):
     frame = stats_lib.metadata_frame(
         [
             _tunix_trajectory(
-                "traj_1", prompt_id="p_1", masked_out=True
+                "traj_1", prompt_id="p_1", group_index=2, masked_out=True
             ).get_metadata(),
             _trajectory().get_metadata(),
         ],
@@ -1108,16 +1183,19 @@ class MetadataFrameTest(absltest.TestCase):
             "total_reward",
             "tunix__masked_out",
             "tunix__prompt_id",
+            "tunix__group_index",
         ],
     )
     self.assertEqual(
-        frame.dtypes.astype(str).tolist()[3:], ["boolean", "string"]
+        frame.dtypes.astype(str).tolist()[3:], ["boolean", "string", "Int64"]
     )
     self.assertTrue(frame["tunix__masked_out"].iloc[0])
     self.assertEqual(frame["tunix__prompt_id"].iloc[0], "p_1")
+    self.assertEqual(frame["tunix__group_index"].iloc[0], 2)
     # The base ATIF trajectory is not a Tunix one: its Tunix columns are null.
     self.assertEqual(frame["tunix__masked_out"].isna().tolist(), [False, True])
     self.assertEqual(frame["tunix__prompt_id"].isna().tolist(), [False, True])
+    self.assertEqual(frame["tunix__group_index"].isna().tolist(), [False, True])
 
   def test_no_records_give_an_empty_frame_with_the_columns(self) -> None:
     diagnostics = (_TUNIX_DIAGNOSTICS,)
@@ -1169,6 +1247,199 @@ class MetadataFrameTest(absltest.TestCase):
       stats_lib.metadata_column_dtypes(duplicated)
     with self.assertRaisesRegex(ValueError, "share 'tunix'"):
       stats_lib.metadata_frame([], diagnostics=duplicated)
+
+
+class GroupKeyTest(absltest.TestCase):
+
+  def test_is_the_first_group_key_that_the_diagnostics_give(self) -> None:
+    class OneGroup(schema_diagnostics.SchemaDiagnostics[_EvalMetadata]):
+      COLUMN_DTYPES = {}
+
+      def group_key(
+          self, metadata: trajectory_lib.TrajectoryMetadata
+      ) -> str | None:
+        del metadata  # Unused.
+        return "all"
+
+    metadata = _tunix_trajectory(prompt_id="p_1").get_metadata()
+
+    self.assertEqual(
+        stats_lib.group_key(metadata, (_TUNIX_DIAGNOSTICS, OneGroup())), "p_1"
+    )
+    self.assertEqual(
+        stats_lib.group_key(metadata, (OneGroup(), _TUNIX_DIAGNOSTICS)), "all"
+    )
+
+  def test_a_trajectory_without_a_group_key_has_none(self) -> None:
+    # Such a trajectory is a group of one.
+    self.assertIsNone(
+        stats_lib.group_key(
+            _tunix_trajectory().get_metadata(), (_TUNIX_DIAGNOSTICS,)
+        )
+    )
+    self.assertIsNone(
+        stats_lib.group_key(_tunix_trajectory(prompt_id="p_1"), ())
+    )
+
+
+def _eval_trajectory(
+    trajectory_id: str, verdict: str | None
+) -> trajectory_lib.Trajectory[Any]:
+  """Builds a trajectory of the evaluation schema, without steps."""
+  return _EvalMetadata(
+      trajectory_id=trajectory_id, agent=_AGENT, verdict=verdict
+  ).create_trajectory(steps=[])
+
+
+class _VerdictGroups(schema_diagnostics.SchemaDiagnostics[_EvalMetadata]):
+  """Groups evaluations by verdict, and reports what each summary receives."""
+
+  COLUMN_DTYPES = {"verdict": "string"}
+
+  def group_key(
+      self, metadata: trajectory_lib.TrajectoryMetadata
+  ) -> str | None:
+    if not isinstance(metadata, _EvalMetadata):
+      return None
+    return metadata.verdict
+
+  def compute_group_summary(
+      self,
+      group: pd.DataFrame,
+      row: int,
+      metrics: trajectory_lib.TrajectoryMetrics | None,
+  ) -> Mapping[str, schema_diagnostics.JsonValue]:
+    return {
+        "group": group["trajectory_id"].tolist(),
+        "row": row,
+        "metrics": None if metrics is None else metrics.extra,
+    }
+
+
+class GroupSummariesTest(parameterized.TestCase):
+
+  def test_each_trajectory_gets_its_row_and_metrics(self) -> None:
+    group = [_eval_trajectory(f"e_{i}", "pass") for i in range(3)]
+    metrics = trajectory_lib.TrajectoryMetrics(extra={"score": 1})
+
+    summaries = stats_lib.group_summaries(
+        group, {"e_2": None, "e_0": metrics}, diagnostics=(_VerdictGroups(),)
+    )
+
+    # In the order of `metrics`, with rows labeled by position in `group`.
+    members = ["e_0", "e_1", "e_2"]
+    self.assertEqual(
+        list(summaries.items()),
+        [
+            (
+                "e_2",
+                {"acme_eval": {"group": members, "row": 2, "metrics": None}},
+            ),
+            (
+                "e_0",
+                {
+                    "acme_eval": {
+                        "group": members,
+                        "row": 0,
+                        "metrics": {"score": 1},
+                    }
+                },
+            ),
+        ],
+    )
+
+  def test_only_the_diagnostics_that_define_a_group_summarize_it(
+      self,
+  ) -> None:
+    class OneGroup(
+        schema_diagnostics.SchemaDiagnostics[
+            trajectory_lib.TunixTrajectoryMetadata
+        ]
+    ):
+      COLUMN_DTYPES = {}
+
+      def group_key(
+          self, metadata: trajectory_lib.TrajectoryMetadata
+      ) -> str | None:
+        del metadata  # Unused.
+        return "all"
+
+    # `OneGroup` gives every trajectory the key "all" first, and has no
+    # trajectory of its schema here, so it summarizes none.
+    group = [
+        _eval_trajectory("e_0", "all"),
+        _eval_trajectory("e_1", "fail"),
+        _eval_trajectory("e_2", "all"),
+    ]
+
+    summaries = stats_lib.group_summaries(
+        group,
+        {"e_0": None, "e_1": None},
+        diagnostics=(OneGroup(), _VerdictGroups()),
+    )
+
+    # `_VerdictGroups` gives the key "all" to `e_0` and `e_2` only: it defines
+    # their group, from just those two, and not that of `e_1`.
+    self.assertEqual(
+        summaries,
+        {
+            "e_0": {
+                "acme_eval": {
+                    "group": ["e_0", "e_2"],
+                    "row": 0,
+                    "metrics": None,
+                }
+            },
+            "e_1": {},
+        },
+    )
+
+  def test_each_diagnostics_gets_only_the_trajectories_of_its_schema(
+      self,
+  ) -> None:
+    # The Tunix diagnostics give the rollouts the key "p_1", and
+    # `_VerdictGroups` gives it to the evaluation.
+    group = [
+        _tunix_trajectory("t_0", prompt_id="p_1"),
+        _tunix_trajectory("t_1", prompt_id="p_1"),
+        _eval_trajectory("e_0", "p_1"),
+    ]
+
+    summaries = stats_lib.group_summaries(
+        group,
+        {"e_0": None, "t_0": None},
+        diagnostics=(_TUNIX_DIAGNOSTICS, _VerdictGroups()),
+    )
+
+    self.assertEqual(
+        summaries["e_0"],
+        {"acme_eval": {"group": ["e_0"], "row": 2, "metrics": None}},
+    )
+    self.assertEqual(list(summaries["t_0"]), ["tunix"])
+
+  @parameterized.named_parameters(
+      ("no_trajectory", []),
+      (
+          "two_keys",
+          [_eval_trajectory("e_0", "pass"), _eval_trajectory("e_1", "fail")],
+      ),
+      ("no_key", [_eval_trajectory("e_0", None)]),
+  )
+  def test_the_trajectories_must_share_a_group_key(
+      self, group: list[trajectory_lib.Trajectory[Any]]
+  ) -> None:
+    with self.assertRaisesRegex(ValueError, "must all have the same group key"):
+      stats_lib.group_summaries(group, {}, diagnostics=(_VerdictGroups(),))
+
+  def test_the_summarized_trajectories_must_be_in_the_group(self) -> None:
+    with self.assertRaisesRegex(
+        ValueError, r"\['e_9'\] are not in the group 'pass'"
+    ):
+      stats_lib.group_summaries(
+          [_eval_trajectory("e_0", "pass")],
+          {"e_9": None},
+          diagnostics=(_VerdictGroups(),),
+      )
 
 
 if __name__ == "__main__":
