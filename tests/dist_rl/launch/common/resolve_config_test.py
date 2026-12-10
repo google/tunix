@@ -370,7 +370,7 @@ weight_sync_config:
     self.assertIn("export ROLLOUT_REPLICAS=2\n", exports)
     self.assertNotIn("K8S_ROLLOUT_REPLICAS", exports)
 
-  def test_min_rollout_replicas(self):
+  def test_startup_min_rollout_replicas(self):
     k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
     external = (
         "cluster_config.target=external",
@@ -381,22 +381,24 @@ weight_sync_config:
       cluster = resolve_config.initialize(list(overrides)).config_mapping(
           "cluster_config"
       )
-      return cluster["min_rollout_replicas"]
+      return cluster["startup_min_rollout_replicas"]
 
     self.assertIsNone(min_replicas())
-    self.assertEqual(min_replicas("cluster_config.min_rollout_replicas=1"), 1)
+    self.assertEqual(
+        min_replicas("cluster_config.startup_min_rollout_replicas=1"), 1
+    )
     self.assertIsNone(
         min_replicas(
             *k8s,
             "cluster_config.rollout_replicas=4",
-            "cluster_config.min_rollout_replicas=null",
+            "cluster_config.startup_min_rollout_replicas=null",
         )
     )
     self.assertEqual(
         min_replicas(
             *k8s,
             "cluster_config.rollout_replicas=4",
-            "cluster_config.min_rollout_replicas=2",
+            "cluster_config.startup_min_rollout_replicas=2",
         ),
         2,
     )
@@ -404,7 +406,7 @@ weight_sync_config:
         min_replicas(
             *k8s,
             "cluster_config.rollout_replicas=4",
-            "cluster_config.min_rollout_replicas=4",
+            "cluster_config.startup_min_rollout_replicas=4",
         ),
         4,
     )
@@ -412,7 +414,7 @@ weight_sync_config:
         min_replicas(
             *external,
             "cluster_config.rollout_replicas=16",
-            "cluster_config.min_rollout_replicas=4",
+            "cluster_config.startup_min_rollout_replicas=4",
         ),
         4,
     )
@@ -420,37 +422,45 @@ weight_sync_config:
       with self.subTest(value=value):
         with self.assertRaisesRegex(
             ValueError,
-            "cluster_config.min_rollout_replicas must be null or an int >= 1",
+            "cluster_config.startup_min_rollout_replicas must be null or an"
+            " int >= 1",
         ):
           min_replicas(
               *k8s,
               "cluster_config.rollout_replicas=4",
-              f"cluster_config.min_rollout_replicas={value}",
+              f"cluster_config.startup_min_rollout_replicas={value}",
           )
     with self.assertRaisesRegex(
         ValueError,
-        r"cluster_config\.min_rollout_replicas \(3\) must be <="
+        r"cluster_config\.startup_min_rollout_replicas \(3\) must be <="
         r" cluster_config\.rollout_replicas \(2\)",
     ):
       min_replicas(
           *k8s,
           "cluster_config.rollout_replicas=2",
-          "cluster_config.min_rollout_replicas=3",
+          "cluster_config.startup_min_rollout_replicas=3",
       )
     with self.assertRaisesRegex(
         ValueError,
-        r"cluster_config\.min_rollout_replicas \(2\) must be <="
+        r"cluster_config\.startup_min_rollout_replicas \(2\) must be <="
         r" cluster_config\.rollout_replicas \(1\)",
     ):
-      min_replicas("cluster_config.min_rollout_replicas=2")
+      min_replicas("cluster_config.startup_min_rollout_replicas=2")
+    with self.assertRaisesRegex(
+        ValueError,
+        r"cluster_config\.min_rollout_replicas.*renamed to"
+        r" cluster_config\.startup_min_rollout_replicas",
+    ):
+      resolve_config.initialize(["cluster_config.min_rollout_replicas=1"])
     exports = resolve_config.render_bash_exports(
         resolve_config.initialize([
             *k8s,
             "cluster_config.rollout_replicas=4",
-            "cluster_config.min_rollout_replicas=2",
+            "cluster_config.startup_min_rollout_replicas=2",
         ])
     )
     self.assertIn("export ROLLOUT_REPLICAS=4\n", exports)
+    self.assertNotIn("STARTUP_MIN_ROLLOUT_REPLICAS", exports)
     self.assertNotIn("MIN_ROLLOUT_REPLICAS", exports)
 
   def test_output_dirs_default_under_artifact_root(self):
@@ -1459,7 +1469,7 @@ weight_sync_config:
             "enabled": True,
             "max_task_retries": 1,
             "poll_retry_budget_s": None,
-            "min_active_rollout_ratio": 0.5,
+            "min_active_rollout_workers": 1,
             "min_active_rollout_grace_s": 900.0,
         },
     )
@@ -1468,14 +1478,14 @@ weight_sync_config:
             "cluster_config.fault_tolerance.enabled=false",
             "cluster_config.fault_tolerance.max_task_retries=3",
             "cluster_config.fault_tolerance.poll_retry_budget_s=45.5",
-            "cluster_config.fault_tolerance.min_active_rollout_ratio=null",
+            "cluster_config.fault_tolerance.min_active_rollout_workers=0",
             "cluster_config.fault_tolerance.min_active_rollout_grace_s=0",
         ),
         {
             "enabled": False,
             "max_task_retries": 3,
             "poll_retry_budget_s": 45.5,
-            "min_active_rollout_ratio": None,
+            "min_active_rollout_workers": 0,
             "min_active_rollout_grace_s": 0,
         },
     )
@@ -1483,16 +1493,62 @@ weight_sync_config:
         ft_values(
             "cluster_config.fault_tolerance.max_task_retries=0",
             "cluster_config.fault_tolerance.poll_retry_budget_s=0",
-            "cluster_config.fault_tolerance.min_active_rollout_ratio=1",
+            "cluster_config.fault_tolerance.min_active_rollout_workers=1",
         ),
         {
             "enabled": True,
             "max_task_retries": 0,
             "poll_retry_budget_s": 0,
-            "min_active_rollout_ratio": 1,
+            "min_active_rollout_workers": 1,
             "min_active_rollout_grace_s": 900.0,
         },
     )
+    # Static auto-derive: min(ceil(0.5 * rollout_replicas), startup_quorum).
+    k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
+    for replicas, startup_min, expected in (
+        (2, None, 1),
+        (3, None, 2),
+        (4, None, 2),
+        (4, 1, 1),
+        (4, 3, 2),
+    ):
+      with self.subTest(replicas=replicas, startup_min=startup_min):
+        overrides = [
+            *k8s,
+            f"cluster_config.rollout_replicas={replicas}",
+            "cluster_config.startup_min_rollout_replicas="
+            + ("null" if startup_min is None else str(startup_min)),
+        ]
+        self.assertEqual(
+            ft_values(*overrides)["min_active_rollout_workers"], expected
+        )
+
+    # Idempotency: feeding a resolved fault_tolerance block back preserves both
+    # auto-derived counts (2 -> 2) and explicit 0-disable (0 -> 0).
+    for initial_overrides in (
+        (*k8s, "cluster_config.rollout_replicas=4"),
+        (
+            *k8s,
+            "cluster_config.rollout_replicas=4",
+            "cluster_config.fault_tolerance.min_active_rollout_workers=0",
+        ),
+    ):
+      with self.subTest(idempotent_for=initial_overrides):
+        first = ft_values(*initial_overrides)
+        reapplied = [
+            *k8s,
+            "cluster_config.rollout_replicas=4",
+            *(
+                f"cluster_config.fault_tolerance.{k}="
+                + (
+                    "null"
+                    if v is None
+                    else (str(v).lower() if isinstance(v, bool) else str(v))
+                )
+                for k, v in first.items()
+            ),
+        ]
+        self.assertEqual(ft_values(*reapplied), first)
 
     for arg in (
         "cluster_config.fault_tolerance.max_task_retries=true",
@@ -1501,8 +1557,9 @@ weight_sync_config:
         "cluster_config.fault_tolerance.max_task_retries=abc",
         "cluster_config.fault_tolerance.poll_retry_budget_s=true",
         "cluster_config.fault_tolerance.poll_retry_budget_s=abc",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=false",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=abc",
+        "cluster_config.fault_tolerance.min_active_rollout_workers=false",
+        "cluster_config.fault_tolerance.min_active_rollout_workers=0.5",
+        "cluster_config.fault_tolerance.min_active_rollout_workers=abc",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=true",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=null",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=abc",
@@ -1518,11 +1575,8 @@ weight_sync_config:
         "cluster_config.fault_tolerance.poll_retry_budget_s=.inf",
         "cluster_config.fault_tolerance.poll_retry_budget_s=-.inf",
         "cluster_config.fault_tolerance.poll_retry_budget_s=.nan",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=0.0",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=-0.5",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=1.1",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=.nan",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=.inf",
+        "cluster_config.fault_tolerance.min_active_rollout_workers=-1",
+        "cluster_config.fault_tolerance.min_active_rollout_workers=2",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=-1.0",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=.inf",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=-.inf",
@@ -1532,6 +1586,26 @@ weight_sync_config:
       with self.subTest(arg=arg):
         with self.assertRaisesRegex(ValueError, re.escape(key)):
           resolve_config.initialize([arg])
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r"min_active_rollout_workers \(3\) must be <= startup rollout quorum"
+        r" \(2\)",
+    ):
+      resolve_config.initialize([
+          *k8s,
+          "cluster_config.rollout_replicas=4",
+          "cluster_config.startup_min_rollout_replicas=2",
+          "cluster_config.fault_tolerance.min_active_rollout_workers=3",
+      ])
+    with self.assertRaisesRegex(
+        ValueError,
+        r"min_active_rollout_ratio.*removed; use"
+        r" cluster_config\.fault_tolerance\.min_active_rollout_workers",
+    ):
+      resolve_config.initialize(
+          ["cluster_config.fault_tolerance.min_active_rollout_ratio=0.5"]
+      )
 
   def test_vllm_config_kwargs_is_removed(self):
     # Nothing read it; vLLM engine arguments go in `vllm_config.engine_kwargs`.

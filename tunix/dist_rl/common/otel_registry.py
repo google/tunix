@@ -568,10 +568,9 @@ FT_FLEET_DEGRADED_SEC_SPEC = register(
         unit="s",
         description=(
             "Elapsed seconds rollout capacity has remained below a configured"
-            " floor (active_ratio, min_workers, or staging_slots) before"
-            " RolloutCapacityError triggers; 0 when healthy or fault tolerance"
-            " is disabled, and resets on the next capacity check (poll or"
-            " weight sync)."
+            " floor (min_workers or staging_slots) before RolloutCapacityError"
+            " triggers; 0 when healthy or fault tolerance is disabled, and"
+            " resets on the next capacity check (poll or weight sync)."
         ),
         y_label="seconds",
         group_by=("reason",),

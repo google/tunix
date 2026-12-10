@@ -486,14 +486,17 @@ cluster_config:
   init_timeout_s: null
   stop_workers_on_exit: true
   # Rollout worker fault tolerance (`FaultToleranceConfig`). When `enabled` is
-  # false, `max_task_retries` resolves to 0, `min_active_rollout_ratio` is
+  # false, `max_task_retries` resolves to 0, `min_active_rollout_workers` is
   # ignored, and a null `poll_retry_budget_s` resolves to 300.0 s instead of
-  # 60.0 s.
+  # 60.0 s. `min_active_rollout_workers` accepts `null` (auto-derive to
+  # `min(ceil(0.5 * rollout_replicas), startup_quorum)` where `startup_quorum`
+  # is `startup_min_rollout_replicas` when set, otherwise `rollout_replicas`),
+  # `0` (disable the capacity-floor abort), or an int in `1..startup_quorum`.
   fault_tolerance:
     enabled: true
     max_task_retries: 1
     poll_retry_budget_s: null
-    min_active_rollout_ratio: 0.5
+    min_active_rollout_workers: null
     min_active_rollout_grace_s: 900.0
   # Start a reference inference worker (for the KL penalty). Null means
   # `agentic_grpo_config.beta > 0`. Set false to use a reference worker started
@@ -507,7 +510,7 @@ cluster_config:
   # Minimum rollout workers the orchestrator waits for before starting
   # bring-up; slower initial replicas join in the background and promote to
   # `ACTIVE` on weight sync. Null waits for all `rollout_replicas`.
-  min_rollout_replicas: null
+  startup_min_rollout_replicas: null
   # One block per process. The keys mean the same on every target; a launcher
   # that does not apply one says so below.
   # - `main`: the process's entry point. The orchestrator main is shared by
