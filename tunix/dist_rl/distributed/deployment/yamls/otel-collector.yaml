@@ -58,7 +58,7 @@
 # `tunix/dist_rl/distributed/deployment/otel_dashboard.py` for a dashboard
 # that applies those aggregations. To convert persisted event logs (`file/events`,
 # `otel_config.export_dir`, or Cloud Logging JSON exports) into a Perfetto
-# timeline, see `tunix/dist_rl/common/lineage_perfetto.py` and
+# timeline, see `tunix/rl/common/lineage_perfetto.py` and
 # `docs/metrics.md`.
 
 extensions:

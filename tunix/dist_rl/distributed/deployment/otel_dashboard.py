@@ -48,7 +48,7 @@ import sys
 import tempfile
 from typing import Literal, cast
 
-from tunix.dist_rl.common import otel_registry
+from tunix.rl.common import otel_registry
 
 DEFAULT_DISPLAY_NAME = "Tunix dist_rl: streaming OTel metrics"
 METRIC_PREFIX = "workload.googleapis.com"

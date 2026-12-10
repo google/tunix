@@ -36,9 +36,6 @@ import uuid
 
 from absl import logging
 import numpy as np
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import lineage
-from tunix.dist_rl.common import logging_utils
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import fault_tolerance_manager as fault_tolerance_manager_lib
 from tunix.dist_rl.orchestrator import rl_engine_interface
@@ -46,6 +43,9 @@ from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
 from tunix.rl.algo import algorithm_config
+from tunix.rl.common import datatypes
+from tunix.rl.common import lineage
+from tunix.rl.common import logging_utils
 
 _summarize_list = logging_utils.summarize_list
 # Maximum number of contiguous trajectories per prompt stripe.

@@ -92,7 +92,7 @@ class EvalDeepSWETest(unittest.TestCase):
     self.assertIsNone(overflow["error"])
 
   def test_optional_guard_blocks_invalid_function_calls(self):
-    from tunix.dist_rl.common import registry
+    from tunix.rl.common import registry
 
     class BaseEnv:
 

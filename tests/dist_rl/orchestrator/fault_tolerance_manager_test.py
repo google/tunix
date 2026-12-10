@@ -15,12 +15,12 @@
 from unittest import mock
 
 from absl.testing import absltest
-from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import fault_tolerance_manager
 from tunix.dist_rl.orchestrator import lifecycle
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
+from tunix.rl.common import datatypes
 from tunix.tests.rl import worker_registry_testing
 
 

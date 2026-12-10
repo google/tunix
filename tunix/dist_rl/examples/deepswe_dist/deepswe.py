@@ -29,11 +29,11 @@ from typing import Any
 
 import grain
 import numpy as np
-from tunix.dist_rl.common import registry
 from examples.deepswe import deepswe_data
 from examples.deepswe import sandbox_utils
 from examples.deepswe import swe_agent
 from examples.deepswe import swe_env
+from tunix.rl.common import registry
 
 DEEPSWE_ENV_NAME = "deepswe_env"
 DEEPSWE_AGENT_NAME = "deepswe_agent"

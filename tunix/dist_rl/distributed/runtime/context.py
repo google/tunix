@@ -21,9 +21,9 @@ import sys
 from typing import Any
 
 from tunix.common import datatypes as common_datatypes
-from tunix.dist_rl.common import datatypes as dist_rl_datatypes
-from tunix.dist_rl.common import env_utils
-from tunix.dist_rl.common import execution_target
+from tunix.rl.common import datatypes as dist_rl_datatypes
+from tunix.rl.common import env_utils
+from tunix.rl.common import execution_target
 
 _TARGET_ENV_DEFAULTS: dict[
     execution_target.ExecutionTarget, tuple[tuple[str, str], ...]
@@ -128,7 +128,7 @@ class ProcessContext:
         env_utils.parse_env_bool("USE_RAIDEN")
         or weight_sync_mode == common_datatypes.WeightSyncMode.RAIDEN
     ):
-      mod_name = "tunix.dist_rl.weight_sync.raiden_preload"
+      mod_name = "tunix.rl.weight_sync.raiden_preload"
       preload = (
           sys.modules[mod_name]
           if mod_name in sys.modules

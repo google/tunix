@@ -363,7 +363,7 @@ def _install_trajectory_hooks(recorder, response_reserve):
 
 def _install_dist_policy_version_hook():
   """Exposes the request's policy version to the shared trajectory hooks."""
-  from tunix.dist_rl.rollout.collector import TrajectoryCollectorEngine
+  from tunix.rl.rollout.collector import TrajectoryCollectorEngine
 
   original = TrajectoryCollectorEngine.run_episode
 

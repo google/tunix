@@ -23,8 +23,8 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from tunix.common import datatypes as common_datatypes
-from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.distributed.runtime import context
+from tunix.rl.common import execution_target
 
 
 class ContextTest(parameterized.TestCase):
@@ -83,7 +83,7 @@ class ContextTest(parameterized.TestCase):
       expect_preload: bool,
   ):
     proc_ctx = context.ProcessContext()
-    mod_name = "tunix.dist_rl.weight_sync.raiden_preload"
+    mod_name = "tunix.rl.weight_sync.raiden_preload"
     fake_preload = types.ModuleType(mod_name)
     fake_preload.import_raiden = mock.MagicMock()
     env_modules = {k: v for k, v in sys.modules.items() if k != mod_name}

@@ -391,7 +391,7 @@ render_rollout_yaml() {
     ray_head_pre_init_cmd="export JAX_COMPILATION_CACHE_DIR=${local_dir} VLLM_XLA_CACHE_PATH=${local_dir} && mkdir -p ${local_dir}"
     ray_worker_pre_init_cmd="${ray_head_pre_init_cmd}"
     if [[ -n "${K8S_JAX_CACHE_ROLLOUT_GCS_DIR}" ]]; then
-      ray_worker_pre_init_cmd+=" && (python3 -m tunix.dist_rl.common.gcs_cache download ${local_dir} $(printf '%q' "${K8S_JAX_CACHE_ROLLOUT_GCS_DIR}") || true)"
+      ray_worker_pre_init_cmd+=" && (python3 -m tunix.rl.common.gcs_cache download ${local_dir} $(printf '%q' "${K8S_JAX_CACHE_ROLLOUT_GCS_DIR}") || true)"
     fi
   fi
 

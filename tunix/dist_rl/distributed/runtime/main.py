@@ -53,8 +53,8 @@ import os
 import sys
 from typing import Any, Callable
 
-from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.distributed.runtime import context
+from tunix.rl.common import execution_target
 
 
 @dataclasses.dataclass(frozen=True)

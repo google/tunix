@@ -20,7 +20,7 @@
 # the `sys.modules` alias preserves runtime module identity and `mock.patch`
 # compatibility across `tunix.experimental` and `tunix.dist_rl`.
 import sys
-from tunix.dist_rl.train import abstract_trainer as _abstract_trainer
-from tunix.dist_rl.train.abstract_trainer import *  # pylint: disable=wildcard-import,unused-wildcard-import
+from tunix.rl.train import abstract_trainer as _abstract_trainer
+from tunix.rl.train.abstract_trainer import *  # pylint: disable=wildcard-import,unused-wildcard-import
 
 sys.modules[__name__] = _abstract_trainer

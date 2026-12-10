@@ -425,7 +425,7 @@ trajectory_store_config:
   dir: ""
 
 # OpenTelemetry export of every node's metrics and lineage event logs to an
-# OTLP/gRPC collector (`tunix/dist_rl/common/otel_setup.py`).
+# OTLP/gRPC collector (`tunix/rl/common/otel_setup.py`).
 otel_config:
   enable: false
   # On k8s (`launch.sh otel`), ship metrics and event logs from the in-cluster

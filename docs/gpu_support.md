@@ -30,7 +30,7 @@ As of right now, JAX GPU support covers the following components and boundaries:
 
 *   **Supported — PEFT / SFT Training (`PeftTrainer` v2)**: Direct
     single-controller SPMD training via
-    `tunix.dist_rl.train.peft_trainer_v2.PeftTrainer` (supporting sequence
+    `tunix.rl.train.peft_trainer_v2.PeftTrainer` (supporting sequence
     packing, checkpoint restoration control, and multi-host optimizer sharding
     via `place_array_on_target`). Inside `RLCluster`, policy updates also run
     in-process on the actor mesh via `tunix.rl.trainer.Trainer`.
@@ -47,12 +47,12 @@ As of right now, JAX GPU support covers the following components and boundaries:
     (`tunix.dist_rl`)**: Multi-node `RLProgram` / `StandardRLProgram`
     orchestration, `tunix.dist_rl.worker.{trainer_worker,rollout_worker}` worker
     nodes (`TrainerWorker`, `RolloutWorker`), and cross-slice Raiden weight sync
-    (`tunix.dist_rl.weight_sync`).
+    (`tunix.rl.weight_sync`).
 *   **Not Yet Supported — External / vLLM JAX Rollout Workers
     (`rollout_engine="vllm"` / `inprocess_vllm`)**:
     `tunix.rl.rollout.vllm_rollout.VllmRollout`,
-    `tunix.dist_rl.rollout.vllm_sampler.VllmSampler`, and
-    `tunix.dist_rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler`
+    `tunix.rl.rollout.vllm_sampler.VllmSampler`, and
+    `tunix.rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler`
     currently target TPU (`vllm_jax` / `tpu-inference`).
 *   **Not Yet Supported — Standalone `PeftTrainer` v1 & Tokamax GPU Paged
     Attention**: Standalone SFT/PEFT GPU workflows target `PeftTrainer` v2
@@ -110,7 +110,7 @@ contracts (no silent fallbacks):
 | **Multi-Host | `tunix.utils.sharding_utils.place_array_on_target`, | `jax.make_array_from_callback` for |
 : Sharding**   : `tunix.utils.sharding_utils.shard`,            : non-fully-addressable               :
 :              : `tunix.sft.checkpoint_manager`,                : `NamedSharding` across              :
-:              : `tunix.dist_rl.train.peft_trainer_v2`,         : `jax.process_count() > 1`;          :
+:              : `tunix.rl.train.peft_trainer_v2`,         : `jax.process_count() > 1`;          :
 :              : `tunix.sft.peft_trainer.PeftTrainer._shard_optimizer` : `jax.local_devices()` sync in :
 :              :                                                : `tunix/perf/trace.py` and           :
 :              :                                                : `tunix/perf/experimental/tracer.py` :

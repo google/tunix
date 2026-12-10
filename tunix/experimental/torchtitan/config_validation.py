@@ -17,8 +17,8 @@
 from __future__ import annotations
 
 from tunix.common import datatypes as common_datatypes
-from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.launch.common import resolve_config
+from tunix.rl.common import execution_target
 
 
 def validate_torchtitan_config(hp: resolve_config.DistHyperParameters) -> None:

@@ -46,13 +46,13 @@ import omegaconf
 from tunix.cli import config as cli_config
 from tunix.common import configs as common_configs
 from tunix.common import datatypes as common_datatypes
-from tunix.dist_rl.common import datatypes as dist_rl_datatypes
-from tunix.dist_rl.common import env_utils
-from tunix.dist_rl.common import execution_target
-from tunix.dist_rl.common import gcs_cache
-from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.distributed.deployment import yaml_generator
 from tunix.rl.agentic.parser.chat_template_parser import parser as chat_parser_lib
+from tunix.rl.common import datatypes as dist_rl_datatypes
+from tunix.rl.common import env_utils
+from tunix.rl.common import execution_target
+from tunix.rl.common import gcs_cache
+from tunix.rl.common import otel_setup
 
 LAUNCH_DIR = pathlib.Path(__file__).parent
 REPO_ROOT = LAUNCH_DIR.parents[3]
@@ -1895,7 +1895,7 @@ def _validate_dist_invariants(
   # TODO(noghabi): Check `cluster_config.rpc_timeout_s` against the weight-sync
   # phase timeouts here (now done by the orchestrator at startup) once
   # `PhaseTimeouts` moves out of `weight_sync_coordinator`, which imports gRPC
-  # and Raiden, into `dist_rl/common/timeouts.py`.
+  # and Raiden, into `rl/common/timeouts.py`.
   num_generations = int(grpo["num_generations"])
   if num_generations <= 1:
     raise ValueError(

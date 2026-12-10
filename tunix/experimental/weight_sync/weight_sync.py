@@ -16,15 +16,15 @@
 
 from typing import Any, Optional
 
-from tunix.dist_rl.weight_sync import raiden_synchronizer
-from tunix.dist_rl.weight_sync import weight_sync as _weight_sync
-from tunix.dist_rl.weight_sync.weight_sync import *  # pylint: disable=wildcard-import,unused-wildcard-import
+from tunix.rl.weight_sync import raiden_synchronizer
+from tunix.rl.weight_sync import weight_sync as _weight_sync
+from tunix.rl.weight_sync.weight_sync import *  # pylint: disable=wildcard-import,unused-wildcard-import
 
 
 # TODO(tunix-dev): [legacy-maxtext-a2cf3bc8b] Remove this shim module and
 # `create_weight_synchronizer` once pinned `--maxtext-commit=a2cf3bc8b` images
 # are retired and all callers construct `raiden_synchronizer.RaidenSynchronizer`
-# directly via `tunix.dist_rl.weight_sync`.
+# directly via `tunix.rl.weight_sync`.
 def create_weight_synchronizer(
     mode: _weight_sync.WeightSyncMode | str,
     job_name: str,

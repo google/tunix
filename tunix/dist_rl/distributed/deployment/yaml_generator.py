@@ -25,7 +25,7 @@ import string
 import types
 from typing import Any
 
-from tunix.dist_rl.common import env_utils
+from tunix.rl.common import env_utils
 
 _K8S_LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?\Z")
 _K8S_DNS_SUBDOMAIN_RE = re.compile(

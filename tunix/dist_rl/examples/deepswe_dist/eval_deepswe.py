@@ -514,8 +514,8 @@ async def run_controller(args: argparse.Namespace) -> dict[str, object]:
 def register_guarded_env(deepswe_module) -> str:
   """Register the optional action-guard variant of the DeepSWE environment."""
   from examples.deepswe.action_guard import ActionGuard, GuardConfig
-  from tunix.dist_rl.common import registry
   from tunix.rl.agentic.environments.base_environment import EnvStepResult
+  from tunix.rl.common import registry
 
   @registry.register_env("deepswe_eval_guarded")
   class GuardedEvalEnv(deepswe_module.DeepSWEEnv):
@@ -572,12 +572,12 @@ async def run_worker(args: argparse.Namespace):
   from jax.sharding import Mesh
   from transformers import AutoTokenizer
   from tunix.common import configs
-  from tunix.dist_rl.common import datatypes
   from tunix.dist_rl.examples.deepswe_dist import deepswe
-  from tunix.dist_rl.rollout import inprocess_vllm_sampler
   from tunix.dist_rl.worker import remote_execution, rollout_worker
   from tunix.generate import tokenizer_adapter
   from tunix.rl.agentic.parser.chat_template_parser import parser
+  from tunix.rl.common import datatypes
+  from tunix.rl.rollout import inprocess_vllm_sampler
 
   if args.mesh_fsdp * args.mesh_tp != jax.device_count():
     raise ValueError("mesh_fsdp * mesh_tp must equal visible TPU chips")

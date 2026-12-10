@@ -15,8 +15,8 @@
 """Tests for mock_worker."""
 
 from absl.testing import absltest
-from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.worker import mock_worker
+from tunix.rl.common import datatypes
 
 WorkerState = datatypes.WorkerState
 

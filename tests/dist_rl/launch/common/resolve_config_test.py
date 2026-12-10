@@ -27,9 +27,9 @@ from absl.testing import parameterized
 import omegaconf
 from tunix.cli import config as cli_config
 from tunix.common import datatypes as common_datatypes
-from tunix.dist_rl.common import execution_target
-from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.launch.common import resolve_config
+from tunix.rl.common import execution_target
+from tunix.rl.common import gcs_cache
 
 
 class ResolveConfigTest(parameterized.TestCase):
