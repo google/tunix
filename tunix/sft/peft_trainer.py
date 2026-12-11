@@ -363,14 +363,14 @@ class PeftTrainer:
           "resume_from_checkpoint_on_init=False is not supported in SFT"
           " PeftTrainer (v1). Checkpoint restoration control is only supported"
           " in distributed RL PeftTrainer v2"
-          " (tunix.dist_rl.train.peft_trainer_v2)."
+          " (tunix.rl.train.peft_trainer_v2)."
       )
 
     if training_config.get_with_default("skip_step_on_nan", False):
       raise ValueError(
           "skip_step_on_nan is not supported in SFT PeftTrainer (v1). Gradient"
           " NaN skipping is only supported in distributed RL PeftTrainer v2"
-          " (tunix.dist_rl.train.peft_trainer_v2)."
+          " (tunix.rl.train.peft_trainer_v2)."
       )
 
     self.model = model

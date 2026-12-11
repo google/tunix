@@ -18,9 +18,9 @@ import asyncio
 import threading
 
 from absl.testing import absltest
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.worker import trainer_worker as trainer_worker_lib
+from tunix.rl.common import datatypes
+from tunix.rl.train import abstract_trainer
 
 WorkerState = datatypes.WorkerState
 

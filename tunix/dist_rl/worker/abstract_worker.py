@@ -30,7 +30,7 @@ from typing import Any, Self, TypeVar, cast
 import uuid
 
 from absl import logging
-from tunix.dist_rl.common import datatypes
+from tunix.rl.common import datatypes
 
 OFFLOAD_TO_THREAD_ATTR = "_tunix_offload_to_thread"
 _F = TypeVar("_F", bound=Callable[..., Any])

@@ -28,10 +28,10 @@ import threading
 from typing import Any
 
 from absl import logging
-from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.distributed.runtime.discovery import discovery
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import remote_execution
+from tunix.rl.common import datatypes
 
 # TODO(b/577214994): Make the liveness probe timeout configurable through the
 # cluster or fault-tolerance config.

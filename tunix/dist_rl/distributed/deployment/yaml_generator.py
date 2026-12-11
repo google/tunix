@@ -25,9 +25,12 @@ import string
 import types
 from typing import Any
 
-from tunix.dist_rl.common import env_utils
+from tunix.rl.common import env_utils
 
-_K8S_LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$")
+_K8S_LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?\Z")
+_K8S_DNS_SUBDOMAIN_RE = re.compile(
+    r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\Z"
+)
 _STANDALONE_PLACEHOLDER_RE = re.compile(
     r"^(?P<indent>[ \t]*)\$\{(?P<key>[A-Z0-9_]+)\}[ \t]*\n",
     re.MULTILINE,
@@ -208,6 +211,14 @@ def memory_line(quantity: str) -> str:
   return f"memory: {quantity}" if quantity else ""
 
 
+def _kueue_queue_label_line(queue_name: str) -> str:
+  """Returns a quoted `kueue.x-k8s.io/queue-name` label line, or ""."""
+  if not queue_name:
+    return ""
+  validate_k8s_label_value(queue_name, field_name="--queue_name")
+  return f"kueue.x-k8s.io/queue-name: {json.dumps(queue_name)}"
+
+
 def render_memory_resources(request: str, limit: str) -> str:
   """Renders a container's `resources` that set only memory.
 
@@ -257,15 +268,32 @@ def validate_ckpt_gcsfuse_mount_path(mount_path: str) -> None:
     )
 
 
+def validate_k8s_label_value(value: str | None, *, field_name: str) -> None:
+  """Validates a non-empty string against Kubernetes label value syntax."""
+  if not value:
+    return
+  if len(value) > 63 or not _K8S_LABEL_VALUE_RE.fullmatch(value):
+    raise ValueError(
+        f"Invalid {field_name} {value!r}: must be a valid Kubernetes label"
+        " value (<=63 chars, alphanumeric start/end, [-A-Za-z0-9_.])."
+    )
+
+
+def validate_k8s_dns_subdomain(value: str | None, *, field_name: str) -> None:
+  """Validates a non-empty string as a Kubernetes DNS-1123 subdomain name."""
+  if not value:
+    return
+  if len(value) > 253 or not _K8S_DNS_SUBDOMAIN_RE.fullmatch(value):
+    raise ValueError(
+        f"Invalid {field_name} {value!r}: must be a valid Kubernetes DNS"
+        " subdomain name (<=253 chars, lowercase alphanumeric start/end,"
+        " [-a-z0-9.])."
+    )
+
+
 def validate_gang_id(gang_id: str | None) -> None:
   """Validates gang_id against Kubernetes label value syntax rules."""
-  if not gang_id:
-    return
-  if len(gang_id) > 63 or not _K8S_LABEL_VALUE_RE.fullmatch(gang_id):
-    raise ValueError(
-        f"Invalid gang_id {gang_id!r}: must be a valid Kubernetes label value "
-        "(<=63 chars, alphanumeric start/end, [-A-Za-z0-9_.])."
-    )
+  validate_k8s_label_value(gang_id, field_name="gang_id")
 
 
 def render_gang_labels(gang_id: str | None) -> str:
@@ -891,9 +919,10 @@ def build_substitutions(
   else:
     preemptible = env_utils.parse_env_bool("PREEMPTIBLE")
 
+  queue_label_line = _kueue_queue_label_line(args.queue_name)
   labels: list[str] = []
-  if args.queue_name:
-    labels.append(f"    kueue.x-k8s.io/queue-name: {args.queue_name}\n")
+  if queue_label_line:
+    labels.append(f"    {queue_label_line}\n")
   if preemptible:
     labels.append('    scheduling.x-k8s.io/preemptible: "true"\n')
   if args.gang_id:
@@ -947,7 +976,7 @@ def build_substitutions(
       f"priorityClassName: {args.priority_class}" if args.priority_class else ""
   )
   service_account_line = (
-      f"serviceAccountName: {args.service_account}"
+      f"serviceAccountName: {json.dumps(args.service_account)}"
       if args.service_account
       else ""
   )
@@ -1260,6 +1289,7 @@ def build_substitutions(
       "NAMESPACE": args.namespace,
       "QUEUE_NAME": args.queue_name,
       "QUEUE_LABEL": queue_label,
+      "KUEUE_QUEUE_LABEL_LINE": queue_label_line,
       "SERVICE_ACCOUNT_LINE": service_account_line,
       "PRIORITY_CLASS_LINE": priority_class_line,
       "CPU_NODE_SELECTOR": cpu_node_selector,

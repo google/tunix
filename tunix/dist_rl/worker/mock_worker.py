@@ -17,8 +17,8 @@
 import collections
 from typing import Any
 
-from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.worker import abstract_worker
+from tunix.rl.common import datatypes
 
 WorkerState = datatypes.WorkerState
 

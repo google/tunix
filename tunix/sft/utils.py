@@ -35,11 +35,11 @@ import numpy as np
 # here), so importing the registration from it guarantees payloads are pytrees
 # in any JAX trainer process without each engine importing it explicitly.
 # TODO(tsbao): Once MaxText can depend on a Tunix release that ships
-# `tunix.dist_rl.train.jax_pytrees`, have the engines import it directly and
+# `tunix.rl.train.jax_pytrees`, have the engines import it directly and
 # drop this hook (`sft` should not depend on `dist_rl`).
-from tunix.dist_rl.train import jax_pytrees  # pylint: disable=unused-import
 from tunix.oss import utils as google_utils
 from tunix.perf import metrics_reduction
+from tunix.rl.train import jax_pytrees  # pylint: disable=unused-import
 
 
 def make_causal_attn_mask(input_mask: jax.Array) -> jax.Array:
@@ -244,7 +244,7 @@ def is_weighted_metric(value: Any) -> bool:
   """Structurally identifies an unreduced weighted metric.
 
   The wire contract for weighted metrics is structural
-  (`tunix.dist_rl.common.datatypes.WeightedMetricLike`): any object carrying
+  (`tunix.rl.common.datatypes.WeightedMetricLike`): any object carrying
   these fields reduces the same way, whichever framework produced it. Matching
   on the fields rather than on `WeightedMetric` honours that contract.
 

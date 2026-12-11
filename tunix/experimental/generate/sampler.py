@@ -29,13 +29,13 @@ import jax.numpy as jnp
 import jaxtyping
 import numpy as np
 from tunix.common import configs as common_configs
-from tunix.dist_rl.rollout import sampler as sampler_lib
 from tunix.experimental.generate import driver as driver_lib
 from tunix.experimental.generate import engine as engine_lib
 from tunix.experimental.generate import request as request_lib
 from tunix.generate import base_sampler
 from tunix.generate import tokenizer_adapter
 from tunix.generate import utils
+from tunix.rl.rollout import sampler as sampler_lib
 
 
 def _build_engine(

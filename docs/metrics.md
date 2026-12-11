@@ -616,7 +616,7 @@ interactively zoom, pan, and query the execution trace, as shown below:
 For disaggregated distributed RL runs (`tunix.dist_rl`), orchestrator, rollout,
 trainer, and weight-sync processes emit structured OpenTelemetry event logs
 (`tunix.lineage.*`, `tunix.event.*`, `tunix.step.commit`). Use the offline
-converter `tunix.dist_rl.common.lineage_perfetto` to turn one
+converter `tunix.rl.common.lineage_perfetto` to turn one
 run's event logs into Chrome Trace Event JSON for
 [Perfetto UI](https://ui.perfetto.dev/) or programmatic analysis.
 
@@ -670,7 +670,7 @@ mapping:
 ### Step 2: Convert Event Logs to Perfetto Trace JSON
 
 ```bash
-python -m tunix.dist_rl.common.lineage_perfetto \
+python -m tunix.rl.common.lineage_perfetto \
     --input=/tmp/otel_export_dir \
     --run_id=<RUN_ID> \
     --output=/tmp/lineage_trace.json
@@ -692,7 +692,7 @@ python -m tunix.dist_rl.common.lineage_perfetto \
     ```
 
 *   **Programmatic and agent analysis**: Import `parse_path` and `build_trace`
-    from `tunix.dist_rl.common.lineage_perfetto` (or inspect the
+    from `tunix.rl.common.lineage_perfetto` (or inspect the
     output JSON's `traceEvents` list where `ph == "X"` are slices with
     `ts`/`dur` in microseconds and `ph == "i"` are raw instant events) to rank
     straggler trajectories, measure `weight_sync` / `trainer_workers` phase

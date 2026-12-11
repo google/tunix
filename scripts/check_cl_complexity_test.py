@@ -431,7 +431,7 @@ class CheckClComplexityTest(absltest.TestCase):
     self.assertEmpty(leaf_report.trivial_single_call_helpers)
 
     clone_a = tmp_dir / "tunix/sft/peft_trainer.py"
-    clone_b = tmp_dir / "tunix/dist_rl/train/peft_trainer_v2.py"
+    clone_b = tmp_dir / "tunix/rl/train/peft_trainer_v2.py"
     for p in (clone_a, clone_b):
       p.parent.mkdir(parents=True, exist_ok=True)
       p.write_text(legacy_fn, encoding="utf-8")
@@ -439,7 +439,7 @@ class CheckClComplexityTest(absltest.TestCase):
         tmp_dir,
         [
             "tunix/sft/peft_trainer.py",
-            "tunix/dist_rl/train/peft_trainer_v2.py",
+            "tunix/rl/train/peft_trainer_v2.py",
         ],
         collections.defaultdict(str, {"tunix/sft/peft_trainer.py": legacy_fn}),
         cfg,

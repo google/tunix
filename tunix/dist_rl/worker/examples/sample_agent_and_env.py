@@ -19,8 +19,8 @@ This module is automatically discovered by auto_discover_modules.
 
 from typing import Any, Dict
 
-from tunix.dist_rl.common import registry
 from tunix.rl.agentic.environments import base_environment
+from tunix.rl.common import registry
 
 
 class MockK8sClient:

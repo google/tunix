@@ -28,9 +28,9 @@ from typing import cast
 
 from absl import logging
 import numpy as np
-from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import rl_engine_interface
+from tunix.rl.common import datatypes
 
 
 def validate_batch_config(batch_config: batch_assembly.BatchConfig) -> None:

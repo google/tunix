@@ -18,12 +18,12 @@ import importlib
 from unittest import mock
 
 from absl.testing import absltest
-from tunix.dist_rl.common import datatypes as dist_datatypes
-from tunix.dist_rl.train import abstract_trainer as dist_abstract_trainer
-from tunix.dist_rl.weight_sync import raiden_synchronizer as dist_raiden_synchronizer
 from tunix.experimental.common import datatypes as exp_datatypes
 from tunix.experimental.train import abstract_trainer as exp_abstract_trainer
 from tunix.experimental.weight_sync import raiden_synchronizer as exp_raiden_synchronizer
+from tunix.rl.common import datatypes as dist_datatypes
+from tunix.rl.train import abstract_trainer as dist_abstract_trainer
+from tunix.rl.weight_sync import raiden_synchronizer as dist_raiden_synchronizer
 
 
 class ExperimentalShimsTest(absltest.TestCase):

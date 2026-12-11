@@ -36,22 +36,22 @@ from typing import Any, cast
 
 from tunix.common import configs as common_configs
 from tunix.common import datatypes as common_datatypes
-from tunix.dist_rl.common import execution_target
-from tunix.dist_rl.common import gcs_cache
-from tunix.dist_rl.common import timeouts
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
-from tunix.dist_rl.rollout import sampler as sampler_lib
-from tunix.dist_rl.rollout import vllm_from_hf_manifest
-from tunix.dist_rl.weight_sync import fs_synchronizer
-from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
-from tunix.dist_rl.weight_sync import weight_sync as weight_sync_lib
 from tunix.dist_rl.worker import rollout_worker
 from tunix.generate import vllm_model_config
 from tunix.models import automodel
 from tunix.models import naming
 from tunix.rl.agentic.parser.chat_template_parser import parser as chat_parser_lib
+from tunix.rl.common import execution_target
+from tunix.rl.common import gcs_cache
+from tunix.rl.common import timeouts
+from tunix.rl.rollout import sampler as sampler_lib
+from tunix.rl.rollout import vllm_from_hf_manifest
+from tunix.rl.weight_sync import fs_synchronizer
+from tunix.rl.weight_sync import raiden_weight_sync_delegate
+from tunix.rl.weight_sync import weight_sync as weight_sync_lib
 from tunix.utils import maxtext_utils
 
 LOCAL_WORKER_ID = "rollout-0"
@@ -683,7 +683,7 @@ def _create_vanilla_sampler(
     config: rollout_worker.RolloutConfig,
 ) -> sampler_lib.Sampler:
   """Creates the vanilla (native JAX) sampler on the rollout mesh."""
-  from tunix.dist_rl.rollout import (  # pylint: disable=g-import-not-at-top
+  from tunix.rl.rollout import (  # pylint: disable=g-import-not-at-top
       vanilla_sampler,
   )
 
@@ -724,7 +724,7 @@ def _create_inprocess_vllm_sampler(
   _validate_vllm_model_config(hp)
   sync_delegate = _fs_sync_delegate(hp, worker_id, config)
   _import_vllm_sampler()
-  from tunix.dist_rl.rollout import (  # pylint: disable=g-import-not-at-top
+  from tunix.rl.rollout import (  # pylint: disable=g-import-not-at-top
       inprocess_vllm_sampler,
   )
 
@@ -836,7 +836,7 @@ def _create_vllm_sampler(
   """Creates the vLLM `AsyncLLM` sampler."""
   del tokenizer
   _validate_vllm_model_config(hp)
-  from tunix.dist_rl.rollout import (  # pylint: disable=g-import-not-at-top
+  from tunix.rl.rollout import (  # pylint: disable=g-import-not-at-top
       vllm_sampler,
   )
 
@@ -922,7 +922,7 @@ def _load_eval_checkpoint(
   """
   # pylint: disable=g-import-not-at-top
   from maxtext.integration.vllm import scanned_checkpoint_loader
-  from tunix.dist_rl.rollout import inprocess_vllm_sampler
+  from tunix.rl.rollout import inprocess_vllm_sampler
   # pylint: enable=g-import-not-at-top
 
   sampler = worker.sampler

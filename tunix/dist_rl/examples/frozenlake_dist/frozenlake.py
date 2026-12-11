@@ -27,10 +27,10 @@ from typing import Any
 
 import grain
 import numpy as np
-from tunix.dist_rl.common import registry
 from examples.frozenlake import agent as frozenlake_agent
 from examples.frozenlake import data as frozenlake_data
 from examples.frozenlake import env as frozenlake_env
+from tunix.rl.common import registry
 
 FROZENLAKE_ENV_NAME = "frozenlake_env"
 FROZENLAKE_AGENT_NAME = "frozenlake_agent"

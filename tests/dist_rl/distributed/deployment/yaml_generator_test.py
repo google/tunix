@@ -231,7 +231,7 @@ class YamlGeneratorTest(parameterized.TestCase):
       with mock.patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
         yaml_generator.main()
         rendered = mock_stdout.getvalue()
-        self.assertIn("kueue.x-k8s.io/queue-name: test-local-queue", rendered)
+        self.assertIn('kueue.x-k8s.io/queue-name: "test-local-queue"', rendered)
         self.assertIn("namespace: test-namespace", rendered)
 
   def test_generate_yaml_default_namespace(self):
@@ -616,6 +616,115 @@ class YamlGeneratorTest(parameterized.TestCase):
         "--set=service::pipelines::logs::exporters=[debug,file/events]",
         no_gc_args,
     )
+
+  def test_generate_otel_collector_k8s_yaml_queue_label(self):
+    template_file = _get_template_path("jobset.otel.yaml")
+    with open(template_file, "r") as f:
+      template_text = f.read()
+
+    # Empty queue_name drops the placeholder line cleanly so non-Kueue clusters
+    # get byte-identical output with no extra blank lines.
+    without_placeholder = template_text.replace(
+        "    ${KUEUE_QUEUE_LABEL_LINE}\n", ""
+    )
+    self.assertNotEqual(without_placeholder, template_text)
+    empty_args = yaml_generator.parse_args([
+        template_file,
+        "--jobset_name=test-user-otel",
+        "--namespace=test-ns",
+        "--queue_name=",
+    ])
+    rendered = yaml_generator.render_template(template_text, empty_args)
+    self.assertEqual(
+        rendered,
+        yaml_generator.render_template(without_placeholder, empty_args),
+    )
+    self.assertNotIn("kueue.x-k8s.io/queue-name", rendered)
+    dep, svc = list(yaml.safe_load_all(rendered))
+    self.assertEqual(dep["metadata"]["labels"], {"app": "test-user-otel"})
+    self.assertEqual(svc["metadata"]["labels"], {"app": "test-user-otel"})
+
+    # Explicit queue_name attaches only to Deployment.metadata.labels and stays
+    # a YAML string even for bool/int-like tokens ("true", "123"); the same
+    # quoting holds for serviceAccountName.
+    for queue_val, sa_val in (
+        ("default", "otel-collector"),
+        ("true", "true"),
+        ("123", "123"),
+    ):
+      with self.subTest(queue_name=queue_val, service_account=sa_val):
+        with_queue = yaml_generator.render_template(
+            template_text,
+            yaml_generator.parse_args([
+                template_file,
+                "--jobset_name=test-user-otel",
+                "--namespace=test-ns",
+                f"--queue_name={queue_val}",
+                f"--service_account={sa_val}",
+            ]),
+        )
+        dep, svc = list(yaml.safe_load_all(with_queue))
+        self.assertEqual(
+            dep["metadata"]["labels"],
+            {"app": "test-user-otel", "kueue.x-k8s.io/queue-name": queue_val},
+        )
+        self.assertIsInstance(
+            dep["metadata"]["labels"]["kueue.x-k8s.io/queue-name"], str
+        )
+        self.assertEqual(
+            dep["spec"]["template"]["spec"]["serviceAccountName"], sa_val
+        )
+        self.assertIsInstance(
+            dep["spec"]["template"]["spec"]["serviceAccountName"], str
+        )
+        self.assertEqual(
+            dep["spec"]["template"]["metadata"]["labels"],
+            {"app": "test-user-otel"},
+        )
+        self.assertEqual(svc["metadata"]["labels"], {"app": "test-user-otel"})
+
+    # Invalid Kubernetes label values (whitespace, leading dashes, YAML-special
+    # brackets, newlines, >63 chars) fail fast.
+    for bad_queue in (
+        "   ",
+        "[a]",
+        "--flag",
+        "default\ninjected: 1",
+        "default\n",
+        "a" * 64,
+    ):
+      with self.subTest(bad_queue=bad_queue):
+        with self.assertRaisesRegex(ValueError, "Invalid --queue_name"):
+          yaml_generator.render_template(
+              template_text,
+              yaml_generator.parse_args([
+                  template_file,
+                  "--jobset_name=test-user-otel",
+                  "--namespace=test-ns",
+                  f"--queue_name={bad_queue}",
+              ]),
+          )
+
+  def test_validate_k8s_dns_subdomain(self):
+    for valid in ("", None, "otel-collector", "otel.collector", "a.b-1.c"):
+      with self.subTest(valid=valid):
+        yaml_generator.validate_k8s_dns_subdomain(valid, field_name="sa")
+    yaml_generator.validate_k8s_dns_subdomain("a" * 253, field_name="sa")
+    for invalid in (
+        ".sa",
+        "sa.",
+        "a..b",
+        "a.-b",
+        "a-.b",
+        "-sa",
+        "sa-",
+        "BadSA",
+        "sa\n",
+        "a" * 254,
+    ):
+      with self.subTest(invalid=invalid):
+        with self.assertRaisesRegex(ValueError, "Invalid sa"):
+          yaml_generator.validate_k8s_dns_subdomain(invalid, field_name="sa")
 
   def test_generate_pathways_yaml_init_containers(self):
     template_file = _get_template_path("jobset.pathways.yaml")

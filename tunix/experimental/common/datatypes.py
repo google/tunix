@@ -20,7 +20,7 @@
 # the `sys.modules` alias preserves runtime module identity and `mock.patch`
 # compatibility across `tunix.experimental` and `tunix.dist_rl`.
 import sys
-from tunix.dist_rl.common import datatypes as _datatypes
-from tunix.dist_rl.common.datatypes import *  # pylint: disable=wildcard-import,unused-wildcard-import
+from tunix.rl.common import datatypes as _datatypes
+from tunix.rl.common.datatypes import *  # pylint: disable=wildcard-import,unused-wildcard-import
 
 sys.modules[__name__] = _datatypes
