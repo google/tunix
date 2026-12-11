@@ -229,7 +229,7 @@ MAX_STEPS = int(NUM_BATCHES * NUM_ITERATIONS * TRAIN_FRACTION * NUM_EPOCHS)
 
 MAX_CONCURRENCY = args.max_concurrency
 OFF_POLICY_STEPS = 0
-MODEL_DTYPE = jnp.bfloat16
+MODEL_DTYPE = jnp.dtype(jnp.bfloat16)
 
 LEARNING_RATE = args.learning_rate
 B1 = args.b1
@@ -375,7 +375,7 @@ if ENABLE_FLASH_ATTENTION:
   config.flash_attention_block_size = 256
   config.use_sliding_window_kv_cache = False
 if ENABLE_MIX_PRECISION:
-  config.dtype = jnp.bfloat16
+  config.dtype = jnp.dtype(jnp.bfloat16)
 
 # Reference: keep bf16 storage (frozen, never updated -> HBM savings safe).
 gemma4_ref = params_lib.create_model_from_safe_tensors(
@@ -388,7 +388,7 @@ show_hbm_usage("after loading gemma4_ref")
 # silently rounds every update to zero in optax.apply_updates, so the policy
 # never moves. Forward compute can still be bf16 via config.dtype.
 gemma4_actor = params_lib.create_model_from_safe_tensors(
-    MODEL_DOWNLOAD_DIR, config, trainer_mesh, dtype=jnp.float32
+    MODEL_DOWNLOAD_DIR, config, trainer_mesh, dtype=jnp.dtype(jnp.float32)
 )
 show_hbm_usage("after loading gemma4_actor")
 
