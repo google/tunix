@@ -30,7 +30,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tunix.experimental.zero_tim_kernel import model_contracts
-from tunix.experimental.zero_tim_kernel import pallas_matmul
 
 BM = 8
 BF = 128
@@ -204,11 +203,7 @@ def rmsnorm(
       ),
       compiler_params=pltpu.CompilerParams(
           dimension_semantics=("parallel",),
-          allow_input_fusion=(
-              (True, True)
-              if pallas_matmul.input_fusion_enabled()
-              else (False, False)
-          ),
+          allow_input_fusion=(False, False),
           shape_invariant_numerics=shape_invariant_numerics,
       ),
       interpret=interpret,

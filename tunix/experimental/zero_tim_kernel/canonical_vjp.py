@@ -18,31 +18,28 @@ very same program as the engine's scoring forward (B) for their log-probs to
 be bitwise equal. Every coat below therefore uses the Pallas kernel verbatim
 as the primal and differentiates a pure-JAX replica in the backward:
 
-* `canonical_matmul`: a fixed-K-block (contract BK) replica of the forward's
-  accumulation order; optionally replaced by one plain dot's transpose
-  (`CANON_MATMUL_VJP_PLAIN`, default on) because the backward only has to be
-  a correct gradient, not a bitwise one;
-* `canonical_rmsnorm`: the declared bit-exact semantic of the Pallas norm. Its
-  pullback is the transpose of `plain_rmsnorm` (one f32 row reduction):
-  differentiating the `BF`-block unrolled replica transposes into one slice /
-  reduce fusion per block (~9x the plain VJP on TPU), and the gradient has no
-  bitwise contract;
+* `plain_matmul`: one plain bf16 dot whose JAX transpose
+  (`plain_matmul_pullback`) is used for all projection pullbacks (the backward
+  only needs a correct gradient, not a bitwise one; `canonical_matmul` remains
+  as the pure-JAX fixed-K-block reference);
+* `plain_rmsnorm`: one f32 row reduction whose transpose is used for all
+  RMSNorm pullbacks (differentiating the `BF`-block unrolled replica transposes
+  into one slice/reduce fusion per block, ~9x slower on TPU);
 * `canonical_swiglu`: `silu(gate) * up` in bf16;
-* `fused_matmul` / `fused_norm_matmul`: horizontally fused projection coats
-  that keep the un-concatenated parameter views `(w_parts)` as the VJP residual
-  and re-materialize the concatenation inside the backward behind an
-  `optimization_barrier` to avoid keeping a duplicate copy of the layer weights
-  live across the forward-to-backward span.
+* `fused_matmul` / `fused_norm_matmul` / `fused_norm_matmul_split`:
+  horizontally fused projection coats that keep the un-concatenated parameter
+  views `(w_parts)` as the VJP residual and re-materialize the concatenation
+  only when needed inside the backward behind an `optimization_barrier` to
+  avoid keeping a duplicate copy of the layer weights live across the
+  forward-to-backward span.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 import dataclasses
-import os
 from typing import NotRequired, TypedDict
 
-from absl import logging
 import jax
 from jax import lax
 import jax.numpy as jnp
@@ -84,35 +81,6 @@ def canonical_matmul(x, y, *, contract: model_contracts.ModelContract):
 
 
 canonical_swiglu = pallas_swiglu.canonical_swiglu
-
-
-PLAIN_VJP_ENV = "CANON_MATMUL_VJP_PLAIN"
-_PLAIN_RECEIPT = set()
-
-
-def plain_matmul_vjp_enabled():
-  """Whether projection pullbacks are the transposes of one plain bf16 dot.
-
-  Default on. `CANON_MATMUL_VJP_PLAIN=0` keeps the K-block replica pullback as
-  an explicit A/B path.
-
-  Returns:
-    True unless `CANON_MATMUL_VJP_PLAIN=0` is set.
-  """
-  value = os.environ.get(PLAIN_VJP_ENV, "1")
-  if value not in ("0", "1"):
-    raise ValueError(f"{PLAIN_VJP_ENV} must be unset, 0 or 1, got {value!r}")
-  if value not in _PLAIN_RECEIPT:
-    _PLAIN_RECEIPT.add(value)
-    logging.info(
-        "[PATHTRACE] %s=%s projection VJPs use %s",
-        PLAIN_VJP_ENV,
-        value,
-        "plain bf16 dots (dX = cot.W^T, dW = X^T.cot; default)"
-        if value == "1"
-        else "the K-block replica pullback (explicit A/B path)",
-    )
-  return value == "1"
 
 
 def plain_matmul(x, y):
@@ -206,23 +174,8 @@ def _tile_kwargs(
   }
 
 
-def _require_contract(contract, what: str) -> model_contracts.ModelContract:
-  if contract is None:
-    raise ValueError(
-        f"{what}: {PLAIN_VJP_ENV}=0 selects the K-block replica pullback, "
-        "which needs the model contract (pass contract=...)"
-    )
-  return contract
-
-
-def matmul(
-    x,
-    y,
-    *,
-    forward,
-    contract: model_contracts.ModelContract | None = None,
-):
-  """Use `forward` verbatim for primal and `canonical_matmul` only for VJP."""
+def matmul(x, y, *, forward):
+  """Use `forward` verbatim for primal and `plain_matmul_pullback` for VJP."""
 
   @jax.custom_vjp
   def op(a, b):
@@ -233,15 +186,7 @@ def matmul(
 
   def bwd(residual, cotangent):
     a, b = residual
-    if plain_matmul_vjp_enabled():
-      return plain_matmul_pullback(a, b, cotangent)
-    replica_contract = _require_contract(contract, "canonical_vjp matmul")
-    _, pullback = jax.vjp(
-        lambda a_, b_: canonical_matmul(a_, b_, contract=replica_contract),
-        a,
-        b,
-    )
-    return pullback(cotangent)
+    return plain_matmul_pullback(a, b, cotangent)
 
   op.defvjp(fwd, bwd)
   return op(x, y)
@@ -273,24 +218,9 @@ def swiglu(
   return op(gate, up)
 
 
-def norm_matmul(
-    x,
-    gamma,
-    y,
-    *,
-    epsilon: float,
-    forward,
-    contract: model_contracts.ModelContract | None = None,
-):
-  """`pallas_norm_matmul` coat: fused Pallas primal, composed plain-norm VJP."""
+def norm_matmul(x, gamma, y, *, epsilon: float, forward):
+  """`pallas_norm_matmul` coat: fused Pallas primal, plain composed VJP."""
   norm_for_vjp = _rmsnorm_for_vjp(epsilon)
-
-  def oracle(a, g, b):
-    return canonical_matmul(
-        norm_for_vjp(a, g),
-        b,
-        contract=_require_contract(contract, "pallas_norm_matmul"),
-    )
 
   @jax.custom_vjp
   def op(a, g, b):
@@ -301,13 +231,10 @@ def norm_matmul(
 
   def bwd(residual, cotangent):
     a, g, b = residual
-    if plain_matmul_vjp_enabled():
-      h, norm_pullback = jax.vjp(norm_for_vjp, a, g)
-      dh, db = plain_matmul_pullback(h, b, cotangent)
-      da, dg = norm_pullback(dh)
-      return da, dg, db
-    _, pullback = jax.vjp(oracle, a, g, b)
-    return pullback(cotangent)
+    h, norm_pullback = jax.vjp(norm_for_vjp, a, g)
+    dh, db = plain_matmul_pullback(h, b, cotangent)
+    da, dg = norm_pullback(dh)
+    return da, dg, db
 
   op.defvjp(fwd, bwd)
   return op(x, gamma, y)
@@ -415,15 +342,7 @@ def fused_matmul(
     a, ws = residual
     ws_late, cotangent = lax.optimization_barrier((ws, cotangent))
     w_fused = jnp.concatenate(ws_late, axis=1)
-    if plain_matmul_vjp_enabled():
-      da, dw = plain_matmul_pullback(a, w_fused, cotangent)
-    else:
-      _, pullback = jax.vjp(
-          lambda a_, b_: canonical_matmul(a_, b_, contract=contract),
-          a,
-          w_fused,
-      )
-      da, dw = pullback(cotangent)
+    da, dw = plain_matmul_pullback(a, w_fused, cotangent)
     dws = tuple(jnp.split(dw, split_points, axis=1))
     return da, dws
 
@@ -588,15 +507,7 @@ def fused_norm_matmul(
     ws_late, cotangent = lax.optimization_barrier((ws, cotangent))
     w_fused = jnp.concatenate(ws_late, axis=1)
     h, norm_pullback = jax.vjp(plan.norm_for_vjp, a, g)
-    if plain_matmul_vjp_enabled():
-      dh, dw = plain_matmul_pullback(h, w_fused, cotangent)
-    else:
-      _, pullback = jax.vjp(
-          lambda h_, b_: canonical_matmul(h_, b_, contract=contract),
-          h,
-          w_fused,
-      )
-      dh, dw = pullback(cotangent)
+    dh, dw = plain_matmul_pullback(h, w_fused, cotangent)
     da, dg = norm_pullback(dh)
     dws = tuple(jnp.split(dw, plan.split_points, axis=1))
     return da, dg, dws
@@ -622,12 +533,11 @@ def fused_norm_matmul_split(
   before the kernel and no column slices after it, with the same forward bits
   as `fused_norm_matmul`'s columns.
 
-  Under the default plain-matmul VJP (`CANON_MATMUL_VJP_PLAIN=1`), the backward
-  differentiates one `plain_matmul` per part (matching the stock per-projection
-  pullback without concatenating weights or cotangents): each part's `dh_i`
-  rounds to bf16 before summing into `dh`, so `da` and `dg` match the stock
-  per-part gradient rather than `fused_norm_matmul`'s single concatenated-dot
-  rounding.
+  The backward differentiates one `plain_matmul` per part (matching the stock
+  per-projection pullback without concatenating weights or cotangents): each
+  part's `dh_i` rounds to bf16 before summing into `dh`, so `da` and `dg` match
+  the stock per-part gradient rather than `fused_norm_matmul`'s single
+  concatenated-dot rounding.
 
   Args:
     x_2d: `[M, K]` un-normalized rows (residual stream).
@@ -703,27 +613,14 @@ def fused_norm_matmul_split(
 
   def op_bwd(residual, cotangents):
     a, g, ws = residual
-    if plain_matmul_vjp_enabled():
 
-      def plain(a_, g_, ws_):
-        h = plan.norm_for_vjp(a_, g_)
-        return tuple(plain_matmul(h, w) for w in ws_)
+    def plain(a_, g_, ws_):
+      h = plan.norm_for_vjp(a_, g_)
+      return tuple(plain_matmul(h, w) for w in ws_)
 
-      _, pullback = jax.vjp(plain, a, g, ws)
-      da, dg, dws = pullback(tuple(cotangents))
-      return da, dg, tuple(dws)
-    ws_late, cotangents = lax.optimization_barrier((ws, cotangents))
-    w_fused = jnp.concatenate(ws_late, axis=1)
-    cot = jnp.concatenate(cotangents, axis=1)
-    h, norm_pullback = jax.vjp(plan.norm_for_vjp, a, g)
-    _, pullback = jax.vjp(
-        lambda h_, b_: canonical_matmul(h_, b_, contract=contract),
-        h,
-        w_fused,
-    )
-    dh, dw = pullback(cot)
-    da, dg = norm_pullback(dh)
-    return da, dg, tuple(jnp.split(dw, plan.split_points, axis=1))
+    _, pullback = jax.vjp(plain, a, g, ws)
+    da, dg, dws = pullback(tuple(cotangents))
+    return da, dg, tuple(dws)
 
   op.defvjp(op_fwd, op_bwd)
   return tuple(o.astype(out_dtype) for o in op(x_bf16, gamma_bf16, parts))
@@ -746,7 +643,7 @@ def fused_gate_up_swiglu(
   `fused_matmul` / `fused_norm_matmul` -> `swiglu`) that never writes the
   `[M, 2F]` gate / up projections to HBM in inference programs. The backward
   is the composition of the existing pullbacks: `canonical_swiglu` on
-  `(gate, up)`, one plain (or K-block replica) matmul pullback per weight, and
+  `(gate, up)`, one plain matmul pullback per weight, and
   the RMSNorm pullback (`_rmsnorm_for_vjp`) when `gamma` is given.
 
   `op_fwd` runs `gate_up_swiglu_with_projections` and keeps `(gate, up)` as the
@@ -877,18 +774,8 @@ def fused_gate_up_swiglu(
     # One pullback per weight: no `[K, 2F]` weight or `[M, 2F]` cotangent
     # concatenation is ever materialized (the two `dh` partials are summed in
     # f32; gradients have no bitwise contract).
-    if plain_matmul_vjp_enabled():
-      dh_g, dwg = plain_matmul_pullback(h, wg, d_gate)
-      dh_u, dwu = plain_matmul_pullback(h, wu, d_up)
-    else:
-
-      def replica(h_, b_):
-        return canonical_matmul(h_, b_, contract=contract)
-
-      _, pullback_g = jax.vjp(replica, h, wg)
-      _, pullback_u = jax.vjp(replica, h, wu)
-      dh_g, dwg = pullback_g(d_gate)
-      dh_u, dwu = pullback_u(d_up)
+    dh_g, dwg = plain_matmul_pullback(h, wg, d_gate)
+    dh_u, dwu = plain_matmul_pullback(h, wu, d_up)
     dh = (dh_g.astype(jnp.float32) + dh_u.astype(jnp.float32)).astype(h.dtype)
     if norm_pullback is None:
       return dh, None, dwg, dwu

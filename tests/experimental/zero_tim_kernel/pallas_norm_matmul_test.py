@@ -101,7 +101,8 @@ class NormMatmulTest(parameterized.TestCase):
       self, block_m, block_n, group_n, k_steps
   ):
     # Exact operands (see above): the planned tiles of `fused_tiles` and the
-    # pre-P3 tiles agree bit for bit; the TPU sweep checks random operands.
+    # default contract tiles agree bit for bit; the TPU sweep checks random
+    # operands.
     rng = np.random.default_rng(block_m + group_n + k_steps)
     x = test_utils.exact_bf16(rng, (512, 1024))
     gamma = jnp.ones((1024,), jnp.bfloat16)

@@ -33,6 +33,7 @@ from flax import nnx
 import jax
 from jax import numpy as jnp
 import numpy as np
+from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import rpa_canonical
 from tunix.experimental.zero_tim_kernel import rpa_diff_chunked
 from tunix.experimental.zero_tim_kernel import test_utils
@@ -185,7 +186,7 @@ class LayoutTest(parameterized.TestCase):
     v = jnp.asarray(rng.standard_normal((5, kh, d)), dtype)
     kv = rpa_backend.merge_kv(k, v)
     packing = rpa_backend.kv_packing(dtype)
-    n2p = rpa_backend.round_up(2 * kh, packing) // packing
+    n2p = model_contracts.round_up(2 * kh, packing) // packing
     self.assertEqual(kv.shape, (5, n2p, packing, 128))
     flat = kv.reshape(5, n2p * packing, 128)
     for h in range(kh):  # combined head 2h is K_h, 2h + 1 is V_h
