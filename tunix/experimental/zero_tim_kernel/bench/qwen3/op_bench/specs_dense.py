@@ -135,7 +135,7 @@ def tokamax_xla_rmsnorm(x: jax.Array, gamma: jax.Array) -> jax.Array:
 
 def zero_tim_norm_qkv(x, gamma, wq, wk, wv):
   """`CanonAttention._qkv_proj(norm_weight=...)` per rank (one Pallas call)."""
-  out = canonical_vjp.fused_norm_matmul(
+  return canonical_vjp.fused_norm_matmul_split(
       x,
       gamma,
       (wq, wk, wv),
@@ -144,8 +144,6 @@ def zero_tim_norm_qkv(x, gamma, wq, wk, wv):
       interpret=_interpret(),
       out_dtype=jnp.bfloat16,
   )
-  nq, nk = int(wq.shape[1]), int(wk.shape[1])
-  return tuple(jnp.split(out, [nq, nq + nk], axis=1))
 
 
 def zero_tim_unfused_norm_qkv(x, gamma, wq, wk, wv):

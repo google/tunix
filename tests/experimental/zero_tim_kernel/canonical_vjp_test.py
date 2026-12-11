@@ -534,6 +534,149 @@ class CoatTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(dw1, dw1_ref)
     test_utils.assert_bitwise_equal(dw2, dw2_ref)
 
+  @parameterized.named_parameters(
+      ("train_parts_plain", "1", 1024, (512, 256), "canon_norm_matmul_parts2_"),
+      ("train_parts_canon", "0", 1024, (512, 256), "canon_norm_matmul_parts2_"),
+      (
+          "decode_parts_ng2_plain",
+          "1",
+          12,
+          (512, 256),
+          "canon_norm_matmul_parts2_bm16_bn384_ng2_",
+      ),
+      (
+          "decode_parts_ng2_canon",
+          "0",
+          12,
+          (512, 256),
+          "canon_norm_matmul_parts2_bm16_bn384_ng2_",
+      ),
+      (
+          "unaligned_fallback_plain",
+          "1",
+          12,
+          (256, 128),
+          "canon_norm_matmul_bm16_",
+      ),
+      (
+          "unaligned_fallback_canon",
+          "0",
+          12,
+          (256, 128),
+          "canon_norm_matmul_bm16_",
+      ),
+      # n_total=768 == n_padded and n_groups=2, but 384 % (2 * 128) != 0,
+      # exercising the per-part width alignment guard.
+      (
+          "part_alignment_fallback_plain",
+          "1",
+          12,
+          (384, 384),
+          "canon_norm_matmul_bm16_",
+      ),
+      (
+          "part_alignment_fallback_canon",
+          "0",
+          12,
+          (384, 384),
+          "canon_norm_matmul_bm16_",
+      ),
+  )
+  def test_fused_norm_matmul_split(self, plain, m, widths, want_kernel_prefix):
+    os.environ[canonical_vjp.PLAIN_VJP_ENV] = plain
+    rng = np.random.default_rng(16)
+    x = test_utils.random_bf16(rng, (m, 512))
+    w1 = test_utils.random_bf16(rng, (512, widths[0]), scale=0.05)
+    w2 = test_utils.random_bf16(rng, (512, widths[1]), scale=0.05)
+    cot = jnp.asarray(rng.standard_normal((m, sum(widths))), jnp.float32)
+
+    def split(a, g, b1, b2):
+      return jnp.concatenate(
+          canonical_vjp.fused_norm_matmul_split(
+              a,
+              g,
+              (b1, b2),
+              norm_eps=_EPS,
+              contract=self.contract,
+              interpret=True,
+          ),
+          axis=1,
+      )
+
+    def fused(a, g, b1, b2):
+      return canonical_vjp.fused_norm_matmul(
+          a,
+          g,
+          (b1, b2),
+          norm_eps=_EPS,
+          contract=self.contract,
+          interpret=True,
+      )
+
+    def part_ref(a, g, b1, b2):
+      h = _norm_vjp_reference(a, g)
+      return jnp.concatenate(
+          (
+              canonical_vjp.plain_matmul(h, b1),
+              canonical_vjp.plain_matmul(h, b2),
+          ),
+          axis=1,
+      )
+
+    args = (x, self.gamma, w1, w2)
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      got_out = split(*args)
+    self.assertLen(spy.call_args_list, 1)
+    kernel_name = spy.call_args_list[0].kwargs["name"]
+    self.assertTrue(
+        kernel_name.startswith(want_kernel_prefix),
+        f"{kernel_name!r} does not start with {want_kernel_prefix!r}",
+    )
+    if want_kernel_prefix == "canon_norm_matmul_parts2_":
+      self.assertNotIn("_ng", kernel_name)
+    test_utils.assert_bitwise_equal(got_out, fused(*args))
+    with jax.checking_leaks():
+      got = _grads(split, cot, *args)
+      want = _grads(part_ref if plain == "1" else fused, cot, *args)
+    for g_got, g_want in zip(got, want):
+      test_utils.assert_bitwise_equal(g_got, g_want)
+
+  def test_fused_norm_matmul_split_bk64_falls_back(self):
+    # Custom block_k=64 (not a multiple of 128) must fall back to concatenated
+    # norm_matmul rather than raising inside norm_matmul_parts.
+    bk64_contract = model_contracts.ModelContract(
+        name="test_bk64",
+        block_m=128,
+        block_n=256,
+        block_k=64,
+    )
+    rng = np.random.default_rng(17)
+    x = test_utils.random_bf16(rng, (16, 512))
+    w1 = test_utils.random_bf16(rng, (512, 512), scale=0.05)
+    w2 = test_utils.random_bf16(rng, (512, 256), scale=0.05)
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      outs = canonical_vjp.fused_norm_matmul_split(
+          x,
+          self.gamma,
+          (w1, w2),
+          norm_eps=_EPS,
+          contract=bk64_contract,
+          interpret=True,
+      )
+    self.assertLen(spy.call_args_list, 1)
+    self.assertTrue(
+        spy.call_args_list[0].kwargs["name"].startswith("canon_norm_matmul_bm")
+    )
+    want = canonical_vjp.fused_norm_matmul(
+        x,
+        self.gamma,
+        (w1, w2),
+        norm_eps=_EPS,
+        contract=bk64_contract,
+        interpret=True,
+    )
+    test_utils.assert_bitwise_equal(jnp.concatenate(outs, axis=1), want)
+
   def test_fused_ops_validate_inputs_and_wide_n_padding(self):
     qwen4b = model_contracts.get_contract("qwen4b")
     rng = np.random.default_rng(7)
@@ -580,6 +723,7 @@ class CoatTest(parameterized.TestCase):
         jax.eval_shape(fn, *args)
       self.assertLen(spy.call_args_list, 1)
       call = spy.call_args_list[0]
+      self.assertTrue(call.kwargs["compiler_params"].shape_invariant_numerics)
       return (
           call.kwargs["name"],
           tuple(call.kwargs["grid_spec"].grid),
@@ -612,6 +756,62 @@ class CoatTest(parameterized.TestCase):
     self.assertIn("_bm8_bn768_gn768_bk256x4", name)
     self.assertEqual(grid, (1, 2, 4))
     self.assertIsNone(vmem)
+
+    # fused_norm_matmul_split Qwen3-8B TP=4 QKV (1024, 256, 256):
+    # train (M=4096) raises scoped VMEM with n_groups=1; decode (M=8) uses
+    # n_groups=2 across both TensorCores with default VMEM.
+    w_q = jax.ShapeDtypeStruct((4096, 1024), jnp.bfloat16)
+    w_kv = jax.ShapeDtypeStruct((4096, 256), jnp.bfloat16)
+    name, grid, vmem = _trace(
+        lambda a, g, wq, wk, wv: canonical_vjp.fused_norm_matmul_split(
+            a, g, (wq, wk, wv), norm_eps=_EPS, contract=qwen8b, interpret=True
+        ),
+        jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16),
+        gamma,
+        w_q,
+        w_kv,
+        w_kv,
+    )
+    self.assertEqual(name, "canon_norm_matmul_parts3_bm512_bn512_bk256x4_f4096")
+    self.assertEqual(grid, (8, 1, 4))
+    self.assertEqual(vmem, v5p_vmem_limit)
+
+    name, grid, vmem = _trace(
+        lambda a, g, wq, wk, wv: canonical_vjp.fused_norm_matmul_split(
+            a, g, (wq, wk, wv), norm_eps=_EPS, contract=qwen8b, interpret=True
+        ),
+        jax.ShapeDtypeStruct((8, 4096), jnp.bfloat16),
+        gamma,
+        w_q,
+        w_kv,
+        w_kv,
+    )
+    self.assertEqual(
+        name, "canon_norm_matmul_parts3_bm8_bn768_ng2_bk256x4_f4096"
+    )
+    self.assertEqual(grid, (1, 2, 4))
+    self.assertIsNone(vmem)
+
+    # Non-default contract block_k=128 (qwen4b) is forwarded to
+    # norm_matmul_parts rather than falling back to the kernel's bk=256 default.
+    qwen4b = model_contracts.get_contract("qwen4b")
+    gamma_4b = jax.ShapeDtypeStruct((2560,), jnp.bfloat16)
+    w_q_4b = jax.ShapeDtypeStruct((2560, 1024), jnp.bfloat16)
+    w_kv_4b = jax.ShapeDtypeStruct((2560, 256), jnp.bfloat16)
+    name, grid, _ = _trace(
+        lambda a, g, wq, wk, wv: canonical_vjp.fused_norm_matmul_split(
+            a, g, (wq, wk, wv), norm_eps=_EPS, contract=qwen4b, interpret=True
+        ),
+        jax.ShapeDtypeStruct((4096, 2560), jnp.bfloat16),
+        gamma_4b,
+        w_q_4b,
+        w_kv_4b,
+        w_kv_4b,
+    )
+    self.assertEqual(
+        name, "canon_norm_matmul_parts3_bm512_bn512_bk128x4_f2560"
+    )
+    self.assertEqual(grid, (8, 1, 5))
 
     # fused_gate_up_swiglu primal (emit=False, with norm): GN=3072 fits VMEM.
     x_train = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)

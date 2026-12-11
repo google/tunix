@@ -2211,28 +2211,33 @@ class CanonAttention(nnx.Module):
     _, kv_heads, _ = wk.shape
     tp_size, mesh = _active_tp_size_and_mesh('tp')
 
-    def fused_2d(
+    def qkv_2d(
         a_2d: jax.Array, g: jax.Array | None, ws: Tuple[jax.Array, ...]
-    ) -> jax.Array:
-      if g is None:
-        return canonical_vjp.fused_matmul(
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+      if g is not None:
+        # One output per projection straight from `norm_matmul_parts` on
+        # admitted plans (training and multi-group decode, no weight
+        # concatenation or output slices; same bits).
+        q_, k_, v_ = canonical_vjp.fused_norm_matmul_split(
             a_2d,
+            g,
             ws,
+            norm_eps=self.config.norm_eps,
             contract=self.contract,
             interpret=interpret,
             out_dtype=self.config.dtype,
         )
-      # `norm_eps` is a static Python float shared by every norm of the model
-      # (never a traced operand, so the fusion is safe under `jax.checkpoint`).
-      return canonical_vjp.fused_norm_matmul(
+        return q_, k_, v_
+      n_q, n_k = int(ws[0].shape[1]), int(ws[1].shape[1])
+      qkv = canonical_vjp.fused_matmul(
           a_2d,
-          g,
           ws,
-          norm_eps=self.config.norm_eps,
           contract=self.contract,
           interpret=interpret,
           out_dtype=self.config.dtype,
       )
+      q_, k_, v_ = jnp.split(qkv, [n_q, n_q + n_k], axis=1)
+      return q_, k_, v_
 
     if (
         mesh is not None
@@ -2260,10 +2265,11 @@ class CanonAttention(nnx.Module):
             wv_3d: jax.Array,
             g_1d: jax.Array | None,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
-          # The fused coats concatenate `[W_q | W_k | W_v]` inside the forward
-          # only; their VJP residuals keep the un-fused parameter views so the
-          # fusion adds no persistent weight copy (see the helpers).
-          out_qkv_2d = fused_2d(
+          # Admitted norm+QKV plans read `(W_q, W_k, W_v)` directly inside
+          # `norm_matmul_parts`; fallback / non-norm plans concatenate inside
+          # the forward only, and all VJP residuals keep the un-fused views so
+          # fusion adds no persistent weight copy.
+          q_2d, k_2d, v_2d = qkv_2d(
               a_3d.reshape(b * t, d),
               g_1d,
               (
@@ -2271,9 +2277,6 @@ class CanonAttention(nnx.Module):
                   wk_3d.reshape(d, kv_dim),
                   wv_3d.reshape(d, kv_dim),
               ),
-          )
-          q_2d, k_2d, v_2d = jnp.split(
-              out_qkv_2d, [q_dim, q_dim + kv_dim], axis=1
           )
           return (
               q_2d.reshape(b, t, qh_loc, head_dim),
@@ -2305,7 +2308,7 @@ class CanonAttention(nnx.Module):
 
     q_dim = q_heads * head_dim
     kv_dim = kv_heads * head_dim
-    out_qkv_2d = fused_2d(
+    q_2d, k_2d, v_2d = qkv_2d(
         x_arr.reshape(b * t, d),
         gamma,
         (
@@ -2314,7 +2317,6 @@ class CanonAttention(nnx.Module):
             wv.reshape(d, kv_dim),
         ),
     )
-    q_2d, k_2d, v_2d = jnp.split(out_qkv_2d, [q_dim, q_dim + kv_dim], axis=1)
     return (
         q_2d.reshape(b, t, q_heads, head_dim),
         k_2d.reshape(b, t, kv_heads, head_dim),

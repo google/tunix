@@ -118,6 +118,86 @@ class RmsnormTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "epsilon"):
       pallas_rmsnorm.canonical_rmsnorm(x, weight, epsilon=-1.0)
 
+  def test_canonical_rms_inv_rejects_invalid_inputs(self):
+    xf = jnp.zeros((8, 2, pallas_rmsnorm.BF), jnp.float32)
+    with self.assertRaisesRegex(ValueError, "expects float32"):
+      pallas_rmsnorm.canonical_rms_inv(
+          jnp.zeros((8, 256), jnp.float32), f=256, epsilon=_EPS
+      )
+    with self.assertRaisesRegex(ValueError, "expects float32"):
+      pallas_rmsnorm.canonical_rms_inv(
+          jnp.zeros((8, 2, 64), jnp.float32),
+          f=2 * pallas_rmsnorm.BF,
+          epsilon=_EPS,
+      )
+    with self.assertRaisesRegex(ValueError, "expects float32"):
+      pallas_rmsnorm.canonical_rms_inv(
+          xf.astype(jnp.bfloat16), f=2 * pallas_rmsnorm.BF, epsilon=_EPS
+      )
+    with self.assertRaisesRegex(ValueError, "f =="):
+      pallas_rmsnorm.canonical_rms_inv(xf, f=128, epsilon=_EPS)
+    with self.assertRaisesRegex(ValueError, "f =="):
+      pallas_rmsnorm.canonical_rms_inv(
+          jnp.zeros((8, 0, pallas_rmsnorm.BF), jnp.float32), f=0, epsilon=_EPS
+      )
+    for bad_eps in (0.0, -1e-6, float("nan")):
+      with self.assertRaisesRegex(ValueError, "epsilon"):
+        pallas_rmsnorm.canonical_rms_inv(xf, f=256, epsilon=bad_eps)
+
+  def test_apply_rms_inv_validates_and_matches_canonical(self):
+    rng = np.random.default_rng(7)
+    x = test_utils.random_bf16(rng, (8, 256), scale=2.0)
+    weight = test_utils.random_bf16(rng, (256,))
+    xf = x.astype(jnp.float32).reshape(
+        8, 256 // pallas_rmsnorm.BF, pallas_rmsnorm.BF
+    )
+    inv_1d = pallas_rmsnorm.canonical_rms_inv(xf, f=256, epsilon=_EPS)
+    wf_1d = weight.astype(jnp.float32)
+
+    sl = slice(64, 192)
+    x_sl = x[:, sl]
+    inv_2d = jnp.broadcast_to(inv_1d[:, None], x_sl.shape)
+    wf_sl_1d = wf_1d[sl]
+    wf_sl_2d = wf_sl_1d[None, :]
+    for out_dtype in (jnp.bfloat16, jnp.float32):
+      expected = pallas_rmsnorm.canonical_rmsnorm(
+          x, weight, epsilon=_EPS, out_dtype=out_dtype
+      )[:, sl]
+      test_utils.assert_bitwise_equal(
+          pallas_rmsnorm.apply_rms_inv(
+              x_sl, inv_1d, wf_sl_1d, out_dtype=out_dtype
+          ),
+          expected,
+      )
+      test_utils.assert_bitwise_equal(
+          pallas_rmsnorm.apply_rms_inv(
+              x_sl, inv_2d, wf_sl_2d, out_dtype=out_dtype
+          ),
+          expected,
+      )
+    for bad_x in (
+        jnp.ones((8,), jnp.bfloat16),
+        jnp.ones((8, 128), jnp.float32),
+    ):
+      with self.assertRaisesRegex(ValueError, "apply_rms_inv expects bf16"):
+        pallas_rmsnorm.apply_rms_inv(bad_x, inv_1d, wf_sl_1d)
+    for bad_inv in (
+        jnp.ones((1, 128), jnp.float32),
+        jnp.ones((8,), jnp.bfloat16),
+    ):
+      with self.assertRaisesRegex(
+          ValueError, "apply_rms_inv expects float32 inv"
+      ):
+        pallas_rmsnorm.apply_rms_inv(x_sl, bad_inv, wf_sl_1d)
+    for bad_wf in (
+        jnp.ones((8, 1), jnp.float32),
+        jnp.ones((128,), jnp.bfloat16),
+    ):
+      with self.assertRaisesRegex(
+          ValueError, "apply_rms_inv expects float32 wf"
+      ):
+        pallas_rmsnorm.apply_rms_inv(x_sl, inv_1d, bad_wf)
+
 
 if __name__ == "__main__":
   absltest.main()
