@@ -13,7 +13,6 @@
 # limitations under the License.
 """Tests for fixed_lm_head (CPU, Pallas interpret mode)."""
 
-import os
 from unittest import mock
 
 from absl.testing import absltest
@@ -23,7 +22,6 @@ from jax.experimental import pallas as pl
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 import numpy as np
-from tunix.experimental.zero_tim_kernel import canonical_vjp
 from tunix.experimental.zero_tim_kernel import fixed_lm_head
 from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import test_utils
@@ -41,10 +39,6 @@ class FixedLmHeadTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    patcher = mock.patch.dict(os.environ)
-    patcher.start()
-    self.addCleanup(patcher.stop)
-    os.environ.pop(canonical_vjp.PLAIN_VJP_ENV, None)
     self.contract = model_contracts.get_contract("qwen8b")
     self.local_matmul = fixed_lm_head.canonical_local_matmul(
         self.contract, interpret=True

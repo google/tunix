@@ -290,12 +290,12 @@ vllm_config:
 """
     pipeline = _make_pipeline_with_cli_args(
         extra,
-        ["agent_class_path=examples.deepswe.swe_agent.SWEAgent"],
+        ["agent_class_path=tunix.examples.rl.deepswe.swe_agent.SWEAgent"],
     )
 
     self.assertEqual(
         pipeline.config["agent_class_path"],
-        "examples.deepswe.swe_agent.SWEAgent",
+        "tunix.examples.rl.deepswe.swe_agent.SWEAgent",
     )
 
   def test_agentic_nullable_dict_can_be_overridden_from_cli(self):
@@ -378,13 +378,13 @@ vllm_config:
 """
     with mock.patch.dict(
         os.environ,
-        {"T_AGENT_CLASS_PATH": "examples.deepswe.swe_agent.SWEAgent"},
+        {"T_AGENT_CLASS_PATH": "tunix.examples.rl.deepswe.swe_agent.SWEAgent"},
     ):
       pipeline = _make_pipeline_with_cli_args(extra, [])
 
     self.assertEqual(
         pipeline.config["agent_class_path"],
-        "examples.deepswe.swe_agent.SWEAgent",
+        "tunix.examples.rl.deepswe.swe_agent.SWEAgent",
     )
 
   def test_standard_grpo_dispatches_to_standard(self):

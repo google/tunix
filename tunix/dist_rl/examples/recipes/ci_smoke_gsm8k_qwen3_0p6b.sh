@@ -15,8 +15,8 @@
 # ==============================================================================
 # CI Smoke Test Recipe: Qwen3-0.6B on GSM8K with Raiden Weight Sync
 # ==============================================================================
-# Layered on `../math_gsm8k_dist/launcher.sh`
-# (`../math_gsm8k_dist/gsm8k.yaml`).
+# Layered on `../../../examples/rl/math_gsm8k/launcher.sh`
+# (`../../../examples/rl/math_gsm8k/gsm8k.yaml`).
 # Single-host TPU (v6e-8) end-to-end smoke test for distributed RL with Raiden:
 # - Trainer: Native Tunix PeftTrainer (model_source="huggingface") on chips 0..3 (TP=4)
 # - Rollout: inprocess_vllm (vllm_jax) on chips 4..7 (TP=4)
@@ -36,7 +36,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # train_micro_batch_size = 4) above 1: at exactly 1, PeftTrainer v2 takes the
 # single-microstep fast path, whose gradient accumulator is discarded across
 # the jit boundary ("The gradient accumulator is empty").
-exec "${DIR}/../math_gsm8k_dist/launcher.sh" \
+exec "${DIR}/../../../examples/rl/math_gsm8k/launcher.sh" \
   model_config.model_name="Qwen3-0.6B" \
   model_config.model_source="huggingface" \
   model_config.model_id="Qwen/Qwen3-0.6B" \

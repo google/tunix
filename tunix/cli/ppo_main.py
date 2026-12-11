@@ -19,7 +19,7 @@ Set ``training_mode: "ppo"`` (default) for standard single-turn PPO.
 Usage::
 
     # Standard PPO
-    bash examples/rl/ppo/gsm8k/run_gemma2_2b.sh
+    bash tunix/examples/rl/math_gsm8k/v1/ppo/run_gemma2_2b.sh
 
 """
 

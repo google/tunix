@@ -18,7 +18,7 @@
 
 * `zero_tim`: `qwen3_model_canon.canon_qk_norm_rope` (one
   `pallas_qk_norm_rope` launch; Pallas backward via `qk_norm_rope_vjp`).
-* `zero_tim_glue`: the pre-P2 path (`FUSED_QK_NORM_ROPE = False`):
+* `zero_tim_glue`: the fallback XLA RoPE glue path:
   `_canon_rmsnorm_nd` on q and on k, then `apply_rope_canonical_qk` (XLA RoPE
   with `ROPE_PAD_ROWS` padding, `optimization_barrier`s and hard rounding).
 * `xla`: the stock Qwen3 `RMSNorm` + `apply_rope`, fused freely by XLA.
@@ -40,8 +40,8 @@ sharded on K (`P(None, 'tp')`), weights on rows (`P('tp', None)`), replicated
   a `check_vma=False` shard_map, exactly as `CanonEinsum` / `CanonMLP` do; the
   reducer form (`_forward_tp_sum_mode`: GATHER / SCATTER) is in the case note.
   Only the forward is Zero-TIM-specific: the backward is the transpose of one
-  plain bf16 dot (`canonical_vjp.plain_matmul_pullback`, the default
-  `CANON_MATMUL_VJP_PLAIN=1`) and the TP sum's VJP broadcasts the cotangent,
+  plain bf16 dot (`canonical_vjp.plain_matmul_pullback`) and the TP sum's VJP
+  broadcasts the cotangent,
   so the gradients are bitwise those of the XLA baselines and any fwd+bwd
   delta comes from the forward.
 * `xla`: local `jnp.dot` + `lax.psum` in a shard_map.
@@ -96,7 +96,7 @@ def _view(decode: bool, m: int) -> tuple[int, int]:
 
 
 def _qk_zero_tim(q, k, gq, gk, pos, *, decode: bool, interpret: bool):
-  """`canon_qk_norm_rope` (the P2 path, `FUSED_QK_NORM_ROPE = True`)."""
+  """`canon_qk_norm_rope` (the fused Pallas q/k-norm + RoPE path)."""
   b, t = _view(decode, int(q.shape[0]))
   q_out, k_out = canon.canon_qk_norm_rope(
       q.reshape(b, t, _QH, _D),

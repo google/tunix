@@ -81,6 +81,7 @@ OrchestratorPhase = Literal[
     "checkpoint",
     "weight_sync",
 ]
+OrchestratorQueue = Literal["raw_partial", "raw_ready", "scored"]
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
@@ -94,6 +95,7 @@ WEIGHT_SYNC_MODES: tuple[WeightSyncMode, ...] = get_args(WeightSyncMode)
 WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
 ORCHESTRATOR_MODES: tuple[OrchestratorMode, ...] = get_args(OrchestratorMode)
 ORCHESTRATOR_PHASES: tuple[OrchestratorPhase, ...] = get_args(OrchestratorPhase)
+ORCHESTRATOR_QUEUES: tuple[OrchestratorQueue, ...] = get_args(OrchestratorQueue)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -670,6 +672,22 @@ ORCHESTRATOR_STEP_DURATION_SPEC = register(
             ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
             ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
         ),
+    )
+)
+ORCHESTRATOR_QUEUE_GROUPS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.orchestrator.queue.groups",
+        kind="gauge",
+        role="orchestrator",
+        unit="{group}",
+        description=(
+            "Live prompt groups buffered in active orchestrator pipeline queues"
+            " (raw_partial, raw_ready, scored)."
+        ),
+        y_label="groups",
+        group_by=("queue",),
+        plot_type="STACKED_AREA",
+        aggregations=(("ALIGN_MEAN", "REDUCE_MEAN"),),
     )
 )
 ORCHESTRATOR_STEP_SPEC = register(

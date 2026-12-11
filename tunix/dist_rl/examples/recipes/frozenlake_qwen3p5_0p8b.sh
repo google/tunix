@@ -15,8 +15,8 @@
 # ==============================================================================
 # Recipe: Qwen3.5 0.8B (TP=1) on FrozenLake on a >=2-Chip TPU Host
 # ==============================================================================
-# Layered on `../frozenlake_dist/launcher.sh`
-# (`../frozenlake_dist/frozenlake.yaml`). Uses symmetric 1-chip host bounds
+# Layered on `../../../examples/rl/frozenlake/launcher.sh`
+# (`../../../examples/rl/frozenlake/frozenlake.yaml`). Uses symmetric 1-chip host bounds
 # (`tpu_chips_per_host_bounds="1,1,1"`) so both processes share the same local
 # TPU topology contract while keeping rollout at `TP=1` (`mapping_vllm_jax`).
 # - Trainer: 1x1 on chip 0 (`float32` parameter load, `bfloat16` compute)
@@ -34,7 +34,7 @@ set -Eeuo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-exec "${DIR}/../frozenlake_dist/launcher.sh" \
+exec "${DIR}/../../../examples/rl/frozenlake/launcher.sh" \
   model_config.model_name="Qwen3.5-0.8B" \
   model_config.model_id="Qwen/Qwen3.5-0.8B" \
   tokenizer_config.tokenizer_path="Qwen/Qwen3.5-0.8B" \

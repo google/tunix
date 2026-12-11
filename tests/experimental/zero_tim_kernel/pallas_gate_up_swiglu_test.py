@@ -13,7 +13,6 @@
 # limitations under the License.
 """Tests for pallas_gate_up_swiglu (CPU, Pallas interpret mode)."""
 
-import os
 from unittest import mock
 
 from absl.testing import absltest
@@ -115,7 +114,8 @@ class GateUpSwigluTest(parameterized.TestCase):
       self, with_norm, block_m, block_n, group_n, k_steps
   ):
     # Exact operands (see above): the planned tiles of `fused_tiles` and the
-    # pre-P3 tiles agree bit for bit; the TPU sweep checks random operands.
+    # default contract tiles agree bit for bit; the TPU sweep checks random
+    # operands.
     rng = np.random.default_rng(block_m + group_n + k_steps)
     m = max(block_m, 8)
     x = test_utils.exact_bf16(rng, (m, 1024))
@@ -333,18 +333,12 @@ class FusedGateUpSwigluVjpTest(parameterized.TestCase):
     )
 
   @parameterized.named_parameters(
-      ("matmul_m5_plain1", False, 5, "1"),
-      ("matmul_m5_plain0", False, 5, "0"),
-      ("norm_matmul_m5_plain1", True, 5, "1"),
-      ("norm_matmul_m5_plain0", True, 5, "0"),
-      ("norm_matmul_m130_plain1", True, 130, "1"),
-      ("norm_matmul_m130_plain0", True, 130, "0"),
+      ("matmul_m5", False, 5),
+      ("norm_matmul_m5", True, 5),
+      ("norm_matmul_m130", True, 130),
   )
-  def test_forward_and_gradients_match_the_unfused_coats(
-      self, with_norm, m, plain_vjp
-  ):
-    with mock.patch.dict(os.environ, {canonical_vjp.PLAIN_VJP_ENV: plain_vjp}):
-      self._check_forward_and_gradients(with_norm, m)
+  def test_forward_and_gradients_match_the_unfused_coats(self, with_norm, m):
+    self._check_forward_and_gradients(with_norm, m)
 
   def _check_forward_and_gradients(self, with_norm, m):
     rng = np.random.default_rng(11 + m)
@@ -477,10 +471,9 @@ class FusedGateUpSwigluVjpTest(parameterized.TestCase):
     dh = (dh_g.astype(jnp.float32) + dh_u.astype(jnp.float32)).astype(h.dtype)
     want_dx, want_dg = norm_pullback(dh)
 
-    with mock.patch.dict(os.environ, {canonical_vjp.PLAIN_VJP_ENV: "1"}):
-      out, pullback = jax.vjp(fused, x, gamma, w_gate, w_up)
-      inference = fused(x, gamma, w_gate, w_up)
-      got_grads = pullback(cot)
+    out, pullback = jax.vjp(fused, x, gamma, w_gate, w_up)
+    inference = fused(x, gamma, w_gate, w_up)
+    got_grads = pullback(cot)
     test_utils.assert_bitwise_equal(out, inference)
     for got, want in zip(got_grads, (want_dx, want_dg, want_dwg, want_dwu)):
       test_utils.assert_bitwise_equal(got, want)

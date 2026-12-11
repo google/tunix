@@ -14,6 +14,7 @@
 
 """Tests for the type-agnostic packing core logic."""
 
+import contextlib
 import dataclasses
 import importlib.abc
 import importlib.machinery
@@ -28,6 +29,7 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
+from tunix.common import configs as common_configs
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.common import packing
 
@@ -1466,6 +1468,869 @@ class PadTopKTest(absltest.TestCase):
     self.assertTrue(np.isneginf(logps[1]).all())
     with self.assertRaisesRegex(ValueError, "top-k logprobs"):
       packing.pad_topk([None], [None], [2], max_length=4, k=2)
+
+
+def _random_bins(rng, *, budget, segment_alignment_boundary, pack_size):
+  """Random bins, filled as `fill_one_chunk` fills them.
+
+  Includes empty items, prompt-only or completion-only items, random carried
+  per-token fields, and `int16` / `uint8` / `uint10` (`K % 4 == 0` and
+  `K % 4 != 0`) routed experts.
+
+  Args:
+    rng: NumPy random generator.
+    budget: Tokens per row.
+    segment_alignment_boundary: The packer's segment alignment.
+    pack_size: Number of rows in the chunk.
+
+  Returns:
+    Tuple of `(bins, carried)`.
+  """
+  carried = tuple(f for f in packing.PER_TOKEN_FIELDS if rng.random() < 0.5)
+  routed_mode = str(
+      rng.choice(["none", "int16", "uint8", "uint10_4", "uint10_6"])
+  )
+  top_k = {"none": 0, "int16": 2, "uint8": 3, "uint10_4": 4, "uint10_6": 6}[
+      routed_mode
+  ]
+  encode_mode = (
+      "uint10" if routed_mode.startswith("uint10") else routed_mode
+  )
+  items = []
+  for _ in range(int(rng.integers(1, 10))):
+    if rng.random() < 0.1:
+      p = c = 0
+    else:
+      n = int(rng.integers(1, max(2, budget // int(rng.integers(1, 5)))))
+      p = int(rng.integers(0, n + 1))
+      c = n - p
+    routed = None
+    if routed_mode != "none" and rng.random() < 0.85:
+      raw = rng.integers(0, 64, (p + c, 3, top_k)).astype(np.int16)
+      routed = packing.encode_routed_experts(
+          raw, mode=encode_mode, batched=False
+      )
+    items.append(
+        packing.PackItem(
+            prompt_ids=rng.integers(5, 1000, p).astype(np.int32),
+            completion_ids=rng.integers(5, 1000, c).astype(np.int32),
+            completion_mask=(rng.random(c) < 0.8).astype(np.float32),
+            advantages=rng.standard_normal(c).astype(np.float32),
+            per_token={
+                f: rng.standard_normal(c).astype(np.float32) for f in carried
+            },
+            policy_version=np.array([int(rng.integers(0, 9))]),
+            routed_experts=routed,
+        )
+    )
+  bins, _ = packing.fill_one_chunk(
+      items,
+      pack_size=pack_size,
+      budget=budget,
+      max_segments=8,
+      segment_alignment_boundary=segment_alignment_boundary,
+  )
+  return bins, carried
+
+
+def _row_arrays(chunk):
+  """Every `[rows, budget, ...]` array of a PackedChunk, by name."""
+  arrays = {
+      name: np.asarray(getattr(chunk, name))
+      for name in (
+          "ids",
+          "prompt_mask",
+          "completion_mask",
+          "advantages",
+          "segment_ids",
+          "segment_positions",
+      )
+  }
+  for name, values in chunk.per_token.items():
+    arrays[f"per_token/{name}"] = np.asarray(values)
+  if chunk.routed_experts is not None:
+    arrays["routed_experts"] = np.asarray(chunk.routed_experts)
+  return arrays
+
+
+def _rotated_like_pad_first(end, *, pad_align):
+  """The "end" chunk's rows, each rotated right by its rounded trailing padding."""
+  arrays = _row_arrays(end)
+  budget = arrays["ids"].shape[1]
+  shifts = []
+  for seg in arrays["segment_ids"]:
+    real = np.flatnonzero(seg > 0)
+    trailing = budget - 1 - int(real[-1]) if real.size else 0
+    shifts.append(trailing // pad_align * pad_align)
+  rotated = {
+      name: np.stack([np.roll(a[r], s, axis=0) for r, s in enumerate(shifts)])
+      for name, a in arrays.items()
+  }
+  return rotated, shifts
+
+
+@contextlib.contextmanager
+def _packing_backend(use_cpp: bool):
+  orig_ext = packing._packing_ext
+  if use_cpp:
+    assert orig_ext is not None
+    yield
+    return
+  try:
+    packing._packing_ext = None
+    yield
+  finally:
+    packing._packing_ext = orig_ext
+
+
+class PadPositionTest(parameterized.TestCase):
+  """pad_position="start": each packed row's padding goes in front of it."""
+
+  def _assert_same_chunk(self, got, want):
+    got_arrays, want_arrays = _row_arrays(got), _row_arrays(want)
+    self.assertCountEqual(got_arrays, want_arrays)
+    for name, value in want_arrays.items():
+      self.assertEqual(got_arrays[name].dtype, value.dtype, name)
+      np.testing.assert_array_equal(got_arrays[name], value, err_msg=name)
+    self.assertEqual(got.num_real_segments, want.num_real_segments)
+    self.assertEqual(len(got.policy_versions), len(want.policy_versions))
+    for a, b in zip(got.policy_versions, want.policy_versions):
+      self.assertIs(a, b)
+
+  def test_defaults_and_reexports(self):
+    self.assertEqual(packing.DEFAULT_PAD_POSITION, "end")
+    self.assertEqual(packing.DEFAULT_PAD_ALIGN, 4096)
+    self.assertEqual(packing.PAD_POSITIONS, ("end", "start"))
+    self.assertIs(
+        packing.resolve_pack_pad_align, common_configs.resolve_pack_pad_align
+    )
+    self.assertIs(
+        packing.validate_pack_padding_config,
+        common_configs.validate_pack_padding_config,
+    )
+
+  @parameterized.parameters(True, False)
+  def test_start_row_layout(self, use_cpp):
+    items = [
+        _item([1, 2], [3, 4, 5], adv=1.5),
+        _item([6], [7, 8], adv=0.5),
+    ]
+    with _packing_backend(use_cpp):
+      [row] = packing.pack_chunk(
+          [items],
+          budget=16,
+          pad_id=0,
+          carried=(),
+          segment_alignment_boundary=1,
+          pad_position="start",
+          pad_align=4,
+      )
+    # 8 tokens and 8 of padding: the row moves right by 8.
+    np.testing.assert_array_equal(row.ids, [0] * 8 + [1, 2, 3, 4, 5, 6, 7, 8])
+    np.testing.assert_array_equal(row.segment_ids, [0] * 8 + [1] * 5 + [2] * 3)
+    np.testing.assert_array_equal(
+        row.segment_positions, [0] * 8 + [0, 1, 2, 3, 4, 0, 1, 2]
+    )
+    np.testing.assert_array_equal(
+        row.prompt_mask, [0] * 8 + [1, 1, 0, 0, 0, 1, 0, 0]
+    )
+    np.testing.assert_array_equal(
+        row.completion_mask, [0] * 8 + [0, 0, 1, 1, 1, 0, 1, 1]
+    )
+    np.testing.assert_allclose(
+        row.advantages, [0] * 8 + [0, 0, 1.5, 1.5, 1.5, 0, 0.5, 0.5]
+    )
+    self.assertEqual(row.num_real_segments, 2)
+
+  @parameterized.parameters(True, False)
+  def test_start_rounds_the_shift_down_to_pad_align(self, use_cpp):
+    # 7 tokens leave 9 of padding: pad_align 4 moves the row by 8, and one
+    # padding token stays at the end.
+    with _packing_backend(use_cpp):
+      [row] = packing.pack_chunk(
+          [[_item([1, 2, 3], [4, 5, 6, 7])]],
+          budget=16,
+          pad_id=0,
+          carried=(),
+          segment_alignment_boundary=1,
+          pad_position="start",
+          pad_align=4,
+      )
+    np.testing.assert_array_equal(row.ids, [0] * 8 + [1, 2, 3, 4, 5, 6, 7, 0])
+    np.testing.assert_array_equal(row.segment_ids, [0] * 8 + [1] * 7 + [0])
+
+  @parameterized.parameters(True, False)
+  def test_start_keeps_segment_starts_aligned(self, use_cpp):
+    # With 64-token alignment the "end" row holds [0, 30) and [64, 84) and 428
+    # tokens of padding; pad_align 128 moves it by 384.
+    items = [
+        _item(np.arange(1, 11), np.arange(1, 21)),
+        _item(np.arange(1, 6), np.arange(1, 16)),
+    ]
+    with _packing_backend(use_cpp):
+      [row] = packing.pack_chunk(
+          [items],
+          budget=512,
+          pad_id=0,
+          carried=(),
+          segment_alignment_boundary=64,
+          pad_position="start",
+          pad_align=128,
+      )
+    np.testing.assert_array_equal(
+        np.flatnonzero(row.segment_ids == 1), np.arange(384, 414)
+    )
+    np.testing.assert_array_equal(
+        np.flatnonzero(row.segment_ids == 2), np.arange(448, 468)
+    )
+
+  @parameterized.parameters(True, False)
+  def test_start_moves_by_the_default_pad_align(self, use_cpp):
+    with _packing_backend(use_cpp):
+      [row] = packing.pack_chunk(
+          [[_item(np.arange(1, 11), np.arange(1, 21))]],
+          budget=8192,
+          pad_id=0,
+          carried=(),
+          segment_alignment_boundary=64,
+          pad_position="start",
+      )
+      # 30 tokens leave 8162 of padding: the row moves by lcm(4096, 64) = 4096.
+      np.testing.assert_array_equal(
+          np.flatnonzero(row.segment_ids), np.arange(4096, 4126)
+      )
+      # With segment_alignment_boundary=96, pad_align=None resolves to
+      # lcm(4096, 96) = 12288.
+      [row_lcm] = packing.pack_chunk(
+          [[_item(np.arange(1, 11), np.arange(1, 21))]],
+          budget=16384,
+          pad_id=0,
+          carried=(),
+          segment_alignment_boundary=96,
+          pad_position="start",
+      )
+      np.testing.assert_array_equal(
+          np.flatnonzero(row_lcm.segment_ids), np.arange(12288, 12318)
+      )
+
+  @parameterized.parameters(True, False)
+  def test_start_measures_the_padding_after_the_last_real_token(self, use_cpp):
+    # The shift is the padding after the row's last token, rounded down to
+    # pad_align; trailing, leading, and middle zero-token segments preserve
+    # exact segment numbering and alignment.
+    bins = [
+        [_item(np.arange(1, 41), np.arange(1, 61)), _item([], [])],
+        [_item([], []), _item(np.arange(1, 41), np.arange(1, 61))],
+        [
+            _item(np.arange(1, 6), np.arange(1, 6)),
+            _item([], []),
+            _item(np.arange(1, 6), np.arange(1, 6)),
+        ],
+    ]
+    with _packing_backend(use_cpp):
+      end = packing.pack_chunk(
+          bins,
+          budget=300,
+          pad_id=0,
+          carried=(),
+          segment_alignment_boundary=64,
+      )
+      chunk = packing.pack_chunk(
+          bins,
+          budget=300,
+          pad_id=0,
+          carried=(),
+          segment_alignment_boundary=64,
+          pad_position="start",
+          pad_align=64,
+      )
+    want, _ = _rotated_like_pad_first(end, pad_align=64)
+    got = _row_arrays(chunk)
+    for name, value in want.items():
+      np.testing.assert_array_equal(got[name], value, err_msg=name)
+    np.testing.assert_array_equal(
+        np.flatnonzero(chunk.segment_ids[0]), np.arange(192, 292)
+    )
+    np.testing.assert_array_equal(
+        np.flatnonzero(chunk.segment_ids[1] == 2), np.arange(192, 292)
+    )
+    np.testing.assert_array_equal(
+        np.flatnonzero(chunk.segment_ids[2] == 1), np.arange(192, 202)
+    )
+    np.testing.assert_array_equal(
+        np.flatnonzero(chunk.segment_ids[2] == 3), np.arange(256, 266)
+    )
+
+  @parameterized.parameters(True, False)
+  def test_start_overflow_and_bad_routed_length_raise(self, use_cpp):
+    with _packing_backend(use_cpp):
+      # Real segment overflow reports the unshifted bin size.
+      with self.assertRaisesRegex(
+          ValueError, r"pack_bin: bin size 10 exceeds budget 8\."
+      ):
+        packing.pack_chunk(
+            [[_item([1, 2, 3, 4], [5, 6, 7, 8, 9, 10])]],
+            budget=8,
+            pad_id=0,
+            carried=(),
+            segment_alignment_boundary=1,
+            pad_position="start",
+            pad_align=4,
+        )
+      # Trailing empty segment whose alignment pushes past budget still raises.
+      with self.assertRaisesRegex(
+          ValueError, r"pack_bin: bin size 128 exceeds budget 120\."
+      ):
+        packing.pack_chunk(
+            [[_item(np.arange(1, 41), np.arange(1, 61)), _item([], [])]],
+            budget=120,
+            pad_id=0,
+            carried=(),
+            segment_alignment_boundary=64,
+            pad_position="start",
+            pad_align=64,
+        )
+      # Empty segment with non-empty routed_experts still raises under shift>0.
+      bad_empty = _item([], [])
+      object.__setattr__(
+          bad_empty, "routed_experts", np.zeros((1, 2, 2), dtype=np.int16)
+      )
+      with self.assertRaisesRegex(
+          ValueError,
+          r"routed_experts token length 1 exceeds segment token length 0",
+      ):
+        packing.pack_chunk(
+            [[_item([1, 2], [3, 4]), bad_empty]],
+            budget=16,
+            pad_id=0,
+            carried=(),
+            segment_alignment_boundary=4,
+            pad_position="start",
+            pad_align=4,
+        )
+
+  @parameterized.parameters(True, False)
+  def test_start_moves_routing_and_per_token_values_with_their_tokens(
+      self, use_cpp
+  ):
+    routing = np.arange(3 * 2 * 2, dtype=np.int16).reshape(3, 2, 2)
+    item = packing.PackItem(
+        prompt_ids=np.array([1], dtype=np.int32),
+        completion_ids=np.array([2, 3], dtype=np.int32),
+        completion_mask=np.ones(2, dtype=np.float32),
+        advantages=np.ones(2, dtype=np.float32),
+        per_token={"returns": np.array([1.0, 2.0], dtype=np.float32)},
+        routed_experts=routing,
+    )
+    with _packing_backend(use_cpp):
+      [row] = packing.pack_chunk(
+          [[item]],
+          budget=8,
+          pad_id=0,
+          carried=("returns",),
+          segment_alignment_boundary=1,
+          pad_position="start",
+          pad_align=4,
+      )
+    # 3 tokens and 5 of padding: the row moves right by 4.
+    np.testing.assert_array_equal(row.ids, [0, 0, 0, 0, 1, 2, 3, 0])
+    np.testing.assert_allclose(
+        row.per_token["returns"], [0, 0, 0, 0, 0, 1, 2, 0]
+    )
+    np.testing.assert_array_equal(row.routed_experts[4:7], routing)
+    np.testing.assert_array_equal(
+        row.routed_experts[:4], agent_types.UNSET_ROUTED_EXPERT
+    )
+    np.testing.assert_array_equal(
+        row.routed_experts[7:], agent_types.UNSET_ROUTED_EXPERT
+    )
+
+  @parameterized.named_parameters(
+      ("int16_cpp", "int16", 6, True),
+      ("int16_py", "int16", 6, False),
+      ("uint8_cpp", "uint8", 6, True),
+      ("uint8_py", "uint8", 6, False),
+      ("uint10_div4_cpp", "uint10", 8, True),
+      ("uint10_div4_py", "uint10", 8, False),
+      ("uint10_tail_cpp", "uint10", 6, True),
+      ("uint10_tail_py", "uint10", 6, False),
+  )
+  def test_start_preserves_encoded_routed_experts(self, enc, top_k, use_cpp):
+    raw = np.arange(3 * 2 * top_k, dtype=np.int16).reshape(3, 2, top_k) % 64
+    with _packing_backend(use_cpp):
+      encoded = packing.encode_routed_experts(raw, mode=enc, batched=False)
+      item = _item([1], [2, 3], routed=encoded)
+      chunk = packing.pack_chunk(
+          [[item], []],
+          budget=8,
+          pad_id=0,
+          carried=(),
+          segment_alignment_boundary=1,
+          pad_position="start",
+          pad_align=4,
+      )
+      decoded = packing.decode_routed_experts(
+          chunk.routed_experts, batched=True
+      )
+    np.testing.assert_array_equal(decoded[0, 4:7], raw)
+    np.testing.assert_array_equal(
+        decoded[0, :4], agent_types.UNSET_ROUTED_EXPERT
+    )
+    np.testing.assert_array_equal(
+        decoded[0, 7:], agent_types.UNSET_ROUTED_EXPERT
+    )
+    np.testing.assert_array_equal(decoded[1], agent_types.UNSET_ROUTED_EXPERT)
+
+  @parameterized.parameters(True, False)
+  def test_start_is_the_end_row_rotated_by_its_rounded_padding(self, use_cpp):
+    rng = np.random.default_rng(0)
+    shifted_rows = 0
+    with _packing_backend(use_cpp):
+      for _ in range(200):
+        sam = int(rng.choice([1, 8, 64, 128]))
+        budget = int(rng.choice([256, 300, 1000, 1024, 4096, 8192]))
+        pad_align = sam * int(rng.choice([1, 2, 4, 16]))
+        bins, carried = _random_bins(
+            rng,
+            budget=budget,
+            segment_alignment_boundary=sam,
+            pack_size=int(rng.integers(1, 5)),
+        )
+        kwargs = dict(
+            budget=budget,
+            pad_id=3,
+            carried=carried,
+            segment_alignment_boundary=sam,
+        )
+        end = packing.pack_chunk(bins, **kwargs)
+        start = packing.pack_chunk(
+            bins, pad_position="start", pad_align=pad_align, **kwargs
+        )
+        want, shifts = _rotated_like_pad_first(end, pad_align=pad_align)
+        got = _row_arrays(start)
+        self.assertCountEqual(got, want)
+        for name, value in want.items():
+          self.assertEqual(got[name].dtype, value.dtype, name)
+          np.testing.assert_array_equal(got[name], value, err_msg=name)
+        self.assertEqual(start.num_real_segments, end.num_real_segments)
+        for a, b in zip(start.policy_versions, end.policy_versions):
+          self.assertIs(a, b)
+        for r, shift in enumerate(shifts):
+          self.assertFalse(got["segment_ids"][r, :shift].any())
+          np.testing.assert_array_equal(got["ids"][r, :shift], 3)
+          seg_starts = np.flatnonzero(
+              (got["segment_ids"][r] > 0) & (got["segment_positions"][r] == 0)
+          )
+          np.testing.assert_array_equal(seg_starts % sam, 0)
+        shifted_rows += sum(s > 0 for s in shifts)
+    self.assertGreater(shifted_rows, 100)
+
+  @parameterized.parameters(True, False)
+  def test_start_keeps_each_token_with_its_values(self, use_cpp):
+    rng = np.random.default_rng(1)
+    with _packing_backend(use_cpp):
+      for _ in range(50):
+        bins, carried = _random_bins(
+            rng, budget=4096, segment_alignment_boundary=64, pack_size=3
+        )
+        chunk = packing.pack_chunk(
+            bins,
+            budget=4096,
+            pad_id=3,
+            carried=carried,
+            segment_alignment_boundary=64,
+            pad_position="start",
+            pad_align=512,
+        )
+        for r, bin_items in enumerate(bins):
+          real_items = [item for item in bin_items if item.num_tokens]
+          for seg, item in enumerate(real_items, start=1):
+            p = item.prompt_ids.shape[0]
+            where = np.flatnonzero(chunk.segment_ids[r] == seg)
+            self.assertLen(where, item.num_tokens)
+            self.assertEqual(where[-1] - where[0] + 1, item.num_tokens)
+            np.testing.assert_array_equal(
+                chunk.ids[r, where],
+                np.concatenate([item.prompt_ids, item.completion_ids]),
+            )
+            np.testing.assert_array_equal(
+                chunk.segment_positions[r, where], np.arange(item.num_tokens)
+            )
+            np.testing.assert_array_equal(chunk.prompt_mask[r, where[:p]], 1.0)
+            np.testing.assert_array_equal(chunk.prompt_mask[r, where[p:]], 0.0)
+            np.testing.assert_array_equal(
+                chunk.completion_mask[r, where[p:]], item.completion_mask
+            )
+            np.testing.assert_array_equal(
+                chunk.advantages[r, where[p:]], item.advantages
+            )
+            for name in carried:
+              np.testing.assert_array_equal(
+                  chunk.per_token[name][r, where[p:]], item.per_token[name]
+              )
+            if item.routed_experts is not None:
+              np.testing.assert_array_equal(
+                  chunk.routed_experts[r, where], item.routed_experts
+              )
+
+  @parameterized.parameters(True, False)
+  def test_end_accepts_default_or_none_pad_align(self, use_cpp):
+    bins = [[_item([1, 2], [3, 4])]]
+    with _packing_backend(use_cpp):
+      default = packing.pack_chunk(
+          bins,
+          budget=16,
+          pad_id=3,
+          carried=(),
+          segment_alignment_boundary=4,
+      )
+      explicit_none = packing.pack_chunk(
+          bins,
+          budget=16,
+          pad_id=3,
+          carried=(),
+          segment_alignment_boundary=4,
+          pad_position="end",
+          pad_align=None,
+      )
+      self._assert_same_chunk(explicit_none, default)
+
+  @parameterized.product(
+      use_cpp=(True, False),
+      pad_align=(packing.DEFAULT_PAD_ALIGN, 128, 0, -1),
+  )
+  def test_end_rejects_explicit_pad_align(self, use_cpp, pad_align):
+    bins = [[_item([1, 2], [3, 4])]]
+    with _packing_backend(use_cpp):
+      with self.assertRaisesRegex(
+          ValueError, "only applies with pack_pad_position='start'"
+      ):
+        packing.pack_chunk(
+            bins,
+            budget=16,
+            pad_id=3,
+            carried=(),
+            segment_alignment_boundary=4,
+            pad_position="end",
+            pad_align=pad_align,
+        )
+
+  def test_cpp_and_python_bit_exact_parity_for_start_padding(self):
+    rng = np.random.default_rng(7)
+    for _ in range(50):
+      sam = int(rng.choice([1, 8, 64]))
+      budget = int(rng.choice([256, 300, 1024, 4096]))
+      pad_align = sam * int(rng.choice([1, 2, 4, 8]))
+      bins, carried = _random_bins(
+          rng,
+          budget=budget,
+          segment_alignment_boundary=sam,
+          pack_size=int(rng.integers(1, 5)),
+      )
+      kwargs = dict(
+          budget=budget,
+          pad_id=3,
+          carried=carried,
+          segment_alignment_boundary=sam,
+          pad_position="start",
+          pad_align=pad_align,
+      )
+      with _packing_backend(True):
+        cpp_chunk = packing.pack_chunk(bins, **kwargs)
+      with _packing_backend(False):
+        py_chunk = packing.pack_chunk(bins, **kwargs)
+      self._assert_same_chunk(cpp_chunk, py_chunk)
+
+  def test_start_parallel_worker_pool_parity(self):
+    ext = packing._packing_ext
+    self.assertIsNotNone(ext)
+    # 8 rows * 32768 tokens * 28 bytes/token (6 base + 1 per_token) ~= 7.3 MiB
+    # > MIN_PARALLEL_BYTES (4 MiB), exercising PackingWorkerPool::ParallelFor.
+    n_rows = 8
+    budget = 32768
+    sam = 64
+    pad_align = 1024
+    rng = np.random.default_rng(13)
+    bins = []
+    for r in range(n_rows):
+      if r == n_rows - 1:
+        bins.append([])
+        continue
+      n_segs = 1 + (r % 3)
+      row_items = []
+      for _ in range(n_segs):
+        p_len = int(rng.integers(32, 512))
+        c_len = int(rng.integers(32, 512))
+        row_items.append(
+            _item(
+                rng.integers(1, 1000, size=p_len, dtype=np.int32),
+                rng.integers(1, 1000, size=c_len, dtype=np.int32),
+                adv=float(rng.standard_normal()),
+                per_token={
+                    "returns": rng.standard_normal(c_len).astype(np.float32)
+                },
+            )
+        )
+      bins.append(row_items)
+    kwargs = dict(
+        budget=budget,
+        pad_id=5,
+        carried=("returns",),
+        segment_alignment_boundary=sam,
+        pad_position="start",
+        pad_align=pad_align,
+    )
+    orig_threads = ext.get_packing_threads()
+    try:
+      ext.set_packing_threads(min(4, ext.MAX_PACKING_THREADS))
+      with _packing_backend(True):
+        cpp_chunk = packing.pack_chunk(bins, **kwargs)
+    finally:
+      ext.set_packing_threads(orig_threads)
+    with _packing_backend(False):
+      py_chunk = packing.pack_chunk(bins, **kwargs)
+    self._assert_same_chunk(cpp_chunk, py_chunk)
+    # Every non-empty row actually shifted right by a positive multiple of
+    # pad_align.
+    for r in range(n_rows - 1):
+      first_real = int(np.flatnonzero(cpp_chunk.segment_ids[r] > 0)[0])
+      self.assertGreater(first_real, 0)
+      self.assertEqual(first_real % pad_align, 0)
+    self.assertFalse(cpp_chunk.segment_ids[n_rows - 1].any())
+
+  def test_pack_core_and_fast_chunks_start_padding_parity(self):
+    items = [
+        _item(np.arange(1, 11), np.arange(11, 21), adv=1.0),
+        _item(np.arange(1, 6), np.arange(6, 16), adv=-0.5),
+        _item(np.arange(1, 31), np.arange(31, 61), adv=0.25),
+    ]
+    kwargs = dict(
+        budget=256,
+        pack_size=2,
+        pad_id=0,
+        segment_alignment_boundary=16,
+        pad_position="start",
+        pad_align=64,
+    )
+    with _packing_backend(True):
+      cpp_chunks = packing.pack_core(items, **kwargs)
+      fast_chunks_with_bins, leftover = packing.pack_chunks_with_bins_fast(
+          items,
+          carried=(),
+          budget=256,
+          pack_size=2,
+          max_segments=256,
+          pad_id=0,
+          segment_alignment_boundary=16,
+          pad_position="start",
+          pad_align=64,
+      )
+    with _packing_backend(False):
+      py_chunks = packing.pack_core(items, **kwargs)
+    self.assertEmpty(leftover)
+    self.assertLen(cpp_chunks, len(py_chunks))
+    self.assertLen(fast_chunks_with_bins, len(py_chunks))
+    for cpp_c, (fast_c, _), py_c in zip(
+        cpp_chunks, fast_chunks_with_bins, py_chunks
+    ):
+      self._assert_same_chunk(cpp_c, py_c)
+      self._assert_same_chunk(fast_c, py_c)
+
+  @parameterized.named_parameters(
+      ("zero_align", 0, 64),
+      ("negative_align", -64, 64),
+      ("not_multiple_of_sam", 100, 64),
+      ("zero_sam", 64, 0),
+  )
+  def test_cpp_ext_validates_pad_first_args(self, pad_align, sam):
+    ext = packing._packing_ext
+    self.assertIsNotNone(ext)
+    items = [_item([1, 2], [3, 4])]
+    with self.assertRaisesRegex(ValueError, "must be (a )?positive"):
+      ext.pack_chunk_fast([items], [], 128, 0, sam, None, True, pad_align)
+    with self.assertRaisesRegex(ValueError, "must be (a )?positive"):
+      ext.pack_sequence_chunks_fast(
+          items, [], 128, 1, 128, 0, sam, 0, True, pad_align
+      )
+
+  @parameterized.parameters(True, False)
+  def test_rows_that_cannot_move_are_unchanged(self, use_cpp):
+    bins = [
+        [_item(np.arange(1, 5), np.arange(1, 5))],
+        [_item([1], [2, 3])],
+        [],
+        [_item([], [])],
+    ]
+    kwargs = dict(
+        budget=8, pad_id=0, carried=(), segment_alignment_boundary=1
+    )
+    with _packing_backend(use_cpp):
+      self._assert_same_chunk(
+          packing.pack_chunk(
+              bins, pad_position="start", pad_align=8, **kwargs
+          ),
+          packing.pack_chunk(bins, **kwargs),
+      )
+      empty_bins = packing.pack_chunk(
+          [], pad_position="start", pad_align=4, **kwargs
+      )
+      self.assertEmpty(empty_bins)
+
+  @parameterized.named_parameters(
+      ("unknown_position_cpp", "middle", None, 64, True),
+      ("unknown_position_py", "middle", None, 64, False),
+      ("capitalized_position_cpp", "Start", None, 64, True),
+      ("capitalized_position_py", "Start", None, 64, False),
+      ("zero_align_cpp", "start", 0, 64, True),
+      ("zero_align_py", "start", 0, 64, False),
+      ("negative_align_cpp", "start", -64, 64, True),
+      ("negative_align_py", "start", -64, 64, False),
+      ("bool_align_cpp", "start", True, 1, True),
+      ("bool_align_py", "start", True, 1, False),
+      ("str_align_cpp", "start", "64", 64, True),
+      ("str_align_py", "start", "64", 64, False),
+      ("float_align_cpp", "start", 64.0, 64, True),
+      ("float_align_py", "start", 64.0, 64, False),
+      ("align_not_a_multiple_cpp", "start", 100, 64, True),
+      ("align_not_a_multiple_py", "start", 100, 64, False),
+      ("align_below_segment_alignment_cpp", "start", 32, 64, True),
+      ("align_below_segment_alignment_py", "start", 32, 64, False),
+      ("end_with_explicit_align_cpp", "end", 4096, 64, True),
+      ("end_with_explicit_align_py", "end", 4096, 64, False),
+  )
+  def test_invalid_settings_raise(self, pad_position, pad_align, sam, use_cpp):
+    items = [_item([1, 2], [3])]
+    kwargs = dict(
+        pad_position=pad_position,
+        pad_align=pad_align,
+        segment_alignment_boundary=sam,
+    )
+    with self.assertRaisesRegex(ValueError, "pack_pad_"):
+      packing.validate_pack_padding_config(
+          pad_position, pad_align, segment_alignment_boundary=sam
+      )
+    with _packing_backend(use_cpp):
+      with self.assertRaisesRegex(ValueError, "pack_pad_"):
+        packing.pack_chunk([items], budget=8192, pad_id=0, carried=(), **kwargs)
+      with self.assertRaisesRegex(ValueError, "pack_pad_"):
+        packing.pack_chunk([], budget=8192, pad_id=0, carried=(), **kwargs)
+
+  @parameterized.named_parameters(
+      ("equal_64", 64, 64),
+      ("large_multiple_4096", 4096, 64),
+      ("unit_boundary", 100, 1),
+      ("odd_equal_3", 3, 3),
+  )
+  def test_start_accepts_any_multiple_of_the_segment_alignment(
+      self, pad_align, sam
+  ):
+    self.assertEqual(
+        packing.validate_pack_padding_config(
+            "start", pad_align, segment_alignment_boundary=sam
+        ),
+        ("start", pad_align),
+    )
+
+  @parameterized.named_parameters(
+      ("default_end_packing_off", "end", None, 64, None, False, ("end", None)),
+      (
+          "start_np_integer_align",
+          "start",
+          np.int64(128),
+          64,
+          4096,
+          True,
+          ("start", 128),
+      ),
+      ("start_no_budget_cap", "start", 4096, 64, None, True, ("start", 4096)),
+  )
+  def test_validate_pack_padding_config_valid(
+      self, pad_position, pad_align, sam, max_packed_len, packing_enabled, want
+  ):
+    self.assertEqual(
+        packing.validate_pack_padding_config(
+            pad_position,
+            pad_align,
+            segment_alignment_boundary=sam,
+            max_packed_len=max_packed_len,
+            packing_enabled=packing_enabled,
+        ),
+        want,
+    )
+
+  @parameterized.named_parameters(
+      (
+          "start_with_packing_disabled",
+          "start",
+          None,
+          64,
+          None,
+          False,
+          "does not pack",
+      ),
+      (
+          "explicit_align_with_packing_disabled",
+          "end",
+          128,
+          64,
+          None,
+          False,
+          "does not pack",
+      ),
+      (
+          "align_ge_max_packed_len",
+          "start",
+          4096,
+          64,
+          4096,
+          True,
+          "never moves a row",
+      ),
+      (
+          "explicit_align_with_end",
+          "end",
+          128,
+          64,
+          4096,
+          True,
+          "only applies with pack_pad_position='start'",
+      ),
+      (
+          "non_positive_sam_with_packing_disabled",
+          "end",
+          None,
+          0,
+          None,
+          False,
+          "segment_alignment_boundary",
+      ),
+      (
+          "bool_sam_with_packing_disabled",
+          "end",
+          None,
+          True,
+          None,
+          False,
+          "segment_alignment_boundary",
+      ),
+  )
+  def test_validate_pack_padding_config_invalid(
+      self,
+      pad_position,
+      pad_align,
+      sam,
+      max_packed_len,
+      packing_enabled,
+      regex,
+  ):
+    with self.assertRaisesRegex(ValueError, regex):
+      packing.validate_pack_padding_config(
+          pad_position,
+          pad_align,
+          segment_alignment_boundary=sam,
+          max_packed_len=max_packed_len,
+          packing_enabled=packing_enabled,
+      )
 
 
 if __name__ == "__main__":

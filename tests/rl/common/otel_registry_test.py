@@ -292,6 +292,10 @@ class OtelRegistryTest(absltest.TestCase):
             "weight_sync",
         ),
     )
+    self.assertEqual(
+        otel_registry.ORCHESTRATOR_QUEUES,
+        ("raw_partial", "raw_ready", "scored"),
+    )
     specs = {
         spec.name: spec
         for spec in otel_registry.specs_by_role()["orchestrator"]
@@ -301,6 +305,7 @@ class OtelRegistryTest(absltest.TestCase):
         {
             "tunix.orchestrator.phase.time_sec",
             "tunix.orchestrator.step.duration",
+            "tunix.orchestrator.queue.groups",
             "tunix.training.step",
         },
     )
@@ -320,6 +325,9 @@ class OtelRegistryTest(absltest.TestCase):
     self.assertEqual(
         specs["tunix.training.step"].effective_aggregations,
         (("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+    self.assertEqual(
+        specs["tunix.orchestrator.queue.groups"].plot_type, "STACKED_AREA"
     )
 
 

@@ -19,9 +19,9 @@ While you can run these scripts directly, the intended workflow is to use the wr
 
 For sft, we provide scripts running on mtnt translation dataset. See available [scripts](../../examples/sft/mtnt)
 
-For grpo based rl, we provide scripts running grpo on gsm8k math dataset. See available [scripts](../../examples/rl/grpo/gsm8k)
+For grpo based rl, we provide scripts running grpo on gsm8k math dataset. See available [scripts](../examples/rl/math_gsm8k/v1/grpo)
 
-For ppo based rl, we provide scripts running ppo on gsm8k math dataset. See available [scripts](../../examples/rl/ppo/gsm8k)
+For ppo based rl, we provide scripts running ppo on gsm8k math dataset. See available [scripts](../examples/rl/math_gsm8k/v1/ppo)
 
 For launching shell scripts from examples, you would navigate to the examples directory and execute a script like this:
 

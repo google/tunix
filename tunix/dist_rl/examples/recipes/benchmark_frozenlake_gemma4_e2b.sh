@@ -15,8 +15,8 @@
 # ==============================================================================
 # Benchmark Recipe: Gemma4 E2B on FrozenLake on a Single 4-Chip TPU Host
 # ==============================================================================
-# Layered on `../frozenlake_dist/launcher.sh`
-# (`../frozenlake_dist/frozenlake.yaml`). The distributed-vs-agentic RL
+# Layered on `../../../examples/rl/frozenlake/launcher.sh`
+# (`../../../examples/rl/frozenlake/frozenlake.yaml`). The distributed-vs-agentic RL
 # efficiency benchmark runs this recipe with its own overrides.
 # - Trainer: FSDP 2 on chips 0,1
 # - Rollout: TP 2 on chips 2,3
@@ -28,7 +28,7 @@ set -Eeuo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-exec "${DIR}/../frozenlake_dist/launcher.sh" \
+exec "${DIR}/../../../examples/rl/frozenlake/launcher.sh" \
   model_config.model_name="gemma-4-e2b" \
   model_config.model_id="google/gemma-4-E2B-it" \
   tokenizer_config.tokenizer_path="google/gemma-4-E2B-it" \

@@ -30,6 +30,7 @@ import types
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import grain
 import jax
 from tunix.deployment.launch import resolve_config
@@ -287,7 +288,7 @@ class _PromptItemsWrapperSpy:
       self.log.append("wrapper.exit")
 
 
-class BuildersTest(absltest.TestCase):
+class BuildersTest(parameterized.TestCase):
 
   def test_grpo_config_forwards_agentic_grpo_config(self):
     # The base config scores with the environment rewards.
@@ -368,12 +369,19 @@ class BuildersTest(absltest.TestCase):
   def test_batch_config(self):
     config = orchestrator.build_batch_config(
         _config(
+            "model_config.model_source=maxtext",
+            "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+            "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+            "weight_sync_config.mode=raiden",
             "rl_training_config.mini_batch_size=4",
             "rl_training_config.train_micro_batch_size=2",
             "rollout_config.max_prompt_length=64",
             "rollout_config.total_generation_steps=32",
+            "rl_training_config.max_seq_tokens_per_device=4096",
             "rl_training_config.max_segments_per_packed_row=3",
-            "dist_training_config.segment_alignment_boundary=64",
+            "dist_training_config.segment_alignment_boundary=96",
+            "dist_training_config.pack_pad_position=start",
+            "dist_training_config.maxtext_extra_config.sa_block_kv=512",
         ),
         pad_id=7,
         eos_id=9,
@@ -385,14 +393,95 @@ class BuildersTest(absltest.TestCase):
             eos_id=9,
             max_prompt_length=64,
             max_response_length=32,
-            max_seq_token_per_tpu=None,
+            max_seq_token_per_tpu=4096,
             max_segments_per_packed_row=3,
-            segment_alignment_boundary=64,
+            segment_alignment_boundary=96,
+            pack_pad_position="start",
+            pack_pad_align=1536,
             num_data_shards=1,
             mini_batch_size=4,
             train_micro_batch_size=2,
         ),
     )
+    default_config = orchestrator.build_batch_config(
+        _config("rl_training_config.max_seq_tokens_per_device=4096"),
+        pad_id=7,
+        eos_id=9,
+    )
+    self.assertEqual(default_config.pack_pad_position, "end")
+    self.assertIsNone(default_config.pack_pad_align)
+    unset_sa_start = orchestrator.build_batch_config(
+        _config(
+            "rl_training_config.max_seq_tokens_per_device=8192",
+            "dist_training_config.pack_pad_position=start",
+        ),
+        pad_id=7,
+        eos_id=9,
+    )
+    self.assertEqual(unset_sa_start.pack_pad_position, "start")
+    self.assertEqual(unset_sa_start.pack_pad_align, 4096)
+
+  @parameterized.named_parameters(
+      (
+          "unknown_position",
+          (),
+          {"pack_pad_position": "middle"},
+          "pack_pad_position",
+      ),
+      (
+          "start_without_packing",
+          (),
+          {"pack_pad_position": "start"},
+          "does not pack",
+      ),
+      (
+          "default_align_ge_max_packed_len",
+          ("rl_training_config.max_seq_tokens_per_device=4096",),
+          {"pack_pad_position": "start"},
+          "never moves a row",
+      ),
+      (
+          "derived_lcm_ge_max_packed_len",
+          ("rl_training_config.max_seq_tokens_per_device=1024",),
+          {
+              "segment_alignment_boundary": 96,
+              "pack_pad_position": "start",
+              "maxtext_extra_config": {"sa_block_kv": 512},
+          },
+          "never moves a row",
+      ),
+      (
+          "zero_sa_block_kv",
+          ("rl_training_config.max_seq_tokens_per_device=8192",),
+          {
+              "pack_pad_position": "start",
+              "maxtext_extra_config": {"sa_block_kv": 0},
+          },
+          "sa_block_kv",
+      ),
+      (
+          "bool_sa_block_kv",
+          ("rl_training_config.max_seq_tokens_per_device=8192",),
+          {
+              "pack_pad_position": "start",
+              "maxtext_extra_config": {"sa_block_kv": True},
+          },
+          "sa_block_kv",
+      ),
+      (
+          "zero_segment_alignment_boundary",
+          ("rl_training_config.max_seq_tokens_per_device=8192",),
+          {"segment_alignment_boundary": 0},
+          "segment_alignment_boundary",
+      ),
+  )
+  def test_batch_config_rejects_invalid_pack_padding(
+      self, overrides, mutations, regex
+  ):
+    hp = _config(*overrides)
+    hp.config["dist_training_config"].update(mutations)
+    with self.assertRaisesRegex(ValueError, regex):
+      orchestrator.build_batch_config(hp, pad_id=0, eos_id=1)
 
   def test_batch_config_packed_len_follows_sequence_packing_budget(self):
     hp = _config("rl_training_config.max_seq_tokens_per_device=4096")

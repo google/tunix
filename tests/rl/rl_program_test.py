@@ -24,6 +24,7 @@ from unittest import mock
 import weakref
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from flax import nnx
 import metrax.logging as metrax_logging
 import numpy as np
@@ -287,7 +288,7 @@ def _dispatched_prompts(mock_engine: Any) -> list[Any]:
   )
 
 
-class RLProgramTest(absltest.TestCase):
+class RLProgramTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -9927,6 +9928,10 @@ class RLProgramTest(absltest.TestCase):
 
       _, pre_step_points = otel_testing.collect_metric_kinds_and_points(reader)
       self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 0.0, "raw_ready": 0.0, "scored": 0.0},
+      )
+      self.assertEqual(
           pre_step_points[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
           [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 0.0)],
       )
@@ -10047,6 +10052,110 @@ class RLProgramTest(absltest.TestCase):
         with program._time_phase(step_times, bad_phase):  # type: ignore[arg-type]
           body_entered = True
     self.assertFalse(body_entered)
+
+  def _read_queue_groups(
+      self, reader: sdk_metrics_export.InMemoryMetricReader
+  ) -> dict[str, float]:
+    _, points = otel_testing.collect_metric_kinds_and_points(reader)
+    raw_pts = points[otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC.name]
+    self.assertLen(raw_pts, 3)
+    return otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC, "queue"
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="trajectory_completion",
+          group_order=rl_program.GroupOrder.TRAJECTORY_COMPLETION,
+      ),
+      dict(
+          testcase_name="prompt_arrival",
+          group_order=rl_program.GroupOrder.PROMPT_ARRIVAL,
+      ),
+  )
+  def test_queue_groups_otel_reports_nonzero_depths(
+      self, group_order: rl_program.GroupOrder
+  ):
+    """Queue gauge tracks live raw_partial, raw_ready, and scored counts."""
+
+    async def _run():
+      def _create_payloads(group, rewards=None, **kwargs):
+        del group, kwargs
+        return [
+            datatypes.RLTrainerPayload(
+                prompt_ids=np.array([idx, idx], dtype=np.int32),
+                prompt_mask=np.array([1, 1], dtype=np.int32),
+                completion_ids=np.array([3, 4], dtype=np.int32),
+                completion_mask=np.array([1, 1], dtype=np.int32),
+                advantages=np.array([r, r], dtype=np.float32),
+            )
+            for idx, r in enumerate(rewards)
+        ]
+
+      self.mock_create_trainer_payloads.side_effect = _create_payloads
+      reader = sdk_metrics_export.InMemoryMetricReader()
+      provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+      self.addCleanup(provider.shutdown)
+      self.algo_config.num_generations = 2
+      self.algo_config.reward_mode = "env"
+      self.algo_config.temperature = None
+      program = rl_program.StandardRLProgram(
+          algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          batch_config=self.batch_config,
+          dataset=["p0", "p1"],
+          batch_size=1,
+          reward_fns=[],
+          group_order=group_order,
+          otel_meter_provider=provider,
+      )
+      self.addCleanup(program.close)
+      program.engine = self.mock_engine
+
+      def _raw_item(pid, batch_idx, g_idx, reward):
+        return datatypes.TrajectoryItem(
+            prompt_id=pid,
+            group_index=g_idx,
+            start_step=0,
+            traj={
+                **_scored_traj(reward),
+                "conversation_text": [
+                    {"role": "user", "content": pid},
+                    {"role": "assistant", "content": "answer"},
+                ],
+            },
+            metadata={"batch_idx": batch_idx},
+        )
+
+      self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 0.0, "raw_ready": 0.0, "scored": 0.0},
+      )
+      await program.raw_q.put(_raw_item("p0", 0, 0, 1.0))
+      self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 1.0, "raw_ready": 0.0, "scored": 0.0},
+      )
+      await program.raw_q.put(_raw_item("p0", 0, 1, 2.0))
+      await program.raw_q.put(_raw_item("p1", 1, 0, 1.0))
+      self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 1.0, "raw_ready": 1.0, "scored": 0.0},
+      )
+      await program.raw_q.put(_raw_item("p1", 1, 1, 2.0))
+      self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 0.0, "raw_ready": 2.0, "scored": 0.0},
+      )
+      await program.raw_q.close()
+      await program.critique_stage()
+      self.assertEqual(
+          self._read_queue_groups(reader),
+          {"raw_partial": 0.0, "raw_ready": 0.0, "scored": 2.0},
+      )
+
+    asyncio.run(_run())
 
 
 def _traj_item(tokens, clipped=None, raw_length=None):
