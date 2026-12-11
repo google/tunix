@@ -1449,6 +1449,30 @@ class StandardRLProgram(RLProgram):
         key = f"{bare_prefix}/{metric_name}" if bare_prefix else metric_name
         scalar_sink[key] = otel_value
 
+  def _log_weight_sync_metrics(
+      self,
+      log_step: int,
+      log_metric: Callable[..., None],
+  ) -> None:
+    """Logs the oldest unlogged weight-sync round breakdown, if any."""
+    if not self.sync_weights or self.engine is None:
+      return
+    ws_metrics = self.engine.pop_weight_sync_metrics()
+    if ws_metrics:
+      for tag, val in ws_metrics.items():
+        log_metric(tag, val, log_step)
+
+  def _flush_weight_sync_metrics(self) -> None:
+    """Flushes remaining queued weight-sync breakdowns after training ends."""
+    if not self.sync_weights or self.engine is None:
+      return
+    flush_step = self._step
+    while (ws_metrics := self.engine.pop_weight_sync_metrics()) is not None:
+      if ws_metrics:
+        for tag, val in ws_metrics.items():
+          self._log_metric(tag, val, flush_step)
+        flush_step += 1
+
   async def _drain_filtered_groups(
       self,
   ) -> list[list[datatypes.TrajectoryItem]]:
@@ -1693,6 +1717,7 @@ class StandardRLProgram(RLProgram):
         trainer_data_waits
     ).items():
       log_metric(tag, val, log_step)
+    self._log_weight_sync_metrics(log_step, log_metric)
     if padding_stats:
       for tag, val in batch_assembly.summarize_padding_stats(
           padding_stats
@@ -2548,6 +2573,7 @@ class StandardRLProgram(RLProgram):
       # The last step's round: the program is not done until the rollouts
       # serve the final weights, and a failure in it must not pass silently.
       await self._join_inflight_sync()
+      self._flush_weight_sync_metrics()
     finally:
       if self._inflight_sync is not None:
         sync_task, self._inflight_sync = self._inflight_sync, None

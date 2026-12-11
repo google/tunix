@@ -265,6 +265,14 @@ class AbstractRLEngine(Protocol):
     """
     ...
 
+  def pop_weight_sync_metrics(self) -> Mapping[str, float] | None:
+    """Returns and removes the oldest unlogged weight-sync round metrics.
+
+    Default no-op returning `None` for engines that do not record per-round
+    D2H/H2H/H2D breakdowns.
+    """
+    return None
+
   def routed_experts_spec(
       self,
       *,

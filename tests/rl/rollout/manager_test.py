@@ -1891,5 +1891,44 @@ class InflightPhaseCountsTest(unittest.IsolatedAsyncioTestCase):
       await ctx.mgr.post_weight_sync(_sync_req(4))
 
 
+class RolloutManagerWeightSyncMetricsTest(unittest.IsolatedAsyncioTestCase):
+
+  def _make_manager(
+      self, weight_sync_return: Any
+  ) -> manager_lib.RolloutManager:
+    class _MetricsSampler(_FakeSampler):
+
+      async def weight_sync(self, sync_request=None, **kwargs):
+        del sync_request, kwargs
+        return weight_sync_return
+
+    return manager_lib.RolloutManager(
+        config=rollout_worker.RolloutConfig(),
+        sampler=_MetricsSampler([]),
+        tokenizer="mock",
+        chat_parser="mock",
+        env_factory=test_utils.MockEnvironment,
+        agent_factory=test_utils.MockAgent,
+    )
+
+  async def test_weight_sync_forwards_non_empty_raiden_metrics(self):
+    metrics = {"h2h_recv_span_ms": 42.5, "h2d_active_ms": 88.0}
+    mgr = self._make_manager({"raiden_metrics": metrics})
+    res = await mgr.weight_sync(_sync_req(5))
+    self.assertEqual(
+        res,
+        {
+            "policy_version": 5,
+            "raiden_metrics": {"h2h_recv_span_ms": 42.5, "h2d_active_ms": 88.0},
+        },
+    )
+
+  async def test_weight_sync_returns_plain_policy_version_when_no_metrics(self):
+    for sampler_return in (None, 5, {"raiden_metrics": {}}):
+      with self.subTest(sampler_return=sampler_return):
+        mgr = self._make_manager(sampler_return)
+        self.assertEqual(await mgr.weight_sync(_sync_req(5)), 5)
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -126,11 +126,12 @@ class MockActorHandle(mock.MagicMock):
 
 
 class _FakeSyncResult:
-  """Minimal result object exposing `policy_version` and `workers`."""
+  """Minimal result object exposing `policy_version`, `workers`, and `metrics`."""
 
-  def __init__(self, policy_version: int, workers=()):
+  def __init__(self, policy_version: int, workers=(), metrics=None):
     self.policy_version = policy_version
     self.workers = tuple(workers)
+    self.metrics = metrics
 
 
 class _FakeWeightSyncCoordinator:
@@ -672,6 +673,7 @@ class DistributedRLEngineTest(absltest.TestCase):
       class _FakeResult:
         policy_version = 7
         workers = ()
+        metrics = None
 
       class _FakeCoordinator:
 
@@ -702,7 +704,7 @@ class DistributedRLEngineTest(absltest.TestCase):
         weight_sync_coordinator_lib.WeightSyncCoordinator, instance=True
     )
     coordinator.sync.return_value = types.SimpleNamespace(
-        policy_version=1, workers=()
+        policy_version=1, workers=(), metrics=None
     )
     engine = _make_engine(
         trainer_workers={datatypes.Role.ACTOR: self.mock_actor},
@@ -723,6 +725,7 @@ class DistributedRLEngineTest(absltest.TestCase):
       class _FakeResult:
         policy_version = 0
         workers = ()
+        metrics = None
 
       class _FakeCoordinator:
 
@@ -4257,6 +4260,125 @@ class DistributedRLEngineTest(absltest.TestCase):
       with self.assertRaises(remote_execution.ClosedActorError):
         await no_ft_engine.get_metrics(role=datatypes.Role.ROLLOUT)
       await no_ft_engine.close()
+      await engine.close()
+
+    asyncio.run(_run())
+
+  def test_sync_weights_queues_round_metrics_fifo(self):
+    async def _run():
+      r0_metrics = weight_sync_coordinator_lib.WeightSyncRoundMetrics(
+          round_index=0,
+          mode="FULL",
+          wall_s=2.0,
+          d2h_s=0.4,
+          transfer_s=0.8,
+          h2h_recv_span_s_p50=0.5,
+          h2h_recv_span_s_max=0.6,
+          h2d_active_s_p50=0.2,
+          h2d_active_s_max=0.3,
+          reported_replicas=2,
+          total_replicas=2,
+      )
+      r1_empty_metrics = weight_sync_coordinator_lib.WeightSyncRoundMetrics(
+          round_index=1,
+          mode="FULL",
+          wall_s=0.5,
+      )
+      r2_metrics = weight_sync_coordinator_lib.WeightSyncRoundMetrics(
+          round_index=2,
+          mode="DELTA",
+          wall_s=1.0,
+          d2h_s=0.1,
+          transfer_s=0.2,
+          delta_validate_s_p50=0.01,
+          delta_validate_s_max=0.02,
+          delta_apply_s_p50=0.03,
+          delta_apply_s_max=0.04,
+          reported_replicas=2,
+          total_replicas=2,
+      )
+      results = [
+          weight_sync_coordinator_lib.WeightSyncResult(
+              policy_version=1,
+              round_index=0,
+              req_id="ws-v1-r0",
+              uuid=1,
+              state=weight_sync_coordinator_lib.RoundState.COMMITTED,
+              transfer=None,
+              source_units=(),
+              destination_units=(),
+              metrics=r0_metrics,
+          ),
+          weight_sync_coordinator_lib.WeightSyncResult(
+              policy_version=2,
+              round_index=1,
+              req_id="ws-v2-r1",
+              uuid=2,
+              state=weight_sync_coordinator_lib.RoundState.COMMITTED,
+              transfer=None,
+              source_units=(),
+              destination_units=(),
+              metrics=r1_empty_metrics,
+          ),
+          weight_sync_coordinator_lib.WeightSyncResult(
+              policy_version=3,
+              round_index=2,
+              req_id="ws-v3-r2",
+              uuid=3,
+              state=weight_sync_coordinator_lib.RoundState.COMMITTED,
+              transfer=None,
+              source_units=(),
+              destination_units=(),
+              metrics=None,
+          ),
+          weight_sync_coordinator_lib.WeightSyncResult(
+              policy_version=4,
+              round_index=3,
+              req_id="ws-v4-r3",
+              uuid=4,
+              state=weight_sync_coordinator_lib.RoundState.COMMITTED,
+              transfer=None,
+              source_units=(),
+              destination_units=(),
+              metrics=r2_metrics,
+          ),
+      ]
+      coordinator = mock.create_autospec(
+          weight_sync_coordinator_lib.WeightSyncCoordinator, instance=True
+      )
+      coordinator.sync = mock.AsyncMock(side_effect=results)
+      engine = _make_engine(
+          rollout_workers=[self.mock_rollout_1],
+          trainer_workers={datatypes.Role.ACTOR: self.mock_actor},
+          weight_sync_coordinator=coordinator,
+      )
+      self.assertIsNone(engine.pop_weight_sync_metrics())
+
+      for version in (1, 2, 3, 4):
+        self.assertEqual(
+            await engine.sync_weights(policy_version=version), version
+        )
+
+      self.assertEqual(
+          engine.pop_weight_sync_metrics(),
+          {
+              "perf/weight_sync_d2h_time": 0.4,
+              "perf/weight_sync_h2h_time": 0.6,
+              "perf/weight_sync_h2d_time": 0.3,
+              "perf/weight_sync_transfer_time": 0.8,
+          },
+      )
+      # Empty `to_perf_metrics()` and `metrics=None` rounds are not enqueued.
+      self.assertEqual(
+          engine.pop_weight_sync_metrics(),
+          {
+              "perf/weight_sync_d2h_time": 0.1,
+              "perf/weight_sync_transfer_time": 0.2,
+              "perf/weight_sync_delta_validate_time": 0.02,
+              "perf/weight_sync_delta_apply_time": 0.04,
+          },
+      )
+      self.assertIsNone(engine.pop_weight_sync_metrics())
       await engine.close()
 
     asyncio.run(_run())
