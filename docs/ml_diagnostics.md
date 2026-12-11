@@ -72,7 +72,7 @@ import google_cloud_mldiagnostics as mldiag
 from tunix.common import configs
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl.grpo import grpo_learner
-from tunix.rl.metrics import mldiag_backend
+from tunix.rl.infra.metrics import mldiag_backend
 from tunix.sft import metrics_logger
 
 

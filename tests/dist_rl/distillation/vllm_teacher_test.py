@@ -23,9 +23,9 @@ import unittest
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
-from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.distillation import teacher
 from tunix.dist_rl.distillation import vllm_teacher
+from tunix.rl.common import datatypes
 
 
 def _vllm_response(token_ids, *, tokens=None, token_logprobs=None):

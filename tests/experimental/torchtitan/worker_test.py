@@ -35,13 +35,8 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
 import torch.multiprocessing as mp
 from torchtitan.experiments.tpu import qwen3 as tpu_qwen3
+from torchtitan.experiments.tpu import utils as tpu_utils
 from torchtitan.models.qwen3.state_dict_adapter import Qwen3StateDictAdapter
-from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.orchestrator import distributed_rl_engine
-from tunix.dist_rl.orchestrator import orchestrator
-from tunix.dist_rl.orchestrator import rl_engine_interface
-from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.worker import remote_execution
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
 from tunix.experimental.torchtitan.engine import TorchTitanEngineConfig
 from tunix.experimental.torchtitan import grpo_loss
@@ -50,9 +45,28 @@ from tunix.experimental.torchtitan.worker import slice_payload_for_rank
 from tunix.experimental.torchtitan.worker import TorchTitanTrainerWorker
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import distributed_rl_engine
+from tunix.rl.infra.orchestrator import orchestrator
+from tunix.rl.infra.orchestrator import rl_engine_interface
+from tunix.rl.infra.orchestrator import worker_registry
+from tunix.rl.infra.worker import remote_execution
 from tunix.tests.rl import worker_registry_testing
 
 import multiprocessing
+
+
+def _ffn_gate_projection(feed_forward: torch.nn.Module) -> torch.nn.Module:
+  """Returns the linear layer that computes the feed-forward gate.
+
+  TorchTitan fuses the gate (`w1`) and up (`w3`) projections into one `w13`
+  projection; older versions keep `w1`.
+  """
+  if hasattr(feed_forward, "w13"):
+    return feed_forward.w13
+  # TODO(jeremiahhsu): Remove this fallback once the TorchTitan sync that fuses
+  # `w1`/`w3` into `w13` has landed.
+  return feed_forward.w1
 
 
 def _adam_moment_dtypes(optimizer: torch.optim.Optimizer) -> list[str]:
@@ -130,7 +144,8 @@ def _run_worker_process(
   )
 
   rank_act_dtypes: list[torch.dtype] = []
-  rank_hook = engine.model.layers["0"].feed_forward.w1.register_forward_hook(
+  rank_gate = _ffn_gate_projection(engine.model.layers["0"].feed_forward)
+  rank_hook = rank_gate.register_forward_hook(
       lambda _mod, _inp, out: rank_act_dtypes.append(out.dtype)
   )
 
@@ -141,8 +156,8 @@ def _run_worker_process(
         device=torch.device("cpu"),
     )
     ref_act_dtypes: list[torch.dtype] = []
-    ref_w1 = ref_engine.model.layers["0"].feed_forward.w1
-    ref_hook = ref_w1.register_forward_hook(
+    ref_gate = _ffn_gate_projection(ref_engine.model.layers["0"].feed_forward)
+    ref_hook = ref_gate.register_forward_hook(
         lambda _mod, _inp, out: ref_act_dtypes.append(out.dtype)
     )
 
@@ -1625,6 +1640,47 @@ class TorchTitanWorkerTest(absltest.TestCase):
         all(p.dtype == torch.float32 for p in engine.model.parameters())
     )
 
+  def test_load_hf_weights_merges_through_torchtitan_helper(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    calls: list[tuple[torch.nn.Module, dict[str, torch.Tensor]]] = []
+
+    def _fake_merge(
+        model: torch.nn.Module, state_dict: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+      calls.append((model, state_dict))
+      # A complete replacement: loading must use the returned dict, not the
+      # one passed in.
+      return {
+          name: torch.full_like(param, 0.5)
+          for name, param in model.named_parameters()
+      }
+
+    # `create=True`: TorchTitan versions before the `w13` sync lack the helper.
+    with mock.patch.object(
+        tpu_utils, "merge_into_fused_parameters", _fake_merge, create=True
+    ):
+      engine.load_hf_weights_from_dir(self.temp_dir)
+
+    self.assertLen(calls, 1)
+    model, state_dict = calls[0]
+    self.assertIs(model, engine.model)
+    self.assertIn("tok_embeddings.weight", state_dict)
+    for name, param in engine.model.named_parameters():
+      self.assertTrue(
+          torch.equal(param, torch.full_like(param, 0.5)), msg=name
+      )
+
   def test_fp32_master_weights_from_bf16_safetensors_and_lr_1e6_update(self):
     bf16_dir = self.create_tempdir("bf16_hf").full_path
     src_sd = safetensors.torch.load_file(
@@ -1664,7 +1720,8 @@ class TorchTitanWorkerTest(absltest.TestCase):
     engine.configure(algo_cfg, loss_fn="grpo", pad_id=0)
 
     observed_act_dtypes: list[torch.dtype] = []
-    hook = engine.model.layers["0"].feed_forward.w1.register_forward_hook(
+    gate = _ffn_gate_projection(engine.model.layers["0"].feed_forward)
+    hook = gate.register_forward_hook(
         lambda _mod, _inp, out: observed_act_dtypes.append(out.dtype)
     )
     before_params = {

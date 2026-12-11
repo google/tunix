@@ -197,6 +197,77 @@ def _blank_to_none(text: str | None) -> str | None:
   return None if text is not None and not text.strip() else text
 
 
+def _control_token_boundary_fragments(
+    control_tokens: frozenset[str],
+) -> tuple[frozenset[str], frozenset[str]]:
+  """Returns the partial control tokens that matter at either end of a string.
+
+  The first set holds proper suffixes of control tokens, which matter at the
+  start of a string, and the second holds proper prefixes, which matter at its
+  end. A token contributes only at an end where it is delimited by a non-word
+  character such as `<` or `>`, so ordinary identifier text never counts as a
+  fragment.
+
+  Args:
+    control_tokens: The renderer's non-empty control tokens.
+
+  Returns:
+    `(leading_fragments, trailing_fragments)`.
+  """
+
+  def _is_word_char(char: str) -> bool:
+    return char.isalnum() or char == "_"
+
+  suffixes: set[str] = set()
+  prefixes: set[str] = set()
+  for tok in control_tokens:
+    if not _is_word_char(tok[-1]):
+      suffixes.update(tok[i:] for i in range(1, len(tok)))
+    if not _is_word_char(tok[0]):
+      prefixes.update(tok[:i] for i in range(1, len(tok)))
+  return frozenset(suffixes), frozenset(prefixes)
+
+
+def _strip_boundary_fragments(
+    text: str,
+    *,
+    leading: frozenset[str],
+    trailing: frozenset[str],
+    max_fragment_len: int,
+) -> str:
+  """Strips fragments from both ends of `text` until neither end has one.
+
+  Each step removes the longest fragment at one end and looks at no more than
+  `max_fragment_len` characters, so the cost stays linear in `len(text)` even
+  for long runs of fragment characters.
+
+  Args:
+    text: Text that contains no whole control token.
+    leading: Fragments to remove from the start of `text`.
+    trailing: Fragments to remove from the end of `text`.
+    max_fragment_len: Length of the longest fragment in either set.
+
+  Returns:
+    The middle of `text` that is left once both ends are fragment-free.
+  """
+  start, end = 0, len(text)
+  while end > start:
+    for size in range(min(max_fragment_len, end - start), 0, -1):
+      if text[end - size : end] in trailing:
+        end -= size
+        break
+    else:
+      break
+  while end > start:
+    for size in range(min(max_fragment_len, end - start), 0, -1):
+      if text[start : start + size] in leading:
+        start += size
+        break
+    else:
+      break
+  return text[start:end]
+
+
 def _truncate_at_earliest_stop(
     text: str, stop_strings: Sequence[str] | None
 ) -> tuple[str, str | None]:
@@ -390,6 +461,13 @@ class HfJinjaChatRenderer:
       )
     else:
       self._control_token_re = None
+    self._leading_fragments, self._trailing_fragments = (
+        _control_token_boundary_fragments(self._control_tokens)
+    )
+    self._max_fragment_len = max(
+        map(len, self._leading_fragments | self._trailing_fragments),
+        default=0,
+    )
 
     self._lock = threading.Lock()
     self._thread_local = threading.local()
@@ -436,6 +514,33 @@ class HfJinjaChatRenderer:
       if updated == sanitized:
         return sanitized
       sanitized = updated
+
+  # TODO(tunix-dev): Stripping fields cannot stop a template that supplies both
+  # ends of a token around an identifier (`<` + `|im_end|` + `>`). Validating
+  # the rendered text for unexpected control tokens would cover that case.
+  def _sanitize_identifier(self, text: str) -> str:
+    """Sanitizes an identifier against one-sided control-token completion.
+
+    Templates put literal text right next to names, IDs, and keys, e.g.
+    `<function=NAME>`. On top of `sanitize_text`, this drops any leading or
+    trailing fragment of a control token, so that a dangling `<|im_end|` and
+    the template's `>` cannot join into a real `<|im_end|>`. An identifier
+    made only of such fragments, e.g. a lone `<`, becomes empty.
+
+    Args:
+      text: An identifier-like field such as a tool name, call ID, or key.
+
+    Returns:
+      The identifier without control tokens or boundary fragments of them.
+    """
+    # Trimming the ends cannot create a new whole token, so one pass of
+    # whole-token sanitization up front is enough.
+    return _strip_boundary_fragments(
+        self.sanitize_text(text),
+        leading=self._leading_fragments,
+        trailing=self._trailing_fragments,
+        max_fragment_len=self._max_fragment_len,
+    )
 
   def compute_missing_close_tokens(
       self, sampled_token_ids: Sequence[int] | np.ndarray
@@ -539,9 +644,14 @@ class HfJinjaChatRenderer:
   ) -> openai_types.ParsedCompletion:
     """Decodes and parses sampled turn tokens into OpenAI wire fields.
 
-    Known divergence from vLLM serve: with `tools_enabled=False`, tool-call
-    markup stays in `content`, whereas vLLM strips it when both the reasoning
-    and the tool parser are engine-based (e.g. `qwen3` with `qwen3_coder`).
+    Known divergences from vLLM serve:
+
+    * With `tools_enabled=False`, tool-call markup stays in `content`, whereas
+      vLLM strips it when both the reasoning and the tool parser are
+      engine-based (e.g. `qwen3` with `qwen3_coder`).
+    * Special tokens sampled mid-sequence always stay in the decoded text.
+      vLLM drops them by default and keeps them only when a parser asks for
+      them, as `hermes` does for requests with tools.
 
     Args:
       sampled_token_ids: Sampled completion token IDs for one turn.
@@ -594,6 +704,8 @@ class HfJinjaChatRenderer:
     stripped_tokens, ended_with_eos_or_close = self._strip_trailing_close_eos(
         tokens
     )
+    # TODO(tunix-dev): Resolve `skip_special_tokens` the way vLLM serve does
+    # (default on, turned off by parsers that need the special tokens).
     decoded = self._tokenizer.decode(
         stripped_tokens.tolist(), skip_special_tokens=False
     )
@@ -652,10 +764,7 @@ class HfJinjaChatRenderer:
     """Applies the tokenizer's Jinja template with profile kwargs."""
     kwargs: dict[str, Any] = dict(self._profile.template_kwargs)
     if tools:
-      kwargs["tools"] = [
-          self._sanitize_json_strings(_canonicalize_tool_for_template(t))
-          for t in tools
-      ]
+      kwargs["tools"] = [self._sanitize_tool_for_template(t) for t in tools]
     rendered = self._tokenizer.apply_chat_template(
         list(messages),
         add_generation_prompt=add_generation_prompt,
@@ -731,17 +840,41 @@ class HfJinjaChatRenderer:
     return frozenset(tokens)
 
   def _sanitize_json_strings(self, value: Any) -> Any:
-    """Recursively sanitizes every string key and value of a JSON value."""
+    """Recursively sanitizes the string keys and values of a JSON value.
+
+    Object keys are sanitized as identifiers, string values as free text.
+
+    Args:
+      value: A JSON-compatible value.
+
+    Returns:
+      A sanitized copy of `value`.
+    """
     if isinstance(value, str):
       return self.sanitize_text(value)
     if isinstance(value, Mapping):
       return {
-          self._sanitize_json_strings(key): self._sanitize_json_strings(val)
+          (
+              self._sanitize_identifier(key) if isinstance(key, str) else key
+          ): self._sanitize_json_strings(val)
           for key, val in value.items()
       }
     if isinstance(value, (list, tuple)):
       return [self._sanitize_json_strings(item) for item in value]
     return value
+
+  def _sanitize_tool_for_template(
+      self, raw_tool: Mapping[str, Any]
+  ) -> dict[str, Any]:
+    """Canonicalizes one tool definition and sanitizes its strings."""
+    tool = self._sanitize_json_strings(
+        _canonicalize_tool_for_template(raw_tool)
+    )
+    # Keep the declared name identical to how a call to this tool is rendered.
+    tool["function"]["name"] = self._sanitize_identifier(
+        tool["function"]["name"]
+    )
+    return tool
 
   def _prepare_messages_for_template(
       self, normalized_messages: Sequence[Mapping[str, Any]]
@@ -753,7 +886,7 @@ class HfJinjaChatRenderer:
       copied["content"] = self.sanitize_text(copied["content"])
       for key in ("name", "tool_call_id"):
         if key in copied:
-          copied[key] = self.sanitize_text(copied[key])
+          copied[key] = self._sanitize_identifier(copied[key])
       if copied["role"] == "assistant":
         if "reasoning_content" in copied:
           clean_reasoning = self.sanitize_text(copied["reasoning_content"])
@@ -763,10 +896,12 @@ class HfJinjaChatRenderer:
         if "tool_calls" in copied:
           copied["tool_calls"] = [
               {
-                  "id": self.sanitize_text(tc["id"]),
-                  "type": self.sanitize_text(tc["type"]),
+                  "id": self._sanitize_identifier(tc["id"]),
+                  "type": self._sanitize_identifier(tc["type"]),
                   "function": {
-                      "name": self.sanitize_text(tc["function"]["name"]),
+                      "name": self._sanitize_identifier(
+                          tc["function"]["name"]
+                      ),
                       "arguments": self._sanitize_json_strings(
                           _parse_tool_call_arguments_dict(
                               tc["function"]["arguments"]
@@ -793,10 +928,10 @@ class HfJinjaChatRenderer:
     if prev_tool_calls:
       sentinel_assistant["tool_calls"] = [
           {
-              "id": self.sanitize_text(tc.id),
-              "type": self.sanitize_text(tc.type),
+              "id": self._sanitize_identifier(tc.id),
+              "type": self._sanitize_identifier(tc.type),
               "function": {
-                  "name": self.sanitize_text(tc.name),
+                  "name": self._sanitize_identifier(tc.name),
                   "arguments": {},
               },
           }

@@ -15,7 +15,7 @@
 
 # Launches the MLPerf DeepSWE recipe (`mlperf_35b_128_v5p.yaml`: Qwen3.5-35B-A3B
 # MoE on 128 TPU v5p chips) on GKE through the shared launcher
-# (`tunix/dist_rl/launch/`). Pass the per-run settings as `section.key=value`
+# (`tunix/deployment/`). Pass the per-run settings as `section.key=value`
 # arguments; see `README.md`.
 
 set -Eeuo pipefail
@@ -50,7 +50,7 @@ done
 # The libtpu flags go to the trainer process, the Pathways workers and (the
 # `--xla_*` ones) the Pathways proxy. `mlperf_35b_128_v5p.yaml` holds the other
 # Pathways settings.
-exec "${DIR}/../../../dist_rl/launch/common/launch.sh" \
+exec "${DIR}/../../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/mlperf_35b_128_v5p.yaml" \
   "cluster_config.roles.trainer.env.LIBTPU_INIT_ARGS=${trainer_libtpu_args}" \
   "cluster_config.pathways.worker_env.LIBTPU_INIT_ARGS=${trainer_libtpu_args} --megascale_port=-1 --xprof_compress_jftrace=true" \

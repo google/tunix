@@ -14,7 +14,7 @@
 
 # Example defaults for the distributed DeepSWE GRPO recipe (Qwen3-32B).
 #
-# Layered on top of `launch/common/base_dist_config.yaml`; cluster, mesh, and
+# Layered on top of `deployment/launch/base_dist_config.yaml`; cluster, mesh, and
 # chip placement default to `base_dist_config.yaml` (target local) unless set
 # below; `k8s_launcher.sh` adds the GKE overrides as `section.key=value`
 # arguments. Later `override_config_file=` arguments and `section.key=value`

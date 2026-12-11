@@ -23,6 +23,7 @@ import ast
 import importlib
 import inspect
 import os
+import runpy
 import subprocess
 import sys
 import types
@@ -66,6 +67,7 @@ assert not loaded, f'unexpected eager imports: {loaded}'
 # `algo_core` imports `tunix.rl.common.train_common`, which binds `common`.
 new_modules = {
     'common': 'tunix.rl.common',
+    'packing': 'tunix.rl.common.packing',
     'reshard': 'tunix.utils.reshard',
     'function_registry': 'tunix.rl.algo.function_registry',
     'advantages': 'tunix.rl.algo.advantages',
@@ -170,6 +172,56 @@ _SHIMS: tuple[_Shim, ...] = (
         new='tunix.rl.weight_sync.raiden_synchronizer',
         attr='RaidenSynchronizer',
     ),
+    _Shim(
+        old='tunix.dist_rl.worker.trainer_worker',
+        new='tunix.rl.infra.worker.trainer_worker',
+        attr='TrainerWorker',
+    ),
+    _Shim(
+        old='tunix.dist_rl.orchestrator.batch_assembly',
+        new='tunix.rl.infra.orchestrator.batch_assembly',
+        attr='PaddedBatchAssembler',
+    ),
+    _Shim(
+        old='tunix.dist_rl.orchestrator.payload_builder',
+        new='tunix.rl.infra.orchestrator.payload_builder',
+        attr='create_trainer_payloads',
+    ),
+    _Shim(
+        old='tunix.dist_rl.launch.common.resolve_config',
+        new='tunix.deployment.launch.resolve_config',
+        attr='initialize',
+    ),
+    _Shim(
+        old='tunix.dist_rl.launch.nodes.node_utils',
+        new='tunix.deployment.nodes.node_utils',
+        attr='ensure_repo_root_on_path',
+    ),
+    _Shim(
+        old='tunix.dist_rl.launch.nodes.orchestrator',
+        new='tunix.deployment.nodes.orchestrator',
+        attr='build_grpo_config',
+    ),
+    _Shim(
+        old='tunix.dist_rl.launch.nodes.trainer',
+        new='tunix.deployment.nodes.trainer',
+        attr='main',
+    ),
+    _Shim(
+        old='tunix.dist_rl.distributed.runtime.main',
+        new='tunix.deployment.runtime.main',
+        attr='split_process_argv',
+    ),
+    _Shim(
+        old='tunix.rl.packing',
+        new='tunix.rl.common.packing',
+        attr='align_offset',
+    ),
+    _Shim(
+        old='tunix.rl.metrics.mldiag_backend',
+        new='tunix.rl.infra.metrics.mldiag_backend',
+        attr='MLDiagScalarBackend',
+    ),
 )
 
 
@@ -213,6 +265,20 @@ class ShimTest(parameterized.TestCase):
     with mock.patch(f'{shim.old}.{shim.attr}') as patched:
       self.assertIs(getattr(new_module, shim.attr), patched)
 
+  def test_running_old_runtime_main_runs_the_new_entry_point(self):
+    # MaxText launches `python -m tunix.dist_rl.distributed.runtime.main`.
+    old = 'tunix.dist_rl.distributed.runtime.main'
+    new_main = _import('tunix.deployment.runtime.main')
+    with (
+        mock.patch.object(new_main, 'main') as patched,
+        mock.patch.dict(sys.modules),
+    ):
+      # Drop the alias so `runpy` runs the shim file itself, as `python -m`
+      # does in a fresh interpreter.
+      sys.modules.pop(old, None)
+      runpy.run_module(old, run_name='__main__')
+    patched.assert_called_once_with(sys.argv)
+
   def test_rl_package_resolves_shims_on_first_read(self):
     self._run_in_fresh_interpreter('_TUNIX_SHIM_LAZY_RL_SUBPROCESS')
 
@@ -235,7 +301,7 @@ class ShimTest(parameterized.TestCase):
     train_common = _import('tunix.rl.common.train_common')
     # `train_common` imports these modules; the package must not expose them,
     # so a future sibling module of `train_common` can use any of the names.
-    for name in ('utils', 'packing', 'jax', 'np'):
+    for name in ('utils', 'jax', 'np'):
       self.assertTrue(hasattr(train_common, name), name)
       with self.assertRaisesRegex(AttributeError, 'has no attribute'):
         _ = getattr(common_pkg, name)
@@ -244,6 +310,9 @@ class ShimTest(parameterized.TestCase):
     sibling = _import('tunix.rl.common.datatypes')
     self.assertIs(common_pkg.datatypes, sibling)
     self.assertIsNot(common_pkg.datatypes, train_common.datatypes)
+    # `packing` is a sibling module that `train_common` itself imports.
+    self.assertIs(common_pkg.packing, _import('tunix.rl.common.packing'))
+    self.assertIs(train_common.packing, common_pkg.packing)
 
   def test_rl_common_exports_match_train_common(self):
     common_pkg = _import('tunix.rl.common')

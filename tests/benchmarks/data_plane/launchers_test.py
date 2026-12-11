@@ -20,7 +20,7 @@ from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from tunix.dist_rl.launch.common import launcher_testing
+from tunix.deployment.launch import launcher_testing
 import yaml
 
 _MODEL_ID = "tunix/benchmarks/data_plane/tokenizer"

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Launches the distributed FrozenLake GRPO recipe (Qwen3-8B) on a single 8-chip
-# TPU host (`frozenlake.yaml` on top of `launch/common/base_dist_config.yaml`).
+# TPU host (`frozenlake.yaml` on top of `deployment/launch/base_dist_config.yaml`).
 # The local target runs `start` only, which is the default command.
 #
 # Usage:
@@ -27,6 +27,6 @@ set -Eeuo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-exec "${DIR}/../../launch/common/launch.sh" \
+exec "${DIR}/../../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/frozenlake.yaml" \
   "$@"

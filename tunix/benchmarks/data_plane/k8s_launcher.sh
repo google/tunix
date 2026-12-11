@@ -31,7 +31,7 @@ TUNIX_IMAGE=${TUNIX_IMAGE:-}
 # `actor_model_config.mesh.shape="(64,1,1)"` emulates a 64-way FSDP trainer's
 # packed-row geometry (`BatchAssembler` row divisibility and micro-batch shapes)
 # while `FakeTrainer` runs on CPU inside a single-host `tpuv5:2x2x1` pod.
-exec "${DIR}/../../dist_rl/launch/common/launch.sh" \
+exec "${DIR}/../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/data_plane_benchmark.yaml" \
   actor_model_config.mesh.shape="(64,1,1)" \
   actor_model_config.mesh.axis_names="('fsdp','tp','expert')" \

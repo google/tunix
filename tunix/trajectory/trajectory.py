@@ -23,7 +23,7 @@ import weakref
 
 import numpy as np
 import pydantic
-from tunix.rl import packing
+from tunix.rl.common import packing
 
 # ==============================================================================
 # --- Pure ATIF Base Classes ---
@@ -2010,7 +2010,7 @@ class TunixAgentStep(Step):
           "MoE routed expert IDs returned by this step's model call, covering"
           " sequence positions [prefill_start, prefill_start + T). Stored in"
           " one of three layouts (decode with"
-          " tunix.rl.packing.decode_routed_experts): (1) 3D int16 (T, L, K)"
+          " tunix.rl.common.packing.decode_routed_experts): (1) 3D int16 (T, L, K)"
           " holding raw expert IDs with -1 for unset (raw IDs must be written"
           " as int16); (2) 3D uint8 (T, L, K) holding +1-shifted expert IDs"
           " (id + 1) with 0 for unset; or (3) 4D uint8 (T, L, K // 4, 5) (or"

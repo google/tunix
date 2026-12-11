@@ -1,20 +1,20 @@
 # Distributed DeepSWE GRPO Recipe
 
 This directory runs the DeepSWE R2E-Gym recipe (`examples/deepswe/`) on the
-shared distributed RL launcher and node mains in `tunix/dist_rl/launch/`:
+shared distributed RL launcher and node mains in `tunix/deployment/`:
 `launcher.sh` (one TPU host) and `k8s_launcher.sh` (GKE), configured by
 `deepswe.yaml`.
 
 The launchers run these node mains:
 
-1. `tunix.dist_rl.launch.nodes.orchestrator` runs the CPU control plane and
+1. `tunix.deployment.nodes.orchestrator` runs the CPU control plane and
    loads task records via `deepswe.create_dataset(**data_config)`.
-2. `tunix.dist_rl.launch.nodes.rollout` imports `deepswe.py`
+2. `tunix.deployment.nodes.rollout` imports `deepswe.py`
    (`registry_module`) and runs `DeepSWEEnv` (`SWEEnv`) and
    `DeepSWEAgent` (`SWEAgent`).
-3. `tunix.dist_rl.launch.nodes.trainer` runs the distributed trainer worker.
+3. `tunix.deployment.nodes.trainer` runs the distributed trainer worker.
 
-`deepswe.yaml` (layered on top of `launch/common/base_dist_config.yaml`) sets
+`deepswe.yaml` (layered on top of `deployment/launch/base_dist_config.yaml`) sets
 the standard 32B converging defaults: `Qwen/Qwen3-32B`, 8 prompt groups per
 step, 8 generations, 201 steps, 50 turns, 4096 prompt / 28672 generation
 tokens, stop token `151645` (`<|im_end|>`), `rloo` advantage estimation,
@@ -68,7 +68,7 @@ orchestrator and the rollout workers only (no trainer), and the orchestrator
 runs one pass over the evaluation dataset and logs the mean reward and the
 best-of-k reward per task. It works with every launcher on this page; add it,
 and the `eval_config` settings, to the training command. `eval_config` holds
-only what differs from training (see `launch/common/base_dist_config.yaml`);
+only what differs from training (see `deployment/launch/base_dist_config.yaml`);
 the turn limit, the model, and the environment are the training keys.
 
 `deepswe.yaml` sets the evaluation dataset (`eval_config.data_config`):

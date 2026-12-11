@@ -29,9 +29,9 @@ from tunix.benchmarks.data_plane import benchmark_rewards
 from tunix.benchmarks.data_plane import data_plane_benchmark
 from tunix.benchmarks.data_plane import mock_rollout
 from tunix.benchmarks.data_plane import mock_trainer
-from tunix.dist_rl.launch.common import resolve_config
-from tunix.dist_rl.launch.nodes import node_utils
-from tunix.dist_rl.launch.nodes import orchestrator
+from tunix.deployment.launch import resolve_config
+from tunix.deployment.nodes import node_utils
+from tunix.deployment.nodes import orchestrator
 from tunix.rl.common import datatypes
 from tunix.tests.rl import fault_injection
 

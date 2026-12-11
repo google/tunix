@@ -26,8 +26,8 @@ import pathlib
 import types
 
 from absl.testing import absltest
-from tunix.dist_rl.launch.common import launcher_testing
-from tunix.dist_rl.launch.nodes import orchestrator
+from tunix.deployment.launch import launcher_testing
+from tunix.deployment.nodes import orchestrator
 
 # The recipe that the benchmark's distributed stack runs, relative to
 # `launcher_testing.EXAMPLES_DIR`.
