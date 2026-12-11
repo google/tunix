@@ -1071,6 +1071,200 @@ class CommonTest(parameterized.TestCase):
         packed[:, 1:], unpacked[:, 1:], atol=1e-4, rtol=1e-4
     )
 
+  @parameterized.named_parameters(
+      ("unchunked", 0),
+      ("chunked", 2),
+  )
+  def test_packed_start_padded_zeroes_after_pad_logps_entropy_and_grad(
+      self, chunk_size
+  ):
+    """Start-padded rows zero logps, entropy, and hidden grad at pad transitions."""
+
+    class _SegAwareChunkedToy(nnx.Module):
+
+      def __init__(self, *, vocab, dim, rngs):
+        self.emb = nnx.Embed(vocab, dim, rngs=rngs)
+        self.attn = nnx.MultiHeadAttention(
+            num_heads=2,
+            in_features=dim,
+            qkv_features=dim,
+            use_bias=False,
+            decode=False,
+            rngs=rngs,
+        )
+        self.head = nnx.Linear(dim, vocab, rngs=rngs)
+
+      def compute_final_logits(self, hidden):
+        return self.head(hidden)
+
+      def __call__(
+          self,
+          x,
+          segment_ids=None,
+          positions=None,
+          cache=None,
+          attention_mask=None,
+          skip_lm_head=False,
+      ):
+        del positions, attention_mask
+        h = self.emb(x)
+        if segment_ids is not None:
+          same_seg = segment_ids[:, :, None] == segment_ids[:, None, :]
+          h = self.attn(h, mask=same_seg[:, None, :, :]) + h
+        else:
+          h = self.attn(h) + h
+        return (h if skip_lm_head else self.compute_final_logits(h)), cache
+
+    model = _SegAwareChunkedToy(vocab=16, dim=8, rngs=nnx.Rngs(11))
+    graphdef, state = nnx.split(model)
+    seq1 = np.array([1, 2, 3, 4], dtype=np.int32)
+    seq2 = np.array([5, 6, 7], dtype=np.int32)
+    # Row 0: end-padded; Row 1: start-padded by shift=4.
+    tokens_end = np.array([[1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0]], np.int32)
+    seg_end = np.array([[1, 1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 0]], np.int32)
+    pos_end = np.array([[0, 1, 2, 3, 0, 1, 2, 0, 0, 0, 0, 0]], np.int32)
+
+    shift = 4
+    tokens_start = np.roll(tokens_end, shift, axis=1)
+    seg_start = np.roll(seg_end, shift, axis=1)
+    pos_start = np.roll(pos_end, shift, axis=1)
+
+    end_logps, end_ent = common.compute_per_token_logps(
+        graphdef,
+        state,
+        jnp.zeros((1, 0), dtype=jnp.int32),
+        jnp.asarray(tokens_end),
+        pad_id=0,
+        eos_id=-1,
+        return_entropy=True,
+        segment_ids=jnp.asarray(seg_end),
+        segment_positions=jnp.asarray(pos_end),
+        chunk_size=chunk_size,
+    )
+    start_logps, start_ent = common.compute_per_token_logps(
+        graphdef,
+        state,
+        jnp.zeros((1, 0), dtype=jnp.int32),
+        jnp.asarray(tokens_start),
+        pad_id=0,
+        eos_id=-1,
+        return_entropy=True,
+        segment_ids=jnp.asarray(seg_start),
+        segment_positions=jnp.asarray(pos_start),
+        chunk_size=chunk_size,
+    )
+    # First real token after front-pad (`0 -> 1` transition at index
+    # `shift`) has exact 0.0 log-prob and entropy.
+    self.assertEqual(float(start_logps[0, shift]), 0.0)
+    self.assertEqual(float(start_ent[0, shift]), 0.0)
+    # All subsequent tokens in segment 1 and segment 2 match end-padded.
+    np.testing.assert_allclose(
+        start_logps[0, shift + 1 : shift + len(seq1) + len(seq2)],
+        end_logps[0, 1 : len(seq1) + len(seq2)],
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    np.testing.assert_allclose(
+        start_ent[0, shift + 1 : shift + len(seq1) + len(seq2)],
+        end_ent[0, 1 : len(seq1) + len(seq2)],
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+    # Verify backward cotangent into `hidden_states[:, shift - 1]` is exact 0.0
+    # on both chunked and unchunked paths (via trainable hidden_states param).
+    class _HeadOnlyHidden(nnx.Module):
+
+      def __init__(self, hidden: jax.Array, vocab: int, rngs: nnx.Rngs):
+        self.hidden_states = nnx.Param(hidden)
+        self.head = nnx.Linear(hidden.shape[-1], vocab, rngs=rngs)
+
+      def compute_final_logits(self, hidden):
+        return self.head(hidden)
+
+      def __call__(
+          self,
+          x,
+          segment_ids=None,
+          positions=None,
+          cache=None,
+          attention_mask=None,
+          skip_lm_head=False,
+      ):
+        del x, segment_ids, positions, cache, attention_mask
+        h = self.hidden_states[...]
+        return (h if skip_lm_head else self.compute_final_logits(h)), None
+
+    hidden_init = jax.random.normal(jax.random.key(3), (1, 12, 8))
+    h_model = _HeadOnlyHidden(hidden_init, vocab=16, rngs=nnx.Rngs(5))
+    h_graphdef, h_state = nnx.split(h_model)
+
+    def loss_fn(st):
+      lp, ent = common.compute_per_token_logps(
+          h_graphdef,
+          st,
+          jnp.zeros((1, 0), dtype=jnp.int32),
+          jnp.asarray(tokens_start),
+          pad_id=0,
+          eos_id=-1,
+          stop_gradient=False,
+          return_entropy=True,
+          segment_ids=jnp.asarray(seg_start),
+          segment_positions=jnp.asarray(pos_start),
+          chunk_size=chunk_size,
+      )
+      return lp.sum() + ent.sum()
+
+    grads = jax.grad(loss_fn)(h_state)
+    np.testing.assert_array_equal(
+        np.asarray(grads.hidden_states[0, shift - 1]),
+        np.zeros(8, dtype=np.float32),
+    )
+    # Real-token positions (e.g. `shift`) still receive non-zero grads for
+    # predicting `shift + 1`.
+    self.assertTrue(np.any(np.asarray(grads.hidden_states[0, shift]) != 0.0))
+
+    # End-padded with alignment gap (`segment_alignment_boundary=4`): the first
+    # token after the gap (`0 -> 2` transition at index 4) gets 0.0 logps and
+    # entropy, while back-to-back segments (`boundary=1`, `1 -> 2` at index 3)
+    # retain their cross-segment logits/entropy unchanged. Keep length 12 to
+    # reuse the compiled `(1, 12)` XLA executables above.
+    gap_tokens = np.array([[1, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 0]], np.int32)
+    gap_seg = np.array([[1, 1, 1, 0, 2, 2, 2, 0, 0, 0, 0, 0]], np.int32)
+    gap_pos = np.array([[0, 1, 2, 0, 0, 1, 2, 0, 0, 0, 0, 0]], np.int32)
+    tight_tokens = np.array([[1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0]], np.int32)
+    tight_seg = np.array([[1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 0, 0]], np.int32)
+    tight_pos = np.array([[0, 1, 2, 0, 1, 2, 0, 0, 0, 0, 0, 0]], np.int32)
+    gap_lp, gap_ent = common.compute_per_token_logps(
+        graphdef,
+        state,
+        jnp.zeros((1, 0), dtype=jnp.int32),
+        jnp.asarray(gap_tokens),
+        pad_id=0,
+        eos_id=-1,
+        return_entropy=True,
+        segment_ids=jnp.asarray(gap_seg),
+        segment_positions=jnp.asarray(gap_pos),
+        chunk_size=chunk_size,
+    )
+    self.assertEqual(float(gap_lp[0, 4]), 0.0)
+    self.assertEqual(float(gap_ent[0, 4]), 0.0)
+
+    tight_lp, tight_ent = common.compute_per_token_logps(
+        graphdef,
+        state,
+        jnp.zeros((1, 0), dtype=jnp.int32),
+        jnp.asarray(tight_tokens),
+        pad_id=0,
+        eos_id=-1,
+        return_entropy=True,
+        segment_ids=jnp.asarray(tight_seg),
+        segment_positions=jnp.asarray(tight_pos),
+        chunk_size=chunk_size,
+    )
+    self.assertNotEqual(float(tight_lp[0, 3]), 0.0)
+    self.assertGreater(float(tight_ent[0, 3]), 0.0)
+
 
 _ROUTING_LAYERS = 2
 _ROUTING_TOP_K = 2

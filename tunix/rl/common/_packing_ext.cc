@@ -839,6 +839,23 @@ class PackingWorkerPool {
   bool stop_ = false;
 };
 
+inline void ValidatePadFirstArgs(bool pad_first, int64_t pad_align,
+                                 int64_t segment_alignment_boundary) {
+  if (segment_alignment_boundary <= 0) {
+    throw std::invalid_argument(
+        "segment_alignment_boundary must be positive, got " +
+        std::to_string(segment_alignment_boundary) + ".");
+  }
+  if (pad_first &&
+      (pad_align <= 0 || pad_align % segment_alignment_boundary != 0)) {
+    throw std::invalid_argument(
+        "pad_align must be a positive multiple of "
+        "segment_alignment_boundary (" +
+        std::to_string(segment_alignment_boundary) +
+        ") when pad_first is true, got " + std::to_string(pad_align) + ".");
+  }
+}
+
 // Populates a single packed row `b` inside `AllocateAndPopulateChunkNogil`.
 void PopulatePackedRow(size_t b,
                        const std::vector<const SegmentView*>& seg_views,
@@ -846,7 +863,8 @@ void PopulatePackedRow(size_t b,
                        int64_t segment_alignment_boundary,
                        int64_t routed_layers, int64_t routed_k,
                        RoutedEncoding routed_encoding, size_t routed_tok_bytes,
-                       RawChunkBuffers* out) {
+                       RawChunkBuffers* out, bool pad_first,
+                       int64_t pad_align) {
   const int64_t row_offset = static_cast<int64_t>(b) * budget;
   int32_t* ids_row = out->ids.get() + row_offset;
   float* pmask_row = out->prompt_mask.get() + row_offset;
@@ -878,16 +896,46 @@ void PopulatePackedRow(size_t b,
     }
   };
 
-  int64_t cursor = 0;
+  int64_t shift = 0;
   const size_t n_segs = seg_views.size();
+  if (pad_first && n_segs > 0 && budget > 0) {
+    int64_t end_cursor = 0;
+    int64_t last_real_end = 0;
+    bool fits = true;
+    for (size_t s = 0; s < n_segs; ++s) {
+      const int64_t n = seg_views[s]->p_len + seg_views[s]->c_len;
+      const int64_t aligned =
+          (s > 0 && segment_alignment_boundary > 1)
+              ? AlignOffset(end_cursor, segment_alignment_boundary)
+              : end_cursor;
+      end_cursor = aligned + n;
+      if (end_cursor > budget) {
+        fits = false;
+        break;
+      }
+      if (n > 0) {
+        last_real_end = end_cursor;
+      }
+    }
+    if (fits && last_real_end > 0 && last_real_end < budget) {
+      shift = ((budget - last_real_end) / pad_align) * pad_align;
+    }
+  }
+
+  int64_t cursor = shift;
+  if (shift > 0) {
+    zero_pad_span(0, shift);
+  }
   for (size_t s = 0; s < n_segs; ++s) {
     const SegmentView& v = *seg_views[s];
     const int32_t seg_id = static_cast<int32_t>(s + 1);
     const int64_t p = v.p_len;
     const int64_t c = v.c_len;
     const int64_t n = p + c;
+    // Skip aligning empty segments when shifted so trailing zero-token segments
+    // do not push `cursor` past `budget` (pre-pass already verified fit).
     const int64_t aligned =
-        (s > 0 && segment_alignment_boundary > 1)
+        (s > 0 && segment_alignment_boundary > 1 && (shift == 0 || n > 0))
             ? AlignOffset(cursor, segment_alignment_boundary)
             : cursor;
     const int64_t end = aligned + n;
@@ -930,9 +978,11 @@ void PopulatePackedRow(size_t b,
                     v.per_token_ptrs[k], c_sz * sizeof(float));
       }
     }
-    std::fill_n(seg_ids_row + cursor, n, seg_id);
-    for (int64_t pos = 0; pos < n; ++pos) {
-      seg_pos_row[cursor + pos] = static_cast<int32_t>(pos);
+    if (n > 0) {
+      std::fill_n(seg_ids_row + cursor, n, seg_id);
+      for (int64_t pos = 0; pos < n; ++pos) {
+        seg_pos_row[cursor + pos] = static_cast<int32_t>(pos);
+      }
     }
     if (routed_row != nullptr) {
       const int64_t m = (v.routed_ptr != nullptr) ? v.routed_tokens : 0;
@@ -964,7 +1014,7 @@ RawChunkBuffers AllocateAndPopulateChunkNogil(
     const std::vector<std::vector<const SegmentView*>>& bins_views,
     size_t n_carried, int64_t budget, int32_t pad_id,
     int64_t segment_alignment_boundary, int64_t routed_layers, int64_t routed_k,
-    RoutedEncoding routed_encoding) {
+    RoutedEncoding routed_encoding, bool pad_first, int64_t pad_align) {
   const size_t n_bins = bins_views.size();
   const size_t total_elems = n_bins * static_cast<size_t>(budget);
 
@@ -1002,7 +1052,8 @@ RawChunkBuffers AllocateAndPopulateChunkNogil(
         for (size_t b = b_start; b < b_end; ++b) {
           PopulatePackedRow(b, bins_views[b], n_carried, budget, pad_id,
                             segment_alignment_boundary, routed_layers, routed_k,
-                            routed_encoding, routed_tok_bytes, &out);
+                            routed_encoding, routed_tok_bytes, &out, pad_first,
+                            pad_align);
         }
       });
 
@@ -1290,7 +1341,9 @@ nb::tuple PackChunkFast(nb::sequence bins_seq,
                         const std::vector<std::string>& carried_names,
                         int64_t budget, int32_t pad_id,
                         int64_t segment_alignment_boundary,
-                        nb::object routed_shape_obj) {
+                        nb::object routed_shape_obj, bool pad_first,
+                        int64_t pad_align) {
+  ValidatePadFirstArgs(pad_first, pad_align, segment_alignment_boundary);
   const size_t n_bins = nb::len(bins_seq);
   const size_t n_carried = carried_names.size();
   std::vector<nb::str> carried_py_keys = ToPyStrVector(carried_names);
@@ -1334,7 +1387,7 @@ nb::tuple PackChunkFast(nb::sequence bins_seq,
     }
     raw = AllocateAndPopulateChunkNogil(
         bins_views, n_carried, budget, pad_id, segment_alignment_boundary,
-        routed_layers, routed_k, routed_encoding);
+        routed_layers, routed_k, routed_encoding, pad_first, pad_align);
   }
   return WrapRawChunkBuffers(std::move(raw), carried_py_keys,
                              /*include_bin_indices=*/false);
@@ -1352,12 +1405,9 @@ nb::tuple PackSequenceChunksFast(nb::sequence items_seq,
                                  int64_t budget, int64_t pack_size,
                                  int64_t max_segments, int32_t pad_id,
                                  int64_t segment_alignment_boundary,
-                                 int64_t min_buffered_tokens) {
-  if (segment_alignment_boundary <= 0) {
-    throw std::invalid_argument(
-        "segment_alignment_boundary must be positive, got " +
-        std::to_string(segment_alignment_boundary) + ".");
-  }
+                                 int64_t min_buffered_tokens, bool pad_first,
+                                 int64_t pad_align) {
+  ValidatePadFirstArgs(pad_first, pad_align, segment_alignment_boundary);
   if (pack_size <= 0) {
     throw std::invalid_argument("pack_size must be positive, got " +
                                 std::to_string(pack_size) + ".");
@@ -1431,7 +1481,8 @@ nb::tuple PackSequenceChunksFast(nb::sequence items_seq,
 
       RawChunkBuffers raw = AllocateAndPopulateChunkNogil(
           bins_views, n_carried, budget, pad_id, segment_alignment_boundary,
-          chunk_routed_layers, chunk_routed_k, chunk_routed_encoding);
+          chunk_routed_layers, chunk_routed_k, chunk_routed_encoding, pad_first,
+          pad_align);
       raw.bin_indices = std::move(bin_indices);
       raw_chunks.push_back(std::move(raw));
 
@@ -2649,12 +2700,14 @@ NB_MODULE(_packing_ext, m) {
   m.def("pack_chunk_fast", &PackChunkFast, nb::arg("bins"),
         nb::arg("carried_names"), nb::arg("budget"), nb::arg("pad_id"),
         nb::arg("segment_alignment_boundary"),
-        nb::arg("routed_shape") = nb::none());
+        nb::arg("routed_shape") = nb::none(), nb::arg("pad_first") = false,
+        nb::arg("pad_align") = 1);
   m.def("pack_sequence_chunks_fast", &PackSequenceChunksFast, nb::arg("items"),
         nb::arg("carried_names"), nb::arg("budget"), nb::arg("pack_size"),
         nb::arg("max_segments"), nb::arg("pad_id"),
         nb::arg("segment_alignment_boundary"),
-        nb::arg("min_buffered_tokens") = 0);
+        nb::arg("min_buffered_tokens") = 0, nb::arg("pad_first") = false,
+        nb::arg("pad_align") = 1);
   m.def("assemble_padded_chunk_fast", &AssemblePaddedChunkFast,
         nb::arg("chunk"), nb::arg("present_names"), nb::arg("batch_size"),
         nb::arg("max_prompt_len"), nb::arg("max_response_len"),

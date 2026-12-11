@@ -1,0 +1,294 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Sampled-token on-policy distillation (OPD), applied before batch assembly.
+
+Teacher guidance adds a reverse-KL signal to the task advantage of each sampled
+token, and the existing padding/packing and policy loss train on the result.
+Scoring inputs are host arrays from the behavior policy, so neither the teacher
+nor the old student participates in autodiff.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+import dataclasses
+import math
+
+import numpy as np
+from tunix.rl.algo import algorithm_config
+from tunix.rl.common import datatypes
+from tunix.rl.distillation import teacher
+
+# Metric name -> (per-group value, reduction over the step's groups).
+_Metrics = dict[
+    str, tuple[np.ndarray | float, Callable[[np.ndarray], float | np.number]]
+]
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class OnPolicyDistillationConfig:
+  """Weights for teacher guidance and the base task advantage.
+
+  `task_reward_coefficient` scales the computed advantage, after group reward
+  normalization; scaling rewards before GRPO normalization would cancel a
+  positive coefficient. Zero selects pure distillation. `coefficient` is
+  independent of the existing reference-policy KL coefficient.
+  """
+
+  coefficient: float = 1.0
+  task_reward_coefficient: float = 0.0
+
+  def __post_init__(self) -> None:
+    for name, value in (
+        ("coefficient", self.coefficient),
+        ("task_reward_coefficient", self.task_reward_coefficient),
+    ):
+      if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"OPD {name} must be a number, got {value!r}.")
+      if not math.isfinite(value) or value < 0:
+        raise ValueError(f"OPD {name} must be finite and non-negative.")
+
+
+def _sampled_token_terms(
+    payload: datatypes.RLTrainerPayload,
+    teacher_log_probs: np.ndarray | None,
+    active: np.ndarray,
+) -> np.ndarray:
+  """Returns `[student - teacher, teacher, student]` logps of active tokens."""
+  if payload.old_per_token_logps is None or teacher_log_probs is None:
+    raise ValueError("OPD requires sampled student and teacher logprobs.")
+  student = np.asarray(payload.old_per_token_logps, dtype=np.float32)
+  scores = np.asarray(teacher_log_probs, dtype=np.float32)
+  if student.shape != active.shape or scores.shape != active.shape:
+    raise ValueError(
+        "OPD student and teacher logprobs must match completion shape."
+    )
+  student, scores = student[active], scores[active]
+  return np.stack([student - scores, scores, student])
+
+
+def apply_opd_to_payloads(
+    payloads: Sequence[datatypes.RLTrainerPayload],
+    teacher_log_probs: Sequence[np.ndarray] | None,
+    config: OnPolicyDistillationConfig,
+) -> tuple[list[datatypes.RLTrainerPayload], np.ndarray]:
+  """Combines fixed teacher/behavior scores with unbatched token advantages.
+
+  Every loss-bearing response token gets the advantage
+  `task_reward_coefficient * advantage - coefficient * (old_student_logp -
+  teacher_logp)`. Tool observations and masked or failed trajectories get zero,
+  and their scores are never read. The sampled-token reverse-KL signal may be
+  negative; it is not a full-vocabulary KL. No input is mutated.
+
+  Args:
+    payloads: One unpadded, one-dimensional payload per trajectory.
+    teacher_log_probs: Completion-aligned teacher scores per payload. May be
+      None when the coefficient is zero or all tokens are masked.
+    config: Teacher and base-advantage weights.
+
+  Returns:
+    The updated payloads and the mask-weighted `[reverse_kl, teacher_logprob,
+    student_logprob, token_count]` sums over the teacher-scored tokens.
+  """
+  scores_per_payload: Sequence[np.ndarray | None] = (
+      [None] * len(payloads) if teacher_log_probs is None else teacher_log_probs
+  )
+  if len(scores_per_payload) != len(payloads):
+    raise ValueError("OPD teacher result count must match payload count.")
+  result = []
+  sums = np.zeros(4, dtype=np.float64)
+  for payload, scores in zip(payloads, scores_per_payload):
+    active = np.asarray(payload.completion_mask) > 0
+    advantages = np.zeros(active.shape, dtype=np.float32)
+    if config.task_reward_coefficient:
+      task_advantages = np.asarray(payload.advantages, dtype=np.float32)
+      if task_advantages.shape != active.shape:
+        raise ValueError("OPD task advantages must match completion shape.")
+      advantages[active] = (
+          config.task_reward_coefficient * task_advantages[active]
+      )
+    if config.coefficient and np.any(active):
+      terms = _sampled_token_terms(payload, scores, active)
+      advantages[active] -= config.coefficient * terms[0]
+      weights = np.asarray(payload.completion_mask, dtype=np.float64)[active]
+      sums[:3] += terms @ weights
+      sums[3] += np.sum(weights)
+    if not np.all(np.isfinite(advantages)):
+      raise ValueError(
+          "OPD advantages are not finite: check the task advantages and the"
+          " student and teacher logprobs of the loss-bearing tokens."
+      )
+    result.append(dataclasses.replace(payload, advantages=advantages))
+  return result, sums
+
+
+def token_mean(values: np.ndarray) -> float:
+  """Reduces group-level (sum, count) pairs without bias toward short groups."""
+  total, count = np.sum(values, axis=0)
+  return float(total / max(count, 1.0))
+
+
+def unmet_opd_requirements(
+    opd_config: OnPolicyDistillationConfig,
+    *,
+    policy_loss_fn: str | algorithm_config.PolicyLossFn = "grpo",
+    loss_algo: str = "grpo",
+    score_centering: bool = False,
+    rollout_temperature: object,
+    use_rollout_logps: bool,
+    max_staleness: int,
+    num_iterations: int,
+    batch_size: int,
+    mini_batch_size: int,
+    drop_zero_variance_groups: bool,
+    has_teacher_scorer: bool = True,
+    sync_weights: bool = True,
+) -> list[str]:
+  """Returns unmet OPD training invariants shared by config and program checks."""
+  needs_teacher = opd_config.coefficient > 0
+  valid_temperature = (
+      not isinstance(rollout_temperature, bool)
+      and isinstance(rollout_temperature, (int, float))
+      and float(rollout_temperature) == 1.0
+  )
+  requirements = {
+      # The OPD advantage is validated against the GRPO surrogate loss only.
+      "policy_loss_fn='grpo'": policy_loss_fn == "grpo",
+      # GSPO pools ratios per sequence rather than per sampled token.
+      "loss_algo='grpo'": loss_algo == "grpo",
+      # Score Centering assumes advantages do not depend on the token sampled
+      # at position t; OPD's reverse-KL advantage does.
+      "score_centering=False": not score_centering,
+      # The sampled-token estimator needs the student's full distribution.
+      "rollout_temperature=1.0": valid_temperature,
+      "use_rollout_logps=True": bool(use_rollout_logps),
+      "max_staleness=0 (off_policy_steps=0)": (
+          not isinstance(max_staleness, bool) and max_staleness == 0
+      ),
+      # One optimizer step per rollout batch keeps every update at the
+      # behavior policy, where the advantages equal the reverse-KL gradient.
+      "num_iterations=1": (
+          not isinstance(num_iterations, bool) and num_iterations == 1
+      ),
+      "mini_batch_size=batch_size": mini_batch_size == batch_size,
+      "a teacher_scorer when coefficient is positive": (
+          not needs_teacher or has_teacher_scorer
+      ),
+      "sync_weights=True for fresh student rollouts": (
+          not needs_teacher or sync_weights
+      ),
+      # A group whose task rewards tie still carries the teacher signal.
+      "drop_zero_variance_groups=False when coefficient is positive": (
+          not needs_teacher or not drop_zero_variance_groups
+      ),
+  }
+  return [name for name, met in requirements.items() if not met]
+
+
+def validate_opd_program(
+    opd_config: OnPolicyDistillationConfig,
+    *,
+    algo_config: algorithm_config.AlgorithmConfig,
+    rollout_temperature: float,
+    teacher_scorer: teacher.TeacherScorer | None,
+    sync_weights: bool,
+    max_staleness: int,
+    batch_size: int,
+    mini_batch_size: int,
+    loss_fn: str | algorithm_config.PolicyLossFn | None = None,
+) -> None:
+  """Rejects program settings outside the supported OPD contract.
+
+  The rollout workers' `top_p`, `top_k`, and vLLM `generation_config` live in
+  their `RolloutConfig`, which the program does not see; the launcher sets and
+  validates those separately.
+
+  Args:
+    opd_config: The OPD objective.
+    algo_config: The program's algorithm configuration.
+    rollout_temperature: The temperature the rollout workers sample at.
+    teacher_scorer: The teacher scorer, or None.
+    sync_weights: Whether the program syncs rollout weights every step.
+    max_staleness: The program's maximum policy lag.
+    batch_size: Prompt groups per rollout batch.
+    mini_batch_size: Prompt groups per optimizer step.
+    loss_fn: Optional policy loss override passed to the program; defaults to
+      `algo_config.policy_loss_fn`.
+
+  Raises:
+    ValueError: If a setting is outside the OPD contract.
+  """
+  if not isinstance(algo_config, algorithm_config.GRPOConfig):
+    raise ValueError("OPD currently supports GRPOConfig only.")
+  effective_loss_fn = algo_config.policy_loss_fn if loss_fn is None else loss_fn
+  unmet = unmet_opd_requirements(
+      opd_config,
+      policy_loss_fn=effective_loss_fn,
+      loss_algo=algo_config.loss_algo,
+      score_centering=algo_config.score_centering,
+      rollout_temperature=rollout_temperature,
+      use_rollout_logps=algo_config.use_rollout_logps,
+      max_staleness=max_staleness,
+      num_iterations=algo_config.num_iterations,
+      batch_size=batch_size,
+      mini_batch_size=mini_batch_size,
+      drop_zero_variance_groups=algo_config.drop_zero_variance_groups,
+      has_teacher_scorer=teacher_scorer is not None,
+      sync_weights=sync_weights,
+  )
+  if unmet:
+    raise ValueError(f"OPD requires {'; '.join(unmet)}.")
+
+
+async def score_and_apply_opd(
+    payloads: Sequence[datatypes.RLTrainerPayload],
+    *,
+    opd_config: OnPolicyDistillationConfig,
+    teacher_scorer: teacher.TeacherScorer | None,
+    validate_payloads: (
+        Callable[[Sequence[datatypes.RLTrainerPayload]], None] | None
+    ) = None,
+) -> tuple[list[datatypes.RLTrainerPayload], _Metrics]:
+  """Scores active trajectories with the teacher and computes OPD advantages.
+
+  Args:
+    payloads: One unpadded, one-dimensional payload per trajectory.
+    opd_config: Teacher and base-advantage weights.
+    teacher_scorer: Async teacher scorer, required when `coefficient > 0` and
+      at least one payload has active completion tokens.
+    validate_payloads: Optional pre-scoring validator invoked before contacting
+      the teacher (for example, rejecting trajectories that exceed batch
+      sequence-length limits before wasting teacher RPCs).
+
+  Returns:
+    The updated payloads and per-group OPD metrics.
+  """
+  teacher_log_probs = None
+  active = [p for p in payloads if np.any(np.asarray(p.completion_mask) > 0)]
+  if opd_config.coefficient > 0 and active:
+    if validate_payloads is not None:
+      validate_payloads(payloads)
+    if teacher_scorer is None:
+      raise ValueError(
+          "OPD requires a teacher_scorer when coefficient is positive."
+      )
+    teacher_log_probs = await teacher_scorer(payloads)
+  updated, sums = apply_opd_to_payloads(payloads, teacher_log_probs, opd_config)
+  metrics: _Metrics = {"opd/token_count": (sums[3], np.sum)}
+  for name, total in zip(
+      ("reverse_kl", "teacher_logprob", "student_logprob"), sums
+  ):
+    metrics[f"opd/{name}"] = (np.array([[total, sums[3]]]), token_mean)
+  return updated, metrics

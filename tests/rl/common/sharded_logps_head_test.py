@@ -1833,6 +1833,74 @@ class ShardedLogpsHeadTest(parameterized.TestCase):
     self.assertIsNone(d_int)
     self.assertIsNone(d_bool)
 
+  @parameterized.named_parameters(
+      ('logps_only', ('logps',)),
+      ('entropy_only', ('entropy',)),
+  )
+  def test_start_padding_masks_zero_to_segment_transitions(self, differentiate):
+    # Row 0 transitions 0 -> 1 right on the `context=2` shard boundary (t=32).
+    # Rows 1-2 have interior leading-padding shifts; row 3 has an inter-segment
+    # gap at t=48. All transition positions must output 0.0 log-prob/entropy and
+    # pass zero backward cotangent into `h[:, shift - 1]`.
+    batch, seq = _B, _T
+    boundary = seq // self.mesh.shape['context']
+    self.assertEqual(boundary, 32)
+    transitions = ((0, boundary), (1, 12), (2, 40), (3, 48))
+
+    seg_np = np.ones((batch, seq), np.int32)
+    seg_np[0, :boundary] = 0
+    seg_np[1, :12] = 0
+    seg_np[2, :40] = 0
+    seg_np[3, 44:48] = 0
+    seg_np[3, 48:] = 2
+
+    model = _HeadOnly(jnp.float32, batch, seq)
+    graphdef, state = nnx.split(model)
+    tokens, _, positions, weights = self._inputs(batch, seq)
+    batch_axes = ('data', 'fsdp', 'expert')
+    segment_ids = jax.device_put(
+        jnp.asarray(seg_np), NamedSharding(self.mesh, P(batch_axes, 'context'))
+    )
+
+    def loss(st):
+      logps, entropy = common.compute_per_token_logps(
+          graphdef,
+          st,
+          jnp.zeros((batch, 0), jnp.int32),
+          tokens,
+          pad_id=0,
+          eos_id=-1,
+          stop_gradient=False,
+          return_entropy=True,
+          segment_ids=segment_ids,
+          segment_positions=positions,
+          temperature=0.7,
+          chunk_size=8,
+      )
+      lp, en = (
+          x if name in differentiate else jax.lax.stop_gradient(x)
+          for name, x in (('logps', logps), ('entropy', entropy))
+      )
+      # Put non-zero weights directly on transition indices to catch any leak.
+      value = jnp.sum(lp * weights[0]) + jnp.sum(en * weights[1])
+      return value, (logps, entropy)
+
+    with self._head_switch(sharded=True, rules=_RULES, expect=[True]):
+      (_, (logps, entropy)), grads = jax.jit(
+          jax.value_and_grad(loss, has_aux=True)
+      )(state)
+
+    logps_np = np.asarray(logps)
+    entropy_np = np.asarray(entropy)
+    dh_np = np.asarray(grads['h'].value)
+    for row, shift in transitions:
+      self.assertEqual(logps_np[row, shift], 0.0)
+      self.assertEqual(entropy_np[row, shift], 0.0)
+      np.testing.assert_array_equal(dh_np[row, shift - 1], 0.0)
+      self.assertNotEqual(logps_np[row, shift + 1], 0.0)
+      self.assertNotEqual(entropy_np[row, shift + 1], 0.0)
+      self.assertTrue(np.any(dh_np[row, shift] != 0.0))
+
 
 class FusedScoringTest(parameterized.TestCase):
   """The fused head's chunk scoring against what it replaces.

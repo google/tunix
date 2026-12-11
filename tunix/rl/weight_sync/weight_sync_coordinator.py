@@ -138,11 +138,12 @@ import contextlib
 import dataclasses
 import enum
 import functools
+import itertools
 import math
 import os
 import threading
 import time
-from typing import Any, Optional, Sequence, TYPE_CHECKING
+from typing import Any, Optional, Sequence, TYPE_CHECKING, TypedDict
 
 from absl import logging
 from tunix.rl.common import datatypes
@@ -151,6 +152,7 @@ from tunix.rl.common import otel_metrics
 from tunix.rl.common import timeouts as timeouts_lib
 from tunix.rl.infra.worker import remote_execution
 from tunix.rl.weight_sync import basic_handler
+from tunix.rl.weight_sync import delta_round_policy
 from tunix.rl.weight_sync import weight_sync
 
 if TYPE_CHECKING:
@@ -642,6 +644,53 @@ class WorkerRoundReport:
   needs_restart: bool = False
 
 
+class _DeltaLayerSpec(TypedDict):
+  """Per-layer delta spec passed to destination `bind_weight_sync`.
+
+  Uses `{"capacity", "trainer_shards"}` to match upstream
+  `vllm-project/tpu-inference` (`RaidenWorkerSync(delta_layers=...)`, PR #4118),
+  which translates them to `tpu_raiden`'s `{"patch_capacity", "sender_shards"}`
+  keys when constructing `WeightSynchronizer`.
+  """
+
+  capacity: int
+  trainer_shards: list[int]
+
+
+def _unit_delta_layers(
+    unit: weight_sync.WorkUnitMetadata,
+) -> dict[str, _DeltaLayerSpec]:
+  """Extracts validated `{weight_name: _DeltaLayerSpec}` from one source unit."""
+  patched_weights = delta_round_policy.validate_round_variables(unit)
+  suffix = weight_sync.PATCH_NAME_SUFFIX
+  by_name = {v.name: v for v in unit.variables}
+  specs: dict[str, _DeltaLayerSpec] = {}
+  for weight_name in sorted(patched_weights):
+    weight = by_name[weight_name]
+    variable = by_name[weight_name + suffix]
+    if variable.patch_capacity is None:
+      raise ValueError(
+          f"unit {unit.unit}: patch variable {variable.name!r} is missing"
+          " patch_capacity"
+      )
+    if (
+        variable.item_size != weight_sync.PATCH_ITEM_SIZE
+        or variable.shape[:-1] != weight.mesh_shape
+        or variable.mesh_shape != (*weight.mesh_shape, 1)
+    ):
+      raise ValueError(
+          f"unit {unit.unit}: patch variable {variable.name!r} geometry"
+          f" (shape={variable.shape}, mesh_shape={variable.mesh_shape},"
+          f" item_size={variable.item_size}) does not match weight mesh_shape"
+          f" {weight.mesh_shape}"
+      )
+    specs[weight_name] = {
+        "capacity": variable.patch_capacity,
+        "trainer_shards": list(variable.shape[:-1]),
+    }
+  return specs
+
+
 @dataclasses.dataclass(frozen=True)
 class WeightSyncResult:
   """Outcome of one coordinated round."""
@@ -656,6 +705,9 @@ class WeightSyncResult:
   destination_units: tuple[weight_sync.WorkUnitId, ...]
   workers: tuple[WorkerRoundReport, ...] = ()
   failures: tuple[str, ...] = ()
+  # What the round sent when delta weight sync is on; None when it is off or
+  # the round failed before the kind was chosen.
+  delta_decision: Optional[delta_round_policy.RoundDecision] = None
 
   @property
   def success(self) -> bool:
@@ -674,6 +726,15 @@ class WeightSyncError(RuntimeError):
   def __init__(self, message: str, result: WeightSyncResult):
     super().__init__(message)
     self.result = result
+
+
+@dataclasses.dataclass(frozen=True)
+class _DeltaRoundContext:
+  """Per-round delta participants and base generation from `begin_round`."""
+
+  senders: tuple[delta_round_policy.Participant, ...]
+  replicas: tuple[delta_round_policy.Participant, ...]
+  base_generation: Optional[int]
 
 
 @dataclasses.dataclass
@@ -699,6 +760,8 @@ class _RoundState:
   # thread. Cancellation cannot reach that thread, so a cancel landing in this
   # window gets the timeout treatment, not the rollback treatment.
   transfer_in_flight: bool = False
+  delta: Optional[_DeltaRoundContext] = None
+  delta_decision: Optional[delta_round_policy.RoundDecision] = None
 
   def to_result(self) -> WeightSyncResult:
     return WeightSyncResult(
@@ -712,6 +775,7 @@ class _RoundState:
         destination_units=self.destination_units,
         workers=tuple(self.worker_reports.values()),
         failures=tuple(self.failures),
+        delta_decision=self.delta_decision,
     )
 
   def to_error(self, message: str) -> WeightSyncError:
@@ -750,6 +814,15 @@ class WeightSyncCoordinator:
   `AbstractRLEngine.sync_weights()` remains the outward-facing entry point;
   an engine implements it by calling `sync()` here and deciding what a raised
   `WeightSyncError` means for the training loop.
+
+  Delta weight sync (off unless `delta_full_round_interval` is given): sources
+  that delta-encode their weights publish, next to the weights, `#delta_patch`
+  variables carrying explicit `TensorMetadata.patch_capacity` values. A
+  `DeltaRoundPolicy` decides per round whether to send full weights (FULL) or
+  patches (DELTA); the coordinator registers only the source variables that
+  kind sends, keeping destinations on their full superset when
+  `handler.accepts_destination_superset` is True. Any round that does not
+  commit is followed by a FULL round.
   """
 
   def __init__(
@@ -765,7 +838,29 @@ class WeightSyncCoordinator:
       auto_h2d: bool = True,
       meter_provider: otel_api_types.MeterProvider | None = None,
       otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
+      delta_full_round_interval: Optional[int] = None,
   ):
+    """Initializes the weight sync coordinator.
+
+    Args:
+      registry: Worker registry providing source and destination handles.
+      handler: Transport handler that registers units and runs transfers.
+      source_role: Registry role for weight sources (trainers).
+      destination_role: Registry role for weight destinations (rollouts).
+      controller_id: Controller identifier forwarded on `WeightSyncRequest`.
+      req_id_prefix: Prefix for per-round `req_id` strings.
+      first_uuid: Starting monotonic generation id. Must be a positive signed
+        64-bit integer in `[1, 2**63)` when `delta_full_round_interval` is set,
+        and a positive integer when `auto_h2d=False`.
+      timeouts: Optional per-phase deadline overrides.
+      auto_h2d: Whether destinations auto-H2D during transfer (quiesced before
+        transfer) vs. staging into host DRAM first (`auto_h2d=False`).
+      meter_provider: Optional OTel `MeterProvider` for weight sync metrics.
+      otel_logger_provider: Optional OTel `LoggerProvider` for phase events.
+      delta_full_round_interval: None leaves delta weight sync off. Otherwise a
+        positive integer giving the maximum number of rounds between forced FULL
+        rounds (`1` sends FULL every round); see `DeltaRoundPolicy`.
+    """
     if not isinstance(auto_h2d, bool):
       raise TypeError(f"auto_h2d must be a bool, got {auto_h2d!r}")
     if not auto_h2d and (
@@ -776,6 +871,20 @@ class WeightSyncCoordinator:
       raise ValueError(
           "auto_h2d=False requires an integer first_uuid > 0, got"
           f" {first_uuid!r}"
+      )
+    self._delta_policy: Optional[delta_round_policy.DeltaRoundPolicy] = None
+    if delta_full_round_interval is not None:
+      if (
+          isinstance(first_uuid, bool)
+          or not isinstance(first_uuid, int)
+          or not 1 <= first_uuid < (1 << 63)
+      ):
+        raise ValueError(
+            "delta_full_round_interval requires an integer first_uuid in"
+            f" [1, 2**63), got {first_uuid!r}"
+        )
+      self._delta_policy = delta_round_policy.DeltaRoundPolicy(
+          delta_full_round_interval
       )
     self._registry = registry
     self._handler = handler
@@ -873,30 +982,22 @@ class WeightSyncCoordinator:
 
   # ---------------------------------------------------------------- lookup
 
-  def _members(
+  def _targets(
       self,
       role: str,
       *,
       statuses: Collection[datatypes.AdmissionStatus] = (
           datatypes.AdmissionStatus.ACTIVE,
       ),
-  ) -> list[_Participant]:
-    """Returns `(worker_id, handle)` for `role` workers in `statuses`."""
+  ) -> list[tuple[datatypes.WorkerInfo, remote_execution.ActorHandle]]:
+    """Returns `(info, handle)` for `role` workers in `statuses`."""
     targets = self._registry.targets(role, statuses=statuses)
     if not targets:
       raise ValueError(
           f"no workers registered for role {role!r} with status in"
           f" {[s.value for s in statuses]}"
       )
-    return [(info.worker_id, handle) for info, handle in targets]
-
-  def _sources(self) -> list[_Participant]:
-    return self._members(self._source_role)
-
-  def _destinations(
-      self, statuses: Collection[datatypes.AdmissionStatus]
-  ) -> list[_Participant]:
-    return self._members(self._destination_role, statuses=statuses)
+    return targets
 
   # ---------------------------------------------------------------- request
 
@@ -1115,7 +1216,145 @@ class WeightSyncCoordinator:
     finally:
       elapsed_time = time.monotonic() - start_time
       logging.info("Weight sync finished in %.2f seconds.", elapsed_time)
+      if self._delta_policy is not None and self._delta_policy.round_open:
+        # The round did not commit. Closing it unconfirmed makes the next
+        # round send the full weights.
+        self._delta_policy.finish_round(())
       self._in_flight = False
+
+  def _begin_delta_round(
+      self,
+      ctx: _RoundState,
+      source_targets: Sequence[
+          tuple[datatypes.WorkerInfo, remote_execution.ActorHandle]
+      ],
+      destination_targets: Sequence[
+          tuple[datatypes.WorkerInfo, remote_execution.ActorHandle]
+      ],
+      extra_config: dict[str, Any],
+  ) -> dict[str, Any]:
+    """Opens a delta policy round on `ctx` and returns updated `extra_config`."""
+    if self._delta_policy is None:
+      return extra_config
+    # `instance_id` changes when a worker process restarts and loses its copy.
+    senders = tuple(
+        delta_round_policy.Participant(info.worker_id, info.instance_id)
+        for info, _ in source_targets
+    )
+    replicas = tuple(
+        delta_round_policy.Participant(info.worker_id, info.instance_id)
+        for info, _ in destination_targets
+    )
+    base_generation = self._delta_policy.begin_round(
+        ctx.uuid, senders, replicas
+    ).base_generation
+    ctx.delta = _DeltaRoundContext(
+        senders=senders,
+        replicas=replicas,
+        base_generation=base_generation,
+    )
+    return {**extra_config, weight_sync.BASE_GENERATION_KEY: base_generation}
+
+  def _confirm_delta_round(self, ctx: _RoundState) -> None:
+    """Confirms a committed round so the next round may diff against it."""
+    if self._delta_policy is not None and ctx.delta is not None:
+      self._delta_policy.finish_round(ctx.delta.replicas)
+
+  def _delta_bind_kwargs(
+      self, src_metadata: Sequence[weight_sync.WorkUnitMetadata]
+  ) -> dict[str, dict[str, _DeltaLayerSpec]]:
+    """Returns `bind_weight_sync` kwargs carrying rollout `delta_layers`."""
+    if self._delta_policy is None or not src_metadata:
+      return {}
+    specs = _unit_delta_layers(src_metadata[0])
+    for unit in src_metadata[1:]:
+      unit_specs = _unit_delta_layers(unit)
+      if unit_specs != specs:
+        diff_keys = sorted(
+            (set(specs) ^ set(unit_specs))
+            | {
+                k
+                for k in specs
+                if k in unit_specs and specs[k] != unit_specs[k]
+            }
+        )
+        key = diff_keys[0]
+        raise ValueError(
+            f"source units disagree on delta spec for {key!r}:"
+            f" {specs.get(key)} vs {unit_specs.get(key)}"
+        )
+    return {"delta_layers": specs} if specs else {}
+
+  def _apply_delta_round(
+      self,
+      ctx: _RoundState,
+      src_meta_by_source: Sequence[Sequence[weight_sync.WorkUnitMetadata]],
+      src_metadata: list[weight_sync.WorkUnitMetadata],
+      dst_metadata: list[weight_sync.WorkUnitMetadata],
+      extra_config: dict[str, Any],
+  ) -> tuple[
+      list[weight_sync.WorkUnitMetadata],
+      list[weight_sync.WorkUnitMetadata],
+      dict[str, Any],
+  ]:
+    """Chooses FULL vs DELTA, filters manifests, and updates `payload_bytes`."""
+    delta_ctx = ctx.delta
+    if self._delta_policy is None or delta_ctx is None:
+      return src_metadata, dst_metadata, extra_config
+    try:
+      decision = self._delta_policy.choose_round_kind({
+          sender: delta_round_policy.sender_statuses_from_metadata(per_source)
+          for sender, per_source in zip(
+              delta_ctx.senders, src_meta_by_source, strict=True
+          )
+      })
+      filtered_src = [
+          delta_round_policy.for_round(m, decision.kind) for m in src_metadata
+      ]
+      if self._handler.accepts_destination_superset:
+        for m in dst_metadata:
+          delta_round_policy.validate_round_variables(m)
+        filtered_dst = dst_metadata
+      else:
+        filtered_dst = [
+            delta_round_policy.for_round(m, decision.kind)
+            for m in dst_metadata
+        ]
+    except ValueError as e:
+      ctx.failures.append(f"delta: {e}")
+      raise ctx.to_error(
+          "delta weight sync could not choose the round's layers before any"
+          f" destination was quiesced; no rollback needed ({e})"
+      ) from e
+    ctx.delta_decision = decision
+    # Recompute OTel payload bytes from post-`for_round` source metadata so
+    # weights and `#delta_patch` variables are not double-counted.
+    ctx.payload_bytes = _manifest_payload_bytes(
+        _manifest_entries(filtered_src, "source", [])
+    )
+    # If the round fell back to FULL after prepare (for example due to
+    # SENDER_OVERFLOW or SENDER_NO_BASE), clear BASE_GENERATION_KEY in the
+    # request sent to destinations so they apply FULL weights rather than
+    # expecting a patch diff against `delta_ctx.base_generation`.
+    prepared_extra_config = (
+        {**extra_config, weight_sync.BASE_GENERATION_KEY: None}
+        if decision.kind is delta_round_policy.RoundKind.FULL
+        else extra_config
+    )
+    reason_suffix = (
+        f", full because {decision.full_reason.value}"
+        if decision.full_reason is not None
+        else ""
+    )
+    logging.info(
+        "round %d (uuid %d): %s round, base generation %s%s",
+        ctx.round_index,
+        ctx.uuid,
+        decision.kind.value,
+        delta_ctx.base_generation,
+        reason_suffix,
+    )
+    return filtered_src, filtered_dst, prepared_extra_config
 
   def _poison_if_needed(self, ctx: _RoundState) -> None:
     if ctx.state in _POISONING_STATES and not self._poisoned:
@@ -1300,14 +1539,22 @@ class WeightSyncCoordinator:
     self._next_uuid += 1
     req_id = f"{self._req_id_prefix}-v{policy_version}-r{round_index}"
 
-    sources = self._sources()
-    destinations = self._destinations(destination_statuses)
-
+    source_targets = self._targets(self._source_role)
+    destination_targets = self._targets(
+        self._destination_role, statuses=destination_statuses
+    )
+    sources = [(info.worker_id, handle) for info, handle in source_targets]
+    destinations = [
+        (info.worker_id, handle) for info, handle in destination_targets
+    ]
     ctx = _RoundState(
         policy_version=policy_version,
         round_index=round_index,
         req_id=req_id,
         uuid=uuid,
+    )
+    extra_config = self._begin_delta_round(
+        ctx, source_targets, destination_targets, extra_config
     )
 
     request = self.build_request(
@@ -1370,17 +1617,19 @@ class WeightSyncCoordinator:
           src_meta_lists = await asyncio.gather(
               *[_prepare_one_source(wid, handle) for wid, handle in sources]
           )
-          src_metadata = [
-              weight_sync.dict_to_metadata(m)
+          src_meta_by_source = [
+              tuple(weight_sync.dict_to_metadata(m) for m in per_source)
               for per_source in src_meta_lists
-              for m in per_source
           ]
+          src_metadata = list(itertools.chain.from_iterable(src_meta_by_source))
         if src_metadata and source_prepared is not None:
           source_prepared.set()
         register_span.enter_context(self._otel.track_phase("register"))
+        bind_kwargs = self._delta_bind_kwargs(src_metadata)
         await asyncio.gather(*[
             asyncio.wait_for(
-                handle.asubmit("bind_weight_sync"), self._timeouts.bind
+                handle.asubmit("bind_weight_sync", **bind_kwargs),
+                self._timeouts.bind,
             )
             for _, handle in destinations
         ])
@@ -1494,6 +1743,10 @@ class WeightSyncCoordinator:
               f" quiesced; no rollback needed ({len(h2h_problems)} problems,"
               f" first: {h2h_problems[0]})"
           )
+
+      src_metadata, dst_metadata, extra_config = self._apply_delta_round(
+          ctx, src_meta_by_source, src_metadata, dst_metadata, extra_config
+      )
 
       loop = asyncio.get_running_loop()
       # Registrations are independent replacement writes into the handler's
@@ -1633,6 +1886,7 @@ class WeightSyncCoordinator:
 
       ctx.state = RoundState.COMMITTED
       self._last_committed_version = policy_version
+      self._confirm_delta_round(ctx)
       for wid, handle in destinations:
         ctx.worker_reports.setdefault(
             wid,

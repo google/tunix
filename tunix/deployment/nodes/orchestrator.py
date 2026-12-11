@@ -141,29 +141,31 @@ def build_batch_config(
 ) -> batch_assembly.BatchConfig:
   """Builds the batch-assembly config (token ids, padding, sequence packing)."""
   rl_train = hp.config_mapping("rl_training_config")
+  dist_train = hp.config_mapping("dist_training_config")
   # `create_rollout_config()` needs worker meshes for `rollout_engine=vllm`; the
   # CPU orchestrator only needs the length budgets.
   rollout = hp.config_mapping("rollout_config")
   max_seq_tokens_per_device = rl_train["max_seq_tokens_per_device"]
   max_segments_per_packed_row = rl_train["max_segments_per_packed_row"]
+  max_packed_len = (
+      int(max_seq_tokens_per_device) if max_seq_tokens_per_device else None
+  )
+  pack_pad_position, pack_pad_align = resolve_config.resolve_pack_padding(hp)
+  segment_alignment_boundary = int(dist_train["segment_alignment_boundary"])
   return batch_assembly.BatchConfig(
       pad_id=pad_id,
       eos_id=eos_id,
       max_prompt_length=int(rollout["max_prompt_length"]),
       max_response_length=int(rollout["total_generation_steps"]),
-      max_seq_tokens_per_device=(
-          int(max_seq_tokens_per_device) if max_seq_tokens_per_device else None
-      ),
+      max_seq_tokens_per_device=max_packed_len,
       max_segments_per_packed_row=(
           None
           if max_segments_per_packed_row is None
           else int(max_segments_per_packed_row)
       ),
-      segment_alignment_boundary=int(
-          hp.config_mapping("dist_training_config")[
-              "segment_alignment_boundary"
-          ]
-      ),
+      segment_alignment_boundary=segment_alignment_boundary,
+      pack_pad_position=pack_pad_position,
+      pack_pad_align=pack_pad_align,
       num_data_shards=_num_data_shards(hp),
       mini_batch_size=int(rl_train["mini_batch_size"]),
       train_micro_batch_size=int(rl_train["train_micro_batch_size"]),

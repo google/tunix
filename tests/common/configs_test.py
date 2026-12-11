@@ -6,6 +6,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import numpy as np
 import optax
 from tunix.common import configs
 from tunix.common import datatypes
@@ -552,6 +553,249 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
         role_to_mesh={}, training_config=None, rollout_config=None
     )
     self.assertIsNone(cluster_config.host_local_rollout)
+
+
+class PackPaddingConfigTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("unset_unit_sam", None, 1, 4096),
+      ("unset_sam_64", None, 64, 4096),
+      ("unset_non_divisor_sam_96", None, 96, 12288),
+      ("sa_512_sam_1", 512, 1, 512),
+      ("sa_512_sam_64", 512, 64, 512),
+      ("sa_1024_sam_64", 1024, 64, 1024),
+      ("sa_4096_sam_64", 4096, 64, 4096),
+      ("lcm_non_multiple", 512, 96, 1536),
+      ("sam_larger_than_sa", 512, 1024, 1024),
+      ("numpy_int_inputs", np.int64(1024), np.int32(64), 1024),
+  )
+  def test_resolve_pack_pad_align_valid(self, sa_block_kv, sam, expected):
+    got = configs.resolve_pack_pad_align(sa_block_kv, sam)
+    self.assertIs(type(got), int)
+    self.assertEqual(got, expected)
+
+  @parameterized.named_parameters(
+      ("zero_sa", 0, 1, "sa_block_kv"),
+      ("negative_sa", -1, 1, "sa_block_kv"),
+      ("bool_sa", True, 1, "sa_block_kv"),
+      ("string_sa", "bad", 1, "sa_block_kv"),
+      ("numeric_string_sa", "512", 1, "sa_block_kv"),
+      ("float_sa", 512.0, 1, "sa_block_kv"),
+      ("zero_sam", 512, 0, "segment_alignment_boundary"),
+      ("negative_sam", 512, -64, "segment_alignment_boundary"),
+      ("bool_sam", 512, True, "segment_alignment_boundary"),
+      ("string_sam", 512, "64", "segment_alignment_boundary"),
+  )
+  def test_resolve_pack_pad_align_invalid(self, sa_block_kv, sam, regex):
+    with self.assertRaisesRegex(ValueError, regex):
+      configs.resolve_pack_pad_align(sa_block_kv, sam)
+
+  @parameterized.named_parameters(
+      ("end_packing_off", "end", None, 64, None, False, ("end", None)),
+      ("end_packing_on", "end", None, 64, 4096, True, ("end", None)),
+      ("start_default_align", "start", None, 64, 8192, True, ("start", 4096)),
+      (
+          "start_default_align_lcm",
+          "start",
+          None,
+          96,
+          16384,
+          True,
+          ("start", 12288),
+      ),
+      (
+          "start_explicit_np_int",
+          "start",
+          np.int64(128),
+          64,
+          4096,
+          True,
+          ("start", 128),
+      ),
+      ("start_no_budget_cap", "start", 4096, 64, None, True, ("start", 4096)),
+      ("start_equal_sam", "start", 64, 64, 1024, True, ("start", 64)),
+      ("start_odd_sam", "start", 3, 3, 16, True, ("start", 3)),
+  )
+  def test_validate_pack_padding_config_valid(
+      self, pad_position, pad_align, sam, max_packed_len, packing_enabled, want
+  ):
+    self.assertEqual(
+        configs.validate_pack_padding_config(
+            pad_position,
+            pad_align,
+            segment_alignment_boundary=sam,
+            max_packed_len=max_packed_len,
+            packing_enabled=packing_enabled,
+        ),
+        want,
+    )
+
+  @parameterized.named_parameters(
+      ("unknown_position", "middle", None, 64, 4096, True, "pack_pad_position"),
+      ("capitalized_pos", "Start", None, 64, 4096, True, "pack_pad_position"),
+      ("int_position", 1, None, 64, 4096, True, "pack_pad_position"),
+      (
+          "start_with_packing_disabled",
+          "start",
+          None,
+          64,
+          None,
+          False,
+          "does not pack",
+      ),
+      (
+          "start_explicit_with_packing_disabled",
+          "start",
+          128,
+          64,
+          None,
+          False,
+          "does not pack",
+      ),
+      (
+          "explicit_align_with_packing_disabled",
+          "end",
+          4096,
+          64,
+          None,
+          False,
+          "does not pack",
+      ),
+      (
+          "explicit_align_with_end",
+          "end",
+          4096,
+          64,
+          8192,
+          True,
+          "only applies with pack_pad_position='start'",
+      ),
+      (
+          "small_align_with_end",
+          "end",
+          128,
+          64,
+          8192,
+          True,
+          "only applies with pack_pad_position='start'",
+      ),
+      (
+          "zero_align_with_start",
+          "start",
+          0,
+          64,
+          8192,
+          True,
+          "pack_pad_align must be positive",
+      ),
+      (
+          "negative_align_with_start",
+          "start",
+          -64,
+          64,
+          8192,
+          True,
+          "pack_pad_align must be positive",
+      ),
+      (
+          "bool_align_with_start",
+          "start",
+          True,
+          1,
+          8192,
+          True,
+          "pack_pad_align must be a positive int",
+      ),
+      (
+          "str_align_with_start",
+          "start",
+          "64",
+          64,
+          8192,
+          True,
+          "pack_pad_align must be a positive int",
+      ),
+      (
+          "float_align_with_start",
+          "start",
+          64.0,
+          64,
+          8192,
+          True,
+          "pack_pad_align must be a positive int",
+      ),
+      (
+          "align_not_multiple_of_sam",
+          "start",
+          100,
+          64,
+          8192,
+          True,
+          "positive multiple",
+      ),
+      (
+          "align_below_sam",
+          "start",
+          32,
+          64,
+          8192,
+          True,
+          "positive multiple",
+      ),
+      (
+          "explicit_align_ge_max_packed_len",
+          "start",
+          4096,
+          64,
+          4096,
+          True,
+          "never moves a row",
+      ),
+      (
+          "default_align_ge_max_packed_len",
+          "start",
+          None,
+          64,
+          4096,
+          True,
+          "never moves a row",
+      ),
+      (
+          "zero_sam_with_packing_disabled",
+          "end",
+          None,
+          0,
+          None,
+          False,
+          "segment_alignment_boundary",
+      ),
+      (
+          "bool_sam_with_packing_disabled",
+          "end",
+          None,
+          True,
+          None,
+          False,
+          "segment_alignment_boundary",
+      ),
+  )
+  def test_validate_pack_padding_config_invalid(
+      self,
+      pad_position,
+      pad_align,
+      sam,
+      max_packed_len,
+      packing_enabled,
+      regex,
+  ):
+    with self.assertRaisesRegex(ValueError, regex):
+      configs.validate_pack_padding_config(
+          pad_position,
+          pad_align,
+          segment_alignment_boundary=sam,
+          max_packed_len=max_packed_len,
+          packing_enabled=packing_enabled,
+      )
 
 
 if __name__ == "__main__":

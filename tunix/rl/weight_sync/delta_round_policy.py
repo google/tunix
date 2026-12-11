@@ -489,10 +489,21 @@ def sender_statuses_from_metadata(
   return tuple(statuses)
 
 
-def _validate_round_variables(
+def validate_round_variables(
     metadata: weight_sync.WorkUnitMetadata,
 ) -> frozenset[str]:
-  """Validates superset variable invariants and returns patched weight names."""
+  """Validates superset variable invariants and returns patched weight names.
+
+  Args:
+    metadata: Work-unit metadata publishing the full variable superset.
+
+  Returns:
+    The names of weight variables that have a paired `#delta_patch` variable.
+
+  Raises:
+    ValueError: If variable names duplicate, layer indices are not contiguous
+      `0..n-1`, or any patch variable patches another patch or lacks its weight.
+  """
   variables = metadata.variables
   suffix = weight_sync.PATCH_NAME_SUFFIX
   names: set[str] = set()
@@ -552,7 +563,7 @@ def for_round(
   """
   if not isinstance(kind, RoundKind):
     raise TypeError(f"expected RoundKind, got {kind!r}")
-  patched_weights = _validate_round_variables(metadata)
+  patched_weights = validate_round_variables(metadata)
   suffix = weight_sync.PATCH_NAME_SUFFIX
   if kind is RoundKind.FULL:
     kept = tuple(v for v in metadata.variables if not v.name.endswith(suffix))

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Any, Literal, Optional, TYPE_CHECKING, Tuple
+from typing import Any, Literal, Optional, TYPE_CHECKING, Tuple, TypeAlias
 
 import numpy as np
 from tunix.common import datatypes
@@ -134,6 +134,154 @@ def resolve_seq_tokens_budget(
         f" both are set, got {per_device} vs {per_tpu}."
     )
   return per_device if per_device is not None else per_tpu
+
+
+# Where a packed row's padding goes (`pack_pad_position` / `pad_position`).
+#
+# "end" writes the row's segments from position 0 and leaves the padding at the
+# end of the row. "start" places the row's trailing padding rounded down to a
+# multiple of `pad_align` at the start of the row, leaving fewer than
+# `pad_align` padding tokens at the end.
+#
+# Under load-balanced context parallelism (e.g., DUAL_CHUNK_SWAP: context rank
+# r holds sequence chunks r and 2 * cp - 1 - r), the last chunk of a row is
+# rank 0's. With padding at the end, only rank 0 gets lighter while ranks
+# 1..cp-1 still attend every real query to earlier positions. An attention
+# kernel that skips tiles whose query and key segment-id ranges do not overlap
+# skips the padding's key tiles for every real query once the padding comes
+# first, spreading work more evenly across ranks.
+PadPosition: TypeAlias = Literal["end", "start"]
+PAD_POSITIONS: tuple[PadPosition, ...] = ("end", "start")
+DEFAULT_PAD_POSITION: PadPosition = "end"
+# Default attention block alignment (`sa_block_kv` up to 4096) used when
+# deriving start-padding alignment without an explicit `sa_block_kv` override.
+DEFAULT_PAD_ALIGN = 4096
+
+
+def validate_positive_int(value: object, name: str) -> int:
+  """Validates `value` is a positive non-bool integer and returns `int`."""
+  if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+    raise ValueError(f"{name} must be a positive int, got {value!r}.")
+  int_value = int(value)
+  if int_value <= 0:
+    raise ValueError(f"{name} must be positive, got {int_value}.")
+  return int_value
+
+
+def resolve_pack_pad_align(
+    sa_block_kv: object,
+    segment_alignment_boundary: object,
+) -> int:
+  """Derives start-padding alignment from `sa_block_kv` and segment alignment.
+
+  Returns `math.lcm(base_align, segment_alignment_boundary)`, where `base_align`
+  is `sa_block_kv` when set or `DEFAULT_PAD_ALIGN` (4096) when `None`.
+
+  Args:
+    sa_block_kv: MaxText Splash Attention `sa_block_kv` value, or `None` when
+      unset.
+    segment_alignment_boundary: Positive segment alignment boundary.
+
+  Returns:
+    The derived positive alignment multiple.
+
+  Raises:
+    ValueError: If `segment_alignment_boundary` is not a positive int, or if
+      `sa_block_kv` is neither `None` nor a positive int.
+  """
+  sam = validate_positive_int(
+      segment_alignment_boundary, "segment_alignment_boundary"
+  )
+  base_align = (
+      DEFAULT_PAD_ALIGN
+      if sa_block_kv is None
+      else validate_positive_int(sa_block_kv, "sa_block_kv")
+  )
+  return math.lcm(base_align, sam)
+
+
+def validate_pack_padding_config(
+    pad_position: object,
+    pad_align: object = None,
+    *,
+    segment_alignment_boundary: object = 1,
+    max_packed_len: int | None = None,
+    packing_enabled: bool = True,
+) -> tuple[PadPosition, int | None]:
+  """Validates and resolves packed-row padding position and alignment.
+
+  Shared by launch-time config resolution, orchestrator batch assembly, and
+  `packing.pack_chunk` so every layer enforces one contract:
+  - When `packing_enabled=False`, only `pad_position="end"` with
+    `pad_align=None` is accepted.
+  - When `pad_position="end"`, `pad_align` must be `None` (returns `("end",
+    None)`).
+  - When `pad_position="start"`, `pad_align=None` resolves to
+    `math.lcm(DEFAULT_PAD_ALIGN, segment_alignment_boundary)`; otherwise
+    `pad_align` must be a positive multiple of `segment_alignment_boundary`,
+    and smaller than `max_packed_len` when `max_packed_len` is given (returns
+    `("start", resolved_align)`).
+
+  Args:
+    pad_position: Candidate pad position (`"end"` or `"start"`).
+    pad_align: Candidate pad alignment (positive int) or `None`.
+    segment_alignment_boundary: Positive segment alignment boundary.
+    max_packed_len: Packed row length budget (`max_seq_tokens_per_device`), or
+      `None` when no budget upper bound is checked.
+    packing_enabled: Whether sequence packing is active. When `False` (packing
+      is disabled), non-default padding settings are rejected.
+
+  Returns:
+    `(validated_pad_position, resolved_pad_align)` where `resolved_pad_align`
+    is `None` for `"end"` and a positive multiple of
+    `segment_alignment_boundary` for `"start"`.
+
+  Raises:
+    ValueError: If any field or cross-field packing constraint is violated.
+  """
+  sam = validate_positive_int(
+      segment_alignment_boundary, "segment_alignment_boundary"
+  )
+  if pad_position == "end":
+    validated_position: PadPosition = "end"
+  elif pad_position == "start":
+    validated_position = "start"
+  else:
+    raise ValueError(
+        f"pack_pad_position must be one of {PAD_POSITIONS}, got"
+        f" {pad_position!r}."
+    )
+  if validated_position == "end" and pad_align is None:
+    return validated_position, None
+  if not packing_enabled:
+    raise ValueError(
+        "Non-default packed-row padding requires sequence packing, which is"
+        " disabled (does not pack): enable sequence packing or leave"
+        " pack_pad_position='end'."
+    )
+  if validated_position == "end":
+    raise ValueError(
+        f"pack_pad_align={pad_align!r} only applies with"
+        " pack_pad_position='start', got pack_pad_position='end'."
+    )
+  resolved_align = (
+      math.lcm(DEFAULT_PAD_ALIGN, sam)
+      if pad_align is None
+      else validate_positive_int(pad_align, "pack_pad_align")
+  )
+  if resolved_align % sam != 0:
+    raise ValueError(
+        "pack_pad_align must be a positive multiple of"
+        f" segment_alignment_boundary ({sam}) with pack_pad_position='start',"
+        f" got {pad_align!r}."
+    )
+  if max_packed_len is not None and resolved_align >= max_packed_len:
+    raise ValueError(
+        "pack_pad_position='start' with effective pad alignment"
+        f" {resolved_align} >= max_packed_len={max_packed_len} never moves a"
+        " row; increase max_packed_len or use a smaller pad alignment."
+    )
+  return validated_position, resolved_align
 
 
 def replica_seed(seed: int | None, replica_index: int) -> int | None:

@@ -477,6 +477,14 @@ class BatchConfig:
       all batch-sharded mesh axes (e.g., `fsdp * dp * fsdp_transpose * expert`
       in MaxText). Used as `pack_size` when sequence packing is enabled so the
       packed row count is evenly divisible by the trainer's batch sharding.
+    pack_pad_position: Where each packed row's padding goes: `"end"` (default)
+      or `"start"`, which places trailing padding rounded down to a multiple of
+      `pack_pad_align` tokens at the start of the row (see
+      `common_configs.PAD_POSITIONS`). Requires sequence packing.
+    pack_pad_align: Optional token alignment multiple for
+      `pack_pad_position="start"` (`None` resolves to
+      `lcm(DEFAULT_PAD_ALIGN, segment_alignment_boundary)`); must be `None`
+      with `pack_pad_position="end"` or when sequence packing is disabled.
   """
 
   pad_id: int = 0
@@ -492,6 +500,10 @@ class BatchConfig:
   max_segments_per_packed_row: int | None = None
   segment_alignment_boundary: int = packing.DEFAULT_SEGMENT_ALIGNMENT_BOUNDARY
   num_data_shards: int | None = None
+  pack_pad_position: common_configs.PadPosition = (
+      common_configs.DEFAULT_PAD_POSITION
+  )
+  pack_pad_align: int | None = None
 
   def __post_init__(self) -> None:
     resolved = common_configs.resolve_seq_tokens_budget(
@@ -1152,6 +1164,10 @@ class SequencePackedBatchAssembler:
       segment_alignment_boundary: int = (
           packing.DEFAULT_SEGMENT_ALIGNMENT_BOUNDARY
       ),
+      pad_position: common_configs.PadPosition = (
+          common_configs.DEFAULT_PAD_POSITION
+      ),
+      pad_align: int | None = None,
       start_batch_index: int = 0,
   ):
     """Initializes SequencePackedBatchAssembler.
@@ -1169,6 +1185,12 @@ class SequencePackedBatchAssembler:
         (1), sequences are packed tightly back-to-back. Use larger values to
         align with chunk boundaries for models with chunked processing (e.g., 64
         for Qwen3.5 GatedDeltaNet).
+      pad_position: `"end"` (padding after each row's segments) or `"start"`
+        (padding first), see `common_configs.PAD_POSITIONS`.
+      pad_align: With `"start"`, the positive alignment multiple for leading
+        padding (`None` resolves to `lcm(DEFAULT_PAD_ALIGN,
+        segment_alignment_boundary)`), smaller than `max_packed_len`. Must be
+        `None` with `"end"`.
       start_batch_index: Initial microbatch index offset for tracking IDs.
     """
     if batch_size <= 0:
@@ -1189,18 +1211,23 @@ class SequencePackedBatchAssembler:
           "max_segments_per_packed_row must be positive or None, got"
           f" {max_segments_per_packed_row}."
       )
-    if segment_alignment_boundary <= 0:
-      raise ValueError(
-          "segment_alignment_boundary must be positive, got"
-          f" {segment_alignment_boundary}."
-      )
+    pad_position, resolved_pad_align = (
+        common_configs.validate_pack_padding_config(
+            pad_position,
+            pad_align,
+            segment_alignment_boundary=segment_alignment_boundary,
+            max_packed_len=max_packed_len,
+        )
+    )
     self.batch_size = batch_size
     self.max_packed_len = max_packed_len
     self.pad_id = pad_id
     self.num_generations = num_generations
     self.mini_batch_size = mini_batch_size
     self.max_segments_per_packed_row = max_segments_per_packed_row
-    self.segment_alignment_boundary = segment_alignment_boundary
+    self.segment_alignment_boundary = int(segment_alignment_boundary)
+    self.pad_position: common_configs.PadPosition = pad_position
+    self.pad_align: int | None = resolved_pad_align
     self._batch_counter = start_batch_index
 
     # Each entry is `(PackItem, trajectory_id, raw_payload)` converted once.
@@ -1416,6 +1443,8 @@ class SequencePackedBatchAssembler:
         pad_id=self.pad_id,
         carried=state.carried,
         segment_alignment_boundary=self.segment_alignment_boundary,
+        pad_position=self.pad_position,
+        pad_align=self.pad_align,
     )
     routed_fallback = _or_fallback_routed_experts(
         chunk.routed_experts, chunk.ids.shape[0], self.max_packed_len, spec
@@ -2161,11 +2190,13 @@ def create_batch_assembler(
     logging.info(
         "Using SequencePackedBatchAssembler with max_seq_tokens_per_device: %d,"
         " max_segments_per_packed_row: %s, segment_alignment_boundary: %d,"
-        " pack_size: %d",
+        " pack_size: %d, pack_pad_position: %s, pack_pad_align: %s",
         batch_config.max_seq_tokens_per_device,
         batch_config.max_segments_per_packed_row,
         batch_config.segment_alignment_boundary,
         pack_size,
+        batch_config.pack_pad_position,
+        batch_config.pack_pad_align,
     )
     return SequencePackedBatchAssembler(
         batch_size=pack_size,
@@ -2175,6 +2206,8 @@ def create_batch_assembler(
         pad_id=batch_config.pad_id,
         max_segments_per_packed_row=batch_config.max_segments_per_packed_row,
         segment_alignment_boundary=batch_config.segment_alignment_boundary,
+        pad_position=batch_config.pack_pad_position,
+        pad_align=batch_config.pack_pad_align,
     )
 
   if batch_config.max_prompt_length is not None:
@@ -2183,6 +2216,13 @@ def create_batch_assembler(
           "max_response_length must be specified in batch_config when"
           " max_prompt_length is set for PaddedBatchAssembler."
       )
+    common_configs.validate_pack_padding_config(
+        batch_config.pack_pad_position,
+        batch_config.pack_pad_align,
+        segment_alignment_boundary=batch_config.segment_alignment_boundary,
+        max_packed_len=None,
+        packing_enabled=False,
+    )
     return PaddedBatchAssembler(
         batch_size=train_micro_batch_size,
         max_prompt_length=batch_config.max_prompt_length,
@@ -2199,4 +2239,6 @@ def create_batch_assembler(
       pad_id=batch_config.pad_id,
       max_segments_per_packed_row=batch_config.max_segments_per_packed_row,
       segment_alignment_boundary=batch_config.segment_alignment_boundary,
+      pad_position=batch_config.pack_pad_position,
+      pad_align=batch_config.pack_pad_align,
   )

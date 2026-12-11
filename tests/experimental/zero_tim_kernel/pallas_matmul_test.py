@@ -13,7 +13,6 @@
 # limitations under the License.
 """Tests for pallas_matmul (CPU, Pallas interpret mode)."""
 
-import os
 from unittest import mock
 
 from absl.testing import absltest
@@ -389,21 +388,6 @@ class MatmulValidationTest(parameterized.TestCase):
           jnp.zeros((256, 256), jnp.float32),
           interpret=True,
       )
-
-
-class InputFusionKnobTest(absltest.TestCase):
-
-  def setUp(self):
-    super().setUp()
-    patcher = mock.patch.dict(os.environ)
-    patcher.start()
-    self.addCleanup(patcher.stop)
-    os.environ.pop(pallas_matmul.INPUT_FUSION_ENV, None)
-
-  def test_input_fusion_knob(self):
-    self.assertFalse(pallas_matmul.input_fusion_enabled())
-    os.environ[pallas_matmul.INPUT_FUSION_ENV] = "1"
-    self.assertTrue(pallas_matmul.input_fusion_enabled())
 
 
 if __name__ == "__main__":

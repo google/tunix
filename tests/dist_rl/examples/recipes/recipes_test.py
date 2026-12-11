@@ -24,8 +24,8 @@ import yaml
 
 _CI_SMOKE = launcher_testing.Expected(
     name="ci_smoke_gsm8k_qwen3_0p6b",
-    script="recipes/ci_smoke_gsm8k_qwen3_0p6b.sh",
-    example="math_gsm8k_dist",
+    script="../../dist_rl/examples/recipes/ci_smoke_gsm8k_qwen3_0p6b.sh",
+    example="math_gsm8k",
     module="gsm8k",
     target="local",
     batch_size=2,
@@ -38,8 +38,8 @@ _CI_SMOKE = launcher_testing.Expected(
 )
 _CI_SMOKE_MAXTEXT = launcher_testing.Expected(
     name="ci_smoke_gsm8k_qwen3_0p6b_maxtext",
-    script="recipes/ci_smoke_gsm8k_qwen3_0p6b_maxtext.sh",
-    example="math_gsm8k_dist",
+    script="../../dist_rl/examples/recipes/ci_smoke_gsm8k_qwen3_0p6b_maxtext.sh",
+    example="math_gsm8k",
     module="gsm8k",
     target="local",
     batch_size=2,
@@ -52,8 +52,8 @@ _CI_SMOKE_MAXTEXT = launcher_testing.Expected(
 )
 _BENCHMARK_FROZENLAKE_GEMMA4 = launcher_testing.Expected(
     name="benchmark_frozenlake_gemma4_e2b",
-    script="recipes/benchmark_frozenlake_gemma4_e2b.sh",
-    example="frozenlake_dist",
+    script="../../dist_rl/examples/recipes/benchmark_frozenlake_gemma4_e2b.sh",
+    example="frozenlake",
     module="frozenlake",
     target="local",
     batch_size=64,
@@ -66,8 +66,8 @@ _BENCHMARK_FROZENLAKE_GEMMA4 = launcher_testing.Expected(
 )
 _FROZENLAKE_QWEN3P5 = launcher_testing.Expected(
     name="frozenlake_qwen3p5_0p8b",
-    script="recipes/frozenlake_qwen3p5_0p8b.sh",
-    example="frozenlake_dist",
+    script="../../dist_rl/examples/recipes/frozenlake_qwen3p5_0p8b.sh",
+    example="frozenlake",
     module="frozenlake",
     target="local",
     batch_size=64,
@@ -83,8 +83,8 @@ _FROZENLAKE_QWEN3P5 = launcher_testing.Expected(
 _K8S_IMAGE = "cluster_config.k8s.tunix_image=test-image"
 _TRELLIS = launcher_testing.Expected(
     name="trellis_gsm8k_qwen3p5_35b",
-    script="recipes/trellis_gsm8k_qwen3p5_35b.sh",
-    example="math_gsm8k_dist",
+    script="../../dist_rl/examples/recipes/trellis_gsm8k_qwen3p5_35b.sh",
+    example="math_gsm8k",
     module="gsm8k",
     target="k8s",
     batch_size=4,
@@ -98,8 +98,8 @@ _TRELLIS = launcher_testing.Expected(
 )
 _V5P_OPENMATH = launcher_testing.Expected(
     name="v5p_openmath_qwen3_0p6b",
-    script="recipes/v5p_openmath_qwen3_0p6b.sh",
-    example="openmath_dist",
+    script="../../dist_rl/examples/recipes/v5p_openmath_qwen3_0p6b.sh",
+    example="openmath",
     module="openmath",
     target="k8s",
     batch_size=256,
@@ -116,8 +116,8 @@ _V5P_OPENMATH = launcher_testing.Expected(
 )
 _V7X_OPENMATH = launcher_testing.Expected(
     name="v7x_openmath_qwen3_0p6b",
-    script="recipes/v7x_openmath_qwen3_0p6b.sh",
-    example="openmath_dist",
+    script="../../dist_rl/examples/recipes/v7x_openmath_qwen3_0p6b.sh",
+    example="openmath",
     module="openmath",
     target="k8s",
     batch_size=256,
@@ -271,7 +271,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
     self.assertEqual(local["trainer_devices"], "0,1")
     self.assertEqual(local["rollout_devices"], "2,3")
     self.assertEqual(local["tpu_chips_per_host_bounds"], "1,2,1")
-    # The rest comes from `frozenlake.yaml` (see `frozenlake_dist/README.md`).
+    # The rest comes from `frozenlake.yaml` (see `examples/rl/frozenlake/README.md`).
     actor = hp.config_mapping("actor_model_config")
     self.assertEqual((actor["dtype"], actor["load_dtype"]), ("float32",) * 2)
     self.assertEqual(actor["remat_config"], "decoder")
@@ -364,8 +364,8 @@ class RecipesTest(launcher_testing.LauncherTestCase):
     self.assertEqual(k8s["rollout"]["jobset_yaml"], "jobset.tpu.yaml")
     self.assertEqual(k8s["rollout"]["tpu_slice"], "tpuv5:2x2x2")
     self.assertEqual(config["cluster_config"]["rollout_replicas"], 2)
-    # Ports come from `math_gsm8k_dist/k8s_launcher.sh`; sequence lengths from
-    # `math_gsm8k_dist/gsm8k.yaml`.
+    # Ports come from `examples/rl/math_gsm8k/k8s_launcher.sh`; sequence lengths from
+    # `examples/rl/math_gsm8k/gsm8k.yaml`.
     self.assertEqual(
         config["cluster_config"]["roles"]["trainer"]["port"], 20002
     )
@@ -467,7 +467,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
 
   def test_user_args_override_recipe_values(self):
     run = self.dry_run(
-        "recipes/trellis_gsm8k_qwen3p5_35b.sh",
+        "../../dist_rl/examples/recipes/trellis_gsm8k_qwen3p5_35b.sh",
         _K8S_IMAGE,
         "rl_training_config.max_steps=7",
         "cluster_config.rollout_replicas=3",
@@ -479,7 +479,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
 
   def test_eval_deepswe_qwen3p5_397b_v7x_scanned_checkpoint(self):
     run = self.dry_run(
-        "recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "../../dist_rl/examples/recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
         "start",
         _K8S_IMAGE,
         "eval_config.checkpoint_dir=gs://test-bucket/checkpoints",
@@ -549,7 +549,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
   def test_eval_deepswe_qwen3p5_397b_v7x_unscanned_checkpoint(self):
     ckpt_path = "gs://test-bucket/unscanned/0/items"
     run = self.dry_run(
-        "recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "../../dist_rl/examples/recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
         "start",
         _K8S_IMAGE,
         "vllm_config.engine_kwargs.additional_config.maxtext_config."
@@ -574,7 +574,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
 
   def test_eval_deepswe_qwen3p5_397b_v7x_stop(self):
     run = self.dry_run(
-        "recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "../../dist_rl/examples/recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
         "stop",
         _K8S_IMAGE,
         "eval_config.checkpoint_dir=gs://test-bucket/checkpoints",
@@ -590,7 +590,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
 
   def test_eval_deepswe_qwen3p5_397b_v7x_rejects_trainer(self):
     run = self.run_launcher(
-        "recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "../../dist_rl/examples/recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
         "trainer",
         _K8S_IMAGE,
         "eval_config.checkpoint_dir=gs://test-bucket/checkpoints",

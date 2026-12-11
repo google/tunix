@@ -167,7 +167,7 @@ corresponding positional `key=value` override arguments directly to the script
 execution:
 
 ```bash
-bash examples/rl/grpo/gsm8k/run_qwen3.sh \
+bash tunix/examples/rl/math_gsm8k/v1/grpo/run_qwen3.sh \
   model_config.model_name="qwen3-0.6b" \
   model_config.model_source="maxtext" \
   model_config.model_path="gs://my-bucket/maxtext-checkpoint" \

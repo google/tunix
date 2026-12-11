@@ -329,9 +329,6 @@ DECODE_PROGRAMS: tuple[Program, ...] = tuple(
     Program(DECODE, b, 1024) for b in (1, 8, 32, 128)
 )
 FWDBWD_PROGRAMS: tuple[Program, ...] = (Program(FWDBWD, 4, 1024),)
-ALL_PROGRAMS: tuple[Program, ...] = (
-    PREFILL_PROGRAMS + DECODE_PROGRAMS + FWDBWD_PROGRAMS
-)
 
 
 @dataclasses.dataclass

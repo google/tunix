@@ -3450,24 +3450,9 @@ class ExactTokenContinuityCollectTest(absltest.TestCase):
   """Later turns submit recorded IDs; the first turn keeps the text route."""
 
   def _frozenlake(self):
-    import pathlib  # pylint: disable=g-import-not-at-top
-    import sys  # pylint: disable=g-import-not-at-top
-
-    here = pathlib.Path(__file__)
-    repo_root = next(
-        (
-            base
-            for base in (*here.parents, *here.resolve().parents)
-            if (base / 'examples/frozenlake').is_dir()
-            or (base / 'oss/examples/frozenlake').is_dir()
-        ),
-        None,
-    )
-    if repo_root is not None and str(repo_root) not in sys.path:
-      sys.path.insert(0, str(repo_root))
     try:
-      from examples.frozenlake.agent import FrozenLakeAgent  # pylint: disable=g-import-not-at-top
-      from examples.frozenlake.env import FrozenLakeEnv  # pylint: disable=g-import-not-at-top
+      from tunix.examples.rl.frozenlake.agent import FrozenLakeAgent  # pylint: disable=g-import-not-at-top
+      from tunix.examples.rl.frozenlake.env import FrozenLakeEnv  # pylint: disable=g-import-not-at-top
     except ImportError as e:
       self.skipTest(f'requires tunix[frozenlake]: {e}')
     size = 5
@@ -3731,16 +3716,12 @@ class ExactTokenContinuityCollectTest(absltest.TestCase):
         'r2egym.agenthub': types.ModuleType('r2egym.agenthub'),
         'r2egym.agenthub.action': action_module,
     }
-    here = pathlib.Path(__file__)
-    swe_path = next(
-        p
-        for base in (*here.parents, *here.resolve().parents)
-        for p in (
-            base / 'oss/examples/deepswe/swe_agent.py',
-            base / 'examples/deepswe/swe_agent.py',
-        )
-        if p.exists()
+    assert base_rollout.__file__ is not None
+    swe_path = (
+        pathlib.Path(base_rollout.__file__).absolute().parents[2]
+        / 'examples/rl/deepswe/swe_agent.py'
     )
+    self.assertTrue(swe_path.exists(), f'Missing swe_agent.py: {swe_path}')
     with (
         mock.patch.dict(sys.modules, fake_modules),
         mock.patch.object(

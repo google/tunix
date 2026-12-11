@@ -541,12 +541,29 @@ def _format_logp_outputs(
     entropy: jax.Array | None,
     has_topk: bool,
     stop_gradient: bool,
+    segment_ids: jax.Array | None,
 ) -> (
     jax.Array
     | tuple[jax.Array, jax.Array]
     | tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]
 ):
-  """Applies `stop_gradient` and splits combined `[B, L, 1 + K]` logps."""
+  """Masks pad-to-segment transitions, applies `stop_gradient`, splits top-k."""
+  if segment_ids is not None:
+    # Zero out transitions from padding (segment_ids == 0) into a real segment
+    # (segment_ids > 0), such as at `t = shift` after leading padding under
+    # `pad_position="start"` or after an inter-segment alignment gap. Under
+    # `pad_position="end"` the first segment starts at `t = 0`, where log-probs
+    # are already zero-padded by callers (unchunked entropy at `t = 0` is
+    # masked out by `completion_mask` downstream). Masking `0 -> >0`
+    # transitions ensures the first token after padding has 0.0 log-prob and
+    # entropy and zero backward cotangent into `hidden_states[:, t - 1]`.
+    after_pad = (segment_ids[:, :-1] == 0) & (segment_ids[:, 1:] > 0)
+    after_pad_mask = jnp.pad(
+        after_pad, ((0, 0), (1, 0)), constant_values=False
+    )
+    logps = jnp.where(after_pad_mask, 0.0, logps)
+    if entropy is not None:
+      entropy = jnp.where(after_pad_mask, 0.0, entropy)
   if stop_gradient:
     logps = jax.lax.stop_gradient(logps)
     if entropy is not None:
@@ -722,7 +739,7 @@ def compute_per_token_logps(
       )
       if sharded_out is not None:
         return _format_logp_outputs(
-            sharded_out[0], sharded_out[1], has_topk, stop_gradient
+            sharded_out[0], sharded_out[1], has_topk, stop_gradient, segment_ids
         )
     hidden_state = outputs[:, -logits_to_keep - 1 : -1, :]
     out = compute_chunked_logps(
@@ -741,7 +758,7 @@ def compute_per_token_logps(
       if entropy is not None:
         entropy = jnp.pad(entropy, ((0, 0), (1, 0)), constant_values=0.0)
     return _format_logp_outputs(
-        per_token_logps, entropy, has_topk, stop_gradient
+        per_token_logps, entropy, has_topk, stop_gradient, segment_ids
     )
 
   logits = outputs[:, -logits_to_keep - 1 : -1, :]
@@ -761,7 +778,9 @@ def compute_per_token_logps(
   if stop_gradient:
     logits = jax.lax.stop_gradient(logits)
   entropy = compute_entropy_from_logits(logits) if return_entropy else None
-  return _format_logp_outputs(per_token_logps, entropy, has_topk, stop_gradient)
+  return _format_logp_outputs(
+      per_token_logps, entropy, has_topk, stop_gradient, segment_ids
+  )
 
 
 @flax.struct.dataclass

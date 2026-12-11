@@ -534,6 +534,194 @@ weight_sync_config:
               [f"dist_training_config.trajectory_logging={value}"]
           )
 
+  def test_pack_padding_defaults(self):
+    hp_default = resolve_config.initialize([])
+    dist_train = hp_default.config_mapping("dist_training_config")
+    self.assertEqual(dist_train["pack_pad_position"], "end")
+    self.assertNotIn("pack_pad_align", dist_train)
+    self.assertEqual(
+        resolve_config.resolve_pack_padding(hp_default), ("end", None)
+    )
+
+    # Unset `sa_block_kv` defaults to 4096.
+    hp_unset = resolve_config.initialize([
+        "rl_training_config.max_seq_tokens_per_device=8192",
+        "dist_training_config.segment_alignment_boundary=64",
+        "dist_training_config.pack_pad_position=start",
+    ])
+    self.assertEqual(
+        resolve_config.resolve_pack_padding(hp_unset), ("start", 4096)
+    )
+
+  @parameterized.named_parameters(
+      ("valid_512", "512"),
+      ("zero", "0"),
+      ("non_int", "bad"),
+  )
+  def test_pack_padding_end_ignores_sa_block_kv(self, sa_val):
+    hp_end = resolve_config.initialize([
+        *self._MAXTEXT_TRAINER,
+        "rl_training_config.max_seq_tokens_per_device=4096",
+        f"{self._EXTRA}.sa_block_kv={sa_val}",
+    ])
+    self.assertEqual(resolve_config.resolve_pack_padding(hp_end), ("end", None))
+
+  @parameterized.named_parameters(
+      ("sa_512_sam_1", 512, 1, 4096, 512),
+      ("sa_512_sam_64", 512, 64, 4096, 512),
+      ("sa_1024_sam_64", 1024, 64, 4096, 1024),
+      ("sa_4096_sam_64", 4096, 64, 8192, 4096),
+      ("lcm_512_96", 512, 96, 4096, 1536),
+  )
+  def test_pack_padding_start_derives_alignment(
+      self, sa_block_kv, sam, budget, expected_align
+  ):
+    hp_start = resolve_config.initialize([
+        *self._MAXTEXT_TRAINER,
+        f"rl_training_config.max_seq_tokens_per_device={budget}",
+        f"dist_training_config.segment_alignment_boundary={sam}",
+        "dist_training_config.pack_pad_position=start",
+        f"{self._EXTRA}.sa_block_kv={sa_block_kv}",
+    ])
+    self.assertEqual(
+        resolve_config.resolve_pack_padding(hp_start),
+        ("start", expected_align),
+    )
+
+  @parameterized.named_parameters(
+      (
+          "unknown_position",
+          ["dist_training_config.pack_pad_position=middle"],
+          "pack_pad_position",
+      ),
+      (
+          "int_position",
+          ["dist_training_config.pack_pad_position=1"],
+          "pack_pad_position",
+      ),
+      (
+          "start_without_packing",
+          ["dist_training_config.pack_pad_position=start"],
+          "does not pack",
+      ),
+      (
+          "default_align_ge_max_packed_len",
+          [
+              "rl_training_config.max_seq_tokens_per_device=4096",
+              "dist_training_config.pack_pad_position=start",
+          ],
+          "never moves a row",
+      ),
+      (
+          "derived_sa_align_ge_max_packed_len",
+          [
+              "model_config.model_source=maxtext",
+              "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+              "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+              "weight_sync_config.mode=raiden",
+              "rl_training_config.max_seq_tokens_per_device=1024",
+              "dist_training_config.segment_alignment_boundary=96",
+              "dist_training_config.pack_pad_position=start",
+              "dist_training_config.maxtext_extra_config.sa_block_kv=512",
+          ],
+          "never moves a row",
+      ),
+      (
+          "zero_sa_block_kv",
+          [
+              "model_config.model_source=maxtext",
+              "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+              "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+              "weight_sync_config.mode=raiden",
+              "rl_training_config.max_seq_tokens_per_device=8192",
+              "dist_training_config.pack_pad_position=start",
+              "dist_training_config.maxtext_extra_config.sa_block_kv=0",
+          ],
+          "sa_block_kv",
+      ),
+      (
+          "negative_sa_block_kv",
+          [
+              "model_config.model_source=maxtext",
+              "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+              "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+              "weight_sync_config.mode=raiden",
+              "rl_training_config.max_seq_tokens_per_device=8192",
+              "dist_training_config.pack_pad_position=start",
+              "dist_training_config.maxtext_extra_config.sa_block_kv=-1",
+          ],
+          "sa_block_kv",
+      ),
+      (
+          "bool_sa_block_kv",
+          [
+              "model_config.model_source=maxtext",
+              "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+              "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+              "weight_sync_config.mode=raiden",
+              "rl_training_config.max_seq_tokens_per_device=8192",
+              "dist_training_config.pack_pad_position=start",
+              "dist_training_config.maxtext_extra_config.sa_block_kv=true",
+          ],
+          "sa_block_kv",
+      ),
+      (
+          "string_sa_block_kv",
+          [
+              "model_config.model_source=maxtext",
+              "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+              "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+              "weight_sync_config.mode=raiden",
+              "rl_training_config.max_seq_tokens_per_device=8192",
+              "dist_training_config.pack_pad_position=start",
+              "dist_training_config.maxtext_extra_config.sa_block_kv=bad",
+          ],
+          "sa_block_kv",
+      ),
+      (
+          "zero_segment_alignment_boundary",
+          ["dist_training_config.segment_alignment_boundary=0"],
+          "segment_alignment_boundary",
+      ),
+      (
+          "negative_segment_alignment_boundary",
+          ["dist_training_config.segment_alignment_boundary=-64"],
+          "segment_alignment_boundary",
+      ),
+      (
+          "bool_segment_alignment_boundary",
+          ["dist_training_config.segment_alignment_boundary=true"],
+          "segment_alignment_boundary",
+      ),
+      (
+          "string_segment_alignment_boundary",
+          ["dist_training_config.segment_alignment_boundary=abc"],
+          "segment_alignment_boundary",
+      ),
+  )
+  def test_pack_padding_rejects_invalid_settings(self, overrides, regex):
+    with self.assertRaisesRegex(ValueError, regex):
+      resolve_config.initialize(overrides)
+
+  def test_pack_padding_validates_after_maxtext_extra_config(self):
+    # Bad `maxtext_extra_config` fails with its own validation error before
+    # `resolve_pack_padding` inspects `sa_block_kv`.
+    with self.assertRaisesRegex(TypeError, "must be a mapping"):
+      resolve_config.initialize([
+          *self._MAXTEXT_TRAINER,
+          "rl_training_config.max_seq_tokens_per_device=8192",
+          "dist_training_config.pack_pad_position=start",
+          f"{self._EXTRA}=3",
+      ])
+    with self.assertRaisesRegex(
+        ValueError, "maxtext_extra_config configures a MaxText trainer"
+    ):
+      resolve_config.initialize([
+          "rl_training_config.max_seq_tokens_per_device=8192",
+          "dist_training_config.pack_pad_position=start",
+          f"{self._EXTRA}.sa_block_kv=512",
+      ])
+
   def test_rollout_logps_settings(self):
     rs_band = [
         "agentic_grpo_config.sampler_rs_min=0.999",

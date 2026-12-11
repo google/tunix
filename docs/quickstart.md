@@ -165,7 +165,7 @@ translation dataset. We will use Tunix's `PeftTrainer` for this task.
 
 Note: This example is meant to be a quick-start. For the complete example, refer
 to
-[this](https://github.com/google/tunix/blob/main/examples/qlora_gemma.ipynb)
+[this](https://github.com/google/tunix/blob/main/tunix/examples/sft/qlora_gemma.ipynb)
 notebook.
 
 ### Load the model
@@ -326,7 +326,7 @@ To train a model with Group Relative Policy Optimization (GRPO), configure an
 `RLEngine` with `ClusterConfig`, `RLTrainingConfig`, and `RolloutConfig`, define
 one or more reward functions, and run `GRPOLearner`. For a complete end-to-end
 tutorial, see the
-[GRPO Gemma notebook](https://github.com/google/tunix/blob/main/examples/grpo_gemma.ipynb).
+[GRPO Gemma notebook](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo_gemma.ipynb).
 
 ```python
 import optax
@@ -532,7 +532,7 @@ xpk workload create-pathways \
 Now that you've completed the quick start, you can explore other training
 techniques and models. In particular, the following would be worth exploring:
 
--   [SFT and PEFT](https://github.com/google/tunix/blob/main/examples/qlora_gemma.ipynb)
+-   [SFT and PEFT](https://github.com/google/tunix/blob/main/tunix/examples/sft/qlora_gemma.ipynb)
 -   [Agentic RL](agentic_rl.md)
 
 A complete list is given [here](examples.md).

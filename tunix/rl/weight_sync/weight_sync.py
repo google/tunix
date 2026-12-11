@@ -40,6 +40,9 @@ PATCH_NAME_SUFFIX = "#delta_patch"
 # Key in `WeightSyncRequest.extra_config` carrying the base generation to diff
 # against, or None when the round must be FULL.
 BASE_GENERATION_KEY = "delta_base_generation"
+# Bytes per element of a delta patch variable: segments are arrays of 32-bit
+# words.
+PATCH_ITEM_SIZE = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -178,6 +181,60 @@ class TensorMetadata:
           f" dimensions: {self.sharding_spec}"
       )
     _validate_patch_capacity(self.name, self.patch_capacity)
+
+
+def patch_tensor_metadata(
+    weight: TensorMetadata,
+    *,
+    segment_words: int,
+    layer_idx: int,
+    source_mesh_shape: Optional[tuple[int, ...]] = None,
+    patch_capacity: Optional[int] = None,
+) -> TensorMetadata:
+  """Builds the `#delta_patch` variable metadata paired with `weight`.
+
+  Source manifests omit `source_mesh_shape` (defaulting to
+  `weight.mesh_shape`) and set `patch_capacity`. Destination manifests pass the
+  trainer's `source_mesh_shape` so the patch tensor's leading dimensions match
+  the source shard grid while `mesh_shape` keeps the destination's placement,
+  and leave `patch_capacity` as `None`.
+
+  Args:
+    weight: Weight variable metadata this patch variable pairs with.
+    segment_words: Number of 32-bit words per delta segment.
+    layer_idx: Batching ordinal for the patch variable.
+    source_mesh_shape: Leading shard-grid dimensions of the patch tensor;
+      defaults to `weight.mesh_shape` for source manifests.
+    patch_capacity: Optional per-shard changed-element capacity advertised on
+      source patch variables (`None` for destination patch variables).
+
+  Returns:
+    `TensorMetadata` describing the paired `#delta_patch` variable.
+
+  Raises:
+    ValueError: If `source_mesh_shape` rank differs from `weight.shape` or if
+      any resulting `TensorMetadata` field is invalid.
+  """
+  leading_shape = (
+      weight.mesh_shape if source_mesh_shape is None else source_mesh_shape
+  )
+  if len(leading_shape) != len(weight.shape):
+    raise ValueError(
+        f"variable {weight.name!r}: source_mesh_shape {leading_shape} must"
+        f" have rank {len(weight.shape)}"
+    )
+  rank = len(weight.shape) + 1
+  return TensorMetadata(
+      name=weight.name + PATCH_NAME_SUFFIX,
+      shape=(*leading_shape, segment_words),
+      mesh_shape=(*weight.mesh_shape, 1),
+      layout=tuple(reversed(range(rank))),
+      item_size=PATCH_ITEM_SIZE,
+      layer_idx=layer_idx,
+      sharding_spec=(*weight.sharding_spec, "") if weight.sharding_spec else (),
+      global_shard_indices=weight.global_shard_indices,
+      patch_capacity=patch_capacity,
+  )
 
 
 def _parse_tensor_metadata(variables_raw: Any) -> tuple[TensorMetadata, ...]:
@@ -472,6 +529,18 @@ class WeightSyncHandler(abc.ABC):
     given `source_prepared` for such a handler.
     """
     return True
+
+  @property
+  def accepts_destination_superset(self) -> bool:
+    """Whether destinations may stay registered with their full variable set.
+
+    True when the transport schedules transfers strictly from the registered
+    source variables and ignores unmatched destination variables (for example
+    `RaidenHandler`). Keeping destinations registered on their full superset
+    avoids re-registering every destination on FULL <-> DELTA switches while
+    preserving the transport's plan cache.
+    """
+    return False
 
   def close(self) -> None:
     """Releases any transport resources. Optional for implementations."""
