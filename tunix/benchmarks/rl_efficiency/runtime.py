@@ -413,7 +413,7 @@ def install(mode):
     _install_trajectory_hooks(recorder, response_reserve)
     return
   if mode == "dist":
-    from tunix.dist_rl.orchestrator.distributed_rl_engine import DistributedRLEngine
+    from tunix.rl.infra.orchestrator.distributed_rl_engine import DistributedRLEngine
 
     def payload(args, kwargs):
       return _arg(args, kwargs, 1, "payload")

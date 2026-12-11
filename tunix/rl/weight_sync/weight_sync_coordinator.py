@@ -158,7 +158,7 @@ if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
   # Type-only: rollout workers import this module and must not import the
   # orchestrator at runtime (packaged `tunix.rl.infra.worker` would cycle).
-  from tunix.dist_rl.orchestrator import worker_registry  # pylint: disable=g-bad-import-order,g-import-not-at-top
+  from tunix.rl.infra.orchestrator import worker_registry  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 _SOURCE_RELEASE_MAX_ATTEMPTS = 3
 _SOURCE_RELEASE_RETRY_BACKOFF_S = 0.05

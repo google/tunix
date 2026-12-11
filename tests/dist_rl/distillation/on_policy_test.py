@@ -24,10 +24,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.dist_rl.distillation import on_policy
-from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.rl.algo import algo_core
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import batch_assembly
 
 _OPD = on_policy.OnPolicyDistillationConfig
 _COUNTS = np.array([[6, 3, 1], [2, 5, 3], [1, 2, 7]], dtype=np.int32)

@@ -13,9 +13,9 @@
 # limitations under the License.
 
 from absl.testing import absltest
-from tunix.dist_rl.orchestrator import step_telemetry
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
+from tunix.rl.infra.orchestrator import step_telemetry
 
 
 def _rollout_lineage(

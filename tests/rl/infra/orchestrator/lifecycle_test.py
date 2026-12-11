@@ -23,9 +23,9 @@ from unittest import mock
 
 from absl.testing import absltest
 import portpicker
-from tunix.dist_rl.orchestrator import lifecycle
-from tunix.dist_rl.orchestrator import worker_registry
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import lifecycle
+from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import mock_worker
 from tunix.rl.infra.worker import remote_execution
 from tunix.tests.rl import worker_registry_testing

@@ -259,7 +259,7 @@ class OtelDashboardTest(absltest.TestCase):
         imported.append(node.module)
     for mod in imported:
       self.assertFalse(mod.startswith("tunix.rl.infra.worker"), msg=mod)
-      self.assertFalse(mod.startswith("tunix.dist_rl.orchestrator"), msg=mod)
+      self.assertFalse(mod.startswith("tunix.rl.infra.orchestrator"), msg=mod)
       self.assertFalse(mod.startswith("jax"), msg=mod)
 
   def test_new_spec_automatically_appears_under_its_role_section(self):

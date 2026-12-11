@@ -34,7 +34,6 @@ from torchtitan.experiments.tpu import qwen3 as tpu_qwen3
 from torchtitan.experiments.tpu.components import unflatten_shim
 from torchtitan.models.common.rope import CosSinRoPE
 from torchtitan.models.qwen3.state_dict_adapter import Qwen3StateDictAdapter
-from tunix.dist_rl.orchestrator import worker_registry
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
 from tunix.experimental.torchtitan.engine import TorchTitanEngineConfig
 from tunix.experimental.torchtitan import model_registry
@@ -43,6 +42,7 @@ from tunix.generate import vllm_hf_manifest
 from tunix.generate.vllm_hf_manifests import qwen3 as qwen3_manifest
 from tunix.models import hf_mapping
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import abstract_worker
 from tunix.rl.weight_sync import basic_delegate
 from tunix.rl.weight_sync import basic_handler

@@ -36,18 +36,18 @@ from tunix.dist_rl.distributed.runtime import context as runtime_context
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import orchestrator
-from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.orchestrator import eval_program
-from tunix.dist_rl.orchestrator import health_monitor
-from tunix.dist_rl.orchestrator import orchestrator as cluster_orchestrator
-from tunix.dist_rl.orchestrator import rl_engine_interface
-from tunix.dist_rl.orchestrator import rl_program
-from tunix.dist_rl.orchestrator import worker_registry
 from tunix.rl.algo import reward_manager
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_setup
 from tunix.rl.common import timeouts
+from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import eval_program
+from tunix.rl.infra.orchestrator import health_monitor
+from tunix.rl.infra.orchestrator import orchestrator as cluster_orchestrator
+from tunix.rl.infra.orchestrator import rl_engine_interface
+from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
+from tunix.rl import rl_program
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.sft import metrics_logger as metrics_logger_lib
 

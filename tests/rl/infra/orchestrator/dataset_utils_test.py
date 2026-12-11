@@ -16,7 +16,7 @@ import asyncio
 import threading
 
 from absl.testing import absltest
-from tunix.dist_rl.orchestrator import dataset_utils
+from tunix.rl.infra.orchestrator import dataset_utils
 
 
 class DatasetUtilsTest(absltest.TestCase):

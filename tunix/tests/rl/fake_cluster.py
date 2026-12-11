@@ -22,14 +22,14 @@ import pickle
 import threading
 from typing import Any
 
-from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.orchestrator import orchestrator
-from tunix.dist_rl.orchestrator import rl_program
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import orchestrator
 from tunix.rl.infra.worker import remote_execution
 from tunix.rl.infra.worker import rollout_worker as rollout_worker_lib
 from tunix.rl.infra.worker import trainer_worker as trainer_worker_lib
+from tunix.rl import rl_program
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.tests.rl import fault_injection

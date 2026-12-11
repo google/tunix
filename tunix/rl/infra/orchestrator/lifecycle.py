@@ -30,8 +30,8 @@ import time
 from typing import Any, TypeAlias
 
 from absl import logging
-from tunix.dist_rl.orchestrator import worker_registry
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
 
 _INIT_METADATA_KEYS = (

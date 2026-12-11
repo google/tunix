@@ -175,6 +175,16 @@ _SHIMS: tuple[_Shim, ...] = (
         new='tunix.rl.infra.worker.trainer_worker',
         attr='TrainerWorker',
     ),
+    _Shim(
+        old='tunix.dist_rl.orchestrator.batch_assembly',
+        new='tunix.rl.infra.orchestrator.batch_assembly',
+        attr='PaddedBatchAssembler',
+    ),
+    _Shim(
+        old='tunix.dist_rl.orchestrator.payload_builder',
+        new='tunix.rl.infra.orchestrator.payload_builder',
+        attr='create_trainer_payloads',
+    ),
 )
 
 

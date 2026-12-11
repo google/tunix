@@ -42,13 +42,6 @@ from typing import Any, Literal, TYPE_CHECKING, TypeAlias, get_args
 
 from absl import logging
 import numpy as np
-from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.orchestrator import dataset_utils
-from tunix.dist_rl.orchestrator import otel_events
-from tunix.dist_rl.orchestrator import payload_builder
-from tunix.dist_rl.orchestrator import relay_coordinator
-from tunix.dist_rl.orchestrator import rl_engine_interface
-from tunix.dist_rl.orchestrator import step_telemetry
 from tunix.rl.algo import advantages as advantages_lib
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
@@ -60,6 +53,13 @@ from tunix.rl.common import logging_utils
 from tunix.rl.common import otel_metrics
 from tunix.rl.common import tagging
 from tunix.rl.common import train_common as rl_common
+from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import dataset_utils
+from tunix.rl.infra.orchestrator import otel_events
+from tunix.rl.infra.orchestrator import payload_builder
+from tunix.rl.infra.orchestrator import relay_coordinator
+from tunix.rl.infra.orchestrator import rl_engine_interface
+from tunix.rl.infra.orchestrator import step_telemetry
 from tunix.rl.infra.queue import trajectory_queue_manager
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.trajectory import store as trajectory_store_lib

@@ -24,7 +24,7 @@ concurrent `asyncio` event-loop scheduling lag (GIL contention when packing in
   - W4: `PaddedBatchAssembler` rectangular 2D batch padding.
 
 Run via pytest (always compile the C++ extension in release mode):
-  pytest tunix/dist_rl/orchestrator/batch_assembly_perf_test.py
+  pytest tunix/rl/infra/orchestrator/batch_assembly_perf_test.py
 """
 
 import asyncio
@@ -38,10 +38,10 @@ from absl import flags
 from absl import logging
 from absl.testing import absltest
 import numpy as np
-from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.trajectory import router_replay_assembler
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl import packing
 from tunix.trajectory import trajectory as trajectory_lib
 

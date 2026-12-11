@@ -17,12 +17,12 @@
 from typing import Any
 from absl import logging
 import numpy as np
-from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.orchestrator import orchestrator
-from tunix.dist_rl.orchestrator import rl_program
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import orchestrator
 from tunix.rl.infra.worker import abstract_worker
+from tunix.rl import rl_program
 
 
 class SimulatedRolloutWorker(abstract_worker.Worker):

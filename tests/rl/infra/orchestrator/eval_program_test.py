@@ -25,10 +25,10 @@ import pathlib
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
-from tunix.dist_rl.orchestrator import eval_program
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import reward_manager as reward_manager_lib
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import eval_program
 from tunix.sft import metrics_logger as metrics_logger_lib
 
 _Status = datatypes.TrajectoryStatus

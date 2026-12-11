@@ -23,8 +23,8 @@ import threading
 import time
 
 from absl import logging
-from tunix.dist_rl.orchestrator import worker_registry
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
 
 # Default cap on concurrent heartbeat RPCs. `ThreadPoolExecutor` starts threads

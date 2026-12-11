@@ -41,16 +41,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.orchestrator import orchestrator
-from tunix.dist_rl.orchestrator import payload_builder
-from tunix.dist_rl.orchestrator import rl_program
-from tunix.dist_rl.orchestrator import worker_registry
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
 from tunix.rl.common import train_common as rl_common
+from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import orchestrator
+from tunix.rl.infra.orchestrator import payload_builder
+from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
 from tunix.rl.infra.worker import trainer_worker
+from tunix.rl import rl_program
 from tunix.rl.train import peft_trainer_v2
 from tunix.tests import test_common as tc
 

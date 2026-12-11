@@ -58,7 +58,7 @@ pre-emptions. For long-running RL steps,
 [`SubBatchCheckpointManager`](https://github.com/google/tunix/blob/main/tunix/rl/infra/orchestrator/sub_batch_checkpoint.py)
 persists rollouts mid-step so interrupted global steps do not need to regenerate
 completed sub-batches. In disaggregated distributed RL (`tunix.dist_rl`),
-[`FaultToleranceManager`](https://github.com/google/tunix/blob/main/tunix/dist_rl/orchestrator/fault_tolerance_manager.py#L37)
+[`FaultToleranceManager`](https://github.com/google/tunix/blob/main/tunix/rl/infra/orchestrator/fault_tolerance_manager.py#L37)
 coordinates worker health monitoring and recovery across rollout and trainer
 nodes.
 

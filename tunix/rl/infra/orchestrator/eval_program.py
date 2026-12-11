@@ -31,13 +31,13 @@ import math
 
 from absl import logging
 import numpy as np
-from tunix.dist_rl.orchestrator import dataset_utils
-from tunix.dist_rl.orchestrator import rl_engine_interface
-from tunix.dist_rl.orchestrator import rl_program
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
 from tunix.rl.algo import reward_manager as reward_manager_lib
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import dataset_utils
+from tunix.rl.infra.orchestrator import rl_engine_interface
+from tunix.rl import rl_program
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.utils import trajectory_logger
 

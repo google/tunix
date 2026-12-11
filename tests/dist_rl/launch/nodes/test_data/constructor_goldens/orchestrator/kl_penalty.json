@@ -114,7 +114,7 @@
       }
     },
     {
-      "tunix.dist_rl.orchestrator.orchestrator.ClusterOrchestrator": {
+      "tunix.rl.infra.orchestrator.orchestrator.ClusterOrchestrator": {
         "kwargs": {
           "fault_tolerance_config": "<tunix.rl.common.datatypes.FaultToleranceConfig()>",
           "trajectory_store_config": null,
@@ -125,7 +125,7 @@
       }
     },
     {
-      "tunix.dist_rl.orchestrator.batch_assembly.BatchConfig": {
+      "tunix.rl.infra.orchestrator.batch_assembly.BatchConfig": {
         "kwargs": {
           "eos_id": 151645,
           "max_prompt_length": 1024,
@@ -141,10 +141,10 @@
       }
     },
     {
-      "tunix.dist_rl.orchestrator.rl_program.StandardRLProgram": {
+      "tunix.rl.rl_program.StandardRLProgram": {
         "kwargs": {
           "algo_config": "<tunix.rl.algo.algorithm_config.GRPOConfig()>",
-          "batch_config": "<tunix.dist_rl.orchestrator.batch_assembly.BatchConfig()>",
+          "batch_config": "<tunix.rl.infra.orchestrator.batch_assembly.BatchConfig()>",
           "batch_size": 4,
           "dataset": {
             "[0]": {
@@ -176,8 +176,8 @@
       "tunix.dist_rl.launch.nodes.orchestrator.run_program": {
         "args": [
           "<hp>",
-          "<tunix.dist_rl.orchestrator.orchestrator.ClusterOrchestrator()>",
-          "<tunix.dist_rl.orchestrator.rl_program.StandardRLProgram()>"
+          "<tunix.rl.infra.orchestrator.orchestrator.ClusterOrchestrator()>",
+          "<tunix.rl.rl_program.StandardRLProgram()>"
         ],
         "kwargs": {
           "config_sha256": "<resolve_config.config_fingerprint(hp)>",
@@ -187,7 +187,7 @@
       }
     },
     {
-      "tunix.dist_rl.orchestrator.orchestrator.ClusterOrchestrator().registry.wait_for_workers": {
+      "tunix.rl.infra.orchestrator.orchestrator.ClusterOrchestrator().registry.wait_for_workers": {
         "kwargs": {
           "min_workers": {
             "Role.ACTOR": 1,

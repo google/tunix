@@ -81,9 +81,6 @@ from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import orchestrator
 from tunix.dist_rl.launch.nodes import rollout
 from tunix.dist_rl.launch.nodes import trainer
-from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.orchestrator import orchestrator as cluster_orchestrator
-from tunix.dist_rl.orchestrator import rl_program
 from tunix.generate import mappings
 from tunix.generate import tokenizer_adapter
 from tunix.models import automodel
@@ -94,9 +91,12 @@ from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes as dist_datatypes
 from tunix.rl.common import gcs_cache
 from tunix.rl.inference import inference_worker as rl_inference_worker
+from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import orchestrator as cluster_orchestrator
 from tunix.rl.infra.worker import inference_worker as exp_inference_worker
 from tunix.rl.infra.worker import rollout_worker
 from tunix.rl.infra.worker import trainer_worker
+from tunix.rl import rl_program
 from tunix.rl.rollout import inprocess_vllm_sampler
 from tunix.rl.rollout import vanilla_sampler
 from tunix.rl.rollout import vllm_sampler

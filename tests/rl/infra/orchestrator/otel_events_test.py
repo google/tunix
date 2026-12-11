@@ -19,9 +19,9 @@ from opentelemetry import _logs as otel_logs
 from opentelemetry.exporter.otlp.proto.common import _log_encoder
 from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk._logs import export as sdk_logs_export
-from tunix.dist_rl.orchestrator import otel_events
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
+from tunix.rl.infra.orchestrator import otel_events
 
 
 def _item(

@@ -26,17 +26,17 @@ import types
 from typing import Any
 
 from absl import logging
-from tunix.dist_rl.orchestrator import distributed_rl_engine
-from tunix.dist_rl.orchestrator import fault_tolerance_manager as fault_tolerance_manager_lib
-from tunix.dist_rl.orchestrator import health_monitor
-from tunix.dist_rl.orchestrator import lifecycle
-from tunix.dist_rl.orchestrator import rl_engine_interface
-from tunix.dist_rl.orchestrator import rl_program
-from tunix.dist_rl.orchestrator import worker_registry
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_metrics
 from tunix.rl.common import timeouts
+from tunix.rl.infra.orchestrator import distributed_rl_engine
+from tunix.rl.infra.orchestrator import fault_tolerance_manager as fault_tolerance_manager_lib
+from tunix.rl.infra.orchestrator import health_monitor
+from tunix.rl.infra.orchestrator import lifecycle
+from tunix.rl.infra.orchestrator import rl_engine_interface
+from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
+from tunix.rl import rl_program
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.trajectory import store as trajectory_store_lib

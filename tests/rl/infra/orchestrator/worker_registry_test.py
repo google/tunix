@@ -21,8 +21,8 @@ from unittest import mock
 
 from absl.testing import absltest
 from tunix.dist_rl.distributed.runtime.discovery import discovery
-from tunix.dist_rl.orchestrator import worker_registry
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import mock_worker
 from tunix.rl.infra.worker import remote_execution
 from tunix.tests.rl import worker_registry_testing
