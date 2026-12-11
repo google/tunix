@@ -154,7 +154,17 @@ if [[ "${PRESET}" == "qwen3_0p6b" ]]; then
     [[ "${SMOKE}" == 1 ]] && JOBSET_NAME="${JOBSET_NAME}-smoke"
   fi
 else
-  TEMPLATE_FILE="${HERE}/jobset_v5p_moe_pathways.yaml"
+  if [[ "${ROLLOUT_ENGINE}" == "vllm" ]]; then
+    TEMPLATE_FILE="${HERE}/jobset_v5p_moe_pathways_vllm.yaml"
+    IMAGE="${IMAGE:-vllm/vllm-tpu:nightly-20261211-430b4cf-b54e0cc}"
+    ZERO_TIM_FLAG=$([[ "${MODEL_KIND}" == "zero_tim" ]] && echo 1 || echo 0)
+    PATHWAYS_PROXY_IMAGE="${PATHWAYS_PROXY_IMAGE:-us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/proxy_server:latest}"
+    PATHWAYS_SERVER_IMAGE="${PATHWAYS_SERVER_IMAGE:-us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server:latest}"
+  else
+    TEMPLATE_FILE="${HERE}/jobset_v5p_moe_pathways.yaml"
+    PATHWAYS_PROXY_IMAGE="${PATHWAYS_PROXY_IMAGE:-us-docker.pkg.dev/cloud-tpu-v2-images/pathways/proxy_server:${PATHWAYS_TAG}}"
+    PATHWAYS_SERVER_IMAGE="${PATHWAYS_SERVER_IMAGE:-us-docker.pkg.dev/cloud-tpu-v2-images/pathways/server:${PATHWAYS_TAG}}"
+  fi
   TOPOLOGY="${TOPOLOGY:-2x2x4}"
   NUM_WORKERS="${NUM_WORKERS:-4}"
   MAX_RESTARTS="${MAX_RESTARTS:-2}"
@@ -163,7 +173,11 @@ else
   fi
   if [[ -z "${JOBSET_NAME}" ]]; then
     slug="${MODEL_KIND//_/-}"
-    JOBSET_NAME="tunix-${slug}-moe-fl-v5p16"
+    if [[ "${ROLLOUT_ENGINE}" == "vllm" ]]; then
+      JOBSET_NAME="tunix-${slug}-vllm-moe-fl-v5p16"
+    else
+      JOBSET_NAME="tunix-${slug}-moe-fl-v5p16"
+    fi
     [[ "${SMOKE}" == 1 ]] && JOBSET_NAME="${JOBSET_NAME}-smoke"
   fi
   NUM_CHIPS=$((NUM_WORKERS * TPU_COUNT))
@@ -312,8 +326,8 @@ EOF
     export R_DATA_GCS_URI="${DATA_GCS_URI}"
     export R_MODEL_GCS_URI="${MODEL_GCS_URI}"
     export R_GCS_SCRATCH="${GCS_SCRATCH}"
-    export R_PATHWAYS_PROXY_IMAGE="us-docker.pkg.dev/cloud-tpu-v2-images/pathways/proxy_server:${PATHWAYS_TAG}"
-    export R_PATHWAYS_SERVER_IMAGE="us-docker.pkg.dev/cloud-tpu-v2-images/pathways/server:${PATHWAYS_TAG}"
+    export R_PATHWAYS_PROXY_IMAGE="${PATHWAYS_PROXY_IMAGE:-us-docker.pkg.dev/cloud-tpu-v2-images/pathways/proxy_server:${PATHWAYS_TAG}}"
+    export R_PATHWAYS_SERVER_IMAGE="${PATHWAYS_SERVER_IMAGE:-us-docker.pkg.dev/cloud-tpu-v2-images/pathways/server:${PATHWAYS_TAG}}"
     export R_EXTRA_TRAIN_ARGS="${EXTRA_TRAIN_ARGS}"
 
     python3 - "${TEMPLATE_FILE}" "${RENDERED}" << 'PYEOF'

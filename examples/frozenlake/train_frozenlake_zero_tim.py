@@ -83,10 +83,17 @@ except Exception:  # pylint: disable=broad-exception-caught
   pass
 
 if "proxy" in os.getenv("JAX_PLATFORMS", ""):
-  import pathwaysutils  # pylint: disable=g-import-not-at-top
+  if os.getenv("ROLLOUT_ENGINE", "vanilla_v2") == "vllm":
+    # Import `tpu_inference` before any JAX operations so its Pathways init
+    # runs `pathwaysutils.initialize()` and eagerly resolves vLLM's TPU platform.
+    import tpu_inference  # pylint: disable=g-import-not-at-top,unused-import
 
-  pathwaysutils.initialize()
-  print("pathwaysutils.initialize() succeeded.")
+    print("tpu_inference Pathways initialization succeeded.")
+  else:
+    import pathwaysutils  # pylint: disable=g-import-not-at-top
+
+    pathwaysutils.initialize()
+    print("pathwaysutils.initialize() succeeded.")
 
 print("jax devices: ", jax.devices())
 

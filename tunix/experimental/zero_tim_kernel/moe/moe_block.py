@@ -393,6 +393,12 @@ def _pad_rows(x2, h2_2, row_mask, routing, pad: int, n_experts: int):
   return x2, h2_2, row_mask, routing
 
 
+def _ep_axes(mesh) -> tuple[str, ...]:
+  """Active non-trivial mesh axes for full-mesh EP (falls back to all axes)."""
+  axes = tuple(a for a in mesh.axis_names if int(mesh.shape[a]) > 1)
+  return axes if axes else tuple(mesh.axis_names)
+
+
 def _forward_mesh(
     mesh,
     x2,
@@ -409,7 +415,7 @@ def _forward_mesh(
 ):
   """`(out [N, D], saved)` expert-parallel over all devices of `mesh`."""
   n = int(x2.shape[0])
-  axes = tuple(mesh.axis_names)
+  axes = _ep_axes(mesh)
   n_dev = int(math.prod(int(mesh.shape[a]) for a in axes))
   n_pad = model_contracts.round_up(n, n_dev)
   if n_pad != n:  # the padding rows are dropped below
@@ -552,7 +558,7 @@ def _backward(
         d_h.reshape(b, t, d),
         d_p,
     )
-  axes = tuple(mesh.axis_names)
+  axes = _ep_axes(mesh)
   n_dev = int(math.prod(int(mesh.shape[a]) for a in axes))
   n_pad = model_contracts.round_up(n, n_dev)
   if n_pad != n:

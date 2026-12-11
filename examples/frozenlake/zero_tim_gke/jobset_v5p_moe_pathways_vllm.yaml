@@ -1,0 +1,527 @@
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: {{JOBSET_NAME}}
+  namespace: {{NAMESPACE}}
+  labels:
+    kueue.x-k8s.io/queue-name: {{QUEUE_NAME}}
+spec:
+  coordinator:
+    replicatedJob: pathways-head
+  failurePolicy:
+    restartStrategy: Recreate
+    maxRestarts: {{MAX_RESTARTS}}
+  network:
+    enableDNSHostnames: true
+    publishNotReadyAddresses: true
+  startupPolicy:
+    startupPolicyOrder: InOrder
+  successPolicy:
+    operator: All
+    targetReplicatedJobs:
+    - pathways-head
+  replicatedJobs:
+  - name: pathways-head
+    replicas: 1
+    template:
+      metadata:
+        annotations:
+          alpha.jobset.sigs.k8s.io/exclusive-topology: kubernetes.io/hostname
+      spec:
+        backoffLimit: 0
+        completionMode: Indexed
+        completions: 1
+        parallelism: 1
+        template:
+          spec:
+            serviceAccountName: {{SERVICE_ACCOUNT}}
+{{CPU_NODEPOOL_BLOCK}}
+            hostNetwork: true
+            dnsPolicy: ClusterFirstWithHostNet
+            restartPolicy: Never
+            initContainers:
+            - name: pathways-proxy
+              image: {{PATHWAYS_PROXY_IMAGE}}
+              imagePullPolicy: Always
+              restartPolicy: Always
+              args:
+              - --server_port=29000
+              - --resource_manager_address=$(PATHWAYS_HEAD):29001
+              - --gcs_scratch_location={{GCS_SCRATCH}}
+              env:
+              - name: PATHWAYS_HEAD
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/coordinator']
+              - name: XLA_FLAGS
+                value: "--xla_allow_excess_precision=false"
+              ports:
+              - containerPort: 29000
+                protocol: TCP
+              resources:
+                limits:
+                  cpu: "16"
+                  memory: 40G
+            - name: pathways-rm
+              image: {{PATHWAYS_SERVER_IMAGE}}
+              imagePullPolicy: Always
+              restartPolicy: Always
+              args:
+              - --server_port=29001
+              - --gcs_scratch_location={{GCS_SCRATCH}}
+              - --node_type=resource_manager
+              - --instance_count=1
+              - --instance_type=tpuv5:{{TOPOLOGY}}
+              env:
+              - name: REPLICATED_JOB_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['jobset.sigs.k8s.io/replicatedjob-name']
+              - name: JOBSET_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['jobset.sigs.k8s.io/jobset-name']
+              - name: HOST_ADDRESS
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/coordinator']
+              - name: TPU_SKIP_MDS_QUERY
+                value: "true"
+              ports:
+              - containerPort: 29001
+                protocol: TCP
+              - containerPort: 29002
+                protocol: TCP
+              resources:
+                limits:
+                  cpu: "8"
+                  memory: 16G
+            containers:
+            - name: jax-tpu
+              image: {{IMAGE}}
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                privileged: true
+              env:
+{{WANDB_ENV_BLOCK}}
+              - name: PATHWAYS_HEAD
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/coordinator']
+              - name: JOBSET_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['jobset.sigs.k8s.io/jobset-name']
+              - name: JOBSET_RESTART_ATTEMPT
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/restart-attempt']
+              - name: JAX_PLATFORMS
+                value: "proxy,cpu"
+              - name: JAX_BACKEND_TARGET
+                value: "grpc://127.0.0.1:29000"
+              - name: ENABLE_PATHWAYS_PERSISTENCE
+                value: "1"
+              - name: XCLOUD_ENVIRONMENT
+                value: "GCP"
+              - name: VLLM_TPU_USING_PATHWAYS
+                value: "1"
+              - name: VLLM_ENABLE_V1_MULTIPROCESSING
+                value: "0"
+              - name: TPU_MULTIPROCESS_DP
+                value: "0"
+              - name: NEW_MODEL_DESIGN
+                value: "1"
+              - name: ROLLOUT_ENGINE
+                value: "vllm"
+              - name: ZERO_TIM
+                value: "{{ZERO_TIM_FLAG}}"
+              - name: MODEL_IMPL_TYPE
+                value: "flax_nnx"
+              - name: XLA_FLAGS
+                value: "--xla_allow_excess_precision=false"
+              - name: HF_HUB_ENABLE_HF_TRANSFER
+                value: "1"
+              - name: TPU_MIN_LOG_LEVEL
+                value: "0"
+              - name: TF_CPP_MIN_LOG_LEVEL
+                value: "0"
+              - name: TPU_STDERR_LOG_LEVEL
+                value: "0"
+              - name: DISABLE_TRAJECTORY_LOG
+                value: "1"
+              - name: MODEL_KIND
+                value: "{{MODEL_KIND}}"
+              - name: NUM_BATCHES
+                value: "{{NUM_BATCHES}}"
+              - name: NUM_CHIPS
+                value: "{{NUM_CHIPS}}"
+              - name: FSDP_SIZE
+                value: "{{FSDP_SIZE}}"
+              - name: TRAIN_MICRO_BATCH_SIZE
+                value: "{{TRAIN_MICRO_BATCH_SIZE}}"
+              - name: ROLLOUT_HBM_UTIL
+                value: "{{ROLLOUT_HBM_UTIL}}"
+              - name: DATA_GCS_URI
+                value: "{{DATA_GCS_URI}}"
+              - name: MODEL_GCS_URI
+                value: "{{MODEL_GCS_URI}}"
+              - name: TPU_INFERENCE_REPO
+                value: "{{TPU_INFERENCE_REPO}}"
+              - name: TPU_INFERENCE_REF
+                value: "{{TPU_INFERENCE_REF}}"
+              - name: TUNIX_REPO
+                value: "{{TUNIX_REPO}}"
+              - name: TUNIX_REF
+                value: "{{TUNIX_REF}}"
+              - name: FROZENLAKE_MODEL_DIR
+                value: "/mnt/ramdisk/Qwen3-30B-A3B-Instruct-2507"
+              - name: FROZENLAKE_DELETE_MODEL_DIR_AFTER_LOAD
+                value: "1"
+              - name: FROZENLAKE_DATA_DIR
+                value: "/mnt/ramdisk/data/frozenlake"
+              - name: FROZENLAKE_OUTPUT_DIR
+                value: "/mnt/ramdisk/output/vllm_qwen3_30b_a3b_{{MODEL_KIND}}"
+              resources:
+                limits:
+                  cpu: "24"
+                  memory: 170G
+              volumeMounts:
+              - name: shared-tmp
+                mountPath: /tmp
+              - name: ramdisk
+                mountPath: /mnt/ramdisk
+              - name: dshm
+                mountPath: /dev/shm
+              command:
+              - bash
+              - -c
+              - |
+                set -euo pipefail
+                ATTEMPT="${JOBSET_RESTART_ATTEMPT:-0}"
+                if [[ "${ATTEMPT}" != "0" && -n "${WANDB_NAME:-}" ]]; then
+                  export WANDB_NAME="${WANDB_NAME}-a${ATTEMPT}"
+                fi
+                rm -rf "${FROZENLAKE_DATA_DIR}" "${FROZENLAKE_OUTPUT_DIR}" "${FROZENLAKE_MODEL_DIR}"
+                mkdir -p /workspace "${FROZENLAKE_MODEL_DIR}" "${FROZENLAKE_DATA_DIR}" "${FROZENLAKE_OUTPUT_DIR}"
+                df -h /tmp /mnt/ramdisk || true
+
+                echo "=== [1/5] Installing Zero-TIM tpu-inference (${TPU_INFERENCE_REPO}@${TPU_INFERENCE_REF}) and Tunix (${TUNIX_REPO}@${TUNIX_REF}) ==="
+                rm -rf /workspace/tpu-inference /workspace/tunix
+                git clone --depth 1 --branch "${TPU_INFERENCE_REF}" "${TPU_INFERENCE_REPO}" /workspace/tpu-inference
+                git clone --depth 1 --branch "${TUNIX_REF}" "${TUNIX_REPO}" /workspace/tunix
+                pip install --no-deps --no-build-isolation -e /workspace/tpu-inference
+                python3 - << 'PYEOF' > /tmp/base_constraints.txt
+                import importlib.metadata as md
+                for pkg in (
+                    "jax", "jaxlib", "libtpu", "flax", "tokamax", "vllm",
+                    "transformers", "torch", "numpy", "safetensors", "scipy",
+                    "qwix", "protobuf", "pathwaysutils",
+                ):
+                  try:
+                    print(f"{pkg}=={md.version(pkg)}")
+                  except md.PackageNotFoundError:
+                    pass
+                PYEOF
+                echo "Pinned base constraints:"
+                cat /tmp/base_constraints.txt
+                if ! command -v g++ >/dev/null 2>&1; then
+                  apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+                fi
+                pip install --no-cache-dir -c /tmp/base_constraints.txt \
+                  "scikit-build-core>=0.10" \
+                  "nanobind>=2.5.0" \
+                  "cmake>=3.19" \
+                  "ninja" \
+                  "gymnasium==1.3.0" \
+                  "pandas" \
+                  "pyarrow" \
+                  "datasets>=4.0.0" \
+                  "grain" \
+                  "wandb" \
+                  "google-cloud-storage" \
+                  "gcsfs" \
+                  "fsspec" \
+                  "optax" \
+                  "jaxtyping" \
+                  "orbax-checkpoint>=0.12.0" \
+                  "google-metrax>=0.2.3" \
+                  "chex" \
+                  "sympy" \
+                  "omegaconf" \
+                  "perfetto" \
+                  "tenacity" \
+                  "tensorboardX" \
+                  "etils[epath]" \
+                  "pylatexenc" \
+                  "kagglehub" \
+                  "absl-py" \
+                  "tqdm" \
+                  "sqlalchemy" \
+                  "numba" \
+                  "python-dotenv" \
+                  "hf_transfer" \
+                  "importlib_resources" \
+                  "pillow" \
+                  "sentencepiece" \
+                  "tensorflow_datasets" \
+                  "cloudpickle"
+                pip install --no-deps --no-build-isolation -e /workspace/tunix
+
+                cd /workspace/tunix
+                echo "=== [2/5] Preparing FrozenLake dataset (5x5..12x12) and Qwen3-30B-A3B-Instruct-2507 ==="
+                if [[ -n "${DATA_GCS_URI}" ]]; then
+                  python3 - << 'PYEOF'
+                import os
+                from google.cloud import storage
+
+                uri = os.environ["DATA_GCS_URI"].removeprefix("gs://").rstrip("/")
+                bucket_name, prefix = uri.split("/", 1)
+                bucket = storage.Client().bucket(bucket_name)
+                for fn in ("train.parquet", "test.parquet"):
+                  dst = os.path.join(os.environ["FROZENLAKE_DATA_DIR"], fn)
+                  bucket.blob(f"{prefix}/{fn}").download_to_filename(dst)
+                print(f"Downloaded FrozenLake dataset from gs://{bucket_name}/{prefix}", flush=True)
+                PYEOF
+                else
+                  python3 examples/frozenlake/data.py \
+                    --local_dir "${FROZENLAKE_DATA_DIR}" \
+                    --min_grid_size 5 \
+                    --max_grid_size 12 \
+                    --train_size 10000 \
+                    --test_size 100
+                fi
+
+                if [[ -n "${MODEL_GCS_URI}" ]]; then
+                  python3 - << 'PYEOF'
+                import concurrent.futures
+                import os
+                import time
+                from google.cloud import storage
+
+                t0 = time.time()
+                uri = os.environ["MODEL_GCS_URI"].removeprefix("gs://").rstrip("/")
+                bucket_name, prefix = uri.split("/", 1)
+                prefix_slash = f"{prefix}/"
+                bucket = storage.Client().bucket(bucket_name)
+                model_dir = os.environ["FROZENLAKE_MODEL_DIR"]
+                blobs = [
+                    b for b in bucket.list_blobs(prefix=prefix_slash)
+                    if b.name[len(prefix_slash):]
+                    and not b.name.endswith("/")
+                    and not b.name[len(prefix_slash):].startswith(".cache/")
+                ]
+                if not blobs:
+                  print(f"WARNING: No files under gs://{bucket_name}/{prefix}; will fall back to HuggingFace Hub.", flush=True)
+                else:
+                  print(f"Downloading {len(blobs)} files from gs://{bucket_name}/{prefix} (max_workers=16)...", flush=True)
+
+                  def _dl(blob):
+                    rel = blob.name[len(prefix_slash):]
+                    dst = os.path.join(model_dir, rel)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    blob.download_to_filename(dst)
+                    return rel, blob.size
+
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                    futs = [ex.submit(_dl, b) for b in blobs]
+                    done = []
+                    for fut in concurrent.futures.as_completed(futs):
+                      rel, sz = fut.result()
+                      done.append((rel, sz))
+                      if sz > 500 * 1024 * 1024:
+                        print(f"  downloaded {rel} ({sz / 1024**3:.2f} GiB) [{len(done)}/{len(blobs)}] elapsed={time.time() - t0:.1f}s", flush=True)
+                  total_gb = sum(sz for _, sz in done) / (1024**3)
+                  print(f"Downloaded Qwen3-30B-A3B ({len(done)} files, {total_gb:.2f} GiB) in {time.time() - t0:.1f}s.", flush=True)
+                PYEOF
+                else
+                  echo "MODEL_GCS_URI unset; train_frozenlake_zero_tim.py will download Qwen/Qwen3-30B-A3B-Instruct-2507 from HuggingFace Hub."
+                fi
+
+                echo "=== [3/5] Preflight MoE + Pathways + vLLM-TPU Zero-TIM imports (CPU-only) ==="
+                JAX_PLATFORMS=cpu VLLM_TPU_USING_PATHWAYS=0 python3 - << 'PYEOF'
+                import jax, pathwaysutils, tunix, tpu_inference, vllm
+                from tpu_inference import envs
+                from tpu_inference.models.common import model_loader
+                from transformers import Qwen3MoeConfig
+                from tunix.experimental.zero_tim_kernel.bench.qwen3 import qwen3_model_canon
+                from tunix.experimental.zero_tim_kernel.moe import moe_block
+
+                print("jax:", jax.__version__, "vllm:", vllm.__version__, flush=True)
+                print("tpu_inference:", tpu_inference.__file__, flush=True)
+                print("tunix:", tunix.__file__, flush=True)
+                print("ZERO_TIM:", envs.ZERO_TIM, "MODEL_IMPL_TYPE:", envs.MODEL_IMPL_TYPE, flush=True)
+                assert hasattr(qwen3_model_canon, "CanonMoELayer")
+                assert hasattr(moe_block, "_ep_axes")
+                if envs.ZERO_TIM:
+                  cls = model_loader._get_model_architecture(Qwen3MoeConfig(architectures=["Qwen3MoeForCausalLM"]))
+                  print("Resolved Qwen3MoeForCausalLM ->", cls.__name__, flush=True)
+                  assert cls.__name__ == "Qwen3MoeZeroTIMForCausalLM", cls
+                print("Preflight MoE + Pathways + vLLM-TPU Zero-TIM OK.", flush=True)
+                PYEOF
+                echo "Waiting 20s for Pathways TPU workers to register..."
+                sleep 20
+
+                echo "=== [4/5] Running train_frozenlake_zero_tim.py (ROLLOUT_ENGINE=vllm, --model_preset qwen3_30b_a3b --model ${MODEL_KIND}, num_chips=${NUM_CHIPS}, fsdp=${FSDP_SIZE}, mbs=${TRAIN_MICRO_BATCH_SIZE}, hbm_util=${ROLLOUT_HBM_UTIL}) ==="
+                PYTHONPATH=/workspace/tunix python3 -X faulthandler -u examples/frozenlake/train_frozenlake_zero_tim.py \
+                  --model_preset qwen3_30b_a3b \
+                  --model "${MODEL_KIND}" \
+                  --num_chips "${NUM_CHIPS}" \
+                  --fsdp "${FSDP_SIZE}" \
+                  --batch_size 32 \
+                  --mini_batch_size 32 \
+                  --train_micro_batch_size "${TRAIN_MICRO_BATCH_SIZE}" \
+                  --compute_logps_micro_batch_size "${TRAIN_MICRO_BATCH_SIZE}" \
+                  --num_generations 8 \
+                  --num_batches "${NUM_BATCHES}" \
+                  --num_epochs 1 \
+                  --max_prompt_length 2048 \
+                  --max_response_length 2048 \
+                  --max_concurrency 256 \
+                  --remat true \
+                  --server_mode true \
+                  --max_num_seqs 64 \
+                  --max_num_batched_tokens 2048 \
+                  --rollout_hbm_utilization "${ROLLOUT_HBM_UTIL}" \
+                  --enable_prefix_caching false \
+                  --sampler_is token \
+                  --moe_recv_capacity_factor 4.0 {{EXTRA_TRAIN_ARGS}}
+
+                echo "=== [5/5] Summarizing metrics.jsonl ==="
+                python3 - << 'PYEOF'
+                import json, os, statistics
+
+                path = os.path.join(os.environ["FROZENLAKE_OUTPUT_DIR"], "metrics.jsonl")
+                by_key = {}
+                with open(path, encoding="utf-8") as f:
+                  for line in f:
+                    rec = json.loads(line)
+                    by_key.setdefault(rec["name"], []).append((rec.get("step"), rec["value"]))
+
+                def pick(names, min_step):
+                  for name in names:
+                    vals = [v for s, v in by_key.get(name, []) if s is not None and s >= min_step]
+                    if vals:
+                      return name, vals
+                  return names[0], []
+
+                ef_k, ef = pick(("sampler_trainer/train/exact_frac", "sampler_trainer/exact_frac"), 1)
+                dm_k, dm = pick(("sampler_trainer/train/logp_diff_max", "sampler_trainer/logp_diff_max"), 1)
+                if ef:
+                  print(f"{ef_k} (steps>=1, n={len(ef)}): min={min(ef):.6f} mean={statistics.mean(ef):.6f}")
+                if dm:
+                  print(f"{dm_k} (steps>=1, n={len(dm)}): max={max(dm):.6f}")
+                steady_min = 2 if int(os.environ.get("NUM_BATCHES", "5")) >= 4 else 1
+                for pair in (
+                    ("perf/train/wall/peft_train_s", "perf/wall/peft_train_s"),
+                    ("perf/train/wall/rollout_s", "perf/wall/rollout_s"),
+                    ("perf/train/wall/weight_sync_s", "perf/wall/weight_sync_s"),
+                    ("perf/train/global_step_time", "perf/global_step_time"),
+                ):
+                  k, vals = pick(pair, steady_min)
+                  if vals:
+                    print(f"{k:32s} (steps>={steady_min}, n={len(vals)}): mean={statistics.mean(vals):.2f}s median={statistics.median(vals):.2f}s")
+                PYEOF
+            volumes:
+            - name: shared-tmp
+              emptyDir:
+                medium: Memory
+                sizeLimit: 12Gi
+            - name: ramdisk
+              emptyDir:
+                medium: Memory
+                sizeLimit: 96Gi
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 16Gi
+  - name: worker
+    replicas: 1
+    template:
+      metadata:
+        annotations:
+          alpha.jobset.sigs.k8s.io/exclusive-topology: cloud.google.com/gke-nodepool
+      spec:
+        backoffLimit: 16
+        completionMode: Indexed
+        completions: {{NUM_WORKERS}}
+        parallelism: {{NUM_WORKERS}}
+        template:
+          spec:
+            serviceAccountName: {{SERVICE_ACCOUNT}}
+            nodeSelector:
+              cloud.google.com/gke-tpu-accelerator: {{ACCELERATOR}}
+              cloud.google.com/gke-tpu-topology: {{TOPOLOGY}}
+{{RESERVATION_LINE}}
+            tolerations:
+            - key: google.com/tpu
+              operator: Exists
+{{RESERVATION_TOLERATION_BLOCK}}
+{{PRIORITY_CLASS_LINE}}
+            hostNetwork: true
+            dnsPolicy: ClusterFirstWithHostNet
+            restartPolicy: OnFailure
+            terminationGracePeriodSeconds: 30
+            containers:
+            - name: pathways-worker
+              image: {{PATHWAYS_SERVER_IMAGE}}
+              imagePullPolicy: Always
+              args:
+              - --server_port=29005
+              - --resource_manager_address=$(PATHWAYS_HEAD):29001
+              - --gcs_scratch_location={{GCS_SCRATCH}}
+              env:
+              - name: XLA_FLAGS
+                value: "--xla_allow_excess_precision=false"
+              - name: TPU_MIN_LOG_LEVEL
+                value: "0"
+              - name: TF_CPP_MIN_LOG_LEVEL
+                value: "0"
+              - name: XCLOUD_ENVIRONMENT
+                value: "GCP"
+              - name: MEGASCALE_GRPC_ENABLE_XOR_TRACER
+                value: "false"
+              - name: MEGASCALE_NUM_SLICES
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/replicatedjob-replicas']
+              - name: JOBSET_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['jobset.sigs.k8s.io/jobset-name']
+              - name: REPLICATED_JOB_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['jobset.sigs.k8s.io/replicatedjob-name']
+              - name: MEGASCALE_SLICE_ID
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/job-index']
+              - name: PATHWAYS_HEAD
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/coordinator']
+              - name: MEGASCALE_COORDINATOR_ADDRESS
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/coordinator']
+              ports:
+              - containerPort: 29005
+                protocol: TCP
+              - containerPort: 29006
+                protocol: TCP
+              - containerPort: 8471
+                protocol: TCP
+              - containerPort: 8080
+                protocol: TCP
+              resources:
+                limits:
+                  google.com/tpu: "{{TPU_COUNT}}"
+              volumeMounts:
+              - name: shared-tmp
+                mountPath: /tmp
+            volumes:
+            - name: shared-tmp
+              hostPath:
+                path: /tmp
+                type: DirectoryOrCreate
