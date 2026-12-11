@@ -86,15 +86,13 @@ class ProgressBar:
     """Sort metrics by mode."""
     sorted_metrics = {}
 
-    for prefix_mode_metric_name, metric_value in self.metrics.items():
-      mode = prefix_mode_metric_name.split("_")[1]
-      if mode == "train":
-        sorted_metrics[prefix_mode_metric_name] = metric_value
-
-    for prefix_mode_metric_name, metric_value in self.metrics.items():
-      mode = prefix_mode_metric_name.split("_")[1]
-      if mode == "eval":
-        sorted_metrics[prefix_mode_metric_name] = metric_value
+    # Keys are `{prefix}_{mode}_{name}`, and the prefix may itself hold
+    # underscores, so match on the whole `{prefix}_{mode}_` start.
+    for mode in (ml.Mode.TRAIN, ml.Mode.EVAL):
+      mode_prefix = f"{self.metrics_prefix}_{str(mode)}_"
+      for prefix_mode_metric_name, metric_value in self.metrics.items():
+        if prefix_mode_metric_name.startswith(mode_prefix):
+          sorted_metrics[prefix_mode_metric_name] = metric_value
 
     self.metrics = sorted_metrics
 
