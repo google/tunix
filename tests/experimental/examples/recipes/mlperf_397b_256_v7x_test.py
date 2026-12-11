@@ -67,6 +67,12 @@ class Mlperf397bRecipeTest(launcher_testing.LauncherTestCase):
     self.assertIn("--xla_tpu_scoped_vmem_limit_kib=65472", trainer_libtpu)
     self.assertNotIn("--xla_tpu_scoped_vmem_limit_kib=65536", trainer_libtpu)
     self.assertIn(
+        "--xla_tpu_aggressive_opt_barrier_removal=false", trainer_libtpu
+    )
+    self.assertNotIn(
+        "--xla_tpu_aggressive_opt_barrier_removal=true", trainer_libtpu
+    )
+    self.assertIn(
         "--xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=true",
         trainer_libtpu,
     )
@@ -94,9 +100,38 @@ class Mlperf397bRecipeTest(launcher_testing.LauncherTestCase):
     self.assertEqual(rollout_env["TPU_MOE_LOWTOK"], "1")
 
     maxtext_extra = cfg["dist_training_config"]["maxtext_extra_config"]
-    self.assertEqual(maxtext_extra["custom_mesh_and_rule"], "cp-as-ep")
+    self.assertEqual(
+        maxtext_extra["custom_mesh_and_rule"], "cp-as-ep-dense-no-cp"
+    )
+    self.assertEqual(maxtext_extra["dense_grad_reduce"], "all_reduce")
+    self.assertTrue(maxtext_extra["use_tokamax_gdn"])
+    self.assertTrue(maxtext_extra["gdn_out_proj_token_minor"])
+    self.assertEqual(maxtext_extra["gdn_gated_norm_layout"], "token_minor")
+    self.assertTrue(maxtext_extra["gdn_in_proj_kernel_order"])
+    self.assertTrue(maxtext_extra["context_parallel_attention_load_balance"])
+    self.assertTrue(
+        maxtext_extra["context_parallel_attention_load_balance_hoist_ids"]
+    )
+    self.assertEqual(
+        maxtext_extra["context_parallel_attention_load_balance_order"],
+        "dual_chunk_swap_local_self",
+    )
+    self.assertTrue(maxtext_extra["query_proj_kernel_gather_once"])
     self.assertTrue(maxtext_extra["use_ring_of_experts"])
     self.assertTrue(maxtext_extra["moe_tc_ragged_sort"])
+    self.assertTrue(maxtext_extra["moe_exclude_padding_from_routing"])
+    self.assertEqual(maxtext_extra["moe_fallback_topk_capacity"], 128)
+    self.assertTrue(maxtext_extra["moe_topk_before_ep_all_gather"])
+    self.assertTrue(maxtext_extra["moe_roe_packed_routing_gather"])
+    self.assertTrue(maxtext_extra["moe_unsliced_prefused_wi"])
+    self.assertTrue(maxtext_extra["ring_of_experts_row_major_reduce_scatter"])
+    self.assertEqual(maxtext_extra["moe_routing_index_math"], "count")
+    self.assertEqual(
+        maxtext_extra["moe_ring_pipeline_mode"], "software_pipeline"
+    )
+    self.assertEqual(
+        maxtext_extra["moe_quantize_combine_bwd_method"], "rowwise@e4m3"
+    )
     self.assertFalse(maxtext_extra["use_splash_scheduler"])
     self.assertEqual(maxtext_extra["sa_block_q_dkv"], 1024)
     self.assertEqual(maxtext_extra["sa_block_kv_dkv"], 1024)
@@ -147,6 +182,9 @@ class Mlperf397bRecipeTest(launcher_testing.LauncherTestCase):
         if c["name"] == "pathways-proxy"
     ]
     self.assertIn("--xla_tpu_scoped_vmem_limit_kib=65472", proxy["args"])
+    self.assertIn(
+        "--xla_tpu_aggressive_opt_barrier_removal=false", proxy["args"]
+    )
     self.assertNotIn(
         "--DANGEROUS_tpu_runtime_abi_verification_disabled=true", proxy["args"]
     )
@@ -170,6 +208,10 @@ class Mlperf397bRecipeTest(launcher_testing.LauncherTestCase):
     self.assertEqual(pw_env["TPU_RAIDEN_DATA_NICS"], "eth0")
     self.assertIn(
         "--xla_tpu_scoped_vmem_limit_kib=65472", pw_env["LIBTPU_INIT_ARGS"]
+    )
+    self.assertIn(
+        "--xla_tpu_aggressive_opt_barrier_removal=false",
+        pw_env["LIBTPU_INIT_ARGS"],
     )
     self.assertEndsWith(
         pw_env["LIBTPU_INIT_ARGS"],
