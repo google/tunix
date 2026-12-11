@@ -57,6 +57,7 @@ _LOSS_FIELDS_IMPLEMENTED: frozenset[str] = frozenset({
 _FIELDS_IGNORED_BY_LOSS: frozenset[str] = frozenset({
     "algo_variant",
     "advantage_estimator",
+    "mimo",
     "reward_mode",
     "num_generations",
     "num_iterations",

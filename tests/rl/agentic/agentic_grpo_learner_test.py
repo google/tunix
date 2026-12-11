@@ -46,6 +46,7 @@ from tunix.rl.agentic.agents.agent_types import Action, Step
 from tunix.rl.agentic.agents.base_agent import ConversationAgentBase
 from tunix.rl.agentic.environments.base_environment import BaseTaskEnv, EnvStepResult
 from tunix.rl.algo import algo_core
+from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
 from tunix.rl.common import train_common as rl_common
 from tunix.rl.infra.queue import data_queue as queue_lib
@@ -379,6 +380,32 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
               num_generations=2, drop_zero_variance_groups=True
           ),
           reward_fns=[lambda prompts, completions, **_: [0.0] * len(prompts)],
+      )
+
+  def test_grpo_config_mimo_validation(self):
+    self.assertIsNone(agentic_grpo_learner.GRPOConfig().mimo)
+
+    explicit_mimo = algorithm_config.MimoAdvantageConfig(
+        lp_max_penalty=0.3, span_kappa=2.0
+    )
+    with self.assertRaisesRegex(NotImplementedError, "pending implementation"):
+      agentic_grpo_learner.GRPOConfig(mimo=explicit_mimo)
+
+    for bad_mimo in ({"lp_max_penalty": 0.3}, 123):
+      with self.subTest(bad_mimo=bad_mimo):
+        with self.assertRaisesRegex(
+            TypeError, "mimo must be a MimoAdvantageConfig or None"
+        ):
+          agentic_grpo_learner.GRPOConfig(
+              mimo=bad_mimo  # pyrefly: ignore[bad-argument-type]
+          )
+
+    with self.assertRaisesRegex(NotImplementedError, "pending implementation"):
+      agentic_grpo_learner.GRPOConfig(advantage_estimator="mimo")
+
+    with self.assertRaisesRegex(NotImplementedError, "pending implementation"):
+      agentic_grpo_learner.GRPOConfig(
+          advantage_estimator="mimo", mimo=explicit_mimo
       )
 
   def test_num_iterations_greater_than_1(self):

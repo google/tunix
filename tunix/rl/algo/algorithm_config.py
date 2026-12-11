@@ -15,6 +15,7 @@
 from collections.abc import Callable, Mapping
 import dataclasses
 import functools
+import math
 from typing import Any, Dict, Generic, Optional, Protocol, TYPE_CHECKING, TypeAlias, TypeVar, runtime_checkable
 import warnings
 from absl import logging
@@ -88,6 +89,127 @@ class PolicyLossPlugin(Protocol[TensorT]):
 PolicyLossFn: TypeAlias = Callable[
     [PolicyLossInputs[Any], "AlgorithmConfig"], PolicyLossOutput[Any]
 ]
+
+
+@dataclasses.dataclass(slots=True, kw_only=True)
+class MimoAdvantageConfig:
+  """Configuration for MiMo advantage shaping (LP + GAR + SPAN).
+
+  Extends MiMo-V2.6 (arXiv:2610.11959) with three deliberate default choices
+  tuned for multi-turn RL stability and GRPO parity: soft positive-pool
+  attenuation (`span_beta_pos=0.5`), post-cap group advantage mass
+  renormalization (`span_renormalize=True`), and group std normalization
+  (`std_normalize=True`). To reproduce the strict published MiMo-V2.6
+  formulation, set `span_beta_pos=0.0`, `span_renormalize=False`, and
+  `std_normalize=False`.
+
+  Attributes:
+    lp_grace_ratio: Relative excess-length dead-zone (`>= 0.0`) above the
+      reference percentile length before length penalty begins.
+    lp_max_penalty: Maximum length penalty (`>= 0.0`) subtracted from rewards of
+      overly long passing trajectories.
+    lp_pass_rate_threshold: Group pass-rate threshold (`[0, 1]`) above which the
+      length penalty is applied.
+    lp_percentile: Percentile (`[0, 100)`) of passing trajectory lengths used as
+      the reference length `L*` for length penalty. `0.0` extends the MiMo-V2.6
+      `(0, 100)` domain to support `L* = min` passing length; `100.0` is
+      rejected (use `lp_max_penalty=0.0` to disable the penalty).
+    lp_ramp_exponent: Exponent (`>= 1.0`) shaping the length-penalty ramp
+      between `lp_grace_ratio` and `lp_saturation_ratio` (linear at `1.0`,
+      convex for `> 1.0`).
+    lp_saturation_ratio: Relative excess-length ratio (`> lp_grace_ratio`) at
+      which length penalty saturates at `lp_max_penalty`.
+    gar_lambda_max: Upper cap (`>= 1.0`) on the Groupwise Advantage
+      Redistribution (GAR) multiplier.
+    gar_rank_rho: Maximum quality discount (`[0, 1)`) applied to the
+      worst-ranked passing trajectory in GAR, keeping quality weights strictly
+      positive in `(0, 1]`.
+    span_kappa: Penalty amplification factor (`>= 1.0`) on flagged redundant
+      tokens in negative-advantage trajectories (SPAN).
+    span_alpha_max: Maximum advantage boost (`>= 1.0`) on clean tokens in
+      positive-advantage trajectories (SPAN).
+    span_beta_min: Minimum advantage retention (`(0, 1]`) on clean tokens in
+      negative-advantage trajectories (SPAN).
+    span_beta_pos: Advantage retention multiplier (`[0, 1]`) on flagged
+      redundant tokens in positive-advantage trajectories. Defaults to `0.5`
+      (deliberate extension softening attenuation for noisy/multi-turn spans;
+      MiMo-V2.6 Eq. 5 hard-zeroes them with `0.0`).
+    span_renormalize: Whether to renormalize positive and negative token
+      advantages per group after clipping to conserve total advantage mass.
+      Defaults to `True` (deliberate extension preventing mass drift when
+      `span_alpha_max` or `span_beta_min` saturates; MiMo-V2.6 Section 4.3.3
+      omits post-clip renormalization, i.e. `False`). Note that pairing
+      `span_beta_pos=0.0` with `span_renormalize=True` cancels `span_alpha_max`.
+    std_normalize: Whether to divide group-centered advantages by group standard
+      deviation. Defaults to `True` (deliberate extension matching Tunix GRPO
+      scaling; MiMo-V2.6 Section 4.3.2 mean-centers without std division, i.e.
+      `False`).
+  """
+
+  lp_grace_ratio: float = 0.2
+  lp_max_penalty: float = 0.4
+  lp_pass_rate_threshold: float = 0.5
+  lp_percentile: float = 25.0
+  lp_ramp_exponent: float = 1.0
+  lp_saturation_ratio: float = 0.5
+  gar_lambda_max: float = 2.0
+  gar_rank_rho: float = 0.5
+  span_kappa: float = 1.5
+  span_alpha_max: float = 2.0
+  span_beta_min: float = 0.5
+  span_beta_pos: float = 0.5
+  span_renormalize: bool = True
+  std_normalize: bool = True
+
+  def __post_init__(self):
+    for name, value in (
+        ("span_renormalize", self.span_renormalize),
+        ("std_normalize", self.std_normalize),
+    ):
+      if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool, got {value!r}.")
+    for name, value in (
+        ("lp_grace_ratio", self.lp_grace_ratio),
+        ("lp_max_penalty", self.lp_max_penalty),
+        ("lp_pass_rate_threshold", self.lp_pass_rate_threshold),
+        ("lp_percentile", self.lp_percentile),
+        ("lp_ramp_exponent", self.lp_ramp_exponent),
+        ("lp_saturation_ratio", self.lp_saturation_ratio),
+        ("gar_lambda_max", self.gar_lambda_max),
+        ("gar_rank_rho", self.gar_rank_rho),
+        ("span_kappa", self.span_kappa),
+        ("span_alpha_max", self.span_alpha_max),
+        ("span_beta_min", self.span_beta_min),
+        ("span_beta_pos", self.span_beta_pos),
+    ):
+      if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a real number, got {value!r}.")
+      if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value!r}.")
+    if not (0.0 <= self.lp_pass_rate_threshold <= 1.0):
+      raise ValueError("lp_pass_rate_threshold must be in [0, 1].")
+    if not (0.0 <= self.lp_percentile < 100.0):
+      raise ValueError("lp_percentile must be in [0, 100).")
+    if self.lp_max_penalty < 0.0:
+      raise ValueError("lp_max_penalty must be >= 0.")
+    if self.lp_grace_ratio < 0.0:
+      raise ValueError("lp_grace_ratio must be >= 0.0.")
+    if self.lp_saturation_ratio <= self.lp_grace_ratio:
+      raise ValueError("lp_saturation_ratio must be > lp_grace_ratio.")
+    if self.lp_ramp_exponent < 1.0:
+      raise ValueError("lp_ramp_exponent must be >= 1.0.")
+    if self.gar_lambda_max < 1.0:
+      raise ValueError("gar_lambda_max must be >= 1.0.")
+    if not (0.0 <= self.gar_rank_rho < 1.0):
+      raise ValueError("gar_rank_rho must be in [0, 1).")
+    if self.span_kappa < 1.0:
+      raise ValueError("span_kappa must be >= 1.0.")
+    if self.span_alpha_max < 1.0:
+      raise ValueError("span_alpha_max must be >= 1.0.")
+    if not (0.0 < self.span_beta_min <= 1.0):
+      raise ValueError("span_beta_min must be in (0, 1].")
+    if not (0.0 <= self.span_beta_pos <= 1.0):
+      raise ValueError("span_beta_pos must be in [0, 1].")
 
 
 @dataclasses.dataclass(slots=True, kw_only=True)
@@ -203,6 +325,11 @@ class AlgorithmConfig:
   # `drop_zero_variance_groups` in `StandardRLProgram`. `None` disables the
   # guard.
   max_consecutive_filtered_groups: int | None = None
+  # Optional MiMo advantage-shaping configuration (LP + GAR + SPAN). When `None`
+  # and `advantage_estimator == "mimo"`, defaults to `MimoAdvantageConfig()`.
+  # Pending end-to-end implementation: setting `mimo` or
+  # `advantage_estimator="mimo"` currently raises `NotImplementedError`.
+  mimo: MimoAdvantageConfig | None = None
 
   def __post_init__(self):
     self.temperature = None
@@ -267,6 +394,7 @@ class AlgorithmConfig:
     )
     self._validate_drop_zero_variance_groups()
     self._validate_sampler_is_and_rs_options()
+    self._validate_mimo_config()
 
     # Automatically prints configuration upon initialization.
     self.print_config()
@@ -301,6 +429,34 @@ class AlgorithmConfig:
       raise ValueError(
           "max_consecutive_filtered_groups must be a positive int or None,"
           f" got {limit!r}."
+      )
+
+  def _validate_mimo_config(self) -> None:
+    """Validates the optional MiMo advantage configuration.
+
+    Auto-instantiates defaults when `advantage_estimator == "mimo"` and `mimo`
+    is `None`. Raises `NotImplementedError` if MiMo advantage shaping is
+    enabled, since the end-to-end feature is pending implementation.
+
+    Raises:
+      TypeError: If `mimo` is neither `MimoAdvantageConfig` nor `None`.
+      NotImplementedError: If `mimo` is set or `advantage_estimator == "mimo"`,
+        because MiMo advantage shaping is pending implementation.
+    """
+    if self.mimo is not None and not isinstance(
+        self.mimo, MimoAdvantageConfig
+    ):
+      raise TypeError(
+          "mimo must be a MimoAdvantageConfig or None. Received:"
+          f" {type(self.mimo).__name__}"
+      )
+    if self.mimo is None and self.advantage_estimator == "mimo":
+      self.mimo = MimoAdvantageConfig()
+    if self.mimo is not None:
+      raise NotImplementedError(
+          "MiMo advantage shaping configuration (`mimo` /"
+          " `advantage_estimator='mimo'`) is pending implementation and cannot"
+          " be used yet."
       )
 
   def _validate_sampler_is_and_rs_options(self):
@@ -637,6 +793,11 @@ class DAPOConfig(GRPOConfig):
   # TODO(sizhi): Drop zero-variance groups in `DAPOLearner` too.
   drop_zero_variance_groups: bool = True
   max_consecutive_filtered_groups: int | None = None
+  # Optional MiMo advantage-shaping configuration (LP + GAR + SPAN). When `None`
+  # and `advantage_estimator == "mimo"`, defaults to `MimoAdvantageConfig()`.
+  # Pending end-to-end implementation: setting `mimo` or
+  # `advantage_estimator="mimo"` currently raises `NotImplementedError`.
+  mimo: MimoAdvantageConfig | None = None
   overlong_buffer: Optional[Dict[str, Any]] = dataclasses.field(
       default_factory=lambda: {
           "enable": True,
