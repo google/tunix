@@ -955,6 +955,7 @@ def _load_eval_checkpoint(
   logging.info("Rollout worker serves checkpoint %s.", checkpoint_path)
 
 
+@node_utils.flush_otel_on_exit
 def main(
     argv: list[str], context: context_lib.ProcessContext | None = None
 ) -> None:

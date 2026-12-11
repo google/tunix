@@ -94,6 +94,9 @@ class TrainerMainTest(absltest.TestCase):
     self.mock_setup_metrics = self.enter_context(
         mock.patch.object(otel_setup, "setup_metrics", return_value=False)
     )
+    self.mock_shutdown_metrics = self.enter_context(
+        mock.patch.object(otel_setup, "shutdown_metrics")
+    )
 
   def test_main_builds_worker_and_serves_with_close(self):
     argv = [
@@ -143,6 +146,12 @@ class TrainerMainTest(absltest.TestCase):
     self.assertNotIn("drain_fn", serve_kwargs)
     self.assertIsNone(serve_kwargs["close_fn"]())
     self.mock_worker_service.stop.assert_called_once_with()
+    self.mock_shutdown_metrics.assert_not_called()
+
+  def test_main_flushes_otel_when_installed(self):
+    self.mock_setup_metrics.return_value = True
+    trainer.main([], context=self.mock_context)
+    self.mock_shutdown_metrics.assert_called_once_with()
 
   def test_k8s_target_registers_with_k8s_trainer_id(self):
     trainer.main(

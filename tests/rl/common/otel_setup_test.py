@@ -15,8 +15,11 @@
 """Unit tests for tunix.rl.common.otel_setup."""
 
 import atexit
+import contextlib
 import importlib
+import json
 import os
+import pathlib
 import socket
 import sys
 import threading
@@ -48,6 +51,7 @@ def _reset_global_providers() -> None:
   """Resets process-global OpenTelemetry providers and lineage event sink."""
   lineage.set_event_sink(None)
   # pylint: disable=protected-access
+  otel_setup._atexit_shutdown()
   otel_setup._installed_pid = None
   prev_log_provider = otel_logs._internal._LOGGER_PROVIDER
   if isinstance(prev_log_provider, sdk_logs.LoggerProvider):
@@ -58,10 +62,38 @@ def _reset_global_providers() -> None:
   prev_meter_provider = otel_metrics._internal._METER_PROVIDER
   if isinstance(prev_meter_provider, MeterProvider):
     atexit.unregister(prev_meter_provider.shutdown)
-    prev_meter_provider.shutdown(timeout_millis=1500)
+    if not prev_meter_provider._shutdown:
+      prev_meter_provider.shutdown(timeout_millis=1500)
   otel_metrics._internal._METER_PROVIDER = None
   otel_metrics._internal._METER_PROVIDER_SET_ONCE = _once.Once()
   # pylint: enable=protected-access
+
+
+@contextlib.contextmanager
+def _patch_recording_exporters():
+  """Patches OTLP metric and log exporters with in-memory recording doubles."""
+  metric_fakes: list[_RecordingMetricExporter] = []
+  log_fakes: list[_RecordingLogExporter] = []
+
+  def _make_metric(**kwargs):
+    fake = _RecordingMetricExporter(**kwargs)
+    metric_fakes.append(fake)
+    return fake
+
+  def _make_log(**kwargs):
+    fake = _RecordingLogExporter(**kwargs)
+    log_fakes.append(fake)
+    return fake
+
+  with (
+      mock.patch.object(
+          otlp_metric_exporter, "OTLPMetricExporter", side_effect=_make_metric
+      ),
+      mock.patch.object(
+          otlp_log_exporter, "OTLPLogExporter", side_effect=_make_log
+      ),
+  ):
+    yield metric_fakes, log_fakes
 
 
 class _RecordingMetricExporter:
@@ -318,6 +350,8 @@ class OtelSetupTest(absltest.TestCase):
               service_name="tunix-child",
               endpoint="http://127.0.0.1:4317",
           )
+          otel_setup.shutdown_metrics()
+          otel_setup._atexit_shutdown()  # pylint: disable=protected-access
           sec_hist.record(1.2)
           ctx.add_event("worker.child", "fork_step", {"turn": 1})
           now_ns = time.time_ns()
@@ -335,7 +369,9 @@ class OtelSetupTest(absltest.TestCase):
           provider.shutdown()
           log_provider.shutdown()
           payload = (
-              f"{int(child_setup)}:{len(metric_fake.exports)}:"
+              f"{int(child_setup)}:"
+              f"{int(otel_setup._installed_pid == os.getppid())}:"  # pylint: disable=protected-access
+              f"{len(metric_fake.exports)}:"
               f"{len(log_fake.batches)}:{metric_fake.shutdowns}:"
               f"{log_fake.shutdowns}"
           )
@@ -347,7 +383,7 @@ class OtelSetupTest(absltest.TestCase):
       child_report = os.read(read_fd, 64).decode()
       os.close(read_fd)
       self.assertEqual(os.waitstatus_to_exitcode(status), 0)
-      self.assertEqual(child_report, "0:0:0:0:0")
+      self.assertEqual(child_report, "0:1:0:0:0:0")
 
   def test_idempotent_and_warns_on_role_collision_when_provider_installed(self):
     self.assertTrue(
@@ -692,6 +728,241 @@ class OtelSetupTest(absltest.TestCase):
               endpoint="http://127.0.0.1:1",
               export_timeout_s=bad_timeout,
           )
+
+  def test_shutdown_flushes_jsonl_and_unregisters_atexit(self):
+    otel_setup.shutdown_metrics()
+    out_dir = pathlib.Path(self.create_tempdir().full_path) / "otel"
+    with (
+        mock.patch.object(
+            atexit, "register", wraps=atexit.register
+        ) as mock_register,
+        mock.patch.object(
+            atexit, "unregister", wraps=atexit.unregister
+        ) as mock_unregister,
+    ):
+      self.assertTrue(
+          otel_setup.setup_metrics(
+              service_name="tunix-orchestrator",
+              export_dir=str(out_dir),
+              export_interval_ms=600_000,
+              jsonl_flush_interval_ms=600_000,
+              resource_attributes={"tunix.role": "orchestrator"},
+          )
+      )
+      # pylint: disable-next=protected-access
+      mock_register.assert_called_once_with(otel_setup._atexit_shutdown)
+
+      now_ns = time.time_ns()
+      otel_logs.get_logger_provider().get_logger("tunix.test").emit(
+          otel_logs.LogRecord(
+              timestamp=now_ns,
+              observed_timestamp=now_ns,
+              event_name="tunix.step.commit",
+              attributes={"event.name": "tunix.step.commit", "tunix.step": 8},
+              body={},
+          )
+      )
+      otel_metrics.get_meter("tunix.test").create_counter("tunix.steps").add(8)
+      self.assertEmpty(list(out_dir.glob("*.jsonl")))
+      otel_setup.shutdown_metrics()
+      # pylint: disable-next=protected-access
+      mock_unregister.assert_called_once_with(otel_setup._atexit_shutdown)
+
+    (event_file,) = sorted(out_dir.glob("events_orchestrator_*.jsonl"))
+    (metric_file,) = sorted(out_dir.glob("metrics_orchestrator_*.jsonl"))
+    self.assertEqual(
+        json.loads(event_file.read_text())["attributes"]["tunix.step"], 8
+    )
+    metric_record = json.loads(metric_file.read_text())
+    self.assertEqual(
+        metric_record["resource_metrics"][0]["scope_metrics"][0]["metrics"][0][
+            "data"
+        ]["data_points"][0]["value"],
+        8,
+    )
+    # Idempotent after final shutdown, and post-shutdown setup_metrics() stays
+    # disabled in both parent and forked children.
+    otel_setup.shutdown_metrics()
+    self.assertFalse(
+        otel_setup.setup_metrics(
+            service_name="tunix-orchestrator", export_dir=str(out_dir)
+        )
+    )
+    with mock.patch.object(os, "getpid", return_value=os.getpid() + 1):
+      self.assertFalse(
+          otel_setup.setup_metrics(
+              service_name="tunix-child", export_dir=str(out_dir)
+          )
+      )
+    self.assertLen(list(out_dir.glob("*.jsonl")), 2)
+
+  def _setup_otlp(self, service_name: str, export_timeout_s: float = 0.5):
+    return otel_setup.setup_metrics(
+        service_name=service_name,
+        endpoint="http://127.0.0.1:4317",
+        export_interval_ms=600_000,
+        export_timeout_s=export_timeout_s,
+    )
+
+  def test_shutdown_multi_role_fork_and_atexit_fallback(self):
+    with (
+        mock.patch.dict(os.environ, {"OTEL_BLRP_SCHEDULE_DELAY": "600000"}),
+        _patch_recording_exporters() as (metric_fakes, log_fakes),
+    ):
+      self.assertTrue(self._setup_otlp("tunix-orchestrator"))
+      self.assertTrue(self._setup_otlp("tunix-trainer"))
+
+    lineage.LineageContext(tracking_id="traj_0", task_name="gsm8k").add_event(
+        "worker", "step", {}
+    )
+    otel_setup.shutdown_metrics()
+    self.assertEqual(
+        (metric_fakes[0].shutdowns, log_fakes[0].shutdowns), (0, 0)
+    )
+    self.assertNotEmpty(metric_fakes[0].flushes)
+    self.assertNotEmpty(log_fakes[0].batches)
+
+    # Non-owner PID returns lock-free even if _setup_lock is held post-fork.
+    # pylint: disable=protected-access
+    with (
+        otel_setup._setup_lock,
+        mock.patch.object(os, "getpid", return_value=os.getpid() + 1),
+    ):
+      otel_setup.shutdown_metrics()
+      otel_setup._atexit_shutdown()
+    # pylint: enable=protected-access
+    self.assertEqual(
+        (metric_fakes[0].shutdowns, log_fakes[0].shutdowns), (0, 0)
+    )
+
+    otel_setup.shutdown_metrics()
+    self.assertEqual(
+        (metric_fakes[0].shutdowns, log_fakes[0].shutdowns), (1, 1)
+    )
+
+    # Unpaired multi-role setup still tears down on _atexit_shutdown.
+    _reset_global_providers()
+    with _patch_recording_exporters() as (metric_fakes_2, log_fakes_2):
+      self.assertTrue(self._setup_otlp("tunix-orchestrator"))
+      self.assertTrue(self._setup_otlp("tunix-rollout"))
+    otel_setup._atexit_shutdown()  # pylint: disable=protected-access
+    self.assertEqual(
+        (metric_fakes_2[0].shutdowns, log_fakes_2[0].shutdowns), (1, 1)
+    )
+
+  def test_shutdown_preserves_external_provider_and_handles_errors(self):
+    external_meter = MeterProvider(shutdown_on_exit=False)
+    otel_metrics.set_meter_provider(external_meter)
+    with (
+        _patch_recording_exporters() as (metric_fakes, log_fakes),
+        mock.patch.object(
+            external_meter, "force_flush", wraps=external_meter.force_flush
+        ) as mock_ext_flush,
+        mock.patch.object(
+            external_meter, "shutdown", wraps=external_meter.shutdown
+        ) as mock_ext_shutdown,
+    ):
+      self.assertTrue(self._setup_otlp("tunix-rollout"))
+      otel_setup.shutdown_metrics()
+    self.assertEmpty(metric_fakes)
+    self.assertEqual(log_fakes[0].shutdowns, 1)
+    mock_ext_flush.assert_called_once_with(timeout_millis=500)
+    mock_ext_shutdown.assert_not_called()
+
+    _reset_global_providers()
+    external_logger = sdk_logs.LoggerProvider(shutdown_on_exit=False)
+    otel_logs.set_logger_provider(external_logger)
+    with (
+        _patch_recording_exporters() as (metric_fakes, log_fakes),
+        mock.patch.object(
+            external_logger, "force_flush", wraps=external_logger.force_flush
+        ) as mock_ext_log_flush,
+        mock.patch.object(
+            external_logger, "shutdown", wraps=external_logger.shutdown
+        ) as mock_ext_log_shutdown,
+    ):
+      self.assertTrue(self._setup_otlp("tunix-rollout"))
+      otel_setup.shutdown_metrics()
+    self.assertEmpty(log_fakes)
+    self.assertEqual(metric_fakes[0].shutdowns, 1)
+    mock_ext_log_flush.assert_called_once_with(timeout_millis=500)
+    mock_ext_log_shutdown.assert_not_called()
+
+    # Provider failure logs warning without blocking the remaining provider.
+    _reset_global_providers()
+    with _patch_recording_exporters() as (metric_fakes, _):
+      self.assertTrue(self._setup_otlp("tunix-rollout"))
+      log_provider = otel_logs.get_logger_provider()
+      with (
+          mock.patch.object(
+              log_provider, "shutdown", side_effect=RuntimeError("boom")
+          ),
+          self.assertLogs(level="WARNING") as logs,
+      ):
+        otel_setup.shutdown_metrics()
+    self.assertEqual(metric_fakes[0].shutdowns, 1)
+    self.assertTrue(
+        any("shut down logger provider" in line for line in logs.output)
+    )
+
+    # Dual export flushes JSONL ahead of OTLP so a slow OTLP exporter exceeding
+    # the shutdown budget cannot starve JSONL chunks.
+    _reset_global_providers()
+    out_dir = pathlib.Path(self.create_tempdir().full_path) / "dual_otel"
+    release_otlp = threading.Event()
+    otlp_done = threading.Event()
+    with (
+        mock.patch.dict(os.environ, {"OTEL_BLRP_SCHEDULE_DELAY": "600000"}),
+        _patch_recording_exporters() as (metric_fakes, log_fakes),
+    ):
+      self.assertTrue(
+          otel_setup.setup_metrics(
+              service_name="tunix-rollout",
+              endpoint="http://127.0.0.1:4317",
+              export_dir=str(out_dir),
+              export_interval_ms=600_000,
+              jsonl_flush_interval_ms=600_000,
+              export_timeout_s=0.5,
+              resource_attributes={"tunix.role": "rollout"},
+          )
+      )
+      jsonl_ready_before_otlp: list[tuple[str, bool]] = []
+
+      def _slow_otlp_metric_export(metrics_data, timeout_millis=10_000, **kw):
+        del metrics_data, timeout_millis, kw
+        try:
+          jsonl_ready_before_otlp.append(
+              ("metric", bool(list(out_dir.glob("metrics_rollout_*.jsonl"))))
+          )
+          release_otlp.wait(timeout=5.0)
+          return sdk_metrics_export.MetricExportResult.SUCCESS
+        finally:
+          otlp_done.set()
+
+      def _otlp_log_export(batch):
+        del batch
+        jsonl_ready_before_otlp.append(
+            ("log", bool(list(out_dir.glob("events_rollout_*.jsonl"))))
+        )
+        return sdk_logs_export.LogRecordExportResult.SUCCESS
+
+      metric_fakes[0].export = _slow_otlp_metric_export
+      log_fakes[0].export = _otlp_log_export
+      lineage.LineageContext(tracking_id="traj_1", task_name="gsm8k").add_event(
+          "worker", "finish", {}
+      )
+      otel_metrics.get_meter("tunix.test").create_counter("tunix.steps").add(1)
+      otlp_exited = False
+      try:
+        otel_setup.shutdown_metrics()
+      finally:
+        release_otlp.set()
+        otlp_exited = otlp_done.wait(timeout=5.0)
+    self.assertTrue(otlp_exited)
+    self.assertNotEmpty(list(out_dir.glob("events_rollout_*.jsonl")))
+    self.assertNotEmpty(list(out_dir.glob("metrics_rollout_*.jsonl")))
+    self.assertIn(("log", True), jsonl_ready_before_otlp)
+    self.assertIn(("metric", True), jsonl_ready_before_otlp)
 
 
 if __name__ == "__main__":

@@ -1633,8 +1633,11 @@ rl_training_config:
         mock.patch.object(
             otel_setup, "setup_metrics", return_value=True
         ) as setup_metrics,
+        mock.patch.object(otel_setup, "shutdown_metrics") as shutdown_metrics,
     ):
       orchestrator.main(argv, _FakeProcessContext(discovery))
+
+    shutdown_metrics.assert_called_once_with()
 
     setup_metrics.assert_called_once_with(
         service_name="tunix-orchestrator",
@@ -1697,12 +1700,15 @@ rl_training_config:
         ),
         mock.patch.object(orchestrator, "create_cluster", return_value=cluster),
         mock.patch.object(otel_setup, "setup_metrics", return_value=False),
+        mock.patch.object(otel_setup, "shutdown_metrics") as shutdown_metrics,
     ):
       # No trainer registers.
       orchestrator.main(
           argv,
           _FakeProcessContext(_FakeDiscovery(["rollout"], config_sha256=sha)),
       )
+
+    shutdown_metrics.assert_not_called()
 
     self.assertEqual(
         cluster.calls, ["bring_up_workers", "run", "shutdown", "monitor.close"]

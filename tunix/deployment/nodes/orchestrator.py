@@ -898,6 +898,7 @@ def _pin_control_plane_to_cpu() -> None:
     jax.config.update("jax_platforms", "cpu")
 
 
+@node_utils.flush_otel_on_exit
 def main(
     argv: list[str], context: runtime_context.ProcessContext | None = None
 ) -> None:

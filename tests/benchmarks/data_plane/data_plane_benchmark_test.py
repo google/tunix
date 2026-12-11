@@ -21,6 +21,7 @@ from collections.abc import Mapping
 import contextlib
 import pathlib
 import pickle
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -33,6 +34,7 @@ from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
 from tunix.deployment.nodes import orchestrator
 from tunix.rl.common import datatypes
+from tunix.rl.common import otel_setup
 from tunix.tests.rl import fault_injection
 
 _BENCH_DIR = pathlib.Path(data_plane_benchmark.__file__).parent
@@ -502,6 +504,49 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
         fake_trainer.total_routed_experts_bytes,
         fake_trainer.fwd_bwd_calls * expected_batch_bytes,
     )
+
+  @parameterized.named_parameters(
+      ("mock_rollout_installed", "rollout", True),
+      ("mock_rollout_skipped", "rollout", False),
+      ("mock_trainer_installed", "trainer", True),
+      ("mock_trainer_skipped", "trainer", False),
+  )
+  def test_mock_node_main_flushes_otel_only_when_installed(
+      self, role: str, installed: bool
+  ):
+    argv = [
+        f"override_config_file={_YAML_PATH}",
+        f"model_config.model_id={_TOKENIZER_DIR}",
+        f"tokenizer_config.tokenizer_path={_TOKENIZER_DIR}",
+        f"cluster_config.artifact_root={self.create_tempdir().full_path}",
+    ]
+    mock_context = mock.MagicMock()
+    with (
+        mock.patch.object(node_utils, "apply_library_env"),
+        mock.patch.object(otel_setup, "setup_metrics", return_value=installed),
+        mock.patch.object(otel_setup, "shutdown_metrics") as mock_shutdown,
+        mock.patch.object(
+            node_utils, "serve_worker", new_callable=mock.AsyncMock
+        ),
+        mock.patch.object(
+            mock_rollout,
+            "build_mock_rollout_worker",
+            return_value=mock.MagicMock(),
+        ),
+        mock.patch.object(
+            mock_trainer,
+            "build_mock_trainer_worker",
+            return_value=(mock.MagicMock(), mock.MagicMock()),
+        ),
+    ):
+      if role == "rollout":
+        mock_rollout.rollout_main(argv, context=mock_context)
+      else:
+        mock_trainer.trainer_main(argv, context=mock_context)
+    if installed:
+      mock_shutdown.assert_called_once_with()
+    else:
+      mock_shutdown.assert_not_called()
 
 
 if __name__ == "__main__":

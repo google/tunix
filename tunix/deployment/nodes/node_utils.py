@@ -24,6 +24,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 import contextlib
+import contextvars
+import functools
 import json
 import logging
 import os
@@ -31,7 +33,7 @@ import pathlib
 import pickle
 import signal
 import sys
-from typing import Final, Literal, TypeAlias, TypedDict, cast
+from typing import Final, Literal, ParamSpec, TypeAlias, TypeVar, TypedDict, cast
 
 import jax
 from jax.experimental import mesh_utils
@@ -454,6 +456,33 @@ def service_port(hp: resolve_config.DistHyperParameters, role: NodeRole) -> int:
   return int(port)
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+# Tracks whether `setup_otel_metrics` installed OTel inside the enclosing
+# `flush_otel_on_exit` scope.
+_OTEL_INSTALLED_IN_SCOPE: contextvars.ContextVar[list[bool] | None] = (
+    contextvars.ContextVar("_OTEL_INSTALLED_IN_SCOPE", default=None)
+)
+
+
+def flush_otel_on_exit(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+  """Flushes and shuts down OTel on exit when `setup_otel_metrics` succeeded."""
+
+  @functools.wraps(fn)
+  def _wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+    installed_in_scope = [False]
+    token = _OTEL_INSTALLED_IN_SCOPE.set(installed_in_scope)
+    try:
+      return fn(*args, **kwargs)
+    finally:
+      _OTEL_INSTALLED_IN_SCOPE.reset(token)
+      if installed_in_scope[0]:
+        otel_setup.shutdown_metrics()
+
+  return _wrapped
+
+
 def setup_otel_metrics(
     hp: resolve_config.DistHyperParameters,
     role: ProcessRole,
@@ -491,6 +520,10 @@ def setup_otel_metrics(
       export_dir=str(otel["export_dir"]),
       jsonl_flush_interval_ms=int(otel["jsonl_flush_interval_ms"]),
   )
+  if installed:
+    scope_flag = _OTEL_INSTALLED_IN_SCOPE.get()
+    if scope_flag is not None:
+      scope_flag[0] = True
   if installed and role == "orchestrator" and otel["dashboard_id"]:
     logging.info(
         "[otel] Dashboard URL (run_id=%s): %s",

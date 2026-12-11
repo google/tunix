@@ -39,6 +39,7 @@ LOCAL_WORKER_ID = "reference-inference-0"
 _REFERENCE_KEY = "reference_model_config"
 
 
+@node_utils.flush_otel_on_exit
 def main(
     argv: list[str], context: context_lib.ProcessContext | None = None
 ) -> None:
