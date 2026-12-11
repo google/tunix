@@ -14,7 +14,7 @@
 
 """Testing and mock data utilities for Trajectory Explorer CLI commands."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import contextlib
 import io
 from typing import Any
@@ -28,11 +28,21 @@ from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 
 
 class TrackingReader(store.TrajectoryReader[trajectory_lib.TrajectoryMetadata]):
-  """Tracks which trajectory IDs were requested via get_trajectories."""
+  """Tracks the trajectory IDs that each read method was asked for.
+
+  Attributes:
+    requested_ids: The IDs of each `get_trajectories` call.
+    metadata_requests: The IDs of each `get_trajectories_metadata` call, None
+      for a call that lists the whole run.
+    metrics_requests: The IDs of each `get_trajectories_metrics` call, None for
+      a call that reads the metrics of the whole run.
+  """
 
   def __init__(self, delegate: store.TrajectoryReader[Any]) -> None:
     self._delegate = delegate
     self.requested_ids: list[list[str]] = []
+    self.metadata_requests: list[list[str] | None] = []
+    self.metrics_requests: list[list[str] | None] = []
 
   def get_trajectories_metadata(
       self,
@@ -40,6 +50,9 @@ class TrackingReader(store.TrajectoryReader[trajectory_lib.TrajectoryMetadata]):
       *,
       ignore_missing: bool = False,
   ) -> dict[str, trajectory_lib.TrajectoryMetadata]:
+    self.metadata_requests.append(
+        None if trajectory_ids is None else list(trajectory_ids)
+    )
     return self._delegate.get_trajectories_metadata(
         trajectory_ids, ignore_missing=ignore_missing
     )
@@ -60,12 +73,16 @@ class TrackingReader(store.TrajectoryReader[trajectory_lib.TrajectoryMetadata]):
       self,
       trajectory_ids: Sequence[str] | None = None,
   ) -> dict[str, trajectory_lib.TrajectoryMetrics]:
+    self.metrics_requests.append(
+        None if trajectory_ids is None else list(trajectory_ids)
+    )
     return self._delegate.get_trajectories_metrics(trajectory_ids)
 
 
 def create_store(
     prefill: bool = True,
     trajectories: Sequence[trajectory_lib.Trajectory] | None = None,
+    metrics: Mapping[str, trajectory_lib.TrajectoryMetrics] | None = None,
 ) -> in_memory_store.InMemoryTrajectoryStore[trajectory_lib.TrajectoryMetadata]:
   """Creates an in-memory trajectory store optionally pre-populated with test fixtures.
 
@@ -74,6 +91,7 @@ def create_store(
       `trajectory_testing.TRAJECTORY_1` and `trajectory_testing.TRAJECTORY_2`.
     trajectories: Optional explicit sequence of trajectories to populate into
       the store instead of the default fixtures.
+    metrics: Optional metrics to record, by trajectory ID.
 
   Returns:
     An initialized InMemoryTrajectoryStore instance.
@@ -93,6 +111,9 @@ def create_store(
       else:
         for step in traj.steps:
           mem_store.add_step(step, meta)
+  if metrics is not None:
+    for trajectory_id, trajectory_metrics in metrics.items():
+      mem_store.update_metrics(trajectory_id, trajectory_metrics)
   return mem_store
 
 

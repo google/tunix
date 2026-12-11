@@ -14,11 +14,12 @@
 
 """Unit tests for ShowCommand execution."""
 
+from collections.abc import Sequence
 import contextlib
 import io
 import json
 import textwrap
-from typing import Any
+from typing import Any, ClassVar
 
 from absl.testing import absltest
 from tunix.trajectory import trajectory as trajectory_lib
@@ -67,7 +68,6 @@ class ShowTest(absltest.TestCase):
     self.assertEqual(exit_code, 0)
     expected = textwrap.dedent("""\
         Trajectory traj_1002
-        Session: -
         Agent: agent_v2 2.0
         Status: -
         Reward: -
@@ -245,14 +245,18 @@ class ShowTest(absltest.TestCase):
     )
     self.assertEqual(exit_code, 0)
     header = out.split("\n\n", maxsplit=1)[0].splitlines()
-    # `masked_out` is a hidden column.
+    # `TunixDiagnostics.format_show_header` picks its own lines (not
+    # `masked_out`).
     self.assertEqual(
-        header[-4:],
+        header[-7:],
         [
             "Tokens: 150 (100+50)",
+            "prompt_id: p_1",
+            "group_index: 2",
             "valid: True",
             "logp_mean: -0.35",
             "logp_min: -0.5",
+            "logp_finite: 2/2",
         ],
     )
 
@@ -433,6 +437,175 @@ class ShowTest(absltest.TestCase):
             " one ID",
             stderr.getvalue(),
         )
+
+
+# 7 valid rollouts with rewards 1, 1, 0, 0, 1, 0 and 0, then a masked-out one.
+_PROMPT_GROUP = trajectory_testing.TUNIX_PROMPT_GROUP
+_PROMPT_GROUP_STATS = "valid_mean 0.429, valid_std 0.535, valid 7/8"
+
+
+class _EvalMetadata(trajectory_lib.TrajectoryMetadata):
+  """A hypothetical evaluation schema."""
+
+  EXTENSIONS_KEY: ClassVar[str] = "_acme_eval_extensions"
+
+
+class _OneGroupDiagnostics(schema_diagnostics.SchemaDiagnostics[_EvalMetadata]):
+  """Puts every trajectory, whatever its schema, in one group."""
+
+  COLUMN_DTYPES = {}
+
+  def group_key(
+      self, metadata: trajectory_lib.TrajectoryMetadata
+  ) -> str | None:
+    del metadata  # Unused.
+    return "all"
+
+
+class ShowGroupTest(absltest.TestCase):
+  """Tests `show --show_group` on a prompt group of 8 rollouts."""
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.reader = testing.TrackingReader(
+        testing.create_store(trajectories=_PROMPT_GROUP)
+    )
+
+  def _show(
+      self,
+      *trajectory_ids: str,
+      show_group: bool = True,
+      output_json: bool = False,
+      diagnostics: Sequence[
+          schema_diagnostics.SchemaDiagnostics[Any]
+      ] = _TUNIX_DIAGNOSTICS,
+  ) -> str:
+    """Returns the output of `show` on `trajectory_ids` from `self.reader`."""
+    exit_code, out = testing.execute_command(
+        show.ShowCommand(
+            trajectory_id=list(trajectory_ids), show_group=show_group
+        ),
+        self.reader,
+        output_json=output_json,
+        diagnostics=diagnostics,
+    )
+    self.assertEqual(exit_code, 0)
+    return out
+
+  def test_the_group_line_ends_the_header(self) -> None:
+    out = self._show("traj_p1_g0")
+
+    header = out.split("\n\n", maxsplit=1)[0].splitlines()
+    self.assertEqual(
+        header[-2:],
+        [
+            "logp_finite: 2/2",
+            (
+                "advantage: 1.07 (grpo preview; prompt group"
+                f" {_PROMPT_GROUP_STATS})"
+            ),
+        ],
+    )
+    # The run is listed once, then the rest of the group is loaded.
+    self.assertEqual(self.reader.metadata_requests, [None])
+    self.assertEqual(
+        self.reader.requested_ids,
+        [["traj_p1_g0"], [f"traj_p1_g{i}" for i in range(1, 8)]],
+    )
+    self.assertEqual(self.reader.metrics_requests, [["traj_p1_g0"]])
+
+  def test_json_output_carries_the_group_summary(self) -> None:
+    group = json.loads(self._show("traj_p1_g0", output_json=True))["group"]
+
+    self.assertEqual(list(group), ["tunix"])
+    self.assertEqual(group["tunix"]["advantage_source"], "grpo_preview")
+    self.assertAlmostEqual(group["tunix"]["advantage"], 1.069, places=3)
+
+  def test_without_the_flag_only_the_trajectory_is_read(self) -> None:
+    out = self._show("traj_p1_g0", show_group=False)
+    json_out = self._show("traj_p1_g0", show_group=False, output_json=True)
+
+    self.assertNotIn("advantage:", out)
+    self.assertNotIn("group", json.loads(json_out))
+    self.assertEqual(self.reader.requested_ids, [["traj_p1_g0"]] * 2)
+    self.assertEmpty(self.reader.metadata_requests)
+    self.assertEmpty(self.reader.metrics_requests)
+
+  def test_a_recorded_advantage_comes_from_the_store(self) -> None:
+    self.reader = testing.TrackingReader(
+        testing.create_store(
+            trajectories=_PROMPT_GROUP,
+            metrics={
+                "traj_p1_g0": trajectory_lib.TrajectoryMetrics(
+                    extra={"advantage": 0.5}
+                )
+            },
+        )
+    )
+
+    out = self._show("traj_p1_g0")
+
+    self.assertIn(
+        "\nadvantage: 0.5 (recorded by trainer; prompt group"
+        f" {_PROMPT_GROUP_STATS})\n",
+        out,
+    )
+
+  def test_shown_rollouts_of_a_group_share_its_reads(self) -> None:
+    out = self._show("traj_p1_g2", "traj_p1_g0")
+
+    self.assertEqual(self.reader.metadata_requests, [None])
+    self.assertEqual(
+        self.reader.requested_ids,
+        [
+            ["traj_p1_g2", "traj_p1_g0"],
+            ["traj_p1_g1", *(f"traj_p1_g{i}" for i in range(3, 8))],
+        ],
+    )
+    first, second = out.split("=" * 80)
+    self.assertIn("\nadvantage: -0.802 (grpo preview;", first)
+    self.assertIn("\nadvantage: 1.07 (grpo preview;", second)
+
+  def test_trajectories_in_no_group_read_nothing_more(self) -> None:
+    ungrouped = _PROMPT_GROUP[0].model_copy(
+        update={"trajectory_id": "ungrouped", "prompt_id": None}
+    )
+
+    # A rollout without a prompt, and a trajectory of another schema.
+    for trajectory in (ungrouped, trajectory_testing.TRAJECTORY_2):
+      with self.subTest(trajectory_id=trajectory.trajectory_id):
+        self.reader = testing.TrackingReader(
+            testing.create_store(trajectories=[trajectory])
+        )
+
+        out = self._show(_trajectory_id(trajectory))
+        json_out = self._show(_trajectory_id(trajectory), output_json=True)
+
+        self.assertNotIn("advantage:", out)
+        self.assertEqual(json.loads(json_out)["group"], {})
+        self.assertEmpty(self.reader.metadata_requests)
+        self.assertEmpty(self.reader.metrics_requests)
+
+  def test_only_the_diagnostics_that_define_the_group_summarize_it(
+      self,
+  ) -> None:
+    ungrouped = _PROMPT_GROUP[0].model_copy(
+        update={"trajectory_id": "ungrouped", "prompt_id": None}
+    )
+    self.reader = testing.TrackingReader(
+        testing.create_store(trajectories=[*_PROMPT_GROUP, ungrouped])
+    )
+
+    # The first diagnostics puts every trajectory in one group, which the
+    # Tunix diagnostics, grouping rollouts by prompt, don't summarize.
+    json_out = self._show(
+        "ungrouped",
+        "traj_p1_g0",
+        output_json=True,
+        diagnostics=(_OneGroupDiagnostics(), *_TUNIX_DIAGNOSTICS),
+    )
+
+    self.assertEqual([p["group"] for p in json.loads(json_out)], [{}, {}])
 
 
 class TruncateToLineTest(absltest.TestCase):

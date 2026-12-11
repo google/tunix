@@ -82,6 +82,13 @@ class ParseConditionsTest(parameterized.TestCase):
       ("hidden_column", "masked_out=TRUE", "tunix__masked_out", "=", True),
       ("boolean_false", "valid=False", "tunix__valid", "=", False),
       ("nullable_integer", "nonfinite_logp>0", "tunix__nonfinite_logp", ">", 0),
+      (
+          "repeat_tool_calls",
+          "num_repeat_tool_calls>0",
+          "num_repeat_tool_calls",
+          ">",
+          0,
+      ),
       ("negative_float", "logp_min<-1", "tunix__logp_min", "<", -1.0),
       (
           "largest_int64",
@@ -168,7 +175,8 @@ class ParseConditionsTest(parameterized.TestCase):
     with self.assertRaisesRegex(
         conditions.ConditionError,
         "invalid condition 'reward<=0': unknown column 'reward'; available"
-        " columns: trajectory_id, .*, num_tool_calls, masked_out, prompt_id,",
+        " columns: trajectory_id, .*, num_repeat_tool_calls, masked_out,"
+        " prompt_id,",
     ) as raised:
       conditions.parse_conditions(["reward<=0"], diagnostics)
     # Listed once, although both diagnostics have a `prompt_id` column.
