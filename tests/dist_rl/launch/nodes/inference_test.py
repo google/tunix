@@ -19,12 +19,12 @@ from unittest import mock
 
 from absl.testing import absltest
 from jax.sharding import Mesh
-from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import inference
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.worker import inference_worker as exp_inference_worker
 from tunix.models import automodel
+from tunix.rl.common import otel_setup
 from tunix.rl.inference import inference_worker as rl_inference_worker
 
 

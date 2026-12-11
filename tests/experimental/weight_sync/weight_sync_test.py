@@ -17,9 +17,9 @@
 from unittest import mock
 
 from absl.testing import absltest
-from tunix.dist_rl.weight_sync import raiden_synchronizer
-from tunix.dist_rl.weight_sync import weight_sync as dist_weight_sync
 from tunix.experimental.weight_sync import weight_sync as exp_weight_sync
+from tunix.rl.weight_sync import raiden_synchronizer
+from tunix.rl.weight_sync import weight_sync as dist_weight_sync
 
 
 class ExperimentalWeightSyncShimTest(absltest.TestCase):

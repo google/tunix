@@ -25,12 +25,12 @@ from typing import cast
 import jax
 from tunix.benchmarks.data_plane import data_plane_benchmark
 from tunix.common import datatypes as common_datatypes
-from tunix.dist_rl.common import timeouts
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.worker import rollout_worker
 from tunix.generate import tokenizer_adapter as tokenizer_adapter_lib
+from tunix.rl.common import timeouts
 from tunix.rl.agentic.parser.chat_template_parser import (
     parser as chat_parser_lib,
 )

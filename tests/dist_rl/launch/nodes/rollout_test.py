@@ -27,21 +27,21 @@ from unittest import mock
 
 from absl.testing import absltest
 import jax.numpy as jnp
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import execution_target
-from tunix.dist_rl.common import gcs_cache
-from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import rollout
-from tunix.dist_rl.rollout import inprocess_vllm_sampler
-from tunix.dist_rl.rollout import vanilla_sampler
-from tunix.dist_rl.rollout import vllm_sampler
-from tunix.dist_rl.weight_sync import weight_sync as weight_sync_lib
 from tunix.dist_rl.worker import rollout_worker
 from tunix.generate import mappings as mappings_lib
 from tunix.models import automodel
 from tunix.rl.agentic.parser.chat_template_parser import parser
+from tunix.rl.common import datatypes
+from tunix.rl.common import execution_target
+from tunix.rl.common import gcs_cache
+from tunix.rl.common import otel_setup
+from tunix.rl.rollout import inprocess_vllm_sampler
+from tunix.rl.rollout import vanilla_sampler
+from tunix.rl.rollout import vllm_sampler
+from tunix.rl.weight_sync import weight_sync as weight_sync_lib
 from tunix.tests.rl import test_utils as mocks
 from tunix.utils import maxtext_utils
 
@@ -1007,7 +1007,7 @@ class SamplerTest(absltest.TestCase):
                 rollout.node_utils, "create_mesh", return_value=mock.sentinel.m
             ),
             mock.patch(
-                "tunix.dist_rl.rollout.inprocess_vllm_sampler."
+                "tunix.rl.rollout.inprocess_vllm_sampler."
                 "InprocessVllmSampler"
             ) as mock_sampler_cls,
         ):

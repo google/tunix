@@ -44,11 +44,11 @@ from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
-from tunix.dist_rl.train import abstract_trainer
-from tunix.dist_rl.train import peft_trainer_v2
-from tunix.dist_rl.weight_sync import fs_synchronizer
 from tunix.dist_rl.worker import trainer_worker
 from tunix.models import automodel
+from tunix.rl.train import abstract_trainer
+from tunix.rl.train import peft_trainer_v2
+from tunix.rl.weight_sync import fs_synchronizer
 from tunix.utils import maxtext_utils
 
 LOCAL_WORKER_ID = "trainer-0"

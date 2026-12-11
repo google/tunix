@@ -129,6 +129,16 @@ def _dry_run_jobsets(stdout: str) -> dict[str, Any]:
   return jobsets
 
 
+def _dry_run_manifests_by_kind(stdout: str) -> dict[str, Any]:
+  """Returns the manifests of an `otel --dry-run`, keyed by `kind`."""
+  manifests = {}
+  for section in stdout.split("\n---\n")[1:]:
+    for doc in yaml.safe_load_all(section):
+      if doc:
+        manifests[doc["kind"]] = doc
+  return manifests
+
+
 def _pod_specs(jobset: Any) -> list[Any]:
   """Returns the pod spec of every replicated job of a JobSet manifest."""
   return [
@@ -957,8 +967,10 @@ class LaunchScriptsTest(absltest.TestCase):
         "cluster_config.k8s.preemptible=true",
         "cluster_config.k8s.priority_class=rl-high",
         "cluster_config.k8s.service_account=rl-sa",
+        "cluster_config.k8s.otel_service_account=otel-collector",
         "cluster_config.k8s.termination_grace_seconds=120",
         "cluster_config.k8s.kueue_queue_name=rl-queue",
+        "cluster_config.k8s.otel_kueue_queue_name=default",
         "cluster_config.k8s.cpu_nodepool=cpu-np",
         "cluster_config.roles.orchestrator.memory.request=64Gi",
         "cluster_config.k8s.head_excluded_nodepools=[cpu-np,sandbox-pool]",
@@ -1246,12 +1258,13 @@ class LaunchScriptsTest(absltest.TestCase):
         " --from-file=otel-collector.yaml=",
         res.stdout,
     )
-    manifests = {}
-    for section in res.stdout.split("\n---\n")[1:]:
-      for doc in yaml.safe_load_all(section):
-        if doc:
-          manifests[doc["kind"]] = doc
+    manifests = _dry_run_manifests_by_kind(res.stdout)
     self.assertEqual(set(manifests), {"Deployment", "Service"})
+    deployment = manifests["Deployment"]
+    self.assertNotIn(
+        "serviceAccountName", deployment["spec"]["template"]["spec"]
+    )
+    self.assertEqual(deployment["metadata"]["labels"], {"app": "testuser-otel"})
     service = manifests["Service"]
     self.assertEqual(service["metadata"]["name"], "testuser-otel")
     self.assertEqual(service["spec"]["ports"][0]["port"], 4318)
@@ -1277,6 +1290,75 @@ class LaunchScriptsTest(absltest.TestCase):
     )
     self.assertNotEqual(res.returncode, 0)
     self.assertIn("OTEL_PORT", res.stderr)
+
+  def test_otel_collector_sa_and_kueue_queue_dry_run(self):
+    k8s = ["cluster_config.target=k8s", "agentic_grpo_config.beta=0.0"]
+
+    # 1. Backward-compatible fallback: collector reuses `service_account` when
+    # `otel_service_account` is empty, and does NOT inherit `kueue_queue_name`
+    # (which may be a TPU-only LocalQueue).
+    res = self._run_launch(
+        [
+            "otel",
+            "--dry-run",
+            *k8s,
+            "cluster_config.k8s.service_account=xpk-sa",
+            "cluster_config.k8s.kueue_queue_name=multislice-queue",
+        ],
+        task=False,
+    )
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    dep = _dry_run_manifests_by_kind(res.stdout)["Deployment"]
+    self.assertEqual(
+        dep["spec"]["template"]["spec"]["serviceAccountName"], "xpk-sa"
+    )
+    self.assertEqual(dep["metadata"]["labels"], {"app": "testuser-otel"})
+
+    # 2. Dedicated collector SA + Kueue queue on Deployment only (not Service).
+    res = self._run_launch(
+        [
+            "otel",
+            "--dry-run",
+            *k8s,
+            "cluster_config.k8s.namespace=priority-dev",
+            "cluster_config.k8s.service_account=xpk-sa",
+            "cluster_config.k8s.kueue_queue_name=multislice-queue",
+            "cluster_config.k8s.otel_service_account=otel-collector",
+            "cluster_config.k8s.otel_kueue_queue_name=default",
+        ],
+        task=False,
+    )
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    manifests = _dry_run_manifests_by_kind(res.stdout)
+    dep = manifests["Deployment"]
+    self.assertEqual(
+        dep["spec"]["template"]["spec"]["serviceAccountName"], "otel-collector"
+    )
+    self.assertEqual(
+        dep["metadata"]["labels"],
+        {"app": "testuser-otel", "kueue.x-k8s.io/queue-name": "default"},
+    )
+    self.assertEqual(
+        manifests["Service"]["metadata"]["labels"], {"app": "testuser-otel"}
+    )
+
+    # 3. Explicit `otel_service_account=default` overrides `service_account` on
+    # the collector pod.
+    res = self._run_launch(
+        [
+            "otel",
+            "--dry-run",
+            *k8s,
+            "cluster_config.k8s.service_account=xpk-sa",
+            "cluster_config.k8s.otel_service_account=default",
+        ],
+        task=False,
+    )
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    dep = _dry_run_manifests_by_kind(res.stdout)["Deployment"]
+    self.assertEqual(
+        dep["spec"]["template"]["spec"]["serviceAccountName"], "default"
+    )
 
   def test_k8s_ensures_and_logs_otel_dashboard_url(self):
     bin_dir = pathlib.Path(self.create_tempdir().full_path)

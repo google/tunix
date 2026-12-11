@@ -28,9 +28,6 @@ from etils import epath
 from opentelemetry import metrics as otel_api
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk.metrics import export as sdk_export
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import otel_metrics
-from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.orchestrator import distributed_rl_engine
 from tunix.dist_rl.orchestrator import fault_tolerance_manager
 from tunix.dist_rl.orchestrator import health_monitor
@@ -38,11 +35,14 @@ from tunix.dist_rl.orchestrator import orchestrator
 from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
 from tunix.rl.algo import algorithm_config
+from tunix.rl.common import datatypes
+from tunix.rl.common import otel_metrics
+from tunix.rl.common import otel_registry
+from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import worker_registry_testing
 from tunix.trajectory import file_store

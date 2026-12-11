@@ -18,7 +18,7 @@ import asyncio
 import threading
 from typing import Any
 
-from tunix.dist_rl.common import datatypes
+from tunix.rl.common import datatypes
 
 WorkerState = datatypes.WorkerState
 

@@ -21,12 +21,12 @@ from unittest import mock
 from absl.testing import absltest
 import numpy as np
 import tensorflow_datasets as tfds
-from tunix.dist_rl.common import registry
 from tunix.dist_rl.examples.math_gsm8k_dist import gsm8k
 from tunix.dist_rl.examples.math_gsm8k_dist import gsm8k_rewards
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import orchestrator
-from tunix.dist_rl.weight_sync import weight_sync_coordinator
+from tunix.rl.common import registry
+from tunix.rl.weight_sync import weight_sync_coordinator
 
 _GSM8K_YAML = pathlib.Path(gsm8k.__file__).parent / "gsm8k.yaml"
 _GSM8K_MODULE = "tunix.dist_rl.examples.math_gsm8k_dist.gsm8k"

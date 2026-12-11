@@ -21,8 +21,8 @@ import subprocess
 from unittest import mock
 
 from absl.testing import absltest
-from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.distributed.deployment import otel_dashboard
+from tunix.rl.common import otel_registry
 
 
 def _xy_widgets(dashboard: dict[str, object]) -> list[dict[str, object]]:

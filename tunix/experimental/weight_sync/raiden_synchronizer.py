@@ -20,7 +20,7 @@
 # while the `sys.modules` alias preserves runtime module identity and
 # `mock.patch` compatibility across `tunix.experimental` and `tunix.dist_rl`.
 import sys
-from tunix.dist_rl.weight_sync import raiden_synchronizer as _raiden_synchronizer
-from tunix.dist_rl.weight_sync.raiden_synchronizer import *  # pylint: disable=wildcard-import,unused-wildcard-import
+from tunix.rl.weight_sync import raiden_synchronizer as _raiden_synchronizer
+from tunix.rl.weight_sync.raiden_synchronizer import *  # pylint: disable=wildcard-import,unused-wildcard-import
 
 sys.modules[__name__] = _raiden_synchronizer

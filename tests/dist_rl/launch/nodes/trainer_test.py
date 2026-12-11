@@ -27,14 +27,14 @@ from jax.sharding import Mesh
 import omegaconf
 from orbax.checkpoint import v1 as ocp_v1
 from tunix.cli import config as cli_config
-from tunix.dist_rl.common import execution_target
-from tunix.dist_rl.common import otel_setup
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import trainer
-from tunix.dist_rl.train import peft_trainer_v2
-from tunix.dist_rl.weight_sync import fs_synchronizer
 from tunix.dist_rl.worker import trainer_worker
+from tunix.rl.common import execution_target
+from tunix.rl.common import otel_setup
+from tunix.rl.train import peft_trainer_v2
+from tunix.rl.weight_sync import fs_synchronizer
 from tunix.sft import checkpoint_options
 from tunix.utils import maxtext_utils
 
@@ -339,7 +339,7 @@ class TrainerMainTest(absltest.TestCase):
             "tunix.experimental.weight_sync.raiden_synchronizer"
         ),
         importlib.import_module(
-            "tunix.dist_rl.weight_sync.raiden_synchronizer"
+            "tunix.rl.weight_sync.raiden_synchronizer"
         ),
     )
 
