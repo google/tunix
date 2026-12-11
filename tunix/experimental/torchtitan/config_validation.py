@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import math
+
 from tunix.common import datatypes as common_datatypes
 from tunix.deployment.launch import resolve_config
 from tunix.rl.common import execution_target
@@ -71,34 +73,34 @@ def validate_torchtitan_config(hp: resolve_config.DistHyperParameters) -> None:
         " (execution_targets.trainer='torch:tpu')."
     )
 
-  batch_size = int(hp.config["batch_size"])
-  mini_batch = int(rl_train["mini_batch_size"])
   grpo_cfg = hp.config_mapping("agentic_grpo_config")
   if bool(grpo_cfg["score_centering"]):
     raise ValueError(
         "TorchTitan trainer (execution_targets.trainer='torch:tpu') does not"
         " yet support agentic_grpo_config.score_centering=True."
     )
-  if int(grpo_cfg["num_iterations"]) == 1 and mini_batch >= batch_size:
+  if grpo_cfg["sampler_is"] not in (None, "token"):
     raise ValueError(
-        "TorchTitan trainer does not yet support fused in-loss"
-        " sampler-trainer agreement (triggered when"
-        f" rl_training_config.mini_batch_size ({mini_batch}) >="
-        f" batch_size ({batch_size}) with"
-        " agentic_grpo_config.num_iterations=1); set"
-        " rl_training_config.mini_batch_size < batch_size."
+        "TorchTitan trainer (execution_targets.trainer='torch:tpu') only"
+        " supports agentic_grpo_config.sampler_is in (None, 'token'), got"
+        f" {grpo_cfg['sampler_is']!r}."
     )
-
+  if grpo_cfg["sampler_is_threshold"] is not None:
+    thresh = float(grpo_cfg["sampler_is_threshold"])
+    if not math.isfinite(thresh) or thresh <= 0:
+      raise ValueError(
+          "TorchTitan trainer (execution_targets.trainer='torch:tpu') requires"
+          " agentic_grpo_config.sampler_is_threshold > 0 and finite when set,"
+          f" got {grpo_cfg['sampler_is_threshold']!r}."
+      )
   if (
-      grpo_cfg["sampler_is"] is not None
-      or grpo_cfg["sampler_rs"] is not None
+      grpo_cfg["sampler_rs"] is not None
       or grpo_cfg["sampler_rs_min"] is not None
       or grpo_cfg["sampler_rs_max"] is not None
   ):
     raise ValueError(
         "TorchTitan trainer (execution_targets.trainer='torch:tpu') does not"
-        " yet support agentic_grpo_config.sampler_is or sampler_rs (got"
-        f" sampler_is={grpo_cfg['sampler_is']!r},"
+        " yet support agentic_grpo_config.sampler_rs (got"
         f" sampler_rs={grpo_cfg['sampler_rs']!r},"
         f" sampler_rs_min={grpo_cfg['sampler_rs_min']!r},"
         f" sampler_rs_max={grpo_cfg['sampler_rs_max']!r})."
