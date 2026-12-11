@@ -672,6 +672,11 @@ def _vllm_passthrough_kwargs(
     # `RolloutWorkerOtelMetrics` can export live queue, KV cache, and decode
     # token metrics; explicit `vllm_config.engine_kwargs` can still opt out.
     kwargs["disable_log_stats"] = False
+  if bool(hp.config_mapping("opd_config")["enabled"]):
+    # OPD's sampled-token estimator needs the student's full distribution, so
+    # ignore the checkpoint's generation_config.json sampling defaults (e.g.
+    # min_p, repetition_penalty).
+    kwargs["generation_config"] = "vllm"
   kwargs.update(_vllm_engine_kwargs(hp))
   return kwargs
 

@@ -53,6 +53,9 @@ from tunix.rl.common import env_utils
 from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
 from tunix.rl.common import otel_setup
+from tunix.rl.distillation import on_policy
+from tunix.rl.distillation import teacher
+from tunix.rl.distillation import teacher_engines
 
 LAUNCH_DIR = pathlib.Path(__file__).parent
 REPO_ROOT = LAUNCH_DIR.parents[2]
@@ -1928,6 +1931,7 @@ def _validate_dist_invariants(
   _validate_rollout_weights(hp)
   _validate_library_settings(hp)
   _validate_score_centering_settings(hp)
+  _validate_opd_config(hp)
   if grpo["reward_mode"] == "reward_fn" and not hp.config["reward_functions"]:
     raise ValueError(
         "agentic_grpo_config.reward_mode='reward_fn' needs at least one entry"
@@ -1962,6 +1966,135 @@ def _validate_dist_invariants(
           f" ({trajectories}) must be divisible by"
           f" rl_training_config.train_micro_batch_size ({micro_batch})."
       )
+
+
+def _validate_opd_config(hp: cli_config.HyperParameters) -> None:
+  """Checks the cross-section and range settings that OPD requires."""
+  opd = hp.config_mapping("opd_config")
+  teacher_url = opd["teacher_url"]
+  if not isinstance(teacher_url, str):
+    raise TypeError(
+        "opd_config.teacher_url must be a string, got"
+        f" {type(teacher_url).__name__}."
+    )
+  has_teacher_url = bool(teacher_url.strip())
+  if has_teacher_url:
+    # Checked even when OPD is off: every node logs the resolved config, so a
+    # URL with credentials, query strings, or fragments must not get that far.
+    try:
+      teacher.validate_teacher_url(teacher_url)
+    except ValueError as exc:
+      raise ValueError(f"Invalid opd_config.teacher_url: {exc}") from exc
+  teacher_tokenizer_path = opd["teacher_tokenizer_path"]
+  if not isinstance(teacher_tokenizer_path, str):
+    raise TypeError(
+        "opd_config.teacher_tokenizer_path must be a string, got"
+        f" {type(teacher_tokenizer_path).__name__}."
+    )
+  enabled = opd["enabled"]
+  if not isinstance(enabled, bool):
+    raise TypeError(f"opd_config.enabled must be a bool, got {enabled!r}.")
+  if not enabled:
+    return
+  _check_choice(
+      "opd_config.teacher_engine",
+      opd["teacher_engine"],
+      teacher_engines.SUPPORTED_TEACHER_ENGINES,
+  )
+  for key in ("coefficient", "task_reward_coefficient"):
+    value = opd[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+      raise TypeError(f"opd_config.{key} must be a number, got {value!r}.")
+  opd_cfg = on_policy.OnPolicyDistillationConfig(
+      coefficient=float(opd["coefficient"]),
+      task_reward_coefficient=float(opd["task_reward_coefficient"]),
+  )
+  timeout = opd["timeout_seconds"]
+  if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+    raise TypeError(
+        f"opd_config.timeout_seconds must be a number, got {timeout!r}."
+    )
+  if not math.isfinite(timeout) or timeout <= 0:
+    raise ValueError(
+        "opd_config.timeout_seconds must be finite and positive, got"
+        f" {timeout!r}."
+    )
+  max_concurrency = opd["max_concurrency"]
+  if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int):
+    raise TypeError(
+        f"opd_config.max_concurrency must be an int, got {max_concurrency!r}."
+    )
+  if max_concurrency <= 0:
+    raise ValueError(
+        f"opd_config.max_concurrency must be positive, got {max_concurrency!r}."
+    )
+  rollout = hp.config_mapping("rollout_config")
+  grpo = hp.config_mapping("agentic_grpo_config")
+  weight_sync = hp.config_mapping("weight_sync_config")
+  rl_train = hp.config_mapping("rl_training_config")
+  vllm_engine_kwargs = hp.config_mapping("vllm_config")["engine_kwargs"]
+  conflicting_gen_cfg = isinstance(vllm_engine_kwargs, Mapping) and (
+      (
+          "generation_config" in vllm_engine_kwargs
+          and vllm_engine_kwargs["generation_config"] != "vllm"
+      )
+      or bool(vllm_engine_kwargs.get("override_generation_config"))
+  )
+  top_p = rollout["top_p"]
+  top_k = rollout["top_k"]
+  unfiltered_truncation = (
+      not isinstance(top_p, bool)
+      and not isinstance(top_k, bool)
+      and isinstance(top_p, (int, float))
+      and isinstance(top_k, int)
+      and float(top_p) == 1.0
+      and int(top_k) in (-1, 0)
+  )
+  off_policy_steps = grpo["off_policy_steps"]
+  if not _is_int(off_policy_steps):
+    raise TypeError(
+        "agentic_grpo_config.off_policy_steps must be an int, got"
+        f" {off_policy_steps!r}."
+    )
+  unmet = on_policy.unmet_opd_requirements(
+      opd_cfg,
+      loss_algo=str(grpo["loss_algo"]),
+      score_centering=bool(grpo["score_centering"]),
+      rollout_temperature=rollout["temperature"],
+      use_rollout_logps=bool(grpo["use_rollout_logps"]),
+      max_staleness=int(off_policy_steps),
+      num_iterations=int(grpo["num_iterations"]),
+      batch_size=int(hp.config["batch_size"]),
+      mini_batch_size=int(rl_train["mini_batch_size"]),
+      drop_zero_variance_groups=bool(grpo["drop_zero_variance_groups"]),
+  )
+  launcher_requirements = {
+      # The sampled-token estimator needs the student's full distribution.
+      "rollout_config.top_p=1.0 and top_k=-1": unfiltered_truncation,
+      "rollout_engine='inprocess_vllm'": (
+          hp.config["rollout_engine"] == "inprocess_vllm"
+      ),
+      "weight_sync_config.in_flight_weight_updates=false": not weight_sync[
+          "in_flight_weight_updates"
+      ],
+      "no vllm_config.engine_kwargs generation_config override": (
+          not conflicting_gen_cfg
+      ),
+  }
+  if opd_cfg.coefficient > 0:
+    launcher_requirements |= {
+        "a non-empty opd_config.teacher_url": has_teacher_url,
+        "a non-empty opd_config.teacher_tokenizer_path": bool(
+            teacher_tokenizer_path.strip()
+        ),
+        # OPD is currently validated with Raiden weight sync only.
+        "weight_sync_config.mode='raiden'": (
+            weight_sync["mode"] == common_datatypes.WeightSyncMode.RAIDEN.value
+        ),
+    }
+  unmet.extend(name for name, met in launcher_requirements.items() if not met)
+  if unmet:
+    raise ValueError(f"opd_config.enabled requires {'; '.join(unmet)}.")
 
 
 def _validate_maxtext_pairing(
@@ -2722,8 +2855,8 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   An evaluation runs the orchestrator and the rollout workers only, so the
   settings that need a trainer or a reference worker are resolved away: weight
   sync is off (including `in_flight_weight_updates`), no reference inference
-  worker runs, and the training-only rollout settings (router replay, the
-  overlong filter) are off. The rollout workers sample at
+  worker runs, and the training-only settings (router replay, the overlong
+  filter, on-policy distillation) are off. The rollout workers sample at
   `eval_config.temperature`, and serve the checkpoint they load at startup
   (`eval_config.checkpoint_dir`/`checkpoint_step` or unscanned
   `maxtext_config.load_parameters_path`) or the weights they start with.
@@ -2805,6 +2938,8 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   # which would zero the masks of truncated attempts so they score 0.
   vllm["return_routed_experts"] = False
   _mutable_section(hp, "agentic_grpo_config")["overlong_filter"] = False
+  # An evaluation contacts no OPD teacher and samples like any other run.
+  _mutable_section(hp, "opd_config")["enabled"] = False
   weight_sync = _mutable_section(hp, "weight_sync_config")
   weight_sync["mode"] = common_datatypes.WeightSyncMode.NONE.value
   # No weight updates run in eval; keep `partial_rollout` off so eval checkpoint

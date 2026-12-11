@@ -506,6 +506,18 @@ class RolloutConfigPlumbingTest(absltest.TestCase):
         ).return_logprobs
     )
 
+  def test_opd_ignores_generation_config_sampling_defaults(self):
+    self.assertNotIn(
+        "generation_config",
+        _inprocess_vllm_rollout_config().rollout_vllm_kwargs,
+    )
+    self.assertEqual(
+        _inprocess_vllm_rollout_config(
+            "opd_config.enabled=true", "opd_config.coefficient=0.0"
+        ).rollout_vllm_kwargs["generation_config"],
+        "vllm",
+    )
+
   def test_defaults_disable_top_k(self):
     config = _rollout_config()
     self.assertEqual(config.top_k, -1)

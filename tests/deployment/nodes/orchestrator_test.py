@@ -37,10 +37,14 @@ from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
 from tunix.deployment.nodes import orchestrator
 from tunix.deployment.runtime import context as runtime_context
+from tunix.rl import rl_program
 from tunix.rl.algo import reward_manager
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_setup
 from tunix.rl.common import timeouts
+from tunix.rl.distillation import on_policy
+from tunix.rl.distillation import teacher
+from tunix.rl.distillation import teacher_engines
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import eval_program
 from tunix.rl.infra.orchestrator import health_monitor
@@ -48,7 +52,6 @@ from tunix.rl.infra.orchestrator import orchestrator as cluster_orchestrator
 from tunix.rl.infra.orchestrator import rl_engine_interface
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
-from tunix.rl import rl_program
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.sft import metrics_logger as metrics_logger_lib
 
@@ -1125,6 +1128,70 @@ class LoadPromptItemsContextTest(absltest.TestCase):
       orchestrator.load_prompt_items_context(_config(f"data_module={name}"))
 
 
+class BuildOPDTest(absltest.TestCase):
+
+  def test_disabled_or_zero_coefficient_builds_no_teacher(self):
+    zero_coefficient = (
+        "opd_config.enabled=true",
+        "opd_config.coefficient=0.0",
+        "opd_config.task_reward_coefficient=1.0",
+    )
+    with mock.patch.object(
+        teacher, "TeacherScorerClient", autospec=True
+    ) as scorer_cls:
+      disabled = orchestrator.build_opd(_config(), mock.Mock())
+      task_only = orchestrator.build_opd(
+          _config(*zero_coefficient), mock.Mock()
+      )
+    self.assertEqual(disabled, (None, None))
+    self.assertEqual(
+        task_only,
+        (
+            on_policy.OnPolicyDistillationConfig(
+                coefficient=0.0, task_reward_coefficient=1.0
+            ),
+            None,
+        ),
+    )
+    scorer_cls.assert_not_called()
+
+  def test_builds_teacher_scorer_for_configured_engine(self):
+    def _mock_tokenizer():
+      tok = mock.Mock()
+      tok.get_vocab.return_value = {"a": 0, "b": 1}
+      return tok
+
+    student_tokenizer = _mock_tokenizer()
+    teacher_tokenizer = _mock_tokenizer()
+    hp = _config(
+        "weight_sync_config.mode=raiden",
+        "opd_config.enabled=true",
+        "opd_config.coefficient=0.5",
+        "opd_config.task_reward_coefficient=0.25",
+        "opd_config.teacher_engine=vllm",
+        "opd_config.teacher_url=http://teacher:8000",
+        "opd_config.teacher_tokenizer_path=/models/teacher",
+    )
+    with mock.patch.object(
+        node_utils,
+        "load_hf_tokenizer_from_path",
+        autospec=True,
+        return_value=teacher_tokenizer,
+    ):
+      opd_cfg, scorer_fn = orchestrator.build_opd(hp, student_tokenizer)
+    self.assertEqual(
+        opd_cfg,
+        on_policy.OnPolicyDistillationConfig(
+            coefficient=0.5, task_reward_coefficient=0.25
+        ),
+    )
+    assert isinstance(scorer_fn, types.MethodType)
+    scorer = scorer_fn.__self__
+    self.assertIsInstance(scorer, teacher.TeacherScorerClient)
+    self.assertIs(scorer.codec, teacher_engines.get_codec("vllm"))
+    self.assertEqual(scorer.teacher_url, "http://teacher:8000/v1/completions")
+
+
 class ClusterTest(absltest.TestCase):
 
   def _cluster(
@@ -1900,6 +1967,84 @@ rl_training_config:
         ],
     )
     self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
+
+  def test_runs_on_policy_distillation_from_the_config(self):
+    argv = [
+        f"override_config_file={self._recipe()}",
+        "cluster_config.run_id=run_1",
+        "weight_sync_config.mode=raiden",
+        "opd_config.enabled=true",
+        "opd_config.coefficient=0.5",
+        "opd_config.task_reward_coefficient=1.0",
+        "opd_config.teacher_url=http://teacher:8000",
+        "opd_config.teacher_tokenizer_path=/models/teacher",
+        "opd_config.timeout_seconds=12.5",
+        "opd_config.max_concurrency=3",
+    ]
+    sha = resolve_config.config_fingerprint(resolve_config.initialize(argv))
+    cluster = _FakeCluster()
+    student_tokenizer = _FakeTokenizer(pad_token_id=3, eos_token_id=7)
+    scorer = mock.Mock()
+    scorer.teacher_url = "http://teacher:8000/v1/completions"
+    call_order = []
+    real_build_opd = orchestrator.build_opd
+
+    def tracked_build_opd(*args, **kwargs):
+      call_order.append("build_opd")
+      return real_build_opd(*args, **kwargs)
+
+    def tracked_create_cluster(*args, **kwargs):
+      del args, kwargs
+      call_order.append("create_cluster")
+      return cluster
+
+    with (
+        mock.patch.object(
+            node_utils, "load_hf_tokenizer", return_value=student_tokenizer
+        ),
+        mock.patch.object(
+            node_utils, "load_hf_tokenizer_from_path", autospec=True
+        ) as load_teacher_tokenizer,
+        mock.patch.object(
+            teacher,
+            "TeacherScorerClient",
+            autospec=True,
+            return_value=scorer,
+        ) as scorer_cls,
+        mock.patch.object(
+            orchestrator, "build_opd", side_effect=tracked_build_opd
+        ),
+        mock.patch.object(
+            orchestrator, "create_cluster", side_effect=tracked_create_cluster
+        ),
+        mock.patch.object(otel_setup, "setup_metrics", return_value=False),
+    ):
+      orchestrator.main(
+          argv,
+          _FakeProcessContext(
+              _FakeDiscovery(["trainer", "rollout"], config_sha256=sha)
+          ),
+      )
+    self.assertEqual(call_order, ["build_opd", "create_cluster"])
+    load_teacher_tokenizer.assert_called_once_with("/models/teacher")
+    scorer_cls.assert_called_once_with(
+        "http://teacher:8000",
+        codec=teacher_engines.get_codec("vllm"),
+        student_tokenizer=student_tokenizer,
+        teacher_tokenizer=load_teacher_tokenizer.return_value,
+        timeout_seconds=12.5,
+        max_concurrency=3,
+    )
+    assert len(cluster.programs) == 1
+    program = cluster.programs[0]
+    assert isinstance(program, rl_program.StandardRLProgram)
+    self.assertIs(program.teacher_scorer, scorer.score)
+    self.assertEqual(
+        program.opd_config,
+        on_policy.OnPolicyDistillationConfig(
+            coefficient=0.5, task_reward_coefficient=1.0
+        ),
+    )
 
   def test_config_errors_fail_before_the_tokenizer_and_the_cluster(self):
     flat_records = self.create_tempfile(

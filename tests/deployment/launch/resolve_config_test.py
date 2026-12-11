@@ -4476,5 +4476,201 @@ class EvalRunTest(parameterized.TestCase):
       resolve_config.initialize(["eval_config.attempts_per_prompt=2"])
 
 
+# The minimal enabled OPD run: a teacher and Raiden weight sync.
+_OPD = (
+    "opd_config.enabled=true",
+    "opd_config.teacher_url=http://teacher:8000",
+    "opd_config.teacher_tokenizer_path=/models/teacher",
+    "weight_sync_config.mode=raiden",
+)
+
+
+class OnPolicyDistillationConfigTest(absltest.TestCase):
+
+  def test_supported_and_disabled_settings_resolve(self):
+    for argv in (
+        # Disabled: filtered sampling and off-policy steps remain allowed.
+        (
+            "rollout_config.temperature=0.7",
+            "agentic_grpo_config.off_policy_steps=1",
+        ),
+        _OPD,
+        (*_OPD, "opd_config.teacher_engine=vllm"),
+        (
+            *_OPD,
+            "rollout_config.top_k=0",
+            "agentic_grpo_config.beta=0.04",
+            "vllm_config.engine_kwargs.generation_config=vllm",
+        ),
+        # A zero coefficient needs neither a teacher, weight sync, nor
+        # tied-group retention.
+        (
+            "opd_config.enabled=true",
+            "opd_config.coefficient=0.0",
+            "agentic_grpo_config.drop_zero_variance_groups=true",
+        ),
+    ):
+      with self.subTest(argv=argv):
+        resolve_config.initialize(list(argv))
+
+  def test_rejects_settings_opd_does_not_support(self):
+    for override, message in (
+        ("rollout_config.temperature=0.7", "temperature=1.0"),
+        ("rollout_config.temperature=true", "temperature=1.0"),
+        ("rollout_config.top_p=0.9", "top_p=1.0"),
+        ("rollout_config.top_p=true", "top_p=1.0"),
+        ("rollout_config.top_k=10", "top_p=1.0"),
+        ("rollout_config.top_k=false", "top_p=1.0"),
+        ("agentic_grpo_config.loss_algo=gspo-token", "loss_algo='grpo'"),
+        (
+            "agentic_grpo_config.score_centering=true",
+            "score_centering=False",
+        ),
+        (
+            "agentic_grpo_config.drop_zero_variance_groups=true",
+            "drop_zero_variance_groups",
+        ),
+        (
+            "vllm_config.engine_kwargs.generation_config=auto",
+            "generation_config",
+        ),
+        (
+            "vllm_config.engine_kwargs.override_generation_config.min_p=0.1",
+            "generation_config",
+        ),
+        ("rollout_engine=vllm", "inprocess_vllm"),
+        ("rollout_engine=vanilla", "inprocess_vllm"),
+        ("agentic_grpo_config.use_rollout_logps=false", "use_rollout_logps"),
+        ("agentic_grpo_config.off_policy_steps=1", "off_policy_steps"),
+        ("rl_training_config.mini_batch_size=2", "mini_batch_size=batch_size"),
+        (
+            "weight_sync_config.in_flight_weight_updates=true",
+            "in_flight_weight_updates",
+        ),
+        ("weight_sync_config.mode=none", "raiden"),
+        ("opd_config.teacher_url=''", "teacher_url"),
+        ("opd_config.teacher_url=not-a-url", "teacher_url"),
+        ("opd_config.teacher_url=ftp://teacher:8000", "teacher_url"),
+        ("opd_config.teacher_url=http://[bad", "teacher_url"),
+        ("opd_config.teacher_url=http://teacher:abc", "teacher_url"),
+        (
+            "opd_config.teacher_url=http://user:secret@teacher:8000",
+            "must not embed credentials",
+        ),
+        (
+            "opd_config.teacher_engine=unknown",
+            "teacher_engine must be one of",
+        ),
+        ("opd_config.teacher_tokenizer_path='   '", "teacher_tokenizer_path"),
+        ("opd_config.coefficient=-0.1", "coefficient"),
+        ("opd_config.coefficient=.inf", "coefficient"),
+        ("opd_config.coefficient=.nan", "coefficient"),
+        ("opd_config.task_reward_coefficient=-0.1", "task_reward_coefficient"),
+        ("opd_config.task_reward_coefficient=.inf", "task_reward_coefficient"),
+        ("opd_config.task_reward_coefficient=.nan", "task_reward_coefficient"),
+        ("opd_config.timeout_seconds=0", "timeout_seconds"),
+        ("opd_config.timeout_seconds=.inf", "timeout_seconds"),
+        ("opd_config.timeout_seconds=.nan", "timeout_seconds"),
+        ("opd_config.max_concurrency=-1", "max_concurrency"),
+    ):
+      with self.subTest(override=override):
+        with self.assertRaisesRegex(ValueError, message):
+          resolve_config.initialize([*_OPD, override])
+
+  def test_rejects_teacher_url_credentials_query_or_fragment_even_when_off(
+      self,
+  ):
+    for url, message in (
+        (
+            "opd_config.teacher_url=http://user:secret@teacher:8000",
+            "must not embed credentials",
+        ),
+        (
+            "opd_config.teacher_url=http://teacher:8000?token=secret",
+            "query string or fragment",
+        ),
+        (
+            "opd_config.teacher_url=http://teacher:8000#secret",
+            "query string or fragment",
+        ),
+    ):
+      for argv in (
+          # OPD is disabled by default.
+          (url,),
+          (*_OPD, url, "opd_config.coefficient=0.0"),
+      ):
+        with self.subTest(argv=argv):
+          with self.assertRaisesRegex(ValueError, message) as cm:
+            resolve_config.initialize(list(argv))
+          self.assertNotIn("secret", str(cm.exception))
+
+  def test_rejects_non_string_teacher_url_and_tokenizer_path_even_when_off(
+      self,
+  ):
+    for override, field in (
+        (
+            "opd_config.teacher_url=[http://user:secret@teacher:8000]",
+            "teacher_url",
+        ),
+        ("opd_config.teacher_url=123", "teacher_url"),
+        ("opd_config.teacher_url=true", "teacher_url"),
+        ("opd_config.teacher_tokenizer_path=[a]", "teacher_tokenizer_path"),
+        ("opd_config.teacher_tokenizer_path=123", "teacher_tokenizer_path"),
+        ("opd_config.teacher_tokenizer_path=true", "teacher_tokenizer_path"),
+    ):
+      for prefix in (
+          (),
+          ("opd_config.enabled=true", "opd_config.coefficient=0.0"),
+      ):
+        with self.subTest(prefix=prefix, override=override):
+          with self.assertRaisesRegex(TypeError, field) as cm:
+            resolve_config.initialize([*prefix, override])
+          self.assertNotIn("secret", str(cm.exception))
+
+  def test_eval_run_turns_off_opd(self):
+    training = resolve_config.initialize(list(_OPD))
+    evaluation = resolve_config.initialize([*_OPD, "run_mode=eval"])
+
+    self.assertTrue(training.config["opd_config"]["enabled"])
+    self.assertFalse(evaluation.config["opd_config"]["enabled"])
+
+  def test_rejects_invalid_timeout_and_concurrency_even_with_zero_coefficient(
+      self,
+  ):
+    for override, exc_type, message in (
+        ("opd_config.coefficient=nan", TypeError, "coefficient"),
+        ("opd_config.coefficient=true", TypeError, "coefficient"),
+        (
+            "opd_config.task_reward_coefficient=true",
+            TypeError,
+            "task_reward_coefficient",
+        ),
+        ("opd_config.timeout_seconds=nan", TypeError, "timeout_seconds"),
+        ("opd_config.timeout_seconds=true", TypeError, "timeout_seconds"),
+        ("opd_config.timeout_seconds=-1", ValueError, "timeout_seconds"),
+        ("opd_config.max_concurrency=0", ValueError, "max_concurrency"),
+        ("opd_config.max_concurrency=1.5", TypeError, "max_concurrency"),
+        ("opd_config.max_concurrency=true", TypeError, "max_concurrency"),
+        ("opd_config.enabled=1", TypeError, "enabled"),
+        (
+            "agentic_grpo_config.off_policy_steps=false",
+            TypeError,
+            "off_policy_steps",
+        ),
+        (
+            "agentic_grpo_config.off_policy_steps=0.5",
+            TypeError,
+            "off_policy_steps",
+        ),
+    ):
+      with self.subTest(override=override):
+        with self.assertRaisesRegex(exc_type, message):
+          resolve_config.initialize([
+              "opd_config.enabled=true",
+              "opd_config.coefficient=0.0",
+              override,
+          ])
+
+
 if __name__ == "__main__":
   absltest.main()

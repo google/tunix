@@ -102,7 +102,7 @@ num_test_batches: null
 # eval run takes the training run's config plus `run_mode=eval`. It starts
 # the orchestrator and the rollout workers only (no trainer, no reference
 # inference worker), and resolves `weight_sync_config.mode` to "none",
-# `cluster_config.run_inference_node` to false, and
+# `cluster_config.run_inference_node` and `opd_config.enabled` to false, and
 # `rollout_config.temperature` to `eval_config.temperature`.
 run_mode: "train"
 # What an evaluation does differently from training; read with
@@ -335,6 +335,47 @@ verl_compatible: false
 # `agentic_grpo_config.reward_mode: "reward_fn"` needs at least one; with
 # `"env"` they are added to the environment rewards.
 reward_functions: []
+
+##################### On-Policy Distillation (OPD) #####################
+# Sampled-token on-policy distillation from a frozen external teacher
+# (`tunix/rl/distillation`): the per-token advantage becomes
+# `task_reward_coefficient * A_grpo - coefficient * (logp_student -
+# logp_teacher)`. Requires `rollout_engine: inprocess_vllm`, unfiltered sampling
+# (temperature 1, top_p 1, top_k disabled), rollout logprobs,
+# `loss_algo: grpo`, `score_centering: false`, `off_policy_steps: 0`,
+# `drop_zero_variance_groups: false` and `weight_sync_config.mode: raiden`
+# (when `coefficient > 0`), `mini_batch_size` equal to `batch_size`, and no
+# in-flight weight updates. When enabled, rollouts also ignore the checkpoint's
+# generation_config sampling defaults. With padded batches (no
+# `rl_training_config.max_seq_tokens_per_device`), a trajectory whose prompt
+# exceeds `rollout_config.max_prompt_length` or whose response exceeds
+# `rollout_config.total_generation_steps` is skipped: it is not scored, does not
+# train, and is counted in `opd/train/skipped_trajectories`.
+opd_config:
+  enabled: false
+  # Teacher-guidance weight; 0 trains on the scaled task advantage only and
+  # contacts no teacher.
+  coefficient: 1.0
+  # Scale on the normalized GRPO task advantage; 0 is pure distillation (task
+  # rewards are still logged).
+  task_reward_coefficient: 0.0
+  # Engine serving the frozen teacher (see
+  # `teacher_engines.SUPPORTED_TEACHER_ENGINES`): currently "vllm" (vLLM's
+  # OpenAI-compatible `/v1/completions`).
+  teacher_engine: "vllm"
+  # Base URL (or `/v1` / `/v1/completions` endpoint URL) of the teacher server,
+  # without credentials, query strings, or fragments, and the tokenizer of the
+  # checkpoint it serves (local path or Hugging Face id), which must assign the
+  # student's token IDs and is loaded without `trust_remote_code`. Both are
+  # required when `coefficient > 0`.
+  teacher_url: ""
+  teacher_tokenizer_path: ""
+  # Socket timeout of a teacher scoring request. Timeouts, connection errors,
+  # and HTTP 429/5xx responses are retried with backoff a few times before the
+  # run fails (see `TeacherScorerClient`).
+  timeout_seconds: 60.0
+  # Concurrent teacher scoring requests across in-flight groups.
+  max_concurrency: 8
 
 ######################## Distributed RL Extensions ########################
 # Per-role `<framework>:<accelerator>` execution target contract

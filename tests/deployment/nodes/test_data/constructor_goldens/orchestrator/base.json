@@ -164,11 +164,13 @@
           "max_steps": 1,
           "max_version_span": null,
           "metrics_logging_options": "<tunix.sft.metrics_logger.MetricsLoggerOptions()#2>",
+          "opd_config": null,
           "precompile_trainer": true,
           "reward_fns": [],
           "rollout_returns_routed_experts": false,
           "rollout_temperature": 1.0,
           "sync_weights": false,
+          "teacher_scorer": null,
           "trajectory_log_dir": null,
           "trajectory_store": null
         }

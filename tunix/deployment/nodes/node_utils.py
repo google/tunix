@@ -269,10 +269,31 @@ def load_hf_tokenizer(hp: resolve_config.DistHyperParameters) -> HfTokenizer:
   Raises:
     ValueError: If no tokenizer could be loaded from the path.
   """
-  tokenizer_path = str(hp.config_mapping("tokenizer_config")["tokenizer_path"])
+  return load_hf_tokenizer_from_path(
+      str(hp.config_mapping("tokenizer_config")["tokenizer_path"]),
+      trust_remote_code=True,
+  )
+
+
+def load_hf_tokenizer_from_path(
+    tokenizer_path: str, *, trust_remote_code: bool = False
+) -> HfTokenizer:
+  """Loads the tokenizer at a hub id or path; see `load_hf_tokenizer`.
+
+  Args:
+    tokenizer_path: Local path or Hugging Face id of the tokenizer.
+    trust_remote_code: Whether tokenizer code shipped with the checkpoint may
+      run on this host.
+
+  Returns:
+    The tokenizer, with `pad_token` defaulted to `eos_token` when unset.
+
+  Raises:
+    ValueError: If no tokenizer could be loaded from the path.
+  """
   logging.info("Loading tokenizer from %s...", tokenizer_path)
   loaded = transformers.AutoTokenizer.from_pretrained(
-      tokenizer_path, trust_remote_code=True
+      tokenizer_path, trust_remote_code=trust_remote_code
   )
   if loaded is None:
     raise ValueError(f"No tokenizer could be loaded from {tokenizer_path!r}.")

@@ -35,6 +35,8 @@ the agentic `tunix.cli` path:
   any `reward_functions`.
 * `env_class_path` / `agent_class_path` and their kwargs: read by the rollout
   node, which imports `registry_module` to register them.
+* `opd_config`: optional on-policy distillation from a frozen teacher server
+  (see `build_opd`).
 
 Importing this module has no side effects. `main` pins the control-plane JAX
 platform to CPU (unless `JAX_PLATFORMS` is set) before any JAX use.
@@ -67,14 +69,17 @@ from tunix.cli.utils import data as data_lib
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
 from tunix.deployment.runtime import context as runtime_context
+from tunix.rl import rl_program
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import reward_manager
 from tunix.rl.common import datatypes
 from tunix.rl.common import timeouts
+from tunix.rl.distillation import on_policy
+from tunix.rl.distillation import teacher
+from tunix.rl.distillation import teacher_engines
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import eval_program
 from tunix.rl.infra.orchestrator import orchestrator as cluster_orchestrator
-from tunix.rl import rl_program
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.sft import metrics_logger as metrics_logger_lib
@@ -211,6 +216,54 @@ def build_metrics_logging_options(
       backend_kwargs=backend_kwargs,
       run_config=resolve_config.plain_config(hp),
   )
+
+
+def build_opd(
+    hp: resolve_config.DistHyperParameters,
+    student_tokenizer: node_utils.HfTokenizer,
+) -> tuple[
+    on_policy.OnPolicyDistillationConfig | None, teacher.TeacherScorer | None
+]:
+  """Builds `StandardRLProgram`'s OPD objective and teacher scorer.
+
+  Only the teacher's tokenizer files are loaded here, without running code
+  shipped with the checkpoint; the teacher model runs in the external server at
+  `opd_config.teacher_url`, which the `opd_config.teacher_engine` scorer calls.
+
+  Args:
+    hp: Resolved distributed RL configuration.
+    student_tokenizer: The student tokenizer (`node_utils.load_hf_tokenizer`).
+
+  Returns:
+    `(opd_config, teacher_scorer)`: both None when `opd_config.enabled` is
+    false; no scorer when the coefficient is 0, which contacts no teacher.
+  """
+  opd = hp.config_mapping("opd_config")
+  if not opd["enabled"]:
+    return None, None
+  config = on_policy.OnPolicyDistillationConfig(
+      coefficient=float(opd["coefficient"]),
+      task_reward_coefficient=float(opd["task_reward_coefficient"]),
+  )
+  if config.coefficient == 0:
+    return config, None
+  scorer = teacher.TeacherScorerClient(
+      str(opd["teacher_url"]),
+      codec=teacher_engines.get_codec(str(opd["teacher_engine"])),
+      student_tokenizer=student_tokenizer,
+      teacher_tokenizer=node_utils.load_hf_tokenizer_from_path(
+          str(opd["teacher_tokenizer_path"])
+      ),
+      timeout_seconds=float(opd["timeout_seconds"]),
+      max_concurrency=int(opd["max_concurrency"]),
+  )
+  logging.info(
+      "OPD teacher=%s (%s), %s.",
+      scorer.teacher_url,
+      opd["teacher_engine"],
+      config,
+  )
+  return config, scorer.score
 
 
 def _trajectory_log_dir(hp: resolve_config.DistHyperParameters) -> str | None:
@@ -700,6 +753,8 @@ def build_program(
     prompt_items: Iterable[dict[str, object]],
     trajectory_store: trajectory_store_lib.TrajectoryStore | None,
     metrics_logging_options: metrics_logger_lib.MetricsLoggerOptions | None,
+    opd_config: on_policy.OnPolicyDistillationConfig | None = None,
+    teacher_scorer: teacher.TeacherScorer | None = None,
 ) -> rl_program.StandardRLProgram:
   """Builds the `StandardRLProgram` from the configuration.
 
@@ -715,6 +770,8 @@ def build_program(
     trajectory_store: The cluster's trajectory store, if enabled.
     metrics_logging_options: Metrics logging (see
       `build_metrics_logging_options`), or None to log no metrics.
+    opd_config: On-policy distillation objective (see `build_opd`), or None.
+    teacher_scorer: The OPD teacher scorer (see `build_opd`), or None.
 
   Returns:
     The RL program.
@@ -746,6 +803,8 @@ def build_program(
         precompile_trainer=bool(
             hp.config_mapping("dist_training_config")["precompile_trainer"]
         ),
+        opd_config=opd_config,
+        teacher_scorer=teacher_scorer,
     )
 
 
@@ -937,7 +996,9 @@ def main(
       load_eval_prompt_items(hp) if evaluating else load_prompt_items(hp)
   )
   prompt_items_context = load_prompt_items_context(hp)
-  pad_id, eos_id = node_utils.pad_and_eos_ids(node_utils.load_hf_tokenizer(hp))
+  tokenizer = node_utils.load_hf_tokenizer(hp)
+  pad_id, eos_id = node_utils.pad_and_eos_ids(tokenizer)
+  opd_config, teacher_scorer = build_opd(hp, tokenizer)
 
   cluster = create_cluster(hp, weight_sync_timeouts=weight_sync_timeouts)
   stop_workers_on_exit = bool(
@@ -969,6 +1030,8 @@ def main(
               prompt_items=items,
               trajectory_store=cluster.trajectory_store,
               metrics_logging_options=metrics_logging_options,
+              opd_config=opd_config,
+              teacher_scorer=teacher_scorer,
           )
       )
       result = run_program(

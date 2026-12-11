@@ -1120,6 +1120,19 @@ class LoadHfTokenizerTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, "No tokenizer could be loaded"):
         node_utils.load_hf_tokenizer(hp)
 
+  def test_load_from_path_does_not_trust_remote_code_by_default(self):
+    tokenizer = mock.Mock(pad_token_id=7, eos_token="<eos>", pad_token="<pad>")
+    with mock.patch.object(
+        transformers.AutoTokenizer, "from_pretrained", return_value=tokenizer
+    ) as from_pretrained:
+      self.assertIs(
+          node_utils.load_hf_tokenizer_from_path("/tmp/models/teacher"),
+          tokenizer,
+      )
+    from_pretrained.assert_called_once_with(
+        "/tmp/models/teacher", trust_remote_code=False
+    )
+
 
 class CreateMeshTest(absltest.TestCase):
 
