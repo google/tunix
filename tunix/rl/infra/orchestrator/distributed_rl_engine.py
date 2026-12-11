@@ -61,6 +61,9 @@ _WEIGHT_SYNC_DESTINATION_STATUSES = (
 _TRAINER_CONFIGURE_KWARGS: frozenset[str] = frozenset(
     {"loss_fn", "pad_id", "eos_id"}
 )
+# Upper bound on unconsumed weight-sync round metrics retained in FIFO order so
+# callers that never call `pop_weight_sync_metrics()` cannot leak memory.
+_MAX_QUEUED_WEIGHT_SYNC_METRICS = 256
 
 
 def _resolve_trainer_loss_spec(
@@ -462,6 +465,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     self._staging_overcommit_factor: float = 1.0
     self._evicted_release_skips_total: int = 0
     self._rollout_epoch: int = 0
+    self._completed_weight_sync_metrics: collections.deque[dict[str, float]] = (
+        collections.deque(maxlen=_MAX_QUEUED_WEIGHT_SYNC_METRICS)
+    )
     self._configured_trainers: dict[
         remote_execution.ActorHandle, _TrainerConfigSnapshot
     ] = {}
@@ -1516,11 +1522,21 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         )
     self._fault_tolerance_manager.check_rollout_capacity()
     self._policy_version = result.policy_version
+    if result.metrics is not None:
+      perf_metrics = result.metrics.to_perf_metrics()
+      if perf_metrics:
+        self._completed_weight_sync_metrics.append(perf_metrics)
     logging.info(
         "Weight synchronization complete (policy_version=%d).",
         self._policy_version,
     )
     return result.policy_version
+
+  def pop_weight_sync_metrics(self) -> dict[str, float] | None:
+    """Returns and removes the oldest unlogged round's weight sync metrics."""
+    if not self._completed_weight_sync_metrics:
+      return None
+    return self._completed_weight_sync_metrics.popleft()
 
   def fault_tolerance_metrics(self) -> dict[str, float]:
     """Returns rollout fleet gauges and cumulative fault-tolerance counters."""

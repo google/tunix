@@ -21,7 +21,7 @@ import logging
 import threading
 import time
 import types
-from typing import Any, Callable, Dict, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Optional, Sequence, TypedDict, Union
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.common import datatypes
@@ -41,6 +41,13 @@ TrajectoryOrError = Union[
     datatypes.TrajectoryItem,
     trajectory_lib.TrajectoryError,
 ]
+
+
+class RolloutWeightSyncResult(TypedDict):
+  """Structured `RolloutManager.weight_sync` reply carrying receiver metrics."""
+
+  policy_version: int
+  raiden_metrics: Mapping[str, float]
 
 
 class RolloutManager:
@@ -537,13 +544,27 @@ class RolloutManager:
       self,
       sync_request: sampler_lib.WeightSyncRequest,
       **kwargs,
-  ) -> int:
+  ) -> int | RolloutWeightSyncResult:
     """Phase 3 Barrier 2: Installs the staged weights.
 
-    Returns the round's policy version. `post_weight_sync` records it once the
-    weights go live.
+    `post_weight_sync` records the policy version once the weights go live.
+
+    Args:
+      sync_request: Weight-sync request carrying `policy_version` and round
+        metadata.
+      **kwargs: Additional transport keyword arguments forwarded to the sampler.
+
+    Returns:
+      The round's `policy_version`, or a `RolloutWeightSyncResult` carrying
+      `policy_version` and `raiden_metrics` when the sampler reports per-round
+      receiver latencies.
     """
-    await self.sampler.weight_sync(sync_request, **kwargs)
+    sampler_res = await self.sampler.weight_sync(sync_request, **kwargs)
+    if isinstance(sampler_res, Mapping) and sampler_res["raiden_metrics"]:
+      return {
+          "policy_version": sync_request.policy_version,
+          "raiden_metrics": dict(sampler_res["raiden_metrics"]),
+      }
     return sync_request.policy_version
 
   async def post_weight_sync(

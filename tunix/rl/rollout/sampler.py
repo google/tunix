@@ -14,9 +14,10 @@
 
 """Sampler abstractions for Distributed-RL."""
 
+from collections.abc import Mapping
 import dataclasses
 import math
-from typing import Any, Protocol, Sequence, runtime_checkable
+from typing import Any, Protocol, Sequence, TypedDict, runtime_checkable
 import numpy as np
 
 from tunix.rl.common import datatypes
@@ -188,6 +189,16 @@ class SamplingResponse(datatypes.Response):
 WeightSyncRequest = datatypes.WeightSyncRequest
 
 
+class WeightSyncMetricsPayload(TypedDict):
+  """Optional receiver-side latency metrics returned by `Sampler.weight_sync`.
+
+  Keys under `raiden_metrics` are millisecond durations reported by rollout
+  workers (matching upstream `tpu-inference` PR #4118).
+  """
+
+  raiden_metrics: Mapping[str, float]
+
+
 @dataclasses.dataclass(kw_only=True)
 class LoadInfo(datatypes.Response):
   """Load information for a Sampler."""
@@ -295,7 +306,7 @@ class Sampler(Protocol):
 
   async def weight_sync(
       self, sync_request: WeightSyncRequest, **kwargs
-  ) -> int | None:
+  ) -> int | WeightSyncMetricsPayload | None:
     """Updates model weights in-place from the specified controller."""
     ...
 

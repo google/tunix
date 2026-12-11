@@ -27,6 +27,7 @@ import asyncio
 import collections
 from collections.abc import Mapping, Sequence
 import logging
+import math
 import os
 import time
 from typing import Any, TYPE_CHECKING
@@ -59,6 +60,59 @@ def _sync_request_id(
     if rid:
       return rid
   return sync_request.request_id
+
+
+def _merge_raiden_metrics(
+    raw_metrics: Any, merged: dict[str, float]
+) -> None:
+  """Merges valid numeric receiver metrics (ms) into `merged` via max."""
+  if not isinstance(raw_metrics, Mapping):
+    return
+  for key, val in raw_metrics.items():
+    if not isinstance(key, str) or isinstance(val, (bool, np.bool_)):
+      continue
+    if not isinstance(val, (int, float, np.integer, np.floating)):
+      continue
+    fval = float(val)
+    if not math.isfinite(fval) or fval < 0.0:
+      continue
+    norm = fval + 0.0
+    merged[key] = max(merged.get(key, 0.0), norm)
+
+
+def _extract_raiden_h2d_payload(
+    h2d_results: Sequence[Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+  """Separates optional checksums and `__raiden_metrics__` from `raiden_h2d`.
+
+  Matches upstream `tpu-inference` PR #4118, where `TPUWorker.raiden_h2d`
+  attaches receiver-side latency metrics (ms) under `"__raiden_metrics__"`.
+  Older worker wheels that omit `"__raiden_metrics__"` produce an empty metrics
+  dict.
+
+  Args:
+    h2d_results: Per-worker `raiden_h2d` reply sequence, or `None`.
+
+  Returns:
+    Tuple `(checksum_dicts, merged_metrics)` where metrics across multiple
+    workers in the same replica are aggregated by `max`.
+  """
+  if not h2d_results:
+    return [], {}
+  checksums: list[dict[str, Any]] = []
+  merged: dict[str, float] = {}
+  for entry in h2d_results:
+    if not isinstance(entry, Mapping):
+      continue
+    if "__raiden_metrics__" in entry:
+      _merge_raiden_metrics(entry["__raiden_metrics__"], merged)
+      entry_checksums = dict(entry)
+      entry_checksums.pop("__raiden_metrics__")
+    else:
+      entry_checksums = dict(entry)
+    if entry_checksums:
+      checksums.append(entry_checksums)
+  return checksums, merged
 
 
 async def _flush_engine_stats_periodically(
@@ -960,7 +1014,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       self,
       sync_request: base_sampler_lib.WeightSyncRequest,
       **kwargs: Any,
-  ) -> None:
+  ) -> base_sampler_lib.WeightSyncMetricsPayload | None:
     """Phase 2: Flushes/awaits H2D transfers across TPU workers and refreshes state_leaves."""
     del kwargs
     if not self.enable_raiden:
@@ -976,9 +1030,10 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         return None
 
       logger.info("Executing weight_sync barrier on Raiden synchronizers...")
-      checksums = await self.raiden_h2d(
+      h2d_results = await self.raiden_h2d(
           uuid=raiden_weight_sync_delegate.round_uuid(sync_request)
       )
+      checksums, raiden_metrics = _extract_raiden_h2d_payload(h2d_results)
       if checksums:
         logger.info("Destination weights checksums: %s", checksums)
 
@@ -989,6 +1044,8 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       await self.refresh_model_state_leaves()
 
       self._tracker.complete(sync_request, "h2d_done")
+      if raiden_metrics:
+        return {"raiden_metrics": raiden_metrics}
       return None
 
   async def post_weight_sync(

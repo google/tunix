@@ -1522,6 +1522,124 @@ class VllmSamplerTest(parameterized.TestCase):
     with self.assertRaisesRegex(RuntimeError, "inconsistent auto_h2d"):
       asyncio.run(self.sampler.get_weight_sync_metadata())
 
+  def test_weight_sync_merges_raiden_metrics_and_separates_checksums(self):
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # start_weight_update
+        [
+            {
+                "tensor_a": 1.25,
+                "__raiden_metrics__": {
+                    "h2h_recv_span_ms": 110.0,
+                    "h2d_active_ms": np.float32(205.5),
+                    "h2d_span_ms": 220.0,
+                    "h2d_work_ms": 300.0,
+                    "h2d_tail_ms": 15.0,
+                    "delta_validate_ms": 4.0,
+                    "delta_apply_ms": 12.0,
+                    "delta_h2d_ms": 18.0,
+                },
+            },
+            {
+                "tensor_a": 1.25,
+                "__raiden_metrics__": {
+                    "h2h_recv_span_ms": 150.0,
+                    "h2d_active_ms": 180.0,
+                    "h2d_span_ms": 260.0,
+                    "h2d_work_ms": 340.0,
+                    "h2d_tail_ms": 25.0,
+                    "delta_validate_ms": 6.0,
+                    "delta_apply_ms": 9.0,
+                    "delta_h2d_ms": 22.0,
+                },
+            },
+        ],  # raiden_h2d
+        [],  # refresh_model_state_leaves
+    ]
+
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=3, extra_config={"req_id": "r3", "uuid": 3}
+    )
+    asyncio.run(self.sampler.pre_weight_sync(sync_req))
+    with self.assertLogs(
+        vllm_sampler.VllmSampler.__module__, level="INFO"
+    ) as logs:
+      res = asyncio.run(self.sampler.weight_sync(sync_req))
+
+    self.assertEqual(
+        res,
+        {
+            "raiden_metrics": {
+                "h2h_recv_span_ms": 150.0,
+                "h2d_active_ms": 205.5,
+                "h2d_span_ms": 260.0,
+                "h2d_work_ms": 340.0,
+                "h2d_tail_ms": 25.0,
+                "delta_validate_ms": 6.0,
+                "delta_apply_ms": 12.0,
+                "delta_h2d_ms": 22.0,
+            }
+        },
+    )
+    checksum_logs = [
+        line for line in logs.output if "Destination weights checksums" in line
+    ]
+    self.assertLen(checksum_logs, 1)
+    self.assertIn("tensor_a", checksum_logs[0])
+    self.assertNotIn("__raiden_metrics__", checksum_logs[0])
+
+  def test_weight_sync_metrics_only_does_not_log_checksums_and_filters_invalid(
+      self,
+  ):
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # start_weight_update
+        [
+            {
+                "__raiden_metrics__": {
+                    "h2h_recv_span_ms": True,
+                    "h2d_active_ms": np.bool_(False),
+                    "h2d_span_ms": float("nan"),
+                    "h2d_work_ms": float("inf"),
+                    "h2d_tail_ms": -1.0,
+                    "delta_validate_ms": "bad",
+                    "delta_apply_ms": np.int64(7),
+                    "delta_h2d_ms": -0.0,
+                }
+            },
+            {"__raiden_metrics__": None},
+            {},
+        ],  # raiden_h2d
+        [],  # refresh_model_state_leaves
+    ]
+
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=4, extra_config={"req_id": "r4", "uuid": 4}
+    )
+    asyncio.run(self.sampler.pre_weight_sync(sync_req))
+    with self.assertLogs(
+        vllm_sampler.VllmSampler.__module__, level="INFO"
+    ) as logs:
+      res = asyncio.run(self.sampler.weight_sync(sync_req))
+
+    self.assertEqual(
+        res,
+        {"raiden_metrics": {"delta_apply_ms": 7.0, "delta_h2d_ms": 0.0}},
+    )
+    self.assertFalse(
+        any("Destination weights checksums" in line for line in logs.output)
+    )
+
+  def test_weight_sync_without_raiden_metrics_returns_none(self):
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # start_weight_update
+        [{}],  # raiden_h2d (older tpu_inference without __raiden_metrics__)
+        [],  # refresh_model_state_leaves
+    ]
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=5, extra_config={"req_id": "r5", "uuid": 5}
+    )
+    asyncio.run(self.sampler.pre_weight_sync(sync_req))
+    self.assertIsNone(asyncio.run(self.sampler.weight_sync(sync_req)))
+
 
 class RoundUuidTest(absltest.TestCase):
   """Covers the extra_config -> Raiden transfer generation extraction."""

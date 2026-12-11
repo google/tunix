@@ -20,6 +20,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import inspect
+import math
 import multiprocessing
 from multiprocessing import connection
 import threading
@@ -353,6 +354,81 @@ class NeutralContractTest(absltest.TestCase):
               unit=weight_sync.WorkUnitId("trainer"),
               delta_device_statuses=empty_entry,
           )
+
+  def test_work_unit_metadata_d2h_s_roundtrip_validation_and_equality(self):
+    default_meta = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId("trainer")
+    )
+    self.assertIsNone(default_meta.d2h_s)
+    self.assertIsInstance(hash(default_meta), int)
+    self.assertTrue(
+        any(
+            f.name == "d2h_s" and f.init
+            for f in dataclasses.fields(default_meta)
+        )
+    )
+
+    for raw_val, expected in (
+        (None, None),
+        (0, 0.0),
+        (0.0, 0.0),
+        (-0.0, 0.0),
+        (2, 2.0),
+        (1.25, 1.25),
+    ):
+      with self.subTest(d2h_s=raw_val):
+        raw = {"unit": {"job_name": "trainer"}}
+        if raw_val is not None:
+          raw["d2h_s"] = raw_val
+        meta = weight_sync.dict_to_metadata(raw)
+        if expected is None:
+          self.assertIsNone(meta.d2h_s)
+        else:
+          self.assertIsInstance(meta.d2h_s, float)
+          self.assertEqual(meta.d2h_s, expected)
+          if expected == 0.0:
+            self.assertEqual(math.copysign(1.0, meta.d2h_s), 1.0)
+        self.assertEqual(meta, default_meta)
+        self.assertEqual(hash(meta), hash(default_meta))
+        roundtripped = weight_sync.WorkUnitMetadata.from_dict(
+            dataclasses.asdict(meta)
+        )
+        self.assertEqual(roundtripped, meta)
+        self.assertEqual(roundtripped.d2h_s, meta.d2h_s)
+
+    replaced = dataclasses.replace(default_meta, d2h_s=0.42)
+    self.assertEqual(replaced.d2h_s, 0.42)
+    self.assertEqual(replaced, default_meta)
+    self.assertEqual(hash(replaced), hash(default_meta))
+    other_timing = dataclasses.replace(default_meta, d2h_s=1.75)
+    self.assertEqual(replaced, other_timing)
+    self.assertEqual(hash(replaced), hash(other_timing))
+
+    for bad_type in (True, False, "1.5", [0.1]):
+      with self.subTest(bad_type=bad_type):
+        with self.assertRaisesRegex(TypeError, "d2h_s"):
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("trainer"),
+              d2h_s=bad_type,
+          )
+        with self.assertRaisesRegex(TypeError, "d2h_s"):
+          weight_sync.dict_to_metadata({
+              "unit": {"job_name": "trainer"},
+              "d2h_s": bad_type,
+          })
+
+    for bad_val in (-0.01, -1, float("nan"), float("inf"), float("-inf")):
+      with self.subTest(bad_val=bad_val):
+        with self.assertRaisesRegex(ValueError, "d2h_s"):
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("trainer"),
+              d2h_s=bad_val,
+          )
+        with self.assertRaisesRegex(ValueError, "d2h_s"):
+          weight_sync.dict_to_metadata({
+              "unit": {"job_name": "trainer"},
+              "d2h_s": bad_val,
+          })
 
   def test_tensor_metadata_patch_capacity_roundtrip_and_validation(self):
     default_var = weight_sync.TensorMetadata(

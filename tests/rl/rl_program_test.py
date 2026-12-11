@@ -304,6 +304,7 @@ class RLProgramTest(parameterized.TestCase):
         return_value={"step": 0}
     )
     self.mock_engine.resume_from_checkpoint = mock.AsyncMock(return_value=0)
+    self.mock_engine.pop_weight_sync_metrics.return_value = None
 
     async def _mock_poll(*args, **kwargs):
       del args, kwargs
@@ -1179,7 +1180,9 @@ class RLProgramTest(parameterized.TestCase):
     ):
       del destination_statuses, min_retained_policy_version, source_prepared
       events.append(("sync", policy_version))
-      return mock.MagicMock(policy_version=policy_version, workers=())
+      return mock.MagicMock(
+          policy_version=policy_version, workers=(), metrics=None
+      )
 
     coordinator.sync = mock.AsyncMock(side_effect=_sync)
     engine = _make_engine(
@@ -1969,6 +1972,7 @@ class RLProgramTest(parameterized.TestCase):
             return_value=restored_step
         )
         engine.sync_weights = mock.AsyncMock(return_value=restored_step + 1)
+        engine.pop_weight_sync_metrics.return_value = None
         engine.save_checkpoint = mock.AsyncMock()
         engine.train_step = mock.AsyncMock(return_value={"metrics": {}})
 
@@ -4115,7 +4119,9 @@ class RLProgramTest(parameterized.TestCase):
       mock_actor = _MockWorkerHandle(role=datatypes.Role.ACTOR)
       mock_coordinator = mock.MagicMock()
       mock_coordinator.sync = mock.AsyncMock(
-          return_value=mock.MagicMock(policy_version=1)
+          return_value=mock.MagicMock(
+              policy_version=1, workers=(), metrics=None
+          )
       )
       engine = _make_engine(
           rollout_workers=[mock_rollout],
@@ -6048,6 +6054,7 @@ class RLProgramTest(parameterized.TestCase):
     program.engine = mock.MagicMock(
         spec=distributed_rl_engine.DistributedRLEngine
     )
+    program.engine.pop_weight_sync_metrics.return_value = None
     program.engine.fault_tolerance_metrics.return_value = {
         "ft/fleet/rollout_active": 3.0,
         "ft/evictions_total/task_session": 1.0,
@@ -6075,6 +6082,168 @@ class RLProgramTest(parameterized.TestCase):
             "ft", "evictions_total/task_session", "train"
         )
     )
+
+  def test_collect_and_log_step_metrics_logs_weight_sync_breakdown_when_present(
+      self,
+  ):
+    program = self._create_program()
+    self.addCleanup(program.close)
+    program.engine = mock.MagicMock(
+        spec=distributed_rl_engine.DistributedRLEngine
+    )
+    expected = {
+        "perf/weight_sync_d2h_time": 2.25,
+        "perf/weight_sync_h2h_time": 14.5,
+        "perf/weight_sync_h2d_time": 1.75,
+        "perf/weight_sync_transfer_time": 15.2,
+        "perf/weight_sync_h2d_span_time": 13.8,
+        "perf/weight_sync_h2d_sum_time": 3.4,
+        "perf/weight_sync_delta_validate_time": 0.05,
+        "perf/weight_sync_delta_apply_time": 0.45,
+    }
+    program.engine.pop_weight_sync_metrics.side_effect = [expected, None]
+    scalar_sink: dict[str, float] = {}
+
+    program._collect_and_log_step_metrics(
+        all_step_items=[],
+        num_rollouts=0,
+        num_microbatches=0,
+        padding_stats=[],
+        packing_time_sec=0.0,
+        step_time_sec=1.0,
+        consumed_policy_version=0,
+        log_step=0,
+        scalar_sink=scalar_sink,
+    )
+    logger = program.metrics_logger
+    for full_tag, val in expected.items():
+      metric_name = full_tag.removeprefix("perf/")
+      self.assertAlmostEqual(
+          logger.get_metric("perf", metric_name, "train"), val
+      )
+      self.assertAlmostEqual(scalar_sink[full_tag], val)
+    self.assertFalse(
+        logger.metric_exists("perf", "weight_sync_d2d_time", "train")
+    )
+    self.assertFalse(
+        logger.metric_exists("perf", "weight_sync_convert_time", "train")
+    )
+
+    # Second step with no reported metrics emits no fake zeros.
+    program._collect_and_log_step_metrics(
+        all_step_items=[],
+        num_rollouts=0,
+        num_microbatches=0,
+        padding_stats=[],
+        packing_time_sec=0.0,
+        step_time_sec=1.0,
+        consumed_policy_version=1,
+        log_step=1,
+    )
+    self.assertLen(
+        logger.get_metric_history("perf", "weight_sync_h2d_time", "train"), 1
+    )
+
+  def test_weight_sync_metrics_step_attribution_sync_and_async(self):
+    for max_staleness in (0, 1):
+      with self.subTest(max_staleness=max_staleness):
+
+        async def _run(staleness=max_staleness):
+          queue: list[dict[str, float]] = []
+          logged_steps: list[tuple[int, float]] = []
+          release_r1 = asyncio.Event()
+
+          async def _prepare_rollout_policy(**kwargs):
+            del kwargs
+            queue.append({
+                "perf/weight_sync_d2h_time": 10.0,
+                "perf/weight_sync_h2h_time": 100.0,
+                "perf/weight_sync_h2d_time": 20.0,
+            })
+            return 0
+
+          sync_round = {"n": 0}
+
+          async def _sync_weights(**kwargs):
+            sync_round["n"] += 1
+            n = sync_round["n"]
+            source_prepared = kwargs.get("source_prepared")
+            if source_prepared is not None:
+              source_prepared.set()
+              if n == 1:
+                await release_r1.wait()
+            queue.append({
+                "perf/weight_sync_d2h_time": 10.0 + n,
+                "perf/weight_sync_h2h_time": 100.0 + n,
+                "perf/weight_sync_h2d_time": 20.0 + n,
+            })
+            return n
+
+          def _pop_metrics():
+            return queue.pop(0) if queue else None
+
+          engine = mock.MagicMock(
+              spec=distributed_rl_engine.DistributedRLEngine
+          )
+          engine.configure_worker = mock.MagicMock()
+          engine.prepare_rollout_policy = mock.AsyncMock(
+              side_effect=_prepare_rollout_policy
+          )
+          engine.sync_weights = mock.AsyncMock(side_effect=_sync_weights)
+          engine.pop_weight_sync_metrics = mock.MagicMock(
+              side_effect=_pop_metrics
+          )
+          engine.dispatch_rollouts = mock.AsyncMock(return_value=["req"])
+          engine.train_step = mock.AsyncMock(return_value={"loss": 0.1})
+          engine.save_checkpoint = mock.AsyncMock()
+          engine.resume_from_checkpoint = mock.AsyncMock(return_value=0)
+          engine.restored_checkpoint_metadata = None
+          _set_mock_poll_batches(
+              engine,
+              _make_trajectory_group(prompt_id="prompt_0"),
+              _make_trajectory_group(prompt_id="prompt_1"),
+              [],
+          )
+
+          program = self._create_program(
+              dataset=["p0", "p1"],
+              max_steps=2,
+              max_staleness=staleness,
+              sync_weights=True,
+          )
+          self.addCleanup(program.close)
+          orig_log = program._log_metric
+
+          def _capture(
+              metric_name,
+              scalar_value,
+              step,
+              *,
+              prefix=None,
+              scalar_sink=None,
+          ):
+            if metric_name == "perf/weight_sync_h2h_time":
+              logged_steps.append((step, float(scalar_value)))
+            orig_log(
+                metric_name,
+                scalar_value,
+                step,
+                prefix=prefix,
+                scalar_sink=scalar_sink,
+            )
+            if staleness == 1 and metric_name == "perf/global_step_time":
+              if step == 0:
+                release_r1.set()
+
+          with mock.patch.object(program, "_log_metric", side_effect=_capture):
+            await program.run_async(engine)
+
+          # R0 -> step 0, R1 -> step 1, R2 -> step 2 (0 dropped, 0 duplicates).
+          self.assertEqual(
+              logged_steps, [(0, 100.0), (1, 101.0), (2, 102.0)]
+          )
+
+        asyncio.run(_run())
 
   def test_run_logs_rollout_health_and_slowest_rollouts(self):
     async def _run():
@@ -10627,6 +10796,7 @@ class StandardRLProgramRoutedExpertsCleanupTest(absltest.TestCase):
           side_effect=_fake_save_checkpoint
       )
       mock_engine.sync_weights = mock.AsyncMock(side_effect=_fake_sync_weights)
+      mock_engine.pop_weight_sync_metrics.return_value = None
       program.engine = mock_engine
       program.trajectory_logger = mock.MagicMock()
 
@@ -10742,6 +10912,7 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
     }
     self.mock_engine.get_metrics.return_value = {"loss": 0.1}
     self.mock_engine.sync_weights.return_value = None
+    self.mock_engine.pop_weight_sync_metrics.return_value = None
     self.mock_engine.resume_from_checkpoint.return_value = 0
     self.mock_engine.restored_checkpoint_metadata = None
 
