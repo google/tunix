@@ -459,7 +459,7 @@ def _forward_mesh(
           None if routing is None else (rows, rows),
       ),
       out_specs=out_specs,
-      axis_names=set(axes),
+      axis_names=set(mesh.axis_names),
       check_vma=False,
   )(x2, h2_2, params, row_mask, lsel, routing)
   out, saved = res if save else (res, None)
@@ -588,7 +588,7 @@ def _backward(
             None if row_mask is None else P(axes),
         ),
         out_specs=(rows, rows, pspec),
-        axis_names=set(axes),
+        axis_names=set(mesh.axis_names),
         check_vma=False,
     )(ct2, h2_2, params, row_mask)
   else:
@@ -611,7 +611,7 @@ def _backward(
             (rows, rows, P(None, None), rows, _layout_spec(axes)),
         ),
         out_specs=(rows, rows, pspec),
-        axis_names=set(axes),
+        axis_names=set(mesh.axis_names),
         check_vma=False,
     )(ct2, h2_2, params, saved)
   return (

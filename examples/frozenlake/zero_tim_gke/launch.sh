@@ -174,11 +174,14 @@ else
   if [[ -z "${JOBSET_NAME}" ]]; then
     slug="${MODEL_KIND//_/-}"
     if [[ "${ROLLOUT_ENGINE}" == "vllm" ]]; then
-      JOBSET_NAME="tunix-${slug}-vllm-moe-fl-v5p16"
+      # Keep coordinator label `<name>-pathways-head-0-0.<name>` <= 63 bytes.
+      short_slug=$([[ "${MODEL_KIND}" == "zero_tim" ]] && echo "ztim" || echo "stk")
+      JOBSET_NAME="${short_slug}-vllm-moe"
+      [[ "${SMOKE}" == 1 ]] && JOBSET_NAME="${JOBSET_NAME}-smk"
     else
       JOBSET_NAME="tunix-${slug}-moe-fl-v5p16"
+      [[ "${SMOKE}" == 1 ]] && JOBSET_NAME="${JOBSET_NAME}-smoke"
     fi
-    [[ "${SMOKE}" == 1 ]] && JOBSET_NAME="${JOBSET_NAME}-smoke"
   fi
   NUM_CHIPS=$((NUM_WORKERS * TPU_COUNT))
   FSDP_SIZE=$((NUM_CHIPS / 4))
