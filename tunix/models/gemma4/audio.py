@@ -358,7 +358,7 @@ class ClippedEinsum(nnx.Module):
       w = w * self.w_scale
     x = jnp.clip(x, self.clip_input_min.value, self.clip_input_max.value)
     x = jnp.astype(x, self.dtype)
-    w = jnp.astype(w, self.dtype)
+    w = jnp.asarray(w, dtype=self.dtype)
     x = jnp.einsum(equation, x, w)
     x = jnp.clip(x, self.clip_output_min.value, self.clip_output_max.value)
     return x
