@@ -880,8 +880,10 @@ class RaidenHandlerTest(absltest.TestCase):
 
   def test_accepts_destination_superset_is_true(self):
     self.assertTrue(self.handler.accepts_destination_superset)
+    self.assertTrue(self.handler.releases_source_after_transfer)
+    self.assertTrue(self.handler.retains_source_registration)
 
-  def test_base_handler_accepts_destination_superset_defaults_false(self):
+  def test_base_handler_capabilities_default_false(self):
     class _MinimalHandler(weight_sync.WeightSyncHandler):
 
       @property
@@ -903,7 +905,10 @@ class RaidenHandlerTest(absltest.TestCase):
         del src_units, dst_units, generation
         return weight_sync.TransferResult(req_id=req_id or "", success=True)
 
-    self.assertFalse(_MinimalHandler().accepts_destination_superset)
+    minimal = _MinimalHandler()
+    self.assertFalse(minimal.accepts_destination_superset)
+    self.assertFalse(minimal.releases_source_after_transfer)
+    self.assertFalse(minimal.retains_source_registration)
 
 
 def _controller_supports_variable_fingerprint_plan_cache() -> bool:
