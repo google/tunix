@@ -39,7 +39,6 @@ from tunix.common import datatypes as common_datatypes
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
-from tunix.dist_rl.worker import rollout_worker
 from tunix.generate import vllm_model_config
 from tunix.models import automodel
 from tunix.models import naming
@@ -47,6 +46,7 @@ from tunix.rl.agentic.parser.chat_template_parser import parser as chat_parser_l
 from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
 from tunix.rl.common import timeouts
+from tunix.rl.infra.worker import rollout_worker
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.rl.rollout import vllm_from_hf_manifest
 from tunix.rl.weight_sync import fs_synchronizer

@@ -75,7 +75,7 @@
       }
     },
     {
-      "tunix.dist_rl.worker.inference_worker.InferenceWorker": {
+      "tunix.rl.infra.worker.inference_worker.InferenceWorker": {
         "args": [
           "<tunix.rl.inference.inference_worker.InferenceWorker()>"
         ],
@@ -91,7 +91,7 @@
     {
       "tunix.dist_rl.launch.nodes.node_utils.serve_worker": {
         "args": [
-          "<tunix.dist_rl.worker.inference_worker.InferenceWorker()>"
+          "<tunix.rl.infra.worker.inference_worker.InferenceWorker()>"
         ],
         "kwargs": {
           "close_fn": "<function tunix.dist_rl.launch.nodes.inference.main.<locals>._close>",

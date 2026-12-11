@@ -69,7 +69,7 @@ import weakref
 
 from absl import logging
 import cloudpickle
-from tunix.dist_rl.worker import network
+from tunix.rl.infra.worker import network
 
 try:
   import grpc as _grpc_lib

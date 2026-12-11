@@ -20,10 +20,10 @@ from unittest import mock
 from absl.testing import absltest
 from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk._logs import export as sdk_logs_export
-from tunix.dist_rl.worker import device_idle_tracker
-from tunix.dist_rl.worker import otel_events
 from tunix.rl.common import lineage
 from tunix.rl.common import otel_events as common_otel_events
+from tunix.rl.infra.worker import device_idle_tracker
+from tunix.rl.infra.worker import otel_events
 
 
 class TrainerEventLoggerTest(absltest.TestCase):

@@ -44,14 +44,14 @@ from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 import optax
 from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.worker import otel_metrics
-from tunix.dist_rl.worker import trainer_worker
 from tunix.rl.algo import algo_core
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.common import rpc_utils
 from tunix.rl.common import train_common as rl_common
+from tunix.rl.infra.worker import otel_metrics
+from tunix.rl.infra.worker import trainer_worker
 from tunix.rl.train import abstract_trainer
 from tunix.rl.train import peft_trainer_v2
 from tunix.sft import utils as sft_utils

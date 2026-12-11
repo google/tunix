@@ -19,8 +19,8 @@ from typing import Any, Optional
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
-from tunix.dist_rl.worker import remote_execution as remote_lib
-from tunix.dist_rl.worker import task_session
+from tunix.rl.infra.worker import remote_execution as remote_lib
+from tunix.rl.infra.worker import task_session
 
 
 class StubWorkerEngine:

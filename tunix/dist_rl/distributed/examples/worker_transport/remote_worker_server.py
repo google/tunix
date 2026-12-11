@@ -23,7 +23,7 @@ from absl import app, flags
 from tunix.dist_rl.distributed.examples.worker_transport.worker import Worker
 from tunix.dist_rl.distributed.runtime.context import ProcessContext
 from tunix.dist_rl.distributed.runtime.contexts.local_context import LocalProcessContext
-from tunix.dist_rl.worker import remote_execution
+from tunix.rl.infra.worker import remote_execution
 
 FLAGS = flags.FLAGS
 flags.DEFINE_integer("port", 12345, "Port for remote worker gRPC server.")

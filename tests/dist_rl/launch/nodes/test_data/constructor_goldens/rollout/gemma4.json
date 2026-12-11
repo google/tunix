@@ -44,7 +44,7 @@
       }
     },
     {
-      "tunix.dist_rl.worker.rollout_worker.RolloutConfig": {
+      "tunix.rl.infra.worker.rollout_worker.RolloutConfig": {
         "kwargs": {
           "drain_timeout_s": 660.0,
           "eos_tokens": [
@@ -74,7 +74,7 @@
       }
     },
     {
-      "tunix.dist_rl.worker.rollout_worker.RolloutConfig": {
+      "tunix.rl.infra.worker.rollout_worker.RolloutConfig": {
         "kwargs": {
           "beam_size": null,
           "data_parallel_size": 1,
@@ -204,7 +204,7 @@
     {
       "tunix.rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler": {
         "kwargs": {
-          "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()#2>",
+          "config": "<tunix.rl.infra.worker.rollout_worker.RolloutConfig()#2>",
           "max_concurrency": 256,
           "mesh": "<tunix.dist_rl.launch.nodes.node_utils.Mesh()>",
           "raiden_sync_delegate": null,
@@ -238,12 +238,12 @@
       }
     },
     {
-      "tunix.dist_rl.worker.rollout_worker.RolloutWorker": {
+      "tunix.rl.infra.worker.rollout_worker.RolloutWorker": {
         "kwargs": {
           "agent_config": {},
           "agent_name": "gsm8kagent",
           "chat_parser": "<tunix.rl.agentic.parser.chat_template_parser.parser.Gemma4ChatTemplateParser()>",
-          "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()#2>",
+          "config": "<tunix.rl.infra.worker.rollout_worker.RolloutConfig()#2>",
           "env_config": {},
           "env_name": "gsm8kenv",
           "max_concurrency": 256,
@@ -256,7 +256,7 @@
     {
       "tunix.dist_rl.launch.nodes.node_utils.serve_worker": {
         "args": [
-          "<tunix.dist_rl.worker.rollout_worker.RolloutWorker()>"
+          "<tunix.rl.infra.worker.rollout_worker.RolloutWorker()>"
         ],
         "kwargs": {
           "config_sha256": "<resolve_config.config_fingerprint(hp)>",

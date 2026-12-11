@@ -170,6 +170,11 @@ _SHIMS: tuple[_Shim, ...] = (
         new='tunix.rl.weight_sync.raiden_synchronizer',
         attr='RaidenSynchronizer',
     ),
+    _Shim(
+        old='tunix.dist_rl.worker.trainer_worker',
+        new='tunix.rl.infra.worker.trainer_worker',
+        attr='TrainerWorker',
+    ),
 )
 
 

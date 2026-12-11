@@ -35,13 +35,13 @@ from tunix.dist_rl.orchestrator import orchestrator
 from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.worker import abstract_worker
-from tunix.dist_rl.worker import remote_execution
-from tunix.dist_rl.worker import task_session
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_metrics
 from tunix.rl.common import otel_registry
+from tunix.rl.infra.worker import abstract_worker
+from tunix.rl.infra.worker import remote_execution
+from tunix.rl.infra.worker import task_session
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import worker_registry_testing

@@ -116,7 +116,7 @@
       }
     },
     {
-      "tunix.dist_rl.worker.trainer_worker.TrainerWorker": {
+      "tunix.rl.infra.worker.trainer_worker.TrainerWorker": {
         "kwargs": {
           "execution_context": "<tunix.utils.maxtext_utils.create_maxtext_mesh()>",
           "logps_chunk_size": 0,
@@ -129,7 +129,7 @@
     {
       "tunix.dist_rl.launch.nodes.node_utils.serve_worker": {
         "args": [
-          "<tunix.dist_rl.worker.trainer_worker.TrainerWorker()>"
+          "<tunix.rl.infra.worker.trainer_worker.TrainerWorker()>"
         ],
         "kwargs": {
           "close_fn": "<function tunix.dist_rl.launch.nodes.trainer.main.<locals>._close>",

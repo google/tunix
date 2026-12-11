@@ -22,8 +22,8 @@ import time
 
 from absl.testing import absltest
 import numpy as np
-from tunix.dist_rl.worker import staging_buffer as sb_lib
 from tunix.rl.common import datatypes
+from tunix.rl.infra.worker import staging_buffer as sb_lib
 
 
 class RolloutStagingBufferTest(absltest.TestCase):

@@ -145,7 +145,7 @@ jobs:
           mods = {}
           for mod_name, rel_glob in (
               ('_packing_ext', 'rl/_packing_ext*.abi3.so'),
-              ('_compression_ext', 'dist_rl/worker/_compression_ext*.abi3.so'),
+              ('_compression_ext', 'rl/infra/worker/_compression_ext*.abi3.so'),
               ('_delta_encoder_ext', 'experimental/delta_sync/_delta_encoder_ext*.abi3.so'),
               ('_trajectory_logger_ext', 'utils/_trajectory_logger_ext*.abi3.so'),
           ):
@@ -180,7 +180,7 @@ jobs:
           import tunix
           from tunix.rl import packing
           from tunix.utils import trajectory_logger
-          from tunix.dist_rl.worker import network
+          from tunix.rl.infra.worker import network
 
           platlib = pathlib.Path(sysconfig.get_paths()['platlib']).resolve()
           assert pathlib.Path(tunix.__file__).resolve().is_relative_to(platlib)

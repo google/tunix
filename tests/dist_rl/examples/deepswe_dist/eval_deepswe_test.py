@@ -190,7 +190,7 @@ class EvalDeepSWETest(unittest.TestCase):
       args.output_dir = temp_dir
       with mock.patch.object(eval_deepswe, "load_entries", return_value=[entry]):
         with mock.patch(
-            "tunix.dist_rl.worker.remote_execution.ActorHandle.from_address",
+            "tunix.rl.infra.worker.remote_execution.ActorHandle.from_address",
             return_value=FakeHandle(),
         ):
           summary = asyncio.run(eval_deepswe.run_controller(args))
@@ -502,7 +502,7 @@ class EvalDeepSWETest(unittest.TestCase):
       with (
           mock.patch.object(eval_deepswe, "load_entries", return_value=entries),
           mock.patch(
-              "tunix.dist_rl.worker.remote_execution.ActorHandle.from_address",
+              "tunix.rl.infra.worker.remote_execution.ActorHandle.from_address",
               return_value=handle,
           ),
           mock.patch.object(

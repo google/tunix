@@ -27,15 +27,15 @@ from typing import Any, List, Optional, TYPE_CHECKING, Union
 
 from absl import logging
 import numpy as np
-from tunix.dist_rl.worker import abstract_worker
-from tunix.dist_rl.worker import otel_metrics
-from tunix.dist_rl.worker import staging_buffer as staging_buffer_lib
 from tunix.rl.common import datatypes
 from tunix.rl.common import gcs_cache
 from tunix.rl.common import lineage
 from tunix.rl.common import otel_events
 from tunix.rl.common import registry
 from tunix.rl.common import timeouts
+from tunix.rl.infra.worker import abstract_worker
+from tunix.rl.infra.worker import otel_metrics
+from tunix.rl.infra.worker import staging_buffer as staging_buffer_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib

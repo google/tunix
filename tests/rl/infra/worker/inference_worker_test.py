@@ -19,9 +19,9 @@ from absl.testing import absltest
 import cloudpickle
 import jax.numpy as jnp
 import numpy as np
-from tunix.dist_rl.worker import inference_worker as inference_lib
 from tunix.rl.common import datatypes
 from tunix.rl.common import rpc_utils
+from tunix.rl.infra.worker import inference_worker as inference_lib
 
 WorkerState = datatypes.WorkerState
 

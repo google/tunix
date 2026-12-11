@@ -34,10 +34,10 @@ import jax
 import transformers
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
-from tunix.dist_rl.worker import abstract_worker
-from tunix.dist_rl.worker import remote_execution
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_setup
+from tunix.rl.infra.worker import abstract_worker
+from tunix.rl.infra.worker import remote_execution
 
 # A run whose processes another launcher starts; it needs an absolute artifact
 # root.

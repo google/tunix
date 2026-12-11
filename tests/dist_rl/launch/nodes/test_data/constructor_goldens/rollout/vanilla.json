@@ -47,7 +47,7 @@
       }
     },
     {
-      "tunix.dist_rl.worker.rollout_worker.RolloutConfig": {
+      "tunix.rl.infra.worker.rollout_worker.RolloutConfig": {
         "kwargs": {
           "drain_timeout_s": 660.0,
           "eos_tokens": [
@@ -131,7 +131,7 @@
     {
       "tunix.rl.rollout.vanilla_sampler.VanillaSampler": {
         "kwargs": {
-          "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()>",
+          "config": "<tunix.rl.infra.worker.rollout_worker.RolloutConfig()>",
           "server_id": "rollout-0",
           "tokenizer": "<tokenizer>",
           "transformer": "<tunix.models.automodel.AutoModel.from_pretrained()[0]>"
@@ -156,14 +156,14 @@
       }
     },
     {
-      "tunix.dist_rl.worker.rollout_worker.RolloutWorker": {
+      "tunix.rl.infra.worker.rollout_worker.RolloutWorker": {
         "kwargs": {
           "agent_config": {
             "use_multistep_prompt": true
           },
           "agent_name": "frozenlake_agent",
           "chat_parser": "<tunix.rl.agentic.parser.chat_template_parser.parser.QwenChatTemplateParser()>",
-          "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()>",
+          "config": "<tunix.rl.infra.worker.rollout_worker.RolloutConfig()>",
           "env_config": {
             "map_size": 4,
             "slippery": false
@@ -179,7 +179,7 @@
     {
       "tunix.dist_rl.launch.nodes.node_utils.serve_worker": {
         "args": [
-          "<tunix.dist_rl.worker.rollout_worker.RolloutWorker()>"
+          "<tunix.rl.infra.worker.rollout_worker.RolloutWorker()>"
         ],
         "kwargs": {
           "config_sha256": "<resolve_config.config_fingerprint(hp)>",

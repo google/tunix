@@ -33,10 +33,10 @@ from tunix.dist_rl.orchestrator import lifecycle
 from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.worker import remote_execution
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_metrics
 from tunix.rl.common import timeouts
+from tunix.rl.infra.worker import remote_execution
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.trajectory import store as trajectory_store_lib

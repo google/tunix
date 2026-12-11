@@ -40,8 +40,6 @@ from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import rl_program
 from tunix.dist_rl.orchestrator import step_telemetry
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.worker import inference_worker as exp_inference_worker
-from tunix.dist_rl.worker import remote_execution
 from tunix.rl.algo import algo_core
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
@@ -51,6 +49,8 @@ from tunix.rl.common import otel_metrics
 from tunix.rl.common import otel_registry
 from tunix.rl.common import train_common as rl_common
 from tunix.rl.inference import inference_worker as rl_inference_worker
+from tunix.rl.infra.worker import inference_worker as exp_inference_worker
+from tunix.rl.infra.worker import remote_execution
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.sft import utils as sft_utils
 from tunix.tests.rl import otel_testing

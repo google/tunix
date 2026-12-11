@@ -30,7 +30,6 @@ import jax.numpy as jnp
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import rollout
-from tunix.dist_rl.worker import rollout_worker
 from tunix.generate import mappings as mappings_lib
 from tunix.models import automodel
 from tunix.rl.agentic.parser.chat_template_parser import parser
@@ -38,6 +37,7 @@ from tunix.rl.common import datatypes
 from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
 from tunix.rl.common import otel_setup
+from tunix.rl.infra.worker import rollout_worker
 from tunix.rl.rollout import inprocess_vllm_sampler
 from tunix.rl.rollout import vanilla_sampler
 from tunix.rl.rollout import vllm_sampler

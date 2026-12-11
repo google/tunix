@@ -65,7 +65,7 @@ from typing import (
 from absl import logging
 import cloudpickle
 import numpy as np
-from tunix.dist_rl.worker import _compression_ext
+from tunix.rl.infra.worker import _compression_ext
 
 
 # Default per-call deadline (seconds) applied to remote invocations so a dead or

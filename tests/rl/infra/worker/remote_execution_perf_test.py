@@ -18,10 +18,10 @@ streaming (`asubmit`), and concurrent multi-worker `dispatch_task` +
 `poll_responses` throughput and event-loop responsiveness.
 
 Run in CI mode (default ~128 MiB payloads, fast):
-  pytest tests/dist_rl/worker/remote_execution_perf_test.py -s
+  pytest tests/rl/infra/worker/remote_execution_perf_test.py -s
 
 Run at full MoE router-replay scale (>2.15 GiB payloads):
-  pytest tests/dist_rl/worker/remote_execution_perf_test.py -s \
+  pytest tests/rl/infra/worker/remote_execution_perf_test.py -s \
     --full_scale=true --payload_gb=2.15
 """
 
@@ -45,8 +45,8 @@ from absl import logging
 from absl.testing import absltest
 import numpy as np
 import portpicker
-from tunix.dist_rl.worker import network
-from tunix.dist_rl.worker import remote_execution
+from tunix.rl.infra.worker import network
+from tunix.rl.infra.worker import remote_execution
 from tunix.rl import packing
 
 _FULL_SCALE = flags.DEFINE_bool(

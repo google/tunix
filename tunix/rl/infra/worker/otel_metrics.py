@@ -32,12 +32,12 @@ import time
 from typing import Any, Literal, TYPE_CHECKING, TypeVar
 
 import numpy as np
-from tunix.dist_rl.worker import device_idle_tracker
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.common import otel_metrics as common_otel_metrics
 from tunix.rl.common import otel_registry
+from tunix.rl.infra.worker import device_idle_tracker
 
 if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top

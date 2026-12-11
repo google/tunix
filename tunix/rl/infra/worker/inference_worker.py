@@ -26,9 +26,9 @@ from typing import Any, Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
-from tunix.dist_rl.worker import abstract_worker
 from tunix.rl.common import batch_utils
 from tunix.rl.common import datatypes
+from tunix.rl.infra.worker import abstract_worker
 
 WorkerState = datatypes.WorkerState
 

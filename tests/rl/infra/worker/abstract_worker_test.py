@@ -20,10 +20,10 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from tunix.dist_rl.worker import inference_worker
-from tunix.dist_rl.worker import rollout_worker
-from tunix.dist_rl.worker import trainer_worker
 from tunix.rl.common import datatypes
+from tunix.rl.infra.worker import inference_worker
+from tunix.rl.infra.worker import rollout_worker
+from tunix.rl.infra.worker import trainer_worker
 from tunix.tests.rl import test_utils as mocks
 
 WorkerState = datatypes.WorkerState
@@ -58,7 +58,7 @@ class AbstractWorkerTest(parameterized.TestCase):
           testcase_name="inference_worker",
           worker_cls=inference_worker.InferenceWorker,
           module_path=(
-              "tunix.dist_rl.worker.inference_worker.datatypes.Response"
+              "tunix.rl.infra.worker.inference_worker.datatypes.Response"
           ),
           kwargs=dict(
               core=DummyScoringCore(),
@@ -71,7 +71,7 @@ class AbstractWorkerTest(parameterized.TestCase):
           testcase_name="rollout_worker",
           worker_cls=rollout_worker.RolloutWorker,
           module_path=(
-              "tunix.dist_rl.worker.rollout_worker.datatypes.Response"
+              "tunix.rl.infra.worker.rollout_worker.datatypes.Response"
           ),
           kwargs=dict(
               worker_id="w2",
@@ -87,7 +87,7 @@ class AbstractWorkerTest(parameterized.TestCase):
           testcase_name="trainer_worker",
           worker_cls=trainer_worker.TrainerWorker,
           module_path=(
-              "tunix.dist_rl.worker.trainer_worker.datatypes.Response"
+              "tunix.rl.infra.worker.trainer_worker.datatypes.Response"
           ),
           kwargs=dict(trainer_factory=DummyTrainer, worker_id="w3"),
       ),

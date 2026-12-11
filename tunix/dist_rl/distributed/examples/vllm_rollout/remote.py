@@ -19,7 +19,7 @@ import logging
 from typing import Sequence
 
 from tunix.dist_rl.distributed.runtime.context import ProcessContext
-from tunix.dist_rl.worker import remote_execution
+from tunix.rl.infra.worker import remote_execution
 
 
 async def server_main(done: asyncio.Future) -> None:

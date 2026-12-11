@@ -20,9 +20,9 @@ import numpy as np
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import orchestrator
 from tunix.dist_rl.orchestrator import rl_program
-from tunix.dist_rl.worker import abstract_worker
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
+from tunix.rl.infra.worker import abstract_worker
 
 
 class SimulatedRolloutWorker(abstract_worker.Worker):

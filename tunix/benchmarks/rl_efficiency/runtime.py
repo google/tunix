@@ -390,7 +390,7 @@ def install(mode):
   recorder.emit("timing_contract", process=mode, timing_mode=timing_mode)
   if mode == "trainer-worker":
     if stages:
-      from tunix.dist_rl.worker.trainer_worker import TrainerWorker
+      from tunix.rl.infra.worker.trainer_worker import TrainerWorker
 
       # A microbatch may be followed by log-probs for the next one. Fence each
       # training RPC so its device work cannot leak into that stage.

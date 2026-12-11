@@ -34,7 +34,7 @@ from typing import (
 
 from absl import logging
 from tunix.common import routing
-from tunix.dist_rl.worker import remote_execution
+from tunix.rl.infra.worker import remote_execution
 
 ActorHandle = remote_execution.ActorHandle
 ExecutionResponse = remote_execution.ExecutionResponse
@@ -131,7 +131,7 @@ class WorkerUnreachableError(ConnectionError):
   """Raised when a worker remains unreachable past the poll retry budget."""
 
 
-# Re-exported: `tunix.dist_rl.worker` exposes it as part of its API.
+# Re-exported: `tunix.rl.infra.worker` exposes it as part of its API.
 stable_route_hash = routing.stable_route_hash
 
 

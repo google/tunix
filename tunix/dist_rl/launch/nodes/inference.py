@@ -30,9 +30,9 @@ import sys
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
-from tunix.dist_rl.worker import inference_worker as exp_inference_worker
 from tunix.models import automodel
 from tunix.rl.inference import inference_worker as rl_inference_worker
+from tunix.rl.infra.worker import inference_worker as exp_inference_worker
 
 LOCAL_WORKER_ID = "reference-inference-0"
 

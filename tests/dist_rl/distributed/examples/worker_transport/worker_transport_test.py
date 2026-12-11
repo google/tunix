@@ -15,7 +15,7 @@
 """Validation demo and test for local and remote worker transport.
 
 This module demonstrates and tests unified execution transport parity across
-local and remote workers using `tunix.dist_rl.worker.remote_execution`:
+local and remote workers using `tunix.rl.infra.worker.remote_execution`:
   1. Local Worker: Co-located in the orchestrator process via in-process
      transport (`transport.local(...)`).
   2. Remote Worker: Running in a separate OS subprocess via gRPC transport
@@ -41,7 +41,7 @@ import portpicker
 from tunix.dist_rl.distributed.examples.worker_transport import transport
 from tunix.dist_rl.distributed.examples.worker_transport.worker import Worker
 from tunix.dist_rl.distributed.runtime.contexts.local_context import LocalProcessContext
-from tunix.dist_rl.worker import remote_execution
+from tunix.rl.infra.worker import remote_execution
 
 
 def start_remote_worker_process(

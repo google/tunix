@@ -16,7 +16,7 @@ import threading
 import time
 
 from absl.testing import absltest
-from tunix.dist_rl.worker import device_idle_tracker
+from tunix.rl.infra.worker import device_idle_tracker
 
 
 class _FakeClock:

@@ -20,9 +20,9 @@ import dataclasses
 from typing import Any, Protocol, runtime_checkable
 import numpy as np
 from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.worker import remote_execution
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
+from tunix.rl.infra.worker import remote_execution
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

@@ -26,8 +26,8 @@ import time
 from typing import Any, Sequence
 
 from tunix.dist_rl.distributed.runtime.context import ProcessContext
-from tunix.dist_rl.worker import remote_execution
 from tunix.rl.common import datatypes
+from tunix.rl.infra.worker import remote_execution
 
 
 @dataclasses.dataclass(frozen=True)

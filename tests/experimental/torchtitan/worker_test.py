@@ -41,7 +41,6 @@ from tunix.dist_rl.orchestrator import distributed_rl_engine
 from tunix.dist_rl.orchestrator import orchestrator
 from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.worker import remote_execution
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
 from tunix.experimental.torchtitan.engine import TorchTitanEngineConfig
 from tunix.experimental.torchtitan import grpo_loss
@@ -50,6 +49,7 @@ from tunix.experimental.torchtitan.worker import slice_payload_for_rank
 from tunix.experimental.torchtitan.worker import TorchTitanTrainerWorker
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
+from tunix.rl.infra.worker import remote_execution
 from tunix.tests.rl import worker_registry_testing
 
 import multiprocessing

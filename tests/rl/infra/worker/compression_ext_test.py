@@ -21,8 +21,8 @@ from unittest import mock
 
 from absl.testing import absltest
 import numpy as np
-from tunix.dist_rl.worker import _compression_ext
-from tunix.dist_rl.worker import network as network_lib
+from tunix.rl.infra.worker import _compression_ext
+from tunix.rl.infra.worker import network as network_lib
 from tunix.rl import packing
 
 

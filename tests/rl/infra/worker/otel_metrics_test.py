@@ -24,9 +24,9 @@ from absl.testing import absltest
 from opentelemetry import metrics as otel_api
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
-from tunix.dist_rl.worker import otel_metrics
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_registry
+from tunix.rl.infra.worker import otel_metrics
 from tunix.tests.rl import otel_testing
 
 

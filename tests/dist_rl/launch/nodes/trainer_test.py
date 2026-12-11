@@ -30,9 +30,9 @@ from tunix.cli import config as cli_config
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
 from tunix.dist_rl.launch.nodes import trainer
-from tunix.dist_rl.worker import trainer_worker
 from tunix.rl.common import execution_target
 from tunix.rl.common import otel_setup
+from tunix.rl.infra.worker import trainer_worker
 from tunix.rl.train import peft_trainer_v2
 from tunix.rl.weight_sync import fs_synchronizer
 from tunix.sft import checkpoint_options

@@ -19,7 +19,7 @@ import types
 from absl.testing import absltest
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
-from tunix.dist_rl.worker import otel_metrics
+from tunix.rl.infra.worker import otel_metrics
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import vllm_testing
 

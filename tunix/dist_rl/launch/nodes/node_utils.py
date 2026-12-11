@@ -39,12 +39,12 @@ from jax.sharding import Mesh
 import transformers
 from tunix.dist_rl.distributed.runtime import context as context_lib
 from tunix.dist_rl.launch.common import resolve_config
-from tunix.dist_rl.worker import abstract_worker
-from tunix.dist_rl.worker import remote_execution
 from tunix.rl.common import datatypes
 from tunix.rl.common import env_utils
 from tunix.rl.common import otel_registry
 from tunix.rl.common import otel_setup
+from tunix.rl.infra.worker import abstract_worker
+from tunix.rl.infra.worker import remote_execution
 
 NodeRole = Literal["trainer", "rollout", "inference"]
 # Every process of a run: the orchestrator and the worker nodes.

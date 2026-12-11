@@ -29,7 +29,7 @@ three deployment cases:
 
 from typing import Any
 
-from tunix.dist_rl.worker import remote_execution
+from tunix.rl.infra.worker import remote_execution
 
 
 def local(cls: Any, *args: Any, **kwargs: Any) -> remote_execution.ActorHandle:

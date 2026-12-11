@@ -258,7 +258,7 @@ class OtelDashboardTest(absltest.TestCase):
       elif isinstance(node, ast.ImportFrom) and node.module:
         imported.append(node.module)
     for mod in imported:
-      self.assertFalse(mod.startswith("tunix.dist_rl.worker"), msg=mod)
+      self.assertFalse(mod.startswith("tunix.rl.infra.worker"), msg=mod)
       self.assertFalse(mod.startswith("tunix.dist_rl.orchestrator"), msg=mod)
       self.assertFalse(mod.startswith("jax"), msg=mod)
 
