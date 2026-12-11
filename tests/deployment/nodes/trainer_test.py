@@ -23,6 +23,7 @@ import types
 from unittest import mock
 
 from absl.testing import absltest
+import jax.numpy as jnp
 from jax.sharding import Mesh
 import omegaconf
 from orbax.checkpoint import v1 as ocp_v1
@@ -902,6 +903,77 @@ class MaxTextTrainerFactoryTest(absltest.TestCase):
         mesh=mock_create_mesh.return_value,
         tokenizer_pad_id=7,
         wrap_with_tunix_adapter=True,
+    )
+
+  def test_plumbs_delta_patch_capacity_fn_when_enabled(
+      self, mock_build_cfg, mock_create_mesh, _
+  ):
+    factory, _ = trainer._create_maxtext_trainer_factory(
+        _hp(
+            *_MAXTEXT_ARGV,
+            "rollout_model_config.model_source=maxtext",
+            "rollout_model_config.kwargs.maxtext_model_name=qwen3-0.6b",
+            "rollout_engine=vllm",
+            "weight_sync_config.mode=raiden",
+            "weight_sync_config.raiden.delta.full_round_interval=10",
+            "weight_sync_config.raiden.delta.capacity_fraction=0.05",
+            "weight_sync_config.raiden.delta.min_tensor_bytes=512",
+        ),
+        "trainer-0",
+    )
+    with mock.patch.object(
+        maxtext_utils, "create_maxtext_engine", autospec=True
+    ) as engine:
+      factory()
+    self.assertEqual(engine.call_args.args, (mock_build_cfg.return_value,))
+    self.assertIs(
+        engine.call_args.kwargs["mesh"], mock_create_mesh.return_value
+    )
+    cap_fn = engine.call_args.kwargs["raiden_patch_capacity_fn"]
+    self.assertTrue(callable(cap_fn))
+    # 32*32*1 = 1024 B >= 512; ceil(1024 * 0.05) = 52.
+    self.assertEqual(
+        cap_fn("mlp.wi", jnp.zeros((32, 32), dtype=jnp.float8_e4m3fn)), 52
+    )
+    # Below min_tensor_bytes (64 B < 512) and bf16 disabled by default.
+    self.assertEqual(
+        cap_fn("small.w", jnp.zeros((8, 8), dtype=jnp.float8_e4m3fn)), 0
+    )
+    self.assertEqual(
+        cap_fn("attn.q", jnp.zeros((32, 32), dtype=jnp.bfloat16)), 0
+    )
+
+  def test_plumbs_bf16_delta_patch_capacity_fn_when_enabled(
+      self, mock_build_cfg, mock_create_mesh, _
+  ):
+    del mock_build_cfg, mock_create_mesh
+    factory, _ = trainer._create_maxtext_trainer_factory(
+        _hp(
+            *_MAXTEXT_ARGV,
+            "rollout_model_config.model_source=maxtext",
+            "rollout_model_config.kwargs.maxtext_model_name=qwen3-0.6b",
+            "rollout_engine=vllm",
+            "weight_sync_config.mode=raiden",
+            "weight_sync_config.raiden.delta.full_round_interval=10",
+            "weight_sync_config.raiden.delta.capacity_fraction=0.05",
+            "weight_sync_config.raiden.delta.min_tensor_bytes=0",
+            "weight_sync_config.raiden.delta.bf16_capacity_fraction=0.05",
+            "weight_sync_config.raiden.delta.bf16_min_tensor_bytes=1024",
+        ),
+        "trainer-0",
+    )
+    with mock.patch.object(
+        maxtext_utils, "create_maxtext_engine", autospec=True
+    ) as engine:
+      factory()
+    cap_fn = engine.call_args.kwargs["raiden_patch_capacity_fn"]
+    # 32*32*2 = 2048 B >= 1024; ceil(1024 * 0.05) = 52.
+    self.assertEqual(
+        cap_fn("attn.q", jnp.zeros((32, 32), dtype=jnp.bfloat16)), 52
+    )
+    # 16*16*2 = 512 B < 1024 -> stays dense.
+    self.assertEqual(
+        cap_fn("attn.small", jnp.zeros((16, 16), dtype=jnp.bfloat16)), 0
     )
 
   def test_plumbs_checkpointing_options(self, mock_build_cfg, *_):

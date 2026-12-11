@@ -1910,6 +1910,8 @@ def _validate_dist_invariants(
         f"{common_datatypes.WeightSyncMode.RAIDEN.value!r}, got"
         f" {ws['mode']!r}."
     )
+  _validate_raiden_align_settings(hp)
+  _validate_raiden_delta_settings(hp)
   if ws["mode"] == common_datatypes.WeightSyncMode.BASIC.value:
     rollout_engine = hp.config["rollout_engine"]
     if rollout_engine != "inprocess_vllm":
@@ -2810,9 +2812,14 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   # No weight updates run in eval; keep `partial_rollout` off so eval checkpoint
   # loads reallocate the KV cache.
   weight_sync["in_flight_weight_updates"] = False
-  # `auto_h2d=false` is a Raiden setting, which `RolloutConfig` rejects
-  # without Raiden.
-  weight_sync["raiden"]["auto_h2d"] = True
+  # `auto_h2d=false`, `align_trainer_sharding_to_rollout=true`, and delta sync
+  # are Raiden-only settings; reset them when eval turns weight sync off so
+  # rollout/orchestrator nodes stay inert and the resolved config stays valid.
+  raiden = weight_sync["raiden"]
+  raiden["auto_h2d"] = True
+  raiden["align_trainer_sharding_to_rollout"] = False
+  raiden["delta"]["full_round_interval"] = None
+  raiden["delta"]["bf16_capacity_fraction"] = 0.0
   _mutable_section(hp, "cluster_config")["run_inference_node"] = False
 
 
@@ -3081,6 +3088,124 @@ def _validate_library_settings(hp: cli_config.HyperParameters) -> None:
         "dist_training_config.ckpt_d2h_concurrent_gb only applies to the"
         " MaxText trainer (actor_model_config.model_source='maxtext'); the"
         f" Tunix trainer has no D2H cap yet, so leave it null (got {gb})."
+    )
+
+
+def _validate_non_negative_int(key: str, value: object) -> None:
+  """Validates that `value` is a non-negative non-bool integer."""
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise TypeError(f"{key} must be an int, got {value!r}.")
+  if value < 0:
+    raise ValueError(f"{key} must be >= 0, got {value}.")
+
+
+def _validate_unit_fraction(
+    key: str, value: object, *, allow_zero: bool
+) -> float:
+  """Checks `value` is a finite non-bool number in `(0, 1]` or `[0, 1]`."""
+  bound = "[0, 1]" if allow_zero else "(0, 1]"
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    raise TypeError(f"{key} must be a float in {bound}, got {value!r}.")
+  fraction = float(value)
+  lower_ok = fraction >= 0.0 if allow_zero else fraction > 0.0
+  if not (math.isfinite(fraction) and lower_ok and fraction <= 1.0):
+    raise ValueError(f"{key} must be in {bound}, got {value!r}.")
+  return fraction
+
+
+def _validate_raiden_align_settings(hp: cli_config.HyperParameters) -> None:
+  """Validates `weight_sync_config.raiden` trainer ICI alignment settings."""
+  ws = hp.config_mapping("weight_sync_config")
+  raiden = ws["raiden"]
+  align = raiden["align_trainer_sharding_to_rollout"]
+  if not isinstance(align, bool):
+    raise TypeError(
+        "weight_sync_config.raiden.align_trainer_sharding_to_rollout must be a"
+        f" bool, got {align!r}."
+    )
+  raiden_mode = common_datatypes.WeightSyncMode.RAIDEN.value
+  if align and ws["mode"] != raiden_mode:
+    raise ValueError(
+        "weight_sync_config.raiden.align_trainer_sharding_to_rollout requires"
+        f" weight_sync_config.mode={raiden_mode!r}, got {ws['mode']!r}."
+    )
+  _validate_non_negative_int(
+      "weight_sync_config.raiden.replicate_max_bytes",
+      raiden["replicate_max_bytes"],
+  )
+
+
+def _validate_raiden_delta_settings(hp: cli_config.HyperParameters) -> None:
+  """Validates `weight_sync_config.raiden.delta` settings."""
+  ws = hp.config_mapping("weight_sync_config")
+  raiden = ws["raiden"]
+  delta = raiden["delta"]
+  if not isinstance(delta, Mapping):
+    raise TypeError(
+        "weight_sync_config.raiden.delta must be a mapping, got"
+        f" {type(delta).__name__}."
+    )
+  _validate_unit_fraction(
+      "weight_sync_config.raiden.delta.capacity_fraction",
+      delta["capacity_fraction"],
+      allow_zero=False,
+  )
+  _validate_non_negative_int(
+      "weight_sync_config.raiden.delta.min_tensor_bytes",
+      delta["min_tensor_bytes"],
+  )
+  bf16_fraction = _validate_unit_fraction(
+      "weight_sync_config.raiden.delta.bf16_capacity_fraction",
+      delta["bf16_capacity_fraction"],
+      allow_zero=True,
+  )
+  _validate_non_negative_int(
+      "weight_sync_config.raiden.delta.bf16_min_tensor_bytes",
+      delta["bf16_min_tensor_bytes"],
+  )
+  interval = delta["full_round_interval"]
+  if interval is None and bf16_fraction > 0.0:
+    raise ValueError(
+        "weight_sync_config.raiden.delta.bf16_capacity_fraction > 0 requires"
+        " weight_sync_config.raiden.delta.full_round_interval to be set."
+    )
+  if interval is None:
+    return
+  if not _is_int(interval):
+    raise TypeError(
+        "weight_sync_config.raiden.delta.full_round_interval must be an int"
+        f" or null, got {interval!r}."
+    )
+  if interval < 1:
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval must be >= 1,"
+        f" got {interval}."
+    )
+  raiden_mode = common_datatypes.WeightSyncMode.RAIDEN.value
+  if ws["mode"] != raiden_mode:
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval requires"
+        f" weight_sync_config.mode={raiden_mode!r}, got {ws['mode']!r}."
+    )
+  actor_source = hp.config_mapping("actor_model_config")["model_source"]
+  if actor_source != "maxtext":
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval requires"
+        " actor_model_config.model_source='maxtext', got"
+        f" {actor_source!r}."
+    )
+  rollout_engine = hp.config["rollout_engine"]
+  if hp.config["run_mode"] != "eval" and rollout_engine != "vllm":
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval requires"
+        f" rollout_engine='vllm', got {rollout_engine!r}."
+    )
+  use_ffi = raiden["use_ffi"]
+  if use_ffi is not None and not use_ffi:
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval requires"
+        " Raiden FFI and cannot be used with"
+        " weight_sync_config.raiden.use_ffi=false."
     )
 
 

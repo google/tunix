@@ -89,6 +89,14 @@ class MockActorHandle(mock.MagicMock):
     self.get_metrics = mock.AsyncMock(return_value={})
     self.get_target_state = mock.AsyncMock(return_value={"params": 1})
     self.set_target_state = mock.AsyncMock()
+    self.get_weight_mesh_shapes = mock.AsyncMock(
+        return_value={"token_embedder.embedding": [8, 1]}
+    )
+    self.set_rollout_mesh_shapes = mock.AsyncMock(
+        return_value=datatypes.Response(
+            metadata={"rollout_mesh_shapes_configured": True}
+        )
+    )
     self.fetch_staged = mock.AsyncMock(return_value={})
     self.release_staged = mock.AsyncMock(return_value=0)
     self.clear_staged = mock.AsyncMock(return_value=0)
@@ -160,6 +168,7 @@ def _make_engine(
     weight_sync_coordinator=None,
     fault_tolerance_config: datatypes.FaultToleranceConfig | None = None,
     configured_trainers=None,
+    **engine_kwargs,
 ) -> distributed_rl_engine.DistributedRLEngine:
   registry = (
       registry if registry is not None else worker_registry.WorkerRegistry()
@@ -184,6 +193,7 @@ def _make_engine(
       weight_sync_coordinator=weight_sync_coordinator,
       fault_tolerance_manager=ftm,
       configured_trainers=configured_trainers,
+      **engine_kwargs,
   )
 
 
@@ -837,6 +847,233 @@ class DistributedRLEngineTest(absltest.TestCase):
         )
 
     asyncio.run(_run())
+
+  def test_rollout_mesh_shapes_alignment_disabled_by_default(self):
+    self.assertEqual(
+        self.engine._align_trainer_replicate_max_bytes, 16 * 1024 * 1024
+    )
+
+    async def _run():
+      await self.engine.prepare_rollout_policy(
+          role=datatypes.Role.ACTOR, sync_weights=False
+      )
+      self.mock_rollout_1.get_weight_mesh_shapes.assert_not_called()
+      self.mock_actor.set_rollout_mesh_shapes.assert_not_called()
+
+    asyncio.run(_run())
+
+  def test_rollout_mesh_shapes_alignment_runs_once_before_r0_sync(self):
+    call_order: list[str] = []
+
+    async def _get_mesh_shapes():
+      call_order.append("get_weight_mesh_shapes")
+      return {"decoder.layers.0.moe.routed_experts.wo_scale": [8, 1, 1]}
+
+    async def _set_mesh_shapes(**kwargs):
+      del kwargs
+      call_order.append("set_rollout_mesh_shapes")
+      return datatypes.Response(
+          metadata={"rollout_mesh_shapes_configured": True}
+      )
+
+    class _FakeResult:
+      policy_version = 0
+      workers = ()
+
+    class _OrderRecordingCoordinator:
+
+      async def sync(self, policy_version=0, **kwargs):
+        del kwargs
+        call_order.append("sync_weights")
+        _FakeResult.policy_version = policy_version
+        return _FakeResult
+
+    self.mock_rollout_1.get_weight_mesh_shapes.side_effect = _get_mesh_shapes
+    self.mock_actor.set_rollout_mesh_shapes.side_effect = _set_mesh_shapes
+
+    engine = _make_engine(
+        rollout_workers=[self.mock_rollout_1],
+        trainer_workers={datatypes.Role.ACTOR: self.mock_actor},
+        weight_sync_coordinator=_OrderRecordingCoordinator(),
+        align_trainer_sharding_to_rollout=True,
+        align_trainer_replicate_max_bytes=8 * 1024 * 1024,
+    )
+    # Works even when the rollout worker is still PENDING_WEIGHT_SYNC.
+    worker_registry_testing.set_status(
+        engine._registry,
+        "rollout-0",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+
+    async def _run():
+      await engine.prepare_rollout_policy(
+          role=datatypes.Role.ACTOR, sync_weights=True
+      )
+      # Second call with the same trainer handle is a no-op for alignment.
+      await engine.prepare_rollout_policy(
+          role=datatypes.Role.ACTOR, sync_weights=False
+      )
+
+      # Replacing the trainer handle re-runs alignment for the new handle.
+      replacement_actor = MockActorHandle(name="trainer-actor-2")
+      replacement_actor.set_rollout_mesh_shapes.side_effect = _set_mesh_shapes
+      engine._registry.unregister(f"trainer-{datatypes.Role.ACTOR}")
+      engine._registry.register_handle(
+          "trainer-actor-2", [datatypes.Role.ACTOR], replacement_actor
+      )
+      worker_registry_testing.set_status(
+          engine._registry,
+          "trainer-actor-2",
+          worker_registry.AdmissionStatus.ACTIVE,
+      )
+      await engine.prepare_rollout_policy(
+          role=datatypes.Role.ACTOR, sync_weights=False
+      )
+      replacement_actor.set_rollout_mesh_shapes.assert_called_once_with(
+          mesh_shapes={
+              "decoder.layers.0.moe.routed_experts.wo_scale": [8, 1, 1]
+          },
+          replicate_max_bytes=8 * 1024 * 1024,
+      )
+
+    asyncio.run(_run())
+    self.assertEqual(
+        call_order,
+        [
+            "get_weight_mesh_shapes",
+            "set_rollout_mesh_shapes",
+            "sync_weights",
+            "get_weight_mesh_shapes",
+            "set_rollout_mesh_shapes",
+        ],
+    )
+    self.mock_actor.set_rollout_mesh_shapes.assert_called_once_with(
+        mesh_shapes={"decoder.layers.0.moe.routed_experts.wo_scale": [8, 1, 1]},
+        replicate_max_bytes=8 * 1024 * 1024,
+    )
+
+  def test_rollout_mesh_shapes_alignment_handles_fallbacks_and_errors(self):
+    async def _run():
+      engine = _make_engine(
+          rollout_workers=[self.mock_rollout_1],
+          trainer_workers={datatypes.Role.ACTOR: self.mock_actor},
+          align_trainer_sharding_to_rollout=True,
+      )
+
+      # Empty/None shapes from rollout skips trainer call with a warning.
+      self.mock_rollout_1.get_weight_mesh_shapes.return_value = None
+      with self.assertLogs(level="WARNING") as logs:
+        await engine.prepare_rollout_policy(
+            role=datatypes.Role.ACTOR, sync_weights=False
+        )
+      self.assertIn("no weight mesh shapes", "\n".join(logs.output))
+      self.mock_actor.set_rollout_mesh_shapes.assert_not_called()
+
+      # Direct AttributeError and remote RemoteCallError wrapping AttributeError
+      # degrade gracefully with a warning.
+      for exc in (
+          AttributeError("no get_weight_mesh_shapes"),
+          remote_execution.RemoteCallError(
+              "RemoteExecutionError [AttributeError]: Method"
+              " 'get_weight_mesh_shapes' not found on RolloutWorker."
+          ),
+      ):
+        self.mock_rollout_1.get_weight_mesh_shapes.side_effect = exc
+        with self.assertLogs(level="WARNING") as logs:
+          await engine.prepare_rollout_policy(
+              role=datatypes.Role.ACTOR, sync_weights=False
+          )
+        self.assertIn("mesh shape handshake", "\n".join(logs.output))
+        self.mock_actor.set_rollout_mesh_shapes.assert_not_called()
+
+      # Unrelated RuntimeError propagates loudly.
+      self.mock_rollout_1.get_weight_mesh_shapes.side_effect = RuntimeError(
+          "conflicting weight mesh shapes"
+      )
+      with self.assertRaisesRegex(
+          RuntimeError, "conflicting weight mesh shapes"
+      ):
+        await engine.prepare_rollout_policy(
+            role=datatypes.Role.ACTOR, sync_weights=False
+        )
+
+      # Valid boundary align_trainer_replicate_max_bytes=0 forwards 0.
+      zero_actor = MockActorHandle(name="trainer-actor-zero")
+      zero_rollout_1 = MockActorHandle(name="rollout-zero-1")
+      zero_rollout_2 = MockActorHandle(name="rollout-zero-2")
+      zero_rollout_1.get_weight_mesh_shapes.return_value = {"w": [4, 2]}
+      zero_rollout_2.get_weight_mesh_shapes.return_value = {"w": [4, 2]}
+      zero_engine = _make_engine(
+          rollout_workers=[zero_rollout_1, zero_rollout_2],
+          trainer_workers={datatypes.Role.ACTOR: zero_actor},
+          align_trainer_sharding_to_rollout=True,
+          align_trainer_replicate_max_bytes=0,
+      )
+      await zero_engine.prepare_rollout_policy(
+          role=datatypes.Role.ACTOR, sync_weights=False
+      )
+      zero_rollout_1.get_weight_mesh_shapes.assert_awaited_once()
+      zero_rollout_2.get_weight_mesh_shapes.assert_awaited_once()
+      zero_actor.set_rollout_mesh_shapes.assert_called_once_with(
+          mesh_shapes={"w": [4, 2]},
+          replicate_max_bytes=0,
+      )
+
+      # Disagreeing rollout workers (different shapes or partial None) fail
+      # loud without configuring the trainer.
+      for shapes_pair in (
+          ({"w": [4, 2]}, {"w": [2, 4]}),
+          ({"w": [4, 2]}, None),
+          (None, {"w": [4, 2]}),
+      ):
+        with self.subTest(shapes_pair=shapes_pair):
+          r0 = MockActorHandle(name="rollout-mismatch-0")
+          r1 = MockActorHandle(name="rollout-mismatch-1")
+          t0 = MockActorHandle(name="trainer-mismatch")
+          r0.get_weight_mesh_shapes.return_value = shapes_pair[0]
+          r1.get_weight_mesh_shapes.return_value = shapes_pair[1]
+          mismatch_engine = _make_engine(
+              rollout_workers=[r0, r1],
+              trainer_workers={datatypes.Role.ACTOR: t0},
+              align_trainer_sharding_to_rollout=True,
+          )
+          with self.assertRaisesRegex(
+              RuntimeError, "conflicting weight mesh shapes"
+          ):
+            await mismatch_engine.prepare_rollout_policy(
+                role=datatypes.Role.ACTOR, sync_weights=False
+            )
+          t0.set_rollout_mesh_shapes.assert_not_called()
+
+      # Trainer returning rollout_mesh_shapes_configured=False logs a warning.
+      self.mock_rollout_1.get_weight_mesh_shapes.side_effect = None
+      self.mock_rollout_1.get_weight_mesh_shapes.return_value = {"w": [4, 2]}
+      self.mock_actor.set_rollout_mesh_shapes.return_value = datatypes.Response(
+          metadata={"rollout_mesh_shapes_configured": False}
+      )
+      with self.assertLogs(level="WARNING") as logs:
+        await engine.prepare_rollout_policy(
+            role=datatypes.Role.ACTOR, sync_weights=False
+        )
+      self.assertIn(
+          "does not support rollout mesh shape alignment",
+          "\n".join(logs.output),
+      )
+
+    asyncio.run(_run())
+
+    bad_align = "true"
+    with self.assertRaisesRegex(
+        TypeError, "align_trainer_sharding_to_rollout must be a bool"
+    ):
+      _make_engine(align_trainer_sharding_to_rollout=bad_align)
+    for bad_bytes in (True, -1, 1.5):
+      with self.subTest(bad_bytes=bad_bytes):
+        with self.assertRaisesRegex(
+            ValueError,
+            "align_trainer_replicate_max_bytes must be a non-negative int",
+        ):
+          _make_engine(align_trainer_replicate_max_bytes=bad_bytes)
 
   def test_sync_weights_requires_a_coordinator(self):
     async def _run():

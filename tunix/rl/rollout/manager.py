@@ -589,8 +589,15 @@ class RolloutManager:
     """Reopens rollout admission after an aborted round."""
     return self._traffic.reopen()
 
-  async def bind_weight_sync(self, **kwargs) -> Any:
+  async def bind_weight_sync(
+      self,
+      *,
+      delta_layers: Mapping[str, Mapping[str, object]] | None = None,
+      **kwargs: Any,
+  ) -> Any:
     """Binds the sampler's destination-side transport for this round."""
+    if delta_layers is not None:
+      kwargs["delta_layers"] = delta_layers
     return await self.sampler.bind_weight_sync(**kwargs)
 
   async def get_weight_sync_metadata(self, **kwargs) -> Any:
@@ -600,3 +607,7 @@ class RolloutManager:
   def get_target_state(self) -> Any:
     """Returns the sampler target-state skeleton used for trainer conversion."""
     return self.sampler.get_target_state()
+
+  async def get_weight_mesh_shapes(self) -> dict[str, list[int]] | None:
+    """Returns rollout per-weight mesh shapes for trainer ICI alignment."""
+    return await self.sampler.get_weight_mesh_shapes()

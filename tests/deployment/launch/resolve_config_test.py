@@ -3775,6 +3775,339 @@ class LauncherSettingsTest(absltest.TestCase):
           ])
 
 
+_MAXTEXT_VLLM_RAIDEN_OVERRIDES = (
+    "model_config.model_source=maxtext",
+    "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+    "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+    "rollout_engine=vllm",
+    "weight_sync_config.mode=raiden",
+)
+
+
+class RaidenDeltaAndAlignTest(parameterized.TestCase):
+
+  def test_raiden_delta_defaults_off_and_accepts_valid_overrides(self):
+    hp = resolve_config.initialize([])
+    delta = hp.config_mapping("weight_sync_config")["raiden"]["delta"]
+    self.assertIsNone(delta["full_round_interval"])
+    self.assertEqual(delta["capacity_fraction"], 0.02)
+    self.assertEqual(delta["min_tensor_bytes"], 16777216)
+    self.assertEqual(delta["bf16_capacity_fraction"], 0.0)
+    self.assertEqual(delta["bf16_min_tensor_bytes"], 16777216)
+
+    enabled = resolve_config.initialize([
+        *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+        "weight_sync_config.raiden.delta.full_round_interval=10",
+        "weight_sync_config.raiden.delta.capacity_fraction=0.05",
+        "weight_sync_config.raiden.delta.min_tensor_bytes=0",
+        "weight_sync_config.raiden.delta.bf16_capacity_fraction=0.05",
+        "weight_sync_config.raiden.delta.bf16_min_tensor_bytes=1048576",
+    ])
+    en_delta = enabled.config_mapping("weight_sync_config")["raiden"]["delta"]
+    self.assertEqual(en_delta["full_round_interval"], 10)
+    self.assertEqual(en_delta["capacity_fraction"], 0.05)
+    self.assertEqual(en_delta["min_tensor_bytes"], 0)
+    self.assertEqual(en_delta["bf16_capacity_fraction"], 0.05)
+    self.assertEqual(en_delta["bf16_min_tensor_bytes"], 1048576)
+
+    upper_bounds = resolve_config.initialize([
+        *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+        "weight_sync_config.raiden.use_ffi=true",
+        "weight_sync_config.raiden.delta.full_round_interval=1",
+        "weight_sync_config.raiden.delta.capacity_fraction=1",
+        "weight_sync_config.raiden.delta.bf16_capacity_fraction=1.0",
+    ])
+    ub_delta = upper_bounds.config_mapping("weight_sync_config")["raiden"][
+        "delta"
+    ]
+    self.assertEqual(ub_delta["full_round_interval"], 1)
+    self.assertEqual(ub_delta["capacity_fraction"], 1)
+    self.assertEqual(ub_delta["bf16_capacity_fraction"], 1.0)
+
+  def test_raiden_align_defaults_off_and_accepts_valid_overrides(self):
+    hp = resolve_config.initialize([])
+    raiden = hp.config_mapping("weight_sync_config")["raiden"]
+    self.assertFalse(raiden["align_trainer_sharding_to_rollout"])
+    self.assertEqual(raiden["replicate_max_bytes"], 16777216)
+
+    enabled = resolve_config.initialize([
+        "weight_sync_config.mode=raiden",
+        "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+        "weight_sync_config.raiden.replicate_max_bytes=8388608",
+    ])
+    en_raiden = enabled.config_mapping("weight_sync_config")["raiden"]
+    self.assertTrue(en_raiden["align_trainer_sharding_to_rollout"])
+    self.assertEqual(en_raiden["replicate_max_bytes"], 8388608)
+
+  @parameterized.named_parameters(
+      (
+          "delta_with_mode_none",
+          [
+              "weight_sync_config.mode=none",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires weight_sync_config\.mode='raiden'",
+      ),
+      (
+          "delta_with_mode_in_memory",
+          [
+              "weight_sync_config.mode=in_memory",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires weight_sync_config\.mode='raiden'",
+      ),
+      (
+          "delta_with_mode_fs",
+          [
+              "weight_sync_config.mode=fs",
+              "weight_sync_config.staging_dir=gs://bucket/ws",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires weight_sync_config\.mode='raiden'",
+      ),
+      (
+          "delta_with_mode_basic",
+          [
+              "weight_sync_config.mode=basic",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires weight_sync_config\.mode='raiden'",
+      ),
+      (
+          "delta_requires_maxtext_actor",
+          [
+              "rollout_engine=vllm",
+              "weight_sync_config.mode=raiden",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          (
+              r"full_round_interval requires"
+              r" actor_model_config\.model_source='maxtext'"
+          ),
+      ),
+      (
+          "delta_requires_vllm_rollout_inprocess",
+          [
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "rollout_engine=inprocess_vllm",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires rollout_engine='vllm'",
+      ),
+      (
+          "delta_requires_vllm_rollout_vanilla",
+          [
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "rollout_engine=vanilla",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires rollout_engine='vllm'",
+      ),
+      (
+          "delta_rejects_use_ffi_false",
+          [
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "weight_sync_config.raiden.use_ffi=false",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"weight_sync_config\.raiden\.use_ffi=false",
+      ),
+      (
+          "interval_zero",
+          ["weight_sync_config.raiden.delta.full_round_interval=0"],
+          ValueError,
+          "full_round_interval must be >= 1",
+      ),
+      (
+          "interval_bool",
+          ["weight_sync_config.raiden.delta.full_round_interval=true"],
+          TypeError,
+          "full_round_interval must be an int or null",
+      ),
+      (
+          "interval_float",
+          ["weight_sync_config.raiden.delta.full_round_interval=1.5"],
+          TypeError,
+          "full_round_interval must be an int or null",
+      ),
+      (
+          "capacity_fraction_zero",
+          ["weight_sync_config.raiden.delta.capacity_fraction=0.0"],
+          ValueError,
+          r"capacity_fraction must be in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_gt_one",
+          ["weight_sync_config.raiden.delta.capacity_fraction=1.5"],
+          ValueError,
+          r"capacity_fraction must be in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_nan",
+          ["weight_sync_config.raiden.delta.capacity_fraction=.nan"],
+          ValueError,
+          r"capacity_fraction must be in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_inf",
+          ["weight_sync_config.raiden.delta.capacity_fraction=.inf"],
+          ValueError,
+          r"capacity_fraction must be in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_neg_inf",
+          ["weight_sync_config.raiden.delta.capacity_fraction=-.inf"],
+          ValueError,
+          r"capacity_fraction must be in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_bool",
+          ["weight_sync_config.raiden.delta.capacity_fraction=true"],
+          TypeError,
+          r"capacity_fraction must be a float in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_str",
+          ["weight_sync_config.raiden.delta.capacity_fraction='0.05'"],
+          TypeError,
+          r"capacity_fraction must be a float in \(0, 1\]",
+      ),
+      (
+          "min_tensor_bytes_negative",
+          ["weight_sync_config.raiden.delta.min_tensor_bytes=-1"],
+          ValueError,
+          "min_tensor_bytes must be >= 0",
+      ),
+      (
+          "min_tensor_bytes_bool",
+          ["weight_sync_config.raiden.delta.min_tensor_bytes=true"],
+          TypeError,
+          "min_tensor_bytes must be an int",
+      ),
+      (
+          "min_tensor_bytes_float",
+          ["weight_sync_config.raiden.delta.min_tensor_bytes=1.5"],
+          TypeError,
+          "min_tensor_bytes must be an int",
+      ),
+      (
+          "bf16_fraction_without_interval",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=0.05"],
+          ValueError,
+          "bf16_capacity_fraction > 0 requires",
+      ),
+      (
+          "bf16_fraction_negative",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=-0.1"],
+          ValueError,
+          r"bf16_capacity_fraction must be in \[0, 1\]",
+      ),
+      (
+          "bf16_fraction_gt_one",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=1.5"],
+          ValueError,
+          r"bf16_capacity_fraction must be in \[0, 1\]",
+      ),
+      (
+          "bf16_fraction_nan",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=.nan"],
+          ValueError,
+          r"bf16_capacity_fraction must be in \[0, 1\]",
+      ),
+      (
+          "bf16_fraction_inf",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=.inf"],
+          ValueError,
+          r"bf16_capacity_fraction must be in \[0, 1\]",
+      ),
+      (
+          "bf16_fraction_bool",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=true"],
+          TypeError,
+          r"bf16_capacity_fraction must be a float in \[0, 1\]",
+      ),
+      (
+          "bf16_fraction_str",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction='0.05'"],
+          TypeError,
+          r"bf16_capacity_fraction must be a float in \[0, 1\]",
+      ),
+      (
+          "bf16_min_tensor_bytes_negative",
+          ["weight_sync_config.raiden.delta.bf16_min_tensor_bytes=-1"],
+          ValueError,
+          "bf16_min_tensor_bytes must be >= 0",
+      ),
+      (
+          "bf16_min_tensor_bytes_bool",
+          ["weight_sync_config.raiden.delta.bf16_min_tensor_bytes=false"],
+          TypeError,
+          "bf16_min_tensor_bytes must be an int",
+      ),
+      (
+          "bf16_min_tensor_bytes_float",
+          ["weight_sync_config.raiden.delta.bf16_min_tensor_bytes=1.5"],
+          TypeError,
+          "bf16_min_tensor_bytes must be an int",
+      ),
+      (
+          "align_with_mode_none",
+          [
+              "weight_sync_config.mode=none",
+              "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+          ],
+          ValueError,
+          (
+              r"align_trainer_sharding_to_rollout requires"
+              r" weight_sync_config\.mode='raiden'"
+          ),
+      ),
+      (
+          "align_non_bool",
+          ["weight_sync_config.raiden.align_trainer_sharding_to_rollout=1"],
+          TypeError,
+          "align_trainer_sharding_to_rollout must be a bool",
+      ),
+      (
+          "replicate_max_bytes_negative",
+          ["weight_sync_config.raiden.replicate_max_bytes=-1"],
+          ValueError,
+          "replicate_max_bytes must be >= 0",
+      ),
+      (
+          "replicate_max_bytes_bool",
+          ["weight_sync_config.raiden.replicate_max_bytes=true"],
+          TypeError,
+          "replicate_max_bytes must be an int",
+      ),
+      (
+          "replicate_max_bytes_float",
+          ["weight_sync_config.raiden.replicate_max_bytes=1.5"],
+          TypeError,
+          "replicate_max_bytes must be an int",
+      ),
+      (
+          "delta_non_mapping",
+          ["weight_sync_config.raiden.delta=123"],
+          TypeError,
+          r"weight_sync_config\.raiden\.delta must be a mapping",
+      ),
+  )
+  def test_rejects_invalid_raiden_delta_and_align_settings(
+      self, overrides, exc_type, pattern
+  ):
+    with self.assertRaisesRegex(exc_type, pattern):
+      resolve_config.initialize(overrides)
+
+
 _TASK_OVERRIDES = (
     "data_module=my_task.data",
     "env_class_path=my_env",
@@ -4115,6 +4448,43 @@ class EvalRunTest(parameterized.TestCase):
     ])
 
     self.assertTrue(hp.config["weight_sync_config"]["raiden"]["auto_h2d"])
+
+  def test_eval_resets_raiden_delta_and_alignment_settings(self):
+    hp = resolve_config.initialize([
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+        "weight_sync_config.raiden.delta.full_round_interval=10",
+        "weight_sync_config.raiden.delta.bf16_capacity_fraction=0.05",
+        "run_mode=eval",
+        *_CHECKPOINT,
+    ])
+
+    ws = hp.config_mapping("weight_sync_config")
+    self.assertEqual(ws["mode"], "none")
+    self.assertFalse(ws["raiden"]["align_trainer_sharding_to_rollout"])
+    self.assertIsNone(ws["raiden"]["delta"]["full_round_interval"])
+    self.assertEqual(ws["raiden"]["delta"]["bf16_capacity_fraction"], 0.0)
+
+  @parameterized.named_parameters(
+      ("delta", "weight_sync_config.raiden.delta.full_round_interval=10"),
+      (
+          "align",
+          "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+      ),
+  )
+  def test_eval_with_explicit_mode_none_still_rejects_raiden_delta_and_align(
+      self, extra
+  ):
+    with self.assertRaisesRegex(
+        ValueError, r"requires weight_sync_config\.mode='raiden'"
+    ):
+      resolve_config.initialize([
+          *_MAXTEXT_TRAINING_OVERRIDES,
+          "weight_sync_config.mode=none",
+          extra,
+          "run_mode=eval",
+          *_CHECKPOINT,
+      ])
 
   def test_eval_turns_off_training_only_rollout_settings(self):
     overrides = [

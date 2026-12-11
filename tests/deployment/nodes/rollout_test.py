@@ -26,6 +26,7 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax.numpy as jnp
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
@@ -1475,7 +1476,7 @@ class LoadEvalCheckpointTest(absltest.TestCase):
     self.loader.load_scanned_checkpoint.assert_not_called()
 
 
-class RolloutMainTest(absltest.TestCase):
+class RolloutMainTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -1879,6 +1880,54 @@ class RolloutMainTest(absltest.TestCase):
         "agentic_grpo_config.score_centering_top_k=64",
     )
     self.assertEqual(engine_kwargs["max_logprobs"], 64)
+
+  @parameterized.named_parameters(
+      (
+          "delta_off",
+          (*_MAXTEXT_ROLLOUT_ARGV, "rollout_engine=vllm"),
+          False,
+      ),
+      (
+          "delta_enabled",
+          (
+              *_MAXTEXT_ROLLOUT_ARGV,
+              "rollout_engine=vllm",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ),
+          True,
+      ),
+      (
+          "eval_resets_delta",
+          (
+              *_EVAL_CHECKPOINT_ARGV,
+              "rollout_engine=inprocess_vllm",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ),
+          False,
+      ),
+  )
+  def test_delta_config_defers_startup_weight_sync_bind(
+      self, overrides, expect_deferred
+  ):
+    tokenizer = mock.Mock()
+    with (
+        mock.patch.dict(
+            rollout._SAMPLER_BUILDERS,
+            {
+                "vllm": mock.Mock(return_value=mock.Mock()),
+                "inprocess_vllm": mock.Mock(return_value=mock.Mock()),
+            },
+        ),
+        mock.patch.object(rollout, "_create_chat_parser"),
+        mock.patch.object(
+            rollout.rollout_worker, "RolloutWorker", autospec=True
+        ) as worker_cls,
+    ):
+      rollout._create_rollout_worker(_hp(*overrides), "rollout-0", tokenizer)
+    if expect_deferred:
+      self.assertTrue(worker_cls.call_args.kwargs["defer_weight_sync_bind"])
+    else:
+      self.assertNotIn("defer_weight_sync_bind", worker_cls.call_args.kwargs)
 
 
 class ChatParserReasoningEffortTest(absltest.TestCase):
