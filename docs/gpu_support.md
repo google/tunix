@@ -21,10 +21,10 @@ Tunix provides two execution architectures:
     `RLEngine`)**: A single SPMD JAX controller process per host
     (`jax.process_count() >= 1`) coordinates training and rollout in-process
     over a shared or role-partitioned `jax.sharding.Mesh`.
-*   **Disaggregated Distributed RL Stack (`tunix.dist_rl`)**: Separate
-    `StandardRLProgram` / `RLProgram` orchestrator, `TrainerWorker`, and
-    `RolloutWorker` processes coordinate asynchronously across RPC, trajectory
-    stores, and cross-slice weight synchronization.
+*   **Disaggregated Distributed RL Stack (`tunix.rl.infra`, `tunix.deployment`)**:
+    Separate `StandardRLProgram` / `RLProgram` orchestrator, `TrainerWorker`,
+    and `RolloutWorker` processes coordinate asynchronously across RPC,
+    trajectory stores, and cross-slice weight synchronization.
 
 As of right now, JAX GPU support covers the following components and boundaries:
 
@@ -44,7 +44,7 @@ As of right now, JAX GPU support covers the following components and boundaries:
     `rollout_engine="vanilla"` in standalone scripts such as
     `train_frozenlake_qwen3.py`).
 *   **Not Yet Supported — Disaggregated Distributed RL Stack
-    (`tunix.dist_rl`)**: Multi-node `RLProgram` / `StandardRLProgram`
+    (`tunix.rl.infra`, `tunix.deployment`)**: Multi-node `RLProgram` / `StandardRLProgram`
     orchestration, `tunix.rl.infra.worker.{trainer_worker,rollout_worker}` worker
     nodes (`TrainerWorker`, `RolloutWorker`), and cross-slice Raiden weight sync
     (`tunix.rl.weight_sync`).

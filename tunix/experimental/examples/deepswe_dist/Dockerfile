@@ -57,8 +57,9 @@ RUN uv pip install .
 ARG NUMPY_VERSION=2.3.5
 ARG JAX_VERSION=0.11.0
 ARG FLAX_VERSION=0.12.7
-# Keep in sync with requirements/maxtext_requirements.txt.
-ARG DEFAULT_MAXTEXT_COMMIT=ca26c03cb5b8d474a595a0f579d86f99578798f5
+# Keep in sync with the `maxtext` commit pinned in
+# requirements/maxtext_requirements.txt (/app/requirements/ in this image).
+ARG DEFAULT_MAXTEXT_COMMIT=a7ce580184cb55de019b3f0b8dd30eb304a8a3a7
 
 # Install SFT/MaxText dependencies (unconditional) in one constrained resolution
 # so unpinned packages (e.g. tokamax) backtrack to versions compatible with the
