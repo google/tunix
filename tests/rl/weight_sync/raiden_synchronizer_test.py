@@ -14,6 +14,8 @@
 
 """Tests for RaidenSynchronizer."""
 
+import dataclasses
+import os
 import socket
 import struct
 import types
@@ -21,9 +23,11 @@ from unittest import mock
 import weakref
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.rl.common import datatypes
 from tunix.rl.weight_sync import raiden_synchronizer
 from tunix.rl.weight_sync import weight_utils
 
@@ -893,7 +897,7 @@ class RaidenSynchronizerTest(absltest.TestCase):
         sync.bind(self._state())
         init_ffi.assert_not_called()
         sync.d2h()
-    init_ffi.assert_called_once_with(is_d2h=True)
+    init_ffi.assert_called_once_with(is_d2h=True, delta_generations=None)
 
   def test_ffi_destination_init_runs_at_bind(self):
     with mock.patch.dict("os.environ", {"JAX_PLATFORMS": "proxy,cpu"}):
@@ -2100,6 +2104,947 @@ class RaidenSynchronizerTest(absltest.TestCase):
     self.assertIs(
         raiden_synchronizer.RaidenSynchronizer.h2d_mutates_in_place, True
     )
+
+
+class MakePatchCapacityFnTest(parameterized.TestCase):
+  """Tests JAX-native `make_patch_capacity_fn` selection and validation."""
+
+  def setUp(self):
+    super().setUp()
+    self.mesh_2 = jax.sharding.Mesh(np.array(jax.devices()[:2]), ("x",))
+    self.sharded = jax.sharding.NamedSharding(
+        self.mesh_2, jax.sharding.PartitionSpec("x", None)
+    )
+    self.replicated = jax.sharding.NamedSharding(
+        self.mesh_2, jax.sharding.PartitionSpec()
+    )
+
+  def _arr(self, shape, dtype, sharding=None):
+    return jax.device_put(
+        jnp.zeros(shape, dtype=dtype), sharding or self.sharded
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="fp8_e4m3fn",
+          dtype=jnp.float8_e4m3fn,
+          expected=4,
+      ),
+      dict(
+          testcase_name="fp8_e5m2",
+          dtype=jnp.float8_e5m2,
+          expected=4,
+      ),
+      dict(
+          testcase_name="fp8_e4m3fnuz",
+          dtype=jnp.float8_e4m3fnuz,
+          expected=4,
+      ),
+      dict(
+          testcase_name="int8",
+          dtype=jnp.int8,
+          expected=4,
+      ),
+      dict(
+          testcase_name="bool_rejected",
+          dtype=jnp.bool_,
+          expected=0,
+      ),
+      dict(
+          testcase_name="float4_e2m1fn_sub_byte_rejected",
+          dtype=jnp.float4_e2m1fn,
+          expected=0,
+      ),
+      dict(
+          testcase_name="int4_sub_byte_rejected",
+          dtype=jnp.int4,
+          expected=0,
+      ),
+      dict(
+          testcase_name="uint4_sub_byte_rejected",
+          dtype=jnp.uint4,
+          expected=0,
+      ),
+      dict(
+          testcase_name="int2_sub_byte_rejected",
+          dtype=jnp.int2,
+          expected=0,
+      ),
+      dict(
+          testcase_name="uint2_sub_byte_rejected",
+          dtype=jnp.uint2,
+          expected=0,
+      ),
+      dict(
+          testcase_name="bfloat16_disabled_by_default",
+          dtype=jnp.bfloat16,
+          expected=0,
+      ),
+      dict(
+          testcase_name="float32_rejected",
+          dtype=jnp.float32,
+          expected=0,
+      ),
+      dict(
+          testcase_name="float0_rejected",
+          dtype=jax.dtypes.float0,
+          expected=0,
+      ),
+  )
+  def test_dtype_selection_and_sub_byte_rejection(self, dtype, expected):
+    fn = raiden_synchronizer.make_patch_capacity_fn(
+        capacity_fraction=0.25, min_tensor_bytes=16
+    )
+    # (8, 4) sharded over 2 devices -> shard (4, 4) = 16 elems, 25% = 4.
+    self.assertEqual(fn("w", self._arr((8, 4), dtype)), expected)
+
+  def test_respects_min_tensor_bytes_and_bf16_settings(self):
+    fn = raiden_synchronizer.make_patch_capacity_fn(
+        capacity_fraction=0.1,
+        min_tensor_bytes=32,
+        bf16_capacity_fraction=0.25,
+        bf16_min_tensor_bytes=64,
+    )
+    # 8-bit: (4, 4) = 16 B < 32 B -> 0; (8, 4) = 32 B >= 32 B -> ceil(1.6) = 2.
+    self.assertEqual(fn("small_fp8", self._arr((4, 4), jnp.float8_e4m3fn)), 0)
+    self.assertEqual(fn("big_fp8", self._arr((8, 4), jnp.float8_e4m3fn)), 2)
+    # 16-bit floating: (4, 4) = 32 B < 64 B -> 0; (8, 4) = 64 B -> 16*0.25 = 4.
+    self.assertEqual(fn("small_bf16", self._arr((4, 4), jnp.bfloat16)), 0)
+    self.assertEqual(fn("big_bf16", self._arr((8, 4), jnp.bfloat16)), 4)
+    self.assertEqual(fn("big_fp16", self._arr((8, 4), jnp.float16)), 4)
+    # 16-bit integer stays dense even when bf16_capacity_fraction > 0.
+    self.assertEqual(fn("big_int16", self._arr((8, 4), jnp.int16)), 0)
+
+  def test_indivisible_sharding_and_empty_shape_return_zero(self):
+    fn = raiden_synchronizer.make_patch_capacity_fn(
+        capacity_fraction=0.5, min_tensor_bytes=0
+    )
+    # Shape (5, 4) on 2-device NamedSharding triggers JAX's IndivisibleError
+    # (a ValueError) inside `shard_shape()`.
+    indivisible = jax.ShapeDtypeStruct(
+        (5, 4), jnp.float8_e4m3fn, sharding=self.sharded
+    )
+    self.assertEqual(fn("uneven", indivisible), 0)
+    empty = jax.ShapeDtypeStruct(
+        (0, 4), jnp.float8_e4m3fn, sharding=self.replicated
+    )
+    self.assertEqual(fn("empty", empty), 0)
+    scalar = jax.ShapeDtypeStruct(
+        (), jnp.float8_e4m3fn, sharding=self.replicated
+    )
+    self.assertEqual(fn("scalar", scalar), 0)
+
+  def test_clamps_capacity_to_min_one(self):
+    tiny_fn = raiden_synchronizer.make_patch_capacity_fn(
+        capacity_fraction=1e-9, min_tensor_bytes=0
+    )
+    self.assertEqual(
+        tiny_fn("w", self._arr((8, 4), jnp.float8_e4m3fn)), 1
+    )
+
+  def test_accepts_unit_capacity_fractions(self):
+    unit_fn = raiden_synchronizer.make_patch_capacity_fn(
+        capacity_fraction=1.0,
+        min_tensor_bytes=0,
+        bf16_capacity_fraction=1.0,
+        bf16_min_tensor_bytes=0,
+    )
+    # (8, 4) sharded over 2 devices -> shard (4, 4) = 16 elements.
+    self.assertEqual(unit_fn("fp8", self._arr((8, 4), jnp.float8_e4m3fn)), 16)
+    self.assertEqual(unit_fn("bf16", self._arr((8, 4), jnp.bfloat16)), 16)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="zero_fraction",
+          kwargs=dict(capacity_fraction=0.0),
+          pattern="capacity_fraction",
+      ),
+      dict(
+          testcase_name="negative_fraction",
+          kwargs=dict(capacity_fraction=-0.1),
+          pattern="capacity_fraction",
+      ),
+      dict(
+          testcase_name="gt_one_fraction",
+          kwargs=dict(capacity_fraction=1.5),
+          pattern="capacity_fraction",
+      ),
+      dict(
+          testcase_name="nan_fraction",
+          kwargs=dict(capacity_fraction=float("nan")),
+          pattern="capacity_fraction",
+      ),
+      dict(
+          testcase_name="inf_fraction",
+          kwargs=dict(capacity_fraction=float("inf")),
+          pattern="capacity_fraction",
+      ),
+      dict(
+          testcase_name="bool_fraction",
+          kwargs=dict(capacity_fraction=True),
+          pattern="capacity_fraction",
+      ),
+      dict(
+          testcase_name="negative_min_bytes",
+          kwargs=dict(capacity_fraction=0.1, min_tensor_bytes=-1),
+          pattern="min_tensor_bytes",
+      ),
+      dict(
+          testcase_name="bool_min_bytes",
+          kwargs=dict(capacity_fraction=0.1, min_tensor_bytes=True),
+          pattern="min_tensor_bytes",
+      ),
+      dict(
+          testcase_name="negative_bf16_fraction",
+          kwargs=dict(capacity_fraction=0.1, bf16_capacity_fraction=-0.1),
+          pattern="bf16_capacity_fraction",
+      ),
+      dict(
+          testcase_name="gt_one_bf16_fraction",
+          kwargs=dict(capacity_fraction=0.1, bf16_capacity_fraction=1.1),
+          pattern="bf16_capacity_fraction",
+      ),
+      dict(
+          testcase_name="bool_bf16_fraction",
+          kwargs=dict(capacity_fraction=0.1, bf16_capacity_fraction=False),
+          pattern="bf16_capacity_fraction",
+      ),
+      dict(
+          testcase_name="negative_bf16_min_bytes",
+          kwargs=dict(capacity_fraction=0.1, bf16_min_tensor_bytes=-1),
+          pattern="bf16_min_tensor_bytes",
+      ),
+      dict(
+          testcase_name="bool_bf16_min_bytes",
+          kwargs=dict(capacity_fraction=0.1, bf16_min_tensor_bytes=False),
+          pattern="bf16_min_tensor_bytes",
+      ),
+  )
+  def test_rejects_invalid_arguments(self, kwargs, pattern):
+    with self.assertRaisesRegex(ValueError, pattern):
+      raiden_synchronizer.make_patch_capacity_fn(**kwargs)
+
+
+@dataclasses.dataclass(frozen=True)
+class _FakePatchLayerInfo:
+  weight_layer_index: int
+  patch_layer_index: int
+  capacity: int
+  segment_words: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _FakeDeltaStatus:
+  device_statuses: tuple[str, ...]
+  changed_elements: tuple[int, ...] = ()
+  max_segment_changed: tuple[int, ...] = ()
+
+  @property
+  def round_status(self) -> str:
+    order = ("OK", "OVERFLOW", "NO_BASE")
+    return max(self.device_statuses, key=order.index, default="OK")
+
+
+class _FakeDeltaEndpoints:
+  """Endpoints of a delta-encoding start: the real ones plus `delta`."""
+
+  def __init__(self, endpoints, delta):
+    self._endpoints = endpoints
+    self.hosts = endpoints.hosts
+    self.delta = delta
+
+  def single_unit_registration(self):
+    return self._endpoints.single_unit_registration()
+
+
+class DeltaSourceTest(parameterized.TestCase):
+  """A source that delta-encodes over the FFI transport.
+
+  The FFI module is a plain stand-in: the pinned OSS tpu_sync wheel may predate
+  the delta kwargs of `start_weight_synchronizer` and `patch_layer_infos`, so
+  the real module cannot be the spec.
+  """
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(
+        mock.patch.dict("os.environ", {"JAX_PLATFORMS": "proxy,cpu"})
+    )
+    self.mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+    sharding = jax.sharding.NamedSharding(
+        self.mesh, jax.sharding.PartitionSpec()
+    )
+    self.state = {
+        "a_dense": jax.device_put(jnp.ones((2, 4), jnp.float32), sharding),
+        "b_moe": jax.device_put(jnp.ones((4, 8), jnp.float8_e4m3fn), sharding),
+    }
+    real_ffi = raiden_synchronizer._get_raiden_ffi()
+    self.real_ffi = real_ffi
+    self.ffi = mock.NonCallableMock(
+        spec_set=[
+            "ENDPOINTS_API_VERSION",
+            "start_weight_synchronizer",
+            "patch_layer_infos",
+        ]
+    )
+    self.ffi.ENDPOINTS_API_VERSION = 1
+    self.ffi.patch_layer_infos.return_value = (
+        _FakePatchLayerInfo(
+            weight_layer_index=1,
+            patch_layer_index=2,
+            capacity=10,
+            segment_words=27,
+        ),
+    )
+    self.endpoints = real_ffi.SyncEndpoints(
+        hosts=(
+            real_ffi.HostEndpoints(
+                host_index=0,
+                control_address="10.128.0.1:9000",
+                shards=(
+                    real_ffi.ShardEndpoint(
+                        mesh_index=0,
+                        device=self.mesh.devices.flat[0],
+                        data_address="10.0.0.1:8000",
+                    ),
+                ),
+            ),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(raiden_synchronizer, "_raiden_ffi", self.ffi)
+    )
+
+  def _start_returns(
+      self,
+      *device_statuses,
+      changed_elements=(),
+      max_segment_changed=(),
+  ):
+    self.ffi.start_weight_synchronizer.return_value = _FakeDeltaEndpoints(
+        self.endpoints,
+        _FakeDeltaStatus(
+            device_statuses=device_statuses,
+            changed_elements=tuple(changed_elements),
+            max_segment_changed=tuple(max_segment_changed),
+        ),
+    )
+
+  def _request(self, base, uuid):
+    return datatypes.WeightSyncRequest(
+        policy_version=1,
+        extra_config={"uuid": uuid, "delta_base_generation": base},
+    )
+
+  def _source(self):
+    sync = raiden_synchronizer.RaidenSynchronizer(
+        "trainer",
+        patch_capacity_fn=lambda name, arr: 10 if name.endswith("moe") else 0,
+    )
+    sync.bind(self.state)
+    return sync
+
+  def test_d2h_passes_capacities_and_generations_to_the_encoder(self):
+    self._start_returns("OK")
+    sync = self._source()
+
+    sync.d2h(self._request(base=41, uuid=42))
+
+    self.ffi.start_weight_synchronizer.assert_called_once_with(
+        sync.arrays,
+        self.mesh,
+        d2h=True,
+        parallelism=4,
+        listener_port=0,
+        num_shards=1,
+        patch_capacities=[0, 10],
+        base_generation=41,
+        new_generation=42,
+    )
+    self.ffi.patch_layer_infos.assert_called_once_with(
+        sync.arrays, self.mesh, [0, 10]
+    )
+
+  def test_round_without_a_base_passes_none(self):
+    self._start_returns("NO_BASE")
+    sync = self._source()
+
+    sync.d2h(self._request(base=None, uuid=42))
+
+    kwargs = self.ffi.start_weight_synchronizer.call_args.kwargs
+    self.assertIsNone(kwargs["base_generation"])
+    self.assertEqual(kwargs["new_generation"], 42)
+
+  def test_metadata_publishes_patch_variables_with_explicit_capacity(self):
+    self._start_returns("OK")
+    sync = self._source()
+    sync.d2h(self._request(base=41, uuid=42))
+
+    metadata = sync.work_unit_metadata()
+
+    self.assertEqual(
+        [(v.layer_idx, v.name) for v in metadata.variables],
+        [(0, "a_dense"), (1, "b_moe"), (2, "b_moe#delta_patch")],
+    )
+    weight, patch = metadata.variables[1], metadata.variables[2]
+    self.assertIsNone(weight.patch_capacity)
+    self.assertEqual(patch.patch_capacity, 10)
+    self.assertEqual(patch.shape, (1, 1, 27))
+    self.assertEqual(patch.mesh_shape, (1, 1, 1))
+    self.assertEqual(patch.layout, (2, 1, 0))
+    self.assertEqual(patch.item_size, 4)
+    self.assertEqual(patch.sharding_spec, ("", "", ""))
+    self.assertEqual(patch.global_shard_indices, weight.global_shard_indices)
+
+  def test_multidevice_sharded_patch_variable_preserves_mesh_and_shard_indices(
+      self,
+  ):
+    mesh_2 = jax.sharding.Mesh(np.array(jax.devices()[:2]), ("tp",))
+    sharded = jax.sharding.NamedSharding(
+        mesh_2, jax.sharding.PartitionSpec("tp", None)
+    )
+    replicated = jax.sharding.NamedSharding(
+        mesh_2, jax.sharding.PartitionSpec()
+    )
+    state_2 = {
+        "a_dense": jax.device_put(jnp.ones((4,), jnp.float32), replicated),
+        "b_moe": jax.device_put(jnp.ones((8, 4), jnp.float8_e4m3fn), sharded),
+    }
+    endpoints_2 = self.real_ffi.SyncEndpoints(
+        hosts=(
+            self.real_ffi.HostEndpoints(
+                host_index=0,
+                control_address="10.128.0.1:9000",
+                shards=(
+                    self.real_ffi.ShardEndpoint(
+                        mesh_index=0,
+                        device=mesh_2.devices.flat[0],
+                        data_address="10.0.0.1:8000",
+                    ),
+                    self.real_ffi.ShardEndpoint(
+                        mesh_index=1,
+                        device=mesh_2.devices.flat[1],
+                        data_address="10.0.0.1:8001",
+                    ),
+                ),
+            ),
+        )
+    )
+    self.ffi.start_weight_synchronizer.return_value = _FakeDeltaEndpoints(
+        endpoints_2, _FakeDeltaStatus(device_statuses=("OK", "OK"))
+    )
+    sync = raiden_synchronizer.RaidenSynchronizer(
+        "trainer",
+        state_2,
+        patch_capacity_fn=lambda name, arr: 10 if name.endswith("moe") else 0,
+    )
+    sync.d2h(self._request(base=41, uuid=42))
+
+    metadata = sync.work_unit_metadata()
+    weight, patch = metadata.variables[1], metadata.variables[2]
+    self.assertEqual(metadata.delta_device_statuses, ("ok", "ok"))
+    self.assertEqual(patch.name, "b_moe#delta_patch")
+    self.assertEqual(patch.shape, (2, 1, 27))
+    self.assertEqual(patch.mesh_shape, (2, 1, 1))
+    self.assertEqual(patch.layout, (2, 1, 0))
+    self.assertEqual(patch.sharding_spec, ("tp", "", ""))
+    self.assertEqual(patch.global_shard_indices, (0, 1))
+    self.assertEqual(patch.global_shard_indices, weight.global_shard_indices)
+    self.assertEqual(patch.patch_capacity, 10)
+
+  def test_all_zero_capacity_delta_d2h_publishes_no_patches_and_logs_zero_fill(
+      self,
+  ):
+    self._start_returns("OK", changed_elements=(0,), max_segment_changed=(0,))
+    self.ffi.patch_layer_infos.return_value = ()
+    sync = raiden_synchronizer.RaidenSynchronizer(
+        "trainer",
+        self.state,
+        patch_capacity_fn=lambda name, arr: 0,
+    )
+
+    with self.assertLogs(level="INFO") as logs:
+      sync.d2h(self._request(base=1, uuid=2))
+
+    self.assertEqual(
+        self.ffi.start_weight_synchronizer.call_args.kwargs["patch_capacities"],
+        [0, 0],
+    )
+    metadata = sync.work_unit_metadata()
+    self.assertEqual([v.name for v in metadata.variables], ["a_dense", "b_moe"])
+    self.assertEqual(metadata.delta_device_statuses, ("ok",))
+    self.assertTrue(
+        any(
+            "max_segment_changed=0/0 (0.000)"
+            " layers(delta=0 fp8=0 bf16=0 dense=2)"
+            in msg
+            for msg in logs.output
+        ),
+        logs.output,
+    )
+
+  def test_failed_d2h_and_endpoint_validation_leave_no_stale_delta_state(self):
+    self._start_returns("OK")
+    sync = self._source()
+    sync.d2h(self._request(base=41, uuid=42))
+    self.assertEqual(sync.work_unit_metadata().delta_device_statuses, ("ok",))
+    self.assertLen(sync.work_unit_metadata().variables, 3)
+
+    # Endpoint extraction failure must clear prior delta state and skip
+    # `patch_layer_infos`.
+    self.ffi.patch_layer_infos.reset_mock()
+    bad_endpoints = mock.Mock()
+    bad_endpoints.single_unit_registration.side_effect = RuntimeError(
+        "bad endpoint"
+    )
+    self.ffi.start_weight_synchronizer.return_value = bad_endpoints
+    with self.assertRaisesRegex(RuntimeError, "bad endpoint"):
+      sync.d2h(self._request(base=42, uuid=43))
+
+    self.ffi.patch_layer_infos.assert_not_called()
+    metadata = sync.work_unit_metadata()
+    self.assertEqual(metadata.delta_device_statuses, ())
+    self.assertEqual([v.name for v in metadata.variables], ["a_dense", "b_moe"])
+
+    # Succeed again, then fail inside `start_weight_synchronizer`: prior delta
+    # state must still be cleared.
+    self._start_returns("OK")
+    sync.d2h(self._request(base=43, uuid=44))
+    self.assertEqual(sync.work_unit_metadata().delta_device_statuses, ("ok",))
+
+    self.ffi.start_weight_synchronizer.side_effect = RuntimeError("ffi failed")
+    with self.assertRaisesRegex(RuntimeError, "ffi failed"):
+      sync.d2h(self._request(base=44, uuid=45))
+    metadata = sync.work_unit_metadata()
+    self.assertEqual(metadata.delta_device_statuses, ())
+    self.assertEqual([v.name for v in metadata.variables], ["a_dense", "b_moe"])
+
+  def test_delta_d2h_real_ffi_contract(self):
+    if self.real_ffi is None or not hasattr(self.real_ffi, "patch_layer_infos"):
+      self.skipTest(
+          "Installed tpu_sync wheel predates FFI delta encoding"
+          " (weight_synchronizer_ffi.patch_layer_infos)"
+      )
+
+    def _ip_words(ip: str) -> list[int]:
+      packed = b"\x00" * 10 + b"\xff\xff" + socket.inet_pton(socket.AF_INET, ip)
+      return list(struct.unpack("<4i", packed))
+
+    mesh_2 = jax.sharding.Mesh(np.array(jax.devices()[:2]), ("tp",))
+    sharded = jax.sharding.NamedSharding(
+        mesh_2, jax.sharding.PartitionSpec("tp", None)
+    )
+    replicated = jax.sharding.NamedSharding(
+        mesh_2, jax.sharding.PartitionSpec()
+    )
+    state_2 = {
+        "a_dense": jax.device_put(jnp.ones((4,), jnp.float32), replicated),
+        "b_fp8": jax.device_put(jnp.ones((8, 8), jnp.float8_e4m3fn), sharded),
+    }
+
+    rows = [
+        _ip_words("10.0.0.1")
+        + [8000 + i, 9000]
+        + _ip_words("10.128.0.1")
+        + [0, 7, 0, 5, 0, 0]
+        for i in range(2)
+    ]
+    ws_rows = jnp.asarray(rows, dtype=jnp.int32)
+    called_targets = []
+
+    def _fake_ffi_call(target_name, result_type, **_):
+      called_targets.append(target_name)
+
+      def _call(*args, **_):
+        s_idx = args[0]
+        global_mesh_idx = jnp.reshape(s_idx, (-1,))[3]
+        return ws_rows[global_mesh_idx].reshape(result_type.shape)
+
+      return _call
+
+    with (
+        mock.patch.dict(
+            "os.environ",
+            {
+                "JAX_PLATFORMS": "proxy,cpu",
+                "RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER": "0",
+            },
+        ),
+        mock.patch.object(raiden_synchronizer, "_raiden_ffi", self.real_ffi),
+        mock.patch.object(
+            self.real_ffi.compute_on,
+            "compute_on",
+            side_effect=lambda *a, **kw: (lambda f: f),
+        ),
+        mock.patch.object(jax.ffi, "ffi_call", side_effect=_fake_ffi_call),
+    ):
+      cap_fn = raiden_synchronizer.make_patch_capacity_fn(
+          capacity_fraction=0.25, min_tensor_bytes=16
+      )
+      sync = raiden_synchronizer.RaidenSynchronizer(
+          "trainer", state_2, patch_capacity_fn=cap_fn
+      )
+      sync.d2h(self._request(base=41, uuid=42))
+      expected_infos = self.real_ffi.patch_layer_infos(
+          sync.arrays, mesh_2, [0, 8]
+      )
+      metadata = sync.work_unit_metadata()
+
+    self.assertEqual(called_targets, ["init_weight_synchronizer_and_d2h_delta"])
+    self.assertEqual(metadata.shards, ("10.0.0.1:8000", "10.0.0.1:8001"))
+    self.assertEqual(metadata.control_plane_rpc_address, "10.128.0.1:9000")
+    self.assertEqual(metadata.delta_device_statuses, ("ok", "ok"))
+    self.assertEqual(
+        [(v.layer_idx, v.name) for v in metadata.variables],
+        [(0, "a_dense"), (1, "b_fp8"), (2, "b_fp8#delta_patch")],
+    )
+    self.assertLen(expected_infos, 1)
+    patch = metadata.variables[2]
+    self.assertEqual(patch.patch_capacity, 8)
+    self.assertEqual(patch.shape, (2, 1, expected_infos[0].segment_words))
+    self.assertEqual(patch.mesh_shape, (2, 1, 1))
+    self.assertEqual(patch.sharding_spec, ("tp", "", ""))
+    self.assertEqual(patch.global_shard_indices, (0, 1))
+
+  def test_metadata_reports_device_statuses_in_policy_form(self):
+    self._start_returns("OVERFLOW")
+    sync = self._source()
+    sync.d2h(self._request(base=41, uuid=42))
+
+    self.assertEqual(
+        sync.work_unit_metadata().delta_device_statuses, ("overflow",)
+    )
+
+  def test_d2h_logs_delta_observability_on_ok_and_overflow_rounds(self):
+    sync = self._source()
+
+    self._start_returns(
+        "OK", "OK", changed_elements=(3, 5), max_segment_changed=(2, 4)
+    )
+    with self.assertLogs(level="INFO") as ok_logs:
+      sync.d2h(self._request(base=41, uuid=42))
+    self.assertTrue(
+        any(
+            "raiden delta d2h: base=41 new=42 round_status=ok"
+            " devices(ok=2 overflow=0 no_base=0)"
+            " changed_elements=8 max_segment_changed=4/10 (0.400)"
+            " layers(delta=1"
+            in msg
+            for msg in ok_logs.output
+        ),
+        ok_logs.output,
+    )
+
+    self._start_returns(
+        "OK",
+        "OVERFLOW",
+        changed_elements=(3, 15),
+        max_segment_changed=(3, 12),
+    )
+    with self.assertLogs(level="INFO") as ovf_logs:
+      sync.d2h(self._request(base=42, uuid=43))
+    self.assertTrue(
+        any(
+            "raiden delta d2h: base=42 new=43 round_status=overflow"
+            " devices(ok=1 overflow=1 no_base=0)"
+            " changed_elements=18 max_segment_changed=12/10 (1.200)"
+            " layers(delta=1"
+            in msg
+            for msg in ovf_logs.output
+        ),
+        ovf_logs.output,
+    )
+
+  def test_d2h_logs_heterogeneous_fp8_and_bf16_layer_counts_and_cap_range(self):
+    sharding = jax.sharding.NamedSharding(
+        self.mesh, jax.sharding.PartitionSpec()
+    )
+    fp8 = jax.device_put(jnp.zeros((8, 8), dtype=jnp.float8_e4m3fn), sharding)
+    bf16 = jax.device_put(jnp.zeros((8, 8), dtype=jnp.bfloat16), sharding)
+    dense_bf16 = jax.device_put(jnp.zeros((4, 4), dtype=jnp.bfloat16), sharding)
+    dense = jax.device_put(jnp.zeros((4,), dtype=jnp.float32), sharding)
+    sync = raiden_synchronizer.RaidenSynchronizer(
+        "trainer",
+        {
+            "a_fp8": fp8,
+            "b_bf16": bf16,
+            "c_scale": dense,
+            "d_dense_bf16": dense_bf16,
+        },
+        patch_capacity_fn=lambda name, arr: (
+            20
+            if name == "a_fp8"
+            else (5 if name == "b_bf16" else 0)
+        ),
+    )
+    self._start_returns("OK", changed_elements=(9,), max_segment_changed=(4,))
+    with self.assertLogs(level="INFO") as logs:
+      sync.d2h(self._request(base=1, uuid=2))
+    self.assertTrue(
+        any(
+            "layers(delta=2 fp8=1 bf16=1 dense=2) cap_range=[5..20]" in msg
+            for msg in logs.output
+        ),
+        logs.output,
+    )
+
+  def test_rebind_clears_the_previous_rounds_statuses_and_patches(self):
+    self._start_returns("OK")
+    sync = self._source()
+    sync.d2h(self._request(base=41, uuid=42))
+
+    sync.bind(self.state)
+    metadata = sync.work_unit_metadata()
+
+    self.assertEqual(metadata.delta_device_statuses, ())
+    self.assertEqual(
+        [v.name for v in metadata.variables], ["a_dense", "b_moe"]
+    )
+
+  def test_release_clears_delta_state_and_allows_clean_rebind_cycle(self):
+    self._start_returns("OK")
+    sync = self._source()
+    sync.d2h(self._request(base=41, uuid=42))
+
+    sync.release(self._request(base=41, uuid=42))
+
+    self.assertFalse(sync.bound)
+    released_meta = sync.work_unit_metadata()
+    self.assertEmpty(released_meta.variables)
+    self.assertEqual(released_meta.delta_device_statuses, ())
+
+    sync.bind(self.state)
+    sync.d2h(self._request(base=42, uuid=43))
+    self.assertEqual(
+        [v.name for v in sync.work_unit_metadata().variables],
+        ["a_dense", "b_moe", "b_moe#delta_patch"],
+    )
+
+  def test_bind_stays_unbound_when_patch_capacity_fn_raises(self):
+    def _boom(name, arr):
+      del name, arr
+      raise RuntimeError("capacity callback failed")
+
+    sync = raiden_synchronizer.RaidenSynchronizer(
+        "trainer", patch_capacity_fn=_boom
+    )
+    with self.assertRaisesRegex(RuntimeError, "capacity callback failed"):
+      sync.bind(self.state)
+    self.assertFalse(sync.bound)
+    self.assertEmpty(sync.arrays)
+
+  def test_4bit_packable_gets_8bit_capacity_while_unpackable_stays_dense(self):
+    sharding = jax.sharding.NamedSharding(
+        self.mesh, jax.sharding.PartitionSpec()
+    )
+    packable = jax.device_put(
+        jnp.zeros((4, 8), dtype=jnp.float4_e2m1fn), sharding
+    )
+    unpackable = jax.device_put(
+        jnp.zeros((4, 3), dtype=jnp.float4_e2m1fn), sharding
+    )
+    cap_fn = raiden_synchronizer.make_patch_capacity_fn(
+        capacity_fraction=0.25, min_tensor_bytes=0
+    )
+    sync = raiden_synchronizer.RaidenSynchronizer(
+        "trainer", patch_capacity_fn=cap_fn
+    )
+    sync.bind({"a_packable": packable, "b_unpackable": unpackable})
+    self._start_returns("OK")
+    sync.d2h(self._request(base=None, uuid=1))
+    # a_packable became float8_e4m3fnuz (4, 4) = 16 elems -> ceil(16*0.25) = 4.
+    # b_unpackable stayed float4_e2m1fn (4-bit) -> capacity 0.
+    self.assertEqual(
+        self.ffi.start_weight_synchronizer.call_args.kwargs["patch_capacities"],
+        [4, 0],
+    )
+
+  def test_d2h_without_the_request_is_rejected(self):
+    sync = self._source()
+
+    with self.assertRaisesRegex(ValueError, "needs the round's request"):
+      sync.d2h()
+
+    self.ffi.start_weight_synchronizer.assert_not_called()
+
+  def test_request_from_a_coordinator_without_delta_is_rejected(self):
+    sync = self._source()
+    request = datatypes.WeightSyncRequest(
+        policy_version=1, extra_config={"uuid": 42}
+    )
+
+    with self.assertRaises(KeyError):
+      sync.d2h(request)
+
+  def test_delta_needs_the_ffi_transport(self):
+    with mock.patch.dict("os.environ", {"RAIDEN_USE_FFI": "false"}):
+      with self.assertRaisesRegex(ValueError, "FFI"):
+        raiden_synchronizer.RaidenSynchronizer(
+            "trainer", patch_capacity_fn=lambda name, arr: 10
+        )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="auto_h2d_true",
+          kwargs=dict(auto_h2d=True),
+      ),
+      dict(
+          testcase_name="deferred_h2d_destination",
+          kwargs=dict(auto_h2d=False, is_destination=True),
+      ),
+  )
+  def test_delta_is_rejected_on_a_destination(self, kwargs):
+    with self.assertRaisesRegex(ValueError, "is_destination=True"):
+      raiden_synchronizer.RaidenSynchronizer(
+          "rollout",
+          patch_capacity_fn=lambda name, arr: 10,
+          **kwargs,
+      )
+
+  def test_non_callable_patch_capacity_fn_is_rejected(self):
+    with self.assertRaisesRegex(TypeError, "callable"):
+      raiden_synchronizer.RaidenSynchronizer(
+          "trainer",
+          patch_capacity_fn=123,  # type: ignore[arg-type]
+      )
+
+  def test_without_a_capacity_fn_nothing_changes(self):
+    self.ffi.start_weight_synchronizer.return_value = self.endpoints
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer")
+    sync.bind(self.state)
+
+    sync.d2h()
+
+    self.ffi.start_weight_synchronizer.assert_called_once_with(
+        sync.arrays,
+        self.mesh,
+        d2h=True,
+        parallelism=4,
+        listener_port=0,
+        num_shards=1,
+    )
+    self.ffi.patch_layer_infos.assert_not_called()
+    metadata = sync.work_unit_metadata()
+    self.assertEqual(metadata.delta_device_statuses, ())
+    self.assertLen(metadata.variables, 2)
+
+  def test_dense_bf16_manifest_logged_once_when_env_enabled(self):
+    sharding = jax.sharding.NamedSharding(
+        self.mesh, jax.sharding.PartitionSpec()
+    )
+    mixed_state = {
+        "base": {
+            "decoder": {
+                "layers_0": {
+                    "gdn": {
+                        "in_proj_qkvz": {
+                            "kernel": jax.device_put(
+                                jnp.ones((4, 8), dtype=jnp.bfloat16),
+                                sharding,
+                            ),
+                        },
+                        "out_proj": {
+                            "kernel": jax.device_put(
+                                jnp.ones((4, 8), dtype=jnp.bfloat16),
+                                sharding,
+                            ),
+                        },
+                    },
+                    "moe": {
+                        "routed_experts": {
+                            "wi": jax.device_put(
+                                jnp.ones((4, 8), dtype=jnp.float8_e4m3fn),
+                                sharding,
+                            ),
+                            "wo_scale": jax.device_put(
+                                jnp.ones((4, 8), dtype=jnp.float32),
+                                sharding,
+                            ),
+                        },
+                    },
+                },
+            },
+        },
+    }
+    cap_fn = lambda name, arr: (
+        4
+        if arr.dtype == jnp.float8_e4m3fn or name.endswith("out_proj.kernel")
+        else 0
+    )
+
+    with (
+        mock.patch.dict("os.environ", {"RAIDEN_LOG_DENSE_BF16_STATS": "1"}),
+        self.assertLogs(level="INFO") as logs,
+    ):
+      sync = raiden_synchronizer.RaidenSynchronizer(
+          "trainer", patch_capacity_fn=cap_fn
+      )
+      sync.bind(mixed_state)
+      # Second bind must NOT re-emit the one-time manifest.
+      sync.bind(mixed_state)
+
+    manifest_msgs = [
+        msg for msg in logs.output if "DENSE_BF16_MANIFEST" in msg
+    ]
+    self.assertLen(manifest_msgs, 1)
+    self.assertIn("job=trainer count=1", manifest_msgs[0])
+    self.assertIn(
+        "decoder.layers.0.gdn.in_proj_qkvz.kernel:4x8:4x8",
+        manifest_msgs[0],
+    )
+    self.assertNotIn("out_proj.kernel", manifest_msgs[0])
+    self.assertNotIn("wo_scale", manifest_msgs[0])
+    self.assertNotIn("routed_experts.wi", manifest_msgs[0])
+
+  def test_dense_bf16_manifest_skips_destinations_and_empty_binds(self):
+    sharding = jax.sharding.NamedSharding(
+        self.mesh, jax.sharding.PartitionSpec()
+    )
+    bf16_state = {
+        "w": jax.device_put(jnp.ones((4, 8), dtype=jnp.bfloat16), sharding)
+    }
+    with (
+        mock.patch.dict("os.environ", {"RAIDEN_LOG_DENSE_BF16_STATS": "1"}),
+        self.assertLogs(level="INFO") as logs,
+    ):
+      dst = raiden_synchronizer.RaidenSynchronizer(
+          "rollout", auto_h2d=False, is_destination=True
+      )
+      with mock.patch.object(dst, "_init_ffi_transport"):
+        dst.bind(bf16_state)
+
+      src = raiden_synchronizer.RaidenSynchronizer("trainer")
+      src.bind({})
+      self.assertFalse(src._dense_bf16_manifest_logged)
+      src.bind(bf16_state)
+
+    manifest_msgs = [
+        msg for msg in logs.output if "DENSE_BF16_MANIFEST" in msg
+    ]
+    self.assertLen(manifest_msgs, 1)
+    self.assertIn("job=trainer count=1", manifest_msgs[0])
+    self.assertNotIn("job=rollout", manifest_msgs[0])
+
+  def test_dense_bf16_manifest_silent_when_env_unset(self):
+    sharding = jax.sharding.NamedSharding(
+        self.mesh, jax.sharding.PartitionSpec()
+    )
+    bf16_state = {
+        "w": jax.device_put(jnp.ones((4, 8), dtype=jnp.bfloat16), sharding)
+    }
+    env = dict(os.environ)
+    env.pop("RAIDEN_LOG_DENSE_BF16_STATS", None)
+    with (
+        mock.patch.dict("os.environ", env, clear=True),
+        self.assertLogs(level="INFO") as logs,
+    ):
+      sync = raiden_synchronizer.RaidenSynchronizer("trainer")
+      sync.bind(bf16_state)
+
+    manifest_msgs = [
+        msg for msg in logs.output if "DENSE_BF16_MANIFEST" in msg
+    ]
+    self.assertEmpty(manifest_msgs)
 
 
 if __name__ == "__main__":
