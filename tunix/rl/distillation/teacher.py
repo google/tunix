@@ -158,8 +158,8 @@ class TeacherScorerClient:
   OPD needs the teacher's logprob of every token the student already sampled.
   Engine-specific wire formatting is supplied via `codec`, while this client
   owns URL and tokenizer validation, concurrency bounds, response-size limits,
-  retries, and token-ID alignment verification. The rest of `dist_rl` depends
-  only on the `TeacherScorer` callable.
+  retries, and token-ID alignment verification. The rest of the RL stack
+  depends only on the `TeacherScorer` callable.
 
   The student's token IDs are sent unchanged (no detokenization or
   retokenization), so both tokenizers must assign the same IDs. IDs that the

@@ -27,9 +27,9 @@ import dataclasses
 import math
 
 import numpy as np
-from tunix.dist_rl.distillation import teacher
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
+from tunix.rl.distillation import teacher
 
 # Metric name -> (per-group value, reduction over the step's groups).
 _Metrics = dict[

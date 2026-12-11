@@ -15,8 +15,8 @@
 """Tests for the OPD HTTP teacher engine registry."""
 
 from absl.testing import absltest
-from tunix.dist_rl.distillation import teacher_engines
-from tunix.dist_rl.distillation import vllm_teacher
+from tunix.rl.distillation import teacher_engines
+from tunix.rl.distillation import vllm_teacher
 
 
 class TeacherEnginesTest(absltest.TestCase):

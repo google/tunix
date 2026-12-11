@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from typing import Final
 
-from tunix.dist_rl.distillation import teacher
+from tunix.rl.distillation import teacher
 
 _TOKEN_ID_PREFIX: Final[str] = "token_id:"
 

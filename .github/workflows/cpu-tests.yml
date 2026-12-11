@@ -177,10 +177,11 @@ jobs:
         run: |
           # The distributed-RL tests in tests/rl/common/, tests/rl/train/,
           # tests/rl/weight_sync/, tests/rl/rollout/, tests/rl/infra/queue/,
-          # tests/rl/infra/worker/, tests/rl/infra/orchestrator/, and
-          # tests/rl/rl_program_test.py run in the dist_rl shard; the second
-          # command runs the RL tests that share those directories.
-          python -m pytest tests/rl/ -n auto --dist loadscope -v --tb=short -k "not test_grpo_with_lora_model" --ignore=tests/rl/agentic --ignore=tests/rl/rl_cluster_test.py --ignore=tests/rl/common --ignore=tests/rl/train --ignore=tests/rl/weight_sync --ignore=tests/rl/rollout --ignore=tests/rl/infra/queue --ignore=tests/rl/infra/worker --ignore=tests/rl/infra/orchestrator --ignore=tests/rl/rl_program_test.py
+          # tests/rl/infra/worker/, tests/rl/infra/orchestrator/,
+          # tests/rl/distillation/, and tests/rl/rl_program_test.py run in the
+          # dist_rl shard; the second command runs the RL tests that share those
+          # directories.
+          python -m pytest tests/rl/ -n auto --dist loadscope -v --tb=short -k "not test_grpo_with_lora_model" --ignore=tests/rl/agentic --ignore=tests/rl/rl_cluster_test.py --ignore=tests/rl/common --ignore=tests/rl/train --ignore=tests/rl/weight_sync --ignore=tests/rl/rollout --ignore=tests/rl/infra/queue --ignore=tests/rl/infra/worker --ignore=tests/rl/infra/orchestrator --ignore=tests/rl/distillation --ignore=tests/rl/rl_program_test.py
           python -m pytest tests/rl/common/train_common_test.py tests/rl/common/packing_test.py tests/rl/rollout/mock_rollout_test.py tests/rl/rollout/trajectory_collect_engine_test.py tests/rl/infra/queue/group_queue_manager_test.py tests/rl/infra/orchestrator/sub_batch_checkpoint_test.py -n auto --dist loadscope -v --tb=short
           XLA_FLAGS="--xla_force_host_platform_device_count=8" python -m pytest tests/rl/common/sharded_logps_head_test.py -n 2 --dist load -v --tb=short
           python -m pytest tests/rl/rl_cluster_test.py -n auto --dist loadscope -v --tb=short -k "not vllm and not sglang_jax"
@@ -206,7 +207,7 @@ jobs:
         if: ${{ matrix.shard == 'dist_rl' }}
         run: |
           # TODO(tunix-dev): add back raiden tests after tpu_sync lib is ready.
-          python -m pytest tests/dist_rl/ tests/rl/common/ tests/rl/train/ tests/rl/weight_sync/ tests/rl/rollout/ tests/rl/infra/queue/ tests/rl/infra/worker/ tests/rl/infra/orchestrator/ tests/rl/rl_program_test.py tests/deployment/ tests/tests/shim_test.py tests/trajectory/ tests/tests/rl/ tests/benchmarks/ tests/examples/rl/ -n auto --dist loadscope -v --tb=short \
+          python -m pytest tests/dist_rl/ tests/rl/common/ tests/rl/train/ tests/rl/weight_sync/ tests/rl/rollout/ tests/rl/infra/queue/ tests/rl/infra/worker/ tests/rl/infra/orchestrator/ tests/rl/distillation/ tests/rl/rl_program_test.py tests/deployment/ tests/tests/shim_test.py tests/trajectory/ tests/tests/rl/ tests/benchmarks/ tests/examples/rl/ -n auto --dist loadscope -v --tb=short \
             --ignore-glob='*/raiden_*.py' \
             --ignore=tests/examples/rl/frozenlake/v1/frozenlake_gpu_test.py \
             --ignore=tests/rl/common/train_common_test.py \

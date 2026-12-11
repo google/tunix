@@ -23,10 +23,10 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from tunix.dist_rl.distillation import on_policy
 from tunix.rl.algo import algo_core
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
+from tunix.rl.distillation import on_policy
 from tunix.rl.infra.orchestrator import batch_assembly
 
 _OPD = on_policy.OnPolicyDistillationConfig

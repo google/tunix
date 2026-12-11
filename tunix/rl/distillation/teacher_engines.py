@@ -20,8 +20,8 @@ from collections.abc import Mapping
 import types
 from typing import Final
 
-from tunix.dist_rl.distillation import teacher
-from tunix.dist_rl.distillation import vllm_teacher
+from tunix.rl.distillation import teacher
+from tunix.rl.distillation import vllm_teacher
 
 _BUILTIN_CODECS: Final[tuple[teacher.TeacherCodec, ...]] = (
     vllm_teacher.VLLM_CODEC,
