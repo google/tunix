@@ -370,7 +370,7 @@ class SamplerTest(parameterized.TestCase):
       self.assertNotEmpty(logprobs)
       self.assertLen(logprobs, tokens.shape[0])
 
-  def test_beam_search_returns_per_token_logits(self):
+  def test_beam_search_returns_per_token_logits(self) -> None:
     vocab = tc.MockVocab()
     transformer = tc.ToyTransformer(
         config=tc.ModelConfig(vocab_size=vocab.GetPieceSize()),
