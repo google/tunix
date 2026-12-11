@@ -98,13 +98,12 @@ spec:
                 git clone --depth 1 --branch "${TPU_INFERENCE_REF}" "${TPU_INFERENCE_REPO}" /workspace/tpu-inference
                 git clone --depth 1 --branch "${TUNIX_REF}" "${TUNIX_REPO}" /workspace/tunix
                 pip install --no-deps --no-build-isolation -e /workspace/tpu-inference
-                SITE_DIR=$(python3 -c "import site; print(site.getsitepackages()[0])")
-                echo "/workspace/tunix" > "${SITE_DIR}/tunix_editable.pth"
                 python3 - << 'PYEOF' > /tmp/base_constraints.txt
                 import importlib.metadata as md
                 for pkg in (
                     "jax", "jaxlib", "libtpu", "flax", "tokamax", "vllm",
                     "transformers", "torch", "numpy", "safetensors", "scipy",
+                    "qwix",
                 ):
                   try:
                     print(f"{pkg}=={md.version(pkg)}")
@@ -113,7 +112,14 @@ spec:
                 PYEOF
                 echo "Pinned base constraints:"
                 cat /tmp/base_constraints.txt
+                if ! command -v g++ >/dev/null 2>&1; then
+                  apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+                fi
                 pip install --no-cache-dir -c /tmp/base_constraints.txt \
+                  "scikit-build-core>=0.10" \
+                  "nanobind>=2.5.0" \
+                  "cmake>=3.19" \
+                  "ninja" \
                   "gymnasium==1.3.0" \
                   "pandas" \
                   "pyarrow" \
@@ -126,7 +132,6 @@ spec:
                   "optax" \
                   "jaxtyping" \
                   "orbax-checkpoint>=0.12.0" \
-                  "qwix>=0.1.6" \
                   "google-metrax>=0.2.3" \
                   "chex" \
                   "sympy" \
@@ -139,6 +144,7 @@ spec:
                   "kagglehub" \
                   "absl-py" \
                   "tqdm"
+                pip install --no-deps --no-build-isolation -e /workspace/tunix
 
                 cd /workspace/tunix
                 echo "=== [2/5] Preparing FrozenLake dataset (5x5..12x12) and Qwen3-0.6B weights ==="
