@@ -43,7 +43,7 @@ DEFAULTS = {
     "max_num_seqs": 32,
     "batched_tokens": 8192,
 }
-# Settings from examples/frozenlake/train_frozenlake.py that frozenlake.yaml
+# Settings from tunix/examples/rl/frozenlake/v1/train_frozenlake.py that frozenlake.yaml
 # does not default to. Both stacks use them.
 _COMPUTE_DTYPE = "bfloat16"
 _LOAD_DTYPE = "float32"
@@ -192,9 +192,9 @@ def agentic_config(workload, model_dir):
           "add_bos": False,
           "add_eos": False,
       },
-      "agent_class_path": "examples.frozenlake.agent.FrozenLakeAgent",
+      "agent_class_path": "tunix.examples.rl.frozenlake.agent.FrozenLakeAgent",
       "agent_kwargs": {"use_multistep_prompt": True},
-      "env_class_path": "examples.frozenlake.env.FrozenLakeEnv",
+      "env_class_path": "tunix.examples.rl.frozenlake.env.FrozenLakeEnv",
       "env_kwargs": {"max_steps": w["turns"], "is_slippery": False},
       "data_module": MODULE,
       "data_config": {
@@ -293,7 +293,7 @@ def create_dataset(size, seed, limit=None, **unused_kwargs):
   """Agentic data_module: the same ordered maps as the distributed run."""
   import grain
   from tunix.benchmarks.rl_efficiency import runtime
-  from tunix.dist_rl.examples.frozenlake_dist import frozenlake
+  from tunix.examples.rl.frozenlake import frozenlake
 
   rows = frozenlake.generate_entries(
       size=size, seed=seed, shuffle_seed=seed, limit=limit
@@ -306,7 +306,7 @@ def dist_main(*args, **kwargs):
   """Distributed orchestrator entry point with benchmark hooks."""
   from tunix.benchmarks.rl_efficiency import runtime
   from tunix.deployment.nodes import orchestrator  # pylint: disable=g-import-not-at-top
-  from tunix.dist_rl.examples.frozenlake_dist import frozenlake
+  from tunix.examples.rl.frozenlake import frozenlake
 
   generate = frozenlake.generate_entries
 

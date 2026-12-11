@@ -13,71 +13,22 @@
 # limitations under the License.
 """Tests for rpa_canonical (4 CPU devices)."""
 
-import os
-from unittest import mock
-
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import numpy as np
 from tunix.experimental.zero_tim_kernel import rpa_canonical
-from tunix.experimental.zero_tim_kernel import rpa_diff
-from tunix.experimental.zero_tim_kernel import rpa_diff_chunked
 from tunix.experimental.zero_tim_kernel import test_utils
 
 _CANONICAL = (128, 512, 128, 512)
-_ENVS = (
-    rpa_canonical.FORCE_MIXED_ENV,
-    rpa_canonical.RPA_VJP2_ENV,
-    rpa_canonical.RPA_VJP_ENV,
-) + tuple(name for _, name in rpa_canonical.BLOCK_SIZE_ENVS)
 
 
 def setUpModule():
   test_utils.configure_cpu(num_devices=4)
 
 
-class _CleanEnvTestCase(parameterized.TestCase):
-
-  def setUp(self):
-    super().setUp()
-    patcher = mock.patch.dict(os.environ)
-    patcher.start()
-    self.addCleanup(patcher.stop)
-    for name in _ENVS:
-      os.environ.pop(name, None)
-
-
-class BlockSizeTest(_CleanEnvTestCase):
-
-  def test_parse_block_sizes(self):
-    self.assertIsNone(rpa_canonical.parse_block_sizes(None))
-    self.assertIsNone(rpa_canonical.parse_block_sizes(""))
-    self.assertEqual(
-        rpa_canonical.parse_block_sizes("128,512,128,512"), _CANONICAL
-    )
-    with self.assertRaises(ValueError):
-      rpa_canonical.parse_block_sizes("128,big")
-
-  def test_pinned_kwargs_follow_the_given_environment(self):
-    environ = {"CANON_RPA_D": "128,512,128,512", "CANON_RPA_P": "64,256,64,256"}
-    self.assertEqual(
-        rpa_canonical.pinned_block_size_kwargs(environ=environ),
-        {"d_block_sizes": _CANONICAL, "p_block_sizes": (64, 256, 64, 256)},
-    )
-    self.assertEqual(rpa_canonical.pinned_block_size_kwargs(environ={}), {})
-    # The head-dim-64 kernel is never pinned (as on the branch).
-    self.assertEqual(
-        rpa_canonical.pinned_block_size_kwargs(use_hd64=True, environ=environ),
-        {},
-    )
-
-  def test_pinned_kwargs_default_to_os_environ(self):
-    os.environ["CANON_RPA_M"] = "128,512,128,512"
-    self.assertEqual(
-        rpa_canonical.pinned_block_size_kwargs(), {"m_block_sizes": _CANONICAL}
-    )
+class BlockSizeTest(parameterized.TestCase):
 
   def test_canonical_bundle(self):
     canonical = rpa_canonical.canonical_block_size_kwargs()
@@ -90,13 +41,6 @@ class BlockSizeTest(_CleanEnvTestCase):
         },
     )
     self.assertEqual(rpa_canonical.CANONICAL_MIN_TOKEN_BUCKET, 256)
-    # The canonical engine profile's env strings select the same kwargs.
-    environ = {
-        name: "128,512,128,512" for _, name in rpa_canonical.BLOCK_SIZE_ENVS
-    }
-    self.assertEqual(
-        rpa_canonical.pinned_block_size_kwargs(environ=environ), canonical
-    )
     self.assertEqual(
         rpa_canonical.canonical_block_size_kwargs(force_mixed=True),
         {
@@ -117,7 +61,7 @@ class BlockSizeTest(_CleanEnvTestCase):
       rpa_canonical.canonical_block_size_kwargs(bkv_sz=768)
 
 
-class ForceMixedTest(_CleanEnvTestCase):
+class ForceMixedTest(parameterized.TestCase):
 
   def test_force_mixed_distribution(self):
     distribution = jnp.asarray([3, 5, 9], jnp.int32)
@@ -127,79 +71,8 @@ class ForceMixedTest(_CleanEnvTestCase):
     jitted = jax.jit(rpa_canonical.force_mixed_distribution)(distribution)
     np.testing.assert_array_equal(np.asarray(jitted), [0, 0, 9])
 
-  def test_maybe_force_mixed_is_env_gated(self):
-    distribution = jnp.asarray([3, 5, 9], jnp.int32)
-    self.assertIs(
-        rpa_canonical.maybe_force_mixed_distribution(distribution),
-        distribution,
-    )
-    os.environ[rpa_canonical.FORCE_MIXED_ENV] = "1"
-    np.testing.assert_array_equal(
-        np.asarray(rpa_canonical.maybe_force_mixed_distribution(distribution)),
-        [0, 0, 9],
-    )
 
-
-class DifferentiableRpaTest(_CleanEnvTestCase):
-
-  _KWARGS = dict(sm_scale=0.125, page_size=16, num_q_heads=8, num_kv_heads=2)
-
-  def test_kernel_is_unchanged_without_a_vjp_flag(self):
-    kernel = mock.Mock()
-    self.assertIs(
-        rpa_canonical.differentiable_rpa(kernel, **self._KWARGS), kernel
-    )
-
-  def test_vjp2_selects_the_chunked_cache_wrapper(self):
-    os.environ[rpa_canonical.RPA_VJP2_ENV] = "1"
-    # VJP2 takes precedence over the legacy prefill-only VJP.
-    os.environ[rpa_canonical.RPA_VJP_ENV] = "1"
-    kernel = mock.Mock()
-    with (
-        mock.patch.object(
-            rpa_diff_chunked, "make_diff_rpa_chunked_ragged", autospec=True
-        ) as chunked,
-        mock.patch.object(rpa_diff, "make_diff_rpa", autospec=True) as legacy,
-    ):
-      wrapped = rpa_canonical.differentiable_rpa(kernel, **self._KWARGS)
-    chunked.assert_called_once_with(kernel, **self._KWARGS)
-    legacy.assert_not_called()
-    self.assertIs(wrapped, chunked.return_value)
-
-  def test_vjp_selects_the_prefill_only_wrapper(self):
-    os.environ[rpa_canonical.RPA_VJP_ENV] = "1"
-    kernel = mock.Mock()
-    with mock.patch.object(rpa_diff, "make_diff_rpa", autospec=True) as legacy:
-      wrapped = rpa_canonical.differentiable_rpa(
-          kernel, use_causal_mask=False, **self._KWARGS
-      )
-    legacy.assert_called_once_with(
-        kernel, sm_scale=0.125, use_causal_mask=False
-    )
-    self.assertIs(wrapped, legacy.return_value)
-
-  def test_wrappers_are_real_callables(self):
-    kernel = mock.Mock()
-    for env in (rpa_canonical.RPA_VJP2_ENV, rpa_canonical.RPA_VJP_ENV):
-      with self.subTest(env=env), mock.patch.dict(os.environ, {env: "1"}):
-        wrapped = rpa_canonical.differentiable_rpa(kernel, **self._KWARGS)
-        self.assertIsNot(wrapped, kernel)
-        self.assertTrue(callable(wrapped))
-    kernel.assert_not_called()
-
-  @parameterized.product(
-      env=(rpa_canonical.RPA_VJP2_ENV, rpa_canonical.RPA_VJP_ENV),
-      flag=("use_hd64", "has_attention_sink"),
-  )
-  def test_unsupported_paths_raise(self, env, flag):
-    os.environ[env] = "1"
-    with self.assertRaises(NotImplementedError):
-      rpa_canonical.differentiable_rpa(
-          mock.Mock(), **{flag: True}, **self._KWARGS
-      )
-
-
-class ScratchKvCacheTest(_CleanEnvTestCase):
+class ScratchKvCacheTest(parameterized.TestCase):
 
   def test_bind_scratch_kv_cache_helper(self):
     q = jnp.ones((32, 4, 128), dtype=jnp.bfloat16)

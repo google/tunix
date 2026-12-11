@@ -18,7 +18,7 @@
 tests (also used by `launch_test.py`).
 
 `dry_run` executes a launcher script (an example launcher under
-`dist_rl/examples/` such as `math_gsm8k_dist/k8s_launcher.sh`, a recipe, or
+`examples/rl/` such as `math_gsm8k/k8s_launcher.sh`, a recipe, or
 `launch.sh` itself) with `--dry-run` (local: prints the node and orchestrator
 commands; k8s: renders the manifests). A recording wrapper around
 `resolve_config` captures the exact `override_config_file=` +
@@ -49,7 +49,7 @@ ORCHESTRATOR_MAIN = "tunix.deployment.nodes.orchestrator.main"
 RUN_ID = "run_launcher_test"
 # A task for scripts that layer no task YAML: `base_dist_config.yaml` names
 # none, and the `launch.sh` commands that start nodes need one.
-_GSM8K_MODULE = "tunix.dist_rl.examples.math_gsm8k_dist.gsm8k"
+_GSM8K_MODULE = "tunix.examples.rl.math_gsm8k.gsm8k"
 TASK_ARGS = (
     f"data_module={_GSM8K_MODULE}",
     "env_class_path=gsm8kenv",
@@ -66,9 +66,9 @@ FAKE_HF_TOKEN = "test_token"
 _COMMON_DIR = pathlib.Path(resolve_config.__file__).parent
 _DEPLOYMENT_DIR = _COMMON_DIR.parent
 _TUNIX_DIR = _DEPLOYMENT_DIR.parent
-# Example launchers live under `dist_rl/examples/`; benchmark launchers live
+# Example launchers live under `examples/rl/`; benchmark launchers live
 # under top-level `benchmarks/`.
-EXAMPLES_DIR = _TUNIX_DIR / "dist_rl" / "examples"
+EXAMPLES_DIR = _TUNIX_DIR / "examples" / "rl"
 BENCHMARKS_DIR = _TUNIX_DIR / "benchmarks"
 LauncherRoot = Literal["examples", "benchmarks"]
 _ROOT_DIRS: dict[LauncherRoot, pathlib.Path] = {
@@ -76,11 +76,11 @@ _ROOT_DIRS: dict[LauncherRoot, pathlib.Path] = {
     "benchmarks": BENCHMARKS_DIR,
 }
 _ROOT_MODULE_PREFIXES: dict[LauncherRoot, str] = {
-    "examples": "tunix.dist_rl.examples",
+    "examples": "tunix.examples.rl",
     "benchmarks": "tunix.benchmarks",
 }
 _ROOT_PATH_PREFIXES: dict[LauncherRoot, str] = {
-    "examples": "tunix/dist_rl/examples",
+    "examples": "tunix/examples/rl",
     "benchmarks": "tunix/benchmarks",
 }
 _RESOLVE_CONFIG_BIN = _COMMON_DIR / "resolve_config"
@@ -259,7 +259,7 @@ class Expected:
   Attributes:
     name: Test case name.
     script: Launcher script path relative to `LauncherTestCase.base_dir`
-      (`dist_rl/examples/` or top-level `benchmarks/`).
+      (`examples/rl/` or top-level `benchmarks/`).
     example: Package directory (`<base_dir>/<example>`) the script launches.
     module: Entry module (`<base_dir>/<example>/<module>.py`), named by both
       `data_module` and `registry_module`; the script layers its

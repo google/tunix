@@ -1112,6 +1112,47 @@ def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
     )
 
 
+def resolve_pack_padding(
+    hp: cli_config.HyperParameters,
+) -> tuple[common_configs.PadPosition, int | None]:
+  """Resolves and validates `dist_training_config.pack_pad_position`.
+
+  When `pack_pad_position == "start"` and sequence packing is enabled, derives
+  `pack_pad_align` from `dist_training_config.maxtext_extra_config.sa_block_kv`
+  (defaulting to `DEFAULT_PAD_ALIGN` = 4096 when unset) and
+  `dist_training_config.segment_alignment_boundary` via
+  `common_configs.resolve_pack_pad_align`.
+
+  Args:
+    hp: Loaded configuration.
+
+  Returns:
+    `(pack_pad_position, pack_pad_align)` where `pack_pad_align` is `None` for
+    `"end"` and the derived positive alignment multiple for `"start"`.
+  """
+  dist_train = hp.config_mapping("dist_training_config")
+  rl_train = hp.config_mapping("rl_training_config")
+  raw_budget = rl_train["max_seq_tokens_per_device"]
+  max_packed_len = int(raw_budget) if raw_budget else None
+  pad_position = dist_train["pack_pad_position"]
+  sam = dist_train["segment_alignment_boundary"]
+  if pad_position == "start" and max_packed_len is not None:
+    maxtext_extra = dist_train["maxtext_extra_config"]
+    sa_block_kv = (
+        maxtext_extra["sa_block_kv"] if "sa_block_kv" in maxtext_extra else None
+    )
+    pad_align = common_configs.resolve_pack_pad_align(sa_block_kv, sam)
+  else:
+    pad_align = None
+  return common_configs.validate_pack_padding_config(
+      pad_position,
+      pad_align,
+      segment_alignment_boundary=sam,
+      max_packed_len=max_packed_len,
+      packing_enabled=max_packed_len is not None,
+  )
+
+
 def _validate_trajectory_logging(hp: cli_config.HyperParameters) -> None:
   """Checks `dist_training_config.trajectory_logging`.
 
@@ -1879,6 +1920,7 @@ def _validate_dist_invariants(
   _validate_maxtext_pairing(hp, cluster_targets)
   _validate_maxtext_model_names(hp)
   _validate_maxtext_extra_config(hp)
+  resolve_pack_padding(hp)
   _validate_maxtext_skip_step_kwargs(hp)
   _validate_tunix_skip_step_on_nan(hp)
   _validate_freeze_router(hp)
@@ -3075,7 +3117,7 @@ def task_config_error(hp: cli_config.HyperParameters) -> str:
   return (
       f"The config names no task: {', '.join(missing)} must be set. Pass the"
       " task's YAML as override_config_file=<path> (e.g."
-      " tunix/dist_rl/examples/math_gsm8k_dist/gsm8k.yaml)."
+      " tunix/examples/rl/math_gsm8k/gsm8k.yaml)."
   )
 
 

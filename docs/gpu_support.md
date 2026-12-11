@@ -145,7 +145,7 @@ via `--model_version`:
 
 ```shell
 # Single-host multi-GPU run (override model size via --model_version if desired)
-python3 examples/frozenlake/train_frozenlake_qwen3.py \
+python3 tunix/examples/rl/frozenlake/v1/train_frozenlake_qwen3.py \
   --model_version=Qwen/Qwen3-0.6B \
   --rollout_engine=vanilla \
   --mesh_shape=1,2 \
@@ -161,7 +161,7 @@ on every host with `JAX_COORDINATOR_ADDRESS`, `JAX_NUM_PROCESSES`, and
 JAX_COORDINATOR_ADDRESS="10.196.2.5:12400" \
 JAX_NUM_PROCESSES=2 \
 JAX_PROCESS_ID=0 \
-python3 examples/frozenlake/train_frozenlake_qwen3.py \
+python3 tunix/examples/rl/frozenlake/v1/train_frozenlake_qwen3.py \
   --model_version=Qwen/Qwen3-0.6B \
   --rollout_engine=vanilla \
   --mesh_shape=1,2 \

@@ -35,12 +35,6 @@ exclude_patterns = [
     "Thumbs.db",
     ".DS_Store",
     "ml_diagnostics.md",
-    (
-        "_collections/examples/model_load/from_safetensor_load/*"
-        "_collections/examples/rl/README.md"
-    ),
-    "_collections/examples/sft/**",
-    "_collections/examples/deepscaler/**",
 ]
 
 source_suffix = [".rst", ".md", ".ipynb"]
@@ -70,7 +64,7 @@ sphinx_gallery_conf = {
         "_collections/gallery"
     ),  # path to where to save gallery generated output
     "filename_pattern": "*.py",
-    "ignore_pattern": r"rl/|sft/|deepscaler/",
+    "ignore_pattern": r"rl/|sft/|distillation/",
 }
 
 # -- Options for myst -------------------------------------------------------
@@ -91,12 +85,12 @@ nb_execution_excludepatterns = [
 collections = {
     "examples": {
         "driver": "copy_folder",
-        "source": "../examples",
+        "source": "../tunix/examples",
         "ignore": [
+            "__init__.py",
+            "*.md",
+            "data",
             "model_load",
-            "rl",
-            "sft",
-            "deepscaler",
         ],
     }
 }

@@ -26,80 +26,46 @@ mismatch (TIM):
    `post_attention_layernorm`, `q_norm`, `k_norm`, and `final_norm`.
 2. `use_canon_qkv_proj`: Fixed-tile padded matmul + canonical VJP
    (`padded_matmul` + `canonical_vjp.matmul`) for `q_proj`, `k_proj`, `v_proj`.
-3. `use_canon_rope`: Barriered float32 RoPE rotation preventing FMA fusion drift
-   between decode (`T=1`), prefill (`T=L`), and `fwd+bwd`.
+3. `use_canon_rope`: Fused Pallas `q_norm`/`k_norm` + RoPE
+   (`pallas_qk_norm_rope` when `head_dim == 128` and `use_canon_rmsnorm` is
+   also on), with a barriered float32 XLA fallback (`apply_rope_canonical_qk`)
+   for other geometries.
 4. `use_canon_attention`: Fixed-tile exp2 online softmax attention
-   (`canon_attention.flash_fwd_pallas`, A4): every query row is processed as
-   part of a fixed `128-row x 128-key` Pallas tile program in key order with
-   strict no-op masking (`rpa_diff` semantics), making KV-cached decode
-   bitwise identical to cacheless prefill and learner forward whatever `T`,
-   `S` or `B` are. (`canon_attention.ATTENTION_FWD` can select the earlier
-   XLA `lax.scan` forward for A/B; it holds that contract only when the
-   prefill length pads to the decode pad, see `canon_attention`. Its third
-   value, `RPA_FWD`, runs this switch's attention on the engine's ragged
-   paged attention kernel through `rpa_backend` -- the cross-engine
-   measurement setting, see `rpa_attention_cached` /
-   `rpa_attention_cacheless`.)
+   (`canon_attention.flash_fwd_pallas` forward and `flash_bwd_pallas`
+   backward): every query row is
+   processed as part of a fixed `128-row x 128-key` Pallas tile program in key
+   order with strict no-op masking, making KV-cached decode bitwise identical
+   to cacheless prefill and learner forward whatever `T`, `S`, or `B` are.
+   (`canon_attention.ATTENTION_FWD = RPA_FWD` instead routes this switch's
+   attention to the engine's ragged paged attention kernel through
+   `rpa_backend`.)
 5. `use_canon_o_proj`: Fixed-tile padded matmul + canonical VJP for `o_proj`.
 6. `use_canon_mlp_proj`: Fixed-tile padded matmul + canonical VJP for
    `gate_proj`, `up_proj`, and `down_proj`.
-7. `use_canon_swiglu`: Padded Pallas SwiGLU (`pallas_swiglu` +
-   `canonical_vjp.swiglu`).
-8. `use_fixed_lm_head`: single-launch wide-tile Pallas output head with
-   plain-dot VJP (`fixed_lm_head`).
+7. `use_canon_swiglu`: Pallas SwiGLU (`pallas_swiglu` + `canonical_vjp.swiglu`),
+   or fused `Gate + Up + SwiGLU` (`pallas_gate_up_swiglu`) when
+   `use_canon_mlp_proj` is also on.
+8. `use_fixed_lm_head`: Single-launch wide-tile Pallas output head with
+   fixed `BK = 256` and plain-dot VJP (`fixed_lm_head`).
 9. `use_canon_logsoftmax`: Fixed 1024-tile 2-stage log-softmax / gathered
-   logprobs (`canonical_logsoftmax`).
-10. `use_fixed_order_reduce`: Rank-0-to-(TP-1) f32 TP reduction
-    (`fixed_order_reduce`) when running over a tensor-parallel mesh.
-11. `use_canon_norm_matmul`: `pallas_norm_matmul`, the fused RMSNorm-prologue +
-    fixed-tile matmul (`pallas_norm_matmul`) for `input_layernorm -> QKV` and
-    `post_attention_layernorm -> Gate/Up`; the normalized rows live in VMEM
+   logprobs (`canonical_logsoftmax`), running vocab-parallel on `[M, V/TP]`
+   logits whenever `V / TP >= 1024` (`vocab_parallel_logsoftmax_admitted`).
+10. `use_fixed_order_reduce`: Rank-0-to-(TP-1) bf16 TP reduction
+    (`fixed_order_reduce` GATHER / SCATTER, selected by
+    `FORWARD_TP_SUM_SCATTER_MIN_M`) when running over a tensor-parallel mesh.
+11. `use_canon_norm_matmul`: Fused RMSNorm-prologue + fixed-tile matmul
+    (`pallas_norm_matmul` / `norm_matmul_parts`) for `input_layernorm -> QKV`
+    and `post_attention_layernorm -> Gate/Up`; the normalized rows live in VMEM
     scratch instead of an HBM tensor (requires 1, 2 and 6 at the same site).
 
 All 11 switches are individually configurable via `CanonKernelConfig` to
 support fine-grained per-kernel numeric and performance ablation studies while
 sharing the exact same `nnx.Param` state tree as stock `Qwen3`.
 
-Five module-level HBM / latency switches are numerically neutral in the forward
-(bitwise, see
-`qwen3_model_canon_test.test_optimization_switch_is_forward_bitwise_neutral_tp4`
-and `test_forward_tp_sum_scatter_threshold_is_bitwise_tp4`) and exist only so
-their cost can be A/B'd:
-
-- `CHECKPOINT_ATTN_CORE`: `jax.checkpoint` around the cacheless
-  `q_norm / k_norm -> RoPE -> attention` core during `Remat=NONE` training.
-- `VOCAB_PARALLEL_LOGSOFTMAX`: canonical log-softmax / `token_logprobs` on the
-  `P(..., 'tp')`-sharded `[M, V/TP]` logits without the `[M, V]` all-gather.
-  Admitted whenever `V / TP >= 1024` (`vocab_parallel_logsoftmax_admitted`,
-  including Qwen3's `V = 151936` at `TP = 2 / 4 / 8` via a 1024-column neighbor
-  halo alignment); smaller per-rank slices use the gathered library path.
-- `canon_attention.ATTENTION_BWD`: the backward of `canonical_online_attention`
-  (a dense flash backward or the Pallas flash backward kernel; JAX autodiff
-  of the XLA scan for the `XLA_FWD` forward). The forward kernel is the same
-  object in every mode.
-- `ROPE_FUSE_QK`: the canonical RoPE of the query and key heads as one program
-  (`apply_rope_canonical_qk`) instead of two.
-- `FORWARD_TP_SUM_MODE` / `FORWARD_TP_SUM_SCATTER_MIN_M`: the collective form
-  (`fixed_order_reduce` GATHER / SCATTER / RING, identical operands in the
-  identical association order) of the contract-parallel TP sums of `o_proj` /
-  `down_proj`: GATHER below `FORWARD_TP_SUM_SCATTER_MIN_M = 4096` rows
-  (`M = B * T` of the site: every decode step and e.g. all `B=4` benchmark
-  programs), SCATTER from there on (Step 12).
-
-`ROPE_PAD_ROWS` (the 64-row sequence padding inside the canonical RoPE body)
-is deliberately NOT one of them: without it the `T=1` decode step and the
-`T=L` prefill no longer agree bitwise on TPU (see its definition), so it is a
-Zero-TIM requirement that only looks like a knob.
-
-`HARD_ROUNDING` (env `ZERO_TIM_HARD_ROUNDING`, default `HARD_ROUNDING_ALL`)
-is a bitmask that writes the `astype(bf16)` boundaries of four XLA-glue site
-groups (RoPE, TP-sum adds, residual adds, the XLA attention scan) as
-`lax.reduce_precision` rounding points that `--xla_allow_excess_precision`
-cannot move. It is bitwise neutral under `--xla_allow_excess_precision=false`
-and, with the default, makes the forward the same bits under either flag
-value; `0` is the plain `astype` glue the attribution started from (see its
-definition). The attention bit only matters for the `XLA_FWD` forward: the
-Pallas forward kernel materializes its operands and its output.
+XLA-glue rounding boundaries (fallback RoPE casts, rank-ordered TP-sum adds,
+and decoder residual adds) use `lax.reduce_precision` via `fixed_order_reduce`
+so `--xla_allow_excess_precision` cannot move rounding points across programs
+with different shapes.
 
 Logits contract: `Qwen3Canon.compute_final_logits` returns the LM head's
 native dtype (`config.dtype`, bf16; stock returns the same values upcast to
@@ -124,7 +90,6 @@ from collections.abc import Callable
 import dataclasses
 import functools
 import math
-import os
 from typing import Any, Literal, Tuple
 
 import flax
@@ -192,23 +157,21 @@ DEFAULT_ATTENTION_KV_BLOCK_SIZE = (
 #     `29.90`); XLA keeps more buffers live around the two collectives than
 #     around the single gather, which outweighs the smaller stack.
 # A `-5%` prefill gain that costs `+8%` Sample HBM is not worth it on the
-# rollout path, so the small sites keep GATHER; the `M >= 2048` re-evaluation
-# (Step 12) made SCATTER the default from `FORWARD_TP_SUM_SCATTER_MIN_M` rows
-# on, see below.
+# rollout path, so the small sites keep GATHER; for large sites
+# (`M >= FORWARD_TP_SUM_SCATTER_MIN_M`), SCATTER is the default, see below.
 FORWARD_TP_SUM_MODE = fixed_order_reduce.GATHER
 
-# Step 12: the `M >= 2048` re-evaluation of SCATTER. Contract-parallel TP sums
-# over at least this many rows (`M = B * T` of the site) use SCATTER instead of
-# `FORWARD_TP_SUM_MODE`; smaller sites (every decode step, every `B=4`
-# benchmark program) are unchanged. The GATHER form moves `(TP-1) * M * N * 2`
-# bytes into every rank per site, i.e. `48 MB` at `M=8192, N=1024, TP=4` for
-# each of the 16 `o_proj` / `down_proj` sites of an 8-layer forward; SCATTER
-# moves `2(TP-1)/TP` of one partial. Rows the TP degree does not divide fall
-# back to GATHER inside `fixed_order_reduce` (static shape decision, program
-# identity unchanged). `None` = never (the Step-11 program; the forced-GATHER
-# arm of the A/B test).
-# Measured on 4x v5p (Step 12, `test_forward_tp_sum_scatter_tpu_ab`, `L=8,
-# B=32, T=256`, same process): `4096` vs `None` = Sample `43.94 -> 41.82 ms`,
+# Contract-parallel TP sums over at least this many rows (`M = B * T` of the
+# site) use SCATTER instead of `FORWARD_TP_SUM_MODE`; smaller sites (every
+# decode step, every `B=4` benchmark program) are unchanged. The GATHER form
+# moves `(TP-1) * M * N * 2` bytes into every rank per site, i.e. `48 MB` at
+# `M=8192, N=1024, TP=4` for each of the 16 `o_proj` / `down_proj` sites of an
+# 8-layer forward; SCATTER moves `2(TP-1)/TP` of one partial. Rows the TP
+# degree does not divide fall back to GATHER inside `fixed_order_reduce`
+# (static shape decision, program identity unchanged). `None` = never (always
+# GATHER; the forced-GATHER arm of the A/B test).
+# Measured on 4x v5p (`test_forward_tp_sum_scatter_tpu_ab`, `L=8, B=32,
+# T=256`, same process): `4096` vs `None` = Sample `43.94 -> 41.82 ms`,
 # Prefill `14.38 -> 11.73`, Fwd+Bwd `31.64 -> 29.16`; prefill and Fwd+Bwd
 # logprobs bitwise EQUAL on TPU; Code smaller in all three programs; Arena
 # `+0.03 / +0.02 / +4.00 MB` (the Fwd+Bwd `+4.00` is exactly one `[M/TP, N]`
@@ -228,63 +191,9 @@ def _forward_tp_sum_mode(rows: int) -> str:
   return FORWARD_TP_SUM_MODE
 
 
-# Candidate (10): Checkpoint the cacheless attention core
-# (`q_norm / k_norm -> RoPE -> canonical_online_attention`) during `Remat=NONE`
-# training so only `(q_raw, k_raw, value_proj)` is kept across layers instead
-# of also retaining post-norm/post-RoPE `q_f32` (f32), `sp=512`-padded
-# `k_blocks`/`v_blocks`/`mask_blocks`, `acc_final` (f32), and RoPE `sin/cos`.
-CHECKPOINT_ATTN_CORE = True
-
-# Candidate (5b): Vocab-parallel canonical log-softmax / `token_logprobs` on
-# `P(data_axes, 'tp')`-sharded `[M, V/TP]` logits (admitted whenever
-# `V / TP >= 1024`, including `V = 151936` at `TP = 2 / 4 / 8`). Eliminates the
-# full-vocabulary `[M, V]` `all_gather` in Sample, Prefill, and Fwd+Bwd, runs
-# Stage 1 tile reductions on each shard's aligned 1024-column tiles (exchanging
-# at most a single 1024-column neighbor halo via `lax.ppermute` when
-# `(V / TP) % 1024 != 0`), `all_gather`s only the compact `(2, M, tiles_local)`
-# f32 tile summaries before Stage 2, and keeps the backward residual and
-# `grad_logits` sharded as `[M, V/TP]`.
-VOCAB_PARALLEL_LOGSOFTMAX = True
-
 # TPU vector lane width: the minor-dimension tile of TPU array layouts (see
 # `_lm_head_weight_is_column_major`).
 _TPU_LANES = 128
-
-# D1: rotate the query and the key heads in ONE canonical RoPE program
-# (`apply_rope_canonical_qk`: concatenate along the head axis, one
-# `shard_map`, split) instead of one program per tensor. RoPE never mixes
-# heads and every product / sum / cast is the same IEEE f32 element-wise op,
-# so the bits are identical (XLA already shares the position `sin / cos`
-# between the two tensors; the merge halves the RoPE fusion groups per layer,
-# which is where the launch-bound Sample path pays). Same-process A/B on 4x
-# v5p (`L=8, B=4, T=256`, TP=4): Sample `22.03 -> 21.32 ms` (stock `14.3`
-# either way), Prefill / Fwd+Bwd within noise, Code `34.2 -> 30.7 MB`, arena
-# not larger. Accepted as the default (Step 11) with one known cost: in the
-# cross-run comparison the `L=2` Fwd+Bwd (`Remat=NONE`) arena grew by
-# `+0.22 MB` (`T=64`) / `+1.14 MB` (`T=256`), the only HBM cells of 15 that
-# did not shrink; the gain is a fixed per-call cost, so it does not touch the
-# `B=16/32` steady-state throughput gap (D0).
-ROPE_FUSE_QK = True
-
-# Fused Gate+Up+SwiGLU epilogue: run `Gate + Up` and SwiGLU as ONE Pallas launch
-# (`canonical_vjp.fused_gate_up_swiglu` / `pallas_gate_up_swiglu`) whenever
-# both `use_canon_mlp_proj` and `use_canon_swiglu` are on. The epilogue rounds
-# each accumulator to bf16 exactly like the matmul output store and evaluates
-# `canonical_swiglu` on those tiles in VMEM, so the activations are bitwise the
-# `fused(_norm)_matmul -> pallas_swiglu` chain; the `[M, 2F]` gate / up tensor
-# is never written to HBM in inference programs and one launch per layer goes
-# away. `False` restores the two-launch chain for A/B runs.
-SWIGLU_EPILOGUE_FUSION = True
-
-# Fused q/k-norm + RoPE: `q_norm / k_norm -> RoPE` as ONE Pallas launch per
-# layer (`canon_qk_norm_rope` / `pallas_qk_norm_rope`) whenever both
-# `use_canon_rmsnorm` and `use_canon_rope` are on and the geometry is admitted
-# (`fused_qk_norm_rope_admitted`: head_dim 128, bf16, shared epsilon). The
-# kernel keeps the q/k-norm bf16 rounding point and evaluates RoPE on fixed
-# `(rows, 128)` tiles in VMEM, which retires `ROPE_PAD_ROWS`, the four RoPE
-# `optimization_barrier`s and `HARD_ROUNDING_ROPE` on this path. `False`
-# restores the XLA glue (`_canon_rmsnorm_nd` + `apply_rope_canonical_qk`).
-FUSED_QK_NORM_ROPE = True
 
 # Virtual contract-parallel shards. `None` keeps one shard per physical TP rank
 # when `TP > 1` and defaults to 2 virtual shards on a single device (`TP = 1`)
@@ -300,115 +209,10 @@ FUSED_QK_NORM_ROPE = True
 # site.
 VIRTUAL_TP_SHARDS: int | None = None
 
-# `ROPE_PAD_ROWS`: rows the sequence axis is padded to inside
-# `_apply_rope_canonical_local` before the barriered products (`None`: no
-# padding). NOT a free latency knob: the padding is what keeps the XLA:TPU
-# element-wise RoPE program of a `T=1` decode step bitwise the `T=L` prefill
-# one. Measured on 4x v5p (Step 11, `qwen3_0p6b_2l`, TP=4, same process,
-# `test_rope_glue_switches_tpu_ab`): with `None`, drift regimes 1a-1c
-# (decode vs prefill) show `max |diff| = 1.6e-2 .. 3.1e-2` with only `6-8%`
-# bitwise-equal logprobs, while regime 2 (B=1 vs B=4 prefill) and 3a (fwd vs
-# fwd+bwd) stay `0`; the CPU bitwise tests cannot see this. Keep 64 (the
-# branch's value); the switch only exists so the A/B can be re-run.
+# Sequence-axis padding inside the fallback XLA RoPE body
+# (`_apply_rope_canonical_local`) so `T=1` decode and `T=L` prefill stay
+# bitwise identical on TPU (`None` disables padding for tests).
 ROPE_PAD_ROWS: int | None = 64
-
-# `HARD_ROUNDING` (default: all four groups): which groups of XLA-glue bf16
-# boundaries of the forward are written as `lax.reduce_precision(x_f32, 8, 7)`
-# instead of `astype(bf16)` (`canon_attention.hard_round` / `hard_upcast`).
-#
-# Why: the Pallas kernels materialize their bf16 outputs, so their rounding
-# points are fixed; the XLA glue between them (`astype` casts of RoPE, the
-# attention scan, the rank-ordered TP-sum adds, the residual adds) is subject
-# to `--xla_allow_excess_precision`. Under its default (`true`) XLA may drop an
-# `f32 -> bf16 -> f32` convert pair and keep bf16 intermediates in f32 inside a
-# fusion, so WHERE a rounding happens depends on the fusion decisions of each
-# program: two programs over different `M = B * T` can round at different
-# points and no longer agree bitwise. Measured (TPU, TP=4, `qwen3_0p6b_2l`,
-# default flags, plain `astype` glue = mask `0`): `canon_all_enabled` regimes
-# 1a / 3a stay `0`, but the `B=4, T=64` prefill program drifts from every
-# other one (1b / 2 `max |diff| = 3.1e-2`, `0%` bitwise-equal logprobs; 1c
-# `1.6e-2`, `6%`); under `--xla_allow_excess_precision=false` every regime is
-# `0`. `reduce_precision` is the same round-to-nearest-even expressed as an
-# arithmetic op XLA keeps under either flag value, so routing a site group
-# through it pins its rounding points.
-#
-# Attribution (`test_reduce_precision_glue_tpu_ab`, same setup): under the
-# default flags `ROPE + TP_SUM` restores every regime to `0` AND makes the
-# `B=4, T=64` prefill and fwd+bwd logprobs bit-identical to the strict-flag
-# program (equal sha256 fingerprints); `ALL` and the complements without
-# RESIDUAL / ATTENTION do the same (those two bits are no-ops on top: XLA
-# already rounds there). The drift itself is the bf16 add chain of
-# `fixed_order_reduce` carried in f32 (in the small programs through the
-# residual add), so `only TP_SUM` (and even `only RESIDUAL`, which pins the
-# chain's last rounding) already gives `0` drift, but those programs stay
-# flag-dependent: `only TP_SUM` / `ALL - ROPE` share one fingerprint, `only
-# ROPE` / `ALL - TP_SUM` another, neither the strict one, because the elided
-# RoPE `sin / cos` bf16 round trip moves the bits of every program uniformly.
-# Under the strict flag every mask is bitwise the unmodified program (`0` vs
-# `ALL` on CPU in `test_optimization_switch_is_forward_bitwise_neutral_tp4`;
-# all 11 masks in the strict-flag branch of
-# `test_reduce_precision_glue_tpu_ab`), so the default is `ALL`: the forward
-# no longer depends on the flag, and `0` remains for re-running the
-# attribution. The RESIDUAL / ATTENTION bits are kept on as defence in depth:
-# they add elementwise `reduce_precision` ops to fusions that already round
-# there (not separately timed; the scaling tables are taken with the default).
-HARD_ROUNDING_ROPE = 1  # `_apply_rope_canonical_local` casts (in, sin/cos, out)
-HARD_ROUNDING_TP_SUM = 2  # the rank-ordered adds of `fixed_order_reduce`
-HARD_ROUNDING_RESIDUAL = 4  # the two residual adds of `CanonDecoderLayer`
-HARD_ROUNDING_ALL = (
-    HARD_ROUNDING_ROPE | HARD_ROUNDING_TP_SUM | HARD_ROUNDING_RESIDUAL
-)
-HARD_ROUNDING_ENV = 'ZERO_TIM_HARD_ROUNDING'
-
-
-def _hard_rounding_from_env() -> int:
-  """Reads the `ZERO_TIM_HARD_ROUNDING` bitmask (default `HARD_ROUNDING_ALL`).
-
-  Returns:
-    The bitmask of `HARD_ROUNDING_*` site groups to hard-round; `0` is the
-    plain `astype` glue.
-
-  Raises:
-    RuntimeError: If the value is not an integer in `[0, HARD_ROUNDING_ALL]`
-      (fail closed).
-  """
-  raw = os.environ.get(HARD_ROUNDING_ENV, '')
-  if not raw:
-    return HARD_ROUNDING_ALL
-  try:
-    mask = int(raw)
-  except ValueError as e:
-    raise RuntimeError(
-        f'{HARD_ROUNDING_ENV} must be an integer bitmask in'
-        f' [0, {HARD_ROUNDING_ALL}], got {raw!r}'
-    ) from e
-  if not 0 <= mask <= HARD_ROUNDING_ALL:
-    raise RuntimeError(
-        f'{HARD_ROUNDING_ENV} must be in [0, {HARD_ROUNDING_ALL}], got {mask}'
-    )
-  return mask
-
-
-HARD_ROUNDING: int = _hard_rounding_from_env()
-
-
-def _hard(site: int) -> bool:
-  """Whether the `HARD_ROUNDING` site group `site` is on (read at trace time)."""
-  return bool(HARD_ROUNDING & site)
-
-
-def _cast(x: jax.Array, dtype: jax.typing.DTypeLike, hard: bool) -> jax.Array:
-  """Producer-side `astype(dtype)`; a flag-proof rounding point when `hard`."""
-  if hard:
-    return fixed_order_reduce.hard_round(x, dtype)
-  return x.astype(dtype)
-
-
-def _upcast(x: jax.Array, hard: bool) -> jax.Array:
-  """Consumer-side `astype(f32)`; re-asserts a bf16 rounding when `hard`."""
-  if hard:
-    return fixed_order_reduce.hard_upcast(x)
-  return x.astype(jnp.float32)
 
 
 def _hard_add(a: jax.Array, b: jax.Array) -> jax.Array:
@@ -495,9 +299,9 @@ class CanonKernelConfig:
   site where `use_canon_rmsnorm` and the site's projection switch
   (`use_canon_qkv_proj` / `use_canon_mlp_proj`) are also on, so the Add-One-In
   row `only_use_canon_norm_matmul` is by construction identical to
-  `canon_all_disabled` (bitwise under the strict XLA flag: as an `only_*` row
-  it carries the hard-rounded residual adds of `HARD_ROUNDING_RESIDUAL`, which
-  `canon_all_disabled` leaves to XLA), and the Leave-One-Out row
+  `canon_all_disabled` (bitwise under strict XLA precision: as an `only_*` row
+  it carries hard-rounded residual adds, which `canon_all_disabled` leaves to
+  XLA), and the Leave-One-Out row
   `without_use_canon_norm_matmul` is the un-fused two-kernel chain whose
   `|LP - Canon|` must be `0.000e+00`.
   """
@@ -706,15 +510,6 @@ def _fixed_order_tp_sum_with_vjp(
   Returns:
     The replicated `[M, N]` sum.
   """
-  # `HARD_ROUNDING_TP_SUM`: every rank-step add rounds through
-  # `reduce_precision` (same operands, same association order). The library's
-  # default `add` already pins the rounding (`fixed_order_reduce.hard_bf16_add`,
-  # bitwise the same arithmetic as `_hard_add` on bf16); the bit off requests
-  # the plain `+` chain explicitly so the A/B attribution runs keep their
-  # meaning.
-  add = (
-      _hard_add if _hard(HARD_ROUNDING_TP_SUM) else fixed_order_reduce.plain_add
-  )
   is_tuple = isinstance(partial, tuple)
   first = partial[0] if is_tuple else partial
   per_rank = len(partial) if is_tuple else 1
@@ -722,13 +517,13 @@ def _fixed_order_tp_sum_with_vjp(
     if axis_name is None and count != 1:
       raise ValueError(f'axis_name is required when count={count} != 1')
     return fixed_order_reduce.fixed_order_tp_sum(
-        partial, axis_name or '', count, mode=mode, add=add
+        partial, axis_name or '', count, mode=mode, add=_hard_add
     )
 
   @jax.custom_vjp
   def op(p):
     return fixed_order_reduce.fixed_order_tp_sum(
-        p, axis_name, count, mode=mode, add=add
+        p, axis_name, count, mode=mode, add=_hard_add
     )
 
   def fwd(p):
@@ -1052,9 +847,7 @@ def _canon_matmul_2d(
         k_steps=ks,
     )
 
-  out_bf16 = canonical_vjp.matmul(
-      x_bf16, w_bf16, forward=forward, contract=contract
-  )
+  out_bf16 = canonical_vjp.matmul(x_bf16, w_bf16, forward=forward)
   return out_bf16.astype(out_dtype)
 
 
@@ -1213,13 +1006,17 @@ def _apply_rope_canonical_local(
       / timescale[jnp.newaxis, jnp.newaxis, :]
   )
   sinusoid_inp = sinusoid_inp[..., jnp.newaxis, :]
-  # `HARD_ROUNDING_ROPE`: the sin / cos round trip through `inputs.dtype`, the
-  # input upcast and the output casts become flag-proof rounding points.
-  hard = _hard(HARD_ROUNDING_ROPE)
-  sin = _upcast(jnp.sin(sinusoid_inp).astype(inputs.dtype), hard)
-  cos = _upcast(jnp.cos(sinusoid_inp).astype(inputs.dtype), hard)
+  # Pin the sin / cos round trip through `inputs.dtype`, input upcast, and
+  # output casts with `reduce_precision` so XLA excess precision cannot move
+  # rounding points across compilation units.
+  sin = fixed_order_reduce.hard_upcast(
+      jnp.sin(sinusoid_inp).astype(inputs.dtype)
+  )
+  cos = fixed_order_reduce.hard_upcast(
+      jnp.cos(sinusoid_inp).astype(inputs.dtype)
+  )
 
-  inp_f32 = _upcast(inp_pad, hard)
+  inp_f32 = fixed_order_reduce.hard_upcast(inp_pad)
   first_half, second_half = jnp.split(inp_f32, 2, axis=-1)
   # Separate products via optimization_barrier so XLA cannot fuse
   # `a*cos - b*sin` into `fmsub` in one compilation unit and separate
@@ -1229,8 +1026,12 @@ def _apply_rope_canonical_local(
   second_cos = lax.optimization_barrier(second_half * cos)
   first_sin = lax.optimization_barrier(first_half * sin)
 
-  first_part = _cast(first_cos - second_sin, inputs.dtype, hard)
-  second_part = _cast(second_cos + first_sin, inputs.dtype, hard)
+  first_part = fixed_order_reduce.hard_round(
+      first_cos - second_sin, inputs.dtype
+  )
+  second_part = fixed_order_reduce.hard_round(
+      second_cos + first_sin, inputs.dtype
+  )
   out_pad = jnp.concatenate([first_part, second_part], axis=-1)
   return out_pad[:, :l, :, :]
 
@@ -1283,14 +1084,14 @@ def apply_rope_canonical_qk(
     head_dim: int,
     rope_theta: int = 1_000_000,
 ) -> tuple[jaxtyping.Array, jaxtyping.Array]:
-  """Fused `apply_rope_canonical` of `query` and `key` (`ROPE_FUSE_QK`).
+  """Fused `apply_rope_canonical` of `query` and `key`.
 
   RoPE is element-wise per head, so stacking the query heads in front of the
-  key heads and rotating once is bitwise the two separate calls
+  key heads and rotating once is bitwise identical to two separate calls
   (`qwen3_model_canon_test.test_apply_rope_canonical_qk_matches_separate_calls`).
-  With `ROPE_FUSE_QK` off, or when the two tensors cannot share one `shard_map`
-  (different dtypes, or a head count that is not a multiple of the TP size),
-  it falls back to the two separate calls.
+  When the two tensors cannot share one `shard_map` (different dtypes, or a
+  head count that is not a multiple of the TP size), it falls back to two
+  separate calls.
 
   Args:
     query: Queries `[B, L, QH, H]`.
@@ -1302,7 +1103,7 @@ def apply_rope_canonical_qk(
   Returns:
     The rotated `(query, key)`, same shapes and dtypes as the inputs.
   """
-  if not ROPE_FUSE_QK or query.dtype != key.dtype:
+  if query.dtype != key.dtype:
     return (
         apply_rope_canonical(
             query, positions, head_dim=head_dim, rope_theta=rope_theta
@@ -1368,7 +1169,7 @@ def fused_qk_norm_rope_admitted(
   Returns:
     `True` if the fused kernel applies.
   """
-  if not (FUSED_QK_NORM_ROPE and cc.use_canon_rmsnorm and cc.use_canon_rope):
+  if not (cc.use_canon_rmsnorm and cc.use_canon_rope):
     return False
   tp_size, mesh = _active_tp_size_and_mesh('tp')
   if mesh is not None and tp_size > 1:
@@ -1395,7 +1196,7 @@ def canon_qk_norm_rope(
     rope_theta: float,
     interpret: bool,
 ) -> tuple[jax.Array, jax.Array]:
-  """`q_norm / k_norm -> RoPE` as one Pallas launch (`FUSED_QK_NORM_ROPE`).
+  """`q_norm / k_norm -> RoPE` as one Pallas launch.
 
   Replaces `_canon_rmsnorm_nd` (twice) and `apply_rope_canonical_qk`: per TP
   shard (heads over `tp`, batch over the data axes when divisible) the raw
@@ -1403,7 +1204,7 @@ def canon_qk_norm_rope(
   rotated in VMEM (`pallas_qk_norm_rope`). The `(cos, sin)` tables depend on
   the positions only (XLA shares identical subgraphs across layers). Decode
   (`T=1`) and prefill (`T=L`) rows run the same tile program without
-  `ROPE_PAD_ROWS`, `optimization_barrier`s or `HARD_ROUNDING_ROPE`.
+  `ROPE_PAD_ROWS` or XLA `optimization_barrier`s.
 
   Args:
     q_raw: Raw query projections.
@@ -1472,11 +1273,9 @@ def _canonical_online_attention_local(
   """Local per-rank body of the fixed-tile online softmax attention.
 
   Builds the GQA-grouped operands and the merged boolean mask, then runs
-  `canon_attention.attention_core`: the forward selected by
-  `canon_attention.ATTENTION_FWD` (A4, the Pallas fixed-tile exp2
-  online-softmax kernel = the Zero-TIM forward) with the backward selected by
-  `canon_attention.ATTENTION_BWD` (B4). `interpret` runs both Pallas kernels
-  in interpret mode (CPU).
+  `canon_attention.attention_core` (`flash_fwd_pallas` forward with
+  `flash_bwd_pallas` backward). `interpret` runs both Pallas kernels in
+  interpret mode (CPU).
 
   Args:
     query_proj: Queries `[B, T, QH, D]`.
@@ -1990,7 +1789,7 @@ class CanonEmbedder(nnx.Module):
     x_ids = jnp.asarray(x, dtype=jnp.int32)
     out = self.input_embedding[(x_ids,)]
     if jnp.dtype(out.dtype) != jnp.dtype(self.dtype):
-      out = _cast(out, self.dtype, _hard(HARD_ROUNDING_RESIDUAL))
+      out = fixed_order_reduce.hard_round(out, self.dtype)
     axes = tuple(self.shd_config.act_btd)
     axes = axes + (None,) * max(0, out.ndim - len(axes))
     act_spec = (*axes[: out.ndim - 1], None)
@@ -2156,21 +1955,23 @@ class CanonAttention(nnx.Module):
         `canonical_vjp.fused_matmul` keeps the un-fused `W_q/W_k/W_v` parameter
         views (not the concatenated copy) as its backward residual, so the
         fusion adds no persistent weight memory in `Remat=NONE` training.
-      - Backward: `dx` is one fused Pallas matmul (`dy_qkv @ W_qkv.T`) whose
-        TP partials JAX reduces with the single column-parallel `psum` of the
-        replicated `x` (see `_column_parallel_local`).
+      - Backward: `dx` is one fused plain-dot pullback (`dy_qkv @ W_qkv.T`)
+        whose TP partials JAX reduces with the single column-parallel `psum` of
+        the replicated `x` (see `_column_parallel_local`).
 
     Latency & HBM Optimization (RMSNorm prologue fusion,
     `use_canon_norm_matmul`):
       With `norm_weight` (the `input_layernorm` gamma) given, `x` is the
       UN-normalized residual stream and the norm is applied inside the
-      projection kernel by `canonical_vjp.fused_norm_matmul`
-      (pallas_norm_matmul):
+      projection kernel by `canonical_vjp.fused_norm_matmul_split`
+      (`pallas_norm_matmul.norm_matmul_parts` on admitted plans, avoiding both
+      `[W_q, W_k, W_v]` concatenation and post-kernel output slices):
       the normalized rows never leave VMEM, saving one kernel launch and one
       `[M, D]` bf16 HBM round trip per layer in the forward, and the matmul's
-      `[M, D]` normalized-row residual in `Remat=NONE` training (the norm is
-      re-derived via `plain_rmsnorm` in the backward). Forward is bitwise
-      identical to the un-fused `input_layernorm -> _qkv_proj` chain.
+      `[M, D]` normalized-row residual in `Remat=NONE` training (the backward
+      re-derives the norm via `plain_rmsnorm` with per-part plain-dot
+      pullbacks). Forward is bitwise identical to the un-fused
+      `input_layernorm -> _qkv_proj` chain.
 
     Args:
       x: `[B, T, D]` hidden states (un-normalized iff `norm_weight` is given).
@@ -2211,28 +2012,33 @@ class CanonAttention(nnx.Module):
     _, kv_heads, _ = wk.shape
     tp_size, mesh = _active_tp_size_and_mesh('tp')
 
-    def fused_2d(
+    def qkv_2d(
         a_2d: jax.Array, g: jax.Array | None, ws: Tuple[jax.Array, ...]
-    ) -> jax.Array:
-      if g is None:
-        return canonical_vjp.fused_matmul(
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+      if g is not None:
+        # One output per projection straight from `norm_matmul_parts` on
+        # admitted plans (training and multi-group decode, no weight
+        # concatenation or output slices; same bits).
+        q_, k_, v_ = canonical_vjp.fused_norm_matmul_split(
             a_2d,
+            g,
             ws,
+            norm_eps=self.config.norm_eps,
             contract=self.contract,
             interpret=interpret,
             out_dtype=self.config.dtype,
         )
-      # `norm_eps` is a static Python float shared by every norm of the model
-      # (never a traced operand, so the fusion is safe under `jax.checkpoint`).
-      return canonical_vjp.fused_norm_matmul(
+        return q_, k_, v_
+      n_q, n_k = int(ws[0].shape[1]), int(ws[1].shape[1])
+      qkv = canonical_vjp.fused_matmul(
           a_2d,
-          g,
           ws,
-          norm_eps=self.config.norm_eps,
           contract=self.contract,
           interpret=interpret,
           out_dtype=self.config.dtype,
       )
+      q_, k_, v_ = jnp.split(qkv, [n_q, n_q + n_k], axis=1)
+      return q_, k_, v_
 
     if (
         mesh is not None
@@ -2260,10 +2066,11 @@ class CanonAttention(nnx.Module):
             wv_3d: jax.Array,
             g_1d: jax.Array | None,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
-          # The fused coats concatenate `[W_q | W_k | W_v]` inside the forward
-          # only; their VJP residuals keep the un-fused parameter views so the
-          # fusion adds no persistent weight copy (see the helpers).
-          out_qkv_2d = fused_2d(
+          # Admitted norm+QKV plans read `(W_q, W_k, W_v)` directly inside
+          # `norm_matmul_parts`; fallback / non-norm plans concatenate inside
+          # the forward only, and all VJP residuals keep the un-fused views so
+          # fusion adds no persistent weight copy.
+          q_2d, k_2d, v_2d = qkv_2d(
               a_3d.reshape(b * t, d),
               g_1d,
               (
@@ -2271,9 +2078,6 @@ class CanonAttention(nnx.Module):
                   wk_3d.reshape(d, kv_dim),
                   wv_3d.reshape(d, kv_dim),
               ),
-          )
-          q_2d, k_2d, v_2d = jnp.split(
-              out_qkv_2d, [q_dim, q_dim + kv_dim], axis=1
           )
           return (
               q_2d.reshape(b, t, qh_loc, head_dim),
@@ -2305,7 +2109,7 @@ class CanonAttention(nnx.Module):
 
     q_dim = q_heads * head_dim
     kv_dim = kv_heads * head_dim
-    out_qkv_2d = fused_2d(
+    q_2d, k_2d, v_2d = qkv_2d(
         x_arr.reshape(b * t, d),
         gamma,
         (
@@ -2314,7 +2118,6 @@ class CanonAttention(nnx.Module):
             wv.reshape(d, kv_dim),
         ),
     )
-    q_2d, k_2d, v_2d = jnp.split(out_qkv_2d, [q_dim, q_dim + kv_dim], axis=1)
     return (
         q_2d.reshape(b, t, q_heads, head_dim),
         k_2d.reshape(b, t, kv_heads, head_dim),
@@ -2496,12 +2299,7 @@ class CanonAttention(nnx.Module):
     use_any_canon_attn = (
         cc.use_canon_rmsnorm or cc.use_canon_rope or cc.use_canon_attention
     )
-    if (
-        cache is None
-        and CHECKPOINT_ATTN_CORE
-        and use_any_canon_attn
-        and not is_block_remat
-    ):
+    if cache is None and use_any_canon_attn and not is_block_remat:
       qkv = jax.checkpoint(_norm_rope_and_attend_cacheless)(
           q_raw,
           k_raw,
@@ -2835,8 +2633,8 @@ class CanonMLP(nnx.Module):
         ONCE per layer instead of twice (-50% MLP input residual memory), and
         `canonical_vjp.fused_matmul` keeps the un-fused `W_gate/W_up` parameter
         views (not the concatenated copy) as its backward residual.
-      - Backward: `dx` is one fused Pallas matmul (`dy_gu @ W_gu.T`) whose TP
-        partials JAX reduces with the single column-parallel `psum` of the
+      - Backward: `dx` is one fused plain-dot pullback (`dy_gu @ W_gu.T`) whose
+        TP partials JAX reduces with the single column-parallel `psum` of the
         replicated `x` (see `_column_parallel_local`).
 
     Latency & HBM Optimization (RMSNorm prologue fusion,
@@ -2950,9 +2748,9 @@ class CanonMLP(nnx.Module):
   ) -> jax.Array:
     """`swiglu(gate_proj(x), up_proj(x))` as one Pallas launch per TP shard.
 
-    Bitwise the `_gate_up_proj -> pallas_swiglu` chain (see
-    `SWIGLU_EPILOGUE_FUSION`); with `norm_weight` the RMSNorm prologue runs in
-    the same kernel like `_gate_up_proj(norm_weight=...)`.
+    Bitwise identical to the `_gate_up_proj -> pallas_swiglu` chain; with
+    `norm_weight` the RMSNorm prologue runs in the same kernel like
+    `_gate_up_proj(norm_weight=...)`.
 
     Args:
       x: `[B, T, D]` hidden states (un-normalized iff `norm_weight` is given).
@@ -3020,11 +2818,7 @@ class CanonMLP(nnx.Module):
     interpret = cc.resolve_interpret()
 
     with op_scope(OP_GATE_UP_SWIGLU):
-      if (
-          SWIGLU_EPILOGUE_FUSION
-          and cc.use_canon_mlp_proj
-          and cc.use_canon_swiglu
-      ):
+      if cc.use_canon_mlp_proj and cc.use_canon_swiglu:
         activations = self._gate_up_swiglu_fused(
             x, interpret=interpret, norm_weight=norm_weight
         )
@@ -3211,9 +3005,9 @@ class CanonDecoderLayer(nnx.Module):
         segment_ids=segment_ids,
         norm_weight=attn_norm_weight,
     )
-    # `HARD_ROUNDING_RESIDUAL`: the two residual adds round through
-    # `reduce_precision`; `canon_all_disabled` stays the stock program.
-    hard_residual = _hard(HARD_ROUNDING_RESIDUAL) and cc.any_enabled()
+    # Hard-round the two residual adds through `reduce_precision` whenever any
+    # canonical switch is enabled; `canon_all_disabled` stays the stock program.
+    hard_residual = cc.any_enabled()
     with op_scope(OP_RESIDUAL):
       attn_output = _residual_add(attn_output, x, hard_residual)
     residual = attn_output
@@ -3390,14 +3184,14 @@ class Qwen3Canon(BackendMappingMixin, nnx.Module):
     in-kernel on the vocab-parallel path and before the library call
     otherwise, and `jnp.argmax` is dtype-agnostic on exact values.
 
-    HBM & Latency Optimization (A1): on the stock model XLA fuses that convert
-    into the `log_softmax` reductions, but on the canonical model the f32
-    `[B, T, V/TP]` tensor is an operand of a Pallas custom call and therefore
-    a materialized copy (8 MB per device at `M=1024, V/TP=2048`), which before
-    A1 was re-copied by the `[:, :-1, :]` scoring slice and the row padding
-    downstream (both removed by `next_token_logprobs`). Returning the native
-    dtype removes the copy chain and halves the bytes the logprob kernels,
-    their residual and their cotangent move.
+    HBM & Latency Optimization: on the stock model XLA fuses that convert into
+    the `log_softmax` reductions, but on the canonical model the f32
+    `[B, T, V/TP]` tensor is an operand of a Pallas custom call and therefore a
+    materialized copy (8 MB per device at `M=1024, V/TP=2048`), which
+    previously was re-copied by the `[:, :-1, :]` scoring slice and the row
+    padding downstream (both removed by `next_token_logprobs`). Returning the
+    native dtype removes the copy chain and halves the bytes the logprob
+    kernels, their residual and their cotangent move.
 
     Args:
       x: Final-norm output `[B, T, D]`.
@@ -3610,11 +3404,7 @@ def compute_log_softmax(
       else jnp.astype(logits, jnp.float32).reshape(m, vocab)
   )
 
-  if (
-      VOCAB_PARALLEL_LOGSOFTMAX
-      and mesh is not None
-      and vocab_parallel_logsoftmax_admitted(vocab, tp_size)
-  ):
+  if mesh is not None and vocab_parallel_logsoftmax_admitted(vocab, tp_size):
     out_2d = _vocab_parallel_log_softmax(
         flat_in,
         mesh=mesh,
@@ -3684,7 +3474,6 @@ def compute_token_logprobs(
   When `use_canon_logsoftmax=True`, routes directly to
   `canonical_logsoftmax.token_logprobs` (or
   `canonical_logsoftmax.vocab_parallel_token_logprobs` under a TP mesh when
-  `VOCAB_PARALLEL_LOGSOFTMAX=True` and
   `vocab_parallel_logsoftmax_admitted(V, TP)`) instead of materializing the
   full `[M, V]` `float32` `compute_log_softmax(logits)` tensor and slicing with
   `jnp.take_along_axis`:
@@ -3692,8 +3481,8 @@ def compute_token_logprobs(
     the gathered target column `logits[row, token_ids[row]]` while remaining
     100% bitwise identical to `take_along_axis(compute_log_softmax(logits),
     token_ids)`.
-  - Under TP > 1 (`VOCAB_PARALLEL_LOGSOFTMAX=True`, admitted whenever
-    `V / TP >= 1024`, including Qwen3's `V = 151936` at `TP = 2 / 4 / 8`),
+  - Under TP > 1 (admitted whenever `V / TP >= 1024`, including Qwen3's
+    `V = 151936` at `TP = 2 / 4 / 8`),
     `vocab_parallel_token_logprobs` consumes `logits` directly in its native
     `P(data_axes, 'tp')` sharding `[M, V/TP]` AND in its native dtype (`bf16`
     from `compute_final_logits`) without all-gathering `[M, V]`: non-aligned
@@ -3742,11 +3531,7 @@ def compute_token_logprobs(
       else jnp.astype(logits, jnp.float32).reshape(m, vocab)
   )
 
-  if (
-      VOCAB_PARALLEL_LOGSOFTMAX
-      and mesh is not None
-      and vocab_parallel_logsoftmax_admitted(vocab, tp_size)
-  ):
+  if mesh is not None and vocab_parallel_logsoftmax_admitted(vocab, tp_size):
     out_1d = _vocab_parallel_token_logprobs(
         flat_logits,
         flat_tokens,

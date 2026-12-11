@@ -9,6 +9,9 @@
    :maxdepth: 1
 
    _collections/examples/README
+   _collections/examples/sft/*
+   _collections/examples/distillation/*
+   _collections/examples/rl/math_gsm8k/v1/*
 
 .. raw:: html
 
@@ -23,7 +26,7 @@
   .. image:: _static/img/sphx_glr_local_module_thumb.png
      :alt: GRPO Demo.
 
-  :doc:`_collections/examples/grpo_gemma`
+  :doc:`_collections/examples/rl/math_gsm8k/v1/grpo_gemma`
 
 .. raw:: html
 
@@ -40,7 +43,7 @@
   .. image:: _static/img/sphx_glr_local_module_thumb.png
      :alt: Knowledge Distillation with Tunix: Gemma 7B to Gemma 2B
 
-  :doc:`_collections/examples/logit_distillation`
+  :doc:`_collections/examples/distillation/logit_distillation`
 
 .. raw:: html
 
@@ -57,7 +60,7 @@
   .. image:: _static/img/sphx_glr_local_module_thumb.png
     :alt: QLoRA Demo
 
-  :doc:`_collections/examples/qlora_gemma`
+  :doc:`_collections/examples/sft/qlora_gemma`
 
 .. raw:: html
 
@@ -73,7 +76,7 @@
   .. image:: _static/img/sphx_glr_local_module_thumb.png
     :alt: DPO Demo
 
-  :doc:`_collections/examples/dpo_gemma`
+  :doc:`_collections/examples/sft/dpo_gemma`
 
 .. raw:: html
 
@@ -89,7 +92,7 @@
   .. image:: _static/img/sphx_glr_local_module_thumb.png
     :alt: QLoRA Llama 3.1 8B on NVIDIA GPUs
 
-  :doc:`_collections/examples/qlora_llama3_gpu`
+  :doc:`_collections/examples/sft/qlora_llama3_gpu`
 
 .. raw:: html
 
@@ -105,7 +108,7 @@
   .. image:: _static/img/sphx_glr_local_module_thumb.png
     :alt: Fine-tuning a Vision Language Model (VLM) using DPO
 
-  :doc:`_collections/examples/vl_dpo_gemma3`
+  :doc:`_collections/examples/sft/vl_dpo_gemma3`
 
 .. raw:: html
 

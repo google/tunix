@@ -37,8 +37,6 @@ from tunix.rl.algo import algorithm_config as algo_config_lib
 # Helpers
 # ---------------------------------------------------------------------------
 
-_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-
 
 @dataclasses.dataclass(kw_only=True)
 class DummyConfig(algo_config_lib.AlgorithmConfig):
@@ -348,12 +346,12 @@ vllm_config:
 """
     pipeline = _make_pipeline_with_cli_args(
         extra,
-        ["agent_class_path=examples.deepswe.swe_agent.SWEAgent"],
+        ["agent_class_path=tunix.examples.rl.deepswe.swe_agent.SWEAgent"],
     )
 
     self.assertEqual(
         pipeline.config["agent_class_path"],
-        "examples.deepswe.swe_agent.SWEAgent",
+        "tunix.examples.rl.deepswe.swe_agent.SWEAgent",
     )
 
   def test_agentic_nullable_dict_can_be_overridden_from_cli(self):
@@ -436,13 +434,13 @@ vllm_config:
 """
     with mock.patch.dict(
         os.environ,
-        {"T_AGENT_CLASS_PATH": "examples.deepswe.swe_agent.SWEAgent"},
+        {"T_AGENT_CLASS_PATH": "tunix.examples.rl.deepswe.swe_agent.SWEAgent"},
     ):
       pipeline = _make_pipeline_with_cli_args(extra, [])
 
     self.assertEqual(
         pipeline.config["agent_class_path"],
-        "examples.deepswe.swe_agent.SWEAgent",
+        "tunix.examples.rl.deepswe.swe_agent.SWEAgent",
     )
 
   def test_standard_dummy_dispatches_to_standard(self):
@@ -1191,7 +1189,11 @@ class Qwen3p5VllmRolloutConfigTest(parameterized.TestCase):
     self.assertEqual(maxtext_cfg.tensor_parallel_size, 4)
 
   def test_qwen3p5_frozenlake_yaml_loads_and_builds_configs(self):
-    cfg_path = _REPO_ROOT / "examples/frozenlake/configs/qwen3p5_0p8b.yaml"
+    assert base_rl_pipeline.__file__ is not None
+    cfg_path = (
+        pathlib.Path(base_rl_pipeline.__file__).absolute().parents[1]
+        / "examples/rl/frozenlake/v1/configs/qwen3p5_0p8b.yaml"
+    )
     self.assertTrue(cfg_path.exists(), f"Missing config file: {cfg_path}")
 
     tokenizer = mock.MagicMock(bos_token="<bos>", eos_token="<eos>")

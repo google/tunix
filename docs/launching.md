@@ -27,7 +27,7 @@ ones):
 
 2.  **Config File Override**:
     An optional secondary config file specified via the `override_config_file` argument (e.g., `override_config_file=/path/to/override.yaml`). Values here override the base config.
-    *(See an [example config](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/configs/gemma2_2b.yaml)).*
+    *(See an [example config](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/configs/gemma2_2b.yaml)).*
 
 3.  **Environment Variables (`T_<KEY>`)**:
     Environment variables prefixed with `T_` (including entries loaded from
@@ -149,42 +149,42 @@ Instead of typing `export` every time, we will save these credentials in a file 
 
 *   **Reinforcement Learning**
 
-    *Refer to the [hardware requirement](https://github.com/google/tunix/blob/main/examples/rl/README.md) before proceeding.*
+    *Refer to the [hardware requirement](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/README.md) before proceeding.*
 
-    *   **GRPO Training on GSM8K dataset** ([Source Folder](https://github.com/google/tunix/tree/main/examples/rl/grpo/gsm8k/))
-
-        | Model Variant     | Script Name             | Link                                                                                                                             |
-        | :---------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
-        | **Gemma 7B**      | `run_gemma_7b.sh`       | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_gemma_7b.sh)       |
-        | **Gemma 2 2B**    | `run_gemma2_2b.sh`      | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_gemma2_2b.sh)      |
-        | **Gemma 3 1B**    | `run_gemma3_1b.sh`      | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_gemma3_1b.sh)      |
-        | **Gemma 3 4B**    | `run_gemma3_4b.sh`      | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_gemma3_4b.sh)      |
-        | **Gemma 3 12B**   | `run_gemma3_12b.sh`     | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_gemma3_12b.sh)     |
-        | **Llama 3.1 8B**  | `run_llama3.1_8b.sh`    | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_llama3.1_8b.sh)    |
-        | **Llama 3.2 1B**  | `run_llama3.2_1b.sh`    | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_llama3.2_1b.sh)    |
-        | **Qwen 3 0.6B**   | `run_qwen3.sh`          | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_qwen3.sh)          |
-        | **Qwen 3 (Simple Reward)** | `run_qwen3_simplereward.sh` | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_qwen3_simplereward.sh) |
-        | **Qwen 3 (vLLM Disagg)**   | `run_qwen3_vllm_disagg.sh`  | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_qwen3_vllm_disagg.sh)  |
-        | **Qwen 3 8B (Disagg)**     | `run_qwen3_8b_disagg.sh`    | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_qwen3_8b_disagg.sh)    |
-        | **Qwen 3 8B (MaxText Disagg)** | `run_qwen3_8b_disagg_maxtext.sh` | [View Script](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/run_qwen3_8b_disagg_maxtext.sh) |
-
-    *   **PPO Training on GSM8K dataset** ([Source Folder](https://github.com/google/tunix/tree/main/examples/rl/ppo/gsm8k/))
+    *   **GRPO Training on GSM8K dataset** ([Source Folder](https://github.com/google/tunix/tree/main/tunix/examples/rl/math_gsm8k/v1/grpo/))
 
         | Model Variant     | Script Name             | Link                                                                                                                             |
         | :---------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
-        | **Gemma 2B**      | `run_gemma_2b.sh`       | [View Script](https://github.com/google/tunix/blob/main/examples/rl/ppo/gsm8k/run_gemma_2b.sh)       |
-        | **Gemma 2 2B**    | `run_gemma2_2b.sh`      | [View Script](https://github.com/google/tunix/blob/main/examples/rl/ppo/gsm8k/run_gemma2_2b.sh)      |
-        | **Gemma 3 1B**    | `run_gemma3_1b.sh`      | [View Script](https://github.com/google/tunix/blob/main/examples/rl/ppo/gsm8k/run_gemma3_1b.sh)      |
-        | **Llama 3.1 8B**  | `run_llama3.1_8b.sh`    | [View Script](https://github.com/google/tunix/blob/main/examples/rl/ppo/gsm8k/run_llama3.1_8b.sh)    |
-        | **Qwen 3 1.7B**   | `run_qwen3_1.7b.sh`     | [View Script](https://github.com/google/tunix/blob/main/examples/rl/ppo/gsm8k/run_qwen3_1.7b.sh)     |
+        | **Gemma 7B**      | `run_gemma_7b.sh`       | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_gemma_7b.sh)       |
+        | **Gemma 2 2B**    | `run_gemma2_2b.sh`      | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_gemma2_2b.sh)      |
+        | **Gemma 3 1B**    | `run_gemma3_1b.sh`      | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_gemma3_1b.sh)      |
+        | **Gemma 3 4B**    | `run_gemma3_4b.sh`      | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_gemma3_4b.sh)      |
+        | **Gemma 3 12B**   | `run_gemma3_12b.sh`     | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_gemma3_12b.sh)     |
+        | **Llama 3.1 8B**  | `run_llama3.1_8b.sh`    | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_llama3.1_8b.sh)    |
+        | **Llama 3.2 1B**  | `run_llama3.2_1b.sh`    | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_llama3.2_1b.sh)    |
+        | **Qwen 3 0.6B**   | `run_qwen3.sh`          | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_qwen3.sh)          |
+        | **Qwen 3 (Simple Reward)** | `run_qwen3_simplereward.sh` | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_qwen3_simplereward.sh) |
+        | **Qwen 3 (vLLM Disagg)**   | `run_qwen3_vllm_disagg.sh`  | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_qwen3_vllm_disagg.sh)  |
+        | **Qwen 3 8B (Disagg)**     | `run_qwen3_8b_disagg.sh`    | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_qwen3_8b_disagg.sh)    |
+        | **Qwen 3 8B (MaxText Disagg)** | `run_qwen3_8b_disagg_maxtext.sh` | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/run_qwen3_8b_disagg_maxtext.sh) |
+
+    *   **PPO Training on GSM8K dataset** ([Source Folder](https://github.com/google/tunix/tree/main/tunix/examples/rl/math_gsm8k/v1/ppo/))
+
+        | Model Variant     | Script Name             | Link                                                                                                                             |
+        | :---------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
+        | **Gemma 2B**      | `run_gemma_2b.sh`       | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/ppo/run_gemma_2b.sh)       |
+        | **Gemma 2 2B**    | `run_gemma2_2b.sh`      | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/ppo/run_gemma2_2b.sh)      |
+        | **Gemma 3 1B**    | `run_gemma3_1b.sh`      | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/ppo/run_gemma3_1b.sh)      |
+        | **Llama 3.1 8B**  | `run_llama3.1_8b.sh`    | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/ppo/run_llama3.1_8b.sh)    |
+        | **Qwen 3 1.7B**   | `run_qwen3_1.7b.sh`     | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/ppo/run_qwen3_1.7b.sh)     |
 
     *   **Agentic RL Launch Scripts**
 
         | Task / Benchmark  | Script Name             | Link                                                                                                                             |
         | :---------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
-        | **FrozenLake (Gemma 4 E2B)** | `run_gemma4_e2b.sh` | [View Script](https://github.com/google/tunix/blob/main/examples/frozenlake/run_gemma4_e2b.sh) |
-        | **DeepScaleR (Disaggregated)** | `run_deepscaler_disagg_v5p16.sh` | [View Script](https://github.com/google/tunix/blob/main/examples/deepscaler/run_deepscaler_disagg_v5p16.sh) |
-        | **DeepSWE (Disaggregated)** | `run_deepswe_disagg_v5p_32.sh` | [View Script](https://github.com/google/tunix/blob/main/examples/deepswe/run_deepswe_disagg_v5p_32.sh) |
+        | **FrozenLake (Gemma 4 E2B)** | `run_gemma4_e2b.sh` | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/frozenlake/v1/run_gemma4_e2b.sh) |
+        | **DeepScaleR (Disaggregated)** | `run_deepscaler_disagg_v5p16.sh` | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/deepscaler/v1/run_deepscaler_disagg_v5p16.sh) |
+        | **DeepSWE (Disaggregated)** | `run_deepswe_disagg_v5p_32.sh` | [View Script](https://github.com/google/tunix/blob/main/tunix/examples/rl/deepswe/v1/run_deepswe_disagg_v5p_32.sh) |
 
 
 ### CLI Scripts Overview
@@ -208,17 +208,17 @@ CLI Core code and CLI example launch scripts reside separately. This section pro
 
   * `config.py`: Logic to read, validate, and merge configs from YAML files, `T_<KEY>` environment variables, and CLI arguments.
 
-  * `reward_fn/`: Predefined reward functions for reinforcement learning jobs (`gsm8k.py` on [gsm8k dataset](https://www.tensorflow.org/datasets/catalog/gsm8k), `gsm8k_verl.py` compatible with [verl](https://github.com/google/tunix/blob/main/examples/rl/grpo/gsm8k/verl_compatible/README.md), and `simple_math.py`).
+  * `reward_fn/`: Predefined reward functions for reinforcement learning jobs (`gsm8k.py` on [gsm8k dataset](https://www.tensorflow.org/datasets/catalog/gsm8k), `gsm8k_verl.py` compatible with [verl](https://github.com/google/tunix/blob/main/tunix/examples/rl/math_gsm8k/v1/grpo/verl_compatible/README.md), and `simple_math.py`).
 
   * `recipes/` & `utils/`: Dataset helpers (`deepscaler_data.py`, `utils/data.py`) and model loading helpers (`utils/model.py`).
 
-* [CLI Examples](https://github.com/google/tunix/tree/main/examples)
+* [CLI Examples](https://github.com/google/tunix/tree/main/tunix/examples/rl)
 
-  * `sft/..`: SFT CLI shell scripts and YAML configs.
+  * [`examples/sft/mtnt/`](https://github.com/google/tunix/tree/main/examples/sft/mtnt): SFT CLI shell scripts and YAML configs.
 
-  * `rl/..`: GRPO and PPO CLI shell scripts and YAML configs.
+  * `math_gsm8k/v1/{grpo,ppo}/`: GRPO and PPO CLI shell scripts and YAML configs.
 
-  * `frozenlake/`, `deepscaler/`, `deepswe/`: Agentic RL launch scripts and configs.
+  * `frozenlake/v1/`, `deepscaler/v1/`, `deepswe/v1/`: Agentic RL launch scripts and configs.
 
 
 ### Usage

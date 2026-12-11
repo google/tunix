@@ -55,6 +55,9 @@ _VALID_ORCHESTRATOR_MODES: frozenset[str] = frozenset(
 _VALID_ORCHESTRATOR_PHASES: frozenset[str] = frozenset(
     otel_registry.ORCHESTRATOR_PHASES
 )
+_VALID_ORCHESTRATOR_QUEUES: frozenset[str] = frozenset(
+    otel_registry.ORCHESTRATOR_QUEUES
+)
 
 FT_FLEET_KEYS: tuple[tuple[str, str], ...] = (
     ("registered", "ft/fleet/rollout_registered"),
@@ -467,6 +470,9 @@ class OrchestratorOtelMetrics:
       *,
       mode: str,
       step_fn: Callable[[], int],
+      queue_depths_fn: Callable[
+          [], Mapping[otel_registry.OrchestratorQueue, int]
+      ],
       meter_provider: otel_api_types.MeterProvider | None = None,
   ) -> None:
     if not isinstance(mode, str) or mode not in _VALID_ORCHESTRATOR_MODES:
@@ -475,6 +481,7 @@ class OrchestratorOtelMetrics:
           f" {otel_registry.ORCHESTRATOR_MODES}."
       )
     self._mode_attrs: Mapping[str, str] = {ORCHESTRATOR_MODE_ATTRIBUTE: mode}
+    self._queue_depths_fn = queue_depths_fn
     self._step_fn = step_fn
     provider, meter = _resolve_meter(_ORCHESTRATOR_METER_NAME, meter_provider)
     self._provider = provider
@@ -489,6 +496,10 @@ class OrchestratorOtelMetrics:
         self,
         (
             (
+                otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC,
+                OrchestratorOtelMetrics._emit_queue_groups,
+            ),
+            (
                 otel_registry.ORCHESTRATOR_STEP_SPEC,
                 OrchestratorOtelMetrics._emit_step,
             ),
@@ -500,6 +511,22 @@ class OrchestratorOtelMetrics:
     self._step_duration_hist = _create_histogram(
         meter, otel_registry.ORCHESTRATOR_STEP_DURATION_SPEC
     )
+
+  def _emit_queue_groups(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits live orchestrator queue group depths for an open program."""
+    depths = self._queue_depths_fn()
+    if depths.keys() != _VALID_ORCHESTRATOR_QUEUES:
+      raise ValueError(
+          "Expected orchestrator queue keys"
+          f" {otel_registry.ORCHESTRATOR_QUEUES}, got {tuple(depths)}."
+      )
+    for queue_name in otel_registry.ORCHESTRATOR_QUEUES:
+      yield observation_cls(
+          int(depths[queue_name]),
+          attributes={**self._mode_attrs, "queue": queue_name},
+      )
 
   def _emit_step(
       self, observation_cls: type[otel_api_types.Observation]

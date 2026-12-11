@@ -722,7 +722,7 @@ def init_global_fleet(
 
     image_rewrite_fn = get_image_rewrite_fn(image_rewrite)
     _GLOBAL_IMAGE_REWRITE_FN = image_rewrite_fn
-    # Exposed for `SWEEnv._init_agent_sandbox_env` in `oss/examples/deepswe`.
+    # Exposed for `SWEEnv._init_agent_sandbox_env` in `examples/rl/deepswe`.
     setattr(fleet_inst, "_image_rewrite_fn", image_rewrite_fn)
 
     if tasks is not None:

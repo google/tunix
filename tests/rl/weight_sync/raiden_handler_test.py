@@ -26,11 +26,13 @@ stylistic: the handler calls the controller directly now, so a kwarg the real
 
 from __future__ import annotations
 
-import dataclasses
+import asyncio
+import inspect
 from typing import Any, Optional
 from unittest import mock
 
 from absl.testing import absltest
+from tunix.rl.weight_sync import delta_round_policy
 from tunix.rl.weight_sync import raiden_handler
 from tunix.rl.weight_sync import weight_sync
 
@@ -875,6 +877,388 @@ class RaidenHandlerTest(absltest.TestCase):
 
     self.assertFalse(result.success)
     self.assertIn("STATUS_FAILED", result.message)
+
+  def test_accepts_destination_superset_is_true(self):
+    self.assertTrue(self.handler.accepts_destination_superset)
+
+  def test_base_handler_accepts_destination_superset_defaults_false(self):
+    class _MinimalHandler(weight_sync.WeightSyncHandler):
+
+      @property
+      def mode(self) -> weight_sync.WeightSyncMode:
+        return weight_sync.WeightSyncMode.NOOP
+
+      def register_work_unit(
+          self, metadata: weight_sync.WorkUnitMetadata
+      ) -> None:
+        del metadata
+
+      def transfer(
+          self,
+          src_units,
+          dst_units,
+          req_id=None,
+          generation=None,
+      ) -> weight_sync.TransferResult:
+        del src_units, dst_units, generation
+        return weight_sync.TransferResult(req_id=req_id or "", success=True)
+
+    self.assertFalse(_MinimalHandler().accepts_destination_superset)
+
+
+def _controller_supports_variable_fingerprint_plan_cache() -> bool:
+  """Whether the installed `tpu_sync` wheel keys plan cache by variables."""
+  return (
+      "max_plan_cache_size"
+      in inspect.signature(
+          raiden_handler.raiden_controller.RaidenController.__init__
+      ).parameters
+  )
+
+
+class RealRaidenControllerDeltaPlanTest(absltest.TestCase):
+  """Exercises `RaidenHandler` + real `RaidenController` with delta layouts."""
+
+  def setUp(self):
+    super().setUp()
+    server_cls = self.enter_context(
+        mock.patch.object(
+            raiden_handler.raiden_controller,
+            "RaidenControllerServer",
+            autospec=True,
+        )
+    )
+    server_cls.return_value.start.return_value = 15000
+
+  def _make_handler(self) -> raiden_handler.RaidenHandler:
+    handler = raiden_handler.RaidenHandler(port=0)
+    self.addCleanup(handler.close)
+    return handler
+
+  def test_replicated_source_bf16_patch_variables_deduplicate_to_one_segment_per_rollout_shard(
+      self,
+  ):
+    # Reproduces 397B 256-chip trainer -> 8-chip rollout on aligned <16 MiB
+    # BF16 layers:
+    #   - shared_expert.wi: trainer_mesh=(1,8) replicated 32x, rollout=(1,8)
+    #   - routed_experts.gate: trainer_mesh=(1,1) replicated 256x, rollout=(1,1)
+    handler = self._make_handler()
+    src_unit = WorkUnitId(job_name="trainer", job_replica_id="0")
+    dst_unit = WorkUnitId(job_name="rollout_0", job_replica_id="0")
+    src_id = raiden_handler.raiden_controller.RaidenId(
+        job_name="trainer", job_replica_id="0"
+    )
+    dst_id = raiden_handler.raiden_controller.RaidenId(
+        job_name="rollout_0", job_replica_id="0"
+    )
+    src_shards = tuple(f"10.0.0.{i // 8}:2000" for i in range(256))
+    src_ctrl = ",".join(f"10.0.0.{h}:2500" for h in range(32))
+    dst_shards = ("10.1.0.0:3000",) * 8
+    dst_ctrl = "10.1.0.0:3500"
+
+    shared_src_w = weight_sync.TensorMetadata(
+        name="shared_expert.wi",
+        shape=(2048, 4096),
+        mesh_shape=(1, 8),
+        layout=(1, 0),
+        item_size=2,
+        layer_idx=0,
+        sharding_spec=("", "tp"),
+        global_shard_indices=tuple(i % 8 for i in range(256)),
+    )
+    gate_src_w = weight_sync.TensorMetadata(
+        name="routed_experts.gate",
+        shape=(4096, 512),
+        mesh_shape=(1, 1),
+        layout=(1, 0),
+        item_size=2,
+        layer_idx=1,
+        sharding_spec=("", ""),
+        global_shard_indices=(0,) * 256,
+    )
+    shared_src_p = weight_sync.patch_tensor_metadata(
+        shared_src_w, segment_words=100, layer_idx=2, patch_capacity=64
+    )
+    gate_src_p = weight_sync.patch_tensor_metadata(
+        gate_src_w, segment_words=64, layer_idx=3, patch_capacity=32
+    )
+
+    shared_dst_w = weight_sync.TensorMetadata(
+        name="shared_expert.wi",
+        shape=(2048, 4096),
+        mesh_shape=(1, 8),
+        layout=(1, 0),
+        item_size=2,
+        layer_idx=0,
+        sharding_spec=("", "tp"),
+        global_shard_indices=tuple(range(8)),
+    )
+    gate_dst_w = weight_sync.TensorMetadata(
+        name="routed_experts.gate",
+        shape=(4096, 512),
+        mesh_shape=(1, 1),
+        layout=(1, 0),
+        item_size=2,
+        layer_idx=1,
+        sharding_spec=("", ""),
+        global_shard_indices=(0,) * 8,
+    )
+    shared_dst_p = weight_sync.patch_tensor_metadata(
+        shared_dst_w, source_mesh_shape=(1, 8), segment_words=100, layer_idx=2
+    )
+    gate_dst_p = weight_sync.patch_tensor_metadata(
+        gate_dst_w, source_mesh_shape=(1, 1), segment_words=64, layer_idx=3
+    )
+
+    superset_src = weight_sync.WorkUnitMetadata(
+        unit=src_unit,
+        shards=src_shards,
+        control_plane_rpc_address=src_ctrl,
+        mesh_shape=(32, 8),
+        mesh_axes=("fsdp", "tp"),
+        variables=(shared_src_w, gate_src_w, shared_src_p, gate_src_p),
+    )
+    superset_dst = weight_sync.WorkUnitMetadata(
+        unit=dst_unit,
+        shards=dst_shards,
+        control_plane_rpc_address=dst_ctrl,
+        mesh_shape=(1, 8),
+        mesh_axes=("fsdp", "tp"),
+        variables=(shared_dst_w, gate_dst_w, shared_dst_p, gate_dst_p),
+    )
+    delta_src = delta_round_policy.for_round(
+        superset_src, delta_round_policy.RoundKind.DELTA
+    )
+    handler.register_work_unit(delta_src)
+    handler.register_work_unit(superset_dst)
+
+    controller = handler._transport._controller
+    sched = asyncio.run(
+        controller.warmup_transfer_plan(
+            src_units=[src_id],
+            dst_units=[dst_id],
+            group_size=128,
+            skip_tiling={i: False for i in range(4)},
+        )
+    )
+
+    # Exactly 1 segment per rollout shard (8 shards each) = 16 total blocks.
+    self.assertEqual(sched.dst_unit_layer_counts[dst_id], {2: 8, 3: 8})
+    self.assertEqual(sched.expected_block_count, 16)
+    for layer_idx, expected_bytes in ((2, 100 * 4), (3, 64 * 4)):
+      pid = sched.variable_to_plan_id[src_id][layer_idx]
+      plan = sched.variable_plans[src_id][pid]
+      dst_shards_seen = []
+      for chunks in plan.values():
+        for chunk in chunks:
+          local_dst_idx, dst_off, src_off, size = chunk[:4]
+          dst_shards_seen.append(local_dst_idx)
+          self.assertEqual(dst_off, 0)
+          self.assertEqual(src_off, 0)
+          self.assertEqual(size, expected_bytes)
+      self.assertEqual(sorted(dst_shards_seen), list(range(8)))
+
+  def _make_superset_round_manifests(self):
+    src_unit = WorkUnitId(job_name="trainer", job_replica_id="0")
+    dst_unit = WorkUnitId(job_name="rollout_0", job_replica_id="0")
+    src_id = raiden_handler.raiden_controller.RaidenId(
+        job_name="trainer", job_replica_id="0"
+    )
+    dst_id = raiden_handler.raiden_controller.RaidenId(
+        job_name="rollout_0", job_replica_id="0"
+    )
+    src_w = weight_sync.TensorMetadata(
+        name="moe/wi",
+        shape=(16, 64),
+        mesh_shape=(2, 4),
+        layout=(1, 0),
+        item_size=1,
+        layer_idx=0,
+        sharding_spec=("e", "f"),
+        global_shard_indices=tuple(range(8)),
+    )
+    src_dense = weight_sync.TensorMetadata(
+        name="norm",
+        shape=(64,),
+        mesh_shape=(1,),
+        layout=(0,),
+        item_size=2,
+        layer_idx=1,
+        sharding_spec=("",),
+        global_shard_indices=(0,) * 8,
+    )
+    src_p = weight_sync.patch_tensor_metadata(
+        src_w, segment_words=40, layer_idx=2, patch_capacity=23
+    )
+    dst_w = weight_sync.TensorMetadata(
+        name="moe/wi",
+        shape=(16, 64),
+        mesh_shape=(2, 1),
+        layout=(1, 0),
+        item_size=1,
+        layer_idx=0,
+        sharding_spec=("e", ""),
+        global_shard_indices=(0, 1),
+    )
+    dst_dense = weight_sync.TensorMetadata(
+        name="norm",
+        shape=(64,),
+        mesh_shape=(1,),
+        layout=(0,),
+        item_size=2,
+        layer_idx=1,
+        sharding_spec=("",),
+        global_shard_indices=(0, 0),
+    )
+    dst_p = weight_sync.patch_tensor_metadata(
+        dst_w, source_mesh_shape=(2, 4), segment_words=40, layer_idx=2
+    )
+    superset_src = weight_sync.WorkUnitMetadata(
+        unit=src_unit,
+        shards=("10.0.0.1:2000",) * 8,
+        control_plane_rpc_address="10.0.0.1:2500",
+        mesh_shape=(2, 4),
+        mesh_axes=("e", "f"),
+        variables=(src_w, src_dense, src_p),
+    )
+    superset_dst = weight_sync.WorkUnitMetadata(
+        unit=dst_unit,
+        shards=("10.0.0.2:3000",) * 2,
+        control_plane_rpc_address="10.0.0.2:3500",
+        mesh_shape=(2,),
+        mesh_axes=("e",),
+        variables=(dst_w, dst_dense, dst_p),
+    )
+    return src_id, dst_id, superset_src, superset_dst
+
+  def test_destination_superset_matches_filtered_block_counts_across_full_and_delta(
+      self,
+  ):
+    src_id, dst_id, superset_src, superset_dst = (
+        self._make_superset_round_manifests()
+    )
+    full_src = delta_round_policy.for_round(
+        superset_src, delta_round_policy.RoundKind.FULL
+    )
+    delta_src = delta_round_policy.for_round(
+        superset_src, delta_round_policy.RoundKind.DELTA
+    )
+    full_dst = delta_round_policy.for_round(
+        superset_dst, delta_round_policy.RoundKind.FULL
+    )
+    delta_dst = delta_round_policy.for_round(
+        superset_dst, delta_round_policy.RoundKind.DELTA
+    )
+
+    # Reference handler where dst is filtered per round.
+    ref_handler = self._make_handler()
+    ref = ref_handler._transport._controller
+    skip = {0: False, 1: False, 2: False}
+    ref_handler.register_work_unit(full_src)
+    ref_handler.register_work_unit(full_dst)
+    ref_full = asyncio.run(
+        ref.warmup_transfer_plan(
+            [src_id], [dst_id], group_size=128, skip_tiling=skip
+        )
+    )
+    ref_handler.register_work_unit(delta_src)
+    ref_handler.register_work_unit(delta_dst)
+    ref_delta = asyncio.run(
+        ref.warmup_transfer_plan(
+            [src_id], [dst_id], group_size=128, skip_tiling=skip
+        )
+    )
+
+    # Superset handler: register dst ONCE with superset, switch ONLY src.
+    sup_handler = self._make_handler()
+    self.assertTrue(sup_handler.accepts_destination_superset)
+    ctrl = sup_handler._transport._controller
+    sup_handler.register_work_unit(superset_dst)
+    sup_handler.register_work_unit(full_src)
+    sup_full_1 = asyncio.run(
+        ctrl.warmup_transfer_plan(
+            [src_id], [dst_id], group_size=128, skip_tiling=skip
+        )
+    )
+    self.assertEqual(
+        sup_full_1.expected_block_count, ref_full.expected_block_count
+    )
+    self.assertEqual(
+        sup_full_1.dst_unit_layer_counts, ref_full.dst_unit_layer_counts
+    )
+
+    # Switch ONLY src to DELTA.
+    sup_handler.register_work_unit(delta_src)
+    sup_delta_1 = asyncio.run(
+        ctrl.warmup_transfer_plan(
+            [src_id], [dst_id], group_size=128, skip_tiling=skip
+        )
+    )
+    self.assertEqual(
+        sup_delta_1.expected_block_count, ref_delta.expected_block_count
+    )
+    self.assertEqual(
+        sup_delta_1.dst_unit_layer_counts, ref_delta.dst_unit_layer_counts
+    )
+
+    # Switch ONLY src back to FULL: must match FULL block counts.
+    sup_handler.register_work_unit(full_src)
+    sup_full_2 = asyncio.run(
+        ctrl.warmup_transfer_plan(
+            [src_id], [dst_id], group_size=128, skip_tiling=skip
+        )
+    )
+    self.assertEqual(
+        sup_full_2.expected_block_count, ref_full.expected_block_count
+    )
+    self.assertEqual(
+        sup_full_2.dst_unit_layer_counts, ref_full.dst_unit_layer_counts
+    )
+
+  def test_destination_superset_preserves_plan_cache_across_full_and_delta(
+      self,
+  ):
+    if not _controller_supports_variable_fingerprint_plan_cache():
+      self.skipTest(
+          "Installed tpu_sync wheel predates variable-fingerprint plan"
+          " caching (RaidenController.__init__(..., max_plan_cache_size))"
+      )
+    src_id, dst_id, superset_src, superset_dst = (
+        self._make_superset_round_manifests()
+    )
+    full_src = delta_round_policy.for_round(
+        superset_src, delta_round_policy.RoundKind.FULL
+    )
+    delta_src = delta_round_policy.for_round(
+        superset_src, delta_round_policy.RoundKind.DELTA
+    )
+    skip = {0: False, 1: False, 2: False}
+
+    sup_handler = self._make_handler()
+    ctrl = sup_handler._transport._controller
+    sup_handler.register_work_unit(superset_dst)
+
+    sup_handler.register_work_unit(full_src)
+    sup_full_1 = asyncio.run(
+        ctrl.warmup_transfer_plan(
+            [src_id], [dst_id], group_size=128, skip_tiling=skip
+        )
+    )
+    sup_handler.register_work_unit(delta_src)
+    asyncio.run(
+        ctrl.warmup_transfer_plan(
+            [src_id], [dst_id], group_size=128, skip_tiling=skip
+        )
+    )
+    self.assertEqual(ctrl.get_plan_cache_size(), 2)
+
+    sup_handler.register_work_unit(full_src)
+    sup_full_2 = asyncio.run(
+        ctrl.warmup_transfer_plan(
+            [src_id], [dst_id], group_size=128, skip_tiling=skip
+        )
+    )
+    self.assertIs(sup_full_2, sup_full_1)
 
 
 if __name__ == "__main__":

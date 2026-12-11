@@ -698,11 +698,11 @@ class FifoGroupQueueTest(absltest.TestCase):
       )
       await q.put("g0")
       await q.put("g1")
-      self.assertEqual(q.ready_groups_count, 2)
+      self.assertEqual(q.pending_groups_count, 2)
 
       self.assertEqual(await q.get(), "g0")
       self.assertEqual(await q.get(), "g1")
-      self.assertEqual(q.ready_groups_count, 0)
+      self.assertEqual(q.pending_groups_count, 0)
 
       await q.close()
       self.assertIsNone(await q.get())

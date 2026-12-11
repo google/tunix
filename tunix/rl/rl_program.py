@@ -891,11 +891,17 @@ class StandardRLProgram(RLProgram):
           current_policy_version=lambda: self.trainer_policy_version,
           on_group_filtered=self._on_raw_group_filtered,
       )
-    # Streaming OpenTelemetry metrics for step progress and phase durations; a
-    # no-op until `otel_setup.setup_metrics` installs a provider.
+    # Streaming OpenTelemetry metrics for step progress, phase durations, and
+    # orchestrator queues; a no-op until `otel_setup.setup_metrics` installs a
+    # provider.
     # `otel_meter_provider` overrides the process-global provider, for tests.
     self._otel_metrics = otel_metrics.OrchestratorOtelMetrics(
         mode=self.mode.value,
+        queue_depths_fn=lambda: {
+            "raw_partial": self.raw_q.incomplete_buckets_count,
+            "raw_ready": self.raw_q.ready_groups_count,
+            "scored": self.scored_q.pending_groups_count,
+        },
         step_fn=lambda: self._step,
         meter_provider=otel_meter_provider,
     )

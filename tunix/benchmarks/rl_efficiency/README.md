@@ -17,7 +17,7 @@ compares their recorded timings.
   `section.key=value` overrides, including the benchmark's own vLLM limits
   (`max_num_seqs=32`, `max_num_batched_tokens=8192`); for the agentic stack, it
   builds the matching `grpo_main` config. `frozenlake_workload_test.py` checks
-  them against `../../dist_rl/examples/frozenlake_dist/frozenlake.yaml` and the
+  them against `../../examples/rl/frozenlake/frozenlake.yaml` and the
   recipe.
 
 Both stacks use BF16 compute, FP32 loading, exact token continuity, separate

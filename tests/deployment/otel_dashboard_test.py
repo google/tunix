@@ -242,6 +242,14 @@ class OtelDashboardTest(absltest.TestCase):
 
     self.assertIn("tunix.orchestrator.step.duration (p50)", by_title)
     self.assertIn("tunix.orchestrator.step.duration (p99)", by_title)
+    queue_ds = by_title["tunix.orchestrator.queue.groups"]["xyChart"][
+        "dataSets"
+    ][0]
+    queue_agg = queue_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+    self.assertEqual(queue_ds["plotType"], "STACKED_AREA")
+    self.assertEqual(queue_agg["perSeriesAligner"], "ALIGN_MEAN")
+    self.assertEqual(queue_agg["crossSeriesReducer"], "REDUCE_MEAN")
+    self.assertEqual(queue_agg["groupByFields"], ["metric.label.queue"])
     step_agg = _queries(by_title["tunix.training.step"])[0]["aggregation"]
     self.assertEqual(step_agg["perSeriesAligner"], "ALIGN_MAX")
     self.assertEqual(step_agg["crossSeriesReducer"], "REDUCE_MAX")
