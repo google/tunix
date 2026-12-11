@@ -103,7 +103,7 @@ spec:
                 for pkg in (
                     "jax", "jaxlib", "libtpu", "flax", "tokamax", "vllm",
                     "transformers", "torch", "numpy", "safetensors", "scipy",
-                    "qwix",
+                    "qwix", "protobuf",
                 ):
                   try:
                     print(f"{pkg}=={md.version(pkg)}")
@@ -143,7 +143,16 @@ spec:
                   "pylatexenc" \
                   "kagglehub" \
                   "absl-py" \
-                  "tqdm"
+                  "tqdm" \
+                  "sqlalchemy" \
+                  "numba" \
+                  "python-dotenv" \
+                  "hf_transfer" \
+                  "importlib_resources" \
+                  "pillow" \
+                  "sentencepiece" \
+                  "tensorflow_datasets" \
+                  "cloudpickle"
                 pip install --no-deps --no-build-isolation -e /workspace/tunix
 
                 cd /workspace/tunix
