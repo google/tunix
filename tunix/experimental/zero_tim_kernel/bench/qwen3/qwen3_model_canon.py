@@ -1434,6 +1434,10 @@ def _mesh_context(mesh: MeshLike | None):
     return contextlib.nullcontext()
   if jax.sharding.get_abstract_mesh() == mesh.abstract_mesh:
     return contextlib.nullcontext()
+  if pxla.thread_resources.env.physical_mesh == mesh:
+    return contextlib.nullcontext()
+  if not jax.core.trace_ctx.is_top_level():
+    return mesh
   return jax.set_mesh(mesh)
 
 

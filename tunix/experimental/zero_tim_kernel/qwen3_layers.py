@@ -33,6 +33,7 @@ from typing import Literal
 
 import jax
 from jax import lax
+from jax.interpreters import pxla
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 from tunix.experimental.zero_tim_kernel import canonical_logsoftmax
@@ -186,6 +187,10 @@ class CanonicalAxisSpec:
       return contextlib.nullcontext()
     if jax.sharding.get_abstract_mesh() == self.mesh.abstract_mesh:
       return contextlib.nullcontext()
+    if pxla.thread_resources.env.physical_mesh == self.mesh:
+      return contextlib.nullcontext()
+    if not jax.core.trace_ctx.is_top_level():
+      return self.mesh
     return jax.set_mesh(self.mesh)
 
   @classmethod
