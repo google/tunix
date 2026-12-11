@@ -151,9 +151,31 @@ class ClusterOrchestrator:
           "ft/rollout/evicted_release_skips_total": 0.0,
       }
 
+    def _live_worker_chips() -> list[otel_metrics.WorkerChipReading]:
+      return [
+          (
+              info.roles,
+              status.value,
+              info.resources.get(datatypes.ALLOCATED_CHIPS_METADATA_KEY),
+          )
+          for info, _, status in self.registry.targets_with_status(
+              statuses=None
+          )
+      ]
+
+    # Register OTel observable gauges last so an earlier __init__ failure
+    # (for example, invalid trajectory_store_config) never leaks a callback
+    # onto the global MeterProvider.
     self._ft_otel_metrics = otel_metrics.FaultToleranceOtelMetrics(
         _live_ft_metrics
     )
+    try:
+      self._cluster_otel_metrics = otel_metrics.ClusterOtelMetrics(
+          _live_worker_chips
+      )
+    except Exception:
+      self._ft_otel_metrics.close()
+      raise
 
   @property
   def _weight_sync_enabled(self) -> bool:
@@ -327,6 +349,7 @@ class ClusterOrchestrator:
         stack.callback(self.lifecycle_driver.shutdown)
       stack.callback(self.monitor.close)
       stack.callback(self._ft_otel_metrics.close)
+      stack.callback(self._cluster_otel_metrics.close)
     logging.info("Shutdown complete.")
 
   def _create_engine(
@@ -467,6 +490,7 @@ def _teardown_cluster(
         stack.callback(cluster.trajectory_store.close)
       stack.callback(cluster.monitor.close)
       stack.callback(cluster._ft_otel_metrics.close)  # pylint: disable=protected-access
+      stack.callback(cluster._cluster_otel_metrics.close)  # pylint: disable=protected-access
 
 
 @contextlib.contextmanager

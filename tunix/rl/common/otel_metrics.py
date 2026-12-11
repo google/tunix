@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 import contextlib
 import functools
 import logging
@@ -37,6 +37,16 @@ except ImportError:
   otel_api = None
 
 _InstanceT = TypeVar("_InstanceT")
+
+_CLUSTER_METER_NAME = "tunix.cluster"
+_TRACKED_CHIP_STATUSES: tuple[str, ...] = ("pending_weight_sync", "active")
+_CHIP_ROLE_ALIASES: Mapping[str, str] = {
+    "actor": "trainer",
+    "inference": "reference",
+}
+
+# `(roles, status_value, allocated_chips)` reading for one registered worker.
+WorkerChipReading = tuple[Collection[str], str, int | None]
 
 _FT_METER_NAME = "tunix.fault_tolerance"
 _WEIGHT_SYNC_METER_NAME = "tunix.weight_sync"
@@ -348,6 +358,88 @@ class FaultToleranceOtelMetrics:
 
   def close(self) -> None:
     """Detaches this emitter from future OpenTelemetry scrapes."""
+    self._REGISTRY.discard(self._provider, self)
+
+
+class ClusterOtelMetrics:
+  """Exports live `tunix.cluster.allocated_chips` readings via OpenTelemetry.
+
+  Construct after `otel_setup.setup_metrics()` so the per-`MeterProvider` weak
+  registry keys on the SDK `MeterProvider` rather than the pre-setup proxy.
+  Assumes at most one live `ClusterOrchestrator` per `MeterProvider`; calling
+  `close()` detaches this instance immediately during
+  `ClusterOrchestrator.shutdown()`.
+  """
+
+  _REGISTRY: ProviderObservableRegistry[ClusterOtelMetrics] = (
+      ProviderObservableRegistry()
+  )
+
+  def __init__(
+      self,
+      worker_chips_fn: Callable[[], Iterable[WorkerChipReading]],
+      *,
+      meter_provider: otel_api_types.MeterProvider | None = None,
+  ) -> None:
+    self._worker_chips_fn = worker_chips_fn
+    self._observed_roles_lock = threading.Lock()
+    self._observed_roles: set[str] = set()
+    self._provider: otel_api_types.MeterProvider | None = None
+    if otel_api is None:
+      return
+    provider = (
+        meter_provider
+        if meter_provider is not None
+        else otel_api.get_meter_provider()
+    )
+    self._provider = provider
+    self._REGISTRY.register_specs(
+        provider,
+        provider.get_meter(_CLUSTER_METER_NAME),
+        self,
+        (
+            (
+                otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC,
+                ClusterOtelMetrics._emit_chip_counts,
+            ),
+        ),
+    )
+
+  def _aggregate_locked(
+      self, workers: Iterable[WorkerChipReading]
+  ) -> dict[tuple[str, str], int]:
+    """Sums post-bring-up worker chips by `(role, status)` and tracks roles."""
+    totals: dict[tuple[str, str], int] = {}
+    for raw_roles, status, chips in workers:
+      if chips is None or status not in _TRACKED_CHIP_STATUSES:
+        continue
+      roles = {
+          _CHIP_ROLE_ALIASES.get(r, r) for r in raw_roles if r != "weight_sync"
+      }
+      if not roles:
+        continue
+      self._observed_roles.update(roles)
+      totals[("all", status)] = totals.get(("all", status), 0) + chips
+      for role in roles:
+        totals[(role, status)] = totals.get((role, status), 0) + chips
+
+    counts: dict[tuple[str, str], int] = {}
+    for role in (*sorted(self._observed_roles), "all"):
+      for status in _TRACKED_CHIP_STATUSES:
+        counts[(role, status)] = totals.get((role, status), 0)
+    return counts
+
+  def _emit_chip_counts(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    workers = self._worker_chips_fn()
+    with self._observed_roles_lock:
+      counts = self._aggregate_locked(workers)
+    for (role, status), chips in counts.items():
+      yield observation_cls(chips, attributes={"role": role, "status": status})
+
+  def close(self) -> None:
+    """Detaches this emitter from future `tunix.cluster.allocated_chips` polls."""
     self._REGISTRY.discard(self._provider, self)
 
 
