@@ -423,6 +423,106 @@ class VocabParallelLogSoftmaxTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(vp_grad_lp, ref_grad_lp)
     test_utils.assert_bitwise_equal(vp_ls, ref_ls)
 
+  @parameterized.named_parameters(
+      # V = 1000 has no vocab-parallel admission: single-device only.
+      ("small_1000_single", 1000, 2, 11),
+      # v_local = 1250: every rank's shifted tile patches next_head in VMEM.
+      ("partial_tail_5000_tp4", 5000, 4, 9),
+      # v_local = 2250 / 4500: interior + halo tiles in one shifted launch.
+      ("small_9000_tp4", 9000, 4, 13),
+      ("small_9000_tp2", 9000, 2, 7),
+      ("qwen3_prod_151936_tp2", 151936, 2, 3),
+      ("qwen3_prod_151936_tp4", 151936, 4, 5),
+      ("qwen3_prod_151936_tp8", 151936, 8, 3),
+  )
+  def test_in_kernel_halo_and_select_grad_structure_and_parity(
+      self, vocab: int, tp_size: int, m: int
+  ):
+    """In-kernel halo + select token gradient match single-device bitwise."""
+    vocab_parallel = canonical_logsoftmax.vocab_parallel_logsoftmax_admitted(
+        vocab, tp_size
+    )
+    mesh = test_utils.cpu_mesh((tp_size,), ("tp",))
+    logits_bf16 = _logits(vocab + 7 * m, m, vocab).astype(jnp.bfloat16)
+    tokens = _tokens(vocab + 7 * m, m, vocab)
+    cot_1d = _logits(vocab + 7 * m + 1, m, 1, scale=1.0)[:, 0]
+
+    single_fn = lambda x: canonical_logsoftmax.token_logprobs(
+        x, tokens, interpret=True
+    )
+    single, single_vjp = jax.vjp(single_fn, logits_bf16)
+    single_grad = single_vjp(cot_1d)[0]
+    jaxpr = str(
+        jax.make_jaxpr(lambda x: jax.vjp(single_fn, x)[1](cot_1d))(logits_bf16)
+    )
+    self.assertNotIn("scatter-add", jaxpr)
+    if vocab_parallel:
+      with mesh:
+        vp = lambda x: canonical_logsoftmax.vocab_parallel_token_logprobs(
+            x,
+            tokens,
+            mesh=mesh,
+            tp_axis="tp",
+            tp_size=tp_size,
+            interpret=True,
+        )
+        out, vjp = jax.vjp(vp, logits_bf16)
+        vp_grad = vjp(cot_1d)[0]
+        vp_jaxpr = str(
+            jax.make_jaxpr(lambda x: jax.vjp(vp, x)[1](cot_1d))(logits_bf16)
+        )
+      test_utils.assert_bitwise_equal(out, single)
+      test_utils.assert_bitwise_equal(vp_grad, single_grad)
+      self.assertIn("vp_stage1_shifted", vp_jaxpr)
+      self.assertNotIn("scatter-add", vp_jaxpr)
+
+  def test_token_logprobs_negative_indices_and_zero_cotangent_sign_bits(self):
+    vocab, tp_size, m = 4096, 2, 6
+    logits_bf16 = _logits(404, m, vocab).astype(jnp.bfloat16)
+    pos_tokens = _tokens(405, m, vocab)
+    neg_tokens = pos_tokens - vocab
+    cot_1d = _logits(406, m, 1, scale=1.0)[:, 0]
+
+    pos_out, pos_vjp = jax.vjp(
+        lambda x: canonical_logsoftmax.token_logprobs(
+            x, pos_tokens, interpret=True
+        ),
+        logits_bf16,
+    )
+    neg_out, neg_vjp = jax.vjp(
+        lambda x: canonical_logsoftmax.token_logprobs(
+            x, neg_tokens, interpret=True
+        ),
+        logits_bf16,
+    )
+    test_utils.assert_bitwise_equal(neg_out, pos_out)
+    test_utils.assert_bitwise_equal(neg_vjp(cot_1d)[0], pos_vjp(cot_1d)[0])
+
+    # Zero cotangent preserves -0.0 sign bits on non-owning TP shards (col 0).
+    zero_cot = jnp.zeros((m,), jnp.float32)
+    _, single_vjp = jax.vjp(
+        lambda x: canonical_logsoftmax.token_logprobs(
+            x, pos_tokens, interpret=True
+        ),
+        logits_bf16,
+    )
+    single_zero_grad = single_vjp(zero_cot)[0]
+    mesh = test_utils.cpu_mesh((tp_size,), ("tp",))
+    with mesh:
+      _, vp_vjp = jax.vjp(
+          lambda x: canonical_logsoftmax.vocab_parallel_token_logprobs(
+              x,
+              pos_tokens,
+              mesh=mesh,
+              tp_axis="tp",
+              tp_size=tp_size,
+              interpret=True,
+          ),
+          logits_bf16,
+      )
+      vp_zero_grad = vp_vjp(zero_cot)[0]
+    test_utils.assert_bitwise_equal(vp_zero_grad, single_zero_grad)
+
   @parameterized.parameters(6, 13)
   def test_vocab_parallel_with_data_axes_matches_unsharded_bitwise(
       self, m: int
@@ -514,7 +614,9 @@ class VocabParallelLogSoftmaxTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("aligned_4096_tp4_f32", 4096, 4, jnp.float32),
       ("unpadded_8192_tp4_f32", 8192, 4, jnp.float32),
+      ("non_tile_aligned_6144_tp4_bf16", 6144, 4, jnp.bfloat16),
       ("partial_tail_5000_tp4_bf16", 5000, 4, jnp.bfloat16),
+      ("multistep_shifted_18000_tp2_f32", 18000, 2, jnp.float32),
   )
   def test_vocab_parallel_neginf_matches_unsharded_bitwise(
       self, vocab: int, tp_size: int, dtype
@@ -572,13 +674,7 @@ class VocabParallelLogSoftmaxTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(vp_norm, ref_norm)
     test_utils.assert_bitwise_equal(vp_ls, ref_ls)
     test_utils.assert_bitwise_equal(vp_lp, ref_lp)
-    # Exact 0-ULP equality (allowing -0.0 == +0.0 on masked non-owning shard
-    # col 0 where `.at[rows, 0].add(+0.0)` turns -0.0 into +0.0).
-    self.assertEqual(vp_grad_lp.dtype, ref_grad_lp.dtype)
-    np.testing.assert_array_equal(
-        np.asarray(vp_grad_lp, dtype=np.float32),
-        np.asarray(ref_grad_lp, dtype=np.float32),
-    )
+    test_utils.assert_bitwise_equal(vp_grad_lp, ref_grad_lp)
     self.assertTrue(
         np.all(np.isfinite(np.asarray(vp_grad_ls, dtype=np.float32)))
     )
