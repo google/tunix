@@ -14,6 +14,7 @@
 
 """Unit tests for the Tunix schema diagnostics."""
 
+from collections.abc import Sequence
 import json
 from typing import Any
 
@@ -69,6 +70,25 @@ def _run_summary(*trajectories: trajectory_lib.Trajectory[Any]) -> Any:
   return json.loads(json.dumps(run.to_json_dict()["schema_stats"]["tunix"]))
 
 
+# 7 valid rollouts with rewards 1, 1, 0, 0, 1, 0 and 0, then a masked-out one.
+_PROMPT_GROUP = trajectory_testing.TUNIX_PROMPT_GROUP
+
+
+def _group_summary(
+    group: Sequence[trajectory_lib.TunixTrajectory],
+    row: int,
+    metrics: trajectory_lib.TrajectoryMetrics | None = None,
+) -> Any:
+  """Returns the Tunix summary of the group of `group[row]`, as JSON."""
+  trajectory_id = str(group[row].trajectory_id)
+  summaries = stats.group_summaries(
+      group,
+      {trajectory_id: metrics},
+      diagnostics=(tunix_diagnostics.TunixDiagnostics(),),
+  )
+  return json.loads(json.dumps(summaries[trajectory_id]["tunix"]))
+
+
 class TunixDiagnosticsTest(parameterized.TestCase):
 
   def setUp(self) -> None:
@@ -95,6 +115,7 @@ class TunixDiagnosticsTest(parameterized.TestCase):
         {
             "masked_out": False,
             "prompt_id": "p_1",
+            "group_index": 2,
             "trainable_tokens": 2,
             "valid": True,
             "logp_mean": -0.35,
@@ -111,6 +132,7 @@ class TunixDiagnosticsTest(parameterized.TestCase):
         {
             "masked_out": None,
             "prompt_id": None,
+            "group_index": None,
             "trainable_tokens": None,
             "valid": False,
             "logp_mean": None,
@@ -121,13 +143,71 @@ class TunixDiagnosticsTest(parameterized.TestCase):
         },
     )
 
-  def test_show_header_prints_the_validity_and_the_logprobs(self) -> None:
-    values = self.diagnostics.extract(_VALID_TRAJECTORY)
+  def test_show_header_prints_the_group_validity_and_logprobs(self) -> None:
+    trajectory = _VALID_TRAJECTORY.model_copy(
+        update={"steps": [_agent_step([1, 1], [-0.1234, -0.5678])]}
+    )
+    values = self.diagnostics.extract(trajectory)
 
     self.assertEqual(
         list(self.diagnostics.format_show_header(values)),
-        ["valid: True", "logp_mean: -0.35", "logp_min: -0.5"],
+        [
+            "prompt_id: p_1",
+            "group_index: 2",
+            "valid: True",
+            "logp_mean: -0.346",
+            "logp_min: -0.568",
+            "logp_finite: 2/2",
+        ],
     )
+
+  def test_show_header_of_a_rollout_without_logprobs(self) -> None:
+    values = self.diagnostics.extract(
+        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY
+    )
+
+    self.assertEqual(
+        list(self.diagnostics.format_show_header(values)),
+        [
+            "prompt_id: -",
+            "group_index: -",
+            "valid: False",
+            "logp_mean: -",
+            "logp_min: -",
+            "logp_finite: -",
+        ],
+    )
+
+  @parameterized.named_parameters(
+      (
+          "non_finite_logprobs",
+          [([1, 1, 1], [-1.0, float("nan"), float("-inf")])],
+          "logp_finite: 1/3",
+      ),
+      (
+          "a_misaligned_step",
+          [([1, 1], [-1.0]), ([1, 1], [-2.0, float("nan")])],
+          "logp_finite: 1/2 (1 misaligned step)",
+      ),
+      (
+          "misaligned_steps",
+          [([1, 1], [-1.0]), ([1], [-2.0, -1.0])],
+          "logp_finite: 0/0 (2 misaligned steps)",
+      ),
+  )
+  def test_show_header_counts_the_finite_logprobs(
+      self,
+      steps: list[tuple[list[int], list[float]]],
+      line: str,
+  ) -> None:
+    trajectory = _VALID_TRAJECTORY.model_copy(
+        update={"steps": [_agent_step(masks, lps) for masks, lps in steps]}
+    )
+
+    header = self.diagnostics.format_show_header(
+        self.diagnostics.extract(trajectory)
+    )
+    self.assertEqual(header[-1], line)
 
   @parameterized.named_parameters(
       ("succeeded", _VALID_TRAJECTORY),
@@ -371,7 +451,9 @@ class TunixDiagnosticsTest(parameterized.TestCase):
     rollout = _rollout(prompt_id, 1.0)
     run_summary = _run_summary(rollout, _rollout(prompt_id, 0.0))
 
-    self.assertIsNone(self.diagnostics.extract(rollout)["prompt_id"])
+    values = self.diagnostics.extract(rollout)
+    self.assertIsNone(values["prompt_id"])
+    self.assertIsNone(values["group_index"])
     self.assertEqual(
         run_summary["prompt_groups"],
         {
@@ -690,6 +772,221 @@ class TunixDiagnosticsTest(parameterized.TestCase):
                 "              MAX_STEPS_REACHED x7, SUCCEEDED x1"
             ),
         ],
+    )
+
+
+class GroupSummaryTest(parameterized.TestCase):
+  """Tests the prompt group and advantage that `show --show_group` prints."""
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.diagnostics = tunix_diagnostics.TunixDiagnostics()
+
+  def test_grpo_preview_of_a_contrastive_group(self) -> None:
+    summary = _group_summary(_PROMPT_GROUP, 0)
+
+    self.assertEqual(
+        {k: v for k, v in summary.items() if not isinstance(v, float)},
+        {
+            "prompt_id": "p_1",
+            "rollouts": 8,
+            "valid": 7,
+            "regime": "contrastive",
+            "advantage_source": "grpo_preview",
+        },
+    )
+    self.assertAlmostEqual(summary["valid_mean"], 0.4286, places=4)
+    self.assertAlmostEqual(summary["valid_std"], 0.5345, places=4)
+    # (1 - 0.4286) / 0.5345 for a reward of 1, and -0.4286 / 0.5345 for 0.
+    self.assertAlmostEqual(summary["advantage"], 1.069, places=3)
+    self.assertAlmostEqual(
+        _group_summary(_PROMPT_GROUP, 2)["advantage"], -0.802, places=3
+    )
+
+  def test_an_invalid_rollout_has_no_advantage(self) -> None:
+    summary = _group_summary(_PROMPT_GROUP, 7)
+
+    self.assertIsNone(summary["advantage"])
+    self.assertEqual(summary["advantage_source"], "invalid")
+
+  def test_a_degenerate_group_gives_0(self) -> None:
+    group = trajectory_testing.make_prompt_group(
+        [1.0, 0.0, 0.0], masked_out={1, 2}
+    )
+
+    summary = _group_summary(group, 0)
+
+    self.assertEqual(summary["regime"], "degenerate")
+    self.assertEqual(summary["advantage"], 0.0)
+    self.assertEqual(summary["advantage_source"], "grpo_preview")
+
+  def test_no_advantage_while_a_rollout_of_the_group_runs(self) -> None:
+    group = list(_PROMPT_GROUP)
+    group[3] = group[3].model_copy(update={"status": "RUNNING"})
+
+    summary = _group_summary(group, 0)
+
+    self.assertEqual(summary["regime"], "incomplete")
+    self.assertIsNone(summary["advantage"])
+    self.assertEqual(summary["advantage_source"], "incomplete")
+
+  def test_no_advantage_for_a_prompt_with_one_rollout(self) -> None:
+    summary = _group_summary(trajectory_testing.make_prompt_group([1.0]), 0)
+
+    self.assertEqual(summary["rollouts"], 1)
+    self.assertIsNone(summary["advantage"])
+    self.assertEqual(summary["advantage_source"], "single_rollout")
+
+  def test_a_rollout_without_a_reward_is_invalid_and_left_out(self) -> None:
+    group = trajectory_testing.make_prompt_group([1.0, 0.0, None])
+
+    summary = _group_summary(group, 0)
+
+    self.assertEqual(
+        (summary["valid"], summary["advantage_source"]), (2, "grpo_preview")
+    )
+    # 0.5 / 0.7071, the standard deviation of 1 and 0: the rollout without a
+    # reward counts in neither.
+    self.assertAlmostEqual(summary["advantage"], 0.7071, places=4)
+    self.assertEqual(_group_summary(group, 2)["advantage_source"], "invalid")
+
+  @parameterized.named_parameters(
+      ("of_a_valid_rollout", 0),
+      ("of_an_invalid_rollout", 7),
+  )
+  def test_a_recorded_advantage_comes_first(self, row: int) -> None:
+    metrics = trajectory_lib.TrajectoryMetrics(
+        extra={"reward": 1.0, "advantage": 0.5}
+    )
+
+    summary = _group_summary(_PROMPT_GROUP, row, metrics)
+
+    self.assertEqual(summary["advantage"], 0.5)
+    self.assertEqual(summary["advantage_source"], "recorded")
+
+  def test_a_recorded_advantage_comes_before_a_missing_group(self) -> None:
+    metrics = trajectory_lib.TrajectoryMetrics(extra={"advantage": 0.5})
+    running = list(_PROMPT_GROUP)
+    running[3] = running[3].model_copy(update={"status": "RUNNING"})
+
+    # A prompt with one rollout, then a group with a running rollout.
+    for group in (trajectory_testing.make_prompt_group([1.0]), running):
+      with self.subTest(rollouts=len(group)):
+        summary = _group_summary(group, 0, metrics)
+
+        self.assertEqual(
+            (summary["advantage"], summary["advantage_source"]),
+            (0.5, "recorded"),
+        )
+
+  @parameterized.named_parameters(
+      ("no_extra", trajectory_lib.TrajectoryMetrics()),
+      ("no_advantage", trajectory_lib.TrajectoryMetrics(extra={"reward": 1})),
+  )
+  def test_metrics_without_an_advantage_give_the_preview(
+      self, metrics: trajectory_lib.TrajectoryMetrics
+  ) -> None:
+    summary = _group_summary(_PROMPT_GROUP, 0, metrics)
+
+    self.assertEqual(summary["advantage_source"], "grpo_preview")
+
+  @parameterized.named_parameters(
+      ("string", "0.5", TypeError),
+      ("boolean", True, TypeError),
+      ("nan", float("nan"), ValueError),
+  )
+  def test_a_recorded_advantage_must_be_a_finite_number(
+      self, advantage: Any, error: type[Exception]
+  ) -> None:
+    metrics = trajectory_lib.TrajectoryMetrics(extra={"advantage": advantage})
+
+    # The error names the rollout, so that it can be found in the store.
+    with self.assertRaisesRegex(
+        error, r"^Trajectory 'traj_p1_g0': the recorded advantage "
+    ):
+      _group_summary(_PROMPT_GROUP, 0, metrics)
+
+  @parameterized.named_parameters(
+      (
+          "recorded",
+          {"advantage": 1.069, "advantage_source": "recorded"},
+          (
+              "advantage: 1.07 (recorded by trainer; prompt group valid_mean"
+              " 0.429, valid_std 0.535, valid 7/8)"
+          ),
+      ),
+      (
+          "grpo_preview",
+          {"advantage": 1.069, "advantage_source": "grpo_preview"},
+          (
+              "advantage: 1.07 (grpo preview; prompt group valid_mean 0.429,"
+              " valid_std 0.535, valid 7/8)"
+          ),
+      ),
+      (
+          "degenerate",
+          {
+              "valid": 1,
+              "valid_mean": 1.0,
+              "valid_std": None,
+              "regime": "degenerate",
+              "advantage": 0.0,
+              "advantage_source": "grpo_preview",
+          },
+          (
+              "advantage: 0 (grpo preview, degenerate; prompt group valid_mean"
+              " 1, valid_std -, valid 1/8)"
+          ),
+      ),
+      (
+          "invalid",
+          {"advantage": None, "advantage_source": "invalid"},
+          (
+              "advantage: invalid (prompt group valid_mean 0.429, valid_std"
+              " 0.535, valid 7/8)"
+          ),
+      ),
+      (
+          "incomplete",
+          {
+              "regime": "incomplete",
+              "advantage": None,
+              "advantage_source": "incomplete",
+          },
+          (
+              "advantage: - (incomplete prompt group; valid_mean 0.429,"
+              " valid_std 0.535, valid 7/8)"
+          ),
+      ),
+      (
+          "single_rollout",
+          {
+              "rollouts": 1,
+              "valid": 1,
+              "valid_mean": 1.0,
+              "valid_std": None,
+              "regime": "degenerate",
+              "advantage": None,
+              "advantage_source": "single_rollout",
+          },
+          "advantage: - (prompt group has 1 rollout)",
+      ),
+  )
+  def test_format_show_group(
+      self, update: dict[str, schema_diagnostics.JsonValue], line: str
+  ) -> None:
+    group_summary: dict[str, schema_diagnostics.JsonValue] = {
+        "prompt_id": "p_1",
+        "rollouts": 8,
+        "valid": 7,
+        "valid_mean": 0.428571,
+        "valid_std": 0.534522,
+        "regime": "contrastive",
+        **update,
+    }
+
+    self.assertEqual(
+        list(self.diagnostics.format_show_group(group_summary)), [line]
     )
 
 
