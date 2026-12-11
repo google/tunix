@@ -57,6 +57,11 @@ class ClusterOrchestrator:
       fault_tolerance_config: datatypes.FaultToleranceConfig | None = None,
       weight_sync_handler: weight_sync.WeightSyncHandler | None = None,
       weight_sync_auto_h2d: bool = True,
+      weight_sync_delta_full_round_interval: int | None = None,
+      weight_sync_align_trainer_sharding: bool = False,
+      weight_sync_replicate_max_bytes: int = (
+          distributed_rl_engine.DEFAULT_ALIGN_REPLICATE_MAX_BYTES
+      ),
   ):
     """Initializes ClusterOrchestrator.
 
@@ -81,7 +86,34 @@ class ClusterOrchestrator:
         transfers directly to device HBM (True, default) or buffer in host
         staging DRAM so H2H transfer overlaps with rollout generation before
         `pre_weight_sync` (`WeightSyncCoordinator`'s `auto_h2d=False` mode).
+      weight_sync_delta_full_round_interval: None (default) leaves delta weight
+        sync off. Otherwise a positive integer forwarded to
+        `WeightSyncCoordinator` as `delta_full_round_interval`.
+      weight_sync_align_trainer_sharding: Whether to align trainer converted
+        weight shardings to rollout mesh shapes over trainer ICI before round 0.
+      weight_sync_replicate_max_bytes: Global tensor byte threshold below which
+        trainer ICI alignment leaves unused trainer mesh axes replicated.
     """
+    if weight_sync_delta_full_round_interval is not None and (
+        isinstance(weight_sync_delta_full_round_interval, bool)
+        or not isinstance(weight_sync_delta_full_round_interval, int)
+        or weight_sync_delta_full_round_interval < 1
+    ):
+      raise ValueError(
+          "weight_sync_delta_full_round_interval must be a positive int or"
+          f" None, got {weight_sync_delta_full_round_interval!r}."
+      )
+    if not isinstance(weight_sync_align_trainer_sharding, bool):
+      raise TypeError(
+          "weight_sync_align_trainer_sharding must be a bool, got"
+          f" {type(weight_sync_align_trainer_sharding).__name__}."
+      )
+    validated_replicate_max_bytes = (
+        distributed_rl_engine.validate_align_replicate_max_bytes(
+            weight_sync_replicate_max_bytes,
+            name="weight_sync_replicate_max_bytes",
+        )
+    )
     if weight_sync_mode is None:
       normalized_weight_sync_mode: str | None = None
     elif isinstance(weight_sync_mode, weight_sync.WeightSyncMode):
@@ -115,6 +147,13 @@ class ClusterOrchestrator:
     self._weight_sync_timeouts = weight_sync_timeouts
     self._weight_sync_handler = weight_sync_handler
     self._weight_sync_auto_h2d = weight_sync_auto_h2d
+    self._weight_sync_delta_full_round_interval = (
+        weight_sync_delta_full_round_interval
+    )
+    self._weight_sync_align_trainer_sharding = (
+        weight_sync_align_trainer_sharding
+    )
+    self._weight_sync_replicate_max_bytes = validated_replicate_max_bytes
     # The sole construction site for this process's Trajectory Store: one
     # ClusterOrchestrator exists per orchestrator process, so building it
     # here — once, in __init__ — is the whole guard. Its lifetime is meant
@@ -355,6 +394,9 @@ class ClusterOrchestrator:
           controller_id="auto-coordinator",
           timeouts=self._weight_sync_timeouts,
           auto_h2d=self._weight_sync_auto_h2d,
+          delta_full_round_interval=(
+              self._weight_sync_delta_full_round_interval
+          ),
       )
 
     return distributed_rl_engine.DistributedRLEngine(
@@ -362,6 +404,10 @@ class ClusterOrchestrator:
         weight_sync_coordinator=coordinator,
         fault_tolerance_manager=self.fault_tolerance_manager,
         configured_trainers=configured_trainers,
+        align_trainer_sharding_to_rollout=(
+            self._weight_sync_align_trainer_sharding
+        ),
+        align_trainer_replicate_max_bytes=self._weight_sync_replicate_max_bytes,
     )
 
   def run(
