@@ -144,6 +144,47 @@ class TensorMetadataTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "may not shard two"):
       _tensor(sharding_spec=("tp", "tp"))
 
+  def test_patch_tensor_metadata_builds_source_and_destination_patches(self):
+    src_w = _tensor(
+        name="moe/wi",
+        shape=(16, 64),
+        mesh_shape=(2, 4),
+        sharding_spec=("e", "f"),
+        global_shard_indices=tuple(range(8)),
+    )
+    src_patch = weight_sync.patch_tensor_metadata(
+        src_w, segment_words=40, layer_idx=2, patch_capacity=23
+    )
+    self.assertEqual(src_patch.name, "moe/wi#delta_patch")
+    self.assertEqual(src_patch.shape, (2, 4, 40))
+    self.assertEqual(src_patch.mesh_shape, (2, 4, 1))
+    self.assertEqual(src_patch.layout, (2, 1, 0))
+    self.assertEqual(src_patch.item_size, weight_sync.PATCH_ITEM_SIZE)
+    self.assertEqual(src_patch.layer_idx, 2)
+    self.assertEqual(src_patch.sharding_spec, ("e", "f", ""))
+    self.assertEqual(src_patch.global_shard_indices, src_w.global_shard_indices)
+    self.assertEqual(src_patch.patch_capacity, 23)
+
+    dst_w = _tensor(
+        name="moe/wi",
+        shape=(16, 64),
+        mesh_shape=(2, 1),
+        sharding_spec=(),
+        global_shard_indices=(0, 1),
+    )
+    dst_patch = weight_sync.patch_tensor_metadata(
+        dst_w, source_mesh_shape=(2, 4), segment_words=40, layer_idx=2
+    )
+    self.assertEqual(dst_patch.shape, (2, 4, 40))
+    self.assertEqual(dst_patch.mesh_shape, (2, 1, 1))
+    self.assertEqual(dst_patch.sharding_spec, ())
+    self.assertIsNone(dst_patch.patch_capacity)
+
+    with self.assertRaisesRegex(ValueError, "source_mesh_shape"):
+      weight_sync.patch_tensor_metadata(
+          dst_w, source_mesh_shape=(2,), segment_words=40, layer_idx=2
+      )
+
 
 class NeutralContractTest(absltest.TestCase):
 

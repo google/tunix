@@ -181,7 +181,7 @@ def canonical_local_matmul(
           **tiles,
       )
 
-    return canonical_vjp.matmul(x, y, forward=forward, contract=contract)
+    return canonical_vjp.matmul(x, y, forward=forward)
 
   return local_matmul
 

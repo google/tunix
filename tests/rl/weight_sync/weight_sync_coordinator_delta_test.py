@@ -1,0 +1,988 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for delta weight sync rounds driven by `WeightSyncCoordinator`.
+
+The fakes model only what delta weight sync depends on: which generation of
+the weights each worker's host copy holds. A source refuses to diff against a
+generation it does not hold, and a replica refuses a patch whose base it does
+not hold, as the real transport does.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+from typing import Any, Optional
+
+from absl.testing import absltest
+from absl.testing import parameterized
+from opentelemetry.sdk import metrics as sdk_metrics
+from opentelemetry.sdk.metrics import export as sdk_metrics_export
+from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import worker_registry
+from tunix.rl.weight_sync import delta_round_policy
+from tunix.rl.weight_sync import weight_sync
+from tunix.rl.weight_sync import weight_sync_coordinator
+from tunix.tests.rl import worker_registry_testing
+
+_FULL = delta_round_policy.RoundKind.FULL
+_DELTA = delta_round_policy.RoundKind.DELTA
+_Reason = delta_round_policy.FullReason
+_RoundState = weight_sync_coordinator.RoundState
+
+_TIMEOUTS = weight_sync_coordinator.PhaseTimeouts(
+    bind=5,
+    metadata=5,
+    source_prepare=5,
+    pre=5,
+    transfer=5,
+    h2d=5,
+    post=5,
+    abort=5,
+    status=5,
+)
+
+_PATCH = weight_sync.PATCH_NAME_SUFFIX
+_WEIGHT_NAMES = ["moe/wi", "embedding"]
+_DELTA_NAMES = ["embedding", "moe/wi" + _PATCH]
+_SUPERSET_NAMES = ["moe/wi", "embedding", "moe/wi" + _PATCH]
+# Logical bytes: moe/wi = 8*64*1 = 512; embedding = 16*2 = 32;
+# patch = 2*4*40*4 = 1280.
+_FULL_BYTES = 512 + 32
+_DELTA_BYTES = 32 + 1280
+
+
+def _variables(
+    mesh_shape: tuple[int, ...],
+    with_patch: bool = True,
+    *,
+    patch_capacity: Optional[int] = None,
+    source_mesh_shape: tuple[int, ...] = (2, 4),
+) -> tuple[weight_sync.TensorMetadata, ...]:
+  """A delta-encoded weight, a weight sent whole, and the patch variable."""
+  wi = weight_sync.TensorMetadata(
+      name="moe/wi",
+      shape=(8, 64),
+      mesh_shape=mesh_shape,
+      layout=(1, 0),
+      item_size=1,
+      layer_idx=0,
+  )
+  embedding = weight_sync.TensorMetadata(
+      name="embedding",
+      shape=(16,),
+      mesh_shape=(1,),
+      layout=(0,),
+      item_size=2,
+      layer_idx=1,
+  )
+  if not with_patch:
+    return (wi, embedding)
+  patch = weight_sync.TensorMetadata(
+      name="moe/wi" + _PATCH,
+      shape=(*source_mesh_shape, 40),
+      mesh_shape=(*mesh_shape, 1),
+      layout=(2, 1, 0),
+      item_size=4,
+      layer_idx=2,
+      patch_capacity=patch_capacity,
+  )
+  return (wi, embedding, patch)
+
+
+def _read_bytes_total(reader: sdk_metrics_export.InMemoryMetricReader) -> int:
+  data = reader.get_metrics_data()
+  if data is None:
+    return 0
+  total = 0
+  for rm in data.resource_metrics:
+    for sm in rm.scope_metrics:
+      for metric in sm.metrics:
+        if metric.name == "tunix.perf.weight_sync.bytes_total":
+          for pt in metric.data.data_points:
+            if isinstance(pt, sdk_metrics_export.NumberDataPoint):
+              total += int(pt.value)
+  return total
+
+
+class _Source:
+  """A trainer that delta-encodes against the generation it staged last."""
+
+  def __init__(
+      self,
+      worker_id: str = "trainer",
+      devices: int = 2,
+      with_patch: bool = True,
+      custom_units: Optional[list[weight_sync.WorkUnitMetadata]] = None,
+  ):
+    self._worker_id = worker_id
+    self._incarnation = 1
+    self._devices = devices
+    self._with_patch = with_patch
+    self._custom_units = custom_units
+    self.staged_generation: Optional[int] = None
+    self.overflow_next_round = False
+    self.report_statuses = True
+    self.inconsistent_sibling_statuses = False
+    self.base_generations: list[Optional[int]] = []
+    self.requests: list[datatypes.WeightSyncRequest] = []
+
+  def info(self) -> datatypes.WorkerInfo:
+    return datatypes.WorkerInfo(
+        worker_id=self._worker_id,
+        instance_id=f"{self._worker_id}-{self._incarnation}",
+        roles=frozenset({datatypes.Role.ACTOR.value}),
+    )
+
+  def restart(self) -> None:
+    """Simulates a trainer restart (new incarnation)."""
+    self._incarnation += 1
+
+  async def prepare_weight_sync(
+      self, sync_request: Any = None, **kwargs: Any
+  ) -> list[weight_sync.WorkUnitMetadata]:
+    del kwargs
+    self.requests.append(sync_request)
+    if self._custom_units is not None:
+      return list(self._custom_units)
+    config = sync_request.extra_config
+    statuses: tuple[str, ...] = ()
+    if weight_sync.BASE_GENERATION_KEY in config:
+      base = config[weight_sync.BASE_GENERATION_KEY]
+      self.base_generations.append(base)
+      if base is None or base != self.staged_generation:
+        status = "no_base"
+      elif self.overflow_next_round:
+        status = "overflow"
+      else:
+        status = "ok"
+      self.overflow_next_round = False
+      if self.report_statuses:
+        statuses = (status,) * self._devices
+    self.staged_generation = config["uuid"]
+    variables = _variables(
+        (2, 4),
+        self._with_patch,
+        patch_capacity=23 if self._with_patch else None,
+    )
+    if self.inconsistent_sibling_statuses:
+      return [
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId(
+                  job_name=self._worker_id, job_replica_id="0"
+              ),
+              shards=("10.0.0.1:2000",),
+              control_plane_rpc_address="10.0.0.1:2500",
+              variables=variables,
+              delta_device_statuses=statuses,
+          ),
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId(
+                  job_name=self._worker_id, job_replica_id="1"
+              ),
+              shards=("10.0.0.2:2000",),
+              control_plane_rpc_address="10.0.0.2:2500",
+              variables=variables,
+              delta_device_statuses=(),
+          ),
+      ]
+    return [
+        weight_sync.WorkUnitMetadata(
+            unit=weight_sync.WorkUnitId(job_name=self._worker_id),
+            shards=("10.0.0.1:2000",),
+            control_plane_rpc_address="10.0.0.1:2500",
+            variables=variables,
+            delta_device_statuses=statuses,
+        )
+    ]
+
+  async def release_weight_sync(
+      self, sync_request: Any = None, **kwargs: Any
+  ) -> None:
+    del sync_request, kwargs
+
+
+class _Replica:
+  """A rollout replica that keeps a host copy of one generation."""
+
+  def __init__(
+      self,
+      worker_id: str,
+      with_patch: bool = True,
+      *,
+      auto_h2d: Optional[bool] = None,
+      custom_variables: Optional[tuple[weight_sync.TensorMetadata, ...]] = None,
+  ):
+    self.worker_id = worker_id
+    self._with_patch = with_patch
+    self._auto_h2d = auto_h2d
+    self._custom_variables = custom_variables
+    self._incarnation = 1
+    self.unit = weight_sync.WorkUnitId(job_name=worker_id)
+    self.tracker = weight_sync_coordinator.WorkerRoundTracker()
+    self.held_generation: Optional[int] = None
+    self.serving_generation: Optional[int] = None
+    self.fail_next_apply = False
+    self.delivered: tuple[list[str], Optional[int], Optional[int]] = (
+        [],
+        None,
+        None,
+    )
+    self.last_request: Optional[datatypes.WeightSyncRequest] = None
+    self.bind_kwargs: list[dict[str, Any]] = []
+    self.pre_calls = 0
+    self.abort_calls = 0
+
+  def info(self) -> datatypes.WorkerInfo:
+    return datatypes.WorkerInfo(
+        worker_id=self.worker_id,
+        instance_id=f"{self.worker_id}-{self._incarnation}",
+        roles=frozenset({datatypes.Role.ROLLOUT.value}),
+    )
+
+  def restart(self) -> None:
+    """Simulates a process restart: the host copy and round state are gone."""
+    self._incarnation += 1
+    self.held_generation = None
+    self.serving_generation = None
+    self.tracker = weight_sync_coordinator.WorkerRoundTracker()
+
+  async def bind_weight_sync(self, **kwargs: Any):
+    self.bind_kwargs.append(kwargs)
+
+  async def get_weight_sync_metadata(self):
+    variables = (
+        self._custom_variables
+        if self._custom_variables is not None
+        else _variables((2, 1), self._with_patch, patch_capacity=None)
+    )
+    return [
+        weight_sync.WorkUnitMetadata(
+            unit=self.unit,
+            shards=("10.0.0.2:3000",),
+            control_plane_rpc_address="10.0.0.2:3500",
+            # Destinations never carry source-side patch_capacity.
+            variables=variables,
+            auto_h2d=self._auto_h2d,
+        )
+    ]
+
+  async def pre_weight_sync(self, sync_request=None, **kwargs):
+    del kwargs
+    self.pre_calls += 1
+    self.last_request = sync_request
+    if self.tracker.admit(sync_request, "prepared"):
+      self.tracker.complete(sync_request, "prepared")
+
+  async def weight_sync(self, sync_request=None, **kwargs):
+    del kwargs
+    if not self.tracker.admit(sync_request, "h2d_done"):
+      return
+    names, base, generation = self.delivered
+    # Receiving clears what the host copy is known to hold.
+    held, self.held_generation = self.held_generation, None
+    if self.fail_next_apply:
+      self.fail_next_apply = False
+      raise RuntimeError(f"{self.worker_id}: apply failed")
+    if any(name.endswith(_PATCH) for name in names) and base != held:
+      raise RuntimeError(
+          f"{self.worker_id}: patch is against generation {base}, host copy"
+          f" holds {held}"
+      )
+    self.held_generation = generation
+    self.tracker.complete(sync_request, "h2d_done")
+
+  async def post_weight_sync(self, sync_request=None, **kwargs):
+    del kwargs
+    if self.tracker.admit(sync_request, "committed"):
+      self.serving_generation = self.held_generation
+      self.tracker.complete(sync_request, "committed")
+
+  async def abort_weight_sync(self, sync_request=None, **kwargs):
+    del kwargs
+    self.abort_calls += 1
+    if self.tracker.admit(sync_request, "aborted"):
+      self.tracker.complete(sync_request, "aborted")
+
+  async def get_weight_sync_status(self):
+    return self.tracker.report()
+
+
+class _Handler(weight_sync.WeightSyncHandler):
+  """Records what each round registers and hands it to the replicas."""
+
+  transfers_from_staged_copy = True
+
+  def __init__(
+      self,
+      source: _Source,
+      replicas: list[_Replica],
+      *,
+      accepts_superset: bool = False,
+  ):
+    self._source = source
+    self._replicas = replicas
+    self._accepts_superset = accepts_superset
+    self.fail_next_transfer = False
+    self._registered: dict[weight_sync.WorkUnitId, list[tuple[int, str]]] = {}
+    self.rounds: list[dict[str, list[tuple[int, str]]]] = []
+
+  @property
+  def mode(self) -> weight_sync.WeightSyncMode:
+    return weight_sync.WeightSyncMode.RAIDEN
+
+  @property
+  def accepts_destination_superset(self) -> bool:
+    return self._accepts_superset
+
+  def register_work_unit(self, metadata: weight_sync.WorkUnitMetadata) -> None:
+    self._registered[metadata.unit] = [
+        (v.layer_idx, v.name) for v in metadata.variables
+    ]
+
+  def transfer(
+      self,
+      src_units,
+      dst_units,
+      req_id=None,
+      generation: Optional[int] = None,
+      **kwargs,
+  ) -> weight_sync.TransferResult:
+    del kwargs
+    self.rounds.append({
+        unit.job_name: self._registered[unit]
+        for unit in (*src_units, *dst_units)
+    })
+    if self.fail_next_transfer:
+      self.fail_next_transfer = False
+      return weight_sync.TransferResult(
+          req_id=req_id or "", success=False, message="injected failure"
+      )
+    source_names = [name for _, name in self._registered[src_units[0]]]
+    bases = self._source.base_generations
+    base = bases[-1] if bases else None
+    for replica in self._replicas:
+      if replica.unit in dst_units:
+        replica.delivered = (source_names, base, generation)
+    return weight_sync.TransferResult(req_id=req_id or "", success=True)
+
+
+class DeltaCoordinatorTest(parameterized.TestCase):
+
+  def make(
+      self,
+      *,
+      interval: Optional[int] = 100,
+      source: Optional[_Source] = None,
+      replicas: Optional[list[_Replica]] = None,
+      accepts_superset: bool = False,
+      auto_h2d: bool = True,
+      first_uuid: int = 1,
+      meter_provider: Optional[sdk_metrics.MeterProvider] = None,
+  ) -> None:
+    self.source = source or _Source()
+    self.replicas = replicas or [
+        _Replica("replica-a", auto_h2d=None if auto_h2d else False),
+        _Replica("replica-b", auto_h2d=None if auto_h2d else False),
+    ]
+    self.handler = _Handler(
+        self.source, self.replicas, accepts_superset=accepts_superset
+    )
+    self.registry = worker_registry.WorkerRegistry()
+    for worker in (self.source, *self.replicas):
+      self._register(worker)
+    self.coordinator = weight_sync_coordinator.WeightSyncCoordinator(
+        registry=self.registry,
+        handler=self.handler,
+        timeouts=_TIMEOUTS,
+        auto_h2d=auto_h2d,
+        first_uuid=first_uuid,
+        meter_provider=meter_provider,
+        delta_full_round_interval=interval,
+    )
+
+  def _register(self, worker: Any, override: bool = False) -> None:
+    info = self.registry.register(worker, override=override)
+    worker_registry_testing.set_status(
+        self.registry, info.worker_id, worker_registry.AdmissionStatus.ACTIVE
+    )
+
+  def sync(
+      self, policy_version: int = 1
+  ) -> weight_sync_coordinator.WeightSyncResult:
+    return asyncio.run(self.coordinator.sync(policy_version))
+
+  def sync_failure(
+      self, policy_version: int = 1
+  ) -> weight_sync_coordinator.WeightSyncResult:
+    with self.assertRaises(weight_sync_coordinator.WeightSyncError) as caught:
+      self.sync(policy_version)
+    return caught.exception.result
+
+  def names(self, round_index: int, job_name: str) -> list[str]:
+    return [name for _, name in self.handler.rounds[round_index][job_name]]
+
+  @parameterized.named_parameters(
+      dict(testcase_name="auto_h2d_true", auto_h2d=True),
+      dict(testcase_name="auto_h2d_false", auto_h2d=False),
+  )
+  def test_off_by_default_sends_no_base_and_filters_nothing(
+      self, auto_h2d: bool
+  ):
+    self.make(
+        interval=None,
+        auto_h2d=auto_h2d,
+        source=_Source(with_patch=False),
+        replicas=[
+            _Replica(
+                "replica-a",
+                with_patch=False,
+                auto_h2d=None if auto_h2d else False,
+            )
+        ],
+    )
+
+    result = self.sync()
+
+    self.assertIsNone(result.delta_decision)
+    self.assertNotIn(
+        weight_sync.BASE_GENERATION_KEY,
+        self.source.requests[0].extra_config,
+    )
+    self.assertEqual(self.names(0, "trainer"), _WEIGHT_NAMES)
+    self.assertEqual(self.names(0, "replica-a"), _WEIGHT_NAMES)
+    self.assertEqual(self.replicas[0].bind_kwargs, [{}])
+
+  def test_first_round_is_full_and_the_second_is_delta(self):
+    self.make()
+
+    first = self.sync(1)
+    second = self.sync(2)
+
+    self.assertEqual(self.source.base_generations, [None, first.uuid])
+    self.assertIsNotNone(first.delta_decision)
+    self.assertIsNotNone(second.delta_decision)
+    self.assertEqual(first.delta_decision.kind, _FULL)
+    self.assertEqual(
+        first.delta_decision.full_reason, _Reason.NO_CONFIRMED_BASE
+    )
+    self.assertEqual(second.delta_decision.kind, _DELTA)
+    for unit in ("trainer", "replica-a", "replica-b"):
+      self.assertEqual(self.names(0, unit), _WEIGHT_NAMES)
+      self.assertEqual(self.names(1, unit), _DELTA_NAMES)
+    expected_spec = {"moe/wi": {"capacity": 23, "trainer_shards": [2, 4]}}
+    for replica in self.replicas:
+      self.assertEqual(replica.serving_generation, second.uuid)
+      self.assertEqual(
+          replica.bind_kwargs,
+          [{"delta_layers": expected_spec}, {"delta_layers": expected_spec}],
+      )
+      self.assertIsNotNone(replica.last_request)
+      self.assertEqual(
+          replica.last_request.extra_config[weight_sync.BASE_GENERATION_KEY],
+          first.uuid,
+      )
+
+  def test_published_layers_keep_their_indices(self):
+    self.make()
+    self.sync(1)
+    self.sync(2)
+
+    for unit in ("trainer", "replica-a"):
+      self.assertEqual(
+          self.handler.rounds[0][unit], [(0, "moe/wi"), (1, "embedding")]
+      )
+      self.assertEqual(
+          self.handler.rounds[1][unit],
+          [(1, "embedding"), (2, "moe/wi" + _PATCH)],
+      )
+
+  def test_destinations_are_told_which_source_layers_the_round_sends(self):
+    self.make()
+    self.sync(1)
+    self.sync(2)
+
+    last_request = self.replicas[0].last_request
+    self.assertIsNotNone(last_request)
+    (source_unit,) = last_request.source_metadata
+    self.assertEqual([v.name for v in source_unit.variables], _DELTA_NAMES)
+
+  def test_accepts_destination_superset_keeps_full_destination_variables(self):
+    self.make(accepts_superset=True)
+    self.sync(1)
+    self.sync(2)
+
+    self.assertEqual(self.names(0, "trainer"), _WEIGHT_NAMES)
+    self.assertEqual(self.names(1, "trainer"), _DELTA_NAMES)
+    for replica_name in ("replica-a", "replica-b"):
+      self.assertEqual(self.names(0, replica_name), _SUPERSET_NAMES)
+      self.assertEqual(self.names(1, replica_name), _SUPERSET_NAMES)
+
+  def test_accepts_destination_superset_rejects_malformed_destination_manifest(
+      self,
+  ):
+    wi, embedding, patch = _variables((2, 1), True, patch_capacity=None)
+    # Matches source variable names/shapes so manifest preflight passes, but
+    # violates contiguous `layer_idx` invariant checked by
+    # `delta_round_policy.validate_round_variables`.
+    malformed_vars = (wi, embedding, dataclasses.replace(patch, layer_idx=5))
+    self.make(
+        accepts_superset=True,
+        replicas=[_Replica("replica-a", custom_variables=malformed_vars)],
+    )
+
+    failed = self.sync_failure(1)
+
+    self.assertEqual(failed.state, _RoundState.PREPARING)
+    self.assertRegex(failed.failures[0], "layer_idx values must be contiguous")
+    self.assertEmpty(self.handler.rounds)
+
+  def test_overflow_makes_the_round_full_and_delta_resumes(self):
+    self.make()
+    first = self.sync(1)
+    self.source.overflow_next_round = True
+
+    overflow = self.sync(2)
+    self.assertIsNotNone(self.replicas[0].last_request)
+    self.assertIsNone(
+        self.replicas[0].last_request.extra_config[
+            weight_sync.BASE_GENERATION_KEY
+        ]
+    )
+    after = self.sync(3)
+
+    self.assertIsNotNone(overflow.delta_decision)
+    self.assertIsNotNone(after.delta_decision)
+    self.assertEqual(overflow.delta_decision.kind, _FULL)
+    self.assertEqual(
+        overflow.delta_decision.full_reason, _Reason.SENDER_OVERFLOW
+    )
+    self.assertEqual(self.names(1, "replica-a"), _WEIGHT_NAMES)
+    self.assertEqual(after.delta_decision.kind, _DELTA)
+    self.assertEqual(
+        self.source.base_generations, [None, first.uuid, overflow.uuid]
+    )
+    self.assertEqual(
+        self.replicas[0].last_request.extra_config[
+            weight_sync.BASE_GENERATION_KEY
+        ],
+        overflow.uuid,
+    )
+
+  def test_replica_that_fails_to_apply_forces_the_next_round_full(self):
+    self.make()
+    self.sync(1)
+    self.replicas[1].fail_next_apply = True
+
+    failed = self.sync_failure(2)
+    recovered = self.sync(2)
+
+    self.assertIsNotNone(failed.delta_decision)
+    self.assertIsNotNone(recovered.delta_decision)
+    self.assertEqual(failed.delta_decision.kind, _DELTA)
+    self.assertEqual(failed.state, _RoundState.ABORTED)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertIsNone(self.source.base_generations[-1])
+    self.assertEqual(recovered.delta_decision.kind, _FULL)
+    self.assertEqual(
+        recovered.delta_decision.full_reason, _Reason.NO_CONFIRMED_BASE
+    )
+    for replica in self.replicas:
+      self.assertEqual(replica.serving_generation, recovered.uuid)
+    third = self.sync(3)
+    self.assertIsNotNone(third.delta_decision)
+    self.assertEqual(third.delta_decision.kind, _DELTA)
+
+  def test_replica_restart_forces_a_full_round(self):
+    self.make()
+    self.sync(1)
+    self.replicas[0].restart()
+    self._register(self.replicas[0], override=True)
+
+    restarted = self.sync(2)
+
+    self.assertIsNone(self.source.base_generations[1])
+    self.assertIsNotNone(restarted.delta_decision)
+    self.assertEqual(restarted.delta_decision.kind, _FULL)
+    self.assertEqual(
+        restarted.delta_decision.full_reason, _Reason.REPLICA_NOT_ON_BASE
+    )
+    self.assertEqual(self.replicas[0].serving_generation, restarted.uuid)
+    third = self.sync(3)
+    self.assertIsNotNone(third.delta_decision)
+    self.assertEqual(third.delta_decision.kind, _DELTA)
+
+  def test_source_restart_forces_a_full_round(self):
+    self.make()
+    self.sync(1)
+    # Keep `staged_generation` intact so only the sender incarnation change
+    # drives the fallback (proving SENDER_CHANGED rather than SENDER_NO_BASE).
+    self.source.restart()
+    self._register(self.source, override=True)
+
+    restarted = self.sync(2)
+
+    self.assertIsNone(self.source.base_generations[1])
+    self.assertIsNotNone(restarted.delta_decision)
+    self.assertEqual(restarted.delta_decision.kind, _FULL)
+    self.assertEqual(
+        restarted.delta_decision.full_reason, _Reason.SENDER_CHANGED
+    )
+    self.assertEqual(self.names(1, "replica-a"), _WEIGHT_NAMES)
+    third = self.sync(3)
+    self.assertIsNotNone(third.delta_decision)
+    self.assertEqual(third.delta_decision.kind, _DELTA)
+
+  def test_source_that_lost_its_copy_reports_no_base(self):
+    self.make()
+    self.sync(1)
+    self.source.staged_generation = None
+
+    result = self.sync(2)
+
+    self.assertIsNotNone(result.delta_decision)
+    self.assertEqual(result.delta_decision.kind, _FULL)
+    self.assertEqual(result.delta_decision.full_reason, _Reason.SENDER_NO_BASE)
+    self.assertEqual(self.names(1, "replica-a"), _WEIGHT_NAMES)
+    self.assertIsNotNone(self.replicas[0].last_request)
+    self.assertIsNone(
+        self.replicas[0].last_request.extra_config[
+            weight_sync.BASE_GENERATION_KEY
+        ]
+    )
+
+  def test_periodic_full_round(self):
+    self.make(interval=2)
+
+    decisions = [self.sync(v).delta_decision for v in (1, 2, 3, 4)]
+    kinds = [d.kind for d in decisions if d is not None]
+
+    self.assertEqual(kinds, [_FULL, _DELTA, _FULL, _DELTA])
+
+  def test_source_that_reports_no_status_fails_the_round_before_downtime(self):
+    self.make()
+    self.source.report_statuses = False
+
+    failed = self.sync_failure(1)
+    self.source.report_statuses = True
+    recovered = self.sync(1)
+
+    self.assertIsNone(failed.delta_decision)
+    self.assertEqual(failed.state, _RoundState.PREPARING)
+    self.assertIn("reported no device status", failed.failures[0])
+    self.assertEqual(self.names(0, "trainer"), _WEIGHT_NAMES)
+    self.assertIsNotNone(recovered.delta_decision)
+    self.assertEqual(recovered.delta_decision.kind, _FULL)
+
+  def test_inconsistent_sibling_unit_statuses_fail_before_downtime(self):
+    self.make()
+    self.source.inconsistent_sibling_statuses = True
+
+    failed = self.sync_failure(1)
+
+    self.assertIsNone(failed.delta_decision)
+    self.assertEqual(failed.state, _RoundState.PREPARING)
+    self.assertIn("inconsistent delta_device_statuses", failed.failures[0])
+    self.assertEmpty(self.handler.rounds)
+
+  def test_destination_without_patch_layers_fails_the_preflight(self):
+    self.make(replicas=[_Replica("replica-a", with_patch=False)])
+
+    failed = self.sync_failure(1)
+
+    self.assertEqual(failed.state, _RoundState.PREPARING)
+    self.assertTrue(
+        any("moe/wi" + _PATCH in failure for failure in failed.failures),
+        failed.failures,
+    )
+    self.assertEmpty(self.handler.rounds)
+
+  def test_otel_payload_bytes_reflects_post_for_round_source_metadata(self):
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.make(meter_provider=provider)
+
+    self.sync(1)  # FULL: weights only (544 B), not weights + patch (1824 B).
+    self.assertEqual(_read_bytes_total(reader), _FULL_BYTES)
+
+    self.sync(2)  # DELTA: unpatched weight + patch (1312 B).
+    self.assertEqual(_read_bytes_total(reader), _FULL_BYTES + _DELTA_BYTES)
+
+  def test_auto_h2d_false_delta_sync_and_pre_quiesce_transfer_failure(self):
+    self.make(auto_h2d=False)
+    r0 = self.sync(1)
+    r1 = self.sync(2)
+    self.assertIsNotNone(r0.delta_decision)
+    self.assertIsNotNone(r1.delta_decision)
+    self.assertEqual(r0.delta_decision.kind, _FULL)
+    self.assertEqual(r1.delta_decision.kind, _DELTA)
+
+    pre_before = [r.pre_calls for r in self.replicas]
+    self.handler.fail_next_transfer = True
+    failed = self.sync_failure(3)
+    self.assertEqual(failed.state, _RoundState.ABORTED)
+    self.assertIsNone(self.coordinator.poisoned)
+    # Transfer failed before quiesce: zero extra pre or abort calls.
+    self.assertEqual([r.pre_calls for r in self.replicas], pre_before)
+    self.assertEqual([r.abort_calls for r in self.replicas], [0, 0])
+
+    recovered = self.sync(3)
+    self.assertIsNotNone(recovered.delta_decision)
+    self.assertEqual(recovered.delta_decision.kind, _FULL)
+    self.assertEqual(
+        recovered.delta_decision.full_reason, _Reason.NO_CONFIRMED_BASE
+    )
+    r_next = self.sync(4)
+    self.assertIsNotNone(r_next.delta_decision)
+    self.assertEqual(r_next.delta_decision.kind, _DELTA)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="zero", bad_uuid=0),
+      dict(testcase_name="negative", bad_uuid=-1),
+      dict(testcase_name="bool_true", bad_uuid=True),
+      dict(testcase_name="bool_false", bad_uuid=False),
+      dict(testcase_name="overflow_int64", bad_uuid=1 << 63),
+      dict(testcase_name="string", bad_uuid="1"),
+      dict(testcase_name="float", bad_uuid=1.5),
+  )
+  def test_rejects_invalid_first_uuid_when_delta_enabled(self, bad_uuid: Any):
+    with self.assertRaisesRegex(ValueError, "first_uuid"):
+      self.make(interval=10, first_uuid=bad_uuid)
+
+  def test_accepts_int64_max_first_uuid_and_zero_when_delta_disabled(self):
+    self.make(interval=10, first_uuid=(1 << 63) - 1)
+    first = self.sync(1)
+    self.assertEqual(first.uuid, (1 << 63) - 1)
+
+    self.make(
+        interval=None,
+        first_uuid=0,
+        source=_Source(with_patch=False),
+        replicas=[_Replica("replica-a", with_patch=False)],
+    )
+    self.assertEqual(self.sync(1).uuid, 0)
+
+  def test_delta_enabled_with_no_patch_variables_omits_delta_layers(self):
+    self.make(
+        interval=10,
+        source=_Source(with_patch=False),
+        replicas=[_Replica("replica-a", with_patch=False)],
+    )
+    r0 = self.sync(1)
+    self.assertIsNotNone(r0.delta_decision)
+    self.assertEqual(r0.delta_decision.kind, _FULL)
+    self.assertEqual(self.replicas[0].bind_kwargs, [{}])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="missing_patch_capacity",
+          make_units=lambda: [
+              weight_sync.WorkUnitMetadata(
+                  unit=weight_sync.WorkUnitId(job_name="trainer"),
+                  shards=("10.0.0.1:2000",),
+                  variables=_variables((2, 4), True, patch_capacity=None),
+                  delta_device_statuses=("ok",),
+              )
+          ],
+          pattern="missing patch_capacity",
+      ),
+      dict(
+          testcase_name="orphan_patch",
+          make_units=lambda: [
+              weight_sync.WorkUnitMetadata(
+                  unit=weight_sync.WorkUnitId(job_name="trainer"),
+                  shards=("10.0.0.1:2000",),
+                  variables=(
+                      weight_sync.TensorMetadata(
+                          name="ghost" + _PATCH,
+                          shape=(2, 4, 40),
+                          mesh_shape=(2, 4, 1),
+                          layout=(2, 1, 0),
+                          item_size=4,
+                          layer_idx=0,
+                          patch_capacity=23,
+                      ),
+                  ),
+                  delta_device_statuses=("ok",),
+              )
+          ],
+          pattern="has no weight variable",
+      ),
+      dict(
+          testcase_name="patch_of_patch",
+          make_units=lambda: [
+              weight_sync.WorkUnitMetadata(
+                  unit=weight_sync.WorkUnitId(job_name="trainer"),
+                  shards=("10.0.0.1:2000",),
+                  variables=(
+                      *_variables((2, 4), True, patch_capacity=23),
+                      weight_sync.TensorMetadata(
+                          name="moe/wi" + _PATCH + _PATCH,
+                          shape=(2, 4, 1, 40),
+                          mesh_shape=(2, 4, 1, 1),
+                          layout=(3, 2, 1, 0),
+                          item_size=4,
+                          layer_idx=3,
+                          patch_capacity=23,
+                      ),
+                  ),
+                  delta_device_statuses=("ok",),
+              )
+          ],
+          pattern="patches another patch",
+      ),
+      dict(
+          testcase_name="shape_mesh_mismatch",
+          make_units=lambda: [
+              weight_sync.WorkUnitMetadata(
+                  unit=weight_sync.WorkUnitId(job_name="trainer"),
+                  shards=("10.0.0.1:2000",),
+                  variables=_variables(
+                      (2, 4),
+                      True,
+                      patch_capacity=23,
+                      source_mesh_shape=(4, 2),
+                  ),
+                  delta_device_statuses=("ok",),
+              )
+          ],
+          pattern="does not match weight mesh_shape",
+      ),
+      dict(
+          testcase_name="patch_mesh_mismatch",
+          make_units=lambda: [
+              weight_sync.WorkUnitMetadata(
+                  unit=weight_sync.WorkUnitId(job_name="trainer"),
+                  shards=("10.0.0.1:2000",),
+                  variables=(
+                      _variables((2, 4), False)[0],
+                      weight_sync.TensorMetadata(
+                          name="moe/wi" + _PATCH,
+                          shape=(2, 4, 40),
+                          mesh_shape=(2, 4, 2),
+                          layout=(2, 1, 0),
+                          item_size=4,
+                          layer_idx=1,
+                          patch_capacity=23,
+                      ),
+                  ),
+                  delta_device_statuses=("ok",),
+              )
+          ],
+          pattern="does not match weight mesh_shape",
+      ),
+      dict(
+          testcase_name="patch_item_size_not_4",
+          make_units=lambda: [
+              weight_sync.WorkUnitMetadata(
+                  unit=weight_sync.WorkUnitId(job_name="trainer"),
+                  shards=("10.0.0.1:2000",),
+                  variables=(
+                      _variables((2, 4), False)[0],
+                      weight_sync.TensorMetadata(
+                          name="moe/wi" + _PATCH,
+                          shape=(2, 4, 40),
+                          mesh_shape=(2, 4, 1),
+                          layout=(2, 1, 0),
+                          item_size=2,
+                          layer_idx=1,
+                          patch_capacity=23,
+                      ),
+                  ),
+                  delta_device_statuses=("ok",),
+              )
+          ],
+          pattern="does not match weight mesh_shape",
+      ),
+      dict(
+          testcase_name="duplicate_patch_variable",
+          make_units=lambda: [
+              weight_sync.WorkUnitMetadata(
+                  unit=weight_sync.WorkUnitId(job_name="trainer"),
+                  shards=("10.0.0.1:2000",),
+                  variables=(
+                      *_variables((2, 4), True, patch_capacity=23),
+                      weight_sync.TensorMetadata(
+                          name="moe/wi" + _PATCH,
+                          shape=(2, 4, 40),
+                          mesh_shape=(2, 4, 1),
+                          layout=(2, 1, 0),
+                          item_size=4,
+                          layer_idx=3,
+                          patch_capacity=23,
+                      ),
+                  ),
+                  delta_device_statuses=("ok",),
+              )
+          ],
+          pattern="duplicate variable name",
+      ),
+      dict(
+          testcase_name="cross_unit_capacity_disagreement",
+          make_units=lambda: [
+              weight_sync.WorkUnitMetadata(
+                  unit=weight_sync.WorkUnitId(
+                      job_name="trainer", job_replica_id="0"
+                  ),
+                  shards=("10.0.0.1:2000",),
+                  variables=_variables((2, 4), True, patch_capacity=23),
+                  delta_device_statuses=("ok",),
+              ),
+              weight_sync.WorkUnitMetadata(
+                  unit=weight_sync.WorkUnitId(
+                      job_name="trainer", job_replica_id="1"
+                  ),
+                  shards=("10.0.0.2:2000",),
+                  variables=_variables((2, 4), True, patch_capacity=30),
+                  delta_device_statuses=("ok",),
+              ),
+          ],
+          pattern="disagree on delta spec",
+      ),
+      dict(
+          testcase_name="cross_unit_missing_patch",
+          make_units=lambda: [
+              weight_sync.WorkUnitMetadata(
+                  unit=weight_sync.WorkUnitId(
+                      job_name="trainer", job_replica_id="0"
+                  ),
+                  shards=("10.0.0.1:2000",),
+                  variables=_variables((2, 4), True, patch_capacity=23),
+                  delta_device_statuses=("ok",),
+              ),
+              weight_sync.WorkUnitMetadata(
+                  unit=weight_sync.WorkUnitId(
+                      job_name="trainer", job_replica_id="1"
+                  ),
+                  shards=("10.0.0.2:2000",),
+                  variables=_variables((2, 4), False),
+                  delta_device_statuses=("ok",),
+              ),
+          ],
+          pattern="disagree on delta spec",
+      ),
+  )
+  def test_rejects_malformed_or_conflicting_source_delta_specs(
+      self, make_units, pattern: str
+  ):
+    self.make(source=_Source(custom_units=make_units()))
+    failed = self.sync_failure(1)
+    self.assertEqual(failed.state, _RoundState.PREPARING)
+    self.assertRegex(failed.failures[0], pattern)
+    self.assertEmpty(self.handler.rounds)
+
+
+if __name__ == "__main__":
+  absltest.main()

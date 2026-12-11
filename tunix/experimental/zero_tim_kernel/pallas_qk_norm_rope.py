@@ -67,9 +67,10 @@ def rope_tables(
   padded to a multiple of `TABLE_PAD_ROWS = 64` rows before evaluating `sin` /
   `cos`. Measured necessary on TPU v5p: without this 64-row padding, XLA's VPU
   lowering of `sin` / `cos` differs between `T=1` decode and `T=256` prefill
-  (`124 / 128` decode logprobs drift in P2 acceptance; `max |diff| = 3.11e-2`,
-  `3.1%` bitwise-exact in production-vocab regime 1a). Every layer calls this
-  with the same positions, so XLA computes the tables once.
+  (`124 / 128` decode logprobs drift in full-vocab TPU acceptance;
+  `max |diff| = 3.11e-2`, `3.1%` bitwise-exact in production-vocab regime 1a).
+  Every layer calls this with the same positions, so XLA computes the tables
+  once.
 
   Args:
     positions: Token positions of any shape (flattened row-major to `R`).

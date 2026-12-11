@@ -543,6 +543,11 @@ class RaidenHandler(weight_sync.WeightSyncHandler):
     """
     return self._transport.transfers_from_staged_copy
 
+  @property
+  def accepts_destination_superset(self) -> bool:
+    """True: Raiden schedules strictly from registered source variables."""
+    return True
+
   def register_work_unit(self, metadata: weight_sync.WorkUnitMetadata) -> None:
     self._transport.register_work_unit(metadata)
 

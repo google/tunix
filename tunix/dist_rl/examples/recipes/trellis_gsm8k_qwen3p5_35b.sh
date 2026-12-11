@@ -15,8 +15,8 @@
 # ==============================================================================
 # Trellis Multi-Host Distributed RL Recipe: Qwen3.5-35B-A3B on GSM8K (GKE)
 # ==============================================================================
-# Layered on `../math_gsm8k_dist/k8s_launcher.sh`
-# (`../math_gsm8k_dist/gsm8k.yaml` + the GKE cluster overrides; sequence
+# Layered on `../../../examples/rl/math_gsm8k/k8s_launcher.sh`
+# (`../../../examples/rl/math_gsm8k/gsm8k.yaml` + the GKE cluster overrides; sequence
 # lengths come from `gsm8k.yaml`).
 # Architecture:
 # - Trainer: MaxText on Pathways (TPU v5p 2x2x2, 8 chips across 2 hosts)
@@ -31,7 +31,7 @@ set -Eeuo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-exec "${DIR}/../math_gsm8k_dist/k8s_launcher.sh" \
+exec "${DIR}/../../../examples/rl/math_gsm8k/k8s_launcher.sh" \
   model_config.model_name="Qwen3.5-35B-A3B" \
   model_config.model_id="Qwen/Qwen3.5-35B-A3B" \
   tokenizer_config.tokenizer_path="Qwen/Qwen3.5-35B-A3B" \

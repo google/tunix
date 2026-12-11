@@ -16,7 +16,7 @@
 # Distributed RL Recipe: Qwen3-0.6B on OpenMathInstruct-2 (TPU v7x, 64 chips)
 # ==============================================================================
 # High-throughput strict on-policy GRPO recipe (<40s/step) on Ironwood TPU v7x
-# layered on `../openmath_dist/k8s_launcher.sh` (`../openmath_dist/openmath.yaml`):
+# layered on `../../../examples/rl/openmath/k8s_launcher.sh` (`../../../examples/rl/openmath/openmath.yaml`):
 # - Trainer: MaxText on Pathways (`tpu7x:2x2x4`, 16 chips / 32 devices, FSDP=16,
 #   intra-chip TP=2) with 26624-token sequence packing
 #   (`train_micro_batch_size=16`), Tokamax Splash Attention (1024-token tiles +
@@ -39,7 +39,7 @@ set -Eeuo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly DIR
 
-exec "${DIR}/../openmath_dist/k8s_launcher.sh" \
+exec "${DIR}/../../../examples/rl/openmath/k8s_launcher.sh" \
   cluster_config.k8s.service_account="xpk-sa" \
   cluster_config.k8s.priority_class="high" \
   cluster_config.k8s.use_dynamic_slicing=true \

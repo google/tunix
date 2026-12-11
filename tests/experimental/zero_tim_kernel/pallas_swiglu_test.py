@@ -13,7 +13,6 @@
 # limitations under the License.
 """Tests for `pallas_swiglu` (CPU, Pallas interpret mode)."""
 
-import os
 from unittest import mock
 
 from absl.testing import absltest
@@ -21,7 +20,6 @@ from absl.testing import parameterized
 from jax.experimental import pallas as pl
 import jax.numpy as jnp
 import numpy as np
-from tunix.experimental.zero_tim_kernel import pallas_matmul
 from tunix.experimental.zero_tim_kernel import pallas_swiglu
 from tunix.experimental.zero_tim_kernel import test_utils
 
@@ -85,9 +83,6 @@ class SwigluTest(parameterized.TestCase):
     self.assertEqual(out.shape, (16, 1216))
     expected = pallas_swiglu.canonical_swiglu(gate, up)
     test_utils.assert_bitwise_equal(out, expected)
-    with mock.patch.dict(os.environ, {pallas_matmul.INPUT_FUSION_ENV: "1"}):
-      fused = pallas_swiglu.swiglu(gate, up, interpret=True)
-    test_utils.assert_bitwise_equal(fused, out)
 
   @parameterized.named_parameters(
       ("shape_mismatch", (128, 256), (128, 512)),

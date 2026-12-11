@@ -25,7 +25,7 @@ from tunix.experimental.zero_tim_kernel import test_utils
 from tunix.experimental.zero_tim_kernel.bench.qwen3.op_bench import op_bench_lib as lib
 from tunix.experimental.zero_tim_kernel.bench.qwen3.op_bench import specs_head
 
-# 8: padded row bucket; 300: > FIXED_M = 256, the chunked `lax.map` head.
+# 8: padded row bucket; 300: > FIXED_M = 256, the large-M wide-tile head.
 _MS = (8, 300)
 # Normwise relative errors (max |a - b| / max |b|).
 _FWD_RTOL = 2e-2

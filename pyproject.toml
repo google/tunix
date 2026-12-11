@@ -140,7 +140,8 @@ minimum-version = "build-system.requires"
 build-dir = "build/{wheel_tag}"
 wheel.packages = ["tunix"]
 wheel.py-api = "cp312"
-sdist.exclude = ["/.gemini", "/.github", "/docs", "/examples", "/scripts", "/tests"]
+wheel.exclude = ["tunix/**/*.ipynb"]
+sdist.exclude = ["/.gemini", "/.github", "/docs", "/examples", "/scripts", "/tests", "/tunix/**/*.ipynb"]
 editable.mode = "inplace"
 
 [tool.cibuildwheel]
@@ -192,5 +193,5 @@ intentional_forks = [
   ["generate/sampler.py", "rl/rollout/vanilla_sampler.py"],
   ["models/*/model.py", "models/*/model.py"],
   ["models/*/params*.py", "models/*/params*.py"],
-  ["dist_rl/examples/*", "experimental/examples/*"],
+  ["examples/rl/*", "experimental/examples/*"],
 ]

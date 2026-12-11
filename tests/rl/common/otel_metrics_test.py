@@ -540,6 +540,16 @@ class WeightSyncOtelMetricsTest(absltest.TestCase):
     )
 
 
+def _queue_depths(
+    *, raw_partial: int = 0, raw_ready: int = 0, scored: int = 0
+) -> dict[otel_registry.OrchestratorQueue, int]:
+  return {
+      "raw_partial": raw_partial,
+      "raw_ready": raw_ready,
+      "scored": scored,
+  }
+
+
 class OrchestratorOtelMetricsTest(absltest.TestCase):
 
   def setUp(self):
@@ -551,6 +561,7 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
   def test_emitter_matches_registry_specs_one_to_one(self):
     emitter = otel_metrics.OrchestratorOtelMetrics(
         mode="train",
+        queue_depths_fn=lambda: _queue_depths(scored=1),
         step_fn=lambda: 1,
         meter_provider=self.provider,
     )
@@ -577,16 +588,31 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
         },
     )
 
-  def test_observable_step_reports_live_state_until_closed(self):
+  def test_observable_instruments_report_live_state_until_closed(self):
     step_box = [0]
     emitter = otel_metrics.OrchestratorOtelMetrics(
         mode="train",
+        queue_depths_fn=lambda: {
+            "raw_partial": 1,
+            "raw_ready": 2,
+            "scored": 3,
+        },
         step_fn=lambda: step_box[0],
         meter_provider=self.provider,
     )
     self.addCleanup(emitter.close)
 
     _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            points, otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC, "queue"
+        ),
+        {
+            "raw_partial": 1.0,
+            "raw_ready": 2.0,
+            "scored": 3.0,
+        },
+    )
     self.assertEqual(
         points[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
         [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 0.0)],
@@ -602,45 +628,87 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
     emitter.close()
     emitter.close()  # Idempotent.
     _, after_close = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertNotIn(
+        otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC.name, after_close
+    )
     self.assertNotIn(otel_registry.ORCHESTRATOR_STEP_SPEC.name, after_close)
 
   def test_second_instance_on_same_provider_emits_after_first_closes(self):
     first = otel_metrics.OrchestratorOtelMetrics(
-        mode="train", step_fn=lambda: 1, meter_provider=self.provider
+        mode="train",
+        queue_depths_fn=lambda: _queue_depths(scored=1),
+        step_fn=lambda: 1,
+        meter_provider=self.provider,
     )
     first.close()
 
     second = otel_metrics.OrchestratorOtelMetrics(
-        mode="train", step_fn=lambda: 4, meter_provider=self.provider
+        mode="train",
+        queue_depths_fn=lambda: _queue_depths(scored=7),
+        step_fn=lambda: 4,
+        meter_provider=self.provider,
     )
     self.addCleanup(second.close)
 
     _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
     self.assertEqual(
+        otel_testing.points_by_attr(
+            points, otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC, "queue"
+        ),
+        {"raw_partial": 0.0, "raw_ready": 0.0, "scored": 7.0},
+    )
+    self.assertEqual(
         points[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
         [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 4.0)],
     )
 
-  def test_concurrent_open_instances_emit_per_mode_step(self):
+  def test_concurrent_open_instances_emit_per_mode_observables(self):
     train_emitter = otel_metrics.OrchestratorOtelMetrics(
-        mode="train", step_fn=lambda: 2, meter_provider=self.provider
+        mode="train",
+        queue_depths_fn=lambda: _queue_depths(scored=2),
+        step_fn=lambda: 2,
+        meter_provider=self.provider,
     )
     self.addCleanup(train_emitter.close)
     eval_emitter = otel_metrics.OrchestratorOtelMetrics(
-        mode="eval", step_fn=lambda: 5, meter_provider=self.provider
+        mode="eval",
+        queue_depths_fn=lambda: _queue_depths(scored=5),
+        step_fn=lambda: 5,
+        meter_provider=self.provider,
     )
     self.addCleanup(eval_emitter.close)
 
     _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
-    steps = {
-        a[otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE]: v
-        for a, v in points[otel_registry.ORCHESTRATOR_STEP_SPEC.name]
+    queues = {
+        (a[otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE], a["queue"]): v
+        for a, v in points[otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC.name]
     }
-    self.assertEqual(steps, {"train": 2.0, "eval": 5.0})
+    self.assertEqual(
+        queues,
+        {
+            ("train", "raw_partial"): 0.0,
+            ("train", "raw_ready"): 0.0,
+            ("train", "scored"): 2.0,
+            ("eval", "raw_partial"): 0.0,
+            ("eval", "raw_ready"): 0.0,
+            ("eval", "scored"): 5.0,
+        },
+    )
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            points,
+            otel_registry.ORCHESTRATOR_STEP_SPEC,
+            otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE,
+        ),
+        {"train": 2.0, "eval": 5.0},
+    )
 
   def test_streaming_phase_times_and_step_duration(self):
     emitter = otel_metrics.OrchestratorOtelMetrics(
-        mode="train", step_fn=lambda: 0, meter_provider=self.provider
+        mode="train",
+        step_fn=lambda: 0,
+        queue_depths_fn=_queue_depths,
+        meter_provider=self.provider,
     )
     self.addCleanup(emitter.close)
 
@@ -676,6 +744,7 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
     noop_emitter = otel_metrics.OrchestratorOtelMetrics(
         mode="train",
         step_fn=lambda: 0,
+        queue_depths_fn=_queue_depths,
         meter_provider=otel_api.NoOpMeterProvider(),
     )
     self.addCleanup(noop_emitter.close)
@@ -683,7 +752,10 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
 
     proxy_provider = otel_api._internal._ProxyMeterProvider()  # pylint: disable=protected-access
     proxy_emitter = otel_metrics.OrchestratorOtelMetrics(
-        mode="train", step_fn=lambda: 0, meter_provider=proxy_provider
+        mode="train",
+        step_fn=lambda: 0,
+        queue_depths_fn=_queue_depths,
+        meter_provider=proxy_provider,
     )
     self.addCleanup(proxy_emitter.close)
     self.assertFalse(proxy_emitter.enabled)
@@ -692,14 +764,20 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
 
     noop_proxy_provider = otel_api._internal._ProxyMeterProvider()  # pylint: disable=protected-access
     noop_proxy_emitter = otel_metrics.OrchestratorOtelMetrics(
-        mode="train", step_fn=lambda: 0, meter_provider=noop_proxy_provider
+        mode="train",
+        step_fn=lambda: 0,
+        queue_depths_fn=_queue_depths,
+        meter_provider=noop_proxy_provider,
     )
     self.addCleanup(noop_proxy_emitter.close)
     noop_proxy_provider.on_set_meter_provider(otel_api.NoOpMeterProvider())
     self.assertFalse(noop_proxy_emitter.enabled)
 
     sdk_emitter = otel_metrics.OrchestratorOtelMetrics(
-        mode="train", step_fn=lambda: 0, meter_provider=self.provider
+        mode="train",
+        step_fn=lambda: 0,
+        queue_depths_fn=_queue_depths,
+        meter_provider=self.provider,
     )
     self.addCleanup(sdk_emitter.close)
     self.assertTrue(sdk_emitter.enabled)
@@ -711,11 +789,33 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
           otel_metrics.OrchestratorOtelMetrics(
               mode=cast(Any, bad_mode),
               step_fn=lambda: 0,
+              queue_depths_fn=_queue_depths,
               meter_provider=self.provider,
           )
+    for bad_depths in (
+        {"scored": 1},
+        {"raw_partial": 0, "raw_ready": 0, "scored": 0, "bogus": 1},
+    ):
+      with self.subTest(bad_depths=bad_depths):
+        bad_emitter = otel_metrics.OrchestratorOtelMetrics(
+            mode="train",
+            step_fn=lambda: 0,
+            queue_depths_fn=lambda d=bad_depths: cast(Any, d),
+            meter_provider=self.provider,
+        )
+        self.addCleanup(bad_emitter.close)
+        with self.assertRaisesRegex(
+            ValueError, "Expected orchestrator queue keys"
+        ):
+          list(bad_emitter._emit_queue_groups(otel_api.Observation))
+        _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+        self.assertNotIn(
+            otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC.name, points
+        )
+        bad_emitter.close()
     with mock.patch.object(otel_metrics, "otel_api", None):
       noop = otel_metrics.OrchestratorOtelMetrics(
-          mode="train", step_fn=lambda: 0
+          mode="train", step_fn=lambda: 0, queue_depths_fn=_queue_depths
       )
       self.assertFalse(noop.enabled)
       noop.record_phase_time("packing", 0.1)

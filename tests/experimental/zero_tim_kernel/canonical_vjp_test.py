@@ -13,7 +13,6 @@
 # limitations under the License.
 """Tests for canonical_vjp (CPU, Pallas interpret mode)."""
 
-import os
 from unittest import mock
 
 from absl.testing import absltest
@@ -104,10 +103,6 @@ class CoatTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    patcher = mock.patch.dict(os.environ)
-    patcher.start()
-    self.addCleanup(patcher.stop)
-    os.environ.pop(canonical_vjp.PLAIN_VJP_ENV, None)
     self.contract = model_contracts.get_contract("qwen8b")
     rng = np.random.default_rng(2)
     self.x = test_utils.random_bf16(rng, (16, 512))
@@ -118,21 +113,11 @@ class CoatTest(parameterized.TestCase):
   def _pallas_forward(self, a, b):
     return padded_matmul.matmul(a, b, contract=self.contract, interpret=True)
 
-  def test_plain_env_parsing(self):
-    self.assertTrue(canonical_vjp.plain_matmul_vjp_enabled())
-    os.environ[canonical_vjp.PLAIN_VJP_ENV] = "0"
-    self.assertFalse(canonical_vjp.plain_matmul_vjp_enabled())
-    os.environ[canonical_vjp.PLAIN_VJP_ENV] = "yes"
-    with self.assertRaises(ValueError):
-      canonical_vjp.plain_matmul_vjp_enabled()
-
   def test_matmul_primal_is_the_forward_verbatim(self):
-    coat = canonical_vjp.matmul(
-        self.x, self.y, forward=self._pallas_forward, contract=self.contract
-    )
+    coat = canonical_vjp.matmul(self.x, self.y, forward=self._pallas_forward)
     test_utils.assert_bitwise_equal(coat, self._pallas_forward(self.x, self.y))
 
-  def test_matmul_default_pullback_is_the_plain_dot_transpose(self):
+  def test_matmul_pullback_is_the_plain_dot_transpose(self):
     grads = _grads(
         lambda a, b: canonical_vjp.matmul(a, b, forward=self._pallas_forward),
         self.cotangent,
@@ -144,18 +129,7 @@ class CoatTest(parameterized.TestCase):
     )
     for grad, want in zip(grads, expected):
       test_utils.assert_bitwise_equal(grad, want)
-
-  def test_matmul_replica_pullback(self):
-    os.environ[canonical_vjp.PLAIN_VJP_ENV] = "0"
-    grads = _grads(
-        lambda a, b: canonical_vjp.matmul(
-            a, b, forward=self._pallas_forward, contract=self.contract
-        ),
-        self.cotangent,
-        self.x,
-        self.y,
-    )
-    expected = _grads(
+    replica = _grads(
         lambda a, b: canonical_vjp.canonical_matmul(
             a, b, contract=self.contract
         ),
@@ -163,32 +137,12 @@ class CoatTest(parameterized.TestCase):
         self.x,
         self.y,
     )
-    for grad, want in zip(grads, expected):
-      test_utils.assert_bitwise_equal(grad, want)
-    # Both pullbacks compute the same gradient up to summation order.
-    os.environ[canonical_vjp.PLAIN_VJP_ENV] = "1"
-    plain = _grads(
-        lambda a, b: canonical_vjp.matmul(a, b, forward=self._pallas_forward),
-        self.cotangent,
-        self.x,
-        self.y,
-    )
-    for grad, want in zip(plain, expected):
+    for grad, want in zip(grads, replica):
       np.testing.assert_allclose(
           test_utils.as_f32(grad),
           test_utils.as_f32(want),
           rtol=2e-2,
           atol=2e-2,
-      )
-
-  def test_replica_pullback_requires_a_contract(self):
-    os.environ[canonical_vjp.PLAIN_VJP_ENV] = "0"
-    with self.assertRaisesRegex(ValueError, "contract"):
-      _grads(
-          lambda a, b: canonical_vjp.matmul(a, b, forward=self._pallas_forward),
-          self.cotangent,
-          self.x,
-          self.y,
       )
 
   def test_swiglu_pullback_is_the_canonical_replica(self):
@@ -309,117 +263,114 @@ class CoatTest(parameterized.TestCase):
     self.assertGreater(replica_large - replica_small, 50)
 
     # Every norm coat's backward jaxpr size is independent of F.
-    with mock.patch.dict(os.environ, {canonical_vjp.PLAIN_VJP_ENV: "1"}):
-      self.assertEqual(
-          _bwd_eqns(
-              lambda a, w: canonical_vjp.rmsnorm(
-                  a, w, epsilon=_EPS, forward=lambda a_, _: jnp.zeros_like(a_)
-              ),
-              small_x,
-              small_g,
-          ),
-          _bwd_eqns(
-              lambda a, w: canonical_vjp.rmsnorm(
-                  a, w, epsilon=_EPS, forward=lambda a_, _: jnp.zeros_like(a_)
-              ),
-              large_x,
-              large_g,
-          ),
-      )
-      self.assertEqual(
-          _bwd_eqns(
-              lambda a, g, w: canonical_vjp.norm_matmul(
-                  a,
-                  g,
-                  w,
-                  epsilon=_EPS,
-                  forward=lambda a_, _, w_: jnp.zeros(
-                      (a_.shape[0], w_.shape[1]), jnp.bfloat16
-                  ),
-              ),
-              small_x,
-              small_g,
-              small_w,
-          ),
-          _bwd_eqns(
-              lambda a, g, w: canonical_vjp.norm_matmul(
-                  a,
-                  g,
-                  w,
-                  epsilon=_EPS,
-                  forward=lambda a_, _, w_: jnp.zeros(
-                      (a_.shape[0], w_.shape[1]), jnp.bfloat16
-                  ),
-              ),
-              large_x,
-              large_g,
-              large_w,
-          ),
-      )
-      self.assertEqual(
-          _bwd_eqns(
-              lambda a, g, w: canonical_vjp.fused_norm_matmul(
-                  a,
-                  g,
-                  (w,),
-                  norm_eps=_EPS,
-                  contract=self.contract,
-                  interpret=False,
-              ),
-              small_x,
-              small_g,
-              small_w,
-          ),
-          _bwd_eqns(
-              lambda a, g, w: canonical_vjp.fused_norm_matmul(
-                  a,
-                  g,
-                  (w,),
-                  norm_eps=_EPS,
-                  contract=self.contract,
-                  interpret=False,
-              ),
-              large_x,
-              large_g,
-              large_w,
-          ),
-      )
-      self.assertEqual(
-          _bwd_eqns(
-              lambda a, g, wg, wu: canonical_vjp.fused_gate_up_swiglu(
-                  a,
-                  wg,
-                  wu,
-                  gamma=g,
-                  norm_eps=_EPS,
-                  contract=self.contract,
-                  interpret=False,
-              ),
-              small_x,
-              small_g,
-              small_w,
-              small_w,
-          ),
-          _bwd_eqns(
-              lambda a, g, wg, wu: canonical_vjp.fused_gate_up_swiglu(
-                  a,
-                  wg,
-                  wu,
-                  gamma=g,
-                  norm_eps=_EPS,
-                  contract=self.contract,
-                  interpret=False,
-              ),
-              large_x,
-              large_g,
-              large_w,
-              large_w,
-          ),
-      )
+    self.assertEqual(
+        _bwd_eqns(
+            lambda a, w: canonical_vjp.rmsnorm(
+                a, w, epsilon=_EPS, forward=lambda a_, _: jnp.zeros_like(a_)
+            ),
+            small_x,
+            small_g,
+        ),
+        _bwd_eqns(
+            lambda a, w: canonical_vjp.rmsnorm(
+                a, w, epsilon=_EPS, forward=lambda a_, _: jnp.zeros_like(a_)
+            ),
+            large_x,
+            large_g,
+        ),
+    )
+    self.assertEqual(
+        _bwd_eqns(
+            lambda a, g, w: canonical_vjp.norm_matmul(
+                a,
+                g,
+                w,
+                epsilon=_EPS,
+                forward=lambda a_, _, w_: jnp.zeros(
+                    (a_.shape[0], w_.shape[1]), jnp.bfloat16
+                ),
+            ),
+            small_x,
+            small_g,
+            small_w,
+        ),
+        _bwd_eqns(
+            lambda a, g, w: canonical_vjp.norm_matmul(
+                a,
+                g,
+                w,
+                epsilon=_EPS,
+                forward=lambda a_, _, w_: jnp.zeros(
+                    (a_.shape[0], w_.shape[1]), jnp.bfloat16
+                ),
+            ),
+            large_x,
+            large_g,
+            large_w,
+        ),
+    )
+    self.assertEqual(
+        _bwd_eqns(
+            lambda a, g, w: canonical_vjp.fused_norm_matmul(
+                a,
+                g,
+                (w,),
+                norm_eps=_EPS,
+                contract=self.contract,
+                interpret=False,
+            ),
+            small_x,
+            small_g,
+            small_w,
+        ),
+        _bwd_eqns(
+            lambda a, g, w: canonical_vjp.fused_norm_matmul(
+                a,
+                g,
+                (w,),
+                norm_eps=_EPS,
+                contract=self.contract,
+                interpret=False,
+            ),
+            large_x,
+            large_g,
+            large_w,
+        ),
+    )
+    self.assertEqual(
+        _bwd_eqns(
+            lambda a, g, wg, wu: canonical_vjp.fused_gate_up_swiglu(
+                a,
+                wg,
+                wu,
+                gamma=g,
+                norm_eps=_EPS,
+                contract=self.contract,
+                interpret=False,
+            ),
+            small_x,
+            small_g,
+            small_w,
+            small_w,
+        ),
+        _bwd_eqns(
+            lambda a, g, wg, wu: canonical_vjp.fused_gate_up_swiglu(
+                a,
+                wg,
+                wu,
+                gamma=g,
+                norm_eps=_EPS,
+                contract=self.contract,
+                interpret=False,
+            ),
+            large_x,
+            large_g,
+            large_w,
+            large_w,
+        ),
+    )
 
-  @parameterized.parameters("1", "0")
-  def test_norm_matmul_pullback(self, plain):
-    os.environ[canonical_vjp.PLAIN_VJP_ENV] = plain
+  def test_norm_matmul_pullback(self):
     rng = np.random.default_rng(5)
     x = test_utils.random_bf16(rng, (128, 512))
     cotangent = jnp.asarray(rng.standard_normal((128, 256)), jnp.float32)
@@ -430,19 +381,14 @@ class CoatTest(parameterized.TestCase):
       )
 
     def coat(a, g, b):
-      return canonical_vjp.norm_matmul(
-          a, g, b, epsilon=_EPS, forward=forward, contract=self.contract
-      )
+      return canonical_vjp.norm_matmul(a, g, b, epsilon=_EPS, forward=forward)
 
     test_utils.assert_bitwise_equal(
         coat(x, self.gamma, self.y), forward(x, self.gamma, self.y)
     )
 
     def reference(a, g, b):
-      normed = _norm_vjp_reference(a, g)
-      if plain == "1":
-        return canonical_vjp.plain_matmul(normed, b)
-      return canonical_vjp.canonical_matmul(normed, b, contract=self.contract)
+      return canonical_vjp.plain_matmul(_norm_vjp_reference(a, g), b)
 
     grads = _grads(coat, cotangent, x, self.gamma, self.y)
     expected = _grads(reference, cotangent, x, self.gamma, self.y)
@@ -454,9 +400,7 @@ class CoatTest(parameterized.TestCase):
           atol=1e-2,
       )
 
-  @parameterized.parameters("1", "0")
-  def test_fused_matmul_and_fused_norm_matmul(self, plain):
-    os.environ[canonical_vjp.PLAIN_VJP_ENV] = plain
+  def test_fused_matmul_and_fused_norm_matmul(self):
     rng = np.random.default_rng(6)
     x = test_utils.random_bf16(rng, (12, 512))
     w1 = test_utils.random_bf16(rng, (512, 256), scale=0.05)
@@ -476,9 +420,7 @@ class CoatTest(parameterized.TestCase):
 
     def fused_mm_ref(a, b1, b2):
       w_cat = jnp.concatenate((b1, b2), axis=1)
-      if plain == "1":
-        return canonical_vjp.plain_matmul(a, w_cat)
-      return canonical_vjp.canonical_matmul(a, w_cat, contract=self.contract)
+      return canonical_vjp.plain_matmul(a, w_cat)
 
     dx_mm, dw1_mm, dw2_mm = _grads(
         lambda a, b1, b2: canonical_vjp.fused_matmul(
@@ -534,6 +476,123 @@ class CoatTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(dw1, dw1_ref)
     test_utils.assert_bitwise_equal(dw2, dw2_ref)
 
+  @parameterized.named_parameters(
+      ("train_parts", 1024, (512, 256), "canon_norm_matmul_parts2_"),
+      (
+          "decode_parts_ng2",
+          12,
+          (512, 256),
+          "canon_norm_matmul_parts2_bm16_bn384_ng2_",
+      ),
+      (
+          "unaligned_fallback",
+          12,
+          (256, 128),
+          "canon_norm_matmul_bm16_",
+      ),
+      # n_total=768 == n_padded and n_groups=2, but 384 % (2 * 128) != 0,
+      # exercising the per-part width alignment guard.
+      (
+          "part_alignment_fallback",
+          12,
+          (384, 384),
+          "canon_norm_matmul_bm16_",
+      ),
+  )
+  def test_fused_norm_matmul_split(self, m, widths, want_kernel_prefix):
+    rng = np.random.default_rng(16)
+    x = test_utils.random_bf16(rng, (m, 512))
+    w1 = test_utils.random_bf16(rng, (512, widths[0]), scale=0.05)
+    w2 = test_utils.random_bf16(rng, (512, widths[1]), scale=0.05)
+    cot = jnp.asarray(rng.standard_normal((m, sum(widths))), jnp.float32)
+
+    def split(a, g, b1, b2):
+      return jnp.concatenate(
+          canonical_vjp.fused_norm_matmul_split(
+              a,
+              g,
+              (b1, b2),
+              norm_eps=_EPS,
+              contract=self.contract,
+              interpret=True,
+          ),
+          axis=1,
+      )
+
+    def fused(a, g, b1, b2):
+      return canonical_vjp.fused_norm_matmul(
+          a,
+          g,
+          (b1, b2),
+          norm_eps=_EPS,
+          contract=self.contract,
+          interpret=True,
+      )
+
+    def part_ref(a, g, b1, b2):
+      h = _norm_vjp_reference(a, g)
+      return jnp.concatenate(
+          (
+              canonical_vjp.plain_matmul(h, b1),
+              canonical_vjp.plain_matmul(h, b2),
+          ),
+          axis=1,
+      )
+
+    args = (x, self.gamma, w1, w2)
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      got_out = split(*args)
+    self.assertLen(spy.call_args_list, 1)
+    kernel_name = spy.call_args_list[0].kwargs["name"]
+    self.assertTrue(
+        kernel_name.startswith(want_kernel_prefix),
+        f"{kernel_name!r} does not start with {want_kernel_prefix!r}",
+    )
+    if want_kernel_prefix == "canon_norm_matmul_parts2_":
+      self.assertNotIn("_ng", kernel_name)
+    test_utils.assert_bitwise_equal(got_out, fused(*args))
+    with jax.checking_leaks():
+      got = _grads(split, cot, *args)
+      want = _grads(part_ref, cot, *args)
+    for g_got, g_want in zip(got, want):
+      test_utils.assert_bitwise_equal(g_got, g_want)
+
+  def test_fused_norm_matmul_split_bk64_falls_back(self):
+    # Custom block_k=64 (not a multiple of 128) must fall back to concatenated
+    # norm_matmul rather than raising inside norm_matmul_parts.
+    bk64_contract = model_contracts.ModelContract(
+        name="test_bk64",
+        block_m=128,
+        block_n=256,
+        block_k=64,
+    )
+    rng = np.random.default_rng(17)
+    x = test_utils.random_bf16(rng, (16, 512))
+    w1 = test_utils.random_bf16(rng, (512, 512), scale=0.05)
+    w2 = test_utils.random_bf16(rng, (512, 256), scale=0.05)
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      outs = canonical_vjp.fused_norm_matmul_split(
+          x,
+          self.gamma,
+          (w1, w2),
+          norm_eps=_EPS,
+          contract=bk64_contract,
+          interpret=True,
+      )
+    self.assertLen(spy.call_args_list, 1)
+    self.assertTrue(
+        spy.call_args_list[0].kwargs["name"].startswith("canon_norm_matmul_bm")
+    )
+    want = canonical_vjp.fused_norm_matmul(
+        x,
+        self.gamma,
+        (w1, w2),
+        norm_eps=_EPS,
+        contract=bk64_contract,
+        interpret=True,
+    )
+    test_utils.assert_bitwise_equal(jnp.concatenate(outs, axis=1), want)
+
   def test_fused_ops_validate_inputs_and_wide_n_padding(self):
     qwen4b = model_contracts.get_contract("qwen4b")
     rng = np.random.default_rng(7)
@@ -580,6 +639,7 @@ class CoatTest(parameterized.TestCase):
         jax.eval_shape(fn, *args)
       self.assertLen(spy.call_args_list, 1)
       call = spy.call_args_list[0]
+      self.assertTrue(call.kwargs["compiler_params"].shape_invariant_numerics)
       return (
           call.kwargs["name"],
           tuple(call.kwargs["grid_spec"].grid),
@@ -612,6 +672,62 @@ class CoatTest(parameterized.TestCase):
     self.assertIn("_bm8_bn768_gn768_bk256x4", name)
     self.assertEqual(grid, (1, 2, 4))
     self.assertIsNone(vmem)
+
+    # fused_norm_matmul_split Qwen3-8B TP=4 QKV (1024, 256, 256):
+    # train (M=4096) raises scoped VMEM with n_groups=1; decode (M=8) uses
+    # n_groups=2 across both TensorCores with default VMEM.
+    w_q = jax.ShapeDtypeStruct((4096, 1024), jnp.bfloat16)
+    w_kv = jax.ShapeDtypeStruct((4096, 256), jnp.bfloat16)
+    name, grid, vmem = _trace(
+        lambda a, g, wq, wk, wv: canonical_vjp.fused_norm_matmul_split(
+            a, g, (wq, wk, wv), norm_eps=_EPS, contract=qwen8b, interpret=True
+        ),
+        jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16),
+        gamma,
+        w_q,
+        w_kv,
+        w_kv,
+    )
+    self.assertEqual(name, "canon_norm_matmul_parts3_bm512_bn512_bk256x4_f4096")
+    self.assertEqual(grid, (8, 1, 4))
+    self.assertEqual(vmem, v5p_vmem_limit)
+
+    name, grid, vmem = _trace(
+        lambda a, g, wq, wk, wv: canonical_vjp.fused_norm_matmul_split(
+            a, g, (wq, wk, wv), norm_eps=_EPS, contract=qwen8b, interpret=True
+        ),
+        jax.ShapeDtypeStruct((8, 4096), jnp.bfloat16),
+        gamma,
+        w_q,
+        w_kv,
+        w_kv,
+    )
+    self.assertEqual(
+        name, "canon_norm_matmul_parts3_bm8_bn768_ng2_bk256x4_f4096"
+    )
+    self.assertEqual(grid, (1, 2, 4))
+    self.assertIsNone(vmem)
+
+    # Non-default contract block_k=128 (qwen4b) is forwarded to
+    # norm_matmul_parts rather than falling back to the kernel's bk=256 default.
+    qwen4b = model_contracts.get_contract("qwen4b")
+    gamma_4b = jax.ShapeDtypeStruct((2560,), jnp.bfloat16)
+    w_q_4b = jax.ShapeDtypeStruct((2560, 1024), jnp.bfloat16)
+    w_kv_4b = jax.ShapeDtypeStruct((2560, 256), jnp.bfloat16)
+    name, grid, _ = _trace(
+        lambda a, g, wq, wk, wv: canonical_vjp.fused_norm_matmul_split(
+            a, g, (wq, wk, wv), norm_eps=_EPS, contract=qwen4b, interpret=True
+        ),
+        jax.ShapeDtypeStruct((4096, 2560), jnp.bfloat16),
+        gamma_4b,
+        w_q_4b,
+        w_kv_4b,
+        w_kv_4b,
+    )
+    self.assertEqual(
+        name, "canon_norm_matmul_parts3_bm512_bn512_bk128x4_f2560"
+    )
+    self.assertEqual(grid, (8, 1, 5))
 
     # fused_gate_up_swiglu primal (emit=False, with norm): GN=3072 fits VMEM.
     x_train = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)

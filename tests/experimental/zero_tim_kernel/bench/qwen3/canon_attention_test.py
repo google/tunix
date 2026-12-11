@@ -24,6 +24,7 @@ from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.experimental.zero_tim_kernel import model_contracts
 from tunix.experimental.zero_tim_kernel import test_utils
 from tunix.experimental.zero_tim_kernel.bench.qwen3 import canon_attention
 
@@ -90,7 +91,7 @@ def _dense_ref_attention(
 
 
 def _core(
-    mask, *, bwd=None, fwd=None, kv_block_size=512, d=_D
+    mask, *, fwd=None, kv_block_size=512, d=_D
 ) -> Callable[..., jax.Array]:
   scale = 1.0 / np.sqrt(d)
   return lambda q, k, v: canon_attention.attention_core(
@@ -101,7 +102,6 @@ def _core(
       scale=scale,
       kv_block_size=kv_block_size,
       interpret=_interpret(),
-      bwd=bwd,
       fwd=fwd,
   )
 
@@ -129,8 +129,8 @@ def _vjp(fn, q, k, v, do):
   return (out, *pullback(do))
 
 
-def _grads(mask, q, k, v, do, *, bwd=None, fwd=None, kv_block_size=512):
-  fn = _core(mask, bwd=bwd, fwd=fwd, kv_block_size=kv_block_size, d=q.shape[-1])
+def _grads(mask, q, k, v, do, *, fwd=None, kv_block_size=512):
+  fn = _core(mask, fwd=fwd, kv_block_size=kv_block_size, d=q.shape[-1])
   return _vjp(fn, q, k, v, do)
 
 
@@ -190,7 +190,7 @@ class CanonAttentionTest(parameterized.TestCase):
     mask = _causal_mask(b, t, s)
     expected, m_p, l_p = _forward(mask, kv_block_size=kv_block_size)(q, k, v)
     self.assertEqual(expected.shape, (b, kh, g, t, _D))
-    tp = canon_attention.round_up(t, canon_attention.FWD_QUERY_BLOCK)
+    tp = model_contracts.round_up(t, canon_attention.FWD_QUERY_BLOCK)
     self.assertEqual(m_p.shape, (b, kh, g, tp))
     self.assertEqual(l_p.shape, (b, kh, g, tp))
     out = jax.jit(_core(mask, kv_block_size=kv_block_size))(q, k, v)
@@ -302,7 +302,7 @@ class CanonAttentionTest(parameterized.TestCase):
     np.testing.assert_array_equal(dv[:, :, 256:, :], 0.0)
 
   def test_pallas_bwd_under_checkpoint(self):
-    """`jax.checkpoint` (CHECKPOINT_ATTN_CORE / Remat=BLOCK) around the op."""
+    """`jax.checkpoint` (Remat=BLOCK) around the op."""
     b, kh, g, t, s = 1, 2, 2, 64, 64
     rng = np.random.default_rng(6)
     q, k, v, do = _inputs(rng, b, kh, g, t, s)
@@ -325,8 +325,6 @@ class CanonAttentionTest(parameterized.TestCase):
     rng = np.random.default_rng(7)
     q, k, v, do = _inputs(rng, b, kh, g, t, s)
     mask = _causal_mask(b, t, s)
-    with self.assertRaisesRegex(ValueError, 'unknown attention backward'):
-      canon_attention.attention_core(q, k, v, mask, scale=0.125, bwd='nope')
     with self.assertRaisesRegex(ValueError, 'unknown attention forward'):
       canon_attention.attention_core(q, k, v, mask, scale=0.125, fwd='nope')
     with self.assertRaisesRegex(ValueError, 'multiple of 128'):

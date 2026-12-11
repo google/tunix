@@ -31,7 +31,9 @@ from tunix.deployment.nodes import orchestrator
 
 # The recipe that the benchmark's distributed stack runs, relative to
 # `launcher_testing.EXAMPLES_DIR`.
-_GEMMA4_RECIPE = "recipes/benchmark_frozenlake_gemma4_e2b.sh"
+_GEMMA4_RECIPE = (
+    "../../dist_rl/examples/recipes/benchmark_frozenlake_gemma4_e2b.sh"
+)
 
 
 def _load_workload() -> types.ModuleType:

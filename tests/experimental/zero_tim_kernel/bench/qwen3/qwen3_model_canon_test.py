@@ -41,8 +41,8 @@ from tunix.models.qwen3 import model as qwen3_stock
 
 def setUpModule():
   test_utils.configure_cpu(num_devices=4)
-  # B2 diagnostics (TPU target only): XLA writes the optimized HLO and buffer
-  # assignment of the `jit_hbmdump_*` perf programs compiled by
+  # HBM attribution diagnostics (TPU target only): XLA writes the optimized HLO
+  # and buffer assignment of the `jit_hbmdump_*` perf programs compiled by
   # `qwen3_canon_benchmark._dump_compiled_program` into the test outputs.
   dump_root = os.environ.get('TEST_UNDECLARED_OUTPUTS_DIR')
   if qwen3_canon_benchmark.hbm_dump_enabled() and dump_root:
@@ -949,94 +949,6 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(prompt_lps, prefill_full[:, :4])
     test_utils.assert_bitwise_equal(decode_lps, prefill_full[:, 4:])
 
-  @parameterized.named_parameters(
-      (
-          'vocab_parallel_logsoftmax',
-          'VOCAB_PARALLEL_LOGSOFTMAX',
-          False,
-          1e-3,
-          {},
-      ),
-      ('checkpoint_attn_core', 'CHECKPOINT_ATTN_CORE', False, 1e-3, {}),
-      (
-          'rope_fuse_qk',
-          'ROPE_FUSE_QK',
-          False,
-          1e-3,
-          {'FUSED_QK_NORM_ROPE': False},
-      ),
-      ('swiglu_epilogue_fusion', 'SWIGLU_EPILOGUE_FUSION', False, 1e-3, {}),
-      ('fused_qk_norm_rope', 'FUSED_QK_NORM_ROPE', False, 1e-3, {}),
-      ('hard_rounding', 'HARD_ROUNDING', 0, 1e-3, {}),
-  )
-  def test_optimization_switch_is_forward_bitwise_neutral_tp4(
-      self,
-      switch: str,
-      alt_value,
-      grad_rtol: float,
-      base_patches: dict[str, object],
-  ):
-    """Each HBM/latency switch changes the program, never the logprob bits.
-
-    `HARD_ROUNDING` is the rounding-point counterpart: switching every site
-    group off (`0`, the plain `astype` glue) must reproduce the default's
-    `reduce_precision` bits under the strict
-    `--xla_allow_excess_precision=false`
-    these tests run with. `rope_fuse_qk` patches `FUSED_QK_NORM_ROPE=False` so
-    both sides exercise `apply_rope_canonical_qk` rather than the fused kernel.
-    """
-    module = qwen3_canon
-    self.assertNotEqual(
-        getattr(module, switch), alt_value, msg=f'{switch} default'
-    )
-    tp_size = 4
-    cfg = _make_test_config(use_tied_embedding=False, tp_size=tp_size)
-    with _tp_mesh(tp_size):
-      canon = qwen3_canon.Qwen3Canon(
-          cfg,
-          rngs=nnx.Rngs(params=0),
-          canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
-      )
-      qwen3_canon.init_non_zero_mlp_weights(canon, seed=11)
-      tokens = jax.random.randint(
-          jax.random.PRNGKey(2), (2, 9), 0, cfg.vocab_size, dtype=jnp.int32
-      )
-      # The switches are read at trace time; drop the cached traces so the
-      # patched value is seen, and again afterwards so no later test reuses a
-      # program traced with the alternative value.
-      try:
-        with contextlib.ExitStack() as stack:
-          for name, value in base_patches.items():
-            stack.enter_context(mock.patch.object(module, name, value))
-          if base_patches:
-            jax.clear_caches()
-          on_prefill = qwen3_canon.score_sequence_prefill(
-              canon, tokens, use_canon_logsoftmax=True
-          )
-          on_lps, on_norm = qwen3_canon.score_sequence_fwd_bwd(
-              canon, tokens, use_canon_logsoftmax=True
-          )
-          with mock.patch.object(module, switch, alt_value):
-            jax.clear_caches()
-            off_prefill = qwen3_canon.score_sequence_prefill(
-                canon, tokens, use_canon_logsoftmax=True
-            )
-            off_lps, off_norm = qwen3_canon.score_sequence_fwd_bwd(
-                canon, tokens, use_canon_logsoftmax=True
-            )
-      finally:
-        jax.clear_caches()
-    test_utils.assert_bitwise_equal(off_prefill, on_prefill)
-    test_utils.assert_bitwise_equal(off_lps, on_lps)
-    # The backward programs differ (local vs gathered VJP, remat vs stored
-    # activations, Pallas flash backward vs its dense XLA form) and may round
-    # differently; the flash backwards round their MXU operands to bf16 like
-    # the TPU does, so they get the whole-model gradient gate
-    # (`|ratio - 1| <= 0.02`). `canon_attention.ATTENTION_FWD` is deliberately
-    # not in this list: the two forwards are two contracts (different
-    # association orders), not a neutral switch (see `canon_attention_test`).
-    np.testing.assert_allclose(float(off_norm), float(on_norm), rtol=grad_rtol)
-
   @parameterized.named_parameters(('gather', None), ('scatter', 0))
   def test_virtual_tp_shards_sum_is_tp_invariant(self, scatter_min_m):
     """`VIRTUAL_TP_SHARDS=4`: TP=1/2/4 contract-parallel sums are bitwise equal.
@@ -1199,7 +1111,7 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     """`FORWARD_TP_SUM_SCATTER_MIN_M` changes the collectives, never the bits.
 
     `_forward_tp_sum_mode` picks SCATTER for contract-parallel sites with at
-    least `min_m` rows (default 4096, Step 12) and `FORWARD_TP_SUM_MODE`
+    least `min_m` rows (default 4096) and `FORWARD_TP_SUM_MODE`
     below. Under the default every `o_proj` / `down_proj` site of a `[2, 8]`
     scoring (`M=16`) is GATHER; with the threshold at 0 every site is SCATTER
     (`M=16` is divisible by TP=4, so `fixed_order_reduce` takes its
@@ -1268,21 +1180,14 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
 
   @parameterized.named_parameters(('tp4_mesh', 4), ('no_mesh', 1))
   def test_apply_rope_canonical_qk_matches_separate_calls(self, tp_size: int):
-    """D1: one q+k RoPE program is bitwise the two separate programs.
+    """One fused q+k RoPE program is bitwise identical to two separate calls.
 
-    The reference is the Step-10 glue: `apply_rope_canonical` once per tensor
-    with the 64-row padding. Checked for the merged program with the padding
-    (`ROPE_FUSE_QK`), without it (`ROPE_PAD_ROWS=None`), and for the
-    `ROPE_FUSE_QK=False` fallback, both inside a TP=4 mesh (one `shard_map`
-    over `[B, L, QH/TP + KH/TP, H]`) and without a mesh. `L=5` is not a
-    multiple of the padding so the pad / slice path is exercised.
-
-    Same-shape equality is all this test can show for `ROPE_PAD_ROWS`: on TPU
-    the padding is what keeps the `T=1` decode program bitwise the `T=L`
-    prefill program (drift regimes 1a-1c reject `None`, see the switch's
-    definition), which no per-call or CPU check can see.
+    The reference is `apply_rope_canonical` once per tensor with the 64-row
+    padding. Checked with `ROPE_PAD_ROWS=64` and `ROPE_PAD_ROWS=None`, both
+    inside a TP=4 mesh (one `shard_map` over `[B, L, QH/TP + KH/TP, H]`) and
+    without a mesh. `L=5` is not a multiple of the padding so the pad/slice
+    path is exercised.
     """
-    self.assertTrue(qwen3_canon.ROPE_FUSE_QK)
     self.assertEqual(qwen3_canon.ROPE_PAD_ROWS, 64)
     rng = np.random.default_rng(0)
     b, l, qh, kh, h = 2, 5, 8, 4, 128
@@ -1297,11 +1202,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     mesh = _tp_mesh(tp_size) if tp_size > 1 else None
     context = mesh if mesh is not None else contextlib.nullcontext()
 
-    def run(fuse_qk: bool, pad_rows: int | None):
+    def run(pad_rows: int | None):
       try:
-        with mock.patch.object(
-            qwen3_canon, 'ROPE_FUSE_QK', fuse_qk
-        ), mock.patch.object(qwen3_canon, 'ROPE_PAD_ROWS', pad_rows):
+        with mock.patch.object(qwen3_canon, 'ROPE_PAD_ROWS', pad_rows):
           jax.clear_caches()
           with context:
             q_out, k_out = jax.jit(rope_qk)(query, key, positions)
@@ -1315,322 +1218,23 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     # The rotation is not a no-op and the reference is finite.
     self.assertTrue(np.all(np.isfinite(q_ref.astype(np.float32))))
     self.assertFalse(np.array_equal(q_ref, np.asarray(query)))
-    for fuse_qk, pad_rows in ((True, 64), (True, None), (False, 64)):
-      with self.subTest(fuse_qk=fuse_qk, pad_rows=pad_rows):
-        q_out, k_out = run(fuse_qk, pad_rows)
+    for pad_rows in (64, None):
+      with self.subTest(pad_rows=pad_rows):
+        q_out, k_out = run(pad_rows)
         self.assertEqual(q_out.shape, (b, l, qh, h))
         self.assertEqual(k_out.shape, (b, l, kh, h))
         test_utils.assert_bitwise_equal(q_out, q_ref)
         test_utils.assert_bitwise_equal(k_out, k_ref)
 
-  def test_reduce_precision_glue_tpu_ab(self):
-    """Attributes the default-XLA-flag drift to the XLA-glue rounding points.
-
-    With the plain `astype` glue (`HARD_ROUNDING = 0`) and the TPU default
-    `--xla_allow_excess_precision=true` the `canon_all_enabled` forward is not
-    one program: the `B=4, T=64` prefill drifts from every other program
-    (regimes 1b / 1c / 2 non-zero) while under
-    `--xla_allow_excess_precision=false` every regime is `0.000e+00`. The
-    Pallas kernels materialize their bf16 outputs, so the suspects are the
-    `astype(bf16)` boundaries of the XLA glue, which the flag lets XLA move
-    (see `HARD_ROUNDING`). For every mask of (none, all, each single site
-    group, each complement) this runs regimes 1a-3a and a `B=4, T=64` prefill
-    / fwd+bwd scoring in one process and prints one table; the masks that
-    restore `0.000e+00` under the default flags attribute the drift, the
-    complements show whether one group suffices, and the pair `ROPE + TP_SUM`
-    (the two groups the complement rows single out) measures directly whether
-    that pair alone reproduces the strict-flag bits. Under the strict flag
-    every mask must be bitwise the unmodified program (asserted); under the
-    default flags the table is the result and only its shape is asserted.
-
-    Result on 4x v5p (TP=4, `qwen3_0p6b_2l`): under the strict flag all
-    masks share one prefill / fwd+bwd fingerprint; under the default flags
-    `ROPE + TP_SUM`, `ALL`, `ALL - RESIDUAL` and `ALL - ATTENTION` reproduce
-    exactly that fingerprint with every regime `0.000e+00`; `only TP_SUM`,
-    `only RESIDUAL`, `ALL - ROPE` and `ALL - TP_SUM` also reach zero drift but
-    with flag-dependent bits; `none`, `only ROPE` and `only ATTENTION` drift
-    (1b / 1c / 2 `max |diff|` `1.6e-02 .. 3.1e-02`, `0-6%` bitwise-equal).
-    That made `HARD_ROUNDING_ALL` the default; the harness is kept for re-runs
-    on new XLA / JAX versions.
-
-    TPU-only (the strict-flag neutrality of `HARD_ROUNDING = 0` against the
-    default is proven on CPU by the neutrality test above); runs only when
-    `ZERO_TIM_HARD_ROUNDING_AB=1` is set. `setUpModule` adds
-    `--xla_allow_excess_precision=false` for the whole process, TPU included,
-    unless `XLA_FLAGS` already sets the flag, so the default-flag table needs
-    an explicit `XLA_FLAGS=--xla_allow_excess_precision=true` in the test
-    environment; run it filtered to this method so the 11 masks stay inside
-    the runner's timeout.
-    """
-    if jax.default_backend() != 'tpu' or len(jax.devices()) < 4:
-      self.skipTest('TPU-only attribution; the neutrality check runs on CPU.')
-    if not os.environ.get('ZERO_TIM_HARD_ROUNDING_AB'):
-      self.skipTest('Set ZERO_TIM_HARD_ROUNDING_AB=1 (see docstring).')
-    strict = test_utils.EXCESS_PRECISION_FLAG in os.environ.get('XLA_FLAGS', '')
-    zero_tim = 'canon_all_enabled (Zero-TIM)'
-    all_bits = qwen3_canon.HARD_ROUNDING_ALL
-    groups = (
-        ('ROPE', qwen3_canon.HARD_ROUNDING_ROPE),
-        ('TP_SUM', qwen3_canon.HARD_ROUNDING_TP_SUM),
-        ('RESIDUAL', qwen3_canon.HARD_ROUNDING_RESIDUAL),
-    )
-    masks = [('none', 0), ('ALL', all_bits)]
-    masks += [(f'only {name}', bit) for name, bit in groups]
-    masks += [(f'ALL - {name}', all_bits & ~bit) for name, bit in groups]
-    masks += [(
-        'ROPE + TP_SUM',
-        qwen3_canon.HARD_ROUNDING_ROPE | qwen3_canon.HARD_ROUNDING_TP_SUM,
-    )]
-    tp_size = 4
-    config = qwen3_canon_benchmark.build_model_config(
-        'qwen3_0p6b_2l', tp_size=tp_size
-    )
-    tokens = jax.random.randint(
-        jax.random.PRNGKey(2026), (4, 64), 0, config.vocab_size, dtype=jnp.int32
-    )
-    diag_by_mask = {}
-    scores_by_mask = {}
-    try:
-      with mock.patch.object(qwen3_canon, 'FUSED_QK_NORM_ROPE', False):
-        for label, mask in masks:
-          with mock.patch.object(qwen3_canon, 'HARD_ROUNDING', mask):
-            jax.clear_caches()
-            diag_by_mask[label] = (
-                qwen3_canon_benchmark.run_drift_regime_diagnostics(
-                    preset='qwen3_0p6b_2l',
-                    batch_size=4,
-                    prompt_len=48,
-                    max_new_tokens=16,
-                    cache_size=128,
-                    tp_size=tp_size,
-                    configs=(zero_tim,),
-                    include_deep_stack=False,
-                )
-            )
-            with _tp_mesh(tp_size):
-              canon = qwen3_canon.Qwen3Canon(
-                  config,
-                  rngs=nnx.Rngs(params=0),
-                  canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
-              )
-              qwen3_canon.init_non_zero_mlp_weights(canon, seed=123)
-              prefill = qwen3_canon.score_sequence_prefill(
-                  canon, tokens, use_canon_logsoftmax=True
-              )
-              lps, norm = qwen3_canon.score_sequence_fwd_bwd(
-                  canon, tokens, use_canon_logsoftmax=True
-              )
-              scores_by_mask[label] = (
-                  np.asarray(prefill),
-                  np.asarray(lps),
-                  float(norm),
-              )
-              del canon
-    finally:
-      jax.clear_caches()
-
-    def cell(max_abs: float, exact_pct: float) -> str:
-      return f'`{max_abs:.1e}` ({exact_pct:.0f}%)'
-
-    def versus(a: np.ndarray, b: np.ndarray) -> str:
-      a32 = a.astype(np.float32)
-      b32 = b.astype(np.float32)
-      return cell(
-          float(np.max(np.abs(a32 - b32))),
-          100.0 * float(np.mean(a32 == b32)),
-      )
-
-    regimes = [d.regime.split('.')[0] for d in diag_by_mask['none']]
-    flags = 'strict' if strict else 'default'
-    print(
-        f'\n=== REAL TPU (TP=4) HARD ROUNDING A/B ({flags} XLA flags) ===\n',
-        flush=True,
-    )
-    print(
-        'Cells: `max |diff|` (bitwise-equal %). Regimes 1a-3a per mask;'
-        ' `prefill` / `fwd+bwd` compare the `B=4, T=64` logprobs of the mask'
-        ' against mask `none`.\n',
-        flush=True,
-    )
-    header = (
-        ['HARD_ROUNDING'] + regimes + ['prefill vs none', 'fwd+bwd vs none']
-    )
-    print('| ' + ' | '.join(header) + ' |', flush=True)
-    print('|' + ' :---: |' * len(header), flush=True)
-    base_prefill, base_lps, _ = scores_by_mask['none']
-    zero_masks = []
-    for label, _ in masks:
-      rows = diag_by_mask[label]
-      prefill, lps, _ = scores_by_mask[label]
-      cells = [cell(d.max_abs_diff, d.exact_match_pct) for d in rows]
-      cells.append(versus(prefill, base_prefill))
-      cells.append(versus(lps, base_lps))
-      print(f'| {label} | ' + ' | '.join(cells) + ' |', flush=True)
-      if all(
-          d.max_abs_diff == 0.0 and d.exact_match_pct == 100.0 for d in rows
-      ):
-        zero_masks.append(label)
-    print(
-        f'\nZero-drift masks ({flags} flags): {zero_masks or "none"}',
-        flush=True,
-    )
-    # Cross-process fingerprints (the tokens and weights are deterministic):
-    # the strict-flag run and the default-flag run of this test can be
-    # compared bit for bit through these.
-    print(
-        '\n| HARD_ROUNDING | prefill sha256[:16] | fwd+bwd sha256[:16] |'
-        ' grad norm |',
-        flush=True,
-    )
-    print('| :---: | :---: | :---: | :---: |', flush=True)
-    for label, _ in masks:
-      prefill, lps, norm = scores_by_mask[label]
-      digests = [
-          hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest()[:16]
-          for a in (prefill, lps)
-      ]
-      print(
-          f'| {label} | `{digests[0]}` | `{digests[1]}` | `{norm:.6e}` |',
-          flush=True,
-      )
-    print('\n=== END HARD ROUNDING A/B ===\n', flush=True)
-
-    for label, _ in masks:
-      rows = diag_by_mask[label]
-      self.assertLen(rows, 5, msg=label)  # regimes 1a, 1b, 1c, 2, 3a
-      self.assertSetEqual({d.config_name for d in rows}, {zero_tim}, msg=label)
-      self.assertTrue(np.all(np.isfinite(scores_by_mask[label][0])), label)
-    if strict:
-      # The strict flag pins every `astype` already, so a hard rounding point
-      # must be a no-op there: bitwise the unmodified program, zero drift.
-      for label, _ in masks:
-        prefill, lps, norm = scores_by_mask[label]
-        test_utils.assert_bitwise_equal(prefill, base_prefill)
-        test_utils.assert_bitwise_equal(lps, base_lps)
-        np.testing.assert_allclose(norm, scores_by_mask['none'][2], rtol=1e-3)
-      self.assertEqual(zero_masks, [label for label, _ in masks])
-    else:
-      # The property the default rests on: with every group pinned (and
-      # already with the two attributed groups) the forward does not depend
-      # on the flag. The rest of the table is the attribution and may move
-      # with XLA versions.
-      self.assertIn('ALL', zero_masks)
-      self.assertIn('ROPE + TP_SUM', zero_masks)
-
-  def test_rope_glue_switches_tpu_ab(self):
-    """Same-process TPU A/B of the RoPE glue switches (D1 timing, D1b gate).
-
-    Times the three baselines of the `L=8, B=4, T=256` workload under
-    (a) the Step-10 glue (`ROPE_FUSE_QK=False`, 64-row padding), (b) the
-    default merged q/k program, and (c) the merged program without padding,
-    and runs drift regimes 1a-3a for (c). The stock rows do not depend on the
-    switches and bound the run-to-run noise. `ROPE_PAD_ROWS=None` may only be
-    adopted as default if its regimes are all `0.000e+00` AND its latency is
-    not worse; the verdict is printed, the default (b) is asserted zero-drift
-    by `test_benchmark_and_ablation_suite_runs_tpu`.
-
-    Result on 4x v5p (Step 11): (a) -> (b) Sample `22.03 -> 21.32 ms`
-    (stock `14.32 / 14.31`), Code `34.23 -> 30.68 MB`; (c) would save another
-    `0.49 ms` but drifts (`1a-1c`: `max |diff| 1.6e-2 .. 3.1e-2`, `6-8%`
-    bitwise), so `ROPE_PAD_ROWS` stays 64. The harness is kept for re-runs on
-    new XLA / JAX versions and only runs when `ZERO_TIM_ROPE_AB=1` is set.
-    """
-    if jax.default_backend() != 'tpu' or len(jax.devices()) < 4:
-      self.skipTest('TPU-only timing A/B; the bitwise checks run on CPU.')
-    if not os.environ.get('ZERO_TIM_ROPE_AB'):
-      self.skipTest(
-          'Measured in Step 11 (see docstring); set ZERO_TIM_ROPE_AB=1.'
-      )
-    workload = _perf_workload('L=8, B=4, T=256 (224+32)')
-    variants = (
-        ('ROPE_FUSE_QK=False, ROPE_PAD_ROWS=64 (Step-10 glue)', False, 64),
-        ('ROPE_FUSE_QK=True, ROPE_PAD_ROWS=64 (default)', True, 64),
-        ('ROPE_FUSE_QK=True, ROPE_PAD_ROWS=None (D1b candidate)', True, None),
-    )
-    zero_tim = 'canon_all_enabled (Zero-TIM)'
-    perf_by_variant = {}
-    diag_rows = []
-    try:
-      with mock.patch.object(qwen3_canon, 'FUSED_QK_NORM_ROPE', False):
-        for label, fuse_qk, pad_rows in variants:
-          with mock.patch.object(
-              qwen3_canon, 'ROPE_FUSE_QK', fuse_qk
-          ), mock.patch.object(qwen3_canon, 'ROPE_PAD_ROWS', pad_rows):
-            jax.clear_caches()
-            perf_by_variant[label] = (
-                qwen3_canon_benchmark.run_performance_scaling_benchmark(
-                    tp_size=4,
-                    num_iters=5,
-                    workloads=(workload,),
-                    leave_one_out_workloads=(),
-                )
-            )
-            if pad_rows is None:
-              diag_rows = qwen3_canon_benchmark.run_drift_regime_diagnostics(
-                  preset='qwen3_0p6b_2l',
-                  batch_size=4,
-                  prompt_len=48,
-                  max_new_tokens=16,
-                  cache_size=128,
-                  tp_size=4,
-                  configs=(zero_tim,),
-                  include_deep_stack=False,
-              )
-    finally:
-      jax.clear_caches()
-
-    print('\n=== REAL TPU (TP=4) ROPE GLUE A/B (D1 / D1b) ===\n', flush=True)
-    for label, rows in perf_by_variant.items():
-      print(f'#### {label}\n', flush=True)
-      print(
-          qwen3_canon_benchmark.format_performance_scaling_report(rows),
-          flush=True,
-      )
-      print('', flush=True)
-    print('#### Drift regimes with ROPE_PAD_ROWS=None\n', flush=True)
-    print(
-        qwen3_canon_benchmark.format_drift_regime_report(diag_rows), flush=True
-    )
-    d1b_zero = all(
-        d.max_abs_diff == 0.0 and d.exact_match_pct == 100.0 for d in diag_rows
-    )
-    print(
-        f'\nD1b drift verdict: {"ZERO-DRIFT" if d1b_zero else "DRIFTS"}'
-        ' (adopt only if also not slower)',
-        flush=True,
-    )
-    print('\n=== END ROPE GLUE A/B ===\n', flush=True)
-
-    self.assertLen(diag_rows, 5)  # regimes 1a, 1b, 1c, 2, 3a
-    self.assertSetEqual({d.config_name for d in diag_rows}, {zero_tim})
-    for label, rows in perf_by_variant.items():
-      self.assertLen(rows, 3, msg=label)
-      self.assertEqual(rows[-1].config_name, zero_tim, msg=label)
-      for r in rows:
-        self.assertGreater(r.sample_latency_ms, 0.0, msg=f'{label}: {r}')
-        self.assertGreater(r.prefill_latency_ms, 0.0, msg=f'{label}: {r}')
-        self.assertGreater(r.fwdbwd_latency_ms, 0.0, msg=f'{label}: {r}')
-
   def test_forward_tp_sum_scatter_tpu_ab(self):
-    """Same-process TPU A/B + bitwise guard of the SCATTER default (`B=32`).
+    """Same-process TPU A/B + bitwise guard of the TP-sum schedule (`B=32`).
 
     Times `canon_all_enabled` on the `L=8, B=32, T=256` workload under (a)
-    forced GATHER (`FORWARD_TP_SUM_SCATTER_MIN_M=None`, the Step-11 program)
-    and (b) the default (SCATTER at every contract-parallel site of at least
-    4096 rows: the `B=32` prefill / Fwd+Bwd sites, `M = 7168 / 8192`; the
-    decode steps, `M=32`, stay GATHER). The stock rows of the main scaling
-    table bound the run-to-run noise. Both programs must produce bitwise
-    identical prefill and Fwd+Bwd logprobs on the TPU: the CPU test proves
-    the glue in interpret mode, but on TPU the collective form changes the
-    fusion boundaries around the bf16 rank-ordered adds, and the Zero-TIM
-    suite's `B=4, T=64` workloads never reach the threshold -- this test is
-    the only place the default's SCATTER sites are checked against GATHER.
-
-    Result on 4x v5p (Step 12): (a) -> (b) Sample `43.94 -> 41.82 ms`, Prefill
-    `14.38 -> 11.73`, Fwd+Bwd `31.64 -> 29.16` (stock `21.19 / 7.08 / 15.29`),
-    bitwise EQUAL, Code smaller in all three programs, Arena
-    `+0.03 / +0.02 / +4.00 MB` (one `[M/TP, N]` bf16 shard in Fwd+Bwd);
-    accepted as the default with the `+4 MB` as the known cost.
+    forced GATHER (`FORWARD_TP_SUM_SCATTER_MIN_M=None`) and (b) the default
+    (SCATTER at every contract-parallel site of at least 4096 rows: the
+    `B=32` prefill / Fwd+Bwd sites, `M = 7168 / 8192`; the decode steps,
+    `M=32`, stay GATHER). Both programs must produce bitwise identical
+    prefill and Fwd+Bwd logprobs on TPU.
     """
     if jax.default_backend() != 'tpu' or len(jax.devices()) < 4:
       self.skipTest('TPU-only timing A/B; the bitwise check runs on CPU.')
@@ -1642,7 +1246,7 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     workload = _perf_workload('L=8, B=32, T=256 (224+32)')
     zero_tim = 'canon_all_enabled (Zero-TIM)'
     variants = (
-        ('FORWARD_TP_SUM_SCATTER_MIN_M=None (forced GATHER, Step-11)', None),
+        ('FORWARD_TP_SUM_SCATTER_MIN_M=None (forced GATHER)', None),
         ('FORWARD_TP_SUM_SCATTER_MIN_M=4096 (default, SCATTER M>=4096)', 4096),
     )
     tp_size = 4
@@ -1737,7 +1341,7 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
       self.assertGreater(r.fwdbwd_latency_ms, 0.0, msg=f'{label}: {r}')
 
   def test_leave_one_out_b32_tpu(self):
-    """Leave-One-Out attribution of the `B=32` stock / canon gap (Step 12).
+    """Leave-One-Out attribution of the `B=32` stock / canon gap.
 
     The main scaling table shows the Zero-TIM cost growing with the batch
     (`canon / stock` Sample latency `1.50x -> 1.81x -> 2.09x` at
@@ -2045,77 +1649,6 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
               getattr(virtual[tp_size], key), getattr(virtual[4], key)
           )
 
-  def test_p2_switch_attribution_tpu(self):
-    """Same-process A/B of the P2 fusions on the `L=8, B=4` workloads.
-
-    Times `canon_all_enabled` on `L=8, B=4, T=256` with and without block
-    remat under every combination of `SWIGLU_EPILOGUE_FUSION` and
-    `FUSED_QK_NORM_ROPE` (the fused log-softmax has no switch); both off is
-    the P1 program. Prints the Sample / Fwd+Bwd latency and temp HBM per mask
-    so a regression can be attributed to one fusion instead of inferred.
-    Measurement only: nothing but the table shape is asserted.
-
-    TPU-only; runs when `ZERO_TIM_P2_AB=1` is set (8 compiles, ~4 min).
-    """
-    if jax.default_backend() != 'tpu' or len(jax.devices()) < 4:
-      self.skipTest('TPU-only attribution.')
-    if not os.environ.get('ZERO_TIM_P2_AB'):
-      self.skipTest('Set ZERO_TIM_P2_AB=1 (see docstring).')
-    zero_tim = 'canon_all_enabled (Zero-TIM)'
-    workloads = (
-        _perf_workload('L=8, B=4, T=256 (224+32)'),
-        _perf_workload('L=8, B=4, T=256 (Remat=BLOCK)'),
-    )
-    switches = (
-        'SWIGLU_EPILOGUE_FUSION',
-        'FUSED_QK_NORM_ROPE',
-    )
-    rows_by_mask = {}
-    try:
-      for mask in range(1 << len(switches)):
-        values = {s: bool(mask >> i & 1) for i, s in enumerate(switches)}
-        with contextlib.ExitStack() as stack:
-          for name, value in values.items():
-            stack.enter_context(mock.patch.object(qwen3_canon, name, value))
-          jax.clear_caches()
-          rows_by_mask[mask] = (
-              values,
-              qwen3_canon_benchmark.run_performance_scaling_benchmark(
-                  tp_size=4,
-                  num_iters=5,
-                  workloads=workloads,
-                  leave_one_out_workloads=(),
-                  configs=(zero_tim,),
-              ),
-          )
-    finally:
-      jax.clear_caches()
-
-    print('\n=== REAL TPU (TP=4) P2 SWITCH ATTRIBUTION (L=8, B=4) ===\n')
-    print(
-        '| SWIGLU_EPILOGUE | FUSED_QK_ROPE | Workload |'
-        ' Sample (ms) | Prefill (ms) | Fwd+Bwd (ms) | Sample Temp (MB) |'
-        ' Prefill Temp (MB) | Fwd+Bwd Temp (MB) |\n'
-        '| :---: | :---: | :--- | :---: | :---: | :---: | :---: |'
-        ' :---: | :---: |',
-        flush=True,
-    )
-    for mask in sorted(rows_by_mask):
-      values, rows = rows_by_mask[mask]
-      flags = ' | '.join('on' if values[s] else 'off' for s in switches)
-      for r in rows:
-        print(
-            f'| {flags} | `{r.workload}` | `{r.sample_latency_ms:.2f}` |'
-            f' `{r.prefill_latency_ms:.2f}` | `{r.fwdbwd_latency_ms:.2f}` |'
-            f' `{r.sample_temp_hbm_mb:.2f}` | `{r.prefill_temp_hbm_mb:.2f}` |'
-            f' `{r.fwdbwd_temp_hbm_mb:.2f}` |',
-            flush=True,
-        )
-    print('\n=== END P2 SWITCH ATTRIBUTION ===\n', flush=True)
-    self.assertLen(rows_by_mask, 1 << len(switches))
-    for _, rows in rows_by_mask.values():
-      self.assertLen(rows, len(workloads))
-
   def test_production_vocab_zero_tim_tpu(self):
     """Zero-TIM contract at the production vocabulary and learner row buckets.
 
@@ -2125,9 +1658,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     reach on TPU: the partial last column group of the library log-softmax
     (`151936 = 18 * 8192 + 4480`), the 1024-column neighbor halo alignment
     (`lax.ppermute`) and SMEM tail masking of `vocab_parallel_normalizer`
-    (`V/TP = 37984` at `TP=4`), the fixed LM head's `N = 37984 -> 38144`
-    column padding, and decode (`M=B`) versus prefill (`M=B*T`) rows on
-    opposite sides of the LM-head row chunking and of the
+    (`V/TP = 37984` at `TP=4`), the fixed LM head's ragged-tail column blocks,
+    and decode (`M=B`) versus prefill (`M=B*T`) rows on opposite sides of the
+    LM-head wide-tile row threshold and of the
     `FORWARD_TP_SUM_SCATTER_MIN_M=4096` threshold.
 
     Runs drift regimes 1a-3a of the four standard configurations at `B=8` and
@@ -3215,8 +2748,8 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     grad-norm ratios were `0.25x` (contract-parallel sites), `4.0x` (every
     RMSNorm gamma, the LM head's upstream) and up to `11x` (embedding) in
     exactly these configurations. The `m258` case (`B*T = 258 > 256` rows)
-    additionally covers the row-chunked LM-head VJP and the un-chunked
-    vocab-parallel log-softmax backward at more than one production bucket.
+    additionally covers the large-M wide-tile LM-head VJP and the
+    vocab-parallel log-softmax backward past one `FIXED_M` bucket.
     """
     tp_size = 4
     cfg = _make_test_config(use_tied_embedding=False, tp_size=tp_size)

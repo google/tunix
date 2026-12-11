@@ -20,6 +20,7 @@ import collections
 import contextlib
 import functools
 import inspect
+import math
 import os
 import socket
 import threading
@@ -482,6 +483,139 @@ def _use_ffi_transport() -> bool:
   return mesh.topology._is_pathways_backend_used()  # pylint: disable=protected-access
 
 
+class _PatchLayerInfo(Protocol):
+  """Structural contract for `tpu_raiden` `PatchLayerInfo`."""
+
+  @property
+  def weight_layer_index(self) -> int: ...
+
+  @property
+  def patch_layer_index(self) -> int: ...
+
+  @property
+  def capacity(self) -> int: ...
+
+  @property
+  def segment_words(self) -> int: ...
+
+
+class _DeltaSyncStatus(Protocol):
+  """Structural contract for `tpu_raiden` `DeltaSyncStatus` (`eps.delta`)."""
+
+  @property
+  def round_status(self) -> str: ...
+
+  @property
+  def device_statuses(self) -> Sequence[str]: ...
+
+  @property
+  def changed_elements(self) -> Sequence[int]: ...
+
+  @property
+  def max_segment_changed(self) -> Sequence[int]: ...
+
+
+def _select_patch_capacity(
+    name: str,
+    arr: jax.Array,
+    *,
+    capacity_fraction: float,
+    min_tensor_bytes: int,
+    bf16_capacity_fraction: float,
+    bf16_min_tensor_bytes: int,
+) -> int:
+  """Computes per-shard delta patch capacity for `arr`, or 0 if sent dense."""
+  del name
+  try:
+    bits = int(jax.dtypes.itemsize_bits(arr.dtype))
+  except ValueError:
+    return 0
+  if bits == 8 and not jnp.issubdtype(arr.dtype, jnp.bool_):
+    itemsize = 1
+    fraction = capacity_fraction
+    threshold_bytes = min_tensor_bytes
+  elif (
+      bits == 16
+      and bf16_capacity_fraction > 0.0
+      and jnp.issubdtype(arr.dtype, jnp.floating)
+  ):
+    itemsize = 2
+    fraction = bf16_capacity_fraction
+    threshold_bytes = bf16_min_tensor_bytes
+  else:
+    return 0
+  global_shape = arr.shape
+  if not global_shape or math.prod(global_shape) * itemsize < threshold_bytes:
+    return 0
+  try:
+    shard_shape = arr.sharding.shard_shape(global_shape)
+  except ValueError:
+    return 0
+  if any(s <= 0 for s in shard_shape):
+    return 0
+  shard_elements = math.prod(shard_shape)
+  return max(1, math.ceil(shard_elements * fraction))
+
+
+def make_patch_capacity_fn(
+    *,
+    capacity_fraction: float,
+    min_tensor_bytes: int = 16 * 1024 * 1024,
+    bf16_capacity_fraction: float = 0.0,
+    bf16_min_tensor_bytes: int = 16 * 1024 * 1024,
+) -> Callable[[str, jax.Array], int]:
+  """Returns a `patch_capacity_fn` for `RaidenSynchronizer`.
+
+  Selects 8-bit numeric tensors whose global byte size is at least
+  `min_tensor_bytes` and, when `bf16_capacity_fraction > 0`, 16-bit floating
+  (BF16/FP16) tensors whose global byte size is at least
+  `bf16_min_tensor_bytes`. Sub-byte dtypes (such as `float4_e2m1fn`, `int4`,
+  `int2`) and arrays with uneven shard splits return 0 (sent dense every round).
+  Each selected tensor's per-shard patch capacity is
+  `max(1, ceil(shard_elements * fraction))`; segment size bounds are enforced by
+  `tpu_raiden` when staging.
+
+  Args:
+    capacity_fraction: Fraction of a shard's elements an 8-bit patch can hold,
+      in `(0, 1]`.
+    min_tensor_bytes: Minimum global byte size for an 8-bit weight (`>= 0`).
+    bf16_capacity_fraction: Fraction of a shard's elements a 16-bit floating
+      patch can hold, in `[0, 1]`. Zero disables 16-bit delta encoding.
+    bf16_min_tensor_bytes: Minimum global byte size for a 16-bit weight
+      (`>= 0`).
+
+  Returns:
+    A `(name, arr) -> capacity` callable suitable for `RaidenSynchronizer`.
+  """
+  for value, name, allow_zero in (
+      (capacity_fraction, "capacity_fraction", False),
+      (bf16_capacity_fraction, "bf16_capacity_fraction", True),
+  ):
+    bound = "[0, 1]" if allow_zero else "(0, 1]"
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+    ):
+      raise ValueError(f"{name} must be in {bound}, got {value!r}")
+    fraction = float(value)
+    if fraction > 1.0 or (fraction < 0.0 if allow_zero else fraction <= 0.0):
+      raise ValueError(f"{name} must be in {bound}, got {value!r}")
+  for value, name in (
+      (min_tensor_bytes, "min_tensor_bytes"),
+      (bf16_min_tensor_bytes, "bf16_min_tensor_bytes"),
+  ):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+      raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+  return functools.partial(
+      _select_patch_capacity,
+      capacity_fraction=float(capacity_fraction),
+      min_tensor_bytes=min_tensor_bytes,
+      bf16_capacity_fraction=float(bf16_capacity_fraction),
+      bf16_min_tensor_bytes=bf16_min_tensor_bytes,
+  )
+
+
 class RaidenSynchronizer:
   """One host's weights on the raiden transport, plus its registration metadata.
 
@@ -489,6 +623,12 @@ class RaidenSynchronizer:
   right away, or leave it out and call `bind` when the weights exist; every
   later `bind` rebinds the same transport. Without the tpu_sync wheel the
   metadata carries no shard addresses, so the handler refuses registration.
+
+  Delta weight sync: a source constructed with `patch_capacity_fn` also
+  delta-encodes its weights during `d2h`. It then publishes one `#delta_patch`
+  variable per delta-encoded weight (carrying `TensorMetadata.patch_capacity`)
+  and the per-device statuses reported by the encoder, and `d2h` must receive
+  the round's request. This requires a source on the FFI transport.
   """
 
   stages_native_weights: bool = False
@@ -504,26 +644,58 @@ class RaidenSynchronizer:
       is_destination: Optional[bool] = None,
       parallelism: int = 4,
       bind_ip: Optional[str] = None,
+      patch_capacity_fn: Optional[Callable[[str, jax.Array], int]] = None,
   ):
+    """Initializes the synchronizer.
+
+    Args:
+      job_name: Job name of the work unit this host publishes.
+      state: Weights to bind right away, or None to bind later.
+      worker_index: Index of this host within the job.
+      auto_h2d: Whether received weights are copied to the device as they
+        arrive.
+      is_destination: Whether this host receives weights. Defaults to `auto_h2d`
+        when None.
+      parallelism: Number of transfer streams.
+      bind_ip: Address to publish instead of this host's default address.
+      patch_capacity_fn: None leaves delta weight sync off. Otherwise called at
+        every `bind` with each bound array's canonical name and array, returning
+        the number of changed elements one shard's patch can hold, or 0 for an
+        array sent whole. Must return the same values every round.
+    """
     if not isinstance(auto_h2d, bool):
       raise TypeError(f"auto_h2d must be a bool, got {auto_h2d!r}")
     if is_destination is not None and not isinstance(is_destination, bool):
       raise TypeError(
           f"is_destination must be a bool or None, got {is_destination!r}"
       )
+    if patch_capacity_fn is not None and not callable(patch_capacity_fn):
+      raise TypeError(
+          f"{job_name}: patch_capacity_fn must be callable or None, got"
+          f" {patch_capacity_fn!r}"
+      )
     is_proxy = _use_ffi_transport()
+    # FFI (Pathways/proxy) initializes destination listeners at bind() and
+    # source listeners at d2h(). Keep destination role separate from `auto_h2d`
+    # so deferred-H2D destinations (`auto_h2d=False`) still initialize at bind.
+    resolved_is_destination = (
+        auto_h2d if is_destination is None else is_destination
+    )
+    if patch_capacity_fn is not None and (
+        resolved_is_destination or not is_proxy
+    ):
+      raise ValueError(
+          f"{job_name}: delta weight sync encodes on a source over the FFI"
+          f" transport; got is_destination={resolved_is_destination},"
+          f" ffi={is_proxy}"
+      )
     self.job_name = job_name
     self.worker_index = worker_index
     self.names: List[str] = []
     self.arrays: List[Any] = []
     self.ip = bind_ip or local_ip()
     self._auto_h2d = auto_h2d
-    # FFI (Pathways/proxy) initializes destination listeners at bind() and
-    # source listeners at d2h(). Keep destination role separate from `auto_h2d`
-    # so deferred-H2D destinations (`auto_h2d=False`) still initialize at bind.
-    self._is_destination = (
-        auto_h2d if is_destination is None else is_destination
-    )
+    self._is_destination = resolved_is_destination
     self._is_proxy = is_proxy
     self._parallelism = parallelism
     self._sync: Any = None
@@ -535,6 +707,14 @@ class RaidenSynchronizer:
     # index into self.arrays -> model dtype, for each 4-bit leaf a source
     # publishes as a float8 view.
     self._packed_4bit: dict[int, jax.typing.DTypeLike] = {}
+    self._patch_capacity_fn = patch_capacity_fn
+    # Per bound array, in order; None while delta weight sync is off or unbound.
+    self._patch_capacities: Optional[List[int]] = None
+    # Set by a delta-encoding `d2h` and cleared by `bind`/`release_buffers`, so
+    # they always describe the weights currently staged.
+    self._patch_infos: Tuple[_PatchLayerInfo, ...] = ()
+    self._delta_device_statuses: Tuple[str, ...] = ()
+    self._dense_bf16_manifest_logged: bool = False
     if state is not None:
       self.bind(state)
 
@@ -550,7 +730,114 @@ class RaidenSynchronizer:
       return self.bound
     return self._sync is not None or bool(self._ips)
 
-  def _init_ffi_transport(self, *, is_d2h: bool) -> None:
+  def _record_delta_d2h(
+      self,
+      patch_infos: Sequence[_PatchLayerInfo],
+      delta: _DeltaSyncStatus,
+      patch_capacities: Sequence[int],
+      base_generation: Optional[int],
+      new_generation: int,
+  ) -> None:
+    """Records delta patch infos/statuses and logs round delta statistics."""
+    self._patch_infos = tuple(patch_infos)
+    # The encoder reports upper-case names; the manifest carries
+    # `delta_round_policy.SenderStatus` values.
+    self._delta_device_statuses = tuple(
+        status.lower() for status in delta.device_statuses
+    )
+    statuses = self._delta_device_statuses
+    max_seg_changed = max(delta.max_segment_changed, default=0)
+    pos_caps = [cap for cap in patch_capacities if cap > 0]
+    min_cap = min(pos_caps, default=0)
+    max_cap = max(pos_caps, default=0)
+    fp8_delta = 0
+    bf16_delta = 0
+    for arr, cap in zip(self.arrays, patch_capacities, strict=True):
+      if cap <= 0:
+        continue
+      bits = int(jax.dtypes.itemsize_bits(arr.dtype))
+      if bits == 8:
+        fp8_delta += 1
+      elif bits == 16:
+        bf16_delta += 1
+    dense_layers = len(self.arrays) - len(pos_caps)
+    cap_note = (
+        f" cap_range=[{min_cap}..{max_cap}]" if min_cap != max_cap else ""
+    )
+    logging.info(
+        "raiden delta d2h: base=%s new=%s round_status=%s"
+        " devices(ok=%d overflow=%d no_base=%d)"
+        " changed_elements=%d max_segment_changed=%d/%d (%.3f)"
+        " layers(delta=%d fp8=%d bf16=%d dense=%d)%s",
+        base_generation,
+        new_generation,
+        delta.round_status.lower(),
+        statuses.count("ok"),
+        statuses.count("overflow"),
+        statuses.count("no_base"),
+        sum(delta.changed_elements),
+        max_seg_changed,
+        max_cap,
+        (max_seg_changed / max_cap) if max_cap > 0 else 0.0,
+        len(pos_caps),
+        fp8_delta,
+        bf16_delta,
+        dense_layers,
+        cap_note,
+    )
+
+  def _log_dense_bf16_manifest(self) -> None:
+    """Logs a one-time manifest of BF16 layers staying on the dense path."""
+    if (
+        self._is_destination
+        or not self.arrays
+        or self._dense_bf16_manifest_logged
+        or os.environ.get("RAIDEN_LOG_DENSE_BF16_STATS") != "1"
+    ):
+      return
+    entries: list[str] = []
+    caps = self._patch_capacities
+    for i, (name, arr) in enumerate(zip(self.names, self.arrays)):
+      if caps is not None and caps[i] > 0:
+        continue
+      if arr.dtype != jnp.bfloat16:
+        continue
+      shape = tuple(int(d) for d in arr.shape)
+      try:
+        shard_shape = tuple(int(d) for d in arr.sharding.shard_shape(shape))
+      except ValueError:
+        shard_shape = shape
+      entries.append(
+          f"{i}:{_param_key(name)}:{'x'.join(map(str, shape))}:"
+          f"{'x'.join(map(str, shard_shape))}"
+      )
+    logging.info(
+        "DENSE_BF16_MANIFEST job=%s count=%d entries=%s",
+        self.job_name,
+        len(entries),
+        ",".join(entries),
+    )
+    self._dense_bf16_manifest_logged = True
+
+  def _init_ffi_transport(
+      self,
+      *,
+      is_d2h: bool,
+      delta_generations: Optional[Tuple[Optional[int], int]] = None,
+  ) -> None:
+    """Starts or reuses the FFI synchronizer, staging the weights if `is_d2h`.
+
+    Args:
+      is_d2h: Whether to copy the bound weights to host staging.
+      delta_generations: None when delta weight sync is off. Otherwise the
+        `(base, new)` generations of this round: the weights are delta-encoded
+        against `base` (None when there is no base) and staged as `new`.
+
+    Raises:
+      RuntimeError: If arrays are not bound, the FFI module is unavailable or
+        incompatible, or reported host shards do not match the derived layout.
+      ValueError: If bound arrays do not use `NamedSharding`.
+    """
     if not self.arrays:
       raise RuntimeError(
           f"{self.job_name}: bind() must stage arrays before FFI init"
@@ -606,6 +893,25 @@ class RaidenSynchronizer:
         if is_contiguous
         else _patch_ffi_host_slots(raiden_ffi, host_indices, local_slots)
     )
+    delta_kwargs: dict[str, Any] = {}
+    delta_round: Optional[Tuple[Sequence[int], Optional[int], int]] = None
+    if delta_generations is not None:
+      if self._patch_capacities is None:
+        raise RuntimeError(
+            f"{self.job_name}: delta FFI init requires bound patch capacities"
+        )
+      # Clear the prior round's delta state before starting a new round so a
+      # failure during start, endpoint validation, or patch-info lookup cannot
+      # leave stale patch variables or device statuses behind.
+      self._patch_infos = ()
+      self._delta_device_statuses = ()
+      base_generation, new_generation = delta_generations
+      delta_round = (self._patch_capacities, base_generation, new_generation)
+      delta_kwargs = dict(
+          patch_capacities=self._patch_capacities,
+          base_generation=base_generation,
+          new_generation=new_generation,
+      )
     with _FFI_INIT_LOCK, patch_ctx:
       eps = raiden_ffi.start_weight_synchronizer(
           self.arrays,
@@ -614,13 +920,14 @@ class RaidenSynchronizer:
           parallelism=self._parallelism,
           listener_port=0,
           num_shards=devices_per_host,
+          **delta_kwargs,
       )
     if is_contiguous:
-      self._ips, self._control_addr = eps.single_unit_registration()
-      self._ffi_devices = None
+      ips, control_addr = eps.single_unit_registration()
+      ffi_devices: Optional[Tuple[jax.Device, ...]] = None
     else:
-      ips: list[str] = []
-      ffi_devices: list[jax.Device] = []
+      ips_list: list[str] = []
+      ffi_devices_list: list[jax.Device] = []
       for host in eps.hosts:
         if len(host.shards) != devices_per_host:
           raise RuntimeError(
@@ -636,11 +943,26 @@ class RaidenSynchronizer:
                 f" (mesh_index={s.mesh_index}) misaligned with derived"
                 f" host={expected_host}, slot={expected_slot}."
             )
-          ips.append(s.data_address)
-          ffi_devices.append(s.device)
-      self._ips = ips
-      self._control_addr = ",".join(h.control_address for h in eps.hosts)
-      self._ffi_devices = tuple(ffi_devices)
+          ips_list.append(s.data_address)
+          ffi_devices_list.append(s.device)
+      ips = ips_list
+      control_addr = ",".join(h.control_address for h in eps.hosts)
+      ffi_devices = tuple(ffi_devices_list)
+    if delta_round is not None:
+      patch_capacities, base_generation, new_generation = delta_round
+      patch_infos = raiden_ffi.patch_layer_infos(
+          self.arrays, array_mesh, patch_capacities
+      )
+      self._record_delta_d2h(
+          patch_infos,
+          eps.delta,
+          patch_capacities,
+          base_generation,
+          new_generation,
+      )
+    self._ips = list(ips)
+    self._control_addr = control_addr
+    self._ffi_devices = ffi_devices
     logging.warning(
         "raiden ffi endpoints: %d shard(s) across %d host(s) for %d mesh"
         " device(s); mesh ids=%s; endpoints=%s; control=%s",
@@ -699,6 +1021,9 @@ class RaidenSynchronizer:
     self.names = []
     self.arrays = []
     self._packed_4bit = {}
+    self._patch_capacities = None
+    self._patch_infos = ()
+    self._delta_device_statuses = ()
     self.names, self.arrays = _filter_bindable(
         # Proxy arrays are bindable only under FFI, which binds them in place;
         # a non-Pathways process should not be seeing them at all.
@@ -709,10 +1034,17 @@ class RaidenSynchronizer:
     if not self._is_destination:
       try:
         self._pack_4bit_sources()
+        if self._patch_capacity_fn is not None:
+          self._patch_capacities = [
+              self._patch_capacity_fn(_param_key(name), arr)
+              for name, arr in zip(self.names, self.arrays)
+          ]
       except Exception:
-        # Stay unbound rather than keep a half-packed set of arrays.
+        # Stay unbound rather than keep a half-packed or half-configured set.
         self.names, self.arrays, self._packed_4bit = [], [], {}
+        self._patch_capacities = None
         raise
+    self._log_dense_bf16_manifest()
     _log_rss("bind:after_flatten")
     array_mesh = None
     for arr in self.arrays:
@@ -791,17 +1123,32 @@ class RaidenSynchronizer:
     """Copies bound device weights to host staging buffers.
 
     Args:
-      sync_request: Accepted for MaxText compatibility and ignored.
+      sync_request: The round's `WeightSyncRequest`. Required when delta weight
+        sync is on, to read the round's generations from its `extra_config`;
+        ignored otherwise.
 
     Raises:
       RuntimeError: If weights have not been bound via `bind()`.
+      ValueError: If delta weight sync is on and `sync_request` is missing.
     """
-    del sync_request
     if not self.bound:
       raise RuntimeError(f"{self.job_name}: bind() must run before d2h()")
+    delta_generations = None
+    if self._patch_capacity_fn is not None:
+      if sync_request is None:
+        raise ValueError(
+            f"{self.job_name}: delta weight sync needs the round's request in"
+            " d2h() to know which generation to diff against"
+        )
+      delta_generations = (
+          sync_request.extra_config[weight_sync.BASE_GENERATION_KEY],
+          sync_request.extra_config["uuid"],
+      )
     if self._is_proxy:
       try:
-        self._init_ffi_transport(is_d2h=True)
+        self._init_ffi_transport(
+            is_d2h=True, delta_generations=delta_generations
+        )
         logging.info(
             "FFI D2H complete. Shards: %s, Control plane: %s",
             self._ips,
@@ -832,6 +1179,9 @@ class RaidenSynchronizer:
     self.arrays = []
     # Indexes into the arrays just released.
     self._packed_4bit = {}
+    self._patch_capacities = None
+    self._patch_infos = ()
+    self._delta_device_statuses = ()
     # Do not call `self._sync.bind_weights([])`: the native JAX nanobind wrapper
     # rejects empty buffer lists with InvalidArgumentError, while `self.bound`
     # (`bool(self.arrays)`) already blocks `d2h()`/`h2d()` until `bind()` runs.
@@ -1105,6 +1455,16 @@ class RaidenSynchronizer:
         )
         for idx, (name, arr) in enumerate(zip(self.names, self.arrays))
     )
+    # Patch variables follow every weight, so weight indices never move.
+    variables += tuple(
+        weight_sync.patch_tensor_metadata(
+            variables[info.weight_layer_index],
+            segment_words=info.segment_words,
+            layer_idx=info.patch_layer_index,
+            patch_capacity=info.capacity,
+        )
+        for info in self._patch_infos
+    )
     if self._is_proxy:
       shards = tuple(self._ips)
       control_addr = self._control_addr
@@ -1132,6 +1492,7 @@ class RaidenSynchronizer:
         transport_mode="ffi" if self._is_proxy else "tcp",
         use_ffi=self._is_proxy,
         auto_h2d=False if self._is_proxy else self._auto_h2d,
+        delta_device_statuses=self._delta_device_statuses,
     )
 
 

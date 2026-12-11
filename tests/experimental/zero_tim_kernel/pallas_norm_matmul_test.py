@@ -101,7 +101,8 @@ class NormMatmulTest(parameterized.TestCase):
       self, block_m, block_n, group_n, k_steps
   ):
     # Exact operands (see above): the planned tiles of `fused_tiles` and the
-    # pre-P3 tiles agree bit for bit; the TPU sweep checks random operands.
+    # default contract tiles agree bit for bit; the TPU sweep checks random
+    # operands.
     rng = np.random.default_rng(block_m + group_n + k_steps)
     x = test_utils.exact_bf16(rng, (512, 1024))
     gamma = jnp.ones((1024,), jnp.bfloat16)
@@ -186,6 +187,220 @@ class NormMatmulTest(parameterized.TestCase):
         )
         test_utils.assert_bitwise_equal(got, ks1)
         np.testing.assert_array_equal(np.asarray(got, np.float32), 0.0)
+        got_parts = pallas_norm_matmul.norm_matmul_parts(
+            x,
+            gamma,
+            (y[:, :128], y[:, 128:]),
+            epsilon=_EPS,
+            interpret=True,
+            block_m=8,
+            block_n=128,
+            block_k=256,
+            k_steps=k_steps,
+        )
+        test_utils.assert_bitwise_equal(jnp.concatenate(got_parts, axis=1), ks1)
+        np.testing.assert_array_equal(
+            np.asarray(jnp.concatenate(got_parts, axis=1), np.float32), 0.0
+        )
+
+  @parameterized.parameters(
+      (256, 512, 1, (1024, 256, 256)),
+      (512, 512, 4, (1024, 256, 256)),
+      (128, 256, 2, (384, 128)),
+      (512, 1024, 1, (1536,)),
+  )
+  def test_parts_and_lazy_norm_are_the_concatenated_kernel(
+      self, block_m, block_n, k_steps, widths
+  ):
+    # Exact operands (see above). The per-slab normalization and the split
+    # outputs are elementwise / column regroupings of the same chain.
+    rng = np.random.default_rng(block_m + k_steps + len(widths))
+    x = test_utils.exact_bf16(rng, (512, 1024))
+    gamma = jnp.ones((1024,), jnp.bfloat16)
+    ys = tuple(test_utils.exact_bf16(rng, (1024, w)) for w in widths)
+    want = pallas_norm_matmul.norm_matmul(
+        x, gamma, jnp.concatenate(ys, axis=1), epsilon=_EPS, interpret=True
+    )
+    got = pallas_norm_matmul.norm_matmul_parts(
+        x,
+        gamma,
+        ys,
+        epsilon=_EPS,
+        interpret=True,
+        block_m=block_m,
+        block_n=block_n,
+        k_steps=k_steps,
+    )
+    self.assertLen(got, len(ys))
+    test_utils.assert_bitwise_equal(jnp.concatenate(got, axis=1), want)
+
+  def test_parts_on_random_operands_match_the_two_kernel_chain(self):
+    # Random gamma / weights with exact rows (order-free sum of squares).
+    rng = np.random.default_rng(7)
+    x = test_utils.exact_bf16(rng, (128, 512))
+    gamma = test_utils.random_bf16(rng, (512,))
+    ys = (
+        test_utils.random_bf16(rng, (512, 512), scale=0.05),
+        test_utils.random_bf16(rng, (512, 256), scale=0.05),
+    )
+    want = _two_kernel_chain(x, gamma, jnp.concatenate(ys, axis=1))
+    for label, block_m, k_steps, n_groups in (
+        ("ks1", 128, 1, 1),
+        ("ks2_random_gamma", 128, 2, 1),
+        ("ng2", 128, 1, 2),
+    ):
+      with self.subTest(case=label):
+        got = pallas_norm_matmul.norm_matmul_parts(
+            x,
+            gamma,
+            ys,
+            epsilon=_EPS,
+            interpret=True,
+            block_m=block_m,
+            k_steps=k_steps,
+            n_groups=n_groups,
+        )
+        test_utils.assert_bitwise_equal(jnp.concatenate(got, axis=1), want)
+    # Decode bucket (block_m=8, n_groups=2) and block_k=128 with k_steps=2.
+    want_decode = _two_kernel_chain(
+        x[:8], gamma, jnp.concatenate(ys, axis=1), block_m=8
+    )
+    got_decode = pallas_norm_matmul.norm_matmul_parts(
+        x[:8],
+        gamma,
+        ys,
+        epsilon=_EPS,
+        interpret=True,
+        block_m=8,
+        k_steps=2,
+        n_groups=2,
+    )
+    test_utils.assert_bitwise_equal(
+        jnp.concatenate(got_decode, axis=1), want_decode
+    )
+    want_bk128 = _two_kernel_chain(
+        x[:8], gamma, jnp.concatenate(ys, axis=1), block_m=8, block_k=128
+    )
+    got_bk128 = pallas_norm_matmul.norm_matmul_parts(
+        x[:8],
+        gamma,
+        ys,
+        epsilon=_EPS,
+        interpret=True,
+        block_m=8,
+        block_k=128,
+        k_steps=2,
+    )
+    test_utils.assert_bitwise_equal(
+        jnp.concatenate(got_bk128, axis=1), want_bk128
+    )
+
+  def test_parts_rejects(self):
+    x = jnp.zeros((128, 512), jnp.bfloat16)
+    gamma = jnp.ones((512,), jnp.bfloat16)
+    y_ok = (jnp.zeros((512, 128), jnp.bfloat16),)
+    with self.assertRaisesRegex(ValueError, "multiple of 128"):
+      pallas_norm_matmul.norm_matmul_parts(
+          x,
+          gamma,
+          (jnp.zeros((512, 200), jnp.bfloat16),),
+          epsilon=_EPS,
+          interpret=True,
+      )
+    with self.assertRaisesRegex(ValueError, "multiple of 256"):
+      pallas_norm_matmul.norm_matmul_parts(
+          x,
+          gamma,
+          y_ok,
+          epsilon=_EPS,
+          interpret=True,
+          n_groups=2,
+      )
+    with self.assertRaisesRegex(ValueError, "ys of shape"):
+      pallas_norm_matmul.norm_matmul_parts(
+          x,
+          gamma,
+          (jnp.zeros((256, 128), jnp.bfloat16),),
+          epsilon=_EPS,
+          interpret=True,
+      )
+    with self.assertRaisesRegex(ValueError, "gamma must be"):
+      pallas_norm_matmul.norm_matmul_parts(
+          x, jnp.ones((), jnp.bfloat16), y_ok, epsilon=_EPS, interpret=True
+      )
+    with self.assertRaisesRegex(ValueError, r"expects x\[M, K\]"):
+      pallas_norm_matmul.norm_matmul_parts(
+          jnp.zeros((512,), jnp.bfloat16),
+          gamma,
+          y_ok,
+          epsilon=_EPS,
+          interpret=True,
+      )
+    for block_m, block_n, block_k in (
+        (0, 512, 256),
+        (128, 512, 0),
+        (128, 64, 256),
+        (-128, 512, 256),
+    ):
+      with self.assertRaisesRegex(ValueError, "positive dims/tiles"):
+        pallas_norm_matmul.norm_matmul_parts(
+            x,
+            gamma,
+            y_ok,
+            epsilon=_EPS,
+            interpret=True,
+            block_m=block_m,
+            block_n=block_n,
+            block_k=block_k,
+        )
+    with self.assertRaisesRegex(ValueError, "positive dims/tiles"):
+      pallas_norm_matmul.norm_matmul_parts(
+          x,
+          gamma,
+          (jnp.zeros((512, 0), jnp.bfloat16),),
+          epsilon=_EPS,
+          interpret=True,
+      )
+    for bad_x, bad_g, bad_ys in (
+        (jnp.zeros((128, 512), jnp.float32), gamma, y_ok),
+        (x, jnp.ones((512,), jnp.float32), y_ok),
+        (x, gamma, (jnp.zeros((512, 128), jnp.float32),)),
+    ):
+      with self.assertRaisesRegex(ValueError, "requires bf16"):
+        pallas_norm_matmul.norm_matmul_parts(
+            bad_x, bad_g, bad_ys, epsilon=_EPS, interpret=True
+        )
+    for bad_eps in (0.0, -1e-6):
+      with self.assertRaisesRegex(ValueError, "epsilon must be positive"):
+        pallas_norm_matmul.norm_matmul_parts(
+            x, gamma, y_ok, epsilon=bad_eps, interpret=True
+        )
+    for k_steps, n_groups in ((0, 1), (1, 0)):
+      with self.assertRaisesRegex(ValueError, "positive dims/tiles"):
+        pallas_norm_matmul.norm_matmul_parts(
+            x,
+            gamma,
+            y_ok,
+            epsilon=_EPS,
+            interpret=True,
+            k_steps=k_steps,
+            n_groups=n_groups,
+        )
+    for bad_x, block_k, k_steps in (
+        (jnp.zeros((100, 512), jnp.bfloat16), 256, 1),
+        (x, 256, 4),
+        (x, 64, 1),
+    ):
+      with self.assertRaisesRegex(ValueError, "shape must divide"):
+        pallas_norm_matmul.norm_matmul_parts(
+            bad_x,
+            gamma,
+            y_ok,
+            epsilon=_EPS,
+            interpret=True,
+            block_k=block_k,
+            k_steps=k_steps,
+        )
 
   def test_rejects_bad_group_n_and_k_steps(self):
     x = jnp.zeros((8, 512), jnp.bfloat16)

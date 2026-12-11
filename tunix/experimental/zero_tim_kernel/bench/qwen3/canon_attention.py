@@ -37,7 +37,7 @@ rows, any batch size.
   controls, so that the cross-engine question can be measured on one host.
   `attention_core` rejects it.
 
-Backward (`PALLAS_BWD`, `flash_bwd_pallas`): a `jax.custom_vjp` around the
+Backward (`flash_bwd_pallas`): a `jax.custom_vjp` around the
 forward whose gradient is the block-sparse Pallas flash-attention backward in
 the transposed `(keys, queries)` orientation (row statistics are `(1, bq)` lane
 vectors broadcast along sublanes) that keeps `p / dp / ds` in VMEM and skips
@@ -51,6 +51,7 @@ from jax import lax
 from jax import numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from tunix.experimental.zero_tim_kernel import model_contracts
 
 LOG2_E = 1.4426950408889634
 
@@ -80,11 +81,6 @@ FWD_QUERY_BLOCK = 128
 FWD_KV_SUBBLOCK = 128
 NUM_LANES = 128
 
-# Backward implementation.
-PALLAS_BWD = 'pallas'
-ATTENTION_BWD_MODES = (PALLAS_BWD,)
-ATTENTION_BWD = PALLAS_BWD
-
 # Backward kernel geometry. Queries are padded to a multiple of
 # `BWD_QUERY_PAD` so the `(1, bq)` row-statistics blocks are lane-aligned
 # (`bq in {128, 256}`); keys keep the forward's `kv_block_size` block and are
@@ -95,10 +91,6 @@ BWD_KV_SUBBLOCK = 128
 NUM_SUBLANES = 8
 
 _NT_DIMS = (((1,), (1,)), ((), ()))
-
-
-def round_up(value: int, multiple: int) -> int:
-  return -(-value // multiple) * multiple
 
 
 def _pad_rows(x: jax.Array, axis: int, size: int) -> jax.Array:
@@ -186,8 +178,8 @@ def flash_fwd_pallas(
         'flash_fwd_pallas needs one dtype for q, k and v, got'
         f' {q.dtype}, {k.dtype}, {v.dtype}'
     )
-  tp = round_up(t, bq)
-  sp = round_up(s, bkv)
+  tp = model_contracts.round_up(t, bq)
+  sp = model_contracts.round_up(s, bkv)
   nqt = tp // bq  # query blocks per head
   nq = g * nqt  # query blocks per (b, kh)
   nkv = sp // bkv
@@ -391,8 +383,8 @@ def flash_bwd_pallas(
         'flash_bwd_pallas needs one dtype for q, k and v, got'
         f' {q.dtype}, {k.dtype}, {v.dtype}'
     )
-  tp = round_up(t, BWD_QUERY_PAD)
-  sp = round_up(s, bkv)
+  tp = model_contracts.round_up(t, BWD_QUERY_PAD)
+  sp = model_contracts.round_up(s, bkv)
   bq = _bwd_query_block(tp)
   nqt = tp // bq  # query blocks per head
   nq = g * nqt  # query blocks per (b, kh)
@@ -586,7 +578,6 @@ def attention_core(
     scale: float,
     kv_block_size: int = DEFAULT_ATTENTION_KV_BLOCK_SIZE,
     interpret: bool = False,
-    bwd: str | None = None,
     fwd: str | None = None,
 ) -> jax.Array:
   """The Pallas attention forward (`flash_fwd_pallas`) with flash backward.
@@ -600,14 +591,13 @@ def attention_core(
     scale: Softmax temperature (`1 / sqrt(D)`).
     kv_block_size: Fixed key block (`bkv_csz`).
     interpret: Run the Pallas kernels in interpret mode (CPU tests).
-    bwd: `PALLAS_BWD` (or `None` to read `ATTENTION_BWD`).
     fwd: `PALLAS_FWD` (or `None` to read `ATTENTION_FWD`).
 
   Returns:
     `out[B, KH, G, T, D]` in the query dtype.
 
   Raises:
-    ValueError: For an unknown `fwd` / `bwd`, or `RPA_FWD`.
+    ValueError: For an unknown `fwd`, or `RPA_FWD`.
   """
   fwd_mode = ATTENTION_FWD if fwd is None else fwd
   if fwd_mode == RPA_FWD:
@@ -618,9 +608,6 @@ def attention_core(
     )
   if fwd_mode not in ATTENTION_FWD_MODES:
     raise ValueError(f'unknown attention forward {fwd_mode!r}')
-  mode = ATTENTION_BWD if bwd is None else bwd
-  if mode not in ATTENTION_BWD_MODES:
-    raise ValueError(f'unknown attention backward {mode!r}')
 
   t = int(q_grouped.shape[3])
 

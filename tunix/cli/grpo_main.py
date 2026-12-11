@@ -21,13 +21,13 @@ DeepSWE, etc.).
 Usage::
 
     # Standard GRPO
-    bash examples/rl/grpo/gsm8k/run_gemma2_2b.sh
+    bash tunix/examples/rl/math_gsm8k/v1/grpo/run_gemma2_2b.sh
 
     # Agentic GRPO — DeepScaleR
-    bash examples/deepscaler/run_deepscaler_disagg.sh
+    bash tunix/examples/rl/deepscaler/v1/run_deepscaler_disagg.sh
 
     # Agentic GRPO — DeepSWE
-    python -m tunix.cli.grpo_main examples/deepswe/configs/qwen3_32b.yaml
+    python -m tunix.cli.grpo_main tunix/examples/rl/deepswe/configs/qwen3_32b.yaml
 """
 import dataclasses
 import os

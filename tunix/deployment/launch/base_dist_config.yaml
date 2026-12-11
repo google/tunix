@@ -74,7 +74,7 @@ tokenizer_config:
 # `agent_class_path`; `launch.sh` does not start a run without them.
 # Module whose `create_dataset(**data_config)` returns the task records.
 data_module: ""
-# Module (e.g. `tunix.dist_rl.examples.math_gsm8k_dist.gsm8k`) that the rollout
+# Module (e.g. `tunix.examples.rl.math_gsm8k.gsm8k`) that the rollout
 # node imports to register the task's environments and agents.
 registry_module: ""
 # Default semantic task_name for data_module records without one; required
@@ -368,6 +368,13 @@ dist_training_config:
   maxtext_extra_config: {}
   profiler_period: -1
   segment_alignment_boundary: 1
+  # Where each packed row's padding goes ("end" or "start"). "start" places
+  # trailing padding rounded down to `lcm(sa_block_kv,
+  # segment_alignment_boundary)` tokens (defaulting `sa_block_kv` to 4096 when
+  # unset in `maxtext_extra_config`) at the start of the row, helping
+  # load-balanced context parallelism with Splash tile skipping. Requires
+  # sequence packing.
+  pack_pad_position: "end"
   # Precompile the trainer step before the first rollout batch arrives.
   precompile_trainer: true
   # Whether the orchestrator logs the trajectories of each step, to
