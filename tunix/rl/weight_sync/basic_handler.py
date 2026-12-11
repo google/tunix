@@ -802,6 +802,16 @@ class BasicWeightSyncHandler(weight_sync.WeightSyncHandler):
     """Transport mode reported for coordinator telemetry."""
     return weight_sync.WeightSyncMode.BASIC
 
+  @property
+  def releases_source_after_transfer(self) -> bool:
+    """True: `transfer` streams bytes to destination host RAM and awaits ACK."""
+    return True
+
+  @property
+  def retains_source_registration(self) -> bool:
+    """True: `BasicWeightSyncHandler` retains registered source endpoints."""
+    return True
+
   def register_work_unit(self, metadata: weight_sync.WorkUnitMetadata) -> None:
     """Registers or updates a source or destination work unit metadata."""
     with self._units_lock:

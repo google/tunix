@@ -548,6 +548,16 @@ class RaidenHandler(weight_sync.WeightSyncHandler):
     """True: Raiden schedules strictly from registered source variables."""
     return True
 
+  @property
+  def releases_source_after_transfer(self) -> bool:
+    """True: Raiden delivers staged bytes to destination memory in `transfer`."""
+    return True
+
+  @property
+  def retains_source_registration(self) -> bool:
+    """True: Raiden controller retains registered source units across rounds."""
+    return True
+
   def register_work_unit(self, metadata: weight_sync.WorkUnitMetadata) -> None:
     self._transport.register_work_unit(metadata)
 

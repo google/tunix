@@ -542,6 +542,32 @@ class WeightSyncHandler(abc.ABC):
     """
     return False
 
+  @property
+  def releases_source_after_transfer(self) -> bool:
+    """Whether source staging is unused once `transfer` returns success.
+
+    False by default so pull-on-H2D transports (such as checkpoint-backed
+    `FSHandler`, where destinations read the staged artifact during
+    `weight_sync`) keep source staging alive until the round finishes.
+    Push-to-destination transports whose `transfer` copies bytes into
+    destination memory before returning (such as `RaidenHandler` and
+    `BasicWeightSyncHandler`) override this to True so the coordinator can
+    overlap `release_weight_sync` with destination H2D and publish.
+    """
+    return False
+
+  @property
+  def retains_source_registration(self) -> bool:
+    """Whether source work-unit registrations persist across `transfer` calls.
+
+    False by default so consume-once transports (such as `FSHandler`, whose
+    `transfer` consumes its fresh-source marker each round) always receive
+    fresh source registrations. Transports that retain registered source
+    metadata across rounds (`RaidenHandler`, `BasicWeightSyncHandler`) override
+    this to True so the coordinator can skip unchanged source registrations.
+    """
+    return False
+
   def close(self) -> None:
     """Releases any transport resources. Optional for implementations."""
 

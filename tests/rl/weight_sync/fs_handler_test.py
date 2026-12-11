@@ -65,7 +65,10 @@ class FSHandlerTest(absltest.TestCase):
     return handler
 
   def test_mode_reports_fs(self):
-    self.assertIs(fs_handler.FSHandler().mode, weight_sync.WeightSyncMode.FS)
+    handler = fs_handler.FSHandler()
+    self.assertIs(handler.mode, weight_sync.WeightSyncMode.FS)
+    self.assertFalse(handler.releases_source_after_transfer)
+    self.assertFalse(handler.retains_source_registration)
 
   def test_transfer_validates_registered_units(self):
     handler = self._handler(
