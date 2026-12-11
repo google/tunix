@@ -249,7 +249,7 @@ class WithRefPerTokenLogpsTest(absltest.TestCase):
       batch_assembly.with_ref_per_token_logps(batch, bad_shape_logps)
 
 
-class SequencePackedBatchAssemblerTest(absltest.TestCase):
+class SequencePackedBatchAssemblerTest(parameterized.TestCase):
 
   def _make_assembler(self, max_packed_len=16, **kwargs):
     defaults = dict(
@@ -310,6 +310,91 @@ class SequencePackedBatchAssemblerTest(absltest.TestCase):
     np.testing.assert_allclose(
         payload.advantages[0], [0, 0, 1.5, 1.5, 0, 0, 0, -0.5] + [0] * 8
     )
+
+  def test_pad_position_start_puts_each_rows_padding_first(self):
+    items = [
+        _make_payload(
+            2, 2, advantage=1.5, old_logps=np.full(2, -0.5, np.float32)
+        ),
+        _make_payload(
+            3, 1, advantage=-0.5, old_logps=np.full(1, -0.7, np.float32)
+        ),
+    ]
+    (end,) = self._drain(self._make_assembler(max_packed_len=16), items)
+    (start,) = self._drain(
+        self._make_assembler(
+            max_packed_len=16, pad_position="start", pad_align=4
+        ),
+        items,
+    )
+    # 8 real tokens and 8 of padding: every per-token field moves right by 8.
+    for name in (
+        "completion_ids",
+        "completion_mask",
+        "advantages",
+        "segment_ids",
+        "segment_positions",
+        "old_per_token_logps",
+    ):
+      np.testing.assert_array_equal(
+          getattr(start, name),
+          np.roll(getattr(end, name), 8, axis=1),
+          err_msg=name,
+      )
+    self.assertEqual(start.prompt_ids.shape, (1, 0))
+    self.assertEqual(start.num_segments, end.num_segments)
+
+  @parameterized.named_parameters(
+      (
+          "unknown_position",
+          dict(pad_position="middle"),
+          "pack_pad_position must be one of",
+      ),
+      (
+          "align_not_multiple",
+          dict(
+              pad_position="start",
+              pad_align=100,
+              max_packed_len=8192,
+              segment_alignment_boundary=64,
+          ),
+          "positive multiple",
+      ),
+      (
+          "align_ge_max_packed_len",
+          dict(pad_position="start", pad_align=16, max_packed_len=16),
+          "never moves a row",
+      ),
+      (
+          "default_align_ge_max_packed_len",
+          dict(pad_position="start", max_packed_len=4096),
+          "never moves a row",
+      ),
+      (
+          "explicit_align_with_end",
+          dict(pad_align=512),
+          "only applies with pack_pad_position='start'",
+      ),
+      (
+          "default_value_explicit_align_with_end",
+          dict(pad_align=4096),
+          "only applies with pack_pad_position='start'",
+      ),
+  )
+  def test_pad_settings_that_do_nothing_or_break_alignment_raise(
+      self, kwargs, regex
+  ):
+    with self.assertRaisesRegex(ValueError, regex):
+      self._make_assembler(**kwargs)
+
+  def test_pad_position_start_default_pad_align_resolves_lcm(self):
+    asm = self._make_assembler(
+        max_packed_len=16384,
+        segment_alignment_boundary=96,
+        pad_position="start",
+    )
+    self.assertEqual(asm.pad_position, "start")
+    self.assertEqual(asm.pad_align, 12288)
 
   def test_sequence_packed_assembler_rejects_partial_optional_fields(self):
     items = [
@@ -2545,7 +2630,7 @@ class PaddedBatchAssemblerRoutingTest(absltest.TestCase):
     self.assertTrue(res[1].is_final_batch)
 
 
-class CreateBatchAssemblerTest(absltest.TestCase):
+class CreateBatchAssemblerTest(parameterized.TestCase):
 
   def test_batch_config_syncs_max_seq_tokens_per_device_and_legacy_alias(self):
     cfg = batch_assembly.BatchConfig(max_seq_tokens_per_device=2048)
@@ -2690,6 +2775,66 @@ class CreateBatchAssemblerTest(absltest.TestCase):
       )
       self.assertEqual(assembler.segment_alignment_boundary, 64)
 
+  def test_create_sequence_packed_assembler_pads_at_the_end_by_default(self):
+    assembler = batch_assembly.create_batch_assembler(
+        num_generations=2,
+        batch_config=batch_assembly.BatchConfig(
+            mini_batch_size=2,
+            train_micro_batch_size=1,
+            max_seq_tokens_per_device=1024,
+        ),
+    )
+    self.assertIsInstance(
+        assembler, batch_assembly.SequencePackedBatchAssembler
+    )
+    self.assertEqual(assembler.pad_position, "end")
+    self.assertIsNone(assembler.pad_align)
+
+  @parameterized.named_parameters(
+      ("explicit_budget", 1024),
+      ("default_budget", None),
+  )
+  def test_create_sequence_packed_assembler_passes_the_pad_position(
+      self, max_seq_tokens_per_device
+  ):
+    config = batch_assembly.BatchConfig(
+        mini_batch_size=2,
+        train_micro_batch_size=1,
+        max_seq_tokens_per_device=max_seq_tokens_per_device,
+        pack_pad_position="start",
+        pack_pad_align=256,
+    )
+    assembler = batch_assembly.create_batch_assembler(
+        num_generations=2,
+        batch_config=config,
+    )
+    self.assertIsInstance(
+        assembler, batch_assembly.SequencePackedBatchAssembler
+    )
+    self.assertEqual(assembler.pad_position, "start")
+    self.assertEqual(assembler.pad_align, 256)
+
+  @parameterized.named_parameters(
+      ("start_position", dict(pack_pad_position="start")),
+      ("explicit_align_512", dict(pack_pad_align=512)),
+      ("explicit_align_4096", dict(pack_pad_align=4096)),
+  )
+  def test_create_padded_batch_assembler_refuses_the_pad_position(
+      self, overrides
+  ):
+    # The padded assembler does not pack, so the options would do nothing.
+    with self.assertRaisesRegex(ValueError, "does not pack"):
+      batch_assembly.create_batch_assembler(
+          num_generations=2,
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=2,
+              train_micro_batch_size=4,
+              max_prompt_length=128,
+              max_response_length=256,
+              **overrides,
+          ),
+      )
+
 
 class SequencePackedRoutingTest(absltest.TestCase):
   """Packed payloads must replay rollout routing on the packed token layout."""
@@ -2807,6 +2952,10 @@ class SequencePackedRoutingTest(absltest.TestCase):
         ValueError, "segment_alignment_boundary must be positive"
     ):
       self._assembler(segment_alignment_boundary=0)
+    with self.assertRaisesRegex(
+        ValueError, "segment_alignment_boundary must be a positive int"
+    ):
+      self._assembler(segment_alignment_boundary="64")
 
   def _assert_batches_identical(
       self,

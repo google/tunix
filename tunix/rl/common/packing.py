@@ -47,6 +47,12 @@ RoutedExpertsWireEncoding = common_datatypes.RoutedExpertsWireEncoding
 validate_routed_experts_encode_config = (
     common_configs.validate_routed_experts_encode_config
 )
+PadPosition = common_configs.PadPosition
+PAD_POSITIONS = common_configs.PAD_POSITIONS
+DEFAULT_PAD_POSITION = common_configs.DEFAULT_PAD_POSITION
+DEFAULT_PAD_ALIGN = common_configs.DEFAULT_PAD_ALIGN
+resolve_pack_pad_align = common_configs.resolve_pack_pad_align
+validate_pack_padding_config = common_configs.validate_pack_padding_config
 resolve_routed_experts_wire_encoding = (
     common_datatypes.resolve_routed_experts_wire_encoding
 )
@@ -85,18 +91,12 @@ PER_TOKEN_FIELDS: tuple[str, ...] = (
 DEFAULT_SEGMENT_ALIGNMENT_BOUNDARY = 1
 
 
-def _check_segment_alignment_boundary(segment_alignment_boundary: int) -> None:
-  if segment_alignment_boundary <= 0:
-    raise ValueError(
-        "segment_alignment_boundary must be positive, got"
-        f" {segment_alignment_boundary}."
-    )
-
-
 def align_offset(offset: int, segment_alignment_boundary: int) -> int:
   """Rounds `offset` up to the next multiple of `segment_alignment_boundary`."""
-  _check_segment_alignment_boundary(segment_alignment_boundary)
-  return -(-offset // segment_alignment_boundary) * segment_alignment_boundary
+  sam = common_configs.validate_positive_int(
+      segment_alignment_boundary, "segment_alignment_boundary"
+  )
+  return -(-offset // sam) * sam
 
 
 def as_token_ids(value: npt.ArrayLike) -> np.ndarray:
@@ -759,7 +759,9 @@ def fill_one_chunk(
     PackItems (some may be empty), and `leftover` contains the items that did
     not fit into any bin.
   """
-  _check_segment_alignment_boundary(segment_alignment_boundary)
+  segment_alignment_boundary = common_configs.validate_positive_int(
+      segment_alignment_boundary, "segment_alignment_boundary"
+  )
   if _packing_ext is not None and items and pack_size > 0 and max_segments > 0:
     bin_indices, leftover_indices = _packing_ext.fill_one_chunk_fast(
         [item.num_tokens for item in items],
@@ -813,6 +815,32 @@ def pack_bin(
   )[0]
 
 
+def _compute_start_shift(
+    bin_items: Sequence[PackItem],
+    *,
+    budget: int,
+    segment_alignment_boundary: int,
+    pad_align: int | None,
+) -> int:
+  """Computes the leading pad shift for a `"start"`-padded row."""
+  if pad_align is None or not bin_items:
+    return 0
+  cursor = 0
+  last_real_end = 0
+  for seg_idx, item in enumerate(bin_items):
+    if seg_idx > 0 and segment_alignment_boundary > 1:
+      cursor = align_offset(cursor, segment_alignment_boundary)
+    n = item.prompt_ids.shape[0] + item.completion_ids.shape[0]
+    cursor += n
+    if cursor > budget:
+      return 0
+    if n > 0:
+      last_real_end = cursor
+  if last_real_end <= 0 or last_real_end >= budget:
+    return 0
+  return ((budget - last_real_end) // pad_align) * pad_align
+
+
 def pack_chunk(
     bins: Sequence[Sequence[PackItem]],
     *,
@@ -820,6 +848,8 @@ def pack_chunk(
     pad_id: int,
     carried: Sequence[str],
     segment_alignment_boundary: int = DEFAULT_SEGMENT_ALIGNMENT_BOUNDARY,
+    pad_position: PadPosition = DEFAULT_PAD_POSITION,
+    pad_align: int | None = None,
 ) -> PackedChunk:
   """Packs a sequence of bins of one chunk into a contiguous `[n_bins, budget]` PackedChunk.
 
@@ -831,6 +861,12 @@ def pack_chunk(
     segment_alignment_boundary: Token boundary each segment after the first in a
       row must start on. Gaps are padding (`segment_ids == 0`, masks 0,
       `pad_id`, unset routing).
+    pad_position: `"end"` puts each row's padding after its segments; `"start"`
+      places each row's trailing padding rounded down to a multiple of
+      `pad_align` at the start of the row (see `PAD_POSITIONS`).
+    pad_align: The multiple a `"start"` row shifts by (`None` resolves to
+      `lcm(DEFAULT_PAD_ALIGN, segment_alignment_boundary)`). Must be `None`
+      with `pad_position="end"`.
 
   Returns:
     The packed chunk. If any item carries `routed_experts` (see
@@ -841,7 +877,11 @@ def pack_chunk(
     ceil(10 * top_k / 8)]`, with `UNSET_ROUTED_EXPERT` `-1` or `+1`-shifted `0`
     wherever no routing was captured) so every row has the same structure.
   """
-  _check_segment_alignment_boundary(segment_alignment_boundary)
+  pad_position, resolved_pad_align = validate_pack_padding_config(
+      pad_position,
+      pad_align,
+      segment_alignment_boundary=segment_alignment_boundary,
+  )
   n_bins = len(bins)
   routed_shape = routed_experts_shape(
       [item for bin_items in bins for item in bin_items]
@@ -863,6 +903,8 @@ def pack_chunk(
         pad_id,
         segment_alignment_boundary,
         routed_shape,
+        pad_position == "start",
+        resolved_pad_align or 1,
     )
     return PackedChunk(
         ids=ids,
@@ -907,12 +949,20 @@ def pack_chunk(
   policy_versions: list[np.ndarray | None] = []
   num_real_segments: list[int] = []
   for b, bin_items in enumerate(bins):
-    cursor = 0
+    shift = _compute_start_shift(
+        bin_items,
+        budget=budget,
+        segment_alignment_boundary=segment_alignment_boundary,
+        pad_align=resolved_pad_align,
+    )
+    cursor = shift
     for seg, item in enumerate(bin_items, start=1):
       p = item.prompt_ids.shape[0]
       c = item.completion_ids.shape[0]
       n = p + c
-      if seg > 1:
+      # Skip aligning empty segments when shifted so trailing zero-token
+      # segments do not push `cursor` past `budget` (pre-pass verified fit).
+      if seg > 1 and (shift == 0 or n > 0):
         cursor = align_offset(cursor, segment_alignment_boundary)
       if cursor + n > budget:
         raise ValueError(
@@ -1031,9 +1081,16 @@ def pack_chunks_with_bins_fast(
     pad_id: int,
     segment_alignment_boundary: int,
     min_buffered_tokens: int = 0,
+    pad_position: PadPosition = DEFAULT_PAD_POSITION,
+    pad_align: int | None = None,
 ) -> tuple[list[tuple[PackedChunk, list[list[int]]]], list[int]]:
   """Packs chunks via `_packing_ext`, returning `(chunks_with_bins, leftover)`."""
   assert _packing_ext is not None
+  pad_position, resolved_pad_align = validate_pack_padding_config(
+      pad_position,
+      pad_align,
+      segment_alignment_boundary=segment_alignment_boundary,
+  )
   raw_chunks, leftover_indices = _packing_ext.pack_sequence_chunks_fast(
       items,
       list(carried),
@@ -1043,6 +1100,8 @@ def pack_chunks_with_bins_fast(
       pad_id,
       segment_alignment_boundary,
       min_buffered_tokens,
+      pad_position == "start",
+      resolved_pad_align or 1,
   )
   out: list[tuple[PackedChunk, list[list[int]]]] = []
   for (
@@ -1083,6 +1142,8 @@ def pack_core(
     max_segments_per_packed_row: int | None = None,
     pad_id: int = 0,
     segment_alignment_boundary: int = DEFAULT_SEGMENT_ALIGNMENT_BOUNDARY,
+    pad_position: PadPosition = DEFAULT_PAD_POSITION,
+    pad_align: int | None = None,
 ) -> list[PackedChunk]:
   """Packs `items` into a sequence of chunks, each containing `pack_size` PackedRows with `budget` tokens."""
   if budget <= 0:
@@ -1097,7 +1158,11 @@ def pack_core(
         "Max segments per packed row must be positive or None, got"
         f" {max_segments_per_packed_row}."
     )
-  _check_segment_alignment_boundary(segment_alignment_boundary)
+  pad_position, resolved_pad_align = validate_pack_padding_config(
+      pad_position,
+      pad_align,
+      segment_alignment_boundary=segment_alignment_boundary,
+  )
   if not items:
     return []
 
@@ -1114,6 +1179,8 @@ def pack_core(
         max_segments=max_segments,
         pad_id=pad_id,
         segment_alignment_boundary=segment_alignment_boundary,
+        pad_position=pad_position,
+        pad_align=resolved_pad_align,
     )
     return [chunk for chunk, _ in chunks_with_bins]
 
@@ -1136,6 +1203,8 @@ def pack_core(
             pad_id=pad_id,
             carried=carried,
             segment_alignment_boundary=segment_alignment_boundary,
+            pad_position=pad_position,
+            pad_align=resolved_pad_align,
         )
     )
   return chunks
