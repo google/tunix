@@ -12,6 +12,9 @@
 #   # 2a. Launch Dense Qwen3-0.6B (4x v5p, 20 steps; --smoke for 3 steps; --model stock for control):
 #   examples/frozenlake/zero_tim_gke/launch.sh up --image <REGISTRY/IMAGE:TAG> [options]
 #
+#   # 2a-vllm. Launch Dense Qwen3-0.6B with native vLLM-TPU Zero-TIM (no Docker build needed):
+#   examples/frozenlake/zero_tim_gke/launch.sh up --rollout-engine vllm [options]
+#
 #   # 2b. Launch MoE Qwen3-30B-A3B (16x v5p Pathways, 5 steps; --smoke for 2 steps; --model stock for control):
 #   examples/frozenlake/zero_tim_gke/launch.sh up --preset qwen3_30b_a3b --image <REGISTRY/IMAGE:TAG> --gcs-scratch gs://<BUCKET>/pathways-scratch [options]
 #
@@ -33,6 +36,11 @@ shift
 IMAGE="${IMAGE:-}"
 PRESET="${PRESET:-qwen3_0p6b}"
 MODEL_KIND="${MODEL_KIND:-zero_tim}"
+ROLLOUT_ENGINE="${ROLLOUT_ENGINE:-vanilla_v2}"
+TPU_INFERENCE_REPO="${TPU_INFERENCE_REPO:-https://github.com/lc5211/tpu-inference.git}"
+TPU_INFERENCE_REF="${TPU_INFERENCE_REF:-zero-tim-qwen3}"
+TUNIX_REPO="${TUNIX_REPO:-https://github.com/google/tunix.git}"
+TUNIX_REF="${TUNIX_REF:-zero_tim_qwen3_vllm_tpu}"
 NUM_BATCHES="${NUM_BATCHES:-}"
 JOBSET_NAME="${JOBSET_NAME:-}"
 NAMESPACE="${NAMESPACE:-default}"
@@ -66,6 +74,11 @@ while [[ $# -gt 0 ]]; do
     --image) IMAGE="$2"; shift 2 ;;
     --preset) PRESET="$2"; shift 2 ;;
     --model) MODEL_KIND="$2"; shift 2 ;;
+    --rollout-engine) ROLLOUT_ENGINE="$2"; shift 2 ;;
+    --tpu-inference-repo) TPU_INFERENCE_REPO="$2"; shift 2 ;;
+    --tpu-inference-ref) TPU_INFERENCE_REF="$2"; shift 2 ;;
+    --tunix-repo) TUNIX_REPO="$2"; shift 2 ;;
+    --tunix-ref) TUNIX_REF="$2"; shift 2 ;;
     --num-batches) NUM_BATCHES="$2"; shift 2 ;;
     --smoke) SMOKE=1; shift ;;
     --name) JOBSET_NAME="$2"; shift 2 ;;
@@ -111,17 +124,33 @@ case "${MODEL_KIND}" in
   *) die "--model must be 'zero_tim' or 'stock', got '${MODEL_KIND}'" ;;
 esac
 
+case "${ROLLOUT_ENGINE}" in
+  vanilla_v2|vllm) ;;
+  *) die "--rollout-engine must be 'vanilla_v2' or 'vllm', got '${ROLLOUT_ENGINE}'" ;;
+esac
+
 # Apply preset-aware defaults without overriding explicit user flags.
 if [[ "${PRESET}" == "qwen3_0p6b" ]]; then
-  TEMPLATE_FILE="${HERE}/jobset_v5p.yaml"
+  if [[ "${ROLLOUT_ENGINE}" == "vllm" ]]; then
+    TEMPLATE_FILE="${HERE}/jobset_v5p_vllm.yaml"
+    IMAGE="${IMAGE:-vllm/vllm-tpu:nightly-20261211-430b4cf-b54e0cc}"
+    ZERO_TIM_FLAG=$([[ "${MODEL_KIND}" == "zero_tim" ]] && echo 1 || echo 0)
+    MAX_RESTARTS="${MAX_RESTARTS:-2}"
+  else
+    TEMPLATE_FILE="${HERE}/jobset_v5p.yaml"
+    MAX_RESTARTS="${MAX_RESTARTS:-1}"
+  fi
   TOPOLOGY="${TOPOLOGY:-2x2x1}"
-  MAX_RESTARTS="${MAX_RESTARTS:-1}"
   if [[ -z "${NUM_BATCHES}" ]]; then
     NUM_BATCHES=$([[ "${SMOKE}" == 1 ]] && echo 3 || echo 20)
   fi
   if [[ -z "${JOBSET_NAME}" ]]; then
     slug="${MODEL_KIND//_/-}"
-    JOBSET_NAME="tunix-${slug}-fl-v5p"
+    if [[ "${ROLLOUT_ENGINE}" == "vllm" ]]; then
+      JOBSET_NAME="tunix-${slug}-vllm-fl-v5p"
+    else
+      JOBSET_NAME="tunix-${slug}-fl-v5p"
+    fi
     [[ "${SMOKE}" == 1 ]] && JOBSET_NAME="${JOBSET_NAME}-smoke"
   fi
 else
@@ -274,6 +303,11 @@ EOF
     export R_CPU_NODEPOOL_BLOCK="${CPU_NODEPOOL_BLOCK}"
     export R_WANDB_ENV_BLOCK="${WANDB_ENV_BLOCK}"
     export R_MODEL_KIND="${MODEL_KIND}"
+    export R_ZERO_TIM_FLAG="${ZERO_TIM_FLAG:-1}"
+    export R_TPU_INFERENCE_REPO="${TPU_INFERENCE_REPO}"
+    export R_TPU_INFERENCE_REF="${TPU_INFERENCE_REF}"
+    export R_TUNIX_REPO="${TUNIX_REPO}"
+    export R_TUNIX_REF="${TUNIX_REF}"
     export R_NUM_BATCHES="${NUM_BATCHES}"
     export R_DATA_GCS_URI="${DATA_GCS_URI}"
     export R_MODEL_GCS_URI="${MODEL_GCS_URI}"
