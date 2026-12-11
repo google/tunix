@@ -11,6 +11,8 @@ from typing import Any, Final, Generic, TypeVar
 import weakref
 
 from absl import logging
+import numpy as np
+from tunix.trajectory import telemetry as telemetry_lib
 from tunix.trajectory import trajectory as trajectory_lib
 
 # Default maximum number of pending WriteTasks buffered in AsyncWriter's queue.
@@ -50,6 +52,14 @@ _BATCH_WAIT_STEP_DOWN_FRACTION: Final[float] = 0.04
 # Default maximum time in seconds `close()` waits for the worker thread to drain
 # queued writes before discarding remaining tasks.
 DEFAULT_CLOSE_TIMEOUT_S: Final[float] = 60.0
+
+# Fixed per-task byte overhead added to every WriteTask estimate to cover the
+# task container, TrajectoryMetadata, and TrajectoryMetrics envelope without
+# recursive traversal (aligned with the AsyncWriter byte-budget estimator).
+_BASE_TASK_OVERHEAD_BYTES: Final[int] = 2048
+
+# Estimated CPython heap bytes per element in a Python list of boxed scalars.
+_SCALAR_LIST_ITEM_BYTES: Final[int] = 32
 
 
 @dataclasses.dataclass(frozen=True)
@@ -142,6 +152,37 @@ class WriteTask:
 
 
 _TaskT = TypeVar("_TaskT", bound=WriteTask)
+
+
+def _task_record_type(task: WriteTask) -> str:
+  """Returns the bounded record-type label for `task`."""
+  if task.metrics is not None:
+    return "metrics"
+  if task.step is not None:
+    return "step"
+  return "metadata"
+
+
+def _estimate_task_bytes(task: WriteTask) -> int:
+  """Estimates payload bytes for a WriteTask without recursive traversal."""
+  total = _BASE_TASK_OVERHEAD_BYTES
+  step = task.step
+  if step is None:
+    return total
+  total += len(step.message)
+  if step.reasoning_content is not None:
+    total += len(step.reasoning_content)
+  if step.observation is not None:
+    for result in step.observation.results:
+      if result.content is not None:
+        total += len(result.content)
+  for field_name in step.EXCLUDABLE_ARRAY_FIELDS:
+    array = getattr(step, field_name)
+    if isinstance(array, np.ndarray):
+      total += int(array.nbytes)
+    elif isinstance(array, list):
+      total += len(array) * _SCALAR_LIST_ITEM_BYTES
+  return total
 
 
 def _merge_queued_metrics_tasks(
@@ -360,6 +401,8 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       batching: BatchConfig | None = DEFAULT_BATCH_CONFIG,
       copy_step: bool = False,
       exclude_step_arrays: Collection[str] = (),
+      backend: str | None = None,
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ):
     """Initializes AsyncWriter without starting the background worker.
 
@@ -378,6 +421,11 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
         `Step.without_excluded_fields`) before queueing a step write. Only the
         container type is checked here; field names are validated against the
         step schema by the owning store. Defaults to keeping all arrays.
+      backend: Optional storage backend label (such as `"file"` or `"sql"`)
+        passed to the registered `StoreTelemetry` factory when `telemetry` is
+        None.
+      telemetry: Optional explicit `StoreTelemetry` adapter; when None, uses
+        `telemetry_lib.create_telemetry(backend, self._queue.qsize)`.
 
     Raises:
       ValueError: If `max_queue_size` is not positive.
@@ -420,6 +468,13 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     # lifecycle is managed automatically.
     self._closed: bool = False
     self._worker_thread: threading.Thread | None = None
+    self._batch_failed_lock = threading.Lock()
+    self._batch_failed_ids: set[int] = set()
+    self._telemetry: telemetry_lib.StoreTelemetry = (
+        telemetry
+        if telemetry is not None
+        else telemetry_lib.create_telemetry(backend, self._queue.qsize)
+    )
     # Drained by `_close_live_writers` at interpreter exit.
     _LIVE_WRITERS.add(self)
 
@@ -469,6 +524,11 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     with self._lock:
       return self._closed
 
+  @property
+  def telemetry(self) -> telemetry_lib.StoreTelemetry:
+    """Returns the `StoreTelemetry` adapter for this writer."""
+    return self._telemetry
+
   def _enqueue(self, task: _TaskT) -> None:
     """Enqueues a task for asynchronous processing by the worker thread.
 
@@ -493,6 +553,7 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       )
     if self._copy_step and task.step is not None:
       object.__setattr__(task, "step", trajectory_lib.deep_copy(task.step))
+    drop_warning: tuple[str, tuple[Any, ...]] | None = None
     with self._lock:
       if self._closed:
         raise RuntimeError(
@@ -501,47 +562,58 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
 
       queue_size = self._queue.qsize()
       if task.step is not None and queue_size >= self._step_queue_limit:
-        logging.warning(
-            "%s step queue reached capacity (%d/%d); dropped step_id=%s"
-            " for trajectory_id=%s.",
-            self._thread_name,
-            queue_size,
-            self._step_queue_limit,
-            task.step.step_id,
-            trajectory_id,
+        drop_warning = (
+            (
+                "%s step queue reached capacity (%d/%d); dropped step_id=%s"
+                " for trajectory_id=%s."
+            ),
+            (
+                self._thread_name,
+                queue_size,
+                self._step_queue_limit,
+                task.step.step_id,
+                trajectory_id,
+            ),
         )
-        return
+      elif task.metrics is not None and queue_size >= self._metrics_queue_limit:
+        drop_warning = (
+            (
+                "%s metrics queue reached capacity (%d/%d); dropped metrics"
+                " for trajectory_id=%s."
+            ),
+            (
+                self._thread_name,
+                queue_size,
+                self._metrics_queue_limit,
+                trajectory_id,
+            ),
+        )
+      elif queue_size >= self._max_queue_size:
+        drop_warning = (
+            (
+                "%s queue is full (%d/%d); dropped metadata task for"
+                " trajectory_id=%s."
+            ),
+            (
+                self._thread_name,
+                queue_size,
+                self._max_queue_size,
+                trajectory_id,
+            ),
+        )
+      else:
+        if self._worker_thread is None:
+          self._worker_thread = threading.Thread(
+              target=self._worker_loop,
+              name=self._thread_name,
+              daemon=True,
+          )
+          self._worker_thread.start()
+        self._queue.put_nowait(task)
 
-      if task.metrics is not None and queue_size >= self._metrics_queue_limit:
-        logging.warning(
-            "%s metrics queue reached capacity (%d/%d); dropped metrics"
-            " for trajectory_id=%s.",
-            self._thread_name,
-            queue_size,
-            self._metrics_queue_limit,
-            trajectory_id,
-        )
-        return
-
-      if queue_size >= self._max_queue_size:
-        logging.warning(
-            "%s queue is full (%d/%d); dropped metadata task for"
-            " trajectory_id=%s.",
-            self._thread_name,
-            queue_size,
-            self._max_queue_size,
-            trajectory_id,
-        )
-        return
-
-      if self._worker_thread is None:
-        self._worker_thread = threading.Thread(
-            target=self._worker_loop,
-            name=self._thread_name,
-            daemon=True,
-        )
-        self._worker_thread.start()
-      self._queue.put_nowait(task)
+    if drop_warning is not None:
+      self._telemetry.record_lost_tasks("queue_full")
+      logging.warning(drop_warning[0], *drop_warning[1])
 
   def _worker_loop(self) -> None:
     """Collects task batches from the queue and passes them to `_process_batch`.
@@ -556,18 +628,8 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
         tasks = self._collect_next_batch()
         if not tasks:
           break
-
         try:
-          if ready_tasks := [t for t in tasks if self._project_task_to_atif(t)]:
-            self._process_batch(ready_tasks)
-          else:
-            self._decrease_batch_wait()
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-          if self._should_batch_on_error(exc):
-            self._increase_batch_wait()
-          logging.exception(
-              "%s failed to process a write batch.", self._thread_name
-          )
+          self._execute_batch(tasks)
         finally:
           for _ in tasks:
             self._queue.task_done()
@@ -575,6 +637,39 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       logging.exception("%s exited on an unhandled error.", self._thread_name)
     finally:
       self._on_worker_exit()
+
+  def _execute_batch(self, tasks: Sequence[_TaskT]) -> None:
+    """Projects, writes, and records telemetry for one collected task batch."""
+    with self._batch_failed_lock:
+      self._batch_failed_ids.clear()
+    # Estimate payload bytes before `to_atif()` converts Tunix steps into base
+    # ATIF `Step` objects whose `EXCLUDABLE_ARRAY_FIELDS` is empty.
+    bytes_by_task_id = {id(t): _estimate_task_bytes(t) for t in tasks}
+    ready_tasks = [t for t in tasks if self._project_task_to_atif(t)]
+    if not ready_tasks:
+      self._decrease_batch_wait()
+      return
+    try:
+      with self._telemetry.track_write():
+        self._process_batch(ready_tasks)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      with self._batch_failed_lock:
+        already_recorded = len(self._batch_failed_ids)
+      remaining_failed = len(ready_tasks) - already_recorded
+      if remaining_failed > 0:
+        self._telemetry.record_lost_tasks("write_error", remaining_failed)
+      if self._should_batch_on_error(exc):
+        self._increase_batch_wait()
+      logging.exception(
+          "%s failed to process a write batch.", self._thread_name
+      )
+    else:
+      try:
+        self._record_batch_success(ready_tasks, bytes_by_task_id)
+      except Exception:  # pylint: disable=broad-exception-caught
+        logging.exception(
+            "%s failed to record batch success telemetry.", self._thread_name
+        )
 
   def _on_worker_exit(self) -> None:
     """Lifecycle hook invoked on the worker thread before it terminates."""
@@ -585,6 +680,7 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       task.to_atif()
       return True
     except Exception:  # pylint: disable=broad-exception-caught
+      self._telemetry.record_lost_tasks("write_error")
       self._safe_log_task_error(task)
       return False
 
@@ -653,6 +749,36 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     except Exception:  # pylint: disable=broad-exception-caught
       logging.exception("%s failed to log a task error.", self._thread_name)
 
+  def _record_batch_write_errors(self, failed_tasks: Sequence[_TaskT]) -> None:
+    """Marks `failed_tasks` as failed in the active batch and records loss."""
+    if not failed_tasks:
+      return
+    with self._batch_failed_lock:
+      for task in failed_tasks:
+        self._batch_failed_ids.add(id(task))
+    self._telemetry.record_lost_tasks("write_error", len(failed_tasks))
+
+  def _record_batch_success(
+      self,
+      ready_tasks: Sequence[_TaskT],
+      bytes_by_task_id: dict[int, int],
+  ) -> None:
+    """Records succeeded task count and estimated bytes for a finished batch."""
+    with self._batch_failed_lock:
+      failed_ids = set(self._batch_failed_ids)
+    succeeded = [t for t in ready_tasks if id(t) not in failed_ids]
+    if not succeeded:
+      return
+    self._telemetry.record_tasks_written(len(succeeded))
+    bytes_by_type: dict[str, int] = {}
+    for task in succeeded:
+      record_type = _task_record_type(task)
+      bytes_by_type[record_type] = (
+          bytes_by_type.get(record_type, 0) + bytes_by_task_id[id(task)]
+      )
+    for record_type, num_bytes in bytes_by_type.items():
+      self._telemetry.record_bytes_written(record_type, num_bytes)
+
   def _process_batch(self, tasks: Sequence[_TaskT]) -> None:
     """Processes a batch of `WriteTask` items collected from the queue.
 
@@ -665,6 +791,7 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       try:
         self._process_task(task)
       except Exception as exc:  # pylint: disable=broad-exception-caught
+        self._record_batch_write_errors((task,))
         if self._should_batch_on_error(exc):
           had_batchable_error = True
         self._safe_log_task_error(task)
@@ -741,7 +868,32 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     """
     if self.is_closed:
       return
-    self._queue.join()
+    with self._telemetry.track_caller_stall("flush"):
+      self._queue.join()
+
+  def _discard_remaining_tasks(self, timeout: float | None) -> None:
+    """Drains and discards remaining queued tasks after a close timeout."""
+    discarded_traj_ids: set[str] = set()
+    discarded_count = 0
+    while True:
+      try:
+        task = self._queue.get_nowait()
+        self._queue.task_done()
+        if task is not None:
+          discarded_count += 1
+          if task.trajectory_id:
+            discarded_traj_ids.add(task.trajectory_id)
+      except queue.Empty:
+        break
+    self._queue.put(None)
+    self._telemetry.record_lost_tasks("close_timeout", discarded_count)
+    logging.warning(
+        "%s did not finish within the %s second timeout. Discarded"
+        " remaining tasks for trajectory IDs: %s",
+        self._thread_name,
+        timeout,
+        sorted(discarded_traj_ids),
+    )
 
   def close(self, timeout: float | None = DEFAULT_CLOSE_TIMEOUT_S) -> None:
     """Flushes pending writes and shuts down the background worker thread.
@@ -762,32 +914,22 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
         terminate. Defaults to `DEFAULT_CLOSE_TIMEOUT_S`.
     """
     _LIVE_WRITERS.discard(self)
-    with self._lock:
-      if not self._closed:
-        self._closed = True
-        if self._worker_thread is not None:
-          self._queue.put(None)
+    try:
+      with self._lock:
+        worker = self._worker_thread
+        first_close = not self._closed
+        if first_close:
+          self._closed = True
+          if worker is not None:
+            self._queue.put(None)
 
-    if self._worker_thread is not None and self._worker_thread.is_alive():
-      self._worker_thread.join(timeout=timeout)
-      if self._worker_thread.is_alive():
-        discarded_traj_ids = set()
-        while True:
-          try:
-            task = self._queue.get_nowait()
-            self._queue.task_done()
-            if task is not None and task.trajectory_id:
-              discarded_traj_ids.add(task.trajectory_id)
-          except queue.Empty:
-            break
-        self._queue.put(None)
-        logging.warning(
-            "%s did not finish within the %s second timeout. Discarded"
-            " remaining tasks for trajectory IDs: %s",
-            self._thread_name,
-            timeout,
-            sorted(discarded_traj_ids),
-        )
+      if worker is not None and (first_close or worker.is_alive()):
+        with self._telemetry.track_caller_stall("close"):
+          worker.join(timeout=timeout)
+        if worker.is_alive():
+          self._discard_remaining_tasks(timeout)
+    finally:
+      self._telemetry.close()
 
   def __del__(self) -> None:
     """Destructor to ensure worker thread shutdown is signaled.

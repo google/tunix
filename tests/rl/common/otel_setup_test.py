@@ -34,7 +34,9 @@ from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.util import _once
 from tunix.rl.common import lineage
+from tunix.rl.common import otel_metrics as rl_otel_metrics
 from tunix.rl.common import otel_setup
+from tunix.trajectory import telemetry as trajectory_telemetry
 
 # pylint: disable=g-import-not-at-top
 try:
@@ -45,8 +47,9 @@ except ImportError:
 
 
 def _reset_global_providers() -> None:
-  """Resets process-global OpenTelemetry providers and lineage event sink."""
+  """Resets process-global OTel providers, lineage sink, and store telemetry."""
   lineage.set_event_sink(None)
+  trajectory_telemetry.set_telemetry_factory(None)
   # pylint: disable=protected-access
   otel_setup._installed_pid = None
   prev_log_provider = otel_logs._internal._LOGGER_PROVIDER
@@ -692,6 +695,54 @@ class OtelSetupTest(absltest.TestCase):
               endpoint="http://127.0.0.1:1",
               export_timeout_s=bad_timeout,
           )
+
+  def test_setup_metrics_registers_trajectory_store_telemetry_factory(self):
+    self.assertIs(
+        trajectory_telemetry.create_telemetry("file", lambda: 0),
+        trajectory_telemetry.NOOP_TELEMETRY,
+    )
+    metric_fakes = []
+
+    def _make_metric_exporter(**kw):
+      fake = _RecordingMetricExporter(**kw)
+      metric_fakes.append(fake)
+      return fake
+
+    with (
+        mock.patch.object(
+            otlp_metric_exporter,
+            "OTLPMetricExporter",
+            side_effect=_make_metric_exporter,
+        ),
+        mock.patch.object(
+            otlp_log_exporter,
+            "OTLPLogExporter",
+            side_effect=_RecordingLogExporter,
+        ),
+    ):
+      self.assertTrue(
+          otel_setup.setup_metrics(
+              service_name="tunix-rollout",
+              endpoint="http://127.0.0.1:4317",
+          )
+      )
+    emitter = trajectory_telemetry.create_telemetry("file", lambda: 4)
+    self.addCleanup(emitter.close)
+    self.assertIsInstance(emitter, rl_otel_metrics.TrajectoryStoreOtelMetrics)
+    emitter.record_tasks_written(2)
+    provider = otel_metrics.get_meter_provider()
+    self.assertIsInstance(provider, MeterProvider)
+    self.assertTrue(provider.force_flush())
+    exported = {}
+    for batch in metric_fakes[0].exports:
+      for rm in batch.resource_metrics:
+        for sm in rm.scope_metrics:
+          for metric in sm.metrics:
+            exported[metric.name] = list(metric.data.data_points)
+    self.assertEqual(
+        exported["tunix.traj_store.tasks_written_total"][0].value, 2
+    )
+    self.assertEqual(exported["tunix.traj_store.queue_depth"][0].value, 4)
 
 
 if __name__ == "__main__":

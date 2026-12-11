@@ -26,6 +26,7 @@ from opentelemetry.sdk.metrics import export as sdk_export
 from tunix.rl.common import otel_metrics
 from tunix.rl.common import otel_registry
 from tunix.tests.rl import otel_testing
+from tunix.trajectory import telemetry as trajectory_telemetry
 
 
 class _DummyEmitter:
@@ -823,6 +824,187 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
       noop.close()
       with self.assertRaisesRegex(ValueError, "Unknown orchestrator phase"):
         noop.record_phase_time(cast(Any, "bogus_phase"), 0.1)
+
+
+class TrajectoryStoreOtelMetricsTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_emitter_matches_registry_specs_one_to_one(self):
+    emitter = otel_metrics.TrajectoryStoreOtelMetrics(
+        "file", lambda: 3, meter_provider=self.provider
+    )
+    self.addCleanup(emitter.close)
+    with emitter.track_caller_stall("enqueue"):
+      pass
+    with emitter.track_write():
+      pass
+    emitter.record_tasks_written(2)
+    emitter.record_bytes_written("step", 512)
+
+    kinds, _ = otel_testing.collect_metric_kinds_and_points(self.reader)
+    collected = otel_testing.collect_metrics(self.reader)
+    traj_specs = otel_registry.specs_by_role()["traj_store"]
+    expected_specs = {spec.name: spec.kind for spec in traj_specs}
+    self.assertEqual(kinds, expected_specs)
+    # `tunix_role` is promoted from process Resource attributes by the OTel
+    # collector (`otel-collector.yaml`), not stamped per-point in-process.
+    collector_promoted = frozenset({"tunix_role"})
+    for spec in traj_specs:
+      self.assertNotEmpty(collected[spec.name])
+      for _, _, attrs in collected[spec.name]:
+        self.assertEqual(
+            set(attrs.keys()), set(spec.group_by) - collector_promoted
+        )
+
+  def test_aggregates_queue_depth_per_backend_and_records_all_counters(self):
+    file_a = otel_metrics.TrajectoryStoreOtelMetrics(
+        "file", lambda: 4, meter_provider=self.provider
+    )
+    file_b = otel_metrics.TrajectoryStoreOtelMetrics(
+        "file", lambda: 6, meter_provider=self.provider
+    )
+    sql_a = otel_metrics.TrajectoryStoreOtelMetrics(
+        "sql", lambda: 2, meter_provider=self.provider
+    )
+    self.addCleanup(file_a.close)
+    self.addCleanup(file_b.close)
+    self.addCleanup(sql_a.close)
+
+    with file_a.track_caller_stall("read"):
+      pass
+    with file_a.track_write():
+      pass
+    file_a.record_lost_tasks("queue_full", 2)
+    file_a.record_lost_tasks("write_error", 0)  # Zero increment is a no-op.
+    file_a.record_tasks_written(5)
+    file_a.record_bytes_written("step", 1024)
+    file_a.record_bytes_written("metadata", 128)
+    sql_a.record_bytes_written("metrics", 64)
+
+    collected = otel_testing.collect_metrics(self.reader)
+    queue_by_backend = {
+        attrs["backend"]: val
+        for val, _, attrs in collected[
+            otel_registry.TRAJ_STORE_QUEUE_DEPTH_SPEC.name
+        ]
+    }
+    self.assertEqual(queue_by_backend, {"file": 10, "sql": 2})
+
+    lost_by_key = {
+        (attrs["backend"], attrs["reason"]): val
+        for val, _, attrs in collected[
+            otel_registry.TRAJ_STORE_LOST_TASKS_TOTAL_SPEC.name
+        ]
+    }
+    self.assertEqual(lost_by_key[("file", "queue_full")], 2)
+    self.assertEqual(lost_by_key[("file", "write_error")], 0)
+    self.assertEqual(lost_by_key[("file", "close_timeout")], 0)
+    self.assertEqual(lost_by_key[("sql", "queue_full")], 0)
+
+    written_by_backend = {
+        attrs["backend"]: val
+        for val, _, attrs in collected[
+            otel_registry.TRAJ_STORE_TASKS_WRITTEN_TOTAL_SPEC.name
+        ]
+    }
+    self.assertEqual(written_by_backend, {"file": 5, "sql": 0})
+
+    bytes_by_key = {
+        (attrs["backend"], attrs["record_type"]): val
+        for val, _, attrs in collected[
+            otel_registry.TRAJ_STORE_BYTES_WRITTEN_TOTAL_SPEC.name
+        ]
+    }
+    self.assertEqual(
+        bytes_by_key,
+        {
+            ("file", "step"): 1024,
+            ("file", "metadata"): 128,
+            ("sql", "metrics"): 64,
+        },
+    )
+
+    caller_counts = {
+        (attrs["backend"], attrs["op"]): count
+        for _, count, attrs in collected[
+            otel_registry.TRAJ_STORE_CALLER_STALL_SEC_SPEC.name
+        ]
+    }
+    self.assertEqual(caller_counts, {("file", "read"): 1})
+
+    file_a.close()
+    collected_after_close = otel_testing.collect_metrics(self.reader)
+    queue_after_close = {
+        attrs["backend"]: val
+        for val, _, attrs in collected_after_close[
+            otel_registry.TRAJ_STORE_QUEUE_DEPTH_SPEC.name
+        ]
+    }
+    self.assertEqual(queue_after_close, {"file": 6, "sql": 2})
+
+  def test_noop_when_opentelemetry_is_unavailable(self):
+    depth_fn = mock.MagicMock(return_value=5)
+    with mock.patch.object(otel_metrics, "otel_api", None):
+      emitter = otel_metrics.TrajectoryStoreOtelMetrics("file", depth_fn)
+      with emitter.track_caller_stall("enqueue"):
+        pass
+      with emitter.track_write():
+        pass
+      emitter.record_lost_tasks("queue_full")
+      emitter.record_bytes_written("step", 10)
+      emitter.close()
+    depth_fn.assert_not_called()
+
+  def test_noop_for_default_proxy_and_noop_meter_providers(self):
+    depth_fn = mock.MagicMock(return_value=5)
+    self.assertEqual(
+        type(otel_api.get_meter_provider()).__name__, "_ProxyMeterProvider"
+    )
+    for meter_provider in (None, otel_api.NoOpMeterProvider()):
+      emitter = otel_metrics.TrajectoryStoreOtelMetrics(
+          "sql", depth_fn, meter_provider=meter_provider
+      )
+      with emitter.track_caller_stall("enqueue"):
+        pass
+      with emitter.track_write():
+        pass
+      emitter.close()
+    depth_fn.assert_not_called()
+
+  def test_register_trajectory_store_telemetry_wires_factory(self):
+    self.addCleanup(trajectory_telemetry.set_telemetry_factory, None)
+    otel_metrics.register_trajectory_store_telemetry(
+        meter_provider=self.provider
+    )
+    emitter = trajectory_telemetry.create_telemetry("file", lambda: 7)
+    self.addCleanup(emitter.close)
+    with emitter.track_caller_stall("enqueue"):
+      pass
+    self.assertIs(
+        trajectory_telemetry.create_telemetry("unknown", lambda: 1),
+        trajectory_telemetry.NOOP_TELEMETRY,
+    )
+    collected = otel_testing.collect_metrics(self.reader)
+    queue_by_backend = {
+        attrs["backend"]: val
+        for val, _, attrs in collected[
+            otel_registry.TRAJ_STORE_QUEUE_DEPTH_SPEC.name
+        ]
+    }
+    self.assertEqual(queue_by_backend, {"file": 7})
+
+  def test_rejects_unknown_or_none_backend(self):
+    for bad_backend in (None, "unknown", ""):
+      with self.subTest(bad_backend=bad_backend):
+        with self.assertRaisesRegex(ValueError, "Unknown traj_store backend"):
+          otel_metrics.TrajectoryStoreOtelMetrics(
+              cast(Any, bad_backend), lambda: 0, meter_provider=self.provider
+          )
 
 
 if __name__ == "__main__":

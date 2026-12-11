@@ -31,7 +31,12 @@ import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
 Role = Literal[
-    "rollout", "trainer", "fault_tolerance", "weight_sync", "orchestrator"
+    "rollout",
+    "trainer",
+    "fault_tolerance",
+    "weight_sync",
+    "orchestrator",
+    "traj_store",
 ]
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
@@ -82,6 +87,10 @@ OrchestratorPhase = Literal[
     "weight_sync",
 ]
 OrchestratorQueue = Literal["raw_partial", "raw_ready", "scored"]
+TrajStoreBackend = Literal["file", "sql"]
+TrajStoreCallerOp = Literal["enqueue", "flush", "read", "close"]
+TrajStoreLostReason = Literal["queue_full", "write_error", "close_timeout"]
+TrajStoreRecordType = Literal["step", "metadata", "metrics"]
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
@@ -96,6 +105,16 @@ WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
 ORCHESTRATOR_MODES: tuple[OrchestratorMode, ...] = get_args(OrchestratorMode)
 ORCHESTRATOR_PHASES: tuple[OrchestratorPhase, ...] = get_args(OrchestratorPhase)
 ORCHESTRATOR_QUEUES: tuple[OrchestratorQueue, ...] = get_args(OrchestratorQueue)
+TRAJ_STORE_BACKENDS: tuple[TrajStoreBackend, ...] = get_args(TrajStoreBackend)
+TRAJ_STORE_CALLER_OPS: tuple[TrajStoreCallerOp, ...] = get_args(
+    TrajStoreCallerOp
+)
+TRAJ_STORE_LOST_REASONS: tuple[TrajStoreLostReason, ...] = get_args(
+    TrajStoreLostReason
+)
+TRAJ_STORE_RECORD_TYPES: tuple[TrajStoreRecordType, ...] = get_args(
+    TrajStoreRecordType
+)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -123,6 +142,7 @@ ROLE_TITLES: Mapping[Role, str] = {
     "fault_tolerance": "Fault Tolerance",
     "weight_sync": "Weight Sync",
     "orchestrator": "Orchestrator",
+    "traj_store": "Trajectory Store",
 }
 
 
@@ -704,5 +724,101 @@ ORCHESTRATOR_STEP_SPEC = register(
         ),
         y_label="step",
         aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+)
+TRAJ_STORE_CALLER_STALL_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.caller_stall_sec",
+        kind="histogram",
+        role="traj_store",
+        unit="s",
+        description=(
+            "Caller-thread wall seconds spent in TrajectoryStore operations"
+            " (enqueue, flush, read, close)."
+        ),
+        group_by=("tunix_role", "backend", "op"),
+        y_label="seconds",
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+)
+TRAJ_STORE_WRITE_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.write_sec",
+        kind="histogram",
+        role="traj_store",
+        unit="s",
+        description=(
+            "Background AsyncWriter batch processing duration (serialization"
+            " and storage persistence)."
+        ),
+        group_by=("backend",),
+        y_label="seconds",
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+)
+TRAJ_STORE_QUEUE_DEPTH_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.queue_depth",
+        kind="gauge",
+        role="traj_store",
+        unit="{task}",
+        description=(
+            "Pending write tasks buffered in TrajectoryStore AsyncWriter"
+            " queues."
+        ),
+        group_by=("backend",),
+        y_label="tasks",
+        aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+)
+TRAJ_STORE_LOST_TASKS_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.lost_tasks_total",
+        kind="counter",
+        role="traj_store",
+        unit="{task}",
+        description=(
+            "Cumulative TrajectoryStore write tasks dropped on queue capacity"
+            " limits, persistence errors, or close drain timeouts."
+        ),
+        group_by=("backend", "reason"),
+        y_label="tasks/s",
+        plot_type="STACKED_BAR",
+    )
+)
+TRAJ_STORE_TASKS_WRITTEN_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.tasks_written_total",
+        kind="counter",
+        role="traj_store",
+        unit="{task}",
+        description=(
+            "Cumulative TrajectoryStore write tasks successfully persisted by"
+            " AsyncWriter."
+        ),
+        group_by=("backend",),
+        y_label="tasks/s",
+    )
+)
+TRAJ_STORE_BYTES_WRITTEN_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.bytes_written_total",
+        kind="counter",
+        role="traj_store",
+        unit="By",
+        description=(
+            "Cumulative estimated TrajectoryStore payload bytes written by"
+            " AsyncWriter across backends and record types (step, metadata,"
+            " metrics)."
+        ),
+        group_by=("backend", "record_type"),
+        y_label="bytes/s",
+        plot_type="STACKED_AREA",
     )
 )

@@ -1,7 +1,11 @@
 """Testing utilities and fixtures for trajectory tests."""
 
+import collections
+from collections.abc import Iterator
+import contextlib
 import dataclasses
 import datetime
+import threading
 from typing import Final
 
 from absl.testing import parameterized
@@ -365,3 +369,48 @@ class TrajectoryTestCase(parameterized.TestCase):
         expected, (trajectory_lib.Trajectory, trajectory_lib.TunixTrajectory)
     )
     self.assertEqual(actual.model_dump(), expected.model_dump(), msg=msg)
+
+
+class RecordingTelemetry:
+  """Thread-safe in-memory `StoreTelemetry` fake for trajectory unit tests."""
+
+  def __init__(self) -> None:
+    self._lock = threading.Lock()
+    self.caller_ops: collections.Counter[str] = collections.Counter()
+    self.write_count: int = 0
+    self.lost_tasks: collections.Counter[str] = collections.Counter()
+    self.tasks_written: int = 0
+    self.bytes_written: collections.Counter[str] = collections.Counter()
+    self.closed: int = 0
+
+  @contextlib.contextmanager
+  def track_caller_stall(self, op: str) -> Iterator[None]:
+    try:
+      yield
+    finally:
+      with self._lock:
+        self.caller_ops[op] += 1
+
+  @contextlib.contextmanager
+  def track_write(self) -> Iterator[None]:
+    try:
+      yield
+    finally:
+      with self._lock:
+        self.write_count += 1
+
+  def record_lost_tasks(self, reason: str, count: int = 1) -> None:
+    with self._lock:
+      self.lost_tasks[reason] += count
+
+  def record_tasks_written(self, count: int = 1) -> None:
+    with self._lock:
+      self.tasks_written += count
+
+  def record_bytes_written(self, record_type: str, num_bytes: int) -> None:
+    with self._lock:
+      self.bytes_written[record_type] += num_bytes
+
+  def close(self) -> None:
+    with self._lock:
+      self.closed += 1
