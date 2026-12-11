@@ -181,7 +181,7 @@ jobs:
       - name: Run tunix tests not covered by the above categories
         run: |
           # This category is to catch tests added but not covered by CI yet. Whenever you add new folders under tests/, please add a new category above and skip those tests here.
-          # CPU-offloaded directories (perf, utils, common, examples, processors, tests, sft, distillation, rl; tests/tests/rl runs in the dist_rl shard), CPU generate tests (beam_search_test.py, mappings_config_test.py, vllm_hf_manifest_test.py, vllm_hf_manifests/qwen3_test.py, utils_test.py), and tests/lazy_import_test.py are run in cpu-tests.yml.
+          # CPU-offloaded directories (perf, utils, common, examples, processors, tests, sft, distillation, rl; tests/tests/rl and the distributed-RL tests in tests/rl/common, tests/rl/train, tests/rl/weight_sync, tests/rl/rollout, and tests/rl/infra/queue run in the dist_rl shard), CPU generate tests (beam_search_test.py, mappings_config_test.py, vllm_hf_manifest_test.py, vllm_hf_manifests/qwen3_test.py, utils_test.py), and tests/lazy_import_test.py are run in cpu-tests.yml.
           python -m pytest tests/ -v --tb=short --ignore=tests/lazy_import_test.py --ignore=tests/perf/ --ignore=tests/models/ --ignore=tests/cli/ --ignore=tests/utils/ --ignore=tests/common/ --ignore=tests/examples/ --ignore=tests/processors/ --ignore=tests/tests/ --ignore=tests/generate/ --ignore=tests/sft/ --ignore=tests/distillation/ --ignore=tests/rl/ --ignore=tests/smoke_tests/ --ignore=tests/dist_rl/ --ignore=tests/trajectory/ --ignore=tests/benchmarks/ --ignore=tests/experimental/ || code=$?
           if [ "${code:-0}" = "5" ]; then
             echo "No tests collected (expected)."
@@ -348,8 +348,8 @@ jobs:
       # the internal raiden_integration_test instead.
       - name: Run Raiden weight sync unit and TPU integration tests
         run: |
-          JAX_PLATFORMS=cpu python3 -m pytest tests/dist_rl/weight_sync/raiden_synchronizer_test.py -v --tb=short
-          python3 -m pytest tests/dist_rl/weight_sync/raiden_integration_test.py -v --tb=short
+          JAX_PLATFORMS=cpu python3 -m pytest tests/rl/weight_sync/raiden_synchronizer_test.py -v --tb=short
+          python3 -m pytest tests/rl/weight_sync/raiden_integration_test.py -v --tb=short
 
       # `LOG_ROOT` sends each recipe's trainer / rollout / inference /
       # orchestrator logs (`launch/common/local.sh`) to a per-backend directory

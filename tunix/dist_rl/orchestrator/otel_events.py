@@ -22,9 +22,9 @@ import logging
 import math
 from typing import Any, TYPE_CHECKING
 
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import lineage
-from tunix.dist_rl.common import otel_events
+from tunix.rl.common import datatypes
+from tunix.rl.common import lineage
+from tunix.rl.common import otel_events
 
 _logger = logging.getLogger(__name__)
 

@@ -23,17 +23,17 @@ from absl.testing import absltest
 import grpc
 from grpc import aio as grpc_aio
 import numpy as np
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import lineage
 from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.dist_rl.orchestrator import distributed_rl_engine
 from tunix.dist_rl.orchestrator import fault_tolerance_manager as fault_tolerance_manager_lib
 from tunix.dist_rl.orchestrator import lifecycle
 from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.weight_sync import weight_sync_coordinator as weight_sync_coordinator_lib
 from tunix.dist_rl.worker import remote_execution
 from tunix.rl.algo import algorithm_config
+from tunix.rl.common import datatypes
+from tunix.rl.common import lineage
+from tunix.rl.weight_sync import weight_sync_coordinator as weight_sync_coordinator_lib
 from tunix.tests.rl import worker_registry_testing
 
 

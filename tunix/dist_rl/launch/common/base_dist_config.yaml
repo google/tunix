@@ -425,7 +425,7 @@ trajectory_store_config:
   dir: ""
 
 # OpenTelemetry export of every node's metrics and lineage event logs to an
-# OTLP/gRPC collector (`tunix/dist_rl/common/otel_setup.py`).
+# OTLP/gRPC collector (`tunix/rl/common/otel_setup.py`).
 otel_config:
   enable: false
   # On k8s (`launch.sh otel`), ship metrics and event logs from the in-cluster
@@ -662,6 +662,17 @@ cluster_config:
     # `launch.sh otel` deploys (default `<user>-otel`). To export metrics and
     # lineage event logs to it, set `otel_config.enable=true` when launching.
     otel_id: ""
+    # Optional ServiceAccount for the collector Deployment (`jobset.otel.yaml`),
+    # keeping `service_account` scoped to training, rollout, and orchestrator
+    # pods. Empty falls back to `service_account` (or the namespace default SA).
+    # Provision the ServiceAccount and its IAM bindings externally (same as
+    # `service_account`).
+    otel_service_account: ""
+    # Optional Kueue LocalQueue label (`kueue.x-k8s.io/queue-name`) on the
+    # collector Deployment (`jobset.otel.yaml`). Kept separate from
+    # `kueue_queue_name` because TPU queues may not admit CPU Deployments;
+    # empty omits the label for non-Kueue clusters.
+    otel_kueue_queue_name: ""
     cpu_machine: "n2-standard-64"
     # Orchestrator node pool (only for `orchestrator.jobset_yaml: jobset.cpu.yaml`).
     # Empty selects the node by `cpu_machine`.

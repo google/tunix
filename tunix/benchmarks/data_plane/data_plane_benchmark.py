@@ -30,8 +30,8 @@ import resource
 import sys
 
 import grain
-from tunix.dist_rl.common import registry
 from tunix.rl.agentic.environments import base_environment
+from tunix.rl.common import registry
 # Importing test_utils registers mock_agent when loaded as registry_module.
 from tunix.tests.rl import test_utils as _test_utils
 

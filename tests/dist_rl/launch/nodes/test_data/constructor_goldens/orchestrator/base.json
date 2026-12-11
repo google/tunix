@@ -1,7 +1,7 @@
 {
   "calls": [
     {
-      "tunix.dist_rl.weight_sync.weight_sync_coordinator.PhaseTimeouts": {
+      "tunix.rl.weight_sync.weight_sync_coordinator.PhaseTimeouts": {
         "kwargs": {
           "pre": 900.0
         }
@@ -103,7 +103,7 @@
       }
     },
     {
-      "tunix.dist_rl.common.datatypes.FaultToleranceConfig": {
+      "tunix.rl.common.datatypes.FaultToleranceConfig": {
         "kwargs": {
           "enabled": true,
           "max_task_retries": 1,
@@ -116,11 +116,11 @@
     {
       "tunix.dist_rl.orchestrator.orchestrator.ClusterOrchestrator": {
         "kwargs": {
-          "fault_tolerance_config": "<tunix.dist_rl.common.datatypes.FaultToleranceConfig()>",
+          "fault_tolerance_config": "<tunix.rl.common.datatypes.FaultToleranceConfig()>",
           "trajectory_store_config": null,
           "weight_sync_auto_h2d": true,
           "weight_sync_mode": "none",
-          "weight_sync_timeouts": "<tunix.dist_rl.weight_sync.weight_sync_coordinator.PhaseTimeouts()>"
+          "weight_sync_timeouts": "<tunix.rl.weight_sync.weight_sync_coordinator.PhaseTimeouts()>"
         }
       }
     },

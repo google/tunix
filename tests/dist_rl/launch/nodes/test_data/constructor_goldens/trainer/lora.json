@@ -201,7 +201,7 @@
       }
     },
     {
-      "tunix.dist_rl.train.peft_trainer_v2.PeftTrainer": {
+      "tunix.rl.train.peft_trainer_v2.PeftTrainer": {
         "args": [
           "<tunix.cli.utils.model.apply_lora_to_model()>",
           "<tunix.cli.config.create_optimizer()>",

@@ -8,7 +8,7 @@
       }
     },
     {
-      "tunix.dist_rl.common.gcs_cache.RolloutCacheKeyParams": {
+      "tunix.rl.common.gcs_cache.RolloutCacheKeyParams": {
         "kwargs": {
           "enable_prefix_caching": false,
           "lora_rank": 0,
@@ -27,9 +27,9 @@
       }
     },
     {
-      "tunix.dist_rl.common.gcs_cache.restore_jax_cache": {
+      "tunix.rl.common.gcs_cache.restore_jax_cache": {
         "kwargs": {
-          "params": "<tunix.dist_rl.common.gcs_cache.RolloutCacheKeyParams()>"
+          "params": "<tunix.rl.common.gcs_cache.RolloutCacheKeyParams()>"
         }
       }
     },
@@ -162,7 +162,7 @@
       "tunix.dist_rl.launch.nodes.rollout._import_vllm_sampler": {}
     },
     {
-      "tunix.dist_rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler": {
+      "tunix.rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler": {
         "kwargs": {
           "config": "<tunix.dist_rl.worker.rollout_worker.RolloutConfig()#2>",
           "max_concurrency": 256,
@@ -181,7 +181,7 @@
       }
     },
     {
-      "tunix.dist_rl.weight_sync.raiden_weight_sync_delegate.RaidenWeightSyncDelegate": {
+      "tunix.rl.weight_sync.raiden_weight_sync_delegate.RaidenWeightSyncDelegate": {
         "kwargs": {
           "auto_h2d": true,
           "server_id": "golden-rollout-1"
@@ -212,7 +212,7 @@
           "env_config": {},
           "env_name": "gsm8kenv",
           "max_concurrency": 256,
-          "sampler": "<tunix.dist_rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler()>",
+          "sampler": "<tunix.rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler()>",
           "tokenizer": "<tunix.generate.tokenizer_adapter.TokenizerAdapter()>",
           "worker_id": "golden-rollout-1"
         }

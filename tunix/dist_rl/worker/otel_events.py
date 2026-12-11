@@ -22,9 +22,9 @@ import functools
 import time
 from typing import Any, TYPE_CHECKING
 
-from tunix.dist_rl.common import lineage
-from tunix.dist_rl.common import otel_events
 from tunix.dist_rl.worker import device_idle_tracker
+from tunix.rl.common import lineage
+from tunix.rl.common import otel_events
 
 if TYPE_CHECKING:
   # pylint: disable=g-import-not-at-top,g-importing-member

@@ -31,17 +31,17 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import lineage
-from tunix.dist_rl.train import abstract_trainer
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import otel_events as worker_otel_events
 from tunix.dist_rl.worker import otel_metrics
-from tunix.rl import packing
 from tunix.rl.algo import algo_core
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
+from tunix.rl.common import datatypes
+from tunix.rl.common import lineage
 from tunix.rl.common import train_common as rl_common
+from tunix.rl import packing
+from tunix.rl.train import abstract_trainer
 from tunix.sft import utils as sft_utils
 
 if TYPE_CHECKING:
@@ -668,10 +668,12 @@ class TrainerWorker(abstract_worker.Worker):
     lineage_ctx = lineage.extract_lineage(req_metadata)
     trainer = self._ensure_ready()
     try:
-      # TODO(b/579110728): `self._otel.track_rpc(phase="fwd_bwd")` records host
-      # dispatch duration under JAX async dispatch; `self._events.track_async`
-      # attaches device completion callbacks onto `DeviceIdleTracker`'s single
-      # FIFO observer thread.
+      # `self._otel.track_rpc(phase="fwd_bwd")` records host dispatch duration
+      # under `phase="fwd_bwd"` and asynchronously records the `DeviceWindow`
+      # duration (from `max(RPC entry, previous device completion)` to
+      # readiness, including host dispatch/compile when the device was idle)
+      # under `phase="fwd_bwd_device"` on `DeviceIdleTracker`'s FIFO observer
+      # thread alongside `self._events.track_async`.
       with (
           self._events.track_async(
               "fwd_bwd",

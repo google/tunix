@@ -18,8 +18,8 @@ import asyncio
 import unittest
 
 from absl.testing import absltest
-from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.worker import traffic_controller
+from tunix.rl.common import datatypes
 
 WorkerState = datatypes.WorkerState
 

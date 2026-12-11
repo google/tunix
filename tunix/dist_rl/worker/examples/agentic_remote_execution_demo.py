@@ -23,10 +23,10 @@ import asyncio
 import logging
 from typing import Any, Dict, Tuple
 
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import registry
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import remote_execution
+from tunix.rl.common import datatypes
+from tunix.rl.common import registry
 
 
 class DistributedRolloutWorker(abstract_worker.Worker):

@@ -28,10 +28,10 @@ from typing import Any
 
 import grain
 import tensorflow_datasets as tfds
-from tunix.dist_rl.common import registry
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
+from tunix.rl.common import registry
 from tunix.utils import gsm8k_vtc
 
 try:

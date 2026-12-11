@@ -26,8 +26,8 @@ import dataclasses
 from typing import Any
 
 import numpy as np
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import lineage
+from tunix.rl.common import datatypes
+from tunix.rl.common import lineage
 
 
 @dataclasses.dataclass(kw_only=True)

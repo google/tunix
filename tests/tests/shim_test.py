@@ -155,6 +155,21 @@ _SHIMS: tuple[_Shim, ...] = (
         new='tunix.rl.rollout.trajectory_collect_engine',
         attr='TrajectoryCollectEngine',
     ),
+    _Shim(
+        old='tunix.dist_rl.common.datatypes',
+        new='tunix.rl.common.datatypes',
+        attr='RolloutRequest',
+    ),
+    _Shim(
+        old='tunix.dist_rl.train.abstract_trainer',
+        new='tunix.rl.train.abstract_trainer',
+        attr='AbstractTrainer',
+    ),
+    _Shim(
+        old='tunix.dist_rl.weight_sync.raiden_synchronizer',
+        new='tunix.rl.weight_sync.raiden_synchronizer',
+        attr='RaidenSynchronizer',
+    ),
 )
 
 
@@ -220,10 +235,15 @@ class ShimTest(parameterized.TestCase):
     train_common = _import('tunix.rl.common.train_common')
     # `train_common` imports these modules; the package must not expose them,
     # so a future sibling module of `train_common` can use any of the names.
-    for name in ('utils', 'datatypes', 'packing', 'jax', 'np'):
+    for name in ('utils', 'packing', 'jax', 'np'):
       self.assertTrue(hasattr(train_common, name), name)
       with self.assertRaisesRegex(AttributeError, 'has no attribute'):
         _ = getattr(common_pkg, name)
+    # `train_common.datatypes` is `tunix.common.datatypes`; the package's
+    # `datatypes` is its own sibling module, not the one `train_common` imports.
+    sibling = _import('tunix.rl.common.datatypes')
+    self.assertIs(common_pkg.datatypes, sibling)
+    self.assertIsNot(common_pkg.datatypes, train_common.datatypes)
 
   def test_rl_common_exports_match_train_common(self):
     common_pkg = _import('tunix.rl.common')

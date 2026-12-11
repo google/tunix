@@ -32,12 +32,12 @@ import time
 from typing import Any, Literal, TYPE_CHECKING, TypeVar
 
 import numpy as np
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import lineage
-from tunix.dist_rl.common import otel_metrics as common_otel_metrics
-from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.worker import device_idle_tracker
 from tunix.rl.agentic.agents import agent_types
+from tunix.rl.common import datatypes
+from tunix.rl.common import lineage
+from tunix.rl.common import otel_metrics as common_otel_metrics
+from tunix.rl.common import otel_registry
 
 if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
@@ -237,9 +237,13 @@ _IDLE_WARMUP_PHASE, _IDLE_STEADY_PHASE = otel_registry.TRAINER_IDLE_PHASES
 class TrainerWorkerOtelMetrics:
   """Encapsulates OpenTelemetry instruments and recording for TrainerWorker.
 
-  Note on async JAX dispatch (TODO(b/579110728)): `fwd_bwd` records host-side
-  dispatch duration so microbatch pipelining is not blocked by host
-  synchronization, whereas `update` (`phase="optimizer_step"`, which includes
+  Note on async JAX dispatch: `fwd_bwd` records host-side dispatch duration so
+  microbatch pipelining is not blocked by host synchronization, while the
+  `DeviceIdleTracker` observer thread asynchronously records per-microbatch
+  `DeviceWindow` duration under `phase="fwd_bwd_device"` (measured from
+  `max(RPC entry, previous device completion)` to readiness, so it also covers
+  host dispatch, tracing/compile, and H2D work when the device was idle at RPC
+  entry). `update` (`phase="optimizer_step"`, which includes
   `trainer.get_metrics()`), `prepare_weight_sync` (`direction="send"`), and
   `per_token_logps` synchronize the device on the host. Monotonic device idle
   time between computations is tracked via `DeviceIdleTracker` and exported
@@ -341,6 +345,36 @@ class TrainerWorkerOtelMetrics:
     self._idle_registry.discard(self._meter.provider, self)
     self._idle_tracker.close(wait=wait)
 
+  def _wrap_device_wait_setter(
+      self,
+      set_wait: device_idle_tracker.WaitSetter,
+      device_phase: str,
+  ) -> device_idle_tracker.WaitSetter:
+    """Wraps `set_wait` to record async device duration on `step.duration`."""
+
+    def _record_device_wait(
+        wait_until_done: Callable[[], object],
+        /,
+        *,
+        on_start: Callable[[float], None] | None = None,
+        on_done: (
+            Callable[[device_idle_tracker.DeviceWindow], None] | None
+        ) = None,
+    ) -> None:
+      def _chained_on_done(window: device_idle_tracker.DeviceWindow) -> None:
+        try:
+          if window.ok and window.device_tracked:
+            self._step_duration.record(
+                float(window.duration_s), phase=device_phase
+            )
+        finally:
+          if on_done is not None:
+            on_done(window)
+
+      set_wait(wait_until_done, on_start=on_start, on_done=_chained_on_done)
+
+    return _record_device_wait
+
   @contextlib.contextmanager
   def track_rpc(
       self,
@@ -373,7 +407,10 @@ class TrainerWorkerOtelMetrics:
     timed = phase is not None or weight_sync_direction is not None
     t0 = perf_counter_s() if timed else 0.0
     with scope as set_wait:
-      yield set_wait
+      if phase == "fwd_bwd" and refresh_free_time:
+        yield self._wrap_device_wait_setter(set_wait, f"{phase}_device")
+      else:
+        yield set_wait
       elapsed_s = (perf_counter_s() - t0) if timed else 0.0
     if phase is not None:
       self._step_duration.record(float(elapsed_s), phase=phase)
