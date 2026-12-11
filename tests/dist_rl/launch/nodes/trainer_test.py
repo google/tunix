@@ -937,6 +937,15 @@ class MaxTextTrainerFactoryTest(absltest.TestCase):
         "dist_training_config.maxtext_extra_config.packing=true",
     )
     self.assertEqual(kwargs["device_host_concurrent_gb"], 16)
+    self.assertIsNone(kwargs["checkpoint_backend"])
+    mock_build_cfg.reset_mock()
+    colocated = self._build_kwargs(
+        mock_build_cfg,
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=tunix:v1",
+        "cluster_config.pathways.trainer.checkpoint_backend=colocated_python",
+    )
+    self.assertEqual(colocated["checkpoint_backend"], "colocated_python")
     self.assertEqual(
         kwargs["extra_flags"],
         ["remat_policy=full", "sa_block_q=512", "packing=True"],
@@ -1062,6 +1071,7 @@ class MaxTextExtraConfigTest(absltest.TestCase):
       "context_parallel_load_balance",
       "convert_checkpoint_if_possible",
       "dtype",
+      "enable_single_controller",
       "enable_tensorboard",
       "grad_dtype",
       "init_weights_seed",
@@ -1090,7 +1100,6 @@ class MaxTextExtraConfigTest(absltest.TestCase):
         ),
         # The MaxText `base.yml` next to the fake `pyconfig`.
         mock.patch.object(os.path, "exists", return_value=True),
-        mock.patch.dict(os.environ, {"ENABLE_PATHWAYS_PERSISTENCE": "1"}),
     ):
       maxtext_utils.build_maxtext_config(
           model_name="qwen3-0.6b",
@@ -1104,6 +1113,7 @@ class MaxTextExtraConfigTest(absltest.TestCase):
           rollout_mesh_tp=1,
           adamw_options=trainer._maxtext_adamw_options(hp),
           device_host_concurrent_gb=8,
+          checkpoint_backend="colocated_python",
           skip_step_on_spikes=True,
           skip_step_on_nan=True,
       )

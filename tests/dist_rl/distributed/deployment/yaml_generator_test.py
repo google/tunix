@@ -1626,6 +1626,36 @@ class YamlGeneratorTest(parameterized.TestCase):
       ])
       return yaml_generator.render_template(template_text, args)
 
+  def test_colocated_python_sidecar_command(self):
+    sidecar_argv = ["--colocated_python_sidecar_image=tunix:v1"]
+
+    def render(extra_argv: list[str]) -> tuple[dict[str, Any], int]:
+      doc = yaml.safe_load(self._render_pathways_text(extra_argv))
+      pods = {
+          job["name"]: job["template"]["spec"]["template"]["spec"]
+          for job in doc["spec"]["replicatedJobs"]
+      }
+      (sidecar,) = [
+          c
+          for c in pods["pw-node"].get("initContainers", [])
+          if c["name"] == "colocated-python-sidecar"
+      ] or [{}]
+      return sidecar, pods["pw-node"]["terminationGracePeriodSeconds"]
+
+    self.assertEqual(render([]), ({}, 10))
+    # The image's own entrypoint, and the worker default grace period.
+    sidecar, grace = render(sidecar_argv)
+    self.assertNotIn("command", sidecar)
+    self.assertEqual(grace, 10)
+    sidecar, grace = render([
+        *sidecar_argv,
+        "--colocated_python_sidecar_command=/usr/local/bin/sidecar '--v=1 x'",
+        "--termination_grace_seconds=45",
+    ])
+    self.assertEqual(sidecar["command"], ["/usr/local/bin/sidecar", "--v=1 x"])
+    self.assertEqual(sidecar["image"], "tunix:v1")
+    self.assertEqual(grace, 45)
+
   @parameterized.named_parameters(
       dict(
           testcase_name="persistence_defaults",

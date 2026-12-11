@@ -14,10 +14,12 @@ INSTALL_RAIDEN=false
 RAIDEN_WHEEL_DIR=/app/raiden_wheels
 INSTALL_DEEPSWE_DEPS=false
 SCAFFOLD="${SCAFFOLD:-r2egym}"
+DISABLE_COLOCATED_SIDECAR=false
+SIDECAR_IMAGE=""
 
 usage() {
     cat <<'MSG'
-Usage: bash build_docker.sh [--maxtext] [--raiden] [--raiden-wheel-dir PATH] [--deepswe] [--scaffold NAME]
+Usage: bash build_docker.sh [--maxtext] [--raiden] [--raiden-wheel-dir PATH] [--deepswe] [--scaffold NAME] [--no-colocated-sidecar] [--sidecar-image IMAGE]
 
 Options:
   --maxtext               Install MaxText-specific dependencies.
@@ -25,6 +27,8 @@ Options:
   --raiden-wheel-dir PATH Use prebuilt Raiden wheels from PATH inside the Docker build context.
   --deepswe               Install DeepSWE evaluation dependencies.
   --scaffold NAME         Agent scaffold (defaults to $SCAFFOLD or r2egym; e.g. openhands installs openhands-k8s-agent-sandbox).
+  --no-colocated-sidecar  With --maxtext, skip embedding the Pathways colocated Python sidecar.
+  --sidecar-image IMAGE   Sidecar image to embed; its JAX version must match the installed jaxlib.
 MSG
 }
 
@@ -60,6 +64,25 @@ while [[ "$#" -gt 0 ]]; do
             fi
             shift
             ;;
+        --no-colocated-sidecar) DISABLE_COLOCATED_SIDECAR=true; shift ;;
+        --sidecar-image)
+            if [[ -z "${2:-}" ]]; then
+                echo "Error: --sidecar-image requires an image"
+                usage
+                exit 1
+            fi
+            SIDECAR_IMAGE="$2"
+            shift 2
+            ;;
+        --sidecar-image=*)
+            SIDECAR_IMAGE="${1#*=}"
+            if [[ -z "$SIDECAR_IMAGE" ]]; then
+                echo "Error: --sidecar-image requires an image"
+                usage
+                exit 1
+            fi
+            shift
+            ;;
         --help|-h)
             usage
             exit 0
@@ -67,6 +90,18 @@ while [[ "$#" -gt 0 ]]; do
         *) echo "Unknown parameter: $1"; usage; exit 1 ;;
     esac
 done
+
+# The sidecar serves the MaxText trainer's colocated Python checkpointing.
+if [[ "$INSTALL_MAXTEXT" == false ]] \
+    && [[ "$DISABLE_COLOCATED_SIDECAR" == true || -n "$SIDECAR_IMAGE" ]]; then
+    echo "Error: --no-colocated-sidecar and --sidecar-image require --maxtext"
+    usage
+    exit 1
+fi
+INSTALL_COLOCATED_SIDECAR=false
+if [[ "$INSTALL_MAXTEXT" == true && "$DISABLE_COLOCATED_SIDECAR" == false ]]; then
+    INSTALL_COLOCATED_SIDECAR=true
+fi
 
 DOCKERFILE=./Dockerfile
 
@@ -113,6 +148,8 @@ MSG
     $DOCKER_COMMAND build \
         --network=host \
         --build-arg INSTALL_MAXTEXT=${INSTALL_MAXTEXT} \
+        --build-arg INSTALL_COLOCATED_SIDECAR=${INSTALL_COLOCATED_SIDECAR} \
+        ${SIDECAR_IMAGE:+--build-arg PATHWAYS_SIDECAR_IMAGE="${SIDECAR_IMAGE}"} \
         --build-arg INSTALL_RAIDEN=${INSTALL_RAIDEN} \
         --build-arg RAIDEN_WHEEL_DIR=${RAIDEN_WHEEL_DIR} \
         --build-arg INSTALL_DEEPSWE_DEPS=${INSTALL_DEEPSWE_DEPS} \

@@ -163,7 +163,6 @@ rl_training_config:
 dist_training_config:
   precompile_trainer: true
   segment_alignment_boundary: 64
-  ckpt_d2h_concurrent_gb: 32
   trajectory_logging: false
   # The trainer has no keys for `float32_gate_logits` / `float32_logits`; keep
   # them equal to `rollout_model_config.kwargs`.
@@ -205,8 +204,6 @@ dist_training_config:
     mu_dtype: float32
     grad_dtype: float32
     checkpoint_storage_concurrent_gb: 96
-    checkpoint_storage_use_ocdbt: false
-    checkpoint_storage_use_zarr3: false
     packing: true
     optimizer_memory_host_offload: true
     float32_gate_logits: true
@@ -282,6 +279,9 @@ cluster_config:
       jobset_yaml: "jobset.tpu.yaml"
       tpu_slice: "tpuv5:2x2x1"
   pathways:
+    # The tag of the sidecar that `build_docker.sh --maxtext` embeds.
+    server_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server:20261209-jax_0.11.2"
+    proxy_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/proxy_server:20261209-jax_0.11.2"
     proxy_memory:
       request: "16G"
       limit: "160G"
@@ -291,8 +291,14 @@ cluster_config:
     server_memory:
       request: "100G"
       limit: ""
+    # The sidecars stage a save's arrays in host memory, so no limit is set.
+    sidecar:
+      memory:
+        request: "64Gi"
+        limit: ""
     trainer:
-      persistence: true
+      # The Tunix image's embedded sidecars write OCDBT checkpoints.
+      checkpoint_backend: "colocated_python"
       # Routes host buffers of 16 MiB or more through shared memory.
       ifrt_proxy_large_transfer_threshold_bytes: 16777216
     # `mlperf_35b_128_v5p.sh` adds `LIBTPU_INIT_ARGS` and sets

@@ -277,6 +277,18 @@ start_trainer() {
 
   local startup_cmd="${env_prefix} python -m tunix.dist_rl.distributed.runtime.main --discovery_addrs=${K8S_ORCHESTRATOR_ID}:${ORCHESTRATOR_PORT} --process_executor=tunix.dist_rl.distributed.runtime.executor.K8sExecutor --process_main=${TRAINER_MAIN} ${CONTAINER_ARGS_STR}"
 
+  local sidecar_args=()
+  if is_true "${K8S_TRAINER_USE_EMBEDDED_SIDECAR}"; then
+    sidecar_args=(
+      "--colocated_python_sidecar_image=${K8S_TUNIX_IMAGE}"
+      --colocated_python_sidecar_command=/usr/local/bin/pathways-colocated-sidecar
+    )
+    # The embedded sidecar stops on SIGTERM once its checkpoint writes finish.
+    if [[ -z "${K8S_TERMINATION_GRACE_SECONDS}" ]]; then
+      sidecar_args+=(--termination_grace_seconds=120)
+    fi
+  fi
+
   run_yaml_gen \
     "${YAML_DIR}/${K8S_TRAINER_JOBSET_YAML}" \
     --jobset_name="${K8S_TRAINER_ID}" \
@@ -310,6 +322,7 @@ start_trainer() {
     --ckpt_gcsfuse_mount_options="${K8S_PATHWAYS_CKPT_GCSFUSE_MOUNT_OPTIONS}" \
     --pathways_gcs_scratch_location="${K8S_GCS_SCRATCH_LOCATION}" \
     "${TPU_JOBSET_GEN_ARGS[@]}" \
+    "${sidecar_args[@]}" \
     --worker_container_image="${K8S_TUNIX_IMAGE}" \
     --worker_container_port="${TRAINER_PORT}" \
     --worker_startup_command="${startup_cmd}" \

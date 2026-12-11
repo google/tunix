@@ -353,8 +353,9 @@ execution_targets:
 dist_training_config:
   # Caps the GB a checkpoint save copies from device to host at once. null
   # keeps the backend's default: MaxText's own cap
-  # (`checkpoint_storage_device_host_concurrent_gb`, 8 GB). Only the MaxText
-  # trainer takes a value; the Tunix trainer rejects one for now.
+  # (`checkpoint_storage_device_host_concurrent_gb`, 8 GB), or no cap (so saves
+  # stay asynchronous) under `checkpoint_backend: colocated_python`. Only the
+  # MaxText trainer takes a value; the Tunix trainer rejects one for now.
   ckpt_d2h_concurrent_gb: null
   # Extra MaxText config keys for a MaxText trainer
   # (`actor_model_config.model_source: maxtext`): a mapping of MaxText key to a
@@ -591,7 +592,9 @@ cluster_config:
     # Extra arguments of the pathways-proxy container, separated by spaces.
     proxy_extra_args: ""
     # Colocated Python sidecar of the pathways-worker pods. An empty `image`
-    # runs none. `shm` shares a memory-backed directory with pathways-worker.
+    # runs none, except the embedded one of `trainer.checkpoint_backend:
+    # colocated_python`. `shm` shares a memory-backed directory with
+    # pathways-worker.
     sidecar:
       image: ""
       memory:
@@ -600,8 +603,15 @@ cluster_config:
       shm: true
     # Settings `k8s.sh` applies to the trainer's Pathways template alone.
     trainer:
-      # Sets `ENABLE_PATHWAYS_PERSISTENCE` on the trainer.
-      persistence: false
+      # Who writes the trainer's checkpoint arrays on Pathways: "none" (the
+      # trainer process), "pathways_persistence" (the TPU workers; plain Zarr2
+      # only) or "colocated_python" (a sidecar on each worker host; MaxText
+      # trainer only, writes OCDBT). OCDBT checkpoints cannot be read back
+      # under "pathways_persistence". With an empty `sidecar.image`,
+      # "colocated_python" runs the sidecar embedded in `k8s.tunix_image` by
+      # `build_docker.sh --maxtext`; `server_image` and `proxy_image` must
+      # carry the tag of the sidecar image that build embedded.
+      checkpoint_backend: "none"
       # Host buffers of at least this many bytes go from the trainer to
       # pathways-proxy through shared memory instead of localhost gRPC. null
       # keeps the IFRT proxy client's default, which turns this off.
@@ -652,7 +662,8 @@ cluster_config:
     priority_class: ""
     service_account: ""
     # Pod termination grace period for every JobSet; null keeps each template's
-    # default (300 s for the orchestrator, 10 s for the workers).
+    # default (300 s for the orchestrator, 120 s for a trainer with the
+    # embedded colocated Python sidecar, 10 s for the other workers).
     termination_grace_seconds: null
     orchestrator_id: ""
     trainer_id: ""

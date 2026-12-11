@@ -117,8 +117,15 @@ class Mlperf2p4tRecipeTest(launcher_testing.LauncherTestCase):
     self.assertTrue(mt_extra["rollout_fp8_moe"])
     self.assertEqual(mt_extra["rollout_backend"], "vllm_torch")
     self.assertEqual(mt_extra["kv_tp_size"], 1)
-    self.assertFalse(mt_extra["checkpoint_storage_use_ocdbt"])
-    self.assertFalse(mt_extra["checkpoint_storage_use_zarr3"])
+    # The Tunix image's embedded sidecars write the trainer's checkpoints.
+    self.assertNotIn("checkpoint_storage_use_ocdbt", mt_extra)
+    self.assertEqual(
+        resolve_config.effective_trainer_checkpoint_backend(hp),
+        "colocated_python",
+    )
+    self.assertNotIn("ENABLE_PATHWAYS_PERSISTENCE=1", run.stdout)
+    self.assertIn("/usr/local/bin/pathways-colocated-sidecar", run.stdout)
+    self.assertIn("cloud-pathways/server:20261209-jax_0.11.2", run.stdout)
 
     self.assertEqual(cfg["batch_size"], 8)
     self.assertEqual(cfg["rl_training_config"]["max_steps"], 30)
@@ -230,6 +237,13 @@ class Mlperf2p4tRecipeTest(launcher_testing.LauncherTestCase):
         proxy["args"],
     )
     self.assertIn("--xla_tpu_scoped_vmem_limit_kib=65472", proxy["args"])
+    self.assertEqual(
+        [a for a in proxy["args"] if "temporary_flags_for_debugging" in a][-1],
+        "--temporary_flags_for_debugging="
+        "temporary_flag_for_debugging_test_only_hold_death_ref=false;;;"
+        "temporary_flag_for_debugging_pipe_unreachable_timeout=60s;;;"
+        "temporary_flag_for_debugging_executable_verify_input_devices=false",
+    )
     self.assertNotIn(
         "--DANGEROUS_tpu_runtime_abi_verification_disabled=true", proxy["args"]
     )

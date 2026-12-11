@@ -44,7 +44,9 @@ exec "${DIR}/../../launch/common/launch.sh" \
   cluster_config.roles.orchestrator.port=20000 \
   cluster_config.roles.rollout.port=20001 \
   cluster_config.roles.trainer.port=20002 \
-  cluster_config.pathways.trainer.persistence=true \
+  cluster_config.pathways.trainer.checkpoint_backend=colocated_python \
+  cluster_config.pathways.server_image="us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server:20261209-jax_0.11.2" \
+  cluster_config.pathways.proxy_image="us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/proxy_server:20261209-jax_0.11.2" \
   cluster_config.k8s.trainer.jobset_yaml="jobset.pathways.yaml" \
   cluster_config.k8s.trainer.tpu_slice="tpuv5:2x2x4" \
   cluster_config.k8s.rollout.jobset_yaml="jobset.tpu.yaml" \

@@ -644,6 +644,52 @@ class MaxTextUtilsTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "must be positive"):
       self._build_config_argv(device_host_concurrent_gb=0)
 
+  def test_colocated_python_checkpoint_backend(self):
+    argv = self._build_config_argv(
+        checkpoint_backend="colocated_python",
+        extra_flags=["checkpoint_storage_use_zarr3=true"],
+    )
+    colocated = [
+        "enable_single_controller=true",
+        "colocated_python_checkpointing=true",
+        "checkpoint_storage_use_ocdbt=true",
+        "checkpoint_storage_use_zarr3=false",
+        # No cap: MaxText's 8 GB default would make saves synchronous.
+        "checkpoint_storage_device_host_concurrent_gb=None",
+    ]
+    start = argv.index(colocated[0])
+    self.assertEqual(argv[start : start + len(colocated)], colocated)
+    # Extra flags come last, so they override the format.
+    self.assertEqual(argv[-1], "checkpoint_storage_use_zarr3=true")
+    capped = self._build_config_argv(
+        checkpoint_backend="colocated_python", device_host_concurrent_gb=32
+    )
+    self.assertEqual(
+        [a for a in capped if "device_host_concurrent_gb" in a],
+        ["checkpoint_storage_device_host_concurrent_gb=32"],
+    )
+    for backend in (None, "pathways_persistence"):
+      other = self._build_config_argv(checkpoint_backend=backend)
+      self.assertEmpty(
+          [a for a in other if a.split("=")[0] in {c.split("=")[0] for c in colocated}]
+      )
+
+  def test_colocated_python_needs_a_maxtext_with_the_field(self):
+    mock_pyconfig = mock.MagicMock()
+    mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
+    mock_pyconfig.types.MaxTextConfig.model_fields = {"run_name": None}
+    with mock.patch.object(
+        maxtext_utils,
+        "maxtext_modules",
+        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+    ), mock.patch("os.path.exists", return_value=True):
+      with self.assertRaisesRegex(
+          ValueError, "requires a MaxText version.*colocated_python_checkpointing"
+      ):
+        maxtext_utils.build_maxtext_config(
+            model_name="gemma2-9b", checkpoint_backend="colocated_python"
+        )
+
   def test_checkpoint_save_interval_positive_enables_saving(self):
     argv = self._build_config_argv(
         checkpoint_save_interval_steps=5,

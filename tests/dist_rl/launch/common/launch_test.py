@@ -614,12 +614,77 @@ class LaunchScriptsTest(absltest.TestCase):
         "--dry-run",
         "cluster_config.target=k8s",
         "cluster_config.k8s.tunix_image=test-image",
-        "cluster_config.pathways.trainer.persistence=true",
+        "cluster_config.pathways.trainer.checkpoint_backend=pathways_persistence",
         "agentic_grpo_config.beta=0.0",
     ])
     self.assertEqual(res_persistence.returncode, 0, msg=res_persistence.stderr)
     self.assertIn("ENABLE_PATHWAYS_PERSISTENCE=1", res_persistence.stdout)
     self.assertNotIn("ENABLE_PATHWAYS_PERSISTENCE=true", res_persistence.stdout)
+    self.assertNotIn("colocated-python-sidecar", res_persistence.stdout)
+
+    res_colocated = self._run_launch([
+        "trainer",
+        "--dry-run",
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=test-image",
+        "model_config.model_source=maxtext",
+        "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+        "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+        "rollout_engine=inprocess_vllm",
+        "weight_sync_config.mode=raiden",
+        "cluster_config.pathways.trainer.checkpoint_backend=colocated_python",
+        "agentic_grpo_config.beta=0.0",
+    ])
+    self.assertEqual(res_colocated.returncode, 0, msg=res_colocated.stderr)
+    self.assertIn("ENABLE_PATHWAYS_PERSISTENCE=0", res_colocated.stdout)
+    (jobset,) = [
+        doc
+        for doc in yaml.safe_load_all(res_colocated.stdout.split("\n---\n", 1)[1])
+        if doc
+    ]
+    pods = {
+        job["name"]: job["template"]["spec"]["template"]["spec"]
+        for job in jobset["spec"]["replicatedJobs"]
+    }
+    (sidecar,) = [
+        c
+        for c in pods["pw-node"]["initContainers"]
+        if c["name"] == "colocated-python-sidecar"
+    ]
+    # The Tunix image's embedded sidecar, sharing memory with the worker.
+    self.assertEqual(sidecar["image"], "test-image")
+    self.assertEqual(
+        sidecar["command"], ["/usr/local/bin/pathways-colocated-sidecar"]
+    )
+    self.assertIn(
+        {"name": "CLOUD_PATHWAYS_SIDECAR_SHM_DIRECTORY", "value": "/tmp/sidecar"},
+        sidecar["env"],
+    )
+    self.assertEqual(pods["pw-node"]["terminationGracePeriodSeconds"], 120)
+
+    # A user's sidecar image runs its own entrypoint, with the worker default
+    # grace period.
+    res_own_sidecar = self._run_launch([
+        "trainer",
+        "--dry-run",
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=test-image",
+        "model_config.model_source=maxtext",
+        "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+        "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+        "rollout_engine=inprocess_vllm",
+        "weight_sync_config.mode=raiden",
+        "cluster_config.pathways.trainer.checkpoint_backend=colocated_python",
+        "cluster_config.pathways.sidecar.image=own-sidecar",
+        "agentic_grpo_config.beta=0.0",
+    ])
+    self.assertEqual(res_own_sidecar.returncode, 0, msg=res_own_sidecar.stderr)
+    self.assertIn("image: own-sidecar", res_own_sidecar.stdout)
+    self.assertNotIn("pathways-colocated-sidecar", res_own_sidecar.stdout)
+    self.assertIn("terminationGracePeriodSeconds: 10", res_own_sidecar.stdout)
+    self.assertNotIn(
+        "terminationGracePeriodSeconds: 120", res_own_sidecar.stdout
+    )
 
   def test_k8s_eval_starts_no_trainer(self):
     eval_args = [

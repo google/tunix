@@ -10,9 +10,9 @@ einshape
 google-cloud-mldiagnostics>=0.5.10
 google-cloud-monitoring
 ml-goodput-measurement
-# MaxText's `common/snapshotting.py` uses `ocp.training.pathways.Snapshotter`,
-# added in orbax-checkpoint 0.12.6.
-orbax-checkpoint>=0.12.6
+# MaxText's colocated Python checkpointing of host-offloaded arrays needs
+# orbax-checkpoint 0.12.12.
+orbax-checkpoint>=0.12.12
 tokamax>=0.0.4
 typeguard
 xprof

@@ -701,6 +701,7 @@ def _create_maxtext_trainer_factory(
       weight_dtype=str(actor["load_dtype"]),
       attention=_kwarg(kwargs, "attention", ""),
       device_host_concurrent_gb=_ckpt_d2h_concurrent_gb(hp),
+      checkpoint_backend=resolve_config.effective_trainer_checkpoint_backend(hp),
       extra_flags=_maxtext_extra_flags(hp),
       skip_step_on_spikes=bool(
           node_utils.optional_bool(kwargs, "skip_step_on_spikes")

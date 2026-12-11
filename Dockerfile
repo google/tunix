@@ -1,3 +1,11 @@
+# Stage `sidecar` is the Pathways colocated Python sidecar image when
+# INSTALL_COLOCATED_SIDECAR=true, and empty otherwise.
+ARG INSTALL_COLOCATED_SIDECAR=false
+ARG PATHWAYS_SIDECAR_IMAGE=us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/colocated_python_sidecar:20261209-jax_0.11.2
+FROM scratch AS sidecar-false
+FROM ${PATHWAYS_SIDECAR_IMAGE} AS sidecar-true
+FROM sidecar-${INSTALL_COLOCATED_SIDECAR} AS sidecar
+
 # Base image with Python 3.12
 FROM python:3.12-slim
 
@@ -92,6 +100,36 @@ ARG INSTALL_MAXTEXT=false
 RUN if [ "$INSTALL_MAXTEXT" = "true" ]; then \
       uv pip install -r /app/requirements/maxtext_requirements.txt --torch-backend=cpu; \
 fi
+
+# Build argument to conditionally embed the Pathways colocated Python sidecar
+ARG INSTALL_COLOCATED_SIDECAR
+
+# Embed the sidecar as `pathways-colocated-sidecar` conditionally. The Pathways
+# server and proxy images of a run must carry the sidecar image's tag.
+RUN --mount=type=bind,from=sidecar,target=/mnt/sidecar <<'EOF'
+set -e
+[ "$INSTALL_COLOCATED_SIDECAR" = "true" ] || exit 0
+cd /mnt/sidecar/app
+if ! grep -qx "jaxlib==$(python -c 'import jaxlib; print(jaxlib.__version__)')" server_constraints.txt; then
+  echo "The sidecar image needs $(grep jaxlib== server_constraints.txt)." >&2
+  exit 1
+fi
+mkdir /opt/pathways_sidecar
+cp -a pathways_sidecar main.py /opt/pathways_sidecar/
+sed 's#/app#/opt/pathways_sidecar#g' entrypoint.sh > /opt/pathways_sidecar/entrypoint.sh
+cat > /usr/local/bin/pathways-colocated-sidecar <<'WRAPPER'
+#!/bin/sh
+# As PID 1 the sidecar would ignore SIGTERM, so it runs as a child.
+JAX_PLATFORMS=cpu sh /opt/pathways_sidecar/entrypoint.sh "$@" &
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 0' TERM INT
+wait "$child"
+WRAPPER
+chmod 0755 /usr/local/bin/pathways-colocated-sidecar
+PYTHONPATH=/opt/pathways_sidecar/pathways_sidecar \
+  LD_LIBRARY_PATH=/opt/pathways_sidecar/pathways_sidecar \
+  JAX_PLATFORMS=cpu python -c 'import sidecar_main_lib'
+EOF
 
 # Build argument to conditionally install Raiden weight sync dependencies
 ARG INSTALL_RAIDEN=false

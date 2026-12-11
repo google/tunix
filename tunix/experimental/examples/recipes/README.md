@@ -29,6 +29,19 @@ set `cluster_config.k8s.{orchestrator,trainer,rollout}_id` to run several
 experiments at once. Pass `--dry-run` to print the resolved config and JobSets
 without deploying, and `stop` with the same arguments to tear the run down.
 
+The trainers of the recipes in this directory checkpoint through colocated
+Python (`cluster_config.pathways.trainer.checkpoint_backend: colocated_python`):
+a sidecar on each worker host writes OCDBT checkpoints straight to `gs://`,
+exchanging arrays with the Pathways worker through shared memory. The sidecar
+is embedded in the Tunix image, so build `<IMAGE>` with
+`build_docker.sh --maxtext`; the recipes pin `cluster_config.pathways`
+`server_image` and `proxy_image` to the tag of the sidecar that build embeds.
+Pathways persistence cannot read OCDBT checkpoints back. To save plain Zarr2
+with it instead, pass
+`cluster_config.pathways.trainer.checkpoint_backend=pathways_persistence` and
+`dist_training_config.ckpt_d2h_concurrent_gb=32`, the cap these recipes ran
+with before; without it MaxText caps device-to-host copies at 8 GB.
+
 ## MLPerf 397B DeepSWE Recipe
 
 `mlperf_397b_256_v7x.sh` runs the MLPerf 397B DeepSWE recipe
@@ -107,12 +120,12 @@ bash tunix/experimental/examples/recipes/mlperf_2p4t_1024_v7x.sh start \
 
 ### Configuration & Scaling Notes
 
-- **Plain Zarr2 512c Checkpoint (`ENABLE_PATHWAYS_PERSISTENCE=1`)**: Point
-  `actor_model_config.model_path` to a **plain Zarr2** (`use_ocdbt=False,
-  use_zarr3=False`) 512c checkpoint so Pathways restores all shards across 128
-  worker hosts via `CloudPathwaysArrayHandler`. OCDBT+Zarr3 checkpoints fall
-  back to controller-side `ArrayHandler` restore under Pathways persistence and
-  OOMKill the 128 GiB trainer head pod.
+- **Plain Zarr2 512c Checkpoint**: Point `actor_model_config.model_path` to a
+  **plain Zarr2** (`use_ocdbt=False, use_zarr3=False`) 512c checkpoint. The 128
+  worker hosts must restore it themselves: a restore through the controller
+  OOMKills the 128 GiB trainer head pod. This load has run under
+  `cluster_config.pathways.trainer.checkpoint_backend=pathways_persistence`
+  only.
 - **Model Config & Tokenizer Assets**: `model_config.model_id` and
   `tokenizer_config.tokenizer_path` default to `"Qwen/Qwen3.8-2.4T-A95B-FP8"`,
   with `model_config.model_download_path` set to
