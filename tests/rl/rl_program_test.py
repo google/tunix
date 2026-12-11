@@ -9864,7 +9864,7 @@ class RLProgramTest(parameterized.TestCase):
     asyncio.run(_run())
 
   def test_train_stage_exports_otel_step_metrics(self):
-    """Exports live training step, phase times, and step duration via OTel."""
+    """Exports step, queue, phase, and token-fate metrics via OTel."""
 
     async def _run():
       self.mock_create_trainer_payloads.side_effect = (
@@ -9903,6 +9903,9 @@ class RLProgramTest(parameterized.TestCase):
       program.engine = self.mock_engine
 
       def _rollout(prompt_id, group_index, reward, *, is_valid=True):
+        # Two assistant turns of two sampled tokens around one environment
+        # token; the last sampled token is outside the loss mask, so a valid
+        # rollout has 3 loss tokens of 4 sampled.
         return datatypes.TrajectoryItem(
             prompt_id=prompt_id,
             group_index=group_index,
@@ -9926,7 +9929,23 @@ class RLProgramTest(parameterized.TestCase):
             },
         )
 
+      # Trigger a live staleness drop through `raw_q.put()` BEFORE `train_stage`
+      # runs, verifying immediate streaming emission with zero step-end wait.
+      program.policy_version = 1
+      for g_idx in range(3):
+        await program.raw_q.put(_rollout("p_stale", g_idx, 1.0))
+      program.policy_version = 0
+
       _, pre_step_points = otel_testing.collect_metric_kinds_and_points(reader)
+      self.assertEqual(
+          {
+              a["fate"]: v
+              for a, v in pre_step_points[
+                  otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC.name
+              ]
+          }["filtered"],
+          12,
+      )
       self.assertEqual(
           self._read_queue_groups(reader),
           {"raw_partial": 0.0, "raw_ready": 0.0, "scored": 0.0},
@@ -9956,6 +9975,20 @@ class RLProgramTest(parameterized.TestCase):
       _, after_close = otel_testing.collect_metric_kinds_and_points(reader)
       self.assertNotIn(otel_registry.ORCHESTRATOR_STEP_SPEC.name, after_close)
 
+      fates = {
+          a["fate"]: v
+          for a, v in collected[otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC.name]
+      }
+      self.assertEqual(
+          fates,
+          {
+              "zero_advantage": 6,
+              "effective": 9,
+              "loss_masked": 5,
+              "invalid": 4,
+              "filtered": 12,
+          },
+      )
       self.assertEqual(
           collected[otel_registry.ORCHESTRATOR_STEP_SPEC.name],
           [({otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"}, 2.0)],
@@ -10062,6 +10095,186 @@ class RLProgramTest(parameterized.TestCase):
     return otel_testing.points_by_attr(
         points, otel_registry.ORCHESTRATOR_QUEUE_GROUPS_SPEC, "queue"
     )
+
+  def test_tied_reward_drop_splits_invalid_tokens_from_zero_advantage(self):
+    """Tied-reward drops classify invalid tokens as `invalid`."""
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+    program = rl_program.StandardRLProgram(
+        algo_config=algorithm_config.GRPOConfig(
+            num_generations=3,
+            use_rollout_logps=False,
+            beta=0.0,
+            reward_mode="env",
+            drop_zero_variance_groups=True,
+        ),
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
+        dataset=[],
+        max_steps=1,
+        reward_fns=[],
+        assembler=batch_assembly.SequencePackedBatchAssembler(
+            batch_size=1,
+            num_generations=3,
+            mini_batch_size=1,
+            max_packed_len=32,
+        ),
+        batch_config=batch_assembly.BatchConfig(
+            mini_batch_size=1,
+            train_micro_batch_size=1,
+            max_seq_token_per_tpu=32,
+            max_response_length=1024,
+        ),
+        otel_meter_provider=provider,
+    )
+    self.addCleanup(program.close)
+    tied_group = [
+        datatypes.TrajectoryItem(
+            prompt_id="p_tied",
+            group_index=0,
+            is_valid=True,
+            traj={"assistant_turn_lengths": [4]},
+        ),
+        datatypes.TrajectoryItem(
+            prompt_id="p_tied",
+            group_index=1,
+            is_valid=True,
+            traj={"assistant_turn_lengths": [5]},
+        ),
+        datatypes.TrajectoryItem(
+            prompt_id="p_tied",
+            group_index=2,
+            is_valid=False,
+            traj={"assistant_turn_lengths": [3]},
+        ),
+    ]
+    program._drop_tied_group(tied_group)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(reader)
+    fates = otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC, "fate"
+    )
+    self.assertEqual(fates["zero_advantage"], 9.0)
+    self.assertEqual(fates["invalid"], 3.0)
+    self.assertEqual(fates["filtered"], 0.0)
+
+  def test_filtered_token_fates_and_unknown_reason_fails_early(self):
+    """Maps both drop reasons and raises before mutating state on unknown."""
+    group = [
+        datatypes.TrajectoryItem(
+            prompt_id="p0",
+            group_index=0,
+            is_valid=True,
+            traj={"assistant_turn_lengths": [4, 1]},
+        ),
+        datatypes.TrajectoryItem(
+            prompt_id="p0",
+            group_index=1,
+            is_valid=False,
+            traj={"assistant_turn_lengths": [3]},
+        ),
+        datatypes.TrajectoryItem(prompt_id="p0", group_index=2, traj={}),
+    ]
+    self.assertEqual(
+        rl_program._filtered_token_fates(
+            group, otel_events.FILTER_REASON_VERSION_WINDOW
+        ),
+        {otel_registry.FATE_FILTERED: 8},
+    )
+    self.assertEqual(
+        rl_program._filtered_token_fates(
+            group, otel_events.FILTER_REASON_TIED_REWARDS
+        ),
+        {otel_registry.FATE_ZERO_ADVANTAGE: 5, otel_registry.FATE_INVALID: 3},
+    )
+    with mock.patch.object(otel_metrics, "otel_api", None):
+      program = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=3,
+              use_rollout_logps=False,
+              beta=0.0,
+              reward_mode="env",
+          ),
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          dataset=[],
+          max_steps=1,
+          reward_fns=[],
+          assembler=batch_assembly.SequencePackedBatchAssembler(
+              batch_size=1,
+              num_generations=3,
+              mini_batch_size=1,
+              max_packed_len=32,
+          ),
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              train_micro_batch_size=1,
+              max_seq_token_per_tpu=32,
+              max_response_length=1024,
+          ),
+      )
+      self.addCleanup(program.close)
+      program.dispatch_window = mock.create_autospec(
+          program.dispatch_window, instance=True
+      )
+      program._relay = mock.create_autospec(
+          relay_coordinator.RelayCoordinator, instance=True
+      )
+      with self.assertRaisesRegex(ValueError, "Unknown filter_reason"):
+        program._on_raw_group_filtered(group, filter_reason="bogus_reason")
+      program.dispatch_window.on_group_filtered.assert_not_called()
+      program._relay.release_dropped_refs.assert_not_called()
+
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+    enabled_program = rl_program.StandardRLProgram(
+        algo_config=algorithm_config.GRPOConfig(
+            num_generations=3,
+            use_rollout_logps=False,
+            beta=0.0,
+            reward_mode="env",
+        ),
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
+        dataset=[],
+        max_steps=1,
+        reward_fns=[],
+        assembler=batch_assembly.SequencePackedBatchAssembler(
+            batch_size=1,
+            num_generations=3,
+            mini_batch_size=1,
+            max_packed_len=32,
+        ),
+        batch_config=batch_assembly.BatchConfig(
+            mini_batch_size=1,
+            train_micro_batch_size=1,
+            max_seq_token_per_tpu=32,
+            max_response_length=1024,
+        ),
+        otel_meter_provider=provider,
+    )
+    self.addCleanup(enabled_program.close)
+    enabled_program.dispatch_window = mock.create_autospec(
+        enabled_program.dispatch_window, instance=True
+    )
+    enabled_program._relay = mock.create_autospec(
+        relay_coordinator.RelayCoordinator, instance=True
+    )
+    with mock.patch.object(
+        enabled_program._otel_metrics,
+        "record_token_fates",
+        side_effect=RuntimeError("boom"),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "boom"):
+        enabled_program._on_raw_group_filtered(
+            group, filter_reason=otel_events.FILTER_REASON_VERSION_WINDOW
+        )
+    enabled_program.dispatch_window.on_group_filtered.assert_called_once_with(
+        group
+    )
+    enabled_program._relay.release_dropped_refs.assert_called_once_with(group)
 
   @parameterized.named_parameters(
       dict(

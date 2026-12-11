@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from absl.testing import absltest
+import numpy as np
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.infra.orchestrator import step_telemetry
@@ -535,6 +536,159 @@ class AggregateTrainerDataWaitTest(absltest.TestCase):
             "perf/trainer_data_wait_max": 2.0,
         },
     )
+
+
+def _payload(mask, advantages) -> datatypes.RLTrainerPayload:
+  mask_arr = np.asarray(mask, dtype=np.float32)
+  return datatypes.RLTrainerPayload(
+      prompt_ids=np.array([1], dtype=np.int32),
+      prompt_mask=np.array([1.0], dtype=np.float32),
+      completion_ids=np.arange(mask_arr.size, dtype=np.int32),
+      completion_mask=mask_arr,
+      advantages=np.asarray(advantages, dtype=np.float32),
+  )
+
+
+class OrchestratorOtelExtractionTest(absltest.TestCase):
+
+  def test_sampled_tokens_handles_missing_and_present_turn_lengths(self):
+    self.assertIsNone(
+        step_telemetry.sampled_tokens(
+            datatypes.TrajectoryItem(prompt_id="p0", group_index=0, traj=None)
+        )
+    )
+    self.assertIsNone(
+        step_telemetry.sampled_tokens(_health_item(0, turn_lengths=None))
+    )
+    self.assertEqual(
+        step_telemetry.sampled_tokens(_health_item(0, turn_lengths=[3, 2])), 5
+    )
+    self.assertEqual(
+        step_telemetry.sampled_tokens(
+            datatypes.TrajectoryItem(
+                prompt_id="p0",
+                group_index=0,
+                traj={
+                    "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                    "assistant_turn_lengths": np.array([3, 2], dtype=np.int32),
+                },
+            )
+        ),
+        5,
+    )
+    for bad_lengths in (
+        [3, -1],
+        [True],
+        [1.5],
+        "12",
+        b"12",
+        42,
+        np.array([[1, 2]]),
+    ):
+      with self.assertLogs(level="WARNING"):
+        self.assertIsNone(
+            step_telemetry.sampled_tokens(
+                datatypes.TrajectoryItem(
+                    prompt_id="p0",
+                    group_index=0,
+                    traj={
+                        "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                        "assistant_turn_lengths": bad_lengths,
+                    },
+                )
+            )
+        )
+
+  def test_classify_scored_tokens_partitions_fates_and_validates_shapes(self):
+    valid_per_tok = datatypes.TrajectoryItem(
+        prompt_id="p0",
+        group_index=0,
+        is_valid=True,
+        traj={
+            "status": datatypes.TrajectoryStatus.SUCCEEDED,
+            "assistant_turn_lengths": (4,),
+        },
+    )
+    valid_scalar = datatypes.TrajectoryItem(
+        prompt_id="p0",
+        group_index=1,
+        is_valid=True,
+        traj={
+            "status": datatypes.TrajectoryStatus.SUCCEEDED,
+            "assistant_turn_lengths": (3,),
+        },
+    )
+    invalid_item = datatypes.TrajectoryItem(
+        prompt_id="p0",
+        group_index=2,
+        is_valid=False,
+        traj={
+            "status": datatypes.TrajectoryStatus.SUCCEEDED,
+            "assistant_turn_lengths": (2,),
+        },
+    )
+    no_lengths = datatypes.TrajectoryItem(
+        prompt_id="p0",
+        group_index=3,
+        is_valid=True,
+        traj={"status": datatypes.TrajectoryStatus.SUCCEEDED},
+    )
+    fates = step_telemetry.classify_scored_tokens(
+        [valid_per_tok, valid_scalar, invalid_item, no_lengths],
+        [
+            _payload([1, 1, 1, 0], [0.5, -0.5, 1e-9, 0.0]),
+            _payload([1, 1, 0], [-0.25]),
+            _payload([0, 0], [0.0, 0.0]),
+            _payload([1], [1.0]),
+        ],
+    )
+    self.assertEqual(
+        fates,
+        {
+            "effective": 4,
+            "zero_advantage": 1,
+            "loss_masked": 2,
+            "invalid": 2,
+        },
+    )
+    overcounted = datatypes.TrajectoryItem(
+        prompt_id="p0",
+        group_index=4,
+        is_valid=True,
+        traj={
+            "status": datatypes.TrajectoryStatus.SUCCEEDED,
+            "assistant_turn_lengths": (2,),
+        },
+    )
+    with self.assertLogs(level="WARNING") as logs:
+      self.assertEqual(
+          step_telemetry.classify_scored_tokens(
+              [overcounted],
+              [_payload([1, 1, 1], [0.5, -0.5, 0.25])],
+          ),
+          {
+              "effective": 3,
+              "zero_advantage": 0,
+              "loss_masked": 0,
+              "invalid": 0,
+          },
+      )
+    self.assertTrue(
+        any("clamping loss_masked to 0" in msg for msg in logs.output),
+        logs.output,
+    )
+    self.assertEqual(
+        step_telemetry.classify_scored_tokens([], []),
+        {"effective": 0, "zero_advantage": 0, "loss_masked": 0, "invalid": 0},
+    )
+
+    with self.assertRaisesRegex(ValueError, "advantages must hold one value"):
+      step_telemetry.classify_scored_tokens(
+          [valid_per_tok],
+          [_payload([1, 1, 1], [0.5, 0.5])],
+      )
+    with self.assertRaises(ValueError):
+      step_telemetry.classify_scored_tokens([valid_per_tok], [])
 
 
 if __name__ == "__main__":
