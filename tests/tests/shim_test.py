@@ -23,6 +23,7 @@ import ast
 import importlib
 import inspect
 import os
+import runpy
 import subprocess
 import sys
 import types
@@ -185,6 +186,31 @@ _SHIMS: tuple[_Shim, ...] = (
         new='tunix.rl.infra.orchestrator.payload_builder',
         attr='create_trainer_payloads',
     ),
+    _Shim(
+        old='tunix.dist_rl.launch.common.resolve_config',
+        new='tunix.deployment.launch.resolve_config',
+        attr='initialize',
+    ),
+    _Shim(
+        old='tunix.dist_rl.launch.nodes.node_utils',
+        new='tunix.deployment.nodes.node_utils',
+        attr='ensure_repo_root_on_path',
+    ),
+    _Shim(
+        old='tunix.dist_rl.launch.nodes.orchestrator',
+        new='tunix.deployment.nodes.orchestrator',
+        attr='build_grpo_config',
+    ),
+    _Shim(
+        old='tunix.dist_rl.launch.nodes.trainer',
+        new='tunix.deployment.nodes.trainer',
+        attr='main',
+    ),
+    _Shim(
+        old='tunix.dist_rl.distributed.runtime.main',
+        new='tunix.deployment.runtime.main',
+        attr='split_process_argv',
+    ),
 )
 
 
@@ -227,6 +253,20 @@ class ShimTest(parameterized.TestCase):
     new_module = _import(shim.new)
     with mock.patch(f'{shim.old}.{shim.attr}') as patched:
       self.assertIs(getattr(new_module, shim.attr), patched)
+
+  def test_running_old_runtime_main_runs_the_new_entry_point(self):
+    # MaxText launches `python -m tunix.dist_rl.distributed.runtime.main`.
+    old = 'tunix.dist_rl.distributed.runtime.main'
+    new_main = _import('tunix.deployment.runtime.main')
+    with (
+        mock.patch.object(new_main, 'main') as patched,
+        mock.patch.dict(sys.modules),
+    ):
+      # Drop the alias so `runpy` runs the shim file itself, as `python -m`
+      # does in a fresh interpreter.
+      sys.modules.pop(old, None)
+      runpy.run_module(old, run_name='__main__')
+    patched.assert_called_once_with(sys.argv)
 
   def test_rl_package_resolves_shims_on_first_read(self):
     self._run_in_fresh_interpreter('_TUNIX_SHIM_LAZY_RL_SUBPROCESS')

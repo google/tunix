@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from tunix.common import datatypes as common_datatypes
-from tunix.dist_rl.launch.common import resolve_config
+from tunix.deployment.launch import resolve_config
 from tunix.rl.common import execution_target
 
 

@@ -152,7 +152,7 @@ def _timed(fn, clock, wait_fn, on_finish):
 
 def trainer_main(*args, **kwargs):
   """Benchmark entry point; fences execute in the process owning TPU arrays."""
-  from tunix.dist_rl.launch.nodes import trainer  # pylint: disable=g-import-not-at-top
+  from tunix.deployment.nodes import trainer  # pylint: disable=g-import-not-at-top
 
   install("trainer-worker")
   return trainer.main(*args, **kwargs)
@@ -160,7 +160,7 @@ def trainer_main(*args, **kwargs):
 
 def rollout_main(*args, **kwargs):
   """Records rollout trajectories in the rollout process."""
-  from tunix.dist_rl.launch.nodes import rollout  # pylint: disable=g-import-not-at-top
+  from tunix.deployment.nodes import rollout  # pylint: disable=g-import-not-at-top
 
   install("rollout-worker")
   return rollout.main(*args, **kwargs)

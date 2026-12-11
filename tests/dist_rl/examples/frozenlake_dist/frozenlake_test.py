@@ -28,9 +28,9 @@ except ImportError:
 
 # pylint: disable=g-import-not-at-top
 import datasets
+from tunix.deployment.launch import resolve_config
+from tunix.deployment.nodes import orchestrator
 from tunix.dist_rl.examples.frozenlake_dist import frozenlake
-from tunix.dist_rl.launch.common import resolve_config
-from tunix.dist_rl.launch.nodes import orchestrator
 from tunix.models import automodel
 from examples.frozenlake import agent as frozenlake_agent
 from examples.frozenlake import data as frozenlake_data

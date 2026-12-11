@@ -28,7 +28,7 @@ import threading
 from typing import Any
 
 from absl import logging
-from tunix.dist_rl.distributed.runtime.discovery import discovery
+from tunix.deployment.runtime.discovery import discovery
 from tunix.rl.common import datatypes
 from tunix.rl.infra.worker import abstract_worker
 from tunix.rl.infra.worker import remote_execution

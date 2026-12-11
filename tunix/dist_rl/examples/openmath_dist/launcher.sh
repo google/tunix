@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Launches the distributed OpenMathInstruct-2 GRPO recipe on a single TPU host
-# (`openmath.yaml` on top of `launch/common/base_dist_config.yaml`).
+# (`openmath.yaml` on top of `deployment/launch/base_dist_config.yaml`).
 #
 # Usage:
 #   bash launcher.sh [--dry-run] [section.key=value ...]
@@ -29,7 +29,7 @@ readonly DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Not `ARTIFACT_ROOT`: `launch.sh` rejects that legacy name when exported.
 artifact_root="$(cd "${DIR}/../../../.." && pwd)/artifacts/openmath_qwen3_0p6b"
 
-exec "${DIR}/../../launch/common/launch.sh" \
+exec "${DIR}/../../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/openmath.yaml" \
   "cluster_config.artifact_root=${artifact_root}" \
   "actor_model_config.model_path=${artifact_root}/maxtext_models/qwen3-0.6b/0/items" \

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from tunix.dist_rl.launch.common import launcher_testing
+from tunix.deployment.launch import launcher_testing
 import yaml
 
 _K8S_IMAGE = "cluster_config.k8s.tunix_image=test-image"

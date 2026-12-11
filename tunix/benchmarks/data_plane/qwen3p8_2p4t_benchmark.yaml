@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # Stage 1C multi-worker mock data-plane benchmark preset for Qwen3.8-2.4T-A95B
-# layered on `tunix/dist_rl/launch/common/base_dist_config.yaml`.
+# layered on `tunix/deployment/launch/base_dist_config.yaml`.
 #
 # Models Qwen3.8-2.4T-A95B MoE router-replay volume (92 layers, top-10, 512
 # experts -> 1,150 B/tok unpadded; `uint10` packs per `(token, layer)` into
@@ -124,7 +124,7 @@ cluster_config:
   rpc_timeout_s: 3600
   roles:
     orchestrator:
-      main: "tunix.dist_rl.launch.nodes.orchestrator.main"
+      main: "tunix.deployment.nodes.orchestrator.main"
     trainer:
       main: "tunix.benchmarks.data_plane.mock_trainer.trainer_main"
     rollout:

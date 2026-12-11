@@ -15,7 +15,7 @@
 
 # Launches the MLPerf DeepSWE 397B recipe (`mlperf_397b_256_v7x.yaml`:
 # Qwen3.5-397B-A17B MoE on 256 TPU v7x chips with single-host FP8 MoE rollout)
-# on GKE through the shared launcher (`tunix/dist_rl/launch/`). Pass per-run
+# on GKE through the shared launcher (`tunix/deployment/`). Pass per-run
 # settings as `section.key=value` arguments (including
 # `cluster_config.k8s.tpu_reservation=<name>` when targeting a reserved TPU7x
 # node pool); see `README.md`.
@@ -65,7 +65,7 @@ done
 # The libtpu flags go to the trainer process, the Pathways workers and (the
 # `--xla_*` ones) the Pathways proxy. `mlperf_397b_256_v7x.yaml` holds the
 # other Pathways and Raiden settings.
-exec "${DIR}/../../../dist_rl/launch/common/launch.sh" \
+exec "${DIR}/../../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/mlperf_397b_256_v7x.yaml" \
   "cluster_config.roles.trainer.env.LIBTPU_INIT_ARGS=${trainer_libtpu_args}" \
   "cluster_config.pathways.worker_env.LIBTPU_INIT_ARGS=${trainer_libtpu_args} --megascale_port=-1 --xprof_compress_jftrace=true" \

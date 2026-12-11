@@ -20,12 +20,12 @@ import pathlib
 from typing import Any
 
 from absl.testing import absltest
-from tunix.dist_rl.launch.common import launcher_testing
-from tunix.dist_rl.launch.common import resolve_config
+from tunix.deployment.launch import launcher_testing
+from tunix.deployment.launch import resolve_config
 import yaml
 
 _RECIPE = (
-    pathlib.Path(resolve_config.__file__).parents[3]
+    pathlib.Path(resolve_config.__file__).parents[2]
     / "experimental/examples/recipes/mlperf_2p4t_1024_v7x.sh"
 )
 

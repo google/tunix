@@ -35,9 +35,9 @@ import datasets
 import grain
 import numpy as np
 from tunix.cli import config as cli_config
+from tunix.deployment.launch import resolve_config
+from tunix.deployment.nodes import orchestrator
 from tunix.dist_rl.examples.deepswe_dist import deepswe
-from tunix.dist_rl.launch.common import resolve_config
-from tunix.dist_rl.launch.nodes import orchestrator
 from examples.deepswe import swe_agent
 from examples.deepswe import swe_env
 from tunix.rl.common import registry
