@@ -1125,7 +1125,16 @@ class LoadPromptItemsContextTest(absltest.TestCase):
       orchestrator.load_prompt_items_context(_config(f"data_module={name}"))
 
 
-class ClusterTest(absltest.TestCase):
+_MAXTEXT_VLLM_RAIDEN_OVERRIDES = (
+    "model_config.model_source=maxtext",
+    "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+    "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+    "rollout_engine=vllm",
+    "weight_sync_config.mode=raiden",
+)
+
+
+class ClusterTest(parameterized.TestCase):
 
   def _cluster(
       self, hp: resolve_config.DistHyperParameters
@@ -1206,6 +1215,85 @@ class ClusterTest(absltest.TestCase):
     self.assertIsNone(
         unguarded_cluster.fault_tolerance_manager.config.min_active_rollout_ratio
     )
+
+  @parameterized.named_parameters(
+      (
+          "delta_only",
+          (
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "weight_sync_config.raiden.delta.full_round_interval=8",
+          ),
+          {"weight_sync_delta_full_round_interval": 8},
+          (
+              "weight_sync_align_trainer_sharding",
+              "weight_sync_replicate_max_bytes",
+          ),
+      ),
+      (
+          "align_only",
+          (
+              "weight_sync_config.mode=raiden",
+              "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+              "weight_sync_config.raiden.replicate_max_bytes=8388608",
+          ),
+          {
+              "weight_sync_align_trainer_sharding": True,
+              "weight_sync_replicate_max_bytes": 8388608,
+          },
+          ("weight_sync_delta_full_round_interval",),
+      ),
+      (
+          "delta_and_align",
+          (
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "weight_sync_config.raiden.delta.full_round_interval=12",
+              "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+              "weight_sync_config.raiden.replicate_max_bytes=4194304",
+          ),
+          {
+              "weight_sync_delta_full_round_interval": 12,
+              "weight_sync_align_trainer_sharding": True,
+              "weight_sync_replicate_max_bytes": 4194304,
+          },
+          (),
+      ),
+      (
+          "eval_resets_both",
+          (
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "rollout_engine=inprocess_vllm",
+              "weight_sync_config.raiden.delta.full_round_interval=8",
+              "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+              "run_mode=eval",
+              "eval_config.checkpoint_dir=/runs/1/checkpoints",
+              "eval_config.checkpoint_step=20",
+          ),
+          {},
+          (
+              "weight_sync_delta_full_round_interval",
+              "weight_sync_align_trainer_sharding",
+              "weight_sync_replicate_max_bytes",
+          ),
+      ),
+  )
+  def test_create_cluster_forwards_delta_and_alignment_settings(
+      self, overrides, expected_kwargs, omitted_kwargs
+  ):
+    phase_timeouts = weight_sync_coordinator.PhaseTimeouts()
+    with mock.patch.object(
+        cluster_orchestrator,
+        "ClusterOrchestrator",
+        wraps=cluster_orchestrator.ClusterOrchestrator,
+    ) as cluster_cls:
+      cluster = orchestrator.create_cluster(
+          _config(*overrides), weight_sync_timeouts=phase_timeouts
+      )
+    self.addCleanup(_close_keeping_workers, cluster)
+    kwargs = cluster_cls.call_args.kwargs
+    for key, expected in expected_kwargs.items():
+      self.assertEqual(kwargs[key], expected)
+    for key in omitted_kwargs:
+      self.assertNotIn(key, kwargs)
 
   def test_wait_for_workers_registers_with_rpc_timeout(self):
     hp = _config("agentic_grpo_config.beta=0.0")

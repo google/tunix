@@ -28,9 +28,11 @@ class _FakeManager:
 
   def __init__(self, sync_result=1):
     self.calls = []
+    self.bind_kwargs = []
     self.admission_open = True
     self.sync_result = sync_result
     self._policy_version = 0
+    self.mesh_shapes = {"token_embedder.embedding": [8, 1]}
 
   async def pre_weight_sync(self, sync_request=None, **kwargs):
     del sync_request, kwargs
@@ -50,9 +52,13 @@ class _FakeManager:
     return "ok"
 
   async def bind_weight_sync(self, **kwargs):
-    del kwargs
     self.calls.append("bind")
+    self.bind_kwargs.append(kwargs)
     return None
+
+  async def get_weight_mesh_shapes(self):
+    self.calls.append("mesh_shapes")
+    return self.mesh_shapes
 
   async def get_weight_sync_metadata(self, **kwargs):
     del kwargs
@@ -145,7 +151,20 @@ class WeightSyncPhasesTest(unittest.IsolatedAsyncioTestCase):
   async def test_bind_delegates_to_manager(self):
     worker = self._worker()
     await worker.bind_weight_sync()
-    self.assertIn("bind", worker.manager.calls)
+    await worker.bind_weight_sync(delta_layers=None)
+    delta_layers = {"moe/wi": {"capacity": 128, "trainer_shards": [8, 4]}}
+    await worker.bind_weight_sync(delta_layers=delta_layers)
+    self.assertEqual(worker.manager.calls, ["bind", "bind", "bind"])
+    self.assertEqual(
+        worker.manager.bind_kwargs,
+        [{}, {}, {"delta_layers": delta_layers}],
+    )
+
+  async def test_get_weight_mesh_shapes_delegates_to_manager(self):
+    worker = self._worker()
+    shapes = await worker.get_weight_mesh_shapes()
+    self.assertEqual(shapes, {"token_embedder.embedding": [8, 1]})
+    self.assertEqual(worker.manager.calls, ["mesh_shapes"])
 
   async def test_abort_reopens_admission(self):
     worker = self._worker()

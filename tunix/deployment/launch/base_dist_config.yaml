@@ -421,6 +421,38 @@ weight_sync_config:
     # pre_weight_sync. Setting `false` requires `weight_sync_config.mode:
     # "raiden"`.
     auto_h2d: true
+    # Reshard converted trainer weights over trainer ICI to align with the
+    # rollout's sharding grid before Raiden transfer (reduces strided/fan-out
+    # blocks on dense layers). Default off preserves existing sharding;
+    # setting `true` requires `weight_sync_config.mode: "raiden"`.
+    align_trainer_sharding_to_rollout: false
+    # Global tensor size threshold (bytes) below which trainer ICI alignment
+    # leaves unused trainer mesh axes replicated so the trainer shard grid
+    # matches the rollout shard grid directly.
+    replicate_max_bytes: 16777216
+    # Delta weight sync: send only changed elements of eligible 1-byte (FP8)
+    # and (optionally) 2-byte floating (BF16/FP16) weights after the first
+    # round. Off when `full_round_interval` is null.
+    delta:
+      # Force a FULL round at least once every this many rounds (>= 1).
+      # null leaves delta weight sync off; setting a value requires
+      # `weight_sync_config.mode: "raiden"`,
+      # `actor_model_config.model_source: "maxtext"`,
+      # `rollout_engine: "vllm"` (except in `run_mode: "eval"`), and a trainer
+      # using Raiden's FFI path (`weight_sync_config.raiden.use_ffi: false` is
+      # rejected).
+      full_round_interval: null
+      # Per-shard patch capacity as a fraction of shard elements, in (0, 1].
+      capacity_fraction: 0.02
+      # Minimum global tensor size in bytes for a 1-byte weight to be
+      # delta-encoded (keeps small non-MoE tensors on the dense path).
+      min_tensor_bytes: 16777216
+      # Per-shard patch capacity for 2-byte floating (BF16/FP16) weights as a
+      # fraction of shard elements, in [0.0, 1.0]. 0.0 leaves 2-byte delta off.
+      bf16_capacity_fraction: 0.0
+      # Minimum global tensor size in bytes for a 2-byte floating weight to be
+      # delta-encoded when `bf16_capacity_fraction > 0`.
+      bf16_min_tensor_bytes: 16777216
   # Staging directory (gs:// or filesystem path) the trainer writes each round's
   # safetensors to when `mode` is "fs"; must be empty for other modes.
   staging_dir: ""

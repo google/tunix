@@ -32,7 +32,7 @@ import logging
 import os
 import sys
 import types
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 from tunix.common import configs as common_configs
 from tunix.common import datatypes as common_datatypes
@@ -865,6 +865,12 @@ _SAMPLER_BUILDERS: Mapping[str, SamplerBuilder] = {
 }
 
 
+class _RolloutWorkerDeltaKwargs(TypedDict, total=False):
+  """Optional delta weight-sync kwargs forwarded to `RolloutWorker`."""
+
+  defer_weight_sync_bind: bool
+
+
 def _create_rollout_worker(
     hp: resolve_config.DistHyperParameters, worker_id: str, tokenizer: Tokenizer
 ) -> rollout_worker.RolloutWorker:
@@ -877,6 +883,10 @@ def _create_rollout_worker(
   config = _rollout_config(hp, tokenizer, sampler_type=rollout_engine)
   sampler = _SAMPLER_BUILDERS[rollout_engine](hp, worker_id, tokenizer, config)
   logging.info("Creating RolloutWorker wrapper...")
+  ws = hp.config_mapping("weight_sync_config")
+  extra_kwargs: _RolloutWorkerDeltaKwargs = {}
+  if ws["raiden"]["delta"]["full_round_interval"] is not None:
+    extra_kwargs["defer_weight_sync_bind"] = True
   return rollout_worker.RolloutWorker(
       worker_id=worker_id,
       config=config,
@@ -890,6 +900,7 @@ def _create_rollout_worker(
       max_concurrency=int(
           hp.config_mapping("agentic_grpo_config")["max_concurrency"]
       ),
+      **extra_kwargs,
   )
 
 

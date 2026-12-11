@@ -59,7 +59,7 @@ import symtable
 import threading
 import time
 import tokenize
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, TypedDict
 
 import grain
 import jax
@@ -522,6 +522,14 @@ def required_workers(
   }
 
 
+class _WeightSyncDeltaKwargs(TypedDict, total=False):
+  """Optional delta and alignment kwargs for `ClusterOrchestrator`."""
+
+  weight_sync_delta_full_round_interval: int
+  weight_sync_align_trainer_sharding: bool
+  weight_sync_replicate_max_bytes: int
+
+
 def create_cluster(
     hp: resolve_config.DistHyperParameters,
     *,
@@ -530,8 +538,18 @@ def create_cluster(
   """Creates the `ClusterOrchestrator`; the workers register in `run_program`."""
   ft = hp.config_mapping("cluster_config")["fault_tolerance"]
   ws = hp.config_mapping("weight_sync_config")
+  raiden = ws["raiden"]
+  delta_interval = raiden["delta"]["full_round_interval"]
   budget = ft["poll_retry_budget_s"]
   ratio = ft["min_active_rollout_ratio"]
+  extra_kwargs: _WeightSyncDeltaKwargs = {}
+  if delta_interval is not None:
+    extra_kwargs["weight_sync_delta_full_round_interval"] = int(delta_interval)
+  if raiden["align_trainer_sharding_to_rollout"]:
+    extra_kwargs["weight_sync_align_trainer_sharding"] = True
+    extra_kwargs["weight_sync_replicate_max_bytes"] = int(
+        raiden["replicate_max_bytes"]
+    )
   return cluster_orchestrator.ClusterOrchestrator(
       weight_sync_mode=_weight_sync_mode(hp).value,
       trajectory_store_config=node_utils.trajectory_store_config(hp),
@@ -543,7 +561,8 @@ def create_cluster(
           min_active_rollout_ratio=None if ratio is None else float(ratio),
           min_active_rollout_grace_s=float(ft["min_active_rollout_grace_s"]),
       ),
-      weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
+      weight_sync_auto_h2d=bool(raiden["auto_h2d"]),
+      **extra_kwargs,
   )
 
 

@@ -687,6 +687,7 @@ class TrainerWorkerTest(absltest.TestCase):
         "with_loss_fn",
         "with_gen_model_input_fn",
         "set_target_state",
+        "set_rollout_mesh_shapes",
         "fwd_bwd",
         "update",
         "eval_step",
@@ -876,6 +877,70 @@ class TrainerWorkerTest(absltest.TestCase):
       resp = self.worker.set_target_state(target_state={"params": 1})
     self.assertTrue(resp.metadata["target_state_configured"])
     self.assertIsNone(self.fake_trainer.target_state)
+
+  def test_set_rollout_mesh_shapes_forwards_when_supported_and_noops_otherwise(
+      self,
+  ):
+    resp_noop = self.worker.set_rollout_mesh_shapes(
+        mesh_shapes={"token_embedder.embedding": [8, 1]},
+        replicate_max_bytes=16 * 1024 * 1024,
+    )
+    self.assertFalse(resp_noop.metadata["rollout_mesh_shapes_configured"])
+
+    calls = []
+
+    class _AlignableTrainer(FakeTrainer):
+
+      def set_rollout_mesh_shapes(self, mesh_shapes, **kwargs):
+        calls.append((mesh_shapes, kwargs))
+
+    alignable_trainer = _AlignableTrainer()
+    alignable_worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: alignable_trainer,
+        worker_id="trainer_alignable",
+    )
+    self.addCleanup(alignable_worker.stop)
+    alignable_worker.initialize()
+
+    resp_explicit = alignable_worker.set_rollout_mesh_shapes(
+        mesh_shapes={"token_embedder.embedding": [8, 1]},
+        replicate_max_bytes=8 * 1024 * 1024,
+    )
+    self.assertTrue(resp_explicit.metadata["rollout_mesh_shapes_configured"])
+
+    # When replicate_max_bytes is None, omit it so trainer default applies.
+    resp_default = alignable_worker.set_rollout_mesh_shapes(
+        mesh_shapes={"token_embedder.embedding": [4, 2]},
+    )
+    self.assertTrue(resp_default.metadata["rollout_mesh_shapes_configured"])
+    self.assertEqual(
+        calls,
+        [
+            (
+                {"token_embedder.embedding": [8, 1]},
+                {"replicate_max_bytes": 8 * 1024 * 1024},
+            ),
+            ({"token_embedder.embedding": [4, 2]}, {}),
+        ],
+    )
+
+    for bad_max_bytes in (True, False, -1, 1.5):
+      with self.subTest(bad_max_bytes=bad_max_bytes):
+        with self.assertRaisesRegex(
+            ValueError, "replicate_max_bytes must be a non-negative int"
+        ):
+          alignable_worker.set_rollout_mesh_shapes(
+              mesh_shapes={"w": [1]},
+              replicate_max_bytes=bad_max_bytes,
+          )
+
+    with mock.patch.object(
+        alignable_trainer,
+        "set_rollout_mesh_shapes",
+        side_effect=RuntimeError("called after round 0"),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "called after round 0"):
+        alignable_worker.set_rollout_mesh_shapes(mesh_shapes={"w": [2]})
 
   def _expected_logps(self, request, chunk_size=0):
     graphdef, state = nnx.split(self.fake_trainer.model)

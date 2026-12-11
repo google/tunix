@@ -32,7 +32,7 @@ import logging
 import os
 import re
 import sys
-from typing import Final, TypeVar
+from typing import Final, TypeVar, TypedDict
 
 from flax import nnx
 import jax
@@ -49,6 +49,7 @@ from tunix.rl.infra.worker import trainer_worker
 from tunix.rl.train import abstract_trainer
 from tunix.rl.train import peft_trainer_v2
 from tunix.rl.weight_sync import fs_synchronizer
+from tunix.rl.weight_sync import raiden_synchronizer
 from tunix.utils import maxtext_utils
 
 LOCAL_WORKER_ID = "trainer-0"
@@ -621,6 +622,12 @@ def _kwarg(kwargs: Mapping[str, KwargValue | None], key: str, unset: _T) -> _T:
   return unset if value is None else type(unset)(value)
 
 
+class _MaxTextEngineDeltaKwargs(TypedDict, total=False):
+  """Optional delta weight-sync kwargs for `create_maxtext_engine`."""
+
+  raiden_patch_capacity_fn: Callable[[str, jax.Array], int]
+
+
 def _create_maxtext_trainer_factory(
     hp: resolve_config.DistHyperParameters, worker_id: str
 ) -> tuple[TrainerFactory, Mesh]:
@@ -713,12 +720,25 @@ def _create_maxtext_trainer_factory(
   mesh = maxtext_utils.create_maxtext_mesh(maxtext_config)
   logging.info("Trainer mesh: %s", mesh)
 
+  delta = hp.config_mapping("weight_sync_config")["raiden"]["delta"]
+  extra_kwargs: _MaxTextEngineDeltaKwargs = {}
+  if delta["full_round_interval"] is not None:
+    extra_kwargs["raiden_patch_capacity_fn"] = (
+        raiden_synchronizer.make_patch_capacity_fn(
+            capacity_fraction=float(delta["capacity_fraction"]),
+            min_tensor_bytes=int(delta["min_tensor_bytes"]),
+            bf16_capacity_fraction=float(delta["bf16_capacity_fraction"]),
+            bf16_min_tensor_bytes=int(delta["bf16_min_tensor_bytes"]),
+        )
+    )
+
   def _factory() -> abstract_trainer.AbstractTrainer:
     return maxtext_utils.create_maxtext_engine(
         maxtext_config,
         mesh=mesh,
         tokenizer_pad_id=pad_id,
         wrap_with_tunix_adapter=True,
+        **extra_kwargs,
     )
 
   return _factory, mesh

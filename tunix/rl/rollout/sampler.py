@@ -275,6 +275,13 @@ class Sampler(Protocol):
     """Returns target state shape/dtype pytree for weight conversion."""
     ...
 
+  async def get_weight_mesh_shapes(self) -> dict[str, list[int]] | None:
+    """Returns rollout per-weight mesh shapes for trainer ICI alignment.
+
+    Default returns None for samplers that do not expose rollout mesh shapes.
+    """
+    return None
+
   async def get_weight_sync_metadata(self, **kwargs) -> Any:
     """Returns the sharding specs and layout metadata across devices for policy model weights."""
     ...
