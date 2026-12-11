@@ -48,6 +48,20 @@ def _validate_int_bound(value: IntLike, *, name: str, min_value: int) -> int:
   return int(value)
 
 
+def _validate_stop_arg(stop: tuple[str, ...] | None) -> None:
+  """Validates `stop` is `None` or a tuple of non-empty strings."""
+  if stop is None:
+    return
+  if not isinstance(stop, tuple) or any(
+      not isinstance(item, str) for item in stop
+  ):
+    raise TypeError(
+        f"stop must be a tuple of non-empty strings or None, got {stop!r}."
+    )
+  if any(not item for item in stop):
+    raise ValueError("stop entries must be non-empty strings.")
+
+
 def format_turn_request_id(
     traj_id: str,
     turn_idx: IntLike,
@@ -109,6 +123,7 @@ class SamplerTurnExecutor:
       partial_rollout: bool = False,
       route_key: str | None = None,
       clock: Callable[[], float] | None = None,
+      pause_clock: Callable[[], float] | None = None,
       on_policy_version: Callable[[int], None] | None = None,
   ) -> None:
     """Initializes the per-episode sampler turn executor.
@@ -130,6 +145,9 @@ class SamplerTurnExecutor:
       clock: Optional monotonic wall-clock callable returning seconds, used
         strictly around `await sampler.sample(...)` for `sampler_time_s`
         accounting. Defaults to `time.perf_counter()` resolved per call.
+      pause_clock: Optional monotonic wall-clock callable returning seconds,
+        used strictly around `wait_unpaused()` for `pause_wait_s` accounting.
+        Defaults to `time.perf_counter()` resolved per call.
       on_policy_version: Optional callback invoked with the resolved start-of-
         turn `policy_version` immediately before `await sampler.sample(...)`.
 
@@ -137,8 +155,8 @@ class SamplerTurnExecutor:
       ValueError: If `traj_id` or `route_key` is empty/non-str, `sampler` is
         `None`, or `target_policy_version` is negative/non-int.
       TypeError: If `partial_rollout` is not a `bool`, or any provided callable
-        hook (`policy_version_fn`, `clock`, `on_policy_version`) is not
-        callable.
+        hook (`policy_version_fn`, `clock`, `pause_clock`, `on_policy_version`)
+        is not callable.
     """
     _validate_non_empty_str(traj_id, "traj_id")
     if sampler is None:
@@ -161,6 +179,11 @@ class SamplerTurnExecutor:
       raise TypeError(
           f"clock must be callable or None, got {type(clock).__name__}."
       )
+    if pause_clock is not None and not callable(pause_clock):
+      raise TypeError(
+          "pause_clock must be callable or None, got"
+          f" {type(pause_clock).__name__}."
+      )
     if on_policy_version is not None and not callable(on_policy_version):
       raise TypeError(
           "on_policy_version must be callable or None, got"
@@ -175,6 +198,7 @@ class SamplerTurnExecutor:
     self._route_key = route_key
     self._episode_cache_salt: str | None = None
     self._clock = clock
+    self._pause_clock = pause_clock
     self._on_policy_version = on_policy_version
 
     self._unpaused = asyncio.Event()
@@ -188,6 +212,7 @@ class SamplerTurnExecutor:
     self._release_pending = False
     self._next_turn_idx = 0
     self._sampler_time_s = 0.0
+    self._pause_wait_s = 0.0
 
   @property
   def traj_id(self) -> str:
@@ -225,6 +250,11 @@ class SamplerTurnExecutor:
     """Cumulative wall-clock seconds spent awaiting `sampler.sample()`."""
     return self._sampler_time_s
 
+  @property
+  def pause_wait_s(self) -> float:
+    """Cumulative wall-clock seconds spent blocked at the pause gate."""
+    return self._pause_wait_s
+
   def _now(self) -> float:
     return time.perf_counter() if self._clock is None else self._clock()
 
@@ -237,10 +267,10 @@ class SamplerTurnExecutor:
   def reset(self) -> None:
     """Resets per-episode counters and salt pin while preserving pause state.
 
-    Clears accumulated `sampler_time_s`, clears `episode_cache_salt`, resets
-    the implicit turn counter, and re-arms `release_route()` for a fresh
-    episode run. Preserves `is_paused` so a pause requested prior to episode
-    start remains in effect.
+    Clears accumulated `sampler_time_s` and `pause_wait_s`, clears
+    `episode_cache_salt`, resets the implicit turn counter, and re-arms
+    `release_route()` for a fresh episode run. Preserves `is_paused` so a pause
+    requested prior to episode start remains in effect.
 
     Raises:
       RuntimeError: If called while a turn is actively paused or sampling
@@ -253,6 +283,7 @@ class SamplerTurnExecutor:
           f" (inflight_phase={phase!r})."
       )
     self._sampler_time_s = 0.0
+    self._pause_wait_s = 0.0
     self._episode_cache_salt = None
     self._next_turn_idx = 0
     with self._route_lock:
@@ -275,12 +306,19 @@ class SamplerTurnExecutor:
       return
     # Separate turn-boundary weight-sync pauses from `env` so dashboards and
     # autoscalers do not misread paused episodes as stalled environments.
+    pause_clock = (
+        time.perf_counter if self._pause_clock is None else self._pause_clock
+    )
+    pause_start = pause_clock()
     try:
       self._set_inflight_phase("paused")
       while not self._unpaused.is_set():
         await self._unpaused.wait()
     finally:
-      self._set_inflight_phase("env")
+      try:
+        self._pause_wait_s += pause_clock() - pause_start
+      finally:
+        self._set_inflight_phase("env")
 
   def _invoke_sampler_release_route(self) -> None:
     # Sampler is a typing.Protocol, so duck-typed structural conformers that do
@@ -384,6 +422,7 @@ class SamplerTurnExecutor:
       attempt: IntLike = 0,
       request_id: str | None = None,
       routed_experts_prompt_start: IntLike = 0,
+      stop: tuple[str, ...] | None = None,
   ) -> SamplerTurnResult:
     """Executes one sampler turn through the pause gate with phase & time tracking.
 
@@ -400,6 +439,8 @@ class SamplerTurnExecutor:
         exclusive with `turn_idx` and non-zero `attempt`).
       routed_experts_prompt_start: Non-negative prompt token offset for delta
         MoE router-replay capture.
+      stop: Optional tuple of non-empty per-request stop strings forwarded to
+        `SamplingRequest.stop`.
 
     Returns:
       A frozen `SamplerTurnResult` carrying the `SamplingResponse`, active
@@ -412,8 +453,9 @@ class SamplerTurnExecutor:
       ValueError: If any numeric/string argument fails boundary validation, if
         both `request_id` and `turn_idx`/`attempt` are specified, or if
         `policy_version_fn()` returns a negative integer.
-      TypeError: If `policy_version_fn()` returns a non-integer or if
-        `sampler.sample()` does not return a `SamplingResponse`.
+      TypeError: If `stop` is neither `None` nor a tuple of strings, if
+        `policy_version_fn()` returns a non-integer, or if `sampler.sample()`
+        does not return a `SamplingResponse`.
       RuntimeError: If called concurrently while another `sample_turn()` is
         already active on this executor.
     """
@@ -430,6 +472,7 @@ class SamplerTurnExecutor:
     resolved_turn_idx, resolved_attempt = self._validate_request_id_args(
         turn_idx=turn_idx, attempt=attempt, request_id=request_id
     )
+    _validate_stop_arg(stop)
     if self._in_turn:
       raise RuntimeError(
           "Concurrent sample_turn() calls on the same SamplerTurnExecutor"
@@ -460,6 +503,7 @@ class SamplerTurnExecutor:
           cache_salt=resolved_cache_salt,
           routed_experts_prompt_start=resolved_prompt_start,
           route_key=self._route_key,
+          stop=stop,
       )
 
       elapsed_s = 0.0

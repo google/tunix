@@ -189,6 +189,12 @@ class SamplerTurnExecutorValidationTest(parameterized.TestCase):
           sampler=sampler,
           clock=123,  # pyrefly: ignore[bad-argument-type]
       )
+    with self.assertRaisesRegex(TypeError, "pause_clock"):
+      sampler_turn.SamplerTurnExecutor(
+          traj_id="t1",
+          sampler=sampler,
+          pause_clock=123,  # pyrefly: ignore[bad-argument-type]
+      )
     with self.assertRaisesRegex(TypeError, "on_policy_version"):
       sampler_turn.SamplerTurnExecutor(
           traj_id="t1",
@@ -1075,9 +1081,7 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
         executor.pause()
       task = asyncio.create_task(executor.sample_turn(prompt="p", max_tokens=4))
       if release_while_paused:
-        await test_utils.wait_until(
-            lambda: executor.inflight_phase == "paused"
-        )
+        await test_utils.wait_until(lambda: executor.inflight_phase == "paused")
       else:
         await asyncio.wait_for(entered.wait(), timeout=5.0)
 
@@ -1174,6 +1178,80 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
     self.assertEqual(id1, "dup_traj#a1:t0:a0")
     self.assertEqual(id2, "dup_traj#b2:t0:a0")
     self.assertNotEqual(id1, id2)
+
+  def test_stop_strings_forwarded_and_validated_before_pause_gate(self) -> None:
+    sampler = _FakeSampler()
+    executor = sampler_turn.SamplerTurnExecutor(
+        traj_id="traj_stop", sampler=sampler
+    )
+
+    async def _run() -> None:
+      await executor.sample_turn(prompt="p0", max_tokens=4)
+      await executor.sample_turn(prompt="p1", max_tokens=4, stop=())
+      await executor.sample_turn(
+          prompt="p2", max_tokens=4, stop=("DONE", "STOP")
+      )
+
+    asyncio.run(_run())
+    self.assertEqual(
+        [req.stop for req in sampler.requests],
+        [None, (), ("DONE", "STOP")],
+    )
+
+    executor.pause()
+    with self.assertRaisesRegex(TypeError, "stop must be a tuple"):
+      asyncio.run(
+          executor.sample_turn(
+              prompt="p3",
+              max_tokens=4,
+              stop=["DONE"],  # pyrefly: ignore[bad-argument-type]
+          )
+      )
+    with self.assertRaisesRegex(ValueError, "non-empty strings"):
+      asyncio.run(executor.sample_turn(prompt="p3", max_tokens=4, stop=("",)))
+    self.assertLen(sampler.requests, 3)
+
+  def test_pause_wait_s_accumulates_and_resets_independently_of_clock(
+      self,
+  ) -> None:
+    sample_ticks = iter([10.0, 10.25])
+    pause_ticks = iter([100.0, 101.5, 200.0, 200.75])
+    sampler = _FakeSampler()
+    executor = sampler_turn.SamplerTurnExecutor(
+        traj_id="traj_pause_wait",
+        sampler=sampler,
+        clock=lambda: next(sample_ticks),
+        pause_clock=lambda: next(pause_ticks),
+    )
+
+    async def _run() -> None:
+      self.assertEqual(executor.pause_wait_s, 0.0)
+      executor.pause()
+      turn_task = asyncio.create_task(
+          executor.sample_turn(prompt="p0", max_tokens=4)
+      )
+      await test_utils.wait_until(lambda: executor.inflight_phase == "paused")
+      executor.resume()
+      await asyncio.wait_for(turn_task, timeout=5.0)
+      self.assertAlmostEqual(executor.pause_wait_s, 1.5)
+      self.assertAlmostEqual(executor.sampler_time_s, 0.25)
+
+      # Cancellation while paused still records pause_wait_s.
+      executor.pause()
+      cancelled_task = asyncio.create_task(
+          executor.sample_turn(prompt="p1", max_tokens=4)
+      )
+      await test_utils.wait_until(lambda: executor.inflight_phase == "paused")
+      cancelled_task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await cancelled_task
+      self.assertAlmostEqual(executor.pause_wait_s, 2.25)
+
+      executor.reset()
+      self.assertEqual(executor.pause_wait_s, 0.0)
+      self.assertTrue(executor.is_paused)
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":
