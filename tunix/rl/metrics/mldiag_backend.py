@@ -1,10 +1,10 @@
-# Copyright 2023-2026 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     https://www.apache.org/licenses/LICENSE-2.0
+#     http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,142 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ML Diagnostics Scalar Backend for Tunix RL.
+"""Deprecated alias of `tunix.rl.infra.metrics.mldiag_backend`.
 
-Implements the Tunix LoggingBackend protocol (log_scalar, close)
-to stream training and evaluation scalar metrics directly into Google Cloud ML
-Diagnostics.
+The code lives in `tunix.rl.infra.metrics.mldiag_backend`. This name is kept so
+that existing `tunix.rl.metrics.mldiag_backend` imports keep working. New code
+should import `tunix.rl.infra.metrics.mldiag_backend`.
 """
 
-from __future__ import annotations
+# TODO(noghabi): Remove this alias once MaxText imports
+# `tunix.rl.infra.metrics.mldiag_backend` instead of
+# `tunix.rl.metrics.mldiag_backend`.
 
-import logging
-import math
-from typing import Any
+import sys
 
-import jax
-import numpy as np
+from tunix.rl.infra.metrics import mldiag_backend as _mldiag_backend
+from tunix.rl.infra.metrics.mldiag_backend import *  # pylint: disable=wildcard-import,unused-wildcard-import
 
-try:
-  import google_cloud_mldiagnostics as mldiag  # type: ignore
-
-  mldiag_metrics: Any = getattr(mldiag, "metrics", None)
-  _HAS_MLDIAG = mldiag is not None and mldiag_metrics is not None
-except ImportError:
-  mldiag = None
-  mldiag_metrics: Any = None
-  _HAS_MLDIAG = False
-
-
-def _normalize_metric_event(event: str) -> str:
-  """Normalizes enum string representations in metric event names.
-
-  In Python 3.11+, enum interpolation in f-strings can format enums as
-  'Mode.TRAIN' or 'Mode.EVAL' instead of their string values ('train',
-  'eval'). This normalizes them back to lowercase standard modes.
-
-  Args:
-    event: The raw metric event name.
-
-  Returns:
-    The normalized metric event name.
-  """
-  return (
-      event.replace("Mode.TRAIN", "train")
-      .replace("Mode.Train", "train")
-      .replace("Mode.EVAL", "eval")
-      .replace("Mode.Eval", "eval")
-  )
-
-
-def _extract_scalar(value: Any) -> int | float | None:
-  """Extracts a primitive Python float or int from an array, tensor, or scalar.
-
-  Args:
-    value: A scalar, array, or tensor value.
-
-  Returns:
-    An int or float scalar value, or None if extraction fails or value is bool.
-  """
-  if isinstance(value, (str, bytes)):
-    return None
-  try:
-    if hasattr(value, "item"):
-      val = value.item()
-    elif isinstance(value, (int, float, np.number)):
-      val = value
-    else:
-      val = float(value)
-
-    if isinstance(val, (str, bytes, bool, np.bool_)):
-      return None
-    if isinstance(val, (int, np.integer)):
-      return int(val)
-    if isinstance(val, (float, np.floating)):
-      return float(val)
-    return float(val)
-  except (TypeError, ValueError, AttributeError, RuntimeError):
-    return None
-
-
-class MLDiagScalarBackend:
-  """Routes all scalar metrics to Google Cloud ML Diagnostics."""
-
-  def __init__(self, **kwargs: Any) -> None:
-    """Initializes the ML Diagnostics scalar backend."""
-    self._disabled = False
-    if not _HAS_MLDIAG:
-      logging.warning(
-          "google_cloud_mldiagnostics is not installed; MLDiagScalarBackend is"
-          " disabled."
-      )
-
-  def log_scalar(
-      self,
-      event: str,
-      value: Any,
-      step: int | None = None,
-      **kwargs: Any,
-  ) -> None:
-    """Logs a single scalar metric to Google Cloud ML Diagnostics.
-
-    Args:
-      event: Hierarchical metric name (e.g. 'actor/train/loss',
-        'rewards/train/score/mean').
-      value: Metric scalar value (can be float, int, or jnp/np array).
-      step: Training or evaluation step index.
-      **kwargs: Additional metadata keywords.
-    """
-    if (
-        not _HAS_MLDIAG
-        or mldiag_metrics is None
-        or jax.process_index() != 0
-        or self._disabled
-    ):
-      return
-
-    val = _extract_scalar(value)
-    if val is None or math.isnan(val) or math.isinf(val):
-      return
-
-    try:
-      event = _normalize_metric_event(event)
-
-      int_step = int(step) if step is not None else None
-    except (TypeError, ValueError, AttributeError, OverflowError):
-      return
-
-    try:
-      mldiag_metrics.record(event, val, step=int_step)
-    except Exception as e:  # pylint: disable=broad-exception-caught
-      logging.warning(
-          "Failed to record metric '%s' to ML Diagnostics (%s). Disabling "
-          "MLDiagScalarBackend for the remainder of this run.",
-          event,
-          e,
-      )
-      self._disabled = True
-
-  def close(self) -> None:
-    """Closes the ML Diagnostics backend."""
-    pass
+sys.modules[__name__] = _mldiag_backend

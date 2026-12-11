@@ -17,8 +17,8 @@
 from typing import Any, Final
 
 import numpy as np
-from tunix.rl import packing
 from tunix.rl.agentic.agents import agent_types
+from tunix.rl.common import packing
 from tunix.trajectory import action_converter
 from tunix.trajectory import trajectory as trajectory_lib
 

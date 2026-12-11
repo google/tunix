@@ -19,9 +19,9 @@ from __future__ import annotations
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
-from tunix.rl import packing
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.trajectory import router_replay_assembler as rra
+from tunix.rl.common import packing
 
 
 class RouterReplayAssemblerTest(parameterized.TestCase):

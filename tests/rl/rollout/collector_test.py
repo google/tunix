@@ -33,10 +33,10 @@ from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.common import otel_events
+from tunix.rl.common import packing
 from tunix.rl.common import train_common as rl_common
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import payload_builder
-from tunix.rl import packing
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import collector
 from tunix.rl.rollout import sampler as sampler_lib

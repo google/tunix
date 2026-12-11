@@ -28,8 +28,8 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
-from tunix.rl import packing
 from tunix.rl.agentic.agents import agent_types
+from tunix.rl.common import packing
 
 
 def _item(
@@ -388,7 +388,7 @@ class PackCoreTest(absltest.TestCase):
     assert packing.__file__ is not None
     packing_src_path = pathlib.Path(packing.__file__)
     target_names = frozenset({
-        "tunix.rl._packing_ext",
+        "tunix.rl.common._packing_ext",
         f"{packing.__package__}._packing_ext",
     })
 
@@ -402,18 +402,20 @@ class PackCoreTest(absltest.TestCase):
           )
         return None
 
-    rl_pkg = sys.modules.get("tunix.rl")
     saved_modules = {
         name: sys.modules.pop(name)
         for name in list(sys.modules)
         if name in target_names
     }
-    had_rl_attr = rl_pkg is not None and "_packing_ext" in rl_pkg.__dict__
-    saved_rl_attr = (
-        rl_pkg.__dict__.pop("_packing_ext", None)
-        if rl_pkg is not None
-        else None
-    )
+    # `from <package> import _packing_ext` reads a bound package attribute
+    # before it consults `sys.meta_path`, so unbind it from each parent package
+    # for the probes below to reach the finders.
+    saved_attrs = {}
+    for name in target_names:
+      parent_name, _, attr = name.rpartition(".")
+      parent = sys.modules.get(parent_name)
+      if parent is not None and attr in parent.__dict__:
+        saved_attrs[(parent_name, attr)] = parent.__dict__.pop(attr)
     try:
       with mock.patch.object(
           sys, "meta_path", [_MissingExtFinder(), *sys.meta_path]
@@ -475,8 +477,8 @@ class PackCoreTest(absltest.TestCase):
             sys.modules.pop(broken_spec.name, None)
     finally:
       sys.modules.update(saved_modules)
-      if had_rl_attr and rl_pkg is not None:
-        setattr(rl_pkg, "_packing_ext", saved_rl_attr)
+      for (parent_name, attr), value in saved_attrs.items():
+        setattr(sys.modules[parent_name], attr, value)
 
 
 class PackRoutedExpertsTest(absltest.TestCase):

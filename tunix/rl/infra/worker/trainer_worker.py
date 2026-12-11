@@ -36,11 +36,11 @@ from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
+from tunix.rl.common import packing
 from tunix.rl.common import train_common as rl_common
 from tunix.rl.infra.worker import abstract_worker
 from tunix.rl.infra.worker import otel_events as worker_otel_events
 from tunix.rl.infra.worker import otel_metrics
-from tunix.rl import packing
 from tunix.rl.train import abstract_trainer
 from tunix.sft import utils as sft_utils
 

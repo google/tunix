@@ -22,8 +22,8 @@ from tunix.rl.algo import advantages as rl_advantages
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
 from tunix.rl.common import datatypes
+from tunix.rl.common import packing
 from tunix.rl.infra.orchestrator import payload_builder
-from tunix.rl import packing
 
 _ROUTING_LAYERS = 2
 _ROUTING_TOP_K = 2

@@ -21,7 +21,7 @@ from tunix.rl.algo import advantages as rl_advantages
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
 from tunix.rl.common import datatypes
-from tunix.rl import packing
+from tunix.rl.common import packing
 
 
 def _extract_tokens_and_masks(

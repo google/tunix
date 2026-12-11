@@ -28,10 +28,10 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
 import portpicker
+from tunix.rl.common import packing
 from tunix.rl.infra.worker import network as network_lib
 from tunix.rl.infra.worker import remote_execution as remote_lib
 from tunix.rl.infra.worker import task_session
-from tunix.rl import packing
 
 
 class StubWorkerEngine:

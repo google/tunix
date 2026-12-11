@@ -29,7 +29,7 @@ try:
   import jax.numpy as jnp
 except ImportError:
   jnp = None
-from tunix.rl.metrics import mldiag_backend
+from tunix.rl.infra.metrics import mldiag_backend
 import numpy as np
 
 # Ensure mldiag_metrics is available for mock.patch even if the module is missing
@@ -38,7 +38,7 @@ if getattr(mldiag_backend, "mldiag_metrics", None) is None:
   mldiag_backend.mldiag_metrics = mock.Mock()
   mldiag_backend.mldiag_metrics.record = mock.Mock()
 
-_RECORD_TARGET = "tunix.rl.metrics.mldiag_backend.mldiag_metrics.record"
+_RECORD_TARGET = "tunix.rl.infra.metrics.mldiag_backend.mldiag_metrics.record"
 
 
 class MLDiagScalarBackendTest(_TestCase):

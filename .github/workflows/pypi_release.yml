@@ -144,7 +144,7 @@ jobs:
           root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'
           mods = {}
           for mod_name, rel_glob in (
-              ('_packing_ext', 'rl/_packing_ext*.abi3.so'),
+              ('_packing_ext', 'rl/common/_packing_ext*.abi3.so'),
               ('_compression_ext', 'rl/infra/worker/_compression_ext*.abi3.so'),
               ('_delta_encoder_ext', 'experimental/delta_sync/_delta_encoder_ext*.abi3.so'),
               ('_trajectory_logger_ext', 'utils/_trajectory_logger_ext*.abi3.so'),
@@ -178,7 +178,7 @@ jobs:
           import pathlib
           import sysconfig
           import tunix
-          from tunix.rl import packing
+          from tunix.rl.common import packing
           from tunix.utils import trajectory_logger
           from tunix.rl.infra.worker import network
 

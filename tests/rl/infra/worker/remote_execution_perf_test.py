@@ -45,9 +45,9 @@ from absl import logging
 from absl.testing import absltest
 import numpy as np
 import portpicker
+from tunix.rl.common import packing
 from tunix.rl.infra.worker import network
 from tunix.rl.infra.worker import remote_execution
-from tunix.rl import packing
 
 _FULL_SCALE = flags.DEFINE_bool(
     "full_scale",

@@ -67,6 +67,7 @@ assert not loaded, f'unexpected eager imports: {loaded}'
 # `algo_core` imports `tunix.rl.common.train_common`, which binds `common`.
 new_modules = {
     'common': 'tunix.rl.common',
+    'packing': 'tunix.rl.common.packing',
     'reshard': 'tunix.utils.reshard',
     'function_registry': 'tunix.rl.algo.function_registry',
     'advantages': 'tunix.rl.algo.advantages',
@@ -211,6 +212,16 @@ _SHIMS: tuple[_Shim, ...] = (
         new='tunix.deployment.runtime.main',
         attr='split_process_argv',
     ),
+    _Shim(
+        old='tunix.rl.packing',
+        new='tunix.rl.common.packing',
+        attr='align_offset',
+    ),
+    _Shim(
+        old='tunix.rl.metrics.mldiag_backend',
+        new='tunix.rl.infra.metrics.mldiag_backend',
+        attr='MLDiagScalarBackend',
+    ),
 )
 
 
@@ -290,7 +301,7 @@ class ShimTest(parameterized.TestCase):
     train_common = _import('tunix.rl.common.train_common')
     # `train_common` imports these modules; the package must not expose them,
     # so a future sibling module of `train_common` can use any of the names.
-    for name in ('utils', 'packing', 'jax', 'np'):
+    for name in ('utils', 'jax', 'np'):
       self.assertTrue(hasattr(train_common, name), name)
       with self.assertRaisesRegex(AttributeError, 'has no attribute'):
         _ = getattr(common_pkg, name)
@@ -299,6 +310,9 @@ class ShimTest(parameterized.TestCase):
     sibling = _import('tunix.rl.common.datatypes')
     self.assertIs(common_pkg.datatypes, sibling)
     self.assertIsNot(common_pkg.datatypes, train_common.datatypes)
+    # `packing` is a sibling module that `train_common` itself imports.
+    self.assertIs(common_pkg.packing, _import('tunix.rl.common.packing'))
+    self.assertIs(train_common.packing, common_pkg.packing)
 
   def test_rl_common_exports_match_train_common(self):
     common_pkg = _import('tunix.rl.common')

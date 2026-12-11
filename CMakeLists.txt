@@ -21,7 +21,7 @@ endif()
 
 # C++ sources are absent when only the build metadata is copied (e.g. the
 # Dockerfile dependency-caching layer), in which case no extension is built.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tunix/rl/_packing_ext.cc")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tunix/rl/common/_packing_ext.cc")
   find_package(
     Python 3.12
     REQUIRED
@@ -55,6 +55,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tunix/rl/_packing_ext.cc")
 
   tunix_add_nanobind_extension(rl/infra/worker _compression_ext)
   tunix_add_nanobind_extension(experimental/delta_sync _delta_encoder_ext)
-  tunix_add_nanobind_extension(rl _packing_ext)
+  tunix_add_nanobind_extension(rl/common _packing_ext)
   tunix_add_nanobind_extension(utils _trajectory_logger_ext)
 endif()

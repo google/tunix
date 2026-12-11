@@ -41,8 +41,8 @@ import numpy as np
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.trajectory import router_replay_assembler
 from tunix.rl.common import datatypes
+from tunix.rl.common import packing
 from tunix.rl.infra.orchestrator import batch_assembly
-from tunix.rl import packing
 from tunix.trajectory import trajectory as trajectory_lib
 
 _FULL_SCALE = flags.DEFINE_bool(

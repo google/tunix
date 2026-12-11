@@ -87,7 +87,7 @@ jobs:
         run: |
           python -m pip install -q uv
           uv pip install --system --find-links=. --reinstall-package google-tunix "google-tunix[prod,test,experimental]"
-          python -c "import pathlib, shutil, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'; [shutil.copy2(p, pathlib.Path('tunix') / p.relative_to(root)) for paths in exts.values() for p in paths]"
+          python -c "import pathlib, shutil, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/common/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'; [shutil.copy2(p, pathlib.Path('tunix') / p.relative_to(root)) for paths in exts.values() for p in paths]"
 
       # Wheel-only mode installs the prebuilt wheel (never the sdist that may sit
       # next to it in the artifact) and deletes ./tunix so that every
@@ -110,7 +110,7 @@ jobs:
             find "$PLATLIB/tunix/deployment" -name "*.proto" -exec \
               python -m grpc_tools.protoc -I"$PLATLIB" --python_out="$PLATLIB" --grpc_python_out="$PLATLIB" {} +
           fi
-          python -c "import pathlib, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.abi3.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'"
+          python -c "import pathlib, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.abi3.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/common/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'"
 
       - name: Verify Tunix imports from installed package
         env:
@@ -128,7 +128,7 @@ jobs:
           import tunix.rl
           from tunix.rl.infra.worker import _compression_ext
           from tunix.experimental.delta_sync import _delta_encoder_ext
-          from tunix.rl import _packing_ext
+          from tunix.rl.common import _packing_ext
           from tunix.utils import _trajectory_logger_ext
 
           assert tunix.__version__ != '0.0.0.dev0', 'Tunix version not set correctly'
@@ -181,7 +181,7 @@ jobs:
           # tests/rl/rl_program_test.py run in the dist_rl shard; the second
           # command runs the RL tests that share those directories.
           python -m pytest tests/rl/ -n auto --dist loadscope -v --tb=short -k "not test_grpo_with_lora_model" --ignore=tests/rl/agentic --ignore=tests/rl/rl_cluster_test.py --ignore=tests/rl/common --ignore=tests/rl/train --ignore=tests/rl/weight_sync --ignore=tests/rl/rollout --ignore=tests/rl/infra/queue --ignore=tests/rl/infra/worker --ignore=tests/rl/infra/orchestrator --ignore=tests/rl/rl_program_test.py
-          python -m pytest tests/rl/common/train_common_test.py tests/rl/rollout/mock_rollout_test.py tests/rl/rollout/trajectory_collect_engine_test.py tests/rl/infra/queue/group_queue_manager_test.py tests/rl/infra/orchestrator/sub_batch_checkpoint_test.py -n auto --dist loadscope -v --tb=short
+          python -m pytest tests/rl/common/train_common_test.py tests/rl/common/packing_test.py tests/rl/rollout/mock_rollout_test.py tests/rl/rollout/trajectory_collect_engine_test.py tests/rl/infra/queue/group_queue_manager_test.py tests/rl/infra/orchestrator/sub_batch_checkpoint_test.py -n auto --dist loadscope -v --tb=short
           python -m pytest tests/rl/rl_cluster_test.py -n auto --dist loadscope -v --tb=short -k "not vllm and not sglang_jax"
 
       - name: Run model tests
@@ -208,6 +208,7 @@ jobs:
           python -m pytest tests/dist_rl/ tests/rl/common/ tests/rl/train/ tests/rl/weight_sync/ tests/rl/rollout/ tests/rl/infra/queue/ tests/rl/infra/worker/ tests/rl/infra/orchestrator/ tests/rl/rl_program_test.py tests/deployment/ tests/tests/shim_test.py tests/trajectory/ tests/tests/rl/ tests/benchmarks/ -n auto --dist loadscope -v --tb=short \
             --ignore-glob='*/raiden_*.py' \
             --ignore=tests/rl/common/train_common_test.py \
+            --ignore=tests/rl/common/packing_test.py \
             --ignore=tests/rl/rollout/mock_rollout_test.py \
             --ignore=tests/rl/rollout/trajectory_collect_engine_test.py \
             --ignore=tests/rl/infra/queue/group_queue_manager_test.py \
@@ -271,7 +272,7 @@ jobs:
           # `--override` forces uv to keep the frozen container versions even if package bounds differ.
           uv pip install --system --break-system-packages --find-links=. --override /tmp/container-overrides.txt "google-tunix[test,experimental]"
           # Copy compiled nanobind .so extensions from the wheel into `./tunix` so pytest finds them via source-tree imports.
-          python3 -c "import pathlib, shutil, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'; [shutil.copy2(p, pathlib.Path('tunix') / p.relative_to(root)) for paths in exts.values() for p in paths]"
+          python3 -c "import pathlib, shutil, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/common/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'; [shutil.copy2(p, pathlib.Path('tunix') / p.relative_to(root)) for paths in exts.values() for p in paths]"
           # tpu-inference/Numba needs NumPy 2.3 or less.
           uv pip install --system --break-system-packages --force-reinstall numpy==2.3.5
 
@@ -282,7 +283,7 @@ jobs:
           [ -n "$WHEEL" ] || { echo "No google_tunix-*.whl found in the artifact"; exit 1; }
           # `--override` forces uv to keep the frozen container versions even if package bounds differ.
           uv pip install --system --break-system-packages --override /tmp/container-overrides.txt "${WHEEL}[test,experimental]"
-          python3 -c "import pathlib, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.abi3.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'"
+          python3 -c "import pathlib, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.abi3.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/common/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'"
           # tpu-inference/Numba needs NumPy 2.3 or less.
           uv pip install --system --break-system-packages --force-reinstall numpy==2.3.5
           rm -rf tunix
@@ -354,7 +355,7 @@ jobs:
         run: |
           python -m pip install -q uv
           uv pip install --system --find-links=. --reinstall-package google-tunix "google-tunix[prod,test,experimental]"
-          python -c "import pathlib, shutil, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'; [shutil.copy2(p, pathlib.Path('tunix') / p.relative_to(root)) for paths in exts.values() for p in paths]"
+          python -c "import pathlib, shutil, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/common/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'; [shutil.copy2(p, pathlib.Path('tunix') / p.relative_to(root)) for paths in exts.values() for p in paths]"
           uv pip install --system --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match --upgrade kagglehub kagglesdk torch
 
       - name: Install the tunix wheel and dependencies, and remove ./tunix (wheel-only mode)
@@ -364,7 +365,7 @@ jobs:
           WHEEL=$(ls -1 ./google_tunix-*.whl | head -n1)
           [ -n "$WHEEL" ] || { echo "No google_tunix-*.whl found in the artifact"; exit 1; }
           uv pip install --system "${WHEEL}[prod,test,experimental]"
-          python -c "import pathlib, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.abi3.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'"
+          python -c "import pathlib, sysconfig; root = pathlib.Path(sysconfig.get_paths()['platlib']) / 'tunix'; exts = {ext: list(root.glob(f'{ext}*.abi3.so')) for ext in ('rl/infra/worker/_compression_ext', 'experimental/delta_sync/_delta_encoder_ext', 'rl/common/_packing_ext', 'utils/_trajectory_logger_ext')}; assert all(exts.values()), f'Missing nanobind extensions in {root}: {exts}'"
           uv pip install --system --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match --upgrade kagglehub kagglesdk torch
           rm -rf tunix
 

@@ -244,7 +244,7 @@ class TrajectoryItem:
   `int16` `[T, num_layers, top_k]` (`UNSET_ROUTED_EXPERT == -1` where unset),
   `+1`-shifted `uint8` `[T, num_layers, top_k]` (`0` where unset), or
   `+1`-shifted `uint10` `[T, num_layers, top_k // 4, 5]` (`0` where unset); use
-  `tunix.rl.packing.decode_routed_experts(routed, batched=False)` to decode to
+  `tunix.rl.common.packing.decode_routed_experts(routed, batched=False)` to decode to
   `int16`.
 
   Attributes:

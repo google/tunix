@@ -1917,7 +1917,7 @@ class ProcessIdsTokenMaskTest(absltest.TestCase):
         self.assertTrue(bool(jnp.all(grad == 0.0)))
 
   def test_decode_routed_experts_jax_matches_host_decoder(self):
-    from tunix.rl import packing  # pylint: disable=g-import-not-at-top
+    from tunix.rl.common import packing  # pylint: disable=g-import-not-at-top
 
     rng = np.random.default_rng(42)
     # 1. Mode 1: uint8 [B, T, L, K]
@@ -1980,7 +1980,7 @@ class ProcessIdsTokenMaskTest(absltest.TestCase):
       common.decode_routed_experts_jax(jnp.zeros((8, 4, 5), dtype=jnp.int16))
 
   def test_compute_per_token_logps_decodes_compact_routed_experts(self):
-    from tunix.rl import packing  # pylint: disable=g-import-not-at-top
+    from tunix.rl.common import packing  # pylint: disable=g-import-not-at-top
 
     captured_forced: list[np.ndarray] = []
 

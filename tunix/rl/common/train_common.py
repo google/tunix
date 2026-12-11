@@ -26,7 +26,7 @@ from jax import numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
 from tunix.common import datatypes
-from tunix.rl import packing
+from tunix.rl.common import packing
 from tunix.sft import utils
 
 ArrayLike: TypeAlias = datatypes.ArrayLike

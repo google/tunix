@@ -35,8 +35,8 @@ import numpy as np
 from tunix.common import configs as common_configs
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
+from tunix.rl.common import packing
 from tunix.rl.infra.worker import otel_metrics
-from tunix.rl import packing
 
 T = TypeVar("T")
 
