@@ -182,6 +182,7 @@ jobs:
           # command runs the RL tests that share those directories.
           python -m pytest tests/rl/ -n auto --dist loadscope -v --tb=short -k "not test_grpo_with_lora_model" --ignore=tests/rl/agentic --ignore=tests/rl/rl_cluster_test.py --ignore=tests/rl/common --ignore=tests/rl/train --ignore=tests/rl/weight_sync --ignore=tests/rl/rollout --ignore=tests/rl/infra/queue --ignore=tests/rl/infra/worker --ignore=tests/rl/infra/orchestrator --ignore=tests/rl/rl_program_test.py
           python -m pytest tests/rl/common/train_common_test.py tests/rl/common/packing_test.py tests/rl/rollout/mock_rollout_test.py tests/rl/rollout/trajectory_collect_engine_test.py tests/rl/infra/queue/group_queue_manager_test.py tests/rl/infra/orchestrator/sub_batch_checkpoint_test.py -n auto --dist loadscope -v --tb=short
+          XLA_FLAGS="--xla_force_host_platform_device_count=8" python -m pytest tests/rl/common/sharded_logps_head_test.py -n 2 --dist load -v --tb=short
           python -m pytest tests/rl/rl_cluster_test.py -n auto --dist loadscope -v --tb=short -k "not vllm and not sglang_jax"
 
       - name: Run model tests
@@ -209,6 +210,7 @@ jobs:
             --ignore-glob='*/raiden_*.py' \
             --ignore=tests/rl/common/train_common_test.py \
             --ignore=tests/rl/common/packing_test.py \
+            --ignore=tests/rl/common/sharded_logps_head_test.py \
             --ignore=tests/rl/rollout/mock_rollout_test.py \
             --ignore=tests/rl/rollout/trajectory_collect_engine_test.py \
             --ignore=tests/rl/infra/queue/group_queue_manager_test.py \
