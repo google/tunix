@@ -41,9 +41,9 @@ from tunix.experimental.zero_tim_kernel import pallas_matmul
 BM = pallas_matmul.BM
 WIDE_N_CANDIDATES = (1280, 640, 512)
 WIDE_N_MAX_PADDING_NUM, WIDE_N_MAX_PADDING_DEN = 11, 10  # np <= 1.1 * n
-# Wider row block (`M >= 512`, `M % 512 == 0`) and multi-`block_k` grid steps
+# Wider row block (`m_padded % 512 == 0`) and multi-`block_k` grid steps
 # (`k_steps <= 4`, i.e. up to a 1024-element K slab per step) for
-# `matmul_tiles` on validated TPU chips (`fused_tiles.vmem_capacity_bytes`).
+# `matmul_tiles` on validated TPU chips (`fused_tiles.device_spec`).
 WIDE_BLOCK_M: int = 512
 WIDE_K_STEPS: int = 4
 
@@ -126,17 +126,19 @@ def matmul_tiles(
     block_n: int | None = None,
     block_k: int | None = None,
     interpret: bool = False,
-) -> tuple[int, int, int, int, int | None]:
-  """Bitwise-neutral `(block_m, block_n, block_k, k_steps, vmem_limit_bytes)`.
+) -> tuple[int, int, int, int]:
+  """Bitwise-neutral `(block_m, block_n, block_k, k_steps)`.
 
-  On validated TPU generations (`fused_tiles.vmem_capacity_bytes`: TPU v5p) and
-  in Pallas interpret mode on CPU (same tiles as the TPU v5p program), promotes
+  On validated TPU generations (`fused_tiles.device_spec`: TPU v5p) and in
+  Pallas interpret mode on CPU (same tiles as the TPU v5p program), promotes
   contract-tile matmuls to `WIDE_BLOCK_M = 512` when `m_padded % 512 == 0` and
-  at least two parallel output tiles remain across the chip's two TensorCores,
-  and accumulates up to `WIDE_K_STEPS = 4` ascending `block_k` sub-blocks per
-  grid step (`k_steps` divides `kp / block_k`, so `kp` is not re-padded). Every
-  other device kind keeps the default tiles (`k_steps = 1`, no VMEM-limit
-  raise). `block_k` is never changed.
+  at least `spec.num_cores` parallel output tiles remain across the chip's
+  TensorCores, and accumulates up to `WIDE_K_STEPS = 4` ascending `block_k`
+  sub-blocks per grid step (`k_steps` divides `kp / block_k`, so `kp` is not
+  re-padded) when the VMEM estimate fits inside the default scoped-VMEM budget
+  (`min(spec.vmem_bytes, fused_tiles.DEFAULT_SCOPED_VMEM_BYTES)`). Every other
+  device kind keeps the default tiles (`k_steps = 1`). `block_k` is never
+  changed.
 
   Args:
     m: Rows of the left operand (`> 0`).
@@ -149,7 +151,7 @@ def matmul_tiles(
     interpret: Pallas interpret mode.
 
   Returns:
-    `(block_m, block_n, block_k, k_steps, vmem_limit_bytes)` for `matmul`.
+    `(block_m, block_n, block_k, k_steps)` for `matmul`.
   """
   default_bk = pallas_matmul.BK if contract is None else contract.block_k
   default_bn = pallas_matmul.BN if contract is None else contract.block_n
@@ -169,11 +171,12 @@ def matmul_tiles(
   elif admits_policy:
     bm, bn, bk = pallas_matmul.tile_policy(mp, kp, np, (bm, bn, bk))
   else:
-    return bm, bn, bk, 1, None
+    return bm, bn, bk, 1
 
-  capacity = fused_tiles.vmem_capacity_bytes(interpret=interpret)
-  if capacity is None:
-    return bm, bn, bk, 1, None
+  spec = fused_tiles.device_spec(interpret=interpret)
+  if spec is None:
+    return bm, bn, bk, 1
+  scoped_cap = min(spec.vmem_bytes, fused_tiles.DEFAULT_SCOPED_VMEM_BYTES)
 
   ks = max(1, int(WIDE_K_STEPS))
   while ks > 1 and kp % (bk * ks):
@@ -181,9 +184,8 @@ def matmul_tiles(
   wide_bm = bm
   if (
       bm == 256
-      and m >= WIDE_BLOCK_M
       and mp % WIDE_BLOCK_M == 0
-      and (mp // WIDE_BLOCK_M) * (np // bn) >= 2
+      and (mp // WIDE_BLOCK_M) * (np // bn) >= spec.num_cores
   ):
     wide_bm = WIDE_BLOCK_M
   need = fused_tiles.estimate_vmem_bytes(
@@ -195,10 +197,9 @@ def matmul_tiles(
       n_outputs=1,
       norm=False,
   )
-  if need > int(fused_tiles.VMEM_BUDGET_FRACTION * capacity):
-    return bm, bn, bk, 1, None
-  vmem = fused_tiles.vmem_limit_for(need, capacity)
-  return wide_bm, bn, bk, ks, vmem
+  if need > int(fused_tiles.VMEM_BUDGET_FRACTION * scoped_cap):
+    return bm, bn, bk, 1
+  return wide_bm, bn, bk, ks
 
 
 def matmul(
@@ -255,10 +256,13 @@ def matmul(
   block_m = int(block_m)
   block_k = int(default_bk if block_k is None else block_k)
   block_n = int(default_bn if block_n is None else block_n)
+  k_steps = int(k_steps)
+  if k_steps <= 0:
+    raise ValueError(f"padded_matmul requires positive k_steps, got {k_steps}")
   kp, np = padded_matmul_extents(
       k, n, contract=contract, block_k=block_k, block_n=block_n
   )
-  kp = model_contracts.round_up(kp, block_k * int(k_steps))
+  kp = model_contracts.round_up(kp, block_k * k_steps)
   mp, block_m = pallas_matmul.adaptive_row_bucket(m, block_m)
 
   wide = wide_n_tiles(mp, kp, n, (block_m, block_n, block_k))
@@ -276,10 +280,8 @@ def matmul(
   # a partial last block (`ragged_n`), which leaves the in-bounds columns
   # bitwise equal to the zero-padded `np`-column program while skipping the
   # `[kp, np]` copy of `y` (for the vocab-sharded LM head a full 312 MB weight
-  # copy per call, which XLA additionally sinks into `fixed_lm_head`'s
-  # `lax.map` body, i.e. once per 256-row chunk) and the `[:, :n]` output
-  # slice. `np` only selects `block_n` (bitwise neutral). Aligned `n` runs the
-  # same program as before.
+  # copy per call) and the `[:, :n]` output slice. `np` only selects `block_n`
+  # (bitwise neutral). Aligned `n` runs the same program as before.
   if transpose_rhs:
     y_t = y.T
     y_in = (

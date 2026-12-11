@@ -23,9 +23,10 @@ over all (padded) rows:
 * `M <= 256` is zero-padded to the smallest power-of-2 row bucket in
   `{8, 16, 32, 64, 128, 256}` and uses `WIDE_DECODE_BLOCK_N`-column blocks
   with `WIDE_K_STEPS` `BK` sub-blocks per grid step;
-* `M > 256` is zero-padded to a multiple of `WIDE_BLOCK_M = 512` (or
-  `FIXED_M = 256` when `M < 512`) and runs in one launch with `WIDE_BLOCK_N`
-  columns and `WIDE_K_STEPS` `BK` sub-blocks per grid step.
+* `M > 256` is zero-padded to a multiple of `WIDE_BLOCK_M = 512` (stepping down
+  to `fixed_m` only when `round_up(M, fixed_m) < block_m`) and runs in one
+  launch with `WIDE_BLOCK_N` columns and `WIDE_K_STEPS` `BK` sub-blocks per
+  grid step.
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ WIDE_VMEM_LIMIT_BYTES: int | None = 48 * 1024 * 1024
 
 
 # Fallback tiles (~10 MiB of VMEM, default scoped limit) for TPU generations
-# without validated VMEM sizing in `fused_tiles.vmem_capacity_bytes`.
+# without validated VMEM sizing in `fused_tiles.device_spec`.
 _DEFAULT_VMEM_TILES = (1024, 1024, 4, None)
 
 
@@ -66,12 +67,12 @@ def wide_defaults() -> tuple[int, int, int, int | None]:
 
   Returns:
     `(block_n, decode_block_n, k_steps, vmem_limit_bytes)`: the `WIDE_*`
-    constants on validated TPU generations (`fused_tiles.vmem_capacity_bytes`:
+    constants on validated TPU generations (`fused_tiles.device_spec`:
     TPU v5p) and in Pallas interpret mode on CPU (same tiles as TPU v5p);
     `_DEFAULT_VMEM_TILES` elsewhere.
   """
   interpret = jax.default_backend() == "cpu"
-  if fused_tiles.vmem_capacity_bytes(interpret=interpret) is None:
+  if fused_tiles.device_spec(interpret=interpret) is None:
     return _DEFAULT_VMEM_TILES
   return (
       WIDE_BLOCK_N,
@@ -119,15 +120,23 @@ def wide_tiles(
   block_n = wide_bn if block_n is None else block_n
   decode_block_n = wide_decode_bn if decode_block_n is None else decode_block_n
   k_steps = wide_ks if k_steps is None else k_steps
+  if (
+      min(m, k, fixed_m, block_k, block_m, block_n, decode_block_n, k_steps)
+      <= 0
+  ):
+    raise ValueError(
+        "wide_tiles arguments must be positive, got "
+        f"{(m, k, fixed_m, block_k, block_m, block_n, decode_block_n, k_steps)}"
+    )
   if m <= fixed_m:
     m_padded, bm = pallas_matmul.adaptive_row_bucket(m, fixed_m)
     bn = decode_block_n
   else:
-    bm = block_m if m >= block_m else fixed_m
+    bm = fixed_m if model_contracts.round_up(m, fixed_m) < block_m else block_m
     m_padded = model_contracts.round_up(m, bm)
     bn = block_n
   k_blocks = model_contracts.round_up(k, block_k) // block_k
-  ks = max(s for s in range(1, max(1, k_steps) + 1) if k_blocks % s == 0)
+  ks = max(s for s in range(1, k_steps + 1) if k_blocks % s == 0)
   return m_padded, bm, bn, ks
 
 

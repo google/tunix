@@ -147,7 +147,7 @@ def zero_tim_norm_qkv(x, gamma, wq, wk, wv):
 
 
 def zero_tim_unfused_norm_qkv(x, gamma, wq, wk, wv):
-  """P1 chain: Pallas RMSNorm, then the fused-QKV Pallas matmul."""
+  """Unfused chain: Pallas RMSNorm, then the fused-QKV Pallas matmul."""
   h = zero_tim_rmsnorm(x, gamma)
   out = canonical_vjp.fused_matmul(
       h,
@@ -183,7 +183,7 @@ def _zero_tim_gate_up_swiglu(x, gamma, wg, wu):
 
 
 def _zero_tim_unfused_gate_up_swiglu(x, gamma, wg, wu):
-  """P1 chain: fused `[W_gate | W_up]` (norm-)matmul, then Pallas SwiGLU."""
+  """Unfused chain: fused `[W_gate | W_up]` (norm-)matmul, then Pallas SwiGLU."""
   if gamma is None:
     gu = canonical_vjp.fused_matmul(
         x,
@@ -350,10 +350,11 @@ def _norm_qkv_case(m: int, d: Dims) -> op_bench_lib.OpCase:
       invariance=_row_invariance(make_args, m, (0,)),
       reference=_maybe_ref(m, _ref_norm_qkv),
       note=(
-          'zero_tim = fused_norm_matmul (norm prologue in the QKV kernel);'
-          ' zero_tim_unfused = Pallas RMSNorm -> fused_matmul; xla = stock'
-          ' RMSNorm + 3 dots. zero_tim bwd = plain_rmsnorm pullback +'
-          ' plain-dot pullback.'
+          'zero_tim = fused_norm_matmul_split (norm prologue in the'
+          ' split-output QKV kernel, no weight concat); zero_tim_unfused ='
+          ' Pallas RMSNorm -> fused_matmul; xla = stock RMSNorm + 3 dots.'
+          ' zero_tim bwd = plain_rmsnorm pullback + per-part plain-dot'
+          ' pullbacks.'
       ),
   )
 

@@ -20,12 +20,21 @@ from jax.interpreters import pxla
 
 
 def active_mesh() -> jax.sharding.Mesh | jax.sharding.AbstractMesh | None:
-  """The active physical (else abstract) mesh; None without several devices."""
-  mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = (
-      pxla.thread_resources.env.physical_mesh
-  )
+  """The active mesh (`get_mesh`, `get_abstract_mesh`, or `physical_mesh`).
+
+  Returns `None` when no multi-device mesh is active.
+  """
+  try:
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = (
+        jax.sharding.get_mesh()
+    )
+  except ValueError:
+    mesh = None
   if mesh is None or mesh.empty:
     mesh = jax.sharding.get_abstract_mesh()
+  if mesh is None or mesh.empty:
+    # Fallback for callers still using the deprecated `with mesh:` context.
+    mesh = pxla.thread_resources.env.physical_mesh
   if mesh is None or mesh.empty or mesh.size == 1:
     return None
   return mesh

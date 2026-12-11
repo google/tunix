@@ -118,7 +118,7 @@ def matmul(
   """Computes `bf16 [M, K] @ [K, N]` with fixed `BM/BN/BK` and `f32` accumulation.
 
   Args:
-    x: `bf16 [M, K]`; `M % block_m == 0` and `K % block_k == 0`.
+    x: `bf16 [M, K]`; `M % block_m == 0` and `K % (block_k * k_steps) == 0`.
     y: `bf16 [K, N]`, or `bf16 [N, K]` (`y.T` of the right operand) when
       `rhs_transposed`.
     interpret: Run the kernel in Pallas interpret mode (CPU tests).

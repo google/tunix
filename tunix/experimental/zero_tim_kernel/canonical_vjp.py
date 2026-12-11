@@ -37,9 +37,8 @@ as the primal and differentiates a pure-JAX replica in the backward:
 from __future__ import annotations
 
 from collections.abc import Callable
-import itertools
-import typing
-from typing import Any
+import dataclasses
+from typing import NotRequired, TypedDict
 
 import jax
 from jax import lax
@@ -152,19 +151,27 @@ def _rmsnorm_for_vjp(
   return lambda a, w: plain_rmsnorm(a, w, epsilon=epsilon)
 
 
+class _TileKwargs(TypedDict):
+  block_m: int
+  block_n: int
+  group_n: NotRequired[int]
+  k_steps: NotRequired[int]
+  vmem_limit_bytes: NotRequired[int | None]
+
+
 def _tile_kwargs(
     tiles: fused_tiles.FusedTiles | None, block_m: int, block_n: int
-) -> dict[str, Any]:
+) -> _TileKwargs:
   """Kernel tile kwargs: the planned tiles, or fallback `(block_m, block_n)`."""
   if tiles is None:
-    return dict(block_m=block_m, block_n=block_n)
-  return dict(
-      block_m=tiles.block_m,
-      block_n=tiles.block_n,
-      group_n=tiles.group_n,
-      k_steps=tiles.k_steps,
-      vmem_limit_bytes=tiles.vmem_limit_bytes,
-  )
+    return {"block_m": block_m, "block_n": block_n}
+  return {
+      "block_m": tiles.block_m,
+      "block_n": tiles.block_n,
+      "group_n": tiles.group_n,
+      "k_steps": tiles.k_steps,
+      "vmem_limit_bytes": tiles.vmem_limit_bytes,
+  }
 
 
 def matmul(x, y, *, forward):
@@ -350,94 +357,23 @@ def norm_matmul_admits(
   return d_in % contract.block_k == 0 and d_in % pallas_rmsnorm.BF == 0
 
 
-def fused_norm_matmul(
-    x_2d: jax.Array,
-    gamma: jax.Array,
-    w_parts: tuple[jax.Array, ...],
-    *,
-    norm_eps: float,
-    contract: model_contracts.ModelContract,
-    interpret: bool = False,
-    out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
-) -> jax.Array:
-  """Fused `rmsnorm(x, gamma) @ concat(w_parts)` with a copy-free residual.
+@dataclasses.dataclass(frozen=True)
+class _FusedNormMatmulPlan:
+  """Static tile plan and concatenated-kernel primal (no traced arrays)."""
 
-  Stores only `(x, gamma, w_parts)` as the `custom_vjp` residual (neither the
-  normalized activations nor the concatenated weight copy is kept alive across
-  the forward-to-backward span) and re-derives `h` (`_rmsnorm_for_vjp`) and
-  `w_fused` (behind an `optimization_barrier`) inside the backward.
-
-  Args:
-    x_2d: `[M, K]` un-normalized rows (residual stream).
-    gamma: `[K]` RMSNorm weight.
-    w_parts: Weights `[K, N_i]` concatenated along the output axis.
-    norm_eps: RMSNorm epsilon.
-    contract: Model contract (tile policy) of the Pallas matmul.
-    interpret: Pallas interpret mode.
-    out_dtype: Output dtype.
-
-  Returns:
-    `[M, sum(N_i)]` projection of the normalized rows.
-  """
-  return typing.cast(
-      jax.Array,
-      _fused_norm_matmul(
-          x_2d,
-          gamma,
-          w_parts,
-          norm_eps=norm_eps,
-          contract=contract,
-          interpret=interpret,
-          out_dtype=out_dtype,
-          split_outputs=False,
-      ),
-  )
+  m: int
+  m_padded: int
+  n_total: int
+  n_padded: int
+  block_k: int
+  widths: tuple[int, ...]
+  split_points: list[int]
+  tiles: fused_tiles.FusedTiles | None
+  norm_for_vjp: Callable[[jax.Array, jax.Array], jax.Array]
+  forward: Callable[[jax.Array, jax.Array, jax.Array], jax.Array]
 
 
-def fused_norm_matmul_split(
-    x_2d: jax.Array,
-    gamma: jax.Array,
-    w_parts: tuple[jax.Array, ...],
-    *,
-    norm_eps: float,
-    contract: model_contracts.ModelContract,
-    interpret: bool = False,
-    out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
-) -> tuple[jax.Array, ...]:
-  """`fused_norm_matmul` returning its `[M, N_i]` column block per weight.
-
-  Training plans run `pallas_norm_matmul.norm_matmul_parts`: no `[W_0 | W_1 |
-  ...]` concatenation before the kernel and no column slices after it, with
-  the same bits as `fused_norm_matmul`'s columns.
-
-  Args:
-    x_2d: `[M, K]` un-normalized rows (residual stream).
-    gamma: `[K]` RMSNorm weight.
-    w_parts: Weights `[K, N_i]`.
-    norm_eps: RMSNorm epsilon.
-    contract: Model contract (tile policy) of the Pallas matmul.
-    interpret: Pallas interpret mode.
-    out_dtype: Output dtype.
-
-  Returns:
-    `([M, N_i], ...)` projections of the normalized rows.
-  """
-  return typing.cast(
-      tuple[jax.Array, ...],
-      _fused_norm_matmul(
-          x_2d,
-          gamma,
-          w_parts,
-          norm_eps=norm_eps,
-          contract=contract,
-          interpret=interpret,
-          out_dtype=out_dtype,
-          split_outputs=True,
-      ),
-  )
-
-
-def _fused_norm_matmul(
+def _plan_fused_norm_matmul(
     x_2d: jax.Array,
     gamma: jax.Array,
     w_parts: tuple[jax.Array, ...],
@@ -445,10 +381,8 @@ def _fused_norm_matmul(
     norm_eps: float,
     contract: model_contracts.ModelContract,
     interpret: bool,
-    out_dtype: jax.typing.DTypeLike,
-    split_outputs: bool,
-) -> jax.Array | tuple[jax.Array, ...]:
-  """`fused_norm_matmul` / `fused_norm_matmul_split`."""
+) -> tuple[_FusedNormMatmulPlan, jax.Array, jax.Array, tuple[jax.Array, ...]]:
+  """Validates operands and builds the static plan + cast bf16 inputs."""
   m, k, split_points, n_total = _validate_fused_operands(
       x_2d, w_parts, what="fused_norm_matmul"
   )
@@ -464,6 +398,7 @@ def _fused_norm_matmul(
   x_bf16 = x_2d.astype(jnp.bfloat16)
   gamma_bf16 = gamma.astype(jnp.bfloat16)
   parts = tuple(w.astype(jnp.bfloat16) for w in w_parts)
+  widths = tuple(int(w.shape[1]) for w in parts)
   norm_for_vjp = _rmsnorm_for_vjp(norm_eps)
 
   # Cap `block_m` at `contract.block_m` (`128`) while using adaptive power-of-2
@@ -507,76 +442,150 @@ def _fused_norm_matmul(
     )
     return out[:m, :n_total]
 
+  plan = _FusedNormMatmulPlan(
+      m=m,
+      m_padded=m_padded,
+      n_total=n_total,
+      n_padded=n_padded,
+      block_k=block_k,
+      widths=widths,
+      split_points=split_points,
+      tiles=tiles,
+      norm_for_vjp=norm_for_vjp,
+      forward=forward,
+  )
+  return plan, x_bf16, gamma_bf16, parts
+
+
+def fused_norm_matmul(
+    x_2d: jax.Array,
+    gamma: jax.Array,
+    w_parts: tuple[jax.Array, ...],
+    *,
+    norm_eps: float,
+    contract: model_contracts.ModelContract,
+    interpret: bool = False,
+    out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+) -> jax.Array:
+  """Fused `rmsnorm(x, gamma) @ concat(w_parts)` with a copy-free residual.
+
+  Stores only `(x, gamma, w_parts)` as the `custom_vjp` residual (neither the
+  normalized activations nor the concatenated weight copy is kept alive across
+  the forward-to-backward span) and re-derives `h` (`_rmsnorm_for_vjp`) and
+  `w_fused` (behind an `optimization_barrier`) inside the backward.
+
+  Args:
+    x_2d: `[M, K]` un-normalized rows (residual stream).
+    gamma: `[K]` RMSNorm weight.
+    w_parts: Weights `[K, N_i]` concatenated along the output axis.
+    norm_eps: RMSNorm epsilon.
+    contract: Model contract (tile policy) of the Pallas matmul.
+    interpret: Pallas interpret mode.
+    out_dtype: Output dtype.
+
+  Returns:
+    `[M, sum(N_i)]` projection of the normalized rows.
+  """
+  plan, x_bf16, gamma_bf16, parts = _plan_fused_norm_matmul(
+      x_2d,
+      gamma,
+      w_parts,
+      norm_eps=norm_eps,
+      contract=contract,
+      interpret=interpret,
+  )
+
   @jax.custom_vjp
   def op(a: jax.Array, g: jax.Array, ws: tuple[jax.Array, ...]) -> jax.Array:
-    return forward(a, g, jnp.concatenate(ws, axis=1))
+    return plan.forward(a, g, jnp.concatenate(ws, axis=1))
 
   def op_fwd(a: jax.Array, g: jax.Array, ws: tuple[jax.Array, ...]):
-    return forward(a, g, jnp.concatenate(ws, axis=1)), (a, g, ws)
+    return plan.forward(a, g, jnp.concatenate(ws, axis=1)), (a, g, ws)
 
   def op_bwd(residual, cotangent):
     a, g, ws = residual
     ws_late, cotangent = lax.optimization_barrier((ws, cotangent))
     w_fused = jnp.concatenate(ws_late, axis=1)
-    h, norm_pullback = jax.vjp(norm_for_vjp, a, g)
+    h, norm_pullback = jax.vjp(plan.norm_for_vjp, a, g)
     dh, dw = plain_matmul_pullback(h, w_fused, cotangent)
     da, dg = norm_pullback(dh)
-    dws = tuple(jnp.split(dw, split_points, axis=1))
+    dws = tuple(jnp.split(dw, plan.split_points, axis=1))
     return da, dg, dws
 
-  if split_outputs:
-    return _fused_norm_matmul_split(
-        x_bf16,
-        gamma_bf16,
-        parts,
-        forward=forward,
-        tiles=tiles,
-        m_padded=m_padded,
-        n_padded=n_padded,
-        block_k=block_k,
-        norm_eps=norm_eps,
-        interpret=interpret,
-        out_dtype=out_dtype,
-    )
   op.defvjp(op_fwd, op_bwd)
   return op(x_bf16, gamma_bf16, parts).astype(out_dtype)
 
 
-def _fused_norm_matmul_split(
-    x_bf16,
-    gamma_bf16,
-    parts,
+def fused_norm_matmul_split(
+    x_2d: jax.Array,
+    gamma: jax.Array,
+    w_parts: tuple[jax.Array, ...],
     *,
-    forward,
-    tiles,
-    m_padded,
-    n_padded,
-    block_k,
-    norm_eps,
-    interpret,
-    out_dtype,
-):
-  """`fused_norm_matmul(split_outputs=True)`."""
-  m = int(x_bf16.shape[0])
-  widths = [int(w.shape[1]) for w in parts]
-  n_total = sum(widths)
-  split_points = list(itertools.accumulate(widths))[:-1]
-  norm_for_vjp = _rmsnorm_for_vjp(norm_eps)
-  if tiles is not None and n_padded == n_total and n_total % tiles.group_n == 0:
-    n_groups = n_total // tiles.group_n
+    norm_eps: float,
+    contract: model_contracts.ModelContract,
+    interpret: bool = False,
+    out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+) -> tuple[jax.Array, ...]:
+  """`fused_norm_matmul` returning its `[M, N_i]` column block per weight.
+
+  Admitted plans (both training and multi-group decode) run
+  `pallas_norm_matmul.norm_matmul_parts`: no `[W_0 | W_1 | ...]` concatenation
+  before the kernel and no column slices after it, with the same forward bits
+  as `fused_norm_matmul`'s columns.
+
+  The backward differentiates one `plain_matmul` per part (matching the stock
+  per-projection pullback without concatenating weights or cotangents): each
+  part's `dh_i` rounds to bf16 before summing into `dh`, so `da` and `dg` match
+  the stock per-part gradient rather than `fused_norm_matmul`'s single
+  concatenated-dot rounding.
+
+  Args:
+    x_2d: `[M, K]` un-normalized rows (residual stream).
+    gamma: `[K]` RMSNorm weight.
+    w_parts: Weights `[K, N_i]`.
+    norm_eps: RMSNorm epsilon.
+    contract: Model contract (tile policy) of the Pallas matmul.
+    interpret: Pallas interpret mode.
+    out_dtype: Output dtype.
+
+  Returns:
+    `([M, N_i], ...)` projections of the normalized rows.
+  """
+  plan, x_bf16, gamma_bf16, parts = _plan_fused_norm_matmul(
+      x_2d,
+      gamma,
+      w_parts,
+      norm_eps=norm_eps,
+      contract=contract,
+      interpret=interpret,
+  )
+  tiles = plan.tiles
+  if (
+      tiles is not None
+      and plan.n_padded == plan.n_total
+      and plan.block_k % 128 == 0
+  ):
+    n_groups = plan.n_total // tiles.group_n
   else:
     n_groups = 0
-  use_parts = n_groups >= 1 and all(w % (n_groups * 128) == 0 for w in widths)
+  if n_groups >= 1 and all(w % (n_groups * 128) == 0 for w in plan.widths):
+    parts_tiles = tiles
+  else:
+    parts_tiles = None
 
-  def primal(a, g, ws):
-    if not use_parts:
+  def primal(
+      a: jax.Array, g: jax.Array, ws: tuple[jax.Array, ...]
+  ) -> tuple[jax.Array, ...]:
+    if parts_tiles is None:
       return tuple(
           jnp.split(
-              forward(a, g, jnp.concatenate(ws, axis=1)), split_points, axis=1
+              plan.forward(a, g, jnp.concatenate(ws, axis=1)),
+              plan.split_points,
+              axis=1,
           )
       )
-    if m_padded != m:
-      a = jnp.pad(a, ((0, m_padded - m), (0, 0)), constant_values=0)
+    if plan.m_padded != plan.m:
+      a = jnp.pad(a, ((0, plan.m_padded - plan.m), (0, 0)), constant_values=0)
     outs = pallas_norm_matmul.norm_matmul_parts(
         a,
         g,
@@ -584,27 +593,29 @@ def _fused_norm_matmul_split(
         epsilon=norm_eps,
         interpret=interpret,
         shape_invariant_numerics=True,
-        block_m=tiles.block_m,
-        block_n=tiles.block_n,
-        block_k=block_k,
-        k_steps=tiles.k_steps,
+        block_m=parts_tiles.block_m,
+        block_n=parts_tiles.block_n,
+        block_k=plan.block_k,
+        k_steps=parts_tiles.k_steps,
         n_groups=n_groups,
-        vmem_limit_bytes=tiles.vmem_limit_bytes,
+        vmem_limit_bytes=parts_tiles.vmem_limit_bytes,
     )
-    return tuple(o[:m] for o in outs)
+    return tuple(o[: plan.m] for o in outs)
 
   @jax.custom_vjp
-  def op(a, g, ws):
+  def op(
+      a: jax.Array, g: jax.Array, ws: tuple[jax.Array, ...]
+  ) -> tuple[jax.Array, ...]:
     return primal(a, g, ws)
 
-  def op_fwd(a, g, ws):
+  def op_fwd(a: jax.Array, g: jax.Array, ws: tuple[jax.Array, ...]):
     return primal(a, g, ws), (a, g, ws)
 
   def op_bwd(residual, cotangents):
     a, g, ws = residual
 
     def plain(a_, g_, ws_):
-      h = norm_for_vjp(a_, g_)
+      h = plan.norm_for_vjp(a_, g_)
       return tuple(plain_matmul(h, w) for w in ws_)
 
     _, pullback = jax.vjp(plain, a, g, ws)
@@ -698,7 +709,7 @@ def fused_gate_up_swiglu(
       wu = jnp.pad(wu, pad, constant_values=0)
     return a, wg, wu
 
-  def _kwargs(g, *, emit: bool):
+  def _plan_tiles(g, *, emit: bool) -> _TileKwargs:
     tiles = fused_tiles.plan(
         m_padded=m_padded,
         block_m=block_m,
@@ -710,19 +721,20 @@ def fused_gate_up_swiglu(
         norm=g is not None,
         interpret=interpret,
     )
-    return dict(
+    return _tile_kwargs(tiles, block_m, block_n)
+
+  def run(a, g, wg, wu) -> jax.Array:
+    a, wg, wu = _pad_operands(a, wg, wu)
+    out = pallas_gate_up_swiglu.gate_up_swiglu(
+        a,
+        wg,
+        wu,
         gamma=g,
         epsilon=norm_eps,
         interpret=interpret,
         shape_invariant_numerics=True,
         block_k=block_k,
-        **_tile_kwargs(tiles, block_m, block_n),
-    )
-
-  def run(a, g, wg, wu) -> jax.Array:
-    a, wg, wu = _pad_operands(a, wg, wu)
-    out = pallas_gate_up_swiglu.gate_up_swiglu(
-        a, wg, wu, **_kwargs(g, emit=False)
+        **_plan_tiles(g, emit=False),
     )
     return out[:m, :f]
 
@@ -731,7 +743,15 @@ def fused_gate_up_swiglu(
   ) -> tuple[jax.Array, jax.Array, jax.Array]:
     a, wg, wu = _pad_operands(a, wg, wu)
     act, gate, up = pallas_gate_up_swiglu.gate_up_swiglu_with_projections(
-        a, wg, wu, **_kwargs(g, emit=True)
+        a,
+        wg,
+        wu,
+        gamma=g,
+        epsilon=norm_eps,
+        interpret=interpret,
+        shape_invariant_numerics=True,
+        block_k=block_k,
+        **_plan_tiles(g, emit=True),
     )
     return act[:m, :f], gate[:m, :f], up[:m, :f]
 

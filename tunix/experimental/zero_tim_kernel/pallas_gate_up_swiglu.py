@@ -92,7 +92,9 @@ def _launch(
     raise ValueError("gate_up_swiglu block sizes must be positive")
   if (block_n, block_k) in pallas_matmul.CONTRACT_NK_TILES:
     for candidate in pallas_matmul.BLOCK_N_CANDIDATES:
-      if f % candidate == 0:
+      if f % candidate == 0 and (
+          group_n is None or (group_n > 0 and group_n % candidate == 0)
+      ):
         block_n = candidate
         break
   if k_steps <= 0:

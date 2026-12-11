@@ -615,46 +615,6 @@ def _backward(
   )
 
 
-def _reference(x_mid, h2, params: moe_params.MoeParams, *, top_k):
-  """Plain-JAX MoE with the same routing and rounding points (reference tests).
-
-  Expert matmuls run as `lax.ragged_dot` over the expert-sorted rows; the
-  router weights are differentiable through the (un-normalised) softmax and
-  the top-k renormalisation as in the stock model.
-  """
-  b, t, d = map(int, x_mid.shape)
-  if tuple(h2.shape) != (b, t, d):
-    raise ValueError(f'h2 must match x_mid shape {(b, t, d)}, got {h2.shape}')
-  n = b * t
-  e = params.num_experts
-  f32, bf16 = jnp.float32, jnp.bfloat16
-  h = h2.reshape(n, d).astype(bf16)
-  logits = jnp.dot(h, params.w_router.astype(bf16), preferred_element_type=f32)
-  ex = jnp.exp(logits - jnp.max(logits, axis=-1, keepdims=True))
-  vals, idx = lax.top_k(ex, top_k)
-  w = vals / jnp.sum(vals, axis=-1, keepdims=True)
-  flat_e = idx.reshape(-1)
-  order = jnp.argsort(flat_e, stable=True)
-  sizes = jnp.bincount(flat_e, length=e).astype(jnp.int32)
-  xs = h[order // top_k]
-  g = lax.ragged_dot(
-      xs, params.w_gate.astype(bf16), sizes, preferred_element_type=f32
-  )
-  u = lax.ragged_dot(
-      xs, params.w_up.astype(bf16), sizes, preferred_element_type=f32
-  )
-  act = (g * jax.nn.sigmoid(g) * u).astype(bf16)
-  y = lax.ragged_dot(
-      act, params.w_down.astype(bf16), sizes, preferred_element_type=f32
-  ).astype(bf16)
-  inv = jnp.argsort(order)
-  y_slots = y[inv].reshape(n, top_k, d)
-  s = w[:, 0:1] * y_slots[:, 0].astype(f32)
-  for k in range(1, top_k):
-    s = s + w[:, k : k + 1] * y_slots[:, k].astype(f32)
-  return (x_mid.reshape(n, d).astype(f32) + s).astype(bf16).reshape(b, t, d)
-
-
 def moe_block(
     x_mid: jax.Array,
     h2: jax.Array,
@@ -766,5 +726,40 @@ def moe_block_reference(
     *,
     top_k: int,
 ) -> jax.Array:
-  """The plain-JAX reference (closeness tests, gradients)."""
-  return _reference(x_mid, h2, params, top_k=top_k)
+  """Plain-JAX MoE with the same routing and rounding points (reference tests).
+
+  Expert matmuls run as `lax.ragged_dot` over the expert-sorted rows; the
+  router weights are differentiable through the (un-normalised) softmax and
+  the top-k renormalisation as in the stock model.
+  """
+  b, t, d = map(int, x_mid.shape)
+  if tuple(h2.shape) != (b, t, d):
+    raise ValueError(f'h2 must match x_mid shape {(b, t, d)}, got {h2.shape}')
+  n = b * t
+  e = params.num_experts
+  f32, bf16 = jnp.float32, jnp.bfloat16
+  h = h2.reshape(n, d).astype(bf16)
+  logits = jnp.dot(h, params.w_router.astype(bf16), preferred_element_type=f32)
+  ex = jnp.exp(logits - jnp.max(logits, axis=-1, keepdims=True))
+  vals, idx = lax.top_k(ex, top_k)
+  w = vals / jnp.sum(vals, axis=-1, keepdims=True)
+  flat_e = idx.reshape(-1)
+  order = jnp.argsort(flat_e, stable=True)
+  sizes = jnp.bincount(flat_e, length=e).astype(jnp.int32)
+  xs = h[order // top_k]
+  g = lax.ragged_dot(
+      xs, params.w_gate.astype(bf16), sizes, preferred_element_type=f32
+  )
+  u = lax.ragged_dot(
+      xs, params.w_up.astype(bf16), sizes, preferred_element_type=f32
+  )
+  act = (g * jax.nn.sigmoid(g) * u).astype(bf16)
+  y = lax.ragged_dot(
+      act, params.w_down.astype(bf16), sizes, preferred_element_type=f32
+  ).astype(bf16)
+  inv = jnp.argsort(order)
+  y_slots = y[inv].reshape(n, top_k, d)
+  s = w[:, 0:1] * y_slots[:, 0].astype(f32)
+  for k in range(1, top_k):
+    s = s + w[:, k : k + 1] * y_slots[:, k].astype(f32)
+  return (x_mid.reshape(n, d).astype(f32) + s).astype(bf16).reshape(b, t, d)

@@ -23,14 +23,16 @@ writes and how many ascending `block_k` sub-blocks one grid step accumulates.
   so each `[block_k, group_n]` weight slab is re-streamed `M / 512` instead of
   `M / 128` times (avoiding HBM weight re-stream bottlenecks), the
   widest `group_n` that fits VMEM, and `k_steps > 1`.
-* Decode rows: the adaptive row bucket, `group_n <= N / 2` so a megacore chip
-  gets at least two parallel programs, and `k_steps > 1` for fewer, larger
-  weight DMAs.
+* Decode rows: the adaptive row bucket, `group_n <= N / num_cores` on
+  multi-TensorCore chips (so megacore gets at least `num_cores` parallel
+  programs; single-TensorCore chips allow `group_n = N` to avoid repeating
+  the RMSNorm prologue), and `k_steps > 1` for fewer, larger weight DMAs.
 
 Candidates are filtered by a VMEM estimate calibrated on TPU v5p (64 MiB per
-TensorCore): `estimate_vmem_bytes <= VMEM_BUDGET_FRACTION * capacity`.
-Only validated TPU generations (TPU v5p) are planned; every other device kind
-keeps the default contract tiles (`plan` returns `None`).
+TensorCore, 2 TensorCores per chip): `estimate_vmem_bytes <=
+VMEM_BUDGET_FRACTION * vmem_bytes`. Only validated TPU generations (TPU v5p)
+are planned; every other device kind keeps the default contract tiles (`plan`
+returns `None`).
 """
 
 from __future__ import annotations
@@ -57,17 +59,37 @@ VMEM_LIMIT_FRACTION = 0.9
 # can no longer stage a small operand (e.g. the per-call `[W_q | W_k | W_v]`
 # concatenation at decode) in VMEM for the kernel.
 DEFAULT_SCOPED_VMEM_BYTES = 16 << 20
-# Per-TensorCore VMEM by `device_kind` for validated TPU generations; every
-# other kind keeps the default contract tiles.
-# TODO(linchai): add "TPU v5 lite" / "TPU v6 lite" (128 MiB, one TensorCore)
-# after validating compilation and fingerprints there.
-_VMEM_BYTES_BY_KIND = {
-    "TPU v5": 64 << 20,
-    "TPU v5p": 64 << 20,
+
+
+@dataclasses.dataclass(frozen=True)
+class DeviceSpec:
+  """Validated per-chip parameters for tile planning."""
+
+  vmem_bytes: int
+  num_cores: int
+
+  def __post_init__(self):
+    if self.vmem_bytes <= 0 or self.num_cores <= 0:
+      raise ValueError(
+          "DeviceSpec requires positive (vmem_bytes, num_cores), got "
+          f"{(self.vmem_bytes, self.num_cores)}"
+      )
+
+
+# Per-TensorCore VMEM and TensorCore count per JAX device for validated TPU
+# generations; every other kind keeps the default contract tiles.
+# TODO(linchai): add single-TC inference chips ("TPU v5 lite" / "TPU v6 lite":
+# DeviceSpec(vmem_bytes=128 << 20, num_cores=1)) after validating compilation,
+# fingerprints, and tile sweeps on hardware (note: v6e has a 256x256 MXU, so
+# column tiles there should also prefer multiples of 256).
+_V5P_SPEC = DeviceSpec(vmem_bytes=64 << 20, num_cores=2)
+_DEVICE_SPECS_BY_KIND = {
+    "TPU v5": _V5P_SPEC,
+    "TPU v5p": _V5P_SPEC,
 }
 # Pallas interpret mode (CPU) has no VMEM; plan as for TPU v5p so the CPU
 # tests run the same tiles as the TPU v5p programs.
-_INTERPRET_VMEM_BYTES = 64 << 20
+_INTERPRET_SPEC = _V5P_SPEC
 
 
 @dataclasses.dataclass(frozen=True)
@@ -81,11 +103,17 @@ class FusedTiles:
   vmem_limit_bytes: int | None
 
 
+def device_spec(*, interpret: bool) -> DeviceSpec | None:
+  """Validated `(vmem_bytes, num_cores)` of the default device, or `None`."""
+  if interpret:
+    return _INTERPRET_SPEC
+  return _DEVICE_SPECS_BY_KIND.get(jax.devices()[0].device_kind)
+
+
 def vmem_capacity_bytes(*, interpret: bool) -> int | None:
   """Per-TensorCore VMEM of the default device, `None` if not known."""
-  if interpret:
-    return _INTERPRET_VMEM_BYTES
-  return _VMEM_BYTES_BY_KIND.get(jax.devices()[0].device_kind)
+  spec = device_spec(interpret=interpret)
+  return None if spec is None else spec.vmem_bytes
 
 
 def vmem_limit_for(need_bytes: int, capacity_bytes: int) -> int | None:
@@ -180,9 +208,11 @@ def plan(
     The plan, or `None` to keep the default contract tiles (unknown VMEM, or
     nothing fits).
   """
-  capacity = vmem_capacity_bytes(interpret=interpret)
-  if capacity is None or k % block_k or n % 128:
+  spec = device_spec(interpret=interpret)
+  if spec is None or k % block_k or n % 128:
     return None
+  capacity = spec.vmem_bytes
+  min_programs = spec.num_cores
   budget = int(VMEM_BUDGET_FRACTION * capacity)
   k_steps = GATE_UP_K_STEPS if n_weights == 2 else NORM_MATMUL_K_STEPS
   while k_steps > 1 and k % (block_k * k_steps):
@@ -195,12 +225,17 @@ def plan(
     max_group_n = n
   else:
     row_tiles = [block_m]
-    # At least two parallel programs (megacore) on decode-sized launches.
-    max_group_n = n // 2 if n >= 256 else n
+    # Keep every TensorCore busy on multi-core (megacore) chips; single-TC
+    # chips keep `max_group_n = n` to avoid repeating the norm prologue.
+    max_group_n = (
+        n // min_programs if min_programs > 1 and n >= min_programs * 128 else n
+    )
   for bm in row_tiles:
     for group_n, block_n in _groups(n, max_group_n):
-      if (m_padded // bm) * (n // group_n) < 2 and n // 128 >= 2:
-        continue  # Keep both TensorCores of a megacore chip busy.
+      if (m_padded // bm) * (
+          n // group_n
+      ) < min_programs and n // 128 >= min_programs:
+        continue  # Keep all TensorCores of a multi-core chip busy.
       need = estimate_vmem_bytes(
           block_m=bm,
           group_n=group_n,

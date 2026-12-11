@@ -22,6 +22,8 @@ two-kernel chain bit for bit while keeping the normalized rows in VMEM.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -114,7 +116,9 @@ def norm_matmul(
     )
   if (block_n, block_k) in pallas_matmul.CONTRACT_NK_TILES:
     for candidate in pallas_matmul.BLOCK_N_CANDIDATES:
-      if n % candidate == 0:
+      if n % candidate == 0 and (
+          group_n is None or (group_n > 0 and group_n % candidate == 0)
+      ):
         block_n = candidate
         break
   if group_n is None:
@@ -199,9 +203,9 @@ def _part_tile(n_part: int, block_n: int) -> int:
 
 
 def norm_matmul_parts(
-    x,
-    gamma,
-    ys,
+    x: jax.Array,
+    gamma: jax.Array,
+    ys: Sequence[jax.Array],
     *,
     epsilon: float,
     interpret: bool = False,
@@ -212,7 +216,7 @@ def norm_matmul_parts(
     k_steps: int = 1,
     n_groups: int = 1,
     vmem_limit_bytes: int | None = None,
-):
+) -> tuple[jax.Array, ...]:
   """`norm_matmul(x, gamma, concat(ys, 1))` split back into one output per `y`.
 
   Each `(block_m, n_group)` program writes `1 / n_groups` of every output's
@@ -228,13 +232,13 @@ def norm_matmul_parts(
   Args:
     x: `[M, K]` bf16 un-normalized rows.
     gamma: `[K]` bf16 RMSNorm weight.
-    ys: Weights `([K, N_i], ...)` bf16, each `N_i` a multiple of
-      `128 * n_groups`.
+    ys: Weights `([K, N_i], ...)` bf16, each `N_i` a multiple of `128 *
+      n_groups`.
     epsilon: RMSNorm epsilon.
     interpret: Pallas interpret mode.
     shape_invariant_numerics: Mosaic shape-invariant numerics.
     block_m: Row tile (divides `M`).
-    block_n: Widest column tile per dot.
+    block_n: Widest column tile per dot (`>= 128`).
     block_k: The contract's contracted tile (fixes the chain).
     k_steps: `block_k` blocks per grid step.
     n_groups: Parallel column groups per row block (each part `N_i` is split
@@ -245,36 +249,43 @@ def norm_matmul_parts(
     `([M, N_i], ...)` bf16 outputs.
   """
   ys = tuple(ys)
+  if x.ndim != 2:
+    raise ValueError(f"norm_matmul_parts expects x[M, K], got {x.shape}")
   m, k = map(int, x.shape)
   if not ys or any(y.ndim != 2 or int(y.shape[0]) != k for y in ys):
     raise ValueError(
         f"norm_matmul_parts expects ys of shape [K={k}, N_i], got"
         f" {[y.shape for y in ys]}"
     )
-  if int(gamma.shape[0]) != k or gamma.ndim != 1:
+  if gamma.ndim != 1 or int(gamma.shape[0]) != k:
     raise ValueError(f"gamma must be [{k}], got {gamma.shape}")
   if any(a.dtype != jnp.bfloat16 for a in (x, gamma, *ys)):
     raise ValueError("norm_matmul_parts requires bf16 inputs")
   if not float(epsilon) > 0.0:
     raise ValueError(f"epsilon must be positive, got {epsilon}")
-  slab_k = block_k * k_steps
+  widths = tuple(int(y.shape[1]) for y in ys)
   if (
-      k_steps <= 0
-      or n_groups <= 0
-      or m % block_m
-      or k % slab_k
-      or k % BF
-      or block_k % _LANES
+      min(m, k, block_m, block_k, k_steps, n_groups) <= 0
+      or block_n < _LANES
+      or any(w <= 0 for w in widths)
   ):
     raise ValueError(
-        "norm_matmul_parts shape must divide BM/BK*k_steps/BF/128="
-        f"{block_m}/{slab_k}/{BF}/{_LANES} with n_groups={n_groups} > 0, got"
+        "norm_matmul_parts requires positive dims/tiles and block_n >= 128,"
+        f" got {(m, k)}, widths={widths},"
+        f" tiles={(block_m, block_n, block_k, k_steps, n_groups)}"
+    )
+  slab_k = block_k * k_steps
+  # `BF == _LANES == 128`, so `block_k % _LANES == 0` and `k % slab_k == 0`
+  # also guarantee `k % BF == 0`.
+  if m % block_m or k % slab_k or block_k % _LANES:
+    raise ValueError(
+        "norm_matmul_parts shape must divide BM/BK*k_steps/128="
+        f"{block_m}/{slab_k}/{_LANES} with n_groups={n_groups} > 0, got"
         f" {(m, k)}, block_k={block_k}"
     )
-  widths = tuple(int(y.shape[1]) for y in ys)
   if any(w % (n_groups * _LANES) != 0 for w in widths):
     raise ValueError(
-        f"norm_matmul_parts requires every part width to be a multiple of"
+        "norm_matmul_parts requires every part width to be a multiple of"
         f" {n_groups * _LANES}, got {widths}"
     )
   group_widths = tuple(w // n_groups for w in widths)
@@ -349,6 +360,7 @@ def norm_matmul_parts(
       ),
       compiler_params=pltpu.CompilerParams(
           dimension_semantics=("parallel", "parallel", "arbitrary"),
+          allow_input_fusion=(False,) * (2 + n_parts),
           shape_invariant_numerics=shape_invariant_numerics,
           vmem_limit_bytes=vmem_limit_bytes,
       ),

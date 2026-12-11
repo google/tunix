@@ -26,7 +26,7 @@ Ops:
     with `use_fixed_lm_head` + `compute_token_logprobs` with
     `use_canon_logsoftmax`, `exact_residual_dtype=bf16` as in
     `next_token_logprobs`): per-rank `fixed_lm_head.fixed_m_lm_head_local`
-    (`FIXED_M = 256` chunked Pallas head, bf16 logits) in a `shard_map`,
+    (single-launch wide-tile Pallas head, bf16 logits) in a `shard_map`,
     then `canonical_logsoftmax.vocab_parallel_token_logprobs` (Pallas Stages
     1+2 normalizer, 1024-column halo `ppermute`, summary `all_gather`).
   - `xla`: stock math under GSPMD: bf16 `jnp.dot` -> f32
@@ -51,7 +51,7 @@ Ops:
   - `zero_tim`: the model's TP=1 path (`fixed_m_lm_head_local` +
     `canonical_logsoftmax.token_logprobs`).
   - `xla`: as above, one device.
-  - `tokamax_mosaic_tpu` (TPU only) / `tokamax_chunked_xla`:
+  - `tokamax_mosaic_tpu` (TPU only) / `tokamax_xla`:
     `-linear_softmax_cross_entropy_loss(x, labels, W, reduction='none',
     implementation=...)`.
 
@@ -252,7 +252,7 @@ def tokamax_logprobs(
     w: jax.Array,
     labels: jax.Array,
     *,
-    implementation: Literal['mosaic_tpu', 'chunked_xla'],
+    implementation: Literal['mosaic_tpu', 'xla'],
 ) -> jax.Array:
   """Public tokamax API, single device: `-CE(reduction='none')`."""
   m = int(x.shape[0])
@@ -522,8 +522,8 @@ def cases(
       )
     impls.append(
         op_bench_lib.Impl(
-            'tokamax_chunked_xla',
-            functools.partial(tokamax_logprobs, implementation='chunked_xla'),
+            'tokamax_xla',
+            functools.partial(tokamax_logprobs, implementation='xla'),
         )
     )
     for vocab, max_m in (

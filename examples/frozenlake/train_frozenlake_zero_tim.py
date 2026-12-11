@@ -245,12 +245,21 @@ if args.num_chips % args.fsdp:
 SHARED_MESH_SHAPE = (args.fsdp, args.num_chips // args.fsdp)
 SHARED_MESH_AXIS_NAMES = ("fsdp", "tp")
 
+# ====== Rollout ======
+ROLLOUT_ENGINE = os.getenv("ROLLOUT_ENGINE", "vanilla_v2")
+
 # ====== GRPO ======
 MAX_PROMPT_LENGTH = args.max_prompt_length
 MAX_RESPONSE_LENGTH = args.max_response_length
 TEMPERATURE = args.temperature
 TOP_P = args.top_p
-TOP_K = None if args.top_k <= 0 else args.top_k
+# For vLLM, pass `0` explicitly so `SamplingParams` overrides Qwen3's
+# `generation_config.json` (`top_k=20`). For `vanilla_v2`, pass `None`.
+TOP_K = (
+    args.top_k
+    if ROLLOUT_ENGINE == "vllm"
+    else (None if args.top_k <= 0 else args.top_k)
+)
 NUM_GENERATIONS = args.num_generations
 
 NUM_ITERATIONS = 1
@@ -284,9 +293,6 @@ MAX_GRAD_NORM = 100.0
 # ====== Checkpoint saving ======
 SAVE_INTERVAL_STEPS = 10**9  # effectively disabled
 MAX_TO_KEEP = 1
-
-# ====== Rollout ======
-ROLLOUT_ENGINE = os.getenv("ROLLOUT_ENGINE", "vanilla_v2")
 
 # ====== Paths & Model Preset ======
 _MODEL_PRESETS = {
@@ -329,13 +335,29 @@ CKPT_DIR = None
 TB_LOG_DIR = os.path.join(OUTPUT_DIR, "tb")
 METRICS_JSONL = os.path.join(OUTPUT_DIR, "metrics.jsonl")
 
-if ROLLOUT_ENGINE != "vanilla_v2":
+if ROLLOUT_ENGINE not in ("vanilla_v2", "vllm"):
   raise ValueError(
-      "This recipe needs the continuous batching engine (ROLLOUT_ENGINE="
-      f"vanilla_v2); got {ROLLOUT_ENGINE!r}."
+      "This recipe supports ROLLOUT_ENGINE='vanilla_v2' or 'vllm';"
+      f" got {ROLLOUT_ENGINE!r}."
   )
-if ZERO_TIM and args.max_num_batched_tokens % 256:
+if ROLLOUT_ENGINE == "vanilla_v2" and ZERO_TIM and args.max_num_batched_tokens % 256:
   raise ValueError("--max_num_batched_tokens must be a multiple of 256.")
+if ROLLOUT_ENGINE == "vllm" and ZERO_TIM:
+  os.environ.setdefault("ZERO_TIM", "1")
+  os.environ.setdefault("MODEL_IMPL_TYPE", "flax_nnx")
+  from tpu_inference import envs as tpu_inference_envs
+
+  if not getattr(tpu_inference_envs, "ZERO_TIM", False):
+    raise RuntimeError(
+        "ROLLOUT_ENGINE=vllm with --model zero_tim requires tpu-inference with"
+        " ZERO_TIM=1 enabled (tpu_inference.envs.ZERO_TIM must be True)."
+    )
+  absl_logging.info(
+      "vLLM-TPU Zero-TIM active: ZERO_TIM=%s MODEL_IMPL_TYPE=%s XLA_FLAGS=%r",
+      tpu_inference_envs.ZERO_TIM,
+      tpu_inference_envs.MODEL_IMPL_TYPE,
+      os.environ.get("XLA_FLAGS", ""),
+  )
 
 
 # ====== Build the single shared mesh ======
@@ -618,28 +640,74 @@ if MAX_GRAD_NORM is not None:
 # ====== Rollout + RL cluster ======
 print("Shared mesh:", shared_mesh)
 
-rollout_engine_config = base_rollout.RolloutConfig(
-    max_prompt_length=MAX_PROMPT_LENGTH,
-    kv_cache_size=MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH + 256,
-    temperature=TEMPERATURE,
-    top_p=TOP_P,
-    top_k=TOP_K,
-    return_logprobs=True,
-    max_tokens_to_generate=MAX_RESPONSE_LENGTH,
-    # Continuous batching engine (`vanilla_v2`).
-    rollout_vanilla_v2_server_mode=args.server_mode,
-    rollout_vanilla_v2_hbm_utilization=args.rollout_hbm_utilization,
-    rollout_vanilla_v2_kv_cache_page_size=args.kv_cache_page_size,
-    rollout_vanilla_v2_enable_prefix_caching=args.enable_prefix_caching,
-    rollout_vanilla_v2_max_num_seqs=args.max_num_seqs,
-    rollout_vanilla_v2_max_num_batched_tokens=args.max_num_batched_tokens,
-    rollout_vanilla_v2_chunked_prefill_length=args.chunked_prefill_length,
-    rollout_vanilla_v2_num_scheduler_steps=1,
-    # Zero-TIM engine mode: 256-token row bucket, the model's canonical
-    # `token_logprobs` for the sampled tokens (the Qwen3Canon paged path pins
-    # the attention kernel's call-site controls itself).
-    rollout_vanilla_v2_zero_tim=ZERO_TIM,
-)
+if ROLLOUT_ENGINE == "vllm":
+  vllm_model_src = (
+      MODEL_DOWNLOAD_DIR
+      if (
+          not MODEL_DOWNLOAD_DIR.startswith("gs://")
+          and os.path.isfile(os.path.join(MODEL_DOWNLOAD_DIR, "config.json"))
+      )
+      else MODEL_VERSION
+  )
+  rollout_mapping_config = None
+  if IS_MOE and ZERO_TIM:
+    from tunix.experimental.zero_tim_kernel.integrations.tpu_inference import (
+        qwen3_moe_zero_tim,
+    )
+
+    rollout_mapping_config = qwen3_moe_zero_tim.build_tunix_vllm_jax_mapping(
+        shared_mesh
+    )
+  rollout_engine_config = base_rollout.RolloutConfig(
+      max_prompt_length=MAX_PROMPT_LENGTH,
+      kv_cache_size=MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH + 256,
+      temperature=TEMPERATURE,
+      top_p=TOP_P,
+      top_k=TOP_K,
+      return_logprobs=True,
+      max_tokens_to_generate=MAX_RESPONSE_LENGTH,
+      rollout_mapping_config=rollout_mapping_config,
+      rollout_vllm_model_version=vllm_model_src,
+      rollout_vllm_hbm_utilization=args.rollout_hbm_utilization,
+      rollout_vllm_tpu_backend_type="jax",
+      rollout_vllm_server_mode=args.server_mode,
+      rollout_vllm_async_scheduling=False,
+      rollout_vllm_init_with_random_weights=True,
+      tensor_parallel_size=SHARED_MESH_SHAPE[1],
+      data_parallel_size=SHARED_MESH_SHAPE[0],
+      rollout_vllm_max_num_seqs=args.max_num_seqs,
+      rollout_vllm_max_num_batched_tokens=args.max_num_batched_tokens,
+      rollout_vllm_logprobs_mode="processed_logprobs",
+      rollout_vllm_kwargs={
+          "kv_cache_metrics": True,
+          "disable_log_stats": False,
+          "enable_prefix_caching": args.enable_prefix_caching,
+          "dtype": "bfloat16",
+      },
+  )
+else:
+  rollout_engine_config = base_rollout.RolloutConfig(
+      max_prompt_length=MAX_PROMPT_LENGTH,
+      kv_cache_size=MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH + 256,
+      temperature=TEMPERATURE,
+      top_p=TOP_P,
+      top_k=TOP_K,
+      return_logprobs=True,
+      max_tokens_to_generate=MAX_RESPONSE_LENGTH,
+      # Continuous batching engine (`vanilla_v2`).
+      rollout_vanilla_v2_server_mode=args.server_mode,
+      rollout_vanilla_v2_hbm_utilization=args.rollout_hbm_utilization,
+      rollout_vanilla_v2_kv_cache_page_size=args.kv_cache_page_size,
+      rollout_vanilla_v2_enable_prefix_caching=args.enable_prefix_caching,
+      rollout_vanilla_v2_max_num_seqs=args.max_num_seqs,
+      rollout_vanilla_v2_max_num_batched_tokens=args.max_num_batched_tokens,
+      rollout_vanilla_v2_chunked_prefill_length=args.chunked_prefill_length,
+      rollout_vanilla_v2_num_scheduler_steps=1,
+      # Zero-TIM engine mode: 256-token row bucket, the model's canonical
+      # `token_logprobs` for the sampled tokens (the Qwen3Canon paged path pins
+      # the attention kernel's call-site controls itself).
+      rollout_vanilla_v2_zero_tim=ZERO_TIM,
+  )
 
 cluster_config = rl_engine_lib.ClusterConfig(
     role_to_mesh={

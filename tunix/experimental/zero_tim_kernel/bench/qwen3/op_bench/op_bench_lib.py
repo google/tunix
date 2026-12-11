@@ -715,11 +715,13 @@ def run_case(case: OpCase, *, warmup: int = 3, iters: int = 20) -> list[Row]:
   order = sorted(variants, key=lambda v: v[0] != ZERO_TIM)
   zt_out = zt_grads = None
   cot = None
+  mesh_ctx = case.mesh if case.mesh is not None else contextlib.nullcontext()
   for k, (name, impl, options) in enumerate(order):
     row = rows[name]
     try:
       tag = f'opbench_i{k}_fwd_end'
-      fwd = jax.jit(_named(impl.fn, tag)).lower(*args).compile(options)
+      with mesh_ctx:
+        fwd = jax.jit(_named(impl.fn, tag)).lower(*args).compile(options)
       row.fwd_xprefetch = _has_cross_program_prefetch(fwd)
       row.fwd_temp_mb = _memory(fwd)
       row.xla_fwd_gb = _xla_bytes_gb(fwd)
@@ -741,7 +743,8 @@ def run_case(case: OpCase, *, warmup: int = 3, iters: int = 20) -> list[Row]:
         del out
         tag = f'opbench_i{k}_fwdbwd_end'
         fwdbwd = _named(_make_fwdbwd(impl.fn, case.grad_argnums), tag)
-        fb = jax.jit(fwdbwd).lower(args, cot).compile(options)
+        with mesh_ctx:
+          fb = jax.jit(fwdbwd).lower(args, cot).compile(options)
         row.fwdbwd_xprefetch = _has_cross_program_prefetch(fb)
         row.fwdbwd_temp_mb = _memory(fb)
         row.xla_fwdbwd_gb = _xla_bytes_gb(fb)

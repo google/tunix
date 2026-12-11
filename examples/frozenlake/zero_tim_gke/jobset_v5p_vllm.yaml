@@ -1,0 +1,272 @@
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: {{JOBSET_NAME}}
+  namespace: {{NAMESPACE}}
+  labels:
+    kueue.x-k8s.io/queue-name: {{QUEUE_NAME}}
+  annotations:
+    cloud.google.com/gke-tpu-slice-topology: {{TOPOLOGY}}
+spec:
+  failurePolicy:
+    maxRestarts: {{MAX_RESTARTS}}
+    restartStrategy: Recreate
+  network:
+    enableDNSHostnames: true
+    publishNotReadyAddresses: true
+  replicatedJobs:
+  - name: proc
+    replicas: 1
+    template:
+      spec:
+        backoffLimit: 0
+        completionMode: Indexed
+        completions: 1
+        parallelism: 1
+        template:
+          metadata:
+            annotations:
+              cloud.google.com/gke-tpu-slice-topology: {{TOPOLOGY}}
+              cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+          spec:
+            serviceAccountName: {{SERVICE_ACCOUNT}}
+            restartPolicy: Never
+            terminationGracePeriodSeconds: 10
+{{PRIORITY_CLASS_LINE}}
+            nodeSelector:
+              cloud.google.com/gke-tpu-accelerator: {{ACCELERATOR}}
+              cloud.google.com/gke-tpu-topology: {{TOPOLOGY}}
+{{RESERVATION_LINE}}
+            containers:
+            - name: main
+              image: {{IMAGE}}
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                privileged: true
+              env:
+{{WANDB_ENV_BLOCK}}
+              - name: ROLLOUT_ENGINE
+                value: "vllm"
+              - name: ZERO_TIM
+                value: "{{ZERO_TIM_FLAG}}"
+              - name: MODEL_IMPL_TYPE
+                value: "flax_nnx"
+              - name: XLA_FLAGS
+                value: "--xla_allow_excess_precision=false"
+              - name: DISABLE_TRAJECTORY_LOG
+                value: "1"
+              - name: MODEL_KIND
+                value: "{{MODEL_KIND}}"
+              - name: NUM_BATCHES
+                value: "{{NUM_BATCHES}}"
+              - name: DATA_GCS_URI
+                value: "{{DATA_GCS_URI}}"
+              - name: MODEL_GCS_URI
+                value: "{{MODEL_GCS_URI}}"
+              - name: TPU_INFERENCE_REPO
+                value: "{{TPU_INFERENCE_REPO}}"
+              - name: TPU_INFERENCE_REF
+                value: "{{TPU_INFERENCE_REF}}"
+              - name: TUNIX_REPO
+                value: "{{TUNIX_REPO}}"
+              - name: TUNIX_REF
+                value: "{{TUNIX_REF}}"
+              - name: FROZENLAKE_MODEL_DIR
+                value: "/tmp/models/Qwen3-0.6B"
+              - name: FROZENLAKE_DATA_DIR
+                value: "/tmp/data/frozenlake"
+              - name: FROZENLAKE_OUTPUT_DIR
+                value: "/tmp/tunix-frozenlake-zero-tim/vllm_{{MODEL_KIND}}"
+              resources:
+                requests:
+                  google.com/tpu: "{{TPU_COUNT}}"
+                limits:
+                  google.com/tpu: "{{TPU_COUNT}}"
+              volumeMounts:
+              - name: dshm
+                mountPath: /dev/shm
+              command:
+              - bash
+              - -c
+              - |
+                set -euo pipefail
+                rm -rf "${FROZENLAKE_DATA_DIR}" "${FROZENLAKE_OUTPUT_DIR}"
+                mkdir -p /workspace "${FROZENLAKE_MODEL_DIR}" "${FROZENLAKE_DATA_DIR}" "${FROZENLAKE_OUTPUT_DIR}"
+
+                echo "=== [1/5] Installing Zero-TIM tpu-inference (${TPU_INFERENCE_REPO}@${TPU_INFERENCE_REF}) and Tunix (${TUNIX_REPO}@${TUNIX_REF}) ==="
+                rm -rf /workspace/tpu-inference /workspace/tunix
+                git clone --depth 1 --branch "${TPU_INFERENCE_REF}" "${TPU_INFERENCE_REPO}" /workspace/tpu-inference
+                git clone --depth 1 --branch "${TUNIX_REF}" "${TUNIX_REPO}" /workspace/tunix
+                pip install --no-deps --no-build-isolation -e /workspace/tpu-inference
+                SITE_DIR=$(python3 -c "import site; print(site.getsitepackages()[0])")
+                echo "/workspace/tunix" > "${SITE_DIR}/tunix_editable.pth"
+                python3 - << 'PYEOF' > /tmp/base_constraints.txt
+                import importlib.metadata as md
+                for pkg in (
+                    "jax", "jaxlib", "libtpu", "flax", "tokamax", "vllm",
+                    "transformers", "torch", "numpy", "safetensors", "scipy",
+                ):
+                  try:
+                    print(f"{pkg}=={md.version(pkg)}")
+                  except md.PackageNotFoundError:
+                    pass
+                PYEOF
+                echo "Pinned base constraints:"
+                cat /tmp/base_constraints.txt
+                pip install --no-cache-dir -c /tmp/base_constraints.txt \
+                  "gymnasium==1.3.0" \
+                  "pandas" \
+                  "pyarrow" \
+                  "datasets>=4.0.0" \
+                  "grain" \
+                  "wandb" \
+                  "google-cloud-storage" \
+                  "gcsfs" \
+                  "fsspec" \
+                  "optax" \
+                  "jaxtyping" \
+                  "orbax-checkpoint>=0.12.0" \
+                  "qwix>=0.1.6" \
+                  "google-metrax>=0.2.3" \
+                  "chex" \
+                  "sympy" \
+                  "omegaconf" \
+                  "perfetto" \
+                  "tenacity" \
+                  "tensorboardX" \
+                  "etils[epath]" \
+                  "pylatexenc" \
+                  "kagglehub" \
+                  "absl-py" \
+                  "tqdm"
+
+                cd /workspace/tunix
+                echo "=== [2/5] Preparing FrozenLake dataset (5x5..12x12) and Qwen3-0.6B weights ==="
+                if [[ -n "${DATA_GCS_URI}" ]]; then
+                  python3 - << 'PYEOF'
+                import os
+                from google.cloud import storage
+
+                uri = os.environ["DATA_GCS_URI"].removeprefix("gs://").rstrip("/")
+                bucket_name, prefix = uri.split("/", 1)
+                bucket = storage.Client().bucket(bucket_name)
+                for fn in ("train.parquet", "test.parquet"):
+                  dst = os.path.join(os.environ["FROZENLAKE_DATA_DIR"], fn)
+                  bucket.blob(f"{prefix}/{fn}").download_to_filename(dst)
+                print(f"Downloaded FrozenLake dataset from gs://{bucket_name}/{prefix}")
+                PYEOF
+                else
+                  python3 examples/frozenlake/data.py \
+                    --local_dir "${FROZENLAKE_DATA_DIR}" \
+                    --min_grid_size 5 \
+                    --max_grid_size 12 \
+                    --train_size 10000 \
+                    --test_size 100
+                fi
+
+                if [[ -n "${MODEL_GCS_URI}" ]]; then
+                  python3 - << 'PYEOF'
+                import os
+                from google.cloud import storage
+
+                uri = os.environ["MODEL_GCS_URI"].removeprefix("gs://").rstrip("/")
+                bucket_name, prefix = uri.split("/", 1)
+                bucket = storage.Client().bucket(bucket_name)
+                model_dir = os.environ["FROZENLAKE_MODEL_DIR"]
+                for blob in bucket.list_blobs(prefix=f"{prefix}/"):
+                  rel = blob.name[len(prefix) + 1:]
+                  if not rel or rel.endswith("/") or rel.startswith(".cache/"):
+                    continue
+                  dst = os.path.join(model_dir, rel)
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  blob.download_to_filename(dst)
+                print(f"Downloaded Qwen3-0.6B from gs://{bucket_name}/{prefix}")
+                PYEOF
+                fi
+
+                echo "=== [3/5] Verifying TPU topology, vLLM-TPU Zero-TIM, and Tunix ==="
+                python3 - << 'PYEOF'
+                import jax, tunix, tpu_inference, vllm
+                from tpu_inference import envs
+                from tpu_inference.models.common import model_loader
+                from transformers import Qwen3Config
+
+                devs = jax.devices()
+                print("jax:", jax.__version__, "devices:", len(devs), devs, flush=True)
+                print("vllm:", vllm.__version__, flush=True)
+                print("tpu_inference:", tpu_inference.__file__, flush=True)
+                print("tunix:", tunix.__file__, flush=True)
+                print("ZERO_TIM:", envs.ZERO_TIM, "MODEL_IMPL_TYPE:", envs.MODEL_IMPL_TYPE, flush=True)
+                if envs.ZERO_TIM:
+                  cls = model_loader._get_model_architecture(Qwen3Config(architectures=["Qwen3ForCausalLM"]))
+                  print("Resolved Qwen3ForCausalLM ->", cls.__name__, flush=True)
+                  assert cls.__name__ == "Qwen3ZeroTIMForCausalLM", cls
+                PYEOF
+
+                NUM_DEVS=$(python3 -c "import jax; print(len(jax.devices()))")
+                FSDP=$((NUM_DEVS / 4))
+                if [[ "${FSDP}" -lt 1 ]]; then FSDP=1; fi
+                echo "Detected NUM_DEVS=${NUM_DEVS} -> --num_chips ${NUM_DEVS} --fsdp ${FSDP} (tp=4)"
+
+                echo "=== [4/5] Running train_frozenlake_zero_tim.py (ROLLOUT_ENGINE=vllm, --model ${MODEL_KIND}, --num_batches ${NUM_BATCHES}) ==="
+                PYTHONPATH=/workspace/tunix python3 -u examples/frozenlake/train_frozenlake_zero_tim.py \
+                  --model "${MODEL_KIND}" \
+                  --num_chips "${NUM_DEVS}" \
+                  --fsdp "${FSDP}" \
+                  --batch_size 64 \
+                  --mini_batch_size 64 \
+                  --train_micro_batch_size 4 \
+                  --compute_logps_micro_batch_size 4 \
+                  --num_generations 8 \
+                  --num_batches "${NUM_BATCHES}" \
+                  --num_epochs 1 \
+                  --max_prompt_length 2048 \
+                  --max_response_length 2048 \
+                  --max_concurrency 256 \
+                  --remat true \
+                  --server_mode true \
+                  --max_num_seqs 64 \
+                  --max_num_batched_tokens 2048 \
+                  --rollout_hbm_utilization 0.20 \
+                  --enable_prefix_caching false \
+                  --sampler_is token {{EXTRA_TRAIN_ARGS}}
+
+                echo "=== [5/5] Summarizing metrics.jsonl ==="
+                python3 - << 'PYEOF'
+                import json, os, statistics
+
+                path = os.path.join(os.environ["FROZENLAKE_OUTPUT_DIR"], "metrics.jsonl")
+                by_key = {}
+                with open(path) as f:
+                  for line in f:
+                    rec = json.loads(line)
+                    by_key.setdefault(rec["name"], []).append((rec.get("step"), rec["value"]))
+
+                def pick(names, min_step):
+                  for name in names:
+                    vals = [v for s, v in by_key.get(name, []) if s is not None and s >= min_step]
+                    if vals:
+                      return name, vals
+                  return names[0], []
+
+                ef_k, ef = pick(("sampler_trainer/train/exact_frac", "sampler_trainer/exact_frac"), 1)
+                dm_k, dm = pick(("sampler_trainer/train/logp_diff_max", "sampler_trainer/logp_diff_max"), 1)
+                if ef:
+                  print(f"{ef_k} (steps>=1, n={len(ef)}): min={min(ef):.6f} mean={statistics.mean(ef):.6f}")
+                if dm:
+                  print(f"{dm_k} (steps>=1, n={len(dm)}): max={max(dm):.6f}")
+                for pair in (
+                    ("perf/train/wall/peft_train_s", "perf/wall/peft_train_s"),
+                    ("perf/train/wall/rollout_s", "perf/wall/rollout_s"),
+                    ("perf/train/wall/weight_sync_s", "perf/wall/weight_sync_s"),
+                    ("perf/train/global_step_time", "perf/global_step_time"),
+                ):
+                  k, vals = pick(pair, 3)
+                  if vals:
+                    print(f"{k:32s} (steps>=3, n={len(vals)}): mean={statistics.mean(vals):.2f}s median={statistics.median(vals):.2f}s")
+                PYEOF
+            volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Gi

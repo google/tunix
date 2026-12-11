@@ -51,7 +51,7 @@ from tunix.experimental.zero_tim_kernel import canonical_logsoftmax
 from tunix.experimental.zero_tim_kernel.bench.qwen3 import qwen3_model_canon as qwen3_canon
 from tunix.models.qwen3 import model as qwen3_stock
 
-# B2 diagnostics (HBM attribution). When this environment variable is set,
+# HBM attribution diagnostics. When this environment variable is set,
 # `run_performance_scaling_benchmark` compiles each stock / Zero-TIM perf
 # program once more under the HLO module name `jit_hbmdump_<label>`. Paired
 # with `XLA_FLAGS=--xla_dump_to=<dir> --xla_dump_hlo_module_re=hbmdump` (the
@@ -63,7 +63,7 @@ HBM_DUMP_ENV = 'ZERO_TIM_HBM_DUMP'
 
 
 def hbm_dump_enabled() -> bool:
-  """Whether `HBM_DUMP_ENV` asks for the B2 HLO / buffer-assignment dump."""
+  """Whether `HBM_DUMP_ENV` asks for the HLO / buffer-assignment dump."""
   value = os.environ.get(HBM_DUMP_ENV, '').strip().lower()
   return value not in ('', '0', 'false', 'no')
 
