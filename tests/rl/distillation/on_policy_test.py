@@ -329,6 +329,7 @@ class OnPolicyTest(parameterized.TestCase):
     np.testing.assert_array_equal(updated[0].advantages, [-0.5, 0.0, -1.0])
     self.assertTrue(np.isnan(payload.advantages[1]))
     self.assertEqual(metrics["opd/token_count"][0], 2.0)
+    self.assertEqual(metrics["opd/skipped_trajectories"][0], 0)
 
     kl_vals, reduce_fn = metrics["opd/reverse_kl"]
     self.assertAlmostEqual(reduce_fn(kl_vals), 1.5, places=5)
@@ -348,6 +349,7 @@ class OnPolicyTest(parameterized.TestCase):
           "zero_coefficient",
           _payload(old_per_token_logps=None),
           _OPD(coefficient=0.0),
+          None,
       ),
       (
           "all_masked",
@@ -356,39 +358,73 @@ class OnPolicyTest(parameterized.TestCase):
               old_per_token_logps=None,
           ),
           _OPD(),
+          None,
       ),
+      ("all_overlong", _payload(), _OPD(), 1),
   )
-  def test_skips_teacher_when_disabled_or_all_masked(self, payload, opd_config):
-    validated = []
+  def test_skips_teacher_when_disabled_or_all_masked(
+      self, payload, opd_config, max_response_length
+  ):
     out, metrics = asyncio.run(
         on_policy.score_and_apply_opd(
             [payload],
             opd_config=opd_config,
             teacher_scorer=None,
-            validate_payloads=validated.append,
+            max_response_length=max_response_length,
         )
     )
-    self.assertEmpty(validated)
     np.testing.assert_array_equal(out[0].advantages, [0, 0])
     self.assertEqual(metrics["opd/token_count"][0], 0)
 
-  def test_validate_payloads_runs_before_contacting_teacher(self):
-    scorer = _Teacher([np.zeros(2, dtype=np.float32)])
+  def test_overlong_trajectories_are_masked_and_not_scored(self):
+    # Budgets of 2 prompt and 2 response tokens; the first payload fills both.
+    in_budget = _payload(
+        prompt_ids=np.array([1, 2], dtype=np.int32),
+        prompt_mask=np.ones(2, dtype=np.float32),
+    )
+    long_prompt = _payload(
+        prompt_ids=np.array([1, 2, 3], dtype=np.int32),
+        prompt_mask=np.ones(3, dtype=np.float32),
+    )
+    long_response = _payload(
+        completion_ids=np.array([0, 1, 2], dtype=np.int32),
+        completion_mask=np.ones(3, dtype=np.float32),
+        advantages=np.zeros(3, dtype=np.float32),
+        old_per_token_logps=np.full(3, np.log(0.5), dtype=np.float32),
+    )
+    scored = []
 
-    def _reject(payloads):
-      del payloads
-      raise ValueError("overlong trajectory")
+    async def _scorer(payloads):
+      scored.extend(payloads)
+      return [
+          np.full(len(p.completion_ids), -1.0, dtype=np.float32)
+          for p in payloads
+      ]
 
-    with self.assertRaisesRegex(ValueError, "overlong trajectory"):
-      asyncio.run(
-          on_policy.score_and_apply_opd(
-              [_payload()],
-              opd_config=_OPD(),
-              teacher_scorer=scorer,
-              validate_payloads=_reject,
-          )
-      )
-    self.assertEqual(scorer.calls, 0)
+    updated, metrics = asyncio.run(
+        on_policy.score_and_apply_opd(
+            [in_budget, long_prompt, long_response],
+            opd_config=_OPD(),
+            teacher_scorer=_scorer,
+            max_prompt_length=2,
+            max_response_length=2,
+        )
+    )
+    # The scorer sees a skipped trajectory without loss-bearing tokens, which
+    # `TeacherScorerClient` does not send to the teacher.
+    self.assertEqual(
+        [p.completion_mask.tolist() for p in scored],
+        [[1, 1], [0, 0], [0, 0, 0]],
+    )
+    np.testing.assert_allclose(
+        updated[0].advantages, np.full(2, -1.0 - np.log(0.5)), rtol=1e-6
+    )
+    for skipped in updated[1:]:
+      np.testing.assert_array_equal(skipped.completion_mask, 0)
+      np.testing.assert_array_equal(skipped.advantages, 0)
+    self.assertEqual(metrics["opd/skipped_trajectories"][0], 2)
+    self.assertEqual(metrics["opd/token_count"][0], 2)
+    np.testing.assert_array_equal(long_prompt.completion_mask, [1, 1])
 
   def test_score_and_apply_opd_requires_teacher_scorer(self):
     with self.assertRaisesRegex(ValueError, "teacher_scorer"):

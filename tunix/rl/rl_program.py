@@ -53,6 +53,8 @@ from tunix.rl.common import logging_utils
 from tunix.rl.common import otel_metrics
 from tunix.rl.common import tagging
 from tunix.rl.common import train_common as rl_common
+from tunix.rl.distillation import on_policy
+from tunix.rl.distillation import teacher
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import dataset_utils
 from tunix.rl.infra.orchestrator import otel_events
@@ -434,6 +436,17 @@ def _group_latest_policy_version(
   return max(valid_versions) if valid_versions else None
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _GroupArrivalInfo:
+  """Fields of the `[pipeline] ARRIVED` log line of one scored group."""
+
+  prompt_id: Hashable
+  prompt_idx: int | None
+  batch_idx: int | None
+  intra_batch_idx: int | None
+  policy_version: int | None
+
+
 @dataclasses.dataclass(kw_only=True)
 class RLStepResult:
   """Summary of a completed RL training step."""
@@ -627,6 +640,8 @@ class StandardRLProgram(RLProgram):
       staging_overcommit_factor: float = 1.0,
       otel_logger_provider: "otel_logs_types.LoggerProvider | None" = None,
       otel_meter_provider: "otel_api_types.MeterProvider | None" = None,
+      opd_config: on_policy.OnPolicyDistillationConfig | None = None,
+      teacher_scorer: teacher.TeacherScorer | None = None,
   ):
     super().__init__()
     self.engine: rl_engine_interface.AbstractRLEngine | None = None
@@ -720,6 +735,27 @@ class StandardRLProgram(RLProgram):
           "batch_size must be divisible by mini_batch_size; got "
           f"batch_size={self.full_batch_size}, "
           f"mini_batch_size={self.mini_batch_size}."
+      )
+    self.opd_config = opd_config
+    self.teacher_scorer = teacher_scorer
+    if opd_config is None and teacher_scorer is not None:
+      raise ValueError("teacher_scorer requires an OPD configuration.")
+    if opd_config is not None:
+      resolved_mode = mode if isinstance(mode, Mode) else Mode(mode)
+      if resolved_mode != Mode.TRAIN:
+        raise ValueError(
+            f"OPD requires Mode.TRAIN, got mode={resolved_mode!r}."
+        )
+      on_policy.validate_opd_program(
+          opd_config,
+          algo_config=self.algo_config,
+          rollout_temperature=rollout_temperature,
+          teacher_scorer=teacher_scorer,
+          sync_weights=sync_weights,
+          max_staleness=max_staleness,
+          batch_size=self.full_batch_size,
+          mini_batch_size=self.mini_batch_size,
+          loss_fn=loss_fn,
       )
     effective_loss_fn = (
         loss_fn if loss_fn is not None else self.algo_config.policy_loss_fn
@@ -1371,54 +1407,141 @@ class StandardRLProgram(RLProgram):
     if limit is not None and self._consecutive_tied_groups >= limit:
       raise RuntimeError(f"Dropped {limit} zero-variance groups in a row.")
 
-  async def critique_stage(self) -> None:
-    """Stage 2: Scores rewards, PRMs, and reference KL logprobs."""
-    assert self.engine is not None
-    try:
-      while True:
-        try:
-          timed_group = await self.raw_q.get_timed_group()
-          if timed_group is None:
-            break
-        except Exception:
+  async def _apply_opd(self, scored_group: ScoredGroup) -> ScoredGroup:
+    """Scores a group's unassembled trajectories and fixes its advantages."""
+    assert self.opd_config is not None
+    # Only padded assembly truncates a trajectory after it was scored. Sequence
+    # packing keeps every token and rejects a trajectory over its row budget.
+    max_prompt_length = max_response_length = None
+    if isinstance(self.assembler, batch_assembly.PaddedBatchAssembler):
+      max_prompt_length = self.assembler.max_prompt_length
+      max_response_length = self.assembler.max_response_length
+    updated, metrics = await on_policy.score_and_apply_opd(
+        scored_group.payloads,
+        opd_config=self.opd_config,
+        teacher_scorer=self.teacher_scorer,
+        max_prompt_length=max_prompt_length,
+        max_response_length=max_response_length,
+    )
+    return dataclasses.replace(
+        scored_group,
+        payloads=tuple(updated),
+        reward_log_metrics={**scored_group.reward_log_metrics, **metrics},
+    )
+
+  def _log_group_arrived(self, arrival_info: _GroupArrivalInfo) -> None:
+    logging.info(
+        "[pipeline] ARRIVED prompt_id=%s prompt_idx=%s batch_idx=%s"
+        " intra_batch_idx=%s policy_version=%s",
+        arrival_info.prompt_id,
+        arrival_info.prompt_idx,
+        arrival_info.batch_idx,
+        arrival_info.intra_batch_idx,
+        arrival_info.policy_version,
+    )
+
+  async def _critique_groups(
+      self,
+      *,
+      opd_tasks: asyncio.TaskGroup | None = None,
+      pending_opd: dict[asyncio.Task[None], ScoredGroup] | None = None,
+  ) -> None:
+    """Consumes `raw_q`, scores rewards, and enqueues or schedules OPD."""
+    while True:
+      try:
+        timed_group = await self.raw_q.get_timed_group()
+        if timed_group is None:
           break
-        group, rollout_ready_mono = timed_group
+      except Exception:
+        if pending_opd is not None:
+          for task in list(pending_opd):
+            task.cancel()
+        break
+      group, rollout_ready_mono = timed_group
 
-        if len(group) != self.num_generations:
-          raise ValueError(
-              f"raw_q returned a group of {len(group)} items; expected"
-              f" num_generations={self.num_generations}."
-          )
-
-        scored_group = await asyncio.to_thread(
-            self._critique_group, group, rollout_ready_mono
+      if len(group) != self.num_generations:
+        raise ValueError(
+            f"raw_q returned a group of {len(group)} items; expected"
+            f" num_generations={self.num_generations}."
         )
-        if scored_group is None:
-          self._drop_tied_group(group)
-          continue
-        self._consecutive_tied_groups = 0
-        if self._relay is not None:
-          self._relay.release_unreferenced_critique_refs(
-              group, scored_group.payloads
-          )
+
+      scored_group = await asyncio.to_thread(
+          self._critique_group, group, rollout_ready_mono
+      )
+      if scored_group is None:
+        self._drop_tied_group(group)
+        continue
+      self._consecutive_tied_groups = 0
+      if self._relay is not None:
+        self._relay.release_unreferenced_critique_refs(
+            group, scored_group.payloads
+        )
+      arrival_info: _GroupArrivalInfo | None = None
+      if group:
+        first_meta = group[0].metadata
+        arrival_info = _GroupArrivalInfo(
+            prompt_id=group[0].prompt_id,
+            prompt_idx=first_meta.get("prompt_idx"),
+            batch_idx=first_meta.get("batch_idx"),
+            intra_batch_idx=first_meta.get("intra_batch_idx"),
+            policy_version=_group_latest_policy_version(group),
+        )
+      del group
+      if opd_tasks is not None:
+        assert pending_opd is not None
+
+        async def _finish_opd(
+            sg: ScoredGroup = scored_group,
+            info: _GroupArrivalInfo | None = arrival_info,
+        ) -> None:
+          updated = await self._apply_opd(sg)
+          await self.scored_q.put(updated)
+          task = asyncio.current_task()
+          assert task is not None
+          pending_opd.pop(task, None)
+          if info is not None:
+            self._log_group_arrived(info)
+
+        # No local cap: OPD requires `max_staleness=0`, so `DispatchWindow`
+        # bounds the groups in flight to one batch, and the teacher scorer
+        # bounds its own requests.
+        try:
+          task = opd_tasks.create_task(_finish_opd())
+        except BaseException:
+          self._on_scored_group_dropped(scored_group)
+          raise
+        pending_opd[task] = scored_group
+        del scored_group
+      else:
         try:
           await self.scored_q.put(scored_group)
         except BaseException:
           self._on_scored_group_dropped(scored_group)
           raise
         del scored_group
-        if group:
-          first_meta = group[0].metadata
-          logging.info(
-              "[pipeline] ARRIVED prompt_id=%s prompt_idx=%s batch_idx=%s"
-              " intra_batch_idx=%s policy_version=%s",
-              group[0].prompt_id,
-              first_meta.get("prompt_idx"),
-              first_meta.get("batch_idx"),
-              first_meta.get("intra_batch_idx"),
-              _group_latest_policy_version(group),
+        if arrival_info is not None:
+          self._log_group_arrived(arrival_info)
+
+  async def critique_stage(self) -> None:
+    """Stage 2: Scores rewards, PRMs, and reference KL logprobs."""
+    assert self.engine is not None
+    try:
+      if self.opd_config is None:
+        await self._critique_groups()
+        return
+      pending_opd: dict[asyncio.Task[None], ScoredGroup] = {}
+      try:
+        async with asyncio.TaskGroup() as opd_tasks:
+          await self._critique_groups(
+              opd_tasks=opd_tasks, pending_opd=pending_opd
           )
-        del group
+      except ExceptionGroup as eg:
+        exc = eg.exceptions[0]
+        raise exc from exc.__cause__
+      finally:
+        for dropped in pending_opd.values():
+          self._on_scored_group_dropped(dropped)
+        pending_opd.clear()
     finally:
       await self.scored_q.close()
 
@@ -2301,7 +2424,11 @@ class StandardRLProgram(RLProgram):
                 strict=True,
             ):
               advantages = np.asarray(payload.advantages)
-              if advantages.size > 0:
+              if self.opd_config is not None:
+                active_adv = advantages[np.asarray(payload.completion_mask) > 0]
+                if active_adv.size > 0:
+                  step_advantages.append(float(np.mean(active_adv)))
+              elif advantages.size > 0:
                 step_advantages.append(float(np.mean(advantages)))
               del advantages
               step_prompt_lengths.append(

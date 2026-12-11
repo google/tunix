@@ -26,6 +26,7 @@ from collections.abc import Callable, Sequence
 import dataclasses
 import math
 
+from absl import logging
 import numpy as np
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
@@ -252,41 +253,100 @@ def validate_opd_program(
     raise ValueError(f"OPD requires {'; '.join(unmet)}.")
 
 
+def _mask_overlong(
+    payloads: Sequence[datatypes.RLTrainerPayload],
+    *,
+    max_prompt_length: int | None,
+    max_response_length: int | None,
+) -> tuple[list[datatypes.RLTrainerPayload], int]:
+  """Zeroes the loss mask of trajectories that exceed a length budget.
+
+  Batch assembly truncates such a trajectory after it was sampled and scored,
+  so the trainer would see another context than the student and the teacher
+  did. A masked trajectory keeps its batch slot, but it is neither sent to the
+  teacher nor trained on.
+
+  Args:
+    payloads: One unpadded, one-dimensional payload per trajectory.
+    max_prompt_length: Prompt token budget of batch assembly; None is no limit.
+    max_response_length: Response token budget of batch assembly; None is no
+      limit.
+
+  Returns:
+    The payloads, and the number of loss-bearing trajectories that were masked.
+  """
+  result = []
+  skipped = 0
+  for payload in payloads:
+    mask = np.asarray(payload.completion_mask)
+    overlong = (
+        max_prompt_length is not None
+        and np.size(payload.prompt_ids) > max_prompt_length
+    ) or (
+        max_response_length is not None
+        and np.size(payload.completion_ids) > max_response_length
+    )
+    if overlong and np.any(mask > 0):
+      payload = dataclasses.replace(
+          payload, completion_mask=np.zeros_like(mask)
+      )
+      skipped += 1
+    result.append(payload)
+  return result, skipped
+
+
 async def score_and_apply_opd(
     payloads: Sequence[datatypes.RLTrainerPayload],
     *,
     opd_config: OnPolicyDistillationConfig,
     teacher_scorer: teacher.TeacherScorer | None,
-    validate_payloads: (
-        Callable[[Sequence[datatypes.RLTrainerPayload]], None] | None
-    ) = None,
+    max_prompt_length: int | None = None,
+    max_response_length: int | None = None,
 ) -> tuple[list[datatypes.RLTrainerPayload], _Metrics]:
   """Scores active trajectories with the teacher and computes OPD advantages.
+
+  A trajectory longer than `max_prompt_length` or `max_response_length` is
+  skipped: its loss mask is zeroed, so it is not scored and does not train.
 
   Args:
     payloads: One unpadded, one-dimensional payload per trajectory.
     opd_config: Teacher and base-advantage weights.
-    teacher_scorer: Async teacher scorer, required when `coefficient > 0` and
-      at least one payload has active completion tokens.
-    validate_payloads: Optional pre-scoring validator invoked before contacting
-      the teacher (for example, rejecting trajectories that exceed batch
-      sequence-length limits before wasting teacher RPCs).
+    teacher_scorer: Async teacher scorer, required when `coefficient > 0` and at
+      least one payload has active completion tokens.
+    max_prompt_length: Prompt token budget of batch assembly; None is no limit.
+    max_response_length: Response token budget of batch assembly; None is no
+      limit.
 
   Returns:
     The updated payloads and per-group OPD metrics.
   """
+  payloads, skipped = _mask_overlong(
+      payloads,
+      max_prompt_length=max_prompt_length,
+      max_response_length=max_response_length,
+  )
+  if skipped:
+    logging.warning(
+        "OPD skipped %d of %d trajectories longer than max_prompt_length=%s or"
+        " max_response_length=%s.",
+        skipped,
+        len(payloads),
+        max_prompt_length,
+        max_response_length,
+    )
   teacher_log_probs = None
   active = [p for p in payloads if np.any(np.asarray(p.completion_mask) > 0)]
   if opd_config.coefficient > 0 and active:
-    if validate_payloads is not None:
-      validate_payloads(payloads)
     if teacher_scorer is None:
       raise ValueError(
           "OPD requires a teacher_scorer when coefficient is positive."
       )
     teacher_log_probs = await teacher_scorer(payloads)
   updated, sums = apply_opd_to_payloads(payloads, teacher_log_probs, opd_config)
-  metrics: _Metrics = {"opd/token_count": (sums[3], np.sum)}
+  metrics: _Metrics = {
+      "opd/token_count": (sums[3], np.sum),
+      "opd/skipped_trajectories": (float(skipped), np.sum),
+  }
   for name, total in zip(
       ("reverse_kl", "teacher_logprob", "student_logprob"), sums
   ):
