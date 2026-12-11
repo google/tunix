@@ -111,6 +111,7 @@ class RolloutWorker(abstract_worker.Worker):
       jax_cache_config: Optional[gcs_cache.JaxCacheConfig] = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
       otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
+      defer_weight_sync_bind: bool = False,
   ):
     """Initializes the RolloutWorker.
 
@@ -132,10 +133,19 @@ class RolloutWorker(abstract_worker.Worker):
         testing; defaults to the global MeterProvider when None.
       otel_logger_provider: Optional OpenTelemetry LoggerProvider override for
         testing; defaults to the global LoggerProvider when None.
+      defer_weight_sync_bind: When True, skip startup `bind_weight_sync()` so
+        the first bind comes from the coordinator (which supplies
+        `delta_layers` derived from the trainer).
     """
+    if not isinstance(defer_weight_sync_bind, bool):
+      raise TypeError(
+          "defer_weight_sync_bind must be a bool, got"
+          f" {type(defer_weight_sync_bind).__name__}."
+      )
     super().__init__()
     self.worker_id = worker_id
     self.config: RolloutConfig = config
+    self._defer_weight_sync_bind = defer_weight_sync_bind
     self._policy_version = 0
     self._state = datatypes.WorkerState.PENDING
     # Set when `stop()` failed to clean up; later stops re-raise it.
@@ -293,7 +303,8 @@ class RolloutWorker(abstract_worker.Worker):
     self._ensure_initialized()
     try:
       await self.sampler.start()
-      await self.manager.bind_weight_sync()
+      if not self._defer_weight_sync_bind:
+        await self.manager.bind_weight_sync()
       self._jax_cache_syncer.sync(wait=False)
       return self._response(started=True)
     except Exception:
@@ -374,6 +385,11 @@ class RolloutWorker(abstract_worker.Worker):
     """Returns rollout-side target-state skeleton for trainer-side conversion."""
     self._ensure_initialized()
     return self.manager.get_target_state()
+
+  async def get_weight_mesh_shapes(self) -> dict[str, list[int]] | None:
+    """Returns rollout-side per-weight mesh shapes for trainer ICI alignment."""
+    self._ensure_initialized()
+    return await self.manager.get_weight_mesh_shapes()
 
   def _stamp_worker_lineage(
       self,
@@ -649,9 +665,16 @@ class RolloutWorker(abstract_worker.Worker):
     """Returns current RolloutWorker staging telemetry metrics."""
     return self._staging_buffer.metrics()
 
-  async def bind_weight_sync(self, **kwargs) -> Any:
+  async def bind_weight_sync(
+      self,
+      *,
+      delta_layers: Mapping[str, Mapping[str, object]] | None = None,
+      **kwargs: Any,
+  ) -> Any:
     """Binds the destination-side transport via the manager."""
     self._ensure_initialized()
+    if delta_layers is not None:
+      kwargs["delta_layers"] = delta_layers
     return await self.manager.bind_weight_sync(**kwargs)
 
   async def get_weight_sync_metadata(self, **kwargs) -> Any:

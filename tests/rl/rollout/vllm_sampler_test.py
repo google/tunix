@@ -1482,6 +1482,128 @@ class VllmSamplerTest(parameterized.TestCase):
     with self.assertRaisesRegex(TypeError, "auto_h2d must be a bool or None"):
       asyncio.run(deferred_sampler.bind_raiden_sync(auto_h2d="false"))
 
+  def test_bind_weight_sync_forwards_delta_layers_and_merges_auto_h2d(self):
+    delta_layers = {"moe/wi": {"capacity": 128, "trainer_shards": [8, 32, 1]}}
+
+    # Default auto_h2d=True omits auto_h2d while forwarding delta_layers.
+    asyncio.run(self.sampler.bind_weight_sync(delta_layers=delta_layers))
+    self.mock_engine.collective_rpc.assert_awaited_once_with(
+        "bind_raiden_sync",
+        args=(0, 4, self.sampler.raiden_job_name),
+        kwargs={"delta_layers": delta_layers},
+    )
+
+    # auto_h2d=False merges both auto_h2d and delta_layers into one RPC dict.
+    deferred_sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_deferred_delta",
+        config=_config(
+            weight_sync_mode="raiden",
+            weight_sync_auto_h2d=False,
+        ),
+    )
+    deferred_engine = mock.MagicMock()
+    deferred_engine.collective_rpc = mock.AsyncMock(return_value=[])
+    deferred_sampler._engine = deferred_engine
+    deferred_sampler._is_running = True
+
+    asyncio.run(deferred_sampler.bind_weight_sync(delta_layers=delta_layers))
+    deferred_engine.collective_rpc.assert_awaited_once_with(
+        "bind_raiden_sync",
+        args=(0, 4, deferred_sampler.raiden_job_name),
+        kwargs={"auto_h2d": False, "delta_layers": delta_layers},
+    )
+
+    bad_delta_layers: Any = [("moe/wi", {"capacity": 128})]
+    with self.assertRaisesRegex(
+        TypeError, "delta_layers must be a Mapping or None"
+    ):
+      asyncio.run(
+          deferred_sampler.bind_raiden_sync(delta_layers=bad_delta_layers)
+      )
+
+  def test_get_weight_mesh_shapes_merges_and_validates_workers(self):
+    self.sampler._is_running = False
+    self.mock_engine.collective_rpc.return_value = [
+        {
+            "decoder.layers.0.moe.routed_experts.wo_scale": [8, 1, 1],
+            "token_embedder.embedding": [8, 1],
+        },
+        {
+            "token_embedder.embedding": [8, 1],
+            "decoder.layers.0.mlp.wi": [1, 8],
+        },
+    ]
+    mock_llm_cls = mock.MagicMock()
+    mock_llm_cls.from_engine_args.return_value = self.mock_engine
+
+    async def run_test():
+      shapes = await self.sampler.get_weight_mesh_shapes()
+      self.assertEqual(
+          shapes,
+          {
+              "decoder.layers.0.moe.routed_experts.wo_scale": [8, 1, 1],
+              "token_embedder.embedding": [8, 1],
+              "decoder.layers.0.mlp.wi": [1, 8],
+          },
+      )
+      self.mock_engine.collective_rpc.assert_any_call(
+          "get_weight_mesh_shapes", args=(), kwargs={}
+      )
+      await self.sampler.stop()
+
+    with mock.patch(
+        "vllm.engine.async_llm_engine.AsyncLLMEngine", mock_llm_cls
+    ):
+      asyncio.run(run_test())
+
+    # Empty worker responses return None.
+    self.sampler._engine = self.mock_engine
+    self.sampler._is_running = True
+    self.mock_engine.collective_rpc.return_value = [{}, {}]
+    self.assertIsNone(asyncio.run(self.sampler.get_weight_mesh_shapes()))
+
+    # Raiden disabled returns None without starting the engine.
+    no_raiden = vllm_sampler.VllmSampler(
+        server_id="no_raiden_shapes", config=_config(weight_sync_mode="none")
+    )
+    self.assertIsNone(asyncio.run(no_raiden.get_weight_mesh_shapes()))
+    self.assertFalse(no_raiden._is_running)
+
+  def test_get_weight_mesh_shapes_rejects_conflicts_and_malformed_entries(self):
+    # Conflicting per-worker mesh shapes for the same canonical key fail loud.
+    self.mock_engine.collective_rpc.return_value = [
+        {"token_embedder.embedding": [8, 1]},
+        {"token_embedder.embedding": [4, 2]},
+    ]
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"conflicting weight mesh shapes for 'token_embedder\.embedding'",
+    ):
+      asyncio.run(self.sampler.get_weight_mesh_shapes())
+
+    # Non-mapping worker returns (including falsy ones like []) fail loud.
+    for bad_result in (["not", "a", "mapping"], []):
+      with self.subTest(bad_result=bad_result):
+        self.mock_engine.collective_rpc.return_value = [bad_result]
+        with self.assertRaisesRegex(
+            RuntimeError, "non-mapping weight mesh shapes"
+        ):
+          asyncio.run(self.sampler.get_weight_mesh_shapes())
+
+    # Malformed keys and shapes (empty key, non-sequence, bool, non-positive)
+    # fail loud.
+    for bad_worker_result, pattern in (
+        ({"": [8, 1]}, "invalid weight mesh shape key"),
+        ({"w": "8x1"}, "invalid mesh shape"),
+        ({"w": [True, 1]}, "invalid mesh shape"),
+        ({"w": [8, 0]}, "invalid mesh shape"),
+        ({"w": [-1, 4]}, "invalid mesh shape"),
+    ):
+      with self.subTest(bad_worker_result=bad_worker_result):
+        self.mock_engine.collective_rpc.return_value = [bad_worker_result]
+        with self.assertRaisesRegex(RuntimeError, pattern):
+          asyncio.run(self.sampler.get_weight_mesh_shapes())
+
   def test_get_weight_sync_metadata_preserves_auto_h2d_and_rejects_mismatch(
       self,
   ):

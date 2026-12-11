@@ -170,6 +170,32 @@ class WeightSyncStagingTest(absltest.TestCase):
     asyncio.run(worker.release_weight_sync(request))
     self.assertIs(trainer.release_request, request)
 
+  def test_set_rollout_mesh_shapes_handles_unsupported_and_supported_trainers(
+      self,
+  ):
+    unsupported_worker = self._worker(_FakeTrainer())
+    resp_noop = unsupported_worker.set_rollout_mesh_shapes(
+        mesh_shapes={"w": [4, 2]},
+        replicate_max_bytes=4 * 1024 * 1024,
+    )
+    self.assertFalse(resp_noop.metadata["rollout_mesh_shapes_configured"])
+
+    class _AlignableTrainer(_FakeTrainer):
+
+      def set_rollout_mesh_shapes(self, mesh_shapes, *, replicate_max_bytes=0):
+        self.mesh_shapes = mesh_shapes
+        self.replicate_max_bytes = replicate_max_bytes
+
+    trainer = _AlignableTrainer()
+    worker = self._worker(trainer)
+    resp = worker.set_rollout_mesh_shapes(
+        mesh_shapes={"w": [4, 2]},
+        replicate_max_bytes=4 * 1024 * 1024,
+    )
+    self.assertTrue(resp.metadata["rollout_mesh_shapes_configured"])
+    self.assertEqual(trainer.mesh_shapes, {"w": [4, 2]})
+    self.assertEqual(trainer.replicate_max_bytes, 4 * 1024 * 1024)
+
 
 if __name__ == "__main__":
   absltest.main()

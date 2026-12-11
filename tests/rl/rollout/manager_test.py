@@ -47,7 +47,7 @@ class _FakeSampler(sampler_lib.Sampler):
     return self._metadata
 
   async def bind_weight_sync(self, **kwargs):
-    self.calls.append("bind")
+    self.calls.append(("bind", kwargs))
     return None
 
   async def pre_weight_sync(self, sync_request=None, **kwargs):
@@ -352,6 +352,42 @@ class AdmissionGateTest(unittest.IsolatedAsyncioTestCase):
         agent_factory=test_utils.MockAgent,
     )
     await manager.bind_weight_sync()
+    delta_layers = {"moe/wi": {"capacity": 64, "trainer_shards": [4, 8]}}
+    await manager.bind_weight_sync(delta_layers=delta_layers)
+    self.assertEqual(
+        sampler.calls,
+        [("bind", {}), ("bind", {"delta_layers": delta_layers})],
+    )
+
+  async def test_get_weight_mesh_shapes_delegates_to_sampler(self):
+    default_sampler = _FakeSyncSampler([])
+    default_manager = manager_lib.RolloutManager(
+        config=rollout_worker.RolloutConfig(),
+        sampler=default_sampler,
+        tokenizer="mock",
+        chat_parser="mock",
+        env_factory=_CaptureEnv,
+        agent_factory=test_utils.MockAgent,
+    )
+    self.assertIsNone(await default_manager.get_weight_mesh_shapes())
+
+    class _MeshShapesSampler(_FakeSyncSampler):
+
+      async def get_weight_mesh_shapes(self) -> dict[str, list[int]] | None:
+        return {"token_embedder.embedding": [8, 1]}
+
+    shapes_manager = manager_lib.RolloutManager(
+        config=rollout_worker.RolloutConfig(),
+        sampler=_MeshShapesSampler([]),
+        tokenizer="mock",
+        chat_parser="mock",
+        env_factory=_CaptureEnv,
+        agent_factory=test_utils.MockAgent,
+    )
+    self.assertEqual(
+        await shapes_manager.get_weight_mesh_shapes(),
+        {"token_embedder.embedding": [8, 1]},
+    )
 
   async def test_abort_weight_sync_delegates_and_reopens_admission(self):
     sampler = mock.AsyncMock(spec=sampler_lib.Sampler)

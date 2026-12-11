@@ -58,6 +58,20 @@ _WEIGHT_SYNC_DESTINATION_STATUSES = (
     worker_registry.AdmissionStatus.ACTIVE,
     worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
 )
+
+# Default global tensor byte threshold below which trainer ICI alignment leaves
+# unused trainer mesh axes replicated (mirrors MaxText's
+# `DEFAULT_ALIGN_REPLICATE_MAX_BYTES`).
+DEFAULT_ALIGN_REPLICATE_MAX_BYTES: int = 16 * 1024 * 1024
+
+
+def validate_align_replicate_max_bytes(value: int, *, name: str) -> int:
+  """Validates a non-negative integer replicate threshold (rejecting bool)."""
+  if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    raise ValueError(f"{name} must be a non-negative int, got {value!r}.")
+  return value
+
+
 _TRAINER_CONFIGURE_KWARGS: frozenset[str] = frozenset(
     {"loss_fn", "pad_id", "eos_id"}
 )
@@ -430,8 +444,27 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
           ]
           | None
       ) = None,
+      align_trainer_sharding_to_rollout: bool = False,
+      align_trainer_replicate_max_bytes: int = (
+          DEFAULT_ALIGN_REPLICATE_MAX_BYTES
+      ),
   ):
     """Initializes DistributedRLEngine."""
+    if not isinstance(align_trainer_sharding_to_rollout, bool):
+      raise TypeError(
+          "align_trainer_sharding_to_rollout must be a bool, got"
+          f" {type(align_trainer_sharding_to_rollout).__name__}."
+      )
+    self._align_trainer_sharding_to_rollout = align_trainer_sharding_to_rollout
+    self._align_trainer_replicate_max_bytes = (
+        validate_align_replicate_max_bytes(
+            align_trainer_replicate_max_bytes,
+            name="align_trainer_replicate_max_bytes",
+        )
+    )
+    self._rollout_mesh_shapes_configured_trainers: set[
+        remote_execution.ActorHandle
+    ] = set()
     self._registry = registry
     self._fault_tolerance_manager = (
         fault_tolerance_manager
@@ -530,6 +563,60 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     except (AttributeError, RuntimeError) as exc:
       if isinstance(exc, RuntimeError) and "AttributeError" not in str(exc):
         raise
+
+  async def _maybe_configure_trainer_rollout_mesh_shapes(
+      self,
+      role: datatypes.Role,
+  ) -> None:
+    """Seeds trainer with rollout weight mesh shapes for ICI sharding alignment."""
+    if not self._align_trainer_sharding_to_rollout:
+      return
+    trainer = self._role_handle(role)
+    if (
+        trainer is None
+        or trainer in self._rollout_mesh_shapes_configured_trainers
+    ):
+      return
+    rollout_handles = self._registry.handles(
+        datatypes.Role.ROLLOUT, statuses=_WEIGHT_SYNC_DESTINATION_STATUSES
+    )
+    if not rollout_handles:
+      return
+
+    rollout = rollout_handles[0]
+    try:
+      mesh_shapes = await self._invoke_worker(rollout, "get_weight_mesh_shapes")
+      if not mesh_shapes:
+        logging.warning(
+            "align_trainer_sharding_to_rollout=True but rollout worker returned"
+            " no weight mesh shapes; skipping trainer ICI alignment."
+        )
+        return
+      resp = await self._invoke_worker(
+          trainer,
+          "set_rollout_mesh_shapes",
+          mesh_shapes=mesh_shapes,
+          replicate_max_bytes=self._align_trainer_replicate_max_bytes,
+      )
+      if (
+          isinstance(resp, datatypes.Response)
+          and "rollout_mesh_shapes_configured" in resp.metadata
+          and not resp.metadata["rollout_mesh_shapes_configured"]
+      ):
+        logging.warning(
+            "align_trainer_sharding_to_rollout=True but trainer worker for role"
+            " %s does not support rollout mesh shape alignment.",
+            role.value,
+        )
+      self._rollout_mesh_shapes_configured_trainers.add(trainer)
+    except (AttributeError, RuntimeError) as exc:
+      if isinstance(exc, RuntimeError) and "AttributeError" not in str(exc):
+        raise
+      logging.warning(
+          "align_trainer_sharding_to_rollout=True skipped because worker does"
+          " not support mesh shape handshake: %s",
+          exc,
+      )
 
   async def _invoke_worker(
       self,
@@ -1145,6 +1232,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       raise ValueError(f"No trainer worker registered for role {role}")
 
     await self._maybe_configure_trainer_target_state(role)
+    await self._maybe_configure_trainer_rollout_mesh_shapes(role)
 
     if not sync_weights:
       return None
