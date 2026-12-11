@@ -74,7 +74,7 @@ tokenizer_config:
 # `agent_class_path`; `launch.sh` does not start a run without them.
 # Module whose `create_dataset(**data_config)` returns the task records.
 data_module: ""
-# Module (e.g. `tunix.dist_rl.examples.math_gsm8k_dist.gsm8k`) that the rollout
+# Module (e.g. `tunix.examples.rl.math_gsm8k.gsm8k`) that the rollout
 # node imports to register the task's environments and agents.
 registry_module: ""
 # Default semantic task_name for data_module records without one; required

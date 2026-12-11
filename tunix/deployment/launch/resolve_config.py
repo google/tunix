@@ -3075,7 +3075,7 @@ def task_config_error(hp: cli_config.HyperParameters) -> str:
   return (
       f"The config names no task: {', '.join(missing)} must be set. Pass the"
       " task's YAML as override_config_file=<path> (e.g."
-      " tunix/dist_rl/examples/math_gsm8k_dist/gsm8k.yaml)."
+      " tunix/examples/rl/math_gsm8k/gsm8k.yaml)."
   )
 
 

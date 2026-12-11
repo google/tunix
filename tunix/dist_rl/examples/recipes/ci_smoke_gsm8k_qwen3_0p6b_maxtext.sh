@@ -15,8 +15,8 @@
 # ==============================================================================
 # CI Smoke Test Recipe: Qwen3-0.6B on GSM8K with MaxText + Raiden Weight Sync
 # ==============================================================================
-# Layered on `../math_gsm8k_dist/launcher.sh`
-# (`../math_gsm8k_dist/gsm8k.yaml`).
+# Layered on `../../../examples/rl/math_gsm8k/launcher.sh`
+# (`../../../examples/rl/math_gsm8k/gsm8k.yaml`).
 # Single-host TPU (v6e-8) end-to-end smoke test for distributed RL with MaxText:
 # - Trainer: MaxTextTrainingEngine on chips 0..3 (TP=4)
 # - Rollout: vllm (MaxTextForCausalLM) on chips 4..7 (TP=4)
@@ -34,7 +34,7 @@ artifact_root="$(cd "${DIR}/../../../.." && pwd)/artifacts/qwen3_dist_gsm8k"
 # `MaxTextTrainingEngine` does not implement standalone `per_token_logps`, so
 # `agentic_grpo_config.use_rollout_logps=false` skips the diagnostic
 # sampler/trainer logprob agreement pass.
-exec "${DIR}/../math_gsm8k_dist/launcher.sh" \
+exec "${DIR}/../../../examples/rl/math_gsm8k/launcher.sh" \
   model_config.model_name="Qwen3-0.6B" \
   model_config.model_id="Qwen/Qwen3-0.6B" \
   tokenizer_config.tokenizer_path="Qwen/Qwen3-0.6B" \

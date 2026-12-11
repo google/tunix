@@ -40,7 +40,7 @@ echo "Rounded warmup steps: $warmup_steps"
 
 python3 -m tunix.cli.grpo_main \
   tunix/cli/base_config.yaml \
-  override_config_file=examples/rl/grpo/gsm8k/configs/gemma3_4b.yaml \
+  override_config_file=tunix/examples/rl/math_gsm8k/v1/grpo/configs/gemma3_4b.yaml \
   model_config.model_path="gs://gemma-data/checkpoints/gemma3-4b-it" \
   model_config.intermediate_ckpt_dir="/tmp/intermediate_ckpt/gemma3_4b" \
   model_config.model_download_path="/tmp/models/gemma-3-4b-it" \

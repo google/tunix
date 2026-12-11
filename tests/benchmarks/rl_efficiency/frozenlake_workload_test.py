@@ -38,7 +38,7 @@ benchmark = test_utils.load_module_from_path(
     ROOT / "tunix/benchmarks/rl_efficiency/benchmark.py"
 )
 workload = benchmark.load_workload()
-EXAMPLE = ROOT / "tunix/dist_rl/examples/frozenlake_dist"
+EXAMPLE = ROOT / "tunix/examples/rl/frozenlake"
 RECIPE = (
     ROOT / "tunix/dist_rl/examples/recipes/benchmark_frozenlake_gemma4_e2b.sh"
 )

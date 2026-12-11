@@ -89,7 +89,8 @@ jobs:
           # sdist.exclude entry would drop the same files from both archives.
           repo_py = {p.as_posix() for p in pathlib.Path('tunix').rglob('*.py') if p.is_file()}
           with zipfile.ZipFile(wheels[0]) as zf:
-              wheel_py = {n for n in zf.namelist() if n.startswith('tunix/') and n.endswith('.py')}
+              wheel_names = zf.namelist()
+          wheel_py = {n for n in wheel_names if n.startswith('tunix/') and n.endswith('.py')}
           sdist_py = {p for p in rel_paths if p.startswith('tunix/') and p.endswith('.py')}
           assert repo_py, 'No tunix/**/*.py found in the checkout'
           assert wheel_py == repo_py, (
@@ -102,6 +103,10 @@ jobs:
               f'missing_in_sdist={sorted(repo_py - sdist_py)} '
               f'extra_in_sdist={sorted(sdist_py - repo_py)}'
           )
+          wheel_ipynbs = [n for n in wheel_names if n.endswith('.ipynb')]
+          assert not wheel_ipynbs, f'wheel contains excluded notebooks: {wheel_ipynbs}'
+          sdist_ipynbs = [p for p in rel_paths if p.endswith('.ipynb')]
+          assert not sdist_ipynbs, f'sdist contains excluded notebooks: {sdist_ipynbs}'
           "
           python -m twine check --strict dist/*
       - name: Store package artifacts

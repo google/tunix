@@ -16,7 +16,7 @@
 # Distributed RL Recipe: Qwen3-0.6B on OpenMathInstruct-2 (TPU v5p, 64 chips)
 # ==============================================================================
 # Strict on-policy reproduction of AI-Hypercomputer/tpu-recipes Qwen3-0.6B GRPO
-# layered on `../openmath_dist/k8s_launcher.sh` (`../openmath_dist/openmath.yaml`):
+# layered on `../../../examples/rl/openmath/k8s_launcher.sh` (`../../../examples/rl/openmath/openmath.yaml`):
 # - Trainer: MaxText on Pathways (`tpuv5:2x2x4`, 16 chips / 16 devices, FSDP=16,
 #   TP=1) with sequence packing (12288 tok/row) and Raiden FFI (`RAIDEN_USE_FFI=1`).
 # - Rollout: 12 single-host vLLM replicas (`12 x tpuv5:2x2x1`, 48 chips / 48
@@ -34,7 +34,7 @@ set -Eeuo pipefail
 
 readonly DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-exec "${DIR}/../openmath_dist/k8s_launcher.sh" \
+exec "${DIR}/../../../examples/rl/openmath/k8s_launcher.sh" \
   cluster_config.k8s.service_account="xpk-sa" \
   cluster_config.k8s.priority_class="medium" \
   cluster_config.k8s.cpu_machine="n2-standard-64" \

@@ -16,7 +16,7 @@
 # Distributed Eval Recipe: Qwen3.5-397B-A17B on DeepSWE (TPU v7x, 64 chips)
 # ==============================================================================
 # Standalone GKE evaluation recipe (`run_mode=eval`, no trainer) layered on
-# `../deepswe_dist/k8s_launcher.sh` (`../deepswe_dist/deepswe.yaml`):
+# `../../../examples/rl/deepswe/k8s_launcher.sh` (`../../../examples/rl/deepswe/deepswe.yaml`):
 # - Rollout: 8 Pathways slices (`8 x tpu7x:2x2x2`, 64 chips / 128 devices;
 #   16 devices per slice with EP=16, TP=1) running MaxText `inprocess_vllm`
 #   with `cluster_config.pathways.rollout.persistence=true` so plain Zarr v2
@@ -51,7 +51,7 @@ readonly DIR
 ROLLOUT_LIBTPU="--xla_tpu_use_minor_sharding_for_major_trivial_input=true --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false --xla_tpu_ars_combiner_threshold_in_bytes=0 --xla_tpu_enable_async_collective_merger=false --xla_tpu_check_legacy_constraints_in_reduce_scatter_legalizer=false --xla_tpu_dvfs_p_state=7"
 readonly ROLLOUT_LIBTPU
 
-exec "${DIR}/../deepswe_dist/k8s_launcher.sh" \
+exec "${DIR}/../../../examples/rl/deepswe/k8s_launcher.sh" \
   run_mode=eval \
   weight_sync_config.mode=none \
   rollout_model_config.model_name="Qwen3.5-397B-A17B" \
