@@ -74,7 +74,7 @@ class _TestAsyncSqlWriter(sql_store._AsyncSqlWriter):
     super()._enqueue(task)
 
   def _collect_next_batch(self) -> list[async_writer.WriteTask]:
-    first_task = self._queue.get()
+    first_task = self._release_dequeued_item(self._queue.get())
     if first_task is None:
       self._queue.task_done()
       return []
@@ -82,7 +82,7 @@ class _TestAsyncSqlWriter(sql_store._AsyncSqlWriter):
     if self._held_batch_sizes and self._batch_wait_s > 0.0:
       expected_size = self._held_batch_sizes.pop(0)
       while len(collected) < expected_size:
-        task = self._queue.get()
+        task = self._release_dequeued_item(self._queue.get())
         if task is None:
           self._queue.put_nowait(None)
           self._queue.task_done()

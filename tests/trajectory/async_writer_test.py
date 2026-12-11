@@ -1,10 +1,11 @@
 """Unit tests verifying lifecycle and queue mechanics of AsyncWriter."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 import concurrent.futures
+import contextlib
 import dataclasses
 import threading
-from typing import Final
+from typing import Any, Final
 from unittest import mock
 
 from absl import logging
@@ -40,6 +41,7 @@ class _TestAsyncWriter(async_writer.AsyncWriter[_TestWriteTask]):
       batch_error_on_call: int | None = None,
       block_on_batch_call: int | None = None,
       max_queue_size: int = async_writer.DEFAULT_MAX_QUEUE_SIZE,
+      max_queue_bytes: int = async_writer.DEFAULT_MAX_QUEUE_BYTES,
       batching: async_writer.BatchConfig | None = (
           async_writer.DEFAULT_BATCH_CONFIG
       ),
@@ -49,6 +51,7 @@ class _TestAsyncWriter(async_writer.AsyncWriter[_TestWriteTask]):
     super().__init__(
         thread_name=thread_name,
         max_queue_size=max_queue_size,
+        max_queue_bytes=max_queue_bytes,
         batching=batching,
         copy_step=copy_step,
         exclude_step_arrays=exclude_step_arrays,
@@ -68,6 +71,7 @@ class _TestAsyncWriter(async_writer.AsyncWriter[_TestWriteTask]):
       self,
       trajectory_id: str = trajectory_testing.TRAJECTORY_ID_1,
       step_id: int | None = None,
+      step: trajectory_lib.Step | None = None,
       run_id: str | None = None,
       metadata: trajectory_lib.TrajectoryMetadata | None = None,
       metrics: trajectory_lib.TrajectoryMetrics | None = None,
@@ -80,17 +84,18 @@ class _TestAsyncWriter(async_writer.AsyncWriter[_TestWriteTask]):
           run_id=run_id,
       )
     else:
+      if step is not None and step_id is not None:
+        raise ValueError("Pass either step or step_id, not both.")
+      resolved_step = step
+      if resolved_step is None and step_id is not None:
+        resolved_step = trajectory_testing.make_step(step_id=step_id)
       task = _TestWriteTask(
           metadata=(
               metadata
               if metadata is not None
               else trajectory_testing.make_metadata(trajectory_id=trajectory_id)
           ),
-          step=(
-              trajectory_testing.make_step(step_id=step_id)
-              if step_id is not None
-              else None
-          ),
+          step=resolved_step,
           run_id=run_id,
       )
     self._enqueue(task)
@@ -135,10 +140,12 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
       batch_error_on_call: int | None = None,
       block_on_batch_call: int | None = None,
       max_queue_size: int = async_writer.DEFAULT_MAX_QUEUE_SIZE,
+      max_queue_bytes: int = async_writer.DEFAULT_MAX_QUEUE_BYTES,
       batching: async_writer.BatchConfig | None = (
           async_writer.DEFAULT_BATCH_CONFIG
       ),
       copy_step: bool = False,
+      exclude_step_arrays: Sequence[str] = (),
   ) -> _TestAsyncWriter:
     """Creates a test writer with guaranteed cleanup on test completion."""
     writer = _TestAsyncWriter(
@@ -148,8 +155,10 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
         batch_error_on_call=batch_error_on_call,
         block_on_batch_call=block_on_batch_call,
         max_queue_size=max_queue_size,
+        max_queue_bytes=max_queue_bytes,
         batching=batching,
         copy_step=copy_step,
+        exclude_step_arrays=exclude_step_arrays,
     )
     self.addCleanup(writer.close)
     return writer
@@ -657,30 +666,32 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     self.assertLen(fresh_writer.processed_tasks, 1)
 
   # ============================================================================
-  # 7. Bounded Queue Capacity & Metadata Reserve
+  # 7. Unified Bounded Queue & Byte Budget
   # ============================================================================
 
-  def test_writer_without_max_queue_size_uses_default_queue_limits(
+  def test_writer_without_queue_limits_uses_default_queue_limits(
       self,
   ) -> None:
     writer = self._create_writer()
 
     self.assertEqual(writer.max_queue_size, async_writer.DEFAULT_MAX_QUEUE_SIZE)
-    self.assertEqual(writer.step_queue_limit, 8_000)
-    self.assertEqual(writer.metrics_queue_limit, 9_500)
+    self.assertEqual(
+        writer.max_queue_bytes, async_writer.DEFAULT_MAX_QUEUE_BYTES
+    )
+    self.assertEqual(writer.queued_bytes, 0)
 
-  @parameterized.parameters((10, 8, 9), (1, 1, 1))
-  def test_writer_with_custom_max_queue_size_sets_queue_limits(
+  @parameterized.parameters((10, 4096), (1, 1024))
+  def test_writer_with_custom_queue_limits_sets_limits(
       self,
       max_queue_size: int,
-      expected_step_limit: int,
-      expected_metrics_limit: int,
+      max_queue_bytes: int,
   ) -> None:
-    writer = self._create_writer(max_queue_size=max_queue_size)
+    writer = self._create_writer(
+        max_queue_size=max_queue_size, max_queue_bytes=max_queue_bytes
+    )
 
     self.assertEqual(writer.max_queue_size, max_queue_size)
-    self.assertEqual(writer.step_queue_limit, expected_step_limit)
-    self.assertEqual(writer.metrics_queue_limit, expected_metrics_limit)
+    self.assertEqual(writer.max_queue_bytes, max_queue_bytes)
 
   def test_write_task_metrics_only(self) -> None:
     metrics = trajectory_lib.TrajectoryMetrics(extra={"scalar": 42.0})
@@ -768,8 +779,15 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
           trajectory_id=trajectory_testing.TRAJECTORY_ID_1, metrics=metrics
       )
 
-  def test_three_tier_watermark_queue_admission(self) -> None:
-    writer = self._create_writer(max_queue_size=10)
+  @contextlib.contextmanager
+  def _stalled_worker(
+      self,
+      writer: _TestAsyncWriter,
+      *,
+      initial_step: trajectory_lib.Step | None = None,
+      initial_metadata: trajectory_lib.TrajectoryMetadata | None = None,
+  ) -> Iterator[threading.Event]:
+    """Stalls `writer`'s worker on its first task and unblocks it on exit."""
     worker_started = threading.Event()
     unblock_worker = threading.Event()
     self.addCleanup(unblock_worker.set)
@@ -784,187 +802,352 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     with mock.patch.object(
         writer, "_process_task", side_effect=stalled_process_task
     ):
-      # Task 1 dequeued and stalls worker; tasks 2-9 fill 8 step slots.
-      writer.enqueue(step_id=1)
+      if initial_step is not None:
+        writer.enqueue(metadata=initial_metadata, step=initial_step)
+      else:
+        writer.enqueue(metadata=initial_metadata, step_id=1)
       self.assertTrue(worker_started.wait(timeout=_WORKER_START_TIMEOUT_S))
-      for i in range(2, 10):
-        writer.enqueue(step_id=i)
+      try:
+        yield unblock_worker
+      finally:
+        unblock_worker.set()
 
-      # 9th slot in queue (current_size=8 >= step_queue_limit=8):
-      with mock.patch.object(logging, "warning") as mock_log_warning:
-        writer.enqueue(step_id=10)
-      mock_log_warning.assert_called_once_with(
-          "%s step queue reached capacity (%d/%d); dropped step_id=%s"
-          " for trajectory_id=%s.",
-          "_TestAsyncWriterWorker",
-          8,
-          8,
-          10,
-          trajectory_testing.TRAJECTORY_ID_1,
-      )
+  def test_enqueue_unified_admission_handles_steps_metrics_and_metadata(
+      self,
+  ) -> None:
+    writer = self._create_writer(max_queue_size=4)
+    metrics = trajectory_lib.TrajectoryMetrics(extra={"score": 100})
+    completed_meta = trajectory_testing.make_metadata(
+        trajectory_id=trajectory_testing.TRAJECTORY_ID_2,
+        session_id="session_end",
+    )
 
-      # Metrics task is admitted into the 9th slot (current_size=8 < 9).
-      metrics = trajectory_lib.TrajectoryMetrics(extra={"score": 100})
+    with self._stalled_worker(writer):
+      # Task 1 stalls the worker; enqueue metadata and metrics first so steps
+      # occupy slots 2 and 3 (above the removed 80% step_queue_limit=3).
+      writer.enqueue(metadata=completed_meta)
       writer.enqueue(
           trajectory_id=trajectory_testing.TRAJECTORY_ID_1, metrics=metrics
       )
+      writer.enqueue(step_id=2)
+      writer.enqueue(step_id=3)
 
-      # At current_size=9 (>= metrics_queue_limit=9), metrics task is dropped.
-      with mock.patch.object(logging, "warning") as mock_log_warning:
+      # Once full, steps, metrics, and metadata all drop with an error log.
+      with mock.patch.object(logging, "error") as mock_log_error:
+        writer.enqueue(step_id=4)
         writer.enqueue(
-            trajectory_id=trajectory_testing.TRAJECTORY_ID_2, metrics=metrics
+            trajectory_id=trajectory_testing.TRAJECTORY_ID_1, metrics=metrics
         )
-      mock_log_warning.assert_called_once_with(
-          "%s metrics queue reached capacity (%d/%d); dropped metrics"
-          " for trajectory_id=%s.",
-          "_TestAsyncWriterWorker",
-          9,
-          9,
-          trajectory_testing.TRAJECTORY_ID_2,
-      )
-
-      # Metadata task is admitted into the 10th slot (current_size=9 < 10).
-      completed_meta = trajectory_testing.make_metadata(
-          trajectory_id="completed_traj",
-          session_id="session_end",
-      )
-      writer.enqueue(metadata=completed_meta)
-
-      # At current_size=10 (>= max_queue_size=10), metadata task is dropped.
-      with mock.patch.object(logging, "warning") as mock_log_warning:
         writer.enqueue(metadata=completed_meta)
-      mock_log_warning.assert_called_once_with(
-          "%s queue is full (%d/%d); dropped metadata task for"
-          " trajectory_id=%s.",
-          "_TestAsyncWriterWorker",
-          10,
-          10,
-          "completed_traj",
+
+      self.assertEqual(
+          mock_log_error.call_args_list,
+          [
+              mock.call(
+                  "%s queue overflow at %s: dropped %s for trajectory_id=%s.",
+                  "_TestAsyncWriterWorker",
+                  "item limit (4/4)",
+                  "step (step_id=4)",
+                  trajectory_testing.TRAJECTORY_ID_1,
+              ),
+              mock.call(
+                  "%s queue overflow at %s: dropped %s for trajectory_id=%s.",
+                  "_TestAsyncWriterWorker",
+                  "item limit (4/4)",
+                  "metrics",
+                  trajectory_testing.TRAJECTORY_ID_1,
+              ),
+              mock.call(
+                  "%s queue overflow at %s: dropped %s for trajectory_id=%s.",
+                  "_TestAsyncWriterWorker",
+                  "item limit (4/4)",
+                  "metadata",
+                  trajectory_testing.TRAJECTORY_ID_2,
+              ),
+          ],
       )
 
-      unblock_worker.set()
-      writer.flush()
+    writer.flush()
 
-    step_ids = [
+    self.assertLen(writer.processed_tasks, 5)
+    processed_step_ids = [
         t.step.step_id for t in writer.processed_tasks if t.step is not None
     ]
-    self.assertEqual(step_ids, list(range(1, 10)))
-    metrics_tasks = [t for t in writer.processed_tasks if t.metrics is not None]
-    self.assertLen(metrics_tasks, 1)
-    metadata_tasks = [
-        t
-        for t in writer.processed_tasks
-        if t.metadata is not None and t.step is None and t.metrics is None
-    ]
-    self.assertLen(metadata_tasks, 1)
-    self.assertIsNotNone(metadata_tasks[0].metadata)
-    self.assertEqual(metadata_tasks[0].metadata.session_id, "session_end")
+    self.assertEqual(processed_step_ids, [1, 2, 3])
+    self.assertLen(
+        [t for t in writer.processed_tasks if t.metrics is not None], 1
+    )
+    self.assertLen(
+        [
+            t
+            for t in writer.processed_tasks
+            if t.step is None and t.metrics is None
+        ],
+        1,
+    )
+    self.assertEqual(writer.queued_bytes, 0)
 
-  @parameterized.parameters(0, -1, -100)
+  def test_enqueue_unified_admission_admits_metrics_into_final_queue_slot(
+      self,
+  ) -> None:
+    writer = self._create_writer(max_queue_size=4)
+    metrics = trajectory_lib.TrajectoryMetrics(extra={"score": 100})
+
+    with self._stalled_worker(writer):
+      # Task 1 stalls the worker; tasks 2-4 fill slots 0-2, and metrics enters
+      # slot 3 (above the removed 95% metrics_queue_limit=3).
+      writer.enqueue(step_id=2)
+      writer.enqueue(step_id=3)
+      writer.enqueue(step_id=4)
+      with mock.patch.object(logging, "error") as mock_log_error:
+        writer.enqueue(
+            trajectory_id=trajectory_testing.TRAJECTORY_ID_1, metrics=metrics
+        )
+      mock_log_error.assert_not_called()
+
+    writer.flush()
+
+    self.assertLen(writer.processed_tasks, 5)
+    self.assertLen(
+        [t for t in writer.processed_tasks if t.metrics is not None], 1
+    )
+    self.assertEqual(writer.queued_bytes, 0)
+
+  @parameterized.parameters(0, -1, -100, True, False)
   def test_writer_with_non_positive_max_queue_size_raises_value_error(
       self, invalid_max_queue_size: int
   ) -> None:
     with self.assertRaisesRegex(ValueError, r"max_queue_size must be positive"):
       _TestAsyncWriter(max_queue_size=invalid_max_queue_size)
 
-  def test_enqueue_when_step_queue_is_full_drops_step_and_admits_metadata(
+  @parameterized.parameters(0, -1, -1024, True, False)
+  def test_writer_with_non_positive_max_queue_bytes_raises_value_error(
+      self, invalid_max_queue_bytes: int
+  ) -> None:
+    with self.assertRaisesRegex(
+        ValueError, r"max_queue_bytes must be positive"
+    ):
+      _TestAsyncWriter(max_queue_bytes=invalid_max_queue_bytes)
+
+  def test_enqueue_exceeding_max_queue_bytes_drops_steps_and_metadata_equally(
       self,
   ) -> None:
-    # With max_queue_size=4, step_queue_limit is int(4 * 0.8) = 3, leaving 1
-    # reserved slot for metadata-only tasks (step=None).
-    writer = self._create_writer(max_queue_size=4)
+    # Each heavy step carries a 16 KiB NumPy array (~18 KiB total with
+    # overhead). With max_queue_bytes=16_000, buffering 1 heavy step crosses
+    # the byte watermark so both subsequent steps and small metadata drop.
+    writer = self._create_writer(max_queue_size=100, max_queue_bytes=16_000)
+
+    def make_heavy_step(step_id: int) -> trajectory_lib.TunixAgentStep:
+      return trajectory_lib.TunixAgentStep(
+          step_id=step_id,
+          source=trajectory_lib.Source.AGENT,
+          message="ok",
+          assistant_tokens=np.zeros(2048, dtype=np.int64),
+      )
+
+    meta = trajectory_testing.make_metadata(
+        trajectory_id=trajectory_testing.TRAJECTORY_ID_1,
+    )
+    completed_meta = meta.model_copy(update={"status": "SUCCEEDED"})
+
+    with self._stalled_worker(
+        writer, initial_step=make_heavy_step(1), initial_metadata=meta
+    ):
+      # Task 2 crosses max_queue_bytes (16_000 bytes).
+      writer.enqueue(metadata=meta, step=make_heavy_step(2))
+      self.assertGreaterEqual(writer.queued_bytes, 16_000)
+
+      # Both a heavy step and a small metadata-only update drop identically.
+      with mock.patch.object(logging, "error") as mock_log_error:
+        writer.enqueue(metadata=meta, step=make_heavy_step(3))
+        writer.enqueue(metadata=completed_meta)
+      self.assertEqual(mock_log_error.call_count, 2)
+      step_call, metadata_call = mock_log_error.call_args_list
+      _, _, step_limit, step_kind, step_traj_id = step_call.args
+      _, _, meta_limit, meta_kind, meta_traj_id = metadata_call.args
+      self.assertIn("byte limit", step_limit)
+      self.assertEqual(step_kind, "step (step_id=3)")
+      self.assertEqual(step_traj_id, trajectory_testing.TRAJECTORY_ID_1)
+      self.assertIn("byte limit", meta_limit)
+      self.assertEqual(meta_kind, "metadata")
+      self.assertEqual(meta_traj_id, trajectory_testing.TRAJECTORY_ID_1)
+
+    writer.flush()
+
+    self.assertEqual(writer.queued_bytes, 0)
+    self.assertLen(writer.processed_tasks, 2)
+    # After the queue drains, subsequent writes are admitted again.
+    writer.enqueue(metadata=meta, step=make_heavy_step(4))
+    writer.flush()
+    self.assertLen(writer.processed_tasks, 3)
+    self.assertEqual(writer.queued_bytes, 0)
+
+  def test_enqueue_excluded_step_arrays_do_not_count_toward_byte_budget(
+      self,
+  ) -> None:
+    heavy_step = trajectory_lib.TunixAgentStep(
+        step_id=2,
+        source=trajectory_lib.Source.AGENT,
+        message="ok",
+        assistant_tokens=np.zeros(4096, dtype=np.int64),
+    )
+
+    def enqueue_pair_while_stalled(writer: _TestAsyncWriter) -> int:
+      with self._stalled_worker(writer):
+        # Buffers heavy_step; without exclusion this crosses 8_000 bytes.
+        writer.enqueue(step=heavy_step)
+        with mock.patch.object(logging, "error") as mock_log_error:
+          writer.enqueue(step_id=3)
+        drop_count = mock_log_error.call_count
+      writer.flush()
+      return drop_count
+
+    # Negative control: without exclusion, the 32 KiB array trips the cap.
+    unfiltered_writer = self._create_writer(max_queue_bytes=8_000)
+    self.assertEqual(enqueue_pair_while_stalled(unfiltered_writer), 1)
+    self.assertLen(unfiltered_writer.processed_tasks, 2)
+
+    # With exclusion, the dropped array does not trip max_queue_bytes.
+    filtered_writer = self._create_writer(
+        max_queue_bytes=8_000,
+        exclude_step_arrays=("assistant_tokens",),
+    )
+    self.assertEqual(enqueue_pair_while_stalled(filtered_writer), 0)
+    self.assertLen(filtered_writer.processed_tasks, 3)
+    self.assertEqual(filtered_writer.queued_bytes, 0)
+
+  def test_enqueue_counts_step_arrays_lists_text_and_metadata_metrics_bytes(
+      self,
+  ) -> None:
+    # Step payload breakdown: 2,048 base overhead + 1,000 message + 500
+    # reasoning + 4,000 observation + 4,096 ndarray (16*16*8*2) + 3,200 Python
+    # list (100 * 32) = 14,844 bytes. Also includes content=None to pin the
+    # None-content guard.
+    moe_step = trajectory_lib.TunixAgentStep(
+        step_id=2,
+        source=trajectory_lib.Source.AGENT,
+        message="m" * 1000,
+        reasoning_content="r" * 500,
+        observation=trajectory_lib.Observation(
+            results=[
+                trajectory_lib.ObservationResult(content=None),
+                trajectory_lib.ObservationResult(content="o" * 4000),
+            ]
+        ),
+        assistant_tokens=[1] * 100,
+        prefill_routed_experts=np.zeros((16, 16, 8), dtype=np.int16),
+        prefill_start=0,
+        prefill_num_context=4,
+    )
+    expected_step_bytes = 2_048 + 1_000 + 500 + 4_000 + 4_096 + 3_200
+    # Set max_queue_bytes to the exact buffered total (18_940) to pin the `>=`
+    # boundary check.
+    exact_watermark_bytes = 4_096 + expected_step_bytes
+    writer = self._create_writer(max_queue_bytes=exact_watermark_bytes)
+
+    with self._stalled_worker(writer):
+      # Metadata-only and metrics-only tasks each accrue base overhead (2,048).
+      writer.enqueue(metadata=trajectory_testing.METADATA_1)
+      self.assertEqual(writer.queued_bytes, 2_048)
+      writer.enqueue(
+          trajectory_id=trajectory_testing.TRAJECTORY_ID_1,
+          metrics=trajectory_lib.TrajectoryMetrics(extra={"score": 1.0}),
+      )
+      self.assertEqual(writer.queued_bytes, 4_096)
+
+      # Step task brings queued_bytes to exact equality with max_queue_bytes.
+      writer.enqueue(step=moe_step)
+      self.assertEqual(writer.queued_bytes, exact_watermark_bytes)
+
+      # At exact equality (`queued_bytes == max_queue_bytes`), next task drops.
+      with mock.patch.object(logging, "error") as mock_log_error:
+        writer.enqueue(step=moe_step)
+      mock_log_error.assert_called_once()
+
+    writer.flush()
+
+    self.assertLen(writer.processed_tasks, 4)
+    self.assertEqual(writer.queued_bytes, 0)
+
+  def test_enqueue_counts_base_atif_step_metrics_scalar_list_bytes(
+      self,
+  ) -> None:
+    # Base ATIF Step has no EXCLUDABLE_ARRAY_FIELDS; per-token lists live in
+    # step.metrics. Breakdown: 2,048 base + 2 message + (100 + 50) * 32 = 6,850
+    # bytes (logprobs=None is skipped).
+    atif_step = trajectory_lib.Step(
+        step_id=2,
+        source=trajectory_lib.Source.AGENT,
+        message="ok",
+        metrics=trajectory_lib.Metrics(
+            prompt_token_ids=[1] * 100,
+            completion_token_ids=[2] * 50,
+            logprobs=None,
+        ),
+    )
+    expected_step_bytes = 2_048 + 2 + (100 + 50) * 32
+    writer = self._create_writer(max_queue_bytes=expected_step_bytes)
+
+    with self._stalled_worker(writer):
+      writer.enqueue(step=atif_step)
+      self.assertEqual(writer.queued_bytes, expected_step_bytes)
+
+      with mock.patch.object(logging, "error") as mock_log_error:
+        writer.enqueue(step=atif_step)
+      mock_log_error.assert_called_once()
+
+    writer.flush()
+
+    self.assertLen(writer.processed_tasks, 2)
+    self.assertEqual(writer.queued_bytes, 0)
+
+  def test_init_preserves_positional_args_and_requires_keyword_max_queue_bytes(
+      self,
+  ) -> None:
+    class _PositionalWriter(async_writer.AsyncWriter[_TestWriteTask]):
+
+      def _process_task(self, task: _TestWriteTask) -> None:
+        del task
+
+    custom_batching = async_writer.BatchConfig(max_items=16, max_wait_s=0.1)
+    writer = _PositionalWriter(
+        "PosWorker", 128, custom_batching, True, ("logprobs",)
+    )
+    self.addCleanup(writer.close)
+
+    self.assertEqual(writer.max_queue_size, 128)
+    self.assertEqual(
+        writer.max_queue_bytes, async_writer.DEFAULT_MAX_QUEUE_BYTES
+    )
+    self.assertEqual(writer.exclude_step_arrays, frozenset({"logprobs"}))
+
+    ctor: Any = _PositionalWriter
+    with self.assertRaises(TypeError):
+      ctor("PosWorker", 128, custom_batching, True, (), 4096)
+
+  def test_close_timeout_discard_releases_queued_bytes_to_zero(self) -> None:
+    writer = self._create_writer(max_queue_size=10)
     worker_started = threading.Event()
     unblock_worker = threading.Event()
     self.addCleanup(unblock_worker.set)
-    original_process_task = writer._process_task
 
-    def stalled_process_task(task: _TestWriteTask) -> None:
-      if not worker_started.is_set():
-        worker_started.set()
-        unblock_worker.wait(timeout=_WORKER_BLOCK_TIMEOUT_S)
-      original_process_task(task)
+    def blocked_process_task(task: _TestWriteTask) -> None:
+      del task
+      worker_started.set()
+      unblock_worker.wait(timeout=_WORKER_BLOCK_TIMEOUT_S)
 
     with mock.patch.object(
-        writer, "_process_task", side_effect=stalled_process_task
+        writer, "_process_task", side_effect=blocked_process_task
     ):
-      # Task 1 is dequeued immediately and stalls the worker; tasks 2-4 fill
-      # the 3 step slots in the queue.
       writer.enqueue(step_id=1)
       self.assertTrue(worker_started.wait(timeout=_WORKER_START_TIMEOUT_S))
       writer.enqueue(step_id=2)
       writer.enqueue(step_id=3)
-      writer.enqueue(step_id=4)
+      self.assertGreater(writer.queued_bytes, 0)
 
-      with mock.patch.object(logging, "warning") as mock_log_warning:
-        writer.enqueue(step_id=5)
+      writer.close(timeout=_CLOSE_TIMEOUT_S)
 
-      # A metadata-only update (step_id=None) is still admitted into the
-      # reserved 4th slot.
-      completed_meta = trajectory_testing.make_metadata(
-          trajectory_id=trajectory_testing.TRAJECTORY_ID_1,
-          session_id="completed_session",
-      )
-      writer.enqueue(metadata=completed_meta)
-      unblock_worker.set()
-      writer.flush()
-
-    mock_log_warning.assert_called_once_with(
-        "%s step queue reached capacity (%d/%d); dropped step_id=%s"
-        " for trajectory_id=%s.",
-        "_TestAsyncWriterWorker",
-        3,
-        3,
-        5,
-        trajectory_testing.TRAJECTORY_ID_1,
-    )
-    processed_step_ids = [
-        t.step.step_id for t in writer.processed_tasks if t.step is not None
-    ]
-    self.assertEqual(processed_step_ids, [1, 2, 3, 4])
-    self.assertIsNone(writer.processed_tasks[-1].step)
-    self.assertEqual(
-        writer.processed_tasks[-1].metadata.session_id, "completed_session"
-    )
-
-  def test_enqueue_when_queue_is_full_drops_metadata_task(self) -> None:
-    writer = self._create_writer(max_queue_size=2)
-    worker_started = threading.Event()
-    unblock_worker = threading.Event()
-    self.addCleanup(unblock_worker.set)
-    original_process_task = writer._process_task
-
-    def stalled_process_task(task: _TestWriteTask) -> None:
-      if not worker_started.is_set():
-        worker_started.set()
-        unblock_worker.wait(timeout=_WORKER_BLOCK_TIMEOUT_S)
-      original_process_task(task)
-
-    with mock.patch.object(
-        writer, "_process_task", side_effect=stalled_process_task
-    ):
-      writer.enqueue(step_id=1)
-      self.assertTrue(worker_started.wait(timeout=_WORKER_START_TIMEOUT_S))
-      # Fill queue to max_queue_size=2 (1 step slot + 1 metadata reserve slot).
-      writer.enqueue(step_id=2)
-      writer.enqueue(trajectory_id=trajectory_testing.TRAJECTORY_ID_1)
-
-      with mock.patch.object(logging, "warning") as mock_log_warning:
-        writer.enqueue(trajectory_id=trajectory_testing.TRAJECTORY_ID_2)
-
-      unblock_worker.set()
-      writer.flush()
-
-    mock_log_warning.assert_called_once_with(
-        "%s queue is full (%d/%d); dropped metadata task for trajectory_id=%s.",
-        "_TestAsyncWriterWorker",
-        2,
-        2,
-        trajectory_testing.TRAJECTORY_ID_2,
-    )
-    self.assertEqual(
-        [t.trajectory_id for t in writer.processed_tasks],
-        [trajectory_testing.TRAJECTORY_ID_1] * 3,
-    )
+    self.assertEqual(writer.queued_bytes, 0)
 
 
 class StepArrayFilteringTest(trajectory_testing.TrajectoryTestCase):
@@ -1458,7 +1641,9 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     orig_put = writer._queue.put
 
     def notify_on_sentinel(
-        item: _TestWriteTask | None, *args: object, **kwargs: object
+        item: tuple[_TestWriteTask, int] | None,
+        *args: object,
+        **kwargs: object,
     ) -> None:
       orig_put(item, *args, **kwargs)
       if item is None:
@@ -1610,8 +1795,8 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
         metadata=trajectory_testing.METADATA_1,
         step=trajectory_testing.make_step(step_id=3),
     )
-    writer._queue.put_nowait(task_2)
-    writer._queue.put_nowait(task_3)
+    writer._queue.put_nowait((task_2, 0))
+    writer._queue.put_nowait((task_3, 0))
     collected = [task_1]
 
     # First check pulls task_2; second sees an expired deadline and breaks
@@ -1625,7 +1810,9 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
 
     self.assertFalse(shutdown_seen)
     self.assertEqual(collected, [task_1, task_2])
-    self.assertIs(writer._queue.get_nowait(), task_3)
+    self.assertIs(
+        writer._release_dequeued_item(writer._queue.get_nowait()), task_3
+    )
 
   def test_drain_queued_tasks_requeues_shutdown_sentinel_and_returns_true(
       self,
@@ -1658,7 +1845,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
 
     def notify_on_timed_get(
         *args: object, **kwargs: object
-    ) -> _TestWriteTask | None:
+    ) -> tuple[_TestWriteTask, int] | None:
       if kwargs.get("timeout") is not None:
         waiting_for_more.set()
       return orig_get(*args, **kwargs)

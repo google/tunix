@@ -11,29 +11,27 @@ from typing import Any, Final, Generic, TypeVar
 import weakref
 
 from absl import logging
+import numpy as np
 from tunix.trajectory import trajectory as trajectory_lib
 
 # Default maximum number of pending WriteTasks buffered in AsyncWriter's queue.
-# Each WriteTask holds deep copies of TrajectoryMetadata and TrajectoryMetrics
-# plus a reference to Step by default (or a deep copy when `copy_step=True`),
-# retaining ~24 KB/task in memory until drained (~11.5-36 KB across 8k-32k token
-# context windows). Bounding the queue at 10,000 tasks (~240 MB, <= 0.5% of a
-# 70 GB container limit) prevents unbounded heap growth, pymalloc arena
-# fragmentation, and Gen-2 GC pauses during storage stalls while providing ~10x
-# headroom over peak per-worker queue depths (~730-1,010 tasks across 8-16
-# workers) observed in 9,856-trajectory load testing.
+# Bounds queue depth for small-payload writes so storage stalls cannot cause
+# unbounded heap growth, pymalloc fragmentation, or Gen-2 GC pauses.
 DEFAULT_MAX_QUEUE_SIZE: Final[int] = 10_000
 
-# Fraction of `max_queue_size` available for `Step` writes (80%, or 8,000 slots
-# at the default 10,000 limit).
-_STEP_QUEUE_CAPACITY_RATIO: Final[float] = 0.8
+# Default maximum estimated payload bytes buffered in AsyncWriter's queue
+# (1 GiB). Bounds memory retention for large-payload writes (such as steps with
+# NumPy arrays or long text observations) before hitting `max_queue_size`.
+DEFAULT_MAX_QUEUE_BYTES: Final[int] = 1024 * 1024 * 1024
 
-# Fraction of `max_queue_size` available for `TrajectoryMetrics` writes (95%, or
-# 9,500 slots at the default 10,000 limit). The remaining 5% (500 slots) is
-# reserved for metadata-only updates (`task.step is None and task.metrics is
-# None`) so trajectory records and final episode statuses are preserved when
-# metrics and step writes fill the queue.
-_METRICS_QUEUE_CAPACITY_RATIO: Final[float] = 0.95
+# Fixed per-task byte overhead added to every queued WriteTask estimate to
+# cover the task container, TrajectoryMetadata, and TrajectoryMetrics envelope
+# without traversing those fields on the caller thread.
+_BASE_TASK_OVERHEAD_BYTES: Final[int] = 2048
+
+# Estimated CPython heap bytes per element in a Python list of boxed scalars
+# (8-byte pointer plus ~24-28 byte float/int object).
+_SCALAR_LIST_ITEM_BYTES: Final[int] = 32
 
 # Fraction of `BatchConfig.max_wait_s` added to `_batch_wait_s` when a backend
 # reports a batchable error (+20%, or +50 ms when `max_wait_s == 0.25`).
@@ -142,6 +140,42 @@ class WriteTask:
 
 
 _TaskT = TypeVar("_TaskT", bound=WriteTask)
+
+
+def _describe_task_kind(task: WriteTask) -> str:
+  """Returns a concise human-readable label for a write task payload."""
+  if task.metrics is not None:
+    return "metrics"
+  if task.step is not None:
+    return f"step (step_id={task.step.step_id})"
+  return "metadata"
+
+
+def _estimate_task_bytes(task: WriteTask) -> int:
+  """Estimates retained memory bytes for a queued WriteTask without recursion."""
+  total = _BASE_TASK_OVERHEAD_BYTES
+  step = task.step
+  if step is None:
+    return total
+  total += len(step.message)
+  if step.reasoning_content is not None:
+    total += len(step.reasoning_content)
+  if step.observation is not None:
+    for result in step.observation.results:
+      if result.content is not None:
+        total += len(result.content)
+  if step.metrics is not None:
+    for field_name in step.metrics.SCALAR_LIST_FIELDS:
+      values = getattr(step.metrics, field_name)
+      if isinstance(values, list):
+        total += len(values) * _SCALAR_LIST_ITEM_BYTES
+  for field_name in step.EXCLUDABLE_ARRAY_FIELDS:
+    array = getattr(step, field_name)
+    if isinstance(array, np.ndarray):
+      total += int(array.nbytes)
+    elif isinstance(array, list):
+      total += len(array) * _SCALAR_LIST_ITEM_BYTES
+  return total
 
 
 def _merge_queued_metrics_tasks(
@@ -302,21 +336,13 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
        per-record locking, while keeping memory and thread overhead minimal in
        distributed training environments.
 
-    2. Bounded Queue Capacity with Three-Tier Admission:
+    2. Unified Bounded Queue with Byte Budget:
        To prevent unbounded memory growth or caller-thread blocking during
-       storage latency spikes, the queue enforces a hard capacity of
-       `max_queue_size` with a 3-tier admission policy:
-         - Step tasks (`task.step is not None`) are admitted below
-           `step_queue_limit` (80% of `max_queue_size`) and dropped
-           non-blockingly with a warning once `step_queue_limit` is reached.
-         - Metrics tasks (`task.metrics is not None`) are admitted below
-           `metrics_queue_limit` (95% of `max_queue_size`) and dropped
-           non-blockingly with a warning once `metrics_queue_limit` is reached.
-         - Metadata-only tasks (`task.step is None and task.metrics is None`)
-           may use the remaining 5% reserve up to `max_queue_size` so parent
-           trajectory records and final episode statuses are preserved when
-           step or metrics writes fill the queue. At `max_queue_size`, all
-           incoming tasks are dropped non-blockingly with a warning.
+       storage latency spikes without dropping steps earlier than metadata, the
+       queue enforces unified size-blind FIFO admission across steps, metrics,
+       and metadata capped by both `max_queue_size` and `max_queue_bytes`. Once
+       either watermark is reached, all incoming tasks drop non-blockingly with
+       an error log regardless of payload size.
 
     3. Lazy Worker Thread Initialization:
        The worker thread is not spawned during `__init__`. Instead, it is
@@ -360,6 +386,8 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       batching: BatchConfig | None = DEFAULT_BATCH_CONFIG,
       copy_step: bool = False,
       exclude_step_arrays: Collection[str] = (),
+      *,
+      max_queue_bytes: int = DEFAULT_MAX_QUEUE_BYTES,
   ):
     """Initializes AsyncWriter without starting the background worker.
 
@@ -378,39 +406,43 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
         `Step.without_excluded_fields`) before queueing a step write. Only the
         container type is checked here; field names are validated against the
         step schema by the owning store. Defaults to keeping all arrays.
+      max_queue_bytes: Maximum estimated payload bytes buffered in the queue
+        before dropping incoming writes. Defaults to `DEFAULT_MAX_QUEUE_BYTES`
+        (1 GiB).
 
     Raises:
-      ValueError: If `max_queue_size` is not positive.
+      ValueError: If `max_queue_size` or `max_queue_bytes` is not positive.
       TypeError: If `exclude_step_arrays` is a single string or contains
         non-string entries.
     """
-    if max_queue_size <= 0:
+    if isinstance(max_queue_size, bool) or max_queue_size <= 0:
       raise ValueError(
           f"max_queue_size must be positive, got {max_queue_size}."
+      )
+    if isinstance(max_queue_bytes, bool) or max_queue_bytes <= 0:
+      raise ValueError(
+          f"max_queue_bytes must be positive, got {max_queue_bytes}."
       )
     self._exclude_step_arrays: frozenset[str] = (
         trajectory_lib.validate_step_array_exclusions(exclude_step_arrays)
     )
     self._thread_name = thread_name or f"{type(self).__name__}Worker"
     self._max_queue_size = max_queue_size
+    self._max_queue_bytes = max_queue_bytes
     self._copy_step = copy_step
-    self._step_queue_limit = max(
-        1, int(max_queue_size * _STEP_QUEUE_CAPACITY_RATIO)
-    )
-    self._metrics_queue_limit = max(
-        1, int(max_queue_size * _METRICS_QUEUE_CAPACITY_RATIO)
-    )
     self._batching: BatchConfig = (
         batching if batching is not None else DEFAULT_BATCH_CONFIG
     )
-    # FIFO queue for passing write tasks to the worker thread. Capacity limits
-    # (`_step_queue_limit`, `_metrics_queue_limit`, and `_max_queue_size`) are
-    # enforced under `self._lock` in `_enqueue` so that `close()` can always
-    # append the `None` shutdown sentinel without blocking when the queue is
-    # full.
-    self._queue: queue.Queue[_TaskT | None] = queue.Queue()
-    # Lock protecting lazy thread spawning, queue admission, and closed state.
+    # FIFO queue storing `(task, estimated_bytes)` pairs so byte accounting
+    # decrements by the exact enqueued estimate on dequeue. Capacity limits
+    # (`_max_queue_size` and `_max_queue_bytes`) are enforced under `self._lock`
+    # in `_enqueue` so `close()` can always append the `None` shutdown sentinel
+    # without blocking when the queue is full.
+    self._queue: queue.Queue[tuple[_TaskT, int] | None] = queue.Queue()
+    # Lock protecting lazy thread spawning, queue admission, byte accounting,
+    # and closed state.
     self._lock = threading.Lock()
+    self._queued_bytes: int = 0
     # Current adaptive batch wait time in seconds (`0.0` by default, where
     # already-queued tasks still drain opportunistically without waiting; scales
     # up to `_batching.max_wait_s` on batchable errors and decays back to `0.0`
@@ -430,18 +462,19 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
 
   @property
   def max_queue_size(self) -> int:
-    """Returns the hard maximum capacity of the write queue."""
+    """Returns the hard maximum item capacity of the write queue."""
     return self._max_queue_size
 
   @property
-  def step_queue_limit(self) -> int:
-    """Returns the queue limit above which step tasks are dropped."""
-    return self._step_queue_limit
+  def max_queue_bytes(self) -> int:
+    """Returns the hard maximum estimated byte capacity of the write queue."""
+    return self._max_queue_bytes
 
   @property
-  def metrics_queue_limit(self) -> int:
-    """Returns the queue limit above which metrics tasks are dropped."""
-    return self._metrics_queue_limit
+  def queued_bytes(self) -> int:
+    """Returns the current estimated bytes buffered in the write queue."""
+    with self._lock:
+      return self._queued_bytes
 
   @property
   def batching(self) -> BatchConfig:
@@ -469,12 +502,23 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     with self._lock:
       return self._closed
 
+  def _release_dequeued_item(
+      self, item: tuple[_TaskT, int] | None
+  ) -> _TaskT | None:
+    """Extracts a dequeued task and releases its exact queued byte estimate."""
+    if item is None:
+      return None
+    task, task_bytes = item
+    with self._lock:
+      self._queued_bytes -= task_bytes
+    return task
+
   def _enqueue(self, task: _TaskT) -> None:
     """Enqueues a task for asynchronous processing by the worker thread.
 
     Lazily spawns the background worker thread under lock if not already
-    running, and drops incoming tasks non-blockingly when queue capacity is
-    reached.
+    running, and drops incoming tasks non-blockingly with an error log when
+    queue capacity is reached.
 
     Args:
       task: Container holding task payload.
@@ -484,7 +528,8 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     """
     trajectory_id = task.trajectory_id
     # Drop excluded arrays via a shallow copy (the caller's step is untouched)
-    # before any deep copy, so excluded arrays are never copied or queued.
+    # before any deep copy or byte estimation, so excluded arrays are never
+    # copied, counted, or queued.
     if self._exclude_step_arrays and task.step is not None:
       object.__setattr__(
           task,
@@ -493,6 +538,9 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       )
     if self._copy_step and task.step is not None:
       object.__setattr__(task, "step", trajectory_lib.deep_copy(task.step))
+
+    task_bytes = _estimate_task_bytes(task)
+
     with self._lock:
       if self._closed:
         raise RuntimeError(
@@ -500,48 +548,31 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
         )
 
       queue_size = self._queue.qsize()
-      if task.step is not None and queue_size >= self._step_queue_limit:
-        logging.warning(
-            "%s step queue reached capacity (%d/%d); dropped step_id=%s"
-            " for trajectory_id=%s.",
-            self._thread_name,
-            queue_size,
-            self._step_queue_limit,
-            task.step.step_id,
-            trajectory_id,
-        )
-        return
-
-      if task.metrics is not None and queue_size >= self._metrics_queue_limit:
-        logging.warning(
-            "%s metrics queue reached capacity (%d/%d); dropped metrics"
-            " for trajectory_id=%s.",
-            self._thread_name,
-            queue_size,
-            self._metrics_queue_limit,
-            trajectory_id,
-        )
-        return
-
       if queue_size >= self._max_queue_size:
-        logging.warning(
-            "%s queue is full (%d/%d); dropped metadata task for"
-            " trajectory_id=%s.",
-            self._thread_name,
-            queue_size,
-            self._max_queue_size,
-            trajectory_id,
+        overflow_limit = f"item limit ({queue_size}/{self._max_queue_size})"
+      elif self._queued_bytes >= self._max_queue_bytes:
+        overflow_limit = (
+            f"byte limit ({self._queued_bytes}/{self._max_queue_bytes} bytes)"
         )
+      else:
+        if self._worker_thread is None:
+          self._worker_thread = threading.Thread(
+              target=self._worker_loop,
+              name=self._thread_name,
+              daemon=True,
+          )
+          self._worker_thread.start()
+        self._queued_bytes += task_bytes
+        self._queue.put_nowait((task, task_bytes))
         return
 
-      if self._worker_thread is None:
-        self._worker_thread = threading.Thread(
-            target=self._worker_loop,
-            name=self._thread_name,
-            daemon=True,
-        )
-        self._worker_thread.start()
-      self._queue.put_nowait(task)
+    logging.error(
+        "%s queue overflow at %s: dropped %s for trajectory_id=%s.",
+        self._thread_name,
+        overflow_limit,
+        _describe_task_kind(task),
+        trajectory_id,
+    )
 
   def _worker_loop(self) -> None:
     """Collects task batches from the queue and passes them to `_process_batch`.
@@ -599,14 +630,15 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     while len(collected_tasks) < max_items:
       try:
         if deadline is None:
-          next_task = self._queue.get_nowait()
+          next_item = self._queue.get_nowait()
         else:
           remaining_wait_s = deadline - time.monotonic()
           if remaining_wait_s <= 0.0:
             break
-          next_task = self._queue.get(timeout=remaining_wait_s)
+          next_item = self._queue.get(timeout=remaining_wait_s)
       except queue.Empty:
         break
+      next_task = self._release_dequeued_item(next_item)
       if next_task is None:
         # Re-queue the shutdown signal so this partial batch flushes first
         # and the next loop iteration exits cleanly.
@@ -629,7 +661,7 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     """
     # Wait until at least one task (or the `None` shutdown signal) arrives so
     # the worker thread sleeps when the queue is empty.
-    first_task = self._queue.get()
+    first_task = self._release_dequeued_item(self._queue.get())
     if first_task is None:
       self._queue.task_done()
       return []
@@ -714,17 +746,10 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     Args:
       task: The write task that failed to process.
     """
-    if task.metrics is not None:
-      task_desc = "metrics"
-    elif task.step is not None:
-      task_desc = f"step (step_id={task.step.step_id})"
-    else:
-      task_desc = "metadata"
-
     logging.exception(
         "%s failed to write %s for trajectory_id=%s.",
         self._thread_name,
-        task_desc,
+        _describe_task_kind(task),
         task.trajectory_id,
     )
 
@@ -774,7 +799,7 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
         discarded_traj_ids = set()
         while True:
           try:
-            task = self._queue.get_nowait()
+            task = self._release_dequeued_item(self._queue.get_nowait())
             self._queue.task_done()
             if task is not None and task.trajectory_id:
               discarded_traj_ids.add(task.trajectory_id)
