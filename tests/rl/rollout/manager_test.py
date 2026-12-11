@@ -22,9 +22,9 @@ from unittest import mock
 
 from absl.testing import absltest
 import numpy as np
-from tunix.dist_rl.worker import rollout_worker
-from tunix.dist_rl.worker import staging_buffer as sb_lib
 from tunix.rl.common import datatypes
+from tunix.rl.infra.worker import rollout_worker
+from tunix.rl.infra.worker import staging_buffer as sb_lib
 from tunix.rl.rollout import collector as collector_lib
 from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib

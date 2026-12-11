@@ -31,8 +31,8 @@ import os
 import typing
 
 import grain
+from tunix.deployment.launch import resolve_config
 from tunix.dist_rl.examples.deepswe_dist import deepswe
-from tunix.dist_rl.launch.common import resolve_config
 from tunix.experimental.examples.deepswe_dist import sandbox_utils
 
 # The records are the DeepSWE task records (`data_config`).

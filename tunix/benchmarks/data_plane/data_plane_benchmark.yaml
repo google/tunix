@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # Multi-worker mock data-plane benchmark configuration layered on top of
-# `tunix/dist_rl/launch/common/base_dist_config.yaml`.
+# `tunix/deployment/launch/base_dist_config.yaml`.
 #
 # Models Kimi-K3-class MoE routing volume (61 layers, top-8, 384 experts ->
 # `uint10` = 610 bytes/token) with zero weight-loading or XLA compile time.
@@ -124,7 +124,7 @@ cluster_config:
   target: "local"
   roles:
     orchestrator:
-      main: "tunix.dist_rl.launch.nodes.orchestrator.main"
+      main: "tunix.deployment.nodes.orchestrator.main"
     trainer:
       main: "tunix.benchmarks.data_plane.mock_trainer.trainer_main"
     rollout:

@@ -152,7 +152,7 @@ def _timed(fn, clock, wait_fn, on_finish):
 
 def trainer_main(*args, **kwargs):
   """Benchmark entry point; fences execute in the process owning TPU arrays."""
-  from tunix.dist_rl.launch.nodes import trainer  # pylint: disable=g-import-not-at-top
+  from tunix.deployment.nodes import trainer  # pylint: disable=g-import-not-at-top
 
   install("trainer-worker")
   return trainer.main(*args, **kwargs)
@@ -160,7 +160,7 @@ def trainer_main(*args, **kwargs):
 
 def rollout_main(*args, **kwargs):
   """Records rollout trajectories in the rollout process."""
-  from tunix.dist_rl.launch.nodes import rollout  # pylint: disable=g-import-not-at-top
+  from tunix.deployment.nodes import rollout  # pylint: disable=g-import-not-at-top
 
   install("rollout-worker")
   return rollout.main(*args, **kwargs)
@@ -390,7 +390,7 @@ def install(mode):
   recorder.emit("timing_contract", process=mode, timing_mode=timing_mode)
   if mode == "trainer-worker":
     if stages:
-      from tunix.dist_rl.worker.trainer_worker import TrainerWorker
+      from tunix.rl.infra.worker.trainer_worker import TrainerWorker
 
       # A microbatch may be followed by log-probs for the next one. Fence each
       # training RPC so its device work cannot leak into that stage.
@@ -413,7 +413,7 @@ def install(mode):
     _install_trajectory_hooks(recorder, response_reserve)
     return
   if mode == "dist":
-    from tunix.dist_rl.orchestrator.distributed_rl_engine import DistributedRLEngine
+    from tunix.rl.infra.orchestrator.distributed_rl_engine import DistributedRLEngine
 
     def payload(args, kwargs):
       return _arg(args, kwargs, 1, "payload")

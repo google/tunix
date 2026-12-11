@@ -376,7 +376,7 @@ class BenchmarkTest(unittest.TestCase):
         "flax": types.SimpleNamespace(
             nnx=types.SimpleNamespace(state=lambda x: x)
         ),
-        "tunix.dist_rl.worker.trainer_worker": types.SimpleNamespace(
+        "tunix.rl.infra.worker.trainer_worker": types.SimpleNamespace(
             TrainerWorker=Worker
         ),
     }

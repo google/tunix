@@ -26,9 +26,9 @@ from unittest import mock
 
 from absl.testing import absltest
 from google.api_core import exceptions as google_exceptions
-from tunix.dist_rl.worker import rollout_worker
 from tunix.rl.common import datatypes
 from tunix.rl.common import gcs_cache
+from tunix.rl.infra.worker import rollout_worker
 from tunix.tests.rl import test_utils as mocks
 
 

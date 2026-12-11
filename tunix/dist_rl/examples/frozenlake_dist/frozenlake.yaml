@@ -15,7 +15,7 @@
 # Example defaults for the distributed FrozenLake GRPO recipe (Qwen3-8B on one
 # 8-chip TPU host).
 #
-# Layered on top of `launch/common/base_dist_config.yaml`, with the settings of
+# Layered on top of `deployment/launch/base_dist_config.yaml`, with the settings of
 # the previous FrozenLake launcher.
 # `../recipes/benchmark_frozenlake_gemma4_e2b.sh` adds the Gemma4 E2B model and
 # placement. Later `override_config_file=` arguments and `section.key=value`

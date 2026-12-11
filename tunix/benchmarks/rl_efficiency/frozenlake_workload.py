@@ -81,7 +81,7 @@ def dist_launch(workload, output, model_dir):
   The command passes the benchmark settings to
   examples/recipes/benchmark_frozenlake_gemma4_e2b.sh as `section.key=value`
   overrides. Every other setting keeps its recipe, frozenlake.yaml or
-  launch/common/base_dist_config.yaml value.
+  deployment/launch/base_dist_config.yaml value.
 
   Args:
     workload: Workload flag values.
@@ -144,7 +144,7 @@ def dist_launch(workload, output, model_dir):
       ),
       *(f"{key}={value}" for key, value in overrides.items()),
   ]
-  # launch/common/local.sh writes the node logs to LOG_ROOT.
+  # deployment/launch/local.sh writes the node logs to LOG_ROOT.
   return command, {"LOG_ROOT": str(output)}
 
 
@@ -305,8 +305,8 @@ def create_dataset(size, seed, limit=None, **unused_kwargs):
 def dist_main(*args, **kwargs):
   """Distributed orchestrator entry point with benchmark hooks."""
   from tunix.benchmarks.rl_efficiency import runtime
+  from tunix.deployment.nodes import orchestrator  # pylint: disable=g-import-not-at-top
   from tunix.dist_rl.examples.frozenlake_dist import frozenlake
-  from tunix.dist_rl.launch.nodes import orchestrator  # pylint: disable=g-import-not-at-top
 
   generate = frozenlake.generate_entries
 

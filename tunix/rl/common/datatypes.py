@@ -698,7 +698,7 @@ class RLTrainerPayload(TrainerPayload):
       `uint8` bytes of shape `[T, num_layers, top_k // 4, 5]` (unbatched) or
       `[B, T, num_layers, top_k // 4, 5]` (batched) where `0` marks an unset
       slot and `1..1023` represent expert ids `0..1022`. Readers must decode via
-      `tunix.rl.packing.decode_routed_experts` (on CPU) or
+      `tunix.rl.common.packing.decode_routed_experts` (on CPU) or
       `tunix.rl.common.decode_routed_experts_jax` (on device/XLA) rather than
       indexing raw bytes directly.
     routed_experts_ref: Optional unbatched `RoutedExpertsRef` handle pointing to

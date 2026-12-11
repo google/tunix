@@ -44,7 +44,7 @@ import jax
 from jax import lax
 import jax.numpy as jnp
 import numpy as np
-from tunix.rl import packing
+from tunix.rl.common import packing
 
 
 def compute_attention_masks(

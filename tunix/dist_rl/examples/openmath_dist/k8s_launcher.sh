@@ -32,7 +32,7 @@ set -Eeuo pipefail
 readonly DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TUNIX_IMAGE="${TUNIX_IMAGE:-}"
 
-exec "${DIR}/../../launch/common/launch.sh" \
+exec "${DIR}/../../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/openmath.yaml" \
   model_config.model_download_path="/dev/shm/models/Qwen3-0.6B" \
   actor_model_config.mesh.shape="(16,1,1)" \

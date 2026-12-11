@@ -19,10 +19,10 @@ from typing import List
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
-from tunix.dist_rl.worker import remote_execution
-from tunix.dist_rl.worker import rollout_worker as worker
-from tunix.dist_rl.worker import task_session
 from tunix.rl.common import datatypes
+from tunix.rl.infra.worker import remote_execution
+from tunix.rl.infra.worker import rollout_worker as worker
+from tunix.rl.infra.worker import task_session
 from tunix.rl.rollout import collector
 from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import in_memory_store

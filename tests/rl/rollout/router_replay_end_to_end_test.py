@@ -37,11 +37,11 @@ from absl.testing import absltest
 import jax
 from jax.sharding import Mesh
 import numpy as np
-from tunix.dist_rl.orchestrator import batch_assembly
 from tunix.generate import base_sampler
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic import utils as agentic_utils
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import inprocess_vllm_sampler
 from tunix.rl.rollout import sampler as base_sampler_lib

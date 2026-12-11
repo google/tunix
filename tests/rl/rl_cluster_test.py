@@ -33,12 +33,12 @@ from jax.interpreters import pxla
 import numpy as np
 import optax
 from transformers import tokenization_utils_base
-from tunix.dist_rl.orchestrator import rl_engine_interface
 from tunix.generate import mappings
+from tunix.rl.infra.orchestrator import rl_engine_interface
 from tunix.rl import rl_cluster as rl_engine_lib
-from tunix.rl import utils
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import mock_rollout
+from tunix.rl import utils
 from tunix.tests import test_common as tc
 from tunix.trajectory import file_store
 from tunix.trajectory import in_memory_store

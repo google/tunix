@@ -18,7 +18,7 @@ import asyncio
 import threading
 from absl.testing import absltest
 import grpc
-from tunix.dist_rl.worker import remote_execution
+from tunix.rl.infra.worker import remote_execution
 from tunix.tests.rl import fault_injection
 
 

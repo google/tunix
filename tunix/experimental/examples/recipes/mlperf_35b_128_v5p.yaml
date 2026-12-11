@@ -14,7 +14,7 @@
 
 # MLPerf DeepSWE recipe: Qwen3.5-35B-A3B MoE on 128 TPU v5p chips.
 #
-# Layered on `launch/common/base_dist_config.yaml` by `mlperf_35b_128_v5p.sh`.
+# Layered on `deployment/launch/base_dist_config.yaml` by `mlperf_35b_128_v5p.sh`.
 # Holds every training setting; the command line adds only the per-run
 # environment (image, checkpoint, dataset, bucket paths, cluster); see
 # `README.md`.

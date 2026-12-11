@@ -438,7 +438,7 @@ class CreateAgentStepTest(trajectory_testing.TrajectoryTestCase):
     )
 
   def test_to_tunix_trajectory_normalizes_mixed_tier_non_div4_topk(self):
-    from tunix.rl import packing  # pylint: disable=g-import-not-at-top
+    from tunix.rl.common import packing  # pylint: disable=g-import-not-at-top
 
     traj, _, _ = self._routed_trajectory()
     raw_0 = np.arange(3 * 2 * 10, dtype=np.int16).reshape(3, 2, 10) % 200

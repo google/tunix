@@ -44,13 +44,15 @@ _MODEL_SEGMENT_PATTERN = re.compile(
 
 # Ordered most-specific first; `qwen3.8` uses a negative alphanumeric lookahead
 # so `qwen3_8b` (8B parameter size) resolves to `qwen3` rather than `qwen3.8`.
-# Families that no preset fits (Qwen3-Coder, which emits XML tool calls, and
-# non-R1 DeepSeek models, which do not always emit `</think>`) match no
-# pattern, so resolution fails fast and callers must pass an explicit profile.
+# Families that no preset fits (Qwen3-Coder, which emits XML tool calls, other
+# dotted Qwen3 versions such as Qwen3.6, and non-R1 DeepSeek models, which do
+# not always emit `</think>`) match no pattern, so resolution fails fast and
+# callers must pass an explicit profile.
 # TODO(tunix-dev): Share the segment and family matchers with
 # `tunix.generate.vllm_model_config` and the agentic chat template parser.
 # Until then, keep the Qwen and Gemma boundary lookarounds in sync with
-# `tunix.generate.vllm_model_config`.
+# `tunix.generate.vllm_model_config`, which unlike this module still treats
+# other dotted Qwen3 versions as Qwen3.
 _MODEL_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "deepseek_r1",
@@ -74,8 +76,11 @@ _MODEL_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "qwen3",
+        # The last lookahead rejects a dotted version suffix such as `.6` but
+        # keeps a parameter size such as `_8b` or `_0.6b`.
         re.compile(
-            r"(?<![a-z0-9])qwen[-_]?3(?![a-z0-9])(?![-_]?coder)",
+            r"(?<![a-z0-9])qwen[-_]?3(?![a-z0-9])(?![-_]?coder)"
+            r"(?![._]\d+(?![a-z0-9]|\.\d+[a-z]))",
             re.IGNORECASE,
         ),
     ),

@@ -42,7 +42,7 @@ EXAMPLE = ROOT / "tunix/dist_rl/examples/frozenlake_dist"
 RECIPE = (
     ROOT / "tunix/dist_rl/examples/recipes/benchmark_frozenlake_gemma4_e2b.sh"
 )
-LAUNCH = ROOT / "tunix/dist_rl/launch"
+LAUNCH = ROOT / "tunix/deployment/launch"
 _ROLES = (
     "actor_model_config",
     "reference_model_config",
@@ -73,7 +73,7 @@ def _flatten(mapping, prefix=""):
 
 def yaml_defaults():
   """Returns the flattened `base_dist_config.yaml` + `frozenlake.yaml`."""
-  base = yaml.safe_load((LAUNCH / "common/base_dist_config.yaml").read_text())
+  base = yaml.safe_load((LAUNCH / "base_dist_config.yaml").read_text())
   task = yaml.safe_load((EXAMPLE / "frozenlake.yaml").read_text())
   config = _deep_merge(base, task)
   # Role configs inherit the task's `model_config`.
@@ -108,7 +108,7 @@ def recipe_overrides():
 
 def legacy_launcher_env_vars():
   """Returns the old launchers' environment variables, which launch.sh rejects."""
-  text = (LAUNCH / "common/legacy_env.sh").read_text()
+  text = (LAUNCH / "legacy_env.sh").read_text()
   match = re.search(r"LEGACY_LAUNCHER_ENV_VARS=\((.*?)\)", text, re.DOTALL)
   return set(match.group(1).split())
 
@@ -360,7 +360,7 @@ class FrozenLakeBenchmarkTest(unittest.TestCase):
   def test_benchmark_entry_points_wrap_the_launch_mains(self):
     overrides, _, _ = self.dist_settings()
     defaults = yaml_defaults()
-    local_launcher = (LAUNCH / "common/local.sh").read_text()
+    local_launcher = (LAUNCH / "local.sh").read_text()
     for key, bash_var in (
         ("cluster_config.roles.trainer.main", "TRAINER_MAIN"),
         ("cluster_config.roles.rollout.main", "ROLLOUT_MAIN"),
@@ -370,7 +370,7 @@ class FrozenLakeBenchmarkTest(unittest.TestCase):
         self.assertIn(f'--process_main="${{{bash_var}}}"', local_launcher)
         self.assertIsNotNone(function_calls(defaults[key]))
         calls = function_calls(overrides[key])
-        # For example, runtime.trainer_main wraps ...launch.nodes.trainer.main.
+        # For example, runtime.trainer_main wraps ...deployment.nodes.trainer.main.
         self.assertIn(".".join(defaults[key].split(".")[-2:]), calls)
         self.assertTrue(calls & {"install", "runtime.install"})
     self.assertEqual(

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Launches the distributed DeepSWE GRPO recipe on a single TPU host
-# (`deepswe.yaml` on top of `launch/common/base_dist_config.yaml`).
+# (`deepswe.yaml` on top of `deployment/launch/base_dist_config.yaml`).
 # The local target runs `start` only, which is the default command.
 #
 # Usage:
@@ -30,7 +30,7 @@ REPO_ROOT="$(cd "${DIR}/../../../.." && pwd)"
 
 # Checkpoints and metrics go under `cluster_config.artifact_root`
 # (`artifacts/deepswe`); keep the dataset download there too.
-exec "${DIR}/../../launch/common/launch.sh" \
+exec "${DIR}/../../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/deepswe.yaml" \
   "data_config.cache_dir=${REPO_ROOT}/artifacts/deepswe/dataset_cache" \
   "$@"

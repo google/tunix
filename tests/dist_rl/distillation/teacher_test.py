@@ -28,8 +28,8 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
-from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.distillation import teacher
+from tunix.rl.common import datatypes
 
 
 def _fake_normalize_path(path: str) -> str:

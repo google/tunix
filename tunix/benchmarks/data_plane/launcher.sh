@@ -24,6 +24,6 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${DIR}/../../.." && pwd)"
 
 cd "${REPO_ROOT}"
-exec "${DIR}/../../dist_rl/launch/common/launch.sh" \
+exec "${DIR}/../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/data_plane_benchmark.yaml" \
   "$@"

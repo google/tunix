@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Launches the distributed GSM8K GRPO recipe on a single TPU host
-# (`gsm8k.yaml` on top of `launch/common/base_dist_config.yaml`).
+# (`gsm8k.yaml` on top of `deployment/launch/base_dist_config.yaml`).
 #
 # Usage:
 #   bash launcher.sh [--dry-run] [section.key=value ...]
@@ -25,6 +25,6 @@ set -Eeuo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-exec "${DIR}/../../launch/common/launch.sh" \
+exec "${DIR}/../../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/gsm8k.yaml" \
   "$@"

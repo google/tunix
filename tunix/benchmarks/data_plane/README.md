@@ -7,7 +7,7 @@ tensors (`routed_experts`) without model weight loading or XLA compilation.
 ## Architecture
 
 - **Orchestrator**: Runs the unmodified stock
-  `tunix.dist_rl.launch.nodes.orchestrator.main` (`StandardRLProgram` +
+  `tunix.deployment.nodes.orchestrator.main` (`StandardRLProgram` +
   `SequencePackedBatchAssembler` + gRPC Bulk TCP + LZ4 transport).
 - **Rollout Workers**: Run `mock_rollout.rollout_main` (`RolloutWorker` backed
   by `MockBaseSamplerImpl`), slicing deterministic `int16` MoE routing tensors
@@ -69,7 +69,7 @@ bash tunix/benchmarks/data_plane/qwen3p8_2p4t_k8s_launcher.sh start \
 For a quick local single-host CPU smoke run with the 92-layer preset:
 
 ```bash
-bash tunix/dist_rl/launch/common/launch.sh \
+bash tunix/deployment/launch/launch.sh \
   override_config_file=tunix/benchmarks/data_plane/qwen3p8_2p4t_benchmark.yaml \
   batch_size=2 \
   rl_training_config.max_steps=2 \

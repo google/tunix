@@ -23,9 +23,9 @@ import pathlib
 
 from absl.testing import absltest
 from tunix.cli import config as cli_config
-from tunix.dist_rl.launch.common import launcher_testing
-from tunix.dist_rl.launch.common import resolve_config
-from tunix.dist_rl.launch.nodes import orchestrator
+from tunix.deployment.launch import launcher_testing
+from tunix.deployment.launch import resolve_config
+from tunix.deployment.nodes import orchestrator
 
 _QWEN3 = launcher_testing.Expected(
     name="qwen3_8b",
