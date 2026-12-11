@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import math
 from typing import Any, cast
 from unittest import mock
 
@@ -531,6 +532,416 @@ class GRPOLossParityTest(parameterized.TestCase):
         logits=logits, target_ids=ids_i64, temperature=1.0
     )
     torch.testing.assert_close(out_i32, out_i64)
+
+  def test_compact_left_padded_batch_np_tombstone_and_validation(self):
+    pad_id = 0
+    prompt_ids = np.array([[0, 10, 11], [0, 0, 0], [0, 0, 20]], dtype=np.int32)
+    prompt_mask = np.array([[0, 1, 1], [0, 0, 0], [0, 0, 1]], dtype=np.int32)
+    completion_ids = np.array(
+        [[30, 31, 2], [0, 0, 0], [40, 2, 0]], dtype=np.int32
+    )
+    completion_mask = np.array(
+        [[1, 1, 1], [0, 0, 0], [1, 1, 0]], dtype=np.int32
+    )
+
+    compact_tokens, _, prompt_lens = grpo_loss.compact_left_padded_batch_np(
+        prompt_ids=prompt_ids,
+        prompt_mask=prompt_mask,
+        completion_ids=completion_ids,
+        pad_id=pad_id,
+        total_length=8,
+        completion_mask=completion_mask,
+    )
+    np.testing.assert_array_equal(prompt_lens, [2, 1, 1])
+    np.testing.assert_array_equal(compact_tokens[1], [0] * 8)
+
+    logits = torch.randn(3, 8, 5)
+    extracted = grpo_loss.extract_completion_logits(
+        logits=logits,
+        prompt_lens=torch.from_numpy(prompt_lens),
+        completion_width=3,
+    )
+    torch.testing.assert_close(extracted[1], logits[1, 0:3])
+
+    # Non-zero pad_id keeps tombstone slot 0 at pad_id instead of completion[0].
+    nz_pad_id = 7
+    nz_completion_ids = np.array(
+        [[30, 31, 2], [55, 56, 57], [40, 2, 7]], dtype=np.int32
+    )
+    nz_tokens, _, nz_prompt_lens = grpo_loss.compact_left_padded_batch_np(
+        prompt_ids=prompt_ids,
+        prompt_mask=prompt_mask,
+        completion_ids=nz_completion_ids,
+        pad_id=nz_pad_id,
+        total_length=8,
+        completion_mask=completion_mask,
+    )
+    np.testing.assert_array_equal(nz_prompt_lens, [2, 1, 1])
+    self.assertEqual(nz_tokens[1, 0], nz_pad_id)
+    np.testing.assert_array_equal(nz_tokens[1, 1:4], [55, 56, 57])
+    np.testing.assert_array_equal(nz_tokens[1, 4:], [nz_pad_id] * 4)
+
+    # Zero-width prompts clamp prompt_width to 1 and reject undersized totals.
+    empty_p = np.zeros((2, 0), dtype=np.int32)
+    empty_pm = np.zeros((2, 0), dtype=np.int32)
+    comp_zw = np.full((2, 3), 9, dtype=np.int32)
+    comp_zw_mask = np.zeros((2, 3), dtype=np.int32)
+    zw_tokens, _, zw_prompt_lens = grpo_loss.compact_left_padded_batch_np(
+        prompt_ids=empty_p,
+        prompt_mask=empty_pm,
+        completion_ids=comp_zw,
+        pad_id=nz_pad_id,
+        total_length=None,
+        completion_mask=comp_zw_mask,
+    )
+    np.testing.assert_array_equal(zw_prompt_lens, [1, 1])
+    self.assertEqual(zw_tokens.shape, (2, 4))
+    np.testing.assert_array_equal(zw_tokens[:, 0], [nz_pad_id, nz_pad_id])
+    np.testing.assert_array_equal(zw_tokens[:, 1:], comp_zw)
+
+    with self.assertRaisesRegex(ValueError, "exceeds total_length"):
+      grpo_loss.compact_left_padded_batch_np(
+          prompt_ids=empty_p,
+          prompt_mask=empty_pm,
+          completion_ids=comp_zw,
+          pad_id=nz_pad_id,
+          total_length=3,
+          completion_mask=comp_zw_mask,
+      )
+
+    # Active row with empty prompt (non-zero completion_mask) must fail.
+    bad_comp_mask = np.array([[1, 1, 1], [1, 0, 0], [1, 1, 0]], dtype=np.int32)
+    with self.assertRaisesRegex(ValueError, "prompt_len <= 0"):
+      grpo_loss.compact_left_padded_batch_np(
+          prompt_ids=prompt_ids,
+          prompt_mask=prompt_mask,
+          completion_ids=completion_ids,
+          pad_id=pad_id,
+          completion_mask=bad_comp_mask,
+      )
+
+    # completion_mask=None rejects any empty prompt.
+    with self.assertRaisesRegex(ValueError, "prompt_len <= 0"):
+      grpo_loss.compact_left_padded_batch_np(
+          prompt_ids=prompt_ids,
+          prompt_mask=prompt_mask,
+          completion_ids=completion_ids,
+          pad_id=pad_id,
+          completion_mask=None,
+      )
+
+  def test_compute_selective_log_softmax_and_entropy_parity(self):
+    logits_np = np.random.randn(2, 4, 13).astype(np.float32)
+    logits_np[0, 1, 3] = np.nan
+    logits_np[1, 2, :] = np.nan
+    ids_np = np.array([[1, 3, 5, 7], [2, 4, 6, 8]], dtype=np.int64)
+    temperature = 0.7
+
+    logits_t = torch.tensor(logits_np, requires_grad=True)
+    ids_t = torch.tensor(ids_np)
+    logps_t, entropy_t = grpo_loss.compute_selective_log_softmax_and_entropy(
+        logits_t, ids_t, temperature=temperature
+    )
+    self.assertFalse(entropy_t.requires_grad)
+
+    jax_scaled = jnp.asarray(logits_np) / temperature
+    expected_logps = np.asarray(
+        common.selective_log_softmax(jax_scaled, jnp.asarray(ids_np))
+    )
+    expected_entropy = np.asarray(
+        common.compute_entropy_from_logits(jax_scaled)
+    )
+    np.testing.assert_allclose(
+        logps_t.detach().numpy(), expected_logps, atol=1e-5, rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        entropy_t.numpy(), expected_entropy, atol=1e-5, rtol=1e-5
+    )
+
+    # Entropy is detached, so backprop on logps_t + entropy_t only
+    # differentiates logps_t.
+    logps_ref = grpo_loss.compute_selective_log_softmax(
+        logits_t, ids_t, temperature=temperature
+    )
+    (logps_t.sum() + entropy_t.sum()).backward()
+    grad_with_entropy = logits_t.grad.clone()
+    logits_t.grad.zero_()
+    logps_ref.sum().backward()
+    torch.testing.assert_close(grad_with_entropy, logits_t.grad)
+
+  def test_merge_pearson_blocks_parity_with_common(self):
+    blocks = [
+        (0, 0.0, 0.0, 0.0, 0.0, 0.0),  # empty tombstone block
+        (3, 0.999001, 0.999002, 1.2e-11, 2.0e-11, 1.8e-11),
+        (5, 0.999004, 0.999005, -0.5e-11, 3.0e-11, 2.5e-11),
+        (0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    ]
+    merged = grpo_loss._merge_pearson_blocks(np.array(blocks, dtype=np.float64))
+    got = grpo_loss._finalize_pearson_from_block(merged)
+
+    jax_metrics = [
+        common.PearsonMetric(
+            unreduced_sum=cast(
+                jax.Array, np.array([b[3], b[4], b[5]], dtype=np.float64)
+            ),
+            denominator=cast(
+                jax.Array, np.array([b[0], b[1], b[2]], dtype=np.float64)
+            ),
+            min_denom=1e-12,
+        )
+        for b in blocks
+    ]
+    expected = common.PearsonMetric.reduce(jax_metrics)
+    self.assertAlmostEqual(got, expected, places=10)
+
+    # Also verify parity against common.make_pearson_metric with float32 blocks.
+    f32_blocks = [
+        (0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        (4, 0.25, 0.30, 0.04, 0.05, 0.06),
+        (3, 0.55, 0.50, 0.02, 0.03, 0.04),
+    ]
+    got_f32 = grpo_loss._finalize_pearson_from_block(
+        grpo_loss._merge_pearson_blocks(np.array(f32_blocks, dtype=np.float64))
+    )
+    expected_f32 = common.PearsonMetric.reduce([
+        common.make_pearson_metric(
+            c_xy=jnp.array(b[3], dtype=jnp.float32),
+            c_xx=jnp.array(b[4], dtype=jnp.float32),
+            c_yy=jnp.array(b[5], dtype=jnp.float32),
+            count=jnp.array(b[0], dtype=jnp.float32),
+            mean_x=jnp.array(b[1], dtype=jnp.float32),
+            mean_y=jnp.array(b[2], dtype=jnp.float32),
+            min_denom=1e-12,
+        )
+        for b in f32_blocks
+    ])
+    self.assertAlmostEqual(got_f32, expected_f32, places=6)
+
+    # All-zero blocks -> 0.0
+    zero_merged = grpo_loss._merge_pearson_blocks(
+        np.zeros((2, 6), dtype=np.float64)
+    )
+    self.assertEqual(grpo_loss._finalize_pearson_from_block(zero_merged), 0.0)
+
+  def test_aux_metric_stats_requires_explicit_denominators(self):
+    with self.assertRaisesRegex(ValueError, "valid_token_count"):
+      grpo_loss._AuxMetricStats(
+          valid_token_sums={"rollout_corr/logp_diff_mean": torch.tensor(1.0)}
+      )
+
+    with self.assertRaisesRegex(ValueError, "active_seq_count"):
+      grpo_loss._AuxMetricStats(
+          active_seq_sums={"rollout_corr/seq_kl_mean": torch.tensor(1.0)}
+      )
+
+    # Empty sums do not require counts.
+    empty = grpo_loss._AuxMetricStats()
+    self.assertIsNone(empty.valid_token_count)
+    self.assertIsNone(empty.active_seq_count)
+
+  def test_step_metric_accumulator_multi_microbatch_and_edge_cases(self):
+    acc = grpo_loss.StepMetricAccumulator()
+    self.assertTrue(acc.is_empty)
+    with self.assertRaisesRegex(RuntimeError, "no accumulated"):
+      acc.reduce(device=torch.device("cpu"))
+
+    out1 = algorithm_config.PolicyLossOutput(
+        loss_sum=torch.tensor(4.0),
+        denominator=torch.tensor(2.0),
+        metrics={"pg_clipfrac": torch.tensor(1.0)},
+        token_denom=torch.tensor(5.0),
+    )
+    with self.assertRaisesRegex(ValueError, "entropy_sum and entropy_denom"):
+      acc.add(out1, entropy_sum=torch.tensor(1.0), entropy_denom=None)
+    with self.assertRaisesRegex(ValueError, "entropy_sum and entropy_denom"):
+      acc.add(out1, entropy_sum=None, entropy_denom=torch.tensor(1.0))
+    self.assertTrue(acc.is_empty)
+
+    b1 = (4, 0.25, 0.30, 0.04, 0.05, 0.06)
+    b2 = (3, 0.55, 0.50, 0.02, 0.03, 0.04)
+    aux1 = grpo_loss._AuxMetricStats(
+        valid_token_count=torch.tensor(4.0),
+        valid_token_sums={"v_mean": torch.tensor(8.0)},
+        active_seq_count=torch.tensor(2.0),
+        active_seq_sums={"s_mean": torch.tensor(3.0)},
+        max_metrics={"mx": torch.tensor(2.0)},
+        min_metrics={"mn": torch.tensor(0.9)},
+        pearson_blocks={"p": torch.tensor(b1, dtype=torch.float32)},
+    )
+    out2 = algorithm_config.PolicyLossOutput(
+        loss_sum=torch.tensor(6.0),
+        denominator=torch.tensor(3.0),
+        metrics={"pg_clipfrac": torch.tensor(3.0)},
+        token_denom=torch.tensor(3.0),
+    )
+    aux2 = grpo_loss._AuxMetricStats(
+        valid_token_count=torch.tensor(6.0),
+        valid_token_sums={"v_mean": torch.tensor(12.0)},
+        active_seq_count=torch.tensor(3.0),
+        active_seq_sums={"s_mean": torch.tensor(7.0)},
+        max_metrics={"mx": torch.tensor(5.0)},
+        min_metrics={"mn": torch.tensor(0.4)},
+        pearson_blocks={"p": torch.tensor(b2, dtype=torch.bfloat16)},
+    )
+    # 3rd microbatch tests decreasing max (5 -> 3), increasing min (0.4 ->
+    # +inf), mixed dtype/float64 blocks, and NaN/-inf preservation in min.
+    out3 = algorithm_config.PolicyLossOutput(
+        loss_sum=torch.tensor(0.0),
+        denominator=torch.tensor(0.0),
+        metrics={"pg_clipfrac": torch.tensor(0.0)},
+        token_denom=None,
+    )
+    aux3 = grpo_loss._AuxMetricStats(
+        max_metrics={"mx": torch.tensor(3.0)},
+        min_metrics={
+            "mn": torch.tensor(float("inf")),
+            "nan_min": torch.tensor(float("nan")),
+            "neginf_min": torch.tensor(float("-inf")),
+        },
+        pearson_blocks={"p": torch.zeros((6,), dtype=torch.float64)},
+    )
+
+    # Bad shapes fail before mutating empty or populated accumulator state.
+    with self.assertRaisesRegex(ValueError, "0D scalar"):
+      acc.add(
+          algorithm_config.PolicyLossOutput(
+              loss_sum=torch.tensor(1.0),
+              denominator=torch.tensor(1.0),
+              metrics={"bad": torch.zeros((2,))},
+          )
+      )
+    self.assertTrue(acc.is_empty)
+
+    acc.add(
+        out1,
+        entropy_sum=torch.tensor(6.0),
+        entropy_denom=torch.tensor(3.0),
+        aux_stats=aux1,
+    )
+    self.assertFalse(acc.is_empty)
+    with self.assertRaisesRegex(ValueError, r"shape \(6,\)"):
+      acc.add(
+          out2,
+          aux_stats=grpo_loss._AuxMetricStats(
+              pearson_blocks={"bad_p": torch.zeros((5,))}
+          ),
+      )
+
+    acc.add(
+        out2,
+        entropy_sum=torch.tensor(4.0),
+        entropy_denom=torch.tensor(2.0),
+        aux_stats=aux2,
+    )
+    acc.add(out3, token_denom=None, aux_stats=aux3)
+    loss_sum, denom, metrics = acc.reduce(device=torch.device("cpu"))
+    self.assertAlmostEqual(loss_sum, 10.0)
+    self.assertAlmostEqual(denom, 5.0)
+    # token_denom sum = 5 + 3 + 1 (None fallback) = 9.0.
+    self.assertAlmostEqual(metrics["pg_clipfrac"], 4.0 / 9.0)
+    self.assertAlmostEqual(metrics["v_mean"], 20.0 / 10.0)
+    self.assertAlmostEqual(metrics["s_mean"], 10.0 / 5.0)
+    self.assertAlmostEqual(metrics["mx"], 5.0)
+    self.assertAlmostEqual(metrics["mn"], 0.4)
+    self.assertTrue(math.isnan(metrics["nan_min"]))
+    self.assertEqual(metrics["neginf_min"], float("-inf"))
+    self.assertAlmostEqual(metrics["entropy"], 10.0 / 5.0)
+    b2_bf16 = tuple(
+        torch.tensor(b2, dtype=torch.bfloat16).to(torch.float32).tolist()
+    )
+    expected_pearson = common.PearsonMetric.reduce([
+        common.make_pearson_metric(
+            c_xy=jnp.array(b[3], dtype=jnp.float32),
+            c_xx=jnp.array(b[4], dtype=jnp.float32),
+            c_yy=jnp.array(b[5], dtype=jnp.float32),
+            count=jnp.array(b[0], dtype=jnp.float32),
+            mean_x=jnp.array(b[1], dtype=jnp.float32),
+            mean_y=jnp.array(b[2], dtype=jnp.float32),
+            min_denom=1e-12,
+        )
+        for b in (b1, b2_bf16)
+    ])
+    self.assertAlmostEqual(metrics["p"], expected_pearson, places=5)
+
+    acc.reset()
+    self.assertTrue(acc.is_empty)
+    with self.assertRaisesRegex(RuntimeError, "no accumulated"):
+      acc.reduce(device=torch.device("cpu"))
+
+    # All-+inf min_metrics -> 0.0, and custom "entropy" is preserved via
+    # setdefault.
+    acc.add(
+        algorithm_config.PolicyLossOutput(
+            loss_sum=torch.tensor(1.0),
+            denominator=torch.tensor(1.0),
+            metrics={"entropy": torch.tensor(12.0)},
+            token_denom=torch.tensor(4.0),
+        ),
+        entropy_sum=torch.tensor(2.0),
+        entropy_denom=torch.tensor(2.0),
+        aux_stats=grpo_loss._AuxMetricStats(
+            min_metrics={"empty_min": torch.tensor(float("inf"))}
+        ),
+    )
+    _, _, custom_metrics = acc.reduce(device=torch.device("cpu"))
+    self.assertEqual(custom_metrics["empty_min"], 0.0)
+    self.assertAlmostEqual(custom_metrics["entropy"], 3.0)
+
+  def test_step_metric_accumulator_custom_scalar_metrics_reduce_by_token_denom(
+      self,
+  ):
+    acc = grpo_loss.StepMetricAccumulator()
+    custom_out = algorithm_config.PolicyLossOutput(
+        loss_sum=torch.tensor(2.0),
+        denominator=torch.tensor(1.0),
+        metrics={
+            "rollout_corr/logp_diff_mean": torch.tensor(2.0),
+            "rollout_corr/probs_pearson_corr": torch.tensor(3.0),
+            "rollout_corr/is_weight_max": torch.tensor(8.0),
+        },
+        token_denom=torch.tensor(4.0),
+    )
+    acc.add(custom_out)
+    _, _, metrics = acc.reduce(device=torch.device("cpu"))
+    self.assertAlmostEqual(metrics["rollout_corr/logp_diff_mean"], 0.5)
+    self.assertAlmostEqual(metrics["rollout_corr/probs_pearson_corr"], 0.75)
+    self.assertAlmostEqual(metrics["rollout_corr/is_weight_max"], 2.0)
+
+  def test_compute_selective_log_softmax_and_entropy_chunked_parity(self):
+    torch.manual_seed(7)
+    logits = torch.randn((2, 300, 17), dtype=torch.float32, requires_grad=True)
+    ref_logits = logits.detach().clone().requires_grad_(True)
+    target_ids = torch.randint(0, 17, (2, 300), dtype=torch.int32)
+    temperature = 0.7
+
+    logps, entropy = grpo_loss.compute_selective_log_softmax_and_entropy(
+        logits, target_ids, temperature=temperature
+    )
+    ref_scaled = ref_logits / temperature
+    ref_log_probs = torch.nn.functional.log_softmax(ref_scaled, dim=-1)
+    ref_logps = torch.gather(
+        ref_log_probs, dim=-1, index=target_ids.to(torch.int64).unsqueeze(-1)
+    ).squeeze(-1)
+    ref_entropy = -torch.sum(torch.exp(ref_log_probs) * ref_log_probs, dim=-1)
+
+    torch.testing.assert_close(logps, ref_logps, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(entropy, ref_entropy, atol=1e-5, rtol=1e-5)
+    self.assertFalse(entropy.requires_grad)
+
+    logps.sum().backward()
+    ref_logps.sum().backward()
+    assert logits.grad is not None and ref_logits.grad is not None
+    torch.testing.assert_close(
+        logits.grad, ref_logits.grad, atol=1e-5, rtol=1e-5
+    )
+
+    empty_logits = torch.randn((2, 0, 17), dtype=torch.float32)
+    empty_targets = torch.zeros((2, 0), dtype=torch.int32)
+    e_logps, e_ent = grpo_loss.compute_selective_log_softmax_and_entropy(
+        empty_logits, empty_targets, temperature=1.0
+    )
+    self.assertEqual(e_logps.shape, (2, 0))
+    self.assertEqual(e_ent.shape, (2, 0))
 
 
 if __name__ == "__main__":

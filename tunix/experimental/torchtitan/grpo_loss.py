@@ -16,13 +16,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import dataclasses
+import math
 import threading
 from typing import Any, TypeAlias, TypeVar, overload
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from tunix.rl.algo import algorithm_config
 
 AnyLossPluginT = TypeVar("AnyLossPluginT")
@@ -147,12 +149,567 @@ def list_torch_policy_losses() -> list[str]:
     return sorted(_TORCH_POLICY_LOSS_REGISTRY)
 
 
+def _merge_pearson_blocks(blocks: np.ndarray) -> np.ndarray:
+  """Merges `(M, 6)` float64 Pearson stat blocks using Chan's parallel formula.
+
+  Args:
+    blocks: Array of shape `(M, 6)` with rows `[n, mean_x, mean_y, c_xy, c_xx,
+      c_yy]`.
+
+  Returns:
+    Merged `(6,)` float64 vector `[total_n, mean_x, mean_y, c_xy, c_xx, c_yy]`.
+  """
+  arr = np.asarray(blocks, dtype=np.float64)
+  if arr.ndim == 1:
+    arr = arr[None, :]
+  if arr.ndim != 2 or arr.shape[1] != 6:
+    raise ValueError(
+        f"_merge_pearson_blocks expects shape (M, 6), got {arr.shape}."
+    )
+  if arr.shape[0] == 0:
+    return np.zeros(6, dtype=np.float64)
+
+  ns = arr[:, 0]
+  mean_xs = arr[:, 1]
+  mean_ys = arr[:, 2]
+  total_n = float(np.sum(ns))
+  if total_n <= 0.0:
+    return np.zeros(6, dtype=np.float64)
+
+  idx = int(np.argmax(ns > 0))
+  sx = mean_xs - mean_xs[idx]
+  sy = mean_ys - mean_ys[idx]
+  mean_sx = float(np.sum(ns * sx)) / total_n
+  mean_sy = float(np.sum(ns * sy)) / total_n
+  dx = sx - mean_sx
+  dy = sy - mean_sy
+  c_xy = float(np.sum(arr[:, 3] + ns * dx * dy))
+  c_xx = float(np.sum(arr[:, 4] + ns * dx * dx))
+  c_yy = float(np.sum(arr[:, 5] + ns * dy * dy))
+  return np.array(
+      [
+          total_n,
+          mean_xs[idx] + mean_sx,
+          mean_ys[idx] + mean_sy,
+          c_xy,
+          c_xx,
+          c_yy,
+      ],
+      dtype=np.float64,
+  )
+
+
+def _finalize_pearson_from_block(
+    block: np.ndarray, min_denom: float = 1e-12
+) -> float:
+  """Computes scalar Pearson correlation from a merged `(6,)` stat block."""
+  total_n, _, _, c_xy, c_xx, c_yy = block
+  denom = max(math.sqrt(max(float(c_xx * c_yy), 0.0)), min_denom)
+  if total_n <= 0.0 or denom == 0.0:
+    return 0.0
+  return float(c_xy / denom)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _AuxMetricStats:
+  """Package-internal auxiliary metrics and explicit denominators for a batch."""
+
+  valid_token_count: torch.Tensor | None = None
+  valid_token_sums: Mapping[str, torch.Tensor] = dataclasses.field(
+      default_factory=dict
+  )
+  active_seq_count: torch.Tensor | None = None
+  active_seq_sums: Mapping[str, torch.Tensor] = dataclasses.field(
+      default_factory=dict
+  )
+  max_metrics: Mapping[str, torch.Tensor] = dataclasses.field(
+      default_factory=dict
+  )
+  min_metrics: Mapping[str, torch.Tensor] = dataclasses.field(
+      default_factory=dict
+  )
+  pearson_blocks: Mapping[str, torch.Tensor] = dataclasses.field(
+      default_factory=dict
+  )
+
+  def __post_init__(self) -> None:
+    if self.valid_token_sums and self.valid_token_count is None:
+      raise ValueError(
+          "_AuxMetricStats.valid_token_count is required when"
+          " valid_token_sums is non-empty."
+      )
+    if self.active_seq_sums and self.active_seq_count is None:
+      raise ValueError(
+          "_AuxMetricStats.active_seq_count is required when"
+          " active_seq_sums is non-empty."
+      )
+
+
+def _require_scalar_tensor(name: str, val: torch.Tensor) -> None:
+  if val.ndim != 0:
+    raise ValueError(
+        f"{name} must be a 0D scalar torch.Tensor, got shape"
+        f" {tuple(val.shape)}."
+    )
+
+
+def _require_scalar_dict(
+    prefix: str, items: Mapping[str, torch.Tensor]
+) -> None:
+  for k, v in items.items():
+    _require_scalar_tensor(f"{prefix}[{k!r}]", v)
+
+
+def _accumulate_scalar(
+    acc: torch.Tensor | None, val: torch.Tensor
+) -> torch.Tensor:
+  v_det = val.detach().to(dtype=torch.float32)
+  if acc is None:
+    return v_det.clone()
+  acc += v_det
+  return acc
+
+
+def _accumulate_sum_dict(
+    bucket: dict[str, torch.Tensor], items: Mapping[str, torch.Tensor]
+) -> None:
+  for k, v in items.items():
+    v_det = v.detach().to(dtype=torch.float32)
+    if k not in bucket:
+      bucket[k] = v_det.clone()
+    else:
+      bucket[k] += v_det
+
+
+class StepMetricAccumulator:
+  """Accumulates microbatch metrics and reduces them across data-parallel ranks."""
+
+  def __init__(self) -> None:
+    self._loss_sum: torch.Tensor | None = None
+    self._denom: torch.Tensor | None = None
+    self._token_denom: torch.Tensor | None = None
+    self._entropy_sum: torch.Tensor | None = None
+    self._entropy_denom: torch.Tensor | None = None
+    self._valid_token_count: torch.Tensor | None = None
+    self._active_seq_count: torch.Tensor | None = None
+    self._token_metric_sums: dict[str, torch.Tensor] = {}
+    self._valid_token_metric_sums: dict[str, torch.Tensor] = {}
+    self._active_seq_metric_sums: dict[str, torch.Tensor] = {}
+    self._metric_maxs: dict[str, torch.Tensor] = {}
+    self._metric_mins: dict[str, torch.Tensor] = {}
+    self._metric_pearsons: dict[str, list[torch.Tensor]] = {}
+
+  @property
+  def is_empty(self) -> bool:
+    return self._loss_sum is None
+
+  def _validate_add_inputs(
+      self,
+      loss_out: algorithm_config.PolicyLossOutput[torch.Tensor],
+      resolved_token_denom: torch.Tensor,
+      entropy_sum: torch.Tensor | None,
+      entropy_denom: torch.Tensor | None,
+      aux_stats: _AuxMetricStats | None,
+  ) -> None:
+    """Validates all incoming tensor shapes before mutating accumulator state."""
+    _require_scalar_tensor("PolicyLossOutput.loss_sum", loss_out.loss_sum)
+    _require_scalar_tensor("PolicyLossOutput.denominator", loss_out.denominator)
+    _require_scalar_tensor("token_denom", resolved_token_denom)
+    if entropy_sum is not None and entropy_denom is not None:
+      _require_scalar_tensor("entropy_sum", entropy_sum)
+      _require_scalar_tensor("entropy_denom", entropy_denom)
+    _require_scalar_dict("PolicyLossOutput.metrics", loss_out.metrics)
+
+    if aux_stats is None:
+      return
+    if aux_stats.valid_token_count is not None:
+      _require_scalar_tensor(
+          "_AuxMetricStats.valid_token_count", aux_stats.valid_token_count
+      )
+    if aux_stats.active_seq_count is not None:
+      _require_scalar_tensor(
+          "_AuxMetricStats.active_seq_count", aux_stats.active_seq_count
+      )
+    _require_scalar_dict(
+        "_AuxMetricStats.valid_token_sums", aux_stats.valid_token_sums
+    )
+    _require_scalar_dict(
+        "_AuxMetricStats.active_seq_sums", aux_stats.active_seq_sums
+    )
+    _require_scalar_dict("_AuxMetricStats.max_metrics", aux_stats.max_metrics)
+    _require_scalar_dict("_AuxMetricStats.min_metrics", aux_stats.min_metrics)
+    for k, v in aux_stats.pearson_blocks.items():
+      if v.shape != (6,):
+        raise ValueError(
+            f"_AuxMetricStats.pearson_blocks[{k!r}] must have shape (6,), got"
+            f" {tuple(v.shape)}."
+        )
+
+  def add(
+      self,
+      loss_out: algorithm_config.PolicyLossOutput[torch.Tensor],
+      *,
+      token_denom: torch.Tensor | None = None,
+      entropy_sum: torch.Tensor | None = None,
+      entropy_denom: torch.Tensor | None = None,
+      aux_stats: _AuxMetricStats | None = None,
+  ) -> None:
+    """Accumulates one microbatch's detached loss and metric tensors."""
+    if (entropy_sum is None) != (entropy_denom is None):
+      raise ValueError(
+          "entropy_sum and entropy_denom must either both be provided or both"
+          " be None."
+      )
+
+    if token_denom is not None:
+      resolved_token_denom = token_denom
+    elif loss_out.token_denom is not None:
+      resolved_token_denom = loss_out.token_denom
+    else:
+      resolved_token_denom = torch.tensor(
+          1.0, dtype=torch.float32, device=loss_out.loss_sum.device
+      )
+
+    self._validate_add_inputs(
+        loss_out, resolved_token_denom, entropy_sum, entropy_denom, aux_stats
+    )
+
+    self._loss_sum = _accumulate_scalar(self._loss_sum, loss_out.loss_sum)
+    self._denom = _accumulate_scalar(self._denom, loss_out.denominator)
+    self._token_denom = _accumulate_scalar(
+        self._token_denom, resolved_token_denom
+    )
+
+    if entropy_sum is not None and entropy_denom is not None:
+      self._entropy_sum = _accumulate_scalar(self._entropy_sum, entropy_sum)
+      self._entropy_denom = _accumulate_scalar(
+          self._entropy_denom, entropy_denom
+      )
+
+    _accumulate_sum_dict(self._token_metric_sums, loss_out.metrics)
+
+    if aux_stats is None:
+      return
+
+    if aux_stats.valid_token_count is not None:
+      self._valid_token_count = _accumulate_scalar(
+          self._valid_token_count, aux_stats.valid_token_count
+      )
+    if aux_stats.active_seq_count is not None:
+      self._active_seq_count = _accumulate_scalar(
+          self._active_seq_count, aux_stats.active_seq_count
+      )
+    _accumulate_sum_dict(
+        self._valid_token_metric_sums, aux_stats.valid_token_sums
+    )
+    _accumulate_sum_dict(
+        self._active_seq_metric_sums, aux_stats.active_seq_sums
+    )
+
+    for k, v in aux_stats.max_metrics.items():
+      v_det = v.detach().to(dtype=torch.float32)
+      if k not in self._metric_maxs:
+        self._metric_maxs[k] = v_det.clone()
+      else:
+        self._metric_maxs[k] = torch.maximum(self._metric_maxs[k], v_det)
+
+    for k, v in aux_stats.min_metrics.items():
+      v_det = v.detach().to(dtype=torch.float32)
+      if k not in self._metric_mins:
+        self._metric_mins[k] = v_det.clone()
+      else:
+        self._metric_mins[k] = torch.minimum(self._metric_mins[k], v_det)
+
+    for k, v in aux_stats.pearson_blocks.items():
+      if k not in self._metric_pearsons:
+        self._metric_pearsons[k] = []
+      self._metric_pearsons[k].append(v.detach())
+
+  def _reduce_sum_metrics(
+      self,
+      *,
+      device: torch.device,
+      dp_group: dist.ProcessGroup | None,
+      is_distributed: bool,
+  ) -> tuple[float, float, dict[str, float]]:
+    """Reduces accumulated loss, token denom, and sum-weighted metrics."""
+    assert self._loss_sum is not None
+    assert self._denom is not None
+    assert self._token_denom is not None
+
+    has_entropy = self._entropy_sum is not None
+    has_valid_token_count = self._valid_token_count is not None
+    has_active_seq_count = self._active_seq_count is not None
+    token_sum_keys = sorted(self._token_metric_sums.keys())
+    valid_token_sum_keys = sorted(self._valid_token_metric_sums.keys())
+    active_seq_sum_keys = sorted(self._active_seq_metric_sums.keys())
+
+    sum_tensors: list[torch.Tensor] = [
+        self._loss_sum,
+        self._denom,
+        self._token_denom,
+    ]
+    if has_entropy:
+      assert self._entropy_sum is not None
+      assert self._entropy_denom is not None
+      sum_tensors.extend((self._entropy_sum, self._entropy_denom))
+    if has_valid_token_count:
+      assert self._valid_token_count is not None
+      sum_tensors.append(self._valid_token_count)
+    if has_active_seq_count:
+      assert self._active_seq_count is not None
+      sum_tensors.append(self._active_seq_count)
+    sum_tensors.extend(self._token_metric_sums[k] for k in token_sum_keys)
+    sum_tensors.extend(
+        self._valid_token_metric_sums[k] for k in valid_token_sum_keys
+    )
+    sum_tensors.extend(
+        self._active_seq_metric_sums[k] for k in active_seq_sum_keys
+    )
+
+    sum_stats = torch.stack(
+        [t.to(dtype=torch.float32, device=device) for t in sum_tensors]
+    )
+    if is_distributed:
+      dist.all_reduce(sum_stats, op=dist.ReduceOp.SUM, group=dp_group)
+
+    sum_list = sum_stats.tolist()
+    global_loss_sum = sum_list[0]
+    global_denom = sum_list[1]
+    global_token_denom = sum_list[2]
+    offset = 3
+
+    global_entropy_sum: float | None = None
+    global_entropy_denom: float | None = None
+    if has_entropy:
+      global_entropy_sum = sum_list[offset]
+      global_entropy_denom = sum_list[offset + 1]
+      offset += 2
+
+    global_valid_token_count: float | None = None
+    if has_valid_token_count:
+      global_valid_token_count = sum_list[offset]
+      offset += 1
+
+    global_active_seq_count: float | None = None
+    if has_active_seq_count:
+      global_active_seq_count = sum_list[offset]
+      offset += 1
+
+    n_tok = len(token_sum_keys)
+    n_vt = len(valid_token_sum_keys)
+    n_as = len(active_seq_sum_keys)
+    token_sums = sum_list[offset : offset + n_tok]
+    offset += n_tok
+    valid_token_sums = sum_list[offset : offset + n_vt]
+    offset += n_vt
+    active_seq_sums = sum_list[offset : offset + n_as]
+
+    token_d = max(global_token_denom, 1.0)
+    metrics: dict[str, float] = {
+        k: val / token_d for k, val in zip(token_sum_keys, token_sums)
+    }
+
+    if valid_token_sum_keys:
+      assert global_valid_token_count is not None
+      valid_token_d = max(global_valid_token_count, 1.0)
+      for k, val in zip(valid_token_sum_keys, valid_token_sums):
+        metrics[k] = val / valid_token_d
+
+    if active_seq_sum_keys:
+      assert global_active_seq_count is not None
+      active_seq_d = max(global_active_seq_count, 1.0)
+      for k, val in zip(active_seq_sum_keys, active_seq_sums):
+        metrics[k] = val / active_seq_d
+
+    if global_entropy_sum is not None and global_entropy_denom is not None:
+      metrics.setdefault(
+          "entropy", global_entropy_sum / max(global_entropy_denom, 1.0)
+      )
+
+    return global_loss_sum, global_denom, metrics
+
+  def _reduce_extrema_metrics(
+      self,
+      *,
+      device: torch.device,
+      dp_group: dist.ProcessGroup | None,
+      is_distributed: bool,
+  ) -> dict[str, float]:
+    """Reduces accumulated min and max metrics across ranks."""
+    metrics: dict[str, float] = {}
+    max_keys = sorted(self._metric_maxs.keys())
+    if max_keys:
+      max_stats = torch.stack(
+          [
+              self._metric_maxs[k].to(dtype=torch.float32, device=device)
+              for k in max_keys
+          ]
+      )
+      if is_distributed:
+        dist.all_reduce(max_stats, op=dist.ReduceOp.MAX, group=dp_group)
+      for k, val in zip(max_keys, max_stats.tolist()):
+        metrics[k] = val
+
+    min_keys = sorted(self._metric_mins.keys())
+    if min_keys:
+      min_stats = torch.stack(
+          [
+              self._metric_mins[k].to(dtype=torch.float32, device=device)
+              for k in min_keys
+          ]
+      )
+      if is_distributed:
+        dist.all_reduce(min_stats, op=dist.ReduceOp.MIN, group=dp_group)
+      for k, val in zip(min_keys, min_stats.tolist()):
+        metrics[k] = 0.0 if (math.isinf(val) and val > 0.0) else val
+    return metrics
+
+  def _reduce_pearson_metrics(
+      self,
+      *,
+      device: torch.device,
+      dp_group: dist.ProcessGroup | None,
+      is_distributed: bool,
+  ) -> dict[str, float]:
+    """Reduces accumulated Pearson sufficient-statistic blocks across ranks."""
+    pearson_keys = sorted(self._metric_pearsons.keys())
+    if not pearson_keys:
+      return {}
+
+    local_merged_rows = [
+        _merge_pearson_blocks(
+            torch.stack(
+                [
+                    t.detach().cpu().to(dtype=torch.float64)
+                    for t in self._metric_pearsons[k]
+                ]
+            ).numpy()
+        )
+        for k in pearson_keys
+    ]
+    local_pearson_np = np.stack(local_merged_rows, axis=0)
+    if not is_distributed:
+      return {
+          k: _finalize_pearson_from_block(local_pearson_np[idx])
+          for idx, k in enumerate(pearson_keys)
+      }
+
+    assert dp_group is not None
+    world_size = dist.get_world_size(dp_group)
+    local_pearson_i32 = np.ascontiguousarray(
+        local_pearson_np, dtype=np.float64
+    ).view(np.int32)
+    local_pearson_t = torch.from_numpy(local_pearson_i32).to(device=device)
+    gathered_pearsons = [
+        torch.empty_like(local_pearson_t) for _ in range(world_size)
+    ]
+    dist.all_gather(gathered_pearsons, local_pearson_t, group=dp_group)
+    gathered_np = np.stack(
+        [
+            np.ascontiguousarray(g.cpu().numpy(), dtype=np.int32).view(
+                np.float64
+            )
+            for g in gathered_pearsons
+        ],
+        axis=0,
+    )
+    return {
+        k: _finalize_pearson_from_block(
+            _merge_pearson_blocks(gathered_np[:, idx, :])
+        )
+        for idx, k in enumerate(pearson_keys)
+    }
+
+  def reduce(
+      self,
+      *,
+      device: torch.device,
+      dp_group: dist.ProcessGroup | None = None,
+  ) -> tuple[float, float, dict[str, float]]:
+    """Reduces accumulated tensors across `dp_group` and returns host floats."""
+    if self.is_empty:
+      raise RuntimeError(
+          "StepMetricAccumulator.reduce called with no accumulated"
+          " microbatches."
+      )
+
+    is_distributed = dp_group is not None and dist.get_world_size(dp_group) > 1
+    global_loss_sum, global_denom, metrics = self._reduce_sum_metrics(
+        device=device, dp_group=dp_group, is_distributed=is_distributed
+    )
+    metrics.update(
+        self._reduce_extrema_metrics(
+            device=device, dp_group=dp_group, is_distributed=is_distributed
+        )
+    )
+    metrics.update(
+        self._reduce_pearson_metrics(
+            device=device, dp_group=dp_group, is_distributed=is_distributed
+        )
+    )
+    return global_loss_sum, global_denom, metrics
+
+  def reset(self) -> None:
+    """Clears all accumulated microbatch state for the next optimizer step."""
+    self._loss_sum = None
+    self._denom = None
+    self._token_denom = None
+    self._entropy_sum = None
+    self._entropy_denom = None
+    self._valid_token_count = None
+    self._active_seq_count = None
+    self._token_metric_sums.clear()
+    self._valid_token_metric_sums.clear()
+    self._active_seq_metric_sums.clear()
+    self._metric_maxs.clear()
+    self._metric_mins.clear()
+    self._metric_pearsons.clear()
+
+
+def validate_active_prompts(
+    prompt_mask: np.ndarray,
+    completion_mask: np.ndarray | None = None,
+) -> np.ndarray:
+  """Validates prompt lengths and returns effective prompt lengths for compaction.
+
+  When `completion_mask` is provided, all-zero `FAILED` tombstone rows
+  (`prompt_len <= 0` and no non-zero completion tokens) are tolerated and given
+  effective length `1` so slot `0` stays padded during static gather.
+
+  Args:
+    prompt_mask: `[B, P]` mask with > 0 for valid prompt tokens.
+    completion_mask: Optional `[B, R]` mask with > 0 for valid completion
+      tokens.
+
+  Returns:
+    `[B]` int64 array of effective prompt lengths (`>= 1`).
+  """
+  prompt_lens = (prompt_mask > 0).sum(axis=1).astype(np.int64)
+  if completion_mask is None:
+    if np.any(prompt_lens <= 0):
+      raise ValueError(
+          "Every RL prompt must have >= 1 valid token; found row with"
+          " prompt_len <= 0."
+      )
+    return prompt_lens
+
+  has_completion = (completion_mask > 0).any(axis=1)
+  if np.any((prompt_lens <= 0) & has_completion):
+    raise ValueError(
+        "Every active RL prompt must have >= 1 valid token; found row with"
+        " prompt_len <= 0 and non-zero completion_mask."
+    )
+  return np.maximum(prompt_lens, 1)
+
+
 def compact_left_padded_batch_np(
     prompt_ids: np.ndarray,
     prompt_mask: np.ndarray,
     completion_ids: np.ndarray,
     pad_id: int,
     total_length: int | None = None,
+    completion_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
   """Compacts left-padded prompt + right-padded completion into right-padded stream.
 
@@ -164,26 +721,28 @@ def compact_left_padded_batch_np(
     completion_ids: [B, R] completion token IDs.
     pad_id: Pad token identifier.
     total_length: Optional total padded sequence length.
+    completion_mask: Optional [B, R] mask used to tolerate FAILED tombstones.
 
   Returns:
     compact_tokens: [B, L] right-padded concatenated sequence tokens.
     positions: [B, L] causal sequential positions.
-    prompt_lens: [B] valid prompt length P_i per row.
+    prompt_lens: [B] valid prompt length P_i per row (1 for tombstones).
   """
   batch_size, prompt_width = prompt_ids.shape
   _, completion_width = completion_ids.shape
   eff_total = (
       total_length
       if total_length is not None
-      else (prompt_width + completion_width)
+      else (max(prompt_width, 1) + completion_width)
   )
 
   valid_prompt_mask = prompt_mask > 0
-  prompt_lens = valid_prompt_mask.sum(axis=1).astype(np.int64)
-  if np.any(prompt_lens <= 0):
+  prompt_lens = validate_active_prompts(prompt_mask, completion_mask)
+  if np.any(prompt_lens + completion_width > eff_total):
     raise ValueError(
-        "Every RL prompt must have >= 1 valid token; found row with prompt_len"
-        " <= 0."
+        f"Compacted sequence length exceeds total_length={eff_total}:"
+        f" max_prompt_len={int(prompt_lens.max())},"
+        f" completion_width={completion_width}."
     )
 
   compact_tokens = np.full(
@@ -231,6 +790,20 @@ def extract_completion_logits(
   return torch.gather(logits, dim=1, index=gather_idx)
 
 
+def _prepare_logits_f32(
+    logits: torch.Tensor, temperature: float
+) -> torch.Tensor:
+  """Scales logits by temperature in float32, clamping and replacing NaNs."""
+  logits_f32 = logits.to(torch.float32)
+  if temperature != 1.0 and temperature > 0:
+    logits_f32 = logits_f32 / temperature
+  return torch.where(
+      torch.isnan(logits_f32),
+      torch.tensor(-1e9, dtype=torch.float32, device=logits_f32.device),
+      torch.clamp(logits_f32, min=-1e9, max=1e9),
+  )
+
+
 def compute_selective_log_softmax(
     logits: torch.Tensor,
     target_ids: torch.Tensor,
@@ -251,22 +824,103 @@ def compute_selective_log_softmax(
   Returns:
     [B, R] log probabilities.
   """
-  logits_f32 = logits.to(torch.float32)
-  if temperature != 1.0 and temperature > 0:
-    logits_f32 = logits_f32 / temperature
-
-  logits_f32 = torch.where(
-      torch.isnan(logits_f32),
-      torch.tensor(-1e9, dtype=torch.float32, device=logits_f32.device),
-      torch.clamp(logits_f32, min=-1e9, max=1e9),
-  )
-
+  logits_f32 = _prepare_logits_f32(logits, temperature)
   target_ids_expanded = target_ids.to(torch.int64).unsqueeze(-1)
   target_logits = torch.gather(
       logits_f32, dim=-1, index=target_ids_expanded
   ).squeeze(-1)
   normalizer = torch.logsumexp(logits_f32, dim=-1)
   return target_logits - normalizer
+
+
+def compute_selective_log_softmax_and_entropy(
+    logits: torch.Tensor,
+    target_ids: torch.Tensor,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Computes selective log probabilities and detached per-token entropy.
+
+  Matches Tunix `selective_log_softmax` and `common.compute_entropy_from_logits`
+  without retaining extra autograd graph state for entropy.
+
+  Args:
+    logits: [B, R, V] logits.
+    target_ids: [B, R] target token IDs.
+    temperature: Scaling temperature.
+
+  Returns:
+    Tuple `(logps, entropy)` both of shape `[B, R]` in float32.
+  """
+  logits_f32 = _prepare_logits_f32(logits, temperature)
+  target_ids_expanded = target_ids.to(torch.int64).unsqueeze(-1)
+  target_logits = torch.gather(
+      logits_f32, dim=-1, index=target_ids_expanded
+  ).squeeze(-1)
+  normalizer = torch.logsumexp(logits_f32, dim=-1)
+  logps = target_logits - normalizer
+  with torch.no_grad():
+    logits_d = logits_f32.detach()
+    comp_len = logits_d.shape[1]
+    if comp_len == 0:
+      entropy = torch.zeros(
+          (logits_d.shape[0], 0), dtype=torch.float32, device=logits_d.device
+      )
+    else:
+      chunk_size = 256
+      ent_chunks: list[torch.Tensor] = []
+      for start in range(0, comp_len, chunk_size):
+        end = start + chunk_size
+        # Compute log_softmax per chunk rather than subtracting `normalizer`
+        # so clamped all-NaN `-1e9` rows do not suffer float32 cancellation
+        # (`-1e9 + log(V) == -1e9`), while bounding peak HBM by chunk size.
+        log_probs = torch.nn.functional.log_softmax(
+            logits_d[:, start:end, :], dim=-1
+        )
+        probs = log_probs.exp()
+        probs.mul_(log_probs)
+        ent_chunks.append(-torch.sum(probs, dim=-1))
+      entropy = (
+          ent_chunks[0]
+          if len(ent_chunks) == 1
+          else torch.cat(ent_chunks, dim=1)
+      )
+  return logps, entropy
+
+
+def aggregate_per_token_metric(
+    values: torch.Tensor,
+    completion_mask: torch.Tensor,
+    loss_agg_mode: str,
+    active_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Aggregates a `[B, R]` per-token tensor into `(unreduced_sum, denominator)`.
+
+  Args:
+    values: `[B, R]` per-token values.
+    completion_mask: `[B, R]` completion mask.
+    loss_agg_mode: `"token-mean"` or `"sequence-mean-token-mean"`.
+    active_mask: Optional `[B, R]` boolean mask overriding `completion_mask > 0`
+      for value masking while keeping `completion_mask` for sequence lengths.
+
+  Returns:
+    Tuple `(unreduced_sum, denominator)` matching
+    `common.aggregate_loss(...)`.
+  """
+  mask = active_mask if active_mask is not None else (completion_mask > 0)
+  zero = torch.tensor(0.0, dtype=torch.float32, device=values.device)
+  masked_values = torch.where(mask, values.to(torch.float32), zero)
+  if loss_agg_mode == "token-mean":
+    return (
+        torch.sum(masked_values),
+        torch.sum(completion_mask.to(torch.float32)),
+    )
+  if loss_agg_mode == "sequence-mean-token-mean":
+    seq_mask = completion_mask.sum(dim=-1).to(torch.float32)
+    return (
+        torch.sum(masked_values.sum(dim=-1) / torch.clamp(seq_mask, min=1.0)),
+        torch.sum((seq_mask > 0).to(torch.float32)),
+    )
+  raise ValueError(f"Unsupported loss_agg_mode: {loss_agg_mode!r}")
 
 
 def compute_kl_divergence(
@@ -433,27 +1087,12 @@ def compute_grpo_loss(
       per_token_loss = per_token_loss + algo_config.beta * kl
 
   # Aggregation mode
-  if algo_config.loss_agg_mode == "token-mean":
-    unreduced_loss = torch.sum(
-        torch.where(
-            active_mask, per_token_loss, torch.tensor(0.0, device=device)
-        )
-    )
-    local_denom = torch.sum(completion_mask.to(torch.float32))
-  elif algo_config.loss_agg_mode == "sequence-mean-token-mean":
-    seq_mask = completion_mask.sum(dim=-1).to(torch.float32)
-    masked_per_token_loss = torch.where(
-        active_mask, per_token_loss, torch.tensor(0.0, device=device)
-    )
-    seq_loss = masked_per_token_loss.sum(dim=-1) / torch.clamp(
-        seq_mask, min=1.0
-    )
-    unreduced_loss = torch.sum(seq_loss)
-    local_denom = torch.sum((seq_mask > 0).to(torch.float32))
-  else:
-    raise ValueError(
-        f"Unsupported loss_agg_mode: {algo_config.loss_agg_mode!r}"
-    )
+  unreduced_loss, local_denom = aggregate_per_token_metric(
+      per_token_loss,
+      completion_mask,
+      algo_config.loss_agg_mode,
+      active_mask=active_mask,
+  )
 
   metric_sums = {
       "pg_clipfrac": unreduced_clip_frac,
