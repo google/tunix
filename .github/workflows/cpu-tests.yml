@@ -207,7 +207,7 @@ jobs:
         if: ${{ matrix.shard == 'dist_rl' }}
         run: |
           # TODO(tunix-dev): add back raiden tests after tpu_sync lib is ready.
-          python -m pytest tests/dist_rl/ tests/rl/common/ tests/rl/train/ tests/rl/weight_sync/ tests/rl/rollout/ tests/rl/infra/queue/ tests/rl/infra/worker/ tests/rl/infra/orchestrator/ tests/rl/distillation/ tests/rl/rl_program_test.py tests/deployment/ tests/tests/shim_test.py tests/trajectory/ tests/tests/rl/ tests/benchmarks/ tests/examples/rl/ -n auto --dist loadscope -v --tb=short \
+          python -m pytest tests/rl/common/ tests/rl/train/ tests/rl/weight_sync/ tests/rl/rollout/ tests/rl/infra/queue/ tests/rl/infra/worker/ tests/rl/infra/orchestrator/ tests/rl/distillation/ tests/rl/rl_program_test.py tests/deployment/ tests/tests/shim_test.py tests/trajectory/ tests/tests/rl/ tests/benchmarks/ tests/examples/rl/ tests/recipes/ -n auto --dist loadscope -v --tb=short \
             --ignore-glob='*/raiden_*.py' \
             --ignore=tests/examples/rl/frozenlake/v1/frozenlake_gpu_test.py \
             --ignore=tests/rl/common/train_common_test.py \

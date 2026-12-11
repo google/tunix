@@ -94,13 +94,13 @@ differs from training; `eval_config.data_config` is merged over `data_config`.
 
 ## Gemma4 E2B
 
-`tunix/dist_rl/examples/recipes/benchmark_frozenlake_gemma4_e2b.sh` runs the Gemma4 E2B recipe of
+`tunix/recipes/rl/frozenlake/benchmark_frozenlake_gemma4_e2b.sh` runs the Gemma4 E2B recipe of
 `tunix/examples/rl/frozenlake/v1/train_frozenlake.py` through `launcher.sh`. On a 4-chip
 host it assigns chips 0-1 to a two-way FSDP trainer and chips 2-3 to a two-way
 TP rollout worker:
 
 ```bash
-bash tunix/dist_rl/examples/recipes/benchmark_frozenlake_gemma4_e2b.sh
+bash tunix/recipes/rl/frozenlake/benchmark_frozenlake_gemma4_e2b.sh
 ```
 
 The recipe selects `google/gemma-4-E2B-it` (also as the tokenizer),
@@ -114,19 +114,19 @@ block size 256, the Gemma4 non-thinking chat template, and the vLLM limits
 
 ## Qwen3.5 0.8B / 2B (TP=1)
 
-`tunix/dist_rl/examples/recipes/frozenlake_qwen3p5_0p8b.sh` runs `Qwen/Qwen3.5-0.8B` on any TPU host
+`tunix/recipes/rl/frozenlake/frozenlake_qwen3p5_0p8b.sh` runs `Qwen/Qwen3.5-0.8B` on any TPU host
 with at least two chips, assigning chip 0 to a `1x1` trainer and chip 1 to a
 `TP=1` in-process vLLM rollout worker (`tpu_chips_per_host_bounds="1,1,1"`):
 
 ```bash
-bash tunix/dist_rl/examples/recipes/frozenlake_qwen3p5_0p8b.sh
+bash tunix/recipes/rl/frozenlake/frozenlake_qwen3p5_0p8b.sh
 ```
 
 To run `Qwen3.5-2B` on the same `TP=1` rollout topology, override the model and
 tokenizer keys:
 
 ```bash
-bash tunix/dist_rl/examples/recipes/frozenlake_qwen3p5_0p8b.sh \
+bash tunix/recipes/rl/frozenlake/frozenlake_qwen3p5_0p8b.sh \
   model_config.model_name=Qwen3.5-2B \
   model_config.model_id=Qwen/Qwen3.5-2B \
   tokenizer_config.tokenizer_path=Qwen/Qwen3.5-2B

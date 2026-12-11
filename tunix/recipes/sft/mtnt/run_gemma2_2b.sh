@@ -27,7 +27,7 @@ echo "  Max Steps: $max_steps"
 
 python3 -m tunix.cli.peft_main \
   tunix/cli/base_config.yaml \
-  override_config_file=examples/sft/mtnt/configs/gemma2_2b.yaml \
+  override_config_file=tunix/recipes/sft/mtnt/configs/gemma2_2b.yaml \
   model_config.model_download_path="/tmp/models/gemma-2b" \
   batch_size=$batch_size \
   training_config.max_steps=$max_steps \

@@ -14,7 +14,7 @@
 
 """FrozenLake workload for the distributed-vs-agentic RL benchmark.
 
-The distributed stack runs `examples/recipes/benchmark_frozenlake_gemma4_e2b.sh`
+The distributed stack runs `tunix/recipes/rl/frozenlake/benchmark_frozenlake_gemma4_e2b.sh`
 with `section.key=value` overrides; the agentic stack runs the same Gemma4 E2B
 recipe through `tunix.cli.grpo_main`. The harness in `benchmark.py` loads this
 file by path, so the module level imports only the standard library.
@@ -79,7 +79,7 @@ def dist_launch(workload, output, model_dir):
   """Returns the distributed recipe command and the variables it sets.
 
   The command passes the benchmark settings to
-  examples/recipes/benchmark_frozenlake_gemma4_e2b.sh as `section.key=value`
+  tunix/recipes/rl/frozenlake/benchmark_frozenlake_gemma4_e2b.sh as `section.key=value`
   overrides. Every other setting keeps its recipe, frozenlake.yaml or
   deployment/launch/base_dist_config.yaml value.
 
@@ -137,9 +137,9 @@ def dist_launch(workload, output, model_dir):
       "bash",
       str(
           Path(__file__).parents[2]
-          / "dist_rl"
-          / "examples"
           / "recipes"
+          / "rl"
+          / "frozenlake"
           / "benchmark_frozenlake_gemma4_e2b.sh"
       ),
       *(f"{key}={value}" for key, value in overrides.items()),

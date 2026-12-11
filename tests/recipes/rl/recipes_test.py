@@ -24,7 +24,7 @@ import yaml
 
 _CI_SMOKE = launcher_testing.Expected(
     name="ci_smoke_gsm8k_qwen3_0p6b",
-    script="../../dist_rl/examples/recipes/ci_smoke_gsm8k_qwen3_0p6b.sh",
+    script="../../recipes/rl/math_gsm8k/ci_smoke_gsm8k_qwen3_0p6b.sh",
     example="math_gsm8k",
     module="gsm8k",
     target="local",
@@ -38,7 +38,7 @@ _CI_SMOKE = launcher_testing.Expected(
 )
 _CI_SMOKE_MAXTEXT = launcher_testing.Expected(
     name="ci_smoke_gsm8k_qwen3_0p6b_maxtext",
-    script="../../dist_rl/examples/recipes/ci_smoke_gsm8k_qwen3_0p6b_maxtext.sh",
+    script="../../recipes/rl/math_gsm8k/ci_smoke_gsm8k_qwen3_0p6b_maxtext.sh",
     example="math_gsm8k",
     module="gsm8k",
     target="local",
@@ -52,7 +52,7 @@ _CI_SMOKE_MAXTEXT = launcher_testing.Expected(
 )
 _BENCHMARK_FROZENLAKE_GEMMA4 = launcher_testing.Expected(
     name="benchmark_frozenlake_gemma4_e2b",
-    script="../../dist_rl/examples/recipes/benchmark_frozenlake_gemma4_e2b.sh",
+    script="../../recipes/rl/frozenlake/benchmark_frozenlake_gemma4_e2b.sh",
     example="frozenlake",
     module="frozenlake",
     target="local",
@@ -66,7 +66,7 @@ _BENCHMARK_FROZENLAKE_GEMMA4 = launcher_testing.Expected(
 )
 _FROZENLAKE_QWEN3P5 = launcher_testing.Expected(
     name="frozenlake_qwen3p5_0p8b",
-    script="../../dist_rl/examples/recipes/frozenlake_qwen3p5_0p8b.sh",
+    script="../../recipes/rl/frozenlake/frozenlake_qwen3p5_0p8b.sh",
     example="frozenlake",
     module="frozenlake",
     target="local",
@@ -83,7 +83,7 @@ _FROZENLAKE_QWEN3P5 = launcher_testing.Expected(
 _K8S_IMAGE = "cluster_config.k8s.tunix_image=test-image"
 _TRELLIS = launcher_testing.Expected(
     name="trellis_gsm8k_qwen3p5_35b",
-    script="../../dist_rl/examples/recipes/trellis_gsm8k_qwen3p5_35b.sh",
+    script="../../recipes/rl/math_gsm8k/trellis_gsm8k_qwen3p5_35b.sh",
     example="math_gsm8k",
     module="gsm8k",
     target="k8s",
@@ -98,7 +98,7 @@ _TRELLIS = launcher_testing.Expected(
 )
 _V5P_OPENMATH = launcher_testing.Expected(
     name="v5p_openmath_qwen3_0p6b",
-    script="../../dist_rl/examples/recipes/v5p_openmath_qwen3_0p6b.sh",
+    script="../../recipes/rl/openmath/v5p_openmath_qwen3_0p6b.sh",
     example="openmath",
     module="openmath",
     target="k8s",
@@ -116,7 +116,7 @@ _V5P_OPENMATH = launcher_testing.Expected(
 )
 _V7X_OPENMATH = launcher_testing.Expected(
     name="v7x_openmath_qwen3_0p6b",
-    script="../../dist_rl/examples/recipes/v7x_openmath_qwen3_0p6b.sh",
+    script="../../recipes/rl/openmath/v7x_openmath_qwen3_0p6b.sh",
     example="openmath",
     module="openmath",
     target="k8s",
@@ -467,7 +467,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
 
   def test_user_args_override_recipe_values(self):
     run = self.dry_run(
-        "../../dist_rl/examples/recipes/trellis_gsm8k_qwen3p5_35b.sh",
+        "../../recipes/rl/math_gsm8k/trellis_gsm8k_qwen3p5_35b.sh",
         _K8S_IMAGE,
         "rl_training_config.max_steps=7",
         "cluster_config.rollout_replicas=3",
@@ -479,7 +479,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
 
   def test_eval_deepswe_qwen3p5_397b_v7x_scanned_checkpoint(self):
     run = self.dry_run(
-        "../../dist_rl/examples/recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "../../recipes/rl/deepswe/eval_deepswe_qwen3p5_397b_v7x.sh",
         "start",
         _K8S_IMAGE,
         "eval_config.checkpoint_dir=gs://test-bucket/checkpoints",
@@ -549,7 +549,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
   def test_eval_deepswe_qwen3p5_397b_v7x_unscanned_checkpoint(self):
     ckpt_path = "gs://test-bucket/unscanned/0/items"
     run = self.dry_run(
-        "../../dist_rl/examples/recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "../../recipes/rl/deepswe/eval_deepswe_qwen3p5_397b_v7x.sh",
         "start",
         _K8S_IMAGE,
         "vllm_config.engine_kwargs.additional_config.maxtext_config."
@@ -574,7 +574,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
 
   def test_eval_deepswe_qwen3p5_397b_v7x_stop(self):
     run = self.dry_run(
-        "../../dist_rl/examples/recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "../../recipes/rl/deepswe/eval_deepswe_qwen3p5_397b_v7x.sh",
         "stop",
         _K8S_IMAGE,
         "eval_config.checkpoint_dir=gs://test-bucket/checkpoints",
@@ -590,7 +590,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
 
   def test_eval_deepswe_qwen3p5_397b_v7x_rejects_trainer(self):
     run = self.run_launcher(
-        "../../dist_rl/examples/recipes/eval_deepswe_qwen3p5_397b_v7x.sh",
+        "../../recipes/rl/deepswe/eval_deepswe_qwen3p5_397b_v7x.sh",
         "trainer",
         _K8S_IMAGE,
         "eval_config.checkpoint_dir=gs://test-bucket/checkpoints",

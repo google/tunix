@@ -17,9 +17,9 @@ does not match the exact configuration listed in the table.
 
 | Model         | Type  | Min Resources | Max Batch Size (seq_length=256) | Sharding      | Launch Script                 |
 | :------------ | :---- | :------------ | :------------------------------ | :------------ | :---------------------------- |
-| **Gemma 2b**  | Full  | v5e-2         | 4                               | N/A           | *[run_gemma_2b.sh](https://github.com/google/tunix/blob/main/examples/sft/mtnt/run_gemma_2b.sh)* |
-| **Gemma 2b** | LoRA  | v5e-1         | 4                               | N/A           | *[run_gemma_2b.sh](https://github.com/google/tunix/blob/main/examples/sft/mtnt/run_gemma_2b.sh)* |
-| **Gemma 2b**  | QLoRA | v5e-1         | 4                               | N/A           | *[run_gemma_2b.sh](https://github.com/google/tunix/blob/main/examples/sft/mtnt/run_gemma_2b.sh)* |
+| **Gemma 2b**  | Full  | v5e-2         | 4                               | N/A           | *[run_gemma_2b.sh](https://github.com/google/tunix/blob/main/tunix/recipes/sft/mtnt/run_gemma_2b.sh)* |
+| **Gemma 2b** | LoRA  | v5e-1         | 4                               | N/A           | *[run_gemma_2b.sh](https://github.com/google/tunix/blob/main/tunix/recipes/sft/mtnt/run_gemma_2b.sh)* |
+| **Gemma 2b**  | QLoRA | v5e-1         | 4                               | N/A           | *[run_gemma_2b.sh](https://github.com/google/tunix/blob/main/tunix/recipes/sft/mtnt/run_gemma_2b.sh)* |
 | **Gemma 7b**  | Full  | v5p-8         | 128                             | fsdp          | |
 | **Gemma 7b** | LoRA  | v5e-4         | 4                               | fsdp           | |
 | **Gemma 7b**  | QLoRA | v5e-4         | 4                               | fsdp          | |

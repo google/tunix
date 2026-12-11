@@ -2,7 +2,7 @@
 This directory, `tunix/cli`, contains the core command-line interface scripts for running post-training tasks with the Tunix framework.
 
 Overview
-The Python scripts in this folder are the entry points for initiating training and inference jobs. They are designed to be configurable and can be launched directly from the command line. However, for ease of use and to demonstrate best practices, we recommend using the example shell scripts provided in the /examples directory.
+The Python scripts in this folder are the entry points for initiating training and inference jobs. They are designed to be configurable and can be launched directly from the command line. However, for ease of use and to demonstrate best practices, we recommend using the shell scripts in `tunix/recipes/` and `tunix/examples/`.
 
 ## Scripts
 - `base_config.yaml`: Define all the configurations that could be tuned from CLI launched.
@@ -15,15 +15,15 @@ The Python scripts in this folder are the entry points for initiating training a
 
 
 ## Usage
-While you can run these scripts directly, the intended workflow is to use the wrapper scripts in the examples folder. These examples show how to pass the correct arguments and configurations for various use cases.
+While you can run these scripts directly, the intended workflow is to use the wrapper scripts in `tunix/recipes/` and `tunix/examples/`. These scripts show how to pass the correct arguments and configurations for various use cases.
 
-For sft, we provide scripts running on mtnt translation dataset. See available [scripts](../../examples/sft/mtnt)
+For sft, we provide scripts running on mtnt translation dataset. See available [scripts](../recipes/sft/mtnt)
 
 For grpo based rl, we provide scripts running grpo on gsm8k math dataset. See available [scripts](../examples/rl/math_gsm8k/v1/grpo)
 
 For ppo based rl, we provide scripts running ppo on gsm8k math dataset. See available [scripts](../examples/rl/math_gsm8k/v1/ppo)
 
-For launching shell scripts from examples, you would navigate to the examples directory and execute a script like this:
+To launch one of these scripts, run it from the root of the tunix repository like this:
 
 ### Setup Environment
 ```
@@ -34,8 +34,7 @@ pip install -e .[dev]
 ```
 ### Make sure you are in the root of the tunix repository
 ```
-cd examples/
-./sft/mtnt/run_gemma_2b.sh
+./tunix/recipes/sft/mtnt/run_gemma_2b.sh
 ```
 This shell script will, in turn, call the appropriate Python script from the `tunix/cli` directory with the necessary parameters.
 

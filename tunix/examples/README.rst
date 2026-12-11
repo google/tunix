@@ -28,7 +28,7 @@ Reinforcement learning examples, one folder per task (``deepswe/``, ``frozenlake
 ``sft/``
 ~~~~~~~~
 
-Supervised fine-tuning and preference tuning notebooks, and ``vlm_training.py``. The MTNT translation launch scripts are in the repository's top-level ``examples/sft/mtnt/``.
+Supervised fine-tuning and preference tuning notebooks, and ``vlm_training.py``. The MTNT translation launch scripts are recipes, in ``tunix/recipes/sft/mtnt/``.
 
 ``distillation/``
 ~~~~~~~~~~~~~~~~~

@@ -141,7 +141,7 @@ build-dir = "build/{wheel_tag}"
 wheel.packages = ["tunix"]
 wheel.py-api = "cp312"
 wheel.exclude = ["tunix/**/*.ipynb"]
-sdist.exclude = ["/.gemini", "/.github", "/docs", "/examples", "/scripts", "/tests", "/tunix/**/*.ipynb"]
+sdist.exclude = ["/.gemini", "/.github", "/docs", "/scripts", "/tests", "/tunix/**/*.ipynb"]
 editable.mode = "inplace"
 
 [tool.cibuildwheel]

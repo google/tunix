@@ -134,17 +134,17 @@ Instead of typing `export` every time, we will save these credentials in a file 
 
 *   **Supervised Fine Tuning**
 
-    *Refer to the [hardware requirement](https://github.com/google/tunix/blob/main/examples/sft/mtnt/README.md) before proceeding.*
+    *Refer to the [hardware requirement](https://github.com/google/tunix/blob/main/tunix/recipes/sft/mtnt/README.md) before proceeding.*
 
-    *   **Peft Training on MTNT dataset** ([Source Folder](https://github.com/google/tunix/tree/main/examples/sft/mtnt))
+    *   **Peft Training on MTNT dataset** ([Source Folder](https://github.com/google/tunix/tree/main/tunix/recipes/sft/mtnt))
 
         | Model Variant     | Script Name             | Link                                                                                                                             |
         | :---------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
-        | **Gemma 2B**      | `run_gemma_2b.sh`       | [View Script](https://github.com/google/tunix/blob/main/examples/sft/mtnt/run_gemma_2b.sh)       |
-        | **Gemma 2 2B**    | `run_gemma2_2b.sh`      | [View Script](https://github.com/google/tunix/blob/main/examples/sft/mtnt/run_gemma2_2b.sh)      |
-        | **Gemma 3 4B**    | `run_gemma3_4b.sh`      | [View Script](https://github.com/google/tunix/blob/main/examples/sft/mtnt/run_gemma3_4b.sh)      |
-        | **Llama 3.2 3B**  | `run_llama3.2_3b.sh`    | [View Script](https://github.com/google/tunix/blob/main/examples/sft/mtnt/run_llama3.2_3b.sh)    |
-        | **Qwen 2.5 0.5B** | `run_qwen2.5_0.5b.sh`   | [View Script](https://github.com/google/tunix/blob/main/examples/sft/mtnt/run_qwen2.5_0.5b.sh)   |
+        | **Gemma 2B**      | `run_gemma_2b.sh`       | [View Script](https://github.com/google/tunix/blob/main/tunix/recipes/sft/mtnt/run_gemma_2b.sh)       |
+        | **Gemma 2 2B**    | `run_gemma2_2b.sh`      | [View Script](https://github.com/google/tunix/blob/main/tunix/recipes/sft/mtnt/run_gemma2_2b.sh)      |
+        | **Gemma 3 4B**    | `run_gemma3_4b.sh`      | [View Script](https://github.com/google/tunix/blob/main/tunix/recipes/sft/mtnt/run_gemma3_4b.sh)      |
+        | **Llama 3.2 3B**  | `run_llama3.2_3b.sh`    | [View Script](https://github.com/google/tunix/blob/main/tunix/recipes/sft/mtnt/run_llama3.2_3b.sh)    |
+        | **Qwen 2.5 0.5B** | `run_qwen2.5_0.5b.sh`   | [View Script](https://github.com/google/tunix/blob/main/tunix/recipes/sft/mtnt/run_qwen2.5_0.5b.sh)   |
 
 
 *   **Reinforcement Learning**
@@ -214,7 +214,7 @@ CLI Core code and CLI example launch scripts reside separately. This section pro
 
 * [CLI Examples](https://github.com/google/tunix/tree/main/tunix/examples/rl)
 
-  * [`examples/sft/mtnt/`](https://github.com/google/tunix/tree/main/examples/sft/mtnt): SFT CLI shell scripts and YAML configs.
+  * [`tunix/recipes/sft/mtnt/`](https://github.com/google/tunix/tree/main/tunix/recipes/sft/mtnt): SFT CLI shell scripts and YAML configs.
 
   * `math_gsm8k/v1/{grpo,ppo}/`: GRPO and PPO CLI shell scripts and YAML configs.
 

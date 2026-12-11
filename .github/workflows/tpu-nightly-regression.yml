@@ -111,7 +111,7 @@ jobs:
       if: matrix.suite == 'sft'
       shell: bash
       run: |
-        SCRIPT_DIR="./examples/sft/mtnt"
+        SCRIPT_DIR="./tunix/recipes/sft/mtnt"
         MAX_STEPS=5
         EVAL_EVERY_N_STEPS=1
 

@@ -15,8 +15,8 @@
 """Dry-runs the FrozenLake workload's distributed launch.
 
 `frozenlake_workload.dist_launch` runs
-`examples/recipes/benchmark_frozenlake_gemma4_e2b.sh` with the benchmark's
-overrides; `examples/recipes/recipes_test.py` checks the recipe itself.
+`tunix/recipes/rl/frozenlake/benchmark_frozenlake_gemma4_e2b.sh` with the benchmark's
+overrides; `tunix/recipes/rl/recipes_test.py` checks the recipe itself.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from tunix.deployment.nodes import orchestrator
 # The recipe that the benchmark's distributed stack runs, relative to
 # `launcher_testing.EXAMPLES_DIR`.
 _GEMMA4_RECIPE = (
-    "../../dist_rl/examples/recipes/benchmark_frozenlake_gemma4_e2b.sh"
+    "../../recipes/rl/frozenlake/benchmark_frozenlake_gemma4_e2b.sh"
 )
 
 

@@ -70,7 +70,7 @@ All examples are located in this
       <td>Multi-turn agentic software-engineering (SWE) environment, tool-calling agent, and distributed GRPO training scripts.</td>
     </tr>
     <tr>
-      <td><a href="https://github.com/google/tunix/tree/main/examples/sft/mtnt/"><code>sft/mtnt/</code></a></td>
+      <td><a href="https://github.com/google/tunix/tree/main/tunix/recipes/sft/mtnt/"><code>tunix/recipes/sft/mtnt/</code></a></td>
       <td>Bash scripts for SFT examples on the MTNT translation task for Gemma, Llama, and Qwen models.</td>
     </tr>
     <tr>

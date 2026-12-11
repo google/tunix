@@ -13,7 +13,7 @@ compares their recorded timings.
   install.
 - `frozenlake_workload.py`: the workload, the Gemma4 E2B FrozenLake recipe. For
   the distributed stack, it runs
-  `../../dist_rl/examples/recipes/benchmark_frozenlake_gemma4_e2b.sh` with
+  `../../recipes/rl/frozenlake/benchmark_frozenlake_gemma4_e2b.sh` with
   `section.key=value` overrides, including the benchmark's own vLLM limits
   (`max_num_seqs=32`, `max_num_batched_tokens=8192`); for the agentic stack, it
   builds the matching `grpo_main` config. `frozenlake_workload_test.py` checks

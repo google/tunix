@@ -81,7 +81,7 @@ jobs:
           assert not colon_names, f'sdist member paths contain colons: {colon_names}'
           rel_paths = {n.split('/', 1)[1] for n in names if '/' in n}
           top_level = {p.split('/', 1)[0] for p in rel_paths}
-          excluded = top_level & {'.gemini', '.github', 'docs', 'examples', 'scripts', 'tests'}
+          excluded = top_level & {'.gemini', '.github', 'docs', 'scripts', 'tests'}
           assert not excluded, f'sdist contains excluded top-level dirs: {sorted(excluded)}'
 
           # Both archives must ship exactly the checkout's tunix/**/*.py sources.
