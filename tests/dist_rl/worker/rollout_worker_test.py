@@ -33,15 +33,15 @@ from opentelemetry.sdk import resources as sdk_resources
 from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 import portpicker
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import lineage
-from tunix.dist_rl.common import lineage_otel
-from tunix.dist_rl.common import otel_jsonl_exporter
-from tunix.dist_rl.common import registry
-from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.worker import otel_metrics
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import rollout_worker
+from tunix.rl.common import datatypes
+from tunix.rl.common import lineage
+from tunix.rl.common import lineage_otel
+from tunix.rl.common import otel_jsonl_exporter
+from tunix.rl.common import registry
+from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import file_store

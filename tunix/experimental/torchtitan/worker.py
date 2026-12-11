@@ -33,12 +33,12 @@ from etils import epath
 import numpy as np
 import torch
 import torch.distributed as dist
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.weight_sync import basic_handler
 from tunix.dist_rl.worker import abstract_worker
 from tunix.experimental.torchtitan.engine import reject_unsupported_payload
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
 from tunix.rl.algo import algorithm_config
+from tunix.rl.common import datatypes
+from tunix.rl.weight_sync import basic_handler
 
 WorkerState = datatypes.WorkerState
 

@@ -26,11 +26,11 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import numpy as np
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import lineage
 from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.train import jax_pytrees  # pylint: disable=unused-import
+from tunix.rl.common import datatypes
+from tunix.rl.common import lineage
 from tunix.rl import packing
+from tunix.rl.train import jax_pytrees  # pylint: disable=unused-import
 
 
 class HelperFunctionsTest(absltest.TestCase):

@@ -16,9 +16,9 @@
 
 from unittest import mock
 from absl.testing import absltest
-from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.distributed.runtime import context
 from tunix.dist_rl.distributed.runtime import main as distributed_main
+from tunix.rl.common import execution_target
 
 
 def dummy_process_main(argv, context):

@@ -20,8 +20,8 @@ import itertools
 from typing import Any
 
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
-from tunix.dist_rl.common import otel_metrics
-from tunix.dist_rl.common import otel_registry
+from tunix.rl.common import otel_metrics
+from tunix.rl.common import otel_registry
 
 
 def iter_metrics(

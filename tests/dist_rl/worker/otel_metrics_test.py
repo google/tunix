@@ -24,9 +24,9 @@ from absl.testing import absltest
 from opentelemetry import metrics as otel_api
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import otel_registry
 from tunix.dist_rl.worker import otel_metrics
+from tunix.rl.common import datatypes
+from tunix.rl.common import otel_registry
 from tunix.tests.rl import otel_testing
 
 
@@ -865,6 +865,180 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
 
     self.assertFalse(overlap_detected)
     self.assertEqual(results, [100, 200])
+
+
+class TrainerWorkerOtelMetricsDeviceDurationTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_metrics_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_async_fwd_bwd_records_device_duration_chains_hooks_and_skips_errors(
+      self,
+  ):
+    now = [10.0]
+    rec = otel_metrics.TrainerWorkerOtelMetrics(
+        worker_id="trainer_dev_0",
+        meter_provider=self.provider,
+        idle_clock=lambda: now[0],
+    )
+    self.addCleanup(rec.close, wait=True)
+    rec.reset_idle()
+
+    mb0_gate = threading.Event()
+    mb1_gate = threading.Event()
+    observed_starts: list[float] = []
+    observed_windows: list[float] = []
+
+    def _wait_mb0() -> None:
+      mb0_gate.wait(timeout=5.0)
+      now[0] = 10.7
+
+    def _wait_mb1() -> None:
+      mb1_gate.wait(timeout=5.0)
+      now[0] = 11.2
+
+    def _wait_mb2_no_callback() -> None:
+      now[0] = 11.4
+
+    with self.assertNoLogs(
+        otel_metrics.device_idle_tracker.__name__, level="WARNING"
+    ):
+      now[0] = 10.2
+      with rec.track_rpc(phase="fwd_bwd") as set_wait:
+        set_wait(
+            _wait_mb0,
+            on_start=observed_starts.append,
+            on_done=lambda w: observed_windows.append(w.duration_s),
+        )
+
+      now[0] = 10.205
+      with rec.track_rpc(phase="fwd_bwd") as set_wait:
+        set_wait(
+            _wait_mb1,
+            on_start=observed_starts.append,
+            on_done=lambda w: observed_windows.append(w.duration_s),
+        )
+
+      # Succeeding async microbatch with `on_done=None` must not log a callback
+      # failure on the observer thread.
+      now[0] = 10.21
+      with rec.track_rpc(phase="fwd_bwd") as set_wait:
+        set_wait(_wait_mb2_no_callback)
+
+      # Sync fallback (`set_wait` not called) must not record `fwd_bwd_device`.
+      with rec.track_rpc(phase="fwd_bwd"):
+        pass
+
+      mb0_gate.set()
+      mb1_gate.set()
+      rec.complete_step_and_flush_waits()
+
+      # Failed and short-circuited async tokens must not record `fwd_bwd_device`
+      # and must not raise inside `_chained_on_done` when `on_done` is None.
+      now[0] = 12.0
+
+      def _failing_wait() -> None:
+        now[0] = 12.3
+        raise RuntimeError("device fault")
+
+      with rec.track_rpc(phase="fwd_bwd") as set_wait:
+        set_wait(_failing_wait)
+      with rec.track_rpc(phase="fwd_bwd") as set_wait:
+        set_wait(lambda: None)
+      with self.assertRaisesRegex(RuntimeError, "device fault"):
+        rec.complete_step_and_flush_waits()
+
+    metrics = otel_testing.collect_metrics(self.reader)
+    by_phase = {
+        attrs["phase"]: (val, cnt, attrs)
+        for val, cnt, attrs in metrics["tunix.trainer.step.duration"]
+    }
+    self.assertEqual(by_phase["fwd_bwd"][1], 6)
+    self.assertEqual(by_phase["fwd_bwd_device"][1], 3)
+    self.assertAlmostEqual(by_phase["fwd_bwd_device"][0], 1.2, places=5)
+    self.assertEqual(
+        by_phase["fwd_bwd_device"][2],
+        {"worker_id": "trainer_dev_0", "phase": "fwd_bwd_device"},
+    )
+    self.assertEqual([round(s, 3) for s in observed_starts], [10.2, 10.7])
+    self.assertEqual([round(d, 3) for d in observed_windows], [0.5, 0.5])
+
+  def test_track_rpc_skips_wrapping_for_sync_phases(self):
+    rec = otel_metrics.TrainerWorkerOtelMetrics(
+        worker_id="trainer_sync_phase",
+        meter_provider=self.provider,
+    )
+    self.addCleanup(rec.close, wait=True)
+    with mock.patch.object(
+        rec, "_wrap_device_wait_setter", wraps=rec._wrap_device_wait_setter
+    ) as wrap_spy:
+      with rec.track_rpc(phase="optimizer_step"):
+        pass
+    wrap_spy.assert_not_called()
+
+  def test_metric_record_error_still_invokes_downstream_on_done(self):
+    rec = otel_metrics.TrainerWorkerOtelMetrics(
+        worker_id="trainer_err_hook",
+        meter_provider=self.provider,
+    )
+    self.addCleanup(rec.close, wait=True)
+    rec.reset_idle()
+
+    orig_record = rec._step_duration.record  # pylint: disable=protected-access
+
+    def _fail_device_record(value: float, **attrs: str) -> None:
+      if attrs.get("phase") == "fwd_bwd_device":
+        raise RuntimeError("metric backend boom")
+      orig_record(value, **attrs)
+
+    observed: list[otel_metrics.device_idle_tracker.DeviceWindow] = []
+    with (
+        mock.patch.object(
+            rec._step_duration,  # pylint: disable=protected-access
+            "record",
+            side_effect=_fail_device_record,
+        ),
+        self.assertLogs(
+            otel_metrics.device_idle_tracker.__name__, level="WARNING"
+        ),
+    ):
+      with rec.track_rpc(phase="fwd_bwd") as set_wait:
+        set_wait(lambda: None, on_done=observed.append)
+      rec.complete_step_and_flush_waits()
+
+    self.assertLen(observed, 1)
+    self.assertTrue(observed[0].ok)
+    self.assertTrue(observed[0].device_tracked)
+
+  def test_post_close_rejected_handoff_skips_device_metric_and_runs_on_done(
+      self,
+  ):
+    rec = otel_metrics.TrainerWorkerOtelMetrics(
+        worker_id="trainer_post_close",
+        meter_provider=self.provider,
+    )
+    rec.reset_idle()
+    rec.close(wait=True)
+
+    observed: list[otel_metrics.device_idle_tracker.DeviceWindow] = []
+    with self.assertNoLogs(
+        otel_metrics.device_idle_tracker.__name__, level="WARNING"
+    ):
+      with rec.track_rpc(phase="fwd_bwd") as set_wait:
+        set_wait(lambda: None, on_done=observed.append)
+
+    self.assertLen(observed, 1)
+    self.assertTrue(observed[0].ok)
+    self.assertFalse(observed[0].device_tracked)
+    metrics = otel_testing.collect_metrics(self.reader)
+    by_phase = {
+        attrs["phase"]: cnt
+        for _, cnt, attrs in metrics["tunix.trainer.step.duration"]
+    }
+    self.assertEqual(by_phase, {"fwd_bwd": 1})
 
 
 if __name__ == "__main__":

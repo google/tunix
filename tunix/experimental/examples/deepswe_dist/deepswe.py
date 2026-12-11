@@ -23,7 +23,6 @@ import time
 from typing import Any
 
 import numpy as np
-from tunix.dist_rl.common import registry
 from tunix.experimental.examples.deepswe_dist import openhands_template
 from tunix.experimental.examples.deepswe_dist import openhands_utils
 from tunix.experimental.examples.deepswe_dist import sandbox_utils
@@ -32,6 +31,7 @@ from examples.deepswe import swe_env
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
+from tunix.rl.common import registry
 
 
 DEEPSWE_ENV_NAME = "deepswe_env"

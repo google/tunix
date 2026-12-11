@@ -184,7 +184,7 @@
       }
     },
     {
-      "tunix.dist_rl.train.peft_trainer_v2.PeftTrainer": {
+      "tunix.rl.train.peft_trainer_v2.PeftTrainer": {
         "args": [
           "<tunix.models.automodel.AutoModel.from_pretrained()[0]>",
           "<tunix.cli.config.create_optimizer()>",

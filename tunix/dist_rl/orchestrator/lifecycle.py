@@ -30,9 +30,9 @@ import time
 from typing import Any, TypeAlias
 
 from absl import logging
-from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.orchestrator import worker_registry
 from tunix.dist_rl.worker import remote_execution
+from tunix.rl.common import datatypes
 
 _INIT_METADATA_KEYS = (
     "trajectory_store_config",

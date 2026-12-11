@@ -25,11 +25,11 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import datasets
 import transformers
-from tunix.dist_rl.common import registry
 from tunix.dist_rl.examples.openmath_dist import openmath
 from tunix.dist_rl.examples.openmath_dist import openmath_rewards
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import orchestrator
+from tunix.rl.common import registry
 
 import multiprocessing
 

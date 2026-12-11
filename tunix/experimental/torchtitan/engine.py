@@ -40,10 +40,10 @@ from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
 from torchtitan.distributed.utils import clip_grad_norm_ as titan_clip_grad_norm_
 from torchtitan.experiments.tpu.components import unflatten_shim
 from torchtitan.models.common.decoder import Decoder
-from tunix.dist_rl.common import datatypes
 from tunix.experimental.torchtitan import grpo_loss
 from tunix.experimental.torchtitan import model_registry
 from tunix.rl.algo import algorithm_config
+from tunix.rl.common import datatypes
 
 
 def round_up_to_bucket(length: int, bucket_size: int) -> int:

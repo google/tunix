@@ -20,10 +20,10 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.worker import inference_worker
 from tunix.dist_rl.worker import rollout_worker
 from tunix.dist_rl.worker import trainer_worker
+from tunix.rl.common import datatypes
 from tunix.tests.rl import test_utils as mocks
 
 WorkerState = datatypes.WorkerState

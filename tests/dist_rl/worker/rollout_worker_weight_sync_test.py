@@ -17,8 +17,8 @@
 import unittest
 
 from absl.testing import absltest
-from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.worker import rollout_worker as rollout_worker_lib
+from tunix.rl.common import datatypes
 from tunix.tests.rl import test_utils as mocks
 
 WorkerState = datatypes.WorkerState

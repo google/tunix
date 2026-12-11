@@ -30,6 +30,7 @@ metadata:
   namespace: ${NAMESPACE}
   labels:
     app: ${JOBSET_NAME}
+    ${KUEUE_QUEUE_LABEL_LINE}
 spec:
   replicas: 1
   selector:

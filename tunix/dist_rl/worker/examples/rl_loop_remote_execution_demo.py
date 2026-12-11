@@ -25,11 +25,11 @@ import logging
 import random
 from typing import Any, Dict, List, Sequence, Tuple
 
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.common import registry
 from tunix.dist_rl.worker import abstract_worker
 from tunix.dist_rl.worker import remote_execution
 from tunix.dist_rl.worker import task_session
+from tunix.rl.common import datatypes
+from tunix.rl.common import registry
 
 
 class MockRolloutWorker(abstract_worker.Worker):
