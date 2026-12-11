@@ -36,11 +36,11 @@ except ImportError as exc:
 
 # pylint: disable=g-import-not-at-top
 import grain
+from tunix.deployment.launch import resolve_config
 from tunix.dist_rl.examples.deepswe_dist import deepswe
-from tunix.dist_rl.launch.common import resolve_config
-from tunix.dist_rl.orchestrator import dataset_utils
 from tunix.experimental.examples.deepswe_dist import prewarm
 from tunix.experimental.examples.deepswe_dist import sandbox_utils
+from tunix.rl.infra.orchestrator import dataset_utils
 
 # pylint: enable=g-import-not-at-top
 

@@ -20,7 +20,7 @@ import re
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from tunix.dist_rl.launch.common import launcher_testing
+from tunix.deployment.launch import launcher_testing
 import yaml
 
 _LOCAL = launcher_testing.Expected(
@@ -167,9 +167,9 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
     self.assertEqual(
         exporting,
         {
-            "tunix.dist_rl.launch.nodes.orchestrator.main",
-            "tunix.dist_rl.launch.nodes.trainer.main",
-            "tunix.dist_rl.launch.nodes.rollout.main",
+            "tunix.deployment.nodes.orchestrator.main",
+            "tunix.deployment.nodes.trainer.main",
+            "tunix.deployment.nodes.rollout.main",
         },
     )
     self.assertNotIn("OTEL_", run.stdout)

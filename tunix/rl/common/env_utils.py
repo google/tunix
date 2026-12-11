@@ -18,7 +18,7 @@
 # That module imports `flax` at module scope, and its BUILD target
 # (`utils:env_utils`) depends on `//pyglib:gfile`,
 # `//third_party/py/flax:core`, and `//third_party/py/pathwaysutils`.
-# This module is a dep of `dist_rl/distributed/runtime:context`, whose
+# This module is a dep of `deployment/runtime:context`, whose
 # `context_no_ml_deps_test` genquery guard rejects any JAX, Flax, Optax,
 # PyTorch, or TPU Raiden target in `deps(:context)`; merging the two would
 # pull Flax into that closure and fail the guard. Keep this module

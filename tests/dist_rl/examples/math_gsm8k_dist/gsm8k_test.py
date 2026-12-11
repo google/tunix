@@ -21,10 +21,10 @@ from unittest import mock
 from absl.testing import absltest
 import numpy as np
 import tensorflow_datasets as tfds
+from tunix.deployment.launch import resolve_config
+from tunix.deployment.nodes import orchestrator
 from tunix.dist_rl.examples.math_gsm8k_dist import gsm8k
 from tunix.dist_rl.examples.math_gsm8k_dist import gsm8k_rewards
-from tunix.dist_rl.launch.common import resolve_config
-from tunix.dist_rl.launch.nodes import orchestrator
 from tunix.rl.common import registry
 from tunix.rl.weight_sync import weight_sync_coordinator
 
@@ -288,7 +288,7 @@ class ExampleConfigTest(absltest.TestCase):
     self.assertEqual(cluster["target"], "local")
     self.assertEqual(
         cluster["roles"]["orchestrator"]["main"],
-        "tunix.dist_rl.launch.nodes.orchestrator.main",
+        "tunix.deployment.nodes.orchestrator.main",
     )
     self.assertEqual(config["registry_module"], _GSM8K_MODULE)
     self.assertTrue(cluster["artifact_root"].endswith("artifacts/math_gsm8k"))

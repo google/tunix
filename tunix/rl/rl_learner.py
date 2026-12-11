@@ -29,14 +29,14 @@ from jax.experimental import multihost_utils
 import numpy as np
 from tunix.common import datatypes
 from tunix.perf.experimental import constants as perf_constants
-from tunix.rl import packing
-from tunix.rl import rl_cluster as rl_engine_lib
-from tunix.rl import utils as rl_utils
 from tunix.rl.algo import algorithm_config as algo_config_lib
 from tunix.rl.algo import function_registry
 from tunix.rl.algo import reward_manager
+from tunix.rl.common import packing
 from tunix.rl.common import train_common as common
 from tunix.rl.infra.queue import data_queue as queue_lib
+from tunix.rl import rl_cluster as rl_engine_lib
+from tunix.rl import utils as rl_utils
 from tunix.sft import utils as sft_utils
 from tunix.utils import compat
 

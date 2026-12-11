@@ -27,7 +27,8 @@ import jax.tree_util as jtu
 import numpy as np
 from tunix.common import datatypes
 from tunix.perf import metrics_reduction
-from tunix.rl import packing
+from tunix.rl.common import packing
+from tunix.rl.common import sharded_logps_head
 from tunix.sft import utils
 
 ArrayLike: TypeAlias = datatypes.ArrayLike
@@ -215,11 +216,7 @@ def compute_kl_divergence(
 
 def selective_log_softmax(logits: jax.Array, input_ids: jax.Array) -> jax.Array:
   """Computes log probabilities at `input_ids` (`[B, L]` or `[B, L, K]`)."""
-  logits_f32 = jnp.where(
-      jnp.isnan(logits),
-      -1e9,
-      jnp.clip(logits.astype(jnp.float32), min=-1e9, max=1e9),
-  )
+  logits_f32 = sharded_logps_head.sanitize_logits_f32(logits)
   idx = input_ids[..., None] if input_ids.ndim < logits.ndim else input_ids
   logps = jnp.take_along_axis(logits_f32, idx, axis=-1) - jax.nn.logsumexp(
       logits_f32, axis=-1, keepdims=True
@@ -613,7 +610,9 @@ def compute_per_token_logps(
     segment_positions: optional 1D local position indices used for packing.
     temperature: temperature used for rollout.
     chunk_size: If not 0, computes the log probabilities in sequence chunks of
-      this size.
+      this size. For packed rows (`segment_ids is not None`) on a compatible
+      multi-device mesh, runs the sharded, fused chunked head automatically and
+      falls back to `compute_chunked_logps` otherwise.
     routed_experts: Optional `[B, T, num_layers, top_k]` MoE experts captured
       during rollout (either `int16`/`int32`, `+1`-shifted `uint8`, or 5D `[B,
       T, num_layers, top_k // 4, 5]` / `[B, T, num_layers, 1, ceil(10 * top_k /
@@ -712,6 +711,19 @@ def compute_per_token_logps(
   has_topk = topk_token_ids is not None
 
   if chunk_size > 0:
+    if segment_ids is not None:
+      sharded_out = sharded_logps_head.maybe_compute_sharded_chunked_logps(
+          model,
+          outputs,
+          input_tokens,
+          temperature,
+          chunk_size,
+          return_entropy,
+      )
+      if sharded_out is not None:
+        return _format_logp_outputs(
+            sharded_out[0], sharded_out[1], has_topk, stop_gradient
+        )
     hidden_state = outputs[:, -logits_to_keep - 1 : -1, :]
     out = compute_chunked_logps(
         model,
@@ -2049,11 +2061,7 @@ def compute_entropy_from_logits(logits: jax.Array) -> jax.Array:
   Returns:
     A JAX array of shape `[batch_size, seq_len]`, containing the entropy values.
   """
-  logits_f32 = jnp.where(
-      jnp.isnan(logits),
-      -1e9,
-      jnp.clip(logits.astype(jnp.float32), min=-1e9, max=1e9),
-  )
+  logits_f32 = sharded_logps_head.sanitize_logits_f32(logits)
   log_probs = jax.nn.log_softmax(logits_f32, axis=-1)
   return -jnp.sum(jnp.exp(log_probs) * log_probs, axis=-1)
 

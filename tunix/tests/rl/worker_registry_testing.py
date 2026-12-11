@@ -14,7 +14,7 @@
 
 """Test helpers for `WorkerRegistry`."""
 
-from tunix.dist_rl.orchestrator import worker_registry
+from tunix.rl.infra.orchestrator import worker_registry
 
 
 def set_status(

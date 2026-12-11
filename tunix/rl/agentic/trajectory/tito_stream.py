@@ -20,9 +20,9 @@ from collections.abc import Sequence
 import dataclasses
 
 import numpy as np
-from tunix.rl import packing
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.trajectory import router_replay_assembler
+from tunix.rl.common import packing
 
 IntLike = router_replay_assembler.IntLike
 _validate_int_bound = router_replay_assembler.validate_int_bound

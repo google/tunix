@@ -25,12 +25,12 @@ from typing import cast
 import jax
 from tunix.benchmarks.data_plane import data_plane_benchmark
 from tunix.common import datatypes as common_datatypes
-from tunix.dist_rl.distributed.runtime import context as context_lib
-from tunix.dist_rl.launch.common import resolve_config
-from tunix.dist_rl.launch.nodes import node_utils
-from tunix.dist_rl.worker import rollout_worker
+from tunix.deployment.launch import resolve_config
+from tunix.deployment.nodes import node_utils
+from tunix.deployment.runtime import context as context_lib
 from tunix.generate import tokenizer_adapter as tokenizer_adapter_lib
 from tunix.rl.common import timeouts
+from tunix.rl.infra.worker import rollout_worker
 from tunix.rl.agentic.parser.chat_template_parser import (
     parser as chat_parser_lib,
 )
@@ -70,7 +70,7 @@ def _resolve_eos_token_ids(
 def _build_chat_parser(
     hp: resolve_config.DistHyperParameters, tokenizer: node_utils.HfTokenizer
 ) -> chat_parser_lib.BaseChatTemplateParser | chat_parser_lib.RawTextParser:
-  """Constructs the chat parser without importing `launch/nodes/rollout.py`."""
+  """Constructs the chat parser without importing `deployment/nodes/rollout.py`."""
   return resolve_config.build_chat_parser(hp, tokenizer)
 
 

@@ -43,13 +43,13 @@ from absl import logging
 import numpy as np
 from tunix.perf.experimental import constants as perf_constants
 from tunix.perf.experimental import tracer as perf_tracer_v2
-from tunix.rl import packing
-from tunix.rl.agentic import utils
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.agentic.trajectory import router_replay_assembler
 from tunix.rl.agentic.trajectory import tito_stream
+from tunix.rl.agentic import utils
+from tunix.rl.common import packing
 from tunix.rl.rollout import base_rollout
 from tunix.trajectory import base_store as store_lib
 from tunix.trajectory import converter as converter_lib

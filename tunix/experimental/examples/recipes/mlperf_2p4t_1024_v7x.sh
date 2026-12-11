@@ -17,7 +17,7 @@
 # Qwen3.8-2.4T-A95B MoE on 1,024 compute TPU v7x chips — 512c JAX MaxText
 # trainer and 16x32c multi-host TorchTPU vLLM rollouts — plus a 4c CPU-only
 # orchestrator, 1,028 physical chips total) on GKE through the shared launcher
-# (`tunix/dist_rl/launch/`). Pass per-run settings as `section.key=value`
+# (`tunix/deployment/`). Pass per-run settings as `section.key=value`
 # arguments (including `cluster_config.k8s.kueue_queue_name=<queue>`,
 # `cluster_config.k8s.namespace=<ns>`, and
 # `cluster_config.k8s.tpu_reservation=<name>` as needed); see `README.md`.
@@ -67,7 +67,7 @@ done
 # The libtpu flags go to the trainer process, the Pathways workers and (the
 # `--xla_*` ones) the Pathways proxy. `mlperf_2p4t_1024_v7x.yaml` holds the
 # other Pathways, TorchTPU Ray, and Raiden settings.
-exec "${DIR}/../../../dist_rl/launch/common/launch.sh" \
+exec "${DIR}/../../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/mlperf_2p4t_1024_v7x.yaml" \
   "cluster_config.roles.trainer.env.LIBTPU_INIT_ARGS=${trainer_libtpu_args}" \
   "cluster_config.pathways.worker_env.LIBTPU_INIT_ARGS=${trainer_libtpu_args} --megascale_port=-1 --xprof_compress_jftrace=true" \

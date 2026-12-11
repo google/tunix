@@ -145,11 +145,11 @@ import time
 from typing import Any, Optional, Sequence, TYPE_CHECKING
 
 from absl import logging
-from tunix.dist_rl.worker import remote_execution
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_events
 from tunix.rl.common import otel_metrics
 from tunix.rl.common import timeouts as timeouts_lib
+from tunix.rl.infra.worker import remote_execution
 from tunix.rl.weight_sync import basic_handler
 from tunix.rl.weight_sync import weight_sync
 
@@ -157,8 +157,8 @@ if TYPE_CHECKING:
   from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
   # Type-only: rollout workers import this module and must not import the
-  # orchestrator at runtime (packaged `tunix.dist_rl.worker` would cycle).
-  from tunix.dist_rl.orchestrator import worker_registry  # pylint: disable=g-bad-import-order,g-import-not-at-top
+  # orchestrator at runtime (packaged `tunix.rl.infra.worker` would cycle).
+  from tunix.rl.infra.orchestrator import worker_registry  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 _SOURCE_RELEASE_MAX_ATTEMPTS = 3
 _SOURCE_RELEASE_RETRY_BACKOFF_S = 0.05

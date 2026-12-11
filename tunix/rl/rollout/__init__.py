@@ -12,7 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Distributed-RL Rollout Subsystem."""
+"""Tunix RL rollout package.
+
+Holds the rollout engines (`base_rollout`, `vanilla_rollout`, `vllm_rollout`)
+and the distributed rollout stack: the rollout manager, the trajectory
+collector, and the samplers. The package-level names below resolve lazily on
+first access, so importing `tunix.rl.rollout` does not load JAX or Flax.
+"""
 
 from __future__ import annotations
 

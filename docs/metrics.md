@@ -285,7 +285,7 @@ depends on the execution environment.
 #### Google Cloud ML Diagnostics
 
 [Google Cloud ML Diagnostics](https://github.com/AI-Hypercomputer/google-cloud-mldiagnostics)
-(`tunix.rl.metrics.mldiag_backend.MLDiagScalarBackend`) streams RL training and
+(`tunix.rl.infra.metrics.mldiag_backend.MLDiagScalarBackend`) streams RL training and
 evaluation scalars to Google Cloud Logging alongside TensorBoard. See
 [RL Monitoring and Profiling with Google Cloud ML Diagnostics](https://github.com/google/tunix/blob/main/docs/ml_diagnostics.md)
 for setup and per-role profiling instructions.

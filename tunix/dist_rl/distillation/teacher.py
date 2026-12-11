@@ -26,7 +26,7 @@ import urllib.parse
 
 from absl import logging
 import numpy as np
-from tunix.dist_rl.common import datatypes
+from tunix.rl.common import datatypes
 
 # Scores unbatched, unpacked trajectories under a frozen teacher: returns one
 # fp32 logprob vector per payload, aligned to its completion tokens.

@@ -41,9 +41,9 @@ from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
-from tunix.dist_rl.orchestrator import worker_registry
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_registry
+from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.weight_sync import basic_handler
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import worker_registry_testing

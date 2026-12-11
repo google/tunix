@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compatibility re-export for MaxText until MaxText migrates to tunix.dist_rl."""
+"""Compatibility re-export for MaxText until MaxText migrates to tunix.rl."""
 
-# TODO(tsbao): Remove this shim once MaxText migrates to tunix.dist_rl.
+# TODO(tsbao): Remove this shim once MaxText migrates to tunix.rl.
 # Both `from ... import *` and `sys.modules[__name__] = _abstract_trainer` are
 # intentional: static type checkers (pytype) inspect the wildcard import, while
 # the `sys.modules` alias preserves runtime module identity and `mock.patch`
-# compatibility across `tunix.experimental` and `tunix.dist_rl`.
+# compatibility across `tunix.experimental` and `tunix.rl`.
 import sys
 from tunix.rl.train import abstract_trainer as _abstract_trainer
 from tunix.rl.train.abstract_trainer import *  # pylint: disable=wildcard-import,unused-wildcard-import

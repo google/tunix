@@ -20,8 +20,8 @@ from typing import Any, Optional
 
 import numpy as np
 import tunix.generate.tokenizer_adapter as tok_adapter
-from tunix.rl import packing
 from tunix.rl.agentic.parser.chat_template_parser import parser as chat_template_parser
+from tunix.rl.common import packing
 
 
 def left_pad(x, length, pad, dtype=np.int32):
