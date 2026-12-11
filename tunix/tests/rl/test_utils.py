@@ -27,13 +27,13 @@ import unittest
 import zlib
 import numpy as np
 from tunix.common import configs
-from tunix.dist_rl.worker import remote_execution
-from tunix.dist_rl.worker import task_session
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.common import datatypes
 from tunix.rl.common import registry
+from tunix.rl.infra.worker import remote_execution
+from tunix.rl.infra.worker import task_session
 from tunix.rl.rollout import sampler as base_sampler_lib
 from tunix.rl.train import abstract_trainer
 from tunix.rl.weight_sync import weight_sync

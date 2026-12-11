@@ -14,7 +14,7 @@
 
 # Strict on-policy GRPO defaults for Qwen3-0.6B on nvidia/OpenMathInstruct-2,
 # reproducing AI-Hypercomputer/tpu-recipes (rl/ironwood/qwen3-0.6b-grpo) with
-# tunix.dist_rl. Layered on top of `launch/common/base_dist_config.yaml`.
+# tunix.dist_rl. Layered on top of `deployment/launch/base_dist_config.yaml`.
 
 model_config:
   model_name: "Qwen3-0.6B"

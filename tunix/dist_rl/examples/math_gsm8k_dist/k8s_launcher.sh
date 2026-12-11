@@ -16,7 +16,7 @@
 # Launches the distributed GSM8K GRPO recipe on GKE (JobSet /
 # LeaderWorkerSet), layering the GKE cluster and mesh overrides below on top of
 # `gsm8k.yaml`. `otel` / `stop-otel` deploy / delete the OpenTelemetry
-# collector (see `launch/common/k8s.sh`).
+# collector (see `deployment/launch/k8s.sh`).
 #
 # Usage:
 #   bash k8s_launcher.sh [start|stop|orchestrator|trainer|rollout|otel|stop-otel] \
@@ -31,7 +31,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # `cluster_config.k8s.tunix_image=...` on the command line.
 TUNIX_IMAGE=${TUNIX_IMAGE:-}
 
-exec "${DIR}/../../launch/common/launch.sh" \
+exec "${DIR}/../../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/gsm8k.yaml" \
   actor_model_config.mesh.shape="(16,1,1)" \
   actor_model_config.mesh.axis_names="('fsdp','tp','expert')" \

@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.rl.common import sharded_logps_head
 from tunix.rl.common import train_common as common
 from tunix.sft import utils
 from tunix.tests import test_common as tc
@@ -397,6 +400,61 @@ class CommonTest(parameterized.TestCase):
               atol=1e-5,
               rtol=1e-5,
           )
+
+  def test_compute_per_token_logps_sharded_head_hook(self):
+    model = tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    graphdef, state = nnx.split(model)
+    tokens = jnp.array(
+        [[1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 0, 0, 0, 0]],
+        dtype=jnp.int32,
+    )
+    segment_ids = jnp.array(
+        [[1, 1, 1, 1, 2, 2, 2, 2], [1, 1, 1, 1, 0, 0, 0, 0]],
+        dtype=jnp.int32,
+    )
+    segment_positions = jnp.array(
+        [[0, 1, 2, 3, 0, 1, 2, 3], [0, 1, 2, 3, 0, 1, 2, 3]],
+        dtype=jnp.int32,
+    )
+    # Packed rows consult the sharded head and fall back cleanly when no mesh
+    # is active.
+    with mock.patch.object(
+        sharded_logps_head,
+        "maybe_compute_sharded_chunked_logps",
+        wraps=sharded_logps_head.maybe_compute_sharded_chunked_logps,
+        autospec=True,
+    ) as sharded_fn:
+      out = common.compute_per_token_logps(
+          graphdef,
+          state,
+          jnp.zeros((2, 0), dtype=jnp.int32),
+          tokens,
+          pad_id=0,
+          eos_id=-1,
+          segment_ids=segment_ids,
+          segment_positions=segment_positions,
+          chunk_size=4,
+      )
+    sharded_fn.assert_called_once()
+    self.assertEqual(out.shape, (2, 8))
+
+    # Unpacked rows skip the sharded head entirely.
+    with mock.patch.object(
+        sharded_logps_head,
+        "maybe_compute_sharded_chunked_logps",
+        autospec=True,
+    ) as sharded_fn:
+      unpacked = common.compute_per_token_logps(
+          graphdef,
+          state,
+          tokens[:, :4],
+          tokens[:, 4:],
+          pad_id=0,
+          eos_id=-1,
+          chunk_size=4,
+      )
+    sharded_fn.assert_not_called()
+    self.assertEqual(unpacked.shape, (2, 4))
 
   def test_np_make_completion_mask(self):
     completion_ids = np.array(
@@ -1917,7 +1975,7 @@ class ProcessIdsTokenMaskTest(absltest.TestCase):
         self.assertTrue(bool(jnp.all(grad == 0.0)))
 
   def test_decode_routed_experts_jax_matches_host_decoder(self):
-    from tunix.rl import packing  # pylint: disable=g-import-not-at-top
+    from tunix.rl.common import packing  # pylint: disable=g-import-not-at-top
 
     rng = np.random.default_rng(42)
     # 1. Mode 1: uint8 [B, T, L, K]
@@ -1980,7 +2038,7 @@ class ProcessIdsTokenMaskTest(absltest.TestCase):
       common.decode_routed_experts_jax(jnp.zeros((8, 4, 5), dtype=jnp.int16))
 
   def test_compute_per_token_logps_decodes_compact_routed_experts(self):
-    from tunix.rl import packing  # pylint: disable=g-import-not-at-top
+    from tunix.rl.common import packing  # pylint: disable=g-import-not-at-top
 
     captured_forced: list[np.ndarray] = []
 

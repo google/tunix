@@ -23,7 +23,7 @@ import traceback
 from typing import Any
 
 import grpc
-from tunix.dist_rl.worker import remote_execution
+from tunix.rl.infra.worker import remote_execution
 
 ANY: str = "*"
 

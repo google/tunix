@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Zero-dependency OpenTelemetry instrument catalog and URL helper for dist_rl.
+"""Zero-dependency OpenTelemetry instrument catalog and URL helper for Tunix RL.
 
 Every streaming instrument is declared once here as an `InstrumentSpec` (with
-`deps = []` under the namespace package `tunix.rl.common`, so OSS and
+`deps = []` under the lazy-export package `tunix.rl.common`, so OSS and
 Blaze launchers never pull in JAX or compiled worker extensions). Producer
 modules build their OpenTelemetry meters from these specs, and
 `otel_dashboard.py` reads the same registry and groups charts by `role` with

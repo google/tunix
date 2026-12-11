@@ -64,9 +64,9 @@ verify_install() {
 }
 
 compile_protos() {
-  local proto_dir="${ROOT_DIR}/tunix/dist_rl/distributed"
+  local proto_dir="${ROOT_DIR}/tunix/deployment"
   if [[ ! -d "${proto_dir}" ]]; then
-    proto_dir="${ROOT_DIR}/../tunix/dist_rl/distributed"
+    proto_dir="${ROOT_DIR}/../tunix/deployment"
   fi
   if [[ ! -d "${proto_dir}" ]]; then
     echo "Skipping distributed protobuf compilation (source directory not present yet)."
@@ -76,14 +76,14 @@ compile_protos() {
   echo "Compiling distributed runtime gRPC protobuf definitions..."
   "${PIP[@]}" grpcio-tools
   local base_dir
-  base_dir=$(cd "${proto_dir}/../../.." && pwd)
+  base_dir=$(cd "${proto_dir}/../.." && pwd)
 
   (
     cd "${base_dir}"
-    find tunix/dist_rl/distributed -name "*.proto" -exec \
+    find tunix/deployment -name "*.proto" -exec \
       python3 -m grpc_tools.protoc -I. --python_out=. --grpc_python_out=. {} +
   )
-  python3 -c "import tunix.dist_rl.distributed.runtime.discovery.discovery_service_pb2"
+  python3 -c "import tunix.deployment.runtime.discovery.discovery_service_pb2"
   echo "Distributed protobuf definitions compiled and verified."
 }
 

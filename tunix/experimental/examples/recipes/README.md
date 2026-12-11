@@ -2,7 +2,7 @@
 
 `mlperf_35b_128_v5p.sh` runs the MLPerf DeepSWE recipe (Qwen3.5-35B-A3B MoE,
 OpenHands CodeAct agent, 128 TPU v5p chips) on GKE through the shared launcher
-(`tunix/dist_rl/launch/`). `mlperf_35b_128_v5p.yaml` holds the recipe; the
+(`tunix/deployment/`). `mlperf_35b_128_v5p.yaml` holds the recipe; the
 script adds the libtpu flags of the trainer, the Pathways workers and the
 Pathways proxy, and passes its arguments to `launch.sh`. Pass the per-run
 settings as `section.key=value` arguments:
@@ -34,7 +34,7 @@ without deploying, and `stop` with the same arguments to tear the run down.
 `mlperf_397b_256_v7x.sh` runs the MLPerf 397B DeepSWE recipe
 (Qwen3.5-397B-A17B MoE, 512 routed experts, OpenHands CodeAct agent, 256 TPU
 v7x chips: 128-chip Pathways trainer + 32 single-host FP8 MoE `tpu7x:2x2x1`
-rollout workers) on GKE through `tunix/dist_rl/launch/`:
+rollout workers) on GKE through `tunix/deployment/`:
 
 ```bash
 B=gs://<bucket>

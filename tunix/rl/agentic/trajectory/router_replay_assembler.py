@@ -21,8 +21,8 @@ import dataclasses
 
 from absl import logging
 import numpy as np
-from tunix.rl import packing
 from tunix.rl.agentic.agents import agent_types
+from tunix.rl.common import packing
 
 IntLike = int | np.integer
 

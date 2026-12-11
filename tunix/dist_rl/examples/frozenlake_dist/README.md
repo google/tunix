@@ -2,7 +2,7 @@
 
 This directory ports the Qwen3, Qwen3.5, and Gemma4 E2B FrozenLake recipes under
 `examples/frozenlake/` to the distributed RL stack. It runs on the shared
-launcher and node mains in `tunix/dist_rl/launch/`: the control plane runs on
+launcher and node mains in `tunix/deployment/`: the control plane runs on
 CPU, while the generic distributed trainer and rollout workers own model
 execution.
 
@@ -14,7 +14,7 @@ seed/size/frozen-probability distribution as the original dataset recipe, but
 are generated directly in memory without Grain, pandas, or Parquet; they are
 shuffled once and repeated in the same order every epoch.
 
-`frozenlake.yaml` (on top of `launch/common/base_dist_config.yaml`) preserves
+`frozenlake.yaml` (on top of `deployment/launch/base_dist_config.yaml`) preserves
 the reference Qwen3 recipe: Qwen3-8B, 64 prompt groups per full step, 64 prompt
 groups per optimizer update, 8 generations, 8 turns, GSPO-token loss, RLOO
 advantages, asymmetric clipping (`0.003`/`0.005`), `sequence-mean-token-mean`
@@ -89,7 +89,7 @@ bash tunix/dist_rl/examples/frozenlake_dist/launcher.sh \
   run_mode=eval eval_config.attempts_per_prompt=4 eval_config.temperature=0.7
 ```
 
-`eval_config` (see `launch/common/base_dist_config.yaml`) holds only what
+`eval_config` (see `deployment/launch/base_dist_config.yaml`) holds only what
 differs from training; `eval_config.data_config` is merged over `data_config`.
 
 ## Gemma4 E2B

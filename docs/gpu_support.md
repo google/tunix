@@ -45,7 +45,7 @@ As of right now, JAX GPU support covers the following components and boundaries:
     `train_frozenlake_qwen3.py`).
 *   **Not Yet Supported — Disaggregated Distributed RL Stack
     (`tunix.dist_rl`)**: Multi-node `RLProgram` / `StandardRLProgram`
-    orchestration, `tunix.dist_rl.worker.{trainer_worker,rollout_worker}` worker
+    orchestration, `tunix.rl.infra.worker.{trainer_worker,rollout_worker}` worker
     nodes (`TrainerWorker`, `RolloutWorker`), and cross-slice Raiden weight sync
     (`tunix.rl.weight_sync`).
 *   **Not Yet Supported — External / vLLM JAX Rollout Workers

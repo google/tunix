@@ -22,8 +22,6 @@ import threading
 import time
 import types
 from typing import Any, Callable, Dict, Optional, Sequence, Union
-from tunix.dist_rl.worker import staging_buffer as staging_buffer_lib
-from tunix.dist_rl.worker import traffic_controller as traffic_controller_lib
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.common import datatypes
@@ -31,6 +29,8 @@ from tunix.rl.common import lineage
 from tunix.rl.common import otel_events
 from tunix.rl.common import otel_registry
 from tunix.rl.common import timeouts as timeouts_lib
+from tunix.rl.infra.worker import staging_buffer as staging_buffer_lib
+from tunix.rl.infra.worker import traffic_controller as traffic_controller_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import collector as collector_lib
 from tunix.rl.rollout import sampler as sampler_lib

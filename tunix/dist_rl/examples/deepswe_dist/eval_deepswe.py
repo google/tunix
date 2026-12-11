@@ -410,7 +410,7 @@ async def collect_worker(handle, jobs, limit, args, on_result):
 
 
 async def run_controller(args: argparse.Namespace) -> dict[str, object]:
-  from tunix.dist_rl.worker import remote_execution
+  from tunix.rl.infra.worker import remote_execution
 
   entries = load_entries(args)
   attempts = args.num_rollouts_per_instance
@@ -573,10 +573,10 @@ async def run_worker(args: argparse.Namespace):
   from transformers import AutoTokenizer
   from tunix.common import configs
   from tunix.dist_rl.examples.deepswe_dist import deepswe
-  from tunix.dist_rl.worker import remote_execution, rollout_worker
   from tunix.generate import tokenizer_adapter
   from tunix.rl.agentic.parser.chat_template_parser import parser
   from tunix.rl.common import datatypes
+  from tunix.rl.infra.worker import remote_execution, rollout_worker
   from tunix.rl.rollout import inprocess_vllm_sampler
 
   if args.mesh_fsdp * args.mesh_tp != jax.device_count():

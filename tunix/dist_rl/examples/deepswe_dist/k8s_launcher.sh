@@ -16,7 +16,7 @@
 # Launches the distributed DeepSWE GRPO recipe on GKE (JobSet), layering the
 # GKE cluster, mesh, and sandbox namespace overrides below on top of
 # `deepswe.yaml`. `otel` / `stop-otel` deploy / delete the OpenTelemetry
-# collector (see `launch/common/k8s.sh`).
+# collector (see `deployment/launch/k8s.sh`).
 #
 # Usage:
 #   bash k8s_launcher.sh [start|stop|orchestrator|trainer|rollout|otel|stop-otel] \
@@ -39,7 +39,7 @@ TUNIX_IMAGE=${TUNIX_IMAGE:-}
 # of buffering them in `pathways-proxy` gRPC.
 # Rollout: 16 single-host v5p 2x2x1 replicas, one vLLM engine (TP=4) each;
 # `jobset.tpu.yaml` does not span hosts.
-exec "${DIR}/../../launch/common/launch.sh" \
+exec "${DIR}/../../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/deepswe.yaml" \
   actor_model_config.mesh.shape="(8,8,1)" \
   actor_model_config.mesh.axis_names="('fsdp','tp','expert')" \

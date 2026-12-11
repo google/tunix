@@ -31,13 +31,13 @@ from flax import nnx
 import jax.numpy as jnp
 import numpy as np
 import optax
-from tunix.dist_rl.orchestrator import worker_registry
-from tunix.dist_rl.worker import abstract_worker
-from tunix.dist_rl.worker import rollout_worker
-from tunix.dist_rl.worker import trainer_worker
 from tunix.generate import base_sampler
 from tunix.generate import utils as gen_utils
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import worker_registry
+from tunix.rl.infra.worker import abstract_worker
+from tunix.rl.infra.worker import rollout_worker
+from tunix.rl.infra.worker import trainer_worker
 from tunix.rl.rollout import inprocess_vllm_sampler
 from tunix.rl.rollout import sampler as base_sampler_lib
 from tunix.rl.rollout import vanilla_sampler

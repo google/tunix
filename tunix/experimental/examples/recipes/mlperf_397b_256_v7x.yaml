@@ -14,7 +14,7 @@
 
 # MLPerf DeepSWE recipe: Qwen3.5-397B-A17B MoE on 256 TPU v7x chips.
 #
-# Layered on `launch/common/base_dist_config.yaml` by `mlperf_397b_256_v7x.sh`.
+# Layered on `deployment/launch/base_dist_config.yaml` by `mlperf_397b_256_v7x.sh`.
 # Holds every training setting; the command line adds only the per-run
 # environment (image, checkpoint, dataset, bucket paths, cluster); see
 # `README.md`.

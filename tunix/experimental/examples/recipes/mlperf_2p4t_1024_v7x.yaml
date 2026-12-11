@@ -16,7 +16,7 @@
 # pure text) on 1,024 compute TPU v7x chips (512c Trainer + 16x32c Rollout) plus
 # a 4c CPU-only Orchestrator (1,028 physical chips total).
 #
-# Layered on `launch/common/base_dist_config.yaml` by `mlperf_2p4t_1024_v7x.sh`.
+# Layered on `deployment/launch/base_dist_config.yaml` by `mlperf_2p4t_1024_v7x.sh`.
 # Holds every training setting; the command line adds only the per-run
 # environment (image, checkpoint, dataset, bucket paths, cluster/queue); see
 # `README.md`.

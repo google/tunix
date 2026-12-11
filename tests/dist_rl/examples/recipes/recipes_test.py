@@ -18,8 +18,8 @@ from __future__ import annotations
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from tunix.dist_rl.launch.common import launcher_testing
-from tunix.dist_rl.launch.common import resolve_config
+from tunix.deployment.launch import launcher_testing
+from tunix.deployment.launch import resolve_config
 import yaml
 
 _CI_SMOKE = launcher_testing.Expected(

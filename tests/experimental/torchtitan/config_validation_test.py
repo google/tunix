@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from absl.testing import absltest
-from tunix.dist_rl.launch.common import resolve_config
+from tunix.deployment.launch import resolve_config
 from tunix.experimental.torchtitan import config_validation
 
 

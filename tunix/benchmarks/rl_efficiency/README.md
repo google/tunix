@@ -1,7 +1,7 @@
 # Distributed vs. Agentic RL Efficiency Benchmark
 
 `benchmark.py` runs one GRPO workload on the distributed stack
-(`tunix/dist_rl/launch/`) or the agentic stack (`tunix.cli.grpo_main`), then
+(`tunix/deployment/`) or the agentic stack (`tunix.cli.grpo_main`), then
 compares their recorded timings.
 
 ## Files
@@ -25,7 +25,7 @@ two-chip actor and rollout meshes, and one prompt group (8 trajectories) per
 microbatch. The benchmark injects timing hooks through
 `cluster_config.roles.trainer.main`, `cluster_config.roles.rollout.main`, and
 `cluster_config.roles.orchestrator.main`, which wrap the node mains in
-`../../dist_rl/launch/nodes/`.
+`../../deployment/nodes/`.
 
 ## Running
 
