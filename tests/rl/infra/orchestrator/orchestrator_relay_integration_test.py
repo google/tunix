@@ -375,11 +375,11 @@ class OrchestratorRelayIntegrationTest(parameterized.TestCase):
             prog = program_ref[0]
             deadline = time.monotonic() + 10.0
             while (
-                prog.scored_q.ready_groups_count < 2
+                prog.scored_q.pending_groups_count < 2
                 and time.monotonic() < deadline
             ):
               time.sleep(0.01)
-            self.assertGreaterEqual(prog.scored_q.ready_groups_count, 2)
+            self.assertGreaterEqual(prog.scored_q.pending_groups_count, 2)
             rollout_gate.set()
             if not prompt_0_in_critique.wait(timeout=10.0):
               raise TimeoutError("Timed out waiting for prompt_0 in critique")

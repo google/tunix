@@ -463,7 +463,7 @@ class FifoGroupQueue(Generic[_T]):
     del step, groups
 
   @property
-  def ready_groups_count(self) -> int:
+  def pending_groups_count(self) -> int:
     """Returns the number of groups currently buffered in the queue."""
     return len(self._ready)
 
@@ -696,7 +696,9 @@ class BatchOrderedGroupQueue(Generic[_T]):
   @property
   def pending_groups_count(self) -> int:
     """Returns the count of staged groups across all batches."""
-    return sum(len(groups) for groups in self._pending.values())
+    # Snapshot values into a list so background OTel metric scrapes cannot
+    # trip `RuntimeError: dictionary changed size during iteration`.
+    return sum(map(len, list(self._pending.values())))
 
   @property
   def dropped_late_groups_count(self) -> int:
