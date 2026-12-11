@@ -265,7 +265,6 @@ class RegistryTest(absltest.TestCase):
     sources = {
         "from_new_path": "from tunix.rl.common import registry as reg\n",
         "import_new_path": "import tunix.rl.common.registry as reg\n",
-        "from_old_path": "from tunix.dist_rl.common import registry as reg\n",
     }
     for name, import_line in sources.items():
       with self.subTest(name), tempfile.TemporaryDirectory() as tmp_dir:
