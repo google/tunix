@@ -65,6 +65,26 @@ class _Qwen3HfConfig:
   model_type: str = "qwen3"
 
 
+def _set_ffn_dims(ffn_cfg: Any, *, dim: int, hidden_dim: int) -> None:
+  """Resizes a TorchTitan feed-forward config.
+
+  TorchTitan fuses the gate (`w1`) and up (`w3`) projections into one `w13`
+  projection with twice the hidden size; older versions keep them separate.
+  """
+  if hasattr(ffn_cfg, "w13"):
+    ffn_cfg.w13.in_features = dim
+    ffn_cfg.w13.out_features = 2 * hidden_dim
+  else:
+    # TODO(jeremiahhsu): Remove this branch once the TorchTitan sync that fuses
+    # `w1`/`w3` into `w13` has landed.
+    ffn_cfg.w1.in_features = dim
+    ffn_cfg.w1.out_features = hidden_dim
+    ffn_cfg.w3.in_features = dim
+    ffn_cfg.w3.out_features = hidden_dim
+  ffn_cfg.w2.in_features = hidden_dim
+  ffn_cfg.w2.out_features = dim
+
+
 def _qwen3_hf_config_from_titan(
     titan_cfg: Any,
 ) -> _Qwen3HfConfig:
@@ -79,7 +99,8 @@ def _qwen3_hf_config_from_titan(
   return _Qwen3HfConfig(
       vocab_size=titan_cfg.vocab_size,
       hidden_size=titan_cfg.dim,
-      intermediate_size=ffn.w1.out_features,
+      # The down projection's input is the hidden size, fused gate/up or not.
+      intermediate_size=ffn.w2.in_features,
       num_hidden_layers=len(titan_cfg.layers),
       num_attention_heads=n_heads,
       num_key_value_heads=n_kv_heads,
@@ -516,12 +537,7 @@ class WeightSyncE2ETest(absltest.TestCase):
           max_context_length=64,
           theta=1000000.0,
       )
-      layer.feed_forward.w1.in_features = 128
-      layer.feed_forward.w1.out_features = inter_dim
-      layer.feed_forward.w2.in_features = inter_dim
-      layer.feed_forward.w2.out_features = 128
-      layer.feed_forward.w3.in_features = 128
-      layer.feed_forward.w3.out_features = inter_dim
+      _set_ffn_dims(layer.feed_forward, dim=128, hidden_dim=inter_dim)
 
     custom_model = cfg_m.build().to(torch.float32)
     torch.manual_seed(99)

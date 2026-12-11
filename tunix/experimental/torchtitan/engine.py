@@ -38,13 +38,13 @@ from torchtitan.components.optimizer.utils import init_optim_state
 from torchtitan.components.optimizer.utils import load_flat_optim_state_dict
 from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
 from torchtitan.distributed.utils import clip_grad_norm_ as titan_clip_grad_norm_
+from torchtitan.experiments.tpu import utils as tpu_utils
 from torchtitan.experiments.tpu.components import unflatten_shim
 from torchtitan.models.common.decoder import Decoder
 from tunix.experimental.torchtitan import grpo_loss
 from tunix.experimental.torchtitan import model_registry
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
-
 
 def round_up_to_bucket(length: int, bucket_size: int) -> int:
   """Rounds `length` up to the nearest multiple of `bucket_size`."""
@@ -382,11 +382,23 @@ class TorchTitanEngine:
       )
     titan_sd = self.state_dict_adapter.from_hf(hf_sd)
 
-    # Merge fused QKV projections if any module uses FusedQKVLinear
-    for mod_name, module in self.model.named_modules():
-      if hasattr(module, "_merge_qkv_on_load"):
-        prefix = f"{mod_name}." if mod_name else ""
-        module._merge_qkv_on_load(module, titan_sd, prefix)  # pylint: disable=protected-access
+    # TorchTitan modules that fuse parameters (Q/K/V into `wqkv`, the
+    # feed-forward gate and up projections into `w13`) keep the unfused
+    # checkpoint keys and merge them in a `load_state_dict` pre-hook. The
+    # weights are copied into the parameters directly below, so run the same
+    # merges here, through TorchTitan's own helper.
+    merge_into_fused_parameters = getattr(
+        tpu_utils, "merge_into_fused_parameters", None
+    )
+    if merge_into_fused_parameters is not None:
+      titan_sd = merge_into_fused_parameters(self.model, titan_sd)
+    else:
+      # TODO(jeremiahhsu): Remove this fallback once the TorchTitan sync that
+      # adds `merge_into_fused_parameters` (and the `w13` fusion) has landed.
+      for mod_name, module in self.model.named_modules():
+        if hasattr(module, "_merge_qkv_on_load"):
+          prefix = f"{mod_name}." if mod_name else ""
+          module._merge_qkv_on_load(module, titan_sd, prefix)  # pylint: disable=protected-access
 
     if getattr(self.model, "enable_weight_tying", False):
       if (
