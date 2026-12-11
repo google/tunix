@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any, cast
+
 from absl.testing import absltest
+from absl.testing import parameterized
+import numpy as np
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.infra.orchestrator import step_telemetry
@@ -535,6 +539,214 @@ class AggregateTrainerDataWaitTest(absltest.TestCase):
             "perf/trainer_data_wait_max": 2.0,
         },
     )
+
+
+def _payload(mask, advantages) -> datatypes.RLTrainerPayload:
+  mask_arr = np.asarray(mask, dtype=np.float32)
+  return datatypes.RLTrainerPayload(
+      prompt_ids=np.array([1], dtype=np.int32),
+      prompt_mask=np.array([1.0], dtype=np.float32),
+      completion_ids=np.arange(mask_arr.size, dtype=np.int32),
+      completion_mask=mask_arr,
+      advantages=np.asarray(advantages, dtype=np.float32),
+  )
+
+
+def _tok_item(
+    turn_lengths,
+    *,
+    status=datatypes.TrajectoryStatus.SUCCEEDED,
+    mask=None,
+    is_valid: bool | None = None,
+) -> datatypes.TrajectoryItem:
+  traj: dict[str, object] = {"status": status}
+  if turn_lengths is not None:
+    traj["assistant_turn_lengths"] = turn_lengths
+  if mask is not None:
+    traj["conversation_masks"] = np.asarray(mask, dtype=np.float32)
+  return datatypes.TrajectoryItem(
+      prompt_id="p0", group_index=0, traj=traj, is_valid=is_valid
+  )
+
+
+class OrchestratorGoodputTelemetryTest(parameterized.TestCase):
+
+  def test_sampled_tokens_handles_missing_and_present_turn_lengths(self):
+    self.assertIsNone(
+        step_telemetry.sampled_tokens(
+            datatypes.TrajectoryItem(prompt_id="p0", group_index=0, traj=None)
+        )
+    )
+    self.assertIsNone(step_telemetry.sampled_tokens(_tok_item(None)))
+    self.assertEqual(step_telemetry.sampled_tokens(_tok_item([])), 0)
+    self.assertEqual(step_telemetry.sampled_tokens(_tok_item([3, 2])), 5)
+    np_count = step_telemetry.sampled_tokens(
+        _tok_item(np.array([3, 2], dtype=np.int32))
+    )
+    self.assertEqual(np_count, 5)
+    self.assertIs(type(np_count), int)
+
+  def test_classify_scored_goodput_partitions_tokens_and_trajectories(self):
+    overlong = _tok_item(
+        (3,),
+        status=datatypes.TrajectoryStatus.MAX_STEPS_REACHED,
+        mask=[0, 0, 0],
+    )
+    self.assertFalse(overlong.is_valid)
+    items = [
+        _tok_item((4,)),
+        _tok_item((3,)),
+        _tok_item((3,)),
+        overlong,
+        _tok_item((2,), status=datatypes.TrajectoryStatus.FAILED),
+        _tok_item((1,), status="timeout"),
+        _tok_item(None, status=datatypes.TrajectoryStatus.FAILED),
+        _tok_item(None),
+    ]
+    payloads = [
+        _payload([1, 1, 1, 0], [0.5, -0.5, 1e-9, 0.0]),
+        _payload([1, 1, 0], [-0.25]),
+        _payload([1, 1, 0], [0.0, 1e-9, 0.0]),
+        _payload([0, 0, 0], [0.0, 0.0, 0.0]),
+        _payload([0, 0], [0.0, 0.0]),
+        _payload([0], [0.0]),
+        _payload([0], [0.0]),
+        _payload([1], [1.0]),
+    ]
+    tokens, trajs = step_telemetry.classify_scored_goodput(items, payloads)
+    self.assertEqual(
+        tokens,
+        {"effective": 4, "zero_advantage": 3, "loss_masked": 6, "invalid": 3},
+    )
+    self.assertEqual(
+        trajs,
+        {"effective": 3, "zero_advantage": 1, "loss_masked": 1, "invalid": 3},
+    )
+    self.assertLen(items, sum(trajs.values()))
+    # Exact loss_tokens == sampled boundary (standard TitoTokenStream layout).
+    self.assertEqual(
+        step_telemetry.classify_scored_goodput(
+            [_tok_item((3,))], [_payload([1, 1, 1], [0.5, 0.0, -0.5])]
+        ),
+        ({"effective": 2, "zero_advantage": 1}, {"effective": 1}),
+    )
+    with self.assertRaisesRegex(ValueError, "traj_p0_g0.*exceeding sampled"):
+      step_telemetry.classify_scored_goodput(
+          [_tok_item((2,))], [_payload([1, 1, 1], [0.5, -0.5, 0.25])]
+      )
+    self.assertEqual(step_telemetry.classify_scored_goodput([], []), ({}, {}))
+
+    with self.assertRaisesRegex(ValueError, "advantages shape"):
+      step_telemetry.classify_scored_goodput(
+          [items[0]], [_payload([1, 1, 1], [0.5, 0.5])]
+      )
+    with self.assertRaises(ValueError):
+      step_telemetry.classify_scored_goodput([items[0]], [])
+
+  def test_filtered_goodput_splits_stale_and_tied_drops(self):
+    overlong = _tok_item(
+        [6], status=datatypes.TrajectoryStatus.MAX_STEPS_REACHED, mask=[0] * 6
+    )
+    self.assertFalse(overlong.is_valid)
+    partial_mask = _tok_item([4], mask=[1, 1, 0, 1, 0])
+    group = [
+        _tok_item([4, 1]),
+        partial_mask,
+        overlong,
+        _tok_item([3], status=datatypes.TrajectoryStatus.FAILED),
+        _tok_item([2], status="timeout"),
+        _tok_item(None),
+    ]
+    self.assertEqual(
+        step_telemetry.filtered_goodput(group),
+        ({"filtered": 20}, {"filtered": 6}),
+    )
+    self.assertEqual(
+        step_telemetry.filtered_goodput(
+            group, filter_reason=step_telemetry.FILTER_REASON_TIED_REWARDS
+        ),
+        (
+            {"zero_advantage": 8, "loss_masked": 7, "invalid": 5},
+            {"zero_advantage": 3, "loss_masked": 1, "invalid": 2},
+        ),
+    )
+    # Exact loss_tokens == sampled boundary (standard TitoTokenStream layout).
+    self.assertEqual(
+        step_telemetry.filtered_goodput(
+            [_tok_item([3], mask=[1, 1, 1])],
+            filter_reason=step_telemetry.FILTER_REASON_TIED_REWARDS,
+        ),
+        ({"zero_advantage": 3}, {"zero_advantage": 1}),
+    )
+    # Explicit is_valid=True override with all-zero masks still classifies both
+    # tokens and trajectory as loss_masked (matching classify_scored_goodput).
+    self.assertEqual(
+        step_telemetry.filtered_goodput(
+            [
+                _tok_item([4], mask=[0, 0, 0, 0], is_valid=True),
+                _tok_item(None, mask=[0, 0], is_valid=True),
+            ],
+            filter_reason=step_telemetry.FILTER_REASON_TIED_REWARDS,
+        ),
+        ({"loss_masked": 4}, {"loss_masked": 2}),
+    )
+    self.assertEqual(step_telemetry.filtered_goodput(()), ({}, {}))
+    with self.assertRaisesRegex(ValueError, "Unknown filter_reason"):
+      step_telemetry.filtered_goodput(
+          (), filter_reason=cast(Any, "bogus_reason")
+      )
+
+  @parameterized.named_parameters(
+      ("mask_exceeds_sampled", [2], [1, 1, 1]),
+      ("empty_turns_nonzero_mask", [], [1]),
+  )
+  def test_filtered_goodput_rejects_mask_exceeding_sampled(
+      self, turn_lengths, mask
+  ):
+    with self.assertRaisesRegex(ValueError, "traj_p0_g0.*exceeding sampled"):
+      step_telemetry.filtered_goodput(
+          [_tok_item(turn_lengths, mask=mask)],
+          filter_reason=step_telemetry.FILTER_REASON_TIED_REWARDS,
+      )
+
+  def test_rollout_duration_segments_group_level_and_edge_cases(self):
+    # Multi-item group with staggered dispatches: group_e2e spans earliest
+    # dispatch (10.0) to latest finish (18.5); group_straggler spans 15.0..18.5.
+    i0 = _health_item(0, window=(10.0, 15.0))
+    i1 = _health_item(1, window=(11.0, 18.5))
+    self.assertEqual(
+        step_telemetry.rollout_duration_segments([i0, i1]),
+        [("group_e2e", 8.5), ("group_straggler", 3.5)],
+    )
+
+    # Single-item group (or only one windowed item) omits group_straggler.
+    solo = _health_item(0, window=(10.0, 12.0))
+    untagged = _health_item(1, window=None)
+    self.assertEqual(
+        step_telemetry.rollout_duration_segments([solo]),
+        [("group_e2e", 2.0)],
+    )
+    self.assertEqual(
+        step_telemetry.rollout_duration_segments([solo, untagged]),
+        [("group_e2e", 2.0)],
+    )
+
+    # Cross-host NTP clock skew where finish < dispatch clamps group_e2e to 0.0.
+    skewed = _health_item(0, window=(10.0, 9.5))
+    self.assertEqual(
+        step_telemetry.rollout_duration_segments([skewed]),
+        [("group_e2e", 0.0)],
+    )
+
+    # Empty or windowless groups emit nothing.
+    self.assertEqual(step_telemetry.rollout_duration_segments([]), [])
+    self.assertEqual(step_telemetry.rollout_duration_segments([untagged]), [])
+
+    # Malformed non-LineageContext metadata fails loudly via extract_lineage.
+    malformed = _health_item(0, window=(10.0, 12.0))
+    malformed.metadata["lineage"] = "ignored"
+    with self.assertRaises(TypeError):
+      step_telemetry.rollout_duration_segments([malformed])
 
 
 if __name__ == "__main__":

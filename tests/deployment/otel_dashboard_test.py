@@ -593,6 +593,18 @@ class OtelDashboardTest(absltest.TestCase):
     )
     by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
 
+    for title in (
+        "tunix.goodput.tokens.total",
+        "tunix.goodput.trajectories.total",
+    ):
+      with self.subTest(title=title):
+        fate_ds = by_title[title]["xyChart"]["dataSets"][0]
+        fate_agg = fate_ds["timeSeriesQuery"]["timeSeriesFilter"]["aggregation"]
+        self.assertEqual(fate_ds["plotType"], "STACKED_AREA")
+        self.assertEqual(fate_agg["perSeriesAligner"], "ALIGN_RATE")
+        self.assertEqual(fate_agg["crossSeriesReducer"], "REDUCE_SUM")
+        self.assertEqual(fate_agg["groupByFields"], ["metric.label.fate"])
+
     phase_agg = _queries(by_title["tunix.orchestrator.phase.time_sec"])[0][
         "aggregation"
     ]
@@ -602,6 +614,12 @@ class OtelDashboardTest(absltest.TestCase):
 
     self.assertIn("tunix.orchestrator.step.duration (p50)", by_title)
     self.assertIn("tunix.orchestrator.step.duration (p99)", by_title)
+    for title in (
+        "tunix.orchestrator.rollout.duration (p50)",
+        "tunix.orchestrator.rollout.duration (p99)",
+    ):
+      rollout_agg = _queries(by_title[title])[0]["aggregation"]
+      self.assertEqual(rollout_agg["groupByFields"], ["metric.label.segment"])
     queue_ds = by_title["tunix.orchestrator.queue.groups"]["xyChart"][
         "dataSets"
     ][0]

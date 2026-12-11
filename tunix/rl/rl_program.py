@@ -929,9 +929,9 @@ class StandardRLProgram(RLProgram):
           current_policy_version=lambda: self.trainer_policy_version,
           on_group_filtered=self._on_raw_group_filtered,
       )
-    # Streaming OpenTelemetry metrics for step progress, phase durations, and
-    # orchestrator queues; a no-op until `otel_setup.setup_metrics` installs a
-    # provider.
+    # Streaming OpenTelemetry metrics for step progress, orchestrator queues,
+    # token goodput, group rollout durations, and phase durations; a no-op until
+    # `otel_setup.setup_metrics` installs a provider.
     # `otel_meter_provider` overrides the process-global provider, for tests.
     self._otel_metrics = otel_metrics.OrchestratorOtelMetrics(
         mode=self.mode.value,
@@ -1031,18 +1031,36 @@ class StandardRLProgram(RLProgram):
       self,
       group: list[datatypes.TrajectoryItem],
       *,
-      filter_reason: str = otel_events.FILTER_REASON_VERSION_WINDOW,
+      filter_reason: otel_events.FilterReason = (
+          otel_events.FILTER_REASON_VERSION_WINDOW
+      ),
   ) -> None:
-    """Notifies `dispatch_window`, emits drop lineage, and frees staged refs."""
+    """Notifies `dispatch_window`, frees staged refs, and records drop stats."""
+    if filter_reason not in step_telemetry.FILTER_REASONS:
+      raise ValueError(f"Unknown filter_reason {filter_reason!r}.")
     self.dispatch_window.on_group_filtered(group)
+    if self._relay is not None:
+      self._relay.release_dropped_refs(group)
+    if self._otel_metrics.enabled:
+      self._otel_metrics.record_goodput(
+          *step_telemetry.filtered_goodput(group, filter_reason=filter_reason)
+      )
+    self._record_rollout_duration(group)
     self._otel_event_logs.record_filtered_group(
         group,
         policy_version=self.trainer_policy_version,
         filter_reason=filter_reason,
     )
-    if self._relay is not None:
-      self._relay.release_dropped_refs(group)
     self._notify_group_prompt_finished(group)
+
+  def _record_rollout_duration(
+      self, items: Sequence[datatypes.TrajectoryItem]
+  ) -> None:
+    """Streams group-level rollout turnaround and straggler spread to OTel."""
+    if not self._otel_metrics.enabled:
+      return
+    for segment, dur_s in step_telemetry.rollout_duration_segments(items):
+      self._otel_metrics.record_rollout_duration(segment, dur_s)
 
   def _lineage_metadata(
       self, metadata: Mapping[str, Any] | None
@@ -1367,6 +1385,11 @@ class StandardRLProgram(RLProgram):
     critique_time_s = time.monotonic() - critique_start
     self._otel_metrics.record_phase_time("critique", critique_time_s)
     self._otel_event_logs.record_scored_group(items, rewards)
+    if self.opd_config is None and self._otel_metrics.enabled:
+      self._otel_metrics.record_goodput(
+          *step_telemetry.classify_scored_goodput(items, payloads)
+      )
+    self._record_rollout_duration(items)
     return ScoredGroup(
         payloads=tuple(payloads),
         items=tuple(items),
@@ -1447,6 +1470,11 @@ class StandardRLProgram(RLProgram):
         max_prompt_length=max_prompt_length,
         max_response_length=max_response_length,
     )
+    if self._otel_metrics.enabled:
+      updated_token_fates, updated_traj_fates = await asyncio.to_thread(
+          step_telemetry.classify_scored_goodput, scored_group.items, updated
+      )
+      self._otel_metrics.record_goodput(updated_token_fates, updated_traj_fates)
     return dataclasses.replace(
         scored_group,
         payloads=tuple(updated),
@@ -1808,8 +1836,9 @@ class StandardRLProgram(RLProgram):
     advantage_abs_mean = (
         float(np.mean(np.abs(step_advantages))) if step_advantages else 0.0
     )
+    zero_atol = step_telemetry.ZERO_ADVANTAGE_ATOL
     advantage_nonzero_frac = (
-        float(np.mean(np.abs(step_advantages) > 1e-8))
+        float(np.mean(np.abs(step_advantages) > zero_atol))
         if step_advantages
         else 0.0
     )

@@ -35,17 +35,22 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from opentelemetry.sdk import metrics as sdk_metrics
+from opentelemetry.sdk.metrics import export as sdk_metrics_export
 import optax
 from tunix.rl import rl_program
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
+from tunix.rl.common import otel_registry
 from tunix.rl.distillation import on_policy
 from tunix.rl.distillation import teacher
 from tunix.rl.distillation import vllm_teacher
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import rl_engine_interface
+from tunix.rl.infra.orchestrator import step_telemetry
 from tunix.rl.infra.worker import trainer_worker
 from tunix.rl.train import peft_trainer_v2
+from tunix.tests.rl import otel_testing
 
 _VOCAB = 6
 _GROUP_SIZE = 8
@@ -331,6 +336,73 @@ class OPDProgramTest(_ProgramTestCase):
     self.assertEqual(
         scored.reward_log_metrics["opd/skipped_trajectories"][0], 1
     )
+
+  async def test_opd_recomputes_post_opd_token_fates_with_overlong_masking(
+      self,
+  ):
+    # Tied task rewards produce all-zero pre-OPD advantages, while OPD masks
+    # the overlong first trajectory (2 sampled tokens -> loss_masked) and
+    # gives the second trajectory [0.0, +1.0] advantages (1 zero_advantage,
+    # 1 effective). Emitting before OPD would double-count zero_advantage.
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+
+    async def _mixed_signal_teacher(payloads):
+      del payloads
+      return [
+          np.array([-0.5, -100.0, -4.0], dtype=np.float32),
+          np.array([-2.0, -2.0], dtype=np.float32),
+      ]
+
+    program = self._program(
+        opd_config=_OPD(coefficient=1.0, task_reward_coefficient=0.0),
+        teacher_scorer=_mixed_signal_teacher,
+        otel_meter_provider=provider,
+    )
+    group = _group(rewards=(0.0, 0.0))
+    group[0].traj["prompt_tokens"] = np.arange(4, dtype=np.int32)
+    group[0].traj["assistant_turn_lengths"] = [2]
+    group[1].traj["assistant_turn_lengths"] = [2]
+
+    await self._critique(program, group)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(reader)
+    fates = otel_testing.points_by_attr(
+        points, otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC, "fate"
+    )
+    self.assertEqual(
+        fates,
+        {
+            "effective": 1.0,
+            "zero_advantage": 1.0,
+            "loss_masked": 2.0,
+            "invalid": 0.0,
+            "filtered": 0.0,
+        },
+    )
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            points, otel_registry.ORCHESTRATOR_TRAJECTORY_FATE_SPEC, "fate"
+        ),
+        {
+            "effective": 1.0,
+            "zero_advantage": 0.0,
+            "loss_masked": 1.0,
+            "invalid": 0.0,
+            "filtered": 0.0,
+        },
+    )
+
+    disabled_program = self._program(
+        opd_config=_OPD(coefficient=1.0, task_reward_coefficient=0.0),
+        teacher_scorer=_mixed_signal_teacher,
+    )
+    with mock.patch.object(
+        step_telemetry, "classify_scored_goodput", autospec=True
+    ) as mock_classify:
+      await self._critique(disabled_program, group)
+    mock_classify.assert_not_called()
 
   async def test_sequence_packing_skips_no_trajectory(self):
     # Sequence packing never truncates, so the 4-token prompt trains although
