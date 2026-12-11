@@ -55,17 +55,39 @@ def round_up_to_bucket(length: int, bucket_size: int) -> int:
 
 def reject_unsupported_payload(
     payload: datatypes.RLTrainerPayload,
-    algo_config: algorithm_config.AlgorithmConfig | None = None,
 ) -> None:
-  """Rejects packed, routed-expert, sampler-IS, top-k, or fused payloads."""
+  """Rejects packed, routed-expert, top-k, or malformed payloads."""
   if payload.segment_ids is not None or payload.segment_positions is not None:
     raise ValueError(
         "TorchTitanEngine does not support packed payloads (segment_ids and"
         " segment_positions must be None)."
     )
-  if payload.sampler_is_weights is not None:
+  if (
+      payload.old_per_token_logps is not None
+      and payload.old_per_token_logps.shape != payload.completion_mask.shape
+  ):
     raise ValueError(
-        "TorchTitanEngine does not yet support non-None sampler_is_weights."
+        "RLTrainerPayload.old_per_token_logps shape"
+        f" {payload.old_per_token_logps.shape} must match completion_mask"
+        f" shape {payload.completion_mask.shape}."
+    )
+  if (
+      payload.ref_per_token_logps is not None
+      and payload.ref_per_token_logps.shape != payload.completion_mask.shape
+  ):
+    raise ValueError(
+        "RLTrainerPayload.ref_per_token_logps shape"
+        f" {payload.ref_per_token_logps.shape} must match completion_mask"
+        f" shape {payload.completion_mask.shape}."
+    )
+  if (
+      payload.sampler_is_weights is not None
+      and payload.sampler_is_weights.shape != payload.completion_mask.shape
+  ):
+    raise ValueError(
+        "RLTrainerPayload.sampler_is_weights shape"
+        f" {payload.sampler_is_weights.shape} must match completion_mask shape"
+        f" {payload.completion_mask.shape}."
     )
   if payload.routed_experts is not None:
     raise ValueError(
@@ -78,17 +100,6 @@ def reject_unsupported_payload(
     raise ValueError(
         "TorchTitanEngine does not yet support Score Centering payloads"
         " (old_topk_token_ids and old_topk_logps must be None)."
-    )
-  if (
-      algo_config is not None
-      and algo_config.use_rollout_logps
-      and payload.old_per_token_logps is not None
-      and not payload.sampler_agreement_applied
-  ):
-    raise ValueError(
-        "TorchTitanEngine does not yet support fused in-loss sampler-trainer"
-        " agreement (received old_per_token_logps with use_rollout_logps=True"
-        " and sampler_agreement_applied=False)."
     )
 
 
@@ -127,23 +138,42 @@ def _validate_custom_torch_policy_loss_fn(
         "PolicyLossOutput.loss_sum must retain the autograd graph"
         " (requires_grad=True) with respect to per_token_logps."
     )
+  if out.loss_sum.ndim != 0:
+    raise ValueError(
+        "PolicyLossOutput.loss_sum must be a 0D scalar torch.Tensor, got shape"
+        f" {tuple(out.loss_sum.shape)}."
+    )
   if not isinstance(out.denominator, torch.Tensor):
     raise TypeError(
         "PolicyLossOutput.denominator must be a torch.Tensor, got"
         f" {type(out.denominator).__name__}."
     )
-  if out.token_denom is not None and not isinstance(
-      out.token_denom, torch.Tensor
-  ):
-    raise TypeError(
-        "PolicyLossOutput.token_denom must be a torch.Tensor or None, got"
-        f" {type(out.token_denom).__name__}."
+  if out.denominator.ndim != 0:
+    raise ValueError(
+        "PolicyLossOutput.denominator must be a 0D scalar torch.Tensor, got"
+        f" shape {tuple(out.denominator.shape)}."
     )
+  if out.token_denom is not None:
+    if not isinstance(out.token_denom, torch.Tensor):
+      raise TypeError(
+          "PolicyLossOutput.token_denom must be a torch.Tensor or None, got"
+          f" {type(out.token_denom).__name__}."
+      )
+    if out.token_denom.ndim != 0:
+      raise ValueError(
+          "PolicyLossOutput.token_denom must be a 0D scalar torch.Tensor, got"
+          f" shape {tuple(out.token_denom.shape)}."
+      )
   for metric_name, metric_val in out.metrics.items():
     if not isinstance(metric_val, torch.Tensor):
       raise TypeError(
           f"PolicyLossOutput.metrics[{metric_name!r}] must be a torch.Tensor,"
           f" got {type(metric_val).__name__}."
+      )
+    if metric_val.ndim != 0:
+      raise ValueError(
+          f"PolicyLossOutput.metrics[{metric_name!r}] must be a 0D scalar"
+          f" torch.Tensor, got shape {tuple(metric_val.shape)}."
       )
 
 
@@ -233,10 +263,7 @@ class TorchTitanEngine:
     ) = None
     self.pad_id = 0
 
-    self._accum_loss_sum: torch.Tensor | None = None
-    self._accum_denom: torch.Tensor | None = None
-    self._accum_token_denom: torch.Tensor | None = None
-    self._accum_metric_sums: dict[str, torch.Tensor] = {}
+    self._metrics = grpo_loss.StepMetricAccumulator()
     self.train_step = 0
     self.policy_version = 0
 
@@ -454,29 +481,7 @@ class TorchTitanEngine:
       raise ValueError(
           f"TorchTitanEngine only supports Role.ACTOR, got {role!r}."
       )
-    temperature = (
-        1.0
-        if algo_config.temperature is None
-        else float(algo_config.temperature)
-    )
-    if temperature <= 0:
-      raise ValueError(
-          "AlgorithmConfig.temperature must be > 0, got"
-          f" {algo_config.temperature!r}."
-      )
-    if algo_config.score_centering:
-      raise ValueError(
-          "TorchTitanEngine does not yet support score_centering=True."
-      )
-    if (
-        algo_config.sampler_is is not None
-        or algo_config.sampler_rs is not None
-        or algo_config.sampler_rs_min is not None
-        or algo_config.sampler_rs_max is not None
-    ):
-      raise ValueError(
-          "TorchTitanEngine does not yet support sampler_is or sampler_rs."
-      )
+    grpo_loss.validate_supported_algo_options(algo_config)
 
     effective_loss_fn = (
         algo_config.policy_loss_fn if loss_fn is None else loss_fn
@@ -507,7 +512,7 @@ class TorchTitanEngine:
   ) -> None:
     """Warmup compilation without mutating weights or optimizer state."""
     if dummy_payload is not None:
-      reject_unsupported_payload(dummy_payload, algo_config=self.algo_config)
+      reject_unsupported_payload(dummy_payload)
     return None
 
   def _bucket_lengths(
@@ -517,7 +522,7 @@ class TorchTitanEngine:
     bucket_size = self.config.seq_bucket_size
     if bucket_size <= 0:
       return 0, None
-    p_bucket = round_up_to_bucket(prompt_len, bucket_size)
+    p_bucket = round_up_to_bucket(max(prompt_len, 1), bucket_size)
     c_bucket = round_up_to_bucket(completion_len, bucket_size)
     return c_bucket - completion_len, p_bucket + c_bucket
 
@@ -530,7 +535,9 @@ class TorchTitanEngine:
       pad_id: int,
       temperature: float,
       total_length: int | None,
-  ) -> torch.Tensor:
+      completion_mask: np.ndarray | None = None,
+      compute_entropy: bool = False,
+  ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compacts a batch, runs model forward, and returns `[B, R]` log-probs."""
     compact_tokens_np, positions_np, prompt_lens_np = (
         grpo_loss.compact_left_padded_batch_np(
@@ -539,6 +546,7 @@ class TorchTitanEngine:
             completion_ids=completion_ids,
             pad_id=pad_id,
             total_length=total_length,
+            completion_mask=completion_mask,
         )
     )
     batch_size = compact_tokens_np.shape[0]
@@ -560,11 +568,18 @@ class TorchTitanEngine:
         prompt_lens=prompt_lens,
         completion_width=completion_ids.shape[1],
     )
-    return grpo_loss.compute_selective_log_softmax(
+    if compute_entropy:
+      return grpo_loss.compute_selective_log_softmax_and_entropy(
+          logits=extracted_logits,
+          target_ids=completion_ids_t,
+          temperature=temperature,
+      )
+    logps = grpo_loss.compute_selective_log_softmax(
         logits=extracted_logits,
         target_ids=completion_ids_t,
         temperature=temperature,
     )
+    return logps, None
 
   def fwd_bwd(
       self,
@@ -576,7 +591,7 @@ class TorchTitanEngine:
           "TorchTitanEngine.configure must be called before fwd_bwd."
       )
 
-    reject_unsupported_payload(local_payload, algo_config=self.algo_config)
+    reject_unsupported_payload(local_payload)
 
     self.model.train()
 
@@ -590,6 +605,7 @@ class TorchTitanEngine:
     advantages = local_payload.advantages
     old_logps = local_payload.old_per_token_logps
     ref_logps = local_payload.ref_per_token_logps
+    sampler_is_weights = local_payload.sampler_is_weights
 
     pad_id = self.pad_id
     c_pad, total_length = self._bucket_lengths(
@@ -614,19 +630,25 @@ class TorchTitanEngine:
         ref_logps = np.pad(
             ref_logps, ((0, 0), (0, c_pad)), constant_values=0.0
         )
+      if sampler_is_weights is not None:
+        sampler_is_weights = np.pad(
+            sampler_is_weights, ((0, 0), (0, c_pad)), constant_values=0.0
+        )
 
     temperature = (
         1.0
         if self.algo_config.temperature is None
         else float(self.algo_config.temperature)
     )
-    per_token_logps = self._compute_completion_logps(
+    per_token_logps, token_entropy = self._compute_completion_logps(
         prompt_ids=prompt_ids,
         prompt_mask=prompt_mask,
         completion_ids=completion_ids,
         pad_id=pad_id,
         temperature=temperature,
         total_length=total_length,
+        completion_mask=completion_mask,
+        compute_entropy=True,
     )
     completion_mask_t = torch.from_numpy(completion_mask).to(self.device)
     advantages_t = torch.from_numpy(advantages).to(self.device)
@@ -640,20 +662,51 @@ class TorchTitanEngine:
         if ref_logps is not None
         else None
     )
-
-    loss_out = self._loss_fn(
-        algorithm_config.PolicyLossInputs(
-            per_token_logps=per_token_logps,
-            completion_mask=completion_mask_t,
-            advantages=advantages_t,
-            old_per_token_logps=old_logps_t,
-            ref_per_token_logps=ref_logps_t,
-            sampler_agreement_applied=(
-                local_payload.sampler_agreement_applied
-            ),
-        ),
-        self.algo_config,
+    sampler_is_weights_t = (
+        torch.from_numpy(sampler_is_weights).to(self.device)
+        if sampler_is_weights is not None
+        else None
     )
+
+    loss_inputs = algorithm_config.PolicyLossInputs(
+        per_token_logps=per_token_logps,
+        completion_mask=completion_mask_t,
+        advantages=advantages_t,
+        old_per_token_logps=old_logps_t,
+        ref_per_token_logps=ref_logps_t,
+        sampler_is_weights=sampler_is_weights_t,
+        sampler_agreement_applied=local_payload.sampler_agreement_applied,
+    )
+    if isinstance(self._loss_fn, grpo_loss.GRPOPolicyLoss):
+      loss_out, aux_stats = self._loss_fn._compute_with_aux(  # pylint: disable=protected-access
+          loss_inputs, self.algo_config
+      )
+    else:
+      loss_out = self._loss_fn(loss_inputs, self.algo_config)
+      aux_stats = None
+
+    token_denom = (
+        loss_out.token_denom
+        if loss_out.token_denom is not None
+        else torch.sum(completion_mask_t.to(torch.float32))
+    )
+    entropy_sum: torch.Tensor | None = None
+    entropy_denom: torch.Tensor | None = None
+    if token_entropy is not None:
+      if (
+          isinstance(self.algo_config, algorithm_config.GRPOConfig)
+          and self.algo_config.loss_agg_mode == "token-mean"
+      ):
+        loss_agg_mode = "token-mean"
+      else:
+        loss_agg_mode = "sequence-mean-token-mean"
+      entropy_mask = (completion_mask_t > 0) & torch.isfinite(token_entropy)
+      entropy_sum, entropy_denom = grpo_loss.aggregate_per_token_metric(
+          token_entropy,
+          completion_mask_t,
+          loss_agg_mode,
+          active_mask=entropy_mask,
+      )
 
     if self.device.type == "tpu":
       try:
@@ -665,55 +718,25 @@ class TorchTitanEngine:
 
     loss_out.loss_sum.backward()
 
-    loss_sum = loss_out.loss_sum.detach()
-    local_denom = loss_out.denominator.detach()
-    token_denom = (
-        loss_out.token_denom
-        if loss_out.token_denom is not None
-        else torch.sum(completion_mask_t.to(torch.float32))
-    ).detach()
-
-    if self._accum_loss_sum is None:
-      self._accum_loss_sum = torch.zeros_like(loss_sum)
-      self._accum_denom = torch.zeros_like(local_denom)
-      self._accum_token_denom = torch.zeros_like(token_denom)
-    self._accum_loss_sum += loss_sum
-    self._accum_denom += local_denom
-    self._accum_token_denom += token_denom
-
-    for k, v in loss_out.metrics.items():
-      v_det = v.detach()
-      if k not in self._accum_metric_sums:
-        self._accum_metric_sums[k] = torch.zeros_like(v_det)
-      self._accum_metric_sums[k] += v_det
+    self._metrics.add(
+        loss_out,
+        token_denom=token_denom,
+        entropy_sum=entropy_sum,
+        entropy_denom=entropy_denom,
+        aux_stats=aux_stats,
+    )
 
   def update(
       self,
       dp_group: dist.ProcessGroup | None = None,
   ) -> tuple[int, dict[str, float]]:
     """Applies accumulated gradients, steps optimizer, and returns step metrics."""
-    if self._accum_loss_sum is None:
+    if self._metrics.is_empty:
       return self.train_step, {}
 
-    metric_keys = sorted(self._accum_metric_sums.keys())
-    stats_tensors = [
-        self._accum_loss_sum,
-        self._accum_denom,
-        self._accum_token_denom,
-        *[self._accum_metric_sums[k] for k in metric_keys],
-    ]
-    stats = torch.stack(stats_tensors).to(
-        dtype=torch.float32, device=self.device
+    global_loss_sum, global_denom, aux_metrics = self._metrics.reduce(
+        device=self.device, dp_group=dp_group
     )
-
-    if dp_group is not None and dist.get_world_size(dp_group) > 1:
-      dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=dp_group)
-
-    stats_list = stats.tolist()
-    global_loss_sum = stats_list[0]
-    global_denom = stats_list[1]
-    global_token_denom = stats_list[2]
-    global_metric_sums = {k: val for k, val in zip(metric_keys, stats_list[3:])}
 
     eff_denom = max(global_denom, 1.0)
     for p in self.model.parameters():
@@ -728,20 +751,16 @@ class TorchTitanEngine:
     self.lr_scheduler.step()
     self.optimizer.zero_grad()
 
-    token_d = max(global_token_denom, 1.0)
-    metrics_buffer = {
+    metrics_buffer: dict[str, float] = {
         "loss": global_loss_sum / eff_denom,
         "learning_rate": current_lr,
         "grad_norm": float(
             grad_norm.item() if hasattr(grad_norm, "item") else grad_norm
         ),
-        **{k: val / token_d for k, val in global_metric_sums.items()},
     }
+    metrics_buffer.update(aux_metrics)
 
-    self._accum_loss_sum = None
-    self._accum_denom = None
-    self._accum_token_denom = None
-    self._accum_metric_sums.clear()
+    self._metrics.reset()
 
     self.train_step += 1
     return self.train_step, metrics_buffer
@@ -754,6 +773,7 @@ class TorchTitanEngine:
       temperature: float = 1.0,
       *,
       prompt_mask: np.ndarray,
+      completion_mask: np.ndarray | None = None,
   ) -> np.ndarray:
     """Computes per-token log-probabilities under current weights.
 
@@ -762,8 +782,9 @@ class TorchTitanEngine:
       completion_tokens: `[B, C]` right-padded completion token IDs.
       pad_id: Pad token ID used to fill the compacted sequence.
       temperature: Sampling temperature the logits are divided by.
-      prompt_mask: `[B, P]` boolean validity of `prompt_tokens`. Completion
-        tokens need no mask: they are placed by position after the prompt.
+      prompt_mask: `[B, P]` boolean validity of `prompt_tokens`.
+      completion_mask: Optional `[B, C]` boolean validity of
+        `completion_tokens`; defaults to `completion_tokens != pad_id`.
 
     Returns:
       `[B, C]` log-probabilities of the completion tokens.
@@ -772,18 +793,30 @@ class TorchTitanEngine:
     with torch.no_grad():
       orig_c_width = completion_tokens.shape[1]
       c_ids = completion_tokens
+      if completion_mask is not None:
+        c_mask = np.asarray(completion_mask, dtype=np.bool_)
+        if c_mask.shape != c_ids.shape:
+          raise ValueError(
+              f"completion_mask shape {c_mask.shape} does not match"
+              f" completion_tokens shape {c_ids.shape}."
+          )
+      else:
+        c_mask = c_ids != pad_id
       c_pad, total_length = self._bucket_lengths(
           prompt_tokens.shape[1], c_ids.shape[1]
       )
       if c_pad > 0:
         c_ids = np.pad(c_ids, ((0, 0), (0, c_pad)), constant_values=pad_id)
-      logps = self._compute_completion_logps(
+        c_mask = np.pad(c_mask, ((0, 0), (0, c_pad)), constant_values=False)
+      logps, _ = self._compute_completion_logps(
           prompt_ids=prompt_tokens,
           prompt_mask=prompt_mask,
           completion_ids=c_ids,
           pad_id=pad_id,
           temperature=temperature,
           total_length=total_length,
+          completion_mask=c_mask,
+          compute_entropy=False,
       )
       return logps.cpu().numpy()[:, :orig_c_width]
 
