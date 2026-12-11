@@ -284,7 +284,9 @@ def finalize_beam_search_state(
   batch_size, beam_size = beam_search_state.scores.shape
   token_buffer = token_buffer.reshape((batch_size, beam_size, -1))
   logits_buffer = (
-      logits_buffer.reshape((batch_size, beam_size, -1))
+      logits_buffer.reshape(
+          (batch_size, beam_size) + logits_buffer.shape[1:]
+      )
       if logits_buffer is not None
       else None
   )

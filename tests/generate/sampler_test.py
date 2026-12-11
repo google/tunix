@@ -370,6 +370,34 @@ class SamplerTest(parameterized.TestCase):
       self.assertNotEmpty(logprobs)
       self.assertLen(logprobs, tokens.shape[0])
 
+  def test_beam_search_returns_per_token_logits(self) -> None:
+    vocab = tc.MockVocab()
+    transformer = tc.ToyTransformer(
+        config=tc.ModelConfig(vocab_size=vocab.GetPieceSize()),
+        rngs=nnx.Rngs(42),
+    )
+    sampler = sampler_lib.Sampler(
+        transformer=transformer,
+        tokenizer=vocab,
+        cache_config=sampler_lib.CacheConfig(
+            cache_size=64,
+            num_layers=4,
+            num_kv_heads=4,
+            head_dim=16,
+        ),
+    )
+
+    result = sampler(
+        ['input string', 'hello world'],
+        max_generation_steps=5,
+        return_logits=True,
+        beam_size=2,
+    )
+
+    self.assertLen(result.logits, 2)
+    for logits, tokens in zip(result.logits, result.tokens):
+      self.assertEqual(logits.shape, (tokens.shape[0], vocab.GetPieceSize()))
+
   def test_temperature_validation_with_top_p(self):
     vocab = tc.MockVocab()
     transformer = tc.ToyTransformer(
