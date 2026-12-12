@@ -1469,6 +1469,62 @@ class PadTopKTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "top-k logprobs"):
       packing.pad_topk([None], [None], [2], max_length=4, k=2)
 
+  def test_pack_core_preserves_topk_and_validates(self):
+    item_a = packing.PackItem(
+        prompt_ids=np.array([1, 2], dtype=np.int32),
+        completion_ids=np.array([3, 4], dtype=np.int32),
+        completion_mask=np.array([1.0, 1.0], dtype=np.float32),
+        advantages=np.array([0.5, 0.5], dtype=np.float32),
+        old_topk_token_ids=np.array([[3, 9], [4, 8]], dtype=np.int32),
+        old_topk_logps=np.array([[-0.1, -2.0], [-0.2, -1.5]], dtype=np.float32),
+    )
+    item_b = packing.PackItem(
+        prompt_ids=np.array([5], dtype=np.int32),
+        completion_ids=np.array([6], dtype=np.int32),
+        completion_mask=np.array([1.0], dtype=np.float32),
+        advantages=np.array([-0.5], dtype=np.float32),
+        old_topk_token_ids=np.array([[6, 7]], dtype=np.int32),
+        old_topk_logps=np.array([[-0.3, -1.2]], dtype=np.float32),
+    )
+    (chunk,) = packing.pack_core(
+        [item_a, item_b], budget=10, pack_size=1, segment_alignment_boundary=4
+    )
+    row = chunk[0]
+    assert row.old_topk_token_ids is not None and row.old_topk_logps is not None
+    np.testing.assert_array_equal(row.old_topk_token_ids[:2], 0)
+    np.testing.assert_array_equal(row.old_topk_token_ids[2:4], [[3, 9], [4, 8]])
+    np.testing.assert_array_equal(row.old_topk_token_ids[4:5], 0)
+    np.testing.assert_array_equal(row.old_topk_token_ids[5:6], [[6, 7]])
+    np.testing.assert_array_equal(row.old_topk_token_ids[6:], 0)
+    self.assertTrue(np.isneginf(row.old_topk_logps[:2]).all())
+    np.testing.assert_allclose(
+        row.old_topk_logps[2:4], [[-0.1, -2.0], [-0.2, -1.5]]
+    )
+    self.assertTrue(np.isneginf(row.old_topk_logps[4:5]).all())
+    np.testing.assert_allclose(row.old_topk_logps[5:6], [[-0.3, -1.2]])
+    self.assertTrue(np.isneginf(row.old_topk_logps[6:]).all())
+
+    if packing._packing_ext is not None:
+      with self.assertRaisesRegex(ValueError, "top-k logprobs"):
+        packing.pack_chunks_with_bins_fast(
+            [item_a],
+            carried=(),
+            budget=10,
+            pack_size=1,
+            max_segments=4,
+            pad_id=0,
+            segment_alignment_boundary=1,
+        )
+
+    with self.assertRaisesRegex(ValueError, "set together"):
+      packing.PackItem(
+          prompt_ids=np.array([1], dtype=np.int32),
+          completion_ids=np.array([2], dtype=np.int32),
+          completion_mask=np.array([1.0], dtype=np.float32),
+          advantages=np.array([1.0], dtype=np.float32),
+          old_topk_token_ids=np.array([[2, 3]], dtype=np.int32),
+      )
+
 
 def _random_bins(rng, *, budget, segment_alignment_boundary, pack_size):
   """Random bins, filled as `fill_one_chunk` fills them.

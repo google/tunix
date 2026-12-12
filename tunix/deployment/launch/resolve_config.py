@@ -1790,15 +1790,14 @@ def _validate_score_centering_settings(hp: cli_config.HyperParameters) -> None:
     return
   if any((
       num_logprobs < max(2, top_k),
-      rl_train["max_seq_tokens_per_device"],
       int(rl_train["mini_batch_size"]) != int(hp.config["batch_size"]),
       grpo["sampler_rs"] is not None,
       grpo["sampler_is"] == "token" and grpo["sampler_is_threshold"] is None,
   )):
     raise ValueError(
         "score_centering=true requires num_logprobs >= max(2, top_k),"
-        " mini_batch_size == batch_size, no max_seq_tokens_per_device, no"
-        " sampler_rs, and clipped or disabled sampler_is."
+        " mini_batch_size == batch_size, no sampler_rs, and clipped or"
+        " disabled sampler_is."
     )
 
 

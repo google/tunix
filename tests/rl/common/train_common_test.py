@@ -2514,6 +2514,97 @@ class ScoreCenteringTest(parameterized.TestCase):
     )
     self.assertAlmostEqual(float(combined), 0.8, places=5)
 
+  def test_packed_compute_per_token_logps_with_topk(self):
+    vocab_size, dim = 11, 4
+
+    class EmbedModel(nnx.Module):
+
+      def __init__(self):
+        rng = np.random.default_rng(7)
+        self.emb = nnx.Param(
+            jnp.asarray(rng.normal(size=(vocab_size, dim)), dtype=jnp.float32)
+        )
+        self.proj = nnx.Param(
+            jnp.asarray(rng.normal(size=(dim, vocab_size)), dtype=jnp.float32)
+        )
+
+      def compute_final_logits(self, h):
+        return h @ self.proj[...]
+
+      def __call__(
+          self, x, positions, cache, attention_mask, skip_lm_head=False
+      ):
+        del positions, cache, attention_mask
+        h = self.emb[...][x]
+        return (h if skip_lm_head else self.compute_final_logits(h)), None
+
+    graphdef, state = nnx.split(EmbedModel())
+    prompt_tokens = jnp.zeros((2, 0), dtype=jnp.int32)
+    packed_tokens = jnp.array(
+        [[1, 2, 3, 4, 5, 6], [6, 5, 4, 3, 2, 1]], dtype=jnp.int32
+    )
+    segment_ids = jnp.array(
+        [[1, 1, 1, 2, 2, 0], [0, 1, 1, 2, 2, 2]], dtype=jnp.int32
+    )
+    segment_positions = jnp.array(
+        [[0, 1, 2, 0, 1, 0], [0, 0, 1, 0, 1, 2]], dtype=jnp.int32
+    )
+    topk_token_ids = (
+        jnp.stack([packed_tokens, packed_tokens + 2, packed_tokens], axis=-1)
+        % vocab_size
+    )
+
+    def run(s, chunk_size, return_entropy=False, stop_gradient=True):
+      return common.compute_per_token_logps(
+          graphdef,
+          s,
+          prompt_tokens,
+          packed_tokens,
+          pad_id=0,
+          eos_id=-1,
+          stop_gradient=stop_gradient,
+          return_entropy=return_entropy,
+          segment_ids=segment_ids,
+          segment_positions=segment_positions,
+          temperature=0.8,
+          chunk_size=chunk_size,
+          topk_token_ids=topk_token_ids,
+      )
+
+    (ref_logps, ref_ent), ref_topk = run(state, 0, return_entropy=True)
+    self.assertEqual(ref_topk.shape, (2, 6, 3))
+    np.testing.assert_array_equal(ref_topk[:, 0, :], 0.0)
+    np.testing.assert_array_equal(ref_logps[1, 1], 0.0)
+    np.testing.assert_array_equal(ref_topk[1, 1, :], 0.0)
+    np.testing.assert_allclose(ref_topk[..., 0], ref_logps, rtol=1e-6)
+    (chk_logps, chk_ent), chk_topk = run(state, 2, return_entropy=True)
+    np.testing.assert_allclose(chk_logps, ref_logps, atol=1e-5)
+    np.testing.assert_array_equal(chk_ent[:, 0], 0.0)
+    np.testing.assert_allclose(chk_ent[:, 1:], ref_ent[:, 1:], atol=1e-5)
+    np.testing.assert_allclose(chk_topk, ref_topk, atol=1e-5)
+
+    def loss_fn(s, chunk_size):
+      logps, topk = run(s, chunk_size, stop_gradient=False)
+      return logps.sum() + 0.5 * topk.sum()
+
+    ref_grads = jax.grad(loss_fn)(state, 0)
+    chk_grads = jax.grad(loss_fn)(state, 2)
+    for rg, cg in zip(jax.tree.leaves(ref_grads), jax.tree.leaves(chk_grads)):
+      np.testing.assert_allclose(cg, rg, rtol=1e-5, atol=1e-5)
+
+    with self.assertRaisesRegex(ValueError, "topk_token_ids"):
+      common.compute_per_token_logps(
+          graphdef,
+          state,
+          prompt_tokens,
+          packed_tokens,
+          pad_id=0,
+          eos_id=-1,
+          segment_ids=segment_ids,
+          segment_positions=segment_positions,
+          topk_token_ids=topk_token_ids[:, 1:, :],
+      )
+
 
 if __name__ == "__main__":
   absltest.main()
