@@ -527,15 +527,26 @@ class VanillaSampler(
       total_sampling_steps: int,
       forbidden_token_ids: tuple[int, ...] | None,
       prompt_lengths: jax.Array | None = None,
+      buffer_length: int | None = None,
   ) -> _SamplingState:
     """Initializes the sampling state given input prompts."""
     batch_size = all_input_ids.shape[0]
     num_input_tokens = all_input_ids.shape[1]
+    allocated_steps = (
+        int(buffer_length)
+        if buffer_length is not None
+        else int(total_sampling_steps)
+    )
+    if allocated_steps < total_sampling_steps:
+      raise ValueError(
+          f'buffer_length ({allocated_steps}) must be >= total_sampling_steps '
+          f'({total_sampling_steps}).'
+      )
 
     token_buffer = jnp.full(
         (
             batch_size,
-            total_sampling_steps,
+            allocated_steps,
         ),
         self.tokenizer.pad_id(),
         dtype=jnp.int32,
@@ -575,7 +586,7 @@ class VanillaSampler(
 
     if self.config.return_logits:
       logits_buffer = jnp.zeros(
-          (batch_size, total_sampling_steps, self.transformer.num_embed),  # pyrefly: ignore[missing-attribute]
+          (batch_size, allocated_steps, self.transformer.num_embed),  # pyrefly: ignore[missing-attribute]
           dtype=jnp.float32,
       )
     else:
@@ -583,7 +594,7 @@ class VanillaSampler(
 
     if self.config.return_logprobs:
       logprobs_buffer = jnp.zeros(
-          (batch_size, total_sampling_steps),
+          (batch_size, allocated_steps),
           dtype=jnp.float32,
       )
     else:
@@ -861,6 +872,7 @@ class VanillaSampler(
       ),
       *,
       max_prompt_length: int | None = None,
+      max_images: int | None = None,
       echo: bool = False,
       pad_output: bool = False,
       include_eos: bool = False,
@@ -1045,8 +1057,21 @@ class VanillaSampler(
               'Gemma 3 image placeholders do not match the received images.'
           )
         counts.append(count)
+      image_bucket = max(counts)
+      configured_max_images = (
+          max_images
+          if max_images is not None
+          else getattr(self.config, 'max_images', None)
+      )
+      if configured_max_images is not None:
+        if max(counts) > int(configured_max_images):
+          raise ValueError(
+              f'Received {max(counts)} images, exceeding max_images='
+              f'{configured_max_images}.'
+          )
+        image_bucket = int(configured_max_images)
       padded = np.zeros(
-          (len(requests), max(counts), *image_shape), dtype=np.float32
+          (len(requests), image_bucket, *image_shape), dtype=np.float32
       )
       for index, pixels in enumerate(prepared_images):
         if pixels is not None:
@@ -1077,14 +1102,28 @@ class VanillaSampler(
       else:
         raise NotImplementedError('Audio support only implemented for Gemma4.')
 
+    max_allowed_prompt_length = self.cache_size - max_generation_steps
+    effective_max_prompt_length = max_prompt_length
+    if effective_max_prompt_length is not None:
+      raw_max_len = max((len(t) for t in tokens), default=0)
+      if raw_max_len > effective_max_prompt_length:
+        # Multi-turn continuations can grow beyond Turn-0 `max_prompt_length`.
+        # Round up to a 512-token bucket within `cache_size - max_gen` so XLA
+        # compiles only a few static prompt shapes instead of one per length.
+        bucket = 512
+        bucketed = ((raw_max_len + bucket - 1) // bucket) * bucket
+        effective_max_prompt_length = min(
+            max(bucketed, raw_max_len), max_allowed_prompt_length
+        )
+      elif effective_max_prompt_length > max_allowed_prompt_length:
+        effective_max_prompt_length = max_allowed_prompt_length
+
     all_input_ids, prompt_lengths, max_prompt_length = (
         utils.left_pad_prompt_tokens(
             tokens,
-            max_prompt_length,
+            effective_max_prompt_length,
             self.tokenizer.pad_id(),
-            max_allowed_length=(
-                self.cache_size - max_generation_steps
-            ),
+            max_allowed_length=max_allowed_prompt_length,
         )
     )
 
@@ -1095,6 +1134,14 @@ class VanillaSampler(
           f' cache size {self.cache_size}.'
       )
 
+    # Use a fixed `cache_size` buffer when non-beam, unpadded, and not
+    # returning full vocab logits so shrinking multi-turn `max_generation_steps`
+    # does not trigger XLA recompilation of `_compiled_decode_fn`.
+    use_fixed_buffer = (
+        not pad_output
+        and self.config.beam_size is None
+        and not return_logits
+    )
     sampling_state = self.init_sample_state(
         jnp.array(all_input_ids),
         total_sampling_steps=total_sampling_steps,
@@ -1104,6 +1151,7 @@ class VanillaSampler(
             if exact_input
             else None
         ),
+        buffer_length=self.cache_size if use_fixed_buffer else None,
     )
     sampling_state = self._compiled_prefill_fn(
         self._flattened_transformer_state,
@@ -1147,14 +1195,15 @@ class VanillaSampler(
         start_idx = utils.np_find_first_non_pad_idx(
             token_buffer, self.tokenizer.pad_id()
         )
+      valid_limit = min(total_sampling_steps, len(token_buffer))
       end_idx = (
           utils.np_find_first_eos_idx(
-              token_buffer[max_prompt_length:], self.eos_ids
+              token_buffer[max_prompt_length:valid_limit], self.eos_ids
           )
           + max_prompt_length
       )
       if include_eos:
-        end_idx = min(end_idx + 1, len(token_buffer))
+        end_idx = min(end_idx + 1, valid_limit)
       return start_idx, end_idx
 
     if pad_output:
@@ -1224,6 +1273,7 @@ class VanillaSampler(
 
     responses: list[base_sampler_lib.SamplingResponse] = []
     pad_id = self.tokenizer.pad_id()
+    eos_id_set = {int(x) for x in np.asarray(jax.device_get(self.eos_ids))}
     for i, req in enumerate(requests):
       prompt_len = int(prompt_lengths[i])
       prompt_token_ids = utils.unpad_prompt_tokens(
@@ -1242,6 +1292,9 @@ class VanillaSampler(
           if return_logits
           else None
       )
+      hit_limit = len(tok_ids) >= max_generation_steps and (
+          not tok_ids.size or int(tok_ids[-1]) not in eos_id_set
+      )
       responses.append(
           base_sampler_lib.SamplingResponse(
               request_id=req.request_id,
@@ -1250,7 +1303,7 @@ class VanillaSampler(
               token_ids=tok_ids,
               logprobs=log_ps,
               logits=logits_i,
-              finish_reason='stop',
+              finish_reason='length' if hit_limit else 'stop',
           )
       )
 

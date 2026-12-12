@@ -766,6 +766,19 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         else:
           engine_prompt = prompt_str
 
+      mm_data: dict[str, Any] = {}
+      req_images = _get_val(req, "images")
+      req_audios = _get_val(req, "audios")
+      if req_images is not None:
+        mm_data["image"] = req_images
+      if req_audios is not None:
+        mm_data["audio"] = req_audios
+      if mm_data:
+        if isinstance(engine_prompt, str):
+          engine_prompt = {"prompt": engine_prompt, "multi_modal_data": mm_data}
+        else:
+          engine_prompt["multi_modal_data"] = mm_data
+
       task_gen = self._engine.generate(
           engine_prompt, vllm_params, request_id=req_id
       )

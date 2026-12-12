@@ -4,6 +4,7 @@
 task_name: "geo3k-multi"
 data_config:
   path: "/root/datasets/geo3k_imgurl_processed/train.parquet"
+  eval_path: null
   kind: "geo3k-multi"
 rollout_config:
   max_prompt_length: 5632
@@ -11,6 +12,8 @@ rollout_config:
 env_kwargs:
   max_images: 3
   crop: true
+  # Keep equal to `agentic_grpo_config.max_turns`.
+  max_steps: 3
 agentic_grpo_config:
   max_turns: 3
 dist_training_config:

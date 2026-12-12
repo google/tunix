@@ -50,7 +50,9 @@ def _merge_embeddings_inner(
   # Save and restore the first position overwritten if there's no MM tokens.
   first_pos = text_embeddings[0]  # pyrefly: ignore[bad-index]
 
-  merged = text_embeddings.at[target_pos, :].set(vision_embeddings)  # pyrefly: ignore[missing-attribute]
+  merged = text_embeddings.at[target_pos, :].set(
+      jnp.asarray(vision_embeddings, dtype=text_embeddings.dtype)
+  )  # pyrefly: ignore[missing-attribute]
 
   merged = merged.at[0].set(first_pos)
 

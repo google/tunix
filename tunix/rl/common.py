@@ -140,10 +140,11 @@ class TrainExample:
   sampler_agreement_applied: bool = flax.struct.field(
       default=False, pytree_node=False
   )
-  # Vision inputs produced by the rollout processor, with one leading batch
-  # axis. The completion attention mask retains observations and EOS that do
-  # not necessarily contribute to the policy loss.
+  # Vision/audio inputs produced by the rollout processor, with one leading
+  # batch axis. The completion attention mask retains observations and EOS that
+  # do not necessarily contribute to the policy loss.
   images: ArrayType | None = None
+  audios: Any = None
   completion_attention_mask: ArrayType | None = None
 
   def to_jax_array(self) -> "TrainExample":
@@ -651,7 +652,8 @@ def compute_per_token_logps(
     completion_tokens: jax.Array,
     pad_id: int,
     eos_id: int,
-    images: jax.Array | None = None,
+    images: jax.Array | Any | None = None,
+    audios: Any = None,
     stop_gradient: bool = True,
     return_entropy: bool = False,
     segment_ids: jax.Array | None = None,
@@ -714,8 +716,6 @@ def compute_per_token_logps(
   """
   model = nnx.merge(graphdef, state)
 
-  if images is not None and segment_ids is not None:
-    raise ValueError("Vision inputs are not supported with sequence packing.")
   input_tokens, calculated_positions, attn_mask, input_seg_ids = process_ids(
       prompt_tokens,
       completion_tokens,
@@ -727,14 +727,29 @@ def compute_per_token_logps(
   )
 
   if images is not None:
-    if images.ndim == 0 or images.shape[0] != input_tokens.shape[0]:
+    if isinstance(images, (jax.Array, np.ndarray)) and (
+        images.ndim == 0 or images.shape[0] != input_tokens.shape[0]
+    ):
       raise ValueError("Vision inputs must match the token batch size.")
     # Match rollout prefill. For Gemma 3, vision tokens can attend within
     # their own image block, while text and separate image blocks stay causal.
+    # For sequence-packed multimodal batches, intersect with same-segment
+    # isolation so distinct packed trajectories never attend to each other.
     if hasattr(model, "get_attention_mask"):
-      attn_mask = model.get_attention_mask(
-          input_tokens, inputs_mask=input_seg_ids.astype(jnp.bool_)
+      seg = jnp.asarray(
+          segment_ids if segment_ids is not None else input_seg_ids
       )
+      valid_mask = (seg > 0) if segment_ids is not None else seg.astype(jnp.bool_)
+      mm_mask = model.get_attention_mask(
+          input_tokens, inputs_mask=valid_mask
+      )
+      if segment_ids is not None:
+        same_segment = (seg[:, :, None] == seg[:, None, :]) & (
+            seg[:, :, None] > 0
+        )
+        attn_mask = mm_mask & same_segment
+      else:
+        attn_mask = mm_mask
 
   model_kwargs = {
       "positions": calculated_positions,
@@ -772,6 +787,8 @@ def compute_per_token_logps(
       model_kwargs["segment_ids"] = seg_arr
   if images is not None:
     model_kwargs["images"] = images
+  if audios is not None and model_call_contains(model, "audios"):
+    model_kwargs["audios"] = audios
   # Router replay. `forced_routed_experts` is the model-side name (MaxText's
   # adapter); only models that advertise it can consume it, so everything else
   # is unaffected.

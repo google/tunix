@@ -68,12 +68,12 @@ def main(
 
   ref = hp.config_mapping(_REFERENCE_KEY)
 
-  model_dir = node_utils.ensure_local_safetensors(
-      str(ref["model_download_path"]),
-      str(ref["model_id"]),
-      model_key=_REFERENCE_KEY,
+  model_source, model_dir = node_utils.resolve_native_model_source_and_path(
+      ref, model_key=_REFERENCE_KEY
   )
-  logging.info("Prepared reference safetensors directory: %s", model_dir)
+  logging.info(
+      "Prepared reference model path (%s): %s", model_source, model_dir
+  )
 
   pad_id, eos_id = node_utils.pad_and_eos_ids(node_utils.load_hf_tokenizer(hp))
 
@@ -85,6 +85,7 @@ def main(
   with mesh:
     reference_model, _ = automodel.AutoModel.from_pretrained(
         model_id=str(ref["model_name"]),
+        model_source=model_source,
         mesh=mesh,
         model_path=model_dir,
         dtype=str(ref["dtype"]),

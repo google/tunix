@@ -510,6 +510,7 @@ def grpo_loss_fn(
       pad_id=pad_id,
       eos_id=eos_id,
       images=getattr(train_example, "images", None),
+      audios=getattr(train_example, "audios", None),
       stop_gradient=False,
       return_entropy=True,
       segment_ids=segment_ids,

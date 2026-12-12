@@ -40,14 +40,26 @@ class VisionTask:
 
 
 def open_image(source: ImageSource, *, root: Path | None = None) -> Image.Image:
-  """Decode a local, inline or HF image reference as a detached RGB image."""
+  """Decode a local, GCS, inline, MediaRef, or HF image reference as RGB."""
   if isinstance(source, Image.Image):
     return source.convert("RGB")
+  if hasattr(source, "uri") and hasattr(source, "sha256"):
+    from etils import epath  # pylint: disable=g-import-not-at-top
+    import hashlib  # pylint: disable=g-import-not-at-top
+
+    raw = epath.Path(source.uri).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != source.sha256:
+      raise ValueError(f"MediaRef checksum mismatch for {source.uri}.")
+    return open_image(raw)
   if isinstance(source, Mapping):
     data = source.get("bytes")
     if data is not None:
       return open_image(bytes(data))
     source = source.get("path")
+  if isinstance(source, str) and source.startswith("gs://"):
+    from etils import epath  # pylint: disable=g-import-not-at-top
+
+    return open_image(epath.Path(source).read_bytes())
   if isinstance(source, str) and source.startswith("data:"):
     header, separator, data = source.partition(",")
     if (

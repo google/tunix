@@ -661,6 +661,45 @@ def wait_for_workers(
   logging.info("Registered workers: %s", cluster.registry.infos())
 
 
+def load_eval_prompt_items(
+    hp: resolve_config.DistHyperParameters,
+) -> list[dict[str, object]] | None:
+  """Loads held-out evaluation prompt items when `eval_every_n_steps > 0` and `eval_path` is set."""
+  eval_every = int(hp.config_mapping("rl_training_config")["eval_every_n_steps"])
+  data_cfg = dict(hp.config_mapping("data_config"))
+  if eval_every <= 0 or not data_cfg.get("eval_path"):
+    return None
+  data_module = str(hp.config["data_module"])
+  data_cfg["split"] = "eval"
+  dataset = data_lib.get_dataset_from_module(data_module, **data_cfg)
+  if not isinstance(dataset, grain.MapDataset) or not len(dataset):
+    return None
+  grpo = hp.config_mapping("agentic_grpo_config")
+  max_turns = int(grpo["max_turns"])
+  episode_timeout = float(grpo["episode_timeout"])
+  default_task_name = str(hp.config["task_name"])
+  items: list[dict[str, object]] = []
+  for record in dataset:
+    meta = dict(record.get("metadata") or {})
+    items.append({
+        "prompt": record["prompt"],
+        "task_name": record.get("task_name") or default_task_name,
+        "max_turns": max_turns,
+        "metadata": {
+            **meta,
+            "episode_timeout": episode_timeout,
+            "overlong_filter": False,
+        },
+    })
+  logging.info(
+      "Loaded %d held-out eval records from %s (eval_every_n_steps=%d).",
+      len(items),
+      data_cfg["eval_path"],
+      eval_every,
+  )
+  return items
+
+
 def build_program(
     hp: resolve_config.DistHyperParameters,
     *,
@@ -671,6 +710,7 @@ def build_program(
     prompt_items: Iterable[dict[str, object]],
     trajectory_store: trajectory_store_lib.TrajectoryStore | None,
     metrics_logging_options: metrics_logger_lib.MetricsLoggerOptions | None,
+    eval_prompt_items: Iterable[dict[str, object]] | None = None,
 ) -> rl_program.StandardRLProgram:
   """Builds the `StandardRLProgram` from the configuration.
 
@@ -721,6 +761,10 @@ def build_program(
         sync_weights=_weight_sync_mode(hp) != weight_sync.WeightSyncMode.NONE,
         precompile_trainer=bool(
             hp.config_mapping("dist_training_config")["precompile_trainer"]
+        ),
+        eval_dataset=eval_prompt_items,
+        eval_every_n_steps=int(
+            hp.config_mapping("rl_training_config")["eval_every_n_steps"]
         ),
     )
   finally:
@@ -828,6 +872,7 @@ def main(
   node_utils.setup_otel_metrics(hp, "orchestrator", worker_id_str=None)
   metrics_logging_options = build_metrics_logging_options(hp)
   prompt_items = load_prompt_items(hp)
+  eval_prompt_items = load_eval_prompt_items(hp)
   prompt_items_context = load_prompt_items_context(hp)
   pad_id, eos_id = node_utils.pad_and_eos_ids(node_utils.load_hf_tokenizer(hp))
 
@@ -853,6 +898,7 @@ def main(
           prompt_items=items,
           trajectory_store=cluster.trajectory_store,
           metrics_logging_options=metrics_logging_options,
+          eval_prompt_items=eval_prompt_items,
       )
       result = run_program(
           hp,

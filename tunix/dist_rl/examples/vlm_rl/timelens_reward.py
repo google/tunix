@@ -24,10 +24,14 @@ def reward_fn(
     completions: Sequence[str],
     span: Sequence[tuple[float, float]],
     clipped: Sequence[bool | None] | None = None,
+    mode: str = "train",
 ) -> list[float]:
-  """Scores tIoU after the collector identifies capped generations."""
+  """Scores tIoU; zeroes truncated responses during train, keeps full score on eval."""
   del prompts
-  truncated = clipped if clipped is not None else [False] * len(completions)
+  if str(mode).lower() == "eval":
+    truncated = [False] * len(completions)
+  else:
+    truncated = clipped if clipped is not None else [False] * len(completions)
   return [
       timelens.temporal_reward(completion, target, truncated=bool(cut))
       for completion, target, cut in zip(

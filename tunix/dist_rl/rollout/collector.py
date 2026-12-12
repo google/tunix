@@ -15,6 +15,7 @@
 """Trajectory Collector Engine wrapping TrajectoryCollectEngine with pause/resume/cancel control."""
 
 import asyncio
+import inspect
 import time
 from typing import Any, Callable, Collection, List, Mapping, Optional, Sequence
 from absl import logging
@@ -107,6 +108,7 @@ class TrajectoryCollectorEngine:
       routed_experts_encode_mode: datatypes.RoutedExpertsEncodeMode = "auto",
       routed_experts_num_experts: int | None = None,
       max_prompt_length: int | None = None,
+      max_images: int | None = None,
   ):
     if (
         sampler is None
@@ -139,6 +141,12 @@ class TrajectoryCollectorEngine:
     self.max_prompt_length: int | None = _validate_max_prompt_length(
         max_prompt_length
     )
+    self.max_images: int | None = (
+        None if max_images is None else int(max_images)
+    )
+    self._sampler_sample_params = frozenset(
+        inspect.signature(sampler.sample).parameters
+    ) if callable(getattr(sampler, "sample", None)) else frozenset()
     self.is_paused: bool = False
     self.is_cancelled: bool = False
     self.is_done: bool = False
@@ -294,6 +302,9 @@ class TrajectoryCollectorEngine:
           )
       ):
         raise ValueError("A later turn must preserve earlier rollout images.")
+      audios = None
+      if getattr(type(env), "get_rollout_audios", None) is not None:
+        audios = env.get_rollout_audios()
       sampling_req = sampler_lib.SamplingRequest(
           request_id=self.traj_id,
           prompt=prompt_payload,
@@ -302,10 +313,32 @@ class TrajectoryCollectorEngine:
           routed_experts_prompt_start=sampling_params.routed_experts_prompt_start,
           sampling_params=sampling_params,
           prepared_images=prepared_images,
+          audios=audios,
       )
+      sample_kwargs = dict(generation_kwargs)
+      if (
+          "include_eos" in self._sampler_sample_params
+          and "include_eos" not in sample_kwargs
+          and not sample_kwargs.get("echo", False)
+          and not sample_kwargs.get("pad_output", False)
+      ):
+        sample_kwargs["include_eos"] = True
+      if (
+          "max_prompt_length" in self._sampler_sample_params
+          and "max_prompt_length" not in sample_kwargs
+          and self.max_prompt_length is not None
+      ):
+        sample_kwargs["max_prompt_length"] = self.max_prompt_length
+      if (
+          "max_images" in self._sampler_sample_params
+          and "max_images" not in sample_kwargs
+          and self.max_images is not None
+          and prepared_images is not None
+      ):
+        sample_kwargs["max_images"] = self.max_images
       sample_start = time.perf_counter()
       try:
-        res = await self.sampler.sample(sampling_req, **generation_kwargs)
+        res = await self.sampler.sample(sampling_req, **sample_kwargs)
       finally:
         sampler_time_s += time.perf_counter() - sample_start
       if prepared_images is not None:
@@ -392,9 +425,73 @@ class TrajectoryCollectorEngine:
     )
     self._inner_engine = inner_engine
     rl_traj = await inner_engine.collect(mode="Token")
+    episode_images = self._align_episode_images(rl_traj, episode_images)
     self.is_done = True
     return self._convert_to_trajectory(
         rl_traj, sampler_time_s=sampler_time_s, images=episode_images
+    )
+
+  def _align_episode_images(
+      self,
+      rl_traj: dict[str, Any],
+      episode_images: np.ndarray | None,
+  ) -> np.ndarray | None:
+    """Keeps `episode_images` aligned with image soft tokens in `rl_traj`.
+
+    If an environment appended an observation with image soft tokens on a turn
+    that was never sampled (for example, `MAX_STEPS_REACHED` or timeout right
+    after `env.step`), sync from `env.get_rollout_images()` when present or
+    validate that placeholder tokens and pixels match exactly.
+    """
+    if episode_images is None:
+      return None
+    soft_token_id = getattr(self.tokenizer, "_soft_token_id", None)
+    if soft_token_id is None:
+      return episode_images
+    prompt_toks = np.asarray(rl_traj.get("prompt_tokens", ()), dtype=np.int32)
+    conv_toks = np.asarray(
+        rl_traj.get("conversation_tokens", ()), dtype=np.int32
+    )
+    total_placeholders = int(
+        np.count_nonzero(prompt_toks == soft_token_id)
+        + np.count_nonzero(conv_toks == soft_token_id)
+    )
+    if total_placeholders == 0:
+      return episode_images
+    tokens_per_image = None
+    vision_cfg = getattr(
+        getattr(self.env, "processor", None), "config", None
+    )
+    if vision_cfg is not None:
+      tokens_per_image = getattr(vision_cfg, "num_mm_tokens_per_image", None)
+    if tokens_per_image is None:
+      # Fallback when env does not expose SigLIP config directly.
+      prompt_placeholders = int(np.count_nonzero(prompt_toks == soft_token_id))
+      if prompt_placeholders > 0 and episode_images.shape[0] > 0:
+        if prompt_placeholders % episode_images.shape[0] == 0:
+          tokens_per_image = prompt_placeholders // episode_images.shape[0]
+    if not tokens_per_image or total_placeholders % tokens_per_image != 0:
+      return episode_images
+    expected_images = total_placeholders // tokens_per_image
+    if expected_images == episode_images.shape[0]:
+      return episode_images
+    if (
+        expected_images > episode_images.shape[0]
+        and getattr(type(self.env), "get_rollout_images", None) is not None
+    ):
+      env_images = np.asarray(self.env.get_rollout_images(), dtype=np.float32)
+      if (
+          env_images.ndim == 4
+          and env_images.shape[0] >= expected_images
+          and np.array_equal(
+              episode_images, env_images[: episode_images.shape[0]]
+          )
+      ):
+        return env_images[:expected_images].copy()
+    raise ValueError(
+        f"Visual trajectory {self.traj_id} has {expected_images} image token "
+        f"blocks ({total_placeholders} placeholders) but "
+        f"{episode_images.shape[0]} captured rollout images."
     )
 
   def _annotate_response_budget(
@@ -473,9 +570,23 @@ class TrajectoryCollectorEngine:
       )
       return
 
+    tokens_arr = np.asarray(tokens, dtype=np.int32).reshape(-1)
     raw_length, clipped = response_budget_facts(
-        tokens, self.max_response_length, self.eos_ids
+        tokens_arr, self.max_response_length, self.eos_ids
     )
+    # Chat parsers like Gemma / Gemma 4 append a non-sampled newline suffix
+    # (`\n`) after `<end_of_turn>` / `<turn|>`. Do not mark an exact-budget
+    # EOS + newline termination as clipped.
+    if clipped:
+      suffix = getattr(self.chat_parser, "newline_tokens", None) or ()
+      if (
+          suffix
+          and len(tokens_arr) > len(suffix)
+          and len(tokens_arr) <= self.max_response_length
+          and tokens_arr[-len(suffix) :].tolist() == list(suffix)
+          and int(tokens_arr[-len(suffix) - 1]) in self.eos_ids
+      ):
+        clipped = False
     metadata["raw_length"] = raw_length
     metadata["clipped"] = clipped
 

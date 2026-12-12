@@ -274,14 +274,19 @@ def _lora_config(actor: Mapping[str, object]) -> dict[str, object] | None:
 # honors `model_source`) once `node_utils.ensure_local_safetensors` is retired;
 # see the TODO there.
 def _load_actor_model(
-    hp: resolve_config.DistHyperParameters, model_dir: str, mesh: Mesh
+    hp: resolve_config.DistHyperParameters,
+    model_dir: str,
+    mesh: Mesh,
+    *,
+    model_source: automodel.ModelSource = automodel.ModelSource.HUGGINGFACE,
 ) -> nnx.Module:
-  """Loads the actor from local safetensors, applying LoRA when configured.
+  """Loads the actor model, applying LoRA when configured.
 
   Args:
     hp: Validated distributed RL configuration.
-    model_dir: Local directory with direct safetensors shards.
+    model_dir: Local safetensors directory or Orbax checkpoint path.
     mesh: Trainer mesh.
+    model_source: Source backend for `AutoModel.from_pretrained`.
 
   Returns:
     The actor `nnx.Module`.
@@ -290,6 +295,7 @@ def _load_actor_model(
   block_size = actor["flash_attention_block_size"]
   model, _ = automodel.AutoModel.from_pretrained(
       model_id=str(actor["model_name"]),
+      model_source=model_source,
       mesh=mesh,
       model_path=model_dir,
       dtype=str(actor["dtype"]),
@@ -310,13 +316,16 @@ def _load_actor_model(
 
 
 def _gemma3_language_param(path, _) -> bool:
-  """Leaves the vision tower and its projector fixed during VLM RL."""
+  """Leaves multimodal encoders and projectors fixed during VLM/Audio RL."""
+  keys = [p.key if hasattr(p, "key") else p for p in path]
+  if not keys:
+    return True
   return not (
-      path[0] == "vision_encoder"
+      keys[0] in ("vision_encoder", "audio_encoder")
       or (
-          path[0] == "embedder"
-          and len(path) > 1
-          and str(path[1]).startswith("mm_")
+          keys[0] == "embedder"
+          and len(keys) > 1
+          and str(keys[1]).startswith("mm_")
       )
   )
 
@@ -330,12 +339,12 @@ def _create_tunix_trainer_factory(
   rl_train = hp.config_mapping(_RL_TRAINING_KEY)
   grad_accumulation_steps = _gradient_accumulation_steps(hp)
 
-  model_dir = node_utils.ensure_local_safetensors(
-      str(actor["model_download_path"]),
-      str(actor["model_id"]),
-      model_key=_ACTOR_KEY,
+  model_source, model_dir = node_utils.resolve_native_model_source_and_path(
+      actor, model_key=_ACTOR_KEY
   )
-  logging.info("Prepared trainer safetensors directory: %s", model_dir)
+  logging.info(
+      "Prepared trainer model path (%s): %s", model_source, model_dir
+  )
 
   logging.info("Creating trainer mesh...")
   mesh = node_utils.create_mesh(hp, _ACTOR_KEY, "Trainer")
@@ -375,7 +384,9 @@ def _create_tunix_trainer_factory(
 
   def _factory() -> abstract_trainer.AbstractTrainer:
     logging.info("Loading actor model...")
-    actor_model = _load_actor_model(hp, model_dir, mesh)
+    actor_model = _load_actor_model(
+        hp, model_dir, mesh, model_source=model_source
+    )
     return peft_trainer_v2.PeftTrainer(
         actor_model,
         optimizer,

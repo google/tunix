@@ -182,6 +182,7 @@ _NON_REWARD_METADATA_KEYS: frozenset[str] = frozenset({
     "env_config",
     "routed_experts",
     "num_generations",
+    "_eval_run_id",
 })
 
 
@@ -462,6 +463,9 @@ class StandardRLProgram(RLProgram):
       opd_teacher_identity: identity.TeacherIdentity | None = None,
       use_routed_experts_relay: bool | None = None,
       staging_overcommit_factor: float = 1.0,
+      eval_dataset: Iterable[Any] | None = None,
+      eval_every_n_steps: int = 0,
+      eval_generation_args: datatypes.GenerationArgs | None = None,
   ):
     super().__init__()
     self.engine: rl_engine_interface.AbstractRLEngine | None = None
@@ -673,6 +677,12 @@ class StandardRLProgram(RLProgram):
     )
     self.on_step_begin = on_step_begin
     self.on_step_end = on_step_end
+    self.eval_dataset = eval_dataset
+    self.eval_every_n_steps = max(0, int(eval_every_n_steps))
+    self.eval_generation_args = eval_generation_args
+    self._eval_q: asyncio.Queue[Any] | None = None
+    self._active_eval_id: str | None = None
+    self.last_eval_metrics: dict[str, float] | None = None
     self._in_flight_rollouts = 0
     self._dispatch_done = asyncio.Event()
     self._assembler_lock = threading.Lock()
@@ -915,6 +925,15 @@ class StandardRLProgram(RLProgram):
         if isinstance(completed, list) and completed:
           self._in_flight_rollouts -= len(completed)
           for item in completed:
+            eval_id = (
+                item.metadata.get("_eval_run_id")
+                if isinstance(getattr(item, "metadata", None), Mapping)
+                else None
+            )
+            if eval_id is not None:
+              if self._eval_q is not None and eval_id == self._active_eval_id:
+                await self._eval_q.put(item)
+              continue
             await self.raw_q.put(item)
     finally:
       # NB: We currently assume it's safe to silently drop partial groups upon EOF.
@@ -923,6 +942,8 @@ class StandardRLProgram(RLProgram):
   def _score_group(
       self,
       group: Sequence[datatypes.TrajectoryItem],
+      *,
+      mode_override: Mode | None = None,
   ) -> tuple[list[float], RewardLogMetrics]:
     """Scores a trajectory group via `self.reward_manager`.
 
@@ -978,7 +999,7 @@ class StandardRLProgram(RLProgram):
         prompts=prompts,
         completions=completions,
         trajectory_rewards=trajectory_rewards,
-        mode=str(self.mode),
+        mode=str(mode_override or self.mode),
         **reward_kwargs,
     )
     log_metrics: RewardLogMetrics = {
@@ -1278,6 +1299,7 @@ class StandardRLProgram(RLProgram):
       step: int,
       *,
       prefix: str | None = None,
+      mode: metrics_logger_lib.Mode | None = None,
   ) -> None:
     """Logs a scalar metric using RLEngine-compatible '<prefix>/<mode>/<name>' layout."""
     if prefix is None:
@@ -1289,7 +1311,9 @@ class StandardRLProgram(RLProgram):
       prefix = (
           f"{self.metrics_prefix}/{prefix}" if prefix else self.metrics_prefix
       )
-    self.metrics_logger.log(prefix, metric_name, scalar_value, self.mode, step)
+    self.metrics_logger.log(
+        prefix, metric_name, scalar_value, mode or self.mode, step
+    )
 
   async def _drain_filtered_groups(
       self,
@@ -2232,6 +2256,12 @@ class StandardRLProgram(RLProgram):
         if self.on_step_end:
           self.on_step_end(current_step, step_result)
         self._step += 1
+        if (
+            self.eval_dataset is not None
+            and self.eval_every_n_steps > 0
+            and self._step % self.eval_every_n_steps == 0
+        ):
+          await self._run_held_out_eval(self._step)
         # Strictly after the increment: the dispatcher re-reads
         # `in_flight_prompts` on waking, and waking it on the old step would
         # park it again with no one left to set the event.
@@ -2248,6 +2278,73 @@ class StandardRLProgram(RLProgram):
         task = pending_trains.popleft()
         with contextlib.suppress(asyncio.CancelledError, Exception):
           await task
+
+  async def _run_held_out_eval(self, eval_step: int) -> dict[str, float]:
+    """Runs held-out evaluation rollouts on `self.eval_dataset` without training."""
+    assert self.engine is not None
+    if self.eval_dataset is None:
+      return {}
+    eval_id = f"eval_step_{eval_step}"
+    self._eval_q = asyncio.Queue()
+    self._active_eval_id = eval_id
+    eval_prompts: list[dict[str, Any]] = []
+    for idx, raw in enumerate(self.eval_dataset):
+      item = dict(raw) if isinstance(raw, Mapping) else {"prompt": raw}
+      item["prompt_id"] = f"{eval_id}_p{idx}"
+      if (
+          self.max_response_length is not None
+          and "max_response_length" not in item
+      ):
+        item["max_response_length"] = self.max_response_length
+      meta = dict(item.get("metadata") or {})
+      meta["_eval_run_id"] = eval_id
+      item["metadata"] = meta
+      eval_prompts.append(item)
+    if not eval_prompts:
+      self._active_eval_id = None
+      self._eval_q = None
+      return {}
+
+    gen_args = self.eval_generation_args or self.generation_args
+    try:
+      self._in_flight_rollouts += len(eval_prompts)
+      await self.engine.dispatch_rollouts(
+          eval_prompts,
+          num_generations=1,
+          policy_version=self.policy_version,
+          generation_args=gen_args,
+      )
+      collected = [await self._eval_q.get() for _ in range(len(eval_prompts))]
+    finally:
+      self._active_eval_id = None
+      self._eval_q = None
+
+    valid_items = [item for item in collected if item.is_valid]
+    rewards, _ = self._score_group(collected, mode_override=Mode.EVAL)
+    valid_rewards = [
+        r for r, item in zip(rewards, collected) if item.is_valid
+    ]
+    mean_reward = float(np.mean(valid_rewards)) if valid_rewards else 0.0
+    std_reward = float(np.std(valid_rewards)) if valid_rewards else 0.0
+    valid_frac = len(valid_items) / len(collected)
+    eval_metrics = {
+        "eval/rewards/mean": mean_reward,
+        "eval/rewards/std": std_reward,
+        "eval/valid_frac": valid_frac,
+        "eval/num_examples": float(len(collected)),
+    }
+    self.last_eval_metrics = eval_metrics
+    for name, value in eval_metrics.items():
+      self._log_metric(name, value, eval_step, mode=Mode.EVAL)
+    logging.info(
+        "Eval step %d - reward_mean: %.4f - reward_std: %.4f - valid: %d/%d",
+        eval_step,
+        mean_reward,
+        std_reward,
+        len(valid_items),
+        len(collected),
+    )
+    return eval_metrics
 
   async def run_async(
       self,

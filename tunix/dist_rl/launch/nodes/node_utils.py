@@ -266,11 +266,11 @@ def log_resolved_config(
 # `tokenizer_type`, `add_bos`/`add_eos`, and `HF_TOKEN` are handled in one place.
 # Kept as in the previous `run_*_node.py` mains for now.
 def load_hf_tokenizer(hp: resolve_config.DistHyperParameters) -> HfTokenizer:
-  """Loads the Hugging Face tokenizer from `tokenizer_config.tokenizer_path`.
+  """Loads a Hugging Face or SentencePiece tokenizer from `tokenizer_config`.
 
   `BasePipeline._get_tokenizer()` is not used: it returns the Tunix `Tokenizer`
   wrapper, while the samplers, `TokenizerAdapter`, chat parsers and the
-  pad/eos id lookups take the raw Hugging Face tokenizer.
+  pad/eos id lookups take the raw Hugging Face or SentencePiece tokenizer.
 
   Args:
     hp: Validated distributed RL configuration.
@@ -283,6 +283,13 @@ def load_hf_tokenizer(hp: resolve_config.DistHyperParameters) -> HfTokenizer:
   """
   tokenizer_path = str(hp.config_mapping("tokenizer_config")["tokenizer_path"])
   logging.info("Loading tokenizer from %s...", tokenizer_path)
+  if tokenizer_path.endswith(".model"):
+    from etils import epath  # pylint: disable=g-import-not-at-top
+    import sentencepiece as spm  # pylint: disable=g-import-not-at-top
+
+    sp = spm.SentencePieceProcessor()
+    sp.LoadFromSerializedProto(epath.Path(tokenizer_path).read_bytes())
+    return cast(HfTokenizer, sp)
   loaded = transformers.AutoTokenizer.from_pretrained(
       tokenizer_path, trust_remote_code=True
   )
@@ -296,10 +303,18 @@ def load_hf_tokenizer(hp: resolve_config.DistHyperParameters) -> HfTokenizer:
 
 def pad_and_eos_ids(tokenizer: HfTokenizer) -> tuple[int, int]:
   """Returns `(pad_id, eos_id)`: pad falls back to 0 and eos to pad."""
-  pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
-  eos_id = (
-      tokenizer.eos_token_id if tokenizer.eos_token_id is not None else pad_id
-  )
+  if hasattr(tokenizer, "pad_id") and callable(tokenizer.pad_id):
+    raw_pad = tokenizer.pad_id()
+    pad_id = raw_pad if raw_pad is not None and raw_pad >= 0 else 0
+  else:
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+  if hasattr(tokenizer, "eos_id") and callable(tokenizer.eos_id):
+    raw_eos = tokenizer.eos_id()
+    eos_id = raw_eos if raw_eos is not None and raw_eos >= 0 else pad_id
+  else:
+    eos_id = (
+        tokenizer.eos_token_id if tokenizer.eos_token_id is not None else pad_id
+    )
   return int(pad_id), int(eos_id)
 
 
@@ -492,6 +507,32 @@ def optional_bool(mapping: Mapping[str, object], key: str) -> bool | None:
   if key in mapping and mapping[key] is not None:
     return bool(mapping[key])
   return None
+
+
+def resolve_native_model_source_and_path(
+    model_config: Mapping[str, object], *, model_key: str
+) -> tuple[object, str]:
+  """Returns `(ModelSource, resolved_path)` for native `AutoModel` loading."""
+  from tunix.models import automodel  # pylint: disable=g-import-not-at-top
+
+  raw_source = str(model_config.get("model_source") or "huggingface").lower()
+  source = automodel.ModelSource(raw_source)
+  if source in (automodel.ModelSource.GCS, automodel.ModelSource.INTERNAL):
+    model_path = str(
+        model_config.get("model_path") or model_config.get("model_id") or ""
+    )
+    if not model_path:
+      raise ValueError(
+          f"{model_key}.model_source={raw_source!r} requires"
+          f" {model_key}.model_path (or model_id)."
+      )
+    return source, model_path
+  model_dir = ensure_local_safetensors(
+      str(model_config["model_download_path"]),
+      str(model_config["model_id"]),
+      model_key=model_key,
+  )
+  return source, model_dir
 
 
 def native_model_loading_options(

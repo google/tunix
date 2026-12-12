@@ -190,10 +190,16 @@ class Geo3kCropEnvironment:
         0 <= left < right <= image.width and 0 <= top < bottom <= image.height
     ):
       raise ValueError("crop_image bbox must fit within the source image.")
+    if done:
+      return CropObservation(
+          "Turn limit reached before returning the crop.",
+          image=None,
+          done=True,
+      )
     crop = image.crop((left, top, right, bottom))
     self.images.append(crop)
     feedback = f"Image {len(self.images) - 1}: crop of image {index} at {box}."
-    return CropObservation(feedback, image=crop, done=done)
+    return CropObservation(feedback, image=crop, done=False)
 
 
 def _parse_tool(value: str) -> tuple[str, dict]:

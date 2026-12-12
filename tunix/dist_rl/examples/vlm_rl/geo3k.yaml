@@ -40,6 +40,7 @@ data_module: "tunix.dist_rl.examples.vlm_rl.native"
 task_name: "geo3k"
 data_config:
   path: "/root/datasets/geo3k_imgurl/train.parquet"
+  eval_path: null
   kind: "geo3k"
   limit: null
 

@@ -208,10 +208,9 @@ class InferenceWorker(abstract_worker.Worker):
             images.ndim != 5
             or images.shape[0] != prompt_tokens.shape[0]
             or images.shape[-1] != 3
-            or req.segment_ids is not None
         ):
           raise ValueError(
-              "Reference images must be [B, N, H, W, 3] with padded tokens."
+              "Reference images must be [B, N, H, W, 3]."
           )
         side_channels["images"] = images
 

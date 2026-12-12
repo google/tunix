@@ -382,7 +382,42 @@ class GemmaChatTemplateParser(BaseChatTemplateParser):
     )
 
   def _parse_assistant(self, content: str) -> str:
-    return self.tokens.assistant_token + content
+    if content.endswith("<end_of_turn>"):
+      return self.tokens.assistant_token + content + "\n"
+    if content.endswith(self.tokens.eot_token):
+      return self.tokens.assistant_token + content
+    return self.tokens.assistant_token + content + self.tokens.eot_token
+
+  @property
+  def newline_tokens(self) -> list[int]:
+    """Returns the tokenized newline `\n` after `<end_of_turn>`."""
+    nl_str = "\n"
+    try:
+      suffix_tokens = self.tokenizer.encode(nl_str, add_special_tokens=False)
+    except TypeError:
+      suffix_tokens = self.tokenizer.encode(nl_str)
+    if not isinstance(suffix_tokens, (list, tuple, np.ndarray)):
+      return []
+    bos_id = getattr(self.tokenizer, "bos_id", None)
+    if bos_id is not None:
+      bos_id = bos_id() if callable(bos_id) else bos_id
+    eos_id = getattr(self.tokenizer, "eos_id", None)
+    if eos_id is not None:
+      eos_id = eos_id() if callable(eos_id) else eos_id
+    return [int(t) for t in suffix_tokens if t != bos_id and t != eos_id]
+
+  def update_assistant_end_tokens(
+      self,
+      tokens: np.ndarray,
+  ) -> Tuple[np.ndarray, int]:
+    """Appends `\n` after `<end_of_turn>` to match the Gemma chat template."""
+    suffix = self.newline_tokens
+    if not suffix:
+      return tokens, 0
+    tokens = np.concatenate(
+        [tokens, np.array(suffix, dtype=np.int32)], axis=0
+    )
+    return tokens, len(suffix)
 
   def _parse_system(self, content: str) -> str:
     # This should not be called if parse() is used, as it handles the system

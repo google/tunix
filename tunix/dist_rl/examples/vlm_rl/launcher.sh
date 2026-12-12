@@ -16,11 +16,12 @@
 set -Eeuo pipefail
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 case "${1:-}" in
-  geo3k) config=() ;;
-  geo3k-multi) config=("override_config_file=${dir}/geo3k_multi.yaml") ;;
-  timelens) config=("override_config_file=${dir}/timelens.yaml") ;;
-  *) echo "Usage: $0 {geo3k|geo3k-multi|timelens} [--dry-run] [section.key=value ...]" >&2; exit 2 ;;
+  geo3k) base="geo3k.yaml"; config=() ;;
+  geo3k-multi) base="geo3k.yaml"; config=("override_config_file=${dir}/geo3k_multi.yaml") ;;
+  timelens) base="geo3k.yaml"; config=("override_config_file=${dir}/timelens.yaml") ;;
+  avqa) base="avqa.yaml"; config=() ;;
+  *) echo "Usage: $0 {geo3k|geo3k-multi|timelens|avqa} [--dry-run] [section.key=value ...]" >&2; exit 2 ;;
 esac
 shift
 exec bash "${dir}/../../launch/common/launch.sh" \
-  "override_config_file=${dir}/geo3k.yaml" ${config[@]+"${config[@]}"} "$@"
+  "override_config_file=${dir}/${base}" ${config[@]+"${config[@]}"} "$@"

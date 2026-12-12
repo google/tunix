@@ -475,10 +475,9 @@ class TrainerWorker(abstract_worker.Worker):
           images.ndim != 5
           or images.shape[0] != batch_size
           or images.shape[-1] != 3
-          or items.segment_ids is not None
       ):
         raise ValueError(
-            "Actor images must be [B, N, H, W, 3] with padded tokens."
+            "Actor images must be [B, N, H, W, 3]."
         )
       token_mask = None
       if items.token_mask is not None:

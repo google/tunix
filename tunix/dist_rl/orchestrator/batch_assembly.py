@@ -337,6 +337,7 @@ def _fill_one_chunk_entries(
     budget: int,
     max_segments: int,
     segment_alignment_boundary: int,
+    max_images_per_row: int | None = None,
 ) -> tuple[
     tuple[
         tuple[tuple[packing.PackItem, str, datatypes.RLTrainerPayload], ...],
@@ -345,6 +346,62 @@ def _fill_one_chunk_entries(
     list[tuple[packing.PackItem, str, datatypes.RLTrainerPayload]],
 ]:
   """Selects one FFD chunk over `(PackItem, trajectory_id, payload)` entries."""
+  if max_images_per_row is not None:
+    if max_images_per_row <= 0:
+      raise ValueError(
+          f"max_images_per_row must be positive, got {max_images_per_row}."
+      )
+    order = sorted(
+        range(len(entries)),
+        key=lambda idx: entries[idx][0].num_tokens,
+        reverse=True,
+    )
+    bins: list[list[tuple[packing.PackItem, str, datatypes.RLTrainerPayload]]] = (
+        []
+    )
+    bin_tokens: list[int] = []
+    bin_images: list[int] = []
+    leftover_indices: list[int] = []
+    align = max(1, int(segment_alignment_boundary))
+    for idx in order:
+      entry = entries[idx]
+      n_tok = entry[0].num_tokens
+      n_img = 0 if entry[2].images is None else int(np.asarray(entry[2].images).shape[0])
+      if n_tok > budget:
+        raise ValueError(
+            f"Sequence length {n_tok} exceeds packing budget {budget}."
+        )
+      if n_img > max_images_per_row:
+        raise ValueError(
+            f"Trajectory carries {n_img} images, exceeding packed row image"
+            f" budget {max_images_per_row}."
+        )
+      placed = False
+      for b_idx, cur_bin in enumerate(bins):
+        if len(cur_bin) >= max_segments:
+          continue
+        if bin_images[b_idx] + n_img > max_images_per_row:
+          continue
+        used = bin_tokens[b_idx]
+        start = ((used + align - 1) // align) * align if used > 0 else 0
+        if start + n_tok <= budget:
+          cur_bin.append(entry)
+          bin_tokens[b_idx] = start + n_tok
+          bin_images[b_idx] += n_img
+          placed = True
+          break
+      if not placed:
+        if len(bins) < pack_size:
+          bins.append([entry])
+          bin_tokens.append(n_tok)
+          bin_images.append(n_img)
+        else:
+          leftover_indices.append(idx)
+    leftover_indices.sort()
+    return (
+        tuple(tuple(b) for b in bins),
+        [entries[i] for i in leftover_indices],
+    )
   ext = packing._packing_ext  # pylint: disable=protected-access
   if ext is not None and entries and pack_size > 0 and max_segments > 0:
     bin_indices, leftover_indices = ext.fill_one_chunk_fast(
@@ -505,11 +562,16 @@ class BatchConfig:
     self.max_seq_tokens_per_device = resolved
     self.max_seq_token_per_tpu = resolved
     if self.image_batch_shape is not None and (
-        resolved is not None
-        or self.max_prompt_length is None
-        or self.max_response_length is None
+        resolved is None
+        and (
+            self.max_prompt_length is None
+            or self.max_response_length is None
+        )
     ):
-      raise ValueError("image_batch_shape requires fixed padded token lengths.")
+      raise ValueError(
+          "image_batch_shape requires either fixed padded token lengths or "
+          "max_seq_tokens_per_device sequence packing."
+      )
 
 
 def _extract_trajectory_id(item: Any) -> str:
@@ -1018,6 +1080,7 @@ def to_rl_trainer_payload(
     trajectory_ids: tuple[str, ...] = (),
     lineage_context: lineage.LineageContext | None = None,
     padding_stats: PaddingStats | None = None,
+    images: np.ndarray | None = None,
 ) -> datatypes.RLTrainerPayload:
   """Converts a packing.PackedChunk to an RLTrainerPayload."""
   n_rows = chunk.ids.shape[0]
@@ -1032,6 +1095,7 @@ def to_rl_trainer_payload(
       completion_ids=chunk.ids,
       completion_mask=chunk.completion_mask,
       advantages=chunk.advantages,
+      images=images,
       segment_ids=chunk.segment_ids,
       segment_positions=chunk.segment_positions,
       num_segments=max_segments + 1,
@@ -1116,6 +1180,7 @@ class SequencePackedBatchAssembler:
           packing.DEFAULT_SEGMENT_ALIGNMENT_BOUNDARY
       ),
       start_batch_index: int = 0,
+      image_batch_shape: tuple[int, int, int, int] | None = None,
   ):
     """Initializes SequencePackedBatchAssembler.
 
@@ -1167,6 +1232,13 @@ class SequencePackedBatchAssembler:
     self.max_segments_per_packed_row = max_segments_per_packed_row
     self.segment_alignment_boundary = segment_alignment_boundary
     self._batch_counter = start_batch_index
+    if image_batch_shape is not None and (
+        len(image_batch_shape) != 4
+        or image_batch_shape[-1] != 3
+        or any(size < 1 for size in image_batch_shape)
+    ):
+      raise ValueError("image_batch_shape must be [max_images, H, W, 3].")
+    self.image_batch_shape = image_batch_shape
 
     # Each entry is `(PackItem, trajectory_id, raw_payload)` converted once.
     self._buffer: list[
@@ -1200,6 +1272,7 @@ class SequencePackedBatchAssembler:
       row_num_sequences: np.ndarray,
       max_segments: int,
       is_final_batch: bool,
+      images: np.ndarray | None = None,
   ) -> AssembledBatch:
     """Wraps a PackedChunk and its placement metadata into an AssembledBatch."""
     if any(item.routed_experts is not None for item in placed):
@@ -1237,6 +1310,7 @@ class SequencePackedBatchAssembler:
         trajectory_ids=traj_ids,
         lineage_context=merged_lineage,
         padding_stats=padding_stats,
+        images=images,
     )
     return AssembledBatch(
         payload=payload,
@@ -1261,8 +1335,26 @@ class SequencePackedBatchAssembler:
         for item in items
     ):
       raise ValueError("Binary action supports require padded batch assembly.")
-    if any(item.images is not None for item in items):
-      raise ValueError("Visual rollouts require padded batch assembly.")
+    for item in items:
+      if item.images is None:
+        continue
+      pixels = np.asarray(item.images)
+      if (
+          pixels.ndim != 4
+          or pixels.shape[-1] != 3
+          or not all(pixels.shape)
+          or pixels.dtype != np.float32
+          or not np.isfinite(pixels).all()
+      ):
+        raise ValueError("Computed images must be finite [N, H, W, 3] float32.")
+      if self.image_batch_shape is not None:
+        if (
+            pixels.shape[0] > self.image_batch_shape[0]
+            or pixels.shape[1:] != self.image_batch_shape[1:]
+        ):
+          raise ValueError(
+              "Prepared pixels exceed packed image_batch_shape or disagree on HWC."
+          )
     if ext is not None:
       ext.ingest_payloads_fast(
           items, self.max_packed_len, packing.PackItem, new_entries
@@ -1305,12 +1397,25 @@ class SequencePackedBatchAssembler:
     max_segments = packing.effective_max_segments(
         self.max_packed_len, self.max_segments_per_packed_row
     )
+    has_visual = self.image_batch_shape is not None or any(
+        entry[2].images is not None for entry in self._buffer
+    )
+    max_images_per_row: int | None = None
+    if self.image_batch_shape is not None:
+      max_images_per_row = int(self.image_batch_shape[0])
+    elif has_visual:
+      max_images_per_row = max(
+          int(np.asarray(entry[2].images).shape[0])
+          for entry in self._buffer
+          if entry[2].images is not None
+      )
     bin_entries, leftover = _fill_one_chunk_entries(
         self._buffer,
         pack_size=self.batch_size,
         budget=self.max_packed_len,
         max_segments=max_segments,
         segment_alignment_boundary=self.segment_alignment_boundary,
+        max_images_per_row=max_images_per_row,
     )
     self._buffer = leftover
     placed_entries = list(itertools.chain.from_iterable(bin_entries))
@@ -1394,6 +1499,7 @@ class SequencePackedBatchAssembler:
     )
     if routed_fallback is not chunk.routed_experts:
       chunk = dataclasses.replace(chunk, routed_experts=routed_fallback)
+    packed_images = self._pack_bin_images(state.bin_entries, chunk.ids.shape[0])
     return self._build_assembled_batch(
         chunk,
         placed=placed,
@@ -1405,7 +1511,53 @@ class SequencePackedBatchAssembler:
         row_num_sequences=np.array([len(b) for b in bins], dtype=np.int64),
         max_segments=state.max_segments,
         is_final_batch=plan.is_final_batch,
+        images=packed_images,
     )
+
+  def _pack_bin_images(
+      self,
+      bin_entries: Sequence[
+          Sequence[tuple[packing.PackItem, str, datatypes.RLTrainerPayload]]
+      ],
+      num_rows: int,
+  ) -> np.ndarray | None:
+    """Concatenates per-item image pixels in segment order for each packed row."""
+    sample_images = [
+        payload.images
+        for row in bin_entries
+        for _, _, payload in row
+        if payload.images is not None
+    ]
+    shape = self.image_batch_shape
+    if shape is None:
+      if not sample_images:
+        return None
+      row_counts = [
+          sum(
+              0
+              if payload.images is None
+              else int(np.asarray(payload.images).shape[0])
+              for _, _, payload in row
+          )
+          for row in bin_entries
+      ]
+      hwc = np.asarray(sample_images[0]).shape[1:]
+      shape = (max(max(row_counts, default=0), 1), *hwc)
+    images = np.zeros((num_rows, *shape), dtype=np.float32)
+    for row_idx, row in enumerate(bin_entries):
+      cursor = 0
+      for _, _, payload in row:
+        if payload.images is None:
+          continue
+        pixels = np.asarray(payload.images, dtype=np.float32)
+        count = pixels.shape[0]
+        if cursor + count > shape[0] or pixels.shape[1:] != shape[1:]:
+          raise ValueError(
+              "Packed visual row exceeds image_batch_shape or disagrees on HWC."
+          )
+        images[row_idx, cursor : cursor + count] = pixels
+        cursor += count
+    return images
 
   def feed(
       self,
@@ -1453,6 +1605,13 @@ class SequencePackedBatchAssembler:
         completion_ids=np.zeros(shape, dtype=np.int32),
         completion_mask=np.zeros(shape, dtype=np.float32),
         advantages=np.zeros(shape, dtype=np.float32),
+        images=(
+            None
+            if self.image_batch_shape is None
+            else np.zeros(
+                (self.batch_size, *self.image_batch_shape), dtype=np.float32
+            )
+        ),
         segment_ids=np.zeros(shape, dtype=np.int32),
         segment_positions=np.zeros(shape, dtype=np.int32),
         num_segments=max_segments + 1,
@@ -2250,6 +2409,7 @@ def create_batch_assembler(
         pad_id=batch_config.pad_id,
         max_segments_per_packed_row=batch_config.max_segments_per_packed_row,
         segment_alignment_boundary=batch_config.segment_alignment_boundary,
+        image_batch_shape=batch_config.image_batch_shape,
     )
 
   if batch_config.max_prompt_length is not None:
@@ -2275,4 +2435,5 @@ def create_batch_assembler(
       pad_id=batch_config.pad_id,
       max_segments_per_packed_row=batch_config.max_segments_per_packed_row,
       segment_alignment_boundary=batch_config.segment_alignment_boundary,
+      image_batch_shape=batch_config.image_batch_shape,
   )

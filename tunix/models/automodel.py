@@ -116,9 +116,16 @@ def call_model_config(model_name: str, *, multimodal: bool = False) -> Any:
       type(target_obj),
   )
   if multimodal:
-    if 'text_only' not in inspect.signature(method_to_call).parameters:
-      raise ValueError(f'Model {model_name!r} has no multimodal configuration.')
-    return method_to_call(text_only=False)
+    if 'text_only' in inspect.signature(method_to_call).parameters:
+      return method_to_call(text_only=False)
+    cfg = method_to_call()
+    if (
+        getattr(cfg, 'vision_config', None) is not None
+        or getattr(cfg, 'vision_encoder', None) is not None
+        or getattr(cfg, 'audio_encoder', None) is not None
+    ):
+      return cfg
+    raise ValueError(f'Model {model_name!r} has no multimodal configuration.')
   return method_to_call()
 
 
@@ -279,14 +286,20 @@ def create_gemma_model_from_params(
 # Currently, gemma2 uses _create_gemma_model_from_params while gemma3 uses
 # _create_gemma3_model_from_checkpoint.
 def create_gemma3_model_from_checkpoint(
-    ckpt_path: str, model_name: str, mesh: jax.sharding.Mesh, **kwargs
+    ckpt_path: str,
+    model_name: str,
+    mesh: jax.sharding.Mesh,
+    *,
+    multimodal: bool = False,
+    **kwargs,
 ) -> tuple[nnx.Module, Any]:
   """Creates a Gemma3/Gemma4 model from a checkpoint.
 
   Args:
       ckpt_path: The path to the checkpoint.
-      model_name: The name of the model (e.g., "qwen2.5-0.5b", "llama-3.2-3b").
+      model_name: The name of the model (e.g., "gemma-3-4b-it", "gemma-4-e2b-it").
       mesh: Mesh object for device layout.
+      multimodal: Whether to enable vision/audio components.
       **kwargs: Additional keyword arguments to override on model_params.
 
   Returns:
@@ -294,15 +307,45 @@ def create_gemma3_model_from_checkpoint(
           - model: The loaded and potentially LoRA-applied nnx.Module.
           - model_params: The model parameters.
   """
-  model_params = call_model_config(model_name)
-  valid_kwargs = {
-      k: v
-      for k, v in kwargs.items()
-      if hasattr(model_params, k) and v is not None
-  }
-  model_params = dataclasses.replace(model_params, **valid_kwargs)
+  model_params = call_model_config(model_name, multimodal=multimodal)
+  overrides = {}
+  for k, v in kwargs.items():
+    if v is None:
+      continue
+    if k == 'dtype' and not hasattr(model_params, 'dtype') and hasattr(
+        model_params, 'param_dtype'
+    ):
+      overrides['param_dtype'] = (
+          getattr(jnp, v) if isinstance(v, str) else v
+      )
+      continue
+    if hasattr(model_params, k):
+      overrides[k] = v
+  if 'remat_config' in overrides and isinstance(overrides['remat_config'], str):
+    model_module = get_model_module(model_name, ModelModule.MODEL)
+    if hasattr(model_module, 'RematConfig'):
+      overrides['remat_config'] = getattr(
+          model_module.RematConfig, overrides['remat_config'].upper()
+      )
+  for dtype_key in ('dtype', 'param_dtype'):
+    if dtype_key in overrides and isinstance(overrides[dtype_key], str):
+      overrides[dtype_key] = getattr(jnp, overrides[dtype_key])
+  if overrides:
+    model_params = dataclasses.replace(model_params, **overrides)
   params_lib = get_model_module(model_name, ModelModule.PARAMS)
-  model = params_lib.create_model_from_checkpoint(ckpt_path, model_params, mesh)
+  ckpt_kwargs: dict[str, Any] = {}
+  load_dtype = kwargs.get('load_dtype') or kwargs.get('dtype')
+  if load_dtype is not None:
+    ckpt_kwargs['dtype'] = (
+        getattr(jnp, load_dtype) if isinstance(load_dtype, str) else load_dtype
+    )
+  if 'text_only' in inspect.signature(
+      params_lib.create_model_from_checkpoint
+  ).parameters:
+    ckpt_kwargs['text_only'] = not multimodal
+  model = params_lib.create_model_from_checkpoint(
+      ckpt_path, model_params, mesh, **ckpt_kwargs
+  )
   return model, model_params
 
 
@@ -458,11 +501,17 @@ class AutoModel:
     model_params: Any = None
     naming_info = naming.ModelNaming(model_id=model_id)
     if multimodal and (
-        naming_info.model_family != 'gemma3'
-        or model_source != ModelSource.HUGGINGFACE
+        naming_info.model_family not in ('gemma3', 'gemma4')
+        or model_source
+        not in (
+            ModelSource.HUGGINGFACE,
+            ModelSource.GCS,
+            ModelSource.INTERNAL,
+        )
     ):
       raise ValueError(
-          'multimodal=True requires a native Gemma 3 Hugging Face checkpoint.'
+          'multimodal=True requires a native Gemma 3 or Gemma 4 checkpoint '
+          'from Hugging Face, GCS, or INTERNAL.'
       )
 
     # Download the model
@@ -549,6 +598,7 @@ class AutoModel:
             ckpt_path=resolved_model_path,
             model_name=naming_info.model_name,  # pyrefly: ignore[bad-argument-type]
             mesh=mesh,
+            multimodal=multimodal,
             **kwargs,
         )
       elif not multimodal:
@@ -566,6 +616,7 @@ class AutoModel:
             ckpt_path=resolved_model_path,
             model_name=naming_info.model_name,  # pyrefly: ignore[bad-argument-type]
             mesh=mesh,
+            multimodal=multimodal,
             **kwargs,
         )
       else:
@@ -678,6 +729,33 @@ class AutoModel:
             )
           except TypeError:
             pass
+        elif (
+            'dtype' in kwargs
+            and kwargs['dtype'] is not None
+            and 'param_dtype' in valid_fields
+            and 'param_dtype' not in overrides
+        ):
+          dtype_val = kwargs['dtype']
+          try:
+            overrides['param_dtype'] = (
+                getattr(jnp, dtype_val)
+                if isinstance(dtype_val, str)
+                else dtype_val
+            )
+          except AttributeError:
+            raise ValueError(
+                f"Invalid dtype: {dtype_val}. Must be a valid jax.numpy type."
+            )
+        if 'param_dtype' in overrides and isinstance(
+            overrides['param_dtype'], str
+        ):
+          try:
+            overrides['param_dtype'] = getattr(jnp, overrides['param_dtype'])
+          except AttributeError:
+            raise ValueError(
+                f"Invalid param_dtype: {overrides['param_dtype']}. Must be a"
+                " valid jax.numpy type."
+            )
 
         if overrides:
           logging.info('Applying model config overrides: %s', overrides)

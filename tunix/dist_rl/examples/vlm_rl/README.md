@@ -51,9 +51,12 @@ python -m tunix.dist_rl.examples.vlm_rl.reference --miles-root /root/miles timel
 ## Run the native Tunix recipes
 
 Set up the existing distributed TPU runtime (`pip install -e '.[experimental]'`
-plus Raiden) and Hugging Face access to `google/gemma-3-4b-it`. Install PyAV
-(`pip install av`) for the native TimeLens variant. The recipes expect an
-8-chip host by default, with four trainer and four rollout chips.
+plus Raiden). Native recipes support both Hugging Face (`model_source=huggingface`)
+and GCS Orbax checkpoints (`model_source=gcs`, e.g.
+`gs://gemma-data/checkpoints/gemma3-4b-it` and `gemma4-e2b-it` with SentencePiece
+`.model` tokenizers). Install PyAV (`pip install av`) for the native TimeLens
+variant. The recipes expect an 8-chip host by default, with four trainer and
+four rollout chips.
 
 ```bash
 hf download --repo-type dataset chenhegu/geo3k_imgurl --local-dir /root/datasets/geo3k_imgurl
@@ -62,12 +65,19 @@ hf download --repo-type dataset VeraIsHere/geo3k_imgurl_processed --local-dir /r
 bash tunix/dist_rl/examples/vlm_rl/launcher.sh geo3k --dry-run
 bash tunix/dist_rl/examples/vlm_rl/launcher.sh geo3k
 bash tunix/dist_rl/examples/vlm_rl/launcher.sh geo3k-multi
+bash tunix/dist_rl/examples/vlm_rl/launcher.sh avqa --dry-run
 ```
 
-Set `data_config.path` to use a different local Parquet. The multi-turn recipe
-enables cropping with `env_kwargs.crop=true`; setting it to `false` selects
-the score-only tool. Run a short GEO3K bring-up with two prompt groups and
-two generations per group:
+Set `data_config.path` for the training Parquet/JSONL and optional
+`data_config.eval_path` + `rl_training_config.eval_every_n_steps` for periodic
+held-out evaluation (`Mode.EVAL`). The multi-turn recipe enables cropping with
+`env_kwargs.crop=true` and `env_kwargs.max_steps=3`; setting `crop=false`
+selects the score-only tool. Sequence packing (`dist_training_config.pack_sequences=true`)
+is supported for VLM batches with segment-isolated multimodal attention.
+For VLM supervised fine-tuning (SFT), see `tunix.dist_rl.examples.vlm_rl.sft`;
+for content-addressed media refs and PNG transport, see `media_refs.py`.
+
+Run a short GEO3K bring-up with two prompt groups and two generations per group:
 
 ```bash
 bash tunix/dist_rl/examples/vlm_rl/launcher.sh geo3k \
@@ -77,16 +87,22 @@ bash tunix/dist_rl/examples/vlm_rl/launcher.sh geo3k \
 ```
 
 For native TimeLens, prepare the same local dataset layout, then launch the
-Gemma 3 frame-based variant:
+Gemma 3 frame-based variant (configurable `env_kwargs.video_fps` and
+`env_kwargs.max_images`):
 
 ```bash
 python -m tunix.dist_rl.examples.vlm_rl.tasks.prepare_timelens /root/datasets/timelens
 bash tunix/dist_rl/examples/vlm_rl/launcher.sh timelens
 ```
 
-The native variants keep the task rewards and default training cadence, with
-Gemma image tokens, padded batches and the native sampler. The TimeLens variant
-samples four timestamped frames for Gemma 3. Use the reference launcher for
-Qwen's video processor and the original held-out evaluation schedules. CPU
-tests and dry-runs exercise the integration. Training curves require separate
-accelerator runs.
+For native AVQA audio RL on Gemma 4 (`gemma-4-e2b-it` multimodal):
+
+```bash
+bash tunix/dist_rl/examples/vlm_rl/launcher.sh avqa \
+  data_config.path=/path/to/avqa_train.jsonl
+```
+
+The native variants implement task rewards, held-out periodic evaluation,
+multimodal sequence packing, Gemma 3/Gemma 4 vision+audio support, and fixed
+prompt/decode/image XLA bucketing. Use the reference launcher for Qwen3-VL /
+Qwen3.5 CUDA recipes.

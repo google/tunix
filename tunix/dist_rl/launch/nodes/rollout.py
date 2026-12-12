@@ -462,7 +462,16 @@ def _eos_token_ids(
     if entry.lstrip("-").isdigit():
       token_ids.append(int(entry))
       continue
-    ids = tokenizer.encode(entry, add_special_tokens=False)
+    if hasattr(tokenizer, "PieceToId") and callable(tokenizer.PieceToId):
+      piece_id = int(tokenizer.PieceToId(entry))
+      unk_id = int(tokenizer.unk_id()) if hasattr(tokenizer, "unk_id") else -1
+      if piece_id != unk_id and tokenizer.IdToPiece(piece_id) == entry:
+        token_ids.append(piece_id)
+        continue
+    try:
+      ids = tokenizer.encode(entry, add_special_tokens=False)
+    except TypeError:
+      ids = tokenizer.encode(entry)
     if len(ids) != 1:
       raise ValueError(
           f"rollout_config.eos_tokens entry {entry!r} is not a single token"
@@ -501,6 +510,12 @@ def _rollout_config(
   num_experts = vllm["routed_experts_num_experts"]
   max_prompt_length = int(rollout["max_prompt_length"])
   max_tokens_to_generate = int(rollout["total_generation_steps"])
+  image_batch_shape = hp.config_mapping("dist_training_config").get(
+      "image_batch_shape"
+  )
+  max_images = (
+      int(image_batch_shape[0]) if image_batch_shape is not None else None
+  )
   episode_timeout_secs = _episode_timeout_secs(hp)
   config = rollout_worker.RolloutConfig(
       weight_sync_mode=weight_sync_lib.WeightSyncMode(str(ws["mode"])),
@@ -508,6 +523,7 @@ def _rollout_config(
       max_tokens_to_generate=max_tokens_to_generate,
       max_response_length=max_tokens_to_generate,
       kv_cache_size=max_prompt_length + max_tokens_to_generate,
+      max_images=max_images,
       temperature=float(rollout["temperature"]),
       top_p=float(rollout["top_p"]),
       # <= 0 disables top-k filtering in both the vanilla and vLLM samplers.
@@ -676,12 +692,8 @@ def _create_vanilla_sampler(
   )
 
   rollout_model = hp.config_mapping(_ROLLOUT_KEY)
-  # `model_download_path` is always set by `DistHyperParameters`; make sure it
-  # holds the weights (downloading `model_id` on a cold start) before loading.
-  model_dir = node_utils.ensure_local_safetensors(
-      str(rollout_model["model_download_path"]),
-      str(rollout_model["model_id"]),
-      model_key=_ROLLOUT_KEY,
+  model_source, model_dir = node_utils.resolve_native_model_source_and_path(
+      rollout_model, model_key=_ROLLOUT_KEY
   )
   logging.info("Creating native sampler on the rollout mesh...")
   mesh = node_utils.create_mesh(hp, _ROLLOUT_KEY, "Rollout")
@@ -689,6 +701,7 @@ def _create_vanilla_sampler(
   with mesh:
     model, _ = automodel.AutoModel.from_pretrained(
         model_id=str(rollout_model["model_name"]),
+        model_source=model_source,
         mesh=mesh,
         model_path=model_dir,
         dtype=str(rollout_model["dtype"]),
@@ -786,14 +799,19 @@ def _create_rollout_worker(
       hp.config_mapping(_ROLLOUT_KEY)
   )
   if model_options.get("multimodal"):
-    from tunix.generate import gemma3_vision_tokenizer  # pylint: disable=g-import-not-at-top
-    from tunix.models.gemma3 import vision  # pylint: disable=g-import-not-at-top
-
+    family_name = _rollout_model_family_name(hp)
+    is_gemma4 = vllm_model_config.is_gemma4_model(family_name)
     if rollout_engine != "vanilla":
       raise ValueError("Native VLM rollout requires rollout_engine=vanilla.")
-    rollout_tokenizer = gemma3_vision_tokenizer.Gemma3VisionTokenizer(
-        tokenizer, soft_token_id=vision.SigLIPConfig().soft_token_placeholder
-    )
+    if is_gemma4:
+      rollout_tokenizer = tokenizer_adapter_lib.TokenizerAdapter(tokenizer)
+    else:
+      from tunix.generate import gemma3_vision_tokenizer  # pylint: disable=g-import-not-at-top
+      from tunix.models.gemma3 import vision  # pylint: disable=g-import-not-at-top
+
+      rollout_tokenizer = gemma3_vision_tokenizer.Gemma3VisionTokenizer(
+          tokenizer, soft_token_id=vision.SigLIPConfig().soft_token_placeholder
+      )
     sampler = _create_vanilla_sampler(hp, worker_id, rollout_tokenizer, config)
   else:
     sampler = _SAMPLER_BUILDERS[rollout_engine](hp, worker_id, tokenizer, config)
@@ -804,7 +822,7 @@ def _create_rollout_worker(
       config=config,
       sampler=sampler,
       tokenizer=rollout_tokenizer,
-      chat_parser=_create_chat_parser(hp, tokenizer),
+      chat_parser=_create_chat_parser(hp, rollout_tokenizer),
       env_name=str(hp.config["env_class_path"]),
       agent_name=str(hp.config["agent_class_path"]),
       env_config=hp.config_mapping("env_kwargs"),

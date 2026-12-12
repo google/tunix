@@ -237,8 +237,10 @@ class RolloutManager:
         "routed_experts_encode_mode": self.config.routed_experts_encode_mode,
         "routed_experts_num_experts": self.config.routed_experts_num_experts,
     }
-    if request.stage_routed_experts:
+    if self.config.max_prompt_length > 0:
       collector_kwargs["max_prompt_length"] = self.config.max_prompt_length
+    if getattr(self.config, "max_images", None) is not None:
+      collector_kwargs["max_images"] = self.config.max_images
     if self.trajectory_store is not None:
       collector_kwargs["trajectory_store"] = self.trajectory_store
     if self.config.store_routed_experts:

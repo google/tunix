@@ -15,7 +15,9 @@
 """Loads Gemma3 parameters from safetensors files."""
 
 import re
+from typing import Any
 
+from flax import nnx
 import jax
 import jax.numpy as jnp
 from tunix.models import safetensors_loader
@@ -125,7 +127,14 @@ def _get_key_and_transform_mapping(cfg: model_lib.ModelConfig):
         ),
         r"vision_tower\.vision_model\.embeddings\.position_embedding\.weight": (
             "vision_encoder.siglip_encoder.pos_embedding",
-            None,
+            (
+                None,
+                (
+                    1,
+                    cfg.vision_config.num_mm_tokens_per_image_prepool,
+                    cfg.vision_config.width,
+                ),
+            ),
         ),
         r"vision_tower\.vision_model\.encoder\.layers\.([0-9]+)\.self_attn\.q_proj\.weight": (
             r"vision_encoder.siglip_encoder.transformer.blocks.\1.attn.query_proj.kernel",
@@ -305,6 +314,20 @@ def _make_preprocess_fn(cfg: model_lib.ModelConfig):
   return preprocess
 
 
+def _is_gemma3_vision_param_path(path: tuple[Any, ...]) -> bool:
+  """Returns True for Gemma 3 vision tower and multimodal projector leaves."""
+  keys = [k.key if hasattr(k, "key") else k for k in path]
+  if not keys:
+    return False
+  if keys[0] == "vision_encoder":
+    return True
+  return (
+      keys[0] == "embedder"
+      and len(keys) > 1
+      and str(keys[1]).startswith("mm_")
+  )
+
+
 def create_model_from_safe_tensors(
     file_dir: str,
     config: model_lib.ModelConfig,
@@ -312,13 +335,38 @@ def create_model_from_safe_tensors(
     dtype: jnp.dtype | None = None,
     mode: str = "auto",
 ):
-  return safetensors_loader.load_and_create_model(
+  load_dtype = dtype
+  preserve_vision_fp32 = (
+      config.vision_config is not None
+      and dtype is not None
+      and jnp.dtype(dtype) != jnp.float32
+  )
+  # Load in fp32 first when multimodal + reduced precision so SigLIP and the
+  # multimodal projector never lose fp32 precision (matching params.py), then
+  # cast language parameters to the requested dtype while keeping shardings.
+  if preserve_vision_fp32:
+    load_dtype = jnp.float32
+  model = safetensors_loader.load_and_create_model(
       file_dir=file_dir,
       model_class=model_lib.Gemma3,
       config=config,
       key_mapping=_get_key_and_transform_mapping,
       mesh=mesh,
       preprocess_fn=_make_preprocess_fn(config),
-      dtype=dtype,
+      dtype=load_dtype,
       mode=mode,
   )
+  if preserve_vision_fp32:
+    graphdef, state = nnx.split(model)
+    target_dtype = jnp.dtype(dtype)
+
+    def _cast_leaf(path, value):
+      if _is_gemma3_vision_param_path(path):
+        return value
+      if isinstance(value, (jax.Array, jnp.ndarray)):
+        return value.astype(target_dtype)
+      return value
+
+    state = jax.tree_util.tree_map_with_path(_cast_leaf, state)
+    model = nnx.merge(graphdef, state)
+  return model

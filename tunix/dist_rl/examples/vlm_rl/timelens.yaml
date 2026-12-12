@@ -4,6 +4,7 @@
 task_name: "timelens"
 data_config:
   path: "/root/datasets/timelens/timelens_grpo_train.parquet"
+  eval_path: null
   kind: "timelens"
 env_kwargs:
   max_images: 4
