@@ -590,6 +590,65 @@ class PagedAttentionShardingTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "2 DP groups"):
       _run(batch, mesh, True)
 
+  def test_online_update_width(self):
+    with mock.patch.object(
+        jax, "default_backend", autospec=True, return_value="cpu"
+    ):
+      self.assertEqual(paged_attention.online_update_width(), 128)
+    fake_info = mock.Mock(mxu_column_size=256)
+    with (
+        mock.patch.object(
+            jax, "default_backend", autospec=True, return_value="tpu"
+        ),
+        mock.patch(
+            "jax.experimental.pallas.tpu.get_tpu_info",
+            autospec=True,
+            return_value=fake_info,
+        ),
+    ):
+      self.assertEqual(paged_attention.online_update_width(), 256)
+
+  def test_metadata_is_zero_tim_is_static_and_forwarded_to_tpu(self):
+    inputs = _inputs([4], [4], head_dim=32, dtype=jnp.float32)
+    self.assertIs(inputs["metadata"].is_zero_tim, False)
+    zt_metadata = jax.device_put(
+        inputs["metadata"].replace(is_zero_tim=True, decode_only=True),
+        jax.devices("cpu")[0],
+    )
+    self.assertIs(zt_metadata.is_zero_tim, True)
+    mesh = _one_device_mesh("cpu")
+    with (
+        mock.patch(
+            "tokamax.ops.ragged_paged_attention",
+            autospec=True,
+            side_effect=lambda q, k, v, cache, *a, **kw: (q, cache),
+        ) as mock_stock,
+        mock.patch(
+            "tunix.experimental.zero_tim_hijax.tokamax.batched_rpa.wrapper.ragged_paged_attention",
+            autospec=True,
+            side_effect=lambda q, k, v, cache, *a, **kw: (q, cache),
+        ) as mock_zero_tim,
+        mock.patch.object(
+            paged_attention,
+            "online_update_width",
+            autospec=True,
+            return_value=256,
+        ),
+    ):
+      run = jax.jit(
+          lambda x: paged_attention.paged_attention(
+              **x, cache_name=_CACHE, mesh=mesh, backend="tpu"
+          )
+      )
+      run(inputs)
+      run(dict(inputs, metadata=zt_metadata))
+    mock_stock.assert_called_once()
+    self.assertEqual(mock_stock.call_args.kwargs["implementation"], "mosaic_tpu")
+    mock_zero_tim.assert_called_once()
+    self.assertEqual(mock_zero_tim.call_args.kwargs["kv_compute_size"], 256)
+    self.assertTrue(mock_zero_tim.call_args.kwargs["decode_only"])
+    self.assertTrue(mock_zero_tim.call_args.kwargs["is_zero_tim"])
+
 
 if __name__ == "__main__":
   absltest.main()

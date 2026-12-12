@@ -557,9 +557,7 @@ def _format_logp_outputs(
     # transitions ensures the first token after padding has 0.0 log-prob and
     # entropy and zero backward cotangent into `hidden_states[:, t - 1]`.
     after_pad = (segment_ids[:, :-1] == 0) & (segment_ids[:, 1:] > 0)
-    after_pad_mask = jnp.pad(
-        after_pad, ((0, 0), (1, 0)), constant_values=False
-    )
+    after_pad_mask = jnp.pad(after_pad, ((0, 0), (1, 0)), constant_values=False)
     logps = jnp.where(after_pad_mask, 0.0, logps)
     if entropy is not None:
       entropy = jnp.where(after_pad_mask, 0.0, entropy)
@@ -572,18 +570,18 @@ def _format_logp_outputs(
   return (result, logps[..., 1:]) if has_topk else result
 
 
-@functools.partial(
-    jax.jit,
-    static_argnames=(
-        "pad_id",
-        "eos_id",
-        "stop_gradient",
-        "return_entropy",
-        "temperature",
-        "chunk_size",
-    ),
+_COMPUTE_PER_TOKEN_LOGPS_STATIC_ARGNAMES = (
+    "pad_id",
+    "eos_id",
+    "stop_gradient",
+    "return_entropy",
+    "temperature",
+    "chunk_size",
+    "is_zero_tim",
 )
-def compute_per_token_logps(
+
+
+def _compute_per_token_logps_impl(
     graphdef,
     state,
     prompt_tokens: jax.Array,
@@ -600,11 +598,72 @@ def compute_per_token_logps(
     routed_experts: jax.Array | None = None,
     token_mask: jax.Array | None = None,
     topk_token_ids: jax.Array | None = None,
-) -> (
-    jax.Array
-    | tuple[jax.Array, jax.Array]
-    | tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]
-):
+    is_zero_tim: bool = False,
+) -> Any:
+  body_fn = _compute_per_token_logps_body
+  if is_zero_tim:
+    # TODO(yatlas): Support sequence packing with Zero-TIM once packed segments
+    # are aligned to `paged_attention.online_update_width()` via
+    # `packing.pack_chunk(..., segment_alignment_boundary=...)`.
+    if segment_ids is not None:
+      raise ValueError(
+          "is_zero_tim=True is not supported with sequence packing"
+          " (segment_ids is not None)."
+      )
+    from tunix.experimental.zero_tim_hijax import intercept  # pylint: disable=g-import-not-at-top
+
+    body_fn = intercept.canonicalize_fn(body_fn, is_zero_tim=True)
+  return body_fn(
+      graphdef,
+      state,
+      prompt_tokens,
+      completion_tokens,
+      pad_id=pad_id,
+      eos_id=eos_id,
+      images=images,
+      stop_gradient=stop_gradient,
+      return_entropy=return_entropy,
+      segment_ids=segment_ids,
+      segment_positions=segment_positions,
+      temperature=temperature,
+      chunk_size=chunk_size,
+      routed_experts=routed_experts,
+      token_mask=token_mask,
+      topk_token_ids=topk_token_ids,
+      is_zero_tim=is_zero_tim,
+  )
+
+
+_compute_per_token_logps_jitted = jax.jit(
+    _compute_per_token_logps_impl,
+    static_argnames=_COMPUTE_PER_TOKEN_LOGPS_STATIC_ARGNAMES,
+)
+_compute_per_token_logps_zero_tim_jitted = jax.jit(
+    _compute_per_token_logps_impl,
+    static_argnames=_COMPUTE_PER_TOKEN_LOGPS_STATIC_ARGNAMES,
+    compiler_options={"xla_allow_excess_precision": False},
+)
+
+
+def compute_per_token_logps(
+    graphdef,
+    state,
+    prompt_tokens: ArrayLike,
+    completion_tokens: ArrayLike,
+    pad_id: int,
+    eos_id: int,
+    images: ArrayLike | None = None,
+    stop_gradient: bool = True,
+    return_entropy: bool = False,
+    segment_ids: ArrayLike | None = None,
+    segment_positions: ArrayLike | None = None,
+    temperature: float | None = 1.0,
+    chunk_size: int = 0,
+    routed_experts: ArrayLike | None = None,
+    token_mask: ArrayLike | None = None,
+    topk_token_ids: ArrayLike | None = None,
+    is_zero_tim: bool = False,
+) -> Any:
   """Computes the per-token log probabilities.
 
   Args:
@@ -639,6 +698,7 @@ def compute_per_token_logps(
     token_mask: Optional explicit valid positions for prompt plus completion.
     topk_token_ids: Optional `[B, L, K]` token ids (e.g. the rollout sampler's
       top-k) whose log probs are also returned. Not supported with packing.
+    is_zero_tim: Whether to canonicalize order-sensitive ops for Zero-TIM.
 
   Returns:
     per_token_logps: jax.Array token-level logarithmic values.
@@ -653,6 +713,61 @@ def compute_per_token_logps(
     With `topk_token_ids`, returns `(result, topk_logps)`: the value above and
     the `[B, L, K]` log probs of `topk_token_ids`.
   """
+  # `compiler_options` is only allowed on top-level `jax.jit`; when called
+  # nested inside `train_step` (traced inputs), use the plain jitted wrapper.
+  use_zero_tim_jit = is_zero_tim and not isinstance(
+      prompt_tokens, jax.core.Tracer
+  )
+  fn = (
+      _compute_per_token_logps_zero_tim_jitted
+      if use_zero_tim_jit
+      else _compute_per_token_logps_jitted
+  )
+  return fn(
+      graphdef,
+      state,
+      prompt_tokens,
+      completion_tokens,
+      pad_id=pad_id,
+      eos_id=eos_id,
+      images=images,
+      stop_gradient=stop_gradient,
+      return_entropy=return_entropy,
+      segment_ids=segment_ids,
+      segment_positions=segment_positions,
+      temperature=temperature,
+      chunk_size=chunk_size,
+      routed_experts=routed_experts,
+      token_mask=token_mask,
+      topk_token_ids=topk_token_ids,
+      is_zero_tim=is_zero_tim,
+  )
+
+
+def _compute_per_token_logps_body(
+    graphdef,
+    state,
+    prompt_tokens: jax.Array,
+    completion_tokens: jax.Array,
+    *,
+    pad_id: int,
+    eos_id: int,
+    images: jax.Array | None,
+    stop_gradient: bool,
+    return_entropy: bool,
+    segment_ids: jax.Array | None,
+    segment_positions: jax.Array | None,
+    temperature: float,
+    chunk_size: int,
+    routed_experts: jax.Array | None,
+    token_mask: jax.Array | None,
+    topk_token_ids: jax.Array | None,
+    is_zero_tim: bool,
+) -> (
+    jax.Array
+    | tuple[jax.Array, jax.Array]
+    | tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]
+):
   model = nnx.merge(graphdef, state)
 
   input_tokens, calculated_positions, attn_mask, input_seg_ids = process_ids(
@@ -664,6 +779,24 @@ def compute_per_token_logps(
       segment_positions,
       token_mask,
   )
+
+  # Zero-TIM: roll each left-padded row so its first real token is at index 0,
+  # as in the sampler's paged KV cache. Splash attention's online-softmax
+  # update boundaries then fall on the same tokens as the sampler's RPA.
+  start_idx = None
+  model_input_tokens = input_tokens
+  if is_zero_tim and segment_ids is None and input_seg_ids is not None:
+    start_idx = jnp.argmax(input_seg_ids, axis=-1)
+    roll_left_1d = jax.vmap(lambda x, s: jnp.roll(x, -s, axis=0))
+    roll_left_2d = jax.vmap(
+        lambda m, s: jnp.roll(jnp.roll(m, -s, axis=0), -s, axis=1)
+    )
+    model_input_tokens = roll_left_1d(input_tokens, start_idx)
+    calculated_positions = roll_left_1d(calculated_positions, start_idx)
+    attn_mask = roll_left_2d(attn_mask, start_idx)
+    input_seg_ids = roll_left_1d(input_seg_ids, start_idx)
+    if routed_experts is not None:
+      routed_experts = roll_left_1d(routed_experts, start_idx)
 
   model_kwargs = {
       "positions": calculated_positions,
@@ -711,7 +844,7 @@ def compute_per_token_logps(
         routed_experts
     )
 
-  outputs, _ = model(input_tokens, **model_kwargs)
+  outputs, _ = model(model_input_tokens, **model_kwargs)
 
   if segment_ids is not None:
     # Packed Mode: Evaluate the full sequence (mixed prompts + completions).
@@ -725,6 +858,18 @@ def compute_per_token_logps(
       input_tokens[:, -logits_to_keep:], topk_token_ids, segment_ids
   )
   has_topk = topk_token_ids is not None
+
+  # Rows `-logits_to_keep - 1 : -1` of `outputs`, in the unrolled order. With
+  # rolled rows, original row `p` is rolled row `p - start_idx`; gather just
+  # those, rather than rolling all of `outputs` back, which materializes copies
+  # of it (logits, at full vocab width, when unchunked).
+  seq_len = outputs.shape[1]
+  if start_idx is None:
+    outputs = outputs[:, -logits_to_keep - 1 : -1, :]
+  else:
+    rows = jnp.arange(seq_len - logits_to_keep - 1, seq_len - 1)
+    rows = (rows[None, :] - start_idx[:, None]) % seq_len
+    outputs = jnp.take_along_axis(outputs, rows[..., None], axis=1)
 
   if chunk_size > 0:
     if segment_ids is not None:
@@ -740,7 +885,7 @@ def compute_per_token_logps(
         return _format_logp_outputs(
             sharded_out[0], sharded_out[1], has_topk, stop_gradient, segment_ids
         )
-    hidden_state = outputs[:, -logits_to_keep - 1 : -1, :]
+    hidden_state = outputs
     out = compute_chunked_logps(
         model,
         hidden_state,
@@ -760,8 +905,10 @@ def compute_per_token_logps(
         per_token_logps, entropy, has_topk, stop_gradient, segment_ids
     )
 
-  logits = outputs[:, -logits_to_keep - 1 : -1, :]
+  logits = outputs
   if temperature != 0.0 and temperature != 1.0:
+    if is_zero_tim:
+      logits = logits.astype(jnp.float32)
     logits /= temperature
 
   per_token_logps = selective_log_softmax(logits, target_ids)
@@ -1121,8 +1268,7 @@ def _compute_is_rs_weights(
   elif sampler_rs == "token":
     if sampler_rs_min is None or sampler_rs_max is None:
       raise ValueError(
-          "sampler_rs='token' requires both sampler_rs_min and"
-          " sampler_rs_max."
+          "sampler_rs='token' requires both sampler_rs_min and sampler_rs_max."
       )
     rs_keep_tok = (
         (token_ratio >= sampler_rs_min)
@@ -1235,9 +1381,7 @@ def compute_sampler_trainer_agreement_jax(
   asst_mask = jnp.asarray(comp_mask, dtype=jnp.bool_)
   asst_mask_f = asst_mask.astype(jnp.float32)
   valid_tok = asst_mask & finite_logps
-  log_ratio = jnp.where(
-      valid_tok, safe_trainer_logps - safe_rollout_logps, 0.0
-  )
+  log_ratio = jnp.where(valid_tok, safe_trainer_logps - safe_rollout_logps, 0.0)
   token_ratio = jnp.where(
       valid_tok, jnp.exp(jnp.clip(log_ratio, min=-20.0, max=20.0)), 0.0
   )
@@ -1290,20 +1434,21 @@ def sampler_trainer_agreement(
     trainer_per_token_logps: per-token logps recomputed under the trainer's
       (actor) weights, or None.
     completion_mask: assistant-vs-env mask (1 for assistant-generated tokens, 0
-      for env-injected tokens) scoping the comparison to model-emitted positions.
+      for env-injected tokens) scoping the comparison to model-emitted
+      positions.
     sampler_is: if ``"token"``, builds per-token importance-sampling weights
       ``p_trainer_t / q_sampler_t``.
     sampler_is_threshold: optional upper clamp applied to per-token IS weights
       (``None`` leaves token ratios unclipped beyond ``exp(20)``).
     sampler_rs: optional rejection-sampling mode (``"geometric"`` for
-      sequence-level geometric-mean gating or ``"token"`` for token-level
-      IcePop gating).
+      sequence-level geometric-mean gating or ``"token"`` for token-level IcePop
+      gating).
     sampler_rs_min: lower keep-band edge for ``sampler_rs``.
     sampler_rs_max: upper keep-band edge for ``sampler_rs``.
     seq_logprob_error_threshold: if set, sequences (or packed segments) whose
-      mean multiplicative probability error ``exp(|trainer_logp - rollout_logp|)``
-      exceeds this threshold are masked out in ``filtered_completion_mask`` (and
-      in ``sampler_is_weights``).
+      mean multiplicative probability error ``exp(|trainer_logp -
+      rollout_logp|)`` exceeds this threshold are masked out in
+      ``filtered_completion_mask`` (and in ``sampler_is_weights``).
     segment_ids: optional ``[B, L]`` packing segment IDs (``1..K`` for packed
       trajectories, ``0`` for padding). When provided, sequence-level error
       gating operates per segment rather than per row.
@@ -1705,9 +1850,7 @@ def aggregate_loss(
     min_denom = 1.0
   elif loss_agg_mode == "sequence-mean-token-mean":
     seq_mask = completion_mask.sum(axis=-1)  # per-sequence token count
-    seq_loss = per_token_loss.sum(axis=-1) / jnp.clip(
-        seq_mask, min=1.0
-    )
+    seq_loss = per_token_loss.sum(axis=-1) / jnp.clip(seq_mask, min=1.0)
     unreduced_sum = seq_loss.sum()
     # Count non-empty rows so unpacked [N_max, R] padding rows do not inflate the
     # denominator (matches seq-mean-token-sum). For a fully-populated batch this
@@ -1719,9 +1862,7 @@ def aggregate_loss(
     norm = _check_get_norm(kwargs, per_token_loss.shape[-1])
 
     # Scale by maximum response length instead of actual response length.
-    seq_loss = per_token_loss.sum(axis=-1) / jnp.clip(
-        norm, min=1e-6
-    )
+    seq_loss = per_token_loss.sum(axis=-1) / jnp.clip(norm, min=1e-6)
     unreduced_sum = seq_loss.sum()
     denominator = (completion_mask.sum(axis=-1) > 0).sum()
     min_denom = 1.0
@@ -1896,21 +2037,15 @@ def reduced_loss_agg(
     )
 
   if loss_agg_mode == "token-mean":
-    return per_token_loss.sum() / jnp.clip(
-        completion_mask.sum(), min=1.0
-    )
+    return per_token_loss.sum() / jnp.clip(completion_mask.sum(), min=1.0)
   elif loss_agg_mode == "sequence-mean-token-mean":
     seq_mask = completion_mask.sum(axis=-1)
-    seq_loss = per_token_loss.sum(axis=-1) / jnp.clip(
-        seq_mask, min=1.0
-    )
+    seq_loss = per_token_loss.sum(axis=-1) / jnp.clip(seq_mask, min=1.0)
     n_act = (seq_mask > 0).sum()
     return seq_loss.sum() / jnp.clip(n_act, min=1.0)
   elif loss_agg_mode == "sequence-mean-token-scale":
     norm = _check_get_norm(kwargs, per_token_loss.shape[-1])
-    seq_loss = per_token_loss.sum(axis=-1) / jnp.clip(
-        norm, min=1e-6
-    )
+    seq_loss = per_token_loss.sum(axis=-1) / jnp.clip(norm, min=1e-6)
     n_act = (completion_mask.sum(axis=-1) > 0).sum()
     return seq_loss.sum() / jnp.clip(n_act, min=1.0)
   elif loss_agg_mode == "seq-mean-token-sum":

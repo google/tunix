@@ -130,6 +130,8 @@ class ModelRunnerConfig:
       engine step.
     seed: The engine's single sampling seed. Each step's key is derived from it,
       and every row samples independently under that key.
+    is_zero_tim: If True, requires the sampler and trainer logprobs to agree
+      bitwise (Zero-TIM).
   """
 
   max_top_k: int
@@ -139,6 +141,7 @@ class ModelRunnerConfig:
   return_logits: bool = False
   num_scheduler_steps: int = 1
   seed: int = 0
+  is_zero_tim: bool = False
 
   def __post_init__(self):
     if self.num_scheduler_steps < 1:

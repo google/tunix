@@ -257,6 +257,7 @@ def to_model_runner_config(
       return_logits=rollout_config.return_logits,
       num_scheduler_steps=rollout_config.rollout_vanilla_v2_num_scheduler_steps,
       seed=0 if rollout_config.seed is None else int(rollout_config.seed),
+      is_zero_tim=rollout_config.rollout_vanilla_v2_is_zero_tim,
   )
 
 
@@ -404,8 +405,9 @@ def dp_ranks(
   """Returns the sub-mesh of each DP rank of `mesh`, in DP-axis order.
 
   A DP rank is the slice of `mesh` at a fixed coordinate along the DP axes
-  (`"dp"` and `"fsdp"`). When `mesh` has no non-DP axes, each rank's 1-device
-  sub-mesh is given a length-1 `"tp"` axis.
+  (`"dp"` and `"fsdp"`). If `mesh` has no DP axes or only a single DP rank,
+  `(mesh,)` is returned unchanged. Otherwise, when `mesh` has no non-DP axes,
+  each rank's 1-device sub-mesh is given a length-1 `"tp"` axis.
 
   Args:
     mesh: The mesh the KV caches are sharded over.
@@ -421,6 +423,8 @@ def dp_ranks(
       mesh.axis_names.index(axis) for axis in (*dp_axes, *other_axes)
   ]
   num_ranks = math.prod(mesh.shape[axis] for axis in dp_axes)
+  if num_ranks == 1:
+    return (mesh,)
   rank_shape = tuple(mesh.shape[axis] for axis in other_axes) or (1,)
   rank_axis_names = other_axes or ("tp",)
   devices = np.transpose(mesh.devices, axis_order).reshape(

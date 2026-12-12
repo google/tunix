@@ -16,7 +16,8 @@
 
 Dispatches by backend to one of three implementations:
 
-* TPU: Tokamax's `ragged_paged_attention` Mosaic kernel.
+* TPU: Tokamax's `ragged_paged_attention` Mosaic kernel (or the vendored
+  Zero-TIM Batched RPA kernel when `metadata.is_zero_tim` is True).
 * GPU: vLLM's Triton kernels (`paged_attention_vllm_gpu`).
 * Otherwise: pure JAX (`paged_attention_jax`), also the reference in tests.
 
@@ -36,6 +37,21 @@ from jax.experimental.shard_map import shard_map
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 import numpy as np
+
+
+def online_update_width() -> int:
+  """Returns the MXU tile width used for Zero-TIM online softmax chunks.
+
+  Matches the active TPU's MXU column size (128 on v5e/v5p, 256 on v6e+) so
+  the trainer's Tokamax Splash Attention and the paged sampler's Tokamax RPA
+  update online softmax over the same KV sub-chunk width. Falls back to 128 off
+  TPU.
+  """
+  if jax.default_backend() == "tpu":
+    from jax.experimental.pallas import tpu as pltpu  # pylint: disable=g-import-not-at-top
+
+    return pltpu.get_tpu_info().mxu_column_size
+  return 128
 
 
 @struct.dataclass
@@ -63,6 +79,8 @@ class PagedAttnMetadata:
   distribution: jax.Array | np.ndarray
   # Static promise of at most one query token per active sequence.
   decode_only: bool = struct.field(pytree_node=False, default=False)
+  # Whether to dispatch to the vendored Zero-TIM Batched RPA kernel on TPU.
+  is_zero_tim: bool = struct.field(pytree_node=False, default=False)
 
 
 def paged_attention(
@@ -147,6 +165,7 @@ def paged_attention(
         q_scale=q_scale,
         k_scale=k_scale,
         v_scale=v_scale,
+        is_zero_tim=metadata.is_zero_tim,
     )
 
   num_groups = metadata.distribution.shape[0]
@@ -239,6 +258,7 @@ def _paged_attention(
     q_scale: float | None,
     k_scale: float | None,
     v_scale: float | None,
+    is_zero_tim: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
   """Dispatches paged attention to the backend's kernel.
 
@@ -290,6 +310,17 @@ def _paged_attention(
   # TPU and the GPU path only loads triton and jax_triton on GPU.
   # pylint: disable=g-import-not-at-top
   if backend == "tpu":
+    if is_zero_tim:
+      from tunix.experimental.zero_tim_hijax.tokamax.batched_rpa import wrapper as batched_rpa_wrapper
+
+      return batched_rpa_wrapper.ragged_paged_attention(
+          *args,
+          **common,
+          skip_kv_update=not update_kv_cache,
+          decode_only=decode_only,
+          kv_compute_size=online_update_width(),
+          is_zero_tim=True,
+      )
     from tokamax import ops as tokamax_ops
 
     return tokamax_ops.ragged_paged_attention(
