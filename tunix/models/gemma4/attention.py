@@ -154,12 +154,16 @@ def _tokamax_splash_libs():
   try:
     from tokamax._src.ops.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top
     from tokamax._src.ops.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top
-  except ImportError as e:
-    raise ImportError(
-        "The Tokamax splash_attention backend requires the 'tokamax'"
-        ' package.Install it with `pip install tokamax` or keep the default'
-        ' `splash_attention_impl=SplashAttentionImpl.JAX`'
-    ) from e
+  except ImportError:
+    try:
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+    except ImportError as e:
+      raise ImportError(
+          "The Tokamax splash_attention backend requires the 'tokamax'"
+          ' package. Install it with `pip install tokamax` or keep the default'
+          ' `splash_attention_impl=SplashAttentionImpl.JAX`'
+      ) from e
   return tokamax_splash_lib, tokamax_splash_mask_lib
 
 
@@ -887,16 +891,16 @@ class Attention(nnx.Module):
     """Attends a ragged batch through the paged KV cache.
 
     Args:
-      x: `[num_groups, tokens_per_group, embed_dim]` the batch's tokens, one
-        row per DP group.
+      x: `[num_groups, tokens_per_group, embed_dim]` the batch's tokens, one row
+        per DP group.
       segment_pos: `[num_groups, tokens_per_group]` each token's position in its
         sequence.
       kv_cache: this layer's paged KV cache, in `paged_attention`'s layout.
       metadata: the batch's ragged layout and page tables.
       cache_name: the key of `kv_cache` in `metadata.page_indices`.
       update_kv_cache: whether to write this layer's K/V into `kv_cache`.
-        KV-shared layers pass False: their lender already wrote this step's
-        K/V into the shared cache, and the kernel reads it from there.
+        KV-shared layers pass False: their lender already wrote this step's K/V
+        into the shared cache, and the kernel reads it from there.
       mesh: the mesh to shard the kernel over, by DP group and KV head.
 
     Returns:
