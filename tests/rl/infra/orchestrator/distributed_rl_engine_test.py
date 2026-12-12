@@ -4261,6 +4261,67 @@ class DistributedRLEngineTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_multi_rollout_pools_routes_generate_by_pool(self):
+    async def _run():
+      registry = worker_registry.WorkerRegistry()
+      actor_rollout = MockActorHandle()
+      judge_rollout = MockActorHandle()
+
+      registry.register_handle(
+          "rollout-0",
+          [datatypes.Role.ROLLOUT],
+          actor_rollout,
+          resources={"sync_weights": True},
+      )
+      registry.register_handle(
+          "rollout-judge-0",
+          ["rollout:judge"],
+          judge_rollout,
+          resources={"pool_name": "judge", "sync_weights": False},
+      )
+      for wid in ("rollout-0", "rollout-judge-0"):
+        worker_registry_testing.set_status(
+            registry, wid, worker_registry.AdmissionStatus.ACTIVE
+        )
+
+      engine = distributed_rl_engine.DistributedRLEngine(registry=registry)
+      judge_resp = datatypes.RolloutResponse(
+          request_id="j1",
+          status="COMPLETED",
+          payload=datatypes.TrajectoryItem(
+              prompt_id="jp1", group_index=0, traj={"trajectory_reward": 1.0}
+          ),
+      )
+      judge_rollout.generate.return_value = [judge_resp]
+      req = datatypes.RolloutRequest(
+          request_id="j1", prompt="judge me", prompt_id="jp1"
+      )
+      out = await engine.generate([req], pool="judge")
+      self.assertEqual(out, [judge_resp.payload])
+      judge_rollout.generate.assert_called_once()
+      actor_rollout.generate.assert_not_called()
+
+      # stage_routed_experts=True is rejected on named auxiliary pools.
+      staged_req = datatypes.RolloutRequest(
+          request_id="j2",
+          prompt="judge me",
+          prompt_id="jp2",
+          stage_routed_experts=True,
+      )
+      with self.assertRaisesRegex(ValueError, "stage_routed_experts=True"):
+        await engine.dispatch_rollouts(
+            [{"prompt": "judge me", "prompt_id": "jp2"}],
+            stage_routed_experts=True,
+            pool="judge",
+        )
+      with self.assertRaisesRegex(ValueError, "stage_routed_experts=True"):
+        await engine.dispatch_rollout_requests([staged_req], pool="judge")
+      with self.assertRaisesRegex(ValueError, "stage_routed_experts=True"):
+        await engine.generate([staged_req], pool="judge")
+      await engine.close()
+
+    asyncio.run(_run())
+
 
 if __name__ == "__main__":
   absltest.main()

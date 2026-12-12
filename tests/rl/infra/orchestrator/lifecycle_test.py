@@ -962,6 +962,54 @@ class LifecycleDriverTest(absltest.TestCase):
       driver.bring_up(_DUMMY_DATA)
       driver.shutdown()
 
+  def test_late_frozen_auxiliary_rollout_pool_promotes_directly_to_active(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    driver = lifecycle.LifecycleDriver(registry)
+    # Even when require_weight_sync=True for the primary actor-synced pool,
+    # a frozen auxiliary pool (`sync_weights=False`) promotes straight to ACTIVE
+    # after bring-up instead of stalling in PENDING_WEIGHT_SYNC.
+    driver.enable_late_registration(require_weight_sync=True)
+    self.addCleanup(registry.close)
+
+    h_synced = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_synced.submit.return_value = datatypes.Response()
+    h_judge = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_judge.submit.return_value = datatypes.Response()
+
+    registry.register_handle(
+        "rollout-synced-late",
+        [datatypes.Role.ROLLOUT],
+        h_synced,
+        resources={"sync_weights": True},
+    )
+    registry.register_handle(
+        "rollout-judge-late",
+        ["rollout:judge"],
+        h_judge,
+        resources={"pool_name": "judge", "sync_weights": False},
+    )
+
+    registry.wait_for_workers(
+        {datatypes.Role.ROLLOUT: 1},
+        statuses=(worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,),
+        timeout=5.0,
+    )
+    registry.wait_for_workers(
+        {"rollout:judge": 1},
+        statuses=(worker_registry.AdmissionStatus.ACTIVE,),
+        timeout=5.0,
+    )
+    self.assertEqual(
+        registry.status("rollout-synced-late"),
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    self.assertEqual(
+        registry.status("rollout-judge-late"),
+        worker_registry.AdmissionStatus.ACTIVE,
+    )
+    driver.shutdown()
 
 if __name__ == "__main__":
   absltest.main()

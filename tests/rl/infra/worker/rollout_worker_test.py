@@ -2251,5 +2251,67 @@ class RolloutWorkerStagingRpcTest(absltest.TestCase):
     self.assertEqual(restarted.state, datatypes.WorkerState.PENDING)
 
 
+class RolloutWorkerMultiPoolTest(absltest.TestCase):
+
+  def _make_sampler(self):
+    class _TrackingSampler(mocks.MockBaseSamplerImpl):
+
+      def __init__(self):
+        super().__init__(sampler_name="pool_sampler", default_delay=0.0)
+        self.bind_calls = 0
+
+      async def bind_weight_sync(self, **kwargs):
+        del kwargs
+        self.bind_calls += 1
+        return True
+
+    return _TrackingSampler()
+
+  def test_auxiliary_pool_metadata_and_frozen_weight_sync_guard(self):
+    sampler = self._make_sampler()
+    worker = rollout_worker.RolloutWorker(
+        worker_id="rollout-judge-0",
+        sampler=sampler,
+        tokenizer=mocks.MockTokenizer(),
+        chat_parser=mocks.MockChatParser(),
+        env_name="mock_env",
+        agent_name="mock_agent",
+        config=rollout_worker.RolloutConfig(),
+        pool_name="judge",
+    )
+    info = worker.info()
+    self.assertEqual(info.roles, frozenset({"rollout:judge"}))
+    self.assertEqual(info.resources["pool_name"], "judge")
+    self.assertIs(info.resources["sync_weights"], False)
+
+    asyncio.run(worker.start())
+    self.assertEqual(sampler.bind_calls, 0)
+    sync_req = datatypes.WeightSyncRequest(controller_id="c", policy_version=1)
+    for call in (
+        lambda: worker.bind_weight_sync(),
+        lambda: worker.get_weight_sync_metadata(),
+        lambda: worker.pre_weight_sync(sync_req),
+        lambda: worker.weight_sync(sync_req),
+        lambda: worker.post_weight_sync(sync_req),
+        lambda: worker.abort_weight_sync(sync_req),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "sync_weights=False"):
+        asyncio.run(call())
+
+  def test_auxiliary_pool_rejects_sync_weights_true(self):
+    with self.assertRaisesRegex(ValueError, "does not support sync_weights=True"):
+      rollout_worker.RolloutWorker(
+          worker_id="rollout-judge-bad",
+          sampler=self._make_sampler(),
+          tokenizer=mocks.MockTokenizer(),
+          chat_parser=mocks.MockChatParser(),
+          env_name="mock_env",
+          agent_name="mock_agent",
+          config=rollout_worker.RolloutConfig(),
+          pool_name="judge",
+          sync_weights=True,
+      )
+
+
 if __name__ == "__main__":
   absltest.main()

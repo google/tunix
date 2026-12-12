@@ -153,6 +153,53 @@ export_sandbox_env() {
   export ORCHESTRATOR_ID="${RUN_ID}"
 }
 
+AUX_ROLLOUT_NAMES=()
+AUX_ROLLOUT_PORTS=()
+AUX_ROLLOUT_DEVICES=()
+AUX_ROLLOUT_FRAMEWORKS=()
+AUX_ROLLOUT_ACCELERATORS=()
+AUX_ROLLOUT_MAINS=()
+AUX_ROLLOUT_ROLE_ENVS=()
+AUX_ROLLOUT_MODEL_IDS=()
+AUX_ROLLOUT_MODEL_DIRS=()
+AUX_ROLLOUT_LOGS=()
+AUX_ROLLOUT_PIDS=()
+
+_build_aux_rollout_cmd() {
+  local framework="$1" accelerator="$2" main_fn="$3"
+  AUX_ROLLOUT_CMD=(
+    "$PYTHON_BIN" -m tunix.deployment.runtime.main
+    --discovery_addrs="${ORCHESTRATOR_ID}:${ORCHESTRATOR_PORT}"
+    --process_framework_spec="${framework}:${accelerator}"
+    --process_main="${main_fn}"
+    "${NODE_CONFIG_ARGS[@]}"
+  )
+}
+
+for pool_name in ${AUX_ROLLOUT_POOLS:-}; do
+  pool_vars="$(
+    resolve_config_or_die --pool="${pool_name}" "${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}" "cluster_config.run_id=${RUN_ID}"
+    printf 'pool_port=%q pool_devices=%q pool_framework=%q pool_accelerator=%q pool_main=%q pool_role_env=%q pool_model_id=%q pool_model_dir=%q' \
+      "${ROLLOUT_PORT}" "${LOCAL_ROLLOUT_DEVICES}" "${ROLLOUT_FRAMEWORK}" \
+      "${ROLLOUT_ACCELERATOR}" "${ROLLOUT_MAIN}" "${ROLE_ENV_ROLLOUT}" \
+      "${ROLLOUT_MODEL_ID}" "${ROLLOUT_MODEL_DIR}"
+  )"
+  eval "${pool_vars}"
+  if [[ "${EXECUTION_PLACEMENT}" == "colocated" && -z "${pool_devices}" ]]; then
+    pool_devices="${LOCAL_TRAINER_DEVICES}"
+  fi
+  AUX_ROLLOUT_NAMES+=("${pool_name}")
+  AUX_ROLLOUT_PORTS+=("${pool_port}")
+  AUX_ROLLOUT_DEVICES+=("${pool_devices}")
+  AUX_ROLLOUT_FRAMEWORKS+=("${pool_framework}")
+  AUX_ROLLOUT_ACCELERATORS+=("${pool_accelerator}")
+  AUX_ROLLOUT_MAINS+=("${pool_main}")
+  AUX_ROLLOUT_ROLE_ENVS+=("${pool_role_env}")
+  AUX_ROLLOUT_MODEL_IDS+=("${pool_model_id}")
+  AUX_ROLLOUT_MODEL_DIRS+=("${pool_model_dir}")
+  AUX_ROLLOUT_LOGS+=("${LOG_ROOT}/rollout_${pool_name}.log")
+done
+
 if is_true "${DRY_RUN}"; then
   if runs_trainer_node; then
     print_env "Trainer" "${ROLE_ENV_TRAINER}"
@@ -160,6 +207,13 @@ if is_true "${DRY_RUN}"; then
   fi
   print_env "Rollout" "${ROLE_ENV_ROLLOUT}"
   print_command "Rollout command" "${ROLLOUT_CMD[@]}"
+  for idx in "${!AUX_ROLLOUT_NAMES[@]}"; do
+    pool_name="${AUX_ROLLOUT_NAMES[$idx]}"
+    pool_env="DIST_RL_POOL_NAME=$(printf '%q' "${pool_name}")${AUX_ROLLOUT_ROLE_ENVS[$idx]:+ ${AUX_ROLLOUT_ROLE_ENVS[$idx]}}"
+    _build_aux_rollout_cmd "${AUX_ROLLOUT_FRAMEWORKS[$idx]}" "${AUX_ROLLOUT_ACCELERATORS[$idx]}" "${AUX_ROLLOUT_MAINS[$idx]}"
+    print_env "Rollout pool '${pool_name}'" "${pool_env}"
+    print_command "Rollout pool '${pool_name}' command" "${AUX_ROLLOUT_CMD[@]}"
+  done
   if is_true "${RUN_INFERENCE_NODE}"; then
     print_env "Inference" "${ROLE_ENV_INFERENCE}"
     print_command "Inference command" "${INFERENCE_CMD[@]}"
@@ -220,6 +274,9 @@ dump_debug_snapshot() {
   if [[ -n "${ROLLOUT_PID:-}" ]]; then
     print_process_debug "rollout" "$ROLLOUT_PID"
   fi
+  for idx in "${!AUX_ROLLOUT_PIDS[@]}"; do
+    [[ -n "${AUX_ROLLOUT_PIDS[$idx]:-}" ]] && print_process_debug "rollout:${AUX_ROLLOUT_NAMES[$idx]}" "${AUX_ROLLOUT_PIDS[$idx]}"
+  done
   if [[ -n "${INFERENCE_PID:-}" ]]; then
     print_process_debug "inference" "$INFERENCE_PID"
   fi
@@ -227,10 +284,16 @@ dump_debug_snapshot() {
   print_section "port snapshot"
   print_port_debug "$TRAINER_PORT"
   print_port_debug "$ROLLOUT_PORT"
+  for port in "${AUX_ROLLOUT_PORTS[@]}"; do
+    print_port_debug "$port"
+  done
   print_port_debug "$INFERENCE_PORT"
   print_section "log snapshot"
   print_file_debug "trainer" "$TRAINER_LOG"
   print_file_debug "rollout" "$ROLLOUT_LOG"
+  for idx in "${!AUX_ROLLOUT_LOGS[@]}"; do
+    print_file_debug "rollout:${AUX_ROLLOUT_NAMES[$idx]}" "${AUX_ROLLOUT_LOGS[$idx]}"
+  done
   print_file_debug "inference" "$INFERENCE_LOG"
   print_file_debug "orchestrator" "$ORCHESTRATOR_LOG"
 }
@@ -397,7 +460,7 @@ cleanup() {
     trainer_pids+=("$TRAINER_PID")
     all_pids+=("$TRAINER_PID")
   fi
-  for pid in "${ROLLOUT_PID:-}" "${INFERENCE_PID:-}"; do
+  for pid in "${ROLLOUT_PID:-}" "${AUX_ROLLOUT_PIDS[@]}" "${INFERENCE_PID:-}"; do
     if [[ -n "$pid" ]]; then
       worker_pids+=("$pid")
       all_pids+=("$pid")
@@ -460,6 +523,12 @@ if is_true "${LOCAL_DOWNLOAD_MODEL_WEIGHTS}"; then
   if [[ "${ROLLOUT_MODEL_DIR}" != "${ACTOR_MODEL_DIR}" ]]; then
     ensure_model_dir_for "${ROLLOUT_MODEL_ID}" "${ROLLOUT_MODEL_DIR}"
   fi
+  for idx in "${!AUX_ROLLOUT_NAMES[@]}"; do
+    pool_model_dir="${AUX_ROLLOUT_MODEL_DIRS[$idx]}"
+    if [[ -n "${pool_model_dir}" && "${pool_model_dir}" != "${ACTOR_MODEL_DIR}" && "${pool_model_dir}" != "${ROLLOUT_MODEL_DIR}" ]]; then
+      ensure_model_dir_for "${AUX_ROLLOUT_MODEL_IDS[$idx]}" "${pool_model_dir}"
+    fi
+  done
   # The converted MaxText checkpoint is the trainer's starting point.
   if runs_trainer_node; then
     convert_maxtext_ckpt
@@ -469,6 +538,9 @@ fi
 mkdir -p "$LOG_ROOT" "$ARTIFACT_ROOT"
 : > "$TRAINER_LOG"
 : > "$ROLLOUT_LOG"
+for log in "${AUX_ROLLOUT_LOGS[@]}"; do
+  : > "$log"
+done
 : > "$INFERENCE_LOG"
 : > "$ORCHESTRATOR_LOG"
 
@@ -543,6 +615,22 @@ echo "Launching rollout node (${ROLLOUT_FRAMEWORK}:${ROLLOUT_ACCELERATOR}) on de
 ROLLOUT_PID=$!
 echo "Rollout pid=$ROLLOUT_PID log=$ROLLOUT_LOG"
 
+for idx in "${!AUX_ROLLOUT_NAMES[@]}"; do
+  pool_name="${AUX_ROLLOUT_NAMES[$idx]}"
+  pool_framework="${AUX_ROLLOUT_FRAMEWORKS[$idx]}"
+  pool_accelerator="${AUX_ROLLOUT_ACCELERATORS[$idx]}"
+  _build_aux_rollout_cmd "${pool_framework}" "${pool_accelerator}" "${AUX_ROLLOUT_MAINS[$idx]}"
+  echo "Launching rollout pool '${pool_name}' (${pool_framework}:${pool_accelerator}) on devices ${AUX_ROLLOUT_DEVICES[$idx]}..."
+  (
+    configure_local_worker_env "${pool_framework}" "${pool_accelerator}" "${AUX_ROLLOUT_DEVICES[$idx]}" "false"
+    export_sandbox_env
+    export DIST_RL_POOL_NAME="${pool_name}" PYTHONUNBUFFERED=1
+    export_env "${AUX_ROLLOUT_ROLE_ENVS[$idx]}"
+    exec "${AUX_ROLLOUT_CMD[@]}" > "${AUX_ROLLOUT_LOGS[$idx]}" 2>&1
+  ) &
+  AUX_ROLLOUT_PIDS+=("$!")
+done
+
 if is_true "${RUN_INFERENCE_NODE}"; then
   echo "Launching reference inference node (${INFERENCE_FRAMEWORK}:${INFERENCE_ACCELERATOR}) on devices ${LOCAL_INFERENCE_DEVICES}..."
   (
@@ -562,6 +650,9 @@ if runs_trainer_node; then
   wait_for_port "trainer" "$TRAINER_PORT" "$TRAINER_PID" "$TRAINER_LOG"
 fi
 wait_for_port "rollout" "$ROLLOUT_PORT" "$ROLLOUT_PID" "$ROLLOUT_LOG"
+for idx in "${!AUX_ROLLOUT_NAMES[@]}"; do
+  wait_for_port "rollout:${AUX_ROLLOUT_NAMES[$idx]}" "${AUX_ROLLOUT_PORTS[$idx]}" "${AUX_ROLLOUT_PIDS[$idx]}" "${AUX_ROLLOUT_LOGS[$idx]}"
+done
 if is_true "${RUN_INFERENCE_NODE}"; then
   wait_for_port "inference" "$INFERENCE_PORT" "$INFERENCE_PID" "$INFERENCE_LOG"
 fi

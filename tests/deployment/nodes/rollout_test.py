@@ -2084,6 +2084,90 @@ class TorchTpuVllmRolloutTest(absltest.TestCase):
     ):
       rollout._validate_rollout_config(hp)
 
+  def test_main_serves_auxiliary_pool_with_shared_config_fingerprint(self):
+    recipe = self.create_tempfile(
+        "aux_judge_pool.yaml",
+        content="""
+cluster_config:
+  target: k8s
+  run_id: run_aux_judge
+  k8s:
+    tunix_image: test-img
+    rollout_id: user-roll
+registry_module: fake_pkg.registry
+data_module: fake_pkg.data
+env_class_path: fake_env
+agent_class_path: fake_agent
+rollout_pools:
+  judge:
+    - cluster_config.rollout_replicas=2
+    - cluster_config.roles.rollout.port=20015
+    - registry_module=fake_pkg.judge_registry
+    - env_class_path=judge_env
+    - agent_class_path=judge_agent
+""",
+    )
+    argv = [f"override_config_file={recipe.full_path}"]
+    expected_sha = resolve_config.config_fingerprint(
+        resolve_config.initialize(argv)
+    )
+    worker_service = mock.MagicMock(trajectory_store=None)
+    worker_service.info.return_value = datatypes.WorkerInfo(
+        worker_id="user-roll-judge-1",
+        roles=frozenset({"rollout:judge"}),
+    )
+    with contextlib.ExitStack() as stack:
+      stack.enter_context(
+          mock.patch.dict(
+              os.environ,
+              {
+                  node_utils.POOL_NAME_ENV: "judge",
+                  node_utils.ROLLOUT_REPLICA_ENV: "1",
+              },
+          )
+      )
+      mock_import = stack.enter_context(
+          mock.patch.object(rollout.importlib, "import_module")
+      )
+      stack.enter_context(mock.patch.object(gcs_cache, "restore_jax_cache"))
+      stack.enter_context(mock.patch.object(node_utils, "load_hf_tokenizer"))
+      create_worker = stack.enter_context(
+          mock.patch.object(
+              rollout, "_create_rollout_worker", return_value=worker_service
+          )
+      )
+      load_eval = stack.enter_context(
+          mock.patch.object(rollout, "_load_eval_checkpoint")
+      )
+      stack.enter_context(
+          mock.patch.object(
+              resolve_config,
+              "eval_checkpoint_path",
+              return_value="/tmp/fake_ckpt/10",
+          )
+      )
+      serve_worker = stack.enter_context(
+          mock.patch.object(
+              node_utils, "serve_worker", new_callable=mock.AsyncMock
+          )
+      )
+      stack.enter_context(
+          mock.patch.object(otel_setup, "setup_metrics", return_value=False)
+      )
+      rollout.main(argv, context=mock.Mock())
+
+    mock_import.assert_called_once_with("fake_pkg.judge_registry")
+    self.assertEqual(create_worker.call_args.kwargs["pool_name"], "judge")
+    load_eval.assert_not_called()
+    assert serve_worker.await_args is not None
+    serve_kwargs = serve_worker.await_args.kwargs
+    self.assertEqual(serve_kwargs["worker_id_str"], "user-roll-judge-1")
+    self.assertEqual(serve_kwargs["port"], 20015)
+    self.assertEqual(serve_kwargs["config_sha256"], expected_sha)
+    self.assertEqual(serve_kwargs["extra_metadata"]["roles"], ["rollout:judge"])
+    self.assertEqual(serve_kwargs["extra_metadata"]["pool_name"], "judge")
+    self.assertIs(serve_kwargs["extra_metadata"]["sync_weights"], False)
+
 
 if __name__ == "__main__":
   absltest.main()

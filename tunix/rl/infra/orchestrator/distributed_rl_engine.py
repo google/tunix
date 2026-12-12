@@ -438,17 +438,15 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         or fault_tolerance_manager_lib.FaultToleranceManager(registry)
     )
     self._fault_tolerance_manager.check_rollout_capacity()
-    self._rollout_session = task_session.TaskSession(
-        self._rollout_handles,
-        poll_retry_budget_s=(
-            self._fault_tolerance_manager.config.effective_poll_retry_budget_s
-        ),
-        fault_tolerance_config=(
-            self._fault_tolerance_manager.task_session_fault_tolerance_config()
-        ),
-    )
+    self._rollout_sessions: dict[str, task_session.TaskSession] = {
+        datatypes.Role.ROLLOUT.value: self._make_rollout_session(
+            datatypes.Role.ROLLOUT.value
+        )
+    }
     self._policy_version = 0
-    self._last_routed_actor: remote_execution.ActorHandle | None = None
+    self._last_routed_actor_by_pool: dict[
+        str, remote_execution.ActorHandle | None
+    ] = {}
     self._weight_sync_coordinator = weight_sync_coordinator
     self._restored_checkpoint_metadata: dict[str, Any] | None = None
     self._inflight_fwd_bwd: dict[
@@ -480,8 +478,42 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
           setup, role=datatypes.Role.ACTOR
       )
 
-  def _rollout_handles(self) -> list[remote_execution.ActorHandle]:
-    return self._registry.handles(datatypes.Role.ROLLOUT)
+  @property
+  def _rollout_session(self) -> task_session.TaskSession:
+    return self._rollout_sessions[datatypes.Role.ROLLOUT.value]
+
+  def _make_rollout_session(
+      self, pool_role: str
+  ) -> task_session.TaskSession:
+    handles_fn = (
+        self._rollout_handles
+        if pool_role == datatypes.Role.ROLLOUT.value
+        else functools.partial(self._registry.handles, pool_role)
+    )
+    return task_session.TaskSession(
+        handles_fn,
+        poll_retry_budget_s=(
+            self._fault_tolerance_manager.config.effective_poll_retry_budget_s
+        ),
+        fault_tolerance_config=(
+            self._fault_tolerance_manager.task_session_fault_tolerance_config()
+        ),
+    )
+
+  def _resolve_rollout_session(
+      self, pool: datatypes.Role | str = datatypes.Role.ROLLOUT
+  ) -> tuple[str, task_session.TaskSession]:
+    pool_role = datatypes.rollout_pool_role(pool)
+    session = self._rollout_sessions.get(pool_role)
+    if session is None:
+      session = self._make_rollout_session(pool_role)
+      self._rollout_sessions[pool_role] = session
+    return pool_role, session
+
+  def _rollout_handles(
+      self, pool: datatypes.Role | str = datatypes.Role.ROLLOUT
+  ) -> list[remote_execution.ActorHandle]:
+    return self._registry.handles(datatypes.rollout_pool_role(pool))
 
   def _rollout_targets_by_wid(self) -> dict[str, _RolloutTargetEntry]:
     return {
@@ -546,8 +578,10 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
   async def dispatch_rollout_requests(
       self,
       requests: Sequence[datatypes.RolloutRequest],
+      *,
+      pool: datatypes.Role | str = datatypes.Role.ROLLOUT,
   ) -> list[str]:
-    """Dispatches pre-formed RolloutRequests across rollout workers.
+    """Dispatches pre-formed RolloutRequests across rollout workers in `pool`.
 
     When multiple rollout workers are active, groups requests by `prompt_id`
     (colocating duplicate `traj_id` entries submitted within the same call, not
@@ -564,17 +598,29 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
 
     Args:
       requests: Rollout requests to dispatch.
+      pool: Target rollout pool name or role (defaults to `Role.ROLLOUT`).
 
     Returns:
       The list of dispatched `request_id` strings.
     """
     requests = self._build_rollout_requests(requests)
+    pool_role, session = self._resolve_rollout_session(pool)
+    is_default_pool = pool_role == datatypes.Role.ROLLOUT.value
+    if not is_default_pool and any(
+        req.stage_routed_experts for req in requests
+    ):
+      raise ValueError(
+          "stage_routed_experts=True is only supported on the primary"
+          f" {datatypes.Role.ROLLOUT.value!r} pool, got pool={pool_role!r}."
+      )
     targets = self._registry.targets(
-        datatypes.Role.ROLLOUT,
+        pool_role,
         statuses=(worker_registry.AdmissionStatus.ACTIVE,),
     )
-    inflight_by_actor = dict(self._rollout_session.worker_inflight_loads())
-    stage_any = any(req.stage_routed_experts for req in requests)
+    inflight_by_actor = dict(session.worker_inflight_loads())
+    stage_any = is_default_pool and any(
+        req.stage_routed_experts for req in requests
+    )
     actors = [handle for _, handle in targets]
     worker_loads: list[int] = []
     max_slots: list[int | None] = []
@@ -598,29 +644,33 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         max_slots.append(None)
     num_workers = len(actors)
     logging.info(
-        "Dispatching %d rollout request(s) across %d worker(s).",
+        "Dispatching %d rollout request(s) to pool %r across %d worker(s).",
         len(requests),
+        pool_role,
         num_workers,
     )
     for req in requests:
       logging.debug(
-          "Dispatched rollout request (prompt_id=%s, group_index=%d,"
+          "Dispatched rollout request (pool=%s, prompt_id=%s, group_index=%d,"
           " request_id=%s).",
+          pool_role,
           req.prompt_id,
           req.group_index,
           req.request_id,
       )
 
-    target_actors, self._last_routed_actor = _assign_rollout_stripes(
-        requests,
-        actors,
-        worker_loads,
-        max_slots,
-        self._last_routed_actor,
+    target_actors, self._last_routed_actor_by_pool[pool_role] = (
+        _assign_rollout_stripes(
+            requests,
+            actors,
+            worker_loads,
+            max_slots,
+            self._last_routed_actor_by_pool.get(pool_role),
+        )
     )
 
     await asyncio.gather(*(
-        self._rollout_session.submit(
+        session.submit(
             req.request_id,
             "generate",
             requests=[req],
@@ -779,6 +829,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       route_metadata: Mapping[str, Any] | None = None,
       stage_routed_experts: bool = False,
       max_response_length: int | None = None,
+      pool: datatypes.Role | str = datatypes.Role.ROLLOUT,
   ) -> list[str]:
     """Dispatches rollout requests across workers, constructing RolloutRequests internally.
 
@@ -787,6 +838,12 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     and may optionally provide a string `task_name` dict key to stamp onto its
     `LineageContext` (non-string `task_name` values raise a `TypeError`).
     """
+    pool_role = datatypes.rollout_pool_role(pool)
+    if stage_routed_experts and pool_role != datatypes.Role.ROLLOUT.value:
+      raise ValueError(
+          "stage_routed_experts=True is only supported on the primary"
+          f" {datatypes.Role.ROLLOUT.value!r} pool, got pool={pool_role!r}."
+      )
     rollout_reqs = self._build_rollout_requests(
         prompts,
         num_generations=num_generations,
@@ -799,16 +856,18 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
           stage_routed_experts=stage_routed_experts,
           default_max_response_length=max_response_length,
       )
-    return await self.dispatch_rollout_requests(rollout_reqs)
+    return await self.dispatch_rollout_requests(rollout_reqs, pool=pool)
 
   async def poll_rollouts(
-      self, timeout_s: float = remote_execution.LONG_POLL_TIMEOUT_S
+      self,
+      timeout_s: float = remote_execution.LONG_POLL_TIMEOUT_S,
+      *,
+      pool: datatypes.Role | str = datatypes.Role.ROLLOUT,
   ) -> list[datatypes.TrajectoryItem]:
-    """Concurrently long-polls completed rollout responses across all workers."""
+    """Concurrently long-polls completed rollout responses across workers in `pool`."""
+    pool_role, session = self._resolve_rollout_session(pool)
     completed: list[datatypes.TrajectoryItem] = []
-    for res, exc in await self._rollout_session.poll_completed(
-        timeout_s=timeout_s
-    ):
+    for res, exc in await session.poll_completed(timeout_s=timeout_s):
       if exc is not None:
         raise exc
       if res is None:
@@ -822,28 +881,37 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         if ref is not None:
           self._unreleased_staged_refs[(ref.worker_id, ref.instance_id)] += 1
         logging.debug(
-            "Received rollout response (prompt_id=%s, group_index=%d).",
+            "Received rollout response (pool=%s, prompt_id=%s, group_index=%d).",
+            pool_role,
             traj_item.prompt_id,
             traj_item.group_index,
         )
         completed.append(traj_item)
-    self._fault_tolerance_manager.check_rollout_capacity()
+    if pool_role == datatypes.Role.ROLLOUT.value:
+      self._fault_tolerance_manager.check_rollout_capacity()
     return completed
 
   async def generate(
       self,
       prompts: Sequence[Any],
       route_metadata: Mapping[str, Any] | None = None,
+      *,
+      pool: datatypes.Role | str = datatypes.Role.ROLLOUT,
   ) -> list[datatypes.TrajectoryItem]:
-    """Blocking rollout generation: load-balances prompts across workers and awaits completion."""
-    rollout_handles = self._rollout_handles()
+    """Blocking rollout generation: load-balances prompts across `pool` workers."""
+    pool_role, session = self._resolve_rollout_session(pool)
+    rollout_handles = self._registry.handles(pool_role)
     if not rollout_handles:
-      raise ValueError("DistributedRLEngine has no registered rollout workers.")
+      raise ValueError(
+          f"DistributedRLEngine has no registered rollout workers for pool"
+          f" {pool_role!r}."
+      )
 
     logging.info(
-        "Generating rollouts for %d prompt(s)/request(s) across %d"
+        "Generating rollouts for %d prompt(s)/request(s) on pool %r across %d"
         " worker(s)...",
         len(prompts),
+        pool_role,
         len(rollout_handles),
     )
     requests = self._build_rollout_requests(
@@ -851,12 +919,19 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         policy_version=self._policy_version,
         route_metadata=route_metadata,
     )
+    if pool_role != datatypes.Role.ROLLOUT.value and any(
+        req.stage_routed_experts for req in requests
+    ):
+      raise ValueError(
+          "stage_routed_experts=True is only supported on the primary"
+          f" {datatypes.Role.ROLLOUT.value!r} pool, got pool={pool_role!r}."
+      )
     if not requests:
       return []
 
     results = await asyncio.gather(
         *(
-            self._rollout_session.route(req.traj_id).asubmit(
+            session.route(req.traj_id).asubmit(
                 "generate",
                 requests=[req],
             )
@@ -869,13 +944,15 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         for item in (sublist if isinstance(sublist, list) else [sublist])
     ]
     logging.info(
-        "Completed synchronous generation of %d trajectory item(s).",
+        "Completed synchronous generation of %d trajectory item(s) on pool %r.",
         len(raw_items),
+        pool_role,
     )
     items = [_response_to_trajectory_item(it) for it in raw_items]
     for it in items:
       logging.debug(
-          "Generated rollout response (prompt_id=%s, group_index=%d).",
+          "Generated rollout response (pool=%s, prompt_id=%s, group_index=%d).",
+          pool_role,
           it.prompt_id,
           it.group_index,
       )
@@ -1636,7 +1713,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     return restored_step
 
   async def close(self) -> None:
-    """Closes the rollout execution session and cancels any pending polling tasks."""
+    """Closes all rollout execution sessions and cancels pending polling tasks."""
     self._inflight_fwd_bwd.clear()
     self._fault_tolerance_manager.set_staging_slot_floor(None, 0)
-    await self._rollout_session.close()
+    await asyncio.gather(
+        *(session.close() for session in self._rollout_sessions.values())
+    )

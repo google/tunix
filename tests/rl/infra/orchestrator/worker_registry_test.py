@@ -1032,6 +1032,184 @@ class WorkerRegistryTest(absltest.TestCase):
     h_trainer_1.sync_close.assert_not_called()
     h_trainer_dup.sync_close.assert_called_once()
 
+  @mock.patch.object(
+      remote_execution.ActorHandle, "from_address", autospec=True
+  )
+  def test_register_from_hostname_auxiliary_rollout_pools_and_reference_role(
+      self, mock_from_address
+  ):
+    registry = worker_registry.WorkerRegistry()
+    h_judge_1 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_judge_2 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_ref = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_bad = mock.MagicMock(spec=remote_execution.ActorHandle)
+    mock_from_address.side_effect = [h_judge_1, h_judge_2, h_ref, h_bad]
+
+    judge_meta_1 = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 20010,
+        "worker_id": "rollout-judge-0",
+        "instance_id": "judge-inst-1",
+        "roles": ["rollout:judge"],
+        "pool_name": "judge",
+        "sync_weights": False,
+    })
+    judge_info = registry.register_from_hostname("hostJ", 0, judge_meta_1)
+    self.assertEqual(judge_info.roles, frozenset({"rollout:judge"}))
+    self.assertEqual(judge_info.resources["pool_name"], "judge")
+    self.assertIs(judge_info.resources["sync_weights"], False)
+
+    # Auxiliary rollout pool workers support runtime re-registration once ACTIVE.
+    worker_registry_testing.set_status(
+        registry, "rollout-judge-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    judge_meta_2 = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 20010,
+        "worker_id": "rollout-judge-0",
+        "instance_id": "judge-inst-2",
+        "roles": ["rollout:judge"],
+        "pool_name": "judge",
+        "sync_weights": False,
+    })
+    rejoined = registry.register_from_hostname("hostJ", 0, judge_meta_2)
+    self.assertEqual(rejoined.instance_id, "judge-inst-2")
+    h_judge_1.sync_close.assert_called_once()
+    self.assertEqual(
+        registry.status("rollout-judge-0"),
+        worker_registry.AdmissionStatus.REGISTERED,
+    )
+
+    # A frozen rollout pool with acts_as_reference registers under BOTH roles.
+    ref_meta = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 20011,
+        "worker_id": "rollout-ref-0",
+        "instance_id": "ref-inst-1",
+        "roles": ["rollout:reference", "reference"],
+        "pool_name": "reference",
+        "sync_weights": False,
+        "acts_as_reference": True,
+    })
+    ref_info = registry.register_from_hostname("hostR", 0, ref_meta)
+    self.assertEqual(
+        ref_info.roles, frozenset({"rollout:reference", "reference"})
+    )
+    self.assertIn(
+        h_ref,
+        registry.handles(
+            datatypes.Role.REFERENCE,
+            statuses=(worker_registry.AdmissionStatus.REGISTERED,),
+        ),
+    )
+    self.assertIn(
+        h_ref,
+        registry.handles(
+            "rollout:reference",
+            statuses=(worker_registry.AdmissionStatus.REGISTERED,),
+        ),
+    )
+    # Primary "rollout" pool does not include auxiliary pools.
+    self.assertEmpty(
+        registry.handles(
+            datatypes.Role.ROLLOUT,
+            statuses=(worker_registry.AdmissionStatus.REGISTERED,),
+        )
+    )
+
+    # Invalid roles on service_type='rollout' (no rollout role) are rejected.
+    bad_meta = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 20012,
+        "worker_id": "rollout-bad-0",
+        "roles": ["actor"],
+    })
+    with self.assertRaisesRegex(ValueError, "expected at least one rollout role"):
+      registry.register_from_hostname("hostBad", 0, bad_meta)
+
+    for label, payload, pattern in (
+        (
+            "mixed_rollout_roles",
+            {
+                "service_type": "rollout",
+                "service_port": 20013,
+                "worker_id": "rollout-bad-1",
+                "roles": ["rollout", "rollout:judge"],
+            },
+            "expected exactly one rollout role",
+        ),
+        (
+            "unknown_rollout_role",
+            {
+                "service_type": "rollout",
+                "service_port": 20014,
+                "worker_id": "rollout-bad-2",
+                "roles": ["rollout:judge", "bogus"],
+            },
+            "expected exactly one rollout role",
+        ),
+        (
+            "inference_declaring_rollout_role",
+            {
+                "service_type": "inference",
+                "service_port": 20015,
+                "worker_id": "inf-bad-0",
+                "roles": ["rollout:judge"],
+            },
+            "Inference worker 'inf-bad-0' declared invalid roles",
+        ),
+        (
+            "trainer_declaring_rollout_role",
+            {
+                "service_type": "trainer",
+                "service_port": 20016,
+                "worker_id": "trainer-bad-0",
+                "roles": ["rollout"],
+            },
+            "Trainer worker 'trainer-bad-0' declared invalid roles",
+        ),
+        (
+            "non_bool_sync_weights",
+            {
+                "service_type": "rollout",
+                "service_port": 20017,
+                "worker_id": "rollout-bad-3",
+                "roles": ["rollout"],
+                "sync_weights": "false",
+            },
+            "must be a bool",
+        ),
+        (
+            "primary_rollout_with_sync_weights_false",
+            {
+                "service_type": "rollout",
+                "service_port": 20018,
+                "worker_id": "rollout-bad-4",
+                "roles": ["rollout"],
+                "sync_weights": False,
+            },
+            "inconsistent with roles",
+        ),
+        (
+            "aux_rollout_with_sync_weights_true",
+            {
+                "service_type": "rollout",
+                "service_port": 20019,
+                "worker_id": "rollout-bad-5",
+                "roles": ["rollout:judge"],
+                "sync_weights": True,
+            },
+            "inconsistent with roles",
+        ),
+    ):
+      with self.subTest(case=label):
+        with self.assertRaisesRegex(ValueError, pattern):
+          registry.register_from_hostname("hostBad", 0, pickle.dumps(payload))
+
+    # Metadata validation fails before creating a remote gRPC handle.
+    self.assertEqual(mock_from_address.call_count, 3)
+    h_bad.sync_close.assert_not_called()
+
 
 if __name__ == "__main__":
   absltest.main()

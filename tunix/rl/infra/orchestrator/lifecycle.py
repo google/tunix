@@ -293,10 +293,9 @@ class LifecycleDriver:
       self._reconciler_thread.start()
 
   def _reconcile_loop(
-      self, target_status: worker_registry.AdmissionStatus
+      self, default_target_status: worker_registry.AdmissionStatus
   ) -> None:
     """Watches `WorkerRegistry` for `REGISTERED` workers and brings them up."""
-    rollout_roles = frozenset({datatypes.Role.ROLLOUT.value})
     # Handles already submitted to `_late_executor`. Owned by this thread only.
     # A dispatched worker stays `REGISTERED` until its bring-up finishes, so
     # pruning against the current `REGISTERED` snapshot drops exactly the
@@ -310,23 +309,28 @@ class LifecycleDriver:
         # TODO(linchai): Support late registration and background bring-up for
         # non-rollout roles (e.g. trainer/reference) once role-specific warmup
         # data providers and checkpoint recovery are wired up.
-        if info.roles != rollout_roles:
+        if not datatypes.is_rollout_worker_roles(info.roles):
           logging.warning(
               "Rejecting late registration for worker %r with non-rollout"
-              " roles %s; only %r is permitted after initial bring-up.",
+              " roles %s; only rollout pools are permitted after initial"
+              " bring-up.",
               info.worker_id,
               sorted(info.roles),
-              datatypes.Role.ROLLOUT.value,
           )
           self._registry.unregister_handle(handle)
           continue
+        worker_target_status = (
+            default_target_status
+            if datatypes.worker_syncs_weights(info)
+            else worker_registry.AdmissionStatus.ACTIVE
+        )
         with self._late_lock:
           # `shutdown()` cleared the executor; it unregisters all remaining
           # `REGISTERED` workers after joining this thread.
           if self._late_executor is None:
             return
           self._late_executor.submit(
-              self._bring_up_late_worker, info, handle, target_status
+              self._bring_up_late_worker, info, handle, worker_target_status
           )
           dispatched.add(handle)
 

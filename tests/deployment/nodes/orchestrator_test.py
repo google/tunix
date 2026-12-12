@@ -2268,6 +2268,48 @@ rl_training_config:
     self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
     self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
 
+  def test_required_workers_includes_auxiliary_rollout_pools(self):
+    recipe = self.create_tempfile(
+        "orch_pools.yaml",
+        content="""
+cluster_config:
+  target: k8s
+  rollout_replicas: 3
+  min_rollout_replicas: 2
+  k8s:
+    tunix_image: test-img
+rollout_pools:
+  judge:
+    - cluster_config.rollout_replicas=4
+    - cluster_config.min_rollout_replicas=2
+""",
+    )
+    hp_train = resolve_config.initialize(
+        [f"override_config_file={recipe.full_path}"]
+    )
+    self.assertEqual(
+        orchestrator.required_workers(hp_train),
+        {
+            datatypes.Role.ACTOR: 1,
+            datatypes.Role.ROLLOUT: 2,
+            datatypes.Role.REFERENCE: 0,
+            "rollout:judge": 2,
+        },
+    )
+
+    hp_eval = resolve_config.initialize(
+        [f"override_config_file={recipe.full_path}", "run_mode=eval"]
+    )
+    self.assertEqual(
+        orchestrator.required_workers(hp_eval),
+        {
+            datatypes.Role.ACTOR: 0,
+            datatypes.Role.ROLLOUT: 2,
+            datatypes.Role.REFERENCE: 0,
+            "rollout:judge": 2,
+        },
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
