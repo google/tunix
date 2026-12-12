@@ -247,7 +247,7 @@ jobs:
   run_vllm:
     runs-on: ubuntu-24.04
     container:
-      image: vllm/vllm-tpu:nightly-20261110-02e570d-52e8596 # zizmor: ignore[unpinned-images]
+      image: vllm/vllm-tpu:nightly-20261210-3a37973-cbe3a90 # zizmor: ignore[unpinned-images]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

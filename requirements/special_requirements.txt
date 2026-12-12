@@ -2,4 +2,4 @@
 # --find-links https://storage.googleapis.com/jax-releases/libtpu_releases.html
 # --pre
 
-tpu-inference @ git+https://github.com/vllm-project/tpu-inference.git@02e570df06111aad77fd49a842facd94cbe09073
+tpu-inference @ git+https://github.com/vllm-project/tpu-inference.git@3a379732a8782e236877d9586392d7bc94fd215d

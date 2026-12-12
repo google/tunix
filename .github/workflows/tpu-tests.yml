@@ -249,7 +249,7 @@ jobs:
     # provides >3x headroom while catching hung processes.
     timeout-minutes: 60
     container:
-      image: vllm/vllm-tpu:nightly-20261110-02e570d-52e8596 # zizmor: ignore[unpinned-images]
+      image: vllm/vllm-tpu:nightly-20261210-3a37973-cbe3a90 # zizmor: ignore[unpinned-images]
       options: --privileged
       env:
         CLOUD_TPU_ACCELERATOR: v6e-8
