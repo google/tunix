@@ -4994,18 +4994,67 @@ class ScoreCenteringTopKTest(absltest.TestCase):
           )
       )
 
-  def test_sequence_packing_rejects_topk(self):
-    asm = batch_assembly.SequencePackedBatchAssembler(
-        batch_size=1, num_generations=2, mini_batch_size=1, max_packed_len=16
+  def test_sequence_packing_packs_topk_and_matches_dummy(self):
+    make_asm = lambda: batch_assembly.SequencePackedBatchAssembler(
+        batch_size=2,
+        num_generations=2,
+        mini_batch_size=1,
+        max_packed_len=12,
+        segment_alignment_boundary=4,
     )
-    with self.assertRaisesRegex(ValueError, "sequence packing"):
-      asm.feed([_with_topk(_make_payload(2, 2), 5)])
-    with self.assertRaisesRegex(ValueError, "sequence packing"):
-      asm.build_dummy_payload(
-          with_old_per_token_logps=True,
-          with_ref_per_token_logps=False,
-          score_centering_top_k=2,
+    item_a = _with_topk(
+        _make_payload(2, 2, old_logps=np.full(2, -0.5, dtype=np.float32)), 5
+    )
+    item_b = _with_topk(
+        _make_payload(1, 2, old_logps=np.full(2, -0.4, dtype=np.float32)), 6
+    )
+    (batch,) = list(make_asm().feed([item_a, item_b]))
+    ids, logps = batch.payload.old_topk_token_ids, batch.payload.old_topk_logps
+    assert ids is not None and logps is not None
+    self.assertEqual(ids.shape, (2, 12, 2))
+    self.assertEqual(logps.shape, (2, 12, 2))
+    # item_a (len 4) sits at [0:4] with completion at [2:4];
+    # item_b (len 3) sits at [4:7] (aligned to 4) with completion at [5:7].
+    np.testing.assert_array_equal(ids[0, :2], 0)
+    np.testing.assert_array_equal(ids[0, 2:4], [[5, 5], [5, 5]])
+    np.testing.assert_array_equal(ids[0, 4:5], 0)
+    np.testing.assert_array_equal(ids[0, 5:7], [[6, 6], [6, 6]])
+    np.testing.assert_array_equal(ids[0, 7:], 0)
+    np.testing.assert_array_equal(ids[1], 0)
+    np.testing.assert_array_equal(logps[0, :2], -np.inf)
+    np.testing.assert_array_equal(logps[0, 2:4], [[-5.0, -5.0], [-5.0, -5.0]])
+    np.testing.assert_array_equal(logps[0, 4:5], -np.inf)
+    np.testing.assert_array_equal(logps[0, 5:7], [[-6.0, -6.0], [-6.0, -6.0]])
+    np.testing.assert_array_equal(logps[0, 7:], -np.inf)
+    np.testing.assert_array_equal(logps[1], -np.inf)
+
+    dummy = make_asm().build_dummy_payload(
+        with_old_per_token_logps=True,
+        with_ref_per_token_logps=False,
+        score_centering_top_k=2,
+    )
+    BuildDummyPayloadTest()._assert_same_jit_signature(dummy, batch.payload)
+
+    with self.assertRaisesRegex(ValueError, "top-k logprobs"):
+      list(
+          make_asm().feed([
+              item_a,
+              _make_payload(2, 2, old_logps=np.full(2, -0.5, dtype=np.float32)),
+          ])
       )
+    wide_b = dataclasses.replace(
+        _make_payload(1, 2, old_logps=np.full(2, -0.4, dtype=np.float32)),
+        old_topk_token_ids=np.zeros((2, 3), dtype=np.int32),
+        old_topk_logps=np.full((2, 3), -1.0, dtype=np.float32),
+    )
+    with self.assertRaisesRegex(ValueError, "width"):
+      list(make_asm().feed([item_a, wide_b]))
+    half_item = dataclasses.replace(
+        _make_payload(1, 2),
+        old_topk_token_ids=np.zeros((2, 2), dtype=np.int32),
+    )
+    with self.assertRaisesRegex(ValueError, "set together"):
+      list(make_asm().feed([half_item]))
 
 
 if __name__ == "__main__":

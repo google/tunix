@@ -3185,6 +3185,20 @@ weight_sync_config:
       ])
       self.assertEqual(hp.config["rollout_config"]["num_logprobs"], expected)
 
+    for packing_flag in (
+        "rl_training_config.max_seq_tokens_per_device=4096",
+        "rl_training_config.max_seq_token_per_tpu=4096",
+    ):
+      hp = resolve_config.initialize([
+          "agentic_grpo_config.score_centering=true",
+          "agentic_grpo_config.score_centering_top_k=8",
+          packing_flag,
+      ])
+      self.assertEqual(hp.config["rollout_config"]["num_logprobs"], 8)
+      self.assertEqual(
+          hp.config["rl_training_config"]["max_seq_tokens_per_device"], 4096
+      )
+
     sc = ["agentic_grpo_config.score_centering=true"]
     for bad_overrides, msg in (
         ([*sc, "rollout_config.num_logprobs=16"], "num_logprobs"),

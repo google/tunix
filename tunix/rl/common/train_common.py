@@ -523,15 +523,19 @@ def decode_routed_experts_jax(routed_experts: jax.Array) -> jax.Array:
 def _prepare_target_ids(
     input_tokens_to_keep: jax.Array,
     topk_token_ids: jax.Array | None,
-    segment_ids: jax.Array | None,
+    expected_shape: tuple[int, ...],
 ) -> jax.Array:
-  """Combines `[B, L]` target ids with optional `[B, L, K]` top-k ids."""
+  """Combines `[B, L]` target ids with aligned `[B, S, K]` top-k ids."""
   if topk_token_ids is None:
     return input_tokens_to_keep
-  if segment_ids is not None:
-    raise ValueError("topk_token_ids is not supported with sequence packing.")
+  if topk_token_ids.ndim != 3 or topk_token_ids.shape[:2] != expected_shape:
+    raise ValueError(
+        f"topk_token_ids must have shape {(*expected_shape, 'K')}, got"
+        f" {topk_token_ids.shape}."
+    )
+  offset = topk_token_ids.shape[1] - input_tokens_to_keep.shape[1]
   return jnp.concatenate(
-      [input_tokens_to_keep[..., None], topk_token_ids], axis=-1
+      [input_tokens_to_keep[..., None], topk_token_ids[:, offset:, :]], axis=-1
   )
 
 
@@ -560,7 +564,8 @@ def _format_logp_outputs(
     after_pad_mask = jnp.pad(
         after_pad, ((0, 0), (1, 0)), constant_values=False
     )
-    logps = jnp.where(after_pad_mask, 0.0, logps)
+    logp_mask = after_pad_mask[..., None] if has_topk else after_pad_mask
+    logps = jnp.where(logp_mask, 0.0, logps)
     if entropy is not None:
       entropy = jnp.where(after_pad_mask, 0.0, entropy)
   if stop_gradient:
@@ -638,7 +643,8 @@ def compute_per_token_logps(
       that do not accept the kwarg.
     token_mask: Optional explicit valid positions for prompt plus completion.
     topk_token_ids: Optional `[B, L, K]` token ids (e.g. the rollout sampler's
-      top-k) whose log probs are also returned. Not supported with packing.
+      top-k) whose log probs are also returned. Aligned with `completion_tokens`
+      (the full packed row when `segment_ids` is set).
 
   Returns:
     per_token_logps: jax.Array token-level logarithmic values.
@@ -722,9 +728,10 @@ def compute_per_token_logps(
     logits_to_keep = completion_tokens.shape[1]
 
   target_ids = _prepare_target_ids(
-      input_tokens[:, -logits_to_keep:], topk_token_ids, segment_ids
+      input_tokens[:, -logits_to_keep:], topk_token_ids, completion_tokens.shape
   )
   has_topk = topk_token_ids is not None
+  packed_logp_pad = ((0, 0), (1, 0), (0, 0)) if has_topk else ((0, 0), (1, 0))
 
   if chunk_size > 0:
     if segment_ids is not None:
@@ -735,6 +742,7 @@ def compute_per_token_logps(
           temperature,
           chunk_size,
           return_entropy,
+          topk_token_ids=topk_token_ids,
       )
       if sharded_out is not None:
         return _format_logp_outputs(
@@ -752,7 +760,7 @@ def compute_per_token_logps(
     per_token_logps, entropy = out if return_entropy else (out, None)
     if segment_ids is not None:
       per_token_logps = jnp.pad(
-          per_token_logps, ((0, 0), (1, 0)), constant_values=0.0
+          per_token_logps, packed_logp_pad, constant_values=0.0
       )
       if entropy is not None:
         entropy = jnp.pad(entropy, ((0, 0), (1, 0)), constant_values=0.0)
@@ -770,7 +778,7 @@ def compute_per_token_logps(
     # Pad the front with 0.0 to restore [Batch, FullSeqLen] so logp[i] matches
     # token[i] without downstream mask slicing.
     per_token_logps = jnp.pad(
-        per_token_logps, ((0, 0), (1, 0)), constant_values=0.0
+        per_token_logps, packed_logp_pad, constant_values=0.0
     )
     logits = jnp.pad(logits, ((0, 0), (1, 0), (0, 0)), constant_values=0.0)
 

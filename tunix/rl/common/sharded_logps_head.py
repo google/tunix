@@ -148,13 +148,19 @@ def _head_logps_stats(
   e = jnp.exp(shifted)
   s = jnp.abs(jnp.sum(e, axis=-1))
   log_s = jnp.log(s)
-  # The target logit as a select-sum over the one-hot. It has one non-zero term,
-  # so it is exactly the gathered value, and its transpose is a select instead
-  # of take_along_axis's scatter-add.
-  hit, valid = _target_hit(ids, x.shape)
-  target = jnp.sum(jnp.where(hit, x, 0.0), axis=-1)
-  target = jnp.where(valid, target, jnp.nan)
-  logps = target - (log_s + m)
+  if ids.ndim == x.ndim:
+    if ids.dtype.itemsize < 4:
+      ids = ids.astype(jnp.int32)
+    target = jnp.take_along_axis(x, ids, axis=-1, mode="fill")
+    logps = target - (log_s + m)[..., None]
+  else:
+    # The target logit as a select-sum over the one-hot. It has one non-zero
+    # term, so it is exactly the gathered value, and its transpose is a select
+    # instead of take_along_axis's scatter-add.
+    hit, valid = _target_hit(ids, x.shape)
+    target = jnp.sum(jnp.where(hit, x, 0.0), axis=-1)
+    target = jnp.where(valid, target, jnp.nan)
+    logps = target - (log_s + m)
   entropy = None
   if with_entropy:
     # Entropy from the same exponentials so the forward is one pass over logits:
@@ -191,11 +197,22 @@ def _head_logps_cotangent(
   """
   x = sanitize_logits_f32(logits)
   logits_f32 = logits.astype(jnp.float32)
-  hit, _ = _target_hit(ids, x.shape)
   g = g.astype(jnp.float32)
-  d_x = jnp.where(hit, g[..., None], 0.0) + (-g / s)[..., None] * jnp.exp(
-      x - m[..., None]
-  )
+  if ids.ndim == x.ndim:
+    if ids.dtype.itemsize < 4:
+      ids = ids.astype(jnp.int32)
+    (d_target,) = jax.linear_transpose(
+        lambda z: jnp.take_along_axis(z, ids, axis=-1, mode="fill"),
+        jax.ShapeDtypeStruct(x.shape, jnp.float32),
+    )(g)
+    d_x = d_target + (-jnp.sum(g, axis=-1) / s)[..., None] * jnp.exp(
+        x - m[..., None]
+    )
+  else:
+    hit, _ = _target_hit(ids, x.shape)
+    d_x = jnp.where(hit, g[..., None], 0.0) + (-g / s)[..., None] * jnp.exp(
+        x - m[..., None]
+    )
   # VJP of `sanitize_logits_f32`: NaN -> 0 (via `where`); JAX's `clip`
   # (`min(max(x, -1e9), 1e9)`) gives 0.5 at exact `±1e9` ties, 0 outside
   # `[-1e9, 1e9]`, and `d_x` strictly inside. Selecting literal `0.0` via
@@ -993,8 +1010,13 @@ def _scan_forward(
     with_stats: bool = False,
 ) -> tuple[jax.Array, ...]:
   """Runs the chunked fused forward scan over local sequence positions."""
-  num_bufs = plan.num_out + (2 if with_stats else 0)
-  bufs = tuple(jnp.zeros(t.shape, jnp.float32) for _ in range(num_bufs))
+  stat_shape = t.shape[:2]
+  buf_shapes: list[tuple[int, ...]] = [t.shape]
+  if plan.return_entropy:
+    buf_shapes.append(stat_shape)
+  if with_stats:
+    buf_shapes.extend((stat_shape, stat_shape))
+  bufs = tuple(jnp.zeros(shape, jnp.float32) for shape in buf_shapes)
   step_fn = functools.partial(_scan_forward_step, plan, full, h, t, with_stats)
   bufs, _ = jax.lax.scan(
       step_fn, bufs, jnp.arange(h.shape[1] // plan.layout.chunk)
@@ -1267,7 +1289,7 @@ def _local_shard_head(
   pad = -h.shape[1] % plan.layout.chunk
   if pad:
     h = jnp.pad(h, ((0, 0), (0, pad), (0, 0)))
-    t = jnp.pad(t, ((0, 0), (0, pad)))
+    t = jnp.pad(t, ((0, 0), (0, pad)) + ((0, 0),) * (t.ndim - 2))
   outs = [o[:, : o.shape[1] - pad] for o in head_local(h, t, *ps)]
   # Index j holds token j's log-prob (scored at position j - 1); index 0 is 0.
   return tuple(
@@ -1286,6 +1308,7 @@ def maybe_compute_sharded_chunked_logps(
     temperature: float,
     chunk_size: int | numbers.Integral,
     return_entropy: bool,
+    topk_token_ids: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array | None] | None:
   """Runs the sharded, fused chunked log-prob head for packed rows if eligible.
 
@@ -1307,6 +1330,9 @@ def maybe_compute_sharded_chunked_logps(
     chunk_size: Sequence positions per scan step on each device, capped at the
       device's local sequence length.
     return_entropy: Whether to also return the per-token entropy.
+    topk_token_ids: Optional `[B, T, K]` token ids scored alongside
+      `input_tokens`. When provided, returned log-probs have shape
+      `[B, T, 1 + K]` with `input_tokens` in column 0.
 
   Returns:
     `None`, or `(per_token_logps, entropy)` for packed rows: per-token
@@ -1322,6 +1348,14 @@ def maybe_compute_sharded_chunked_logps(
   if chunk_size_int <= 0:
     raise ValueError(f"chunk_size must be a positive int, got {chunk_size!r}.")
 
+  if topk_token_ids is not None and (
+      topk_token_ids.ndim != 3
+      or topk_token_ids.shape[:2] != input_tokens.shape
+  ):
+    raise ValueError(
+        f"topk_token_ids must have shape {(*input_tokens.shape, 'K')}, got"
+        f" {topk_token_ids.shape}."
+    )
   layout = _resolve_mesh_layout(hidden_states, input_tokens, chunk_size_int)
   if layout is None:
     return None
@@ -1378,25 +1412,34 @@ def maybe_compute_sharded_chunked_logps(
 
   P = jax.sharding.PartitionSpec  # pylint: disable=invalid-name
   token_spec = P(layout.batch_axes or None, layout.seq_axes or None)
+  if topk_token_ids is not None:
+    targets = jnp.concatenate(
+        [input_tokens[..., None], topk_token_ids], axis=-1
+    )
+    target_spec = P(layout.batch_axes or None, layout.seq_axes or None, None)
+  else:
+    targets = input_tokens
+    target_spec = token_spec
   in_specs = (
       P(layout.batch_axes or None, layout.seq_axes or None, None),
-      token_spec,
+      target_spec,
       *[
           P(*[layout.gather_axes if k == d else None for k in range(len(s))])
           for s, d in zip(plan.grad_shard_shapes, plan.gather_dims)
       ],
   )
+  out_specs = (target_spec, token_spec) if return_entropy else (target_spec,)
   # Zero non-finite hidden states, as compute_chunked_logps does.
   hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0.0)
   outs = jax.shard_map(
       functools.partial(_local_shard_head, plan, head_local),
       mesh=layout.mesh,
       in_specs=in_specs,
-      out_specs=(token_spec,) * plan.num_out,
+      out_specs=out_specs,
       # The scan carries start as jnp.zeros (uniform across devices), while each
       # chunk's outputs vary by device, so check_vma=True rejects the carry.
       # Unchecked is still exact because every nontrivial mesh axis appears in
       # every in_spec and out_spec.
       check_vma=False,
-  )(hidden_states, input_tokens, *params)
+  )(hidden_states, targets, *params)
   return outs[0], (outs[1] if return_entropy else None)
