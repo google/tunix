@@ -13,9 +13,11 @@
 # limitations under the License.
 """Canonical primitives for Zero-TIM.
 
-Implements fixed-order `canon_sum`, `canon_cumsum`, and `canon_div`.
-`canon_dot_general` and `canon_ragged_dot_general` remain stubs implemented in
-follow-up CLs.
+* ``canon_dot_general``: canonical contractions (implemented in ``canon_dot.py``);
+* ``canon_ragged_dot_general``: grouped (MoE expert) matmul stub;
+* ``canon_sum``: canonical fixed-order sum;
+* ``canon_cumsum``: canonical fixed-order cumulative sum;
+* ``canon_div``: canonical elementwise division.
 """
 
 from __future__ import annotations
@@ -30,29 +32,36 @@ from jax import numpy as jnp
 from jax.experimental import hijax
 from jax.experimental import xla_metadata
 import numpy as np
+from tunix.experimental.zero_tim_hijax import canon_dot
 from tunix.experimental.zero_tim_hijax.utils import common
 from tunix.experimental.zero_tim_hijax.utils import sharding_utils
 from tunix.experimental.zero_tim_hijax.utils import sum_utils
-
-HiPrim = hijax.HiPrim
 
 
 def canon_dot_general(
     lhs: jax.Array,
     rhs: jax.Array,
-    dimension_numbers: Any,
-    precision: Any = None,
-    preferred_element_type: Any = None,
-    **params: Any,
+    dimension_numbers: lax.DotDimensionNumbers,
+    precision: lax.PrecisionLike = None,
+    preferred_element_type: jax.typing.DTypeLike | None = None,
+    *,
+    out_sharding: (
+        jax.sharding.Sharding | jax.sharding.PartitionSpec | None
+    ) = None,
+    lhs_spec: common.Spec | None = None,
+    rhs_spec: common.Spec | None = None,
 ) -> jax.Array:
-  """Stub for canonical ``lax.dot_general``."""
-  return lax.dot_general(
+  """Returns the canonical general dot contraction of ``lhs`` and ``rhs``."""
+  return canon_dot.canon_dot_general(
       lhs,
       rhs,
       dimension_numbers,
       precision=precision,
       preferred_element_type=preferred_element_type,
-      out_sharding=params.get('out_sharding'),
+      out_sharding=out_sharding,
+      lhs_spec=lhs_spec,
+      rhs_spec=rhs_spec,
+      sum_fn=canon_sum,
   )
 
 
@@ -82,7 +91,7 @@ def canon_ragged_dot_general(
   )
 
 
-class _CanonSum(HiPrim):
+class _CanonSum(hijax.HiPrim):
   """Canonical sum primitive with fixed forward reduction order."""
 
   def __init__(
@@ -161,7 +170,6 @@ class _CanonSum(HiPrim):
       self, axis_data: Any, args: tuple[jax.Array], dims: tuple[int | None]
   ) -> tuple[jax.Array, int | None]:
     (x,), (d,) = args, dims
-
     if d is None:
       return self(x), None
 
