@@ -7,7 +7,7 @@ cloud-accelerator-diagnostics
 cloud-tpu-diagnostics
 drjax>=0.1.4
 einshape
-google-cloud-mldiagnostics>=0.5.10
+google-cloud-mldiagnostics>=1.0.13
 google-cloud-monitoring
 ml-goodput-measurement
 # MaxText's `common/snapshotting.py` uses `ocp.training.pathways.Snapshotter`,
