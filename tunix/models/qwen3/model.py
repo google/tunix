@@ -107,12 +107,16 @@ def _tokamax_splash_libs():
   try:
     from tokamax._src.ops.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top
     from tokamax._src.ops.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top
-  except ImportError as e:
-    raise ImportError(
-        "The Tokamax splash_attention backend requires the 'tokamax' package."
-        "Install it with `pip install tokamax` or keep the default"
-        " `splash_attention_impl=SplashAttentionImpl.JAX`"
-    ) from e
+  except ImportError:
+    try:
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+    except ImportError as e:
+      raise ImportError(
+          "The Tokamax splash_attention backend requires the 'tokamax' package."
+          ' Install it with `pip install tokamax` or keep the default'
+          ' `splash_attention_impl=SplashAttentionImpl.JAX`'
+      ) from e
   return tokamax_splash_lib, tokamax_splash_mask_lib
 
 
@@ -690,7 +694,9 @@ class Attention(nnx.Module):
         segment_ids_cls = tokamax_splash.SegmentIds
       else:
         causal_mask = mask_lib.CausalMask((seq_len, seq_len))
-        multi_head_mask = mask_lib.MultiHeadMask([causal_mask for _ in range(qh)])
+        multi_head_mask = mask_lib.MultiHeadMask(
+            [causal_mask for _ in range(qh)]
+        )
 
         block_sizes = splash.BlockSizes(
             block_q=bs,
@@ -1409,9 +1415,9 @@ class Qwen3(BackendMappingMixin, nnx.Module):
       attention_mask: transformer input mask.
       output_hidden_states: whether to output the hidden states.
       segment_ids: optional per-position segment identifiers, [B, L]. Used by
-        flash attention to suppress cross-segment attention (e.g. real-token
-        to pad-token, or sequence-packing across document boundaries). Pass a
-        1/0 mask to skip pad positions; pass increasing integer ids per packed
+        flash attention to suppress cross-segment attention (e.g. real-token to
+        pad-token, or sequence-packing across document boundaries). Pass a 1/0
+        mask to skip pad positions; pass increasing integer ids per packed
         document for sequence packing.
       skip_lm_head: whether to skip the final lm head.
 
