@@ -74,12 +74,16 @@ def _tokamax_splash_libs():
   try:
     from tokamax._src.ops.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top
     from tokamax._src.ops.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top
-  except ImportError as e:
-    raise ImportError(
-        "The Tokamax splash_attention backend requires the 'tokamax' package."
-        ' Install it with `pip install tokamax` or keep the default'
-        ' `splash_attention_impl=SplashAttentionImpl.JAX`'
-    ) from e
+  except ImportError:
+    try:
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+    except ImportError as e:
+      raise ImportError(
+          "The Tokamax splash_attention backend requires the 'tokamax' package."
+          ' Install it with `pip install tokamax` or keep the default'
+          ' `splash_attention_impl=SplashAttentionImpl.JAX`'
+      ) from e
   return tokamax_splash_lib, tokamax_splash_mask_lib
 
 
@@ -546,8 +550,8 @@ def _invert_unit_lower_triangular(s_mat: jaxtyping.Array) -> jaxtyping.Array:
   loop for `C < 128`.
 
   Args:
-    s_mat: Strictly lower-triangular float32 tensor of shape
-      `(*batch_dims, C, C)` where `C` is a power of two.
+    s_mat: Strictly lower-triangular float32 tensor of shape `(*batch_dims, C,
+      C)` where `C` is a power of two.
 
   Returns:
     Unit lower-triangular inverse `(I + s_mat)^{-1}` of shape
@@ -568,9 +572,7 @@ def _invert_unit_lower_triangular(s_mat: jaxtyping.Array) -> jaxtyping.Array:
 
     s_pairs = s_mat.reshape(*batch_dims, num_pairs, 2, b, num_pairs, 2, b)
     s_sub = s_pairs[..., 1, :, :, 0, :]
-    s_10 = jnp.moveaxis(
-        jnp.diagonal(s_sub, axis1=-4, axis2=-2), -1, -3
-    )
+    s_10 = jnp.moveaxis(jnp.diagonal(s_sub, axis1=-4, axis2=-2), -1, -3)
 
     if b == 1:
       inv_10 = -s_10
@@ -623,8 +625,7 @@ def _chunk_gated_delta_rule(
     valid_seg: Optional integer segment IDs of shape `(B, T)` (`0` on padding).
       When provided, recurrent state is reset to `0` at segment boundaries and
       on padding tokens (`valid_seg == 0`).
-    chunk_size: Chunk length `C` (power of two) for intra-chunk
-      parallelization.
+    chunk_size: Chunk length `C` (power of two) for intra-chunk parallelization.
 
   Returns:
     Tuple of `(final_state, core_out)` where `final_state` has shape
@@ -682,9 +683,9 @@ def _chunk_gated_delta_rule(
     same_run = (
         run_id_c[:, :, None, :, None] == run_id_c[:, :, None, None, :]
     )  # (B, NC, 1, C, C)
-    carry_in_mask = (
-        run_id_c == prev_chunk_run_id[:, :, None]
-    )[:, :, None, :, None]  # (B, NC, 1, C, 1)
+    carry_in_mask = (run_id_c == prev_chunk_run_id[:, :, None])[
+        :, :, None, :, None
+    ]  # (B, NC, 1, C, 1)
     mask_strict_full = mask_strict & same_run
   else:
     run_id_c = None

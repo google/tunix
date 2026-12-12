@@ -176,9 +176,9 @@ class FrozenLakeEnv(BaseTaskEnv, GymFrozenLakeEnv):
 
     desc = kwargs.pop("desc", None)
     is_slippery = kwargs.pop("is_slippery", False)
-    self.seed = int(entry.get("seed", 42))
-    self.size = int(entry.get("size", 8))
-    self.p = float(entry.get("p", 0.8))
+    self.seed = int(np.asarray(entry.get("seed", 42)).item())
+    self.size = int(np.asarray(entry.get("size", 8)).item())
+    self.p = float(np.asarray(entry.get("p", 0.8)).item())
 
     if desc is None:
       random_map, goal_position = generate_random_map(

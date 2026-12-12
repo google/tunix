@@ -124,12 +124,16 @@ def _tokamax_splash_libs():
   try:
     from tokamax._src.ops.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top
     from tokamax._src.ops.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top
-  except ImportError as e:
-    raise ImportError(
-        "The Tokamax splash_attention backend requires the 'tokamax' package."
-        'Install it with `pip install tokamax` or keep the default'
-        ' `splash_attention_impl=SplashAttentionImpl.JAX`'
-    ) from e
+  except ImportError:
+    try:
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+    except ImportError as e:
+      raise ImportError(
+          "The Tokamax splash_attention backend requires the 'tokamax' package."
+          ' Install it with `pip install tokamax` or keep the default'
+          ' `splash_attention_impl=SplashAttentionImpl.JAX`'
+      ) from e
   return tokamax_splash_lib, tokamax_splash_mask_lib
 
 

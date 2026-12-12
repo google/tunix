@@ -1579,6 +1579,147 @@ class AttentionTest(parameterized.TestCase):
     np.testing.assert_allclose(k, ref_k, atol=1e-6)
     np.testing.assert_allclose(v, ref_v, atol=1e-6)
 
+  def test_tokamax_splash_config_gates_zero_tim_overrides(self):
+    def _make_attn(block_size: int, is_zero_tim: bool):
+      cfg = config_lib.ModelConfig(
+          num_layers=1,
+          num_embed=64,
+          embed_dim=32,
+          hidden_dim=64,
+          num_heads=4,
+          head_dim=16,
+          global_key_size=16,
+          num_kv_heads=2,
+          sliding_window_size=128,
+          use_flash_attention=True,
+          splash_attention_impl=config_lib.SplashAttentionImpl.TOKAMAX,
+          flash_attention_block_size=block_size,
+          is_zero_tim=is_zero_tim,
+      )
+      return attention_lib.Attention(
+          config=cfg,
+          attn_type=config_lib.AttentionType.GLOBAL,
+          rngs=nnx.Rngs(0),
+      )
+
+    captured_configs = []
+    fake_tokamax = mock.Mock()
+    fake_tokamax.SplashConfig.side_effect = (
+        lambda **kw: captured_configs.append(kw) or mock.Mock()
+    )
+    fake_tokamax.make_splash_mha.return_value = mock.Mock()
+
+    with (
+        mock.patch.object(
+            attention_lib,
+            '_tokamax_splash_libs',
+            autospec=True,
+            return_value=(fake_tokamax, mock.Mock()),
+        ),
+        mock.patch.object(
+            attention_lib,
+            '_get_tokamax_causal_mask',
+            autospec=True,
+            return_value=mock.Mock(),
+        ),
+        mock.patch.object(
+            attention_lib.paged_attention,
+            'online_update_width',
+            autospec=True,
+            return_value=256,
+        ),
+    ):
+      # Non-Zero-TIM preserves stock block_kv_compute=bs without fuse_reciprocal.
+      _make_attn(block_size=384, is_zero_tim=False)._make_tokamax_splash_kernel(
+          384, 384, 0, 1, None, None
+      )
+      self.assertEqual(captured_configs[-1]['block_kv_compute'], 384)
+      self.assertNotIn('fuse_reciprocal', captured_configs[-1])
+
+      # Zero-TIM sets block_kv_compute=online_update_width and fuse_reciprocal=True.
+      _make_attn(block_size=512, is_zero_tim=True)._make_tokamax_splash_kernel(
+          512, 512, 0, 1, None, None
+      )
+      self.assertEqual(captured_configs[-1]['block_kv_compute'], 256)
+      self.assertTrue(captured_configs[-1]['fuse_reciprocal'])
+
+      # Zero-TIM rejects flash_attention_block_size not divisible by width.
+      with self.assertRaisesRegex(ValueError, 'online_update_width'):
+        _make_attn(
+            block_size=384, is_zero_tim=True
+        )._make_tokamax_splash_kernel(384, 384, 0, 1, None, None)
+
+  def test_zero_tim_validates_config_and_rejects_eager_fallback(self):
+    base = config_lib.ModelConfig(
+        num_layers=1,
+        num_embed=64,
+        embed_dim=32,
+        hidden_dim=64,
+        num_heads=4,
+        head_dim=16,
+        global_key_size=16,
+        num_kv_heads=2,
+        sliding_window_size=128,
+    )
+    with self.assertRaisesRegex(ValueError, 'use_flash_attention=True'):
+      dataclasses.replace(base, is_zero_tim=True)
+    with self.assertRaisesRegex(ValueError, 'SplashAttentionImpl.TOKAMAX'):
+      dataclasses.replace(
+          base,
+          use_flash_attention=True,
+          splash_attention_impl=config_lib.SplashAttentionImpl.JAX,
+          is_zero_tim=True,
+      )
+    valid_cfg = dataclasses.replace(
+        base,
+        use_flash_attention=True,
+        splash_attention_impl=config_lib.SplashAttentionImpl.TOKAMAX,
+        flash_attention_block_size=512,
+        is_zero_tim=True,
+    )
+    attn = attention_lib.Attention(
+        config=valid_cfg,
+        attn_type=config_lib.AttentionType.GLOBAL,
+        rngs=nnx.Rngs(0),
+    )
+    x = jnp.zeros((1, 8, 32), dtype=jnp.float32)
+    pos = jnp.arange(8, dtype=jnp.int32)[None, :]
+    # kv_len=8 < flash_attention_block_size=512 would otherwise fall back to eager.
+    with self.assertRaisesRegex(ValueError, 'Zero-TIM requires Tokamax flash'):
+      attn(x, pos, cache=None, attn_mask=None)
+
+  def test_tokamax_splash_libs_fallback_and_missing(self):
+    fake_kernel = mock.MagicMock()
+    fake_mask = mock.MagicMock()
+    fake_exp = mock.MagicMock(
+        splash_attention_kernel=fake_kernel, splash_attention_mask=fake_mask
+    )
+    with mock.patch.dict(
+        'sys.modules',
+        {
+            'tokamax._src.ops.splash_attention': None,
+            'tokamax._src.ops.experimental.tpu.splash_attention': fake_exp,
+            'tokamax._src.ops.experimental.tpu.splash_attention.splash_attention_kernel': (
+                fake_kernel
+            ),
+            'tokamax._src.ops.experimental.tpu.splash_attention.splash_attention_mask': (
+                fake_mask
+            ),
+        },
+    ):
+      self.assertEqual(
+          attention_lib._tokamax_splash_libs(), (fake_kernel, fake_mask)
+      )
+    with mock.patch.dict(
+        'sys.modules',
+        {
+            'tokamax._src.ops.splash_attention': None,
+            'tokamax._src.ops.experimental.tpu.splash_attention': None,
+        },
+    ):
+      with self.assertRaisesRegex(ImportError, 'tokamax'):
+        attention_lib._tokamax_splash_libs()
+
 
 if __name__ == '__main__':
   if '--xla_force_host_platform_device_count' not in os.environ.get(

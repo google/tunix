@@ -1824,6 +1824,110 @@ class RlEngineTrajectoryStoreTest(absltest.TestCase):
       )
     self.assertEqual(store.update_metrics.call_count, 2)
 
+  def test_validate_zero_tim_config_and_ref_logps_forwarding(self):
+    def _make_model(is_zero_tim_attr):
+      model = mock.Mock()
+      if is_zero_tim_attr is None:
+        model.config = object()
+      else:
+        model.config = mock.Mock(is_zero_tim=is_zero_tim_attr)
+      return model
+
+    def _make_engine(
+        *,
+        rollout_engine='vanilla_v2',
+        is_zero_tim=True,
+        max_seq_tokens=None,
+        actor_zt=True,
+        ref_zt=True,
+        rollout_zt=True,
+    ):
+      engine = object.__new__(rl_engine_lib.RLEngine)
+      train_cfg = rl_engine_lib.RLTrainingConfig(
+          actor_optimizer=optax.sgd(1e-3),
+          eval_every_n_steps=1,
+          max_steps=1,
+          max_seq_tokens_per_device=max_seq_tokens,
+      )
+      rollout_cfg = base_rollout.RolloutConfig(
+          rollout_vanilla_v2_is_zero_tim=is_zero_tim
+      )
+      engine.cluster_config = rl_engine_lib.ClusterConfig(
+          role_to_mesh={},
+          rollout_engine=rollout_engine,
+          offload_to_cpu=False,
+          training_config=train_cfg,
+          rollout_config=rollout_cfg,
+      )
+      engine.train_actor = _make_model(actor_zt)
+      engine.reference = _make_model(ref_zt)
+      engine.rollout_actor = _make_model(rollout_zt)
+      return engine
+
+    # Valid Zero-TIM on, off, and model-without-field configs pass.
+    e_on = _make_engine()
+    e_on._validate_zero_tim_cluster_config()
+    e_on._validate_zero_tim_models()
+    e_off = _make_engine(
+        rollout_engine='vanilla',
+        is_zero_tim=False,
+        actor_zt=False,
+        ref_zt=False,
+        rollout_zt=False,
+    )
+    e_off._validate_zero_tim_cluster_config()
+    e_off._validate_zero_tim_models()
+    _make_engine(
+        actor_zt=None, ref_zt=None, rollout_zt=None
+    )._validate_zero_tim_models()
+
+    # Cluster-level conflicts fail fast before model loading during RLEngine().
+    with mock.patch.object(
+        rl_engine_lib.RLEngine, '_load_model', autospec=True
+    ) as mock_load:
+      with self.assertRaisesRegex(ValueError, "rollout_engine='vanilla_v2'"):
+        rl_engine_lib.RLEngine(
+            actor=mock.Mock(),
+            tokenizer=None,
+            cluster_config=_make_engine(
+                rollout_engine='vanilla'
+            ).cluster_config,
+        )
+      mock_load.assert_not_called()
+    with self.assertRaisesRegex(ValueError, 'sequence packing'):
+      _make_engine(max_seq_tokens=128)._validate_zero_tim_cluster_config()
+
+    # Per-role forward and reverse mismatches fail fast.
+    with self.assertRaisesRegex(ValueError, 'reference model.config.is_zero_tim'):
+      _make_engine(ref_zt=False)._validate_zero_tim_models()
+    with self.assertRaisesRegex(
+        ValueError, 'rollout_actor model.config.is_zero_tim'
+    ):
+      _make_engine(rollout_zt=False)._validate_zero_tim_models()
+    with self.assertRaisesRegex(
+        ValueError, 'train_actor model.config.is_zero_tim'
+    ):
+      _make_engine(
+          is_zero_tim=False, actor_zt=True, ref_zt=False, rollout_zt=False
+      )._validate_zero_tim_models()
+
+    # InferenceWorker.get_ref_per_token_logps forwards is_zero_tim.
+    worker = object.__new__(rl_engine_lib.inference_worker.InferenceWorker)
+    worker._model_states = {'reference': (mock.Mock(), mock.Mock())}
+    prompt = jnp.array([[1, 2]], dtype=jnp.int32)
+    completion = jnp.array([[3, 4]], dtype=jnp.int32)
+    with mock.patch.object(
+        rl_engine_lib.inference_worker.common,
+        'compute_per_token_logps',
+        autospec=True,
+        return_value=jnp.zeros((1, 2), dtype=jnp.float32),
+    ) as mock_logps:
+      worker.get_ref_per_token_logps(
+          prompt, completion, pad_id=0, eos_id=1, is_zero_tim=True
+      )
+    mock_logps.assert_called_once()
+    self.assertTrue(mock_logps.call_args.kwargs['is_zero_tim'])
+
 
 if __name__ == '__main__':
   absltest.main()

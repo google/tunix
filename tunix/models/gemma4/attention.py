@@ -154,12 +154,16 @@ def _tokamax_splash_libs():
   try:
     from tokamax._src.ops.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top
     from tokamax._src.ops.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top
-  except ImportError as e:
-    raise ImportError(
-        "The Tokamax splash_attention backend requires the 'tokamax'"
-        ' package.Install it with `pip install tokamax` or keep the default'
-        ' `splash_attention_impl=SplashAttentionImpl.JAX`'
-    ) from e
+  except ImportError:
+    try:
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+    except ImportError as e:
+      raise ImportError(
+          "The Tokamax splash_attention backend requires the 'tokamax'"
+          ' package. Install it with `pip install tokamax` or keep the default'
+          ' `splash_attention_impl=SplashAttentionImpl.JAX`'
+      ) from e
   return tokamax_splash_lib, tokamax_splash_mask_lib
 
 
@@ -550,6 +554,17 @@ class Attention(nnx.Module):
         and not (is_rectangular and segment_ids is not None)
         and not force_eager
     )
+    if self.config.is_zero_tim and (
+        not use_flash or jax.default_backend() == 'gpu'
+    ):
+      raise ValueError(
+          'Zero-TIM requires Tokamax flash attention on a non-GPU backend; got'
+          f' backend={jax.default_backend()!r},'
+          f' use_flash_attention={self.config.use_flash_attention},'
+          f' seq_len={seq_len}, kv_len={kv_len},'
+          f' flash_attention_block_size={self.config.flash_attention_block_size},'
+          f' force_eager={force_eager}.'
+      )
 
     if use_flash and (is_rectangular, cache, jax.default_backend()) == (
         False,
@@ -604,6 +619,12 @@ class Attention(nnx.Module):
             shd_t,
         )
       else:
+        if self.config.is_zero_tim:
+          raise ValueError(
+              'Zero-TIM flash attention requires'
+              ' splash_attention_impl=SplashAttentionImpl.TOKAMAX; got'
+              f' {self.config.splash_attention_impl!r}.'
+          )
         mask = self._build_flash_mask(q_len, kv_len, offset)
 
         multi_head_mask = mask_lib.MultiHeadMask([mask for _ in range(qh)])
@@ -677,16 +698,27 @@ class Attention(nnx.Module):
       tokamax_mask = _get_tokamax_causal_mask(q_len, kv_len, offset=offset)
 
     bs = self.config.flash_attention_block_size
-    splash_config = tokamax_splash.SplashConfig(
-        block_q=bs,
-        block_kv=bs,
-        block_kv_compute=bs,
-        block_q_dkv=bs,
-        block_kv_dkv=bs,
-        block_kv_dkv_compute=bs,
-        # Enabling use_base2 can improve performance but reduce numeric precision.
-        use_base2_exp=False,
-    )
+    splash_kwargs: dict[str, int | bool] = {
+        'block_q': bs,
+        'block_kv': bs,
+        'block_kv_compute': bs,
+        'block_q_dkv': bs,
+        'block_kv_dkv': bs,
+        'block_kv_dkv_compute': bs,
+        # Enabling use_base2 can improve performance but reduce numeric
+        # precision.
+        'use_base2_exp': False,
+    }
+    if self.config.is_zero_tim:
+      width = paged_attention.online_update_width()
+      if bs % width != 0:
+        raise ValueError(
+            'Zero-TIM requires flash_attention_block_size to be a multiple of'
+            f' online_update_width ({width}); got {bs}.'
+        )
+      splash_kwargs['block_kv_compute'] = width
+      splash_kwargs['fuse_reciprocal'] = True
+    splash_config = tokamax_splash.SplashConfig(**splash_kwargs)
     splash_attn_kernel = tokamax_splash.make_splash_mha(
         tokamax_mask,
         config=splash_config,
@@ -887,16 +919,16 @@ class Attention(nnx.Module):
     """Attends a ragged batch through the paged KV cache.
 
     Args:
-      x: `[num_groups, tokens_per_group, embed_dim]` the batch's tokens, one
-        row per DP group.
+      x: `[num_groups, tokens_per_group, embed_dim]` the batch's tokens, one row
+        per DP group.
       segment_pos: `[num_groups, tokens_per_group]` each token's position in its
         sequence.
       kv_cache: this layer's paged KV cache, in `paged_attention`'s layout.
       metadata: the batch's ragged layout and page tables.
       cache_name: the key of `kv_cache` in `metadata.page_indices`.
       update_kv_cache: whether to write this layer's K/V into `kv_cache`.
-        KV-shared layers pass False: their lender already wrote this step's
-        K/V into the shared cache, and the kernel reads it from there.
+        KV-shared layers pass False: their lender already wrote this step's K/V
+        into the shared cache, and the kernel reads it from there.
       mesh: the mesh to shard the kernel over, by DP group and KV head.
 
     Returns:

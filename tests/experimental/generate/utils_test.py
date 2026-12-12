@@ -830,6 +830,10 @@ class DPRanksTest(parameterized.TestCase):
     for r in ranks:
       self.assertEqual(r.axis_names, ("tp",))
 
+  def test_dp_ranks_single_dp_rank_returns_mesh(self):
+    mesh = _create_mesh((1, 4), ("dp", "tp"))
+    self.assertEqual(utils.dp_ranks(mesh), (mesh,))
+
   def test_stitch_and_split_physical_pages_single_rank(self):
     mesh = _create_mesh((1,), ("tp",))
     pages = {"layer_0": jnp.zeros((2, 4, 2, 1, 8), dtype=jnp.float32)}
@@ -868,5 +872,21 @@ class DPRanksTest(parameterized.TestCase):
           split_rank["layer_0"].sharding, orig_rank["layer_0"].sharding
       )
       np.testing.assert_array_equal(split_rank["layer_0"], r + 1)
+
+  @parameterized.parameters(False, True)
+  def test_to_model_runner_config_forwards_is_zero_tim(
+      self, is_zero_tim: bool
+  ):
+    rollout_cfg = common_configs.RolloutConfig(
+        rollout_vanilla_v2_is_zero_tim=is_zero_tim,
+    )
+    runner_cfg = utils.to_model_runner_config(
+        rollout_cfg,
+        mesh=_create_mesh((1,), ("tp",)),
+        vocab_size=256,
+    )
+    self.assertEqual(runner_cfg.is_zero_tim, is_zero_tim)
+
+
 if __name__ == "__main__":
   absltest.main()

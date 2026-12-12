@@ -69,6 +69,13 @@ class ModelConfigs:
     sliding_window: Size of the sliding attention window.
     causal: If False, every query attends to all of its sequence's KV positions,
       including later ones in the same step (e.g. DFlash draft blocks).
+    kv_compute_size: KV compute chunk size for online softmax updates. If None,
+      defaults to the KV tile size (`bkv_sz`).
+    is_zero_tim: If True, uses f32 softmax state and `o * (1.0 / l)`
+      normalization to match Splash Attention bit-for-bit. For full bit-exact
+      parity with Splash Attention, callers should also set `kv_compute_size` to
+      match Splash's `block_kv_compute` and match `q` scaling (`sm_scale=1.0`
+      when Splash callers pre-scale `q`).
   """
 
   num_q_heads: int
@@ -79,6 +86,17 @@ class ModelConfigs:
   soft_cap: float | None = None
   sliding_window: int | None = None
   causal: bool = True
+  kv_compute_size: int | None = None
+  is_zero_tim: bool = False
+
+  def __post_init__(self):
+    if self.kv_compute_size is not None and (
+        self.kv_compute_size <= 0 or self.kv_compute_size % 128
+    ):
+      raise ValueError(
+          f"Expected kv_compute_size={self.kv_compute_size} to be a positive"
+          " multiple of 128."
+      )
 
   @property
   def num_q_heads_per_kv_head(self) -> int:
@@ -271,6 +289,7 @@ class LayoutConfig:
   kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE
   per_token_scale: bool = False
   per_token_scale_dtype: jnp.dtype | None = None
+  is_zero_tim: bool = False
   _num_lanes: int | None = None
   _num_sublanes: int | None = None
 
@@ -294,6 +313,7 @@ class LayoutConfig:
         kv_layout=serve.kv_layout,
         per_token_scale=bool(serve.per_token_scale),
         per_token_scale_dtype=serve.per_token_scale_dtype,
+        is_zero_tim=model.is_zero_tim,
         _num_lanes=num_lanes,
         _num_sublanes=num_sublanes,
     )
@@ -316,6 +336,8 @@ class LayoutConfig:
 
   @property
   def softmax_dtype(self) -> jnp.dtype:
+    if self.is_zero_tim:
+      return jnp.dtype(jnp.float32)
     return jnp.dtype(self.dtype_out)
 
   @property
@@ -676,7 +698,7 @@ class RpaConfigs:
     With a 16-bit qk the bf16 rounding of the score is the largest error, and
     base-2 scores in bf16 make it larger.
     """
-    return self.serve.qk_is_8bit
+    return self.serve.qk_is_8bit and not self.model.is_zero_tim
 
   @property
   def softmax_log_scale(self) -> float:
@@ -913,6 +935,17 @@ class RpaConfigs:
             "Non-causal attention only supports AttentionScope.FULL."
         )
 
+    kv_compute_sz = self.model.kv_compute_size
+    if kv_compute_sz is not None and self.block.bkv_sz % kv_compute_sz:
+      raise ValueError(
+          f"Expected bkv_sz={self.block.bkv_sz} to be a multiple of"
+          f" kv_compute_size={kv_compute_sz}."
+      )
+    if self.model.is_zero_tim:
+      if self.serve.quantize_p:
+        raise ValueError("is_zero_tim is incompatible with quantize_p.")
+      if self.serve.per_token_scale:
+        raise ValueError("is_zero_tim is incompatible with per_token_scale.")
     bkv_sz = self.block.bkv_sz
     page_size = self.serve.page_size
     if bkv_sz % page_size != 0:

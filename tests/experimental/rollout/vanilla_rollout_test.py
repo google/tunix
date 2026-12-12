@@ -306,6 +306,22 @@ class VanillaRolloutTest(parameterized.TestCase):
     output = rollout.generate(['1 2 3'], _rollout_config())
     self.assertEqual(output.tokens[0].tolist(), _expected_tokens([1, 2, 3]))
 
+  def test_get_per_token_logps_forwards_is_zero_tim(self):
+    rollout = self.make_rollout(
+        False, rollout_vanilla_v2_is_zero_tim=True
+    )
+    prompt = jnp.array([[1, 2]], dtype=jnp.int32)
+    completion = jnp.array([[3, 4]], dtype=jnp.int32)
+    with mock.patch.object(
+        vanilla_rollout.common,
+        'compute_per_token_logps',
+        autospec=True,
+        return_value=jnp.zeros((1, 2), dtype=jnp.float32),
+    ) as mock_logps:
+      rollout.get_per_token_logps(prompt, completion)
+    mock_logps.assert_called_once()
+    self.assertTrue(mock_logps.call_args.kwargs['is_zero_tim'])
+
 
 if __name__ == '__main__':
   absltest.main()

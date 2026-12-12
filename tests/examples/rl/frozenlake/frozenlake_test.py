@@ -28,6 +28,7 @@ except ImportError:
 
 # pylint: disable=g-import-not-at-top
 import datasets
+import numpy as np
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import orchestrator
 from tunix.examples.rl.frozenlake import agent as frozenlake_agent
@@ -279,6 +280,19 @@ class TaskRecordsTest(absltest.TestCase):
       with self.subTest(override=override):
         with self.assertRaisesRegex(error, regex):
           orchestrator.load_prompt_items(_hp(override))
+
+  def test_env_accepts_single_element_array_entry(self):
+    env = frozenlake_env.FrozenLakeEnv(
+        entry={
+            "seed": np.array([7]),
+            "size": np.array([4]),
+            "p": np.array([0.75]),
+        },
+        max_steps=5,
+    )
+    self.assertEqual(env.seed, 7)
+    self.assertEqual(env.size, 4)
+    self.assertAlmostEqual(env.p, 0.75)
 
 
 if __name__ == "__main__":

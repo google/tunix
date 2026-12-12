@@ -31,9 +31,21 @@ jax.config.update("jax_num_cpu_devices", 4)
 _CACHE = "cache"
 
 
-def _inputs(q_lens, kv_lens=None, *, num_q_heads=8, num_kv_heads=4,
-            head_dim=128, page_size=16, pages_per_seq=8, packing=2,
-            max_num_tokens=None, active=None, dtype=jnp.bfloat16, seed=0):
+def _inputs(
+    q_lens,
+    kv_lens=None,
+    *,
+    num_q_heads=8,
+    num_kv_heads=4,
+    head_dim=128,
+    page_size=16,
+    pages_per_seq=8,
+    packing=2,
+    max_num_tokens=None,
+    active=None,
+    dtype=jnp.bfloat16,
+    seed=0,
+):
   kv_lens = kv_lens or q_lens
   num_seqs = len(q_lens)
   active = num_seqs if active is None else active
@@ -50,8 +62,9 @@ def _inputs(q_lens, kv_lens=None, *, num_q_heads=8, num_kv_heads=4,
       queries=rand(max_num_tokens, num_q_heads, head_dim),
       keys=rand(max_num_tokens, num_kv_heads, head_dim),
       values=rand(max_num_tokens, num_kv_heads, head_dim),
-      kv_cache=rand(pages, page_size, 2 * num_kv_heads // packing, packing,
-                    head_dim),
+      kv_cache=rand(
+          pages, page_size, 2 * num_kv_heads // packing, packing, head_dim
+      ),
       metadata=paged_attention.PagedAttnMetadata(
           page_indices={_CACHE: jnp.asarray(table)},
           kv_lens=jnp.asarray(kv_lens, jnp.int32),
@@ -76,14 +89,18 @@ class PagedAttentionGpuTest(parameterized.TestCase):
     mesh = _one_device_mesh("gpu")
     run = lambda backend: jax.jit(
         lambda x: paged_attention.paged_attention(
-            **x, cache_name=_CACHE, mesh=mesh, backend=backend, **kwargs))(
-                inputs)
+            **x, cache_name=_CACHE, mesh=mesh, backend=backend, **kwargs
+        )
+    )(inputs)
     gpu_out, gpu_cache = run("gpu")
     ref_out, ref_cache = run("cpu")  # Pure-JAX path, still on the GPU.
     np.testing.assert_array_equal(np.asarray(gpu_cache), np.asarray(ref_cache))
-    np.testing.assert_allclose(np.asarray(gpu_out, np.float32),
-                               np.asarray(ref_out, np.float32),
-                               rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(
+        np.asarray(gpu_out, np.float32),
+        np.asarray(ref_out, np.float32),
+        rtol=2e-2,
+        atol=2e-2,
+    )
 
   @parameterized.named_parameters(
       ("prefill", [5, 23, 1, 11], None),
@@ -103,8 +120,7 @@ class PagedAttentionGpuTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 7, 64)
   def test_sliding_window(self, window):
-    self._check(_inputs([5, 23, 1, 11], [40, 33, 8, 17]),
-                sliding_window=window)
+    self._check(_inputs([5, 23, 1, 11], [40, 33, 8, 17]), sliding_window=window)
 
   def test_evicted_sliding_window_pages_with_negative_indices(self):
     inputs = _inputs([4, 2], [40, 33], page_size=16, pages_per_seq=4)
@@ -121,19 +137,18 @@ class PagedAttentionGpuTest(parameterized.TestCase):
     self._check(_inputs([5, 23, 1, 11]), sm_scale=0.1, soft_cap=5.0)
 
   def test_shared_kv(self):
-    self._check(_inputs([5, 23, 1, 11], [40, 33, 8, 17]),
-                update_kv_cache=False)
+    self._check(_inputs([5, 23, 1, 11], [40, 33, 8, 17]), update_kv_cache=False)
 
   @parameterized.parameters((8, 8), (8, 1), (16, 2))
   def test_head_geometry(self, num_q_heads, num_kv_heads):
-    self._check(_inputs([5, 23], num_q_heads=num_q_heads,
-                        num_kv_heads=num_kv_heads))
+    self._check(
+        _inputs([5, 23], num_q_heads=num_q_heads, num_kv_heads=num_kv_heads)
+    )
 
   @parameterized.parameters(256, 512)
   def test_gemma4_head_dims(self, head_dim):
     self._check(_inputs([5, 23], head_dim=head_dim))
-    self._check(_inputs([1, 1], [30, 70], head_dim=head_dim),
-                decode_only=True)
+    self._check(_inputs([1, 1], [30, 70], head_dim=head_dim), decode_only=True)
 
   @parameterized.product(
       head_dim=(256, 512),
@@ -141,18 +156,30 @@ class PagedAttentionGpuTest(parameterized.TestCase):
       decode_only=(False, True),
       update_kv_cache=(True, False),
   )
-  def test_compiles(self, head_dim, sliding_window, decode_only,
-                    update_kv_cache):
+  def test_compiles(
+      self, head_dim, sliding_window, decode_only, update_kv_cache
+  ):
     """Both Triton kernels compile for Gemma4-like configs; nothing runs."""
     q_lens = [1] * 8 if decode_only else [64, 64]
-    inputs = _inputs(q_lens, [128] * len(q_lens), num_q_heads=8,
-                     num_kv_heads=2, head_dim=head_dim, pages_per_seq=16)
+    inputs = _inputs(
+        q_lens,
+        [128] * len(q_lens),
+        num_q_heads=8,
+        num_kv_heads=2,
+        head_dim=head_dim,
+        pages_per_seq=16,
+    )
     mesh = _one_device_mesh("gpu")
     jax.jit(
         lambda x: paged_attention.paged_attention(
-            **x, cache_name=_CACHE, mesh=mesh, backend="gpu",
-            decode_only=decode_only, sliding_window=sliding_window,
-            update_kv_cache=update_kv_cache)
+            **x,
+            cache_name=_CACHE,
+            mesh=mesh,
+            backend="gpu",
+            decode_only=decode_only,
+            sliding_window=sliding_window,
+            update_kv_cache=update_kv_cache,
+        )
     ).lower(inputs).compile()
 
 
@@ -505,24 +532,33 @@ class PagedAttentionShardingTest(parameterized.TestCase):
   @parameterized.product(
       setup=(
           # 2 groups over "dp", each with its KV heads over "tp".
-          dict(mesh_shape=dict(dp=2, tp=2), group_rows=[
-              [(1, 9), (5, 21)],
-              [(1, 4), (13, 13)],
-          ]),
+          dict(
+              mesh_shape=dict(dp=2, tp=2),
+              group_rows=[
+                  [(1, 9), (5, 21)],
+                  [(1, 4), (13, 13)],
+              ],
+          ),
           # 4 groups, one of them empty.
-          dict(mesh_shape=dict(dp=4), group_rows=[
-              [(1, 9), (5, 21)],
-              [],
-              [(13, 13)],
-              [(1, 5), (1, 30), (7, 7)],
-          ]),
+          dict(
+              mesh_shape=dict(dp=4),
+              group_rows=[
+                  [(1, 9), (5, 21)],
+                  [],
+                  [(13, 13)],
+                  [(1, 5), (1, 30), (7, 7)],
+              ],
+          ),
           # 4 groups over two DP axes.
-          dict(mesh_shape=dict(dp=2, fsdp=2), group_rows=[
-              [(3, 3)],
-              [(1, 17), (2, 10)],
-              [(1, 1)],
-              [(6, 25)],
-          ]),
+          dict(
+              mesh_shape=dict(dp=2, fsdp=2),
+              group_rows=[
+                  [(3, 3)],
+                  [(1, 17), (2, 10)],
+                  [(1, 1)],
+                  [(6, 25)],
+              ],
+          ),
       ),
       update_kv_cache=(True, False),
   )
@@ -589,6 +625,146 @@ class PagedAttentionShardingTest(parameterized.TestCase):
     batch = _batch([_group_inputs(rng, [(3, 3)]) for _ in range(2)])
     with self.assertRaisesRegex(ValueError, "2 DP groups"):
       _run(batch, mesh, True)
+
+  def test_online_update_width(self):
+    with mock.patch.object(
+        jax, "default_backend", autospec=True, return_value="cpu"
+    ):
+      self.assertEqual(paged_attention.online_update_width(), 128)
+    fake_info = mock.Mock(mxu_column_size=256)
+    with (
+        mock.patch.object(
+            jax, "default_backend", autospec=True, return_value="tpu"
+        ),
+        mock.patch(
+            "jax.experimental.pallas.tpu.get_tpu_info",
+            autospec=True,
+            return_value=fake_info,
+        ),
+    ):
+      self.assertEqual(paged_attention.online_update_width(), 256)
+
+  def test_metadata_is_zero_tim_is_static_and_forwarded_to_tpu(self):
+    inputs = _inputs([4], [4], head_dim=32, dtype=jnp.float32)
+    self.assertIs(inputs["metadata"].is_zero_tim, False)
+    zt_metadata = jax.device_put(
+        inputs["metadata"].replace(is_zero_tim=True, decode_only=True),
+        jax.devices("cpu")[0],
+    )
+    self.assertIs(zt_metadata.is_zero_tim, True)
+    mesh = _one_device_mesh("cpu")
+    with (
+        mock.patch(
+            "tokamax.ops.ragged_paged_attention",
+            autospec=True,
+            side_effect=lambda q, k, v, cache, *a, **kw: (q, cache),
+        ) as mock_stock,
+        mock.patch(
+            "tunix.experimental.zero_tim_hijax.tokamax.batched_rpa.wrapper.ragged_paged_attention",
+            autospec=True,
+            side_effect=lambda q, k, v, cache, *a, **kw: (q, cache),
+        ) as mock_zero_tim,
+        mock.patch.object(
+            paged_attention,
+            "online_update_width",
+            autospec=True,
+            return_value=256,
+        ),
+    ):
+      run = jax.jit(
+          lambda x: paged_attention.paged_attention(
+              **x, cache_name=_CACHE, mesh=mesh, backend="tpu"
+          )
+      )
+      run(inputs)
+      run(dict(inputs, metadata=zt_metadata))
+    mock_stock.assert_called_once()
+    self.assertEqual(mock_stock.call_args.kwargs["implementation"], "mosaic_tpu")
+    mock_zero_tim.assert_called_once()
+    self.assertEqual(mock_zero_tim.call_args.kwargs["kv_compute_size"], 256)
+    self.assertTrue(mock_zero_tim.call_args.kwargs["decode_only"])
+    self.assertTrue(mock_zero_tim.call_args.kwargs["is_zero_tim"])
+
+  def test_tpu_backend_omits_decode_only_for_legacy_tokamax(self):
+    called = []
+
+    def _legacy_rpa(
+        q,
+        k,
+        v,
+        kv_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        *,
+        use_causal_mask=True,
+        sm_scale=1.0,
+        sliding_window=None,
+        soft_cap=None,
+        out_dtype=None,
+        mask_value=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        skip_kv_update=False,
+        implementation=None,
+    ):
+      del (
+          k,
+          v,
+          kv_lens,
+          page_indices,
+          cu_q_lens,
+          distribution,
+          use_causal_mask,
+          sm_scale,
+          sliding_window,
+          soft_cap,
+          mask_value,
+          q_scale,
+          k_scale,
+          v_scale,
+          skip_kv_update,
+          implementation,
+      )
+      called.append(out_dtype)
+      return q, kv_cache
+
+    fake_tokamax = mock.MagicMock()
+    fake_tokamax.ops.ragged_paged_attention = _legacy_rpa
+    with mock.patch.dict(
+        "sys.modules",
+        {"tokamax": fake_tokamax, "tokamax.ops": fake_tokamax.ops},
+    ):
+      q = jnp.zeros((2, 4, 8), dtype=jnp.float32)
+      kv = jnp.zeros((2, 2, 8), dtype=jnp.float32)
+      cache = jnp.zeros((1, 4, 2, 2, 8), dtype=jnp.float32)
+      out, _ = paged_attention._paged_attention(
+          q,
+          kv,
+          kv,
+          cache,
+          jnp.array([2], dtype=jnp.int32),
+          jnp.array([0], dtype=jnp.int32),
+          jnp.array([0, 2], dtype=jnp.int32),
+          jnp.array([0, 0, 1], dtype=jnp.int32),
+          decode_only=True,
+          max_q_len=2,
+          backend="tpu",
+          use_causal_mask=True,
+          update_kv_cache=True,
+          sm_scale=1.0,
+          sliding_window=None,
+          soft_cap=None,
+          out_dtype=None,
+          mask_value=None,
+          q_scale=None,
+          k_scale=None,
+          v_scale=None,
+      )
+    self.assertEqual(called, [None])
+    self.assertEqual(out.shape, q.shape)
 
 
 if __name__ == "__main__":
