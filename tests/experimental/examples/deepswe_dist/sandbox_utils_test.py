@@ -410,11 +410,6 @@ class FakeAgentSandboxRLModule:
   ClusterConfig = FakeClusterConfig  # pylint: disable=invalid-name
   SandboxFleet = FakeSandboxFleet  # pylint: disable=invalid-name
   LookaheadWarmer = FakeLookaheadWarmer  # pylint: disable=invalid-name
-  make_rewriter = staticmethod(
-      lambda *, registry, project, repo: (
-          lambda img: f"{registry}/{project}/{repo}/{img}"
-      )
-  )
   to_tasks = staticmethod(_fake_to_tasks)
   reap = staticmethod(lambda **kw: {})
   constants = FakeConstantsModule
@@ -1340,31 +1335,29 @@ class SandboxUtilsTest(parameterized.TestCase):
         }],
     )
 
-  def test_get_image_rewrite_fn_uses_make_rewriter_and_pull_policy_default(
+  def test_get_image_rewrite_fn_flattens_prefix_and_pull_policy_default(
       self,
   ):
     with mock.patch.dict("os.environ", {}, clear=True):
       self.assertEqual(
           openhands_template.get_image_pull_policy(), "IfNotPresent"
       )
-    sentinel_rewriter = lambda img: f"rewritten:{img}"
-    with (
-        mock.patch.dict(
-            "os.environ",
-            {"IMAGE_REWRITE_PREFIX": "us-docker.pkg.dev/proj/repo/"},
-            clear=False,
-        ),
-        mock.patch.object(
-            FakeAgentSandboxRLModule,
-            "make_rewriter",
-            return_value=sentinel_rewriter,
-        ) as mock_make_rewriter,
+    with mock.patch.dict(
+        "os.environ",
+        {"IMAGE_REWRITE_PREFIX": "us-docker.pkg.dev/proj/repo/"},
+        clear=False,
     ):
       fn = sandbox_utils.get_image_rewrite_fn()
-      mock_make_rewriter.assert_called_once_with(
-          registry="us-docker.pkg.dev", project="proj", repo="repo"
+      self.assertIsNotNone(fn)
+      assert fn is not None
+      self.assertEqual(
+          fn("namanjain12/pillow_final:abc123"),
+          "us-docker.pkg.dev/proj/repo/pillow_final:abc123",
       )
-      self.assertIs(fn, sentinel_rewriter)
+      self.assertEqual(
+          fn("docker.io/namanjain12/numpy_final:def456"),
+          "us-docker.pkg.dev/proj/repo/numpy_final:def456",
+      )
 
   @absltest.skipIf(deepswe is None, "r2egym is not installed")
   def test_deepswe_env_releases_handle_on_post_acquire_setup_failure(self):

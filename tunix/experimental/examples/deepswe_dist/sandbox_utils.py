@@ -376,11 +376,6 @@ def get_image_rewrite_fn(
   clean_prefix = prefix.strip().rstrip("/")
   if not clean_prefix:
     return None
-  parts = clean_prefix.split("/")
-  if len(parts) == 3:
-    from agent_sandbox_rl import make_rewriter  # pyrefly: ignore[missing-import]
-
-    return make_rewriter(registry=parts[0], project=parts[1], repo=parts[2])
   return lambda img: f"{clean_prefix}/{img.split('/')[-1]}"
 
 
