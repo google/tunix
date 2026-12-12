@@ -1,0 +1,118 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Frozen Qwen3-8B OPD teacher for `k8s_launcher.sh`: vLLM on one GKE TPU v5p
+# `2x2x1` host (TP=4), behind the Service `opd-teacher` on port 8000.
+# Deploy it in the namespace of the training run
+# (`cluster_config.k8s.namespace`), before `k8s_launcher.sh`:
+#
+#   kubectl apply -n <namespace> -f tunix/examples/rl/opd/k8s_teacher.yaml
+#
+# Wait until the `opd-teacher` pod is Ready (serving `/health` on port 8000)
+# before starting the training run.
+apiVersion: v1
+kind: Service
+metadata:
+  name: opd-teacher
+spec:
+  selector:
+    app: opd-teacher
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: opd-teacher
+spec:
+  failurePolicy:
+    maxRestarts: 0
+  replicatedJobs:
+    - name: teacher
+      replicas: 1
+      template:
+        spec:
+          backoffLimit: 0
+          completionMode: Indexed
+          completions: 1
+          parallelism: 1
+          template:
+            metadata:
+              labels:
+                app: opd-teacher
+            spec:
+              automountServiceAccountToken: false
+              restartPolicy: Never
+              securityContext:
+                seccompProfile:
+                  type: RuntimeDefault
+              nodeSelector:
+                cloud.google.com/gke-tpu-accelerator: tpu-v5p-slice
+                cloud.google.com/gke-tpu-topology: 2x2x1
+              containers:
+                - name: teacher
+                  image: vllm/vllm-tpu:nightly-20261110-02e570d-52e8596
+                  ports:
+                    - containerPort: 8000
+                  env:
+                    - name: MODEL_ID
+                      value: Qwen/Qwen3-8B
+                    - name: HF_HOME
+                      value: /models/hf
+                    - name: JAX_COMPILATION_CACHE_DIR
+                      value: /models/jax_cache
+                  command:
+                    - bash
+                    - -c
+                    - |
+                      set -euo pipefail
+                      exec vllm serve "${MODEL_ID}" \
+                        --dtype bfloat16 \
+                        --tensor-parallel-size 4 \
+                        --max-model-len 8192 \
+                        --host 0.0.0.0 \
+                        --port 8000
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: 8000
+                    initialDelaySeconds: 30
+                    periodSeconds: 10
+                  resources:
+                    requests:
+                      google.com/tpu: "4"
+                      memory: 200Gi
+                    limits:
+                      google.com/tpu: "4"
+                      memory: 320Gi
+                  securityContext:
+                    allowPrivilegeEscalation: false
+                    capabilities:
+                      drop:
+                        - ALL
+                  volumeMounts:
+                    - name: models
+                      mountPath: /models
+                    - name: dshm
+                      mountPath: /dev/shm
+              volumes:
+                - name: models
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: 150Gi
+                - name: dshm
+                  emptyDir:
+                    medium: Memory
