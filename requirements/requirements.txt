@@ -1,1 +1,1 @@
-vllm @ git+https://github.com/vllm-project/vllm.git@52e85961814299074f3fbdad2d10ce9db0bd3ec1
+vllm @ git+https://github.com/vllm-project/vllm.git@cbe3a905e9e3ad7ad86a8e91447435aee4d4f2db
