@@ -501,8 +501,8 @@ class TokenSegment:
     routed_experts: `[len(tokens), num_layers, top_k]` raw `int16`/`int32` MoE
       expert ids this span was routed through (`UNSET_ROUTED_EXPERT == -1` where
       unset), so training can replay the routing the rollout actually used.
-      After episode completion, `TrajectoryCollectorEngine` may compact-encode
-      the concatenated episode routing on `TrajectoryItem.routed_experts` via
+      After episode completion, `EpisodeRunner` may compact-encode the
+      concatenated episode routing on `TrajectoryItem.routed_experts` via
       `packing.encode_routed_experts`. None for dense models, spans the model
       did not emit, or when the sampler was not asked to capture routing.
   """

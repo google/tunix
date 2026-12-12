@@ -363,18 +363,18 @@ def _install_trajectory_hooks(recorder, response_reserve):
 
 def _install_dist_policy_version_hook():
   """Exposes the request's policy version to the shared trajectory hooks."""
-  from tunix.rl.rollout.collector import TrajectoryCollectorEngine
+  from tunix.rl.rollout.episode_runner import EpisodeRunner
 
-  original = TrajectoryCollectorEngine.run_episode
+  original = EpisodeRunner.run_episode
 
   @functools.wraps(original)
-  async def run_episode(collector, *args, **kwargs):
-    collector.env.extra_kwargs["benchmark_policy_version"] = (
-        collector.request.target_policy_version
+  async def run_episode(runner, *args, **kwargs):
+    runner.env.extra_kwargs["benchmark_policy_version"] = (
+        runner.request.target_policy_version
     )
-    return await original(collector, *args, **kwargs)
+    return await original(runner, *args, **kwargs)
 
-  TrajectoryCollectorEngine.run_episode = run_episode
+  EpisodeRunner.run_episode = run_episode
 
 
 def install(mode):

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the trajectory collector."""
+"""Tests for `EpisodeRunner`."""
 
 import asyncio
 import dataclasses
@@ -38,7 +38,7 @@ from tunix.rl.common import train_common as rl_common
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import payload_builder
 from tunix.rl.rollout import base_rollout
-from tunix.rl.rollout import collector
+from tunix.rl.rollout import episode_runner
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.rl.rollout import sampler_turn
 from tunix.tests.rl import test_utils as mocks
@@ -148,20 +148,20 @@ class BuildPromptTest(absltest.TestCase):
   def test_chat_messages_are_parsed(self):
     parser = _RecordingParser()
     msgs = [{"role": "user", "content": "hi"}]
-    self.assertEqual(collector._build_prompt(parser, msgs), "PARSED")
+    self.assertEqual(episode_runner._build_prompt(parser, msgs), "PARSED")
     self.assertEqual(parser.calls, [(msgs, True, True)])
 
   def test_string_prompt_passes_through(self):
     parser = _RecordingParser()
-    self.assertEqual(collector._build_prompt(parser, "raw"), "raw")
+    self.assertEqual(episode_runner._build_prompt(parser, "raw"), "raw")
     self.assertEmpty(parser.calls)
 
   def test_no_parser_passes_through(self):
     msgs = [{"role": "user", "content": "hi"}]
-    self.assertIs(collector._build_prompt(None, msgs), msgs)
+    self.assertIs(episode_runner._build_prompt(None, msgs), msgs)
 
 
-class TrajectoryCollectorEngineTest(absltest.TestCase):
+class EpisodeRunnerTest(absltest.TestCase):
 
   def test_max_response_length_extraction(self):
     sampler = _MockSampler()
@@ -174,7 +174,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
         prompt_id="p1",
         max_response_length=512,
     )
-    engine1 = collector.TrajectoryCollectorEngine(
+    engine1 = episode_runner.EpisodeRunner(
         traj_id="t1",
         request=req1,
         sampler=sampler,
@@ -188,7 +188,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
 
     # None when absent
     req2 = datatypes.RolloutRequest(prompt_id="p2")
-    engine2 = collector.TrajectoryCollectorEngine(
+    engine2 = episode_runner.EpisodeRunner(
         traj_id="t2",
         request=req2,
         sampler=sampler,
@@ -207,7 +207,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
     )
     agent = mock.MagicMock()
     agent.name = "agent"
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id="t1",
         request=request,
         sampler=_MockSampler(),
@@ -221,7 +221,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
     )
 
     with mock.patch.object(
-        collector.rl_collect_engine, "TrajectoryCollectEngine"
+        episode_runner.rl_collect_engine, "TrajectoryCollectEngine"
     ) as inner_engine_cls:
       inner_engine_cls.return_value.collect = mock.AsyncMock(return_value={})
       asyncio.run(engine.run_episode())
@@ -232,7 +232,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
   def test_episode_timeout_invalid_raises_value_error(self):
     req = datatypes.RolloutRequest(prompt_id="p1")
     with self.assertRaises(ValueError):
-      collector.TrajectoryCollectorEngine(
+      episode_runner.EpisodeRunner(
           traj_id="t1",
           request=req,
           sampler=_MockSampler(),
@@ -257,7 +257,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
           prompt="What is 2+2?",
           max_response_length=50,
       )
-      engine = collector.TrajectoryCollectorEngine(
+      engine = episode_runner.EpisodeRunner(
           traj_id="t1",
           request=req,
           sampler=sampler,
@@ -280,7 +280,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
 
   def test_run_episode_records_sampled_tokens_per_turn(self):
     async def _run():
-      engine = collector.TrajectoryCollectorEngine(
+      engine = episode_runner.EpisodeRunner(
           traj_id="t1",
           request=datatypes.RolloutRequest(
               prompt_id="p1",
@@ -320,7 +320,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
         return await super().sample(req)
 
     async def _run():
-      engine = collector.TrajectoryCollectorEngine(
+      engine = episode_runner.EpisodeRunner(
           traj_id="t_timeout",
           request=datatypes.RolloutRequest(
               prompt_id="p1",
@@ -346,10 +346,10 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
     self.assertEqual(item.traj["assistant_turn_lengths"], [10])
     self.assertAlmostEqual(item.traj["sampler_time_s"], 0.20)
 
-  def _make_two_turn_collector(
+  def _make_two_turn_runner(
       self, sampler: sampler_lib.Sampler
-  ) -> collector.TrajectoryCollectorEngine:
-    return collector.TrajectoryCollectorEngine(
+  ) -> episode_runner.EpisodeRunner:
+    return episode_runner.EpisodeRunner(
         traj_id="t_paused",
         request=datatypes.RolloutRequest(
             prompt_id="p1",
@@ -383,7 +383,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
     async def _run():
       started = asyncio.Event()
       release = asyncio.Event()
-      engine = self._make_two_turn_collector(
+      engine = self._make_two_turn_runner(
           _GatedSecondTurnSampler(started, release)
       )
       task = asyncio.create_task(engine.run_episode())
@@ -405,7 +405,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
       self,
   ):
     async def _run():
-      engine = self._make_two_turn_collector(
+      engine = self._make_two_turn_runner(
           _MockSampler(token_lengths=[10, 10])
       )
       # Paused before the inner engine exists; the first turn then waits at
@@ -433,7 +433,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
         res.topk_logprobs = -res.topk_token_ids.astype(np.float32)
         return res
 
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id="t1",
         request=datatypes.RolloutRequest(
             prompt_id="p1", prompt="2+2?", max_response_length=50
@@ -463,7 +463,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
       )
       mock_agent = mock.MagicMock()
       mock_agent.name = "test_agent"
-      engine = collector.TrajectoryCollectorEngine(
+      engine = episode_runner.EpisodeRunner(
           traj_id="traj_1",
           request=req,
           sampler=sampler,
@@ -502,7 +502,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
         max_response_length=128,
     )
     def _make_engine():
-      return collector.TrajectoryCollectorEngine(
+      return episode_runner.EpisodeRunner(
           traj_id="traj_mt_sticky",
           request=req,
           sampler=sampler,
@@ -530,7 +530,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
     )
     self.assertEqual(sampler.released_routes, [keys_a[0]])
 
-    # A concurrent collector sharing the same traj_id gets a distinct route_key
+    # A concurrent runner sharing the same traj_id gets a distinct route_key
     # and disjoint per-turn request_ids.
     sampler.sampled_requests.clear()
     sampler.released_routes.clear()
@@ -548,7 +548,7 @@ class TrajectoryCollectorEngineTest(absltest.TestCase):
   def test_run_episode_releases_route_on_sampler_error(self):
     sampler = _MockSampler()
     sampler.sample = mock.AsyncMock(side_effect=RuntimeError("sampler boom"))
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id="traj_err",
         request=datatypes.RolloutRequest(
             prompt="2+2", prompt_id="p_err", max_turns=1, max_response_length=32
@@ -621,14 +621,14 @@ class _FakeInnerEngine:
 
 class RunEpisodeSamplingParamsTest(absltest.TestCase):
 
-  def _make_collector(self, max_tokens_to_generate: int):
+  def _make_runner(self, max_tokens_to_generate: int):
     request = datatypes.RolloutRequest(
         request_id="req_0",
         prompt="What is 2+2?",
         prompt_id="prompt_0",
         group_index=0,
     )
-    return collector.TrajectoryCollectorEngine(
+    return episode_runner.EpisodeRunner(
         traj_id=request.traj_id,
         request=request,
         sampler=_RecordingSampler(),
@@ -649,29 +649,29 @@ class RunEpisodeSamplingParamsTest(absltest.TestCase):
         routed_experts_prompt_start
     )
     with unittest.mock.patch.object(
-        collector.rl_collect_engine,
+        episode_runner.rl_collect_engine,
         "TrajectoryCollectEngine",
         _FakeInnerEngine,
     ):
       asyncio.run(engine.run_episode())
 
   def test_run_episode_uses_config_max_tokens_when_unbounded(self):
-    engine = self._make_collector(max_tokens_to_generate=123)
+    engine = self._make_runner(max_tokens_to_generate=123)
     self._run_with_inner_budget(engine, None)
     self.assertEqual(engine.sampler.seen_max_tokens, [123])
 
   def test_run_episode_uses_inner_budget_below_config_max_tokens(self):
-    engine = self._make_collector(max_tokens_to_generate=123)
+    engine = self._make_runner(max_tokens_to_generate=123)
     self._run_with_inner_budget(engine, 17)
     self.assertEqual(engine.sampler.seen_max_tokens, [17])
 
   def test_run_episode_caps_inner_budget_at_config_max_tokens(self):
-    engine = self._make_collector(max_tokens_to_generate=123)
+    engine = self._make_runner(max_tokens_to_generate=123)
     self._run_with_inner_budget(engine, 500)
     self.assertEqual(engine.sampler.seen_max_tokens, [123])
 
   def test_run_episode_forwards_routed_experts_prompt_start(self):
-    engine = self._make_collector(max_tokens_to_generate=123)
+    engine = self._make_runner(max_tokens_to_generate=123)
     self._run_with_inner_budget(engine, None, routed_experts_prompt_start=5)
     self.assertEqual(engine.sampler.seen_routed_experts_prompt_starts, [5])
 
@@ -695,7 +695,7 @@ class ConvertTrajectoryItemTest(absltest.TestCase):
         ),
         types.SimpleNamespace(info={"guard_blocked": False}),
     ]
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id=request.traj_id,
         request=request,
         sampler=_RecordingSampler(),
@@ -728,7 +728,7 @@ class ConvertTrajectoryItemTest(absltest.TestCase):
         target_policy_version=5,
         metadata={"custom_key": "custom_val"},
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id=request.traj_id,
         request=request,
         sampler=_RecordingSampler(),
@@ -809,7 +809,7 @@ class ConvertTrajectoryItemTest(absltest.TestCase):
         group_index=0,
         target_policy_version=1,
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id=request.traj_id,
         request=request,
         sampler=_RecordingSampler(),
@@ -848,7 +848,7 @@ class ConvertTrajectoryItemTest(absltest.TestCase):
     request = datatypes.RolloutRequest(
         request_id="req", prompt_id="prompt", prompt="p"
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id=request.traj_id,
         request=request,
         sampler=_RecordingSampler(),
@@ -874,7 +874,7 @@ class ConvertTrajectoryItemTest(absltest.TestCase):
         group_index=1,
         target_policy_version=3,
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id=request.traj_id,
         request=request,
         sampler=_RecordingSampler(),
@@ -904,7 +904,7 @@ class ResponseBudgetAnnotationTest(absltest.TestCase):
         prompt_id="p1",
         max_response_length=max_response_length,
     )
-    return collector.TrajectoryCollectorEngine(
+    return episode_runner.EpisodeRunner(
         traj_id="t1",
         request=request,
         sampler=_MockSampler(),
@@ -1016,7 +1016,9 @@ class ResponseBudgetAnnotationTest(absltest.TestCase):
 
     with (
         mock.patch.object(
-            collector.logging, "_get_next_log_count_per_token", return_value=0
+            episode_runner.logging,
+            "_get_next_log_count_per_token",
+            return_value=0,
         ),
         self.assertLogs(level="WARNING") as cm,
     ):
@@ -1036,7 +1038,7 @@ class ResponseBudgetAnnotationTest(absltest.TestCase):
 
       with (
           mock.patch.object(
-              collector.logging,
+              episode_runner.logging,
               "_get_next_log_count_per_token",
               return_value=0,
           ),
@@ -1118,43 +1120,43 @@ class ResponseBudgetAnnotationTest(absltest.TestCase):
 
   def test_response_budget_facts_helper(self):
     self.assertEqual(
-        collector.response_budget_facts([10, 20, 30], 4, {99}),
+        episode_runner.response_budget_facts([10, 20, 30], 4, {99}),
         (3, False),
     )
     self.assertEqual(
-        collector.response_budget_facts([10, 20, 30, 40], 4, {99}),
+        episode_runner.response_budget_facts([10, 20, 30, 40], 4, {99}),
         (4, True),
     )
     self.assertEqual(
-        collector.response_budget_facts([10, 20, 30, 99], 4, {99}),
+        episode_runner.response_budget_facts([10, 20, 30, 99], 4, {99}),
         (4, False),
     )
     self.assertEqual(
-        collector.response_budget_facts(
+        episode_runner.response_budget_facts(
             np.array([1, 2, 3, 151645], dtype=np.int64), 4, {151643, 151645}
         ),
         (4, False),
     )
     self.assertEqual(
-        collector.response_budget_facts([1, 2, 3, 4, 5], 4, {99}),
+        episode_runner.response_budget_facts([1, 2, 3, 4, 5], 4, {99}),
         (4, True),
     )
     self.assertEqual(
-        collector.response_budget_facts([10, 20, 30, 40, 99], 4, {99}),
+        episode_runner.response_budget_facts([10, 20, 30, 40, 99], 4, {99}),
         (4, True),
     )
     self.assertEqual(
-        collector.response_budget_facts([10, 20, 30, 99, 108], 4, {99}),
+        episode_runner.response_budget_facts([10, 20, 30, 99, 108], 4, {99}),
         (4, True),
     )
     self.assertEqual(
-        collector.response_budget_facts([], 4, {99}),
+        episode_runner.response_budget_facts([], 4, {99}),
         (0, False),
     )
     with self.assertRaises(ValueError):
-      collector.response_budget_facts([], 0, {99})
+      episode_runner.response_budget_facts([], 0, {99})
     with self.assertRaises(ValueError):
-      collector.response_budget_facts([1, 2], -1, {99})
+      episode_runner.response_budget_facts([1, 2], -1, {99})
 
   def test_convert_to_trajectory_preserves_routed_experts(self):
     request = datatypes.RolloutRequest(
@@ -1163,7 +1165,7 @@ class ResponseBudgetAnnotationTest(absltest.TestCase):
         prompt_id="prompt_routed",
         group_index=0,
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id=request.traj_id,
         request=request,
         sampler=_RecordingSampler(),
@@ -1240,7 +1242,7 @@ class ResponseBudgetAnnotationTest(absltest.TestCase):
         prompt="q0",
         max_response_length=64,
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id="traj_tito",
         request=req,
         sampler=sampler,
@@ -1322,7 +1324,7 @@ class ResponseBudgetAnnotationTest(absltest.TestCase):
         target_policy_version=2,
         max_response_length=64,
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id="traj_partial",
         request=req,
         sampler=sampler,
@@ -1401,7 +1403,7 @@ class ResponseBudgetAnnotationTest(absltest.TestCase):
         target_policy_version=42,
         max_response_length=64,
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id="traj_arbitrary_start",
         request=req,
         sampler=sampler,
@@ -1426,7 +1428,7 @@ class ResponseBudgetAnnotationTest(absltest.TestCase):
         group_index=0,
         target_policy_version=46,
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id=request.traj_id,
         request=request,
         sampler=_RecordingSampler(),
@@ -1464,7 +1466,7 @@ class ResponseBudgetAnnotationTest(absltest.TestCase):
       )
       mock_agent = mock.MagicMock()
       mock_agent.name = "test_agent"
-      engine = collector.TrajectoryCollectorEngine(
+      engine = episode_runner.EpisodeRunner(
           traj_id="traj_pause",
           request=req,
           sampler=sampler,
@@ -1518,12 +1520,12 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
 
     return _SingleTurnEnv(task={"question": "q0", "answer": "a0"}, max_steps=1)
 
-  def test_collector_init_validates_routed_experts_encode_config(self):
+  def test_runner_init_validates_routed_experts_encode_config(self):
     req = datatypes.RolloutRequest(prompt_id="p0", prompt="hi")
     with self.assertRaisesRegex(
         ValueError, "routed_experts_encode_mode must be one of"
     ):
-      collector.TrajectoryCollectorEngine(
+      episode_runner.EpisodeRunner(
           traj_id="t0",
           request=req,
           sampler=_MockSampler(),
@@ -1539,7 +1541,7 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
       with self.assertRaisesRegex(
           ValueError, "routed_experts_num_experts must be a positive int"
       ):
-        collector.TrajectoryCollectorEngine(
+        episode_runner.EpisodeRunner(
             traj_id="t0",
             request=req,
             sampler=_MockSampler(),
@@ -1581,7 +1583,7 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
     # both on TrajectoryItem.routed_experts and in TrajectoryStore's per-turn
     # prefill_routed_experts.
     store = in_memory_store.InMemoryTrajectoryStore()
-    engine_u8 = collector.TrajectoryCollectorEngine(
+    engine_u8 = episode_runner.EpisodeRunner(
         traj_id="traj_u8",
         request=req,
         sampler=_MockSampler(
@@ -1620,7 +1622,7 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
 
     # 2. Deterministic tier via routed_experts_num_experts=256 encodes into 4D
     # uint10 [T, L, K//4, 5] both in TrajectoryItem and TrajectoryStore.
-    engine_u10 = collector.TrajectoryCollectorEngine(
+    engine_u10 = episode_runner.EpisodeRunner(
         traj_id="traj_u10",
         request=req,
         sampler=_MockSampler(
@@ -1660,7 +1662,7 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
     )
 
     # 3. Explicit mode="int16" preserves 3D int16.
-    engine_i16 = collector.TrajectoryCollectorEngine(
+    engine_i16 = episode_runner.EpisodeRunner(
         traj_id="traj_i16",
         request=req,
         sampler=_MockSampler(
@@ -1722,7 +1724,7 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
               group_index=g_idx,
               max_response_length=16,
           )
-          engine = collector.TrajectoryCollectorEngine(
+          engine = episode_runner.EpisodeRunner(
               traj_id=f"traj_g{g_idx}",
               request=req,
               sampler=_MockSampler(
@@ -1877,7 +1879,7 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
     with file_store.FileTrajectoryStore(
         self.create_tempdir().full_path
     ) as store:
-      engine = collector.TrajectoryCollectorEngine(
+      engine = episode_runner.EpisodeRunner(
           traj_id="traj_bin",
           request=req,
           sampler=_MockSampler(token_lengths=[3]),
@@ -1970,7 +1972,7 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
           group_index=0,
           max_response_length=512,
       )
-      engine = collector.TrajectoryCollectorEngine(
+      engine = episode_runner.EpisodeRunner(
           traj_id=traj_id,
           request=req,
           sampler=_MultiTurnRoutedSampler(asst_lengths, routed_turns),
@@ -2357,7 +2359,7 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
             routed_experts=np.zeros((14, 2, 4), dtype=np.int16),
         )
 
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id="traj_overlong_prompt",
         request=datatypes.RolloutRequest(
             prompt="overlong",
@@ -2379,7 +2381,7 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
     self.assertEqual(sample_calls, 1)
 
 
-class RolloutCollectorOtelEventsTest(absltest.TestCase):
+class EpisodeRunnerOtelEventsTest(absltest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -2408,7 +2410,7 @@ class RolloutCollectorOtelEventsTest(absltest.TestCase):
     env = _MultiStepEnv(task={"question": "q0", "answer": "a0"}, max_steps=2)
     env.final_reward_fn = lambda: 1.0
     policy_versions = iter([3, 4])
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id="traj_turn_test",
         request=datatypes.RolloutRequest(
             prompt="hello",
@@ -2512,7 +2514,7 @@ class RolloutCollectorOtelEventsTest(absltest.TestCase):
         tracking_id="traj_err_resp",
         parent_tracking_ids=["p_err_resp"],
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id="traj_err_resp",
         request=datatypes.RolloutRequest(
             prompt="hello",
@@ -2584,7 +2586,7 @@ class RolloutCollectorOtelEventsTest(absltest.TestCase):
     )
 
     # Normal episode completes cleanly even when every OTel emission raises.
-    ok_engine = collector.TrajectoryCollectorEngine(
+    ok_engine = episode_runner.EpisodeRunner(
         traj_id="traj_emit_fail",
         request=req,
         sampler=_MockSampler(),
@@ -2607,7 +2609,7 @@ class RolloutCollectorOtelEventsTest(absltest.TestCase):
         raise RuntimeError("real env error")
 
     # Sampler exception is not masked by `sample_done` processor failure.
-    failing_engine = collector.TrajectoryCollectorEngine(
+    failing_engine = episode_runner.EpisodeRunner(
         traj_id="traj_emit_fail_exc",
         request=req,
         sampler=_RaisingSampler(),
@@ -2632,7 +2634,7 @@ class RolloutCollectorOtelEventsTest(absltest.TestCase):
         tracking_id="traj_err_exc",
         parent_tracking_ids=["p_err_exc"],
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id="traj_err_exc",
         request=datatypes.RolloutRequest(
             prompt="hello",
@@ -2668,7 +2670,7 @@ class RolloutCollectorOtelEventsTest(absltest.TestCase):
         tracking_id="traj_default_logger",
         parent_tracking_ids=["p_default"],
     )
-    engine = collector.TrajectoryCollectorEngine(
+    engine = episode_runner.EpisodeRunner(
         traj_id="traj_default_logger",
         request=datatypes.RolloutRequest(
             prompt="hello",
@@ -2689,7 +2691,7 @@ class RolloutCollectorOtelEventsTest(absltest.TestCase):
     self.assertEmpty(self.exporter.get_finished_logs())
 
 
-class CollectorInflightPhaseTest(absltest.TestCase):
+class EpisodeRunnerInflightPhaseTest(absltest.TestCase):
 
   def _make_gated_sampler(
       self,
@@ -2774,7 +2776,7 @@ class CollectorInflightPhaseTest(absltest.TestCase):
     async def _run():
       sample_entered.extend([asyncio.Event(), asyncio.Event()])
       sample_release.extend([asyncio.Event(), asyncio.Event()])
-      engine = collector.TrajectoryCollectorEngine(
+      engine = episode_runner.EpisodeRunner(
           traj_id="traj_phase_transitions",
           request=datatypes.RolloutRequest(
               prompt="solve",
@@ -2845,7 +2847,7 @@ class CollectorInflightPhaseTest(absltest.TestCase):
           observed_phases.append(failing_engine.inflight_phase)
           raise RuntimeError("sampler failed")
 
-      failing_engine = collector.TrajectoryCollectorEngine(
+      failing_engine = episode_runner.EpisodeRunner(
           traj_id="traj_fail_phase",
           request=datatypes.RolloutRequest(
               prompt="fail", prompt_id="p_fail", max_turns=1
@@ -2872,7 +2874,7 @@ class CollectorInflightPhaseTest(absltest.TestCase):
           entered_decode.set()
           await asyncio.Future()
 
-      cancel_decode_engine = collector.TrajectoryCollectorEngine(
+      cancel_decode_engine = episode_runner.EpisodeRunner(
           traj_id="traj_cancel_decode",
           request=datatypes.RolloutRequest(
               prompt="cancel", prompt_id="p_cancel_decode", max_turns=1
@@ -2893,7 +2895,7 @@ class CollectorInflightPhaseTest(absltest.TestCase):
       self.assertEqual(cancel_decode_engine.inflight_phase, "env")
 
       # 3. Cancellation while blocked in paused restores env.
-      cancel_pause_engine = collector.TrajectoryCollectorEngine(
+      cancel_pause_engine = episode_runner.EpisodeRunner(
           traj_id="traj_cancel_pause",
           request=datatypes.RolloutRequest(
               prompt="pause", prompt_id="p_cancel_pause", max_turns=1
@@ -2947,7 +2949,7 @@ class CollectorInflightPhaseTest(absltest.TestCase):
     async def _run():
       sample_entered.extend([asyncio.Event(), asyncio.Event()])
       sample_release.extend([asyncio.Event(), asyncio.Event()])
-      engine = collector.TrajectoryCollectorEngine(
+      engine = episode_runner.EpisodeRunner(
           traj_id="traj_pause_during_decode",
           request=datatypes.RolloutRequest(
               prompt="solve",
@@ -2965,7 +2967,7 @@ class CollectorInflightPhaseTest(absltest.TestCase):
       task = asyncio.create_task(engine.run_episode())
       try:
         # Pause arrives while turn 1 is mid-sample (e.g. partial-rollout
-        # weight sync). Phase stays `sampling` at the collector level;
+        # weight sync). Phase stays `sampling` at the runner level;
         # RolloutManager counts it as `paused` while the sampler is frozen.
         await asyncio.wait_for(sample_entered[0].wait(), timeout=5.0)
         self.assertEqual(engine.inflight_phase, "sampling")
@@ -2974,7 +2976,7 @@ class CollectorInflightPhaseTest(absltest.TestCase):
         self.assertEqual(engine.inflight_phase, "sampling")
 
         # Once turn 1 finishes sampling and env.step() completes, turn 2 parks
-        # at the collector's turn-boundary pause gate.
+        # at the runner's turn-boundary pause gate.
         sample_release[0].set()
         await mocks.wait_until(lambda: engine.inflight_phase == "paused")
         self.assertFalse(sample_entered[1].is_set())
@@ -3010,7 +3012,7 @@ class CollectorInflightPhaseTest(absltest.TestCase):
       sample_entered = [asyncio.Event()]
       sample_release = [asyncio.Event()]
       sample_release[0].set()
-      engine = collector.TrajectoryCollectorEngine(
+      engine = episode_runner.EpisodeRunner(
           traj_id="traj_no_pause_blip",
           request=datatypes.RolloutRequest(
               prompt="solve", prompt_id="p_no_blip", max_turns=1

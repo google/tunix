@@ -25,7 +25,7 @@ import numpy as np
 from tunix.rl.common import datatypes
 from tunix.rl.infra.worker import rollout_worker
 from tunix.rl.infra.worker import staging_buffer as sb_lib
-from tunix.rl.rollout import collector as collector_lib
+from tunix.rl.rollout import episode_runner as episode_runner_lib
 from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.tests.rl import test_utils
@@ -196,8 +196,8 @@ class RegisteredEnvMetadataTest(unittest.IsolatedAsyncioTestCase):
     )
 
     with mock.patch.object(
-        manager_lib.collector_lib,
-        "TrajectoryCollectorEngine",
+        manager_lib.episode_runner_lib,
+        "EpisodeRunner",
         _NoopCollector,
     ):
       await manager.generate(request)
@@ -243,8 +243,8 @@ class RegisteredEnvMetadataTest(unittest.IsolatedAsyncioTestCase):
     )
 
     with mock.patch.object(
-        manager_lib.collector_lib,
-        "TrajectoryCollectorEngine",
+        manager_lib.episode_runner_lib,
+        "EpisodeRunner",
         _NoopCollector,
     ):
       await manager.generate(request)
@@ -287,8 +287,8 @@ class RegisteredEnvMetadataTest(unittest.IsolatedAsyncioTestCase):
 
     with (
         mock.patch.object(
-            manager_lib.collector_lib,
-            "TrajectoryCollectorEngine",
+            manager_lib.episode_runner_lib,
+            "EpisodeRunner",
             _FailingCollector,
         ),
         self.assertLogs(level="ERROR") as logs,
@@ -434,7 +434,7 @@ class AgentConfigTest(unittest.IsolatedAsyncioTestCase):
 
     expected_item = datatypes.TrajectoryItem(prompt_id="p0")
     with mock.patch.object(
-        manager_lib.collector_lib, "TrajectoryCollectorEngine"
+        manager_lib.episode_runner_lib, "EpisodeRunner"
     ) as collector_cls:
       collector = collector_cls.return_value
       collector.traj_id = request.traj_id
@@ -470,7 +470,7 @@ class AgentConfigTest(unittest.IsolatedAsyncioTestCase):
 
     expected_item = datatypes.TrajectoryItem(prompt_id="p0")
     with mock.patch.object(
-        manager_lib.collector_lib, "TrajectoryCollectorEngine"
+        manager_lib.episode_runner_lib, "EpisodeRunner"
     ) as collector_cls:
       collector = collector_cls.return_value
       collector.traj_id = request.traj_id
@@ -498,7 +498,7 @@ class AgentConfigTest(unittest.IsolatedAsyncioTestCase):
     request = datatypes.RolloutRequest(prompt="prompt", prompt_id="p0")
 
     with mock.patch.object(
-        manager_lib.collector_lib, "TrajectoryCollectorEngine"
+        manager_lib.episode_runner_lib, "EpisodeRunner"
     ) as collector_cls:
       collector = collector_cls.return_value
       collector.traj_id = request.traj_id
@@ -525,7 +525,7 @@ class AgentConfigTest(unittest.IsolatedAsyncioTestCase):
     request = datatypes.RolloutRequest(prompt="prompt", prompt_id="p0")
 
     with mock.patch.object(
-        manager_lib.collector_lib, "TrajectoryCollectorEngine"
+        manager_lib.episode_runner_lib, "EpisodeRunner"
     ) as collector_cls:
       collector = collector_cls.return_value
       collector.traj_id = request.traj_id
@@ -560,7 +560,7 @@ class AgentConfigTest(unittest.IsolatedAsyncioTestCase):
     )
 
     with mock.patch.object(
-        manager_lib.collector_lib, "TrajectoryCollectorEngine"
+        manager_lib.episode_runner_lib, "EpisodeRunner"
     ) as collector_cls:
       collector = collector_cls.return_value
       collector.traj_id = request.traj_id
@@ -724,8 +724,8 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
         target_policy_version=0,
     )
     with mock.patch.object(
-        manager_lib.collector_lib,
-        "TrajectoryCollectorEngine",
+        manager_lib.episode_runner_lib,
+        "EpisodeRunner",
         _RecordingCollector,
     ):
       gen_task = asyncio.create_task(manager.generate(req))
@@ -776,8 +776,8 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
         )
 
     with mock.patch.object(
-        manager_lib.collector_lib,
-        "TrajectoryCollectorEngine",
+        manager_lib.episode_runner_lib,
+        "EpisodeRunner",
         _SlowTurnCollector,
     ):
       gen_task = asyncio.create_task(
@@ -843,8 +843,8 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
         )
 
     with mock.patch.object(
-        manager_lib.collector_lib,
-        "TrajectoryCollectorEngine",
+        manager_lib.episode_runner_lib,
+        "EpisodeRunner",
         _StitchedSingleTurnCollector,
     ):
       gen_task = asyncio.create_task(
@@ -901,8 +901,8 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
         )
 
     with mock.patch.object(
-        manager_lib.collector_lib,
-        "TrajectoryCollectorEngine",
+        manager_lib.episode_runner_lib,
+        "EpisodeRunner",
         _MultiTurnCollector,
     ):
       gen_task = asyncio.create_task(
@@ -966,7 +966,7 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
         # Environment step in progress when weight sync begins
         in_env_step.set()
         await release_env_step.wait()
-        # Turn 2 must block on collector._unpaused until post_weight_sync
+        # Turn 2 must block on the runner's pause gate until post_weight_sync
         await self._model_call([{"role": "user", "content": "q2"}])
         self._policy_versions.append(self.policy_version)
         return {
@@ -987,11 +987,11 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
     )
 
     with mock.patch.object(
-        manager_lib.collector_lib.rl_collect_engine,
+        manager_lib.episode_runner_lib.rl_collect_engine,
         "TrajectoryCollectEngine",
         _FakeInnerCollectEngine,
     ), mock.patch.object(
-        manager_lib.collector_lib,
+        manager_lib.episode_runner_lib,
         "_build_prompt",
         return_value=[1, 2],
     ):
@@ -1008,8 +1008,8 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
       await asyncio.wait_for(manager.pre_weight_sync(_sync_req()), timeout=0.5)
       self.assertEqual(sampler.pause_calls, [("keep", False)])
 
-      # Let env.step() finish while still in SYNCING; Turn 2 must park at
-      # collector._unpaused before calling sampler.sample().
+      # Let env.step() finish while still in SYNCING; Turn 2 must park at the
+      # runner's pause gate before calling sampler.sample().
       release_env_step.set()
       await asyncio.sleep(0.02)
       self.assertFalse(turn2_called_sampler.is_set())
@@ -1091,8 +1091,8 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
         )
 
       with mock.patch.object(
-          manager_lib.collector_lib,
-          "TrajectoryCollectorEngine",
+          manager_lib.episode_runner_lib,
+          "EpisodeRunner",
           _StragglerCollector,
       ):
         tasks = [asyncio.create_task(manager.generate(r)) for r in requests]
@@ -1179,8 +1179,8 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
         captured_kwargs.update(kwargs)
 
     with mock.patch.object(
-        manager_lib.collector_lib,
-        "TrajectoryCollectorEngine",
+        manager_lib.episode_runner_lib,
+        "EpisodeRunner",
         _CapturingCollector,
     ):
       await manager.generate(
@@ -1357,8 +1357,8 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
     await mgr.pre_weight_sync(_sync_req())  # Close admission (SYNCING).
 
     with mock.patch.object(
-        manager_lib.collector_lib,
-        "TrajectoryCollectorEngine",
+        manager_lib.episode_runner_lib,
+        "EpisodeRunner",
         _OrderRecordingCollector,
     ):
       t_first = asyncio.create_task(
@@ -1428,8 +1428,8 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
 
     mgr, buf = self._make_staged_manager(max_bytes=640)
     with mock.patch.object(
-        manager_lib.collector_lib,
-        "TrajectoryCollectorEngine",
+        manager_lib.episode_runner_lib,
+        "EpisodeRunner",
         _ZeroMaskCollector,
     ):
       item = await mgr.generate(
@@ -1721,7 +1721,7 @@ class InflightPhaseCountsTest(unittest.IsolatedAsyncioTestCase):
   async def test_unknown_collector_phase_raises_key_error(self):
     async with self._running_decode_and_env() as ctx:
       with mock.patch.object(
-          collector_lib.TrajectoryCollectorEngine,
+          episode_runner_lib.EpisodeRunner,
           "inflight_phase",
           new_callable=mock.PropertyMock,
           return_value="bogus_phase",

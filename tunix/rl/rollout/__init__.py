@@ -15,9 +15,9 @@
 """Tunix RL rollout package.
 
 Holds the rollout engines (`base_rollout`, `vanilla_rollout`, `vllm_rollout`)
-and the distributed rollout stack: the rollout manager, the trajectory
-collector, and the samplers. The package-level names below resolve lazily on
-first access, so importing `tunix.rl.rollout` does not load JAX or Flax.
+and the distributed rollout stack: the rollout manager, the episode runner,
+and the samplers. The package-level names below resolve lazily on first
+access, so importing `tunix.rl.rollout` does not load JAX or Flax.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from typing import Any, Final, TYPE_CHECKING
 if TYPE_CHECKING:
   # pylint: disable=g-importing-member, g-import-not-at-top
   from tunix.rl.common.datatypes import RolloutRequest
-  from tunix.rl.rollout.collector import TrajectoryCollectorEngine
+  from tunix.rl.rollout.episode_runner import EpisodeRunner
   from tunix.rl.rollout.inprocess_vllm_sampler import InprocessVllmSampler
   from tunix.rl.rollout.manager import RolloutManager
   from tunix.rl.rollout.sampler import Sampler
@@ -41,9 +41,9 @@ if TYPE_CHECKING:
 
 _LAZY_EXPORTS: Final[Mapping[str, tuple[str, str]]] = {
     "RolloutRequest": ("tunix.rl.common.datatypes", "RolloutRequest"),
-    "TrajectoryCollectorEngine": (
-        "tunix.rl.rollout.collector",
-        "TrajectoryCollectorEngine",
+    "EpisodeRunner": (
+        "tunix.rl.rollout.episode_runner",
+        "EpisodeRunner",
     ),
     "InprocessVllmSampler": (
         "tunix.rl.rollout.inprocess_vllm_sampler",

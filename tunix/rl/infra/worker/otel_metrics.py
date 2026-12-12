@@ -903,7 +903,7 @@ class RolloutWorkerOtelMetrics:
     """Records prompt and completion token histograms from a trajectory."""
     # Prefer `prompt_length` (matching
     # `payload_builder._extract_tokens_and_masks` and
-    # `converter.compute_final_metrics`): `collector.py` stores placeholder
+    # `converter.compute_final_metrics`): `episode_runner.py` stores placeholder
     # `prompt_tokens=[0]` with `prompt_length=0` when the sampler echoes no
     # prompt, while `TrajectoryCollectEngine._reset()` seeds `prompt_tokens=[]`
     # when tokenization never ran.

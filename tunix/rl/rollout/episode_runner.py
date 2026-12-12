@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Trajectory Collector Engine wrapping TrajectoryCollectEngine with pause/resume/cancel control."""
+"""Runs one episode for `RolloutManager`.
+
+Adapts `Sampler` + `RolloutRequest` + `RolloutConfig` to a
+`TrajectoryCollectEngine` call and returns a `TrajectoryItem`.
+"""
 
 import contextlib
 import time
@@ -81,8 +85,14 @@ def response_budget_facts(
   return min(raw_length, max_response_length), clipped
 
 
-class TrajectoryCollectorEngine:
-  """Wrapper around TrajectoryCollectEngine providing lifecycle controls and Trajectory conversion."""
+class EpisodeRunner:
+  """Runs one rollout episode by wrapping a `TrajectoryCollectEngine`.
+
+  `TrajectoryCollectEngine` owns the agent-environment loop. This class builds
+  one per episode, feeds it a `model_call` backed by the `Sampler`, adds the
+  pause/resume/cancel controls and OTel events `RolloutManager` needs, and
+  converts the Token-mode result into a `TrajectoryItem`.
+  """
 
   def __init__(
       self,
@@ -107,7 +117,7 @@ class TrajectoryCollectorEngine:
         or chat_parser is None
     ):
       raise ValueError(
-          "TrajectoryCollectorEngine requires valid sampler, env_client, agent,"
+          "EpisodeRunner requires valid sampler, env_client, agent,"
           " tokenizer, and chat_parser arguments (none can be None)."
       )
     self.traj_id = traj_id
@@ -130,7 +140,7 @@ class TrajectoryCollectorEngine:
         target_policy_version=request.target_policy_version,
         policy_version_fn=policy_version_fn,
         partial_rollout=config.partial_rollout,
-        # Scope route_key per collector instance (matching
+        # Scope route_key per runner instance (matching
         # RolloutManager.slot_key) so concurrent duplicate-traj_id episodes
         # never share or unpin each other.
         route_key=f"{traj_id}#{id(self):x}",
@@ -179,7 +189,7 @@ class TrajectoryCollectorEngine:
 
   @property
   def inflight_phase(self) -> otel_registry.RolloutInflightPhase:
-    """Returns the collector-level phase; see `ROLLOUT_REQUESTS_INFLIGHT_SPEC`.
+    """Returns the runner-level phase; see `ROLLOUT_REQUESTS_INFLIGHT_SPEC`.
 
     `RolloutManager.inflight_phase_counts()` reclassifies `"sampling"` as
     `"paused"` while `partial_rollout` weight sync freezes the sampler in place.
@@ -357,7 +367,7 @@ class TrajectoryCollectorEngine:
 
     if not self.agent or not self.env:
       raise RuntimeError(
-          "RolloutCollector requires valid registered agent and env instances"
+          "EpisodeRunner requires valid registered agent and env instances"
           " to run an episode."
       )
     inner_engine = rl_collect_engine.TrajectoryCollectEngine(

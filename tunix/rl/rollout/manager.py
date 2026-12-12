@@ -32,7 +32,7 @@ from tunix.rl.common import timeouts as timeouts_lib
 from tunix.rl.infra.worker import staging_buffer as staging_buffer_lib
 from tunix.rl.infra.worker import traffic_controller as traffic_controller_lib
 from tunix.rl.rollout import base_rollout
-from tunix.rl.rollout import collector as collector_lib
+from tunix.rl.rollout import episode_runner as episode_runner_lib
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.trajectory import base_store as store
 from tunix.trajectory import trajectory as trajectory_lib
@@ -46,8 +46,8 @@ TrajectoryOrError = Union[
 class RolloutManager:
   """Internal trajectory and concurrency control core of RolloutWorker.
 
-  Manages active TrajectoryCollectorEngine tasks, out-of-order completion
-  streaming, and straggler KV-cache migration across SamplerServer slices.
+  Manages active EpisodeRunner tasks, out-of-order completion streaming, and
+  straggler KV-cache migration across SamplerServer slices.
   """
 
   def __init__(
@@ -118,9 +118,7 @@ class RolloutManager:
     # snapshots (`inflight_phase_counts`) keeps background OpenTelemetry gauge
     # scrapes safe without locking same-thread read-only checks.
     self._collectors_lock = threading.Lock()
-    self._active_collectors: Dict[
-        str, collector_lib.TrajectoryCollectorEngine
-    ] = {}
+    self._active_collectors: Dict[str, episode_runner_lib.EpisodeRunner] = {}
     self._active_tasks: Dict[str, asyncio.Task[Any]] = {}
     self._traffic_inst = None
 
@@ -187,7 +185,7 @@ class RolloutManager:
   def _on_episode_task_done(
       self,
       slot_key: str,
-      collector: collector_lib.TrajectoryCollectorEngine,
+      collector: episode_runner_lib.EpisodeRunner,
       reservation: staging_buffer_lib.StagingReservation | None,
       future: asyncio.Future[TrajectoryOrError],
       done_task: asyncio.Task[Any],
@@ -269,8 +267,8 @@ class RolloutManager:
 
   def _build_collector(
       self, traj_id: str, request: datatypes.RolloutRequest
-  ) -> collector_lib.TrajectoryCollectorEngine:
-    """Instantiates environment, agent, and `TrajectoryCollectorEngine`."""
+  ) -> episode_runner_lib.EpisodeRunner:
+    """Instantiates environment, agent, and `EpisodeRunner`."""
     env_config = dict(self.env_config)
     env_config.update(request.metadata.get("env_config", {}))
     env_config.setdefault("group_index", request.group_index)
@@ -279,7 +277,7 @@ class RolloutManager:
     agent = self.agent_factory(
         **request.metadata.get("agent_config", self.agent_config)
     )
-    return collector_lib.TrajectoryCollectorEngine(
+    return episode_runner_lib.EpisodeRunner(
         traj_id=traj_id,
         request=request,
         sampler=self.sampler,
@@ -322,7 +320,7 @@ class RolloutManager:
         lineage_ctx = lineage.extract_lineage(request.metadata)
         if lineage_ctx is not None:
           self._events.emit(
-              collector_lib.EPISODE_EVENT_COMPONENT,
+              episode_runner_lib.EPISODE_EVENT_COMPONENT,
               "start",
               lineage_ctx=lineage_ctx,
               attributes={"policy_version": int(request.target_policy_version)},
@@ -398,7 +396,7 @@ class RolloutManager:
       requests: datatypes.RolloutRequest | Sequence[datatypes.RolloutRequest],
       on_complete: Optional[Callable[[TrajectoryOrError], None]] = None,
   ) -> TrajectoryOrError | Sequence[TrajectoryOrError]:
-    """Dispatches 1 or N requests concurrently to the internal Collector Engine pool."""
+    """Dispatches 1 or N requests concurrently to the internal EpisodeRunner pool."""
     if isinstance(requests, datatypes.RolloutRequest):
       return await self._generate_one(requests, on_complete=on_complete)
     tasks = [
@@ -419,7 +417,7 @@ class RolloutManager:
 
   async def _run_and_enqueue(
       self,
-      collector: collector_lib.TrajectoryCollectorEngine,
+      collector: episode_runner_lib.EpisodeRunner,
       request: datatypes.RolloutRequest,
       reservation: staging_buffer_lib.StagingReservation | None,
       resolve_cb: Callable[[TrajectoryOrError], None],

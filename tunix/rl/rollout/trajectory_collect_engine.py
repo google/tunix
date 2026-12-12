@@ -89,6 +89,10 @@ class TrajectoryCollectEngine:
   The engine implements the standard RL rollout pattern: reset → step* → final
   reward computation → return calculation, while providing flexible callback
   integration for custom model calls and reward functions.
+
+  Agentic learners drive this engine directly with their own `model_call`. The
+  distributed rollout stack wraps it in `episode_runner.EpisodeRunner`, which
+  adapts a `Sampler` to `model_call` and adds pause/resume/cancel controls.
   """
 
   def __init__(

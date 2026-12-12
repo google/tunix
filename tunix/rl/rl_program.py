@@ -187,8 +187,8 @@ def _generation_metrics(
   per group, not per rollout, so a short group still weighs the same as a full
   one. Max and min are unaffected by grouping.
 
-  `clipped` / `raw_length` come from the collector, which derives them with
-  `collector.response_budget_facts` and records them on
+  `clipped` / `raw_length` come from `EpisodeRunner`, which derives them with
+  `episode_runner.response_budget_facts` and records them on
   `TrajectoryItem.metadata`, because only the producer knows the budget a
   rollout was held to -- `DistributedRLEngine` lets a dataset item override
   `max_response_length`. Raw length counts env and tool tokens, per the

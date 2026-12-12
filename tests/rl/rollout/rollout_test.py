@@ -23,7 +23,7 @@ from tunix.rl.common import datatypes
 from tunix.rl.infra.worker import remote_execution
 from tunix.rl.infra.worker import rollout_worker as worker
 from tunix.rl.infra.worker import task_session
-from tunix.rl.rollout import collector
+from tunix.rl.rollout import episode_runner
 from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import in_memory_store
 from tunix.trajectory import store as trajectory_store_lib
@@ -92,7 +92,7 @@ class RolloutWorkerTest(parameterized.TestCase):
           prompt="Solve failing task",
       )
       with mock.patch.object(
-          collector.TrajectoryCollectorEngine,
+          episode_runner.EpisodeRunner,
           "run_episode",
           side_effect=RuntimeError("Simulated episode execution error"),
       ):

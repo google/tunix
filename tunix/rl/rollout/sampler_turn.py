@@ -91,7 +91,7 @@ class SamplerTurnResult:
 
 
 class SamplerTurnExecutor:
-  """Shared sampler-turn helper for `TrajectoryCollectorEngine` and session drivers.
+  """Shared sampler-turn helper for `EpisodeRunner` and session drivers.
 
   Owns the turn-boundary pause gate, thread-safe `inflight_phase` tracking,
   per-turn policy-version resolution, `partial_rollout` Turn-0 `cache_salt`
