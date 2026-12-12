@@ -56,6 +56,17 @@ from vllm.sampling_params import SamplingParams
 os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
 
+def _same_floats(a: Sequence[Any], b: Sequence[Any]) -> bool:
+  """Equal length, element types and values; floats compared bitwise."""
+  if len(a) != len(b) or list(map(type, a)) != list(map(type, b)):
+    return False
+  try:
+    x, y = np.array(a, np.float64), np.array(b, np.float64)
+  except (TypeError, ValueError):
+    return list(a) == list(b)
+  return bool(np.array_equal(x.view(np.int64), y.view(np.int64)))
+
+
 @dataclasses.dataclass
 class VllmConfig:
   """Vllm rollout configuations."""
@@ -109,6 +120,14 @@ class VllmConfig:
   overlap_postprocessing: bool = True
   # Threads decoding finished requests when `overlap_postprocessing` is on.
   postprocessing_threads: int = 4
+  # Ask vLLM for `FlatLogprobs` containers and read the sampled tokens'
+  # logprobs from them directly instead of building a dict per position.
+  # Layouts the fast reader does not handle use the per-position loop.
+  fast_logprobs: bool = False
+  # With `fast_logprobs`, the first this many calls that extract logprobs also
+  # run the per-position loop and compare bitwise; a mismatch returns the
+  # loop's values and turns the fast path off for this sampler.
+  fast_logprobs_checks: int = 1
 
   # vLLM engine args that can be directly passed in without additional processing, e.g. max_model_len, async_scheduling, etc.
   engine_kwargs: dataclasses.InitVar[Optional[Dict[str, Any]]] = None
@@ -379,6 +398,11 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
     )
     self._postprocess_pool_lock = threading.Lock()
     self._thread_local = threading.local()
+    # `VllmConfig.fast_logprobs`: calls so far (counted under the lock by
+    # `_request_flat_logprobs`), and whether a checked extraction disagreed.
+    self._fast_logprobs_lock = threading.Lock()
+    self._fast_logprobs_calls = 0
+    self._fast_logprobs_off = False
     self._driver: VLLMInProcessDriver | None = None
     self.llm: LLM | None = None
     self._kv_cache_deleted = False
@@ -975,6 +999,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       *,
       return_logprobs: bool | None = None,
       num_logprobs: int | None = None,
+      check_fast_logprobs: bool = False,
   ) -> Tuple[
       List[List[str]],
       List[List[List[float] | None]],
@@ -1017,6 +1042,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
               single_output,
               return_logprobs=return_logprobs,
               num_logprobs=num_logprobs,
+              check_fast_logprobs=check_fast_logprobs,
           )
         decoded_outputs[idx].append(text)
         out_logprobs[idx].append(logprobs)
@@ -1047,6 +1073,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       *,
       return_logprobs: bool | None = None,
       num_logprobs: int | None = None,
+      check_fast_logprobs: bool = False,
   ) -> Tuple[str, List[float] | None, Tuple[np.ndarray, np.ndarray] | None]:
     """Text, per-token logprobs, and optional top-k of one sampled completion."""
     eff_return, eff_num = self._resolve_logprob_options(
@@ -1055,7 +1082,9 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
     token_ids = list(single_output.token_ids)
     text = self.tokenizer.decode(single_output.token_ids)
     logprobs = (
-        utils.get_logprobs_from_vllm_output(token_ids, single_output.logprobs)
+        self._sampled_logprobs(
+            token_ids, single_output.logprobs, check=check_fast_logprobs
+        )
         if eff_return or single_output.logprobs is None
         else None
     )
@@ -1073,19 +1102,48 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
         )
     return text, logprobs, topk
 
+  def _sampled_logprobs(
+      self, token_ids: List[int], logprobs: Any, *, check: bool
+  ) -> List[float]:
+    """The sampled tokens' logprobs of one completion.
+
+    With `VllmConfig.fast_logprobs` they are read straight from vLLM's
+    `FlatLogprobs`; layouts the fast reader does not handle use the
+    per-position loop. A checked call (see `_request_flat_logprobs`) also runs
+    the loop and compares bitwise; a mismatch returns the loop's values and
+    turns the fast path off for this sampler.
+    """
+    fast = None
+    if self.config.fast_logprobs and not self._fast_logprobs_off:
+      fast = utils.get_logprobs_from_flat_logprobs(token_ids, logprobs)
+    if fast is not None and not check:
+      return fast
+    stock = utils.get_logprobs_from_vllm_output(token_ids, logprobs)
+    if fast is not None and not _same_floats(fast, stock):
+      self._fast_logprobs_off = True
+      logging.error(
+          "VllmConfig.fast_logprobs: the fast extraction differs from the"
+          " per-position loop; fast path off for this sampler."
+      )
+    return stock
+
   def _postprocess_request_output(
       self,
       request_output: RequestOutput,
       *,
       return_logprobs: bool | None = None,
       num_logprobs: int | None = None,
+      check_fast_logprobs: bool = False,
   ) -> List[
       Tuple[str, List[float] | None, Tuple[np.ndarray, np.ndarray] | None]
   ]:
     """Decodes every sample of a finished request (runs in the thread pool)."""
     return [
         self._decode_single_output(
-            o, return_logprobs=return_logprobs, num_logprobs=num_logprobs
+            o,
+            return_logprobs=return_logprobs,
+            num_logprobs=num_logprobs,
+            check_fast_logprobs=check_fast_logprobs,
         )
         for o in request_output.outputs
     ]
@@ -1106,6 +1164,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       *,
       return_logprobs: bool | None = None,
       num_logprobs: int | None = None,
+      check_fast_logprobs: bool = False,
   ) -> None:
     """Server mode: decodes each request as its driver future resolves."""
     pool = self._get_postprocess_pool()
@@ -1119,6 +1178,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
             result,
             return_logprobs=return_logprobs,
             num_logprobs=num_logprobs,
+            check_fast_logprobs=check_fast_logprobs,
         )
     self._postprocessed = {rid: f.result() for rid, f in pending.items()}
 
@@ -1131,6 +1191,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       *,
       return_logprobs: bool | None = None,
       num_logprobs: int | None = None,
+      check_fast_logprobs: bool = False,
   ) -> List[RequestOutput]:
     """Offline generation; overlaps post-processing with decode when enabled.
 
@@ -1178,6 +1239,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
                 output,
                 return_logprobs=return_logprobs,
                 num_logprobs=num_logprobs,
+                check_fast_logprobs=check_fast_logprobs,
             )
             progress.update(1)
     finally:
@@ -1195,6 +1257,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       *,
       return_logprobs: bool | None = None,
       num_logprobs: int | None = None,
+      check_fast_logprobs: bool = False,
   ) -> List[RequestOutput]:
     """Generate the response in server mode."""
     if self._driver is None:
@@ -1221,6 +1284,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
           futures,
           return_logprobs=return_logprobs,
           num_logprobs=num_logprobs,
+          check_fast_logprobs=check_fast_logprobs,
       )
 
     outputs: List[RequestOutput] = []
@@ -1232,6 +1296,44 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
         )
       outputs.append(result)
     return outputs
+
+  def _request_flat_logprobs(
+      self, sampling_params: SamplingParams, extracts_logprobs: bool
+  ) -> bool:
+    """`VllmConfig.fast_logprobs`: asks vLLM for `FlatLogprobs` containers.
+
+    FlatLogprobs keeps a request's logprobs in a few flat arrays instead of one
+    dict per position (far fewer Python objects), and lets `_sampled_logprobs`
+    read the sampled-token values directly. The first
+    `VllmConfig.fast_logprobs_checks` calls that extract those values also
+    verify every extraction against the per-position loop.
+
+    Args:
+      sampling_params: The request's sampling params (updated in place).
+      extracts_logprobs: Whether the call extracts the sampled tokens'
+        logprobs (its effective `return_logprobs`). Only such calls are
+        counted; the others are never checked and use up no check.
+
+    Returns:
+      Whether this call verifies its extractions. The calls are counted under
+      a lock and the decision is passed down to `_decode_single_output`, so
+      concurrent calls cannot skip or overwrite each other's check.
+    """
+    supported = hasattr(sampling_params, "flat_logprobs")
+    if supported:
+      sampling_params.flat_logprobs = True
+    if not extracts_logprobs:
+      return False
+    checks = self.config.fast_logprobs_checks
+    with self._fast_logprobs_lock:
+      self._fast_logprobs_calls += 1
+      calls = self._fast_logprobs_calls
+    if not supported and calls == 1:
+      logging.warning(
+          "VllmConfig.fast_logprobs: this vLLM has no"
+          " SamplingParams.flat_logprobs; logprobs stay per-position dicts."
+      )
+    return calls <= checks
 
   def _eos_token_ids(self) -> List[int]:
     """Returns the token ids that terminate a generation.
@@ -1306,6 +1408,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       )
     raw_prompt_start = None
     raw_cache_salt = None
+    check_fast_logprobs = False
     if beam_size is not None:
       sampling_params = BeamSearchParams(
           beam_width=beam_size,
@@ -1344,6 +1447,10 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       # at every turn boundary in the recorded sequence, biasing logp
       # recomputation against the model's actual sampling context.
       sampling_params.include_stop_str_in_output = True
+      if self.config.fast_logprobs:
+        check_fast_logprobs = self._request_flat_logprobs(
+            sampling_params, eff_return_logprobs
+        )
 
       if top_p is not None:
         sampling_params.top_p = top_p
@@ -1464,6 +1571,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
           target_sampling_params,
           return_logprobs=eff_return_logprobs,
           num_logprobs=eff_num_logprobs,
+          check_fast_logprobs=check_fast_logprobs,
       )
     else:
       outputs = self._generate_offline(
@@ -1471,6 +1579,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
           target_sampling_params,
           return_logprobs=eff_return_logprobs,
           num_logprobs=eff_num_logprobs,
+          check_fast_logprobs=check_fast_logprobs,
       )
     if exact_input:
       utils.check_prompt_echo(prompt_ids, outputs, backend_name="vLLM")
@@ -1486,6 +1595,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
         outputs,
         return_logprobs=eff_return_logprobs,
         num_logprobs=eff_num_logprobs,
+        check_fast_logprobs=check_fast_logprobs,
     )
     if eff_return_logprobs and (
         out_logprobs is None or out_logprobs[0] is None

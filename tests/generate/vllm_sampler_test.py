@@ -904,6 +904,166 @@ class VllmSamplerConfigTest(absltest.TestCase):
     )
     self.assertFalse(override_sampler.args["language_model_only"])
 
+  def test_fast_logprobs_check_counter_is_locked(self):
+    for checks in (1, 3):
+      with self.subTest(checks=checks):
+        sampler = self._make_sampler(
+            vllm_sampler.VllmConfig(
+                init_with_random_weights=False,
+                fast_logprobs=True,
+                fast_logprobs_checks=checks,
+            )
+        )
+        barrier = threading.Barrier(8)
+        decisions = []
+
+        def request():
+          barrier.wait()
+          decisions.append(
+              sampler._request_flat_logprobs(
+                  vllm_sampler.SamplingParams(), True
+              )
+          )
+
+        threads = [threading.Thread(target=request) for _ in range(8)]
+        for thread in threads:
+          thread.start()
+        for thread in threads:
+          thread.join()
+        # Exactly the first `checks` of 8 concurrent calls verify, and no
+        # call is lost from the count.
+        self.assertEqual(
+            sorted(decisions), [False] * (8 - checks) + [True] * checks
+        )
+        self.assertEqual(sampler._fast_logprobs_calls, 8)
+
+  def test_fast_logprobs_calls_without_logprobs_use_no_check(self):
+    sampler = self._make_sampler(
+        vllm_sampler.VllmConfig(
+            init_with_random_weights=False, fast_logprobs=True
+        )
+    )
+    params = vllm_sampler.SamplingParams()
+    self.assertFalse(sampler._request_flat_logprobs(params, False))
+    self.assertEqual(sampler._fast_logprobs_calls, 0)
+    if hasattr(params, "flat_logprobs"):
+      self.assertTrue(params.flat_logprobs)  # Still requested.
+    decisions = [
+        sampler._request_flat_logprobs(vllm_sampler.SamplingParams(), True)
+        for _ in range(2)
+    ]
+    self.assertEqual(decisions, [True, False])
+    self.assertEqual(sampler._fast_logprobs_calls, 2)
+
+  def test_fast_logprobs_check_reaches_the_postprocess_pool(self):
+    sampler = self._make_sampler(
+        vllm_sampler.VllmConfig(
+            init_with_random_weights=False, fast_logprobs=True
+        )
+    )
+    sampler.tokenizer = mock.MagicMock()
+    sampler.llm.request_counter = itertools.count()
+    engine = sampler.llm.llm_engine
+    out = mock.MagicMock()
+    out.request_id = "0"
+    out.finished = True
+    sample = mock.MagicMock()
+    sample.token_ids = [3]
+    sample.logprobs = None
+    out.outputs = [sample]
+    engine.has_unfinished_requests.side_effect = [True, False]
+    engine.step.return_value = [out]
+    with mock.patch.object(
+        sampler, "_sampled_logprobs", return_value=[]
+    ) as extract:
+      sampler._generate_offline(
+          [{"prompt_token_ids": [1]}],
+          vllm_sampler.SamplingParams(),
+          check_fast_logprobs=True,
+      )
+    # Decoded in a pool thread, with the decision passed as an argument.
+    self.assertTrue(extract.call_args.kwargs["check"])
+
+  def test_fast_logprobs_mismatch_turns_off_only_that_sampler(self):
+    config = vllm_sampler.VllmConfig(
+        init_with_random_weights=False, fast_logprobs=True
+    )
+    first, second = self._make_sampler(config), self._make_sampler(config)
+    dicts = [
+        {5: types.SimpleNamespace(logprob=-0.5)},
+        {9: types.SimpleNamespace(logprob=-1.5)},
+    ]
+    with mock.patch.object(
+        vllm_sampler.utils,
+        "get_logprobs_from_flat_logprobs",
+        return_value=[-1.5, -2.5],
+    ):
+      # Unchecked calls return what the fast reader returns.
+      self.assertEqual(
+          first._sampled_logprobs([5, 9], dicts, check=False), [-1.5, -2.5]
+      )
+      # A checked call compares, returns the loop's values and turns the
+      # fast path off for this sampler only.
+      self.assertEqual(
+          first._sampled_logprobs([5, 9], dicts, check=True), [-0.5, -1.5]
+      )
+      self.assertEqual(
+          first._sampled_logprobs([5, 9], dicts, check=False), [-0.5, -1.5]
+      )
+      self.assertEqual(
+          second._sampled_logprobs([5, 9], dicts, check=False), [-1.5, -2.5]
+      )
+    self.assertTrue(first._fast_logprobs_off)
+    self.assertFalse(second._fast_logprobs_off)
+
+  def test_fast_logprobs_off_never_calls_the_fast_reader(self):
+    sampler = self._make_sampler(
+        vllm_sampler.VllmConfig(init_with_random_weights=False)
+    )
+    dicts = [{5: types.SimpleNamespace(logprob=-0.5)}]
+    with mock.patch.object(
+        vllm_sampler.utils, "get_logprobs_from_flat_logprobs"
+    ) as reader:
+      self.assertEqual(
+          sampler._sampled_logprobs([5], dicts, check=True), [-0.5]
+      )
+    reader.assert_not_called()
+
+  def test_fast_reader_matches_the_loop_on_vllm_flat_logprobs(self):
+    # The installed vLLM's own container, filled by its own function.
+    from vllm import logprobs as vllm_logprobs  # pylint: disable=g-import-not-at-top
+
+    rng = np.random.default_rng(0)
+    for num_logprobs in range(4):
+      container = vllm_logprobs.create_sample_logprobs(True)
+      tokens = []
+      for _ in range(16):
+        values = np.log(rng.dirichlet(np.ones(8))).astype(np.float32)
+        order = np.argsort(-values, kind="stable").tolist()
+        token = int(rng.integers(8))
+        ids = [token, *order[:num_logprobs]]
+        vllm_logprobs.append_logprobs_for_next_position(
+            container,
+            ids,
+            [float(values[i]) for i in ids],
+            [None] * len(ids),
+            order.index(token) + 1,
+            num_logprobs,
+        )
+        tokens.append(token)
+      with self.subTest(num_logprobs=num_logprobs):
+        got = vllm_sampler.utils.get_logprobs_from_flat_logprobs(
+            tokens, container
+        )
+        self.assertIsNotNone(got)  # Read directly, not left to the loop.
+        want = vllm_sampler.utils.get_logprobs_from_vllm_output(
+            tokens, container
+        )
+        np.testing.assert_array_equal(
+            np.asarray(got, np.float64).view(np.int64),
+            np.asarray(want, np.float64).view(np.int64),
+        )
+
 
 class VllmSamplerTokenInputTest(absltest.TestCase):
   """Explicit token-ID prompts through the real sampler with a fake engine."""
@@ -943,6 +1103,9 @@ class VllmSamplerTokenInputTest(absltest.TestCase):
     obj.args = {"max_model_len": 64}
     obj._thread_local = threading.local()
     obj._postprocessed = None  # set by __init__ upstream; fixture bypasses it
+    obj._fast_logprobs_lock = threading.Lock()
+    obj._fast_logprobs_calls = 0
+    obj._fast_logprobs_off = False
     obj.config = SimpleNamespace(
         return_logprobs=True,
         return_routed_experts=False,
@@ -950,6 +1113,8 @@ class VllmSamplerTokenInputTest(absltest.TestCase):
         sampling_kwargs={},
         overlap_postprocessing=False,  # upstream 323946941 added this field
         num_logprobs=1,
+        fast_logprobs=False,
+        fast_logprobs_checks=1,
     )
     obj._driver = None
     obj._request_counter = itertools.count()
@@ -1208,6 +1373,44 @@ class VllmSamplerTokenInputTest(absltest.TestCase):
       obj.llm.generate = mock.Mock(return_value=outputs)
       with self.assertRaisesRegex(ValueError, message):
         obj(None, 4, prompt_token_ids=[[1, 1], [2, 2]])
+
+  def test_fast_logprobs_check_is_decided_once_per_call(self):
+    obj = self._sampler()
+    obj.config.fast_logprobs = True
+    seen = []
+    sampled_logprobs = obj._sampled_logprobs
+
+    def spy(token_ids, logprobs, *, check):
+      seen.append(check)
+      return sampled_logprobs(token_ids, logprobs, check=check)
+
+    with mock.patch.object(obj, "_sampled_logprobs", side_effect=spy):
+      first = obj(None, 4, prompt_token_ids=[[1, 1], [2, 2]])
+      obj(None, 4, prompt_token_ids=[[3, 3]])
+    # Every output of the first call is checked, none of the second.
+    self.assertEqual(seen, [True, True, False])
+    self.assertEqual(obj._fast_logprobs_calls, 2)
+    np.testing.assert_allclose(first.logprobs[0], [-0.25, -0.75])
+
+  def test_fast_logprobs_check_goes_to_the_first_call_with_logprobs(self):
+    obj = self._sampler()
+    obj.config.fast_logprobs = True
+    seen = []
+    sampled_logprobs = obj._sampled_logprobs
+
+    def spy(token_ids, logprobs, *, check):
+      seen.append(check)
+      return sampled_logprobs(token_ids, logprobs, check=check)
+
+    with mock.patch.object(obj, "_sampled_logprobs", side_effect=spy):
+      without = obj(None, 4, prompt_token_ids=[[1, 1]], return_logprobs=False)
+      checked = obj(None, 4, prompt_token_ids=[[2, 2]], return_logprobs=True)
+    # The first call extracts no logprobs, so it leaves the check to the
+    # second call.
+    self.assertIsNone(without.logprobs)
+    self.assertEqual(seen, [True])
+    self.assertEqual(obj._fast_logprobs_calls, 1)
+    np.testing.assert_allclose(checked.logprobs[0], [-0.25, -0.75])
 
   def test_text_path_still_encodes(self):
     obj = self._sampler()

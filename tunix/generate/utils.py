@@ -342,6 +342,100 @@ def check_sampling_mode_conflict(
     original_sampling_mode[0] = new_sampling_mode
 
 
+def _sampled_logprobs_from_rows(
+    token_ids: Sequence[int],
+    rows: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]],
+) -> Optional[List[float]]:
+  """Sampled-token logprobs from `FlatLogprobs.rows()` (vLLM #60542 and later).
+
+  `rows` holds `[n, S]` token ids and logprobs, one row per position (the
+  sampled token, then the top-k), or is None for layouts vLLM does not keep as
+  rows. A token listed twice in a row keeps its last entry, as in the
+  per-position dict. Returns None when a sampled token is missing.
+  """
+  if rows is None:
+    return None
+  ids, values, _ = rows
+  n = len(token_ids)
+  if n == 0 or ids.shape[0] != n:
+    return None
+  hit = ids == np.asarray(token_ids).reshape(n, 1)
+  if not hit.any(1).all():
+    return None
+  last = ids.shape[1] - 1 - hit[:, ::-1].argmax(1)
+  return values[np.arange(n), last].tolist()
+
+
+def _sampled_logprobs_from_lists(
+    token_ids: Sequence[int], logprobs: Any
+) -> Optional[List[float]]:
+  """Sampled-token logprobs from `FlatLogprobs` lists (before vLLM #60542).
+
+  `logprobs` holds start and end indices per position and flat lists of token
+  ids and logprobs. A token listed twice at a position keeps its last entry,
+  as in the per-position dict. Returns None for any irregular layout.
+  """
+  starts = logprobs.start_indices
+  ends = logprobs.end_indices
+  ids = logprobs.token_ids
+  values = logprobs.logprobs
+  if not all(isinstance(x, list) for x in (starts, ends, ids, values)):
+    return None
+  n = len(starts)
+  if n == 0 or n != len(token_ids) or len(ends) != n:
+    return None
+  s0 = starts[0]
+  width = ends[0] - s0
+  stop = s0 + n * width
+  if (
+      width < 1
+      or len(ids) < stop
+      or len(values) < stop
+      or starts != list(range(s0, stop, width))
+      or ends != list(range(s0 + width, stop + 1, width))
+  ):
+    return None
+  tokens = list(token_ids)
+  if ids[s0 + width - 1 : stop : width] == tokens:
+    return values[s0 + width - 1 : stop : width]
+  if width == 1:
+    return None
+  hit = np.array(ids[s0:stop]).reshape(n, width) == np.array(tokens).reshape(
+      n, 1
+  )
+  if not hit.any(1).all():
+    return None
+  last = s0 + width * np.arange(n) + (width - 1) - hit[:, ::-1].argmax(1)
+  return [values[i] for i in last.tolist()]
+
+
+def get_logprobs_from_flat_logprobs(
+    token_ids: Sequence[int], logprobs: Any
+) -> Optional[List[float]]:
+  """Sampled-token logprobs read straight from a vLLM `FlatLogprobs`.
+
+  Same values as `get_logprobs_from_vllm_output` (when a position lists a
+  token twice the last entry wins, as in its per-position dict), without
+  building a dict per position. Returns None for anything it does not read
+  directly; callers then use `get_logprobs_from_vllm_output`.
+
+  Args:
+    token_ids: Sampled token ids.
+    logprobs: Per-position logprobs from vLLM. Read when it is a
+      `FlatLogprobs` with uniform positions: numpy rows (`rows()`, vLLM #60542
+      and later) or start and end indices plus flat lists (earlier vLLM). A
+      list of dicts or None gives None.
+
+  Returns:
+    The logprobs, or None.
+  """
+  if logprobs is None or isinstance(logprobs, list):
+    return None
+  if hasattr(logprobs, 'rows'):
+    return _sampled_logprobs_from_rows(token_ids, logprobs.rows())
+  return _sampled_logprobs_from_lists(token_ids, logprobs)
+
+
 def get_logprobs_from_vllm_output(
     token_ids: List[int],
     logprobs: List[Optional[Dict[int, Any]]],
