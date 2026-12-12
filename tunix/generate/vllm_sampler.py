@@ -1283,7 +1283,10 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
     prompt_ids = utils.resolve_prompt_tokens(
         input_strings,
         prompt_token_ids,
-        self.tokenize,
+        # GRPO passes each prompt `num_generations` times: tokenize each
+        # distinct prompt once per call. Caching tuples still gives every row
+        # its own array.
+        functools.cache(lambda text: tuple(self.tokenize(text))),
         max_generation_steps=max_generation_steps,
         max_total_length=self.args["max_model_len"],
         max_length_name="max_model_len",
