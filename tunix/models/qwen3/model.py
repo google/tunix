@@ -17,6 +17,7 @@
 import dataclasses
 import enum
 from functools import partial
+import math
 from typing import Tuple
 
 import flax
@@ -31,19 +32,24 @@ from jax.interpreters import pxla
 import jax.sharding as shd
 from jax.sharding import PartitionSpec as P
 import jaxtyping
+from tunix.common import datatypes
 from tunix.generate.mappings import BackendMappingMixin
 from tunix.models import gpu_kernels as kernels_lib
+from tunix.models import paged_attention
 from tunix.models import reference_attention as reference_attention_lib
 from tunix.utils import compat
 from tunix.utils import env_utils
+from tunix.utils import sharding_utils
 
 env_utils.setup_sharding_environment()
 
 
 K_MASK = -2.3819763e38
 
+MeshType = shd.Mesh | shd.AbstractMesh
 LayerCache = dict[str, jaxtyping.Array]
 Cache = dict[str, LayerCache]
+PagedCache = dict[str, jax.Array]
 
 
 def round_up_to_base(x: int, base: int, threshold: int | None = None) -> int:
@@ -102,6 +108,17 @@ class SplashAttentionImpl(enum.Enum):
   TOKAMAX = 'tokamax'
 
 
+def _online_update_width() -> int:
+  """Returns the online-softmax KV sub-chunk width for Zero-TIM."""
+  if hasattr(paged_attention, 'online_update_width'):
+    return paged_attention.online_update_width()
+  if jax.default_backend() == 'tpu':
+    from jax.experimental.pallas import tpu as pltpu  # pylint: disable=g-import-not-at-top
+
+    return pltpu.get_tpu_info().mxu_column_size
+  return 128
+
+
 def _tokamax_splash_libs():
   """Lazy import for Tokamax splash attention libraries."""
   try:
@@ -110,8 +127,8 @@ def _tokamax_splash_libs():
   except ImportError as e:
     raise ImportError(
         "The Tokamax splash_attention backend requires the 'tokamax' package."
-        "Install it with `pip install tokamax` or keep the default"
-        " `splash_attention_impl=SplashAttentionImpl.JAX`"
+        'Install it with `pip install tokamax` or keep the default'
+        ' `splash_attention_impl=SplashAttentionImpl.JAX`'
     ) from e
   return tokamax_splash_lib, tokamax_splash_mask_lib
 
@@ -186,6 +203,22 @@ class ModelConfig:
   # Backend implementation for splash (flash) attention when
   # `use_flash_attention` is True.
   splash_attention_impl: SplashAttentionImpl = SplashAttentionImpl.JAX
+  # When True, configures Tokamax splash attention for Zero-TIM (matches
+  # `block_kv_compute` to the TPU MXU online-softmax update width and sets
+  # `fuse_reciprocal=True` so online softmax matches the paged sampler).
+  is_zero_tim: bool = False
+
+  def __post_init__(self):
+    if self.is_zero_tim and (
+        not self.use_flash_attention
+        or self.splash_attention_impl != SplashAttentionImpl.TOKAMAX
+    ):
+      raise ValueError(
+          'is_zero_tim=True requires use_flash_attention=True and'
+          ' splash_attention_impl=SplashAttentionImpl.TOKAMAX; got'
+          f' use_flash_attention={self.use_flash_attention},'
+          f' splash_attention_impl={self.splash_attention_impl!r}.'
+      )
 
   @classmethod
   def qwen3_0p6b(cls):  # qwen3-0.6B
@@ -370,13 +403,66 @@ def _get_active_mesh() -> shd.Mesh | shd.AbstractMesh:
   return mesh
 
 
-def shard(x: jnp.ndarray, s: Tuple[str, ...]):
-  mesh = _get_active_mesh()
-  if mesh.empty or jax.devices()[0].platform == 'cpu':
-    return x
-  return jax.lax.with_sharding_constraint(
-      x, shd.NamedSharding(mesh, shd.PartitionSpec(*s))
+# TODO(yatlas): Configure rollout `'dp'` sharding directly via
+# `ShardingConfig.get_default_sharding(is_sampling=True)` / `BasePipeline`
+# instead of remapping `'fsdp'` -> `'dp'` at activation-sharding time.
+def _resolve_activation_spec(
+    spec: Tuple[str | None, ...] | P,
+    shape: tuple[int, ...],
+    mesh: MeshType,
+) -> P:
+  """Resolves `spec` on `mesh`, adding `'dp'` on axis 0 and checking divisibility."""
+  resolved = list(sharding_utils.spec_on_mesh(spec, mesh))  # pyrefly: ignore[bad-argument-type]
+  if (
+      resolved
+      and spec
+      and spec[0] is not None
+      and 'dp' in mesh.axis_names
+      and all(
+          'dp' not in (ax if isinstance(ax, tuple) else (ax,))
+          for ax in resolved[1:]
+      )
+  ):
+    cur = resolved[0]
+    cur_axes = (
+        () if cur is None else (cur if isinstance(cur, tuple) else (cur,))
+    )
+    if 'dp' not in cur_axes:
+      combined = tuple(
+          ax for ax in mesh.axis_names if ax == 'dp' or ax in cur_axes
+      )
+      if shape and shape[0] % math.prod(mesh.shape[n] for n in combined) == 0:
+        resolved[0] = combined if len(combined) > 1 else combined[0]
+      elif (
+          shape
+          and cur_axes
+          and shape[0] % math.prod(mesh.shape[n] for n in cur_axes) != 0
+          and shape[0] % mesh.shape['dp'] == 0
+      ):
+        resolved[0] = 'dp'
+
+  def _divisible_axis(ax, dim):
+    if ax is None:
+      return None
+    names = ax if isinstance(ax, tuple) else (ax,)
+    return ax if dim % math.prod(mesh.shape[n] for n in names) == 0 else None
+
+  return P(*(_divisible_axis(ax, dim) for ax, dim in zip(resolved, shape)))
+
+
+def shard(
+    x: jaxtyping.ArrayLike,
+    s: Tuple[str | None, ...] | P,
+) -> jax.Array:
+  """Constrains `x` to `_resolve_activation_spec(s, x.shape, active_mesh)`."""
+  active_mesh = _get_active_mesh()
+  if active_mesh.empty or jax.devices()[0].platform == 'cpu':
+    return jnp.asarray(x)
+  x = jnp.asarray(x)
+  sharding = shd.NamedSharding(
+      active_mesh, _resolve_activation_spec(s, x.shape, active_mesh)
   )
+  return jax.lax.with_sharding_constraint(x, sharding)
 
 
 class Einsum(nnx.Module):
@@ -621,6 +707,23 @@ class Attention(nnx.Module):
 
     # NB: flash attention doesn't work for decoding step or non-zero cache
     # offset.
+    use_tpu_flash = (
+        self.config.use_flash_attention
+        and seq_len > 1
+        and cache is None
+        and jax.default_backend() != 'gpu'
+    )
+    if self.config.is_zero_tim and (
+        not use_tpu_flash
+        or self.config.splash_attention_impl != SplashAttentionImpl.TOKAMAX
+    ):
+      raise ValueError(
+          'Zero-TIM requires Tokamax flash attention on a non-GPU backend; got'
+          f' backend={jax.default_backend()!r},'
+          f' use_flash_attention={self.config.use_flash_attention},'
+          f' splash_attention_impl={self.config.splash_attention_impl!r},'
+          f' seq_len={seq_len}, cache_is_none={cache is None}.'
+      )
     if (
         self.config.use_flash_attention
         and seq_len > 1
@@ -637,12 +740,7 @@ class Attention(nnx.Module):
           segment_ids=segment_ids,
           query_sharding_spec=self.shd_config.act_btnh,
       )
-    elif (
-        self.config.use_flash_attention
-        and seq_len > 1
-        and cache is None
-        and jax.default_backend() != 'gpu'
-    ):
+    elif use_tpu_flash:
       query_proj = query_proj.transpose(0, 2, 1, 3)
       key_proj = key_proj.transpose(0, 2, 1, 3)
       value_proj = value_proj.transpose(0, 2, 1, 3)
@@ -667,17 +765,27 @@ class Attention(nnx.Module):
         # Tokamax splash attention takes a single 2D mask (shared across heads),
         # a `SplashConfig` for the tile sizes, and only supports sharding over
         # the query sequence dimension.
+        block_kv_compute = bs
+        if self.config.is_zero_tim:
+          width = _online_update_width()
+          if bs % width != 0:
+            raise ValueError(
+                'Zero-TIM requires flash_attention_block_size to be a multiple'
+                f' of online_update_width ({width}); got {bs}.'
+            )
+          block_kv_compute = width
         tokamax_splash, tokamax_mask_lib = _tokamax_splash_libs()
         tokamax_mask = tokamax_mask_lib.make_causal_mask((seq_len, seq_len))
         splash_config = tokamax_splash.SplashConfig(
             block_q=bs,
             block_kv=bs,
-            block_kv_compute=bs,
+            block_kv_compute=block_kv_compute,
             block_q_dkv=bs,
             block_kv_dkv=bs,
             block_kv_dkv_compute=bs,
             # use_base2 can improve performance but reduce numeric precision.
             use_base2_exp=False,
+            fuse_reciprocal=True,
         )
         splash_attn_kernel = tokamax_splash.make_splash_mha(
             tokamax_mask,
@@ -690,7 +798,9 @@ class Attention(nnx.Module):
         segment_ids_cls = tokamax_splash.SegmentIds
       else:
         causal_mask = mask_lib.CausalMask((seq_len, seq_len))
-        multi_head_mask = mask_lib.MultiHeadMask([causal_mask for _ in range(qh)])
+        multi_head_mask = mask_lib.MultiHeadMask(
+            [causal_mask for _ in range(qh)]
+        )
 
         block_sizes = splash.BlockSizes(
             block_q=bs,
@@ -787,6 +897,7 @@ class Attention(nnx.Module):
           scale=self.scale,
           attn_mask=attn_mask,
           segment_ids=segment_ids,
+          is_causal=attn_mask is None and cache is None,
           mask_value=K_MASK,
       )
 
@@ -805,6 +916,97 @@ class Attention(nnx.Module):
       new_cache = None
 
     return new_cache, outputs
+
+  @jax.named_scope('paged_attention')
+  def paged_block(
+      self,
+      x: jaxtyping.Array,
+      segment_pos: jaxtyping.Array,
+      kv_cache: jax.Array,
+      metadata: paged_attention.PagedAttnMetadata,
+      *,
+      cache_name: str,
+      mesh: MeshType,
+  ) -> tuple[jax.Array, jaxtyping.Array]:
+    """Attends a ragged batch through the paged KV cache.
+
+    Args:
+      x: `[num_groups, tokens_per_group, embed_dim]` the batch's tokens, one row
+        per DP group.
+      segment_pos: `[num_groups, tokens_per_group]` each token's position in its
+        sequence.
+      kv_cache: this layer's paged KV cache, in `paged_attention`'s layout.
+      metadata: the batch's ragged layout and page tables.
+      cache_name: the key of `kv_cache` in `metadata.page_indices`.
+      mesh: the mesh to shard the kernel over, by DP group and KV head.
+
+    Returns:
+      A tuple of `(updated kv_cache, [num_groups, tokens_per_group, embed_dim]
+      output)`.
+    """
+    num_groups, tokens_per_group, _ = x.shape
+    num_tokens = num_groups * tokens_per_group
+    head_dim = self.config.head_dim
+    num_heads = self.config.num_heads
+    num_kv_heads = self.config.num_kv_heads
+
+    query_proj = self.q_norm(self.q_proj(x))
+    key_proj = self.k_norm(self.k_proj(x))
+    value_proj = self.v_proj(x)
+
+    query_proj = shard(
+        query_proj,
+        self.shd_config.act_btnh,  # pyrefly: ignore[bad-argument-type]
+    )
+    key_proj = shard(
+        key_proj,
+        self.shd_config.act_btnh,  # pyrefly: ignore[bad-argument-type]
+    )
+    value_proj = shard(
+        value_proj,
+        self.shd_config.act_btnh,  # pyrefly: ignore[bad-argument-type]
+    )
+
+    queries = apply_rope(
+        query_proj,
+        segment_pos,
+        head_dim=head_dim,
+        rope_theta=self.config.rope_theta,
+    ).reshape(num_tokens, num_heads, head_dim)
+    keys = apply_rope(
+        key_proj,
+        segment_pos,
+        head_dim=head_dim,
+        rope_theta=self.config.rope_theta,
+    ).reshape(num_tokens, num_kv_heads, head_dim)
+    values = value_proj.reshape(num_tokens, num_kv_heads, head_dim)
+
+    if self.config.is_zero_tim:
+      queries = queries * self.scale
+      sm_scale = 1.0
+    else:
+      sm_scale = self.scale
+
+    attn_output, kv_cache = paged_attention.paged_attention(
+        queries,
+        keys,
+        values,
+        kv_cache,
+        metadata,
+        cache_name=cache_name,
+        mesh=mesh,
+        sm_scale=sm_scale,
+    )
+
+    attn_output = attn_output.reshape(
+        num_groups, tokens_per_group, num_heads, head_dim
+    )
+    outputs = self.o_proj(attn_output)
+    outputs = shard(
+        outputs,
+        self.shd_config.act_btd,  # pyrefly: ignore[bad-argument-type]
+    )
+    return kv_cache, outputs
 
   @jax.named_scope('attention')
   def __call__(
@@ -942,11 +1144,17 @@ class MoELayer(nnx.Module):
     ep_axis = self.shd_config.exp_weight_edf[0]  # Typically 'fsdp' or 'ep'
 
     # Map global partition specs to local shard_map specs
-    shd_act = P(*self.shd_config.act_btd)
+    shd_act = _resolve_activation_spec(
+        self.shd_config.act_btd, x.shape, mesh  # pyrefly: ignore[bad-argument-type]
+    )
     # The routing arrays (weights & indices) have shape [B, T, K], lacking the D dim
-    shd_routing = P(*self.shd_config.act_btd[:-1], None)
-    shd_exp_edf = P(*self.shd_config.exp_weight_edf)
-    shd_exp_efd = P(*self.shd_config.exp_weight_efd)
+    shd_routing = P(*shd_act[:-1], None)
+    shd_exp_edf = sharding_utils.spec_on_mesh(
+        self.shd_config.exp_weight_edf, mesh  # pyrefly: ignore[bad-argument-type]
+    )
+    shd_exp_efd = sharding_utils.spec_on_mesh(
+        self.shd_config.exp_weight_efd, mesh  # pyrefly: ignore[bad-argument-type]
+    )
 
     global_gate_w = self.gate_proj.value.astype(self.dtype)
     global_up_w = self.up_proj.value.astype(self.dtype)
@@ -967,11 +1175,12 @@ class MoELayer(nnx.Module):
         check_rep=False,
     )
     def sharded_megablox_moe(inputs, weights, indices, gate_w, up_w, down_w):
-      tp_axis = self.shd_config.act_btd[-1]
+      act_tp_axis = shd_act[-1]
+      weight_tp_axis = shd_exp_efd[1]
 
-      if tp_axis in mesh.axis_names:
+      if act_tp_axis is not None:
         inputs = jax.lax.all_gather(
-            inputs, axis_name=tp_axis, tiled=True, axis=2
+            inputs, axis_name=act_tp_axis, tiled=True, axis=2
         )
 
       B, T, D_global = inputs.shape
@@ -1150,10 +1359,16 @@ class MoELayer(nnx.Module):
 
       final_output = jnp.einsum('btdk,btk->btd', outputs, weights)
 
-      if tp_axis is not None and tp_axis in mesh.axis_names:
-        final_output = jax.lax.psum_scatter(
-            final_output, axis_name=tp_axis, scatter_dimension=2, tiled=True
-        )
+      if weight_tp_axis is not None:
+        if act_tp_axis == weight_tp_axis:
+          final_output = jax.lax.psum_scatter(
+              final_output,
+              axis_name=weight_tp_axis,
+              scatter_dimension=2,
+              tiled=True,
+          )
+        else:
+          final_output = jax.lax.psum(final_output, axis_name=weight_tp_axis)
 
       return final_output
 
@@ -1220,7 +1435,8 @@ class MLP(nnx.Module):
   ) -> jaxtyping.Array:
     activations = nnx.silu(self.gate_proj(x)) * self.up_proj(x)
     activations = shard(
-        activations, self.shd_config.act_btf  # pyrefly: ignore[bad-argument-type]
+        activations,
+        self.shd_config.act_btf,  # pyrefly: ignore[bad-argument-type]
     )
     outputs = self.down_proj(activations)
     return outputs
@@ -1283,12 +1499,24 @@ class DecoderLayer(nnx.Module):
           rngs=rngs,
       )
 
+  def _post_attention(
+      self,
+      x: jaxtyping.Array,
+      attn_output: jaxtyping.Array,
+  ) -> jaxtyping.Array:
+    """Applies the residual connections, post-attention norm, and FFW/MoE."""
+    attn_output = attn_output + x
+    residual = attn_output
+    attn_output = self.post_attention_layernorm(attn_output)
+    outputs = self.mlp(attn_output)
+    return residual + outputs
+
   def block(
       self,
       x: jaxtyping.Array,
       segment_pos: jaxtyping.Array,
       cache: LayerCache | None,
-      attn_mask: jaxtyping.Array,
+      attn_mask: jaxtyping.Array | None = None,
       segment_ids: jaxtyping.Array | None = None,
   ) -> tuple[LayerCache | None, jaxtyping.Array]:
     inputs_normalized = self.input_layernorm(x)
@@ -1299,19 +1527,35 @@ class DecoderLayer(nnx.Module):
         attn_mask,
         segment_ids=segment_ids,
     )
-    attn_output += x
-    residual = attn_output
-    attn_output = self.post_attention_layernorm(attn_output)
-    outputs = self.mlp(attn_output)
-    outputs = residual + outputs
-    return cache, outputs
+    return cache, self._post_attention(x, attn_output)
+
+  def paged_block(
+      self,
+      x: jaxtyping.Array,
+      segment_pos: jaxtyping.Array,
+      kv_cache: jax.Array,
+      metadata: paged_attention.PagedAttnMetadata,
+      *,
+      cache_name: str,
+      mesh: MeshType,
+  ) -> tuple[jax.Array, jaxtyping.Array]:
+    """Runs the layer over a ragged batch; see `Attention.paged_block`."""
+    kv_cache, attn_output = self.attn.paged_block(
+        self.input_layernorm(x),
+        segment_pos,
+        kv_cache,
+        metadata,
+        cache_name=cache_name,
+        mesh=mesh,
+    )
+    return kv_cache, self._post_attention(x, attn_output)
 
   def __call__(
       self,
       x: jaxtyping.Array,
       segment_pos: jaxtyping.Array,
       cache: LayerCache | None,
-      attn_mask: jaxtyping.Array,
+      attn_mask: jaxtyping.Array | None = None,
       segment_ids: jaxtyping.Array | None = None,
   ) -> tuple[LayerCache | None, jaxtyping.Array]:
     if (
@@ -1394,48 +1638,98 @@ class Qwen3(BackendMappingMixin, nnx.Module):
       self,
       input_tokens: jaxtyping.Array,  # [B, L]
       positions: jaxtyping.Array,  # [B, L]
-      cache: Cache | None,  # (sequence length L')
-      attention_mask: jaxtyping.Array,  # [B, L, L']
+      cache: Cache | PagedCache | None = None,  # (sequence length L')
+      attention_mask: jaxtyping.Array | None = None,  # [B, L, L']
       output_hidden_states: bool = False,
       segment_ids: jaxtyping.Array | None = None,  # [B, L]
       skip_lm_head: bool = False,
-  ) -> tuple[jaxtyping.Array, Cache | None]:
+      *,
+      metadata: paged_attention.PagedAttnMetadata | None = None,
+      mesh: MeshType | None = None,
+      logits_idxs: jaxtyping.Array | None = None,
+  ) -> tuple[jaxtyping.Array, Cache | PagedCache | None]:
     """Qwen3 model.
 
     Args:
       input_tokens: input sequence of tokens.
       positions: input absolute positions.
-      cache: Attention KV cache or None.
-      attention_mask: transformer input mask.
-      output_hidden_states: whether to output the hidden states.
+      cache: Attention KV cache (`Cache` or `PagedCache`) or None.
+      attention_mask: transformer input mask (dense path only).
+      output_hidden_states: whether to output the hidden states (dense path
+        only).
       segment_ids: optional per-position segment identifiers, [B, L]. Used by
-        flash attention to suppress cross-segment attention (e.g. real-token
-        to pad-token, or sequence-packing across document boundaries). Pass a
-        1/0 mask to skip pad positions; pass increasing integer ids per packed
+        flash attention to suppress cross-segment attention (e.g. real-token to
+        pad-token, or sequence-packing across document boundaries). Pass a 1/0
+        mask to skip pad positions; pass increasing integer ids per packed
         document for sequence packing.
-      skip_lm_head: whether to skip the final lm head.
+      skip_lm_head: whether to skip the final lm head (dense path only).
+      metadata: optional paged-attention metadata; routes execution through
+        `_paged_call`.
+      mesh: device mesh to shard paged attention over when `metadata` is set.
+      logits_idxs: optional `[num_groups, logits_per_group]` indices of tokens
+        to compute logits for when `metadata` is set.
 
     Returns:
       predicted_logits, new_cache
 
-      predicted_logits: output logits predicted by the model
+      predicted_logits: output logits predicted by the model.
       new_cache: updated cache if the input cache is not None, None elsewhere.
     """
-    new_cache = None if cache is None else {}
+    if metadata is not None:
+      if (
+          attention_mask is not None
+          or segment_ids is not None
+          or output_hidden_states
+          or skip_lm_head
+      ):
+        raise ValueError(
+            '`attention_mask`, `segment_ids`, `output_hidden_states`, and'
+            ' `skip_lm_head` are not supported with `metadata`.'
+        )
+      if cache is None or mesh is None:
+        raise ValueError('`metadata` requires `cache` and `mesh`.')
+      paged_cache: PagedCache = {}
+      for k, v in cache.items():
+        if not isinstance(v, jax.Array):
+          raise TypeError(
+              '`metadata` requires a `PagedCache` (`dict[str, jax.Array]`).'
+          )
+        paged_cache[k] = v
+      return self._paged_call(
+          input_tokens, positions, paged_cache, metadata, mesh, logits_idxs
+      )
+
+    if logits_idxs is not None or mesh is not None:
+      raise ValueError('`logits_idxs` and `mesh` require `metadata`.')
+    if cache is not None and not all(
+        isinstance(v, dict) for v in cache.values()
+    ):
+      raise TypeError(
+          'Without `metadata`, `cache` must be a `Cache`'
+          ' (`dict[str, LayerCache]`).'
+      )
+    if attention_mask is None and cache is not None:
+      raise ValueError(
+          'Without `metadata`, `attention_mask` is required when `cache` is'
+          ' provided.'
+      )
+
+    new_cache: Cache | None = None if cache is None else {}
     x = self.embedder.encode(input_tokens)
 
     for i, layer in enumerate(self.layers):
       layer_name = f'layer_{i}'
       layer_cache = cache[layer_name] if cache else None
-      layer_cache, x = layer(
+      assert layer_cache is None or isinstance(layer_cache, dict)
+      updated_layer_cache, x = layer(
           x,
           positions,
           layer_cache,
           attention_mask,
           segment_ids=segment_ids,
       )
-      if cache is not None:
-        new_cache[layer_name] = layer_cache  # pyrefly: ignore[unsupported-operation]
+      if new_cache is not None and updated_layer_cache is not None:
+        new_cache[layer_name] = updated_layer_cache
 
     x = self.final_norm(x)
     if output_hidden_states:
@@ -1447,6 +1741,62 @@ class Qwen3(BackendMappingMixin, nnx.Module):
     logits = self.compute_final_logits(x)
 
     return logits, new_cache
+
+  def _paged_call(
+      self,
+      tokens: jaxtyping.Array,
+      positions: jaxtyping.Array,
+      cache: PagedCache,
+      metadata: paged_attention.PagedAttnMetadata,
+      mesh: MeshType,
+      logits_idxs: jaxtyping.Array | None = None,
+  ) -> tuple[jaxtyping.Array, PagedCache]:
+    """Runs a ragged batch through the paged KV cache.
+
+    Args:
+      tokens: `[num_groups, tokens_per_group]` each DP group's padded ragged
+        tokens.
+      positions: `[num_groups, tokens_per_group]` each token's position in its
+        sequence.
+      cache: the paged KV caches, keyed by `cache_geometries` name.
+      metadata: the batch's ragged layout and page tables.
+      mesh: the mesh to shard attention over.
+      logits_idxs: `[num_groups, logits_per_group]` per-group token indices to
+        compute logits for, or None for every token.
+
+    Returns:
+      A tuple of (`[num_logits, vocab_size]` logits, updated cache).
+    """
+    x = self.embedder.encode(tokens)
+    updated_cache = dict(cache)
+    for i, layer in enumerate(self.layers):
+      cache_name = f'layer_{i}'
+      updated_cache[cache_name], x = layer.paged_block(
+          x,
+          positions,
+          updated_cache[cache_name],
+          metadata,
+          cache_name=cache_name,
+          mesh=mesh,
+      )
+
+    if logits_idxs is not None:
+      x = jnp.take_along_axis(x, logits_idxs[..., None], axis=1)
+    logits = self.compute_final_logits(self.final_norm(x))
+    return logits.reshape(-1, logits.shape[-1]), updated_cache
+
+  @property
+  def num_embed(self) -> int:
+    """Returns the vocabulary size for paged rollout engines."""
+    return self.config.vocab_size
+
+  def cache_geometries(self) -> dict[str, datatypes.CacheGeometry]:
+    """Returns the geometry of each layer's paged KV cache."""
+    geometry = datatypes.CacheGeometry(
+        num_kv_heads=self.config.num_kv_heads,
+        head_dim=self.config.head_dim,
+    )
+    return {f'layer_{i}': geometry for i in range(self.config.num_layers)}
 
   def compute_final_logits(
       self,

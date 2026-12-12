@@ -90,7 +90,7 @@ from collections.abc import Callable
 import dataclasses
 import functools
 import math
-from typing import Any, Literal, Tuple
+from typing import Any, Literal, Tuple, cast
 
 import flax
 from flax import nnx
@@ -4051,6 +4051,7 @@ def kv_cached_decode_step(
   step_mask = cache_positions <= cur_pos[:, :, None]
   step_logits, next_cache = model(prev_tokens, cur_pos, cache, step_mask)
   assert next_cache is not None
+  next_cache = cast(Cache, next_cache)
   next_token = jnp.argmax(step_logits, axis=-1).astype(jnp.int32)
   step_logprob = compute_token_logprobs(
       step_logits,
