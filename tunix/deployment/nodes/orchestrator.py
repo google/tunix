@@ -82,6 +82,7 @@ from tunix.rl.infra.orchestrator import dataset_utils
 from tunix.rl.infra.orchestrator import eval_program
 from tunix.rl.infra.orchestrator import orchestrator as cluster_orchestrator
 from tunix.rl.infra.orchestrator import otel_events
+from tunix.rl.rollout import openai_wire
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.sft import metrics_logger as metrics_logger_lib
@@ -381,7 +382,12 @@ def load_task_records(
   if not len(dataset):
     raise ValueError(f"data_module {data_module!r} returned an empty dataset.")
   logging.info("Loaded %d task records from %s.", len(dataset), data_module)
-  max_turns = int(hp.config_mapping("agentic_grpo_config")["max_turns"])
+  openai_mode = hp.config_mapping("openai_server_config")["mode"]
+  max_turns = (
+      None
+      if openai_mode == openai_wire.OpenAIServerMode.RL_SESSION.value
+      else int(hp.config_mapping("agentic_grpo_config")["max_turns"])
+  )
 
   # TODO(noghabi): Unify the rollout env construction
   # (`RolloutManager`: `env_cls(**metadata["env_config"])`) with the agentic

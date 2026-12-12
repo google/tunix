@@ -134,6 +134,7 @@ class EpisodeRunner:
     self.is_done: bool = False
     self._events = event_logger or otel_events.OtelEventLogger("tunix.rollout")
     self._on_turn_policy_version: Callable[[int], None] | None = None
+    self._route_key = f"{traj_id}#{id(self):x}"
     self._turn_executor = sampler_turn.SamplerTurnExecutor(
         traj_id=traj_id,
         sampler=sampler,
@@ -143,7 +144,7 @@ class EpisodeRunner:
         # Scope route_key per runner instance (matching
         # RolloutManager.slot_key) so concurrent duplicate-traj_id episodes
         # never share or unpin each other.
-        route_key=f"{traj_id}#{id(self):x}",
+        route_key=self._route_key,
         on_policy_version=self._handle_turn_policy_version,
     )
     self._inner_engine: Optional[rl_collect_engine.TrajectoryCollectEngine] = (
@@ -182,6 +183,10 @@ class EpisodeRunner:
             self.traj_id,
             exc_info=True,
         )
+
+  @property
+  def route_key(self) -> str:
+    return self._route_key
 
   @property
   def is_paused(self) -> bool:
@@ -356,9 +361,7 @@ class EpisodeRunner:
           if routed_experts is not None
           else None,
           topk_token_ids=(
-              [res.topk_token_ids]
-              if res.topk_token_ids is not None
-              else None
+              [res.topk_token_ids] if res.topk_token_ids is not None else None
           ),
           topk_logprobs=(
               [res.topk_logprobs] if res.topk_logprobs is not None else None

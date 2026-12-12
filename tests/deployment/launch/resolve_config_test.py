@@ -30,6 +30,7 @@ from tunix.common import datatypes as common_datatypes
 from tunix.deployment.launch import resolve_config
 from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
+from tunix.rl.rollout import openai_wire
 
 
 class ResolveConfigTest(parameterized.TestCase):
@@ -152,9 +153,7 @@ weight_sync_config:
 
   def test_tokenizer_uses_base_cli_validation(self):
     # A Hugging Face hub id or local path works without HF_TOKEN.
-    env_without_token = {
-        k: v for k, v in os.environ.items() if k != "HF_TOKEN"
-    }
+    env_without_token = {k: v for k, v in os.environ.items() if k != "HF_TOKEN"}
     with mock.patch.dict(os.environ, env_without_token, clear=True):
       hp_hub = resolve_config.initialize([])
       self.assertEqual(
@@ -167,9 +166,7 @@ weight_sync_config:
     self.assertEqual(
         hp.config["tokenizer_config"]["tokenizer_path"], "/tmp/models/qwen"
     )
-    with self.assertRaisesRegex(
-        ValueError, "tokenizer_path must be specified"
-    ):
+    with self.assertRaisesRegex(ValueError, "tokenizer_path must be specified"):
       resolve_config.initialize(["tokenizer_config.tokenizer_path="])
     with self.assertRaisesRegex(ValueError, "tokenizer_type"):
       resolve_config.initialize(["tokenizer_config.tokenizer_type=bpe"])
@@ -766,7 +763,9 @@ weight_sync_config:
           ["batch_size=5", "rl_training_config.mini_batch_size=2"]
       )
 
-    with self.assertRaisesRegex(ValueError, "must be divisible by.*train_micro"):
+    with self.assertRaisesRegex(
+        ValueError, "must be divisible by.*train_micro"
+    ):
       resolve_config.initialize([
           "batch_size=2",
           "rl_training_config.mini_batch_size=1",
@@ -1667,9 +1666,7 @@ weight_sync_config:
 
   def test_tunix_skip_step_on_nan_validation(self):
     hp = resolve_config.initialize(["rl_training_config.skip_step_on_nan=true"])
-    self.assertTrue(
-        hp.config_mapping("rl_training_config")["skip_step_on_nan"]
-    )
+    self.assertTrue(hp.config_mapping("rl_training_config")["skip_step_on_nan"])
     for bad_override in (
         'rl_training_config.skip_step_on_nan="false"',
         "rl_training_config.skip_step_on_nan=1",
@@ -2706,8 +2703,10 @@ weight_sync_config:
         (
             ["weight_sync_config.mode=nccl"],
             ValueError,
-            "weight_sync_mode='nccl' requires GPU accelerators on both trainer"
-            " and rollout",
+            (
+                "weight_sync_mode='nccl' requires GPU accelerators on both"
+                " trainer and rollout"
+            ),
         ),
     ):
       with self.subTest(overrides=overrides):
@@ -3239,6 +3238,7 @@ weight_sync_config:
           "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
           "weight_sync_config.mode=basic",
       ])
+
 
 def _has_key(config: object, dotted_key: str) -> bool:
   """Returns whether the nested mapping `config` has `dotted_key`."""
@@ -4623,8 +4623,10 @@ class EvalRunTest(parameterized.TestCase):
           "ray_template",
           [
               "cluster_config.target=k8s",
-              "cluster_config.k8s.rollout.jobset_yaml="
-              "leaderworkerset.mcjax.ray.yaml",
+              (
+                  "cluster_config.k8s.rollout.jobset_yaml="
+                  "leaderworkerset.mcjax.ray.yaml"
+              ),
           ],
           "Ray rollout template",
       ),
@@ -4920,9 +4922,7 @@ class EvalRunTest(parameterized.TestCase):
 
   def test_maxtext_rollout_cannot_evaluate_its_random_starting_weights(self):
     with self.assertRaisesRegex(ValueError, "would evaluate random weights"):
-      resolve_config.initialize(
-          [*_MAXTEXT_TRAINING_OVERRIDES, "run_mode=eval"]
-      )
+      resolve_config.initialize([*_MAXTEXT_TRAINING_OVERRIDES, "run_mode=eval"])
 
   def test_random_starting_weights_cannot_be_evaluated(self):
     with self.assertRaisesRegex(ValueError, "would evaluate random weights"):
@@ -5160,6 +5160,201 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
               "opd_config.coefficient=0.0",
               override,
           ])
+
+
+class OpenAIServerConfigTest(parameterized.TestCase):
+
+  def test_defaults_to_disabled_and_builds_dataclass(self):
+    hp = resolve_config.initialize([])
+    self.assertEqual(
+        resolve_config.build_openai_server_config(hp),
+        openai_wire.OpenAIServerConfig(),
+    )
+
+  def test_rl_session_parses_overrides_and_infers_model_profile(self):
+    hp = resolve_config.initialize([
+        "openai_server_config.mode=rl_session",
+        "openai_server_config.runner_name=my_runner",
+        "openai_server_config.bind_host=0.0.0.0",
+        "openai_server_config.max_turns=12",
+        "weight_sync_config.in_flight_weight_updates=true",
+        "data_module=my_task.data",
+        "registry_module=my_task.registry",
+    ])
+    cfg = resolve_config.build_openai_server_config(hp)
+    self.assertEqual(
+        cfg,
+        openai_wire.OpenAIServerConfig(
+            mode=openai_wire.OpenAIServerMode.RL_SESSION,
+            bind_host="0.0.0.0",
+            runner_name="my_runner",
+            max_turns=12,
+            model_profile="qwen3",
+        ),
+    )
+    self.assertEqual(resolve_config.task_config_error(hp), "")
+
+    # MaxText rollout with empty `model_id` still resolves from `model_name`.
+    maxtext_hp = resolve_config.initialize([
+        "model_config.model_source=maxtext",
+        "model_config.model_name=qwen3.5-35b-a3b",
+        "model_config.model_id=",
+        "model_config.model_path=/ckpt/qwen3.5/0/items",
+        "model_config.kwargs.maxtext_model_name=qwen3.5-35b-a3b",
+        "weight_sync_config.mode=raiden",
+        "run_mode=eval",
+        *_CHECKPOINT,
+        "openai_server_config.mode=stateless_eval",
+    ])
+    self.assertEqual(
+        resolve_config.build_openai_server_config(maxtext_hp).model_profile,
+        "qwen3.5",
+    )
+
+  def test_rl_session_task_config_error_requires_data_and_registry(self):
+    hp = resolve_config.initialize([
+        "openai_server_config.mode=rl_session",
+        "openai_server_config.runner_name=my_runner",
+        "weight_sync_config.in_flight_weight_updates=true",
+    ])
+    err = resolve_config.task_config_error(hp)
+    self.assertIn("data_module, registry_module", err)
+    self.assertNotIn("env_class_path", err)
+    self.assertNotIn("agent_class_path", err)
+
+  def test_rl_session_eval_run_mode_preserves_in_flight_and_allows_ckpt(self):
+    hp = resolve_config.initialize([
+        "run_mode=eval",
+        "openai_server_config.mode=rl_session",
+        "openai_server_config.runner_name=my_runner",
+        "weight_sync_config.in_flight_weight_updates=true",
+    ])
+    self.assertTrue(
+        hp.config_mapping("weight_sync_config")["in_flight_weight_updates"]
+    )
+    ckpt_hp = resolve_config.initialize([
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "run_mode=eval",
+        *_CHECKPOINT,
+        "openai_server_config.mode=rl_session",
+        "openai_server_config.runner_name=my_runner",
+        "weight_sync_config.in_flight_weight_updates=true",
+    ])
+    self.assertTrue(
+        ckpt_hp.config_mapping("weight_sync_config")["in_flight_weight_updates"]
+    )
+    self.assertEqual(
+        ckpt_hp.config_mapping("weight_sync_config")["mode"], "none"
+    )
+    self.assertEqual(
+        resolve_config.eval_checkpoint_path(ckpt_hp), "/runs/1/checkpoints/20"
+    )
+
+  def test_stateless_eval_rejects_task_driven_runs(self):
+    hp = resolve_config.initialize([
+        "openai_server_config.mode=stateless_eval",
+        "openai_server_config.eval_route_ttl_s=120.0",
+    ])
+    cfg = resolve_config.build_openai_server_config(hp)
+    self.assertEqual(cfg.mode, openai_wire.OpenAIServerMode.STATELESS_EVAL)
+    self.assertEqual(cfg.eval_route_ttl_s, 120.0)
+    self.assertEqual(cfg.model_profile, "qwen3")
+    self.assertIn("stateless_eval", resolve_config.task_config_error(hp))
+
+  @parameterized.named_parameters(
+      (
+          "invalid_mode",
+          ["openai_server_config.mode=bogus"],
+          ValueError,
+          "openai_server_config.mode must be one of",
+      ),
+      (
+          "non_str_mode",
+          ["openai_server_config.mode=123"],
+          TypeError,
+          "openai_server_config.mode must be a str",
+      ),
+      (
+          "rl_session_missing_runner_name",
+          [
+              "openai_server_config.mode=rl_session",
+              "weight_sync_config.in_flight_weight_updates=true",
+          ],
+          ValueError,
+          "runner_name is required",
+      ),
+      (
+          "rl_session_requires_in_flight_weight_updates",
+          [
+              "openai_server_config.mode=rl_session",
+              "openai_server_config.runner_name=my_runner",
+          ],
+          ValueError,
+          "in_flight_weight_updates=true",
+      ),
+      (
+          "rl_session_no_reward_source",
+          [
+              "openai_server_config.mode=rl_session",
+              "openai_server_config.runner_name=my_runner",
+              "openai_server_config.runner_provides_reward=false",
+              "weight_sync_config.in_flight_weight_updates=true",
+          ],
+          ValueError,
+          "runner_provides_reward=false requires at least one entry",
+      ),
+      (
+          "rl_session_runner_reward_with_reward_fn_mode",
+          [
+              "openai_server_config.mode=rl_session",
+              "openai_server_config.runner_name=my_runner",
+              "weight_sync_config.in_flight_weight_updates=true",
+              "agentic_grpo_config.reward_mode=reward_fn",
+              "reward_functions=[tunix.examples.rl.math_gsm8k.gsm8k_rewards]",
+          ],
+          ValueError,
+          "incompatible with agentic_grpo_config.reward_mode='reward_fn'",
+      ),
+      (
+          "stateless_eval_train_mode_rejects_weight_sync",
+          [
+              "openai_server_config.mode=stateless_eval",
+              "weight_sync_config.mode=raiden",
+          ],
+          ValueError,
+          "stateless_eval.*weight_sync_config.mode='none'",
+      ),
+      (
+          "stateless_eval_train_mode_rejects_checkpoint_step",
+          [
+              "openai_server_config.mode=stateless_eval",
+              "eval_config.checkpoint_dir=/ckpt/run",
+              "eval_config.checkpoint_step=42",
+          ],
+          ValueError,
+          "stateless_eval.*checkpoint_step requires run_mode=eval",
+      ),
+      (
+          "unknown_model_profile",
+          [
+              "openai_server_config.mode=stateless_eval",
+              "openai_server_config.model_profile=nonexistent_family",
+          ],
+          ValueError,
+          "Unknown OpenAI model profile",
+      ),
+      (
+          "invalid_bind_port",
+          ["openai_server_config.bind_port=70000"],
+          ValueError,
+          "bind_port must be <= 65535",
+      ),
+  )
+  def test_rejects_invalid_openai_server_config(
+      self, overrides, exc_type, regex
+  ):
+    with self.assertRaisesRegex(exc_type, regex):
+      resolve_config.initialize(overrides)
 
 
 if __name__ == "__main__":

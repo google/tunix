@@ -57,6 +57,7 @@
           "max_response_length": 1024,
           "max_tokens_to_generate": 1024,
           "num_logprobs": 1,
+          "openai_server_config": null,
           "overlong_filter": false,
           "partial_rollout": false,
           "return_logprobs": true,
@@ -91,6 +92,7 @@
           "max_response_length": 1024,
           "max_tokens_to_generate": 1024,
           "num_logprobs": 1,
+          "openai_server_config": null,
           "overlong_filter": false,
           "partial_rollout": false,
           "return_logits": false,
@@ -232,7 +234,7 @@
         ],
         "kwargs": {
           "config_sha256": "<resolve_config.config_fingerprint(hp)>",
-          "drain_fn": "<function tunix.deployment.nodes.rollout.main.<locals>.grpc_server_main.<locals>._drain>",
+          "drain_fn": "<function tunix.deployment.nodes.rollout._serve_rollout_worker.<locals>._drain>",
           "extra_metadata": {
             "trajectory_store_config": null
           },

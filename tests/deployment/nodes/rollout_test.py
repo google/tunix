@@ -21,6 +21,7 @@ import dataclasses
 import functools
 import json
 import os
+import signal
 import types
 from typing import Any
 from unittest import mock
@@ -532,9 +533,7 @@ class RolloutConfigPlumbingTest(absltest.TestCase):
       self.assertEqual(_rollout_config().seed, 42)
       self.assertEqual(_vllm_engine_kwargs()["seed"], 42)
       self.assertEqual(_rollout_config("rollout_config.seed=0").seed, 0)
-      self.assertEqual(
-          _vllm_engine_kwargs("rollout_config.seed=0")["seed"], 0
-      )
+      self.assertEqual(_vllm_engine_kwargs("rollout_config.seed=0")["seed"], 0)
 
     multi_argv = (
         "cluster_config.target=k8s",
@@ -921,16 +920,12 @@ class SamplerTest(absltest.TestCase):
             return_value=_vllm_jax_builder,
         ),
     ):
-      delegate = rollout._fs_sync_delegate(
-          _hp(*fs_argv), "rollout-0", config
-      )
+      delegate = rollout._fs_sync_delegate(_hp(*fs_argv), "rollout-0", config)
     self.assertEqual(builder_calls, [(mock.sentinel.model_cfg, None)])
     if delegate is None or not delegate._synchronizers:
       self.fail("mode=fs built no synchronizer.")
     synchronizer = delegate._synchronizers[0]
-    self.assertIsInstance(
-        synchronizer, rollout.fs_synchronizer.FSSynchronizer
-    )
+    self.assertIsInstance(synchronizer, rollout.fs_synchronizer.FSSynchronizer)
     assert isinstance(synchronizer, rollout.fs_synchronizer.FSSynchronizer)
     # Inference-only buffers (cos_sin_cache) are filtered out before
     # building dst_shapes; vLLM `model.` prefix is dropped by param_key.
@@ -968,9 +963,7 @@ class SamplerTest(absltest.TestCase):
       rollout._fs_sync_delegate(
           _hp(*fs_argv),
           "rollout-0",
-          dataclasses.replace(
-              config, rollout_vllm_tpu_backend_type="torchax"
-          ),
+          dataclasses.replace(config, rollout_vllm_tpu_backend_type="torchax"),
       )
 
     # Families without `HF -> vllm_jax` manifest support fail fast pre-init.
@@ -1019,8 +1012,7 @@ class SamplerTest(absltest.TestCase):
                 rollout.node_utils, "create_mesh", return_value=mock.sentinel.m
             ),
             mock.patch(
-                "tunix.rl.rollout.inprocess_vllm_sampler."
-                "InprocessVllmSampler"
+                "tunix.rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler"
             ) as mock_sampler_cls,
         ):
           rollout._create_inprocess_vllm_sampler(
@@ -1338,9 +1330,9 @@ class _FakeScannedCheckpointLoader:
   load_scanned_checkpoint: mock.MagicMock
 
 
-def _fake_scanned_checkpoint_loader() -> tuple[
-    _FakeScannedCheckpointLoader, dict[str, types.ModuleType]
-]:
+def _fake_scanned_checkpoint_loader() -> (
+    tuple[_FakeScannedCheckpointLoader, dict[str, types.ModuleType]]
+):
   """Returns a fake MaxText `scanned_checkpoint_loader` to install.
 
   `rollout._load_eval_checkpoint` imports the loader when it runs, so the fake
@@ -1432,8 +1424,10 @@ class LoadEvalCheckpointTest(absltest.TestCase):
   def test_restores_with_the_engine_kwargs_maxtext_overrides(self):
     argv = (
         *_EVAL_CHECKPOINT_ARGV,
-        "vllm_config.engine_kwargs.additional_config.maxtext_config"
-        ".use_multimodal=false",
+        (
+            "vllm_config.engine_kwargs.additional_config.maxtext_config"
+            ".use_multimodal=false"
+        ),
     )
     sampler = self._inprocess_sampler(*argv)
 
@@ -2091,6 +2085,274 @@ class TorchTpuVllmRolloutTest(absltest.TestCase):
         NotImplementedError, "Qwen3.8 vLLM rollout weight sync without MaxText"
     ):
       rollout._validate_rollout_config(hp)
+
+
+class OpenAIServerRolloutNodeTest(absltest.TestCase):
+  """Tests OpenAI server config wiring and lifecycle in `rollout.py`."""
+
+  def _run_main(
+      self,
+      argv: list[str],
+      worker_service: mock.MagicMock,
+      *,
+      context: Any = ...,
+      serve_side_effect: Any = None,
+  ) -> tuple[mock.MagicMock, mock.AsyncMock]:
+    effective_context = mock.Mock() if context is ... else context
+    with contextlib.ExitStack() as stack:
+      stack.enter_context(mock.patch.dict(os.environ))
+      mock_import = stack.enter_context(
+          mock.patch.object(rollout.importlib, "import_module")
+      )
+      stack.enter_context(mock.patch.object(gcs_cache, "restore_jax_cache"))
+      stack.enter_context(mock.patch.object(node_utils, "load_hf_tokenizer"))
+      stack.enter_context(
+          mock.patch.object(
+              rollout, "_create_rollout_worker", return_value=worker_service
+          )
+      )
+      serve_worker = stack.enter_context(
+          mock.patch.object(
+              node_utils,
+              "serve_worker",
+              new_callable=mock.AsyncMock,
+              side_effect=serve_side_effect,
+          )
+      )
+      rollout.main(argv, context=effective_context)
+    return mock_import, serve_worker
+
+  def test_rollout_config_plumbs_rl_session_and_stateless_eval(self):
+    for overrides in (
+        (
+            "openai_server_config.mode=rl_session",
+            "openai_server_config.runner_name=my_runner",
+            "openai_server_config.bind_host=127.0.0.1",
+            "openai_server_config.max_turns=16",
+            "weight_sync_config.in_flight_weight_updates=true",
+        ),
+        (
+            "openai_server_config.mode=stateless_eval",
+            "openai_server_config.served_model_name=eval-model",
+        ),
+    ):
+      with self.subTest(overrides=overrides):
+        hp = _hp(*overrides)
+        cfg = rollout._rollout_config(
+            hp, mock.Mock(), sampler_type="inprocess_vllm"
+        )
+        self.assertEqual(
+            cfg.openai_server_config,
+            resolve_config.build_openai_server_config(hp),
+        )
+
+  def _run_stateless_eval_until_sigterm(
+      self, context: Any
+  ) -> tuple[list[str], mock.MagicMock, mock.MagicMock, mock.AsyncMock]:
+    events: list[str] = []
+    sampler = mock.MagicMock()
+    sampler.initialize.side_effect = lambda: events.append("sampler_init")
+    sampler.start = mock.AsyncMock(
+        side_effect=lambda: events.append("sampler_start")
+    )
+    sampler.stop = mock.AsyncMock(
+        side_effect=lambda: events.append("sampler_stop")
+    )
+    cache_syncer = mock.MagicMock()
+    cache_syncer.sync.side_effect = lambda **kw: events.append("cache_sync")
+    cache_syncer.wait.side_effect = lambda: events.append("cache_wait")
+    server = mock.MagicMock(base_url="http://127.0.0.1:41234")
+    server.start = mock.AsyncMock(
+        side_effect=lambda: events.append("server_start")
+    )
+    server.stop = mock.AsyncMock(
+        side_effect=lambda: events.append("server_stop")
+    )
+    orig_wait = asyncio.Event.wait
+    signaled = False
+
+    async def _raise_sigterm_on_wait(event: asyncio.Event) -> bool:
+      nonlocal signaled
+      if not signaled:
+        signaled = True
+        signal.raise_signal(signal.SIGTERM)
+      return await orig_wait(event)
+
+    from tunix.rl.rollout import openai_renderer  # pylint: disable=g-import-not-at-top
+    from tunix.rl.rollout import openai_server  # pylint: disable=g-import-not-at-top
+
+    with contextlib.ExitStack() as stack:
+      stack.enter_context(mock.patch.dict(os.environ))
+      mock_import = stack.enter_context(
+          mock.patch.object(rollout.importlib, "import_module")
+      )
+      stack.enter_context(mock.patch.object(gcs_cache, "restore_jax_cache"))
+      stack.enter_context(
+          mock.patch.object(
+              gcs_cache, "JaxCacheSyncer", return_value=cache_syncer
+          )
+      )
+      stack.enter_context(mock.patch.object(node_utils, "load_hf_tokenizer"))
+      create_worker = stack.enter_context(
+          mock.patch.object(rollout, "_create_rollout_worker")
+      )
+      serve_worker = stack.enter_context(
+          mock.patch.object(
+              node_utils, "serve_worker", new_callable=mock.AsyncMock
+          )
+      )
+      stack.enter_context(
+          mock.patch.dict(
+              rollout._SAMPLER_BUILDERS,
+              {"inprocess_vllm": mock.Mock(return_value=sampler)},
+          )
+      )
+      stack.enter_context(
+          mock.patch.object(openai_renderer, "HfJinjaChatRenderer")
+      )
+      stack.enter_context(
+          mock.patch.object(
+              openai_server, "OpenAIRolloutServer", return_value=server
+          )
+      )
+      stack.enter_context(
+          mock.patch.object(asyncio.Event, "wait", new=_raise_sigterm_on_wait)
+      )
+      rollout.main(
+          [
+              "openai_server_config.mode=stateless_eval",
+              "registry_module=should.not.import",
+              "cluster_config.run_id=eval_run",
+          ],
+          context=context,
+      )
+    return events, mock_import, create_worker, serve_worker
+
+  def test_main_stateless_eval_serves_directly_without_worker_or_discovery(
+      self,
+  ):
+    failing_context = mock.Mock()
+    failing_context.ipc.discovery.register.side_effect = AssertionError(
+        "discovery.register must not be called in stateless_eval"
+    )
+    for label, ctx in (
+        ("failing_discovery", failing_context),
+        ("no_context", None),
+    ):
+      with self.subTest(context=label):
+        events, mock_import, create_worker, serve_worker = (
+            self._run_stateless_eval_until_sigterm(ctx)
+        )
+        mock_import.assert_not_called()
+        create_worker.assert_not_called()
+        serve_worker.assert_not_awaited()
+        self.assertEqual(
+            events,
+            [
+                "sampler_init",
+                "sampler_start",
+                "cache_sync",
+                "server_start",
+                "server_stop",
+                "cache_wait",
+                "sampler_stop",
+            ],
+        )
+    failing_context.ipc.discovery.register.assert_not_called()
+
+  def test_wait_for_shutdown_signal_propagates_cancellation(self):
+    async def _run() -> None:
+      task = asyncio.create_task(rollout._wait_for_shutdown_signal())
+      await asyncio.sleep(0)
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+
+    asyncio.run(_run())
+
+  def test_create_rollout_worker_rl_session_skips_adapter_and_chat_parser(self):
+    hp = _hp(
+        "openai_server_config.mode=rl_session",
+        "openai_server_config.runner_name=my_runner",
+        "weight_sync_config.in_flight_weight_updates=true",
+        "data_module=my_task.data",
+        "registry_module=my_task.registry",
+    )
+    raw_tok = mock.Mock()
+    with (
+        mock.patch.dict(
+            rollout._SAMPLER_BUILDERS,
+            {"inprocess_vllm": mock.Mock(return_value=mock.Mock())},
+        ),
+        mock.patch.object(
+            rollout, "_create_chat_parser", side_effect=AssertionError("unused")
+        ),
+        mock.patch.object(
+            rollout.rollout_worker, "RolloutWorker"
+        ) as worker_cls,
+    ):
+      rollout._create_rollout_worker(hp, "rollout-0", raw_tok)
+    self.assertIs(worker_cls.call_args.kwargs["tokenizer"], raw_tok)
+    self.assertIsNone(worker_cls.call_args.kwargs["chat_parser"])
+
+  def test_main_rl_session_keeps_start_lazy_and_drains_once_on_error(self):
+    rl_argv = [
+        "openai_server_config.mode=rl_session",
+        "openai_server_config.runner_name=my_runner",
+        "weight_sync_config.in_flight_weight_updates=true",
+        "data_module=my_task.data",
+        "registry_module=my_task.registry",
+    ]
+    worker_service = mock.MagicMock(trajectory_store=None)
+    worker_service.start = mock.AsyncMock()
+    worker_service.start_openai_server = mock.AsyncMock()
+    worker_service.stop_openai_server = mock.AsyncMock()
+    worker_service.sampler.stop = mock.AsyncMock()
+    _, serve_worker = self._run_main(rl_argv, worker_service)
+
+    worker_service.start.assert_not_awaited()
+    worker_service.start_openai_server.assert_not_awaited()
+    serve_worker.assert_awaited_once()
+    self.assertEqual(
+        serve_worker.call_args.kwargs["extra_metadata"],
+        {"trajectory_store_config": None},
+    )
+
+    # Port-bind error before `serve_worker`'s drain hook still drains once,
+    # stopping the OpenAI HTTP server before worker/sampler teardown.
+    drain_order: list[str] = []
+    bind_worker = mock.MagicMock(trajectory_store=None)
+    bind_worker.stop_openai_server = mock.AsyncMock(
+        side_effect=lambda: drain_order.append("stop_openai_server")
+    )
+    bind_worker.stop.side_effect = lambda: drain_order.append("stop")
+    bind_worker.sampler.stop = mock.AsyncMock(
+        side_effect=lambda: drain_order.append("sampler_stop")
+    )
+    with self.assertRaisesRegex(OSError, "port in use"):
+      self._run_main(
+          rl_argv, bind_worker, serve_side_effect=OSError("port in use")
+      )
+    self.assertEqual(
+        drain_order, ["stop_openai_server", "stop", "sampler_stop"]
+    )
+
+    # `SystemExit(1)` after `serve_worker` already called `drain_fn` does not
+    # drain a second time.
+    abort_worker = mock.MagicMock(trajectory_store=None)
+    abort_worker.stop_openai_server = mock.AsyncMock()
+    abort_worker.sampler.stop = mock.AsyncMock()
+
+    async def _drain_then_exit(*args, **kwargs):
+      del args
+      await kwargs["drain_fn"]()
+      raise SystemExit(1)
+
+    with self.assertRaises(SystemExit):
+      self._run_main(rl_argv, abort_worker, serve_side_effect=_drain_then_exit)
+    abort_worker.stop.assert_called_once_with()
+    abort_worker.stop_openai_server.assert_awaited_once_with()
+    abort_worker.sampler.stop.assert_awaited_once_with()
 
 
 if __name__ == "__main__":

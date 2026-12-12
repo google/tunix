@@ -844,6 +844,24 @@ class LoadPromptItemsTest(absltest.TestCase):
         },
     )
 
+  def test_rl_session_leaves_prompt_max_turns_unset(self):
+    hp = _config(
+        f"data_module={self._data_module()}",
+        "task_name=swe",
+        "agentic_grpo_config.max_turns=8",
+        "openai_server_config.mode=rl_session",
+        "openai_server_config.runner_name=swe_runner",
+        "openai_server_config.max_turns=100",
+        "weight_sync_config.in_flight_weight_updates=true",
+    )
+    items = orchestrator.load_prompt_items(hp)
+    item = items[0]
+    assert item is not None
+    # `rl_session` leaves `RolloutRequest.max_turns=None` so
+    # `OpenAISessionDriver` honors `openai_server_config.max_turns` instead of
+    # silently capping at `agentic_grpo_config.max_turns`.
+    self.assertIsNone(item["max_turns"])
+
   def test_reshuffles_each_epoch(self):
     data_module = self._data_module(
         "import grain\n\n"
@@ -1839,6 +1857,12 @@ class MainTest(parameterized.TestCase):
   def test_requires_discovery_context(self):
     with self.assertRaisesRegex(RuntimeError, "discovery"):
       orchestrator.main([], None)
+
+  def test_rejects_stateless_eval_mode(self):
+    with self.assertRaisesRegex(ValueError, "stateless_eval"):
+      orchestrator.main(
+          ["openai_server_config.mode=stateless_eval"], mock.Mock()
+      )
 
   def _recipe(self) -> str:
     """Writes a task recipe with its data and reward modules; returns its path."""
