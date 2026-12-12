@@ -904,6 +904,322 @@ class VllmSamplerConfigTest(absltest.TestCase):
     )
     self.assertFalse(override_sampler.args["language_model_only"])
 
+  # NEW_MODEL_DESIGN / TPU_MULTIPROCESS_DP follow the resolved local sizes.
+
+  def _make_engine_mesh(self, data, model, *, multi_process=False):
+    mesh = self._make_mock_mesh(data * model)
+    mesh.shape = {"data": data, "model": model}
+    mesh.is_multi_process = multi_process
+    return mesh
+
+  def _make_sampler_in_job(self, config, process_count):
+    with mock.patch.object(
+        vllm_sampler.jax, "process_count", return_value=process_count
+    ):
+      return self._make_sampler(config)
+
+  def _parallelism_env(self):
+    return {
+        name: os.environ.get(name)
+        for name in ("NEW_MODEL_DESIGN", "TPU_MULTIPROCESS_DP")
+    }
+
+  def test_host_local_dp1_uses_the_2d_mesh_with_global_dp(self):
+    # Two hosts, each running its own engine (global rollout DP 2, local DP
+    # 1). RLCluster passes the local sizes and a host-local mesh. Stale values
+    # lose: NEW_MODEL_DESIGN=0 because the 2D mesh path honors device_indexes,
+    # TPU_MULTIPROCESS_DP=0 because tpu-inference's multi-process DP would
+    # rewrite the TPU environment of this process.
+    os.environ["NEW_MODEL_DESIGN"] = "1"
+    os.environ["TPU_MULTIPROCESS_DP"] = "1"
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 8),
+        tensor_parallel_size=8,
+        data_parallel_size=1,
+        init_with_random_weights=False,
+    )
+    sampler = self._make_sampler_in_job(config, process_count=2)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "0", "TPU_MULTIPROCESS_DP": "0"},
+    )
+    self.assertEqual(sampler.args["tensor_parallel_size"], 8)
+    self.assertEqual(sampler.args["data_parallel_size"], 1)
+    strategy = sampler.args["additional_config"]["sharding"][
+        "sharding_strategy"
+    ]
+    self.assertEqual(strategy["device_indexes"], list(range(8)))
+
+  def test_host_local_dp1_with_inferred_sizes(self):
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 4), init_with_random_weights=False
+    )
+    sampler = self._make_sampler_in_job(config, process_count=4)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "0", "TPU_MULTIPROCESS_DP": "0"},
+    )
+    self.assertEqual(sampler.args["tensor_parallel_size"], 4)
+    self.assertEqual(sampler.args["data_parallel_size"], 1)
+
+  def test_host_local_dp2_overrides_stale_env(self):
+    # Explicit values, not setdefault: stale ones from the environment lose.
+    os.environ["NEW_MODEL_DESIGN"] = "0"
+    os.environ["TPU_MULTIPROCESS_DP"] = "1"
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(2, 4),
+        tensor_parallel_size=4,
+        data_parallel_size=2,
+        init_with_random_weights=False,
+    )
+    sampler = self._make_sampler_in_job(config, process_count=2)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "1", "TPU_MULTIPROCESS_DP": "0"},
+    )
+    self.assertEqual(sampler.args["tensor_parallel_size"], 4)
+    self.assertEqual(sampler.args["data_parallel_size"], 2)
+
+  def test_host_local_expert_parallelism_keeps_new_model_design(self):
+    # A host-local MoE engine with dp == 1 but ep > 1: tpu-inference's 2D mesh
+    # has no expert axis, so NEW_MODEL_DESIGN=1 wins over a stale value.
+    os.environ["NEW_MODEL_DESIGN"] = "0"
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 8),
+        tensor_parallel_size=4,
+        data_parallel_size=1,
+        expert_parallel_size=2,
+        init_with_random_weights=False,
+    )
+    self._make_sampler_in_job(config, process_count=2)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "1", "TPU_MULTIPROCESS_DP": "0"},
+    )
+
+  def test_host_local_attention_dp_keeps_new_model_design(self):
+    # tpu-inference rejects attention DP without NEW_MODEL_DESIGN.
+    os.environ["NEW_MODEL_DESIGN"] = "0"
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 8),
+        tensor_parallel_size=8,
+        data_parallel_size=1,
+        enable_dp_attention=True,
+        init_with_random_weights=False,
+    )
+    self._make_sampler_in_job(config, process_count=2)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "1", "TPU_MULTIPROCESS_DP": "0"},
+    )
+
+  def test_single_controller_dp2_sets_only_new_model_design(self):
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(2, 4),
+        data_parallel_size=2,
+        init_with_random_weights=False,
+    )
+    self._make_sampler_in_job(config, process_count=1)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "1", "TPU_MULTIPROCESS_DP": None},
+    )
+
+  def test_single_controller_dp1_leaves_env_alone(self):
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 8), init_with_random_weights=False
+    )
+    self._make_sampler_in_job(config, process_count=1)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": None, "TPU_MULTIPROCESS_DP": None},
+    )
+
+  def test_single_controller_dp1_with_device_order_uses_the_2d_mesh(self):
+    # The caller ordered the devices: a stale NEW_MODEL_DESIGN=1 would make
+    # tpu-inference rebuild the mesh and drop that order.
+    os.environ["NEW_MODEL_DESIGN"] = "1"
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 8),
+        device_order="ici_ring",
+        init_with_random_weights=False,
+    )
+    self._make_sampler_in_job(config, process_count=1)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "0", "TPU_MULTIPROCESS_DP": None},
+    )
+
+  def test_multi_process_mesh_is_not_host_local(self):
+    # One global engine mesh over every process's devices (no host-local
+    # rollout): TPU_MULTIPROCESS_DP stays untouched.
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(1, 16, multi_process=True),
+        init_with_random_weights=False,
+    )
+    self._make_sampler_in_job(config, process_count=2)
+
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": None, "TPU_MULTIPROCESS_DP": None},
+    )
+
+  def test_inferred_dp_sets_new_model_design(self):
+    # dp=-1 with tp=4 on 8 devices resolves to dp=2. Reading the raw config
+    # value (-1) would leave NEW_MODEL_DESIGN unset although the engine gets
+    # data_parallel_size=2.
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_mock_mesh(8),
+        tensor_parallel_size=4,
+        init_with_random_weights=False,
+    )
+    sampler = self._make_sampler_in_job(config, process_count=1)
+
+    self.assertEqual(sampler.args["data_parallel_size"], 2)
+    self.assertEqual(os.environ.get("NEW_MODEL_DESIGN"), "1")
+
+  def test_no_mesh_uses_configured_sizes(self):
+    os.environ.pop("NEW_MODEL_DESIGN", None)
+    os.environ.pop("TPU_MULTIPROCESS_DP", None)
+    config = vllm_sampler.VllmConfig(
+        mesh=None,
+        tensor_parallel_size=4,
+        data_parallel_size=2,
+        init_with_random_weights=False,
+    )
+    with mock.patch.object(vllm_sampler.jax, "process_count") as process_count:
+      self._make_sampler(config)
+
+    # Without a mesh the JAX backend may not be up yet; it is not queried.
+    process_count.assert_not_called()
+    self.assertEqual(
+        self._parallelism_env(),
+        {"NEW_MODEL_DESIGN": "1", "TPU_MULTIPROCESS_DP": None},
+    )
+
+  def test_ici_ring_with_dp_above_one_warns(self):
+    config = vllm_sampler.VllmConfig(
+        mesh=self._make_engine_mesh(2, 4),
+        tensor_parallel_size=4,
+        data_parallel_size=2,
+        device_order="ici_ring",
+        init_with_random_weights=False,
+    )
+    with mock.patch.object(vllm_sampler.logging, "warning") as warning:
+      self._make_sampler_in_job(config, process_count=2)
+
+    messages = [c.args[0] % c.args[1:] for c in warning.call_args_list]
+    self.assertTrue(
+        any("device_order='ici_ring'" in m for m in messages), messages
+    )
+
+  def test_no_ring_warning_without_ici_ring_or_with_dp1(self):
+    for device_order, data, model in (
+        ("auto", 2, 4),
+        (None, 2, 4),
+        ("ici_ring", 1, 8),
+    ):
+      with self.subTest(device_order=device_order, data=data):
+        config = vllm_sampler.VllmConfig(
+            mesh=self._make_engine_mesh(data, model),
+            tensor_parallel_size=model,
+            data_parallel_size=data,
+            device_order=device_order,
+            init_with_random_weights=False,
+        )
+        with mock.patch.object(vllm_sampler.logging, "warning") as warning:
+          self._make_sampler_in_job(config, process_count=2)
+        messages = [c.args[0] % c.args[1:] for c in warning.call_args_list]
+        self.assertFalse(any("ici_ring" in m for m in messages), messages)
+
+  def test_host_local_dp_above_one_logs_that_the_order_is_dropped(self):
+    # tpu-inference rebuilds the mesh of any engine with dp > 1, so the
+    # default "auto" (or no hint) loses the host-local mesh's order too:
+    # an info log. "ici_ring" gets the warning instead.
+    for device_order, data, model, process_count, logged in (
+        ("auto", 2, 4, 2, True),
+        ("preserve", 2, 4, 2, True),
+        (None, 2, 4, 2, True),
+        ("ici_ring", 2, 4, 2, False),
+        ("auto", 1, 8, 2, False),
+        ("auto", 2, 4, 1, False),
+    ):
+      with self.subTest(
+          device_order=device_order, data=data, process_count=process_count
+      ):
+        config = vllm_sampler.VllmConfig(
+            mesh=self._make_engine_mesh(data, model),
+            tensor_parallel_size=model,
+            data_parallel_size=data,
+            device_order=device_order,
+            init_with_random_weights=False,
+        )
+        with mock.patch.object(vllm_sampler.logging, "info") as info:
+          self._make_sampler_in_job(config, process_count=process_count)
+        messages = [
+            c.args[0] % c.args[1:]
+            for c in info.call_args_list
+            if "builds its own mesh" in str(c.args[0])
+        ]
+        if logged:
+          self.assertLen(messages, 1)
+          self.assertIn(f"device_order={device_order!r}", messages[0])
+        else:
+          self.assertEmpty(messages)
+
+  def test_device_order_must_be_known(self):
+    for device_order in (None, "preserve", "auto", "ici_ring"):
+      self.assertEqual(
+          vllm_sampler.VllmConfig(device_order=device_order).device_order,
+          device_order,
+      )
+    with self.assertRaisesRegex(ValueError, "device_order"):
+      vllm_sampler.VllmConfig(device_order="snake")
+
+  def test_weight_sync_reshard_fn_honors_pre_reshard_barrier(self):
+    for pre_reshard_barrier in (True, False):
+      with self.subTest(pre_reshard_barrier=pre_reshard_barrier):
+        config = vllm_sampler.VllmConfig(
+            init_with_random_weights=False,
+            additional_config={"maxtext_config": {}},
+            pre_reshard_barrier=pre_reshard_barrier,
+        )
+        sampler = self._make_sampler(config)
+        sampler.to_hf_key_mappings = None
+        with mock.patch.object(
+            vllm_sampler.utils, "transfer_state_directly"
+        ) as transfer, mock.patch.object(vllm_sampler.jax, "effects_barrier"):
+          sampler.update_params({})
+
+        reshard_fn = transfer.call_args.kwargs["reshard_fn"]
+        if pre_reshard_barrier:
+          # Unchanged default: the plain function, as before.
+          self.assertIs(reshard_fn, vllm_sampler.reshard.reshard_pytree)
+        else:
+          self.assertIsInstance(reshard_fn, functools.partial)
+          self.assertIs(reshard_fn.func, vllm_sampler.reshard.reshard_pytree)
+          self.assertEqual(reshard_fn.keywords, {"pre_reshard_barrier": False})
+
 
 class VllmSamplerTokenInputTest(absltest.TestCase):
   """Explicit token-ID prompts through the real sampler with a fake engine."""
@@ -950,6 +1266,7 @@ class VllmSamplerTokenInputTest(absltest.TestCase):
         sampling_kwargs={},
         overlap_postprocessing=False,  # upstream 323946941 added this field
         num_logprobs=1,
+        pre_reshard_barrier=True,
     )
     obj._driver = None
     obj._request_counter = itertools.count()

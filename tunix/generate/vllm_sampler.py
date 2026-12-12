@@ -26,7 +26,7 @@ from itertools import count
 import json
 import os
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, cast, get_args
 
 from absl import logging
 from flax import nnx
@@ -42,6 +42,7 @@ from tunix.generate import vllm_hf_manifest
 from tunix.generate.mappings import MappingConfig
 from tunix.generate.vllm_async_driver import VLLMInProcessDriver
 from tunix.models import hf_mapping
+from tunix.utils import mesh as mesh_lib
 from tunix.utils import reshard
 from tunix.utils import sharding_utils
 from vllm import LLM
@@ -90,9 +91,18 @@ class VllmConfig:
   data_parallel_size: int = -1
   tensor_parallel_size: int = -1
   expert_parallel_size: int = 1
+  # The layout the caller built `mesh` with ("preserve", "auto" or "ici_ring",
+  # see `tunix.utils.mesh.create_mesh`), or None. Only a hint: the sampler
+  # forwards the mesh's device order as is. With data parallelism > 1
+  # tpu-inference rebuilds the mesh and drops that order: a warning for
+  # "ici_ring", an info log for any other order of a host-local engine.
+  device_order: Optional[mesh_lib.DeviceOrder] = None
   # Default to True to ensure old weights are deleted to free up HBM memory
   delete_dst_buffers: bool = True
   reshard_chunk_size: Optional[int] = None
+  # False skips the one-time cross-process barrier before the first
+  # multi-controller weight sync (`reshard.reshard_pytree`).
+  pre_reshard_barrier: bool = True
   # The weight sync materializes a second copy of the sampler weights on HBM
   # while the new values are resharded in; freeing the KV cache first makes
   # room for that copy. When the copy fits next to the KV pool anyway (small
@@ -146,6 +156,13 @@ class VllmConfig:
       )
     if isinstance(self.num_logprobs, bool) or self.num_logprobs < 1:
       raise ValueError(f"num_logprobs must be >= 1, got {self.num_logprobs}")
+    if self.device_order is not None and self.device_order not in get_args(
+        mesh_lib.DeviceOrder
+    ):
+      raise ValueError(
+          "device_order must be None or one of"
+          f" {get_args(mesh_lib.DeviceOrder)}, got {self.device_order!r}"
+      )
     if engine_kwargs:
       for key, value in engine_kwargs.items():
         logging.info(
@@ -332,6 +349,100 @@ def _install_target_buffer(
   set_tgt_value(tgt_key, new_arr)
 
 
+def _engine_parallelism_sizes(config: VllmConfig) -> Tuple[int, int, int]:
+  """Returns the engine's `(tp, dp, ep)`, resolved against `config.mesh`.
+
+  `config.mesh` is the engine's own mesh: the rollout mesh on a single
+  controller or Pathways, or the host-local mesh `RLCluster` builds for
+  host-local rollout, so these are the engine's local sizes. Sizes left at -1
+  are inferred from the mesh by `utils.resolve_parallelism_sizes`; explicit
+  sizes pass through. Without a mesh (the JAX backend may not be initialized
+  yet) the configured sizes are returned unchanged, -1 included.
+
+  Args:
+    config: The sampler config.
+
+  Returns:
+    The tensor, data and expert parallel sizes of the engine.
+  """
+  if config.mesh is None:
+    return (
+        config.tensor_parallel_size,
+        config.data_parallel_size,
+        config.expert_parallel_size,
+    )
+  return utils.resolve_parallelism_sizes(
+      mesh=config.mesh,
+      tensor_parallel_size=config.tensor_parallel_size,
+      data_parallel_size=config.data_parallel_size,
+      expert_parallel_size=config.expert_parallel_size,
+  )
+
+
+def _configure_parallelism_env(config: VllmConfig) -> None:
+  """Sets tpu-inference's `NEW_MODEL_DESIGN` and `TPU_MULTIPROCESS_DP`.
+
+  Both follow the engine's resolved parallelism (not a global one) and are set
+  explicitly, so a stale value in the environment cannot win. The engine is
+  host-local when its mesh holds only this process's devices in a
+  multi-process job, i.e. every process runs its own engine.
+
+  * dp > 1, ep > 1 or attention DP: `NEW_MODEL_DESIGN=1`. tpu-inference needs
+    it for all three: its 2D mesh (`NEW_MODEL_DESIGN=0`) has dp x tp devices
+    and no expert or attention-DP axis. tpu-inference then builds its own
+    mesh, so the order of `config.mesh` is not applied: a warning says so for
+    `device_order="ici_ring"`, an info log for any other order (or None) of a
+    host-local engine.
+  * Otherwise, when the caller ordered the devices (a host-local engine, or a
+    `device_order` hint): `NEW_MODEL_DESIGN=0`, so tpu-inference's 2D mesh
+    keeps the order of `device_indexes`.
+  * A host-local engine also gets `TPU_MULTIPROCESS_DP=0`: tpu-inference's
+    multi-process DP (one engine process per DP rank, for `vllm serve`) would
+    rewrite this process's TPU environment (`TPU_VISIBLE_CHIPS`,
+    `TPU_PROCESS_BOUNDS`, ...) for chip isolation, and each engine here runs
+    in-process on a mesh it was given.
+  * Otherwise the variables are left as they are.
+
+  Args:
+    config: The sampler config.
+  """
+
+  _, dp, ep = _engine_parallelism_sizes(config)
+  is_host_local = (
+      config.mesh is not None
+      and not config.mesh.is_multi_process
+      and jax.process_count() > 1
+  )
+  if is_host_local:
+    os.environ["TPU_MULTIPROCESS_DP"] = "0"
+  if dp > 1 or ep > 1 or config.enable_dp_attention:
+    os.environ["NEW_MODEL_DESIGN"] = "1"
+    sizes = (
+        f"data_parallel_size={dp}, expert_parallel_size={ep},"
+        f" enable_dp_attention={config.enable_dp_attention}"
+    )
+    if config.device_order == "ici_ring":
+      logging.warning(
+          "VllmConfig.device_order='ici_ring' is not applied to the vLLM"
+          " engine: with %s, tpu-inference runs NEW_MODEL_DESIGN=1 and"
+          " builds its own mesh with"
+          " jax.experimental.mesh_utils.create_device_mesh, which reorders"
+          " the devices.",
+          sizes,
+      )
+    elif is_host_local:
+      logging.info(
+          "tpu-inference builds its own mesh for this host-local vLLM"
+          " engine: with %s it runs NEW_MODEL_DESIGN=1 and calls"
+          " jax.experimental.mesh_utils.create_device_mesh, so the device"
+          " order of VllmConfig.mesh (device_order=%r) is not applied.",
+          sizes,
+          config.device_order,
+      )
+  elif is_host_local or config.device_order is not None:
+    os.environ["NEW_MODEL_DESIGN"] = "0"
+
+
 class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
   """A sampler for vLLM-style autoregressive decoding using JAX and NNX models.
 
@@ -360,9 +471,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
     if config.tpu_backend_type:
       os.environ["TPU_BACKEND_TYPE"] = config.tpu_backend_type
 
-    # vLLM DP only works with the new model design
-    if config.data_parallel_size > 1:
-      os.environ["NEW_MODEL_DESIGN"] = "1"
+    _configure_parallelism_env(config)
 
     # tpu-inference backend recently removed this environment variable, however
     # still set it here for backward compatibility.
@@ -598,10 +707,20 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
         utils.transfer_state_directly(
             src_state=updated_weights,
             dst_state=self.transformer_state,
-            reshard_fn=reshard.reshard_pytree,
+            reshard_fn=self._weight_reshard_fn(),
             delete_dst_buffers=True,
             reshard_chunk_size=self.config.reshard_chunk_size,
         )
+
+  def _weight_reshard_fn(self) -> Callable[..., Any]:
+    """Returns the reshard function of trainer -> engine weight syncs.
+
+    `reshard.reshard_pytree`, with `pre_reshard_barrier=False` bound when the
+    config turns the barrier off.
+    """
+    if self.config.pre_reshard_barrier:
+      return reshard.reshard_pytree
+    return functools.partial(reshard.reshard_pytree, pre_reshard_barrier=False)
 
   def from_hf_manifest(self) -> dict[str, Any]:
     """Builds the declarative HF-to-vLLM-JAX manifest for the loaded model."""
@@ -774,7 +893,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
         key_mappings=self.to_hf_key_mappings,
         key_mapping_hook_fns=self.to_hf_hook_fns,
         transpose_keys=self.to_hf_transpose_keys,
-        reshard_fn=reshard.reshard_pytree,
+        reshard_fn=self._weight_reshard_fn(),
         delete_dst_buffers=self.config.delete_dst_buffers,
         reshard_chunk_size=self.config.reshard_chunk_size,
         num_kv_heads=(
@@ -834,12 +953,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       args["additional_config"]["lora_config"] = config.lora_config
 
     if config.mesh:
-      tp, dp, ep = utils.resolve_parallelism_sizes(
-          mesh=config.mesh,
-          tensor_parallel_size=config.tensor_parallel_size,
-          data_parallel_size=config.data_parallel_size,
-          expert_parallel_size=config.expert_parallel_size,
-      )
+      tp, dp, ep = _engine_parallelism_sizes(config)
       args["tensor_parallel_size"] = tp
       args["data_parallel_size"] = dp
 
