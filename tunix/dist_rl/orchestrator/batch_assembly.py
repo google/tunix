@@ -338,6 +338,7 @@ def _fill_one_chunk_entries(
     max_segments: int,
     segment_alignment_boundary: int,
     max_images_per_row: int | None = None,
+    max_visual_tokens_per_row: int | None = None,
 ) -> tuple[
     tuple[
         tuple[tuple[packing.PackItem, str, datatypes.RLTrainerPayload], ...],
@@ -346,10 +347,18 @@ def _fill_one_chunk_entries(
     list[tuple[packing.PackItem, str, datatypes.RLTrainerPayload]],
 ]:
   """Selects one FFD chunk over `(PackItem, trajectory_id, payload)` entries."""
-  if max_images_per_row is not None:
-    if max_images_per_row <= 0:
+  if max_images_per_row is not None or max_visual_tokens_per_row is not None:
+    if max_images_per_row is not None and max_images_per_row <= 0:
       raise ValueError(
           f"max_images_per_row must be positive, got {max_images_per_row}."
+      )
+    if (
+        max_visual_tokens_per_row is not None
+        and max_visual_tokens_per_row <= 0
+    ):
+      raise ValueError(
+          "max_visual_tokens_per_row must be positive, got"
+          f" {max_visual_tokens_per_row}."
       )
     order = sorted(
         range(len(entries)),
@@ -361,26 +370,52 @@ def _fill_one_chunk_entries(
     )
     bin_tokens: list[int] = []
     bin_images: list[int] = []
+    bin_vis_tokens: list[int] = []
     leftover_indices: list[int] = []
     align = max(1, int(segment_alignment_boundary))
     for idx in order:
       entry = entries[idx]
       n_tok = entry[0].num_tokens
-      n_img = 0 if entry[2].images is None else int(np.asarray(entry[2].images).shape[0])
+      n_img = (
+          0
+          if entry[2].images is None
+          else int(np.asarray(entry[2].images).shape[0])
+      )
+      n_vis = (
+          0
+          if entry[2].visual_embeds is None
+          else int(np.asarray(entry[2].visual_embeds).shape[0])
+      )
       if n_tok > budget:
         raise ValueError(
             f"Sequence length {n_tok} exceeds packing budget {budget}."
         )
-      if n_img > max_images_per_row:
+      if max_images_per_row is not None and n_img > max_images_per_row:
         raise ValueError(
             f"Trajectory carries {n_img} images, exceeding packed row image"
             f" budget {max_images_per_row}."
+        )
+      if (
+          max_visual_tokens_per_row is not None
+          and n_vis > max_visual_tokens_per_row
+      ):
+        raise ValueError(
+            f"Trajectory carries {n_vis} visual tokens, exceeding packed row"
+            f" visual token budget {max_visual_tokens_per_row}."
         )
       placed = False
       for b_idx, cur_bin in enumerate(bins):
         if len(cur_bin) >= max_segments:
           continue
-        if bin_images[b_idx] + n_img > max_images_per_row:
+        if (
+            max_images_per_row is not None
+            and bin_images[b_idx] + n_img > max_images_per_row
+        ):
+          continue
+        if (
+            max_visual_tokens_per_row is not None
+            and bin_vis_tokens[b_idx] + n_vis > max_visual_tokens_per_row
+        ):
           continue
         used = bin_tokens[b_idx]
         start = ((used + align - 1) // align) * align if used > 0 else 0
@@ -388,6 +423,7 @@ def _fill_one_chunk_entries(
           cur_bin.append(entry)
           bin_tokens[b_idx] = start + n_tok
           bin_images[b_idx] += n_img
+          bin_vis_tokens[b_idx] += n_vis
           placed = True
           break
       if not placed:
@@ -395,6 +431,7 @@ def _fill_one_chunk_entries(
           bins.append([entry])
           bin_tokens.append(n_tok)
           bin_images.append(n_img)
+          bin_vis_tokens.append(n_vis)
         else:
           leftover_indices.append(idx)
     leftover_indices.sort()
@@ -553,6 +590,9 @@ class BatchConfig:
   segment_alignment_boundary: int = packing.DEFAULT_SEGMENT_ALIGNMENT_BOUNDARY
   num_data_shards: int | None = None
   image_batch_shape: tuple[int, int, int, int] | None = None
+  visual_embed_shape: tuple[int, int] | None = None
+  deepstack_num_layers: int = 0
+  use_mrope: bool = False
 
   def __post_init__(self) -> None:
     resolved = common_configs.resolve_seq_tokens_budget(
@@ -561,7 +601,10 @@ class BatchConfig:
     )
     self.max_seq_tokens_per_device = resolved
     self.max_seq_token_per_tpu = resolved
-    if self.image_batch_shape is not None and (
+    if (
+        self.image_batch_shape is not None
+        or self.visual_embed_shape is not None
+    ) and (
         resolved is None
         and (
             self.max_prompt_length is None
@@ -569,8 +612,13 @@ class BatchConfig:
         )
     ):
       raise ValueError(
-          "image_batch_shape requires either fixed padded token lengths or "
-          "max_seq_tokens_per_device sequence packing."
+          "image_batch_shape / visual_embed_shape requires either fixed padded"
+          " token lengths or max_seq_tokens_per_device sequence packing."
+      )
+    if self.deepstack_num_layers < 0:
+      raise ValueError(
+          "deepstack_num_layers must be non-negative, got"
+          f" {self.deepstack_num_layers}."
       )
 
 
@@ -1081,6 +1129,9 @@ def to_rl_trainer_payload(
     lineage_context: lineage.LineageContext | None = None,
     padding_stats: PaddingStats | None = None,
     images: np.ndarray | None = None,
+    visual_embeds: np.ndarray | None = None,
+    deepstack_embeds: np.ndarray | None = None,
+    mrope_positions: np.ndarray | None = None,
 ) -> datatypes.RLTrainerPayload:
   """Converts a packing.PackedChunk to an RLTrainerPayload."""
   n_rows = chunk.ids.shape[0]
@@ -1096,6 +1147,9 @@ def to_rl_trainer_payload(
       completion_mask=chunk.completion_mask,
       advantages=chunk.advantages,
       images=images,
+      visual_embeds=visual_embeds,
+      deepstack_embeds=deepstack_embeds,
+      mrope_positions=mrope_positions,
       segment_ids=chunk.segment_ids,
       segment_positions=chunk.segment_positions,
       num_segments=max_segments + 1,
@@ -1181,6 +1235,9 @@ class SequencePackedBatchAssembler:
       ),
       start_batch_index: int = 0,
       image_batch_shape: tuple[int, int, int, int] | None = None,
+      visual_embed_shape: tuple[int, int] | None = None,
+      deepstack_num_layers: int = 0,
+      use_mrope: bool = False,
   ):
     """Initializes SequencePackedBatchAssembler.
 
@@ -1239,6 +1296,16 @@ class SequencePackedBatchAssembler:
     ):
       raise ValueError("image_batch_shape must be [max_images, H, W, 3].")
     self.image_batch_shape = image_batch_shape
+    if visual_embed_shape is not None and (
+        len(visual_embed_shape) != 2
+        or any(size < 1 for size in visual_embed_shape)
+    ):
+      raise ValueError(
+          "visual_embed_shape must be [max_visual_tokens, embed_dim]."
+      )
+    self.visual_embed_shape = visual_embed_shape
+    self.deepstack_num_layers = int(deepstack_num_layers)
+    self.use_mrope = bool(use_mrope)
 
     # Each entry is `(PackItem, trajectory_id, raw_payload)` converted once.
     self._buffer: list[
@@ -1273,6 +1340,9 @@ class SequencePackedBatchAssembler:
       max_segments: int,
       is_final_batch: bool,
       images: np.ndarray | None = None,
+      visual_embeds: np.ndarray | None = None,
+      deepstack_embeds: np.ndarray | None = None,
+      mrope_positions: np.ndarray | None = None,
   ) -> AssembledBatch:
     """Wraps a PackedChunk and its placement metadata into an AssembledBatch."""
     if any(item.routed_experts is not None for item in placed):
@@ -1311,6 +1381,9 @@ class SequencePackedBatchAssembler:
         lineage_context=merged_lineage,
         padding_stats=padding_stats,
         images=images,
+        visual_embeds=visual_embeds,
+        deepstack_embeds=deepstack_embeds,
+        mrope_positions=mrope_positions,
     )
     return AssembledBatch(
         payload=payload,
@@ -1336,24 +1409,46 @@ class SequencePackedBatchAssembler:
     ):
       raise ValueError("Binary action supports require padded batch assembly.")
     for item in items:
-      if item.images is None:
-        continue
-      pixels = np.asarray(item.images)
-      if (
-          pixels.ndim != 4
-          or pixels.shape[-1] != 3
-          or not all(pixels.shape)
-          or pixels.dtype != np.float32
-          or not np.isfinite(pixels).all()
-      ):
-        raise ValueError("Computed images must be finite [N, H, W, 3] float32.")
-      if self.image_batch_shape is not None:
+      if item.images is not None:
+        pixels = np.asarray(item.images)
         if (
-            pixels.shape[0] > self.image_batch_shape[0]
-            or pixels.shape[1:] != self.image_batch_shape[1:]
+            pixels.ndim != 4
+            or pixels.shape[-1] != 3
+            or not all(pixels.shape)
+            or pixels.dtype != np.float32
+            or not np.isfinite(pixels).all()
         ):
+          raise ValueError("Computed images must be finite [N, H, W, 3] float32.")
+        if self.image_batch_shape is not None:
+          if (
+              pixels.shape[0] > self.image_batch_shape[0]
+              or pixels.shape[1:] != self.image_batch_shape[1:]
+          ):
+            raise ValueError(
+                "Prepared pixels exceed packed image_batch_shape or disagree on HWC."
+            )
+      if item.visual_embeds is not None:
+        vemb = np.asarray(item.visual_embeds)
+        if vemb.ndim != 2 or not np.isfinite(vemb).all():
+          raise ValueError("visual_embeds must be finite [V, D].")
+        if self.visual_embed_shape is not None:
+          if (
+              vemb.shape[0] > self.visual_embed_shape[0]
+              or vemb.shape[1] != self.visual_embed_shape[1]
+          ):
+            raise ValueError(
+                f"visual_embeds shape {vemb.shape} exceeds visual_embed_shape"
+                f" {self.visual_embed_shape}."
+            )
+      if item.deepstack_embeds is not None:
+        ds = np.asarray(item.deepstack_embeds)
+        if ds.ndim != 3 or not np.isfinite(ds).all():
+          raise ValueError("deepstack_embeds must be finite [K, V, D].")
+      if item.mrope_positions is not None:
+        mr = np.asarray(item.mrope_positions)
+        if mr.ndim != 2 or mr.shape[0] != 3:
           raise ValueError(
-              "Prepared pixels exceed packed image_batch_shape or disagree on HWC."
+              f"Unbatched mrope_positions must be [3, L], got {mr.shape}."
           )
     if ext is not None:
       ext.ingest_payloads_fast(
@@ -1409,6 +1504,15 @@ class SequencePackedBatchAssembler:
           for entry in self._buffer
           if entry[2].images is not None
       )
+    max_visual_tokens_per_row: int | None = None
+    if self.visual_embed_shape is not None:
+      max_visual_tokens_per_row = int(self.visual_embed_shape[0])
+    elif any(entry[2].visual_embeds is not None for entry in self._buffer):
+      max_visual_tokens_per_row = max(
+          int(np.asarray(entry[2].visual_embeds).shape[0])
+          for entry in self._buffer
+          if entry[2].visual_embeds is not None
+      )
     bin_entries, leftover = _fill_one_chunk_entries(
         self._buffer,
         pack_size=self.batch_size,
@@ -1416,6 +1520,7 @@ class SequencePackedBatchAssembler:
         max_segments=max_segments,
         segment_alignment_boundary=self.segment_alignment_boundary,
         max_images_per_row=max_images_per_row,
+        max_visual_tokens_per_row=max_visual_tokens_per_row,
     )
     self._buffer = leftover
     placed_entries = list(itertools.chain.from_iterable(bin_entries))
@@ -1500,6 +1605,12 @@ class SequencePackedBatchAssembler:
     if routed_fallback is not chunk.routed_experts:
       chunk = dataclasses.replace(chunk, routed_experts=routed_fallback)
     packed_images = self._pack_bin_images(state.bin_entries, chunk.ids.shape[0])
+    packed_visual, packed_deepstack = self._pack_bin_visual_embeds(
+        state.bin_entries, chunk.ids.shape[0]
+    )
+    packed_mrope = self._pack_bin_mrope_positions(
+        state.bin_entries, chunk.ids.shape[0]
+    )
     return self._build_assembled_batch(
         chunk,
         placed=placed,
@@ -1512,7 +1623,114 @@ class SequencePackedBatchAssembler:
         max_segments=state.max_segments,
         is_final_batch=plan.is_final_batch,
         images=packed_images,
+        visual_embeds=packed_visual,
+        deepstack_embeds=packed_deepstack,
+        mrope_positions=packed_mrope,
     )
+
+  def _pack_bin_visual_embeds(
+      self,
+      bin_entries: Sequence[
+          Sequence[tuple[packing.PackItem, str, datatypes.RLTrainerPayload]]
+      ],
+      num_rows: int,
+  ) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Concatenates per-segment visual & DeepStack embeddings in segment order."""
+    sample_vis = [
+        payload.visual_embeds
+        for row in bin_entries
+        for _, _, payload in row
+        if payload.visual_embeds is not None
+    ]
+    shape = self.visual_embed_shape
+    if shape is None:
+      if not sample_vis:
+        return None, None
+      row_counts = [
+          sum(
+              0
+              if payload.visual_embeds is None
+              else int(np.asarray(payload.visual_embeds).shape[0])
+              for _, _, payload in row
+          )
+          for row in bin_entries
+      ]
+      dim = int(np.asarray(sample_vis[0]).shape[1])
+      shape = (max(max(row_counts, default=0), 1), dim)
+
+    vis = np.zeros((num_rows, shape[0], shape[1]), dtype=np.float32)
+    sample_ds = [
+        payload.deepstack_embeds
+        for row in bin_entries
+        for _, _, payload in row
+        if payload.deepstack_embeds is not None
+    ]
+    num_ds = self.deepstack_num_layers
+    if num_ds == 0 and sample_ds:
+      num_ds = int(np.asarray(sample_ds[0]).shape[0])
+    ds_out = (
+        np.zeros((num_rows, num_ds, shape[0], shape[1]), dtype=np.float32)
+        if num_ds > 0
+        else None
+    )
+
+    for row_idx, row in enumerate(bin_entries):
+      cursor = 0
+      for _, _, payload in row:
+        if payload.visual_embeds is None:
+          continue
+        v_arr = np.asarray(payload.visual_embeds, dtype=np.float32)
+        count = int(v_arr.shape[0])
+        if cursor + count > shape[0] or int(v_arr.shape[1]) != shape[1]:
+          raise ValueError(
+              "Packed visual_embeds exceed visual_embed_shape or disagree on dim."
+          )
+        vis[row_idx, cursor : cursor + count] = v_arr
+        if ds_out is not None and payload.deepstack_embeds is not None:
+          d_arr = np.asarray(payload.deepstack_embeds, dtype=np.float32)
+          if d_arr.shape != (num_ds, count, shape[1]):
+            raise ValueError(
+                f"deepstack_embeds shape {d_arr.shape} does not match"
+                f" {(num_ds, count, shape[1])}."
+            )
+          ds_out[row_idx, :, cursor : cursor + count] = d_arr
+        cursor += count
+    return vis, ds_out
+
+  def _pack_bin_mrope_positions(
+      self,
+      bin_entries: Sequence[
+          Sequence[tuple[packing.PackItem, str, datatypes.RLTrainerPayload]]
+      ],
+      num_rows: int,
+  ) -> np.ndarray | None:
+    """Packs per-segment `[3, L_i]` 3D mRoPE positions matching `pack_chunk` layout."""
+    has_mrope = self.use_mrope or any(
+        payload.mrope_positions is not None
+        for row in bin_entries
+        for _, _, payload in row
+    )
+    if not has_mrope:
+      return None
+    packed = np.zeros((num_rows, 3, self.max_packed_len), dtype=np.int32)
+    align = max(1, int(self.segment_alignment_boundary))
+    for row_idx, row in enumerate(bin_entries):
+      used = 0
+      for pack_item, _, payload in row:
+        n_tok = pack_item.num_tokens
+        start = ((used + align - 1) // align) * align if used > 0 else 0
+        if payload.mrope_positions is not None:
+          mr = np.asarray(payload.mrope_positions, dtype=np.int32)
+          if mr.shape != (3, n_tok):
+            raise ValueError(
+                f"mrope_positions shape {mr.shape} does not match (3, {n_tok})."
+            )
+          packed[row_idx, :, start : start + n_tok] = mr
+        else:
+          seq_pos = np.arange(n_tok, dtype=np.int32)
+          packed[row_idx, :, start : start + n_tok] = seq_pos[None, :]
+        used = start + n_tok
+    return packed
 
   def _pack_bin_images(
       self,
@@ -1612,6 +1830,30 @@ class SequencePackedBatchAssembler:
                 (self.batch_size, *self.image_batch_shape), dtype=np.float32
             )
         ),
+        visual_embeds=(
+            None
+            if self.visual_embed_shape is None
+            else np.zeros(
+                (self.batch_size, *self.visual_embed_shape), dtype=np.float32
+            )
+        ),
+        deepstack_embeds=(
+            None
+            if self.visual_embed_shape is None or self.deepstack_num_layers <= 0
+            else np.zeros(
+                (
+                    self.batch_size,
+                    self.deepstack_num_layers,
+                    *self.visual_embed_shape,
+                ),
+                dtype=np.float32,
+            )
+        ),
+        mrope_positions=(
+            np.zeros((self.batch_size, 3, self.max_packed_len), dtype=np.int32)
+            if self.use_mrope
+            else None
+        ),
         segment_ids=np.zeros(shape, dtype=np.int32),
         segment_positions=np.zeros(shape, dtype=np.int32),
         num_segments=max_segments + 1,
@@ -1666,6 +1908,9 @@ class PaddedBatchAssembler:
       mini_batch_size: int,
       start_batch_index: int = 0,
       image_batch_shape: tuple[int, int, int, int] | None = None,
+      visual_embed_shape: tuple[int, int] | None = None,
+      deepstack_num_layers: int = 0,
+      use_mrope: bool = False,
   ):
     """Initializes PaddedBatchAssembler.
 
@@ -1713,6 +1958,16 @@ class PaddedBatchAssembler:
     ):
       raise ValueError("image_batch_shape must be [max_images, H, W, 3].")
     self.image_batch_shape = image_batch_shape
+    if visual_embed_shape is not None and (
+        len(visual_embed_shape) != 2
+        or any(size < 1 for size in visual_embed_shape)
+    ):
+      raise ValueError(
+          "visual_embed_shape must be [max_visual_tokens, embed_dim]."
+      )
+    self.visual_embed_shape = visual_embed_shape
+    self.deepstack_num_layers = int(deepstack_num_layers)
+    self.use_mrope = bool(use_mrope)
 
     self._buffer: collections.deque[datatypes.RLTrainerPayload] = (
         collections.deque()
@@ -1861,7 +2116,9 @@ class PaddedBatchAssembler:
         completion_ids=np.zeros(completion_shape, dtype=np.int32),
         completion_mask=np.zeros(completion_shape, dtype=np.float32),
         completion_attention_mask=_zeros_or_none(
-            self.image_batch_shape is not None, completion_shape
+            self.image_batch_shape is not None
+            or self.visual_embed_shape is not None,
+            completion_shape,
         ),
         images=(
             None
@@ -1869,6 +2126,30 @@ class PaddedBatchAssembler:
             else np.zeros(
                 (self.batch_size, *self.image_batch_shape), dtype=np.float32
             )
+        ),
+        visual_embeds=(
+            None
+            if self.visual_embed_shape is None
+            else np.zeros(
+                (self.batch_size, *self.visual_embed_shape), dtype=np.float32
+            )
+        ),
+        deepstack_embeds=(
+            None
+            if self.visual_embed_shape is None or self.deepstack_num_layers <= 0
+            else np.zeros(
+                (
+                    self.batch_size,
+                    self.deepstack_num_layers,
+                    *self.visual_embed_shape,
+                ),
+                dtype=np.float32,
+            )
+        ),
+        mrope_positions=(
+            np.zeros((self.batch_size, 3, self.max_seq_len), dtype=np.int32)
+            if self.use_mrope
+            else None
         ),
         advantages=np.zeros(completion_shape, dtype=np.float32),
         old_per_token_logps=_zeros_or_none(
@@ -1946,6 +2227,8 @@ class PaddedBatchAssembler:
       )
     self._validate_image_rows(chunk)
     images = self._batch_images(chunk)
+    visual_embeds, deepstack_embeds = self._batch_visual_embeds(chunk)
+    mrope_positions = self._batch_mrope_positions(chunk)
     # Optional per-token fields are emitted for the whole batch only when all
     # rows carry them.
     optional_fields = (
@@ -2244,10 +2527,13 @@ class PaddedBatchAssembler:
         completion_mask=batched_completion_mask,
         completion_attention_mask=(
             self._image_completion_attention_mask(chunk)
-            if images is not None
+            if (images is not None or visual_embeds is not None)
             else stacked_optional.get("completion_attention_mask")
         ),
         images=images,
+        visual_embeds=visual_embeds,
+        deepstack_embeds=deepstack_embeds,
+        mrope_positions=mrope_positions,
         ref_per_token_logps=(
             stacked_optional["ref_per_token_logps"]
             if "ref_per_token_logps" in stacked_optional
@@ -2282,22 +2568,128 @@ class PaddedBatchAssembler:
       self, chunk: Sequence[datatypes.RLTrainerPayload]
   ) -> None:
     for item in chunk:
-      if item.images is None:
+      if (
+          item.images is not None
+          or item.visual_embeds is not None
+          or item.mrope_positions is not None
+      ):
+        if (
+            np.asarray(item.prompt_ids).size > self.max_prompt_length
+            or np.asarray(item.completion_ids).size > self.max_response_length
+        ):
+          raise ValueError("Cannot truncate tokens from a visual trajectory.")
+      if item.images is not None:
+        pixels = np.asarray(item.images)
+        if (
+            pixels.ndim != 4
+            or pixels.shape[-1] != 3
+            or not all(pixels.shape)
+            or pixels.dtype != np.float32
+            or not np.isfinite(pixels).all()
+        ):
+          raise ValueError("Computed images must be finite [N, H, W, 3] float32.")
+      if item.visual_embeds is not None:
+        vemb = np.asarray(item.visual_embeds)
+        if vemb.ndim != 2 or not np.isfinite(vemb).all():
+          raise ValueError("visual_embeds must be finite [V, D].")
+      if item.deepstack_embeds is not None:
+        ds = np.asarray(item.deepstack_embeds)
+        if ds.ndim != 3 or not np.isfinite(ds).all():
+          raise ValueError("deepstack_embeds must be finite [K, V, D].")
+      if item.mrope_positions is not None:
+        mr = np.asarray(item.mrope_positions)
+        if mr.ndim != 2 or mr.shape[0] != 3:
+          raise ValueError(
+              f"Unbatched mrope_positions must be [3, L], got {mr.shape}."
+          )
+
+  def _batch_visual_embeds(
+      self, chunk: Sequence[datatypes.RLTrainerPayload]
+  ) -> tuple[np.ndarray | None, np.ndarray | None]:
+    sample_vis = [
+        item.visual_embeds for item in chunk if item.visual_embeds is not None
+    ]
+    shape = self.visual_embed_shape
+    if shape is None:
+      if not sample_vis:
+        return None, None
+      shape = (
+          max(int(np.asarray(v).shape[0]) for v in sample_vis),
+          int(np.asarray(sample_vis[0]).shape[1]),
+      )
+    vis = np.zeros((self.batch_size, shape[0], shape[1]), dtype=np.float32)
+    sample_ds = [
+        item.deepstack_embeds
+        for item in chunk
+        if item.deepstack_embeds is not None
+    ]
+    num_ds = self.deepstack_num_layers
+    if num_ds == 0 and sample_ds:
+      num_ds = int(np.asarray(sample_ds[0]).shape[0])
+    ds_out = (
+        np.zeros((self.batch_size, num_ds, shape[0], shape[1]), dtype=np.float32)
+        if num_ds > 0
+        else None
+    )
+    for idx, item in enumerate(chunk):
+      if item.visual_embeds is None:
         continue
-      if (
-          item.prompt_ids.size > self.max_prompt_length
-          or item.completion_ids.size > self.max_response_length
-      ):
-        raise ValueError("Cannot truncate tokens from a visual trajectory.")
-      pixels = np.asarray(item.images)
-      if (
-          pixels.ndim != 4
-          or pixels.shape[-1] != 3
-          or not all(pixels.shape)
-          or pixels.dtype != np.float32
-          or not np.isfinite(pixels).all()
-      ):
-        raise ValueError("Computed images must be finite [N, H, W, 3] float32.")
+      v_arr = np.asarray(item.visual_embeds, dtype=np.float32)
+      count = int(v_arr.shape[0])
+      if count > shape[0] or int(v_arr.shape[1]) != shape[1]:
+        raise ValueError(
+            "Prepared visual_embeds exceed batch visual_embed_shape or disagree"
+            " on dim."
+        )
+      vis[idx, :count] = v_arr
+      if ds_out is not None and item.deepstack_embeds is not None:
+        d_arr = np.asarray(item.deepstack_embeds, dtype=np.float32)
+        if d_arr.shape != (num_ds, count, shape[1]):
+          raise ValueError(
+              f"deepstack_embeds shape {d_arr.shape} does not match"
+              f" {(num_ds, count, shape[1])}."
+          )
+        ds_out[idx, :, :count] = d_arr
+    return vis, ds_out
+
+  def _batch_mrope_positions(
+      self, chunk: Sequence[datatypes.RLTrainerPayload]
+  ) -> np.ndarray | None:
+    has_mrope = self.use_mrope or any(
+        item.mrope_positions is not None for item in chunk
+    )
+    if not has_mrope:
+      return None
+    batched = np.zeros((self.batch_size, 3, self.max_seq_len), dtype=np.int32)
+    for idx, item in enumerate(chunk):
+      p_len = int(np.asarray(item.prompt_ids).size)
+      c_len = int(np.asarray(item.completion_ids).size)
+      if item.mrope_positions is not None:
+        mr = np.asarray(item.mrope_positions, dtype=np.int32)
+        if mr.shape != (3, p_len + c_len):
+          raise ValueError(
+              f"mrope_positions shape {mr.shape} does not match"
+              f" (3, {p_len + c_len})."
+          )
+        if p_len > 0:
+          batched[idx, :, self.max_prompt_length - p_len : self.max_prompt_length] = (
+              mr[:, :p_len]
+          )
+        if c_len > 0:
+          batched[idx, :, self.max_prompt_length : self.max_prompt_length + c_len] = (
+              mr[:, p_len : p_len + c_len]
+          )
+      else:
+        pos = np.arange(p_len + c_len, dtype=np.int32)
+        if p_len > 0:
+          batched[idx, :, self.max_prompt_length - p_len : self.max_prompt_length] = (
+              pos[:p_len][None, :]
+          )
+        if c_len > 0:
+          batched[idx, :, self.max_prompt_length : self.max_prompt_length + c_len] = (
+              pos[p_len:][None, :]
+          )
+    return batched
 
   def _batch_images(
       self, chunk: Sequence[datatypes.RLTrainerPayload]
@@ -2410,6 +2802,9 @@ def create_batch_assembler(
         max_segments_per_packed_row=batch_config.max_segments_per_packed_row,
         segment_alignment_boundary=batch_config.segment_alignment_boundary,
         image_batch_shape=batch_config.image_batch_shape,
+        visual_embed_shape=batch_config.visual_embed_shape,
+        deepstack_num_layers=batch_config.deepstack_num_layers,
+        use_mrope=batch_config.use_mrope,
     )
 
   if batch_config.max_prompt_length is not None:
@@ -2426,6 +2821,9 @@ def create_batch_assembler(
         num_generations=num_generations,
         mini_batch_size=mini_batch_size,
         image_batch_shape=batch_config.image_batch_shape,
+        visual_embed_shape=batch_config.visual_embed_shape,
+        deepstack_num_layers=batch_config.deepstack_num_layers,
+        use_mrope=batch_config.use_mrope,
     )
 
   return SequencePackedBatchAssembler(
@@ -2436,4 +2834,7 @@ def create_batch_assembler(
       max_segments_per_packed_row=batch_config.max_segments_per_packed_row,
       segment_alignment_boundary=batch_config.segment_alignment_boundary,
       image_batch_shape=batch_config.image_batch_shape,
+      visual_embed_shape=batch_config.visual_embed_shape,
+      deepstack_num_layers=batch_config.deepstack_num_layers,
+      use_mrope=batch_config.use_mrope,
   )

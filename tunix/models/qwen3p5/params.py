@@ -14,14 +14,17 @@
 
 """Utils for loading and saving Qwen3.5 model weights."""
 
+import dataclasses
 import functools
 import os
 
+from flax import nnx
 import jax.numpy as jnp
 from jax.sharding import Mesh
 import safetensors.flax as safe_flax
 from tunix.models import safetensors_loader
 from tunix.models import safetensors_saver
+from tunix.models.qwen3_vl import vision as qwen3_vl_vision
 from tunix.models.qwen3p5 import model as model_lib
 
 
@@ -122,6 +125,35 @@ def _get_key_and_transform_mapping(cfg: model_lib.ModelConfig):
           r"layers.\1.mlp.down_proj.kernel",
           ((1, 0), None),
       ),
+      # MoE (Qwen3.5-35B-A3B / 397B-A17B)
+      rf"{layer_prefix}\.mlp\.gate\.weight": (
+          r"layers.\1.mlp.router.kernel",
+          ((1, 0), None),
+      ),
+      rf"{layer_prefix}\.mlp\.experts\.gate_up_proj": (
+          r"layers.\1.mlp.experts_gate_up",
+          ((0, 2, 1), None),
+      ),
+      rf"{layer_prefix}\.mlp\.experts\.down_proj": (
+          r"layers.\1.mlp.experts_down",
+          ((0, 2, 1), None),
+      ),
+      rf"{layer_prefix}\.mlp\.shared_expert\.gate_proj\.weight": (
+          r"layers.\1.mlp.shared_expert.gate_proj.kernel",
+          ((1, 0), None),
+      ),
+      rf"{layer_prefix}\.mlp\.shared_expert\.up_proj\.weight": (
+          r"layers.\1.mlp.shared_expert.up_proj.kernel",
+          ((1, 0), None),
+      ),
+      rf"{layer_prefix}\.mlp\.shared_expert\.down_proj\.weight": (
+          r"layers.\1.mlp.shared_expert.down_proj.kernel",
+          ((1, 0), None),
+      ),
+      rf"{layer_prefix}\.mlp\.shared_expert_gate\.weight": (
+          r"layers.\1.mlp.shared_expert_gate.kernel",
+          ((1, 0), None),
+      ),
       # Norms and readout
       rf"{layer_prefix}\.input_layernorm\.weight": (
           r"layers.\1.input_layernorm.w",
@@ -147,16 +179,39 @@ def create_model_from_safe_tensors(
     mode: str = "auto",
 ) -> model_lib.Qwen3p5:
   """Load tensors from the safetensors file and create a Qwen3.5 model."""
-  return safetensors_loader.load_and_create_model(
+  vision_cfg = config.vision_config
+  lm_config = (
+      dataclasses.replace(config, vision_config=None)
+      if vision_cfg is not None
+      else config
+  )
+  resolved_dtype = dtype or jnp.dtype(config.param_dtype)
+  model = safetensors_loader.load_and_create_model(
       file_dir=file_dir,
       model_class=model_lib.Qwen3p5,
-      config=config,
+      config=lm_config,
       key_mapping=_get_key_and_transform_mapping,
       mesh=mesh,
       preprocess_fn=None,
-      dtype=dtype or jnp.dtype(config.param_dtype),
+      dtype=resolved_dtype,
       mode=mode,
   )
+  if vision_cfg is not None:
+    model.config = config
+    model.vision_encoder = nnx.data(
+        qwen3_vl_vision.load_vision_tower_from_safetensors(
+            file_dir,
+            config=dataclasses.replace(
+                vision_cfg,
+                dtype=resolved_dtype,
+                param_dtype=resolved_dtype,
+            ),
+            mesh=mesh,
+            dtype=resolved_dtype,
+            param_dtype=resolved_dtype,
+        )
+    )
+  return model
 
 
 def _has_language_model_prefix(local_model_path: str) -> bool:

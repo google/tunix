@@ -35,6 +35,8 @@ import jaxtyping
 from tunix.generate.mappings import BackendMappingMixin
 from tunix.models import gpu_kernels as kernels_lib
 from tunix.models import reference_attention as reference_attention_lib
+from tunix.models.qwen3_vl import processor as qwen3_vl_processor
+from tunix.models.qwen3_vl import vision as qwen3_vl_vision
 from tunix.utils import compat
 from tunix.utils import env_utils
 
@@ -187,6 +189,11 @@ class ModelConfig:
   # Backend implementation for splash (flash) attention when
   # `use_flash_attention` is True.
   splash_attention_impl: SplashAttentionImpl = SplashAttentionImpl.JAX
+  # Multimodal / Qwen3-VL extensions (None for text-only Qwen3).
+  mrope_section: tuple[int, int, int] | None = None
+  vision_config: qwen3_vl_vision.Qwen3VisionConfig | None = None
+  image_token_id: int = 151655
+  video_token_id: int = 151656
 
   @classmethod
   def qwen3_0p6b(cls):  # qwen3-0.6B
@@ -323,6 +330,100 @@ class ModelConfig:
         norm_eps=1e-06,
         rope_theta=1_000_000,
     )
+
+  @classmethod
+  def qwen3_vl_2b_instruct(cls, text_only: bool = False):  # Qwen3-VL-2B-Instruct
+    return cls(
+        num_layers=28,
+        vocab_size=151936,
+        embed_dim=2048,
+        hidden_dim=6144,
+        num_heads=16,
+        head_dim=128,
+        num_kv_heads=8,
+        norm_eps=1e-06,
+        rope_theta=5_000_000,
+        use_tied_embedding=True,
+        mrope_section=(24, 20, 20),
+        vision_config=(
+            None if text_only else qwen3_vl_vision.Qwen3VisionConfig.qwen3_vl_2b()
+        ),
+    )
+
+  qwen3_vl_2b = qwen3_vl_2b_instruct
+  qwen3_vl_2b_thinking = qwen3_vl_2b_instruct
+
+  @classmethod
+  def qwen3_vl_4b_instruct(cls, text_only: bool = False):  # Qwen3-VL-4B-Instruct
+    return cls(
+        num_layers=36,
+        vocab_size=151936,
+        embed_dim=2560,
+        hidden_dim=9728,
+        num_heads=32,
+        head_dim=128,
+        num_kv_heads=8,
+        norm_eps=1e-06,
+        rope_theta=5_000_000,
+        use_tied_embedding=True,
+        mrope_section=(24, 20, 20),
+        vision_config=(
+            None if text_only else qwen3_vl_vision.Qwen3VisionConfig.qwen3_vl_4b()
+        ),
+    )
+
+  qwen3_vl_4b = qwen3_vl_4b_instruct
+  qwen3_vl_4b_thinking = qwen3_vl_4b_instruct
+
+  @classmethod
+  def qwen3_vl_8b_instruct(cls, text_only: bool = False):  # Qwen3-VL-8B-Instruct
+    return cls(
+        num_layers=36,
+        vocab_size=151936,
+        embed_dim=4096,
+        hidden_dim=12288,
+        num_heads=32,
+        head_dim=128,
+        num_kv_heads=8,
+        norm_eps=1e-06,
+        rope_theta=5_000_000,
+        use_tied_embedding=False,
+        mrope_section=(24, 20, 20),
+        vision_config=(
+            None if text_only else qwen3_vl_vision.Qwen3VisionConfig.qwen3_vl_8b()
+        ),
+    )
+
+  qwen3_vl_8b = qwen3_vl_8b_instruct
+  qwen3_vl_8b_thinking = qwen3_vl_8b_instruct
+
+  @classmethod
+  def qwen3_vl_30b_a3b_instruct(
+      cls, text_only: bool = False
+  ):  # Qwen3-VL-30B-A3B-Instruct
+    return cls(
+        num_layers=48,
+        vocab_size=151936,
+        embed_dim=2048,
+        hidden_dim=768,
+        num_heads=32,
+        head_dim=128,
+        num_kv_heads=4,
+        norm_eps=1e-06,
+        rope_theta=5_000_000,
+        use_tied_embedding=True,
+        num_experts=128,
+        num_experts_per_tok=8,
+        mrope_section=(24, 20, 20),
+        vision_config=(
+            None
+            if text_only
+            else qwen3_vl_vision.Qwen3VisionConfig.qwen3_vl_30b_a3b()
+        ),
+    )
+
+  qwen3_vl_30b_a3b = qwen3_vl_30b_a3b_instruct
+  qwen3_vl_30b_a3b_thinking = qwen3_vl_30b_a3b_instruct
 
   @classmethod
   def qwen3p5_35b_a3b(cls):  # Qwen3.5-35B-A3B
@@ -464,27 +565,20 @@ class Embedder(nnx.Module):
 
 
 def apply_rope(
-    inputs: jaxtyping.Array,  # [B, L]
-    positions: jaxtyping.Array,  # [B, L]
+    inputs: jaxtyping.Array,  # [B, L, N, H]
+    positions: jaxtyping.Array,  # [B, L] or [B, 3, L]
     head_dim: int,
     rope_theta: int = 1_000_000,
+    mrope_section: tuple[int, int, int] | None = None,
 ) -> jaxtyping.Array:
-  """Applies RoPE."""
-  fraction = 2 * jnp.arange(0, head_dim // 2, dtype=jnp.float32) / head_dim
-  timescale = rope_theta**fraction
-
-  sinusoid_inp = (
-      positions[..., jnp.newaxis] / timescale[jnp.newaxis, jnp.newaxis, :]
+  """Applies 1D RoPE or interleaved 3D mRoPE (for Qwen3-VL)."""
+  return qwen3_vl_processor.apply_interleaved_mrope(
+      inputs,
+      positions,
+      head_dim=head_dim,
+      rope_theta=rope_theta,
+      mrope_section=mrope_section,
   )
-  sinusoid_inp = sinusoid_inp[..., jnp.newaxis, :]
-  sin = jnp.sin(sinusoid_inp).astype(inputs.dtype)
-  cos = jnp.cos(sinusoid_inp).astype(inputs.dtype)
-
-  first_half, second_half = jnp.split(inputs, 2, axis=-1)
-  first_part = first_half * cos - second_half * sin
-  second_part = second_half * cos + first_half * sin
-  out = jnp.concatenate([first_part, second_part], axis=-1)
-  return out.astype(inputs.dtype)
 
 
 class RMSNorm(nnx.Module):
@@ -609,12 +703,14 @@ class Attention(nnx.Module):
         segment_pos,
         head_dim=self.head_dim,
         rope_theta=self.config.rope_theta,
+        mrope_section=self.config.mrope_section,
     )
     key_proj = apply_rope(
         key_proj,
         segment_pos,
         head_dim=self.head_dim,
         rope_theta=self.config.rope_theta,
+        mrope_section=self.config.mrope_section,
     )
 
     if cache is not None:
@@ -805,6 +901,7 @@ class Attention(nnx.Module):
           scale=self.scale,
           attn_mask=attn_mask,
           segment_ids=segment_ids,
+          is_causal=(attn_mask is None and cache is None),
           mask_value=K_MASK,
       )
 
@@ -1363,6 +1460,12 @@ class Qwen3(BackendMappingMixin, nnx.Module):
       rngs: nnx.Rngs,
   ):
     self.config = config
+    if config.vision_config is not None:
+      self.vision_encoder = qwen3_vl_vision.Qwen3VisionTower(
+          config.vision_config, rngs=rngs
+      )
+    else:
+      self.vision_encoder = None
     self.embedder = Embedder(
         vocab_size=config.vocab_size,
         embed_dim=config.embed_dim,
@@ -1419,37 +1522,31 @@ class Qwen3(BackendMappingMixin, nnx.Module):
   def __call__(
       self,
       input_tokens: jaxtyping.Array,  # [B, L]
-      positions: jaxtyping.Array,  # [B, L]
+      positions: jaxtyping.Array,  # [B, L] or [B, 3, L]
       cache: Cache | None,  # (sequence length L')
       attention_mask: jaxtyping.Array,  # [B, L, L']
       output_hidden_states: bool = False,
       segment_ids: jaxtyping.Array | None = None,  # [B, L]
       skip_lm_head: bool = False,
+      *,
+      visual_embeds: jaxtyping.Array | None = None,  # [B, V, D]
+      deepstack_embeds: jaxtyping.Array | None = None,  # [B, K, V, D]
   ) -> tuple[jaxtyping.Array, Cache | None]:
-    """Qwen3 model.
-
-    Args:
-      input_tokens: input sequence of tokens.
-      positions: input absolute positions.
-      cache: Attention KV cache or None.
-      attention_mask: transformer input mask.
-      output_hidden_states: whether to output the hidden states.
-      segment_ids: optional per-position segment identifiers, [B, L]. Used by
-        flash attention to suppress cross-segment attention (e.g. real-token
-        to pad-token, or sequence-packing across document boundaries). Pass a
-        1/0 mask to skip pad positions; pass increasing integer ids per packed
-        document for sequence packing.
-      skip_lm_head: whether to skip the final lm head.
-
-    Returns:
-      predicted_logits, new_cache
-
-      predicted_logits: output logits predicted by the model
-      new_cache: updated cache if the input cache is not None, None elsewhere.
-    """
+    """Qwen3 / Qwen3-VL model forward pass."""
     new_cache = None if cache is None else {}
     x = self.embedder.encode(input_tokens)
+    visual_mask = None
+    if visual_embeds is not None:
+      visual_mask = (input_tokens == self.config.image_token_id) | (
+          input_tokens == self.config.video_token_id
+      )
+      x = qwen3_vl_processor.scatter_visual_embeddings(
+          x, visual_embeds, visual_mask
+      )
 
+    num_deepstack = (
+        int(deepstack_embeds.shape[1]) if deepstack_embeds is not None else 0
+    )
     for i, layer in enumerate(self.layers):
       layer_name = f'layer_{i}'
       layer_cache = cache[layer_name] if cache else None
@@ -1460,6 +1557,14 @@ class Qwen3(BackendMappingMixin, nnx.Module):
           attention_mask,
           segment_ids=segment_ids,
       )
+      if deepstack_embeds is not None and i < num_deepstack:
+        if visual_mask is None:
+          visual_mask = (input_tokens == self.config.image_token_id) | (
+              input_tokens == self.config.video_token_id
+          )
+        x = qwen3_vl_processor.add_deepstack_embeddings(
+            x, deepstack_embeds[:, i], visual_mask
+        )
       if cache is not None:
         new_cache[layer_name] = layer_cache  # pyrefly: ignore[unsupported-operation]
 

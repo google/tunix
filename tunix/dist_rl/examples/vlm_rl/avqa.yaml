@@ -26,6 +26,7 @@ rollout_config:
   max_prompt_length: 1024
   total_generation_steps: 1024
   temperature: 1.0
+  eval_temperature: 0.0
   eos_tokens: "<turn|>,<eos>"
 
 data_module: "tunix.dist_rl.examples.vlm_rl.native"
@@ -68,6 +69,7 @@ agentic_grpo_config:
   epsilon: 0.2
   epsilon_high: 0.28
   sampler_is: null
+  filter_zero_variance_groups: true
   max_turns: 1
   max_concurrency: 4
   episode_timeout: 1800

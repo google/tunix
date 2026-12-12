@@ -32,6 +32,8 @@ from tunix.generate.mappings import BackendMappingMixin
 from tunix.models import gpu_kernels as kernels_lib
 from tunix.models import reference_attention as reference_attention_lib
 from tunix.models.qwen3 import model as _qwen3_model
+from tunix.models.qwen3_vl import processor as qwen3_vl_processor
+from tunix.models.qwen3_vl import vision as qwen3_vl_vision
 from tunix.utils import compat
 from tunix.utils import env_utils
 
@@ -174,6 +176,7 @@ class ModelConfig:
   linear_conv_kernel_dim: int = 4
   num_experts: int | None = None
   num_experts_per_tok: int | None = None
+  shared_expert_intermediate_size: int | None = None
   shd_config: ShardingConfig = ShardingConfig.get_default_sharding()
   remat_config: RematConfig = RematConfig.NONE
   dtype: jax.typing.DTypeLike = jnp.bfloat16
@@ -181,6 +184,11 @@ class ModelConfig:
   use_flash_attention: bool = False
   flash_attention_block_size: int = 1024
   splash_attention_impl: SplashAttentionImpl = SplashAttentionImpl.JAX
+  # Multimodal Qwen3.5 extensions.
+  mrope_section: tuple[int, int, int] | None = (11, 11, 10)
+  vision_config: qwen3_vl_vision.Qwen3VisionConfig | None = None
+  image_token_id: int = 248056
+  video_token_id: int = 248057
 
   def __post_init__(self):
     if self.layer_types is None:
@@ -201,7 +209,7 @@ class ModelConfig:
     return int(self.head_dim * self.partial_rotary_factor)
 
   @classmethod
-  def qwen3p5_0p8b(cls) -> 'ModelConfig':  # Qwen/Qwen3.5-0.8B
+  def qwen3p5_0p8b(cls, text_only: bool = True) -> 'ModelConfig':  # Qwen/Qwen3.5-0.8B
     return cls(
         num_layers=24,
         vocab_size=248320,
@@ -222,10 +230,15 @@ class ModelConfig:
         linear_key_head_dim=128,
         linear_value_head_dim=128,
         linear_conv_kernel_dim=4,
+        vision_config=(
+            None
+            if text_only
+            else qwen3_vl_vision.Qwen3VisionConfig.qwen3p5_0p8b()
+        ),
     )
 
   @classmethod
-  def qwen3p5_2b(cls) -> 'ModelConfig':  # Qwen/Qwen3.5-2B
+  def qwen3p5_2b(cls, text_only: bool = True) -> 'ModelConfig':  # Qwen/Qwen3.5-2B
     return cls(
         num_layers=24,
         vocab_size=248320,
@@ -246,11 +259,45 @@ class ModelConfig:
         linear_key_head_dim=128,
         linear_value_head_dim=128,
         linear_conv_kernel_dim=4,
+        vision_config=(
+            None
+            if text_only
+            else qwen3_vl_vision.Qwen3VisionConfig.qwen3p5_2b()
+        ),
     )
 
   @classmethod
-  def qwen3p5_9b(cls) -> 'ModelConfig':  # Qwen/Qwen3.5-9B
-    """Text backbone from the official Qwen3.5-9B Hugging Face configuration."""
+  def qwen3p5_4b(cls, text_only: bool = True) -> 'ModelConfig':  # Qwen/Qwen3.5-4B
+    return cls(
+        num_layers=32,
+        vocab_size=248320,
+        embed_dim=2560,
+        hidden_dim=9216,
+        num_heads=16,
+        head_dim=256,
+        num_kv_heads=4,
+        norm_eps=1e-06,
+        rope_theta=10_000_000,
+        use_tied_embedding=True,
+        use_norm_offset=True,
+        attn_output_gate=True,
+        partial_rotary_factor=0.25,
+        full_attention_interval=4,
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        vision_config=(
+            None
+            if text_only
+            else qwen3_vl_vision.Qwen3VisionConfig.qwen3p5_4b()
+        ),
+    )
+
+  @classmethod
+  def qwen3p5_9b(cls, text_only: bool = True) -> 'ModelConfig':  # Qwen/Qwen3.5-9B
+    """Text/multimodal config from the official Qwen3.5-9B HF configuration."""
     return cls(
         num_layers=32,
         vocab_size=248320,
@@ -271,10 +318,46 @@ class ModelConfig:
         linear_key_head_dim=128,
         linear_value_head_dim=128,
         linear_conv_kernel_dim=4,
+        vision_config=(
+            None
+            if text_only
+            else qwen3_vl_vision.Qwen3VisionConfig.qwen3p5_9b()
+        ),
     )
 
   @classmethod
-  def qwen3p5_35b_a3b(cls) -> 'ModelConfig':  # Qwen/Qwen3.5-35B-A3B
+  def qwen3p5_27b(cls, text_only: bool = True) -> 'ModelConfig':  # Qwen/Qwen3.5-27B
+    return cls(
+        num_layers=64,
+        vocab_size=248320,
+        embed_dim=5120,
+        hidden_dim=17408,
+        num_heads=24,
+        head_dim=256,
+        num_kv_heads=4,
+        norm_eps=1e-06,
+        rope_theta=10_000_000,
+        use_tied_embedding=False,
+        use_norm_offset=True,
+        attn_output_gate=True,
+        partial_rotary_factor=0.25,
+        full_attention_interval=4,
+        linear_num_key_heads=16,
+        linear_num_value_heads=48,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        vision_config=(
+            None
+            if text_only
+            else qwen3_vl_vision.Qwen3VisionConfig.qwen3p5_27b()
+        ),
+    )
+
+  @classmethod
+  def qwen3p5_35b_a3b(
+      cls, text_only: bool = True
+  ) -> 'ModelConfig':  # Qwen/Qwen3.5-35B-A3B
     return cls(
         num_layers=40,
         vocab_size=248320,
@@ -297,6 +380,12 @@ class ModelConfig:
         linear_conv_kernel_dim=4,
         num_experts=256,
         num_experts_per_tok=8,
+        shared_expert_intermediate_size=512,
+        vision_config=(
+            None
+            if text_only
+            else qwen3_vl_vision.Qwen3VisionConfig.qwen3p5_35b_a3b()
+        ),
     )
 
   @classmethod
@@ -397,26 +486,19 @@ class Einsum(nnx.Module):
 
 def apply_rope(
     inputs: jaxtyping.Array,  # [B, L, N, rotary_dim]
-    positions: jaxtyping.Array,  # [B, L]
+    positions: jaxtyping.Array,  # [B, L] or [B, 3, L]
     head_dim: int,
     rope_theta: int = 10_000_000,
+    mrope_section: tuple[int, int, int] | None = None,
 ) -> jaxtyping.Array:
-  """Applies Rotary Position Embeddings (RoPE) to the rotary slice."""
-  fraction = 2 * jnp.arange(0, head_dim // 2, dtype=jnp.float32) / head_dim
-  timescale = rope_theta**fraction
-
-  sinusoid_inp = (
-      positions[..., jnp.newaxis] / timescale[jnp.newaxis, jnp.newaxis, :]
+  """Applies 1D RoPE or interleaved 3D mRoPE (for Qwen3.5 multimodal)."""
+  return qwen3_vl_processor.apply_interleaved_mrope(
+      inputs,
+      positions,
+      head_dim=head_dim,
+      rope_theta=rope_theta,
+      mrope_section=mrope_section,
   )
-  sinusoid_inp = sinusoid_inp[..., jnp.newaxis, :]
-  sin = jnp.sin(sinusoid_inp).astype(inputs.dtype)
-  cos = jnp.cos(sinusoid_inp).astype(inputs.dtype)
-
-  first_half, second_half = jnp.split(inputs, 2, axis=-1)
-  first_part = first_half * cos - second_half * sin
-  second_part = second_half * cos + first_half * sin
-  out = jnp.concatenate([first_part, second_part], axis=-1)
-  return out.astype(inputs.dtype)
 
 
 class RMSNorm(nnx.Module):
@@ -1197,12 +1279,14 @@ class Attention(nnx.Module):
           segment_pos,
           head_dim=rotary_dim,
           rope_theta=self.config.rope_theta,
+          mrope_section=self.config.mrope_section,
       )
       k_rot = apply_rope(
           key_positions[..., :rotary_dim],
           segment_pos,
           head_dim=rotary_dim,
           rope_theta=self.config.rope_theta,
+          mrope_section=self.config.mrope_section,
       )
       query_positions = jnp.concatenate(
           [q_rot, query_positions[..., rotary_dim:]], axis=-1
@@ -1216,12 +1300,14 @@ class Attention(nnx.Module):
           segment_pos,
           head_dim=self.head_dim,
           rope_theta=self.config.rope_theta,
+          mrope_section=self.config.mrope_section,
       )
       key_positions = apply_rope(
           key_positions,
           segment_pos,
           head_dim=self.head_dim,
           rope_theta=self.config.rope_theta,
+          mrope_section=self.config.mrope_section,
       )
 
     if cache is not None:
@@ -1526,8 +1612,108 @@ class MLP(nnx.Module):
     return outputs
 
 
+class SparseMoeBlock(nnx.Module):
+  """Qwen3.5 MoE block: Top-K routed SwiGLU experts + sigmoid-gated shared expert.
+
+  Supports optional `forced_routed_experts` (`[B, L, K]`) for rollout routing
+  replay (R3), matching Miles's Qwen3.5-35B-A3B recipe.
+  """
+
+  def __init__(self, config: ModelConfig, *, rngs: nnx.Rngs):
+    assert config.num_experts is not None
+    assert config.num_experts_per_tok is not None
+    self.config = config
+    self.num_experts = int(config.num_experts)
+    self.top_k = int(config.num_experts_per_tok)
+    self.dtype = config.dtype
+    self.shd_config = config.shd_config
+
+    self.router = nnx.Linear(
+        in_features=config.embed_dim,
+        out_features=self.num_experts,
+        use_bias=False,
+        rngs=rngs,
+        param_dtype=config.param_dtype,
+        dtype=config.dtype,
+    )
+    # HF stores fused experts.gate_up_proj [E, 2*moeI, D] and experts.down_proj [E, D, moeI].
+    # Store transposed for matmul: gate_up_proj [E, D, 2*moeI], down_proj [E, moeI, D].
+    self.experts_gate_up = nnx.Param(
+        nnx.initializers.normal(stddev=0.02)(
+            rngs.params(),
+            (self.num_experts, config.embed_dim, 2 * config.hidden_dim),
+            config.param_dtype,
+        ),
+        sharding=config.shd_config.exp_weight_edf,
+    )
+    self.experts_down = nnx.Param(
+        nnx.initializers.normal(stddev=0.02)(
+            rngs.params(),
+            (self.num_experts, config.hidden_dim, config.embed_dim),
+            config.param_dtype,
+        ),
+        sharding=config.shd_config.exp_weight_efd,
+    )
+    shared_hidden = int(
+        config.shared_expert_intermediate_size or config.hidden_dim
+    )
+    shared_cfg = dataclasses.replace(config, hidden_dim=shared_hidden)
+    self.shared_expert = MLP(shared_cfg, rngs=rngs)
+    self.shared_expert_gate = nnx.Linear(
+        in_features=config.embed_dim,
+        out_features=1,
+        use_bias=False,
+        rngs=rngs,
+        param_dtype=config.param_dtype,
+        dtype=config.dtype,
+    )
+
+  @jax.named_scope('sparse_moe')
+  def __call__(
+      self,
+      x: jaxtyping.ArrayLike,
+      *,
+      forced_routed_experts: jaxtyping.Array | None = None,
+  ) -> jaxtyping.Array:
+    x = jnp.asarray(x, dtype=self.dtype)
+    bsz, seq_len, dim = x.shape
+    flat_x = x.reshape(-1, dim)
+
+    router_logits = self.router(flat_x).astype(jnp.float32)
+    routing_probs = jax.nn.softmax(router_logits, axis=-1)
+    if forced_routed_experts is not None:
+      selected = jnp.asarray(forced_routed_experts, dtype=jnp.int32).reshape(
+          -1, self.top_k
+      )
+      weights = jnp.take_along_axis(routing_probs, selected, axis=-1)
+    else:
+      weights, selected = jax.lax.top_k(routing_probs, self.top_k)
+    weights = weights / jnp.maximum(
+        jnp.sum(weights, axis=-1, keepdims=True), jnp.float32(1e-9)
+    )
+
+    # Gather selected expert weights per token (clean & exact on TPU/CPU).
+    gate_up_w = self.experts_gate_up[...].astype(self.dtype)[selected]  # [N, K, D, 2I]
+    down_w = self.experts_down[...].astype(self.dtype)[selected]  # [N, K, I, D]
+    gu = jnp.einsum('nd,nkdh->nkh', flat_x, gate_up_w)
+    gate, up = jnp.split(gu, 2, axis=-1)
+    act = nnx.silu(gate) * up
+    exp_out = jnp.einsum('nki,nkid->nkd', act, down_w)
+    routed_out = jnp.sum(
+        exp_out.astype(jnp.float32) * weights[..., None], axis=1
+    ).astype(self.dtype)
+
+    shared_out = self.shared_expert(x)
+    shared_gate = jax.nn.sigmoid(
+        self.shared_expert_gate(flat_x).astype(jnp.float32)
+    ).reshape(bsz, seq_len, 1)
+    return routed_out.reshape(bsz, seq_len, dim) + (
+        shared_out.astype(jnp.float32) * shared_gate
+    ).astype(self.dtype)
+
+
 class DecoderLayer(nnx.Module):
-  """Qwen3.5 hybrid decoder layer (GatedDeltaNet or Attention + MLP)."""
+  """Qwen3.5 hybrid decoder layer (GatedDeltaNet or Attention + MLP/MoE)."""
 
   def __init__(
       self,
@@ -1564,11 +1750,9 @@ class DecoderLayer(nnx.Module):
       raise ValueError(f'Unsupported layer_type: {layer_type}')
 
     if config.num_experts is not None:
-      raise NotImplementedError(
-          'MoE layers (num_experts != None) are not yet supported in native '
-          'Qwen3p5; use ModelSource.MAXTEXT.'
-      )
-    self.mlp = MLP(config=config, rngs=rngs)
+      self.mlp = SparseMoeBlock(config=config, rngs=rngs)
+    else:
+      self.mlp = MLP(config=config, rngs=rngs)
 
   def block(
       self,
@@ -1577,6 +1761,7 @@ class DecoderLayer(nnx.Module):
       cache: LayerCache | None,
       attn_mask: jaxtyping.Array | None,
       segment_ids: jaxtyping.Array | None = None,
+      forced_routed_experts: jaxtyping.Array | None = None,
   ) -> tuple[LayerCache | None, jaxtyping.Array]:
     inputs_normalized = self.input_layernorm(x)
     if self.layer_type == LayerType.FULL_ATTENTION:
@@ -1597,7 +1782,12 @@ class DecoderLayer(nnx.Module):
     attn_output += x
     residual = attn_output
     attn_output = self.post_attention_layernorm(attn_output)
-    outputs = self.mlp(attn_output)
+    if isinstance(self.mlp, SparseMoeBlock):
+      outputs = self.mlp(
+          attn_output, forced_routed_experts=forced_routed_experts
+      )
+    else:
+      outputs = self.mlp(attn_output)
     outputs = residual + outputs
     return cache, outputs
 
@@ -1609,6 +1799,7 @@ class DecoderLayer(nnx.Module):
       cache: LayerCache | None,
       attn_mask: jaxtyping.Array | None,
       segment_ids: jaxtyping.Array | None = None,
+      forced_routed_experts: jaxtyping.Array | None = None,
   ) -> tuple[LayerCache | None, jaxtyping.Array]:
     if (
         self.config.remat_config == RematConfig.DECODER
@@ -1621,9 +1812,22 @@ class DecoderLayer(nnx.Module):
         return module.block(*args, **kwargs)
 
       return jax.checkpoint(_checkpointed_block)(
-          state, x, segment_pos, cache, attn_mask, segment_ids=segment_ids
+          state,
+          x,
+          segment_pos,
+          cache,
+          attn_mask,
+          segment_ids=segment_ids,
+          forced_routed_experts=forced_routed_experts,
       )
-    return self.block(x, segment_pos, cache, attn_mask, segment_ids=segment_ids)
+    return self.block(
+        x,
+        segment_pos,
+        cache,
+        attn_mask,
+        segment_ids=segment_ids,
+        forced_routed_experts=forced_routed_experts,
+    )
 
 
 class Qwen3p5(BackendMappingMixin, nnx.Module):
@@ -1638,6 +1842,12 @@ class Qwen3p5(BackendMappingMixin, nnx.Module):
       rngs: nnx.Rngs,
   ):
     self.config = config
+    if config.vision_config is not None:
+      self.vision_encoder = qwen3_vl_vision.Qwen3VisionTower(
+          config.vision_config, rngs=rngs
+      )
+    else:
+      self.vision_encoder = None
     self.embedder = Embedder(
         vocab_size=config.vocab_size,
         embed_dim=config.embed_dim,
@@ -1712,26 +1922,42 @@ class Qwen3p5(BackendMappingMixin, nnx.Module):
   def __call__(
       self,
       input_tokens: jaxtyping.Array,  # [B, L]
-      positions: jaxtyping.Array,  # [B, L]
+      positions: jaxtyping.Array,  # [B, L] or [B, 3, L]
       cache: Cache | None = None,
       attention_mask: jaxtyping.Array | None = None,
       output_hidden_states: bool = False,
       segment_ids: jaxtyping.Array | None = None,
       skip_lm_head: bool = False,
+      *,
+      visual_embeds: jaxtyping.Array | None = None,  # [B, V, D]
+      forced_routed_experts: jaxtyping.Array | None = None,  # [B, L, num_layers, K]
   ) -> tuple[jaxtyping.Array, Cache | None]:
-    """Qwen3.5 model forward pass."""
+    """Qwen3.5 multimodal / text model forward pass."""
     new_cache = None if cache is None else {}
     x = self.embedder.encode(input_tokens)
+    if visual_embeds is not None:
+      visual_mask = (input_tokens == self.config.image_token_id) | (
+          input_tokens == self.config.video_token_id
+      )
+      x = qwen3_vl_processor.scatter_visual_embeddings(
+          x, visual_embeds, visual_mask
+      )
 
     for i, layer in enumerate(self.layers):
       layer_name = f'layer_{i}'
       layer_cache = cache[layer_name] if cache else None
+      layer_forced = (
+          forced_routed_experts[:, :, i, :]
+          if forced_routed_experts is not None
+          else None
+      )
       layer_cache, x = layer(
           x,
           positions,
           layer_cache,
           attention_mask,
           segment_ids=segment_ids,
+          forced_routed_experts=layer_forced,
       )
       if new_cache is not None and layer_cache is not None:
         new_cache[layer_name] = layer_cache

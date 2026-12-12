@@ -202,6 +202,9 @@ def create_trainer_payloads(
             completion_ids=c_arr,
             completion_mask=act_arr,
             images=item.images,
+            visual_embeds=item.traj.get("visual_embeds"),
+            deepstack_embeds=item.traj.get("deepstack_embeds"),
+            mrope_positions=item.traj.get("mrope_positions"),
             advantages=np.full(len(c_arr), adv_val, dtype=np.float32),
             old_per_token_logps=(
                 _extract_old_logps(item, len(c_arr))

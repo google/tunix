@@ -29,6 +29,9 @@ _GEMMA4_PATTERN = re.compile(
 _QWEN3P5_PATTERN = re.compile(
     r"(?<![a-z0-9])qwen[-_]?3(?:[._]5|p5)(?![a-z0-9])", re.IGNORECASE
 )
+_QWEN3_VL_PATTERN = re.compile(
+    r"(?<![a-z0-9])qwen[-_]?3[-_]?vl(?![a-z0-9])", re.IGNORECASE
+)
 _QWEN3P5_MOE_PATTERN = re.compile(
     r"(?<![a-z0-9])(?:moe|a[0-9]+b)(?![a-z0-9])", re.IGNORECASE
 )
@@ -105,6 +108,11 @@ def is_qwen3p5_model(model_name: str) -> bool:
   return bool(_QWEN3P5_PATTERN.search(_target_model_segment(model_name)))
 
 
+def is_qwen3_vl_model(model_name: str) -> bool:
+  """Returns whether `model_name` names a Qwen3-VL variant."""
+  return bool(_QWEN3_VL_PATTERN.search(_target_model_segment(model_name)))
+
+
 def is_qwen3p5_moe_model(model_name: str) -> bool:
   """Returns whether `model_name` names a Mixture-of-Experts Qwen3.5 variant.
 
@@ -134,6 +142,7 @@ def validate_vllm_rollout_config(
     maxtext_model_name: str = "",
     use_lora: bool = False,
     init_with_random_weights: bool = True,
+    multimodal: bool = False,
 ) -> None:
   """Validates model-family constraints for vLLM rollout samplers.
 
@@ -204,7 +213,7 @@ def validate_vllm_rollout_config(
           "Qwen3.5 vLLM rollout weight sync currently supports"
           f" tensor_parallel_size=1 only; got tensor_parallel_size={tp_size}."
       )
-    if not init_with_random_weights:
+    if not init_with_random_weights and not multimodal:
       raise ValueError(
           "Qwen3.5 inprocess_vllm rollout with"
           f" weight_sync_mode={mode.value!r} requires"
@@ -222,6 +231,7 @@ def vllm_mapping_config_for_model(
     *,
     maxtext_model_name: str = "",
     weight_sync_mode: common_datatypes.WeightSyncMode | str | None = None,
+    multimodal: bool = False,
 ) -> mappings_lib.MappingConfig:
   """Returns the Tunix-to-vLLM JAX `MappingConfig` for a supported family.
 
@@ -266,7 +276,12 @@ def vllm_mapping_config_for_model(
         mapping_vllm_jax as qwen3p5_mapping,
     )
 
-    return mappings_lib.MappingConfig(**qwen3p5_mapping.VLLM_JAX_MAPPING)
+    mapping_dict = (
+        qwen3p5_mapping.VLLM_JAX_MULTIMODAL_MAPPING
+        if multimodal
+        else qwen3p5_mapping.VLLM_JAX_MAPPING
+    )
+    return mappings_lib.MappingConfig(**mapping_dict)
   target_segment = _target_model_segment(model_name)
   has_known_family = bool(_MODEL_SEGMENT_PATTERN.search(target_segment))
   if "qwen3" in target_segment.lower() or (
@@ -276,7 +291,12 @@ def vllm_mapping_config_for_model(
         mapping_vllm_jax as qwen3_mapping,
     )
 
-    return mappings_lib.MappingConfig(**qwen3_mapping.VLLM_JAX_MAPPING)
+    mapping_dict = (
+        qwen3_mapping.VLLM_JAX_MULTIMODAL_MAPPING
+        if (multimodal or is_qwen3_vl_model(model_name))
+        else qwen3_mapping.VLLM_JAX_MAPPING
+    )
+    return mappings_lib.MappingConfig(**mapping_dict)
   raise ValueError(
       "The in-process distributed rollout supports Qwen3, Qwen3.5, and "
       f"Gemma4 mappings; got model {model_name!r}."
@@ -290,6 +310,7 @@ def vllm_hf_overrides_for_model(
     maxtext_model_name: str = "",
     weight_sync_mode: common_datatypes.WeightSyncMode | str | None = None,
     init_with_random_weights: bool = True,
+    multimodal: bool = False,
 ) -> dict[str, Any]:
   """Returns the vLLM `hf_overrides` dict for `model_name`.
 
@@ -322,6 +343,11 @@ def vllm_hf_overrides_for_model(
     # place of any per-model-family one.
     return dict(maxtext_utils.VLLM_MAXTEXT_HF_OVERRIDES)
   if is_gemma4_model(model_name):
+    if multimodal:
+      return {
+          "final_logit_softcapping": 30.0,
+          "text_config": {"final_logit_softcapping": 30.0},
+      }
     # Matches the text-only Gemma4 rollout configuration in FrozenLake.
     return {
         "final_logit_softcapping": 30.0,
@@ -329,7 +355,8 @@ def vllm_hf_overrides_for_model(
         "architectures": ["Gemma4ForCausalLM"],
     }
   if (
-      sampler_type == "inprocess_vllm"
+      not multimodal
+      and sampler_type == "inprocess_vllm"
       and is_qwen3p5_model(model_name)
       and uses_tunix_weight_sync
       and init_with_random_weights

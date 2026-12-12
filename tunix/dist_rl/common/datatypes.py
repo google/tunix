@@ -748,6 +748,9 @@ class RLTrainerPayload(TrainerPayload):
   advantages: np.ndarray
   completion_attention_mask: np.ndarray | None = None
   images: np.ndarray | None = None
+  visual_embeds: np.ndarray | None = None
+  deepstack_embeds: np.ndarray | None = None
+  mrope_positions: np.ndarray | None = None
   segment_ids: np.ndarray | None = None
   segment_positions: np.ndarray | None = None
   ref_per_token_logps: np.ndarray | None = None
@@ -817,6 +820,9 @@ class LogprobsScoringPayload(TrainerPayload):
   routed_experts: np.ndarray | None = None
   token_mask: np.ndarray | None = None
   images: np.ndarray | None = None
+  visual_embeds: np.ndarray | None = None
+  deepstack_embeds: np.ndarray | None = None
+  mrope_positions: np.ndarray | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -979,6 +985,9 @@ class LogprobsRequest(Request):
   routed_experts: np.ndarray | None = None
   token_mask: np.ndarray | None = None
   images: np.ndarray | None = None
+  visual_embeds: np.ndarray | None = None
+  deepstack_embeds: np.ndarray | None = None
+  mrope_positions: np.ndarray | None = None
 
 
 ##### Inference DTOs #####

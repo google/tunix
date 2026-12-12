@@ -47,6 +47,9 @@ class ReferenceScoringCore(Protocol):
       segment_positions: jax.Array | None = None,
       token_mask: jax.Array | None = None,
       images: jax.Array | None = None,
+      visual_embeds: jax.Array | None = None,
+      deepstack_embeds: jax.Array | None = None,
+      mrope_positions: jax.Array | None = None,
   ) -> jax.Array:
     ...
 
@@ -213,6 +216,10 @@ class InferenceWorker(abstract_worker.Worker):
               "Reference images must be [B, N, H, W, 3]."
           )
         side_channels["images"] = images
+      for mm_name in ("visual_embeds", "deepstack_embeds", "mrope_positions"):
+        mm_val = getattr(req, mm_name, None)
+        if mm_val is not None:
+          side_channels[mm_name] = np.asarray(mm_val)
 
       def _score(
           prompt_chunk: np.ndarray,

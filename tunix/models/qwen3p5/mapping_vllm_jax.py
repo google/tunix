@@ -324,6 +324,8 @@ def preprocess_src_state(src_state: nnx.State, tp_size: int = 1) -> nnx.State:
 
   for keys, param in nnx.to_flat_state(src_state):
     src_key = '.'.join(str(k) for k in keys)
+    if keys and str(keys[0]) == 'vision_encoder':
+      continue
     if src_key.endswith(('_lora_a', '_lora_b', '.lora_a', '.lora_b')):
       raise NotImplementedError(
           'Qwen3.5 vLLM weight sync does not yet support LoRA adapter'
@@ -355,10 +357,28 @@ VLLM_JAX_MAPPING: VllmJaxMapping = {
     'preprocess_src_state': preprocess_src_state,
 }
 
+MULTIMODAL_TO_HF_MAPPINGS: dict[str, MappingEntry] = {
+    src_key: (
+        dst_key.replace('vllm_model.', 'vllm_model.language_model.', 1),
+        sharding,
+    )
+    for src_key, (dst_key, sharding) in TO_HF_MAPPINGS.items()
+}
+
+VLLM_JAX_MULTIMODAL_MAPPING: VllmJaxMapping = {
+    'to_hf_mappings': MULTIMODAL_TO_HF_MAPPINGS,
+    'lora_to_hf_mappings': LORA_TO_HF_MAPPINGS,
+    'to_hf_transpose_keys': TO_HF_TRANSPOSE_KEYS,
+    'to_hf_hook_fns': None,
+    'preprocess_src_state': preprocess_src_state,
+}
+
 __all__ = [
     'LORA_TO_HF_MAPPINGS',
+    'MULTIMODAL_TO_HF_MAPPINGS',
     'TO_HF_MAPPINGS',
     'TO_HF_TRANSPOSE_KEYS',
     'VLLM_JAX_MAPPING',
+    'VLLM_JAX_MULTIMODAL_MAPPING',
     'preprocess_src_state',
 ]

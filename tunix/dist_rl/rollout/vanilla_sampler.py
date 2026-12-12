@@ -528,6 +528,7 @@ class VanillaSampler(
       forbidden_token_ids: tuple[int, ...] | None,
       prompt_lengths: jax.Array | None = None,
       buffer_length: int | None = None,
+      decode_start_positions: jax.Array | None = None,
   ) -> _SamplingState:
     """Initializes the sampling state given input prompts."""
     batch_size = all_input_ids.shape[0]
@@ -561,6 +562,14 @@ class VanillaSampler(
       prompt_mask = all_input_ids != self.tokenizer.pad_id()
     input_mask = input_mask.at[:, :num_input_tokens].set(prompt_mask)
     positions = utils.build_positions_from_mask(input_mask)
+    if decode_start_positions is not None and allocated_steps > num_input_tokens:
+      decode_offsets = jnp.arange(
+          allocated_steps - num_input_tokens, dtype=jnp.int32
+      )[None, :]
+      decode_pos = (
+          decode_start_positions.astype(jnp.int32)[:, None] + decode_offsets
+      )
+      positions = positions.at[:, num_input_tokens:].set(decode_pos)
 
     done = jnp.zeros((batch_size,), dtype=jnp.bool_)
 
@@ -702,6 +711,9 @@ class VanillaSampler(
       sampler_state: _SamplingState,
       images: jnp.ndarray | None = None,
       audios: Any = None,
+      visual_embeds: jnp.ndarray | None = None,
+      deepstack_embeds: jnp.ndarray | None = None,
+      mrope_positions: jnp.ndarray | None = None,
       echo: bool = True,
   ) -> _SamplingState:
     """Performs prefill."""
@@ -712,8 +724,12 @@ class VanillaSampler(
     tokens = jax.lax.dynamic_slice(
         sampler_state.token_buffer, slice_start, slice_sizes
     )
-    step_positions = jax.lax.dynamic_slice(
-        sampler_state.positions, slice_start, slice_sizes
+    step_positions = (
+        mrope_positions
+        if mrope_positions is not None
+        else jax.lax.dynamic_slice(
+            sampler_state.positions, slice_start, slice_sizes
+        )
     )
     input_mask = jax.lax.dynamic_slice(
         sampler_state.input_mask, slice_start, slice_sizes
@@ -740,6 +756,10 @@ class VanillaSampler(
       kwargs['images'] = images
     if audios is not None:
       kwargs['audios'] = audios
+    if visual_embeds is not None:
+      kwargs['visual_embeds'] = visual_embeds
+    if deepstack_embeds is not None:
+      kwargs['deepstack_embeds'] = deepstack_embeds
     decode_only_last_token = self._supports_decode_only_last_token and not echo
     if decode_only_last_token:
       kwargs['decode_only_last_token'] = True
@@ -1134,6 +1154,64 @@ class VanillaSampler(
           f' cache size {self.cache_size}.'
       )
 
+    req_visual_embeds = [getattr(req, 'visual_embeds', None) for req in requests]
+    req_deepstack_embeds = [
+        getattr(req, 'deepstack_embeds', None) for req in requests
+    ]
+    req_mrope_positions = [
+        getattr(req, 'mrope_positions', None) for req in requests
+    ]
+
+    batched_visual_embeds = None
+    batched_deepstack_embeds = None
+    if any(v is not None for v in req_visual_embeds):
+      non_null_v = [np.asarray(v, dtype=np.float32) for v in req_visual_embeds if v is not None]
+      max_v = max(v.shape[0] for v in non_null_v)
+      dim_v = non_null_v[0].shape[1]
+      v_buf = np.zeros((len(requests), max_v, dim_v), dtype=np.float32)
+      for idx, v in enumerate(req_visual_embeds):
+        if v is not None:
+          v_arr = np.asarray(v, dtype=np.float32)
+          v_buf[idx, : v_arr.shape[0]] = v_arr
+      batched_visual_embeds = jnp.asarray(v_buf)
+      if any(d is not None for d in req_deepstack_embeds):
+        non_null_d = [np.asarray(d, dtype=np.float32) for d in req_deepstack_embeds if d is not None]
+        k_ds = non_null_d[0].shape[0]
+        d_buf = np.zeros((len(requests), k_ds, max_v, dim_v), dtype=np.float32)
+        for idx, d in enumerate(req_deepstack_embeds):
+          if d is not None:
+            d_arr = np.asarray(d, dtype=np.float32)
+            d_buf[idx, :, : d_arr.shape[1]] = d_arr
+        batched_deepstack_embeds = jnp.asarray(d_buf)
+
+    batched_mrope_positions = None
+    decode_start_positions = None
+    if any(m is not None for m in req_mrope_positions):
+      mr_buf = np.zeros((len(requests), 3, max_prompt_length), dtype=np.int32)
+      dec_starts = np.zeros((len(requests),), dtype=np.int32)
+      for idx, m in enumerate(req_mrope_positions):
+        p_len = int(prompt_lengths[idx])
+        if m is not None:
+          m_arr = np.asarray(m, dtype=np.int32)
+          if m_arr.shape != (3, p_len):
+            raise ValueError(
+                f'mrope_positions shape {m_arr.shape} != (3, {p_len}).'
+            )
+          if p_len > 0:
+            mr_buf[idx, :, max_prompt_length - p_len : max_prompt_length] = (
+                m_arr
+            )
+            dec_starts[idx] = int(np.max(m_arr)) + 1
+        else:
+          if p_len > 0:
+            pos = np.arange(p_len, dtype=np.int32)
+            mr_buf[idx, :, max_prompt_length - p_len : max_prompt_length] = (
+                pos[None, :]
+            )
+            dec_starts[idx] = p_len
+      batched_mrope_positions = jnp.asarray(mr_buf)
+      decode_start_positions = jnp.asarray(dec_starts)
+
     # Use a fixed `cache_size` buffer when non-beam, unpadded, and not
     # returning full vocab logits so shrinking multi-turn `max_generation_steps`
     # does not trigger XLA recompilation of `_compiled_decode_fn`.
@@ -1152,12 +1230,16 @@ class VanillaSampler(
             else None
         ),
         buffer_length=self.cache_size if use_fixed_buffer else None,
+        decode_start_positions=decode_start_positions,
     )
     sampling_state = self._compiled_prefill_fn(
         self._flattened_transformer_state,
         sampling_state,
         images=processed_images,
         audios=processed_audios,
+        visual_embeds=batched_visual_embeds,
+        deepstack_embeds=batched_deepstack_embeds,
+        mrope_positions=batched_mrope_positions,
         echo=echo,
     )
 

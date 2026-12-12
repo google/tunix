@@ -1,0 +1,41 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+#
+# GEO3K VLM SFT recipe (mirrors Miles `run_geo3k_vlm_sft.sh`).
+# Supports Qwen3-VL-{2B,4B,8B}-Instruct, Qwen3.5-{2B,4B,9B,27B}, and gemma-3-4b-it.
+
+model_name: "Qwen3-VL-8B-Instruct"
+model_id: "Qwen/Qwen3-VL-8B-Instruct"
+model_path: ""
+model_source: "huggingface"
+dtype: "bfloat16"
+load_dtype: "bfloat16"
+remat_config: "decoder"
+mesh_shape: [1, 4]
+
+train_path: "/root/datasets/geo3k_imgurl/train.parquet"
+eval_path: "/root/datasets/geo3k_imgurl/test.parquet"
+limit: null
+eval_limit: null
+max_seq_len: 2048
+max_images: 1
+max_visual_tokens: 1024
+min_pixels: 65536
+max_pixels: 1048576
+feature_cache_dir: ""
+
+global_batch_size: 128
+micro_batch_size: 1
+max_steps: 300
+eval_every_n_steps: 20
+save_interval_steps: 50
+checkpoint_dir: "artifacts/vlm_rl/geo3k_sft/checkpoints"
+
+learning_rate: 1.0e-5
+min_learning_rate: 1.0e-6
+warmup_ratio: 0.1
+weight_decay: 0.1
+beta1: 0.9
+beta2: 0.95
+grad_clip_norm: 1.0
+seed: 42

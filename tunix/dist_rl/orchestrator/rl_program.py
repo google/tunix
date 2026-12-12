@@ -683,6 +683,11 @@ class StandardRLProgram(RLProgram):
     self._eval_q: asyncio.Queue[Any] | None = None
     self._active_eval_id: str | None = None
     self.last_eval_metrics: dict[str, float] | None = None
+    self.filter_zero_variance_groups = bool(
+        getattr(self.algo_config, "filter_zero_variance_groups", False)
+    )
+    self._zero_variance_filtered_groups = 0
+    self._unfiltered_rewards_step: list[float] = []
     self._in_flight_rollouts = 0
     self._dispatch_done = asyncio.Event()
     self._assembler_lock = threading.Lock()
@@ -691,6 +696,11 @@ class StandardRLProgram(RLProgram):
     )
     self.raw_q: TrajectoryQueueManager
     if self.group_order == GroupOrder.PROMPT_ARRIVAL:
+      if self.filter_zero_variance_groups:
+        raise ValueError(
+            "filter_zero_variance_groups requires"
+            " GroupOrder.TRAJECTORY_COMPLETION."
+        )
       if max_version_span is not None:
         raise ValueError(
             "max_version_span is only supported with"
@@ -1261,6 +1271,27 @@ class StandardRLProgram(RLProgram):
           self._relay.release_unreferenced_critique_refs(
               group, scored_group.payloads
           )
+        if self.filter_zero_variance_groups:
+          valid_rewards = [
+              float(r)
+              for r, item in zip(
+                  scored_group.rewards, scored_group.items, strict=True
+              )
+              if item.is_valid and np.isfinite(r)
+          ]
+          self._unfiltered_rewards_step.extend(valid_rewards)
+          if len(valid_rewards) < 2 or float(np.std(valid_rewards)) <= 1e-8:
+            self._zero_variance_filtered_groups += 1
+            self._on_scored_group_dropped(scored_group)
+            self.dispatch_window.on_group_filtered(scored_group.items)
+            logging.debug(
+                "[pipeline] FILTERED zero-variance group prompt_id=%s"
+                " rewards=%s",
+                scored_group.items[0].prompt_id,
+                valid_rewards,
+            )
+            del scored_group, group
+            continue
         try:
           if self.opd_config is not None:
             payloads, opd_metrics = await self._apply_opd(scored_group.payloads)
@@ -1473,6 +1504,20 @@ class StandardRLProgram(RLProgram):
         float(filtered_trajectories_count),
         log_step,
     )
+    if self.filter_zero_variance_groups:
+      self._log_metric(
+          "rollout/zero_variance_filtered_groups",
+          float(self._zero_variance_filtered_groups),
+          log_step,
+      )
+      if self._unfiltered_rewards_step:
+        self._log_metric(
+            "rollout/raw_reward_unfiltered",
+            float(np.mean(self._unfiltered_rewards_step)),
+            log_step,
+        )
+      self._zero_variance_filtered_groups = 0
+      self._unfiltered_rewards_step.clear()
 
     # --- 2. Reward Metrics ---
     if all_step_items:
@@ -1720,6 +1765,9 @@ class StandardRLProgram(RLProgram):
         # actual training forward rather than a freshly re-gated one.
         routed_experts=batch.routed_experts,
         images=batch.images,
+        visual_embeds=batch.visual_embeds,
+        deepstack_embeds=batch.deepstack_embeds,
+        mrope_positions=batch.mrope_positions,
         token_mask=(
             None
             if batch.completion_attention_mask is None
@@ -2001,6 +2049,9 @@ class StandardRLProgram(RLProgram):
                 segment_ids=batch.segment_ids,
                 segment_positions=batch.segment_positions,
                 images=batch.images,
+                visual_embeds=batch.visual_embeds,
+                deepstack_embeds=batch.deepstack_embeds,
+                mrope_positions=batch.mrope_positions,
                 token_mask=(
                     None
                     if batch.completion_attention_mask is None

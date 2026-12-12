@@ -282,12 +282,42 @@ class TrajectoryCollectorEngine:
       )
       # A visual environment may append to the original image list each
       # time it inserts an image observation into the token history.
-      images = self.request.images
-      if getattr(type(env), "get_rollout_images", None) is not None:
-        images = env.get_rollout_images()
-      prepared_images = (
-          np.asarray(images, dtype=np.float32) if images is not None else None
-      )
+      raw_images = None
+      raw_videos = None
+      visual_embeds = None
+      deepstack_embeds = None
+      mrope_positions = None
+      prepared_images = None
+
+      if getattr(type(env), "get_rollout_media", None) is not None:
+        vision_encoder = getattr(
+            getattr(self.sampler, "transformer", None), "vision_encoder", None
+        )
+        media = env.get_rollout_media(
+            prompt_payload=prompt_payload,
+            tokenizer=self.tokenizer,
+            vision_encoder=vision_encoder,
+            is_vllm=(
+                "vllm" in type(self.sampler).__name__.lower()
+            ),
+        )
+        if media:
+          raw_images = media.get("images")
+          raw_videos = media.get("videos")
+          visual_embeds = media.get("visual_embeds")
+          deepstack_embeds = media.get("deepstack_embeds")
+          mrope_positions = media.get("mrope_positions")
+          if media.get("prepared_images") is not None:
+            prepared_images = np.asarray(
+                media["prepared_images"], dtype=np.float32
+            )
+      else:
+        images = self.request.images
+        if getattr(type(env), "get_rollout_images", None) is not None:
+          images = env.get_rollout_images()
+        prepared_images = (
+            np.asarray(images, dtype=np.float32) if images is not None else None
+        )
       if prepared_images is not None and (
           prepared_images.ndim != 4
           or not all(prepared_images.shape)
@@ -312,7 +342,12 @@ class TrajectoryCollectorEngine:
           cache_salt=sampling_params.cache_salt,
           routed_experts_prompt_start=sampling_params.routed_experts_prompt_start,
           sampling_params=sampling_params,
+          images=raw_images,
+          videos=raw_videos,
           prepared_images=prepared_images,
+          visual_embeds=visual_embeds,
+          deepstack_embeds=deepstack_embeds,
+          mrope_positions=mrope_positions,
           audios=audios,
       )
       sample_kwargs = dict(generation_kwargs)
@@ -426,6 +461,24 @@ class TrajectoryCollectorEngine:
     self._inner_engine = inner_engine
     rl_traj = await inner_engine.collect(mode="Token")
     episode_images = self._align_episode_images(rl_traj, episode_images)
+    if getattr(type(self.env), "finalize_visual_features", None) is not None:
+      vision_encoder = getattr(
+          getattr(self.sampler, "transformer", None), "vision_encoder", None
+      )
+      sampler_model_path = getattr(
+          getattr(self.sampler, "config", None),
+          "rollout_vllm_model_version",
+          None,
+      )
+      vis_features = self.env.finalize_visual_features(
+          rl_traj=rl_traj,
+          vision_encoder=vision_encoder,
+          model_path=sampler_model_path,
+      )
+      if vis_features:
+        for key in ("visual_embeds", "deepstack_embeds", "mrope_positions"):
+          if vis_features.get(key) is not None:
+            rl_traj[key] = vis_features[key]
     self.is_done = True
     return self._convert_to_trajectory(
         rl_traj, sampler_time_s=sampler_time_s, images=episode_images

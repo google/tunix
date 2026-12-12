@@ -278,6 +278,13 @@ def _vllm_engine_kwargs(
   return dict(engine_kwargs)
 
 
+def _is_multimodal_rollout(hp: resolve_config.DistHyperParameters) -> bool:
+  return bool(
+      node_utils.native_model_loading_options(hp.config_mapping(_ROLLOUT_KEY))
+      .get("multimodal", False)
+  )
+
+
 def _validate_vllm_model_config(hp: resolve_config.DistHyperParameters) -> None:
   """Validates model-family vLLM rollout constraints for `hp`."""
   vllm_model_config.validate_vllm_rollout_config(
@@ -290,6 +297,7 @@ def _validate_vllm_model_config(hp: resolve_config.DistHyperParameters) -> None:
       init_with_random_weights=resolve_config.rollout_init_with_random_weights(
           hp
       ),
+      multimodal=_is_multimodal_rollout(hp),
   )
 
 
@@ -396,6 +404,7 @@ def _vllm_hf_overrides(
       init_with_random_weights=resolve_config.rollout_init_with_random_weights(
           hp
       ),
+      multimodal=_is_multimodal_rollout(hp),
   )
 
 
@@ -591,6 +600,7 @@ def _with_vllm_settings(
         family_name,
         maxtext_model_name=_maxtext_model_name(hp),
         weight_sync_mode=str(ws["mode"]),
+        multimodal=_is_multimodal_rollout(hp),
     )
 
   return dataclasses.replace(
@@ -623,7 +633,11 @@ def _with_vllm_settings(
       rollout_vllm_max_num_batched_tokens=(
           int(vllm["max_num_batched_tokens"])
           if vllm["max_num_batched_tokens"] is not None
-          else None
+          else (
+              max(16384, _max_model_len(hp))
+              if _is_multimodal_rollout(hp)
+              else None
+          )
       ),
       rollout_vllm_kwargs=rollout_vllm_kwargs,
       rollout_vllm_sampling_kwargs=sampling_kwargs,
@@ -676,6 +690,9 @@ def _vllm_passthrough_kwargs(
     # in `_FORBIDDEN_ROLLOUT_KWARGS`.
     kwargs["kv_cache_metrics"] = True
     kwargs["disable_log_stats"] = False
+  if _is_multimodal_rollout(hp):
+    kwargs.setdefault("language_model_only", False)
+    kwargs.setdefault("disable_chunked_mm_input", True)
   kwargs.update(_vllm_engine_kwargs(hp))
   return kwargs
 
@@ -799,20 +816,23 @@ def _create_rollout_worker(
       hp.config_mapping(_ROLLOUT_KEY)
   )
   if model_options.get("multimodal"):
-    family_name = _rollout_model_family_name(hp)
-    is_gemma4 = vllm_model_config.is_gemma4_model(family_name)
-    if rollout_engine != "vanilla":
-      raise ValueError("Native VLM rollout requires rollout_engine=vanilla.")
-    if is_gemma4:
-      rollout_tokenizer = tokenizer_adapter_lib.TokenizerAdapter(tokenizer)
-    else:
+    family_name = _rollout_model_family_name(hp).lower()
+    is_gemma3 = "gemma-3" in family_name or "gemma3" in family_name
+    if is_gemma3:
+      if rollout_engine != "vanilla":
+        raise ValueError("Gemma 3 VLM rollout requires rollout_engine=vanilla.")
       from tunix.generate import gemma3_vision_tokenizer  # pylint: disable=g-import-not-at-top
       from tunix.models.gemma3 import vision  # pylint: disable=g-import-not-at-top
 
       rollout_tokenizer = gemma3_vision_tokenizer.Gemma3VisionTokenizer(
           tokenizer, soft_token_id=vision.SigLIPConfig().soft_token_placeholder
       )
-    sampler = _create_vanilla_sampler(hp, worker_id, rollout_tokenizer, config)
+      sampler = _create_vanilla_sampler(hp, worker_id, rollout_tokenizer, config)
+    else:
+      rollout_tokenizer = tokenizer_adapter_lib.TokenizerAdapter(tokenizer)
+      sampler = _SAMPLER_BUILDERS[rollout_engine](
+          hp, worker_id, tokenizer, config
+      )
   else:
     sampler = _SAMPLER_BUILDERS[rollout_engine](hp, worker_id, tokenizer, config)
     rollout_tokenizer = tokenizer_adapter_lib.TokenizerAdapter(tokenizer)

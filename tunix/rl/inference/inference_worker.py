@@ -60,6 +60,9 @@ class InferenceWorker:
       segment_positions: jax.Array | None = None,
       token_mask: jax.Array | None = None,
       images: jax.Array | None = None,
+      visual_embeds: jax.Array | None = None,
+      deepstack_embeds: jax.Array | None = None,
+      mrope_positions: jax.Array | None = None,
   ) -> jax.Array:
     graphdef, state = self._model_states.get("reference")  # pyrefly: ignore[not-iterable]
     if graphdef is None:
@@ -72,6 +75,9 @@ class InferenceWorker:
         pad_id=pad_id,
         eos_id=eos_id,
         images=images,
+        visual_embeds=visual_embeds,
+        deepstack_embeds=deepstack_embeds,
+        mrope_positions=mrope_positions,
         stop_gradient=True,
         temperature=temperature,
         segment_ids=segment_ids,

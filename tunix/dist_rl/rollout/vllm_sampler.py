@@ -768,15 +768,37 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
 
       mm_data: dict[str, Any] = {}
       req_images = _get_val(req, "images")
+      req_videos = _get_val(req, "videos")
       req_audios = _get_val(req, "audios")
       if req_images is not None:
         mm_data["image"] = req_images
+      if req_videos is not None:
+        mm_data["video"] = req_videos
       if req_audios is not None:
         mm_data["audio"] = req_audios
       if mm_data:
+        from tunix.dist_rl.rollout.inprocess_vllm_sampler import (  # pylint: disable=g-import-not-at-top
+            _collapse_placeholder_runs,
+            _collapse_placeholder_runs_str,
+        )
+
         if isinstance(engine_prompt, str):
-          engine_prompt = {"prompt": engine_prompt, "multi_modal_data": mm_data}
+          engine_prompt = {
+              "prompt": _collapse_placeholder_runs_str(engine_prompt),
+              "multi_modal_data": mm_data,
+          }
         else:
+          if "prompt" in engine_prompt and isinstance(
+              engine_prompt["prompt"], str
+          ):
+            engine_prompt["prompt"] = _collapse_placeholder_runs_str(
+                engine_prompt["prompt"]
+            )
+          if "prompt_token_ids" in engine_prompt:
+            engine_prompt["prompt_token_ids"] = _collapse_placeholder_runs(
+                engine_prompt["prompt_token_ids"]
+            )
+            expected_prompt_ids = None
           engine_prompt["multi_modal_data"] = mm_data
 
       task_gen = self._engine.generate(

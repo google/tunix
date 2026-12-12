@@ -2,23 +2,24 @@
 
 ## 目标和范围
 
-在 Tunix 的 `dist_rl` 中训练能看图回答、裁图后继续推理、定位视频事件和理解音频的多模态模型。原生 recipe 使用 JAX/TPU 上的 Gemma 3（图像/视频）与 Gemma 4（音频+图像），支持 HF safetensors 和 GCS Orbax checkpoint。需要逐项复现 Miles 的 Qwen3-VL / Qwen3.5 CUDA 路径时，使用同一目录下固定版本的 Miles 入口。运行方法见 [VLM RL recipes](../tunix/dist_rl/examples/vlm_rl/README.md)。
+在 Tunix 的 `dist_rl` 中原生训练能看图回答、裁图后继续推理、定位长视频事件和理解音频的多模态模型，在 JAX/TPU 上完整对齐 Miles 全部 6 个多模态 recipe（支持 **Qwen3-VL**、**Qwen3.5（含 GDN 混合注意力与 MoE/R3）**、**Gemma 3** 与 **Gemma 4**，支持 HF safetensors 和 GCS Orbax checkpoint）。运行方法见 [VLM RL recipes](../tunix/dist_rl/examples/vlm_rl/README.md)。
 
-| 任务 | Tunix 原生路径 | 原版 Miles 路径 |
+| 任务 | Tunix 原生 TPU 路径 | 对齐的 Miles Recipe |
 | --- | --- | --- |
-| GEO3K 单轮 | Gemma 3 看图解题，数学奖励，GRPO + 定期 held-out eval | Qwen3-VL，Megatron 或 FSDP，有测试集评估 |
-| GEO3K 多轮 | Gemma 3 接收评分反馈或新裁图，最多三轮，含 EOS/多轮模板与裁图对齐 | Qwen3-VL 或 Qwen3.5 token-space，按固定提交的 `calc_score` 交互 |
-| TimeLens | Gemma 3 读取可配置 `video_fps` 的带时间戳视频帧，训练/评估模式区分截断处理 | Qwen3.5 原生视频处理，包含 Charades 评估 |
-| AVQA 音频 | Gemma 4 E2B-IT 原生音频输入 + 过滤 `<think>`/`<|channel>thought` 的 GPQA 评分 | Qwen3-Omni / Audio RL + GPQA 评估 |
-| VLM SFT | `vlm_rl/sft.py` 仅对 assistant token 计算交叉熵，冻结视觉编码器与投影层 | `run_geo3k_vlm_sft.sh` |
+| GEO3K 单轮 RL | `geo3k-qwen3-vl`（Qwen3-VL-2B/4B/8B/30B-A3B，3D mRoPE + DeepStack + `inprocess_vllm` + Raiden + 序列打包 + held-out greedy eval）与 `geo3k`（Gemma 3） | `examples/geo3k_vlm/run_geo3k_vlm.sh` |
+| GEO3K VLM SFT | `geo3k-sft`（`sft_train.py` CLI，支持 Qwen3-VL / Qwen3.5 / Gemma 3，仅对 assistant token 计算交叉熵，冻结视觉塔，cosine decay + 10% warmup + Orbax checkpoint） | `examples/geo3k_vlm/run_geo3k_vlm_sft.sh` |
+| GEO3K 多轮 RL | `geo3k-multi-qwen3-vl` / `geo3k-multi-qwen3.5` / `geo3k-multi`（最多 3 轮 `calc_score` + `crop_image`，统一预对齐 `smart_resize` 与多轮 placeholder 折叠） | `examples/geo3k_vlm/multi_turn/` |
+| Qwen3.5 多模态 RL | `geo3k-qwen3.5` / `geo3k-multi-qwen3.5`（18 GDN + 6 GQA 混合注意力，3D mRoPE `(11,11,10)`，`segment_alignment_boundary=64`，可选 MoE R3 `forced_routed_experts`） | `miles_plugins/models/qwen3_5/` |
+| TimeLens 视频 RL | `timelens-qwen3.5` / `timelens`（`fps=2.0` 最多 448 帧、动态像素预算、`av`/`cv2` 解码、逐帧时间戳 3D mRoPE、`drgrpo` + token-level TIS `threshold=2.0`、训练/评估截断区分） | `examples/timelens_video/run_timelens_qwen3_5.py` |
+| AVQA 音频 RL | `avqa`（Gemma 4 E2B-IT / E4B-IT 原生音频输入、`prepare_avqa.py` 16 kHz mono WAV 与 clip-disjoint 分层 holdout、`filter_zero_variance_groups=true`、thinking 过滤 + GPQA 评分） | `docs/examples/avqa-audio.md` |
 
 ## 从采样到更新
 
-1. Worker 从任务记录（支持本地路径、data URI、`gs://`、`MediaRef` 内容寻址缓存）读取图像、视频或音频，生成 Gemma 3/4 所需张量和占位符。`Gemma3VisionTokenizer` 同时兼容 HF 单 token 与 SentencePiece 切分模式。
-2. Native sampler 使用固定 `cache_size` 解码缓冲、512-token prompt 分桶和 `max_images` 分桶，避免多轮变长触发 XLA 重编译，并保留 EOS 终止动作参与 RL 梯度；`VllmSampler` 同步透传 `multi_modal_data`（image/audio）。多轮裁图在对话末尾添加新图，`_align_episode_images` 保证占位符数量与图像数量严格一致。
-3. Trajectory 和 trainer payload 携带同一份像素或音频。同时支持 Padded batch 与 `SequencePackedBatchAssembler` 变长打包（带 segment 隔离的多模态 attention mask），拒绝会截断图像上下文的轨迹。Actor、reference 和 rollout 使用同一图像 attention 规则。
-4. 优化器更新语言参数，vision encoder、audio encoder 与 multimodal projector 冻结（并保留 float32 权重精度）。支持定期 held-out evaluation（`eval_every_n_steps` + `Mode.EVAL`）、Raiden 权重同步与 Orbax checkpoint。
+1. **视觉与多模态编码**：`tunix/models/qwen3_vl/` 提供与 HuggingFace 精确对齐的 `Qwen3VisionTower`（按帧分批自注意力 `O(F·L_f²)`、双线性 `pos_embed`、2D 空间 RoPE、PatchMerger 与 DeepStack `[5,11,17]`/`[8,16,24]`）、`compute_mrope_positions`（支持图像、多帧视频及 `segment_ids` 打包重置）与 SHA-256 内容寻址 `VisionFeatureCache`；Gemma 3/4 使用原生 SigLIP / USM 音频编码器与 `Gemma3VisionTokenizer`。
+2. **Rollout 采样与 vLLM-TPU**：`inprocess_vllm` 与 `vllm` 原生支持多模态 `multi_modal_data`（image/video/audio），自动开启 `language_model_only=False`、`disable_chunked_mm_input=True`、`max_num_batched_tokens=max(16384, max_model_len)` 并对多轮 token-mode prompt 自动折叠 placeholder run；`VanillaSampler` 同时支持 Gemma 3/4 固定桶解码与 Qwen3-VL/3.5 的 3D mRoPE prefill + `max_pos + 1 + k` 解码。
+3. **打包与静态形状**：`PaddedBatchAssembler` 和 `SequencePackedBatchAssembler` 均原生携带 `images`、`visual_embeds`、`deepstack_embeds` 与 `mrope_positions`（含 FFD `max_visual_tokens_per_row` 约束、GDN `segment_alignment_boundary=64` 以及 dummy payload 静态 pytree），拒绝截断视觉上下文的轨迹；`rl_program` 支持 `filter_zero_variance_groups` 动态过滤零方差组与 `rollout_config.eval_temperature` 独立评估温度。
+4. **冻结多模态塔与 Raiden 权重同步**：训练侧通过 `_multimodal_language_param` 仅优化 LLM 参数，冻结 `vision_encoder`、`audio_encoder`、`visual` 与投影层；`MappingConfig.from_model` 为多模态 Qwen3-VL / Qwen3.5 自动选择 `vllm_jax_multimodal`（映射至 `vllm_model.language_model.*` 并融合 `qkv_proj`/`gate_up_proj`），`weight_utils.filter_bindable` 跳过冻结的 `vllm_model.visual.*` / `vision_encoder.*` 子树，使 Raiden 仅高速同步可训练 LLM 权重。
 
 ## 验收
 
-CPU 检查覆盖图像/音频标记和裁图、多轮对话模板与 EOS、reward（含 train/eval 截断差异与 thinking 过滤）、packed/padded batch、SFT 冻结参数、held-out eval 路由、`MediaRefStore` 与 PNG 压缩、以及全部 4 个原生 recipe dry-run。TPU 验收在真实权重（GCS `gemma3-4b-it` / `gemma4-e2b-it`）和真实 GEO3K 数据上验证 rollout/trainer 及 packed/unpacked logprobs 一致性、多轮 2 图裁图、SFT 梯度、以及 3-pod 分布式多轮 RL 训练 + Raiden 权重同步 + Orbax checkpoint + held-out eval。
+CPU 验收覆盖全部 146 项多模态单元测试（Gemma 3/4、Qwen3-VL、Qwen3.5 dense/MoE/R3、3D mRoPE、packed/padded logprobs、`vllm_jax_multimodal` 映射、SFT 冻结参数、零方差过滤、AVQA 数据准备与 TimeLens 评测）及全部 10 个 recipe dry-run。TPU v5p 验收覆盖真实 HF 权重（`Qwen/Qwen3-VL-2B-Instruct`、`Qwen/Qwen3.5-2B`）与 PyTorch 的逐层数值对齐、多帧视频与序列打包对齐、真实 GEO3K `sft_train.py` 训练与 Orbax checkpoint、以及 `launcher.sh` 端到端 `inprocess_vllm` + Raiden（`VERIFY_WEIGHTS=true`）+ held-out eval 分布式 RL 训练。

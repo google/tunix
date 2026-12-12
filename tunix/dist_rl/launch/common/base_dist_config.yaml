@@ -179,6 +179,9 @@ rollout_config:
   total_generation_steps: 1024
   max_prompt_length: 1024
   temperature: 1.0
+  # Optional greedy/custom temperature override used only during held-out eval
+  # (e.g. `0.0` for greedy eval in TimeLens & AVQA). Null reuses `temperature`.
+  eval_temperature: null
   top_p: 1.0
   top_k: -1
   eos_tokens: "151645,151643"
@@ -289,6 +292,7 @@ agentic_grpo_config:
   max_turns: 8
   overlong_filter: false
   use_rollout_logps: true
+  filter_zero_variance_groups: false
 
 ############################# Reward Fns #############################
 verl_compatible: false
@@ -331,6 +335,13 @@ dist_training_config:
   segment_alignment_boundary: 1
   # Fixed padded image shape [max_images, height, width, channels] for VLM RL.
   image_batch_shape: null
+  # Precomputed visual token embedding shape [max_visual_tokens, embed_dim]
+  # for Qwen3-VL / Qwen3.5 VLM & video RL.
+  visual_embed_shape: null
+  # Number of DeepStack visual injection layers (3 for Qwen3-VL, 0 for Qwen3.5).
+  deepstack_num_layers: 0
+  # Enable 3D interleaved mRoPE positions `[B, 3, L]` in assembled batches.
+  use_mrope: false
   # Precompile the trainer step before the first rollout batch arrives.
   precompile_trainer: true
   # Whether the orchestrator logs the trajectories of each step, to

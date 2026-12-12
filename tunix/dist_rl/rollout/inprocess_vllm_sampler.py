@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from concurrent import futures
 import functools
 import os
+import re
 from typing import Any, TYPE_CHECKING
 
 from absl import logging
@@ -56,6 +57,49 @@ def _get_vllm_sampler_cls():
   from tunix.generate import vllm_sampler as generate_vllm_lib  # pylint: disable=g-import-not-at-top
 
   return generate_vllm_lib
+
+
+_QWEN_IMAGE_PAD_RUN_RE = re.compile(r"(?:<\|image_pad\|>)+")
+_QWEN_VIDEO_PAD_RUN_RE = re.compile(r"(?:<\|video_pad\|>)+")
+
+
+def _collapse_placeholder_runs_str(prompt: str) -> str:
+  prompt = _QWEN_IMAGE_PAD_RUN_RE.sub("<|image_pad|>", prompt)
+  return _QWEN_VIDEO_PAD_RUN_RE.sub("<|video_pad|>", prompt)
+
+
+def _collapse_placeholder_runs(
+    token_ids: Sequence[int] | np.ndarray,
+    placeholder_ids: tuple[int, ...] = (151655, 151656, 248056, 248057),
+) -> list[int]:
+  """Collapses consecutive Qwen VL visual pad runs to 1 token for vLLM."""
+  ids = [int(x) for x in np.asarray(token_ids, dtype=np.int32).reshape(-1)]
+  placeholders = set(placeholder_ids)
+  out: list[int] = []
+  prev_placeholder: int | None = None
+  for tok in ids:
+    if tok in placeholders:
+      if tok != prev_placeholder:
+        out.append(tok)
+      prev_placeholder = tok
+    else:
+      out.append(tok)
+      prev_placeholder = None
+  return out
+
+
+def _extract_mm_data(req: Any) -> dict[str, Any] | None:
+  mm: dict[str, Any] = {}
+  imgs = getattr(req, "images", None)
+  vids = getattr(req, "videos", None)
+  auds = getattr(req, "audios", None)
+  if imgs is not None:
+    mm["image"] = imgs
+  if vids is not None:
+    mm["video"] = vids
+  if auds is not None:
+    mm["audio"] = auds
+  return mm or None
 
 
 class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
@@ -301,9 +345,11 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
       req: base_sampler_lib.SamplingRequest,
       fallback_padded_tokens: Any,
       prompt_length: int | None = None,
+      *,
+      has_mm_data: bool = False,
   ) -> np.ndarray:
     """Returns request token ids directly when available, else sampler output."""
-    if generate_utils.is_token_id_sequence(req.prompt):
+    if generate_utils.is_token_id_sequence(req.prompt) and not has_mm_data:
       return np.asarray(req.prompt, dtype=np.int32).reshape(-1)
     return generate_utils.unpad_prompt_tokens(
         fallback_padded_tokens,
@@ -423,6 +469,7 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
 
     prompts = []
     prompt_token_ids_batch = []
+    multi_modal_data_batch = []
     has_token_prompts = False
     max_gen_steps_list = []
     temps = []
@@ -437,14 +484,24 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     for req in requests:
       if getattr(req, "prepared_images", None) is not None:
         raise ValueError("Prepared images require the native Gemma 3 sampler.")
+      mm_data = _extract_mm_data(req)
+      multi_modal_data_batch.append(mm_data)
       prompt = req.prompt
       if generate_utils.is_token_id_sequence(prompt):
         has_token_prompts = True
-        prompt_token_ids_batch.append(
-            np.asarray(prompt, dtype=np.int32).reshape(-1)
-        )
+        if mm_data is not None:
+          prompt_token_ids_batch.append(
+              np.asarray(_collapse_placeholder_runs(prompt), dtype=np.int32)
+          )
+        else:
+          prompt_token_ids_batch.append(
+              np.asarray(prompt, dtype=np.int32).reshape(-1)
+          )
       else:
-        prompts.append(self._prompt_to_input_string(prompt))
+        prompt_str = self._prompt_to_input_string(prompt)
+        if mm_data is not None and isinstance(prompt_str, str):
+          prompt_str = _collapse_placeholder_runs_str(prompt_str)
+        prompts.append(prompt_str)
       sp = (
           req.sampling_params
           if hasattr(req, "sampling_params") and req.sampling_params is not None
@@ -513,6 +570,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
       sampler_call_kwargs["prompt_token_ids"] = prompt_token_ids_batch
     else:
       sampler_call_kwargs["input_strings"] = prompts
+    if any(mm is not None for mm in multi_modal_data_batch):
+      sampler_call_kwargs["multi_modal_data"] = multi_modal_data_batch
 
     sampler_output = await loop.run_in_executor(
         self._executor,
@@ -552,7 +611,10 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
           else None
       )
       prompt_token_ids = self._prompt_tokens_from_request(
-          req, sampler_output.padded_prompt_tokens[i], prompt_length=prompt_len
+          req,
+          sampler_output.padded_prompt_tokens[i],
+          prompt_length=prompt_len,
+          has_mm_data=multi_modal_data_batch[i] is not None,
       )
       with np.errstate(over="ignore", invalid="ignore"):
         log_ps = np.array(lps, dtype=np.float32) if lps is not None else None

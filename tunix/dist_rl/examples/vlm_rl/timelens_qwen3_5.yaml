@@ -1,0 +1,116 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+#
+# TimeLens video temporal-grounding RL for Qwen3.5 (mirrors Miles `run_timelens_qwen3_5.py`).
+# Exact Miles hyperparameters: 2 fps, up to 448 frames, dynamic pixel budget
+# 65536..14680064, drgrpo (no std norm), TIS (`sampler_is=token`, threshold=2.0),
+# zero truncated rewards in train only, greedy Charades-600 eval every 10 steps.
+
+model_config:
+  model_name: "Qwen3.5-9B"
+  model_id: "Qwen/Qwen3.5-9B"
+  dtype: "bfloat16"
+  load_dtype: "bfloat16"
+  remat_config: "decoder"
+  kwargs:
+    multimodal: true
+  mesh:
+    shape: "(1,4)"
+    axis_names: "('fsdp','tp')"
+
+rollout_model_config:
+  mesh:
+    shape: "(1,1)"
+    axis_names: "('fsdp','tp')"
+
+tokenizer_config:
+  tokenizer_path: "Qwen/Qwen3.5-9B"
+chat_parser_config:
+  type: "auto"
+  enable_thinking: false
+
+rollout_engine: "inprocess_vllm"
+vllm_config:
+  init_with_random_weights: false
+  hbm_utilization: 0.6
+  skip_jax_precompile: true
+  dtype: "bfloat16"
+rollout_config:
+  max_prompt_length: 16384
+  total_generation_steps: 512
+  temperature: 1.0
+  eval_temperature: 0.0
+  eos_tokens: "<|im_end|>,<|endoftext|>"
+
+data_module: "tunix.dist_rl.examples.vlm_rl.native"
+task_name: "timelens"
+data_config:
+  path: "/root/datasets/timelens/timelens_grpo_train.parquet"
+  eval_path: "/root/datasets/timelens/timelens_bench_charades_600.parquet"
+  kind: "timelens"
+  limit: null
+
+env_class_path: "qwen_vlm_rl"
+env_kwargs:
+  model_family: "qwen3p5"
+  max_images: 1
+  video_fps: 2.0
+  max_frames: 448
+  min_pixels: 65536
+  total_pixels: 14680064
+  vllm_video_single_placeholder: true
+agent_class_path: "vlm_rl"
+agent_kwargs:
+  system_prompt: ""
+
+batch_size: 16
+rl_training_config:
+  max_steps: 300
+  eval_every_n_steps: 10
+  mini_batch_size: 16
+  train_micro_batch_size: 1
+  compute_logps_micro_batch_size: 1
+  max_seq_tokens_per_device: 20480
+  actor_optimizer_config:
+    opt_type: "adamw"
+    learning_rate: 1.0e-6
+    schedule_type: ""
+    b1: 0.9
+    b2: 0.999
+    weight_decay: 0.0
+  checkpointing_options:
+    save_interval_steps: 20
+    max_to_keep: 2
+
+agentic_grpo_config:
+  num_generations: 8
+  advantage_estimator: "drgrpo"
+  beta: 0.0
+  epsilon: 0.2
+  epsilon_high: 0.2
+  sampler_is: "token"
+  sampler_is_threshold: 2.0
+  reward_mode: "reward_fn"
+  max_turns: 1
+  max_concurrency: 8
+  episode_timeout: 1800
+
+reward_functions:
+  - "tunix.dist_rl.examples.vlm_rl.timelens_reward"
+
+weight_sync_config:
+  mode: "raiden"
+  use_weight_converter: true
+dist_training_config:
+  segment_alignment_boundary: 64
+  visual_embed_shape: [14336, 4096]
+  deepstack_num_layers: 0
+  use_mrope: true
+cluster_config:
+  registry_module: "tunix.dist_rl.examples.vlm_rl.native"
+  artifact_root: "artifacts/vlm_rl/timelens_qwen3_5"
+  rpc_timeout_s: null
+  local:
+    trainer_devices: "0,1,2,3"
+    rollout_devices: "4"
+    tpu_chips_per_host_bounds: "1,2,2"

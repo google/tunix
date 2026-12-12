@@ -138,6 +138,14 @@ class MappingConfig:
       **overrides: Any,
   ) -> MappingConfig:
     """Constructs a MappingConfig for the given model and backend."""
+    cfg = getattr(model, 'config', None)
+    if (
+        cfg is not None
+        and getattr(cfg, 'vision_config', None) is not None
+        and hasattr(model, '_backend_registry')
+        and f'{backend}_multimodal' in model._backend_registry()
+    ):
+      backend = f'{backend}_multimodal'
 
     def maybe_call(attr: str):
       value = getattr(model, attr, None)

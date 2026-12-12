@@ -1,0 +1,43 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+#
+# Multi-turn GEO3K VLM RL for Qwen3.5 (mirrors Miles `run_geo3k_vlm_multi_turn_token_space.py`).
+# For Qwen3.5-35B-A3B MoE with R3 routing replay, override:
+#   model_config.model_name=qwen3p5_35b_a3b model_config.model_id=Qwen/Qwen3.5-35B-A3B
+#   dist_training_config.visual_embed_shape=[3072,2048]
+#   vllm_config.return_routed_experts=true
+
+task_name: "geo3k-multi"
+data_config:
+  path: "/root/datasets/geo3k_imgurl_processed/train.parquet"
+  eval_path: null
+  kind: "geo3k-multi"
+
+rollout_config:
+  max_prompt_length: 4096
+  total_generation_steps: 4096
+  temperature: 1.0
+
+env_kwargs:
+  model_family: "qwen3p5"
+  max_images: 3
+  crop: true
+  max_steps: 3
+
+batch_size: 32
+rl_training_config:
+  max_steps: 100
+  mini_batch_size: 32
+  max_seq_tokens_per_device: 8192
+
+agentic_grpo_config:
+  max_turns: 3
+
+dist_training_config:
+  segment_alignment_boundary: 64
+  visual_embed_shape: [3072, 4096]
+  deepstack_num_layers: 0
+  use_mrope: true
+
+cluster_config:
+  artifact_root: "artifacts/vlm_rl/geo3k_multi_qwen3_5"

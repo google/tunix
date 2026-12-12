@@ -41,6 +41,16 @@ _INFERENCE_ONLY_SEGMENTS = frozenset({
     "hash_indices_table",
     "tpu_hash_indices_table",
 })
+# Frozen multimodal encoder/tower parameter subtrees kept in HBM on rollout
+# engines (e.g. `vllm_model.visual.*` in vLLM-TPU) and excluded from RL
+# optimizer updates on the trainer (`vision_encoder.*`, `audio_encoder.*`).
+_FROZEN_MULTIMODAL_SEGMENTS = frozenset({
+    "visual",
+    "vision_encoder",
+    "vision_tower",
+    "audio_encoder",
+    "audio_tower",
+})
 _CHECKSUM_META_KEYS = frozenset(
     {"__grand_total__", "__tensor_count__", "__element_count__"}
 )
@@ -111,6 +121,13 @@ def is_inference_only_buffer(name: str) -> bool:
 is_kv_cache = is_inference_only_buffer
 
 
+def is_frozen_multimodal_param(name: str) -> bool:
+  """True for frozen multimodal encoder subtrees excluded from RL weight sync."""
+  return any(
+      seg in _FROZEN_MULTIMODAL_SEGMENTS for seg in param_key(name).split(".")
+  )
+
+
 def is_bindable(arr: Any, *, allow_proxy: bool = False) -> bool:
   """True if `arr` is a rank>=1 floating-point array on a supported platform."""
   try:
@@ -154,7 +171,7 @@ def filter_bindable(
   dropped: list[str] = []
   inference_only_dropped: list[str] = []
   for name, arr in zip(names, arrays):
-    if is_inference_only_buffer(name):
+    if is_inference_only_buffer(name) or is_frozen_multimodal_param(name):
       inference_only_dropped.append(name)
     elif is_bindable(arr, allow_proxy=allow_proxy):
       arr.block_until_ready()

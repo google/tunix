@@ -81,6 +81,21 @@ def _compute_per_token_logps(
       images=(
           None if payload.images is None else jnp.asarray(payload.images)
       ),
+      visual_embeds=(
+          None
+          if getattr(payload, "visual_embeds", None) is None
+          else jnp.asarray(payload.visual_embeds)
+      ),
+      deepstack_embeds=(
+          None
+          if getattr(payload, "deepstack_embeds", None) is None
+          else jnp.asarray(payload.deepstack_embeds)
+      ),
+      mrope_positions=(
+          None
+          if getattr(payload, "mrope_positions", None) is None
+          else jnp.asarray(payload.mrope_positions)
+      ),
       token_mask=(
           None
           if payload.token_mask is None
@@ -532,6 +547,21 @@ class TrainerWorker(abstract_worker.Worker):
               routed_experts=None if routed is None else routed[sl],
               token_mask=None if token_mask is None else token_mask[sl],
               images=None if images is None else images[sl],
+              visual_embeds=(
+                  None
+                  if getattr(items, "visual_embeds", None) is None
+                  else np.asarray(items.visual_embeds)[sl]
+              ),
+              deepstack_embeds=(
+                  None
+                  if getattr(items, "deepstack_embeds", None) is None
+                  else np.asarray(items.deepstack_embeds)[sl]
+              ),
+              mrope_positions=(
+                  None
+                  if getattr(items, "mrope_positions", None) is None
+                  else np.asarray(items.mrope_positions)[sl]
+              ),
           )
           outs.append(trainer.fwd_only(payload))
         result = np.asarray(jnp.concatenate(outs, axis=0), dtype=np.float32)

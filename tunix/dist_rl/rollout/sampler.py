@@ -89,8 +89,12 @@ class SamplingRequest(datatypes.Request):
   routed_experts_prompt_start: int = 0
   sampling_params: SamplingParams | None = None
   images: Any = None
+  videos: Any = None
   audios: Any = None
   prepared_images: np.ndarray | None = None
+  visual_embeds: np.ndarray | None = None
+  deepstack_embeds: np.ndarray | None = None
+  mrope_positions: np.ndarray | None = None
 
 
 @dataclasses.dataclass(kw_only=True)

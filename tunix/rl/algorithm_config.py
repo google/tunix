@@ -116,6 +116,11 @@ class AlgorithmConfig:
   # IDs happen to be `< 255` do not flip between 4D `uint8` and 5D `uint10`
   # across steps and trigger an extra XLA compilation.
   routed_experts_num_experts: int | None = None
+  # Dynamic sampling filter (mirrors Miles `--dynamic-sampling-filter-path`):
+  # drop prompt groups whose valid rewards have zero variance (all right or all
+  # wrong) and replenish from the dataset until a full batch of informative
+  # groups is collected.
+  filter_zero_variance_groups: bool = False
 
   def __post_init__(self):
     self.temperature = None

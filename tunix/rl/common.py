@@ -654,6 +654,9 @@ def compute_per_token_logps(
     eos_id: int,
     images: jax.Array | Any | None = None,
     audios: Any = None,
+    visual_embeds: jax.Array | None = None,
+    deepstack_embeds: jax.Array | None = None,
+    mrope_positions: jax.Array | None = None,
     stop_gradient: bool = True,
     return_entropy: bool = False,
     segment_ids: jax.Array | None = None,
@@ -752,7 +755,11 @@ def compute_per_token_logps(
         attn_mask = mm_mask
 
   model_kwargs = {
-      "positions": calculated_positions,
+      "positions": (
+          jnp.asarray(mrope_positions, dtype=jnp.int32)
+          if mrope_positions is not None
+          else calculated_positions
+      ),
       "cache": None,
       "attention_mask": attn_mask,
   }
@@ -789,6 +796,12 @@ def compute_per_token_logps(
     model_kwargs["images"] = images
   if audios is not None and model_call_contains(model, "audios"):
     model_kwargs["audios"] = audios
+  if visual_embeds is not None and model_call_contains(model, "visual_embeds"):
+    model_kwargs["visual_embeds"] = visual_embeds
+  if deepstack_embeds is not None and model_call_contains(
+      model, "deepstack_embeds"
+  ):
+    model_kwargs["deepstack_embeds"] = deepstack_embeds
   # Router replay. `forced_routed_experts` is the model-side name (MaxText's
   # adapter); only models that advertise it can consume it, so everything else
   # is unaffected.

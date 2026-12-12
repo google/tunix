@@ -952,6 +952,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       pad_output: bool = False,
       *,
       prompt_token_ids: Sequence[Sequence[int] | np.ndarray] | None = None,
+      multi_modal_data: Sequence[Any] | None = None,
       require_unfiltered: bool = False,
       return_logprobs: bool | None = None,
       num_logprobs: int | None = None,
@@ -966,6 +967,9 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
           "Unfiltered OPD sampling does not support engine logits_processors."
       )
     exact_input = prompt_token_ids is not None
+    has_mm = multi_modal_data is not None and any(
+        mm is not None for mm in multi_modal_data
+    )
     prompt_ids = utils.resolve_prompt_tokens(
         input_strings,
         prompt_token_ids,
@@ -1109,10 +1113,23 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       # One sampled row per submitted row, no truncation: the echo check and
       # the recorded history assume the engine consumed exactly these ids.
       raise ValueError("prompt_token_ids requires exactly one output per row")
-    prompt_objects = cast(
-        List[TokensPrompt],
-        [{"prompt_token_ids": list(ids)} for ids in prompt_ids],
-    )
+    prompt_objects: list[Any] = []
+    for idx, ids in enumerate(prompt_ids):
+      mm_i = (
+          multi_modal_data[idx]
+          if (multi_modal_data is not None and idx < len(multi_modal_data))
+          else None
+      )
+      if mm_i is not None and not exact_input and input_strings[idx]:
+        obj: dict[str, Any] = {
+            "prompt": input_strings[idx],
+            "multi_modal_data": mm_i,
+        }
+      else:
+        obj = {"prompt_token_ids": list(ids)}
+        if mm_i is not None:
+          obj["multi_modal_data"] = mm_i
+      prompt_objects.append(obj)
     if (
         raw_cache_salt is not None
         and not isinstance(raw_cache_salt, (list, tuple))
@@ -1174,8 +1191,18 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
           return_logprobs=eff_return_logprobs,
           num_logprobs=eff_num_logprobs,
       )
-    if exact_input:
+    if exact_input and not has_mm:
       utils.check_prompt_echo(prompt_ids, outputs, backend_name="vLLM")
+    if has_mm:
+      # vLLM's multimodal processor expands `<|image_pad|>` / `<|video_pad|>`
+      # placeholders; surface the expanded prompt token IDs so downstream
+      # token-mode multi-turn tracking and trainer scoring align 1:1.
+      prompt_ids = [
+          list(o.prompt_token_ids)
+          if getattr(o, "prompt_token_ids", None) is not None
+          else list(fallback)
+          for o, fallback in zip(outputs, prompt_ids, strict=True)
+      ]
     (
         decoded_outputs,
         out_logprobs,

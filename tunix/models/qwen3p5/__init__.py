@@ -21,6 +21,7 @@ from tunix.models.qwen3p5 import params
 
 BACKEND_MAPPINGS: dict[str, Any] = {
     'vllm_jax': mapping_vllm_jax.VLLM_JAX_MAPPING,
+    'vllm_jax_multimodal': mapping_vllm_jax.VLLM_JAX_MULTIMODAL_MAPPING,
 }
 
 __all__ = ['BACKEND_MAPPINGS', 'mapping_vllm_jax', 'model', 'params']

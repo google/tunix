@@ -20,6 +20,7 @@ from tunix.models.qwen3 import params
 
 BACKEND_MAPPINGS = {
     'vllm_jax': mapping_vllm_jax.VLLM_JAX_MAPPING,
+    'vllm_jax_multimodal': mapping_vllm_jax.VLLM_JAX_MULTIMODAL_MAPPING,
 }
 
 

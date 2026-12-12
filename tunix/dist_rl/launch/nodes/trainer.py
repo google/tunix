@@ -315,19 +315,22 @@ def _load_actor_model(
   )
 
 
-def _gemma3_language_param(path, _) -> bool:
+def _multimodal_language_param(path, _) -> bool:
   """Leaves multimodal encoders and projectors fixed during VLM/Audio RL."""
   keys = [p.key if hasattr(p, "key") else p for p in path]
   if not keys:
     return True
   return not (
-      keys[0] in ("vision_encoder", "audio_encoder")
+      keys[0] in ("vision_encoder", "audio_encoder", "visual")
       or (
           keys[0] == "embedder"
           and len(keys) > 1
           and str(keys[1]).startswith("mm_")
       )
   )
+
+
+_gemma3_language_param = _multimodal_language_param
 
 
 def _create_tunix_trainer_factory(

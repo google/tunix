@@ -501,7 +501,7 @@ class AutoModel:
     model_params: Any = None
     naming_info = naming.ModelNaming(model_id=model_id)
     if multimodal and (
-        naming_info.model_family not in ('gemma3', 'gemma4')
+        naming_info.model_family not in ('gemma3', 'gemma4', 'qwen3', 'qwen3p5')
         or model_source
         not in (
             ModelSource.HUGGINGFACE,
@@ -510,8 +510,8 @@ class AutoModel:
         )
     ):
       raise ValueError(
-          'multimodal=True requires a native Gemma 3 or Gemma 4 checkpoint '
-          'from Hugging Face, GCS, or INTERNAL.'
+          'multimodal=True requires a native Gemma 3, Gemma 4, Qwen3-VL, or '
+          'Qwen3.5 checkpoint from Hugging Face, GCS, or INTERNAL.'
       )
 
     # Download the model

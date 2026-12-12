@@ -142,14 +142,24 @@ def build_batch_config(
   rollout = hp.config_mapping("rollout_config")
   max_seq_tokens_per_device = rl_train["max_seq_tokens_per_device"]
   max_segments_per_packed_row = rl_train["max_segments_per_packed_row"]
-  image_batch_shape = hp.config_mapping("dist_training_config").get(
-      "image_batch_shape"
-  )
-  image_options = (
+  dist_train = hp.config_mapping("dist_training_config")
+  image_batch_shape = dist_train.get("image_batch_shape")
+  image_options: dict[str, object] = (
       {"image_batch_shape": tuple(image_batch_shape)}
       if image_batch_shape is not None
       else {}
   )
+  visual_embed_shape = dist_train.get("visual_embed_shape")
+  if visual_embed_shape is not None:
+    image_options["visual_embed_shape"] = (
+        int(visual_embed_shape[0]),
+        int(visual_embed_shape[1]),
+    )
+  deepstack_num_layers = int(dist_train.get("deepstack_num_layers") or 0)
+  if deepstack_num_layers > 0:
+    image_options["deepstack_num_layers"] = deepstack_num_layers
+  if bool(dist_train.get("use_mrope", False)):
+    image_options["use_mrope"] = True
   return batch_assembly.BatchConfig(
       pad_id=pad_id,
       eos_id=eos_id,
@@ -743,13 +753,20 @@ def build_program(
       else ()
   )
   saved_handlers = [(sig, signal.getsignal(sig)) for sig in signals]
+  gen_args = build_generation_args(hp)
+  eval_temp = hp.config_mapping("rollout_config").get("eval_temperature")
+  eval_gen_args = (
+      dataclasses.replace(gen_args, temperature=float(eval_temp))
+      if eval_temp is not None
+      else None
+  )
   try:
     return rl_program.StandardRLProgram(
         algo_config=algo_config,
         dataset=prompt_items,
         max_steps=int(hp.config_mapping("rl_training_config")["max_steps"]),
         reward_fns=reward_fns,
-        generation_args=build_generation_args(hp),
+        generation_args=gen_args,
         batch_size=int(hp.config["batch_size"]),
         batch_config=build_batch_config(hp, pad_id=pad_id, eos_id=eos_id),
         metrics_logging_options=metrics_logging_options,
@@ -766,6 +783,7 @@ def build_program(
         eval_every_n_steps=int(
             hp.config_mapping("rl_training_config")["eval_every_n_steps"]
         ),
+        eval_generation_args=eval_gen_args,
     )
   finally:
     for sig, handler in saved_handlers:
