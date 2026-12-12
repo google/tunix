@@ -1,4 +1,8 @@
+import ast
 import copy
+import dataclasses
+import inspect
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -448,6 +452,160 @@ class ReplicaSeedTest(parameterized.TestCase):
           configs.TrainingConfig(
               eval_every_n_steps=1, skip_step_on_nan=bad_flag
           )
+
+
+class HostLocalRolloutConfigTest(parameterized.TestCase):
+
+  def test_defaults_and_frozen(self):
+    config = configs.HostLocalRolloutConfig()
+    self.assertIsNone(config.tensor_parallel_size)
+    self.assertEqual(config.data_parallel_size, 1)
+    self.assertEqual(config.expert_parallel_size, 1)
+    self.assertEqual(config.device_order, "auto")
+    self.assertTrue(config.pre_reshard_barrier)
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      config.data_parallel_size = 2  # pytype: disable=attribute-error
+
+  @parameterized.named_parameters(
+      ("zero_tp", dict(tensor_parallel_size=0), "tensor_parallel_size"),
+      ("bool_tp", dict(tensor_parallel_size=True), "tensor_parallel_size"),
+      ("negative_dp", dict(data_parallel_size=-1), "data_parallel_size"),
+      ("none_dp", dict(data_parallel_size=None), "data_parallel_size"),
+      ("float_ep", dict(expert_parallel_size=2.0), "expert_parallel_size"),
+      ("device_order", dict(device_order="snake"), "device_order must be"),
+      (
+          "barrier",
+          dict(pre_reshard_barrier="yes"),
+          "pre_reshard_barrier must be a bool",
+      ),
+  )
+  def test_invalid_values_fail_fast(self, kwargs, error):
+    with self.assertRaisesRegex(ValueError, error):
+      configs.HostLocalRolloutConfig(**kwargs)
+
+  def test_cluster_config_takes_only_a_host_local_rollout_config(self):
+    config = configs.HostLocalRolloutConfig(tensor_parallel_size=4)
+    cluster_config = configs.ClusterConfig(
+        role_to_mesh={},
+        training_config=None,
+        rollout_config=None,
+        host_local_rollout=config,
+    )
+    self.assertIs(cluster_config.host_local_rollout, config)
+    with self.assertRaisesRegex(
+        ValueError, "must be a HostLocalRolloutConfig or None, got dict"
+    ):
+      configs.ClusterConfig(
+          role_to_mesh={},
+          training_config=None,
+          rollout_config=None,
+          host_local_rollout={"tensor_parallel_size": 4},
+      )
+
+  def test_module_does_not_import_ml_frameworks(self):
+    # `tunix.common.configs` stays a light config module (type-checking-only
+    # imports aside); `RLCluster` does the checks that need JAX, e.g.
+    # host-local rollout without Pathways.
+    imported = set()
+
+    def collect(nodes):
+      for node in nodes:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "TYPE_CHECKING"
+        ):
+          collect(node.orelse)
+          continue
+        if isinstance(node, ast.Import):
+          imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+          imported.add(node.module)
+          imported.update(f"{node.module}.{a.name}" for a in node.names)
+        collect(ast.iter_child_nodes(node))
+
+    collect(ast.parse(inspect.getsource(configs)).body)
+    for name in sorted(imported):
+      for forbidden in ("jax", "flax", "tunix.utils.env_utils"):
+        self.assertFalse(
+            name == forbidden or name.startswith(forbidden + "."),
+            f"tunix.common.configs imports {name} at runtime",
+        )
+
+  def test_cluster_config_default_is_none(self):
+    cluster_config = configs.ClusterConfig(
+        role_to_mesh={}, training_config=None, rollout_config=None
+    )
+    self.assertIsNone(cluster_config.host_local_rollout)
+
+
+class PerHostPackingConfigTest(parameterized.TestCase):
+
+  def _config(self, **kwargs):
+    return configs.RLTrainingConfig(
+        eval_every_n_steps=1,
+        actor_optimizer=optax.sgd(1e-3),
+        max_seq_tokens_per_device=1024,
+        **kwargs,
+    )
+
+  def test_defaults_train_each_mini_batch_in_one_step(self):
+    config = self._config()
+    self.assertEqual(config.per_host_pack_max_rows_per_shard, 0)
+    self.assertEqual(config.per_host_pack_row_multiple, 1)
+
+  def test_valid_knobs(self):
+    config = self._config(
+        per_host_pack_max_rows_per_shard=4, per_host_pack_row_multiple=2
+    )
+    self.assertEqual(config.per_host_pack_max_rows_per_shard, 4)
+    self.assertEqual(config.per_host_pack_row_multiple, 2)
+    # Without a cap, any row multiple is fine.
+    self.assertEqual(
+        self._config(per_host_pack_row_multiple=3).per_host_pack_row_multiple,
+        3,
+    )
+
+  @parameterized.named_parameters(
+      (
+          "negative_cap",
+          dict(per_host_pack_max_rows_per_shard=-1),
+          "per_host_pack_max_rows_per_shard must be a non-negative integer",
+      ),
+      (
+          "bool_cap",
+          dict(per_host_pack_max_rows_per_shard=True),
+          "per_host_pack_max_rows_per_shard must be a non-negative integer",
+      ),
+      (
+          "float_cap",
+          dict(per_host_pack_max_rows_per_shard=2.0),
+          "per_host_pack_max_rows_per_shard must be a non-negative integer",
+      ),
+      (
+          "zero_multiple",
+          dict(per_host_pack_row_multiple=0),
+          "per_host_pack_row_multiple must be a positive integer",
+      ),
+      (
+          "none_multiple",
+          dict(per_host_pack_row_multiple=None),
+          "per_host_pack_row_multiple must be a positive integer",
+      ),
+      (
+          "multiple_does_not_divide_cap",
+          dict(
+              per_host_pack_max_rows_per_shard=3, per_host_pack_row_multiple=2
+          ),
+          (
+              "per_host_pack_row_multiple=2 must divide"
+              " per_host_pack_max_rows_per_shard=3"
+          ),
+      ),
+  )
+  def test_invalid_knobs_fail_fast(self, kwargs, error):
+    with self.assertRaisesRegex(ValueError, error):
+      self._config(**kwargs)
 
 
 class PackPaddingConfigTest(parameterized.TestCase):
