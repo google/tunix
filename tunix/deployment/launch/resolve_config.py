@@ -2083,7 +2083,12 @@ def _validate_opd_config(hp: cli_config.HyperParameters) -> None:
   }
   if opd_cfg.coefficient > 0:
     launcher_requirements |= {
-        "a non-empty opd_config.teacher_url": has_teacher_url,
+        # An evaluation run turns OPD off (`_resolve_eval_run`) and contacts no
+        # teacher, so it does not need the URL that a recipe leaves to the
+        # command line.
+        "a non-empty opd_config.teacher_url": (
+            has_teacher_url or hp.config["run_mode"] == "eval"
+        ),
         "a non-empty opd_config.teacher_tokenizer_path": bool(
             teacher_tokenizer_path.strip()
         ),
@@ -2958,7 +2963,8 @@ def _finalize_eval_config(hp: cli_config.HyperParameters) -> None:
   config plus `run_mode=eval`, so that config must be valid for training too,
   except where `_validate_rollout_weights` accepts eval-only checkpoint configs
   (`mode: none` with `eval_config.checkpoint_step`, or `mode: raiden` with
-  `maxtext_config.load_parameters_path`).
+  `maxtext_config.load_parameters_path`) and `_validate_opd_config` does not
+  ask for `opd_config.teacher_url`.
 
   Args:
     hp: Loaded configuration; updated in place.
