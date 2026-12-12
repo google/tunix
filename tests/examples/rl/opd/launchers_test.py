@@ -88,7 +88,7 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
     self.assertIn("teacher_url", failed.stderr)
 
   def test_local_eval_disables_opd_and_skips_the_trainer(self):
-    run = self.dry_run(_SCRIPT, _TEACHER, "run_mode=eval")
+    run = self.dry_run(_SCRIPT, "run_mode=eval")
     self.assertNotIn("Trainer command:", run.stdout)
     self.assertIn("Rollout command:", run.stdout)
     config = run.resolve().config

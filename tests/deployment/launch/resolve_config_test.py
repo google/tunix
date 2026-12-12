@@ -4634,6 +4634,23 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
     self.assertTrue(training.config["opd_config"]["enabled"])
     self.assertFalse(evaluation.config["opd_config"]["enabled"])
 
+  def test_eval_run_needs_no_teacher_url(self):
+    # A recipe sets everything but the teacher URL, which training takes on the
+    # command line; an evaluation contacts no teacher.
+    recipe = [arg for arg in _OPD if "teacher_url" not in arg]
+
+    with self.assertRaisesRegex(ValueError, "opd_config.teacher_url"):
+      resolve_config.initialize(recipe)
+    evaluation = resolve_config.initialize([*recipe, "run_mode=eval"])
+    self.assertFalse(evaluation.config["opd_config"]["enabled"])
+    # The rest of the OPD config still has to be valid for training.
+    with self.assertRaisesRegex(ValueError, "teacher_tokenizer_path"):
+      resolve_config.initialize([
+          *recipe,
+          "run_mode=eval",
+          "opd_config.teacher_tokenizer_path=",
+      ])
+
   def test_rejects_invalid_timeout_and_concurrency_even_with_zero_coefficient(
       self,
   ):

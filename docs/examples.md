@@ -41,7 +41,7 @@ All examples are located in this
       <td>Demonstrates knowledge distillation from a Gemma 7B-IT teacher to a Gemma 2B-IT student for translation task.</td>
     </tr>
     <tr>
-      <td rowspan="10" align="center" valign="middle" style="text-align: center; vertical-align: middle;"><b>Script</b></td>
+      <td rowspan="11" align="center" valign="middle" style="text-align: center; vertical-align: middle;"><b>Script</b></td>
       <td><a href="https://github.com/google/tunix/tree/main/tunix/examples/rl/math_gsm8k/v1/grpo/"><code>rl/math_gsm8k/v1/grpo/</code></a></td>
       <td>Bash scripts for fine-tuning different models and presets (Gemma, Llama, Qwen, etc.) on the GSM8K mathematical reasoning task using GRPO.</td>
     </tr>
@@ -68,6 +68,10 @@ All examples are located in this
     <tr>
       <td><a href="https://github.com/google/tunix/tree/main/tunix/examples/rl/deepswe/"><code>rl/deepswe/</code></a></td>
       <td>Multi-turn agentic software-engineering (SWE) environment, tool-calling agent, and distributed GRPO training scripts.</td>
+    </tr>
+    <tr>
+      <td><a href="https://github.com/google/tunix/tree/main/tunix/examples/rl/opd/"><code>rl/opd/</code></a></td>
+      <td>On-policy distillation (OPD) of Qwen3-8B into Qwen3-0.6B on GSM8K in distributed RL, with local and GKE launchers.</td>
     </tr>
     <tr>
       <td><a href="https://github.com/google/tunix/tree/main/tunix/recipes/sft/mtnt/"><code>tunix/recipes/sft/mtnt/</code></a></td>
