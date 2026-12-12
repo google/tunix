@@ -188,7 +188,15 @@ else
   if [[ "${FSDP_SIZE}" -lt 1 ]]; then FSDP_SIZE=1; fi
   if [[ "${MODEL_KIND}" == "zero_tim" ]]; then
     TRAIN_MICRO_BATCH_SIZE="${TRAIN_MICRO_BATCH_SIZE:-8}"
-    ROLLOUT_HBM_UTIL="${ROLLOUT_HBM_UTIL:-0.40}"
+    if [[ "${ROLLOUT_ENGINE}" == "vllm" ]]; then
+      # vLLM-TPU computes KV blocks against total HBM ceiling (~37 GiB used by
+      # actor+rollout weights on 16x v5p); 0.50 (~47.5 GiB) yields ~10.5 GiB/chip
+      # KV cache so all 256 concurrent trajectories fit without preemption, and
+      # vLLM deletes KV cache before train_step.
+      ROLLOUT_HBM_UTIL="${ROLLOUT_HBM_UTIL:-0.50}"
+    else
+      ROLLOUT_HBM_UTIL="${ROLLOUT_HBM_UTIL:-0.40}"
+    fi
   else
     # Stock MoE replicates rollout weights across fsdp and hits compile-time HBM
     # OOM above mbs=1 on 16x v5p (95.73 GiB/chip), so it uses mbs=1 and hbm=0.80.
