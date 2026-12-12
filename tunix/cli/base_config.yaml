@@ -288,6 +288,9 @@ vllm_config: {}
 
 offload_to_cpu: false
 
+# Per-host rollout engines under multi-controller JAX; see HostLocalRolloutConfig.
+host_local_rollout: null
+
  ############################# Reward Fns #############################
 
 verl_compatible: false

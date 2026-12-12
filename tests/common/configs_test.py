@@ -1,4 +1,8 @@
+import ast
 import copy
+import dataclasses
+import inspect
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -448,6 +452,215 @@ class ReplicaSeedTest(parameterized.TestCase):
           configs.TrainingConfig(
               eval_every_n_steps=1, skip_step_on_nan=bad_flag
           )
+
+
+class HostLocalRolloutConfigTest(parameterized.TestCase):
+
+  def test_defaults_and_frozen(self):
+    config = configs.HostLocalRolloutConfig()
+    self.assertIsNone(config.tensor_parallel_size)
+    self.assertEqual(config.data_parallel_size, 1)
+    self.assertEqual(config.expert_parallel_size, 1)
+    self.assertEqual(config.device_order, "auto")
+    self.assertTrue(config.pre_reshard_barrier)
+    self.assertEqual(config.prompt_sharding, "stride")
+    self.assertEqual(config.routing, configs.PerHostRoutingConfig())
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      config.data_parallel_size = 2  # pytype: disable=attribute-error
+
+  @parameterized.named_parameters(
+      ("zero_tp", dict(tensor_parallel_size=0), "tensor_parallel_size"),
+      ("bool_tp", dict(tensor_parallel_size=True), "tensor_parallel_size"),
+      ("negative_dp", dict(data_parallel_size=-1), "data_parallel_size"),
+      ("none_dp", dict(data_parallel_size=None), "data_parallel_size"),
+      ("float_ep", dict(expert_parallel_size=2.0), "expert_parallel_size"),
+      ("device_order", dict(device_order="snake"), "device_order must be"),
+      (
+          "barrier",
+          dict(pre_reshard_barrier="yes"),
+          "pre_reshard_barrier must be a bool",
+      ),
+      (
+          "prompt_sharding",
+          dict(prompt_sharding="contiguous"),
+          "prompt_sharding must be one of",
+      ),
+      (
+          "prompt_sharding_none",
+          dict(prompt_sharding=None),
+          "prompt_sharding must be one of",
+      ),
+      (
+          "routing_type",
+          dict(routing="cal.json"),
+          (
+              "routing must be a PerHostRoutingConfig or a mapping of its"
+              " fields, got str"
+          ),
+      ),
+      (
+          "routing_unknown_key",
+          dict(routing={"seed": 1, "calibration": "cal.json"}),
+          r"Unknown routing keys \['calibration'\]",
+      ),
+      (
+          "routing_mapping_bad_value",
+          dict(routing={"seed": -1}),
+          "seed must be an int >= 0",
+      ),
+      (
+          "calibrated_routing_mapping_without_calibration",
+          dict(prompt_sharding="calibrated", routing={"seed": 1}),
+          r'prompt_sharding="calibrated" requires routing.calibration_path',
+      ),
+      (
+          "calibrated_without_calibration",
+          dict(prompt_sharding="calibrated"),
+          r'prompt_sharding="calibrated" requires routing.calibration_path',
+      ),
+  )
+  def test_invalid_values_fail_fast(self, kwargs, error):
+    with self.assertRaisesRegex(ValueError, error):
+      configs.HostLocalRolloutConfig(**kwargs)
+
+  @parameterized.parameters("stride", "length_balanced")
+  def test_prompt_sharding(self, prompt_sharding):
+    config = configs.HostLocalRolloutConfig(prompt_sharding=prompt_sharding)
+    self.assertEqual(config.prompt_sharding, prompt_sharding)
+
+  def test_calibrated_prompt_sharding(self):
+    routing = configs.PerHostRoutingConfig(
+        calibration_path="/tmp/calibration.json", seed=7
+    )
+    config = configs.HostLocalRolloutConfig(
+        prompt_sharding="calibrated", routing=routing
+    )
+    self.assertEqual(config.prompt_sharding, "calibrated")
+    self.assertIs(config.routing, routing)
+
+  def test_routing_mapping_becomes_a_routing_config(self):
+    # E.g. MaxText's train_rl passes host_local_rollout as nested dicts.
+    config = configs.HostLocalRolloutConfig(
+        prompt_sharding="calibrated",
+        routing={"calibration_path": "/tmp/calibration.json", "seed": 7},
+    )
+    self.assertEqual(
+        config.routing,
+        configs.PerHostRoutingConfig(
+            calibration_path="/tmp/calibration.json", seed=7
+        ),
+    )
+    self.assertEqual(
+        configs.HostLocalRolloutConfig(routing={}).routing,
+        configs.PerHostRoutingConfig(),
+    )
+    self.assertEqual(
+        configs.HostLocalRolloutConfig(**dataclasses.asdict(config)), config
+    )
+
+  def test_cluster_config_takes_only_a_host_local_rollout_config(self):
+    config = configs.HostLocalRolloutConfig(tensor_parallel_size=4)
+    cluster_config = configs.ClusterConfig(
+        role_to_mesh={},
+        training_config=None,
+        rollout_config=None,
+        host_local_rollout=config,
+    )
+    self.assertIs(cluster_config.host_local_rollout, config)
+    with self.assertRaisesRegex(
+        ValueError, "must be a HostLocalRolloutConfig or None, got dict"
+    ):
+      configs.ClusterConfig(
+          role_to_mesh={},
+          training_config=None,
+          rollout_config=None,
+          host_local_rollout={"tensor_parallel_size": 4},
+      )
+
+  def test_module_does_not_import_ml_frameworks(self):
+    # `tunix.common.configs` stays a light config module (type-checking-only
+    # imports aside); `RLCluster` does the checks that need JAX, e.g.
+    # host-local rollout without Pathways.
+    imported = set()
+
+    def collect(nodes):
+      for node in nodes:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "TYPE_CHECKING"
+        ):
+          collect(node.orelse)
+          continue
+        if isinstance(node, ast.Import):
+          imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+          imported.add(node.module)
+          imported.update(f"{node.module}.{a.name}" for a in node.names)
+        collect(ast.iter_child_nodes(node))
+
+    collect(ast.parse(inspect.getsource(configs)).body)
+    for name in sorted(imported):
+      for forbidden in ("jax", "flax", "tunix.utils.env_utils"):
+        self.assertFalse(
+            name == forbidden or name.startswith(forbidden + "."),
+            f"tunix.common.configs imports {name} at runtime",
+        )
+
+  def test_cluster_config_default_is_none(self):
+    cluster_config = configs.ClusterConfig(
+        role_to_mesh={}, training_config=None, rollout_config=None
+    )
+    self.assertIsNone(cluster_config.host_local_rollout)
+
+
+class PerHostRoutingConfigTest(parameterized.TestCase):
+
+  def test_defaults_and_frozen(self):
+    config = configs.PerHostRoutingConfig()
+    self.assertIsNone(config.calibration_path)
+    self.assertEqual(config.seed, 0)
+    self.assertIsNone(config.record_dir)
+    self.assertIsNone(config.run_id)
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      config.seed = 1  # pytype: disable=attribute-error
+
+  def test_values(self):
+    config = configs.PerHostRoutingConfig(
+        calibration_path="cal.json",
+        seed=np.int64(3),
+        record_dir="/tmp/observations",
+        run_id="job-1",
+    )
+    self.assertEqual(config.calibration_path, "cal.json")
+    self.assertEqual(config.seed, 3)
+    self.assertEqual(config.record_dir, "/tmp/observations")
+    self.assertEqual(config.run_id, "job-1")
+
+  @parameterized.named_parameters(
+      ("negative_seed", dict(seed=-1), "seed must be an int >= 0"),
+      ("bool_seed", dict(seed=True), "seed must be an int >= 0"),
+      ("float_seed", dict(seed=1.0), "seed must be an int >= 0"),
+      ("string_seed", dict(seed="7"), "seed must be an int >= 0"),
+      (
+          "empty_calibration_path",
+          dict(calibration_path=""),
+          "calibration_path must be None or a non-empty string",
+      ),
+      (
+          "blank_record_dir",
+          dict(record_dir="  "),
+          "record_dir must be None or a non-empty string",
+      ),
+      (
+          "run_id_not_a_string",
+          dict(run_id=7),
+          "run_id must be None or a non-empty string",
+      ),
+  )
+  def test_invalid_values_fail_fast(self, kwargs, error):
+    with self.assertRaisesRegex(ValueError, error):
+      configs.PerHostRoutingConfig(**kwargs)
 
 
 class PackPaddingConfigTest(parameterized.TestCase):

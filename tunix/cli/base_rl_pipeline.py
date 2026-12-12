@@ -14,7 +14,7 @@
 """Base class for RL pipelines."""
 
 import abc
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 import dataclasses
 import importlib
 import os
@@ -70,6 +70,14 @@ def _resolve_effective_tp_size(
   return total_devices // (effective_dp * ep_size)
 
 
+def _num_local_devices(mesh: Any) -> int:
+  """The number of this process's devices of `mesh`."""
+  return sum(
+      device.process_index == jax.process_index()
+      for device in np.asarray(mesh.devices).flat
+  )
+
+
 def _validate_and_prepare_qwen3p5_vllm(
     *,
     model_name: str,
@@ -118,6 +126,24 @@ def _resolve_enable_thinking(raw_value: Any, *, default: bool) -> bool:
       "chat_parser_config.enable_thinking must be a bool, bool string"
       f" ('true'/'false'), or null; got {raw_value!r}."
   )
+
+
+def _check_config_keys(
+    name: str, section: Mapping[str, Any], config_cls: type[Any]
+) -> None:
+  """Raises a ValueError if `section` has keys that are not `config_cls` fields.
+
+  Args:
+    name: The section's name, for the message.
+    section: A config section, mapping field names to values.
+    config_cls: The dataclass that the section configures.
+  """
+  fields = sorted(f.name for f in dataclasses.fields(config_cls))
+  unknown = sorted(set(section) - set(fields))
+  if unknown:
+    raise ValueError(
+        f"Unknown {name} keys {unknown}; the allowed keys are {fields}."
+    )
 
 
 class BasePipeline(abc.ABC, config.HyperParameters):
@@ -485,9 +511,20 @@ class BasePipeline(abc.ABC, config.HyperParameters):
       if actor_cfg.get(
           "model_source"
       ) != "maxtext" and vllm_model_config.is_qwen3p5_model(actor_model_name):
-        effective_tp_size = _resolve_effective_tp_size(
-            rollout_shape, int(tp_size), int(dp_size), int(ep_size)
-        )
+        host_local_rollout = self.create_host_local_rollout_config()
+        if host_local_rollout is None:
+          effective_tp_size = _resolve_effective_tp_size(
+              rollout_shape, int(tp_size), int(dp_size), int(ep_size)
+          )
+        else:
+          # Every process runs its own engine on its devices of the rollout
+          # mesh, with the host-local sizes (see `RLCluster`).
+          effective_tp_size, _, _ = (
+              rl_engine_lib.resolve_host_local_parallelism(
+                  host_local_rollout,
+                  _num_local_devices(role_to_mesh[rl_engine_lib.Role.ROLLOUT]),
+              )
+          )
         raw_random_init = rollout_cfg.get(
             "rollout_vllm_init_with_random_weights"
         )
@@ -542,8 +579,50 @@ class BasePipeline(abc.ABC, config.HyperParameters):
         rollout_engine=self._config_string("rollout_engine"),
         offload_to_cpu=self._config_bool("offload_to_cpu"),
         training_config=self.create_rl_training_config(),
-        rollout_config=rollout_config
+        rollout_config=rollout_config,
+        host_local_rollout=self.create_host_local_rollout_config(),
     )
+
+  def create_host_local_rollout_config(
+      self,
+  ) -> rl_engine_lib.HostLocalRolloutConfig | None:
+    """Creates the host-local rollout config from the YAML config.
+
+    `host_local_rollout: null` (the default) keeps one rollout engine over the
+    whole rollout mesh. A mapping of `HostLocalRolloutConfig` fields (`{}` for
+    the defaults) runs one rollout engine per process; its `routing` entry is
+    a mapping of `PerHostRoutingConfig` fields (null or absent for the
+    defaults).
+
+    Returns:
+      The `HostLocalRolloutConfig`, or None.
+
+    Raises:
+      ValueError: The section has a key that is not a `HostLocalRolloutConfig`
+        field, or its `routing` entry is not a mapping of
+        `PerHostRoutingConfig` fields.
+    """
+    if self.config.get("host_local_rollout") is None:
+      return None
+    section = self._config_mapping("host_local_rollout")
+    _check_config_keys(
+        "host_local_rollout", section, rl_engine_lib.HostLocalRolloutConfig
+    )
+    routing = section.pop("routing", None)
+    if routing is not None:
+      if not isinstance(routing, Mapping):
+        raise ValueError(
+            "host_local_rollout.routing must be a mapping of"
+            " PerHostRoutingConfig fields, got"
+            f" {type(routing).__name__}."
+        )
+      _check_config_keys(
+          "host_local_rollout.routing",
+          routing,
+          rl_engine_lib.PerHostRoutingConfig,
+      )
+      section["routing"] = rl_engine_lib.PerHostRoutingConfig(**routing)
+    return rl_engine_lib.HostLocalRolloutConfig(**section)
 
   def create_rl_training_config(self):
     base_key = "rl_training_config"

@@ -26,6 +26,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import numpy as np
 import omegaconf
 from tunix.cli import base_rl_pipeline
 from tunix.rl import rl_cluster as rl_engine_lib
@@ -1044,6 +1045,42 @@ class Qwen3p5VllmRolloutConfigTest(parameterized.TestCase):
       pipeline.create_rollout_config(role_to_mesh=role_to_mesh)
 
   @parameterized.named_parameters(
+      # 2 processes, 1 rollout device each: the global inference (tp=2)
+      # would fail, but every engine runs with tp=1.
+      ("local_tp_1", (1, 2), [0, 1], "host_local_rollout: {}\n", None),
+      # A host-local tp of 2 is rejected, as on a single controller.
+      (
+          "local_tp_2",
+          (1, 4),
+          [0, 0, 1, 1],
+          "host_local_rollout:\n  tensor_parallel_size: 2\n",
+          "got tensor_parallel_size=2",
+      ),
+  )
+  def test_qwen3p5_vllm_rollout_checks_the_host_local_tp(
+      self, mesh_shape, process_indices, host_local_yaml, expected_regex
+  ):
+    pipeline = _make_pipeline_with_cli_args(
+        "vllm_config:\n  hbm_utilization: 0.4\n  tensor_parallel_size: -1\n"
+        "  data_parallel_size: -1\n"
+        + host_local_yaml,
+        [
+            "rollout_engine=vllm",
+            "actor_model_config.model_id=Qwen/Qwen3.5-0.8B",
+        ],
+    )
+    devices = np.array(
+        [types.SimpleNamespace(process_index=p) for p in process_indices],
+        dtype=object,
+    ).reshape(mesh_shape)
+    role_to_mesh = {rl_engine_lib.Role.ROLLOUT: mock.Mock(devices=devices)}
+    if expected_regex is None:
+      pipeline.create_rollout_config(role_to_mesh=role_to_mesh)
+    else:
+      with self.assertRaisesRegex(NotImplementedError, expected_regex):
+        pipeline.create_rollout_config(role_to_mesh=role_to_mesh)
+
+  @parameterized.named_parameters(
       (
           "missing_hf_overrides_sets_default",
           omegaconf.MISSING,
@@ -1229,6 +1266,124 @@ class Qwen3p5VllmRolloutConfigTest(parameterized.TestCase):
             training_cfg.gradient_accumulation_steps,
             4 * expected_generations // 4,
         )
+
+
+class HostLocalRolloutConfigTest(parameterized.TestCase):
+  """`host_local_rollout` in the base YAML configs and ClusterConfig."""
+
+  def _pipeline(self, yaml_name, *overrides):
+    mode = (
+        ["training_mode=agentic_dummy"]
+        if yaml_name == "base_agentic_config.yaml"
+        else []
+    )
+    with mock.patch.dict(os.environ, {"HF_TOKEN": "fake"}):
+      return DummyPipeline(
+          ["", yaml_name, *mode, *overrides],
+          merge_replace_keys=True,
+          validate_nested=True,
+      )
+
+  @parameterized.product(
+      yaml_name=("base_config.yaml", "base_agentic_config.yaml"),
+      override_and_want=(
+          (
+              "host_local_rollout={tensor_parallel_size: 4}",
+              rl_engine_lib.HostLocalRolloutConfig(tensor_parallel_size=4),
+          ),
+          (
+              (
+                  "host_local_rollout={data_parallel_size: 2, device_order:"
+                  " ici_ring, pre_reshard_barrier: false}"
+              ),
+              rl_engine_lib.HostLocalRolloutConfig(
+                  data_parallel_size=2,
+                  device_order="ici_ring",
+                  pre_reshard_barrier=False,
+              ),
+          ),
+          (
+              "host_local_rollout={prompt_sharding: length_balanced}",
+              rl_engine_lib.HostLocalRolloutConfig(
+                  prompt_sharding="length_balanced"
+              ),
+          ),
+          (
+              (
+                  "host_local_rollout={prompt_sharding: calibrated, routing:"
+                  " {calibration_path: /tmp/cal.json, seed: 3, record_dir:"
+                  " /tmp/obs, run_id: job-1}}"
+              ),
+              rl_engine_lib.HostLocalRolloutConfig(
+                  prompt_sharding="calibrated",
+                  routing=rl_engine_lib.PerHostRoutingConfig(
+                      calibration_path="/tmp/cal.json",
+                      seed=3,
+                      record_dir="/tmp/obs",
+                      run_id="job-1",
+                  ),
+              ),
+          ),
+          (
+              "host_local_rollout={routing: null}",
+              rl_engine_lib.HostLocalRolloutConfig(),
+          ),
+          ("host_local_rollout={}", rl_engine_lib.HostLocalRolloutConfig()),
+          ("host_local_rollout=null", None),
+      ),
+  )
+  def test_override_builds_the_config(self, yaml_name, override_and_want):
+    override, want = override_and_want
+    pipeline = self._pipeline(yaml_name, override)
+    self.assertEqual(pipeline.create_host_local_rollout_config(), want)
+
+  @parameterized.parameters("base_config.yaml", "base_agentic_config.yaml")
+  def test_default_is_none(self, yaml_name):
+    self.assertIsNone(
+        self._pipeline(yaml_name).create_host_local_rollout_config()
+    )
+
+  def test_unknown_key_is_named(self):
+    pipeline = self._pipeline(
+        "base_config.yaml", "host_local_rollout={tensor_parallel: 4}"
+    )
+    with self.assertRaisesRegex(
+        ValueError, r"Unknown host_local_rollout keys \['tensor_parallel'\]"
+    ):
+      pipeline.create_host_local_rollout_config()
+
+  def test_unknown_routing_key_is_named(self):
+    pipeline = self._pipeline(
+        "base_config.yaml", "host_local_rollout={routing: {calibration: x}}"
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Unknown host_local_rollout.routing keys \['calibration'\]",
+    ):
+      pipeline.create_host_local_rollout_config()
+
+  def test_routing_must_be_a_mapping(self):
+    pipeline = self._pipeline(
+        "base_config.yaml", "host_local_rollout={routing: calibrated}"
+    )
+    with self.assertRaisesRegex(
+        ValueError, "host_local_rollout.routing must be a mapping"
+    ):
+      pipeline.create_host_local_rollout_config()
+
+  def test_cluster_config_gets_the_host_local_rollout_config(self):
+    pipeline = self._pipeline(
+        "base_config.yaml",
+        "host_local_rollout={tensor_parallel_size: 4}",
+        "rl_training_config.gradient_accumulation_steps=null",
+    )
+    cluster_config = pipeline.create_cluster_config(
+        role_to_mesh={}, rollout_config=mock.Mock()
+    )
+    self.assertEqual(
+        cluster_config.host_local_rollout,
+        rl_engine_lib.HostLocalRolloutConfig(tensor_parallel_size=4),
+    )
 
 
 if __name__ == "__main__":
