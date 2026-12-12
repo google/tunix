@@ -69,6 +69,20 @@ class _BaseBufferedRef(pltpu.BufferedRef):
     # Pallas forbids buffer_count > 2 on output/inout refs; bypass check here.
     pass
 
+  # Compatibility shim for JAX < 0.12.0, where pltpu.BufferedRef exposes
+  # `_buffer_count` instead of `in_buffer_count` / `out_buffer_count`.
+  if not hasattr(pltpu.BufferedRef, "in_buffer_count"):
+
+    @property
+    def in_buffer_count(self) -> int:
+      return self._buffer_count  # pyrefly: ignore[missing-attribute]
+
+  if not hasattr(pltpu.BufferedRef, "out_buffer_count"):
+
+    @property
+    def out_buffer_count(self) -> int:
+      return self._buffer_count  # pyrefly: ignore[missing-attribute]
+
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)

@@ -54,6 +54,8 @@ from tunix.experimental.zero_tim_hijax.tokamax.batched_rpa import utils
         "quantize_p",
         "return_raw_output",
         "decode_only",
+        "kv_compute_size",
+        "is_zero_tim",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -100,6 +102,8 @@ def ragged_paged_attention(
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
     decode_only: bool = False,
+    kv_compute_size: int | None = None,
+    is_zero_tim: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
   """Perform batched ragged paged attention.
 
@@ -168,6 +172,14 @@ def ragged_paged_attention(
     return_raw_output: If True, return the kernel's output in its packed
       [kv_heads, max_tokens, q_per_kv // q_packing, q_packing, d] layout.
     decode_only: If True, skip the RpaCase.MIXED kernel call.
+    kv_compute_size: If set, the online softmax is updated every
+      `kv_compute_size` kv tokens from the start of the sequence. Defaults to
+      the KV tile size (`bkv_sz`).
+    is_zero_tim: If True, uses f32 softmax state and `o * (1.0 / l)`
+      normalization to match Splash Attention bit-for-bit (requires
+      `quantize_p=False` and `use_per_token_scale=False`; for full parity with
+      Splash, also pass `kv_compute_size` matching `block_kv_compute` and
+      `sm_scale=1.0` when Splash callers pre-scale `q`).
 
   Returns:
     out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -218,6 +230,8 @@ def ragged_paged_attention(
       soft_cap=soft_cap,
       mask_value=mask_value,
       causal=use_causal_mask,
+      kv_compute_size=kv_compute_size,
+      is_zero_tim=is_zero_tim,
   )
 
   if k_scale is not None and dynamic_k_scale is not None:
@@ -344,6 +358,11 @@ def ragged_paged_attention(
         if x.size > 1
         else x,
         schedule_hbm,
+    )
+    # Tie schedule_hbm to this layer's activations so XLA HloCSE + CopyInsertion
+    # cannot hoist all layers' SMEM schedule prefetches to be live concurrently.
+    schedule_hbm, o_hbm_alias_q_hbm = jax.lax.optimization_barrier(
+        (schedule_hbm, o_hbm_alias_q_hbm)
     )
     smem_prefetch = schedule.smem_prefetch_start(schedule_hbm, cfgs=cfgs)
     result = kernel.rpa_kernel(

@@ -150,8 +150,10 @@ def _select_block_sizes(
   """Filters VMEM-feasible tiles and returns the min Roofline latency tile."""
   vmem_budget = vmem_limit_bytes * cfg.vmem_budget_fraction
   bkv_step = math.lcm(tpu_info.mxu_column_size, serve_cfgs.page_size)
-  max_bkv = min(cfg.max_bkv_size, utils.align_to(kv_len, bkv_step))
-  bkv_sizes = range(bkv_step, max(bkv_step, max_bkv) + 1, bkv_step)
+  if model_cfgs.kv_compute_size is not None:
+    bkv_step = math.lcm(bkv_step, model_cfgs.kv_compute_size)
+  max_bkv = max(bkv_step, min(cfg.max_bkv_size, utils.align_to(kv_len, bkv_step)))
+  bkv_sizes = range(bkv_step, max_bkv + 1, bkv_step)
 
   if is_decode:
     bq_sizes = (q_len,)
