@@ -329,6 +329,8 @@ dist_training_config:
   maxtext_extra_config: {}
   profiler_period: -1
   segment_alignment_boundary: 1
+  # Fixed padded image shape [max_images, height, width, channels] for VLM RL.
+  image_batch_shape: null
   # Precompile the trainer step before the first rollout batch arrives.
   precompile_trainer: true
   # Whether the orchestrator logs the trajectories of each step, to

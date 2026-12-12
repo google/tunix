@@ -1738,6 +1738,34 @@ class V1ParityTest(parameterized.TestCase):
         nnx.state(model_split, nnx.Param),
     )
 
+  @parameterized.named_parameters(("fused", False), ("split", True))
+  def test_trainable_filter_freezes_parameters_with_weight_decay(self, split):
+    class VisionPolicy(nnx.Module):
+
+      def __init__(self):
+        self.vision = nnx.Param(jnp.array(2.0))
+        self.language = nnx.Param(jnp.array(1.0))
+
+    model = VisionPolicy()
+    config = peft_trainer_v2.TrainingConfig(max_steps=1, eval_every_n_steps=1)
+    trainer = peft_trainer_v2.PeftTrainer(
+        model,
+        optax.adamw(1e-2),
+        config,
+        trainable_filter=lambda path, _: path[0] == "language",
+    )
+    trainer.with_loss_fn(
+        lambda m, x: jnp.mean((m.language[...] * x + m.vision[...]) ** 2)
+    )
+    batch = {"x": jnp.ones((2,))}
+    if split:
+      trainer.fwd_bwd(batch)
+      trainer.update()
+    else:
+      trainer.train_step(batch)
+    self.assertEqual(float(model.vision[...]), 2.0)
+    self.assertLess(float(model.language[...]), 1.0)
+
   def test_split_fwd_bwd_dynamic_microsteps_at_depth1_with_cached_nnx_graph(
       self,
   ):

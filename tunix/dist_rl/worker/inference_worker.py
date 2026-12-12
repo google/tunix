@@ -46,6 +46,7 @@ class ReferenceScoringCore(Protocol):
       segment_ids: jax.Array | None = None,
       segment_positions: jax.Array | None = None,
       token_mask: jax.Array | None = None,
+      images: jax.Array | None = None,
   ) -> jax.Array:
     ...
 
@@ -201,6 +202,18 @@ class InferenceWorker(abstract_worker.Worker):
         side_channels[name] = value
       if "token_mask" in side_channels and "segment_ids" in side_channels:
         raise ValueError("Use packed segment metadata or token_mask, not both.")
+      if req.images is not None:
+        images = np.asarray(req.images)
+        if (
+            images.ndim != 5
+            or images.shape[0] != prompt_tokens.shape[0]
+            or images.shape[-1] != 3
+            or req.segment_ids is not None
+        ):
+          raise ValueError(
+              "Reference images must be [B, N, H, W, 3] with padded tokens."
+          )
+        side_channels["images"] = images
 
       def _score(
           prompt_chunk: np.ndarray,

@@ -693,6 +693,7 @@ def _create_vanilla_sampler(
         model_path=model_dir,
         dtype=str(rollout_model["dtype"]),
         load_dtype=str(rollout_model["load_dtype"]),
+        **node_utils.native_model_loading_options(rollout_model),
     )
   return vanilla_sampler.VanillaSampler(
       server_id=worker_id,
@@ -781,13 +782,28 @@ def _create_rollout_worker(
 
   rollout_engine = str(hp.config["rollout_engine"])
   config = _rollout_config(hp, tokenizer, sampler_type=rollout_engine)
-  sampler = _SAMPLER_BUILDERS[rollout_engine](hp, worker_id, tokenizer, config)
+  model_options = node_utils.native_model_loading_options(
+      hp.config_mapping(_ROLLOUT_KEY)
+  )
+  if model_options.get("multimodal"):
+    from tunix.generate import gemma3_vision_tokenizer  # pylint: disable=g-import-not-at-top
+    from tunix.models.gemma3 import vision  # pylint: disable=g-import-not-at-top
+
+    if rollout_engine != "vanilla":
+      raise ValueError("Native VLM rollout requires rollout_engine=vanilla.")
+    rollout_tokenizer = gemma3_vision_tokenizer.Gemma3VisionTokenizer(
+        tokenizer, soft_token_id=vision.SigLIPConfig().soft_token_placeholder
+    )
+    sampler = _create_vanilla_sampler(hp, worker_id, rollout_tokenizer, config)
+  else:
+    sampler = _SAMPLER_BUILDERS[rollout_engine](hp, worker_id, tokenizer, config)
+    rollout_tokenizer = tokenizer_adapter_lib.TokenizerAdapter(tokenizer)
   logging.info("Creating RolloutWorker wrapper...")
   return rollout_worker.RolloutWorker(
       worker_id=worker_id,
       config=config,
       sampler=sampler,
-      tokenizer=tokenizer_adapter_lib.TokenizerAdapter(tokenizer),
+      tokenizer=rollout_tokenizer,
       chat_parser=_create_chat_parser(hp, tokenizer),
       env_name=str(hp.config["env_class_path"]),
       agent_name=str(hp.config["agent_class_path"]),

@@ -299,12 +299,25 @@ def _load_actor_model(
       flash_attention_block_size=(
           int(block_size) if block_size is not None else None
       ),
+      **node_utils.native_model_loading_options(actor),
   )
   lora_config = _lora_config(actor)
   if lora_config is None:
     return model
   return model_utils.apply_lora_to_model(
       model, mesh=mesh, lora_config=lora_config
+  )
+
+
+def _gemma3_language_param(path, _) -> bool:
+  """Leaves the vision tower and its projector fixed during VLM RL."""
+  return not (
+      path[0] == "vision_encoder"
+      or (
+          path[0] == "embedder"
+          and len(path) > 1
+          and str(path[1]).startswith("mm_")
+      )
   )
 
 
@@ -358,6 +371,7 @@ def _create_tunix_trainer_factory(
   # rather than on TrainingConfig.
   sampler_type = str(hp.config["rollout_engine"])
   rollout_tp_size = hp.mesh_axes("rollout_model_config")["tp"]
+  multimodal = bool(node_utils.native_model_loading_options(actor))
 
   def _factory() -> abstract_trainer.AbstractTrainer:
     logging.info("Loading actor model...")
@@ -368,6 +382,7 @@ def _create_tunix_trainer_factory(
         training_config,
         sampler_type=sampler_type,
         rollout_tp_size=rollout_tp_size,
+        **({"trainable_filter": _gemma3_language_param} if multimodal else {}),
     )
 
   return _factory, mesh

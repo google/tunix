@@ -1331,6 +1331,36 @@ class PaddedBatchAssemblerTest(absltest.TestCase):
     assembler = self._assembler(max_prompt_length=128, max_response_length=256)
     self.assertEqual(assembler.max_seq_len, 384)
 
+  def test_visual_rows_keep_image_order_and_observation_attention(self):
+    assembler = self._assembler(image_batch_shape=(3, 2, 2, 3))
+    pixels = np.arange(24, dtype=np.float32).reshape((2, 2, 2, 3))
+    visual = dataclasses.replace(
+        _make_payload(2, 3),
+        images=pixels,
+        completion_ids=np.array([4, 0, 6], dtype=np.int32),
+        completion_mask=np.array([1, 0, 1], dtype=np.float32),
+    )
+    (batch,) = assembler.pack([visual, _make_payload(2, 1)])
+    np.testing.assert_array_equal(batch.images[0, :2], pixels)
+    np.testing.assert_array_equal(batch.images[0, 2], 0.0)
+    np.testing.assert_array_equal(batch.images[1], 0.0)
+    np.testing.assert_array_equal(batch.completion_mask[0], [1, 0, 1, 0, 0])
+    np.testing.assert_array_equal(
+        batch.completion_attention_mask, [[1, 1, 1, 0, 0], [1, 0, 0, 0, 0]]
+    )
+    dummy = assembler.build_dummy_payload(
+        with_old_per_token_logps=False, with_ref_per_token_logps=False
+    )
+    self.assertEqual(dummy.images.shape, batch.images.shape)
+    self.assertEqual(dummy.completion_attention_mask.dtype, np.float32)
+
+  def test_visual_rows_fail_instead_of_truncating_their_context(self):
+    visual = dataclasses.replace(
+        _make_payload(5, 1), images=np.ones((1, 2, 2, 3), dtype=np.float32)
+    )
+    with self.assertRaisesRegex(ValueError, "Cannot truncate tokens"):
+      self._assembler().pack([visual])
+
   def test_padding_stats_count_truncated_tokens_per_row(self):
     # P=4, C=5: the second item is truncated to 4 + 5 = 9 valid tokens.
     res = list(

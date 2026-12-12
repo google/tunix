@@ -140,6 +140,11 @@ class TrainExample:
   sampler_agreement_applied: bool = flax.struct.field(
       default=False, pytree_node=False
   )
+  # Vision inputs produced by the rollout processor, with one leading batch
+  # axis. The completion attention mask retains observations and EOS that do
+  # not necessarily contribute to the policy loss.
+  images: ArrayType | None = None
+  completion_attention_mask: ArrayType | None = None
 
   def to_jax_array(self) -> "TrainExample":
     """Returns a copy of the batch with all array fields moved to JAX array."""
@@ -675,7 +680,7 @@ def compute_per_token_logps(
       sequentially.
     pad_id: pad token identifier.
     eos_id: end of sequence identifier.
-    images: optional images array.
+    images: Optional batched vision inputs. Only supported for padded batches.
     stop_gradient: whether to stop gradient.
     return_entropy: whether to return per token entropy.
     segment_ids: optional 1D sequential document identifiers used for packing.
@@ -709,6 +714,8 @@ def compute_per_token_logps(
   """
   model = nnx.merge(graphdef, state)
 
+  if images is not None and segment_ids is not None:
+    raise ValueError("Vision inputs are not supported with sequence packing.")
   input_tokens, calculated_positions, attn_mask, input_seg_ids = process_ids(
       prompt_tokens,
       completion_tokens,
@@ -718,6 +725,16 @@ def compute_per_token_logps(
       segment_positions,
       token_mask,
   )
+
+  if images is not None:
+    if images.ndim == 0 or images.shape[0] != input_tokens.shape[0]:
+      raise ValueError("Vision inputs must match the token batch size.")
+    # Match rollout prefill. For Gemma 3, vision tokens can attend within
+    # their own image block, while text and separate image blocks stay causal.
+    if hasattr(model, "get_attention_mask"):
+      attn_mask = model.get_attention_mask(
+          input_tokens, inputs_mask=input_seg_ids.astype(jnp.bool_)
+      )
 
   model_kwargs = {
       "positions": calculated_positions,

@@ -142,6 +142,14 @@ def build_batch_config(
   rollout = hp.config_mapping("rollout_config")
   max_seq_tokens_per_device = rl_train["max_seq_tokens_per_device"]
   max_segments_per_packed_row = rl_train["max_segments_per_packed_row"]
+  image_batch_shape = hp.config_mapping("dist_training_config").get(
+      "image_batch_shape"
+  )
+  image_options = (
+      {"image_batch_shape": tuple(image_batch_shape)}
+      if image_batch_shape is not None
+      else {}
+  )
   return batch_assembly.BatchConfig(
       pad_id=pad_id,
       eos_id=eos_id,
@@ -163,6 +171,7 @@ def build_batch_config(
       num_data_shards=_num_data_shards(hp),
       mini_batch_size=int(rl_train["mini_batch_size"]),
       train_micro_batch_size=int(rl_train["train_micro_batch_size"]),
+      **image_options,
   )
 
 

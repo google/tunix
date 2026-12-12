@@ -1,0 +1,93 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+model_config:
+  model_name: "gemma-3-4b-it"
+  model_id: "google/gemma-3-4b-it"
+  dtype: "bfloat16"
+  load_dtype: "float32"
+  remat_config: "decoder"
+  kwargs:
+    multimodal: true
+  mesh:
+    shape: "(1,4)"
+    axis_names: "('fsdp','tp')"
+
+tokenizer_config:
+  tokenizer_path: "google/gemma-3-4b-it"
+chat_parser_config:
+  type: "auto"
+
+rollout_engine: "vanilla"
+rollout_config:
+  max_prompt_length: 1536
+  total_generation_steps: 4096
+  temperature: 0.8
+  eos_tokens: "<end_of_turn>,<eos>"
+
+data_module: "tunix.dist_rl.examples.vlm_rl.native"
+task_name: "geo3k"
+data_config:
+  path: "/root/datasets/geo3k_imgurl/train.parquet"
+  kind: "geo3k"
+  limit: null
+
+env_class_path: "vlm_rl"
+env_kwargs:
+  max_images: 1
+  crop: false
+agent_class_path: "vlm_rl"
+agent_kwargs:
+  system_prompt: ""
+
+batch_size: 64
+rl_training_config:
+  max_steps: 3000
+  mini_batch_size: 64
+  train_micro_batch_size: 1
+  compute_logps_micro_batch_size: 1
+  actor_optimizer_config:
+    opt_type: "adamw"
+    learning_rate: 1.0e-6
+    schedule_type: ""
+    b1: 0.9
+    b2: 0.98
+    weight_decay: 0.1
+  checkpointing_options:
+    save_interval_steps: 20
+    max_to_keep: 2
+
+agentic_grpo_config:
+  num_generations: 8
+  beta: 0.0
+  epsilon: 0.2
+  epsilon_high: 0.28
+  sampler_is: null
+  max_turns: 1
+  max_concurrency: 4
+  episode_timeout: 1800
+
+weight_sync_config:
+  mode: "raiden"
+  use_weight_converter: false
+dist_training_config:
+  image_batch_shape: [1, 896, 896, 3]
+cluster_config:
+  registry_module: "tunix.dist_rl.examples.vlm_rl.native"
+  artifact_root: "artifacts/vlm_rl/geo3k"
+  rpc_timeout_s: null
+  local:
+    trainer_devices: "0,1,2,3"
+    rollout_devices: "4,5,6,7"
+    tpu_chips_per_host_bounds: "1,2,2"

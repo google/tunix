@@ -194,6 +194,7 @@ class TrajectoryCollectorEngine:
     self._episode_cache_salt = None
     sampler_time_s = 0.0
     is_first_model_call = True
+    episode_images: np.ndarray | None = None
 
     # Note: model_call is an async coroutine callback invoked directly by
     # TrajectoryCollectEngine on the asyncio event loop without blocking
@@ -201,8 +202,7 @@ class TrajectoryCollectorEngine:
     async def model_call(
         chat_completions, env=None, max_generation_steps=None, **kwargs
     ):
-      del env
-      nonlocal sampler_time_s, is_first_model_call
+      nonlocal sampler_time_s, is_first_model_call, episode_images
       is_turn0, is_first_model_call = is_first_model_call, False
       await self._unpaused.wait()
       generation_kwargs = dict(self.request.generation_kwargs)
@@ -272,6 +272,28 @@ class TrajectoryCollectorEngine:
           if prompt_token_ids is not None
           else _build_prompt(self.chat_parser, chat_completions)
       )
+      # A visual environment may append to the original image list each
+      # time it inserts an image observation into the token history.
+      images = self.request.images
+      if getattr(type(env), "get_rollout_images", None) is not None:
+        images = env.get_rollout_images()
+      prepared_images = (
+          np.asarray(images, dtype=np.float32) if images is not None else None
+      )
+      if prepared_images is not None and (
+          prepared_images.ndim != 4
+          or not all(prepared_images.shape)
+          or prepared_images.shape[-1] != 3
+          or not np.isfinite(prepared_images).all()
+      ):
+        raise ValueError("Prepared images must be finite [N, H, W, 3] pixels.")
+      if episode_images is not None and (
+          prepared_images is None
+          or not np.array_equal(
+              episode_images, prepared_images[: episode_images.shape[0]]
+          )
+      ):
+        raise ValueError("A later turn must preserve earlier rollout images.")
       sampling_req = sampler_lib.SamplingRequest(
           request_id=self.traj_id,
           prompt=prompt_payload,
@@ -279,12 +301,15 @@ class TrajectoryCollectorEngine:
           cache_salt=sampling_params.cache_salt,
           routed_experts_prompt_start=sampling_params.routed_experts_prompt_start,
           sampling_params=sampling_params,
+          prepared_images=prepared_images,
       )
       sample_start = time.perf_counter()
       try:
         res = await self.sampler.sample(sampling_req, **generation_kwargs)
       finally:
         sampler_time_s += time.perf_counter() - sample_start
+      if prepared_images is not None:
+        episode_images = prepared_images.copy()
       text = res if isinstance(res, str) else getattr(res, "text", str(res))
       tokens = getattr(res, "token_ids", np.array([], dtype=np.int32))
       logprobs = getattr(res, "logprobs", None)
@@ -368,7 +393,9 @@ class TrajectoryCollectorEngine:
     self._inner_engine = inner_engine
     rl_traj = await inner_engine.collect(mode="Token")
     self.is_done = True
-    return self._convert_to_trajectory(rl_traj, sampler_time_s=sampler_time_s)
+    return self._convert_to_trajectory(
+        rl_traj, sampler_time_s=sampler_time_s, images=episode_images
+    )
 
   def _annotate_response_budget(
       self, rl_traj: Mapping[str, Any], metadata: dict[str, Any]
@@ -457,6 +484,7 @@ class TrajectoryCollectorEngine:
       rl_traj: dict[str, Any],
       *,
       sampler_time_s: float | None = None,
+      images: np.ndarray | None = None,
   ) -> agent_types.TrajectoryItem:
     """Converts internal Token-mode rollout trajectory to agent_types.TrajectoryItem."""
     if not isinstance(rl_traj, dict):
@@ -501,6 +529,7 @@ class TrajectoryCollectorEngine:
         start_step=0,
         traj=rl_traj,
         metadata=metadata,
+        images=images,
     )
 
   def pause(self) -> None:

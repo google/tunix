@@ -1,0 +1,30 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+task_name: "timelens"
+data_config:
+  path: "/root/datasets/timelens/timelens_grpo_train.parquet"
+  kind: "timelens"
+env_kwargs:
+  max_images: 4
+rollout_config:
+  max_prompt_length: 2048
+  total_generation_steps: 512
+  temperature: 1.0
+batch_size: 16
+rl_training_config:
+  max_steps: 300
+  mini_batch_size: 16
+  actor_optimizer_config:
+    b2: 0.999
+    weight_decay: 0.0
+agentic_grpo_config:
+  advantage_estimator: "drgrpo"
+  epsilon_high: 0.2
+  reward_mode: "reward_fn"
+reward_functions:
+  - "tunix.dist_rl.examples.vlm_rl.timelens_reward"
+dist_training_config:
+  image_batch_shape: [4, 896, 896, 3]
+cluster_config:
+  artifact_root: "artifacts/vlm_rl/timelens"

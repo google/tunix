@@ -78,6 +78,8 @@ class SamplingRequest(datatypes.Request):
       environment tokens and completion.
     sampling_params: Optional per-request sampling configuration.
     images: Optional image input(s) associated with this prompt.
+    prepared_images: Optional preprocessed [N, H, W, 3] image pixels arranged
+      in placeholder order. Supported by the native Gemma 3 sampler.
     audios: Optional audio waveform input(s) associated with this prompt.
   """
 
@@ -88,6 +90,7 @@ class SamplingRequest(datatypes.Request):
   sampling_params: SamplingParams | None = None
   images: Any = None
   audios: Any = None
+  prepared_images: np.ndarray | None = None
 
 
 @dataclasses.dataclass(kw_only=True)

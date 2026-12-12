@@ -988,6 +988,7 @@ class VanillaSampler(
       images = [req.images for req in requests]
     if audios is None and any(req.audios is not None for req in requests):
       audios = [req.audios for req in requests]
+    prepared_images = [req.prepared_images for req in requests]
 
     max_generation_steps = (
         max(max_gen_steps_list)
@@ -1014,7 +1015,44 @@ class VanillaSampler(
     is_gemma4 = self.transformer.__class__.__name__ == 'Gemma4'
 
     processed_images = None
-    if is_gemma4 and images is not None:
+    if any(value is not None for value in prepared_images):
+      vision = getattr(
+          getattr(self.transformer, 'config', None), 'vision_config', None
+      )
+      if self.transformer.__class__.__name__ != 'Gemma3' or vision is None:
+        raise ValueError('Prepared image rollout requires a Gemma 3 VLM.')
+      if require_unfiltered or images is not None or audios is not None:
+        raise ValueError(
+            'Prepared images cannot be combined with raw media or OPD.'
+        )
+      image_shape = (vision.image_height, vision.image_width, 3)
+      counts = []
+      for prompt_ids, pixels in zip(tokens, prepared_images, strict=True):
+        if pixels is not None and (
+            pixels.ndim != 4
+            or pixels.shape[1:] != image_shape
+            or pixels.shape[0] == 0
+        ):
+          raise ValueError(
+              f'Expected [N, {image_shape}] prepared image pixels.'
+          )
+        count = pixels.shape[0] if pixels is not None else 0
+        placeholder_count = np.count_nonzero(
+            np.asarray(prompt_ids) == vision.soft_token_placeholder
+        )
+        if placeholder_count != count * vision.num_mm_tokens_per_image:
+          raise ValueError(
+              'Gemma 3 image placeholders do not match the received images.'
+          )
+        counts.append(count)
+      padded = np.zeros(
+          (len(requests), max(counts), *image_shape), dtype=np.float32
+      )
+      for index, pixels in enumerate(prepared_images):
+        if pixels is not None:
+          padded[index, : counts[index]] = pixels
+      processed_images = jnp.asarray(padded)
+    elif is_gemma4 and images is not None:
       processed_images, tokens = image_processor.process_gemma4_inputs(
           images,
           tokens,

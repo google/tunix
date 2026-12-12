@@ -17,6 +17,7 @@ import dataclasses
 import enum
 import gc
 import importlib
+import inspect
 import os
 import shutil
 from typing import Any
@@ -69,7 +70,7 @@ def get_model_module(model_name: str, module_type: ModelModule) -> Any:
     ) from exc
 
 
-def call_model_config(model_name: str) -> Any:
+def call_model_config(model_name: str, *, multimodal: bool = False) -> Any:
   """Dynamically calls a configuration function based on the model_name.
 
   The routing to the correct module/class instance is based on the longest
@@ -80,6 +81,7 @@ def call_model_config(model_name: str) -> Any:
   Args:
       model_name: The string indicating which model config function to call
         (e.g., "gemma-2b", "llama-3.1-8b", "qwen2.5-0.5b").
+      multimodal: Enable the vision components of a Gemma 3 configuration.
 
   Returns:
       The result from calling the dynamically determined function.
@@ -113,6 +115,10 @@ def call_model_config(model_name: str) -> Any:
       config_id,
       type(target_obj),
   )
+  if multimodal:
+    if 'text_only' not in inspect.signature(method_to_call).parameters:
+      raise ValueError(f'Model {model_name!r} has no multimodal configuration.')
+    return method_to_call(text_only=False)
   return method_to_call()
 
 
@@ -411,6 +417,7 @@ class AutoModel:
       model_source: ModelSource = ModelSource.HUGGINGFACE,
       model_path: str | None = None,
       model_download_path: str | None = None,
+      multimodal: bool = False,
       **kwargs,
   ) -> tuple[nnx.Module, str | None]:
     """Loads a pretrained model from a given identifier.
@@ -434,6 +441,8 @@ class AutoModel:
         model_download_path: The local directory where the model should be
           downloaded. The corresponding model_source will handle `None` cases
           differently.
+        multimodal: Load a vision-capable native Gemma 3 Hugging Face
+          checkpoint, including the vision encoder and projector.
         **kwargs: Additional keyword arguments passed to the underlying model
           creation functions. - For ModelSource.KAGGLE, Gemma models:
           `intermediate_ckpt_dir` , `rng_seed`
@@ -448,6 +457,13 @@ class AutoModel:
     model: nnx.Module = None  # pyrefly: ignore[bad-assignment]
     model_params: Any = None
     naming_info = naming.ModelNaming(model_id=model_id)
+    if multimodal and (
+        naming_info.model_family != 'gemma3'
+        or model_source != ModelSource.HUGGINGFACE
+    ):
+      raise ValueError(
+          'multimodal=True requires a native Gemma 3 Hugging Face checkpoint.'
+      )
 
     # Download the model
     if model_path and os.path.isdir(model_path):
@@ -535,7 +551,7 @@ class AutoModel:
             mesh=mesh,
             **kwargs,
         )
-      else:
+      elif not multimodal:
         raise NotImplementedError(
             'Gemma 3 models are only supported from GCS or INTERNAL.'
             f' Specified model source: {model_source}'
@@ -607,7 +623,12 @@ class AutoModel:
     # Common path for all other native Tunix models -- create model from safe tensors
     if not model_params:
       # pick corresponding config based on model version
-      model_params = call_model_config(naming_info.model_name)  # pyrefly: ignore[bad-argument-type]
+      if multimodal:
+        model_params = call_model_config(
+            naming_info.model_name, multimodal=True  # pyrefly: ignore[bad-argument-type]
+        )
+      else:
+        model_params = call_model_config(naming_info.model_name)  # pyrefly: ignore[bad-argument-type]
 
       # Get load_dtype explicitly from kwargs
       load_dtype_str = kwargs.get('load_dtype')

@@ -722,6 +722,8 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
 
     pending_tasks = []
     for idx, req in enumerate(req_list):
+      if _get_val(req, "prepared_images") is not None:
+        raise ValueError("Prepared images require the native Gemma 3 sampler.")
       vllm_params = self._build_vllm_params(req, kwargs)
       if kwargs.get("require_unfiltered", False):
         # Check the actual engine parameters, not only the orchestrator's

@@ -478,6 +478,8 @@ class BatchConfig:
       all batch-sharded mesh axes (e.g., `fsdp * dp * fsdp_transpose * expert`
       in MaxText). Used as `pack_size` when sequence packing is enabled so the
       packed row count is evenly divisible by the trainer's batch sharding.
+    image_batch_shape: Optional fixed [max_images, H, W, 3] visual media
+      shape for padded GRPO.
   """
 
   pad_id: int = 0
@@ -493,6 +495,7 @@ class BatchConfig:
   max_segments_per_packed_row: int | None = None
   segment_alignment_boundary: int = packing.DEFAULT_SEGMENT_ALIGNMENT_BOUNDARY
   num_data_shards: int | None = None
+  image_batch_shape: tuple[int, int, int, int] | None = None
 
   def __post_init__(self) -> None:
     resolved = common_configs.resolve_seq_tokens_budget(
@@ -501,6 +504,12 @@ class BatchConfig:
     )
     self.max_seq_tokens_per_device = resolved
     self.max_seq_token_per_tpu = resolved
+    if self.image_batch_shape is not None and (
+        resolved is not None
+        or self.max_prompt_length is None
+        or self.max_response_length is None
+    ):
+      raise ValueError("image_batch_shape requires fixed padded token lengths.")
 
 
 def _extract_trajectory_id(item: Any) -> str:
@@ -1252,6 +1261,8 @@ class SequencePackedBatchAssembler:
         for item in items
     ):
       raise ValueError("Binary action supports require padded batch assembly.")
+    if any(item.images is not None for item in items):
+      raise ValueError("Visual rollouts require padded batch assembly.")
     if ext is not None:
       ext.ingest_payloads_fast(
           items, self.max_packed_len, packing.PackItem, new_entries
@@ -1495,6 +1506,7 @@ class PaddedBatchAssembler:
       num_generations: int,
       mini_batch_size: int,
       start_batch_index: int = 0,
+      image_batch_shape: tuple[int, int, int, int] | None = None,
   ):
     """Initializes PaddedBatchAssembler.
 
@@ -1507,6 +1519,8 @@ class PaddedBatchAssembler:
       num_generations: Number of rollout generations per prompt group (G).
       mini_batch_size: Number of prompt groups per optimizer update.
       start_batch_index: Initial microbatch index offset for tracking IDs.
+      image_batch_shape: Optional fixed [max_images, H, W, 3] shape for
+        visual rollout batches, including dummy payloads used for precompile.
     """
     if batch_size <= 0:
       raise ValueError(f"batch_size must be positive, got {batch_size}.")
@@ -1533,6 +1547,13 @@ class PaddedBatchAssembler:
     self.num_generations = num_generations
     self.mini_batch_size = mini_batch_size
     self._batch_counter = start_batch_index
+    if image_batch_shape is not None and (
+        len(image_batch_shape) != 4
+        or image_batch_shape[-1] != 3
+        or any(size < 1 for size in image_batch_shape)
+    ):
+      raise ValueError("image_batch_shape must be [max_images, H, W, 3].")
+    self.image_batch_shape = image_batch_shape
 
     self._buffer: collections.deque[datatypes.RLTrainerPayload] = (
         collections.deque()
@@ -1680,6 +1701,16 @@ class PaddedBatchAssembler:
         prompt_mask=np.zeros(prompt_shape, dtype=np.float32),
         completion_ids=np.zeros(completion_shape, dtype=np.int32),
         completion_mask=np.zeros(completion_shape, dtype=np.float32),
+        completion_attention_mask=_zeros_or_none(
+            self.image_batch_shape is not None, completion_shape
+        ),
+        images=(
+            None
+            if self.image_batch_shape is None
+            else np.zeros(
+                (self.batch_size, *self.image_batch_shape), dtype=np.float32
+            )
+        ),
         advantages=np.zeros(completion_shape, dtype=np.float32),
         old_per_token_logps=_zeros_or_none(
             with_old_per_token_logps, completion_shape
@@ -1754,6 +1785,8 @@ class PaddedBatchAssembler:
       raise ValueError(
           f"Chunk of {len(chunk)} items exceeds batch_size {self.batch_size}."
       )
+    self._validate_image_rows(chunk)
+    images = self._batch_images(chunk)
     # Optional per-token fields are emitted for the whole batch only when all
     # rows carry them.
     optional_fields = (
@@ -2051,10 +2084,11 @@ class PaddedBatchAssembler:
         completion_ids=batched_completion_ids,
         completion_mask=batched_completion_mask,
         completion_attention_mask=(
-            stacked_optional["completion_attention_mask"]
-            if "completion_attention_mask" in stacked_optional
-            else None
+            self._image_completion_attention_mask(chunk)
+            if images is not None
+            else stacked_optional.get("completion_attention_mask")
         ),
+        images=images,
         ref_per_token_logps=(
             stacked_optional["ref_per_token_logps"]
             if "ref_per_token_logps" in stacked_optional
@@ -2084,6 +2118,67 @@ class PaddedBatchAssembler:
         metadata=payload_metadata,
     )
     return payload, padding_stats
+
+  def _validate_image_rows(
+      self, chunk: Sequence[datatypes.RLTrainerPayload]
+  ) -> None:
+    for item in chunk:
+      if item.images is None:
+        continue
+      if (
+          item.prompt_ids.size > self.max_prompt_length
+          or item.completion_ids.size > self.max_response_length
+      ):
+        raise ValueError("Cannot truncate tokens from a visual trajectory.")
+      pixels = np.asarray(item.images)
+      if (
+          pixels.ndim != 4
+          or pixels.shape[-1] != 3
+          or not all(pixels.shape)
+          or pixels.dtype != np.float32
+          or not np.isfinite(pixels).all()
+      ):
+        raise ValueError("Computed images must be finite [N, H, W, 3] float32.")
+
+  def _batch_images(
+      self, chunk: Sequence[datatypes.RLTrainerPayload]
+  ) -> np.ndarray | None:
+    sample_images = [item.images for item in chunk if item.images is not None]
+    shape = self.image_batch_shape
+    if shape is None:
+      if not sample_images:
+        return None
+      shape = (
+          max(pixels.shape[0] for pixels in sample_images),
+          *sample_images[0].shape[1:],
+      )
+    images = np.zeros((self.batch_size, *shape), dtype=np.float32)
+    for idx, item in enumerate(chunk):
+      pixels = item.images
+      if pixels is None:
+        continue
+      count = pixels.shape[0]
+      if count > shape[0] or pixels.shape[1:] != shape[1:]:
+        raise ValueError(
+            "Prepared pixels exceed the batch image count or disagree on HWC."
+        )
+      images[idx, :count] = pixels
+    return images
+
+  def _image_completion_attention_mask(
+      self, chunk: Sequence[datatypes.RLTrainerPayload]
+  ) -> np.ndarray:
+    mask = np.zeros(
+        (self.batch_size, self.max_response_length), dtype=np.float32
+    )
+    for idx, item in enumerate(chunk):
+      count = min(item.completion_ids.size, self.max_response_length)
+      validity = item.completion_attention_mask
+      if validity is None:
+        mask[idx, :count] = 1
+      else:
+        mask[idx, :count] = validity[:count]
+    return mask
 
 
 def create_batch_assembler(
@@ -2170,6 +2265,7 @@ def create_batch_assembler(
         pad_id=batch_config.pad_id,
         num_generations=num_generations,
         mini_batch_size=mini_batch_size,
+        image_batch_shape=batch_config.image_batch_shape,
     )
 
   return SequencePackedBatchAssembler(

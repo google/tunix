@@ -89,6 +89,7 @@ def main(
         model_path=model_dir,
         dtype=str(ref["dtype"]),
         load_dtype=str(ref["load_dtype"]),
+        **node_utils.native_model_loading_options(ref),
     )
     core = rl_inference_worker.InferenceWorker({"reference": reference_model})
 

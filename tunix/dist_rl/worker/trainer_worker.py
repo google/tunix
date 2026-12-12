@@ -78,6 +78,9 @@ def _compute_per_token_logps(
           else jnp.asarray(payload.segment_positions)
       ),
       temperature=payload.temperature,
+      images=(
+          None if payload.images is None else jnp.asarray(payload.images)
+      ),
       token_mask=(
           None
           if payload.token_mask is None
@@ -467,6 +470,16 @@ class TrainerWorker(abstract_worker.Worker):
       batch_size = prompt.shape[0]
       if batch_size == 0:
         raise ValueError("per_token_logps requires a non-empty batch.")
+      images = None if items.images is None else np.asarray(items.images)
+      if images is not None and (
+          images.ndim != 5
+          or images.shape[0] != batch_size
+          or images.shape[-1] != 3
+          or items.segment_ids is not None
+      ):
+        raise ValueError(
+            "Actor images must be [B, N, H, W, 3] with padded tokens."
+        )
       token_mask = None
       if items.token_mask is not None:
         token_mask = np.asarray(items.token_mask, dtype=np.bool_)
@@ -519,6 +532,7 @@ class TrainerWorker(abstract_worker.Worker):
               segment_positions=None if seg_pos is None else seg_pos[sl],
               routed_experts=None if routed is None else routed[sl],
               token_mask=None if token_mask is None else token_mask[sl],
+              images=None if images is None else images[sl],
           )
           outs.append(trainer.fwd_only(payload))
         result = np.asarray(jnp.concatenate(outs, axis=0), dtype=np.float32)

@@ -1074,6 +1074,8 @@ class StandardRLProgram(RLProgram):
   ) -> None:
     """Rejects post-rollout truncation that changes a scored trajectory."""
     for payload in payloads:
+      if payload.images is not None:
+        raise ValueError("OPD currently supports text-only teacher scoring.")
       if not np.any(np.asarray(payload.completion_mask) > 0):
         continue
       prompt = np.asarray(payload.prompt_ids)
@@ -1693,6 +1695,7 @@ class StandardRLProgram(RLProgram):
         # agreement / TIS check compares the sampler against the trainer's
         # actual training forward rather than a freshly re-gated one.
         routed_experts=batch.routed_experts,
+        images=batch.images,
         token_mask=(
             None
             if batch.completion_attention_mask is None
@@ -1973,6 +1976,7 @@ class StandardRLProgram(RLProgram):
                 model_role="reference",
                 segment_ids=batch.segment_ids,
                 segment_positions=batch.segment_positions,
+                images=batch.images,
                 token_mask=(
                     None
                     if batch.completion_attention_mask is None

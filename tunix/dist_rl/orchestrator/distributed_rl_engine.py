@@ -625,6 +625,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       max_response_length = getattr(p, "max_response_length", None)
       if isinstance(p, Mapping):
         max_response_length = p.get("max_response_length", max_response_length)
+      images = p.get("images") if isinstance(p, Mapping) else getattr(
+          p, "images", None
+      )
 
       for group_index in range(num_generations):
         request_metadata = dict(base_metadata)
@@ -660,6 +663,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
                 generation_kwargs=generation_kwargs,
                 max_turns=max_turns,
                 max_response_length=max_response_length,
+                images=images,
                 metadata=request_metadata,
             )
         )

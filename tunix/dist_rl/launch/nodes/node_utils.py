@@ -494,6 +494,19 @@ def optional_bool(mapping: Mapping[str, object], key: str) -> bool | None:
   return None
 
 
+def native_model_loading_options(
+    model_config: Mapping[str, object],
+) -> dict[str, bool]:
+  """Returns opt-in architecture flags for the native AutoModel loader."""
+  kwargs = model_config.get("kwargs")
+  if not isinstance(kwargs, Mapping):
+    return {}
+  multimodal = kwargs.get("multimodal", False)
+  if not isinstance(multimodal, bool):
+    raise ValueError("model_config.kwargs.multimodal must be a boolean.")
+  return {"multimodal": True} if multimodal else {}
+
+
 # Grace period for in-flight RPCs when a worker stops serving; matches
 # `remote_execution.serve_worker`.
 _STOP_SERVING_GRACE_S: Final[float] = 5.0

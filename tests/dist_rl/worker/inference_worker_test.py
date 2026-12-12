@@ -261,6 +261,21 @@ class InferenceWorkerTest(absltest.TestCase):
         [((2, 0), (2, 3), (2, 3), (2, 3))] * 3,
     )
 
+  def test_compute_logps_chunks_images_with_the_matching_tokens(self):
+    class ImageCore(_StubCore):
+
+      def get_ref_per_token_logps(self, *, images, completion_tokens, **unused):
+        del unused
+        scores = images[:, 0, 0, 0, 0][:, None]
+        return completion_tokens.astype(jnp.float32) + scores
+
+    images = np.arange(36, dtype=np.float32).reshape((3, 1, 2, 2, 3))
+    req = _logprobs_request(batch=3, images=images)
+    result = _worker(ImageCore(), chunk_size=2).per_token_logps(req)
+    np.testing.assert_array_equal(
+        result, req.completion_tokens + images[:, 0, 0, 0, 0][:, None]
+    )
+
   def test_compute_logps_rejects_half_specified_segment_metadata(self):
     req = _logprobs_request(
         batch=2,

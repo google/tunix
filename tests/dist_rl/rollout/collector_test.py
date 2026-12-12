@@ -693,6 +693,53 @@ class RunEpisodeSamplingParamsTest(absltest.TestCase):
 
     self.assertEqual(engine.sampler.seen_max_tokens, [50])
 
+  def test_visual_observation_appends_media_to_the_sampled_context(self):
+    class ImageEnv:
+
+      def __init__(self):
+        self.pixels = np.ones((1, 2, 2, 3), dtype=np.float32)
+
+      def get_rollout_images(self):
+        return self.pixels
+
+    class RecordMediaSampler(_RecordingSampler):
+
+      def __init__(self):
+        super().__init__()
+        self.seen_images = []
+
+      async def sample(self, sampling_req, **kwargs):
+        self.seen_images.append(sampling_req.prepared_images.copy())
+        return await super().sample(sampling_req, **kwargs)
+
+    class CropEpisode(_FakeInnerEngine):
+
+      async def collect(self, mode="Token"):
+        episode = await super().collect(mode)
+        self._env.pixels = np.concatenate(
+            [self._env.pixels, 2 * self._env.pixels]
+        )
+        await self._model_call(
+            None,
+            self._env,
+            max_generation_steps=2,
+            prompt_token_ids=np.array([1, 2, 3, 4], dtype=np.int32),
+        )
+        return episode
+
+    engine = self._make_collector({"max_generation_steps": 2})
+    engine.env = ImageEnv()
+    engine.sampler = RecordMediaSampler()
+    with mock.patch.object(
+        collector.rl_collect_engine, "TrajectoryCollectEngine", CropEpisode
+    ):
+      trajectory = asyncio.run(engine.run_episode())
+
+    original, current = engine.sampler.seen_images
+    np.testing.assert_array_equal(current[:1], original)
+    np.testing.assert_array_equal(current[1], 2.0)
+    np.testing.assert_array_equal(trajectory.images, current)
+
 
 class ConvertTrajectoryItemTest(absltest.TestCase):
 

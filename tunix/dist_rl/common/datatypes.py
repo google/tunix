@@ -448,6 +448,9 @@ class RolloutRequest(Request):
     stage_routed_experts: When True, stages encoded `routed_experts` in the
       worker's `RolloutStagingBuffer` and returns a `RoutedExpertsRef` on
       `TrajectoryItem.routed_experts_ref` instead of inline bytes.
+    images: Optional preprocessed image pixels [N, H, W, 3], in the order
+      their placeholders appear in the prompt. The sampler and trainer must
+      both consume these pixels without further preprocessing.
   """
 
   prompt: Any = ""
@@ -458,6 +461,7 @@ class RolloutRequest(Request):
   max_response_length: int | None = None
   target_policy_version: int = 0
   stage_routed_experts: bool = False
+  images: np.ndarray | None = None
 
   def __post_init__(self) -> None:
     if not isinstance(self.stage_routed_experts, bool):
@@ -698,6 +702,8 @@ class RLTrainerPayload(TrainerPayload):
     completion_attention_mask: Optional [B, C] valid completion positions for
       padded scoring. Unlike completion_mask, includes tool observations and
       real tokens equal to pad_id/eos_id. None preserves ID-derived validity.
+    images: Optional prepared pixels [N, H, W, 3] for one trajectory, or
+      [B, N, H, W, 3] after padding. Image order follows token placeholders.
     segment_ids: Optional [B, T] or [B, C] packing segment ids.
     segment_positions: Optional [B, T] or [B, C] position indices within each
       segment.
@@ -741,6 +747,7 @@ class RLTrainerPayload(TrainerPayload):
   completion_mask: np.ndarray
   advantages: np.ndarray
   completion_attention_mask: np.ndarray | None = None
+  images: np.ndarray | None = None
   segment_ids: np.ndarray | None = None
   segment_positions: np.ndarray | None = None
   ref_per_token_logps: np.ndarray | None = None
@@ -797,6 +804,7 @@ class LogprobsScoringPayload(TrainerPayload):
     routed_experts: Optional MoE expert ids captured during rollout.
     token_mask: Optional [B, P + C] valid attention positions, including real
       EOS tokens and observations excluded from the policy loss.
+    images: Optional prepared image pixels [B, N, H, W, 3].
   """
 
   prompt_ids: np.ndarray
@@ -808,6 +816,7 @@ class LogprobsScoringPayload(TrainerPayload):
   segment_positions: np.ndarray | None = None
   routed_experts: np.ndarray | None = None
   token_mask: np.ndarray | None = None
+  images: np.ndarray | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -956,6 +965,7 @@ class LogprobsRequest(Request):
     token_mask: Optional [B, P + C] valid attention positions for padded
       scoring, independent of the action/loss mask and token-ID values. Use
       packed segment metadata instead for packed sequences.
+    images: Optional prepared image pixels [B, N, H, W, 3].
   """
 
   prompt_tokens: np.ndarray
@@ -968,6 +978,7 @@ class LogprobsRequest(Request):
   segment_positions: np.ndarray | None = None
   routed_experts: np.ndarray | None = None
   token_mask: np.ndarray | None = None
+  images: np.ndarray | None = None
 
 
 ##### Inference DTOs #####

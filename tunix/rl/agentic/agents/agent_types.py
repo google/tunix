@@ -266,6 +266,8 @@ class TrajectoryItem:
     routed_experts_ref: Optional opaque handle referencing worker-staged
       `routed_experts` on a `RolloutWorker` (mutually exclusive with inline
       `routed_experts`).
+    images: Optional prepared image pixels [N, H, W, 3], ordered by
+      placeholder position in the prompt and tool observations.
   """
 
   prompt_id: Hashable = ""
@@ -275,6 +277,7 @@ class TrajectoryItem:
   metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
   _is_valid: bool | None = dataclasses.field(default=None, repr=False)
   routed_experts_ref: common_datatypes.RoutedExpertsRef | None = None
+  images: np.ndarray | None = dataclasses.field(default=None, repr=False)
 
   def __init__(
       self,
@@ -286,6 +289,7 @@ class TrajectoryItem:
       metadata: dict[str, Any] | None = None,
       is_valid: bool | None = None,
       routed_experts_ref: common_datatypes.RoutedExpertsRef | None = None,
+      images: np.ndarray | None = None,
       **kwargs: Any,
   ):
     if is_valid is None and "_is_valid" in kwargs:
@@ -302,6 +306,7 @@ class TrajectoryItem:
         self.metadata[k] = v
     self._is_valid = None if is_valid is None else bool(is_valid)
     self.routed_experts_ref = routed_experts_ref
+    self.images = images
 
   def __setattr__(self, name: str, value: Any) -> None:
     if (
@@ -376,6 +381,7 @@ class TrajectoryItem:
         "traj": traj_dict,
         "metadata": dict(self.metadata),
         "is_valid": bool(self.is_valid),
+        **({"images": self.images} if self.images is not None else {}),
         "routed_experts_ref": (
             dataclasses.asdict(self.routed_experts_ref)
             if self.routed_experts_ref is not None
@@ -412,6 +418,7 @@ class TrajectoryItem:
           "metadata",
           "is_valid",
           "routed_experts_ref",
+          "images",
       ):
         if k not in metadata:
           metadata[k] = v
@@ -423,6 +430,7 @@ class TrajectoryItem:
         metadata=metadata,
         is_valid=data.get("is_valid"),
         routed_experts_ref=routed_experts_ref,
+        images=data.get("images"),
     )
 
 

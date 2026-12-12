@@ -709,6 +709,21 @@ class AutoModelTest(parameterized.TestCase):
     self.assertEqual(args[3], mesh)
     self.assertIsNone(kwargs["dtype"])
 
+  def test_from_pretrained_gemma3_multimodal_hf_enables_vision(self):
+    local_dir = self.create_tempdir().full_path
+    mesh = jax.sharding.Mesh(jax.devices(), ("devices",))
+    with mock.patch.object(
+        automodel, "create_model_from_safe_tensors", autospec=True
+    ) as load:
+      model, resolved_dir = automodel.AutoModel.from_pretrained(
+          "google/gemma-3-4b-it", mesh, model_path=local_dir, multimodal=True
+      )
+    self.assertIs(model, load.return_value)
+    self.assertEqual(resolved_dir, local_dir)
+    self.assertEqual(load.call_args.args[:2], ("gemma-3-4b-it", local_dir))
+    self.assertIsNotNone(load.call_args.args[2].vision_config)
+    self.assertIsNone(automodel.call_model_config("gemma-3-4b-it").vision_config)
+
   @parameterized.named_parameters(
       dict(
           testcase_name="gemma3",

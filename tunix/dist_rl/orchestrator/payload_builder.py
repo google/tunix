@@ -201,6 +201,7 @@ def create_trainer_payloads(
             prompt_mask=np.ones(len(p_arr), dtype=np.float32),
             completion_ids=c_arr,
             completion_mask=act_arr,
+            images=item.images,
             advantages=np.full(len(c_arr), adv_val, dtype=np.float32),
             old_per_token_logps=(
                 _extract_old_logps(item, len(c_arr))

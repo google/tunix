@@ -217,7 +217,7 @@ class GradientAccumulator(nnx.Module):
   def __init__(
       self,
       model: nnx.Module,
-      wrt: type[nnx.Variable],
+      wrt: type[nnx.Variable] | Callable[[tuple[Any, ...], Any], bool],
       *,
       allocate_grads: bool = True,
       accumulator_dtype: DTypeLike = jnp.float32,
@@ -226,7 +226,7 @@ class GradientAccumulator(nnx.Module):
 
     Args:
       model: The model whose state to accumulate gradients for.
-      wrt: The target variable type (e.g., `nnx.Param` or `nnx.LoRAParam`).
+      wrt: A variable type or filter selecting trainable parameters.
       allocate_grads: Whether to allocate an accumulated gradient buffer
         matching the model's parameter structure. When `False` (used on depth-1
         fast paths where accumulation is skipped), an empty dictionary is
@@ -431,6 +431,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     is_managed_externally: Whether the trainer is managed externally.
     training_hooks: The training hooks to use.
     data_hooks: The data hooks to use.
+    trainable_filter: Optional additional filter for trainable parameters.
   """
 
   supports_sequence_packing = True
@@ -446,6 +447,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       weight_sync_worker_factory: Callable[[], Any] | None = None,
       sampler_type: str = "inprocess_vllm",
       rollout_tp_size: int = 1,
+      trainable_filter: Callable[[tuple[Any, ...], Any], bool] | None = None,
   ):
     # TODO(noghabi): Implement sequence packing for SFT and remove this check.
     if (
@@ -460,9 +462,14 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     self.config = training_config
     self._lora_enabled = utils.is_lora_enabled(self.model)
     wrt_target = nnx.LoRAParam if self._lora_enabled else nnx.Param
-    self.optimizer = nnx.Optimizer(self.model, optimizer, wrt=wrt_target)
+    self._wrt = (
+        wrt_target
+        if trainable_filter is None
+        else nnx.All(wrt_target, trainable_filter)
+    )
+    self.optimizer = nnx.Optimizer(self.model, optimizer, wrt=self._wrt)
     self.grad_accumulator = GradientAccumulator(
-        self.model, wrt_target, allocate_grads=not self._is_single_microstep()
+        self.model, self._wrt, allocate_grads=not self._is_single_microstep()
     )
 
     self.loss_fn: Callable[
@@ -660,7 +667,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
 
     grad_fn = nnx.value_and_grad(
         diff_fn,
-        argnums=nnx.DiffState(0, nnx.LoRAParam) if self._lora_enabled else 0,
+        argnums=nnx.DiffState(0, self._wrt),
         has_aux=True,
     )
     (loss_val, aux), grads = grad_fn(model, **inputs)
@@ -1172,9 +1179,8 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     """
     if self.grad_accumulator.persistent:
       return
-    wrt_target = nnx.LoRAParam if self._lora_enabled else nnx.Param
     self.grad_accumulator = GradientAccumulator(
-        self.model, wrt_target, allocate_grads=True
+        self.model, self._wrt, allocate_grads=True
     )
     self.clear_jit_cache()
 

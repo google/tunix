@@ -435,6 +435,8 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
     cache_salt_list = []
 
     for req in requests:
+      if getattr(req, "prepared_images", None) is not None:
+        raise ValueError("Prepared images require the native Gemma 3 sampler.")
       prompt = req.prompt
       if generate_utils.is_token_id_sequence(prompt):
         has_token_prompts = True

@@ -18,7 +18,9 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.models.gemma3 import utils as gemma3_utils
 from tunix.rl import common
+from tunix.rl.inference import inference_worker
 from tunix.sft import utils
 from tunix.tests import test_common as tc
 
@@ -1616,6 +1618,38 @@ class ProcessIdsTokenMaskTest(absltest.TestCase):
           segment_ids=np.ones((1, 4), np.int32),
           segment_positions=np.arange(4)[None],
       )
+
+  def test_vision_logprobs_use_rollout_attention_and_image_inputs(self):
+    class VisionPolicy(nnx.Module):
+
+      def get_attention_mask(self, tokens, *, inputs_mask):
+        return gemma3_utils.get_attention_mask(
+            tokens, inputs_mask=inputs_mask, token_placeholder_id=2
+        )
+
+      def __call__(self, tokens, positions, cache, attention_mask, *, images):
+        del tokens, positions, cache
+        intensity = jnp.mean(images, axis=(1, 2, 3))
+        score = attention_mask.sum(axis=-1) + intensity[:, None]
+        return score[..., None] * jnp.arange(4), None
+
+    # A crop in the tool observation divides the visual block between prompt
+    # and completion. The second zero is an actual EOS/pad-ID collision.
+    prompt = jnp.array([[0, 1, 2]])
+    completion = jnp.array([[2, 0, 3]])
+    inputs_mask = jnp.array([[0, 1, 1, 1, 1, 1]], dtype=bool)
+    images = jnp.ones((1, 1, 1, 3))
+    core = inference_worker.InferenceWorker({"reference": VisionPolicy()})
+    result = core.get_ref_per_token_logps(
+        prompt, completion, 0, 0, token_mask=inputs_mask, images=images
+    )
+    # The first image position sees both image tokens. The last prediction
+    # also sees the real token with the pad ID in its prefix.
+    expected_logits = jnp.array([[4], [4], [5]]) * jnp.arange(4)
+    expected = jax.nn.log_softmax(expected_logits)[
+        jnp.arange(3), jnp.array([2, 0, 3])
+    ]
+    np.testing.assert_allclose(result, expected[None, :], rtol=1e-6, atol=2e-7)
 
   def test_compute_kl_divergence_low_var_kl_extreme_diff_grad(self):
     per_token_logps = jnp.array(

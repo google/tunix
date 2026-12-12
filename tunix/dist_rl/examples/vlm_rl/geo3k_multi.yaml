@@ -1,0 +1,19 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+task_name: "geo3k-multi"
+data_config:
+  path: "/root/datasets/geo3k_imgurl_processed/train.parquet"
+  kind: "geo3k-multi"
+rollout_config:
+  max_prompt_length: 5632
+  temperature: 1.0
+env_kwargs:
+  max_images: 3
+  crop: true
+agentic_grpo_config:
+  max_turns: 3
+dist_training_config:
+  image_batch_shape: [3, 896, 896, 3]
+cluster_config:
+  artifact_root: "artifacts/vlm_rl/geo3k_multi"

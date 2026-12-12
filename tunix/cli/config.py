@@ -1075,6 +1075,10 @@ class HyperParameters:
       model_family = "other"
 
     expected_sources = supported_sources[model_family]
+    if model_family == "gemma3" and model_config.get("kwargs", {}).get(
+        "multimodal", False
+    ) is True:
+      expected_sources = [*expected_sources, "huggingface"]
     if model_source not in expected_sources:
       raise ValueError(
           f"Model '{model_name}' must use source(s) {expected_sources}, but"
