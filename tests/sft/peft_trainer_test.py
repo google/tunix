@@ -440,6 +440,49 @@ class PeftTrainerTest(parameterized.TestCase):
     )
     jax.tree.map_with_path(tc.assert_close, variables, unsharded_variables)
 
+  def test_with_data_leading_dim_factor_forwards_to_shard_input_in_train_and_eval(
+      self,
+  ):
+    config = peft_trainer.TrainingConfig(eval_every_n_steps=1, max_steps=1)
+    model = tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    trainer = peft_trainer.PeftTrainer(
+        model, optax.sgd(1e-3), config
+    ).with_gen_model_input_fn(dummy_gen_model_input_fn)
+
+    with self.assertRaisesRegex(ValueError, 'must be >= 1'):
+      trainer.with_data_leading_dim_factor(0)
+
+    self.assertIs(trainer.with_data_leading_dim_factor(2), trainer)
+    with mock.patch.object(
+        peft_trainer.sharding_utils,
+        'shard_input',
+        autospec=True,
+        side_effect=lambda data, axis, **kw: data,
+    ) as mock_shard_input:
+      trainer.train(self.train_ds[:1], self.eval_ds[:1])
+
+    # Initial eval + 1 train step + step-1 eval.
+    self.assertEqual(mock_shard_input.call_count, 3)
+    for call in mock_shard_input.call_args_list:
+      self.assertEqual(call.kwargs, {'leading_dim_factor': 2})
+
+    # Default factor 1 omits leading_dim_factor.
+    default_model = tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    default_trainer = peft_trainer.PeftTrainer(
+        default_model, optax.sgd(1e-3), config
+    ).with_gen_model_input_fn(dummy_gen_model_input_fn)
+    with mock.patch.object(
+        peft_trainer.sharding_utils,
+        'shard_input',
+        autospec=True,
+        side_effect=lambda data, axis, **kw: data,
+    ) as mock_shard_input_default:
+      default_trainer.train(self.train_ds[:1], self.eval_ds[:1])
+
+    self.assertEqual(mock_shard_input_default.call_count, 3)
+    for call in mock_shard_input_default.call_args_list:
+      self.assertEqual(call.kwargs, {})
+
   def test_custom_loss_fn(self):
     def custom_loss_fn(
         model: nnx.Module,

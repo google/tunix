@@ -19,6 +19,7 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+import numpy as np
 from tunix.perf.experimental import export
 from tunix.perf.experimental import tracer
 from tunix.rl import rl_cluster as rl_engine_lib
@@ -122,7 +123,6 @@ class ExportTest(parameterized.TestCase):
       autospec=True,
   )
   def test_from_cluster_config(self, mock_writer_cls):
-    import numpy as np
     mock_mesh_1 = mock.create_autospec(jax.sharding.Mesh, instance=True)
     mock_mesh_1.devices = np.array([["tpu0", "tpu1"], ["tpu2", "tpu3"]])
 
@@ -132,6 +132,7 @@ class ExportTest(parameterized.TestCase):
     mock_cluster_config = mock.create_autospec(
         rl_engine_lib.ClusterConfig, instance=True
     )
+    mock_cluster_config.host_local_rollout = None
     mock_cluster_config.role_to_mesh = {
         rl_engine_lib.Role.ACTOR: mock_mesh_1,
         rl_engine_lib.Role.ROLLOUT: mock_mesh_2,
@@ -194,6 +195,53 @@ class ExportTest(parameterized.TestCase):
 
     mock_writer_cls.assert_called_once_with("/test/dir", role_to_devices={})
     self.assertIs(exporter._writer, mock_writer_cls.return_value)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="colocated", colocated=True),
+      dict(testcase_name="disaggregated", colocated=False),
+  )
+  @mock.patch.object(
+      export.trace_writer_lib,
+      "PerfettoTraceWriter",
+      autospec=True,
+      spec_set=True,
+  )
+  def test_from_cluster_config_host_local_rollout(
+      self, mock_writer_cls, colocated
+  ):
+    global_rollout = mock.create_autospec(jax.sharding.Mesh, instance=True)
+    global_rollout.devices = np.array([["tpu0", "tpu1"]])
+    local_rollout = mock.create_autospec(jax.sharding.Mesh, instance=True)
+    local_rollout.devices = np.array([["tpu0"]])
+    actor_mesh = mock.create_autospec(jax.sharding.Mesh, instance=True)
+    actor_devices = ["tpu0", "tpu1"] if colocated else ["tpu2", "tpu3"]
+    actor_mesh.devices = np.array([actor_devices])
+
+    cluster_config = mock.create_autospec(
+        rl_engine_lib.ClusterConfig, instance=True
+    )
+    cluster_config.role_to_mesh = {
+        rl_engine_lib.Role.ACTOR: actor_mesh,
+        rl_engine_lib.Role.ROLLOUT: global_rollout,
+    }
+    cluster_config.host_local_rollout = rl_engine_lib.HostLocalRolloutConfig()
+
+    with mock.patch.object(
+        rl_engine_lib,
+        "resolve_host_local_rollout_mesh",
+        return_value=(local_rollout, (1, 1, 1)),
+        autospec=True,
+    ):
+      export.PerfMetricsExport.from_cluster_config(
+          cluster_config,
+          enable_trace_writer=True,
+          trace_dir="/test/dir",
+      )
+
+    mock_writer_cls.assert_called_once_with(
+        "/test/dir",
+        role_to_devices={"actor": actor_devices, "rollout": ["tpu0"]},
+    )
 
 if __name__ == "__main__":
   absltest.main()

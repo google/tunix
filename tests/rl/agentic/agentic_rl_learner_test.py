@@ -50,8 +50,21 @@ class DummyLearner(agentic_rl_learner.AgenticRLLearner):
 
 class AgenticRLLearnerTest(parameterized.TestCase):
 
+  def test_rejects_host_local_rollout(self):
+    rl_engine = mock.Mock()
+    rl_engine.is_host_local_rollout = True
+    with self.assertRaisesRegex(
+        NotImplementedError, "does not yet support host_local_rollout"
+    ):
+      DummyLearner(
+          rl_engine=rl_engine,
+          reward_fns=_dummy_reward_fn,
+          algo_config=agentic_rl_learner.AgenticRLConfig(),
+      )
+
   def test_validate_rollout_config_mismatch_max_tokens(self):
     rl_engine = mock.Mock()
+    rl_engine.is_host_local_rollout = False
     rl_engine.cluster_config = mock.Mock()
     rl_engine.cluster_config.rollout_engine = "generic"
     rollout_config = base_rollout.RolloutConfig(
@@ -79,6 +92,7 @@ class AgenticRLLearnerTest(parameterized.TestCase):
 
   def test_validate_rollout_config_missing_logprobs(self):
     rl_engine = mock.Mock()
+    rl_engine.is_host_local_rollout = False
     rl_engine.cluster_config = mock.Mock()
     rl_engine.cluster_config.rollout_engine = "generic"
     rollout_config = base_rollout.RolloutConfig(
@@ -102,6 +116,7 @@ class AgenticRLLearnerTest(parameterized.TestCase):
 
   def test_validate_rollout_config_dict_mode(self):
     rl_engine = mock.Mock()
+    rl_engine.is_host_local_rollout = False
     rl_engine.cluster_config = mock.Mock()
     rl_engine.cluster_config.rollout_engine = "generic"
     rollout_config_train = base_rollout.RolloutConfig(
@@ -135,6 +150,7 @@ class AgenticRLLearnerTest(parameterized.TestCase):
 
   def test_validate_rollout_config_vllm_missing_server_mode(self):
     rl_engine = mock.Mock()
+    rl_engine.is_host_local_rollout = False
     rl_engine.cluster_config = mock.Mock()
     rl_engine.cluster_config.rollout_engine = "vllm"
     rollout_config = base_rollout.RolloutConfig(
@@ -164,6 +180,7 @@ class AgenticRLLearnerTest(parameterized.TestCase):
   def test_train_batch_size_mismatch_raises_error(self):
     with mock.patch.object(rl_utils, "is_sharing_weights", return_value=False):
       rl_engine = mock.Mock()
+      rl_engine.is_host_local_rollout = False
       rl_engine.cluster_config = mock.Mock()
       rl_engine.cluster_config.role_to_mesh = {
           rl_engine_lib.Role.ACTOR: mock.Mock(),
@@ -204,6 +221,7 @@ class AgenticRLLearnerTest(parameterized.TestCase):
   ):
     with mock.patch.object(rl_utils, "is_sharing_weights", return_value=False):
       rl_engine = mock.Mock()
+      rl_engine.is_host_local_rollout = False
       rl_engine.cluster_config.role_to_mesh = {
           rl_engine_lib.Role.ACTOR: mock.Mock(),
           rl_engine_lib.Role.ROLLOUT: mock.Mock(),
@@ -237,6 +255,7 @@ class AgenticRLLearnerTest(parameterized.TestCase):
   def test_train_with_packing_executes_end_to_end(self):
     with mock.patch.object(rl_utils, "is_sharing_weights", return_value=False):
       rl_engine = mock.Mock()
+      rl_engine.is_host_local_rollout = False
       rl_engine.cluster_config = mock.Mock()
       mesh = mock.Mock()
       mesh.shape = {"fsdp": 1, "dp": 1}
@@ -339,6 +358,7 @@ class AgenticRLLearnerTest(parameterized.TestCase):
               devices.reshape(mesh_shape), ("fsdp", "tp")
           )
           rl_engine = mock.Mock()
+          rl_engine.is_host_local_rollout = False
           rl_engine.cluster_config.role_to_mesh = {
               rl_engine_lib.Role.ACTOR: actor_mesh,
               rl_engine_lib.Role.ROLLOUT: actor_mesh,
@@ -414,6 +434,7 @@ class ExactTokenContinuityConfigTest(absltest.TestCase):
       )
       setattr(config, option, value)
       engine = types.SimpleNamespace(
+          is_host_local_rollout=False,
           rollout=types.SimpleNamespace(),
           tokenizer=object(),
           cluster_config=types.SimpleNamespace(

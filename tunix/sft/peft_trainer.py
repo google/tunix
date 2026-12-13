@@ -457,12 +457,34 @@ class PeftTrainer:
     self.data_hooks = None
     self._jit_cache = set()
     self._mini_batch_size = None
+    self._data_leading_dim_factor = 1
 
   def with_training_hooks(self, training_hooks: hooks.TrainingHooks):
     self.training_hooks = training_hooks
 
   def with_data_hooks(self, data_hooks: hooks.DataHooks):
     self.data_hooks = data_hooks
+
+  def with_data_leading_dim_factor(self, factor: int):
+    """Sets `leading_dim_factor` passed to `sharding_utils.shard_input`.
+
+    Under multi-process per-host data loading, each process supplies its own
+    distinct rows, so `factor` should equal `jax.process_count()` to prevent
+    `shard_input` from silently replicating process-local leaves.
+
+    Args:
+      factor: Positive integer multiplier applied to the leading batch dimension
+        when sharding inputs.
+
+    Returns:
+      `self` for method chaining.
+    """
+    if factor < 1:
+      raise ValueError(
+          f"data_leading_dim_factor must be >= 1, got {factor}."
+      )
+    self._data_leading_dim_factor = factor
+    return self
 
   def clear_jit_cache(self):
     """Clears the JIT cache of the train and eval step functions.
@@ -976,8 +998,13 @@ class PeftTrainer:
           break
 
         train_example = self._prepare_inputs(train_example)
+        shard_kwargs = (
+            {"leading_dim_factor": self._data_leading_dim_factor}
+            if self._data_leading_dim_factor > 1
+            else {}
+        )
         train_example = sharding_utils.shard_input(
-            train_example, self.config.data_sharding_axis
+            train_example, self.config.data_sharding_axis, **shard_kwargs
         )
 
         self._throttler.wait_for_next()
@@ -1203,8 +1230,13 @@ class PeftTrainer:
         if eval_example is None:
           break
         eval_example = self._prepare_inputs(eval_example)
+        shard_kwargs = (
+            {"leading_dim_factor": self._data_leading_dim_factor}
+            if self._data_leading_dim_factor > 1
+            else {}
+        )
         eval_example = sharding_utils.shard_input(
-            eval_example, self.config.data_sharding_axis
+            eval_example, self.config.data_sharding_axis, **shard_kwargs
         )
         if self.training_hooks:
           self.training_hooks.on_eval_step_start(self)

@@ -175,6 +175,15 @@ class PPOLearner(rl_learner.RLLearner[PPOConfig]):
         "vf_clipfrac": common.mean_of_means,
     })
 
+  def _init_per_host_learner(self, train_ds, eval_ds):
+    if self.rl_engine.is_host_local_rollout:
+      raise NotImplementedError(
+          "PPOLearner does not yet support the per-host learner"
+          " (host_local_rollout): compute_gae_advantages whitens advantages"
+          " over process-local rows only."
+      )
+    return super()._init_per_host_learner(train_ds, eval_ds)
+
   def _generate_and_compute_advantage(
       self,
       training_input: TrainingInputT,
