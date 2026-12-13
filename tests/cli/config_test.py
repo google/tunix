@@ -586,6 +586,26 @@ class ConfigTest(parameterized.TestCase):
           error_regex="Invalid 'shape' key in 'mesh' configuration",
       ),
       dict(
+          testcase_name="shape_unclosed_paren",
+          raw_keys={
+              "model_config": {
+                  "mesh": {"shape": "(2, 4", "axis_names": "('a', 'b')"}
+              }
+          },
+          mock_num_devices=8,
+          error_regex="Invalid 'shape' key in 'mesh' configuration",
+      ),
+      dict(
+          testcase_name="axis_names_unclosed_paren",
+          raw_keys={
+              "model_config": {
+                  "mesh": {"shape": "(2, 4)", "axis_names": "('a', 'b'"}
+              }
+          },
+          mock_num_devices=8,
+          error_regex="Invalid 'axis_names' key in 'mesh' configuration",
+      ),
+      dict(
           testcase_name="shape_not_tuple",
           raw_keys={
               "model_config": {

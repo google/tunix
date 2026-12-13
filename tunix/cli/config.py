@@ -1210,14 +1210,14 @@ class HyperParameters:
 
     try:
       axis_shapes = ast.literal_eval(shape)
-    except ValueError as e:
+    except (ValueError, SyntaxError) as e:
       raise ValueError(
           "Invalid 'shape' key in 'mesh' configuration:"
           f" {mesh_config.get('shape')}"
       ) from e
     try:
       axis_names = ast.literal_eval(names)
-    except ValueError as e:
+    except (ValueError, SyntaxError) as e:
       raise ValueError(
           "Invalid 'axis_names' key in 'mesh' configuration:"
           f" {mesh_config.get('axis_names')}"
