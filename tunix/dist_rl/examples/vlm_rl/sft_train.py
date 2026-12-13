@@ -285,7 +285,7 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
   tx = create_sft_optimizer(cfg)
   with mesh:
     optimizer = nnx.Optimizer(model, tx, wrt=trainable_filter)
-    grad_accumulator = peft_trainer_v2.GradAccumulator(
+    grad_accumulator = peft_trainer_v2.GradientAccumulator(
         model,
         trainable_filter,
         allocate_grads=grad_accum_steps > 1,
@@ -352,7 +352,7 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
   @nnx.jit
   def _fwd_bwd_accum(
       model_in: nnx.Module,
-      grad_acc: peft_trainer_v2.GradAccumulator,
+      grad_acc: peft_trainer_v2.GradientAccumulator,
       batch: sft.VlmSftBatch,
   ) -> tuple[jax.Array, dict[str, jax.Array]]:
     (loss, aux), grads = nnx.value_and_grad(
@@ -373,7 +373,7 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
   def _apply_grads(
       model_in: nnx.Module,
       opt_in: nnx.Optimizer,
-      grad_acc: peft_trainer_v2.GradAccumulator,
+      grad_acc: peft_trainer_v2.GradientAccumulator,
   ) -> jax.Array:
     grads = grad_acc.get()
     gnorm = optax.global_norm(

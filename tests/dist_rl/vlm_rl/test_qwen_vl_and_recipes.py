@@ -714,12 +714,17 @@ def test_qwen_sft_batch_loss_and_frozen_vision_tower():
   sft_cfg = sft_train.load_sft_config(overrides=["max_steps=4", "learning_rate=1e-2"])
   tx = sft_train.create_sft_optimizer(sft_cfg)
   opt = nnx.Optimizer(model, tx, wrt=trainable_filter)
+  grad_acc = sft_train.peft_trainer_v2.GradientAccumulator(
+      model, trainable_filter, allocate_grads=True, accumulator_dtype=jnp.float32
+  )
   (loss, aux), grads = nnx.value_and_grad(
       sft.vlm_sft_loss_fn,
       argnums=nnx.DiffState(0, trainable_filter),
       has_aux=True,
-  )(model, batch, pad_id=0, eos_id=2)
-  opt.update(model, grads)
+  )(model, batch, pad_id=0, eos_id=2, chunk_size=32)
+  grad_acc.add(grads)
+  opt.update(model, grad_acc.get())
+  grad_acc.reset()
   assert np.isfinite(float(loss)) and float(aux["num_loss_tokens"]) > 0
 
   # Vision tower MUST remain 100% frozen while LLM weights update!
