@@ -54,6 +54,7 @@ from tunix.dist_rl.examples.vlm_rl import native
 from tunix.dist_rl.examples.vlm_rl import sft
 from tunix.dist_rl.examples.vlm_rl.tasks import data
 from tunix.dist_rl.launch.nodes import trainer as trainer_node
+from tunix.dist_rl.train import peft_trainer_v2
 from tunix.generate import gemma3_vision_tokenizer
 from tunix.models import automodel
 from tunix.models.gemma3 import vision as gemma3_vision
@@ -74,6 +75,7 @@ class VlmSftConfig:
   remat_config: str = "decoder"
   use_flash_attention: bool = True
   flash_attention_block_size: int = 512
+  logits_chunk_size: int = 512
   mesh_shape: tuple[int, int] = (1, 4)
 
   wandb_project: str = ""
@@ -283,6 +285,12 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
   tx = create_sft_optimizer(cfg)
   with mesh:
     optimizer = nnx.Optimizer(model, tx, wrt=trainable_filter)
+    grad_accumulator = peft_trainer_v2.GradAccumulator(
+        model,
+        trainable_filter,
+        allocate_grads=grad_accum_steps > 1,
+        accumulator_dtype=jnp.float32,
+    )
 
   ckpt_mgr = None
   if cfg.save_interval_steps > 0 and cfg.checkpoint_dir:
@@ -342,30 +350,47 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
     )
 
   @nnx.jit
-  def _fwd_bwd(
-      model_in: nnx.Module, batch: sft.VlmSftBatch
-  ) -> tuple[jax.Array, dict[str, jax.Array], Any]:
+  def _fwd_bwd_accum(
+      model_in: nnx.Module,
+      grad_acc: peft_trainer_v2.GradAccumulator,
+      batch: sft.VlmSftBatch,
+  ) -> tuple[jax.Array, dict[str, jax.Array]]:
     (loss, aux), grads = nnx.value_and_grad(
         sft.vlm_sft_loss_fn,
         argnums=nnx.DiffState(0, trainable_filter),
         has_aux=True,
-    )(model_in, batch, pad_id=pad_id, eos_id=eos_id)
-    return loss, aux, grads
+    )(
+        model_in,
+        batch,
+        pad_id=pad_id,
+        eos_id=eos_id,
+        chunk_size=cfg.logits_chunk_size,
+    )
+    grad_acc.add(grads)
+    return loss, aux
 
   @nnx.jit
   def _apply_grads(
-      model_in: nnx.Module, opt_in: nnx.Optimizer, grads: Any
+      model_in: nnx.Module,
+      opt_in: nnx.Optimizer,
+      grad_acc: peft_trainer_v2.GradAccumulator,
   ) -> jax.Array:
+    grads = grad_acc.get()
     gnorm = optax.global_norm(
         jax.tree_util.tree_map(lambda x: x.astype(jnp.float32), grads)
     )
     opt_in.update(model_in, grads)
+    grad_acc.reset()
     return gnorm
 
   @nnx.jit
   def _eval_loss(model_in: nnx.Module, batch: sft.VlmSftBatch) -> jax.Array:
     loss, _ = sft.vlm_sft_loss_fn(
-        model_in, batch, pad_id=pad_id, eos_id=eos_id
+        model_in,
+        batch,
+        pad_id=pad_id,
+        eos_id=eos_id,
+        chunk_size=cfg.logits_chunk_size,
     )
     return loss
 
@@ -380,7 +405,6 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
     with mesh:
       for step in range(1, cfg.max_steps + 1):
         t0 = time.perf_counter()
-        acc_grads = None
         step_loss_sum = 0.0
         step_tokens = 0.0
         for _ in range(grad_accum_steps):
@@ -392,22 +416,14 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
             batch_tasks.append(train_tasks[order[cursor]])
             cursor += 1
           batch = _make_batch(batch_tasks)
-          loss, aux, grads = _fwd_bwd(model, batch)
+          loss, aux = _fwd_bwd_accum(model, grad_accumulator, batch)
           step_loss_sum += float(jax.device_get(loss))
           step_tokens += float(jax.device_get(aux["num_loss_tokens"]))
-          if acc_grads is None:
-            acc_grads = grads
-          else:
-            acc_grads = jax.tree_util.tree_map(jnp.add, acc_grads, grads)
 
-        if grad_accum_steps > 1:
-          inv = jnp.asarray(1.0 / grad_accum_steps, dtype=jnp.float32)
-          acc_grads = jax.tree_util.tree_map(
-              lambda g: (g.astype(jnp.float32) * inv).astype(g.dtype),
-              acc_grads,
-          )
         lr_val = float(lr_schedule(step - 1))
-        gnorm = float(jax.device_get(_apply_grads(model, optimizer, acc_grads)))
+        gnorm = float(
+            jax.device_get(_apply_grads(model, optimizer, grad_accumulator))
+        )
         mean_loss = step_loss_sum / grad_accum_steps
         losses.append(mean_loss)
         dt = time.perf_counter() - t0

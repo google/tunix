@@ -265,6 +265,7 @@ def vlm_sft_loss_fn(
     batch: VlmSftBatch,
     pad_id: int = 0,
     eos_id: int = 1,
+    chunk_size: int = 0,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
   """Assistant-only cross-entropy loss for Gemma 3, Qwen3-VL, or Qwen3.5."""
   graphdef, state = nnx.split(model)
@@ -301,6 +302,7 @@ def vlm_sft_loss_fn(
           else jnp.asarray(batch.mrope_positions, dtype=jnp.int32)
       ),
       stop_gradient=False,
+      chunk_size=chunk_size,
       token_mask=tmask,
   )
   target_mask = lmask[:, 1:]
