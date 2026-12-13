@@ -426,6 +426,7 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
       max_frames: int = 448,
       min_pixels: int = 65536,
       max_pixels: int = 16777216,
+      fixed_image_size: int | None = None,
       total_pixels: int = 14680064,
       feature_cache_dir: str | None = None,
       vllm_video_single_placeholder: bool = False,
@@ -462,6 +463,9 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
     self.max_frames = int(max_frames)
     self.min_pixels = int(min_pixels)
     self.max_pixels = int(max_pixels)
+    self.fixed_image_size = (
+        int(fixed_image_size) if fixed_image_size is not None else None
+    )
     self.total_pixels = int(total_pixels)
     self.feature_cache_dir = feature_cache_dir
     self.vllm_video_single_placeholder = bool(vllm_video_single_placeholder)
@@ -483,6 +487,33 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
     self._video_timestamps: list[float] = []
     self._crop_env: geo3k.Geo3kCropEnvironment | None = None
     self._vision_tower_jit: Any = None
+
+  def _prepare_pil_image(self, im: Image.Image) -> Image.Image:
+    """Normalizes a PIL image so vLLM and JAX share identical patch grids."""
+    im = im.convert("RGB")
+    factor = self.processor.patch_size * self.processor.spatial_merge_size
+    if self.fixed_image_size is not None:
+      target = max(factor, (self.fixed_image_size // factor) * factor)
+      w, h = im.size
+      if (w, h) == (target, target):
+        return im
+      scale = float(target) / float(max(w, h))
+      new_w = max(1, int(round(w * scale)))
+      new_h = max(1, int(round(h * scale)))
+      resized = im.resize((new_w, new_h), Image.Resampling.BICUBIC)
+      canvas = Image.new("RGB", (target, target), (255, 255, 255))
+      canvas.paste(resized, ((target - new_w) // 2, (target - new_h) // 2))
+      return canvas
+    h_bar, w_bar = qwen_vl_proc.smart_resize(
+        im.height,
+        im.width,
+        factor=factor,
+        min_pixels=self.min_pixels,
+        max_pixels=self.max_pixels,
+    )
+    if (im.height, im.width) != (h_bar, w_bar):
+      im = im.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
+    return im
 
   def _qwen_image_block(self, grid_thw: np.ndarray) -> str:
     t, h, w = [int(x) for x in np.asarray(grid_thw).reshape(-1)[:3]]
@@ -532,20 +563,10 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
         return prompt_text.replace("<video>", video_str, 1)
       return video_str + prompt_text
 
-    factor = self.processor.patch_size * self.processor.spatial_merge_size
-    pil_images = []
-    for src in self.vision_task.images:
-      im = data.open_image(src).convert("RGB")
-      h_bar, w_bar = qwen_vl_proc.smart_resize(
-          im.height,
-          im.width,
-          factor=factor,
-          min_pixels=self.min_pixels,
-          max_pixels=self.max_pixels,
-      )
-      if (im.height, im.width) != (h_bar, w_bar):
-        im = im.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
-      pil_images.append(im)
+    pil_images = [
+        self._prepare_pil_image(data.open_image(src))
+        for src in self.vision_task.images
+    ]
     if not 0 < len(pil_images) <= self.max_images:
       raise ValueError("GEO3K images exceed the configured max_images limit.")
     self._pil_images = pil_images
@@ -759,17 +780,7 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
                 done=False,
                 info={},
             )
-          crop_im = observation.image.convert("RGB")
-          factor = self.processor.patch_size * self.processor.spatial_merge_size
-          h_bar, w_bar = qwen_vl_proc.smart_resize(
-              crop_im.height,
-              crop_im.width,
-              factor=factor,
-              min_pixels=self.min_pixels,
-              max_pixels=self.max_pixels,
-          )
-          if (crop_im.height, crop_im.width) != (h_bar, w_bar):
-            crop_im = crop_im.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
+          crop_im = self._prepare_pil_image(observation.image)
           pv, grid = self.processor.process_images([crop_im])
           self._pil_images.append(crop_im)
           self._image_pvs.append(pv)
