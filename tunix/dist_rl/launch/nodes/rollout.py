@@ -693,6 +693,10 @@ def _vllm_passthrough_kwargs(
   if _is_multimodal_rollout(hp):
     kwargs.setdefault("language_model_only", False)
     kwargs.setdefault("disable_chunked_mm_input", True)
+    # Enable TPU MMEncoderJITManager for multimodal vision towers (e.g.,
+    # Qwen3-VL / Qwen3.5) so vision encoding runs as a cached XLA JIT program
+    # instead of op-by-op eager TorchAX (~1000x faster per batch on TPU).
+    kwargs.setdefault("compilation_config", {"cudagraph_mm_encoder": True})
   kwargs.update(_vllm_engine_kwargs(hp))
   return kwargs
 
