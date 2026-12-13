@@ -74,6 +74,7 @@ def _health_item(
     status=datatypes.TrajectoryStatus.SUCCEEDED,
     num_turns=None,
     turn_lengths=None,
+    conversation_masks=None,
     window=None,
     received_time_s=None,
     worker_id="rollout-0",
@@ -92,6 +93,8 @@ def _health_item(
     ] * num_turns
   if turn_lengths is not None:
     traj["assistant_turn_lengths"] = list(turn_lengths)
+  if conversation_masks is not None:
+    traj["conversation_masks"] = list(conversation_masks)
   if env_time is not None:
     traj["env_time"] = env_time
   if reward_time is not None:
@@ -137,6 +140,7 @@ class RolloutFactsTest(absltest.TestCase):
     self.assertEqual(facts.status, "MAX_CONTEXT_LIMIT_REACHED")
     self.assertEqual(facts.num_turns, 2)
     self.assertEqual(facts.turn_lengths, [5, 57344])
+    self.assertEqual(facts.completion_tokens, 57349)
     self.assertEqual(facts.task_name, "gsm8k")
     self.assertEqual(
         facts.window,
@@ -153,8 +157,15 @@ class RolloutFactsTest(absltest.TestCase):
 
     self.assertIsNone(facts.num_turns)
     self.assertIsNone(facts.turn_lengths)
+    self.assertIsNone(facts.completion_tokens)
     self.assertIsNone(facts.window)
     self.assertEqual(facts.task_name, "")
+
+  def test_completion_tokens_falls_back_to_conversation_masks(self):
+    facts = step_telemetry.RolloutFacts.of(
+        _health_item(0, conversation_masks=[1, 1, 0, 1, 0])
+    )
+    self.assertEqual(facts.completion_tokens, 3)
 
   def test_rollout_without_status_raises(self):
     # `critique_stage` stamps every scored rollout's status, so a missing one
@@ -534,6 +545,352 @@ class AggregateTrainerDataWaitTest(absltest.TestCase):
             "perf/trainer_data_wait_intra_step": 1.0,
             "perf/trainer_data_wait_max": 2.0,
         },
+    )
+
+
+class TrainerUtilizationMetricsTest(absltest.TestCase):
+  """Covers `trainer_utilization_metrics`."""
+
+  def test_normal_step_computes_all_trainer_metrics(self):
+    metrics = step_telemetry.trainer_utilization_metrics(
+        step_time_sec=20.0,
+        trainer_data_wait_time=4.0,
+        weight_sync_time=2.0,
+        valid_tokens=7000.0,
+        padding_ratio=0.25,
+    )
+
+    # busy_time_sec = 20 - 4 - 2 = 14s; utilization = 0.7; idle = 0.2.
+    self.assertAlmostEqual(metrics["efficiency/trainer/busy_time_sec"], 14.0)
+    self.assertAlmostEqual(metrics["efficiency/trainer/utilization"], 0.7)
+    self.assertAlmostEqual(metrics["efficiency/trainer/idle_frac"], 0.2)
+    self.assertAlmostEqual(
+        metrics["efficiency/trainer/effective_utilization"], 0.7 * 0.75
+    )
+    self.assertAlmostEqual(
+        metrics["perf/trainer/throughput_tokens_per_sec"], 350.0
+    )
+    self.assertAlmostEqual(metrics["perf/trainer/busy_tokens_per_sec"], 500.0)
+
+  def test_zero_step_time_returns_empty(self):
+    self.assertEqual(
+        step_telemetry.trainer_utilization_metrics(
+            step_time_sec=0.0,
+            trainer_data_wait_time=1.0,
+            weight_sync_time=0.5,
+            valid_tokens=1000.0,
+            padding_ratio=0.1,
+        ),
+        {},
+    )
+    self.assertEqual(
+        step_telemetry.trainer_utilization_metrics(
+            step_time_sec=-1.0,
+            trainer_data_wait_time=0.0,
+            valid_tokens=1000.0,
+        ),
+        {},
+    )
+
+  def test_missing_waits_emits_only_step_throughput(self):
+    metrics = step_telemetry.trainer_utilization_metrics(
+        step_time_sec=10.0,
+        trainer_data_wait_time=None,
+        weight_sync_time=1.0,
+        valid_tokens=2000.0,
+        padding_ratio=0.2,
+    )
+
+    self.assertEqual(
+        metrics,
+        {"perf/trainer/throughput_tokens_per_sec": 200.0},
+    )
+
+  def test_missing_padding_omits_token_and_effective_metrics(self):
+    metrics = step_telemetry.trainer_utilization_metrics(
+        step_time_sec=10.0,
+        trainer_data_wait_time=2.0,
+        weight_sync_time=1.0,
+        valid_tokens=None,
+        padding_ratio=None,
+    )
+
+    self.assertEqual(
+        set(metrics),
+        {
+            "efficiency/trainer/busy_time_sec",
+            "efficiency/trainer/utilization",
+            "efficiency/trainer/idle_frac",
+        },
+    )
+    self.assertAlmostEqual(metrics["efficiency/trainer/busy_time_sec"], 7.0)
+    self.assertAlmostEqual(metrics["efficiency/trainer/utilization"], 0.7)
+    self.assertAlmostEqual(metrics["efficiency/trainer/idle_frac"], 0.2)
+
+  def test_clamps_zero_busy_time_and_idle_frac(self):
+    metrics = step_telemetry.trainer_utilization_metrics(
+        step_time_sec=10.0,
+        trainer_data_wait_time=12.0,
+        weight_sync_time=1.0,
+        valid_tokens=500.0,
+        padding_ratio=0.1,
+    )
+
+    self.assertEqual(metrics["efficiency/trainer/busy_time_sec"], 0.0)
+    self.assertEqual(metrics["efficiency/trainer/utilization"], 0.0)
+    self.assertEqual(metrics["efficiency/trainer/idle_frac"], 1.0)
+    self.assertEqual(metrics["efficiency/trainer/effective_utilization"], 0.0)
+    self.assertAlmostEqual(
+        metrics["perf/trainer/throughput_tokens_per_sec"], 50.0
+    )
+    self.assertNotIn("perf/trainer/busy_tokens_per_sec", metrics)
+
+  def test_zero_wait_and_zero_padding(self):
+    metrics = step_telemetry.trainer_utilization_metrics(
+        step_time_sec=10.0,
+        trainer_data_wait_time=0.0,
+        weight_sync_time=0.0,
+        valid_tokens=1000.0,
+        padding_ratio=0.0,
+    )
+
+    self.assertAlmostEqual(metrics["efficiency/trainer/busy_time_sec"], 10.0)
+    self.assertAlmostEqual(metrics["efficiency/trainer/utilization"], 1.0)
+    self.assertAlmostEqual(metrics["efficiency/trainer/idle_frac"], 0.0)
+    self.assertAlmostEqual(
+        metrics["efficiency/trainer/effective_utilization"], 1.0
+    )
+    self.assertAlmostEqual(metrics["perf/trainer/busy_tokens_per_sec"], 100.0)
+
+
+class RolloutUtilizationMetricsTest(absltest.TestCase):
+  """Covers `RolloutWorkTotals` and `rollout_utilization_metrics`."""
+
+  def test_normal_step_with_engine_replica_count(self):
+    facts = _facts(
+        _health_item(
+            0,
+            turn_lengths=[100, 200],
+            window=(0.0, 12.0),
+            worker_id="w0",
+            execution_time_s=10.0,
+            env_time={
+                "reset_latency": 0.5,
+                "step_latency": [1.5],
+                "close_latency": 0.0,
+            },
+        ),
+        _health_item(
+            1,
+            turn_lengths=[300],
+            window=(0.0, 22.0),
+            worker_id="w0",
+            execution_time_s=20.0,
+            env_time={
+                "reset_latency": 1.0,
+                "step_latency": [2.0, 1.0],
+                "close_latency": 0.0,
+            },
+        ),
+    )
+
+    # Engine reports 4 active replicas even though only w0 appeared in lineage.
+    metrics = step_telemetry.rollout_utilization_metrics(
+        facts=facts,
+        step_time_sec=10.0,
+        num_rollouts=2,
+        filtered_trajectories_count=0,
+        active_rollout_replicas=4,
+    )
+
+    self.assertAlmostEqual(metrics["perf/rollout/gen_tokens_per_sec"], 60.0)
+    self.assertAlmostEqual(
+        metrics["perf/rollout/gen_tokens_per_sec_per_replica"], 15.0
+    )
+    self.assertAlmostEqual(
+        metrics["efficiency/rollout/kept_trajectory_frac"], 1.0
+    )
+    # env_time = 2 + 4 = 6s; execution = 10 + 20 = 30s -> 0.2.
+    self.assertAlmostEqual(metrics["efficiency/rollout/env_time_frac"], 0.2)
+    # Little's Law: 30 / (10 * 4) = 0.75.
+    self.assertAlmostEqual(
+        metrics["efficiency/rollout/avg_active_episodes_per_replica"], 0.75
+    )
+
+  def test_includes_filtered_and_tied_dropped_totals_with_worker_id_fallback(
+      self,
+  ):
+    kept = _facts(
+        _health_item(
+            0,
+            turn_lengths=[100],
+            window=(0.0, 10.0),
+            worker_id="w0",
+            execution_time_s=8.0,
+            env_time={
+                "reset_latency": 1.0,
+                "step_latency": [1.0],
+                "close_latency": 0.0,
+            },
+        ),
+    )
+    filtered_group = [
+        _health_item(
+            0,
+            prompt_id="p_filt",
+            conversation_masks=[1, 1, 1, 0],  # 3 tokens
+            window=(0.0, 5.0),
+            worker_id="w1",
+            execution_time_s=4.0,
+            env_time={
+                "reset_latency": 0.5,
+                "step_latency": [0.5],
+                "close_latency": 0.0,
+            },
+        ),
+    ]
+    tied_dropped = step_telemetry.RolloutWorkTotals()
+    tied_dropped.add_items([
+        _health_item(
+            0,
+            prompt_id="p_tied",
+            turn_lengths=[47, 50],  # 97 tokens
+            window=(0.0, 10.0),
+            worker_id="w2",
+            execution_time_s=8.0,
+            env_time={
+                "reset_latency": 1.0,
+                "step_latency": [2.0],
+                "close_latency": 0.0,
+            },
+        ),
+        _health_item(
+            1,
+            prompt_id="p_tied",
+            turn_lengths=[200],
+            window=(0.0, 20.0),
+            worker_id="w2",
+            execution_time_s=10.0,
+            env_time={
+                "reset_latency": 1.0,
+                "step_latency": [3.0],
+                "close_latency": 0.0,
+            },
+        ),
+    ])
+
+    # Totals: tokens = 100 + 3 + 97 + 200 = 400; exec = 8 + 4 + 8 + 10 = 30s;
+    # env = 2 + 1 + 3 + 4 = 10s; distinct workers = {w0, w1, w2} -> 3 replicas.
+    metrics = step_telemetry.rollout_utilization_metrics(
+        facts=kept,
+        step_time_sec=10.0,
+        num_rollouts=1,
+        filtered_trajectories_count=3,
+        filtered_groups=[filtered_group],
+        tied_dropped_totals=tied_dropped,
+        active_rollout_replicas=None,
+    )
+
+    self.assertAlmostEqual(metrics["perf/rollout/gen_tokens_per_sec"], 40.0)
+    self.assertAlmostEqual(
+        metrics["perf/rollout/gen_tokens_per_sec_per_replica"], 40.0 / 3.0
+    )
+    self.assertAlmostEqual(
+        metrics["efficiency/rollout/kept_trajectory_frac"], 0.25
+    )
+    self.assertAlmostEqual(
+        metrics["efficiency/rollout/env_time_frac"], 10.0 / 30.0
+    )
+    self.assertAlmostEqual(
+        metrics["efficiency/rollout/avg_active_episodes_per_replica"], 1.0
+    )
+
+  def test_omits_metrics_when_lineage_env_time_or_replicas_missing(self):
+    facts = _facts(_health_item(0, turn_lengths=[50]))
+
+    metrics = step_telemetry.rollout_utilization_metrics(
+        facts=facts,
+        step_time_sec=5.0,
+        num_rollouts=1,
+        filtered_trajectories_count=0,
+        active_rollout_replicas=0,
+    )
+
+    self.assertEqual(
+        metrics,
+        {
+            "efficiency/rollout/kept_trajectory_frac": 1.0,
+            "perf/rollout/gen_tokens_per_sec": 10.0,
+        },
+    )
+
+  def test_zero_step_time_omits_rate_metrics_but_keeps_ratios(self):
+    facts = _facts(
+        _health_item(
+            0,
+            turn_lengths=[100],
+            window=(0.0, 10.0),
+            worker_id="w0",
+            execution_time_s=10.0,
+            env_time={
+                "reset_latency": 1.0,
+                "step_latency": [1.0],
+                "close_latency": 0.0,
+            },
+        )
+    )
+
+    metrics = step_telemetry.rollout_utilization_metrics(
+        facts=facts,
+        step_time_sec=0.0,
+        num_rollouts=1,
+        filtered_trajectories_count=1,
+        active_rollout_replicas=2,
+    )
+
+    self.assertEqual(
+        metrics,
+        {
+            "efficiency/rollout/kept_trajectory_frac": 0.5,
+            "efficiency/rollout/env_time_frac": 0.2,
+        },
+    )
+
+  def test_empty_step_returns_empty(self):
+    self.assertEqual(
+        step_telemetry.rollout_utilization_metrics(
+            facts=[],
+            step_time_sec=10.0,
+            num_rollouts=0,
+            filtered_trajectories_count=0,
+        ),
+        {},
+    )
+
+  def test_fallback_kept_completion_tokens_used_only_when_facts_lack_tokens(
+      self,
+  ):
+    no_token_facts = _facts(_health_item(0))
+    metrics = step_telemetry.rollout_utilization_metrics(
+        facts=no_token_facts,
+        step_time_sec=2.0,
+        num_rollouts=1,
+        filtered_trajectories_count=0,
+        fallback_kept_completion_tokens=40,
+    )
+    self.assertAlmostEqual(metrics["perf/rollout/gen_tokens_per_sec"], 20.0)
+
+    # When kept facts carry explicit turn_lengths, fallback is ignored.
+    with_token_facts = _facts(_health_item(0, turn_lengths=[10]))
+    metrics_explicit = step_telemetry.rollout_utilization_metrics(
+        facts=with_token_facts,
+        step_time_sec=2.0,
+        num_rollouts=1,
+        filtered_trajectories_count=0,
+        fallback_kept_completion_tokens=40,
+    )
+    self.assertAlmostEqual(
+        metrics_explicit["perf/rollout/gen_tokens_per_sec"], 5.0
     )
 
 

@@ -65,6 +65,11 @@ class AbstractRLEngine(Protocol):
     """Metadata mapping from the most recent checkpoint restoration, if any."""
     ...
 
+  @property
+  def active_rollout_workers(self) -> int:
+    """Number of currently active rollout workers registered with the engine."""
+    ...
+
   async def dispatch_rollout_requests(
       self,
       requests: Sequence[datatypes.RolloutRequest],
@@ -255,9 +260,9 @@ class AbstractRLEngine(Protocol):
       policy_version: Optional explicit target policy version.
       min_retained_policy_version: Optional zombie-eviction floor forwarded to
         rollout workers during `post_weight_sync`.
-      source_prepared: Set once the trainer has staged its weights and may
-        train again while the rest of the sync runs. The sync fails if its
-        transport would read the trainer's live weights after that.
+      source_prepared: Set once the trainer has staged its weights and may train
+        again while the rest of the sync runs. The sync fails if its transport
+        would read the trainer's live weights after that.
       **kwargs: Additional engine-specific sync options.
 
     Returns:
