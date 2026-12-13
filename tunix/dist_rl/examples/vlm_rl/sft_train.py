@@ -72,7 +72,13 @@ class VlmSftConfig:
   dtype: str = "bfloat16"
   load_dtype: str = "bfloat16"
   remat_config: str = "decoder"
+  use_flash_attention: bool = True
+  flash_attention_block_size: int = 512
   mesh_shape: tuple[int, int] = (1, 4)
+
+  wandb_project: str = ""
+  wandb_entity: str = ""
+  wandb_run_name: str = ""
 
   train_path: str = "/root/datasets/geo3k_imgurl/train.parquet"
   eval_path: str = ""
@@ -137,17 +143,22 @@ def load_sft_config(
   return VlmSftConfig(**raw)
 
 
-def create_sft_optimizer(cfg: VlmSftConfig) -> optax.GradientTransformation:
-  """Builds Miles' exact SFT optimizer (AdamW + cosine decay + 10% warmup)."""
+def create_sft_schedule(cfg: VlmSftConfig) -> optax.Schedule:
+  """Builds Miles' exact SFT LR schedule (cosine decay + 10% warmup)."""
   warmup_steps = max(1, int(math.ceil(cfg.max_steps * cfg.warmup_ratio)))
   decay_steps = max(warmup_steps + 1, cfg.max_steps)
-  schedule = optax.warmup_cosine_decay_schedule(
+  return optax.warmup_cosine_decay_schedule(
       init_value=cfg.learning_rate / float(warmup_steps),
       peak_value=cfg.learning_rate,
       warmup_steps=warmup_steps,
       decay_steps=decay_steps,
       end_value=cfg.min_learning_rate,
   )
+
+
+def create_sft_optimizer(cfg: VlmSftConfig) -> optax.GradientTransformation:
+  """Builds Miles' exact SFT optimizer (AdamW + cosine decay + 10% warmup)."""
+  schedule = create_sft_schedule(cfg)
   return optax.chain(
       optax.clip_by_global_norm(cfg.grad_clip_norm),
       optax.adamw(
@@ -199,6 +210,12 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
 
   model_dir = _resolve_model_dir(cfg)
   source = automodel.ModelSource(cfg.model_source)
+  use_fa = (
+      cfg.use_flash_attention
+      and jax.default_backend() != "cpu"
+      and cfg.flash_attention_block_size > 0
+      and cfg.max_seq_len % cfg.flash_attention_block_size == 0
+  )
   with mesh:
     model, _ = automodel.AutoModel.from_pretrained(
         model_id=cfg.model_name,
@@ -208,6 +225,8 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
         dtype=cfg.dtype,
         load_dtype=cfg.load_dtype,
         remat_config=cfg.remat_config,
+        use_flash_attention=use_fa,
+        flash_attention_block_size=cfg.flash_attention_block_size,
         multimodal=True,
     )
 
@@ -242,7 +261,8 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
         model.vision_encoder,
     )
     feature_cache = qwen_vl_proc.VisionFeatureCache(
-        cache_dir=cfg.feature_cache_dir or None
+        max_entries=4096,
+        cache_dir=cfg.feature_cache_dir or None,
     )
 
   train_tasks = data.load_geo3k(cfg.train_path, limit=cfg.limit)
@@ -258,19 +278,45 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
   )
 
   trainable_filter = nnx.All(nnx.Param, trainer_node._multimodal_language_param)  # pylint: disable=protected-access
+  lr_schedule = create_sft_schedule(cfg)
   tx = create_sft_optimizer(cfg)
   with mesh:
     optimizer = nnx.Optimizer(model, tx, wrt=trainable_filter)
 
   ckpt_mgr = None
   if cfg.save_interval_steps > 0 and cfg.checkpoint_dir:
-    Path(cfg.checkpoint_dir).mkdir(parents=True, exist_ok=True)
+    if "://" in cfg.checkpoint_dir:
+      ckpt_root = cfg.checkpoint_dir
+    else:
+      Path(cfg.checkpoint_dir).mkdir(parents=True, exist_ok=True)
+      ckpt_root = os.path.abspath(cfg.checkpoint_dir)
     ckpt_mgr = checkpoint_manager.CheckpointManager(
-        root_directory=os.path.abspath(cfg.checkpoint_dir),
+        root_directory=ckpt_root,
         options=ocp.CheckpointManagerOptions(
             save_interval_steps=cfg.save_interval_steps, max_to_keep=2
         ),
     )
+
+  wb_run = None
+  if (
+      jax.process_index() == 0
+      and os.environ.get("WANDB_MODE", "").lower() != "disabled"
+      and (os.environ.get("WANDB_API_KEY") or cfg.wandb_project)
+  ):
+    try:
+      import wandb  # pylint: disable=g-import-not-at-top
+
+      wb_run = wandb.init(
+          project=cfg.wandb_project
+          or os.environ.get("WANDB_PROJECT", "tunix-vlm-sft"),
+          entity=cfg.wandb_entity or os.environ.get("WANDB_ENTITY") or None,
+          name=cfg.wandb_run_name or os.environ.get("WANDB_RUN_NAME") or None,
+          config=dataclasses.asdict(cfg),
+      )
+      logging.info("W&B run initialized: %s", getattr(wb_run, "url", wb_run))
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      logging.warning("W&B initialization skipped: %s", exc)
+      wb_run = None
 
   def _make_batch(batch_tasks: list[data.VisionTask]) -> sft.VlmSftBatch:
     if is_gemma3:
@@ -328,68 +374,88 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
   losses: list[float] = []
   eval_losses: list[float] = []
 
-  with mesh:
-    for step in range(1, cfg.max_steps + 1):
-      t0 = time.perf_counter()
-      acc_grads = None
-      step_loss_sum = 0.0
-      step_tokens = 0.0
-      for _ in range(grad_accum_steps):
-        batch_tasks: list[data.VisionTask] = []
-        for _ in range(cfg.micro_batch_size):
-          if cursor >= len(order):
-            rng.shuffle(order)
-            cursor = 0
-          batch_tasks.append(train_tasks[order[cursor]])
-          cursor += 1
-        batch = _make_batch(batch_tasks)
-        loss, aux, grads = _fwd_bwd(model, batch)
-        step_loss_sum += float(jax.device_get(loss))
-        step_tokens += float(jax.device_get(aux["num_loss_tokens"]))
-        if acc_grads is None:
-          acc_grads = grads
-        else:
-          acc_grads = jax.tree_util.tree_map(jnp.add, acc_grads, grads)
+  try:
+    with mesh:
+      for step in range(1, cfg.max_steps + 1):
+        t0 = time.perf_counter()
+        acc_grads = None
+        step_loss_sum = 0.0
+        step_tokens = 0.0
+        for _ in range(grad_accum_steps):
+          batch_tasks: list[data.VisionTask] = []
+          for _ in range(cfg.micro_batch_size):
+            if cursor >= len(order):
+              rng.shuffle(order)
+              cursor = 0
+            batch_tasks.append(train_tasks[order[cursor]])
+            cursor += 1
+          batch = _make_batch(batch_tasks)
+          loss, aux, grads = _fwd_bwd(model, batch)
+          step_loss_sum += float(jax.device_get(loss))
+          step_tokens += float(jax.device_get(aux["num_loss_tokens"]))
+          if acc_grads is None:
+            acc_grads = grads
+          else:
+            acc_grads = jax.tree_util.tree_map(jnp.add, acc_grads, grads)
 
-      if grad_accum_steps > 1:
-        inv = jnp.asarray(1.0 / grad_accum_steps, dtype=jnp.float32)
-        acc_grads = jax.tree_util.tree_map(
-            lambda g: (g.astype(jnp.float32) * inv).astype(g.dtype), acc_grads
+        if grad_accum_steps > 1:
+          inv = jnp.asarray(1.0 / grad_accum_steps, dtype=jnp.float32)
+          acc_grads = jax.tree_util.tree_map(
+              lambda g: (g.astype(jnp.float32) * inv).astype(g.dtype),
+              acc_grads,
+          )
+        lr_val = float(lr_schedule(step - 1))
+        gnorm = float(jax.device_get(_apply_grads(model, optimizer, acc_grads)))
+        mean_loss = step_loss_sum / grad_accum_steps
+        losses.append(mean_loss)
+        dt = time.perf_counter() - t0
+        logging.info(
+            "SFT step %d/%d - loss=%.4f grad_norm=%.4f lr=%.3e"
+            " loss_tokens=%.0f dt=%.2fs",
+            step,
+            cfg.max_steps,
+            mean_loss,
+            gnorm,
+            lr_val,
+            step_tokens,
+            dt,
         )
-      gnorm = float(jax.device_get(_apply_grads(model, optimizer, acc_grads)))
-      mean_loss = step_loss_sum / grad_accum_steps
-      losses.append(mean_loss)
-      dt = time.perf_counter() - t0
-      logging.info(
-          "SFT step %d/%d - loss=%.4f grad_norm=%.4f loss_tokens=%.0f dt=%.2fs",
-          step,
-          cfg.max_steps,
-          mean_loss,
-          gnorm,
-          step_tokens,
-          dt,
-      )
-      if ckpt_mgr is not None and step % cfg.save_interval_steps == 0:
-        ckpt_mgr.save(step, model, optimizer, force=True)
+        metrics_to_log: dict[str, float] = {
+            "train/loss": mean_loss,
+            "train/grad_norm": gnorm,
+            "train/lr": lr_val,
+            "train/loss_tokens": step_tokens,
+            "train/step_time_s": dt,
+        }
+        if ckpt_mgr is not None and step % cfg.save_interval_steps == 0:
+          ckpt_mgr.save(step, model, optimizer, force=True)
 
-      if (
-          eval_tasks
-          and cfg.eval_every_n_steps > 0
-          and step % cfg.eval_every_n_steps == 0
-      ):
-        e_losses = []
-        for i in range(0, len(eval_tasks), cfg.micro_batch_size):
-          eb = eval_tasks[i : i + cfg.micro_batch_size]
-          if len(eb) < cfg.micro_batch_size:
-            break
-          e_losses.append(float(jax.device_get(_eval_loss(model, _make_batch(eb)))))
-        if e_losses:
-          ev = float(np.mean(e_losses))
-          eval_losses.append(ev)
-          logging.info("SFT eval step %d - eval_loss=%.4f", step, ev)
+        if (
+            eval_tasks
+            and cfg.eval_every_n_steps > 0
+            and step % cfg.eval_every_n_steps == 0
+        ):
+          e_losses = []
+          for i in range(0, len(eval_tasks), cfg.micro_batch_size):
+            eb = eval_tasks[i : i + cfg.micro_batch_size]
+            if len(eb) < cfg.micro_batch_size:
+              break
+            e_losses.append(
+                float(jax.device_get(_eval_loss(model, _make_batch(eb))))
+            )
+          if e_losses:
+            ev = float(np.mean(e_losses))
+            eval_losses.append(ev)
+            metrics_to_log["eval/loss"] = ev
+            logging.info("SFT eval step %d - eval_loss=%.4f", step, ev)
 
-  if ckpt_mgr is not None:
-    ckpt_mgr.close()
+        if wb_run is not None:
+          wb_run.log(metrics_to_log, step=step)
+  finally:
+    if ckpt_mgr is not None:
+      ckpt_mgr.close()
+    if wb_run is not None:
+      wb_run.finish()
 
   return {
       "steps": len(losses),

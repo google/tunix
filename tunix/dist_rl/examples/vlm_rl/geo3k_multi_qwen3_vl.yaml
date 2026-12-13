@@ -12,7 +12,7 @@ tokenizer_config:
 task_name: "geo3k-multi"
 data_config:
   path: "/root/datasets/geo3k_imgurl_processed/train.parquet"
-  eval_path: null
+  eval_path: "/root/datasets/geo3k_imgurl_processed/test.parquet"
   kind: "geo3k-multi"
 
 rollout_config:

@@ -292,6 +292,7 @@ class VisionEnv(base_environment.BaseTaskEnv):
 
 
 _QWEN_VISION_CACHE_LOCK = threading.Lock()
+_QWEN_ENCODE_LOCKS: dict[str, threading.Lock] = {}
 _QWEN_VISION_TOWERS: dict[str, tuple[qwen_vl_vision.Qwen3VisionTower, Any]] = {}
 _QWEN_FEATURE_CACHES: dict[str, qwen_vl_proc.VisionFeatureCache] = {}
 _QWEN_PROCESSORS: dict[str, qwen_vl_proc.QwenVLMediaProcessor] = {}
@@ -339,9 +340,9 @@ def _get_qwen_processor(
         pp_cfg = json.loads(open(pp_path, encoding="utf-8").read())
         size_cfg = pp_cfg.get("size") or {}
         if "shortest_edge" in size_cfg:
-          eff_min = int(size_cfg["shortest_edge"])
+          eff_min = max(eff_min, int(size_cfg["shortest_edge"]))
         if "longest_edge" in size_cfg:
-          eff_max = int(size_cfg["longest_edge"])
+          eff_max = min(eff_max, int(size_cfg["longest_edge"]))
       try:
         from transformers import AutoProcessor  # pylint: disable=g-import-not-at-top
 
@@ -364,7 +365,7 @@ def _get_qwen_processor(
 
 
 def _get_qwen_feature_cache(
-    cache_dir: str | None, max_entries: int = 1024
+    cache_dir: str | None, max_entries: int = 4096
 ) -> qwen_vl_proc.VisionFeatureCache:
   key = f"{cache_dir or ''}|{max_entries}"
   with _QWEN_VISION_CACHE_LOCK:
@@ -625,14 +626,21 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
       if cached is not None:
         vis_i, ds_i = cached
       else:
-        if use_cpu_device:
-          with jax.default_device(jax.devices("cpu")[0]):
-            vis_i, ds_i = tower.encode_patches(pv, grid, jit_fn=jit_fn)
-        else:
-          vis_i, ds_i = tower.encode_patches(pv, grid, jit_fn=jit_fn)
-        vis_i = np.asarray(vis_i, dtype=np.float32)
-        ds_i = [np.asarray(d, dtype=np.float32) for d in ds_i]
-        self.feature_cache.put(cache_key, vis_i, ds_i)
+        with _QWEN_VISION_CACHE_LOCK:
+          key_lock = _QWEN_ENCODE_LOCKS.setdefault(cache_key, threading.Lock())
+        with key_lock:
+          cached = self.feature_cache.get(cache_key)
+          if cached is not None:
+            vis_i, ds_i = cached
+          else:
+            if use_cpu_device:
+              with jax.default_device(jax.devices("cpu")[0]):
+                vis_i, ds_i = tower.encode_patches(pv, grid, jit_fn=jit_fn)
+            else:
+              vis_i, ds_i = tower.encode_patches(pv, grid, jit_fn=jit_fn)
+            vis_i = np.asarray(vis_i, dtype=np.float32)
+            ds_i = [np.asarray(d, dtype=np.float32) for d in ds_i]
+            self.feature_cache.put(cache_key, vis_i, ds_i)
       vis_chunks.append(vis_i)
       if ds_i:
         if not ds_chunks:
