@@ -176,7 +176,7 @@ def _resolve_device_host_keys(devices: Sequence[Any]) -> List[Any]:
   Single-controller Pathways IFRT TPU devices expose `logical_task_id` as a
   structured device attribute while reporting `process_index == 0`, so
   checking it directly avoids relying solely on `mesh.device_host_key`'s
-  `repr()` parsing (which is gated on `_is_pathways_backend_used()`).
+  `repr()` parsing (which is gated on `is_pathways_backend_used()`).
 
   Args:
     devices: Sequence of JAX device objects to group by physical host.
@@ -480,7 +480,7 @@ def _use_ffi_transport() -> bool:
   for env_key in ("RAIDEN_USE_FFI", "USE_RAIDEN_FFI"):
     if env_key in os.environ and os.environ[env_key].strip():
       return env_utils.parse_env_bool(env_key, strict=True)
-  return mesh.topology._is_pathways_backend_used()  # pylint: disable=protected-access
+  return mesh.topology.is_pathways_backend_used()
 
 
 class _PatchLayerInfo(Protocol):

@@ -16,7 +16,7 @@
 import functools
 import inspect
 import types
-from typing import Any, Iterable, Mapping, Sequence, TypeAlias
+from typing import Any, ClassVar, Iterable, Mapping, Sequence, TypeAlias
 
 from absl import logging
 import flax
@@ -26,7 +26,6 @@ from jax import numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
 from tunix.common import datatypes
-from tunix.perf import metrics_reduction
 from tunix.rl.common import packing
 from tunix.rl.common import sharded_logps_head
 from tunix.sft import utils
@@ -791,6 +790,8 @@ class PearsonMetric(utils.WeightedMetric):
   or `(M, 3)` when stacked across `M` microbatches) and `(count, mean_x,
   mean_y)` into `denominator` (shape `(3,)` or `(M, 3)`).
   """
+
+  cross_process_weighted_kind: ClassVar[str] = "pearson"
 
   def _stats_2d(self, xp: Any, dtype: Any = None) -> tuple[Any, Any]:
     raw_sum = xp.asarray(self.unreduced_sum, dtype=dtype)
@@ -2033,11 +2034,9 @@ def global_weighted_mean(values: Iterable[utils.WeightedMetric]) -> float:
   return utils.weighted_metric_mean(values)
 
 
-# Registered so that multi-controller jobs can reduce these metrics across
-# processes (`tunix.perf.metrics_reduction`).
-metrics_reduction.register_reducer("global_weighted_mean", global_weighted_mean)
-metrics_reduction.register_reducer("mean_of_means", mean_of_means)
-metrics_reduction.register_weighted_metric_type("pearson", PearsonMetric)
+# Cross-process reduction tags read by `tunix.perf.metrics_reduction`.
+setattr(global_weighted_mean, "cross_process_kind", "global_weighted_mean")
+setattr(mean_of_means, "cross_process_kind", "mean_of_means")
 
 
 # Single source of truth for all `rollout_corr/*` metrics and their canonical

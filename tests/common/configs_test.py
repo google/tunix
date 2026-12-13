@@ -717,6 +717,11 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
       ("float_ep", dict(expert_parallel_size=2.0), "expert_parallel_size"),
       ("device_order", dict(device_order="snake"), "device_order must be"),
       (
+          "ici_ring_with_dp",
+          dict(data_parallel_size=2, device_order="ici_ring"),
+          "device_order='ici_ring' requires data_parallel_size == 1",
+      ),
+      (
           "barrier",
           dict(pre_reshard_barrier="yes"),
           "pre_reshard_barrier must be a bool",

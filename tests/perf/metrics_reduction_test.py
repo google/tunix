@@ -15,11 +15,9 @@
 """Tests for `tunix.perf.metrics_reduction`."""
 
 import ast
-import importlib
 import importlib.util
 import inspect
 import pickle
-import sys
 import threading
 from unittest import mock
 
@@ -34,7 +32,6 @@ from tunix.perf import metrics_reduction
 from tunix.rl.common import train_common as common
 from tunix.sft import utils as sft_utils
 
-# ML frameworks that `tunix.perf.metrics` does not import.
 _ML_FRAMEWORKS = (
     "jax",
     "flax",
@@ -45,49 +42,27 @@ _ML_FRAMEWORKS = (
     "pathwaysutils",
     "tpu_sync",
 )
-# The Tunix packages above `tunix.perf`. They register their own reducers.
 _TRAINER_PACKAGES = ("tunix.sft", "tunix.rl")
-# A module that registers a reducer and a weighted metric type on import.
-_REGISTERING_MODULE = """
-from tunix.perf import metrics_reduction
-
-
-def reducer(values):
-  return max(values)
-
-
-class Metric:
-  pass
-
-
-metrics_reduction.register_reducer("reimported", reducer)
-metrics_reduction.register_weighted_metric_type("reimported", Metric)
-"""
 
 
 class _Processes:
-  """Simulates JAX processes, one thread each, for a collective under test.
-
-  The fake `process_allgather` blocks until every simulated process passed
-  its array, then returns all of them stacked in process order, like the real
-  collective.
-  """
+  """Simulates JAX processes, one thread each, for a collective under test."""
 
   def __init__(self, num_processes: int, timeout: float = 60):
     self.num_processes = num_processes
-    self.gathered = []  # (process, array) of every process_allgather call.
+    self.gathered = []
     self._barrier = threading.Barrier(num_processes, timeout=timeout)
     self._inputs = [None] * num_processes
     self._local = threading.local()
 
   def _allgather(self, x, tiled=False):
-    x = np.asarray(x)
+    x = np.asarray(jax.device_put(x))
     index = self._local.index
     self.gathered.append((index, x))
     self._inputs[index] = x
     self._barrier.wait()
     out = np.concatenate(self._inputs) if tiled else np.stack(self._inputs)
-    self._barrier.wait()  # Nobody overwrites an input before all read it.
+    self._barrier.wait()
     return out
 
   def reduce(self, per_process):
@@ -122,18 +97,7 @@ class _Processes:
     return results
 
   def reduce_errors(self, per_process):
-    """Runs `reduce_metrics_across_processes` and returns each process's error.
-
-    Does not abort the barrier on exceptions, so a process that crashes before
-    reaching `process_allgather` would cause healthy peers to hit the barrier
-    timeout (`threading.BrokenBarrierError`).
-
-    Args:
-      per_process: Per-process buffered metrics mappings, one per process.
-
-    Returns:
-      List of raised exceptions (or None) indexed by process.
-    """
+    """Runs `reduce_metrics_across_processes` and returns each process's error."""
     assert len(per_process) == self.num_processes
     errors: list[BaseException | None] = [None] * self.num_processes
 
@@ -184,8 +148,18 @@ def _pearson(x, y):
   )
 
 
-class _MaxRatio:
-  """A weighted metric type with a custom reduction: the largest ratio."""
+class _StructuralWeighted:
+  """Structural WeightedMetricLike without `.compute()`."""
+
+  def __init__(self, unreduced_sum, denominator, eps=None, min_denom=None):
+    self.unreduced_sum = unreduced_sum
+    self.denominator = denominator
+    self.eps = eps
+    self.min_denom = min_denom
+
+
+class _CustomWeighted:
+  """A weighted metric with a custom `reduce` classmethod (not Pearson)."""
 
   def __init__(self, unreduced_sum, denominator, eps=None, min_denom=None):
     self.unreduced_sum = unreduced_sum
@@ -200,39 +174,86 @@ class _MaxRatio:
 
 class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
 
-  def setUp(self):
-    super().setUp()
-    self.enter_context(mock.patch.dict(metrics_reduction._REDUCERS))
-    self.enter_context(mock.patch.dict(metrics_reduction._WEIGHTED_TYPES))
-
   @parameterized.parameters(
-      np.mean, np.min, np.max, np.sum, np.std, np.nanmean, np.nanstd
+      np.mean,
+      np.min,
+      np.max,
+      np.sum,
+      np.std,
+      np.nanmean,
+      np.nansum,
+      np.nanmin,
+      np.nanmax,
+      np.nanstd,
   )
   def test_per_example_values_of_uneven_and_empty_shards(self, op):
-    # Process 0 has no valid items (empty array), the others differ in size.
     shards = [np.array([]), np.array([1.0, 3.0]), np.array([2.0, 6.0, 7.0])]
     results = _Processes(3).reduce([{"m": ([shard], op)} for shard in shards])
+    expected = float(op(np.concatenate(shards)))
     for result in results:
-      self.assertIs(result["m"][1], op)
-      self.assertAlmostEqual(_apply(*result["m"]), op(np.concatenate(shards)))
+      self.assertAlmostEqual(_apply(*result["m"]), expected)
 
-  def test_equal_shapes_keep_the_buffered_structure(self):
-    results = _Processes(2).reduce(
-        [{"m": ([1.0, 2.0], np.mean)}, {"m": ([4.0, 5.0], np.mean)}]
-    )
+  @parameterized.parameters(
+      (np.nanmean, 3.0),
+      (np.nansum, 9.0),
+      (np.nanmin, 1.0),
+      (np.nanmax, 6.0),
+  )
+  def test_nan_aware_reducers_ignore_nans(self, op, expected):
+    shards = [
+        np.array([np.nan]),
+        np.array([1.0, np.nan, 2.0]),
+        np.array([6.0]),
+    ]
+    results = _Processes(3).reduce([{"m": ([shard], op)} for shard in shards])
     for result in results:
-      self.assertEqual(result["m"][0], [1.0, 2.0, 4.0, 5.0])
+      self.assertAlmostEqual(_apply(*result["m"]), expected)
+
+  @parameterized.parameters(np.mean, np.sum, np.min, np.max, np.std)
+  def test_non_nan_reducers_propagate_nans(self, op):
+    shards = [np.array([1.0, np.nan]), np.array([2.0, 3.0])]
+    results = _Processes(2).reduce([{"m": ([shard], op)} for shard in shards])
+    for result in results:
+      self.assertTrue(np.isnan(_apply(*result["m"])))
+
+  def test_std_stability_large_mean_and_large_count_under_x64_false(self):
+    # Large mean (~1e9) and count > 2**24 would lose precision in float32.
+    # Verify float64 packing via uint32 stays lossless even with x64 disabled.
+    with jax.enable_x64(False):
+      self.assertFalse(jax.config.jax_enable_x64)
+      mean0 = 1e9 + 1.0
+      mean1 = 1e9 + 3.0
+      n0 = float(2**25 + 1)
+      n1 = float(2**25 + 3)
+      table0 = np.array([[n0, n0 * mean0, mean0, 10.0, mean0, mean0]])
+      table1 = np.array([[n1, n1 * mean1, mean1, 20.0, mean1, mean1]])
+      rows = np.concatenate([table0, table1], axis=0)
+      expected_std = metrics_reduction._combine_scalar(rows, "std")
+
+      # End-to-end through _allgather_float64 on 1 process (real JAX path).
+      gathered = metrics_reduction._allgather_float64(table0)
+      np.testing.assert_array_equal(gathered[0], table0)
+
+      # End-to-end through reduce_metrics_across_processes with large means.
+      x0 = np.array([1e9 + 1.0, 1e9 + 2.0], dtype=np.float64)
+      x1 = np.array([1e9 + 4.0, 1e9 + 5.0, 1e9 + 6.0], dtype=np.float64)
+      results = _Processes(2).reduce(
+          [{"m": ([x0], np.std)}, {"m": ([x1], np.std)}]
+      )
+      expected = float(np.std(np.concatenate([x0, x1])))
+      for result in results:
+        self.assertAlmostEqual(_apply(*result["m"]), expected, places=9)
+      self.assertAlmostEqual(expected_std, 1.0, places=5)
 
   def test_metric_only_some_processes_buffered_is_returned_everywhere(self):
-    # Process 0 knows the reducer by its registered name only.
     results = _Processes(3).reduce([
-        {},
-        {"m": ([np.array([3.0, 5.0])], np.sum)},
-        {"m": ([np.array([4.0])], np.sum)},
+        {"z": ([1.0], np.sum)},
+        {"m": ([np.array([3.0, 5.0])], np.sum), "z": ([2.0], np.sum)},
+        {"z": ([3.0], np.sum), "m": ([np.array([4.0])], np.sum)},
     ])
     for result in results:
-      self.assertIs(result["m"][1], np.sum)
       self.assertEqual(_apply(*result["m"]), 12.0)
+      self.assertEqual(_apply(*result["z"]), 6.0)
 
   def test_results_are_global_metrics_and_equal_on_every_process(self):
     rng = np.random.default_rng(0)
@@ -243,8 +264,7 @@ class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
     results = _Processes(2).reduce(per_process)
     for result in results:
       self.assertIsInstance(result, metrics_reduction.GlobalMetrics)
-    got = [np.asarray(result["m"][0][0]).tobytes() for result in results]
-    self.assertEqual(got[0], got[1])
+    self.assertEqual(_apply(*results[0]["m"]), _apply(*results[1]["m"]))
 
   def test_per_call_scalar_mean_becomes_a_mean_of_process_means(self):
     # A data-dependent number of valid items: 1 on process 0, 3 on process 1.
@@ -268,7 +288,6 @@ class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
     self.assertEqual(_apply(*results[0]["m"]), global_mean)
 
   def test_weighted_metric_keeps_real_denominators(self):
-    # Process 0 has no valid tokens (denominator 0).
     shards = [
         sft_utils.WeightedMetric(jnp.float32(0.0), jnp.float32(0.0)),
         sft_utils.WeightedMetric(jnp.float32(6.0), jnp.float32(2.0)),
@@ -278,55 +297,243 @@ class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
         [{"m": ([s], common.global_weighted_mean)} for s in shards]
     )
     for result in results:
-      values, op = result["m"]
-      self.assertIs(op, common.global_weighted_mean)
-      self.assertTrue(
-          all(type(v) is sft_utils.WeightedMetric for v in values)  # pylint: disable=unidiomatic-typecheck
-      )
-      self.assertAlmostEqual(_apply(values, op), 36.0 / 6.0)
+      self.assertAlmostEqual(_apply(*result["m"]), 36.0 / 6.0)
 
   def test_weighted_metric_bounds_travel_with_the_values(self):
+    clamped_shards = [
+        sft_utils.WeightedMetric(
+            np.float32(6.0), np.float32(2.0), eps=0.5, min_denom=10.0
+        ),
+        sft_utils.WeightedMetric(
+            np.float32(30.0), np.float32(4.0), eps=0.5, min_denom=10.0
+        ),
+    ]
+    results = _Processes(2).reduce(
+        [{"m": ([s], sft_utils.weighted_metric_mean)} for s in clamped_shards]
+    )
+    # Summed denom = 6.0, + eps(0.5) = 6.5, clamped to min_denom(10.0).
+    for result in results:
+      self.assertAlmostEqual(_apply(*result["m"]), 36.0 / 10.0)
+
+    eps_only_shards = [
+        sft_utils.WeightedMetric(
+            np.float32(6.0), np.float32(2.0), eps=0.5, min_denom=None
+        ),
+        sft_utils.WeightedMetric(
+            np.float32(30.0), np.float32(4.0), eps=0.5, min_denom=None
+        ),
+    ]
+    eps_results = _Processes(2).reduce(
+        [{"m": ([s], sft_utils.weighted_metric_mean)} for s in eps_only_shards]
+    )
+    # Summed denom = 6.0, + eps(0.5) = 6.5 (unclamped).
+    for result in eps_results:
+      self.assertAlmostEqual(_apply(*result["m"]), 36.0 / 6.5)
+
+  def test_weighted_metric_empty_buffer_on_some_or_all_processes(self):
+    shard = sft_utils.WeightedMetric(np.float32(12.0), np.float32(4.0))
+    results = _Processes(2).reduce([
+        {"m": ([], sft_utils.weighted_metric_mean)},
+        {"m": ([shard], sft_utils.weighted_metric_mean)},
+    ])
+    for result in results:
+      self.assertAlmostEqual(_apply(*result["m"]), 3.0)
+
+    all_empty = _Processes(2).reduce([
+        {"m": ([], sft_utils.weighted_metric_mean)},
+        {"m": ([], sft_utils.weighted_metric_mean)},
+    ])
+    for result in all_empty:
+      self.assertEqual(_apply(*result["m"]), 0.0)
+
+  def test_weighted_metric_mixed_bounds_raises_value_error(self):
     shards = [
         sft_utils.WeightedMetric(np.float32(6.0), np.float32(2.0)),
         sft_utils.WeightedMetric(
             np.float32(30.0), np.float32(4.0), eps=0.5, min_denom=1.0
         ),
     ]
-    results = _Processes(2).reduce(
-        [{"m": ([s], sft_utils.weighted_metric_mean)} for s in shards]
-    )
-    values, op = results[0]["m"]
-    self.assertEqual(
-        [(v.eps, v.min_denom) for v in values], [(None, None), (0.5, 1.0)]
-    )
-    # Mixed bounds fail in the reducer, as they would on one process.
     with self.assertRaisesRegex(ValueError, "consistent denominator bounds"):
-      op(values)
+      _Processes(2).reduce(
+          [{"m": ([s], sft_utils.weighted_metric_mean)} for s in shards]
+      )
 
   def test_pearson_metric_of_the_union(self):
     rng = np.random.default_rng(0)
     x = rng.normal(size=9).astype(np.float32)
     y = (0.5 * x + rng.normal(size=9)).astype(np.float32)
-    # Process 0 has no valid tokens; the others hold 4 and 5 of them.
-    shards = [_pearson(x[:0], y[:0]), _pearson(x[:4], y[:4])]
-    shards.append(_pearson(x[4:], y[4:]))
+    shards = [
+        _pearson(x[:0], y[:0]),
+        _pearson(x[:4], y[:4]),
+        _pearson(x[4:], y[4:]),
+    ]
     results = _Processes(3).reduce(
         [{"m": ([s], sft_utils.weighted_metric_mean)} for s in shards]
     )
-    values, _ = results[0]["m"]
-    self.assertTrue(all(type(v) is common.PearsonMetric for v in values))  # pylint: disable=unidiomatic-typecheck
-    self.assertAlmostEqual(
-        _apply(*results[0]["m"]), np.corrcoef(x, y)[0, 1], places=5
+    for result in results:
+      self.assertAlmostEqual(
+          _apply(*result["m"]), np.corrcoef(x, y)[0, 1], places=5
+      )
+
+  def test_combine_pearson_rows_preserves_exact_combined_means(self):
+    x0 = np.array([10.0, 12.0, 14.0], dtype=np.float64)
+    y0 = np.array([20.0, 25.0, 30.0], dtype=np.float64)
+    x1 = np.array([100.0, 104.0], dtype=np.float64)
+    y1 = np.array([200.0, 210.0], dtype=np.float64)
+    m0, m1 = _pearson(x0, y0), _pearson(x1, y1)
+    rows = np.stack([
+        np.concatenate(
+            [np.asarray(m.unreduced_sum), np.asarray(m.denominator)]
+        ).astype(np.float64)
+        for m in (m0, m1)
+    ])
+    combined = metrics_reduction._combine_pearson_rows(rows)
+    self.assertAlmostEqual(combined[4], np.concatenate([x0, x1]).mean())
+    self.assertAlmostEqual(combined[5], np.concatenate([y0, y1]).mean())
+
+  def test_pearson_metric_subclass_is_reduced_as_pearson(self):
+    class _PearsonSubclass(common.PearsonMetric):
+      pass
+
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=8).astype(np.float32)
+    y = (0.7 * x + rng.normal(size=8)).astype(np.float32)
+    p0, p1 = _pearson(x[:4], y[:4]), _pearson(x[4:], y[4:])
+    shards = [
+        _PearsonSubclass(p.unreduced_sum, p.denominator, min_denom=p.min_denom)
+        for p in (p0, p1)
+    ]
+    results = _Processes(2).reduce(
+        [{"m": ([s], sft_utils.weighted_metric_mean)} for s in shards]
+    )
+    for result in results:
+      self.assertAlmostEqual(
+          _apply(*result["m"]), np.corrcoef(x, y)[0, 1], places=5
+      )
+
+  def test_mixed_pearson_and_scalar_weighted_in_one_process_is_dropped(self):
+    x = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    y = np.array([2.0, 4.0, 6.0], dtype=np.float32)
+    mixed = [
+        _pearson(x, y),
+        sft_utils.WeightedMetric(
+            np.float32(3.0), np.float32(1.0), min_denom=1e-12
+        ),
+    ]
+    with self.assertLogs(level="WARNING") as logs:
+      results = _Processes(2).reduce([
+          {"m": (mixed, sft_utils.weighted_metric_mean)},
+          {"m": ([_pearson(x, y)], sft_utils.weighted_metric_mean)},
+      ])
+    for result in results:
+      self.assertNotIn("m", result)
+    self.assertIn(
+        "could not be sent from process(es) [0]", "\n".join(logs.output)
     )
 
-  def test_jax_and_bfloat16_values_keep_their_dtype(self):
+  def test_mean_of_means_reduces_weighted_and_scalar_items(self):
+    per_process = [
+        {
+            "m": (
+                [
+                    sft_utils.WeightedMetric(
+                        jnp.float32(2.0), jnp.float32(2.0)
+                    ),
+                    sft_utils.WeightedMetric(
+                        jnp.float32(9.0), jnp.float32(3.0)
+                    ),
+                ],
+                common.mean_of_means,
+            )
+        },
+        {
+            "m": (
+                [sft_utils.WeightedMetric(jnp.float32(20.0), jnp.float32(4.0))],
+                common.mean_of_means,
+            )
+        },
+    ]
+    with mock.patch.object(
+        sft_utils.WeightedMetric,
+        "compute",
+        side_effect=AssertionError("unexpected device compute()"),
+    ):
+      results = _Processes(2).reduce(per_process)
+    # Per-item means are 1.0, 3.0, 5.0 -> mean_of_means = 3.0.
+    for result in results:
+      self.assertAlmostEqual(_apply(*result["m"]), 3.0)
+
+  def test_mean_of_means_supports_structural_weighted_metric_without_compute(
+      self,
+  ):
+    per_process = [
+        {
+            "m": (
+                [
+                    _StructuralWeighted(
+                        np.float32(3.0), np.float32(1.0), eps=0.5
+                    ),
+                    4.0,
+                ],
+                common.mean_of_means,
+            )
+        },
+        {
+            "m": (
+                [
+                    _StructuralWeighted(
+                        np.float32(12.0), np.float32(1.0), min_denom=2.0
+                    )
+                ],
+                common.mean_of_means,
+            )
+        },
+    ]
+    results = _Processes(2).reduce(per_process)
+    # Per-item values: 3.0 / 1.5 = 2.0, 4.0, and 12.0 / 2.0 = 6.0 -> mean 4.0.
+    for result in results:
+      self.assertAlmostEqual(_apply(*result["m"]), 4.0)
+
+  def test_mean_of_means_supports_pearson_without_compute(self):
+    x0 = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    y0 = np.array([2.0, 4.0, 6.0], dtype=np.float32)  # corr = +1.0
+    x1 = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    y1 = np.array([6.0, 4.0, 2.0], dtype=np.float32)  # corr = -1.0
+    per_process = [
+        {"m": ([_pearson(x0, y0)], common.mean_of_means)},
+        {"m": ([_pearson(x1, y1)], common.mean_of_means)},
+    ]
+    with mock.patch.object(
+        common.PearsonMetric,
+        "compute",
+        side_effect=AssertionError("unexpected device compute()"),
+    ):
+      results = _Processes(2).reduce(per_process)
+    for result in results:
+      self.assertAlmostEqual(_apply(*result["m"]), 0.0, places=5)
+
+  def test_mean_of_means_drops_unsupported_custom_weighted_metric(self):
+    shards = [
+        _CustomWeighted(np.float32(3.0), np.float32(2.0)),
+        _CustomWeighted(np.float32(8.0), np.float32(2.0)),
+    ]
+    with self.assertLogs(level="WARNING") as logs:
+      results = _Processes(2).reduce(
+          [{"m": ([s], common.mean_of_means)} for s in shards]
+      )
+    for result in results:
+      self.assertNotIn("m", result)
+    self.assertIn(
+        "could not be sent from process(es) [0, 1]", "\n".join(logs.output)
+    )
+
+  def test_bfloat16_values_are_reduced_cleanly(self):
     results = _Processes(2).reduce([
         {"m": ([jnp.arange(3, dtype=jnp.bfloat16)], np.max)},
         {"m": ([np.arange(2).astype(jnp.bfloat16)], np.max)},
     ])
-    (values,) = results[1]["m"][0]
-    self.assertEqual(values.dtype, jnp.bfloat16)
-    np.testing.assert_array_equal(values, [0, 1, 2, 0, 1])
+    for result in results:
+      self.assertEqual(_apply(*result["m"]), 2.0)
 
   def test_metric_a_process_cannot_send_is_dropped_on_every_process(self):
     per_process = [
@@ -340,41 +547,57 @@ class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
       self.assertNotIn("m", result)
       self.assertEqual(_apply(*result["ok"]), 2.0)
     self.assertIn(
-        "not logging metric m on any process: its values could not be sent"
-        " from process(es) [1]",
-        "\n".join(logs.output),
+        "could not be sent from process(es) [1]", "\n".join(logs.output)
     )
 
-  def test_unregistered_reducer_is_dropped_with_a_warning(self):
-    p90 = lambda values: np.percentile(values, 90)
-    per_process = [{"m": ([np.arange(5.0)], p90)}, {"m": ([5.0], p90)}]
+  def test_unknown_custom_weighted_metric_is_dropped(self):
+    shards = [
+        _CustomWeighted(np.float32(3.0), np.float32(2.0)),
+        _CustomWeighted(np.float32(8.0), np.float32(2.0)),
+    ]
+    with self.assertLogs(level="WARNING") as logs:
+      results = _Processes(2).reduce(
+          [{"m": ([s], sft_utils.weighted_metric_mean)} for s in shards]
+      )
+    for result in results:
+      self.assertNotIn("m", result)
+    self.assertIn(
+        "could not be sent from process(es) [0, 1]", "\n".join(logs.output)
+    )
+
+  def test_unsupported_reducer_is_dropped_with_a_warning(self):
+    def _p90(values):
+      return np.percentile(values, 90)
+
+    per_process = [{"m": ([np.arange(5.0)], _p90)}, {"m": ([5.0], _p90)}]
     with self.assertLogs(level="WARNING") as logs:
       results = _Processes(2).reduce(per_process)
     for result in results:
       self.assertNotIn("m", result)
-    log = "\n".join(logs.output)
-    self.assertIn("its reducer", log)
-    self.assertIn("<lambda> is not registered on process(es) [0, 1]", log)
-    self.assertIn("tunix.perf.metrics_reduction.register_reducer", log)
-    # Registered, it is reduced like any other.
-    metrics_reduction.register_reducer("p90", p90)
-    results = _Processes(2).reduce(per_process)
-    for result in results:
-      self.assertIs(result["m"][1], p90)
-      self.assertEqual(_apply(*result["m"]), np.percentile(np.arange(6.0), 90))
+    log_text = "\n".join(logs.output)
+    self.assertIn(
+        f"reducer {_p90.__module__}.{_p90.__qualname__} is not supported on"
+        " process(es) [0, 1]",
+        log_text,
+    )
 
-  def test_unregistered_reducer_of_one_process_is_dropped_everywhere(self):
-    # Process 0 (which logs) does not buffer the metric and could not reduce
-    # it, so no process logs it and process 0 warns.
-    per_process = [
-        {"ok": ([1.0], np.mean)},
-        {"m": ([2.0], lambda v: np.max(v)), "ok": ([3.0], np.mean)},
-    ]
+  def test_unhashable_reducer_is_dropped_with_a_warning(self):
+    class _UnhashableReducer:
+
+      def __eq__(self, other):
+        return isinstance(other, _UnhashableReducer)
+
+      def __call__(self, values):
+        return float(np.mean(values))
+
+    reducer = _UnhashableReducer()
     with self.assertLogs(level="WARNING") as logs:
-      results = _Processes(2).reduce(per_process)
+      results = _Processes(2).reduce(
+          [{"m": ([1.0], reducer)}, {"m": ([2.0], reducer)}]
+      )
     for result in results:
-      self.assertEqual(list(result), ["ok"])
-    self.assertIn("not registered on process(es) [1]", "\n".join(logs.output))
+      self.assertNotIn("m", result)
+    self.assertIn("not supported on process(es) [0, 1]", "\n".join(logs.output))
 
   def test_reducer_that_differs_across_processes_is_dropped(self):
     with self.assertLogs(level="WARNING") as logs:
@@ -383,34 +606,13 @@ class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
       )
     for result in results:
       self.assertNotIn("m", result)
-    self.assertIn(
-        "its reducer differs across processes: {'mean': [0], 'max': [1]}",
-        "\n".join(logs.output),
-    )
-
-  def test_reducer_unknown_to_some_process_is_dropped(self):
-    payloads = [
-        metrics_reduction._Payload(
-            {"m": (metrics_reduction._SENT, "p90", [["a", "float64", []]], 0)},
-            frozenset(reducers),
-            frozenset(),
-            memoryview(np.zeros(1).tobytes()),
-        )
-        for reducers in (["p90", "mean"], ["mean"])
-    ]
-    reason = metrics_reduction._drop_reason(
-        [(0, payloads[0].metrics["m"])], payloads
-    )
-    self.assertEqual(
-        reason, "its reducer p90 is not registered on process(es) [1]"
-    )
+    self.assertIn("reducer differs across processes", "\n".join(logs.output))
 
   def test_metric_already_global_on_every_process_is_kept(self):
     per_process = [{"m": ([_spanning()], np.mean)} for _ in range(2)]
     per_process.append({})
     results = _Processes(3).reduce(per_process)
     for result, buffered in zip(results, per_process):
-      # Not merged: every process keeps the global value it buffered.
       self.assertIs(result.get("m"), buffered.get("m"))
 
   def test_metric_already_global_on_some_processes_only_is_dropped(self):
@@ -433,15 +635,11 @@ class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
         {"prompts": (["a", "b"], None), "m": ([1.0], np.mean)},
         {"prompts": (["c"], None), "m": ([3.0], np.mean)},
     ]
-    with mock.patch.object(
-        metrics_reduction, "_pack", wraps=metrics_reduction._pack
-    ) as pack:
-      results = _Processes(2).reduce(per_process)
+    results = _Processes(2).reduce(per_process)
     for result, buffered in zip(results, per_process):
       self.assertIs(result["prompts"], buffered["prompts"])
       self.assertEqual(list(result), ["prompts", "m"])
-    for call in pack.call_args_list:
-      self.assertEqual([e[0] for e in call.args[0]["metrics"]], ["m"])
+      self.assertAlmostEqual(_apply(*result["m"]), 2.0)
 
   def test_values_travel_as_numeric_arrays_without_pickle(self):
     processes = _Processes(2)
@@ -453,38 +651,11 @@ class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
       results = processes.reduce(
           [{"m": ([np.ones(2)], np.mean)}, {"m": ([np.zeros(3)], np.mean)}]
       )
-    self.assertEqual(_apply(*results[0]["m"]), 0.4)
+    self.assertAlmostEqual(_apply(*results[0]["m"]), 0.4)
     self.assertEqual(
         {array.dtype for _, array in processes.gathered},
-        {np.dtype(np.int32), np.dtype(np.uint8)},
+        {np.dtype(np.int32), np.dtype(np.uint8), np.dtype(np.uint32)},
     )
-
-  def test_payload_accepts_numeric_dtypes_only(self):
-    for dtype in ("object", "<U3", "V8", "datetime64[s]", 3):
-      with self.subTest(dtype=dtype):
-        with self.assertRaisesRegex(ValueError, "Non-numeric dtype"):
-          metrics_reduction._wire_array_spec([dtype, [2]])
-    with self.assertRaisesRegex(ValueError, "Bad shape"):
-      metrics_reduction._wire_array_spec(["float32", [-1]])
-    payload = metrics_reduction._pack(
-        {
-            "metrics": [
-                ["m", metrics_reduction._SENT, "mean", [["a", "float32", [2]]]]
-            ],
-            "reducers": ["mean"],
-            "weighted_types": [],
-            "error": None,
-        },
-        [np.zeros(1, np.float32)],  # 4 bytes, not 8.
-    )
-    with self.assertRaisesRegex(ValueError, "holds 4 bytes of values, not 8"):
-      metrics_reduction._Payload.parse(payload)
-    missing_error = metrics_reduction._pack(
-        {"metrics": [], "reducers": [], "weighted_types": []},
-        [],
-    )
-    with self.assertRaises(KeyError):
-      metrics_reduction._Payload.parse(missing_error)
 
   def test_one_real_process(self):
     buffered = {"m": ([np.arange(3.0), 4.0], np.max), "s": (["x"], None)}
@@ -493,126 +664,15 @@ class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
     self.assertEqual(list(result), ["m", "s"])
     self.assertEqual(_apply(*result["m"]), 4.0)
 
-  def test_register_reducer(self):
-    def reducer(values):
-      return np.max(values)
-
-    metrics_reduction.register_reducer("custom", reducer)
-    # The same pair again.
-    metrics_reduction.register_reducer("custom", reducer)
-    with self.assertRaisesRegex(ValueError, "already registered for"):
-      metrics_reduction.register_reducer("custom", np.min)
-    with self.assertRaisesRegex(ValueError, "already registered as 'custom'"):
-      metrics_reduction.register_reducer("other", reducer)
-    with self.assertRaisesRegex(ValueError, "already registered as 'mean'"):
-      metrics_reduction.register_reducer("average", np.mean)
-    with self.assertRaisesRegex(ValueError, "non-empty string"):
-      metrics_reduction.register_reducer("", np.median)
-    with self.assertRaises(TypeError):
-      metrics_reduction.register_reducer("median", "np.median")
-    # Lambdas only match themselves, whatever their qualified names.
-    p50 = lambda values: np.percentile(values, 50)
-    other_p50 = lambda values: np.percentile(values, 50)
-    metrics_reduction.register_reducer("p50", p50)
-    with self.assertRaisesRegex(ValueError, "already registered for"):
-      metrics_reduction.register_reducer("p50", other_p50)
-    self.assertIs(metrics_reduction._REDUCERS["nanstd"], np.nanstd)
-
-  def test_register_weighted_metric_type(self):
-    metrics_reduction.register_weighted_metric_type("max_ratio", _MaxRatio)
-    # The same pair again.
-    metrics_reduction.register_weighted_metric_type("max_ratio", _MaxRatio)
-    with self.assertRaisesRegex(ValueError, "already registered for"):
-      metrics_reduction.register_weighted_metric_type(
-          "max_ratio", sft_utils.WeightedMetric
-      )
-    with self.assertRaisesRegex(
-        ValueError, "already registered as 'max_ratio'"
-    ):
-      metrics_reduction.register_weighted_metric_type("other", _MaxRatio)
-    with self.assertRaisesRegex(ValueError, "already registered as 'pearson'"):
-      metrics_reduction.register_weighted_metric_type(
-          "corr", common.PearsonMetric
-      )
-    with self.assertRaisesRegex(ValueError, "non-empty string"):
-      metrics_reduction.register_weighted_metric_type("", _MaxRatio)
-    with self.assertRaises(TypeError):
-      metrics_reduction.register_weighted_metric_type(
-          "instance", _MaxRatio(1.0, 1.0)
-      )
-
-  def test_registered_weighted_metric_type_is_rebuilt_on_every_process(self):
-    shards = [
-        _MaxRatio(np.float32(3.0), np.float32(2.0)),
-        _MaxRatio(np.float32(8.0), np.float32(2.0)),
-    ]
-    per_process = [{"m": ([s], sft_utils.weighted_metric_mean)} for s in shards]
-    # A type with a custom `reduce` cannot be sent unless it is registered.
-    with self.assertLogs(level="WARNING") as logs:
-      results = _Processes(2).reduce(per_process)
-    for result in results:
-      self.assertNotIn("m", result)
-    self.assertIn(
-        "its values could not be sent from process(es) [0, 1]",
-        "\n".join(logs.output),
-    )
-    metrics_reduction.register_weighted_metric_type("max_ratio", _MaxRatio)
-    results = _Processes(2).reduce(per_process)
-    for result in results:
-      values, op = result["m"]
-      self.assertTrue(all(type(v) is _MaxRatio for v in values))  # pylint: disable=unidiomatic-typecheck
-      self.assertEqual(_apply(values, op), 4.0)
-
-  def test_reimporting_a_registering_module_changes_nothing(self):
-    tmp_dir = self.create_tempdir()
-    tmp_dir.create_file("registers_metrics.py", content=_REGISTERING_MODULE)
-    self.enter_context(
-        mock.patch.object(sys, "path", [tmp_dir.full_path, *sys.path])
-    )
-    self.enter_context(mock.patch.dict(sys.modules))
-    first = importlib.import_module("registers_metrics")
-    del sys.modules["registers_metrics"]
-    # Defines and registers the reducer and the type again, as new objects.
-    second = importlib.import_module("registers_metrics")
-    self.assertIsNot(second.reducer, first.reducer)
-    self.assertIsNot(second.Metric, first.Metric)
-    self.assertIs(metrics_reduction._REDUCERS["reimported"], first.reducer)
-    self.assertIs(metrics_reduction._WEIGHTED_TYPES["reimported"], first.Metric)
-    # Another definition under a registered name still fails.
-    with self.assertRaisesRegex(ValueError, "already registered for"):
-      metrics_reduction.register_reducer("reimported", np.median)
-    with self.assertRaisesRegex(ValueError, "already registered for"):
-      metrics_reduction.register_weighted_metric_type("reimported", _MaxRatio)
-
-  def test_sft_and_rl_modules_register_their_reducers_and_types(self):
-    # `metrics_reduction` imports neither module: importing them registered
-    # these.
-    for name, reducer in (
-        ("weighted_mean", sft_utils.weighted_metric_mean),
-        ("global_weighted_mean", common.global_weighted_mean),
-        ("mean_of_means", common.mean_of_means),
-    ):
-      self.assertIs(metrics_reduction._REDUCERS[name], reducer)
-    for tag, cls in (
-        ("weighted", sft_utils.WeightedMetric),
-        ("pearson", common.PearsonMetric),
-    ):
-      self.assertIs(metrics_reduction._WEIGHTED_TYPES[tag], cls)
-
   def test_device_get_runtime_error_propagates_across_processes(self):
-    # 1-process propagation.
     boom = OSError("device lost")
-    with mock.patch.object(
-        jax, "device_get", side_effect=boom, autospec=True
-    ):
+    with mock.patch.object(jax, "device_get", side_effect=boom, autospec=True):
       with self.assertRaises(OSError) as ctx:
         metrics_reduction.reduce_metrics_across_processes(
             {"loss": ([1.0], np.mean)}
         )
     self.assertIs(ctx.exception, boom)
 
-    # 2-process propagation: process 1 fails in device_get; process 0 must
-    # still complete the collective and raise a RuntimeError instead of hanging.
     processes = _Processes(2, timeout=5)
     real_device_get = jax.device_get
 
@@ -641,7 +701,7 @@ class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
         mock.patch.object(jax, "device_get", side_effect=boom, autospec=True),
         mock.patch.object(
             metrics_reduction,
-            "_allgather_bytes",
+            "_allgather_json",
             side_effect=gather_err,
             autospec=True,
         ),
@@ -655,17 +715,6 @@ class ReduceMetricsAcrossProcessesTest(parameterized.TestCase):
 
 
 def _imports(source: str, package: str) -> tuple[set[str], list[str]]:
-  """What the module with `source` imports, anywhere in its code.
-
-  Args:
-    source: The source code of a module.
-    package: The module's package, to resolve relative imports.
-
-  Returns:
-    The imported modules, plus `module.name` for each `from module import
-    name`, and the source of every call that imports a module by name
-    (`importlib.import_module`, `__import__`).
-  """
   imported, dynamic = set(), []
   for node in ast.walk(ast.parse(source)):
     if isinstance(node, ast.Import):

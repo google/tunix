@@ -67,7 +67,7 @@ class MeshUtilsTest(absltest.TestCase):
         )
 
     with mock.patch.object(
-        mesh.topology, "_is_pathways_backend_used", return_value=True
+        mesh.topology, "is_pathways_backend_used", return_value=True
     ):
       self.assertEqual(mesh.device_host_key(FakeDevice()), (4, 11))
 
@@ -1504,125 +1504,34 @@ class _IciRingAssertions:
       self.assert_closed_ici_ring(list(row))
 
 
-class Build2dChipHamiltonianCycleTest(parameterized.TestCase):
-
-  @parameterized.parameters(
-      (1, 1),
-      (1, 2),
-      (2, 1),
-      (2, 2),
-      (2, 4),
-      (4, 2),
-      (4, 4),
-      (2, 6),
-      (3, 4),
-      (4, 3),
-      (6, 6),
-  )
-  def test_cycle_visits_every_chip_once_in_one_hop_steps(self, n0, n1):
-    cycle = mesh._build_2d_chip_hamiltonian_cycle(n0, n1)
-
-    self.assertEqual(cycle[0], (0, 0))
-    self.assertCountEqual(
-        cycle, [(r0, r1) for r0 in range(n0) for r1 in range(n1)]
-    )
-    if len(cycle) > 1:
-      # Every step, including the wrap-around back to (0, 0), is one hop.
-      for a, b in zip(cycle, cycle[1:] + cycle[:1]):
-        self.assertEqual(abs(a[0] - b[0]) + abs(a[1] - b[1]), 1, (a, b))
-
-  def test_small_cycles(self):
-    self.assertEqual(mesh._build_2d_chip_hamiltonian_cycle(1, 1), [(0, 0)])
-    self.assertEqual(
-        mesh._build_2d_chip_hamiltonian_cycle(1, 2), [(0, 0), (0, 1)]
-    )
-    self.assertEqual(
-        mesh._build_2d_chip_hamiltonian_cycle(2, 1), [(0, 0), (1, 0)]
-    )
-    self.assertEqual(
-        mesh._build_2d_chip_hamiltonian_cycle(2, 2),
-        [(0, 0), (0, 1), (1, 1), (1, 0)],
-    )
-    self.assertEqual(
-        mesh._build_2d_chip_hamiltonian_cycle(4, 2),
-        [(0, 0), (0, 1), (1, 1), (2, 1), (3, 1), (3, 0), (2, 0), (1, 0)],
-    )
-
-  def test_odd_by_even_grid_is_the_transposed_cycle(self):
-    self.assertEqual(
-        mesh._build_2d_chip_hamiltonian_cycle(3, 4),
-        [(r, c) for c, r in mesh._build_2d_chip_hamiltonian_cycle(4, 3)],
-    )
-
-  @parameterized.parameters((1, 4), (4, 1), (3, 1), (1, 3), (3, 3), (3, 5))
-  def test_grids_without_a_cycle_are_rejected(self, n0, n1):
-    with self.assertRaisesRegex(ValueError, "no closed 1-hop cycle"):
-      mesh._build_2d_chip_hamiltonian_cycle(n0, n1)
-
-  @parameterized.parameters((0, 2), (2, 0), (-1, 1))
-  def test_sides_below_one_are_rejected(self, n0, n1):
-    with self.assertRaisesRegex(ValueError, "at least 1"):
-      mesh._build_2d_chip_hamiltonian_cycle(n0, n1)
-
-
 class OrderDevicesIciRingTest(_IciRingAssertions, parameterized.TestCase):
 
-  @parameterized.parameters(
-      (1, 1),
-      (1, 2),
-      (2, 1),
-      (2, 2),
-      (2, 4),
-      (4, 2),
-      (4, 4),
-      (2, 6),
-      (4, 3),
-      (3, 4),
-  )
-  def test_x_y_faces_get_a_closed_ring(self, nx, ny):
+  @parameterized.parameters((1, 1), (1, 2), (2, 1), (2, 2))
+  def test_host_scale_faces_get_a_closed_ring(self, nx, ny):
     devices = _chip_box(nx, ny)
 
     ordered = mesh.order_devices_ici_ring(devices)
 
-    # The same device objects come back, each once.
     self.assertCountEqual(map(id, ordered), map(id, devices))
     self.assert_closed_ici_ring(ordered)
 
   def test_2x2_face_matches_the_jax_tray_ring(self):
-    # Ids 0 1 (y=0) / 2 3 (y=1): (0,0) (1,0) (1,1) (0,1), the order of jax's
-    # built-in 2x2 tray ring.
     ordered = mesh.order_devices_ici_ring(_chip_box(2, 2))
 
     self.assertEqual(_ids(ordered), [0, 1, 3, 2])
 
-  def test_2x4_face_closes_the_ring(self):
-    # Ids are 2y + x. Id order ends at (1, 3), three hops from (0, 0); the
-    # ring snakes along y and ends at (0, 1).
-    ordered = mesh.order_devices_ici_ring(_chip_box(2, 4))
-
-    self.assertEqual(_ids(ordered), [0, 1, 3, 5, 7, 6, 4, 2])
-    self.assert_closed_ici_ring(ordered)
-
-  def test_4x2_face_matches_the_jax_v5e_tray_ring(self):
-    ordered = mesh.order_devices_ici_ring(_chip_box(4, 2))
-
-    self.assertEqual(_ids(ordered), [0, 1, 2, 3, 7, 6, 5, 4])
-
   @parameterized.named_parameters(
-      ("x_y", (2, 4, 1)),
-      ("x_z", (2, 1, 4)),
-      ("y_z", (1, 2, 4)),
-      ("x_z_long_x", (4, 1, 2)),
-      ("y_z_long_y", (1, 4, 2)),
+      ("x_y", (2, 2, 1)),
+      ("x_z", (2, 1, 2)),
+      ("y_z", (1, 2, 2)),
   )
-  def test_every_2d_face_gets_a_closed_ring(self, shape):
+  def test_every_2x2_plane_gets_a_closed_ring(self, shape):
     devices = _chip_box(*shape)
 
     ordered = mesh.order_devices_ici_ring(devices)
 
     self.assertCountEqual(_ids(ordered), _ids(devices))
     self.assert_closed_ici_ring(ordered)
-    # The ring stays on the face: the coord of the size-1 axis never moves.
     flat_axis = shape.index(1)
     self.assertLen({device.coords[flat_axis] for device in ordered}, 1)
 
@@ -1632,8 +1541,6 @@ class OrderDevicesIciRingTest(_IciRingAssertions, parameterized.TestCase):
     ordered = mesh.order_devices_ici_ring(devices)
 
     self.assert_closed_ici_ring(ordered)
-    # Chips (0,0) (1,0) (1,1) (0,1) hold ids 0-1, 2-3, 6-7, 4-5; every other
-    # chip lists its cores in reverse.
     self.assertEqual(_ids(ordered), [0, 1, 3, 2, 6, 7, 5, 4])
     self.assertEqual(
         [device.core_on_chip for device in ordered], [0, 1, 1, 0, 0, 1, 1, 0]
@@ -1647,14 +1554,14 @@ class OrderDevicesIciRingTest(_IciRingAssertions, parameterized.TestCase):
     self.assertEqual(_ids(mesh.order_devices_ici_ring(devices)), [0, 1, 3, 2])
 
   def test_2d_runtime_coords(self):
-    devices = _chip_box(2, 4, two_d_coords=True)
+    devices = _chip_box(2, 2, two_d_coords=True)
 
     ordered = mesh.order_devices_ici_ring(devices)
 
-    self.assertEqual(_ids(ordered), [0, 1, 3, 5, 7, 6, 4, 2])
+    self.assertEqual(_ids(ordered), [0, 1, 3, 2])
 
   def test_input_order_does_not_change_the_ring(self):
-    devices = _chip_box(2, 4, cores=2)
+    devices = _chip_box(2, 2, cores=2)
 
     self.assertEqual(
         _ids(mesh.order_devices_ici_ring(devices[::-1])),
@@ -1663,11 +1570,15 @@ class OrderDevicesIciRingTest(_IciRingAssertions, parameterized.TestCase):
 
   def test_3d_chip_boxes_are_rejected(self):
     cube = _chip_box(2, 2, 2)
-    # One device off the z=0 face also makes the box 3D.
     face_plus_one = _chip_box(2, 2) + [_FakeTpuDevice(9, (0, 0, 1))]
     for devices in (cube, face_plus_one):
-      with self.assertRaisesRegex(ValueError, "3D chip box"):
+      with self.assertRaisesRegex(ValueError, "up to 2x2"):
         mesh.order_devices_ici_ring(devices)
+
+  @parameterized.parameters((2, 4), (4, 2), (3, 3), (1, 4))
+  def test_faces_larger_than_2x2_are_rejected(self, nx, ny):
+    with self.assertRaisesRegex(ValueError, "up to 2x2"):
+      mesh.order_devices_ici_ring(_chip_box(nx, ny))
 
   def test_missing_chip_is_rejected(self):
     with self.assertRaisesRegex(
@@ -1688,80 +1599,32 @@ class OrderDevicesIciRingTest(_IciRingAssertions, parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "distinct coords"):
       mesh.order_devices_ici_ring([NoCoordsDevice(0), NoCoordsDevice(1)])
 
-  @parameterized.parameters((3, 3), (1, 4), (4, 1), (3, 1))
-  def test_faces_without_a_ring_are_rejected(self, nx, ny):
-    with self.assertRaisesRegex(ValueError, "no closed 1-hop cycle"):
-      mesh.order_devices_ici_ring(_chip_box(nx, ny))
-
 
 class CreateMeshDeviceOrderTest(_IciRingAssertions, absltest.TestCase):
 
-  def test_ici_ring_gives_each_dp_row_its_own_closed_ring(self):
-    # 4x2 face, ids 4y + x. Cutting the face's 8-chip ring into two rows of
-    # 4 leaves two open 1x4 lines; ici_ring allocates one 2x2 box per row.
-    devices = _chip_box(4, 2)
-    full_ring = mesh.order_devices_ici_ring(devices)
-    for half in (full_ring[:4], full_ring[4:]):
-      first, last = half[0].coords, half[-1].coords
-      self.assertEqual(sum(abs(a - b) for a, b in zip(first, last)), 3)
-
-    created = mesh.create_mesh(
-        (2, 4), ("data", "model"), devices=devices, device_order="ici_ring"
-    )
-
-    self.assertEqual(created.device_ids.tolist(), [[0, 1, 5, 4], [2, 3, 7, 6]])
-    self.assertEqual(created.axis_names, ("data", "model"))
-    self.assert_rows_are_closed_ici_rings(created)
-    rows = [set(_ids(row)) for row in created.devices]
-    self.assertEmpty(rows[0] & rows[1])
-
-  def test_ici_ring_rows_on_a_2x4_face(self):
-    created = mesh.create_mesh(
-        (2, 4),
-        ("data", "model"),
-        devices=_chip_box(2, 4),
-        device_order="ici_ring",
-    )
-
-    self.assertEqual(created.device_ids.tolist(), [[0, 1, 3, 2], [4, 5, 7, 6]])
-
-  def test_ici_ring_dual_core_rows_hold_whole_chips(self):
+  def test_ici_ring_single_row_2x2_dual_core(self):
     devices = _chip_box(2, 2, cores=2, device_kind="TPU v5p")
-
     created = mesh.create_mesh(
-        (2, 4), ("data", "model"), devices=devices, device_order="ici_ring"
+        (1, 8), ("data", "model"), devices=devices, device_order="ici_ring"
     )
-
-    # Row 0: chips (0,0) and (1,0); row 1: chips (0,1) and (1,1).
-    self.assertEqual(created.device_ids.tolist(), [[0, 1, 3, 2], [4, 5, 7, 6]])
+    self.assertEqual(created.device_ids.tolist(), [[0, 1, 3, 2, 6, 7, 5, 4]])
     self.assert_rows_are_closed_ici_rings(created)
 
-  def test_ici_ring_with_one_row_orders_the_whole_pool(self):
-    created = mesh.create_mesh(
-        (1, 8),
-        ("data", "model"),
-        devices=_chip_box(2, 4),
-        device_order="ici_ring",
-    )
-
-    self.assertEqual(created.device_ids.tolist(), [[0, 1, 3, 5, 7, 6, 4, 2]])
-
-  def test_ici_ring_rejects_a_face_without_a_ring(self):
-    with self.assertRaisesRegex(ValueError, "no closed 1-hop cycle"):
-      mesh.create_mesh(
-          (1, 9),
-          ("data", "model"),
-          devices=_chip_box(3, 3),
-          device_order="ici_ring",
-      )
-
-  def test_ici_ring_rejects_rows_without_a_contiguous_box(self):
-    # On an 8x1 line no row of 4 chips is a supported box with a ring.
-    with self.assertRaisesRegex(ValueError, "contiguous whole-chip boxes"):
+  def test_ici_ring_rejects_multi_row_meshes(self):
+    with self.assertRaisesRegex(ValueError, "only supports single-row meshes"):
       mesh.create_mesh(
           (2, 4),
           ("data", "model"),
-          devices=_chip_box(8, 1),
+          devices=_chip_box(2, 2, cores=2, device_kind="TPU v5p"),
+          device_order="ici_ring",
+      )
+
+  def test_ici_ring_rejects_faces_larger_than_2x2(self):
+    with self.assertRaisesRegex(ValueError, "up to 2x2"):
+      mesh.create_mesh(
+          (1, 8),
+          ("data", "model"),
+          devices=_chip_box(2, 4),
           device_order="ici_ring",
       )
 
@@ -1773,7 +1636,6 @@ class CreateMeshDeviceOrderTest(_IciRingAssertions, absltest.TestCase):
           (1, 4), ("data", "model"), device_order="ici_ring"
       )
 
-    # A 2x2 box, not the first four devices (a 1x4 line).
     self.assertEqual(created.device_ids.tolist(), [[0, 1, 5, 4]])
 
   def test_preserve_is_the_default(self):
@@ -1810,7 +1672,7 @@ class CreateMeshDeviceOrderTest(_IciRingAssertions, absltest.TestCase):
     )
     self.assertIs(created, expected_mesh)
 
-  def test_auto_keeps_a_jax_layout_whose_rows_are_rings(self):
+  def test_auto_keeps_a_jax_layout_whose_single_row_is_a_ring(self):
     devices = _chip_box(2, 2)
     jax_layout = _mesh_from([devices[i] for i in (0, 1, 3, 2)], (1, 4))
 
@@ -1829,9 +1691,7 @@ class CreateMeshDeviceOrderTest(_IciRingAssertions, absltest.TestCase):
         devices=devices,
     )
 
-  def test_auto_replaces_a_jax_layout_whose_rows_are_not_rings(self):
-    # jax lays a dual-core v5p 2x2x1 face out as chips (0,0) (0,1) (1,0)
-    # (1,1): the (0,1) -> (1,0) step is a diagonal.
+  def test_auto_replaces_jax_make_mesh_on_dual_core_2x2x1(self):
     devices = _chip_box(2, 2, cores=2, device_kind="TPU v5p")
     by_chip_core = {(d.coords[:2], d.core_on_chip): d for d in devices}
     jax_order = [
@@ -1848,32 +1708,16 @@ class CreateMeshDeviceOrderTest(_IciRingAssertions, absltest.TestCase):
 
     self.assertEqual(created.device_ids.tolist(), [[0, 1, 3, 2, 6, 7, 5, 4]])
 
-  def test_auto_replaces_jax_rows_that_are_open_paths(self):
-    # One 8-chip ring of a 4x2 face cut into two rows (what jax gives for
-    # (2, 4)): each row is an open 1x4 line.
+  def test_auto_keeps_jax_layout_for_multi_row_meshes(self):
     devices = _chip_box(4, 2)
-    jax_layout = _mesh_from(
-        [devices[i] for i in (0, 1, 2, 3, 7, 6, 5, 4)], (2, 4)
-    )
+    jax_layout = _mesh_from(devices, (2, 4))
 
     with mock.patch.object(jax, "make_mesh", return_value=jax_layout):
       created = mesh.create_mesh(
           (2, 4), ("data", "model"), devices=devices, device_order="auto"
       )
 
-    self.assertEqual(created.device_ids.tolist(), [[0, 1, 5, 4], [2, 3, 7, 6]])
-
-  def test_auto_rejects_jax_rows_that_split_chips(self):
-    # Each row takes one core of every chip of a dual-core 1x2 face.
-    devices = _chip_box(2, 1, cores=2, device_kind="TPU v5p")
-    jax_layout = _mesh_from([devices[i] for i in (0, 2, 1, 3)], (2, 2))
-
-    with mock.patch.object(jax, "make_mesh", return_value=jax_layout):
-      created = mesh.create_mesh(
-          (2, 2), ("data", "model"), devices=devices, device_order="auto"
-      )
-
-    self.assertEqual(created.device_ids.tolist(), [[0, 1], [2, 3]])
+    self.assertIs(created, jax_layout)
 
   def test_auto_uses_the_ring_when_jax_make_mesh_fails(self):
     with mock.patch.object(
@@ -1917,14 +1761,39 @@ class CreateMeshDeviceOrderTest(_IciRingAssertions, absltest.TestCase):
         self.id = device_id
 
     devices = [CpuLikeDevice(i) for i in range(4)]
-    jax_layout = _mesh_from(devices, (2, 2))
+    for shape in ((2, 2), (1, 4)):
+      with self.subTest(shape=shape):
+        jax_layout = _mesh_from(devices, shape)
+        with (
+            mock.patch.object(jax, "make_mesh", return_value=jax_layout),
+            mock.patch.object(
+                mesh, "_create_ici_ring_mesh", wraps=mesh._create_ici_ring_mesh
+            ) as create_ring_mock,
+        ):
+          created = mesh.create_mesh(
+              shape, ("data", "model"), devices=devices, device_order="auto"
+          )
 
-    with mock.patch.object(jax, "make_mesh", return_value=jax_layout):
+        self.assertIs(created, jax_layout)
+        create_ring_mock.assert_not_called()
+
+  def test_auto_keeps_the_jax_layout_when_already_a_single_row_ici_ring(self):
+    devices = _chip_box(2, 2)
+    ring_ordered = [devices[0], devices[1], devices[3], devices[2]]
+    jax_layout = _mesh_from(ring_ordered, (1, 4))
+
+    with (
+        mock.patch.object(jax, "make_mesh", return_value=jax_layout),
+        mock.patch.object(
+            mesh, "_create_ici_ring_mesh", wraps=mesh._create_ici_ring_mesh
+        ) as create_ring_mock,
+    ):
       created = mesh.create_mesh(
-          (2, 2), ("data", "model"), devices=devices, device_order="auto"
+          (1, 4), ("data", "model"), devices=devices, device_order="auto"
       )
 
     self.assertIs(created, jax_layout)
+    create_ring_mock.assert_not_called()
 
   def test_auto_with_the_real_jax_make_mesh(self):
     for name, devices, shape in (
@@ -1933,7 +1802,6 @@ class CreateMeshDeviceOrderTest(_IciRingAssertions, absltest.TestCase):
             _chip_box(2, 2, cores=2, device_kind="TPU v5p"),
             (1, 8),
         ),
-        ("v5e_4x2_two_rows", _chip_box(4, 2), (2, 4)),
         ("v5e_2x2", _chip_box(2, 2), (1, 4)),
     ):
       with self.subTest(name):
@@ -1946,8 +1814,6 @@ class CreateMeshDeviceOrderTest(_IciRingAssertions, absltest.TestCase):
 class CreateHostLocalMeshTest(_IciRingAssertions, absltest.TestCase):
 
   def test_keeps_the_source_mesh_subslice(self):
-    # 8 local devices on a 4x2 face. The rollout mesh holds the 2x2 box at
-    # x=2..3 (ids 2 3 6 7); the trainer holds the rest.
     local_devices = _chip_box(4, 2)
     rollout_mesh = _mesh_from(
         [local_devices[i] for i in (2, 3, 6, 7)], (1, 4), ("fsdp", "tp")
@@ -1984,8 +1850,6 @@ class CreateHostLocalMeshTest(_IciRingAssertions, absltest.TestCase):
         self.assertEqual(created.device_ids.tolist(), expected)
 
   def test_allocates_a_box_instead_of_a_prefix(self):
-    # The first 4 devices of a 4x2 face are a 1x4 line without a ring; the
-    # allocator picks the 2x2 box ids 0 1 4 5.
     with mock.patch.object(jax, "local_devices", return_value=_chip_box(4, 2)):
       created = mesh.create_host_local_mesh(
           (1, 4), ("data", "model"), device_order="ici_ring"
@@ -1994,9 +1858,6 @@ class CreateHostLocalMeshTest(_IciRingAssertions, absltest.TestCase):
     self.assertEqual(created.device_ids.tolist(), [[0, 1, 5, 4]])
 
   def test_takes_a_prefix_of_a_pool_without_coords(self):
-    # CPU (and GPU) devices have no coords to allocate a whole-chip box from.
-    # 8 local CPU devices: the rollout mesh holds ids 4..7, the trainer the
-    # rest. An engine with tp=2, dp=1 takes the first 2 rollout devices.
     class CpuLikeDevice:
       platform = "cpu"
       device_kind = "cpu"
@@ -2027,17 +1888,8 @@ class CreateHostLocalMeshTest(_IciRingAssertions, absltest.TestCase):
         messages = [c.args[0] % c.args[1:] for c in info_mock.call_args_list]
         self.assertTrue(any("no coords" in m for m in messages), messages)
 
-  def test_dp2_tp4_over_all_local_devices(self):
-    with mock.patch.object(jax, "local_devices", return_value=_chip_box(4, 2)):
-      created = mesh.create_host_local_mesh(
-          (2, 4), ("data", "model"), device_order="ici_ring"
-      )
-
-    self.assertEqual(created.device_ids.tolist(), [[0, 1, 5, 4], [2, 3, 7, 6]])
-
   def test_devices_take_precedence_over_the_source_mesh(self):
     devices = _chip_box(2, 2)
-    # Devices without a process_index count as local.
     del devices[0].process_index
     other_mesh = _mesh_from(_chip_box(4, 2), (1, 8))
 

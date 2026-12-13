@@ -1935,6 +1935,42 @@ class HostLocalRolloutTest(parameterized.TestCase):
         self._engine(cluster_config)
       is_pathways_initialized.assert_called_once()
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='env_pathways',
+          cfg_platforms=None,
+          env_platforms='pathways',
+      ),
+      dict(
+          testcase_name='env_proxy',
+          cfg_platforms=None,
+          env_platforms='proxy,cpu',
+      ),
+      dict(
+          testcase_name='config_pathways',
+          cfg_platforms='pathways',
+          env_platforms='',
+      ),
+  )
+  def test_resolve_host_local_rollout_mesh_fails_fast_under_borg_pathways(
+      self, cfg_platforms, env_platforms
+  ):
+    prev = jax.config.jax_platforms
+    self.addCleanup(jax.config.update, 'jax_platforms', prev)
+    jax.config.update('jax_platforms', cfg_platforms)
+    mesh = Mesh(np.array(jax.devices()).reshape(1, -1), ('fsdp', 'tp'))
+    config = rl_engine_lib.HostLocalRolloutConfig()
+    fake_pw = types.SimpleNamespace(is_pathways_backend_used=lambda: False)
+    for pw_module in (None, fake_pw):
+      with (
+          mock.patch.dict(sys.modules, {'pathwaysutils': pw_module}),
+          mock.patch.dict(
+              os.environ, {'JAX_PLATFORMS': env_platforms}, clear=True
+          ),
+      ):
+        with self.assertRaisesRegex(ValueError, 'without Pathways'):
+          rl_engine_lib.resolve_host_local_rollout_mesh(mesh, config)
+
   def test_is_host_local_rollout_needs_the_config_and_several_processes(self):
     engine = object.__new__(rl_engine_lib.RLEngine)
     engine.cluster_config = types.SimpleNamespace(host_local_rollout=None)
@@ -2406,6 +2442,61 @@ class HostLocalRolloutTest(parameterized.TestCase):
     np.testing.assert_array_equal(
         out.left_padded_prompt_tokens, expected_tokens
     )
+
+  def test_restore_rollout_runs_outside_rollout_mesh_context(self):
+    rollout_mesh = Mesh(
+        np.array(jax.devices()).reshape(1, -1), ('data', 'model')
+    )
+    rollout_rules = (('embed', 'model'),)
+    seen_in_restore = []
+
+    def record_restore():
+      seen_in_restore.append((
+          pxla.thread_resources.env.physical_mesh,
+          nn_partitioning.get_axis_rules(),
+      ))
+
+    out_item = base_rollout.RolloutOutput(
+        text=['a'],
+        logits=None,
+        tokens=[np.array([1])],
+        left_padded_prompt_tokens=np.array([[10, 11]]),
+        logprobs=None,
+    )
+    engine = object.__new__(rl_engine_lib.RLEngine)
+    engine.cluster_config = types.SimpleNamespace(
+        offload_to_cpu=False,
+        rollout_engine='vanilla',
+        rollout_config=base_rollout.RolloutConfig(max_tokens_to_generate=4),
+        host_local_rollout=rl_engine_lib.HostLocalRolloutConfig(),
+        role_to_logical_axis_rule={rl_engine_lib.Role.ROLLOUT: rollout_rules},
+    )
+    engine.r2m = {rl_engine_lib.Role.ROLLOUT: rollout_mesh}
+    engine._rollout = types.SimpleNamespace(
+        generate=mock.Mock(return_value=out_item),
+        get_per_token_logps=mock.Mock(
+            return_value=jnp.zeros((2, 2), dtype=jnp.float32)
+        ),
+        model=lambda: None,
+        pad_id=lambda: 0,
+    )
+    engine._perf = rl_engine_lib.perf_trace.NoopTracer()
+    engine._perf_v2 = rl_engine_lib.perf_tracer_v2.NoopTracer()
+    engine.profiler = None
+    engine.maybe_restore_rollout_for_generation = record_restore
+    engine._maybe_load_model_from_cpu = mock.Mock()
+    engine._maybe_offload_model_to_cpu = mock.Mock()
+
+    engine.generate(['p1'])
+    engine.get_old_per_token_logps(
+        jnp.ones((2, 2), dtype=jnp.int32),
+        jnp.ones((2, 2), dtype=jnp.int32),
+    )
+
+    self.assertLen(seen_in_restore, 2)
+    for active_mesh, active_rules in seen_in_restore:
+      self.assertTrue(active_mesh.empty)
+      self.assertEqual(active_rules, ())
 
   @parameterized.named_parameters(
       dict(testcase_name='values', method='get_values', role='CRITIC'),

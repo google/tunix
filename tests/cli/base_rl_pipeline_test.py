@@ -1294,13 +1294,17 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
           (
               (
                   "host_local_rollout={data_parallel_size: 2, device_order:"
-                  " ici_ring, pre_reshard_barrier: false}"
+                  " preserve, pre_reshard_barrier: false}"
               ),
               rl_engine_lib.HostLocalRolloutConfig(
                   data_parallel_size=2,
-                  device_order="ici_ring",
+                  device_order="preserve",
                   pre_reshard_barrier=False,
               ),
+          ),
+          (
+              "host_local_rollout={device_order: ici_ring}",
+              rl_engine_lib.HostLocalRolloutConfig(device_order="ici_ring"),
           ),
           ("host_local_rollout={}", rl_engine_lib.HostLocalRolloutConfig()),
           ("host_local_rollout=null", None),

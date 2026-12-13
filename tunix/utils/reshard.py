@@ -200,12 +200,13 @@ def _mc_transfers(x: Any, sharding: Any) -> bool:
     return False
   if jax.dtypes.issubdtype(x.dtype, jax.dtypes.extended):
     return False
-  if sharding.is_fully_addressable:
-    return True
   # Every process that holds part of the target must hold source devices,
   # which hold replicas after the gather.
-  return sharding.device_set != x.sharding.device_set and (
-      _process_indices(sharding) <= _process_indices(x.sharding)
+  target_procs = _process_indices(sharding)
+  return (
+      bool(target_procs)
+      and sharding.device_set != x.sharding.device_set
+      and target_procs <= _process_indices(x.sharding)
   )
 
 

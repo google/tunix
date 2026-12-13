@@ -908,10 +908,11 @@ class HostLocalRolloutConfig:
     expert_parallel_size: Expert parallelism of each host-local engine.
     device_order: Order of the devices in the host-local mesh, see
       `tunix.utils.mesh.create_mesh`: "preserve" keeps the order of the rollout
-      mesh, "ici_ring" orders the devices of every data-parallel replica along a
-      closed one-hop ICI ring, and "auto" picks a topology-aware order. With
-      `data_parallel_size > 1` the vLLM TPU backend builds its own mesh and does
-      not keep this order.
+      mesh, "ici_ring" orders a single-row (`data_parallel_size == 1`)
+      host-scale chip face up to 2x2 along a closed one-hop ICI ring (and
+      rejects multi-row meshes or larger chip faces), and "auto" picks a
+      topology-aware order. With `data_parallel_size > 1` the vLLM TPU backend
+      builds its own mesh and does not keep this order.
     pre_reshard_barrier: Whether all processes synchronize once before the first
       trainer -> rollout weight publish, so that a host that starts late cannot
       abort that first collective for everyone.
@@ -934,6 +935,11 @@ class HostLocalRolloutConfig:
       raise ValueError(
           f"device_order must be one of {_HOST_LOCAL_DEVICE_ORDERS}, got"
           f" {self.device_order!r}."
+      )
+    if self.device_order == "ici_ring" and self.data_parallel_size > 1:
+      raise ValueError(
+          "device_order='ici_ring' requires data_parallel_size == 1, got"
+          f" data_parallel_size={self.data_parallel_size}."
       )
     if not isinstance(self.pre_reshard_barrier, bool):
       raise ValueError(

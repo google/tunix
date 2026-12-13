@@ -370,10 +370,36 @@ class MultiControllerRoutingTest(_MultiControllerTestCase):
             _global_sharding([_device(0), _device(2)]),
             False,
         ),
+        (
+            'empty target device set',
+            _spanning(src_global),
+            _global_sharding([]),
+            False,
+        ),
     ]
     for name, x, target, want in cases:
       with self.subTest(name):
         self.assertEqual(reshard._mc_transfers(x, target), want)
+
+  def test_fully_addressable_target_on_disjoint_process_is_not_transferred(
+      self,
+  ):
+    src_global = mock.MagicMock(spec=sharding.NamedSharding)
+    src_global.device_set = {_device(0), _device(1)}
+    x = _spanning(src_global)
+
+    def _local_sharding(proc_id):
+      target = mock.MagicMock(spec=sharding.Sharding)
+      target.is_fully_addressable = True
+      target.device_set = {_device(proc_id)}
+      return target
+
+    # Process 2 holds no source devices, so it must return False uniformly
+    # instead of entering `_multicontroller_pre_reshard_barrier()` alone.
+    self.assertFalse(reshard._mc_transfers(x, _local_sharding(2)))
+    # Host-local targets on processes that hold source devices still transfer.
+    self.assertTrue(reshard._mc_transfers(x, _local_sharding(0)))
+    self.assertTrue(reshard._mc_transfers(x, _local_sharding(1)))
 
   def test_get_reshard_fn_routes_structurally(self):
     source, target, _ = self.tree()
