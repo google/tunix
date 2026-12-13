@@ -42,7 +42,7 @@ dependencies = [
   "perfetto",  # Perfetto trace writer for metrics export
   "qwix>=0.1.6",
   "sentencepiece",
-  "safetensors<0.8", # higher versions breaks with jax >=0.9
+  "safetensors",
   "sqlalchemy",
   "sympy",  # Eval result parsing
   "tensorflow_datasets",
