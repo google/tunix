@@ -143,6 +143,15 @@ class SequenceRewardManagerTest(parameterized.TestCase):
     expected = np.array([3.0 * 7 + 2.0 * 7, 3.0 * 2 + 2.0 * 2])
     np.testing.assert_array_almost_equal(rewards_info["rewards"], expected)
 
+  def test_nested_partial_reward_fns_keep_distinct_names(self):
+    nested = functools.partial(
+        functools.partial(scaled_reward, scale=3.0), scale=4.0
+    )
+    wrapped_object = functools.partial(ScaledLenReward())
+
+    self.assertEqual(reward_manager._fn_name(nested), "scaled_reward")
+    self.assertEqual(reward_manager._fn_name(wrapped_object), "ScaledLenReward")
+
   def test_multiple_reward_fns(self):
     manager = reward_manager.SequenceRewardManager(
         reward_fns=[len_reward, prompt_len_reward],

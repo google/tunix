@@ -17,6 +17,7 @@
 import abc
 from collections.abc import Sequence
 from dataclasses import asdict
+import functools
 import inspect
 import os
 from typing import Any, Callable, ClassVar, Dict, List
@@ -41,10 +42,9 @@ def _terminate_pool(pool) -> None:
 
 def _fn_name(fn: Any) -> str:
   """Returns a reward fn's name, which a partial or a callable object lacks."""
-  name = getattr(fn, "__name__", None)
-  if name is None:
-    name = getattr(getattr(fn, "func", None), "__name__", None)
-  return name or type(fn).__name__
+  while isinstance(fn, functools.partial):
+    fn = fn.func
+  return getattr(fn, "__name__", None) or type(fn).__name__
 
 
 def _fork_context():
