@@ -746,6 +746,12 @@ class AutoModel:
             raise ValueError(
                 f"Invalid dtype: {dtype_val}. Must be a valid jax.numpy type."
             )
+        if (
+            load_dtype is not None
+            and 'param_dtype' in valid_fields
+            and 'param_dtype' not in overrides
+        ):
+          overrides['param_dtype'] = load_dtype
         if 'param_dtype' in overrides and isinstance(
             overrides['param_dtype'], str
         ):

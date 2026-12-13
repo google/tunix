@@ -28,6 +28,7 @@ import jax.numpy as jnp
 import numpy as np
 from PIL import Image
 import pytest
+import yaml
 
 from tunix.common import configs as common_configs
 from tunix.dist_rl.common import datatypes
@@ -798,3 +799,126 @@ def test_filter_zero_variance_groups_in_rl_program():
   assert prog._zero_variance_filtered_groups == 1
   assert "p0" in prog.dispatch_window.skipped_prompt_ids
   assert np.isclose(np.mean(prog._unfiltered_rewards_step), 0.75)
+
+
+def test_vlm_recipe_yamls_use_float32_master_weights():
+  """Regression test: bf16 master weights freeze updates at lr=1e-6."""
+  vlm_dir = Path("tunix/dist_rl/examples/vlm_rl")
+  for name in (
+      "geo3k_qwen3_vl.yaml",
+      "geo3k_qwen3_5.yaml",
+      "timelens_qwen3_5.yaml",
+  ):
+    cfg = yaml.safe_load((vlm_dir / name).read_text(encoding="utf-8"))
+    assert cfg["model_config"]["dtype"] == "bfloat16", name
+    assert cfg["model_config"]["load_dtype"] == "float32", name
+
+  sft_yaml = yaml.safe_load((vlm_dir / "geo3k_sft.yaml").read_text(encoding="utf-8"))
+  assert sft_yaml["dtype"] == "bfloat16"
+  assert sft_yaml["load_dtype"] == "float32"
+  sft_cfg = sft_train.load_sft_config(str(vlm_dir / "geo3k_sft.yaml"))
+  assert sft_cfg.load_dtype == "float32"
+  assert sft_cfg.max_to_keep == 5
+
+  for name in ("geo3k_multi_qwen3_vl.yaml", "geo3k_multi_qwen3_5.yaml"):
+    cfg = yaml.safe_load((vlm_dir / name).read_text(encoding="utf-8"))
+    assert cfg["env_kwargs"]["crop"] is False, name
+    assert cfg["env_kwargs"]["max_images"] == 1, name
+
+
+def test_qwen_multi_turn_full_episode_and_truncation_grading():
+  """Multi-turn GEO3K grades last \\boxed{} across turns, even on truncation."""
+  im = Image.fromarray(np.full((64, 64, 3), 120, dtype=np.uint8))
+  task = data.VisionTask(
+      task_id="geo3k-multi:0",
+      prompt="<image>Find x.",
+      answer="42",
+      images=(im,),
+  )
+  # Case 1: Turn 1 calls calc_score + emits \boxed{42}; Turn 2 omits \boxed{}.
+  env = native.QwenVisionEnv(
+      task=task,
+      kind="geo3k-multi",
+      model_family="qwen3_vl",
+      max_images=1,
+      crop=False,
+      max_steps=3,
+      min_pixels=32 * 32,
+      max_pixels=64 * 64,
+  )
+  env.reset()
+  obs1, rew1, done1, _ = env.step(
+      '<tool_call>{"name":"calc_score","arguments":{"answer":"42"}}</tool_call>'
+      " Answer: \\boxed{42}"
+  )
+  assert not done1 and rew1 == 0.0 and "1.0" in str(obs1)
+  _, rew2, done2, _ = env.step("Therefore the final answer is 42.")
+  assert done2 and rew2 == 1.0
+  # Already scored at terminal step -> fallback returns 0.0 (no double count).
+  assert env.final_reward_fn is not None and env.final_reward_fn() == 0.0
+
+  # Case 2: Turn 1 emits \boxed{42}, then Turn 2 hits MAX_CONTEXT_LIMIT_REACHED
+  # (env.step is skipped on Turn 2) -> final_reward_fn still grades Turn 1!
+  env.reset()
+  _, rew1, done1, _ = env.step(
+      '<tool_call>{"name":"calc_score","arguments":{"answer":"42"}}</tool_call>'
+      " Answer: \\boxed{42}"
+  )
+  assert not done1 and rew1 == 0.0
+  assert env.final_reward_fn is not None and env.final_reward_fn() == 1.0
+  assert env.final_reward_fn() == 0.0  # Idempotent.
+
+
+def test_finalize_visual_features_trims_dropped_crop_images():
+  """If a cropped image observation is dropped on truncation, trim visual_embeds."""
+  im = Image.fromarray(np.full((64, 64, 3), 120, dtype=np.uint8))
+  task = data.VisionTask(
+      task_id="geo3k-multi:1",
+      prompt="<image>Find x.",
+      answer="42",
+      images=(im,),
+  )
+  env = native.QwenVisionEnv(
+      task=task,
+      kind="geo3k-multi",
+      model_family="qwen3_vl",
+      max_images=3,
+      crop=True,
+      max_steps=3,
+      min_pixels=32 * 32,
+      max_pixels=64 * 64,
+  )
+  env.reset()
+  n_tok_img0 = (
+      int(np.prod(env._image_grids[0][0]))
+      // (env.processor.spatial_merge_size**2)
+  )
+  # Trigger crop_image so env now tracks 2 images internally.
+  _, _, done1, _ = env.step(
+      '<tool_call>{"name":"crop_image","arguments":{"image_index":0,"bbox":[0,0,32,32]}}</tool_call>'
+  )
+  assert not done1 and len(env._image_grids) == 2
+
+  class _FakeTower:
+    def encode_patches(self, pv, grid, jit_fn=None):
+      n = int(np.prod(grid[0])) // 4
+      return np.ones((n, 16), dtype=np.float32), [np.ones((n, 16), dtype=np.float32)]
+
+  # Simulate MAX_CONTEXT_LIMIT_REACHED dropping the crop observation so full_ids
+  # only contains image 0's placeholder tokens.
+  img_id = env.processor.image_token_id
+  rl_traj = {
+      "prompt_tokens": np.array(
+          [10, env.processor.vision_start_token_id]
+          + [img_id] * n_tok_img0
+          + [env.processor.vision_end_token_id, 11],
+          dtype=np.int32,
+      ),
+      "conversation_tokens": np.array([12, 13], dtype=np.int32),
+  }
+  feats = env.finalize_visual_features(rl_traj=rl_traj, vision_encoder=_FakeTower())
+  assert feats["visual_embeds"].shape == (n_tok_img0, 16)
+  assert feats["deepstack_embeds"].shape == (1, n_tok_img0, 16)
+  assert feats["mrope_positions"].shape == (3, n_tok_img0 + 6)
+  assert len(env._image_grids) == 1
+

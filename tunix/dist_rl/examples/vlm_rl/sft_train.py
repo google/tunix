@@ -70,7 +70,7 @@ class VlmSftConfig:
   model_path: str = ""
   model_source: str = "huggingface"
   dtype: str = "bfloat16"
-  load_dtype: str = "bfloat16"
+  load_dtype: str = "float32"
   remat_config: str = "decoder"
   use_flash_attention: bool = True
   flash_attention_block_size: int = 512
@@ -96,6 +96,7 @@ class VlmSftConfig:
   max_steps: int = 300
   eval_every_n_steps: int = 20
   save_interval_steps: int = 50
+  max_to_keep: int = 5
   checkpoint_dir: str = "artifacts/vlm_rl/geo3k_sft/checkpoints"
 
   learning_rate: float = 1e-5
@@ -293,7 +294,8 @@ def run_sft(cfg: VlmSftConfig) -> dict[str, Any]:
     ckpt_mgr = checkpoint_manager.CheckpointManager(
         root_directory=ckpt_root,
         options=ocp.CheckpointManagerOptions(
-            save_interval_steps=cfg.save_interval_steps, max_to_keep=2
+            save_interval_steps=cfg.save_interval_steps,
+            max_to_keep=cfg.max_to_keep,
         ),
     )
 

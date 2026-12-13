@@ -10,7 +10,7 @@ model_config:
   model_name: "Qwen3-VL-8B-Instruct"
   model_id: "Qwen/Qwen3-VL-8B-Instruct"
   dtype: "bfloat16"
-  load_dtype: "bfloat16"
+  load_dtype: "float32"
   remat_config: "decoder"
   kwargs:
     multimodal: true

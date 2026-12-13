@@ -20,8 +20,8 @@ rollout_config:
 
 env_kwargs:
   model_family: "qwen3p5"
-  max_images: 3
-  crop: true
+  max_images: 1
+  crop: false
   max_steps: 3
 
 batch_size: 32

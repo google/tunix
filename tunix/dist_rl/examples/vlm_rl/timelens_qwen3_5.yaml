@@ -10,7 +10,7 @@ model_config:
   model_name: "Qwen3.5-9B"
   model_id: "Qwen/Qwen3.5-9B"
   dtype: "bfloat16"
-  load_dtype: "bfloat16"
+  load_dtype: "float32"
   remat_config: "decoder"
   kwargs:
     multimodal: true

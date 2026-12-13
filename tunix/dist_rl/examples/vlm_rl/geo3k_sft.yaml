@@ -9,7 +9,7 @@ model_id: "Qwen/Qwen3-VL-8B-Instruct"
 model_path: ""
 model_source: "huggingface"
 dtype: "bfloat16"
-load_dtype: "bfloat16"
+load_dtype: "float32"
 remat_config: "decoder"
 mesh_shape: [1, 4]
 

@@ -210,8 +210,22 @@ class VisionEnv(base_environment.BaseTaskEnv):
     self.processor = image_processor.ImageProcessor(_VISION)
     self._images: list[np.ndarray] = []
     self._crop_env: geo3k.Geo3kCropEnvironment | None = None
+    self._assistant_actions: list[str] = []
+    self._scored_terminal: bool = False
+    if kind == "geo3k-multi":
+      self.final_reward_fn = self._multi_turn_fallback_reward
+
+  def _multi_turn_fallback_reward(self) -> float:
+    if self._scored_terminal or not self._assistant_actions:
+      return 0.0
+    self._scored_terminal = True
+    return geo3k.geometry_reward(
+        "\n".join(self._assistant_actions), str(self.vision_task.answer)
+    )
 
   def _initial_observation(self) -> str:
+    self._assistant_actions = []
+    self._scored_terminal = False
     if self.kind == "timelens":
       frames, times = _video_frames(
           self.vision_task.videos[0], self.max_images, fps=self.video_fps
@@ -250,6 +264,7 @@ class VisionEnv(base_environment.BaseTaskEnv):
     return np.stack(self._images)
 
   def _step_impl(self, action: str) -> base_environment.EnvStepResult:
+    self._assistant_actions.append(action)
     if self.kind == "timelens":
       # TimeLens uses a reward function after the sampler reports truncation.
       return base_environment.EnvStepResult(
@@ -259,10 +274,12 @@ class VisionEnv(base_environment.BaseTaskEnv):
       observation = self._crop_env.step(action)
       if observation is not None:
         if observation.done:
-          # Grade any final \boxed{} present on the terminal turn so responses
-          # that include both a tool call and a final answer match Miles' math
-          # grader instead of silently scoring 0.0.
-          reward = geo3k.geometry_reward(action, str(self.vision_task.answer))
+          # Grade the last \boxed{} across all assistant turns so multi-turn
+          # episodes match Miles' rm_type=math grading over full responses.
+          self._scored_terminal = True
+          reward = geo3k.geometry_reward(
+              "\n".join(self._assistant_actions), str(self.vision_task.answer)
+          )
           return base_environment.EnvStepResult(
               observation=None, reward=reward, done=True, info={}
           )
@@ -283,9 +300,12 @@ class VisionEnv(base_environment.BaseTaskEnv):
         return base_environment.EnvStepResult(
             observation=message, reward=0.0, done=False, info={}
         )
+    self._scored_terminal = True
     return base_environment.EnvStepResult(
         observation=None,
-        reward=geo3k.geometry_reward(action, str(self.vision_task.answer)),
+        reward=geo3k.geometry_reward(
+            "\n".join(self._assistant_actions), str(self.vision_task.answer)
+        ),
         done=True,
         info={},
     )
@@ -487,6 +507,18 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
     self._video_timestamps: list[float] = []
     self._crop_env: geo3k.Geo3kCropEnvironment | None = None
     self._vision_tower_jit: Any = None
+    self._assistant_actions: list[str] = []
+    self._scored_terminal: bool = False
+    if kind == "geo3k-multi":
+      self.final_reward_fn = self._multi_turn_fallback_reward
+
+  def _multi_turn_fallback_reward(self) -> float:
+    if self._scored_terminal or not self._assistant_actions:
+      return 0.0
+    self._scored_terminal = True
+    return geo3k.geometry_reward(
+        "\n".join(self._assistant_actions), str(self.vision_task.answer)
+    )
 
   def _prepare_pil_image(self, im: Image.Image) -> Image.Image:
     """Normalizes a PIL image so vLLM and JAX share identical patch grids."""
@@ -522,6 +554,8 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
     return "<|vision_start|>" + ("<|image_pad|>" * n_tok) + "<|vision_end|>"
 
   def _initial_observation(self) -> str:
+    self._assistant_actions = []
+    self._scored_terminal = False
     if self.kind == "timelens":
       frames, timestamps = qwen_vl_proc.decode_video_frames_timelens(
           self.vision_task.videos[0],
@@ -734,9 +768,6 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
       model_path: str | None = None,
   ) -> dict[str, Any]:
     """Attaches trainer-ready `(visual_embeds, deepstack_embeds, mrope_positions)`."""
-    visual_embeds, deepstack_embeds = self._encode_all_media(
-        vision_encoder, fallback_model_path=model_path
-    )
     p_toks = np.asarray(rl_traj.get("prompt_tokens", ()), dtype=np.int32).ravel()
     p_len = rl_traj.get("prompt_length")
     if p_len is not None and int(p_len) < p_toks.size:
@@ -745,6 +776,30 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
         rl_traj.get("conversation_tokens", ()), dtype=np.int32
     ).ravel()
     full_ids = np.concatenate([p_toks, c_toks], axis=0)
+    # Trim any trailing cropped images whose observation was dropped by
+    # MAX_CONTEXT_LIMIT_REACHED before being appended to conversation_tokens.
+    if self._image_grids:
+      img_pad_count = int(
+          np.count_nonzero(full_ids == self.processor.image_token_id)
+      )
+      merge_sq = self.processor.spatial_merge_size**2
+      used_imgs = 0
+      tok_acc = 0
+      for g in self._image_grids:
+        t, h, w = [int(x) for x in np.asarray(g).reshape(-1)[:3]]
+        n_tok = (t * h * w) // merge_sq
+        if tok_acc + n_tok <= img_pad_count:
+          tok_acc += n_tok
+          used_imgs += 1
+        else:
+          break
+      if used_imgs < len(self._image_grids):
+        self._pil_images = self._pil_images[:used_imgs]
+        self._image_pvs = self._image_pvs[:used_imgs]
+        self._image_grids = self._image_grids[:used_imgs]
+    visual_embeds, deepstack_embeds = self._encode_all_media(
+        vision_encoder, fallback_model_path=model_path
+    )
     image_grid, video_grid = self._grid_arrays()
     mrope_positions = self.processor.compute_positions(
         full_ids,
@@ -758,6 +813,7 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
     }
 
   def _step_impl(self, action: str) -> base_environment.EnvStepResult:
+    self._assistant_actions.append(action)
     if self.kind == "timelens":
       return base_environment.EnvStepResult(
           observation=None, reward=0.0, done=True, info={}
@@ -766,7 +822,10 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
       observation = self._crop_env.step(action)
       if observation is not None:
         if observation.done:
-          reward = geo3k.geometry_reward(action, str(self.vision_task.answer))
+          self._scored_terminal = True
+          reward = geo3k.geometry_reward(
+              "\n".join(self._assistant_actions), str(self.vision_task.answer)
+          )
           return base_environment.EnvStepResult(
               observation=None, reward=reward, done=True, info={}
           )
@@ -789,9 +848,12 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
         return base_environment.EnvStepResult(
             observation=message, reward=0.0, done=False, info={}
         )
+    self._scored_terminal = True
     return base_environment.EnvStepResult(
         observation=None,
-        reward=geo3k.geometry_reward(action, str(self.vision_task.answer)),
+        reward=geo3k.geometry_reward(
+            "\n".join(self._assistant_actions), str(self.vision_task.answer)
+        ),
         done=True,
         info={},
     )
