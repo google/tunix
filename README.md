@@ -55,6 +55,8 @@ tuning workflows on top of the XLA and JAX infrastructure. See [Design Overview]
           Optimization)
       -   [Dr.GRPO](https://arxiv.org/abs/2503.20783) (Distributionally Robust
           GRPO)
+    -   [OPD](https://github.com/google/tunix/tree/main/tunix/examples/rl/opd)
+        (On-Policy Distillation)
 -   **[Agentic RL](https://tunix.readthedocs.io/en/latest/agentic_rl.html)**:
     -   Multi-turn tool use
     -   Asynchronous rollout for high-throughput trajectory collection
@@ -62,6 +64,10 @@ tuning workflows on top of the XLA and JAX infrastructure. See [Design Overview]
 
 ## News
 
+-   [2026/12]
+    [On-Policy Distillation](https://github.com/google/tunix/tree/main/tunix/examples/rl/opd)
+    (OPD) is supported in distributed RL training: the student learns from a
+    frozen teacher on its own rollouts, optionally combined with GRPO.
 -   [2026/04] Gemma4 models are supported in Tunix! Stay tuned for upcoming training recipes.
 -   [2026/01] Tunix model now supports efficient kernel execution ([splash attn](https://github.com/google/tunix/blob/main/tunix/models/qwen3/model.py#L150-L151), [GMM MoE](https://github.com/google/tunix/blob/main/tunix/models/qwen3/model.py#L638)).
 -   [2025/12] [Agentic RL Training](https://github.com/google/tunix/tree/main/tunix/rl/agentic) has been released, with efficient support of multi-turn agent-env interaction, tool usage, async rollout, etc.
