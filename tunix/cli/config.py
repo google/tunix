@@ -1210,17 +1210,17 @@ class HyperParameters:
 
     try:
       axis_shapes = ast.literal_eval(shape)
-    except (ValueError, SyntaxError) as e:
+    except (ValueError, SyntaxError, TypeError) as e:
       raise ValueError(
           "Invalid 'shape' key in 'mesh' configuration:"
-          f" {mesh_config.get('shape')}"
+          f" {shape}"
       ) from e
     try:
       axis_names = ast.literal_eval(names)
-    except (ValueError, SyntaxError) as e:
+    except (ValueError, SyntaxError, TypeError) as e:
       raise ValueError(
           "Invalid 'axis_names' key in 'mesh' configuration:"
-          f" {mesh_config.get('axis_names')}"
+          f" {names}"
       ) from e
 
     if not isinstance(axis_shapes, tuple):

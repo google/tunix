@@ -606,6 +606,16 @@ class ConfigTest(parameterized.TestCase):
           error_regex="Invalid 'axis_names' key in 'mesh' configuration",
       ),
       dict(
+          testcase_name="shape_unhashable_set_item",
+          raw_keys={
+              "model_config": {
+                  "mesh": {"shape": "({[1]},)", "axis_names": "('a',)"}
+              }
+          },
+          mock_num_devices=8,
+          error_regex="Invalid 'shape' key in 'mesh' configuration",
+      ),
+      dict(
           testcase_name="shape_not_tuple",
           raw_keys={
               "model_config": {
