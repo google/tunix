@@ -31,6 +31,32 @@ class TokenizerType(enum.Enum):
   NONE: str = 'none'  # Represents no tokenizer  # pyrefly: ignore[invalid-annotation]
 
 
+def _sanitize_part(part: Any) -> Any:
+  """Strips control tokens from one part of a list-style message content."""
+  if isinstance(part, dict) and isinstance(part.get('text'), str):
+    text = token_sanitization.sanitize_control_tokens(part['text'])
+    return {**part, 'text': text}
+  if isinstance(part, str):
+    return token_sanitization.sanitize_control_tokens(part)
+  return part
+
+
+def _sanitize_message(message: dict[str, Any]) -> dict[str, Any]:
+  """Strips control tokens from a message's content, whatever its shape.
+
+  Content can be a string, or a list of parts for multimodal messages, and a
+  message can have no content at all (for example an assistant tool call).
+  """
+  if 'content' not in message:
+    return message
+  content = message['content']
+  if isinstance(content, list):
+    content = [_sanitize_part(part) for part in content]
+  else:
+    content = token_sanitization.sanitize_control_tokens(content)
+  return {**message, 'content': content}
+
+
 class TokenizerAdapter:
   """Wrapper for different tokenizers used in sampler."""
 
@@ -169,13 +195,7 @@ class TokenizerAdapter:
     Raises:
       NotImplementedError: If chat templating is not supported by the tokenizer.
     """
-    messages = [
-        {
-            **m,
-            'content': token_sanitization.sanitize_control_tokens(m['content']),
-        }
-        for m in messages
-    ]
+    messages = [_sanitize_message(m) for m in messages]
     if self._tokenizer_type == TokenizerType.HF:
       return self._tokenizer.apply_chat_template(
           messages,
