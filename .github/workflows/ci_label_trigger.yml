@@ -1,0 +1,103 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Decouples PR label handling from `build_and_test_tunix.yml`:
+# - When a maintainer applies `ready-to-submit`, re-runs the latest
+#   `Tunix Package Tests` pull_request run on the PR head SHA so live labels
+#   enable TPU tests without clobbering existing check runs on unrelated labels.
+# - When a non-Copybara PR pushes new commits or reopens, removes any stale
+#   `ready-to-submit` label so a maintainer must re-approve TPU execution.
+
+name: Trigger CI on PR Label
+
+on:
+  # zizmor: ignore[dangerous-triggers] Never checks out or executes PR code:
+  # trigger_ci_on_ready_to_submit checks out only `.github/scripts` from the
+  # base branch and calls the Actions REST API by run ID;
+  # clear_stale_ready_to_submit only calls the Issues Labels REST API.
+  pull_request_target:
+    types: [labeled, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  trigger_ci_on_ready_to_submit:
+    name: Trigger CI on ready-to-submit Label
+    if: ${{ github.event.action == 'labeled' && github.event.pull_request.state == 'open' && github.event.label.name == 'ready-to-submit' }}
+    concurrency:
+      group: "ci-label-trigger-pr-${{ github.event.pull_request.number }}"
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out CI scripts from base branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Re-run Tunix Package Tests for PR head commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash .github/scripts/rerun_ci_for_pr.sh
+
+  clear_stale_ready_to_submit:
+    name: Clear Stale ready-to-submit Label
+    if: ${{ (github.event.action == 'synchronize' || github.event.action == 'reopened') && github.event.pull_request.user.login != 'copybara-service[bot]' && contains(github.event.pull_request.labels.*.name, 'ready-to-submit') }}
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Remove stale ready-to-submit label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || [[ ! "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid PR_NUMBER ('${PR_NUMBER:-}') or HEAD_SHA ('${HEAD_SHA:-}')."
+            exit 1
+          fi
+          retry_sleep="${API_RETRY_SLEEP_SECONDS:-5}"
+          err=""
+          for attempt in 1 2 3; do
+            if ! live_head_sha=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha // ""' 2>&1); then
+              err="failed to read live head SHA: ${live_head_sha}"
+            elif [[ ! "${live_head_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+              err="unexpected live head SHA response: ${live_head_sha}"
+            elif [[ "${live_head_sha}" != "${HEAD_SHA}" ]]; then
+              echo "PR #${PR_NUMBER} head SHA moved from ${HEAD_SHA} to ${live_head_sha}; skipping stale label removal."
+              exit 0
+            elif err=$(gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/ready-to-submit" 2>&1); then
+              echo "Removed stale 'ready-to-submit' label from PR #${PR_NUMBER}."
+              exit 0
+            elif [[ "${err}" == *"HTTP 404"* ]]; then
+              echo "Label 'ready-to-submit' already absent on PR #${PR_NUMBER}; ignoring HTTP 404."
+              exit 0
+            fi
+            if (( attempt < 3 )); then
+              echo "Warning: attempt ${attempt} to remove 'ready-to-submit' label from PR #${PR_NUMBER} failed; retrying: ${err}"
+              sleep "${retry_sleep}"
+            fi
+          done
+          echo "::error::Failed to remove 'ready-to-submit' label from PR #${PR_NUMBER}: ${err}"
+          exit 1
