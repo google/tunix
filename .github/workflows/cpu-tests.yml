@@ -207,6 +207,8 @@ jobs:
         if: ${{ matrix.shard == 'dist_rl' }}
         run: |
           # TODO(tunix-dev): add back raiden tests after tpu_sync lib is ready.
+          # tests/tests/shim_test.py runs here with the distributed-RL modules
+          # that its remaining shims alias.
           python -m pytest tests/rl/common/ tests/rl/train/ tests/rl/weight_sync/ tests/rl/rollout/ tests/rl/infra/queue/ tests/rl/infra/worker/ tests/rl/infra/orchestrator/ tests/rl/distillation/ tests/rl/rl_program_test.py tests/rl/rl_program_opd_test.py tests/deployment/ tests/tests/shim_test.py tests/trajectory/ tests/tests/rl/ tests/benchmarks/ tests/examples/rl/ tests/recipes/ -n auto --dist loadscope -v --tb=short \
             --ignore-glob='*/raiden_*.py' \
             --ignore=tests/examples/rl/frozenlake/v1/frozenlake_gpu_test.py \

@@ -613,9 +613,10 @@ interactively zoom, pan, and query the execution trace, as shown below:
 
 ## Distributed RL OpenTelemetry Event Logs and Perfetto Traces
 
-For disaggregated distributed RL runs (`tunix.dist_rl`), orchestrator, rollout,
-trainer, and weight-sync processes emit structured OpenTelemetry event logs
-(`tunix.lineage.*`, `tunix.event.*`, `tunix.step.commit`). Use the offline
+For disaggregated distributed RL runs (`tunix.rl.infra`, `tunix.deployment`),
+orchestrator, rollout, trainer, and weight-sync processes emit structured
+OpenTelemetry event logs (`tunix.lineage.*`, `tunix.event.*`,
+`tunix.step.commit`). Use the offline
 converter `tunix.rl.common.lineage_perfetto` to turn one
 run's event logs into Chrome Trace Event JSON for
 [Perfetto UI](https://ui.perfetto.dev/) or programmatic analysis.
