@@ -31,7 +31,7 @@ class TokenizerType(enum.Enum):
   NONE: str = 'none'  # Represents no tokenizer  # pyrefly: ignore[invalid-annotation]
 
 
-def _sanitize_part(part: Any) -> Any:
+def _sanitize_part(part: str | dict[str, Any]) -> str | dict[str, Any]:
   """Strips control tokens from one part of a list-style message content."""
   if isinstance(part, dict) and isinstance(part.get('text'), str):
     text = token_sanitization.sanitize_control_tokens(part['text'])
