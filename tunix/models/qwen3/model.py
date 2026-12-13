@@ -124,12 +124,32 @@ def _tokamax_splash_libs():
   try:
     from tokamax._src.ops.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top
     from tokamax._src.ops.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top
-  except ImportError as e:
-    raise ImportError(
-        "The Tokamax splash_attention backend requires the 'tokamax' package."
-        'Install it with `pip install tokamax` or keep the default'
-        ' `splash_attention_impl=SplashAttentionImpl.JAX`'
-    ) from e
+  except ModuleNotFoundError as primary_err:
+    if primary_err.name == 'tokamax':
+      raise ImportError(
+          "The Tokamax splash_attention backend requires the 'tokamax' package."
+          ' Install it with `pip install tokamax` or keep the default'
+          ' `splash_attention_impl=SplashAttentionImpl.JAX`'
+      ) from primary_err
+    if not (
+        primary_err.name
+        and primary_err.name.startswith('tokamax._src.ops.splash_attention')
+    ):
+      raise
+    try:
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as tokamax_splash_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+      from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_mask as tokamax_splash_mask_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+    except ModuleNotFoundError as fallback_err:
+      if not (
+          fallback_err.name
+          and fallback_err.name.startswith('tokamax._src.ops.experimental')
+      ):
+        raise
+      raise ImportError(
+          "The Tokamax splash_attention backend requires the 'tokamax' package."
+          ' Install it with `pip install tokamax` or keep the default'
+          ' `splash_attention_impl=SplashAttentionImpl.JAX`'
+      ) from fallback_err
   return tokamax_splash_lib, tokamax_splash_mask_lib
 
 

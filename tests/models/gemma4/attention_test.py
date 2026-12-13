@@ -1579,6 +1579,74 @@ class AttentionTest(parameterized.TestCase):
     np.testing.assert_allclose(k, ref_k, atol=1e-6)
     np.testing.assert_allclose(v, ref_v, atol=1e-6)
 
+  def test_tokamax_splash_libs_fallback_and_missing(self):
+    fake_kernel = mock.MagicMock()
+    fake_mask = mock.MagicMock()
+    fake_exp = mock.MagicMock(
+        splash_attention_kernel=fake_kernel, splash_attention_mask=fake_mask
+    )
+    with mock.patch.dict(
+        'sys.modules',
+        {
+            'tokamax._src.ops.splash_attention': None,
+            'tokamax._src.ops.experimental.tpu.splash_attention': fake_exp,
+            'tokamax._src.ops.experimental.tpu.splash_attention.splash_attention_kernel': (
+                fake_kernel
+            ),
+            'tokamax._src.ops.experimental.tpu.splash_attention.splash_attention_mask': (
+                fake_mask
+            ),
+        },
+    ):
+      self.assertEqual(
+          attention_lib._tokamax_splash_libs(), (fake_kernel, fake_mask)
+      )
+    real_import = __import__
+
+    def _raise_missing_tokamax(name, *args, **kwargs):
+      if name.startswith('tokamax'):
+        raise ModuleNotFoundError("No module named 'tokamax'", name='tokamax')
+      return real_import(name, *args, **kwargs)
+
+    with mock.patch('builtins.__import__', side_effect=_raise_missing_tokamax):
+      with self.assertRaisesRegex(ImportError, 'pip install tokamax'):
+        attention_lib._tokamax_splash_libs()
+    with mock.patch.dict(
+        'sys.modules',
+        {
+            'tokamax._src.ops.splash_attention': None,
+            'tokamax._src.ops.experimental.tpu.splash_attention': None,
+        },
+    ):
+      with self.assertRaisesRegex(ImportError, 'pip install tokamax'):
+        attention_lib._tokamax_splash_libs()
+
+    def _raise_transitive_primary(name, *args, **kwargs):
+      if name == 'tokamax._src.ops.splash_attention':
+        raise ModuleNotFoundError('missing dep', name='unrelated_dep')
+      return real_import(name, *args, **kwargs)
+
+    with mock.patch(
+        'builtins.__import__', side_effect=_raise_transitive_primary
+    ):
+      with self.assertRaisesRegex(ModuleNotFoundError, 'missing dep'):
+        attention_lib._tokamax_splash_libs()
+
+    def _raise_transitive_fallback(name, *args, **kwargs):
+      if name == 'tokamax._src.ops.splash_attention':
+        raise ModuleNotFoundError(
+            'no splash', name='tokamax._src.ops.splash_attention'
+        )
+      if name == 'tokamax._src.ops.experimental.tpu.splash_attention':
+        raise ModuleNotFoundError('missing fallback dep', name='unrelated_dep')
+      return real_import(name, *args, **kwargs)
+
+    with mock.patch(
+        'builtins.__import__', side_effect=_raise_transitive_fallback
+    ):
+      with self.assertRaisesRegex(ModuleNotFoundError, 'missing fallback dep'):
+        attention_lib._tokamax_splash_libs()
+
 
 if __name__ == '__main__':
   if '--xla_force_host_platform_device_count' not in os.environ.get(
