@@ -16,6 +16,7 @@
 
 import copy
 import pickle
+from typing import Any
 
 from absl.testing import absltest
 from unittest import mock
@@ -29,21 +30,21 @@ AutoTokenizer = transformers.AutoTokenizer
 class _FakeTokenizer:
   """A picklable tokenizer with the methods the adapter requires."""
 
-  bos_token = '<bos>'
+  bos_token: str = '<bos>'
 
-  def encode(self, text, **kwargs):
+  def encode(self, text: str, **kwargs: Any) -> list[int]:
     return [1, 2, 3]
 
-  def decode(self, ids, **kwargs):
+  def decode(self, ids: list[int], **kwargs: Any) -> str:
     return 'decoded'
 
-  def bos_id(self):
+  def bos_id(self) -> int:
     return 11
 
-  def eos_id(self):
+  def eos_id(self) -> int:
     return 12
 
-  def pad_id(self):
+  def pad_id(self) -> int:
     return 0
 
 
