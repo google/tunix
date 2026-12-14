@@ -369,7 +369,6 @@ class RLEngine:
           "Rollout config is a dict but missing a train config. Provided"
           f" config: {self.cluster_config.rollout_config}"
       )
-    self._validate_zero_tim_cluster_config()
 
     # Resolved (tp, dp, ep) of this process's rollout engine under host-local
     # rollout; None otherwise.
@@ -800,49 +799,6 @@ class RLEngine:
     else:
       raise NotImplementedError("Loading from path is not supported yet.")
 
-  def _validate_zero_tim_cluster_config(self) -> None:
-    """Fails fast before model loading when Zero-TIM cluster flags conflict."""
-    if not self.get_rollout_config(
-        mode=Mode.TRAIN
-    ).rollout_vanilla_v2_is_zero_tim:
-      return
-    if self.cluster_config.rollout_engine != "vanilla_v2":
-      raise ValueError(
-          "rollout_vanilla_v2_is_zero_tim=True requires"
-          " rollout_engine='vanilla_v2'; got"
-          f" {self.cluster_config.rollout_engine!r}."
-      )
-    # TODO(yatlas): Support sequence packing with Zero-TIM by plumbing
-    # `segment_alignment_boundary=paged_attention.online_update_width()` into
-    # `rl_utils.pack_sequences` / `packing.pack_chunk` so every packed segment
-    # starts on a KV compute tile boundary.
-    if configs.is_sequence_packing_enabled(self.cluster_config.training_config):
-      raise ValueError(
-          "rollout_vanilla_v2_is_zero_tim=True is not supported with"
-          " sequence packing."
-      )
-
-  def _validate_zero_tim_models(self) -> None:
-    """Fails fast when rollout and model Zero-TIM flags disagree."""
-    is_zero_tim = self.get_rollout_config(
-        mode=Mode.TRAIN
-    ).rollout_vanilla_v2_is_zero_tim
-    for role, model in (
-        ("train_actor", self.train_actor),
-        ("reference", self.reference),
-        ("rollout_actor", self.rollout_actor),
-    ):
-      if model is None:
-        continue
-      model_cfg = getattr(model, "config", None)
-      if hasattr(model_cfg, "is_zero_tim") and (
-          bool(model_cfg.is_zero_tim) != bool(is_zero_tim)
-      ):
-        raise ValueError(
-            f"rollout_vanilla_v2_is_zero_tim={is_zero_tim} conflicts with"
-            f" {role} model.config.is_zero_tim={model_cfg.is_zero_tim}."
-        )
-
   def _init_engine(self):
     """Initializes the RL engine."""
     if isinstance(
@@ -857,7 +813,6 @@ class RLEngine:
           "`'vanilla_v2'`, or `'vllm'`. Received:"
           f" '{self.cluster_config.rollout_engine}'."
       )
-    self._validate_zero_tim_models()
 
     # Initialize the performance tracer before building trainers and rollout.
     self._perf = perf_trace.NoopTracer()
@@ -1287,8 +1242,8 @@ class RLEngine:
     are logged and never interrupt training.
 
     Args:
-      trajectory_metrics: `(trajectory_id, metrics)` pairs, where `metrics` is a
-        JSON-serializable dict stored in `TrajectoryMetrics.extra`.
+      trajectory_metrics: `(trajectory_id, metrics)` pairs, where `metrics` is
+        a JSON-serializable dict stored in `TrajectoryMetrics.extra`.
       mode: The mode (TRAIN or EVAL) the trajectories were generated in.
       step: The global step the trajectories belong to.
     """
@@ -1683,7 +1638,8 @@ class RLEngine:
       if prompts is not None:
         raise ValueError("Provide exactly one of prompts or prompt_token_ids.")
       prompt_rows: list[Any] = [
-          packing.as_token_ids(row) for row in prompt_token_ids
+          packing.as_token_ids(row)
+          for row in prompt_token_ids
       ]
     else:
       if prompts is None:
@@ -1895,9 +1851,6 @@ class RLEngine:
             pad_id,
             eos_id,
             temperature=temperature,
-            is_zero_tim=self.get_rollout_config(
-                mode=Mode.TRAIN
-            ).rollout_vanilla_v2_is_zero_tim,
             **kwargs,
         )
 
@@ -2014,9 +1967,6 @@ class RLEngine:
           stop_gradient=True,
           temperature=temperature,
           chunk_size=self.cluster_config.training_config.compute_logps_chunk_size,
-          is_zero_tim=self.get_rollout_config(
-              mode=Mode.TRAIN
-          ).rollout_vanilla_v2_is_zero_tim,
       )
       actor_per_token_logps = self._compute_chunked_logps(
           compute,

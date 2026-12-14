@@ -118,10 +118,9 @@ class PPOLearner(rl_learner.RLLearner[PPOConfig]):
         self.rl_engine.inference_worker._models.get("reward", None)
     )
 
-    rollout_config = self.rl_engine.get_rollout_config(
+    self.algo_config.temperature = self.rl_engine.get_rollout_config(
         mode=rl_engine_lib.Mode.TRAIN
-    )
-    self.algo_config.temperature = rollout_config.temperature
+    ).temperature
 
     # ===== Configure the actor (policy) trainer =====
     # policy_loss_fn is retrieved from the registry.
@@ -135,7 +134,6 @@ class PPOLearner(rl_learner.RLLearner[PPOConfig]):
         pad_id=self.rl_engine.rollout.pad_id(),
         eos_id=self.rl_engine.rollout.eos_id(),
         compute_logps_chunk_size=self.rl_engine.cluster_config.training_config.compute_logps_chunk_size,
-        is_zero_tim=rollout_config.rollout_vanilla_v2_is_zero_tim,
     )
     self.rl_engine.actor_trainer.with_loss_fn(loss_fn, has_aux=True)
     self.rl_engine.actor_trainer.with_gen_model_input_fn(
