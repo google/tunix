@@ -114,6 +114,10 @@ class WorkerRegistry:
     worker_id = info.worker_id
     if not info.roles:
       raise ValueError(f"worker {worker_id!r} declares no roles")
+    if datatypes.ALLOCATED_CHIPS_METADATA_KEY in info.resources:
+      datatypes.validate_allocated_chips(
+          info.resources[datatypes.ALLOCATED_CHIPS_METADATA_KEY]
+      )
     if self._closed:
       raise discovery.RegistrationUnavailableError(
           f"Worker registration is closed; cannot register {worker_id!r}."
@@ -274,6 +278,12 @@ class WorkerRegistry:
     resources: dict[str, Any] = {"remote": True, "address": service_address}
     if "trajectory_store_config" in md:
       resources["trajectory_store_config"] = md["trajectory_store_config"]
+    if datatypes.ALLOCATED_CHIPS_METADATA_KEY in md:
+      resources[datatypes.ALLOCATED_CHIPS_METADATA_KEY] = (
+          datatypes.validate_allocated_chips(
+              md[datatypes.ALLOCATED_CHIPS_METADATA_KEY]
+          )
+      )
     info = datatypes.WorkerInfo(
         worker_id=worker_id,
         instance_id=instance_id,
@@ -368,6 +378,13 @@ class WorkerRegistry:
         worker_id,
         sorted(info.roles),
     )
+    if datatypes.ALLOCATED_CHIPS_METADATA_KEY not in info.resources:
+      logging.warning(
+          "Worker %r registered without metadata[%r]; its chips are omitted"
+          " from cluster chip metrics.",
+          worker_id,
+          datatypes.ALLOCATED_CHIPS_METADATA_KEY,
+      )
     return info
 
   def wait_for_workers(
@@ -423,6 +440,10 @@ class WorkerRegistry:
       expected_handle: remote_execution.ActorHandle,
   ) -> bool:
     """Updates `info.resources` for `worker_id` under the registry lock if `expected_handle` matches."""
+    if datatypes.ALLOCATED_CHIPS_METADATA_KEY in resources:
+      datatypes.validate_allocated_chips(
+          resources[datatypes.ALLOCATED_CHIPS_METADATA_KEY]
+      )
     with self._lock:
       entry = self._entries.get(worker_id)
       if entry is None or entry.handle is not expected_handle:
