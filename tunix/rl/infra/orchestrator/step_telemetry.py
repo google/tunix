@@ -23,11 +23,29 @@ running program.
 import collections
 from collections.abc import Hashable, Mapping, Sequence
 import dataclasses
-from typing import Any
+from typing import Any, Literal, get_args
 
 import numpy as np
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
+
+TokenFate = Literal[
+    "effective",
+    "zero_advantage",
+    "loss_masked",
+    "invalid",
+    "filtered",
+]
+TOKEN_FATES: tuple[TokenFate, ...] = get_args(TokenFate)
+
+FilterReason = Literal["version_window", "tied_rewards"]
+FILTER_REASON_VERSION_WINDOW: FilterReason = "version_window"
+FILTER_REASON_TIED_REWARDS: FilterReason = "tied_rewards"
+
+# Shared with `rl_program._collect_and_log_step_metrics`'s
+# `advantage_nonzero_frac` threshold so `zero_advantage` token counts stay
+# consistent with W&B scalars despite float32 rounding noise around zero.
+ZERO_ADVANTAGE_ATOL = 1e-8
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -508,3 +526,146 @@ def slowest_rollouts_summary(
     fields.append(f"worker={window.worker_id}")
     described.append(" ".join(fields))
   return f"slowest {len(described)} of {len(timed)}: " + " | ".join(described)
+
+
+def sampled_tokens(item: datatypes.TrajectoryItem) -> int | None:
+  """Returns how many completion tokens `item` sampled, if recorded."""
+  if not isinstance(item.traj, Mapping):
+    return None
+  turn_lengths = item.traj.get("assistant_turn_lengths")
+  return None if turn_lengths is None else int(sum(turn_lengths))
+
+
+def _check_loss_tokens(
+    item: datatypes.TrajectoryItem,
+    loss_tokens: int,
+    sampled: int,
+    mask_name: str,
+) -> int:
+  """Raises `ValueError` when masked-in loss tokens exceed `sampled_tokens`."""
+  if loss_tokens > sampled:
+    raise ValueError(
+        f"{item.traj_id}: {mask_name} has {loss_tokens} nonzero tokens,"
+        f" exceeding sampled_tokens {sampled}."
+    )
+  return loss_tokens
+
+
+def classify_scored_tokens(
+    items: Sequence[datatypes.TrajectoryItem],
+    payloads: Sequence[datatypes.RLTrainerPayload],
+) -> dict[TokenFate, int]:
+  """Partitions critique-time sampled tokens across goodput fates.
+
+  Runs at critique time (or after OPD), before downstream batch-assembly
+  truncation or post-critique loss masking.
+
+  Args:
+    items: Trajectory items in the scored prompt group.
+    payloads: Corresponding trainer payloads with completion masks and
+      advantages.
+
+  Returns:
+    Non-zero token counts keyed by `TokenFate`.
+  """
+  effective = zero_advantage = loss_masked = invalid = 0
+  for item, payload in zip(items, payloads, strict=True):
+    sampled = sampled_tokens(item)
+    if sampled is None:
+      continue
+    # Only trajectories with invalid status (`FAILED`, `TIMEOUT`,
+    # `ENV_TIMEOUT`, `CANCELLED`) count as `invalid`. Valid-status rollouts
+    # masked out by `overlong_filter=True` flow through `completion_mask` (all
+    # zeros) so their tokens land in `loss_masked`.
+    if item.has_invalid_status:
+      invalid += sampled
+      continue
+    loss_mask = np.asarray(payload.completion_mask) != 0
+    advantages = np.asarray(payload.advantages, dtype=np.float32)
+    if advantages.size == 1:
+      advantages = advantages.reshape(())
+    elif advantages.shape != loss_mask.shape:
+      raise ValueError(
+          f"{item.traj_id}: advantages shape {advantages.shape} must be scalar"
+          f" or match completion_mask shape {loss_mask.shape}."
+      )
+    loss_tokens = _check_loss_tokens(
+        item, int(np.count_nonzero(loss_mask)), sampled, "completion_mask"
+    )
+    eff = int(
+        np.count_nonzero(loss_mask & (np.abs(advantages) > ZERO_ADVANTAGE_ATOL))
+    )
+    effective += eff
+    zero_advantage += loss_tokens - eff
+    loss_masked += sampled - loss_tokens
+  raw: dict[TokenFate, int] = {
+      "effective": effective,
+      "zero_advantage": zero_advantage,
+      "loss_masked": loss_masked,
+      "invalid": invalid,
+  }
+  return {fate: count for fate, count in raw.items() if count}
+
+
+def filtered_token_fates(
+    group: Sequence[datatypes.TrajectoryItem],
+    *,
+    filter_reason: FilterReason = FILTER_REASON_VERSION_WINDOW,
+) -> dict[TokenFate, int]:
+  """Maps a dropped group's sampled tokens to critique-time goodput fates."""
+  if filter_reason not in (
+      FILTER_REASON_VERSION_WINDOW,
+      FILTER_REASON_TIED_REWARDS,
+  ):
+    raise ValueError(f"Unknown filter_reason {filter_reason!r}.")
+  if filter_reason == FILTER_REASON_VERSION_WINDOW:
+    total = sum(sampled_tokens(item) or 0 for item in group)
+    return {"filtered": total} if total else {}
+  invalid = loss_masked = zero_advantage = 0
+  for item in group:
+    count = sampled_tokens(item)
+    if count is None:
+      continue
+    if item.has_invalid_status:
+      invalid += count
+      continue
+    if not item.is_valid:
+      # Valid-status rollouts with zeroed `conversation_masks` (e.g.
+      # `overlong_filter=True`) are masked out rather than zero-advantage.
+      loss_tokens = 0
+    elif (masks := item.traj.get("conversation_masks")) is None:
+      loss_tokens = count
+    else:
+      loss_tokens = _check_loss_tokens(
+          item,
+          int(np.count_nonzero(np.asarray(masks) != 0)),
+          count,
+          "conversation_masks",
+      )
+    zero_advantage += loss_tokens
+    loss_masked += count - loss_tokens
+  raw: dict[TokenFate, int] = {
+      "zero_advantage": zero_advantage,
+      "loss_masked": loss_masked,
+      "invalid": invalid,
+  }
+  return {fate: count for fate, count in raw.items() if count}
+
+
+def goodput_metrics(
+    fates: Mapping[TokenFate, int] | None,
+) -> dict[str, float]:
+  """Formats per-step token-fate counts into `efficiency/goodput/*` scalars."""
+  if not fates:
+    return {}
+  total = sum(fates.get(fate, 0) for fate in TOKEN_FATES)
+  if total <= 0:
+    return {}
+  metrics = {
+      f"efficiency/goodput/tokens/{fate}": float(fates.get(fate, 0))
+      for fate in TOKEN_FATES
+  }
+  metrics["efficiency/goodput/sample_goodput"] = float(
+      fates.get("effective", 0)
+  ) / float(total)
+  return metrics

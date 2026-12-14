@@ -19,7 +19,7 @@ import dataclasses
 import itertools
 import threading
 import types
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 import weakref
 
@@ -32,6 +32,7 @@ from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
+from tunix.rl import rl_program
 from tunix.rl.algo import algo_core
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
@@ -51,12 +52,11 @@ from tunix.rl.infra.orchestrator import step_telemetry
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import inference_worker as exp_inference_worker
 from tunix.rl.infra.worker import remote_execution
-from tunix.rl import rl_program
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.sft import utils as sft_utils
+from tunix.tests import test_common
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import worker_registry_testing
-from tunix.tests import test_common
 from tunix.trajectory import in_memory_store
 
 
@@ -9902,6 +9902,252 @@ class RLProgramTest(parameterized.TestCase):
         program.close()
 
     asyncio.run(_run())
+
+  def _goodput_program(
+      self,
+      *,
+      num_generations: int = 3,
+      max_steps: int = 2,
+      drop_zero_variance_groups: bool = False,
+      otel_meter_provider=None,
+  ) -> rl_program.StandardRLProgram:
+    program = rl_program.StandardRLProgram(
+        algo_config=algorithm_config.GRPOConfig(
+            num_generations=num_generations,
+            use_rollout_logps=False,
+            beta=0.0,
+            reward_mode="env",
+            drop_zero_variance_groups=drop_zero_variance_groups,
+        ),
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
+        dataset=[],
+        max_steps=max_steps,
+        reward_fns=[],
+        assembler=batch_assembly.SequencePackedBatchAssembler(
+            batch_size=1,
+            num_generations=num_generations,
+            mini_batch_size=1,
+            max_packed_len=32,
+        ),
+        batch_config=batch_assembly.BatchConfig(
+            mini_batch_size=1,
+            train_micro_batch_size=1,
+            max_seq_token_per_tpu=32,
+            max_response_length=1024,
+        ),
+        otel_meter_provider=otel_meter_provider,
+    )
+    self.addCleanup(program.close)
+    program.engine = self.mock_engine
+    return program
+
+  def _goodput_rollout(
+      self,
+      prompt_id: str,
+      group_index: int,
+      reward: float,
+      *,
+      status=datatypes.TrajectoryStatus.SUCCEEDED,
+      conversation_masks=None,
+      turn_lengths=(2, 2),
+  ) -> datatypes.TrajectoryItem:
+    # Default: two assistant turns of two sampled tokens around one env token;
+    # the last sampled token is masked out (3 loss tokens of 4 sampled).
+    masks = (
+        np.array([1, 1, 0, 1, 0], dtype=np.float32)
+        if conversation_masks is None
+        else conversation_masks
+    )
+    return datatypes.TrajectoryItem(
+        prompt_id=prompt_id,
+        group_index=group_index,
+        traj={
+            "policy_versions": [0],
+            "trajectory_reward": reward,
+            "status": status,
+            "conversation_text": [
+                {"role": "user", "content": "task"},
+                {"role": "assistant", "content": "answer"},
+            ],
+            "prompt_tokens": np.array([1, 2], dtype=np.int32),
+            "conversation_tokens": np.array([3, 4, 5, 6, 7], dtype=np.int32),
+            "conversation_masks": masks,
+            "assistant_turn_lengths": list(turn_lengths),
+        },
+    )
+
+  def test_train_stage_logs_goodput_metrics_and_resets_per_step(self):
+    """Logs efficiency/goodput/* scalars per step without OTel."""
+
+    async def _run():
+      self.mock_create_trainer_payloads.side_effect = (
+          self._orig_create_trainer_payloads
+      )
+      program = self._goodput_program()
+      logged: dict[tuple[str, int], float] = {}
+      orig_log_metric = program._log_metric
+
+      def _record_metric(name, value, step, **kwargs):
+        logged[(name, step)] = float(value)
+        orig_log_metric(name, value, step, **kwargs)
+
+      program._log_metric = _record_metric
+
+      # Stale drop before step 0 should land on step 0 and never leak to step 1.
+      program.policy_version = 1
+      for g_idx in range(3):
+        await program.raw_q.put(self._goodput_rollout("p_stale", g_idx, 1.0))
+      program.policy_version = 0
+
+      for item in (
+          self._goodput_rollout("p0", 0, 1.0),
+          self._goodput_rollout("p0", 1, 1.0),
+          self._goodput_rollout(
+              "p0", 2, 1.0, status=datatypes.TrajectoryStatus.FAILED
+          ),
+          self._goodput_rollout("p1", 0, 1.0),
+          self._goodput_rollout("p1", 1, 0.0),
+          self._goodput_rollout(
+              "p1",
+              2,
+              1.0,
+              status=datatypes.TrajectoryStatus.MAX_STEPS_REACHED,
+              conversation_masks=np.zeros(5, dtype=np.float32),
+          ),
+      ):
+        await program.raw_q.put(item)
+      await program.raw_q.close()
+      await program.critique_stage()
+      await program.train_stage()
+
+      def _step_goodput(step: int) -> dict[str, float]:
+        return {
+            k: v
+            for (k, s), v in logged.items()
+            if s == step and k.startswith("efficiency/goodput/")
+        }
+
+      # Step 0: p0 (6 zero_adv, 2 loss_masked, 4 invalid) + p_stale (12 filt).
+      self.assertEqual(
+          _step_goodput(0),
+          {
+              "efficiency/goodput/tokens/effective": 0.0,
+              "efficiency/goodput/tokens/zero_advantage": 6.0,
+              "efficiency/goodput/tokens/loss_masked": 2.0,
+              "efficiency/goodput/tokens/invalid": 4.0,
+              "efficiency/goodput/tokens/filtered": 12.0,
+              "efficiency/goodput/sample_goodput": 0.0,
+          },
+      )
+      # Step 1: p1 (6 effective, 2 + 4 overlong loss_masked); drops reset.
+      self.assertEqual(
+          _step_goodput(1),
+          {
+              "efficiency/goodput/tokens/effective": 6.0,
+              "efficiency/goodput/tokens/zero_advantage": 0.0,
+              "efficiency/goodput/tokens/loss_masked": 6.0,
+              "efficiency/goodput/tokens/invalid": 0.0,
+              "efficiency/goodput/tokens/filtered": 0.0,
+              "efficiency/goodput/sample_goodput": 0.5,
+          },
+      )
+      # Historical `rollout/invalid_trajectory_frac` keeps `item.is_valid`
+      # (which is False for `overlong_filter=True` rollouts).
+      self.assertAlmostEqual(
+          logged[("rollout/invalid_trajectory_frac", 0)], 1.0 / 3.0
+      )
+      self.assertAlmostEqual(
+          logged[("rollout/invalid_trajectory_frac", 1)], 1.0 / 3.0
+      )
+      self.assertEmpty(program._dropped_token_fates)
+
+    asyncio.run(_run())
+
+  def test_tied_drop_fail_early_and_abort_clear_dropped_token_fates(self):
+    """Tied drops accumulate fates, unknown reason fails early, aborts clear."""
+    program = self._goodput_program(
+        num_generations=4, max_steps=1, drop_zero_variance_groups=True
+    )
+    program.dispatch_window = mock.create_autospec(
+        program.dispatch_window, instance=True
+    )
+    program._relay = mock.create_autospec(
+        relay_coordinator.RelayCoordinator, instance=True
+    )
+    tied_group = [
+        self._goodput_rollout("p_tied", 0, 1.0, turn_lengths=(4,)),
+        self._goodput_rollout("p_tied", 1, 1.0, turn_lengths=(5,)),
+        self._goodput_rollout(
+            "p_tied",
+            2,
+            1.0,
+            status=datatypes.TrajectoryStatus.MAX_STEPS_REACHED,
+            conversation_masks=np.zeros(6, dtype=np.float32),
+            turn_lengths=(6,),
+        ),
+        self._goodput_rollout(
+            "p_tied",
+            3,
+            1.0,
+            status=datatypes.TrajectoryStatus.FAILED,
+            turn_lengths=(3,),
+        ),
+    ]
+    with self.assertRaisesRegex(ValueError, "Unknown filter_reason"):
+      program._on_raw_group_filtered(
+          tied_group, filter_reason=cast(Any, "bogus_reason")
+      )
+    program.dispatch_window.on_group_filtered.assert_not_called()
+    program._relay.release_dropped_refs.assert_not_called()
+    self.assertEmpty(program._dropped_token_fates)
+
+    # Valid tied items default to mask [1, 1, 0, 1, 0] (3 nonzero each):
+    # 3+3 zero_advantage, (4-3)+(5-3)+6=9 loss_masked, and 3 invalid.
+    program._drop_tied_group(tied_group)
+    self.assertEqual(
+        dict(program._dropped_token_fates),
+        {"zero_advantage": 6, "loss_masked": 9, "invalid": 3},
+    )
+
+    async def _exhaust_empty_train_stage():
+      await program.scored_q.close()
+      await program.train_stage()
+
+    asyncio.run(_exhaust_empty_train_stage())
+    self.assertEmpty(program._dropped_token_fates)
+
+    # Mid-step abort exercises `train_stage`'s `finally` cleanup.
+    abort_program = self._goodput_program(
+        num_generations=4, max_steps=1, drop_zero_variance_groups=True
+    )
+    abort_program._drop_tied_group(tied_group)
+    self.assertNotEmpty(abort_program._dropped_token_fates)
+
+    async def _abort_train_stage():
+      await abort_program.scored_q.abort(RuntimeError("mid-step abort"))
+      with self.assertRaisesRegex(RuntimeError, "mid-step abort"):
+        await abort_program.train_stage()
+
+    asyncio.run(_abort_train_stage())
+    self.assertEmpty(abort_program._dropped_token_fates)
+
+    # Failure before `train_stage` starts exercises `run_async`'s `finally`.
+    run_abort_program = self._goodput_program(
+        num_generations=4, max_steps=1, drop_zero_variance_groups=True
+    )
+    run_abort_program._drop_tied_group(tied_group)
+    self.assertNotEmpty(run_abort_program._dropped_token_fates)
+    self.mock_engine.prepare_rollout_policy = mock.AsyncMock(
+        side_effect=RuntimeError("init failed")
+    )
+
+    async def _abort_run_async():
+      with self.assertRaisesRegex(RuntimeError, "init failed"):
+        await run_abort_program.run_async(self.mock_engine)
+
+    asyncio.run(_abort_run_async())
+    self.assertEmpty(run_abort_program._dropped_token_fates)
 
   def test_train_stage_exports_otel_step_metrics(self):
     """Exports live training step, phase times, and step duration via OTel."""

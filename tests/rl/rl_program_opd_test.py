@@ -332,6 +332,36 @@ class OPDProgramTest(_ProgramTestCase):
         scored.reward_log_metrics["opd/skipped_trajectories"][0], 1
     )
 
+  async def test_opd_recomputes_post_opd_token_fates_with_overlong_masking(
+      self,
+  ):
+    # Tied task rewards produce all-zero pre-OPD advantages, while OPD masks
+    # the overlong first trajectory (2 sampled tokens -> loss_masked) and
+    # gives the second trajectory [0.0, +1.0] advantages (1 zero_advantage,
+    # 1 effective).
+    async def _mixed_signal_teacher(payloads):
+      del payloads
+      return [
+          np.array([-0.5, -100.0, -4.0], dtype=np.float32),
+          np.array([-2.0, -2.0], dtype=np.float32),
+      ]
+
+    program = self._program(
+        opd_config=_OPD(coefficient=1.0, task_reward_coefficient=0.0),
+        teacher_scorer=_mixed_signal_teacher,
+    )
+    group = _group(rewards=(0.0, 0.0))
+    group[0].traj["prompt_tokens"] = np.arange(4, dtype=np.int32)
+    group[0].traj["assistant_turn_lengths"] = [2]
+    group[1].traj["assistant_turn_lengths"] = [2]
+
+    scored = await self._critique(program, group)
+
+    self.assertEqual(
+        scored.token_fates,
+        {"effective": 1, "zero_advantage": 1, "loss_masked": 2},
+    )
+
   async def test_sequence_packing_skips_no_trajectory(self):
     # Sequence packing never truncates, so the 4-token prompt trains although
     # `batch_config.max_prompt_length` is 3.

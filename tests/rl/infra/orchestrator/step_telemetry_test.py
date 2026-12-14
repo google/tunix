@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any, cast
+
 from absl.testing import absltest
+from absl.testing import parameterized
+import numpy as np
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.infra.orchestrator import step_telemetry
@@ -534,6 +538,179 @@ class AggregateTrainerDataWaitTest(absltest.TestCase):
             "perf/trainer_data_wait_intra_step": 1.0,
             "perf/trainer_data_wait_max": 2.0,
         },
+    )
+
+
+def _payload(mask, advantages) -> datatypes.RLTrainerPayload:
+  mask_arr = np.asarray(mask, dtype=np.float32)
+  return datatypes.RLTrainerPayload(
+      prompt_ids=np.array([1], dtype=np.int32),
+      prompt_mask=np.array([1.0], dtype=np.float32),
+      completion_ids=np.arange(mask_arr.size, dtype=np.int32),
+      completion_mask=mask_arr,
+      advantages=np.asarray(advantages, dtype=np.float32),
+  )
+
+
+def _tok_item(
+    turn_lengths,
+    *,
+    status=datatypes.TrajectoryStatus.SUCCEEDED,
+    mask=None,
+) -> datatypes.TrajectoryItem:
+  traj: dict[str, object] = {"status": status}
+  if turn_lengths is not None:
+    traj["assistant_turn_lengths"] = turn_lengths
+  if mask is not None:
+    traj["conversation_masks"] = np.asarray(mask, dtype=np.float32)
+  return datatypes.TrajectoryItem(prompt_id="p0", group_index=0, traj=traj)
+
+
+class OrchestratorGoodputTelemetryTest(parameterized.TestCase):
+
+  def test_sampled_tokens_handles_missing_and_present_turn_lengths(self):
+    self.assertIsNone(
+        step_telemetry.sampled_tokens(
+            datatypes.TrajectoryItem(prompt_id="p0", group_index=0, traj=None)
+        )
+    )
+    self.assertIsNone(step_telemetry.sampled_tokens(_tok_item(None)))
+    self.assertEqual(step_telemetry.sampled_tokens(_tok_item([])), 0)
+    self.assertEqual(step_telemetry.sampled_tokens(_tok_item([3, 2])), 5)
+    np_count = step_telemetry.sampled_tokens(
+        _tok_item(np.array([3, 2], dtype=np.int32))
+    )
+    self.assertEqual(np_count, 5)
+    self.assertIs(type(np_count), int)
+
+  def test_classify_scored_tokens_partitions_fates_and_validates_shapes(self):
+    overlong = _tok_item(
+        (3,),
+        status=datatypes.TrajectoryStatus.MAX_STEPS_REACHED,
+        mask=[0, 0, 0],
+    )
+    self.assertFalse(overlong.is_valid)
+    items = [
+        _tok_item((4,)),
+        _tok_item((3,)),
+        overlong,
+        _tok_item((2,), status=datatypes.TrajectoryStatus.FAILED),
+        _tok_item((1,), status="timeout"),
+        _tok_item(None),
+    ]
+    payloads = [
+        _payload([1, 1, 1, 0], [0.5, -0.5, 1e-9, 0.0]),
+        _payload([1, 1, 0], [-0.25]),
+        _payload([0, 0, 0], [0.0, 0.0, 0.0]),
+        _payload([0, 0], [0.0, 0.0]),
+        _payload([0], [0.0]),
+        _payload([1], [1.0]),
+    ]
+    self.assertEqual(
+        step_telemetry.classify_scored_tokens(items, payloads),
+        {"effective": 4, "zero_advantage": 1, "loss_masked": 5, "invalid": 3},
+    )
+    # Exact loss_tokens == sampled boundary (standard TitoTokenStream layout).
+    self.assertEqual(
+        step_telemetry.classify_scored_tokens(
+            [_tok_item((3,))], [_payload([1, 1, 1], [0.5, 0.0, -0.5])]
+        ),
+        {"effective": 2, "zero_advantage": 1},
+    )
+    with self.assertRaisesRegex(ValueError, "traj_p0_g0.*exceeding sampled"):
+      step_telemetry.classify_scored_tokens(
+          [_tok_item((2,))], [_payload([1, 1, 1], [0.5, -0.5, 0.25])]
+      )
+    self.assertEqual(step_telemetry.classify_scored_tokens([], []), {})
+
+    with self.assertRaisesRegex(ValueError, "advantages shape"):
+      step_telemetry.classify_scored_tokens(
+          [items[0]], [_payload([1, 1, 1], [0.5, 0.5])]
+      )
+    with self.assertRaises(ValueError):
+      step_telemetry.classify_scored_tokens([items[0]], [])
+
+  def test_filtered_token_fates_splits_stale_and_tied_drops(self):
+    overlong = _tok_item(
+        [6], status=datatypes.TrajectoryStatus.MAX_STEPS_REACHED, mask=[0] * 6
+    )
+    self.assertFalse(overlong.is_valid)
+    partial_mask = _tok_item([4], mask=[1, 1, 0, 1, 0])
+    group = [
+        _tok_item([4, 1]),
+        partial_mask,
+        overlong,
+        _tok_item([3], status=datatypes.TrajectoryStatus.FAILED),
+        _tok_item([2], status="timeout"),
+        _tok_item(None),
+    ]
+    self.assertEqual(
+        step_telemetry.filtered_token_fates(group), {"filtered": 20}
+    )
+    self.assertEqual(
+        step_telemetry.filtered_token_fates(
+            group, filter_reason=step_telemetry.FILTER_REASON_TIED_REWARDS
+        ),
+        {"zero_advantage": 8, "loss_masked": 7, "invalid": 5},
+    )
+    # Exact loss_tokens == sampled boundary (standard TitoTokenStream layout).
+    self.assertEqual(
+        step_telemetry.filtered_token_fates(
+            [_tok_item([3], mask=[1, 1, 1])],
+            filter_reason=step_telemetry.FILTER_REASON_TIED_REWARDS,
+        ),
+        {"zero_advantage": 3},
+    )
+    self.assertEqual(step_telemetry.filtered_token_fates(()), {})
+    with self.assertRaisesRegex(ValueError, "Unknown filter_reason"):
+      step_telemetry.filtered_token_fates(
+          (), filter_reason=cast(Any, "bogus_reason")
+      )
+
+  @parameterized.named_parameters(
+      ("mask_exceeds_sampled", [2], [1, 1, 1]),
+      ("empty_turns_nonzero_mask", [], [1]),
+  )
+  def test_filtered_token_fates_rejects_mask_exceeding_sampled(
+      self, turn_lengths, mask
+  ):
+    with self.assertRaisesRegex(ValueError, "traj_p0_g0.*exceeding sampled"):
+      step_telemetry.filtered_token_fates(
+          [_tok_item(turn_lengths, mask=mask)],
+          filter_reason=step_telemetry.FILTER_REASON_TIED_REWARDS,
+      )
+
+  @parameterized.named_parameters(
+      ("none", None),
+      ("empty", {}),
+      ("zero_only", {"effective": 0}),
+  )
+  def test_goodput_metrics_omits_empty_inputs(self, empty):
+    self.assertEqual(step_telemetry.goodput_metrics(empty), {})
+
+  def test_goodput_metrics_formats_all_five_buckets_and_ratio(self):
+    self.assertEqual(
+        step_telemetry.TOKEN_FATES,
+        ("effective", "zero_advantage", "loss_masked", "invalid", "filtered"),
+    )
+    self.assertEqual(
+        step_telemetry.goodput_metrics(
+            {"effective": 6, "loss_masked": 6, "invalid": 4, "filtered": 8}
+        ),
+        {
+            "efficiency/goodput/tokens/effective": 6.0,
+            "efficiency/goodput/tokens/zero_advantage": 0.0,
+            "efficiency/goodput/tokens/loss_masked": 6.0,
+            "efficiency/goodput/tokens/invalid": 4.0,
+            "efficiency/goodput/tokens/filtered": 8.0,
+            "efficiency/goodput/sample_goodput": 0.25,
+        },
+    )
+    self.assertEqual(
+        step_telemetry.goodput_metrics({"filtered": 10})[
+            "efficiency/goodput/sample_goodput"
+        ],
+        0.0,
     )
 
 
