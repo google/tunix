@@ -151,6 +151,7 @@
         ],
         "kwargs": {
           "mesh": "<tunix.utils.maxtext_utils.create_maxtext_mesh()>",
+          "raiden_patch_capacity_fn": null,
           "tokenizer_pad_id": 151643,
           "wrap_with_tunix_adapter": true
         }

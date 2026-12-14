@@ -28,6 +28,7 @@ Provides:
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping, Sequence
+import dataclasses
 import datetime
 import getpass
 import hashlib
@@ -1690,6 +1691,7 @@ def _validate_local_settings(hp: cli_config.HyperParameters) -> None:
   for bool_key in (
       "auto_detect_devices",
       "download_model_weights",
+      "trainer_pathways",
   ):
     if not isinstance(local[bool_key], bool):
       raise TypeError(
@@ -1913,6 +1915,8 @@ def _validate_dist_invariants(
         f"{common_datatypes.WeightSyncMode.RAIDEN.value!r}, got"
         f" {ws['mode']!r}."
     )
+  _validate_raiden_align_settings(hp)
+  _validate_raiden_delta_settings(hp)
   if ws["mode"] == common_datatypes.WeightSyncMode.BASIC.value:
     rollout_engine = hp.config["rollout_engine"]
     if rollout_engine != "inprocess_vllm":
@@ -2945,9 +2949,14 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   # No weight updates run in eval; keep `partial_rollout` off so eval checkpoint
   # loads reallocate the KV cache.
   weight_sync["in_flight_weight_updates"] = False
-  # `auto_h2d=false` is a Raiden setting, which `RolloutConfig` rejects
-  # without Raiden.
-  weight_sync["raiden"]["auto_h2d"] = True
+  # `auto_h2d=false`, `align_trainer_sharding_to_rollout=true`, and delta sync
+  # are Raiden-only settings; reset them when eval turns weight sync off so
+  # rollout/orchestrator nodes stay inert and the resolved config stays valid.
+  raiden = weight_sync["raiden"]
+  raiden["auto_h2d"] = True
+  raiden["align_trainer_sharding_to_rollout"] = False
+  raiden["delta"]["full_round_interval"] = None
+  raiden["delta"]["bf16_capacity_fraction"] = 0.0
   _mutable_section(hp, "cluster_config")["run_inference_node"] = False
 
 
@@ -3219,6 +3228,160 @@ def _validate_library_settings(hp: cli_config.HyperParameters) -> None:
     )
 
 
+def _validate_unit_fraction(
+    key: str, value: object, *, allow_zero: bool
+) -> float:
+  """Checks `value` is a finite non-bool number in `(0, 1]` or `[0, 1]`."""
+  bound = "[0, 1]" if allow_zero else "(0, 1]"
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    raise TypeError(f"{key} must be a float in {bound}, got {value!r}.")
+  fraction = float(value)
+  lower_ok = fraction >= 0.0 if allow_zero else fraction > 0.0
+  if not (math.isfinite(fraction) and lower_ok and fraction <= 1.0):
+    raise ValueError(f"{key} must be in {bound}, got {value!r}.")
+  return fraction
+
+
+def _validate_raiden_maxtext_vllm_setting(
+    hp: cli_config.HyperParameters, key: str
+) -> None:
+  """Checks that a Raiden MaxText+vLLM setting has compatible mode/roles."""
+  ws = hp.config_mapping("weight_sync_config")
+  raiden_mode = common_datatypes.WeightSyncMode.RAIDEN.value
+  if ws["mode"] != raiden_mode:
+    raise ValueError(
+        f"{key} requires weight_sync_config.mode={raiden_mode!r}, got"
+        f" {ws['mode']!r}."
+    )
+  actor_source = hp.config_mapping("actor_model_config")["model_source"]
+  if actor_source != "maxtext":
+    raise ValueError(
+        f"{key} requires actor_model_config.model_source='maxtext', got"
+        f" {actor_source!r}."
+    )
+  rollout_engine = hp.config["rollout_engine"]
+  if hp.config["run_mode"] != "eval" and rollout_engine != "vllm":
+    raise ValueError(
+        f"{key} requires rollout_engine='vllm', got {rollout_engine!r}."
+    )
+
+
+def _validate_raiden_align_settings(hp: cli_config.HyperParameters) -> None:
+  """Validates `weight_sync_config.raiden` trainer ICI alignment settings."""
+  raiden = hp.config_mapping("weight_sync_config")["raiden"]
+  align = raiden["align_trainer_sharding_to_rollout"]
+  if not isinstance(align, bool):
+    raise TypeError(
+        "weight_sync_config.raiden.align_trainer_sharding_to_rollout must be a"
+        f" bool, got {align!r}."
+    )
+  if align:
+    _validate_raiden_maxtext_vllm_setting(
+        hp, "weight_sync_config.raiden.align_trainer_sharding_to_rollout"
+    )
+
+
+# `tpu_raiden`'s delta D2H FFI does not support direct device buffers;
+# matches `tpu_raiden`'s `_use_direct_device_buffer()` truthy parsing.
+RAIDEN_DIRECT_DEVICE_BUFFER_ENV: Final[str] = (
+    "RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER"
+)
+RAIDEN_DIRECT_DEVICE_BUFFER_TRUTHY_VALUES: Final[frozenset[str]] = frozenset(
+    {"1", "true", "yes", "on"}
+)
+
+
+def _validate_raiden_delta_launcher_env(
+    hp: cli_config.HyperParameters, *, use_ffi: bool | None
+) -> None:
+  """Checks non-eval launcher and trainer env requirements for Raiden delta."""
+  cluster = hp.config_mapping("cluster_config")
+  target = cluster["target"]
+  if (
+      target == "k8s"
+      and cluster["k8s"]["trainer"]["jobset_yaml"] != "jobset.pathways.yaml"
+      and use_ffi is None
+  ):
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval requires"
+        " Raiden FFI on cluster_config.target='k8s': use"
+        " cluster_config.k8s.trainer.jobset_yaml='jobset.pathways.yaml'"
+        " (or set weight_sync_config.raiden.use_ffi=true), got"
+        f" jobset_yaml={cluster['k8s']['trainer']['jobset_yaml']!r} with"
+        " use_ffi=null."
+    )
+  if target == "local" and not cluster["local"]["trainer_pathways"]:
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval requires"
+        " Raiden FFI; on cluster_config.target='local', set"
+        " cluster_config.local.trainer_pathways=true."
+    )
+  trainer_env = role_env(hp)["trainer"]
+  if RAIDEN_DIRECT_DEVICE_BUFFER_ENV in trainer_env:
+    direct_buf = trainer_env[RAIDEN_DIRECT_DEVICE_BUFFER_ENV]
+    if (
+        direct_buf.strip().lower()
+        in RAIDEN_DIRECT_DEVICE_BUFFER_TRUTHY_VALUES
+    ):
+      raise ValueError(
+          f"cluster_config.roles.trainer.env.{RAIDEN_DIRECT_DEVICE_BUFFER_ENV}"
+          f"={direct_buf!r} cannot be enabled with"
+          " weight_sync_config.raiden.delta.full_round_interval set; Raiden"
+          " delta D2H FFI does not support direct device buffers."
+      )
+
+
+def _validate_raiden_delta_settings(hp: cli_config.HyperParameters) -> None:
+  """Validates `weight_sync_config.raiden.delta` settings."""
+  raiden = hp.config_mapping("weight_sync_config")["raiden"]
+  delta = raiden["delta"]
+  if not isinstance(delta, Mapping):
+    raise TypeError(
+        "weight_sync_config.raiden.delta must be a mapping, got"
+        f" {type(delta).__name__}."
+    )
+  _validate_unit_fraction(
+      "weight_sync_config.raiden.delta.capacity_fraction",
+      delta["capacity_fraction"],
+      allow_zero=False,
+  )
+  bf16_fraction = _validate_unit_fraction(
+      "weight_sync_config.raiden.delta.bf16_capacity_fraction",
+      delta["bf16_capacity_fraction"],
+      allow_zero=True,
+  )
+  interval = delta["full_round_interval"]
+  if interval is None:
+    if bf16_fraction > 0.0:
+      raise ValueError(
+          "weight_sync_config.raiden.delta.bf16_capacity_fraction > 0 requires"
+          " weight_sync_config.raiden.delta.full_round_interval to be set."
+      )
+    return
+  if not _is_int(interval):
+    raise TypeError(
+        "weight_sync_config.raiden.delta.full_round_interval must be an int"
+        f" or null, got {interval!r}."
+    )
+  if interval < 1:
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval must be >= 1,"
+        f" got {interval}."
+    )
+  _validate_raiden_maxtext_vllm_setting(
+      hp, "weight_sync_config.raiden.delta.full_round_interval"
+  )
+  use_ffi = raiden["use_ffi"]
+  if use_ffi is not None and not use_ffi:
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval requires"
+        " Raiden FFI and cannot be used with"
+        " weight_sync_config.raiden.use_ffi=false."
+    )
+  if hp.config["run_mode"] != "eval":
+    _validate_raiden_delta_launcher_env(hp, use_ffi=use_ffi)
+
+
 def initialize(overrides: Sequence[str]) -> DistHyperParameters:
   """Initializes `DistHyperParameters` from overrides only (no program name)."""
   return DistHyperParameters(overrides)
@@ -3371,6 +3534,30 @@ def rollout_cache_params(
           or hp.config_mapping("weight_sync_config")["in_flight_weight_updates"]
       ),
       vllm_async_scheduling=bool(vllm["async_scheduling"]),
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class RaidenDeltaConfig:
+  """Resolved `weight_sync_config.raiden.delta` settings when delta is on."""
+
+  full_round_interval: int
+  capacity_fraction: float
+  bf16_capacity_fraction: float
+
+
+def raiden_delta_config(
+    hp: cli_config.HyperParameters,
+) -> RaidenDeltaConfig | None:
+  """Returns the resolved Raiden delta config, or None when delta is off."""
+  delta = hp.config_mapping("weight_sync_config")["raiden"]["delta"]
+  interval = delta["full_round_interval"]
+  if interval is None:
+    return None
+  return RaidenDeltaConfig(
+      full_round_interval=int(interval),
+      capacity_fraction=float(delta["capacity_fraction"]),
+      bf16_capacity_fraction=float(delta["bf16_capacity_fraction"]),
   )
 
 

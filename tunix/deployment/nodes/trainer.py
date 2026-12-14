@@ -49,6 +49,7 @@ from tunix.rl.infra.worker import trainer_worker
 from tunix.rl.train import abstract_trainer
 from tunix.rl.train import peft_trainer_v2
 from tunix.rl.weight_sync import fs_synchronizer
+from tunix.rl.weight_sync import raiden_synchronizer
 from tunix.utils import maxtext_utils
 
 LOCAL_WORKER_ID = "trainer-0"
@@ -713,12 +714,21 @@ def _create_maxtext_trainer_factory(
   mesh = maxtext_utils.create_maxtext_mesh(maxtext_config)
   logging.info("Trainer mesh: %s", mesh)
 
+  delta_cfg = resolve_config.raiden_delta_config(hp)
+  patch_capacity_fn = None
+  if delta_cfg is not None:
+    patch_capacity_fn = raiden_synchronizer.make_patch_capacity_fn(
+        capacity_fraction=delta_cfg.capacity_fraction,
+        bf16_capacity_fraction=delta_cfg.bf16_capacity_fraction,
+    )
+
   def _factory() -> abstract_trainer.AbstractTrainer:
     return maxtext_utils.create_maxtext_engine(
         maxtext_config,
         mesh=mesh,
         tokenizer_pad_id=pad_id,
         wrap_with_tunix_adapter=True,
+        raiden_patch_capacity_fn=patch_capacity_fn,
     )
 
   return _factory, mesh

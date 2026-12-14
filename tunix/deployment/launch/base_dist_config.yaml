@@ -462,6 +462,31 @@ weight_sync_config:
     # pre_weight_sync. Setting `false` requires `weight_sync_config.mode:
     # "raiden"`.
     auto_h2d: true
+    # Reshard converted trainer weights over trainer ICI to align with the
+    # rollout's sharding grid before Raiden transfer (reduces strided/fan-out
+    # blocks on dense layers). Default off preserves existing sharding;
+    # setting `true` requires `weight_sync_config.mode: "raiden"`,
+    # `actor_model_config.model_source: "maxtext"`, and
+    # `rollout_engine: "vllm"` (except in `run_mode: "eval"`).
+    align_trainer_sharding_to_rollout: false
+    # Delta weight sync: send only changed elements of eligible 1-byte (FP8)
+    # and (optionally) 2-byte floating (BF16/FP16) weights after the first
+    # round. Off when `full_round_interval` is null.
+    delta:
+      # Force a FULL round at least once every this many rounds (>= 1).
+      # null leaves delta weight sync off; setting a value requires
+      # `weight_sync_config.mode: "raiden"`,
+      # `actor_model_config.model_source: "maxtext"`,
+      # `rollout_engine: "vllm"` (except in `run_mode: "eval"`), and a trainer
+      # using Raiden's FFI path (`use_ffi: false` is rejected; outside eval,
+      # `target: local` requires `local.trainer_pathways: true`, and `target:
+      # k8s` with a non-Pathways trainer template requires `use_ffi: true`).
+      full_round_interval: null
+      # Per-shard patch capacity as a fraction of shard elements, in (0, 1].
+      capacity_fraction: 0.02
+      # Per-shard patch capacity for 2-byte floating (BF16/FP16) weights as a
+      # fraction of shard elements, in [0.0, 1.0]. 0.0 leaves 2-byte delta off.
+      bf16_capacity_fraction: 0.0
   # Staging directory (gs:// or filesystem path) the trainer writes each round's
   # safetensors to when `mode` is "fs"; must be empty for other modes.
   staging_dir: ""

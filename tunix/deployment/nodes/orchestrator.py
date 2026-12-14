@@ -582,7 +582,8 @@ def create_cluster(
 ) -> cluster_orchestrator.ClusterOrchestrator:
   """Creates the `ClusterOrchestrator`; the workers register in `run_program`."""
   ft = hp.config_mapping("cluster_config")["fault_tolerance"]
-  ws = hp.config_mapping("weight_sync_config")
+  raiden = hp.config_mapping("weight_sync_config")["raiden"]
+  delta_cfg = resolve_config.raiden_delta_config(hp)
   budget = ft["poll_retry_budget_s"]
   ratio = ft["min_active_rollout_ratio"]
   return cluster_orchestrator.ClusterOrchestrator(
@@ -596,7 +597,13 @@ def create_cluster(
           min_active_rollout_ratio=None if ratio is None else float(ratio),
           min_active_rollout_grace_s=float(ft["min_active_rollout_grace_s"]),
       ),
-      weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
+      weight_sync_auto_h2d=bool(raiden["auto_h2d"]),
+      weight_sync_delta_full_round_interval=(
+          None if delta_cfg is None else delta_cfg.full_round_interval
+      ),
+      weight_sync_align_trainer_sharding=bool(
+          raiden["align_trainer_sharding_to_rollout"]
+      ),
   )
 
 

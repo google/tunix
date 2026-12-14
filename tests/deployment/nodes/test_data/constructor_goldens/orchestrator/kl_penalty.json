@@ -118,7 +118,9 @@
         "kwargs": {
           "fault_tolerance_config": "<tunix.rl.common.datatypes.FaultToleranceConfig()>",
           "trajectory_store_config": null,
+          "weight_sync_align_trainer_sharding": false,
           "weight_sync_auto_h2d": true,
+          "weight_sync_delta_full_round_interval": null,
           "weight_sync_mode": "none",
           "weight_sync_timeouts": "<tunix.rl.weight_sync.weight_sync_coordinator.PhaseTimeouts()>"
         }
