@@ -14,6 +14,7 @@
 
 """Unit tests for the Tunix schema diagnostics."""
 
+from collections.abc import Sequence
 import json
 from typing import Any
 
@@ -67,6 +68,25 @@ def _run_summary(*trajectories: trajectory_lib.Trajectory[Any]) -> Any:
       trajectories, diagnostics=(tunix_diagnostics.TunixDiagnostics(),)
   )
   return json.loads(json.dumps(run.to_json_dict()["schema_stats"]["tunix"]))
+
+
+# 7 valid rollouts with rewards 1, 1, 0, 0, 1, 0 and 0, then a masked-out one.
+_PROMPT_GROUP = trajectory_testing.TUNIX_PROMPT_GROUP
+
+
+def _group_summary(
+    group: Sequence[trajectory_lib.TunixTrajectory],
+    row: int,
+    metrics: trajectory_lib.TrajectoryMetrics | None = None,
+) -> Any:
+  """Returns the Tunix summary of the group of `group[row]`, as JSON."""
+  trajectory_id = str(group[row].trajectory_id)
+  summaries = stats.group_summaries(
+      group,
+      {trajectory_id: metrics},
+      diagnostics=(tunix_diagnostics.TunixDiagnostics(),),
+  )
+  return json.loads(json.dumps(summaries[trajectory_id]["tunix"]))
 
 
 class TunixDiagnosticsTest(parameterized.TestCase):
@@ -753,6 +773,191 @@ class TunixDiagnosticsTest(parameterized.TestCase):
             ),
         ],
     )
+
+
+class GroupSummaryTest(parameterized.TestCase):
+  """Tests the prompt group and advantage that `show --show_group` prints."""
+
+  def test_grpo_preview_of_a_contrastive_group(self) -> None:
+    summary = _group_summary(_PROMPT_GROUP, 0)
+
+    self.assertEqual(
+        {k: v for k, v in summary.items() if not isinstance(v, float)},
+        {
+            "prompt_id": "p_1",
+            "rollouts": 8,
+            "valid": 7,
+            "regime": "contrastive",
+            "advantage_source": "grpo_preview",
+        },
+    )
+    self.assertAlmostEqual(summary["valid_mean"], 0.4286, places=4)
+    self.assertAlmostEqual(summary["valid_std"], 0.5345, places=4)
+    # (1 - 0.4286) / 0.5345 for a reward of 1, and -0.4286 / 0.5345 for 0.
+    self.assertAlmostEqual(summary["advantage"], 1.069, places=3)
+    self.assertAlmostEqual(
+        _group_summary(_PROMPT_GROUP, 2)["advantage"], -0.802, places=3
+    )
+
+  def test_row_is_a_label_not_a_position(self) -> None:
+    diagnostics = tunix_diagnostics.TunixDiagnostics()
+    # A trajectory of another schema comes first, so the rollouts' rows are
+    # labeled 1 to 8.
+    run = stats.RunStats.from_trajectories(
+        (trajectory_testing.TRAJECTORY_1, *_PROMPT_GROUP),
+        diagnostics=(diagnostics,),
+    )
+
+    summary = diagnostics.summarize_group(run.columns_of(diagnostics), 2, None)
+
+    # Rollout 1, with a reward of 1, rather than rollout 2, with a reward of 0.
+    self.assertEqual(summary, _group_summary(_PROMPT_GROUP, 1))
+
+  def test_an_invalid_rollout_has_no_advantage(self) -> None:
+    summary = _group_summary(_PROMPT_GROUP, 7)
+
+    self.assertIsNone(summary["advantage"])
+    self.assertEqual(summary["advantage_source"], "invalid")
+
+  def test_a_degenerate_group_gives_0(self) -> None:
+    group = trajectory_testing.make_prompt_group(
+        [1.0, 0.0, 0.0], masked_out={1, 2}
+    )
+
+    summary = _group_summary(group, 0)
+
+    self.assertEqual(summary["regime"], "degenerate")
+    self.assertEqual(summary["advantage"], 0.0)
+    self.assertEqual(summary["advantage_source"], "grpo_preview")
+
+  @parameterized.named_parameters(
+      ("in_a_group_of_8", 8, 3),
+      # More rollouts of the prompt may come, so it is not a single rollout.
+      ("as_the_only_rollout_yet", 1, 0),
+  )
+  def test_no_advantage_while_a_rollout_of_the_group_runs(
+      self, num_rollouts: int, running: int
+  ) -> None:
+    group = list(_PROMPT_GROUP[:num_rollouts])
+    group[running] = group[running].model_copy(update={"status": "RUNNING"})
+
+    summary = _group_summary(group, 0)
+
+    self.assertEqual(summary["regime"], "incomplete")
+    self.assertIsNone(summary["advantage"])
+    self.assertEqual(summary["advantage_source"], "incomplete")
+
+  def test_no_advantage_for_a_prompt_with_one_rollout(self) -> None:
+    summary = _group_summary(trajectory_testing.make_prompt_group([1.0]), 0)
+
+    self.assertEqual(summary["rollouts"], 1)
+    self.assertIsNone(summary["advantage"])
+    self.assertEqual(summary["advantage_source"], "single_rollout")
+
+  def test_a_rollout_without_a_reward_is_invalid_and_left_out(self) -> None:
+    group = trajectory_testing.make_prompt_group([1.0, 0.0, None])
+
+    summary = _group_summary(group, 0)
+
+    self.assertEqual(
+        (summary["valid"], summary["advantage_source"]), (2, "grpo_preview")
+    )
+    # 0.5 / 0.7071, the standard deviation of 1 and 0: the rollout without a
+    # reward counts in neither.
+    self.assertAlmostEqual(summary["advantage"], 0.7071, places=4)
+    self.assertEqual(_group_summary(group, 2)["advantage_source"], "invalid")
+
+  @parameterized.named_parameters(
+      ("of_a_valid_rollout", 0),
+      ("of_an_invalid_rollout", 7),
+  )
+  def test_a_recorded_advantage_comes_first(self, row: int) -> None:
+    metrics = trajectory_lib.TrajectoryMetrics(
+        extra={"reward": 1.0, "advantage": 0.5}
+    )
+
+    summary = _group_summary(_PROMPT_GROUP, row, metrics)
+
+    self.assertEqual(summary["advantage"], 0.5)
+    self.assertEqual(summary["advantage_source"], "recorded")
+
+  def test_a_recorded_advantage_of_0_comes_first(self) -> None:
+    # An integer, which the summary turns into a float.
+    metrics = trajectory_lib.TrajectoryMetrics(extra={"advantage": 0})
+
+    summary = _group_summary(_PROMPT_GROUP, 0, metrics)
+
+    self.assertEqual(
+        (summary["advantage"], summary["advantage_source"]), (0.0, "recorded")
+    )
+    self.assertIsInstance(summary["advantage"], float)
+
+  @parameterized.named_parameters(
+      ("finite", 0.5, 0.5, "recorded"),
+      ("non_finite", float("nan"), None, "recorded_nonfinite"),
+  )
+  def test_a_recorded_advantage_comes_before_a_missing_group(
+      self, recorded: float, expected: float | None, source: str
+  ) -> None:
+    metrics = trajectory_lib.TrajectoryMetrics(extra={"advantage": recorded})
+    running = list(_PROMPT_GROUP)
+    running[3] = running[3].model_copy(update={"status": "RUNNING"})
+
+    # A prompt with one rollout, then a group with a running rollout.
+    for group in (trajectory_testing.make_prompt_group([1.0]), running):
+      with self.subTest(rollouts=len(group)):
+        summary = _group_summary(group, 0, metrics)
+
+        self.assertEqual(
+            (summary["advantage"], summary["advantage_source"]),
+            (expected, source),
+        )
+
+  @parameterized.named_parameters(
+      ("no_extra", trajectory_lib.TrajectoryMetrics()),
+      ("no_advantage", trajectory_lib.TrajectoryMetrics(extra={"reward": 1})),
+      (
+          "none_advantage",
+          trajectory_lib.TrajectoryMetrics(extra={"advantage": None}),
+      ),
+  )
+  def test_metrics_without_an_advantage_give_the_preview(
+      self, metrics: trajectory_lib.TrajectoryMetrics
+  ) -> None:
+    summary = _group_summary(_PROMPT_GROUP, 0, metrics)
+
+    self.assertEqual(summary["advantage_source"], "grpo_preview")
+
+  @parameterized.named_parameters(
+      ("nan", float("nan")),
+      ("inf", float("inf")),
+      ("minus_inf", float("-inf")),
+  )
+  def test_a_non_finite_recorded_advantage_is_reported(
+      self, advantage: float
+  ) -> None:
+    metrics = trajectory_lib.TrajectoryMetrics(extra={"advantage": advantage})
+
+    # Both a valid rollout and an invalid one surface the bad recorded value.
+    for row in (0, 7):
+      with self.subTest(row=row):
+        summary = _group_summary(_PROMPT_GROUP, row, metrics)
+
+        self.assertIsNone(summary["advantage"])
+        self.assertEqual(summary["advantage_source"], "recorded_nonfinite")
+
+  @parameterized.named_parameters(
+      ("string", "0.5"),
+      ("boolean", True),
+  )
+  def test_a_recorded_advantage_must_be_a_number(self, advantage: Any) -> None:
+    metrics = trajectory_lib.TrajectoryMetrics(extra={"advantage": advantage})
+
+    # The error names the rollout, so that it can be found in the store.
+    with self.assertRaisesRegex(
+        TypeError, r"^Trajectory 'traj_p1_g0': the recorded advantage "
+    ):
+      _group_summary(_PROMPT_GROUP, 0, metrics)
 
 
 if __name__ == "__main__":

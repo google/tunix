@@ -1453,6 +1453,7 @@ class GroupSummariesTest(parameterized.TestCase):
         },
     )
     self.assertEqual(list(summaries["t_0"]), ["tunix"])
+    self.assertEqual(summaries["t_0"]["tunix"]["rollouts"], 2)
 
   @parameterized.named_parameters(
       ("no_trajectory", []),

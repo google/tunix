@@ -34,6 +34,9 @@ _INVALID_STATUSES = frozenset({
     _RUNNING_STATUS,
     *(status.name for status in agent_types.INVALID_TRAJECTORY_STATUSES),
 })
+# The key of `TrajectoryMetrics.extra` under which a trainer records the
+# rollout's advantage.
+_ADVANTAGE_KEY = "advantage"
 _MIN_VALID = advantages.MIN_VALID_TRAJECTORIES_FOR_ADVANTAGE
 # Valid rewards whose sample standard deviation is at most this count as equal.
 _ZERO_STD_TOLERANCE = 1e-6
@@ -185,6 +188,81 @@ class TunixDiagnostics(
       return None
     return metadata.prompt_id or None
 
+  def compute_group_summary(
+      self,
+      group: pd.DataFrame,
+      row_label: int,
+      metrics: trajectory_lib.TrajectoryMetrics | None,
+  ) -> Mapping[str, schema_diagnostics.JsonValue]:
+    """Returns the rollout's prompt group and advantage.
+
+    Args:
+      group: The rollouts of the rollout's prompt group, which share its
+        `prompt_id` (see `group_key`): the core columns, then the Tunix columns.
+      row_label: The label of the rollout's row in `group`.
+      metrics: The rollout's metrics, or None if the store has none for it.
+
+    Returns:
+      `prompt_id`; the statistics of the prompt group that `summary` computes
+      (see `_groups`): `rollouts`, `valid`, `valid_mean`, `valid_std` and
+      `regime`; and `advantage`, with `advantage_source`, the first of:
+        recorded: the finite advantage that the trainer recorded in the
+          rollout's metrics, under `extra["advantage"]`;
+        recorded_nonfinite: None, when the trainer recorded a NaN or infinite
+          advantage under `extra["advantage"]`;
+        incomplete: None, while a rollout of the group runs;
+        single_rollout: None, as a prompt with 1 rollout has no group;
+        invalid: None, as the trainer trains on no token of a rollout that is
+          not valid (see the `valid` column);
+        grpo_preview: the advantage that the default `grpo` estimator,
+          `advantages.compute_advantages`, gives the rollout from the stored
+          `total_reward` of the group's valid rollouts: 0 in a degenerate
+          group. It is the trainer's advantage only if the trainer computes
+          `grpo` advantages from those rewards, i.e. without reward functions
+          that add to them, and leaves out invalid rollouts: one that passes
+          no `valid_mask`, such as `agentic_grpo_learner`, counts them in the
+          group's mean and standard deviation.
+
+    Raises:
+      TypeError: If the recorded advantage is neither None nor a number.
+    """
+    prompt_id = group.loc[row_label, "prompt_id"]
+    prompt_group = _groups(group).loc[prompt_id]
+    recorded = _recorded_advantage(
+        metrics, str(group.loc[row_label, "trajectory_id"])
+    )
+    if recorded is not None:
+      if math.isfinite(recorded):
+        advantage, source = recorded, "recorded"
+      else:
+        advantage, source = None, "recorded_nonfinite"
+    elif prompt_group["regime"] == "incomplete":
+      advantage, source = None, "incomplete"
+    elif len(group) == 1:
+      advantage, source = None, "single_rollout"
+    elif not group.loc[row_label, "valid"]:
+      advantage, source = None, "invalid"
+    else:
+      source = "grpo_preview"
+      preview = advantages.compute_advantages(
+          group["total_reward"].to_numpy(dtype=float),
+          num_generations=len(group),
+          valid_mask=group["valid"].to_numpy(dtype=bool),
+      )
+      advantage = float(pd.Series(preview, index=group.index)[row_label])
+    # Without enough valid rollouts, the mean or standard deviation is NaN.
+    mean, std = prompt_group["valid_mean"], prompt_group["valid_std"]
+    return {
+        "prompt_id": str(prompt_id),
+        "rollouts": int(prompt_group["rollouts"]),
+        "valid": int(prompt_group["valid"]),
+        "valid_mean": None if math.isnan(mean) else float(mean),
+        "valid_std": None if math.isnan(std) else float(std),
+        "regime": str(prompt_group["regime"]),
+        "advantage": advantage,
+        "advantage_source": source,
+    }
+
   def format_show_header(
       self, values: Mapping[str, schema_diagnostics.JsonScalar]
   ) -> Sequence[str]:
@@ -315,6 +393,40 @@ def _logprob_columns(
       "nonfinite_logp": int(values.size - finite.size),
       "misaligned_logp_steps": num_misaligned,
   }
+
+
+def _recorded_advantage(
+    metrics: trajectory_lib.TrajectoryMetrics | None, trajectory_id: str
+) -> float | None:
+  """Returns the advantage that the trainer recorded in a rollout's metrics.
+
+  A trainer that computes the rollout's advantage records it under
+  `extra["advantage"]`, as `agentic_grpo_learner` does.
+
+  Args:
+    metrics: The rollout's metrics, or None if the store has none for it.
+    trajectory_id: The rollout's ID, which errors name.
+
+  Returns:
+    The recorded advantage (which may be non-finite), or None if the metrics
+    hold none or store None under `extra["advantage"]`.
+
+  Raises:
+    TypeError: If the recorded advantage is neither None nor a number.
+  """
+  if metrics is None or metrics.extra is None:
+    return None
+  if _ADVANTAGE_KEY not in metrics.extra:
+    return None
+  advantage = metrics.extra[_ADVANTAGE_KEY]
+  if advantage is None:
+    return None
+  if isinstance(advantage, bool) or not isinstance(advantage, (int, float)):
+    raise TypeError(
+        f"Trajectory {trajectory_id!r}: the recorded advantage {advantage!r} is"
+        " not a number."
+    )
+  return float(advantage)
 
 
 def _groups(rollouts: pd.DataFrame) -> pd.DataFrame:
