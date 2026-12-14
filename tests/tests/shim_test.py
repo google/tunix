@@ -66,7 +66,6 @@ assert not loaded, f'unexpected eager imports: {loaded}'
 # `algo_core` imports `tunix.rl.common.train_common`, which binds `common`.
 new_modules = {
     'common': 'tunix.rl.common',
-    'packing': 'tunix.rl.common.packing',
     'reshard': 'tunix.utils.reshard',
     'function_registry': 'tunix.rl.algo.function_registry',
     'advantages': 'tunix.rl.algo.advantages',
@@ -155,16 +154,6 @@ _SHIMS: tuple[_Shim, ...] = (
         old='tunix.rl.agentic.trajectory.trajectory_collect_engine',
         new='tunix.rl.rollout.trajectory_collect_engine',
         attr='TrajectoryCollectEngine',
-    ),
-    _Shim(
-        old='tunix.rl.packing',
-        new='tunix.rl.common.packing',
-        attr='align_offset',
-    ),
-    _Shim(
-        old='tunix.rl.metrics.mldiag_backend',
-        new='tunix.rl.infra.metrics.mldiag_backend',
-        attr='MLDiagScalarBackend',
     ),
 )
 

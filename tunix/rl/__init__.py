@@ -28,7 +28,6 @@ _SHIMMED_SUBMODULES: Final[frozenset[str]] = frozenset({
     "algorithm_config",
     "common",
     "function_registry",
-    "packing",
     "reshard",
     "reward_manager",
 })

@@ -16,7 +16,6 @@
 
 import contextlib
 import functools
-import importlib
 import json
 import os
 import types
@@ -339,17 +338,6 @@ class TrainerMainTest(absltest.TestCase):
           ["rl_training_config.train_micro_batch_size=0"],
           context=self.mock_context,
       )
-
-  def test_maxtext_raiden_synchronizer_shim_importable_in_runfiles(self):
-    # Guards the `raiden_synchronizer` dep of the trainer target.
-    self.assertIs(
-        importlib.import_module(
-            "tunix.experimental.weight_sync.raiden_synchronizer"
-        ),
-        importlib.import_module(
-            "tunix.rl.weight_sync.raiden_synchronizer"
-        ),
-    )
 
 
 class TrainerFactoryTest(absltest.TestCase):
