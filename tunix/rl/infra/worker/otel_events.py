@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 import contextlib
 import functools
+import numbers
 import time
 from typing import Any, TYPE_CHECKING
 
@@ -29,6 +30,7 @@ from tunix.rl.infra.worker import device_idle_tracker
 if TYPE_CHECKING:
   # pylint: disable=g-import-not-at-top,g-importing-member
   from opentelemetry._logs import LoggerProvider
+  from tunix.rl.common import datatypes
   # pylint: enable=g-import-not-at-top,g-importing-member
 
 _AsyncHandoff = Callable[
@@ -42,6 +44,36 @@ def _passthrough_handoff(
 ) -> None:
   """Forwards `wait_until_done` directly when event logging is disabled."""
   set_wait(wait_until_done)
+
+
+def checkpoint_step_attrs(
+    *,
+    step: int | numbers.Integral | None = None,
+    metadata: Any = None,
+) -> dict[str, int]:
+  """Extracts a validated integer `step` event attribute, or `{}`."""
+  resolved_step = (
+      metadata.get("step")
+      if step is None and isinstance(metadata, Mapping)
+      else step
+  )
+  if isinstance(resolved_step, numbers.Integral) and not isinstance(
+      resolved_step, bool
+  ):
+    return {"step": int(resolved_step)}
+  return {}
+
+
+def logps_event_attrs(
+    items: datatypes.LogprobsRequest,
+    batch_size: int,
+) -> dict[str, Any]:
+  """Builds structured event attributes for `TrainerWorker.per_token_logps`."""
+  return {
+      "request_id": items.request_id,
+      "model_role": items.model_role,
+      "batch_size": int(batch_size),
+  }
 
 
 class TrainerEventLogger(otel_events.OtelEventLogger):

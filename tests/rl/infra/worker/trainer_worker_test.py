@@ -1720,7 +1720,7 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         asyncio.run(self.worker.release_weight_sync())
     self.assertEqual(self.worker.state, datatypes.WorkerState.READY)
 
-    with self.worker._otel.idle_tracker.sync_window():  # pylint: disable=protected-access
+    with self.worker._telemetry.idle_tracker.sync_window():  # pylint: disable=protected-access
       pass
     metrics = otel_testing.collect_metrics(self.reader)
     tokens_by_type = {
@@ -1892,7 +1892,7 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
       )
       disabled_worker.initialize()
       self.addCleanup(disabled_worker.stop)
-      self.assertFalse(disabled_worker._otel._meter.enabled)
+      self.assertFalse(disabled_worker._telemetry._meter.enabled)
       disabled_worker.fwd_bwd(request=full_req)
       disabled_worker.update()
       disabled_worker.eval_step(request=legacy_rl_req)
@@ -1906,6 +1906,7 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
           )
       )
       disabled_worker.save_checkpoint(metadata={"step": 1}, step=1)
+      disabled_worker.restore_checkpoint(step=1)
       disabled_worker.prepare_weight_sync()
       asyncio.run(disabled_worker.release_weight_sync())
 
@@ -2283,6 +2284,36 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         ),
     )
 
+  def test_restore_checkpoint_records_step_duration_and_skips_on_error(self):
+    with mock.patch.object(
+        otel_metrics,
+        "perf_counter_s",
+        side_effect=[10.0, 10.65, 11.0],
+    ):
+      self.assertEqual(self.worker.restore_checkpoint(step=12), {})
+      with mock.patch.object(
+          self.fake_trainer,
+          "restore_checkpoint",
+          autospec=True,
+          side_effect=RuntimeError("corrupt ckpt"),
+      ):
+        with self.assertRaisesRegex(RuntimeError, "corrupt ckpt"):
+          self.worker.restore_checkpoint(step=13)
+
+    metrics = otel_testing.collect_metrics(self.reader)
+    step_by_phase = {
+        attrs["phase"]: (val, cnt, attrs)
+        for val, cnt, attrs in metrics["tunix.trainer.step.duration"]
+    }
+    self.assertCountEqual(step_by_phase.keys(), ["checkpoint_restore"])
+    self.assertAlmostEqual(
+        step_by_phase["checkpoint_restore"][0], 0.65, places=5
+    )
+    self.assertEqual(step_by_phase["checkpoint_restore"][1], 1)
+    self.assertEqual(
+        step_by_phase["checkpoint_restore"][2]["worker_id"], "trainer_otel_0"
+    )
+
 
 @flax.struct.dataclass
 class _StructuralMetricsBuffer:
@@ -2625,6 +2656,7 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
 
     exporter.clear()
     worker.save_checkpoint(metadata={"step": 1}, step=5)
+    worker.save_checkpoint(metadata={"step": 1}, step=0)
     worker.save_checkpoint(metadata={"step": np.int64(7)})
     for ignored_step in (True, np.bool_(True), 1.5, "bad"):
       worker.save_checkpoint(metadata={"step": ignored_step})
@@ -2633,7 +2665,7 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
         for r in exporter.get_finished_logs()
         if r.log_record.attributes["tunix.operation"] == "checkpoint_save_done"
     ]
-    self.assertEqual(ckpt_steps, [5, 7, None, None, None, None])
+    self.assertEqual(ckpt_steps, [5, 0, 7, None, None, None, None])
 
     exporter.clear()
     with mock.patch.object(
@@ -2758,8 +2790,8 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
     )
     worker.initialize()
     self.addCleanup(worker.stop)
-    self.addCleanup(worker._otel.close, wait=True)  # pylint: disable=protected-access
-    self.assertTrue(worker._events.enabled)  # pylint: disable=protected-access
+    self.addCleanup(worker._telemetry.close, wait=True)  # pylint: disable=protected-access
+    self.assertTrue(worker._telemetry._events.enabled)  # pylint: disable=protected-access
     stop_thread = threading.Thread(
         target=lambda: worker.stop(abort=True), daemon=True
     )
@@ -2770,13 +2802,294 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
     ):
       worker.fwd_bwd(request=self._train_req("req-wedged"))
     self.assertTrue(entered.wait(timeout=5.0))
-    observer = worker._otel._idle_tracker._thread  # pylint: disable=protected-access
+    observer = worker._telemetry._idle_tracker._thread  # pylint: disable=protected-access
     self.assertIsNotNone(observer)
     self.assertTrue(observer.is_alive())
     self.assertEqual(wait_threads, ["device_idle_tracker"])
     stop_thread.start()
     stop_thread.join(timeout=2.0)
     self.assertFalse(stop_thread.is_alive())
+
+  def test_restore_checkpoint_emits_otel_events_and_error_path(self):
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(exporter)
+    )
+    self.addCleanup(provider.shutdown)
+    fake = FakeTrainer()
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: fake,
+        worker_id="trainer_ckpt_restore",
+        otel_logger_provider=provider,
+    )
+    worker.initialize()
+    self.addCleanup(worker.stop)
+
+    # 1. `step=None` restores latest checkpoint and records resolved step on
+    # `_done` while omitting `step` from `_start`.
+    with mock.patch.object(
+        fake,
+        "restore_checkpoint",
+        autospec=True,
+        return_value={"step": 42, "custom": "ok"},
+    ):
+      self.assertEqual(
+          worker.restore_checkpoint(), {"step": 42, "custom": "ok"}
+      )
+    recs = [r.log_record for r in exporter.get_finished_logs()]
+    self.assertEqual(
+        [r.attributes["tunix.operation"] for r in recs],
+        ["checkpoint_restore_start", "checkpoint_restore_done"],
+    )
+    for r in recs:
+      self.assertEqual(
+          r.attributes["tunix.tracking_id"], "trainer:trainer_ckpt_restore"
+      )
+      self.assertEqual(
+          r.attributes["tunix.parent_tracking_ids"], ("trainer_workers",)
+      )
+      self.assertEqual(r.attributes["tunix.component"], "worker.trainer")
+    self.assertNotIn("tunix.step", recs[0].attributes)
+    self.assertContainsSubset(
+        {
+            "tunix.worker_id": "trainer_ckpt_restore",
+            "tunix.step": 42,
+            "tunix.ok": True,
+        }.items(),
+        recs[1].attributes.items(),
+    )
+    self.assertGreaterEqual(recs[1].attributes["tunix.duration_s"], 0.0)
+
+    # 2. Explicit `step=5` with empty return preserves `step=5` on both events.
+    exporter.clear()
+    self.assertEqual(worker.restore_checkpoint(step=5), {})
+    recs = [r.log_record.attributes for r in exporter.get_finished_logs()]
+    self.assertEqual(recs[0]["tunix.step"], 5)
+    self.assertEqual(recs[1]["tunix.step"], 5)
+    self.assertTrue(recs[1]["tunix.ok"])
+
+    # 3. Explicit `step=9` with actual restored `np.int64(7)` records requested
+    # step on `_start` and actual restored step on `_done`.
+    exporter.clear()
+    with mock.patch.object(
+        fake,
+        "restore_checkpoint",
+        autospec=True,
+        return_value={"step": np.int64(7)},
+    ):
+      worker.restore_checkpoint(step=9)
+    recs = [r.log_record.attributes for r in exporter.get_finished_logs()]
+    self.assertEqual(recs[0]["tunix.step"], 9)
+    self.assertEqual(recs[1]["tunix.step"], 7)
+
+    # 3b. Falsy `step=0` is preserved both on explicit request and fresh-start
+    # `{"step": 0}` return.
+    exporter.clear()
+    self.assertEqual(worker.restore_checkpoint(step=0), {})
+    recs = [r.log_record.attributes for r in exporter.get_finished_logs()]
+    self.assertEqual(recs[0]["tunix.step"], 0)
+    self.assertEqual(recs[1]["tunix.step"], 0)
+
+    exporter.clear()
+    with mock.patch.object(
+        fake,
+        "restore_checkpoint",
+        autospec=True,
+        return_value={"step": 0},
+    ):
+      self.assertEqual(worker.restore_checkpoint(), {"step": 0})
+    recs = [r.log_record.attributes for r in exporter.get_finished_logs()]
+    self.assertNotIn("tunix.step", recs[0])
+    self.assertEqual(recs[1]["tunix.step"], 0)
+
+    # 4. Non-integer / bool step values and non-mapping returns are ignored.
+    exporter.clear()
+    for bad_return in (
+        {"step": True},
+        {"step": np.bool_(True)},
+        {"step": 1.5},
+        {"step": "bad"},
+        None,
+    ):
+      with mock.patch.object(
+          fake,
+          "restore_checkpoint",
+          autospec=True,
+          return_value=bad_return,
+      ):
+        worker.restore_checkpoint()
+    done_steps = [
+        r.log_record.attributes.get("tunix.step")
+        for r in exporter.get_finished_logs()
+        if r.log_record.attributes["tunix.operation"]
+        == "checkpoint_restore_done"
+    ]
+    self.assertEqual(done_steps, [None, None, None, None, None])
+
+    # 5. Error path emits `_start` + `_done` with `ok=False`.
+    exporter.clear()
+    with mock.patch.object(
+        fake,
+        "restore_checkpoint",
+        autospec=True,
+        side_effect=RuntimeError("restore boom"),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "restore boom"):
+        worker.restore_checkpoint(step=11)
+    recs = [r.log_record.attributes for r in exporter.get_finished_logs()]
+    self.assertEqual(
+        [r["tunix.operation"] for r in recs],
+        ["checkpoint_restore_start", "checkpoint_restore_done"],
+    )
+    self.assertEqual(recs[0]["tunix.step"], 11)
+    self.assertContainsSubset(
+        {
+            "tunix.worker_id": "trainer_ckpt_restore",
+            "tunix.step": 11,
+            "tunix.ok": False,
+        }.items(),
+        recs[1].items(),
+    )
+
+  @parameterized.named_parameters(
+      (
+          "bool_valid_tokens",
+          {"valid_tokens": True, "capacity_tokens": 4},
+          TypeError,
+      ),
+      (
+          "valid_exceeds_capacity",
+          {"valid_tokens": 6, "capacity_tokens": 5},
+          ValueError,
+      ),
+  )
+  def test_fwd_bwd_invalid_token_metadata_keeps_worker_ready_with_events(
+      self, bad_metadata, expected_exc
+  ):
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(exporter)
+    )
+    self.addCleanup(provider.shutdown)
+    fake = FakeTrainer()
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: fake,
+        worker_id="trainer_bad_tokens",
+        otel_logger_provider=provider,
+    )
+    worker.initialize()
+    self.addCleanup(worker.stop)
+
+    bad_req = datatypes.TrainRequest(
+        request_id="req-bad-tokens",
+        payload=datatypes.RLTrainerPayload(
+            prompt_ids=np.array([[1]], dtype=np.int32),
+            prompt_mask=np.array([[1.0]], dtype=np.float32),
+            completion_ids=np.array([[2]], dtype=np.int32),
+            completion_mask=np.array([[1.0]], dtype=np.float32),
+            advantages=np.zeros((1, 1), dtype=np.float32),
+            metadata=bad_metadata,
+        ),
+    )
+    with self.assertRaises(expected_exc):
+      worker.fwd_bwd(request=bad_req)
+    self.assertEqual(worker.state, datatypes.WorkerState.READY)
+    self.assertEmpty(fake.fwd_bwd_calls)
+    self.assertEmpty(exporter.get_finished_logs())
+
+  def test_update_optimizer_step_histogram_excludes_flush_waits_duration(self):
+    metric_reader = sdk_metrics_export.InMemoryMetricReader()
+    meter_provider = sdk_metrics.MeterProvider(metric_readers=[metric_reader])
+    self.addCleanup(meter_provider.shutdown)
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    logger_provider = sdk_logs.LoggerProvider()
+    logger_provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(exporter)
+    )
+    self.addCleanup(logger_provider.shutdown)
+
+    clock = [10.0]
+    fake = FakeTrainer()
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: fake,
+        worker_id="trainer_opt_flush",
+        otel_meter_provider=meter_provider,
+        otel_logger_provider=logger_provider,
+        idle_clock=lambda: clock[0],
+    )
+    worker.initialize()
+    self.addCleanup(worker.stop)
+
+    release = threading.Event()
+    self.addCleanup(release.set)
+
+    class _SlowToken:
+
+      def block_until_ready(self) -> None:
+        release.wait(timeout=5.0)
+        clock[0] = 15.0
+
+    clock[0] = 10.5
+    with mock.patch.object(
+        fake, "fwd_bwd", autospec=True, return_value=_SlowToken()
+    ):
+      worker.fwd_bwd(request=self._train_req("req-slow-mb"))
+
+    def _update_and_release() -> int:
+      clock[0] = 10.7
+      release.set()
+      return 3
+
+    # `update()` + `get_metrics()` take 0.2s on `perf_counter_s`; the flush
+    # barrier afterwards waits for `_SlowToken` (ending at monotonic t=15.0)
+    # and must run strictly AFTER `opt_step.rpc()` samples its exit timestamp.
+    orig_flush = worker._telemetry.complete_step_and_flush_waits  # pylint: disable=protected-access
+    flush_called = False
+    with (
+        mock.patch.object(
+            fake, "update", autospec=True, side_effect=_update_and_release
+        ),
+        mock.patch.object(
+            otel_metrics, "perf_counter_s", side_effect=[20.0, 20.2]
+        ) as perf_mock,
+    ):
+
+      def _checked_flush() -> tuple[float, ...]:
+        nonlocal flush_called
+        flush_called = True
+        self.assertEqual(perf_mock.call_count, 2)
+        return orig_flush()
+
+      with mock.patch.object(
+          worker._telemetry,  # pylint: disable=protected-access
+          "complete_step_and_flush_waits",
+          side_effect=_checked_flush,
+      ):
+        clock[0] = 10.6
+        train_step, buf = worker.update()
+
+    self.assertTrue(flush_called)
+    self.assertEqual(train_step, 3)
+    self.assertEqual(buf.microbatch_data_waits, (0.5,))
+    metrics = otel_testing.collect_metrics(metric_reader)
+    opt_samples = [
+        (val, cnt)
+        for val, cnt, attrs in metrics["tunix.trainer.step.duration"]
+        if attrs["phase"] == "optimizer_step"
+    ]
+    self.assertLen(opt_samples, 1)
+    self.assertAlmostEqual(opt_samples[0][0], 0.2, places=5)
+    self.assertEqual(opt_samples[0][1], 1)
+    opt_done = [
+        r.log_record.attributes
+        for r in exporter.get_finished_logs()
+        if r.log_record.attributes["tunix.operation"] == "optimizer_step_done"
+    ]
+    self.assertLen(opt_done, 1)
+    self.assertEqual(opt_done[0]["tunix.train_step"], 3)
+    self.assertTrue(opt_done[0]["tunix.ok"])
 
 
 if __name__ == "__main__":

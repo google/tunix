@@ -18,15 +18,18 @@ import threading
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
+import numpy as np
 from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk._logs import export as sdk_logs_export
+from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.common import otel_events as common_otel_events
 from tunix.rl.infra.worker import device_idle_tracker
 from tunix.rl.infra.worker import otel_events
 
 
-class TrainerEventLoggerTest(absltest.TestCase):
+class TrainerEventLoggerTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -341,6 +344,45 @@ class TrainerEventLoggerTest(absltest.TestCase):
       with unavailable.track("optimizer_step"):
         pass
     self.assertEmpty(self.exporter.get_finished_logs())
+
+  @parameterized.named_parameters(
+      ("explicit_int", 5, {"step": 1}, {"step": 5}),
+      ("explicit_zero_overrides_metadata", 0, {"step": 9}, {"step": 0}),
+      ("explicit_np_int64", np.int64(7), None, {"step": 7}),
+      ("metadata_int", None, {"step": 42}, {"step": 42}),
+      ("metadata_zero", None, {"step": 0}, {"step": 0}),
+      ("metadata_np_int64", None, {"step": np.int64(3)}, {"step": 3}),
+      ("none_step_and_metadata", None, None, {}),
+      ("empty_metadata", None, {}, {}),
+      ("non_mapping_metadata", None, [1, 2], {}),
+      ("bool_step_rejected", True, None, {}),
+      ("metadata_bool_rejected", None, {"step": True}, {}),
+      ("metadata_np_bool_rejected", None, {"step": np.bool_(True)}, {}),
+      ("metadata_float_rejected", None, {"step": 1.5}, {}),
+      ("metadata_str_rejected", None, {"step": "7"}, {}),
+  )
+  def test_checkpoint_step_attrs(self, step, metadata, expected):
+    self.assertEqual(
+        otel_events.checkpoint_step_attrs(step=step, metadata=metadata),
+        expected,
+    )
+
+  def test_logps_event_attrs(self):
+    req = datatypes.LogprobsRequest(
+        request_id="req-logps-42",
+        prompt_tokens=np.zeros((2, 1), dtype=np.int32),
+        completion_tokens=np.zeros((2, 3), dtype=np.int32),
+        temperature=1.0,
+        model_role="actor",
+    )
+    self.assertEqual(
+        otel_events.logps_event_attrs(req, np.int64(2)),
+        {
+            "request_id": "req-logps-42",
+            "model_role": "actor",
+            "batch_size": 2,
+        },
+    )
 
 
 if __name__ == "__main__":

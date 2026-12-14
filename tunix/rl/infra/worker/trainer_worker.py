@@ -41,6 +41,7 @@ from tunix.rl.common import train_common as rl_common
 from tunix.rl.infra.worker import abstract_worker
 from tunix.rl.infra.worker import otel_events as worker_otel_events
 from tunix.rl.infra.worker import otel_metrics
+from tunix.rl.infra.worker import trainer_telemetry
 from tunix.rl.train import abstract_trainer
 from tunix.sft import utils as sft_utils
 
@@ -347,15 +348,11 @@ class TrainerWorker(abstract_worker.Worker):
     self._last_error: str | None = None
     # Set when `stop()` failed to close the trainer; later stops re-raise it.
     self._stop_error: str | None = None
-    self._otel = otel_metrics.TrainerWorkerOtelMetrics(
+    self._telemetry = trainer_telemetry.TrainerTelemetry(
         worker_id=worker_id,
         meter_provider=otel_meter_provider,
-        **(dict(idle_clock=idle_clock) if idle_clock is not None else {}),
-    )
-    self._events = worker_otel_events.TrainerEventLogger(
-        worker_id=worker_id,
-        idle_tracker=self._otel.idle_tracker,
         logger_provider=otel_logger_provider,
+        idle_clock=idle_clock,
     )
     # Keeps `release_weight_sync`, which runs on its own thread, apart from
     # the trainer calls that own the same staging: prepare and close.
@@ -407,7 +404,7 @@ class TrainerWorker(abstract_worker.Worker):
             self._pending_gen_model_input_fn = None
           self._trainer = trainer
       self._last_error = None
-      self._otel.reset_idle()
+      self._telemetry.reset_idle()
       return self._response(initialized=True)
     except Exception as exc:
       self._last_error = str(exc)
@@ -430,12 +427,12 @@ class TrainerWorker(abstract_worker.Worker):
     )
     t0 = time.perf_counter()
     try:
-      with self._otel.track_rpc():
+      with self._telemetry.track_rpc():
         dummy_data = abstract_trainer.resolve_dummy_routed_experts(
             trainer, dummy_data
         )
         trainer.compile(dummy_data)
-      self._otel.reset_idle()
+      self._telemetry.reset_idle()
       logging.info(
           "[%s] Finished trainer compilation in %.2fs.",
           self._worker_id,
@@ -500,7 +497,7 @@ class TrainerWorker(abstract_worker.Worker):
         abort = True
         raise
       finally:
-        self._otel.close(wait=not abort)
+        self._telemetry.close(wait=not abort)
         self.state = WorkerState.STOPPED
       return self._response(stopped=True, abort=bool(abort))
     finally:
@@ -710,29 +707,15 @@ class TrainerWorker(abstract_worker.Worker):
     lineage_ctx = lineage.extract_lineage(req_metadata)
     trainer = self._ensure_ready()
     try:
-      # `self._otel.track_rpc(phase="fwd_bwd")` records host dispatch duration
-      # under `phase="fwd_bwd"` and asynchronously records the `DeviceWindow`
-      # duration (from `max(RPC entry, previous device completion)` to
-      # readiness, including host dispatch/compile when the device was idle)
-      # under `phase="fwd_bwd_device"` on `DeviceIdleTracker`'s FIFO observer
-      # thread alongside `self._events.track_async`.
-      with (
-          self._events.track_async(
-              "fwd_bwd",
-              lineage_ctx=lineage_ctx,
-              attributes=(
-                  {"request_id": request.request_id}
-                  if self._events.enabled
-                  else None
-              ),
-          ) as track_device,
-          self._otel.track_rpc(
-              phase="fwd_bwd", token_counts=token_counts
-          ) as set_device_wait,
-      ):
+      with self._telemetry.track_async_rpc(
+          "fwd_bwd",
+          token_counts=token_counts,
+          lineage_ctx=lineage_ctx,
+          request_id=request.request_id,
+      ) as track_device:
         token = trainer.fwd_bwd(request.payload)
         if token is not None:
-          track_device(set_device_wait, token.block_until_ready)
+          track_device(token.block_until_ready)
       self._last_error = None
       resp = self._response(queued=True, **req_metadata)
       resp.request_id = request.request_id
@@ -746,18 +729,12 @@ class TrainerWorker(abstract_worker.Worker):
   def update(self) -> tuple[int, datatypes.MetricsBuffer]:
     """Applies the accumulated (mean) gradients and returns `(train_step, metrics)`."""
     trainer = self._ensure_ready()
-    done_attrs: dict[str, Any] | None = {} if self._events.enabled else None
     try:
-      with self._events.track("optimizer_step", done_attrs=done_attrs):
-        with self._otel.track_rpc(phase="optimizer_step"):
+      with self._telemetry.track_optimizer_step() as opt_step:
+        with opt_step.rpc():
           train_step = trainer.update()
-          if done_attrs is not None:
-            done_attrs["train_step"] = int(train_step)
           raw_metrics = trainer.get_metrics()
-        # Keep `complete_step_and_flush_waits()` outside `track_rpc()` so RPC
-        # metrics stay unpolluted, but inside `self._events.track()` so
-        # `sync_window()` reuses this single observer flush barrier.
-        data_waits = self._otel.complete_step_and_flush_waits()
+        data_waits = opt_step.flush_waits(train_step)
       metrics = _as_metrics_buffer(
           raw_metrics, microbatch_data_waits=data_waits
       )
@@ -780,7 +757,7 @@ class TrainerWorker(abstract_worker.Worker):
     trainer = self._ensure_ready()
     req_metadata = dict(request.metadata) if request.metadata else {}
     try:
-      with self._otel.track_rpc(phase="eval_step"):
+      with self._telemetry.track_rpc(phase="eval_step"):
         trainer.eval_step(request.payload)
       self._last_error = None
       resp = self._response(evaluated=True, **req_metadata)
@@ -800,7 +777,7 @@ class TrainerWorker(abstract_worker.Worker):
     try:
       run_eval = getattr(trainer, "run_eval", None)
       if callable(run_eval):
-        with self._otel.track_rpc():
+        with self._telemetry.track_rpc():
           run_eval(eval_ds)
         self._last_error = None
         return self._response(evaluated=True)
@@ -814,7 +791,7 @@ class TrainerWorker(abstract_worker.Worker):
       eval_batches = 0
       with context:
         for payload in eval_ds:
-          with self._otel.track_rpc(phase="eval_step"):
+          with self._telemetry.track_rpc(phase="eval_step"):
             trainer.eval_step(payload)
           eval_batches += 1
       self._last_error = None
@@ -823,18 +800,6 @@ class TrainerWorker(abstract_worker.Worker):
       self._last_error = str(exc)
       self.state = WorkerState.ERROR
       raise
-
-  def _logps_event_attrs(
-      self, items: datatypes.LogprobsRequest, batch_size: int
-  ) -> dict[str, Any] | None:
-    """Builds `per_token_logps` event attributes only when logging is active."""
-    if not self._events.enabled:
-      return None
-    return {
-        "request_id": items.request_id,
-        "model_role": items.model_role,
-        "batch_size": int(batch_size),
-    }
 
   @abstract_worker.offload_to_thread
   def per_token_logps(
@@ -906,13 +871,12 @@ class TrainerWorker(abstract_worker.Worker):
               f"token_mask shape {token_mask.shape} does not match expected"
               f" shape {expected_shape}."
           )
-      with (
-          self._events.track(
-              "per_token_logps",
-              lineage_ctx=lineage_ctx,
-              attributes=self._logps_event_attrs(items, batch_size),
+      with self._telemetry.track_sync_rpc(
+          "per_token_logps",
+          lineage_ctx=lineage_ctx,
+          attributes_fn=lambda: worker_otel_events.logps_event_attrs(
+              items, batch_size
           ),
-          self._otel.track_rpc(phase="per_token_logps"),
       ):
         micro_batch_size = self._logps_micro_batch_size or batch_size
         outs = []
@@ -952,21 +916,12 @@ class TrainerWorker(abstract_worker.Worker):
   ) -> datatypes.Response:
     """Force the trainer to serialize its state (model + optimizer)."""
     trainer = self._ensure_ready()
-    ckpt_attrs: dict[str, int] | None = None
-    if self._events.enabled:
-      resolved_step = (
-          metadata.get("step")
-          if step is None and isinstance(metadata, Mapping)
-          else step
-      )
-      if isinstance(resolved_step, (int, np.integer)) and not isinstance(
-          resolved_step, bool
-      ):
-        ckpt_attrs = {"step": int(resolved_step)}
     try:
-      with (
-          self._events.track("checkpoint_save", attributes=ckpt_attrs),
-          self._otel.track_rpc(phase="checkpoint_save"),
+      with self._telemetry.track_sync_rpc(
+          "checkpoint_save",
+          attributes_fn=lambda: worker_otel_events.checkpoint_step_attrs(
+              step=step, metadata=metadata
+          ),
       ):
         trainer.save_checkpoint(metadata, step=step, force=force)
       self._last_error = None
@@ -983,9 +938,18 @@ class TrainerWorker(abstract_worker.Worker):
     # Flip to `warmup` before loading the checkpoint so restart restore work
     # matches Step-0 cold start (tradeoff: a failed restore still enters
     # `warmup` until the next completed step).
-    self._otel.reset_idle(enter_warmup=True)
-    with self._otel.track_rpc():
-      return trainer.restore_checkpoint(step=step)
+    self._telemetry.reset_idle(enter_warmup=True)
+    with self._telemetry.track_sync_rpc(
+        "checkpoint_restore",
+        attributes_fn=lambda: worker_otel_events.checkpoint_step_attrs(
+            step=step
+        ),
+    ) as done_attrs:
+      restored = trainer.restore_checkpoint(step=step)
+      done_attrs.update(
+          worker_otel_events.checkpoint_step_attrs(metadata=restored)
+      )
+      return restored
 
   @abstract_worker.offload_to_thread
   def prepare_weight_sync(self, sync_request: Any = None) -> Any:
@@ -999,7 +963,7 @@ class TrainerWorker(abstract_worker.Worker):
     try:
       with (
           self._weight_sync_lock,
-          self._otel.track_rpc(weight_sync_direction="send"),
+          self._telemetry.track_rpc(weight_sync_direction="send"),
       ):
         metadata = trainer.prepare_weight_sync(sync_request=sync_request)
       # Staging occupied the trainer; `track_rpc` marks it busy on exit.
@@ -1030,7 +994,7 @@ class TrainerWorker(abstract_worker.Worker):
         return None
       # The trainer may be waiting for rollouts when the round closes; that
       # idle time must survive the release.
-      with self._otel.track_rpc(
+      with self._telemetry.track_rpc(
           weight_sync_direction="release", refresh_free_time=False
       ):
         return self._trainer.release_weight_sync(sync_request=sync_request)
