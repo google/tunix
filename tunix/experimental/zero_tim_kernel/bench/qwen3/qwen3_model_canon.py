@@ -2295,11 +2295,13 @@ class CanonAttention(nnx.Module):
       qkv_out = jnp.einsum('BHGTS,BSHD->BTHGD', attn, v_sharded)
       return qkv_out.reshape((b, t, qh, d))
 
-    is_block_remat = _remat_is(self.config, RematConfig.BLOCK)
+    is_outer_remat = _remat_is(self.config, RematConfig.BLOCK) or _remat_is(
+        self.config, RematConfig.DECODER
+    )
     use_any_canon_attn = (
         cc.use_canon_rmsnorm or cc.use_canon_rope or cc.use_canon_attention
     )
-    if cache is None and use_any_canon_attn and not is_block_remat:
+    if cache is None and use_any_canon_attn and not is_outer_remat:
       qkv = jax.checkpoint(_norm_rope_and_attend_cacheless)(
           q_raw,
           k_raw,
