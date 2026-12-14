@@ -30,7 +30,6 @@ import numpy as np
 from tunix.rl.common import datatypes
 from tunix.rl.common import gcs_cache
 from tunix.rl.common import lineage
-from tunix.rl.common import otel_events
 from tunix.rl.common import registry
 from tunix.rl.common import timeouts
 from tunix.rl.infra.worker import abstract_worker
@@ -38,6 +37,7 @@ from tunix.rl.infra.worker import otel_metrics
 from tunix.rl.infra.worker import staging_buffer as staging_buffer_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import manager as manager_lib
+from tunix.rl.rollout import otel_telemetry as rollout_otel_telemetry
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.trajectory import store as trajectory_store_lib
 from tunix.trajectory import trajectory as trajectory_lib
@@ -173,10 +173,9 @@ class RolloutWorker(abstract_worker.Worker):
         max_bytes=config.staging_max_bytes,
     )
     self._clear_staged_lock = asyncio.Lock()
-    self._events = otel_events.OtelEventLogger(
-        "tunix.rollout",
+    self._episode_tracer = rollout_otel_telemetry.RolloutEpisodeTracer(
+        worker_id=worker_id,
         logger_provider=otel_logger_provider,
-        default_attributes={"worker_id": worker_id} if worker_id else None,
     )
     self.manager = manager_lib.RolloutManager(
         config=config,
@@ -191,7 +190,7 @@ class RolloutWorker(abstract_worker.Worker):
         drain_timeout_s=drain_timeout_s,
         trajectory_store=self._trajectory_store,
         staging_buffer=self._staging_buffer,
-        event_logger=self._events,
+        episode_tracer=self._episode_tracer,
     )
     self._otel = otel_metrics.RolloutWorkerOtelMetrics(
         worker_id=worker_id,
