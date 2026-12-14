@@ -1168,7 +1168,7 @@ class MetadataFrameTest(absltest.TestCase):
     frame = stats_lib.metadata_frame(
         [
             _tunix_trajectory(
-                "traj_1", prompt_id="p_1", masked_out=True
+                "traj_1", prompt_id="p_1", group_index=2, masked_out=True
             ).get_metadata(),
             _trajectory().get_metadata(),
         ],
@@ -1183,16 +1183,19 @@ class MetadataFrameTest(absltest.TestCase):
             "total_reward",
             "tunix__masked_out",
             "tunix__prompt_id",
+            "tunix__group_index",
         ],
     )
     self.assertEqual(
-        frame.dtypes.astype(str).tolist()[3:], ["boolean", "string"]
+        frame.dtypes.astype(str).tolist()[3:], ["boolean", "string", "Int64"]
     )
     self.assertTrue(frame["tunix__masked_out"].iloc[0])
     self.assertEqual(frame["tunix__prompt_id"].iloc[0], "p_1")
+    self.assertEqual(frame["tunix__group_index"].iloc[0], 2)
     # The base ATIF trajectory is not a Tunix one: its Tunix columns are null.
     self.assertEqual(frame["tunix__masked_out"].isna().tolist(), [False, True])
     self.assertEqual(frame["tunix__prompt_id"].isna().tolist(), [False, True])
+    self.assertEqual(frame["tunix__group_index"].isna().tolist(), [False, True])
 
   def test_no_records_give_an_empty_frame_with_the_columns(self) -> None:
     diagnostics = (_TUNIX_DIAGNOSTICS,)

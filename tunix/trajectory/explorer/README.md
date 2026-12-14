@@ -86,10 +86,10 @@ trajectory-explore --store file --root_dir /tmp/tx_smoke --run_id run_95d297b1 \
   show --trajectory_id t_atif t_atif_2
 ```
 
-For each trajectory, `show` prints a header (session, agent, status, reward,
-steps and tokens, plus `valid`, `logp_mean` and `logp_min` for Tunix rollouts),
-then every step with its message, reasoning, tool calls and observations, and
-finally the sequence of tool calls.
+For each trajectory, `show` prints a header (agent, status, reward, steps and
+tokens, plus `prompt_id`, `group_index`, `valid`, `logp_mean`, `logp_min` and
+`logp_finite` for Tunix rollouts), then every step with its message, reasoning,
+tool calls and observations, and finally the sequence of tool calls.
 
 -   `--trajectory_id` takes one or more IDs, separated by spaces or commas.
 -   `--max_chars` (default 200) cuts long texts to that many characters; `0`

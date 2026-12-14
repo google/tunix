@@ -45,12 +45,12 @@ def _rollout(
   )
 
 
-# `t1` and `t2` answer prompt `p_1`; `t3` was masked out; `t4` is ungrouped and
-# reports no status. `t4`'s logprobs differ from the others', so a row printed
-# with the values of another row would show.
+# `t1` and `t2` answer prompt `p_1`, as samples 2 and 3; `t3` was masked out;
+# `t4` is ungrouped and reports no status. `t4`'s logprobs differ from the
+# others', so a row printed with the values of another row would show.
 _TRAJECTORIES = (
     _rollout("t1", total_reward=1.0),
-    _rollout("t2", total_reward=0.0),
+    _rollout("t2", total_reward=0.0, group_index=3),
     _rollout(
         "t3",
         prompt_id="p_2",
@@ -101,6 +101,8 @@ class FindTest(parameterized.TestCase):
           ["prompt_id=p_1", "steps_agent>=1"],
           ["t1", "t2"],
       ),
+      ("on_group_index", ["group_index=3"], ["t2"]),
+      ("on_group_index_skips_ungrouped", ["group_index=2"], ["t1", "t3"]),
       ("without_conditions", [], _ALL_IDS),
       # A null never matches: `t3` reports no reward, and `t4` no status.
       ("reward_not_equal", ["total_reward!=0"], ["t1", "t4"]),
@@ -175,6 +177,7 @@ class FindTest(parameterized.TestCase):
       (["total_reward!=0"],),
       (["masked_out=true"],),
       (["masked_out=false"],),
+      (["group_index=2"],),
   )
   def test_the_metadata_filter_never_changes_the_result(
       self, where: list[str]

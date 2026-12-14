@@ -149,7 +149,6 @@ def _render_header(
   )
   lines = [
       f"Trajectory {trajectory.trajectory_id}",
-      f"Session: {formatting.format_optional(trajectory.session_id)}",
       f"Agent: {trajectory.agent.name} {trajectory.agent.version}",
       f"Status: {formatting.format_optional(trajectory_stats.status)}",
       f"Reward: {reward}",
