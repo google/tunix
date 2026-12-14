@@ -227,6 +227,27 @@ class OtelDashboardTest(absltest.TestCase):
         ["metric.label.mode", "metric.label.auto_h2d"],
     )
 
+    breakdown_ds = by_title["tunix.perf.weight_sync.breakdown_sec (p50)"][
+        "xyChart"
+    ]["dataSets"][0]
+    self.assertEqual(breakdown_ds["plotType"], "LINE")
+    breakdown_agg = breakdown_ds["timeSeriesQuery"]["timeSeriesFilter"][
+        "aggregation"
+    ]
+    self.assertEqual(breakdown_agg["perSeriesAligner"], "ALIGN_DELTA")
+    self.assertEqual(
+        breakdown_agg["crossSeriesReducer"], "REDUCE_PERCENTILE_50"
+    )
+    self.assertEqual(
+        breakdown_agg["groupByFields"],
+        [
+            "metric.label.mode",
+            "metric.label.auto_h2d",
+            "metric.label.round_mode",
+            "metric.label.subphase",
+        ],
+    )
+
   def test_orchestrator_charts_render_expected_aggregations(self):
     dashboard = otel_dashboard.render_dashboard(
         display_name="d", run_id="run_1"

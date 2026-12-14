@@ -439,6 +439,7 @@ class WeightSyncOtelMetricsTest(absltest.TestCase):
       with emitter.track_phase("total"):
         pass
       emitter.record_bytes(1024)
+      emitter.record_breakdown(round_mode="full", subphases_sec={"d2h": 0.25})
     self.assertEmpty(otel_testing.collect_metrics(self.reader))
 
   def test_rejects_invalid_constructor_and_recording_arguments(self):
@@ -467,6 +468,28 @@ class WeightSyncOtelMetricsTest(absltest.TestCase):
       emitter.record_bytes(True)
     with self.assertRaisesRegex(ValueError, "non-negative"):
       emitter.record_bytes(-1)
+    with self.assertRaisesRegex(ValueError, "Invalid weight sync round_mode"):
+      emitter.record_breakdown(
+          round_mode="bogus",  # pyrefly: ignore[bad-argument-type]
+          subphases_sec={"d2h": 0.1},
+      )
+    with self.assertRaisesRegex(
+        ValueError, "Invalid weight sync breakdown subphase"
+    ):
+      emitter.record_breakdown(
+          round_mode="full",
+          subphases_sec={"bogus": 0.1},  # pyrefly: ignore[bad-assignment]
+      )
+    with self.assertRaisesRegex(TypeError, "non-negative finite"):
+      emitter.record_breakdown(
+          round_mode="delta",
+          subphases_sec={"d2h": True},  # pyrefly: ignore[bad-argument-type]
+      )
+    for bad_dur in (-0.1, float("nan"), float("inf"), 10**400):
+      with self.assertRaisesRegex(ValueError, "non-negative finite"):
+        emitter.record_breakdown(
+            round_mode="delta", subphases_sec={"d2h": bad_dur}
+        )
 
   def test_track_phase_isolates_clock_and_record_failures(self):
     def _broken_clock():
@@ -538,6 +561,74 @@ class WeightSyncOtelMetricsTest(absltest.TestCase):
         collected[otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name],
         [(512, None, {"mode": "raiden", "auto_h2d": "true"})],
     )
+
+  def test_record_breakdown_labels_empty_and_exporter_isolation(self):
+    emitter = otel_metrics.WeightSyncOtelMetrics(
+        mode="raiden",
+        auto_h2d=False,
+        meter_provider=self.provider,
+    )
+    emitter.record_breakdown(round_mode="full", subphases_sec={})
+    self.assertNotIn(
+        otel_registry.WEIGHT_SYNC_BREAKDOWN_SEC_SPEC.name,
+        otel_testing.collect_metrics(self.reader),
+    )
+
+    emitter.record_breakdown(
+        round_mode="delta",
+        subphases_sec={"d2h": 0.25, "delta_apply": 0.05, "h2d_tail": -0.0},
+    )
+    collected = otel_testing.collect_metrics(self.reader)
+    self.assertCountEqual(
+        collected[otel_registry.WEIGHT_SYNC_BREAKDOWN_SEC_SPEC.name],
+        [
+            (
+                0.25,
+                1,
+                {
+                    "mode": "raiden",
+                    "auto_h2d": "false",
+                    "round_mode": "delta",
+                    "subphase": "d2h",
+                },
+            ),
+            (
+                0.05,
+                1,
+                {
+                    "mode": "raiden",
+                    "auto_h2d": "false",
+                    "round_mode": "delta",
+                    "subphase": "delta_apply",
+                },
+            ),
+            (
+                0.0,
+                1,
+                {
+                    "mode": "raiden",
+                    "auto_h2d": "false",
+                    "round_mode": "delta",
+                    "subphase": "h2d_tail",
+                },
+            ),
+        ],
+    )
+
+    with mock.patch.object(
+        emitter._breakdown_sec,  # pylint: disable=protected-access
+        "record",
+        autospec=True,
+        side_effect=RuntimeError("breakdown exporter crashed"),
+    ):
+      with self.assertLogs(level="WARNING") as logs:
+        emitter.record_breakdown(round_mode="full", subphases_sec={"d2h": 0.5})
+      self.assertTrue(
+          any(
+              "Failed to record weight-sync OTel breakdown" in m
+              for m in logs.output
+          )
+      )
 
 
 def _queue_depths(

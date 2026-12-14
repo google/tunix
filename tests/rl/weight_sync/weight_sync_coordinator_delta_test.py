@@ -24,17 +24,23 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 from typing import Any, Optional
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk import metrics as sdk_metrics
+from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from tunix.rl.common import datatypes
+from tunix.rl.common import otel_registry
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.weight_sync import delta_round_policy
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
+from tunix.tests.rl import otel_testing
 from tunix.tests.rl import worker_registry_testing
 
 _FULL = delta_round_policy.RoundKind.FULL
@@ -126,12 +132,14 @@ class _Source:
       devices: int = 2,
       with_patch: bool = True,
       custom_units: Optional[list[weight_sync.WorkUnitMetadata]] = None,
+      d2h_s: Optional[float] = None,
   ):
     self._worker_id = worker_id
     self._incarnation = 1
     self._devices = devices
     self._with_patch = with_patch
     self._custom_units = custom_units
+    self.d2h_s = d2h_s
     self.staged_generation: Optional[int] = None
     self.overflow_next_round = False
     self.report_statuses = True
@@ -205,6 +213,7 @@ class _Source:
             control_plane_rpc_address="10.0.0.1:2500",
             variables=variables,
             delta_device_statuses=statuses,
+            d2h_s=self.d2h_s,
         )
     ]
 
@@ -224,11 +233,14 @@ class _Replica:
       *,
       auto_h2d: Optional[bool] = None,
       custom_variables: Optional[tuple[weight_sync.TensorMetadata, ...]] = None,
+      weight_sync_metrics: Optional[dict[str, Any]] = None,
   ):
     self.worker_id = worker_id
     self._with_patch = with_patch
     self._auto_h2d = auto_h2d
     self._custom_variables = custom_variables
+    self.weight_sync_metrics = weight_sync_metrics
+    self.lose_next_h2d_reply = False
     self._incarnation = 1
     self.unit = weight_sync.WorkUnitId(job_name=worker_id)
     self.tracker = weight_sync_coordinator.WorkerRoundTracker()
@@ -303,6 +315,18 @@ class _Replica:
       )
     self.held_generation = generation
     self.tracker.complete(sync_request, "h2d_done")
+    if self.lose_next_h2d_reply:
+      self.lose_next_h2d_reply = False
+      raise ConnectionResetError(f"{self.worker_id}: reply lost after h2d")
+    policy_version = (
+        sync_request.policy_version if sync_request is not None else 0
+    )
+    if self.weight_sync_metrics is not None:
+      return {
+          "policy_version": policy_version,
+          "weight_sync_metrics": dict(self.weight_sync_metrics),
+      }
+    return policy_version
 
   async def post_weight_sync(self, sync_request=None, **kwargs):
     del kwargs
@@ -331,17 +355,19 @@ class _Handler(weight_sync.WeightSyncHandler):
       replicas: list[_Replica],
       *,
       accepts_superset: bool = False,
+      mode: weight_sync.WeightSyncMode = weight_sync.WeightSyncMode.RAIDEN,
   ):
     self._source = source
     self._replicas = replicas
     self._accepts_superset = accepts_superset
+    self._mode = mode
     self.fail_next_transfer = False
     self._registered: dict[weight_sync.WorkUnitId, list[tuple[int, str]]] = {}
     self.rounds: list[dict[str, list[tuple[int, str]]]] = []
 
   @property
   def mode(self) -> weight_sync.WeightSyncMode:
-    return weight_sync.WeightSyncMode.RAIDEN
+    return self._mode
 
   @property
   def accepts_destination_superset(self) -> bool:
@@ -391,6 +417,10 @@ class DeltaCoordinatorTest(parameterized.TestCase):
       auto_h2d: bool = True,
       first_uuid: int = 1,
       meter_provider: Optional[sdk_metrics.MeterProvider] = None,
+      otel_logger_provider: Optional[sdk_logs.LoggerProvider] = None,
+      handler_mode: weight_sync.WeightSyncMode = (
+          weight_sync.WeightSyncMode.RAIDEN
+      ),
   ) -> None:
     self.source = source or _Source()
     self.replicas = replicas or [
@@ -398,7 +428,10 @@ class DeltaCoordinatorTest(parameterized.TestCase):
         _Replica("replica-b", auto_h2d=None if auto_h2d else False),
     ]
     self.handler = _Handler(
-        self.source, self.replicas, accepts_superset=accepts_superset
+        self.source,
+        self.replicas,
+        accepts_superset=accepts_superset,
+        mode=handler_mode,
     )
     self.registry = worker_registry.WorkerRegistry()
     for worker in (self.source, *self.replicas):
@@ -410,6 +443,7 @@ class DeltaCoordinatorTest(parameterized.TestCase):
         auto_h2d=auto_h2d,
         first_uuid=first_uuid,
         meter_provider=meter_provider,
+        otel_logger_provider=otel_logger_provider,
         delta_full_round_interval=interval,
     )
 
@@ -433,6 +467,13 @@ class DeltaCoordinatorTest(parameterized.TestCase):
 
   def names(self, round_index: int, job_name: str) -> list[str]:
     return [name for _, name in self.handler.rounds[round_index][job_name]]
+
+  def _assert_opt_almost_equal(
+      self, actual: Optional[float], expected: float
+  ) -> None:
+    self.assertIsNotNone(actual)
+    assert actual is not None
+    self.assertAlmostEqual(actual, expected)
 
   @parameterized.named_parameters(
       dict(testcase_name="auto_h2d_true", auto_h2d=True),
@@ -982,6 +1023,443 @@ class DeltaCoordinatorTest(parameterized.TestCase):
     self.assertEqual(failed.state, _RoundState.PREPARING)
     self.assertRegex(failed.failures[0], pattern)
     self.assertEmpty(self.handler.rounds)
+
+  def test_round_metrics_aggregates_full_and_delta_rounds(self):
+    r0_metrics = {
+        "h2h_recv_span_ms": 100.0,
+        "h2d_active_ms": 200.0,
+        "h2d_span_ms": 220.0,
+        "h2d_work_ms": 300.0,
+        "h2d_tail_ms": 20.0,
+        "delta_validate_ms": 0.0,
+        "delta_apply_ms": 0.0,
+        "delta_h2d_ms": 0.0,
+    }
+    r1_metrics = {
+        "h2h_recv_span_ms": 140.0,
+        "h2d_active_ms": 260.0,
+        "h2d_span_ms": 280.0,
+        "h2d_work_ms": 360.0,
+        "h2d_tail_ms": 40.0,
+        "delta_validate_ms": 0.0,
+        "delta_apply_ms": 0.0,
+        "delta_h2d_ms": 0.0,
+    }
+    r2_metrics = {
+        "h2h_recv_span_ms": 300.0,
+        "h2d_active_ms": 500.0,
+        "h2d_span_ms": 520.0,
+        "h2d_work_ms": 700.0,
+        "h2d_tail_ms": 80.0,
+        "delta_validate_ms": 0.0,
+        "delta_apply_ms": 0.0,
+        "delta_h2d_ms": 0.0,
+    }
+    replicas = [
+        _Replica("replica-0", weight_sync_metrics=r0_metrics),
+        _Replica("replica-1", weight_sync_metrics=r1_metrics),
+        _Replica("replica-2", weight_sync_metrics=r2_metrics),
+    ]
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    meter_provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(meter_provider.shutdown)
+    log_exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    logger_provider = sdk_logs.LoggerProvider()
+    logger_provider.add_log_record_processor(
+        sdk_logs_export.SimpleLogRecordProcessor(log_exporter)
+    )
+    self.addCleanup(logger_provider.shutdown)
+    self.make(
+        source=_Source(d2h_s=0.45),
+        replicas=replicas,
+        meter_provider=meter_provider,
+        otel_logger_provider=logger_provider,
+    )
+
+    with self.assertLogs(level="INFO") as logs:
+      full_res = self.sync(1)
+
+    m_full = full_res.metrics
+    self.assertIsNotNone(m_full)
+    assert m_full is not None
+    self.assertEqual(m_full.round_index, 0)
+    self.assertEqual(m_full.mode, "FULL")
+    self.assertGreaterEqual(m_full.wall_s, 0.0)
+    self._assert_opt_almost_equal(m_full.d2h_s, 0.45)
+    self.assertIsNotNone(m_full.transfer_s)
+    self._assert_opt_almost_equal(m_full.h2h_recv_span_s_p50, 0.14)
+    self._assert_opt_almost_equal(m_full.h2h_recv_span_s_max, 0.30)
+    self._assert_opt_almost_equal(m_full.h2d_active_s_p50, 0.26)
+    self._assert_opt_almost_equal(m_full.h2d_active_s_max, 0.50)
+    self._assert_opt_almost_equal(m_full.h2d_span_s_p50, 0.28)
+    self._assert_opt_almost_equal(m_full.h2d_span_s_max, 0.52)
+    self._assert_opt_almost_equal(m_full.h2d_work_s_p50, 0.36)
+    self._assert_opt_almost_equal(m_full.h2d_work_s_max, 0.70)
+    self._assert_opt_almost_equal(m_full.h2d_tail_s_p50, 0.04)
+    self._assert_opt_almost_equal(m_full.h2d_tail_s_max, 0.08)
+    self.assertEqual(m_full.reported_replicas, 3)
+    self.assertEqual(m_full.total_replicas, 3)
+    breakdown_full = m_full.to_otel_breakdown()
+    self.assertCountEqual(
+        breakdown_full.keys(),
+        otel_registry.WEIGHT_SYNC_BREAKDOWN_STAGES,
+    )
+    self.assertAlmostEqual(breakdown_full["d2h"], 0.45)
+    self.assertAlmostEqual(breakdown_full["h2h_recv_span"], 0.30)
+    self.assertAlmostEqual(breakdown_full["h2d_active"], 0.50)
+    self.assertAlmostEqual(breakdown_full["h2d_tail"], 0.08)
+    self.assertTrue(
+        any(
+            "WEIGHT_SYNC_METRICS R0 mode=FULL" in line
+            and "h2d_tail_s(p50/max)=0.040/0.080" in line
+            and "reported=3/3" in line
+            for line in logs.output
+        ),
+        logs.output,
+    )
+
+    # Round 1: DELTA with 2/3 replicas reporting (replica-2 simulates legacy).
+    self.source.d2h_s = 0.0  # Staged reuse reports explicit 0.0.
+    replicas[0].weight_sync_metrics = {
+        "h2h_recv_span_ms": 20.0,
+        "h2d_active_ms": 30.0,
+        "h2d_span_ms": 35.0,
+        "h2d_work_ms": 40.0,
+        "h2d_tail_ms": 5.0,
+        "delta_validate_ms": 4.0,
+        "delta_apply_ms": 12.0,
+        "delta_h2d_ms": 18.0,
+    }
+    replicas[1].weight_sync_metrics = {
+        "h2h_recv_span_ms": 60.0,
+        "h2d_active_ms": 90.0,
+        "h2d_span_ms": 95.0,
+        "h2d_work_ms": 100.0,
+        "h2d_tail_ms": 15.0,
+        "delta_validate_ms": 8.0,
+        "delta_apply_ms": 24.0,
+        "delta_h2d_ms": 38.0,
+    }
+    replicas[2].weight_sync_metrics = None
+
+    delta_res = self.sync(2)
+    m_delta = delta_res.metrics
+    self.assertIsNotNone(m_delta)
+    assert m_delta is not None
+    self.assertEqual(m_delta.round_index, 1)
+    self.assertEqual(m_delta.mode, "DELTA")
+    self.assertEqual(m_delta.d2h_s, 0.0)
+    self._assert_opt_almost_equal(m_delta.h2h_recv_span_s_p50, 0.04)
+    self._assert_opt_almost_equal(m_delta.h2h_recv_span_s_max, 0.06)
+    self._assert_opt_almost_equal(m_delta.delta_validate_s_p50, 0.006)
+    self._assert_opt_almost_equal(m_delta.delta_validate_s_max, 0.008)
+    self._assert_opt_almost_equal(m_delta.delta_apply_s_p50, 0.018)
+    self._assert_opt_almost_equal(m_delta.delta_apply_s_max, 0.024)
+    self._assert_opt_almost_equal(m_delta.delta_h2d_s_p50, 0.028)
+    self._assert_opt_almost_equal(m_delta.delta_h2d_s_max, 0.038)
+    self.assertEqual(m_delta.reported_replicas, 2)
+    self.assertEqual(m_delta.total_replicas, 3)
+    self.assertIn("reported=2/3", m_delta.format_log_line())
+
+    # Verify OTel breakdown histogram + OTel event log `round_done` attributes.
+    collected = otel_testing.collect_metrics(reader)
+    breakdown_by_key = {
+        (attrs["round_mode"], attrs["subphase"]): val
+        for val, _, attrs in collected[
+            otel_registry.WEIGHT_SYNC_BREAKDOWN_SEC_SPEC.name
+        ]
+    }
+    self.assertAlmostEqual(breakdown_by_key[("full", "d2h")], 0.45)
+    self.assertAlmostEqual(breakdown_by_key[("full", "h2d_active")], 0.50)
+    self.assertAlmostEqual(breakdown_by_key[("full", "h2d_tail")], 0.08)
+    self.assertAlmostEqual(breakdown_by_key[("delta", "d2h")], 0.0)
+    self.assertAlmostEqual(breakdown_by_key[("delta", "delta_apply")], 0.024)
+    self.assertAlmostEqual(breakdown_by_key[("delta", "delta_h2d")], 0.038)
+
+    round_dones: list[dict[str, Any]] = [
+        dict(r.log_record.attributes)
+        for r in log_exporter.get_finished_logs()
+        if r.log_record.attributes is not None
+        and r.log_record.attributes.get("tunix.operation") == "round_done"
+    ]
+    self.assertLen(round_dones, 2)
+    self.assertEqual(round_dones[0]["tunix.round_mode"], "full")
+    self.assertEqual(round_dones[0]["tunix.reported_replicas"], 3)
+    self.assertAlmostEqual(float(round_dones[0]["tunix.d2h_s"]), 0.45)
+    self.assertAlmostEqual(float(round_dones[0]["tunix.h2d_tail_s"]), 0.08)
+    self.assertEqual(round_dones[1]["tunix.round_mode"], "delta")
+    self.assertEqual(round_dones[1]["tunix.reported_replicas"], 2)
+    self.assertAlmostEqual(float(round_dones[1]["tunix.delta_apply_s"]), 0.024)
+    self.assertAlmostEqual(float(round_dones[1]["tunix.delta_h2d_s"]), 0.038)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="raiden_delta_off",
+          interval=None,
+          auto_h2d=True,
+          handler_mode=weight_sync.WeightSyncMode.RAIDEN,
+      ),
+      dict(
+          testcase_name="fs_mode",
+          interval=None,
+          auto_h2d=True,
+          handler_mode=weight_sync.WeightSyncMode.FS,
+      ),
+      dict(
+          testcase_name="auto_h2d_false_no_worker_metrics",
+          interval=100,
+          auto_h2d=False,
+          handler_mode=weight_sync.WeightSyncMode.RAIDEN,
+      ),
+  )
+  def test_round_metrics_omits_unreported_worker_fields_without_fake_zeros(
+      self,
+      interval: Optional[int],
+      auto_h2d: bool,
+      handler_mode: weight_sync.WeightSyncMode,
+  ):
+    with_patch = interval is not None
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    meter_provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(meter_provider.shutdown)
+    self.make(
+        interval=interval,
+        auto_h2d=auto_h2d,
+        handler_mode=handler_mode,
+        meter_provider=meter_provider,
+        source=_Source(with_patch=with_patch, d2h_s=None),
+        replicas=[
+            _Replica(
+                "replica-a",
+                with_patch=with_patch,
+                auto_h2d=None if auto_h2d else False,
+                weight_sync_metrics=None,
+            ),
+            _Replica(
+                "replica-b",
+                with_patch=with_patch,
+                auto_h2d=None if auto_h2d else False,
+                weight_sync_metrics=None,
+            ),
+        ],
+    )
+    res = self.sync(1)
+    m = res.metrics
+    self.assertIsNotNone(m)
+    assert m is not None
+    self.assertEqual(m.mode, "FULL")
+    self.assertIsNone(m.d2h_s)
+    self.assertIsNone(m.h2h_recv_span_s_p50)
+    self.assertIsNone(m.h2h_recv_span_s_max)
+    self.assertIsNone(m.h2d_active_s_max)
+    self.assertIsNone(m.delta_validate_s_max)
+    self.assertIsNone(m.delta_apply_s_max)
+    self.assertIsNone(m.delta_h2d_s_max)
+    self.assertEqual(m.reported_replicas, 0)
+    self.assertEqual(m.total_replicas, 2)
+    self.assertEqual(m.to_otel_breakdown(), {})
+    self.assertNotIn(
+        otel_registry.WEIGHT_SYNC_BREAKDOWN_SEC_SPEC.name,
+        otel_testing.collect_metrics(reader),
+    )
+    line = m.format_log_line()
+    self.assertIn("d2h_s=n/a", line)
+    self.assertIn("h2h_recv_span_s(p50/max)=n/a", line)
+    self.assertIn("reported=0/2", line)
+
+  def test_round_metrics_auto_h2d_false_captures_transfer_and_rollout_metrics(
+      self,
+  ):
+    replicas = [
+        _Replica(
+            "replica-a",
+            auto_h2d=False,
+            weight_sync_metrics={
+                "h2h_recv_span_ms": 80.0,
+                "h2d_active_ms": 120.0,
+            },
+        ),
+        _Replica(
+            "replica-b",
+            auto_h2d=False,
+            weight_sync_metrics={
+                "h2h_recv_span_ms": 100.0,
+                "h2d_active_ms": 160.0,
+            },
+        ),
+    ]
+    self.make(auto_h2d=False, source=_Source(d2h_s=0.3), replicas=replicas)
+    res = self.sync(1)
+    m = res.metrics
+    self.assertIsNotNone(m)
+    assert m is not None
+    self.assertEqual(m.mode, "FULL")
+    self._assert_opt_almost_equal(m.d2h_s, 0.3)
+    self.assertIsNotNone(m.transfer_s)
+    self._assert_opt_almost_equal(m.h2h_recv_span_s_max, 0.1)
+    self._assert_opt_almost_equal(m.h2d_active_s_max, 0.16)
+    self.assertEqual(m.reported_replicas, 2)
+    self.assertEqual(m.total_replicas, 2)
+
+  def test_round_metrics_handles_reconciled_lost_h2d_reply_and_bad_values(self):
+    reconciled_replica = _Replica(
+        "replica-lost",
+        weight_sync_metrics={"h2h_recv_span_ms": 50.0},
+    )
+    reconciled_replica.lose_next_h2d_reply = True
+    malformed_replica = _Replica(
+        "replica-bad",
+        weight_sync_metrics={
+            "h2h_recv_span_ms": True,
+            "h2d_active_ms": float("nan"),
+            "h2d_span_ms": float("inf"),
+            "h2d_work_ms": -5.0,
+            "h2d_tail_ms": "not_a_number",
+            "delta_apply_ms": 10**400,
+            "delta_validate_ms": 10.0,
+        },
+    )
+    self.make(
+        source=_Source(
+            custom_units=[
+                weight_sync.WorkUnitMetadata(
+                    unit=weight_sync.WorkUnitId(
+                        job_name="trainer", job_replica_id="0"
+                    ),
+                    shards=("10.0.0.1:2000",),
+                    variables=_variables((2, 4), True, patch_capacity=23),
+                    delta_device_statuses=("no_base",),
+                    d2h_s=0.2,
+                ),
+                weight_sync.WorkUnitMetadata(
+                    unit=weight_sync.WorkUnitId(
+                        job_name="trainer", job_replica_id="1"
+                    ),
+                    shards=("10.0.0.2:2000",),
+                    variables=_variables((2, 4), True, patch_capacity=23),
+                    delta_device_statuses=("no_base",),
+                    d2h_s=0.6,
+                ),
+            ]
+        ),
+        replicas=[reconciled_replica, malformed_replica],
+    )
+    res = self.sync(1)
+    m = res.metrics
+    self.assertIsNotNone(m)
+    assert m is not None
+    self._assert_opt_almost_equal(m.d2h_s, 0.6)
+    self.assertEqual(m.reported_replicas, 1)
+    self.assertEqual(m.total_replicas, 2)
+    self.assertIsNone(m.h2h_recv_span_s_max)
+    self.assertIsNone(m.h2d_active_s_max)
+    self.assertIsNone(m.h2d_span_s_max)
+    self.assertIsNone(m.h2d_work_s_max)
+    self.assertIsNone(m.h2d_tail_s_max)
+    self.assertIsNone(m.delta_apply_s_max)
+    self._assert_opt_almost_equal(m.delta_validate_s_max, 0.01)
+
+  def test_failed_round_leaves_metrics_none(self):
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    meter_provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(meter_provider.shutdown)
+    self.make(source=_Source(d2h_s=0.5), meter_provider=meter_provider)
+    self.handler.fail_next_transfer = True
+    failed = self.sync_failure(1)
+    self.assertIsNone(failed.metrics)
+    self.assertNotIn(
+        otel_registry.WEIGHT_SYNC_BREAKDOWN_SEC_SPEC.name,
+        otel_testing.collect_metrics(reader),
+    )
+
+  def test_round_metrics_edge_cases_and_exact_timings(self):
+    # `d2h_s` is normalized to float and excluded from equality/hashing.
+    u_int = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId(job_name="trainer"), d2h_s=0
+    )
+    u_float = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId(job_name="trainer"), d2h_s=1.25
+    )
+    self.assertIsInstance(u_int.d2h_s, float)
+    self.assertEqual(u_int.d2h_s, 0.0)
+    self.assertEqual(u_int, u_float)
+    self.assertEqual(hash(u_int), hash(u_float))
+
+    # Partial p50/max pairs render as "n/a", and non-mapping weight_sync_metrics
+    # is ignored without breaking summary aggregation.
+    partial_line = weight_sync_coordinator.WeightSyncRoundMetrics(
+        round_index=0,
+        mode="FULL",
+        wall_s=1.0,
+        h2d_active_s_p50=0.1,
+        h2d_active_s_max=None,
+    ).format_log_line()
+    self.assertIn("h2d_active_s(p50/max)=n/a", partial_line)
+
+    tail_only_replica = _Replica(
+        "replica-tail", weight_sync_metrics={"h2d_tail_ms": 25.0}
+    )
+
+    class _NonMappingMetricsReplica(_Replica):
+
+      async def weight_sync(self, sync_request=None, **kwargs):
+        await super().weight_sync(sync_request, **kwargs)
+        return {"policy_version": 1, "weight_sync_metrics": "not_a_mapping"}
+
+    bad_metrics_replica = _NonMappingMetricsReplica("replica-non-map")
+    self.make(
+        source=_Source(d2h_s=0.2),
+        replicas=[tail_only_replica, bad_metrics_replica],
+    )
+    ticks = (10.0, 11.25, 11.5, 12.0, 12.05)
+    tick_idx = 0
+
+    class _FakeTime:
+
+      def monotonic(self) -> float:
+        nonlocal tick_idx
+        val = ticks[min(tick_idx, len(ticks) - 1)]
+        tick_idx += 1
+        return val
+
+      def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    with mock.patch.object(weight_sync_coordinator, "time", _FakeTime()):
+      res = self.sync(1)
+
+    m = res.metrics
+    self.assertIsNotNone(m)
+    assert m is not None
+    self.assertAlmostEqual(m.wall_s, 2.0)
+    self._assert_opt_almost_equal(m.transfer_s, 0.25)
+    self._assert_opt_almost_equal(m.h2d_tail_s_p50, 0.025)
+    self._assert_opt_almost_equal(m.h2d_tail_s_max, 0.025)
+    self.assertEqual(m.reported_replicas, 1)
+    self.assertEqual(m.total_replicas, 2)
+    self.assertIn("h2d_tail_s(p50/max)=0.025/0.025", m.format_log_line())
+
+  def test_metrics_emission_failure_never_fails_committed_round(self):
+    self.make(source=_Source(d2h_s=0.25))
+    with (
+        mock.patch.object(
+            weight_sync_coordinator,
+            "_summarize_round_metrics",
+            side_effect=RuntimeError("telemetry boom"),
+        ),
+        self.assertLogs(level="WARNING") as logs,
+    ):
+      res = self.sync(1)
+    self.assertTrue(res.success)
+    self.assertIs(res.state, _RoundState.COMMITTED)
+    self.assertIsNone(res.metrics)
+    self.assertTrue(
+        any(
+            "Failed to summarize or emit weight-sync" in line
+            for line in logs.output
+        ),
+        logs.output,
+    )
 
 
 if __name__ == "__main__":

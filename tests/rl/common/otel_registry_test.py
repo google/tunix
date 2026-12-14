@@ -276,6 +276,37 @@ class OtelRegistryTest(absltest.TestCase):
         bytes_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+    self.assertEqual(otel_registry.WEIGHT_SYNC_ROUND_MODES, ("full", "delta"))
+    self.assertEqual(
+        otel_registry.WEIGHT_SYNC_BREAKDOWN_STAGES,
+        (
+            "d2h",
+            "h2h_recv_span",
+            "h2d_active",
+            "h2d_span",
+            "h2d_work",
+            "h2d_tail",
+            "delta_validate",
+            "delta_apply",
+            "delta_h2d",
+        ),
+    )
+    breakdown_spec = otel_registry.WEIGHT_SYNC_BREAKDOWN_SEC_SPEC
+    self.assertEqual(
+        breakdown_spec.name, "tunix.perf.weight_sync.breakdown_sec"
+    )
+    self.assertEqual(breakdown_spec.kind, "histogram")
+    self.assertEqual(breakdown_spec.role, "weight_sync")
+    self.assertEqual(breakdown_spec.unit, "s")
+    self.assertEqual(
+        breakdown_spec.group_by, ("mode", "auto_h2d", "round_mode", "subphase")
+    )
+    self.assertEqual(breakdown_spec.plot_type, "LINE")
+    self.assertEqual(
+        breakdown_spec.effective_aggregations,
+        (("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),),
+    )
+
   def test_orchestrator_specs_contracts(self):
     self.assertEqual(otel_registry.ORCHESTRATOR_MODES, ("train", "eval"))
     self.assertEqual(

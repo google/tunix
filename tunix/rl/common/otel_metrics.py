@@ -21,6 +21,7 @@ import contextlib
 import functools
 import logging
 import math
+import numbers
 import threading
 import time
 from typing import Generic, TYPE_CHECKING, TypeVar
@@ -45,6 +46,12 @@ _WEIGHT_SYNC_VALID_MODES: frozenset[str] = frozenset(
 )
 _WEIGHT_SYNC_VALID_PHASES: frozenset[str] = frozenset(
     otel_registry.WEIGHT_SYNC_PHASES
+)
+_WEIGHT_SYNC_VALID_ROUND_MODES: frozenset[str] = frozenset(
+    otel_registry.WEIGHT_SYNC_ROUND_MODES
+)
+_WEIGHT_SYNC_VALID_BREAKDOWN_STAGES: frozenset[str] = frozenset(
+    otel_registry.WEIGHT_SYNC_BREAKDOWN_STAGES
 )
 _ORCHESTRATOR_METER_NAME = "tunix.orchestrator"
 
@@ -351,6 +358,43 @@ class FaultToleranceOtelMetrics:
     self._REGISTRY.discard(self._provider, self)
 
 
+def _validate_breakdown_entry(
+    subphase: otel_registry.WeightSyncBreakdownStage, duration_sec: float
+) -> float:
+  """Validates one weight-sync breakdown subphase and duration in seconds."""
+  if subphase not in _WEIGHT_SYNC_VALID_BREAKDOWN_STAGES:
+    raise ValueError(
+        f"Invalid weight sync breakdown subphase {subphase!r}; expected one of"
+        f" {otel_registry.WEIGHT_SYNC_BREAKDOWN_STAGES}."
+    )
+  is_numpy_bool = (
+      type(duration_sec).__module__ == "numpy"
+      and type(duration_sec).__name__ in ("bool", "bool_")
+  )
+  if (
+      isinstance(duration_sec, bool)
+      or is_numpy_bool
+      or not isinstance(duration_sec, numbers.Real)
+  ):
+    raise TypeError(
+        f"duration_sec for {subphase!r} must be a non-negative finite number,"
+        f" got {duration_sec!r}."
+    )
+  try:
+    fval = float(duration_sec)
+  except OverflowError as e:
+    raise ValueError(
+        f"duration_sec for {subphase!r} must be a non-negative finite number,"
+        f" got {duration_sec!r}."
+    ) from e
+  if not math.isfinite(fval) or fval < 0.0:
+    raise ValueError(
+        f"duration_sec for {subphase!r} must be a non-negative finite number,"
+        f" got {duration_sec!r}."
+    )
+  return 0.0 if fval == 0.0 else fval
+
+
 class WeightSyncOtelMetrics:
   """Records coordinator-level weight-sync phase durations and payload bytes.
 
@@ -382,6 +426,7 @@ class WeightSyncOtelMetrics:
     }
     self._phase_sec: otel_api_types.Histogram | None = None
     self._bytes_total: otel_api_types.Counter | None = None
+    self._breakdown_sec: otel_api_types.Histogram | None = None
     _, meter = _resolve_meter(_WEIGHT_SYNC_METER_NAME, meter_provider)
     if meter is not None:
       self._phase_sec = _create_histogram(
@@ -389,6 +434,9 @@ class WeightSyncOtelMetrics:
       )
       self._bytes_total = _create_counter(
           meter, otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC
+      )
+      self._breakdown_sec = _create_histogram(
+          meter, otel_registry.WEIGHT_SYNC_BREAKDOWN_SEC_SPEC
       )
 
   @contextlib.contextmanager
@@ -449,6 +497,42 @@ class WeightSyncOtelMetrics:
           num_bytes,
           exc_info=True,
       )
+
+  def record_breakdown(
+      self,
+      *,
+      round_mode: otel_registry.WeightSyncRoundMode,
+      subphases_sec: Mapping[otel_registry.WeightSyncBreakdownStage, float],
+  ) -> None:
+    """Records worker-reported sub-phase latencies (seconds) for one round."""
+    if round_mode not in _WEIGHT_SYNC_VALID_ROUND_MODES:
+      raise ValueError(
+          f"Invalid weight sync round_mode {round_mode!r}; expected one of"
+          f" {otel_registry.WEIGHT_SYNC_ROUND_MODES}."
+      )
+    validated = [
+        (subphase, _validate_breakdown_entry(subphase, duration_sec))
+        for subphase, duration_sec in subphases_sec.items()
+    ]
+    if self._breakdown_sec is None or not validated:
+      return
+    for subphase, fval in validated:
+      try:
+        self._breakdown_sec.record(
+            fval,
+            attributes={
+                **self._base_attrs,
+                "round_mode": round_mode,
+                "subphase": subphase,
+            },
+        )
+      except Exception:  # pylint: disable=broad-except
+        # Telemetry must never abort a live weight-sync round.
+        logging.warning(
+            "Failed to record weight-sync OTel breakdown %r.",
+            subphase,
+            exc_info=True,
+        )
 
 
 class OrchestratorOtelMetrics:

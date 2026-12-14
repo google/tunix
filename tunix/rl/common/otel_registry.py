@@ -69,6 +69,18 @@ WeightSyncPhase = Literal[
     "release",
     "total",
 ]
+WeightSyncRoundMode = Literal["full", "delta"]
+WeightSyncBreakdownStage = Literal[
+    "d2h",
+    "h2h_recv_span",
+    "h2d_active",
+    "h2d_span",
+    "h2d_work",
+    "h2d_tail",
+    "delta_validate",
+    "delta_apply",
+    "delta_h2d",
+]
 OrchestratorMode = Literal["train", "eval"]
 OrchestratorPhase = Literal[
     "exposed_generation",
@@ -93,6 +105,12 @@ VLLM_PREFILL_TOKEN_SOURCES: tuple[VllmPrefillTokenSource, ...] = get_args(
 TRAINER_IDLE_PHASES: tuple[TrainerIdlePhase, ...] = get_args(TrainerIdlePhase)
 WEIGHT_SYNC_MODES: tuple[WeightSyncMode, ...] = get_args(WeightSyncMode)
 WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
+WEIGHT_SYNC_ROUND_MODES: tuple[WeightSyncRoundMode, ...] = get_args(
+    WeightSyncRoundMode
+)
+WEIGHT_SYNC_BREAKDOWN_STAGES: tuple[WeightSyncBreakdownStage, ...] = get_args(
+    WeightSyncBreakdownStage
+)
 ORCHESTRATOR_MODES: tuple[OrchestratorMode, ...] = get_args(OrchestratorMode)
 ORCHESTRATOR_PHASES: tuple[OrchestratorPhase, ...] = get_args(OrchestratorPhase)
 ORCHESTRATOR_QUEUES: tuple[OrchestratorQueue, ...] = get_args(OrchestratorQueue)
@@ -641,6 +659,24 @@ WEIGHT_SYNC_BYTES_TOTAL_SPEC = register(
         ),
         group_by=("mode", "auto_h2d"),
         y_label="bytes/s",
+    )
+)
+WEIGHT_SYNC_BREAKDOWN_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.perf.weight_sync.breakdown_sec",
+        kind="histogram",
+        role="weight_sync",
+        unit="s",
+        description=(
+            "Per-round worker-reported weight-sync sub-phase latency (max"
+            " across reporting workers per round: d2h from source staging,"
+            " h2h_recv_span/h2d_active/h2d_span/h2d_work/h2d_tail and"
+            " delta_validate/delta_apply/delta_h2d from rollout workers)."
+            " Split by round_mode ('full' or 'delta'). Omitted when workers do"
+            " not report a sub-phase."
+        ),
+        group_by=("mode", "auto_h2d", "round_mode", "subphase"),
+        y_label="seconds",
     )
 )
 ORCHESTRATOR_PHASE_TIME_SPEC = register(

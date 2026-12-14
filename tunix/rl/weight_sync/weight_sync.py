@@ -27,9 +27,14 @@ from __future__ import annotations
 
 import abc
 import dataclasses
+import logging
+import math
+import numbers
 from typing import Any, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from tunix.common import datatypes as common_datatypes
+
+_logger = logging.getLogger(__name__)
 
 WeightSyncMode = common_datatypes.WeightSyncMode
 DEFAULT_WEIGHT_SYNC_MODE = common_datatypes.DEFAULT_WEIGHT_SYNC_MODE
@@ -288,6 +293,44 @@ def _parse_delta_device_statuses(raw: Any) -> tuple[str, ...]:
   return tuple(raw)
 
 
+def _sanitize_d2h_s(value: Any) -> Optional[float]:
+  """Sanitizes `WorkUnitMetadata.d2h_s`, dropping invalid values with warning."""
+  if value is None:
+    return None
+  is_numpy_bool = (
+      type(value).__module__ == "numpy"
+      and type(value).__name__ in ("bool", "bool_")
+  )
+  if (
+      isinstance(value, bool)
+      or is_numpy_bool
+      or not isinstance(value, numbers.Real)
+  ):
+    _logger.warning(
+        "Ignoring invalid WorkUnitMetadata.d2h_s (expected non-negative finite"
+        " real number, got %r).",
+        value,
+    )
+    return None
+  try:
+    fval = float(value)
+  except (OverflowError, TypeError, ValueError):
+    _logger.warning(
+        "Ignoring out-of-range WorkUnitMetadata.d2h_s (expected non-negative"
+        " finite real number, got %r).",
+        value,
+    )
+    return None
+  if not math.isfinite(fval) or fval < 0.0:
+    _logger.warning(
+        "Ignoring out-of-range WorkUnitMetadata.d2h_s (expected non-negative"
+        " finite real number, got %r).",
+        value,
+    )
+    return None
+  return 0.0 if fval == 0.0 else fval
+
+
 @dataclasses.dataclass(frozen=True)
 class WorkUnitMetadata:
   """Wire-safe metadata describing one source or destination work unit.
@@ -343,6 +386,10 @@ class WorkUnitMetadata:
       what each of this unit's devices reported after encoding this round's
       patches, as `delta_round_policy.SenderStatus` values ("ok", "overflow",
       "no_base"). Empty for every other unit.
+    d2h_s: Optional source-side device-to-host staging time in seconds for this
+      round, reported by the source work unit (e.g. trainer D2H transfer into
+      host staging). Excluded from equality and hashing because per-round timing
+      varies across rounds. `None` when unreported.
   """
 
   unit: WorkUnitId
@@ -365,6 +412,11 @@ class WorkUnitMetadata:
   )
   auto_h2d: Optional[bool] = None
   delta_device_statuses: tuple[str, ...] = ()
+  # Excluded from `__eq__` and `__hash__`: per-round D2H timing varies every
+  # round and must not affect metadata equality, hashability, or cache keys.
+  d2h_s: Optional[float] = dataclasses.field(
+      default=None, compare=False, hash=False
+  )
 
   def __post_init__(self) -> None:
     if self.global_shape is not None and (
@@ -402,6 +454,8 @@ class WorkUnitMetadata:
           "WorkUnitMetadata.delta_device_statuses entries must be non-empty,"
           f" got {self.delta_device_statuses!r}"
       )
+    if self.d2h_s is not None:
+      object.__setattr__(self, "d2h_s", _sanitize_d2h_s(self.d2h_s))
 
   @classmethod
   def from_dict(cls, d: Any) -> WorkUnitMetadata:
@@ -451,6 +505,7 @@ class WorkUnitMetadata:
         delta_device_statuses=_parse_delta_device_statuses(
             d.get("delta_device_statuses")
         ),
+        d2h_s=d.get("d2h_s"),
     )
 
 

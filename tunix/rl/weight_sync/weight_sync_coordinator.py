@@ -140,7 +140,9 @@ import enum
 import functools
 import itertools
 import math
+import numbers
 import os
+import statistics
 import threading
 import time
 from typing import Any, Optional, Sequence, TYPE_CHECKING, TypedDict
@@ -149,6 +151,7 @@ from absl import logging
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_events
 from tunix.rl.common import otel_metrics
+from tunix.rl.common import otel_registry
 from tunix.rl.common import timeouts as timeouts_lib
 from tunix.rl.infra.worker import remote_execution
 from tunix.rl.weight_sync import basic_handler
@@ -170,6 +173,238 @@ _PHASE_EVENT_NAMES: dict[str, str] = {
     "post_weight_sync": "post",
     "abort_weight_sync": "abort",
 }
+
+# Rollout-side latency keys (milliseconds) carried inside the `weight_sync`
+# return payload under `"weight_sync_metrics"`.
+_ROLLOUT_METRIC_KEYS: tuple[str, ...] = (
+    "h2h_recv_span_ms",
+    "h2d_active_ms",
+    "h2d_span_ms",
+    "h2d_work_ms",
+    "h2d_tail_ms",
+    "delta_validate_ms",
+    "delta_apply_ms",
+    "delta_h2d_ms",
+)
+
+
+def _fmt_opt_s(val: Optional[float]) -> str:
+  return "n/a" if val is None else f"{val:.3f}"
+
+
+def _fmt_pair_s(p50: Optional[float], mx: Optional[float]) -> str:
+  if p50 is None or mx is None:
+    return "n/a"
+  return f"{p50:.3f}/{mx:.3f}"
+
+
+def _p50_and_max(
+    values: Sequence[float],
+) -> tuple[Optional[float], Optional[float]]:
+  """Returns `(median, max)` of `values`, or `(None, None)` when empty."""
+  if not values:
+    return None, None
+  return float(statistics.median(values)), max(values)
+
+
+def _extract_replica_metrics_s(h2d_value: Any) -> dict[str, float]:
+  """Extracts rollout per-round latencies (seconds) from a `weight_sync` reply."""
+  if not isinstance(h2d_value, Mapping):
+    return {}
+  raw = h2d_value.get("weight_sync_metrics")
+  if not isinstance(raw, Mapping):
+    return {}
+  parsed: dict[str, float] = {}
+  for key in _ROLLOUT_METRIC_KEYS:
+    metric_val = raw.get(key)
+    is_numpy_bool = (
+        type(metric_val).__module__ == "numpy"
+        and type(metric_val).__name__ in ("bool", "bool_")
+    )
+    if (
+        isinstance(metric_val, bool)
+        or is_numpy_bool
+        or not isinstance(metric_val, numbers.Real)
+    ):
+      continue
+    try:
+      fval = float(metric_val)
+    except (OverflowError, TypeError, ValueError):
+      continue
+    if math.isfinite(fval) and fval >= 0.0:
+      parsed[key] = fval / 1000.0 + 0.0
+  return parsed
+
+
+@dataclasses.dataclass(frozen=True)
+class WeightSyncRoundMetrics:
+  """Per-round latency breakdown aggregated across trainer and rollout replicas.
+
+  All durations are in seconds. Optional fields remain `None` when not reported
+  by workers so downstream telemetry never fabricates zeros for missing data.
+
+  Attributes:
+    round_index: Zero-based coordinator round ordinal.
+    mode: Round transfer mode (`"FULL"` or `"DELTA"`).
+    wall_s: End-to-end coordinator round wall time in seconds.
+    d2h_s: Max source-side D2H staging duration reported across source units.
+    transfer_s: Coordinator wall time spent in `handler.transfer()`.
+    h2h_recv_span_s_p50: Median rollout H2H receive span in seconds.
+    h2h_recv_span_s_max: Max rollout H2H receive span in seconds.
+    h2d_active_s_p50: Median rollout active H2D duration in seconds.
+    h2d_active_s_max: Max rollout active H2D duration in seconds.
+    h2d_span_s_p50: Median rollout H2D wall span in seconds.
+    h2d_span_s_max: Max rollout H2D wall span in seconds.
+    h2d_work_s_p50: Median rollout summed H2D work time in seconds.
+    h2d_work_s_max: Max rollout summed H2D work time in seconds.
+    h2d_tail_s_p50: Median rollout H2D tail wait duration in seconds.
+    h2d_tail_s_max: Max rollout H2D tail wait duration in seconds.
+    delta_validate_s_p50: Median rollout delta patch validation duration.
+    delta_validate_s_max: Max rollout delta patch validation duration.
+    delta_apply_s_p50: Median rollout delta patch apply duration.
+    delta_apply_s_max: Max rollout delta patch apply duration.
+    delta_h2d_s_p50: Median rollout delta H2D duration.
+    delta_h2d_s_max: Max rollout delta H2D duration.
+    reported_replicas: Number of rollout replicas that reported metrics.
+    total_replicas: Total rollout destinations participating in the round.
+  """
+
+  round_index: int
+  mode: str
+  wall_s: float
+  d2h_s: Optional[float] = None
+  transfer_s: Optional[float] = None
+  h2h_recv_span_s_p50: Optional[float] = None
+  h2h_recv_span_s_max: Optional[float] = None
+  h2d_active_s_p50: Optional[float] = None
+  h2d_active_s_max: Optional[float] = None
+  h2d_span_s_p50: Optional[float] = None
+  h2d_span_s_max: Optional[float] = None
+  h2d_work_s_p50: Optional[float] = None
+  h2d_work_s_max: Optional[float] = None
+  h2d_tail_s_p50: Optional[float] = None
+  h2d_tail_s_max: Optional[float] = None
+  delta_validate_s_p50: Optional[float] = None
+  delta_validate_s_max: Optional[float] = None
+  delta_apply_s_p50: Optional[float] = None
+  delta_apply_s_max: Optional[float] = None
+  delta_h2d_s_p50: Optional[float] = None
+  delta_h2d_s_max: Optional[float] = None
+  reported_replicas: int = 0
+  total_replicas: int = 0
+
+  def to_otel_breakdown(
+      self,
+  ) -> dict[otel_registry.WeightSyncBreakdownStage, float]:
+    """Returns reported worker sub-phase latencies (seconds, max per round)."""
+    entries: tuple[
+        tuple[otel_registry.WeightSyncBreakdownStage, Optional[float]], ...
+    ] = (
+        ("d2h", self.d2h_s),
+        ("h2h_recv_span", self.h2h_recv_span_s_max),
+        ("h2d_active", self.h2d_active_s_max),
+        ("h2d_span", self.h2d_span_s_max),
+        ("h2d_work", self.h2d_work_s_max),
+        ("h2d_tail", self.h2d_tail_s_max),
+        ("delta_validate", self.delta_validate_s_max),
+        ("delta_apply", self.delta_apply_s_max),
+        ("delta_h2d", self.delta_h2d_s_max),
+    )
+    return {stage: val for stage, val in entries if val is not None}
+
+  def format_log_line(self) -> str:
+    """Formats the single-line orchestrator summary for this round."""
+    rollout_pairs = (
+        ("h2h_recv_span_s", self.h2h_recv_span_s_p50, self.h2h_recv_span_s_max),
+        ("h2d_active_s", self.h2d_active_s_p50, self.h2d_active_s_max),
+        ("h2d_span_s", self.h2d_span_s_p50, self.h2d_span_s_max),
+        ("h2d_work_s", self.h2d_work_s_p50, self.h2d_work_s_max),
+        ("h2d_tail_s", self.h2d_tail_s_p50, self.h2d_tail_s_max),
+        (
+            "delta_validate_s",
+            self.delta_validate_s_p50,
+            self.delta_validate_s_max,
+        ),
+        ("delta_apply_s", self.delta_apply_s_p50, self.delta_apply_s_max),
+        ("delta_h2d_s", self.delta_h2d_s_p50, self.delta_h2d_s_max),
+    )
+    rollout_summary = " ".join(
+        f"{stem}(p50/max)={_fmt_pair_s(p50, mx)}"
+        for stem, p50, mx in rollout_pairs
+    )
+    return (
+        f"WEIGHT_SYNC_METRICS R{self.round_index} mode={self.mode}"
+        f" wall_s={self.wall_s:.3f}"
+        f" d2h_s={_fmt_opt_s(self.d2h_s)}"
+        f" transfer_s={_fmt_opt_s(self.transfer_s)}"
+        f" {rollout_summary}"
+        f" reported={self.reported_replicas}/{self.total_replicas}"
+    )
+
+
+def _summarize_round_metrics(
+    *,
+    round_index: int,
+    delta_decision: Optional[delta_round_policy.RoundDecision],
+    wall_s: float,
+    src_metadata: Sequence[weight_sync.WorkUnitMetadata],
+    transfer_s: Optional[float],
+    h2d_values: Sequence[Any],
+    total_replicas: int,
+) -> WeightSyncRoundMetrics:
+  """Aggregates trainer `d2h_s`, coordinator `transfer_s`, and rollout metrics."""
+  is_delta = (
+      delta_decision is not None
+      and delta_decision.kind is delta_round_policy.RoundKind.DELTA
+  )
+  mode = "DELTA" if is_delta else "FULL"
+  d2h_vals = [m.d2h_s for m in src_metadata if m.d2h_s is not None]
+  d2h_s = max(d2h_vals) if d2h_vals else None
+
+  samples: dict[str, list[float]] = {k: [] for k in _ROLLOUT_METRIC_KEYS}
+  reported_replicas = 0
+  for val in h2d_values:
+    parsed = _extract_replica_metrics_s(val)
+    if not parsed:
+      continue
+    reported_replicas += 1
+    for key, sec in parsed.items():
+      samples[key].append(sec)
+
+  h2h_p50, h2h_max = _p50_and_max(samples["h2h_recv_span_ms"])
+  h2d_act_p50, h2d_act_max = _p50_and_max(samples["h2d_active_ms"])
+  h2d_span_p50, h2d_span_max = _p50_and_max(samples["h2d_span_ms"])
+  h2d_work_p50, h2d_work_max = _p50_and_max(samples["h2d_work_ms"])
+  h2d_tail_p50, h2d_tail_max = _p50_and_max(samples["h2d_tail_ms"])
+  dv_p50, dv_max = _p50_and_max(samples["delta_validate_ms"])
+  da_p50, da_max = _p50_and_max(samples["delta_apply_ms"])
+  dh_p50, dh_max = _p50_and_max(samples["delta_h2d_ms"])
+
+  return WeightSyncRoundMetrics(
+      round_index=round_index,
+      mode=mode,
+      wall_s=wall_s,
+      d2h_s=d2h_s,
+      transfer_s=transfer_s,
+      h2h_recv_span_s_p50=h2h_p50,
+      h2h_recv_span_s_max=h2h_max,
+      h2d_active_s_p50=h2d_act_p50,
+      h2d_active_s_max=h2d_act_max,
+      h2d_span_s_p50=h2d_span_p50,
+      h2d_span_s_max=h2d_span_max,
+      h2d_work_s_p50=h2d_work_p50,
+      h2d_work_s_max=h2d_work_max,
+      h2d_tail_s_p50=h2d_tail_p50,
+      h2d_tail_s_max=h2d_tail_max,
+      delta_validate_s_p50=dv_p50,
+      delta_validate_s_max=dv_max,
+      delta_apply_s_p50=da_p50,
+      delta_apply_s_max=da_max,
+      delta_h2d_s_p50=dh_p50,
+      delta_h2d_s_max=dh_max,
+      reported_replicas=reported_replicas,
+      total_replicas=total_replicas,
+  )
 
 
 class NullHandler(weight_sync.WeightSyncHandler):
@@ -708,6 +943,9 @@ class WeightSyncResult:
   # What the round sent when delta weight sync is on; None when it is off or
   # the round failed before the kind was chosen.
   delta_decision: Optional[delta_round_policy.RoundDecision] = None
+  # Per-round D2H/H2H/H2D breakdown populated on committed rounds; None on
+  # uncommitted rounds.
+  metrics: Optional[WeightSyncRoundMetrics] = None
 
   @property
   def success(self) -> bool:
@@ -762,6 +1000,8 @@ class _RoundState:
   transfer_in_flight: bool = False
   delta: Optional[_DeltaRoundContext] = None
   delta_decision: Optional[delta_round_policy.RoundDecision] = None
+  transfer_s: Optional[float] = None
+  metrics: Optional[WeightSyncRoundMetrics] = None
 
   def to_result(self) -> WeightSyncResult:
     return WeightSyncResult(
@@ -776,6 +1016,7 @@ class _RoundState:
         workers=tuple(self.worker_reports.values()),
         failures=tuple(self.failures),
         delta_decision=self.delta_decision,
+        metrics=self.metrics,
     )
 
   def to_error(self, message: str) -> WeightSyncError:
@@ -1047,19 +1288,30 @@ class WeightSyncCoordinator:
       return report.get("phase")
     return None
 
-  async def _call_phase(
+  async def _call_phase_with_value(
       self,
       destination: _Participant,
       method_name: str,
       request: datatypes.WeightSyncRequest,
       timeout: float,
-  ) -> Optional[BaseException]:
-    """Runs one phase method on one destination. Returns its failure, if any.
+  ) -> tuple[Any, Optional[BaseException]]:
+    """Runs one phase method on one destination, returning `(value, error)`.
 
     ANY failure -- timeout, connection reset, transport error -- is reconciled
     against the worker's own round report before being declared real: an RPC
     error means the reply is lost, not that the work did not happen, and for
     `post_weight_sync` in particular the work may be a completed publish.
+
+    Args:
+      destination: `(worker_id, handle)` tuple for the target rollout worker.
+      method_name: Phase RPC method name to invoke on the destination.
+      request: Round `WeightSyncRequest` forwarded to the destination.
+      timeout: Per-RPC timeout in seconds.
+
+    Returns:
+      Tuple `(value, error)` where `error` is `None` on success or reconciled
+      lost-reply completion (with `value=None` when reconciled), and `error`
+      holds the raised exception on failure.
     """
     wid, handle = destination
     accepts = _PHASE_ACCEPTS.get(method_name)
@@ -1076,8 +1328,10 @@ class WeightSyncCoordinator:
         done_attrs=phase_done,
     ):
       try:
-        await asyncio.wait_for(handle.asubmit(method_name, request), timeout)
-        return None
+        value = await asyncio.wait_for(
+            handle.asubmit(method_name, request), timeout
+        )
+        return value, None
       except asyncio.CancelledError:
         raise
       except (KeyboardInterrupt, SystemExit):
@@ -1094,9 +1348,22 @@ class WeightSyncCoordinator:
                 e,
                 phase,
             )
-            return None
+            return None, None
         phase_done["ok"] = False
-        return e
+        return None, e
+
+  async def _call_phase(
+      self,
+      destination: _Participant,
+      method_name: str,
+      request: datatypes.WeightSyncRequest,
+      timeout: float,
+  ) -> Optional[BaseException]:
+    """Runs one phase method on one destination. Returns its failure, if any."""
+    _, error = await self._call_phase_with_value(
+        destination, method_name, request, timeout
+    )
+    return error
 
   async def _phase_results(
       self,
@@ -1104,11 +1371,34 @@ class WeightSyncCoordinator:
       method_name: str,
       request: datatypes.WeightSyncRequest,
       timeout: float,
-  ) -> list[tuple[_Participant, Optional[BaseException]]]:
-    errors = await asyncio.gather(*[
-        self._call_phase(d, method_name, request, timeout) for d in destinations
+  ) -> list[tuple[_Participant, Any, Optional[BaseException]]]:
+    outcomes = await asyncio.gather(*[
+        self._call_phase_with_value(d, method_name, request, timeout)
+        for d in destinations
     ])
-    return list(zip(destinations, errors))
+    return [
+        (destination, value, error)
+        for destination, (value, error) in zip(destinations, outcomes)
+    ]
+
+  async def _phase_values_and_failures(
+      self,
+      destinations: Sequence[_Participant],
+      method_name: str,
+      request: datatypes.WeightSyncRequest,
+      timeout: float,
+  ) -> tuple[list[Any], list[str]]:
+    """Runs one phase across destinations, returning `(values, failures)`."""
+    results = await self._phase_results(
+        destinations, method_name, request, timeout
+    )
+    values = [value for _, value, error in results if error is None]
+    failures = [
+        f"{destination[0]}: {method_name}: {error!r}"
+        for destination, _, error in results
+        if error is not None
+    ]
+    return values, failures
 
   async def _phase_on_all(
       self,
@@ -1117,13 +1407,10 @@ class WeightSyncCoordinator:
       request: datatypes.WeightSyncRequest,
       timeout: float,
   ) -> list[str]:
-    return [
-        f"{destination[0]}: {method_name}: {error!r}"
-        for destination, error in await self._phase_results(
-            destinations, method_name, request, timeout
-        )
-        if error is not None
-    ]
+    _, failures = await self._phase_values_and_failures(
+        destinations, method_name, request, timeout
+    )
+    return failures
 
   async def _abort_all(
       self,
@@ -1212,6 +1499,7 @@ class WeightSyncCoordinator:
             destination_statuses=destination_statuses,
             min_retained_policy_version=min_retained_policy_version,
             source_prepared=source_prepared,
+            round_start_time=start_time,
         )
     finally:
       elapsed_time = time.monotonic() - start_time
@@ -1398,6 +1686,50 @@ class WeightSyncCoordinator:
           handle=handle,
       )
 
+  def _record_round_metrics(
+      self,
+      ctx: _RoundState,
+      *,
+      round_done: dict[str, Any],
+      round_start_time: float,
+      src_metadata: Sequence[weight_sync.WorkUnitMetadata],
+      h2d_values: Sequence[Any],
+      total_replicas: int,
+  ) -> None:
+    """Summarizes and emits per-round latency metrics via OTel and logs."""
+    try:
+      metrics = _summarize_round_metrics(
+          round_index=ctx.round_index,
+          delta_decision=ctx.delta_decision,
+          wall_s=time.monotonic() - round_start_time,
+          src_metadata=src_metadata,
+          transfer_s=ctx.transfer_s,
+          h2d_values=h2d_values,
+          total_replicas=total_replicas,
+      )
+      ctx.metrics = metrics
+      round_mode: otel_registry.WeightSyncRoundMode = (
+          "delta" if metrics.mode == "DELTA" else "full"
+      )
+      breakdown_sec = metrics.to_otel_breakdown()
+      self._otel.record_breakdown(
+          round_mode=round_mode, subphases_sec=breakdown_sec
+      )
+      round_done["round_mode"] = round_mode
+      round_done["reported_replicas"] = metrics.reported_replicas
+      round_done["total_replicas"] = metrics.total_replicas
+      for subphase, sec in breakdown_sec.items():
+        round_done[f"{subphase}_s"] = sec
+      logging.info("%s", metrics.format_log_line())
+    except Exception:  # pylint: disable=broad-except
+      # Telemetry must never fail a committed weight-sync round.
+      ctx.metrics = None
+      logging.warning(
+          "Failed to summarize or emit weight-sync round %d metrics.",
+          ctx.round_index,
+          exc_info=True,
+      )
+
   async def _run_pre_phase(
       self,
       ctx: _RoundState,
@@ -1434,6 +1766,7 @@ class WeightSyncCoordinator:
     ctx.state = RoundState.TRANSFERRING
     ctx.transfer_in_flight = True
     transfer_done: dict[str, Any] = {}
+    transfer_t0 = time.monotonic()
     try:
       with (
           self._otel.track_phase("transfer"),
@@ -1458,6 +1791,7 @@ class WeightSyncCoordinator:
             ),
             self._timeouts.transfer,
         )
+        ctx.transfer_s = time.monotonic() - transfer_t0
         ctx.transfer_in_flight = False
         transfer_done["ok"] = bool(ctx.transfer and ctx.transfer.success)
     except (
@@ -1532,6 +1866,7 @@ class WeightSyncCoordinator:
       destination_statuses: Collection[datatypes.AdmissionStatus],
       min_retained_policy_version: int | None = None,
       source_prepared: asyncio.Event | None = None,
+      round_start_time: float,
   ) -> WeightSyncResult:
     round_index = self._round_index
     self._round_index += 1
@@ -1842,7 +2177,7 @@ class WeightSyncCoordinator:
 
       ctx.state = RoundState.H2D_IN_PROGRESS
       with self._otel.track_phase("h2d"):
-        h2d_failures = await self._phase_on_all(
+        h2d_values, h2d_failures = await self._phase_values_and_failures(
             destinations, "weight_sync", prepared_request, self._timeouts.h2d
         )
       if h2d_failures:
@@ -1866,7 +2201,7 @@ class WeightSyncCoordinator:
             prepared_request,
             self._timeouts.post,
         )
-      failed_posts = [(d, e) for d, e in post_results if e is not None]
+      failed_posts = [(d, e) for d, _, e in post_results if e is not None]
       if failed_posts:
         ctx.state = await self._resolve_post_failures(
             destinations,
@@ -1892,6 +2227,14 @@ class WeightSyncCoordinator:
             wid,
             WorkerRoundReport(worker_id=wid, phase="committed", handle=handle),
         )
+      self._record_round_metrics(
+          ctx,
+          round_done=round_done,
+          round_start_time=round_start_time,
+          src_metadata=src_metadata,
+          h2d_values=h2d_values,
+          total_replicas=len(destinations),
+      )
       return ctx.to_result()
 
     except asyncio.CancelledError:
@@ -2262,7 +2605,7 @@ class WeightSyncCoordinator:
           request=request,
           timeout=self._timeouts.post,
       )
-      for destination, error in retry_results:
+      for destination, _, error in retry_results:
         if error is not None:
           wid, handle = destination
           # Classify by the worker's CURRENT report, not the pre-retry one:
