@@ -222,6 +222,11 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         self._packing_enabled,
     )
 
+    zero_tim_kwargs = (
+        {"is_zero_tim": True}
+        if rollout_config.rollout_vanilla_v2_is_zero_tim
+        else {}
+    )
     # Workaround to pass loss fn with algorithm flag
     policy_loss_fn = function_registry.get_policy_loss_fn(
         self.algo_config.policy_loss_fn
@@ -233,6 +238,7 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         pad_id=self.rl_engine.rollout.pad_id(),
         eos_id=self.rl_engine.rollout.eos_id(),
         compute_logps_chunk_size=self.rl_engine.cluster_config.training_config.compute_logps_chunk_size,
+        **zero_tim_kwargs,
     )
 
     self.rl_engine.actor_trainer.with_loss_fn(

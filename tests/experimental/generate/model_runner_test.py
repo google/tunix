@@ -29,6 +29,7 @@ from tunix.experimental.generate import configs
 from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import request as request_lib
 from tunix.models import paged_attention
+from tunix.rl import common as rl_common
 from tunix.tests import test_common as tc
 from tunix.utils import reshard
 
@@ -468,6 +469,46 @@ class SampleTest(absltest.TestCase):
     self.assertIsNone(logp)
     self.assertIsNone(top_token_ids)
     self.assertIsNone(top_logprobs)
+
+  def test_zero_tim_logprobs_match_the_trainer(self):
+    # Zero-TIM: every sampling path scores the sampled tokens as the trainer
+    # does. Covers top-k (8), unconstrained (16) and hierarchical (4096), both
+    # with and without `num_top_logprobs`.
+    for max_top_k, vocab_size in ((8, 16), (-1, 16), (-1, 4096)):
+      for num_top_logprobs in (0, 3):
+        metadata = _metadata(
+            _params(temperature=0.0),
+            _params(temperature=0.7),
+            max_top_k=max_top_k,
+        )
+        logits = jax.random.normal(
+            jax.random.PRNGKey(1), (2, vocab_size), dtype=jnp.bfloat16
+        )
+        tokens, logp, top_token_ids, top_logprobs = model_runner_lib.sample(
+            logits,
+            jax.random.PRNGKey(0),
+            metadata,
+            max_top_k=max_top_k,
+            return_logprobs=True,
+            num_top_logprobs=num_top_logprobs,
+            is_zero_tim=True,
+        )
+        scaled = logits.astype(jnp.float32) / jnp.array([[1.0], [0.7]])
+        np.testing.assert_array_equal(
+            logp, rl_common.selective_log_softmax(scaled, tokens)
+        )
+        if num_top_logprobs:
+          self.assertIsNotNone(top_token_ids)
+          self.assertIsNotNone(top_logprobs)
+          self.assertEqual(top_token_ids.shape, (2, num_top_logprobs))
+          self.assertEqual(top_logprobs.shape, (2, num_top_logprobs))
+          np.testing.assert_array_equal(
+              top_logprobs,
+              rl_common.selective_log_softmax(scaled, top_token_ids),
+          )
+        else:
+          self.assertIsNone(top_token_ids)
+          self.assertIsNone(top_logprobs)
 
   def test_unconstrained_skips_top_k_and_handles_all_neg_inf(self):
     metadata = _metadata(_params(temperature=0.0), _params(), max_top_k=-1)
@@ -1959,6 +2000,76 @@ class TwoStageTopKTest(parameterized.TestCase):
             2,
         )
     )
+
+  def test_is_zero_tim_wraps_step_and_sets_metadata_flag(self):
+    seen_flags: list[bool] = []
+
+    class _RecordingTransformer(nnx.Module):
+
+      def __init__(self):
+        self.w = nnx.Param(jnp.zeros((1,), dtype=jnp.float32))
+
+      def __call__(
+          self,
+          tokens,
+          positions,
+          *,
+          cache,
+          metadata,
+          mesh,
+          logits_idxs,
+      ):
+        del tokens, positions, mesh
+        seen_flags.append(metadata.is_zero_tim)
+        logits = jnp.zeros(
+            (logits_idxs.shape[0], 16), dtype=jnp.float32
+        ) + self.w
+        return logits, cache
+
+    metadata = paged_attention.PagedAttnMetadata(
+        page_indices={'layer_0': np.zeros((1, 2), dtype=np.int32)},
+        kv_lens=np.array([1], dtype=np.int32),
+        query_lens=np.array([1], dtype=np.int32),
+        distribution=np.array([[0, 0, 1]], dtype=np.int32),
+    )
+    wrapped_calls = []
+
+    def _wrap_canon(fn, *, is_zero_tim=True):
+      del is_zero_tim
+
+      def _wrapped(*args, **kwargs):
+        wrapped_calls.append(True)
+        return fn(*args, **kwargs)
+
+      return _wrapped
+
+    with mock.patch(
+        'tunix.experimental.zero_tim_hijax.intercept.canonicalize_fn',
+        autospec=True,
+        side_effect=_wrap_canon,
+    ) as mock_canon:
+      runner_off = _runner(_RecordingTransformer(), is_zero_tim=False)
+      runner_off.execute_step(
+          cache={},
+          tokens=jnp.zeros((1, 1), dtype=jnp.int32),
+          metadata=metadata,
+          sampling_params=[_params(temperature=0.0)],
+      )
+      mock_canon.assert_not_called()
+      self.assertEmpty(wrapped_calls)
+
+      runner_on = _runner(_RecordingTransformer(), is_zero_tim=True)
+      runner_on.execute_step(
+          cache={},
+          tokens=jnp.zeros((1, 1), dtype=jnp.int32),
+          metadata=metadata,
+          sampling_params=[_params(temperature=0.0)],
+      )
+      mock_canon.assert_called_once()
+      self.assertTrue(mock_canon.call_args.kwargs['is_zero_tim'])
+      self.assertLen(wrapped_calls, 1)
+
+    self.assertEqual(seen_flags, [False, True])
 
 
 if __name__ == '__main__':

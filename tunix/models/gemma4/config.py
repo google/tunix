@@ -192,6 +192,10 @@ class ModelConfig:
   # Backend implementation for splash (flash) attention when
   # `use_flash_attention` is True.
   splash_attention_impl: SplashAttentionImpl = SplashAttentionImpl.JAX
+  # When True, configures Tokamax splash attention for Zero-TIM (matches
+  # `block_kv_compute` to `paged_attention.online_update_width()` and sets
+  # `fuse_reciprocal=True` so online softmax matches the paged sampler).
+  is_zero_tim: bool = False
   flash_attention_compute_block_size: int = 256
   # Backward needs more VMEM/tile than forward; prod uses 256 (SPLASH_BLOCK_SIZES in
   # //depot/GOOGLE_INTERNAL_PACKAGE_PATH/learning/gemini/prod/serving/jet_engine/gemma4/config_utils.py).
@@ -251,6 +255,16 @@ class ModelConfig:
       raise ValueError(
           'freeze_router=True requires enable_moe=True; this model has no'
           ' router to freeze.'
+      )
+    if self.is_zero_tim and (
+        not self.use_flash_attention
+        or self.splash_attention_impl != SplashAttentionImpl.TOKAMAX
+    ):
+      raise ValueError(
+          'is_zero_tim=True requires use_flash_attention=True and'
+          ' splash_attention_impl=SplashAttentionImpl.TOKAMAX; got'
+          f' use_flash_attention={self.use_flash_attention},'
+          f' splash_attention_impl={self.splash_attention_impl!r}.'
       )
 
   @classmethod

@@ -101,6 +101,7 @@
           "rollout_vanilla_v2_enable_prefix_caching": true,
           "rollout_vanilla_v2_hbm_utilization": 0.2,
           "rollout_vanilla_v2_host_size_gib": 0.0,
+          "rollout_vanilla_v2_is_zero_tim": false,
           "rollout_vanilla_v2_kv_cache_page_size": 16,
           "rollout_vanilla_v2_max_num_batched_tokens": 2048,
           "rollout_vanilla_v2_max_num_seqs": 32,
