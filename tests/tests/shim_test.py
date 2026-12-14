@@ -68,7 +68,6 @@ new_modules = {
     'common': 'tunix.rl.common',
     'reshard': 'tunix.utils.reshard',
     'function_registry': 'tunix.rl.algo.function_registry',
-    'advantages': 'tunix.rl.algo.advantages',
     'algorithm_config': 'tunix.rl.algo.algorithm_config',
     'reward_manager': 'tunix.rl.algo.reward_manager',
     'algo_core': 'tunix.rl.algo.algo_core',
@@ -119,11 +118,6 @@ _SHIMS: tuple[_Shim, ...] = (
         old='tunix.rl.reshard',
         new='tunix.utils.reshard',
         attr='reshard_pytree',
-    ),
-    _Shim(
-        old='tunix.rl.advantages',
-        new='tunix.rl.algo.advantages',
-        attr='compute_rloo_advantages',
     ),
     _Shim(
         old='tunix.rl.algorithm_config',
