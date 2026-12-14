@@ -84,6 +84,7 @@ class TrajectoryStatsJson(TypedDict):
   steps: StepCountsJson
   tokens: TokenCountsJson | None
   tool_call_names: list[str]
+  num_repeat_tool_calls: int
   # Each active schema diagnostics' `extract()` result, by `NAMESPACE`.
   schema_stats: dict[str, dict[str, schema_diagnostics.JsonScalar]]
 
@@ -336,6 +337,9 @@ class TrajectoryStats:
     tokens: Token counts, or None if the trajectory reports none.
     tool_call_names: Function name of every tool call, in invocation order, with
       repeats kept.
+    num_repeat_tool_calls: Number of tool calls that repeat the call just before
+      them, in invocation order: the same function name and arguments, as a
+      stuck agent issues them.
     schema_stats: The `extract()` result of each passed schema diagnostics that
       applies to the trajectory (it is an instance of its `SCHEMA`), by
       `NAMESPACE`, in the order passed.
@@ -347,6 +351,7 @@ class TrajectoryStats:
   steps: StepCounts
   tokens: TokenCounts | None
   tool_call_names: tuple[str, ...]
+  num_repeat_tool_calls: int
   schema_stats: Mapping[str, Mapping[str, schema_diagnostics.JsonScalar]]
 
   @classmethod
@@ -382,9 +387,14 @@ class TrajectoryStats:
     if total_reward is not None and not math.isfinite(total_reward):
       total_reward = None
     tool_call_names = []
+    num_repeat_tool_calls = 0
+    previous_call: trajectory_lib.ToolCall | None = None
     for step in trajectory.steps:
       for call in step.tool_calls or ():
         tool_call_names.append(call.function_name)
+        if _repeats(call, previous_call):
+          num_repeat_tool_calls += 1
+        previous_call = call
     return cls(
         trajectory_id=trajectory.trajectory_id,
         status=status,
@@ -392,6 +402,7 @@ class TrajectoryStats:
         steps=StepCounts.from_steps(trajectory.steps),
         tokens=TokenCounts.from_trajectory(trajectory),
         tool_call_names=tuple(tool_call_names),
+        num_repeat_tool_calls=num_repeat_tool_calls,
         schema_stats=types.MappingProxyType({
             d.NAMESPACE: d.extract(trajectory)
             for d in diagnostics
@@ -408,6 +419,7 @@ class TrajectoryStats:
         steps=self.steps.to_json_dict(),
         tokens=self.tokens.to_json_dict() if self.tokens is not None else None,
         tool_call_names=list(self.tool_call_names),
+        num_repeat_tool_calls=self.num_repeat_tool_calls,
         schema_stats={
             namespace: dict(values)
             for namespace, values in self.schema_stats.items()
@@ -429,11 +441,48 @@ class TrajectoryStats:
         **_prefixed("steps", self.steps, StepCounts._fields),
         **_prefixed("tokens", self.tokens, TokenCounts._fields),
         "num_tool_calls": len(self.tool_call_names),
+        "num_repeat_tool_calls": self.num_repeat_tool_calls,
     }
     for namespace, values in self.schema_stats.items():
       for column, value in values.items():
         row[schema_column(namespace, column)] = value
     return row
+
+
+def _repeats(
+    call: trajectory_lib.ToolCall, previous: trajectory_lib.ToolCall | None
+) -> bool:
+  """Returns whether `call` repeats `previous`: same function and arguments.
+
+  Args:
+    call: A tool call.
+    previous: The tool call just before it in invocation order, or None if
+      `call` is the first.
+  """
+  return (
+      previous is not None
+      and call.function_name == previous.function_name
+      and _same_value(call.arguments, previous.arguments)
+  )
+
+
+def _same_value(left: object, right: object) -> bool:
+  """Returns whether `left` and `right` have the same type and value.
+
+  Unlike `==`, distinguishes `True` from `1` and `1.0` from `1`, recursively
+  through dicts, lists, and tuples.
+  """
+  if type(left) is not type(right):
+    return False
+  if isinstance(left, dict) and isinstance(right, dict):
+    return left.keys() == right.keys() and all(
+        _same_value(left[k], right[k]) for k in left
+    )
+  if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+    return len(left) == len(right) and all(
+        _same_value(a, b) for a, b in zip(left, right)
+    )
+  return left == right
 
 
 def _prefixed(
@@ -523,6 +572,7 @@ COLUMN_DTYPES: Mapping[str, str] = types.MappingProxyType({
     # may be unreported.
     **{f"tokens_{field}": "Int64" for field in TokenCounts._fields},
     "num_tool_calls": "int64",
+    "num_repeat_tool_calls": "int64",
 })
 
 
