@@ -26,7 +26,7 @@ import numpy as np
 from tunix.common import configs
 from tunix.generate import base_sampler
 from tunix.generate import mappings
-from tunix.rl.common import datatypes as dist_rl_datatypes
+from tunix.rl.common import datatypes
 from tunix.rl.rollout import inprocess_vllm_sampler
 from tunix.rl.rollout import sampler as base_sampler_lib
 from tunix.rl.weight_sync import basic_delegate
@@ -1087,7 +1087,7 @@ class InprocessVllmSamplerTest(parameterized.TestCase):
         "trainer",
         fs_synchronizer.FSSynchronizerConfig(staging_dir=staging_dir),
     )
-    src_req = dist_rl_datatypes.WeightSyncRequest(
+    src_req = datatypes.WeightSyncRequest(
         policy_version=3, extra_config={"req_id": "r3", "uuid": 3}
     )
     src_sync.bind({"w": jnp.full((2, 2), 7.0, dtype=jnp.float32)})

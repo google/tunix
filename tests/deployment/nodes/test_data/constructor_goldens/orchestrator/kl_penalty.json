@@ -63,7 +63,7 @@
           "backend_kwargs": {},
           "flush_every_n_steps": 1,
           "log_dir": "/artifacts/metrics",
-          "project_name": "tunix-dist-rl",
+          "project_name": "tunix-rl",
           "run_name": ""
         }
       }
@@ -74,7 +74,7 @@
           "backend_kwargs": {},
           "flush_every_n_steps": 1,
           "log_dir": "/artifacts/metrics",
-          "project_name": "tunix-dist-rl",
+          "project_name": "tunix-rl",
           "run_config": "<resolve_config.plain_config(hp)>",
           "run_name": ""
         }

@@ -360,7 +360,7 @@ class _AuthenticatedTcpServer:
     self._bind_port = (
         bind_port
         if bind_port is not None
-        else int(os.environ.get("DIST_RL_WEIGHT_SYNC_PORT", "0"))
+        else int(os.environ.get("TUNIX_WEIGHT_SYNC_PORT", "0"))
     )
     self._advertised_host = advertised_host
     self._header_kind = header_kind
@@ -393,7 +393,7 @@ class _AuthenticatedTcpServer:
     """Dynamically resolves the advertised host:port address."""
     host = (
         self._advertised_host
-        or os.environ.get("DIST_RL_WEIGHT_SYNC_HOST")
+        or os.environ.get("TUNIX_WEIGHT_SYNC_HOST")
         or _default_advertised_host(
             self._listener_family, ipv6_only=self._listener_ipv6_only
         )

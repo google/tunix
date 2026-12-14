@@ -149,7 +149,7 @@ rl_training_config:
   # Null logs no metrics, and no trajectories unless
   # `dist_training_config.trajectory_log_dir` is set.
   metrics_logging_options:
-    project_name: "tunix-dist-rl"
+    project_name: "tunix-rl"
     run_name: ""
     # Defaults to <cluster_config.artifact_root>/metrics when empty. The
     # orchestrator also logs the trajectories of each step under
@@ -541,7 +541,7 @@ cluster_config:
   # metrics, trajectory store) to URIs instead. The models, checkpoints, and
   # metrics default to subdirectories of it. Each task recipe sets its own
   # value.
-  artifact_root: "artifacts/dist_rl"
+  artifact_root: "artifacts/rl"
   run_id: ""
   # Print the commands (local) or manifests (k8s) instead of launching.
   dry_run: false
@@ -575,7 +575,7 @@ cluster_config:
   # Rollout workers in the cluster: `k8s.sh` deploys this many, and an external
   # launcher starts this many. `target: local` requires 1 (`local.sh` starts
   # one). With more than one, each rollout reads its 0-based index from the
-  # `DIST_RL_ROLLOUT_REPLICA` environment variable.
+  # `TUNIX_ROLLOUT_REPLICA` environment variable.
   rollout_replicas: 1
   # Minimum rollout workers the orchestrator waits for before starting
   # bring-up; slower initial replicas join in the background and promote to
@@ -588,7 +588,7 @@ cluster_config:
   #   rollout `env_class_path`/`agent_class_path`.
   # - `port`: the port the process listens on. On `target: external`, a worker
   #   (trainer, rollout, or inference) listens on the port in the
-  #   `DIST_RL_WORKER_PORT` environment variable instead; the launcher assigns
+  #   `TUNIX_WORKER_PORT` environment variable instead; the launcher assigns
   #   one to each worker.
   # - `env`: extra `KEY: "VALUE"` string environment variables (`local.sh` and
   #   `k8s.sh`, applied after launcher defaults so `LIBTPU_INIT_ARGS` replaces

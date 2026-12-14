@@ -2444,7 +2444,7 @@ weight_sync_config:
             (local_var, "accelerator/Pathways")
             for local_var in sorted(resolve_config.LOCAL_WORKER_ENV_VARS)
         ),
-        ("DIST_RL_WORKER_PORT", "launcher-managed"),
+        ("TUNIX_WORKER_PORT", "launcher-managed"),
     ):
       with self.subTest(name=name):
         with self.assertRaisesRegex(ValueError, f"{trainer}.*{error}"):

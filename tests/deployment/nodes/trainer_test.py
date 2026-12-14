@@ -169,7 +169,7 @@ class TrainerMainTest(absltest.TestCase):
         "cluster_config.artifact_root=/artifacts/run_1",
     ]
     with mock.patch.dict(
-        os.environ, {"DIST_RL_WORKER_PORT": "41234"}, clear=True
+        os.environ, {"TUNIX_WORKER_PORT": "41234"}, clear=True
     ):
       trainer.main(argv, context=self.mock_context)
     self.assertEqual(
@@ -179,9 +179,7 @@ class TrainerMainTest(absltest.TestCase):
 
     self.mock_context.jax.initialize.reset_mock()
     with mock.patch.dict(os.environ, {}, clear=True):
-      with self.assertRaisesRegex(
-          ValueError, "DIST_RL_WORKER_PORT must be set"
-      ):
+      with self.assertRaisesRegex(ValueError, "TUNIX_WORKER_PORT must be set"):
         trainer.main(argv, context=self.mock_context)
     self.mock_context.jax.initialize.assert_not_called()
 

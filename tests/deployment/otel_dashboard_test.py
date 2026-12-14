@@ -331,7 +331,7 @@ class OtelDashboardTest(absltest.TestCase):
     self.assertEqual(
         log_titles,
         [
-            'tunix-dist-rl-events (all runs; filter labels."tunix.run_id"'
+            'tunix-rl-events (all runs; filter labels."tunix.run_id"'
             " in Logs Explorer)"
         ],
     )
@@ -394,8 +394,7 @@ class OtelDashboardTest(absltest.TestCase):
         panels,
         [{
             "filter": (
-                'log_id("tunix-dist-rl-events") AND'
-                ' labels."tunix.run_id"="Run.42"'
+                'log_id("tunix-rl-events") AND labels."tunix.run_id"="Run.42"'
             )
         }],
     )
@@ -415,7 +414,7 @@ class OtelDashboardTest(absltest.TestCase):
               {
                   "name": "projects/1/dashboards/unrelated-id",
                   "displayName": "Other dashboard",
-                  "labels": {"tunix": "dist_rl"},
+                  "labels": {"tunix": "rl"},
               },
               {
                   "name": "projects/1/dashboards/manual-same-name",
@@ -426,7 +425,7 @@ class OtelDashboardTest(absltest.TestCase):
                   "name": "projects/1/dashboards/shared-id",
                   "displayName": otel_dashboard.DEFAULT_DISPLAY_NAME,
                   "labels": {
-                      "tunix": "dist_rl",
+                      "tunix": "rl",
                       otel_dashboard.DASHBOARD_REV_LABEL: expected_rev,
                   },
               },
@@ -460,7 +459,7 @@ class OtelDashboardTest(absltest.TestCase):
                     "name": "projects/1/dashboards/per-run-static",
                     "displayName": otel_dashboard.DEFAULT_DISPLAY_NAME,
                     "labels": {
-                        "tunix": "dist_rl",
+                        "tunix": "rl",
                         "tunix_run_id": "run_old",
                         otel_dashboard.DASHBOARD_REV_LABEL: "111111111111",
                     },
@@ -470,7 +469,7 @@ class OtelDashboardTest(absltest.TestCase):
                     "displayName": otel_dashboard.DEFAULT_DISPLAY_NAME,
                     "etag": "etag-v1",
                     "labels": {
-                        "tunix": "dist_rl",
+                        "tunix": "rl",
                         otel_dashboard.DASHBOARD_REV_LABEL: "000000000000",
                     },
                 },

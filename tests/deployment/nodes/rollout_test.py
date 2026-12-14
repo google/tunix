@@ -1814,7 +1814,7 @@ class RolloutMainTest(absltest.TestCase):
     )
     with contextlib.ExitStack() as stack:
       stack.enter_context(
-          mock.patch.dict(os.environ, {"DIST_RL_WORKER_PORT": "41234"})
+          mock.patch.dict(os.environ, {"TUNIX_WORKER_PORT": "41234"})
       )
       stack.enter_context(mock.patch.object(rollout.importlib, "import_module"))
       mock_restore = stack.enter_context(
@@ -1848,7 +1848,7 @@ class RolloutMainTest(absltest.TestCase):
     ctx_torch = mock.Mock()
     with contextlib.ExitStack() as stack:
       stack.enter_context(
-          mock.patch.dict(os.environ, {"DIST_RL_WORKER_PORT": "41234"})
+          mock.patch.dict(os.environ, {"TUNIX_WORKER_PORT": "41234"})
       )
       stack.enter_context(mock.patch.object(rollout.importlib, "import_module"))
       mock_restore_torch = stack.enter_context(

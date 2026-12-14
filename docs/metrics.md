@@ -658,7 +658,7 @@ mapping:
 
     ```bash
     gcloud logging read \
-      'logName="projects/<PROJECT>/logs/tunix-dist-rl-events" AND labels."tunix.run_id"="<RUN_ID>"' \
+      'logName="projects/<PROJECT>/logs/tunix-rl-events" AND labels."tunix.run_id"="<RUN_ID>"' \
       --project=<PROJECT> --order=asc --freshness=7d --limit=100000 \
       --format=json > /tmp/events.json
     ```

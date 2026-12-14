@@ -130,7 +130,7 @@ exporters:
       instrumentation_library_labels: false
       cumulative_normalization: true
     log:
-      default_log_name: tunix-dist-rl-events
+      default_log_name: tunix-rl-events
       # Copy the per-process identity (`tunix.role`, `tunix.worker_id`,
       # `tunix.run_id`) onto every log entry as labels, so event logs can be
       # filtered to one run the way metrics are.

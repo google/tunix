@@ -21,7 +21,7 @@ import sys
 from typing import Any
 
 from tunix.common import datatypes as common_datatypes
-from tunix.rl.common import datatypes as dist_rl_datatypes
+from tunix.rl.common import datatypes as rl_datatypes
 from tunix.rl.common import env_utils
 from tunix.rl.common import execution_target
 
@@ -138,17 +138,17 @@ class ProcessContext:
 
   def allocated_chips(self) -> int | None:
     """Returns allocated physical chip count from `TUNIX_ALLOCATED_CHIPS`."""
-    raw = os.environ.get(dist_rl_datatypes.ALLOCATED_CHIPS_ENV, "").strip()
+    raw = os.environ.get(rl_datatypes.ALLOCATED_CHIPS_ENV, "").strip()
     if not raw:
       return None
     try:
       chips = int(raw, 10)
     except ValueError as exc:
       raise ValueError(
-          f"Invalid {dist_rl_datatypes.ALLOCATED_CHIPS_ENV}={raw!r}: expected"
+          f"Invalid {rl_datatypes.ALLOCATED_CHIPS_ENV}={raw!r}: expected"
           " a non-negative integer."
       ) from exc
-    return dist_rl_datatypes.validate_allocated_chips(chips)
+    return rl_datatypes.validate_allocated_chips(chips)
 
   def initialize_runtime(
       self, target: execution_target.ExecutionTarget

@@ -54,16 +54,16 @@ ProcessRole = resolve_config.ProcessRole
 # (`cluster_config.target: external`) sets to each rollout replica's index
 # (0-based) when `cluster_config.rollout_replicas > 1`, instead of giving each
 # replica its own config.
-ROLLOUT_REPLICA_ENV = "DIST_RL_ROLLOUT_REPLICA"
+ROLLOUT_REPLICA_ENV = "TUNIX_ROLLOUT_REPLICA"
 # Environment variable holding the worker's gRPC port on
 # `cluster_config.target: external`, where the launcher assigns each process
 # its own port (e.g. one a job scheduler allocates), instead of giving each
 # worker its own config.
-WORKER_PORT_ENV = "DIST_RL_WORKER_PORT"
+WORKER_PORT_ENV = "TUNIX_WORKER_PORT"
 
 # Marker that starts the resolved-config log line, so the record can be found in
-# mixed logs (e.g. `sed -n 's/.*DIST_RL_RESOLVED_CONFIG //p' trainer.log | jq`).
-RESOLVED_CONFIG_LOG_MARKER = "DIST_RL_RESOLVED_CONFIG"
+# mixed logs (e.g. `sed -n 's/.*TUNIX_RESOLVED_CONFIG //p' trainer.log | jq`).
+RESOLVED_CONFIG_LOG_MARKER = "TUNIX_RESOLVED_CONFIG"
 # Discovery registration metadata key holding the worker's config
 # fingerprint; the orchestrator rejects a worker whose value differs from its
 # own.

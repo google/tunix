@@ -49,7 +49,7 @@ from tunix.common import configs as common_configs
 from tunix.common import datatypes as common_datatypes
 from tunix.deployment import yaml_generator
 from tunix.rl.agentic.parser.chat_template_parser import parser as chat_parser_lib
-from tunix.rl.common import datatypes as dist_rl_datatypes
+from tunix.rl.common import datatypes as rl_datatypes
 from tunix.rl.common import env_utils
 from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
@@ -65,7 +65,7 @@ DEFAULT_BASE_CONFIG_PATH = LAUNCH_DIR / "base_dist_config.yaml"
 
 # Program name (`argv[0]`) that `DistHyperParameters` passes to
 # `HyperParameters`; dist callers pass overrides only.
-_DIST_PROG: Final[str] = "dist_rl"
+_DIST_PROG: Final[str] = "tunix_rl"
 
 _MODEL_SECTIONS: Final[tuple[str, ...]] = (
     "model_config",
@@ -1382,8 +1382,8 @@ _FORBIDDEN_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
     "WEIGHT_SYNC_PARALLEL_H2H": (
         "set weight_sync_config.raiden.auto_h2d instead"
     ),
-    "DIST_RL_WORKER_PORT": "launcher-managed worker identity",
-    "DIST_RL_ROLLOUT_REPLICA": "launcher-managed worker identity",
+    "TUNIX_WORKER_PORT": "launcher-managed worker identity",
+    "TUNIX_ROLLOUT_REPLICA": "launcher-managed worker identity",
 })
 _SANDBOX_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
     "ORCHESTRATOR_ID": (
@@ -1751,7 +1751,7 @@ def _validate_drop_zero_variance_settings(grpo: Mapping[str, Any]) -> None:
       )
     if (
         grpo["trajectory_group_order"]
-        == dist_rl_datatypes.GroupOrder.PROMPT_ARRIVAL.value
+        == rl_datatypes.GroupOrder.PROMPT_ARRIVAL.value
     ):
       raise ValueError(
           "agentic_grpo_config.drop_zero_variance_groups is only supported"
@@ -1886,7 +1886,7 @@ def _validate_dist_invariants(
   _check_choice(
       "agentic_grpo_config.trajectory_group_order",
       grpo["trajectory_group_order"],
-      tuple(order.value for order in dist_rl_datatypes.GroupOrder),
+      tuple(order.value for order in rl_datatypes.GroupOrder),
   )
   max_version_span = grpo["max_version_span"]
   if max_version_span is not None:
@@ -1897,7 +1897,7 @@ def _validate_dist_invariants(
       )
     if (
         grpo["trajectory_group_order"]
-        == dist_rl_datatypes.GroupOrder.PROMPT_ARRIVAL.value
+        == rl_datatypes.GroupOrder.PROMPT_ARRIVAL.value
     ):
       raise ValueError(
           "agentic_grpo_config.max_version_span is only supported with"

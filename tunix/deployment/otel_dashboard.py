@@ -50,12 +50,12 @@ from typing import Literal, cast
 
 from tunix.rl.common import otel_registry
 
-DEFAULT_DISPLAY_NAME = "Tunix dist_rl: streaming OTel metrics"
+DEFAULT_DISPLAY_NAME = "Tunix RL: streaming OTel metrics"
 METRIC_PREFIX = "workload.googleapis.com"
 ALIGNMENT_PERIOD = "60s"
 RUN_ID_LABEL = "metric.label.tunix_run_id"
 DASHBOARD_REV_LABEL = "tunix_dashboard_rev"
-EVENT_LOG_NAME = "tunix-dist-rl-events"
+EVENT_LOG_NAME = "tunix-rl-events"
 EVENT_LOG_RUN_ID_LABEL = "tunix.run_id"
 
 Kind = otel_registry.Kind
@@ -312,7 +312,7 @@ def render_dashboard(
     })
   mosaic_layout: JsonObject = {"columns": _COLUMNS, "tiles": tiles}
   labels = {
-      "tunix": "dist_rl",
+      "tunix": "rl",
       DASHBOARD_REV_LABEL: _dashboard_revision(
           dashboard_filters=dashboard_filters,
           mosaic_layout=mosaic_layout,
@@ -429,7 +429,7 @@ def _find_owned_dashboard(
     labels = entry.get("labels")
     if (
         not isinstance(labels, Mapping)
-        or labels.get("tunix") != "dist_rl"
+        or labels.get("tunix") != "rl"
         or "tunix_run_id" in labels
     ):
       continue
@@ -456,7 +456,7 @@ def ensure_dashboard(
   shares one template and isolates its metric charts via URL filters (the
   `logsPanel` shows all runs in `project`; filter by `labels."tunix.run_id"` in
   Logs Explorer). Only shared template dashboards carrying
-  `labels["tunix"] == "dist_rl"` without `labels["tunix_run_id"]` are matched.
+  `labels["tunix"] == "rl"` without `labels["tunix_run_id"]` are matched.
   Whenever registered instruments change (`labels["tunix_dashboard_rev"]`
   differs), the existing dashboard is updated in place so the `dashboard_id` and
   URL stay stable.

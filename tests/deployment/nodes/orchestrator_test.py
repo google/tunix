@@ -626,7 +626,7 @@ class BuildersTest(parameterized.TestCase):
     ):
       opts_default.create_backends()
       mock_wandb.assert_called_once_with(
-          project="tunix-dist-rl", name="", config=opts_default.run_config
+          project="tunix-rl", name="", config=opts_default.run_config
       )
       mock_entry_points.assert_not_called()
 

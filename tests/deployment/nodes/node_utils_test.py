@@ -377,7 +377,7 @@ class WorkerIdAndPortTest(absltest.TestCase):
         self.assertEqual(
             node_utils.worker_id(hp, role, local_worker_id), local_worker_id
         )
-    # Trainer and inference ignore `DIST_RL_ROLLOUT_REPLICA`; a single rollout
+    # Trainer and inference ignore `TUNIX_ROLLOUT_REPLICA`; a single rollout
     # accepts index "0" (still returning `local_worker_id`) and rejects an
     # out-of-range or malformed index.
     with mock.patch.dict(os.environ, {replica_env: "5"}):
