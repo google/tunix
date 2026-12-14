@@ -233,6 +233,7 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
         pad_id=self.rl_engine.rollout.pad_id(),
         eos_id=self.rl_engine.rollout.eos_id(),
         compute_logps_chunk_size=self.rl_engine.cluster_config.training_config.compute_logps_chunk_size,
+        is_zero_tim=rollout_config.rollout_vanilla_v2_is_zero_tim,
     )
 
     self.rl_engine.actor_trainer.with_loss_fn(

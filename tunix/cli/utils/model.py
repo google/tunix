@@ -65,12 +65,17 @@ def apply_lora_to_model(base_model, mesh, lora_config, rng_seed=0):
 
   model_input = base_model.get_model_input()
 
-  # Disable remat during dummy forward pass for LoRA initialization
+  # Disable remat and Zero-TIM flash-attention guard during the 2-token dummy
+  # forward pass used for LoRA initialization.
   original_remat = None
+  original_is_zero_tim = None
   if hasattr(base_model, 'config'):
     original_remat = getattr(base_model.config, 'remat_config', None)
     if original_remat is not None:
       base_model.config.remat_config = 1  # RematConfig.NONE
+    original_is_zero_tim = getattr(base_model.config, 'is_zero_tim', None)
+    if original_is_zero_tim:
+      base_model.config.is_zero_tim = False
 
   lora_model = qwix.apply_lora_to_model(
       base_model, lora_provider, rngs=nnx.Rngs(rng_seed), **model_input
@@ -78,6 +83,8 @@ def apply_lora_to_model(base_model, mesh, lora_config, rng_seed=0):
 
   if original_remat is not None:
     lora_model.config.remat_config = original_remat  # pyrefly: ignore[missing-attribute]
+  if original_is_zero_tim:
+    lora_model.config.is_zero_tim = original_is_zero_tim  # pyrefly: ignore[missing-attribute]
 
   if mesh is not None:
     lora_model = reshard.reshard_model_to_mesh(lora_model, mesh)  # pyrefly: ignore[bad-argument-type]
@@ -198,6 +205,11 @@ def create_model(
         f'Available sources: {[s.value for s in automodel.ModelSource]}'
     ) from exc
 
+  extra_kwargs = {}
+  for key in ('splash_attention_impl', 'is_zero_tim'):
+    if key in model_config:
+      extra_kwargs[key] = model_config[key]
+
   model, _ = automodel.AutoModel.from_pretrained(
       model_id=model_config['model_id'],
       mesh=mesh,
@@ -227,6 +239,7 @@ def create_model(
           'flash_attention_bwd_block_size', 256
       ),
       use_split_attention=model_config.get('use_split_attention', False),
+      **extra_kwargs,
   )
 
   if model_config.get('lora_config'):

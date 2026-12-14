@@ -258,12 +258,13 @@ def canonicalize_fn(
     jaxpr = jax.make_jaxpr(flat_fun)(*flat_args)
 
     with contextlib.ExitStack() as stack:
-      # Note: `set_xla_metadata(allow_excess_precision=False)` is respected by
-      # TPU LLO lowering, but XLA's earlier HLO `FloatNormalization` pass only
-      # checks module-level `debug_options().xla_allow_excess_precision()`.
-      # TODO(yatlas): Pass `compiler_options={'xla_allow_excess_precision':
-      # False}` on the outer `jax.jit` (or explicitly promote bf16
-      # nonlinearities in `rules.py`) for models that run bf16 nonlinearities.
+      # `set_xla_metadata(allow_excess_precision=False)` covers TPU LLO
+      # lowering; `jax.jit` entrypoints (`model_runner`, `compute_per_token_logps`)
+      # also pass `compiler_options={'xla_allow_excess_precision': False}` for
+      # XLA's HLO `FloatNormalization` pass.
+      # TODO(yatlas): Forward `compiler_options={'xla_allow_excess_precision':
+      # False}` from `PeftTrainer` once `flax.nnx.jit` supports
+      # `compiler_options`.
       stack.enter_context(
           xla_metadata.set_xla_metadata(allow_excess_precision=False)
       )

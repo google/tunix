@@ -2514,6 +2514,147 @@ class ScoreCenteringTest(parameterized.TestCase):
     )
     self.assertAlmostEqual(float(combined), 0.8, places=5)
 
+  @parameterized.parameters(0, 2)
+  def test_compute_per_token_logps_zero_tim_rolls_left_padded_rows(
+      self, chunk_size: int
+  ):
+    model = tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    graphdef, state = nnx.split(model)
+    pad_id, eos_id = 0, 1
+    # Row 0 has 2 leading pad tokens; row 1 has 0 leading pad tokens.
+    prompt_tokens = jnp.array([[0, 0, 3, 4], [2, 3, 4, 5]], dtype=jnp.int32)
+    completion_tokens = jnp.array([[5, 6, 7], [6, 7, 8]], dtype=jnp.int32)
+
+    wrapped_calls = []
+
+    def _wrap_canon(fn, *, is_zero_tim=True):
+      del is_zero_tim
+
+      def _wrapped(*args, **kwargs):
+        wrapped_calls.append(True)
+        return fn(*args, **kwargs)
+
+      return _wrapped
+
+    with mock.patch(
+        "tunix.experimental.zero_tim_hijax.intercept.canonicalize_fn",
+        autospec=True,
+        side_effect=_wrap_canon,
+    ) as mock_canon:
+      ref_logps = common.compute_per_token_logps(
+          graphdef,
+          state,
+          prompt_tokens,
+          completion_tokens,
+          pad_id=pad_id,
+          eos_id=eos_id,
+          chunk_size=chunk_size,
+          is_zero_tim=False,
+      )
+      mock_canon.assert_not_called()
+      self.assertEmpty(wrapped_calls)
+      zt_logps = common.compute_per_token_logps(
+          graphdef,
+          state,
+          prompt_tokens,
+          completion_tokens,
+          pad_id=pad_id,
+          eos_id=eos_id,
+          chunk_size=chunk_size,
+          is_zero_tim=True,
+      )
+    mock_canon.assert_called_once()
+    self.assertTrue(mock_canon.call_args.kwargs["is_zero_tim"])
+    self.assertLen(wrapped_calls, 1)
+    np.testing.assert_allclose(zt_logps, ref_logps, rtol=1e-5, atol=1e-5)
+
+  def test_compute_per_token_logps_zero_tim_rolls_inputs_and_casts_bf16_temp(
+      self,
+  ):
+    recorded = {}
+    bf16_logits = jnp.linspace(-2.0, 2.0, 6 * 16, dtype=jnp.bfloat16).reshape(
+        1, 6, 16
+    )
+
+    class _RecordingModel(nnx.Module):
+
+      def __init__(self):
+        self.w = nnx.Param(jnp.zeros((1,), dtype=jnp.bfloat16))
+
+      def __call__(
+          self,
+          input_tokens,
+          *,
+          positions,
+          cache,
+          attention_mask,
+          segment_ids=None,
+          forced_routed_experts=None,
+      ):
+        del cache
+        recorded["tokens"] = np.asarray(input_tokens)
+        recorded["positions"] = np.asarray(positions)
+        recorded["attention_mask"] = np.asarray(attention_mask)
+        recorded["segment_ids"] = np.asarray(segment_ids)
+        recorded["experts"] = np.asarray(forced_routed_experts)
+        return bf16_logits + self.w, None
+
+    model = _RecordingModel()
+    graphdef, state = nnx.split(model)
+    # Row 0 has 2 leading pad tokens, so real tokens start at index 2.
+    prompt_tokens = jnp.array([[0, 0, 3, 4]], dtype=jnp.int32)
+    completion_tokens = jnp.array([[5, 6]], dtype=jnp.int32)
+    routed_experts = jnp.arange(6, dtype=jnp.int32).reshape(1, 6, 1, 1)
+
+    with (
+        jax.disable_jit(),
+        mock.patch(
+            "tunix.experimental.zero_tim_hijax.intercept.canonicalize_fn",
+            autospec=True,
+            side_effect=lambda fn, *, is_zero_tim=True: fn,
+        ),
+    ):
+      logps = common.compute_per_token_logps(
+          graphdef,
+          state,
+          prompt_tokens,
+          completion_tokens,
+          pad_id=0,
+          eos_id=1,
+          temperature=0.7,
+          routed_experts=routed_experts,
+          is_zero_tim=True,
+      )
+    np.testing.assert_array_equal(recorded["tokens"], [[3, 4, 5, 6, 0, 0]])
+    np.testing.assert_array_equal(recorded["positions"], [[0, 1, 2, 3, 0, 0]])
+    np.testing.assert_array_equal(recorded["segment_ids"], [[1, 1, 1, 1, 0, 0]])
+    np.testing.assert_array_equal(
+        recorded["experts"].reshape(-1), [2, 3, 4, 5, 0, 1]
+    )
+    # 2D causal mask was also left-rolled by 2 along both axes.
+    self.assertTrue(bool(recorded["attention_mask"][0, 0, 0]))
+    self.assertFalse(bool(recorded["attention_mask"][0, 0, 4]))
+    # Unchunked bf16 logits with temperature=0.7 must scale in float32.
+    expected = common.selective_log_softmax(
+        bf16_logits[:, 1:3, :].astype(jnp.float32) / 0.7, completion_tokens
+    )
+    np.testing.assert_array_equal(logps, expected)
+
+  def test_compute_per_token_logps_zero_tim_rejects_segment_ids(self):
+    model = tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    graphdef, state = nnx.split(model)
+    with self.assertRaisesRegex(ValueError, "sequence packing"):
+      common.compute_per_token_logps(
+          graphdef,
+          state,
+          prompt_tokens=jnp.zeros((1, 0), dtype=jnp.int32),
+          completion_tokens=jnp.array([[2, 3, 4]], dtype=jnp.int32),
+          pad_id=0,
+          eos_id=1,
+          segment_ids=jnp.array([[1, 1, 1]], dtype=jnp.int32),
+          is_zero_tim=True,
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -60,6 +60,7 @@ class VanillaRollout(base_rollout.BaseRollout):
       tokenizer = tokenizer_adapter.TokenizerAdapter(tokenizer)
     self._tokenizer = tokenizer
     self._graphdef = nnx.graphdef(model)
+    self._is_zero_tim = rollout_config.rollout_vanilla_v2_is_zero_tim
     self._sampler = sampler_lib.Sampler(
         model,
         tokenizer,
@@ -131,6 +132,7 @@ class VanillaRollout(base_rollout.BaseRollout):
         pad_id=self.pad_id(),
         eos_id=self.eos_id(),
         stop_gradient=True,
+        is_zero_tim=self._is_zero_tim,
     )
 
   def update_params(

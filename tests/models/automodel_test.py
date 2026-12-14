@@ -1228,6 +1228,32 @@ class AutoModelTest(parameterized.TestCase):
     self.assertEqual(g3_cfg.sliding_window_size, 64)
     mock_g3_ckpt.assert_called_once_with("gs://bucket/gemma3", g3_cfg, mesh)
 
+    g4_params_mod = automodel.get_model_module(
+        "gemma-4-e2b", automodel.ModelModule.PARAMS
+    )
+    g4_model_mod = automodel.get_model_module(
+        "gemma-4-e2b", automodel.ModelModule.MODEL
+    )
+    with mock.patch.object(
+        g4_params_mod,
+        "create_model_from_checkpoint",
+        autospec=True,
+        return_value=sentinel,
+    ) as mock_g4_ckpt:
+      _, g4_cfg = automodel.create_gemma3_model_from_checkpoint(
+          "gs://bucket/gemma4",
+          "gemma-4-e2b",
+          mesh,
+          use_flash_attention=True,
+          splash_attention_impl="tokamax",
+          is_zero_tim=True,
+      )
+    self.assertEqual(
+        g4_cfg.splash_attention_impl, g4_model_mod.SplashAttentionImpl.TOKAMAX
+    )
+    self.assertTrue(g4_cfg.is_zero_tim)
+    mock_g4_ckpt.assert_called_once_with("gs://bucket/gemma4", g4_cfg, mesh)
+
 
 if __name__ == "__main__":
   absltest.main()

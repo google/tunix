@@ -59,6 +59,7 @@ class InferenceWorker:
       segment_ids: jax.Array | None = None,
       segment_positions: jax.Array | None = None,
       token_mask: jax.Array | None = None,
+      is_zero_tim: bool = False,
   ) -> jax.Array:
     graphdef, state = self._model_states.get("reference")  # pyrefly: ignore[not-iterable]
     if graphdef is None:
@@ -75,6 +76,7 @@ class InferenceWorker:
         segment_ids=segment_ids,
         segment_positions=segment_positions,
         token_mask=token_mask,
+        is_zero_tim=is_zero_tim,
     )
 
   def get_values(

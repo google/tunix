@@ -392,6 +392,52 @@ class ModelTest(parameterized.TestCase):
     else:
       mock_nnx_display.assert_not_called()
 
+  def test_apply_lora_clears_and_restores_is_zero_tim(self):
+    base_model = mock.MagicMock()
+    base_model.config = mock.MagicMock(remat_config=2, is_zero_tim=True)
+    base_model.get_model_input.return_value = {'x': 1}
+    seen_is_zero_tim = []
+
+    def _fake_qwix_apply(m, *_args, **_kwargs):
+      seen_is_zero_tim.append(m.config.is_zero_tim)
+      return m
+
+    with mock.patch.object(
+        qwix, 'apply_lora_to_model', side_effect=_fake_qwix_apply, autospec=True
+    ):
+      out = model.apply_lora_to_model(
+          base_model,
+          mesh=None,
+          lora_config={'rank': 4, 'alpha': 8, 'module_path': '.*'},
+          rng_seed=0,
+      )
+    self.assertEqual(seen_is_zero_tim, [False])
+    self.assertTrue(out.config.is_zero_tim)
+
+  def test_create_model_forwards_zero_tim_kwargs(self):
+    with mock.patch.object(
+        automodel.AutoModel,
+        'from_pretrained',
+        return_value=(mock.MagicMock(), None),
+        autospec=True,
+    ) as mock_from_pretrained:
+      model.create_model(
+          model_config={
+              'model_name': 'gemma-4-e2b',
+              'model_id': 'google/gemma-4-E2B-it',
+              'model_source': 'huggingface',
+              'model_download_path': '/tmp/models',
+              'splash_attention_impl': 'tokamax',
+              'is_zero_tim': True,
+              'model_display': False,
+          },
+          tokenizer_config={'tokenizer_path': 'google/gemma-4-E2B-it'},
+          mesh=mock.MagicMock(),
+      )
+    kwargs = mock_from_pretrained.call_args.kwargs
+    self.assertEqual(kwargs['splash_attention_impl'], 'tokamax')
+    self.assertTrue(kwargs['is_zero_tim'])
+
 
 if __name__ == '__main__':
   absltest.main()
