@@ -149,13 +149,12 @@ from typing import Any, Optional, Sequence, TYPE_CHECKING, TypedDict
 
 from absl import logging
 from tunix.rl.common import datatypes
-from tunix.rl.common import otel_events
-from tunix.rl.common import otel_metrics
 from tunix.rl.common import otel_registry
 from tunix.rl.common import timeouts as timeouts_lib
 from tunix.rl.infra.worker import remote_execution
 from tunix.rl.weight_sync import basic_handler
 from tunix.rl.weight_sync import delta_round_policy
+from tunix.rl.weight_sync import otel_telemetry
 from tunix.rl.weight_sync import weight_sync
 
 if TYPE_CHECKING:
@@ -167,12 +166,6 @@ if TYPE_CHECKING:
 
 _SOURCE_RELEASE_MAX_ATTEMPTS = 3
 _SOURCE_RELEASE_RETRY_BACKOFF_S = 0.05
-_PHASE_EVENT_NAMES: dict[str, str] = {
-    "pre_weight_sync": "pre",
-    "weight_sync": "install",
-    "post_weight_sync": "post",
-    "abort_weight_sync": "abort",
-}
 
 # Rollout-side latency keys (milliseconds) carried inside the `weight_sync`
 # return payload under `"weight_sync_metrics"`.
@@ -1486,13 +1479,11 @@ class WeightSyncCoordinator:
     self._align_trainer_sharding_to_rollout = align_trainer_sharding_to_rollout
     self._align_trainer_replicate_max_bytes = validated_replicate_max_bytes
     self._aligned_sources: set[_SourceAlignmentKey] = set()
-    self._otel = otel_metrics.WeightSyncOtelMetrics(
+    self._telemetry = otel_telemetry.WeightSyncTelemetry(
         mode=handler.mode.value,
         auto_h2d=auto_h2d,
         meter_provider=meter_provider,
-    )
-    self._events = otel_events.OtelEventLogger(
-        "tunix.weight_sync", logger_provider=otel_logger_provider
+        logger_provider=otel_logger_provider,
     )
 
     self._round_index = 0
@@ -1521,49 +1512,6 @@ class WeightSyncCoordinator:
   def round_index(self) -> int:
     """Number of rounds started so far."""
     return self._round_index
-
-  def _event_span(
-      self,
-      phase: str,
-      *,
-      req_id: str,
-      policy_version: int,
-      round_index: int,
-      worker_id: str = "",
-      worker_role: str = "",
-      extra_attrs: Optional[dict[str, Any]] = None,
-      done_attrs: Optional[dict[str, Any]] = None,
-  ) -> contextlib.AbstractContextManager[None]:
-    """Returns a paired `weight_sync.{phase}_{start,done}` OTel event span."""
-    if not self._events.enabled:
-      return contextlib.nullcontext()
-    round_track = f"weight_sync:{req_id}"
-    if worker_id:
-      track_id = f"{worker_role}:{worker_id}" if worker_role else worker_id
-      parents = (round_track,)
-    else:
-      track_id = round_track
-      parents = ("weight_sync",)
-    attrs: dict[str, Any] = {
-        "req_id": req_id,
-        "policy_version": int(policy_version),
-        "round_index": int(round_index),
-        "auto_h2d": bool(self._auto_h2d),
-    }
-    if worker_id:
-      attrs["worker_id"] = worker_id
-    if worker_role:
-      attrs["worker_role"] = worker_role
-    if extra_attrs:
-      attrs.update(extra_attrs)
-    return self._events.span(
-        "weight_sync",
-        phase,
-        tracking_id=track_id,
-        parent_tracking_ids=parents,
-        attributes=attrs,
-        done_attributes=done_attrs,
-    )
 
   @property
   def last_committed_version(self) -> Optional[int]:
@@ -1770,18 +1718,15 @@ class WeightSyncCoordinator:
     """
     wid, handle = destination
     accepts = _PHASE_ACCEPTS.get(method_name)
-    event_phase = _PHASE_EVENT_NAMES[method_name]
     extra = request.extra_config
-    phase_done: dict[str, Any] = {}
-    with self._event_span(
-        event_phase,
+    with self._telemetry.track_worker_phase(
+        method_name,
         req_id=str(extra["req_id"]),
         policy_version=request.policy_version,
         round_index=int(extra["round_index"]),
         worker_id=wid,
         worker_role=self._destination_role,
-        done_attrs=phase_done,
-    ):
+    ) as phase_done:
       try:
         value = await asyncio.wait_for(
             handle.asubmit(method_name, request), timeout
@@ -1948,7 +1893,7 @@ class WeightSyncCoordinator:
     start_time = time.monotonic()
     round_committed = False
     try:
-      with self._otel.track_phase("total"):
+      with self._telemetry.track_phase("total"):
         result = await self._run_round(
             policy_version,
             extra_config,
@@ -2250,18 +2195,13 @@ class WeightSyncCoordinator:
           total_replicas=total_replicas,
       )
       ctx.metrics = metrics
-      round_mode: otel_registry.WeightSyncRoundMode = (
-          "delta" if metrics.mode == "DELTA" else "full"
+      self._telemetry.record_round_breakdown(
+          round_mode="delta" if metrics.mode == "DELTA" else "full",
+          subphases_sec=metrics.to_otel_breakdown(),
+          reported_replicas=metrics.reported_replicas,
+          total_replicas=metrics.total_replicas,
+          round_done=round_done,
       )
-      breakdown_sec = metrics.to_otel_breakdown()
-      self._otel.record_breakdown(
-          round_mode=round_mode, subphases_sec=breakdown_sec
-      )
-      round_done["round_mode"] = round_mode
-      round_done["reported_replicas"] = metrics.reported_replicas
-      round_done["total_replicas"] = metrics.total_replicas
-      for subphase, sec in breakdown_sec.items():
-        round_done[f"{subphase}_s"] = sec
       logging.info("%s", metrics.format_log_line())
     except Exception:  # pylint: disable=broad-except
       # Telemetry must never fail a committed weight-sync round.
@@ -2281,7 +2221,7 @@ class WeightSyncCoordinator:
     """Quiesces destinations before weight overwrite; rolls back on failure."""
     # --- downtime starts here ---
     ctx.quiesce_attempted = True
-    with self._otel.track_phase("pre"):
+    with self._telemetry.track_phase("pre"):
       pre_failures = await self._phase_on_all(
           destinations, "pre_weight_sync", prepared_request, self._timeouts.pre
       )
@@ -2308,19 +2248,9 @@ class WeightSyncCoordinator:
     """Runs the blocking handler transfer in an executor thread."""
     ctx.state = RoundState.TRANSFERRING
     ctx.transfer_in_flight = True
-    transfer_done: dict[str, Any] = {}
     transfer_t0 = time.monotonic()
     try:
-      with (
-          self._otel.track_phase("transfer"),
-          self._event_span(
-              "transfer",
-              req_id=ctx.req_id,
-              policy_version=ctx.policy_version,
-              round_index=ctx.round_index,
-              done_attrs=transfer_done,
-          ),
-      ):
+      with self._telemetry.track_transfer(ctx) as transfer_done:
         ctx.transfer = await asyncio.wait_for(
             loop.run_in_executor(
                 None,
@@ -2399,7 +2329,7 @@ class WeightSyncCoordinator:
 
     # Protocol-only noop handlers move zero bytes even when metadata has shapes.
     if self._handler.mode != weight_sync.WeightSyncMode.NOOP:
-      self._otel.record_bytes(ctx.payload_bytes)
+      self._telemetry.record_bytes(ctx.payload_bytes)
 
     # When the transport guarantees transfer already delivered bytes into
     # destination memory (e.g. Raiden / Basic), overlap source staging release
@@ -2470,497 +2400,494 @@ class WeightSyncCoordinator:
     # registration and at the top of `finally:` guarantees exact-once recording
     # on failures/cancellations without including `release` latency.
     register_span = contextlib.ExitStack()
-    round_done: dict[str, Any] = {}
-    round_cm = self._event_span(
-        "round",
-        req_id=req_id,
-        policy_version=policy_version,
-        round_index=round_index,
-        extra_attrs={
-            "num_sources": len(sources),
-            "num_destinations": len(destinations),
-        },
-        done_attrs=round_done,
-    )
-    round_cm.__enter__()
-
-    try:
-      # Everything up to `pre` runs while the destinations are still serving:
-      # bind (a no-op on an already-bound worker), metadata collection, and
-      # registration cost no downtime. Failures here need no rollback either.
-      # The source goes first so `source_prepared` fires as early as it can.
+    with self._telemetry.track_round(
+        ctx,
+        num_sources=len(sources),
+        num_destinations=len(destinations),
+    ) as round_done:
       try:
+        # Everything up to `pre` runs while the destinations are still serving:
+        # bind (a no-op on an already-bound worker), metadata collection, and
+        # registration cost no downtime. Failures here need no rollback either.
+        # The source goes first so `source_prepared` fires as early as it can.
+        try:
 
-        async def _prepare_one_source(
-            wid: str, handle: remote_execution.ActorHandle
-        ) -> Any:
-          with self._event_span(
-              "prepare",
-              req_id=req_id,
-              policy_version=policy_version,
-              round_index=round_index,
-              worker_id=wid,
-              worker_role=self._source_role,
-          ):
-            return await asyncio.wait_for(
-                handle.asubmit("prepare_weight_sync", request),
-                self._timeouts.source_prepare,
-            )
-
-        # Metadata is collected exactly once and the same objects flow to both
-        # registration and the request. Collecting twice would hand the
-        # controller endpoints from a different rebind than the one staged.
-        with self._otel.track_phase("source_prepare"):
-          src_meta_lists = await asyncio.gather(
-              *[_prepare_one_source(wid, handle) for wid, handle in sources]
-          )
-          src_meta_by_source = [
-              tuple(weight_sync.dict_to_metadata(m) for m in per_source)
-              for per_source in src_meta_lists
-          ]
-          src_metadata = list(itertools.chain.from_iterable(src_meta_by_source))
-        if src_metadata and source_prepared is not None:
-          source_prepared.set()
-        register_span.enter_context(self._otel.track_phase("register"))
-        bind_kwargs = self._delta_bind_kwargs(src_metadata)
-        cached_targets, uncached_targets, delta_layers_sig = (
-            self._cache.partition_destinations(
-                destination_targets, bind_kwargs.get("delta_layers")
-            )
-        )
-        if cached_targets:
-          # Probe cached destinations before any quiesce or data-plane transfer
-          # so dead workers fail in PREPARING (unpoisoned, zero downtime) and
-          # silent in-place restarts re-bind/re-fetch fresh endpoints.
-          status_reports = await asyncio.gather(*[
-              asyncio.wait_for(
-                  handle.asubmit("get_weight_sync_status"),
-                  self._timeouts.status,
+          async def _prepare_one_source(
+              wid: str, handle: remote_execution.ActorHandle
+          ) -> Any:
+            with self._telemetry.track_worker_phase(
+                "prepare_weight_sync",
+                req_id=req_id,
+                policy_version=policy_version,
+                round_index=round_index,
+                worker_id=wid,
+                worker_role=self._source_role,
+            ):
+              return await asyncio.wait_for(
+                  handle.asubmit("prepare_weight_sync", request),
+                  self._timeouts.source_prepare,
               )
-              for _, handle in cached_targets
-          ])
-          reject_reset = (
-              ctx.delta is not None and ctx.delta.base_generation is not None
-          )
-          uncached_targets.extend(
-              self._cache.verify_cached_statuses(
-                  cached_targets,
-                  status_reports,
-                  reject_reset_for_delta=reject_reset,
+
+          # Metadata is collected exactly once and the same objects flow to both
+          # registration and the request. Collecting twice would hand the
+          # controller endpoints from a different rebind than the one staged.
+          with self._telemetry.track_phase("source_prepare"):
+            src_meta_lists = await asyncio.gather(
+                *[_prepare_one_source(wid, handle) for wid, handle in sources]
+            )
+            src_meta_by_source = [
+                tuple(weight_sync.dict_to_metadata(m) for m in per_source)
+                for per_source in src_meta_lists
+            ]
+            src_metadata = list(
+                itertools.chain.from_iterable(src_meta_by_source)
+            )
+          if src_metadata and source_prepared is not None:
+            source_prepared.set()
+          register_span.enter_context(self._telemetry.track_phase("register"))
+          bind_kwargs = self._delta_bind_kwargs(src_metadata)
+          cached_targets, uncached_targets, delta_layers_sig = (
+              self._cache.partition_destinations(
+                  destination_targets, bind_kwargs.get("delta_layers")
               )
           )
-        fetched_by_wid: dict[str, tuple[weight_sync.WorkUnitMetadata, ...]] = {}
-        if uncached_targets:
-          await asyncio.gather(*[
-              asyncio.wait_for(
-                  handle.asubmit("bind_weight_sync", **bind_kwargs),
-                  self._timeouts.bind,
+          if cached_targets:
+            # Probe cached destinations before any quiesce or data-plane
+            # transfer so dead workers fail in PREPARING (unpoisoned, zero
+            # downtime) and silent in-place restarts re-bind/re-fetch fresh
+            # endpoints.
+            status_reports = await asyncio.gather(*[
+                asyncio.wait_for(
+                    handle.asubmit("get_weight_sync_status"),
+                    self._timeouts.status,
+                )
+                for _, handle in cached_targets
+            ])
+            reject_reset = (
+                ctx.delta is not None and ctx.delta.base_generation is not None
+            )
+            uncached_targets.extend(
+                self._cache.verify_cached_statuses(
+                    cached_targets,
+                    status_reports,
+                    reject_reset_for_delta=reject_reset,
+                )
+            )
+          fetched_by_wid: dict[
+              str, tuple[weight_sync.WorkUnitMetadata, ...]
+          ] = {}
+          if uncached_targets:
+            await asyncio.gather(*[
+                asyncio.wait_for(
+                    handle.asubmit("bind_weight_sync", **bind_kwargs),
+                    self._timeouts.bind,
+                )
+                for _, handle in uncached_targets
+            ])
+            dst_meta_lists = await asyncio.gather(*[
+                asyncio.wait_for(
+                    handle.asubmit("get_weight_sync_metadata"),
+                    self._timeouts.metadata,
+                )
+                for _, handle in uncached_targets
+            ])
+            for (info, _), per_dest in zip(
+                uncached_targets, dst_meta_lists, strict=True
+            ):
+              fetched_by_wid[info.worker_id] = tuple(
+                  weight_sync.dict_to_metadata(m) for m in per_dest
               )
-              for _, handle in uncached_targets
-          ])
-          dst_meta_lists = await asyncio.gather(*[
-              asyncio.wait_for(
-                  handle.asubmit("get_weight_sync_metadata"),
-                  self._timeouts.metadata,
+        except asyncio.CancelledError:
+          raise
+        except Exception as e:  # pylint: disable=broad-except
+          logging.error("pre-quiesce setup failed: %s", e, exc_info=True)
+          ctx.failures.append(f"pre-quiesce setup: {e!r}")
+          raise ctx.to_error(
+              "bind/metadata/source-prepare failed before any destination was"
+              " quiesced; no rollback needed"
+          ) from e
+
+        dst_meta_by_dest = tuple(
+            self._cache.dst_metadata[info.worker_id].metadata
+            if info.worker_id in self._cache.dst_metadata
+            else fetched_by_wid[info.worker_id]
+            for info, _ in destination_targets
+        )
+        dst_metadata = list(itertools.chain.from_iterable(dst_meta_by_dest))
+        if not src_metadata or not dst_metadata:
+          ctx.failures.append(
+              f"metadata: {len(src_metadata)} source, {len(dst_metadata)}"
+              " destination unit(s)"
+          )
+          raise ctx.to_error("metadata collection returned an empty side")
+        ctx.source_units = tuple(m.unit for m in src_metadata)
+        ctx.destination_units = tuple(m.unit for m in dst_metadata)
+        # Diagnostics only (--v=1). Raiden partitions across units sharing a
+        # job_name and broadcasts across distinct ones, so these identities
+        # decide whether a replica gets a copy or a slice.
+        if logging.vlog_is_on(1):
+          for side, metas in (("src", src_metadata), ("dst", dst_metadata)):
+            for m in metas:
+              logging.vlog(
+                  1,
+                  "%s unit job_name=%r job_replica_id=%r shards=%d %s",
+                  side,
+                  m.unit.job_name,
+                  m.unit.job_replica_id,
+                  len(m.shards),
+                  list(m.shards),
               )
-              for _, handle in uncached_targets
-          ])
-          for (info, _), per_dest in zip(
-              uncached_targets, dst_meta_lists, strict=True
-          ):
-            fetched_by_wid[info.worker_id] = tuple(
-                weight_sync.dict_to_metadata(m) for m in per_dest
-            )
-      except asyncio.CancelledError:
-        raise
-      except Exception as e:  # pylint: disable=broad-except
-        logging.error("pre-quiesce setup failed: %s", e, exc_info=True)
-        ctx.failures.append(f"pre-quiesce setup: {e!r}")
-        raise ctx.to_error(
-            "bind/metadata/source-prepare failed before any destination was"
-            " quiesced; no rollback needed"
-        ) from e
+          # Unequal shard counts are normal -- each side is sized by its own
+          # topology. Correctness is the manifest preflight's job, below.
+          src_shards = sum(len(m.shards) for m in src_metadata)
+          for m in dst_metadata:
+            if src_shards and len(m.shards) != src_shards:
+              logging.vlog(
+                  1,
+                  "destination %r has %d shard(s) against the source's %d;"
+                  " expected whenever the two sides differ in topology.",
+                  m.unit.job_name,
+                  len(m.shards),
+                  src_shards,
+              )
 
-      dst_meta_by_dest = tuple(
-          self._cache.dst_metadata[info.worker_id].metadata
-          if info.worker_id in self._cache.dst_metadata
-          else fetched_by_wid[info.worker_id]
-          for info, _ in destination_targets
-      )
-      dst_metadata = list(itertools.chain.from_iterable(dst_meta_by_dest))
-      if not src_metadata or not dst_metadata:
-        ctx.failures.append(
-            f"metadata: {len(src_metadata)} source, {len(dst_metadata)}"
-            " destination unit(s)"
+        # Manifest preflight, before registration and before any downtime:
+        # the controller pairs variables by exact name and silently skips
+        # mismatches, so a bad wire name or shape must stop the round HERE --
+        # afterwards it degrades into a lost tensor under a green round.
+        src_manifest_sig, cached_payload_bytes = self._cache.lookup_preflight(
+            src_metadata,
+            destination_targets,
+            dst_meta_by_dest,
         )
-        raise ctx.to_error("metadata collection returned an empty side")
-      ctx.source_units = tuple(m.unit for m in src_metadata)
-      ctx.destination_units = tuple(m.unit for m in dst_metadata)
-      # Diagnostics only (--v=1). Raiden partitions across units sharing a
-      # job_name and broadcasts across distinct ones, so these identities decide
-      # whether a replica gets a copy or a slice.
-      if logging.vlog_is_on(1):
-        for side, metas in (("src", src_metadata), ("dst", dst_metadata)):
-          for m in metas:
-            logging.vlog(
-                1,
-                "%s unit job_name=%r job_replica_id=%r shards=%d %s",
-                side,
-                m.unit.job_name,
-                m.unit.job_replica_id,
-                len(m.shards),
-                list(m.shards),
-            )
-        # Unequal shard counts are normal -- each side is sized by its own
-        # topology. Correctness is the manifest preflight's job, below.
-        src_shards = sum(len(m.shards) for m in src_metadata)
-        for m in dst_metadata:
-          if src_shards and len(m.shards) != src_shards:
-            logging.vlog(
-                1,
-                "destination %r has %d shard(s) against the source's %d;"
-                " expected whenever the two sides differ in topology.",
-                m.unit.job_name,
-                len(m.shards),
-                src_shards,
-            )
-
-      # Manifest preflight, before registration and before any downtime:
-      # the controller pairs variables by exact name and silently skips
-      # mismatches, so a bad wire name or shape must stop the round HERE --
-      # afterwards it degrades into a lost tensor under a green round.
-      src_manifest_sig, cached_payload_bytes = self._cache.lookup_preflight(
-          src_metadata,
-          destination_targets,
-          dst_meta_by_dest,
-      )
-      if cached_payload_bytes is not None:
-        preflight_problems: list[str] = []
-        ctx.payload_bytes = cached_payload_bytes
-      else:
-        preflight_problems, ctx.payload_bytes = _manifest_mismatches(
-            src_metadata, dst_metadata
-        )
-      if preflight_problems:
-        ctx.failures.extend(preflight_problems)
-        src_names = sorted(
-            v.name
-            for v in itertools.chain.from_iterable(
-                m.variables for m in src_metadata
-            )
-        )
-        dst_names = sorted(
-            v.name
-            for v in itertools.chain.from_iterable(
-                m.variables for m in dst_metadata
-            )
-        )
-        logging.error(
-            "manifest preflight failed: %d source var(s), %d destination"
-            " var(s), %d problem(s)\n"
-            "  source sample:\n    %s\n"
-            "  destination sample:\n    %s\n"
-            "  problems (first 20):\n    %s",
-            len(src_names),
-            len(dst_names),
-            len(preflight_problems),
-            "\n    ".join(src_names[:8]),
-            "\n    ".join(dst_names[:8]),
-            "\n    ".join(preflight_problems[:20]),
-        )
-        raise ctx.to_error(
-            "manifest preflight failed before any destination was quiesced;"
-            f" no rollback needed ({len(preflight_problems)} problems, first:"
-            f" {preflight_problems[0]})"
-        )
-
-      if not self._auto_h2d:
-        h2h_problems = _auto_h2d_mismatches(dst_metadata)
-        if h2h_problems:
-          ctx.failures.extend(h2h_problems)
+        if cached_payload_bytes is not None:
+          preflight_problems: list[str] = []
+          ctx.payload_bytes = cached_payload_bytes
+        else:
+          preflight_problems, ctx.payload_bytes = _manifest_mismatches(
+              src_metadata, dst_metadata
+          )
+        if preflight_problems:
+          ctx.failures.extend(preflight_problems)
+          src_names = sorted(
+              v.name
+              for v in itertools.chain.from_iterable(
+                  m.variables for m in src_metadata
+              )
+          )
+          dst_names = sorted(
+              v.name
+              for v in itertools.chain.from_iterable(
+                  m.variables for m in dst_metadata
+              )
+          )
           logging.error(
-              "auto_h2d=False preflight failed: %d problem(s)\n    %s",
-              len(h2h_problems),
-              "\n    ".join(h2h_problems[:20]),
+              "manifest preflight failed: %d source var(s), %d destination"
+              " var(s), %d problem(s)\n"
+              "  source sample:\n    %s\n"
+              "  destination sample:\n    %s\n"
+              "  problems (first 20):\n    %s",
+              len(src_names),
+              len(dst_names),
+              len(preflight_problems),
+              "\n    ".join(src_names[:8]),
+              "\n    ".join(dst_names[:8]),
+              "\n    ".join(preflight_problems[:20]),
           )
           raise ctx.to_error(
-              "auto_h2d=False preflight failed before any destination was"
-              f" quiesced; no rollback needed ({len(h2h_problems)} problems,"
-              f" first: {h2h_problems[0]})"
+              "manifest preflight failed before any destination was quiesced;"
+              f" no rollback needed ({len(preflight_problems)} problems, first:"
+              f" {preflight_problems[0]})"
           )
 
-      self._cache.record_verified_destinations(
-          destination_targets,
-          dst_meta_by_dest,
-          delta_layers_sig,
-          src_manifest_sig,
-          ctx.payload_bytes,
-      )
+        if not self._auto_h2d:
+          h2h_problems = _auto_h2d_mismatches(dst_metadata)
+          if h2h_problems:
+            ctx.failures.extend(h2h_problems)
+            logging.error(
+                "auto_h2d=False preflight failed: %d problem(s)\n    %s",
+                len(h2h_problems),
+                "\n    ".join(h2h_problems[:20]),
+            )
+            raise ctx.to_error(
+                "auto_h2d=False preflight failed before any destination was"
+                f" quiesced; no rollback needed ({len(h2h_problems)} problems,"
+                f" first: {h2h_problems[0]})"
+            )
 
-      src_metadata, dst_meta_by_dest, extra_config = self._apply_delta_round(
-          ctx,
-          src_meta_by_source,
-          destination_targets,
-          dst_meta_by_dest,
-          extra_config,
-      )
-
-      loop = asyncio.get_running_loop()
-      to_register, pending_dests = self._cache.select_registrations(
-          src_metadata,
-          destination_targets,
-          dst_meta_by_dest,
-      )
-      await self._execute_registrations(ctx, to_register, pending_dests, loop)
-      register_span.close()
-
-      prepared_request = self.build_request(
-          policy_version,
-          req_id=req_id,
-          uuid=uuid,
-          round_index=round_index,
-          source_metadata=tuple(src_metadata),
-          min_retained_policy_version=min_retained_policy_version,
-          **extra_config,
-      )
-
-      if not self._auto_h2d:
-        # Destinations confirmed auto_h2d=False above, so H2H transfer lands in
-        # host staging DRAM while rollouts keep serving; downtime starts only
-        # at pre_weight_sync right before H2D.
-        await self._run_transfer_phase(
-            ctx, sources, destinations, prepared_request, loop
-        )
-        await self._run_pre_phase(ctx, destinations, prepared_request)
-      else:
-        await self._run_pre_phase(ctx, destinations, prepared_request)
-        await self._run_transfer_phase(
-            ctx, sources, destinations, prepared_request, loop
+        self._cache.record_verified_destinations(
+            destination_targets,
+            dst_meta_by_dest,
+            delta_layers_sig,
+            src_manifest_sig,
+            ctx.payload_bytes,
         )
 
-      ctx.state = RoundState.H2D_IN_PROGRESS
-      with self._otel.track_phase("h2d"):
-        h2d_values, h2d_failures = await self._phase_values_and_failures(
-            destinations, "weight_sync", prepared_request, self._timeouts.h2d
+        src_metadata, dst_meta_by_dest, extra_config = self._apply_delta_round(
+            ctx,
+            src_meta_by_source,
+            destination_targets,
+            dst_meta_by_dest,
+            extra_config,
         )
-      if h2d_failures:
-        # Staging-only H2D means the serving copy is untouched everywhere,
-        # so rolling all destinations back is safe even though some finished.
-        ctx.failures += h2d_failures
-        ctx.state = await self._rollback(
-            destinations, prepared_request, ctx.failures
-        )
-        self._poison_if_needed(ctx)
-        await self._record_workers(
-            ctx, destinations, prepared_request, "weight_sync failed"
-        )
-        raise ctx.to_error("weight_sync (H2D) failed")
 
-      ctx.state = RoundState.PENDING_COMMIT
-      with self._otel.track_phase("post"):
-        post_results = await self._phase_results(
-            destinations,
-            "post_weight_sync",
-            prepared_request,
-            self._timeouts.post,
+        loop = asyncio.get_running_loop()
+        to_register, pending_dests = self._cache.select_registrations(
+            src_metadata,
+            destination_targets,
+            dst_meta_by_dest,
         )
-      failed_posts = [(d, e) for d, _, e in post_results if e is not None]
-      if failed_posts:
-        ctx.state = await self._resolve_post_failures(
-            destinations,
-            failed_posts,
-            prepared_request,
-            ctx.failures,
-            ctx.worker_reports,
+        await self._execute_registrations(ctx, to_register, pending_dests, loop)
+        register_span.close()
+
+        prepared_request = self.build_request(
+            policy_version,
+            req_id=req_id,
+            uuid=uuid,
+            round_index=round_index,
+            source_metadata=tuple(src_metadata),
+            min_retained_policy_version=min_retained_policy_version,
+            **extra_config,
         )
-        if ctx.state is not RoundState.COMMITTED:
+
+        if not self._auto_h2d:
+          # Destinations confirmed auto_h2d=False above, so H2H transfer lands
+          # in host staging DRAM while rollouts keep serving; downtime starts
+          # only at pre_weight_sync right before H2D.
+          await self._run_transfer_phase(
+              ctx, sources, destinations, prepared_request, loop
+          )
+          await self._run_pre_phase(ctx, destinations, prepared_request)
+        else:
+          await self._run_pre_phase(ctx, destinations, prepared_request)
+          await self._run_transfer_phase(
+              ctx, sources, destinations, prepared_request, loop
+          )
+
+        ctx.state = RoundState.H2D_IN_PROGRESS
+        with self._telemetry.track_phase("h2d"):
+          h2d_values, h2d_failures = await self._phase_values_and_failures(
+              destinations, "weight_sync", prepared_request, self._timeouts.h2d
+          )
+        if h2d_failures:
+          # Staging-only H2D means the serving copy is untouched everywhere,
+          # so rolling all destinations back is safe even though some finished.
+          ctx.failures += h2d_failures
+          ctx.state = await self._rollback(
+              destinations, prepared_request, ctx.failures
+          )
           self._poison_if_needed(ctx)
           await self._record_workers(
-              ctx, destinations, prepared_request, "post_weight_sync failed"
+              ctx, destinations, prepared_request, "weight_sync failed"
           )
-          raise ctx.to_error(
-              "post_weight_sync did not commit everywhere; see workers"
+          raise ctx.to_error("weight_sync (H2D) failed")
+
+        ctx.state = RoundState.PENDING_COMMIT
+        with self._telemetry.track_phase("post"):
+          post_results = await self._phase_results(
+              destinations,
+              "post_weight_sync",
+              prepared_request,
+              self._timeouts.post,
           )
-
-      ctx.state = RoundState.COMMITTED
-      self._last_committed_version = policy_version
-      self._confirm_delta_round(ctx)
-      self._cache.mark_committed(req_id, uuid)
-      for wid, handle in destinations:
-        ctx.worker_reports.setdefault(
-            wid,
-            WorkerRoundReport(worker_id=wid, phase="committed", handle=handle),
-        )
-      self._record_round_metrics(
-          ctx,
-          round_done=round_done,
-          round_start_time=round_start_time,
-          src_metadata=src_metadata,
-          h2d_values=h2d_values,
-          total_replicas=len(destinations),
-      )
-      return ctx.to_result()
-
-    except asyncio.CancelledError:
-      # The caller's task got cancelled mid-round.
-      if ctx.transfer_in_flight:
-        # The cancel landed while the blocking transfer may still be running
-        # in its executor thread, which cancellation cannot reach. This is
-        # the timeout case with a different trigger: aborting destinations or
-        # releasing source staging could destroy memory the live transfer is
-        # using, so neither happens and the coordinator poisons itself.
-        ctx.failures.append(
-            "cancelled during transfer; the executor thread may still be"
-            " writing"
-        )
-        ctx.state = RoundState.UNKNOWN_TRANSFER_STATE
-        ctx.release_source = False
-        self._poison_if_needed(ctx)
-        logging.error(
-            "round %d cancelled during transfer: destinations NOT aborted,"
-            " source staging NOT released; coordinator poisoned",
-            round_index,
-        )
-        raise
-      # Quiesced destinations must not be stranded unserving; the recovery is
-      # shielded from the cancellation so it actually runs.
-      if (
-          ctx.quiesce_attempted
-          and prepared_request is not None
-          and ctx.state not in (RoundState.UNKNOWN_TRANSFER_STATE,)
-      ):
-        if ctx.state is RoundState.PENDING_COMMIT:
-          # Post RPCs were in flight: some workers may already have
-          # published. A blanket rollback would no-op on those (abort after
-          # commit protects the publish) while unwinding the rest -- a
-          # mixed-version fleet with nobody told. Sort by each worker's own
-          # report, abort only the unpublished, and poison if the fleet
-          # ended up split.
-          async def recover_pending_commit() -> None:
-            # The SAME classification as _resolve_post_failures, for the
-            # same reason: `_worker_phase` returns None both for
-            # "unreachable" and "on a different round", and nothing can be
-            # inferred from None -- including that the worker did NOT
-            # publish. Aborting it could roll back a publish that happened.
-            # Only a positively confirmed quiesced-and-unpublished worker
-            # is an abort candidate, on this path like every other.
-            committed_ws: list[_Participant] = []
-            recovered_ws: list[_Participant] = []
-            abortable: list[_Participant] = []
-            unknown_ws: list[_Participant] = []
-            for destination in destinations:
-              phase = await self._worker_phase(destination, prepared_request)
-              if phase == "committed":
-                committed_ws.append(destination)
-              elif phase == "aborted":
-                recovered_ws.append(destination)  # already rolled back
-              elif phase in ("prepared", "h2d_done"):
-                abortable.append(destination)
-              else:
-                unknown_ws.append(destination)
-            for wid, _ in unknown_ws:
-              ctx.failures.append(
-                  f"{wid}: state unknown at"
-                  " cancellation; not aborted (an abort could roll back a"
-                  " publish that happened)"
-              )
-            abort_failures: list[str] = []
-            if abortable and not committed_ws and not unknown_ws:
-              # Uniform rollback is allowed only when the round PROVABLY
-              # published nowhere. With a commit present, aborting an
-              # h2d_done worker would reopen it serving the old policy next
-              # to workers serving the new one -- the normal path refuses
-              # exactly that (it leaves the worker quiesced with
-              # needs_restart), and cancellation is no license for it. With
-              # an unknown present, the unknown may BE a commit.
-              abort_failures = await self._abort_all(
-                  abortable, prepared_request
-              )
-              ctx.failures.extend(abort_failures)
-              # A clean abort RPC includes the no-op-on-committed case (a
-              # post that finished between classification and the abort), so
-              # the reports are re-read: without this, an actually-committed
-              # fleet would end unrecorded and unpoisoned.
-              recheck = await asyncio.gather(
-                  *[self._worker_phase(d, prepared_request) for d in abortable]
-              )
-              rechecked = list(zip(abortable, recheck))
-              abortable = []
-              for destination, phase in rechecked:
-                wid = destination[0]
-                if phase == "committed":
-                  committed_ws.append(destination)
-                  ctx.failures.append(
-                      f"{wid}: abort returned cleanly"
-                      " but the worker reports committed; the publish"
-                      " stands and was NOT rolled back"
-                  )
-                elif phase == "aborted":
-                  recovered_ws.append(destination)
-                else:
-                  unknown_ws.append(destination)
-                  ctx.failures.append(
-                      f"{wid}: rollback unconfirmed"
-                      " after a clean abort; the worker reports"
-                      f" {phase or 'unknown'!r}"
-                  )
-            elif abortable:
-              for wid, _ in abortable:
-                ctx.failures.append(
-                    f"{wid}: left quiesced, not aborted:"
-                    " the round has a commit or an unknown elsewhere, and"
-                    " reopening this worker on the old policy would serve"
-                    " mixed versions"
-                )
-            not_committed = abortable + recovered_ws + unknown_ws
-            # Same precedence as the normal path: an unknown worker outranks
-            # a version split, because "unknown" already contains the
-            # possibility of one and nothing about the fleet can be stated
-            # until that worker is recovered.
-            if unknown_ws or abort_failures:
-              ctx.state = RoundState.FAILED_NEEDS_RESTART
-            elif committed_ws and not_committed:
-              ctx.state = RoundState.PARTIALLY_COMMITTED
-              logging.error(
-                  "round %d cancelled during post: %d worker(s) committed,"
-                  " %d did not; fleet holds mixed versions",
-                  round_index,
-                  len(committed_ws),
-                  len(not_committed),
-              )
-            elif committed_ws:
-              # Everyone published: the cancel lost the result, not the
-              # round. Record the version so the next round's regression
-              # guard stays truthful.
-              self._last_committed_version = policy_version
-            else:
-              ctx.state = RoundState.ABORTED
+        failed_posts = [(d, e) for d, _, e in post_results if e is not None]
+        if failed_posts:
+          ctx.state = await self._resolve_post_failures(
+              destinations,
+              failed_posts,
+              prepared_request,
+              ctx.failures,
+              ctx.worker_reports,
+          )
+          if ctx.state is not RoundState.COMMITTED:
             self._poison_if_needed(ctx)
+            await self._record_workers(
+                ctx, destinations, prepared_request, "post_weight_sync failed"
+            )
+            raise ctx.to_error(
+                "post_weight_sync did not commit everywhere; see workers"
+            )
 
-          await asyncio.shield(recover_pending_commit())
-        else:
-          logging.warning(
-              "round %d cancelled mid-flight; rolling destinations back",
+        ctx.state = RoundState.COMMITTED
+        self._last_committed_version = policy_version
+        self._confirm_delta_round(ctx)
+        self._cache.mark_committed(req_id, uuid)
+        for wid, handle in destinations:
+          ctx.worker_reports.setdefault(
+              wid,
+              WorkerRoundReport(
+                  worker_id=wid, phase="committed", handle=handle
+              ),
+          )
+        self._record_round_metrics(
+            ctx,
+            round_done=round_done,
+            round_start_time=round_start_time,
+            src_metadata=src_metadata,
+            h2d_values=h2d_values,
+            total_replicas=len(destinations),
+        )
+        return ctx.to_result()
+
+      except asyncio.CancelledError:
+        # The caller's task got cancelled mid-round.
+        if ctx.transfer_in_flight:
+          # The cancel landed while the blocking transfer may still be running
+          # in its executor thread, which cancellation cannot reach. This is
+          # the timeout case with a different trigger: aborting destinations or
+          # releasing source staging could destroy memory the live transfer is
+          # using, so neither happens and the coordinator poisons itself.
+          ctx.failures.append(
+              "cancelled during transfer; the executor thread may still be"
+              " writing"
+          )
+          ctx.state = RoundState.UNKNOWN_TRANSFER_STATE
+          ctx.release_source = False
+          self._poison_if_needed(ctx)
+          logging.error(
+              "round %d cancelled during transfer: destinations NOT aborted,"
+              " source staging NOT released; coordinator poisoned",
               round_index,
           )
-          abort_failures = await asyncio.shield(
-              self._abort_all(destinations, prepared_request)
-          )
-          if abort_failures:
-            # A dropped rollback failure would leave poisoned=None over a
-            # worker that may be stuck unserving.
-            ctx.failures.extend(abort_failures)
-            ctx.state = RoundState.FAILED_NEEDS_RESTART
-            self._poison_if_needed(ctx)
-            logging.error(
-                "cancelled-round rollback incomplete: %s", abort_failures
-            )
+          raise
+        # Quiesced destinations must not be stranded unserving; the recovery is
+        # shielded from the cancellation so it actually runs.
+        if (
+            ctx.quiesce_attempted
+            and prepared_request is not None
+            and ctx.state not in (RoundState.UNKNOWN_TRANSFER_STATE,)
+        ):
+          if ctx.state is RoundState.PENDING_COMMIT:
+            # Post RPCs were in flight: some workers may already have
+            # published. A blanket rollback would no-op on those (abort after
+            # commit protects the publish) while unwinding the rest -- a
+            # mixed-version fleet with nobody told. Sort by each worker's own
+            # report, abort only the unpublished, and poison if the fleet
+            # ended up split.
+            async def recover_pending_commit() -> None:
+              # The SAME classification as _resolve_post_failures, for the
+              # same reason: `_worker_phase` returns None both for
+              # "unreachable" and "on a different round", and nothing can be
+              # inferred from None -- including that the worker did NOT
+              # publish. Aborting it could roll back a publish that happened.
+              # Only a positively confirmed quiesced-and-unpublished worker
+              # is an abort candidate, on this path like every other.
+              committed_ws: list[_Participant] = []
+              recovered_ws: list[_Participant] = []
+              abortable: list[_Participant] = []
+              unknown_ws: list[_Participant] = []
+              for destination in destinations:
+                phase = await self._worker_phase(destination, prepared_request)
+                if phase == "committed":
+                  committed_ws.append(destination)
+                elif phase == "aborted":
+                  recovered_ws.append(destination)  # already rolled back
+                elif phase in ("prepared", "h2d_done"):
+                  abortable.append(destination)
+                else:
+                  unknown_ws.append(destination)
+              for wid, _ in unknown_ws:
+                ctx.failures.append(
+                    f"{wid}: state unknown at"
+                    " cancellation; not aborted (an abort could roll back a"
+                    " publish that happened)"
+                )
+              abort_failures: list[str] = []
+              if abortable and not committed_ws and not unknown_ws:
+                # Uniform rollback is allowed only when the round PROVABLY
+                # published nowhere. With a commit present, aborting an
+                # h2d_done worker would reopen it serving the old policy next
+                # to workers serving the new one -- the normal path refuses
+                # exactly that (it leaves the worker quiesced with
+                # needs_restart), and cancellation is no license for it. With
+                # an unknown present, the unknown may BE a commit.
+                abort_failures = await self._abort_all(
+                    abortable, prepared_request
+                )
+                ctx.failures.extend(abort_failures)
+                # A clean abort RPC includes the no-op-on-committed case (a
+                # post that finished between classification and the abort), so
+                # the reports are re-read: without this, an actually-committed
+                # fleet would end unrecorded and unpoisoned.
+                recheck = await asyncio.gather(*[
+                    self._worker_phase(d, prepared_request) for d in abortable
+                ])
+                rechecked = list(zip(abortable, recheck))
+                abortable = []
+                for destination, phase in rechecked:
+                  wid = destination[0]
+                  if phase == "committed":
+                    committed_ws.append(destination)
+                    ctx.failures.append(
+                        f"{wid}: abort returned cleanly"
+                        " but the worker reports committed; the publish"
+                        " stands and was NOT rolled back"
+                    )
+                  elif phase == "aborted":
+                    recovered_ws.append(destination)
+                  else:
+                    unknown_ws.append(destination)
+                    ctx.failures.append(
+                        f"{wid}: rollback unconfirmed"
+                        " after a clean abort; the worker reports"
+                        f" {phase or 'unknown'!r}"
+                    )
+              elif abortable:
+                for wid, _ in abortable:
+                  ctx.failures.append(
+                      f"{wid}: left quiesced, not aborted:"
+                      " the round has a commit or an unknown elsewhere, and"
+                      " reopening this worker on the old policy would serve"
+                      " mixed versions"
+                  )
+              not_committed = abortable + recovered_ws + unknown_ws
+              # Same precedence as the normal path: an unknown worker outranks
+              # a version split, because "unknown" already contains the
+              # possibility of one and nothing about the fleet can be stated
+              # until that worker is recovered.
+              if unknown_ws or abort_failures:
+                ctx.state = RoundState.FAILED_NEEDS_RESTART
+              elif committed_ws and not_committed:
+                ctx.state = RoundState.PARTIALLY_COMMITTED
+                logging.error(
+                    "round %d cancelled during post: %d worker(s) committed,"
+                    " %d did not; fleet holds mixed versions",
+                    round_index,
+                    len(committed_ws),
+                    len(not_committed),
+                )
+              elif committed_ws:
+                # Everyone published: the cancel lost the result, not the
+                # round. Record the version so the next round's regression
+                # guard stays truthful.
+                self._last_committed_version = policy_version
+              else:
+                ctx.state = RoundState.ABORTED
+              self._poison_if_needed(ctx)
+
+            await asyncio.shield(recover_pending_commit())
           else:
-            ctx.state = RoundState.ABORTED
-      raise
-    finally:
-      register_span.close()
-      try:
+            logging.warning(
+                "round %d cancelled mid-flight; rolling destinations back",
+                round_index,
+            )
+            abort_failures = await asyncio.shield(
+                self._abort_all(destinations, prepared_request)
+            )
+            if abort_failures:
+              # A dropped rollback failure would leave poisoned=None over a
+              # worker that may be stuck unserving.
+              ctx.failures.extend(abort_failures)
+              ctx.state = RoundState.FAILED_NEEDS_RESTART
+              self._poison_if_needed(ctx)
+              logging.error(
+                  "cancelled-round rollback incomplete: %s", abort_failures
+              )
+            else:
+              ctx.state = RoundState.ABORTED
+        raise
+      finally:
+        register_span.close()
         if ctx.release_source:
           await self._release_sources(
               sources,
@@ -2976,12 +2903,6 @@ class WeightSyncCoordinator:
               " transfer may still be reading it",
               round_index,
           )
-      finally:
-        round_done["state"] = ctx.state.value
-        round_done["ok"] = ctx.state is RoundState.COMMITTED
-        # Pass (None, None, None) intentionally so OtelEventLogger.span() still
-        # merges round_done["state"] when the round exits via an exception.
-        round_cm.__exit__(None, None, None)
 
   async def _release_one_source(
       self,
@@ -2994,8 +2915,8 @@ class WeightSyncCoordinator:
       round_index: int,
   ) -> None:
     """Releases staged weights on one source worker with bounded retries."""
-    with self._event_span(
-        "release",
+    with self._telemetry.track_worker_phase(
+        "release_weight_sync",
         req_id=req_id,
         policy_version=policy_version,
         round_index=round_index,
@@ -3040,7 +2961,7 @@ class WeightSyncCoordinator:
       round_index: int,
   ) -> list[BaseException | None]:
     """Runs source releases under truthful OTel `release` phase timing."""
-    with self._otel.track_phase("release"):
+    with self._telemetry.track_phase("release"):
       return await asyncio.gather(
           *[
               self._release_one_source(
