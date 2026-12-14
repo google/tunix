@@ -68,9 +68,7 @@ new_modules = {
     'common': 'tunix.rl.common',
     'reshard': 'tunix.utils.reshard',
     'function_registry': 'tunix.rl.algo.function_registry',
-    'advantages': 'tunix.rl.algo.advantages',
     'algorithm_config': 'tunix.rl.algo.algorithm_config',
-    'reward_manager': 'tunix.rl.algo.reward_manager',
     'algo_core': 'tunix.rl.algo.algo_core',
 }
 assert set(new_modules) == rl_pkg._SHIMMED_SUBMODULES, rl_pkg._SHIMMED_SUBMODULES
@@ -121,11 +119,6 @@ _SHIMS: tuple[_Shim, ...] = (
         attr='reshard_pytree',
     ),
     _Shim(
-        old='tunix.rl.advantages',
-        new='tunix.rl.algo.advantages',
-        attr='compute_rloo_advantages',
-    ),
-    _Shim(
         old='tunix.rl.algorithm_config',
         new='tunix.rl.algo.algorithm_config',
         attr='AlgorithmConfig',
@@ -139,16 +132,6 @@ _SHIMS: tuple[_Shim, ...] = (
         old='tunix.rl.function_registry',
         new='tunix.rl.algo.function_registry',
         attr='FunctionRegistry',
-    ),
-    _Shim(
-        old='tunix.rl.reward_manager',
-        new='tunix.rl.algo.reward_manager',
-        attr='SequenceRewardManager',
-    ),
-    _Shim(
-        old='tunix.rl.queue.data_queue',
-        new='tunix.rl.infra.queue.data_queue',
-        attr='SimpleDataQueue',
     ),
     _Shim(
         old='tunix.rl.agentic.trajectory.trajectory_collect_engine',
