@@ -330,7 +330,7 @@ class TitoTokenStream:
     self._validate_plan_freshness(plan)
     echo_arr = packing.as_token_ids(echoed_prompt_tokens)
     prompt_len = _validate_int_bound(
-        echoed_prompt_length, name="echoed_prompt_length", min_value=0
+        echoed_prompt_length, name="echoed_prompt_length", min_value=1
     )
     if prompt_len > echo_arr.size:
       raise ValueError(

@@ -36,6 +36,7 @@ from tunix.trajectory import base_store as store
 from tunix.trajectory import converter as converter_lib
 
 EPISODE_EVENT_COMPONENT = "worker.rollout.episode"
+_FAILED_FINISH_REASONS = frozenset({"abort", "error"})
 
 
 def _build_prompt(chat_parser: Any, chat_completions: Any) -> Any:
@@ -275,7 +276,11 @@ class EpisodeRunner:
             "turn": turn_idx,
             "policy_version": started_policy_version,
             "duration_s": round(sample_dt, 6),
-            "ok": sample_res is not None and sample_res.error is None,
+            "ok": (
+                sample_res is not None
+                and not sample_res.error
+                and sample_res.finish_reason not in _FAILED_FINISH_REASONS
+            ),
         }
         if sample_res is not None:
           done_attrs["completion_tokens"] = len(sample_res.token_ids)
@@ -323,6 +328,16 @@ class EpisodeRunner:
           lineage_ctx=lineage_ctx,
           turn_idx=turn_idx,
       )
+      if res.error:
+        raise RuntimeError(
+            f"Sampler failed at turn {turn_idx} for {self.traj_id}"
+            f" ({res.error.error_type}): {res.error.message}"
+        )
+      if res.finish_reason in _FAILED_FINISH_REASONS:
+        raise RuntimeError(
+            f"Sampler terminated at turn {turn_idx} for {self.traj_id}"
+            f" with finish_reason={res.finish_reason!r}."
+        )
       text = res.text
       tokens = res.token_ids
       logprobs = res.logprobs

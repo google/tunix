@@ -568,6 +568,179 @@ class EpisodeRunnerTest(absltest.TestCase):
     self.assertStartsWith(sent_key, "traj_err#")
     self.assertEqual(sampler.released_routes, [sent_key])
 
+  def test_run_episode_fails_on_sampler_error_response(self):
+    class _ErrorSampler(sampler_lib.Sampler):
+
+      def __init__(self):
+        self.sampled_requests = []
+        self.released_routes = []
+
+      def release_route(self, route_key: str) -> None:
+        self.released_routes.append(route_key)
+
+      async def sample(self, req):
+        self.sampled_requests.append(req)
+        return sampler_lib.SamplingResponse(
+            request_id=req.request_id,
+            text="partial",
+            token_ids=np.array([10], dtype=np.int32),
+            prompt_token_ids=np.zeros(0, dtype=np.int32),
+            finish_reason="stop",
+            error=datatypes.ErrorInfo(
+                error_type="EngineShutdown",
+                message="sampler worker terminated",
+                retryable=False,
+            ),
+        )
+
+    sampler = _ErrorSampler()
+    agent = model_agent.ModelAgent("sys")
+    engine = episode_runner.EpisodeRunner(
+        traj_id="traj_res_err",
+        request=datatypes.RolloutRequest(
+            prompt="2+2", prompt_id="p_res_err", max_turns=2
+        ),
+        sampler=sampler,
+        env_client=_MultiStepEnv(
+            task={"question": "2+2", "answer": "4"}, max_steps=2
+        ),
+        agent=agent,
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(episode_timeout=10.0),
+    )
+    with self.assertRaisesRegex(
+        RuntimeError, r"EngineShutdown.*sampler worker terminated"
+    ):
+      asyncio.run(engine.run_episode())
+    self.assertLen(sampler.sampled_requests, 1)
+    self.assertEqual(
+        agent.trajectory.status, datatypes.TrajectoryStatus.FAILED
+    )
+    self.assertEqual(
+        sampler.released_routes, [sampler.sampled_requests[0].route_key]
+    )
+
+  def test_run_episode_fails_on_aborted_or_error_finish_reason(self):
+    for finish_reason in ("abort", "error"):
+      for fail_turn in (0, 1):
+        with self.subTest(finish_reason=finish_reason, fail_turn=fail_turn):
+          class _AbortedTurnSampler(sampler_lib.Sampler):
+
+            def __init__(self, reason: str, target_turn: int):
+              self._reason = reason
+              self._target_turn = target_turn
+              self.sampled_requests = []
+              self.released_routes = []
+
+            def release_route(self, route_key: str) -> None:
+              self.released_routes.append(route_key)
+
+            async def sample(self, req):
+              turn = len(self.sampled_requests)
+              self.sampled_requests.append(req)
+              prompt_toks = (
+                  np.asarray(req.prompt, dtype=np.int32)
+                  if isinstance(req.prompt, np.ndarray)
+                  else np.array([1, 2], dtype=np.int32)
+              )
+              if turn == self._target_turn:
+                return sampler_lib.SamplingResponse(
+                    request_id=req.request_id,
+                    text="partial",
+                    token_ids=np.array([99], dtype=np.int32),
+                    prompt_token_ids=prompt_toks,
+                    logprobs=np.array([-0.5], dtype=np.float32),
+                    finish_reason=self._reason,
+                    error=None,
+                )
+              return sampler_lib.SamplingResponse(
+                  request_id=req.request_id,
+                  text="turn0_ok",
+                  token_ids=np.array([10, 11], dtype=np.int32),
+                  prompt_token_ids=prompt_toks,
+                  logprobs=np.array([-0.1, -0.2], dtype=np.float32),
+                  finish_reason="stop",
+              )
+
+          sampler = _AbortedTurnSampler(finish_reason, fail_turn)
+          agent = model_agent.ModelAgent("sys")
+          engine = episode_runner.EpisodeRunner(
+              traj_id=f"traj_{finish_reason}_t{fail_turn}",
+              request=datatypes.RolloutRequest(
+                  prompt="2+2",
+                  prompt_id="p_abort",
+                  max_turns=2,
+                  max_response_length=64,
+              ),
+              sampler=sampler,
+              env_client=_MultiStepEnv(
+                  task={"question": "2+2", "answer": "4"}, max_steps=2
+              ),
+              agent=agent,
+              tokenizer=_MockTokenizer(),
+              chat_parser=_RecordingParser(),
+              config=base_rollout.RolloutConfig(episode_timeout=10.0),
+          )
+          with self.assertRaisesRegex(
+              RuntimeError,
+              rf"turn {fail_turn}.*finish_reason='{finish_reason}'",
+          ):
+            asyncio.run(engine.run_episode())
+          self.assertLen(sampler.sampled_requests, fail_turn + 1)
+          self.assertEqual(
+              agent.trajectory.status, datatypes.TrajectoryStatus.FAILED
+          )
+          self.assertEqual(
+              sampler.released_routes,
+              [sampler.sampled_requests[0].route_key],
+          )
+
+  def test_run_episode_rejects_empty_turn0_prompt_token_ids(self):
+    class _EmptyTurn0PromptSampler(sampler_lib.Sampler):
+
+      def __init__(self):
+        self.calls = 0
+
+      async def sample(self, req):
+        self.calls += 1
+        return sampler_lib.SamplingResponse(
+            request_id=req.request_id,
+            text="answer",
+            token_ids=np.array([10, 11], dtype=np.int32),
+            prompt_token_ids=np.zeros(0, dtype=np.int32),
+            logprobs=np.array([-0.1, -0.2], dtype=np.float32),
+            finish_reason="stop",
+        )
+
+    sampler = _EmptyTurn0PromptSampler()
+    agent = model_agent.ModelAgent("sys")
+    engine = episode_runner.EpisodeRunner(
+        traj_id="traj_empty_p0",
+        request=datatypes.RolloutRequest(
+            prompt="2+2",
+            prompt_id="p_empty_p0",
+            max_turns=2,
+            max_response_length=64,
+        ),
+        sampler=sampler,
+        env_client=_MultiStepEnv(
+            task={"question": "2+2", "answer": "4"}, max_steps=2
+        ),
+        agent=agent,
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(episode_timeout=10.0),
+    )
+    with self.assertRaisesRegex(
+        ValueError, "echoed_prompt_length must be a positive int, got 0"
+    ):
+      asyncio.run(engine.run_episode())
+    self.assertEqual(sampler.calls, 1)
+    self.assertEqual(
+        agent.trajectory.status, datatypes.TrajectoryStatus.FAILED
+    )
+
 
 class _RecordingSampler:
 
@@ -2530,7 +2703,8 @@ class EpisodeRunnerOtelEventsTest(absltest.TestCase):
         config=base_rollout.RolloutConfig(),
         event_logger=self._make_event_logger(),
     )
-    asyncio.run(engine.run_episode())
+    with self.assertRaisesRegex(RuntimeError, "EmptyOutput"):
+      asyncio.run(engine.run_episode())
     sample_dones = [
         r.log_record
         for r in self.exporter.get_finished_logs()
@@ -2540,6 +2714,52 @@ class EpisodeRunnerOtelEventsTest(absltest.TestCase):
     self.assertLen(sample_dones, 1)
     self.assertIn("tunix.ok", sample_dones[0].attributes)
     self.assertFalse(sample_dones[0].attributes["tunix.ok"])
+
+  def test_run_episode_marks_sample_done_not_ok_on_abort_finish_reason(self):
+    class _AbortFinishSampler(sampler_lib.Sampler):
+
+      async def sample(self, req):
+        return sampler_lib.SamplingResponse(
+            request_id=getattr(req, "request_id", ""),
+            text="partial",
+            token_ids=np.array([42], dtype=np.int32),
+            prompt_token_ids=np.array([1, 2], dtype=np.int32),
+            finish_reason="abort",
+            error=None,
+        )
+
+    ctx = lineage.LineageContext(
+        tracking_id="traj_abort_resp",
+        parent_tracking_ids=["p_abort_resp"],
+    )
+    engine = episode_runner.EpisodeRunner(
+        traj_id="traj_abort_resp",
+        request=datatypes.RolloutRequest(
+            prompt="hello",
+            prompt_id="p_abort_resp",
+            max_turns=1,
+            metadata={"lineage": ctx},
+        ),
+        sampler=_AbortFinishSampler(),
+        env_client=self._make_single_turn_env(),
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(),
+        event_logger=self._make_event_logger(),
+    )
+    with self.assertRaisesRegex(RuntimeError, "finish_reason='abort'"):
+      asyncio.run(engine.run_episode())
+    sample_dones = [
+        r.log_record
+        for r in self.exporter.get_finished_logs()
+        if r.log_record.attributes["tunix.tracking_id"] == "traj_abort_resp"
+        and r.log_record.attributes["tunix.operation"] == "sample_done"
+    ]
+    self.assertLen(sample_dones, 1)
+    self.assertIn("tunix.ok", sample_dones[0].attributes)
+    self.assertFalse(sample_dones[0].attributes["tunix.ok"])
+    self.assertEqual(sample_dones[0].attributes["tunix.completion_tokens"], 1)
 
   def test_failing_processor_does_not_abort_episode_or_mask_errors(self):
     class _FailingProcessor(sdk_logs.LogRecordProcessor):
