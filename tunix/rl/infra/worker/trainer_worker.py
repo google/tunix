@@ -17,14 +17,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import dataclasses
 import enum
 import functools
 import threading
 import time
-from typing import Any, ContextManager, TYPE_CHECKING, cast
+from typing import Any, ContextManager, Protocol, TYPE_CHECKING, cast, runtime_checkable
 
 from absl import logging
 from flax import nnx
@@ -49,6 +49,19 @@ if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 WorkerState = datatypes.WorkerState
+
+
+@runtime_checkable
+class _RolloutMeshShapeAlignable(Protocol):
+  """Optional trainer hook for aligning converted weights to rollout sharding."""
+
+  def set_rollout_mesh_shapes(
+      self,
+      mesh_shapes: Mapping[str, Sequence[int]] | None,
+      *,
+      replicate_max_bytes: int = ...,
+  ) -> None:
+    ...
 
 
 def _as_metrics_buffer(
@@ -659,6 +672,35 @@ class TrainerWorker(abstract_worker.Worker):
     """Stores rollout target_state so trainer-side weight sync can convert."""
     self._ensure_ready().set_target_state(target_state)
     return self._response(target_state_configured=True)
+
+  @abstract_worker.offload_to_thread
+  def set_rollout_mesh_shapes(
+      self,
+      mesh_shapes: Mapping[str, Sequence[int]] | None,
+      *,
+      replicate_max_bytes: int | None = None,
+  ) -> datatypes.Response:
+    """Configures rollout weight mesh shapes for trainer-side ICI alignment."""
+    if replicate_max_bytes is not None and (
+        isinstance(replicate_max_bytes, bool)
+        or not isinstance(replicate_max_bytes, int)
+        or replicate_max_bytes < 0
+    ):
+      raise ValueError(
+          "replicate_max_bytes must be a non-negative int or None, got"
+          f" {replicate_max_bytes!r}."
+      )
+    trainer = self._ensure_ready()
+    if not isinstance(trainer, _RolloutMeshShapeAlignable):
+      return self._response(rollout_mesh_shapes_configured=False)
+    with self._weight_sync_lock:
+      if replicate_max_bytes is not None:
+        trainer.set_rollout_mesh_shapes(
+            mesh_shapes, replicate_max_bytes=replicate_max_bytes
+        )
+      else:
+        trainer.set_rollout_mesh_shapes(mesh_shapes)
+    return self._response(rollout_mesh_shapes_configured=True)
 
   @abstract_worker.offload_to_thread
   def fwd_bwd(self, request: datatypes.TrainRequest) -> datatypes.Response:

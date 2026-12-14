@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import logging
 import os
@@ -884,11 +884,23 @@ def create_maxtext_engine(
     tokenizer_pad_id: int = 0,
     wrap_with_tunix_adapter: bool = True,
     log_shapes: bool = True,
+    raiden_patch_capacity_fn: Callable[[str, Any], int] | None = None,
 ) -> Any:
   """Builds and initializes a MaxTextTrainingEngine within the given mesh."""
+  if raiden_patch_capacity_fn is not None and not callable(
+      raiden_patch_capacity_fn
+  ):
+    raise TypeError(
+        "raiden_patch_capacity_fn must be callable or None, got"
+        f" {type(raiden_patch_capacity_fn).__name__}."
+    )
   from flax.core.spmd import logical_axis_rules  # pylint: disable=g-import-not-at-top
 
   _, maxtext_engine, _ = maxtext_modules()
+
+  engine_kwargs: dict[str, Any] = {}
+  if raiden_patch_capacity_fn is not None:
+    engine_kwargs["raiden_patch_capacity_fn"] = raiden_patch_capacity_fn
 
   with mesh, logical_axis_rules(maxtext_config.logical_axis_rules):
     engine = maxtext_engine.MaxTextTrainingEngine(
@@ -896,6 +908,7 @@ def create_maxtext_engine(
         mesh=mesh,
         wrap_with_tunix_adapter=wrap_with_tunix_adapter,
         tokenizer_pad_id=tokenizer_pad_id,
+        **engine_kwargs,
     )
 
   # TODO(tunix-dev): [legacy-maxtext-a2cf3bc8b] Remove once legacy pinned

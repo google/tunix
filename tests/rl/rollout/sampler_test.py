@@ -14,6 +14,7 @@
 
 """Tests for Sampler requests and responses in rollout/sampler.py."""
 
+import asyncio
 import importlib
 import sys
 from unittest import mock
@@ -575,6 +576,7 @@ class SamplerTest(parameterized.TestCase):
     self.assertIs(sampler.supports_stop_strings, False)
     self.assertIs(sampler.supports_sampling_overrides, False)
     self.assertIs(sampler.routed_experts_excludes_last_token, False)
+    self.assertIsNone(asyncio.run(sampler.get_weight_mesh_shapes()))
 
 
 if __name__ == "__main__":

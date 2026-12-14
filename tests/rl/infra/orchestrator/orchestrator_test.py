@@ -315,6 +315,82 @@ class ClusterOrchestratorTest(absltest.TestCase):
     self.assertIsNotNone(deferred_coord)
     self.assertFalse(deferred_coord.auto_h2d)
 
+  def test_create_engine_forwards_weight_sync_delta_and_sharding_alignment(
+      self,
+  ):
+    default_orch = orchestrator.ClusterOrchestrator(
+        registry=worker_registry.WorkerRegistry(),
+        weight_sync_handler=weight_sync_coordinator.NullHandler(),
+    )
+    self.addCleanup(default_orch.monitor.close)
+    default_engine = default_orch._create_engine()
+    default_coord = default_engine._weight_sync_coordinator
+    self.assertIsNotNone(default_coord)
+    self.assertIsNone(default_coord._delta_policy)
+    self.assertFalse(default_coord.align_trainer_sharding_to_rollout)
+    self.assertIsNone(default_coord.align_trainer_replicate_max_bytes)
+
+    delta_orch = orchestrator.ClusterOrchestrator(
+        registry=worker_registry.WorkerRegistry(),
+        weight_sync_handler=weight_sync_coordinator.NullHandler(),
+        weight_sync_delta_full_round_interval=8,
+        weight_sync_align_trainer_sharding=True,
+        weight_sync_replicate_max_bytes=4 * 1024 * 1024,
+    )
+    self.addCleanup(delta_orch.monitor.close)
+    delta_engine = delta_orch._create_engine()
+    delta_coord = delta_engine._weight_sync_coordinator
+    self.assertIsNotNone(delta_coord)
+    delta_policy = delta_coord._delta_policy
+    self.assertIsNotNone(delta_policy)
+    self.assertEqual(delta_policy._full_round_interval, 8)
+    self.assertTrue(delta_coord.align_trainer_sharding_to_rollout)
+    self.assertEqual(
+        delta_coord.align_trainer_replicate_max_bytes, 4 * 1024 * 1024
+    )
+
+    zero_bytes_orch = orchestrator.ClusterOrchestrator(
+        registry=worker_registry.WorkerRegistry(),
+        weight_sync_handler=weight_sync_coordinator.NullHandler(),
+        weight_sync_replicate_max_bytes=0,
+    )
+    self.addCleanup(zero_bytes_orch.monitor.close)
+    zero_coord = zero_bytes_orch._create_engine()._weight_sync_coordinator
+    self.assertIsNotNone(zero_coord)
+    self.assertEqual(zero_coord.align_trainer_replicate_max_bytes, 0)
+
+    for bad_interval in (0, -2, True, False, 1.5):
+      with self.subTest(bad_interval=bad_interval):
+        with self.assertRaisesRegex(
+            ValueError,
+            "weight_sync_delta_full_round_interval must be a positive int",
+        ):
+          orchestrator.ClusterOrchestrator(
+              registry=worker_registry.WorkerRegistry(),
+              monitor=mock.MagicMock(),
+              weight_sync_delta_full_round_interval=bad_interval,
+          )
+    bad_align: Any = "true"
+    with self.assertRaisesRegex(
+        TypeError, "weight_sync_align_trainer_sharding must be a bool"
+    ):
+      orchestrator.ClusterOrchestrator(
+          registry=worker_registry.WorkerRegistry(),
+          monitor=mock.MagicMock(),
+          weight_sync_align_trainer_sharding=bad_align,
+      )
+    for bad_bytes in (True, -1, 2.5):
+      with self.subTest(bad_bytes=bad_bytes):
+        with self.assertRaisesRegex(
+            ValueError,
+            "weight_sync_replicate_max_bytes must be a non-negative int",
+        ):
+          orchestrator.ClusterOrchestrator(
+              registry=worker_registry.WorkerRegistry(),
+              monitor=mock.MagicMock(),
+              weight_sync_replicate_max_bytes=bad_bytes,
+          )
+
   def test_weight_sync_mode_normalization(self):
     for raw_mode, expected in (
         (weight_sync_coordinator.weight_sync.WeightSyncMode.RAIDEN, "raiden"),

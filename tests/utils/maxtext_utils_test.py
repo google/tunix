@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -1341,6 +1342,71 @@ class MaxTextUtilsTest(absltest.TestCase):
     self.assertIn(
         "no callable '_execute_group_target_free'", "\n".join(warn_logs.output)
     )
+
+  def test_create_maxtext_engine_raiden_patch_capacity_fn_forwarding(self):
+    mock_cfg = mock.MagicMock()
+    mock_cfg.logical_axis_rules = ()
+    mock_mesh = mock.MagicMock()
+    cap_fn = lambda name, arr: 0
+
+    class TunixMaxTextAdapter:
+      pass
+
+    mock_engine = mock.MagicMock()
+    mock_engine.model = TunixMaxTextAdapter()
+    mock_engine_mod = mock.MagicMock()
+    mock_engine_mod.MaxTextTrainingEngine.return_value = mock_engine
+
+    with mock.patch.object(
+        maxtext_utils,
+        "maxtext_modules",
+        return_value=(mock.MagicMock(), mock_engine_mod, mock.MagicMock()),
+    ):
+      # Default (None) omits raiden_patch_capacity_fn for legacy MaxText compat.
+      maxtext_utils.create_maxtext_engine(
+          mock_cfg,
+          mock_mesh,
+          tokenizer_pad_id=1,
+          wrap_with_tunix_adapter=True,
+          log_shapes=False,
+      )
+      self.assertNotIn(
+          "raiden_patch_capacity_fn",
+          mock_engine_mod.MaxTextTrainingEngine.call_args.kwargs,
+      )
+
+      # Explicit callable is forwarded verbatim.
+      mock_engine_mod.MaxTextTrainingEngine.reset_mock()
+      maxtext_utils.create_maxtext_engine(
+          mock_cfg,
+          mock_mesh,
+          tokenizer_pad_id=1,
+          wrap_with_tunix_adapter=True,
+          log_shapes=False,
+          raiden_patch_capacity_fn=cap_fn,
+      )
+      self.assertIs(
+          mock_engine_mod.MaxTextTrainingEngine.call_args.kwargs[
+              "raiden_patch_capacity_fn"
+          ],
+          cap_fn,
+      )
+
+      # Non-callable fails fast before invoking MaxTextTrainingEngine.
+      mock_engine_mod.MaxTextTrainingEngine.reset_mock()
+      bad_fn: Any = "not_callable"
+      with self.assertRaisesRegex(
+          TypeError, "raiden_patch_capacity_fn must be callable or None"
+      ):
+        maxtext_utils.create_maxtext_engine(
+            mock_cfg,
+            mock_mesh,
+            tokenizer_pad_id=1,
+            wrap_with_tunix_adapter=True,
+            log_shapes=False,
+            raiden_patch_capacity_fn=bad_fn,
+        )
+      mock_engine_mod.MaxTextTrainingEngine.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -407,6 +407,83 @@ def _summarize_round_metrics(
   )
 
 
+_SourceAlignmentKey = tuple[str, str, remote_execution.ActorHandle]
+
+
+def validate_align_replicate_max_bytes(
+    value: int | None, *, name: str
+) -> int | None:
+  """Validates an optional non-negative int replicate threshold."""
+  if value is None:
+    return None
+  if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    raise ValueError(
+        f"{name} must be a non-negative int or None, got {value!r}."
+    )
+  return value
+
+
+def _is_missing_rpc_error(exc: BaseException, method_name: str) -> bool:
+  """Returns True when an actor RPC failed because `method_name` is absent."""
+  msg = str(exc)
+  if isinstance(exc, AttributeError):
+    return (
+        f"has no attribute '{method_name}'" in msg
+        or f'has no attribute "{method_name}"' in msg
+        or f"Method '{method_name}' not found" in msg
+        or f'Method "{method_name}" not found' in msg
+    )
+  if isinstance(exc, remote_execution.RemoteCallError):
+    return msg.startswith(
+        f"RemoteExecutionError [AttributeError]: Method '{method_name}'"
+        " not found"
+    )
+  return False
+
+
+def _resolve_rollout_mesh_shapes(
+    worker_ids: Sequence[str],
+    results: Sequence[Mapping[str, list[int]] | None | BaseException],
+) -> Mapping[str, list[int]] | None:
+  """Resolves rollout mesh shapes (caller re-raises non-missing errors)."""
+  if not worker_ids:
+    return None
+  missing = [
+      (wid, res)
+      for wid, res in zip(worker_ids, results, strict=True)
+      if isinstance(res, BaseException)
+  ]
+  if len(missing) == len(worker_ids):
+    logging.warning(
+        "align_trainer_sharding_to_rollout=True skipped because destination"
+        " workers do not support get_weight_mesh_shapes: %s",
+        missing[0][1],
+    )
+    return None
+  if missing:
+    raise RuntimeError(
+        "Mixed rollout fleet during trainer ICI alignment: destination(s)"
+        f" {[wid for wid, _ in missing]} do not support"
+        " get_weight_mesh_shapes while other rollout workers responded."
+    ) from missing[0][1]
+  values: list[Mapping[str, list[int]] | None] = [
+      res or None for res in results if not isinstance(res, BaseException)
+  ]
+  canonical = values[0]
+  for wid, normalized in zip(worker_ids[1:], values[1:], strict=True):
+    if normalized != canonical:
+      raise RuntimeError(
+          f"Rollout worker {wid!r} reported conflicting weight mesh shapes"
+          f" ({normalized}) compared to {worker_ids[0]!r} ({canonical})."
+      )
+  if not canonical:
+    logging.warning(
+        "align_trainer_sharding_to_rollout=True but rollout workers returned"
+        " no weight mesh shapes; skipping trainer ICI alignment."
+    )
+  return canonical
+
+
 class NullHandler(weight_sync.WeightSyncHandler):
   """Runs every phase without moving bytes."""
 
@@ -1334,6 +1411,8 @@ class WeightSyncCoordinator:
       meter_provider: otel_api_types.MeterProvider | None = None,
       otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
       delta_full_round_interval: Optional[int] = None,
+      align_trainer_sharding_to_rollout: bool = False,
+      align_trainer_replicate_max_bytes: int | None = None,
   ):
     """Initializes the weight sync coordinator.
 
@@ -1355,9 +1434,24 @@ class WeightSyncCoordinator:
       delta_full_round_interval: None leaves delta weight sync off. Otherwise a
         positive integer giving the maximum number of rounds between forced FULL
         rounds (`1` sends FULL every round); see `DeltaRoundPolicy`.
+      align_trainer_sharding_to_rollout: When True, queries rollout per-weight
+        mesh shapes and pushes them to each unaligned source incarnation before
+        its first `prepare_weight_sync()`.
+      align_trainer_replicate_max_bytes: Optional global tensor byte threshold
+        override forwarded on `set_rollout_mesh_shapes`. When None (default),
+        omitted so the trainer backend keeps its own default threshold.
     """
     if not isinstance(auto_h2d, bool):
       raise TypeError(f"auto_h2d must be a bool, got {auto_h2d!r}")
+    if not isinstance(align_trainer_sharding_to_rollout, bool):
+      raise TypeError(
+          "align_trainer_sharding_to_rollout must be a bool, got"
+          f" {type(align_trainer_sharding_to_rollout).__name__}."
+      )
+    validated_replicate_max_bytes = validate_align_replicate_max_bytes(
+        align_trainer_replicate_max_bytes,
+        name="align_trainer_replicate_max_bytes",
+    )
     if not auto_h2d and (
         isinstance(first_uuid, bool)
         or not isinstance(first_uuid, int)
@@ -1389,6 +1483,9 @@ class WeightSyncCoordinator:
     self._req_id_prefix = req_id_prefix
     self._timeouts = timeouts or PhaseTimeouts()
     self._auto_h2d = auto_h2d
+    self._align_trainer_sharding_to_rollout = align_trainer_sharding_to_rollout
+    self._align_trainer_replicate_max_bytes = validated_replicate_max_bytes
+    self._aligned_sources: set[_SourceAlignmentKey] = set()
     self._otel = otel_metrics.WeightSyncOtelMetrics(
         mode=handler.mode.value,
         auto_h2d=auto_h2d,
@@ -1409,6 +1506,16 @@ class WeightSyncCoordinator:
   def auto_h2d(self) -> bool:
     """Whether destinations auto-H2D during transfer (quiesced beforehand)."""
     return self._auto_h2d
+
+  @property
+  def align_trainer_sharding_to_rollout(self) -> bool:
+    """Whether sources are seeded with rollout mesh shapes before round 0."""
+    return self._align_trainer_sharding_to_rollout
+
+  @property
+  def align_trainer_replicate_max_bytes(self) -> int | None:
+    """Optional replicate byte threshold override for trainer ICI alignment."""
+    return self._align_trainer_replicate_max_bytes
 
   @property
   def round_index(self) -> int:
@@ -1468,7 +1575,7 @@ class WeightSyncCoordinator:
     return self._poisoned
 
   def reset_after_recovery(self) -> None:
-    """Clears the poison after the operator restored the fleet.
+    """Clears the poison and cached source alignment after fleet recovery.
 
     Deliberately explicit: the coordinator cannot verify the recovery, it can
     only insist a human (or supervisor) claims it happened.
@@ -1476,6 +1583,98 @@ class WeightSyncCoordinator:
     logging.warning("coordinator poison cleared: %s", self._poisoned)
     self._poisoned = None
     self._cache.clear()
+    self._aligned_sources.clear()
+
+  async def _align_one_source(
+      self,
+      source_key: _SourceAlignmentKey,
+      mesh_shapes: Mapping[str, list[int]],
+  ) -> None:
+    """Seeds one unaligned source with rollout mesh shapes."""
+    wid, _, handle = source_key
+    rpc_kwargs: dict[str, Any] = {"mesh_shapes": mesh_shapes}
+    if self._align_trainer_replicate_max_bytes is not None:
+      rpc_kwargs["replicate_max_bytes"] = (
+          self._align_trainer_replicate_max_bytes
+      )
+    try:
+      resp = await asyncio.wait_for(
+          handle.asubmit("set_rollout_mesh_shapes", **rpc_kwargs),
+          self._timeouts.metadata,
+      )
+    except (AttributeError, remote_execution.RemoteCallError) as exc:
+      if not _is_missing_rpc_error(exc, "set_rollout_mesh_shapes"):
+        raise
+      logging.warning(
+          "align_trainer_sharding_to_rollout=True skipped for source %r"
+          " because it does not support set_rollout_mesh_shapes: %s",
+          wid,
+          exc,
+      )
+      self._aligned_sources.add(source_key)
+      return
+    if (
+        isinstance(resp, datatypes.Response)
+        and "rollout_mesh_shapes_configured" in resp.metadata
+        and not resp.metadata["rollout_mesh_shapes_configured"]
+    ):
+      logging.warning(
+          "align_trainer_sharding_to_rollout=True but source %r does not"
+          " support rollout mesh shape alignment.",
+          wid,
+      )
+    self._aligned_sources.add(source_key)
+
+  async def _maybe_align_sources_to_rollout(
+      self,
+      source_targets: Sequence[
+          tuple[datatypes.WorkerInfo, remote_execution.ActorHandle]
+      ],
+      destination_targets: Sequence[
+          tuple[datatypes.WorkerInfo, remote_execution.ActorHandle]
+      ],
+  ) -> None:
+    """Seeds unaligned sources with rollout mesh shapes before prepare."""
+    if not self._align_trainer_sharding_to_rollout or not destination_targets:
+      return
+    source_keys = [
+        (info.worker_id, info.instance_id, handle)
+        for info, handle in source_targets
+    ]
+    self._aligned_sources.intersection_update(source_keys)
+    unaligned = [k for k in source_keys if k not in self._aligned_sources]
+    if not unaligned:
+      return
+    worker_ids = [info.worker_id for info, _ in destination_targets]
+    raw_results = await asyncio.gather(
+        *(
+            asyncio.wait_for(
+                handle.asubmit("get_weight_mesh_shapes"),
+                self._timeouts.metadata,
+            )
+            for _, handle in destination_targets
+        ),
+        return_exceptions=True,
+    )
+    non_missing = [
+        r
+        for r in raw_results
+        if isinstance(r, BaseException)
+        and not _is_missing_rpc_error(r, "get_weight_mesh_shapes")
+    ]
+    if non_missing:
+      raise non_missing[0]
+    mesh_shapes = _resolve_rollout_mesh_shapes(worker_ids, raw_results)
+    if not mesh_shapes:
+      self._aligned_sources.update(unaligned)
+      return
+    source_results = await asyncio.gather(
+        *(self._align_one_source(key, mesh_shapes) for key in unaligned),
+        return_exceptions=True,
+    )
+    source_errs = [r for r in source_results if isinstance(r, BaseException)]
+    if source_errs:
+      raise source_errs[0]
 
   # ---------------------------------------------------------------- lookup
 
@@ -2228,16 +2427,19 @@ class WeightSyncCoordinator:
       source_prepared: asyncio.Event | None = None,
       round_start_time: float,
   ) -> WeightSyncResult:
+    source_targets = self._targets(self._source_role)
+    destination_targets = self._targets(
+        self._destination_role, statuses=destination_statuses
+    )
+    await self._maybe_align_sources_to_rollout(
+        source_targets, destination_targets
+    )
     round_index = self._round_index
     self._round_index += 1
     uuid = self._next_uuid
     self._next_uuid += 1
     req_id = f"{self._req_id_prefix}-v{policy_version}-r{round_index}"
 
-    source_targets = self._targets(self._source_role)
-    destination_targets = self._targets(
-        self._destination_role, statuses=destination_statuses
-    )
     sources = [(info.worker_id, handle) for info, handle in source_targets]
     destinations = [
         (info.worker_id, handle) for info, handle in destination_targets
