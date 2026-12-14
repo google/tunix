@@ -697,7 +697,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
           if isinstance(p, Mapping)
           else getattr(p, "prompt", p)
       )
-      max_turns = getattr(p, "max_turns", 10)
+      max_turns = getattr(p, "max_turns", None)
       if isinstance(p, Mapping):
         max_turns = p.get("max_turns", max_turns)
 

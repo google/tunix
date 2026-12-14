@@ -460,6 +460,66 @@ class TitoTokenStreamTest(parameterized.TestCase):
           sampled_token_count=1,
       )
 
+  def test_commit_env_and_turn_rolls_back_env_tokens_on_failure(self):
+    shape = (2, 4)
+    stream = tito_stream.TitoTokenStream(
+        max_response_length=12,
+        max_close_tokens=1,
+        routed_experts_encode_mode="auto",
+        routed_experts_num_experts=None,
+    )
+    r0 = np.full((3,) + shape, 7, dtype=np.int16)
+    stream.commit_turn(
+        plan=stream.plan_turn(),
+        echoed_prompt_tokens=_i32(1, 2),
+        echoed_prompt_length=2,
+        sampled_token_ids=_i32(10, 11),
+        missing_close_token_ids=_i32(),
+        sampled_logprobs=_f32(-0.1, -0.2),
+        encoded_routing=stream.routing.encode_pure(r0),
+    )
+    prompt_before = stream.build_prompt_tokens().copy()
+    version_before = stream._mutation_version  # pylint: disable=protected-access
+
+    # Failure during commit_turn() must roll back env tokens, budget, version,
+    # and routing state atomically.
+    r1_promo = np.full((4,) + shape, 300, dtype=np.int16)
+    enc1 = stream.routing.encode_pure(r1_promo)
+    with self.assertRaisesRegex(ValueError, "sampled_logprobs shape"):
+      stream.commit_env_and_turn(
+          env_tokens=_i32(30, 31),
+          env_masks=_i32(0, 0),
+          echoed_prompt_tokens=_i32(1, 2, 10, 11, 30, 31),
+          echoed_prompt_length=6,
+          sampled_token_ids=_i32(20, 21),
+          missing_close_token_ids=_i32(),
+          sampled_logprobs=_f32(-0.3),  # length mismatch triggers rollback
+          encoded_routing=enc1,
+      )
+    self.assertEqual(stream.num_turns, 1)
+    self.assertEqual(stream.response_token_count, 2)
+    self.assertEqual(stream._mutation_version, version_before)  # pylint: disable=protected-access
+    self.assertEqual(stream.routing.num_turns, 1)
+    self.assertEqual(stream.routing.episode_encoding, "uint8")
+    self.assertEqual(stream.routing.cumulative_routed_tokens, 3)
+    np.testing.assert_array_equal(stream.build_prompt_tokens(), prompt_before)
+
+    # Subsequent valid commit_env_and_turn() succeeds cleanly without duplicate
+    # env-token errors.
+    stream.commit_env_and_turn(
+        env_tokens=_i32(30, 31),
+        env_masks=_i32(0, 0),
+        echoed_prompt_tokens=_i32(1, 2, 10, 11, 30, 31),
+        echoed_prompt_length=6,
+        sampled_token_ids=_i32(20, 21),
+        missing_close_token_ids=_i32(),
+        sampled_logprobs=_f32(-0.3, -0.4),
+        encoded_routing=enc1,
+    )
+    self.assertEqual(stream.num_turns, 2)
+    self.assertEqual(stream.response_token_count, 6)
+    self.assertEqual(stream.routing.episode_encoding, "uint10")
+
 
 if __name__ == "__main__":
   absltest.main()

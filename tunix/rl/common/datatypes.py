@@ -454,7 +454,9 @@ class RolloutRequest(Request):
     prompt_id: Unique identifier for this prompt within a task or dataset.
     group_index: Optional index within a group for group-based algorithms (e.g.,
       GRPO). Defaults to 0 for ungrouped.
-    max_turns: Maximum number of conversation turns for environment interaction.
+    max_turns: Optional maximum number of conversation turns for environment or
+      session interaction (`>= 1` when set). Defaults to `None` so worker/recipe
+      defaults apply without a silent cap.
     max_response_length: Optional cumulative response token budget across all
       turns of the rollout episode.
     target_policy_version: Policy model version identifier to use for rollout
@@ -467,12 +469,24 @@ class RolloutRequest(Request):
   prompt: Any = ""
   prompt_id: str = ""
   group_index: int = 0
-  max_turns: int = 10
+  max_turns: int | None = None
   max_response_length: int | None = None
   target_policy_version: int = 0
   stage_routed_experts: bool = False
 
   def __post_init__(self) -> None:
+    if self.max_turns is not None:
+      if isinstance(self.max_turns, bool) or not isinstance(
+          self.max_turns, int
+      ):
+        raise TypeError(
+            "RolloutRequest.max_turns must be an int or None, got"
+            f" {self.max_turns!r}."
+        )
+      if self.max_turns < 1:
+        raise ValueError(
+            f"RolloutRequest.max_turns must be >= 1, got {self.max_turns}."
+        )
     if not isinstance(self.stage_routed_experts, bool):
       raise TypeError(
           "RolloutRequest.stage_routed_experts must be a bool, got"

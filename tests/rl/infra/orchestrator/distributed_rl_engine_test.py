@@ -1086,6 +1086,19 @@ class DistributedRLEngineTest(absltest.TestCase):
     self.assertLen(requests_omitted, 1)
     self.assertNotIn("env_config", requests_omitted[0].metadata)
 
+  def test_build_rollout_requests_preserves_optional_max_turns(self):
+    requests = self.engine._build_rollout_requests(
+        [
+            {"prompt": "p1", "prompt_id": "p1"},
+            {"prompt": "p2", "prompt_id": "p2", "max_turns": 25},
+        ],
+        num_generations=1,
+        policy_version=1,
+    )
+    self.assertLen(requests, 2)
+    self.assertIsNone(requests[0].max_turns)
+    self.assertEqual(requests[1].max_turns, 25)
+
   def test_dispatch_rollouts_passes_max_response_length_and_route_metadata(
       self,
   ):

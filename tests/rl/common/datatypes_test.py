@@ -355,6 +355,30 @@ class WireSerializationTest(absltest.TestCase):
     item = datatypes.TrajectoryItem(prompt_id="42", group_index=2, traj={})
     self.assertEqual(item.traj_id, "traj_42_g2")
 
+  def test_rollout_request_max_turns_default_and_validation(self):
+    self.assertIsNone(datatypes.RolloutRequest(prompt_id="p0").max_turns)
+    self.assertEqual(
+        datatypes.RolloutRequest(prompt_id="p1", max_turns=1).max_turns, 1
+    )
+    self.assertEqual(
+        datatypes.RolloutRequest(prompt_id="p2", max_turns=100).max_turns, 100
+    )
+
+    for bad_type in (True, False, 1.5, "5"):
+      with self.subTest(bad_type=bad_type):
+        with self.assertRaisesRegex(
+            TypeError, "RolloutRequest.max_turns must be an int or None"
+        ):
+          datatypes.RolloutRequest(
+              prompt_id="p_bad_type",
+              max_turns=bad_type,  # pyrefly: ignore[bad-argument-type]
+          )
+
+    with self.assertRaisesRegex(
+        ValueError, "RolloutRequest.max_turns must be >= 1"
+    ):
+      datatypes.RolloutRequest(prompt_id="p_bad_val", max_turns=0)
+
   def test_trajectory_item_fields(self):
     item = datatypes.TrajectoryItem(
         prompt_id="prompt_88", group_index=4, traj={}

@@ -587,6 +587,50 @@ class TitoTokenStream:
     self._mutation_version += 1
     return True
 
+  def commit_env_and_turn(
+      self,
+      *,
+      env_tokens: np.ndarray,
+      env_masks: np.ndarray,
+      echoed_prompt_tokens: np.ndarray,
+      echoed_prompt_length: int,
+      sampled_token_ids: np.ndarray,
+      missing_close_token_ids: np.ndarray,
+      sampled_logprobs: np.ndarray | None,
+      topk_token_ids: np.ndarray | None = None,
+      topk_logprobs: np.ndarray | None = None,
+      encoded_routing: router_replay_assembler.EncodedTurnRouting | None = None,
+      policy_version: int | None = None,
+  ) -> CommittedTurn:
+    """Atomically commits env tokens and next turn, rolling back on error."""
+    saved_count = self._response_token_count
+    saved_version = self._mutation_version
+    if not self.commit_env_tokens(env_tokens, env_masks):
+      raise ValueError(
+          f"Response budget exhausted during Turn {len(self._turns)} commit."
+      )
+    try:
+      return self.commit_turn(
+          plan=self.plan_turn(),
+          echoed_prompt_tokens=echoed_prompt_tokens,
+          echoed_prompt_length=echoed_prompt_length,
+          sampled_token_ids=sampled_token_ids,
+          missing_close_token_ids=missing_close_token_ids,
+          sampled_logprobs=sampled_logprobs,
+          topk_token_ids=topk_token_ids,
+          topk_logprobs=topk_logprobs,
+          encoded_routing=encoded_routing,
+          policy_version=policy_version,
+      )
+    except BaseException:
+      last_turn = self._turns[-1]
+      last_turn.env_tokens = None
+      last_turn.env_masks = None
+      self._routing.detach_env_tokens()
+      self._response_token_count = saved_count
+      self._mutation_version = saved_version
+      raise
+
   def finalize(
       self,
       *,
