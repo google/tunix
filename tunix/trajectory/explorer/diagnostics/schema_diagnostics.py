@@ -250,8 +250,10 @@ class SchemaDiagnostics(Generic[MetadataT]):
     """Returns the key of the group that a listed trajectory belongs to.
 
     `summary --limit` loads whole groups, so that it never splits a group. It
-    calls this on the metadata it lists, before any steps load. The default
-    returns None.
+    calls this on the metadata it lists, before any steps load. `show
+    --show_group` calls it too, to find the group of each trajectory it shows,
+    and `stats.group_summaries` to find the diagnostics that summarize the
+    group (see `compute_group_summary`). The default returns None.
 
     Args:
       metadata: The listed metadata of a trajectory of any schema.
@@ -299,11 +301,12 @@ class SchemaDiagnostics(Generic[MetadataT]):
   ) -> Mapping[str, JsonValue]:
     """Returns the summary of the group of one trajectory of this class's schema.
 
-    `summarize_group` checks and returns the result. It is called only for a
-    trajectory whose group this class defines: one to which `group_key` gives
-    the key of its group, the first key that the schema diagnostics give it.
-    The summary may, e.g., compare the trajectory with the others of `group`.
-    The default returns an empty mapping.
+    `summarize_group` checks and returns the result. Through it,
+    `stats.group_summaries` calls this only for a trajectory whose group this
+    class defines: one to which `group_key` gives the key of its group, the
+    first key that the schema diagnostics give it (see `stats.group_key`). The
+    summary may, e.g., compare the trajectory with the others of `group`. The
+    default returns an empty mapping.
 
     Args:
       group: The trajectories that this class groups with the trajectory, itself

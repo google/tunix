@@ -22,7 +22,6 @@ import sys
 
 import simple_parsing
 from tunix.trajectory import store
-from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory.explorer.commands import base
 from tunix.trajectory.explorer.diagnostics import formatting
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
@@ -79,7 +78,7 @@ class SummaryCommand(base.BaseCommand):
     # Extend `get_trajectories` to accept `None` for "all", as
     # `get_trajectories_metadata` already does, and call it directly here.
     listing = [
-        (m.trajectory_id, _group_key(m, diagnostics))
+        (m.trajectory_id, stats.group_key(m, diagnostics))
         for m in reader.get_trajectories_metadata().values()
         if m.trajectory_id is not None
     ]
@@ -104,18 +103,6 @@ class SummaryCommand(base.BaseCommand):
         print(table.render_trajectory_table(run_stats, diagnostics), end="\n\n")
       print(*_totals(run_stats, diagnostics), sep="\n")
     return 0
-
-
-def _group_key(
-    metadata: trajectory_lib.TrajectoryMetadata,
-    diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
-) -> str | None:
-  """Returns the first group key that `diagnostics` give `metadata`, or None."""
-  for d in diagnostics:
-    key = d.group_key(metadata)
-    if key is not None:
-      return key
-  return None
 
 
 def _select_ids(
