@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+import contextlib
 import dataclasses
 import logging
 import math
+import signal
 from typing import Any, TYPE_CHECKING
 
 from tunix.rl.common import datatypes
@@ -43,6 +45,8 @@ if TYPE_CHECKING:
 _MODE_ATTR_KEY = "training.mode"
 MODE_ATTRIBUTE = f"tunix.{_MODE_ATTR_KEY}"
 STEP_COMMIT_EVENT_NAME = "tunix.step.commit"
+RUN_START_EVENT_NAME = "tunix.run.start"
+RUN_END_EVENT_NAME = "tunix.run.end"
 FILTER_REASON_VERSION_WINDOW = "version_window"
 FILTER_REASON_TIED_REWARDS = "tied_rewards"
 
@@ -167,6 +171,124 @@ class OrchestratorEventLogger(otel_events.OtelEventLogger):
                 "group_index": int(item.group_index),
             },
         )
+
+  def _emit_run_event(
+      self,
+      event_name: str,
+      body: dict[str, Any],
+      attrs: dict[str, Any],
+      *,
+      is_error: bool = False,
+  ) -> None:
+    """Emits and flushes one run lifecycle `LogRecord`."""
+    logger = self._get_logger()
+    if logger is None or otel_logs is None:
+      return
+    now_ns, body_ts = otel_events.resolve_timestamp(None)
+    severity = (
+        otel_logs.SeverityNumber.ERROR
+        if is_error
+        else otel_logs.SeverityNumber.INFO
+    )
+    try:
+      logger.emit(
+          otel_logs.LogRecord(
+              timestamp=now_ns,
+              observed_timestamp=now_ns,
+              severity_number=severity,
+              severity_text="ERROR" if is_error else "INFO",
+              event_name=event_name,
+              body={
+                  "event": event_name,
+                  "mode": self._mode,
+                  "timestamp_s": body_ts,
+                  **body,
+              },
+              attributes={
+                  "event.name": event_name,
+                  MODE_ATTRIBUTE: self._mode,
+                  **attrs,
+              },
+          )
+      )
+      provider = (
+          self._explicit_provider
+          if self._explicit_provider is not None
+          else otel_logs.get_logger_provider()
+      )
+      flush_fn = getattr(provider, "force_flush", None)
+      if callable(flush_fn):
+        flush_fn(5_000)
+    except Exception:  # pylint: disable=broad-exception-caught
+      _logger.warning("Failed to emit %s.", event_name, exc_info=True)
+
+  @contextlib.contextmanager
+  def track_run(
+      self,
+      *,
+      run_id: str,
+      task_name: str,
+      final_step_fn: Callable[[], int | None],
+  ) -> Iterator[None]:
+    """Emits `tunix.run.start` on entry and `tunix.run.end` on exit."""
+    if not self.enabled:
+      yield
+      return
+    base_fields = {"run_id": run_id}
+    base_attrs = {"tunix.run_id": run_id}
+    if task_name:
+      base_fields["task_name"] = task_name
+      base_attrs["tunix.task_name"] = task_name
+    start_body: dict[str, Any] = {
+        **base_fields,
+        "tags": [task_name] if task_name else [],
+    }
+    status = "failed"
+    exit_code = 1
+    error_type = ""
+    try:
+      self._emit_run_event(RUN_START_EVENT_NAME, start_body, base_attrs)
+      yield
+      status, exit_code = "finished", 0
+    except SystemExit as exc:
+      if exc.code is None:
+        exit_code = 0
+      elif isinstance(exc.code, int):
+        exit_code = int(exc.code)
+      else:
+        exit_code = 1
+      if exit_code == 0:
+        status = "finished"
+      else:
+        error_type = type(exc).__name__
+      raise
+    except KeyboardInterrupt as exc:
+      exit_code = 128 + int(signal.SIGINT)
+      error_type = type(exc).__name__
+      raise
+    except BaseException as exc:
+      error_type = type(exc).__name__
+      raise
+    finally:
+      end_body: dict[str, Any] = {**base_fields, "status": status}
+      end_attrs: dict[str, Any] = {**base_attrs, "tunix.status": status}
+      sanitized_code = otel_events.sanitize_attr(exit_code)
+      if sanitized_code is not None:
+        end_attrs["tunix.exit_code"] = end_body["exit_code"] = sanitized_code
+      if error_type:
+        end_attrs["tunix.error_type"] = end_body["error_type"] = error_type
+      try:
+        step = final_step_fn()
+      except Exception:  # pylint: disable=broad-exception-caught
+        _logger.warning("Failed to resolve final_step.", exc_info=True)
+        step = None
+      if step is not None:
+        sanitized_step = otel_events.sanitize_attr(step)
+        if sanitized_step is not None:
+          end_attrs["tunix.step"] = end_body["final_step"] = sanitized_step
+      self._emit_run_event(
+          RUN_END_EVENT_NAME, end_body, end_attrs, is_error=status == "failed"
+      )
 
   def _emit_step_commit(
       self,

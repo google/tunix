@@ -14,7 +14,11 @@
 
 """Unit tests for orchestrator OpenTelemetry structured event logging."""
 
+import contextlib
+import signal
+
 from absl.testing import absltest
+from absl.testing import parameterized
 from opentelemetry import _logs as otel_logs
 from opentelemetry.exporter.otlp.proto.common import _log_encoder
 from opentelemetry.sdk import _logs as sdk_logs
@@ -42,7 +46,7 @@ def _item(
   )
 
 
-class OrchestratorEventLoggerTest(absltest.TestCase):
+class OrchestratorEventLoggerTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -234,12 +238,207 @@ class OrchestratorEventLoggerTest(absltest.TestCase):
     encoded = _log_encoder.encode_logs(finished)
     self.assertNotEmpty(encoded.resource_logs)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="normal_exit",
+          task_name="gsm8k",
+          exc_to_raise=None,
+          final_step=7,
+          expected_status="finished",
+          expected_exit_code=0,
+          expected_final_step=7,
+          expected_error_type=None,
+          expected_severity="INFO",
+      ),
+      dict(
+          testcase_name="empty_task_name",
+          task_name="",
+          exc_to_raise=None,
+          final_step=1,
+          expected_status="finished",
+          expected_exit_code=0,
+          expected_final_step=1,
+          expected_error_type=None,
+          expected_severity="INFO",
+      ),
+      dict(
+          testcase_name="runtime_error",
+          task_name="gsm8k",
+          exc_to_raise=RuntimeError("boom"),
+          final_step=3,
+          expected_status="failed",
+          expected_exit_code=1,
+          expected_final_step=3,
+          expected_error_type="RuntimeError",
+          expected_severity="ERROR",
+      ),
+      dict(
+          testcase_name="system_exit_none",
+          task_name="gsm8k",
+          exc_to_raise=SystemExit(None),
+          final_step=2,
+          expected_status="finished",
+          expected_exit_code=0,
+          expected_final_step=2,
+          expected_error_type=None,
+          expected_severity="INFO",
+      ),
+      dict(
+          testcase_name="system_exit_nonzero",
+          task_name="gsm8k",
+          exc_to_raise=SystemExit(2),
+          final_step=2,
+          expected_status="failed",
+          expected_exit_code=2,
+          expected_final_step=2,
+          expected_error_type="SystemExit",
+          expected_severity="ERROR",
+      ),
+      dict(
+          testcase_name="system_exit_non_int",
+          task_name="gsm8k",
+          exc_to_raise=SystemExit("bad"),
+          final_step=2,
+          expected_status="failed",
+          expected_exit_code=1,
+          expected_final_step=2,
+          expected_error_type="SystemExit",
+          expected_severity="ERROR",
+      ),
+      dict(
+          testcase_name="keyboard_interrupt",
+          task_name="gsm8k",
+          exc_to_raise=KeyboardInterrupt(),
+          final_step=2,
+          expected_status="failed",
+          expected_exit_code=128 + int(signal.SIGINT),
+          expected_final_step=2,
+          expected_error_type="KeyboardInterrupt",
+          expected_severity="ERROR",
+      ),
+      dict(
+          testcase_name="raising_final_step_fn",
+          task_name="gsm8k",
+          exc_to_raise=None,
+          final_step=RuntimeError("step unavailable"),
+          expected_status="finished",
+          expected_exit_code=0,
+          expected_final_step=None,
+          expected_error_type=None,
+          expected_severity="INFO",
+      ),
+  )
+  def test_track_run_emits_start_and_end_and_flushes(
+      self,
+      task_name: str,
+      exc_to_raise: BaseException | None,
+      final_step: int | Exception,
+      expected_status: str,
+      expected_exit_code: int,
+      expected_final_step: int | None,
+      expected_error_type: str | None,
+      expected_severity: str,
+  ):
+    batch_exp = sdk_logs_export.InMemoryLogRecordExporter()
+    batch_prov = sdk_logs.LoggerProvider()
+    batch_prov.add_log_record_processor(
+        sdk_logs_export.BatchLogRecordProcessor(
+            batch_exp, schedule_delay_millis=60_000
+        )
+    )
+    self.addCleanup(batch_prov.shutdown)
+    events = otel_events.OrchestratorEventLogger(
+        mode="train", logger_provider=batch_prov
+    )
+
+    def _get_step() -> int | None:
+      if isinstance(final_step, Exception):
+        raise final_step
+      return final_step
+
+    exc_ctx = (
+        contextlib.nullcontext()
+        if exc_to_raise is None
+        else self.assertRaises(type(exc_to_raise))
+    )
+    with exc_ctx:
+      with events.track_run(
+          run_id="run-1", task_name=task_name, final_step_fn=_get_step
+      ):
+        # Verify `tunix.run.start` flushes on entry before the body exits.
+        in_body_events = [
+            r.log_record.event_name for r in batch_exp.get_finished_logs()
+        ]
+        self.assertEqual(in_body_events, [otel_events.RUN_START_EVENT_NAME])
+        if exc_to_raise is not None:
+          raise exc_to_raise
+
+    finished = batch_exp.get_finished_logs()
+    recs = [r.log_record for r in finished]
+    self.assertEqual(
+        [r.event_name for r in recs],
+        [otel_events.RUN_START_EVENT_NAME, otel_events.RUN_END_EVENT_NAME],
+    )
+    start_body, end_body = recs[0].body, recs[1].body
+    start_attrs, end_attrs = recs[0].attributes, recs[1].attributes
+    if not isinstance(start_body, dict) or not isinstance(end_body, dict):
+      self.fail(f"Expected dict bodies, got {start_body!r} and {end_body!r}")
+    if start_attrs is None or end_attrs is None:
+      self.fail("Expected non-None attributes on lifecycle records.")
+    self.assertEqual(
+        (start_body["run_id"], start_body["tags"], start_attrs["tunix.run_id"]),
+        ("run-1", [task_name] if task_name else [], "run-1"),
+    )
+    if task_name:
+      self.assertEqual(
+          (
+              start_body["task_name"],
+              start_attrs["tunix.task_name"],
+              end_body["task_name"],
+              end_attrs["tunix.task_name"],
+          ),
+          (task_name, task_name, task_name, task_name),
+      )
+    else:
+      self.assertNotIn("task_name", start_body)
+      self.assertNotIn("tunix.task_name", start_attrs)
+      self.assertNotIn("task_name", end_body)
+      self.assertNotIn("tunix.task_name", end_attrs)
+    self.assertEqual(recs[1].severity_text, expected_severity)
+    self.assertEqual(
+        (
+            end_body["status"],
+            end_body["exit_code"],
+            end_body.get("final_step"),
+            end_body.get("error_type"),
+            end_attrs["tunix.status"],
+            end_attrs["tunix.exit_code"],
+            end_attrs.get("tunix.step"),
+            end_attrs.get("tunix.error_type"),
+        ),
+        (
+            expected_status,
+            expected_exit_code,
+            expected_final_step,
+            expected_error_type,
+            expected_status,
+            expected_exit_code,
+            expected_final_step,
+            expected_error_type,
+        ),
+    )
+    self.assertNotEmpty(_log_encoder.encode_logs(finished).resource_logs)
+
   def test_disabled_logger_is_noop(self):
     orch = otel_events.OrchestratorEventLogger(
         mode="train", logger_provider=otel_logs.NoOpLoggerProvider()
     )
     self.assertFalse(orch.enabled)
     item = _item("p_noop", 0)
+    with orch.track_run(
+        run_id="r0", task_name="gsm8k", final_step_fn=lambda: None
+    ):
+      pass
     orch.record_filtered_group([item], policy_version=1)
     orch.record_scored_group([item], [1.0])
     orch.record_scored_group_dequeued([item], step=0)
