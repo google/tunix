@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-r"""Renders a Cloud Monitoring dashboard from registered dist_rl OTel metrics.
+r"""Renders a Cloud Monitoring dashboard from registered RL OTel metrics.
 
 All streaming instruments are declared once in `common/otel_registry.py`
 (`deps = []`, pure Python stdlib so OSS and Blaze launchers never import JAX

@@ -166,7 +166,7 @@ def dashboard_url(
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class InstrumentSpec:
-  """Canonical definition of one streaming dist_rl OpenTelemetry instrument.
+  """Canonical definition of one streaming RL OpenTelemetry instrument.
 
   Attributes:
     name: OpenTelemetry instrument name (for example

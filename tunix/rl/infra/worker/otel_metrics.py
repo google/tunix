@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OpenTelemetry metrics helpers and role instruments for dist_rl workers.
+"""OpenTelemetry metrics helpers and role instruments for RL workers.
 
 `WorkerMeter` is the role-agnostic part every worker uses the same way: the
 optional `opentelemetry` import, the choice of `MeterProvider`, and stamping

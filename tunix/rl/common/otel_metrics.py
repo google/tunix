@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Zero-JAX OpenTelemetry metrics helpers and role emitters for dist_rl."""
+"""Zero-JAX OpenTelemetry metrics helpers and role emitters for RL."""
 
 from __future__ import annotations
 
@@ -536,7 +536,7 @@ class WeightSyncOtelMetrics:
 
 
 class OrchestratorOtelMetrics:
-  """Streaming zero-JAX OpenTelemetry instruments for the dist_rl Orchestrator.
+  """Streaming zero-JAX OpenTelemetry instruments for the RL Orchestrator.
 
   Construct after `otel_setup.setup_metrics()` so the per-`MeterProvider` weak
   registry keys on the SDK `MeterProvider` rather than the pre-setup proxy.

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Base OpenTelemetry structured event-log emitter shared across dist_rl roles.
+"""Base OpenTelemetry structured event-log emitter shared across RL roles.
 
 Keeps telemetry event emission decoupled from `common.lineage` (which owns the
 picklable causal provenance DAG) and from OpenTelemetry metrics modules. Reads

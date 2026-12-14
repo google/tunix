@@ -491,8 +491,8 @@ class RolloutConfig:
   # TODO(yatlas): Once the HBM usage fixes land, make this non-optional and
   # consolidate on a single default here instead of per-sampler defaults.
   # Allocated HBM fraction for vLLM rollout engine. `None` falls back to each
-  # sampler's default (`0.2` in colocated `VllmRollout`, `0.5` in `dist_rl`'s
-  # `InprocessVllmSampler`, and vLLM's own default in `dist_rl`'s
+  # sampler's default (`0.2` in colocated `VllmRollout`, `0.5` in distributed
+  # RL's `InprocessVllmSampler`, and vLLM's own default in distributed RL's
   # `VllmSampler`).
   rollout_vllm_hbm_utilization: float | None = None
 

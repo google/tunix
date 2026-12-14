@@ -1,4 +1,3 @@
-# TODO(maxtext-dev): Update the commits after all code changes land.
 maxtext @ git+https://github.com/AI-Hypercomputer/maxtext.git@a7ce580184cb55de019b3f0b8dd30eb304a8a3a7
 maxtext-vllm-adapter @ git+https://github.com/AI-Hypercomputer/maxtext.git@a7ce580184cb55de019b3f0b8dd30eb304a8a3a7#subdirectory=src/maxtext/integration/vllm
 aqtp

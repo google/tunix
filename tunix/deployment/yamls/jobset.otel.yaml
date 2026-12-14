@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Standalone OpenTelemetry Collector Deployment and Service for dist_rl on GKE.
+# Standalone OpenTelemetry Collector Deployment and Service for distributed RL
+# on GKE.
 #
 # Deploys a dedicated OTLP gRPC endpoint (http://${JOBSET_NAME}:${USER_CONTAINER_PORT},
 # e.g. http://${USER}-otel:4317) decoupled from the orchestrator, trainer, and

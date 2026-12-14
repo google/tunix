@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OpenTelemetry structured event-log emitter for the dist_rl orchestrator."""
+"""OpenTelemetry structured event-log emitter for the RL orchestrator."""
 
 from __future__ import annotations
 

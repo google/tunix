@@ -102,7 +102,7 @@ gcs = [
   "pyarrow>=14.0.1",  # Optional GIL-free GCS streaming I/O for FileTrajectoryStore
 ]
 otel = [
-  # OpenTelemetry metrics and event-log export for dist_rl.
+  # OpenTelemetry metrics and event-log export for distributed RL.
   "etils[epath]",
   "opentelemetry-api>=1.45.0",
   "opentelemetry-sdk>=1.45.0",

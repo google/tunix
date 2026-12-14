@@ -88,7 +88,8 @@ def _validate_and_prepare_qwen3p5_vllm(
 ) -> None:
   """Validates Qwen3.5 vLLM rollout settings and sets default hf_overrides."""
   # Monolithic `rollout_engine="vllm"` constructs in-process `VllmRollout` with
-  # `MappingConfig` weight conversion (unlike dist_rl's out-of-process `vllm`).
+  # `MappingConfig` weight conversion (unlike distributed RL's out-of-process
+  # `vllm`).
   vllm_model_config.validate_vllm_rollout_config(
       model_name,
       sampler_type="inprocess_vllm",

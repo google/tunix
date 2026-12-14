@@ -16,9 +16,9 @@ traces. This section is composed of four main pillars:
     built-in, lightweight tracing system that generates detailed execution
     timelines for deep performance analysis and visualization in Perfetto.
 *   **[Distributed RL OpenTelemetry Event Logs and Perfetto Traces](#distributed-rl-opentelemetry-event-logs-and-perfetto-traces)**:
-    Describes how to convert multi-node `dist_rl` OpenTelemetry event logs (SDK
-    JSONL chunks, OTel Collector files, or Cloud Logging exports) into offline
-    Perfetto traces for visual or programmatic analysis.
+    Describes how to convert multi-node distributed RL OpenTelemetry event logs
+    (SDK JSONL chunks, OTel Collector files, or Cloud Logging exports) into
+    offline Perfetto traces for visual or programmatic analysis.
 
 ## Collected Metrics
 

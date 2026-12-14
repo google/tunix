@@ -29,7 +29,7 @@ BUILTIN_BACKEND_NAMES = frozenset({
 # User backends MUST be factories (callables) to keep Options pure and copyable.
 BackendFactory = Callable[[], LoggingBackend]
 # External plugin `log_scalar()` implementations are called synchronously
-# (including on the `dist_rl` orchestrator asyncio event loop) and must stay
+# (including on the RL orchestrator asyncio event loop) and must stay
 # non-blocking (enqueue in memory and flush off-thread).
 BackendPluginFactory = Callable[["MetricsLoggerOptions"], LoggingBackend | None]
 

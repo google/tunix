@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# OpenTelemetry Collector (contrib) config for dist_rl runs across all recipes
+# OpenTelemetry Collector (contrib) config for distributed RL runs across all
+# recipes
 # (math_gsm8k_dist, deepswe_dist, frozenlake_dist, etc.), on a single host or
 # as the standalone in-cluster Service of `jobset.otel.yaml`.
 #

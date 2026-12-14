@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-r"""Converts dist_rl OTel event logs into a trace the Perfetto UI can open.
+r"""Converts distributed RL OTel event logs into a Perfetto UI trace.
 
-dist_rl processes emit structured OpenTelemetry log records (`tunix.lineage.*`
-and `tunix.event.*`, carrying `tunix.component` and `tunix.operation`) plus one
-`tunix.step.commit` record per train step. This module derives a Perfetto
-timeline directly from the log records without a hardcoded event-to-label table:
+Distributed RL processes emit structured OpenTelemetry log records
+(`tunix.lineage.*` and `tunix.event.*`, carrying `tunix.component` and
+`tunix.operation`) plus one `tunix.step.commit` record per train step. This
+module derives a Perfetto timeline directly from the log records without a
+hardcoded event-to-label table:
 
 * Every `tracking_id` keeps its own track (shared multi-parent entities such as
   packed microbatches render once under `shared` rather than duplicating onto

@@ -59,7 +59,7 @@ from tunix.tests.rl import otel_testing
 from tunix.tests import test_common as tc
 
 # CPU environment setup to simulate multi device env. Use 4 devices so pytest
-# collection does not downgrade XLA_FLAGS below what sibling dist_rl tests need.
+# collection does not downgrade XLA_FLAGS below what sibling RL tests need.
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
 
 

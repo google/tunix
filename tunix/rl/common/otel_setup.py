@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Process-level OpenTelemetry metrics and event-logs bootstrap for dist_rl.
+"""Process-level OpenTelemetry metrics and event-logs bootstrap for RL.
 
 Configured via ``otel_config`` in ``base_dist_config.yaml``. Installs a global
 ``MeterProvider`` and ``LoggerProvider`` exporting to an OTLP/gRPC collector
