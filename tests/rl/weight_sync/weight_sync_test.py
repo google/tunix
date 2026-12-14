@@ -908,6 +908,7 @@ class _RemoteWorkerProxy(abstract_worker.Worker):
     self._worker = worker
     self._info = datatypes.WorkerInfo(
         worker_id=worker.name,
+        instance_id=f"{worker.name}-1",
         roles=frozenset({role.value}),
     )
 
@@ -946,6 +947,7 @@ class RemoteTrainerWorker(_RemoteWorkerProxy):
 
   def __init__(self, worker: _WorkerProcess):
     super().__init__(worker, datatypes.Role.ACTOR)
+    self.release_calls = 0
 
   async def prepare_weight_sync(
       self, sync_request: Any = None, **kwargs: Any
@@ -957,6 +959,7 @@ class RemoteTrainerWorker(_RemoteWorkerProxy):
       self, sync_request: Any = None, **kwargs: Any
   ) -> Any:
     del kwargs  # Unused.
+    self.release_calls += 1
     return self._worker.request("release_weight_sync", sync_request)
 
 
@@ -965,13 +968,18 @@ class RemoteRolloutWorker(_RemoteWorkerProxy):
 
   def __init__(self, worker: _WorkerProcess):
     super().__init__(worker, datatypes.Role.ROLLOUT)
+    self.bind_calls = 0
+    self.metadata_calls = 0
+    self.status_calls = 0
 
   async def bind_weight_sync(self) -> None:
+    self.bind_calls += 1
     self._worker.request("bind_weight_sync")
 
   async def get_weight_sync_metadata(
       self,
   ) -> Sequence[weight_sync.WorkUnitMetadata]:
+    self.metadata_calls += 1
     return self._worker.request("get_weight_sync_metadata")
 
   async def pre_weight_sync(
@@ -997,6 +1005,7 @@ class RemoteRolloutWorker(_RemoteWorkerProxy):
     return self._worker.request("abort_weight_sync", sync_request)
 
   async def get_weight_sync_status(self) -> Mapping[str, Any]:
+    self.status_calls += 1
     return self._worker.request("get_weight_sync_status")
 
 
@@ -1202,9 +1211,30 @@ class WeightSyncE2ETest(absltest.TestCase):
           registry, wid, worker_registry.AdmissionStatus.ACTIVE
       )
 
-    # 4. Run real RaidenHandler and WeightSyncCoordinator in main process
+    # 4. Run real RaidenHandler and WeightSyncCoordinator across two rounds.
+    self._assert_two_round_cached_raiden_sync(
+        registry, trainer_worker_proxy, rollout_worker_proxy
+    )
+
+  def _assert_two_round_cached_raiden_sync(
+      self,
+      registry: worker_registry.WorkerRegistry,
+      trainer_worker_proxy: RemoteTrainerWorker,
+      rollout_worker_proxy: RemoteRolloutWorker,
+  ) -> None:
+    """Runs two rounds to pin steady-state caching and handler source dedup."""
     handler = raiden_handler.RaidenHandler(port=0)
     self.addCleanup(handler.close)
+    controller = handler._transport._controller
+    orig_register = controller.register_work_unit
+    controller_register_calls = 0
+
+    def _counting_register(*args: Any, **kwargs: Any) -> Any:
+      nonlocal controller_register_calls
+      controller_register_calls += 1
+      return orig_register(*args, **kwargs)
+
+    controller.register_work_unit = _counting_register
     coordinator = weight_sync_coordinator.WeightSyncCoordinator(
         registry=registry,
         handler=handler,
@@ -1213,6 +1243,21 @@ class WeightSyncE2ETest(absltest.TestCase):
       result = asyncio.run(coordinator.sync(policy_version=1))
       self.assertTrue(result.success)
       self.assertEqual(coordinator.last_committed_version, 1)
+      self.assertEqual(rollout_worker_proxy.bind_calls, 1)
+      self.assertEqual(rollout_worker_proxy.metadata_calls, 1)
+      self.assertEqual(rollout_worker_proxy.status_calls, 0)
+      self.assertEqual(trainer_worker_proxy.release_calls, 1)
+      r1_controller_calls = controller_register_calls
+      self.assertGreaterEqual(r1_controller_calls, 2)
+
+      result2 = asyncio.run(coordinator.sync(policy_version=2))
+      self.assertTrue(result2.success)
+      self.assertEqual(coordinator.last_committed_version, 2)
+      self.assertEqual(rollout_worker_proxy.bind_calls, 1)
+      self.assertEqual(rollout_worker_proxy.metadata_calls, 1)
+      self.assertEqual(rollout_worker_proxy.status_calls, 1)
+      self.assertEqual(trainer_worker_proxy.release_calls, 2)
+      self.assertEqual(controller_register_calls, r1_controller_calls)
     except weight_sync_coordinator.WeightSyncError as e:
       self.fail(f"WeightSync failed with issues: {e.result.failures}")
 
@@ -1266,19 +1311,10 @@ class WeightSyncE2ETest(absltest.TestCase):
           registry, wid, worker_registry.AdmissionStatus.ACTIVE
       )
 
-    # 4. Run real RaidenHandler and WeightSyncCoordinator in main process
-    handler = raiden_handler.RaidenHandler(port=0)
-    self.addCleanup(handler.close)
-    coordinator = weight_sync_coordinator.WeightSyncCoordinator(
-        registry=registry,
-        handler=handler,
+    # 4. Run real RaidenHandler and WeightSyncCoordinator across two rounds.
+    self._assert_two_round_cached_raiden_sync(
+        registry, trainer_worker_proxy, rollout_worker_proxy
     )
-    try:
-      result = asyncio.run(coordinator.sync(policy_version=1))
-      self.assertTrue(result.success)
-      self.assertEqual(coordinator.last_committed_version, 1)
-    except weight_sync_coordinator.WeightSyncError as e:
-      self.fail(f"WeightSync failed with issues: {e.result.failures}")
 
 
 if __name__ == "__main__":

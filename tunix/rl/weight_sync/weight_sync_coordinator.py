@@ -17,10 +17,10 @@
 `WeightSyncHandler` knows how to talk to a transport; it does not know who the
 participants are. This module supplies that half: it looks workers up by role
 in the `WorkerRegistry`, collects transport-neutral work-unit metadata from
-each side exactly once per round, registers every work unit, and drives the
-round. The default deployment uses `RaidenHandler`, but no coordinator,
-worker protocol, or public result below contains a Raiden type or planner
-option.
+each side (reusing verified destination metadata across steady-state rounds),
+registers sources and new or changed destinations, and drives the round. The
+default deployment uses `RaidenHandler`, but no coordinator, worker protocol, or
+public result below contains a Raiden type or planner option.
 
 One round, in order:
 
@@ -30,23 +30,23 @@ One round, in order:
       rebind arrays, FFI D2H,                                serving; metadata
       return this round's metadata                           and registration
       [source_prepared is set]                               happen before any
-                                    bind_weight_sync()       downtime)
-                                      idempotent; builds
-                                      the synchronizer if
-                                      absent, keeps ports
-                                    get_weight_sync_metadata()
-    [register all units]
+                                                             downtime)
+                                    [cached: get_weight_sync_status()]
+                                    [cold/stale: bind_weight_sync() +
+                                      get_weight_sync_metadata()]
+    [register sources + new/changed destinations]
                                     pre_weight_sync()
                                       stop admitting, drain,
                                       free prefix + KV cache
     [handler.transfer]  --------->  (transport delivers the prepared weights)
+    [release_weight_sync() overlaps here if releases_source_after_transfer]
                                     weight_sync()
                                       materialize into the STAGING copy only;
                                       record pending policy version
                                     post_weight_sync()
                                       atomically publish staging as serving,
                                       rebuild KV cache, resume admitting
-    release_weight_sync()
+    [await or run release_weight_sync()]
 
 When `auto_h2d=False` (deferred-H2D mode), every destination must report
 `auto_h2d=False` in its `WorkUnitMetadata` so `handler.transfer` stages bytes
@@ -569,6 +569,259 @@ def _manifest_payload_bytes(
   )
 
 
+_DeltaLayersSignature = Optional[tuple[tuple[str, int, tuple[int, ...]], ...]]
+_ManifestEntrySig = tuple[str, Optional[tuple[int, ...]], Optional[int]]
+_SourceManifestSignature = tuple[tuple[_ManifestEntrySig, ...], ...]
+_PreflightCacheKey = tuple[_SourceManifestSignature, tuple[str, ...]]
+_Target = tuple[datatypes.WorkerInfo, remote_execution.ActorHandle]
+
+
+@dataclasses.dataclass(frozen=True)
+class _DstMetadataCacheEntry:
+  """Cached bind/metadata state for one live destination incarnation."""
+
+  instance_id: str
+  handle: remote_execution.ActorHandle
+  delta_layers_sig: _DeltaLayersSignature
+  metadata: tuple[weight_sync.WorkUnitMetadata, ...]
+  delta_variables_validated: bool = False
+  registered_metadata: Optional[tuple[weight_sync.WorkUnitMetadata, ...]] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _VerifiedPreflight:
+  """Cached result of a passing `_manifest_mismatches` check."""
+
+  key: _PreflightCacheKey
+  payload_bytes: int
+
+
+class _ControlPlaneCache:
+  """Steady-state coordinator caches with fail-closed invalidation and pruning.
+
+  Caches destination bind/metadata (along with per-incarnation delta variable
+  validation and destination registration state) and verified manifest
+  preflight results (including `payload_bytes`). Every entry is gated on a
+  non-empty `WorkerInfo.instance_id` so incarnation-less workers always re-bind,
+  re-check, and re-register fresh. Departed workers are pruned each round and
+  all caches are cleared on any uncommitted round or `reset_after_recovery()`.
+  """
+
+  def __init__(self) -> None:
+    self.dst_metadata: dict[str, _DstMetadataCacheEntry] = {}
+    self.last_verified_preflight: Optional[_VerifiedPreflight] = None
+    self.last_committed_round: Optional[tuple[str, int]] = None
+
+  def clear(self) -> None:
+    """Drops all cached destination and preflight entries."""
+    self.dst_metadata.clear()
+    self.last_verified_preflight = None
+    self.last_committed_round = None
+
+  def partition_destinations(
+      self,
+      destination_targets: Sequence[_Target],
+      delta_layers: Optional[Mapping[str, _DeltaLayerSpec]],
+  ) -> tuple[
+      list[_Target],
+      list[_Target],
+      _DeltaLayersSignature,
+  ]:
+    """Prunes departed destinations and splits targets into cached vs uncached."""
+    delta_layers_sig: _DeltaLayersSignature = None
+    if delta_layers:
+      delta_layers_sig = tuple(
+          sorted(
+              (name, spec["capacity"], tuple(spec["trainer_shards"]))
+              for name, spec in delta_layers.items()
+          )
+      )
+    active_ids = {info.worker_id for info, _ in destination_targets}
+    self.dst_metadata = {
+        wid: entry
+        for wid, entry in self.dst_metadata.items()
+        if wid in active_ids
+    }
+    cached_targets: list[_Target] = []
+    uncached: list[_Target] = []
+    for info, handle in destination_targets:
+      entry = self.dst_metadata.get(info.worker_id)
+      if (
+          info.instance_id
+          and entry is not None
+          and entry.instance_id == info.instance_id
+          and entry.handle is handle
+          and entry.delta_layers_sig == delta_layers_sig
+      ):
+        cached_targets.append((info, handle))
+      else:
+        self.dst_metadata.pop(info.worker_id, None)
+        uncached.append((info, handle))
+    return cached_targets, uncached, delta_layers_sig
+
+  def verify_cached_statuses(
+      self,
+      cached_targets: Sequence[_Target],
+      status_reports: Sequence[Mapping[str, Any]],
+      *,
+      reject_reset_for_delta: bool,
+  ) -> list[_Target]:
+    """Evicts cached destinations whose live round status mismatches last commit."""
+    expected = self.last_committed_round
+    stale: list[_Target] = []
+    for (info, handle), report in zip(
+        cached_targets, status_reports, strict=True
+    ):
+      if expected is not None and (
+          report.get("req_id"),
+          report.get("uuid"),
+          report.get("phase"),
+      ) == (*expected, "committed"):
+        continue
+      self.dst_metadata.pop(info.worker_id, None)
+      stale.append((info, handle))
+    if reject_reset_for_delta and stale:
+      reset_workers = [info.worker_id for info, _ in stale]
+      raise RuntimeError(
+          f"cached destination(s) {reset_workers} reported stale round status"
+          " before delta round; aborting before quiesce"
+      )
+    return stale
+
+  def lookup_preflight(
+      self,
+      src_metadata: Sequence[weight_sync.WorkUnitMetadata],
+      destination_targets: Sequence[_Target],
+      by_dest: Sequence[tuple[weight_sync.WorkUnitMetadata, ...]],
+  ) -> tuple[Optional[_SourceManifestSignature], Optional[int]]:
+    """Returns `(src_sig, cached_payload_bytes)` on a preflight cache check."""
+    all_cacheable = all(
+        bool(info.instance_id and per_dest)
+        for (info, _), per_dest in zip(
+            destination_targets, by_dest, strict=True
+        )
+    )
+    if not all_cacheable:
+      return None, None
+    src_sig: _SourceManifestSignature = tuple(
+        tuple((v.name, v.shape, v.item_size) for v in m.variables)
+        if m.variables
+        else ((m.unit.data_name, m.global_shape, m.item_size),)
+        for m in src_metadata
+    )
+    has_uncached = any(
+        info.worker_id not in self.dst_metadata
+        for info, _ in destination_targets
+    )
+    if has_uncached or self.last_verified_preflight is None:
+      return src_sig, None
+    dst_sig = tuple(info.worker_id for info, _ in destination_targets)
+    if (src_sig, dst_sig) == self.last_verified_preflight.key:
+      return src_sig, self.last_verified_preflight.payload_bytes
+    return src_sig, None
+
+  def record_verified_destinations(
+      self,
+      destination_targets: Sequence[_Target],
+      by_dest: Sequence[tuple[weight_sync.WorkUnitMetadata, ...]],
+      delta_layers_sig: _DeltaLayersSignature,
+      src_sig: Optional[_SourceManifestSignature],
+      payload_bytes: int,
+  ) -> None:
+    """Stores newly verified destination metadata and preflight key/bytes."""
+    for (info, handle), per_dest in zip(
+        destination_targets, by_dest, strict=True
+    ):
+      if (
+          info.worker_id not in self.dst_metadata
+          and info.instance_id
+          and per_dest
+      ):
+        self.dst_metadata[info.worker_id] = _DstMetadataCacheEntry(
+            instance_id=info.instance_id,
+            handle=handle,
+            delta_layers_sig=delta_layers_sig,
+            metadata=per_dest,
+        )
+    if src_sig is None:
+      self.last_verified_preflight = None
+      return
+    dst_sig = tuple(info.worker_id for info, _ in destination_targets)
+    self.last_verified_preflight = _VerifiedPreflight(
+        key=(src_sig, dst_sig),
+        payload_bytes=payload_bytes,
+    )
+
+  def validate_destination_superset(
+      self,
+      destination_targets: Sequence[_Target],
+      dst_meta_by_dest: Sequence[tuple[weight_sync.WorkUnitMetadata, ...]],
+  ) -> None:
+    """Validates destination superset variables once per cached incarnation."""
+    for (info, _), per_dest in zip(
+        destination_targets, dst_meta_by_dest, strict=True
+    ):
+      entry = self.dst_metadata.get(info.worker_id)
+      if entry is not None and entry.delta_variables_validated:
+        continue
+      for m in per_dest:
+        delta_round_policy.validate_round_variables(m)
+      if entry is not None:
+        self.dst_metadata[info.worker_id] = dataclasses.replace(
+            entry, delta_variables_validated=True
+        )
+
+  def select_registrations(
+      self,
+      src_metadata: Sequence[weight_sync.WorkUnitMetadata],
+      destination_targets: Sequence[_Target],
+      dst_meta_by_dest: Sequence[tuple[weight_sync.WorkUnitMetadata, ...]],
+  ) -> tuple[
+      list[weight_sync.WorkUnitMetadata],
+      list[tuple[str, tuple[weight_sync.WorkUnitMetadata, ...]]],
+  ]:
+    """Returns units needing registration and cached destinations to mark."""
+    to_register: list[weight_sync.WorkUnitMetadata] = list(src_metadata)
+    pending_dests: list[
+        tuple[str, tuple[weight_sync.WorkUnitMetadata, ...]]
+    ] = []
+    for (info, _), per_dest in zip(
+        destination_targets, dst_meta_by_dest, strict=True
+    ):
+      entry = self.dst_metadata.get(info.worker_id)
+      if (
+          entry is not None
+          and entry.registered_metadata is not None
+          and (
+              entry.registered_metadata is per_dest
+              or entry.registered_metadata == per_dest
+          )
+      ):
+        continue
+      to_register.extend(per_dest)
+      if entry is not None:
+        pending_dests.append((info.worker_id, per_dest))
+    return to_register, pending_dests
+
+  def record_registered_destinations(
+      self,
+      registered: Sequence[
+          tuple[str, tuple[weight_sync.WorkUnitMetadata, ...]]
+      ],
+  ) -> None:
+    """Marks cached destinations whose units registered cleanly."""
+    for worker_id, per_dest in registered:
+      entry = self.dst_metadata.get(worker_id)
+      if entry is not None:
+        self.dst_metadata[worker_id] = dataclasses.replace(
+            entry, registered_metadata=per_dest
+        )
+
+  def mark_committed(self, req_id: str, uuid: int) -> None:
+    """Records the committed round key for next-round status verification."""
+    self.last_committed_round = (req_id, uuid)
+
+
 def _manifest_mismatches(
     src_metadata: Sequence[weight_sync.WorkUnitMetadata],
     dst_metadata: Sequence[weight_sync.WorkUnitMetadata],
@@ -993,6 +1246,7 @@ class _RoundState:
   )
   quiesce_attempted: bool = False
   release_source: bool = True
+  release_task: Optional[asyncio.Task[list[BaseException | None]]] = None
   payload_bytes: int = 0
   # True exactly while the blocking transfer may be running in its executor
   # thread. Cancellation cannot reach that thread, so a cancel landing in this
@@ -1149,6 +1403,7 @@ class WeightSyncCoordinator:
     self._in_flight = False
     self._poisoned: Optional[str] = None
     self._last_committed_version: Optional[int] = None
+    self._cache = _ControlPlaneCache()
 
   @property
   def auto_h2d(self) -> bool:
@@ -1220,6 +1475,7 @@ class WeightSyncCoordinator:
     """
     logging.warning("coordinator poison cleared: %s", self._poisoned)
     self._poisoned = None
+    self._cache.clear()
 
   # ---------------------------------------------------------------- lookup
 
@@ -1491,9 +1747,10 @@ class WeightSyncCoordinator:
 
     self._in_flight = True
     start_time = time.monotonic()
+    round_committed = False
     try:
       with self._otel.track_phase("total"):
-        return await self._run_round(
+        result = await self._run_round(
             policy_version,
             extra_config,
             destination_statuses=destination_statuses,
@@ -1501,9 +1758,13 @@ class WeightSyncCoordinator:
             source_prepared=source_prepared,
             round_start_time=start_time,
         )
+      round_committed = True
+      return result
     finally:
       elapsed_time = time.monotonic() - start_time
       logging.info("Weight sync finished in %.2f seconds.", elapsed_time)
+      if not round_committed:
+        self._cache.clear()
       if self._delta_policy is not None and self._delta_policy.round_open:
         # The round did not commit. Closing it unconfirmed makes the next
         # round send the full weights.
@@ -1576,19 +1837,23 @@ class WeightSyncCoordinator:
   def _apply_delta_round(
       self,
       ctx: _RoundState,
-      src_meta_by_source: Sequence[Sequence[weight_sync.WorkUnitMetadata]],
-      src_metadata: list[weight_sync.WorkUnitMetadata],
-      dst_metadata: list[weight_sync.WorkUnitMetadata],
+      src_meta_by_source: Sequence[tuple[weight_sync.WorkUnitMetadata, ...]],
+      destination_targets: Sequence[_Target],
+      dst_meta_by_dest: Sequence[tuple[weight_sync.WorkUnitMetadata, ...]],
       extra_config: dict[str, Any],
   ) -> tuple[
-      list[weight_sync.WorkUnitMetadata],
-      list[weight_sync.WorkUnitMetadata],
+      tuple[weight_sync.WorkUnitMetadata, ...],
+      tuple[tuple[weight_sync.WorkUnitMetadata, ...], ...],
       dict[str, Any],
   ]:
     """Chooses FULL vs DELTA, filters manifests, and updates `payload_bytes`."""
     delta_ctx = ctx.delta
     if self._delta_policy is None or delta_ctx is None:
-      return src_metadata, dst_metadata, extra_config
+      return (
+          tuple(itertools.chain.from_iterable(src_meta_by_source)),
+          tuple(dst_meta_by_dest),
+          extra_config,
+      )
     try:
       decision = self._delta_policy.choose_round_kind({
           sender: delta_round_policy.sender_statuses_from_metadata(per_source)
@@ -1596,18 +1861,23 @@ class WeightSyncCoordinator:
               delta_ctx.senders, src_meta_by_source, strict=True
           )
       })
-      filtered_src = [
-          delta_round_policy.for_round(m, decision.kind) for m in src_metadata
-      ]
+      filtered_src = tuple(
+          delta_round_policy.for_round(m, decision.kind)
+          for m in itertools.chain.from_iterable(src_meta_by_source)
+      )
       if self._handler.accepts_destination_superset:
-        for m in dst_metadata:
-          delta_round_policy.validate_round_variables(m)
-        filtered_dst = dst_metadata
+        self._cache.validate_destination_superset(
+            destination_targets, dst_meta_by_dest
+        )
+        filtered_dst_by_dest = tuple(dst_meta_by_dest)
       else:
-        filtered_dst = [
-            delta_round_policy.for_round(m, decision.kind)
-            for m in dst_metadata
-        ]
+        filtered_dst_by_dest = tuple(
+            tuple(
+                delta_round_policy.for_round(m, decision.kind)
+                for m in per_dest
+            )
+            for per_dest in dst_meta_by_dest
+        )
     except ValueError as e:
       ctx.failures.append(f"delta: {e}")
       raise ctx.to_error(
@@ -1642,7 +1912,80 @@ class WeightSyncCoordinator:
         delta_ctx.base_generation,
         reason_suffix,
     )
-    return filtered_src, filtered_dst, prepared_extra_config
+    return filtered_src, filtered_dst_by_dest, prepared_extra_config
+
+  async def _execute_registrations(
+      self,
+      ctx: _RoundState,
+      to_register: Sequence[weight_sync.WorkUnitMetadata],
+      pending_dests: Sequence[
+          tuple[str, tuple[weight_sync.WorkUnitMetadata, ...]]
+      ],
+      loop: asyncio.AbstractEventLoop,
+  ) -> None:
+    """Runs changed work-unit registrations concurrently with cancel shield."""
+    if not to_register:
+      return
+    # Registrations are independent replacement writes into the handler's
+    # owned controller, so they run concurrently. `return_exceptions=True` is
+    # load-bearing rather than stylistic: an executor future cannot be
+    # cancelled once it is running, so returning on the first exception would
+    # leave the other registrations still writing into the controller while
+    # this round unwinds and the next one starts. Every future settles before
+    # any error is acted on. The shield exists for the same reason
+    # cancellation-side: a cancel cannot stop the executor threads, only orphan
+    # them -- and an orphaned registration landing AFTER the next round
+    # re-registers the same unit would overwrite fresh ports/layout with this
+    # round's stale ones. On cancel, every registration is awaited to
+    # completion before the cancellation propagates.
+    registration_gather = asyncio.gather(
+        *[
+            loop.run_in_executor(
+                None, self._handler.register_work_unit, metadata
+            )
+            for metadata in to_register
+        ],
+        return_exceptions=True,
+    )
+    try:
+      registrations = await asyncio.shield(registration_gather)
+    except asyncio.CancelledError:
+      await registration_gather
+      raise
+    registration_errors: list[BaseException] = []
+    for metadata, result_or_error in zip(
+        to_register, registrations, strict=True
+    ):
+      if isinstance(result_or_error, asyncio.CancelledError):
+        raise result_or_error  # cancellation is never a phase failure
+      if isinstance(result_or_error, BaseException):
+        registration_errors.append(result_or_error)
+        logging.error(
+            "work-unit registration failed: unit=%s shards=%r control=%s"
+            " mesh_shape=%s layout=%s global_shape=%s item_size=%s"
+            " variables=%d error=%r",
+            metadata.unit,
+            metadata.shards,
+            metadata.control_plane_rpc_address,
+            metadata.mesh_shape,
+            metadata.layout,
+            metadata.global_shape,
+            metadata.item_size,
+            len(metadata.variables),
+            result_or_error,
+            exc_info=(
+                type(result_or_error),
+                result_or_error,
+                result_or_error.__traceback__,
+            ),
+        )
+    if registration_errors:
+      ctx.failures.extend(f"registration: {e!r}" for e in registration_errors)
+      raise ctx.to_error(
+          "work-unit registration failed before any destination was"
+          " quiesced; no rollback needed"
+      )
+    self._cache.record_registered_destinations(pending_dests)
 
   def _poison_if_needed(self, ctx: _RoundState) -> None:
     if ctx.state in _POISONING_STATES and not self._poisoned:
@@ -1758,6 +2101,7 @@ class WeightSyncCoordinator:
   async def _run_transfer_phase(
       self,
       ctx: _RoundState,
+      sources: Sequence[_Participant],
       destinations: Sequence[_Participant],
       prepared_request: datatypes.WeightSyncRequest,
       loop: asyncio.AbstractEventLoop,
@@ -1857,6 +2201,22 @@ class WeightSyncCoordinator:
     # Protocol-only noop handlers move zero bytes even when metadata has shapes.
     if self._handler.mode != weight_sync.WeightSyncMode.NOOP:
       self._otel.record_bytes(ctx.payload_bytes)
+
+    # When the transport guarantees transfer already delivered bytes into
+    # destination memory (e.g. Raiden / Basic), overlap source staging release
+    # with remaining destination phases while still awaiting completion in
+    # `finally:`. Checkpoint-backed handlers (FS) keep this False because
+    # destinations still read the staged artifact during `weight_sync`.
+    if self._handler.releases_source_after_transfer:
+      ctx.release_task = asyncio.create_task(
+          self._run_release_sources(
+              sources,
+              prepared_request,
+              req_id=ctx.req_id,
+              policy_version=ctx.policy_version,
+              round_index=ctx.round_index,
+          )
+      )
 
   async def _run_round(
       self,
@@ -1961,20 +2321,54 @@ class WeightSyncCoordinator:
           source_prepared.set()
         register_span.enter_context(self._otel.track_phase("register"))
         bind_kwargs = self._delta_bind_kwargs(src_metadata)
-        await asyncio.gather(*[
-            asyncio.wait_for(
-                handle.asubmit("bind_weight_sync", **bind_kwargs),
-                self._timeouts.bind,
+        cached_targets, uncached_targets, delta_layers_sig = (
+            self._cache.partition_destinations(
+                destination_targets, bind_kwargs.get("delta_layers")
             )
-            for _, handle in destinations
-        ])
-        dst_meta_lists = await asyncio.gather(*[
-            asyncio.wait_for(
-                handle.asubmit("get_weight_sync_metadata"),
-                self._timeouts.metadata,
+        )
+        if cached_targets:
+          # Probe cached destinations before any quiesce or data-plane transfer
+          # so dead workers fail in PREPARING (unpoisoned, zero downtime) and
+          # silent in-place restarts re-bind/re-fetch fresh endpoints.
+          status_reports = await asyncio.gather(*[
+              asyncio.wait_for(
+                  handle.asubmit("get_weight_sync_status"),
+                  self._timeouts.status,
+              )
+              for _, handle in cached_targets
+          ])
+          reject_reset = (
+              ctx.delta is not None and ctx.delta.base_generation is not None
+          )
+          uncached_targets.extend(
+              self._cache.verify_cached_statuses(
+                  cached_targets,
+                  status_reports,
+                  reject_reset_for_delta=reject_reset,
+              )
+          )
+        fetched_by_wid: dict[str, tuple[weight_sync.WorkUnitMetadata, ...]] = {}
+        if uncached_targets:
+          await asyncio.gather(*[
+              asyncio.wait_for(
+                  handle.asubmit("bind_weight_sync", **bind_kwargs),
+                  self._timeouts.bind,
+              )
+              for _, handle in uncached_targets
+          ])
+          dst_meta_lists = await asyncio.gather(*[
+              asyncio.wait_for(
+                  handle.asubmit("get_weight_sync_metadata"),
+                  self._timeouts.metadata,
+              )
+              for _, handle in uncached_targets
+          ])
+          for (info, _), per_dest in zip(
+              uncached_targets, dst_meta_lists, strict=True
+          ):
+            fetched_by_wid[info.worker_id] = tuple(
+                weight_sync.dict_to_metadata(m) for m in per_dest
             )
-            for _, handle in destinations
-        ])
       except asyncio.CancelledError:
         raise
       except Exception as e:  # pylint: disable=broad-except
@@ -1985,11 +2379,13 @@ class WeightSyncCoordinator:
             " quiesced; no rollback needed"
         ) from e
 
-      dst_metadata = [
-          weight_sync.dict_to_metadata(m)
-          for per_dest in dst_meta_lists
-          for m in per_dest
-      ]
+      dst_meta_by_dest = tuple(
+          self._cache.dst_metadata[info.worker_id].metadata
+          if info.worker_id in self._cache.dst_metadata
+          else fetched_by_wid[info.worker_id]
+          for info, _ in destination_targets
+      )
+      dst_metadata = list(itertools.chain.from_iterable(dst_meta_by_dest))
       if not src_metadata or not dst_metadata:
         ctx.failures.append(
             f"metadata: {len(src_metadata)} source, {len(dst_metadata)}"
@@ -2031,20 +2427,32 @@ class WeightSyncCoordinator:
       # the controller pairs variables by exact name and silently skips
       # mismatches, so a bad wire name or shape must stop the round HERE --
       # afterwards it degrades into a lost tensor under a green round.
-      preflight_problems, ctx.payload_bytes = _manifest_mismatches(
-          src_metadata, dst_metadata
+      src_manifest_sig, cached_payload_bytes = self._cache.lookup_preflight(
+          src_metadata,
+          destination_targets,
+          dst_meta_by_dest,
       )
+      if cached_payload_bytes is not None:
+        preflight_problems: list[str] = []
+        ctx.payload_bytes = cached_payload_bytes
+      else:
+        preflight_problems, ctx.payload_bytes = _manifest_mismatches(
+            src_metadata, dst_metadata
+        )
       if preflight_problems:
         ctx.failures.extend(preflight_problems)
-        src_names = []
-        for m in src_metadata:
-          src_names.extend(v.name for v in m.variables)
-        src_names.sort()
-
-        dst_names = []
-        for m in dst_metadata:
-          dst_names.extend(v.name for v in m.variables)
-        dst_names.sort()
+        src_names = sorted(
+            v.name
+            for v in itertools.chain.from_iterable(
+                m.variables for m in src_metadata
+            )
+        )
+        dst_names = sorted(
+            v.name
+            for v in itertools.chain.from_iterable(
+                m.variables for m in dst_metadata
+            )
+        )
         logging.error(
             "manifest preflight failed: %d source var(s), %d destination"
             " var(s), %d problem(s)\n"
@@ -2079,76 +2487,29 @@ class WeightSyncCoordinator:
               f" first: {h2h_problems[0]})"
           )
 
-      src_metadata, dst_metadata, extra_config = self._apply_delta_round(
-          ctx, src_meta_by_source, src_metadata, dst_metadata, extra_config
+      self._cache.record_verified_destinations(
+          destination_targets,
+          dst_meta_by_dest,
+          delta_layers_sig,
+          src_manifest_sig,
+          ctx.payload_bytes,
+      )
+
+      src_metadata, dst_meta_by_dest, extra_config = self._apply_delta_round(
+          ctx,
+          src_meta_by_source,
+          destination_targets,
+          dst_meta_by_dest,
+          extra_config,
       )
 
       loop = asyncio.get_running_loop()
-      # Registrations are independent replacement writes into the handler's
-      # owned controller, so they run concurrently. `return_exceptions=True` is
-      # load-bearing rather than stylistic: an executor future cannot be
-      # cancelled once it is running, so returning on the first exception
-      # would leave the other registrations still writing into the
-      # controller while this round unwinds and the next one starts. Every
-      # future settles before any error is acted on. The shield exists for the
-      # same reason cancellation-side: a cancel cannot stop the executor
-      # threads, only orphan them -- and an orphaned registration landing
-      # AFTER the next round re-registers the same unit would overwrite
-      # fresh ports/layout with this round's stale ones. On cancel, every
-      # registration is awaited to completion before the cancellation
-      # propagates.
-      registration_metadata = (*src_metadata, *dst_metadata)
-      registration_gather = asyncio.gather(
-          *[
-              loop.run_in_executor(
-                  None, self._handler.register_work_unit, metadata
-              )
-              for metadata in registration_metadata
-          ],
-          return_exceptions=True,
+      to_register, pending_dests = self._cache.select_registrations(
+          src_metadata,
+          destination_targets,
+          dst_meta_by_dest,
       )
-      try:
-        registrations = await asyncio.shield(registration_gather)
-      except asyncio.CancelledError:
-        await registration_gather
-        raise
-      registration_errors: list[BaseException] = []
-      for metadata, result_or_error in zip(
-          registration_metadata, registrations
-      ):
-        if isinstance(result_or_error, asyncio.CancelledError):
-          raise result_or_error  # cancellation is never a phase failure
-        if isinstance(result_or_error, BaseException):
-          registration_errors.append(result_or_error)
-          # `WeightSyncError` carries these failures structurally, but an
-          # uncaught exception renderer normally prints only its outer
-          # message. Log the unit and original traceback here so a production
-          # registration failure remains diagnosable.
-          logging.error(
-              "work-unit registration failed: unit=%s shards=%r control=%s"
-              " mesh_shape=%s layout=%s global_shape=%s item_size=%s"
-              " variables=%d error=%r",
-              metadata.unit,
-              metadata.shards,
-              metadata.control_plane_rpc_address,
-              metadata.mesh_shape,
-              metadata.layout,
-              metadata.global_shape,
-              metadata.item_size,
-              len(metadata.variables),
-              result_or_error,
-              exc_info=(
-                  type(result_or_error),
-                  result_or_error,
-                  result_or_error.__traceback__,
-              ),
-          )
-      if registration_errors:
-        ctx.failures.extend(f"registration: {e!r}" for e in registration_errors)
-        raise ctx.to_error(
-            "work-unit registration failed before any destination was"
-            " quiesced; no rollback needed"
-        )
+      await self._execute_registrations(ctx, to_register, pending_dests, loop)
       register_span.close()
 
       prepared_request = self.build_request(
@@ -2166,13 +2527,13 @@ class WeightSyncCoordinator:
         # host staging DRAM while rollouts keep serving; downtime starts only
         # at pre_weight_sync right before H2D.
         await self._run_transfer_phase(
-            ctx, destinations, prepared_request, loop
+            ctx, sources, destinations, prepared_request, loop
         )
         await self._run_pre_phase(ctx, destinations, prepared_request)
       else:
         await self._run_pre_phase(ctx, destinations, prepared_request)
         await self._run_transfer_phase(
-            ctx, destinations, prepared_request, loop
+            ctx, sources, destinations, prepared_request, loop
         )
 
       ctx.state = RoundState.H2D_IN_PROGRESS
@@ -2222,6 +2583,7 @@ class WeightSyncCoordinator:
       ctx.state = RoundState.COMMITTED
       self._last_committed_version = policy_version
       self._confirm_delta_round(ctx)
+      self._cache.mark_committed(req_id, uuid)
       for wid, handle in destinations:
         ctx.worker_reports.setdefault(
             wid,
@@ -2404,6 +2766,7 @@ class WeightSyncCoordinator:
               req_id=req_id,
               policy_version=policy_version,
               round_index=round_index,
+              release_task=ctx.release_task,
           )
         else:
           logging.error(
@@ -2465,7 +2828,7 @@ class WeightSyncCoordinator:
           )
           await asyncio.sleep(_SOURCE_RELEASE_RETRY_BACKOFF_S)
 
-  async def _release_sources(
+  async def _run_release_sources(
       self,
       sources: Sequence[_Participant],
       release_request: datatypes.WeightSyncRequest,
@@ -2473,19 +2836,10 @@ class WeightSyncCoordinator:
       req_id: str,
       policy_version: int,
       round_index: int,
-  ) -> None:
-    """Releases staged weights on source workers with shielded completion."""
-    # Shielded AND awaited to completion on cancellation. The shield
-    # alone only stops the cancel from killing the release; the awaiting
-    # coroutine still leaves immediately, so the release would run on
-    # behind a round the caller already considers over -- overlapping the
-    # next round's prepare, or a close() that frees what it is reading.
-    # Because `TimeoutError` is not retried, worst-case wait here is
-    # typically bounded to one `timeouts.release` deadline (or up to
-    # `_SOURCE_RELEASE_MAX_ATTEMPTS * timeouts.release` plus backoff if
-    # every attempt fails late with a non-timeout transport error).
+  ) -> list[BaseException | None]:
+    """Runs source releases under truthful OTel `release` phase timing."""
     with self._otel.track_phase("release"):
-      release_gather = asyncio.gather(
+      return await asyncio.gather(
           *[
               self._release_one_source(
                   wid,
@@ -2499,20 +2853,50 @@ class WeightSyncCoordinator:
           ],
           return_exceptions=True,
       )
-      try:
-        release_errors = await asyncio.shield(release_gather)
-      except asyncio.CancelledError:
-        release_errors = await release_gather
-        for (wid, _), error in zip(sources, release_errors):
-          if isinstance(error, BaseException):
-            logging.warning(
-                "source %s failed to release round %d staging during a"
-                " cancellation: %r",
-                wid,
-                round_index,
-                error,
-            )
-        raise
+
+  async def _release_sources(
+      self,
+      sources: Sequence[_Participant],
+      release_request: datatypes.WeightSyncRequest,
+      *,
+      req_id: str,
+      policy_version: int,
+      round_index: int,
+      release_task: Optional[asyncio.Task[list[BaseException | None]]] = None,
+  ) -> None:
+    """Releases staged weights on source workers with shielded completion."""
+    # Shielded AND awaited to completion on cancellation. The shield
+    # alone only stops the cancel from killing the release; the awaiting
+    # coroutine still leaves immediately, so the release would run on
+    # behind a round the caller already considers over -- overlapping the
+    # next round's prepare, or a close() that frees what it is reading.
+    # Because `TimeoutError` is not retried, worst-case wait here is
+    # typically bounded to one `timeouts.release` deadline (or up to
+    # `_SOURCE_RELEASE_MAX_ATTEMPTS * timeouts.release` plus backoff if
+    # every attempt fails late with a non-timeout transport error).
+    task = release_task or asyncio.create_task(
+        self._run_release_sources(
+            sources,
+            release_request,
+            req_id=req_id,
+            policy_version=policy_version,
+            round_index=round_index,
+        )
+    )
+    try:
+      release_errors = await asyncio.shield(task)
+    except asyncio.CancelledError:
+      release_errors = await task
+      for (wid, _), error in zip(sources, release_errors):
+        if isinstance(error, BaseException):
+          logging.warning(
+              "source %s failed to release round %d staging during a"
+              " cancellation: %r",
+              wid,
+              round_index,
+              error,
+          )
+      raise
     for (wid, _), error in zip(sources, release_errors):
       if isinstance(error, BaseException):
         logging.warning(

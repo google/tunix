@@ -27,7 +27,9 @@ stylistic: the handler calls the controller directly now, so a kwarg the real
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
+import threading
 from typing import Any, Optional
 from unittest import mock
 
@@ -880,8 +882,9 @@ class RaidenHandlerTest(absltest.TestCase):
 
   def test_accepts_destination_superset_is_true(self):
     self.assertTrue(self.handler.accepts_destination_superset)
+    self.assertTrue(self.handler.releases_source_after_transfer)
 
-  def test_base_handler_accepts_destination_superset_defaults_false(self):
+  def test_base_handler_capabilities_default_false(self):
     class _MinimalHandler(weight_sync.WeightSyncHandler):
 
       @property
@@ -903,7 +906,189 @@ class RaidenHandlerTest(absltest.TestCase):
         del src_units, dst_units, generation
         return weight_sync.TransferResult(req_id=req_id or "", success=True)
 
-    self.assertFalse(_MinimalHandler().accepts_destination_superset)
+    minimal = _MinimalHandler()
+    self.assertFalse(minimal.accepts_destination_superset)
+    self.assertFalse(minimal.releases_source_after_transfer)
+
+  def test_register_deduplicates_unchanged_and_telemetry_only_updates(self):
+    base_w = weight_sync.TensorMetadata(
+        name="moe/wi",
+        shape=(16, 64),
+        mesh_shape=(2, 2),
+        layout=(1, 0),
+        item_size=1,
+        layer_idx=0,
+        sharding_spec=("x", "y"),
+    )
+    patch_v1 = weight_sync.patch_tensor_metadata(
+        base_w, segment_words=40, layer_idx=1, patch_capacity=23
+    )
+    base_meta = make_metadata(
+        SRC,
+        mesh_shape=(2, 2),
+        mesh_axes=("x", "y"),
+        variables=(base_w, patch_v1),
+        auto_h2d=None,
+    )
+    with mock.patch.object(
+        raiden_handler._RaidenTransport,
+        "_validate_metadata",
+        wraps=raiden_handler._RaidenTransport._validate_metadata,
+    ) as validate_spy:
+      self.handler.register_work_unit(base_meta)
+      self.assertEqual(self.controller.register_work_unit.call_count, 1)
+      self.assertEqual(validate_spy.call_count, 1)
+
+      # Identical registration and per-round telemetry-only updates skip both
+      # validation and controller registration.
+      self.handler.register_work_unit(base_meta)
+      telemetry_only = dataclasses.replace(
+          base_meta,
+          checksums={"moe/wi": 1.0},
+          delta_device_statuses=("ok",),
+      )
+      self.handler.register_work_unit(telemetry_only)
+      self.assertEqual(self.controller.register_work_unit.call_count, 1)
+      self.assertEqual(validate_spy.call_count, 1)
+
+      # Any structural change (shards, patch_capacity, auto_h2d) re-registers.
+      self.handler.register_work_unit(
+          dataclasses.replace(base_meta, shards=("10.0.0.1:20099",))
+      )
+      self.assertEqual(self.controller.register_work_unit.call_count, 2)
+
+      patch_v2 = weight_sync.patch_tensor_metadata(
+          base_w, segment_words=40, layer_idx=1, patch_capacity=31
+      )
+      self.handler.register_work_unit(
+          dataclasses.replace(
+              base_meta,
+              shards=("10.0.0.1:20099",),
+              variables=(base_w, patch_v2),
+          )
+      )
+      self.assertEqual(self.controller.register_work_unit.call_count, 3)
+
+      self.handler.register_work_unit(
+          dataclasses.replace(
+              base_meta,
+              shards=("10.0.0.1:20099",),
+              variables=(base_w, patch_v2),
+              auto_h2d=False,
+          )
+      )
+      self.assertEqual(self.controller.register_work_unit.call_count, 4)
+
+  def test_register_failure_does_not_cache_and_preserves_prior_state(self):
+    meta_v1 = make_metadata(SRC)
+    self.controller.register_work_unit.side_effect = RuntimeError("transient")
+    with self.assertRaisesRegex(RuntimeError, "transient"):
+      self.handler.register_work_unit(meta_v1)
+    self.assertNotIn(SRC, self.handler.registered_units)
+
+    # Retrying after failure succeeds and caches `meta_v1`.
+    self.controller.register_work_unit.side_effect = None
+    self.handler.register_work_unit(meta_v1)
+    self.assertEqual(self.controller.register_work_unit.call_count, 2)
+    self.assertIn(SRC, self.handler.registered_units)
+
+    # Failed replacement does not overwrite the cached `meta_v1` entry.
+    meta_v2 = make_metadata(SRC, shards=("10.0.0.1:20099",))
+    self.controller.register_work_unit.side_effect = RuntimeError("boom")
+    with self.assertRaisesRegex(RuntimeError, "boom"):
+      self.handler.register_work_unit(meta_v2)
+
+    self.controller.register_work_unit.side_effect = None
+    # Repeating `meta_v1` still hits cache; retrying `meta_v2` re-attempts.
+    self.handler.register_work_unit(meta_v1)
+    self.assertEqual(self.controller.register_work_unit.call_count, 3)
+    self.handler.register_work_unit(meta_v2)
+    self.assertEqual(self.controller.register_work_unit.call_count, 4)
+
+  def test_concurrent_register_different_units_parallel_and_same_unit_serialized(
+      self,
+  ):
+    # Distinct units must run `controller.register_work_unit` concurrently
+    # (preserving Round-0 multi-unit parallelism).
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def _parallel_register(**kwargs):
+      del kwargs
+      barrier.wait()
+
+    self.controller.register_work_unit.side_effect = _parallel_register
+    errors: list[BaseException] = []
+
+    def _run(meta):
+      try:
+        self.handler.register_work_unit(meta)
+      except BaseException as exc:  # pylint: disable=broad-except
+        errors.append(exc)
+
+    t1 = threading.Thread(target=_run, args=(make_metadata(SRC),))
+    t2 = threading.Thread(target=_run, args=(make_metadata(DST),))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    self.assertEmpty(errors)
+    self.assertEqual(self.handler.registered_units, frozenset({SRC, DST}))
+
+    # Concurrent registrations for the SAME unit must serialize so cached
+    # normalized metadata never drifts from the last controller call.
+    in_flight = 0
+    overlap_detected = False
+    observed_shards: list[tuple[str, ...]] = []
+    state_lock = threading.Lock()
+    first_entered = threading.Event()
+    second_started = threading.Event()
+    second_entered = threading.Event()
+    release_first = threading.Event()
+    self.addCleanup(release_first.set)
+
+    def _serialized_register(**kwargs):
+      nonlocal in_flight, overlap_detected
+      shards = tuple(kwargs["shards"])
+      with state_lock:
+        in_flight += 1
+        if in_flight > 1:
+          overlap_detected = True
+        first_call = len(observed_shards) == 0 and not first_entered.is_set()
+        if first_call:
+          first_entered.set()
+      if first_call:
+        release_first.wait(timeout=2.0)
+      else:
+        second_entered.set()
+      with state_lock:
+        observed_shards.append(shards)
+        in_flight -= 1
+
+    def _run_second(meta):
+      second_started.set()
+      _run(meta)
+
+    self.controller.register_work_unit.side_effect = _serialized_register
+    meta_a = make_metadata(SRC, shards=("10.0.0.1:21001",))
+    meta_b = make_metadata(SRC, shards=("10.0.0.1:21002",))
+    ta = threading.Thread(target=_run, args=(meta_a,))
+    tb = threading.Thread(target=_run_second, args=(meta_b,))
+    ta.start()
+    self.assertTrue(first_entered.wait(timeout=2.0))
+    tb.start()
+    self.assertTrue(second_started.wait(timeout=2.0))
+    # Negative control: `tb` must block on `unit_lock` while `ta` is held.
+    self.assertFalse(second_entered.wait(timeout=0.05))
+    release_first.set()
+    ta.join(timeout=5.0)
+    tb.join(timeout=5.0)
+    self.assertEmpty(errors)
+    self.assertTrue(second_entered.is_set())
+    self.assertFalse(overlap_detected)
+    self.assertLen(observed_shards, 2)
+    self.assertEqual(
+        self.handler._transport._registered[SRC].shards, observed_shards[-1]
+    )
 
 
 def _controller_supports_variable_fingerprint_plan_cache() -> bool:

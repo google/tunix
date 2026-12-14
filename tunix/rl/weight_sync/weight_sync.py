@@ -546,10 +546,13 @@ class WeightSyncHandler(abc.ABC):
     """Registers one source or destination work unit with the transport.
 
     Registration is keyed by the unit id, so re-registering the same unit
-    replaces its entry rather than adding one. Both sides re-register every
-    round: the source because each policy version may prepare a new artifact
-    or placement, the destination because replacement registration is how a
-    transport learns of a restarted worker's new resources.
+    replaces its entry rather than adding one. Destination units register on
+    the first round, whenever their registration metadata or worker incarnation
+    changes, and after any uncommitted round; source units register each round
+    and transports whose registrations persist across transfers (such as
+    `RaidenHandler`) may deduplicate unchanged registrations internally.
+    Handlers must not rely on per-round `register_work_unit` side effects for
+    unchanged destination incarnations.
 
     There is deliberately no per-round `unregister`: registration is a
     replace-by-id operation, and handler lifetime cleanup belongs in `close`.
@@ -594,6 +597,20 @@ class WeightSyncHandler(abc.ABC):
     `RaidenHandler`). Keeping destinations registered on their full superset
     avoids re-registering every destination on FULL <-> DELTA switches while
     preserving the transport's plan cache.
+    """
+    return False
+
+  @property
+  def releases_source_after_transfer(self) -> bool:
+    """Whether source staging is unused once `transfer` returns success.
+
+    False by default so pull-on-H2D transports (such as checkpoint-backed
+    `FSHandler`, where destinations read the staged artifact during
+    `weight_sync`) keep source staging alive until the round finishes.
+    Push-to-destination transports whose `transfer` copies bytes into
+    destination memory before returning (such as `RaidenHandler` and
+    `BasicWeightSyncHandler`) override this to True so the coordinator can
+    overlap `release_weight_sync` with destination H2D and publish.
     """
     return False
 
@@ -667,8 +684,11 @@ class WeightSyncDestination(Protocol):
   async def bind_weight_sync(self) -> None:
     """Binds this worker's destination-side transport resources.
 
-    Idempotent and called every round. A network transport normally keeps its
-    listener endpoints stable across calls; a restarted worker binds fresh
+    Idempotent; called for uncached destinations (first round, new or restarted
+    incarnations, `delta_layers` changes, or after any uncommitted round), while
+    steady-state live incarnations reuse cached bind/metadata after pre-quiesce
+    `get_weight_sync_status` verification. A network transport normally keeps
+    its listener endpoints stable across calls; a restarted worker binds fresh
     resources here and the round's replacement registration picks them up.
 
     Deliberately a separate step from `pre_weight_sync`: the metadata is
@@ -766,7 +786,9 @@ class WeightSyncDestination(Protocol):
   async def get_weight_sync_status(self) -> Mapping[str, Any]:
     """The worker's view of its current round: `WorkerRoundTracker.report()`.
 
-    Consulted by the coordinator whenever a phase RPC fails, to distinguish a
-    lost reply from unfinished work.
+    Consulted by the coordinator both before quiescing cached destinations on
+    steady-state rounds (to verify liveness and detect silent in-place restarts)
+    and whenever a phase RPC fails (to distinguish a lost reply from unfinished
+    work).
     """
     ...

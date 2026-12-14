@@ -196,6 +196,7 @@ class BasicTransportSyncTest(absltest.TestCase):
 
   def test_mode_reports_basic(self):
     self.assertIs(self.handler.mode, weight_sync.WeightSyncMode.BASIC)
+    self.assertTrue(self.handler.releases_source_after_transfer)
 
   def test_multi_round_sync_success(self):
     # Round 1
