@@ -34,6 +34,7 @@ import grain
 from tunix.deployment.launch import resolve_config
 from tunix.examples.rl.deepswe import deepswe
 from tunix.experimental.examples.deepswe_dist import sandbox_utils
+from tunix.rl.infra.orchestrator import dataset_utils
 
 # The records are the DeepSWE task records (`data_config`).
 create_dataset = deepswe.create_dataset
@@ -58,8 +59,7 @@ def prewarm_sandboxes(
     max_concurrency: int,
     max_warmpool_replicas: int,
     initial_lookahead_steps: int | None = None,
-    retained_previous_batches: int | None = None,
-) -> Iterator[Iterable[dict[str, object]]]:
+) -> Iterator[dataset_utils.PromptItemsScope[dict[str, object]]]:
   """Warms job-scoped `SandboxFleet` pools ahead of dispatch when enabled."""
   if isinstance(batch_size, bool) or batch_size <= 0:
     raise ValueError(f"batch_size must be positive, got {batch_size!r}.")
@@ -70,14 +70,6 @@ def prewarm_sandboxes(
         "initial_lookahead_steps must be positive when set, got"
         f" {initial_lookahead_steps!r}."
     )
-  if retained_previous_batches is not None and (
-      isinstance(retained_previous_batches, bool)
-      or retained_previous_batches <= 0
-  ):
-    raise ValueError(
-        "retained_previous_batches must be positive when set, got"
-        f" {retained_previous_batches!r}."
-    )
   use_agent_sandbox = env_kwargs["use_agent_sandbox"]
   if not isinstance(use_agent_sandbox, bool):
     raise TypeError(
@@ -85,7 +77,7 @@ def prewarm_sandboxes(
         f" {type(use_agent_sandbox).__name__}."
     )
   if not use_agent_sandbox:
-    yield prompt_items
+    yield dataset_utils.PromptItemsScope(items=prompt_items)
     return
 
   scaffold = env_kwargs["scaffold"]
@@ -105,30 +97,20 @@ def prewarm_sandboxes(
       teardown_on_exit=False,
   )
   try:
-    # Default startup lookahead and previous-batch retention for training
-    # (`DispatchWindow` capacity `max_staleness + 1` batches plus
-    # `iter_dataset_async` read-ahead `prefetch_size=batch_size`, i.e. 1 full
-    # batch, plus up to 2 items parked in `admit()` / the dataset executor):
-    #   - Startup lookahead: `max_staleness + 1` batches behind Batch 0, warming
-    #     batches `0..max_staleness+1` concurrently (all startup batches plus
-    #     one prefetch batch; trades batch-0 priority for parallel pool spinup).
-    #   - Retained previous batches: with `trajectory_completion`, up to
-    #     `2 * max_staleness` batches can advance past an in-flight straggler,
-    #     plus `1` prefetched batch and `ceil(2 / batch_size)` parked items.
-    # Callers for other modes (such as `run_mode=eval` in
-    # `prompt_items_context`) pass explicit bounds instead.
-    # Wrap with `itertools.islice` so `iter_dataset_async` hitting EOF does not
-    # call `prewarm.close()` while final batches are still rolling out;
-    # `closing()` tears pools down when the run ends.
+    # Startup lookahead warms `0..initial_lookahead_steps` batches concurrently
+    # in a single batched `LookaheadWarmer` reconcile (defaulting to
+    # `max_staleness + 1` for training; `run_mode=eval` passes an explicit wave
+    # lookahead). Each prompt's warm pool stays live until the program notifies
+    # `on_prompt_finished(prompt_idx)`, supporting training (with or without
+    # `drop_zero_variance_groups=True`) and evaluation without fixed batch-read
+    # retention heuristics. Wrap with `itertools.islice` so `iter_dataset_async`
+    # hitting EOF does not call `prewarm.close()` while final batches are still
+    # rolling out; `closing()` tears pools down when the run ends.
     # TODO(atwigg): Apply checkpoint-resume `skip_count` to `prompt_items`
-    # before constructing `PrewarmDatasetIterator` so resumed runs do not
-    # warm and unwarm skipped batches.
+    # before constructing `PrewarmDatasetIterator` so resumed runs do not warm
+    # and then unwarm skipped or non-admitted prompts before the first dispatch.
     if initial_lookahead_steps is None:
       initial_lookahead_steps = max_staleness + 1
-    if retained_previous_batches is None:
-      retained_previous_batches = (
-          2 * max_staleness + 1 + math.ceil(2 / batch_size)
-      )
     with contextlib.closing(
         sandbox_utils.PrewarmDatasetIterator(
             prompt_items,
@@ -137,13 +119,15 @@ def prewarm_sandboxes(
             batch_size=batch_size,
             max_warmpool_replicas=max_warmpool_replicas,
             initial_lookahead_steps=initial_lookahead_steps,
-            retained_previous_batches=retained_previous_batches,
             unwarm_on_exhaustion=False,
             scaffold=scaffold,
         )
     ) as prewarm:
-      yield typing.cast(
-          Iterable[dict[str, object]], itertools.islice(prewarm, None)
+      yield dataset_utils.PromptItemsScope(
+          items=typing.cast(
+              Iterable[dict[str, object]], itertools.islice(prewarm, None)
+          ),
+          on_prompt_finished=prewarm.finish_item,
       )
   finally:
     sandbox_utils.teardown_global_fleet(reap_run=True)
@@ -152,7 +136,9 @@ def prewarm_sandboxes(
 def prompt_items_context(
     hp: resolve_config.DistHyperParameters,
     prompt_items: grain.MapDataset[dict[str, object]],
-) -> contextlib.AbstractContextManager[Iterable[dict[str, object]]]:
+) -> contextlib.AbstractContextManager[
+    dataset_utils.PromptItemsScope[dict[str, object]]
+]:
   """`orchestrator.PromptItemsContext` that prewarms one pool per generation."""
   grpo = hp.config_mapping("agentic_grpo_config")
   if hp.config["run_mode"] == "eval":
@@ -169,27 +155,14 @@ def prompt_items_context(
     #   - Startup lookahead (`L0 = ceil(B / b)`): warms batches `0..L0`
     #     (`(L0 + 1) * b` prompts, i.e., Wave 0 plus one lookahead chunk) while
     #     workers start.
-    #   - Retained previous batches (`R = ceil(2 * B / b)`): `EvalProgram`
-    #     reads via `iter_dataset_async(..., prefetch_size=B)`, so after `c`
-    #     prompts are dispatched the iterator has read at most `p <= c + B + 1`
-    #     items (`B` queued + 1 parked in the producer). Batch `j` is evicted at
-    #     read `p = (j + R + 1) * b + 1`, which requires
-    #     `c >= (j + 1) * b + (R * b - B) >= (j + 1) * b + B`: at least one full
-    #     eval wave (`B` prompts) dispatched after Batch `j`'s last prompt.
-    #   - Worst-case steady-state warm footprint is `(R + 2) * b * attempts`
-    #     (~`2 * max_in_flight_attempts + 2 * b * attempts` pods, capped by
-    #     dataset size).
-    #   - Routing caveat: unlike `StandardRLProgram`, `EvalProgram` has no
-    #     staleness barrier, and `DefaultRouter` hashes `traj_id` to workers
-    #     without load balancing, so at full `max_in_flight_attempts` some
-    #     attempts can queue on a worker before `fleet.acquire()`. An acquire
-    #     after eviction fails (failing the run when
-    #     `eval_config.fail_on_failed_attempts` is true, the default).
+    #   - Pool retirement: each prompt's warm pool stays live until
+    #     `EvalProgram` invokes `on_prompt_finished(prompt_idx)` after all
+    #     `attempts` complete and are scored, avoiding premature eviction when
+    #     straggler attempts queue behind faster prompts.
     batch_size = min(
         prompts_per_wave, max(1, _EVAL_BATCH_ATTEMPTS // attempts)
     )
     initial_lookahead_steps = math.ceil(prompts_per_wave / batch_size)
-    retained_previous_batches = math.ceil(2 * prompts_per_wave / batch_size)
     return prewarm_sandboxes(
         prompt_items,
         batch_size=batch_size,
@@ -198,15 +171,6 @@ def prompt_items_context(
         max_concurrency=_MAX_CONCURRENCY,
         max_warmpool_replicas=attempts,
         initial_lookahead_steps=initial_lookahead_steps,
-        retained_previous_batches=retained_previous_batches,
-    )
-  if grpo["drop_zero_variance_groups"]:
-    raise ValueError(
-        "experimental.examples.deepswe_dist.prewarm does not support"
-        " agentic_grpo_config.drop_zero_variance_groups=True: tied-group"
-        " replacements advance PrewarmDatasetIterator past its fixed"
-        " max_staleness retention window while straggler sandboxes are still"
-        " active."
     )
   num_generations = int(grpo["num_generations"])
   return prewarm_sandboxes(

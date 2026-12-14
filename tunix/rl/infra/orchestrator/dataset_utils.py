@@ -16,14 +16,34 @@
 
 import asyncio
 import collections
-from collections.abc import AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 import concurrent.futures
 import contextlib
+import dataclasses
 import itertools
 import threading
-from typing import TypeVar
+from typing import Generic, TypeVar
 
 _T = TypeVar("_T")
+
+
+@dataclasses.dataclass(frozen=True)
+class PromptItemsScope(Generic[_T]):
+  """Prompt items paired with an optional prompt-completion callback.
+
+  Attributes:
+    items: Prompt iterable consumed by the orchestrator.
+    on_prompt_finished: Optional callback invoked with a prompt's 0-based
+      `prompt_idx` in `items` (counting skipped items) once that prompt will no
+      longer be used. May run on the `_DATASET_EXECUTOR` thread (via `on_skip`)
+      as well as on the `asyncio` event loop, so it must be thread-safe and
+      non-blocking. `prompt_idx` matches the provider's own item count only
+      while nothing filters or pre-skips between the provider and `items`.
+  """
+
+  items: Iterable[_T]
+  on_prompt_finished: Callable[[int], None] | None = None
+
 
 _DATASET_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=2,
@@ -44,11 +64,34 @@ def total_prompt_groups(
   return (max_steps + extra_steps) * batch_size
 
 
+def _notify_skipped_range(
+    count: int, on_skip: Callable[[int], None] | None
+) -> None:
+  if on_skip is not None:
+    for skipped_idx in range(count):
+      on_skip(skipped_idx)
+
+
+def _skip_prefix(
+    enum_it: Iterator[tuple[int, _T]],
+    skip_count: int,
+    on_skip: Callable[[int], None] | None,
+) -> None:
+  if skip_count <= 0:
+    return
+  if on_skip is None:
+    collections.deque(itertools.islice(enum_it, skip_count), maxlen=0)
+    return
+  for skipped_idx, _ in itertools.islice(enum_it, skip_count):
+    on_skip(skipped_idx)
+
+
 async def iter_dataset_async(
     dataset: Iterable[_T],
     *,
     skip_count: int = 0,
     prefetch_size: int = 1,
+    on_skip: Callable[[int], None] | None = None,
 ) -> AsyncIterator[tuple[int, _T]]:
   """Iterates over `dataset` on a background thread with bounded prefetching.
 
@@ -67,13 +110,17 @@ async def iter_dataset_async(
       checkpoint).
     prefetch_size: Maximum number of `(prompt_idx, prompt_item)` pairs to buffer
       ahead of the consumer.
+    on_skip: Optional callback invoked with each skipped 0-based `prompt_idx`
+      when `skip_count > 0`.
 
   Yields:
     `(prompt_idx, prompt_item)` tuples with 0-based `prompt_idx` matching
     `enumerate(dataset)`.
   """
   if isinstance(dataset, (list, tuple)):
-    for prompt_idx in range(max(0, skip_count), len(dataset)):
+    clamped_skip = max(0, min(skip_count, len(dataset)))
+    _notify_skipped_range(clamped_skip, on_skip)
+    for prompt_idx in range(clamped_skip, len(dataset)):
       yield prompt_idx, dataset[prompt_idx]
     return
 
@@ -89,8 +136,7 @@ async def iter_dataset_async(
     raw_it = iter(dataset)
     try:
       enum_it = enumerate(raw_it)
-      if skip_count > 0:
-        collections.deque(itertools.islice(enum_it, skip_count), maxlen=0)
+      _skip_prefix(enum_it, skip_count, on_skip)
       return raw_it, enum_it
     except BaseException:
       close_fn = getattr(raw_it, "close", None)

@@ -25,19 +25,19 @@ through the engine and scores each prompt's attempts as training does
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 import dataclasses
 import math
 
 from absl import logging
 import numpy as np
+from tunix.rl import rl_program
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
 from tunix.rl.algo import reward_manager as reward_manager_lib
 from tunix.rl.common import datatypes
 from tunix.rl.infra.orchestrator import dataset_utils
 from tunix.rl.infra.orchestrator import rl_engine_interface
-from tunix.rl import rl_program
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.utils import trajectory_logger
 
@@ -228,6 +228,7 @@ async def evaluate(
     config: EvalConfig,
     reward_manager: reward_manager_lib.AbstractRewardManager,
     log_attempt: LogAttemptFn | None = None,
+    on_prompt_finished: Callable[[int], None] | None = None,
 ) -> EvalResult:
   """Runs one evaluation pass and returns its result.
 
@@ -247,6 +248,8 @@ async def evaluate(
     reward_manager: Scores the attempts (see `rl_program.score_group`).
     log_attempt: Receives one record per attempt once its prompt is scored, or
       None.
+    on_prompt_finished: Optional callback invoked with a prompt's 0-based
+      `prompt_idx` once all its attempts complete and are scored.
 
   Returns:
     The result of the pass.
@@ -259,6 +262,7 @@ async def evaluate(
   attempts = config.attempts_per_prompt
   # Attempts received so far of the prompts that still miss some.
   pending: dict[str, dict[int, datatypes.TrajectoryItem]] = {}
+  pending_indices: dict[Hashable, int] = {}
   prompt_rewards: list[list[float]] = []
   reward_log_metrics: list[rl_program.RewardLogMetrics] = []
   failed_attempts = 0
@@ -288,6 +292,7 @@ async def evaluate(
       prompt_id = f"eval_{prompt_idx}"
       wave.append({**prompt_item, "prompt_id": prompt_id})
       pending[prompt_id] = {}
+      pending_indices[prompt_id] = prompt_idx
     if wave:
       await engine.dispatch_rollouts(
           wave,
@@ -302,6 +307,7 @@ async def evaluate(
       group = _take_completed_group(pending, item, attempts)
       if group is None:
         continue
+      finished_idx = pending_indices.pop(item.prompt_id)
       rewards, log_metrics = await asyncio.to_thread(
           rl_program.score_group,
           group,
@@ -331,6 +337,8 @@ async def evaluate(
       prompt_rewards.append(rewards)
       if log_metrics:
         reward_log_metrics.append(log_metrics)
+      if on_prompt_finished is not None:
+        on_prompt_finished(finished_idx)
 
   if not prompt_rewards:
     raise ValueError("The evaluation dataset has no prompts.")
@@ -381,29 +389,32 @@ class EvalProgram(rl_program.RLProgram):
       fail_on_failed_attempts: bool,
       metrics_logging_options: metrics_logger_lib.MetricsLoggerOptions | None,
       trajectory_log_dir: str,
+      on_prompt_finished: Callable[[int], None] | None = None,
   ):
     """Initializes the program.
 
     Args:
-      prompt_items: The evaluation prompts, a finite iterable (see
-        `evaluate`).
+      prompt_items: The evaluation prompts, a finite iterable (see `evaluate`).
       config: Settings of the evaluation pass.
       algo_config: Selects the reward manager (`reward_mode`).
       reward_fns: Orchestrator-side reward functions.
-      step: The step to log the result at: the training step of the weights
-        the rollout workers serve, or 0 for the weights of an untrained model.
+      step: The step to log the result at: the training step of the weights the
+        rollout workers serve, or 0 for the weights of an untrained model.
       fail_on_failed_attempts: Whether `run` raises `FailedAttemptsError` when
         an attempt ended on a system error. Failed attempts are logged as
         warnings either way.
       metrics_logging_options: Metrics logging; None logs no metrics.
       trajectory_log_dir: Directory for the per-attempt records; empty logs
         none.
+      on_prompt_finished: Optional callback invoked with a prompt's 0-based
+        `prompt_idx` once all its attempts complete and are scored.
     """
     super().__init__()
     self.prompt_items = prompt_items
     self.config = config
     self._step = step
     self.fail_on_failed_attempts = fail_on_failed_attempts
+    self.on_prompt_finished = on_prompt_finished
     self.reward_manager: reward_manager_lib.AbstractRewardManager = (
         function_registry.get_reward_manager(algo_config.reward_mode)(
             reward_fns=reward_fns,
@@ -452,6 +463,7 @@ class EvalProgram(rl_program.RLProgram):
                 if self.trajectory_logger is None
                 else self.trajectory_logger.log_item_async
             ),
+            on_prompt_finished=self.on_prompt_finished,
         )
     )
     self.result = result

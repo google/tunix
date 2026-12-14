@@ -78,6 +78,7 @@ from tunix.rl.distillation import on_policy
 from tunix.rl.distillation import teacher
 from tunix.rl.distillation import teacher_engines
 from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import dataset_utils
 from tunix.rl.infra.orchestrator import eval_program
 from tunix.rl.infra.orchestrator import orchestrator as cluster_orchestrator
 from tunix.rl.infra.orchestrator import otel_events
@@ -488,13 +489,18 @@ def load_eval_prompt_items(
 # `data_module` defines next to `create_dataset` to wrap the prompt items for
 # the run, e.g. to prepare per-task resources for upcoming batches and release
 # them when the run ends (defining it in a `.py` file path raises `ValueError`).
-# It returns a context manager that yields the items the program reads; `main`
-# enters it around the program, and it exits after the program closes and before
-# the cluster teardown. It must not install signal handlers:
+# It returns a context manager that yields either the prompt items directly or
+# a `dataset_utils.PromptItemsScope` pairing the items with an
+# `on_prompt_finished` completion callback; `main` enters it around the
+# program, and it exits after the program closes and before the cluster
+# teardown. It must not install signal handlers:
 # `managed_cluster_teardown` owns SIGTERM and unwinds it on abort.
 PromptItemsContext: TypeAlias = Callable[
     [resolve_config.DistHyperParameters, grain.MapDataset[dict[str, object]]],
-    contextlib.AbstractContextManager[Iterable[dict[str, object]]],
+    contextlib.AbstractContextManager[
+        Iterable[dict[str, object]]
+        | dataset_utils.PromptItemsScope[dict[str, object]]
+    ],
 ]
 
 
@@ -763,6 +769,7 @@ def build_program(
     metrics_logging_options: metrics_logger_lib.MetricsLoggerOptions | None,
     opd_config: on_policy.OnPolicyDistillationConfig | None = None,
     teacher_scorer: teacher.TeacherScorer | None = None,
+    on_prompt_finished: Callable[[int], None] | None = None,
 ) -> rl_program.StandardRLProgram:
   """Builds the `StandardRLProgram` from the configuration.
 
@@ -780,6 +787,8 @@ def build_program(
       `build_metrics_logging_options`), or None to log no metrics.
     opd_config: On-policy distillation objective (see `build_opd`), or None.
     teacher_scorer: The OPD teacher scorer (see `build_opd`), or None.
+    on_prompt_finished: Optional callback invoked with a prompt's 0-based
+      dataset index when its lifecycle completes (skipped, filtered, or scored).
 
   Returns:
     The RL program.
@@ -813,6 +822,7 @@ def build_program(
         ),
         opd_config=opd_config,
         teacher_scorer=teacher_scorer,
+        on_prompt_finished=on_prompt_finished,
     )
 
 
@@ -844,6 +854,7 @@ def build_eval_program(
     reward_fns: Sequence[reward_manager.RewardFn],
     prompt_items: Iterable[dict[str, object]],
     metrics_logging_options: metrics_logger_lib.MetricsLoggerOptions | None,
+    on_prompt_finished: Callable[[int], None] | None = None,
 ) -> eval_program.EvalProgram:
   """Builds the `EvalProgram` from the configuration.
 
@@ -856,10 +867,12 @@ def build_eval_program(
   Args:
     hp: Resolved distributed RL configuration.
     reward_fns: Orchestrator-side reward functions (`reward_functions`).
-    prompt_items: The evaluation prompt items (see `load_eval_prompt_items`
-      and `PromptItemsContext`).
+    prompt_items: The evaluation prompt items (see `load_eval_prompt_items` and
+      `PromptItemsContext`).
     metrics_logging_options: Metrics logging (see
       `build_metrics_logging_options`), or None to log no metrics.
+    on_prompt_finished: Optional callback invoked with a prompt's 0-based
+      dataset index once all its evaluation attempts complete and are scored.
 
   Returns:
     The evaluation program.
@@ -892,6 +905,7 @@ def build_eval_program(
         trajectory_log_dir=_eval_trajectory_log_dir(
             hp, metrics_logging_options
         ),
+        on_prompt_finished=on_prompt_finished,
     )
 
 
@@ -1041,13 +1055,20 @@ def main(
           contextlib.nullcontext(prompt_items)
           if prompt_items_context is None
           else prompt_items_context(hp, prompt_items)
-      ) as items:
+      ) as yielded:
+        if isinstance(yielded, dataset_utils.PromptItemsScope):
+          items = yielded.items
+          on_prompt_finished = yielded.on_prompt_finished
+        else:
+          items = yielded
+          on_prompt_finished = None
         if evaluating:
           program = build_eval_program(
               hp,
               reward_fns=reward_fns,
               prompt_items=items,
               metrics_logging_options=metrics_logging_options,
+              on_prompt_finished=on_prompt_finished,
           )
         else:
           program = build_program(
@@ -1061,6 +1082,7 @@ def main(
               metrics_logging_options=metrics_logging_options,
               opd_config=opd_config,
               teacher_scorer=teacher_scorer,
+              on_prompt_finished=on_prompt_finished,
           )
         result = run_program(
             hp,
