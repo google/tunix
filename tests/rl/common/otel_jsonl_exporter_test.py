@@ -45,6 +45,7 @@ except ImportError:
 def _reset_providers() -> None:
   lineage.set_event_sink(None)
   # pylint: disable=protected-access
+  otel_setup._atexit_shutdown()
   otel_setup._installed_pid = None
   for mod, attr, once in (
       (otel_logs._internal, "_LOGGER_PROVIDER", "_LOGGER_PROVIDER_SET_ONCE"),
@@ -52,7 +53,8 @@ def _reset_providers() -> None:
   ):
     if (prev := getattr(mod, attr)) is not None and hasattr(prev, "shutdown"):
       atexit.unregister(prev.shutdown)
-      prev.shutdown()
+      if not (isinstance(prev, sdk_metrics.MeterProvider) and prev._shutdown):
+        prev.shutdown()
     setattr(mod, attr, None)
     setattr(mod, once, _once.Once())
   # pylint: enable=protected-access
@@ -365,13 +367,30 @@ class ChunkedJsonlExporterTest(absltest.TestCase):
     self.assertEqual(blrp_spy.call_count, 2)
     self.assertEqual(reader_spy.call_count, 2)
 
-    # Builder-internal JSONL failure after OTLP attachment shuts down owned
-    # providers/readers (and setup_metrics shuts down logger_provider on meter
-    # builder failure).
-    for cls_name, expected_owners in (
-        ("ChunkedJsonlLogExporter", (sdk_logs.LoggerProvider,)),
+    # Builder failure shuts down already-created owners (including an attached
+    # JSONL log processor when OTLP log exporter init fails, and logger_provider
+    # when meter builder fails).
+    for patch_target, expected_owners in (
         (
-            "ChunkedJsonlMetricExporter",
+            mock.patch.object(
+                exp, "ChunkedJsonlLogExporter", side_effect=RuntimeError("boom")
+            ),
+            (sdk_logs.LoggerProvider,),
+        ),
+        (
+            mock.patch(
+                "opentelemetry.exporter.otlp.proto.grpc._log_exporter."
+                "OTLPLogExporter",
+                side_effect=RuntimeError("boom"),
+            ),
+            (sdk_logs.LoggerProvider,),
+        ),
+        (
+            mock.patch.object(
+                exp,
+                "ChunkedJsonlMetricExporter",
+                side_effect=RuntimeError("boom"),
+            ),
             (
                 metrics_exp.PeriodicExportingMetricReader,
                 sdk_logs.LoggerProvider,
@@ -381,7 +400,7 @@ class ChunkedJsonlExporterTest(absltest.TestCase):
       _reset_providers()
       with (
           _patch_otlp(),
-          mock.patch.object(exp, cls_name, side_effect=RuntimeError("boom")),
+          patch_target,
           # pylint: disable-next=protected-access
           mock.patch.object(
               otel_setup, "_shutdown_owner", wraps=otel_setup._shutdown_owner
