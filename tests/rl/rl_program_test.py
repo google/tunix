@@ -1792,7 +1792,7 @@ class RLProgramTest(parameterized.TestCase):
 
       def _record_metric(name, value, step, **kwargs):
         logged[(name, step)] = value
-        log_metric(name, value, step, **kwargs)
+        return log_metric(name, value, step, **kwargs)
 
       program._log_metric = _record_metric
       dropped_groups = []
@@ -1814,8 +1814,8 @@ class RLProgramTest(parameterized.TestCase):
           ["prompt_0", "prompt_0"],
       )
       self.mock_create_trainer_payloads.assert_called_once()
-      self.assertEqual(program._tied_dropped_groups_count, 0)
-      self.assertEqual(program._tied_dropped_trajectories_count, 0)
+      self.assertEqual(program._telemetry._tied_dropped_groups_count, 0)
+      self.assertEqual(program._telemetry._tied_dropped_trajectories_count, 0)
       # It freed its dispatch slot for `prompt_1`, which is the only group
       # trained.
       self.assertEqual(dispatched, ["prompt_0", "prompt_1"])
@@ -2107,7 +2107,7 @@ class RLProgramTest(parameterized.TestCase):
 
       def _record_metric(name, value, step, **kwargs):
         logged[(name, step)] = value
-        log_metric(name, value, step, **kwargs)
+        return log_metric(name, value, step, **kwargs)
 
       program._log_metric = _record_metric
       await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
@@ -9842,7 +9842,7 @@ class RLProgramTest(parameterized.TestCase):
       step_completion_offloaded = []
 
       async def _spy_to_thread(func, *args, **kwargs):
-        if func == program._otel_event_logs.record_step_completion:
+        if func == program._telemetry.events.record_step_completion:
           step_completion_offloaded.append(True)
         return await orig_to_thread(func, *args, **kwargs)
 
@@ -9858,6 +9858,191 @@ class RLProgramTest(parameterized.TestCase):
           self.assertNotIn("lineage", req.metadata)
         train_payload = self.mock_engine.train_step.call_args.args[0]
         self.assertNotIn("lineage", train_payload.metadata)
+      finally:
+        program.close()
+
+    asyncio.run(_run())
+
+  def test_otel_step_commit_actor_global_and_stripped_metrics_prefix(self):
+    """Captures `actor/*`, slashless `global/*`, and strips `metrics_prefix`."""
+
+    async def _run():
+      exporter, provider = self._make_otel_log_exporter()
+      self.algo_config = algorithm_config.GRPOConfig(
+          num_generations=2,
+          beta=0.0,
+      )
+      self.mock_engine.train_step = mock.AsyncMock(
+          return_value={"metrics": {"loss": 0.5, "grad_norm": 1.25}}
+      )
+      train_group = self._make_lineage_group(
+          "p_keys", policy_version=0, rewards=[1.0, 0.0]
+      )
+      _set_mock_poll_batches(self.mock_engine, train_group, [])
+      program = self._create_program(
+          dataset=("p_keys",),
+          max_steps=1,
+          metrics_prefix="custom_run",
+          otel_logger_provider=provider,
+      )
+      orig_reward_manager = program.reward_manager
+
+      def _reward_manager_with_slashless_metric(*args, **kwargs):
+        res = orig_reward_manager(*args, **kwargs)
+        res["log_metrics"]["custom_slashless"] = (np.array([2.5]), np.mean)
+        return res
+
+      program.reward_manager = mock.MagicMock(
+          side_effect=_reward_manager_with_slashless_metric,
+      )
+      try:
+        await program.run_async(self.mock_engine)
+
+        commits = [
+            r.log_record
+            for r in exporter.get_finished_logs()
+            if r.log_record.event_name == otel_events.STEP_COMMIT_EVENT_NAME
+        ]
+        self.assertLen(commits, 1)
+        metrics = commits[0].body["metrics"]
+        self.assertAlmostEqual(metrics["actor/loss"], 0.5)
+        self.assertAlmostEqual(metrics["actor/perplexity"], float(np.exp(0.5)))
+        self.assertAlmostEqual(metrics["actor/grad_norm"], 1.25)
+        self.assertAlmostEqual(metrics["global/custom_slashless"], 2.5)
+        self.assertTrue(
+            all(not k.startswith("custom_run/") for k in metrics),
+            msg=f"unstripped prefix in {sorted(metrics)}",
+        )
+        # MetricsLogger still receives the full `metrics_prefix`-qualified keys.
+        self.assertTrue(
+            program.metrics_logger.metric_exists(
+                "custom_run/actor", "loss", rl_program.Mode.TRAIN
+            )
+        )
+        self.assertTrue(
+            program.metrics_logger.metric_exists(
+                "custom_run/global", "custom_slashless", rl_program.Mode.TRAIN
+            )
+        )
+      finally:
+        program.close()
+
+    asyncio.run(_run())
+
+  def test_otel_step_commit_concurrent_tied_drop_lands_in_next_step(self):
+    """Tied drop during post-`begin_step_commit` await lands in step N+1."""
+
+    async def _run():
+      exporter, provider = self._make_otel_log_exporter()
+      self.algo_config = algorithm_config.GRPOConfig(
+          num_generations=2,
+          beta=0.0,
+          drop_zero_variance_groups=True,
+      )
+      tied_step0 = self._make_lineage_group(
+          "p_tied_0", policy_version=0, rewards=[0.5, 0.5]
+      )
+      train_step0 = self._make_lineage_group(
+          "p_train_0", policy_version=0, rewards=[1.0, 0.0]
+      )
+      concurrent_tied = self._make_lineage_group(
+          "p_tied_concurrent", policy_version=0, rewards=[0.5, 0.5]
+      )
+      train_step1 = self._make_lineage_group(
+          "p_train_1", policy_version=0, rewards=[1.0, 0.0]
+      )
+      step1_dispatched = asyncio.Event()
+
+      async def _fake_dispatch(prompts, **kwargs):
+        del kwargs
+        for p in prompts:
+          if isinstance(p, dict) and p.get("prompt") == "p_train_1":
+            step1_dispatched.set()
+
+      self.mock_engine.dispatch_rollouts = mock.AsyncMock(
+          side_effect=_fake_dispatch
+      )
+      poll_calls = 0
+
+      async def _staged_poll():
+        nonlocal poll_calls
+        poll_calls += 1
+        if poll_calls == 1:
+          return tied_step0 + train_step0
+        if poll_calls == 2:
+          await step1_dispatched.wait()
+          return train_step1
+        await asyncio.sleep(0.01)
+        return []
+
+      self.mock_engine.poll_rollouts = mock.AsyncMock(side_effect=_staged_poll)
+      program = self._create_program(
+          dataset=("p_tied_0", "p_train_0", "p_train_1"),
+          max_steps=2,
+          sync_weights=False,
+          max_staleness=1,
+          reward_fns=[
+              lambda prompts, completions, **kwargs: list(
+                  kwargs["trajectory_rewards"]
+              )
+          ],
+          otel_logger_provider=provider,
+      )
+      orig_drain = program._drain_filtered_groups
+      drain_calls = 0
+
+      async def _drain_with_concurrent_tied_drop():
+        nonlocal drain_calls
+        drain_calls += 1
+        if drain_calls == 1:
+          # Simulate `critique_stage` dropping a tied group while `train_stage`
+          # is suspended after `begin_step_commit()` for step 0.
+          program._drop_tied_group(concurrent_tied)
+        return await orig_drain()
+
+      program._drain_filtered_groups = _drain_with_concurrent_tied_drop
+      try:
+        await program.run_async(self.mock_engine)
+
+        commits = [
+            r.log_record
+            for r in exporter.get_finished_logs()
+            if r.log_record.event_name == otel_events.STEP_COMMIT_EVENT_NAME
+        ]
+        self.assertLen(commits, 2)
+        self.assertEqual(commits[0].attributes["tunix.step"], 0)
+        self.assertEqual(
+            commits[0].body["filtered_trajectory_ids"],
+            [it.traj_id for it in tied_step0],
+        )
+        self.assertEqual(
+            commits[0].body["metrics"][
+                "rollout/tied_rewards_dropped_groups_count"
+            ],
+            1.0,
+        )
+        self.assertEqual(
+            commits[0].body["metrics"]["rollout/filtered_groups_count"],
+            1.0,
+        )
+
+        self.assertEqual(commits[1].attributes["tunix.step"], 1)
+        self.assertEqual(
+            commits[1].body["filtered_trajectory_ids"],
+            [it.traj_id for it in concurrent_tied],
+        )
+        self.assertEqual(
+            commits[1].body["metrics"][
+                "rollout/tied_rewards_dropped_groups_count"
+            ],
+            1.0,
+        )
+        self.assertEqual(
+            commits[1].body["metrics"]["rollout/filtered_groups_count"],
+            1.0,
+        )
+        self.assertEqual(program._telemetry._tied_dropped_groups_count, 0)
+        self.assertEqual(program._telemetry._tied_dropped_trajectories_count, 0)
       finally:
         program.close()
 

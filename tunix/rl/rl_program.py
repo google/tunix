@@ -32,8 +32,6 @@ from collections.abc import (
 )
 import contextlib
 import dataclasses
-import functools
-import itertools
 import os
 import sys
 import threading
@@ -48,9 +46,7 @@ from tunix.rl.algo import function_registry
 from tunix.rl.algo import reward_manager as reward_manager_lib
 from tunix.rl.common import datatypes
 from tunix.rl.common import dispatch_window
-from tunix.rl.common import lineage
 from tunix.rl.common import logging_utils
-from tunix.rl.common import otel_metrics
 from tunix.rl.common import tagging
 from tunix.rl.common import train_common as rl_common
 from tunix.rl.distillation import on_policy
@@ -58,6 +54,7 @@ from tunix.rl.distillation import teacher
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import dataset_utils
 from tunix.rl.infra.orchestrator import otel_events
+from tunix.rl.infra.orchestrator import otel_telemetry
 from tunix.rl.infra.orchestrator import payload_builder
 from tunix.rl.infra.orchestrator import relay_coordinator
 from tunix.rl.infra.orchestrator import rl_engine_interface
@@ -805,13 +802,9 @@ class StandardRLProgram(RLProgram):
           num_generations=self.num_generations,
           batch_config=self.batch_config,
       )
-    # Per-step tied-reward drop counts for
-    # `algo_config.drop_zero_variance_groups`, plus the current run of
-    # consecutive drops. Tracked as scalars so dropped `TrajectoryItem`s are
-    # never retained in host RAM across the step.
-    self._tied_dropped_groups_count = 0
-    self._tied_dropped_trajectories_count = 0
-    self._tied_dropped_trajectory_ids: list[str] = []
+    # Current run of consecutive zero-variance drops for
+    # `algo_config.max_consecutive_filtered_groups`. Per-step tied-drop counts
+    # and trajectory IDs are owned together by `self._telemetry`.
     self._consecutive_tied_groups = 0
     self.max_staleness = max_staleness
     self.max_version_span = max_version_span
@@ -845,10 +838,6 @@ class StandardRLProgram(RLProgram):
     self._trajectory_store = trajectory_store
     self.metrics_prefix = metrics_prefix
     self.mode = mode if isinstance(mode, Mode) else Mode(mode)
-    self._otel_event_logs = otel_events.OrchestratorEventLogger(
-        mode=self.mode.value,
-        logger_provider=otel_logger_provider,
-    )
     self.group_order = (
         group_order
         if isinstance(group_order, GroupOrder)
@@ -927,11 +916,12 @@ class StandardRLProgram(RLProgram):
           current_policy_version=lambda: self.trainer_policy_version,
           on_group_filtered=self._on_raw_group_filtered,
       )
-    # Streaming OpenTelemetry metrics for step progress, phase durations, and
-    # orchestrator queues; a no-op until `otel_setup.setup_metrics` installs a
-    # provider.
-    # `otel_meter_provider` overrides the process-global provider, for tests.
-    self._otel_metrics = otel_metrics.OrchestratorOtelMetrics(
+    # Streaming OpenTelemetry metrics and structured event logs for step
+    # progress, phase durations, orchestrator queues, and lineage commits;
+    # a no-op until `otel_setup` installs a provider.
+    # `otel_meter_provider` / `otel_logger_provider` override process globals
+    # for tests.
+    self._telemetry = otel_telemetry.OrchestratorTelemetry(
         mode=self.mode.value,
         queue_depths_fn=lambda: {
             "raw_partial": self.raw_q.incomplete_buckets_count,
@@ -940,6 +930,7 @@ class StandardRLProgram(RLProgram):
         },
         step_fn=lambda: self._step,
         meter_provider=otel_meter_provider,
+        logger_provider=otel_logger_provider,
     )
 
   @property
@@ -1000,7 +991,7 @@ class StandardRLProgram(RLProgram):
 
   def _on_scored_group_dropped(self, group: ScoredGroup) -> None:
     """Emits scored-queue drop lineage and releases staged routing refs."""
-    self._otel_event_logs.record_scored_group_dropped(
+    self._telemetry.events.record_scored_group_dropped(
         group.items,
         policy_version=self.trainer_policy_version,
     )
@@ -1015,39 +1006,13 @@ class StandardRLProgram(RLProgram):
   ) -> None:
     """Notifies `dispatch_window`, emits drop lineage, and frees staged refs."""
     self.dispatch_window.on_group_filtered(group)
-    self._otel_event_logs.record_filtered_group(
+    self._telemetry.events.record_filtered_group(
         group,
         policy_version=self.trainer_policy_version,
         filter_reason=filter_reason,
     )
     if self._relay is not None:
       self._relay.release_dropped_refs(group)
-
-  def _lineage_metadata(
-      self, metadata: Mapping[str, Any] | None
-  ) -> dict[str, Any]:
-    """Returns `{"lineage": ctx}` only when OTel event logging is active."""
-    if not self._otel_event_logs.enabled:
-      return {}
-    lineage_ctx = lineage.extract_lineage(metadata)
-    return {"lineage": lineage_ctx} if lineage_ctx is not None else {}
-
-  async def _record_step_completion_events(
-      self,
-      *,
-      stats: otel_events.StepCommitStats,
-      step_items: Sequence[datatypes.TrajectoryItem],
-      filtered_trajectory_ids: Sequence[str],
-  ) -> None:
-    """Offloads step-completion OTel event logging when enabled."""
-    if not self._otel_event_logs.enabled:
-      return
-    await asyncio.to_thread(
-        self._otel_event_logs.record_step_completion,
-        stats=stats,
-        step_items=step_items,
-        filtered_trajectory_ids=filtered_trajectory_ids,
-    )
 
   def close(self) -> None:
     """Flushes and closes loggers, the reward manager, and program resources.
@@ -1062,7 +1027,7 @@ class StandardRLProgram(RLProgram):
       if self.metrics_logger is not None:
         self.metrics_logger.close()
     finally:
-      self._otel_metrics.close()
+      self._telemetry.close()
       self.reward_manager.close()
 
   async def _resume_from_checkpoint(self) -> None:
@@ -1322,7 +1287,7 @@ class StandardRLProgram(RLProgram):
             rewards, [item.is_valid for item in group]
         )
     ):
-      self._otel_metrics.record_phase_time(
+      self._telemetry.metrics.record_phase_time(
           "critique", time.monotonic() - critique_start
       )
       return None
@@ -1341,8 +1306,8 @@ class StandardRLProgram(RLProgram):
         for src_item, payload, reward_val in zip(group, payloads, rewards)
     ]
     critique_time_s = time.monotonic() - critique_start
-    self._otel_metrics.record_phase_time("critique", critique_time_s)
-    self._otel_event_logs.record_scored_group(items, rewards)
+    self._telemetry.metrics.record_phase_time("critique", critique_time_s)
+    self._telemetry.events.record_scored_group(items, rewards)
     return ScoredGroup(
         payloads=tuple(payloads),
         items=tuple(items),
@@ -1361,7 +1326,7 @@ class StandardRLProgram(RLProgram):
     """Accumulates a `train_stage` phase into both `StepTimes` and OTel."""
     attr = _STEP_TIMES_PHASE_ATTRS[phase]
     setattr(step_times, attr, getattr(step_times, attr) + duration_sec)
-    self._otel_metrics.record_phase_time(phase, duration_sec)
+    self._telemetry.metrics.record_phase_time(phase, duration_sec)
 
   @contextlib.contextmanager
   def _time_phase(
@@ -1396,12 +1361,7 @@ class StandardRLProgram(RLProgram):
     self._on_raw_group_filtered(
         group, filter_reason=otel_events.FILTER_REASON_TIED_REWARDS
     )
-    self._tied_dropped_groups_count += 1
-    self._tied_dropped_trajectories_count += len(group)
-    if self._otel_event_logs.enabled:
-      self._tied_dropped_trajectory_ids.extend(
-          item.traj_id for item in group if item.traj_id
-      )
+    self._telemetry.record_tied_drop(group)
     self._consecutive_tied_groups += 1
     limit = self.algo_config.max_consecutive_filtered_groups
     if limit is not None and self._consecutive_tied_groups >= limit:
@@ -1552,9 +1512,8 @@ class StandardRLProgram(RLProgram):
       step: int,
       *,
       prefix: str | None = None,
-      scalar_sink: dict[str, float] | None = None,
-  ) -> None:
-    """Logs a scalar metric using RLEngine-compatible '<prefix>/<mode>/<name>' layout."""
+  ) -> str:
+    """Logs a scalar metric and returns its bare `<prefix>/<name>` key."""
     if prefix is None:
       if "/" in metric_name:
         prefix, metric_name = metric_name.split("/", maxsplit=1)
@@ -1566,11 +1525,7 @@ class StandardRLProgram(RLProgram):
           f"{self.metrics_prefix}/{prefix}" if prefix else self.metrics_prefix
       )
     self.metrics_logger.log(prefix, metric_name, scalar_value, self.mode, step)
-    if scalar_sink is not None:
-      otel_value = _extract_scalar(scalar_value)
-      if otel_value is not None:
-        key = f"{bare_prefix}/{metric_name}" if bare_prefix else metric_name
-        scalar_sink[key] = otel_value
+    return f"{bare_prefix}/{metric_name}" if bare_prefix else metric_name
 
   async def _drain_filtered_groups(
       self,
@@ -1602,7 +1557,7 @@ class StandardRLProgram(RLProgram):
       step_times: step_telemetry.StepTimes | None = None,
       reward_log_metrics: Sequence[RewardLogMetrics] = (),
       trainer_data_waits: Sequence[tuple[float, float | None]] = (),
-      scalar_sink: dict[str, float] | None = None,
+      log_metric_fn: otel_telemetry.LogMetricFn | None = None,
   ) -> dict[str, Any]:
     """Logs rollout, reward, trainer, and orchestrator metrics.
 
@@ -1622,9 +1577,7 @@ class StandardRLProgram(RLProgram):
     global step boundary.
     """
     log_metric = (
-        functools.partial(self._log_metric, scalar_sink=scalar_sink)
-        if scalar_sink is not None
-        else self._log_metric
+        log_metric_fn if log_metric_fn is not None else self._log_metric
     )
     # --- 1. Rollout metrics & Ingestion Staleness ---
     total_lengths = [
@@ -1972,7 +1925,7 @@ class StandardRLProgram(RLProgram):
         # agreement / TIS check compares the sampler against the trainer's
         # actual training forward rather than a freshly re-gated one.
         routed_experts=batch.routed_experts,
-        metadata=self._lineage_metadata(batch.metadata),
+        metadata=self._telemetry.lineage_metadata(batch.metadata),
         token_mask=batch_assembly.batch_token_mask(batch),
     )
     trainer_logps = await self.engine.per_token_logps(
@@ -2323,7 +2276,7 @@ class StandardRLProgram(RLProgram):
           nonlocal num_microbatches
           batch = mb.payload
           batch_lineage_meta = (
-              self._lineage_metadata(batch.metadata)
+              self._telemetry.lineage_metadata(batch.metadata)
               if isinstance(batch, datatypes.RLTrainerPayload)
               else {}
           )
@@ -2403,7 +2356,7 @@ class StandardRLProgram(RLProgram):
             if groups_consumed == 0 and self.on_step_begin:
               self.on_step_begin(current_step)
 
-            self._otel_event_logs.record_scored_group_dequeued(
+            self._telemetry.events.record_scored_group_dequeued(
                 scored_group.items, step=current_step
             )
             groups_consumed += 1
@@ -2442,7 +2395,7 @@ class StandardRLProgram(RLProgram):
                   metadata={
                       **payload.metadata,
                       "traj_id": item.traj_id,
-                      **self._lineage_metadata(item.metadata),
+                      **self._telemetry.lineage_metadata(item.metadata),
                   },
               )
               payloads.append(payload)
@@ -2457,7 +2410,7 @@ class StandardRLProgram(RLProgram):
           payloads = None
           async for mb, pack_dt, fetch_dt in mb_iter:
             step_packing_time_sec += pack_dt
-            self._otel_metrics.record_phase_time("packing", pack_dt)
+            self._telemetry.metrics.record_phase_time("packing", pack_dt)
             self._record_phase_time(
                 step_times, "routed_experts_fetch", fetch_dt
             )
@@ -2514,9 +2467,7 @@ class StandardRLProgram(RLProgram):
           await _maybe_save_checkpoint()
 
         if not all_step_items:
-          self._tied_dropped_groups_count = 0
-          self._tied_dropped_trajectories_count = 0
-          self._tied_dropped_trajectory_ids.clear()
+          self._telemetry.clear_tied_drops()
           logging.info(
               "Dataset exhausted at step %d before max_steps.", current_step
           )
@@ -2558,26 +2509,19 @@ class StandardRLProgram(RLProgram):
 
         step_time_sec = time.monotonic() - step_start_time
         step_end_unix_s = time.time()
-        self._otel_metrics.record_step_duration(step_time_sec)
-
-        tied_dropped_groups_count = self._tied_dropped_groups_count
-        tied_dropped_trajectories_count = self._tied_dropped_trajectories_count
-        tied_dropped_trajectory_ids = list(self._tied_dropped_trajectory_ids)
-        self._tied_dropped_groups_count = 0
-        self._tied_dropped_trajectories_count = 0
-        self._tied_dropped_trajectory_ids.clear()
-        step_scalars: dict[str, float] | None = (
-            {} if self._otel_event_logs.enabled else None
+        step_scope = self._telemetry.begin_step_commit(
+            step=current_step,
+            step_time_sec=step_time_sec,
+            step_start_unix_s=step_start_unix_s,
+            step_end_unix_s=step_end_unix_s,
         )
-        step_log_metric = (
-            functools.partial(self._log_metric, scalar_sink=step_scalars)
-            if step_scalars is not None
-            else self._log_metric
+        step_log_metric = step_scope.wrap_log_metric(
+            self._log_metric, extract_scalar=_extract_scalar
         )
         if self.algo_config.drop_zero_variance_groups:
           step_log_metric(
               "rollout/tied_rewards_dropped_groups_count",
-              float(tied_dropped_groups_count),
+              float(step_scope.tied_dropped_groups_count),
               current_step,
           )
         filtered_groups = await self._drain_filtered_groups()
@@ -2602,34 +2546,23 @@ class StandardRLProgram(RLProgram):
             log_step=current_step,
             sampler_agreement=step_sampler_agreement,
             filtered_groups=filtered_groups,
-            tied_dropped_groups_count=tied_dropped_groups_count,
-            tied_dropped_trajectories_count=tied_dropped_trajectories_count,
+            tied_dropped_groups_count=step_scope.tied_dropped_groups_count,
+            tied_dropped_trajectories_count=(
+                step_scope.tied_dropped_trajectories_count
+            ),
             step_times=step_times,
             reward_log_metrics=step_reward_log_metrics,
             trainer_data_waits=trainer_data_waits,
-            scalar_sink=step_scalars,
+            log_metric_fn=step_log_metric,
         )
-        if step_scalars is not None:
-          filtered_trajectory_ids = [
-              item.traj_id
-              for item in itertools.chain.from_iterable(filtered_groups)
-              if item.traj_id
-          ] + tied_dropped_trajectory_ids
-          await self._record_step_completion_events(
-              stats=otel_events.StepCommitStats(
-                  step=current_step,
-                  consumed_policy_version=consumed_policy_version,
-                  policy_version=self.trainer_policy_version,
-                  num_microbatches=num_microbatches,
-                  microbatch_ids=step_microbatch_ids,
-                  step_time_sec=step_time_sec,
-                  step_start_unix_s=step_start_unix_s,
-                  step_end_unix_s=step_end_unix_s,
-                  metrics=step_scalars,
-              ),
-              step_items=all_step_items,
-              filtered_trajectory_ids=filtered_trajectory_ids,
-          )
+        await step_scope.commit(
+            consumed_policy_version=consumed_policy_version,
+            policy_version=self.trainer_policy_version,
+            num_microbatches=num_microbatches,
+            microbatch_ids=step_microbatch_ids,
+            step_items=all_step_items,
+            filtered_groups=filtered_groups,
+        )
         del filtered_groups
         self._log_consumed_trajectories(
             all_step_items,
@@ -2777,9 +2710,7 @@ class StandardRLProgram(RLProgram):
         await asyncio.gather(*tasks, return_exceptions=True)
       with self._assembler_lock:
         self.assembler.reset()
-      self._tied_dropped_groups_count = 0
-      self._tied_dropped_trajectories_count = 0
-      self._tied_dropped_trajectory_ids.clear()
+      self._telemetry.clear_tied_drops()
       self._consecutive_tied_groups = 0
       if self._relay is not None:
         await self._relay.teardown(suppress_errors=not completed_cleanly)
