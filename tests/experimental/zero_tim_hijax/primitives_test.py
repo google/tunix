@@ -607,6 +607,31 @@ class Fp8PrimitivesTest(absltest.TestCase):
         atol=1e-2,
     )
 
+  def test_large_k_streaming_and_f32_weight_tp_parity(self):
+    # Regression test for Qwen3-8B K=12288 LoRA (N=64) with f32 weights on tp=1
+    # vs tp=2/4/8: K-streaming keeps VMEM O(k_block) and stays bitwise equal.
+    rng = np.random.default_rng(12288)
+    m, k, n = 64, 12288, 64
+    x_np = test_utils.random_bf16(rng, (m, k))
+    w_np = rng.standard_normal((k, n)).astype(np.float32) * 0.02
+    ref = _one_chip(x_np, jnp.asarray(w_np))
+    for mesh_shape, w_spec in (
+        ((8, 1), (None, None)),
+        ((4, 2), ('tp', None)),
+        ((2, 4), ('tp', None)),
+        ((1, 8), ('tp', None)),
+    ):
+      with test_utils.mesh(mesh_shape, ('fsdp', 'tp')) as msh:
+        x_spec = ('fsdp', 'tp') if mesh_shape[1] > 1 else ('fsdp', None)
+        x = jax.device_put(x_np, NamedSharding(msh, P(*x_spec)))
+        w = jax.device_put(w_np, NamedSharding(msh, P(*w_spec)))
+        out = jax.jit(
+            lambda a, b, xs=x_spec, ws=w_spec: _canon_dot(
+                a, b, out_dtype=jnp.bfloat16, x_spec=xs, w_spec=ws
+            )
+        )(x, w)
+        test_utils.assert_bitwise_equal(out, ref)
+
 
 if __name__ == '__main__':
   absltest.main()

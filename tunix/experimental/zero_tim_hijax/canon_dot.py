@@ -894,18 +894,6 @@ def _k_blocks(k: int) -> int | None:
   return None
 
 
-def _tree_reduce(
-    parts: Sequence[jax.Array], dtype: jax.typing.DTypeLike
-) -> jax.Array:
-  """Reduces `parts` in a fixed binary tree, each add in f32 rounded to `dtype`."""
-  return jax.tree.reduce_associative(
-      lambda a, b: (a.astype(jnp.float32) + b.astype(jnp.float32)).astype(
-          dtype
-      ),
-      list(parts),
-  )
-
-
 def _n_align() -> int:
   """Minimum N-tile alignment matching the active TPU MXU column width.
 
@@ -918,6 +906,25 @@ def _n_align() -> int:
   return _LANES
 
 
+def _k_steps_for_flat_k(k_block: int, num_blocks: int) -> int:
+  """Smallest power-of-2 K-block group whose slab is `_LANES`-aligned."""
+  if num_blocks <= 1 or (k_block * num_blocks) % _LANES != 0:
+    return 1
+  return _LANES // math.gcd(k_block, _LANES)
+
+
+def _tree_reduce(
+    parts: Sequence[jax.Array], dtype: jax.typing.DTypeLike
+) -> jax.Array:
+  """Reduces `parts` in a fixed binary tree, each add in f32 rounded to `dtype`."""
+  return jax.tree.reduce_associative(
+      lambda a, b: (a.astype(jnp.float32) + b.astype(jnp.float32)).astype(
+          dtype
+      ),
+      list(parts),
+  )
+
+
 def _block_n(
     n: int,
     k: int,
@@ -926,59 +933,76 @@ def _block_n(
     w_nk: bool = False,
     num_blocks: int = 1,
 ) -> int | None:
-  """Largest MXU-aligned divisor of `n` whose `[K, block_n]` slab fits VMEM."""
-  # When `w_nk` stores `[1, N, K]` (possible when `k % _LANES == 0`) and
-  # transposes `w_ref[0].T` in VMEM across multiple K splits, reserve extra
-  # VMEM for the transposed weight slab alongside double-buffered `w_ref`.
-  divisor = 6 if (w_nk and num_blocks > 1 and k % _LANES == 0) else 4
-  w_budget = _scoped_vmem_bytes() // divisor
+  """Largest MXU-aligned divisor of `n` whose `[k_slab, block_n]` slab fits VMEM."""
+  del w_nk
+  k_block = k // max(num_blocks, 1)
+  k_slab = k_block * _k_steps_for_flat_k(k_block, num_blocks)
+  w_budget = _scoped_vmem_bytes() // 4
   n_align = _n_align()
   for b in _BLOCK_N_CHOICES:
-    if b % n_align == 0 and n % b == 0 and b * k * itemsize <= w_budget:
+    if b % n_align == 0 and n % b == 0 and b * k_slab * itemsize <= w_budget:
       return b
   return None
 
 
 def _kernel(
-    x_ref, w_ref, o_ref, *, num_splits: int, w_nk: bool, x_flat: bool = False
+    x_ref,
+    w_ref,
+    o_ref,
+    *scratch_refs,
+    num_grid_k: int,
+    k_steps: int,
+    w_nk: bool,
 ):
-  """Computes `num_splits` K-block partials and sums them with `_tree_reduce`."""
-  kb = x_ref.shape[1] // num_splits if x_flat else x_ref.shape[2]
-
-  def _x_slice(s: int):
-    return x_ref[:, s * kb : (s + 1) * kb] if x_flat else x_ref[s]
-
-  if w_nk and w_ref.shape[0] == 1 and num_splits > 1:
-    # Stored `[1, N, K]` (minor dim K is lane-aligned); transpose once in VMEM.
-    w_kn = w_ref[0].T
-    parts = [
-        jnp.dot(
-            _x_slice(s),
-            w_kn[s * kb : (s + 1) * kb].astype(x_ref.dtype),
-            preferred_element_type=jnp.float32,
-        ).astype(o_ref.dtype)
-        for s in range(num_splits)
-    ]
-  elif w_nk:
-    parts = [
+  """Streams `k_steps` K-blocks per grid step and reduces via a VMEM binary tree."""
+  kb = x_ref.shape[1] // k_steps
+  rhs_c = (1,) if w_nk else (0,)
+  parts = []
+  for i in range(k_steps):
+    x_blk = x_ref[...] if k_steps == 1 else x_ref[:, i * kb : (i + 1) * kb]
+    if k_steps == 1:
+      w_blk = w_ref[...]
+    elif w_nk:
+      w_blk = w_ref[:, i * kb : (i + 1) * kb]
+    else:
+      w_blk = w_ref[i]
+    parts.append(
         lax.dot_general(
-            _x_slice(s),
-            w_ref[s].astype(x_ref.dtype),
-            (((1,), (1,)), ((), ())),
+            x_blk,
+            w_blk.astype(x_ref.dtype),
+            (((1,), rhs_c), ((), ())),
+            precision=lax.Precision.DEFAULT,
             preferred_element_type=jnp.float32,
         ).astype(o_ref.dtype)
-        for s in range(num_splits)
-    ]
-  else:
-    parts = [
-        jnp.dot(
-            _x_slice(s),
-            w_ref[s].astype(x_ref.dtype),
-            preferred_element_type=jnp.float32,
-        ).astype(o_ref.dtype)
-        for s in range(num_splits)
-    ]
-  o_ref[...] = _tree_reduce(parts, o_ref.dtype)
+    )
+  partial = _tree_reduce(parts, o_ref.dtype)
+
+  if num_grid_k == 1:
+    o_ref[...] = partial
+    return
+
+  cur_ref, *stack_refs = scratch_refs
+  num_levels = len(stack_refs)
+  s = pl.program_id(3)
+  cur_ref[...] = partial
+  for d in range(num_levels):
+    mask = (1 << (d + 1)) - 1
+    store_val = (1 << d) - 1
+
+    @pl.when((s & mask) == store_val)
+    def _(d=d):
+      stack_refs[d][...] = cur_ref[...]
+
+    @pl.when((s & mask) == mask)
+    def _(d=d):
+      cur_ref[...] = (
+          stack_refs[d][...].astype(jnp.float32)
+          + cur_ref[...].astype(jnp.float32)
+      ).astype(o_ref.dtype)
+
+  @pl.when(s == num_grid_k - 1)
+  def _():
+    o_ref[...] = cur_ref[...]
 
 
 def _split_k_partials_sum(
@@ -1011,13 +1035,14 @@ def _split_k_partials_sum(
       raise ValueError(
           f'Need a power-of-two number of K blocks, got {num_splits}'
       )
-  if w_nk and w.shape[0] not in (1, num_splits):
+  w_flat_nk = w_nk and w.ndim == 2
+  if w_nk and not w_flat_nk and w.shape[0] != num_splits:
     raise ValueError(
-        f'w_nk weight leading dim must be 1 or num_splits={num_splits}, got'
+        f'w_nk weight leading dim must be num_splits={num_splits}, got'
         f' {w.shape[0]}'
     )
   g = 1 if w_nk else w.shape[0]
-  n = w.shape[1] if w_nk else w.shape[3]
+  n = (w.shape[0] if w_flat_nk else w.shape[1]) if w_nk else w.shape[3]
   if m == 0:
     return jnp.zeros((0, g * n), out_dtype)
 
@@ -1036,9 +1061,16 @@ def _split_k_partials_sum(
     )
 
   # Scale block_m to the active TPU's VMEM capacity (accounting for double
-  # buffering of x_ref + w_ref + o_ref).
-  x_row_bytes = num_splits * k_block * max(x.dtype.itemsize, 2)
-  o_row_bytes = block_n * max(jnp.dtype(out_dtype).itemsize, 2)
+  # buffering of k_slab x_ref + o_ref + binary-tree scratch tiles).
+  k_steps = _k_steps_for_flat_k(k_block, num_splits) if x_flat else 1
+  num_grid_k = num_splits // k_steps
+  k_slab = k_block * k_steps
+  num_levels = (num_grid_k - 1).bit_length()
+  scratch_count = (num_levels + 1) if num_grid_k > 1 else 0
+  x_row_bytes = k_slab * max(x.dtype.itemsize, 2)
+  o_row_bytes = (
+      (scratch_count + 1) * block_n * max(jnp.dtype(out_dtype).itemsize, 2)
+  )
   m_budget = _scoped_vmem_bytes() // 4
   max_bm = next(
       (
@@ -1056,36 +1088,55 @@ def _split_k_partials_sum(
     else:
       x = jnp.pad(x, ((0, 0), (0, m_pad - m), (0, 0)))
 
-  if w_nk:
+  if w_flat_nk:
+    w_spec = pl.BlockSpec((block_n, k_slab), lambda gi, j, i, s: (j, s))
+  elif w_nk:
     w_spec = pl.BlockSpec(
-        (w.shape[0], block_n, w.shape[2]), lambda gi, j, i: (0, j, 0)
+        (None, block_n, k_block), lambda gi, j, i, s: (s, j, 0)
+    )
+  elif k_steps == 1:
+    w_spec = pl.BlockSpec(
+        (None, None, k_block, block_n), lambda gi, j, i, s: (gi, s, 0, j)
     )
   else:
+    w = w.reshape(g, num_grid_k, k_steps, k_block, n)
     w_spec = pl.BlockSpec(
-        (None, num_splits, k_block, block_n), lambda gi, j, i: (gi, 0, 0, j)
+        (None, None, k_steps, k_block, block_n),
+        lambda gi, j, i, s: (gi, s, 0, 0, j),
     )
 
   x_spec = (
-      pl.BlockSpec((block_m, num_splits * k_block), lambda gi, j, i: (i, 0))
+      pl.BlockSpec((block_m, k_slab), lambda gi, j, i, s: (i, s))
       if x_flat
-      else pl.BlockSpec(
-          (num_splits, block_m, k_block), lambda gi, j, i: (0, i, 0)
-      )
+      else pl.BlockSpec((None, block_m, k_block), lambda gi, j, i, s: (s, i, 0))
   )
 
   n_blocks = n // block_n
+  scratch_shapes = [
+      pltpu.VMEM((block_m, block_n), jnp.dtype(out_dtype))
+      for _ in range(scratch_count)
+  ]
   out = pl.pallas_call(
       functools.partial(
-          _kernel, num_splits=num_splits, w_nk=w_nk, x_flat=x_flat
+          _kernel,
+          num_grid_k=num_grid_k,
+          k_steps=k_steps,
+          w_nk=w_nk,
       ),
       out_shape=jax.ShapeDtypeStruct((m_pad, g * n), out_dtype),
-      grid=(g, n_blocks, m_pad // block_m),
-      in_specs=[x_spec, w_spec],
-      out_specs=pl.BlockSpec(
-          (block_m, block_n), lambda gi, j, i: (i, gi * n_blocks + j)
+      grid_spec=pltpu.PrefetchScalarGridSpec(
+          num_scalar_prefetch=0,
+          in_specs=[x_spec, w_spec],
+          out_specs=pl.BlockSpec(
+              (block_m, block_n), lambda gi, j, i, _s: (i, gi * n_blocks + j)
+          ),
+          grid=(g, n_blocks, m_pad // block_m, num_grid_k),
+          scratch_shapes=scratch_shapes,
       ),
       compiler_params=pltpu.CompilerParams(
-          dimension_semantics=('parallel', 'parallel', 'parallel')
+          dimension_semantics=('parallel', 'parallel', 'parallel', 'arbitrary'),
+          allow_input_fusion=(False, False),
+          shape_invariant_numerics=True,
       ),
   )(x, w)
   return out[:m] if m_pad != m else out
@@ -1117,6 +1168,11 @@ def _local_dot(
     return jnp.zeros((x.shape[0], *lead, n), out_dtype)
   if num_blocks is None:
     num_blocks = _k_blocks(k) or 0
+  # Downcast wider weights (e.g. f32 weights with bf16 activations) before
+  # tiling; the kernel casts `w` to `x.dtype` before every dot anyway, so this
+  # is bit-identical while halving HBM->VMEM weight bandwidth and VMEM usage.
+  if w.dtype.itemsize > x.dtype.itemsize and x.dtype.itemsize >= 2:
+    w = w.astype(x.dtype)
   n_align = _n_align()
   n_pad = -(-n // n_align) * n_align
   block_n = _block_n(
@@ -1141,16 +1197,16 @@ def _local_dot(
 
   m = x.shape[0]
   k_block = k // num_blocks
-  # Avoid an HBM transpose copy of `x` whenever each K-block slice is
-  # lane-aligned in VMEM.
-  use_flat_x = k_block % _LANES == 0
+  # Avoid an HBM transpose copy of `x` (and `w` when `w_nk`) whenever K is
+  # lane-aligned (streaming `k_steps` K-blocks per `_LANES`-aligned slab).
+  use_flat_k = k % _LANES == 0
   x_in = (
-      x if use_flat_x else jnp.swapaxes(x.reshape(m, num_blocks, k_block), 0, 1)
+      x if use_flat_k else jnp.swapaxes(x.reshape(m, num_blocks, k_block), 0, 1)
   )
   if w_nk:
     w_blk = (
-        w[None]
-        if (num_blocks == 1 or k % _LANES == 0)
+        w
+        if use_flat_k
         else jnp.swapaxes(w.reshape(n_pad, num_blocks, k_block), 0, 1)
     )
   else:

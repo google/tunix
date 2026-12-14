@@ -51,7 +51,10 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
     self.assertEqual(canon_dot._block_n(1536, 256), 512)
     self.assertEqual(canon_dot._block_n(2048, 256), 2048)
     self.assertIsNone(canon_dot._block_n(128, 32768))
-    # w_nk with num_blocks > 1 uses divisor=6 only when k % 128 == 0.
+    # K-streaming loads one k_block = k // num_blocks per grid step.
+    self.assertEqual(
+        canon_dot._block_n(128, 32768, num_blocks=8), 128
+    )
     self.assertEqual(canon_dot._block_n(2048, 1024), 2048)
     self.assertEqual(
         canon_dot._block_n(2048, 1024, w_nk=False, num_blocks=2), 2048
@@ -60,7 +63,7 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
         canon_dot._block_n(2048, 1024, w_nk=True, num_blocks=1), 2048
     )
     self.assertEqual(
-        canon_dot._block_n(2048, 1024, w_nk=True, num_blocks=2), 1024
+        canon_dot._block_n(2048, 1024, w_nk=True, num_blocks=2), 2048
     )
     self.assertEqual(
         canon_dot._block_n(2048, 1008, w_nk=True, num_blocks=2), 2048
@@ -82,6 +85,13 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
       self.assertEqual(canon_dot._block_n(256, 256), 256)
       self.assertEqual(canon_dot._block_n(512, 256), 512)
       self.assertEqual(canon_dot._block_n(1536, 256), 512)
+      # Large K (e.g. Qwen3-8B K=12288 on tp=1, or K=32768) fits via K-streaming.
+      self.assertEqual(
+          canon_dot._block_n(256, 12288, itemsize=4, num_blocks=8), 256
+      )
+      self.assertEqual(
+          canon_dot._block_n(256, 32768, itemsize=2, num_blocks=8), 256
+      )
 
     tpu_info_128 = mock.Mock(
         mxu_column_size=128, vmem_capacity_bytes=16 << 20
@@ -804,6 +814,42 @@ class CanonDotDispatchCpuTest(absltest.TestCase):
             (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.bfloat16)),
         ],
     )
+
+  def test_local_dot_downcasts_wider_weight_and_streams_k(self):
+    seen = []
+
+    def fake_pallas(*args, **kwargs):
+      del args
+      seen.append(kwargs)
+      def _call(x_in, w_in):
+        seen.append((x_in.dtype, w_in.dtype, x_in.shape, w_in.shape))
+        return jnp.zeros((x_in.shape[0], 256), jnp.bfloat16)
+      return _call
+
+    tpu_info_256 = mock.Mock(
+        mxu_column_size=256, vmem_capacity_bytes=32 << 20
+    )
+    with (
+        mock.patch.object(jax, 'default_backend', return_value='tpu'),
+        mock.patch.object(
+            canon_dot.pltpu, 'get_tpu_info', return_value=tpu_info_256
+        ),
+        mock.patch.object(
+            canon_dot.pl, 'pallas_call', autospec=True, side_effect=fake_pallas
+        ),
+    ):
+      out = canon_dot._local_dot(
+          jnp.zeros((16, 12288), jnp.bfloat16),
+          jnp.zeros((12288, 64), jnp.float32),
+          jnp.bfloat16,
+          num_blocks=8,
+      )
+    self.assertEqual(out.shape, (16, 64))
+    grid_spec = seen[0]['grid_spec']
+    self.assertEqual(grid_spec.grid[-1], 8)
+    self.assertEqual(len(grid_spec.scratch_shapes), 4)
+    self.assertEqual(seen[1][0], jnp.dtype(jnp.bfloat16))
+    self.assertEqual(seen[1][1], jnp.dtype(jnp.bfloat16))
 
 
 if __name__ == '__main__':
