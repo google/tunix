@@ -778,6 +778,10 @@ class TunixDiagnosticsTest(parameterized.TestCase):
 class GroupSummaryTest(parameterized.TestCase):
   """Tests the prompt group and advantage that `show --show_group` prints."""
 
+  def setUp(self) -> None:
+    super().setUp()
+    self.diagnostics = tunix_diagnostics.TunixDiagnostics()
+
   def test_grpo_preview_of_a_contrastive_group(self) -> None:
     summary = _group_summary(_PROMPT_GROUP, 0)
 
@@ -958,6 +962,106 @@ class GroupSummaryTest(parameterized.TestCase):
         TypeError, r"^Trajectory 'traj_p1_g0': the recorded advantage "
     ):
       _group_summary(_PROMPT_GROUP, 0, metrics)
+
+  @parameterized.named_parameters(
+      (
+          "recorded",
+          {"advantage": 1.069, "advantage_source": "recorded"},
+          (
+              "advantage: 1.07 (recorded by trainer; prompt group valid reward"
+              " mean 0.429, std 0.535, valid 7/8)"
+          ),
+      ),
+      (
+          "recorded_nonfinite",
+          {"advantage": None, "advantage_source": "recorded_nonfinite"},
+          (
+              "advantage: non-finite (recorded by trainer; prompt group valid"
+              " reward mean 0.429, std 0.535, valid 7/8)"
+          ),
+      ),
+      (
+          "grpo_preview",
+          {"advantage": 1.069, "advantage_source": "grpo_preview"},
+          (
+              "advantage: 1.07 (grpo preview; prompt group valid reward mean"
+              " 0.429, std 0.535, valid 7/8)"
+          ),
+      ),
+      (
+          "degenerate",
+          {
+              "valid": 1,
+              "valid_mean": 1.0,
+              "valid_std": None,
+              "regime": "degenerate",
+              "advantage": 0.0,
+              "advantage_source": "grpo_preview",
+          },
+          (
+              "advantage: 0 (grpo preview, degenerate; prompt group valid"
+              " reward mean 1, std -, valid 1/8)"
+          ),
+      ),
+      (
+          "invalid",
+          {"advantage": None, "advantage_source": "invalid"},
+          (
+              "advantage: invalid (prompt group valid reward mean 0.429, std"
+              " 0.535, valid 7/8)"
+          ),
+      ),
+      (
+          "incomplete",
+          {
+              "regime": "incomplete",
+              "advantage": None,
+              "advantage_source": "incomplete",
+          },
+          (
+              "advantage: - (incomplete prompt group; valid reward mean 0.429,"
+              " std 0.535, valid 7/8)"
+          ),
+      ),
+      (
+          "single_rollout",
+          {
+              "rollouts": 1,
+              "valid": 1,
+              "valid_mean": 1.0,
+              "valid_std": None,
+              "regime": "degenerate",
+              "advantage": None,
+              "advantage_source": "single_rollout",
+          },
+          "advantage: - (prompt group has 1 rollout)",
+      ),
+  )
+  def test_format_show_group(
+      self, update: dict[str, schema_diagnostics.JsonValue], line: str
+  ) -> None:
+    group_summary: dict[str, schema_diagnostics.JsonValue] = {
+        "prompt_id": "p_1",
+        "rollouts": 8,
+        "valid": 7,
+        "valid_mean": 0.428571,
+        "valid_std": 0.534522,
+        "regime": "contrastive",
+        **update,
+    }
+
+    self.assertEqual(
+        list(self.diagnostics.format_show_group(group_summary)), [line]
+    )
+
+  def test_format_show_group_rejects_an_unknown_advantage_source(self) -> None:
+    group_summary = {
+        **_group_summary(_PROMPT_GROUP, 0),
+        "advantage_source": "gae",
+    }
+
+    with self.assertRaisesRegex(ValueError, "Unknown advantage source 'gae'"):
+      self.diagnostics.format_show_group(group_summary)
 
 
 if __name__ == "__main__":

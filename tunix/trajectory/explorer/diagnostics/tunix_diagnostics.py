@@ -290,6 +290,57 @@ class TunixDiagnostics(
         f"logp_finite: {_format_logp_finite(values)}",
     ]
 
+  def format_show_group(
+      self, group_summary: Mapping[str, schema_diagnostics.JsonValue]
+  ) -> Sequence[str]:
+    """Returns the `advantage:` line, with the prompt group's statistics.
+
+    Args:
+      group_summary: The rollout's `summarize_group()` result.
+
+    Raises:
+      ValueError: If `advantage_source` is not one that `compute_group_summary`
+        returns.
+    """
+    source = group_summary["advantage_source"]
+    if source == "single_rollout":
+      return [f"advantage: {formatting.MISSING} (prompt group has 1 rollout)"]
+    float_spec = formatting.FLOAT_SPEC
+    valid_mean = formatting.format_optional(
+        group_summary["valid_mean"], float_spec
+    )
+    valid_std = formatting.format_optional(
+        group_summary["valid_std"], float_spec
+    )
+    group_stats = (
+        f"valid reward mean {valid_mean}, std {valid_std}, valid"
+        f" {group_summary['valid']}/{group_summary['rollouts']}"
+    )
+    if source == "incomplete":
+      return [
+          f"advantage: {formatting.MISSING} (incomplete prompt group;"
+          f" {group_stats})"
+      ]
+    if source == "invalid":
+      return [f"advantage: invalid (prompt group {group_stats})"]
+    if source == "recorded_nonfinite":
+      return [
+          "advantage: non-finite (recorded by trainer; prompt group"
+          f" {group_stats})"
+      ]
+    if source == "recorded":
+      origin = "recorded by trainer"
+    elif source == "grpo_preview" and group_summary["regime"] == "degenerate":
+      origin = "grpo preview, degenerate"
+    elif source == "grpo_preview":
+      origin = "grpo preview"
+    else:
+      raise ValueError(f"Unknown advantage source {source!r}.")
+    advantage = formatting.format_optional(
+        group_summary["advantage"], float_spec
+    )
+    return [f"advantage: {advantage} ({origin}; prompt group {group_stats})"]
+
   def format_summary_totals(
       self,
       run_summary: Mapping[str, schema_diagnostics.JsonValue],
