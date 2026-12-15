@@ -119,6 +119,35 @@ def make_host_staged_transfer_options(
   )
 
 
+def _validate_host_descriptors(metadata: weight_sync.WorkUnitMetadata) -> None:
+  """Validates multi-host descriptors before calling Raiden `attach_host`."""
+  if not metadata.host_descriptors:
+    return
+  if metadata.unit.job_replica_id:
+    raise ValueError(
+        f"work unit {metadata.unit}: multi-host unit with host_descriptors"
+        " must use an empty job_replica_id"
+    )
+  replica_ids = [host.job_replica_id for host in metadata.host_descriptors]
+  if replica_ids != sorted(replica_ids, key=weight_sync.replica_sort_key):
+    raise ValueError(
+        f"work unit {metadata.unit}: host_descriptors job_replica_id values"
+        f" {replica_ids!r} must be in Raiden replica sort order"
+    )
+  weight_sync.validate_disjoint_host_endpoints(
+      [
+          (
+              host.job_replica_id,
+              host.control_plane_rpc_address,
+              host.shards,
+          )
+          for host in metadata.host_descriptors
+      ],
+      owner_label=f"work unit {metadata.unit}",
+      require_control_address=True,
+  )
+
+
 class _RaidenTransport:
   """Private Raiden controller, registration, and transfer implementation."""
 
@@ -256,27 +285,67 @@ class _RaidenTransport:
       if prev == normalized:
         return
       self._validate_metadata(metadata)
-      self._controller.register_work_unit(
-          unit=self._to_raiden_id(metadata.unit),
-          shards=list(metadata.shards),
-          control_plane_rpc_address=metadata.control_plane_rpc_address or None,
-          mesh_shape=metadata.mesh_shape,
-          layout=metadata.layout,
-          global_shape=metadata.global_shape,
-          itemsize=metadata.item_size,
-          mesh_axes=list(metadata.mesh_axes) if metadata.mesh_axes else None,
-          variables=(
-              [self._to_variable_proto(tensor) for tensor in metadata.variables]
-              if metadata.variables
-              else None
-          ),
+      raiden_unit = self._to_raiden_id(metadata.unit)
+      variables = (
+          [self._to_variable_proto(tensor) for tensor in metadata.variables]
+          if metadata.variables
+          else None
       )
+      mesh_axes = list(metadata.mesh_axes) if metadata.mesh_axes else None
+      # Clear prior replica entries before re-registering whenever
+      # `host_descriptors` changes: `RaidenController.register_work_unit` takes
+      # its idempotent fast path if flat shards, control address, and variables
+      # stay identical, which would otherwise leave stale attached hosts intact.
+      controller_mutated = False
+      if (
+          prev is not None
+          and prev.host_descriptors != normalized.host_descriptors
+      ):
+        entity = self._controller.get_entity(raiden_unit)
+        if entity is not None:
+          entity.unregister_host_endpoints()
+          controller_mutated = True
+      try:
+        self._controller.register_work_unit(
+            unit=raiden_unit,
+            shards=list(metadata.shards),
+            control_plane_rpc_address=(
+                metadata.control_plane_rpc_address or None
+            ),
+            mesh_shape=metadata.mesh_shape,
+            layout=metadata.layout,
+            global_shape=metadata.global_shape,
+            itemsize=metadata.item_size,
+            mesh_axes=mesh_axes,
+            variables=variables,
+        )
+        controller_mutated = True
+        for host in metadata.host_descriptors:
+          host_unit = self._to_raiden_id(
+              dataclasses.replace(
+                  metadata.unit, job_replica_id=host.job_replica_id
+              )
+          )
+          self._controller.attach_host(
+              unit=host_unit,
+              control_address=host.control_plane_rpc_address,
+              shards=list(host.shards),
+          )
+      except BaseException:
+        if controller_mutated:
+          with self._registered_lock:
+            self._registered.pop(metadata.unit, None)
+          entity = self._controller.get_entity(raiden_unit)
+          if entity is not None:
+            entity.unregister_host_endpoints()
+        raise
       with self._registered_lock:
         self._registered[metadata.unit] = normalized
 
   @staticmethod
   def _validate_metadata(metadata: weight_sync.WorkUnitMetadata) -> None:
     """Rejects manifests current Raiden cannot interpret unambiguously."""
+    _validate_host_descriptors(metadata)
     if not metadata.variables:
       return
     if not metadata.mesh_shape or not metadata.mesh_axes:

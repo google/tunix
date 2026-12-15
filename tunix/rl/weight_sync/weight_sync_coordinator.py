@@ -599,6 +599,278 @@ _PHASE_ORDER = {
 _ROUND_OPENING_PHASES = frozenset({"prepared", "aborted"})
 
 
+def _validate_spmd_group_topology(
+    group: Sequence[weight_sync.WorkUnitMetadata],
+) -> None:
+  """Validates shared mesh/layout metadata and total shards across hosts."""
+  base = group[0]
+  if not base.shards or not base.mesh_shape:
+    raise ValueError(
+        f"multi-host SPMD unit {base.unit.job_name!r}: every host must report"
+        " non-empty shards and mesh_shape"
+    )
+  expected_layout = (
+      base.mesh_shape,
+      base.mesh_axes,
+      base.global_shape,
+      base.layout,
+      base.item_size,
+      base.transport_mode,
+      base.use_ffi,
+      base.auto_h2d,
+  )
+  for meta in group:
+    if not meta.shards or not meta.mesh_shape:
+      raise ValueError(
+          f"multi-host SPMD unit {base.unit.job_name!r}: host {meta.unit}"
+          " is missing shards or mesh_shape"
+      )
+    if meta.host_descriptors:
+      raise ValueError(
+          f"multi-host SPMD unit {base.unit.job_name!r}: cannot stitch host"
+          f" {meta.unit} that already carries host_descriptors"
+      )
+    meta_layout = (
+        meta.mesh_shape,
+        meta.mesh_axes,
+        meta.global_shape,
+        meta.layout,
+        meta.item_size,
+        meta.transport_mode,
+        meta.use_ffi,
+        meta.auto_h2d,
+    )
+    if meta_layout != expected_layout:
+      raise ValueError(
+          f"multi-host SPMD unit {base.unit.job_name!r}: hosts disagree on"
+          f" mesh/layout metadata: {expected_layout!r} vs {meta_layout!r}"
+      )
+  expected_shards = math.prod(base.mesh_shape)
+  shard_counts = [len(meta.shards) for meta in group]
+  total_shards = sum(shard_counts)
+  if total_shards != expected_shards:
+    raise ValueError(
+        f"multi-host SPMD unit {base.unit.job_name!r}: host shard counts"
+        f" {shard_counts} sum to {total_shards}, expected {expected_shards}"
+        f" for mesh_shape {base.mesh_shape}"
+    )
+
+
+def _validate_spmd_group_hosts(
+    group: Sequence[weight_sync.WorkUnitMetadata],
+) -> None:
+  """Validates host identities, control endpoints, and disjoint data shards."""
+  job_name = group[0].unit.job_name
+  has_ctrl = [bool(meta.control_plane_rpc_address.strip()) for meta in group]
+  if any(has_ctrl) and not all(has_ctrl):
+    raise ValueError(
+        f"multi-host SPMD unit {job_name!r}: inconsistent"
+        " control_plane_rpc_address presence across hosts"
+    )
+  replica_keys = [
+      weight_sync.replica_sort_key(meta.unit.job_replica_id) for meta in group
+  ]
+  if len(set(replica_keys)) != len(replica_keys):
+    replica_ids = [meta.unit.job_replica_id for meta in group]
+    raise ValueError(
+        f"multi-host SPMD unit {job_name!r}: duplicate host"
+        f" job_replica_id in {replica_ids!r}"
+    )
+  weight_sync.validate_disjoint_host_endpoints(
+      [
+          (
+              meta.unit.job_replica_id,
+              meta.control_plane_rpc_address,
+              meta.shards,
+          )
+          for meta in group
+      ],
+      owner_label=f"multi-host SPMD unit {job_name!r}",
+  )
+
+
+def _validate_spmd_group_variables(
+    group: Sequence[weight_sync.WorkUnitMetadata],
+) -> None:
+  """Validates variable specs and global shard coverage across SPMD hosts."""
+  base = group[0]
+  if any(len(meta.variables) != len(base.variables) for meta in group[1:]):
+    counts = [len(meta.variables) for meta in group]
+    raise ValueError(
+        f"multi-host SPMD unit {base.unit.job_name!r}: host variable counts"
+        f" disagree ({counts})"
+    )
+  for v_idx, base_var in enumerate(base.variables):
+    vars_at_idx = [meta.variables[v_idx] for meta in group]
+    specs = {
+        dataclasses.replace(var, global_shard_indices=()) for var in vars_at_idx
+    }
+    if len(specs) > 1:
+      raise ValueError(
+          f"multi-host SPMD unit {base.unit.job_name!r}: hosts disagree on"
+          f" variable {base_var.name!r}: {sorted(specs, key=repr)!r}"
+      )
+    if all(not var.global_shard_indices for var in vars_at_idx):
+      continue
+    if not all(var.global_shard_indices for var in vars_at_idx):
+      raise ValueError(
+          f"multi-host SPMD unit {base.unit.job_name!r}: variable"
+          f" {base_var.name!r} has inconsistent global_shard_indices presence"
+          " across hosts"
+      )
+    bad_len = next(
+        (
+            (len(var.global_shard_indices), len(meta.shards))
+            for meta, var in zip(group, vars_at_idx, strict=True)
+            if len(var.global_shard_indices) != len(meta.shards)
+        ),
+        None,
+    )
+    if bad_len is not None:
+      raise ValueError(
+          f"multi-host SPMD unit {base.unit.job_name!r}: variable"
+          f" {base_var.name!r} reported {bad_len[0]} global_shard_indices for"
+          f" {bad_len[1]} host shards"
+      )
+    covered = set(
+        itertools.chain.from_iterable(
+            var.global_shard_indices for var in vars_at_idx
+        )
+    )
+    expected = set(range(math.prod(base_var.mesh_shape)))
+    if covered != expected:
+      raise ValueError(
+          f"multi-host SPMD unit {base.unit.job_name!r}: variable"
+          f" {base_var.name!r} global_shard_indices cover {sorted(covered)},"
+          f" expected 0..{math.prod(base_var.mesh_shape) - 1}"
+      )
+
+
+def _stitch_spmd_host_group(
+    group: Sequence[weight_sync.WorkUnitMetadata],
+) -> weight_sync.WorkUnitMetadata:
+  """Merges validated per-host SPMD source units into one logical work unit."""
+  ordered = sorted(
+      group,
+      key=lambda meta: weight_sync.replica_sort_key(meta.unit.job_replica_id),
+  )
+  lead = ordered[0]
+  stitched_shards = tuple(
+      itertools.chain.from_iterable(meta.shards for meta in ordered)
+  )
+  raw_addrs = itertools.chain.from_iterable(
+      meta.control_plane_rpc_address.split(",") for meta in ordered
+  )
+  ctrl_addrs = list(
+      dict.fromkeys(addr.strip() for addr in raw_addrs if addr.strip())
+  )
+  stitched_vars = tuple(
+      dataclasses.replace(
+          lead.variables[v_idx],
+          global_shard_indices=tuple(
+              itertools.chain.from_iterable(
+                  meta.variables[v_idx].global_shard_indices for meta in ordered
+              )
+          ),
+      )
+      for v_idx in range(len(lead.variables))
+  )
+  host_descriptors = tuple(
+      weight_sync.HostDescriptor(
+          job_replica_id=str(idx),
+          control_plane_rpc_address=meta.control_plane_rpc_address,
+          shards=meta.shards,
+      )
+      for idx, meta in enumerate(ordered)
+  )
+  d2h_vals = [meta.d2h_s for meta in ordered if meta.d2h_s is not None]
+  stitched_d2h_s = max(d2h_vals) if d2h_vals else None
+  stitched_checksums = next(
+      (meta.checksums for meta in ordered if meta.checksums is not None), None
+  )
+  stitched_delta_statuses = tuple(
+      itertools.chain.from_iterable(
+          meta.delta_device_statuses for meta in ordered
+      )
+  )
+  stitched_unit = weight_sync.WorkUnitId(
+      job_name=lead.unit.job_name,
+      job_replica_id="",
+      data_name=lead.unit.data_name,
+      data_replica_idx=lead.unit.data_replica_idx,
+  )
+  stitched = dataclasses.replace(
+      lead,
+      unit=stitched_unit,
+      shards=stitched_shards,
+      control_plane_rpc_address=",".join(ctrl_addrs),
+      variables=stitched_vars,
+      host_descriptors=host_descriptors,
+      checksums=stitched_checksums,
+      delta_device_statuses=stitched_delta_statuses,
+      d2h_s=stitched_d2h_s,
+  )
+  logging.info(
+      "Stitched %d multi-host SPMD source units into %s (%d total shards,"
+      " ctrl=%s)",
+      len(ordered),
+      stitched.unit,
+      len(stitched_shards),
+      stitched.control_plane_rpc_address,
+  )
+  return stitched
+
+
+def _stitch_spmd_source_units(
+    src_metadata: Sequence[weight_sync.WorkUnitMetadata],
+) -> list[weight_sync.WorkUnitMetadata]:
+  """Stitches partial SPMD host units sharing one logical work unit identity.
+
+  When a multi-host SPMD trainer returns one `WorkUnitMetadata` per physical
+  host (each carrying only its local shard slice of a shared global
+  `mesh_shape`), registering them separately makes transports treat each host
+  as an independent replica instead of disjoint halves of one model. This
+  helper merges each such group into one logical `WorkUnitMetadata` ordered by
+  canonical host replica ID (`weight_sync.replica_sort_key`) and populated with
+  typed `HostDescriptor` entries.
+
+  Single-host sources and multi-host sources where every unit already owns the
+  full mesh (`len(shards) >= prod(mesh_shape)`) are returned unchanged.
+
+  Args:
+    src_metadata: Per-host source metadata collected from all source workers.
+
+  Returns:
+    Source metadata with each multi-host SPMD group merged into one logical
+    `WorkUnitMetadata` carrying typed `HostDescriptor` entries.
+  """
+  groups: dict[tuple[str, str, int], list[weight_sync.WorkUnitMetadata]] = {}
+  for meta in src_metadata:
+    key = (
+        meta.unit.job_name,
+        meta.unit.data_name,
+        meta.unit.data_replica_idx,
+    )
+    groups.setdefault(key, []).append(meta)
+
+  stitched: list[weight_sync.WorkUnitMetadata] = []
+  for group in groups.values():
+    has_partial_spmd = any(
+        bool(meta.shards)
+        and bool(meta.mesh_shape)
+        and len(meta.shards) < math.prod(meta.mesh_shape)
+        for meta in group
+    )
+    if not has_partial_spmd:
+      stitched.extend(group)
+      continue
+    _validate_spmd_group_topology(group)
+    _validate_spmd_group_hosts(group)
+    _validate_spmd_group_variables(group)
+    stitched.append(_stitch_spmd_host_group(group))
+  return stitched
+
+
 def _manifest_entries(
     metadata_list: Sequence[weight_sync.WorkUnitMetadata],
     side: str,
@@ -2037,6 +2309,7 @@ class WeightSyncCoordinator:
       self,
       ctx: _RoundState,
       src_meta_by_source: Sequence[tuple[weight_sync.WorkUnitMetadata, ...]],
+      src_metadata: Sequence[weight_sync.WorkUnitMetadata],
       destination_targets: Sequence[_Target],
       dst_meta_by_dest: Sequence[tuple[weight_sync.WorkUnitMetadata, ...]],
       extra_config: dict[str, Any],
@@ -2049,7 +2322,7 @@ class WeightSyncCoordinator:
     delta_ctx = ctx.delta
     if self._delta_policy is None or delta_ctx is None:
       return (
-          tuple(itertools.chain.from_iterable(src_meta_by_source)),
+          tuple(src_metadata),
           tuple(dst_meta_by_dest),
           extra_config,
       )
@@ -2061,8 +2334,7 @@ class WeightSyncCoordinator:
           )
       })
       filtered_src = tuple(
-          delta_round_policy.for_round(m, decision.kind)
-          for m in itertools.chain.from_iterable(src_meta_by_source)
+          delta_round_policy.for_round(m, decision.kind) for m in src_metadata
       )
       if self._handler.accepts_destination_superset:
         self._cache.validate_destination_superset(
@@ -2518,7 +2790,10 @@ class WeightSyncCoordinator:
               tuple(weight_sync.dict_to_metadata(m) for m in per_source)
               for per_source in src_meta_lists
           ]
-          src_metadata = list(itertools.chain.from_iterable(src_meta_by_source))
+          raw_src_metadata = list(
+              itertools.chain.from_iterable(src_meta_by_source)
+          )
+          src_metadata = _stitch_spmd_source_units(raw_src_metadata)
         if src_metadata and source_prepared is not None:
           source_prepared.set()
         register_span.enter_context(self._otel.track_phase("register"))
@@ -2700,6 +2975,7 @@ class WeightSyncCoordinator:
       src_metadata, dst_meta_by_dest, extra_config = self._apply_delta_round(
           ctx,
           src_meta_by_source,
+          src_metadata,
           destination_targets,
           dst_meta_by_dest,
           extra_config,

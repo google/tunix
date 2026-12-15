@@ -3442,5 +3442,866 @@ class RolloutMeshShapesAlignmentTest(CoordinatorTestBase):
           )
 
 
+class _StaticMetadataSource:
+  """Trainer host returning caller-provided `WorkUnitMetadata` per round."""
+
+  def __init__(
+      self,
+      worker_id: str,
+      metadata_seq: Sequence[weight_sync.WorkUnitMetadata],
+      *,
+      instance_id: str = "",
+  ):
+    self._info = datatypes.WorkerInfo(
+        worker_id=worker_id,
+        roles=frozenset({datatypes.Role.ACTOR.value}),
+        instance_id=instance_id,
+    )
+    self._metadata_seq = list(metadata_seq)
+    self._wire: Optional[Wire] = None
+    self._log: list[str] = []
+    self.prepare_calls = 0
+    self.release_calls = 0
+
+  def info(self) -> datatypes.WorkerInfo:
+    return self._info
+
+  async def prepare_weight_sync(self, sync_request: Any = None, **kwargs):
+    del kwargs
+    idx = min(self.prepare_calls, len(self._metadata_seq) - 1)
+    self.prepare_calls += 1
+    if self._wire is not None:
+      version = sync_request.policy_version if sync_request is not None else 0
+      self._wire.pattern = [version * 1000.0 + i for i in range(4)]
+    return [self._metadata_seq[idx]]
+
+  async def release_weight_sync(self, sync_request: Any = None, **kwargs):
+    del sync_request, kwargs
+    self.release_calls += 1
+    return True
+
+
+def _spmd_host_meta(
+    *,
+    job_name: str = "trainer",
+    job_replica_id: str = "",
+    host_ip: str,
+    num_local_shards: int = 4,
+    mesh_shape: tuple[int, ...] = (4, 2),
+    mesh_axes: tuple[str, ...] = ("fsdp", "tp"),
+    variables: tuple[weight_sync.TensorMetadata, ...],
+    control_port: int = 9000,
+    d2h_s: Optional[float] = None,
+    checksums: Optional[dict[str, float | int]] = None,
+    delta_device_statuses: tuple[str, ...] = (),
+) -> weight_sync.WorkUnitMetadata:
+  return weight_sync.WorkUnitMetadata(
+      unit=WorkUnitId(job_name=job_name, job_replica_id=job_replica_id),
+      shards=(f"{host_ip}:8000",) * num_local_shards,
+      control_plane_rpc_address=f"{host_ip}:{control_port}",
+      mesh_shape=mesh_shape,
+      mesh_axes=mesh_axes,
+      variables=variables,
+      d2h_s=d2h_s,
+      checksums=checksums,
+      delta_device_statuses=delta_device_statuses,
+  )
+
+
+class MultiHostSpmdStitchingTest(CoordinatorTestBase):
+  """Tests SPMD multi-host source stitching and validation in coordinator."""
+
+  def _make_spmd_vars(
+      self,
+      *,
+      sharded_indices: tuple[int, ...],
+      two_way_indices: tuple[int, ...],
+      replicated_indices: tuple[int, ...],
+      w_shape: tuple[int, ...] = (16, 8),
+  ) -> tuple[weight_sync.TensorMetadata, ...]:
+    return (
+        weight_sync.TensorMetadata(
+            name="layer0.w",
+            shape=w_shape,
+            mesh_shape=(4, 2),
+            layout=(1, 0),
+            item_size=4,
+            layer_idx=0,
+            sharding_spec=("fsdp", "tp"),
+            global_shard_indices=sharded_indices,
+        ),
+        weight_sync.TensorMetadata(
+            name="layer0.q",
+            shape=(8, 8),
+            mesh_shape=(2, 1),
+            layout=(1, 0),
+            item_size=4,
+            layer_idx=1,
+            sharding_spec=("fsdp", ""),
+            global_shard_indices=two_way_indices,
+        ),
+        weight_sync.TensorMetadata(
+            name="layer0.norm",
+            shape=(8,),
+            mesh_shape=(1,),
+            layout=(0,),
+            item_size=4,
+            layer_idx=2,
+            sharding_spec=("",),
+            global_shard_indices=replicated_indices,
+        ),
+    )
+
+  def test_single_host_spmd_source_remains_unstitched(self):
+    variables = self._make_spmd_vars(
+        sharded_indices=tuple(range(8)),
+        two_way_indices=(0, 0, 0, 0, 1, 1, 1, 1),
+        replicated_indices=(0,) * 8,
+    )
+    host_meta = _spmd_host_meta(
+        job_replica_id="",
+        host_ip="10.0.0.1",
+        num_local_shards=8,
+        variables=variables,
+    )
+    src = _StaticMetadataSource("actor-0", [host_meta])
+    dst = FakeDestination("sampler", [], variables=variables)
+    self.make(dst, sources=[src])
+
+    result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    self.assertEqual(result.source_units, (WorkUnitId("trainer", ""),))
+    trainer_regs = [
+        m for m in self.handler.registered if m.unit.job_name == "trainer"
+    ]
+    self.assertLen(trainer_regs, 1)
+    self.assertEqual(trainer_regs[0].host_descriptors, ())
+
+  def test_two_host_spmd_source_stitches_in_canonical_replica_order(self):
+    for replica_ids in (("", "1"), ("0", "1"), ("2", "10")):
+      with self.subTest(replica_ids=replica_ids):
+        host0_vars = self._make_spmd_vars(
+            sharded_indices=(0, 1, 2, 3),
+            two_way_indices=(0, 0, 0, 0),
+            replicated_indices=(0, 0, 0, 0),
+        )
+        host1_vars = self._make_spmd_vars(
+            sharded_indices=(4, 5, 6, 7),
+            two_way_indices=(1, 1, 1, 1),
+            replicated_indices=(0, 0, 0, 0),
+        )
+        host0_meta = _spmd_host_meta(
+            job_replica_id=replica_ids[0],
+            host_ip="10.0.0.1",
+            variables=host0_vars,
+            d2h_s=0.4,
+            checksums={"__grand_total__": 42.0},
+        )
+        host1_meta = _spmd_host_meta(
+            job_replica_id=replica_ids[1],
+            host_ip="10.0.0.2",
+            variables=host1_vars,
+            d2h_s=0.9,
+        )
+        # Register host 1 BEFORE host 0 to verify deterministic shard ordering.
+        src1 = _StaticMetadataSource("actor-1", [host1_meta])
+        src0 = _StaticMetadataSource("actor-0", [host0_meta])
+        dst = FakeDestination("sampler", [], variables=host0_vars)
+        self.make(dst, sources=[src1, src0])
+
+        result = self.sync(policy_version=1)
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.source_units, (WorkUnitId("trainer", ""),))
+        self.assertEqual(
+            self.handler.transfers[0]["src"], [WorkUnitId("trainer", "")]
+        )
+        trainer_regs = [
+            m for m in self.handler.registered if m.unit.job_name == "trainer"
+        ]
+        self.assertLen(trainer_regs, 1)
+        stitched = trainer_regs[0]
+        self.assertEqual(
+            stitched.shards, ("10.0.0.1:8000",) * 4 + ("10.0.0.2:8000",) * 4
+        )
+        self.assertEqual(
+            stitched.control_plane_rpc_address,
+            "10.0.0.1:9000,10.0.0.2:9000",
+        )
+        self.assertEqual(
+            stitched.variables[0].global_shard_indices,
+            (0, 1, 2, 3, 4, 5, 6, 7),
+        )
+        self.assertEqual(
+            stitched.variables[1].global_shard_indices,
+            (0, 0, 0, 0, 1, 1, 1, 1),
+        )
+        self.assertEqual(
+            stitched.variables[2].global_shard_indices,
+            (0,) * 8,
+        )
+        self.assertEqual(
+            stitched.host_descriptors,
+            (
+                weight_sync.HostDescriptor(
+                    job_replica_id="0",
+                    control_plane_rpc_address="10.0.0.1:9000",
+                    shards=("10.0.0.1:8000",) * 4,
+                ),
+                weight_sync.HostDescriptor(
+                    job_replica_id="1",
+                    control_plane_rpc_address="10.0.0.2:9000",
+                    shards=("10.0.0.2:8000",) * 4,
+                ),
+            ),
+        )
+        self.assertEqual(stitched.checksums, {"__grand_total__": 42.0})
+        self.assertIsNotNone(result.metrics)
+        self.assertAlmostEqual(result.metrics.d2h_s, 0.9)
+        self.assertEqual(src0.prepare_calls, 1)
+        self.assertEqual(src1.prepare_calls, 1)
+        self.assertEqual(src0.release_calls, 1)
+        self.assertEqual(src1.release_calls, 1)
+
+  def test_two_host_spmd_coarsely_sharded_zero_max_host_sorts_first(self):
+    # Regression test: host 0 holds only shard index 0 (max == 0) while host 1
+    # holds shard index 1; host 0 must still sort before host 1.
+    host0_var = weight_sync.TensorMetadata(
+        name="layer0.q",
+        shape=(8, 8),
+        mesh_shape=(2, 1),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("fsdp", ""),
+        global_shard_indices=(0, 0, 0, 0),
+    )
+    host1_var = dataclasses.replace(
+        host0_var, global_shard_indices=(1, 1, 1, 1)
+    )
+    host0_meta = _spmd_host_meta(
+        job_replica_id="", host_ip="10.0.0.1", variables=(host0_var,)
+    )
+    host1_meta = _spmd_host_meta(
+        job_replica_id="1", host_ip="10.0.0.2", variables=(host1_var,)
+    )
+    src1 = _StaticMetadataSource("actor-1", [host1_meta])
+    src0 = _StaticMetadataSource("actor-0", [host0_meta])
+    dst = FakeDestination("sampler", [], variables=(host0_var,))
+    self.make(dst, sources=[src1, src0])
+
+    result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    trainer_regs = [
+        m for m in self.handler.registered if m.unit.job_name == "trainer"
+    ]
+    self.assertLen(trainer_regs, 1)
+    self.assertEqual(
+        trainer_regs[0].control_plane_rpc_address,
+        "10.0.0.1:9000,10.0.0.2:9000",
+    )
+    self.assertEqual(
+        trainer_regs[0].variables[0].global_shard_indices,
+        (0, 0, 0, 0, 1, 1, 1, 1),
+    )
+
+  def test_four_host_spmd_source_stitches_shuffled_hosts(self):
+    host_metas = []
+    replica_ids = ("", "2", "10", "11")
+    for h in range(4):
+      var = weight_sync.TensorMetadata(
+          name="layer0.w",
+          shape=(32, 8),
+          mesh_shape=(8, 2),
+          layout=(1, 0),
+          item_size=4,
+          layer_idx=0,
+          sharding_spec=("fsdp", "tp"),
+          global_shard_indices=tuple(range(h * 4, (h + 1) * 4)),
+      )
+      host_metas.append(
+          _spmd_host_meta(
+              job_replica_id=replica_ids[h],
+              host_ip=f"10.0.0.{h + 1}",
+              num_local_shards=4,
+              mesh_shape=(8, 2),
+              variables=(var,),
+          )
+      )
+    shuffled_order = (2, 0, 3, 1)
+    sources = [
+        _StaticMetadataSource(f"actor-{i}", [host_metas[i]])
+        for i in shuffled_order
+    ]
+    dst = FakeDestination("sampler", [], variables=host_metas[0].variables)
+    self.make(dst, sources=sources)
+
+    result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    trainer_regs = [
+        m for m in self.handler.registered if m.unit.job_name == "trainer"
+    ]
+    self.assertLen(trainer_regs, 1)
+    stitched = trainer_regs[0]
+    self.assertLen(stitched.host_descriptors, 4)
+    self.assertEqual(
+        [h.job_replica_id for h in stitched.host_descriptors],
+        ["0", "1", "2", "3"],
+    )
+    self.assertEqual(
+        [h.control_plane_rpc_address for h in stitched.host_descriptors],
+        [f"10.0.0.{i + 1}:9000" for i in range(4)],
+    )
+    self.assertEqual(
+        stitched.variables[0].global_shard_indices, tuple(range(16))
+    )
+
+  def test_two_host_spmd_interleaved_torus_preserves_host_major_and_slices(
+      self,
+  ):
+    # 2x4 TPU torus: Host 0 ("") owns slices (0, 1, 4, 5) and Host 1 ("1") owns
+    # (2, 3, 6, 7). Stitched shards must remain host-major while preserving the
+    # interleaved logical slice indices.
+    host0_var = weight_sync.TensorMetadata(
+        name="layer0.w",
+        shape=(16, 16),
+        mesh_shape=(2, 4),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("fsdp", "tp"),
+        global_shard_indices=(0, 1, 4, 5),
+    )
+    host1_var = dataclasses.replace(
+        host0_var, global_shard_indices=(2, 3, 6, 7)
+    )
+    host0_meta = _spmd_host_meta(
+        job_replica_id="",
+        host_ip="10.0.0.1",
+        mesh_shape=(2, 4),
+        variables=(host0_var,),
+    )
+    host1_meta = _spmd_host_meta(
+        job_replica_id="1",
+        host_ip="10.0.0.2",
+        mesh_shape=(2, 4),
+        variables=(host1_var,),
+    )
+    src1 = _StaticMetadataSource("actor-1", [host1_meta])
+    src0 = _StaticMetadataSource("actor-0", [host0_meta])
+    dst = FakeDestination("sampler", [], variables=(host0_var,))
+    self.make(dst, sources=[src1, src0])
+
+    result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    trainer_regs = [
+        m for m in self.handler.registered if m.unit.job_name == "trainer"
+    ]
+    self.assertLen(trainer_regs, 1)
+    stitched = trainer_regs[0]
+    self.assertEqual(
+        stitched.shards, ("10.0.0.1:8000",) * 4 + ("10.0.0.2:8000",) * 4
+    )
+    self.assertEqual(
+        [h.job_replica_id for h in stitched.host_descriptors], ["0", "1"]
+    )
+    self.assertEqual(
+        [h.control_plane_rpc_address for h in stitched.host_descriptors],
+        ["10.0.0.1:9000", "10.0.0.2:9000"],
+    )
+    self.assertEqual(
+        stitched.variables[0].global_shard_indices, (0, 1, 4, 5, 2, 3, 6, 7)
+    )
+
+  def test_two_host_spmd_empty_host0_sorts_before_host1_on_tied_shards(self):
+    # (dp=2, tp=4): both hosts carry identical logical slices (0, 1, 2, 3).
+    # Real RaidenSynchronizer emits job_replica_id="" on Host 0 and "1" on
+    # Host 1; Host 0 must sort before Host 1 even when registered second.
+    dp_var = weight_sync.TensorMetadata(
+        name="layer0.w",
+        shape=(8, 16),
+        mesh_shape=(1, 4),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("", "tp"),
+        global_shard_indices=(0, 1, 2, 3),
+    )
+    host0_meta = _spmd_host_meta(
+        job_replica_id="",
+        host_ip="10.0.0.1",
+        mesh_shape=(2, 4),
+        mesh_axes=("dp", "tp"),
+        variables=(dp_var,),
+    )
+    host1_meta = _spmd_host_meta(
+        job_replica_id="1",
+        host_ip="10.0.0.2",
+        mesh_shape=(2, 4),
+        mesh_axes=("dp", "tp"),
+        variables=(dp_var,),
+    )
+    src1 = _StaticMetadataSource("actor-1", [host1_meta])
+    src0 = _StaticMetadataSource("actor-0", [host0_meta])
+    dst = FakeDestination("sampler", [], variables=(dp_var,))
+    self.make(dst, sources=[src1, src0])
+
+    result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    trainer_regs = [
+        m for m in self.handler.registered if m.unit.job_name == "trainer"
+    ]
+    self.assertLen(trainer_regs, 1)
+    stitched = trainer_regs[0]
+    self.assertEqual(
+        [h.control_plane_rpc_address for h in stitched.host_descriptors],
+        ["10.0.0.1:9000", "10.0.0.2:9000"],
+    )
+    self.assertEqual(
+        stitched.shards, ("10.0.0.1:8000",) * 4 + ("10.0.0.2:8000",) * 4
+    )
+
+  def test_four_host_spmd_dp_fsdp_orders_by_replica_id_not_shard_min(self):
+    # 4-host (dp=2, fsdp=2, tp=4): Hosts 0 and 2 both hold slices (0..3)
+    # (min=0) while Hosts 1 and 3 hold slices (4..7) (min=4). Hosts must be
+    # ordered [0, 1, 2, 3] by canonical replica ID, NOT [0, 2, 1, 3].
+    base_var = weight_sync.TensorMetadata(
+        name="layer0.w",
+        shape=(16, 16),
+        mesh_shape=(2, 4),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("fsdp", "tp"),
+        global_shard_indices=(0, 1, 2, 3),
+    )
+    host_slices = (
+        (0, 1, 2, 3),
+        (4, 5, 6, 7),
+        (0, 1, 2, 3),
+        (4, 5, 6, 7),
+    )
+    replica_ids = ("", "1", "2", "3")
+    host_metas = [
+        _spmd_host_meta(
+            job_replica_id=replica_ids[h],
+            host_ip=f"10.0.0.{h + 1}",
+            num_local_shards=4,
+            mesh_shape=(2, 2, 4),
+            mesh_axes=("dp", "fsdp", "tp"),
+            variables=(
+                dataclasses.replace(
+                    base_var, global_shard_indices=host_slices[h]
+                ),
+            ),
+        )
+        for h in range(4)
+    ]
+    shuffled_order = (2, 3, 1, 0)
+    sources = [
+        _StaticMetadataSource(f"actor-{i}", [host_metas[i]])
+        for i in shuffled_order
+    ]
+    dst = FakeDestination("sampler", [], variables=(base_var,))
+    self.make(dst, sources=sources)
+
+    result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    trainer_regs = [
+        m for m in self.handler.registered if m.unit.job_name == "trainer"
+    ]
+    self.assertLen(trainer_regs, 1)
+    stitched = trainer_regs[0]
+    self.assertEqual(
+        [h.job_replica_id for h in stitched.host_descriptors],
+        ["0", "1", "2", "3"],
+    )
+    self.assertEqual(
+        [h.control_plane_rpc_address for h in stitched.host_descriptors],
+        [f"10.0.0.{i + 1}:9000" for i in range(4)],
+    )
+    self.assertEqual(
+        stitched.variables[0].global_shard_indices,
+        (0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7),
+    )
+
+  def test_spmd_stitching_validation_errors_fail_before_quiesce(self):
+    host0_vars = self._make_spmd_vars(
+        sharded_indices=(0, 1, 2, 3),
+        two_way_indices=(0, 0, 0, 0),
+        replicated_indices=(0, 0, 0, 0),
+    )
+    host1_vars = self._make_spmd_vars(
+        sharded_indices=(4, 5, 6, 7),
+        two_way_indices=(1, 1, 1, 1),
+        replicated_indices=(0, 0, 0, 0),
+    )
+    base_host0 = _spmd_host_meta(
+        job_replica_id="", host_ip="10.0.0.1", variables=host0_vars
+    )
+    base_host1 = _spmd_host_meta(
+        job_replica_id="1", host_ip="10.0.0.2", variables=host1_vars
+    )
+    patch_host0 = weight_sync.patch_tensor_metadata(
+        host0_vars[0], segment_words=40, layer_idx=3, patch_capacity=23
+    )
+    patch_host1 = weight_sync.patch_tensor_metadata(
+        host1_vars[0], segment_words=40, layer_idx=3, patch_capacity=None
+    )
+
+    bad_cases = (
+        (
+            "single_partial_host_missing_peer",
+            base_host0,
+            None,
+            "sum to 4, expected 8",
+        ),
+        (
+            "incomplete_shard_sum",
+            base_host0,
+            _spmd_host_meta(
+                job_replica_id="1",
+                host_ip="10.0.0.2",
+                num_local_shards=2,
+                variables=self._make_spmd_vars(
+                    sharded_indices=(4, 5),
+                    two_way_indices=(1, 1),
+                    replicated_indices=(0, 0),
+                ),
+            ),
+            "sum to 6, expected 8",
+        ),
+        (
+            "all_empty_replica_ids",
+            base_host0,
+            dataclasses.replace(base_host1, unit=WorkUnitId("trainer", "")),
+            "duplicate host job_replica_id",
+        ),
+        (
+            "duplicate_replica_id",
+            dataclasses.replace(base_host0, unit=WorkUnitId("trainer", "0")),
+            dataclasses.replace(base_host1, unit=WorkUnitId("trainer", "0")),
+            "duplicate host job_replica_id",
+        ),
+        (
+            "mixed_empty_and_zero_replica_id",
+            base_host0,
+            dataclasses.replace(base_host1, unit=WorkUnitId("trainer", "0")),
+            "duplicate host job_replica_id",
+        ),
+        (
+            "duplicate_control_address",
+            base_host0,
+            dataclasses.replace(
+                base_host1, control_plane_rpc_address="10.0.0.1:9000"
+            ),
+            "duplicate control_plane_rpc_address",
+        ),
+        (
+            "overlapping_shards",
+            base_host0,
+            dataclasses.replace(base_host1, shards=base_host0.shards),
+            "overlapping data-plane shards",
+        ),
+        (
+            "mismatched_tensor_shape",
+            base_host0,
+            _spmd_host_meta(
+                job_replica_id="1",
+                host_ip="10.0.0.2",
+                variables=self._make_spmd_vars(
+                    sharded_indices=(4, 5, 6, 7),
+                    two_way_indices=(1, 1, 1, 1),
+                    replicated_indices=(0, 0, 0, 0),
+                    w_shape=(32, 8),
+                ),
+            ),
+            "hosts disagree on variable",
+        ),
+        (
+            "mismatched_variable_count",
+            base_host0,
+            dataclasses.replace(base_host1, variables=host1_vars[:2]),
+            "host variable counts disagree",
+        ),
+        (
+            "duplicate_global_shard_indices",
+            base_host0,
+            _spmd_host_meta(
+                job_replica_id="1", host_ip="10.0.0.2", variables=host0_vars
+            ),
+            "global_shard_indices cover",
+        ),
+        (
+            "mismatched_mesh_shape",
+            base_host0,
+            dataclasses.replace(base_host1, mesh_shape=(2, 4)),
+            "disagree on mesh/layout",
+        ),
+        (
+            "mismatched_patch_capacity_none_vs_int",
+            _spmd_host_meta(
+                job_replica_id="",
+                host_ip="10.0.0.1",
+                variables=(*host0_vars, patch_host0),
+            ),
+            _spmd_host_meta(
+                job_replica_id="1",
+                host_ip="10.0.0.2",
+                variables=(*host1_vars, patch_host1),
+            ),
+            "hosts disagree on variable 'layer0.w#delta_patch'",
+        ),
+    )
+
+    for label, m0, m1, expected_msg in bad_cases:
+      with self.subTest(case=label):
+        dst_log: list[str] = []
+        dst = FakeDestination("sampler", dst_log, variables=host0_vars)
+        sources = [_StaticMetadataSource("actor-0", [m0])]
+        if m1 is not None:
+          sources.append(_StaticMetadataSource("actor-1", [m1]))
+        self.make(dst, sources=sources)
+
+        with self.assertRaises(WeightSyncError) as ctx:
+          self.sync(policy_version=1)
+        self.assertIn(expected_msg, " ".join(ctx.exception.result.failures))
+        self.assertIsNone(self.coordinator.poisoned)
+        self.assertFalse(any("pre" in entry for entry in dst_log))
+        self.assertEmpty(self.handler.transfers)
+
+  def test_two_host_spmd_with_delta_sync_preserves_hosts_and_statuses(self):
+    src_w0 = weight_sync.TensorMetadata(
+        name="moe/wi",
+        shape=(16, 64),
+        mesh_shape=(4, 2),
+        layout=(1, 0),
+        item_size=1,
+        layer_idx=0,
+        sharding_spec=("fsdp", "tp"),
+        global_shard_indices=(0, 1, 2, 3),
+    )
+    src_w1 = dataclasses.replace(src_w0, global_shard_indices=(4, 5, 6, 7))
+    src_p0 = weight_sync.patch_tensor_metadata(
+        src_w0, segment_words=40, layer_idx=1, patch_capacity=23
+    )
+    src_p1 = weight_sync.patch_tensor_metadata(
+        src_w1, segment_words=40, layer_idx=1, patch_capacity=23
+    )
+    dst_w = weight_sync.TensorMetadata(
+        name="moe/wi",
+        shape=(16, 64),
+        mesh_shape=(1, 2),
+        layout=(1, 0),
+        item_size=1,
+        layer_idx=0,
+        sharding_spec=("", "tp"),
+        global_shard_indices=(0, 1),
+    )
+    dst_p = weight_sync.patch_tensor_metadata(
+        dst_w, source_mesh_shape=(4, 2), segment_words=40, layer_idx=1
+    )
+
+    h0_r0 = _spmd_host_meta(
+        job_replica_id="",
+        host_ip="10.0.0.1",
+        variables=(src_w0, src_p0),
+        delta_device_statuses=("no_base",) * 4,
+    )
+    h1_r0 = _spmd_host_meta(
+        job_replica_id="1",
+        host_ip="10.0.0.2",
+        variables=(src_w1, src_p1),
+        delta_device_statuses=("no_base",) * 4,
+    )
+    h0_r1 = dataclasses.replace(h0_r0, delta_device_statuses=("ok",) * 4)
+    h1_r1 = dataclasses.replace(h1_r0, delta_device_statuses=("ok",) * 4)
+    h0_r2 = dataclasses.replace(h0_r0, delta_device_statuses=("ok",) * 4)
+    h1_r2 = dataclasses.replace(
+        h1_r0, delta_device_statuses=("ok", "overflow", "ok", "ok")
+    )
+
+    src0 = _StaticMetadataSource(
+        "actor-0", [h0_r0, h0_r1, h0_r2], instance_id="a0"
+    )
+    src1 = _StaticMetadataSource(
+        "actor-1", [h1_r0, h1_r1, h1_r2], instance_id="a1"
+    )
+
+    class _DeltaBindDestination(FakeDestination):
+
+      def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._info = dataclasses.replace(self._info, instance_id="s0")
+
+      async def bind_weight_sync(self, **kwargs):
+        del kwargs
+        return await super().bind_weight_sync()
+
+    dst = _DeltaBindDestination("sampler", [], variables=(dst_w, dst_p))
+    self.make(dst, sources=[src0, src1])
+    self.coordinator = weight_sync_coordinator.WeightSyncCoordinator(
+        registry=self.registry,
+        handler=self.handler,
+        controller_id="test-controller",
+        timeouts=FAST_TIMEOUTS,
+        delta_full_round_interval=4,
+    )
+
+    r0 = self.sync(policy_version=1)
+    r1 = self.sync(policy_version=2)
+    r2 = self.sync(policy_version=3)
+
+    self.assertEqual(r0.delta_decision.kind.value, "full")
+    self.assertEqual(r1.delta_decision.kind.value, "delta")
+    self.assertEqual(r2.delta_decision.kind.value, "full")
+
+    trainer_regs = [
+        m for m in self.handler.registered if m.unit.job_name == "trainer"
+    ]
+    self.assertLen(trainer_regs, 3)
+    self.assertEqual([v.name for v in trainer_regs[0].variables], ["moe/wi"])
+    self.assertEqual(
+        [v.name for v in trainer_regs[1].variables], ["moe/wi#delta_patch"]
+    )
+    self.assertEqual([v.name for v in trainer_regs[2].variables], ["moe/wi"])
+    for reg in trainer_regs:
+      self.assertLen(reg.host_descriptors, 2)
+      self.assertEqual(
+          reg.variables[0].global_shard_indices, (0, 1, 2, 3, 4, 5, 6, 7)
+      )
+    self.assertEqual(trainer_regs[0].delta_device_statuses, ("no_base",) * 8)
+    self.assertEqual(trainer_regs[1].delta_device_statuses, ("ok",) * 8)
+    self.assertEqual(
+        trainer_regs[2].delta_device_statuses,
+        ("ok", "ok", "ok", "ok", "ok", "overflow", "ok", "ok"),
+    )
+
+  def test_two_host_spmd_without_global_shard_indices_stitches_by_replica_id(
+      self,
+  ):
+    vars_without_indices = self._make_spmd_vars(
+        sharded_indices=(),
+        two_way_indices=(),
+        replicated_indices=(),
+    )
+    host0_meta = _spmd_host_meta(
+        job_replica_id="",
+        host_ip="10.0.0.1",
+        variables=vars_without_indices,
+    )
+    host1_meta = _spmd_host_meta(
+        job_replica_id="1",
+        host_ip="10.0.0.2",
+        variables=vars_without_indices,
+    )
+    src1 = _StaticMetadataSource("actor-1", [host1_meta])
+    src0 = _StaticMetadataSource("actor-0", [host0_meta])
+    dst = FakeDestination("sampler", [], variables=vars_without_indices)
+    self.make(dst, sources=[src1, src0])
+
+    result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    self.assertEqual(result.source_units, (WorkUnitId("trainer", ""),))
+    trainer_regs = [
+        m for m in self.handler.registered if m.unit.job_name == "trainer"
+    ]
+    self.assertLen(trainer_regs, 1)
+    stitched = trainer_regs[0]
+    self.assertEqual(
+        stitched.shards, ("10.0.0.1:8000",) * 4 + ("10.0.0.2:8000",) * 4
+    )
+    self.assertEqual(
+        stitched.control_plane_rpc_address,
+        "10.0.0.1:9000,10.0.0.2:9000",
+    )
+    self.assertEqual(
+        [h.job_replica_id for h in stitched.host_descriptors], ["0", "1"]
+    )
+    for var in stitched.variables:
+      self.assertEqual(var.global_shard_indices, ())
+
+  def test_host_descriptors_roundtrip_via_dict_to_metadata(self):
+    # Exercises `_parse_host_descriptors` for both dict entries and
+    # `HostDescriptor` instances in this fast hermetic suite
+    # (`weight_sync_test` is large/local-only).
+    hosts = (
+        weight_sync.HostDescriptor(
+            job_replica_id="0",
+            control_plane_rpc_address="10.0.0.1:9000",
+            shards=("10.0.0.1:8000", "10.0.0.1:8000"),
+        ),
+        weight_sync.HostDescriptor(
+            job_replica_id="1",
+            control_plane_rpc_address="10.0.0.2:9000",
+            shards=("10.0.0.2:8000", "10.0.0.2:8000"),
+        ),
+    )
+    expected = weight_sync.WorkUnitMetadata(
+        unit=WorkUnitId("trainer", ""),
+        shards=hosts[0].shards + hosts[1].shards,
+        control_plane_rpc_address="10.0.0.1:9000,10.0.0.2:9000",
+        host_descriptors=hosts,
+    )
+
+    from_mappings = weight_sync.dict_to_metadata(dataclasses.asdict(expected))
+    self.assertEqual(from_mappings, expected)
+    self.assertEqual(hash(from_mappings), hash(expected))
+
+    raw_with_instances = dataclasses.asdict(expected)
+    raw_with_instances["host_descriptors"] = list(hosts)
+    from_instances = weight_sync.dict_to_metadata(raw_with_instances)
+    self.assertEqual(from_instances, expected)
+    self.assertEqual(from_instances.host_descriptors, hosts)
+
+    with self.assertRaisesRegex(TypeError, "HostDescriptor.shards"):
+      weight_sync.dict_to_metadata({
+          "unit": {"job_name": "trainer"},
+          "shards": ["10.0.0.1:8000"],
+          "host_descriptors": [{
+              "job_replica_id": "0",
+              "control_plane_rpc_address": "10.0.0.1:9000",
+              "shards": "10.0.0.1:8000",
+          }],
+      })
+    with self.assertRaisesRegex(TypeError, "host_descriptors entries"):
+      weight_sync.dict_to_metadata({
+          "unit": {"job_name": "trainer"},
+          "shards": ["10.0.0.1:8000"],
+          "host_descriptors": [123],
+      })
+    with self.assertRaisesRegex(TypeError, "job_replica_id"):
+      weight_sync.HostDescriptor(
+          job_replica_id=0,  # type: ignore[arg-type]
+          control_plane_rpc_address="10.0.0.1:9000",
+          shards=("10.0.0.1:8000",),
+      )
+    with self.assertRaisesRegex(ValueError, "job_replica_id"):
+      weight_sync.HostDescriptor(
+          job_replica_id="  ",
+          control_plane_rpc_address="10.0.0.1:9000",
+          shards=("10.0.0.1:8000",),
+      )
+    with self.assertRaisesRegex(TypeError, "shards"):
+      weight_sync.HostDescriptor(
+          job_replica_id="0",
+          control_plane_rpc_address="10.0.0.1:9000",
+          shards=["10.0.0.1:8000"],  # type: ignore[arg-type]
+      )
+    with self.assertRaisesRegex(ValueError, "shards"):
+      weight_sync.HostDescriptor(
+          job_replica_id="0",
+          control_plane_rpc_address="10.0.0.1:9000",
+          shards=("",),
+      )
+
+
 if __name__ == "__main__":
   absltest.main()

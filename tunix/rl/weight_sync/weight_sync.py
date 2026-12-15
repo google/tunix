@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import abc
 import dataclasses
+import itertools
 import logging
 import math
 import numbers
@@ -332,6 +333,179 @@ def _sanitize_d2h_s(value: Any) -> Optional[float]:
 
 
 @dataclasses.dataclass(frozen=True)
+class HostDescriptor:
+  """One physical host's endpoints within a multi-host SPMD work unit.
+
+  When multiple hosts hold disjoint shards of one logical SPMD work unit, the
+  coordinator merges their per-host `WorkUnitMetadata` into one logical unit
+  and records each contributing host here so network transports can attach
+  each host's control endpoint and owned shard addresses explicitly.
+
+  Attributes:
+    job_replica_id: Stable per-host identifier within the work unit (e.g. `"0"`,
+      `"1"`), unique across `WorkUnitMetadata.host_descriptors`.
+    control_plane_rpc_address: Optional control-plane RPC listener address for
+      this host.
+    shards: Data-plane addresses served by this host, in shard order.
+  """
+
+  job_replica_id: str
+  control_plane_rpc_address: str
+  shards: tuple[str, ...]
+
+  def __post_init__(self) -> None:
+    if not isinstance(self.job_replica_id, str):
+      raise TypeError(
+          "HostDescriptor.job_replica_id must be a str, got"
+          f" {self.job_replica_id!r}"
+      )
+    if not self.job_replica_id.strip():
+      raise ValueError(
+          "HostDescriptor.job_replica_id must be non-empty, got"
+          f" {self.job_replica_id!r}"
+      )
+    if not isinstance(self.control_plane_rpc_address, str):
+      raise TypeError(
+          "HostDescriptor.control_plane_rpc_address must be a str, got"
+          f" {self.control_plane_rpc_address!r}"
+      )
+    if not isinstance(self.shards, tuple) or any(
+        not isinstance(s, str) for s in self.shards
+    ):
+      raise TypeError(
+          "HostDescriptor.shards must be a tuple of strings, got"
+          f" {self.shards!r}"
+      )
+    if not self.shards or any(not s.strip() for s in self.shards):
+      raise ValueError(
+          "HostDescriptor.shards must be a non-empty tuple of non-empty"
+          f" strings, got {self.shards!r}"
+      )
+
+
+def _parse_host_descriptors(raw: Any) -> tuple[HostDescriptor, ...]:
+  """Normalizes raw `host_descriptors` into a tuple of `HostDescriptor`."""
+  if raw is None:
+    return ()
+  if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence):
+    raise TypeError(
+        "WorkUnitMetadata.host_descriptors must be a sequence of"
+        f" HostDescriptor or mapping, got {raw!r}"
+    )
+  descriptors: list[HostDescriptor] = []
+  for entry in raw:
+    if isinstance(entry, HostDescriptor):
+      descriptors.append(entry)
+    elif isinstance(entry, Mapping):
+      shards_raw = entry["shards"]
+      if isinstance(shards_raw, (str, bytes, bytearray)) or not isinstance(
+          shards_raw, Sequence
+      ):
+        raise TypeError(
+            "HostDescriptor.shards must be a sequence of strings, got"
+            f" {shards_raw!r}"
+        )
+      descriptors.append(
+          HostDescriptor(
+              job_replica_id=entry["job_replica_id"],
+              control_plane_rpc_address=entry["control_plane_rpc_address"],
+              shards=tuple(shards_raw),
+          )
+      )
+    else:
+      raise TypeError(
+          "WorkUnitMetadata.host_descriptors entries must be HostDescriptor"
+          f" or mapping, got {entry!r}"
+      )
+  return tuple(descriptors)
+
+
+def replica_sort_key(replica_id: str) -> tuple[int, int | str]:
+  """Orders numeric host replica IDs (treating ``""`` as 0) before strings."""
+  if not replica_id:
+    return (0, 0)
+  try:
+    return (0, int(replica_id))
+  except ValueError:
+    return (1, replica_id)
+
+
+def validate_disjoint_host_endpoints(
+    hosts: Sequence[tuple[str, str, Sequence[str]]],
+    *,
+    owner_label: str,
+    require_control_address: bool = False,
+) -> None:
+  """Validates unique non-overlapping control endpoints and data shards.
+
+  Args:
+    hosts: Sequence of ``(host_label, control_plane_rpc_address, shards)``.
+    owner_label: Prefix used in error messages (e.g., ``"work unit ..."``).
+    require_control_address: Whether every host must supply at least one
+      non-empty control-plane endpoint.
+
+  Raises:
+    ValueError: If control addresses or data shards overlap across hosts, or
+      if ``require_control_address`` is true and a host lacks one.
+  """
+  seen_ctrl: set[str] = set()
+  seen_shards: set[str] = set()
+  for host_label, control_address, shards in hosts:
+    host_eps = [ep.strip() for ep in control_address.split(",") if ep.strip()]
+    if require_control_address and not host_eps:
+      raise ValueError(
+          f"{owner_label}: host {host_label!r} requires a non-empty"
+          " control_plane_rpc_address"
+      )
+    dup_eps = seen_ctrl.intersection(host_eps)
+    if dup_eps:
+      raise ValueError(
+          f"{owner_label}: duplicate control_plane_rpc_address"
+          f" {sorted(dup_eps)!r} across hosts"
+      )
+    host_shards = set(shards)
+    dup_shards = seen_shards.intersection(host_shards)
+    if dup_shards:
+      raise ValueError(
+          f"{owner_label}: overlapping data-plane shards"
+          f" {sorted(dup_shards)!r} across hosts"
+      )
+    seen_ctrl.update(host_eps)
+    seen_shards.update(host_shards)
+
+
+def _validate_host_descriptors(
+    host_descriptors: tuple[HostDescriptor, ...],
+    shards: tuple[str, ...],
+) -> None:
+  """Validates `WorkUnitMetadata.host_descriptors` against `shards`."""
+  if not isinstance(host_descriptors, tuple) or any(
+      not isinstance(host, HostDescriptor) for host in host_descriptors
+  ):
+    raise TypeError(
+        "WorkUnitMetadata.host_descriptors must be a tuple of HostDescriptor,"
+        f" got {host_descriptors!r}"
+    )
+  if not host_descriptors:
+    return
+  replica_ids = [host.job_replica_id for host in host_descriptors]
+  if len(set(replica_ids)) != len(replica_ids):
+    raise ValueError(
+        "WorkUnitMetadata.host_descriptors must have unique job_replica_id"
+        f" values, got {replica_ids!r}"
+    )
+  descriptor_shards = tuple(
+      itertools.chain.from_iterable(host.shards for host in host_descriptors)
+  )
+  if descriptor_shards != shards:
+    raise ValueError(
+        "WorkUnitMetadata.host_descriptors shards must match"
+        f" WorkUnitMetadata.shards in order: got {descriptor_shards!r} vs"
+        f" {shards!r}"
+    )
+
+
+@dataclasses.dataclass(frozen=True)
 class WorkUnitMetadata:
   """Wire-safe metadata describing one source or destination work unit.
 
@@ -390,6 +564,9 @@ class WorkUnitMetadata:
       round, reported by the source work unit (e.g. trainer D2H transfer into
       host staging). Excluded from equality and hashing because per-round timing
       varies across rounds. `None` when unreported.
+    host_descriptors: Optional per-host endpoint descriptors populated when
+      multiple SPMD hosts are stitched into one logical work unit. Empty for
+      single-host units.
   """
 
   unit: WorkUnitId
@@ -417,6 +594,7 @@ class WorkUnitMetadata:
   d2h_s: Optional[float] = dataclasses.field(
       default=None, compare=False, hash=False
   )
+  host_descriptors: tuple[HostDescriptor, ...] = ()
 
   def __post_init__(self) -> None:
     if self.global_shape is not None and (
@@ -456,6 +634,7 @@ class WorkUnitMetadata:
       )
     if self.d2h_s is not None:
       object.__setattr__(self, "d2h_s", _sanitize_d2h_s(self.d2h_s))
+    _validate_host_descriptors(self.host_descriptors, self.shards)
 
   @classmethod
   def from_dict(cls, d: Any) -> WorkUnitMetadata:
@@ -506,6 +685,7 @@ class WorkUnitMetadata:
             d.get("delta_device_statuses")
         ),
         d2h_s=d.get("d2h_s"),
+        host_descriptors=_parse_host_descriptors(d.get("host_descriptors")),
     )
 
 

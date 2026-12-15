@@ -401,7 +401,9 @@ class _NativeStagingSynchronizer(SourceWeightSynchronizer, Protocol):
 def _default_weight_sync_worker() -> SourceWeightSynchronizer:
   from tunix.rl.weight_sync import raiden_synchronizer  # pylint: disable=g-import-not-at-top
 
-  return raiden_synchronizer.RaidenSynchronizer("trainer")
+  return raiden_synchronizer.RaidenSynchronizer(
+      "trainer", worker_index=jax.process_index()
+  )
 
 
 def _cast_state_to_target_dtypes(

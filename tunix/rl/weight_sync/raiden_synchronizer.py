@@ -377,16 +377,28 @@ _tensor_metadata = weight_utils.tensor_metadata
 
 
 def _compute_mesh_global_shard_indices(
-    arrays: List[Any], array_mesh: Optional[Any]
+    arrays: List[Any],
+    array_mesh: Optional[Any],
+    *,
+    is_destination: bool = False,
 ) -> Optional[List[int]]:
   """Global index of each local device, in addressable-shard order.
 
-  Mirrors the default the native `WeightSynchronizer` derives. Passing it
+  On multi-host source meshes, assigns host-major indices
+  (`jax.process_index() * len(shards) + local_slot`) to match the host-major
+  shard order stitched by the coordinator and dispatched by `RaidenController`,
+  mirroring the FFI host-major convention. Logical per-variable slice positions
+  are carried separately in `TensorMetadata.global_shard_indices`.
+
+  On single-host meshes and destination synchronizers (which are not stitched),
+  mirrors the default the native `WeightSynchronizer` derives. Passing indices
   explicitly makes `get_local_endpoints()` name shards by these indices.
 
   Args:
     arrays: The bound arrays.
     array_mesh: The mesh the arrays are sharded over, if any.
+    is_destination: Whether the synchronizer receives weights rather than
+      sending them.
 
   Returns:
     The indices, or None when the leaves carry no shards.
@@ -394,16 +406,24 @@ def _compute_mesh_global_shard_indices(
   if not arrays or not hasattr(arrays[0], "addressable_shards"):
     return None
   shards = arrays[0].addressable_shards
+  if not shards:
+    return []
+  is_multi_host = (
+      not is_destination
+      and jax.process_count() > 1
+      and (
+          not hasattr(array_mesh, "devices")
+          or len(array_mesh.devices.flat) > len(shards)
+      )
+  )
+  if is_multi_host:
+    offset = jax.process_index() * len(shards)
+    return [offset + i for i in range(len(shards))]
   if hasattr(array_mesh, "devices"):
     position = {d: i for i, d in enumerate(array_mesh.devices.flat)}
-    if shards and all(s.device in position for s in shards):
+    if all(s.device in position for s in shards):
       return [position[s.device] for s in shards]
-  offset = (
-      jax.process_index() * len(jax.local_devices())
-      if jax.process_count() > 1
-      else 0
-  )
-  return [offset + i for i in range(len(shards))]
+  return list(range(len(shards)))
 
 
 # 4-bit leaves (e.g. FP4 MoE expert weights) are packed two per byte on TPU,
@@ -1081,7 +1101,7 @@ class RaidenSynchronizer:
       )
       # Fixed for the synchronizer's lifetime; rebinds keep the same devices.
       self._global_shard_indices = _compute_mesh_global_shard_indices(
-          self.arrays, array_mesh
+          self.arrays, array_mesh, is_destination=self._is_destination
       )
       self._sync = ws_lib.WeightSynchronizer(
           self.arrays,
