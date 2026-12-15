@@ -707,6 +707,7 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
     self.assertEqual(config.device_order, "auto")
     self.assertTrue(config.pre_reshard_barrier)
     self.assertEqual(config.prompt_sharding, "stride")
+    self.assertEqual(config.routing, configs.PerHostRoutingConfig())
     with self.assertRaises(dataclasses.FrozenInstanceError):
       config.data_parallel_size = 2  # pytype: disable=attribute-error
 
@@ -737,6 +738,34 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
           dict(prompt_sharding=None),
           "prompt_sharding must be one of",
       ),
+      (
+          "routing_type",
+          dict(routing="cal.json"),
+          (
+              "routing must be a PerHostRoutingConfig or a mapping of its"
+              " fields, got str"
+          ),
+      ),
+      (
+          "routing_unknown_key",
+          dict(routing={"seed": 1, "calibration": "cal.json"}),
+          r"Unknown routing keys \['calibration'\]",
+      ),
+      (
+          "routing_mapping_bad_value",
+          dict(routing={"seed": -1}),
+          "seed must be an int >= 0",
+      ),
+      (
+          "calibrated_routing_mapping_without_calibration",
+          dict(prompt_sharding="calibrated", routing={"seed": 1}),
+          r'prompt_sharding="calibrated" requires routing.calibration_path',
+      ),
+      (
+          "calibrated_without_calibration",
+          dict(prompt_sharding="calibrated"),
+          r'prompt_sharding="calibrated" requires routing.calibration_path',
+      ),
   )
   def test_invalid_values_fail_fast(self, kwargs, error):
     with self.assertRaisesRegex(ValueError, error):
@@ -746,6 +775,36 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
   def test_prompt_sharding(self, prompt_sharding):
     config = configs.HostLocalRolloutConfig(prompt_sharding=prompt_sharding)
     self.assertEqual(config.prompt_sharding, prompt_sharding)
+
+  def test_calibrated_prompt_sharding(self):
+    routing = configs.PerHostRoutingConfig(
+        calibration_path="/tmp/calibration.json", seed=7
+    )
+    config = configs.HostLocalRolloutConfig(
+        prompt_sharding="calibrated", routing=routing
+    )
+    self.assertEqual(config.prompt_sharding, "calibrated")
+    self.assertIs(config.routing, routing)
+
+  def test_routing_mapping_becomes_a_routing_config(self):
+    # E.g. MaxText's train_rl passes host_local_rollout as nested dicts.
+    config = configs.HostLocalRolloutConfig(
+        prompt_sharding="calibrated",
+        routing={"calibration_path": "/tmp/calibration.json", "seed": 7},
+    )
+    self.assertEqual(
+        config.routing,
+        configs.PerHostRoutingConfig(
+            calibration_path="/tmp/calibration.json", seed=7
+        ),
+    )
+    self.assertEqual(
+        configs.HostLocalRolloutConfig(routing={}).routing,
+        configs.PerHostRoutingConfig(),
+    )
+    self.assertEqual(
+        configs.HostLocalRolloutConfig(**dataclasses.asdict(config)), config
+    )
 
   def test_cluster_config_takes_only_a_host_local_rollout_config(self):
     config = configs.HostLocalRolloutConfig(tensor_parallel_size=4)
@@ -801,6 +860,55 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
         role_to_mesh={}, training_config=None, rollout_config=None
     )
     self.assertIsNone(cluster_config.host_local_rollout)
+
+
+class PerHostRoutingConfigTest(parameterized.TestCase):
+
+  def test_defaults_and_frozen(self):
+    config = configs.PerHostRoutingConfig()
+    self.assertIsNone(config.calibration_path)
+    self.assertEqual(config.seed, 0)
+    self.assertIsNone(config.record_dir)
+    self.assertIsNone(config.run_id)
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      config.seed = 1  # pytype: disable=attribute-error
+
+  def test_values(self):
+    config = configs.PerHostRoutingConfig(
+        calibration_path="cal.json",
+        seed=np.int64(3),
+        record_dir="/tmp/observations",
+        run_id="job-1",
+    )
+    self.assertEqual(config.calibration_path, "cal.json")
+    self.assertEqual(config.seed, 3)
+    self.assertEqual(config.record_dir, "/tmp/observations")
+    self.assertEqual(config.run_id, "job-1")
+
+  @parameterized.named_parameters(
+      ("negative_seed", dict(seed=-1), "seed must be an int >= 0"),
+      ("bool_seed", dict(seed=True), "seed must be an int >= 0"),
+      ("float_seed", dict(seed=1.0), "seed must be an int >= 0"),
+      ("string_seed", dict(seed="7"), "seed must be an int >= 0"),
+      (
+          "empty_calibration_path",
+          dict(calibration_path=""),
+          "calibration_path must be None or a non-empty string",
+      ),
+      (
+          "blank_record_dir",
+          dict(record_dir="  "),
+          "record_dir must be None or a non-empty string",
+      ),
+      (
+          "run_id_not_a_string",
+          dict(run_id=7),
+          "run_id must be None or a non-empty string",
+      ),
+  )
+  def test_invalid_values_fail_fast(self, kwargs, error):
+    with self.assertRaisesRegex(ValueError, error):
+      configs.PerHostRoutingConfig(**kwargs)
 
 
 if __name__ == "__main__":
