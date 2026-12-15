@@ -818,16 +818,17 @@ _GCS_URI_RE: Final[re.Pattern[str]] = re.compile(
 
 
 def _validate_k8s_jax_cache_gcs(hp: cli_config.HyperParameters) -> None:
-  """Checks the GCS location settings in `cluster_config.k8s.jax_cache`.
+  """Checks the cache location settings in `cluster_config.k8s.jax_cache`.
 
   Args:
     hp: Loaded configuration.
 
   Raises:
     TypeError: If `rollout_gcs_dir`, `gcs_dir`, or `bucket` is not a `str`.
-    ValueError: If a non-empty `rollout_gcs_dir` or `gcs_dir` is not a
-      `gs://<bucket>[/...]` URI without whitespace, or a non-empty `bucket` is
-      not a GCS bucket name or `gs://<bucket>[/...]` URI without whitespace.
+    ValueError: If a non-empty `rollout_gcs_dir` or `gcs_dir` is neither a
+      `gs://<bucket>[/...]` URI nor an absolute POSIX path without whitespace,
+      or a non-empty `bucket` is not a GCS bucket name or `gs://<bucket>[/...]`
+      URI without whitespace.
   """
   jax_cache = hp.config_mapping("cluster_config")["k8s"]["jax_cache"]
   for key in ("rollout_gcs_dir", "gcs_dir", "bucket"):
@@ -838,10 +839,14 @@ def _validate_k8s_jax_cache_gcs(hp: cli_config.HyperParameters) -> None:
       )
   for key in ("rollout_gcs_dir", "gcs_dir"):
     value = jax_cache[key]
-    if value and not _GCS_URI_RE.match(value):
+    is_valid_posix = not any(
+        ch.isspace() for ch in value
+    ) and gcs_cache.is_posix_path(value)
+    if value and not (_GCS_URI_RE.match(value) or is_valid_posix):
       raise ValueError(
           f"cluster_config.k8s.jax_cache.{key} must start with"
-          f" 'gs://<bucket>', got {value!r}."
+          " 'gs://<bucket>' or be an absolute POSIX path without whitespace,"
+          f" got {value!r}."
       )
   bucket = jax_cache["bucket"]
   bucket_uri = bucket if bucket.startswith("gs://") else f"gs://{bucket}"

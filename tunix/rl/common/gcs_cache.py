@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent import futures
 import dataclasses
 import hashlib
@@ -28,13 +28,27 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_LOCAL_CACHE_DIR = pathlib.Path("/tmp/jax_cache")
 DEFAULT_SYNC_TIMEOUT_S = 180.0
 DEFAULT_CLI_TIMEOUT_S = 300.0
+_POSIX_TMP_PREFIX = ".tunix_cache_tmp_"
+_STALE_POSIX_TMP_AGE_S = 3600.0
+
+
+def is_posix_path(uri: str) -> bool:
+  """Returns True when `uri` is a non-root absolute POSIX filesystem path."""
+  stripped = uri.strip()
+  return (
+      os.path.isabs(stripped)
+      and "://" not in stripped
+      and bool(os.path.normpath(stripped).lstrip("/"))
+  )
 
 
 def _env_str(env: Mapping[str, str], key: str, default: str = "") -> str:
@@ -210,21 +224,29 @@ class RolloutCacheKeyParams:
     return hashlib.sha256(key_str.encode("utf-8")).hexdigest()[:10]
 
 
+def _normalize_cache_uri(raw: str, *, suffix: str = "") -> str | None:
+  """Normalizes a GCS URI, GCS bucket name, or absolute POSIX cache path."""
+  stripped = raw.strip()
+  if stripped.startswith("/"):
+    if not is_posix_path(stripped):
+      return None
+    cleaned = stripped.rstrip("/")
+    return f"{cleaned}{suffix}" if cleaned else None
+  cleaned = stripped.removeprefix("gs://").strip("/")
+  return f"gs://{cleaned}{suffix}" if cleaned else None
+
+
 def _resolve_cache_base_uri(
     bucket: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str | None:
-  """Resolves the base GCS cache prefix from explicit `bucket` or environment."""
+  """Resolves the base cache URI/path from explicit `bucket` or environment."""
   source_env = env if env is not None else os.environ
   explicit_bucket = bucket.strip() if bucket else ""
   if not explicit_bucket:
     explicit_base_dir = _env_str(source_env, "JAX_CACHE_GCS_DIR")
     if explicit_base_dir:
-      cleaned_base = explicit_base_dir
-      if cleaned_base.startswith("gs://"):
-        cleaned_base = cleaned_base[len("gs://") :]
-      cleaned_base = cleaned_base.strip("/")
-      return f"gs://{cleaned_base}" if cleaned_base else None
+      return _normalize_cache_uri(explicit_base_dir)
 
   raw = (
       explicit_bucket
@@ -233,16 +255,8 @@ def _resolve_cache_base_uri(
   )
   if not raw:
     maxtext_out = _env_str(source_env, "MAXTEXT_OUTPUT_DIR")
-    if maxtext_out.startswith("gs://"):
-      raw = maxtext_out
-  if not raw:
-    return None
-  if raw.startswith("gs://"):
-    raw = raw[len("gs://") :]
-  cleaned = raw.strip("/")
-  if not cleaned:
-    return None
-  return f"gs://{cleaned}/jax_cache"
+    raw = maxtext_out if maxtext_out.startswith("gs://") else ""
+  return _normalize_cache_uri(raw, suffix="/jax_cache") if raw else None
 
 
 def is_primary_rollout_worker(worker_id: str) -> bool:
@@ -423,7 +437,11 @@ def _log_local_cache_status(
     local_path: pathlib.Path, context: str = "after download"
 ) -> int:
   """Logs the count of cache objects present in local_path."""
-  local_files = [p for p in local_path.rglob("*") if p.is_file()]
+  local_files = [
+      p
+      for p in local_path.rglob("*")
+      if p.is_file() and not p.name.startswith(_POSIX_TMP_PREFIX)
+  ]
   if not local_files:
     logger.warning(
         "[jax_cache] 0 cache objects detected in %s %s.",
@@ -440,14 +458,318 @@ def _log_local_cache_status(
   return len(local_files)
 
 
+def _raise_os_error(exc: OSError) -> None:
+  raise exc
+
+
+def _list_posix_cache_files(root: pathlib.Path) -> list[pathlib.Path]:
+  """Lists relative file paths under `root`, excluding temp files."""
+  rel_files: list[pathlib.Path] = []
+  for dirpath, _, filenames in os.walk(root, onerror=_raise_os_error):
+    rel_dir = pathlib.Path(dirpath).relative_to(root)
+    for name in filenames:
+      if name.startswith(_POSIX_TMP_PREFIX):
+        continue
+      full_path = pathlib.Path(dirpath) / name
+      if full_path.is_file():
+        rel_files.append(rel_dir / name)
+  return rel_files
+
+
+def _check_posix_paths(
+    local_path: pathlib.Path, remote_path: pathlib.Path, action: str
+) -> bool | None:
+  """Returns True on equal paths, False on nested overlap, or None if safe."""
+  local_resolved = local_path.resolve()
+  remote_resolved = remote_path.resolve()
+  if local_resolved == remote_resolved:
+    logger.info(
+        "[jax_cache] Local and remote cache paths match (%s); skipping %s.",
+        local_path,
+        action,
+    )
+    return True
+  if local_resolved.is_relative_to(
+      remote_resolved
+  ) or remote_resolved.is_relative_to(local_resolved):
+    logger.error(
+        "[jax_cache] Local cache path %s and remote cache path %s must not"
+        " overlap; skipping %s.",
+        local_resolved,
+        remote_resolved,
+        action,
+    )
+    return False
+  return None
+
+
+def _copy_posix_file_atomic(src: pathlib.Path, dst: pathlib.Path) -> None:
+  """Copies `src` to `dst` atomically via a same-directory temp file."""
+  dst.parent.mkdir(parents=True, exist_ok=True)
+  fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=_POSIX_TMP_PREFIX)
+  os.close(fd)
+  tmp_path = pathlib.Path(tmp_name)
+  try:
+    shutil.copy2(src, tmp_path)
+    os.replace(tmp_path, dst)
+  except BaseException:
+    tmp_path.unlink(missing_ok=True)
+    raise
+
+
+def _upload_posix_file_if_missing(
+    src: pathlib.Path, dst: pathlib.Path
+) -> bool:
+  """Copies `src` to `dst` if `dst` does not exist; returns True if copied."""
+  if dst.exists():
+    return False
+  _copy_posix_file_atomic(src, dst)
+  return True
+
+
+def _cleanup_stale_posix_tmp_files(
+    remote_path: pathlib.Path,
+    *,
+    max_age_s: float = _STALE_POSIX_TMP_AGE_S,
+) -> None:
+  """Best-effort removal of stale temp files left by killed writers."""
+  cutoff = time.time() - max_age_s
+  for dirpath, _, filenames in os.walk(remote_path):
+    for name in filenames:
+      if not name.startswith(_POSIX_TMP_PREFIX):
+        continue
+      tmp_path = pathlib.Path(dirpath) / name
+      try:
+        if tmp_path.lstat().st_mtime < cutoff:
+          tmp_path.unlink(missing_ok=True)
+      except OSError:
+        continue
+
+
+def _prepare_posix_download(
+    local_path: pathlib.Path, remote_path: pathlib.Path
+) -> tuple[bool | None, list[pathlib.Path]]:
+  """Validates paths and lists remote files to download."""
+  path_status = _check_posix_paths(local_path, remote_path, "copy")
+  if path_status is not None:
+    return path_status, []
+  if not remote_path.is_dir():
+    rel_files = []
+  else:
+    rel_files = _list_posix_cache_files(remote_path)
+  if not rel_files:
+    logger.warning(
+        "[jax_cache] 0 cache objects detected in %s (cold cache start). JAX"
+        " will compile on the fly.",
+        remote_path,
+    )
+    return True, []
+  local_path.mkdir(parents=True, exist_ok=True)
+  return None, rel_files
+
+
+def _prepare_posix_upload(
+    local_path: pathlib.Path, remote_path: pathlib.Path
+) -> bool | None:
+  """Validates paths and prepares `remote_path` for upload."""
+  path_status = _check_posix_paths(local_path, remote_path, "upload")
+  if path_status is not None:
+    return path_status
+  remote_path.mkdir(parents=True, exist_ok=True)
+  return None
+
+
+def _download_posix_cache(
+    local_path: pathlib.Path,
+    remote_path: pathlib.Path,
+    *,
+    max_workers: int = 8,
+    timeout_s: float = DEFAULT_SYNC_TIMEOUT_S,
+) -> bool:
+  """Copies cached compilation artifacts from a mounted POSIX directory."""
+  deadline = time.monotonic() + timeout_s
+  executor = futures.ThreadPoolExecutor(max_workers=max(1, max_workers))
+  timed_out = False
+  try:
+    prep_future = executor.submit(
+        _prepare_posix_download, local_path, remote_path
+    )
+    try:
+      status, rel_files = prep_future.result(
+          timeout=max(0.0, deadline - time.monotonic())
+      )
+    except futures.TimeoutError:
+      timed_out = True
+      logger.warning(
+          "[jax_cache] POSIX cache download from %s timed out after %.1fs.",
+          remote_path,
+          timeout_s,
+      )
+      return False
+    except OSError as exc:
+      logger.warning(
+          "[jax_cache] Failed to access POSIX cache %s: %s", remote_path, exc
+      )
+      return False
+    if status is not None:
+      return status
+
+    copy_futures = {
+        executor.submit(
+            _copy_posix_file_atomic, remote_path / rel, local_path / rel
+        ): rel
+        for rel in rel_files
+    }
+    done, not_done = futures.wait(
+        copy_futures, timeout=max(0.0, deadline - time.monotonic())
+    )
+    if not_done:
+      timed_out = True
+      for fut in not_done:
+        fut.cancel()
+      logger.warning(
+          "[jax_cache] POSIX cache download from %s timed out after %.1fs"
+          " (%d/%d files unfinished).",
+          remote_path,
+          timeout_s,
+          len(not_done),
+          len(copy_futures),
+      )
+      return False
+    any_failed = False
+    for fut in done:
+      try:
+        fut.result()
+      except OSError as exc:
+        logger.warning(
+            "[jax_cache] Failed to copy %s: %s", copy_futures[fut], exc
+        )
+        any_failed = True
+    if any_failed:
+      return False
+  finally:
+    executor.shutdown(wait=not timed_out, cancel_futures=timed_out)
+  _log_local_cache_status(local_path)
+  return True
+
+
+def _upload_posix_cache(
+    local_path: pathlib.Path,
+    files: Sequence[str],
+    remote_path: pathlib.Path,
+    *,
+    max_workers: int = 8,
+    timeout_s: float = DEFAULT_SYNC_TIMEOUT_S,
+) -> bool:
+  """Copies local cache artifacts into a mounted POSIX directory."""
+  deadline = time.monotonic() + timeout_s
+  executor = futures.ThreadPoolExecutor(max_workers=max(1, max_workers))
+  timed_out = False
+  try:
+    prep_future = executor.submit(
+        _prepare_posix_upload, local_path, remote_path
+    )
+    try:
+      status = prep_future.result(timeout=max(0.0, deadline - time.monotonic()))
+    except futures.TimeoutError:
+      timed_out = True
+      logger.warning(
+          "[jax_cache] POSIX cache upload to %s timed out after %.1fs.",
+          remote_path,
+          timeout_s,
+      )
+      return False
+    except OSError as exc:
+      logger.warning(
+          "[jax_cache] Failed to prepare remote cache directory %s: %s",
+          remote_path,
+          exc,
+      )
+      return False
+    if status is not None:
+      return status
+
+    upload_futures = {
+        executor.submit(
+            _upload_posix_file_if_missing,
+            local_path / rel,
+            remote_path / rel,
+        ): rel
+        for rel in files
+    }
+    done, not_done = futures.wait(
+        upload_futures, timeout=max(0.0, deadline - time.monotonic())
+    )
+    if not_done:
+      timed_out = True
+      for fut in not_done:
+        fut.cancel()
+      logger.warning(
+          "[jax_cache] POSIX cache upload to %s timed out after %.1fs"
+          " (%d/%d files unfinished).",
+          remote_path,
+          timeout_s,
+          len(not_done),
+          len(upload_futures),
+      )
+      return False
+    uploaded = 0
+    skipped = 0
+    any_failed = False
+    for fut in done:
+      try:
+        if fut.result():
+          uploaded += 1
+        else:
+          skipped += 1
+      except OSError as exc:
+        logger.warning(
+            "[jax_cache] Failed to upload %s: %s", upload_futures[fut], exc
+        )
+        any_failed = True
+    if any_failed:
+      return False
+    remaining = max(0.0, deadline - time.monotonic())
+    if remaining > 0:
+      cleanup_future = executor.submit(
+          _cleanup_stale_posix_tmp_files, remote_path
+      )
+      try:
+        cleanup_future.result(timeout=remaining)
+      except futures.TimeoutError:
+        timed_out = True
+        logger.warning(
+            "[jax_cache] Stale POSIX temp-file cleanup in %s timed out;"
+            " continuing.",
+            remote_path,
+        )
+  finally:
+    executor.shutdown(wait=not timed_out, cancel_futures=timed_out)
+  logger.info(
+      "[jax_cache] Cache upload completed successfully (%d uploaded, %d"
+      " skipped already present in %s).",
+      uploaded,
+      skipped,
+      remote_path,
+  )
+  return True
+
+
 def download_cache(
     local_dir: str | pathlib.Path,
     gcs_uri: str,
     max_workers: int = 8,
     timeout_s: float = DEFAULT_SYNC_TIMEOUT_S,
 ) -> bool:
-  """Downloads cached compilation artifacts from GCS into local_dir."""
+  """Downloads cached compilation artifacts from GCS or a POSIX path."""
   local_path = pathlib.Path(local_dir)
+  if is_posix_path(gcs_uri):
+    return _download_posix_cache(
+        local_path,
+        pathlib.Path(gcs_uri.strip()),
+        max_workers=max_workers,
+        timeout_s=timeout_s,
+    )
   try:
     bucket_name, prefix = _parse_gcs_uri(gcs_uri)
   except ValueError as e:
@@ -562,19 +884,23 @@ def upload_cache(
 ) -> bool:
   """Uploads cached compilation artifacts from local_dir to GCS."""
   local_path = pathlib.Path(local_dir)
-  if not local_path.is_dir():
-    logger.warning(
-        "[jax_cache] 0 cache objects detected (local cache directory %s does"
-        " not exist); skipping upload.",
-        local_path,
-    )
-    return True
+  try:
+    if not local_path.is_dir():
+      logger.warning(
+          "[jax_cache] 0 cache objects detected (local cache directory %s does"
+          " not exist); skipping upload.",
+          local_path,
+      )
+      return True
 
-  files = [
-      p.relative_to(local_path).as_posix()
-      for p in local_path.rglob("*")
-      if p.is_file()
-  ]
+    files = [p.as_posix() for p in _list_posix_cache_files(local_path)]
+  except OSError as exc:
+    logger.warning(
+        "[jax_cache] Failed to read local cache directory %s: %s",
+        local_path,
+        exc,
+    )
+    return False
   if not files:
     logger.warning(
         "[jax_cache] 0 cache objects detected in local cache directory %s;"
@@ -590,6 +916,15 @@ def upload_cache(
       local_path,
       gcs_uri,
   )
+
+  if is_posix_path(gcs_uri):
+    return _upload_posix_cache(
+        local_path,
+        files,
+        pathlib.Path(gcs_uri.strip()),
+        max_workers=max_workers,
+        timeout_s=timeout_s,
+    )
 
   try:
     bucket_name, prefix = _parse_gcs_uri(gcs_uri)

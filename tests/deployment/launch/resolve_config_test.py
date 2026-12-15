@@ -2236,6 +2236,14 @@ weight_sync_config:
           "-bad",
           "gs://",
           "gs:///p",
+          "/",
+          "//",
+          "///",
+          "/.",
+          "/..",
+          "/a/..",
+          "/mnt/a://b",
+          "'/mnt/my cache'",
           "' gs://r '",
       ):
         with self.subTest(key=key, bad_uri=bad_uri):
@@ -2291,6 +2299,16 @@ weight_sync_config:
         ((bucket, "cluster_config.k8s.jax_cache.bucket=null"), "''"),
         ((bucket, gcs_dir), f"gs://my-cache/{derived}"),
         ((gcs_dir, rollout_gcs_dir), "gs://r"),
+        (
+            ("cluster_config.k8s.jax_cache.gcs_dir=/mnt/shared/jax_cache",),
+            f"/mnt/shared/jax_cache/{derived}",
+        ),
+        (
+            (
+                "cluster_config.k8s.jax_cache.rollout_gcs_dir=/mnt/shared/rollout/",
+            ),
+            "/mnt/shared/rollout",
+        ),
         ((bucket, disable), "''"),
         ((rollout_gcs_dir, disable), "''"),
     )
