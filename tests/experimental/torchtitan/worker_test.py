@@ -18,26 +18,34 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
+import functools
 import json
 import math
 import os
 import pickle
+import types
 from typing import Any, cast
 from unittest import mock
 
 from absl.testing import absltest
 from etils import epath
+import jax
 import numpy as np
 import portpicker
 import safetensors.torch
 import torch
 import torch.distributed as dist
+from torch.distributed import checkpoint as dcp
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import _random as dtensor_random
 from torch.distributed.tensor import DTensor
 import torch.multiprocessing as mp
 from torchtitan.experiments.tpu import qwen3 as tpu_qwen3
 from torchtitan.experiments.tpu import utils as tpu_utils
+from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.qwen3.state_dict_adapter import Qwen3StateDictAdapter
+from tunix.experimental.torchtitan import engine as engine_lib
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
 from tunix.experimental.torchtitan.engine import TorchTitanEngineConfig
 from tunix.experimental.torchtitan import grpo_loss
@@ -3552,6 +3560,880 @@ class TorchTitanWorkerTest(absltest.TestCase):
       self.assertAlmostEqual(
           m["rollout_corr/probs_pearson_corr"], expected_pearson, places=10
       )
+
+  def test_should_use_fused_ce_and_compute_completion_logps_parity(self):
+    cfg_fused = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+        use_fused_ce=True,
+    )
+    cfg_no_fused = dataclasses.replace(cfg_fused, use_fused_ce=False)
+    engine_full = TorchTitanEngine(
+        config=cfg_no_fused, dp_mesh=None, device=torch.device("cpu")
+    )
+    engine_fused = TorchTitanEngine(
+        config=cfg_fused, dp_mesh=None, device=torch.device("cpu")
+    )
+
+    # 1. Verify _should_use_fused_ce gating across CPU, flag, and sharding.
+    self.assertFalse(engine_full._should_use_fused_ce())
+    self.assertFalse(engine_fused._should_use_fused_ce())
+
+    tpu_dev = cast(torch.device, mock.Mock(spec=torch.device, type="tpu"))
+    orig_device = engine_fused.device
+    orig_sharded = engine_fused._is_sharded
+    orig_lm_head = cast(Decoder, engine_fused.model).lm_head
+    try:
+      engine_full.device = tpu_dev
+      self.assertFalse(engine_full._should_use_fused_ce())
+
+      engine_fused.device = tpu_dev
+      engine_fused._is_sharded = False
+      self.assertTrue(engine_fused._should_use_fused_ce())
+
+      # Eager FSDP2 sharded Linear leaves lm_head.weight as sharded DTensor.
+      engine_fused._is_sharded = True
+      self.assertFalse(engine_fused._should_use_fused_ce())
+
+      class _FakeSimpleFSDPLinear(torch.nn.Linear):
+        pass
+
+      cast(Decoder, engine_fused.model).lm_head = cast(
+          Any, _FakeSimpleFSDPLinear(4, 8, bias=False)
+      )
+      self.assertTrue(engine_fused._should_use_fused_ce())
+
+      engine_fused._is_sharded = False
+      cast(Decoder, engine_fused.model).lm_head = cast(
+          Any, torch.nn.Linear(4, 8, bias=True)
+      )
+      self.assertFalse(engine_fused._should_use_fused_ce())
+
+      class _CustomForwardLinear(torch.nn.Linear):
+
+        def forward(self, input_tensor: torch.Tensor) -> torch.Tensor:
+          return super().forward(input_tensor) + 0.0
+
+      cast(Decoder, engine_fused.model).lm_head = cast(
+          Any, _CustomForwardLinear(4, 8, bias=False)
+      )
+      self.assertFalse(engine_fused._should_use_fused_ce())
+    finally:
+      engine_full.device = orig_device
+      engine_fused.device = orig_device
+      engine_fused._is_sharded = orig_sharded
+      cast(Decoder, engine_fused.model).lm_head = orig_lm_head
+
+    # 2. Verify _skip_lm_head is restored even when model forward raises.
+    assert isinstance(engine_fused.model, Decoder)
+    with (
+        mock.patch.object(
+            engine_fused,
+            "_should_use_fused_ce",
+            autospec=True,
+            return_value=True,
+        ),
+        mock.patch.object(
+            engine_fused.model,
+            "forward",
+            autospec=True,
+            side_effect=RuntimeError("forward boom"),
+        ),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "forward boom"):
+        engine_fused._compute_completion_logps(
+            prompt_ids=np.array([[10, 11]], dtype=np.int32),
+            prompt_mask=np.array([[1, 1]], dtype=np.int32),
+            completion_ids=np.array([[20, 2]], dtype=np.int32),
+            pad_id=0,
+            temperature=1.0,
+            total_length=None,
+        )
+    self.assertFalse(engine_fused.model._skip_lm_head)
+
+    # 3. Verify _compute_completion_logps and fwd_bwd parity with fused CE.
+    algo_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+    )
+    algo_cfg.temperature = 0.7
+    engine_full.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+    engine_fused.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+
+    def _ref_ce_fn(
+        x: torch.Tensor,
+        labels: torch.Tensor,
+        weights: torch.Tensor,
+        *,
+        reduction: str,
+        implementation: str,
+        b_block_size: int,
+        h_block_size: int,
+        v_block_size: int,
+        output_multiplier: float,
+    ) -> torch.Tensor:
+      del reduction, implementation, b_block_size, h_block_size, v_block_size
+      logits = torch.matmul(x, weights).to(torch.float32) * output_multiplier
+      return torch.nn.functional.cross_entropy(
+          logits, labels.to(torch.int64), reduction="none"
+      )
+
+    orig_fused_fn = engine_lib.compute_fused_linear_logps
+    wrapped_fused_fn = functools.partial(orig_fused_fn, fused_ce_fn=_ref_ce_fn)
+    payload = _make_payload(1)
+
+    with (
+        mock.patch.object(
+            engine_fused,
+            "_should_use_fused_ce",
+            autospec=True,
+            return_value=True,
+        ),
+        mock.patch.object(
+            engine_lib,
+            "compute_fused_linear_logps",
+            autospec=True,
+            side_effect=wrapped_fused_fn,
+        ) as spy_fused,
+    ):
+      logps_full, ent_full = engine_full._compute_completion_logps(
+          prompt_ids=payload.prompt_ids,
+          prompt_mask=payload.prompt_mask,
+          completion_ids=payload.completion_ids,
+          pad_id=0,
+          temperature=0.7,
+          total_length=None,
+          completion_mask=payload.completion_mask,
+          compute_entropy=True,
+      )
+      logps_fused, ent_fused = engine_fused._compute_completion_logps(
+          prompt_ids=payload.prompt_ids,
+          prompt_mask=payload.prompt_mask,
+          completion_ids=payload.completion_ids,
+          pad_id=0,
+          temperature=0.7,
+          total_length=None,
+          completion_mask=payload.completion_mask,
+          compute_entropy=True,
+      )
+      self.assertIsNotNone(ent_full)
+      self.assertIsNone(ent_fused)
+      torch.testing.assert_close(logps_fused, logps_full, atol=1e-5, rtol=1e-5)
+      self.assertEqual(spy_fused.call_count, 1)
+
+      engine_full.fwd_bwd(payload)
+      engine_fused.fwd_bwd(payload)
+      self.assertEqual(spy_fused.call_count, 2)
+
+    for (n_a, p_a), (n_b, p_b) in zip(
+        engine_full.model.named_parameters(),
+        engine_fused.model.named_parameters(),
+    ):
+      self.assertEqual(n_a, n_b)
+      if p_a.grad is not None or p_b.grad is not None:
+        assert p_a.grad is not None and p_b.grad is not None
+        torch.testing.assert_close(p_b.grad, p_a.grad, atol=1e-4, rtol=1e-4)
+
+    _, metrics_full = engine_full.update()
+    _, metrics_fused = engine_fused.update()
+    self.assertIn("entropy", metrics_full)
+    self.assertNotIn("entropy", metrics_fused)
+    self.assertAlmostEqual(
+        metrics_fused["loss"], metrics_full["loss"], places=5
+    )
+    self.assertAlmostEqual(
+        metrics_fused["grad_norm"], metrics_full["grad_norm"], places=5
+    )
+
+  def test_fused_ce_mixed_precision_bfloat16_cast_and_fp32_grads(self):
+    cfg_fused = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="bfloat16",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+        use_fused_ce=True,
+    )
+    cfg_no_fused = dataclasses.replace(cfg_fused, use_fused_ce=False)
+    engine_full = TorchTitanEngine(
+        config=cfg_no_fused, dp_mesh=None, device=torch.device("cpu")
+    )
+    engine_fused = TorchTitanEngine(
+        config=cfg_fused, dp_mesh=None, device=torch.device("cpu")
+    )
+    algo_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+    )
+    algo_cfg.temperature = 0.7
+    engine_full.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+    engine_fused.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+
+    captured_dtypes: list[tuple[torch.dtype, torch.dtype]] = []
+
+    def _ref_ce_fn(
+        x: torch.Tensor,
+        labels: torch.Tensor,
+        weights: torch.Tensor,
+        *,
+        reduction: str,
+        implementation: str,
+        b_block_size: int,
+        h_block_size: int,
+        v_block_size: int,
+        output_multiplier: float,
+    ) -> torch.Tensor:
+      del reduction, implementation, b_block_size, h_block_size, v_block_size
+      captured_dtypes.append((x.dtype, weights.dtype))
+      logits = torch.matmul(x, weights).to(torch.float32) * output_multiplier
+      return torch.nn.functional.cross_entropy(
+          logits, labels.to(torch.int64), reduction="none"
+      )
+
+    wrapped_fused_fn = functools.partial(
+        engine_lib.compute_fused_linear_logps, fused_ce_fn=_ref_ce_fn
+    )
+    payload = _make_payload(1)
+
+    with (
+        mock.patch.object(
+            engine_fused,
+            "_should_use_fused_ce",
+            autospec=True,
+            return_value=True,
+        ),
+        mock.patch.object(
+            engine_lib,
+            "compute_fused_linear_logps",
+            autospec=True,
+            side_effect=wrapped_fused_fn,
+        ),
+    ):
+      logps_full, _ = engine_full._compute_completion_logps(
+          prompt_ids=payload.prompt_ids,
+          prompt_mask=payload.prompt_mask,
+          completion_ids=payload.completion_ids,
+          pad_id=0,
+          temperature=0.7,
+          total_length=None,
+          completion_mask=payload.completion_mask,
+          compute_entropy=False,
+      )
+      logps_fused, _ = engine_fused._compute_completion_logps(
+          prompt_ids=payload.prompt_ids,
+          prompt_mask=payload.prompt_mask,
+          completion_ids=payload.completion_ids,
+          pad_id=0,
+          temperature=0.7,
+          total_length=None,
+          completion_mask=payload.completion_mask,
+          compute_entropy=False,
+      )
+      self.assertEqual(captured_dtypes, [(torch.bfloat16, torch.bfloat16)])
+      torch.testing.assert_close(logps_fused, logps_full, atol=1e-4, rtol=1e-4)
+
+      engine_full.fwd_bwd(payload)
+      engine_fused.fwd_bwd(payload)
+      self.assertEqual(
+          captured_dtypes,
+          [(torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.bfloat16)],
+      )
+
+    assert isinstance(engine_full.model, Decoder)
+    assert isinstance(engine_fused.model, Decoder)
+    assert engine_full.model.lm_head is not None
+    assert engine_fused.model.lm_head is not None
+    self.assertEqual(engine_fused.model.lm_head.weight.dtype, torch.float32)
+    self.assertIsNotNone(engine_fused.model.lm_head.weight.grad)
+    assert engine_fused.model.lm_head.weight.grad is not None
+    assert engine_full.model.lm_head.weight.grad is not None
+    self.assertEqual(
+        engine_fused.model.lm_head.weight.grad.dtype, torch.float32
+    )
+    self.assertTrue(
+        torch.isfinite(engine_fused.model.lm_head.weight.grad).all()
+    )
+    torch.testing.assert_close(
+        engine_fused.model.lm_head.weight.grad,
+        engine_full.model.lm_head.weight.grad,
+        atol=1e-3,
+        rtol=1e-3,
+    )
+
+    _, metrics_full = engine_full.update()
+    _, metrics_fused = engine_fused.update()
+    self.assertAlmostEqual(
+        metrics_fused["loss"], metrics_full["loss"], places=4
+    )
+    self.assertAlmostEqual(
+        metrics_fused["grad_norm"], metrics_full["grad_norm"], places=4
+    )
+
+  def test_tpu_pallas_mesh_ctx_cpu_noop_and_tpu_caching(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+
+    # CPU path: no-op, leaves multithreading and abstract mesh untouched.
+    prev_mt = torch.autograd.is_multithreading_enabled()
+    prev_mesh = jax.sharding.get_abstract_mesh()
+    with engine._tpu_pallas_mesh_ctx():
+      self.assertEqual(torch.autograd.is_multithreading_enabled(), prev_mt)
+      self.assertEqual(jax.sharding.get_abstract_mesh(), prev_mesh)
+    self.assertIsNone(engine._tpu_pallas_abstract_mesh)
+
+    # Simulated TPU uninitialized dist: builds from get_device_properties and
+    # overrides conflicting ambient AbstractMesh.
+    engine.device = cast(torch.device, mock.Mock(spec=torch.device, type="tpu"))
+    fake_tpu_mod = types.SimpleNamespace(
+        get_device_properties=mock.Mock(
+            return_value=types.SimpleNamespace(name="TPU v6e")
+        ),
+        pallas=types.SimpleNamespace(get_pallas_mesh=mock.Mock()),
+    )
+    conflicting_mesh = jax.sharding.AbstractMesh((2,), ("dp",))
+
+    with (
+        mock.patch.object(
+            dist, "is_initialized", autospec=True, return_value=False
+        ),
+        mock.patch.object(torch, "tpu", fake_tpu_mod, create=True),
+        jax.sharding.use_abstract_mesh(conflicting_mesh),
+    ):
+      with engine._tpu_pallas_mesh_ctx():
+        self.assertFalse(torch.autograd.is_multithreading_enabled())
+        cur_mesh = jax.sharding.get_abstract_mesh()
+        self.assertEqual(cur_mesh.shape_tuple, (("x", 1),))
+        self.assertEqual(cur_mesh.abstract_device.device_kind, "TPU v6 lite")
+        self.assertEqual(cur_mesh.abstract_device.num_cores, 1)
+
+      self.assertEqual(torch.autograd.is_multithreading_enabled(), prev_mt)
+      self.assertEqual(jax.sharding.get_abstract_mesh(), conflicting_mesh)
+
+      # Second entry uses cached AbstractMesh without re-querying torch.tpu.
+      with engine._tpu_pallas_mesh_ctx():
+        self.assertIsNotNone(engine._tpu_pallas_abstract_mesh)
+      self.assertEqual(fake_tpu_mod.get_device_properties.call_count, 1)
+
+      # Exception inside context still restores multithreading and mesh.
+      mt_inside: bool | None = None
+      with self.assertRaisesRegex(RuntimeError, "inner error"):
+        with engine._tpu_pallas_mesh_ctx():
+          mt_inside = torch.autograd.is_multithreading_enabled()
+          raise RuntimeError("inner error")
+      self.assertFalse(mt_inside)
+      self.assertEqual(torch.autograd.is_multithreading_enabled(), prev_mt)
+      self.assertEqual(jax.sharding.get_abstract_mesh(), conflicting_mesh)
+
+    # Simulated TPU initialized dist: uses the same canonical
+    # torch.tpu.get_device_properties().name path (never get_pallas_mesh).
+    engine._tpu_pallas_abstract_mesh = None
+    fake_dist_tpu = types.SimpleNamespace(
+        get_device_properties=mock.Mock(
+            return_value=types.SimpleNamespace(name="TPU v5p")
+        ),
+        pallas=types.SimpleNamespace(get_pallas_mesh=mock.Mock()),
+    )
+    with (
+        mock.patch.object(
+            dist, "is_initialized", autospec=True, return_value=True
+        ),
+        mock.patch.object(torch, "tpu", fake_dist_tpu, create=True),
+    ):
+      with engine._tpu_pallas_mesh_ctx():
+        cur_mesh = jax.sharding.get_abstract_mesh()
+        self.assertEqual(cur_mesh.shape_tuple, (("x", 1),))
+        self.assertEqual(cur_mesh.abstract_device.device_kind, "TPU v5")
+        self.assertEqual(cur_mesh.abstract_device.num_cores, 2)
+      fake_dist_tpu.get_device_properties.assert_called_once_with()
+      fake_dist_tpu.pallas.get_pallas_mesh.assert_not_called()
+
+    for prop_name, exp_kind, exp_cores in (
+        ("TPU v8i", "TPU8i", 1),
+        ("TPU v8t", "TPU8t", 1),
+    ):
+      engine._tpu_pallas_abstract_mesh = None
+      fake_v8_tpu = types.SimpleNamespace(
+          get_device_properties=mock.Mock(
+              return_value=types.SimpleNamespace(name=prop_name)
+          ),
+      )
+      with mock.patch.object(torch, "tpu", fake_v8_tpu, create=True):
+        with engine._tpu_pallas_mesh_ctx():
+          cur_mesh = jax.sharding.get_abstract_mesh()
+          self.assertEqual(cur_mesh.abstract_device.device_kind, exp_kind)
+          self.assertEqual(cur_mesh.abstract_device.num_cores, exp_cores)
+
+    # Unknown TPU device property raises ValueError.
+    engine._tpu_pallas_abstract_mesh = None
+    fake_bad_tpu = types.SimpleNamespace(
+        get_device_properties=mock.Mock(
+            return_value=types.SimpleNamespace(name="TPU unknown")
+        ),
+    )
+    with (
+        mock.patch.object(
+            dist, "is_initialized", autospec=True, return_value=False
+        ),
+        mock.patch.object(torch, "tpu", fake_bad_tpu, create=True),
+    ):
+      with self.assertRaisesRegex(ValueError, "Unsupported TPU device"):
+        with engine._tpu_pallas_mesh_ctx():
+          pass
+
+  def test_export_hf_state_dict_lockstep_chunking(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="bfloat16",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    expected_sd = engine.export_hf_state_dict(is_rank_zero=True)
+    num_tensors = len(engine.model.state_dict())
+    expected_chunks = math.ceil(num_tensors / 8)
+    self.assertGreater(expected_chunks, 1)
+
+    engine.device = cast(torch.device, mock.Mock(spec=torch.device, type="tpu"))
+    with (
+        mock.patch.object(
+            torch.accelerator, "is_available", autospec=True, return_value=True
+        ),
+        mock.patch.object(
+            torch.accelerator, "synchronize", autospec=True
+        ) as mock_sync,
+    ):
+      rank0_sd = engine.export_hf_state_dict(is_rank_zero=True)
+      self.assertEqual(mock_sync.call_count, expected_chunks)
+      self.assertEqual(set(rank0_sd.keys()), set(expected_sd.keys()))
+      for k in expected_sd:
+        torch.testing.assert_close(rank0_sd[k], expected_sd[k])
+
+      mock_sync.reset_mock()
+      follower_sd = engine.export_hf_state_dict(is_rank_zero=False)
+      self.assertEqual(mock_sync.call_count, expected_chunks)
+      self.assertEqual(follower_sd, {})
+
+  def test_save_dcp_checkpoint_disables_sync_files(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    ckpt_dir = self.create_tempdir("dcp_sync_files_false").full_path
+
+    with mock.patch.object(
+        dcp, "save", autospec=True, wraps=dcp.save
+    ) as spy_save:
+      engine.save_dcp_checkpoint(ckpt_dir)
+      spy_save.assert_called_once()
+      writer = spy_save.call_args.kwargs["storage_writer"]
+      self.assertIsInstance(writer, dcp.FileSystemWriter)
+      self.assertFalse(writer.sync_files)
+
+  def test_sharded_tpu_init_seeds_dtensor_rng_without_public_config_field(self):
+    self.assertNotIn(
+        "rng_seed",
+        {f.name for f in dataclasses.fields(TorchTitanEngineConfig)},
+    )
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        dtype="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=False,
+    )
+    mock_mesh = mock.Mock(spec=DeviceMesh)
+    mock_mesh.size.return_value = 2
+
+    events: list[Any] = []
+
+    def _record_seed(seed: int, mesh: DeviceMesh) -> None:
+      events.append(("manual_seed", seed, mesh))
+
+    def _cpu_to_empty(model_self: Decoder, *, device: Any) -> torch.nn.Module:
+      del device
+      return torch.nn.Module.to_empty(model_self, device="cpu")
+
+    def _record_init_states(model_self: Decoder, *, buffer_device: Any) -> None:
+      del model_self, buffer_device
+      events.append("init_states")
+
+    tpu_dev = cast(torch.device, mock.Mock(spec=torch.device, type="tpu"))
+    with (
+        mock.patch.object(
+            TorchTitanEngine, "_parallelize_model", autospec=True
+        ),
+        mock.patch.object(
+            Decoder, "to_empty", autospec=True, side_effect=_cpu_to_empty
+        ),
+        mock.patch.object(
+            Decoder,
+            "init_states",
+            autospec=True,
+            side_effect=_record_init_states,
+        ),
+        mock.patch.object(
+            dtensor_random,
+            "manual_seed",
+            autospec=True,
+            side_effect=_record_seed,
+        ),
+    ):
+      _ = TorchTitanEngine(config=cfg, device=tpu_dev, dp_mesh=mock_mesh)
+      self.assertEqual(events, [("manual_seed", 42, mock_mesh), "init_states"])
+
+      events.clear()
+      _ = TorchTitanEngine(
+          config=cfg, device=torch.device("cpu"), dp_mesh=mock_mesh
+      )
+      self.assertEqual(events, ["init_states"])
+
+  def test_compute_fused_linear_logps_parity_and_padding(self):
+    def _run_case(temperature: float, comp_width: int) -> None:
+      batch_size, hidden_dim, vocab_size = 2, 12, 19
+      b_block_size = 16
+      num_tokens = batch_size * comp_width  # 10 (padded) or 16 (divisible)
+      expected_padded_tokens = (
+          (num_tokens + b_block_size - 1) // b_block_size
+      ) * b_block_size
+
+      hidden_data = torch.randn(
+          batch_size, comp_width, hidden_dim, dtype=torch.bfloat16
+      )
+      weight_data = torch.randn(vocab_size, hidden_dim, dtype=torch.float32)
+      target_ids = torch.randint(
+          0, vocab_size, (batch_size, comp_width), dtype=torch.int64
+      )
+      loss_weights = torch.arange(
+          1, num_tokens + 1, dtype=torch.float32
+      ).reshape(batch_size, comp_width)
+
+      captured: dict[str, Any] = {}
+
+      def _ref_fused_ce_fn(
+          x: torch.Tensor,
+          labels: torch.Tensor,
+          weights: torch.Tensor,
+          *,
+          reduction: str,
+          implementation: str,
+          b_block_size: int,
+          h_block_size: int,
+          v_block_size: int,
+          output_multiplier: float,
+      ) -> torch.Tensor:
+        x.retain_grad()
+        captured["x"] = x
+        captured["x_shape"] = tuple(x.shape)
+        captured["labels_dtype"] = labels.dtype
+        captured["weights_shape"] = tuple(weights.shape)
+        captured["reduction"] = reduction
+        captured["implementation"] = implementation
+        captured["block_sizes"] = (b_block_size, h_block_size, v_block_size)
+        captured["output_multiplier"] = output_multiplier
+        logits = torch.matmul(x, weights).to(torch.float32) * output_multiplier
+        return torch.nn.functional.cross_entropy(
+            logits, labels.to(torch.int64), reduction="none"
+        )
+
+      hidden_fused = hidden_data.clone().detach().requires_grad_(True)
+      weight_fused = weight_data.clone().detach().requires_grad_(True)
+      fused_logps = engine_lib.compute_fused_linear_logps(
+          hidden_fused,
+          target_ids,
+          weight_fused,
+          temperature=temperature,
+          b_block_size=b_block_size,
+          h_block_size=8,
+          v_block_size=16,
+          fused_ce_fn=_ref_fused_ce_fn,
+      )
+      self.assertEqual(fused_logps.dtype, torch.float32)
+      self.assertEqual(fused_logps.shape, (batch_size, comp_width))
+      self.assertEqual(
+          captured["x_shape"], (expected_padded_tokens, hidden_dim)
+      )
+      self.assertEqual(captured["labels_dtype"], torch.int32)
+      self.assertEqual(captured["weights_shape"], (hidden_dim, vocab_size))
+      self.assertEqual(captured["reduction"], "none")
+      self.assertEqual(captured["implementation"], "mosaic_tpu")
+      self.assertEqual(captured["block_sizes"], (16, 8, 16))
+      self.assertAlmostEqual(
+          captured["output_multiplier"], 1.0 / temperature, places=6
+      )
+
+      (fused_logps * loss_weights).sum().backward()
+      assert hidden_fused.grad is not None
+      assert weight_fused.grad is not None
+      assert captured["x"].grad is not None
+      if expected_padded_tokens > num_tokens:
+        torch.testing.assert_close(
+            captured["x"].grad[num_tokens:],
+            torch.zeros_like(captured["x"].grad[num_tokens:]),
+            atol=0.0,
+            rtol=0.0,
+        )
+
+      hidden_ref = hidden_data.clone().detach().requires_grad_(True)
+      weight_ref = weight_data.clone().detach().requires_grad_(True)
+      ref_logits = torch.matmul(
+          hidden_ref, weight_ref.to(dtype=hidden_ref.dtype).transpose(0, 1)
+      )
+      ref_logps = grpo_loss.compute_selective_log_softmax(
+          ref_logits, target_ids, temperature=temperature
+      )
+      (ref_logps * loss_weights).sum().backward()
+      assert hidden_ref.grad is not None
+      assert weight_ref.grad is not None
+
+      torch.testing.assert_close(fused_logps, ref_logps, atol=1e-5, rtol=1e-5)
+      torch.testing.assert_close(
+          hidden_fused.grad, hidden_ref.grad, atol=1e-3, rtol=1e-2
+      )
+      torch.testing.assert_close(
+          weight_fused.grad, weight_ref.grad, atol=1e-4, rtol=1e-4
+      )
+
+    for testcase_name, temperature, comp_width in (
+        ("padded_temp_1_0", 1.0, 5),
+        ("padded_temp_0_7", 0.7, 5),
+        ("divisible_temp_0_7", 0.7, 8),
+    ):
+      with self.subTest(testcase_name=testcase_name):
+        _run_case(temperature, comp_width)
+
+  def test_compute_fused_linear_logps_empty_and_validation(self):
+    def _never_called(*args: Any, **kwargs: Any) -> torch.Tensor:
+      del args, kwargs
+      raise AssertionError("fused_ce_fn must not be called for empty batch.")
+
+    for shape in ((2, 0, 8), (0, 4, 8)):
+      empty_hidden = torch.zeros(
+          shape, dtype=torch.bfloat16, requires_grad=True
+      )
+      empty_targets = torch.zeros(shape[:2], dtype=torch.int32)
+      weight = torch.randn((16, 8), dtype=torch.float32, requires_grad=True)
+      out_empty = engine_lib.compute_fused_linear_logps(
+          empty_hidden, empty_targets, weight, fused_ce_fn=_never_called
+      )
+      self.assertEqual(out_empty.shape, shape[:2])
+      self.assertEqual(out_empty.dtype, torch.float32)
+      out_empty.sum().backward()
+      assert empty_hidden.grad is not None
+      assert weight.grad is not None
+      self.assertTrue(torch.isfinite(empty_hidden.grad).all())
+      self.assertTrue(torch.isfinite(weight.grad).all())
+      torch.testing.assert_close(
+          empty_hidden.grad, torch.zeros_like(empty_hidden)
+      )
+      torch.testing.assert_close(weight.grad, torch.zeros_like(weight))
+
+    weight = torch.randn((16, 8), dtype=torch.float32)
+
+    valid_hidden = torch.randn((2, 3, 8), dtype=torch.bfloat16)
+    valid_targets = torch.zeros((2, 3), dtype=torch.int32)
+    for bad_temp in (0.0, -1.0, float("nan"), float("inf")):
+      with self.assertRaisesRegex(ValueError, "temperature"):
+        engine_lib.compute_fused_linear_logps(
+            valid_hidden, valid_targets, weight, temperature=bad_temp
+        )
+    for b_bs, h_bs, v_bs in ((0, 8, 16), (8, -4, 16), (8, 8, 0)):
+      with self.assertRaisesRegex(ValueError, "Block sizes"):
+        engine_lib.compute_fused_linear_logps(
+            valid_hidden,
+            valid_targets,
+            weight,
+            b_block_size=b_bs,
+            h_block_size=h_bs,
+            v_block_size=v_bs,
+        )
+    with self.assertRaisesRegex(ValueError, "3D"):
+      engine_lib.compute_fused_linear_logps(
+          torch.randn((6, 8)), valid_targets, weight
+      )
+    with self.assertRaisesRegex(ValueError, "target_ids shape"):
+      engine_lib.compute_fused_linear_logps(
+          valid_hidden, torch.zeros((2, 4), dtype=torch.int32), weight
+      )
+    with self.assertRaisesRegex(ValueError, "lm_head_weight"):
+      engine_lib.compute_fused_linear_logps(
+          valid_hidden, valid_targets, torch.randn((16, 7))
+      )
+    with self.assertRaisesRegex(ValueError, "lm_head_weight"):
+      engine_lib.compute_fused_linear_logps(
+          valid_hidden, valid_targets, torch.randn((16,))
+      )
+
+  def test_fwd_bwd_and_per_token_logps_tpu_pallas_ctx_and_fused_ce_bucketing(
+      self,
+  ):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+        seq_bucket_size=16,
+        use_fused_ce=True,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    algo_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+    )
+    algo_cfg.temperature = 0.7
+    engine.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+
+    payload = _make_payload(1)
+    orig_c_width = payload.completion_ids.shape[1]
+    ref_logps = engine.per_token_logps(
+        prompt_tokens=payload.prompt_ids,
+        completion_tokens=payload.completion_ids,
+        pad_id=0,
+        temperature=0.7,
+        prompt_mask=payload.prompt_mask > 0,
+        completion_mask=payload.completion_mask > 0,
+    )
+
+    fwd_obs: list[tuple[str, int, bool]] = []
+    bwd_obs: list[tuple[str, int, bool]] = []
+    assert isinstance(engine.model, Decoder)
+    layer0 = engine.model.layers["0"]
+
+    def _on_fwd(
+        unused_mod: torch.nn.Module, unused_inp: Any, unused_out: Any
+    ) -> None:
+      mesh = jax.sharding.get_abstract_mesh()
+      fwd_obs.append((
+          mesh.abstract_device.device_kind,
+          mesh.abstract_device.num_cores,
+          torch.autograd.is_multithreading_enabled(),
+      ))
+
+    def _on_bwd(
+        unused_mod: torch.nn.Module, unused_gi: Any, unused_go: Any
+    ) -> None:
+      mesh = jax.sharding.get_abstract_mesh()
+      bwd_obs.append((
+          mesh.abstract_device.device_kind,
+          mesh.abstract_device.num_cores,
+          torch.autograd.is_multithreading_enabled(),
+      ))
+
+    h_fwd = layer0.register_forward_hook(_on_fwd)
+    h_bwd = layer0.register_full_backward_hook(_on_bwd)
+    self.addCleanup(h_fwd.remove)
+    self.addCleanup(h_bwd.remove)
+
+    def _ref_ce_fn(
+        x: torch.Tensor,
+        labels: torch.Tensor,
+        weights: torch.Tensor,
+        *,
+        reduction: str,
+        implementation: str,
+        b_block_size: int,
+        h_block_size: int,
+        v_block_size: int,
+        output_multiplier: float,
+    ) -> torch.Tensor:
+      del reduction, implementation, b_block_size, h_block_size, v_block_size
+      logits = torch.matmul(x, weights).to(torch.float32) * output_multiplier
+      return torch.nn.functional.cross_entropy(
+          logits, labels.to(torch.int64), reduction="none"
+      )
+
+    wrapped_fused_fn = functools.partial(
+        engine_lib.compute_fused_linear_logps, fused_ce_fn=_ref_ce_fn
+    )
+    fake_tpu = cast(torch.device, mock.Mock(spec=torch.device, type="tpu"))
+    orig_to = torch.Tensor.to
+
+    def _redirect_to(
+        tensor_self: torch.Tensor, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
+      if args and args[0] is fake_tpu:
+        args = (torch.device("cpu"), *args[1:])
+      if kwargs.get("device") is fake_tpu:
+        kwargs = {**kwargs, "device": torch.device("cpu")}
+      return orig_to(tensor_self, *args, **kwargs)
+
+    fake_tpu_mod = types.SimpleNamespace(
+        get_device_properties=mock.Mock(
+            return_value=types.SimpleNamespace(name="TPU v6e")
+        ),
+    )
+    engine.device = fake_tpu
+    with (
+        mock.patch.object(torch, "tpu", fake_tpu_mod, create=True),
+        mock.patch.object(torch.Tensor, "to", _redirect_to),
+        mock.patch.object(
+            engine, "_should_use_fused_ce", autospec=True, return_value=True
+        ),
+        mock.patch.object(
+            engine_lib,
+            "compute_fused_linear_logps",
+            autospec=True,
+            side_effect=wrapped_fused_fn,
+        ),
+    ):
+      engine.fwd_bwd(payload)
+      self.assertEqual(fwd_obs, [("TPU v6 lite", 1, False)])
+      self.assertEqual(bwd_obs, [("TPU v6 lite", 1, False)])
+
+      fwd_obs.clear()
+      fused_logps = engine.per_token_logps(
+          prompt_tokens=payload.prompt_ids,
+          completion_tokens=payload.completion_ids,
+          pad_id=0,
+          temperature=0.7,
+          prompt_mask=payload.prompt_mask > 0,
+          completion_mask=payload.completion_mask > 0,
+      )
+      self.assertEqual(fwd_obs, [("TPU v6 lite", 1, False)])
+      self.assertEqual(fused_logps.shape, (2, orig_c_width))
+      np.testing.assert_allclose(fused_logps, ref_logps, atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":
