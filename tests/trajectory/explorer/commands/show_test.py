@@ -20,6 +20,7 @@ import io
 import json
 import textwrap
 from typing import Any, ClassVar
+from unittest import mock
 
 from absl.testing import absltest
 from tunix.trajectory import trajectory as trajectory_lib
@@ -423,6 +424,46 @@ class ShowTest(absltest.TestCase):
     self.assertEmpty(out)
     self.assertIn("trajectory not found: missing_traj", stderr.getvalue())
 
+  def test_every_unknown_trajectory_is_named(self) -> None:
+    cmd = show.ShowCommand(
+        trajectory_id=["nope", _trajectory_id(_NO_OUTCOME_TRAJECTORY), "gone"]
+    )
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      exit_code, out = testing.execute_command(cmd, self.mem_store)
+    self.assertEqual(exit_code, 1)
+    self.assertEmpty(out)
+    self.assertEqual(
+        stderr.getvalue(),
+        "trajectory-explore: error: trajectory not found: nope, gone\n",
+    )
+
+  def test_a_trajectory_with_a_step_gap_is_shown_up_to_the_gap(self) -> None:
+    # The store holds steps 1 and 3 of the trajectory.
+    mem_store = testing.create_store(
+        trajectories=[testing.drop_step(_TOOL_CALLING_TRAJECTORY, 2)]
+    )
+    cmd = show.ShowCommand(
+        trajectory_id=[_trajectory_id(_TOOL_CALLING_TRAJECTORY)]
+    )
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      exit_code, out = testing.execute_command(cmd, mem_store)
+
+    self.assertEqual(exit_code, 0)
+    # It is left with its first step, and without its status and reward.
+    self.assertIn(
+        "Status: -\nReward: -\nSteps: 1 (agent 0, user 1, system 0, other 0)\n",
+        out,
+    )
+    self.assertIn("\n[1] user\n", out)
+    self.assertNotIn("\n[3] user\n", out)
+    self.assertEqual(
+        stderr.getvalue(),
+        "trajectory-explore: warning: 1 trajectory incomplete in the store,"
+        " read only in part: t_atif\n",
+    )
+
   def test_empty_trajectory_id_list_exits_2(self) -> None:
     for raw_ids in ([], ["", ","]):
       with self.subTest(raw_ids=raw_ids):
@@ -676,6 +717,122 @@ class ShowGroupTest(absltest.TestCase):
     )
 
     self.assertEqual([p["group"] for p in json.loads(json_out)], [{}, {}])
+
+  def test_a_group_member_with_a_step_gap_is_read_up_to_the_gap(self) -> None:
+    # The store holds steps 0 and 2 of `traj_p1_g1`, which is not shown.
+    self.reader = testing.TrackingReader(
+        testing.create_store(
+            trajectories=[
+                _PROMPT_GROUP[0],
+                testing.drop_step(_PROMPT_GROUP[1], 1),
+                *_PROMPT_GROUP[2:],
+            ]
+        )
+    )
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      out = self._show("traj_p1_g0")
+
+    # Without its agent step, the rollout is no longer valid.
+    self.assertIn(", valid 6/8)\n", out)
+    self.assertEqual(
+        stderr.getvalue(),
+        "trajectory-explore: warning: 1 trajectory incomplete in the store,"
+        " read only in part: traj_p1_g1\n",
+    )
+
+  def test_one_warning_names_the_shown_and_the_other_incomplete_rollouts(
+      self,
+  ) -> None:
+    # The store holds steps 0 and 2 of `traj_p1_g0`, which is shown, and of
+    # `traj_p1_g1`, which is not.
+    self.reader = testing.TrackingReader(
+        testing.create_store(
+            trajectories=[
+                testing.drop_step(_PROMPT_GROUP[0], 1),
+                testing.drop_step(_PROMPT_GROUP[1], 1),
+                *_PROMPT_GROUP[2:],
+            ]
+        )
+    )
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      out = self._show("traj_p1_g0")
+
+    # Without their agent steps, neither rollout is valid.
+    self.assertIn(", valid 5/8)\n", out)
+    self.assertEqual(
+        stderr.getvalue(),
+        "trajectory-explore: warning: 2 trajectories incomplete in the store,"
+        " read only in part: traj_p1_g0, traj_p1_g1\n",
+    )
+
+  def test_a_group_member_that_left_the_store_is_left_out(self) -> None:
+    # The listing still names `traj_p1_g8`, which can no longer be loaded.
+    listing = self.reader.get_trajectories_metadata()
+    listing["traj_p1_g8"] = listing["traj_p1_g7"].model_copy(
+        update={"trajectory_id": "traj_p1_g8"}
+    )
+    stderr = io.StringIO()
+    with (
+        mock.patch.object(
+            self.reader,
+            "get_trajectories_metadata",
+            autospec=True,
+            return_value=listing,
+        ),
+        contextlib.redirect_stderr(stderr),
+    ):
+      out = self._show("traj_p1_g0")
+
+    self.assertIn(f"prompt group {_PROMPT_GROUP_STATS})\n", out)
+    self.assertEmpty(stderr.getvalue())
+
+  def test_a_shown_trajectory_that_left_the_listing_gets_no_group_summary(
+      self,
+  ) -> None:
+    # `traj_p1_g0` was loaded, then dropped out of the metadata listing.
+    listing = self.reader.get_trajectories_metadata()
+    del listing["traj_p1_g0"]
+    stderr = io.StringIO()
+    with (
+        mock.patch.object(
+            self.reader,
+            "get_trajectories_metadata",
+            autospec=True,
+            return_value=listing,
+        ),
+        contextlib.redirect_stderr(stderr),
+    ):
+      out = self._show("traj_p1_g0")
+
+    self.assertNotIn("advantage:", out)
+    self.assertEmpty(stderr.getvalue())
+    self.assertEqual(self.reader.requested_ids, [["traj_p1_g0"]])
+    self.assertEmpty(self.reader.metrics_requests)
+
+  def test_one_of_two_shown_trajectories_leaving_the_listing_keeps_the_other(
+      self,
+  ) -> None:
+    listing = self.reader.get_trajectories_metadata()
+    del listing["traj_p1_g0"]
+    stderr = io.StringIO()
+    with (
+        mock.patch.object(
+            self.reader,
+            "get_trajectories_metadata",
+            autospec=True,
+            return_value=listing,
+        ),
+        contextlib.redirect_stderr(stderr),
+    ):
+      out = self._show("traj_p1_g0", "traj_p1_g1")
+
+    first, second = out.split("=" * 80)
+    self.assertNotIn("advantage:", first)
+    self.assertIn(", valid 6/7)\n", second)
+    self.assertEmpty(stderr.getvalue())
+    self.assertEqual(self.reader.metrics_requests, [["traj_p1_g1"]])
 
 
 class TruncateToLineTest(absltest.TestCase):

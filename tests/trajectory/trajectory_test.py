@@ -4192,6 +4192,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     self.assertEqual([s.step_id for s in traj.steps], [0, 1])
     self.assertEqual(traj.status, "SUCCEEDED")
     self.assertEqual(traj.total_reward, 10.0)
+    self.assertFalse(traj.is_incomplete)
 
   def test_create_trajectory_strict_false_retains_prefix_before_gap_on_base_metadata(
       self,
@@ -4208,6 +4209,10 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
 
     self.assertEqual(trajectory.Trajectory.STEP_ID_START, 1)
     self.assertEqual([s.step_id for s in traj.steps], [1, 2])
+    self.assertTrue(traj.is_incomplete)
+    self.assertTrue(trajectory.deep_copy(traj).is_incomplete)
+    self.assertNotIn("is_incomplete", traj.to_json_dict())
+    self.assertNotIn("_is_incomplete", traj.to_json_dict())
 
   def test_create_trajectory_strict_false_retains_prefix_before_gap_and_resets_completion(
       self,
@@ -4275,6 +4280,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     self.assertEqual([s.step_id for s in traj.steps], [0, 1])
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
+    self.assertTrue(traj.is_incomplete)
 
   def test_create_trajectory_strict_false_resets_completion_when_is_incomplete_true(
       self,
@@ -4297,6 +4303,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     self.assertEqual([s.step_id for s in traj.steps], [0, 1])
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
+    self.assertTrue(traj.is_incomplete)
 
   def test_create_trajectory_strict_false_skips_corrupt_subclass_step(
       self,
@@ -4340,6 +4347,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     self.assertEqual([s.step_id for s in traj.steps], [0])
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
+    self.assertTrue(traj.is_incomplete)
 
   def test_create_trajectory_strict_true_subagent_corrupt_step_raises_error(
       self,
@@ -4435,12 +4443,14 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     self.assertEqual([s.step_id for s in traj.steps], [0])
     self.assertEqual(traj.status, "SUCCEEDED")
     self.assertEqual(traj.total_reward, 10.0)
+    self.assertFalse(traj.is_incomplete)
     self.assertIsNotNone(traj.subagent_trajectories)
     (recovered_subagent,) = traj.subagent_trajectories
     self.assertIsInstance(recovered_subagent, trajectory.TunixTrajectory)
     self.assertEqual([s.step_id for s in recovered_subagent.steps], [0])
     self.assertIsNone(recovered_subagent.status)
     self.assertIsNone(recovered_subagent.total_reward)
+    self.assertTrue(recovered_subagent.is_incomplete)
 
   def test_create_trajectory_strict_false_skips_subagent_with_corrupt_metadata(
       self,
