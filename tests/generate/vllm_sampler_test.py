@@ -1217,6 +1217,66 @@ class VllmSamplerTokenInputTest(absltest.TestCase):
     obj.tokenizer.encode.assert_called_once_with("ordinary text")
     np.testing.assert_array_equal(out.prompt_lengths, [3])
 
+  def test_each_distinct_text_prompt_is_tokenized_once_per_call(self):
+    obj = self._sampler()
+    obj.tokenizer.encode.side_effect = lambda s: [4, len(s)]
+    resolve = vllm_sampler.utils.resolve_prompt_tokens
+    rows = []
+
+    def keep_rows(*args, **kwargs):
+      rows.extend(resolve(*args, **kwargs))
+      return rows
+
+    with mock.patch.object(
+        vllm_sampler.utils, "resolve_prompt_tokens", side_effect=keep_rows
+    ):
+      out = obj(["aa", "b", "aa", "aa", "b"], 4)
+    self.assertEqual(
+        [c.args for c in obj.tokenizer.encode.call_args_list],
+        [("aa",), ("b",)],
+    )
+    submitted = obj.llm.generate.call_args.kwargs["prompts"]
+    self.assertEqual(
+        [p["prompt_token_ids"] for p in submitted],
+        [[4, 2], [4, 1], [4, 2], [4, 2], [4, 1]],
+    )
+    np.testing.assert_array_equal(out.prompt_lengths, [2, 2, 2, 2, 2])
+    # Repeats are equal but independent rows.
+    rows[0][0] = -1
+    np.testing.assert_array_equal(rows[2], [4, 2])
+    np.testing.assert_array_equal(rows[3], [4, 2])
+
+  def test_text_prompts_without_repeats_are_tokenized_as_before(self):
+    obj = self._sampler()
+    obj.tokenizer.encode.side_effect = lambda s: [4, len(s)]
+    out = obj(["abc", "d"], 4)
+    self.assertEqual(
+        [c.args for c in obj.tokenizer.encode.call_args_list],
+        [("abc",), ("d",)],
+    )
+    submitted = obj.llm.generate.call_args.kwargs["prompts"]
+    self.assertEqual(
+        [p["prompt_token_ids"] for p in submitted], [[4, 3], [4, 1]]
+    )
+    np.testing.assert_array_equal(out.prompt_lengths, [2, 2])
+
+  def test_token_id_calls_between_text_calls_are_not_tokenized(self):
+    obj = self._sampler()
+    obj.tokenizer.encode.side_effect = lambda s: [4, len(s)]
+    obj(["aa", "aa"], 4)
+    obj(None, 4, prompt_token_ids=[[4, 2], [4, 2]])
+    obj(["aa"], 4)
+    # Each text call encodes its distinct prompts; nothing carries over.
+    self.assertEqual(
+        [c.args for c in obj.tokenizer.encode.call_args_list],
+        [("aa",), ("aa",)],
+    )
+    token_call = obj.llm.generate.call_args_list[1].kwargs["prompts"]
+    self.assertEqual(
+        token_call,
+        [{"prompt_token_ids": [4, 2]}, {"prompt_token_ids": [4, 2]}],
+    )
+
   def test_cache_salt_forwarded_in_tokens_prompt(self):
     obj = self._sampler()
     obj(
