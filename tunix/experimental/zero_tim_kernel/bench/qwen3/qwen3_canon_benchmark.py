@@ -881,7 +881,7 @@ DEFAULT_LEAVE_ONE_OUT_PERF_WORKLOADS: tuple[str, ...] = (
 
 # Learner row buckets of the production-vocabulary presets
 # (`qwen3_0p6b_2l_fullvocab[_aligned]`): `B * T = 2048` and `4096` scoring
-# rows, i.e. the two sides of the `FORWARD_TP_SUM_SCATTER_MIN_M` threshold,
+# rows, at and above the `FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M` threshold,
 # where the `[M, V]` logits (`4096 x 151936` bf16 = 1.2 GB per rank once
 # gathered) rather than the per-call launch overhead set the stock / Zero-TIM
 # HBM and latency gap. Timed by

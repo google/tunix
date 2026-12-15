@@ -19,6 +19,7 @@ import dataclasses
 import functools
 import hashlib
 import os
+import re
 import typing
 from unittest import mock
 
@@ -104,6 +105,11 @@ def _tp_mesh(tp_size: int) -> jax.sharding.Mesh:
 
 def _interpret() -> bool:
   return test_utils.is_interpret_default()
+
+
+def _hlo_op_count(stablehlo_text: str, op: str) -> int:
+  """Number of `stablehlo.<op>` instructions in lowered StableHLO text."""
+  return len(re.findall(rf'stablehlo\.{op}\b', stablehlo_text))
 
 
 # Matches any HLO `all-gather` / `all-gather-start` whose `replica_groups`
@@ -949,19 +955,26 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(prompt_lps, prefill_full[:, :4])
     test_utils.assert_bitwise_equal(decode_lps, prefill_full[:, 4:])
 
-  @parameterized.named_parameters(('gather', None), ('scatter', 0))
-  def test_virtual_tp_shards_sum_is_tp_invariant(self, scatter_min_m):
+  @parameterized.named_parameters(
+      ('gather', None, None),
+      ('scatter', 0, None),
+      ('collective_matmul', 0, 0),
+  )
+  def test_virtual_tp_shards_sum_is_tp_invariant(self, scatter_min_m, cm_min_m):
     """`VIRTUAL_TP_SHARDS=4`: TP=1/2/4 contract-parallel sums are bitwise equal.
 
-    Every TP degree projects the same four K slices (identical operand shapes,
-    so even interpret-mode dots agree) and adds the four bf16 partials in
-    slice order; GATHER and SCATTER collectives give the same chain.
-    Gradients are the dense ones up to bf16 rounding.
+    Every TP degree projects the same four K slices (dyadic `[-16, 16] / 64`
+    bf16 operands keep each slice's f32 dot exact and order-invariant even when
+    `COLLECTIVE_MATMUL` chunks rows, while still exercising non-associative
+    bf16 rounding across the 4-slice sum) and adds the four bf16 partials in
+    slice order; GATHER, SCATTER, and COLLECTIVE_MATMUL (falling back to
+    SCATTER when `per_rank > 1`) produce the same chain. Gradients are the
+    dense ones up to bf16 rounding.
     """
     rng = np.random.default_rng(17)
     m, k, n = 16, 1024, 256
-    a2 = jnp.asarray(rng.standard_normal((m, k)), jnp.bfloat16)
-    w2 = jnp.asarray(rng.standard_normal((k, n)) * 0.05, jnp.bfloat16)
+    a2 = jnp.asarray(rng.integers(-16, 17, size=(m, k)) / 64.0, jnp.bfloat16)
+    w2 = jnp.asarray(rng.integers(-16, 17, size=(k, n)) / 64.0, jnp.bfloat16)
     cot = jnp.asarray(rng.standard_normal((m, n)), jnp.float32)
 
     def local_mm(a, w):
@@ -989,6 +1002,7 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
         )(a, w)
 
       with mesh if mesh is not None else contextlib.nullcontext():
+        hlo = jax.jit(f).lower(a2, w2).as_text()
         out = jax.jit(f)(a2, w2)
         grads = jax.jit(
             jax.grad(
@@ -996,22 +1010,35 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
                 argnums=(0, 1),
             )
         )(a2, w2)
-      return out, grads
+      return out, grads, hlo
 
     try:
-      with mock.patch.object(
-          qwen3_canon, 'VIRTUAL_TP_SHARDS', 4
-      ), mock.patch.object(
-          qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', scatter_min_m
+      with (
+          mock.patch.object(qwen3_canon, 'VIRTUAL_TP_SHARDS', 4),
+          mock.patch.object(
+              qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', scatter_min_m
+          ),
+          mock.patch.object(
+              qwen3_canon,
+              'FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M',
+              cm_min_m,
+          ),
       ):
         jax.clear_caches()
         results = {tp: run(tp) for tp in (1, 2, 4)}
     finally:
       jax.clear_caches()
-    ref_out, ref_grads = results[1]
+    ref_out, ref_grads, _ = results[1]
     dense_da = np.asarray(cot) @ np.asarray(w2, np.float32).T
-    for tp, (out, grads) in results.items():
+    for tp, (out, grads, hlo) in results.items():
       with self.subTest(tp=tp):
+        if tp == 1 or scatter_min_m is None:
+          want_a2a = 0
+        elif cm_min_m is not None and tp == 4:
+          want_a2a = qwen3_canon._COLLECTIVE_MATMUL_CHUNKS  # pylint: disable=protected-access
+        else:
+          want_a2a = 1
+        self.assertEqual(_hlo_op_count(hlo, 'all_to_all'), want_a2a)
         test_utils.assert_bitwise_equal(out, ref_out)
         np.testing.assert_allclose(
             test_utils.as_f32(grads[0]), dense_da, rtol=2e-2, atol=5e-2
@@ -1110,24 +1137,31 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
   def test_forward_tp_sum_scatter_threshold_is_bitwise_tp4(self):
     """`FORWARD_TP_SUM_SCATTER_MIN_M` changes the collectives, never the bits.
 
-    `_forward_tp_sum_mode` picks SCATTER for contract-parallel sites with at
-    least `min_m` rows (default 4096) and `FORWARD_TP_SUM_MODE`
-    below. Under the default every `o_proj` / `down_proj` site of a `[2, 8]`
+    `_forward_tp_sum_mode` picks `COLLECTIVE_MATMUL` from 2048 rows, SCATTER
+    from `min_m` rows (default 128) and `FORWARD_TP_SUM_MODE` below.
+    Under the default every `o_proj` / `down_proj` site of a `[2, 8]`
     scoring (`M=16`) is GATHER; with the threshold at 0 every site is SCATTER
     (`M=16` is divisible by TP=4, so `fixed_order_reduce` takes its
     `all_to_all` form and not the gather fallback): the lowered program must
     gain `all_to_all` collectives while prefill / fwd+bwd logprobs stay
     bitwise identical (identical operands, identical association order).
     """
-    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_SCATTER_MIN_M, 4096)
+    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_SCATTER_MIN_M, 128)
+    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M, 2048)
+    self.assertEqual(qwen3_canon._COLLECTIVE_MATMUL_CHUNKS, 4)  # pylint: disable=protected-access
     gather, scatter = fixed_order_reduce.GATHER, fixed_order_reduce.SCATTER
+    cm = qwen3_canon.COLLECTIVE_MATMUL
     mode = qwen3_canon._forward_tp_sum_mode  # pylint: disable=protected-access
     self.assertEqual(qwen3_canon.FORWARD_TP_SUM_MODE, gather)
     self.assertEqual(
-        [mode(m) for m in (16, 256, 4095, 4096, 8192)],
-        [gather, gather, gather, scatter, scatter],
+        [mode(m) for m in (16, 127, 128, 1024, 2047, 2048, 8192)],
+        [gather, gather, scatter, scatter, scatter, cm, cm],
     )
-    with mock.patch.object(qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', None):
+    with mock.patch.object(
+        qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', None
+    ), mock.patch.object(
+        qwen3_canon, 'FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M', None
+    ):
       self.assertEqual(mode(1 << 20), gather)
 
     tp_size = 4
@@ -1230,11 +1264,11 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     """Same-process TPU A/B + bitwise guard of the TP-sum schedule (`B=32`).
 
     Times `canon_all_enabled` on the `L=8, B=32, T=256` workload under (a)
-    forced GATHER (`FORWARD_TP_SUM_SCATTER_MIN_M=None`) and (b) the default
-    (SCATTER at every contract-parallel site of at least 4096 rows: the
-    `B=32` prefill / Fwd+Bwd sites, `M = 7168 / 8192`; the decode steps,
-    `M=32`, stay GATHER). Both programs must produce bitwise identical
-    prefill and Fwd+Bwd logprobs on TPU.
+    forced GATHER (`FORWARD_TP_SUM_SCATTER_MIN_M` /
+    `FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M` = `None`) and (b) the default
+    (`COLLECTIVE_MATMUL` at the `B=32` prefill / Fwd+Bwd sites,
+    `M = 7168 / 8192`; the decode steps, `M=32`, stay GATHER). Both programs
+    must produce bitwise identical prefill and Fwd+Bwd logprobs on TPU.
     """
     if jax.default_backend() != 'tpu' or len(jax.devices()) < 4:
       self.skipTest('TPU-only timing A/B; the bitwise check runs on CPU.')
@@ -1242,12 +1276,21 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
       self.skipTest(
           'Set ZERO_TIM_TPU_BENCH=1 to run full-scale TPU benchmarks.'
       )
-    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_SCATTER_MIN_M, 4096)
+    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_SCATTER_MIN_M, 128)
+    self.assertEqual(qwen3_canon.FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M, 2048)
+    self.assertEqual(qwen3_canon._COLLECTIVE_MATMUL_CHUNKS, 4)  # pylint: disable=protected-access
     workload = _perf_workload('L=8, B=32, T=256 (224+32)')
     zero_tim = 'canon_all_enabled (Zero-TIM)'
+    forced_gather = {
+        'FORWARD_TP_SUM_SCATTER_MIN_M': None,
+        'FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M': None,
+    }
     variants = (
-        ('FORWARD_TP_SUM_SCATTER_MIN_M=None (forced GATHER)', None),
-        ('FORWARD_TP_SUM_SCATTER_MIN_M=4096 (default, SCATTER M>=4096)', 4096),
+        ('forced GATHER', forced_gather),
+        (
+            'default (GATHER M<128, SCATTER M>=128, COLLECTIVE_MATMUL M>=2048)',
+            {},
+        ),
     )
     tp_size = 4
     config = qwen3_canon_benchmark.build_model_config(
@@ -1264,14 +1307,16 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     perf_by_variant = {}
     outputs = {}
     try:
-      for label, min_m in variants:
-        with mock.patch.object(
-            qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', min_m
-        ), mock.patch.dict(
-            # The B2 dump of this workload belongs to the main scaling table.
-            os.environ,
-            {qwen3_canon_benchmark.HBM_DUMP_ENV: ''},
-        ):
+      for label, patches in variants:
+        with contextlib.ExitStack() as stack:
+          for name, value in patches.items():
+            stack.enter_context(mock.patch.object(qwen3_canon, name, value))
+          # The B2 dump of this workload belongs to the main scaling table.
+          stack.enter_context(
+              mock.patch.dict(
+                  os.environ, {qwen3_canon_benchmark.HBM_DUMP_ENV: ''}
+              )
+          )
           jax.clear_caches()
           perf_by_variant[label] = (
               qwen3_canon_benchmark.run_performance_scaling_benchmark(
@@ -1660,8 +1705,8 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     (`lax.ppermute`) and SMEM tail masking of `vocab_parallel_normalizer`
     (`V/TP = 37984` at `TP=4`), the fixed LM head's ragged-tail column blocks,
     and decode (`M=B`) versus prefill (`M=B*T`) rows on opposite sides of the
-    LM-head wide-tile row threshold and of the
-    `FORWARD_TP_SUM_SCATTER_MIN_M=4096` threshold.
+    LM-head wide-tile row threshold and of the contract-parallel TP-sum
+    schedule thresholds (`_forward_tp_sum_mode`).
 
     Runs drift regimes 1a-3a of the four standard configurations at `B=8` and
     `B=16` with `T=256 (224+32)` -- the learner row buckets `M=2048` and
@@ -3210,8 +3255,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
   def test_zzzzzz_wide_matmul_tiles_is_bitwise_tp4(self):
     """`padded_matmul.matmul_tiles` never changes forward or grad bits."""
     # With contract tiles (128, 128, 128) and tp_size=4: k_local=512 (ks=4),
-    # np // bn = 256 // 128 = 2, and m = 2048 (multiple of 512), so both
-    # GATHER and SCATTER promote `_canon_matmul_2d` to bm=512, ks=4.
+    # np // bn = 256 // 128 = 2, and m = 2048 (chunk_m = 512 under
+    # COLLECTIVE_MATMUL), so GATHER, SCATTER, and COLLECTIVE_MATMUL all promote
+    # `_canon_matmul_2d` to bm=512, ks=4.
     tp_size, m, k, n = 4, 2048, 2048, 256
     cfg = _make_test_config(tp_size=tp_size)
     contract = qwen3_canon.resolve_or_build_contract(cfg, tp_size)
@@ -3221,7 +3267,7 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
     cot = jnp.asarray(rng.standard_normal((m, n)), jnp.float32)
     mesh = _tp_mesh(tp_size)
 
-    def run(scatter_min_m: int | None):
+    def run(scatter_min_m: int | None, cm_min_m: int | None):
       def local_mm(a, w):
         return qwen3_canon._canon_matmul_2d(  # pylint: disable=protected-access
             a,
@@ -3254,6 +3300,9 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
           mock.patch.object(
               qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', scatter_min_m
           ),
+          mock.patch.object(
+              qwen3_canon, 'FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M', cm_min_m
+          ),
           mock.patch.object(pl, 'pallas_call', wraps=pl.pallas_call) as spy,
       ):
         jax.clear_caches()
@@ -3278,7 +3327,7 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
               1,
           ),
       ):
-        ref_out, ref_grads, ref_names = run(0)
+        ref_out, ref_grads, ref_names = run(0, None)
       self.assertNotEmpty(ref_names)
       self.assertTrue(
           all(
@@ -3286,9 +3335,13 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
           ),
           ref_names,
       )
-      for label, scatter_min_m in (('gather', None), ('scatter', 0)):
+      for label, scatter_min_m, cm_min_m in (
+          ('gather', None, None),
+          ('scatter', 0, None),
+          ('collective_matmul', 0, 2048),
+      ):
         with self.subTest(mode=label):
-          out, grads, names = run(scatter_min_m)
+          out, grads, names = run(scatter_min_m, cm_min_m)
           self.assertNotEmpty(names)
           self.assertTrue(
               all('_bm512_' in name and '_ks4' in name for name in names),
@@ -3363,6 +3416,173 @@ class Qwen3ModelCanonTest(parameterized.TestCase):
         test_utils.assert_bitwise_equal(
             grads[remat_kind][1], grads[qwen3_canon.RematConfig.NONE][1]
         )
+
+  # `zzzzzzzz`: sorts after every existing case (shard assignment unchanged).
+  def test_zzzzzzzz_collective_matmul_tp_sum_is_bitwise_tp4(self):
+    """`GATHER`, `SCATTER`, and `COLLECTIVE_MATMUL` produce identical bits.
+
+    The canonical local matmul is row-invariant and the rank-ordered chain is
+    elementwise, so every collective form gives the GATHER program's output bit
+    for bit, and gradients are bitwise too. The operands are dyadic
+    `[-16, 16] / 64` values (exact in bf16): every f32 matmul accumulation is
+    exact, which keeps interpret-mode dots of different row counts identical
+    (on TPU the kernel's `shape_invariant_numerics` guarantees it for any data;
+    XLA:CPU may round a 16-row dot differently from a 64-row one), while the
+    bf16 partials and their cross-rank chain still round non-associatively, so
+    a block or rank routed out of order changes the bits.
+    """
+    tp_size, m, k, n = 4, 64, 1024, 256
+    cfg = _make_test_config(tp_size=tp_size)
+    contract = qwen3_canon.resolve_or_build_contract(cfg, tp_size)
+    rng = np.random.default_rng(29)
+    a2 = jnp.asarray(rng.integers(-16, 17, size=(m, k)) / 64.0, jnp.bfloat16)
+    w2 = jnp.asarray(rng.integers(-16, 17, size=(k, n)) / 64.0, jnp.bfloat16)
+    cot = jnp.asarray(rng.standard_normal((m, n)), jnp.float32)
+    mesh = _tp_mesh(tp_size)
+
+    def local_mm(a, w):
+      return qwen3_canon._canon_matmul_2d(  # pylint: disable=protected-access
+          a,
+          w,
+          contract=contract,
+          interpret=_interpret(),
+          out_dtype=jnp.bfloat16,
+      )
+
+    def run(
+        scatter_min_m: int | None, cm_min_m: int | None, rows: int = m
+    ):
+      a_in = a2[:rows]
+
+      def site(a, w):
+        return qwen3_canon._contract_parallel_sum(  # pylint: disable=protected-access
+            a,
+            w,
+            local_mm,
+            tp_size=tp_size,
+            rows=rows,
+        )
+
+      def f(a, w):
+        return jax.shard_map(
+            site,
+            mesh=mesh,
+            in_specs=(P(None, 'tp'), P('tp', None)),
+            out_specs=P(None, None),
+            check_vma=False,
+        )(a, w)
+
+      with (
+          mock.patch.object(
+              qwen3_canon, 'FORWARD_TP_SUM_SCATTER_MIN_M', scatter_min_m
+          ),
+          mock.patch.object(
+              qwen3_canon, 'FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M', cm_min_m
+          ),
+          mesh,
+      ):
+        hlo = jax.jit(f).lower(a_in, w2).as_text()
+        out = jax.jit(f)(a_in, w2)
+        grads = jax.jit(
+            jax.grad(
+                lambda a, w: jnp.sum(f(a, w).astype(jnp.float32) * cot[:rows]),
+                argnums=(0, 1),
+            )
+        )(a_in, w2)
+      return out, grads, hlo
+
+    gather, scatter = fixed_order_reduce.GATHER, fixed_order_reduce.SCATTER
+    cm = qwen3_canon.COLLECTIVE_MATMUL
+    self.assertEqual(qwen3_canon._COLLECTIVE_MATMUL_CHUNKS, 4)  # pylint: disable=protected-access
+    try:
+      ref_out, ref_grads, ref_hlo = run(None, None)
+      self.assertEqual(_hlo_op_count(ref_hlo, 'all_gather'), 1)
+      for mode, scatter_min_m, cm_min_m in (
+          (gather, None, None),
+          (scatter, 0, None),
+          (cm, 0, 0),
+      ):
+        with self.subTest(mode=mode):
+          out, grads, hlo = run(scatter_min_m, cm_min_m)
+          test_utils.assert_bitwise_equal(out, ref_out)
+          for g, r in zip(grads, ref_grads):
+            test_utils.assert_bitwise_equal(g, r)
+          if mode == scatter:
+            self.assertEqual(_hlo_op_count(hlo, 'all_to_all'), 1)
+          elif mode == cm:
+            self.assertEqual(_hlo_op_count(hlo, 'all_to_all'), 4)
+            self.assertEqual(_hlo_op_count(hlo, 'all_gather'), 4)
+          else:
+            self.assertEqual(_hlo_op_count(hlo, 'all_gather'), 1)
+
+      # Non-divisible M (8 % (4 * 4) != 0) falls back to SCATTER, bitwise equal.
+      small_gather_out, small_gather_grads, small_gather_hlo = run(
+          None, None, rows=8
+      )
+      small_cm_out, small_cm_grads, small_cm_hlo = run(0, 0, rows=8)
+      self.assertEqual(_hlo_op_count(small_gather_hlo, 'all_gather'), 1)
+      self.assertEqual(_hlo_op_count(small_cm_hlo, 'all_to_all'), 1)
+      test_utils.assert_bitwise_equal(small_cm_out, small_gather_out)
+      for g, r in zip(small_cm_grads, small_gather_grads):
+        test_utils.assert_bitwise_equal(g, r)
+    finally:
+      jax.clear_caches()
+
+  def test_zzzzzzzz_collective_matmul_model_is_bitwise_tp4(self):
+    """`COLLECTIVE_MATMUL` keeps prefill / fwd+bwd logprobs bitwise (model)."""
+    tp_size = 4
+    cfg = _make_test_config(use_tied_embedding=False, tp_size=tp_size)
+    with _tp_mesh(tp_size):
+      canon = qwen3_canon.Qwen3Canon(
+          cfg,
+          rngs=nnx.Rngs(params=0),
+          canon_config=qwen3_canon.CanonKernelConfig.all_enabled(),
+      )
+      qwen3_canon.init_non_zero_mlp_weights(canon, seed=13)
+      tokens = jnp.asarray(
+          np.random.default_rng(13).integers(
+              0, cfg.vocab_size, size=(2, 16)
+          ),
+          jnp.int32,
+      )
+
+      def run():
+        lowered = qwen3_canon.score_sequence_prefill.lower(
+            canon, tokens, use_canon_logsoftmax=True
+        ).as_text()
+        prefill = qwen3_canon.score_sequence_prefill(
+            canon, tokens, use_canon_logsoftmax=True
+        )
+        lps, norm = qwen3_canon.score_sequence_fwd_bwd(
+            canon, tokens, use_canon_logsoftmax=True
+        )
+        return (
+            _hlo_op_count(lowered, 'all_to_all'),
+            np.asarray(prefill),
+            np.asarray(lps),
+            float(norm),
+        )
+
+      results = {}
+      try:
+        for cm_min_m in (2048, 8):
+          with mock.patch.object(
+              qwen3_canon, 'FORWARD_TP_SUM_COLLECTIVE_MATMUL_MIN_M', cm_min_m
+          ):
+            jax.clear_caches()
+            results[cm_min_m] = run()
+      finally:
+        jax.clear_caches()
+    ref = results[2048]
+    got = results[8]
+    self.assertEqual(ref[0], 0)
+    self.assertGreaterEqual(
+        got[0],
+        2 * qwen3_canon._COLLECTIVE_MATMUL_CHUNKS,  # pylint: disable=protected-access
+    )
+    test_utils.assert_bitwise_equal(got[1], ref[1])
+    test_utils.assert_bitwise_equal(got[2], ref[2])
+    np.testing.assert_allclose(got[3], ref[3], rtol=1e-3)
 
 
 def _param_grads(model, tokens: jax.Array, *, use_canon_logsoftmax: bool):

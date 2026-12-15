@@ -569,7 +569,8 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 *   **`R1` (TP reduction mode)**: `CANON_FIXED_AR_GATHER=1` (and optionally
     `CANON_FIXED_AR_SCATTER=1` alongside `CANON_FIXED_AR_GATHER=1`; defaults to
     `RING` in `fixed_order_reduce`; `Qwen3Canon` selects `GATHER` for
-    `M < 4096` and `SCATTER` for `M >= 4096`).
+    `M < 128`, `SCATTER` for `128 <= M < 2048`, and `COLLECTIVE_MATMUL` for
+    `M >= 2048`).
 *   **`R3` (Rounding boundaries)**: Pinned in code by default (`hard_bf16_add` /
     `hard_round` / `hard_upcast` in `fixed_order_reduce` and `Qwen3Canon`);
     `XLA_FLAGS=--xla_allow_excess_precision=false` is optional defense in depth.
