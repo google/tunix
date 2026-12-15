@@ -57,6 +57,9 @@ class SummaryCommand(base.BaseCommand):
   ) -> int:
     """Summarizes all trajectories with metadata that the reader can see.
 
+    A trajectory that the store holds only in part is summarized up to its last
+    readable step, with a warning on stderr (see `loading.load_trajectories`).
+
     Args:
       reader: The trajectory store reader backend.
       output_json: Whether to format output as machine-readable JSON.
@@ -87,10 +90,13 @@ class SummaryCommand(base.BaseCommand):
     )
     if output_json:
       print(
-          json.dumps({
-              "run": run_stats.to_json_dict(),
-              "trajectories": run_stats.to_json_records(),
-          })
+          json.dumps(
+              {
+                  "run": run_stats.to_json_dict(),
+                  "trajectories": run_stats.to_json_records(),
+              },
+              allow_nan=False,
+          )
       )
     elif total_count == 0:
       print("No trajectories found.")
