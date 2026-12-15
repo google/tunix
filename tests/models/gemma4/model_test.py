@@ -650,27 +650,67 @@ class ModelTest(parameterized.TestCase):
     self.assertTrue(jnp.all(jnp.isfinite(ptq_out)))
 
   @parameterized.named_parameters(
-      ('vision_einsum', vision_lib.Einsum, 'w'),
-      ('vision_clipped_einsum', vision_lib.ClippedEinsum, 'w'),
-      ('audio_clipped_einsum', audio_lib.ClippedEinsum, 'kernel'),
+      (
+          'vision_einsum',
+          vision_lib.Einsum,
+          'w',
+          jnp.bfloat16,
+          jnp.float32,
+          jnp.bfloat16,
+      ),
+      (
+          'vision_clipped_einsum',
+          vision_lib.ClippedEinsum,
+          'w',
+          jnp.bfloat16,
+          jnp.float32,
+          jnp.float32,
+      ),
+      (
+          'audio_clipped_einsum',
+          audio_lib.ClippedEinsum,
+          'kernel',
+          jnp.bfloat16,
+          jnp.float32,
+          jnp.float32,
+      ),
+      (
+          'audio_clipped_einsum_default_dtype',
+          audio_lib.ClippedEinsum,
+          'kernel',
+          None,
+          jnp.bfloat16,
+          jnp.float32,
+      ),
   )
   def test_multimodal_einsum_mixed_precision_dtype_cast(
-      self, einsum_cls, weight_attr
+      self, einsum_cls, weight_attr, dtype, param_dtype, expected_dtype
   ):
     equation = 'btd,dh->bth'
     einsum = einsum_cls(
         shape=(32, 16),
         rngs=nnx.Rngs(0),
-        dtype=jnp.bfloat16,
-        param_dtype=jnp.float32,
+        dtype=dtype,
+        param_dtype=param_dtype,
     )
-    x = jnp.ones((2, 4, 32), dtype=jnp.float32)
+    x = jnp.ones((2, 4, 32), dtype=param_dtype)
 
-    self.assertEqual(getattr(einsum, weight_attr).value.dtype, jnp.float32)
-    plain_out = einsum(equation, x)
-    expected_dtype = (
-        jnp.bfloat16 if einsum_cls is vision_lib.Einsum else plain_out.dtype
+    self.assertEqual(getattr(einsum, weight_attr).value.dtype, param_dtype)
+    graphdef, state = nnx.split(einsum)
+    jaxpr = jax.make_jaxpr(
+        lambda st, inp: nnx.merge(graphdef, st)(equation, inp)
+    )(state, x)
+    dot_eqns = [
+        e for e in jaxpr.jaxpr.eqns if e.primitive.name == 'dot_general'
+    ]
+    self.assertLen(dot_eqns, 1)
+    expected_compute_dtype = jnp.float32 if dtype is None else dtype
+    self.assertEqual(
+        [v.aval.dtype for v in dot_eqns[0].invars],
+        [expected_compute_dtype, expected_compute_dtype],
     )
+
+    plain_out = einsum(equation, x)
     self.assertEqual(plain_out.dtype, expected_dtype)
     self.assertTrue(jnp.all(jnp.isfinite(plain_out)))
 
@@ -718,7 +758,7 @@ class ModelTest(parameterized.TestCase):
         nnx.to_pure_dict(nnx.state(einsum, nnx.Param)), ptq_einsum
     )
     nnx.update(ptq_einsum, quantized_params)
-    self.assertEqual(getattr(ptq_einsum, weight_attr).dtype, jnp.float32)
+    self.assertEqual(getattr(ptq_einsum, weight_attr).dtype, param_dtype)
     ptq_out = nnx.jit(lambda m, inp: m(equation, inp))(ptq_einsum, x)
     self.assertEqual(ptq_out.dtype, expected_dtype)
     self.assertTrue(jnp.all(jnp.isfinite(ptq_out)))
