@@ -175,6 +175,20 @@ class ClusterOrchestrator:
           "[trajectory-store] orchestrator built %s",
           self.trajectory_store.to_redacted_config(),
       )
+    # Register OTel observable gauges last so an earlier __init__ failure
+    # (for example, invalid trajectory_store_config) never leaks a callback
+    # onto the global MeterProvider.
+    self._ft_otel_metrics, self._cluster_otel_metrics = (
+        self._init_otel_metrics()
+    )
+
+  def _init_otel_metrics(
+      self,
+  ) -> tuple[
+      otel_metrics.FaultToleranceOtelMetrics, otel_metrics.ClusterOtelMetrics
+  ]:
+    """Registers process-level OTel observable gauges with atomic rollback."""
+
     def _live_ft_metrics() -> Mapping[str, float]:
       # Invoked from OTel's `PeriodicExportingMetricReader` daemon thread
       # concurrently with the orchestrator asyncio event loop.
@@ -190,9 +204,25 @@ class ClusterOrchestrator:
           "ft/rollout/evicted_release_skips_total": 0.0,
       }
 
-    self._ft_otel_metrics = otel_metrics.FaultToleranceOtelMetrics(
-        _live_ft_metrics
-    )
+    def _live_worker_chips() -> list[otel_metrics.WorkerChipReading]:
+      return [
+          (
+              info.roles,
+              status.value,
+              info.resources.get(datatypes.ALLOCATED_CHIPS_METADATA_KEY),
+          )
+          for info, _, status in self.registry.targets_with_status(
+              statuses=None
+          )
+      ]
+
+    ft_metrics = otel_metrics.FaultToleranceOtelMetrics(_live_ft_metrics)
+    try:
+      cluster_metrics = otel_metrics.ClusterOtelMetrics(_live_worker_chips)
+    except BaseException:
+      ft_metrics.close()
+      raise
+    return ft_metrics, cluster_metrics
 
   @property
   def _weight_sync_enabled(self) -> bool:
@@ -366,6 +396,7 @@ class ClusterOrchestrator:
         stack.callback(self.lifecycle_driver.shutdown)
       stack.callback(self.monitor.close)
       stack.callback(self._ft_otel_metrics.close)
+      stack.callback(self._cluster_otel_metrics.close)
     logging.info("Shutdown complete.")
 
   def _create_engine(
@@ -515,6 +546,7 @@ def _teardown_cluster(
         stack.callback(cluster.trajectory_store.close)
       stack.callback(cluster.monitor.close)
       stack.callback(cluster._ft_otel_metrics.close)  # pylint: disable=protected-access
+      stack.callback(cluster._cluster_otel_metrics.close)  # pylint: disable=protected-access
 
 
 @contextlib.contextmanager

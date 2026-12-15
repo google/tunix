@@ -81,9 +81,16 @@ class OtelRegistryTest(absltest.TestCase):
             unit="1",
             description="Rollout.",
         ),
+        otel_registry.InstrumentSpec(
+            name="tunix.cluster.x",
+            kind="gauge",
+            role="cluster",
+            unit="{chip}",
+            description="Cluster.",
+        ),
     )
     grouped = otel_registry.specs_by_role(specs)
-    self.assertEqual(list(grouped), ["rollout", "trainer"])
+    self.assertEqual(list(grouped), ["cluster", "rollout", "trainer"])
 
   def test_dashboard_url_formats_filtered_and_unfiltered_links(self):
     self.assertEqual(

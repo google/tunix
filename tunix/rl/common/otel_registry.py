@@ -31,6 +31,7 @@ import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
 Role = Literal[
+    "cluster",
     "rollout",
     "trainer",
     "fault_tolerance",
@@ -155,6 +156,7 @@ DEFAULT_AGGREGATIONS: Mapping[Kind, tuple[tuple[Aligner, Reducer], ...]] = {
 }
 
 ROLE_TITLES: Mapping[Role, str] = {
+    "cluster": "Cluster Capacity",
     "rollout": "Rollout Worker",
     "trainer": "Trainer Worker",
     "fault_tolerance": "Fault Tolerance",
@@ -856,5 +858,20 @@ TRAJ_STORE_BYTES_WRITTEN_TOTAL_SPEC = register(
         group_by=("backend", "record_type"),
         y_label="bytes/s",
         plot_type="STACKED_AREA",
+    )
+)
+CLUSTER_ALLOCATED_CHIPS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.cluster.allocated_chips",
+        kind="gauge",
+        role="cluster",
+        unit="{chip}",
+        description=(
+            "Live Orchestrator-managed physical accelerator chips by canonical"
+            " compute role (plus deduplicated 'all') and post-bring-up"
+            " admission status."
+        ),
+        group_by=("role", "status"),
+        y_label="chips",
     )
 )
