@@ -301,6 +301,93 @@ def _run_worker_process(
   dist.destroy_process_group()
 
 
+def _run_step_metric_accumulator_reduce_process(
+    rank: int,
+    world_size: int,
+    master_port: int,
+    shared_result: dict[str, Any],
+):
+  os.environ["MASTER_ADDR"] = "127.0.0.1"
+  os.environ["MASTER_PORT"] = str(master_port)
+  os.environ["RANK"] = str(rank)
+  os.environ["WORLD_SIZE"] = str(world_size)
+  dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+  try:
+    pg = dist.new_group(ranks=list(range(world_size)), backend="gloo")
+    acc = grpo_loss.StepMetricAccumulator()
+    if rank == 0:
+      out = algorithm_config.PolicyLossOutput(
+          loss_sum=torch.tensor(4.0),
+          denominator=torch.tensor(2.0),
+          metrics={"pg_clipfrac": torch.tensor(1.0)},
+          token_denom=torch.tensor(5.0),
+      )
+      aux = grpo_loss._AuxMetricStats(
+          valid_token_count=torch.tensor(4.0),
+          valid_token_sums={"rollout_corr/logp_diff_mean": torch.tensor(2.0)},
+          active_seq_count=torch.tensor(2.0),
+          active_seq_sums={"rollout_corr/seq_kl_mean": torch.tensor(0.6)},
+          max_metrics={"rollout_corr/is_weight_max": torch.tensor(2.5)},
+          min_metrics={
+              "rollout_corr/is_weight_min": torch.tensor(0.45),
+              "empty_min": torch.tensor(float("inf")),
+          },
+          pearson_blocks={
+              "rollout_corr/probs_pearson_corr": torch.tensor(
+                  (3.0, 0.999001, 0.999002, 1.2e-11, 2.0e-11, 1.8e-11),
+                  dtype=torch.float64,
+              )
+          },
+      )
+      acc.add(
+          out,
+          entropy_sum=torch.tensor(3.0),
+          entropy_denom=torch.tensor(2.0),
+          aux_stats=aux,
+      )
+    else:
+      out = algorithm_config.PolicyLossOutput(
+          loss_sum=torch.tensor(6.0),
+          denominator=torch.tensor(3.0),
+          metrics={"pg_clipfrac": torch.tensor(3.0)},
+          token_denom=torch.tensor(3.0),
+      )
+      aux = grpo_loss._AuxMetricStats(
+          valid_token_count=torch.tensor(6.0),
+          valid_token_sums={"rollout_corr/logp_diff_mean": torch.tensor(8.0)},
+          active_seq_count=torch.tensor(3.0),
+          active_seq_sums={"rollout_corr/seq_kl_mean": torch.tensor(1.4)},
+          max_metrics={"rollout_corr/is_weight_max": torch.tensor(1.5)},
+          min_metrics={
+              "rollout_corr/is_weight_min": torch.tensor(float("inf")),
+              "empty_min": torch.tensor(float("inf")),
+          },
+          pearson_blocks={
+              "rollout_corr/probs_pearson_corr": torch.tensor(
+                  (5.0, 0.999004, 0.999005, -0.5e-11, 3.0e-11, 2.5e-11),
+                  dtype=torch.float64,
+              )
+          },
+      )
+      acc.add(
+          out,
+          entropy_sum=torch.tensor(7.0),
+          entropy_denom=torch.tensor(3.0),
+          aux_stats=aux,
+      )
+
+    loss_sum, denom, metrics = acc.reduce(
+        device=torch.device("cpu"), dp_group=cast(dist.ProcessGroup, pg)
+    )
+    shared_result[f"rank_{rank}"] = {
+        "loss_sum": loss_sum,
+        "denom": denom,
+        "metrics": metrics,
+    }
+  finally:
+    dist.destroy_process_group()
+
+
 def _run_checkpoint_worker_process(
     rank: int,
     world_size: int,
@@ -1135,12 +1222,15 @@ class TorchTitanWorkerTest(absltest.TestCase):
     self.assertIn("grad_norm", metrics)
     self.assertIn("learning_rate", metrics)
 
+    self.assertIn("entropy", metrics)
+
     # Parity with 1-rank reference
     ref_metrics = shared_result["ref_metrics"]
     self.assertAlmostEqual(metrics["loss"], ref_metrics["loss"], places=4)
     self.assertAlmostEqual(
         metrics["grad_norm"], ref_metrics["grad_norm"], places=4
     )
+    self.assertAlmostEqual(metrics["entropy"], ref_metrics["entropy"], places=3)
 
     # 2-rank FSDP2 MixedPrecisionPolicy casts embeddings/RMSNorm to bf16 while
     # 1-rank torch.autocast keeps them fp32 (~1.2e-4 logp delta on bf16).
@@ -2714,6 +2804,231 @@ class TorchTitanWorkerTest(absltest.TestCase):
           temperature=1.0,
           prompt_mask=token_mask[:, :3],
           completion_mask=np.ones((2, 1), dtype=np.bool_),
+      )
+
+  def test_custom_policy_loss_scalar_metrics_and_non_scalar_rejection(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    algo_cfg = algorithm_config.AlgorithmConfig(
+        beta=0.0, use_rollout_logps=False
+    )
+
+    def _non_scalar_metric_loss(
+        inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+        algo_cfg_arg: algorithm_config.AlgorithmConfig,
+    ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+      del algo_cfg_arg
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-torch.sum(inputs.per_token_logps),
+          denominator=torch.tensor(1.0),
+          metrics={
+              "rollout_corr/probs_pearson_corr": torch.zeros(
+                  (6,), dtype=torch.float32
+              ),
+          },
+      )
+
+    with self.assertRaisesRegex(ValueError, "0D scalar"):
+      engine.configure(algo_cfg, loss_fn=_non_scalar_metric_loss)
+
+    for bad_field in ("loss_sum", "denominator", "token_denom"):
+      with self.subTest(bad_field=bad_field):
+
+        def _non_scalar_field_loss(
+            inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+            algo_cfg_arg: algorithm_config.AlgorithmConfig,
+            field_name: str = bad_field,
+        ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+          del algo_cfg_arg
+          base_loss = -torch.sum(inputs.per_token_logps)
+          loss_sum = (
+              base_loss.unsqueeze(0) if field_name == "loss_sum" else base_loss
+          )
+          denom = (
+              torch.ones((1,))
+              if field_name == "denominator"
+              else torch.tensor(1.0)
+          )
+          tok_d = torch.ones((1,)) if field_name == "token_denom" else None
+          return algorithm_config.PolicyLossOutput(
+              loss_sum=loss_sum, denominator=denom, token_denom=tok_d
+          )
+
+        with self.assertRaisesRegex(ValueError, "0D scalar"):
+          engine.configure(algo_cfg, loss_fn=_non_scalar_field_loss)
+
+    def _custom_scalar_metrics_loss(
+        inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+        algo_cfg_arg: algorithm_config.AlgorithmConfig,
+    ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+      del algo_cfg_arg
+      mask = inputs.completion_mask.to(torch.float32)
+      token_denom = torch.sum(mask)
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-torch.sum(inputs.per_token_logps * mask),
+          denominator=token_denom.clamp(min=1.0),
+          metrics={
+              "rollout_corr/logp_diff_mean": (token_denom * 0.5).detach(),
+              "rollout_corr/probs_pearson_corr": (
+                  (token_denom * 0.25).detach()
+              ),
+              "rollout_corr/is_weight_max": (token_denom * 2.0).detach(),
+          },
+          token_denom=token_denom,
+      )
+
+    engine.configure(algo_cfg, loss_fn=_custom_scalar_metrics_loss, pad_id=0)
+    engine.fwd_bwd(_make_payload(1))
+    _, metrics = engine.update()
+    self.assertAlmostEqual(metrics["rollout_corr/logp_diff_mean"], 0.5)
+    self.assertAlmostEqual(metrics["rollout_corr/probs_pearson_corr"], 0.25)
+    self.assertAlmostEqual(metrics["rollout_corr/is_weight_max"], 2.0)
+
+  def test_custom_policy_loss_drgrpo_and_token_mean_entropy(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+
+    # Amplify output logits so unequal-length completion tokens have distinct
+    # entropies (setUp initializes RMSNorm and lm_head weights with std=0.02).
+    with torch.no_grad():
+      for name, param in engine.model.named_parameters():
+        if name.endswith("norm.weight"):
+          param.fill_(1.0)
+        elif name.endswith("lm_head.weight"):
+          param.mul_(10.0)
+
+    def _custom_loss(
+        inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+        algo_cfg: algorithm_config.AlgorithmConfig,
+    ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+      del algo_cfg
+      mask = inputs.completion_mask.to(torch.float32)
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-torch.sum(inputs.per_token_logps * mask),
+          denominator=torch.sum(mask).clamp(min=1.0),
+      )
+
+    # Unequal-length completions distinguish token-mean from
+    # sequence-mean-token-mean entropy.
+    unequal_payload = datatypes.RLTrainerPayload(
+        prompt_ids=np.array([[10, 11, 12], [13, 14, 15]], dtype=np.int32),
+        prompt_mask=np.ones((2, 3), dtype=np.int32),
+        completion_ids=np.array(
+            [[20, 21, 22, 23], [24, 0, 0, 0]], dtype=np.int32
+        ),
+        completion_mask=np.array(
+            [[1, 1, 1, 1], [1, 0, 0, 0]], dtype=np.int32
+        ),
+        advantages=np.array([1.0, -1.0], dtype=np.float32),
+    )
+
+    def _expected_entropies() -> tuple[float, float]:
+      with torch.no_grad():
+        _, token_ent = engine._compute_completion_logps(
+            prompt_ids=unequal_payload.prompt_ids,
+            prompt_mask=unequal_payload.prompt_mask,
+            completion_ids=unequal_payload.completion_ids,
+            pad_id=0,
+            temperature=1.0,
+            total_length=None,
+            completion_mask=unequal_payload.completion_mask,
+            compute_entropy=True,
+        )
+      assert token_ent is not None
+      mask_t = torch.tensor(
+          unequal_payload.completion_mask, dtype=torch.float32
+      )
+      expected_tok = float(
+          (torch.sum(token_ent * mask_t) / torch.sum(mask_t)).item()
+      )
+      seq_means = torch.sum(token_ent * mask_t, dim=-1) / torch.sum(
+          mask_t, dim=-1
+      )
+      expected_seq = float(torch.mean(seq_means).item())
+      return expected_tok, expected_seq
+
+    expected_tok_mean, expected_seq_mean = _expected_entropies()
+    self.assertGreater(abs(expected_tok_mean - expected_seq_mean), 1e-4)
+
+    dr_cfg = algorithm_config.DrGRPOConfig()
+    engine.configure(dr_cfg, loss_fn=_custom_loss, pad_id=0)
+    engine.fwd_bwd(unequal_payload)
+    _, dr_metrics = engine.update()
+    self.assertAlmostEqual(dr_metrics["entropy"], expected_seq_mean, places=5)
+
+    expected_tok_mean_2, expected_seq_mean_2 = _expected_entropies()
+    self.assertGreater(abs(expected_tok_mean_2 - expected_seq_mean_2), 1e-4)
+
+    tok_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo", loss_agg_mode="token-mean"
+    )
+    engine.configure(tok_cfg, loss_fn="grpo", pad_id=0)
+    engine.fwd_bwd(unequal_payload)
+    _, tok_metrics = engine.update()
+    self.assertAlmostEqual(
+        tok_metrics["entropy"], expected_tok_mean_2, places=5
+    )
+
+  def test_multiprocess_step_metric_accumulator_reduce_parity(self):
+    world_size = 2
+    master_port = portpicker.pick_unused_port()
+    with mp.Manager() as manager:  # pyrefly: ignore[missing-attribute]
+      managed_result = manager.dict()
+      mp.spawn(
+          _run_step_metric_accumulator_reduce_process,
+          args=(world_size, master_port, managed_result),
+          nprocs=world_size,
+          join=True,
+      )
+      res0 = dict(managed_result["rank_0"])
+      res1 = dict(managed_result["rank_1"])
+
+    for res in (res0, res1):
+      self.assertAlmostEqual(res["loss_sum"], 10.0)
+      self.assertAlmostEqual(res["denom"], 5.0)
+      m = res["metrics"]
+      self.assertAlmostEqual(m["pg_clipfrac"], 4.0 / 8.0)
+      self.assertAlmostEqual(m["rollout_corr/logp_diff_mean"], 10.0 / 10.0)
+      self.assertAlmostEqual(m["rollout_corr/seq_kl_mean"], 2.0 / 5.0)
+      self.assertAlmostEqual(m["rollout_corr/is_weight_max"], 2.5)
+      self.assertAlmostEqual(m["rollout_corr/is_weight_min"], 0.45)
+      self.assertEqual(m["empty_min"], 0.0)
+      self.assertAlmostEqual(m["entropy"], 10.0 / 5.0)
+      expected_pearson = grpo_loss._finalize_pearson_from_block(
+          grpo_loss._merge_pearson_blocks(
+              np.array(
+                  [
+                      (3.0, 0.999001, 0.999002, 1.2e-11, 2.0e-11, 1.8e-11),
+                      (5.0, 0.999004, 0.999005, -0.5e-11, 3.0e-11, 2.5e-11),
+                  ],
+                  dtype=np.float64,
+              )
+          )
+      )
+      self.assertAlmostEqual(
+          m["rollout_corr/probs_pearson_corr"], expected_pearson, places=10
       )
 
 
