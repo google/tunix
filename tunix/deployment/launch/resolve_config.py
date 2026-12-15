@@ -1070,6 +1070,32 @@ def _validate_k8s_worker_jobsets(
     )
 
 
+def _validate_trainer_hosts(hp: cli_config.HyperParameters) -> None:
+  """Checks `cluster_config.trainer_hosts`.
+
+  Args:
+    hp: Loaded configuration.
+
+  Raises:
+    ValueError: If `trainer_hosts` is not an int >= 1, or is != 1 outside
+      `cluster_config.target: external`.
+  """
+  cluster = hp.config_mapping("cluster_config")
+  hosts = cluster["trainer_hosts"]
+  if isinstance(hosts, bool) or not isinstance(hosts, int) or hosts < 1:
+    raise ValueError(
+        f"cluster_config.trainer_hosts must be an int >= 1, got {hosts!r}."
+    )
+  target = cluster["target"]
+  if target != "external" and hosts != 1:
+    raise ValueError(
+        f"cluster_config.target={target} currently runs one trainer host"
+        " (local.sh and k8s.sh do not wire multi-host trainers yet);"
+        " cluster_config.trainer_hosts > 1 is only supported on"
+        f" cluster_config.target=external, got {hosts}."
+    )
+
+
 def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
   """Checks `cluster_config.{rollout_replicas,min_rollout_replicas}`.
 
@@ -1384,6 +1410,7 @@ _FORBIDDEN_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
     ),
     "TUNIX_WORKER_PORT": "launcher-managed worker identity",
     "TUNIX_ROLLOUT_REPLICA": "launcher-managed worker identity",
+    "TUNIX_TRAINER_HOST_IDX": "launcher-managed worker identity",
 })
 _SANDBOX_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
     "ORCHESTRATOR_ID": (
@@ -1454,13 +1481,6 @@ def role_env(
 def _validate_role_env(hp: cli_config.HyperParameters) -> None:
   """Checks `cluster_config.roles.<role>.env` names and active roles."""
   parsed = role_env(hp)
-  cluster = hp.config_mapping("cluster_config")
-  if cluster["target"] == "external" and any(parsed.values()):
-    raise ValueError(
-        "cluster_config.roles.<role>.env is set, but"
-        " cluster_config.target=external"
-        " runs the processes outside local.sh and k8s.sh, which apply it."
-    )
   if (
       parsed["inference"]
       and not hp.config_mapping("cluster_config")["run_inference_node"]
@@ -1815,6 +1835,7 @@ def _validate_dist_invariants(
   _validate_k8s_jax_cache_gcs(hp)
   _validate_k8s_scalars(hp)
   _validate_k8s_worker_jobsets(hp, cluster_targets)
+  _validate_trainer_hosts(hp)
   _validate_rollout_replicas(hp)
   _validate_role_env(hp)
   _reject_unimplemented_settings(hp)

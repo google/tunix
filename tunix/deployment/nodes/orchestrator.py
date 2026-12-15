@@ -551,6 +551,8 @@ def required_workers(
 ) -> dict[datatypes.Role | str, int]:
   """Returns the minimum number of workers per role to wait for at startup.
 
+  The actor count is `cluster_config.trainer_hosts` (one on `target: local` and
+  `target: k8s`).
   The rollout count is `cluster_config.min_rollout_replicas` when set, or
   `cluster_config.rollout_replicas` otherwise (one on `target: local`). Any
   remaining rollout replicas register in the background after startup begins.
@@ -571,7 +573,7 @@ def required_workers(
   if hp.config["run_mode"] == "eval":
     num_actors = num_references = 0
   else:
-    num_actors = 1
+    num_actors = int(cluster["trainer_hosts"])
     num_references = 1 if beta != 0.0 else 0
   return {
       datatypes.Role.ACTOR: num_actors,

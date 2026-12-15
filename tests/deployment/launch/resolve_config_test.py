@@ -328,6 +328,38 @@ weight_sync_config:
               ["cluster_config.target=external", *overrides]
           )
 
+  def test_trainer_hosts(self):
+    k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
+    external = (
+        "cluster_config.target=external",
+        "cluster_config.artifact_root=/artifacts/run",
+    )
+
+    def hosts(*overrides: str) -> object:
+      cluster = resolve_config.initialize(list(overrides)).config_mapping(
+          "cluster_config"
+      )
+      return cluster["trainer_hosts"]
+
+    self.assertEqual(hosts(), 1)
+    self.assertEqual(hosts(*k8s), 1)
+    self.assertEqual(hosts(*external, "cluster_config.trainer_hosts=4"), 4)
+    # `local.sh` and `k8s.sh` currently run one trainer host.
+    for target_name, target_overrides in (("local", ()), ("k8s", k8s)):
+      with self.subTest(target=target_name):
+        with self.assertRaisesRegex(
+            ValueError,
+            f"cluster_config.target={target_name}.*"
+            "cluster_config.target=external, got 2",
+        ):
+          hosts(*target_overrides, "cluster_config.trainer_hosts=2")
+    for value in ("0", "-1", "1.5", "two", "true"):
+      with self.subTest(value=value):
+        with self.assertRaisesRegex(
+            ValueError, "cluster_config.trainer_hosts must be an int >= 1"
+        ):
+          hosts(*external, f"cluster_config.trainer_hosts={value}")
+
   def test_rollout_replicas(self):
     k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
     external = (
@@ -2361,13 +2393,20 @@ weight_sync_config:
           "agentic_grpo_config.beta=0.0",
           "cluster_config.roles.inference.env.FOO=x",
       ])
-    with self.assertRaisesRegex(
-        ValueError, "target=external runs the processes"
-    ):
+    ext_hp = resolve_config.initialize([
+        "cluster_config.target=external",
+        "cluster_config.artifact_root=/artifacts/run",
+        f"{trainer}.FOO=x",
+    ])
+    self.assertEqual(
+        resolve_config.role_env(ext_hp)["trainer"],
+        {"FOO": "x"},
+    )
+    with self.assertRaisesRegex(ValueError, "launcher-managed worker identity"):
       resolve_config.initialize([
           "cluster_config.target=external",
           "cluster_config.artifact_root=/artifacts/run",
-          f"{trainer}.FOO=x",
+          f"{trainer}.TUNIX_TRAINER_HOST_IDX='0'",
       ])
 
   def test_role_env_rejects_credentials(self):

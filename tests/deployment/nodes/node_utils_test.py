@@ -446,6 +446,60 @@ class WorkerIdAndPortTest(absltest.TestCase):
     with mock.patch.dict(os.environ, {replica_env: "3"}):
       self.assertEqual(node_utils.rollout_replica_index(multi_hp), 3)
 
+  def test_trainer_host_worker_id_and_shared_run_name(self):
+    host_env = node_utils.TRAINER_HOST_IDX_ENV
+    k8s_hp = resolve_config.initialize([
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.trainer_id=my-train",
+        "agentic_grpo_config.beta=0.0",
+    ])
+    ext_hp = resolve_config.initialize(
+        [*_EXTERNAL, "cluster_config.trainer_hosts=4"]
+    )
+    env_without_host = {k: v for k, v in os.environ.items() if k != host_env}
+    with mock.patch.dict(os.environ, env_without_host, clear=True):
+      self.assertEqual(node_utils.trainer_host_index(k8s_hp), 0)
+      self.assertEqual(
+          node_utils.worker_id(k8s_hp, "trainer", "trainer-0"), "my-train"
+      )
+      self.assertEqual(
+          node_utils.trainer_run_name(k8s_hp, "trainer-0"), "my-train"
+      )
+    with mock.patch.dict(os.environ, {host_env: "1"}):
+      self.assertEqual(node_utils.trainer_host_index(ext_hp), 1)
+      self.assertEqual(
+          node_utils.worker_id(ext_hp, "trainer", "trainer-0"), "trainer-1"
+      )
+      self.assertEqual(
+          node_utils.trainer_run_name(ext_hp, "trainer-0"), "trainer-0"
+      )
+    with mock.patch.dict(os.environ, {host_env: "4"}):
+      with self.assertRaisesRegex(
+          ValueError, "out of range for cluster_config.trainer_hosts=4"
+      ):
+        node_utils.worker_id(ext_hp, "trainer", "trainer-0")
+    for bad_idx in ("", "x", "-1", "+1", " 0"):
+      with self.subTest(bad_idx=bad_idx):
+        with mock.patch.dict(os.environ, {host_env: bad_idx}):
+          with self.assertRaisesRegex(
+              ValueError, f"{host_env} must be a non-negative integer"
+          ):
+            node_utils.worker_id(ext_hp, "trainer", "trainer-0")
+    with mock.patch.dict(os.environ, env_without_host, clear=True):
+      with self.assertRaisesRegex(ValueError, f"{host_env} must be set"):
+        node_utils.worker_id(ext_hp, "trainer", "trainer-0")
+
+    single_hp = resolve_config.initialize(list(_EXTERNAL))
+    with mock.patch.dict(os.environ, {host_env: "0"}):
+      self.assertEqual(
+          node_utils.worker_id(single_hp, "trainer", "trainer-0"), "trainer-0"
+      )
+    with mock.patch.dict(os.environ, {host_env: "1"}):
+      with self.assertRaisesRegex(
+          ValueError, "out of range for cluster_config.trainer_hosts=1"
+      ):
+        node_utils.worker_id(single_hp, "trainer", "trainer-0")
+
   def test_service_port_reads_role_port(self):
     port_env = node_utils.WORKER_PORT_ENV
     env = {k: v for k, v in os.environ.items() if k != port_env}

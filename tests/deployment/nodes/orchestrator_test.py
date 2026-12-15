@@ -790,6 +790,34 @@ class BuildersTest(parameterized.TestCase):
             {role.ACTOR: 1, role.ROLLOUT: 3, role.REFERENCE: 0},
         )
 
+  def test_required_workers_waits_for_every_trainer_host(self):
+    role = datatypes.Role
+    external = (
+        "cluster_config.target=external",
+        "cluster_config.artifact_root=/artifacts/run",
+    )
+    hp = _config(
+        *external,
+        "agentic_grpo_config.beta=0.0",
+        "cluster_config.trainer_hosts=2",
+        "cluster_config.rollout_replicas=3",
+    )
+    self.assertEqual(
+        orchestrator.required_workers(hp),
+        {role.ACTOR: 2, role.ROLLOUT: 3, role.REFERENCE: 0},
+    )
+    eval_hp = _config(
+        *external,
+        "run_mode=eval",
+        "agentic_grpo_config.beta=0.0",
+        "cluster_config.trainer_hosts=2",
+        "cluster_config.rollout_replicas=3",
+    )
+    self.assertEqual(
+        orchestrator.required_workers(eval_hp),
+        {role.ACTOR: 0, role.ROLLOUT: 3, role.REFERENCE: 0},
+    )
+
   def test_required_workers_uses_min_rollout_replicas_when_set(self):
     role = datatypes.Role
     for target_overrides in (

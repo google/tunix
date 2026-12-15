@@ -572,6 +572,13 @@ cluster_config:
   # `agentic_grpo_config.beta > 0`. Set false to use a reference worker started
   # separately; it registers with the orchestrator through discovery.
   run_inference_node: null
+  # Trainer hosts in a multi-host McJAX slice: 1 for single-host or Pathways
+  # trainers. `target: local` and `target: k8s` require 1 (`local.sh` and
+  # `k8s.sh` currently run one trainer host); `trainer_hosts > 1` is only
+  # supported on `target: external`. With more than one, each trainer host
+  # reads its 0-based index from the `TUNIX_TRAINER_HOST_IDX` environment
+  # variable.
+  trainer_hosts: 1
   # Rollout workers in the cluster: `k8s.sh` deploys this many, and an external
   # launcher starts this many. `target: local` requires 1 (`local.sh` starts
   # one). With more than one, each rollout reads its 0-based index from the
@@ -590,9 +597,9 @@ cluster_config:
   #   (trainer, rollout, or inference) listens on the port in the
   #   `TUNIX_WORKER_PORT` environment variable instead; the launcher assigns
   #   one to each worker.
-  # - `env`: extra `KEY: "VALUE"` string environment variables (`local.sh` and
-  #   `k8s.sh`, applied after launcher defaults so `LIBTPU_INIT_ARGS` replaces
-  #   `local.sh`'s chip-bounds flags; rejected on `target: external`). Rejects
+  # - `env`: extra `KEY: "VALUE"` string environment variables (`local.sh`,
+  #   `k8s.sh`, or an external launcher, applied after launcher defaults so
+  #   `LIBTPU_INIT_ARGS` replaces `local.sh`'s chip-bounds flags). Rejects
   #   credentials (`TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `CREDENTIALS`,
   #   `KEY`, and `_*` suffixes; nodes log the resolved config), config-backed
   #   and launcher-managed vars (library/cache/device/sandbox/`OTEL_*`), and
