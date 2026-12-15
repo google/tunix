@@ -1306,6 +1306,12 @@ class HostLocalRolloutConfigTest(parameterized.TestCase):
               "host_local_rollout={device_order: ici_ring}",
               rl_engine_lib.HostLocalRolloutConfig(device_order="ici_ring"),
           ),
+          (
+              "host_local_rollout={prompt_sharding: length_balanced}",
+              rl_engine_lib.HostLocalRolloutConfig(
+                  prompt_sharding="length_balanced"
+              ),
+          ),
           ("host_local_rollout={}", rl_engine_lib.HostLocalRolloutConfig()),
           ("host_local_rollout=null", None),
       ),
