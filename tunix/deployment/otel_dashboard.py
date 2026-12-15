@@ -17,7 +17,8 @@ r"""Renders a Cloud Monitoring dashboard from registered RL OTel metrics.
 All streaming instruments are declared once in `common/otel_registry.py`
 (`deps = []`, pure Python stdlib so OSS and Blaze launchers never import JAX
 or compiled worker extensions). This module reads that registry, groups charts
-automatically by `role`, and appends a Cloud Logging `logsPanel` for
+automatically by 3-Breakdown bottleneck factor (Factors 1-3, with uncategorized
+roles grouped below by `role`), and appends a Cloud Logging `logsPanel` for
 `tunix.lineage.*`, `tunix.event.*`, and `tunix.step.commit` event logs. Adding
 a new spec to `otel_registry.py` automatically adds it to the dashboard and
 updates `labels["tunix_dashboard_rev"]`, so `--ensure` refreshes the shared
@@ -137,6 +138,21 @@ def charts_by_role(
     for spec in role_specs:
       role_charts.extend(charts_from_spec(spec))
     sections.append((otel_registry.role_title(role), tuple(role_charts)))
+  return tuple(sections)
+
+
+def charts_by_section(
+    specs: Sequence[otel_registry.InstrumentSpec] | None = None,
+) -> tuple[tuple[str, tuple[Chart, ...]], ...]:
+  """Builds `(section_title, charts)` sections by factor, then fallback role."""
+  sections: list[tuple[str, tuple[Chart, ...]]] = []
+  for section, section_specs in otel_registry.specs_by_section(specs).items():
+    section_charts: list[Chart] = []
+    for spec in section_specs:
+      section_charts.extend(charts_from_spec(spec))
+    sections.append(
+        (otel_registry.section_title(section), tuple(section_charts))
+    )
   return tuple(sections)
 
 
@@ -282,7 +298,7 @@ def render_dashboard(
   """Renders the dashboard as a Cloud Monitoring `Dashboard` JSON object."""
   tiles: list[JsonObject] = []
   y = 0
-  for section_title, charts in charts_by_role(specs):
+  for section_title, charts in charts_by_section(specs):
     y = _append_section_tiles(
         tiles,
         y=y,
@@ -331,7 +347,7 @@ def render_dashboard(
 _GCLOUD_TIMEOUT_S = 30.0
 
 
-def _run_gcloud(
+def run_gcloud(
     args: Sequence[str],
     *,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]],
@@ -356,7 +372,7 @@ def _run_gcloud(
   return result.stdout.strip()
 
 
-def _resolve_project(
+def resolve_project(
     project: str | None,
     *,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]],
@@ -366,7 +382,7 @@ def _resolve_project(
       "GOOGLE_CLOUD_PROJECT", ""
   ).strip()
   if not candidate:
-    raw = _run_gcloud(["config", "get-value", "project"], run_cmd=run_cmd)
+    raw = run_gcloud(["config", "get-value", "project"], run_cmd=run_cmd)
     candidate = "" if raw == "(unset)" else raw
   if not candidate:
     raise RuntimeError(
@@ -399,7 +415,7 @@ def _apply_dashboard_config(
     ) as tmp:
       json.dump(payload, tmp, indent=2)
       tmp_path = tmp.name
-    raw = _run_gcloud(
+    raw = run_gcloud(
         [
             *gcloud_subcmd,
             f"--project={project}",
@@ -471,7 +487,7 @@ def ensure_dashboard(
     `(dashboard_id, resolved_project, action)` where `action` is `"created"`,
     `"reused"`, or `"updated"`.
   """
-  resolved_project = _resolve_project(project, run_cmd=run_cmd)
+  resolved_project = resolve_project(project, run_cmd=run_cmd)
   desired = render_dashboard(
       display_name=display_name,
       run_id=None,
@@ -485,7 +501,7 @@ def ensure_dashboard(
       f"--project={resolved_project}",
       "--format=json",
   ]
-  listed = json.loads(_run_gcloud(list_args, run_cmd=run_cmd) or "[]")
+  listed = json.loads(run_gcloud(list_args, run_cmd=run_cmd) or "[]")
   found = _find_owned_dashboard(listed, display_name)
   if found is None:
     created = _apply_dashboard_config(

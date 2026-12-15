@@ -18,15 +18,15 @@ Every streaming instrument is declared once here as an `InstrumentSpec` (with
 `deps = []` under the lazy-export package `tunix.rl.common`, so OSS and
 Blaze launchers never pull in JAX or compiled worker extensions). Producer
 modules build their OpenTelemetry meters from these specs, and
-`otel_dashboard.py` reads the same registry and groups charts by `role` with
-no edits to dashboard code when new specs are added.
+`otel_dashboard.py` reads the same registry and groups charts by performance
+`category` with no edits to dashboard code when new specs are added.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import dataclasses
-from typing import Literal, get_args
+from typing import Literal, cast, get_args
 import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
@@ -39,6 +39,12 @@ Role = Literal[
     "orchestrator",
     "traj_store",
 ]
+Category = Literal[
+    "duty_cycle",
+    "goodput",
+    "compute_efficiency",
+]
+Section = Category | Role
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
     "REDUCE_SUM",
@@ -165,6 +171,29 @@ ROLE_TITLES: Mapping[Role, str] = {
     "traj_store": "Trajectory Store",
 }
 
+# Canonical 3-Breakdown North Star bottleneck factors:
+# Effective trained tokens / chip-hour =
+#   Factor 1 (Chip Duty Cycle) * Factor 2 (Token Goodput)
+#   * Factor 3 (Active Compute Efficiency) * Peak Roofline Speed.
+# Specs whose `effective_category` is None render below these three sections
+# grouped by their native `role` (`ROLE_TITLES` order).
+CATEGORY_TITLES: Mapping[Category, str] = {
+    "duty_cycle": "Factor 1: Chip Duty Cycle (Wait, Pipeline & Cluster)",
+    "goodput": "Factor 2: Token Goodput (Rollout Output & Waste)",
+    "compute_efficiency": (
+        "Factor 3: Active Compute Efficiency (MFU / MBU / KV Cache)"
+    ),
+}
+
+_DEFAULT_CATEGORY_BY_ROLE: Mapping[Role, Category] = {
+    "cluster": "duty_cycle",
+    "rollout": "duty_cycle",
+    "trainer": "duty_cycle",
+    "fault_tolerance": "duty_cycle",
+    "weight_sync": "duty_cycle",
+    "orchestrator": "duty_cycle",
+}
+
 
 def dashboard_url(
     *,
@@ -194,7 +223,8 @@ class InstrumentSpec:
     name: OpenTelemetry instrument name (for example
       `"tunix.worker.execution_sec"`).
     kind: Instrument kind (`"counter"`, `"histogram"`, or `"gauge"`).
-    role: Logical role section for automatic dashboard grouping.
+    role: Emitting component; selects the default `category` when `category` is
+      unset.
     unit: OpenTelemetry unit string (for example `"s"`, `"{token}"`, `"1"`).
     description: Instrument description passed to the OpenTelemetry meter.
     group_by: Bounded attribute names to group by on the dashboard (without the
@@ -204,6 +234,10 @@ class InstrumentSpec:
       `"STACKED_BAR"`).
     aggregations: Sequence of `(aligner, reducer)` pairs to render as charts;
       empty tuple uses `DEFAULT_AGGREGATIONS[kind]`.
+    category: Optional 3-Breakdown bottleneck factor (`"duty_cycle"`,
+      `"goodput"`, or `"compute_efficiency"`); defaults by `role` for core RL
+      roles, or `None` so uncategorized roles (such as `traj_store` or external
+      `env`) stay grouped by `role`.
   """
 
   name: str
@@ -215,8 +249,14 @@ class InstrumentSpec:
   y_label: str = ""
   plot_type: PlotType = "LINE"
   aggregations: tuple[tuple[Aligner, Reducer], ...] = ()
+  category: Category | None = None
 
   def __post_init__(self) -> None:
+    if self.category is not None and self.category not in CATEGORY_TITLES:
+      raise ValueError(
+          f"{self.name}: invalid category {self.category!r}; expected one of"
+          f" {tuple(CATEGORY_TITLES)}."
+      )
     for label in self.group_by:
       clean = label.removeprefix("metric.label.")
       if clean in ("worker_id", "tunix_worker_id"):
@@ -241,6 +281,15 @@ class InstrumentSpec:
   def effective_aggregations(self) -> tuple[tuple[Aligner, Reducer], ...]:
     """Returns explicit aggregations or kind-based defaults."""
     return self.aggregations or DEFAULT_AGGREGATIONS[self.kind]
+
+  @property
+  def effective_category(self) -> Category | None:
+    """Returns explicit `category`, role default, or None for role fallback."""
+    if self.category is not None:
+      return self.category
+    # Roles outside the 3 bottleneck factors (e.g., `traj_store` or external
+    # `env`) intentionally return None so they group under their native `role`.
+    return _DEFAULT_CATEGORY_BY_ROLE.get(self.role)
 
 
 _REGISTRY: dict[str, InstrumentSpec] = {}
@@ -270,6 +319,34 @@ def specs_by_role(
   for spec in items:
     grouped.setdefault(spec.role, []).append(spec)
   return {role: tuple(grouped[role]) for role in ROLE_TITLES if role in grouped}
+
+
+def section_title(section: Section) -> str:
+  """Returns the display header for a bottleneck category or fallback role."""
+  if section in CATEGORY_TITLES:
+    return CATEGORY_TITLES[cast(Category, section)]
+  return ROLE_TITLES[cast(Role, section)]
+
+
+def specs_by_section(
+    specs: Sequence[InstrumentSpec] | None = None,
+) -> dict[Section, tuple[InstrumentSpec, ...]]:
+  """Groups `specs` by bottleneck category, then uncategorized specs by role."""
+  items = tuple(_REGISTRY.values()) if specs is None else tuple(specs)
+  by_cat: dict[Category, list[InstrumentSpec]] = {}
+  by_role: dict[Role, list[InstrumentSpec]] = {}
+  for spec in items:
+    if (cat := spec.effective_category) is not None:
+      by_cat.setdefault(cat, []).append(spec)
+    else:
+      by_role.setdefault(spec.role, []).append(spec)
+  sections: dict[Section, tuple[InstrumentSpec, ...]] = {
+      cat: tuple(by_cat[cat]) for cat in CATEGORY_TITLES if cat in by_cat
+  }
+  for role in ROLE_TITLES:
+    if role in by_role:
+      sections[role] = tuple(by_role[role])
+  return sections
 
 
 # Registered streaming worker instruments (single source of truth for both
@@ -308,6 +385,7 @@ TRAINER_TOKENS_PROCESSED_SPEC = register(
         group_by=("token_type",),
         y_label="tokens/s",
         plot_type="STACKED_AREA",
+        category="goodput",
     )
 )
 TRAINER_WEIGHT_SYNC_DURATION_SPEC = register(
@@ -372,6 +450,7 @@ ROLLOUT_TRAJ_COMPLETED_SPEC = register(
         group_by=("status",),
         y_label="trajectories/s",
         plot_type="STACKED_AREA",
+        category="goodput",
     )
 )
 ROLLOUT_TURNS_TOTAL_SPEC = register(
@@ -383,6 +462,7 @@ ROLLOUT_TURNS_TOTAL_SPEC = register(
         description="Total assistant turns generated across trajectories.",
         group_by=("task_name",),
         y_label="turns/s",
+        category="goodput",
     )
 )
 ROLLOUT_PROMPT_TOKENS_SPEC = register(
@@ -394,6 +474,7 @@ ROLLOUT_PROMPT_TOKENS_SPEC = register(
         description="Prompt token count per rollout trajectory.",
         group_by=("task_name",),
         y_label="tokens",
+        category="goodput",
     )
 )
 ROLLOUT_COMPLETION_TOKENS_SPEC = register(
@@ -405,6 +486,7 @@ ROLLOUT_COMPLETION_TOKENS_SPEC = register(
         description="Completion token count per rollout trajectory.",
         group_by=("task_name",),
         y_label="tokens",
+        category="goodput",
     )
 )
 ROLLOUT_EXECUTION_SEC_SPEC = register(
@@ -512,6 +594,7 @@ ROLLOUT_VLLM_REQUESTS_SPEC = register(
         y_label="requests",
         plot_type="STACKED_AREA",
         aggregations=(("ALIGN_MEAN", "REDUCE_SUM"),),
+        category="compute_efficiency",
     )
 )
 ROLLOUT_KV_CACHE_USAGE_SPEC = register(
@@ -527,6 +610,7 @@ ROLLOUT_KV_CACHE_USAGE_SPEC = register(
         ),
         y_label="ratio",
         aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
+        category="compute_efficiency",
     )
 )
 ROLLOUT_DECODE_TOKENS_TOTAL_SPEC = register(
@@ -541,6 +625,7 @@ ROLLOUT_DECODE_TOKENS_TOTAL_SPEC = register(
             " stats are unavailable or the worker is stopped."
         ),
         y_label="tokens/s",
+        category="compute_efficiency",
     )
 )
 ROLLOUT_PREFILL_TOKENS_TOTAL_SPEC = register(
@@ -560,6 +645,7 @@ ROLLOUT_PREFILL_TOKENS_TOTAL_SPEC = register(
         group_by=("source",),
         y_label="tokens/s",
         plot_type="STACKED_AREA",
+        category="compute_efficiency",
     )
 )
 ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC = register(
@@ -574,6 +660,7 @@ ROLLOUT_VLLM_PREEMPTIONS_TOTAL_SPEC = register(
             " vLLM stats are unavailable or the worker is stopped."
         ),
         y_label="preemptions/s",
+        category="compute_efficiency",
     )
 )
 FT_FLEET_WORKERS_SPEC = register(

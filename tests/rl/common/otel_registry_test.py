@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
+
 from absl.testing import absltest
 from tunix.rl.common import otel_registry
 
@@ -50,6 +52,16 @@ class OtelRegistryTest(absltest.TestCase):
           unit="1",
           description="Bad label.",
           group_by=("worker_id",),
+      )
+
+    with self.assertRaisesRegex(ValueError, "invalid category"):
+      otel_registry.InstrumentSpec(
+          name="tunix.test.cat",
+          kind="gauge",
+          role="rollout",
+          unit="1",
+          description="Bad category.",
+          category="unknown",  # type: ignore[arg-type]
       )
 
   def test_register_rejects_duplicate_name(self):
@@ -91,6 +103,111 @@ class OtelRegistryTest(absltest.TestCase):
     )
     grouped = otel_registry.specs_by_role(specs)
     self.assertEqual(list(grouped), ["cluster", "rollout", "trainer"])
+
+  def test_specs_by_section_order_defaults_and_role_fallback(self):
+    self.assertTrue(
+        set(otel_registry.CATEGORY_TITLES).isdisjoint(otel_registry.ROLE_TITLES)
+    )
+    specs = (
+        otel_registry.InstrumentSpec(
+            name="tunix.traj_store.x",
+            kind="gauge",
+            role="traj_store",
+            unit="1",
+            description="Uncategorized role falls back to role section.",
+        ),
+        otel_registry.InstrumentSpec(
+            name="tunix.worker.mfu",
+            kind="gauge",
+            role="rollout",
+            unit="1",
+            description="Explicit compute efficiency.",
+            category="compute_efficiency",
+        ),
+        otel_registry.InstrumentSpec(
+            name="tunix.worker.wait",
+            kind="gauge",
+            role="rollout",
+            unit="s",
+            description="Default rollout duty cycle.",
+        ),
+        otel_registry.InstrumentSpec(
+            name="tunix.cluster.x",
+            kind="gauge",
+            role="cluster",
+            unit="{chip}",
+            description="Default cluster duty cycle.",
+        ),
+    )
+    grouped = otel_registry.specs_by_section(specs)
+    self.assertEqual(
+        list(grouped),
+        ["duty_cycle", "compute_efficiency", "traj_store"],
+    )
+    self.assertEqual(
+        [s.name for s in grouped["duty_cycle"]],
+        ["tunix.worker.wait", "tunix.cluster.x"],
+    )
+    self.assertEqual(
+        [s.name for s in grouped["traj_store"]],
+        ["tunix.traj_store.x"],
+    )
+    self.assertEqual(
+        otel_registry.section_title("duty_cycle"),
+        "Factor 1: Chip Duty Cycle (Wait, Pipeline & Cluster)",
+    )
+    self.assertEqual(
+        otel_registry.section_title("traj_store"),
+        "Trajectory Store",
+    )
+
+  def test_global_registry_maps_all_specs_into_three_factors_and_role_fallback(
+      self,
+  ):
+    grouped = otel_registry.specs_by_section()
+    self.assertEqual(
+        list(grouped),
+        ["duty_cycle", "goodput", "compute_efficiency", "traj_store"],
+    )
+    duty_names = {s.name for s in grouped["duty_cycle"]}
+    self.assertContainsSubset(
+        {"tunix.training.step", "tunix.cluster.allocated_chips"},
+        duty_names,
+    )
+    self.assertEqual(
+        {s.name for s in grouped["goodput"]},
+        {
+            "tunix.worker.trajectories.completed",
+            "tunix.worker.turns.total",
+            "tunix.worker.prompt_tokens",
+            "tunix.worker.completion_tokens",
+            "tunix.trainer.tokens.processed",
+        },
+    )
+    self.assertEqual(
+        {s.name for s in grouped["compute_efficiency"]},
+        {
+            "tunix.worker.kv_cache_usage_ratio",
+            "tunix.worker.decode_tokens.total",
+            "tunix.worker.prefill_tokens.total",
+            "tunix.worker.vllm.requests",
+            "tunix.worker.vllm.preemptions.total",
+        },
+    )
+    self.assertEqual(
+        {s.name for s in grouped["traj_store"]},
+        {s.name for s in otel_registry.specs_by_role()["traj_store"]},
+    )
+    all_by_role = {
+        s.name
+        for s in itertools.chain.from_iterable(
+            otel_registry.specs_by_role().values()
+        )
+    }
+    all_by_sec = {
+        s.name for s in itertools.chain.from_iterable(grouped.values())
+    }
+    self.assertEqual(all_by_sec, all_by_role)
 
   def test_dashboard_url_formats_filtered_and_unfiltered_links(self):
     self.assertEqual(
