@@ -27,6 +27,7 @@ import simple_parsing
 from tunix.trajectory import store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory.explorer.commands import base
+from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.diagnostics import formatting
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.trajectory.explorer.diagnostics import stats
@@ -82,6 +83,10 @@ class ShowCommand(base.BaseCommand):
   ) -> int:
     """Shows the trajectories in `trajectory_id`.
 
+    A trajectory that the store holds only in part is shown as `summary` reads
+    it: up to its last readable step, without status and reward, with a warning
+    on stderr (see `loading.warn_incomplete`).
+
     Args:
       reader: The trajectory store reader backend.
       output_json: Whether to format output as machine-readable JSON.
@@ -98,20 +103,26 @@ class ShowCommand(base.BaseCommand):
           file=sys.stderr,
       )
       return 2
-    try:
-      trajectories = reader.get_trajectories(self.trajectory_id)
-    except store.TrajectoryNotFoundError as error:
+    trajectories = reader.get_trajectories(
+        self.trajectory_id, ignore_missing=True, strict=False
+    )
+    missing = [tid for tid in self.trajectory_id if tid not in trajectories]
+    if missing:
       print(
           "trajectory-explore: error: trajectory not found:"
-          f" {error.trajectory_id}",
+          f" {', '.join(missing)}",
           file=sys.stderr,
       )
       return 1
+    incomplete = [
+        tid for tid, traj in trajectories.items() if traj.is_incomplete
+    ]
     group_summaries = (
-        _group_summaries(reader, trajectories, diagnostics)
+        _group_summaries(reader, trajectories, diagnostics, incomplete)
         if self.show_group
         else None
     )
+    loading.warn_incomplete(incomplete)
     entries = [
         (
             trajectory,
@@ -144,25 +155,28 @@ def _group_summaries(
     reader: store.TrajectoryReader,
     trajectories: Mapping[str, trajectory_lib.Trajectory[trajectory_lib.Step]],
     diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
+    incomplete: list[str],
 ) -> dict[str, _GroupSummaries]:
   """Returns the summaries of the group of each trajectory to show.
 
   Only if a trajectory is in a group (see `stats.group_key`), it lists the
   run's metadata, once, to find the members of the groups, then loads the
-  members that are not shown, with the same strict read as `summary`, and the
-  metrics of each shown trajectory in a group. A trajectory whose metadata is
-  not written yet is left out of its group.
+  members that are not shown with `strict=False`, and the metrics of each shown
+  trajectory in a group. A member whose metadata is not written yet, or that
+  the store no longer holds, is left out of its group.
 
   Args:
     reader: The trajectory store reader backend.
     trajectories: The trajectories to show, by ID.
     diagnostics: The schema diagnostics, which define the groups and summarize
       them.
+    incomplete: Receives the IDs of the members that the store holds only in
+      part.
 
   Returns:
     For each trajectory to show, by ID, the summaries of its group by the
     diagnostics that define it, by `NAMESPACE` (see `stats.group_summaries`).
-    Empty for a trajectory in no group.
+    Empty for a trajectory in no group or missing from the metadata listing.
   """
   keys = {
       trajectory_id: stats.group_key(trajectory, diagnostics)
@@ -179,23 +193,36 @@ def _group_summaries(
       key = stats.group_key(metadata, diagnostics)
       if key in members and metadata.trajectory_id is not None:
         members[key].append(metadata.trajectory_id)
+  # Drop groups where none of the shown trajectories remain in the listing.
+  members = {
+      key: member_ids
+      for key, member_ids in members.items()
+      if any(tid in trajectories and keys[tid] == key for tid in member_ids)
+  }
   unloaded: list[str] = []
   for member_ids in members.values():
     unloaded.extend(m for m in member_ids if m not in trajectories)
   loaded = dict(trajectories)
   if unloaded:
-    loaded.update(reader.get_trajectories(unloaded))
+    members_read = reader.get_trajectories(
+        unloaded, ignore_missing=True, strict=False
+    )
+    incomplete.extend(
+        tid for tid, traj in members_read.items() if traj.is_incomplete
+    )
+    loaded.update(members_read)
   summaries: dict[str, _GroupSummaries] = {
       trajectory_id: {} for trajectory_id in trajectories
   }
   for key, member_ids in members.items():
+    listed = set(member_ids)
     summaries.update(
         stats.group_summaries(
-            [loaded[member] for member in member_ids],
+            [loaded[member] for member in member_ids if member in loaded],
             {
                 trajectory_id: _metrics(reader, trajectory_id)
                 for trajectory_id in trajectories
-                if keys[trajectory_id] == key
+                if keys[trajectory_id] == key and trajectory_id in listed
             },
             diagnostics=diagnostics,
         )
