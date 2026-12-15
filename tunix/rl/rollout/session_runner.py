@@ -97,6 +97,10 @@ class RolloutEpisodeDriver(Protocol):
     ...
 
   @property
+  def route_key(self) -> str:
+    ...
+
+  @property
   def is_done(self) -> bool:
     ...
 

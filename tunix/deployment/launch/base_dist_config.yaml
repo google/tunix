@@ -269,6 +269,45 @@ chat_parser_config:
   # `type: "auto"`, `enable_thinking: true`, and a Qwen3.8 model parser.
   reasoning_effort: null
 
+# In-process OpenAI-compatible HTTP/SSE server hosted by each rollout worker.
+# "disabled" keeps aiohttp and OpenAI serving completely unloaded;
+# "rl_session" runs push-admitted TITO RL sessions (requires
+# `weight_sync_config.in_flight_weight_updates: true` and `runner_name`;
+# `env_class_path`/`agent_class_path` are ignored and `agent_kwargs` /
+# `metadata["agent_config"]` are passed to `runner_factory(**kwargs)`);
+# "stateless_eval" serves unrecorded `/v1/chat/completions` on standalone
+# rollout nodes without an orchestrator or task.
+openai_server_config:
+  mode: "disabled"
+  # Loopback bind ("127.0.0.1") by default so the unauthenticated local HTTP
+  # endpoint is not exposed on external interfaces; set `bind_host: "0.0.0.0"`
+  # and `advertise_host` explicitly for off-host clients.
+  bind_host: "127.0.0.1"
+  # 0 lets the OS pick an ephemeral port (handed in-process to
+  # `AgentSessionRunner` in `rl_session` mode, or logged on startup in
+  # `stateless_eval` mode; set a fixed port such as 8000 for external eval
+  # clients).
+  bind_port: 0
+  advertise_host: null
+  served_model_name: "tunix-policy"
+  # Registered `AgentSessionRunner` name (`SESSION_RUNNER_REGISTRY`); required
+  # when `mode` is "rl_session".
+  runner_name: ""
+  runner_provides_reward: true
+  max_turns: 100
+  # Explicit key in `MODEL_FAMILY_OPENAI_PROFILES`, or null to resolve from
+  # `rollout_model_config` when enabled.
+  model_profile: null
+  allow_dropped_replies: false
+  preserve_reasoning_on_stripping_template: false
+  max_request_bytes: 33554432
+  max_invalid_requests_per_session: 8
+  sse_keepalive_interval_s: 15.0
+  teardown_timeout_s: 30.0
+  parser_thread_pool_size: 8
+  eval_route_ttl_s: 600.0
+  eval_max_pinned_routes: 4096
+
 # Registered names of the task's agent and environment (see `registry_module`).
 # Each task YAML sets them.
 agent_class_path: ""

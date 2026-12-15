@@ -28,6 +28,7 @@ from tunix.rl.infra.worker import staging_buffer as sb_lib
 from tunix.rl.rollout import episode_runner as episode_runner_lib
 from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib
+from tunix.rl.rollout import session_runner
 from tunix.tests.rl import test_utils
 from tunix.trajectory import trajectory as trajectory_lib
 
@@ -1023,14 +1024,17 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
         ),
     )
 
-    with mock.patch.object(
-        manager_lib.episode_runner_lib.rl_collect_engine,
-        "TrajectoryCollectEngine",
-        _FakeInnerCollectEngine,
-    ), mock.patch.object(
-        manager_lib.episode_runner_lib,
-        "_build_prompt",
-        return_value=[1, 2],
+    with (
+        mock.patch.object(
+            manager_lib.episode_runner_lib.rl_collect_engine,
+            "TrajectoryCollectEngine",
+            _FakeInnerCollectEngine,
+        ),
+        mock.patch.object(
+            manager_lib.episode_runner_lib,
+            "_build_prompt",
+            return_value=[1, 2],
+        ),
     ):
       req = datatypes.RolloutRequest(
           prompt="multi-turn q",
@@ -1978,6 +1982,666 @@ class RolloutManagerWeightSyncMetricsTest(unittest.IsolatedAsyncioTestCase):
       with self.subTest(sampler_return=sampler_return):
         mgr = self._make_manager(sampler_return)
         self.assertEqual(await mgr.weight_sync(_sync_req(5)), 5)
+
+
+class _FakeEpisodeDriver:
+  """Minimal `RolloutEpisodeDriver` implementation for manager unit tests."""
+
+  def __init__(
+      self,
+      *,
+      traj_id: str,
+      run_fn: Any,
+      phase: str = "env",
+      tokens: list[int] | None = None,
+      session_id: str | None = None,
+      on_cancel: Any = None,
+  ):
+    self._traj_id = traj_id
+    self._route_key = session_id if session_id is not None else traj_id
+    self._run_fn = run_fn
+    self.phase = phase
+    self._tokens = list(tokens or [])
+    self._on_cancel = on_cancel
+    self.is_done = False
+    self.is_paused = False
+    self.pause_calls = 0
+    self.resume_calls = 0
+    self.cancel_calls = 0
+
+  @property
+  def traj_id(self) -> str:
+    return self._traj_id
+
+  @property
+  def route_key(self) -> str:
+    return self._route_key
+
+  @property
+  def inflight_phase(self) -> str:
+    return self.phase
+
+  async def run_episode(self):
+    try:
+      return await self._run_fn(self)
+    finally:
+      self.is_done = True
+
+  def pause(self) -> None:
+    self.is_paused = True
+    self.pause_calls += 1
+
+  def resume(self) -> None:
+    self.is_paused = False
+    self.resume_calls += 1
+
+  def cancel(self) -> None:
+    self.cancel_calls += 1
+    self.is_done = True
+    if self._on_cancel is not None:
+      self._on_cancel()
+
+  def get_accumulated_token_ids(self) -> list[int]:
+    return list(self._tokens)
+
+
+class EpisodeDriverFactoryTest(unittest.IsolatedAsyncioTestCase):
+
+  def _make_manager(
+      self,
+      *,
+      driver_factory: Any = None,
+      max_concurrency: int = 4,
+      partial_rollout: bool = False,
+      staging_buffer: sb_lib.RolloutStagingBuffer | None = None,
+      sampler: Any = None,
+      env_factory: Any = None,
+      agent_factory: Any = None,
+  ) -> manager_lib.RolloutManager:
+    cfg = rollout_worker.RolloutConfig(
+        partial_rollout=partial_rollout,
+        max_prompt_length=16,
+        max_tokens_to_generate=16,
+        return_routed_experts=staging_buffer is not None,
+        routed_experts_encode_mode="uint10",
+        routed_experts_num_experts=384,
+    )
+    active_sampler = sampler or test_utils.MockBaseSamplerImpl(
+        default_delay=0.0,
+        response_tokens_per_turn=8,
+        min_turns=0,
+        routed_experts_shape_spec=(2, 4),
+        num_experts=384,
+        config=cfg,
+    )
+    return manager_lib.RolloutManager(
+        config=cfg,
+        sampler=active_sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=env_factory,
+        agent_factory=agent_factory,
+        max_concurrency=max_concurrency,
+        staging_buffer=staging_buffer,
+        driver_factory=driver_factory,
+    )
+
+  def _staged_item(self, prompt_id: str) -> datatypes.TrajectoryItem:
+    return datatypes.TrajectoryItem(
+        prompt_id=prompt_id,
+        group_index=0,
+        traj={
+            "status": "SUCCEEDED",
+            "prompt_tokens": np.array([1, 2], dtype=np.int32),
+            "conversation_tokens": np.array([3, 4], dtype=np.int32),
+            "conversation_masks": np.array([1.0, 1.0], dtype=np.float32),
+            "routed_experts": np.ones((4, 2, 1, 5), dtype=np.uint8),
+        },
+    )
+
+  async def test_init_validation_and_gym_path_skips_semaphore(self):
+    dummy_factory = lambda **kw: _FakeEpisodeDriver(
+        traj_id=kw["traj_id"], run_fn=lambda _: asyncio.sleep(0)
+    )
+    bad_concurrencies: tuple[Any, ...] = (0, -1, True, False, 1.5)
+    for bad_conc in bad_concurrencies:
+      with self.subTest(bad_conc=bad_conc):
+        with self.assertRaisesRegex(
+            ValueError, "max_concurrency must be a positive int"
+        ):
+          self._make_manager(
+              driver_factory=dummy_factory, max_concurrency=bad_conc
+          )
+
+    # Missing all factories must fail fast in `__init__`.
+    with self.assertRaisesRegex(ValueError, "env_factory and agent_factory"):
+      self._make_manager(driver_factory=None)
+
+    # Gym path (driver_factory=None) preserves legacy behavior without gating.
+    gym_mgr = self._make_manager(
+        driver_factory=None,
+        env_factory=mock.Mock(),
+        agent_factory=mock.Mock(),
+        max_concurrency=0,
+    )
+    self.assertIsNone(gym_mgr._semaphore)
+
+  async def test_custom_driver_phases_pause_resume_cancel_and_policy_version(
+      self,
+  ):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    drivers: list[_FakeEpisodeDriver] = []
+
+    def _factory(*, traj_id, request, on_generation_ended):
+      del on_generation_ended
+
+      async def _run(drv: _FakeEpisodeDriver):
+        drv.phase = "sampling"
+        entered.set()
+        await release.wait()
+        return datatypes.TrajectoryItem(
+            prompt_id=request.prompt_id, group_index=0, traj={}
+        )
+
+      drv = _FakeEpisodeDriver(traj_id=traj_id, run_fn=_run)
+      self.assertIsInstance(drv, session_runner.RolloutEpisodeDriver)
+      drivers.append(drv)
+      return drv
+
+    mgr = self._make_manager(
+        driver_factory=_factory,
+        partial_rollout=True,
+        sampler=_PauseTrackingSampler(partial_rollout=True),
+    )
+    t = asyncio.create_task(
+        mgr.generate(datatypes.RolloutRequest(prompt="p", prompt_id="p_custom"))
+    )
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    self.assertEqual(
+        mgr.inflight_phase_counts(), {"sampling": 1, "env": 0, "paused": 0}
+    )
+
+    await mgr.pre_weight_sync(_sync_req(4))
+    self.assertEqual(drivers[0].pause_calls, 1)
+    self.assertEqual(
+        mgr.inflight_phase_counts(), {"sampling": 0, "env": 0, "paused": 1}
+    )
+
+    await mgr.weight_sync(_sync_req(4))
+    await mgr.post_weight_sync(_sync_req(4))
+    self.assertEqual(mgr.policy_version, 4)
+    self.assertEqual(drivers[0].resume_calls, 1)
+    self.assertEqual(
+        mgr.inflight_phase_counts(), {"sampling": 1, "env": 0, "paused": 0}
+    )
+
+    release.set()
+    item = await asyncio.wait_for(t, timeout=2.0)
+    self.assertIsInstance(item, datatypes.TrajectoryItem)
+    self.assertIn("execution_time_s", item.traj)
+    self.assertEqual(
+        mgr.inflight_phase_counts(), {"sampling": 0, "env": 0, "paused": 0}
+    )
+
+    # Verify cancel_all invokes custom driver.cancel() (also re-invoked
+    # idempotently by `_generate_one`'s cancellation cleanup).
+    entered.clear()
+    release.clear()
+    t_cancel = asyncio.create_task(
+        mgr.generate(datatypes.RolloutRequest(prompt="p", prompt_id="p_cancel"))
+    )
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    mgr.cancel_all()
+    with self.assertRaises(asyncio.CancelledError):
+      await t_cancel
+    self.assertGreaterEqual(drivers[1].cancel_calls, 1)
+    self.assertTrue(drivers[1].is_done)
+    self.assertEqual(
+        mgr.inflight_phase_counts(), {"sampling": 0, "env": 0, "paused": 0}
+    )
+
+  async def test_two_stage_release_frees_slot_for_ep2_and_preserves_staging(
+      self,
+  ):
+    # Worst-case reservation per request is (16 + 16) * 10 = 320 bytes.
+    buf = sb_lib.RolloutStagingBuffer("rollout-0", "inst-0", max_bytes=1024)
+    ep1_gen = asyncio.Event()
+    ep1_grade_gate = asyncio.Event()
+    ep2_gen = asyncio.Event()
+    ep2_release = asyncio.Event()
+    ep3_started = asyncio.Event()
+    end_gen_cbs: dict[str, Any] = {}
+
+    def _factory(*, traj_id, request, on_generation_ended):
+      end_gen_cbs[request.prompt_id] = on_generation_ended
+
+      async def _run(drv: _FakeEpisodeDriver):
+        pid = request.prompt_id
+        if pid == "ep1":
+          drv.phase = "sampling"
+          ep1_gen.set()
+          await ep1_grade_gate.wait()
+          return self._staged_item(pid)
+        if pid == "ep2":
+          drv.phase = "sampling"
+          ep2_gen.set()
+          await ep2_release.wait()
+          return self._staged_item(pid)
+        ep3_started.set()
+        return self._staged_item(pid)
+
+      return _FakeEpisodeDriver(traj_id=traj_id, run_fn=_run)
+
+    mgr = self._make_manager(
+        driver_factory=_factory,
+        max_concurrency=1,
+        staging_buffer=buf,
+    )
+    req1 = datatypes.RolloutRequest(
+        prompt="p1",
+        prompt_id="ep1",
+        max_response_length=16,
+        stage_routed_experts=True,
+    )
+    req2 = datatypes.RolloutRequest(
+        prompt="p2",
+        prompt_id="ep2",
+        max_response_length=16,
+        stage_routed_experts=True,
+    )
+    req3 = datatypes.RolloutRequest(
+        prompt="p3",
+        prompt_id="ep3",
+        max_response_length=16,
+        stage_routed_experts=True,
+    )
+
+    with mock.patch.object(
+        buf, "stage_trajectory_item", wraps=buf.stage_trajectory_item
+    ) as stage_spy:
+      t1 = asyncio.create_task(mgr.generate(req1))
+      await asyncio.wait_for(ep1_gen.wait(), timeout=2.0)
+      t2 = asyncio.create_task(mgr.generate(req2))
+      t3 = asyncio.create_task(mgr.generate(req3))
+      await asyncio.sleep(0.02)
+
+      # With max_concurrency=1, ep2 is blocked until ep1 calls
+      # on_generation_ended(), and only ep1 holds a staging reservation.
+      self.assertFalse(ep2_gen.is_set())
+      self.assertEqual(buf.reserved_bytes, 320)
+
+      # Call on_generation_ended() twice to verify idempotency: exactly one
+      # permit is released so ep2 starts while ep3 remains blocked!
+      end_gen_cbs["ep1"]()
+      end_gen_cbs["ep1"]()
+      await asyncio.wait_for(ep2_gen.wait(), timeout=2.0)
+      await asyncio.sleep(0.02)
+      self.assertFalse(ep3_started.is_set())
+      # Both ep1 (still grading) and ep2 (generating) hold reservations.
+      self.assertEqual(buf.reserved_bytes, 640)
+
+      # Finish ep1 while ep2 is still running; manager stages ep1 exactly once
+      # and refunds ep1's reservation while ep2 still holds its reservation.
+      ep1_grade_gate.set()
+      item1 = await asyncio.wait_for(t1, timeout=2.0)
+      assert isinstance(item1, datatypes.TrajectoryItem)
+      self.assertIsNotNone(item1.routed_experts_ref)
+      self.assertEqual(stage_spy.call_count, 1)
+      self.assertGreater(buf.used_bytes, 0)
+      self.assertEqual(buf.reserved_bytes, 320)
+
+      # Finish ep2 (without calling on_generation_ended -> finally releases
+      # permit) so ep3 runs and completes.
+      ep2_release.set()
+      item2, item3 = await asyncio.wait_for(asyncio.gather(t2, t3), timeout=2.0)
+      assert isinstance(item2, datatypes.TrajectoryItem)
+      assert isinstance(item3, datatypes.TrajectoryItem)
+      self.assertIsNotNone(item2.routed_experts_ref)
+      self.assertIsNotNone(item3.routed_experts_ref)
+      # stage_trajectory_item called once per episode solely by RolloutManager.
+      self.assertEqual(stage_spy.call_count, 3)
+
+    self.assertEqual(buf.reserved_bytes, 0)
+    buf.release_staged([
+        item1.routed_experts_ref.ref_id,
+        item2.routed_experts_ref.ref_id,
+        item3.routed_experts_ref.ref_id,
+    ])
+    self.assertEqual(buf.used_bytes, 0)
+
+  async def test_trajectory_error_return_and_cross_thread_slot_release(self):
+    buf = sb_lib.RolloutStagingBuffer("rollout-0", "inst-0", max_bytes=640)
+    completed: list[Any] = []
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    def _factory(*, traj_id, request, on_generation_ended):
+      async def _run(drv: _FakeEpisodeDriver):
+        del drv
+        if request.prompt_id == "err_ep":
+          return trajectory_lib.TrajectoryError(
+              trajectory_id=traj_id,
+              prompt_id=request.prompt_id,
+              error_message="runner verifier crashed",
+              error_type="RunnerVerifierError",
+              metadata={"prompt_id": request.prompt_id},
+          )
+        started.set()
+        # Invoke on_generation_ended from a background thread (e.g. sync stop).
+        worker = threading.Thread(target=on_generation_ended)
+        worker.start()
+        worker.join(timeout=5.0)
+        await gate.wait()
+        return datatypes.TrajectoryItem(
+            prompt_id=request.prompt_id, group_index=0, traj={}
+        )
+
+      return _FakeEpisodeDriver(traj_id=traj_id, run_fn=_run)
+
+    mgr = self._make_manager(
+        driver_factory=_factory, max_concurrency=1, staging_buffer=buf
+    )
+    err_req = datatypes.RolloutRequest(
+        prompt="bad",
+        prompt_id="err_ep",
+        max_response_length=16,
+        stage_routed_experts=True,
+    )
+    res = await mgr.generate(err_req, on_complete=completed.append)
+    self.assertIsInstance(res, trajectory_lib.TrajectoryError)
+    assert isinstance(res, trajectory_lib.TrajectoryError)
+    self.assertEqual(res.error_type, "RunnerVerifierError")
+    self.assertEqual(res.error_message, "runner verifier crashed")
+    self.assertEqual(completed, [res])
+    # Reservation reclaimed and semaphore permit released so next episode runs.
+    self.assertEqual(buf.reserved_bytes, 0)
+    self.assertEqual(buf.used_bytes, 0)
+
+    t1 = asyncio.create_task(
+        mgr.generate(datatypes.RolloutRequest(prompt="a", prompt_id="t_bg"))
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    # Cross-thread release freed the sole permit so t2 runs while t1 waits.
+    t2_res = await asyncio.wait_for(
+        mgr.generate(datatypes.RolloutRequest(prompt="b", prompt_id="err_ep")),
+        timeout=2.0,
+    )
+    self.assertIsInstance(t2_res, trajectory_lib.TrajectoryError)
+    gate.set()
+    t1_res = await asyncio.wait_for(t1, timeout=2.0)
+    self.assertIsInstance(t1_res, datatypes.TrajectoryItem)
+
+  async def test_pre_task_factory_error_and_admission_cancel_do_not_leak(self):
+    buf = sb_lib.RolloutStagingBuffer("rollout-0", "inst-0", max_bytes=640)
+    fail_once = [True]
+
+    def _factory(*, traj_id, request, on_generation_ended):
+      del on_generation_ended
+      if fail_once[0]:
+        fail_once[0] = False
+        raise RuntimeError("factory boom")
+
+      async def _run(_):
+        return self._staged_item(request.prompt_id)
+
+      return _FakeEpisodeDriver(traj_id=traj_id, run_fn=_run)
+
+    mgr = self._make_manager(
+        driver_factory=_factory,
+        max_concurrency=1,
+        staging_buffer=buf,
+    )
+    req = datatypes.RolloutRequest(
+        prompt="p",
+        prompt_id="p_leak",
+        max_response_length=16,
+        stage_routed_experts=True,
+    )
+
+    with self.assertRaisesRegex(RuntimeError, "factory boom"):
+      await mgr.generate(req)
+    self.assertEqual(buf.reserved_bytes, 0)
+    item1 = await asyncio.wait_for(mgr.generate(req), timeout=2.0)
+    assert isinstance(item1, datatypes.TrajectoryItem)
+    assert item1.routed_experts_ref is not None
+    buf.release_staged([item1.routed_experts_ref.ref_id])
+
+    await mgr.pre_weight_sync(_sync_req(1))
+    blocked = asyncio.create_task(mgr.generate(req))
+    await test_utils.wait_until(lambda: buf.reserved_bytes == 320)
+    blocked.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await blocked
+    self.assertEqual(buf.reserved_bytes, 0)
+
+    await mgr.post_weight_sync(_sync_req(1))
+    item2 = await asyncio.wait_for(mgr.generate(req), timeout=2.0)
+    assert isinstance(item2, datatypes.TrajectoryItem)
+    assert item2.routed_experts_ref is not None
+    self.assertEqual(buf.reserved_bytes, 0)
+    buf.release_staged([item2.routed_experts_ref.ref_id])
+    self.assertEqual(buf.used_bytes, 0)
+
+    # Cancelling a running episode releases staging reservation immediately,
+    # before the driver's slow teardown finishes.
+    teardown_entered = asyncio.Event()
+    teardown_release = asyncio.Event()
+    reserved_during_teardown: list[int] = []
+
+    def _slow_factory(*, traj_id, request, on_generation_ended):
+      del request, on_generation_ended
+
+      async def _slow_run(_):
+        try:
+          await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+          teardown_entered.set()
+          await teardown_release.wait()
+          reserved_during_teardown.append(buf.reserved_bytes)
+          raise
+
+      return _FakeEpisodeDriver(traj_id=traj_id, run_fn=_slow_run)
+
+    slow_mgr = self._make_manager(
+        driver_factory=_slow_factory, max_concurrency=1, staging_buffer=buf
+    )
+    slow_task = asyncio.create_task(slow_mgr.generate(req))
+    await test_utils.wait_until(lambda: buf.reserved_bytes == 320)
+    slow_task.cancel()
+    await asyncio.wait_for(teardown_entered.wait(), timeout=2.0)
+    self.assertEqual(buf.reserved_bytes, 0)
+    teardown_release.set()
+    with self.assertRaises(asyncio.CancelledError):
+      await slow_task
+    self.assertEqual(reserved_during_teardown, [0])
+
+  async def test_cancel_all_aborts_queued_semaphore_waiter_before_launch(self):
+    ep1_entered = asyncio.Event()
+    ep1_gate = asyncio.Event()
+    launched: list[str] = []
+
+    def _factory(*, traj_id, request, on_generation_ended):
+      del on_generation_ended
+      launched.append(request.prompt_id)
+
+      async def _run(_):
+        if request.prompt_id == "ep1":
+          ep1_entered.set()
+          await ep1_gate.wait()
+        return datatypes.TrajectoryItem(
+            prompt_id=request.prompt_id, group_index=0, traj={}
+        )
+
+      return _FakeEpisodeDriver(traj_id=traj_id, run_fn=_run)
+
+    mgr = self._make_manager(driver_factory=_factory, max_concurrency=1)
+    t1 = asyncio.create_task(
+        mgr.generate(datatypes.RolloutRequest(prompt="p1", prompt_id="ep1"))
+    )
+    await asyncio.wait_for(ep1_entered.wait(), timeout=2.0)
+    t2 = asyncio.create_task(
+        mgr.generate(datatypes.RolloutRequest(prompt="p2", prompt_id="ep2"))
+    )
+    for _ in range(5):
+      await asyncio.sleep(0)
+
+    mgr.cancel_all()
+    with self.assertRaises(asyncio.CancelledError):
+      await t1
+    with self.assertRaises(
+        manager_lib.traffic_controller_lib.AdmissionClosedError
+    ):
+      await t2
+    self.assertEqual(launched, ["ep1"])
+
+    # Semaphore permit was restored cleanly for subsequent requests.
+    ep3 = await asyncio.wait_for(
+        mgr.generate(datatypes.RolloutRequest(prompt="p3", prompt_id="ep3")),
+        timeout=2.0,
+    )
+    self.assertIsInstance(ep3, datatypes.TrajectoryItem)
+    self.assertEqual(launched, ["ep1", "ep3"])
+
+  async def test_double_cancel_during_shielded_teardown_holds_slot_until_done(
+      self,
+  ):
+    started = asyncio.Event()
+    release_teardown = asyncio.Event()
+    ep2_started = asyncio.Event()
+
+    def _factory(*, traj_id, request, on_generation_ended):
+      del on_generation_ended
+
+      async def _run(drv: _FakeEpisodeDriver):
+        del drv
+        if request.prompt_id == "ep1":
+          started.set()
+          try:
+            await asyncio.sleep(60.0)
+          except asyncio.CancelledError:
+            while not release_teardown.is_set():
+              try:
+                await asyncio.shield(release_teardown.wait())
+              except asyncio.CancelledError:
+                continue
+            raise
+        ep2_started.set()
+        return datatypes.TrajectoryItem(
+            prompt_id=request.prompt_id, group_index=0, traj={}
+        )
+
+      return _FakeEpisodeDriver(traj_id=traj_id, run_fn=_run)
+
+    mgr = self._make_manager(driver_factory=_factory, max_concurrency=1)
+    t1 = asyncio.create_task(
+        mgr.generate(datatypes.RolloutRequest(prompt="p1", prompt_id="ep1"))
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    # First cancel enters `_generate_one`'s `await task`; a second cancel while
+    # shielded teardown is still running must not release the permit early.
+    t1.cancel()
+    await asyncio.sleep(0.02)
+    t1.cancel()
+    t2 = asyncio.create_task(
+        mgr.generate(datatypes.RolloutRequest(prompt="p2", prompt_id="ep2"))
+    )
+    await asyncio.sleep(0.05)
+    self.assertFalse(ep2_started.is_set())
+
+    release_teardown.set()
+    with self.assertRaises(asyncio.CancelledError):
+      await asyncio.wait_for(t1, timeout=2.0)
+    res2 = await asyncio.wait_for(t2, timeout=2.0)
+    self.assertIsInstance(res2, datatypes.TrajectoryItem)
+    self.assertTrue(ep2_started.is_set())
+
+  async def test_cancel_all_aborts_dense_request_parked_at_admission_gate(self):
+    launched: list[str] = []
+
+    def _factory(*, traj_id, request, on_generation_ended):
+      del on_generation_ended
+      launched.append(request.prompt_id)
+
+      async def _run(drv: _FakeEpisodeDriver):
+        del drv
+        return datatypes.TrajectoryItem(
+            prompt_id=request.prompt_id, group_index=0, traj={}
+        )
+
+      return _FakeEpisodeDriver(traj_id=traj_id, run_fn=_run)
+
+    mgr = self._make_manager(driver_factory=_factory, max_concurrency=1)
+    mgr._traffic.transition_to_syncing()
+    parked = asyncio.create_task(
+        mgr.generate(
+            datatypes.RolloutRequest(
+                prompt="p1", prompt_id="ep1", stage_routed_experts=False
+            )
+        )
+    )
+    await asyncio.sleep(0.05)
+    self.assertEqual(launched, [])
+
+    mgr.cancel_all()
+    mgr._traffic.reopen()
+    with self.assertRaises(
+        manager_lib.traffic_controller_lib.AdmissionClosedError
+    ):
+      await asyncio.wait_for(parked, timeout=2.0)
+    self.assertEqual(launched, [])
+
+    # Semaphore permit was restored for subsequent requests.
+    ep2 = await asyncio.wait_for(
+        mgr.generate(datatypes.RolloutRequest(prompt="p2", prompt_id="ep2")),
+        timeout=2.0,
+    )
+    self.assertIsInstance(ep2, datatypes.TrajectoryItem)
+    self.assertEqual(launched, ["ep2"])
+
+  async def test_migrate_straggler_uses_declared_route_key(self):
+    sampler = mock.AsyncMock(spec=sampler_lib.Sampler)
+    sampler.migrate_kv_cache.return_value = True
+    mgr = self._make_manager(
+        sampler=sampler, env_factory=mock.Mock(), agent_factory=mock.Mock()
+    )
+
+    drv_sess = _FakeEpisodeDriver(
+        traj_id="traj_sess",
+        run_fn=lambda _: asyncio.sleep(0),
+        tokens=[11, 22],
+        session_id="sess_abc123",
+    )
+    drv_plain = _FakeEpisodeDriver(
+        traj_id="traj_plain",
+        run_fn=lambda _: asyncio.sleep(0),
+        tokens=[44],
+    )
+    mgr._active_collectors["traj_sess"] = drv_sess
+    mgr._active_collectors["traj_plain"] = drv_plain
+
+    with self.assertRaisesRegex(RuntimeError, "must be paused"):
+      await mgr.migrate_straggler("traj_sess", "src", "dst")
+
+    mgr.pause_all()
+    self.assertTrue(await mgr.migrate_straggler("traj_sess", "src", "dst"))
+    sampler.migrate_kv_cache.assert_awaited_with(
+        route_key="sess_abc123",
+        source_server_id="src",
+        target_server_id="dst",
+        token_ids=[11, 22],
+    )
+
+    self.assertTrue(await mgr.migrate_straggler("traj_plain", "src", "dst"))
+    sampler.migrate_kv_cache.assert_awaited_with(
+        route_key="traj_plain",
+        source_server_id="src",
+        target_server_id="dst",
+        token_ids=[44],
+    )
+
+    self.assertFalse(await mgr.migrate_straggler("missing", "src", "dst"))
 
 
 if __name__ == "__main__":

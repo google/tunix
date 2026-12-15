@@ -393,6 +393,10 @@ class OpenAISessionDriver:
     return self._session_id
 
   @property
+  def route_key(self) -> str:
+    return self._session_id
+
+  @property
   def is_done(self) -> bool:
     with self._state_lock:
       return self._is_done

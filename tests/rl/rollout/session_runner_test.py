@@ -55,6 +55,7 @@ class _BaseDriver:
 
   def __init__(self, traj_id: str) -> None:
     self.traj_id = traj_id
+    self.route_key = traj_id
     self.is_done = False
     self._paused = False
 

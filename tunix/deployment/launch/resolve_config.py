@@ -57,6 +57,8 @@ from tunix.rl.common import otel_setup
 from tunix.rl.distillation import on_policy
 from tunix.rl.distillation import teacher
 from tunix.rl.distillation import teacher_engines
+from tunix.rl.rollout import openai_types
+from tunix.rl.rollout import openai_wire
 
 LAUNCH_DIR = pathlib.Path(__file__).parent
 REPO_ROOT = LAUNCH_DIR.parents[2]
@@ -121,8 +123,7 @@ _RETIRED_KEYS: Final[Mapping[str, str]] = types.MappingProxyType({
         )
     },
     "training_config": (
-        "the distributed RL nodes never read it; set rl_training_config"
-        " instead"
+        "the distributed RL nodes never read it; set rl_training_config instead"
     ),
     "optimizer_config": (
         "the distributed RL nodes never read it; set"
@@ -1565,7 +1566,7 @@ def pathways_worker_env_json(hp: cli_config.HyperParameters) -> str:
   for name, value in env.items():
     if not isinstance(name, str) or not _ENV_VAR_NAME_RE.match(name):
       raise ValueError(
-          f"cluster_config.pathways.worker_env has the invalid variable name"
+          "cluster_config.pathways.worker_env has the invalid variable name"
           f" {name!r}."
       )
     if not isinstance(value, str):
@@ -1642,9 +1643,7 @@ def _validate_launcher_settings(hp: cli_config.HyperParameters) -> None:
       ),
   ):
     if not isinstance(value, expected):
-      raise TypeError(
-          f"{key} must be a {expected.__name__}, got {value!r}."
-      )
+      raise TypeError(f"{key} must be a {expected.__name__}, got {value!r}.")
   for key, memory in (
       ("proxy_memory", pathways["proxy_memory"]),
       ("rm_memory", pathways["rm_memory"]),
@@ -1936,6 +1935,7 @@ def _validate_dist_invariants(
   _validate_library_settings(hp)
   _validate_score_centering_settings(hp)
   _validate_opd_config(hp)
+  _validate_openai_server_config(hp)
   if grpo["reward_mode"] == "reward_fn" and not hp.config["reward_functions"]:
     raise ValueError(
         "agentic_grpo_config.reward_mode='reward_fn' needs at least one entry"
@@ -2281,8 +2281,7 @@ def _validate_fs_weight_sync(hp: cli_config.HyperParameters) -> None:
   staging_dir = ws["staging_dir"]
   if not isinstance(staging_dir, str):
     raise TypeError(
-        "weight_sync_config.staging_dir must be a string, got"
-        f" {staging_dir!r}."
+        f"weight_sync_config.staging_dir must be a string, got {staging_dir!r}."
     )
   if is_fs != bool(staging_dir.strip()):
     raise ValueError(
@@ -2476,9 +2475,7 @@ def _validate_rollout_seed(hp: cli_config.HyperParameters) -> None:
         f"rollout_config.seed must be a non-negative int, got {seed!r}."
     )
   if seed < 0:
-    raise ValueError(
-        f"rollout_config.seed must be non-negative, got {seed}."
-    )
+    raise ValueError(f"rollout_config.seed must be non-negative, got {seed}.")
 
 
 def _validate_typed_vllm_settings(hp: cli_config.HyperParameters) -> None:
@@ -2540,8 +2537,7 @@ def _validate_maxtext_model_names(hp: cli_config.HyperParameters) -> None:
     names[role_key] = name
   mode = hp.config_mapping("weight_sync_config")["mode"]
   if (
-      mode
-      not in (
+      mode not in (
           common_datatypes.WeightSyncMode.NONE.value,
           common_datatypes.WeightSyncMode.NOOP.value,
       )
@@ -2689,7 +2685,10 @@ def _validate_maxtext_skip_step_kwargs(hp: cli_config.HyperParameters) -> None:
             f"actor_model_config.kwargs.{bool_key} must be a bool, got"
             f" {kwargs[bool_key]!r}."
         )
-  if "skip_step_interval" in kwargs and kwargs["skip_step_interval"] is not None:
+  if (
+      "skip_step_interval" in kwargs
+      and kwargs["skip_step_interval"] is not None
+  ):
     interval = kwargs["skip_step_interval"]
     if (
         isinstance(interval, bool)
@@ -2789,9 +2788,7 @@ def _validate_maxtext_extra_config(hp: cli_config.HyperParameters) -> None:
 
 def _validate_tunix_skip_step_on_nan(hp: cli_config.HyperParameters) -> None:
   """Validates `rl_training_config.skip_step_on_nan` type and backend."""
-  skip_step_on_nan = hp.config_mapping("rl_training_config")[
-      "skip_step_on_nan"
-  ]
+  skip_step_on_nan = hp.config_mapping("rl_training_config")["skip_step_on_nan"]
   if not isinstance(skip_step_on_nan, bool):
     raise ValueError(
         "rl_training_config.skip_step_on_nan must be a bool, got"
@@ -2951,9 +2948,13 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   _mutable_section(hp, "opd_config")["enabled"] = False
   weight_sync = _mutable_section(hp, "weight_sync_config")
   weight_sync["mode"] = common_datatypes.WeightSyncMode.NONE.value
-  # No weight updates run in eval; keep `partial_rollout` off so eval checkpoint
-  # loads reallocate the KV cache.
-  weight_sync["in_flight_weight_updates"] = False
+  # No weight updates run in eval; keep `partial_rollout` off for standard
+  # recipes (`rl_session` requires `partial_rollout=True`, and offline
+  # `eval_config.checkpoint_step` loads reallocate the KV cache directly via
+  # `load_scanned_checkpoint`).
+  openai_mode = hp.config_mapping("openai_server_config")["mode"]
+  if openai_mode != openai_wire.OpenAIServerMode.RL_SESSION.value:
+    weight_sync["in_flight_weight_updates"] = False
   # `auto_h2d=false`, `align_trainer_sharding_to_rollout=true`, and delta sync
   # are Raiden-only settings; reset them when eval turns weight sync off so
   # rollout/orchestrator nodes stay inert and the resolved config stays valid.
@@ -3325,10 +3326,7 @@ def _validate_raiden_delta_launcher_env(
   trainer_env = role_env(hp)["trainer"]
   if RAIDEN_DIRECT_DEVICE_BUFFER_ENV in trainer_env:
     direct_buf = trainer_env[RAIDEN_DIRECT_DEVICE_BUFFER_ENV]
-    if (
-        direct_buf.strip().lower()
-        in RAIDEN_DIRECT_DEVICE_BUFFER_TRUTHY_VALUES
-    ):
+    if direct_buf.strip().lower() in RAIDEN_DIRECT_DEVICE_BUFFER_TRUTHY_VALUES:
       raise ValueError(
           f"cluster_config.roles.trainer.env.{RAIDEN_DIRECT_DEVICE_BUFFER_ENV}"
           f"={direct_buf!r} cannot be enabled with"
@@ -3388,6 +3386,85 @@ def _validate_raiden_delta_settings(hp: cli_config.HyperParameters) -> None:
     _validate_raiden_delta_launcher_env(hp, use_ffi=use_ffi)
 
 
+def build_openai_server_config(
+    hp: cli_config.HyperParameters,
+) -> openai_wire.OpenAIServerConfig:
+  """Builds and validates `OpenAIServerConfig` from `openai_server_config`."""
+  raw = hp.config_mapping("openai_server_config")
+  mode_raw = raw["mode"]
+  if not isinstance(mode_raw, str):
+    raise TypeError(
+        f"openai_server_config.mode must be a str, got {mode_raw!r}."
+    )
+  _check_choice(
+      "openai_server_config.mode",
+      mode_raw,
+      tuple(mode.value for mode in openai_wire.OpenAIServerMode),
+  )
+  mode = openai_wire.OpenAIServerMode(mode_raw)
+  raw["mode"] = mode
+  if mode != openai_wire.OpenAIServerMode.DISABLED:
+    if raw["model_profile"] is None:
+      profile = openai_types.resolve_model_profile(
+          rollout_model_family_name(hp)
+      )
+      raw["model_profile"] = next(
+          key
+          for key, candidate in (
+              openai_types.MODEL_FAMILY_OPENAI_PROFILES.items()
+          )
+          if candidate is profile
+      )
+    else:
+      openai_types.resolve_model_profile(profile_name=raw["model_profile"])
+  return openai_wire.OpenAIServerConfig(**raw)
+
+
+def _validate_openai_server_config(hp: cli_config.HyperParameters) -> None:
+  """Validates `openai_server_config` fields and rollout cross-invariants."""
+  cfg = build_openai_server_config(hp)
+  weight_sync = hp.config_mapping("weight_sync_config")
+  if cfg.mode == openai_wire.OpenAIServerMode.RL_SESSION:
+    if not weight_sync["in_flight_weight_updates"]:
+      raise ValueError(
+          "openai_server_config.mode='rl_session' requires"
+          " weight_sync_config.in_flight_weight_updates=true"
+          " (RolloutConfig.partial_rollout=True)."
+      )
+    reward_mode = hp.config_mapping("agentic_grpo_config")["reward_mode"]
+    reward_functions = hp.config["reward_functions"]
+    if not cfg.runner_provides_reward and not reward_functions:
+      raise ValueError(
+          "openai_server_config.runner_provides_reward=false requires at least"
+          " one entry in reward_functions; otherwise RL_SESSION trajectories"
+          " silently score 0.0."
+      )
+    if cfg.runner_provides_reward and reward_mode == "reward_fn":
+      raise ValueError(
+          "openai_server_config.runner_provides_reward=true is incompatible"
+          " with agentic_grpo_config.reward_mode='reward_fn' (which ignores"
+          " runner rewards); set reward_mode='env' to use runner rewards or"
+          " runner_provides_reward=false for reward_functions-only scoring."
+      )
+  elif (
+      cfg.mode == openai_wire.OpenAIServerMode.STATELESS_EVAL
+      and hp.config["run_mode"] == "train"
+  ):
+    if weight_sync["mode"] != common_datatypes.WeightSyncMode.NONE.value:
+      raise ValueError(
+          "openai_server_config.mode='stateless_eval' with run_mode='train'"
+          " requires weight_sync_config.mode='none' (or pass run_mode=eval) so"
+          " the standalone rollout does not initialize random weights with no"
+          " trainer."
+      )
+    if hp.config_mapping("eval_config")["checkpoint_step"] is not None:
+      raise ValueError(
+          "openai_server_config.mode='stateless_eval' with"
+          " eval_config.checkpoint_step requires run_mode=eval so the"
+          " checkpoint path is validated and loaded."
+      )
+
+
 def initialize(overrides: Sequence[str]) -> DistHyperParameters:
   """Initializes `DistHyperParameters` from overrides only (no program name)."""
   return DistHyperParameters(overrides)
@@ -3408,14 +3485,28 @@ def task_config_error(hp: cli_config.HyperParameters) -> str:
 
   A run needs the task's dataset (`data_module`), the registered names of its
   environment and agent (`env_class_path`, `agent_class_path`), and the module
-  that registers them (`registry_module`). `initialize` does not
-  check this: some callers resolve a config without starting a run, e.g.
-  `launch.sh stop`.
+  that registers them (`registry_module`). `rl_session` replaces
+  `env_class_path`/`agent_class_path` with `openai_server_config.runner_name`,
+  and `stateless_eval` is rejected for task-driven orchestrator/training runs.
+  `initialize` does not check this: some callers resolve a config without
+  starting a run, e.g. `launch.sh stop`.
 
   Args:
     hp: Resolved configuration.
   """
-  missing = [key for key in _TASK_KEYS if not hp.config[key]]
+  openai_mode = hp.config_mapping("openai_server_config")["mode"]
+  if openai_mode == openai_wire.OpenAIServerMode.STATELESS_EVAL.value:
+    return (
+        "openai_server_config.mode='stateless_eval' serves standalone rollout"
+        " HTTP endpoints without an orchestrator or task; launch the rollout"
+        " node directly instead."
+    )
+  required_keys = (
+      ("data_module", "registry_module")
+      if openai_mode == openai_wire.OpenAIServerMode.RL_SESSION.value
+      else _TASK_KEYS
+  )
+  missing = [key for key in required_keys if not hp.config[key]]
   if not missing:
     return ""
   return (
@@ -3432,7 +3523,9 @@ def validate_task(hp: cli_config.HyperParameters) -> None:
     hp: Resolved configuration.
 
   Raises:
-    ValueError: If a task key is empty.
+    ValueError: If a required task key is empty or
+      `openai_server_config.mode='stateless_eval'` is used for a task-driven
+      run.
   """
   error = task_config_error(hp)
   if error:
@@ -3641,6 +3734,7 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
       "RUN_MODE": hp.config["run_mode"],
       # Empty when the config names a task (`task_config_error`).
       "TASK_CONFIG_ERROR": task_config_error(hp),
+      "OPENAI_SERVER_MODE": hp.config_mapping("openai_server_config")["mode"],
       "EXECUTION_PLACEMENT": cluster_targets.placement.value,
       "TRAINER_FRAMEWORK": cluster_targets.trainer.framework.value,
       "TRAINER_ACCELERATOR": cluster_targets.trainer.accelerator.value,
