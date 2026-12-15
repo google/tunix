@@ -74,12 +74,16 @@ fail_on_legacy_launcher_env
 fail_on_maxtext_env_overrides
 resolve_config_or_die "${CONFIG_ARGS[@]}"
 
-# The commands that start nodes need a task; `stop`, `otel` and `stop-otel`
-# only need the cluster settings. Checked after the target and the command, so
-# an unsupported combination reports that first.
+# The commands that start nodes need a task (except standalone `stateless_eval`
+# rollout); `stop`, `otel` and `stop-otel` only need the cluster settings.
+# Checked after the target and the command, so an unsupported combination
+# reports that first.
 require_task() {
   case "${COMMAND}" in
     start|orchestrator|trainer|rollout)
+      if [[ "${COMMAND}" == "rollout" && "${OPENAI_SERVER_MODE}" == "stateless_eval" ]]; then
+        return 0
+      fi
       if [[ -n "${TASK_CONFIG_ERROR}" ]]; then
         echo "Error: ${TASK_CONFIG_ERROR}" >&2
         exit 1

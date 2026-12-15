@@ -1,0 +1,125 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Example defaults for multi-turn RL using Tunix's in-process OpenAI-compatible
+# rollout server (`openai_server_config.mode: "rl_session"`).
+#
+# Layered on top of `deployment/launch/base_dist_config.yaml`. Later
+# `override_config_file=` arguments and `section.key=value` overrides win.
+
+model_config:
+  model_name: "Qwen3-0.6B"
+  model_source: "huggingface"
+  model_id: "Qwen/Qwen3-0.6B"
+  dtype: "bfloat16"
+  load_dtype: "float32"
+
+tokenizer_config:
+  # A Hugging Face hub id requires `HF_TOKEN` for gated repos.
+  tokenizer_path: "Qwen/Qwen3-0.6B"
+
+rollout_engine: "inprocess_vllm"
+rollout_config:
+  max_prompt_length: 1024
+  total_generation_steps: 2048
+  temperature: 1.0
+  top_p: 1.0
+  top_k: -1
+  eos_tokens: "151645,151643"
+
+# `rl_session` requires `in_flight_weight_updates: true` so the rollout worker
+# pauses active sessions cleanly across policy weight updates.
+weight_sync_config:
+  mode: "raiden"
+  use_weight_converter: true
+  verify_weights: false
+  in_flight_weight_updates: true
+
+# Hosts an in-process OpenAI `/v1/chat/completions` server per rollout worker
+# and drives each episode through the registered `ToolAgentSessionRunner`.
+openai_server_config:
+  mode: "rl_session"
+  bind_host: "127.0.0.1"
+  bind_port: 0
+  served_model_name: "tunix-policy"
+  runner_name: "openai_tool_agent"
+  runner_provides_reward: true
+  max_turns: 8
+
+# The orchestrator loads deterministic arithmetic tasks from `create_dataset`.
+data_module: "tunix.examples.rl.openai_agent.openai_agent"
+# The rollout node imports this module to register `ToolAgentSessionRunner`.
+registry_module: "tunix.examples.rl.openai_agent.openai_agent"
+task_name: "openai_tool_agent"
+data_config:
+  split: "train"
+  num_examples: 128
+  shuffle: true
+  seed: 42
+# `run_mode=eval`: deterministic held-out test split, in order.
+eval_config:
+  data_config:
+    split: "test"
+    num_examples: 32
+    shuffle: false
+
+# Forwarded as keyword arguments to `ToolAgentSessionRunner(**agent_kwargs)`.
+agent_kwargs:
+  max_tool_calls: 6
+
+batch_size: 4
+rl_training_config:
+  mini_batch_size: 4
+  train_micro_batch_size: 1
+  max_steps: 20
+  actor_optimizer_config:
+    opt_type: "adamw"
+    learning_rate: 1.0e-6
+    schedule_type: "warmup_cosine_decay_schedule"
+    init_value: 0.0
+    end_value: 0.0
+    decay_steps: 200
+    b1: 0.9
+    b2: 0.999
+    eps: 1.0e-8
+    weight_decay: 0.01
+    opt_chain_type: "clip_by_global_norm"
+    chain_kwargs:
+      max_norm: 1.0
+  checkpointing_options:
+    save_interval_steps: 10
+    max_to_keep: 3
+  metrics_logging_options:
+    project_name: "tunix-openai-agent"
+    flush_every_n_steps: 1
+
+agentic_grpo_config:
+  num_generations: 4
+  beta: 0.0
+  epsilon: 0.2
+  epsilon_high: 0.28
+  loss_algo: "grpo"
+  loss_agg_mode: "sequence-mean-token-mean"
+  kl_loss_mode: "low_var_kl"
+  advantage_estimator: "grpo"
+  sampler_is: "token"
+  sampler_is_threshold: 2.0
+  # `reward_mode: "env"` uses the scalar reward reported in `SessionOutcome`.
+  reward_mode: "env"
+  off_policy_steps: 0
+  trajectory_group_order: "trajectory_completion"
+  use_rollout_logps: true
+
+cluster_config:
+  artifact_root: "artifacts/openai_agent"

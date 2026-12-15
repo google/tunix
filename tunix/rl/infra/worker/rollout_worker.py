@@ -38,13 +38,18 @@ from tunix.rl.infra.worker import otel_metrics
 from tunix.rl.infra.worker import staging_buffer as staging_buffer_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import manager as manager_lib
+from tunix.rl.rollout import openai_wire
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.trajectory import store as trajectory_store_lib
 from tunix.trajectory import trajectory as trajectory_lib
 
 if TYPE_CHECKING:
-  from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
-  from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
+  # pylint: disable=g-bad-import-order,g-import-not-at-top
+  from opentelemetry import _logs as otel_logs_types
+  from opentelemetry import metrics as otel_api_types
+  from tunix.rl.rollout import openai_server as openai_server_lib
+  from tunix.rl.rollout import openai_types as openai_types_lib
+  # pylint: enable=g-bad-import-order,g-import-not-at-top
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -61,11 +66,17 @@ class RolloutConfig(base_rollout.RolloutConfig):
       visible to the orchestrator's reads.
     drain_timeout_s: Soft drain window (seconds) in `pre_weight_sync` when
       `partial_rollout` is False before remaining stragglers are paused.
+    staging_max_bytes: Optional upper bound on bytes held in the worker's
+      `RolloutStagingBuffer`, or None for the buffer default.
+    openai_server_config: Optional `OpenAIServerConfig` enabling the worker's
+      in-process OpenAI HTTP/SSE server (`RL_SESSION` or `STATELESS_EVAL`). None
+      or `OpenAIServerMode.DISABLED` keeps OpenAI/HTTP dependencies unloaded.
   """
 
   trajectory_store_config: Mapping[str, Any] | None = None
   drain_timeout_s: float = timeouts.DEFAULT_DRAIN_TIMEOUT_S
   staging_max_bytes: int | None = None
+  openai_server_config: openai_wire.OpenAIServerConfig | None = None
 
   def __post_init__(self) -> None:
     super().__post_init__()
@@ -81,6 +92,60 @@ class RolloutConfig(base_rollout.RolloutConfig):
           "staging_max_bytes must be a positive int or None, got"
           f" {self.staging_max_bytes!r}."
       )
+    if self.openai_server_config is not None and not isinstance(
+        self.openai_server_config, openai_wire.OpenAIServerConfig
+    ):
+      raise TypeError(
+          "openai_server_config must be an OpenAIServerConfig or None, got"
+          f" {type(self.openai_server_config).__name__}."
+      )
+
+
+def _unwrap_chat_tokenizer(tokenizer: Any) -> Any:
+  """Unwraps `TokenizerAdapter` layers without importing `tokenizer_adapter`."""
+  unwrapped = tokenizer
+  while any(
+      cls.__name__ == "TokenizerAdapter"
+      and cls.__module__.endswith(".tokenizer_adapter")
+      for cls in type(unwrapped).__mro__
+  ):
+    unwrapped = unwrapped.tokenizer
+  return unwrapped
+
+
+def _resolve_openai_profile(
+    openai_cfg: openai_wire.OpenAIServerConfig,
+    config: RolloutConfig,
+    raw_tokenizer: Any,
+) -> openai_types_lib.OpenAIModelProfile:
+  """Resolves the OpenAI model profile from explicit config or model ID."""
+  from tunix.rl.rollout import openai_types  # pylint: disable=g-import-not-at-top
+
+  if openai_cfg.model_profile is not None:
+    return openai_types.resolve_model_profile(
+        profile_name=openai_cfg.model_profile
+    )
+  candidates = [
+      name
+      for name in (
+          config.rollout_vllm_model_version,
+          getattr(raw_tokenizer, "name_or_path", None),
+      )
+      if isinstance(name, str) and name.strip()
+  ]
+  last_exc: ValueError | None = None
+  for candidate in candidates:
+    try:
+      return openai_types.resolve_model_profile(candidate)
+    except ValueError as exc:
+      last_exc = exc
+  if last_exc is not None:
+    raise last_exc
+  raise ValueError(
+      "Could not infer OpenAIModelProfile: set"
+      " openai_server_config.model_profile or"
+      " RolloutConfig.rollout_vllm_model_version."
+  )
 
 
 TrajectoryOrError = Union[
@@ -119,14 +184,19 @@ class RolloutWorker(abstract_worker.Worker):
       sampler: Pre-constructed Sampler instance.
       tokenizer: Tokenizer for prompt/response encoding.
       chat_parser: Chat parser for conversation templating.
-      env_name: Name of the registered environment in `ENV_REGISTRY`.
-      agent_name: Name of the registered agent in `AGENT_REGISTRY`.
+      env_name: Name of the registered environment in `ENV_REGISTRY` (ignored
+        when `config.openai_server_config` is enabled).
+      agent_name: Name of the registered agent in `AGENT_REGISTRY` (ignored when
+        `config.openai_server_config` is enabled).
       config: RolloutConfig configuration options.
       env_config: Default environment constructor kwargs. A request's
         `metadata["env_config"]` entries are shallow-merged on top of these.
-      agent_config: Default agent constructor kwargs. A request's
-        `metadata["agent_config"]` replaces these entirely when present.
-      max_concurrency: Maximum number of concurrent episodes.
+      agent_config: Default agent constructor kwargs (or `runner_factory` kwargs
+        in `RL_SESSION` mode). A request's `metadata["agent_config"]` replaces
+        these entirely when present.
+      max_concurrency: Maximum number of concurrent episodes (enforced in OpenAI
+        `RL_SESSION` mode when `driver_factory` is set; not applied on the
+        default Gym path).
       jax_cache_config: Optional JAX compilation cache configuration.
       otel_meter_provider: Optional OpenTelemetry MeterProvider override for
         testing; defaults to the global MeterProvider when None.
@@ -147,8 +217,34 @@ class RolloutWorker(abstract_worker.Worker):
     self._jax_cache_syncer = gcs_cache.JaxCacheSyncer(
         worker_id, jax_cache_config
     )
-    env_factory = registry.ENV_REGISTRY.get(env_name)
-    agent_factory = registry.AGENT_REGISTRY.get(agent_name)
+    self._staging_buffer = staging_buffer_lib.RolloutStagingBuffer(
+        worker_id=worker_id,
+        instance_id=self.instance_id,
+        max_bytes=config.staging_max_bytes,
+    )
+    openai_cfg = config.openai_server_config
+    self._openai_mode = (
+        openai_cfg.mode
+        if openai_cfg is not None
+        else openai_wire.OpenAIServerMode.DISABLED
+    )
+    self._openai_server: openai_server_lib.OpenAIRolloutServer | None = None
+    self._openai_server_started = False
+    self._openai_start_lock = asyncio.Lock()
+    driver_factory: manager_lib.EpisodeDriverFactory | None = None
+    if self._openai_mode != openai_wire.OpenAIServerMode.DISABLED:
+      assert openai_cfg is not None
+      self._openai_server, driver_factory = self._init_openai_server(
+          openai_cfg,
+          sampler=sampler,
+          tokenizer=tokenizer,
+          agent_config=agent_config,
+      )
+      env_factory = None
+      agent_factory = None
+    else:
+      env_factory = registry.ENV_REGISTRY.get(env_name)
+      agent_factory = registry.AGENT_REGISTRY.get(agent_name)
     # Built at most once per process: this __init__ runs exactly once per
     # RolloutWorker instance, so there is no separate guard against
     # constructing the store twice. See store.TrajectoryStore.from_config.
@@ -167,11 +263,6 @@ class RolloutWorker(abstract_worker.Worker):
           self._trajectory_store.to_redacted_config(),
       )
     drain_timeout_s = config.drain_timeout_s
-    self._staging_buffer = staging_buffer_lib.RolloutStagingBuffer(
-        worker_id=worker_id,
-        instance_id=self.instance_id,
-        max_bytes=config.staging_max_bytes,
-    )
     self._clear_staged_lock = asyncio.Lock()
     self._events = otel_events.OtelEventLogger(
         "tunix.rollout",
@@ -192,12 +283,137 @@ class RolloutWorker(abstract_worker.Worker):
         trajectory_store=self._trajectory_store,
         staging_buffer=self._staging_buffer,
         event_logger=self._events,
+        driver_factory=driver_factory,
     )
     self._otel = otel_metrics.RolloutWorkerOtelMetrics(
         worker_id=worker_id,
         inflight_phase_counts_fn=self.manager.inflight_phase_counts,
         meter_provider=otel_meter_provider,
     )
+
+  def _init_openai_server(
+      self,
+      openai_cfg: openai_wire.OpenAIServerConfig,
+      *,
+      sampler: sampler_lib.Sampler,
+      tokenizer: Any,
+      agent_config: Mapping[str, Any],
+  ) -> tuple[
+      openai_server_lib.OpenAIRolloutServer,
+      manager_lib.EpisodeDriverFactory | None,
+  ]:
+    """Lazily builds `OpenAIRolloutServer` and optional `RL_SESSION` factory."""
+    if (
+        openai_cfg.mode == openai_wire.OpenAIServerMode.RL_SESSION
+        and not self.config.partial_rollout
+    ):
+      raise ValueError(
+          "OpenAIServerMode.RL_SESSION requires"
+          " RolloutConfig.partial_rollout=True."
+      )
+    # pylint: disable=g-import-not-at-top
+    from tunix.rl.rollout import openai_renderer
+    from tunix.rl.rollout import openai_server
+    # pylint: enable=g-import-not-at-top
+
+    raw_tokenizer = _unwrap_chat_tokenizer(tokenizer)
+    profile = _resolve_openai_profile(openai_cfg, self.config, raw_tokenizer)
+    renderer = openai_renderer.HfJinjaChatRenderer(
+        raw_tokenizer,
+        profile=profile,
+        eos_token_ids=self.config.eos_tokens or None,
+        preserve_reasoning_on_stripping_template=(
+            openai_cfg.preserve_reasoning_on_stripping_template
+        ),
+    )
+    if openai_cfg.mode == openai_wire.OpenAIServerMode.STATELESS_EVAL:
+      server = openai_server.OpenAIRolloutServer(
+          openai_cfg,
+          worker_id=self.worker_id,
+          instance_id=self.instance_id,
+          sampler=sampler,
+          renderer=renderer,
+          max_model_len=self.config.kv_cache_size,
+          default_max_tokens=self.config.max_tokens_to_generate,
+      )
+      return server, None
+
+    # pylint: disable=g-import-not-at-top
+    from tunix.rl.rollout import openai_session_driver
+    from tunix.rl.rollout import session_runner
+    # pylint: enable=g-import-not-at-top
+
+    runner_factory = session_runner.get_session_runner(openai_cfg.runner_name)
+    server = openai_server.OpenAIRolloutServer(
+        openai_cfg,
+        worker_id=self.worker_id,
+        instance_id=self.instance_id,
+        renderer=renderer,
+    )
+    default_runner_kwargs = types.MappingProxyType(dict(agent_config))
+
+    def _build_driver(
+        *,
+        traj_id: str,
+        request: datatypes.RolloutRequest,
+        on_generation_ended: Callable[[], None],
+    ) -> session_runner.RolloutEpisodeDriver:
+      runner_kwargs = request.metadata.get(
+          "agent_config", default_runner_kwargs
+      )
+      return openai_session_driver.OpenAISessionDriver(
+          traj_id=traj_id,
+          request=request,
+          sampler=sampler,
+          renderer=renderer,
+          server=server,
+          runner=runner_factory(**runner_kwargs),
+          rollout_config=self.config,
+          policy_version_fn=lambda: self.manager.policy_version,
+          trajectory_store=self._trajectory_store,
+          on_generation_ended=on_generation_ended,
+      )
+
+    return server, _build_driver
+
+  def _eval_server(self) -> openai_server_lib.OpenAIRolloutServer | None:
+    if self._openai_mode == openai_wire.OpenAIServerMode.STATELESS_EVAL:
+      return self._openai_server
+    return None
+
+  @property
+  def openai_server(self) -> openai_server_lib.OpenAIRolloutServer | None:
+    return self._openai_server
+
+  @property
+  def openai_base_url(self) -> str | None:
+    if (
+        self._openai_server is None
+        or not self._openai_server_started
+        or self._openai_server.is_stopped
+    ):
+      return None
+    return self._openai_server.base_url
+
+  async def start_openai_server(self) -> str | None:
+    """Idempotently starts the OpenAI HTTP server when configured."""
+    if self._openai_server is None:
+      return None
+    async with self._openai_start_lock:
+      if self._openai_server.is_stopped:
+        raise RuntimeError("Cannot start a stopped OpenAIRolloutServer.")
+      if not self._openai_server_started:
+        await self._openai_server.start()
+        self._openai_server_started = True
+      return self._openai_server.base_url
+
+  async def stop_openai_server(self) -> None:
+    """Gracefully stops the OpenAI HTTP server when configured."""
+    if self._openai_server is not None:
+      try:
+        await self._openai_server.stop()
+      finally:
+        self._openai_server_started = False
 
   @property
   def trajectory_store(
@@ -214,23 +430,26 @@ class RolloutWorker(abstract_worker.Worker):
     return self.worker_id
 
   def info(self) -> datatypes.WorkerInfo:
+    resources: dict[str, Any] = {
+        "sampler": type(self.sampler).__name__,
+        "policy_version": self._policy_version,
+        "trajectory_store_config": (
+            self._trajectory_store.to_config()
+            if self._trajectory_store is not None
+            else None
+        ),
+        "drain_timeout_s": self.manager.drain_timeout_s,
+        "partial_rollout": self.manager.partial_rollout,
+        "routed_experts_shape": self.sampler.routed_experts_shape(),
+        "staging_max_bytes": self._staging_buffer.max_bytes,
+    }
+    if self.openai_base_url is not None:
+      resources["openai_base_url"] = self.openai_base_url
     return datatypes.WorkerInfo(
         worker_id=self.worker_id,
         instance_id=self.instance_id,
         roles=frozenset({"rollout"}),
-        resources={
-            "sampler": type(self.sampler).__name__,
-            "policy_version": self._policy_version,
-            "trajectory_store_config": (
-                self._trajectory_store.to_config()
-                if self._trajectory_store is not None
-                else None
-            ),
-            "drain_timeout_s": self.manager.drain_timeout_s,
-            "partial_rollout": self.manager.partial_rollout,
-            "routed_experts_shape": self.sampler.routed_experts_shape(),
-            "staging_max_bytes": self._staging_buffer.max_bytes,
-        },
+        resources=resources,
     )
 
   def _response(self, **metadata: Any) -> datatypes.Response:
@@ -294,6 +513,7 @@ class RolloutWorker(abstract_worker.Worker):
     try:
       await self.sampler.start()
       self._jax_cache_syncer.sync(wait=False)
+      await self.start_openai_server()
       return self._response(started=True)
     except Exception:
       self.state = WorkerState.ERROR
@@ -339,6 +559,13 @@ class RolloutWorker(abstract_worker.Worker):
           stack.callback(self._staging_buffer.close)
           if self._trajectory_store is not None:
             stack.callback(self._trajectory_store.close)
+          if self._openai_server is not None:
+            self._openai_server_started = False
+            stack.callback(self._openai_server.close_immediately)
+            # Mark stopped before `cancel_all()` so in-flight HTTP turns and
+            # immediate follow-ups see HTTP 503 (`server_stopped`) instead of
+            # HTTP 410 (`session_gone`).
+            self._openai_server.mark_stopped()
           self.manager.cancel_all()
       except Exception as exc:
         self._stop_error = str(exc)
@@ -452,6 +679,12 @@ class RolloutWorker(abstract_worker.Worker):
       on_complete: Optional[Callable[[datatypes.RolloutResponse], None]] = None,
   ) -> datatypes.RolloutResponse | List[datatypes.RolloutResponse]:
     """Coroutine method for single or batched generate requests."""
+    if self._openai_mode == openai_wire.OpenAIServerMode.STATELESS_EVAL:
+      raise RuntimeError(
+          "RolloutWorker.generate() is not supported when"
+          " openai_server_config.mode=STATELESS_EVAL; send requests to"
+          " /v1/chat/completions instead."
+      )
     self._ensure_initialized()
     req_list = (
         [requests]
@@ -522,7 +755,17 @@ class RolloutWorker(abstract_worker.Worker):
     self.state = WorkerState.SYNCING
     t0 = self._otel.record_pre_weight_sync_start()
     self._record_round(sync_request, "idle")
-    result = await self.manager.pre_weight_sync(sync_request, **kwargs)
+    eval_server = self._eval_server()
+    try:
+      if eval_server is not None:
+        await eval_server.pause_for_weight_sync(
+            drain_timeout_s=self.config.drain_timeout_s
+        )
+      result = await self.manager.pre_weight_sync(sync_request, **kwargs)
+    except BaseException:
+      if eval_server is not None:
+        eval_server.resume_after_weight_sync()
+      raise
     self._otel.record_weight_sync_phase("pre", t0)
     self._record_round(sync_request, "prepared")
     return result
@@ -599,6 +842,8 @@ class RolloutWorker(abstract_worker.Worker):
     """Publishes the new weights and resumes serving."""
     t0 = otel_metrics.perf_counter_s()
     result = await self.manager.post_weight_sync(sync_request, **kwargs)
+    if (eval_server := self._eval_server()) is not None:
+      eval_server.resume_after_weight_sync()
     mgr_version = self.manager._policy_version  # pylint: disable=protected-access
     if mgr_version > 0 or self._policy_version == 0:
       self._policy_version = mgr_version
@@ -677,6 +922,8 @@ class RolloutWorker(abstract_worker.Worker):
   ) -> Any:
     """Discards the round and resumes serving the previous weights."""
     res = await self.manager.abort_weight_sync(sync_request, **kwargs)
+    if (eval_server := self._eval_server()) is not None:
+      eval_server.resume_after_weight_sync()
     self.state = WorkerState.READY
     self._record_round(sync_request, "aborted")
     if self._sync_round["phase"] == "aborted":
