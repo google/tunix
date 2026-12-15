@@ -688,11 +688,17 @@ class Qwen3VisionTower(nnx.Module):
     return merged_flat, ds_flat
 
 
-def _iter_visual_safetensors(file_dir: str) -> dict[str, jax.Array]:
-  """Reads only `model.visual.*` tensors from an HF safetensors directory."""
+def _iter_visual_safetensors(file_dir: str) -> dict[str, np.ndarray]:
+  """Reads only `model.visual.*` tensors as host NumPy arrays.
+
+  Returns plain host `np.ndarray` values (not local CPU PjRt `jax.Array`s) so
+  downstream `reshape`/`.T`/`jax.device_put` work on both MCJAX and Pathways
+  (`JAX_PLATFORMS=proxy,cpu`), where cross-client PjRt->proxy copies fail.
+  """
   index_path = os.path.join(file_dir, "model.safetensors.index.json")
-  tensors: dict[str, jax.Array] = {}
-  # Use framework="flax" so BF16 safetensors load cleanly without numpy errors.
+  tensors: dict[str, np.ndarray] = {}
+  # Use framework="flax" so BF16 safetensors decode cleanly, then materialize
+  # to host NumPy float32 to detach from the local CPU PjRt client.
   cpu_dev = jax.devices("cpu")[0]
   if os.path.isfile(index_path):
     weight_map = json.loads(open(index_path, encoding="utf-8").read())[
@@ -708,7 +714,7 @@ def _iter_visual_safetensors(file_dir: str) -> dict[str, jax.Array]:
             os.path.join(file_dir, shard), framework="flax"
         ) as sf:
           for key in keys:
-            tensors[key] = sf.get_tensor(key)
+            tensors[key] = np.asarray(sf.get_tensor(key), dtype=np.float32)
   else:
     files = sorted(glob.glob(os.path.join(file_dir, "*.safetensors")))
     if not files:
@@ -718,7 +724,7 @@ def _iter_visual_safetensors(file_dir: str) -> dict[str, jax.Array]:
         with safe_flax.safe_open(path, framework="flax") as sf:
           for key in sf.keys():
             if key.startswith("model.visual.") or key.startswith("visual."):
-              tensors[key] = sf.get_tensor(key)
+              tensors[key] = np.asarray(sf.get_tensor(key), dtype=np.float32)
   return tensors
 
 
@@ -752,7 +758,7 @@ def load_vision_tower_from_safetensors(
       else None
   )
 
-  def _get(suffix: str) -> jax.Array:
+  def _get(suffix: str) -> np.ndarray:
     for prefix in ("model.visual.", "visual."):
       k = prefix + suffix
       if k in raw_tensors:
@@ -760,10 +766,10 @@ def load_vision_tower_from_safetensors(
     raise KeyError(f"Missing visual tensor {suffix!r} in {file_dir}")
 
   def _arr(x: jax.Array | np.ndarray) -> jax.Array:
-    arr = jnp.asarray(x, dtype=p_dtype)
+    host = np.asarray(x, dtype=jnp.dtype(p_dtype))
     if replicated is not None:
-      return jax.device_put(arr, replicated)
-    return arr
+      return jax.device_put(host, replicated)
+    return jnp.asarray(host)
 
   def _load_linear(mod: nnx.Linear, prefix: str) -> None:
     w = _get(f"{prefix}.weight")
