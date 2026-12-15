@@ -117,6 +117,24 @@ def create_store(
   return mem_store
 
 
+def drop_step(
+    trajectory: trajectory_lib.Trajectory[Any], step_id: int
+) -> trajectory_lib.Trajectory[Any]:
+  """Returns a copy of `trajectory` without step `step_id`.
+
+  Args:
+    trajectory: The trajectory to copy.
+    step_id: The ID of the step to leave out.
+
+  Raises:
+    ValueError: If `trajectory` has no step `step_id`.
+  """
+  steps = [s for s in trajectory.steps if s.step_id != step_id]
+  if len(steps) == len(trajectory.steps):
+    raise ValueError(f"Trajectory has no step {step_id}.")
+  return trajectory.model_copy(update={"steps": steps})
+
+
 def execute_command(
     cmd: base.BaseCommand,
     reader: store.TrajectoryReader,
