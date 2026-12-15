@@ -9,6 +9,7 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 from tunix.trajectory import db_engine
 
 
@@ -287,6 +288,120 @@ class DbEngineTest(parameterized.TestCase):
       self, payload: dict[str, Any]
   ) -> None:
     self.assertEqual(db_engine._serialize_json(payload), json.dumps(payload))
+
+  def test_serialize_json_raw_json_round_trips_as_json_object(
+      self,
+  ) -> None:
+    engine = db_engine.create_trajectory_engine(
+        db_engine.EngineConfig(url="sqlite:///:memory:")
+    )
+    self.addCleanup(engine.dispose)
+    metadata = sa.MetaData()
+    items = sa.Table(
+        "items",
+        metadata,
+        sa.Column("item_id", sa.String, primary_key=True),
+        sa.Column("payload", sa.JSON(), nullable=False),
+    )
+    metadata.create_all(engine)
+    json_text = json.dumps(
+        {"step_id": 1, "items": ["x", 2], "nested": {"k": 3}}
+    )
+
+    with engine.begin() as conn:
+      conn.execute(
+          items.insert(),
+          {
+              "item_id": "row1",
+              "payload": db_engine.RawJson(json_text),
+          },
+      )
+    with engine.connect() as conn:
+      saved = conn.execute(
+          sa.select(items.c.payload).where(items.c.item_id == "row1")
+      ).scalar_one()
+
+    self.assertIsInstance(saved, dict)
+    self.assertEqual(
+        saved, {"step_id": 1, "items": ["x", 2], "nested": {"k": 3}}
+    )
+
+  def test_serialize_json_raw_json_strips_null_byte_escapes(
+      self,
+  ) -> None:
+    engine = db_engine.create_trajectory_engine(
+        db_engine.EngineConfig(url="sqlite:///:memory:")
+    )
+    self.addCleanup(engine.dispose)
+    metadata = sa.MetaData()
+    items = sa.Table(
+        "items",
+        metadata,
+        sa.Column("item_id", sa.String, primary_key=True),
+        sa.Column("payload", sa.JSON(), nullable=False),
+    )
+    metadata.create_all(engine)
+    json_text = json.dumps({
+        "stdout": "+ \x01\x00\x00\x00Pill",
+        "nested": ["ok", "a\x00b", 42],
+        "literal_escaped_backslash": r"\u0000",
+        "backslash_then_nul": "\\\x00",
+        "long_backslash_run": "\\" * 16_000,
+    })
+
+    with engine.begin() as conn:
+      conn.execute(
+          items.insert(),
+          {
+              "item_id": "row1",
+              "payload": db_engine.RawJson(json_text),
+          },
+      )
+    with engine.connect() as conn:
+      saved = conn.execute(
+          sa.select(items.c.payload).where(items.c.item_id == "row1")
+      ).scalar_one()
+
+    self.assertEqual(
+        saved,
+        {
+            "stdout": "+ \x01Pill",
+            "nested": ["ok", "ab", 42],
+            "literal_escaped_backslash": r"\u0000",
+            "backslash_then_nul": "\\",
+            "long_backslash_run": "\\" * 16_000,
+        },
+    )
+
+  def test_raw_json_unconfigured_json_dumps_raises_type_error(
+      self,
+  ) -> None:
+    payload = db_engine.RawJson("{}")
+
+    with self.assertRaises(TypeError):
+      json.dumps(payload)
+
+  def test_serialize_json_raw_json_postgresql_jsonb_bind_processor_avoids_double_encoding(
+      self,
+  ) -> None:
+    # Use the driver-free base dialect so SQLAlchemy 2.1+ does not import
+    # `psycopg` when constructing the JSONB bind processor.
+    pg_dialect = postgresql.base.PGDialect(
+        json_serializer=db_engine._serialize_json
+    )
+    bind_processor = (
+        postgresql.JSONB().dialect_impl(pg_dialect).bind_processor(pg_dialect)
+    )
+    if bind_processor is None:
+      self.fail("Expected a PostgreSQL JSONB bind processor.")
+    clean_json = json.dumps({"step_id": 1, "nested": {"k": "v"}})
+    nul_json = json.dumps({"stdout": "a\x00b", "literal": r"\u0000"})
+
+    self.assertEqual(bind_processor(db_engine.RawJson(clean_json)), clean_json)
+    self.assertEqual(
+        json.loads(bind_processor(db_engine.RawJson(nul_json))),
+        {"stdout": "ab", "literal": r"\u0000"},
+    )
 
   def test_engine_config_defaults_match_single_writer_budget(self) -> None:
     config = db_engine.EngineConfig(url="sqlite:///:memory:")
