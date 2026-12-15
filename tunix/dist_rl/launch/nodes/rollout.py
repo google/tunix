@@ -519,11 +519,17 @@ def _rollout_config(
   num_experts = vllm["routed_experts_num_experts"]
   max_prompt_length = int(rollout["max_prompt_length"])
   max_tokens_to_generate = int(rollout["total_generation_steps"])
-  image_batch_shape = hp.config_mapping("dist_training_config").get(
-      "image_batch_shape"
-  )
+  dist_train = hp.config_mapping("dist_training_config")
+  image_batch_shape = dist_train.get("image_batch_shape")
   max_images = (
       int(image_batch_shape[0]) if image_batch_shape is not None else None
+  )
+  audio_batch_shape = dist_train.get("audio_batch_shape")
+  max_audio_clips = (
+      int(audio_batch_shape[0]) if audio_batch_shape is not None else None
+  )
+  max_audio_length = (
+      int(audio_batch_shape[1]) if audio_batch_shape is not None else None
   )
   episode_timeout_secs = _episode_timeout_secs(hp)
   config = rollout_worker.RolloutConfig(
@@ -533,6 +539,8 @@ def _rollout_config(
       max_response_length=max_tokens_to_generate,
       kv_cache_size=max_prompt_length + max_tokens_to_generate,
       max_images=max_images,
+      max_audio_clips=max_audio_clips,
+      max_audio_length=max_audio_length,
       temperature=float(rollout["temperature"]),
       top_p=float(rollout["top_p"]),
       # <= 0 disables top-k filtering in both the vanilla and vLLM samplers.
@@ -692,7 +700,8 @@ def _vllm_passthrough_kwargs(
     kwargs["disable_log_stats"] = False
   if _is_multimodal_rollout(hp):
     kwargs.setdefault("language_model_only", False)
-    kwargs.setdefault("disable_chunked_mm_input", True)
+    if not kwargs["enable_prefix_caching"]:
+      kwargs.setdefault("disable_chunked_mm_input", True)
     # Enable TPU MMEncoderJITManager for multimodal vision towers (e.g.,
     # Qwen3-VL / Qwen3.5) so vision encoding runs as a cached XLA JIT program
     # instead of op-by-op eager TorchAX (~1000x faster per batch on TPU).

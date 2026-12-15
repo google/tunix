@@ -559,14 +559,176 @@ class MappingVllmJaxTest(parameterized.TestCase):
         hf[f'{p1}.mlp.down_proj.weight'].T,
     )
 
-  def test_preprocess_rejects_tp_greater_than_one(self):
+  def test_preprocess_rejects_non_positive_tp_size(self):
     cfg = _make_hybrid_config(use_tied_embedding=True)
     state = nnx.state(qwen3p5_model.Qwen3p5(cfg, rngs=nnx.Rngs(0)))
 
-    with self.assertRaisesRegex(
-        NotImplementedError, 'tensor_parallel_size=1 only'
-    ):
-      mapping_vllm_jax.preprocess_src_state(state, tp_size=2)
+    with self.assertRaisesRegex(ValueError, 'tp_size >= 1'):
+      mapping_vllm_jax.preprocess_src_state(state, tp_size=0)
+
+  def test_moe_and_tp4_with_kv_replication_matches_vllm_layouts(self):
+    # Mirrors Qwen3.5-35B-A3B at TP=4: num_heads=8, num_kv_heads=2 < tp_size=4
+    # (2x KV head replication), linear_num_key_heads=4, linear_num_value_heads=8,
+    # MoE experts=8, hidden_dim=16 (divisible by tp_size=4), shared_expert=16.
+    cfg = qwen3p5_model.ModelConfig(
+        num_layers=2,
+        vocab_size=32,
+        embed_dim=16,
+        hidden_dim=16,
+        num_heads=8,
+        head_dim=8,
+        num_kv_heads=2,
+        rope_theta=10_000_000,
+        norm_eps=1e-6,
+        use_tied_embedding=False,
+        use_norm_offset=True,
+        attn_output_gate=True,
+        partial_rotary_factor=0.25,
+        layer_types=(
+            qwen3p5_model.LayerType.LINEAR_ATTENTION,
+            qwen3p5_model.LayerType.FULL_ATTENTION,
+        ),
+        linear_num_key_heads=4,
+        linear_num_value_heads=8,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        linear_conv_kernel_dim=4,
+        num_experts=8,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=16,
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.bfloat16,
+    )
+    tp = 4
+    model = qwen3p5_model.Qwen3p5(cfg, rngs=nnx.Rngs(0))
+    orig_state = _populate_distinct_weights(nnx.state(model))
+
+    d = cfg.embed_dim
+    i_dim = cfg.hidden_dim
+    e = cfg.num_experts
+    v = cfg.vocab_size
+    q_w = 2 * cfg.num_heads * cfg.head_dim  # 128
+    kv_rep_w = tp * cfg.head_dim  # 32 (2 heads replicated 2x -> 4 heads)
+    key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim  # 16
+    val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim  # 32
+    conv_dim = 2 * key_dim + val_dim  # 64
+    nv = cfg.linear_num_value_heads  # 8
+    p = 'vllm_model.language_model'
+    dst_state = {
+        f'{p}.model.embed_tokens.weight': jnp.zeros((v, d), jnp.bfloat16),
+        f'{p}.lm_head.weight': jnp.zeros((v, d), jnp.bfloat16),
+        f'{p}.model.norm.weight': jnp.zeros((d,), jnp.bfloat16),
+        f'{p}.model.layers.0.input_layernorm.weight': jnp.zeros((d,), jnp.bfloat16),
+        f'{p}.model.layers.0.post_attention_layernorm.weight': jnp.zeros((d,), jnp.bfloat16),
+        f'{p}.model.layers.0.linear_attn.in_proj_qkvz.weight': jnp.zeros((d, conv_dim + val_dim), jnp.bfloat16),
+        f'{p}.model.layers.0.linear_attn.in_proj_ba.weight': jnp.zeros((d, 2 * nv), jnp.bfloat16),
+        f'{p}.model.layers.0.linear_attn.conv1d.weight': jnp.zeros((conv_dim, 1, 4), jnp.bfloat16),
+        f'{p}.model.layers.0.linear_attn.dt_bias': jnp.zeros((nv,), jnp.bfloat16),
+        f'{p}.model.layers.0.linear_attn.A_log': jnp.zeros((nv,), jnp.float32),
+        f'{p}.model.layers.0.linear_attn.norm.weight': jnp.zeros((cfg.linear_value_head_dim,), jnp.bfloat16),
+        f'{p}.model.layers.0.linear_attn.out_proj.weight': jnp.zeros((val_dim, d), jnp.bfloat16),
+        f'{p}.model.layers.0.mlp.gate.weight': jnp.zeros((e, d), jnp.bfloat16),
+        f'{p}.model.layers.0.mlp.experts.routed_experts.w13_weight': jnp.zeros((e, d, 2 * i_dim), jnp.bfloat16),
+        f'{p}.model.layers.0.mlp.experts.routed_experts.w2_weight': jnp.zeros((e, i_dim, d), jnp.bfloat16),
+        f'{p}.model.layers.0.mlp.shared_expert.gate_up_proj.weight': jnp.zeros((d, 2 * i_dim), jnp.bfloat16),
+        f'{p}.model.layers.0.mlp.shared_expert.down_proj.weight': jnp.zeros((i_dim, d), jnp.bfloat16),
+        f'{p}.model.layers.0.mlp.shared_expert_gate.weight': jnp.zeros((1, d), jnp.bfloat16),
+        f'{p}.model.layers.1.input_layernorm.weight': jnp.zeros((d,), jnp.bfloat16),
+        f'{p}.model.layers.1.post_attention_layernorm.weight': jnp.zeros((d,), jnp.bfloat16),
+        f'{p}.model.layers.1.self_attn.qkv_proj.weight': jnp.zeros((d, q_w + 2 * kv_rep_w), jnp.bfloat16),
+        f'{p}.model.layers.1.self_attn.o_proj.weight': jnp.zeros((cfg.num_heads * cfg.head_dim, d), jnp.bfloat16),
+        f'{p}.model.layers.1.self_attn.q_norm.weight': jnp.zeros((cfg.head_dim,), jnp.bfloat16),
+        f'{p}.model.layers.1.self_attn.k_norm.weight': jnp.zeros((cfg.head_dim,), jnp.bfloat16),
+        f'{p}.model.layers.1.mlp.gate.weight': jnp.zeros((e, d), jnp.bfloat16),
+        f'{p}.model.layers.1.mlp.experts.routed_experts.w13_weight': jnp.zeros((e, d, 2 * i_dim), jnp.bfloat16),
+        f'{p}.model.layers.1.mlp.experts.routed_experts.w2_weight': jnp.zeros((e, i_dim, d), jnp.bfloat16),
+        f'{p}.model.layers.1.mlp.shared_expert.gate_up_proj.weight': jnp.zeros((d, 2 * i_dim), jnp.bfloat16),
+        f'{p}.model.layers.1.mlp.shared_expert.down_proj.weight': jnp.zeros((i_dim, d), jnp.bfloat16),
+        f'{p}.model.layers.1.mlp.shared_expert_gate.weight': jnp.zeros((1, d), jnp.bfloat16),
+    }
+
+    preprocessed = mapping_vllm_jax.preprocess_src_state(orig_state, tp_size=tp)
+    transferred = gen_utils.transfer_state_with_mappings(
+        src_state=preprocessed,
+        dst_state=dst_state,
+        key_mappings=mapping_vllm_jax.MULTIMODAL_TO_HF_MAPPINGS,
+        transpose_keys=mapping_vllm_jax.TO_HF_TRANSPOSE_KEYS,
+        tp_size=tp,
+    )
+
+    # Every target key must be populated.
+    for key, orig_zero in dst_state.items():
+      self.assertFalse(
+          np.array_equal(transferred[key], orig_zero),
+          msg=f'Target {key} was not updated',
+      )
+
+    # Verify router & shared_expert_gate transpose (D, out) -> (out, D).
+    np.testing.assert_array_equal(
+        transferred[f'{p}.model.layers.0.mlp.gate.weight'],
+        orig_state['layers'][0]['mlp']['router']['kernel'].get_value().T,
+    )
+    np.testing.assert_array_equal(
+        transferred[f'{p}.model.layers.0.mlp.shared_expert_gate.weight'],
+        orig_state['layers'][0]['mlp']['shared_expert_gate']['kernel'].get_value().T,
+    )
+
+    # Verify TP=4 QKV interleaving + 2x KV head replication:
+    # Shard 0 & 1 get KV head 0; Shard 2 & 3 get KV head 1.
+    q_orig = orig_state['layers'][1]['attn']['q_proj']['w'].get_value().reshape(d, -1)
+    k_orig = orig_state['layers'][1]['attn']['k_proj']['w'].get_value()  # (D, 2, H)
+    v_orig = orig_state['layers'][1]['attn']['v_proj']['w'].get_value()  # (D, 2, H)
+    qkv_actual = transferred[f'{p}.model.layers.1.self_attn.qkv_proj.weight']
+    shard_w = (q_w + 2 * kv_rep_w) // tp
+    for r in range(tp):
+      shard = qkv_actual[:, r * shard_w : (r + 1) * shard_w]
+      kv_head = r // 2
+      expected_shard = jnp.concatenate(
+          [
+              q_orig[:, r * (q_w // tp) : (r + 1) * (q_w // tp)],
+              k_orig[:, kv_head, :],
+              v_orig[:, kv_head, :],
+          ],
+          axis=-1,
+      )
+      np.testing.assert_array_equal(shard, expected_shard)
+
+    # Verify MoE w13 TP=4 interleaving: shard r gets [w1_r, w3_r].
+    w13_orig = orig_state['layers'][0]['mlp']['experts_gate_up'].get_value()
+    w13_actual = transferred[f'{p}.model.layers.0.mlp.experts.routed_experts.w13_weight']
+    w1_orig, w3_orig = w13_orig[:, :, :i_dim], w13_orig[:, :, i_dim:]
+    local_i = i_dim // tp
+    for r in range(tp):
+      shard = w13_actual[:, :, r * (2 * local_i) : (r + 1) * (2 * local_i)]
+      expected_shard = jnp.concatenate(
+          [
+              w1_orig[:, :, r * local_i : (r + 1) * local_i],
+              w3_orig[:, :, r * local_i : (r + 1) * local_i],
+          ],
+          axis=-1,
+      )
+      np.testing.assert_array_equal(shard, expected_shard)
+
+    # Verify GDN in_proj_qkvz TP=4 interleaving with [key_dim, key_dim, val_dim, val_dim].
+    qkv_gdn = orig_state['layers'][0]['linear_attn']['in_proj_qkv']['kernel'].get_value()
+    z_gdn = orig_state['layers'][0]['linear_attn']['in_proj_z']['kernel'].get_value()
+    q_g = qkv_gdn[:, :key_dim]
+    k_g = qkv_gdn[:, key_dim : 2 * key_dim]
+    v_g = qkv_gdn[:, 2 * key_dim :]
+    qkvz_actual = transferred[f'{p}.model.layers.0.linear_attn.in_proj_qkvz.weight']
+    sw = (conv_dim + val_dim) // tp
+    for r in range(tp):
+      shard = qkvz_actual[:, r * sw : (r + 1) * sw]
+      expected_shard = jnp.concatenate(
+          [
+              q_g[:, r * (key_dim // tp) : (r + 1) * (key_dim // tp)],
+              k_g[:, r * (key_dim // tp) : (r + 1) * (key_dim // tp)],
+              v_g[:, r * (val_dim // tp) : (r + 1) * (val_dim // tp)],
+              z_gdn[:, r * (val_dim // tp) : (r + 1) * (val_dim // tp)],
+          ],
+          axis=-1,
+      )
+      np.testing.assert_array_equal(shard, expected_shard)
 
   def test_preprocess_rejects_lora_adapter_leaves(self):
     lora_state = nnx.State({

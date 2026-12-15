@@ -306,11 +306,15 @@ class VanillaSampler(
     # and copying triggers massive memory overhead and OOMs. Donating the input
     # state allows the XLA compiler to reuse the memory buffer in-place,
     # completely avoiding allocation/copy overhead.
-    self._compiled_decode_fn = jax.jit(self._decode_fn, donate_argnums=(1,))
+    self._compiled_decode_fn = jax.jit(
+        self._decode_fn,
+        donate_argnums=(1,),
+        static_argnames=('temperature',),
+    )
     self._compiled_prefill_fn = jax.jit(
         self._prefill_fn,
         donate_argnums=(1,),
-        static_argnames=('echo',),
+        static_argnames=('echo', 'temperature'),
     )
     self._supports_decode_only_last_token: bool = (
         'decode_only_last_token'
@@ -642,6 +646,7 @@ class VanillaSampler(
       eos: jax.Array,
       cache: Cache,
       sampler_state: _SamplingState,
+      temperature: float | None = None,
   ) -> _SamplingState:
     """Samples a token from the logits."""
 
@@ -673,7 +678,10 @@ class VanillaSampler(
       logits_buffer = updated_args['logits_buffer']
       logprobs_buffer = updated_args['logprobs_buffer']
     else:
-      if self.config.temperature <= 0.0 or self.config.top_p is None:
+      eff_temp = (
+          self.config.temperature if temperature is None else float(temperature)
+      )
+      if eff_temp <= 0.0 or self.config.top_p is None:
         next_token_candidate, logp = sample_best(
             logits, return_logprobs=(logprobs_buffer is not None)
         )
@@ -682,7 +690,7 @@ class VanillaSampler(
         next_token_candidate, logp = sample_top_p(
             logits,
             key,
-            self.config.temperature,
+            eff_temp,
             self.config.top_p,
             self.config.top_k,
             return_logprobs=(logprobs_buffer is not None),
@@ -715,6 +723,7 @@ class VanillaSampler(
       deepstack_embeds: jnp.ndarray | None = None,
       mrope_positions: jnp.ndarray | None = None,
       echo: bool = True,
+      temperature: float | None = None,
   ) -> _SamplingState:
     """Performs prefill."""
     batch_size = sampler_state.token_buffer.shape[0]
@@ -826,17 +835,19 @@ class VanillaSampler(
         cache=cache,
         eos=self.eos_ids,
         sampler_state=updated_sampling_state,
+        temperature=temperature,
     )
 
   def _decode_fn(
       self,
       params: list[statelib.State],
       sampling_state: _SamplingState,
+      temperature: float | None = None,
   ) -> _SamplingState:
     """Internal generating function (to be jitted)."""
 
     def sample_with_params(sampler_state: _SamplingState) -> _SamplingState:
-      return self._sample_step(params, sampler_state)
+      return self._sample_step(params, sampler_state, temperature=temperature)
 
     def cond_fn(sampler_state: _SamplingState) -> jax.Array:
       return (
@@ -846,7 +857,10 @@ class VanillaSampler(
     return jax.lax.while_loop(cond_fn, sample_with_params, sampling_state)
 
   def _sample_step(
-      self, params: list[statelib.State], sampler_state: _SamplingState
+      self,
+      params: list[statelib.State],
+      sampler_state: _SamplingState,
+      temperature: float | None = None,
   ) -> _SamplingState:
     """Performs a single sampling step."""
     decoding_step = sampler_state.decoding_step
@@ -870,6 +884,7 @@ class VanillaSampler(
         cache=cache,
         eos=self.eos_ids,
         sampler_state=sampler_state,
+        temperature=temperature,
     )
 
     if updated_sampler_state.logits_buffer is not None:
@@ -909,6 +924,7 @@ class VanillaSampler(
       ) = None,
       max_audio_length: int | None = None,
       max_audio_clips: int | None = None,
+      temperature: float | None = None,
       require_unfiltered: bool = False,
       **kwargs,
   ) -> (
@@ -968,7 +984,9 @@ class VanillaSampler(
       )
       utils.validate_unfiltered_sampling({
           **kwargs,
-          'temperature': self.config.temperature,
+          'temperature': (
+              self.config.temperature if temperature is None else temperature
+          ),
           'top_p': self.config.top_p,
           'top_k': 0 if self.config.top_k is None else self.config.top_k,
           'beam_size': self.config.beam_size,
@@ -1112,12 +1130,22 @@ class VanillaSampler(
     processed_audios = None
     if audios is not None:
       if is_gemma4:
+        effective_max_audio_length = (
+            max_audio_length
+            if max_audio_length is not None
+            else getattr(self.config, 'max_audio_length', None)
+        )
+        effective_max_audio_clips = (
+            max_audio_clips
+            if max_audio_clips is not None
+            else getattr(self.config, 'max_audio_clips', None)
+        )
         processed_audios, tokens = audio_processor.process_gemma4_inputs(
             audios=audios,  # pyrefly: ignore[bad-argument-type]
             tokens=tokens,
             audio_encoder=self.transformer.audio_encoder,  # pyrefly: ignore[missing-attribute]
-            max_audio_length=max_audio_length,
-            max_audio_clips=max_audio_clips,
+            max_audio_length=effective_max_audio_length,
+            max_audio_clips=effective_max_audio_clips,
         )
       else:
         raise NotImplementedError('Audio support only implemented for Gemma4.')
@@ -1232,6 +1260,12 @@ class VanillaSampler(
         buffer_length=self.cache_size if use_fixed_buffer else None,
         decode_start_positions=decode_start_positions,
     )
+    req_temp: float | None = None
+    if temperature is not None and float(temperature) != float(
+        self.config.temperature
+    ):
+      req_temp = float(temperature)
+
     sampling_state = self._compiled_prefill_fn(
         self._flattened_transformer_state,
         sampling_state,
@@ -1241,10 +1275,13 @@ class VanillaSampler(
         deepstack_embeds=batched_deepstack_embeds,
         mrope_positions=batched_mrope_positions,
         echo=echo,
+        temperature=req_temp,
     )
 
     sampling_state = self._compiled_decode_fn(
-        self._flattened_transformer_state, sampling_state
+        self._flattened_transformer_state,
+        sampling_state,
+        temperature=req_temp,
     )
     token_buffers = sampling_state.token_buffer
     logits_buffers = sampling_state.logits_buffer

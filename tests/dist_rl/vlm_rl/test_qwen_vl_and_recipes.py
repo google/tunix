@@ -516,7 +516,10 @@ def test_decode_video_frames_timelens_cv2_and_qwen_env():
     media_vllm = env.get_rollout_media(
         prompt_payload=obs, tokenizer=tok, vision_encoder=None, is_vllm=True
     )
-    assert "videos" in media_vllm and media_vllm["videos"][0].ndim == 4
+    assert "videos" in media_vllm and len(media_vllm["videos"]) == 1
+    vid_arr, vid_meta = media_vllm["videos"][0]
+    assert vid_arr.ndim == 4
+    assert vid_meta["do_sample_frames"] is False
 
 
 def test_qwen_multimodal_vllm_weight_mappings_and_frozen_filter():

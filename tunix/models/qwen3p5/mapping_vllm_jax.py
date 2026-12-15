@@ -16,21 +16,21 @@
 
 Targets `VllmModelWrapper`'s internal `runner.state` (`dict[str, jax.Array]`
 with 2D linear weights stored as `(in_features, out_features)`), as consumed by
-`VllmSampler._update_params_jax` and `RaidenSynchronizer` at
-`tensor_parallel_size=1`.
+`VllmSampler._update_params_jax` and `RaidenSynchronizer` for both dense and
+MoE Qwen3.5 models at `tensor_parallel_size >= 1`.
 
 Precondition: Target parameter names (`vllm_model.model.*` and
-`vllm_model.lm_head.weight`) correspond to vLLM's causal LM class
-`Qwen3_5ForCausalLM`. Because official Qwen3.5 Hugging Face checkpoints declare
-`Qwen3_5ForConditionalGeneration` (which nests language weights under
-`language_model.*`), callers initializing vLLM from those checkpoints must pass
-`hf_overrides={'architectures': ['Qwen3_5ForCausalLM']}`.
+`vllm_model.lm_head.weight`) correspond to vLLM's causal LM classes
+`Qwen3_5ForCausalLM` / `Qwen3_5MoeForCausalLM`. Multimodal
+`Qwen3_5ForConditionalGeneration` / `Qwen3_5MoeForConditionalGeneration`
+nest language weights under `vllm_model.language_model.*`
+(`VLLM_JAX_MULTIMODAL_MAPPING`).
 """
 
 from __future__ import annotations
 
 import collections
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import dataclasses
 from typing import TypeAlias, TypedDict
 
@@ -54,10 +54,9 @@ class VllmJaxMapping(TypedDict):
 
 # In tpu-inference, Qwen3.5 runs through VllmModelWrapper, whose internal
 # runner.state is a TP-dependent flat dict keyed by `vllm_model.*` paths
-# (`Qwen3_5ForCausalLM`) with 2D linear weights stored in
-# (in_features, out_features) layout. Callers loading official multimodal
-# Qwen3.5 checkpoints must set
-# `hf_overrides={'architectures': ['Qwen3_5ForCausalLM']}`.
+# (`Qwen3_5ForCausalLM` / `Qwen3_5MoeForCausalLM`) with 2D linear weights stored
+# in (in_features, out_features) layout, except router/shared_expert_gate
+# weights which stay in (out_features, in_features) PyTorch layout.
 TO_HF_MAPPINGS: dict[str, MappingEntry] = {
     'embedder.input_embedding': (
         'vllm_model.model.embed_tokens.weight',
@@ -86,6 +85,31 @@ TO_HF_MAPPINGS: dict[str, MappingEntry] = {
     'layers.*.mlp.down_proj.kernel': (
         'vllm_model.model.layers.*.mlp.down_proj.weight',
         ('model', None),
+    ),
+    # MoE (Qwen3.5-35B-A3B / 397B-A17B)
+    'layers.*.mlp.router.kernel': (
+        'vllm_model.model.layers.*.mlp.gate.weight',
+        (None, None),
+    ),
+    'layers.*.mlp.experts_gate_up': (
+        'vllm_model.model.layers.*.mlp.experts.routed_experts.w13_weight',
+        (None, None, 'model'),
+    ),
+    'layers.*.mlp.experts_down': (
+        'vllm_model.model.layers.*.mlp.experts.routed_experts.w2_weight',
+        (None, 'model', None),
+    ),
+    'layers.*.mlp.shared_expert.gate_up_proj.kernel': (
+        'vllm_model.model.layers.*.mlp.shared_expert.gate_up_proj.weight',
+        (None, 'model'),
+    ),
+    'layers.*.mlp.shared_expert.down_proj.kernel': (
+        'vllm_model.model.layers.*.mlp.shared_expert.down_proj.weight',
+        ('model', None),
+    ),
+    'layers.*.mlp.shared_expert_gate.kernel': (
+        'vllm_model.model.layers.*.mlp.shared_expert_gate.weight',
+        (None, None),
     ),
     'layers.*.attn.qkv_proj.w': (
         'vllm_model.model.layers.*.self_attn.qkv_proj.weight',
@@ -137,9 +161,12 @@ LORA_TO_HF_MAPPINGS: dict[str, MappingEntry] = {}
 
 # Tunix conv1d.kernel is (K, 1, conv_dim) while vLLM conv1d.weight is
 # (conv_dim, 1, K). Untied Tunix lm_head.w is (D, V) while vLLM ParallelLMHead
-# keeps (V, D).
+# keeps (V, D). MoE router and shared_expert_gate stay in (out, in) layout in
+# vLLM (replicated nn.Linear / ReplicatedLinear).
 TO_HF_TRANSPOSE_KEYS: dict[str, tuple[int, ...]] = {
     'layers.*.linear_attn.conv1d.kernel': (2, 1, 0),
+    'layers.*.mlp.router.kernel': (1, 0),
+    'layers.*.mlp.shared_expert_gate.kernel': (1, 0),
     'lm_head.w': (1, 0),
 }
 
@@ -151,6 +178,8 @@ class _LayerFusionSpec:
   suffixes: tuple[str, ...]
   target_tail: tuple[str, ...]
   flatten_3d_inputs: bool = False
+  is_qkv: bool = False
+  is_gdn_qkvz: bool = False
 
   @property
   def suffix_depth(self) -> int:
@@ -163,19 +192,29 @@ _LAYER_FUSION_SPECS: tuple[_LayerFusionSpec, ...] = (
         suffixes=('attn.q_proj.w', 'attn.k_proj.w', 'attn.v_proj.w'),
         target_tail=('attn', 'qkv_proj', 'w'),
         flatten_3d_inputs=True,
+        is_qkv=True,
     ),
     _LayerFusionSpec(
         suffixes=('mlp.gate_proj.kernel', 'mlp.up_proj.kernel'),
         target_tail=('mlp', 'gate_up_proj', 'kernel'),
     ),
-    # QwenGatedDeltaNetAttention sets gqa_interleaved_layout=False, using
-    # contiguous [qkv, z] and [b, a] concatenation for TP=1.
+    _LayerFusionSpec(
+        suffixes=(
+            'mlp.shared_expert.gate_proj.kernel',
+            'mlp.shared_expert.up_proj.kernel',
+        ),
+        target_tail=('mlp', 'shared_expert', 'gate_up_proj', 'kernel'),
+    ),
+    # QwenGatedDeltaNetAttention sets gqa_interleaved_layout=False, with
+    # logical output_sizes [key_dim, key_dim, value_dim, value_dim] and
+    # [num_v_heads, num_v_heads].
     _LayerFusionSpec(
         suffixes=(
             'linear_attn.in_proj_qkv.kernel',
             'linear_attn.in_proj_z.kernel',
         ),
         target_tail=('linear_attn', 'in_proj_qkvz', 'kernel'),
+        is_gdn_qkvz=True,
     ),
     _LayerFusionSpec(
         suffixes=(
@@ -271,10 +310,72 @@ def _align_operand_shardings(arrays: list[jax.Array]) -> list[jax.Array]:
   return aligned
 
 
+def _unshard_trailing_axes(arr: jax.Array, keep_prefix_axes: int = 1) -> jax.Array:
+  """Reshards `arr` so axes >= `keep_prefix_axes` are unsharded on Explicit meshes."""
+  if not isinstance(arr.sharding, jax.sharding.NamedSharding):
+    return arr
+  mesh = arr.sharding.mesh
+  if jax.sharding.AxisType.Explicit not in mesh.axis_types:
+    return arr
+  spec = arr.sharding.spec
+  if all(
+      (spec[i] if i < len(spec) else None) is None
+      for i in range(keep_prefix_axes, arr.ndim)
+  ):
+    return arr
+  new_spec = tuple(
+      (spec[i] if i < len(spec) else None) for i in range(keep_prefix_axes)
+  ) + (None,) * (arr.ndim - keep_prefix_axes)
+  return jax.sharding.reshard(
+      arr, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*new_spec))
+  )
+
+
+def _reorder_concatenated(
+    tensor: jax.Array,
+    split_sizes: Sequence[int],
+    tp_size: int,
+    dim: int = -1,
+) -> jax.Array:
+  """Reorders a fused projection tensor into vLLM's TP-interleaved layout.
+
+  Mirrors `tpu_inference.layers.common.utils.reorder_concatenated_tensor_for_sharding`:
+  for each TP shard `r`, places the `r`-th slice of every logical sub-projection
+  contiguously so `PartitionSpec(..., 'model')` hands each TP rank its exact
+  local `[proj0_r, proj1_r, ...]` block without cross-shard communication.
+  """
+  if tp_size <= 1:
+    return tensor
+  if dim < 0:
+    dim += tensor.ndim
+  old_shape = tensor.shape
+  if sum(split_sizes) != old_shape[dim]:
+    raise ValueError(
+        f'Sum of split_sizes {list(split_sizes)} ({sum(split_sizes)}) does not'
+        f' match tensor shape {old_shape} along axis {dim}.'
+    )
+  splits: list[jax.Array] = []
+  offset = 0
+  for sz in split_sizes:
+    if sz % tp_size != 0:
+      raise ValueError(
+          f'Split size {sz} along axis {dim} is not divisible by'
+          f' tp_size={tp_size}.'
+      )
+    piece = jax.lax.slice_in_dim(tensor, offset, offset + sz, axis=dim)
+    piece_shape = (
+        old_shape[:dim] + (tp_size, sz // tp_size) + old_shape[dim + 1 :]
+    )
+    splits.append(piece.reshape(piece_shape))
+    offset += sz
+  return jnp.concatenate(splits, axis=dim + 1).reshape(old_shape)
+
+
 def _fuse_layer_group(
     spec: _LayerFusionSpec,
     layer_prefix: FlatKey,
     parts: dict[str, tuple[FlatKey, StateLeaf]],
+    tp_size: int = 1,
 ) -> tuple[FlatKey, StateLeaf]:
   """Concatenates one layer's projection leaves according to `spec`."""
   if len(parts) != len(spec.suffixes):
@@ -283,38 +384,71 @@ def _fuse_layer_group(
         f' {spec.suffixes}, got {tuple(sorted(parts))}.'
     )
   arrays: list[jax.Array] = []
-  for suffix in spec.suffixes:
+  for idx, suffix in enumerate(spec.suffixes):
     arr = _unwrap_array(parts[suffix][1])
     if spec.flatten_3d_inputs:
+      if (
+          spec.is_qkv
+          and idx in (1, 2)
+          and tp_size > 1
+          and arr.ndim == 3
+          and arr.shape[1] < tp_size
+      ):
+        num_kv_heads = int(arr.shape[1])
+        if tp_size % num_kv_heads != 0:
+          raise ValueError(
+              f'tp_size={tp_size} must be divisible by num_kv_heads='
+              f'{num_kv_heads} for KV-head replication.'
+          )
+        arr = _unshard_trailing_axes(arr, keep_prefix_axes=1)
+        arr = jnp.repeat(arr, tp_size // num_kv_heads, axis=1)
       arr = arr.reshape(arr.shape[0], -1)
     arrays.append(arr)
+
   _, first_param = parts[spec.suffixes[0]]
   fused = jnp.concatenate(_align_operand_shardings(arrays), axis=-1)
+  if tp_size > 1:
+    if spec.is_gdn_qkvz:
+      qkv_width = int(arrays[0].shape[-1])
+      val_dim = int(arrays[1].shape[-1])
+      if qkv_width <= val_dim or (qkv_width - val_dim) % 2 != 0:
+        raise ValueError(
+            f'Invalid GDN in_proj_qkv/in_proj_z widths ({qkv_width}, {val_dim})'
+            f' for layer {layer_prefix!r}.'
+        )
+      key_dim = (qkv_width - val_dim) // 2
+      split_sizes = [key_dim, key_dim, val_dim, val_dim]
+    else:
+      split_sizes = [int(a.shape[-1]) for a in arrays]
+    fused = _reorder_concatenated(fused, split_sizes, tp_size, dim=-1)
   return layer_prefix + spec.target_tail, _wrap_like(first_param, fused)
 
 
 def preprocess_src_state(src_state: nnx.State, tp_size: int = 1) -> nnx.State:
   """Fuses Tunix Qwen3.5 projections to match vLLM's VllmModelWrapper state.
 
+  Supports both dense and MoE Qwen3.5 models at `tp_size >= 1`, including
+  TP-interleaved packing for fused projections (`qkv_proj`, `gate_up_proj`,
+  `shared_expert.gate_up_proj`, `in_proj_qkvz`, `in_proj_ba`, and MoE
+  `experts_gate_up` -> `w13_weight`) and KV-head replication when
+  `tp_size > num_kv_heads`.
+
   Args:
     src_state: Tunix Qwen3.5 `nnx.State`.
-    tp_size: Rollout tensor-parallel degree. Only `tp_size == 1` is currently
-      supported; `tp_size > 1` requires TP-interleaved packing for fused
-      projections and is rejected explicitly.
+    tp_size: Rollout tensor-parallel degree (`>= 1`).
 
   Returns:
-    A new `nnx.State` with fused QKV, MLP gate/up, and GDN projections.
+    A new `nnx.State` with fused/reordered QKV, MLP/MoE, and GDN projections.
 
   Raises:
-    NotImplementedError: If `tp_size != 1` or if LoRA adapter leaves are
-      present in `src_state`.
-    ValueError: If any layer has a partially populated fusion group or if
-      operands belong to distinct JAX meshes.
+    ValueError: If `tp_size < 1`, if any layer has a partially populated fusion
+      group, if split sizes are incompatible with `tp_size`, or if operands
+      belong to distinct JAX meshes.
+    NotImplementedError: If LoRA adapter leaves are present in `src_state`.
   """
-  if tp_size != 1:
-    raise NotImplementedError(
-        'Qwen3.5 vLLM weight sync currently supports tensor_parallel_size=1'
-        f' only; got tp_size={tp_size}.'
+  if tp_size < 1:
+    raise ValueError(
+        f'Qwen3.5 vLLM weight sync requires tp_size >= 1; got tp_size={tp_size}.'
     )
 
   new_flat_state: list[tuple[FlatKey, StateLeaf]] = []
@@ -340,11 +474,23 @@ def preprocess_src_state(src_state: nnx.State, tp_size: int = 1) -> nnx.State:
       new_flat_state.append(
           (keys, _wrap_like(param, arr.reshape(-1, arr.shape[-1])))
       )
+    elif src_key.endswith('.mlp.experts_gate_up') and tp_size > 1:
+      arr = _unshard_trailing_axes(_unwrap_array(param), keep_prefix_axes=2)
+      if arr.ndim != 3 or arr.shape[-1] % 2 != 0:
+        raise ValueError(
+            f'Expected 3D experts_gate_up with even last dim, got {arr.shape}'
+            f' for {src_key!r}.'
+        )
+      inter = int(arr.shape[-1]) // 2
+      reordered = _reorder_concatenated(arr, [inter, inter], tp_size, dim=-1)
+      new_flat_state.append((keys, _wrap_like(param, reordered)))
     else:
       new_flat_state.append((keys, param))
 
   for (spec, layer_prefix), parts in grouped.items():
-    new_flat_state.append(_fuse_layer_group(spec, layer_prefix, parts))
+    new_flat_state.append(
+        _fuse_layer_group(spec, layer_prefix, parts, tp_size=tp_size)
+    )
 
   return nnx.from_flat_state(new_flat_state)
 

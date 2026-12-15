@@ -654,6 +654,7 @@ def compute_per_token_logps(
     eos_id: int,
     images: jax.Array | Any | None = None,
     audios: Any = None,
+    audio_lengths: jax.Array | None = None,
     visual_embeds: jax.Array | None = None,
     deepstack_embeds: jax.Array | None = None,
     mrope_positions: jax.Array | None = None,
@@ -795,7 +796,15 @@ def compute_per_token_logps(
   if images is not None:
     model_kwargs["images"] = images
   if audios is not None and model_call_contains(model, "audios"):
-    model_kwargs["audios"] = audios
+    if audio_lengths is not None and not hasattr(audios, "sequence_lengths"):
+      from tunix.models.gemma4 import config as gemma4_config_lib  # pylint: disable=g-import-not-at-top
+
+      model_kwargs["audios"] = gemma4_config_lib.PreprocessedAudioInput(
+          audios=jnp.asarray(audios, dtype=jnp.float32),
+          sequence_lengths=jnp.asarray(audio_lengths, dtype=jnp.int32),
+      )
+    else:
+      model_kwargs["audios"] = audios
   if visual_embeds is not None and model_call_contains(model, "visual_embeds"):
     model_kwargs["visual_embeds"] = visual_embeds
   if deepstack_embeds is not None and model_call_contains(

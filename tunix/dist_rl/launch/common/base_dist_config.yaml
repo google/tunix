@@ -335,6 +335,8 @@ dist_training_config:
   segment_alignment_boundary: 1
   # Fixed padded image shape [max_images, height, width, channels] for VLM RL.
   image_batch_shape: null
+  # Fixed padded audio shape [max_audio_clips, max_audio_length] for Audio RL.
+  audio_batch_shape: null
   # Precomputed visual token embedding shape [max_visual_tokens, embed_dim]
   # for Qwen3-VL / Qwen3.5 VLM & video RL.
   visual_embed_shape: null

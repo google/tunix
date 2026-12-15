@@ -33,8 +33,17 @@ rollout_engine: "inprocess_vllm"
 vllm_config:
   init_with_random_weights: false
   hbm_utilization: 0.6
+  max_num_batched_tokens: 16896
   skip_jax_precompile: true
   dtype: "bfloat16"
+  engine_kwargs:
+    compilation_config:
+      cudagraph_mm_encoder: true
+      encoder_cudagraph_max_frames_per_batch: 448
+    mm_processor_kwargs:
+      videos_kwargs:
+        do_resize: false
+        do_sample_frames: false
 rollout_config:
   max_prompt_length: 16384
   total_generation_steps: 512
@@ -70,6 +79,7 @@ rl_training_config:
   mini_batch_size: 16
   train_micro_batch_size: 1
   compute_logps_micro_batch_size: 1
+  compute_logps_chunk_size: 1024
   max_seq_tokens_per_device: 20480
   actor_optimizer_config:
     opt_type: "adamw"

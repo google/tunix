@@ -64,6 +64,8 @@ class RolloutConfig(base_rollout.RolloutConfig):
   drain_timeout_s: float = timeouts.DEFAULT_DRAIN_TIMEOUT_S
   staging_max_bytes: int | None = None
   max_images: int | None = None
+  max_audio_clips: int | None = None
+  max_audio_length: int | None = None
 
   def __post_init__(self) -> None:
     super().__post_init__()

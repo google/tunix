@@ -178,7 +178,7 @@ def process_gemma4_inputs(
     )
     padded_audio_lengths = np.zeros(
         shape=(batch_size, max_audio_clips),
-        dtype=int,
+        dtype=np.int32,
     )
     for b, clips in enumerate(audios):
       for i, clip in enumerate(clips):

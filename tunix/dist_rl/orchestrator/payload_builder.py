@@ -202,6 +202,8 @@ def create_trainer_payloads(
             completion_ids=c_arr,
             completion_mask=act_arr,
             images=item.images,
+            audios=item.traj.get("audios"),
+            audio_lengths=item.traj.get("audio_lengths"),
             visual_embeds=item.traj.get("visual_embeds"),
             deepstack_embeds=item.traj.get("deepstack_embeds"),
             mrope_positions=item.traj.get("mrope_positions"),

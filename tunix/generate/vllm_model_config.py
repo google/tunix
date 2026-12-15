@@ -197,21 +197,15 @@ def validate_vllm_rollout_config(
         f" {model_name!r}; use inprocess_vllm instead."
     )
   if sampler_type == "inprocess_vllm" and is_qwen3p5_model(model_name):
-    if is_qwen3p5_moe_model(model_name):
-      raise NotImplementedError(
-          "Qwen3.5 MoE vLLM rollout weight sync without MaxText is not yet"
-          f" implemented for {model_name!r}; only dense Qwen3.5 variants are"
-          " supported."
-      )
     if use_lora:
       raise NotImplementedError(
           "Qwen3.5 LoRA vLLM rollout weight sync without MaxText is not yet"
           f" implemented for {model_name!r}; disable LoRA or use MaxText."
       )
-    if tp_size != 1:
-      raise NotImplementedError(
-          "Qwen3.5 vLLM rollout weight sync currently supports"
-          f" tensor_parallel_size=1 only; got tensor_parallel_size={tp_size}."
+    if tp_size < 1:
+      raise ValueError(
+          "Qwen3.5 vLLM rollout weight sync requires tensor_parallel_size >= 1;"
+          f" got tensor_parallel_size={tp_size}."
       )
     if not init_with_random_weights and not multimodal:
       raise ValueError(
@@ -267,11 +261,6 @@ def vllm_mapping_config_for_model(
 
     return mappings_lib.MappingConfig(**gemma4_mapping.VLLM_JAX_MAPPING)
   if is_qwen3p5_model(model_name):
-    if is_qwen3p5_moe_model(model_name):
-      raise NotImplementedError(
-          "Qwen3.5 MoE vLLM JAX weight mapping is not yet implemented for"
-          f" {model_name!r}; only dense Qwen3.5 variants are supported."
-      )
     from tunix.models.qwen3p5 import (  # pylint: disable=g-import-not-at-top
         mapping_vllm_jax as qwen3p5_mapping,
     )

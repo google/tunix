@@ -1668,6 +1668,40 @@ class SparseMoeBlock(nnx.Module):
         dtype=config.dtype,
     )
 
+  def _run_routed_experts(
+      self,
+      x: jax.Array,
+      selected: jax.Array,
+      weights: jax.Array,
+      gate_up_w: jax.Array,
+      down_w: jax.Array,
+  ) -> jax.Array:
+    """Runs grouped-GEMM routed experts via `ragged_dot`."""
+    bsz, seq_len, dim = x.shape
+    num_tokens = bsz * seq_len
+    flat_x = x.reshape(num_tokens, dim)
+    selected_flat = selected.reshape(-1)
+    order = jnp.argsort(selected_flat)
+    inv_order = jnp.argsort(order)
+    tok_indices = jnp.repeat(jnp.arange(num_tokens), self.top_k)[order]
+    sorted_x = flat_x[tok_indices]
+    group_sizes = jnp.bincount(selected_flat, length=self.num_experts).astype(
+        jnp.int32
+    )
+    ragged_dot_fn = (
+        kernels_lib.gpu_ragged_dot
+        if jax.default_backend() == 'gpu'
+        else jax.lax.ragged_dot
+    )
+    gu = ragged_dot_fn(sorted_x, gate_up_w, group_sizes=group_sizes)
+    gate, up = jnp.split(gu, 2, axis=-1)
+    act = nnx.silu(gate) * up
+    sorted_out = ragged_dot_fn(act, down_w, group_sizes=group_sizes)
+    exp_out = sorted_out[inv_order].reshape(bsz, seq_len, self.top_k, dim)
+    return jnp.sum(
+        exp_out.astype(jnp.float32) * weights[..., None], axis=2
+    ).astype(self.dtype)
+
   @jax.named_scope('sparse_moe')
   def __call__(
       self,
@@ -1681,33 +1715,61 @@ class SparseMoeBlock(nnx.Module):
 
     router_logits = self.router(flat_x).astype(jnp.float32)
     routing_probs = jax.nn.softmax(router_logits, axis=-1)
+    _, router_selected = jax.lax.top_k(routing_probs, self.top_k)
     if forced_routed_experts is not None:
-      selected = jnp.asarray(forced_routed_experts, dtype=jnp.int32).reshape(
-          -1, self.top_k
+      forced = jnp.asarray(
+          forced_routed_experts, dtype=router_selected.dtype
+      ).reshape(-1, self.top_k)
+      # Replay only when all top-k expert ids are valid in [0, num_experts);
+      # unset (-1) slots (padding or final unrouted token) fall back to router.
+      is_replayed = jnp.all(
+          (forced >= 0) & (forced < self.num_experts), axis=-1, keepdims=True
       )
-      weights = jnp.take_along_axis(routing_probs, selected, axis=-1)
+      selected = jnp.where(is_replayed, forced, router_selected)
     else:
-      weights, selected = jax.lax.top_k(routing_probs, self.top_k)
+      selected = router_selected
+    weights = jnp.take_along_axis(routing_probs, selected, axis=-1)
     weights = weights / jnp.maximum(
         jnp.sum(weights, axis=-1, keepdims=True), jnp.float32(1e-9)
     )
+    selected_3d = selected.reshape(bsz, seq_len, self.top_k)
+    weights_3d = weights.reshape(bsz, seq_len, self.top_k)
 
-    # Gather selected expert weights per token (clean & exact on TPU/CPU).
-    gate_up_w = self.experts_gate_up[...].astype(self.dtype)[selected]  # [N, K, D, 2I]
-    down_w = self.experts_down[...].astype(self.dtype)[selected]  # [N, K, I, D]
-    gu = jnp.einsum('nd,nkdh->nkh', flat_x, gate_up_w)
-    gate, up = jnp.split(gu, 2, axis=-1)
-    act = nnx.silu(gate) * up
-    exp_out = jnp.einsum('nki,nkid->nkd', act, down_w)
-    routed_out = jnp.sum(
-        exp_out.astype(jnp.float32) * weights[..., None], axis=1
-    ).astype(self.dtype)
+    gate_up_w = self.experts_gate_up[...].astype(self.dtype)
+    down_w = self.experts_down[...].astype(self.dtype)
+
+    mesh = pxla.thread_resources.env.physical_mesh
+    use_fsdp_shard_map = (
+        not mesh.empty
+        and jax.devices()[0].platform != 'cpu'
+        and 'fsdp' in mesh.axis_names
+        and mesh.shape['fsdp'] > 1
+        and bsz % mesh.shape['fsdp'] == 0
+    )
+    if use_fsdp_shard_map:
+      routed_out = shard_map(
+          self._run_routed_experts,
+          mesh=mesh,
+          in_specs=(
+              P('fsdp', None, None),
+              P('fsdp', None, None),
+              P('fsdp', None, None),
+              P(None, None, None),
+              P(None, None, None),
+          ),
+          out_specs=P('fsdp', None, None),
+          check_rep=False,
+      )(x, selected_3d, weights_3d, gate_up_w, down_w)
+    else:
+      routed_out = self._run_routed_experts(
+          x, selected_3d, weights_3d, gate_up_w, down_w
+      )
 
     shared_out = self.shared_expert(x)
     shared_gate = jax.nn.sigmoid(
         self.shared_expert_gate(flat_x).astype(jnp.float32)
     ).reshape(bsz, seq_len, 1)
-    return routed_out.reshape(bsz, seq_len, dim) + (
+    return routed_out + (
         shared_out.astype(jnp.float32) * shared_gate
     ).astype(self.dtype)
 

@@ -1105,7 +1105,7 @@ class StandardRLProgram(RLProgram):
   ) -> None:
     """Rejects post-rollout truncation that changes a scored trajectory."""
     for payload in payloads:
-      if payload.images is not None:
+      if payload.images is not None or payload.audios is not None:
         raise ValueError("OPD currently supports text-only teacher scoring.")
       if not np.any(np.asarray(payload.completion_mask) > 0):
         continue
@@ -1765,6 +1765,8 @@ class StandardRLProgram(RLProgram):
         # actual training forward rather than a freshly re-gated one.
         routed_experts=batch.routed_experts,
         images=batch.images,
+        audios=batch.audios,
+        audio_lengths=batch.audio_lengths,
         visual_embeds=batch.visual_embeds,
         deepstack_embeds=batch.deepstack_embeds,
         mrope_positions=batch.mrope_positions,
@@ -2049,6 +2051,8 @@ class StandardRLProgram(RLProgram):
                 segment_ids=batch.segment_ids,
                 segment_positions=batch.segment_positions,
                 images=batch.images,
+                audios=batch.audios,
+                audio_lengths=batch.audio_lengths,
                 visual_embeds=batch.visual_embeds,
                 deepstack_embeds=batch.deepstack_embeds,
                 mrope_positions=batch.mrope_positions,

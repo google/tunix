@@ -109,6 +109,8 @@ class TrajectoryCollectorEngine:
       routed_experts_num_experts: int | None = None,
       max_prompt_length: int | None = None,
       max_images: int | None = None,
+      max_audio_clips: int | None = None,
+      max_audio_length: int | None = None,
   ):
     if (
         sampler is None
@@ -143,6 +145,12 @@ class TrajectoryCollectorEngine:
     )
     self.max_images: int | None = (
         None if max_images is None else int(max_images)
+    )
+    self.max_audio_clips: int | None = (
+        None if max_audio_clips is None else int(max_audio_clips)
+    )
+    self.max_audio_length: int | None = (
+        None if max_audio_length is None else int(max_audio_length)
     )
     self._sampler_sample_params = frozenset(
         inspect.signature(sampler.sample).parameters
@@ -203,6 +211,7 @@ class TrajectoryCollectorEngine:
     sampler_time_s = 0.0
     is_first_model_call = True
     episode_images: np.ndarray | None = None
+    episode_audios: list[np.ndarray] | None = None
 
     # Note: model_call is an async coroutine callback invoked directly by
     # TrajectoryCollectEngine on the asyncio event loop without blocking
@@ -210,7 +219,7 @@ class TrajectoryCollectorEngine:
     async def model_call(
         chat_completions, env=None, max_generation_steps=None, **kwargs
     ):
-      nonlocal sampler_time_s, is_first_model_call, episode_images
+      nonlocal sampler_time_s, is_first_model_call, episode_images, episode_audios
       is_turn0, is_first_model_call = is_first_model_call, False
       await self._unpaused.wait()
       generation_kwargs = dict(self.request.generation_kwargs)
@@ -335,6 +344,14 @@ class TrajectoryCollectorEngine:
       audios = None
       if getattr(type(env), "get_rollout_audios", None) is not None:
         audios = env.get_rollout_audios()
+        if audios is not None:
+          if isinstance(audios, np.ndarray):
+            episode_audios = [np.asarray(audios, dtype=np.float32).reshape(-1)]
+          else:
+            episode_audios = [
+                np.asarray(clip, dtype=np.float32).reshape(-1)
+                for clip in audios
+            ]
       sampling_req = sampler_lib.SamplingRequest(
           request_id=self.traj_id,
           prompt=prompt_payload,
@@ -371,6 +388,20 @@ class TrajectoryCollectorEngine:
           and prepared_images is not None
       ):
         sample_kwargs["max_images"] = self.max_images
+      if (
+          "max_audio_clips" in self._sampler_sample_params
+          and "max_audio_clips" not in sample_kwargs
+          and self.max_audio_clips is not None
+          and audios is not None
+      ):
+        sample_kwargs["max_audio_clips"] = self.max_audio_clips
+      if (
+          "max_audio_length" in self._sampler_sample_params
+          and "max_audio_length" not in sample_kwargs
+          and self.max_audio_length is not None
+          and audios is not None
+      ):
+        sample_kwargs["max_audio_length"] = self.max_audio_length
       sample_start = time.perf_counter()
       try:
         res = await self.sampler.sample(sampling_req, **sample_kwargs)
@@ -461,6 +492,18 @@ class TrajectoryCollectorEngine:
     self._inner_engine = inner_engine
     rl_traj = await inner_engine.collect(mode="Token")
     episode_images = self._align_episode_images(rl_traj, episode_images)
+    if episode_audios:
+      max_audio_len = max((int(a.size) for a in episode_audios), default=0)
+      if max_audio_len > 0:
+        audio_arr = np.zeros(
+            (len(episode_audios), max_audio_len), dtype=np.float32
+        )
+        audio_lens = np.zeros((len(episode_audios),), dtype=np.int32)
+        for clip_idx, clip in enumerate(episode_audios):
+          audio_arr[clip_idx, : clip.size] = clip
+          audio_lens[clip_idx] = clip.size
+        rl_traj["audios"] = audio_arr
+        rl_traj["audio_lengths"] = audio_lens
     if getattr(type(self.env), "finalize_visual_features", None) is not None:
       vision_encoder = getattr(
           getattr(self.sampler, "transformer", None), "vision_encoder", None

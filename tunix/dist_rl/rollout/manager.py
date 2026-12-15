@@ -241,6 +241,10 @@ class RolloutManager:
       collector_kwargs["max_prompt_length"] = self.config.max_prompt_length
     if getattr(self.config, "max_images", None) is not None:
       collector_kwargs["max_images"] = self.config.max_images
+    if getattr(self.config, "max_audio_clips", None) is not None:
+      collector_kwargs["max_audio_clips"] = self.config.max_audio_clips
+    if getattr(self.config, "max_audio_length", None) is not None:
+      collector_kwargs["max_audio_length"] = self.config.max_audio_length
     if self.trajectory_store is not None:
       collector_kwargs["trajectory_store"] = self.trajectory_store
     if self.config.store_routed_experts:

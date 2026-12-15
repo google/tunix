@@ -81,6 +81,16 @@ def _compute_per_token_logps(
       images=(
           None if payload.images is None else jnp.asarray(payload.images)
       ),
+      audios=(
+          None
+          if getattr(payload, "audios", None) is None
+          else jnp.asarray(payload.audios)
+      ),
+      audio_lengths=(
+          None
+          if getattr(payload, "audio_lengths", None) is None
+          else jnp.asarray(payload.audio_lengths)
+      ),
       visual_embeds=(
           None
           if getattr(payload, "visual_embeds", None) is None
@@ -547,6 +557,16 @@ class TrainerWorker(abstract_worker.Worker):
               routed_experts=None if routed is None else routed[sl],
               token_mask=None if token_mask is None else token_mask[sl],
               images=None if images is None else images[sl],
+              audios=(
+                  None
+                  if getattr(items, "audios", None) is None
+                  else np.asarray(items.audios)[sl]
+              ),
+              audio_lengths=(
+                  None
+                  if getattr(items, "audio_lengths", None) is None
+                  else np.asarray(items.audio_lengths)[sl]
+              ),
               visual_embeds=(
                   None
                   if getattr(items, "visual_embeds", None) is None

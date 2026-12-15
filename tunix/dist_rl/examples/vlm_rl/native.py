@@ -735,10 +735,40 @@ class QwenVisionEnv(base_environment.BaseTaskEnv):
     if is_vllm:
       if self._video_frames is not None:
         vid_arr = np.stack(
-            [np.asarray(f.convert("RGB"), dtype=np.uint8) for f in self._video_frames],
+            [
+                np.asarray(f.convert("RGB"), dtype=np.uint8)
+                for f in self._video_frames
+            ],
             axis=0,
         )
-        return {"videos": [vid_arr]}
+        num_frames = int(vid_arr.shape[0])
+        h, w = int(vid_arr.shape[1]), int(vid_arr.shape[2])
+        # Encode exact decoded timestamps via virtual 100 Hz indices so vLLM's
+        # `Qwen3VLProcessingInfo._calculate_timestamps` emits the exact
+        # `<{ts:.1f} seconds>` tokens matching TimeLens ground-truth spans.
+        fps_scale = 100.0
+        if self._video_timestamps and len(self._video_timestamps) == num_frames:
+          frame_indices = [
+              max(0, int(round(float(ts) * fps_scale)))
+              for ts in self._video_timestamps
+          ]
+          total_num_frames = max(num_frames, max(frame_indices) + 1)
+          eff_fps = fps_scale
+        else:
+          frame_indices = list(range(num_frames))
+          total_num_frames = num_frames
+          eff_fps = float(self.video_fps)
+        video_metadata = {
+            "total_num_frames": total_num_frames,
+            "fps": eff_fps,
+            "width": w,
+            "height": h,
+            "duration": float(total_num_frames) / eff_fps,
+            "video_backend": "opencv",
+            "frames_indices": frame_indices,
+            "do_sample_frames": False,
+        }
+        return {"videos": [(vid_arr, video_metadata)]}
       if self._pil_images:
         return {"images": list(self._pil_images)}
       return {}
@@ -868,6 +898,7 @@ class AudioEnv(base_environment.BaseTaskEnv):
       *,
       task: avqa.AudioTask,
       sample_rate: int = 16000,
+      max_audio_seconds: float = 30.0,
       max_steps: int = 1,
       group_index: int = 0,
       num_generations: int = 1,
@@ -884,11 +915,14 @@ class AudioEnv(base_environment.BaseTaskEnv):
     )
     self.audio_task = task
     self.sample_rate = int(sample_rate)
+    self.max_audio_samples = int(round(float(max_audio_seconds) * self.sample_rate))
     self._audios: list[np.ndarray] = []
 
   def _initial_observation(self) -> str:
     self._audios = [
-        avqa.load_wav_16khz_mono(p, target_sr=self.sample_rate)
+        avqa.load_wav_16khz_mono(p, target_sr=self.sample_rate)[
+            : self.max_audio_samples
+        ]
         for p in self.audio_task.audio_paths
     ]
     prompt = self.audio_task.prompt

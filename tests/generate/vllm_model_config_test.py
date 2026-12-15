@@ -115,11 +115,19 @@ class VllmModelConfigTest(parameterized.TestCase):
         vllm_model_config.vllm_hf_overrides_for_model("/ckpt/myqwen3/items")
     )
 
-    with self.assertRaisesRegex(NotImplementedError, "Qwen3.5 MoE"):
-      vllm_model_config.vllm_mapping_config_for_model(
-          "Qwen/Qwen3.5-35B-A3B",
-          weight_sync_mode=common_datatypes.WeightSyncMode.RAIDEN,
-      )
+    qwen3p5_moe_cfg = vllm_model_config.vllm_mapping_config_for_model(
+        "Qwen/Qwen3.5-35B-A3B",
+        weight_sync_mode=common_datatypes.WeightSyncMode.RAIDEN,
+        multimodal=True,
+    )
+    self.assertIs(
+        qwen3p5_moe_cfg.preprocess_src_state,
+        qwen3p5_mapping.preprocess_src_state,
+    )
+    self.assertEqual(
+        qwen3p5_moe_cfg.to_hf_mappings,
+        qwen3p5_mapping.MULTIMODAL_TO_HF_MAPPINGS,
+    )
     self.assertEmpty(
         vllm_model_config.vllm_hf_overrides_for_model("Qwen/Qwen3.5-35B-A3B")
     )
@@ -193,24 +201,14 @@ class VllmModelConfigTest(parameterized.TestCase):
           "use inprocess_vllm instead",
       ),
       (
-          "Qwen/Qwen3.5-35B-A3B",
-          "inprocess_vllm",
-          1,
-          "raiden",
-          False,
-          True,
-          NotImplementedError,
-          "Qwen3.5 MoE",
-      ),
-      (
           "Qwen/Qwen3.5-2B",
           "inprocess_vllm",
-          2,
+          0,
           "raiden",
           False,
           True,
-          NotImplementedError,
-          "tensor_parallel_size=1 only",
+          ValueError,
+          "tensor_parallel_size >= 1",
       ),
       (
           "Qwen/Qwen3.5-0.8B",
@@ -269,6 +267,15 @@ class VllmModelConfigTest(parameterized.TestCase):
           "Qwen/Qwen3.5-0.8B",
           "inprocess_vllm",
           1,
+          common_datatypes.WeightSyncMode.RAIDEN,
+          "",
+          False,
+          True,
+      ),
+      (
+          "Qwen/Qwen3.5-35B-A3B",
+          "inprocess_vllm",
+          4,
           common_datatypes.WeightSyncMode.RAIDEN,
           "",
           False,

@@ -149,6 +149,12 @@ def build_batch_config(
       if image_batch_shape is not None
       else {}
   )
+  audio_batch_shape = dist_train.get("audio_batch_shape")
+  if audio_batch_shape is not None:
+    image_options["audio_batch_shape"] = (
+        int(audio_batch_shape[0]),
+        int(audio_batch_shape[1]),
+    )
   visual_embed_shape = dist_train.get("visual_embed_shape")
   if visual_embed_shape is not None:
     image_options["visual_embed_shape"] = (

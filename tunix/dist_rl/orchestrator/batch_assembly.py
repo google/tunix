@@ -339,6 +339,7 @@ def _fill_one_chunk_entries(
     segment_alignment_boundary: int,
     max_images_per_row: int | None = None,
     max_visual_tokens_per_row: int | None = None,
+    max_audios_per_row: int | None = None,
 ) -> tuple[
     tuple[
         tuple[tuple[packing.PackItem, str, datatypes.RLTrainerPayload], ...],
@@ -347,7 +348,11 @@ def _fill_one_chunk_entries(
     list[tuple[packing.PackItem, str, datatypes.RLTrainerPayload]],
 ]:
   """Selects one FFD chunk over `(PackItem, trajectory_id, payload)` entries."""
-  if max_images_per_row is not None or max_visual_tokens_per_row is not None:
+  if (
+      max_images_per_row is not None
+      or max_visual_tokens_per_row is not None
+      or max_audios_per_row is not None
+  ):
     if max_images_per_row is not None and max_images_per_row <= 0:
       raise ValueError(
           f"max_images_per_row must be positive, got {max_images_per_row}."
@@ -360,6 +365,10 @@ def _fill_one_chunk_entries(
           "max_visual_tokens_per_row must be positive, got"
           f" {max_visual_tokens_per_row}."
       )
+    if max_audios_per_row is not None and max_audios_per_row <= 0:
+      raise ValueError(
+          f"max_audios_per_row must be positive, got {max_audios_per_row}."
+      )
     order = sorted(
         range(len(entries)),
         key=lambda idx: entries[idx][0].num_tokens,
@@ -371,6 +380,7 @@ def _fill_one_chunk_entries(
     bin_tokens: list[int] = []
     bin_images: list[int] = []
     bin_vis_tokens: list[int] = []
+    bin_audios: list[int] = []
     leftover_indices: list[int] = []
     align = max(1, int(segment_alignment_boundary))
     for idx in order:
@@ -385,6 +395,11 @@ def _fill_one_chunk_entries(
           0
           if entry[2].visual_embeds is None
           else int(np.asarray(entry[2].visual_embeds).shape[0])
+      )
+      n_aud = (
+          0
+          if entry[2].audios is None
+          else int(np.asarray(entry[2].audios).shape[0])
       )
       if n_tok > budget:
         raise ValueError(
@@ -403,6 +418,11 @@ def _fill_one_chunk_entries(
             f"Trajectory carries {n_vis} visual tokens, exceeding packed row"
             f" visual token budget {max_visual_tokens_per_row}."
         )
+      if max_audios_per_row is not None and n_aud > max_audios_per_row:
+        raise ValueError(
+            f"Trajectory carries {n_aud} audio clips, exceeding packed row"
+            f" audio clip budget {max_audios_per_row}."
+        )
       placed = False
       for b_idx, cur_bin in enumerate(bins):
         if len(cur_bin) >= max_segments:
@@ -417,6 +437,11 @@ def _fill_one_chunk_entries(
             and bin_vis_tokens[b_idx] + n_vis > max_visual_tokens_per_row
         ):
           continue
+        if (
+            max_audios_per_row is not None
+            and bin_audios[b_idx] + n_aud > max_audios_per_row
+        ):
+          continue
         used = bin_tokens[b_idx]
         start = ((used + align - 1) // align) * align if used > 0 else 0
         if start + n_tok <= budget:
@@ -424,6 +449,7 @@ def _fill_one_chunk_entries(
           bin_tokens[b_idx] = start + n_tok
           bin_images[b_idx] += n_img
           bin_vis_tokens[b_idx] += n_vis
+          bin_audios[b_idx] += n_aud
           placed = True
           break
       if not placed:
@@ -432,6 +458,7 @@ def _fill_one_chunk_entries(
           bin_tokens.append(n_tok)
           bin_images.append(n_img)
           bin_vis_tokens.append(n_vis)
+          bin_audios.append(n_aud)
         else:
           leftover_indices.append(idx)
     leftover_indices.sort()
@@ -590,6 +617,7 @@ class BatchConfig:
   segment_alignment_boundary: int = packing.DEFAULT_SEGMENT_ALIGNMENT_BOUNDARY
   num_data_shards: int | None = None
   image_batch_shape: tuple[int, int, int, int] | None = None
+  audio_batch_shape: tuple[int, int] | None = None
   visual_embed_shape: tuple[int, int] | None = None
   deepstack_num_layers: int = 0
   use_mrope: bool = False
@@ -603,6 +631,7 @@ class BatchConfig:
     self.max_seq_token_per_tpu = resolved
     if (
         self.image_batch_shape is not None
+        or self.audio_batch_shape is not None
         or self.visual_embed_shape is not None
     ) and (
         resolved is None
@@ -612,8 +641,9 @@ class BatchConfig:
         )
     ):
       raise ValueError(
-          "image_batch_shape / visual_embed_shape requires either fixed padded"
-          " token lengths or max_seq_tokens_per_device sequence packing."
+          "image_batch_shape / audio_batch_shape / visual_embed_shape requires"
+          " either fixed padded token lengths or max_seq_tokens_per_device"
+          " sequence packing."
       )
     if self.deepstack_num_layers < 0:
       raise ValueError(
@@ -1129,6 +1159,8 @@ def to_rl_trainer_payload(
     lineage_context: lineage.LineageContext | None = None,
     padding_stats: PaddingStats | None = None,
     images: np.ndarray | None = None,
+    audios: np.ndarray | None = None,
+    audio_lengths: np.ndarray | None = None,
     visual_embeds: np.ndarray | None = None,
     deepstack_embeds: np.ndarray | None = None,
     mrope_positions: np.ndarray | None = None,
@@ -1147,6 +1179,8 @@ def to_rl_trainer_payload(
       completion_mask=chunk.completion_mask,
       advantages=chunk.advantages,
       images=images,
+      audios=audios,
+      audio_lengths=audio_lengths,
       visual_embeds=visual_embeds,
       deepstack_embeds=deepstack_embeds,
       mrope_positions=mrope_positions,
@@ -1235,6 +1269,7 @@ class SequencePackedBatchAssembler:
       ),
       start_batch_index: int = 0,
       image_batch_shape: tuple[int, int, int, int] | None = None,
+      audio_batch_shape: tuple[int, int] | None = None,
       visual_embed_shape: tuple[int, int] | None = None,
       deepstack_num_layers: int = 0,
       use_mrope: bool = False,
@@ -1296,6 +1331,14 @@ class SequencePackedBatchAssembler:
     ):
       raise ValueError("image_batch_shape must be [max_images, H, W, 3].")
     self.image_batch_shape = image_batch_shape
+    if audio_batch_shape is not None and (
+        len(audio_batch_shape) != 2
+        or any(size < 1 for size in audio_batch_shape)
+    ):
+      raise ValueError(
+          "audio_batch_shape must be [max_audio_clips, max_audio_length]."
+      )
+    self.audio_batch_shape = audio_batch_shape
     if visual_embed_shape is not None and (
         len(visual_embed_shape) != 2
         or any(size < 1 for size in visual_embed_shape)
@@ -1340,6 +1383,8 @@ class SequencePackedBatchAssembler:
       max_segments: int,
       is_final_batch: bool,
       images: np.ndarray | None = None,
+      audios: np.ndarray | None = None,
+      audio_lengths: np.ndarray | None = None,
       visual_embeds: np.ndarray | None = None,
       deepstack_embeds: np.ndarray | None = None,
       mrope_positions: np.ndarray | None = None,
@@ -1381,6 +1426,8 @@ class SequencePackedBatchAssembler:
         lineage_context=merged_lineage,
         padding_stats=padding_stats,
         images=images,
+        audios=audios,
+        audio_lengths=audio_lengths,
         visual_embeds=visual_embeds,
         deepstack_embeds=deepstack_embeds,
         mrope_positions=mrope_positions,
@@ -1450,6 +1497,25 @@ class SequencePackedBatchAssembler:
           raise ValueError(
               f"Unbatched mrope_positions must be [3, L], got {mr.shape}."
           )
+      if item.audios is not None:
+        aud = np.asarray(item.audios)
+        if aud.ndim != 2 or not all(aud.shape) or not np.isfinite(aud).all():
+          raise ValueError("audios must be finite [N, L] float32 waveforms.")
+        if item.audio_lengths is not None:
+          alens = np.asarray(item.audio_lengths)
+          if alens.ndim != 1 or alens.shape[0] != aud.shape[0]:
+            raise ValueError(
+                f"audio_lengths shape {alens.shape} does not match audios"
+                f" {aud.shape}."
+            )
+        if self.audio_batch_shape is not None and (
+            aud.shape[0] > self.audio_batch_shape[0]
+            or aud.shape[1] > self.audio_batch_shape[1]
+        ):
+          raise ValueError(
+              f"audios shape {aud.shape} exceeds audio_batch_shape"
+              f" {self.audio_batch_shape}."
+          )
     if ext is not None:
       ext.ingest_payloads_fast(
           items, self.max_packed_len, packing.PackItem, new_entries
@@ -1513,6 +1579,15 @@ class SequencePackedBatchAssembler:
           for entry in self._buffer
           if entry[2].visual_embeds is not None
       )
+    max_audios_per_row: int | None = None
+    if self.audio_batch_shape is not None:
+      max_audios_per_row = int(self.audio_batch_shape[0])
+    elif any(entry[2].audios is not None for entry in self._buffer):
+      max_audios_per_row = max(
+          int(np.asarray(entry[2].audios).shape[0])
+          for entry in self._buffer
+          if entry[2].audios is not None
+      )
     bin_entries, leftover = _fill_one_chunk_entries(
         self._buffer,
         pack_size=self.batch_size,
@@ -1521,6 +1596,7 @@ class SequencePackedBatchAssembler:
         segment_alignment_boundary=self.segment_alignment_boundary,
         max_images_per_row=max_images_per_row,
         max_visual_tokens_per_row=max_visual_tokens_per_row,
+        max_audios_per_row=max_audios_per_row,
     )
     self._buffer = leftover
     placed_entries = list(itertools.chain.from_iterable(bin_entries))
@@ -1605,6 +1681,9 @@ class SequencePackedBatchAssembler:
     if routed_fallback is not chunk.routed_experts:
       chunk = dataclasses.replace(chunk, routed_experts=routed_fallback)
     packed_images = self._pack_bin_images(state.bin_entries, chunk.ids.shape[0])
+    packed_audios, packed_audio_lengths = self._pack_bin_audios(
+        state.bin_entries, chunk.ids.shape[0]
+    )
     packed_visual, packed_deepstack = self._pack_bin_visual_embeds(
         state.bin_entries, chunk.ids.shape[0]
     )
@@ -1623,10 +1702,61 @@ class SequencePackedBatchAssembler:
         max_segments=state.max_segments,
         is_final_batch=plan.is_final_batch,
         images=packed_images,
+        audios=packed_audios,
+        audio_lengths=packed_audio_lengths,
         visual_embeds=packed_visual,
         deepstack_embeds=packed_deepstack,
         mrope_positions=packed_mrope,
     )
+
+  def _pack_bin_audios(
+      self,
+      bin_entries: Sequence[
+          Sequence[tuple[packing.PackItem, str, datatypes.RLTrainerPayload]]
+      ],
+      num_rows: int,
+  ) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Concatenates per-segment audio clips in segment order for packed rows."""
+    sample_audios = [
+        payload.audios
+        for row in bin_entries
+        for _, _, payload in row
+        if payload.audios is not None
+    ]
+    shape = self.audio_batch_shape
+    if shape is None:
+      if not sample_audios:
+        return None, None
+      row_counts = [
+          sum(
+              0
+              if payload.audios is None
+              else int(np.asarray(payload.audios).shape[0])
+              for _, _, payload in row
+          )
+          for row in bin_entries
+      ]
+      max_len = max(int(np.asarray(a).shape[1]) for a in sample_audios)
+      shape = (max(max(row_counts, default=0), 1), max_len)
+    audios = np.zeros((num_rows, shape[0], shape[1]), dtype=np.float32)
+    audio_lengths = np.zeros((num_rows, shape[0]), dtype=np.int32)
+    for row_idx, row in enumerate(bin_entries):
+      cursor = 0
+      for _, _, payload in row:
+        if payload.audios is None:
+          continue
+        a_arr = np.asarray(payload.audios, dtype=np.float32)
+        count, length = int(a_arr.shape[0]), int(a_arr.shape[1])
+        if cursor + count > shape[0] or length > shape[1]:
+          raise ValueError("Packed audio clips exceed audio_batch_shape.")
+        audios[row_idx, cursor : cursor + count, :length] = a_arr
+        if payload.audio_lengths is not None:
+          lens = np.asarray(payload.audio_lengths, dtype=np.int32).reshape(-1)
+          audio_lengths[row_idx, cursor : cursor + count] = lens[:count]
+        else:
+          audio_lengths[row_idx, cursor : cursor + count] = length
+        cursor += count
+    return audios, audio_lengths
 
   def _pack_bin_visual_embeds(
       self,
@@ -1830,6 +1960,20 @@ class SequencePackedBatchAssembler:
                 (self.batch_size, *self.image_batch_shape), dtype=np.float32
             )
         ),
+        audios=(
+            None
+            if self.audio_batch_shape is None
+            else np.zeros(
+                (self.batch_size, *self.audio_batch_shape), dtype=np.float32
+            )
+        ),
+        audio_lengths=(
+            None
+            if self.audio_batch_shape is None
+            else np.zeros(
+                (self.batch_size, self.audio_batch_shape[0]), dtype=np.int32
+            )
+        ),
         visual_embeds=(
             None
             if self.visual_embed_shape is None
@@ -1908,6 +2052,7 @@ class PaddedBatchAssembler:
       mini_batch_size: int,
       start_batch_index: int = 0,
       image_batch_shape: tuple[int, int, int, int] | None = None,
+      audio_batch_shape: tuple[int, int] | None = None,
       visual_embed_shape: tuple[int, int] | None = None,
       deepstack_num_layers: int = 0,
       use_mrope: bool = False,
@@ -1958,6 +2103,14 @@ class PaddedBatchAssembler:
     ):
       raise ValueError("image_batch_shape must be [max_images, H, W, 3].")
     self.image_batch_shape = image_batch_shape
+    if audio_batch_shape is not None and (
+        len(audio_batch_shape) != 2
+        or any(size < 1 for size in audio_batch_shape)
+    ):
+      raise ValueError(
+          "audio_batch_shape must be [max_audio_clips, max_audio_length]."
+      )
+    self.audio_batch_shape = audio_batch_shape
     if visual_embed_shape is not None and (
         len(visual_embed_shape) != 2
         or any(size < 1 for size in visual_embed_shape)
@@ -2117,6 +2270,7 @@ class PaddedBatchAssembler:
         completion_mask=np.zeros(completion_shape, dtype=np.float32),
         completion_attention_mask=_zeros_or_none(
             self.image_batch_shape is not None
+            or self.audio_batch_shape is not None
             or self.visual_embed_shape is not None,
             completion_shape,
         ),
@@ -2125,6 +2279,20 @@ class PaddedBatchAssembler:
             if self.image_batch_shape is None
             else np.zeros(
                 (self.batch_size, *self.image_batch_shape), dtype=np.float32
+            )
+        ),
+        audios=(
+            None
+            if self.audio_batch_shape is None
+            else np.zeros(
+                (self.batch_size, *self.audio_batch_shape), dtype=np.float32
+            )
+        ),
+        audio_lengths=(
+            None
+            if self.audio_batch_shape is None
+            else np.zeros(
+                (self.batch_size, self.audio_batch_shape[0]), dtype=np.int32
             )
         ),
         visual_embeds=(
@@ -2227,6 +2395,7 @@ class PaddedBatchAssembler:
       )
     self._validate_image_rows(chunk)
     images = self._batch_images(chunk)
+    audios, audio_lengths = self._batch_audios(chunk)
     visual_embeds, deepstack_embeds = self._batch_visual_embeds(chunk)
     mrope_positions = self._batch_mrope_positions(chunk)
     # Optional per-token fields are emitted for the whole batch only when all
@@ -2527,10 +2696,16 @@ class PaddedBatchAssembler:
         completion_mask=batched_completion_mask,
         completion_attention_mask=(
             self._image_completion_attention_mask(chunk)
-            if (images is not None or visual_embeds is not None)
+            if (
+                images is not None
+                or audios is not None
+                or visual_embeds is not None
+            )
             else stacked_optional.get("completion_attention_mask")
         ),
         images=images,
+        audios=audios,
+        audio_lengths=audio_lengths,
         visual_embeds=visual_embeds,
         deepstack_embeds=deepstack_embeds,
         mrope_positions=mrope_positions,
@@ -2570,6 +2745,7 @@ class PaddedBatchAssembler:
     for item in chunk:
       if (
           item.images is not None
+          or item.audios is not None
           or item.visual_embeds is not None
           or item.mrope_positions is not None
       ):
@@ -2577,7 +2753,20 @@ class PaddedBatchAssembler:
             np.asarray(item.prompt_ids).size > self.max_prompt_length
             or np.asarray(item.completion_ids).size > self.max_response_length
         ):
-          raise ValueError("Cannot truncate tokens from a visual trajectory.")
+          raise ValueError(
+              "Cannot truncate tokens from a multimodal trajectory."
+          )
+      if item.audios is not None:
+        aud = np.asarray(item.audios)
+        if aud.ndim != 2 or not all(aud.shape) or not np.isfinite(aud).all():
+          raise ValueError("audios must be finite [N, L] float32 waveforms.")
+        if item.audio_lengths is not None:
+          alens = np.asarray(item.audio_lengths)
+          if alens.ndim != 1 or alens.shape[0] != aud.shape[0]:
+            raise ValueError(
+                f"audio_lengths shape {alens.shape} does not match audios"
+                f" {aud.shape}."
+            )
       if item.images is not None:
         pixels = np.asarray(item.images)
         if (
@@ -2691,6 +2880,37 @@ class PaddedBatchAssembler:
           )
     return batched
 
+  def _batch_audios(
+      self, chunk: Sequence[datatypes.RLTrainerPayload]
+  ) -> tuple[np.ndarray | None, np.ndarray | None]:
+    sample_audios = [item.audios for item in chunk if item.audios is not None]
+    shape = self.audio_batch_shape
+    if shape is None:
+      if not sample_audios:
+        return None, None
+      shape = (
+          max(int(np.asarray(a).shape[0]) for a in sample_audios),
+          max(int(np.asarray(a).shape[1]) for a in sample_audios),
+      )
+    audios = np.zeros((self.batch_size, shape[0], shape[1]), dtype=np.float32)
+    audio_lengths = np.zeros((self.batch_size, shape[0]), dtype=np.int32)
+    for idx, item in enumerate(chunk):
+      if item.audios is None:
+        continue
+      a_arr = np.asarray(item.audios, dtype=np.float32)
+      count, length = int(a_arr.shape[0]), int(a_arr.shape[1])
+      if count > shape[0] or length > shape[1]:
+        raise ValueError(
+            f"Prepared audios {a_arr.shape} exceed audio_batch_shape {shape}."
+        )
+      audios[idx, :count, :length] = a_arr
+      if item.audio_lengths is not None:
+        lens = np.asarray(item.audio_lengths, dtype=np.int32).reshape(-1)
+        audio_lengths[idx, :count] = lens[:count]
+      else:
+        audio_lengths[idx, :count] = length
+    return audios, audio_lengths
+
   def _batch_images(
       self, chunk: Sequence[datatypes.RLTrainerPayload]
   ) -> np.ndarray | None:
@@ -2802,6 +3022,7 @@ def create_batch_assembler(
         max_segments_per_packed_row=batch_config.max_segments_per_packed_row,
         segment_alignment_boundary=batch_config.segment_alignment_boundary,
         image_batch_shape=batch_config.image_batch_shape,
+        audio_batch_shape=batch_config.audio_batch_shape,
         visual_embed_shape=batch_config.visual_embed_shape,
         deepstack_num_layers=batch_config.deepstack_num_layers,
         use_mrope=batch_config.use_mrope,
@@ -2821,6 +3042,7 @@ def create_batch_assembler(
         num_generations=num_generations,
         mini_batch_size=mini_batch_size,
         image_batch_shape=batch_config.image_batch_shape,
+        audio_batch_shape=batch_config.audio_batch_shape,
         visual_embed_shape=batch_config.visual_embed_shape,
         deepstack_num_layers=batch_config.deepstack_num_layers,
         use_mrope=batch_config.use_mrope,

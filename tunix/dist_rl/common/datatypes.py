@@ -748,6 +748,8 @@ class RLTrainerPayload(TrainerPayload):
   advantages: np.ndarray
   completion_attention_mask: np.ndarray | None = None
   images: np.ndarray | None = None
+  audios: np.ndarray | None = None
+  audio_lengths: np.ndarray | None = None
   visual_embeds: np.ndarray | None = None
   deepstack_embeds: np.ndarray | None = None
   mrope_positions: np.ndarray | None = None
@@ -820,6 +822,8 @@ class LogprobsScoringPayload(TrainerPayload):
   routed_experts: np.ndarray | None = None
   token_mask: np.ndarray | None = None
   images: np.ndarray | None = None
+  audios: np.ndarray | None = None
+  audio_lengths: np.ndarray | None = None
   visual_embeds: np.ndarray | None = None
   deepstack_embeds: np.ndarray | None = None
   mrope_positions: np.ndarray | None = None
@@ -985,6 +989,8 @@ class LogprobsRequest(Request):
   routed_experts: np.ndarray | None = None
   token_mask: np.ndarray | None = None
   images: np.ndarray | None = None
+  audios: np.ndarray | None = None
+  audio_lengths: np.ndarray | None = None
   visual_embeds: np.ndarray | None = None
   deepstack_embeds: np.ndarray | None = None
   mrope_positions: np.ndarray | None = None
