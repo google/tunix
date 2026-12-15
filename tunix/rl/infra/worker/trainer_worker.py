@@ -43,6 +43,7 @@ from tunix.rl.infra.worker import otel_events as worker_otel_events
 from tunix.rl.infra.worker import otel_metrics
 from tunix.rl.train import abstract_trainer
 from tunix.sft import utils as sft_utils
+from tunix.utils import sharding_utils
 
 if TYPE_CHECKING:
   from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
@@ -930,7 +931,10 @@ class TrainerWorker(abstract_worker.Worker):
               token_mask=None if token_mask is None else token_mask[sl],
           )
           outs.append(trainer.fwd_only(payload))
-        result = np.asarray(jnp.concatenate(outs, axis=0), dtype=np.float32)
+        result = np.asarray(
+            sharding_utils.gather_tensor_to_host(jnp.concatenate(outs, axis=0)),
+            dtype=np.float32,
+        )
       self._last_error = None
       return datatypes.LogprobsResponse(
           request_id=items.request_id,

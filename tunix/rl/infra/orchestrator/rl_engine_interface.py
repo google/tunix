@@ -211,8 +211,9 @@ class AbstractRLEngine(Protocol):
       **kwargs: Additional engine- or worker-specific metric query options.
 
     Returns:
-      Sequence of per-worker metric payloads for `Role.ROLLOUT`, or the single
-      worker's metric payload for singleton roles.
+      Sequence of per-worker metric payloads for `Role.ROLLOUT`, or host 0's
+      metric payload after fanning out to all registered workers for non-rollout
+      roles.
     """
     ...
 

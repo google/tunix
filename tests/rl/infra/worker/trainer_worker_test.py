@@ -1324,6 +1324,48 @@ class TrainerWorkerTest(absltest.TestCase):
           resp.per_token_logps, expected, rtol=1e-4, atol=1e-4
       )
 
+  def test_per_token_logps_gathers_sharded_multihost_and_casts_float32(self):
+    request = self._unpacked_request()
+    with mock.patch.object(
+        trainer_worker.sharding_utils.multihost_utils,
+        "process_allgather",
+        autospec=True,
+    ) as mock_allgather:
+      local_resp = self.worker.per_token_logps(items=request)
+      mock_allgather.assert_not_called()
+      self.assertEqual(local_resp.per_token_logps.dtype, np.float32)
+
+    fake_sharded = mock.create_autospec(jax.Array, instance=True)
+    fake_sharded.is_fully_addressable = False
+    gathered = np.arange(12, dtype=np.float16).reshape(3, 4)
+    with (
+        mock.patch.object(
+            self.fake_trainer,
+            "fwd_only",
+            autospec=True,
+            return_value=jnp.zeros((3, 4), dtype=jnp.float16),
+        ),
+        mock.patch.object(
+            trainer_worker.jnp,
+            "concatenate",
+            autospec=True,
+            return_value=fake_sharded,
+        ),
+        mock.patch.object(jax, "process_count", autospec=True, return_value=2),
+        mock.patch.object(
+            trainer_worker.sharding_utils.multihost_utils,
+            "process_allgather",
+            autospec=True,
+            return_value=gathered,
+        ) as mock_allgather,
+    ):
+      resp = self.worker.per_token_logps(items=request)
+      mock_allgather.assert_called_once_with(fake_sharded, tiled=True)
+      np.testing.assert_allclose(
+          resp.per_token_logps, gathered.astype(np.float32)
+      )
+      self.assertEqual(resp.per_token_logps.dtype, np.float32)
+
 
 class TrainerWorkerExecutionContextTest(absltest.TestCase):
 
