@@ -21,12 +21,15 @@ trajectory (see `SchemaDiagnostics.compute_group_summary`).
 from collections.abc import Mapping, Sequence
 import dataclasses
 import json
+import math
 import sys
+import textwrap
 
 import simple_parsing
 from tunix.trajectory import store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory.explorer.commands import base
+from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.diagnostics import formatting
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.trajectory.explorer.diagnostics import stats
@@ -52,7 +55,9 @@ class ShowCommand(base.BaseCommand):
       default=200,
       help=(
           "Cut messages, reasoning, tool arguments and observations to this"
-          " many characters each; 0 (or a negative value) shows them in full."
+          " many characters each, on one line; 0 (or a negative value) shows"
+          " them in full, with the line breaks of messages, reasoning and"
+          " observations."
       ),
   )
   show_group: bool = simple_parsing.field(
@@ -82,6 +87,10 @@ class ShowCommand(base.BaseCommand):
   ) -> int:
     """Shows the trajectories in `trajectory_id`.
 
+    A trajectory that the store holds only in part is shown as `summary` reads
+    it: up to its last readable step, without status and reward, with a warning
+    on stderr (see `loading.warn_incomplete`).
+
     Args:
       reader: The trajectory store reader backend.
       output_json: Whether to format output as machine-readable JSON.
@@ -98,20 +107,26 @@ class ShowCommand(base.BaseCommand):
           file=sys.stderr,
       )
       return 2
-    try:
-      trajectories = reader.get_trajectories(self.trajectory_id)
-    except store.TrajectoryNotFoundError as error:
+    trajectories = reader.get_trajectories(
+        self.trajectory_id, ignore_missing=True, strict=False
+    )
+    missing = [tid for tid in self.trajectory_id if tid not in trajectories]
+    if missing:
       print(
           "trajectory-explore: error: trajectory not found:"
-          f" {error.trajectory_id}",
+          f" {', '.join(missing)}",
           file=sys.stderr,
       )
       return 1
+    incomplete = [
+        tid for tid, traj in trajectories.items() if traj.is_incomplete
+    ]
     group_summaries = (
-        _group_summaries(reader, trajectories, diagnostics)
+        _group_summaries(reader, trajectories, diagnostics, incomplete)
         if self.show_group
         else None
     )
+    loading.warn_incomplete(incomplete)
     entries = [
         (
             trajectory,
@@ -127,7 +142,11 @@ class ShowCommand(base.BaseCommand):
           _json_payload(trajectory, trajectory_stats, group)
           for trajectory, trajectory_stats, group in entries
       ]
-      print(json.dumps(payloads[0] if len(payloads) == 1 else payloads))
+      print(
+          json.dumps(
+              payloads[0] if len(payloads) == 1 else payloads, allow_nan=False
+          )
+      )
       return 0
     print(
         _TRAJECTORY_DELIMITER.join(
@@ -144,25 +163,28 @@ def _group_summaries(
     reader: store.TrajectoryReader,
     trajectories: Mapping[str, trajectory_lib.Trajectory[trajectory_lib.Step]],
     diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
+    incomplete: list[str],
 ) -> dict[str, _GroupSummaries]:
   """Returns the summaries of the group of each trajectory to show.
 
   Only if a trajectory is in a group (see `stats.group_key`), it lists the
   run's metadata, once, to find the members of the groups, then loads the
-  members that are not shown, with the same strict read as `summary`, and the
-  metrics of each shown trajectory in a group. A trajectory whose metadata is
-  not written yet is left out of its group.
+  members that are not shown with `strict=False`, and the metrics of each shown
+  trajectory in a group. A member whose metadata is not written yet, or that
+  the store no longer holds, is left out of its group.
 
   Args:
     reader: The trajectory store reader backend.
     trajectories: The trajectories to show, by ID.
     diagnostics: The schema diagnostics, which define the groups and summarize
       them.
+    incomplete: Receives the IDs of the members that the store holds only in
+      part.
 
   Returns:
     For each trajectory to show, by ID, the summaries of its group by the
     diagnostics that define it, by `NAMESPACE` (see `stats.group_summaries`).
-    Empty for a trajectory in no group.
+    Empty for a trajectory in no group or missing from the metadata listing.
   """
   keys = {
       trajectory_id: stats.group_key(trajectory, diagnostics)
@@ -179,23 +201,36 @@ def _group_summaries(
       key = stats.group_key(metadata, diagnostics)
       if key in members and metadata.trajectory_id is not None:
         members[key].append(metadata.trajectory_id)
+  # Drop groups where none of the shown trajectories remain in the listing.
+  members = {
+      key: member_ids
+      for key, member_ids in members.items()
+      if any(tid in trajectories and keys[tid] == key for tid in member_ids)
+  }
   unloaded: list[str] = []
   for member_ids in members.values():
     unloaded.extend(m for m in member_ids if m not in trajectories)
   loaded = dict(trajectories)
   if unloaded:
-    loaded.update(reader.get_trajectories(unloaded))
+    members_read = reader.get_trajectories(
+        unloaded, ignore_missing=True, strict=False
+    )
+    incomplete.extend(
+        tid for tid, traj in members_read.items() if traj.is_incomplete
+    )
+    loaded.update(members_read)
   summaries: dict[str, _GroupSummaries] = {
       trajectory_id: {} for trajectory_id in trajectories
   }
   for key, member_ids in members.items():
+    listed = set(member_ids)
     summaries.update(
         stats.group_summaries(
-            [loaded[member] for member in member_ids],
+            [loaded[member] for member in member_ids if member in loaded],
             {
                 trajectory_id: _metrics(reader, trajectory_id)
                 for trajectory_id in trajectories
-                if keys[trajectory_id] == key
+                if keys[trajectory_id] == key and trajectory_id in listed
             },
             diagnostics=diagnostics,
         )
@@ -226,7 +261,7 @@ def _json_payload(
     group_summaries: The summaries of its group, or None without `--show_group`.
   """
   payload: dict[str, object] = {
-      "trajectory": trajectory.to_json_dict(),
+      "trajectory": _finite(trajectory.to_json_dict()),
       "stats": trajectory_stats.to_json_dict(),
   }
   if group_summaries is not None:
@@ -235,6 +270,26 @@ def _json_payload(
         for namespace, group_summary in group_summaries.items()
     }
   return payload
+
+
+def _finite(
+    value: schema_diagnostics.JsonValue,
+) -> schema_diagnostics.JsonValue:
+  """Returns `value` with None in place of each non-finite float (NaN, inf).
+
+  JSON has no such numbers: `json.dumps` would write them as `NaN` and
+  `Infinity`, which standard parsers reject.
+
+  Args:
+    value: A JSON value, such as `Trajectory.to_json_dict()` returns.
+  """
+  if isinstance(value, float):
+    return value if math.isfinite(value) else None
+  if isinstance(value, list):
+    return [_finite(item) for item in value]
+  if isinstance(value, dict):
+    return {key: _finite(item) for key, item in value.items()}
+  return value
 
 
 def _render_trajectory(
@@ -296,48 +351,63 @@ def _render_step(step: trajectory_lib.Step, max_chars: int) -> str:
   if step_tokens is not None:
     title += f"  tokens {step_tokens}"
 
-  lines = [
-      title,
-      f"  message: {_truncate_to_line(step.message, max_chars)}",
-  ]
+  lines = [title, _render_text("message", step.message, max_chars)]
   if step.reasoning_content:
-    reasoning = _truncate_to_line(step.reasoning_content, max_chars)
-    lines.append(f"  reasoning: {reasoning}")
+    lines.append(_render_text("reasoning", step.reasoning_content, max_chars))
   for call in step.tool_calls or ():
-    args = _truncate_to_line(
-        json.dumps(call.arguments, sort_keys=True), max_chars
+    # The JSON of the arguments is on one line; collapsing its whitespace would
+    # alter the string values.
+    args = _cut(
+        json.dumps(call.arguments, sort_keys=True, ensure_ascii=False),
+        max_chars,
     )
     lines.append(
         f"  tool call[{call.tool_call_id}]: {call.function_name}({args})"
     )
   if step.observation:
     for result in step.observation.results:
-      content = _truncate_to_line(result.content or "", max_chars)
+      label = "observation"
       if result.source_call_id is not None:
-        lines.append(f"  observation[{result.source_call_id}]: {content}")
-      else:
-        lines.append(f"  observation: {content}")
+        label += f"[{result.source_call_id}]"
+      lines.append(_render_text(label, result.content or "", max_chars))
       for ref in result.subagent_trajectory_ref or ():
+        # Indented as a label, not as a line of an observation shown in full.
         # SubagentTrajectoryRef guarantees at least one of these is set.
         if ref.trajectory_id is not None:
-          lines.append(f"    subagent: {ref.trajectory_id}")
+          lines.append(f"  subagent: {ref.trajectory_id}")
         else:
-          lines.append(f"    subagent (external): {ref.trajectory_path}")
+          lines.append(f"  subagent (external): {ref.trajectory_path}")
   return "\n".join(lines)
 
 
-def _truncate_to_line(text: str, max_chars: int) -> str:
-  """Collapses `text` onto one line and cuts it to `max_chars` with an ellipsis.
+def _render_text(label: str, text: str, max_chars: int) -> str:
+  """Returns the line, or lines, that show a text of a step after its `label`.
+
+  Args:
+    label: What the text is, such as "message".
+    text: The text to render.
+    max_chars: If positive, the text is collapsed onto one line and cut to this
+      many characters. Otherwise it is shown in full: a text of several lines
+      starts below the label, and keeps its line breaks and indentation. A
+      carriage return, as between the updates of a progress bar, is shown as a
+      line break, so that the terminal does not write over the line.
+  """
+  if max_chars > 0:
+    return f"  {label}: {_cut(' '.join(text.split()), max_chars)}"
+  text = "\n".join(text.splitlines()).rstrip("\n")
+  if "\n" not in text:
+    return f"  {label}: {text}"
+  return f"  {label}:\n{textwrap.indent(text, '    ')}"
+
+
+def _cut(text: str, max_chars: int) -> str:
+  """Returns `text` cut to `max_chars` characters, the last one an ellipsis.
 
   Args:
     text: The text to shorten.
     max_chars: Maximum number of characters to keep; 0 or a negative value
       keeps everything.
-
-  Returns:
-    The single-line text, at most `max_chars` characters long.
   """
-  text = " ".join(text.split())
   if max_chars > 0 and len(text) > max_chars:
     return text[: max_chars - 1] + "…"
   return text
