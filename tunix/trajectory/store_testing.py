@@ -312,6 +312,7 @@ class TrajectoryReaderTestCase(
             trajectory_testing.TRAJECTORY_ID_1,
         ],
     )
+    self.assertFalse(trajs[trajectory_testing.TRAJECTORY_ID_1].is_incomplete)
 
   def test_get_trajectories_ignore_missing_all_missing(self) -> None:
     """Tests that ignore_missing=True returns empty dict when all IDs miss."""
@@ -320,6 +321,29 @@ class TrajectoryReaderTestCase(
         ignore_missing=True,
     )
     self.assertEqual(trajs, {})
+
+  def test_get_trajectories_strict_false_returns_complete_trajectory_unchanged(
+      self,
+  ) -> None:
+    """Tests that strict=False returns a complete trajectory unchanged."""
+    meta = trajectory_lib.TunixTrajectoryMetadata(
+        trajectory_id="complete_traj",
+        agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
+        status="SUCCEEDED",
+        total_reward=10.0,
+        final_metrics=trajectory_lib.FinalMetrics(total_steps=2),
+    )
+    step1 = trajectory_testing.make_step(step_id=1, message="step 1")
+    step2 = trajectory_testing.make_step(step_id=2, message="step 2")
+    reader = self._create_reader(initial_data=[(meta, [step1, step2])])
+
+    tolerant = reader.get_trajectories(["complete_traj"], strict=False)
+
+    self.assertEqual(tolerant, reader.get_trajectories(["complete_traj"]))
+    traj = tolerant["complete_traj"]
+    self.assertEqual(traj.status, "SUCCEEDED")
+    self.assertEqual(traj.total_reward, 10.0)
+    self.assertFalse(traj.is_incomplete)
 
   @parameterized.named_parameters(
       (
@@ -367,6 +391,7 @@ class TrajectoryReaderTestCase(
     self.assertEqual([s.step_id for s in traj.steps], expected_step_ids)
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
+    self.assertTrue(traj.is_incomplete)
     self.assertEqual(traj.trajectory_id, "gap_traj")
     self.assertEqual(traj.session_id, "sess_gap")
     self.assertEqual(traj.extra, {"lineage_key": "keep"})
@@ -421,6 +446,7 @@ class TrajectoryReaderTestCase(
     self.assertEqual([s.step_id for s in traj.steps], [0, 1])
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
+    self.assertTrue(traj.is_incomplete)
 
   def test_get_trajectories_strict_false_resets_completion_when_all_steps_missing(
       self,
