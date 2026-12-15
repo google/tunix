@@ -19,6 +19,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import json
+import math
 import os
 import pickle
 from typing import Any, cast
@@ -694,6 +695,257 @@ def _run_custom_loss_worker_process(
   dist.destroy_process_group()
 
 
+def _run_fused_is_tombstone_worker_process(
+    rank: int,
+    world_size: int,
+    master_port: int,
+    hf_dir: str,
+    shared_result: dict[str, Any],
+):
+  torch.set_num_threads(1)
+  os.environ["MASTER_ADDR"] = "127.0.0.1"
+  os.environ["MASTER_PORT"] = str(master_port)
+  os.environ["RANK"] = str(rank)
+  os.environ["WORLD_SIZE"] = str(world_size)
+
+  dist.init_process_group(
+      backend="gloo",
+      rank=rank,
+      world_size=world_size,
+  )
+
+  dp_mesh = init_device_mesh(
+      "cpu",
+      (world_size,),
+      mesh_dim_names=("fsdp",),
+  )
+  raw_control_pg = dist.new_group(ranks=list(range(world_size)), backend="gloo")
+  assert isinstance(raw_control_pg, dist.ProcessGroup)
+  control_pg = cast(dist.ProcessGroup, raw_control_pg)
+  dp_pg = dp_mesh.get_group()
+
+  cfg = TorchTitanEngineConfig(
+      model_name="qwen3",
+      flavor="debugmodel",
+      hf_assets_path=hf_dir,
+      dtype="float32",
+      mixed_precision_param="float32",
+      learning_rate=1e-3,
+      device_type="cpu",
+      load_hf_weights=True,
+  )
+  engine = TorchTitanEngine(
+      config=cfg,
+      dp_mesh=dp_mesh,
+      device=torch.device("cpu"),
+  )
+
+  if rank == 0:
+    ref_engine = TorchTitanEngine(
+        config=cfg,
+        dp_mesh=None,
+        device=torch.device("cpu"),
+    )
+    worker = TorchTitanTrainerWorker(
+        engine=engine,
+        control_pg=control_pg,
+        dp_pg=dp_pg,
+        worker_id="trainer_0",
+    )
+    worker.initialize()
+    algo_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+        beta=0.1,
+        kl_loss_mode="kl",
+        use_rollout_logps=True,
+        sampler_is="token",
+        sampler_is_threshold=2.0,
+    )
+    worker.configure(algo_cfg, loss_fn="grpo", pad_id=0, eos_id=2)
+    ref_engine.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+
+    # Microbatch 1: 4 active rows across 2 ranks (rank 0: 0:2, rank 1: 2:4).
+    mb1 = datatypes.RLTrainerPayload(
+        prompt_ids=np.array(
+            [
+                [0, 10, 11, 12],
+                [13, 14, 15, 16],
+                [0, 0, 17, 18],
+                [19, 20, 21, 22],
+            ],
+            dtype=np.int32,
+        ),
+        prompt_mask=np.array(
+            [
+                [0, 1, 1, 1],
+                [1, 1, 1, 1],
+                [0, 0, 1, 1],
+                [1, 1, 1, 1],
+            ],
+            dtype=np.int32,
+        ),
+        completion_ids=np.array(
+            [
+                [30, 31, 32, 2],
+                [33, 34, 2, 0],
+                [35, 36, 37, 2],
+                [38, 2, 0, 0],
+            ],
+            dtype=np.int32,
+        ),
+        completion_mask=np.array(
+            [
+                [1, 1, 1, 1],
+                [1, 1, 1, 0],
+                [1, 1, 1, 1],
+                [1, 1, 0, 0],
+            ],
+            dtype=np.int32,
+        ),
+        advantages=np.array([1.2, -0.7, 0.8, -1.5], dtype=np.float32),
+        old_per_token_logps=np.array(
+            [
+                [-4.2, -4.8, -3.5, -5.0],
+                [-3.9, -4.4, -4.1, -9.0],
+                [-5.5, -3.7, -4.6, -4.2],
+                [-4.0, -4.9, -9.0, -9.0],
+            ],
+            dtype=np.float32,
+        ),
+        ref_per_token_logps=np.full((4, 4), -4.5, dtype=np.float32),
+    )
+
+    # Microbatch 2: rank 0 gets 2 active rows; rank 1 gets 2 tombstone rows.
+    mb2 = datatypes.RLTrainerPayload(
+        prompt_ids=np.array(
+            [
+                [0, 23, 24, 25],
+                [26, 27, 28, 29],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ],
+            dtype=np.int32,
+        ),
+        prompt_mask=np.array(
+            [
+                [0, 1, 1, 1],
+                [1, 1, 1, 1],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ],
+            dtype=np.int32,
+        ),
+        completion_ids=np.array(
+            [
+                [40, 41, 2, 0],
+                [42, 43, 44, 2],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ],
+            dtype=np.int32,
+        ),
+        completion_mask=np.array(
+            [
+                [1, 1, 1, 0],
+                [1, 1, 1, 1],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ],
+            dtype=np.int32,
+        ),
+        advantages=np.array([0.9, -1.1, 0.0, 0.0], dtype=np.float32),
+        old_per_token_logps=np.array(
+            [
+                [-4.3, -4.6, -3.8, -9.0],
+                [-4.1, -5.2, -4.4, -3.9],
+                [-float("inf"), float("nan"), 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        ),
+        ref_per_token_logps=np.full((4, 4), -4.4, dtype=np.float32),
+    )
+
+    worker.fwd_bwd(datatypes.TrainRequest(request_id="mb1", payload=mb1))
+    worker.fwd_bwd(datatypes.TrainRequest(request_id="mb2", payload=mb2))
+    step, metrics = worker.update()
+
+    ref_engine.fwd_bwd(mb1)
+    ref_engine.fwd_bwd(mb2)
+    ref_step, ref_metrics = ref_engine.update()
+
+    # Step 2: both ranks receive all-tombstone microbatches so weight_min hits
+    # the +inf sentinel across every rank and must reduce to 0.0.
+    mb_all_tomb = datatypes.RLTrainerPayload(
+        prompt_ids=np.zeros((4, 4), dtype=np.int32),
+        prompt_mask=np.zeros((4, 4), dtype=np.int32),
+        completion_ids=np.zeros((4, 4), dtype=np.int32),
+        completion_mask=np.zeros((4, 4), dtype=np.int32),
+        advantages=np.zeros((4,), dtype=np.float32),
+        old_per_token_logps=np.full((4, 4), -float("inf"), dtype=np.float32),
+        ref_per_token_logps=np.full((4, 4), -4.4, dtype=np.float32),
+    )
+    worker.fwd_bwd(
+        datatypes.TrainRequest(request_id="mb_all_tomb", payload=mb_all_tomb)
+    )
+    step2, metrics2 = worker.update()
+    ref_engine.fwd_bwd(mb_all_tomb)
+    ref_step2, ref_metrics2 = ref_engine.update()
+
+    # Multi-rank per_token_logps with non-zero pad_id tombstones on both ranks.
+    logps_p = np.array(
+        [[10, 11, 12], [0, 0, 0], [13, 14, 15], [0, 0, 0]], dtype=np.int32
+    )
+    logps_c = np.array(
+        [[20, 21, 7], [0, 0, 0], [22, 7, 7], [0, 0, 0]], dtype=np.int32
+    )
+    logps_tm = np.array(
+        [
+            [True, True, True, True, True, False],
+            [False] * 6,
+            [True, True, True, True, False, False],
+            [False] * 6,
+        ],
+        dtype=np.bool_,
+    )
+    logps_resp = worker.per_token_logps(
+        datatypes.LogprobsRequest(
+            prompt_tokens=logps_p,
+            completion_tokens=logps_c,
+            token_mask=logps_tm,
+            temperature=1.0,
+            pad_id=7,
+            eos_id=2,
+        )
+    )
+    ref_logps = ref_engine.per_token_logps(
+        prompt_tokens=logps_p[[0, 2]],
+        completion_tokens=logps_c[[0, 2]],
+        pad_id=7,
+        temperature=1.0,
+        prompt_mask=logps_tm[[0, 2], :3],
+        completion_mask=logps_tm[[0, 2], 3:],
+    )
+
+    worker.stop(abort=False)
+    shared_result["step"] = step
+    shared_result["ref_step"] = ref_step
+    shared_result["metrics"] = metrics
+    shared_result["ref_metrics"] = ref_metrics
+    shared_result["step2"] = step2
+    shared_result["ref_step2"] = ref_step2
+    shared_result["metrics2"] = metrics2
+    shared_result["ref_metrics2"] = ref_metrics2
+    shared_result["logps_worker"] = logps_resp.per_token_logps
+    shared_result["logps_ref"] = ref_logps
+  else:
+    run_follower_loop(engine, control_pg, dp_pg, rank)
+
+  dist.destroy_process_group()
+
+
 class TorchTitanWorkerTest(absltest.TestCase):
 
   def setUp(self):
@@ -852,16 +1104,32 @@ class TorchTitanWorkerTest(absltest.TestCase):
           loss_fn="grpo",
       )
 
-    # Rejection: sampler_is
+    # Valid: sampler_is="token" with positive threshold
+    is_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="token-mean",
+        sampler_is="token",
+        sampler_is_threshold=2.0,
+    )
+    engine.configure(is_cfg, loss_fn="grpo")
+
+    # Rejection: invalid sampler_is or non-positive sampler_is_threshold
+    bad_is_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="token-mean",
+    )
+    bad_is_cfg.sampler_is = "sequence"
     with self.assertRaisesRegex(ValueError, "sampler_is"):
-      engine.configure(
-          algorithm_config.GRPOConfig(
-              loss_algo="grpo",
-              loss_agg_mode="token-mean",
-              sampler_is="token",
-          ),
-          loss_fn="grpo",
-      )
+      engine.configure(bad_is_cfg, loss_fn="grpo")
+
+    bad_thresh_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="token-mean",
+        sampler_is="token",
+    )
+    bad_thresh_cfg.sampler_is_threshold = 0.0
+    with self.assertRaisesRegex(ValueError, "sampler_is_threshold"):
+      engine.configure(bad_thresh_cfg, loss_fn="grpo")
 
     # Rejection: sampler_rs
     with self.assertRaisesRegex(ValueError, "sampler_rs"):
@@ -941,8 +1209,8 @@ class TorchTitanWorkerTest(absltest.TestCase):
             "sampler_is_weights",
             dataclasses.replace(
                 payload,
-                sampler_is_weights=np.ones_like(
-                    payload.completion_mask, dtype=np.float32
+                sampler_is_weights=np.ones(
+                    (payload.completion_mask.shape[0], 1), dtype=np.float32
                 ),
             ),
         ),
@@ -973,9 +1241,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, field_name):
         engine.fwd_bwd(bad_payload)
 
-    # Fused in-loss agreement is rejected when use_rollout_logps=True with
-    # old_per_token_logps and sampler_agreement_applied=False, accepted when
-    # sampler_agreement_applied=True or use_rollout_logps=False.
+    # Valid-shape sampler_is_weights and fused in-loss agreement are accepted.
     old_logps = np.full(
         payload.completion_mask.shape, -0.5, dtype=np.float32
     )
@@ -984,7 +1250,6 @@ class TorchTitanWorkerTest(absltest.TestCase):
         old_per_token_logps=old_logps,
         sampler_agreement_applied=False,
     )
-    # Valid when use_rollout_logps=False (standard GRPO/PPO old logps).
     engine.compile(payload_fused)
     engine.fwd_bwd(payload_fused)
 
@@ -993,18 +1258,22 @@ class TorchTitanWorkerTest(absltest.TestCase):
         loss_agg_mode="token-mean",
         epsilon=0.2,
         use_rollout_logps=True,
+        sampler_is="token",
     )
     engine.configure(rollout_cfg, pad_id=0)
-    with self.assertRaisesRegex(ValueError, "sampler-trainer agreement"):
-      engine.compile(payload_fused)
-    with self.assertRaisesRegex(ValueError, "sampler-trainer agreement"):
-      engine.fwd_bwd(payload_fused)
+    engine.compile(payload_fused)
+    engine.fwd_bwd(payload_fused)
 
     payload_pre_applied = dataclasses.replace(
-        payload_fused, sampler_agreement_applied=True
+        payload_fused,
+        sampler_is_weights=np.ones_like(
+            payload.completion_mask, dtype=np.float32
+        ),
+        sampler_agreement_applied=True,
     )
     engine.compile(payload_pre_applied)
     engine.fwd_bwd(payload_pre_applied)
+    engine.update()
 
   def test_configure_custom_callable_and_compile_reject_unsupported_inputs(
       self,
@@ -1033,11 +1302,10 @@ class TorchTitanWorkerTest(absltest.TestCase):
           denominator=torch.sum(mask).clamp(min=1.0),
       )
 
+    bad_is_algo = algorithm_config.AlgorithmConfig()
+    bad_is_algo.sampler_is = "sequence"
     with self.assertRaisesRegex(ValueError, "sampler_is"):
-      engine.configure(
-          algorithm_config.AlgorithmConfig(sampler_is="token"),
-          loss_fn=_custom_loss,
-      )
+      engine.configure(bad_is_algo, loss_fn=_custom_loss)
 
     with self.assertRaisesRegex(ValueError, "sampler_rs"):
       engine.configure(
@@ -1055,14 +1323,22 @@ class TorchTitanWorkerTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "segment_ids"):
       engine.compile(payload_with_segments)
 
+    payload_with_bad_is_weights = dataclasses.replace(
+        payload,
+        sampler_is_weights=np.ones(
+            (payload.completion_mask.shape[0], 1), dtype=np.float32
+        ),
+    )
+    with self.assertRaisesRegex(ValueError, "sampler_is_weights"):
+      engine.compile(payload_with_bad_is_weights)
+
     payload_with_is_weights = dataclasses.replace(
         payload,
         sampler_is_weights=np.ones_like(
             payload.completion_mask, dtype=np.float32
         ),
     )
-    with self.assertRaisesRegex(ValueError, "sampler_is_weights"):
-      engine.compile(payload_with_is_weights)
+    engine.compile(payload_with_is_weights)
 
   def test_per_token_logps_and_compile_reject_packed_and_routed_experts(self):
     cfg = TorchTitanEngineConfig(
@@ -1162,7 +1438,9 @@ class TorchTitanWorkerTest(absltest.TestCase):
       self.assertFalse(worker._spmd_broken)
 
     worker.configure(
-        dataclasses.replace(algo_cfg, use_rollout_logps=True),
+        dataclasses.replace(
+            algo_cfg, use_rollout_logps=True, sampler_is="token"
+        ),
         loss_fn="grpo",
         pad_id=0,
         eos_id=2,
@@ -1174,12 +1452,12 @@ class TorchTitanWorkerTest(absltest.TestCase):
         ),
         sampler_agreement_applied=False,
     )
-    with self.assertRaisesRegex(ValueError, "sampler-trainer agreement"):
-      engine.compile(payload_fused)
-    with self.assertRaisesRegex(ValueError, "sampler-trainer agreement"):
-      worker.compile(payload_fused)
-    with self.assertRaisesRegex(ValueError, "sampler-trainer agreement"):
-      worker.fwd_bwd(datatypes.TrainRequest(payload=payload_fused))
+    engine.compile(payload_fused)
+    worker.compile(payload_fused)
+    worker.fwd_bwd(datatypes.TrainRequest(payload=payload_fused))
+    _, fused_metrics = worker.update()
+    self.assertIn("entropy", fused_metrics)
+    self.assertIn("rollout_corr/probs_pearson_corr", fused_metrics)
     self.assertFalse(worker._spmd_broken)
 
   def test_multiprocess_worker_loop_and_hf_export(self):
@@ -2485,7 +2763,9 @@ class TorchTitanWorkerTest(absltest.TestCase):
         epsilon=0.2,
         beta=0.1,
         kl_loss_mode="kl",
-        use_rollout_logps=False,
+        use_rollout_logps=True,
+        sampler_is="token",
+        sampler_is_threshold=2.0,
     )
     engine_with_tomb.configure(algo_cfg, loss_fn="grpo", pad_id=0)
     engine_clean.configure(algo_cfg, loss_fn="grpo", pad_id=0)
@@ -2685,6 +2965,337 @@ class TorchTitanWorkerTest(absltest.TestCase):
           bcast_cmd_no_mask[4][0],
       )
 
+  def test_zero_width_tombstone_bucketing_and_engine_validation(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+        seq_bucket_size=16,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+
+    def _custom_loss_with_entropy(
+        inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+        algo_cfg: algorithm_config.AlgorithmConfig,
+    ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+      del algo_cfg
+      mask = inputs.completion_mask.to(torch.float32)
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-torch.sum(inputs.per_token_logps * mask),
+          denominator=torch.sum(mask).clamp(min=1.0),
+          metrics={"entropy": torch.sum(mask * 3.0).detach()},
+      )
+
+    with self.assertRaisesRegex(ValueError, "seq_logprob_error_threshold"):
+      engine.configure(
+          algorithm_config.AlgorithmConfig(seq_logprob_error_threshold=2.0),
+          loss_fn=_custom_loss_with_entropy,
+      )
+    for bad_thresh in (float("nan"), float("inf")):
+      bad_algo = algorithm_config.AlgorithmConfig(sampler_is="token")
+      bad_algo.sampler_is_threshold = bad_thresh
+      with self.assertRaisesRegex(ValueError, "sampler_is_threshold"):
+        engine.configure(bad_algo, loss_fn=_custom_loss_with_entropy)
+
+    engine.configure(
+        algorithm_config.AlgorithmConfig(),
+        loss_fn=_custom_loss_with_entropy,
+        pad_id=0,
+    )
+    tomb_zero_prompt = datatypes.RLTrainerPayload(
+        prompt_ids=np.zeros((2, 0), dtype=np.int32),
+        prompt_mask=np.zeros((2, 0), dtype=np.int32),
+        completion_ids=np.zeros((2, 4), dtype=np.int32),
+        completion_mask=np.zeros((2, 4), dtype=np.int32),
+        advantages=np.zeros((2,), dtype=np.float32),
+    )
+    with self.assertRaisesRegex(ValueError, "old_per_token_logps shape"):
+      engine.compile(
+          dataclasses.replace(
+              tomb_zero_prompt,
+              old_per_token_logps=np.zeros((2, 1), dtype=np.float32),
+          )
+      )
+    with self.assertRaisesRegex(ValueError, "ref_per_token_logps shape"):
+      engine.fwd_bwd(
+          dataclasses.replace(
+              tomb_zero_prompt,
+              ref_per_token_logps=np.zeros((2, 1), dtype=np.float32),
+          )
+      )
+
+    logps = engine.per_token_logps(
+        tomb_zero_prompt.prompt_ids,
+        tomb_zero_prompt.completion_ids,
+        pad_id=0,
+        temperature=1.0,
+        prompt_mask=tomb_zero_prompt.prompt_mask > 0,
+    )
+    self.assertEqual(logps.shape, (2, 4))
+    engine.fwd_bwd(tomb_zero_prompt)
+    _, metrics = engine.update()
+    self.assertTrue(all(math.isfinite(v) for v in metrics.values()))
+    self.assertEqual(metrics["entropy"], 0.0)
+
+    # Active non-zero completion verifies custom "entropy" overrides default.
+    active_payload = _make_payload(1)
+    engine.fwd_bwd(active_payload)
+    _, active_metrics = engine.update()
+    # _make_payload has 6 valid tokens; custom entropy = sum(mask * 3) / 6.
+    self.assertAlmostEqual(active_metrics["entropy"], 3.0, places=5)
+
+  def test_sequence_bucketing_parity_with_sampler_is_weights_and_entropy(self):
+    cfg_unbucketed = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+        seq_bucket_size=0,
+    )
+    cfg_bucketed = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+        seq_bucket_size=16,
+    )
+    engine_u = TorchTitanEngine(
+        config=cfg_unbucketed, dp_mesh=None, device=torch.device("cpu")
+    )
+    engine_b = TorchTitanEngine(
+        config=cfg_bucketed, dp_mesh=None, device=torch.device("cpu")
+    )
+    algo_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+        beta=0.1,
+        kl_loss_mode="kl",
+        use_rollout_logps=True,
+        sampler_is="token",
+        sampler_is_threshold=2.0,
+    )
+    engine_u.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+    engine_b.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+
+    payload = datatypes.RLTrainerPayload(
+        prompt_ids=np.array(
+            [[10, 11, 12, 13, 14], [0, 0, 15, 16, 17]], dtype=np.int32
+        ),
+        prompt_mask=np.array(
+            [[1, 1, 1, 1, 1], [0, 0, 1, 1, 1]], dtype=np.int32
+        ),
+        completion_ids=np.array(
+            [[20, 21, 22, 23, 24, 25, 2], [26, 27, 28, 2, 0, 0, 0]],
+            dtype=np.int32,
+        ),
+        completion_mask=np.array(
+            [[1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0, 0]], dtype=np.int32
+        ),
+        advantages=np.array([1.5, -0.5], dtype=np.float32),
+        old_per_token_logps=np.full((2, 7), -4.2, dtype=np.float32),
+        ref_per_token_logps=np.full((2, 7), -4.5, dtype=np.float32),
+        sampler_is_weights=np.array(
+            [
+                [1.5, 2.0, 0.4, 1.0, 1.2, 0.8, 1.1],
+                [2.0, 0.6, 1.3, 0.9, 0.0, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        ),
+        sampler_agreement_applied=True,
+    )
+
+    engine_u.fwd_bwd(payload)
+    engine_b.fwd_bwd(payload)
+    _, metrics_u = engine_u.update()
+    _, metrics_b = engine_b.update()
+    for k in (
+        "loss",
+        "grad_norm",
+        "entropy",
+        "rollout_corr/is_weight_mean",
+        "rollout_corr/is_weight_min",
+    ):
+      self.assertAlmostEqual(
+          metrics_u[k], metrics_b[k], places=4, msg=f"metric={k}"
+      )
+    self.assertAlmostEqual(
+        metrics_u["rollout_corr/is_weight_mean"], 12.8 / 11.0, places=5
+    )
+    self.assertAlmostEqual(
+        metrics_u["rollout_corr/is_weight_min"], 0.4, places=5
+    )
+
+  def test_multiprocess_fused_sampler_is_with_tombstone_microbatch_parity(self):
+    world_size = 2
+    master_port = portpicker.pick_unused_port()
+    with mp.Manager() as manager:  # pyrefly: ignore[missing-attribute]
+      managed_result = manager.dict()
+      mp.spawn(
+          _run_fused_is_tombstone_worker_process,
+          args=(world_size, master_port, self.temp_dir, managed_result),
+          nprocs=world_size,
+          join=True,
+      )
+      shared_result = dict(managed_result)
+
+    self.assertEqual(shared_result["step"], 1)
+    self.assertEqual(shared_result["ref_step"], 1)
+    metrics = shared_result["metrics"]
+    ref_metrics = shared_result["ref_metrics"]
+
+    expected_keys = (
+        "loss",
+        "grad_norm",
+        "entropy",
+        "pg_clipfrac",
+        "ppo_kl",
+        "kl",
+        "rollout_corr/logp_diff_mean",
+        "rollout_corr/logp_diff_max",
+        "rollout_corr/mult_prob_error_mean",
+        "rollout_corr/mult_prob_error_max",
+        "rollout_corr/prob_diff_mean",
+        "rollout_corr/prob_diff_max",
+        "rollout_corr/probs_pearson_corr",
+        "rollout_corr/seq_kl_mean",
+        "rollout_corr/seq_geo_ratio_mean",
+        "rollout_corr/seq_geo_ratio_max",
+        "rollout_corr/is_weight_mean",
+        "rollout_corr/is_weight_max",
+        "rollout_corr/is_weight_min",
+        "rollout_corr/is_clipped_frac",
+    )
+    for k in expected_keys:
+      self.assertIn(k, metrics)
+      self.assertAlmostEqual(
+          metrics[k], ref_metrics[k], places=4, msg=f"metric={k}"
+      )
+    self.assertAlmostEqual(
+        metrics["rollout_corr/probs_pearson_corr"],
+        ref_metrics["rollout_corr/probs_pearson_corr"],
+        places=6,
+    )
+    self.assertFalse(any(k.startswith("_denom/") for k in metrics))
+
+    self.assertEqual(shared_result["step2"], 2)
+    self.assertEqual(shared_result["ref_step2"], 2)
+    metrics2 = shared_result["metrics2"]
+    ref_metrics2 = shared_result["ref_metrics2"]
+    self.assertEqual(metrics2["rollout_corr/is_weight_min"], 0.0)
+    self.assertEqual(ref_metrics2["rollout_corr/is_weight_min"], 0.0)
+    self.assertTrue(all(math.isfinite(v) for v in metrics2.values()))
+    logps_worker = shared_result["logps_worker"]
+    self.assertEqual(logps_worker.shape, (4, 3))
+    self.assertTrue(np.all(np.isfinite(logps_worker)))
+    np.testing.assert_allclose(
+        logps_worker[[0, 2]], shared_result["logps_ref"], atol=1e-5
+    )
+
+  def test_custom_policy_loss_scalar_metrics_and_non_scalar_rejection(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        mixed_precision_param="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    algo_cfg = algorithm_config.AlgorithmConfig(
+        beta=0.0, use_rollout_logps=False
+    )
+
+    def _non_scalar_metric_loss(
+        inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+        algo_cfg_arg: algorithm_config.AlgorithmConfig,
+    ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+      del algo_cfg_arg
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-torch.sum(inputs.per_token_logps),
+          denominator=torch.tensor(1.0),
+          metrics={
+              "rollout_corr/probs_pearson_corr": torch.zeros(
+                  (6,), dtype=torch.float32
+              ),
+          },
+      )
+
+    with self.assertRaisesRegex(ValueError, "0D scalar"):
+      engine.configure(algo_cfg, loss_fn=_non_scalar_metric_loss)
+
+    for bad_field in ("loss_sum", "denominator", "token_denom"):
+      with self.subTest(bad_field=bad_field):
+
+        def _non_scalar_field_loss(
+            inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+            algo_cfg_arg: algorithm_config.AlgorithmConfig,
+            field_name: str = bad_field,
+        ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+          del algo_cfg_arg
+          base_loss = -torch.sum(inputs.per_token_logps)
+          loss_sum = (
+              base_loss.unsqueeze(0) if field_name == "loss_sum" else base_loss
+          )
+          denom = (
+              torch.ones((1,))
+              if field_name == "denominator"
+              else torch.tensor(1.0)
+          )
+          tok_d = torch.ones((1,)) if field_name == "token_denom" else None
+          return algorithm_config.PolicyLossOutput(
+              loss_sum=loss_sum, denominator=denom, token_denom=tok_d
+          )
+
+        with self.assertRaisesRegex(ValueError, "0D scalar"):
+          engine.configure(algo_cfg, loss_fn=_non_scalar_field_loss)
+
+    def _custom_scalar_metrics_loss(
+        inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+        algo_cfg_arg: algorithm_config.AlgorithmConfig,
+    ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+      del algo_cfg_arg
+      mask = inputs.completion_mask.to(torch.float32)
+      token_denom = torch.sum(mask)
+      return algorithm_config.PolicyLossOutput(
+          loss_sum=-torch.sum(inputs.per_token_logps * mask),
+          denominator=token_denom.clamp(min=1.0),
+          metrics={
+              "rollout_corr/logp_diff_mean": (token_denom * 0.5).detach(),
+              "rollout_corr/probs_pearson_corr": (
+                  (token_denom * 0.25).detach()
+              ),
+              "rollout_corr/is_weight_max": (token_denom * 2.0).detach(),
+          },
+          token_denom=token_denom,
+      )
+
+    engine.configure(algo_cfg, loss_fn=_custom_scalar_metrics_loss, pad_id=0)
+    engine.fwd_bwd(_make_payload(1))
+    _, metrics = engine.update()
+    self.assertAlmostEqual(metrics["rollout_corr/logp_diff_mean"], 0.5)
+    self.assertAlmostEqual(metrics["rollout_corr/probs_pearson_corr"], 0.25)
+    self.assertAlmostEqual(metrics["rollout_corr/is_weight_max"], 2.0)
+
   def test_worker_per_token_logps_tombstone_with_nonzero_pad_id(self):
     cfg = TorchTitanEngineConfig(
         model_name="qwen3",
@@ -2805,95 +3416,6 @@ class TorchTitanWorkerTest(absltest.TestCase):
           prompt_mask=token_mask[:, :3],
           completion_mask=np.ones((2, 1), dtype=np.bool_),
       )
-
-  def test_custom_policy_loss_scalar_metrics_and_non_scalar_rejection(self):
-    cfg = TorchTitanEngineConfig(
-        model_name="qwen3",
-        flavor="debugmodel",
-        hf_assets_path=self.temp_dir,
-        dtype="float32",
-        mixed_precision_param="float32",
-        learning_rate=1e-3,
-        device_type="cpu",
-        load_hf_weights=True,
-    )
-    engine = TorchTitanEngine(
-        config=cfg, dp_mesh=None, device=torch.device("cpu")
-    )
-    algo_cfg = algorithm_config.AlgorithmConfig(
-        beta=0.0, use_rollout_logps=False
-    )
-
-    def _non_scalar_metric_loss(
-        inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
-        algo_cfg_arg: algorithm_config.AlgorithmConfig,
-    ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
-      del algo_cfg_arg
-      return algorithm_config.PolicyLossOutput(
-          loss_sum=-torch.sum(inputs.per_token_logps),
-          denominator=torch.tensor(1.0),
-          metrics={
-              "rollout_corr/probs_pearson_corr": torch.zeros(
-                  (6,), dtype=torch.float32
-              ),
-          },
-      )
-
-    with self.assertRaisesRegex(ValueError, "0D scalar"):
-      engine.configure(algo_cfg, loss_fn=_non_scalar_metric_loss)
-
-    for bad_field in ("loss_sum", "denominator", "token_denom"):
-      with self.subTest(bad_field=bad_field):
-
-        def _non_scalar_field_loss(
-            inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
-            algo_cfg_arg: algorithm_config.AlgorithmConfig,
-            field_name: str = bad_field,
-        ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
-          del algo_cfg_arg
-          base_loss = -torch.sum(inputs.per_token_logps)
-          loss_sum = (
-              base_loss.unsqueeze(0) if field_name == "loss_sum" else base_loss
-          )
-          denom = (
-              torch.ones((1,))
-              if field_name == "denominator"
-              else torch.tensor(1.0)
-          )
-          tok_d = torch.ones((1,)) if field_name == "token_denom" else None
-          return algorithm_config.PolicyLossOutput(
-              loss_sum=loss_sum, denominator=denom, token_denom=tok_d
-          )
-
-        with self.assertRaisesRegex(ValueError, "0D scalar"):
-          engine.configure(algo_cfg, loss_fn=_non_scalar_field_loss)
-
-    def _custom_scalar_metrics_loss(
-        inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
-        algo_cfg_arg: algorithm_config.AlgorithmConfig,
-    ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
-      del algo_cfg_arg
-      mask = inputs.completion_mask.to(torch.float32)
-      token_denom = torch.sum(mask)
-      return algorithm_config.PolicyLossOutput(
-          loss_sum=-torch.sum(inputs.per_token_logps * mask),
-          denominator=token_denom.clamp(min=1.0),
-          metrics={
-              "rollout_corr/logp_diff_mean": (token_denom * 0.5).detach(),
-              "rollout_corr/probs_pearson_corr": (
-                  (token_denom * 0.25).detach()
-              ),
-              "rollout_corr/is_weight_max": (token_denom * 2.0).detach(),
-          },
-          token_denom=token_denom,
-      )
-
-    engine.configure(algo_cfg, loss_fn=_custom_scalar_metrics_loss, pad_id=0)
-    engine.fwd_bwd(_make_payload(1))
-    _, metrics = engine.update()
-    self.assertAlmostEqual(metrics["rollout_corr/logp_diff_mean"], 0.5)
-    self.assertAlmostEqual(metrics["rollout_corr/probs_pearson_corr"], 0.25)
-    self.assertAlmostEqual(metrics["rollout_corr/is_weight_max"], 2.0)
 
   def test_custom_policy_loss_drgrpo_and_token_mean_entropy(self):
     cfg = TorchTitanEngineConfig(

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import inspect
 import math
@@ -510,16 +511,38 @@ class GRPOLossParityTest(parameterized.TestCase):
           ),
           valid_cfg,
       )
-    with self.assertRaisesRegex(ValueError, "sampler_is_weights"):
-      plugin(
-          algorithm_config.PolicyLossInputs(
-              per_token_logps=logps,
-              completion_mask=mask,
-              advantages=adv,
-              sampler_is_weights=torch.ones((2, 4), dtype=torch.float32),
-          ),
-          valid_cfg,
-      )
+
+    # Non-None sampler_is_weights and sampler_is="token" are supported.
+    is_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="token-mean",
+        epsilon=0.2,
+        sampler_is="token",
+        sampler_is_threshold=2.0,
+    )
+    plugin.validate(is_cfg)
+    bad_thresh_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="token-mean",
+        sampler_is="token",
+    )
+    bad_thresh_cfg.sampler_is_threshold = 0.0
+    with self.assertRaisesRegex(ValueError, "sampler_is_threshold"):
+      plugin.validate(bad_thresh_cfg)
+
+    is_weights = torch.full((2, 4), 0.5, dtype=torch.float32)
+    out_with_is = plugin(
+        algorithm_config.PolicyLossInputs(
+            per_token_logps=logps,
+            completion_mask=mask,
+            advantages=adv,
+            old_per_token_logps=logps.detach(),
+            sampler_is_weights=is_weights,
+            sampler_agreement_applied=True,
+        ),
+        is_cfg,
+    )
+    torch.testing.assert_close(out_with_is.loss_sum, out.loss_sum * 0.5)
 
   def test_compute_selective_log_softmax_accepts_int32_target_ids(self):
     logits = torch.randn(2, 4, 11, dtype=torch.bfloat16)
@@ -532,6 +555,45 @@ class GRPOLossParityTest(parameterized.TestCase):
         logits=logits, target_ids=ids_i64, temperature=1.0
     )
     torch.testing.assert_close(out_i32, out_i64)
+
+  def test_compute_selective_log_softmax_and_entropy_parity(self):
+    logits_np = np.random.randn(2, 4, 13).astype(np.float32)
+    logits_np[0, 1, 3] = np.nan
+    logits_np[1, 2, :] = np.nan
+    ids_np = np.array([[1, 3, 5, 7], [2, 4, 6, 8]], dtype=np.int64)
+    temperature = 0.7
+
+    logits_t = torch.tensor(logits_np, requires_grad=True)
+    ids_t = torch.tensor(ids_np)
+    logps_t, entropy_t = grpo_loss.compute_selective_log_softmax_and_entropy(
+        logits_t, ids_t, temperature=temperature
+    )
+    self.assertFalse(entropy_t.requires_grad)
+
+    jax_scaled = jnp.asarray(logits_np) / temperature
+    expected_logps = np.asarray(
+        common.selective_log_softmax(jax_scaled, jnp.asarray(ids_np))
+    )
+    expected_entropy = np.asarray(
+        common.compute_entropy_from_logits(jax_scaled)
+    )
+    np.testing.assert_allclose(
+        logps_t.detach().numpy(), expected_logps, atol=1e-5, rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        entropy_t.numpy(), expected_entropy, atol=1e-5, rtol=1e-5
+    )
+
+    # Entropy is detached, so backprop on logps_t + entropy_t only
+    # differentiates logps_t.
+    logps_ref = grpo_loss.compute_selective_log_softmax(
+        logits_t, ids_t, temperature=temperature
+    )
+    (logps_t.sum() + entropy_t.sum()).backward()
+    grad_with_entropy = logits_t.grad.clone()
+    logits_t.grad.zero_()
+    logps_ref.sum().backward()
+    torch.testing.assert_close(grad_with_entropy, logits_t.grad)
 
   def test_compact_left_padded_batch_np_tombstone_and_validation(self):
     pad_id = 0
@@ -630,45 +692,6 @@ class GRPOLossParityTest(parameterized.TestCase):
           completion_mask=None,
       )
 
-  def test_compute_selective_log_softmax_and_entropy_parity(self):
-    logits_np = np.random.randn(2, 4, 13).astype(np.float32)
-    logits_np[0, 1, 3] = np.nan
-    logits_np[1, 2, :] = np.nan
-    ids_np = np.array([[1, 3, 5, 7], [2, 4, 6, 8]], dtype=np.int64)
-    temperature = 0.7
-
-    logits_t = torch.tensor(logits_np, requires_grad=True)
-    ids_t = torch.tensor(ids_np)
-    logps_t, entropy_t = grpo_loss.compute_selective_log_softmax_and_entropy(
-        logits_t, ids_t, temperature=temperature
-    )
-    self.assertFalse(entropy_t.requires_grad)
-
-    jax_scaled = jnp.asarray(logits_np) / temperature
-    expected_logps = np.asarray(
-        common.selective_log_softmax(jax_scaled, jnp.asarray(ids_np))
-    )
-    expected_entropy = np.asarray(
-        common.compute_entropy_from_logits(jax_scaled)
-    )
-    np.testing.assert_allclose(
-        logps_t.detach().numpy(), expected_logps, atol=1e-5, rtol=1e-5
-    )
-    np.testing.assert_allclose(
-        entropy_t.numpy(), expected_entropy, atol=1e-5, rtol=1e-5
-    )
-
-    # Entropy is detached, so backprop on logps_t + entropy_t only
-    # differentiates logps_t.
-    logps_ref = grpo_loss.compute_selective_log_softmax(
-        logits_t, ids_t, temperature=temperature
-    )
-    (logps_t.sum() + entropy_t.sum()).backward()
-    grad_with_entropy = logits_t.grad.clone()
-    logits_t.grad.zero_()
-    logps_ref.sum().backward()
-    torch.testing.assert_close(grad_with_entropy, logits_t.grad)
-
   def test_merge_pearson_blocks_parity_with_common(self):
     blocks = [
         (0, 0.0, 0.0, 0.0, 0.0, 0.0),  # empty tombstone block
@@ -722,6 +745,615 @@ class GRPOLossParityTest(parameterized.TestCase):
         np.zeros((2, 6), dtype=np.float64)
     )
     self.assertEqual(grpo_loss._finalize_pearson_from_block(zero_merged), 0.0)
+
+  def _assert_pure_scalar_mean_token_metrics(
+      self, out_metrics: Mapping[str, torch.Tensor]
+  ) -> None:
+    allowed_keys = {
+        "pg_clipfrac",
+        "ppo_kl",
+        "kl",
+        "rollout_corr/is_weight_mean",
+        "rollout_corr/is_clipped_frac",
+    }
+    self.assertTrue(set(out_metrics.keys()).issubset(allowed_keys))
+    self.assertFalse(any(k.startswith("_denom/") for k in out_metrics))
+    self.assertNotIn("rollout_corr/is_weight_min", out_metrics)
+    for k, v in out_metrics.items():
+      self.assertEqual(
+          v.ndim, 0, msg=f"PolicyLossOutput.metrics[{k!r}] must be 0D scalar"
+      )
+
+  def _reduce_grpo_with_aux(
+      self,
+      *,
+      per_token_logps: torch.Tensor,
+      completion_mask: torch.Tensor,
+      advantages: torch.Tensor,
+      old_per_token_logps: torch.Tensor | None,
+      ref_per_token_logps: torch.Tensor | None,
+      algo_cfg: algorithm_config.GRPOConfig,
+      sampler_is_weights: torch.Tensor | None = None,
+      sampler_agreement_applied: bool = False,
+  ) -> tuple[
+      algorithm_config.PolicyLossOutput[torch.Tensor],
+      grpo_loss._AuxMetricStats,
+      dict[str, float],
+  ]:
+    inputs = algorithm_config.PolicyLossInputs(
+        per_token_logps=per_token_logps,
+        completion_mask=completion_mask,
+        advantages=advantages,
+        old_per_token_logps=old_per_token_logps,
+        ref_per_token_logps=ref_per_token_logps,
+        sampler_is_weights=sampler_is_weights,
+        sampler_agreement_applied=sampler_agreement_applied,
+    )
+    out, aux_stats = grpo_loss.GRPOPolicyLoss()._compute_with_aux(
+        inputs, algo_cfg
+    )
+    self._assert_pure_scalar_mean_token_metrics(out.metrics)
+    acc = grpo_loss.StepMetricAccumulator()
+    acc.add(out, aux_stats=aux_stats)
+    _, _, metrics = acc.reduce(device=per_token_logps.device)
+    return out, aux_stats, metrics
+
+  def _run_jax_grpo_reference(
+      self,
+      *,
+      per_token_logps_np: np.ndarray,
+      completion_mask_np: np.ndarray,
+      advantages_np: np.ndarray,
+      old_per_token_logps_np: np.ndarray | None,
+      ref_per_token_logps_np: np.ndarray | None,
+      algo_cfg: algorithm_config.GRPOConfig,
+      sampler_is_weights_np: np.ndarray | None = None,
+      sampler_agreement_applied: bool = False,
+  ) -> tuple[float, np.ndarray, dict[str, float]]:
+    batch_size, completion_len = completion_mask_np.shape
+    train_example = common.TrainExample(
+        prompt_ids=jnp.zeros((batch_size, 2), dtype=jnp.int32),
+        prompt_mask=jnp.ones((batch_size, 2), dtype=jnp.int32),
+        completion_ids=jnp.ones((batch_size, completion_len), dtype=jnp.int32),
+        completion_mask=jnp.asarray(completion_mask_np),
+        advantages=jnp.asarray(advantages_np),
+        old_per_token_logps=(
+            jnp.asarray(old_per_token_logps_np)
+            if old_per_token_logps_np is not None
+            else None
+        ),
+        ref_per_token_logps=(
+            jnp.asarray(ref_per_token_logps_np)
+            if ref_per_token_logps_np is not None
+            else None
+        ),
+        sampler_is_weights=(
+            jnp.asarray(sampler_is_weights_np)
+            if sampler_is_weights_np is not None
+            else None
+        ),
+        sampler_agreement_applied=sampler_agreement_applied,
+    )
+
+    class _DummyModel:
+      pass
+
+    def _jax_loss_fn(p_logps):
+      with mock.patch.object(
+          common,
+          "compute_per_token_logps",
+          return_value=(p_logps, jnp.zeros_like(p_logps)),
+      ):
+        with mock.patch("flax.nnx.split", return_value=(None, None)):
+          out = algo_core.grpo_loss_fn(
+              model=_DummyModel(),
+              train_example=train_example,
+              algo_config=algo_cfg,
+              pad_id=0,
+              eos_id=2,
+          )
+          return out.primary_loss.compute(), out.aux_metrics
+
+    (jax_loss, aux_metrics), jax_grad = jax.value_and_grad(
+        _jax_loss_fn, has_aux=True
+    )(jnp.asarray(per_token_logps_np))
+    reduced_aux: dict[str, float] = {}
+    for k, v in aux_metrics.items():
+      if isinstance(v, jax.Array):
+        reduced_aux[k] = float(v)
+      else:
+        reduced_aux[k] = float(v.compute())
+    return float(jax_loss), np.asarray(jax_grad), reduced_aux
+
+  def test_fused_sampler_is_case1_fused_is_off_with_nonfinite_masked(self):
+    mask_np = np.array([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=np.int32)
+    adv_np = np.array([1.0, -2.0], dtype=np.float32)
+    logps_np = np.array(
+        [[-1.0, -1.0, -1.0, -5.0], [-2.0, -2.0, -9.0, -9.0]], dtype=np.float32
+    )
+    old_logps_np = np.array(
+        [
+            [-1.0 - math.log(1.5)] * 3 + [-1.0],
+            [-2.0 - math.log(0.5)] * 2 + [-float("inf"), float("nan")],
+        ],
+        dtype=np.float32,
+    )
+    cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+        epsilon_high=0.2,
+        beta=0.0,
+        use_rollout_logps=True,
+        sampler_is=None,
+    )
+    cfg.temperature = 1.0
+
+    t_logps = torch.tensor(logps_np, requires_grad=True)
+    out, _, metrics = self._reduce_grpo_with_aux(
+        per_token_logps=t_logps,
+        completion_mask=torch.tensor(mask_np),
+        advantages=torch.tensor(adv_np),
+        old_per_token_logps=torch.tensor(old_logps_np),
+        ref_per_token_logps=None,
+        algo_cfg=cfg,
+    )
+    loss_val = float(
+        (out.loss_sum / torch.clamp(out.denominator, min=1.0)).detach().numpy()
+    )
+    (out.loss_sum / torch.clamp(out.denominator, min=1.0)).backward()
+
+    self.assertAlmostEqual(loss_val, 0.2, places=6)
+    self.assertAlmostEqual(metrics["pg_clipfrac"], 1.0, places=6)
+    self.assertAlmostEqual(metrics["ppo_kl"], 0.0339808, places=5)
+    self.assertAlmostEqual(
+        metrics["rollout_corr/logp_diff_mean"], 0.5205379, places=5
+    )
+    self.assertAlmostEqual(
+        metrics["rollout_corr/logp_diff_max"], math.log(2.0), places=5
+    )
+    self.assertAlmostEqual(
+        metrics["rollout_corr/mult_prob_error_mean"], 1.7, places=5
+    )
+    self.assertAlmostEqual(
+        metrics["rollout_corr/mult_prob_error_max"], 2.0, places=5
+    )
+    self.assertAlmostEqual(
+        metrics["rollout_corr/probs_pearson_corr"], -1.0, places=5
+    )
+    self.assertAlmostEqual(
+        metrics["rollout_corr/seq_kl_mean"], 0.1438410, places=5
+    )
+    self.assertAlmostEqual(
+        metrics["rollout_corr/seq_geo_ratio_mean"], 1.0, places=5
+    )
+    self.assertAlmostEqual(
+        metrics["rollout_corr/seq_geo_ratio_max"], 1.5, places=5
+    )
+    self.assertAlmostEqual(
+        metrics["rollout_corr/is_weight_mean"], 1.0, places=6
+    )
+    self.assertAlmostEqual(metrics["rollout_corr/is_weight_min"], 1.0, places=6)
+    self.assertTrue(np.all(np.isfinite(t_logps.grad.numpy())))
+
+    jax_loss, jax_grad, jax_aux = self._run_jax_grpo_reference(
+        per_token_logps_np=logps_np,
+        completion_mask_np=mask_np,
+        advantages_np=adv_np,
+        old_per_token_logps_np=old_logps_np,
+        ref_per_token_logps_np=None,
+        algo_cfg=cfg,
+    )
+    self.assertAlmostEqual(loss_val, jax_loss, places=5)
+    np.testing.assert_allclose(t_logps.grad.numpy(), jax_grad, atol=1e-5)
+    for k, v in metrics.items():
+      self.assertAlmostEqual(v, jax_aux[k], places=5, msg=f"metric={k}")
+
+  def test_fused_sampler_is_case2_and_case3_exact_and_jax_parity(self):
+    mask_np = np.ones((2, 4), dtype=np.int32)
+    adv_np = np.array([2.0, 4.0], dtype=np.float32)
+    logps_np = np.full((2, 4), -1.0, dtype=np.float32)
+    ref_logps_np = np.full((2, 4), -2.0, dtype=np.float32)
+    ratios_np = np.array(
+        [[1.5, 3.0, 0.4, 1.0], [4.0, 4.0, 4.0, 1.0]], dtype=np.float32
+    )
+    old_logps_np = -1.0 - np.log(ratios_np)
+    expected_weights = np.array(
+        [[1.5, 2.0, 0.4, 1.0], [2.0, 2.0, 2.0, 1.0]], dtype=np.float32
+    )
+    expected_grad = np.array(
+        [
+            [-0.3625, -0.4875, -0.0875, -0.2375],
+            [-0.9875, -0.9875, -0.9875, -0.4875],
+        ],
+        dtype=np.float32,
+    )
+
+    cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+        epsilon_high=0.2,
+        beta=0.1,
+        kl_loss_mode="kl",
+        use_rollout_logps=True,
+        sampler_is="token",
+        sampler_is_threshold=2.0,
+    )
+    cfg.temperature = 1.0
+
+    # Case 2: Fused sampler_is="token"
+    t_logps_c2 = torch.tensor(logps_np, requires_grad=True)
+    out_c2, _, metrics_c2 = self._reduce_grpo_with_aux(
+        per_token_logps=t_logps_c2,
+        completion_mask=torch.tensor(mask_np),
+        advantages=torch.tensor(adv_np),
+        old_per_token_logps=torch.tensor(old_logps_np),
+        ref_per_token_logps=torch.tensor(ref_logps_np),
+        algo_cfg=cfg,
+    )
+    loss_c2 = out_c2.loss_sum / torch.clamp(out_c2.denominator, min=1.0)
+    loss_c2.backward()
+    grad_c2 = t_logps_c2.grad.numpy()
+
+    self.assertAlmostEqual(float(loss_c2.detach().numpy()), -4.625, places=6)
+    self.assertAlmostEqual(metrics_c2["pg_clipfrac"], 0.0, places=6)
+    np.testing.assert_allclose(grad_c2, expected_grad, atol=1e-6)
+    self.assertAlmostEqual(
+        metrics_c2["rollout_corr/is_weight_mean"], 1.4875, places=6
+    )
+    self.assertAlmostEqual(
+        metrics_c2["rollout_corr/is_weight_max"], 2.0, places=6
+    )
+    self.assertAlmostEqual(
+        metrics_c2["rollout_corr/is_weight_min"], 0.4, places=6
+    )
+    self.assertAlmostEqual(
+        metrics_c2["rollout_corr/is_clipped_frac"], 0.5, places=6
+    )
+    self.assertAlmostEqual(
+        metrics_c2["rollout_corr/mult_prob_error_mean"], 2.625, places=5
+    )
+    self.assertAlmostEqual(
+        metrics_c2["rollout_corr/logp_diff_mean"], 0.822406, places=5
+    )
+    self.assertAlmostEqual(
+        metrics_c2["rollout_corr/logp_diff_max"], math.log(4.0), places=5
+    )
+    self.assertAlmostEqual(
+        metrics_c2["rollout_corr/seq_kl_mean"], -0.593334, places=5
+    )
+    self.assertAlmostEqual(
+        metrics_c2["rollout_corr/seq_geo_ratio_mean"], 1.993360, places=5
+    )
+    self.assertAlmostEqual(
+        metrics_c2["rollout_corr/seq_geo_ratio_max"], 2.828427, places=5
+    )
+
+    jax_loss_c2, jax_grad_c2, jax_aux_c2 = self._run_jax_grpo_reference(
+        per_token_logps_np=logps_np,
+        completion_mask_np=mask_np,
+        advantages_np=adv_np,
+        old_per_token_logps_np=old_logps_np,
+        ref_per_token_logps_np=ref_logps_np,
+        algo_cfg=cfg,
+    )
+    self.assertAlmostEqual(
+        float(loss_c2.detach().numpy()), jax_loss_c2, places=5
+    )
+    np.testing.assert_allclose(grad_c2, jax_grad_c2, atol=1e-5)
+    for k, v in metrics_c2.items():
+      self.assertAlmostEqual(v, jax_aux_c2[k], places=5, msg=f"c2 metric={k}")
+
+    # Case 3: Non-fused path with precomputed sampler_is_weights
+    t_logps_c3 = torch.tensor(logps_np, requires_grad=True)
+    out_c3, _, metrics_c3 = self._reduce_grpo_with_aux(
+        per_token_logps=t_logps_c3,
+        completion_mask=torch.tensor(mask_np),
+        advantages=torch.tensor(adv_np),
+        old_per_token_logps=torch.tensor(logps_np),
+        ref_per_token_logps=torch.tensor(ref_logps_np),
+        algo_cfg=cfg,
+        sampler_is_weights=torch.tensor(expected_weights),
+        sampler_agreement_applied=True,
+    )
+    loss_c3 = out_c3.loss_sum / torch.clamp(out_c3.denominator, min=1.0)
+    loss_c3.backward()
+    grad_c3 = t_logps_c3.grad.numpy()
+
+    self.assertAlmostEqual(float(loss_c3.detach().numpy()), -4.625, places=6)
+    np.testing.assert_allclose(grad_c3, grad_c2, atol=1e-6)
+    self.assertAlmostEqual(
+        metrics_c3["rollout_corr/is_weight_min"], 0.4, places=6
+    )
+    self.assertAlmostEqual(
+        metrics_c3["rollout_corr/is_weight_mean"], 1.4875, places=6
+    )
+    for forbidden in (
+        "rollout_corr/logp_diff_mean",
+        "rollout_corr/logp_diff_max",
+        "rollout_corr/mult_prob_error_mean",
+        "rollout_corr/mult_prob_error_max",
+        "rollout_corr/prob_diff_mean",
+        "rollout_corr/prob_diff_max",
+        "rollout_corr/probs_pearson_corr",
+        "rollout_corr/seq_kl_mean",
+        "rollout_corr/seq_geo_ratio_mean",
+        "rollout_corr/seq_geo_ratio_max",
+        "rollout_corr/is_weight_max",
+        "rollout_corr/is_clipped_frac",
+    ):
+      self.assertNotIn(
+          forbidden,
+          metrics_c3,
+          f"Non-fused path must not emit duplicate {forbidden}",
+      )
+
+    jax_loss_c3, jax_grad_c3, jax_aux_c3 = self._run_jax_grpo_reference(
+        per_token_logps_np=logps_np,
+        completion_mask_np=mask_np,
+        advantages_np=adv_np,
+        old_per_token_logps_np=logps_np,
+        ref_per_token_logps_np=ref_logps_np,
+        algo_cfg=cfg,
+        sampler_is_weights_np=expected_weights,
+        sampler_agreement_applied=True,
+    )
+    self.assertAlmostEqual(
+        float(loss_c3.detach().numpy()), jax_loss_c3, places=5
+    )
+    np.testing.assert_allclose(grad_c3, jax_grad_c3, atol=1e-5)
+    for k, v in metrics_c3.items():
+      self.assertAlmostEqual(v, jax_aux_c3[k], places=5, msg=f"c3 metric={k}")
+
+  def test_gspo_token_fused_sampler_is_with_temperature_parity(self):
+    mask_np = np.array([[1, 1, 1, 0], [1, 1, 1, 1]], dtype=np.int32)
+    adv_np = np.array([1.2, -0.8], dtype=np.float32)
+    logps_np = np.random.uniform(-3.0, -0.3, size=(2, 4)).astype(np.float32)
+    old_logps_np = (
+        logps_np + np.random.uniform(-1.0, 1.0, size=(2, 4))
+    ).astype(np.float32)
+    ref_logps_np = (
+        logps_np + np.random.uniform(-0.5, 0.5, size=(2, 4))
+    ).astype(np.float32)
+
+    cfg = algorithm_config.GRPOConfig(
+        loss_algo="gspo-token",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+        epsilon_high=0.2,
+        beta=0.05,
+        kl_loss_mode="low_var_kl",
+        use_rollout_logps=True,
+        sampler_is="token",
+        sampler_is_threshold=2.0,
+    )
+    cfg.temperature = 0.7
+
+    t_logps = torch.tensor(logps_np, requires_grad=True)
+    out, _, t_metrics = self._reduce_grpo_with_aux(
+        per_token_logps=t_logps,
+        completion_mask=torch.tensor(mask_np),
+        advantages=torch.tensor(adv_np),
+        old_per_token_logps=torch.tensor(old_logps_np),
+        ref_per_token_logps=torch.tensor(ref_logps_np),
+        algo_cfg=cfg,
+    )
+    t_loss = out.loss_sum / torch.clamp(out.denominator, min=1.0)
+    t_loss.backward()
+
+    jax_loss, jax_grad, jax_aux = self._run_jax_grpo_reference(
+        per_token_logps_np=logps_np,
+        completion_mask_np=mask_np,
+        advantages_np=adv_np,
+        old_per_token_logps_np=old_logps_np,
+        ref_per_token_logps_np=ref_logps_np,
+        algo_cfg=cfg,
+    )
+    self.assertAlmostEqual(float(t_loss.detach().numpy()), jax_loss, places=5)
+    np.testing.assert_allclose(t_logps.grad.numpy(), jax_grad, atol=1e-5)
+    for k, v in t_metrics.items():
+      self.assertAlmostEqual(v, jax_aux[k], places=5, msg=f"gspo metric={k}")
+
+  @parameterized.named_parameters(
+      dict(testcase_name="sampler_is_none", sampler_is=None),
+      dict(testcase_name="sampler_is_token", sampler_is="token"),
+  )
+  def test_active_token_nonfinite_old_logps_jax_parity(
+      self, sampler_is: str | None
+  ):
+    mask_np = np.array([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=np.int32)
+    adv_np = np.array([1.2, -1.8], dtype=np.float32)
+    logps_np = np.array(
+        [[-1.0, -1.5, -0.8, -5.0], [-2.0, -1.2, -9.0, -9.0]], dtype=np.float32
+    )
+    old_logps_np = np.array(
+        [
+            [-1.3, -float("inf"), -0.5, -1.0],
+            [-1.7, float("nan"), -9.0, -9.0],
+        ],
+        dtype=np.float32,
+    )
+    cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+        epsilon_high=0.2,
+        beta=0.0,
+        use_rollout_logps=True,
+        sampler_is=sampler_is,
+        sampler_is_threshold=2.0,
+    )
+    cfg.temperature = 1.0
+
+    t_logps = torch.tensor(logps_np, requires_grad=True)
+    out, aux_stats, metrics = self._reduce_grpo_with_aux(
+        per_token_logps=t_logps,
+        completion_mask=torch.tensor(mask_np),
+        advantages=torch.tensor(adv_np),
+        old_per_token_logps=torch.tensor(old_logps_np),
+        ref_per_token_logps=None,
+        algo_cfg=cfg,
+    )
+    loss_val = float(
+        (out.loss_sum / torch.clamp(out.denominator, min=1.0)).detach().numpy()
+    )
+    (out.loss_sum / torch.clamp(out.denominator, min=1.0)).backward()
+
+    # Active non-finite tokens reduce valid_token_count below token_denom
+    # (3 vs 5).
+    assert out.token_denom is not None
+    assert aux_stats.valid_token_count is not None
+    self.assertEqual(float(aux_stats.valid_token_count.numpy()), 3.0)
+    self.assertEqual(float(out.token_denom.numpy()), 5.0)
+    self.assertTrue(np.all(np.isfinite(t_logps.grad.numpy())))
+
+    if sampler_is == "token":
+      _, _, computed_is_weights = grpo_loss._compute_sampler_agreement_torch(
+          torch.tensor(old_logps_np),
+          t_logps.detach(),
+          torch.tensor(mask_np),
+          sampler_is="token",
+          sampler_is_threshold=2.0,
+      )
+      assert computed_is_weights is not None
+      self.assertEqual(float(computed_is_weights[0, 1].numpy()), 0.0)
+      self.assertEqual(float(computed_is_weights[1, 1].numpy()), 0.0)
+
+    jax_loss, jax_grad, jax_aux = self._run_jax_grpo_reference(
+        per_token_logps_np=logps_np,
+        completion_mask_np=mask_np,
+        advantages_np=adv_np,
+        old_per_token_logps_np=old_logps_np,
+        ref_per_token_logps_np=None,
+        algo_cfg=cfg,
+    )
+    self.assertAlmostEqual(loss_val, jax_loss, places=5)
+    np.testing.assert_allclose(t_logps.grad.numpy(), jax_grad, atol=1e-5)
+    for k, v in metrics.items():
+      self.assertAlmostEqual(v, jax_aux[k], places=5, msg=f"metric={k}")
+
+  def test_unclipped_sampler_is_without_threshold_jax_parity(self):
+    mask_np = np.array([[1, 1, 1, 0], [1, 1, 1, 1]], dtype=np.int32)
+    adv_np = np.array([1.5, -0.9], dtype=np.float32)
+    logps_np = np.full((2, 4), -1.0, dtype=np.float32)
+    ratios_np = np.array(
+        [[1.5, 3.5, 0.4, 1.0], [4.2, 2.5, 0.8, 1.2]], dtype=np.float32
+    )
+    old_logps_np = -1.0 - np.log(ratios_np)
+    ref_logps_np = np.full((2, 4), -2.0, dtype=np.float32)
+
+    cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+        epsilon_high=0.2,
+        beta=0.05,
+        kl_loss_mode="kl",
+        use_rollout_logps=True,
+        sampler_is="token",
+        sampler_is_threshold=None,
+    )
+    cfg.temperature = 1.0
+
+    t_logps = torch.tensor(logps_np, requires_grad=True)
+    out, _, metrics = self._reduce_grpo_with_aux(
+        per_token_logps=t_logps,
+        completion_mask=torch.tensor(mask_np),
+        advantages=torch.tensor(adv_np),
+        old_per_token_logps=torch.tensor(old_logps_np),
+        ref_per_token_logps=torch.tensor(ref_logps_np),
+        algo_cfg=cfg,
+    )
+    loss_val = float(
+        (out.loss_sum / torch.clamp(out.denominator, min=1.0)).detach().numpy()
+    )
+    (out.loss_sum / torch.clamp(out.denominator, min=1.0)).backward()
+
+    self.assertAlmostEqual(metrics["rollout_corr/is_weight_max"], 4.2, places=5)
+    self.assertEqual(metrics["rollout_corr/is_clipped_frac"], 0.0)
+
+    jax_loss, jax_grad, jax_aux = self._run_jax_grpo_reference(
+        per_token_logps_np=logps_np,
+        completion_mask_np=mask_np,
+        advantages_np=adv_np,
+        old_per_token_logps_np=old_logps_np,
+        ref_per_token_logps_np=ref_logps_np,
+        algo_cfg=cfg,
+    )
+    self.assertAlmostEqual(loss_val, jax_loss, places=5)
+    np.testing.assert_allclose(t_logps.grad.numpy(), jax_grad, atol=1e-5)
+    for k, v in metrics.items():
+      self.assertAlmostEqual(v, jax_aux[k], places=5, msg=f"metric={k}")
+
+  def test_shape_mismatch_and_nonfinite_thresholds_rejected(self):
+    cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="token-mean",
+        epsilon=0.2,
+    )
+    logps = torch.zeros((2, 4), dtype=torch.float32)
+    mask = torch.ones((2, 4), dtype=torch.float32)
+    adv = torch.ones((2,), dtype=torch.float32)
+
+    with self.assertRaisesRegex(ValueError, "per_token_logps shape"):
+      grpo_loss.compute_grpo_loss(
+          per_token_logps=torch.zeros((2, 1), dtype=torch.float32),
+          completion_mask=mask,
+          advantages=adv,
+          old_per_token_logps=None,
+          ref_per_token_logps=None,
+          algo_config=cfg,
+      )
+    with self.assertRaisesRegex(ValueError, "old_per_token_logps shape"):
+      grpo_loss.compute_grpo_loss(
+          per_token_logps=logps,
+          completion_mask=mask,
+          advantages=adv,
+          old_per_token_logps=torch.zeros((2, 1), dtype=torch.float32),
+          ref_per_token_logps=None,
+          algo_config=cfg,
+      )
+    with self.assertRaisesRegex(ValueError, "sampler_is_weights shape"):
+      grpo_loss.compute_grpo_loss(
+          per_token_logps=logps,
+          completion_mask=mask,
+          advantages=adv,
+          old_per_token_logps=None,
+          ref_per_token_logps=None,
+          algo_config=cfg,
+          sampler_is_weights=torch.ones((1, 4), dtype=torch.float32),
+      )
+    with self.assertRaisesRegex(ValueError, "ref_per_token_logps shape"):
+      grpo_loss.compute_grpo_loss(
+          per_token_logps=logps,
+          completion_mask=mask,
+          advantages=adv,
+          old_per_token_logps=None,
+          ref_per_token_logps=torch.zeros((2, 1), dtype=torch.float32),
+          algo_config=cfg,
+      )
+
+    plugin = grpo_loss.GRPOPolicyLoss()
+    for bad_val in (float("nan"), float("inf")):
+      bad_is_cfg = algorithm_config.GRPOConfig(
+          loss_algo="grpo",
+          loss_agg_mode="token-mean",
+          sampler_is="token",
+      )
+      bad_is_cfg.sampler_is_threshold = bad_val
+      with self.assertRaisesRegex(ValueError, "sampler_is_threshold"):
+        grpo_loss.validate_supported_algo_options(bad_is_cfg)
+      with self.assertRaisesRegex(ValueError, "sampler_is_threshold"):
+        plugin.validate(bad_is_cfg)
+
+      bad_kl_cfg = algorithm_config.GRPOConfig(
+          loss_algo="grpo",
+          loss_agg_mode="token-mean",
+      )
+      bad_kl_cfg.kl_clamp_value = bad_val
+      with self.assertRaisesRegex(ValueError, "kl_clamp_value"):
+        plugin.validate(bad_kl_cfg)
 
   def test_aux_metric_stats_requires_explicit_denominators(self):
     with self.assertRaisesRegex(ValueError, "valid_token_count"):
@@ -906,6 +1538,62 @@ class GRPOLossParityTest(parameterized.TestCase):
     self.assertAlmostEqual(metrics["rollout_corr/logp_diff_mean"], 0.5)
     self.assertAlmostEqual(metrics["rollout_corr/probs_pearson_corr"], 0.75)
     self.assertAlmostEqual(metrics["rollout_corr/is_weight_max"], 2.0)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="zero_batch", batch_size=0, comp_len=4),
+      dict(testcase_name="zero_completion", batch_size=2, comp_len=0),
+  )
+  def test_grpo_loss_zero_element_tensors(
+      self, batch_size: int, comp_len: int
+  ):
+    shape = (batch_size, comp_len)
+    logps = torch.zeros(shape, dtype=torch.float32, requires_grad=True)
+    mask = torch.zeros(shape, dtype=torch.float32)
+    adv = torch.ones((batch_size,), dtype=torch.float32)
+    old_logps = torch.zeros(shape, dtype=torch.float32)
+
+    fused_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="token-mean",
+        use_rollout_logps=True,
+        sampler_is="token",
+        sampler_is_threshold=2.0,
+    )
+    fused_cfg.temperature = 1.0
+    out, aux_stats, metrics = self._reduce_grpo_with_aux(
+        per_token_logps=logps,
+        completion_mask=mask,
+        advantages=adv,
+        old_per_token_logps=old_logps,
+        ref_per_token_logps=None,
+        algo_cfg=fused_cfg,
+    )
+    self.assertEqual(float(out.denominator.detach().numpy()), 0.0)
+    self.assertEqual(
+        float(aux_stats.min_metrics["rollout_corr/is_weight_min"].detach()),
+        float("inf"),
+    )
+    self.assertEqual(metrics["rollout_corr/logp_diff_max"], 0.0)
+
+    standalone_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="token-mean",
+        use_rollout_logps=False,
+    )
+    _, s_aux, s_metrics = self._reduce_grpo_with_aux(
+        per_token_logps=logps,
+        completion_mask=mask,
+        advantages=adv,
+        old_per_token_logps=None,
+        ref_per_token_logps=None,
+        algo_cfg=standalone_cfg,
+        sampler_is_weights=torch.ones(shape, dtype=torch.float32),
+    )
+    self.assertEqual(
+        float(s_aux.min_metrics["rollout_corr/is_weight_min"].detach()),
+        float("inf"),
+    )
+    self.assertTrue(all(math.isfinite(v) for v in s_metrics.values()))
 
   def test_compute_selective_log_softmax_and_entropy_chunked_parity(self):
     torch.manual_seed(7)

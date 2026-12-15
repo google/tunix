@@ -973,57 +973,306 @@ def compute_kl_divergence(
   return kl
 
 
-def compute_grpo_loss(
+def _compute_sampler_agreement_torch(
+    rollout_logps: torch.Tensor,
+    trainer_logps: torch.Tensor,
+    completion_mask: torch.Tensor,
+    *,
+    sampler_is: str | None,
+    sampler_is_threshold: float | None,
+) -> tuple[dict[str, torch.Tensor], _AuxMetricStats, torch.Tensor | None]:
+  """Computes fused sampler-vs-trainer agreement metrics and token IS weights.
+
+  Matches `tunix.rl.common.compute_sampler_trainer_agreement_jax` for
+  `sampler_is in (None, "token")` with `sampler_rs=None` and
+  `seq_logprob_error_threshold=None`.
+
+  Args:
+    rollout_logps: `[B, R]` rollout log-probabilities from the sampler.
+    trainer_logps: `[B, R]` current trainer policy log-probabilities.
+    completion_mask: `[B, R]` completion mask with > 0 for active tokens.
+    sampler_is: Importance sampling mode (`None` or `"token"`).
+    sampler_is_threshold: Optional upper clip threshold on token IS ratios.
+
+  Returns:
+    Tuple `(sa_token_metrics, sa_aux, computed_is_weights)` where
+    `sa_token_metrics` maps token-mean metric names to unreduced device scalar
+    tensors, `sa_aux` holds auxiliary reductions/denominators, and
+    `computed_is_weights` is detached `[B, R]` float32 IS weights or `None`.
+  """
+  device = trainer_logps.device
+  zero = torch.tensor(0.0, dtype=torch.float32, device=device)
+  rollout_f32 = rollout_logps.to(torch.float32)
+  trainer_f32 = trainer_logps.detach().to(torch.float32)
+
+  asst_mask = completion_mask > 0
+  asst_mask_f = asst_mask.to(torch.float32)
+  finite_logps = torch.isfinite(rollout_f32) & torch.isfinite(trainer_f32)
+  valid_tok = asst_mask & finite_logps
+  valid_tok_f = valid_tok.to(torch.float32)
+  safe_rollout = torch.where(valid_tok, rollout_f32, zero)
+  safe_trainer = torch.where(valid_tok, trainer_f32, zero)
+
+  valid_token_count = torch.sum(valid_tok_f)
+  safe_valid_count = torch.clamp(valid_token_count, min=1.0)
+  has_elems = rollout_f32.numel() > 0
+
+  diff = torch.abs(safe_rollout - safe_trainer)
+  logp_diff_sum = torch.sum(diff * valid_tok_f)
+  logp_diff_max = (
+      torch.max(torch.where(valid_tok, diff, zero)) if has_elems else zero
+  )
+
+  token_mult_err = torch.exp(torch.clamp(diff, max=20.0))
+  mult_prob_error_sum = torch.sum(token_mult_err * valid_tok_f)
+  mult_prob_error_max = (
+      torch.max(torch.where(valid_tok, token_mult_err, zero))
+      if has_elems
+      else zero
+  )
+
+  rp = torch.exp(safe_rollout)
+  tp = torch.exp(safe_trainer)
+  prob_diff = torch.abs(rp - tp)
+  prob_diff_sum = torch.sum(prob_diff * valid_tok_f)
+  prob_diff_max = (
+      torch.max(torch.where(valid_tok, prob_diff, zero))
+      if has_elems
+      else zero
+  )
+
+  rp_mean = torch.sum(rp * valid_tok_f) / safe_valid_count
+  tp_mean = torch.sum(tp * valid_tok_f) / safe_valid_count
+  rp_d = (rp - rp_mean) * valid_tok_f
+  tp_d = (tp - tp_mean) * valid_tok_f
+  pearson_block = torch.stack([
+      valid_token_count,
+      rp_mean,
+      tp_mean,
+      torch.sum(rp_d * tp_d),
+      torch.sum(rp_d * rp_d),
+      torch.sum(tp_d * tp_d),
+  ])
+
+  log_ratio = torch.where(valid_tok, safe_trainer - safe_rollout, zero)
+  token_ratio = torch.where(
+      valid_tok, torch.exp(torch.clamp(log_ratio, min=-20.0, max=20.0)), zero
+  )
+  seq_cnt = torch.sum(asst_mask_f, dim=-1, keepdim=True)
+  seq_sum = torch.sum(log_ratio * asst_mask_f, dim=-1, keepdim=True)
+  active_seq = seq_cnt > 0
+  active_seq_f = active_seq.to(torch.float32)
+  active_seq_count = torch.sum(active_seq_f)
+  seq_mean_log_ratio = seq_sum / torch.clamp(seq_cnt, min=1.0)
+  seq_kl = -seq_mean_log_ratio
+  seq_geo_ratio = torch.exp(
+      torch.clamp(seq_mean_log_ratio, min=-20.0, max=20.0)
+  )
+  if active_seq.numel() > 0:
+    seq_geo_ratio_max = torch.where(
+        torch.any(active_seq),
+        torch.max(torch.where(active_seq, seq_geo_ratio, zero)),
+        zero,
+    )
+  else:
+    seq_geo_ratio_max = zero
+
+  sa_token_metrics: dict[str, torch.Tensor] = {}
+  max_metrics: dict[str, torch.Tensor] = {
+      "rollout_corr/logp_diff_max": logp_diff_max,
+      "rollout_corr/mult_prob_error_max": mult_prob_error_max,
+      "rollout_corr/prob_diff_max": prob_diff_max,
+      "rollout_corr/seq_geo_ratio_max": seq_geo_ratio_max,
+  }
+
+  computed_is_weights: torch.Tensor | None = None
+  if sampler_is == "token":
+    w_is = (
+        torch.clamp(token_ratio, max=sampler_is_threshold)
+        if sampler_is_threshold is not None
+        else token_ratio
+    )
+    computed_is_weights = (
+        torch.where(valid_tok, w_is, zero).detach().to(torch.float32)
+    )
+    sa_token_metrics["rollout_corr/is_weight_mean"] = torch.sum(
+        computed_is_weights * asst_mask_f
+    )
+    max_metrics["rollout_corr/is_weight_max"] = (
+        torch.max(torch.where(asst_mask, computed_is_weights, zero))
+        if has_elems
+        else zero
+    )
+    clipped_mask = (
+        ((token_ratio > sampler_is_threshold) & valid_tok)
+        if sampler_is_threshold is not None
+        else torch.zeros_like(asst_mask)
+    )
+    sa_token_metrics["rollout_corr/is_clipped_frac"] = torch.sum(
+        clipped_mask.to(torch.float32)
+    )
+
+  sa_aux = _AuxMetricStats(
+      valid_token_count=valid_token_count,
+      valid_token_sums={
+          "rollout_corr/logp_diff_mean": logp_diff_sum,
+          "rollout_corr/mult_prob_error_mean": mult_prob_error_sum,
+          "rollout_corr/prob_diff_mean": prob_diff_sum,
+      },
+      active_seq_count=active_seq_count,
+      active_seq_sums={
+          "rollout_corr/seq_kl_mean": torch.sum(seq_kl * active_seq_f),
+          "rollout_corr/seq_geo_ratio_mean": torch.sum(
+              seq_geo_ratio * active_seq_f
+          ),
+      },
+      max_metrics=max_metrics,
+      pearson_blocks={"rollout_corr/probs_pearson_corr": pearson_block},
+  )
+
+  return sa_token_metrics, sa_aux, computed_is_weights
+
+
+def validate_supported_algo_options(
+    algo_config: algorithm_config.AlgorithmConfig,
+) -> None:
+  """Fail-fast validation for algorithm options unsupported by TorchTitanEngine."""
+  temp = (
+      1.0 if algo_config.temperature is None else float(algo_config.temperature)
+  )
+  if not math.isfinite(temp) or temp <= 0:
+    raise ValueError(
+        "AlgorithmConfig.temperature must be finite and > 0, got"
+        f" {algo_config.temperature!r}."
+    )
+  if algo_config.score_centering:
+    raise ValueError(
+        "TorchTitanEngine does not yet support score_centering=True."
+    )
+  if algo_config.sampler_is not in (None, "token"):
+    raise ValueError(
+        "TorchTitanEngine only supports sampler_is in (None, 'token'), got"
+        f" {algo_config.sampler_is!r}."
+    )
+  if algo_config.sampler_is_threshold is not None:
+    thresh = float(algo_config.sampler_is_threshold)
+    if not math.isfinite(thresh) or thresh <= 0:
+      raise ValueError(
+          "AlgorithmConfig.sampler_is_threshold must be finite and > 0 if set,"
+          f" got {algo_config.sampler_is_threshold!r}."
+      )
+  if (
+      algo_config.sampler_rs is not None
+      or algo_config.sampler_rs_min is not None
+      or algo_config.sampler_rs_max is not None
+  ):
+    raise ValueError("TorchTitanEngine does not yet support sampler_rs.")
+  if algo_config.seq_logprob_error_threshold is not None:
+    raise ValueError(
+        "TorchTitanEngine does not yet support seq_logprob_error_threshold."
+    )
+
+
+def _validate_supported_grpo_options(
+    algo_config: algorithm_config.GRPOConfig,
+) -> None:
+  """Fail-fast validation for GRPO options unsupported by TorchTitanEngine."""
+  validate_supported_algo_options(algo_config)
+  if algo_config.epsilon_c is not None:
+    raise ValueError(
+        "TorchTitanEngine does not support epsilon_c constraint clipping."
+    )
+
+
+def _compute_grpo_loss_with_aux(
     per_token_logps: torch.Tensor,
     completion_mask: torch.Tensor,
     advantages: torch.Tensor,
     old_per_token_logps: torch.Tensor | None,
     ref_per_token_logps: torch.Tensor | None,
     algo_config: algorithm_config.GRPOConfig,
-) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
-  """Computes unreduced GRPO loss sum and denominators without scalar unpacks.
-
-  Matches `tunix.rl.algo.algo_core.grpo_loss_fn` and
-  `tunix.rl.common.aggregate_loss`.
-
-  Args:
-    per_token_logps: [B, R] policy logps.
-    completion_mask: [B, R] completion mask.
-    advantages: [B] or [B, R] advantages.
-    old_per_token_logps: [B, R] or None.
-    ref_per_token_logps: [B, R] or None.
-    algo_config: Algorithm GRPO configuration.
-
-  Returns:
-    PolicyLossOutput containing pure tensor scalars.
-  """
+    sampler_is_weights: torch.Tensor | None = None,
+    sampler_agreement_applied: bool = False,
+) -> tuple[algorithm_config.PolicyLossOutput[torch.Tensor], _AuxMetricStats]:
+  """Computes unreduced GRPO loss, token-mean metrics, and auxiliary stats."""
+  _validate_supported_grpo_options(algo_config)
+  if per_token_logps.shape != completion_mask.shape:
+    raise ValueError(
+        f"per_token_logps shape {per_token_logps.shape} must match"
+        f" completion_mask shape {completion_mask.shape}."
+    )
+  if (
+      old_per_token_logps is not None
+      and old_per_token_logps.shape != completion_mask.shape
+  ):
+    raise ValueError(
+        f"old_per_token_logps shape {old_per_token_logps.shape} must match"
+        f" completion_mask shape {completion_mask.shape}."
+    )
+  if (
+      sampler_is_weights is not None
+      and sampler_is_weights.shape != completion_mask.shape
+  ):
+    raise ValueError(
+        f"sampler_is_weights shape {sampler_is_weights.shape} must match"
+        f" completion_mask shape {completion_mask.shape}."
+    )
+  if (
+      ref_per_token_logps is not None
+      and ref_per_token_logps.shape != completion_mask.shape
+  ):
+    raise ValueError(
+        f"ref_per_token_logps shape {ref_per_token_logps.shape} must match"
+        f" completion_mask shape {completion_mask.shape}."
+    )
   device = per_token_logps.device
+  zero = torch.tensor(0.0, dtype=torch.float32, device=device)
   per_token_logps = per_token_logps.to(torch.float32)
 
-  if old_per_token_logps is None:
-    old_per_token_logps = per_token_logps.detach()
+  should_fuse = (
+      algo_config.use_rollout_logps
+      and old_per_token_logps is not None
+      and sampler_is_weights is None
+      and not sampler_agreement_applied
+  )
+  sa_token_metrics: dict[str, torch.Tensor] = {}
+  sa_aux = _AuxMetricStats()
+  if should_fuse:
+    assert old_per_token_logps is not None
+    sa_token_metrics, sa_aux, computed_is_weights = (
+        _compute_sampler_agreement_torch(
+            old_per_token_logps,
+            per_token_logps,
+            completion_mask,
+            sampler_is=algo_config.sampler_is,
+            sampler_is_threshold=algo_config.sampler_is_threshold,
+        )
+    )
+    if computed_is_weights is not None:
+      sampler_is_weights = computed_is_weights
+
+  use_on_policy_old_logps = old_per_token_logps is None or (
+      should_fuse and algo_config.sampler_is is not None
+  )
+  if use_on_policy_old_logps:
+    effective_old_logps = per_token_logps.detach()
   else:
-    old_per_token_logps = old_per_token_logps.to(torch.float32)
+    assert old_per_token_logps is not None
+    effective_old_logps = old_per_token_logps.to(torch.float32)
 
   active_mask = (
       (completion_mask > 0)
       & torch.isfinite(per_token_logps)
-      & torch.isfinite(old_per_token_logps)
+      & torch.isfinite(effective_old_logps)
   )
 
-  safe_per_token_logps = torch.where(
-      active_mask, per_token_logps, torch.tensor(0.0, device=device)
-  )
-  safe_old_per_token_logps = torch.where(
-      active_mask, old_per_token_logps, torch.tensor(0.0, device=device)
-  )
+  safe_per_token_logps = torch.where(active_mask, per_token_logps, zero)
+  safe_old_per_token_logps = torch.where(active_mask, effective_old_logps, zero)
   seq_importance_ratio = safe_per_token_logps - safe_old_per_token_logps
 
   token_denom = torch.sum(completion_mask.to(torch.float32))
   unreduced_ppo_kl = torch.sum(
-      torch.where(
-          active_mask, -seq_importance_ratio, torch.tensor(0.0, device=device)
-      )
+      torch.where(active_mask, -seq_importance_ratio, zero)
   )
 
   seq_importance_ratio = torch.clamp(seq_importance_ratio, min=-20.0, max=20.0)
@@ -1046,11 +1295,7 @@ def compute_grpo_loss(
   raw_adv = (
       advantages if advantages.ndim == 2 else advantages.unsqueeze(1)
   ).to(torch.float32)
-  adv = torch.where(
-      active_mask & torch.isfinite(raw_adv),
-      raw_adv,
-      torch.tensor(0.0, device=device),
-  )
+  adv = torch.where(active_mask & torch.isfinite(raw_adv), raw_adv, zero)
 
   epsilon_high = (
       algo_config.epsilon
@@ -1067,12 +1312,17 @@ def compute_grpo_loss(
   per_token_loss = torch.maximum(pg_loss_1, pg_loss_2)
 
   unreduced_clip_frac = torch.sum(
-      torch.where(
-          active_mask,
-          (pg_loss_2 > pg_loss_1).to(torch.float32),
-          torch.tensor(0.0, device=device),
-      )
+      torch.where(active_mask, (pg_loss_2 > pg_loss_1).to(torch.float32), zero)
   )
+
+  safe_sis: torch.Tensor | None = None
+  if sampler_is_weights is not None:
+    safe_sis = torch.where(
+        active_mask & torch.isfinite(sampler_is_weights),
+        sampler_is_weights.to(torch.float32),
+        zero,
+    ).detach()
+    per_token_loss = per_token_loss * safe_sis
 
   # KL divergence
   unreduced_kl = torch.tensor(0.0, dtype=torch.float32, device=device)
@@ -1085,7 +1335,7 @@ def compute_grpo_loss(
         method=algo_config.kl_loss_mode,
         clamp_value=algo_config.kl_clamp_value,
     )
-    kl = torch.where(active_mask, kl, torch.tensor(0.0, device=device))
+    kl = torch.where(active_mask, kl, zero)
     unreduced_kl = torch.sum(kl)
     if algo_config.beta != 0.0:
       per_token_loss = per_token_loss + algo_config.beta * kl
@@ -1098,18 +1348,87 @@ def compute_grpo_loss(
       active_mask=active_mask,
   )
 
-  metric_sums = {
+  if safe_sis is not None:
+    weight_mean_sum = torch.sum(safe_sis)
+    if safe_sis.numel() > 0:
+      weight_min = torch.min(
+          torch.where(
+              active_mask,
+              safe_sis,
+              torch.tensor(float("inf"), dtype=torch.float32, device=device),
+          )
+      )
+    else:
+      weight_min = torch.tensor(
+          float("inf"), dtype=torch.float32, device=device
+      )
+  else:
+    weight_mean_sum = token_denom
+    weight_min = torch.tensor(1.0, dtype=torch.float32, device=device)
+
+  metric_sums: dict[str, torch.Tensor] = {
       "pg_clipfrac": unreduced_clip_frac,
       "ppo_kl": unreduced_ppo_kl,
       "kl": unreduced_kl,
+      "rollout_corr/is_weight_mean": weight_mean_sum,
   }
+  metric_sums.update(sa_token_metrics)
 
-  return algorithm_config.PolicyLossOutput(
+  loss_output = algorithm_config.PolicyLossOutput(
       loss_sum=unreduced_loss,
       denominator=local_denom,
       metrics=metric_sums,
       token_denom=token_denom,
   )
+  aux_stats = dataclasses.replace(
+      sa_aux,
+      min_metrics={
+          **sa_aux.min_metrics,
+          "rollout_corr/is_weight_min": weight_min,
+      },
+  )
+  return loss_output, aux_stats
+
+
+def compute_grpo_loss(
+    per_token_logps: torch.Tensor,
+    completion_mask: torch.Tensor,
+    advantages: torch.Tensor,
+    old_per_token_logps: torch.Tensor | None,
+    ref_per_token_logps: torch.Tensor | None,
+    algo_config: algorithm_config.GRPOConfig,
+    sampler_is_weights: torch.Tensor | None = None,
+    sampler_agreement_applied: bool = False,
+) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+  """Computes unreduced GRPO loss sum and denominators without scalar unpacks.
+
+  Matches `tunix.rl.algo.algo_core.grpo_loss_fn` and
+  `tunix.rl.common.aggregate_loss`.
+
+  Args:
+    per_token_logps: [B, R] policy logps.
+    completion_mask: [B, R] completion mask.
+    advantages: [B] or [B, R] advantages.
+    old_per_token_logps: [B, R] or None.
+    ref_per_token_logps: [B, R] or None.
+    algo_config: Algorithm GRPO configuration.
+    sampler_is_weights: Optional precomputed [B, R] sampler IS weights.
+    sampler_agreement_applied: Whether sampler agreement was already applied.
+
+  Returns:
+    PolicyLossOutput containing pure 0D scalar tensor metrics.
+  """
+  loss_output, _ = _compute_grpo_loss_with_aux(
+      per_token_logps=per_token_logps,
+      completion_mask=completion_mask,
+      advantages=advantages,
+      old_per_token_logps=old_per_token_logps,
+      ref_per_token_logps=ref_per_token_logps,
+      algo_config=algo_config,
+      sampler_is_weights=sampler_is_weights,
+      sampler_agreement_applied=sampler_agreement_applied,
+  )
+  return loss_output
 
 
 class GRPOPolicyLoss:
@@ -1156,28 +1475,21 @@ class GRPOPolicyLoss:
           "TorchTitanEngine only supports kl_loss_mode in ('kl', 'mse_kl',"
           f" 'low_var_kl'), got {algo_config.kl_loss_mode!r}."
       )
-    if (
-        algo_config.kl_clamp_value is not None
-        and algo_config.kl_clamp_value <= 0
-    ):
-      raise ValueError(
-          "GRPOConfig.kl_clamp_value must be positive if set, got"
-          f" {algo_config.kl_clamp_value!r}."
-      )
-    if algo_config.epsilon_c is not None:
-      raise ValueError(
-          "TorchTitanEngine does not support epsilon_c constraint clipping."
-      )
-    if algo_config.seq_logprob_error_threshold is not None:
-      raise ValueError(
-          "TorchTitanEngine does not yet support seq_logprob_error_threshold."
-      )
+    if algo_config.kl_clamp_value is not None:
+      kl_clamp = float(algo_config.kl_clamp_value)
+      if not math.isfinite(kl_clamp) or kl_clamp <= 0:
+        raise ValueError(
+            "GRPOConfig.kl_clamp_value must be finite and positive if set,"
+            f" got {algo_config.kl_clamp_value!r}."
+        )
+    _validate_supported_grpo_options(algo_config)
 
-  def __call__(
+  def _compute_with_aux(
       self,
       inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
       algo_config: algorithm_config.AlgorithmConfig,
-  ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+  ) -> tuple[algorithm_config.PolicyLossOutput[torch.Tensor], _AuxMetricStats]:
+    """Computes GRPO policy loss output together with auxiliary metric stats."""
     if not isinstance(algo_config, algorithm_config.GRPOConfig):
       raise TypeError(
           "GRPOPolicyLoss requires GRPOConfig, got"
@@ -1188,18 +1500,23 @@ class GRPOPolicyLoss:
           "GRPOPolicyLoss does not support packed payloads (segment_ids must"
           " be None)."
       )
-    if inputs.sampler_is_weights is not None:
-      raise ValueError(
-          "GRPOPolicyLoss does not yet support non-None sampler_is_weights."
-      )
-    return compute_grpo_loss(
+    return _compute_grpo_loss_with_aux(
         per_token_logps=inputs.per_token_logps,
         completion_mask=inputs.completion_mask,
         advantages=inputs.advantages,
         old_per_token_logps=inputs.old_per_token_logps,
         ref_per_token_logps=inputs.ref_per_token_logps,
         algo_config=algo_config,
+        sampler_is_weights=inputs.sampler_is_weights,
+        sampler_agreement_applied=inputs.sampler_agreement_applied,
     )
+
+  def __call__(
+      self,
+      inputs: algorithm_config.PolicyLossInputs[torch.Tensor],
+      algo_config: algorithm_config.AlgorithmConfig,
+  ) -> algorithm_config.PolicyLossOutput[torch.Tensor]:
+    return self._compute_with_aux(inputs, algo_config)[0]
 
 
 register_torch_policy_loss("grpo", GRPOPolicyLoss(), overwrite=True)

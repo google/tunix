@@ -55,17 +55,39 @@ def round_up_to_bucket(length: int, bucket_size: int) -> int:
 
 def reject_unsupported_payload(
     payload: datatypes.RLTrainerPayload,
-    algo_config: algorithm_config.AlgorithmConfig | None = None,
 ) -> None:
-  """Rejects packed, routed-expert, sampler-IS, top-k, or fused payloads."""
+  """Rejects packed, routed-expert, top-k, or malformed payloads."""
   if payload.segment_ids is not None or payload.segment_positions is not None:
     raise ValueError(
         "TorchTitanEngine does not support packed payloads (segment_ids and"
         " segment_positions must be None)."
     )
-  if payload.sampler_is_weights is not None:
+  if (
+      payload.old_per_token_logps is not None
+      and payload.old_per_token_logps.shape != payload.completion_mask.shape
+  ):
     raise ValueError(
-        "TorchTitanEngine does not yet support non-None sampler_is_weights."
+        "RLTrainerPayload.old_per_token_logps shape"
+        f" {payload.old_per_token_logps.shape} must match completion_mask"
+        f" shape {payload.completion_mask.shape}."
+    )
+  if (
+      payload.ref_per_token_logps is not None
+      and payload.ref_per_token_logps.shape != payload.completion_mask.shape
+  ):
+    raise ValueError(
+        "RLTrainerPayload.ref_per_token_logps shape"
+        f" {payload.ref_per_token_logps.shape} must match completion_mask"
+        f" shape {payload.completion_mask.shape}."
+    )
+  if (
+      payload.sampler_is_weights is not None
+      and payload.sampler_is_weights.shape != payload.completion_mask.shape
+  ):
+    raise ValueError(
+        "RLTrainerPayload.sampler_is_weights shape"
+        f" {payload.sampler_is_weights.shape} must match completion_mask shape"
+        f" {payload.completion_mask.shape}."
     )
   if payload.routed_experts is not None:
     raise ValueError(
@@ -78,17 +100,6 @@ def reject_unsupported_payload(
     raise ValueError(
         "TorchTitanEngine does not yet support Score Centering payloads"
         " (old_topk_token_ids and old_topk_logps must be None)."
-    )
-  if (
-      algo_config is not None
-      and algo_config.use_rollout_logps
-      and payload.old_per_token_logps is not None
-      and not payload.sampler_agreement_applied
-  ):
-    raise ValueError(
-        "TorchTitanEngine does not yet support fused in-loss sampler-trainer"
-        " agreement (received old_per_token_logps with use_rollout_logps=True"
-        " and sampler_agreement_applied=False)."
     )
 
 
@@ -470,29 +481,7 @@ class TorchTitanEngine:
       raise ValueError(
           f"TorchTitanEngine only supports Role.ACTOR, got {role!r}."
       )
-    temperature = (
-        1.0
-        if algo_config.temperature is None
-        else float(algo_config.temperature)
-    )
-    if temperature <= 0:
-      raise ValueError(
-          "AlgorithmConfig.temperature must be > 0, got"
-          f" {algo_config.temperature!r}."
-      )
-    if algo_config.score_centering:
-      raise ValueError(
-          "TorchTitanEngine does not yet support score_centering=True."
-      )
-    if (
-        algo_config.sampler_is is not None
-        or algo_config.sampler_rs is not None
-        or algo_config.sampler_rs_min is not None
-        or algo_config.sampler_rs_max is not None
-    ):
-      raise ValueError(
-          "TorchTitanEngine does not yet support sampler_is or sampler_rs."
-      )
+    grpo_loss.validate_supported_algo_options(algo_config)
 
     effective_loss_fn = (
         algo_config.policy_loss_fn if loss_fn is None else loss_fn
@@ -523,7 +512,7 @@ class TorchTitanEngine:
   ) -> None:
     """Warmup compilation without mutating weights or optimizer state."""
     if dummy_payload is not None:
-      reject_unsupported_payload(dummy_payload, algo_config=self.algo_config)
+      reject_unsupported_payload(dummy_payload)
     return None
 
   def _bucket_lengths(
@@ -602,7 +591,7 @@ class TorchTitanEngine:
           "TorchTitanEngine.configure must be called before fwd_bwd."
       )
 
-    reject_unsupported_payload(local_payload, algo_config=self.algo_config)
+    reject_unsupported_payload(local_payload)
 
     self.model.train()
 
@@ -616,6 +605,7 @@ class TorchTitanEngine:
     advantages = local_payload.advantages
     old_logps = local_payload.old_per_token_logps
     ref_logps = local_payload.ref_per_token_logps
+    sampler_is_weights = local_payload.sampler_is_weights
 
     pad_id = self.pad_id
     c_pad, total_length = self._bucket_lengths(
@@ -639,6 +629,10 @@ class TorchTitanEngine:
       if ref_logps is not None:
         ref_logps = np.pad(
             ref_logps, ((0, 0), (0, c_pad)), constant_values=0.0
+        )
+      if sampler_is_weights is not None:
+        sampler_is_weights = np.pad(
+            sampler_is_weights, ((0, 0), (0, c_pad)), constant_values=0.0
         )
 
     temperature = (
@@ -668,20 +662,28 @@ class TorchTitanEngine:
         if ref_logps is not None
         else None
     )
-
-    loss_out = self._loss_fn(
-        algorithm_config.PolicyLossInputs(
-            per_token_logps=per_token_logps,
-            completion_mask=completion_mask_t,
-            advantages=advantages_t,
-            old_per_token_logps=old_logps_t,
-            ref_per_token_logps=ref_logps_t,
-            sampler_agreement_applied=(
-                local_payload.sampler_agreement_applied
-            ),
-        ),
-        self.algo_config,
+    sampler_is_weights_t = (
+        torch.from_numpy(sampler_is_weights).to(self.device)
+        if sampler_is_weights is not None
+        else None
     )
+
+    loss_inputs = algorithm_config.PolicyLossInputs(
+        per_token_logps=per_token_logps,
+        completion_mask=completion_mask_t,
+        advantages=advantages_t,
+        old_per_token_logps=old_logps_t,
+        ref_per_token_logps=ref_logps_t,
+        sampler_is_weights=sampler_is_weights_t,
+        sampler_agreement_applied=local_payload.sampler_agreement_applied,
+    )
+    if isinstance(self._loss_fn, grpo_loss.GRPOPolicyLoss):
+      loss_out, aux_stats = self._loss_fn._compute_with_aux(  # pylint: disable=protected-access
+          loss_inputs, self.algo_config
+      )
+    else:
+      loss_out = self._loss_fn(loss_inputs, self.algo_config)
+      aux_stats = None
 
     token_denom = (
         loss_out.token_denom
@@ -721,6 +723,7 @@ class TorchTitanEngine:
         token_denom=token_denom,
         entropy_sum=entropy_sum,
         entropy_denom=entropy_denom,
+        aux_stats=aux_stats,
     )
 
   def update(

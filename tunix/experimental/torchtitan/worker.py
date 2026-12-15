@@ -360,9 +360,7 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
     with self._step_lock:
       self._check_spmd_healthy()
       if isinstance(dummy_payload, datatypes.RLTrainerPayload):
-        reject_unsupported_payload(
-            dummy_payload, algo_config=self._engine.algo_config
-        )
+        reject_unsupported_payload(dummy_payload)
       with self._spmd_collective():
         if self._control_pg is not None:
           dist.broadcast_object_list(
@@ -387,7 +385,7 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
       grpo_loss.validate_active_prompts(
           payload.prompt_mask, payload.completion_mask
       )
-      reject_unsupported_payload(payload, algo_config=self._engine.algo_config)
+      reject_unsupported_payload(payload)
       world_size = (
           dist.get_world_size(self._dp_pg) if self._dp_pg is not None else 1
       )
