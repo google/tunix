@@ -36,6 +36,7 @@ from tunix.rl.common import train_common as common
 from tunix.rl.infra.queue import data_queue as queue_lib
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import utils as rl_utils
+from tunix.sft import sharding_utils
 from tunix.sft import utils as sft_utils
 from tunix.utils import compat
 
@@ -987,19 +988,10 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     Returns:
       `train_ds` and `eval_ds`; under the per-host learner, as this process's
       shards.
-
-    Raises:
-      NotImplementedError: Sequence packing is on under the per-host learner.
     """
     self._per_host_learner = self.rl_engine.is_host_local_rollout
     if not self._per_host_learner:
       return train_ds, eval_ds
-    if self._packing_enabled:
-      raise NotImplementedError(
-          "The per-host learner (host-local rollout) does not support"
-          " sequence packing: the number of packed chunks is data dependent,"
-          " so processes would run different numbers of train steps."
-      )
     self._check_disjoint_data_coordinates()
     if self.can_enable_async_rollout:
       # Asynchronous loading runs `_prepare_data` (rollout and the per-host
@@ -1040,7 +1032,10 @@ class RLLearner(abc.ABC, Generic[TConfig]):
 
     Does nothing unless the per-host learner runs. Every train micro-batch and
     trainer-side logprob chunk reaches `shard_input` with
-    `leading_dim_factor=jax.process_count()` (`_check_per_host_rows`).
+    `leading_dim_factor=jax.process_count()` (`_check_per_host_rows`). With
+    sequence packing the train micro-batch is not checked: it reaches the
+    train step only as packed chunks, which `_pack_sequences_per_host` sizes
+    for `leading_dim_factor=jax.process_count()` and shards with it.
 
     Args:
       full_batch_size: Per-host prompts per batch.
@@ -1053,11 +1048,12 @@ class RLLearner(abc.ABC, Generic[TConfig]):
       return
     logps_passes = self._trainer_side_logps_passes()
     process_count = jax.process_count()
-    self._check_per_host_rows(
-        iterator_batch_size,
-        "train micro-batch",
-        leading_dim_factor=process_count,
-    )
+    if not self._packing_enabled:
+      self._check_per_host_rows(
+          iterator_batch_size,
+          "train micro-batch",
+          leading_dim_factor=process_count,
+      )
     if logps_passes and self._compute_logps_micro_batch_size is not None:
       self._check_per_host_rows(
           self._compute_logps_micro_batch_size,
@@ -1102,9 +1098,10 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     # use the full batch iterator directly.
     if iterator_batch_size == full_batch_size:
       train_iterator = full_batch_iterator
-      if self._per_host_learner:
+      if self._per_host_learner and not self._packing_enabled:
         # Batches are used as they come, so a smaller last batch is a train
         # micro-batch of its own: check every batch like the configured size.
+        # Packed batches reach the train step only as packed chunks.
         train_iterator = self._check_per_host_batches(
             train_iterator, "train batch"
         )
@@ -1284,7 +1281,9 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     be treated as replicated. Both the trainer's train/eval steps and the
     trainer-side logprob passes call `shard_input` with
     `leading_dim_factor=jax.process_count()`, so the global row count
-    (`rows * leading_dim_factor`) must divide the data axis.
+    (`rows * leading_dim_factor`) must divide the data axis. So must the
+    packed train chunks, which the learner shards itself
+    (`_pack_sequences_per_host`).
 
     Args:
       prompts: Per-host prompts of the batch, `_num_generations()` rows each.
@@ -1408,7 +1407,11 @@ class RLLearner(abc.ABC, Generic[TConfig]):
         yield item
 
     train_data_gen = queue_iterator()
-    if self._packing_enabled:
+    if self._packing_enabled and self._per_host_learner:
+      train_data_gen = self._pack_sequences_per_host(
+          train_data_gen, mini_batch_size
+      )
+    elif self._packing_enabled:
       assert self._training_config.max_seq_tokens_per_device is not None
       mesh = self.rl_engine.cluster_config.role_to_mesh[
           rl_engine_lib.Role.ACTOR
@@ -1488,6 +1491,74 @@ class RLLearner(abc.ABC, Generic[TConfig]):
 
     # call to throw stop iteration as a signal to break the loop
     future.result()
+
+  def _pack_sequences_per_host(
+      self,
+      examples: Iterator[list[common.TrainExample]],
+      mini_batch_size: int,
+  ) -> Iterator[list[common.TrainExample]]:
+    """Packs this process's sequences in a shape every process agrees on.
+
+    The per-host learner's counterpart of `rl_utils.pack_sequences` (see
+    `rl_utils.pack_sequences_per_host`, which runs one small allgather per
+    mini-batch on this, the training, thread). Every packed chunk holds a
+    multiple of `rl_utils.per_host_pack_unit` rows per process: enough for
+    `shard_input(..., leading_dim_factor=jax.process_count())`, which the
+    trainer-side logprob passes and the trainer's train step use as well
+    (`PeftTrainer.with_data_leading_dim_factor`). Every chunk is sharded here,
+    in the actor mesh, and reaches the train step as global arrays, which the
+    train step's `shard_input` leaves as they are.
+
+    Args:
+      examples: This process's unpacked examples.
+      mini_batch_size: Per-host prompts per mini-batch.
+
+    Returns:
+      Single-element lists, each holding one sharded packed chunk.
+    """
+    config = self._training_config
+    assert config.max_seq_tokens_per_device is not None
+    max_rows_per_shard = config.per_host_pack_max_rows_per_shard
+    row_multiple = config.per_host_pack_row_multiple
+    logging.info(
+        "Using per-host sequence packing with max_seq_tokens_per_device: %d,"
+        " max_rows_per_shard: %d, row_multiple: %d",
+        config.max_seq_tokens_per_device,
+        max_rows_per_shard,
+        row_multiple,
+    )
+    leading_dim_factor = jax.process_count()
+    chunks = rl_utils.pack_sequences_per_host(
+        examples,
+        config.max_seq_tokens_per_device,
+        sequences_per_update=mini_batch_size * self._num_generations(),
+        pad_id=self.rl_engine.rollout.pad_id(),
+        data_axis_size=self._data_axis_size(),
+        leading_dim_factor=leading_dim_factor,
+        max_segments_per_packed_row=config.max_segments_per_packed_row,
+        max_rows_per_shard=max_rows_per_shard,
+        row_multiple=row_multiple,
+        first_step=self.rl_engine.global_steps,
+    )
+    mesh = self.rl_engine.cluster_config.role_to_mesh[rl_engine_lib.Role.ACTOR]
+    return (
+        [self._shard_packed_chunk(chunk, mesh, leading_dim_factor)]
+        for [chunk] in chunks
+    )
+
+  def _shard_packed_chunk(
+      self,
+      chunk: common.TrainExample,
+      mesh: jax.sharding.Mesh,
+      leading_dim_factor: int,
+  ) -> common.TrainExample:
+    """Shards one packed chunk of `_pack_sequences_per_host` in `mesh`."""
+    with mesh:
+      return sharding_utils.shard_input(
+          chunk,
+          self._training_config.data_sharding_axis,
+          leading_dim_factor=leading_dim_factor,
+      )
 
   @property
   def rl_cluster(self) -> rl_engine_lib.RLEngine:
