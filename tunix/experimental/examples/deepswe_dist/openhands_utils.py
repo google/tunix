@@ -346,9 +346,7 @@ def run_oh_editor_locally(
     _write(file_path, new_file_content)
     _add_history(file_path, file_content)
     start_line = max(0, replacement_line - context_window)
-    end_line = (
-        replacement_line + context_window + actual_new_str.count("\n")
-    )
+    end_line = replacement_line + context_window + actual_new_str.count("\n")
     snippet = _read(file_path, start_line=start_line + 1, end_line=end_line)
     return (
         f"The file {file_path} has been edited. "
@@ -364,8 +362,7 @@ def run_oh_editor_locally(
       raise _invalid(
           "insert_line",
           insert_line,
-          "It should be within the range of allowed values:"
-          f" {[0, num_lines]}",
+          f"It should be within the range of allowed values: {[0, num_lines]}",
       )
     new_str_lines = new_str.split("\n")
     with open(file_path, "r", encoding="utf-8", errors="replace") as f:
@@ -668,27 +665,17 @@ done
 """.strip()
 
 _CLEANUP_CONTAINER0_PROCESSES_CMD = (
-    "_self=$$; _ppid=$PPID; "
-    "for _p in /proc/[0-9]*; do "
-    '  _pid="${_p#/proc/}"; '
-    '  [ "$_pid" = "1" ] || [ "$_pid" = "$_self" ] || [ "$_pid" = "$_ppid" ] && continue; '
-    '  _cmd=$(tr "\\0" " " < "$_p/cmdline" 2>/dev/null || true); '
-    '  case "$_cmd" in '
-    "    *openhands-agent-server*|*agent-server*|*tini*) continue ;; "
-    "  esac; "
-    '  kill -TERM "$_pid" 2>/dev/null || true; '
-    "done; "
-    "sleep 0.2; "
-    "for _p in /proc/[0-9]*; do "
-    '  _pid="${_p#/proc/}"; '
-    '  [ "$_pid" = "1" ] || [ "$_pid" = "$_self" ] || [ "$_pid" = "$_ppid" ] && continue; '
-    '  _cmd=$(tr "\\0" " " < "$_p/cmdline" 2>/dev/null || true); '
-    '  case "$_cmd" in '
-    "    *openhands-agent-server*|*agent-server*|*tini*) continue ;; "
-    "  esac; "
-    '  kill -KILL "$_pid" 2>/dev/null || true; '
-    "done; "
-    "rm -rf /dev/shm/* /dev/shm/.[!.]* /dev/shm/..?* 2>/dev/null || true"
+    '_self=$$; _ppid=$PPID; for _p in /proc/[0-9]*; do   _pid="${_p#/proc/}";  '
+    ' [ "$_pid" = "1" ] || [ "$_pid" = "$_self" ] || [ "$_pid" = "$_ppid" ] &&'
+    ' continue;   _cmd=$(tr "\\0" " " < "$_p/cmdline" 2>/dev/null || true);  '
+    ' case "$_cmd" in     *openhands-agent-server*|*agent-server*|*tini*)'
+    ' continue ;;   esac;   kill -TERM "$_pid" 2>/dev/null || true; done; sleep'
+    ' 0.2; for _p in /proc/[0-9]*; do   _pid="${_p#/proc/}";   [ "$_pid" = "1"'
+    ' ] || [ "$_pid" = "$_self" ] || [ "$_pid" = "$_ppid" ] && continue;  '
+    ' _cmd=$(tr "\\0" " " < "$_p/cmdline" 2>/dev/null || true);   case "$_cmd"'
+    " in     *openhands-agent-server*|*agent-server*|*tini*) continue ;;  "
+    ' esac;   kill -KILL "$_pid" 2>/dev/null || true; done; rm -rf /dev/shm/*'
+    " /dev/shm/.[!.]* /dev/shm/..?* 2>/dev/null || true"
 )
 
 
@@ -763,11 +750,127 @@ def _unpack_exec_output(res: Any) -> tuple[str, int]:
 
 
 _GIT_EXCLUDE_R2E_AND_OH_CMD = (
-    "(if [ -d /testbed/.git/info ]; then "
-    "printf '\\n/bash_events\\n/bash_events/\\n/conversations\\n/conversations/\\n"
-    "/install.sh\\n/run_tests.sh\\n/r2e_tests\\n/r2e_tests/\\n' "
-    ">> /testbed/.git/info/exclude; fi) 2>/dev/null || true"
+    "(if [ -d /testbed/.git/info ]; then printf"
+    " '\\n/bash_events\\n/bash_events/\\n/conversations\\n/conversations/\\n/install.sh\\n/run_tests.sh\\n/r2e_tests\\n/r2e_tests/\\n'"
+    " >> /testbed/.git/info/exclude; fi) 2>/dev/null || true"
 )
+
+
+# Task images are built with `git clone` + `git checkout <base_commit>`, so
+# branches, tags, remote-tracking refs, reflogs, and objects for commits after
+# base_commit (including the gold fix and its tests) remain in /testbed.
+def _deep_reset_cmd(base_ref: str, orig_branch: str) -> str:
+  """Single-pass batched reset to BASE via `for-each-ref --no-merged`."""
+  return (
+      f"BASE=$(git rev-parse --verify {base_ref}) && "
+      f"ORIG_BRANCH={orig_branch} && "
+      'echo "Base commit: $BASE, restoring branch: $ORIG_BRANCH" && '
+      # Detach so the current branch can be moved safely.
+      'git checkout --force --detach "$BASE" && '
+      # Reset local branches not merged into BASE back to BASE.
+      'branch_updates=$(git for-each-ref --no-merged="$BASE" '
+      '--format="update %(refname) $BASE" refs/heads) && '
+      # Delete non-branch refs not merged into BASE (descendant/diverged tags,
+      # remote-tracking refs, stash, notes).
+      'non_head_unmerged=$(git for-each-ref --no-merged="$BASE" '
+      '--format="%(refname)" refs) && '
+      # Delete non-branch refs that do not peel to a commit (blob/tree tags,
+      # symbolic refs), which `--no-merged` skips.
+      "non_commit_refs=$(git for-each-ref "
+      '--format="%(if)%(symref)%(then)%(refname)%(else)'
+      "%(if:equals=commit)%(objecttype)%(then)%(else)"
+      "%(if:equals=commit)%(*objecttype)%(then)%(else)%(refname)"
+      '%(end)%(end)%(end)" refs) && '
+      "updates=$({ "
+      '[ -n "$branch_updates" ] && printf "%s\\n" "$branch_updates"; '
+      'printf "%s\\n" "$non_head_unmerged" "$non_commit_refs" '
+      "| while IFS= read -r ref; do "
+      '[ -z "$ref" ] && continue; '
+      'case "$ref" in refs/heads/*) continue ;; esac; '
+      'printf "delete %s\\n" "$ref"; '
+      "done; "
+      "} | sort -u) && "
+      'if [ -n "$updates" ]; then '
+      'printf "%s\\n" "$updates" | git update-ref --no-deref --stdin; '
+      "fi && "
+      "git_dir=$(git rev-parse --git-dir) && "
+      'rm -f "$git_dir"/FETCH_HEAD "$git_dir"/ORIG_HEAD '
+      '"$git_dir"/MERGE_HEAD "$git_dir"/CHERRY_PICK_HEAD '
+      '"$git_dir"/REVERT_HEAD "$git_dir"/BISECT_HEAD '
+      '"$git_dir"/AUTO_MERGE && '
+      'git checkout -B "$ORIG_BRANCH" "$BASE" && '
+      "git reflog expire --expire=now --expire-unreachable=now --all && "
+      "git repack -ad && "
+      "git prune --expire=now"
+  )
+
+
+def _format_exec_error(res: Any, stdout: str) -> str:
+  """Combines stdout and stderr for non-zero sandbox command diagnostics."""
+  stderr = getattr(res, "stderr", None) or ""
+  if stderr and stdout:
+    return f"{stdout}\n{stderr}"
+  return stderr or stdout
+
+
+def deep_reset_to_base_commit(
+    target: Any, base_commit: str, repo_path: str = "/testbed"
+) -> None:
+  """Removes git history not reachable from `base_commit`.
+
+  Removes remotes, captures the original branch, runs a single-pass batched
+  reset via `git for-each-ref --no-merged` + `git update-ref --no-deref
+  --stdin`, and leaves HEAD on the original branch at `base_commit` with reflogs
+  expired and unreachable objects pruned.
+
+  Args:
+    target: OpenHands workspace or R2E-Gym environment to run commands in.
+    base_commit: Task base commit. Falls back to the current HEAD if empty.
+    repo_path: Path of the task repository inside the container.
+
+  Raises:
+    RuntimeError: If removing git remotes or the batched reset fails.
+  """
+  if target is None:
+    return
+  clean_base = (base_commit or "").strip()
+  base_ref = shlex.quote(f"{clean_base or 'HEAD'}^{{commit}}")
+  quoted_repo = shlex.quote(repo_path)
+  cd = f"cd {quoted_repo} && "
+
+  def _run(cmd: str, timeout: float) -> tuple[str, int]:
+    res = _exec_in_sandbox(target, cd + cmd, timeout)
+    out, code = _unpack_exec_output(res)
+    if code != 0:
+      out = _format_exec_error(res, out)
+    return out, code
+
+  # Ensure dubious-ownership checks never cause git commands to fail, remove
+  # all remotes, and capture the original branch in a single pre-reset command.
+  out, code = _run(
+      "{ git config --global --add safe.directory"
+      f" {quoted_repo} 2>/dev/null || true; }} && "
+      "remotes=$(git remote) && "
+      'printf "%s\\n" "$remotes" | while IFS= read -r remote_name; do '
+      '[ -z "$remote_name" ] && continue; '
+      'git remote remove "$remote_name" || exit $?; '
+      "done && "
+      "(git symbolic-ref --short -q HEAD || echo main)",
+      timeout=600.0,
+  )
+  if code != 0:
+    raise RuntimeError(f"[SWEEnv] Failed to remove git remotes: {out}")
+
+  orig_branch_name = (
+      out.strip().splitlines()[-1].strip() if out.strip() else "main"
+  )
+  orig_branch = shlex.quote(orig_branch_name)
+
+  out, code = _run(_deep_reset_cmd(base_ref, orig_branch), timeout=600.0)
+  if code != 0:
+    raise RuntimeError(
+        f"[SWEEnv] deep_reset_cmd failed (exit_code={code}): {out}"
+    )
 
 
 def hide_r2e_tests_for_rollout(
@@ -792,6 +895,7 @@ def hide_r2e_tests_for_rollout(
           entry["base_commit"] = lines[-1]
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.warning("[SWEEnv] Failed to hide R2E tests for rollout: %s", e)
+  deep_reset_to_base_commit(target, resolve_base_commit(entry))
 
 
 def setup_openhands_workspace(
@@ -813,7 +917,10 @@ def setup_openhands_workspace(
       return
 
   setup_cmds = [
-      "rm -f /var/tmp/.oh_cwd /var/tmp/.oh_editor_history.json 2>/dev/null || true",
+      (
+          "rm -f /var/tmp/.oh_cwd /var/tmp/.oh_editor_history.json 2>/dev/null"
+          " || true"
+      ),
       "git config --global user.email 'openhands@agent.sandbox'",
       "git config --global user.name 'OpenHands Agent'",
       'git config --global core.pager ""',
@@ -837,10 +944,6 @@ def setup_openhands_workspace(
           " 2>/dev/null || true; fi; done; fi"
       ),
       "git -C /testbed reset --hard 2>/dev/null || true",
-      (
-          "(for r in $(git -C /testbed remote 2>/dev/null); do"
-          ' git -C /testbed remote remove "$r" 2>/dev/null || true; done)'
-      ),
       _HIDE_R2E_TESTS_CMD,
       _GIT_EXCLUDE_R2E_AND_OH_CMD,
       "git -C /testbed rev-parse HEAD 2>/dev/null || true",
@@ -870,6 +973,7 @@ def setup_openhands_workspace(
             entry["base_commit"] = lines[-1]
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.warning("[SWEEnv] Failed to set up repository in workspace: %s", e)
+  deep_reset_to_base_commit(workspace, resolve_base_commit(entry))
 
 
 def restore_r2e_tests_for_reward(target: Any) -> None:
@@ -895,15 +999,12 @@ def extract_agent_patch(
   commit_ref = base_commit.strip() if base_commit else "HEAD"
   quoted_commit_ref = shlex.quote(commit_ref)
   extract_cmd = (
-      f"cd {shlex.quote(workspace_path)} && "
-      "{ "
-      'git config --global core.pager ""; '
-      'find . -type d -name .git -not -path "./.git" -exec rm -rf {} + 2>/dev/null; '
-      "git add -A; "
-      f"git reset {quoted_commit_ref} -- bash_events conversations install.sh run_tests.sh r2e_tests 2>/dev/null || true; "
-      f"{REMOVE_BINARY_FILES_CMD}; "
-      "} >/dev/null 2>&1 && "
-      f"git diff --no-color --cached {quoted_commit_ref} 2>/dev/null"
+      f"cd {shlex.quote(workspace_path)} && {{ git config --global core.pager"
+      ' ""; find . -type d -name .git -not -path "./.git" -exec rm -rf {} +'
+      f" 2>/dev/null; git add -A; git reset {quoted_commit_ref} -- bash_events"
+      " conversations install.sh run_tests.sh r2e_tests 2>/dev/null || true;"
+      f" {REMOVE_BINARY_FILES_CMD}; }} >/dev/null 2>&1 && git diff --no-color"
+      f" --cached {quoted_commit_ref} 2>/dev/null"
   )
   try:
     res = _exec_in_sandbox(target, extract_cmd, timeout=timeout)
@@ -974,7 +1075,9 @@ def _parse_patch_sections(patch: str) -> list[tuple[str, Optional[str]]]:
 
   def _flush() -> None:
     if current_lines:
-      sections.append(("".join(current_lines), new_path if saw_new_file else None))
+      sections.append(
+          ("".join(current_lines), new_path if saw_new_file else None)
+      )
 
   for line in patch.splitlines(keepends=True):
     if line.startswith("diff --git "):
@@ -1059,7 +1162,9 @@ def _write_file_in_chunks(
     inner_chunk = (
         f"printf '%s' {shlex.quote(chunk)} {redir} {shlex.quote(b64_tmp_path)}"
     )
-    chunk_res = runtime.run(f"/bin/sh -c {shlex.quote(inner_chunk)}", timeout=30)
+    chunk_res = runtime.run(
+        f"/bin/sh -c {shlex.quote(inner_chunk)}", timeout=30
+    )
     chunk_out, chunk_exit = _unpack_exec_output(chunk_res)
     if chunk_exit != 0:
       logging.warning(
@@ -1255,8 +1360,8 @@ _OBSERVATION_TRUNCATED_MARKER = (
     "\n[... Observation truncated due to length ...]\n"
 )
 _BASH_TIMEOUT_MESSAGE = (
-    "You may wait longer to see additional output by sending empty command '',"
-    " send other commands to interact with the current process, send keys"
+    "You may wait longer to see additional output by sending empty command"
+    " '', send other commands to interact with the current process, send keys"
     ' ("C-c", "C-z", "C-d") to interrupt/kill the previous command before'
     " sending your new command, or use the timeout parameter in execute_bash"
     " for future commands."
@@ -1459,9 +1564,7 @@ def step_openhands(
       content = "# Task List\n\n"
       for i, item in enumerate(task_list, 1):
         if isinstance(item, dict):
-          status_icon = status_icons.get(
-              str(item.get("status", "todo")), "⏳"
-          )
+          status_icon = status_icons.get(str(item.get("status", "todo")), "⏳")
           title = item.get("title", "")
           notes = item.get("notes", "")
           content += f"{i}. {status_icon} {title}\n{notes}\n"
@@ -1524,11 +1627,7 @@ def step_openhands(
       raise ValueError("Environment and workspace are not initialized")
 
   if action_obj.function_name in ("execute_ipython_cell", "python", "ipython"):
-    code = (
-        params.get("code")
-        or params.get("command")
-        or params.get("cell")
-    )
+    code = params.get("code") or params.get("command") or params.get("cell")
     if not code:
       return EnvStepResult(
           observation="ERROR: No code specified for execute_ipython_cell.",
