@@ -82,6 +82,8 @@ def _to_json_compatible(value: Any) -> Any:
   value_type = type(value)
   if isinstance(value, np.ndarray):
     return value.tolist()
+  if isinstance(value, pydantic.BaseModel):
+    return _to_json_compatible(value.model_dump())
   if value_type is _JsonCompatibleDict:
     # Already converted when packed; copy flat scalar lists in one C call.
     out: dict[str, Any] = {}
@@ -1964,6 +1966,28 @@ class TrajectoryError:
 TUNIX_EXTENSIONS_KEY: Final[str] = "_tunix_extensions"
 
 
+class RoutedExpertsSidecarRef(pydantic.BaseModel):
+  """Reference to an externally stored MoE routed-experts sidecar file."""
+
+  model_config = pydantic.ConfigDict(frozen=True, extra="forbid")
+
+  uri: str = pydantic.Field(
+      description="URI or path to the external routed-experts sidecar file.",
+  )
+  format: Literal["npy"] = pydantic.Field(
+      default="npy",
+      description="Binary serialization format of the external sidecar file.",
+  )
+
+  @pydantic.field_validator("uri")
+  @classmethod
+  def validate_non_empty_uri(cls, value: str) -> str:
+    """Validates that the sidecar URI is non-empty and non-whitespace."""
+    if not value.strip():
+      raise ValueError("uri must be a non-empty, non-whitespace string.")
+    return value
+
+
 class TunixAgentStep(Step):
   """A single turn/interaction agent step with Tunix RL extensions."""
 
@@ -1981,8 +2005,9 @@ class TunixAgentStep(Step):
       "prefill_routed_experts",
   })
 
-  # Scalars that must be all set or all None with `prefill_routed_experts` (see
-  # `validate_agent_source`), so they are dropped along with it.
+  # Scalars that must be all set or all None with `prefill_routed_experts` or
+  # `prefill_routed_experts_ref` (see `validate_agent_source`), so they are
+  # dropped along with it.
   _PREFILL_COMPANION_FIELDS: ClassVar[frozenset[str]] = frozenset({
       "prefill_start",
       "prefill_num_context",
@@ -2004,6 +2029,8 @@ class TunixAgentStep(Step):
       default=None,
       description="Policy/weight version used to generate this step.",
   )
+  # TODO(tunix-dev): Consider removing inline prefill_routed_experts once
+  # trajectory stores persist routed experts via prefill_routed_experts_ref.
   prefill_routed_experts: Int3DArray = pydantic.Field(
       default=None,
       description=(
@@ -2022,6 +2049,15 @@ class TunixAgentStep(Step):
           " routed assistant prefix; turn t > 0 = previous turn's unrouted"
           " assistant tail + previous env tokens + this turn's routed"
           " assistant prefix. Written once and never rewritten."
+      ),
+  )
+  prefill_routed_experts_ref: RoutedExpertsSidecarRef | None = pydantic.Field(
+      default=None,
+      description=(
+          "Reference to an external sidecar file holding this step's MoE"
+          " prefill routed experts. Mutually exclusive with inline"
+          " `prefill_routed_experts`; shares `prefill_start` and"
+          " `prefill_num_context`."
       ),
   )
   prefill_start: int | None = pydantic.Field(
@@ -2048,27 +2084,39 @@ class TunixAgentStep(Step):
           "TunixAgentStep is only applicable when source is 'agent', but source"
           f" is '{self.source}'"
       )
-    prefill_fields = (
-        self.prefill_routed_experts,
-        self.prefill_start,
-        self.prefill_num_context,
-    )
-    if any(x is not None for x in prefill_fields) and not all(
-        x is not None for x in prefill_fields
+    if (
+        self.prefill_routed_experts is not None
+        and self.prefill_routed_experts_ref is not None
     ):
       raise ValueError(
-          "prefill_routed_experts, prefill_start, and prefill_num_context must"
-          " be either all None or all set"
+          "prefill_routed_experts and prefill_routed_experts_ref cannot both"
+          " be set"
       )
-    if self.prefill_routed_experts is not None:
-      assert self.prefill_start is not None
-      assert self.prefill_num_context is not None
-      if self.prefill_start < 0:
+    has_routed_experts = (
+        self.prefill_routed_experts is not None
+        or self.prefill_routed_experts_ref is not None
+    )
+    prefill_fields = (
+        has_routed_experts,
+        self.prefill_start is not None,
+        self.prefill_num_context is not None,
+    )
+    if any(prefill_fields) and not all(prefill_fields):
+      raise ValueError(
+          "prefill_routed_experts (or prefill_routed_experts_ref),"
+          " prefill_start, and prefill_num_context must be either all None or"
+          " all set"
+      )
+    if self.prefill_start is not None and self.prefill_start < 0:
+      raise ValueError(f"prefill_start must be >= 0, got {self.prefill_start}")
+    if self.prefill_num_context is not None:
+      if self.prefill_num_context < 0:
         raise ValueError(
-            f"prefill_start must be >= 0, got {self.prefill_start}"
+            f"prefill_num_context must be >= 0, got {self.prefill_num_context}"
         )
-      if not (
-          0 <= self.prefill_num_context <= len(self.prefill_routed_experts)
+      if (
+          self.prefill_routed_experts is not None
+          and self.prefill_num_context > len(self.prefill_routed_experts)
       ):
         raise ValueError(
             "prefill_num_context must be in"
@@ -2087,7 +2135,11 @@ class TunixAgentStep(Step):
       A shallow copy with the fields dropped, or `self` if nothing was dropped.
     """
     if "prefill_routed_experts" in exclude:
-      exclude = exclude | self._PREFILL_COMPANION_FIELDS
+      exclude = (
+          exclude
+          | {"prefill_routed_experts_ref"}
+          | self._PREFILL_COMPANION_FIELDS
+      )
     return super().without_excluded_fields(exclude)
 
   @pydantic.model_validator(mode="after")
@@ -2313,6 +2365,7 @@ class TunixTrajectory(
       logprobs: list[float] | np.ndarray | None = None,
       policy_version: int | None = None,
       prefill_routed_experts: list[list[list[int]]] | np.ndarray | None = None,
+      prefill_routed_experts_ref: RoutedExpertsSidecarRef | None = None,
       prefill_start: int | None = None,
       prefill_num_context: int | None = None,
       extra: dict[str, Any] | None = None,
@@ -2339,6 +2392,7 @@ class TunixTrajectory(
           logprobs=logprobs,
           policy_version=policy_version,
           prefill_routed_experts=prefill_routed_experts,
+          prefill_routed_experts_ref=prefill_routed_experts_ref,
           prefill_start=prefill_start,
           prefill_num_context=prefill_num_context,
           extra=extra,
@@ -2346,12 +2400,14 @@ class TunixTrajectory(
     else:
       if (
           prefill_routed_experts is not None
+          or prefill_routed_experts_ref is not None
           or prefill_start is not None
           or prefill_num_context is not None
       ):
         raise ValueError(
-            "prefill_routed_experts, prefill_start, and prefill_num_context"
-            f" are only valid when source is 'agent', got '{source}'"
+            "prefill_routed_experts, prefill_routed_experts_ref,"
+            " prefill_start, and prefill_num_context are only valid when"
+            f" source is 'agent', got '{source}'"
         )
       new_step = TunixEnvStep(
           step_id=step_id,
