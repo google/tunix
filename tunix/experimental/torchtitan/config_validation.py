@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 
 from tunix.common import datatypes as common_datatypes
@@ -62,6 +63,11 @@ def validate_torchtitan_config(hp: resolve_config.DistHyperParameters) -> None:
         "TorchTitan trainer (execution_targets.trainer='torch:tpu') does not"
         " support sequence packing"
         " (rl_training_config.max_seq_tokens_per_device must be null)."
+    )
+  if bool(rl_train["skip_step_on_nan"]):
+    raise ValueError(
+        "TorchTitan trainer (execution_targets.trainer='torch:tpu') does not"
+        " yet support rl_training_config.skip_step_on_nan=True."
     )
 
   micro_batch = int(rl_train["train_micro_batch_size"])
@@ -155,21 +161,34 @@ def validate_torchtitan_config(hp: resolve_config.DistHyperParameters) -> None:
         f" {actor_export_dtype!r}."
     )
 
-  if "remat_config" in actor_cfg and actor_cfg["remat_config"] not in (
-      None,
-      "",
-      "none",
+  if "remat_config" in actor_cfg:
+    raw_remat = actor_cfg["remat_config"]
+    remat_norm = raw_remat.lower() if isinstance(raw_remat, str) else raw_remat
+    if remat_norm not in (None, "", "none", "decoder"):
+      raise ValueError(
+          "TorchTitan trainer (execution_targets.trainer='torch:tpu') does"
+          f" not support remat_config={raw_remat!r} (must be 'none',"
+          " 'decoder', '', or null)."
+      )
+  use_flash_attention = actor_cfg["use_flash_attention"]
+  if not isinstance(use_flash_attention, bool):
+    raise ValueError(
+        "TorchTitan trainer (execution_targets.trainer='torch:tpu') requires"
+        " actor_model_config.use_flash_attention to be a bool, got"
+        f" {use_flash_attention!r}."
+    )
+  flash_block_size = actor_cfg["flash_attention_block_size"]
+  if flash_block_size is not None and (
+      isinstance(flash_block_size, bool)
+      or not isinstance(flash_block_size, int)
+      or flash_block_size <= 0
+      or flash_block_size % 128 != 0
   ):
     raise ValueError(
-        "TorchTitan trainer (execution_targets.trainer='torch:tpu') does not"
-        f" yet support remat_config={actor_cfg['remat_config']!r} (must be"
-        " 'none', '', or null)."
-    )
-  if bool(actor_cfg["use_flash_attention"]):
-    raise ValueError(
-        "TorchTitan trainer (execution_targets.trainer='torch:tpu') does not"
-        " yet support actor_model_config.use_flash_attention=True (set to"
-        " false)."
+        "TorchTitan trainer (execution_targets.trainer='torch:tpu')"
+        " requires actor_model_config.flash_attention_block_size to be a"
+        " positive multiple of 128 for Tokamax SplashAttention, got"
+        f" {flash_block_size!r}."
     )
   if actor_cfg["lora_config"]:
     raise ValueError(
@@ -183,6 +202,22 @@ def validate_torchtitan_config(hp: resolve_config.DistHyperParameters) -> None:
         "TorchTitan trainer (execution_targets.trainer='torch:tpu') does not"
         " support actor_model_config.freeze_router=True."
     )
+  actor_kwargs = actor_cfg["kwargs"]
+  if actor_kwargs is not None:
+    if not isinstance(actor_kwargs, Mapping):
+      raise ValueError(
+          "TorchTitan trainer (execution_targets.trainer='torch:tpu')"
+          " requires actor_model_config.kwargs to be a mapping or null, got"
+          f" {actor_kwargs!r}."
+      )
+    non_null_kwargs = {k: v for k, v in actor_kwargs.items() if v is not None}
+    if non_null_kwargs:
+      raise ValueError(
+          "TorchTitan trainer (execution_targets.trainer='torch:tpu') does"
+          " not support actor_model_config.kwargs overrides (including"
+          " mesh_context context parallelism), got"
+          f" {sorted(non_null_kwargs)!r} (must be empty)."
+      )
 
   ws_mode = hp.config_mapping("weight_sync_config")["mode"]
   allowed_ws_modes = (
