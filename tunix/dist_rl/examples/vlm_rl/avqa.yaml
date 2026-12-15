@@ -54,7 +54,7 @@ rl_training_config:
   compute_logps_micro_batch_size: 1
   actor_optimizer_config:
     opt_type: "adamw"
-    learning_rate: 1.0e-5
+    learning_rate: 1.0e-6
     schedule_type: ""
     b1: 0.9
     b2: 0.98
