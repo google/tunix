@@ -17,7 +17,8 @@ r"""Renders a Cloud Monitoring dashboard from registered RL OTel metrics.
 All streaming instruments are declared once in `common/otel_registry.py`
 (`deps = []`, pure Python stdlib so OSS and Blaze launchers never import JAX
 or compiled worker extensions). This module reads that registry, groups charts
-automatically by `role`, and appends a Cloud Logging `logsPanel` for
+automatically by 3-Breakdown bottleneck factor (Factors 1-3, with uncategorized
+roles grouped below by `role`), and appends a Cloud Logging `logsPanel` for
 `tunix.lineage.*`, `tunix.event.*`, and `tunix.step.commit` event logs. Adding
 a new spec to `otel_registry.py` automatically adds it to the dashboard and
 updates `labels["tunix_dashboard_rev"]`, so `--ensure` refreshes the shared
@@ -137,6 +138,21 @@ def charts_by_role(
     for spec in role_specs:
       role_charts.extend(charts_from_spec(spec))
     sections.append((otel_registry.role_title(role), tuple(role_charts)))
+  return tuple(sections)
+
+
+def charts_by_section(
+    specs: Sequence[otel_registry.InstrumentSpec] | None = None,
+) -> tuple[tuple[str, tuple[Chart, ...]], ...]:
+  """Builds `(section_title, charts)` sections by factor, then fallback role."""
+  sections: list[tuple[str, tuple[Chart, ...]]] = []
+  for section, section_specs in otel_registry.specs_by_section(specs).items():
+    section_charts: list[Chart] = []
+    for spec in section_specs:
+      section_charts.extend(charts_from_spec(spec))
+    sections.append(
+        (otel_registry.section_title(section), tuple(section_charts))
+    )
   return tuple(sections)
 
 
@@ -282,7 +298,7 @@ def render_dashboard(
   """Renders the dashboard as a Cloud Monitoring `Dashboard` JSON object."""
   tiles: list[JsonObject] = []
   y = 0
-  for section_title, charts in charts_by_role(specs):
+  for section_title, charts in charts_by_section(specs):
     y = _append_section_tiles(
         tiles,
         y=y,

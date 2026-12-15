@@ -56,6 +56,36 @@ class OtelDashboardTest(absltest.TestCase):
         if chart.kind == "histogram":
           self.assertEqual(chart.plot_type, "LINE", msg=chart.title)
 
+  def test_render_dashboard_groups_sections_by_factor_and_role_fallback(self):
+    sections = dict(otel_dashboard.charts_by_section())
+    by_section = otel_registry.specs_by_section()
+    self.assertEqual(
+        list(sections),
+        [otel_registry.section_title(sec) for sec in by_section],
+    )
+    for sec, specs in by_section.items():
+      charts = sections[otel_registry.section_title(sec)]
+      self.assertEqual(
+          {chart.metric for chart in charts},
+          {spec.name for spec in specs},
+      )
+    dashboard = otel_dashboard.render_dashboard(display_name="d")
+    headers = [
+        tile["widget"]["text"]["content"]
+        for tile in dashboard["mosaicLayout"]["tiles"]
+        if "text" in tile["widget"]
+    ]
+    self.assertEqual(
+        headers,
+        [
+            "### Factor 1: Chip Duty Cycle (Wait, Pipeline & Cluster)",
+            "### Factor 2: Token Goodput (Rollout Output & Waste)",
+            "### Factor 3: Active Compute Efficiency (MFU / MBU / KV Cache)",
+            "### Trajectory Store",
+            "### Event Logs",
+        ],
+    )
+
   def test_rollout_requests_inflight_chart_stacks_by_phase(self):
     for run_id, expected_group_by in (
         (None, [otel_dashboard.RUN_ID_LABEL, "metric.label.phase"]),
@@ -372,7 +402,7 @@ class OtelDashboardTest(absltest.TestCase):
       self.assertFalse(mod.startswith("tunix.rl.infra.orchestrator"), msg=mod)
       self.assertFalse(mod.startswith("jax"), msg=mod)
 
-  def test_new_spec_automatically_appears_under_its_role_section(self):
+  def test_new_spec_automatically_appears_under_its_category_section(self):
     custom_spec = otel_registry.InstrumentSpec(
         name="tunix.worker.custom_latency_sec",
         kind="histogram",
@@ -388,8 +418,10 @@ class OtelDashboardTest(absltest.TestCase):
         for tile in tiles
         if "text" in tile["widget"]
     ]
-    self.assertIn(f"### {otel_registry.role_title('rollout')}", headers)
-    self.assertIn("### Event Logs", headers)
+    self.assertEqual(
+        headers,
+        [f"### {otel_registry.section_title('duty_cycle')}", "### Event Logs"],
+    )
     widgets = _xy_widgets(dashboard)
     self.assertLen(widgets, 1)
     self.assertEqual(
