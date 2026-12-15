@@ -375,12 +375,12 @@ def _fill_one_chunk_entries(
         reverse=True,
     )
     bins: list[list[tuple[packing.PackItem, str, datatypes.RLTrainerPayload]]] = (
-        []
+        [[] for _ in range(pack_size)]
     )
-    bin_tokens: list[int] = []
-    bin_images: list[int] = []
-    bin_vis_tokens: list[int] = []
-    bin_audios: list[int] = []
+    bin_tokens: list[int] = [0] * pack_size
+    bin_images: list[int] = [0] * pack_size
+    bin_vis_tokens: list[int] = [0] * pack_size
+    bin_audios: list[int] = [0] * pack_size
     leftover_indices: list[int] = []
     align = max(1, int(segment_alignment_boundary))
     for idx in order:
@@ -453,14 +453,7 @@ def _fill_one_chunk_entries(
           placed = True
           break
       if not placed:
-        if len(bins) < pack_size:
-          bins.append([entry])
-          bin_tokens.append(n_tok)
-          bin_images.append(n_img)
-          bin_vis_tokens.append(n_vis)
-          bin_audios.append(n_aud)
-        else:
-          leftover_indices.append(idx)
+        leftover_indices.append(idx)
     leftover_indices.sort()
     return (
         tuple(tuple(b) for b in bins),

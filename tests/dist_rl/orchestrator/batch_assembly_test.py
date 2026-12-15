@@ -1118,6 +1118,37 @@ class SequencePackedBatchAssemblerTest(absltest.TestCase):
     self.assertEqual(res[0].payload.metadata["capacity_tokens"], 32)
     self.assertGreater(res[0].payload.metadata["mb_ready_time_s"], 0.0)
 
+  def test_visual_embed_flush_preserves_pack_size_rows(self):
+    assembler = batch_assembly.SequencePackedBatchAssembler(
+        batch_size=4,
+        max_packed_len=16,
+        pad_id=0,
+        num_generations=1,
+        mini_batch_size=2,
+        visual_embed_shape=(6, 8),
+        use_mrope=True,
+    )
+    vis = np.ones((2, 8), dtype=np.float32)
+    mrope = np.arange(18, dtype=np.int32).reshape(3, 6)
+    item = dataclasses.replace(
+        self._make_streaming_payload(
+            prompt_length=3, completion_length=3, val=1
+        ),
+        visual_embeds=vis,
+        mrope_positions=mrope,
+    )
+    res = list(assembler.feed([item, item]))
+    self.assertLen(res, 1)
+    payload = res[0].payload
+    self.assertEqual(payload.completion_ids.shape, (4, 16))
+    self.assertEqual(payload.visual_embeds.shape, (4, 6, 8))
+    self.assertEqual(payload.mrope_positions.shape, (4, 3, 16))
+    np.testing.assert_array_equal(
+        res[0].padding_stats.row_valid_tokens, [12, 0, 0, 0]
+    )
+    np.testing.assert_array_equal(payload.visual_embeds[1:], 0.0)
+    np.testing.assert_array_equal(payload.segment_ids[1:], 0)
+
   def test_padding_stats_with_one_segment_per_row(self):
     assembler = batch_assembly.SequencePackedBatchAssembler(
         batch_size=2,
