@@ -623,13 +623,14 @@ def _kwarg(kwargs: Mapping[str, KwargValue | None], key: str, unset: _T) -> _T:
 
 
 def _create_maxtext_trainer_factory(
-    hp: resolve_config.DistHyperParameters, worker_id: str
+    hp: resolve_config.DistHyperParameters, run_name: str
 ) -> tuple[TrainerFactory, Mesh]:
   """Creates the MaxTextTrainingEngine factory and its mesh.
 
   Args:
     hp: Validated distributed RL configuration.
-    worker_id: Worker id, used as the MaxText run name.
+    run_name: Shared trainer run name across hosts, passed to MaxText as its
+      run name (not the per-host worker id when `trainer_hosts > 1`).
 
   Returns:
     The trainer factory and the MaxText device mesh.
@@ -658,7 +659,7 @@ def _create_maxtext_trainer_factory(
   max_seq_tokens_per_device = rl_train["max_seq_tokens_per_device"]
   maxtext_config = maxtext_utils.build_maxtext_config(
       model_name=maxtext_model_name,
-      worker_id=worker_id,
+      worker_id=run_name,
       train_micro_batch_size=int(rl_train["train_micro_batch_size"]),
       mesh_fsdp=axes["fsdp"],
       mesh_tp=axes["tp"],
@@ -735,11 +736,11 @@ def _create_maxtext_trainer_factory(
 
 
 def _create_trainer_factory(
-    hp: resolve_config.DistHyperParameters, worker_id: str
+    hp: resolve_config.DistHyperParameters, run_name: str
 ) -> tuple[TrainerFactory, Mesh]:
   """Dispatches on `actor_model_config.model_source` (maxtext vs tunix)."""
   if hp.config_mapping(_ACTOR_KEY)["model_source"] == "maxtext":
-    return _create_maxtext_trainer_factory(hp, worker_id)
+    return _create_maxtext_trainer_factory(hp, run_name)
   return _create_tunix_trainer_factory(hp)
 
 
@@ -763,6 +764,7 @@ def main(
   node_utils.apply_library_env(hp, "trainer")
   config_sha256 = node_utils.log_resolved_config(hp, "trainer")
   worker_id = node_utils.worker_id(hp, "trainer", LOCAL_WORKER_ID)
+  run_name = node_utils.trainer_run_name(hp, LOCAL_WORKER_ID)
   port = node_utils.service_port(hp, "trainer")
   # Before the JAX initialization, which can block on the other processes, so
   # a malformed port or OpenTelemetry setting fails fast.
@@ -773,7 +775,7 @@ def main(
   rl_train = hp.config_mapping(_RL_TRAINING_KEY)
 
   logging.info("Creating generic TrainerWorker and gRPC server...")
-  trainer_factory, mesh = _create_trainer_factory(hp, worker_id)
+  trainer_factory, mesh = _create_trainer_factory(hp, run_name)
   worker_service = trainer_worker.TrainerWorker(
       trainer_factory=trainer_factory,
       worker_id=worker_id,

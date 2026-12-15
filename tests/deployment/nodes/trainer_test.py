@@ -169,6 +169,34 @@ class TrainerMainTest(absltest.TestCase):
         self.mock_serve_worker.call_args.kwargs["worker_id_str"], "trainer-1"
     )
 
+  def test_multihost_trainer_uses_distinct_worker_id_and_shared_run_name(self):
+    with mock.patch.dict(
+        os.environ,
+        {
+            node_utils.TRAINER_HOST_IDX_ENV: "1",
+            node_utils.WORKER_PORT_ENV: "20011",
+        },
+        clear=False,
+    ):
+      trainer.main(
+          [
+              "cluster_config.target=external",
+              "cluster_config.artifact_root=/artifacts/run",
+              "cluster_config.trainer_hosts=2",
+          ],
+          context=self.mock_context,
+      )
+    self.assertEqual(
+        self.mock_trainer_worker_cls.call_args.kwargs["worker_id"], "trainer-1"
+    )
+    self.assertEqual(
+        self.mock_serve_worker.call_args.kwargs["worker_id_str"], "trainer-1"
+    )
+    self.assertEqual(
+        self.mock_create_trainer_factory.call_args.args[1],
+        trainer.LOCAL_WORKER_ID,
+    )
+
   def test_external_target_reads_worker_port_and_fails_fast_before_jax_init(
       self,
   ):

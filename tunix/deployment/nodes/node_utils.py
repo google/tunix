@@ -57,6 +57,10 @@ ProcessRole = resolve_config.ProcessRole
 # (0-based) when `cluster_config.rollout_replicas > 1`, instead of giving each
 # replica its own config.
 ROLLOUT_REPLICA_ENV = "TUNIX_ROLLOUT_REPLICA"
+# Environment variable that the multi-host launcher sets to each trainer host's
+# 0-based index when `cluster_config.trainer_hosts > 1`, instead of giving each
+# trainer host its own config.
+TRAINER_HOST_IDX_ENV = "TUNIX_TRAINER_HOST_IDX"
 # Environment variable holding the worker's gRPC port on
 # `cluster_config.target: external`, where the launcher assigns each process
 # its own port (e.g. one a job scheduler allocates), instead of giving each
@@ -75,6 +79,7 @@ CONFIG_SHA256_METADATA_KEY = "config_sha256"
 # nodes set; the prefixes are whole namespaces.
 _LOGGED_ENV_VARS = frozenset({
     ROLLOUT_REPLICA_ENV,
+    TRAINER_HOST_IDX_ENV,
     WORKER_PORT_ENV,
     "ALLOW_MULTIPLE_LIBTPU_LOAD",
     "DISABLE_JAX_CACHE",
@@ -351,6 +356,34 @@ def require_discovery_context(
   )
 
 
+def _validated_worker_index(
+    env_name: str,
+    count: int,
+    config_key: str,
+    role_label: str,
+    launcher_hint: str,
+) -> int:
+  """Reads and validates a 0-based worker index from `env_name`."""
+  if count == 1 and env_name not in os.environ:
+    return 0
+  if env_name not in os.environ:
+    raise ValueError(
+        f"{env_name} must be set on each {role_label} when"
+        f" {config_key}={count} ({launcher_hint} sets it)."
+    )
+  raw_index = os.environ[env_name]
+  if not raw_index.isdecimal():
+    raise ValueError(
+        f"{env_name} must be a non-negative integer, got {raw_index!r}."
+    )
+  index = int(raw_index)
+  if not 0 <= index < count:
+    raise ValueError(
+        f"{env_name}={index} is out of range for {config_key}={count}."
+    )
+  return index
+
+
 def rollout_replica_index(hp: resolve_config.DistHyperParameters) -> int:
   """Returns this rollout worker's validated 0-based replica index.
 
@@ -367,27 +400,69 @@ def rollout_replica_index(hp: resolve_config.DistHyperParameters) -> int:
       of `[0, rollout_replicas)`.
   """
   replicas = int(hp.config_mapping("cluster_config")["rollout_replicas"])
-  if replicas == 1 and ROLLOUT_REPLICA_ENV not in os.environ:
-    return 0
-  if ROLLOUT_REPLICA_ENV not in os.environ:
-    raise ValueError(
-        f"{ROLLOUT_REPLICA_ENV} must be set on each rollout replica when"
-        f" cluster_config.rollout_replicas={replicas} (k8s.sh or the external"
-        " launcher sets it)."
-    )
-  raw_replica = os.environ[ROLLOUT_REPLICA_ENV]
-  if not raw_replica.isdecimal():
-    raise ValueError(
-        f"{ROLLOUT_REPLICA_ENV} must be a non-negative integer, got"
-        f" {raw_replica!r}."
-    )
-  replica = int(raw_replica)
-  if not 0 <= replica < replicas:
-    raise ValueError(
-        f"{ROLLOUT_REPLICA_ENV}={replica} is out of range for"
-        f" cluster_config.rollout_replicas={replicas}."
-    )
-  return replica
+  return _validated_worker_index(
+      ROLLOUT_REPLICA_ENV,
+      replicas,
+      "cluster_config.rollout_replicas",
+      "rollout replica",
+      "k8s.sh or the external launcher",
+  )
+
+
+def trainer_host_index(hp: resolve_config.DistHyperParameters) -> int:
+  """Returns this trainer worker's validated 0-based host index.
+
+  Args:
+    hp: Validated distributed RL configuration.
+
+  Returns:
+    `0` when `cluster_config.trainer_hosts == 1` and `TRAINER_HOST_IDX_ENV`
+    is unset; otherwise the validated integer in `[0, trainer_hosts)`.
+
+  Raises:
+    ValueError: If `TRAINER_HOST_IDX_ENV` is unset when
+      `trainer_hosts > 1`, is not an ASCII non-negative integer, or is out
+      of `[0, trainer_hosts)`.
+  """
+  hosts = int(hp.config_mapping("cluster_config")["trainer_hosts"])
+  return _validated_worker_index(
+      TRAINER_HOST_IDX_ENV,
+      hosts,
+      "cluster_config.trainer_hosts",
+      "trainer host",
+      "the multi-host launcher",
+  )
+
+
+def trainer_run_name(
+    hp: resolve_config.DistHyperParameters,
+    local_worker_id: str,
+) -> str:
+  """Returns the shared MaxText run name across all trainer hosts.
+
+  Multi-host McJAX trainers register distinct per-host worker ids
+  (`trainer-0`, `trainer-1`, ...), but share one MaxText `run_name` so
+  multi-host checkpoints land in the same directory.
+
+  Args:
+    hp: Validated distributed RL configuration.
+    local_worker_id: Base trainer worker id used on `target: local` and `target:
+      external`.
+
+  Returns:
+    The shared base trainer id (`cluster_config.k8s.trainer_id` on k8s,
+    otherwise `local_worker_id`).
+  """
+  cluster = hp.config_mapping("cluster_config")
+  if cluster["target"] == "k8s":
+    return str(cluster["k8s"]["trainer_id"])
+  return local_worker_id
+
+
+_INDEXED_ROLE_SPECS = {
+    "rollout": ("rollout_replicas", rollout_replica_index),
+    "trainer": ("trainer_hosts", trainer_host_index),
+}
 
 
 def worker_id(
@@ -406,7 +481,10 @@ def worker_id(
   `target: local` rejects), each rollout replica takes its index from
   `ROLLOUT_REPLICA_ENV`, so the replicas share one config: on k8s it appends
   `-<index>` to its id, matching its JobSet name; on external its id is
-  `rollout-<index>`.
+  `rollout-<index>`. Likewise, with several trainer hosts
+  (`cluster_config.trainer_hosts > 1`, currently supported only on
+  `target: external`), each trainer host takes its index from
+  `TRAINER_HOST_IDX_ENV` (`trainer-<index>` on external).
 
   Args:
     hp: Validated distributed RL configuration.
@@ -417,22 +495,24 @@ def worker_id(
     The worker id.
 
   Raises:
-    ValueError: If `ROLLOUT_REPLICA_ENV` is unset (when `rollout_replicas > 1`),
-      not a non-negative integer, or out of `[0, rollout_replicas)` on a rollout
-      worker.
+    ValueError: If `ROLLOUT_REPLICA_ENV` (for `rollout`) or
+      `TRAINER_HOST_IDX_ENV` (for `trainer`) is unset when the host/replica
+      count is > 1, is not a non-negative integer, or is out of range.
   """
   cluster = hp.config_mapping("cluster_config")
   target = cluster["target"]
   role_id = (
       str(cluster["k8s"][f"{role}_id"]) if target == "k8s" else local_worker_id
   )
-  if role != "rollout":
-    return role_id
-  replica = rollout_replica_index(hp)
-  if int(cluster["rollout_replicas"]) == 1:
-    return role_id
-  # `rollout-<i>` matches `rollout.LOCAL_WORKER_ID = "rollout-0"`.
-  return f"{role_id}-{replica}" if target == "k8s" else f"{role}-{replica}"
+  spec = _INDEXED_ROLE_SPECS.get(role)
+  if spec is not None:
+    count_key, index_fn = spec
+    idx = index_fn(hp)
+    if int(cluster[count_key]) == 1:
+      return role_id
+    # e.g. `rollout-<i>` / `trainer-<i>` matches `LOCAL_WORKER_ID`.
+    return f"{role_id}-{idx}" if target == "k8s" else f"{role}-{idx}"
+  return role_id
 
 
 def service_port(hp: resolve_config.DistHyperParameters, role: NodeRole) -> int:
