@@ -367,7 +367,7 @@ opd_config:
   # without credentials, query strings, or fragments, and the tokenizer of the
   # checkpoint it serves (local path or Hugging Face id), which must assign the
   # student's token IDs and is loaded without `trust_remote_code`. Both are
-  # required when `coefficient > 0`.
+  # required when `coefficient > 0`; `run_mode: eval` needs no URL.
   teacher_url: ""
   teacher_tokenizer_path: ""
   # Socket timeout of a teacher scoring request. Timeouts, connection errors,
