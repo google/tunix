@@ -94,6 +94,12 @@ tool calls and observations, and finally the sequence of tool calls.
 -   `--trajectory_id` takes one or more IDs, separated by spaces or commas.
 -   `--max_chars` (default 200) cuts long texts to that many characters; `0`
     shows them in full.
+-   `--show_group` ends each header with the statistics of the trajectory's
+    group (for a Tunix rollout, its recorded trainer advantage or a `grpo`
+    preview over the prompt group's stored rewards, plus the prompt group's
+    reward statistics). It reads the run's metadata, the rest of each shown
+    group, and the trajectory's metrics; omit it to read only the requested
+    trajectories.
 
 ### `find`
 
@@ -159,7 +165,7 @@ Command   | JSON output
 --------- | -----------
 `ping`    | `status` and `trajectories_count`.
 `summary` | `run` (the totals) and `trajectories` (one record per trajectory).
-`show`    | `trajectory` and its `stats`, or a list of them for several trajectories.
+`show`    | `trajectory`, `stats` (and `group` with `--show_group`), or a list for several.
 `find`    | `num_matched`, `num_total_trajectories`, and the matching `trajectories` records.
 
 Missing values are `null` in `stats`, `run` and the records. The fields specific
@@ -239,8 +245,8 @@ schema's `EXTENSIONS_KEY`: `_acme_eval_extensions` gives `acme_eval__verdict`.
 Pass instances to `run_explorer.launch_cli(diagnostics=...)` from your own entry
 point, or to `RunStats.from_trajectories(..., diagnostics=...)`.
 `TunixDiagnostics` is a complete example. The `SchemaDiagnostics` docstring
-describes what else you can override, such as `HIDDEN_COLUMNS` and
-`METADATA_COLUMNS`.
+describes what else you can override, such as `HIDDEN_COLUMNS`,
+`METADATA_COLUMNS` and `compute_group_summary`.
 
 ### Adding a subcommand
 
