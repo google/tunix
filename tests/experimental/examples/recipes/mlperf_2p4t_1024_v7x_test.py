@@ -110,9 +110,44 @@ class Mlperf2p4tRecipeTest(launcher_testing.LauncherTestCase):
     self.assertNotIn("sharding", engine_kwargs["additional_config"])
     self.assertNotIn("maxtext_config", engine_kwargs["additional_config"])
 
+    self.assertEqual(cfg["dist_training_config"]["pack_pad_position"], "start")
     mt_extra = cfg["dist_training_config"]["maxtext_extra_config"]
+    self.assertNotIn("cast_grads_after_all_reduce", mt_extra)
     self.assertEqual(mt_extra["custom_mesh_and_rule"], "cp-as-ep-dense-no-cp")
     self.assertEqual(mt_extra["decoder_layer_input"], "device")
+    self.assertTrue(mt_extra["use_tokamax_gdn"])
+    self.assertTrue(mt_extra["gdn_out_proj_token_minor"])
+    self.assertEqual(mt_extra["gdn_gated_norm_layout"], "token_minor")
+    self.assertTrue(mt_extra["gdn_in_proj_kernel_order"])
+    self.assertTrue(mt_extra["moe_transpose_wo_drhs"])
+    self.assertTrue(mt_extra["moe_exclude_padding_from_routing"])
+    self.assertEqual(mt_extra["moe_fallback_topk_capacity"], 128)
+    self.assertTrue(mt_extra["moe_topk_before_ep_all_gather"])
+    self.assertTrue(mt_extra["moe_roe_packed_routing_gather"])
+    self.assertTrue(mt_extra["moe_unsliced_prefused_wi"])
+    self.assertTrue(mt_extra["ring_of_experts_row_major_reduce_scatter"])
+    self.assertEqual(mt_extra["moe_routing_index_math"], "count")
+    self.assertEqual(mt_extra["moe_ring_pipeline_mode"], "software_pipeline")
+    self.assertEqual(
+        mt_extra["moe_quantize_combine_bwd_method"], "rowwise@e4m3"
+    )
+    self.assertTrue(mt_extra["context_parallel_attention_load_balance"])
+    self.assertTrue(
+        mt_extra["context_parallel_attention_load_balance_hoist_ids"]
+    )
+    self.assertEqual(
+        mt_extra["context_parallel_attention_load_balance_order"],
+        "dual_chunk_swap_local_self",
+    )
+    self.assertTrue(mt_extra["query_proj_kernel_gather_once"])
+    self.assertIn(
+        "--xla_tpu_aggressive_opt_barrier_removal=false",
+        cfg["cluster_config"]["roles"]["trainer"]["env"]["LIBTPU_INIT_ARGS"],
+    )
+    self.assertNotIn(
+        "--xla_tpu_aggressive_opt_barrier_removal=true",
+        cfg["cluster_config"]["roles"]["trainer"]["env"]["LIBTPU_INIT_ARGS"],
+    )
     self.assertTrue(mt_extra["fp8_moe_fake_quant"])
     self.assertTrue(mt_extra["rollout_fp8_moe"])
     self.assertEqual(mt_extra["rollout_backend"], "vllm_torch")
@@ -204,6 +239,10 @@ class Mlperf2p4tRecipeTest(launcher_testing.LauncherTestCase):
     self.assertIn(
         "--xla_tpu_max_hbm_size_mib=84992", worker_env["LIBTPU_INIT_ARGS"]
     )
+    self.assertIn(
+        "--xla_tpu_aggressive_opt_barrier_removal=false",
+        worker_env["LIBTPU_INIT_ARGS"],
+    )
     self.assertEqual(worker_env["TPU_RAIDEN_CONTROL_PLANE_BACKEND"], "tcp")
 
     proc_pod = trainer_jobs["proc"]["template"]["spec"]
@@ -230,6 +269,9 @@ class Mlperf2p4tRecipeTest(launcher_testing.LauncherTestCase):
         proxy["args"],
     )
     self.assertIn("--xla_tpu_scoped_vmem_limit_kib=65472", proxy["args"])
+    self.assertIn(
+        "--xla_tpu_aggressive_opt_barrier_removal=false", proxy["args"]
+    )
     self.assertNotIn(
         "--DANGEROUS_tpu_runtime_abi_verification_disabled=true", proxy["args"]
     )

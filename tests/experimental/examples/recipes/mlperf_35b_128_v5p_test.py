@@ -55,6 +55,28 @@ class Mlperf35bRecipeTest(launcher_testing.LauncherTestCase):
         "--xla_tpu_scoped_vmem_limit_kib=65536",
         cfg["cluster_config"]["roles"]["trainer"]["env"]["LIBTPU_INIT_ARGS"],
     )
+    self.assertEqual(
+        cfg["rl_training_config"]["max_seq_tokens_per_device"], 65536
+    )
+    self.assertEqual(cfg["dist_training_config"]["pack_pad_position"], "start")
+    mt_extra = cfg["dist_training_config"]["maxtext_extra_config"]
+    self.assertNotIn("use_gdn_kernel", mt_extra)
+    self.assertNotIn("gdn_conv", mt_extra)
+    self.assertNotIn("use_tokamax_gdn", mt_extra)
+    self.assertNotIn("gdn_out_proj_token_minor", mt_extra)
+    self.assertNotIn("gdn_gated_norm_layout", mt_extra)
+    self.assertEqual(mt_extra["decoder_layer_input"], "device")
+    self.assertTrue(mt_extra["moe_exclude_padding_from_routing"])
+    self.assertEqual(mt_extra["moe_fallback_topk_capacity"], 128)
+    self.assertTrue(mt_extra["moe_unsliced_prefused_wi"])
+    self.assertTrue(
+        mt_extra["context_parallel_attention_load_balance_hoist_ids"]
+    )
+    self.assertEqual(
+        mt_extra["context_parallel_attention_load_balance_order"],
+        "dual_chunk_swap_local_self",
+    )
+    self.assertTrue(mt_extra["query_proj_kernel_gather_once"])
     self.assertIn("ORCHESTRATOR_ID=testuser-orch", run.stdout)
 
     jobsets = {}
@@ -104,6 +126,19 @@ class Mlperf35bRecipeTest(launcher_testing.LauncherTestCase):
     self.assertIn(
         {"name": threshold, "value": "16777216"},
         main["env"],
+    )
+
+  def test_overrides_max_seq_tokens_per_device(self):
+    run = self.dry_run(
+        str(_RECIPE),
+        "cluster_config.k8s.tunix_image=test-image",
+        "actor_model_config.model_path=gs://test-bucket/ckpt",
+        "data_config.dataset_path=gs://test-bucket/data",
+        "rl_training_config.max_seq_tokens_per_device=32768",
+    )
+    cfg = run.resolve().config
+    self.assertEqual(
+        cfg["rl_training_config"]["max_seq_tokens_per_device"], 32768
     )
 
   def test_stop(self):
