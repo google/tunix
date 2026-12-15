@@ -532,6 +532,103 @@ class GRPOLossParityTest(parameterized.TestCase):
     )
     torch.testing.assert_close(out_i32, out_i64)
 
+  def test_compact_left_padded_batch_np_tombstone_and_validation(self):
+    pad_id = 0
+    prompt_ids = np.array([[0, 10, 11], [0, 0, 0], [0, 0, 20]], dtype=np.int32)
+    prompt_mask = np.array([[0, 1, 1], [0, 0, 0], [0, 0, 1]], dtype=np.int32)
+    completion_ids = np.array(
+        [[30, 31, 2], [0, 0, 0], [40, 2, 0]], dtype=np.int32
+    )
+    completion_mask = np.array(
+        [[1, 1, 1], [0, 0, 0], [1, 1, 0]], dtype=np.int32
+    )
+
+    compact_tokens, _, prompt_lens = grpo_loss.compact_left_padded_batch_np(
+        prompt_ids=prompt_ids,
+        prompt_mask=prompt_mask,
+        completion_ids=completion_ids,
+        pad_id=pad_id,
+        total_length=8,
+        completion_mask=completion_mask,
+    )
+    np.testing.assert_array_equal(prompt_lens, [2, 1, 1])
+    np.testing.assert_array_equal(compact_tokens[1], [0] * 8)
+
+    logits = torch.randn(3, 8, 5)
+    extracted = grpo_loss.extract_completion_logits(
+        logits=logits,
+        prompt_lens=torch.from_numpy(prompt_lens),
+        completion_width=3,
+    )
+    torch.testing.assert_close(extracted[1], logits[1, 0:3])
+
+    # Non-zero pad_id keeps tombstone slot 0 at pad_id instead of completion[0].
+    nz_pad_id = 7
+    nz_completion_ids = np.array(
+        [[30, 31, 2], [55, 56, 57], [40, 2, 7]], dtype=np.int32
+    )
+    nz_tokens, _, nz_prompt_lens = grpo_loss.compact_left_padded_batch_np(
+        prompt_ids=prompt_ids,
+        prompt_mask=prompt_mask,
+        completion_ids=nz_completion_ids,
+        pad_id=nz_pad_id,
+        total_length=8,
+        completion_mask=completion_mask,
+    )
+    np.testing.assert_array_equal(nz_prompt_lens, [2, 1, 1])
+    self.assertEqual(nz_tokens[1, 0], nz_pad_id)
+    np.testing.assert_array_equal(nz_tokens[1, 1:4], [55, 56, 57])
+    np.testing.assert_array_equal(nz_tokens[1, 4:], [nz_pad_id] * 4)
+
+    # Zero-width prompts clamp prompt_width to 1 and reject undersized totals.
+    empty_p = np.zeros((2, 0), dtype=np.int32)
+    empty_pm = np.zeros((2, 0), dtype=np.int32)
+    comp_zw = np.full((2, 3), 9, dtype=np.int32)
+    comp_zw_mask = np.zeros((2, 3), dtype=np.int32)
+    zw_tokens, _, zw_prompt_lens = grpo_loss.compact_left_padded_batch_np(
+        prompt_ids=empty_p,
+        prompt_mask=empty_pm,
+        completion_ids=comp_zw,
+        pad_id=nz_pad_id,
+        total_length=None,
+        completion_mask=comp_zw_mask,
+    )
+    np.testing.assert_array_equal(zw_prompt_lens, [1, 1])
+    self.assertEqual(zw_tokens.shape, (2, 4))
+    np.testing.assert_array_equal(zw_tokens[:, 0], [nz_pad_id, nz_pad_id])
+    np.testing.assert_array_equal(zw_tokens[:, 1:], comp_zw)
+
+    with self.assertRaisesRegex(ValueError, "exceeds total_length"):
+      grpo_loss.compact_left_padded_batch_np(
+          prompt_ids=empty_p,
+          prompt_mask=empty_pm,
+          completion_ids=comp_zw,
+          pad_id=nz_pad_id,
+          total_length=3,
+          completion_mask=comp_zw_mask,
+      )
+
+    # Active row with empty prompt (non-zero completion_mask) must fail.
+    bad_comp_mask = np.array([[1, 1, 1], [1, 0, 0], [1, 1, 0]], dtype=np.int32)
+    with self.assertRaisesRegex(ValueError, "prompt_len <= 0"):
+      grpo_loss.compact_left_padded_batch_np(
+          prompt_ids=prompt_ids,
+          prompt_mask=prompt_mask,
+          completion_ids=completion_ids,
+          pad_id=pad_id,
+          completion_mask=bad_comp_mask,
+      )
+
+    # completion_mask=None rejects any empty prompt.
+    with self.assertRaisesRegex(ValueError, "prompt_len <= 0"):
+      grpo_loss.compact_left_padded_batch_np(
+          prompt_ids=prompt_ids,
+          prompt_mask=prompt_mask,
+          completion_ids=completion_ids,
+          pad_id=pad_id,
+          completion_mask=None,
+      )
+
 
 if __name__ == "__main__":
   absltest.main()
