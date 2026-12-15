@@ -36,7 +36,6 @@ from tunix.common import configs as common_configs
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.common import packing
-from tunix.rl.infra.worker import otel_metrics
 
 T = TypeVar("T")
 
@@ -122,8 +121,8 @@ class PaddingStats:
   def telemetry_metadata(self) -> dict[str, int]:
     """Returns token counts for TrainerWorker OTel."""
     return {
-        otel_metrics.VALID_TOKENS_METADATA_KEY: self.valid_tokens,
-        otel_metrics.CAPACITY_TOKENS_METADATA_KEY: self.capacity_tokens,
+        datatypes.VALID_TOKENS_METADATA_KEY: self.valid_tokens,
+        datatypes.CAPACITY_TOKENS_METADATA_KEY: self.capacity_tokens,
     }
 
 

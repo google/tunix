@@ -49,12 +49,6 @@ try:
 except ImportError:
   otel_api = None
 
-# Metadata keys stamped by `BatchAssembler` onto `RLTrainerPayload.metadata`
-# (and forwarded into `TrainRequest.metadata` by `DistributedRLEngine`) for
-# `TrainerWorker` OpenTelemetry metrics.
-VALID_TOKENS_METADATA_KEY = "valid_tokens"
-CAPACITY_TOKENS_METADATA_KEY = "capacity_tokens"
-
 # Clock seam for deterministic unit tests without patching global `time` hooks.
 perf_counter_s: Callable[[], float] = time.perf_counter
 
@@ -180,10 +174,11 @@ def extract_payload_tokens(
     payload: The trainer microbatch payload passed to `TrainerWorker.fwd_bwd`.
 
   Returns:
-    `(valid_tokens, padded_tokens)` when both `VALID_TOKENS_METADATA_KEY` and
-    `CAPACITY_TOKENS_METADATA_KEY` are present on `RLTrainerPayload.metadata`,
-    or `None` when the payload is not an `RLTrainerPayload` or carries neither
-    key.
+    `(valid_tokens, padded_tokens)` when both
+    `datatypes.VALID_TOKENS_METADATA_KEY` and
+    `datatypes.CAPACITY_TOKENS_METADATA_KEY` are present on
+    `RLTrainerPayload.metadata`, or `None` when the payload is not an
+    `RLTrainerPayload` or carries neither key.
 
   Raises:
     TypeError: If `payload.metadata` is not a `Mapping` or either token count is
@@ -198,15 +193,15 @@ def extract_payload_tokens(
         "RLTrainerPayload.metadata must be a Mapping, got"
         f" {type(payload.metadata).__name__}."
     )
-  raw_valid = payload.metadata.get(VALID_TOKENS_METADATA_KEY)
-  raw_capacity = payload.metadata.get(CAPACITY_TOKENS_METADATA_KEY)
+  raw_valid = payload.metadata.get(datatypes.VALID_TOKENS_METADATA_KEY)
+  raw_capacity = payload.metadata.get(datatypes.CAPACITY_TOKENS_METADATA_KEY)
   if raw_valid is None and raw_capacity is None:
     return None
   if raw_valid is None or raw_capacity is None:
     raise ValueError(
         "payload.metadata must set both"
-        f" {VALID_TOKENS_METADATA_KEY!r} and"
-        f" {CAPACITY_TOKENS_METADATA_KEY!r} together, got"
+        f" {datatypes.VALID_TOKENS_METADATA_KEY!r} and"
+        f" {datatypes.CAPACITY_TOKENS_METADATA_KEY!r} together, got"
         f" valid_tokens={raw_valid!r}, capacity_tokens={raw_capacity!r}."
     )
   if (
@@ -216,9 +211,10 @@ def extract_payload_tokens(
       or not isinstance(raw_capacity, (int, np.integer))
   ):
     raise TypeError(
-        f"{VALID_TOKENS_METADATA_KEY!r} and {CAPACITY_TOKENS_METADATA_KEY!r} in"
-        " payload.metadata must be integers, got"
-        f" valid_tokens={raw_valid!r}, capacity_tokens={raw_capacity!r}."
+        f"{datatypes.VALID_TOKENS_METADATA_KEY!r} and"
+        f" {datatypes.CAPACITY_TOKENS_METADATA_KEY!r} in payload.metadata must"
+        f" be integers, got valid_tokens={raw_valid!r},"
+        f" capacity_tokens={raw_capacity!r}."
     )
   valid_tokens = int(raw_valid)
   capacity_tokens = int(raw_capacity)

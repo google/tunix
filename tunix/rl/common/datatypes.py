@@ -673,6 +673,13 @@ class SFTTrainerPayload(TrainerPayload):
   segment_positions: np.ndarray | None = None
 
 
+# Metadata keys stamped by `BatchAssembler` onto `RLTrainerPayload.metadata`
+# (and forwarded into `TrainRequest.metadata` by `DistributedRLEngine`) for
+# `TrainerWorker` OpenTelemetry metrics.
+VALID_TOKENS_METADATA_KEY = "valid_tokens"
+CAPACITY_TOKENS_METADATA_KEY = "capacity_tokens"
+
+
 # TODO(tunix-dev): Introduce PPOTrainerPayload to replace generic
 # RLTrainerPayload when PPO specific fields are needed.
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -724,7 +731,9 @@ class RLTrainerPayload(TrainerPayload):
       rows (static field, see `STATIC_FIELD_METADATA`).
     sampler_agreement_applied: Whether the orchestrator already scored the batch
       against the trainer (static field).
-    metadata: Extra payload metadata dictionary (static field).
+    metadata: Extra payload metadata dictionary (static field). `BatchAssembler`
+      stamps `VALID_TOKENS_METADATA_KEY` and `CAPACITY_TOKENS_METADATA_KEY` here
+      for trainer token telemetry.
   """
 
   prompt_ids: np.ndarray
