@@ -446,6 +446,7 @@ def setup_metrics(
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.resources import Resource
     from tunix.rl.common import lineage_otel
+    from tunix.rl.common import otel_metrics as rl_otel_metrics
     # pylint: enable=g-import-not-at-top
   except ImportError as exc:
     _logger.warning(
@@ -543,6 +544,8 @@ def setup_metrics(
       lineage_otel.install(active_log)
     active_meter = otel_metrics.get_meter_provider()
     metrics_active = isinstance(active_meter, MeterProvider)
+    if metrics_active:
+      rl_otel_metrics.register_trajectory_store_telemetry()
     if not (metrics_active or logs_active):
       return False
     _installed_pid = current_pid

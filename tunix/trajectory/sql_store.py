@@ -1,5 +1,7 @@
 """SQL-backed implementation for Trajectory Store."""
 
+from __future__ import annotations
+
 import collections
 from collections.abc import Callable, Collection, Mapping, Sequence
 import datetime
@@ -14,6 +16,7 @@ from tunix.trajectory import async_writer
 from tunix.trajectory import base_store as store
 from tunix.trajectory import db_engine
 from tunix.trajectory import schema
+from tunix.trajectory import telemetry as telemetry_lib
 from tunix.trajectory import trajectory as trajectory_lib
 
 MetadataT = TypeVar("MetadataT", bound=trajectory_lib.TrajectoryMetadata)
@@ -150,6 +153,8 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
       batching: async_writer.BatchConfig | None = None,
       copy_step: bool = False,
       exclude_step_arrays: Collection[str] = (),
+      backend: str = "sql",
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ):
     """Initializes _AsyncSqlWriter without starting the background worker.
 
@@ -162,8 +167,10 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
         multi-row SQL transactions.
       copy_step: If True, deep copies step objects before enqueuing. Defaults to
         False (zero-copy step handover) to avoid synchronous GIL contention.
-      exclude_step_arrays: Step array fields dropped before queueing step
-        writes (see `AsyncWriter`).
+      exclude_step_arrays: Step array fields dropped before queueing step writes
+        (see `AsyncWriter`).
+      backend: Backend label forwarded to the telemetry factory.
+      telemetry: Optional explicit `StoreTelemetry` adapter.
 
     Raises:
       ValueError: If the engine uses an unsupported database dialect, or if
@@ -175,6 +182,8 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
         batching=batching,
         copy_step=copy_step,
         exclude_step_arrays=exclude_step_arrays,
+        backend=backend,
+        telemetry=telemetry,
     )
     if max_cached_trajectories < 0:
       raise ValueError("max_cached_trajectories must be non-negative.")
@@ -716,6 +725,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       batching: async_writer.BatchConfig | None = None,
       copy_step: bool = False,
       exclude_step_arrays: Collection[str] = (),
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ) -> None:
     """Initializes SqlTrajectoryStore.
 
@@ -738,9 +748,11 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       exclude_step_arrays: Heavy step array fields to drop before steps are
         queued and written, e.g. `("assistant_tokens", "logprobs")` for
         observability-only runs. Names must be declared in
-        `EXCLUDABLE_ARRAY_FIELDS` by the step classes of the bound metadata
-        type (checked on the first write, or at startup via a schema-bound
+        `EXCLUDABLE_ARRAY_FIELDS` by the step classes of the bound metadata type
+        (checked on the first write, or at startup via a schema-bound
         `from_config`). Defaults to keeping all arrays.
+      telemetry: Optional `StoreTelemetry` adapter; when None, uses the
+        process-wide factory registered via `telemetry.set_telemetry_factory`.
 
     Raises:
       ValueError: If `run_id` or `db_url` is empty, None, or whitespace, or if
@@ -761,6 +773,8 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
           batching=batching,
           copy_step=copy_step,
           exclude_step_arrays=exclude_step_arrays,
+          backend=self.BACKEND,
+          telemetry=telemetry,
       )
     except Exception:
       self._engine_handle.release()
@@ -899,6 +913,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
     """Returns the configured run identifier."""
     return self._run_id
 
+  @telemetry_lib.timed_store_call("enqueue")
   def add_step(
       self,
       step: trajectory_lib.Step,
@@ -932,6 +947,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
         run_id=self._run_id, metadata=metadata, step=step
     )
 
+  @telemetry_lib.timed_store_call("enqueue")
   def update_metadata(
       self,
       metadata: MetadataT,
@@ -961,6 +977,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
         run_id=self._run_id, metadata=metadata, step=None
     )
 
+  @telemetry_lib.timed_store_call("enqueue")
   def update_metrics(
       self,
       trajectory_id: str,
@@ -1015,6 +1032,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
     finally:
       self._engine_handle.release()
 
+  @telemetry_lib.timed_store_call("read")
   def get_trajectories_metadata(
       self,
       trajectory_ids: Sequence[str] | None = None,
@@ -1085,6 +1103,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       ordered_metadata[trajectory_id] = metadata_by_trajectory_id[trajectory_id]
     return ordered_metadata
 
+  @telemetry_lib.timed_store_call("read")
   def get_trajectories(
       self,
       trajectory_ids: Sequence[str],
@@ -1172,6 +1191,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
 
     return trajectories
 
+  @telemetry_lib.timed_store_call("read")
   def get_trajectories_metrics(
       self, trajectory_ids: Sequence[str] | None = None
   ) -> dict[str, trajectory_lib.TrajectoryMetrics]:

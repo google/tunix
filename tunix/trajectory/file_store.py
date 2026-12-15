@@ -22,6 +22,7 @@ from etils.epath import gpath as epath_gpath
 import pydantic
 from tunix.trajectory import async_writer
 from tunix.trajectory import base_store as store
+from tunix.trajectory import telemetry as telemetry_lib
 from tunix.trajectory import trajectory as trajectory_lib
 
 MetadataT = TypeVar("MetadataT", bound=trajectory_lib.TrajectoryMetadata)
@@ -576,6 +577,8 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
       batching: async_writer.BatchConfig | None = None,
       copy_step: bool = False,
       exclude_step_arrays: Collection[str] = (),
+      backend: str = "file",
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ):
     """Initializes _AsyncFileWriter without starting the background worker.
 
@@ -584,11 +587,15 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
       copy_step: If True, deep copies step objects before enqueuing.
       exclude_step_arrays: Step array fields dropped before queueing step writes
         (see `AsyncWriter`).
+      backend: Backend label forwarded to the telemetry factory.
+      telemetry: Optional explicit `StoreTelemetry` adapter.
     """
     super().__init__(
         batching=batching,
         copy_step=copy_step,
         exclude_step_arrays=exclude_step_arrays,
+        backend=backend,
+        telemetry=telemetry,
     )
     self._write_executor: futures.ThreadPoolExecutor | None = None
     # Protects worker caches during parallel batch writes; never held on I/O.
@@ -805,6 +812,7 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
         self._write_single_task(task)
       except Exception as replay_exc:  # pylint: disable=broad-exception-caught
         replay_exc.__context__ = None
+        self._record_batch_write_errors((task,))
         self._safe_log_task_error(task)
         if self._should_batch_on_error(replay_exc):
           had_batchable_error = True
@@ -825,6 +833,7 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
       return False
     except Exception as exc:  # pylint: disable=broad-exception-caught
       if self._should_batch_on_error(exc):
+        self._record_batch_write_errors(trajectory_tasks)
         logging.exception(
             "%s failed to write trajectory batch (trajectory_id=%s) to %s.",
             self._thread_name,
@@ -980,6 +989,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
       batching: async_writer.BatchConfig | None = None,
       copy_step: bool = False,
       exclude_step_arrays: Collection[str] = (),
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ) -> None:
     """Initializes FileTrajectoryStore.
 
@@ -1001,6 +1011,8 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         `EXCLUDABLE_ARRAY_FIELDS` by the step classes of the bound metadata type
         (checked on the first write, or at startup via a schema-bound
         `from_config`). Defaults to keeping all arrays.
+      telemetry: Optional `StoreTelemetry` adapter; when None, uses the
+        process-wide factory registered via `telemetry.set_telemetry_factory`.
 
     Raises:
       ValueError: If root_dir is empty, or if run_id is given but cannot be
@@ -1027,6 +1039,8 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         batching=batching,
         copy_step=copy_step,
         exclude_step_arrays=exclude_step_arrays,
+        backend=self.BACKEND,
+        telemetry=telemetry,
     )
 
   @property
@@ -1209,6 +1223,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
       # so that no reader thread outlives the call.
       executor.shutdown(cancel_futures=True)
 
+  @telemetry_lib.timed_store_call("read")
   def get_trajectories_metadata(
       self,
       trajectory_ids: Sequence[str] | None = None,
@@ -1274,6 +1289,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
       return None
     raise store.TrajectoryMetadataNotFoundError(traj_id)
 
+  @telemetry_lib.timed_store_call("read")
   def get_trajectories_metrics(
       self, trajectory_ids: Sequence[str] | None = None
   ) -> dict[str, trajectory_lib.TrajectoryMetrics]:
@@ -1312,6 +1328,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         )
     return metrics_by_id
 
+  @telemetry_lib.timed_store_call("read")
   def get_trajectories(
       self,
       trajectory_ids: Sequence[str],
@@ -1515,6 +1532,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
     """
     self.update_metadata(metadata, step=step)
 
+  @telemetry_lib.timed_store_call("enqueue")
   def update_metadata(
       self,
       metadata: MetadataT,
@@ -1551,6 +1569,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         step=step,
     )
 
+  @telemetry_lib.timed_store_call("enqueue")
   def update_metrics(
       self,
       trajectory_id: str,

@@ -168,6 +168,87 @@ class OtelDashboardTest(absltest.TestCase):
     self.assertEqual(events_agg["crossSeriesReducer"], "REDUCE_SUM")
     self.assertEqual(events_agg["groupByFields"], ["metric.label.event"])
 
+  def test_traj_store_charts_render_expected_aggregations(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_ts"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+    for title, plot_type, aligner, reducer, group_by in (
+        (
+            "tunix.traj_store.caller_stall_sec (p50)",
+            "LINE",
+            "ALIGN_DELTA",
+            "REDUCE_PERCENTILE_50",
+            [
+                "metric.label.tunix_role",
+                "metric.label.backend",
+                "metric.label.op",
+            ],
+        ),
+        (
+            "tunix.traj_store.caller_stall_sec (p99)",
+            "LINE",
+            "ALIGN_DELTA",
+            "REDUCE_PERCENTILE_99",
+            [
+                "metric.label.tunix_role",
+                "metric.label.backend",
+                "metric.label.op",
+            ],
+        ),
+        (
+            "tunix.traj_store.write_sec (p50)",
+            "LINE",
+            "ALIGN_DELTA",
+            "REDUCE_PERCENTILE_50",
+            ["metric.label.backend"],
+        ),
+        (
+            "tunix.traj_store.write_sec (p99)",
+            "LINE",
+            "ALIGN_DELTA",
+            "REDUCE_PERCENTILE_99",
+            ["metric.label.backend"],
+        ),
+        (
+            "tunix.traj_store.queue_depth",
+            "LINE",
+            "ALIGN_MAX",
+            "REDUCE_MAX",
+            ["metric.label.backend"],
+        ),
+        (
+            "tunix.traj_store.lost_tasks_total",
+            "STACKED_BAR",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            ["metric.label.backend", "metric.label.reason"],
+        ),
+        (
+            "tunix.traj_store.tasks_written_total",
+            "LINE",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            ["metric.label.backend"],
+        ),
+        (
+            "tunix.traj_store.bytes_written_total",
+            "STACKED_AREA",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            ["metric.label.backend", "metric.label.record_type"],
+        ),
+    ):
+      with self.subTest(title=title):
+        widget = by_title[title]
+        self.assertEqual(
+            widget["xyChart"]["dataSets"][0]["plotType"], plot_type
+        )
+        agg = _queries(widget)[0]["aggregation"]
+        self.assertEqual(agg["perSeriesAligner"], aligner)
+        self.assertEqual(agg["crossSeriesReducer"], reducer)
+        self.assertEqual(agg["groupByFields"], group_by)
+
   def test_trainer_idle_charts_replace_starvation_histogram(self):
     for run_id, expected_group_by in (
         (None, [otel_dashboard.RUN_ID_LABEL, "metric.label.phase"]),

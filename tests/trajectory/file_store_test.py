@@ -2944,6 +2944,71 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self.assertEqual([s.step_id for s in traj.steps], [1, 2])
       self.assertEqual(traj.notes, meta.notes)
 
+  def test_telemetry_records_caller_stalls_write_latency_and_bytes(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    root_dir = self.create_tempdir().full_path
+    file_s = file_store.FileTrajectoryStore(
+        root_dir=root_dir,
+        run_id="run_otel",
+        telemetry=telemetry,
+    )
+    self.addCleanup(file_s.close)
+
+    step = trajectory_testing.make_step(step_id=1, message="数学 test payload")
+    file_s.add_step(step, trajectory_testing.METADATA_1)
+    file_s.update_metrics(
+        trajectory_testing.TRAJECTORY_ID_1,
+        trajectory_lib.TrajectoryMetrics(extra={"score": 1.0, "tag": "数学"}),
+    )
+    file_s.flush()
+    file_s.get_trajectories_metadata([trajectory_testing.TRAJECTORY_ID_1])
+    file_s.get_trajectories([trajectory_testing.TRAJECTORY_ID_1])
+    file_s.get_trajectories_metrics([trajectory_testing.TRAJECTORY_ID_1])
+    file_s.close()
+
+    self.assertEqual(telemetry.caller_ops["enqueue"], 2)
+    self.assertEqual(telemetry.caller_ops["flush"], 1)
+    self.assertEqual(telemetry.caller_ops["read"], 3)
+    self.assertEqual(telemetry.caller_ops["close"], 1)
+    self.assertGreaterEqual(telemetry.write_count, 1)
+    self.assertEqual(telemetry.tasks_written, 2)
+    self.assertGreater(telemetry.bytes_written["step"], 0)
+    self.assertGreater(telemetry.bytes_written["metrics"], 0)
+
+  def test_telemetry_lost_tasks_counts_batchable_and_replay_failures(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    # 1. Batchable error on 2-task trajectory batch counts all batch tasks.
+    writer = file_store._AsyncFileWriter(telemetry=telemetry)
+    self.addCleanup(writer.close)
+    traj_dir = epath.Path(self.create_tempdir().full_path) / "t1"
+    tasks = [
+        file_store._FileWriteTask(
+            traj_dir=traj_dir,
+            metadata=trajectory_testing.METADATA_1,
+            step=trajectory_testing.STEP_1_1,
+        ),
+        file_store._FileWriteTask(
+            traj_dir=traj_dir,
+            metadata=trajectory_testing.METADATA_1,
+            step=trajectory_testing.make_step(step_id=2),
+        ),
+    ]
+    batch = async_writer.group_tasks_by_trajectory(tasks)[0]
+    rate_limit_err = OSError("429 Too Many Requests")
+    setattr(rate_limit_err, "code", 429)
+    with mock.patch.object(writer, "_write_steps", side_effect=rate_limit_err):
+      self.assertTrue(writer._write_trajectory_batch(batch, tasks))
+
+    # 2. Non-batchable replay failure counts each failing task once.
+    with mock.patch.object(
+        writer, "_write_single_task", side_effect=ValueError("corrupt step")
+    ):
+      writer._replay_failed_tasks([tasks[0]], batch.trajectory_id)
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 2 + 1)
+
 
 class FileTrajectoryStoreMetadataClsTest(
     store_testing.PersistentTrajectoryStoreMetadataClsTestCase
