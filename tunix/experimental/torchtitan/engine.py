@@ -29,20 +29,30 @@ from etils import epath
 import numpy as np
 import safetensors.torch
 import torch
+import torch._dynamo
 import torch.distributed as dist
 from torch.distributed import checkpoint as dcp
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import _random as dtensor_random
 from torch.distributed.tensor import distribute_tensor
 from torch.distributed.tensor import DTensor
+from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.components.optimizer.utils import get_flat_optim_state_dict
 from torchtitan.components.optimizer.utils import init_optim_state
 from torchtitan.components.optimizer.utils import load_flat_optim_state_dict
-from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
+from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.distributed.utils import clip_grad_norm_ as titan_clip_grad_norm_
+from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel as simple_fsdp_data_parallel
+from torchtitan.experiments.graph_trainer.simple_fsdp import disable_active_parametrization
+from torchtitan.experiments.graph_trainer.simple_fsdp import MixedPrecisionPolicy
 from torchtitan.experiments.tpu import utils as tpu_utils
+from torchtitan.experiments.tpu import workarounds as tpu_workarounds
 from torchtitan.experiments.tpu.components import unflatten_shim
+from torchtitan.experiments.tpu.distributed import spmd_utils as tpu_spmd_utils
+from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import install_tpu_replicate_computation
+from torchtitan.experiments.tpu.tpu_job_config import SplashAttentionKernelConfig
 from torchtitan.models.common.decoder import Decoder
+from torchtitan.models.common.moe import MoE
 from tunix.experimental.torchtitan import grpo_loss
 from tunix.experimental.torchtitan import model_registry
 from tunix.rl.algo import algorithm_config
@@ -328,6 +338,18 @@ def compute_fused_linear_logps(
   return -ce[:num_tokens].reshape(batch_size, comp_width).to(torch.float32)
 
 
+def _retie_embeddings_if_needed(model: torch.nn.Module) -> None:
+  """Restores tok_embeddings <-> lm_head weight tying after sharding/init."""
+  if (
+      isinstance(model, Decoder)
+      and model.enable_weight_tying
+      and model.tok_embeddings is not None
+      and model.lm_head is not None
+  ):
+    with disable_active_parametrization():
+      model.tok_embeddings.weight = model.lm_head.weight
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class TorchTitanEngineConfig:
   """Configuration for TorchTitanEngine."""
@@ -355,6 +377,10 @@ class TorchTitanEngineConfig:
   device_type: str = "cpu"
   load_hf_weights: bool = True
   use_fused_ce: bool = True
+  remat_config: str = "none"
+  use_flash_attention: bool = False
+  flash_attention_block_size: int = 1024
+  enable_layer_compile: bool = False
 
 
 class TorchTitanEngine:
@@ -386,9 +412,44 @@ class TorchTitanEngine:
         "mixed_precision_param", config.mixed_precision_param
     )
 
+    remat_mode = (config.remat_config or "none").lower()
+    if remat_mode not in ("none", "decoder"):
+      raise ValueError(
+          "TorchTitanEngine supports remat_config in ('none', 'decoder', ''),"
+          f" got {config.remat_config!r}."
+      )
+    if config.use_flash_attention:
+      block_size = config.flash_attention_block_size
+      if (
+          isinstance(block_size, bool)
+          or not isinstance(block_size, int)
+          or block_size <= 0
+          or block_size % 128 != 0
+      ):
+        raise ValueError(
+            "TorchTitanEngine requires flash_attention_block_size to be a"
+            f" positive multiple of 128, got {block_size!r}."
+        )
+      if self.device.type != "tpu":
+        raise ValueError(
+            "Tokamax SplashAttention (use_flash_attention=True) is only"
+            f" supported on TPU devices, got device.type={self.device.type!r}."
+        )
+    if config.enable_layer_compile and self.device.type != "tpu":
+      raise ValueError(
+          "Per-layer torch.compile (enable_layer_compile=True) is only"
+          f" supported on TPU devices, got device.type={self.device.type!r}."
+      )
+
     is_sharded = dp_mesh is not None and dp_mesh.size() > 1
     self._is_sharded = is_sharded
 
+    if config.use_flash_attention:
+      effective_max_context_length = round_up_to_bucket(
+          config.max_context_length, config.flash_attention_block_size
+      )
+    else:
+      effective_max_context_length = config.max_context_length
     model_name, flavor = model_registry.resolve_model_name_and_flavor(
         config.model_name, config.flavor
     )
@@ -396,9 +457,19 @@ class TorchTitanEngine:
         model_name,
         flavor,
         attn_backend="sdpa",
-        max_context_length=config.max_context_length,
+        max_context_length=effective_max_context_length,
         hf_assets_path=config.hf_assets_path,
     )
+    if (
+        effective_max_context_length > 0
+        and effective_max_context_length > self.model_spec.max_context_length
+    ):
+      raise ValueError(
+          f"Effective max_context_length ({effective_max_context_length})"
+          " exceeds model_spec.max_context_length"
+          f" ({self.model_spec.max_context_length}) for"
+          f" {model_name}/{flavor}."
+      )
 
     if model is not None:
       self.model = model
@@ -410,32 +481,42 @@ class TorchTitanEngine:
         )
       else:
         self.state_dict_adapter = None
-      if is_sharded:
-        self._parallelize_model(self.model, dp_mesh, self.compute_dtype)
+      self.model = self._apply_model_transforms(
+          self.model, dp_mesh=dp_mesh, remat_mode=remat_mode
+      )
+      _retie_embeddings_if_needed(self.model)
     else:
       if is_sharded:
         with torch.device("meta"):
           built_model = self.model_spec.model.build()
         if not isinstance(built_model, Decoder):
           raise TypeError(
-              "Expected Decoder model for FSDP2 sharding, got"
+              "Expected Decoder model for SimpleFSDP sharding, got"
               f" {type(built_model)}"
           )
-        self.model = built_model
-        self._parallelize_model(self.model, dp_mesh, self.compute_dtype)
-        self.model.to_empty(device=self.device)
-        # TODO(b/498659628): Wire from actor_model_config.rng_seed once
-        # resolve_config supports it. Seeding DTensor RNG explicitly avoids
-        # multi-chip TPU broadcast deadlocks during lazy _rng_tracker creation.
-        if self.device.type == "tpu" and dp_mesh is not None:
-          dtensor_random.manual_seed(_DEFAULT_DTENSOR_RNG_SEED, dp_mesh)
-        with torch.no_grad():
-          self.model.init_states(buffer_device=self.device)
-        self.model.to(self.master_dtype)
+        self.model = self._apply_model_transforms(
+            built_model, dp_mesh=dp_mesh, remat_mode=remat_mode
+        )
+        with disable_active_parametrization():
+          self.model.to_empty(device=self.device)
+          # TODO(b/498659628): Wire from actor_model_config.rng_seed once
+          # resolve_config supports it. Seeding DTensor RNG explicitly avoids
+          # multi-chip TPU broadcast deadlocks during lazy _rng_tracker
+          # creation.
+          if self.device.type == "tpu" and dp_mesh is not None:
+            dtensor_random.manual_seed(_DEFAULT_DTENSOR_RNG_SEED, dp_mesh)
+          with torch.no_grad():
+            self.model.init_states(buffer_device=self.device)
+          self.model.to(self.master_dtype)
+        _retie_embeddings_if_needed(self.model)
       else:
         self.model = self.model_spec.model.build().to(
             device=self.device, dtype=self.master_dtype
         )
+        self.model = self._apply_model_transforms(
+            self.model, dp_mesh=dp_mesh, remat_mode=remat_mode
+        )
+        _retie_embeddings_if_needed(self.model)
 
       if self.model_spec.state_dict_adapter is not None:
         self.state_dict_adapter = self.model_spec.state_dict_adapter(
@@ -447,10 +528,13 @@ class TorchTitanEngine:
       if config.load_hf_weights and config.hf_assets_path:
         self.load_hf_weights_from_dir(config.hf_assets_path)
 
-    # Use named_parameters() so param_names is populated for FQN-keyed state
-    # dicts
+    # Use canonical FQN parameter names so FullAC wrapper prefixes do not leak
+    # into DCP optimizer state keys.
     self.optimizer = torch.optim.AdamW(
-        self.model.named_parameters(),
+        [
+            (canonical_fqn(name), param)
+            for name, param in self.model.named_parameters()
+        ],
         lr=config.learning_rate,
         betas=(config.beta1, config.beta2),
         eps=config.eps,
@@ -544,28 +628,81 @@ class TorchTitanEngine:
         and (not self._is_sharded or "SimpleFSDP" in type(lm_head).__name__)
     )
 
-  def _parallelize_model(
+  def _apply_model_transforms(
       self,
       model: torch.nn.Module,
-      dp_mesh: DeviceMesh,
-      param_dtype: torch.dtype,
-  ) -> None:
-    """Applies FSDP2 parallelization to decoder model."""
-    first_param = next(model.parameters(), None)
+      *,
+      dp_mesh: DeviceMesh | None,
+      remat_mode: str,
+  ) -> torch.nn.Module:
+    """Applies SplashAttention, SPMD-safe, FullAC, compile, and SimpleFSDP."""
     if (
-        first_param is not None
-        and not isinstance(first_param, DTensor)
-        and isinstance(model, Decoder)
-    ):
-      apply_fsdp_to_decoder(
-          model,
-          dp_mesh,
-          param_dtype=param_dtype,
-          reduce_dtype=torch.float32,
-          pp_enabled=False,
-          cpu_offload=False,
-          reshard_after_forward_policy="default",
+        remat_mode == "decoder" or self.config.enable_layer_compile
+    ) and not isinstance(model, Decoder):
+      raise TypeError(
+          "TorchTitanEngine requires a Decoder model when remat_config="
+          f"{self.config.remat_config!r} or"
+          f" enable_layer_compile={self.config.enable_layer_compile!r}, got"
+          f" {type(model).__name__}."
       )
+
+    if self.config.use_flash_attention:
+      b = self.config.flash_attention_block_size
+      sa_config = SplashAttentionKernelConfig(
+          use_tokamax_splash_attention_kernel=True,
+          sa_use_document_aware_block_skipping=False,
+          sa_block_q=b,
+          sa_block_kv=b,
+          sa_block_dkv=b,
+          sa_block_kv_compute=b,
+          sa_block_q_dkv=b,
+          sa_block_kv_dkv=b,
+          sa_block_kv_dkv_compute=b,
+          sa_block_q_dq=b,
+          sa_block_kv_dq=b,
+      )
+      tpu_workarounds.use_tokamax_splash_attention_patch(model, sa_config)
+
+    if self.config.enable_layer_compile and isinstance(model, Decoder):
+      tpu_workarounds.raise_dynamo_recompile_limits_for_num_layers(
+          len(model.layers)
+      )
+      for layer in model.layers.values():
+        if not any(isinstance(m, MoE) for m in layer.modules()):
+          tpu_spmd_utils.apply_spmd_safe(layer)
+
+    if remat_mode == "decoder" and isinstance(model, Decoder):
+      FullAC.Config().build().apply(model)
+
+    if self.config.enable_layer_compile and isinstance(model, Decoder):
+      torch._dynamo.config.capture_scalar_outputs = True  # pylint: disable=protected-access
+      torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = (  # pylint: disable=protected-access
+          True  # pyrefly: ignore[bad-assignment]
+      )
+      for layer in model.layers.values():
+        layer.compile(backend="tpu", fullgraph=True)
+
+    if dp_mesh is not None and dp_mesh.size() > 1:
+      first_param = next(model.parameters(), None)
+      if (
+          first_param is not None
+          and not isinstance(first_param, DTensor)
+          and isinstance(model, Decoder)
+      ):
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=self.compute_dtype,
+            reduce_dtype=torch.float32,
+        )
+        model = simple_fsdp_data_parallel(
+            model,
+            dp_mesh,
+            mode="fully_shard",
+            mp_policy=mp_policy,
+        )
+        if self.device.type == "tpu":
+          install_tpu_replicate_computation(model)
+
+    return model
 
   def load_hf_weights_from_dir(self, hf_dir: str) -> None:
     """Loads weights from HuggingFace .safetensors files in `hf_dir` into model."""
@@ -608,7 +745,8 @@ class TorchTitanEngine:
       # adds `merge_into_fused_parameters` (and the `w13` fusion) has landed.
       for mod_name, module in self.model.named_modules():
         if hasattr(module, "_merge_qkv_on_load"):
-          prefix = f"{mod_name}." if mod_name else ""
+          canon_mod = canonical_fqn(mod_name)
+          prefix = f"{canon_mod}." if canon_mod else ""
           module._merge_qkv_on_load(module, titan_sd, prefix)  # pylint: disable=protected-access
 
     if getattr(self.model, "enable_weight_tying", False):
@@ -623,7 +761,9 @@ class TorchTitanEngine:
       ):
         titan_sd["lm_head.weight"] = titan_sd["tok_embeddings.weight"]
 
-    named_params = dict(self.model.named_parameters())
+    named_params = {
+        canonical_fqn(k): p for k, p in self.model.named_parameters()
+    }
     missing = set(named_params.keys()) - set(titan_sd.keys())
     if missing:
       raise KeyError(
@@ -701,14 +841,22 @@ class TorchTitanEngine:
 
   def _bucket_lengths(
       self, prompt_len: int, completion_len: int
-  ) -> tuple[int, int | None]:
+  ) -> tuple[int, int]:
     """Returns `(completion_pad, total_length)` for static sequence bucketing."""
     bucket_size = self.config.seq_bucket_size
-    if bucket_size <= 0:
-      return 0, None
-    p_bucket = round_up_to_bucket(max(prompt_len, 1), bucket_size)
-    c_bucket = round_up_to_bucket(completion_len, bucket_size)
-    return c_bucket - completion_len, p_bucket + c_bucket
+    if bucket_size > 0:
+      p_bucket = round_up_to_bucket(max(prompt_len, 1), bucket_size)
+      c_bucket = round_up_to_bucket(completion_len, bucket_size)
+      c_pad = c_bucket - completion_len
+      total_length = p_bucket + c_bucket
+    else:
+      c_pad = 0
+      total_length = max(prompt_len, 1) + completion_len
+    if self.config.use_flash_attention:
+      total_length = round_up_to_bucket(
+          total_length, self.config.flash_attention_block_size
+      )
+    return c_pad, total_length
 
   def _compute_completion_logps(
       self,
@@ -853,7 +1001,10 @@ class TorchTitanEngine:
         if self.algo_config.temperature is None
         else float(self.algo_config.temperature)
     )
-    with self._tpu_pallas_mesh_ctx():
+    with (
+        self._tpu_pallas_mesh_ctx(),
+        unflatten_shim.set_unflatten_seq_len(total_length),
+    ):
       per_token_logps, token_entropy = self._compute_completion_logps(
           prompt_ids=prompt_ids,
           prompt_mask=prompt_mask,

@@ -19,6 +19,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import functools
+import gc
 import json
 import math
 import os
@@ -41,9 +42,17 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import _random as dtensor_random
 from torch.distributed.tensor import DTensor
 import torch.multiprocessing as mp
+from torchtitan.components.optimizer.utils import get_flat_optim_state_dict
+from torchtitan.distributed.activation_checkpoint import FullAC
+from torchtitan.experiments.graph_trainer import simple_fsdp
 from torchtitan.experiments.tpu import qwen3 as tpu_qwen3
 from torchtitan.experiments.tpu import utils as tpu_utils
+from torchtitan.experiments.tpu import workarounds as tpu_workarounds
+from torchtitan.experiments.tpu.components import unflatten_shim
+from torchtitan.experiments.tpu.distributed import spmd_utils as tpu_spmd_utils
+from torchtitan.experiments.tpu.tpu_job_config import SplashAttentionKernelConfig
 from torchtitan.models.common.decoder import Decoder
+from torchtitan.models.common.moe import MoE
 from torchtitan.models.qwen3.state_dict_adapter import Qwen3StateDictAdapter
 from tunix.experimental.torchtitan import engine as engine_lib
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
@@ -950,6 +959,336 @@ def _run_fused_is_tombstone_worker_process(
     shared_result["logps_ref"] = ref_logps
   else:
     run_follower_loop(engine, control_pg, dp_pg, rank)
+
+  dist.destroy_process_group()
+
+
+def _create_qwen3_hf_dir(hf_dir: str, *, tie_word_embeddings: bool) -> None:
+  """Writes a deterministic Qwen3 debugmodel safetensors + config.json."""
+  model_spec = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
+  model_spec.model.enable_weight_tying = tie_word_embeddings
+  dummy_model = model_spec.model.build().to(torch.float32)
+  torch.manual_seed(42)
+  with torch.no_grad():
+    for p in dummy_model.parameters():
+      p.data.normal_(0.0, 0.02)
+  adapter = Qwen3StateDictAdapter(model_spec.model, None)
+  hf_sd = adapter.to_hf(dummy_model.state_dict())
+  safetensors.torch.save_file(hf_sd, os.path.join(hf_dir, "model.safetensors"))
+  with open(os.path.join(hf_dir, "config.json"), "w") as f:
+    json.dump({"tie_word_embeddings": tie_word_embeddings}, f)
+
+
+def _snapshot_flat_opt(optim: torch.optim.Optimizer) -> dict[str, Any]:
+  snap: dict[str, Any] = {}
+  for k, v in get_flat_optim_state_dict(optim).items():
+    if isinstance(v, DTensor):
+      snap[k] = v.full_tensor().cpu().clone()
+    elif isinstance(v, torch.Tensor):
+      snap[k] = v.cpu().clone()
+    else:
+      snap[k] = v
+  return snap
+
+
+def _flat_opt_equal(lhs: dict[str, Any], rhs: dict[str, Any]) -> bool:
+  if set(lhs.keys()) != set(rhs.keys()):
+    return False
+  for k, lv in lhs.items():
+    rv = rhs[k]
+    if isinstance(lv, torch.Tensor):
+      if not isinstance(rv, torch.Tensor) or not torch.equal(lv, rv):
+        return False
+    elif lv != rv:
+      return False
+  return True
+
+
+def _run_simple_fsdp_full_ac_worker_process(
+    rank: int,
+    world_size: int,
+    master_port: int,
+    cases: list[tuple[bool, str, str]],
+    shared_result: dict[str, Any],
+):
+  torch.set_num_threads(1)
+  os.environ["MASTER_ADDR"] = "127.0.0.1"
+  os.environ["MASTER_PORT"] = str(master_port)
+  os.environ["RANK"] = str(rank)
+  os.environ["WORLD_SIZE"] = str(world_size)
+
+  dist.init_process_group(
+      backend="gloo",
+      rank=rank,
+      world_size=world_size,
+  )
+
+  dp_mesh = init_device_mesh(
+      "cpu",
+      (world_size,),
+      mesh_dim_names=("fsdp",),
+  )
+  raw_control_pg = dist.new_group(ranks=list(range(world_size)), backend="gloo")
+  assert isinstance(raw_control_pg, dist.ProcessGroup)
+  control_pg = cast(dist.ProcessGroup, raw_control_pg)
+  dp_pg = dp_mesh.get_group()
+
+  algo_cfg = algorithm_config.GRPOConfig(
+      loss_algo="grpo",
+      loss_agg_mode="sequence-mean-token-mean",
+      epsilon=0.2,
+  )
+
+  for tie_word_embeddings, hf_dir, ckpt_dir in cases:
+    case_res: dict[str, Any] = {}
+    cfg_ac = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=hf_dir,
+        dtype="float32",
+        mixed_precision_param="bfloat16",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+        remat_config="decoder",
+    )
+    engine = TorchTitanEngine(
+        config=cfg_ac,
+        dp_mesh=dp_mesh,
+        device=torch.device("cpu"),
+    )
+
+    assert isinstance(engine.model, Decoder)
+    assert engine.model.tok_embeddings is not None
+    assert engine.model.lm_head is not None
+    # state_dict() triggers FusedQKVLinear._split_qkv_on_save DTensor
+    # redistribution, so all ranks must invoke it together.
+    sd_keys = list(engine.model.state_dict().keys())
+
+    if rank == 0:
+      case_res["has_checkpoint_wrapper"] = any(
+          "_checkpoint_wrapped_module" in k
+          for k, _ in engine.model.named_parameters()
+      )
+      case_res["opt_param_names_canonical"] = all(
+          "_checkpoint_wrapped_module" not in n
+          for n in engine.optimizer.param_groups[0]["param_names"]
+      )
+      case_res["state_dict_keys_canonical"] = all(
+          "_checkpoint_wrapped_module" not in k for k in sd_keys
+      )
+      case_res["lm_head_cls"] = type(engine.model.lm_head).__name__
+      case_res["is_tied"] = (
+          engine.model.tok_embeddings._parameters["weight"]
+          is engine.model.lm_head._parameters["weight"]
+      )
+      orig_device = engine.device
+      engine.device = cast(
+          torch.device, mock.Mock(spec=torch.device, type="tpu")
+      )
+      case_res["fused_ce_on_tpu_simple_fsdp"] = engine._should_use_fused_ce()
+      engine.device = orig_device
+
+      ref_cfg = dataclasses.replace(cfg_ac, remat_config="none")
+      ref_engine = TorchTitanEngine(
+          config=ref_cfg,
+          dp_mesh=None,
+          device=torch.device("cpu"),
+      )
+      worker = TorchTitanTrainerWorker(
+          engine=engine,
+          control_pg=control_pg,
+          dp_pg=dp_pg,
+          worker_id="trainer_0",
+      )
+      worker.initialize()
+      worker.configure(algo_cfg, loss_fn="grpo", pad_id=0, eos_id=2)
+      ref_engine.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+
+      payload1 = _make_payload(1)
+      payload2 = _make_payload(2)
+      worker.fwd_bwd(datatypes.TrainRequest(request_id="ac1", payload=payload1))
+      worker.fwd_bwd(datatypes.TrainRequest(request_id="ac2", payload=payload2))
+      ref_engine.fwd_bwd(payload1)
+      ref_engine.fwd_bwd(payload2)
+
+      step, metrics = worker.update()
+      _, ref_metrics = ref_engine.update()
+      hf_weights = worker.prepare_weight_sync()
+      worker.release_weight_sync()
+      ref_hf_sd = ref_engine.export_hf_state_dict(is_rank_zero=True)
+      worker.stop(abort=False)
+      del ref_engine, worker
+      gc.collect()
+
+      case_res["step"] = step
+      case_res["metrics"] = metrics
+      case_res["ref_metrics"] = ref_metrics
+      case_res["hf_keys"] = sorted(hf_weights.keys())
+      case_res["ref_hf_keys"] = sorted(ref_hf_sd.keys())
+      case_res["weights_match"] = all(
+          np.array_equal(
+              hf_weights[k].buffer,
+              (
+                  ref_hf_sd[k].view(torch.uint16).numpy()
+                  if ref_hf_sd[k].dtype == torch.bfloat16
+                  else ref_hf_sd[k].numpy()
+              ),
+          )
+          for k in hf_weights
+      )
+      del hf_weights, ref_hf_sd
+    else:
+      run_follower_loop(engine, control_pg, dp_pg, rank)
+
+    # All ranks are synchronized again after stop(); verify DCP round-trip
+    # across both remat_config='decoder' and remat_config='none' engines,
+    # freeing each engine before constructing the next to stay within RAM.
+    lr_sched_sd = engine.save_dcp_checkpoint(ckpt_dir, process_group=control_pg)
+    dist.barrier(group=control_pg)
+
+    expected_opt_full = _snapshot_flat_opt(engine.optimizer)
+    expected_hf = engine.export_hf_state_dict(is_rank_zero=(rank == 0))
+
+    if rank != 0:
+      engine.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+    local_step2 = slice_payload_for_rank(_make_payload(3), rank, world_size)
+    engine.fwd_bwd(local_step2)
+    _, m_orig_step2 = engine.update(dp_group=dp_pg)
+    del engine
+    gc.collect()
+
+    reloaded_ac = TorchTitanEngine(
+        config=dataclasses.replace(cfg_ac, load_hf_weights=False),
+        dp_mesh=dp_mesh,
+        device=torch.device("cpu"),
+    )
+    reloaded_ac.load_dcp_checkpoint(
+        ckpt_dir,
+        train_step=1,
+        policy_version=0,
+        lr_scheduler_state=lr_sched_sd,
+        process_group=control_pg,
+    )
+    ac_opt_full = _snapshot_flat_opt(reloaded_ac.optimizer)
+    ac_hf = reloaded_ac.export_hf_state_dict(is_rank_zero=(rank == 0))
+    if rank == 0:
+      assert isinstance(reloaded_ac.model, Decoder)
+      assert reloaded_ac.model.tok_embeddings is not None
+      assert reloaded_ac.model.lm_head is not None
+      case_res["reloaded_ac_is_tied"] = (
+          reloaded_ac.model.tok_embeddings._parameters["weight"]
+          is reloaded_ac.model.lm_head._parameters["weight"]
+      )
+      case_res["dcp_ac_opt_match"] = _flat_opt_equal(
+          ac_opt_full, expected_opt_full
+      )
+      case_res["dcp_ac_weights_match"] = set(ac_hf.keys()) == set(
+          expected_hf.keys()
+      ) and all(torch.equal(ac_hf[k], expected_hf[k]) for k in expected_hf)
+    del ac_opt_full, ac_hf
+    reloaded_ac.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+    reloaded_ac.fwd_bwd(local_step2)
+    _, m_ac_step2 = reloaded_ac.update(dp_group=dp_pg)
+    del reloaded_ac
+    gc.collect()
+
+    reloaded_no_ac = TorchTitanEngine(
+        config=dataclasses.replace(
+            cfg_ac, remat_config="none", load_hf_weights=False
+        ),
+        dp_mesh=dp_mesh,
+        device=torch.device("cpu"),
+    )
+    reloaded_no_ac.load_dcp_checkpoint(
+        ckpt_dir,
+        train_step=1,
+        policy_version=0,
+        lr_scheduler_state=lr_sched_sd,
+        process_group=control_pg,
+    )
+    no_ac_opt_full = _snapshot_flat_opt(reloaded_no_ac.optimizer)
+    no_ac_hf = reloaded_no_ac.export_hf_state_dict(is_rank_zero=(rank == 0))
+    if rank == 0:
+      case_res["dcp_no_ac_opt_match"] = _flat_opt_equal(
+          no_ac_opt_full, expected_opt_full
+      )
+      case_res["dcp_no_ac_weights_match"] = set(no_ac_hf.keys()) == set(
+          expected_hf.keys()
+      ) and all(torch.equal(no_ac_hf[k], expected_hf[k]) for k in expected_hf)
+    del no_ac_opt_full, no_ac_hf, expected_opt_full, expected_hf
+    reloaded_no_ac.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+    reloaded_no_ac.fwd_bwd(local_step2)
+    _, m_no_ac_step2 = reloaded_no_ac.update(dp_group=dp_pg)
+    del reloaded_no_ac
+    gc.collect()
+
+    reloaded_fused = TorchTitanEngine(
+        config=dataclasses.replace(
+            cfg_ac, load_hf_weights=False, use_fused_ce=True
+        ),
+        dp_mesh=dp_mesh,
+        device=torch.device("cpu"),
+    )
+    reloaded_fused.load_dcp_checkpoint(
+        ckpt_dir,
+        train_step=1,
+        policy_version=0,
+        lr_scheduler_state=lr_sched_sd,
+        process_group=control_pg,
+    )
+    reloaded_fused.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+
+    def _ref_ce_fn(
+        x: torch.Tensor,
+        labels: torch.Tensor,
+        weights: torch.Tensor,
+        *,
+        reduction: str,
+        implementation: str,
+        b_block_size: int,
+        h_block_size: int,
+        v_block_size: int,
+        output_multiplier: float,
+    ) -> torch.Tensor:
+      del reduction, implementation, b_block_size, h_block_size, v_block_size
+      logits = torch.matmul(x, weights).to(torch.float32) * output_multiplier
+      return torch.nn.functional.cross_entropy(
+          logits, labels.to(torch.int64), reduction="none"
+      )
+
+    wrapped_fused_fn = functools.partial(
+        engine_lib.compute_fused_linear_logps, fused_ce_fn=_ref_ce_fn
+    )
+    with (
+        mock.patch.object(
+            reloaded_fused,
+            "_should_use_fused_ce",
+            autospec=True,
+            return_value=True,
+        ),
+        mock.patch.object(
+            engine_lib,
+            "compute_fused_linear_logps",
+            autospec=True,
+            side_effect=wrapped_fused_fn,
+        ) as spy_fused,
+    ):
+      reloaded_fused.fwd_bwd(local_step2)
+    if spy_fused.call_count != 1:
+      raise AssertionError(
+          f"Expected 1 fused CE call, got {spy_fused.call_count}"
+      )
+    _, m_fused_step2 = reloaded_fused.update(dp_group=dp_pg)
+    del reloaded_fused
+    gc.collect()
+
+    if rank == 0:
+      case_res["m_orig_step2"] = m_orig_step2
+      case_res["m_ac_step2"] = m_ac_step2
+      case_res["m_no_ac_step2"] = m_no_ac_step2
+      case_res["m_fused_step2"] = m_fused_step2
+      shared_result[str(tie_word_embeddings)] = case_res
 
   dist.destroy_process_group()
 
@@ -4096,7 +4435,10 @@ class TorchTitanWorkerTest(absltest.TestCase):
     tpu_dev = cast(torch.device, mock.Mock(spec=torch.device, type="tpu"))
     with (
         mock.patch.object(
-            TorchTitanEngine, "_parallelize_model", autospec=True
+            TorchTitanEngine,
+            "_apply_model_transforms",
+            autospec=True,
+            side_effect=lambda _self, model, **_kwargs: model,
         ),
         mock.patch.object(
             Decoder, "to_empty", autospec=True, side_effect=_cpu_to_empty
@@ -4434,6 +4776,557 @@ class TorchTitanWorkerTest(absltest.TestCase):
       self.assertEqual(fwd_obs, [("TPU v6 lite", 1, False)])
       self.assertEqual(fused_logps.shape, (2, orig_c_width))
       np.testing.assert_allclose(fused_logps, ref_logps, atol=1e-4, rtol=1e-4)
+
+  def test_multiprocess_simple_fsdp_full_ac_weight_tying_and_dcp_parity(self):
+    cases: list[tuple[bool, str, str]] = []
+    for tie_word_embeddings in (True, False):
+      hf_dir = self.create_tempdir(f"hf_tied_{tie_word_embeddings}").full_path
+      ckpt_dir = self.create_tempdir(
+          f"ckpt_tied_{tie_word_embeddings}"
+      ).full_path
+      _create_qwen3_hf_dir(hf_dir, tie_word_embeddings=tie_word_embeddings)
+      cases.append((tie_word_embeddings, hf_dir, ckpt_dir))
+
+    world_size = 2
+    master_port = portpicker.pick_unused_port()
+    with mp.Manager() as manager:  # pyrefly: ignore[missing-attribute]
+      managed_result = manager.dict()
+      mp.spawn(
+          _run_simple_fsdp_full_ac_worker_process,
+          args=(
+              world_size,
+              master_port,
+              cases,
+              managed_result,
+          ),
+          nprocs=world_size,
+          join=True,
+      )
+      all_results = dict(managed_result)
+
+    for tie_word_embeddings in (True, False):
+      with self.subTest(tie_word_embeddings=tie_word_embeddings):
+        res = all_results[str(tie_word_embeddings)]
+        self.assertTrue(res["has_checkpoint_wrapper"])
+        self.assertTrue(res["opt_param_names_canonical"])
+        self.assertTrue(res["state_dict_keys_canonical"])
+        self.assertIn("SimpleFSDP", res["lm_head_cls"])
+        self.assertTrue(res["fused_ce_on_tpu_simple_fsdp"])
+        self.assertEqual(res["is_tied"], tie_word_embeddings)
+        self.assertEqual(res["reloaded_ac_is_tied"], tie_word_embeddings)
+
+        self.assertEqual(res["step"], 1)
+        self.assertAlmostEqual(
+            res["metrics"]["loss"], res["ref_metrics"]["loss"], places=4
+        )
+        self.assertAlmostEqual(
+            res["metrics"]["grad_norm"],
+            res["ref_metrics"]["grad_norm"],
+            places=3,
+        )
+        self.assertAlmostEqual(
+            res["metrics"]["entropy"], res["ref_metrics"]["entropy"], places=4
+        )
+        self.assertEqual(res["hf_keys"], res["ref_hf_keys"])
+        self.assertTrue(res["weights_match"])
+
+        self.assertTrue(res["dcp_ac_opt_match"])
+        self.assertTrue(res["dcp_no_ac_opt_match"])
+        self.assertTrue(res["dcp_ac_weights_match"])
+        self.assertTrue(res["dcp_no_ac_weights_match"])
+
+        for key in ("loss", "grad_norm", "entropy"):
+          self.assertAlmostEqual(
+              res["m_ac_step2"][key], res["m_orig_step2"][key], places=6
+          )
+          self.assertAlmostEqual(
+              res["m_no_ac_step2"][key], res["m_orig_step2"][key], places=6
+          )
+        for key in ("loss", "grad_norm"):
+          self.assertAlmostEqual(
+              res["m_fused_step2"][key], res["m_orig_step2"][key], places=3
+          )
+        self.assertNotIn("entropy", res["m_fused_step2"])
+
+  def test_splash_attention_and_layer_compile_validation_and_bucketing(self):
+    base_cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    with self.assertRaisesRegex(ValueError, "use_flash_attention=True"):
+      TorchTitanEngine(
+          config=dataclasses.replace(base_cfg, use_flash_attention=True),
+          device=torch.device("cpu"),
+      )
+    with self.assertRaisesRegex(ValueError, "enable_layer_compile=True"):
+      TorchTitanEngine(
+          config=dataclasses.replace(base_cfg, enable_layer_compile=True),
+          device=torch.device("cpu"),
+      )
+    with self.assertRaisesRegex(ValueError, "remat_config"):
+      TorchTitanEngine(
+          config=dataclasses.replace(base_cfg, remat_config="block"),
+          device=torch.device("cpu"),
+      )
+
+    engine_upper_decoder = TorchTitanEngine(
+        config=dataclasses.replace(
+            base_cfg, remat_config="DECODER", load_hf_weights=False
+        ),
+        device=torch.device("cpu"),
+    )
+    assert isinstance(engine_upper_decoder.model, Decoder)
+    self.assertTrue(
+        all(
+            hasattr(layer, "_checkpoint_wrapped_module")
+            for layer in engine_upper_decoder.model.layers.values()
+        )
+    )
+    for remat_none in ("NONE", ""):
+      with self.subTest(remat_config=remat_none):
+        engine_upper_none = TorchTitanEngine(
+            config=dataclasses.replace(
+                base_cfg, remat_config=remat_none, load_hf_weights=False
+            ),
+            device=torch.device("cpu"),
+        )
+        assert isinstance(engine_upper_none.model, Decoder)
+        self.assertFalse(
+            any(
+                hasattr(layer, "_checkpoint_wrapped_module")
+                for layer in engine_upper_none.model.layers.values()
+            )
+        )
+
+    with self.assertRaisesRegex(TypeError, "requires a Decoder model"):
+      TorchTitanEngine(
+          config=dataclasses.replace(
+              base_cfg, remat_config="decoder", load_hf_weights=False
+          ),
+          model=torch.nn.Linear(4, 4),
+          device=torch.device("cpu"),
+      )
+
+    tpu_dev = cast(torch.device, mock.Mock(spec=torch.device, type="tpu"))
+    with mock.patch.object(
+        tpu_workarounds, "use_tokamax_splash_attention_patch", autospec=True
+    ) as mock_splash_patch:
+      with self.assertRaisesRegex(TypeError, "requires a Decoder model"):
+        TorchTitanEngine(
+            config=dataclasses.replace(
+                base_cfg,
+                remat_config="decoder",
+                use_flash_attention=True,
+                load_hf_weights=False,
+            ),
+            model=torch.nn.Linear(4, 4),
+            device=tpu_dev,
+        )
+      mock_splash_patch.assert_not_called()
+
+    with self.assertRaisesRegex(TypeError, "requires a Decoder model"):
+      TorchTitanEngine(
+          config=dataclasses.replace(
+              base_cfg, enable_layer_compile=True, load_hf_weights=False
+          ),
+          model=torch.nn.Linear(4, 4),
+          device=tpu_dev,
+      )
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Effective max_context_length \(4224\) exceeds"
+        r" model_spec\.max_context_length \(4096\)",
+    ):
+      TorchTitanEngine(
+          config=dataclasses.replace(
+              base_cfg,
+              load_hf_weights=False,
+              max_context_length=4096,
+              use_flash_attention=True,
+              flash_attention_block_size=384,
+          ),
+          device=tpu_dev,
+      )
+
+    for bad_block_size in (
+        0,
+        -128,
+        100,
+        True,
+        cast(Any, 128.0),
+        cast(Any, None),
+    ):
+      with self.subTest(flash_attention_block_size=bad_block_size):
+        with self.assertRaisesRegex(ValueError, "flash_attention_block_size"):
+          TorchTitanEngine(
+              config=dataclasses.replace(
+                  base_cfg,
+                  use_flash_attention=True,
+                  flash_attention_block_size=bad_block_size,
+              ),
+              device=tpu_dev,
+          )
+
+    custom_spec = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
+    custom_model = custom_spec.model.build().to(torch.float32)
+    with mock.patch.object(
+        tpu_workarounds, "use_tokamax_splash_attention_patch", autospec=True
+    ):
+      engine_splash = TorchTitanEngine(
+          config=TorchTitanEngineConfig(
+              model_name="qwen3",
+              flavor="0.6B",
+              dtype="float32",
+              learning_rate=1e-3,
+              device_type="cpu",
+              load_hf_weights=False,
+              max_context_length=4352,
+              seq_bucket_size=256,
+              use_flash_attention=True,
+              flash_attention_block_size=1024,
+          ),
+          model=custom_model,
+          device=tpu_dev,
+      )
+      assert isinstance(engine_splash.model_spec.model, Decoder.Config)
+      self.assertEqual(
+          engine_splash.model_spec.model.layers[
+              0
+          ].attention.rope.max_context_length,
+          5120,
+      )
+      # 200 -> 256, 4000 -> 4096 (c_pad=96, NOT inflated), total 4352 -> 5120.
+      self.assertEqual(engine_splash._bucket_lengths(200, 4000), (96, 5120))
+
+      engine_unbucketed_splash = TorchTitanEngine(
+          config=TorchTitanEngineConfig(
+              model_name="qwen3",
+              flavor="0.6B",
+              dtype="float32",
+              learning_rate=1e-3,
+              device_type="cpu",
+              load_hf_weights=False,
+              max_context_length=4352,
+              seq_bucket_size=0,
+              use_flash_attention=True,
+              flash_attention_block_size=1024,
+          ),
+          model=custom_spec.model.build().to(torch.float32),
+          device=tpu_dev,
+      )
+      self.assertEqual(
+          engine_unbucketed_splash._bucket_lengths(10, 20), (0, 1024)
+      )
+
+  def test_simulated_tpu_transform_order_splash_compile_ac_simple_fsdp(self):
+    custom_spec = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
+    debug_model = custom_spec.model.build().to(torch.float32)
+    num_layers = len(debug_model.layers)
+    tpu_dev = cast(torch.device, mock.Mock(spec=torch.device, type="tpu"))
+    mock_mesh = mock.Mock(spec=DeviceMesh)
+    mock_mesh.size.return_value = 2
+
+    events: list[tuple[str, Any]] = []
+    orig_full_ac_apply = FullAC.apply
+    orig_capture_scalar = torch._dynamo.config.capture_scalar_outputs
+    orig_skip_bwd = (
+        torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
+    )
+
+    def _record_splash(model: torch.nn.Module, sa_config: Any) -> None:
+      events.append(("splash", (model, sa_config)))
+
+    def _record_recompile_limits(n_layers: int) -> None:
+      events.append(("raise_dynamo_limits", n_layers))
+
+    def _record_spmd_safe(mod: torch.nn.Module) -> torch.nn.Module:
+      events.append(("apply_spmd_safe", mod))
+      return mod
+
+    def _record_full_ac(ac_self: FullAC, model: torch.nn.Module) -> None:
+      events.append(("full_ac", model))
+      orig_full_ac_apply(ac_self, model)
+
+    def _record_compile(
+        mod: torch.nn.Module, *args: Any, **kwargs: Any
+    ) -> None:
+      del args
+      events.append(("layer_compile", (mod, kwargs)))
+
+    def _record_simple_fsdp(
+        model: torch.nn.Module,
+        mesh: DeviceMesh,
+        *,
+        mode: str = "replicate",
+        mp_policy: Any = None,
+    ) -> torch.nn.Module:
+      events.append(("simple_fsdp", (model, mesh, mode, mp_policy)))
+      assert isinstance(model, Decoder) and model.lm_head is not None
+      orig_cls = type(model.lm_head)
+      wrapped_cls = type(f"SimpleFSDP{orig_cls.__name__}_mock", (orig_cls,), {})
+      model.lm_head.__class__ = wrapped_cls
+      return model
+
+    def _record_install_tpu(model: torch.nn.Module) -> None:
+      events.append(("install_tpu_replicate_computation", model))
+
+    try:
+      torch._dynamo.config.capture_scalar_outputs = False  # pylint: disable=protected-access
+      torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = (  # pylint: disable=protected-access
+          False  # pyrefly: ignore[bad-assignment]
+      )
+      with (
+          mock.patch.object(
+              tpu_workarounds,
+              "use_tokamax_splash_attention_patch",
+              autospec=True,
+              side_effect=_record_splash,
+          ),
+          mock.patch.object(
+              tpu_workarounds,
+              "raise_dynamo_recompile_limits_for_num_layers",
+              autospec=True,
+              side_effect=_record_recompile_limits,
+          ),
+          mock.patch.object(
+              tpu_spmd_utils,
+              "apply_spmd_safe",
+              autospec=True,
+              side_effect=_record_spmd_safe,
+          ),
+          mock.patch.object(
+              FullAC,
+              "apply",
+              autospec=True,
+              side_effect=_record_full_ac,
+          ),
+          mock.patch.object(
+              torch.nn.Module,
+              "compile",
+              autospec=True,
+              side_effect=_record_compile,
+          ),
+          mock.patch.object(
+              engine_lib,
+              "simple_fsdp_data_parallel",
+              autospec=True,
+              side_effect=_record_simple_fsdp,
+          ),
+          mock.patch.object(
+              engine_lib,
+              "install_tpu_replicate_computation",
+              autospec=True,
+              side_effect=_record_install_tpu,
+          ),
+      ):
+        engine = TorchTitanEngine(
+            config=TorchTitanEngineConfig(
+                model_name="qwen3",
+                flavor="debugmodel",
+                dtype="float32",
+                mixed_precision_param="bfloat16",
+                learning_rate=1e-3,
+                device_type="cpu",
+                load_hf_weights=False,
+                remat_config="decoder",
+                use_flash_attention=True,
+                flash_attention_block_size=1024,
+                enable_layer_compile=True,
+            ),
+            model=debug_model,
+            device=tpu_dev,
+            dp_mesh=mock_mesh,
+        )
+        debug_events = list(events)
+
+        moe_stub = MoE.__new__(MoE)
+        torch.nn.Module.__init__(moe_stub)
+        moe_model = custom_spec.model.build().to(torch.float32)
+        self.assertGreaterEqual(len(moe_model.layers), 2)
+        moe_layer = moe_model.layers["0"]
+        moe_layer.add_module("test_moe", moe_stub)
+        non_moe_layers = [
+            layer for name, layer in moe_model.layers.items() if name != "0"
+        ]
+        events.clear()
+        _ = TorchTitanEngine(
+            config=TorchTitanEngineConfig(
+                model_name="qwen3",
+                flavor="debugmodel",
+                dtype="float32",
+                mixed_precision_param="bfloat16",
+                learning_rate=1e-3,
+                device_type="cpu",
+                load_hf_weights=False,
+                remat_config="decoder",
+                use_flash_attention=True,
+                flash_attention_block_size=1024,
+                enable_layer_compile=True,
+            ),
+            model=moe_model,
+            device=tpu_dev,
+            dp_mesh=mock_mesh,
+        )
+        moe_events = list(events)
+
+      self.assertTrue(torch._dynamo.config.capture_scalar_outputs)
+      self.assertTrue(
+          torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
+      )
+      self.assertTrue(engine._should_use_fused_ce())
+
+      event_names = [name for name, _ in debug_events]
+      expected_names = (
+          ["splash", "raise_dynamo_limits"]
+          + ["apply_spmd_safe"] * num_layers
+          + ["full_ac"]
+          + ["layer_compile"] * num_layers
+          + ["simple_fsdp", "install_tpu_replicate_computation"]
+      )
+      self.assertEqual(event_names, expected_names)
+
+      _, (patched_model, sa_config) = debug_events[0]
+      self.assertIs(patched_model, debug_model)
+      self.assertEqual(
+          sa_config,
+          SplashAttentionKernelConfig(
+              use_tokamax_splash_attention_kernel=True,
+              sa_use_document_aware_block_skipping=False,
+              sa_block_q=1024,
+              sa_block_kv=1024,
+              sa_block_dkv=1024,
+              sa_block_kv_compute=1024,
+              sa_block_q_dkv=1024,
+              sa_block_kv_dkv=1024,
+              sa_block_kv_dkv_compute=1024,
+              sa_block_q_dq=1024,
+              sa_block_kv_dq=1024,
+          ),
+      )
+
+      self.assertEqual(debug_events[1][1], num_layers)
+      compile_events = [
+          payload for name, payload in debug_events if name == "layer_compile"
+      ]
+      for compiled_layer, compile_kwargs in compile_events:
+        self.assertEqual(compile_kwargs, {"backend": "tpu", "fullgraph": True})
+        self.assertTrue(hasattr(compiled_layer, "_checkpoint_wrapped_module"))
+
+      fsdp_payload = next(
+          payload for name, payload in debug_events if name == "simple_fsdp"
+      )
+      self.assertEqual(
+          fsdp_payload,
+          (
+              debug_model,
+              mock_mesh,
+              "fully_shard",
+              simple_fsdp.MixedPrecisionPolicy(
+                  param_dtype=torch.bfloat16, reduce_dtype=torch.float32
+              ),
+          ),
+      )
+
+      spmd_safe_mods = [
+          payload for name, payload in moe_events if name == "apply_spmd_safe"
+      ]
+      self.assertEqual(spmd_safe_mods, non_moe_layers)
+      self.assertNotIn(moe_layer, spmd_safe_mods)
+    finally:
+      torch._dynamo.config.capture_scalar_outputs = orig_capture_scalar
+      torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = (
+          orig_skip_bwd
+      )
+
+  def test_full_ac_multisequence_backward_parity(self):
+    algo_cfg = algorithm_config.GRPOConfig(
+        loss_algo="grpo",
+        loss_agg_mode="sequence-mean-token-mean",
+        epsilon=0.2,
+    )
+    payload = _make_payload(1)
+    self.assertGreaterEqual(payload.prompt_ids.shape[0], 2)
+
+    def _make_seq_len_hook(seq_lens: list[int | None]):
+      def _record_seq_len(unused_mod, unused_inp, unused_out):
+        seq_lens.append(unflatten_shim.get_unflatten_seq_len())
+
+      return _record_seq_len
+
+    for seq_bucket_size, expected_eff_total in ((0, 7), (16, 32)):
+      with self.subTest(seq_bucket_size=seq_bucket_size):
+        base_cfg = TorchTitanEngineConfig(
+            model_name="qwen3",
+            flavor="debugmodel",
+            hf_assets_path=self.temp_dir,
+            dtype="float32",
+            mixed_precision_param="float32",
+            learning_rate=1e-3,
+            device_type="cpu",
+            load_hf_weights=True,
+            seq_bucket_size=seq_bucket_size,
+        )
+        engine_ac = TorchTitanEngine(
+            config=dataclasses.replace(base_cfg, remat_config="decoder"),
+            dp_mesh=None,
+            device=torch.device("cpu"),
+        )
+        engine_ref = TorchTitanEngine(
+            config=dataclasses.replace(base_cfg, remat_config="none"),
+            dp_mesh=None,
+            device=torch.device("cpu"),
+        )
+        engine_ac.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+        engine_ref.configure(algo_cfg, loss_fn="grpo", pad_id=0)
+
+        observed_seq_lens: list[int | None] = []
+        assert isinstance(engine_ac.model, Decoder)
+        wrapped_layer = engine_ac.model.layers["0"]._checkpoint_wrapped_module
+        assert isinstance(wrapped_layer, torch.nn.Module)
+        hook_handle = wrapped_layer.register_forward_hook(
+            _make_seq_len_hook(observed_seq_lens)
+        )
+        try:
+          engine_ac.fwd_bwd(payload)
+        finally:
+          hook_handle.remove()
+
+        self.assertEqual(
+            observed_seq_lens, [expected_eff_total, expected_eff_total]
+        )
+        self.assertIsNone(unflatten_shim.get_unflatten_seq_len())
+
+        engine_ref.fwd_bwd(payload)
+        self.assertIsNone(unflatten_shim.get_unflatten_seq_len())
+
+        ac_grads = {
+            name.replace("._checkpoint_wrapped_module", ""): param.grad
+            for name, param in engine_ac.model.named_parameters()
+        }
+        ref_grads = {
+            name: param.grad
+            for name, param in engine_ref.model.named_parameters()
+        }
+        self.assertEqual(set(ac_grads.keys()), set(ref_grads.keys()))
+        for name, ref_grad in ref_grads.items():
+          ac_grad = ac_grads[name]
+          if ac_grad is None or ref_grad is None:
+            self.assertIsNone(ac_grad, msg=name)
+            self.assertIsNone(ref_grad, msg=name)
+          else:
+            torch.testing.assert_close(
+                ac_grad, ref_grad, atol=1e-5, rtol=1e-5, msg=name
+            )
+
+        _, m_ac = engine_ac.update()
+        _, m_ref = engine_ref.update()
+        for key in ("loss", "grad_norm", "entropy"):
+          self.assertAlmostEqual(m_ac[key], m_ref[key], places=5, msg=key)
 
 
 if __name__ == "__main__":
