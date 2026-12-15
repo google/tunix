@@ -55,7 +55,7 @@ tuning workflows on top of the XLA and JAX infrastructure. See [Design Overview]
           Optimization)
       -   [Dr.GRPO](https://arxiv.org/abs/2503.20783) (Distributionally Robust
           GRPO)
-    -   [OPD](https://github.com/google/tunix/tree/main/tunix/examples/rl/opd)
+    -   [OPD](https://tunix.readthedocs.io/en/latest/distillation.html#on-policy-distillation)
         (On-Policy Distillation)
 -   **[Agentic RL](https://tunix.readthedocs.io/en/latest/agentic_rl.html)**:
     -   Multi-turn tool use
