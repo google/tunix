@@ -67,7 +67,9 @@ class FindCommand(base.BaseCommand):
     run, a trajectory that starts to match afterwards is missed. Every
     condition then applies to the rows of the loaded trajectories.
 
-    A trajectory whose metadata is not written yet is not listed.
+    A trajectory whose metadata is not written yet is not listed. One that the
+    store holds only in part is loaded up to its last readable step, with a
+    warning on stderr (see `loading.load_trajectories`).
 
     Args:
       reader: The trajectory store reader backend.
@@ -123,9 +125,12 @@ def _print_json(
 ) -> None:
   """Prints the matching records and their counts as one JSON object."""
   print(
-      json.dumps({
-          "num_matched": len(records),
-          "num_total_trajectories": num_total_trajectories,
-          "trajectories": list(records),
-      })
+      json.dumps(
+          {
+              "num_matched": len(records),
+              "num_total_trajectories": num_total_trajectories,
+              "trajectories": list(records),
+          },
+          allow_nan=False,
+      )
   )

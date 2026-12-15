@@ -30,6 +30,7 @@ from typing import Any
 from absl import app
 from absl import flags
 from etils import epath
+import pydantic
 import simple_parsing
 from tunix.trajectory import store
 from tunix.trajectory.explorer import commands
@@ -173,8 +174,9 @@ def run_cli(
     diagnostics: Schema diagnostics for the subcommand to compute and render.
 
   Returns:
-    Process exit code: 0 on success, 2 for a bad combination of flags, and
-    whatever the subcommand returns otherwise.
+    Process exit code: 0 on success, 1 if the store holds a record that cannot
+    be read, 2 for a bad combination of flags, and whatever the subcommand
+    returns otherwise.
   """
   config = parse_args(argv)
   try:
@@ -188,6 +190,15 @@ def run_cli(
     return config.cmd.execute(
         reader, output_json=config.json, diagnostics=diagnostics
     )
+  except pydantic.ValidationError as error:
+    # A record that no read of the store can recover, such as truncated
+    # metadata: the subcommands already read around what the store tolerates.
+    print(
+        f"{_PROGRAM_NAME}: error: unreadable {error.title} in the store:"
+        f" {error.errors()[0]['msg']}",
+        file=sys.stderr,
+    )
+    return 1
   finally:
     reader.close()
 
