@@ -288,6 +288,8 @@ spec:
             - name: pathways-worker
               image: ${SERVER_IMAGE}
               imagePullPolicy: Always
+              securityContext:
+                privileged: true
               # restartPolicyRules:
               # - action: RestartAllContainers
               #   exitCodes:

@@ -92,6 +92,7 @@ spec:
                   # name, which is the only thing the LeaderWorkerSet variant
                   # (leaderworkerset.mcjax.ray.yaml) gets from LWS_LEADER_ADDRESS.
                   export RAY_memory_monitor_refresh_ms=0
+                  export RAY_AUTH_MODE=disabled
                   ${RAY_PRE_START_CLEANUP}
                   RAY_HEAD="$${JOBSET_NAME}-$${REPLICATED_JOB_NAME}-$${JOB_INDEX}-0.$${JOBSET_NAME}"
                   echo "Ray head: $${RAY_HEAD}, this pod index: $${POD_INDEX}"

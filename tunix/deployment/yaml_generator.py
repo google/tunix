@@ -90,6 +90,10 @@ _TPU_SLICE_SPECS: dict[str, tuple[str, str, str, int]] = {
         ("tpu7x", "tpu7x-standard-4t", "tpu7x", 2),
     ),
     **dict.fromkeys(
+        ("tpuv4", "tpu-v4-podslice"),
+        ("tpu-v4-podslice", "ct4p-hightpu-4t", "tpuv4", 2),
+    ),
+    **dict.fromkeys(
         ("tpuv5", "tpuv5p", "tpu-v5p-slice"),
         ("tpu-v5p-slice", "ct5p-hightpu-4t", "tpuv5", 2),
     ),
