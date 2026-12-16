@@ -208,7 +208,7 @@ run.df  # One row per trajectory: the records of `--json summary`.
 Path                                | Contents
 ----------------------------------- | --------
 `run_explorer.py`                   | Entry point: parses flags, opens the store, runs the subcommand.
-`commands/`                         | One module per subcommand, their registry, and test helpers.
+`commands/`                         | One module per subcommand, their registry, shared loader, and test helpers.
 `diagnostics/stats.py`              | `TrajectoryStats` and `RunStats`: every number the CLI prints.
 `diagnostics/schema_diagnostics.py` | `SchemaDiagnostics`, the base class for schema-specific statistics.
 `diagnostics/tunix_diagnostics.py`  | `TunixDiagnostics`, the statistics of Tunix RL rollouts.

@@ -27,6 +27,7 @@ from tunix.trajectory import store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 from tunix.trajectory.explorer.commands import find
+from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.commands import testing
 from tunix.trajectory.explorer.diagnostics import conditions
 from tunix.trajectory.explorer.diagnostics import stats
@@ -240,7 +241,7 @@ class FindTest(parameterized.TestCase):
     self.assertEmpty(self.reader.requested_ids)
 
   def test_trajectories_are_loaded_in_chunks(self) -> None:
-    with mock.patch.object(find, "_LOAD_CHUNK_SIZE", 3):
+    with mock.patch.object(loading, "CHUNK_SIZE", 3):
       out = self._find()
 
     self.assertEqual(self.reader.requested_ids, [["t1", "t2", "t3"], ["t4"]])

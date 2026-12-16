@@ -23,6 +23,7 @@ import sys
 import simple_parsing
 from tunix.trajectory import store
 from tunix.trajectory.explorer.commands import base
+from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.diagnostics import formatting
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.trajectory.explorer.diagnostics import stats
@@ -72,11 +73,6 @@ class SummaryCommand(base.BaseCommand):
       )
       return 2
 
-    # TODO(tunix-dev): `TrajectoryReader.get_trajectories` requires an explicit
-    # ID list, so listing the run costs two passes over its metadata (the file
-    # and SQL backends re-read every trajectory's metadata in the second call).
-    # Extend `get_trajectories` to accept `None` for "all", as
-    # `get_trajectories_metadata` already does, and call it directly here.
     listing = [
         (m.trajectory_id, stats.group_key(m, diagnostics))
         for m in reader.get_trajectories_metadata().values()
@@ -85,7 +81,7 @@ class SummaryCommand(base.BaseCommand):
     total_count = len(listing)
     ids = _select_ids(listing, self.limit)
     run_stats = stats.RunStats.from_trajectories(
-        reader.get_trajectories(ids).values(),
+        loading.load_trajectories(reader, ids),
         num_total_trajectories=total_count,
         diagnostics=diagnostics,
     )
