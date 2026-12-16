@@ -35,7 +35,7 @@ _BASE_TASK_OVERHEAD_BYTES: Final[int] = 2048
 _SCALAR_LIST_ITEM_BYTES: Final[int] = 32
 
 # Fraction of `BatchConfig.max_wait_s` added to `_batch_wait_s` when a backend
-# reports a batchable error (+20%, or +50 ms when `max_wait_s == 0.25`).
+# reports a retryable error (+20%, or +50 ms when `max_wait_s == 0.25`).
 _BATCH_WAIT_STEP_UP_FRACTION: Final[float] = 0.2
 
 # Fraction of `BatchConfig.max_wait_s` subtracted from `_batch_wait_s` on each
@@ -57,8 +57,8 @@ class BatchConfig:
 
   When `batch_wait_s == 0.0`, the worker drains any already-queued tasks up to
   `max_items` with zero waiting so backlogged writes coalesce per trajectory.
-  On a batchable contention or rate-limit error (`_should_batch_on_error`),
-  `batch_wait_s` steps up toward `max_wait_s` to wait for more arrivals.
+  On a retryable storage error (`_is_retryable_error`), `batch_wait_s` steps up
+  toward `max_wait_s` to wait for more arrivals.
 
   Attributes:
     max_items: Maximum number of `WriteTask` items collected into one batch.
@@ -255,6 +255,28 @@ class TrajectoryBatch(Generic[_TaskT]):
   merged_queued_metrics_task: _TaskT | None = None
 
 
+class RetryableBatchError(Exception, Generic[_TaskT]):
+  """Raised when a subset of batch tasks fails with a retryable error.
+
+  Carries the unpersisted tasks so `AsyncWriter` hands only those tasks to
+  `_on_batch_failed` without re-spilling tasks that already succeeded, along
+  with `source_tasks` pointing back to the original queued tasks for telemetry
+  accounting when coalesced or stripped copies are handed off.
+  """
+
+  def __init__(
+      self,
+      tasks: Sequence[_TaskT],
+      *,
+      source_tasks: Sequence[_TaskT] | None = None,
+  ) -> None:
+    super().__init__(f"{len(tasks)} task(s) failed with a retryable error.")
+    self.tasks: tuple[_TaskT, ...] = tuple(tasks)
+    self.source_tasks: tuple[_TaskT, ...] = (
+        self.tasks if source_tasks is None else tuple(source_tasks)
+    )
+
+
 def group_tasks_by_trajectory(
     tasks: Sequence[_TaskT],
 ) -> tuple[TrajectoryBatch[_TaskT], ...]:
@@ -365,19 +387,21 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
        it writes single tasks immediately when the queue is idle and drains
        already-queued tasks up to `max_items` via `get_nowait()` when backlogged
        so stores can coalesce per-trajectory writes. When a backend subclass
-       reports a batchable error via `_should_batch_on_error`,
+       reports a retryable error via `_is_retryable_error`,
        `_increase_batch_wait` steps `batch_wait_s` up by 20% of `max_wait_s`
        (up to `max_wait_s`), adding a bounded `queue.get(timeout=...)` wait
-       window to collect more tasks per batch. Each successful batch decays
+       window to collect more tasks per batch. Each clean batch decays
        `batch_wait_s` by 4% of `max_wait_s` down to `0.0` (5 clean batches per
        step-up, up to 25 clean batches from full saturation).
 
-    5. Best-Effort Fault Tolerance:
+    5. Fault Isolation & Failure Handoff:
        Persistence errors (e.g. disk full, transient network database errors)
-       must never crash distributed training loops. The worker loop catches all
-       task processing exceptions, logs them with full tracebacks via
-       `_log_task_error`, and continues draining subsequent tasks. Errors are
-       suppressed and never propagated back to callers or `flush()`.
+       must never crash distributed training loops. Retryable batch errors
+       (`_is_retryable_error` or `RetryableBatchError`) step up `_batch_wait_s`
+       and hand unpersisted tasks to `_on_batch_failed` without sleeping on the
+       worker thread. Non-retryable batch errors isolate per task immediately so
+       healthy sibling writes still commit. Persistence errors never propagate
+       to callers or `flush()`.
 
     6. Strict Barrier Synchronization:
        `flush()` blocks on `_queue.join()`. When `flush()` returns, all tasks
@@ -462,7 +486,7 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     self._queued_bytes: int = 0
     # Current adaptive batch wait time in seconds (`0.0` by default, where
     # already-queued tasks still drain opportunistically without waiting; scales
-    # up to `_batching.max_wait_s` on batchable errors and decays back to `0.0`
+    # up to `_batching.max_wait_s` on retryable errors and decays back to `0.0`
     # across clean batches). Mutated only by the worker thread.
     self._batch_wait_s: float = 0.0
     # Users are not expected to explicitly call close() on the writer, as its
@@ -640,25 +664,24 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       return
     try:
       with self._telemetry.track_write():
-        self._process_batch(ready_tasks)
-    except Exception as exc:  # pylint: disable=broad-exception-caught
+        self._try_process_batch(ready_tasks)
+    except RetryableBatchError as err:
+      self._record_batch_write_errors(err.source_tasks)
+      self._increase_batch_wait()
+      self._safe_on_batch_failed(err.tasks, err.__cause__ or err)
+      self._safe_record_batch_success(ready_tasks, bytes_by_task_id)
+    except Exception:  # pylint: disable=broad-exception-caught
       with self._batch_failed_lock:
         already_recorded = len(self._batch_failed_ids)
       remaining_failed = len(ready_tasks) - already_recorded
       if remaining_failed > 0:
         self._telemetry.record_lost_tasks("write_error", remaining_failed)
-      if self._should_batch_on_error(exc):
-        self._increase_batch_wait()
       logging.exception(
           "%s failed to process a write batch.", self._thread_name
       )
     else:
-      try:
-        self._record_batch_success(ready_tasks, bytes_by_task_id)
-      except Exception:  # pylint: disable=broad-exception-caught
-        logging.exception(
-            "%s failed to record batch success telemetry.", self._thread_name
-        )
+      self._decrease_batch_wait()
+      self._safe_record_batch_success(ready_tasks, bytes_by_task_id)
 
   def _on_worker_exit(self) -> None:
     """Lifecycle hook invoked on the worker thread before it terminates."""
@@ -732,21 +755,32 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       )
     return collected_tasks
 
-  def _safe_log_task_error(self, task: _TaskT) -> None:
-    """Calls `_log_task_error(task)` while suppressing any logging failure."""
-    try:
-      self._log_task_error(task)
-    except Exception:  # pylint: disable=broad-exception-caught
-      logging.exception("%s failed to log a task error.", self._thread_name)
-
   def _record_batch_write_errors(self, failed_tasks: Sequence[_TaskT]) -> None:
     """Marks `failed_tasks` as failed in the active batch and records loss."""
     if not failed_tasks:
       return
+    new_count = 0
     with self._batch_failed_lock:
       for task in failed_tasks:
-        self._batch_failed_ids.add(id(task))
-    self._telemetry.record_lost_tasks("write_error", len(failed_tasks))
+        task_id = id(task)
+        if task_id not in self._batch_failed_ids:
+          self._batch_failed_ids.add(task_id)
+          new_count += 1
+    if new_count > 0:
+      self._telemetry.record_lost_tasks("write_error", new_count)
+
+  def _safe_record_batch_success(
+      self,
+      ready_tasks: Sequence[_TaskT],
+      bytes_by_task_id: dict[int, int],
+  ) -> None:
+    """Records batch success telemetry while suppressing adapter errors."""
+    try:
+      self._record_batch_success(ready_tasks, bytes_by_task_id)
+    except Exception:  # pylint: disable=broad-exception-caught
+      logging.exception(
+          "%s failed to record batch success telemetry.", self._thread_name
+      )
 
   def _record_batch_success(
       self,
@@ -769,36 +803,6 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     for record_type, num_bytes in bytes_by_type.items():
       self._telemetry.record_bytes_written(record_type, num_bytes)
 
-  def _process_batch(self, tasks: Sequence[_TaskT]) -> None:
-    """Processes a batch of `WriteTask` items collected from the queue.
-
-    Stores that write a batch as a whole (such as a single SQL transaction or
-    a chunked JSONL file) override this method. The default implementation
-    iterates through `tasks` and calls `_process_task` for each task.
-    """
-    had_batchable_error = False
-    for task in tasks:
-      try:
-        self._process_task(task)
-      except Exception as exc:  # pylint: disable=broad-exception-caught
-        self._record_batch_write_errors((task,))
-        if self._should_batch_on_error(exc):
-          had_batchable_error = True
-        self._safe_log_task_error(task)
-    if had_batchable_error:
-      self._increase_batch_wait()
-    else:
-      self._decrease_batch_wait()
-
-  def _should_batch_on_error(self, exc: BaseException) -> bool:
-    """Returns True if `exc` should trigger adaptive write batching.
-
-    Overridden by concrete store writers (such as `SqlTrajectoryStore` and
-    `FileTrajectoryStore`) using their domain-specific exception types.
-    """
-    del exc
-    return False
-
   def _increase_batch_wait(self) -> None:
     """Steps `_batch_wait_s` up by 20% of `max_wait_s` (up to `max_wait_s`)."""
     step_up_s = self._batching.max_wait_s * _BATCH_WAIT_STEP_UP_FRACTION
@@ -814,6 +818,87 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     step_down_s = self._batching.max_wait_s * _BATCH_WAIT_STEP_DOWN_FRACTION
     self._batch_wait_s = max(0.0, round(self._batch_wait_s - step_down_s, 6))
 
+  def _process_batch(self, tasks: Sequence[_TaskT]) -> None:
+    """Processes a batch of `WriteTask` items collected from the queue.
+
+    Stores that write a batch as a whole (such as a single SQL transaction or
+    a chunked JSONL file) override this method. Raising a retryable exception
+    marks the full batch as failed; raising `RetryableBatchError` marks only
+    the unpersisted subset as failed. The default implementation iterates
+    through `tasks` and calls `_process_task` for each task.
+
+    Args:
+      tasks: Non-empty sequence of write tasks to persist.
+    """
+    self._process_tasks_individually(tasks)
+
+  def _process_tasks_individually(
+      self,
+      tasks: Sequence[_TaskT],
+      *,
+      source_tasks: Sequence[_TaskT] | None = None,
+  ) -> None:
+    """Processes tasks one by one, isolating non-retryable errors cleanly."""
+    originals = tasks if source_tasks is None else source_tasks
+    for idx, task in enumerate(tasks):
+      try:
+        self._process_task(task)
+      except RetryableBatchError as err:
+        raise RetryableBatchError(
+            (*err.tasks, *tasks[idx + 1 :]),
+            source_tasks=originals[idx:],
+        ) from (err.__cause__ or err)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        if self._is_retryable_error(exc):
+          raise RetryableBatchError(
+              tasks[idx:], source_tasks=originals[idx:]
+          ) from exc
+        self._record_batch_write_errors((originals[idx],))
+        self._safe_log_task_error(task)
+
+  def _try_process_batch(self, tasks: Sequence[_TaskT]) -> None:
+    """Runs `_process_batch(tasks)` once and isolates non-retryable errors."""
+    try:
+      self._process_batch(tasks)
+      return
+    except RetryableBatchError:
+      raise
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if self._is_retryable_error(exc):
+        raise RetryableBatchError(tasks) from exc
+      if len(tasks) == 1:
+        self._record_batch_write_errors(tasks)
+        self._safe_log_task_error(tasks[0])
+        return
+      logging.warning(
+          "%s batch write failed for %d tasks; falling back to per-task"
+          " replay.",
+          self._thread_name,
+          len(tasks),
+          exc_info=True,
+      )
+    # Replay outside the `except` block so per-task errors do not inherit the
+    # bulk exception as implicit `__context__`.
+    self._process_tasks_individually(tasks)
+
+  def _is_retryable_error(self, exc: BaseException) -> bool:
+    """Returns True if `exc` is a transient error eligible for recovery.
+
+    Defaults to standard Python network and timeout errors (`TimeoutError`,
+    `ConnectionError`) so unknown exceptions fail fast instead of masking bugs.
+    Concrete store writers (such as `SqlTrajectoryStore` and
+    `FileTrajectoryStore`) override this for backend-native exceptions and
+    delegate remaining errors to `super()._is_retryable_error(exc)`.
+
+    Args:
+      exc: Exception raised while persisting a task or batch.
+
+    Returns:
+      True if the failing write should trigger adaptive batching and
+      `_on_batch_failed`.
+    """
+    return isinstance(exc, (TimeoutError, ConnectionError))
+
   @abc.abstractmethod
   def _process_task(self, task: _TaskT) -> None:
     """Processes a single write task dequeued from the queue.
@@ -822,6 +907,39 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
       task: Container holding task payload.
     """
     ...
+
+  def _safe_on_batch_failed(
+      self, tasks: Sequence[_TaskT], exc: BaseException
+  ) -> None:
+    """Calls `_on_batch_failed` while suppressing any hook failure."""
+    try:
+      self._on_batch_failed(tasks, exc)
+    except Exception:  # pylint: disable=broad-exception-caught
+      logging.exception(
+          "%s failed while handling a failed write batch.",
+          self._thread_name,
+      )
+
+  def _on_batch_failed(
+      self, tasks: Sequence[_TaskT], exc: BaseException
+  ) -> None:
+    """Handles retryable tasks that failed persistence."""
+    trajectory_ids = sorted({t.trajectory_id for t in tasks})
+    logging.error(
+        "%s failed to process a write batch: dropped %d task(s) for"
+        " trajectory_ids=%s.",
+        self._thread_name,
+        len(tasks),
+        trajectory_ids,
+        exc_info=exc,
+    )
+
+  def _safe_log_task_error(self, task: _TaskT) -> None:
+    """Calls `_log_task_error(task)` while suppressing any logging failure."""
+    try:
+      self._log_task_error(task)
+    except Exception:  # pylint: disable=broad-exception-caught
+      logging.exception("%s failed to log a task error.", self._thread_name)
 
   def _log_task_error(self, task: _TaskT) -> None:
     """Logs an exception that occurred while processing a task.

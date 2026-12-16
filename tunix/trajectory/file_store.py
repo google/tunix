@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import datetime
 import functools
+import http
 import importlib
 import itertools
 import os
@@ -49,29 +50,42 @@ _STEPS_CHUNK_FILENAME_TEMPLATE: Final[str] = (
 _STEPS_CHUNK_FILENAME_REGEX: Final[re.Pattern[str]] = re.compile(
     r"^steps_(\d+)_(\d+)\.jsonl$"
 )
-# Canonical status codes (`grpc.StatusCode`) on `gfile.GOSError.status.code` or
-# `tf.errors.OpError.error_code` that indicate object write rate limits,
-# contention, or backend backpressure.
-_BATCHABLE_STATUS_CODES: Final[frozenset[int]] = frozenset({
+# Canonical `grpc.StatusCode` numbers on `gfile.GOSError.status.code` or
+# `tf.errors.OpError.error_code` indicating transient throttling or outages.
+_RETRYABLE_GRPC_STATUS_CODES: Final[frozenset[int]] = frozenset({
+    4,  # DEADLINE_EXCEEDED.
     8,  # RESOURCE_EXHAUSTED.
     10,  # ABORTED.
+    13,  # INTERNAL.
     14,  # UNAVAILABLE.
 })
-# HTTP status codes on cloud storage exceptions (`HttpError.code` /
-# `GoogleAPICallError.code`) for the same rate-limit and contention conditions.
-_BATCHABLE_HTTP_STATUS_CODES: Final[frozenset[int]] = frozenset({
-    409,  # Conflict.
-    429,  # Too Many Requests.
-    503,  # Service Unavailable.
+# Standard HTTP status codes on cloud storage exceptions indicating transient
+# throttling, contention, or server errors.
+_RETRYABLE_HTTP_STATUS_CODES: Final[frozenset[int]] = frozenset({
+    http.HTTPStatus.REQUEST_TIMEOUT,
+    http.HTTPStatus.CONFLICT,
+    http.HTTPStatus.TOO_MANY_REQUESTS,
+    http.HTTPStatus.INTERNAL_SERVER_ERROR,
+    http.HTTPStatus.BAD_GATEWAY,
+    http.HTTPStatus.SERVICE_UNAVAILABLE,
+    http.HTTPStatus.GATEWAY_TIMEOUT,
 })
+# Combined numeric allowlist (gRPC codes 0..16 and HTTP codes 400..599 are
+# disjoint, and exceptions such as `grpc.RpcError.code()` expose gRPC codes on
+# `.code`).
+_RETRYABLE_STATUS_CODES: Final[frozenset[int]] = (
+    _RETRYABLE_GRPC_STATUS_CODES | _RETRYABLE_HTTP_STATUS_CODES
+)
 # Status code prefix emitted by `pyarrow.fs.GcsFileSystem`
 # (`google-cloud-cpp`), e.g. `google::cloud::Status(UNAVAILABLE: ...)`.
 _GCS_STATUS_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"google::cloud::Status\(([A-Z_]+):"
 )
-# `google-cloud-cpp` status names indicating GCS throttling or contention.
-_BATCHABLE_GCS_STATUS_NAMES: Final[frozenset[str]] = frozenset({
+# `google-cloud-cpp` status names indicating transient GCS throttling or outage.
+_RETRYABLE_GCS_STATUS_NAMES: Final[frozenset[str]] = frozenset({
     "ABORTED",
+    "DEADLINE_EXCEEDED",
+    "INTERNAL",
     "RESOURCE_EXHAUSTED",
     "UNAVAILABLE",
 })
@@ -331,6 +345,39 @@ def _extract_gcs_status_code(exc: BaseException) -> str | None:
   return match.group(1) if match is not None else None
 
 
+def _normalize_status_code(raw: Any) -> int | None:
+  """Resolves a status code attribute or accessor into an integer."""
+  if callable(raw):
+    try:
+      raw = raw()
+    except (TypeError, NotImplementedError):
+      return None
+  # Unwrap enums (`StatusCode` -> `int`, `grpc.StatusCode` -> `(int, str)`).
+  value = getattr(raw, "value", raw)
+  if isinstance(value, tuple) and len(value) == 2:
+    code_int, _ = value
+    value = code_int
+  if isinstance(value, int) and not isinstance(value, bool):
+    return int(value)
+  return None
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
+  """Returns the highest-precedence normalized status code on `exc`, or None."""
+  status = getattr(exc, "status", None)
+  for raw in (
+      getattr(status, "canonical_code", None),
+      getattr(exc, "canonical_code", None),
+      getattr(status, "code", None),
+      getattr(exc, "error_code", None),
+      getattr(exc, "code", None),
+      getattr(exc, "status_code", None),
+  ):
+    if (code := _normalize_status_code(raw)) is not None:
+      return code
+  return None
+
+
 def _load_streaming_fs() -> tuple[Any, object] | None:
   """Loads PyArrow's C++ `GcsFileSystem` for GIL-free GCS I/O, or None."""
   global _streaming_fs_cache
@@ -569,6 +616,73 @@ def _merge_metrics(
   )
 
 
+def _is_task_unpersisted(
+    task: _FileWriteTask,
+    *,
+    persisted_step_ids: set[int],
+    metadata_persisted: bool,
+) -> bool:
+  """Returns True if `task` still carries step, metadata, or metrics data."""
+  if task.metrics is not None:
+    return True
+  if task.step is not None and task.step.step_id not in persisted_step_ids:
+    return True
+  return not metadata_persisted and task.metadata is not None
+
+
+def _unpersisted_trajectory_tasks(
+    batch: async_writer.TrajectoryBatch[_FileWriteTask],
+    *,
+    persisted_step_ids: set[int],
+    metadata_persisted: bool,
+) -> tuple[_FileWriteTask, ...]:
+  """Returns only the step, metadata, and metrics tasks not yet persisted."""
+  remaining: list[_FileWriteTask] = [
+      task
+      for task in batch.step_tasks
+      if task.step is None or task.step.step_id not in persisted_step_ids
+  ]
+  if not metadata_persisted and batch.latest_metadata_task is not None:
+    meta_task = batch.latest_metadata_task
+    if not any(t is meta_task for t in remaining):
+      if meta_task.step is not None:
+        # Strip `step` so retrying metadata never rewrites a committed step
+        # as an individual revision file.
+        meta_task = dataclasses.replace(meta_task, step=None)
+      remaining.append(meta_task)
+  if batch.merged_queued_metrics_task is not None:
+    remaining.append(batch.merged_queued_metrics_task)
+  return tuple(remaining)
+
+
+def _unpersisted_individual_tasks(
+    trajectory_tasks: Sequence[_FileWriteTask],
+    *,
+    persisted_step_ids: set[int],
+    metadata_persisted: bool,
+) -> tuple[tuple[_FileWriteTask, ...], tuple[_FileWriteTask, ...]]:
+  """Filters original tasks to unpersisted replay payloads and sources."""
+  remaining: list[_FileWriteTask] = []
+  sources: list[_FileWriteTask] = []
+  for task in trajectory_tasks:
+    if not _is_task_unpersisted(
+        task,
+        persisted_step_ids=persisted_step_ids,
+        metadata_persisted=metadata_persisted,
+    ):
+      continue
+    if (
+        task.metrics is None
+        and task.step is not None
+        and task.step.step_id in persisted_step_ids
+    ):
+      remaining.append(dataclasses.replace(task, step=None))
+    else:
+      remaining.append(task)
+    sources.append(task)
+  return tuple(remaining), tuple(sources)
+
+
 class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
   """Asynchronously writes trajectory metadata, step, and metrics files."""
 
@@ -657,19 +771,21 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
         )
     )
 
-  def _should_batch_on_error(self, exc: BaseException) -> bool:
-    """Returns True for rate-limit, contention, or backpressure errors."""
-    status = getattr(exc, "status", None)
-    status_code = getattr(status, "code", None) or getattr(
-        exc, "error_code", None
-    )
-    http_code = getattr(exc, "code", None)
-    if status_code is not None or http_code is not None:
-      return (
-          status_code in _BATCHABLE_STATUS_CODES
-          or http_code in _BATCHABLE_HTTP_STATUS_CODES
-      )
-    return _extract_gcs_status_code(exc) in _BATCHABLE_GCS_STATUS_NAMES
+  def _is_retryable_error(self, exc: BaseException) -> bool:
+    """Returns True for transient filesystem or cloud object-store errors."""
+    seen: set[int] = set()
+    curr: BaseException | None = exc
+    while curr is not None and id(curr) not in seen:
+      seen.add(id(curr))
+      if (code := _extract_status_code(curr)) is not None:
+        return code in _RETRYABLE_STATUS_CODES
+      if _extract_gcs_status_code(curr) in _RETRYABLE_GCS_STATUS_NAMES:
+        return True
+      if super()._is_retryable_error(curr):
+        return True
+      next_exc = getattr(curr, "cause", None)
+      curr = next_exc if isinstance(next_exc, BaseException) else curr.__cause__
+    return False
 
   def _get_write_executor(self) -> futures.ThreadPoolExecutor:
     """Lazily creates the bounded pool for parallel per-trajectory writes."""
@@ -700,7 +816,12 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
     if not has_dir and _is_local_filesystem(traj_dir):
       traj_dir.mkdir(parents=True, exist_ok=True)
 
-  def _write_steps(self, step_tasks: Sequence[_FileWriteTask]) -> None:
+  def _write_steps(
+      self,
+      step_tasks: Sequence[_FileWriteTask],
+      *,
+      persisted_step_ids: set[int] | None = None,
+  ) -> None:
     """Writes revised steps as `.json` and contiguous new runs as `.jsonl`."""
     if not step_tasks:
       return
@@ -731,6 +852,8 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
             _get_step_path(traj_dir, step_id),
             _dump_json(latest_step_by_id[step_id]),
         )
+        if persisted_step_ids is not None:
+          persisted_step_ids.add(step_id)
         continue
       new_step_ids.append(step_id)
 
@@ -753,6 +876,8 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
         _write_text(chunk_path, "\n".join(chunk_lines))
       with self._cache_lock:
         self._max_step_id_by_trajectory_id[traj_id] = last_step_id
+      if persisted_step_ids is not None:
+        persisted_step_ids.update(run)
 
   def _write_metadata(self, task: _FileWriteTask | None) -> None:
     """Writes `metadata.json` when the serialized metadata has changed."""
@@ -789,58 +914,41 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
       if len(self._metrics_by_trajectory_id) > _MAX_CACHED_METRICS:
         self._metrics_by_trajectory_id.popitem(last=False)
 
-  def _write_single_task(self, task: _FileWriteTask) -> None:
-    """Writes directory, step, metadata, and metrics for a single `task`."""
-    self._ensure_traj_dir(task.trajectory_id, task.traj_dir)
-    # Write step file before metadata.json so a crash or I/O error mid-write
-    # never leaves metadata.json advertising a newer trajectory state (such as
-    # COMPLETED) while the corresponding step file is missing on disk.
-    if task.step is not None:
-      self._write_steps((task,))
-    self._write_metadata(task)
-    self._write_metrics(task)
-
-  def _replay_failed_tasks(
-      self, tasks: Sequence[_FileWriteTask], trajectory_id: str
-  ) -> bool:
-    """Replays tasks for `trajectory_id` one by one after a batch failure."""
-    had_batchable_error = False
-    for task in tasks:
-      if task.trajectory_id != trajectory_id:
-        continue
-      try:
-        self._write_single_task(task)
-      except Exception as replay_exc:  # pylint: disable=broad-exception-caught
-        replay_exc.__context__ = None
-        self._record_batch_write_errors((task,))
-        self._safe_log_task_error(task)
-        if self._should_batch_on_error(replay_exc):
-          had_batchable_error = True
-    return had_batchable_error
-
   def _write_trajectory_batch(
       self,
       batch: async_writer.TrajectoryBatch[_FileWriteTask],
       trajectory_tasks: Sequence[_FileWriteTask],
-  ) -> bool:
-    """Persists one trajectory's coalesced batch; returns if error is batchable."""
+  ) -> None:
+    """Persists one trajectory's coalesced batch, raising on retryable error."""
     traj_dir = trajectory_tasks[0].traj_dir
+    persisted_step_ids: set[int] = set()
+    metadata_persisted = False
     try:
       self._ensure_traj_dir(batch.trajectory_id, traj_dir)
-      self._write_steps(batch.step_tasks)
+      self._write_steps(batch.step_tasks, persisted_step_ids=persisted_step_ids)
       self._write_metadata(batch.latest_metadata_task)
+      metadata_persisted = True
       self._write_metrics(batch.merged_queued_metrics_task)
-      return False
+      return
     except Exception as exc:  # pylint: disable=broad-exception-caught
-      if self._should_batch_on_error(exc):
-        self._record_batch_write_errors(trajectory_tasks)
-        logging.exception(
-            "%s failed to write trajectory batch (trajectory_id=%s) to %s.",
-            self._thread_name,
-            batch.trajectory_id,
-            traj_dir,
+      if self._is_retryable_error(exc):
+        unpersisted_tasks = _unpersisted_trajectory_tasks(
+            batch,
+            persisted_step_ids=persisted_step_ids,
+            metadata_persisted=metadata_persisted,
         )
-        return True
+        failed_source_tasks = tuple(
+            task
+            for task in trajectory_tasks
+            if _is_task_unpersisted(
+                task,
+                persisted_step_ids=persisted_step_ids,
+                metadata_persisted=metadata_persisted,
+            )
+        )
+        raise async_writer.RetryableBatchError(
+            unpersisted_tasks, source_tasks=failed_source_tasks
+        ) from exc
       logging.warning(
           "%s trajectory batch write failed (trajectory_id=%s) at %s;"
           " replaying trajectory tasks individually.",
@@ -849,7 +957,14 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
           traj_dir,
           exc_info=True,
       )
-      return self._replay_failed_tasks(trajectory_tasks, batch.trajectory_id)
+    individual_tasks, source_tasks = _unpersisted_individual_tasks(
+        trajectory_tasks,
+        persisted_step_ids=persisted_step_ids,
+        metadata_persisted=metadata_persisted,
+    )
+    self._process_tasks_individually(
+        individual_tasks, source_tasks=source_tasks
+    )
 
   def _execute_trajectory_batches(
       self,
@@ -857,42 +972,76 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
           async_writer.TrajectoryBatch[_FileWriteTask]
       ],
       tasks_by_id: Mapping[str, Sequence[_FileWriteTask]],
-  ) -> bool:
+  ) -> None:
     """Persists trajectory batches serially or via the bounded write pool."""
     if len(trajectory_batches) == 1:
       (batch,) = trajectory_batches
-      return self._write_trajectory_batch(
-          batch, tasks_by_id[batch.trajectory_id]
-      )
+      self._write_trajectory_batch(batch, tasks_by_id[batch.trajectory_id])
+      return
 
     executor = self._get_write_executor()
-    batch_futures: list[futures.Future[bool]] = []
+    batch_futures: list[
+        tuple[futures.Future[None], Sequence[_FileWriteTask]]
+    ] = []
     remaining_batches: Sequence[
         async_writer.TrajectoryBatch[_FileWriteTask]
     ] = ()
     for idx, batch in enumerate(trajectory_batches):
+      trajectory_tasks = tasks_by_id[batch.trajectory_id]
       try:
-        batch_futures.append(
+        batch_futures.append((
             executor.submit(
                 self._write_trajectory_batch,
                 batch,
-                tasks_by_id[batch.trajectory_id],
-            )
-        )
+                trajectory_tasks,
+            ),
+            trajectory_tasks,
+        ))
       except RuntimeError:
         # During interpreter shutdown, ThreadPoolExecutor rejects new tasks
         # before atexit drains live writers; finish remaining batches inline.
         remaining_batches = trajectory_batches[idx:]
         break
 
-    had_batchable_error = any(
-        [batch_future.result() for batch_future in batch_futures]
-    )
-    inline_results = [
-        self._write_trajectory_batch(batch, tasks_by_id[batch.trajectory_id])
-        for batch in remaining_batches
+    batch_calls: list[tuple[Callable[[], None], Sequence[_FileWriteTask]]] = [
+        (batch_future.result, trajectory_tasks)
+        for batch_future, trajectory_tasks in batch_futures
     ]
-    return had_batchable_error or any(inline_results)
+    batch_calls.extend(
+        (
+            functools.partial(
+                self._write_trajectory_batch,
+                batch,
+                tasks_by_id[batch.trajectory_id],
+            ),
+            tasks_by_id[batch.trajectory_id],
+        )
+        for batch in remaining_batches
+    )
+    failed_tasks: list[_FileWriteTask] = []
+    failed_source_tasks: list[_FileWriteTask] = []
+    first_exc: BaseException | None = None
+    for run_batch, trajectory_tasks in batch_calls:
+      try:
+        run_batch()
+      except async_writer.RetryableBatchError as err:
+        failed_tasks.extend(err.tasks)
+        failed_source_tasks.extend(err.source_tasks)
+        if first_exc is None:
+          first_exc = err.__cause__ or err
+      except Exception:  # pylint: disable=broad-exception-caught
+        self._record_batch_write_errors(trajectory_tasks)
+        logging.exception(
+            "%s failed unexpectedly while writing trajectory batch"
+            " (trajectory_id=%s).",
+            self._thread_name,
+            trajectory_tasks[0].trajectory_id,
+        )
+
+    if failed_tasks:
+      raise async_writer.RetryableBatchError(
+          failed_tasks, source_tasks=failed_source_tasks
+      ) from first_exc
 
   def _process_batch(self, tasks: Sequence[_FileWriteTask]) -> None:
     """Writes coalesced step, metadata, and metrics files for task batches."""
@@ -905,10 +1054,7 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
     for task in tasks:
       tasks_by_id[task.trajectory_id].append(task)
 
-    if self._execute_trajectory_batches(trajectory_batches, tasks_by_id):
-      self._increase_batch_wait()
-    else:
-      self._decrease_batch_wait()
+    self._execute_trajectory_batches(trajectory_batches, tasks_by_id)
 
   def _process_task(self, task: _FileWriteTask) -> None:
     """Processes a single write task by writing metadata, step, or metrics.
@@ -928,8 +1074,28 @@ class _AsyncFileWriter(async_writer.AsyncWriter[_FileWriteTask]):
     Raises:
       RuntimeError: If the task has a step but `to_atif()` was not called first,
         so its step file path is unknown.
+      async_writer.RetryableBatchError: If a retryable error occurs after the
+        step has already persisted, carrying a step-stripped copy (`step=None`)
+        and `source_tasks=(task,)`.
     """
-    self._write_single_task(task)
+    self._ensure_traj_dir(task.trajectory_id, task.traj_dir)
+    # Write step file before metadata.json so a crash or I/O error mid-write
+    # never leaves metadata.json advertising a newer trajectory state (such as
+    # COMPLETED) while the corresponding step file is missing on disk.
+    step_persisted = False
+    try:
+      if task.step is not None:
+        self._write_steps((task,))
+        step_persisted = True
+      self._write_metadata(task)
+      self._write_metrics(task)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if step_persisted and self._is_retryable_error(exc):
+        raise async_writer.RetryableBatchError(
+            (dataclasses.replace(task, step=None),),
+            source_tasks=(task,),
+        ) from exc
+      raise
 
   def _log_task_error(self, task: _FileWriteTask) -> None:
     """Logs detailed task error with trajectory and filesystem path context.

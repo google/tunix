@@ -919,11 +919,37 @@ class SqlStoreWriterTest(parameterized.TestCase):
       (
           "disconnection_error",
           sa.exc.DisconnectionError("connection closed"),
+          True,
+      ),
+      (
+          "interface_error_connection_invalidated",
+          sa.exc.InterfaceError(
+              "connection already closed",
+              None,
+              Exception(),
+              connection_invalidated=True,
+          ),
+          True,
+      ),
+      (
+          "interface_error_not_invalidated",
+          sa.exc.InterfaceError(
+              "bad bind parameter",
+              None,
+              Exception(),
+              connection_invalidated=False,
+          ),
           False,
       ),
+      ("timeout_error", TimeoutError("socket timed out"), True),
       (
           "integrity_error",
           sa.exc.IntegrityError("duplicate key", None, Exception()),
+          False,
+      ),
+      (
+          "data_error",
+          sa.exc.DataError("invalid data", None, Exception()),
           False,
       ),
       (
@@ -931,16 +957,19 @@ class SqlStoreWriterTest(parameterized.TestCase):
           sa.exc.ProgrammingError("syntax error", None, Exception()),
           False,
       ),
+      (
+          "statement_error",
+          sa.exc.StatementError("bad bind", None, None, ValueError("bad")),
+          False,
+      ),
       ("value_error", ValueError("invalid payload"), False),
   )
-  def test_should_batch_on_error_with_exception_returns_expected_decision(
+  def test_is_retryable_error_with_exception_returns_expected_decision(
       self, error: Exception, expected: bool
   ) -> None:
     writer = self._create_writer()
 
-    is_batchable = writer._should_batch_on_error(error)
-
-    self.assertEqual(is_batchable, expected)
+    self.assertEqual(writer._is_retryable_error(error), expected)
 
   def test_enqueue_write_after_operational_error_batches_multi_row_upserts(
       self,
@@ -1475,7 +1504,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
     self.assertEqual(only_run["run_id"], "run_valid_batch")
     self.assertLen(self._fetch_steps(), 1)
 
-  def test_enqueue_write_in_batch_mode_on_bulk_operational_error_rolls_back_and_increases_wait(
+  def test_enqueue_write_in_batch_mode_on_bulk_operational_error_rolls_back_and_hands_off(
       self,
   ) -> None:
     writer = self._create_writer(
@@ -1486,7 +1515,12 @@ class SqlStoreWriterTest(parameterized.TestCase):
     )
     self.assertAlmostEqual(writer.batch_wait_s, 0.05)
 
-    with self.assertLogs(level=logging.ERROR) as captured_logs:
+    with (
+        mock.patch.object(
+            writer, "_on_batch_failed", wraps=writer._on_batch_failed
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.ERROR) as captured_logs,
+    ):
       with writer.hold_batch():
         writer.enqueue_write(
             run_id="run_contention",
@@ -1503,6 +1537,12 @@ class SqlStoreWriterTest(parameterized.TestCase):
     self.assertIn(
         "failed to process a write batch", "\n".join(captured_logs.output)
     )
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertEqual(
+        [t.step.step_id for t in failed_tasks if t.step is not None], [1, 2]
+    )
+    self.assertIsInstance(failed_exc, sa.exc.OperationalError)
     self.assertEqual(self.transaction_begins, 1)
     self.assertEmpty(self._fetch_runs())
     self.assertEmpty(self._fetch_trajectories())
@@ -1511,29 +1551,20 @@ class SqlStoreWriterTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       (
-          "non_batchable_replay_error_decays_wait",
+          "permanent_replay_error_decays_wait",
           sa.exc.IntegrityError("bulk integrity failure", None, Exception()),
           sa.exc.IntegrityError("poisoned step 2", None, Exception()),
-          0.04,
       ),
       (
-          "batchable_replay_error_steps_up_wait",
-          sa.exc.IntegrityError("bulk integrity failure", None, Exception()),
-          sa.exc.OperationalError("step 2 lock timeout", None, Exception()),
-          0.10,
-      ),
-      (
-          "non_sqlalchemy_bulk_error_replays_per_task",
+          "non_sqlalchemy_permanent_bulk_error_replays_per_task",
           TypeError("simulated bulk serialization error"),
           ValueError("poisoned step 2 value"),
-          0.04,
       ),
   )
-  def test_enqueue_write_in_batch_mode_on_non_batchable_bulk_error_replays_per_task(
+  def test_enqueue_write_in_batch_mode_on_permanent_bulk_error_replays_per_task(
       self,
       bulk_error: Exception,
       step_2_error: Exception,
-      expected_wait_s: float,
   ) -> None:
     writer = self._create_writer(
         bulk_transaction_error=bulk_error,
@@ -1542,7 +1573,12 @@ class SqlStoreWriterTest(parameterized.TestCase):
     )
     self.assertAlmostEqual(writer.batch_wait_s, 0.05)
 
-    with self.assertLogs(level=logging.WARNING) as captured_logs:
+    with (
+        mock.patch.object(
+            writer, "_on_batch_failed", wraps=writer._on_batch_failed
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.WARNING) as captured_logs,
+    ):
       with writer.hold_batch():
         writer.enqueue_write(
             run_id="run_fallback",
@@ -1566,9 +1602,66 @@ class SqlStoreWriterTest(parameterized.TestCase):
     )
     (replay_exc,) = self._find_error_exceptions(captured_logs.records)
     self.assertIsNone(replay_exc.__context__)
-    step_1, step_3 = self._fetch_steps()
-    self.assertEqual((step_1["step_id"], step_3["step_id"]), (1, 3))
-    self.assertAlmostEqual(writer.batch_wait_s, expected_wait_s)
+    mock_on_batch_failed.assert_not_called()
+    self.assertEqual(
+        tuple(step["step_id"] for step in self._fetch_steps()),
+        (1, 3),
+    )
+    self.assertAlmostEqual(writer.batch_wait_s, 0.04)
+
+  def test_enqueue_write_in_batch_mode_when_replay_hits_operational_error_hands_off_tail(
+      self,
+  ) -> None:
+    writer = self._create_writer(
+        bulk_transaction_error=sa.exc.IntegrityError(
+            "bulk integrity failure", None, Exception()
+        ),
+        error_by_step_id={
+            2: sa.exc.OperationalError("step 2 lock timeout", None, Exception())
+        },
+        batch_mode=True,
+    )
+    self.assertAlmostEqual(writer.batch_wait_s, 0.05)
+
+    with (
+        mock.patch.object(
+            writer, "_on_batch_failed", wraps=writer._on_batch_failed
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.WARNING) as captured_logs,
+    ):
+      with writer.hold_batch():
+        writer.enqueue_write(
+            run_id="run_fallback",
+            metadata=trajectory_testing.METADATA_2,
+            step=trajectory_testing.STEP_2_1,
+        )
+        writer.enqueue_write(
+            run_id="run_fallback",
+            metadata=trajectory_testing.METADATA_2,
+            step=trajectory_testing.STEP_2_2,
+        )
+        writer.enqueue_write(
+            run_id="run_fallback",
+            metadata=trajectory_testing.METADATA_2,
+            step=trajectory_testing.STEP_2_3,
+        )
+      writer.flush()
+
+    self.assertIn(
+        "falling back to per-task replay", "\n".join(captured_logs.output)
+    )
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertEqual(
+        tuple(t.step.step_id for t in failed_tasks if t.step is not None),
+        (2, 3),
+    )
+    self.assertIsInstance(failed_exc, sa.exc.OperationalError)
+    self.assertEqual(
+        tuple(step["step_id"] for step in self._fetch_steps()),
+        (1,),
+    )
+    self.assertAlmostEqual(writer.batch_wait_s, 0.10)
 
   def test_enqueue_write_with_nul_bytes_strips_nul_and_preserves_backslashes(
       self,
@@ -1598,6 +1691,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
         saved_step["payload"]["message"],
         "stdoutclean and " + r"literal\u0000text",
     )
+
 
 class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
   """Unit tests for SqlTrajectoryStore initialization and lifecycle behavior."""
@@ -2807,8 +2901,10 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
 
   @parameterized.named_parameters(
       (
-          "operational_error",
-          sa.exc.OperationalError("simulated lock timeout", None, Exception()),
+          "integrity_error_permanent",
+          sa.exc.IntegrityError(
+              "simulated constraint error", None, Exception()
+          ),
       ),
       (
           "statement_error",

@@ -154,20 +154,23 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
        oldest 50% LRU chunk when capacity is reached to eliminate redundant
        database roundtrips and PostgreSQL MVCC/index bloat.
     4. Unified 3-Stage Transactional Pipeline (Single Task & Multi-Row Batch):
-       Both single-task steady-state writes (`_process_task`) and contention
-       batches (`_process_batch`) execute `_execute_batch_transaction`:
+       Both `_process_batch` (steady-state and multi-row batches) and
+       `_process_task` (per-task fallback replay) execute
+       `_execute_batch_transaction`:
          a. In-memory normalization and cache filtering per table.
          b. Foreign-key-ordered multi-row `INSERT ... ON CONFLICT` statements
             inside a single transaction (`runs` -> `trajectories` -> `steps`
             and `trajectory_metrics`).
          c. Post-commit cache updates once the transaction commits.
-       Non-batchable bulk errors fall back to `super()._process_batch` to
-       isolate the failing task and persist the remaining valid tasks.
+       Non-retryable bulk errors fall back to per-task replay in
+       `AsyncWriter._try_process_batch` to isolate the failing task and persist
+       the remaining valid tasks.
     5. Best-Effort Fault Tolerance:
-       Persistence errors (transient database disconnections, lock timeouts)
-       are logged with full traceback via `_log_task_error` (or at the batch
-       level when a bulk contention error aborts a batch) and suppressed to
-       prevent crashing training loops.
+       Retryable persistence errors (transient database disconnections, lock
+       timeouts) step up `_batch_wait_s` and route unpersisted tasks to
+       `_on_batch_failed`. Non-retryable task errors are logged via
+       `_log_task_error`. All errors are suppressed to prevent crashing training
+       loops.
     6. Caller-Owned Status:
        Trajectory status is only ever reported by the caller. This writer never
        infers one; a row it creates starts at UNKNOWN, and a write that states
@@ -346,39 +349,24 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
     metadata_by_traj[traj_id] = metadata_payload
     metadata_by_traj.move_to_end(traj_id)
 
-  def _should_batch_on_error(self, exc: BaseException) -> bool:
-    """Returns True for database lock contention or pool timeout errors."""
-    return isinstance(
+  def _is_retryable_error(self, exc: BaseException) -> bool:
+    """Returns True for transient SQL connection, lock, or timeout errors."""
+    if isinstance(
         exc,
         (
             sa.exc.OperationalError,
             sa.exc.TimeoutError,
+            sa.exc.DisconnectionError,
         ),
-    )
+    ):
+      return True
+    if isinstance(exc, sa.exc.DBAPIError) and exc.connection_invalidated:
+      return True
+    return super()._is_retryable_error(exc)
 
   def _process_batch(self, tasks: Sequence[async_writer.WriteTask]) -> None:
-    """Upserts a batch in one transaction, falling back per task on data error."""
-    if len(tasks) <= 1:
-      super()._process_batch(tasks)
-      return
-
-    try:
-      self._execute_batch_transaction(tasks)
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-      if self._should_batch_on_error(exc):
-        raise
-      logging.warning(
-          "%s bulk transaction failed for %d tasks; falling back to per-task"
-          " replay.",
-          self._thread_name,
-          len(tasks),
-          exc_info=True,
-      )
-    else:
-      self._decrease_batch_wait()
-      return
-
-    super()._process_batch(tasks)
+    """Upserts a batch in one transaction; AsyncWriter handles failure routing."""
+    self._execute_batch_transaction(tasks)
 
   def _process_task(self, task: async_writer.WriteTask) -> None:
     """Persists a single write task through the unified transaction pipeline."""
