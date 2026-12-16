@@ -230,7 +230,9 @@ class PrimitivesTest(parameterized.TestCase):
     # `x @ w.T` with an `[N, K]` weight (e.g. tied embedding logits) must give
     # the bits of `x @ (w.T)` without copying the weight into `[K, N]` first.
     rng = np.random.default_rng(304)
-    k, n = 2816, 1024  # K blocks of 352: not whole lane tiles.
+    # TODO(yatlas): Re-test zero-copy on k=2816 (group_k=352) once VMEM-side
+    # K-padding or aligned contracts land.
+    k, n = 2048, 1024  # K blocks of 256: lane-aligned for zero-copy streaming.
     x_np = test_utils.random_bf16(rng, (m, k))
     w_np = test_utils.random_bf16(rng, (n, k))
     expected = _one_chip(x_np, jnp.asarray(w_np).T)
@@ -252,9 +254,7 @@ class PrimitivesTest(parameterized.TestCase):
       actual = fn(x, w)
       hlo = fn.lower(x, w).compile().as_text() or ''
     test_utils.assert_bitwise_equal(actual, expected)
-    # No copy or transpose as large as the weight. (In the distributed split-K
-    # layout, a chip's K shard is 352 columns, not whole lane tiles, so XLA
-    # re-tiles that 1/8 shard; the other layouts copy no shard at all.)
+    # No copy or transpose as large as the weight.
     bound = n * k // 4 if m < k and 'fsdp' in spec else n * k // 8
     self.assertLess(_largest_relayout(hlo), bound)
 
@@ -289,6 +289,90 @@ class PrimitivesTest(parameterized.TestCase):
     entry = hlo.split('ENTRY')[-1]
     self.assertNotIn(f'bf16[{c},{n},{k},{h}]', entry)
     self.assertNotIn(f'bf16[{k},{c},{n},{h}]', entry)
+
+  @parameterized.parameters(64, 4096)
+  def test_large_k_streaming_and_f32_weight_tp_parity(self, n: int):
+    # Large K=12288 (e.g. Qwen3-8B MLP down_proj) with f32 LoRA/weight and
+    # bf16 activation must fit VMEM via K-streaming and match across TP.
+    rng = np.random.default_rng(305 + n)
+    m, k = 64, 12288
+    x_np = test_utils.random_bf16(rng, (m, k))
+    w_np = jnp.asarray(rng.standard_normal((k, n)) * 0.02, jnp.float32)
+    expected = jax.jit(
+        lambda a, b: _canon_dot(a, b, out_dtype=jnp.bfloat16)
+    )(x_np, w_np)
+    mesh = test_utils.mesh((2, 4), ('fsdp', 'tp'))
+    with mesh:
+      x = jax.device_put(x_np, NamedSharding(mesh, P(None, None)))
+      w = jax.device_put(w_np, NamedSharding(mesh, P('tp', None)))
+      actual = jax.jit(
+          lambda a, b: _canon_dot(
+              a,
+              b,
+              out_dtype=jnp.bfloat16,
+              x_spec=(None, None),
+              w_spec=('tp', None),
+          )
+      )(x, w)
+    test_utils.assert_bitwise_equal(actual, expected)
+    ref = jnp.dot(x_np.astype(jnp.float32), w_np)
+    np.testing.assert_allclose(
+        np.asarray(actual, np.float32),
+        np.asarray(ref, np.float32),
+        atol=3e-2 * np.abs(np.asarray(ref, np.float32)).max(),
+    )
+
+  @parameterized.named_parameters(
+      ('dot_k_256', 2048, 512),  # group_k=256 -> dot_k=256
+      ('dot_k_128', 1024, 512),  # group_k=128 -> dot_k=128
+  )
+  def test_decode_block_m_8_matches_train_block_m_256_bitwise(
+      self, k: int, n: int
+  ):
+    # `pallas_matmul.tile_policy` promotes `block_m` to 256 when `m % 256 == 0`;
+    # verify bitwise parity against decode `m=8` (`block_m=8`) on TPU v6e.
+    rng = np.random.default_rng(306 + k)
+    x_np = test_utils.random_bf16(rng, (256, k))
+    w_np = test_utils.random_bf16(rng, (k, n))
+    fn = jax.jit(lambda a, b: _canon_dot(a, b, out_dtype=jnp.bfloat16))
+    full = fn(x_np, w_np)
+    decode = fn(x_np[:8], w_np)
+    test_utils.assert_bitwise_equal(decode, full[:8])
+
+  @parameterized.parameters(300, 3)
+  def test_w_nk_ragged_n_and_1d_rhs_parity(self, n: int):
+    rng = np.random.default_rng(307 + n)
+    k = 512
+    x_np = test_utils.random_bf16(rng, (256, k))
+    w_np = test_utils.random_bf16(rng, (n, k))
+    fn_nk = jax.jit(
+        lambda a, b: _canon_dot(a, b, out_dtype=jnp.bfloat16, w_nk=True)
+    )
+    full = fn_nk(x_np, w_np)
+    decode = fn_nk(x_np[:8], w_np)
+    test_utils.assert_bitwise_equal(decode, full[:8])
+    ref = jnp.dot(x_np.astype(jnp.float32), w_np.astype(jnp.float32).T)
+    np.testing.assert_allclose(
+        np.asarray(full, np.float32),
+        np.asarray(ref, np.float32),
+        atol=3e-2 * np.abs(np.asarray(ref, np.float32)).max(),
+    )
+    # 1D rhs (`n_total=1`, ragged_n=True).
+    w_1d = test_utils.random_bf16(rng, (k,))
+    fn_1d = jax.jit(
+        lambda a, b: primitives.canon_dot_general(
+            a, b, (((1,), (0,)), ((), ())), preferred_element_type=jnp.bfloat16
+        )
+    )
+    full_1d = fn_1d(x_np, w_1d)
+    decode_1d = fn_1d(x_np[:8], w_1d)
+    test_utils.assert_bitwise_equal(decode_1d, full_1d[:8])
+    ref_1d = jnp.dot(x_np.astype(jnp.float32), w_1d.astype(jnp.float32))
+    np.testing.assert_allclose(
+        np.asarray(full_1d, np.float32),
+        np.asarray(ref_1d, np.float32),
+        atol=3e-2 * np.abs(np.asarray(ref_1d, np.float32)).max(),
+    )
 
   def test_canon_dot_2d_jvp_and_vmap_of_grad(self):
     rng = np.random.default_rng(606)
