@@ -16,20 +16,19 @@
 
 import abc
 import dataclasses
-from typing import Any, List, Optional, Tuple
+from typing import Any, Generic, Optional, Tuple, TypeVar
 
-import jax
-from jax import numpy as jnp
-import jaxtyping
 import numpy as np
 from tunix.common import configs
 
 CacheConfig = configs.CacheConfig
 RolloutConfig = configs.RolloutConfig
-from tunix.generate import mappings
 
 ABC = abc.ABC
 abstractmethod = abc.abstractmethod
+
+TensorT = TypeVar("TensorT")
+ParamsT = TypeVar("ParamsT")
 
 
 @dataclasses.dataclass
@@ -39,10 +38,8 @@ class RolloutOutput:
   # Generated samples from the model.
   text: list[str]
 
-  # Unpadded per-step logits used during sampling.
-  # TODO(tsbao): consider enforcing this to be np.ndarray as well,
-  # but let's solve it as part of the IS effort.
-  logits: list[jax.Array] | None
+  # Unpadded per-step host logits used during sampling.
+  logits: list[np.ndarray] | None
 
   # Unpadded tokens corresponding to the generated samples.
   # Since tokens need to be transfered to RAM for decoding, we use numpy array
@@ -73,7 +70,7 @@ class RolloutOutput:
   topk_logprobs: list[np.ndarray] | None = None
 
 
-class BaseRollout(ABC):
+class BaseRollout(ABC, Generic[TensorT, ParamsT]):
   """Base RolloutWorker."""
 
   @abstractmethod
@@ -92,15 +89,15 @@ class BaseRollout(ABC):
   @abstractmethod
   def get_per_token_logps(
       self,
-      prompt_tokens: jax.Array,
-      completion_tokens: jax.Array,
-  ) -> jax.Array:
+      prompt_tokens: TensorT,
+      completion_tokens: TensorT,
+  ) -> TensorT:
     """Returns per-token log probabilities from the model."""
 
   @abstractmethod
   def update_params(
       self,
-      params: jaxtyping.PyTree,
+      params: ParamsT,
       filter_types: Optional[Tuple[Any, ...]] = None,
   ) -> None:
     """Updates the rollout model parameters."""
@@ -120,7 +117,7 @@ class BaseRollout(ABC):
   def release_for_training(
       self,
       free_weights: bool = True,
-      src_state: jaxtyping.PyTree | None = None,
+      src_state: ParamsT | None = None,
   ) -> None:
     """Releases rollout HBM resources before training when colocated."""
     del free_weights, src_state

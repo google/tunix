@@ -33,6 +33,7 @@ from tunix.deployment.runtime import context as context_lib
 from tunix.models import automodel
 from tunix.rl.inference import inference_worker as rl_inference_worker
 from tunix.rl.infra.worker import inference_worker as exp_inference_worker
+from tunix.utils import mesh as mesh_lib
 
 LOCAL_WORKER_ID = "reference-inference-0"
 
@@ -79,7 +80,11 @@ def main(
   pad_id, eos_id = node_utils.pad_and_eos_ids(node_utils.load_hf_tokenizer(hp))
 
   logging.info("Creating inference mesh...")
-  mesh = node_utils.create_mesh(hp, _REFERENCE_KEY, "Inference")
+  mesh = mesh_lib.create_mesh(
+      node_utils.mesh_shape_2d(hp, _REFERENCE_KEY, "Inference"),
+      node_utils.MESH_AXIS_NAMES,
+      allow_split_physical_axes=True,
+  )
   logging.info("Inference mesh: %s", mesh)
 
   logging.info("Loading frozen reference model...")

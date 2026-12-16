@@ -16,8 +16,6 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-import dataclasses
-import itertools
 import json
 import os
 import pathlib
@@ -31,7 +29,6 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
-import jax
 import transformers
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
@@ -1211,17 +1208,15 @@ class LoadHfTokenizerTest(absltest.TestCase):
     )
 
 
-class CreateMeshTest(absltest.TestCase):
+class MeshShape2dTest(absltest.TestCase):
 
-  def test_validates_device_count(self):
-    hp = resolve_config.initialize(["actor_model_config.mesh.shape=(2,2)"])
-    with mock.patch.object(jax, "device_count", return_value=2):
-      with self.assertRaisesRegex(
-          ValueError, "Trainer mesh dimensions must multiply"
-      ):
-        node_utils.create_mesh(hp, "actor_model_config", "Trainer")
+  def test_returns_fsdp_tp_shape(self):
+    hp = resolve_config.initialize(["actor_model_config.mesh.shape=(2,4)"])
+    self.assertEqual(
+        node_utils.mesh_shape_2d(hp, "actor_model_config", "Trainer"), (2, 4)
+    )
 
-  def test_rejects_non_2d_dp_or_expert_axes(self):
+  def test_rejects_non_2d_dp_axis(self):
     hp = resolve_config.initialize([
         "actor_model_config.mesh.shape=(2,1,2)",
         "actor_model_config.mesh.axis_names=('dp','fsdp','tp')",
@@ -1229,49 +1224,17 @@ class CreateMeshTest(absltest.TestCase):
     with self.assertRaisesRegex(
         ValueError, "only supports 2D \\('fsdp', 'tp'\\) sharding"
     ):
-      node_utils.create_mesh(hp, "actor_model_config", "Trainer")
+      node_utils.mesh_shape_2d(hp, "actor_model_config", "Trainer")
 
-  def test_builds_fsdp_tp_mesh(self):
-    # Uses the real device count, which differs across CPU test environments.
-    num_devices = jax.device_count()
-    hp = resolve_config.initialize(
-        [f"actor_model_config.mesh.shape=({num_devices},1)"]
-    )
-    mesh = node_utils.create_mesh(hp, "actor_model_config", "Trainer")
-    self.assertEqual(mesh.axis_names, ("fsdp", "tp"))
-    self.assertEqual(mesh.devices.shape, (num_devices, 1))
-
-  def test_splits_physical_axes_when_the_shape_needs_it(self):
-    # An (8, 8) mesh on a 4x4x4 v5p slice, where no product of whole physical
-    # axes (4, 4, 4) equals 8.
-    devices = [
-        _FakeTpuDevice(id=i, coords=coords)
-        for i, coords in enumerate(
-            itertools.product(range(4), range(4), range(4))
-        )
-    ]
-    hp = resolve_config.initialize(["actor_model_config.mesh.shape=(8,8)"])
-    with (
-        mock.patch.object(jax, "devices", return_value=devices),
-        mock.patch.object(jax, "device_count", return_value=len(devices)),
-        mock.patch.object(node_utils, "Mesh", autospec=True) as mesh_cls,
+  def test_rejects_non_2d_expert_axis(self):
+    hp = resolve_config.initialize([
+        "actor_model_config.mesh.shape=(1,2,2)",
+        "actor_model_config.mesh.axis_names=('fsdp','tp','expert')",
+    ])
+    with self.assertRaisesRegex(
+        ValueError, "only supports 2D \\('fsdp', 'tp'\\) sharding"
     ):
-      node_utils.create_mesh(hp, "actor_model_config", "Trainer")
-    device_mesh = mesh_cls.call_args.args[0]
-    self.assertEqual(device_mesh.shape, (8, 8))
-    self.assertCountEqual([d.id for d in device_mesh.flat], range(64))
-
-
-@dataclasses.dataclass(frozen=True)
-class _FakeTpuDevice:
-  """The device attributes `mesh_utils.create_device_mesh` reads on TPU."""
-
-  id: int
-  coords: tuple[int, int, int]
-  platform: str = "tpu"
-  device_kind: str = "TPU v5p"
-  core_on_chip: int = 0
-  process_index: int = 0
+      node_utils.mesh_shape_2d(hp, "actor_model_config", "Trainer")
 
 
 class EnsureLocalSafetensorsTest(absltest.TestCase):

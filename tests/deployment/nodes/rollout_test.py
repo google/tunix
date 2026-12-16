@@ -19,11 +19,30 @@ from collections.abc import Mapping
 import contextlib
 import dataclasses
 import functools
+import importlib
 import json
 import os
+import subprocess
+import sys
 from typing import Any
 from unittest import mock
 
+_LAZY_SUBPROCESS_ENV = "_TUNIX_NODES_ROLLOUT_LAZY_SUBPROCESS"
+if _lazy_target := os.environ.get(_LAZY_SUBPROCESS_ENV):
+  importlib.import_module(f"tunix.deployment.nodes.{_lazy_target}")
+  _bad = [
+      m
+      for m in sys.modules
+      if m in ("jax", "flax", "orbax")
+      or m.startswith(("jax.", "flax.", "orbax."))
+  ]
+  if _bad:
+    raise AssertionError(
+        f"Unexpected eager imports for {_lazy_target}: {_bad}"
+    )
+  sys.exit(0)
+
+# pylint: disable=g-import-not-at-top
 from absl.testing import absltest
 import jax.numpy as jnp
 from tunix.deployment.launch import resolve_config
@@ -37,9 +56,13 @@ from tunix.rl.common import gcs_cache
 from tunix.rl.common import otel_setup
 from tunix.rl.rollout import inprocess_vllm_sampler
 from tunix.rl.rollout import vanilla_sampler
+from tunix.rl.rollout import vllm_from_hf_manifest
 from tunix.rl.rollout import vllm_sampler
+from tunix.rl.weight_sync import fs_synchronizer
 from tunix.rl.weight_sync import weight_sync as weight_sync_lib
 from tunix.utils import maxtext_utils
+from tunix.utils import mesh as mesh_lib
+# pylint: enable=g-import-not-at-top
 
 # A MaxText rollout gets real weights only from a MaxText trainer over Raiden.
 _MAXTEXT_ROLLOUT_ARGV = (
@@ -627,7 +650,7 @@ class CreateRolloutWorkerTest(absltest.TestCase):
         mock.patch.object(
             node_utils, "ensure_local_safetensors", return_value="/models/q"
         ) as mock_ensure,
-        mock.patch.object(node_utils, "create_mesh", return_value=mesh),
+        mock.patch.object(mesh_lib, "create_mesh", return_value=mesh),
         mock.patch.object(
             automodel.AutoModel,
             "from_pretrained",
@@ -708,7 +731,7 @@ class CreateRolloutWorkerTest(absltest.TestCase):
         mock.patch.object(
             rollout, "_import_vllm_sampler", return_value=mock.Mock()
         ),
-        mock.patch.object(node_utils, "create_mesh"),
+        mock.patch.object(mesh_lib, "create_mesh"),
         mock.patch.object(
             inprocess_vllm_sampler, "InprocessVllmSampler"
         ) as sampler_cls,
@@ -907,12 +930,12 @@ class SamplerTest(absltest.TestCase):
 
     with (
         mock.patch.object(
-            rollout.automodel,
+            automodel,
             "call_model_config",
             return_value=mock.sentinel.model_cfg,
         ),
         mock.patch.object(
-            rollout.vllm_from_hf_manifest,
+            vllm_from_hf_manifest,
             "resolve_vllm_jax_from_hf_manifest_builder",
             return_value=_vllm_jax_builder,
         ),
@@ -924,10 +947,8 @@ class SamplerTest(absltest.TestCase):
     if delegate is None or not delegate._synchronizers:
       self.fail("mode=fs built no synchronizer.")
     synchronizer = delegate._synchronizers[0]
-    self.assertIsInstance(
-        synchronizer, rollout.fs_synchronizer.FSSynchronizer
-    )
-    assert isinstance(synchronizer, rollout.fs_synchronizer.FSSynchronizer)
+    self.assertIsInstance(synchronizer, fs_synchronizer.FSSynchronizer)
+    assert isinstance(synchronizer, fs_synchronizer.FSSynchronizer)
     # Inference-only buffers (cos_sin_cache) are filtered out before
     # building dst_shapes; vLLM `model.` prefix is dropped by param_key.
     synchronizer.bind({
@@ -971,7 +992,7 @@ class SamplerTest(absltest.TestCase):
 
     # Families without `HF -> vllm_jax` manifest support fail fast pre-init.
     with mock.patch.object(
-        rollout.vllm_from_hf_manifest,
+        vllm_from_hf_manifest,
         "resolve_vllm_jax_from_hf_manifest_builder",
         side_effect=ValueError("vllm_jax HF manifest is not supported"),
     ):
@@ -985,12 +1006,12 @@ class SamplerTest(absltest.TestCase):
 
     with (
         mock.patch.object(
-            rollout.automodel,
+            automodel,
             "call_model_config",
             return_value=mock.sentinel.moe_cfg,
         ),
         mock.patch.object(
-            rollout.vllm_from_hf_manifest,
+            vllm_from_hf_manifest,
             "resolve_vllm_jax_from_hf_manifest_builder",
             return_value=_reject_moe,
         ),
@@ -1012,7 +1033,7 @@ class SamplerTest(absltest.TestCase):
             ),
             mock.patch.object(rollout, "_import_vllm_sampler"),
             mock.patch.object(
-                rollout.node_utils, "create_mesh", return_value=mock.sentinel.m
+                mesh_lib, "create_mesh", return_value=mock.sentinel.m
             ),
             mock.patch(
                 "tunix.rl.rollout.inprocess_vllm_sampler."
@@ -1370,7 +1391,7 @@ class EvalCheckpointConfigTest(absltest.TestCase):
       with (
           mock.patch.object(rollout, "_import_vllm_sampler"),
           mock.patch.object(
-              rollout.node_utils, "create_mesh"
+              mesh_lib, "create_mesh"
           ) as mock_create_mesh,
           mock.patch(
               "tunix.rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler"
@@ -1724,11 +1745,46 @@ class RolloutMainTest(absltest.TestCase):
           ],
           context=ctx_torch,
       )
-      self.assertEqual(os.environ["VLLM_TPU_RPA_VERSION"], "2")
+      self.assertNotIn("VLLM_TPU_RPA_VERSION", os.environ)
+      self.assertNotIn("DISABLE_MOSAIC_ATTN", os.environ)
+      self.assertEqual(os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"], "1")
     mock_restore_torch.assert_not_called()
     ctx_torch.initialize_runtime.assert_called_once_with(
         execution_target.TORCH_TPU
     )
+
+  def test_main_jax_tpu_sets_jax_vllm_tpu_env_vars(self):
+    worker_service = mock.MagicMock(trajectory_store=None)
+    ctx_jax_tpu = mock.Mock()
+    with contextlib.ExitStack() as stack:
+      stack.enter_context(
+          mock.patch.dict(os.environ, {"TUNIX_WORKER_PORT": "41234"})
+      )
+      stack.enter_context(mock.patch.object(rollout.importlib, "import_module"))
+      stack.enter_context(mock.patch.object(gcs_cache, "restore_jax_cache"))
+      stack.enter_context(mock.patch.object(node_utils, "load_hf_tokenizer"))
+      stack.enter_context(
+          mock.patch.object(
+              rollout, "_create_rollout_worker", return_value=worker_service
+          )
+      )
+      stack.enter_context(
+          mock.patch.object(
+              node_utils, "serve_worker", new_callable=mock.AsyncMock
+          )
+      )
+      rollout.main(
+          [
+              *_TASK_ARGV,
+              "cluster_config.target=external",
+              "cluster_config.artifact_root=/artifacts/run",
+              "execution_targets.rollout=jax:tpu",
+          ],
+          context=ctx_jax_tpu,
+      )
+      self.assertEqual(os.environ["VLLM_TPU_RPA_VERSION"], "2")
+      self.assertEqual(os.environ["DISABLE_MOSAIC_ATTN"], "1")
+      self.assertEqual(os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"], "0")
 
   def test_score_centering_wires_num_logprobs_into_vllm_engine(self):
     cfg = _inprocess_vllm_rollout_config(
@@ -1933,6 +1989,120 @@ class TorchTpuVllmRolloutTest(absltest.TestCase):
         NotImplementedError, "Qwen3.8 vLLM rollout weight sync without MaxText"
     ):
       rollout._validate_rollout_config(hp)
+
+  def test_torch_tpu_trainer_with_torch_tpu_vllm_rollout_allowed(self):
+    tokenizer = mock.MagicMock(bos_token="", eos_token="<|im_end|>")
+    hp = resolve_config.initialize(
+        self._torch_tpu_argv(
+            "Qwen3-1.7B",
+            "Qwen/Qwen3-1.7B",
+            "execution_targets.trainer=torch:tpu",
+            "actor_model_config.model_source=huggingface",
+        )
+    )
+    self.assertTrue(rollout._is_torch_tpu_vllm_rollout(hp))
+    rollout._validate_rollout_config(hp)
+    cfg = rollout._rollout_config(hp, tokenizer, sampler_type="vllm")
+    sampler = rollout._create_vllm_sampler(hp, "rollout-0", tokenizer, cfg)
+    self.assertIsInstance(sampler, vllm_sampler.VllmSampler)
+    self.assertTrue(sampler.enable_raiden)
+
+
+class TorchTpuRolloutEnvTest(absltest.TestCase):
+
+  def test_translates_tpu_visible_devices(self):
+    env = {
+        "TPU_VISIBLE_DEVICES": "4, 5, 6, 7",
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+    }
+    with mock.patch.dict(os.environ, env, clear=True):
+      rollout._configure_torch_tpu_rollout_env()
+      self.assertEqual(os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"], "1")
+      self.assertEqual(os.environ["VLLM_TPU_DEVICE_ORDER"], "4,5,6,7")
+      self.assertEqual(os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"], "1")
+      self.assertNotIn("TPU_VISIBLE_DEVICES", os.environ)
+      self.assertNotIn("TPU_VISIBLE_CHIPS", os.environ)
+      self.assertNotIn("TPU_CHIPS_PER_HOST_BOUNDS", os.environ)
+      self.assertNotIn("TPU_HOST_BOUNDS", os.environ)
+
+  def test_translates_tpu_visible_chips_and_host_bounds(self):
+    env = {
+        "TPU_VISIBLE_CHIPS": "5,1,6,0",
+        "TPU_CHIPS_PER_HOST_BOUNDS": "2,2,1",
+        "TPU_HOST_BOUNDS": "1,1,1",
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+    }
+    with mock.patch.dict(os.environ, env, clear=True):
+      rollout._configure_torch_tpu_rollout_env()
+      self.assertEqual(os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"], "1")
+      self.assertEqual(os.environ["VLLM_TPU_DEVICE_ORDER"], "5,1,6,0")
+      self.assertEqual(os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"], "1")
+      self.assertEqual(os.environ["TORCH_TPU_TOPOLOGY"], "2,2,1")
+      self.assertNotIn("TPU_VISIBLE_DEVICES", os.environ)
+      self.assertNotIn("TPU_VISIBLE_CHIPS", os.environ)
+      self.assertNotIn("TPU_CHIPS_PER_HOST_BOUNDS", os.environ)
+      self.assertNotIn("TPU_HOST_BOUNDS", os.environ)
+
+  def test_preserves_existing_vllm_tpu_device_order(self):
+    env = {
+        "VLLM_TPU_DEVICE_ORDER": "0,1",
+        "TPU_VISIBLE_DEVICES": "4,5,6,7",
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+    }
+    with mock.patch.dict(os.environ, env, clear=True):
+      rollout._configure_torch_tpu_rollout_env()
+      self.assertEqual(os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"], "1")
+      self.assertEqual(os.environ["VLLM_TPU_DEVICE_ORDER"], "0,1")
+      self.assertEqual(os.environ["TPU_VISIBLE_DEVICES"], "4,5,6,7")
+
+  def test_ray_multihost_leaves_multiprocessing_and_chip_env_untouched(self):
+    env = {
+        "TPU_MULTIHOST_BACKEND": "ray",
+        "TPU_VISIBLE_CHIPS": "0,1,2,3",
+        "TPU_CHIPS_PER_HOST_BOUNDS": "2,2,1",
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+    }
+    with mock.patch.dict(os.environ, env, clear=True):
+      rollout._configure_torch_tpu_rollout_env()
+      self.assertEqual(os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"], "0")
+      self.assertNotIn("VLLM_TPU_DEVICE_ORDER", os.environ)
+      self.assertEqual(os.environ["TPU_VISIBLE_CHIPS"], "0,1,2,3")
+      self.assertEqual(os.environ["TPU_CHIPS_PER_HOST_BOUNDS"], "2,2,1")
+
+
+class LazyImportTest(absltest.TestCase):
+
+  def test_node_utils_and_rollout_do_not_eagerly_import_jax_flax_orbax(self):
+    for module_name in ("node_utils", "rollout"):
+      with self.subTest(module=module_name):
+        fqn = f"tunix.deployment.nodes.{module_name}"
+        if sys.executable:
+          code = (
+              "import sys; "
+              f"sys.path[:] = {sys.path!r}; "
+              f"import {fqn}; "
+              "bad = [m for m in sys.modules "
+              "if m in ('jax', 'flax', 'orbax') "
+              "or m.startswith(('jax.', 'flax.', 'orbax.'))]; "
+              "assert not bad, f'unexpected eager imports: {bad}'"
+          )
+          cmd = [sys.executable, "-c", code]
+          env = os.environ
+        else:
+          cmd = [sys.argv[0]]
+          env = {**os.environ, _LAZY_SUBPROCESS_ENV: module_name}
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"stdout={proc.stdout}\nstderr={proc.stderr}",
+        )
 
 
 if __name__ == "__main__":

@@ -18,14 +18,15 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import threading
 import time
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
-import jax
-import jaxtyping
 import numpy as np
 from tunix.perf import metrics
 from tunix.perf.experimental import timeline
 from tunix.perf.experimental import timeline_utils
+
+if TYPE_CHECKING:
+  import jaxtyping  # pylint: disable=g-import-not-at-top
 
 
 JaxDevice = timeline_utils.JaxDevice
@@ -38,6 +39,8 @@ BatchAsyncTimelines = timeline.BatchAsyncTimelines
 
 
 def _synchronize_devices() -> None:
+  import jax  # pylint: disable=g-import-not-at-top
+
   for device in jax.local_devices():
     jax.device_put(0.0, device=device).block_until_ready()
 

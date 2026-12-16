@@ -16,6 +16,7 @@ import threading
 import time
 from unittest import mock
 from absl.testing import absltest
+import jax
 from tunix.perf.experimental import constants
 from tunix.perf.experimental import timeline
 
@@ -291,7 +292,7 @@ class AsyncTimelineTest(absltest.TestCase):
       failure_cb = mock.create_autospec(lambda e: None)
 
       # Mock jax.block_until_ready to avoid actual JAX calls
-      with mock.patch.object(timeline.jax, "block_until_ready") as mock_block:
+      with mock.patch.object(jax, "block_until_ready") as mock_block:
         t = timeline._async_wait(waitlist, success_cb, failure_cb)
 
         # Verify it returned a thread and started it
