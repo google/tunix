@@ -414,6 +414,7 @@ class RolloutWorker(abstract_worker.Worker):
       return datatypes.RolloutResponse(
           request_id=request_id or item.trajectory_id or item.prompt_id,
           status="ERROR",
+          outcome=datatypes.RolloutOutcome.FAILED,
           error=datatypes.ErrorInfo(
               error_type="TrajectoryError",
               message=str(item.error_message),
