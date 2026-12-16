@@ -23,6 +23,7 @@ from typing import Any
 from flax import nnx
 import jax
 import jaxtyping
+import numpy as np
 from tunix.experimental.generate import sampler as sampler_lib
 from tunix.generate import tokenizer_adapter
 from tunix.generate import utils
@@ -30,7 +31,7 @@ from tunix.rl.common import train_common as common
 from tunix.rl.rollout import base_rollout
 
 
-class VanillaRollout(base_rollout.BaseRollout):
+class VanillaRollout(base_rollout.BaseRollout[jax.Array, jaxtyping.PyTree]):
   """Rollout worker backed by the continuous batching `Sampler`."""
 
   def __init__(
@@ -106,9 +107,16 @@ class VanillaRollout(base_rollout.BaseRollout):
         prompt_token_ids=prompt_token_ids,
         route_key=route_key,
     )
+    # TODO(b/583675740): Migrate SamplerOutput.logits to np.ndarray to avoid
+    # the H2D/D2H round-trip through experimental/generate/sampler.py.
+    logits = (
+        [np.asarray(x) for x in jax.device_get(output.logits)]
+        if output.logits is not None
+        else None
+    )
     return base_rollout.RolloutOutput(
         text=output.text,
-        logits=output.logits,  # pyrefly: ignore[bad-argument-type]
+        logits=logits,
         tokens=output.tokens,  # pyrefly: ignore[bad-argument-type]
         left_padded_prompt_tokens=output.padded_prompt_tokens,
         logprobs=output.logprobs,  # pyrefly: ignore[bad-argument-type]

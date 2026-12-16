@@ -71,6 +71,7 @@ from absl.testing import parameterized
 import grain
 import jax
 from jax.experimental import mesh_utils
+import jax.sharding
 import transformers
 from tunix.cli import config as cli_config
 from tunix.cli.utils import data as data_lib
@@ -802,7 +803,7 @@ def _capture(role: node_utils.ProcessRole, case: str) -> str:
           mock.patch.object(jax, "devices", return_value=devices)
       )
       recorder.patch(mesh_utils, "create_device_mesh")
-      recorder.patch(node_utils, "Mesh")
+      recorder.patch(jax.sharding, "Mesh")
     recorder.patch(node_utils, "serve_worker", is_async=True)
     _RUNS[role](recorder, argv, context)
     env_set = {

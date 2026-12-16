@@ -189,14 +189,18 @@
       }
     },
     {
-      "tunix.deployment.nodes.node_utils.Mesh": {
+      "jax.sharding.Mesh": {
         "args": [
-          "<jax.experimental.mesh_utils.create_device_mesh()>"
-        ],
-        "kwargs": {
-          "axis_names": [
+          "<jax.experimental.mesh_utils.create_device_mesh()>",
+          [
             "fsdp",
             "tp"
+          ]
+        ],
+        "kwargs": {
+          "axis_types": [
+            "AxisType.Auto",
+            "AxisType.Auto"
           ]
         }
       }
@@ -206,7 +210,7 @@
         "kwargs": {
           "config": "<tunix.rl.infra.worker.rollout_worker.RolloutConfig()#2>",
           "max_concurrency": 256,
-          "mesh": "<tunix.deployment.nodes.node_utils.Mesh()>",
+          "mesh": "<jax.sharding.Mesh()>",
           "raiden_sync_delegate": null,
           "server_id": "rollout-0",
           "tokenizer": "<tokenizer>"
@@ -329,7 +333,7 @@
           "mapping_config": {
             "__type__": "MappingConfig"
           },
-          "mesh": "<tunix.deployment.nodes.node_utils.Mesh()>",
+          "mesh": "<jax.sharding.Mesh()>",
           "num_logprobs": 1,
           "overlap_postprocessing": true,
           "partial_rollout": false,

@@ -20,12 +20,13 @@ from typing import Any, Optional, Tuple
 from flax import nnx
 import jax
 import jaxtyping
+import numpy as np
 from tunix.generate import sampler
 from tunix.rl.common import train_common as common
 from tunix.rl.rollout import base_rollout
 
 
-class VanillaRollout(base_rollout.BaseRollout):
+class VanillaRollout(base_rollout.BaseRollout[jax.Array, jaxtyping.PyTree]):
   """Vanilla rollout worker."""
 
   def __init__(
@@ -63,9 +64,14 @@ class VanillaRollout(base_rollout.BaseRollout):
         return_logprobs=rollout_config.return_logprobs,
         prompt_token_ids=prompt_token_ids,
     )
+    logits = (
+        [np.asarray(x) for x in jax.device_get(output.logits)]
+        if output.logits is not None
+        else None
+    )
     return base_rollout.RolloutOutput(
         text=output.text,
-        logits=output.logits,  # pyrefly: ignore[bad-argument-type]
+        logits=logits,
         tokens=output.tokens,  # pyrefly: ignore[bad-argument-type]
         left_padded_prompt_tokens=output.padded_prompt_tokens,
         logprobs=output.logprobs,  # pyrefly: ignore[bad-argument-type]

@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Config and CLI launched interface."""
+
+from __future__ import annotations
+
 import ast
 import collections
 from collections.abc import Callable
@@ -25,20 +28,17 @@ import os
 import pathlib
 import shutil
 import stat
-from typing import Any, Dict, Iterator, Sequence
+from typing import Any, Dict, Iterator, Sequence, TYPE_CHECKING
 
 from absl import logging
 import dotenv
-import jax
 import omegaconf
-import optax
 from tunix.models import naming
 from tunix.perf import metrics as perf_metrics
-from tunix.sft import checkpoint_options
-from tunix.sft import metrics_logger
-from tunix.sft import profiler
-from tunix.utils import mesh as mesh_lib
 import yaml
+
+if TYPE_CHECKING:
+  import optax  # pylint: disable=g-import-not-at-top
 
 # Define a prefix for environment variables that can override YAML keys
 _TUNIX_PREFIX = "T_"
@@ -453,6 +453,8 @@ def get_schedule_fn(
     AttributeError: If the schedule type does not correspond to a valid
                     function in optax.schedules.
   """
+  import optax  # pylint: disable=g-import-not-at-top
+
   try:
     schedule_fn = getattr(optax.schedules, schedule_type)
     return schedule_fn
@@ -544,6 +546,9 @@ def create_optimizer(
   opt_type = optimizer_config.get("opt_type")
   if not opt_type:
     raise ValueError("Optimizer name is required")
+
+  import jax  # pylint: disable=g-import-not-at-top
+  import optax  # pylint: disable=g-import-not-at-top
 
   try:
     opt_func = getattr(optax, opt_type.lower())
@@ -1315,6 +1320,8 @@ class HyperParameters:
           "The 'mesh' configuration must be a dictionary-like object, got"
           f" {type(mesh_config)}."
       )
+    from tunix.utils import mesh as mesh_lib  # pylint: disable=g-import-not-at-top
+
     return mesh_lib.normalize_allocation_policy(
         mesh_config.get("allocation_policy")
     )
@@ -1346,6 +1353,8 @@ class HyperParameters:
               "Expected dictionary for checkpointing_options, but got"
               f" {type(value).__name__}"
           )
+        from tunix.sft import checkpoint_options  # pylint: disable=g-import-not-at-top
+
         try:
           constructed_training_config[key] = (
               checkpoint_options.checkpointing_options_from_dict(value)
@@ -1353,6 +1362,8 @@ class HyperParameters:
         except ValueError as e:
           raise ValueError(f"Invalid checkpointing options: {value}") from e
       elif key == "metrics_logging_options" and value:
+        from tunix.sft import metrics_logger  # pylint: disable=g-import-not-at-top
+
         try:
           constructed_training_config[key] = (
               metrics_logger.MetricsLoggerOptions(**value)
@@ -1361,6 +1372,8 @@ class HyperParameters:
           raise ValueError(f"Invalid metrics logging options: {value}") from e
       elif key == "profiler_options":
         if value:
+          from tunix.sft import profiler  # pylint: disable=g-import-not-at-top
+
           try:
             constructed_training_config[key] = profiler.ProfilerOptions(**value)
           except ValueError as e:
