@@ -51,6 +51,7 @@ from tunix.rl.train import peft_trainer_v2
 from tunix.rl.weight_sync import fs_synchronizer
 from tunix.rl.weight_sync import raiden_synchronizer
 from tunix.utils import maxtext_utils
+from tunix.utils import mesh as mesh_lib
 
 LOCAL_WORKER_ID = "trainer-0"
 
@@ -349,7 +350,11 @@ def _create_tunix_trainer_factory(
   logging.info("Prepared trainer safetensors directory: %s", model_dir)
 
   logging.info("Creating trainer mesh...")
-  mesh = node_utils.create_mesh(hp, _ACTOR_KEY, "Trainer")
+  mesh = mesh_lib.create_mesh(
+      node_utils.mesh_shape_2d(hp, _ACTOR_KEY, "Trainer"),
+      node_utils.MESH_AXIS_NAMES,
+      allow_split_physical_axes=True,
+  )
   logging.info("Trainer mesh: %s", mesh)
 
   training_config = _tunix_training_config(

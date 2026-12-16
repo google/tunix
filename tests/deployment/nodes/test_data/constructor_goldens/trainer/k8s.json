@@ -34,14 +34,18 @@
       }
     },
     {
-      "tunix.deployment.nodes.node_utils.Mesh": {
+      "jax.sharding.Mesh": {
         "args": [
-          "<jax.experimental.mesh_utils.create_device_mesh()>"
-        ],
-        "kwargs": {
-          "axis_names": [
+          "<jax.experimental.mesh_utils.create_device_mesh()>",
+          [
             "fsdp",
             "tp"
+          ]
+        ],
+        "kwargs": {
+          "axis_types": [
+            "AxisType.Auto",
+            "AxisType.Auto"
           ]
         }
       }
@@ -144,7 +148,7 @@
     {
       "tunix.rl.infra.worker.trainer_worker.TrainerWorker": {
         "kwargs": {
-          "execution_context": "<tunix.deployment.nodes.node_utils.Mesh()>",
+          "execution_context": "<jax.sharding.Mesh()>",
           "logps_chunk_size": 0,
           "logps_micro_batch_size": 1,
           "trainer_factory": "<function tunix.deployment.nodes.trainer._create_tunix_trainer_factory.<locals>._factory>",
@@ -177,7 +181,7 @@
           "flash_attention_block_size": null,
           "freeze_router": false,
           "load_dtype": "float32",
-          "mesh": "<tunix.deployment.nodes.node_utils.Mesh()>",
+          "mesh": "<jax.sharding.Mesh()>",
           "model_id": "Qwen3-1.7B",
           "model_path": "/artifacts/models/Qwen3-1.7B",
           "remat_config": "none",
