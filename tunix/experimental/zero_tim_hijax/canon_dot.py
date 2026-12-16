@@ -21,13 +21,13 @@ Organization:
      `lax.dot_general`.
   3. Multi-chip sharding (`_sharded_dot`) and fixed-order cross-chip reduction
      (`_fixed_order_gather_sum`).
-  4. Single-chip Pallas TPU matmul kernel (`_local_dot`).
+  4. Single-chip matmul adapter (`_local_dot`) delegating to
+     `zero_tim_kernel.pallas_matmul`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-import functools
 import math
 from typing import Any, NamedTuple
 
@@ -36,20 +36,14 @@ from jax import core
 from jax import lax
 from jax import numpy as jnp
 from jax.experimental import hijax
-from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
-from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 from tunix.experimental.zero_tim_hijax.utils import common
 from tunix.experimental.zero_tim_hijax.utils import sharding_utils
 from tunix.experimental.zero_tim_hijax.utils import sum_utils
+from tunix.experimental.zero_tim_kernel import pallas_matmul
 
-# Cap block_m at 128: on TPU v6e (256x256 MXU), Mosaic lowers jnp.dot
-# differently when block_m > 128 vs decode's block_m <= 128, breaking bitwise
-# parity between training (large M) and decode (small M).
-_BLOCK_M_CHOICES = (128, 64, 32)
-_BLOCK_N_CHOICES = (4096, 2048, 1024, 512, 256, 128)
 _LANES = 128
 _K_BLOCK_ALIGN = 16
 _MAX_K_BLOCKS = 8
@@ -661,7 +655,7 @@ def _plan(
   used |= set(k_axes)
 
   # Mode 2: keep any N (and leading *L) sharding on the weight; `_local_dot`
-  # pads non-lane-aligned local N slices up to `_LANES` (e.g. vocab=151936/tp).
+  # handles non-block-aligned local N slices via `ragged_n` (e.g. vocab/tp).
   w_free: dict[int, tuple[str, ...]] = {}
   for d in range(ndim):
     if d == k_dim:
@@ -859,27 +853,8 @@ def _fixed_order_gather_sum(
 
 
 # ==============================================================================
-# 4. Single-chip Pallas TPU matmul kernel
+# 4. Single-chip matmul adapter (`zero_tim_kernel.pallas_matmul`)
 # ==============================================================================
-
-
-def _scoped_vmem_bytes() -> int:
-  # Mosaic's default per-kernel scoped VMEM limit is capped at 32 MiB even on
-  # TPUs with larger total VMEM (e.g. 128 MiB on v6e).
-  if jax.default_backend() == 'tpu':
-    return min(pltpu.get_tpu_info().vmem_capacity_bytes, 32 << 20)
-  return 16 << 20
-
-
-def _has_native_fp8() -> bool:
-  return (
-      jax.default_backend() == 'tpu'
-      and pltpu.get_tpu_info().fp8_ops_per_second > 0
-  )
-
-
-def _sublane_align(dtype: jnp.dtype) -> int:
-  return max(_K_BLOCK_ALIGN, 32 // max(1, dtype.itemsize))
 
 
 def _k_blocks(k: int) -> int | None:
@@ -892,203 +867,6 @@ def _k_blocks(k: int) -> int | None:
       return kb
     kb //= 2
   return None
-
-
-def _tree_reduce(
-    parts: Sequence[jax.Array], dtype: jax.typing.DTypeLike
-) -> jax.Array:
-  """Reduces `parts` in a fixed binary tree, each add in f32 rounded to `dtype`."""
-  return jax.tree.reduce_associative(
-      lambda a, b: (a.astype(jnp.float32) + b.astype(jnp.float32)).astype(
-          dtype
-      ),
-      list(parts),
-  )
-
-
-def _n_align() -> int:
-  """Minimum N-tile alignment matching the active TPU MXU column width.
-
-  On 256x256 MXUs (e.g. TPU v6e), Mosaic lowers `jnp.dot` differently when
-  `block_n` is an odd multiple of 128 vs a multiple of 256, breaking bitwise
-  parity when `N` is sharded differently across meshes.
-  """
-  if jax.default_backend() == 'tpu':
-    return max(_LANES, pltpu.get_tpu_info().mxu_column_size)
-  return _LANES
-
-
-def _block_n(
-    n: int,
-    k: int,
-    itemsize: int = 2,
-    *,
-    w_nk: bool = False,
-    num_blocks: int = 1,
-) -> int | None:
-  """Largest MXU-aligned divisor of `n` whose `[K, block_n]` slab fits VMEM."""
-  # When `w_nk` stores `[1, N, K]` (possible when `k % _LANES == 0`) and
-  # transposes `w_ref[0].T` in VMEM across multiple K splits, reserve extra
-  # VMEM for the transposed weight slab alongside double-buffered `w_ref`.
-  divisor = 6 if (w_nk and num_blocks > 1 and k % _LANES == 0) else 4
-  w_budget = _scoped_vmem_bytes() // divisor
-  n_align = _n_align()
-  for b in _BLOCK_N_CHOICES:
-    if b % n_align == 0 and n % b == 0 and b * k * itemsize <= w_budget:
-      return b
-  return None
-
-
-def _kernel(
-    x_ref, w_ref, o_ref, *, num_splits: int, w_nk: bool, x_flat: bool = False
-):
-  """Computes `num_splits` K-block partials and sums them with `_tree_reduce`."""
-  kb = x_ref.shape[1] // num_splits if x_flat else x_ref.shape[2]
-
-  def _x_slice(s: int):
-    return x_ref[:, s * kb : (s + 1) * kb] if x_flat else x_ref[s]
-
-  if w_nk and w_ref.shape[0] == 1 and num_splits > 1:
-    # Stored `[1, N, K]` (minor dim K is lane-aligned); transpose once in VMEM.
-    w_kn = w_ref[0].T
-    parts = [
-        jnp.dot(
-            _x_slice(s),
-            w_kn[s * kb : (s + 1) * kb].astype(x_ref.dtype),
-            preferred_element_type=jnp.float32,
-        ).astype(o_ref.dtype)
-        for s in range(num_splits)
-    ]
-  elif w_nk:
-    parts = [
-        lax.dot_general(
-            _x_slice(s),
-            w_ref[s].astype(x_ref.dtype),
-            (((1,), (1,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        ).astype(o_ref.dtype)
-        for s in range(num_splits)
-    ]
-  else:
-    parts = [
-        jnp.dot(
-            _x_slice(s),
-            w_ref[s].astype(x_ref.dtype),
-            preferred_element_type=jnp.float32,
-        ).astype(o_ref.dtype)
-        for s in range(num_splits)
-    ]
-  o_ref[...] = _tree_reduce(parts, o_ref.dtype)
-
-
-def _split_k_partials_sum(
-    x: jax.Array,
-    w: jax.Array,
-    out_dtype: jax.typing.DTypeLike,
-    *,
-    block_n: int,
-    w_nk: bool = False,
-    num_splits: int | None = None,
-) -> jax.Array:
-  """Returns the fixed binary-tree sum of `num_splits` K-block matmul partials."""
-  x_flat = x.ndim == 2
-  if x_flat:
-    m, k_total = x.shape
-    if num_splits is None:
-      raise ValueError('num_splits is required when x is 2D [M, K]')
-    if num_splits < 1 or (num_splits & (num_splits - 1)):
-      raise ValueError(
-          f'Need a power-of-two number of K blocks, got {num_splits}'
-      )
-    if k_total % num_splits != 0:
-      raise ValueError(
-          f'K={k_total} must divide evenly by num_splits={num_splits}'
-      )
-    k_block = k_total // num_splits
-  else:
-    num_splits, m, k_block = x.shape
-    if num_splits < 1 or (num_splits & (num_splits - 1)):
-      raise ValueError(
-          f'Need a power-of-two number of K blocks, got {num_splits}'
-      )
-  if w_nk and w.shape[0] not in (1, num_splits):
-    raise ValueError(
-        f'w_nk weight leading dim must be 1 or num_splits={num_splits}, got'
-        f' {w.shape[0]}'
-    )
-  g = 1 if w_nk else w.shape[0]
-  n = w.shape[1] if w_nk else w.shape[3]
-  if m == 0:
-    return jnp.zeros((0, g * n), out_dtype)
-
-  # Upcast FP8 losslessly to bf16 off FP8-native TPUs or when unaligned.
-  align = max(_sublane_align(x.dtype), _sublane_align(w.dtype))
-  if (x.dtype.itemsize == 1 or w.dtype.itemsize == 1) and (
-      not _has_native_fp8() or k_block % align != 0
-  ):
-    x = x.astype(jnp.bfloat16)
-    w = w.astype(jnp.bfloat16)
-    align = max(_sublane_align(x.dtype), _sublane_align(w.dtype))
-  if n % block_n or k_block % align:
-    raise ValueError(
-        f'N={n} must divide by block_n={block_n} and K block {k_block} by'
-        f' {align}'
-    )
-
-  # Scale block_m to the active TPU's VMEM capacity (accounting for double
-  # buffering of x_ref + w_ref + o_ref).
-  x_row_bytes = num_splits * k_block * max(x.dtype.itemsize, 2)
-  o_row_bytes = block_n * max(jnp.dtype(out_dtype).itemsize, 2)
-  m_budget = _scoped_vmem_bytes() // 4
-  max_bm = next(
-      (
-          bm
-          for bm in _BLOCK_M_CHOICES
-          if bm * (x_row_bytes + o_row_bytes) <= m_budget
-      ),
-      _BLOCK_M_CHOICES[-1],
-  )
-  block_m = min(max_bm, -(-m // align) * align)
-  m_pad = -(-m // block_m) * block_m
-  if m_pad != m:
-    if x_flat:
-      x = jnp.pad(x, ((0, m_pad - m), (0, 0)))
-    else:
-      x = jnp.pad(x, ((0, 0), (0, m_pad - m), (0, 0)))
-
-  if w_nk:
-    w_spec = pl.BlockSpec(
-        (w.shape[0], block_n, w.shape[2]), lambda gi, j, i: (0, j, 0)
-    )
-  else:
-    w_spec = pl.BlockSpec(
-        (None, num_splits, k_block, block_n), lambda gi, j, i: (gi, 0, 0, j)
-    )
-
-  x_spec = (
-      pl.BlockSpec((block_m, num_splits * k_block), lambda gi, j, i: (i, 0))
-      if x_flat
-      else pl.BlockSpec(
-          (num_splits, block_m, k_block), lambda gi, j, i: (0, i, 0)
-      )
-  )
-
-  n_blocks = n // block_n
-  out = pl.pallas_call(
-      functools.partial(
-          _kernel, num_splits=num_splits, w_nk=w_nk, x_flat=x_flat
-      ),
-      out_shape=jax.ShapeDtypeStruct((m_pad, g * n), out_dtype),
-      grid=(g, n_blocks, m_pad // block_m),
-      in_specs=[x_spec, w_spec],
-      out_specs=pl.BlockSpec(
-          (block_m, block_n), lambda gi, j, i: (i, gi * n_blocks + j)
-      ),
-      compiler_params=pltpu.CompilerParams(
-          dimension_semantics=('parallel', 'parallel', 'parallel')
-      ),
-  )(x, w)
-  return out[:m] if m_pad != m else out
 
 
 def _local_dot(
@@ -1113,56 +891,107 @@ def _local_dot(
     )
   lead = () if w_nk else w.shape[:-2]
   n, k = w.shape if w_nk else w.shape[:-3:-1]
-  if k == 0 or n == 0 or 0 in lead:
-    return jnp.zeros((x.shape[0], *lead, n), out_dtype)
+  m = x.shape[0]
+  out_dt = jnp.dtype(out_dtype)
+  if m == 0 or k == 0 or n == 0 or 0 in lead:
+    return jnp.zeros((m, *lead, n), out_dt)
   if num_blocks is None:
     num_blocks = _k_blocks(k) or 0
-  n_align = _n_align()
-  n_pad = -(-n // n_align) * n_align
-  block_n = _block_n(
-      n_pad, k, max(w.dtype.itemsize, 2), w_nk=w_nk, num_blocks=num_blocks
-  )
   if (
       jax.default_backend() != 'tpu'
       or num_blocks < 1
       or (num_blocks & (num_blocks - 1))
       or k % num_blocks
       or (k // num_blocks) % _K_BLOCK_ALIGN
-      or block_n is None
   ):
     raise ValueError(
         f'local_dot does not admit x {x.shape} @ w {w.shape} in {num_blocks} K'
         f' blocks (backend {jax.default_backend()})'
     )
-  if n_pad != n:
-    pads = [(0, 0)] * w.ndim
-    pads[0 if w_nk else -1] = (0, n_pad - n)
-    w = jnp.pad(w, pads)
 
-  m = x.shape[0]
-  k_block = k // num_blocks
-  # Avoid an HBM transpose copy of `x` whenever each K-block slice is
-  # lane-aligned in VMEM.
-  use_flat_x = k_block % _LANES == 0
-  x_in = (
-      x if use_flat_x else jnp.swapaxes(x.reshape(m, num_blocks, k_block), 0, 1)
+  # `pallas_matmul.matmul` requires matching `bf16` or `f32` operands.
+  # TODO(yatlas): Preserve native FP8 inputs once `pallas_matmul` supports FP8
+  # (currently upcasts FP8 to `bf16` in HBM before calling `pallas_matmul`).
+  op_dtype = _promote_dot_dtypes(x.dtype, w.dtype, jnp.bfloat16)
+  if op_dtype not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)):
+    op_dtype = jnp.dtype(jnp.float32)
+  if x.dtype != op_dtype:
+    x = x.astype(op_dtype)
+  if w.dtype != op_dtype:
+    w = w.astype(op_dtype)
+
+  # TODO(yatlas): Avoid the `moveaxis` HBM copy for multi-axis `[*L, K, N]`
+  # weights once multi-lead / `padded_matmul` support lands.
+  w_2d = w if w.ndim == 2 else jnp.moveaxis(w, -2, 0).reshape(k, -1)
+  n_total = w_2d.shape[0] if w_nk else w_2d.shape[1]
+
+  # Pad each K group up to a multiple of `_LANES` (128) so `block_k` is always
+  # lane-aligned and `dot_k` depends only on `group_k` (invariant across TP).
+  # TODO(yatlas): Avoid HBM K-padding for `group_k % 128 != 0` shapes (e.g.
+  # Gemma 4 `K=2816/1536`) once VMEM-side handling or aligned contracts land.
+  group_k = k // num_blocks
+  group_k_pad = -(-group_k // _LANES) * _LANES
+  if group_k_pad != group_k:
+    pad_k = group_k_pad - group_k
+    x = jnp.pad(
+        x.reshape(m, num_blocks, group_k),
+        ((0, 0), (0, 0), (0, pad_k)),
+    ).reshape(m, num_blocks * group_k_pad)
+    if w_nk:
+      w_2d = jnp.pad(
+          w_2d.reshape(n_total, num_blocks, group_k),
+          ((0, 0), (0, 0), (0, pad_k)),
+      ).reshape(n_total, num_blocks * group_k_pad)
+    else:
+      w_2d = jnp.pad(
+          w_2d.reshape(num_blocks, group_k, n_total),
+          ((0, 0), (0, pad_k), (0, 0)),
+      ).reshape(num_blocks * group_k_pad, n_total)
+
+  # Select `(block_m, block_n, block_k, dot_k)` for `pallas_matmul.matmul`.
+  # Calls `tile_policy` directly because `(256, 128)` is not in
+  # `pallas_matmul.CONTRACT_NK_TILES`: passing `block_n=BN` keeps
+  # `block_n >= 256` for `dot_k=128`, and rounding `n_tiled` to `BN` (mirroring
+  # `pallas_matmul.matmul`'s ragged-`N` handling) keeps `block_n` a multiple of
+  # 256 given the `BLOCK_N_CANDIDATES` order. Caps `block_k` conservatively for
+  # default scoped VMEM (`k_groups <= 8`).
+  # TODO(yatlas): Move `block_k`/`tile_policy` selection behind a
+  # `zero_tim_kernel` helper (with VMEM budgeting) once `padded_matmul` wiring
+  # lands.
+  dot_k = pallas_matmul.BK if group_k_pad % pallas_matmul.BK == 0 else _LANES
+  max_block_k = 512 if op_dtype.itemsize >= 4 else 1024
+  block_k = dot_k
+  for mult in (4, 2):
+    if dot_k * mult <= max_block_k and group_k_pad % (dot_k * mult) == 0:
+      block_k = dot_k * mult
+      break
+  m_pad, block_m = pallas_matmul.adaptive_row_bucket(m)
+  if m_pad != m:
+    x = jnp.pad(x, ((0, m_pad - m), (0, 0)))
+  n_tiled = -(-n_total // pallas_matmul.BN) * pallas_matmul.BN
+  block_m, block_n, dot_k = pallas_matmul.tile_policy(
+      m_pad, num_blocks * group_k_pad, n_tiled, (block_m, pallas_matmul.BN, dot_k)
   )
-  if w_nk:
-    w_blk = (
-        w[None]
-        if (num_blocks == 1 or k % _LANES == 0)
-        else jnp.swapaxes(w.reshape(n_pad, num_blocks, k_block), 0, 1)
-    )
-  else:
-    w_blk = w.reshape(-1, num_blocks, k_block, n_pad)
+  matmul_out_dt = (
+      out_dt
+      if out_dt in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
+      else jnp.dtype(jnp.float32)
+  )
 
-  out = _split_k_partials_sum(
-      x_in,
-      w_blk,
-      jnp.dtype(out_dtype),
+  out = pallas_matmul.matmul(
+      x,
+      w_2d,
+      block_m=block_m,
       block_n=block_n,
-      w_nk=w_nk,
-      num_splits=num_blocks,
+      block_k=block_k,
+      dot_k=dot_k,
+      k_groups=num_blocks,
+      out_dtype=matmul_out_dt,
+      ragged_n=n_total % block_n != 0,
+      rhs_transposed=w_nk,
   )
-  out = out.reshape(m, *lead, n_pad)
-  return out[..., :n] if n_pad != n else out
+  if m_pad != m:
+    out = out[:m]
+  if matmul_out_dt != out_dt:
+    out = out.astype(out_dt)
+  return out.reshape(m, *lead, n) if lead else out
