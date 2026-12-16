@@ -4533,10 +4533,11 @@ class RemoteExecutionTest(parameterized.TestCase):
 
     asyncio.run(_run())
 
-  def test_dispatch_task_deduplicates_in_flight_request_ids(self):
-    """Duplicate dispatches execute once while in flight; none is cached."""
+  def test_dispatch_task_deduplicates_in_flight_and_completed_request_ids(self):
+    """In-flight and within-TTL completed same-payload retries execute once."""
     gate = asyncio.Event()
     calls: list[str] = []
+    now = [100.0]
 
     class _IdempotentWorker:
 
@@ -4546,75 +4547,232 @@ class RemoteExecutionTest(parameterized.TestCase):
           await gate.wait()
         return f"done:{label}"
 
-    def _request(label: str) -> remote_lib.ExecutionRequest:
+    def _request(
+        label: str, req_id: str = "req_dup"
+    ) -> remote_lib.ExecutionRequest:
       return remote_lib.ExecutionRequest(
-          request_id="req_dup", method_name="compute", args=(label,)
+          request_id=req_id, method_name="compute", args=(label,)
       )
 
     async def _run():
-      server = remote_lib.InProcessRemoteExecutionServer(_IdempotentWorker())
-
-      # 1. A retried dispatch (lost ACK) while the first is still running is
-      # acknowledged without executing again, and only one response is
-      # enqueued.
-      self.assertEqual(await server.dispatch_task(_request("gated")), "req_dup")
-      await asyncio.sleep(0.01)
-      self.assertEqual(await server.dispatch_task(_request("gated")), "req_dup")
-      self.assertEqual(calls, ["gated"])
-      gate.set()
-      resp = await server.poll_response(timeout_s=1.0)
-      assert resp is not None
-      self.assertEqual(
-          (resp.request_id, resp.unwrap()), ("req_dup", "done:gated")
-      )
-      self.assertIsNone(await server.poll_response(timeout_s=0.0))
-      self.assertEmpty(server._in_flight_requests)
-
-      # 2. Once delivered, the server keeps no per-request state: a later
-      # dispatch with the same ID executes again (the client drops the
-      # duplicate response), so reused IDs can never be black-holed.
-      self.assertEqual(await server.dispatch_task(_request("again")), "req_dup")
-      resp2 = await server.poll_response(timeout_s=1.0)
-      assert resp2 is not None
-      self.assertEqual(resp2.unwrap(), "done:again")
-      self.assertEqual(calls, ["gated", "again"])
-      self.assertEmpty(server._in_flight_requests)
-
-      # 3. On GrpcRemoteExecutionServer, `request_id` stays in
-      # `_in_flight_requests` while `_handle_poll_responses` is still streaming
-      # chunks, so an arriving retry mid-stream does not start a duplicate run.
-      grpc_server = remote_lib.GrpcRemoteExecutionServer(
-          _IdempotentWorker(), stream_chunk_bytes=16
-      )
-      self.assertEqual(
-          await grpc_server.dispatch_task(_request("streamed" * 8)), "req_dup"
-      )
-      await asyncio.sleep(0.01)
-      stream = grpc_server._handle_poll_responses(b"", context=None)
-      self.assertNotEmpty(await stream.__anext__())
-      self.assertIn("req_dup", grpc_server._in_flight_requests)
-      self.assertEqual(
-          await grpc_server.dispatch_task(_request("streamed" * 8)), "req_dup"
-      )
-      self.assertEqual(calls, ["gated", "again", "streamed" * 8])
-      await stream.aclose()
-      self.assertIn("req_dup", grpc_server._in_flight_requests)
-      delivered = await remote_lib.ExecutionResponse.deserialize_async_chunks(
-          grpc_server._handle_poll_responses(b"", context=None)
-      )
-      self.assertEqual(delivered.unwrap(), "done:" + "streamed" * 8)
-      self.assertEmpty(grpc_server._in_flight_requests)
-
-      # 4. A task that dies without enqueuing a response releases its ID, so a
-      # retry runs again instead of being acknowledged as a no-op forever.
       with mock.patch.object(
-          server, "execute_request", side_effect=RuntimeError("boom")
+          remote_lib, "_monotonic", side_effect=lambda: now[0]
       ):
+        server = remote_lib.InProcessRemoteExecutionServer(
+            _IdempotentWorker(), completed_request_ttl_s=60.0
+        )
+
+        # 1. A retried dispatch (lost ACK) while the first is still running is
+        # acknowledged without executing again, and only one response is
+        # enqueued; reusing the ID with a different payload fails loudly.
         self.assertEqual(
-            await server.dispatch_task(_request("crash")), "req_dup"
+            await server.dispatch_task(_request("gated")), "req_dup"
         )
         await asyncio.sleep(0.01)
+        self.assertEqual(
+            await server.dispatch_task(_request("gated")), "req_dup"
+        )
+        with self.assertRaisesRegex(ValueError, "already dispatched"):
+          await server.dispatch_task(_request("different_in_flight"))
+        self.assertEqual(calls, ["gated"])
+        gate.set()
+        resp = await server.poll_response(timeout_s=1.0)
+        assert resp is not None
+        self.assertEqual(
+            (resp.request_id, resp.unwrap()), ("req_dup", "done:gated")
+        )
+        self.assertIsNone(await server.poll_response(timeout_s=0.0))
+        self.assertEmpty(server._in_flight_requests)
+
+        # 2. Within TTL after delivery, a same-payload retry is an idempotent
+        # no-op (0 extra executions, 0 extra responses), while reusing the ID
+        # with a different payload raises ValueError.
+        now[0] += 30.0
+        self.assertEqual(
+            await server.dispatch_task(_request("gated")), "req_dup"
+        )
+        self.assertEqual(calls, ["gated"])
+        self.assertIsNone(await server.poll_response(timeout_s=0.0))
+        with self.assertRaisesRegex(ValueError, "already dispatched"):
+          await server.dispatch_task(_request("again"))
+
+        # 3. Once the TTL expires, the entry is pruned and the ID may run again.
+        now[0] += 31.0
+        self.assertEqual(
+            await server.dispatch_task(_request("again")), "req_dup"
+        )
+        resp2 = await server.poll_response(timeout_s=1.0)
+        assert resp2 is not None
+        self.assertEqual(resp2.unwrap(), "done:again")
+        self.assertEqual(calls, ["gated", "again"])
+        self.assertEmpty(server._in_flight_requests)
+
+        # 4. On GrpcRemoteExecutionServer, `request_id` stays in
+        # `_in_flight_requests` while `_handle_poll_responses` is still
+        # streaming chunks, then moves to `_completed_requests` on release.
+        grpc_server = remote_lib.GrpcRemoteExecutionServer(
+            _IdempotentWorker(), stream_chunk_bytes=16
+        )
+        self.assertEqual(
+            await grpc_server.dispatch_task(_request("streamed" * 8)), "req_dup"
+        )
+        await asyncio.sleep(0.01)
+        stream = grpc_server._handle_poll_responses(b"", context=None)
+        self.assertNotEmpty(await stream.__anext__())
+        self.assertIn("req_dup", grpc_server._in_flight_requests)
+        self.assertEqual(
+            await grpc_server.dispatch_task(_request("streamed" * 8)), "req_dup"
+        )
+        self.assertEqual(calls, ["gated", "again", "streamed" * 8])
+        await stream.aclose()
+        self.assertIn("req_dup", grpc_server._in_flight_requests)
+        delivered = await remote_lib.ExecutionResponse.deserialize_async_chunks(
+            grpc_server._handle_poll_responses(b"", context=None)
+        )
+        self.assertEqual(delivered.unwrap(), "done:" + "streamed" * 8)
+        self.assertEmpty(grpc_server._in_flight_requests)
+        # Same-payload replay after stream release is a no-op; different
+        # payload raises ValueError.
+        self.assertEqual(
+            await grpc_server.dispatch_task(_request("streamed" * 8)), "req_dup"
+        )
+        self.assertEqual(calls, ["gated", "again", "streamed" * 8])
+        with self.assertRaisesRegex(ValueError, "already dispatched"):
+          await grpc_server.dispatch_task(_request("other"))
+
+        # 5. A task that dies without enqueuing a response releases its ID
+        # without caching it as completed, so a retry runs again.
+        with mock.patch.object(
+            server, "execute_request", side_effect=RuntimeError("boom")
+        ):
+          self.assertEqual(
+              await server.dispatch_task(_request("crash", req_id="req_crash")),
+              "req_crash",
+          )
+          await asyncio.sleep(0.01)
+        self.assertEmpty(server._in_flight_requests)
+        self.assertNotIn("req_crash", server._completed_requests)
+
+    asyncio.run(_run())
+
+  def test_expected_instance_id_rejects_mismatch_before_execution(self):
+    """Mismatched expected_instance_id fails before create_task on in-process and gRPC."""
+
+    class _InstanceWorker:
+
+      def __init__(self, instance_id: str):
+        self.instance_id = instance_id
+        self.calls: list[str] = []
+
+      async def compute(self, label: str) -> str:
+        self.calls.append(label)
+        return f"{self.instance_id}:{label}"
+
+    async def _run():
+      # 1. In-process handle: matching instance succeeds; mismatch rejects
+      # before execution on dispatch_task and on poll_responses.
+      worker = _InstanceWorker("inst-A")
+      server = remote_lib.InProcessRemoteExecutionServer(worker)
+      good_handle = remote_lib.InProcessActorHandle(
+          server, expected_instance_id="inst-A"
+      )
+      stale_handle = remote_lib.InProcessActorHandle(
+          server, expected_instance_id="inst-OLD"
+      )
+      with self.assertRaises(remote_lib.InstanceMismatchError):
+        await stale_handle.dispatch_task("r_bad", "compute", "should_not_run")
+      self.assertEmpty(worker.calls)
       self.assertEmpty(server._in_flight_requests)
+      with self.assertRaises(remote_lib.InstanceMismatchError):
+        await stale_handle.poll_responses(timeout_s=0.0)
+
+      self.assertEqual(
+          await good_handle.dispatch_task("r_ok", "compute", "ok"), "r_ok"
+      )
+      resp = await good_handle.poll_responses(timeout_s=1.0)
+      assert resp is not None
+      self.assertEqual(resp.unwrap(), "inst-A:ok")
+      self.assertEqual(worker.calls, ["ok"])
+
+      # 2. Real gRPC: mismatched handle rejects dispatch_task before
+      # create_task, rejects poll_responses, and maps payload mismatch to
+      # ValueError (not TransientTransportError).
+      grpc_worker = _InstanceWorker("inst-B")
+      async with running_grpc_server(grpc_worker) as (_, base_handle):
+        matched = remote_lib.ActorHandle.from_address(
+            base_handle.target_address, expected_instance_id="inst-B"
+        )
+        mismatched = remote_lib.ActorHandle.from_address(
+            base_handle.target_address, expected_instance_id="inst-A"
+        )
+        try:
+          with self.assertRaises(remote_lib.InstanceMismatchError):
+            await mismatched.dispatch_task("r1", "compute", "blocked")
+          self.assertEmpty(grpc_worker.calls)
+          with self.assertRaises(remote_lib.InstanceMismatchError):
+            await mismatched.poll_responses(timeout_s=0.0)
+
+          self.assertEqual(
+              await matched.dispatch_task("r1", "compute", "x"), "r1"
+          )
+          polled = await matched.poll_responses(timeout_s=5.0)
+          assert polled is not None
+          self.assertEqual(polled.unwrap(), "inst-B:x")
+          # Same-payload retry within TTL is a no-op; different payload raises
+          # ValueError cleanly over gRPC.
+          self.assertEqual(
+              await matched.dispatch_task("r1", "compute", "x"), "r1"
+          )
+          self.assertEqual(grpc_worker.calls, ["x"])
+          with self.assertRaisesRegex(ValueError, "already dispatched"):
+            await matched.dispatch_task("r1", "compute", "different")
+        finally:
+          await matched.close()
+          await mismatched.close()
+
+      # 3. Non-C-contiguous strided arrays and unpicklable in-process objects
+      # work cleanly without BufferError or PicklingError.
+      strided = np.arange(16, dtype=np.int32)[::2]
+      self.assertEqual(
+          await good_handle.dispatch_task("r_strided", "compute", strided),
+          "r_strided",
+      )
+      resp_strided = await good_handle.poll_responses(timeout_s=1.0)
+      assert resp_strided is not None
+      self.assertEqual(
+          await good_handle.dispatch_task("r_strided", "compute", strided),
+          "r_strided",
+      )
+      unpicklable = asyncio.Event()
+      self.assertEqual(
+          await good_handle.dispatch_task("r_unpick", "compute", unpicklable),
+          "r_unpick",
+      )
+      resp_unpicklable = await good_handle.poll_responses(timeout_s=1.0)
+      assert resp_unpicklable is not None
+
+      # 4. Server-authoritative InstanceMismatchError takes precedence over
+      # secondary bulk-push socket errors.
+      dummy_handle = remote_lib.GrpcRemoteActorHandle(
+          "grpc://localhost:1", enable_bulk_transport=False
+      )
+      tracker = remote_lib.network._BulkPushTracker()
+      tracker.error = remote_lib.network._BulkTransportError("broken pipe")
+      with self.assertRaises(remote_lib.InstanceMismatchError):
+        dummy_handle._handle_rpc_exception(
+            _aio_rpc_error(
+                "ABORTED",
+                f"{remote_lib._INSTANCE_MISMATCH_ERROR_PREFIX}restarted",
+            ),
+            tracker,
+        )
+
+      # 5. Invalid completed_request_ttl_s rejected fail-fast.
+      for bad_ttl in (-1.0, float("nan"), float("inf"), True):
+        with self.assertRaises(ValueError):
+          remote_lib.InProcessRemoteExecutionServer(
+              worker, completed_request_ttl_s=bad_ttl  # pyrefly: ignore[bad-argument-type]
+          )
 
     asyncio.run(_run())
 
@@ -4748,7 +4906,9 @@ class RemoteExecutionTest(parameterized.TestCase):
   def test_poll_responses_redelivers_until_acknowledged(self):
     async def _run():
       engine = StubWorkerEngine("ack_worker", latency=0.0)
-      server = remote_lib.GrpcRemoteExecutionServer(engine)
+      server = remote_lib.GrpcRemoteExecutionServer(
+          engine, completed_request_ttl_s=0.0
+      )
 
       async def _dispatch(req_id: str, arg: str) -> None:
         await server.dispatch_task(

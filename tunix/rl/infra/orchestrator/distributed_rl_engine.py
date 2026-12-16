@@ -422,6 +422,27 @@ def _is_missing_rollout_rpc(exc: BaseException, method_name: str) -> bool:
   return isinstance(exc, RuntimeError) and "AttributeError" in str(exc)
 
 
+def _attempt_suffix(orch_epoch: int, rollout_attempt: int) -> str:
+  if orch_epoch > 0:
+    return f"_o{orch_epoch}_a{rollout_attempt}"
+  return f"_a{rollout_attempt}" if rollout_attempt > 0 else ""
+
+
+def _format_attempt_request_id(
+    base_request_id: str,
+    old_orch_epoch: int,
+    old_rollout_attempt: int,
+    new_orch_epoch: int,
+    new_rollout_attempt: int,
+) -> str:
+  """Builds a unique request_id per `(traj_id, orch_epoch, rollout_attempt)`."""
+  old_suffix = _attempt_suffix(old_orch_epoch, old_rollout_attempt)
+  if old_suffix and base_request_id.endswith(old_suffix):
+    base_request_id = base_request_id[: -len(old_suffix)]
+  new_suffix = _attempt_suffix(new_orch_epoch, new_rollout_attempt)
+  return f"{base_request_id}{new_suffix}"
+
+
 class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
   """Worker-backed compute router dispatching RPCs across role pools."""
 
@@ -455,6 +476,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         fault_tolerance_config=(
             self._fault_tolerance_manager.task_session_fault_tolerance_config()
         ),
+        prepare_retry=self._prepare_rollout_retry,
     )
     self._policy_version = 0
     self._last_routed_actor: remote_execution.ActorHandle | None = None
@@ -471,6 +493,11 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     self._staging_overcommit_factor: float = 1.0
     self._evicted_release_skips_total: int = 0
     self._rollout_epoch: int = 0
+    # Per-`traj_id` monotonic `rollout_attempt` counter. Lifetime matches
+    # `_rollout_session` and `_rollout_epoch` (preserved across
+    # `abandon_in_flight`); `traj_id` must be unique per `run_id` across
+    # program runs.
+    self._rollout_attempts: dict[str, int] = {}
     self._configured_trainers: dict[
         remote_execution.ActorHandle, _TrainerConfigSnapshot
     ] = {}
@@ -559,6 +586,88 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       return await res
     return res
 
+  def _next_rollout_attempt(self, traj_id: str) -> int:
+    """Bumps and returns the next 0-based `rollout_attempt` for `traj_id`."""
+    next_rollout_attempt = self._rollout_attempts.get(traj_id, -1) + 1
+    self._rollout_attempts[traj_id] = next_rollout_attempt
+    return next_rollout_attempt
+
+  def _assign_rollout_attempts(
+      self, requests: Sequence[datatypes.RolloutRequest]
+  ) -> list[datatypes.RolloutRequest]:
+    """Ensures every dispatched `RolloutRequest` carries a strictly newer attempt."""
+    assigned: list[datatypes.RolloutRequest] = []
+    for req in requests:
+      prev = self._rollout_attempts.get(req.traj_id, -1)
+      if req.rollout_attempt > prev:
+        new_attempt = req.rollout_attempt
+        self._rollout_attempts[req.traj_id] = new_attempt
+      else:
+        new_attempt = self._next_rollout_attempt(req.traj_id)
+      strip_attempt = req.rollout_attempt
+      if prev >= 0 and req.request_id.endswith(
+          _attempt_suffix(req.orch_epoch, prev)
+      ):
+        strip_attempt = prev
+      new_request_id = _format_attempt_request_id(
+          req.request_id,
+          req.orch_epoch,
+          strip_attempt,
+          req.orch_epoch,
+          new_attempt,
+      )
+      if (
+          new_attempt == req.rollout_attempt
+          and new_request_id == req.request_id
+      ):
+        assigned.append(req)
+      else:
+        assigned.append(
+            dataclasses.replace(
+                req,
+                request_id=new_request_id,
+                rollout_attempt=new_attempt,
+            )
+        )
+    return assigned
+
+  def _prepare_rollout_retry(
+      self,
+      request_id: str,
+      method_name: str | None,
+      args: tuple[Any, ...],
+      kwargs: dict[str, Any],
+      retries: int,
+  ) -> tuple[str, tuple[Any, ...], dict[str, Any]]:
+    """Bumps rollout_attempt and rebuilds RolloutRequest + request_id on failover."""
+    del method_name, retries
+    requests = kwargs["requests"]
+    if len(requests) != 1 or not isinstance(
+        requests[0], datatypes.RolloutRequest
+    ):
+      raise ValueError(
+          "Expected single RolloutRequest in rollout retry kwargs, got"
+          f" {requests!r}."
+      )
+    prev_req = requests[0]
+    new_attempt = self._next_rollout_attempt(prev_req.traj_id)
+    new_request_id = _format_attempt_request_id(
+        request_id,
+        prev_req.orch_epoch,
+        prev_req.rollout_attempt,
+        prev_req.orch_epoch,
+        new_attempt,
+    )
+    rebuilt_req = dataclasses.replace(
+        prev_req,
+        request_id=new_request_id,
+        rollout_attempt=new_attempt,
+        resume=True,
+    )
+    new_kwargs = dict(kwargs)
+    new_kwargs["requests"] = [rebuilt_req]
+    return new_request_id, args, new_kwargs
+
   async def dispatch_rollout_requests(
       self,
       requests: Sequence[datatypes.RolloutRequest],
@@ -584,7 +693,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     Returns:
       The list of dispatched `request_id` strings.
     """
-    requests = self._build_rollout_requests(requests)
+    requests = self._assign_rollout_attempts(
+        self._build_rollout_requests(requests)
+    )
     targets = self._registry.targets(
         datatypes.Role.ROLLOUT,
         statuses=(worker_registry.AdmissionStatus.ACTIVE,),
@@ -635,7 +746,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         self._last_routed_actor,
     )
 
-    await asyncio.gather(*(
+    dispatched_ids = await asyncio.gather(*(
         self._rollout_session.submit(
             req.request_id,
             "generate",
@@ -646,7 +757,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         for req, actor in zip(requests, target_actors, strict=True)
     ))
 
-    return [r.request_id for r in requests]
+    return list(dispatched_ids)
 
   def _build_rollout_requests(
       self,
@@ -822,10 +933,17 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
   ) -> list[datatypes.TrajectoryItem]:
     """Concurrently long-polls completed rollout responses across all workers."""
     completed: list[datatypes.TrajectoryItem] = []
-    for res, exc in await self._rollout_session.poll_completed(
+    for (
+        request_id,
+        res,
+        exc,
+    ) in await self._rollout_session.poll_completed_with_ids(
         timeout_s=timeout_s
     ):
       if exc is not None:
+        logging.error(
+            "Rollout request %r failed terminally: %s", request_id, exc
+        )
         raise exc
       if res is None:
         continue

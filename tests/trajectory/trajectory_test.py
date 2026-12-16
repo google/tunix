@@ -2205,6 +2205,7 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
                 "hyperparams": {"temperature": 0.7},
                 "env_time": {"step_0": 0.05},
                 "reward_time": {"step_1": 0.02},
+                "final_reward": None,
             },
         },
     )
@@ -2303,6 +2304,7 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
                 "hyperparams": {"temperature": 0.7},
                 "env_time": {"step_0": 0.05},
                 "reward_time": {"step_1": 0.02},
+                "final_reward": None,
             },
         },
     )
@@ -2327,6 +2329,7 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
             "hyperparams": {"temperature": 0.7},
             "env_time": {"step_0": 0.05},
             "reward_time": {"step_1": 0.02},
+            "final_reward": None,
         },
     )
 
@@ -2617,6 +2620,7 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
             "hyperparams",
             "env_time",
             "reward_time",
+            "final_reward",
         }),
     )
     self.assertNotIn(

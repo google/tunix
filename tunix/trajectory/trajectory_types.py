@@ -464,6 +464,13 @@ class TunixTrajectoryMetadata(trajectory_lib.TrajectoryMetadata):
       default=None,
       description="Timing information for reward operations.",
   )
+  final_reward: float | None = pydantic.Field(
+      default=None,
+      description=(
+          "Terminal reward computed by `env.final_reward_fn` and folded into"
+          " the last step on rehydration so emitted steps are never upserted."
+      ),
+  )
 
   def create_trajectory(
       self,

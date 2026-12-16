@@ -43,12 +43,12 @@ from absl import logging
 import numpy as np
 from tunix.perf.experimental import constants as perf_constants
 from tunix.perf.experimental import tracer as perf_tracer_v2
+from tunix.rl.agentic import utils
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.agentic.trajectory import router_replay_assembler
 from tunix.rl.agentic.trajectory import tito_stream
-from tunix.rl.agentic import utils
 from tunix.rl.common import packing
 from tunix.rl.rollout import base_rollout
 from tunix.trajectory import base_store as store_lib
@@ -77,6 +77,326 @@ def _first_item(items: Optional[Sequence[_T]]) -> Optional[_T]:
   if items is None or len(items) == 0:
     return None
   return items[0]
+
+
+def finalize_terminal_step_routing(trajectory: agent_types.Trajectory) -> None:
+  """Pads a terminal step's unrouted trailing tokens with unset routing.
+
+  Autoregressive sampling only prefill-routes tokens that precede a subsequent
+  turn. On episode termination, trailing assistant tokens (and any terminal
+  environment tokens) were never prefilled; padding them with unset markers
+  matches `RouterReplayAssembler.finalize_terminal_routing()`.
+
+  Args:
+    trajectory: Episode trajectory whose final step routing is padded in place.
+  """
+  if not trajectory.steps:
+    return
+  final_step = trajectory.steps[-1]
+  asst_routed = final_step.assistant_routed_experts
+  if asst_routed is None:
+    return
+  for attr, tokens in (
+      ("assistant_routed_experts", final_step.assistant_tokens),
+      ("env_routed_experts", final_step.env_tokens),
+  ):
+    if tokens is None:
+      continue
+    cur = getattr(final_step, attr)
+    missing = len(tokens) - (0 if cur is None else len(cur))
+    if missing <= 0:
+      continue
+    pad_shape = (missing,) + asst_routed.shape[1:]
+    fill_val = (
+        0 if asst_routed.dtype == np.uint8 else agent_types.UNSET_ROUTED_EXPERT
+    )
+    pad = np.full(pad_shape, fill_val, dtype=asst_routed.dtype)
+    setattr(
+        final_step, attr, pad if cur is None else np.concatenate([cur, pad])
+    )
+
+
+def _require_aligned(
+    arr: Any, *, expected_len: int, step_idx: int, name: str, dtype: Any = None
+) -> np.ndarray:
+  """Converts `arr` to an ndarray and validates its leading dimension."""
+  if arr is None:
+    raise ValueError(f"Step {step_idx} missing {name}.")
+  out = np.asarray(arr, dtype=dtype)
+  if len(out) != expected_len:
+    raise ValueError(
+        f"Step {step_idx} {name} length {len(out)} != {expected_len}."
+    )
+  return out
+
+
+def _append_rehydrated_segment(
+    *,
+    step_idx: int,
+    label: str,
+    tokens: Any,
+    masks: Any,
+    logprobs: Any,
+    routed: Optional[np.ndarray],
+    has_routed_experts: bool,
+    parts: Dict[str, List[np.ndarray]],
+) -> Optional[int]:
+  """Validates and appends one assistant or env token segment."""
+  if tokens is None:
+    if logprobs is not None or routed is not None:
+      raise ValueError(
+          f"Step {step_idx} has {label}_tokens=None with non-None logprobs or"
+          f" {label}_routed_experts."
+      )
+    return None
+  tok_arr = np.asarray(tokens, dtype=np.int32)
+  if tok_arr.size == 0:
+    return 0
+  mask_arr = _require_aligned(
+      masks,
+      expected_len=tok_arr.size,
+      step_idx=step_idx,
+      name=f"{label}_masks",
+      dtype=np.int32,
+  )
+  parts["tokens"].append(tok_arr)
+  parts["masks"].append(mask_arr)
+  if logprobs is None:
+    lp_arr = np.zeros(tok_arr.size, dtype=np.float32)
+  else:
+    lp_arr = _require_aligned(
+        logprobs,
+        expected_len=tok_arr.size,
+        step_idx=step_idx,
+        name="logprobs",
+        dtype=np.float32,
+    )
+  parts["logprobs"].append(lp_arr)
+  if has_routed_experts:
+    parts["routed"].append(
+        _require_aligned(
+            routed,
+            expected_len=tok_arr.size,
+            step_idx=step_idx,
+            name=f"{label}_routed_experts",
+        )
+    )
+  return int(np.count_nonzero(mask_arr))
+
+
+def synthesize_conversation_text(
+    trajectory: agent_types.Trajectory,
+) -> List[Dict[str, Any]]:
+  """Reconstructs OpenAI-style chat messages from a stored `Trajectory`."""
+  messages: List[Dict[str, Any]] = []
+  task_step = converter_lib.create_task_step(trajectory.task)
+  if task_step is not None and task_step.message:
+    messages.append({"role": "user", "content": task_step.message})
+  for step in trajectory.steps:
+    if step.model_response:
+      messages.append({"role": "assistant", "content": step.model_response})
+    if step.observation is not None:
+      messages.append({"role": "user", "content": str(step.observation)})
+  return messages
+
+
+def _collect_rehydrated_arrays(
+    trajectory: agent_types.Trajectory,
+) -> Tuple[Dict[str, List[np.ndarray]], List[int], List[int]]:
+  """Collects token, mask, logprob, routing, turn lengths, and policy versions."""
+  has_routed = trajectory.prompt_routed_experts is not None or any(
+      s.assistant_routed_experts is not None or s.env_routed_experts is not None
+      for s in trajectory.steps
+  )
+  parts: Dict[str, List[np.ndarray]] = {
+      "tokens": [],
+      "masks": [],
+      "logprobs": [],
+      "routed": [],
+  }
+  if trajectory.prompt_routed_experts is not None:
+    parts["routed"].append(np.asarray(trajectory.prompt_routed_experts))
+
+  assistant_turn_lengths: List[int] = []
+  policy_versions: List[int] = []
+  for idx, step in enumerate(trajectory.steps):
+    if step.info and step.info.get("policy_version") is not None:
+      policy_versions.append(step.info["policy_version"])
+    asst_len = _append_rehydrated_segment(
+        step_idx=idx,
+        label="assistant",
+        tokens=step.assistant_tokens,
+        masks=step.assistant_masks,
+        logprobs=step.logprobs,
+        routed=step.assistant_routed_experts,
+        has_routed_experts=has_routed,
+        parts=parts,
+    )
+    if asst_len is not None:
+      assistant_turn_lengths.append(asst_len)
+    _append_rehydrated_segment(
+        step_idx=idx,
+        label="env",
+        tokens=step.env_tokens,
+        masks=step.env_masks,
+        logprobs=None,
+        routed=step.env_routed_experts,
+        has_routed_experts=has_routed,
+        parts=parts,
+    )
+  return parts, assistant_turn_lengths, policy_versions
+
+
+def _assemble_token_dict(
+    *,
+    conversation_text: List[Dict[str, Any]],
+    prompt_tokens: Any,
+    prompt_length: Optional[int],
+    conversation_tokens: np.ndarray,
+    conversation_masks: np.ndarray,
+    assistant_turn_lengths: List[int],
+    status: agent_types.TrajectoryStatus,
+    trajectory_reward: float,
+    env_time: Dict[str, Any],
+    reward_time: Dict[str, Any],
+    old_logprobs: Optional[np.ndarray],
+    old_topk_token_ids: Optional[np.ndarray],
+    old_topk_logprobs: Optional[np.ndarray],
+    routed_experts: Optional[np.ndarray],
+    policy_versions: Optional[List[int]],
+    original_input: Any,
+    group_id: Any,
+) -> Dict[str, Any]:
+  """Assembles the canonical Token-mode training dictionary."""
+  result: Dict[str, Any] = {
+      "conversation_text": conversation_text,
+      "prompt_tokens": prompt_tokens,
+      "conversation_tokens": conversation_tokens,
+      "conversation_masks": conversation_masks,
+      "assistant_turn_lengths": assistant_turn_lengths,
+      "status": status.name,
+      "trajectory_reward": trajectory_reward,
+      "env_time": env_time,
+      "reward_time": reward_time,
+      "old_logprobs": old_logprobs,
+      "old_topk_token_ids": old_topk_token_ids,
+      "old_topk_logprobs": old_topk_logprobs,
+      "routed_experts": routed_experts,
+      "policy_versions": policy_versions,
+      "original_input": original_input,
+      "group_id": group_id,
+  }
+  if prompt_length is not None:
+    result["prompt_length"] = prompt_length
+  return result
+
+
+def trajectory_to_token_dict(
+    trajectory: agent_types.Trajectory,
+    *,
+    overlong_filter: bool = False,
+    filter_statuses: Optional[Set[agent_types.TrajectoryStatus]] = None,
+    group_id: Any = None,
+    conversation_text: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+  """Builds a Token-mode training dict from an `agent_types.Trajectory`.
+
+  Produces the same dict schema as `TrajectoryCollectEngine.collect("Token")`,
+  allowing completed trajectories loaded from `TrajectoryStore` to be
+  rehydrated without constructing a live environment or engine.
+
+  Args:
+    trajectory: Rehydrated Tunix `agent_types.Trajectory` (with terminal step
+      routing finalized via `finalize_terminal_step_routing`).
+    overlong_filter: Whether to zero `conversation_masks` when `status` is in
+      `filter_statuses` and `trajectory.masked_out` is `None`.
+    filter_statuses: Statuses treated as overlong when `overlong_filter=True`.
+    group_id: Optional group identifier forwarded to the output dict.
+    conversation_text: Optional pre-built chat history; synthesized from
+      `trajectory` when omitted.
+
+  Returns:
+    Token-mode dictionary suitable for `EpisodeRunner._convert_to_trajectory`.
+  """
+  effective_filters = filter_statuses or tito_stream.DEFAULT_FILTER_STATUSES
+  masked_out = (
+      bool(trajectory.masked_out)
+      if trajectory.masked_out is not None
+      else (overlong_filter and trajectory.status in effective_filters)
+  )
+  parts, assistant_turn_lengths, policy_versions = _collect_rehydrated_arrays(
+      trajectory
+  )
+  empty_i32 = np.array([], dtype=np.int32)
+  raw_masks = (
+      np.concatenate(parts["masks"], axis=0) if parts["masks"] else empty_i32
+  )
+  return _assemble_token_dict(
+      conversation_text=(
+          synthesize_conversation_text(trajectory)
+          if conversation_text is None
+          else conversation_text
+      ),
+      prompt_tokens=trajectory.prompt_tokens,
+      prompt_length=trajectory.prompt_length,
+      conversation_tokens=(
+          np.concatenate(parts["tokens"], axis=0)
+          if parts["tokens"]
+          else empty_i32
+      ),
+      conversation_masks=np.zeros_like(raw_masks) if masked_out else raw_masks,
+      assistant_turn_lengths=assistant_turn_lengths,
+      status=trajectory.status,
+      trajectory_reward=trajectory.reward,
+      env_time=trajectory.env_time or {},
+      reward_time=trajectory.reward_time or {},
+      old_logprobs=(
+          np.concatenate(parts["logprobs"], axis=0)
+          if parts["logprobs"]
+          else None
+      ),
+      old_topk_token_ids=None,
+      old_topk_logprobs=None,
+      routed_experts=(
+          np.concatenate(parts["routed"], axis=0) if parts["routed"] else None
+      ),
+      policy_versions=policy_versions or None,
+      original_input=trajectory.task,
+      group_id=group_id,
+  )
+
+
+def rehydrate_token_dict(
+    stored: trajectory_types.TunixTrajectory | trajectory_lib.Trajectory,
+    *,
+    overlong_filter: bool = False,
+    filter_statuses: Optional[Set[agent_types.TrajectoryStatus]] = None,
+    group_id: Any = None,
+) -> Dict[str, Any]:
+  """Rehydrates a stored trajectory directly into a Token-mode training dict.
+
+  Converts `stored` via `converter.to_tunix_trajectory` (restoring any
+  `metadata.final_reward`), pads terminal routed-expert rows, and
+  assembles the Token-mode dict.
+
+  Args:
+    stored: Persisted `TunixTrajectory` or base `Trajectory` loaded from store.
+    overlong_filter: Whether to zero masks when `status` is in `filter_statuses`
+      and `masked_out` is `None`.
+    filter_statuses: Statuses treated as overlong when `overlong_filter=True`.
+    group_id: Optional group identifier forwarded to the returned dict.
+
+  Returns:
+    Token-mode dictionary suitable for `EpisodeRunner._convert_to_trajectory`.
+  """
+  tunix_traj = converter_lib.to_tunix_trajectory(stored)
+  finalize_terminal_step_routing(tunix_traj)
+  return trajectory_to_token_dict(
+      tunix_traj,
+      overlong_filter=overlong_filter,
+      filter_statuses=filter_statuses,
+      group_id=group_id,
+  )
 
 
 class TrajectoryCollectEngine:
@@ -195,8 +515,7 @@ class TrajectoryCollectEngine:
     """
     if not isinstance(store_routed_experts, bool):
       raise ValueError(
-          "store_routed_experts must be a bool, got"
-          f" {store_routed_experts!r}"
+          f"store_routed_experts must be a bool, got {store_routed_experts!r}"
       )
     packing.validate_routed_experts_encode_config(
         routed_experts_encode_mode,
@@ -276,6 +595,7 @@ class TrajectoryCollectEngine:
     )
     self._untracked_assistant_turn_lengths: List[int] = []
     self._untracked_response_token_count: int = 0
+    self._final_reward: Optional[float] = None
     self.env_time = {
         "reset_latency": 0.0,  # Wall-clock time (Total real-world time elapsed)
         "step_latency": [],  # List of per-step wall-clock times, ordered by step index
@@ -328,13 +648,6 @@ class TrajectoryCollectEngine:
     if self._tito_stream is not None:
       return self._tito_stream.response_token_count
     return self._untracked_response_token_count
-
-  def _active_routing_assembler(
-      self,
-  ) -> router_replay_assembler.RouterReplayAssembler:
-    if self._tito_stream is not None:
-      return self._tito_stream.routing
-    return self._routing_assembler
 
   async def _run_with_timing(
       self, func: Callable[..., Any], *args, timeout: Optional[float] = None
@@ -406,7 +719,11 @@ class TrajectoryCollectEngine:
 
   def _finalize_terminal_step_routing(self) -> None:
     """Pad the terminal step's unrouted trailing tokens with unset routing."""
-    assembler = self._active_routing_assembler()
+    assembler = (
+        self._tito_stream.routing
+        if self._tito_stream is not None
+        else self._routing_assembler
+    )
     if assembler.finalize_terminal_routing() and self.agent.trajectory.steps:
       asst_r, env_r = assembler.step_routings[-1]
       last_step = self.agent.trajectory.steps[-1]
@@ -430,59 +747,55 @@ class TrajectoryCollectEngine:
 
   def _build_token_mode_result(self) -> Dict[str, Any]:
     """Builds the Token-mode dict from `TitoTokenStream` or untracked state."""
+    traj = self.agent.trajectory
     if self._tito_stream is not None:
-      tensors = self._tito_stream.finalize(status=self.agent.trajectory.status)
-      self.agent.trajectory.masked_out = tensors.masked_out
-      prompt_tokens = (
-          tensors.prompt_tokens
-          if tensors.prompt_tokens is not None
-          else self.agent.trajectory.prompt_tokens
+      tensors = self._tito_stream.finalize(status=traj.status)
+      traj.masked_out = tensors.masked_out
+      return _assemble_token_dict(
+          conversation_text=self.agent.chat_completions,
+          prompt_tokens=(
+              tensors.prompt_tokens
+              if tensors.prompt_tokens is not None
+              else traj.prompt_tokens
+          ),
+          prompt_length=tensors.prompt_length,
+          conversation_tokens=tensors.conversation_tokens,
+          conversation_masks=tensors.conversation_masks,
+          assistant_turn_lengths=tensors.assistant_turn_lengths,
+          status=traj.status,
+          trajectory_reward=traj.reward,
+          env_time=self.env_time,
+          reward_time=self.reward_time,
+          old_logprobs=tensors.old_logprobs,
+          old_topk_token_ids=tensors.old_topk_token_ids,
+          old_topk_logprobs=tensors.old_topk_logprobs,
+          routed_experts=tensors.routed_experts,
+          policy_versions=tensors.policy_versions,
+          original_input=traj.task,
+          group_id=self.env.extra_kwargs.get("group_id"),
       )
-      result: Dict[str, Any] = {
-          "conversation_text": self.agent.chat_completions,
-          "prompt_tokens": prompt_tokens,
-          "conversation_tokens": tensors.conversation_tokens,
-          "conversation_masks": tensors.conversation_masks,
-          "assistant_turn_lengths": tensors.assistant_turn_lengths,
-          "status": self.agent.trajectory.status.name,
-          "trajectory_reward": self.agent.trajectory.reward,
-          "env_time": self.env_time,
-          "reward_time": self.reward_time,
-          "old_logprobs": tensors.old_logprobs,
-          "old_topk_token_ids": tensors.old_topk_token_ids,
-          "old_topk_logprobs": tensors.old_topk_logprobs,
-          "routed_experts": tensors.routed_experts,
-          "policy_versions": tensors.policy_versions,
-          "original_input": self.agent.trajectory.task,
-          "group_id": self.env.extra_kwargs.get("group_id"),
-      }
-      if tensors.prompt_length is not None:
-        result["prompt_length"] = tensors.prompt_length
-      return result
 
-    masked_out = self._should_mask_out(self.agent.trajectory.status)
-    self.agent.trajectory.masked_out = masked_out
-    result = {
-        "conversation_text": self.agent.chat_completions,
-        "prompt_tokens": self.agent.trajectory.prompt_tokens,
-        "conversation_tokens": np.array([], dtype=np.int32),
-        "conversation_masks": np.array([], dtype=np.int32),
-        "assistant_turn_lengths": list(self._untracked_assistant_turn_lengths),
-        "status": self.agent.trajectory.status.name,
-        "trajectory_reward": self.agent.trajectory.reward,
-        "env_time": self.env_time,
-        "reward_time": self.reward_time,
-        "old_logprobs": None,
-        "old_topk_token_ids": None,
-        "old_topk_logprobs": None,
-        "routed_experts": self._routing_assembler.assemble(),
-        "policy_versions": self._collect_policy_versions(),
-        "original_input": self.agent.trajectory.task,
-        "group_id": self.env.extra_kwargs.get("group_id"),
-    }
-    if self.agent.trajectory.prompt_length is not None:
-      result["prompt_length"] = self.agent.trajectory.prompt_length
-    return result
+    traj.masked_out = self._should_mask_out(traj.status)
+    empty_i32 = np.array([], dtype=np.int32)
+    return _assemble_token_dict(
+        conversation_text=self.agent.chat_completions,
+        prompt_tokens=traj.prompt_tokens,
+        prompt_length=traj.prompt_length,
+        conversation_tokens=empty_i32,
+        conversation_masks=empty_i32,
+        assistant_turn_lengths=list(self._untracked_assistant_turn_lengths),
+        status=traj.status,
+        trajectory_reward=traj.reward,
+        env_time=self.env_time,
+        reward_time=self.reward_time,
+        old_logprobs=None,
+        old_topk_token_ids=None,
+        old_topk_logprobs=None,
+        routed_experts=self._routing_assembler.assemble(),
+        policy_versions=self._collect_policy_versions(),
+        original_input=traj.task,
+        group_id=self.env.extra_kwargs.get("group_id"),
+    )
 
   def _resolve_policy_version(self) -> Optional[int]:
     """Resolves policy version from `self.policy_version` or `env.task`.
@@ -497,49 +810,32 @@ class TrajectoryCollectEngine:
       return task.get("policy_version")
     return None
 
-  def _sync_trajectory_metadata(
-      self,
-      *,
-      include_timings: bool = True,
-      include_final_metrics: bool = False,
-  ) -> None:
-    """Syncs metadata status and agent trajectory timing/reward in place.
-
-    Args:
-      include_timings: Whether to sync `env_time` and `reward_time`.
-      include_final_metrics: Whether to compute and set the ATIF
-        `final_metrics` rollup. Only enabled at episode end so per-step syncs
-        keep metadata unchanged and do not trigger metadata rewrites.
-    """
+  def record_metadata(self) -> None:
+    """Syncs terminal metadata fields and writes them once to trajectory_store."""
     if self.trajectory_store is None or self.metadata is None:
       return
     try:
+      existing_pvs = (
+          getattr(self.metadata, "target_policy_versions", None) or ()
+      )
+      merged_pvs = list(
+          dict.fromkeys(
+              (*existing_pvs, *(self._collect_policy_versions() or ()))
+          )
+      )
       converter_lib.update_trajectory_metadata(
           metadata=self.metadata,
           agent=self.agent,
-          policy_version=self._resolve_policy_version(),
+          policy_version=None if merged_pvs else self._resolve_policy_version(),
+          target_policy_versions=merged_pvs or None,
           gamma=self.gamma,
-          env_time=self.env_time if include_timings else None,
-          reward_time=self.reward_time if include_timings else None,
-          final_metrics=(
-              converter_lib.compute_final_metrics(self.agent.trajectory)
-              if include_final_metrics
-              else None
+          env_time=self.env_time,
+          reward_time=self.reward_time,
+          final_reward=self._final_reward,
+          final_metrics=converter_lib.compute_final_metrics(
+              self.agent.trajectory
           ),
       )
-    except Exception:  # pylint: disable=broad-exception-caught
-      logging.warning(
-          "%s Failed to sync trajectory metadata.",
-          self._debug_prefix,
-          exc_info=True,
-      )
-
-  def record_metadata(self) -> None:
-    """Syncs and updates trajectory metadata in trajectory_store."""
-    if self.trajectory_store is None or self.metadata is None:
-      return
-    try:
-      self._sync_trajectory_metadata(include_final_metrics=True)
       self.trajectory_store.update_metadata(self.metadata)
     except Exception:  # pylint: disable=broad-exception-caught
       logging.warning(
@@ -559,18 +855,15 @@ class TrajectoryCollectEngine:
     return packing.unpad_prompt(prompt_tokens, prompt_length)
 
   def _record_task_step(self) -> None:
-    """Writes the initial task step (step 0) live to trajectory_store.
+    """Writes the initial task step (step 0) once to trajectory_store.
 
-    The step carries the unpadded first-turn prompt token ids in `env_tokens`
-    once they are known, so Token-mode data can be rebuilt from the store
-    without re-tokenizing. When token tracking is enabled, the ids are only
-    known after the first `model_call`, so the step is re-recorded (upserted on
-    `step_id=0`) at that point.
+    When token tracking is enabled, called once after the first `model_call`
+    when unpadded prompt token IDs are known, avoiding an upfront step-0 upsert.
+    When token tracking is disabled, called once at episode start.
     """
     if self.trajectory_store is None or self.metadata is None:
       return
     try:
-      self._sync_trajectory_metadata(include_timings=False)
       task = self.agent.trajectory.task or getattr(self.env, "task", None)
       task_step = converter_lib.create_task_step(task)
       if task_step is None:
@@ -623,7 +916,6 @@ class TrajectoryCollectEngine:
           prefill_num_context=prefill_num_context,
       )
       if agent_step is not None:
-        self._sync_trajectory_metadata(include_timings=False)
         self.trajectory_store.add_step(agent_step, self.metadata)
     except Exception:  # pylint: disable=broad-exception-caught
       logging.warning(
@@ -674,7 +966,6 @@ class TrajectoryCollectEngine:
 
       self.agent.trajectory.status = agent_types.TrajectoryStatus.RUNNING
       self._logged_clip_reasons.clear()
-      self._record_task_step()
 
       while True:
         if len(self.agent.trajectory.steps) >= self.max_steps:
@@ -836,6 +1127,7 @@ class TrajectoryCollectEngine:
     self._current_prefill = None
     self._untracked_assistant_turn_lengths = []
     self._untracked_response_token_count = 0
+    self._final_reward = None
     if self._tracks_tokens:
       self._tito_stream = self._create_tito_stream()
     else:
@@ -886,6 +1178,8 @@ class TrajectoryCollectEngine:
       self._recorded_chat_history = [
           copy.deepcopy(msg) for msg in self.agent.chat_completions
       ]
+    else:
+      self._record_task_step()
 
   def _record_turn(self, cur_step: agent_types.Step, *, terminal: bool) -> None:
     """Closes the recorded turn and checks the agent only appended messages.
@@ -1086,10 +1380,9 @@ class TrajectoryCollectEngine:
       self.agent.trajectory.step_idx -= 1
       return self._end_on_spent_budget()
     self._record_agent_step(cur_step)
-    try:
-      return await self._on_env_interact(action, cur_step)
-    finally:
-      self._record_env_step(cur_step)
+    done = await self._on_env_interact(action, cur_step)
+    self._record_env_step(cur_step)
+    return done
 
   async def _invoke_model_call(
       self,
@@ -1260,7 +1553,7 @@ class TrajectoryCollectEngine:
           stream.routing, committed.routing, cur_step
       )
     if plan.turn_idx == 0:
-      # Prompt ids are only known now; upsert step 0 to include them.
+      # Emit step 0 once now that Turn-0 prompt token IDs are known.
       self._record_task_step()
     return action, cur_step
 
@@ -1463,8 +1756,9 @@ class TrajectoryCollectEngine:
   async def _post_process_episode(self) -> None:
     """Computes episode-level results once the interaction loop ends.
 
-    The final reward is folded into the last step and upserted in the trajectory
-    store so stored step rewards match training rewards.
+    Any `final_reward` is added to the last step in memory and persisted via
+    `metadata.final_reward` in `record_metadata()` so emitted steps
+    are never overwritten.
     """
     self._finalize_terminal_step_routing()
 
@@ -1497,8 +1791,8 @@ class TrajectoryCollectEngine:
       )
 
     self.reward_time["reward_latency"] += wall_time
+    self._final_reward = float(final_reward)
     last_step.reward += final_reward
-    self._record_env_step(last_step)
     logging.debug(
         "%s Final reward computed: %s", self._debug_prefix, final_reward
     )

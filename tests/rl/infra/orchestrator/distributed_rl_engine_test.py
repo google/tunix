@@ -1057,7 +1057,7 @@ class DistributedRLEngineTest(absltest.TestCase):
       req_ids = await self.engine.dispatch_rollout_requests(
           [_req("first"), _req("retry")]
       )
-      self.assertEqual(req_ids, ["first", "retry"])
+      self.assertEqual(req_ids, ["first", "retry_a1"])
 
       dispatched_1 = [
           req
@@ -1070,10 +1070,13 @@ class DistributedRLEngineTest(absltest.TestCase):
           for req in call.kwargs["requests"]
       ]
 
-      # Both requests in the batch resolve to the same least-loaded worker.
+      # Both requests in the batch resolve to the same least-loaded worker,
+      # with monotonic per-traj_id attempts and distinct request_ids.
       landed = dispatched_1 or dispatched_2
+      self.assertEqual([r.request_id for r in landed], ["first", "retry_a1"])
       self.assertEqual(
-          [r.request_id for r in landed], ["first", "retry"]
+          [(r.orch_epoch, r.rollout_attempt) for r in landed],
+          [(0, 0), (0, 1)],
       )
       self.assertEmpty(dispatched_2 if dispatched_1 else dispatched_1)
 
@@ -2503,7 +2506,7 @@ class DistributedRLEngineTest(absltest.TestCase):
       )
       await asyncio.sleep(0)
 
-      self.assertEqual(req_ids, ["req_prompt_1_g0_v0"])
+      self.assertEqual(req_ids, ["req_prompt_1_g0_v0_a1"])
       self.assertEqual(
           self.engine._registry.handles(datatypes.Role.ROLLOUT),
           [self.mock_rollout_2],
@@ -2512,11 +2515,161 @@ class DistributedRLEngineTest(absltest.TestCase):
       self.mock_rollout_1.sync_close.assert_called_once()
       self.assertEqual(self.mock_rollout_1.generate.call_count, 1)
       self.assertEqual(self.mock_rollout_2.generate.call_count, 1)
+      first_req = self.mock_rollout_1.generate.call_args.kwargs["requests"][0]
+      retry_req = self.mock_rollout_2.generate.call_args.kwargs["requests"][0]
+      self.assertEqual(
+          (first_req.orch_epoch, first_req.rollout_attempt, first_req.resume),
+          (0, 0, False),
+      )
+      self.assertEqual(
+          (
+              retry_req.request_id,
+              retry_req.orch_epoch,
+              retry_req.rollout_attempt,
+              retry_req.resume,
+          ),
+          ("req_prompt_1_g0_v0_a1", 0, 1, True),
+      )
 
       results = await self.engine.poll_rollouts(timeout_s=0.5)
       self.assertLen(results, 1)
       self.assertEqual(results[0].prompt_id, "prompt_1")
       await self.engine.close()
+
+    asyncio.run(_run())
+
+  def test_rollout_attempt_counter_preserved_across_abandon_and_failover(self):
+    async def _run():
+      w0, w1, w2 = MockActorHandle(), MockActorHandle(), MockActorHandle()
+      engine = _make_engine(
+          rollout_workers=[w0, w1, w2],
+          fault_tolerance_config=datatypes.FaultToleranceConfig(
+              enabled=True, max_task_retries=2
+          ),
+      )
+      # 1. Initial dispatch -> rollout_attempt=0; eviction failover onto
+      # survivor -> rollout_attempt=1 with resume=True and rebuilt request_id.
+      w0.generate.side_effect = ConnectionError("w0 down")
+      ids1 = await engine.dispatch_rollouts(
+          [{"prompt": "p1", "prompt_id": "prompt_1"}],
+          num_generations=1,
+          policy_version=0,
+      )
+      self.assertEqual(ids1, ["req_prompt_1_g0_v0_a1"])
+      w0_req = w0.generate.call_args.kwargs["requests"][0]
+      survivor = w1 if w1.generate.call_count else w2
+      surv_req = survivor.generate.call_args.kwargs["requests"][0]
+      self.assertEqual(
+          (w0_req.orch_epoch, w0_req.rollout_attempt, w0_req.resume),
+          (0, 0, False),
+      )
+      self.assertEqual(
+          (
+              surv_req.request_id,
+              surv_req.orch_epoch,
+              surv_req.rollout_attempt,
+              surv_req.resume,
+          ),
+          ("req_prompt_1_g0_v0_a1", 0, 1, True),
+      )
+
+      # 2. clear_all_staged_routed_experts() calls abandon_in_flight() and
+      # bumps _rollout_epoch while preserving per-traj_id rollout_attempt.
+      # Fail whichever remaining worker is chosen first so rollout_attempt=2 ->
+      # failover -> rollout_attempt=3 (without `_a2_a3` stacking) is asserted
+      # unconditionally.
+      await engine.clear_all_staged_routed_experts()
+      survivor.generate.reset_mock()
+      other = w2 if survivor is w1 else w1
+      other.generate.reset_mock()
+      first_target = [None]
+      second_target = [None]
+
+      async def _fail_first_dispatch(worker_handle, **kwargs):
+        del kwargs
+        if first_target[0] is None:
+          first_target[0] = worker_handle
+          raise ConnectionError("first post-abandon worker down")
+        second_target[0] = worker_handle
+
+      async def _fail_survivor(**kwargs):
+        await _fail_first_dispatch(survivor, **kwargs)
+
+      async def _fail_other(**kwargs):
+        await _fail_first_dispatch(other, **kwargs)
+
+      survivor.generate.side_effect = _fail_survivor
+      other.generate.side_effect = _fail_other
+      ids2 = await engine.dispatch_rollouts(
+          [{"prompt": "p1", "prompt_id": "prompt_1"}],
+          num_generations=1,
+          policy_version=0,
+      )
+      self.assertEqual(ids2, ["req_prompt_1_g0_v0_e1_a3"])
+      assert first_target[0] is not None and second_target[0] is not None
+      attempt2_req = first_target[0].generate.call_args.kwargs["requests"][0]
+      attempt3_req = second_target[0].generate.call_args.kwargs["requests"][0]
+      self.assertEqual(
+          (
+              attempt2_req.request_id,
+              attempt2_req.orch_epoch,
+              attempt2_req.rollout_attempt,
+              attempt2_req.resume,
+          ),
+          ("req_prompt_1_g0_v0_e1_a2", 0, 2, False),
+      )
+      self.assertEqual(
+          (
+              attempt3_req.request_id,
+              attempt3_req.orch_epoch,
+              attempt3_req.rollout_attempt,
+              attempt3_req.resume,
+          ),
+          ("req_prompt_1_g0_v0_e1_a3", 0, 3, True),
+      )
+
+      # 3. Pre-built request with non-zero orch_epoch scopes request_id with
+      # `_o{orch_epoch}_a{rollout_attempt}` and preserves orch_epoch on
+      # eviction retry without suffix stacking.
+      w_epoch_0, w_epoch_1 = MockActorHandle(), MockActorHandle()
+      w_epoch_0.generate.side_effect = ConnectionError("down")
+      engine2 = _make_engine(
+          rollout_workers=[w_epoch_0, w_epoch_1],
+          fault_tolerance_config=datatypes.FaultToleranceConfig(
+              enabled=True, max_task_retries=1
+          ),
+      )
+      req = datatypes.RolloutRequest(
+          request_id="req_ep",
+          prompt="p",
+          prompt_id="p_ep",
+          orch_epoch=2,
+          rollout_attempt=0,
+      )
+      dispatched = await engine2.dispatch_rollout_requests([req])
+      self.assertEqual(dispatched, ["req_ep_o2_a1"])
+      first_ep = w_epoch_0.generate.call_args.kwargs["requests"][0]
+      self.assertEqual(
+          (
+              first_ep.request_id,
+              first_ep.orch_epoch,
+              first_ep.rollout_attempt,
+              first_ep.resume,
+          ),
+          ("req_ep_o2_a0", 2, 0, False),
+      )
+      retried = w_epoch_1.generate.call_args.kwargs["requests"][0]
+      self.assertEqual(
+          (
+              retried.request_id,
+              retried.orch_epoch,
+              retried.rollout_attempt,
+              retried.resume,
+          ),
+          ("req_ep_o2_a1", 2, 1, True),
+      )
+      await engine.close()
+      await engine2.close()
 
     asyncio.run(_run())
 
@@ -3051,12 +3204,24 @@ class DistributedRLEngineTest(absltest.TestCase):
       #    (retry #1), which also fails (eviction #2) -> terminal failure #1.
       with self.assertRaises(ConnectionError):
         await engine._rollout_session.submit(
-            "req_fail", "generate", requests=[], route_key=0
+            "req_fail",
+            "generate",
+            requests=[
+                datatypes.RolloutRequest(
+                    request_id="req_fail", prompt_id="p_fail"
+                )
+            ],
+            route_key=0,
         )
       # 2) `req_ok`: `bad-2` fails (eviction #3) -> retries on `rollout-0`
       #    (retry #2), which accepts dispatch.
       await engine._rollout_session.submit(
-          "req_ok", "generate", requests=[], route_key=0
+          "req_ok",
+          "generate",
+          requests=[
+              datatypes.RolloutRequest(request_id="req_ok", prompt_id="p_ok")
+          ],
+          route_key=0,
       )
 
       await engine.sync_weights(policy_version=1)

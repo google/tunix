@@ -107,13 +107,18 @@ class BlipHandle(remote_lib.ActorHandle):
       plan: Optional[dict[str, list[str]]] = None,
       fail_all: bool = False,
       quick_poll: bool = False,
+      completed_request_ttl_s: float = (
+          remote_lib.DEFAULT_COMPLETED_REQUEST_TTL_S
+      ),
   ):
     self.engine = engine
     self.quick_poll = quick_poll
     self.poll_calls = 0
     self.poll_blips = 0
     self.poll_timeouts: list[float] = []
-    self.server = remote_lib.InProcessRemoteExecutionServer(engine)
+    self.server = remote_lib.InProcessRemoteExecutionServer(
+        engine, completed_request_ttl_s=completed_request_ttl_s
+    )
     self.plan: dict[str, list[str]] = {
         k: list(v) for k, v in (plan or {}).items()
     }
@@ -2400,12 +2405,16 @@ class TaskSessionTest(parameterized.TestCase):
     asyncio.run(_run())
 
   def test_retry_landing_after_delivery_drops_duplicate_without_crash(self):
-    """A retry that re-executes after delivery yields a dropped duplicate."""
+    """With completed-request TTL disabled, a late re-execution is dropped."""
 
     async def _run():
       engine = GatedEngine("w1")
       engine.gates["r1"] = asyncio.Event()
-      w1 = BlipHandle(engine, plan={"r1": ["lose_reply", "gate"]})
+      w1 = BlipHandle(
+          engine,
+          plan={"r1": ["lose_reply", "gate"]},
+          completed_request_ttl_s=0.0,
+      )
       unreachable: list[remote_lib.ActorHandle] = []
       async with ft_session(
           [w1],
@@ -2421,7 +2430,7 @@ class TaskSessionTest(parameterized.TestCase):
         self.assertEqual(batch, [("[w1] r1", None)])
         w1.retry_gate.set()
         self.assertEqual(await submit_r1, "r1")
-        # The server keeps no completed-ID state, so the late retry re-ran.
+        # With TTL=0, the late retry re-ran and produced a stale duplicate.
         await wait_until(lambda: len(engine.calls) == 2)
         await asyncio.sleep(0.01)
         # Restart polling with another task; the duplicate must be dropped
@@ -2432,6 +2441,137 @@ class TaskSessionTest(parameterized.TestCase):
         self.assertEqual(session.stale_responses_total, 1)
         self.assertEqual(session._in_flight, 0)
         self.assertEmpty(unreachable)
+
+    asyncio.run(_run())
+
+  def test_retry_landing_after_delivery_is_noop_with_completed_cache(self):
+    """With default completed-request TTL, a post-delivery retry executes once."""
+
+    async def _run():
+      engine = GatedEngine("w1")
+      engine.gates["r1"] = asyncio.Event()
+      w1 = BlipHandle(engine, plan={"r1": ["lose_reply", "gate"]})
+      unreachable: list[remote_lib.ActorHandle] = []
+      async with ft_session(
+          [w1],
+          unreachable=unreachable,
+          poll_retry_initial_backoff_s=0.01,
+          poll_retry_max_backoff_s=0.01,
+      ) as session:
+        submit_r1 = asyncio.create_task(session.submit("r1", "compute", "r1"))
+        await wait_until(lambda: len(w1.dispatch_log) == 2)
+        engine.gates["r1"].set()
+        batch = await session.poll_completed(timeout_s=1.0)
+        self.assertEqual(batch, [("[w1] r1", None)])
+        w1.retry_gate.set()
+        self.assertEqual(await submit_r1, "r1")
+        await asyncio.sleep(0.02)
+        self.assertEqual(engine.calls, ["r1"])
+        self.assertEqual(session.stale_responses_total, 0)
+        self.assertEqual(session._in_flight, 0)
+        self.assertEmpty(unreachable)
+
+    asyncio.run(_run())
+
+  def test_prepare_retry_instance_mismatch_and_poll_completed_with_ids(self):
+    """Verifies prepare_retry, InstanceMismatchError failover, and (req_id, exc)."""
+
+    class _RestartableHandle(remote_lib.ActorHandle):
+
+      def __init__(self, name: str, mode: str):
+        self.name = name
+        self.mode = mode
+        self.dispatched: list[tuple[str, tuple[Any, ...]]] = []
+        self._queue: asyncio.Queue[remote_lib.ExecutionResponse] = (
+            asyncio.Queue()
+        )
+        self._attempt_count = 0
+
+      def submit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def asubmit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def dispatch_task(
+          self, request_id=None, method_name=None, *args, **kwargs
+      ) -> str:
+        del method_name, kwargs
+        assert request_id is not None
+        self._attempt_count += 1
+        self.dispatched.append((request_id, args))
+        if self.mode == "probe_mismatch":
+          if self._attempt_count == 1:
+            raise remote_lib.TransientTransportError("ambiguous dispatch")
+          raise remote_lib.InstanceMismatchError("restarted on same port")
+        if self.mode == "poll_mismatch":
+          return request_id
+        self._queue.put_nowait(
+            remote_lib.ExecutionResponse(
+                request_id=request_id,
+                result=f"[{self.name}] {request_id}:{args}",
+            )
+        )
+        return request_id
+
+      async def poll_responses(self, timeout_s=50.0):
+        if self.mode == "poll_mismatch":
+          raise remote_lib.InstanceMismatchError("polled restarted worker")
+        try:
+          return await asyncio.wait_for(self._queue.get(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+          return None
+
+    async def _run():
+      # 1. Ambiguous dispatch -> probe gets InstanceMismatchError -> immediate
+      # eviction + prepare_retry rebuilds request_id and payload on survivor.
+      w_probe = _RestartableHandle("w_probe", mode="probe_mismatch")
+      w_ok = _RestartableHandle("w_ok", mode="ok")
+      live = [w_probe, w_ok]
+      unreachable: list[remote_lib.ActorHandle] = []
+      retry_calls: list[tuple[str, int]] = []
+
+      def _rebuild(req_id, method, args, kwargs, retries):
+        del method
+        retry_calls.append((req_id, retries))
+        return f"{req_id}_a{retries + 1}", (args[0] + 1,), kwargs
+
+      async with ft_session(
+          live,
+          unreachable=unreachable,
+          route_fn=lambda actors, key=None: actors[0],
+          prepare_retry=_rebuild,
+      ) as session:
+        final_id = await session.submit("r1", "compute", 1)
+        self.assertEqual(final_id, "r1_a2")
+        batch = await session.poll_completed_with_ids(timeout_s=1.0)
+        self.assertEqual(batch, [("r1_a2", "[w_ok] r1_a2:(2,)", None)])
+      self.assertEqual(unreachable, [w_probe])
+      self.assertEqual(w_probe.dispatched, [("r1", (1,)), ("r1", (1,))])
+      self.assertEqual(w_ok.dispatched, [("r1_a2", (2,))])
+      self.assertEqual(retry_calls, [("r1", 1)])
+
+      # 2. Poll InstanceMismatchError with no surviving workers surfaces
+      # `(request_id, None, WorkerUnreachableError)` via
+      # `poll_completed_with_ids`.
+      w_poll = _RestartableHandle("w_poll", mode="poll_mismatch")
+      live2 = [w_poll]
+      unreachable2: list[remote_lib.ActorHandle] = []
+      async with ft_session(
+          live2,
+          unreachable=unreachable2,
+          poll_retry_budget_s=60.0,
+          prepare_retry=_rebuild,
+      ) as session2:
+        await session2.submit("r_poll", "compute", 1)
+        failed = await session2.poll_completed_with_ids(timeout_s=1.0)
+        self.assertLen(failed, 1)
+        req_id, res, exc = failed[0]
+        self.assertEqual(req_id, "r_poll")
+        self.assertIsNone(res)
+        self.assertIsInstance(exc, task_session.WorkerUnreachableError)
+        self.assertIsInstance(exc.__cause__, remote_lib.InstanceMismatchError)
+      self.assertEqual(unreachable2, [w_poll])
 
     asyncio.run(_run())
 
